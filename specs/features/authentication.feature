@@ -18,3 +18,35 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
   #   - nfs_auth.rs: nfs_gateway_authenticates_client_to_tenant
   #   - s3_auth.rs: s3_gateway_resolves_access_key_to_tenant
   #   - advisory.rs: workflow_ref_is_opaque_128_bit, workflow_ref_hashable_for_table_lookup
+
+  # --- Post-quantum key exchange on the data fabric (A-R2, RFC 8446 §4.2.8) ---
+  #
+  # Assumption A-R2 defers post-quantum readiness as future work. That
+  # holds for signatures and for the at-rest envelope, where exposure
+  # only begins once a quantum computer exists. It does NOT hold for
+  # key exchange: an adversary recording fabric traffic today decrypts
+  # it retroactively when one arrives ("harvest now, decrypt later").
+  #
+  # rustls's aws-lc-rs provider already ships the hybrid group
+  # X25519MLKEM768 (ML-KEM-768 / FIPS 203 concatenated with classical
+  # X25519, so the handshake is no weaker than X25519 alone even if
+  # ML-KEM falls). It is gated behind `prefer-post-quantum`, a rustls
+  # DEFAULT feature — which `default-features = false` silently drops,
+  # demoting the hybrid group to last rather than removing it. The
+  # rustls server picks the first client-offered group it supports, and
+  # both fabric ends are kiseki, so a dropped feature makes the whole
+  # cluster fall back to classical X25519 with ML-KEM linked in but
+  # never used. That is precisely the state this scenario found.
+  #
+  # Crate-level counterpart: kiseki-transport/tests/rfc8446_contract.rs
+  #   s4_2_8_hybrid_ml_kem_codepoint_pinned
+  #   s4_2_8_hybrid_ml_kem_is_the_preferred_kx_group
+  #   s4_2_8_mtls_handshake_negotiates_hybrid_ml_kem
+  @unit @smoke
+  Scenario: Fabric mTLS negotiates hybrid post-quantum key exchange (A-R2)
+    Given two Kiseki fabric nodes with mTLS material from the Cluster CA
+    When a fabric mTLS handshake completes between the two nodes
+    Then the negotiated key-exchange group is "X25519MLKEM768"
+    And both peers report the same negotiated key-exchange group
+    And the hybrid group is offered first in the client's preference order
+    And the session carries application bytes end to end

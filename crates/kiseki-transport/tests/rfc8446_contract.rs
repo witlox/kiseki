@@ -670,3 +670,177 @@ fn rfc_seed_s_b_4_cipher_suite_codepoints() {
         );
     }
 }
+
+// ===========================================================================
+// RFC 8446 §4.2.8 (`key_share`) — post-quantum hybrid key exchange
+// ===========================================================================
+//
+// Assumption A-R2 (`specs/assumptions.md`) accepted "post-quantum crypto
+// readiness is future work". That holds for *signatures* and for the
+// at-rest envelope, where the exposure only materialises once a quantum
+// computer exists. It does NOT hold for key exchange: an adversary who
+// records fabric traffic today can decrypt it retroactively once one
+// does ("harvest now, decrypt later"). Key exchange is therefore the one
+// layer that must be hardened before the hardware exists, not after.
+//
+// rustls's aws-lc-rs provider already implements the hybrid group
+// X25519MLKEM768 (ML-KEM-768 per FIPS 203, concatenated with classical
+// X25519 so the handshake is no weaker than X25519 alone even if ML-KEM
+// is broken). It is gated behind the `prefer-post-quantum` cargo
+// feature, which is a *default* feature of rustls 0.23:
+//
+//     default = ["aws_lc_rs", "logging", "prefer-post-quantum", "std", "tls12"]
+//
+// The feature does not add or remove the algorithm — it only reorders
+// `DEFAULT_KX_GROUPS`, moving X25519MLKEM768 from first to last:
+//
+//     pub static DEFAULT_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
+//         #[cfg(feature = "prefer-post-quantum")]
+//         kx_group::X25519MLKEM768,
+//         kx_group::X25519,
+//         ...
+//         #[cfg(not(feature = "prefer-post-quantum"))]
+//         kx_group::X25519MLKEM768,
+//     ];
+//
+// Order is load-bearing because the rustls server iterates the
+// *client's* offered groups and takes the first it also supports
+// (`src/server/hs.rs`, `for offered_group in client_groups`). Both ends
+// of the kiseki fabric are kiseki, so if both demote the hybrid group
+// to last, every internal handshake silently settles on classical
+// X25519 while the ML-KEM code sits linked-in and unused.
+//
+// Declaring `rustls = { default-features = false, features = [...] }`
+// without re-adding `prefer-post-quantum` is exactly how that happens —
+// upstream made the preference unconditional in 0.23.48 because the
+// feature was "easily lost when using default-features = false". These
+// two tests pin the property so a future manifest edit cannot quietly
+// drop it again.
+
+/// IANA-assigned `NamedGroup` codepoints (RFC 8446 §4.2.7, extended by
+/// draft-kwiatkowski-tls-ecdhe-mlkem for the hybrid groups).
+const X25519MLKEM768: u16 = 0x11ec;
+
+#[test]
+fn s4_2_8_hybrid_ml_kem_codepoint_pinned() {
+    // Pin the wire codepoint via rustls's enum so an upstream
+    // renumbering surfaces here rather than as a silent interop break.
+    let actual = u16::from(rustls::NamedGroup::X25519MLKEM768);
+    assert_eq!(
+        actual, X25519MLKEM768,
+        "X25519MLKEM768 codepoint must be 0x{X25519MLKEM768:04X}; got 0x{actual:04X}"
+    );
+}
+
+#[test]
+fn s4_2_8_hybrid_ml_kem_is_the_preferred_kx_group() {
+    ensure_crypto_provider();
+
+    // The provider kiseki actually builds its ServerConfig from
+    // (TlsConfig::server_config_with_crl filters `cipher_suites` but
+    // never `kx_groups`, so this list reaches the wire verbatim).
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let groups: Vec<rustls::NamedGroup> = provider.kx_groups.iter().map(|kx| kx.name()).collect();
+
+    let first = groups.first().copied();
+    assert_eq!(
+        first,
+        Some(rustls::NamedGroup::X25519MLKEM768),
+        "RFC 8446 §4.2.8 / A-R2: X25519MLKEM768 MUST be the FIRST offered \
+         key-exchange group so the fabric negotiates hybrid post-quantum \
+         key exchange. Got {groups:?}. If this fails, the rustls \
+         `prefer-post-quantum` feature has been lost — most likely by a \
+         `default-features = false` manifest edit that did not re-add it."
+    );
+}
+
+#[tokio::test]
+async fn s4_2_8_mtls_handshake_negotiates_hybrid_ml_kem() {
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    ensure_crypto_provider();
+
+    let ca = generate_ca();
+    let (server_cert, server_key) = generate_node_cert(
+        &ca.issuer,
+        "server",
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+    );
+    let (client_cert, client_key) = generate_node_cert(
+        &ca.issuer,
+        "client",
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+    );
+
+    // Server side: the real kiseki server config (TLS 1.3-only, mTLS).
+    let server_config = TlsConfig::server_config(
+        ca.ca_pem.as_bytes(),
+        server_cert.as_bytes(),
+        server_key.as_bytes(),
+    )
+    .expect("server config");
+    let acceptor = TlsAcceptor::from(Arc::new(server_config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+
+    // The server reports the group it negotiated, so the assertion
+    // observes the completed handshake from both ends rather than
+    // trusting one side's configuration.
+    let (tx, rx) = tokio::sync::oneshot::channel::<Option<rustls::NamedGroup>>();
+    tokio::spawn(async move {
+        let Ok((tcp, _)) = listener.accept().await else {
+            let _ = tx.send(None);
+            return;
+        };
+        match acceptor.accept(tcp).await {
+            Ok(tls) => {
+                let (_, conn) = tls.get_ref();
+                let _ = tx.send(
+                    conn.negotiated_key_exchange_group()
+                        .map(rustls::crypto::SupportedKxGroup::name),
+                );
+            }
+            Err(_) => {
+                let _ = tx.send(None);
+            }
+        }
+    });
+
+    // Client side: the real kiseki client config.
+    let (client_config, _ca) = TlsConfig::client_config(
+        ca.ca_pem.as_bytes(),
+        client_cert.as_bytes(),
+        client_key.as_bytes(),
+    )
+    .expect("client config");
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+    let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    let server_name = rustls::pki_types::ServerName::IpAddress(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST).into(),
+    );
+    let tls = connector
+        .connect(server_name, tcp)
+        .await
+        .expect("client handshake");
+
+    let client_group = {
+        let (_, conn) = tls.get_ref();
+        conn.negotiated_key_exchange_group()
+            .map(rustls::crypto::SupportedKxGroup::name)
+    };
+    let server_group = rx.await.expect("server reported group");
+
+    assert_eq!(
+        client_group,
+        Some(rustls::NamedGroup::X25519MLKEM768),
+        "RFC 8446 §4.2.8 / A-R2: the client MUST negotiate hybrid \
+         post-quantum key exchange on the fabric; negotiated \
+         {client_group:?} instead. Classical X25519 here means fabric \
+         traffic recorded today is retroactively decryptable."
+    );
+    assert_eq!(
+        server_group, client_group,
+        "both peers must agree on the negotiated key-exchange group"
+    );
+}

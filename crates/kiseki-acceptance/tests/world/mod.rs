@@ -23,5 +23,6 @@ pub mod kms;
 pub mod legacy;
 pub mod native;
 pub mod pnfs;
+pub mod pq_tls;
 pub mod raft;
 pub mod small_file;

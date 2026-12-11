@@ -35,6 +35,30 @@ impl TlsConfig {
         cert_pem: &[u8],
         key_pem: &[u8],
     ) -> Result<Self, TransportError> {
+        let (client_config, ca_certs) = Self::client_config(ca_pem, cert_pem, key_pem)?;
+
+        Ok(Self {
+            connector: TlsConnector::from(Arc::new(client_config)),
+            ca_certs,
+        })
+    }
+
+    /// Build the client-side `rustls::ClientConfig` used for outbound
+    /// mTLS, plus the parsed Cluster CA chain.
+    ///
+    /// `from_pem` wraps this in a [`TlsConnector`]; it is exposed
+    /// separately so handshake-property tests (negotiated key-exchange
+    /// group, protocol version) can assert against the *production*
+    /// configuration rather than reconstructing an equivalent one.
+    ///
+    /// - `ca_pem`: Cluster CA certificate(s) in PEM format.
+    /// - `cert_pem`: This node's certificate chain in PEM format.
+    /// - `key_pem`: This node's private key in PEM format.
+    pub fn client_config(
+        ca_pem: &[u8],
+        cert_pem: &[u8],
+        key_pem: &[u8],
+    ) -> Result<(rustls::ClientConfig, Vec<CertificateDer<'static>>), TransportError> {
         // Parse CA certs.
         let ca_certs: Vec<CertificateDer<'static>> =
             rustls_pemfile::certs(&mut BufReader::new(ca_pem))
@@ -78,10 +102,7 @@ impl TlsConfig {
             .with_client_auth_cert(node_certs, key)
             .map_err(|e| TransportError::ConfigError(format!("client config: {e}")))?;
 
-        Ok(Self {
-            connector: TlsConnector::from(Arc::new(client_config)),
-            ca_certs,
-        })
+        Ok((client_config, ca_certs))
     }
 
     /// Build a server TLS configuration that requires client certificates.

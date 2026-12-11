@@ -166,7 +166,16 @@ opentelemetry-otlp = { version = "0.31", features = ["grpc-tonic"] }
 prometheus = "0.14"
 
 # --- TLS ---
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
+# `prefer-post-quantum` is a rustls DEFAULT feature; `default-features =
+# false` drops it, which demotes the hybrid X25519MLKEM768 group to LAST
+# in `DEFAULT_KX_GROUPS` instead of first. Since the rustls server picks
+# the first group the *client* offered that it also supports, both ends
+# being kiseki means every internal handshake would silently settle on
+# classical X25519 — leaving fabric traffic open to harvest-now-decrypt-
+# later. Must be listed explicitly for as long as we pin < 0.23.48
+# (upstream made the preference unconditional there). Pinned by
+# `kiseki-transport/tests/rfc8446_contract.rs::s4_2_8_*`.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "tls12", "prefer-post-quantum"] }
 tokio-rustls = "0.26"
 rustls-pemfile = "2"
 

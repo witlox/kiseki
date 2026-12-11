@@ -76,6 +76,8 @@ pub struct KisekiWorld {
     pub raft: world::raft::RaftState,
     /// External KMS state (ADR-028).
     pub kms: world::kms::KmsState,
+    /// Fabric post-quantum key-exchange state (A-R2, RFC 8446 §4.2.8).
+    pub pq_tls: world::pq_tls::PqTlsState,
     /// pNFS Flexible Files state (ADR-038).
     pub pnfs: world::pnfs::PnfsState,
     /// Backup/restore state (ADR-016).
@@ -159,6 +161,7 @@ impl KisekiWorld {
             block: world::block::BlockState::new(),
             raft: world::raft::RaftState::new(),
             kms: world::kms::KmsState::new(),
+            pq_tls: world::pq_tls::PqTlsState::new(),
             pnfs: world::pnfs::PnfsState::new(),
             backup: world::backup::BackupState::new(),
             cluster: world::cluster::ClusterState::default(),
