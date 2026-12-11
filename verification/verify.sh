@@ -9,6 +9,13 @@ if [[ "${1:-}" == "--protocols-only" ]]; then
   shift
 fi
 
+# Expected number of in-place Anneal MIR units. Pinned to an exact count for
+# the same reason the protocol theorem audit is: step 3 previously rejected
+# only an EMPTY unit list, so deleting 23 of 24 units would still have printed
+# "All 1/1 Anneal Receipt v3 files verified" and exited 0. A floor or a
+# self-derived count cannot detect its own erosion.
+EXPECTED_UNITS=24
+
 # ---------------------------------------------------------------------------
 # 1. Zero-Duplication Gate: zero standalone/copied .rs files in verification/
 # ---------------------------------------------------------------------------
@@ -30,7 +37,7 @@ if [[ "${PROTOCOLS_ONLY}" == "0" ]]; then
     ANNEAL_BIN="cargo-anneal"
   else
     echo "error: cargo-anneal not found in PATH (or CARGO_ANNEAL env var)." >&2
-    echo "Install via: cargo install --git https://github.com/google/anneal --tag v0.2.0-alpha.17 cargo-anneal && cargo anneal setup" >&2
+    echo "Install via: cargo install --git https://github.com/google/anneal --tag anneal-v0.2.0-alpha.17 cargo-anneal && cargo anneal setup" >&2
     exit 2
   fi
 
@@ -46,17 +53,27 @@ if [[ "${PROTOCOLS_ONLY}" == "0" ]]; then
   # 3. Cryptographic Receipt v3 Audit (24/24 verified & untainted)
   # -------------------------------------------------------------------------
   echo "[3/5] Auditing Receipt v3 artifacts for zero taint..."
-  python3 - "${SCRIPT_DIR}/batch.json" "${SCRIPT_DIR}/receipts" <<'PY'
+  python3 - "${SCRIPT_DIR}/batch.json" "${SCRIPT_DIR}/receipts" "${EXPECTED_UNITS}" "${SCRIPT_DIR}/.." <<'PY'
+import hashlib
 import json
 import pathlib
 import sys
 
 batch_path = pathlib.Path(sys.argv[1])
 receipts_dir = pathlib.Path(sys.argv[2])
+expected_units = int(sys.argv[3])
+repo_root = pathlib.Path(sys.argv[4]).resolve()
 batch = json.loads(batch_path.read_text())
 units = batch.get("units", [])
 if not units:
     raise SystemExit("error: batch.json contains zero units")
+if len(units) != expected_units:
+    raise SystemExit(
+        f"error: batch.json declares {len(units)} units, expected exactly "
+        f"{expected_units}. Rejecting only an empty list would let a deleted "
+        "unit pass as a green run. If a unit was deliberately added or "
+        "removed, update EXPECTED_UNITS in verify.sh."
+    )
 
 allowed_statuses = {"crate_verified", "selected_unit_verified"}
 for unit in units:
@@ -76,7 +93,40 @@ for unit in units:
     if any(a not in {"propext", "Quot.sound"} for a in axioms):
         raise SystemExit(f"error: {unit_name} uses unexpected axioms: {axioms!r}")
 
-print(f"      All {len(units)}/{len(units)} Anneal Receipt v3 files verified with taint_reasons=[].")
+    # Bind the receipt to the sources it claims to cover. Without this, the
+    # checked-in receipts are an unvalidated artifact: a kernel could be
+    # edited and the stale receipt would still satisfy the status/taint/axiom
+    # checks above. We verify `sources[].sha256` and `request_sha256`, both of
+    # which an independent re-run reproduces exactly.
+    #
+    # Deliberately NOT `capture_sha256`: two runs over byte-identical sources
+    # produce different capture digests, so gating on it would flake. Note
+    # `request_sha256` is over Anneal's canonical encoding, not the raw file
+    # bytes, so it is only meaningful as a receipt-to-receipt comparison.
+    for src in data.get("sources", []) or []:
+        rel = src.get("path")
+        want = src.get("sha256")
+        if not rel or not want:
+            continue
+        p = (repo_root / rel).resolve()
+        if not p.is_file():
+            raise SystemExit(
+                f"error: {unit_name} receipt names a source that no longer "
+                f"exists: {rel}"
+            )
+        got = hashlib.sha256(p.read_bytes()).hexdigest()
+        if got != want:
+            raise SystemExit(
+                f"error: {unit_name} receipt is STALE — {rel} has changed "
+                f"since the proof ran (recorded {want[:16]}…, on disk "
+                f"{got[:16]}…). Re-run verification; do not ship a receipt "
+                "that does not cover the shipped source."
+            )
+
+print(
+    f"      All {len(units)}/{expected_units} Anneal Receipt v3 files verified "
+    "with taint_reasons=[] and source digests matching the working tree."
+)
 PY
 else
   echo "[2/5] Skipped Anneal MIR batch (--protocols-only)."
@@ -281,7 +331,13 @@ fi
 echo "[5/5] Checking verified kernel functions are reachable from production..."
 python3 "${SCRIPT_DIR}/kernel-coverage.py"
 
-if [[ "${REPLAY_OK}" == "1" ]]; then
+# Completion sentinel. CI greps for the full-suite string, so the
+# --protocols-only variant MUST NOT emit it: that flag skips steps 2-3
+# entirely, and a partial run previously printed the same line as a full one,
+# making "MIR units verified" indistinguishable from "MIR units skipped".
+if [[ "${PROTOCOLS_ONLY}" == "1" ]]; then
+  echo "Protocol-only verification passed (Anneal MIR units SKIPPED; not a full-suite pass)."
+elif [[ "${REPLAY_OK}" == "1" ]]; then
   echo "Formal verification suite passed (independent kernel replay included)."
 else
   echo "Formal verification suite passed WITHOUT independent kernel replay (see warning above)."

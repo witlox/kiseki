@@ -51,6 +51,13 @@ pub const fn decode_hex_nibble(byte: u8) -> u8 {
 /// `I-NG1`: RFC 3986 §2.3 unreserved byte membership
 /// (`A-Z` / `a-z` / `0-9` / `-` / `.` / `_` / `~`).
 #[must_use]
+// clippy::if_same_then_else — the identical `true` arms are deliberate. Each
+// range is a separate RFC 3986 §2.3 character class, and the branch chain is
+// what the Anneal proof reasons over: it lowers to a `switchInt` cascade with
+// one MIR basic block per class. Collapsing to `a || b || c` would lower to
+// short-circuit operators instead, changing the captured MIR and invalidating
+// `verification/inplace_spiffe_san_kernel/Proof.lean`. Keep the arms explicit.
+#[allow(clippy::if_same_then_else)]
 pub const fn is_rfc3986_unreserved_byte(b: u8) -> bool {
     if b >= 65 && b <= 90 {
         true

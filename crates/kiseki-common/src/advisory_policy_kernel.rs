@@ -19,6 +19,14 @@ pub const PROTO_CODE_SCOPE_NOT_FOUND: u8 = 14;
 
 /// `I-WA7`: Monotonic 4D hint-budget narrowing across `Cluster >= Org >= Project >= Workload`.
 #[must_use]
+// clippy::too_many_arguments — 8 scalars = the 4 budget dimensions on each
+// side of the parent/child comparison. Grouping them into structs would
+// introduce aggregate locals and field projections into the captured MIR,
+// which Profile v1 models less directly than flat scalars; the flat signature
+// keeps the body a pure scalar predicate the Anneal proof can discharge
+// arithmetically. Kernel predicates take every policy input explicitly by
+// design — see `verification/inplace_advisory_workflow_policy_kernel/`.
+#[allow(clippy::too_many_arguments)]
 pub const fn budget_child_within_parent(
     parent_hints_per_sec: u32,
     parent_concurrent_flows: u32,

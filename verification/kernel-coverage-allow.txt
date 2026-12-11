@@ -1,11 +1,16 @@
-# Anneal-verified kernel functions with no production caller.
+# Anneal-verified kernel functions with no production caller
+# (depth 1: no call or import anywhere in crates/*/src outside
+# the kernel's own file).
 #
 # Each line is a proof that currently protects unreachable code.
 # Wire the function into its production call path and delete the
 # line, or drop the function and its spec. Regenerate with:
 #     python3 verification/kernel-coverage.py --update-allow
 #
-# 30 entries.
+# NOTE: passing depth 1 is not sufficient. Run --report to list
+# rules reachable ONLY through a wrapper that nothing calls.
+#
+# 32 entries.
 
 advisory_policy_kernel::uniform_scope_error_code
 audit_policy_kernel::audit_consumer_allows_delta_gc
@@ -31,6 +36,8 @@ pnfs_security_kernel::pnfs_fh_valid_on_ds
 shard_kernel::is_delta_gc_eligible
 shard_topology_kernel::key_in_shard_range_u64
 shard_topology_kernel::next_placement_backoff_secs
+spiffe_san_kernel::is_ascii_byte
+spiffe_san_kernel::is_ascii_lowercase_byte
 split_merge_kernel::can_merge_adjacent_shards
 split_merge_kernel::combined_under_quarter_ceiling
 split_merge_kernel::is_cross_shard_exdev

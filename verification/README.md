@@ -15,16 +15,29 @@ All 24 in-place Anneal units (153 live production callable functions) pass stand
 
 > **Reachability caveat.** A receipt proves a theorem about a captured function
 > body. It says nothing about whether production code ever *calls* that body, so
-> the 153 figure is the size of the proven set, not of the protected surface. Of
-> the 145 `pub fn` items across the 21 `*_kernel.rs` modules, **115 are currently
-> reachable from workspace `src/`** and 30 have no caller anywhere. Those 30 are
-> valid proofs guarding unreachable code; they are tracked line-by-line in
+> the 153 figure is the size of the proven set, **not of the protected surface**.
+>
+> Of the 145 `pub fn` items across the 21 `*_kernel.rs` modules, **113 are
+> referenced from workspace `src/`** and 32 have no caller anywhere. Those 32
+> are tracked line-by-line in
 > [`kernel-coverage-allow.txt`](kernel-coverage-allow.txt) and gated by
 > [`kernel-coverage.py`](kernel-coverage.py) (`make kernel-coverage`, step
 > `[5/5]` of `verify.sh`, and its own CI job), which fails on any *new* orphan
-> and on any allowlist entry that has become stale. The list is a burn-down:
-> wire the function into its call path and delete its line, or drop the function
-> and its spec.
+> and on any allowlist entry that has gone stale. The list is a burn-down: wire
+> the function into its call path and delete its line, or drop the function and
+> its spec.
+>
+> **Being referenced is still not being enforced.** The 2026-12-11 boundary
+> audit found rules that pass that check while their *only* caller is itself a
+> function nothing invokes — the proven rule sits behind a dead wrapper, so the
+> shipped system does not apply it. Four such cases were shipping blockers.
+> `kernel-coverage.py --report` lists these depth-2 candidates; they are
+> reported but deliberately **not** gated, because the regex call-graph is too
+> coarse to block on (trait dispatch collapses by name, binaries are not
+> modelled), so the list contains false positives and must be read by hand.
+>
+> Treat "153 verified functions" as a statement about proofs, and this section
+> as the statement about coverage.
 
 | # | Unit Directory | Mode & Profile | Live Production Rust Target | Invariants & ADRs Verified | Verdict |
 |---|----------------|----------------|-----------------------------|----------------------------|---------|
@@ -122,7 +135,7 @@ verification/
 1. Linux x86_64 with `bwrap` (`bubblewrap`) and `python3` installed for Anneal's ExecSeal Tier 1 sandbox and receipt/axiom auditing.
 2. Install `cargo-anneal` (`v0.2.0-alpha.17`) and provision its pinned `rustc` + Lean 4.35.0 toolchain (including `leanexport` and `nanoda_bin`):
    ```bash
-   cargo install --git https://github.com/google/anneal --tag v0.2.0-alpha.17 cargo-anneal
+   cargo install --git https://github.com/google/anneal --tag anneal-v0.2.0-alpha.17 cargo-anneal
    cargo anneal setup
    ```
 
