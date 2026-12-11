@@ -37,7 +37,7 @@ if [[ "${PROTOCOLS_ONLY}" == "0" ]]; then
     ANNEAL_BIN="cargo-anneal"
   else
     echo "error: cargo-anneal not found in PATH (or CARGO_ANNEAL env var)." >&2
-    echo "Install via: cargo install --git https://github.com/google/anneal --tag anneal-v0.2.0-alpha.17 cargo-anneal && cargo anneal setup" >&2
+    echo "Install via: cargo install --locked cargo-anneal@0.2.0-alpha.17 && cargo anneal setup" >&2
     exit 2
   fi
 
@@ -76,6 +76,7 @@ if len(units) != expected_units:
     )
 
 allowed_statuses = {"crate_verified", "selected_unit_verified"}
+total_sources = 0
 for unit in units:
     req = pathlib.Path(unit["request"])
     unit_name = req.parent.name
@@ -94,38 +95,63 @@ for unit in units:
         raise SystemExit(f"error: {unit_name} uses unexpected axioms: {axioms!r}")
 
     # Bind the receipt to the sources it claims to cover. Without this, the
-    # checked-in receipts are an unvalidated artifact: a kernel could be
-    # edited and the stale receipt would still satisfy the status/taint/axiom
-    # checks above. We verify `sources[].sha256` and `request_sha256`, both of
-    # which an independent re-run reproduces exactly.
+    # checked-in receipts are an unvalidated artifact: a kernel could be edited
+    # and the stale receipt would still satisfy the status/taint/axiom checks
+    # above.
+    #
+    # Schema: receipt `sources[]` entries carry `relative_path` (NOT `path`),
+    # resolved against the request's `compilation.source_root`, which is itself
+    # relative to the request.json directory. An earlier version of this gate
+    # looked for a `path` key, matched nothing, and so passed vacuously while
+    # printing a reassuring message -- hence the explicit "verified 0 sources"
+    # failure below. A gate that cannot prove it checked something is not a
+    # gate.
     #
     # Deliberately NOT `capture_sha256`: two runs over byte-identical sources
-    # produce different capture digests, so gating on it would flake. Note
-    # `request_sha256` is over Anneal's canonical encoding, not the raw file
-    # bytes, so it is only meaningful as a receipt-to-receipt comparison.
-    for src in data.get("sources", []) or []:
-        rel = src.get("path")
+    # produce different capture digests, so gating on it would flake.
+    req_abs = (batch_path.parent / req).resolve()
+    rq = json.loads(req_abs.read_text())
+    src_root = (
+        req_abs.parent / rq.get("compilation", {}).get("source_root", ".")
+    ).resolve()
+
+    checked = 0
+    for src in data.get("sources") or []:
+        rel = src.get("relative_path")
         want = src.get("sha256")
         if not rel or not want:
-            continue
-        p = (repo_root / rel).resolve()
+            raise SystemExit(
+                f"error: {unit_name} receipt has a sources[] entry without "
+                f"relative_path/sha256: {src!r} -- schema changed, update "
+                "this gate rather than skipping the entry"
+            )
+        p = (src_root / rel).resolve()
         if not p.is_file():
             raise SystemExit(
                 f"error: {unit_name} receipt names a source that no longer "
-                f"exists: {rel}"
+                f"exists: {p}"
             )
         got = hashlib.sha256(p.read_bytes()).hexdigest()
         if got != want:
             raise SystemExit(
-                f"error: {unit_name} receipt is STALE — {rel} has changed "
-                f"since the proof ran (recorded {want[:16]}…, on disk "
-                f"{got[:16]}…). Re-run verification; do not ship a receipt "
+                f"error: {unit_name} receipt is STALE -- {rel} has changed "
+                f"since the proof ran (recorded {want[:16]}..., on disk "
+                f"{got[:16]}...). Re-run verification; do not ship a receipt "
                 "that does not cover the shipped source."
             )
+        checked += 1
+
+    if checked == 0:
+        raise SystemExit(
+            f"error: {unit_name} receipt declared no verifiable sources. "
+            "Refusing to report a source-digest check that verified nothing."
+        )
+    total_sources += checked
 
 print(
     f"      All {len(units)}/{expected_units} Anneal Receipt v3 files verified "
-    "with taint_reasons=[] and source digests matching the working tree."
+    f"with taint_reasons=[]; {total_sources} source digest(s) match the "
+    "working tree."
 )
 PY
 else

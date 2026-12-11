@@ -32,7 +32,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  ANNEAL_VERSION: v0.2.0-alpha.17
+  # Bare semver, no `v` prefix: this is a crates.io version, not a git tag.
+  ANNEAL_VERSION: 0.2.0-alpha.17
 
 jobs:
   verify-lean:
@@ -58,10 +59,24 @@ jobs:
             ~/.cache/anneal
           key: ${{ runner.os }}-anneal-${{ env.ANNEAL_VERSION }}-v1
 
+      # Install from crates.io, NOT from the git tag. Upstream
+      # google/anneal#1016: the `anneal-v0.2.0-alpha.17` git tag ships an
+      # all-zero exocrate archive pin (digest + URL), while the crates.io
+      # package is stamped with the real values before publication.
+      # cargo-anneal refuses a remote download when REMOTE_ARCHIVE == [0;32],
+      # so a git-tag install can NEVER provision a toolchain -- `cargo anneal
+      # setup` fails with "the alpha archive has not been pinned" and tells you
+      # to build one with nix. docs/alpha.md is explicit that the published
+      # path is `cargo install --locked cargo-anneal@<version>` and that `main`
+      # deliberately stays at 0.0.0-dev with a zeroed digest.
+      #
+      # Verified 2026-12-11: the crates.io build provisions toolchain
+      # 0efaaad12bcfdc50a… , byte-identical to the one that produced the
+      # committed receipts, so this introduces no toolchain_identity churn.
       - name: Install cargo-anneal & provision pinned rustc + Lean 4 toolchain
         run: |
           if ! command -v cargo-anneal >/dev/null 2>&1; then
-            cargo install --git https://github.com/google/anneal --tag "anneal-${ANNEAL_VERSION}" cargo-anneal
+            cargo install --locked "cargo-anneal@${ANNEAL_VERSION}"
           fi
           cargo anneal setup
 

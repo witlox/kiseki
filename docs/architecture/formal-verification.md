@@ -221,7 +221,7 @@ Authoring `Spec.lean` directly from `specs/invariants.md` and Kiseki's ADRs — 
 Install `cargo-anneal` (`v0.2.0-alpha.17`) on Linux x86_64 (requires `bwrap` / `bubblewrap` and `python3`) and provision the pinned toolchain once:
 
 ```bash
-cargo install --git https://github.com/google/anneal --tag anneal-v0.2.0-alpha.17 cargo-anneal
+cargo install --locked cargo-anneal@0.2.0-alpha.17
 cargo anneal setup
 ```
 

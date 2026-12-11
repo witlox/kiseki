@@ -135,7 +135,7 @@ verification/
 1. Linux x86_64 with `bwrap` (`bubblewrap`) and `python3` installed for Anneal's ExecSeal Tier 1 sandbox and receipt/axiom auditing.
 2. Install `cargo-anneal` (`v0.2.0-alpha.17`) and provision its pinned `rustc` + Lean 4.35.0 toolchain (including `leanexport` and `nanoda_bin`):
    ```bash
-   cargo install --git https://github.com/google/anneal --tag anneal-v0.2.0-alpha.17 cargo-anneal
+   cargo install --locked cargo-anneal@0.2.0-alpha.17
    cargo anneal setup
    ```
 
