@@ -108,6 +108,12 @@
   - [ADR-041: Raft Transport — Shard Multiplexing](decisions/adr/041-raft-transport-shard-multiplexing.md)
   - [ADR-042: Native Gateway Data Service](decisions/adr/042-native-gateway-data-service.md)
   - [ADR-043: System Library FFI Policy](decisions/adr/043-system-library-ffi.md)
+  - [ADR-044: Convergent Encryption for Dedup](decisions/adr/044-convergent-encryption-for-dedup.md)
+  - [ADR-045: Tiered Namespaces & Per-Class Quotas](decisions/adr/045-tiered-namespaces-and-per-class-quotas.md)
+  - [ADR-046: Write Coalescing (Rejected)](decisions/adr/046-write-coalescing-batched-commit.md)
+  - [ADR-047: Decoupled Write Acknowledgment](decisions/adr/047-decoupled-write-ack.md)
+  - [ADR-048: Slab-EC Compactor](decisions/adr/048-slab-ec-compactor.md)
+  - [ADR-049: Cluster Device Inventory & Metadata Placement](decisions/adr/049-cluster-device-inventory-and-metadata-placement.md)
 
 # Background
 

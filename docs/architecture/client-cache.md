@@ -164,3 +164,14 @@ Any local cache error bypasses to canonical unconditionally (I-CC7):
 | `KISEKI_CACHE_DIR` | `/tmp/kiseki-cache` | L2 pool directory on local NVMe |
 | `KISEKI_CACHE_L2_MAX` | 50 GB | Maximum L2 cache size in bytes |
 | `KISEKI_CACHE_POOL_ID` | (generated) | Adopt an existing pool (for staging handoff) |
+
+---
+
+## Formal verification
+
+Cache read admission (`I-CC1`), metadata TTL freshness (`I-CC3`, `I-CC5`),
+disconnect and crypto-shred wipe triggers (`I-CC6`, `I-CC12`), compliance
+`CacheMode` overrides (`I-CC10`), and staging bounds are formally verified
+on `crates/kiseki-client/src/client_cache_kernel.rs` via
+`inplace_client_cache_kernel` — see
+[Formal Verification (Lean 4)](formal-verification.md).

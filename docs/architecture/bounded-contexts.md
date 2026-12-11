@@ -55,7 +55,7 @@ on refcounts and retention holds.
 | I-C2b | A chunk is not GC'd while a retention hold is active |
 | I-C3 | Chunks are placed according to affinity policy from the referencing view descriptor |
 | I-C4 | Durability strategy is per affinity pool (EC default, N-copy replication available) |
-| I-C5 | Pool writes rejected at Critical threshold (SSD 85%, HDD 92%); ENOSPC at Full |
+| I-C5 | Client placements rejected at Critical threshold (NVMe 85%, HDD 92%), reserving `[Critical, ReadOnly)` headroom for internal slab compaction & EC repair; all writes blocked at ReadOnly (NVMe 92%, HDD 97%); ENOSPC at Full (NVMe 97%, HDD 99%) |
 | I-C6 | EC parameters are immutable per pool; `SetPoolDurability` applies to new chunks only |
 | I-C7 | All chunk data writes are aligned to device physical block size (ADR-029) |
 | I-C8 | Allocation bitmap is ground truth; free-list is a derived cache rebuilt on startup |
@@ -233,3 +233,13 @@ depends on `kiseki-advisory`.
 | Key Management | Gateway, Native Client | Tenant KEK (wrapping) |
 | View Materialization | Gateway, Native Client | Materialized view state |
 | Chunk Storage | View, Native Client | Chunk data (encrypted) |
+
+---
+
+## Machine-checked invariant proofs
+
+Every bounded context's decision kernels and cross-context state-machine
+protocols are formally verified in Lean 4 via `make verify-lean`. See
+[Formal Verification (Lean 4)](formal-verification.md) for the mapping of
+all 19 invariant families to their Anneal MIR units and Lean 4 distributed
+protocol models.

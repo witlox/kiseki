@@ -1,7 +1,16 @@
 # Kiseki
 
-Distributed storage system for HPC/AI workloads. 20 production Rust
-crates (+ 1 BDD-test crate), 41 ADRs, 140 invariants.
+Distributed storage system for HPC/AI workloads. 22 production Rust
+crates (+ 2 test-only crates: `kiseki-acceptance`, `kiseki-profile`),
+49 ADRs, 185 invariants across 19 families.
+
+Formal verification (`verification/`, `make verify-lean`): 24 in-place
+Anneal (`cargo-anneal v0.2.0-alpha.17`) MIR units verifying 153 live
+production Rust functions (`0` duplicated `.rs` files in `verification/`,
+`0 sorry`, `taint_reasons: []`) + 5 mechanized Lean 4.35.0 distributed
+protocol and crash-recovery modules (24 constructive theorems replayed
+through `nanoda_bin`) covering all 19 invariant families. See
+`docs/architecture/formal-verification.md`.
 
 BDD acceptance: 321 scenarios. CI green: 320 pass + 1 `@flaky`
 (retried 2× via cucumber `retry_filter`). Two scenarios currently
@@ -52,10 +61,11 @@ per-node loss window.
 
 ## Language
 
-- Core: Rust (20 production crates + kiseki-acceptance test crate)
-- Boundary: gRPC / protobuf (4 service definitions)
-- Client bindings: Rust native + C FFI, Python (PyO3), C++ wrapper
+- Core: Rust (22 production crates + `kiseki-acceptance` & `kiseki-profile` test crates)
+- Boundary: gRPC / protobuf (service definitions in `specs/architecture/proto/kiseki/v1/`)
+- Client bindings: Rust native + C FFI (`kiseki-client`, `kiseki-fuse`), Python (PyO3), C++ wrapper
 - Crypto: FIPS 140-2/3 validated (aws-lc-rs, AES-256-GCM, HKDF-SHA256)
+- Formal proofs: Lean 4.35.0 + Anneal MIR (`verification/`)
 
 ## Workflow
 
@@ -65,7 +75,7 @@ Diamond workflow via `.claude/CLAUDE.md`. Role definitions in `.claude/roles/`.
 
 1. `specs/ubiquitous-language.md` — domain terms (read first, always)
 2. `specs/domain-model.md` — 8 bounded contexts and relationships
-3. `specs/invariants.md` — 140 invariants (the rules)
+3. `specs/invariants.md` — 185 invariants across 19 families (the rules)
 4. `specs/architecture/module-graph.md` — crate/package structure
 5. `specs/architecture/api-contracts.md` — per-context interfaces
 6. `specs/architecture/enforcement-map.md` — invariant → code location
@@ -87,5 +97,5 @@ Diamond workflow via `.claude/CLAUDE.md`. Role definitions in `.claude/roles/`.
 
 ## Pre-commit
 
-Run `make` before committing (once a Makefile exists).
-`cargo fmt --check && cargo clippy -- -D warnings && cargo test`
+Run `make` (`make verify` = fmt-check + clippy + Tier 1 tests + `arch-check`) before committing.
+When modifying verified `*_kernel.rs` modules, C-FFI entrypoints, or `verification/`, also run `make verify-lean`.

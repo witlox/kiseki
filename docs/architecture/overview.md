@@ -7,13 +7,13 @@ pluggable HPC transports (CXI/Slingshot, InfiniBand, RoCEv2).
 
 ## Workspace structure
 
-The codebase is a single Rust workspace with 22 crates (20 production
+The codebase is a single Rust workspace with 24 crates (22 production
 + 2 test-only):
 
 | Crate | Purpose |
 |---|---|
-| `kiseki-common` | Shared types, HLC, identifiers, errors |
-| `kiseki-proto` | Generated protobuf/gRPC code |
+| `kiseki-common` | Shared types, HLC, identifiers, errors, verified scalar kernels |
+| `kiseki-proto` | Generated protobuf/gRPC code and Native Gateway decision kernel |
 | `kiseki-tracing` | OpenTelemetry tracing helpers (span macros, exporter glue) |
 | `kiseki-crypto` | FIPS AEAD (AES-256-GCM), envelope encryption, tenant KMS providers |
 | `kiseki-raft` | Shared Raft config, redb log store, TCP transport |
@@ -24,8 +24,10 @@ The codebase is a single Rust workspace with 22 crates (20 production
 | `kiseki-chunk-cluster` | Cross-node chunk replication: gRPC fabric peers, EC fan-out, scrub (Phase 16) |
 | `kiseki-composition` | Composition context: namespace, refcount, multipart, persistent CompositionStore (ADR-040) |
 | `kiseki-view` | View materialization: stream processors, MVCC pins |
-| `kiseki-gateway` | Protocol gateway: NFSv3/v4.1, pNFS Flex Files (ADR-038/039), S3 |
-| `kiseki-client` | Native client: FUSE, transport selection, client-side cache, pooled NFSv3/v4 clients |
+| `kiseki-gateway` | Protocol gateway: Native gRPC/TCP/CXI (ADR-042), NFSv3/v4.1, pNFS Flex Files (ADR-038/039), S3 |
+| `kiseki-fuse-sys` | Low-level FFI bindings to `libfuse3` (`fuse_lowlevel.h`, ADR-043) |
+| `kiseki-fuse` | Safe Rust FUSE session, reply discipline, async bridge, zeroization, watchdog (ADR-043) |
+| `kiseki-client` | Native client: FUSE mount, C FFI, transport selection, client-side cache, pooled NFSv3/v4 clients |
 | `kiseki-keymanager` | System key manager with Raft HA |
 | `kiseki-audit` | Append-only audit log with per-tenant shards |
 | `kiseki-advisory` | Workflow advisory: hints, telemetry, budgets (ADR-020/021) |
@@ -135,3 +137,13 @@ data path. Advisory failures never block data-path operations (I-WA2).
 | `kiseki-client-fuse` | Native client with FUSE | Compute nodes |
 | `kiseki-control` | Control plane | Management network (3+ instances) |
 | `kiseki-keyserver` | System key manager (Raft HA) | Dedicated cluster (3-5 nodes) |
+
+## Formal verification
+
+Core decision kernels, C-FFI memory boundaries, and distributed protocol
+state machines across all 19 invariant families are formally verified with
+[Anneal](https://github.com/google/anneal) (`rustc` MIR capture) and
+**Lean 4** (`make verify-lean`), with zero code duplication between
+`crates/` and `verification/`. See
+[Formal Verification (Lean 4)](formal-verification.md) for the full
+verification architecture and theorem inventory.

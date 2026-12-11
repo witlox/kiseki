@@ -110,6 +110,22 @@ spiffe://kiseki.example.com/tenant/{org_id}/project/{project_id}/workload/{workl
 The SPIFFE ID maps directly to the tenant hierarchy
 (organization/project/workload).
 
+### Canonical SAN hardening (`I-Auth3`, `I-NG4`)
+
+SPIFFE URI SAN parsing (`kiseki-transport::spiffe` and
+`kiseki-gateway::native::canonical_san`, backed by the formally verified
+`kiseki-common::spiffe_san_kernel`) enforces:
+
+- **Unique tenant SAN**: A workload certificate must carry **exactly one**
+  tenant SPIFFE URI SAN (`tenant_san_count == 1`); certificates with zero or
+  multiple tenant SANs are rejected.
+- **Non-empty trust domain and path**: Lowercase ASCII trust domain and
+  non-empty path segments.
+- **RFC 3986 percent-decode hardening**: Rejects percent-encoded path
+  separators (`%2F`, `%5C`), NUL (`%00`), ASCII control/non-ASCII bytes, and
+  percent-encoded unreserved characters (preventing case-evasion smuggling).
+  See [Formal Verification (Lean 4)](../architecture/formal-verification.md).
+
 ### SPIRE integration
 
 SPIRE (the SPIFFE Runtime Environment) handles certificate issuance and

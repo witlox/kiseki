@@ -4,6 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/witlox/kiseki/actions/workflows/ci.yml"><img src="https://github.com/witlox/kiseki/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/witlox/kiseki/actions/workflows/formal-verification.yml"><img src="https://github.com/witlox/kiseki/actions/workflows/formal-verification.yml/badge.svg" alt="Formal Verification"></a>
   <a href="https://codecov.io/gh/witlox/kiseki"><img src="https://codecov.io/gh/witlox/kiseki/branch/main/graph/badge.svg" alt="Coverage"></a>
   <a href="https://github.com/witlox/kiseki/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License"></a>
   <a href="https://github.com/witlox/kiseki"><img src="https://img.shields.io/badge/rust-stable-orange.svg" alt="Rust"></a>
@@ -22,6 +23,7 @@ Distributed storage system for HPC/AI workloads. Kiseki (軌跡 — *trajectory*
 - **HPC fabric-first** — Slingshot CXI, InfiniBand, RoCEv2 with automatic failover to TCP+TLS. GPU-direct for NVIDIA and AMD.
 - **Client-side caching** — two-tier (L1 memory + L2 NVMe) cache with staging API for training datasets. Slurm and Lattice integration.
 - **Raft per shard** — independent consensus groups, dynamic membership, persistent log, automatic split at threshold
+- **Formally verified invariants** — 24 in-place [Anneal](https://github.com/google/anneal) MIR units (153 live Rust functions, zero code duplication) and 5 mechanized Lean 4 distributed protocol & crash-recovery proofs across all 19 invariant families
 
 ## Architecture
 
@@ -127,6 +129,7 @@ kiseki-client cache --stats
 | **Observability** | Prometheus metrics, structured tracing, OpenTelemetry/Jaeger |
 | **Admin UI** | Web dashboard (HTMX + Chart.js), 3-hour metric history, alerts |
 | **Federation** | Async cross-site replication, data residency enforcement |
+| **Formal Verification** | Lean 4 + Anneal proofs over live compiled Rust MIR & distributed state machines (`0 sorry`) |
 
 ## Documentation
 
@@ -140,10 +143,10 @@ mdbook serve  # http://localhost:3000
 |---------|----------|
 | [User Guide](https://witlox.github.io/kiseki/guide/getting-started.html) | Getting started, S3, NFS, FUSE, Python SDK, client cache |
 | [Administration](https://witlox.github.io/kiseki/admin/deployment.html) | Deployment, configuration, monitoring, backup, key management |
-| [Architecture](https://witlox.github.io/kiseki/architecture/overview.html) | System design, bounded contexts, data flow, encryption, Raft |
+| [Architecture](https://witlox.github.io/kiseki/architecture/overview.html) | System design, bounded contexts, data flow, encryption, Raft, Lean 4 formal verification |
 | [Security](https://witlox.github.io/kiseki/security/model.html) | Security model, STRIDE analysis, authentication, tenant isolation |
 | [API Reference](https://witlox.github.io/kiseki/api/grpc.html) | gRPC, REST, CLI, environment variables |
-| [Decisions](https://witlox.github.io/kiseki/decisions/index.html) | 41 Architecture Decision Records |
+| [Decisions](https://witlox.github.io/kiseki/decisions/index.html) | 49 Architecture Decision Records |
 | [Performance](https://witlox.github.io/kiseki/performance/) | Local profile-driver matrix and GCP perf-cluster results |
 
 ## Development
@@ -169,6 +172,9 @@ cd tests/e2e && pytest -ra
 # Lint
 cargo fmt --check && cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo deny check
+
+# Formal verification (24 in-place Anneal MIR units + 5 Lean 4 protocol proofs)
+make verify-lean
 ```
 
 ## License

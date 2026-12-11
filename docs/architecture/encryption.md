@@ -180,3 +180,16 @@ envelope has structurally separated:
 
 Compaction operates on headers only and never decrypts tenant-encrypted
 payloads (I-O2).
+
+---
+
+## Formal verification
+
+Key rotation epoch windows (`I-K6`), strictly monotonic epoch progression,
+atomic DEK re-wrap completion (`I-K20`), compliance-gated crypto-shredding
+(`I-K5`, `I-C2b`), `DedupPolicy` ceiling admission (`I-K10`, `I-X2`,
+[ADR-044](../decisions/adr/044-convergent-encryption-for-dedup.md)), and
+KMS circuit-breaker transitions are verified directly on
+`crates/kiseki-crypto/src/key_epoch_dedup_kernel.rs` via
+`inplace_key_epoch_dedup_kernel` — see
+[Formal Verification (Lean 4)](formal-verification.md).

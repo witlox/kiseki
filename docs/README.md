@@ -57,18 +57,25 @@ replication, and caching transparently.
   advisory path is side-by-side with the data path -- it never blocks or
   delays data operations.
 
+- **Formal verification (Lean 4 + Anneal)** -- 24 in-place MIR verification
+  units prove total correctness, overflow freedom, and memory/FFI safety
+  across 153 live production Rust functions with zero duplicated `.rs`
+  files, complemented by 5 mechanized Lean 4 distributed protocol and
+  crash-recovery models covering all 19 invariant families -- see
+  [Formal Verification (Lean 4)](architecture/formal-verification.md).
+
 ## Architecture at a Glance
 
-Kiseki is a single-language Rust system organized as 20 production
-crates in a Cargo workspace, plus 2 test-only crates (total 22):
+Kiseki is a single-language Rust system organized as 22 production
+crates in a Cargo workspace, plus 2 test-only crates (total 24):
 
 | Layer | Crates |
 |-------|--------|
 | Foundation | `kiseki-common`, `kiseki-proto`, `kiseki-crypto`, `kiseki-transport`, `kiseki-tracing` |
 | Data path | `kiseki-log`, `kiseki-block`, `kiseki-chunk`, `kiseki-chunk-cluster`, `kiseki-composition`, `kiseki-view` |
 | Backup / DR | `kiseki-backup` (ADR-016: FS + S3 backends, AES-GCM-sealed snapshots) |
-| Protocol | `kiseki-gateway` (NFS + S3) |
-| Client | `kiseki-client` (FUSE, FFI, Python via PyO3) |
+| Protocol | `kiseki-gateway` (Native gRPC/TCP/CXI, NFSv3/v4.1/pNFS, S3) |
+| Client | `kiseki-client` (FUSE, C FFI, Python via PyO3), `kiseki-fuse`, `kiseki-fuse-sys` |
 | Infrastructure | `kiseki-raft`, `kiseki-keymanager`, `kiseki-audit`, `kiseki-advisory`, `kiseki-control` |
 | Integration | `kiseki-server` |
 | Test-only | `kiseki-acceptance` (BDD/cucumber), `kiseki-profile` (perf-driver) |
@@ -105,3 +112,4 @@ Four binaries are produced:
 - [FUSE Mount](guide/fuse-mount.md) -- native client mount
 - [Python SDK](guide/python-sdk.md) -- PyO3 bindings
 - [Client Cache & Staging](guide/client-cache.md) -- ADR-031 cache modes
+- [Formal Verification (Lean 4)](architecture/formal-verification.md) -- Anneal MIR & Lean 4 protocol proofs

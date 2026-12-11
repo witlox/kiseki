@@ -51,7 +51,13 @@ All architectural decisions are recorded as ADRs in
 | [ADR-040](adr/040-persistent-metadata-stores.md) | Persistent Metadata Stores (CompositionStore, ViewStore) | Accepted |
 | [ADR-041](adr/041-raft-transport-shard-multiplexing.md) | Raft Transport — Shard Multiplexing on a Single Node Port | Accepted |
 | [ADR-042](adr/042-native-gateway-data-service.md) | Native Gateway Data Service — gRPC data-plane for native clients | Accepted |
-| [ADR-043](adr/043-system-library-ffi.md) | System Library FFI Policy (libfuse 3.x adoption) | Proposed |
+| [ADR-043](adr/043-system-library-ffi.md) | System Library FFI Policy (libfuse 3.x adoption) | Accepted |
+| [ADR-044](adr/044-convergent-encryption-for-dedup.md) | Convergent Encryption for Content-Addressed Dedup | Accepted |
+| [ADR-045](adr/045-tiered-namespaces-and-per-class-quotas.md) | Tiered Namespaces, Per-Class Quotas, and Placement Steering | Proposed |
+| [ADR-046](adr/046-write-coalescing-batched-commit.md) | Write Coalescing — Batched Raft Commit (W1) | Rejected |
+| [ADR-047](adr/047-decoupled-write-ack.md) | Decoupled Write Acknowledgment — Quorum-Durable Intent + Async Raft Ordering | Proposed |
+| [ADR-048](adr/048-slab-ec-compactor.md) | Slab-EC Compactor — Amortise EC Fan-Out Across Writes | Proposed |
+| [ADR-049](adr/049-cluster-device-inventory-and-metadata-placement.md) | Cluster-Side Device Inventory and Per-Tier Metadata Placement | Proposed |
 
 ---
 
@@ -93,6 +99,7 @@ What else was evaluated and why it was rejected.
 - ADR-003: HKDF-based DEK derivation (not per-chunk storage)
 - ADR-011: Crypto-shred cache invalidation TTL
 - ADR-028: External tenant KMS providers (Vault, KMIP, AWS KMS, PKCS#11)
+- ADR-044: Convergent encryption for content-addressed dedup
 
 ### Consensus and replication
 - ADR-007: System key manager HA via Raft
@@ -102,6 +109,8 @@ What else was evaluated and why it was rejected.
 - ADR-034: Shard merge mechanism
 - ADR-036: LogOps trait — shard management and consumer watermarks
 - ADR-041: Raft transport — shard multiplexing on a single node port
+- ADR-046: Write coalescing — batched Raft commit (rejected after measurement)
+- ADR-047: Decoupled write acknowledgment — quorum-durable intent + async Raft ordering
 
 ### Storage
 - ADR-005: Erasure coding and chunk durability
@@ -109,6 +118,9 @@ What else was evaluated and why it was rejected.
 - ADR-029: Raw block device allocator
 - ADR-030: Dynamic small-file placement
 - ADR-040: Persistent metadata stores (CompositionStore, ViewStore)
+- ADR-045: Tiered namespaces, per-class quotas, and placement steering
+- ADR-048: Slab-EC compactor
+- ADR-049: Cluster-side device inventory and per-tier metadata placement
 
 ### Protocols and access
 - ADR-008: Native client fabric discovery
@@ -119,6 +131,7 @@ What else was evaluated and why it was rejected.
 - ADR-032: Async GatewayOps
 - ADR-038: pNFS layout and DS subprotocol
 - ADR-039: Flexible Files mirror-list encoding
+- ADR-042: Native gateway data service (gRPC, TCP-framed, CXI)
 
 ### Operations
 - ADR-015: Observability contract
@@ -134,10 +147,9 @@ What else was evaluated and why it was rejected.
 ### Client
 - ADR-031: Client-side cache
 
-### Testing
+### Testing and formal verification
 - ADR-037: Test infrastructure — Raft harness and subsystem trait boundaries
+- [Formal Verification (Lean 4)](../architecture/formal-verification.md): 24 in-place Anneal MIR units + 5 Lean 4 distributed protocol proofs across all 19 invariant families
 
 ### Build and packaging
 - ADR-043: System library FFI policy (libfuse 3.x adoption rules)
-
-### Routing

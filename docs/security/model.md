@@ -352,7 +352,7 @@ Systematic analysis of Kiseki's attack surfaces using the
 | Advisory hint flooding | Workflow advisory | Per-workload hint budget (hints/sec, concurrent workflows). Budget exceeded → local degradation only. Advisory isolated from data path (I-WA2). | I-WA7, I-WA16, I-WA17 |
 | Connection pool exhaustion | Transport | `max_per_endpoint` connection cap. Circuit breaker trips after threshold failures. FabricSelector falls back to TCP. | Transport health |
 | Disk exhaustion (metadata) | System NVMe | ADR-030 dynamic inline threshold. Soft limit → threshold reduction. Hard limit → threshold floor + alert via out-of-band gRPC. | I-SF1, I-SF2 |
-| Disk exhaustion (data) | Device pools | Per-pool capacity thresholds (Warning/Critical/Full). Writes rejected at Critical. Pool rebalancing. | I-C5 |
+| Disk exhaustion (data) | Device pools | Per-pool 5-state capacity thresholds (Healthy/Warning/Critical/ReadOnly/Full). Client placements rejected at Critical while reserving internal compaction/repair headroom; all writes blocked at ReadOnly; ENOSPC at Full. | I-C5 |
 | Cache exhaustion (client) | Client NVMe | Per-process `max_cache_bytes`. Per-node `max_node_cache_bytes` (80% of filesystem). Disk-pressure backstop at 90%. | ADR-031 §8 |
 | Audit log backpressure | Audit | Safety valve: if audit export stalls >24h, data GC proceeds with documented gap. Per-tenant configurable backpressure mode. | I-A5 |
 | Shard split storm | Log | Exponential backoff per shard (2h floor, 24h cap). Cluster-wide concurrent migrations bounded by `max(1, num_nodes/10)`. | I-SF4 |
@@ -383,3 +383,39 @@ Systematic analysis of Kiseki's attack surfaces using the
 Both residual risks have documented mitigations:
 1. NFS AUTH_SYS → deploy Kerberos or restrict to trusted networks
 2. NVMe FTL data remanence → deploy OPAL/SED with per-boot key rotation
+
+---
+
+## Formally verified security boundaries
+
+Security-critical decision kernels and memory boundaries are machine-checked
+in **Lean 4** against compiled Rust MIR via
+[Anneal](https://github.com/google/anneal) (`make verify-lean`):
+
+- **Tenant & admin isolation** (`inplace_tenant_policy_kernel`): 128-bit
+  `TenantId` matching (`I-T1`), `AccessRequest` state-machine & TTL expiry
+  (`I-T4`), hierarchical quota admission (`I-T2`), and compliance compression
+  & staleness floors (`I-K9`, `I-K14`).
+- **Key lifecycle & audit scoping** (`inplace_key_epoch_dedup_kernel`,
+  `inplace_audit_policy_kernel`): rotation epoch windows (`I-K6`),
+  compliance-gated crypto-shredding (`I-K5`, `I-C2b`), `DedupPolicy` ceiling
+  admission (`I-K10`), coherent tenant audit export (`I-A2`), and
+  cluster-admin tenant anonymization (`I-A3`).
+- **SPIFFE SAN & gateway security** (`inplace_spiffe_san_kernel`,
+  `inplace_pnfs_security_kernel`, `inplace_native_gateway_kernel`): RFC 3986
+  percent-decode smuggling rejection & unique tenant SAN enforcement
+  (`I-Auth3`, `I-NG4`), dual-opt-in NFS plaintext gate & `fh4` MAC/expiry
+  validation (`I-PN1`, `I-PN7`), trusted-compute dual opt-in (`I-NG15`), and
+  CXI pre-decode DoS bounds.
+- **Advisory covert-channel & oracle defenses**
+  (`inplace_advisory_telemetry_budget_kernel`,
+  `inplace_advisory_workflow_policy_kernel`): `k >= 5` telemetry anonymity
+  (`I-WA5`), uniform `SCOPE_NOT_FOUND` anti-oracle (`I-WA6`), and payload
+  size & retry-delay bucketing (`I-WA15`).
+- **FUSE zeroization & C-FFI memory safety** (`inplace_fuse_safety_kernel`,
+  `inplace_client_ffi_kernel`): `ZeroOnCancel` drop zeroization (`I-FUSE-5`),
+  null/slice pointer guards (`I-B2`, `I-B4`), and `CallerMemory` disjointness
+  frame laws ([ADR-043](../decisions/adr/043-system-library-ffi.md)).
+
+See [Formal Verification (Lean 4)](../architecture/formal-verification.md)
+for the complete theorem inventory.

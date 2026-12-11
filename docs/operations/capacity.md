@@ -144,10 +144,10 @@ to account for SSD/NVMe GC pressure at high fill levels (ADR-024):
 
 | State | NVMe/SSD | HDD | Behavior |
 |-------|----------|-----|----------|
-| Healthy | 0-75% | 0-85% | Normal writes, background rebalance |
-| Warning | 75-85% | 85-92% | Log warning, emit telemetry |
-| Critical | 85-92% | 92-97% | Reject new placements, advisory backpressure |
-| ReadOnly | 92-97% | 97-99% | In-flight writes drain, no new writes |
+| Healthy | 0-75% | 0-85% | Normal client and internal writes, background rebalance |
+| Warning | 75-85% | 85-92% | Log warning, emit telemetry; client and internal writes accepted |
+| Critical | 85-92% | 92-97% | Reject new client placements (`accepts_client_placements = false`), advisory backpressure; internal slab compaction and EC repair writes still accepted (`accepts_internal_writes = true`, ADR-048) |
+| ReadOnly | 92-97% | 97-99% | Reject both client and internal writes; in-flight operations drain only |
 | Full | 97-100% | 99-100% | ENOSPC to clients |
 
 ### Why NVMe/SSD thresholds are lower

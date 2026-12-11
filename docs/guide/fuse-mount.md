@@ -14,11 +14,20 @@ feature:
 cargo build --release --bin kiseki-client-fuse --features fuse
 ```
 
-This requires the `fuser` crate, which depends on the FUSE kernel module
-being available on the host:
+This builds `kiseki-fuse` and `kiseki-fuse-sys` against `libfuse3`
+(`fuse_lowlevel.h`, see [ADR-043](../decisions/adr/043-system-library-ffi.md)),
+which requires the FUSE 3 headers/library and `libclang` (for `bindgen`) on
+the build host:
 
-- **Linux**: install `fuse3` or `libfuse3-dev`
-- **macOS**: install [macFUSE](https://osxfuse.github.io/)
+- **Linux (Debian/Ubuntu)**: `apt-get install fuse3 libfuse3-dev libclang-dev pkg-config`
+- **Linux (Fedora/RHEL)**: `dnf install fuse3 fuse3-devel clang-libs pkgconf-pkg-config`
+
+The `kiseki-fuse` session wrapper enforces exactly-once `ReplySlot`
+finalization (`EIO` fallback on drop), panic/cancellation isolation with
+guaranteed `in_flight` slot release, `ZeroOnCancel` buffer zeroization,
+non-blocking `EAGAIN` backpressure, and bounded watchdog crash recovery
+(`I-FUSE-1..8`, formally verified in `inplace_fuse_safety_kernel` -- see
+[Formal Verification (Lean 4)](../architecture/formal-verification.md)).
 
 ## Mounting
 

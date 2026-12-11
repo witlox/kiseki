@@ -142,4 +142,4 @@ status for the selector's failover decisions.
 | I-K2 | All data on the wire is TLS-encrypted (or pre-encrypted chunks over CXI) |
 | I-K13 | mTLS with Cluster CA validation on every data-fabric connection |
 | I-Auth1 | Client certificate required on data fabric |
-| I-Auth3 | SPIFFE SVID validation via SAN matching |
+| I-Auth3 | SPIFFE SVID validation via SAN matching (RFC 3986 percent-decode & SAN uniqueness verified in `inplace_spiffe_san_kernel`; see [Formal Verification](formal-verification.md)) |

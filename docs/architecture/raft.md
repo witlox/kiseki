@@ -126,3 +126,16 @@ operation (I-O1).
 | Cross-site | Eventual consistency | Async replication via federation |
 | Writes | CP (no split-brain) | Raft majority commit (I-CS1) |
 | Reads | Bounded staleness | Per view descriptor, subject to compliance floor (I-CS2) |
+
+---
+
+## Formal verification
+
+Shard state admission, multi-consumer GC watermarks (`I-L4`, `I-O6`),
+split/merge triggers (`I-L6`, `I-L10..15`), voter-drain RF floor
+preservation (`I-N3`, `I-N5`, `I-SF3`), decoupled quorum durability
+(`ADR-047`, `I-L2`, `I-L5`), and out-of-order chunk refcount convergence
+(`I-C2`) are machine-checked in Lean 4 across `inplace_log_shard_kernel`,
+`inplace_shard_topology_kernel`, `inplace_split_merge_kernel`,
+`inplace_node_drain_kernel`, and `verification/protocols/` — see
+[Formal Verification (Lean 4)](formal-verification.md).
