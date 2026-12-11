@@ -93,6 +93,12 @@ impl Superblock {
     }
 
     /// Parse a superblock from bytes.
+    // clippy::too_many_lines (102/100) — a flat, sequential field-by-field
+    // decode of a fixed 4096-byte on-disk layout. Splitting it to satisfy a
+    // 2-line overage would scatter the byte-offset arithmetic across helpers
+    // and make the layout harder to check against `ADR-029`. The length is
+    // inherent to the format, not accidental complexity.
+    #[allow(clippy::too_many_lines)]
     pub fn from_bytes(buf: &[u8]) -> Result<Self, BlockError> {
         #[allow(clippy::cast_possible_truncation)] // SUPERBLOCK_SIZE is 4096, always fits in usize
         if buf.len() < SUPERBLOCK_SIZE as usize {

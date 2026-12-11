@@ -108,10 +108,10 @@ pub fn apply_policy(policy: &CachePolicy, requested_mode: Option<CacheMode>) -> 
     let allow_pinned = is_mode_allowed(policy, CacheMode::Pinned);
     let allow_organic = is_mode_allowed(policy, CacheMode::Organic);
     let allow_bypass = is_mode_allowed(policy, CacheMode::Bypass);
-    let def_mode = parse_mode(&policy.default_mode);
-    let def_code = mode_to_code(def_mode);
-    let def_ok = crate::client_cache_kernel::is_cache_mode_allowed(
-        def_code,
+    let default_mode_parsed = parse_mode(&policy.default_mode);
+    let default_code = mode_to_code(default_mode_parsed);
+    let default_allowed = crate::client_cache_kernel::is_cache_mode_allowed(
+        default_code,
         allow_pinned,
         allow_organic,
         allow_bypass,
@@ -133,8 +133,8 @@ pub fn apply_policy(policy: &CachePolicy, requested_mode: Option<CacheMode>) -> 
         policy.cache_enabled,
         req_code,
         req_ok,
-        def_code,
-        def_ok,
+        default_code,
+        default_allowed,
         allow_organic,
     );
     let mode = code_to_mode(eff_code);

@@ -85,8 +85,7 @@ pub fn open_or_init_device(
     size_bytes: u64,
 ) -> Result<Arc<dyn DeviceBackend>, BlockError> {
     let want_uring = std::env::var("KISEKI_IO_URING")
-        .ok()
-        .is_some_and(|v| !matches!(v.as_str(), "" | "0" | "false" | "FALSE"));
+        .is_ok_and(|v| !matches!(v.as_str(), "" | "0" | "false" | "FALSE"));
 
     #[cfg(feature = "io_uring")]
     if want_uring {

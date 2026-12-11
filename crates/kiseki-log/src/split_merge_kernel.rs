@@ -7,6 +7,26 @@
 //! Verified whole-crate in place under Anneal Profile v1 (`lean-miri`-bridged
 //! `CrateTheorem`).
 
+// Clippy allowances for this module. These `*_kernel.rs` modules exist solely
+// to be captured as MIR and proven by Anneal (`verification/inplace_*`), so
+// they are written for PROVABILITY, not concision. Each lint below asks for a
+// rewrite that changes the captured MIR, which either breaks the existing
+// `Proof.lean` or moves a proof obligation into a stdlib call the MIR model
+// would have to assume rather than prove.
+//
+//   - `if_same_then_else`: the identical arms are distinct cases of the rule.
+//     The chain lowers to a `switchInt` cascade with one basic block per case,
+//     which is what the proof case-splits on; `a || b || c` would lower to
+//     short-circuit operators instead.
+//   - `fn_params_excessive_bools`: kernel predicates take every policy input
+//     explicitly as flat scalars; grouping them into a struct introduces
+//     aggregate locals and field projections that Profile v1 models less
+//     directly than scalars.
+//
+// Module-level rather than per-function: every item here is proof-shaped, so
+// there is no ordinary code for a blanket allow to mask.
+#![allow(clippy::if_same_then_else, clippy::fn_params_excessive_bools)]
+
 /// Multi-dimensional mandatory shard split trigger (`I-L6`):
 /// fires if `delta_count >= max_deltas`, `byte_size >= max_bytes`, or
 /// write throughput breaches a configured positive `max_write_bps` ceiling.

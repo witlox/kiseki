@@ -207,7 +207,7 @@ async fn s2_2_reserved_set_pinned() {
 #[tokio::test(flavor = "multi_thread")]
 async fn s2_3_unreserved_set_not_encoded() {
     // Spot-check the corners.
-    for b in [b'A', b'Z', b'a', b'z', b'0', b'9', b'-', b'.', b'_', b'~'] {
+    for b in *b"AZaz09-._~" {
         assert!(
             is_unreserved(b),
             "RFC 3986 §2.3: '{}' MUST be classified unreserved",

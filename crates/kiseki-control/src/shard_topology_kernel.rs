@@ -6,6 +6,25 @@
 //! Verified whole-crate in place under Anneal Profile v1 (`lean-miri`-bridged
 //! `CrateTheorem`).
 
+// Clippy allowances for this module. These `*_kernel.rs` modules exist solely
+// to be captured as MIR and proven by Anneal (`verification/inplace_*`), so
+// they are written for PROVABILITY, not concision. Each lint below asks for a
+// rewrite that changes the captured MIR, which either breaks the existing
+// `Proof.lean` or moves a proof obligation into a stdlib call the MIR model
+// would have to assume rather than prove.
+//
+//   - `if_same_then_else`: the identical arms are distinct cases of the rule.
+//     The chain lowers to a `switchInt` cascade with one basic block per case,
+//     which is what the proof case-splits on; `a || b || c` would lower to
+//     short-circuit operators instead.
+//   - `cast_possible_truncation`: the cast is guarded by a preceding
+//     comparison that bounds the value below the target width, and that guard
+//     is precisely what the proof establishes. Clippy cannot see it.
+//
+// Module-level rather than per-function: every item here is proof-shaped, so
+// there is no ordinary code for a blanket allow to mask.
+#![allow(clippy::if_same_then_else, clippy::cast_possible_truncation)]
+
 /// Compute initial shard count `max(min(multiplier * active_nodes, shard_cap), shard_floor)`
 /// without `u32` overflow (`I-L10`, `ADR-033 §1`).
 #[must_use]

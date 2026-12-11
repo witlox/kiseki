@@ -143,9 +143,14 @@ impl TelemetryResponse {
 
         // Pick the smallest bucket that fits (formal kernel I-WA5 / I-WA15).
         let estimated_size = 64 + locality.len() * 8;
-        let size_bucket =
-            crate::telemetry_budget_kernel::select_telemetry_size_bucket(estimated_size as u64)
-                as usize;
+        // Checked rather than `as usize`: the kernel returns a u64 bucket, and
+        // on a 32-bit target a bare cast could truncate. Buckets are small
+        // constants so the fallback is unreachable in practice, but a checked
+        // conversion keeps that true by construction instead of by assumption.
+        let size_bucket = usize::try_from(
+            crate::telemetry_budget_kernel::select_telemetry_size_bucket(estimated_size as u64),
+        )
+        .unwrap_or(usize::MAX);
 
         Self {
             backpressure,

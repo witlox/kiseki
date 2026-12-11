@@ -5,6 +5,20 @@
 //! so `cargo-anneal` verifies every body in this module in place under
 //! Profile v1 (`lean-miri`-bridged `CrateTheorem`).
 
+// Clippy allowances for this module. These `*_kernel.rs` modules exist solely
+// to be captured as MIR and proven by Anneal (`verification/inplace_*`), so
+// they are written for PROVABILITY, not concision. Each lint below asks for a
+// rewrite that changes the captured MIR, which either breaks the existing
+// `Proof.lean` or moves a proof obligation into a stdlib call the MIR model
+// would have to assume rather than prove.
+//
+//   - `if_not_else`: the negated guard comes first deliberately — it is the
+//     rejecting branch, and swapping the arms reorders the captured MIR blocks.
+//
+// Module-level rather than per-function: every item here is proof-shaped, so
+// there is no ordinary code for a blanket allow to mask.
+#![allow(clippy::if_not_else)]
+
 /// Whether `offset + length` fits in `u64` without overflow (`offset + length <= u64::MAX`).
 #[must_use]
 pub const fn extent_end_fits(offset: u64, length: u64) -> bool {

@@ -5,6 +5,22 @@
 //! Formally verified via Anneal (`lean-miri` Profile v1 `CrateTheorem`) in
 //! `verification/inplace_client_cache_kernel/`.
 
+// Clippy allowances for this module. These `*_kernel.rs` modules exist solely
+// to be captured as MIR and proven by Anneal (`verification/inplace_*`), so
+// they are written for PROVABILITY, not concision. Each lint below asks for a
+// rewrite that changes the captured MIR, which either breaks the existing
+// `Proof.lean` or moves a proof obligation into a stdlib call the MIR model
+// would have to assume rather than prove.
+//
+//   - `fn_params_excessive_bools`: kernel predicates take every policy input
+//     explicitly as flat scalars; grouping them into a struct introduces
+//     aggregate locals and field projections that Profile v1 models less
+//     directly than scalars.
+//
+// Module-level rather than per-function: every item here is proof-shaped, so
+// there is no ordinary code for a blanket allow to mask.
+#![allow(clippy::fn_params_excessive_bools)]
+
 /// `CacheMode::Pinned` code (`ADR-031`).
 pub const CACHE_MODE_PINNED: u8 = 0;
 /// `CacheMode::Organic` code (`ADR-031`).
