@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../../crates/kiseki-log/src",
+    "crate_root": "shard_inline_threshold.rs",
+    "crate_name": "kiseki_log_shard_inline_threshold",
+    "edition": "2021",
+    "source_files": ["shard_inline_threshold.rs"]
+  },
+  "scope": {
+    "kind": "selected_unit",
+    "roots": ["compute_shard_inline_threshold"]
+  },
+  "proof": {
+    "source_root": ".",
+    "sources": [
+      { "module": "Spec", "path": "Spec.lean", "role": "specification" },
+      { "module": "Proof", "path": "Proof.lean", "role": "proof" }
+    ]
+  }
+}

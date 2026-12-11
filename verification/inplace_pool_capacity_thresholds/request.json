@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../../crates/kiseki-chunk/src",
+    "crate_root": "device.rs",
+    "crate_name": "kiseki_chunk_device",
+    "edition": "2021",
+    "source_files": ["device.rs"]
+  },
+  "scope": {
+    "kind": "selected_unit",
+    "roots": [
+      "CapacityThresholds::nvme",
+      "CapacityThresholds::hdd",
+      "CapacityThresholds::health"
+    ]
+  },
+  "proof": {
+    "source_root": ".",
+    "sources": [
+      { "module": "Spec", "path": "Spec.lean", "role": "specification" },
+      { "module": "Proof", "path": "Proof.lean", "role": "proof" }
+    ]
+  }
+}

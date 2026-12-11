@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "units": [
+    {
+      "id": "inplace_shard_inline_threshold",
+      "request": "inplace_shard_inline_threshold/request.json",
+      "receipt_out": "receipts/inplace_shard_inline_threshold.receipt.json"
+    },
+    {
+      "id": "inplace_pool_capacity_thresholds",
+      "request": "inplace_pool_capacity_thresholds/request.json",
+      "receipt_out": "receipts/inplace_pool_capacity_thresholds.receipt.json"
+    },
+    {
+      "id": "inplace_format_versioning",
+      "request": "inplace_format_versioning/request.json",
+      "receipt_out": "receipts/inplace_format_versioning.receipt.json"
+    },
+    {
+      "id": "kernel_core_invariants",
+      "request": "kernel_core_invariants/request.json",
+      "receipt_out": "receipts/kernel_core_invariants.receipt.json"
+    },
+    {
+      "id": "kernel_unsafe_ffi_and_extent",
+      "request": "kernel_unsafe_ffi_and_extent/request.json",
+      "receipt_out": "receipts/kernel_unsafe_ffi_and_extent.receipt.json"
+    }
+  ]
+}
