@@ -54,5 +54,54 @@ jobs:
           fi
           cargo anneal setup
 
+      # The independent nanoda_bin replay is the strongest claim the suite
+      # makes. verify.sh now fails closed if the binaries are missing, but
+      # assert it here too so a toolchain-provisioning regression surfaces as
+      # its own named step rather than inside the verification log.
+      - name: Assert independent kernel replay toolchain is present
+        run: |
+          set -euo pipefail
+          lean_bin="$(find "${XDG_CACHE_HOME:-$HOME/.cache}/anneal/toolchain" \
+            -maxdepth 4 -type f -path '*/lean/bin/lean' | head -n 1)"
+          if [[ -z "${lean_bin}" ]]; then
+            echo "::error::pinned Lean 4 toolchain not found after 'cargo anneal setup'"
+            exit 1
+          fi
+          bin_dir="$(dirname "${lean_bin}")"
+          missing=0
+          for tool in leanexport nanoda_bin; do
+            if [[ -x "${bin_dir}/${tool}" ]]; then
+              echo "found ${tool}"
+            else
+              echo "::error::${tool} missing from ${bin_dir} -- independent kernel replay would be skipped"
+              missing=1
+            fi
+          done
+          exit "${missing}"
+
       - name: Run zero-duplication Anneal MIR batch + Lean 4 protocol verification
-        run: ./verification/verify.sh
+        env:
+          # Belt and braces: the local-iteration escape hatch must never be
+          # honoured in CI. verify.sh only treats "1" as opt-in.
+          KISEKI_ALLOW_MISSING_KERNEL_REPLAY: "0"
+        run: |
+          set -euo pipefail
+          # verify.sh ends with one of two distinct completion lines. Assert on
+          # the captured log rather than re-running the suite, so the proof
+          # replay is paid for exactly once.
+          ./verification/verify.sh 2>&1 | tee /tmp/verify-lean.log
+          if ! grep -q "independent kernel replay included" /tmp/verify-lean.log; then
+            echo "::error::suite completed without independent kernel replay"
+            exit 1
+          fi
+
+  # Fast, toolchain-free gate: a receipt proves a theorem about a function
+  # body, not that production code ever calls it. Runs as its own job so it
+  # reports independently of the multi-minute proof replay above.
+  kernel-coverage:
+    name: Verified Kernel Functions Are Reachable
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check every verified kernel function has a production caller
+        run: python3 verification/kernel-coverage.py

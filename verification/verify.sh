@@ -18,7 +18,7 @@ if [[ "${RS_COUNT}" != "0" ]]; then
   find "${SCRIPT_DIR}" -type f -name '*.rs' >&2
   exit 1
 fi
-echo "[1/4] Zero-duplication check passed (0 .rs files in verification/)."
+echo "[1/5] Zero-duplication check passed (0 .rs files in verification/)."
 
 # ---------------------------------------------------------------------------
 # 2. In-Place Rust MIR Verification via Anneal (24 live production units)
@@ -36,7 +36,7 @@ if [[ "${PROTOCOLS_ONLY}" == "0" ]]; then
 
   mkdir -p "${SCRIPT_DIR}/receipts"
 
-  echo "[2/4] Running Anneal in-place MIR batch verification (batch.json)..."
+  echo "[2/5] Running Anneal in-place MIR batch verification (batch.json)..."
   "${ANNEAL_BIN}" anneal verify \
     --batch "${SCRIPT_DIR}/batch.json" \
     --batch-jobs "${ANNEAL_BATCH_JOBS:-4}" \
@@ -45,7 +45,7 @@ if [[ "${PROTOCOLS_ONLY}" == "0" ]]; then
   # -------------------------------------------------------------------------
   # 3. Cryptographic Receipt v3 Audit (24/24 verified & untainted)
   # -------------------------------------------------------------------------
-  echo "[3/4] Auditing Receipt v3 artifacts for zero taint..."
+  echo "[3/5] Auditing Receipt v3 artifacts for zero taint..."
   python3 - "${SCRIPT_DIR}/batch.json" "${SCRIPT_DIR}/receipts" <<'PY'
 import json
 import pathlib
@@ -79,8 +79,8 @@ for unit in units:
 print(f"      All {len(units)}/{len(units)} Anneal Receipt v3 files verified with taint_reasons=[].")
 PY
 else
-  echo "[2/4] Skipped Anneal MIR batch (--protocols-only)."
-  echo "[3/4] Skipped Receipt v3 audit (--protocols-only)."
+  echo "[2/5] Skipped Anneal MIR batch (--protocols-only)."
+  echo "[3/5] Skipped Receipt v3 audit (--protocols-only)."
 fi
 
 # ---------------------------------------------------------------------------
@@ -123,6 +123,37 @@ export PATH="${LEAN_BIN_DIR}:${PATH}"
 LEAN_LIBDIR="$("${LEAN_EXE}" --print-libdir)"
 export LEAN_PATH="${PROTO_BUILD_DIR}:${LEAN_LIBDIR}/lean:${LEAN_LIBDIR}"
 
+# Independent kernel replay is the STRONGEST claim this suite makes -- that
+# each protocol theorem survives re-checking by a kernel other than Lean's
+# own. A missing binary must therefore fail the suite, not silently downgrade
+# it. This was previously a bare `if [[ -x ... ]]` around the replay block, so
+# an absent leanexport/nanoda_bin skipped replay with no warning while the
+# script still printed "Formal verification suite passed."
+#
+# Checked up front rather than at the replay site so a missing toolchain fails
+# in seconds instead of after several minutes of Lean elaboration.
+#
+# KISEKI_ALLOW_MISSING_KERNEL_REPLAY=1 permits local iteration without the full
+# toolchain. It is reported loudly and must never be set in CI.
+REPLAY_OK=0
+REPLAY_AVAILABLE=0
+if [[ -x "${LEAN_BIN_DIR}/leanexport" && -x "${LEAN_BIN_DIR}/nanoda_bin" ]]; then
+  REPLAY_AVAILABLE=1
+elif [[ "${KISEKI_ALLOW_MISSING_KERNEL_REPLAY:-0}" == "1" ]]; then
+  echo "      WARNING: independent nanoda_bin kernel replay will be SKIPPED --" >&2
+  echo "      KISEKI_ALLOW_MISSING_KERNEL_REPLAY=1 is set. Protocol theorems will" >&2
+  echo "      be elaborated and axiom-audited but NOT independently replayed." >&2
+  echo "      Do not report this run as fully verified." >&2
+else
+  echo "error: independent kernel replay unavailable -- expected both:" >&2
+  echo "         ${LEAN_BIN_DIR}/leanexport" >&2
+  echo "         ${LEAN_BIN_DIR}/nanoda_bin" >&2
+  echo "       Run 'cargo anneal setup' to provision the pinned toolchain." >&2
+  echo "       To iterate locally without replay (never in CI), set" >&2
+  echo "       KISEKI_ALLOW_MISSING_KERNEL_REPLAY=1." >&2
+  exit 2
+fi
+
 PROTOCOL_MODULES=(
   DecoupledAckRaft
   ChunkRefcountConvergence
@@ -132,7 +163,39 @@ PROTOCOL_MODULES=(
   AllProtocols
 )
 
-echo "[4/4] Verifying Lean 4 distributed protocol & crash-recovery proofs (${#PROTOCOL_MODULES[@]} modules)..."
+# Single source of truth for the audited protocol theorem set: this list
+# drives BOTH the expected `#print axioms` count in step 4's audit AND the
+# independent nanoda_bin kernel replay below. Adding a theorem here without a
+# matching `#print axioms` directive in AllProtocols.lean (or vice versa)
+# fails the audit rather than silently widening or narrowing the claim.
+REPLAY_DECLS=(
+  Kiseki.Protocols.DecoupledAckRaft.quorum_intersection_nonempty
+  Kiseki.Protocols.DecoupledAckRaft.acked_write_survives_in_every_recovery_quorum
+  Kiseki.Protocols.DecoupledAckRaft.committed_log_entry_immutable
+  Kiseki.Protocols.DecoupledAckRaft.step_preserves_invariant
+  Kiseki.Protocols.DecoupledAckRaft.posix_sync_commit_immediately_visible
+  Kiseki.Protocols.ChunkRefcountConvergence.applyTrace_preserves_digest
+  Kiseki.Protocols.ChunkRefcountConvergence.refcount_converges_order_independently
+  Kiseki.Protocols.ChunkRefcountConvergence.early_decrement_commutes_with_create
+  Kiseki.Protocols.ChunkRefcountConvergence.gc_eligible_iff_zero_net_refs_and_no_holds
+  Kiseki.Protocols.BlockJournalCrash.applyOp_idempotent
+  Kiseki.Protocols.BlockJournalCrash.crash_mid_apply_recovery_exact
+  Kiseki.Protocols.BlockJournalCrash.replay_batch_idempotent
+  Kiseki.Protocols.HydratorCompactionGap.empty_read_deltas_never_false_halts
+  Kiseki.Protocols.HydratorCompactionGap.positive_gap_evidence_halts
+  Kiseki.Protocols.HydratorCompactionGap.batch_commit_preserves_replay_prefix
+  Kiseki.Protocols.HydratorCompactionGap.halt_noninterference_across_shards
+  Kiseki.Protocols.HydratorCompactionGap.transient_retry_bounded_and_promotes
+  Kiseki.Protocols.TopologyDrainAndMerge.stepMigration_preserves_rf_floor
+  Kiseki.Protocols.TopologyDrainAndMerge.eviction_implies_all_shards_replaced_and_at_rf
+  Kiseki.Protocols.TopologyDrainAndMerge.split_range_exact_partition
+  Kiseki.Protocols.TopologyDrainAndMerge.mergeDeltasByHlc_preserves_sorted
+  Kiseki.Protocols.TopologyDrainAndMerge.inline_redb_gc_preserves_all_live_deltas
+  Kiseki.Protocols.TopologyDrainAndMerge.topology_event_or_lag_always_evicts_affected_layout
+  Kiseki.Protocols.all_protocols_verified
+)
+
+echo "[4/5] Verifying Lean 4 distributed protocol & crash-recovery proofs (${#PROTOCOL_MODULES[@]} modules, ${#REPLAY_DECLS[@]} theorems)..."
 AXIOM_LOG="${PROTO_BUILD_DIR}/axioms.log"
 : > "${AXIOM_LOG}"
 
@@ -148,7 +211,7 @@ if grep -q "sorryAx" "${AXIOM_LOG}"; then
   exit 1
 fi
 
-python3 - "${AXIOM_LOG}" <<'PY'
+python3 - "${AXIOM_LOG}" "${#REPLAY_DECLS[@]}" <<'PY'
 import pathlib
 import re
 import sys
@@ -177,12 +240,18 @@ for ln in lines:
         raise SystemExit(f"error: non-standard axiom(s) {sorted(extra)} in line: {ln}")
     checked += 1
 
-if checked < 23:
-    raise SystemExit(f"error: expected >= 23 audited protocol theorems, got {checked}")
+expected = int(sys.argv[2])
+if checked != expected:
+    raise SystemExit(
+        f"error: expected exactly {expected} audited protocol theorems, got {checked}. "
+        "A floor would let deleted theorems pass silently; this count is pinned to the "
+        "`#print axioms` directives in protocols/AllProtocols.lean and to the nanoda_bin "
+        "replay list in verify.sh. If you added or removed a theorem, update both."
+    )
 print(f"      Audited {checked} protocol theorems (0 sorryAx, constructive axioms <= {{propext, Quot.sound}}).")
 PY
 
-if [[ -x "${LEAN_BIN_DIR}/leanexport" && -x "${LEAN_BIN_DIR}/nanoda_bin" ]]; then
+if [[ "${REPLAY_AVAILABLE}" == "1" ]]; then
   cat > "${PROTO_BUILD_DIR}/nanoda_config.json" <<'EOF'
 {
   "use_stdin": true,
@@ -196,33 +265,24 @@ if [[ -x "${LEAN_BIN_DIR}/leanexport" && -x "${LEAN_BIN_DIR}/nanoda_bin" ]]; the
   "print_success_message": false
 }
 EOF
-  "${LEAN_BIN_DIR}/leanexport" AllProtocols -- \
-    Kiseki.Protocols.DecoupledAckRaft.quorum_intersection_nonempty \
-    Kiseki.Protocols.DecoupledAckRaft.acked_write_survives_in_every_recovery_quorum \
-    Kiseki.Protocols.DecoupledAckRaft.committed_log_entry_immutable \
-    Kiseki.Protocols.DecoupledAckRaft.step_preserves_invariant \
-    Kiseki.Protocols.DecoupledAckRaft.posix_sync_commit_immediately_visible \
-    Kiseki.Protocols.ChunkRefcountConvergence.applyTrace_preserves_digest \
-    Kiseki.Protocols.ChunkRefcountConvergence.refcount_converges_order_independently \
-    Kiseki.Protocols.ChunkRefcountConvergence.early_decrement_commutes_with_create \
-    Kiseki.Protocols.ChunkRefcountConvergence.gc_eligible_iff_zero_net_refs_and_no_holds \
-    Kiseki.Protocols.BlockJournalCrash.applyOp_idempotent \
-    Kiseki.Protocols.BlockJournalCrash.crash_mid_apply_recovery_exact \
-    Kiseki.Protocols.BlockJournalCrash.replay_batch_idempotent \
-    Kiseki.Protocols.HydratorCompactionGap.empty_read_deltas_never_false_halts \
-    Kiseki.Protocols.HydratorCompactionGap.positive_gap_evidence_halts \
-    Kiseki.Protocols.HydratorCompactionGap.batch_commit_preserves_replay_prefix \
-    Kiseki.Protocols.HydratorCompactionGap.halt_noninterference_across_shards \
-    Kiseki.Protocols.HydratorCompactionGap.transient_retry_bounded_and_promotes \
-    Kiseki.Protocols.TopologyDrainAndMerge.stepMigration_preserves_rf_floor \
-    Kiseki.Protocols.TopologyDrainAndMerge.eviction_implies_all_shards_replaced_and_at_rf \
-    Kiseki.Protocols.TopologyDrainAndMerge.split_range_exact_partition \
-    Kiseki.Protocols.TopologyDrainAndMerge.mergeDeltasByHlc_preserves_sorted \
-    Kiseki.Protocols.TopologyDrainAndMerge.inline_redb_gc_preserves_all_live_deltas \
-    Kiseki.Protocols.TopologyDrainAndMerge.topology_event_or_lag_always_evicts_affected_layout \
-    Kiseki.Protocols.all_protocols_verified \
+  "${LEAN_BIN_DIR}/leanexport" AllProtocols -- "${REPLAY_DECLS[@]}" \
     | "${LEAN_BIN_DIR}/nanoda_bin" "${PROTO_BUILD_DIR}/nanoda_config.json" >/dev/null
+  REPLAY_OK=1
   echo "      Independent nanoda_bin kernel replay passed."
 fi
 
-echo "Formal verification suite passed."
+# ---------------------------------------------------------------------------
+# 5. Kernel Reachability Gate
+# ---------------------------------------------------------------------------
+# A receipt proves a theorem about a function body; it says nothing about
+# whether production code ever calls that body. A verified kernel function
+# with no caller is a valid proof guarding unreachable code. This gate keeps
+# the orphan set from growing silently.
+echo "[5/5] Checking verified kernel functions are reachable from production..."
+python3 "${SCRIPT_DIR}/kernel-coverage.py"
+
+if [[ "${REPLAY_OK}" == "1" ]]; then
+  echo "Formal verification suite passed (independent kernel replay included)."
+else
+  echo "Formal verification suite passed WITHOUT independent kernel replay (see warning above)."
+fi

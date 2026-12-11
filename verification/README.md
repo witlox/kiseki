@@ -13,6 +13,19 @@ Together, the suite provides formal proof coverage across **all 19 invariant fam
 
 All 24 in-place Anneal units (153 live production callable functions) pass standalone Lean 4 kernel replay (`[6/6]`) with **`0 sorry`**, **`taint_reasons: []`**, and only Lean's standard propositional extensionality axiom (`[propext]`).
 
+> **Reachability caveat.** A receipt proves a theorem about a captured function
+> body. It says nothing about whether production code ever *calls* that body, so
+> the 153 figure is the size of the proven set, not of the protected surface. Of
+> the 145 `pub fn` items across the 21 `*_kernel.rs` modules, **115 are currently
+> reachable from workspace `src/`** and 30 have no caller anywhere. Those 30 are
+> valid proofs guarding unreachable code; they are tracked line-by-line in
+> [`kernel-coverage-allow.txt`](kernel-coverage-allow.txt) and gated by
+> [`kernel-coverage.py`](kernel-coverage.py) (`make kernel-coverage`, step
+> `[5/5]` of `verify.sh`, and its own CI job), which fails on any *new* orphan
+> and on any allowlist entry that has become stale. The list is a burn-down:
+> wire the function into its call path and delete its line, or drop the function
+> and its spec.
+
 | # | Unit Directory | Mode & Profile | Live Production Rust Target | Invariants & ADRs Verified | Verdict |
 |---|----------------|----------------|-----------------------------|----------------------------|---------|
 | 1 | `inplace_shard_inline_threshold/` | `selected_unit` (`UnitTheoremV2`) | `crates/kiseki-log/src/shard_inline_threshold.rs` (1 fn) | **`I-SF1`**, **`ADR-030 §3`**: `[floor, ceiling]` clamp envelope, exact interior `avail / proj` quotient, `proj = 0` safety | `selected_unit_verified` |
@@ -62,7 +75,9 @@ Multi-node Raft message interleavings, out-of-order RPC arrivals, and mid-flush 
 verification/
 ├── README.md                                      # Suite overview & quickstart (zero .rs duplication)
 ├── batch.json                                     # Anneal batch manifest (schema_version 1, all 24 MIR units)
-├── verify.sh                                      # End-to-end verification gate (zero-dup + Anneal + receipts + protocols)
+├── verify.sh                                      # End-to-end gate: [1/5] zero-dup, [2/5] Anneal batch, [3/5] receipt audit, [4/5] protocols + kernel replay, [5/5] kernel reachability
+├── kernel-coverage.py                             # Gate [5/5]: every verified kernel fn must have a production caller
+├── kernel-coverage-allow.txt                      # Burn-down list of verified-but-unreachable kernel fns (30)
 ├── inplace_shard_inline_threshold/                # Unit 1:  crates/kiseki-log/src/shard_inline_threshold.rs
 ├── inplace_pool_capacity_thresholds/              # Unit 2:  crates/kiseki-chunk/src/device.rs
 ├── inplace_format_versioning/                     # Unit 3:  crates/kiseki-common/src/versioning.rs

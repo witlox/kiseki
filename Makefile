@@ -36,7 +36,7 @@
         test test-fast test-slow test-full e2e perf-gate \
         rust-fmt rust-fmt-check rust-clippy rust-deny rust-build \
         check fmt build clean help arch-check \
-        check-tools
+        kernel-coverage check-tools
 
 SHELL := /bin/bash
 
@@ -188,8 +188,15 @@ test: test-fast ## Alias for `test-fast` — the pre-commit standard
 perf-gate: ## Perf floor: current tree vs pinned baseline on the local 3-node harness (run before merging write-path/perf PRs)
 	bash scripts/perf-gate.sh
 
-verify-lean: ## Formal verification: 24 in-place Anneal MIR units + 5 Lean 4 distributed protocol proofs
+verify-lean: ## Formal verification: 24 in-place Anneal MIR units + 24 Lean 4 protocol theorems (needs cargo-anneal + pinned Lean)
 	bash verification/verify.sh
+
+kernel-coverage: ## Gate: every Anneal-verified kernel fn is reachable from production (no toolchain needed)
+	@# A receipt proves a theorem about a function body, not that anything
+	@# calls it. This keeps the set of verified-but-unreachable kernel
+	@# functions from growing silently. Pure Python + git grep, so it runs
+	@# in seconds and needs neither cargo-anneal nor Lean.
+	python3 verification/kernel-coverage.py
 
 # ---------------------------------------------------------------------
 # Architecture enforcement (ADV-3)
@@ -232,7 +239,7 @@ arch-check: ## Verify cross-crate boundaries (kiseki-control isolation + ADR-042
 
 fmt: rust-fmt ## Apply all formatters
 
-check: rust-fmt-check rust-clippy test-fast arch-check ## Pre-commit (Tier 1 + lint + arch)
+check: rust-fmt-check rust-clippy test-fast arch-check kernel-coverage ## Pre-commit (Tier 1 + lint + arch + kernel reachability)
 
 verify: check ## Alias for `check` — the pre-commit standard
 
