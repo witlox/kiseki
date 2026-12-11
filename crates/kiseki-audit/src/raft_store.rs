@@ -141,7 +141,8 @@ impl RaftAuditStore {
                     tip: SequenceNumber(0),
                 });
 
-                let next_seq = SequenceNumber(shard.tip.0 + 1);
+                let next_seq =
+                    SequenceNumber(crate::audit_policy_kernel::next_audit_sequence(shard.tip.0));
                 let timestamp = kiseki_common::time::DeltaTimestamp {
                     hlc: kiseki_common::time::HybridLogicalClock {
                         physical_ms: *index,
@@ -186,6 +187,7 @@ impl RaftAuditStore {
             "AdvisoryWorkflow" => AuditEventType::AdvisoryWorkflow,
             "AdvisoryHint" => AuditEventType::AdvisoryHint,
             "AdvisoryBudgetExceeded" => AuditEventType::AdvisoryBudgetExceeded,
+            "SecurityDowngradeEnabled" => AuditEventType::SecurityDowngradeEnabled,
             _ => AuditEventType::AdminAction,
         }
     }
@@ -248,7 +250,7 @@ impl AuditOps for RaftAuditStore {
             tip: SequenceNumber(0),
         });
 
-        let next_seq = SequenceNumber(shard.tip.0 + 1);
+        let next_seq = SequenceNumber(crate::audit_policy_kernel::next_audit_sequence(shard.tip.0));
         let mut stored_event = event;
         stored_event.sequence = next_seq;
         shard.tip = next_seq;

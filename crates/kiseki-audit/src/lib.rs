@@ -16,6 +16,7 @@
 #![deny(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod audit_policy_kernel;
 pub mod error;
 pub mod event;
 pub mod health;

@@ -1,0 +1,111 @@
+//! Pure, zero-dependency node lifecycle, drain admission, learner catch-up,
+//! and migration concurrency kernel (`I-N1..I-N7`, `I-SF3`, `I-SF4`, `I-L12`,
+//! `ADR-035`) used by [`crate::node_lifecycle`].
+//!
+//! Verified whole-crate in place under Anneal Profile v1 (`lean-miri`-bridged
+//! `CrateTheorem`).
+
+/// Returns `true` iff draining a node holding `target_voter_shards` voter slots
+/// can maintain `replication_factor` voters across `candidate_eligible_excluding_target`
+/// surviving drain-eligible (`{Active, Degraded}`) nodes (`I-N4`).
+#[must_use]
+pub const fn can_drain_node(
+    candidate_eligible_excluding_target: u32,
+    target_voter_shards: u32,
+    replication_factor: u32,
+) -> bool {
+    if target_voter_shards > 0 && candidate_eligible_excluding_target < replication_factor {
+        return false;
+    }
+    true
+}
+
+/// Validate a 5-state `NodeState` lifecycle transition (`I-N1`, `I-N7`).
+///
+/// State codes:
+/// - `0 = Active`
+/// - `1 = Degraded`
+/// - `2 = Failed`
+/// - `3 = Draining`
+/// - `4 = Evicted`
+///
+/// Laws enforced:
+/// - Self-transitions and out-of-range codes (`> 4`) are rejected.
+/// - `Evicted (4)` is strictly terminal/absorbing (`from_code == 4 -> false`).
+/// - `Evicted (4)` is reachable **only** from `Draining (3)`.
+/// - From `Draining (3)`, only `Evicted (4)` (drain complete) or `Active (0)`
+///   (`CancelDrain`, `I-N7`) is permitted.
+/// - From `Failed (2)`, only `Active (0)` (recovery) or `Draining (3)`
+///   (`DrainNode`) is permitted.
+#[must_use]
+pub const fn node_state_transition_valid(from_code: u8, to_code: u8) -> bool {
+    if from_code > 4 || to_code > 4 || from_code == to_code {
+        false
+    } else if from_code == 4 {
+        false
+    } else if to_code == 4 {
+        from_code == 3
+    } else if from_code == 3 {
+        to_code == 0
+    } else if from_code == 2 {
+        to_code == 0 || to_code == 3
+    } else {
+        // Active (0) and Degraded (1) may transition to {0, 1, 2, 3} \ {from_code}.
+        true
+    }
+}
+
+/// Whether a node in `state_code` is eligible to host a replacement voter slot
+/// (`I-N3`, `I-N4`, `I-L12`): `{Active (0), Degraded (1)}` only; excludes
+/// `Failed (2)`, `Draining (3)`, and `Evicted (4)`.
+#[must_use]
+pub const fn node_is_voter_replacement_eligible(state_code: u8) -> bool {
+    state_code <= 1
+}
+
+/// Whether a node in `state_code` may receive new shard/leader assignments
+/// (`I-N1`, `I-N2`): `Active (0)` only (`Degraded` and `Draining` accept no new
+/// shard/leader assignments).
+#[must_use]
+pub const fn node_accepts_new_leadership(state_code: u8) -> bool {
+    state_code == 0
+}
+
+/// Whether a `Draining` node may complete eviction into `Evicted (4)`
+/// (`I-N2`, `I-N5`): requires `state_code == Draining (3)`, all voter
+/// replacements completed (`completed_shards >= total_shards`), and all active
+/// shard leaderships transferred off (`remaining_leaderships == 0`).
+#[must_use]
+pub const fn can_evict_draining_node(
+    state_code: u8,
+    completed_shards: u32,
+    total_shards: u32,
+    remaining_leaderships: u32,
+) -> bool {
+    state_code == 3 && completed_shards >= total_shards && remaining_leaderships == 0
+}
+
+/// Whether a Raft learner has caught up to the leader's committed sequence and
+/// may be promoted to a full voter (`I-SF3`, `I-N3`).
+#[must_use]
+pub const fn can_promote_caught_up_learner(
+    learner_applied_seq: u64,
+    leader_committed_seq: u64,
+) -> bool {
+    learner_applied_seq >= leader_committed_seq
+}
+
+/// Whether running `in_flight_after` concurrent shard migrations across a
+/// cluster of `num_nodes` nodes respects the `I-SF4` / `I-N5` concurrency cap
+/// `max(1, num_nodes / 10)`.
+///
+/// Exact division-free identity over all unsigned integers:
+/// `in_flight_after <= max(1, num_nodes / 10)  <=>  (in_flight_after <= 1 || 10 * in_flight_after <= num_nodes)`.
+#[must_use]
+pub const fn migration_within_concurrency_cap(in_flight_after: u32, num_nodes: u32) -> bool {
+    if in_flight_after <= 1 {
+        true
+    } else {
+        (in_flight_after as u64) * 10 <= (num_nodes as u64)
+    }
+}

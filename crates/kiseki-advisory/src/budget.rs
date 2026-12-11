@@ -38,7 +38,10 @@ impl BudgetEnforcer {
 
     /// Try to consume a hint token. Returns `Err` if budget exceeded.
     pub fn try_hint(&mut self) -> Result<(), AdvisoryError> {
-        if self.hints_this_window >= self.config.hints_per_sec {
+        if !crate::telemetry_budget_kernel::hint_token_admitted(
+            self.hints_this_window,
+            self.config.hints_per_sec,
+        ) {
             return Err(AdvisoryError::BudgetExceeded("hints/sec".into()));
         }
         self.hints_this_window += 1;
@@ -47,7 +50,12 @@ impl BudgetEnforcer {
 
     /// Try to declare a new workflow. Returns `Err` if at capacity.
     pub fn try_declare(&mut self) -> Result<(), AdvisoryError> {
-        if self.active_workflows >= self.config.max_concurrent_workflows {
+        if !crate::telemetry_budget_kernel::workflow_declare_admitted(
+            0,
+            1,
+            self.active_workflows,
+            self.config.max_concurrent_workflows,
+        ) {
             return Err(AdvisoryError::BudgetExceeded("concurrent workflows".into()));
         }
         self.active_workflows += 1;

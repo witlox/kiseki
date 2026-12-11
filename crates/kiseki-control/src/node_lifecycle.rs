@@ -31,6 +31,38 @@ pub enum NodeState {
     Evicted,
 }
 
+impl NodeState {
+    /// Stable single-byte discriminant for the verified `node_drain_kernel` (`I-N1`).
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Active => 0,
+            Self::Degraded => 1,
+            Self::Failed => 2,
+            Self::Draining => 3,
+            Self::Evicted => 4,
+        }
+    }
+
+    /// Whether `self -> next` is a valid `I-N1` / `I-N7` lifecycle transition.
+    #[must_use]
+    pub const fn can_transition_to(self, next: Self) -> bool {
+        crate::node_drain_kernel::node_state_transition_valid(self.as_u8(), next.as_u8())
+    }
+
+    /// Whether this node may host a replacement voter slot (`I-N3`, `I-N4`, `I-L12`).
+    #[must_use]
+    pub const fn is_voter_replacement_eligible(self) -> bool {
+        crate::node_drain_kernel::node_is_voter_replacement_eligible(self.as_u8())
+    }
+
+    /// Whether this node accepts new shard/leader assignments (`I-N1`, `I-N2`).
+    #[must_use]
+    pub const fn accepts_new_leadership(self) -> bool {
+        crate::node_drain_kernel::node_accepts_new_leadership(self.as_u8())
+    }
+}
+
 /// Drain progress recorded against a node in `Draining` state.
 #[derive(Clone, Debug, Default)]
 pub struct DrainProgress {
@@ -252,9 +284,7 @@ impl DrainOrchestrator {
         let candidate_count = inner
             .nodes
             .iter()
-            .filter(|(id, n)| {
-                **id != target && matches!(n.state, NodeState::Active | NodeState::Degraded)
-            })
+            .filter(|(id, n)| **id != target && n.state.is_voter_replacement_eligible())
             .count();
 
         let target_shards = inner
@@ -270,9 +300,11 @@ impl DrainOrchestrator {
         // RF-1 surviving voters + ≥1 replacement). Equivalently, the
         // count of drain-eligible candidates excluding target must be
         // at least RF.
-        if target_shards > 0
-            && u32::try_from(candidate_count).unwrap_or(u32::MAX) < REPLICATION_FACTOR
-        {
+        if !crate::node_drain_kernel::can_drain_node(
+            u32::try_from(candidate_count).unwrap_or(u32::MAX),
+            u32::try_from(target_shards).unwrap_or(u32::MAX),
+            REPLICATION_FACTOR,
+        ) {
             return Err(DrainError::InsufficientCapacity(REPLICATION_FACTOR));
         }
         Ok(())
@@ -296,10 +328,7 @@ impl DrainOrchestrator {
 
         let rec = inner.nodes.get_mut(&target).expect("checked above");
         let from = rec.state;
-        if !matches!(
-            from,
-            NodeState::Active | NodeState::Degraded | NodeState::Failed
-        ) {
+        if !from.can_transition_to(NodeState::Draining) {
             return Err(DrainError::InvalidTransition {
                 from,
                 to: NodeState::Draining,
@@ -338,7 +367,7 @@ impl DrainOrchestrator {
             .nodes
             .get_mut(&target)
             .ok_or(DrainError::UnknownNode(target))?;
-        if rec.state != NodeState::Draining {
+        if !rec.state.can_transition_to(NodeState::Active) {
             return Err(DrainError::InvalidTransition {
                 from: rec.state,
                 to: NodeState::Active,
@@ -383,10 +412,14 @@ impl DrainOrchestrator {
                 if let Some(progress) = rec.drain_progress.as_mut() {
                     progress.completed_shards = progress.completed_shards.saturating_add(1);
                 }
-                let done = rec
-                    .drain_progress
-                    .as_ref()
-                    .is_some_and(DrainProgress::is_complete);
+                let done = rec.drain_progress.as_ref().is_some_and(|p| {
+                    crate::node_drain_kernel::can_evict_draining_node(
+                        rec.state.as_u8(),
+                        p.completed_shards,
+                        p.total_shards,
+                        0,
+                    )
+                });
                 if done {
                     rec.state = NodeState::Evicted;
                     rec.drain_progress = None;

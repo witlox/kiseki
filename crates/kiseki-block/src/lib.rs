@@ -23,8 +23,10 @@
 
 pub mod allocator;
 pub mod backend;
+pub mod block_alloc_kernel;
 pub mod error;
 pub mod extent;
+pub mod extent_kernel;
 pub mod file;
 pub mod journal;
 pub mod metrics;

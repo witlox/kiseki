@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../../crates/kiseki-audit/src",
+    "crate_root": "audit_policy_kernel.rs",
+    "crate_name": "kiseki_audit_audit_policy_kernel",
+    "edition": "2021",
+    "source_files": [
+      "audit_policy_kernel.rs"
+    ]
+  },
+  "scope": {
+    "kind": "crate"
+  },
+  "proof": {
+    "source_root": ".",
+    "sources": [
+      {
+        "module": "Spec",
+        "path": "Spec.lean",
+        "role": "specification"
+      },
+      {
+        "module": "Proof",
+        "path": "Proof.lean",
+        "role": "proof"
+      }
+    ]
+  }
+}

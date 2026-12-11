@@ -90,7 +90,7 @@ impl AuditOps for AuditLog {
             tip: SequenceNumber(0),
         });
 
-        let next_seq = SequenceNumber(shard.tip.0 + 1);
+        let next_seq = SequenceNumber(crate::audit_policy_kernel::next_audit_sequence(shard.tip.0));
         event.sequence = next_seq;
         shard.tip = next_seq;
         shard.events.push(event);

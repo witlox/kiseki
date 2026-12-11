@@ -15,6 +15,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod async_ops;
+pub mod crush_placement_kernel;
 pub mod device;
 pub mod ec;
 pub mod error;

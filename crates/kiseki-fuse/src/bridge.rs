@@ -114,23 +114,29 @@ impl BridgedReply {
 
 impl Drop for BridgedReply {
     fn drop(&mut self) {
-        if let Some(parts) = self.raw.take() {
-            // Bridged envelope dropped without finalize — same I-FUSE-2
-            // shape as a Reply* token, redirected through the same
-            // counter.
-            // SAFETY: see RawBridged unsafe impl Send.
-            unsafe {
-                sys::fuse_reply_err(parts.req, libc::EIO);
+        let taken = self.raw.take();
+        if crate::fuse_safety_kernel::reply_drop_action(taken.is_some())
+            == crate::fuse_safety_kernel::DROP_ACTION_REPLY_EIO_AND_COUNT
+        {
+            if let Some(parts) = taken {
+                // Bridged envelope dropped without finalize — same I-FUSE-2
+                // shape as a Reply* token, redirected through the same
+                // counter.
+                // SAFETY: see RawBridged unsafe impl Send.
+                unsafe {
+                    sys::fuse_reply_err(parts.req, libc::EIO);
+                }
+                crate::reply::record_drop_without_consume(parts.op);
+                tracing::warn!(
+                    op = parts.op,
+                    "kiseki-fuse: BridgedReply dropped without finalize; replied EIO"
+                );
+                #[cfg(debug_assertions)]
+                panic!(
+                    "kiseki-fuse: BridgedReply for op={} dropped without finalize",
+                    parts.op
+                );
             }
-            tracing::warn!(
-                op = parts.op,
-                "kiseki-fuse: BridgedReply dropped without finalize; replied EIO"
-            );
-            #[cfg(debug_assertions)]
-            panic!(
-                "kiseki-fuse: BridgedReply for op={} dropped without finalize",
-                parts.op
-            );
         }
     }
 }
@@ -203,7 +209,7 @@ impl Bridge {
         let cap = self.inner.config.max_pending_ops;
         let mut current = self.inner.pending_count.load(Ordering::Acquire);
         loop {
-            if current >= cap {
+            if !crate::fuse_safety_kernel::bridge_slot_claim_admitted(current, cap) {
                 return Err(FuseError::TryAgain);
             }
             match self.inner.pending_count.compare_exchange_weak(
@@ -222,8 +228,13 @@ impl Bridge {
 
     /// Release a previously-claimed slot. Idempotent.
     pub(crate) fn release_slot(&self, id: RequestId) {
-        if self.inner.in_flight.remove(&id).is_some() {
-            self.inner.pending_count.fetch_sub(1, Ordering::AcqRel);
+        let was_present = self.inner.in_flight.remove(&id).is_some();
+        if was_present {
+            let prev = self.inner.pending_count.fetch_sub(1, Ordering::AcqRel);
+            debug_assert_eq!(
+                crate::fuse_safety_kernel::bridge_next_pending_on_release(prev, true),
+                prev - 1
+            );
         }
     }
 
@@ -322,8 +333,14 @@ impl Bridge {
             // semantics, we wrap the await in a guard: if the
             // future panics or is cancelled BEFORE timeout fires,
             // we finalize with EINTR via the guard's Drop.
-            let guard = CancelGuard::new(bridged);
-            let result = match tokio::time::timeout(timeout, fut).await {
+            let guard = CancelGuard::new(bridged, bridge.clone(), request_id);
+            let raw_res = tokio::time::timeout(timeout, fut).await;
+            let outcome_code = crate::fuse_safety_kernel::classify_bridge_outcome(
+                false,
+                raw_res.is_err(),
+                matches!(raw_res, Ok(Ok(_))),
+            );
+            let result = match raw_res {
                 Ok(Ok(value)) => Ok(value),
                 Ok(Err(err)) => Err(err),
                 Err(_) => Err(FuseError::Timeout),
@@ -332,28 +349,35 @@ impl Bridge {
             // Disarm the guard and route through finalize.
             let bridged = guard.disarm();
             R::finalize_bridged(bridged, result);
-            bridge.release_slot(request_id);
+            if crate::fuse_safety_kernel::bridge_outcome_releases_slot(outcome_code) {
+                bridge.release_slot(request_id);
+            }
         });
     }
 }
 
 /// Drop-guard around a [`BridgedReply`] that converts task
-/// cancellation into a FUSE `EINTR` finalize (I-FUSE-4).
+/// cancellation into a FUSE `EINTR` finalize (I-FUSE-4) and releases
+/// the reserved in-flight slot (I-FUSE-7).
 ///
 /// While the task is running, the guard owns the bridged reply. On
 /// successful completion the handler calls [`CancelGuard::disarm`],
 /// which extracts the bridged reply and lets the regular finalize
 /// path consume it. If `disarm` is *not* called (the future was
-/// cancelled mid-await, or panicked), the guard's `Drop` runs and
-/// finalizes with `EINTR`.
+/// cancelled mid-await, or panicked), the guard's `Drop` runs,
+/// finalizes with `EINTR`, and releases the bridge slot.
 struct CancelGuard {
     bridged: Option<BridgedReply>,
+    bridge: Bridge,
+    request_id: RequestId,
 }
 
 impl CancelGuard {
-    fn new(bridged: BridgedReply) -> Self {
+    fn new(bridged: BridgedReply, bridge: Bridge, request_id: RequestId) -> Self {
         Self {
             bridged: Some(bridged),
+            bridge,
+            request_id,
         }
     }
 
@@ -367,6 +391,12 @@ impl CancelGuard {
 impl Drop for CancelGuard {
     fn drop(&mut self) {
         if let Some(bridged) = self.bridged.take() {
+            let outcome_code =
+                crate::fuse_safety_kernel::classify_bridge_outcome(true, false, false);
+            debug_assert_eq!(
+                outcome_code,
+                crate::fuse_safety_kernel::BRIDGE_OUTCOME_CANCEL_EINTR
+            );
             // Future was cancelled — finalize EINTR.
             if let Some((req, _op)) = bridged.into_raw() {
                 // SAFETY: `req` is the bridge's owned request handle;
@@ -375,6 +405,9 @@ impl Drop for CancelGuard {
                 unsafe {
                     sys::fuse_reply_err(req, libc::EINTR);
                 }
+            }
+            if crate::fuse_safety_kernel::bridge_outcome_releases_slot(outcome_code) {
+                self.bridge.release_slot(self.request_id);
             }
         }
     }

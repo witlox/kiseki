@@ -234,7 +234,7 @@ fn require_control(c: &Option<np::ControlFields>) -> Result<&np::ControlFields, 
 
 #[allow(clippy::result_large_err)]
 fn validate_idempotency_key(key: &[u8]) -> Result<(), Status> {
-    if key.is_empty() || key.len() > 64 {
+    if !kiseki_common::spiffe_san_kernel::idempotency_key_len_valid(key.len() as u64) {
         return Err(Status::invalid_argument(
             "idempotency_key must be 1..=64 bytes",
         ));

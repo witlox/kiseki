@@ -12,7 +12,10 @@
     "roots": [
       "CapacityThresholds::nvme",
       "CapacityThresholds::hdd",
-      "CapacityThresholds::health"
+      "CapacityThresholds::health",
+      "PoolHealth::accepts_client_placements",
+      "PoolHealth::accepts_internal_writes",
+      "should_auto_evacuate_flags"
     ]
   },
   "proof": {

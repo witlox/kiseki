@@ -12,18 +12,18 @@
       "propext"
     ],
     "bindings": {
-      "captureSha256": "5998aff1d962e0dbee2d8b96ebd9f51c7336e58537ccdd0a3cd52c8121ae60d9",
+      "captureSha256": "20e29c1d719fba181442e87b9f179d114274747998200c5f40a9f521fff764cb",
       "modelManifestSha256": "847ff43c6ebfe09ff61fdfa820c32f04b9008e362d011e69f603f4de40a16afd",
-      "requestSha256": "64052d67e87a14d460e9980bdeb25f1eae99ffc1bde17d37b09b614b679bcb7e",
-      "specificationManifestSha256": "ee1d741a3c2c5dede9764544d42a2b183424fdaf9bf4ba1233ac56cef36dd2e7"
+      "requestSha256": "4ea97922260f94ba283f80b60a95b6d0fd447e52ad083edc0e73178c9c7d6eda",
+      "specificationManifestSha256": "d638b2dd6df82082d0ff3ec515ecbcbb4394b810f64e4b8669bfd2b4e5cd181c"
     },
     "canonicalRoot": "Trusted.MirSemantics.UnitTheoremV2",
     "checkedAlternateProofs": 2,
     "conRonSha256": "60f4ca9fb9436c323789fa49aae33af6dcd1b9b54b43a66b461779ce79fd8eec",
     "exactType": true,
     "expected": "Expected.claim",
-    "expectedConeDeclarations": 3791,
-    "expectedConeSha256": "efde9c1a37eaeb6590b465f9eddd59228dde6aef6d7d60064efc805017d398f4",
+    "expectedConeDeclarations": 3813,
+    "expectedConeSha256": "a40750835912c4ae808ce97fc2adc89c9d2f75847e5d187a60b235b97b4204b8",
     "graph": {
       "Anneal.Framework.StepWp": [
         {
@@ -61,6 +61,1668 @@
           "isExported": true,
           "isMeta": false,
           "module": "Trusted.MirModel"
+        }
+      ],
+      "Anneal.InitLemmas": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Core"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.NotationExtra"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.SimpLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Nat.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Nat.Div.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Nat.Bitwise.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Fin.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.BitVec.BasicAux"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.UInt.BasicAux"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Int.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.List.Basic"
+        }
+      ],
+      "Anneal.LoopInvV2": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.Framework.StepWp"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp.V2StepShield"
+        }
+      ],
+      "Anneal.MirSymExec.V2.BinTreeLocals": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Core"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.NotationExtra"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.SimpLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Nat.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.List.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirSemantics"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.InitLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.SccSharding.BinChunkTree"
+        }
+      ],
+      "Anneal.MirSymExec.V2.Exec": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Core"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.NotationExtra"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.SimpLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Nat.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.List.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Except"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirAst"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirSemantics"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.InitLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp.V2Memory"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.BinTreeLocals"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.MemLaws"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Values"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Exec.AstHelpers"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Exec.OpsAndCoreCalls"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Exec.Eval"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Exec.CopyHazard"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Exec.Step"
+        }
+      ],
+      "Anneal.MirSymExec.V2.Exec.AstHelpers": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Core"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.NotationExtra"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.SimpLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Nat.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.List.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Except"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirAst"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirSemantics"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.InitLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp.V2Memory"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.BinTreeLocals"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.MemLaws"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Values"
+        }
+      ],
+      "Anneal.MirSymExec.V2.Exec.CopyHazard": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Core"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.NotationExtra"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.SimpLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Nat.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.List.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Except"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirAst"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirSemantics"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.InitLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp.V2Memory"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.BinTreeLocals"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.MemLaws"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Values"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Exec.AstHelpers"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Exec.Eval"
+        }
+      ],
+      "Anneal.MirSymExec.V2.Exec.Eval": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Core"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.NotationExtra"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.SimpLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Nat.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.List.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Except"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirAst"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirSemantics"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.InitLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp.V2Memory"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.BinTreeLocals"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.MemLaws"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Values"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Exec.AstHelpers"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Exec.OpsAndCoreCalls"
+        }
+      ],
+      "Anneal.MirSymExec.V2.Exec.OpsAndCoreCalls": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Core"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.NotationExtra"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.SimpLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Nat.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.List.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Except"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirAst"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirSemantics"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.InitLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp.V2Memory"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.BinTreeLocals"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.MemLaws"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Values"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Exec.AstHelpers"
+        }
+      ],
+      "Anneal.MirSymExec.V2.Exec.Step": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Core"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.NotationExtra"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.SimpLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Nat.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.List.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Except"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirAst"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirSemantics"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.InitLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp.V2Memory"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.BinTreeLocals"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.MemLaws"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Values"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Exec.AstHelpers"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Exec.OpsAndCoreCalls"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Exec.Eval"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Exec.CopyHazard"
+        }
+      ],
+      "Anneal.MirSymExec.V2.MemLaws": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Core"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.NotationExtra"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.SimpLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Nat.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.List.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.BitVec.BasicAux"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Except"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirAst"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirSemantics"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.InitLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp.V2Memory"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp.V2ReturnMem"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.MemLawsBytes"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.MemLawsCodec"
+        }
+      ],
+      "Anneal.MirSymExec.V2.MemLawsBytes": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Core"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.NotationExtra"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.SimpLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Nat.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.List.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.BitVec.BasicAux"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Except"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirAst"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirSemantics"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.InitLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp.V2Memory"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp.V2ReturnMem"
+        }
+      ],
+      "Anneal.MirSymExec.V2.MemLawsCodec": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Core"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.NotationExtra"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.SimpLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Nat.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.List.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.BitVec.BasicAux"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Except"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirAst"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirSemantics"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.InitLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp.V2Memory"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp.V2ReturnMem"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.MemLawsBytes"
+        }
+      ],
+      "Anneal.MirSymExec.V2.Soundness.TermSteps": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Core"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.NotationExtra"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.SimpLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Nat.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.List.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Except"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirAst"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirSemantics"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.InitLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp.V2Memory"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp.V2ReturnMem"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp.V2StepShield"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.LoopInvV2"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.SccSharding.BinChunkTree"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.BinTreeLocals"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.MemLaws"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Values"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Exec"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.SoundnessHelpers"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.SoundnessStmt"
+        }
+      ],
+      "Anneal.MirSymExec.V2.SoundnessCopyHazard": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Core"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.NotationExtra"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.SimpLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Nat.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.List.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Except"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirAst"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirSemantics"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.InitLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp.V2Memory"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp.V2StepShield"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.SccSharding.BinChunkTree"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.BinTreeLocals"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.MemLaws"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Values"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Exec"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.SoundnessHelpers"
+        }
+      ],
+      "Anneal.MirSymExec.V2.SoundnessHelpers": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Core"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.NotationExtra"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.SimpLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Nat.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.List.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Except"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirAst"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirSemantics"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.InitLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp.V2Memory"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp.V2ReturnMem"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp.V2StepShield"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.SccSharding.BinChunkTree"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.BinTreeLocals"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.MemLaws"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Values"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Exec"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.SoundnessOperand"
+        }
+      ],
+      "Anneal.MirSymExec.V2.SoundnessOperand": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Core"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.NotationExtra"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.SimpLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Nat.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.List.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Except"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirAst"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirSemantics"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.InitLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp.V2Memory"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp.V2ReturnMem"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp.V2StepShield"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.SccSharding.BinChunkTree"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.BinTreeLocals"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.MemLaws"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Values"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Exec"
+        }
+      ],
+      "Anneal.MirSymExec.V2.SoundnessStmt": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Core"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.NotationExtra"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.SimpLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Nat.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.List.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Except"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirAst"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirSemantics"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.InitLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp.V2Memory"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp.V2StepShield"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.SccSharding.BinChunkTree"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.BinTreeLocals"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.MemLaws"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Values"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Exec"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.SoundnessHelpers"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.SoundnessCopyHazard"
+        }
+      ],
+      "Anneal.MirSymExec.V2.Values": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Core"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.NotationExtra"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.SimpLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Nat.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.List.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Except"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirAst"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirSemantics"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.InitLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp.V2Memory"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp.V2ReturnMem"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp.V2StepShield"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.BinTreeLocals"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.MemLaws"
         }
       ],
       "Anneal.MirWp": [
@@ -1071,6 +2733,14 @@
           "module": "Anneal.MirWp.V2Memory.RefValidCore"
         }
       ],
+      "Anneal.MirWp.V2ReturnMem": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp.V2Memory"
+        }
+      ],
       "Anneal.MirWp.V2StepShield": [
         {
           "importAll": false,
@@ -1103,6 +2773,80 @@
           "isExported": false,
           "isMeta": false,
           "module": "Init.Data.Nat.Bitwise.Basic"
+        }
+      ],
+      "Anneal.SccSharding.BinChunkTree": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.NotationExtra"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.BitVec.BasicAux"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Int.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Nat.Div.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Nat.Bitwise.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.ByteArray.Bootstrap"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.String.Bootstrap"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Except"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirAst"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirSemantics"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp"
         }
       ],
       "Captured": [
@@ -6098,6 +7842,12 @@
           "isExported": false,
           "isMeta": false,
           "module": "Anneal.MirWp.ProofErgonomics"
+        },
+        {
+          "importAll": false,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Anneal.MirSymExec.V2.Soundness.TermSteps"
         }
       ],
       "Spec": [
@@ -22209,18 +23959,18 @@
         "artifacts": [
           {
             "part": "Captured.olean",
-            "sha256": "8d61d4408cebf6fc7860f17655deb3786fce0717e23022ea52aba276b409536d"
+            "sha256": "1af9fdc386298fc223297b970a70836c1b99b4704e58da30fb479def1d954bcf"
           },
           {
             "part": "Captured.olean.server",
-            "sha256": "cfe117a63147f7f6c0cab40f2059453150eb290151c5ef5da056a733ae348009"
+            "sha256": "c1748d8577e0e83db9bf98215f1b6f181ce1b39c2154afdfbd2abd20f9a8ad47"
           },
           {
             "part": "Captured.olean.private",
-            "sha256": "94deeb4f9a0410155d619988979c8397881bfaad9c912d485a6c2af51484360c"
+            "sha256": "5d8eba11c413fb93b388153ba2e674fb328f51f5eb31a0c0e8e5a74f5ebb080f"
           }
         ],
-        "sourceSha256": "28b2da495710719bad0828216b04fe060d5df5b05f945426ee754a6ad6a469f7"
+        "sourceSha256": "2e51a694ce5a03dc9420f7f55b5565efb696fd66a3e3d8f18dc5e5761fdb0bc7"
       },
       "Init.Core": {
         "artifacts": [
@@ -22601,18 +24351,18 @@
         "artifacts": [
           {
             "part": "Spec.olean",
-            "sha256": "414cd86ef2385a80b65888cb1764c3dd6f5a7595b6cb7efe86de6e8beab5b041"
+            "sha256": "8126612e0a9df42911642557a98060467086925ea4c335c18bd98b82b51293a5"
           },
           {
             "part": "Spec.olean.server",
-            "sha256": "5a195a7a9248afe92fb98bb8c598bc124a53d63f2ce7cbad8305cb849514dbf8"
+            "sha256": "ee679188b57755b4257249306c50b3a3e0f1d205cfbc9049b86caff79b17d9c7"
           },
           {
             "part": "Spec.olean.private",
-            "sha256": "cfb9e689c49871d70158afee22f09239eb021b6181817c39764a829cd6aa5643"
+            "sha256": "b701ccb2728a9c2d3d95096b357d2ed22e88e026a870c06f33fa70181f6781e1"
           }
         ],
-        "sourceSha256": "3a7368d24c71bbfb98ab247dae17d3d65cb236b08894f53d8998de1fc36cfb9f"
+        "sourceSha256": "9cde9cb6937cc4a3a671a77eeb4e0cfc2eb1f303f14220e2722128c1764b0da5"
       },
       "Trusted.MirAst.Body": {
         "artifacts": [
@@ -22992,9 +24742,9 @@
     "nanodaBinSha256": "cbf13950fc4a48f635a0beceeb5ed32dd82568b870cfd081b6391c1f2cf02ba5",
     "paranoidQuorum": false,
     "pinnedPrimitivesCount": 39,
-    "proofNdjsonSha256": "e311865db01b663b08267f10da475d80ac21e55b97f973f2544a826ebd3d82c7",
+    "proofNdjsonSha256": "6c283bbfc3ce3f592430f91e5326cc848badf9a33913515905215a2c29a3679d",
     "replay": true,
-    "replayedDeclarations": 4484,
+    "replayedDeclarations": 4734,
     "sorryDeclarations": [],
     "sources": [
       {
@@ -23576,6 +25326,294 @@
       {
         "artifacts": [
           {
+            "sha256": "3979010167caef93915f05420d4e03c2dcedf06591751dbe78883f5f4c775e4f"
+          },
+          {
+            "sha256": "daf76d391b0333fb5c2a28a2d6291993850ef0a27e605d6e3254f32509246ae3"
+          },
+          {
+            "sha256": "752fc5a409c979bc1708c54e35f9079f82743b730bfaf90f2c7c3e38517ee18b"
+          }
+        ],
+        "module": "Anneal.InitLemmas",
+        "role": "proof",
+        "sourceSha256": "5bec0460da13b7a9c40c4e462aa9c5278b6ca73b118a1fb0e96a70e0a589f90f"
+      },
+      {
+        "artifacts": [
+          {
+            "sha256": "7accc1d463c276d96f3806812c0e35a1ba43c3bbef65e4893bd2f5f67892ae9f"
+          },
+          {
+            "sha256": "1b7fed1d87e9c3e359339080accadb952e06440711d5f361cbd0ec800c74dccb"
+          },
+          {
+            "sha256": "433bbafb9a04b311f9e517399a2dd3768fc402bb9fd57174494550bb482d3a42"
+          }
+        ],
+        "module": "Anneal.LoopInvV2",
+        "role": "proof",
+        "sourceSha256": "dc9bfc3b20a3bb3a46e4e3e6262f204a6aec5678fb4cadaa53bbef101ec4e5c7"
+      },
+      {
+        "artifacts": [
+          {
+            "sha256": "65cf4f51b4dff503d662c21dc927fac19aa4cedac7b6e8f6694c6ac695e3c43f"
+          },
+          {
+            "sha256": "e528afe7938e9a2c2a0869b3cf90247697d0de4858d28d2db7d851467226b49d"
+          },
+          {
+            "sha256": "b1bc06b8b22a121509267f3ff8689b39b1f50f5052c392eb5895e7d4e60319b6"
+          }
+        ],
+        "module": "Anneal.MirSymExec.V2.BinTreeLocals",
+        "role": "proof",
+        "sourceSha256": "45d0efd4c518cdec6b70651e82c80049cc789c8affda4d8768e29a535a018d59"
+      },
+      {
+        "artifacts": [
+          {
+            "sha256": "00bef6bcb323037fb143dd6199332df1dcc9f010c2b2c9033c43dd6ea3eaa18b"
+          },
+          {
+            "sha256": "b6cfd67f4e88a68384955cff0e2a721adea435608bb0fb13280f4a3bf8c6c706"
+          },
+          {
+            "sha256": "0fe9364e1cfbf900332ee5e2bafe7b7a16d69e85c7eca2d61c81c6d8b50ae5c5"
+          }
+        ],
+        "module": "Anneal.MirSymExec.V2.Exec",
+        "role": "proof",
+        "sourceSha256": "3e9600d3f1f466c50957c68c99a970bdbbc58746500332b317990c7e95db7b84"
+      },
+      {
+        "artifacts": [
+          {
+            "sha256": "8ca283429ab2a076b4d88abe31736c6d2642e523f8bd730e54b1154794ca945d"
+          },
+          {
+            "sha256": "a6e572a6c0ff974053191ccc4a58aa9c14f2c130eb8f88a0d19a7579cb1ae615"
+          },
+          {
+            "sha256": "f7eac9c0387f04ac7438178722ae6a6db0be0cfe50a071e17b2789cd01865332"
+          }
+        ],
+        "module": "Anneal.MirSymExec.V2.Exec.AstHelpers",
+        "role": "proof",
+        "sourceSha256": "b415be1091a709498dc323487a636e7d0e807a6520d3201d08d6c9d7995d6593"
+      },
+      {
+        "artifacts": [
+          {
+            "sha256": "153b441de3b380a2493d5ef1a2dfbd9bec33e0633a93c02c8bc88a09c6d662a3"
+          },
+          {
+            "sha256": "4c92eb97621a9ee7e48030d71b2f2770cfe118893383abea10d8ee9308389c4e"
+          },
+          {
+            "sha256": "dd640e16d36ec88aa8a33f350bdf45230e1989d45d7eea781393e3075eca5ed2"
+          }
+        ],
+        "module": "Anneal.MirSymExec.V2.Exec.CopyHazard",
+        "role": "proof",
+        "sourceSha256": "0b28ec491dd4ecbfa0e65a757d861681daeabbc58162a1c0a89c6c797a614b77"
+      },
+      {
+        "artifacts": [
+          {
+            "sha256": "0c92f62248ce384fc6ec8c71c93881294d5428dba3025a2ba3580495da4e44dc"
+          },
+          {
+            "sha256": "8d3a4c8a49d246c5192e3a383f0987efa53e5bdda0999495b2270924d55cc49e"
+          },
+          {
+            "sha256": "87cab21d94ee588be226c0ba6ea985d493590bb1bf865d8ed846a088d94c0958"
+          }
+        ],
+        "module": "Anneal.MirSymExec.V2.Exec.Eval",
+        "role": "proof",
+        "sourceSha256": "bfd24833f86bad96320aa7affc1b1d0b269d84bad7aa272cefde90f95c37777a"
+      },
+      {
+        "artifacts": [
+          {
+            "sha256": "1c4f9a2f1cfeda2ad345ea119e413155709101b492cdac1e1e607b457e725132"
+          },
+          {
+            "sha256": "7184944c1878e879836a57b0eb4eea86bdc70fe77477aff6a52d09e39bbd3df4"
+          },
+          {
+            "sha256": "cdf0f263df4248c814896dc0665aded64a8430f3818ed7bed9a2aff19b832a24"
+          }
+        ],
+        "module": "Anneal.MirSymExec.V2.Exec.OpsAndCoreCalls",
+        "role": "proof",
+        "sourceSha256": "4e718814aaa1de50a2d834c6891fc9d3f6b044abf448b39189f7ca3cd1540d3b"
+      },
+      {
+        "artifacts": [
+          {
+            "sha256": "cd20279db4eeb4f33ab2dc724b2a1e47a7a8e34dbea4e9affe3ab231964389a8"
+          },
+          {
+            "sha256": "458e0024133ef31663ed1ee559c823fac17c9155164617d6228e4492cdb671c5"
+          },
+          {
+            "sha256": "56c082c25853e4cb58195a47d88714cfdf3df35dd4a40f118d6baf1fdcdfd5d8"
+          }
+        ],
+        "module": "Anneal.MirSymExec.V2.Exec.Step",
+        "role": "proof",
+        "sourceSha256": "a7d1a5266937b891f3610ef5549ab956bf4ca69d6cf41dfba94bd909dbfeb6b5"
+      },
+      {
+        "artifacts": [
+          {
+            "sha256": "8b9b0837b3f15e88773a51721e113596a809c882cadf7afa1907b8ddcede1abd"
+          },
+          {
+            "sha256": "1d29bf854163f4111e430cab62e498c939061e81e90a16e2cb9a75bd005c1176"
+          },
+          {
+            "sha256": "affb88637a30f3a811663f9616e4837dc4df8767dde096c8d5e0ff1b2082595e"
+          }
+        ],
+        "module": "Anneal.MirSymExec.V2.MemLaws",
+        "role": "proof",
+        "sourceSha256": "1629b81c1c53565b1ecab75dfe04a71547122a257d7660b0c7ebbb4da30429ee"
+      },
+      {
+        "artifacts": [
+          {
+            "sha256": "a66bffe5391032b81ef972ee51909317cfda7753581aa13d48b90fa0aed05264"
+          },
+          {
+            "sha256": "6acd349c777e8f28f12fb2222d3bec5f70a839396cd1078ff3e05b12035019b8"
+          },
+          {
+            "sha256": "6c6c5b3181df0df0b59e76bdf08ab190e5d5c536beb6ac0334b0ccb5526a44ef"
+          }
+        ],
+        "module": "Anneal.MirSymExec.V2.MemLawsBytes",
+        "role": "proof",
+        "sourceSha256": "2f530a0c1214b7c3f8134559f1e85341e33108fea836a277c999e3056f6eef50"
+      },
+      {
+        "artifacts": [
+          {
+            "sha256": "d644d86640109fdf370a9f5b6ecd559a4b812c041654778afefdcb189772c7d3"
+          },
+          {
+            "sha256": "57880a8366cd627ed59ad89783ff29295a6e0741ee5fa6aefbff03528e19e509"
+          },
+          {
+            "sha256": "8408d1211666b0ab227dc8cbe5ecb12cf2f689c087301b53c2ca115254a63b37"
+          }
+        ],
+        "module": "Anneal.MirSymExec.V2.MemLawsCodec",
+        "role": "proof",
+        "sourceSha256": "bddec2052e27a0c4da01c8ba85a864030aa15667370e7189c6f990f86edf81dc"
+      },
+      {
+        "artifacts": [
+          {
+            "sha256": "dbdad23402581c11d4440a5f2412dcceafb107589b66c139db8af6fa6c2bc545"
+          },
+          {
+            "sha256": "6350a0d23de5f35bbb593635e21570f56c3422fc4b53f4f0bba47cc90cab661e"
+          },
+          {
+            "sha256": "bb5743d56b97afa17a3311863e23c244d979a0565394aac03da95572b0989627"
+          }
+        ],
+        "module": "Anneal.MirSymExec.V2.Soundness.TermSteps",
+        "role": "proof",
+        "sourceSha256": "25192e145c533ef912601e391fd1a6b85e042400a5591dc2edb1742c9127cebd"
+      },
+      {
+        "artifacts": [
+          {
+            "sha256": "bbf9abccad9829a8febf2866ea00a83d172bb68bb0045e08f1e3a348891c96e6"
+          },
+          {
+            "sha256": "65bbaea3d65edd7513e5000b49334093d4d6c36d70288b39546c92961249b29d"
+          },
+          {
+            "sha256": "397fca401830b9b02309377f0a3da404c820a997e993c4a7744db9a4344765aa"
+          }
+        ],
+        "module": "Anneal.MirSymExec.V2.SoundnessCopyHazard",
+        "role": "proof",
+        "sourceSha256": "9787ff3efb67d0f4455dfbd130a9a491deaa1a6117d070c192a0b94fd95e5493"
+      },
+      {
+        "artifacts": [
+          {
+            "sha256": "c5a253765711d76d990cb978ad1e0a25548bac8046919bcbbf0666a04c7eab12"
+          },
+          {
+            "sha256": "c784b4afcbbfc3d08d4194d0bbfe015cc5b274feb3e867f22cdcd93b2b37c7cf"
+          },
+          {
+            "sha256": "00d9ec1804efebf04ae39fcab433fe20d83e6082310671beede8c697fe531823"
+          }
+        ],
+        "module": "Anneal.MirSymExec.V2.SoundnessHelpers",
+        "role": "proof",
+        "sourceSha256": "376e749d99be68a85f03eb7770aac5b5a6628c2485e592bf386f95d5f5c8edb0"
+      },
+      {
+        "artifacts": [
+          {
+            "sha256": "c73095aa8d8469571e4f802f0a1bf37f2dfdeb38b4ac2d5d06ea2f8ade4aeb3d"
+          },
+          {
+            "sha256": "1e7e8575710b7af9d114e2470f3ffe06b7bafe953ef0de0ed65bc40acea22e66"
+          },
+          {
+            "sha256": "8a051fb7d98ea80dd5d2e79799a006e673fdf8505c4f1c8747417322391c6cb5"
+          }
+        ],
+        "module": "Anneal.MirSymExec.V2.SoundnessOperand",
+        "role": "proof",
+        "sourceSha256": "6be980d8711c31d055772d96ca0d16c645b7148118ba6f424a9c25e1e34b55a8"
+      },
+      {
+        "artifacts": [
+          {
+            "sha256": "727aae0a1b9c1649a03be608932e8dedaec18d2240aa85325222457be3222d2b"
+          },
+          {
+            "sha256": "2946a5e343585246bc49ee24ff9cf5cc53f6b21b7b7bed2a5c3f996d6b66c3cb"
+          },
+          {
+            "sha256": "837c46170d72f7e5f03e3099686f5d9a200c283607177674650257677b19e391"
+          }
+        ],
+        "module": "Anneal.MirSymExec.V2.SoundnessStmt",
+        "role": "proof",
+        "sourceSha256": "56042a1178d141ca72c254f9a38baae95d930b23f2961761b5180011a2f11ab5"
+      },
+      {
+        "artifacts": [
+          {
+            "sha256": "adb0709905324035d430ce0d163e12402a72b1eaa4add5ceca935d105648301b"
+          },
+          {
+            "sha256": "2f722f8ef399f141c898e9a7d050ec1a10e0e4e4780588f39cbb442e9f78527c"
+          },
+          {
+            "sha256": "52f5200db268fab138224ed1910765269cd6485dff947d859c3cc084dcb4ca66"
+          }
+        ],
+        "module": "Anneal.MirSymExec.V2.Values",
+        "role": "proof",
+        "sourceSha256": "c62710d9b68cfc87341a17f2dc1b307795e18b8516ed56fb2aed5e11335093b2"
+      },
+      {
+        "artifacts": [
+          {
             "sha256": "33dcde4eeed58d27ce25c3f1e3822ff00772e10f8e525cddb738c2b0ecd8adb9"
           },
           {
@@ -23768,6 +25806,22 @@
       {
         "artifacts": [
           {
+            "sha256": "a03565821d86986c1de931352c9add4cde7635a043227a17bf8f5ff8e71f5ba7"
+          },
+          {
+            "sha256": "758f6a7262820ccc38b64fb41aa2cc12f122826c00942422ca02d6aa872a3db9"
+          },
+          {
+            "sha256": "ed79b592bc610e092b43dd4d9abb08df12fed357ceebe1840bbce980a885bd5b"
+          }
+        ],
+        "module": "Anneal.MirWp.V2ReturnMem",
+        "role": "proof",
+        "sourceSha256": "2b463fb7a2c70b950ee48413d4b44f877f57fd238b435f343d7cbb06f0074a52"
+      },
+      {
+        "artifacts": [
+          {
             "sha256": "fb2848d0e610bef1f2a0fa8eb7ed35cdf14d28ea3636f67c747b2536920a7a53"
           },
           {
@@ -23800,50 +25854,66 @@
       {
         "artifacts": [
           {
-            "sha256": "8d61d4408cebf6fc7860f17655deb3786fce0717e23022ea52aba276b409536d"
+            "sha256": "f56fc24212ceadaa91cfdd240a45cf70e0ec5a234d6f0c2b7acfbfa4de51a4c3"
           },
           {
-            "sha256": "cfe117a63147f7f6c0cab40f2059453150eb290151c5ef5da056a733ae348009"
+            "sha256": "8337bb03f5c6c54eaceb43bbcac2e9b5baafe0dd8846b4303e4a3c569fc44d50"
           },
           {
-            "sha256": "94deeb4f9a0410155d619988979c8397881bfaad9c912d485a6c2af51484360c"
+            "sha256": "1f6d695cac8169a70a9d67495775f855abd2fc54baff496e3b9dd8578f24b140"
+          }
+        ],
+        "module": "Anneal.SccSharding.BinChunkTree",
+        "role": "proof",
+        "sourceSha256": "6053c33cf7d91339e47fdead1318274daae93fd64153ed11ae90292002f6295c"
+      },
+      {
+        "artifacts": [
+          {
+            "sha256": "1af9fdc386298fc223297b970a70836c1b99b4704e58da30fb479def1d954bcf"
+          },
+          {
+            "sha256": "c1748d8577e0e83db9bf98215f1b6f181ce1b39c2154afdfbd2abd20f9a8ad47"
+          },
+          {
+            "sha256": "5d8eba11c413fb93b388153ba2e674fb328f51f5eb31a0c0e8e5a74f5ebb080f"
           }
         ],
         "module": "Captured",
         "role": "capture",
-        "sourceSha256": "28b2da495710719bad0828216b04fe060d5df5b05f945426ee754a6ad6a469f7"
+        "sourceSha256": "2e51a694ce5a03dc9420f7f55b5565efb696fd66a3e3d8f18dc5e5761fdb0bc7"
       },
       {
         "artifacts": [
           {
-            "sha256": "414cd86ef2385a80b65888cb1764c3dd6f5a7595b6cb7efe86de6e8beab5b041"
+            "sha256": "8126612e0a9df42911642557a98060467086925ea4c335c18bd98b82b51293a5"
           },
           {
-            "sha256": "5a195a7a9248afe92fb98bb8c598bc124a53d63f2ce7cbad8305cb849514dbf8"
+            "sha256": "ee679188b57755b4257249306c50b3a3e0f1d205cfbc9049b86caff79b17d9c7"
           },
           {
-            "sha256": "cfb9e689c49871d70158afee22f09239eb021b6181817c39764a829cd6aa5643"
+            "sha256": "b701ccb2728a9c2d3d95096b357d2ed22e88e026a870c06f33fa70181f6781e1"
           }
         ],
         "module": "Spec",
         "role": "specification",
-        "sourceSha256": "3a7368d24c71bbfb98ab247dae17d3d65cb236b08894f53d8998de1fc36cfb9f"
+        "sourceSha256": "9cde9cb6937cc4a3a671a77eeb4e0cfc2eb1f303f14220e2722128c1764b0da5"
       },
       {
         "artifacts": [
           {
-            "sha256": "9cd4944b2486bd52fb7955ab64825030ddf3e4367ac197114dbbb8c7c7c1a9ec"
+            "sha256": "0f217ce6a7ee1c6f8f2c829746ae288757c9d870eedb7159483ae58724ee1b6e"
           },
           {
-            "sha256": "3f01d1bd25fc9282d3acf3c6182cc0e878bf0d6dace0394db762cc17caf11f0e"
+            "sha256": "4beeed201a4f8da88f886ba9fc8d2f3e3e506f97c407a7c4e0d26a6f73632743"
           },
           {
-            "sha256": "38d33c84564681fd36dd3ea2baa8ad11563236083c49d030dfbf12d9b4956e97"
+            "sha256": "609375b82eb2c7185d2a612de44d958ebf5acfc6107be39196f2d203c117b745"
           }
         ],
         "module": "Proof",
         "role": "proof",
-        "sourceSha256": "4fba1b0ff042018f977e558cdb025ee9f98d2f1fd4e3c353726a5dfe8a4cf8a8"
+        "sourceSha256": "d193a558ab6d5f4bfade155d4620ed35159b390d5f13990e4e66fb57f7424956"
       },
       {
         "artifacts": [
@@ -25815,7 +27885,43 @@
       },
       {
         "module": "Spec",
-        "name": "Spec.SatisfiesIC5"
+        "name": "Spec.SatisfiesClientPlacementGate"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.SatisfiesIC5AndADR024"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.SatisfiesID3"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.SatisfiesInternalWriteGate"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.autoEvacContract"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.autoEvacContract._sparseCasesOn_1"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.autoEvacContract._sparseCasesOn_2"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.autoEvacContract.match_1"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.autoEvacIdentity"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.clientAdmitIdentity"
       },
       {
         "module": "Spec",
@@ -25843,7 +27949,31 @@
       },
       {
         "module": "Spec",
+        "name": "Spec.healthGateContract"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.healthGateContract._sparseCasesOn_1"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.healthGateContract._sparseCasesOn_2"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.healthGateContract._sparseCasesOn_3"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.healthGateContract.match_1"
+      },
+      {
+        "module": "Spec",
         "name": "Spec.healthIdentity"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.internalAdmitIdentity"
       },
       {
         "module": "Spec",
@@ -25856,10 +27986,6 @@
       {
         "module": "Spec",
         "name": "Spec.property.match_1"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.property.match_2"
       },
       {
         "module": "Spec",
@@ -37642,6 +39768,18 @@
       },
       {
         "module": "Captured",
+        "name": "Captured.body_3"
+      },
+      {
+        "module": "Captured",
+        "name": "Captured.body_4"
+      },
+      {
+        "module": "Captured",
+        "name": "Captured.body_5"
+      },
+      {
+        "module": "Captured",
         "name": "Captured.program"
       },
       {
@@ -40549,20 +42687,20 @@
         "name": "trivial"
       }
     ],
-    "sysrootPinnedDeclarations": 1703,
-    "sysrootPinsSha256": "3304746d44ffba7c36cd70f91abe407da889238da196a0a0ef0ab942d03a10dc",
+    "sysrootPinnedDeclarations": 1734,
+    "sysrootPinsSha256": "01969ac15fd92ccfb56ee923b55fa13f87931a723d31767a7ed31904cb762a5f",
     "theorem": "Proof.verify",
     "timingMs": {
-      "conRon": 2503,
-      "exportExpected": 1095,
-      "exportProof": 1644,
+      "conRon": 4278,
+      "exportExpected": 1387,
+      "exportProof": 2771,
       "initPrimitives": 0,
       "nanoda": 0,
       "paranoidQuorum": 0,
-      "rustCompare": 755,
-      "sysrootPins": 423,
+      "rustCompare": 1277,
+      "sysrootPins": 635,
       "targetConsts": 1,
-      "total": 4580
+      "total": 7175
     },
     "toolchain": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)"
   },
@@ -40571,7 +42709,7 @@
     "mir_semantics"
   ],
   "capture_binary_sha256": "822c0d9f2767ea017ba10ae2851abb5f1c1032b994732d7289c7e2b6745ce923",
-  "capture_sha256": "5998aff1d962e0dbee2d8b96ebd9f51c7336e58537ccdd0a3cd52c8121ae60d9",
+  "capture_sha256": "20e29c1d719fba181442e87b9f179d114274747998200c5f40a9f521fff764cb",
   "census": [
     {
       "def_id": 0,
@@ -40624,8 +42762,8 @@
     {
       "def_id": 6,
       "has_body": false,
-      "kind": "Impl { of_trait: true }",
-      "path": "<PoolHealth as core::fmt::Display>",
+      "kind": "Impl { of_trait: false }",
+      "path": "PoolHealth",
       "required": true,
       "selected": false
     },
@@ -40633,12 +42771,36 @@
       "def_id": 7,
       "has_body": true,
       "kind": "AssocFn",
+      "path": "PoolHealth::accepts_client_placements",
+      "required": true,
+      "selected": true
+    },
+    {
+      "def_id": 8,
+      "has_body": true,
+      "kind": "AssocFn",
+      "path": "PoolHealth::accepts_internal_writes",
+      "required": true,
+      "selected": true
+    },
+    {
+      "def_id": 9,
+      "has_body": false,
+      "kind": "Impl { of_trait: true }",
+      "path": "<PoolHealth as core::fmt::Display>",
+      "required": true,
+      "selected": false
+    },
+    {
+      "def_id": 10,
+      "has_body": true,
+      "kind": "AssocFn",
       "path": "<PoolHealth as core::fmt::Display>::fmt",
       "required": true,
       "selected": false
     },
     {
-      "def_id": 8,
+      "def_id": 11,
       "has_body": false,
       "kind": "Impl { of_trait: false }",
       "path": "CapacityThresholds",
@@ -40646,7 +42808,7 @@
       "selected": false
     },
     {
-      "def_id": 9,
+      "def_id": 12,
       "has_body": true,
       "kind": "AssocFn",
       "path": "CapacityThresholds::nvme",
@@ -40654,7 +42816,7 @@
       "selected": true
     },
     {
-      "def_id": 10,
+      "def_id": 13,
       "has_body": true,
       "kind": "AssocFn",
       "path": "CapacityThresholds::hdd",
@@ -40662,7 +42824,7 @@
       "selected": true
     },
     {
-      "def_id": 11,
+      "def_id": 14,
       "has_body": true,
       "kind": "AssocFn",
       "path": "CapacityThresholds::health",
@@ -40670,7 +42832,15 @@
       "selected": true
     },
     {
-      "def_id": 12,
+      "def_id": 15,
+      "has_body": true,
+      "kind": "Fn",
+      "path": "should_auto_evacuate_flags",
+      "required": true,
+      "selected": true
+    },
+    {
+      "def_id": 16,
       "has_body": false,
       "kind": "Impl { of_trait: false }",
       "path": "ManagedDevice",
@@ -40678,7 +42848,7 @@
       "selected": false
     },
     {
-      "def_id": 13,
+      "def_id": 17,
       "has_body": true,
       "kind": "AssocFn",
       "path": "ManagedDevice::new",
@@ -40686,7 +42856,7 @@
       "selected": false
     },
     {
-      "def_id": 14,
+      "def_id": 18,
       "has_body": true,
       "kind": "AssocFn",
       "path": "ManagedDevice::should_auto_evacuate",
@@ -40694,7 +42864,7 @@
       "selected": false
     },
     {
-      "def_id": 15,
+      "def_id": 19,
       "has_body": true,
       "kind": "AssocFn",
       "path": "ManagedDevice::is_throttled",
@@ -40702,7 +42872,7 @@
       "selected": false
     },
     {
-      "def_id": 16,
+      "def_id": 20,
       "has_body": true,
       "kind": "Closure",
       "path": "ManagedDevice::is_throttled::{closure#0}",
@@ -40710,7 +42880,7 @@
       "selected": false
     },
     {
-      "def_id": 17,
+      "def_id": 21,
       "has_body": false,
       "kind": "Enum",
       "path": "DeviceState",
@@ -40718,42 +42888,10 @@
       "selected": false
     },
     {
-      "def_id": 18,
-      "has_body": false,
-      "kind": "Variant",
-      "path": "DeviceState::Healthy",
-      "required": false,
-      "selected": false
-    },
-    {
-      "def_id": 19,
-      "has_body": false,
-      "kind": "Ctor(Variant, Const)",
-      "path": "DeviceState::Healthy",
-      "required": false,
-      "selected": false
-    },
-    {
-      "def_id": 20,
-      "has_body": false,
-      "kind": "Variant",
-      "path": "DeviceState::Warning",
-      "required": false,
-      "selected": false
-    },
-    {
-      "def_id": 21,
-      "has_body": false,
-      "kind": "Ctor(Variant, Const)",
-      "path": "DeviceState::Warning",
-      "required": false,
-      "selected": false
-    },
-    {
       "def_id": 22,
       "has_body": false,
       "kind": "Variant",
-      "path": "DeviceState::Degraded",
+      "path": "DeviceState::Healthy",
       "required": false,
       "selected": false
     },
@@ -40761,7 +42899,7 @@
       "def_id": 23,
       "has_body": false,
       "kind": "Ctor(Variant, Const)",
-      "path": "DeviceState::Degraded",
+      "path": "DeviceState::Healthy",
       "required": false,
       "selected": false
     },
@@ -40769,7 +42907,7 @@
       "def_id": 24,
       "has_body": false,
       "kind": "Variant",
-      "path": "DeviceState::Evacuating",
+      "path": "DeviceState::Warning",
       "required": false,
       "selected": false
     },
@@ -40777,7 +42915,7 @@
       "def_id": 25,
       "has_body": false,
       "kind": "Ctor(Variant, Const)",
-      "path": "DeviceState::Evacuating",
+      "path": "DeviceState::Warning",
       "required": false,
       "selected": false
     },
@@ -40785,7 +42923,7 @@
       "def_id": 26,
       "has_body": false,
       "kind": "Variant",
-      "path": "DeviceState::Removed",
+      "path": "DeviceState::Degraded",
       "required": false,
       "selected": false
     },
@@ -40793,7 +42931,7 @@
       "def_id": 27,
       "has_body": false,
       "kind": "Ctor(Variant, Const)",
-      "path": "DeviceState::Removed",
+      "path": "DeviceState::Degraded",
       "required": false,
       "selected": false
     },
@@ -40801,7 +42939,7 @@
       "def_id": 28,
       "has_body": false,
       "kind": "Variant",
-      "path": "DeviceState::Failed",
+      "path": "DeviceState::Evacuating",
       "required": false,
       "selected": false
     },
@@ -40809,12 +42947,44 @@
       "def_id": 29,
       "has_body": false,
       "kind": "Ctor(Variant, Const)",
-      "path": "DeviceState::Failed",
+      "path": "DeviceState::Evacuating",
       "required": false,
       "selected": false
     },
     {
       "def_id": 30,
+      "has_body": false,
+      "kind": "Variant",
+      "path": "DeviceState::Removed",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 31,
+      "has_body": false,
+      "kind": "Ctor(Variant, Const)",
+      "path": "DeviceState::Removed",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 32,
+      "has_body": false,
+      "kind": "Variant",
+      "path": "DeviceState::Failed",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 33,
+      "has_body": false,
+      "kind": "Ctor(Variant, Const)",
+      "path": "DeviceState::Failed",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 34,
       "has_body": false,
       "kind": "Impl { of_trait: true }",
       "path": "<DeviceState as core::clone::Clone>",
@@ -40822,7 +42992,7 @@
       "selected": false
     },
     {
-      "def_id": 31,
+      "def_id": 35,
       "has_body": true,
       "kind": "AssocFn",
       "path": "<DeviceState as core::clone::Clone>::clone",
@@ -40830,7 +43000,7 @@
       "selected": false
     },
     {
-      "def_id": 32,
+      "def_id": 36,
       "has_body": false,
       "kind": "Impl { of_trait: true }",
       "path": "<DeviceState as core::fmt::Debug>",
@@ -40838,7 +43008,7 @@
       "selected": false
     },
     {
-      "def_id": 33,
+      "def_id": 37,
       "has_body": true,
       "kind": "AssocFn",
       "path": "<DeviceState as core::fmt::Debug>::fmt",
@@ -40846,7 +43016,7 @@
       "selected": false
     },
     {
-      "def_id": 34,
+      "def_id": 38,
       "has_body": false,
       "kind": "Impl { of_trait: true }",
       "path": "<DeviceState as core::cmp::Eq>",
@@ -40854,7 +43024,7 @@
       "selected": false
     },
     {
-      "def_id": 35,
+      "def_id": 39,
       "has_body": true,
       "kind": "AssocFn",
       "path": "<DeviceState as core::cmp::Eq>::assert_fields_are_eq",
@@ -40862,7 +43032,7 @@
       "selected": false
     },
     {
-      "def_id": 36,
+      "def_id": 40,
       "has_body": false,
       "kind": "Impl { of_trait: true }",
       "path": "<DeviceState as core::marker::StructuralPartialEq>",
@@ -40870,7 +43040,7 @@
       "selected": false
     },
     {
-      "def_id": 37,
+      "def_id": 41,
       "has_body": false,
       "kind": "Impl { of_trait: true }",
       "path": "<DeviceState as core::cmp::PartialEq>",
@@ -40878,7 +43048,7 @@
       "selected": false
     },
     {
-      "def_id": 38,
+      "def_id": 42,
       "has_body": true,
       "kind": "AssocFn",
       "path": "<DeviceState as core::cmp::PartialEq>::eq",
@@ -40886,7 +43056,7 @@
       "selected": false
     },
     {
-      "def_id": 39,
+      "def_id": 43,
       "has_body": false,
       "kind": "Enum",
       "path": "PoolHealth",
@@ -40894,42 +43064,10 @@
       "selected": false
     },
     {
-      "def_id": 40,
-      "has_body": false,
-      "kind": "Variant",
-      "path": "PoolHealth::Healthy",
-      "required": false,
-      "selected": false
-    },
-    {
-      "def_id": 41,
-      "has_body": false,
-      "kind": "Ctor(Variant, Const)",
-      "path": "PoolHealth::Healthy",
-      "required": false,
-      "selected": false
-    },
-    {
-      "def_id": 42,
-      "has_body": false,
-      "kind": "Variant",
-      "path": "PoolHealth::Warning",
-      "required": false,
-      "selected": false
-    },
-    {
-      "def_id": 43,
-      "has_body": false,
-      "kind": "Ctor(Variant, Const)",
-      "path": "PoolHealth::Warning",
-      "required": false,
-      "selected": false
-    },
-    {
       "def_id": 44,
       "has_body": false,
       "kind": "Variant",
-      "path": "PoolHealth::Critical",
+      "path": "PoolHealth::Healthy",
       "required": false,
       "selected": false
     },
@@ -40937,7 +43075,7 @@
       "def_id": 45,
       "has_body": false,
       "kind": "Ctor(Variant, Const)",
-      "path": "PoolHealth::Critical",
+      "path": "PoolHealth::Healthy",
       "required": false,
       "selected": false
     },
@@ -40945,7 +43083,7 @@
       "def_id": 46,
       "has_body": false,
       "kind": "Variant",
-      "path": "PoolHealth::Full",
+      "path": "PoolHealth::Warning",
       "required": false,
       "selected": false
     },
@@ -40953,63 +43091,63 @@
       "def_id": 47,
       "has_body": false,
       "kind": "Ctor(Variant, Const)",
-      "path": "PoolHealth::Full",
+      "path": "PoolHealth::Warning",
       "required": false,
       "selected": false
     },
     {
       "def_id": 48,
       "has_body": false,
-      "kind": "Impl { of_trait: true }",
-      "path": "<PoolHealth as core::clone::Clone>",
-      "required": true,
+      "kind": "Variant",
+      "path": "PoolHealth::Critical",
+      "required": false,
       "selected": false
     },
     {
       "def_id": 49,
-      "has_body": true,
-      "kind": "AssocFn",
-      "path": "<PoolHealth as core::clone::Clone>::clone",
-      "required": true,
+      "has_body": false,
+      "kind": "Ctor(Variant, Const)",
+      "path": "PoolHealth::Critical",
+      "required": false,
       "selected": false
     },
     {
       "def_id": 50,
       "has_body": false,
-      "kind": "Impl { of_trait: true }",
-      "path": "<PoolHealth as core::fmt::Debug>",
-      "required": true,
+      "kind": "Variant",
+      "path": "PoolHealth::ReadOnly",
+      "required": false,
       "selected": false
     },
     {
       "def_id": 51,
-      "has_body": true,
-      "kind": "AssocFn",
-      "path": "<PoolHealth as core::fmt::Debug>::fmt",
-      "required": true,
+      "has_body": false,
+      "kind": "Ctor(Variant, Const)",
+      "path": "PoolHealth::ReadOnly",
+      "required": false,
       "selected": false
     },
     {
       "def_id": 52,
       "has_body": false,
-      "kind": "Impl { of_trait: true }",
-      "path": "<PoolHealth as core::cmp::Eq>",
-      "required": true,
+      "kind": "Variant",
+      "path": "PoolHealth::Full",
+      "required": false,
       "selected": false
     },
     {
       "def_id": 53,
-      "has_body": true,
-      "kind": "AssocFn",
-      "path": "<PoolHealth as core::cmp::Eq>::assert_fields_are_eq",
-      "required": true,
+      "has_body": false,
+      "kind": "Ctor(Variant, Const)",
+      "path": "PoolHealth::Full",
+      "required": false,
       "selected": false
     },
     {
       "def_id": 54,
       "has_body": false,
       "kind": "Impl { of_trait: true }",
-      "path": "<PoolHealth as core::marker::StructuralPartialEq>",
+      "path": "<PoolHealth as core::clone::TrivialClone>",
       "required": true,
       "selected": false
     },
@@ -41017,7 +43155,7 @@
       "def_id": 55,
       "has_body": false,
       "kind": "Impl { of_trait: true }",
-      "path": "<PoolHealth as core::cmp::PartialEq>",
+      "path": "<PoolHealth as core::clone::Clone>",
       "required": true,
       "selected": false
     },
@@ -41025,55 +43163,55 @@
       "def_id": 56,
       "has_body": true,
       "kind": "AssocFn",
-      "path": "<PoolHealth as core::cmp::PartialEq>::eq",
+      "path": "<PoolHealth as core::clone::Clone>::clone",
       "required": true,
       "selected": false
     },
     {
       "def_id": 57,
       "has_body": false,
-      "kind": "Struct",
-      "path": "CapacityThresholds",
+      "kind": "Impl { of_trait: true }",
+      "path": "<PoolHealth as core::marker::Copy>",
       "required": true,
       "selected": false
     },
     {
       "def_id": 58,
       "has_body": false,
-      "kind": "Field",
-      "path": "CapacityThresholds::warning_pct",
-      "required": false,
+      "kind": "Impl { of_trait: true }",
+      "path": "<PoolHealth as core::fmt::Debug>",
+      "required": true,
       "selected": false
     },
     {
       "def_id": 59,
-      "has_body": false,
-      "kind": "Field",
-      "path": "CapacityThresholds::critical_pct",
-      "required": false,
+      "has_body": true,
+      "kind": "AssocFn",
+      "path": "<PoolHealth as core::fmt::Debug>::fmt",
+      "required": true,
       "selected": false
     },
     {
       "def_id": 60,
       "has_body": false,
-      "kind": "Field",
-      "path": "CapacityThresholds::full_pct",
-      "required": false,
+      "kind": "Impl { of_trait: true }",
+      "path": "<PoolHealth as core::cmp::Eq>",
+      "required": true,
       "selected": false
     },
     {
       "def_id": 61,
-      "has_body": false,
-      "kind": "Impl { of_trait: true }",
-      "path": "<CapacityThresholds as core::clone::Clone>",
+      "has_body": true,
+      "kind": "AssocFn",
+      "path": "<PoolHealth as core::cmp::Eq>::assert_fields_are_eq",
       "required": true,
       "selected": false
     },
     {
       "def_id": 62,
-      "has_body": true,
-      "kind": "AssocFn",
-      "path": "<CapacityThresholds as core::clone::Clone>::clone",
+      "has_body": false,
+      "kind": "Impl { of_trait: true }",
+      "path": "<PoolHealth as core::marker::StructuralPartialEq>",
       "required": true,
       "selected": false
     },
@@ -41081,7 +43219,7 @@
       "def_id": 63,
       "has_body": false,
       "kind": "Impl { of_trait: true }",
-      "path": "<CapacityThresholds as core::fmt::Debug>",
+      "path": "<PoolHealth as core::cmp::PartialEq>",
       "required": true,
       "selected": false
     },
@@ -41089,7 +43227,7 @@
       "def_id": 64,
       "has_body": true,
       "kind": "AssocFn",
-      "path": "<CapacityThresholds as core::fmt::Debug>::fmt",
+      "path": "<PoolHealth as core::cmp::PartialEq>::eq",
       "required": true,
       "selected": false
     },
@@ -41097,7 +43235,7 @@
       "def_id": 65,
       "has_body": false,
       "kind": "Struct",
-      "path": "DeviceStateTransition",
+      "path": "CapacityThresholds",
       "required": true,
       "selected": false
     },
@@ -41105,7 +43243,7 @@
       "def_id": 66,
       "has_body": false,
       "kind": "Field",
-      "path": "DeviceStateTransition::device_id",
+      "path": "CapacityThresholds::warning_pct",
       "required": false,
       "selected": false
     },
@@ -41113,7 +43251,7 @@
       "def_id": 67,
       "has_body": false,
       "kind": "Field",
-      "path": "DeviceStateTransition::old_state",
+      "path": "CapacityThresholds::critical_pct",
       "required": false,
       "selected": false
     },
@@ -41121,7 +43259,7 @@
       "def_id": 68,
       "has_body": false,
       "kind": "Field",
-      "path": "DeviceStateTransition::new_state",
+      "path": "CapacityThresholds::readonly_pct",
       "required": false,
       "selected": false
     },
@@ -41129,7 +43267,7 @@
       "def_id": 69,
       "has_body": false,
       "kind": "Field",
-      "path": "DeviceStateTransition::reason",
+      "path": "CapacityThresholds::full_pct",
       "required": false,
       "selected": false
     },
@@ -41137,31 +43275,31 @@
       "def_id": 70,
       "has_body": false,
       "kind": "Impl { of_trait: true }",
-      "path": "<DeviceStateTransition as core::clone::Clone>",
+      "path": "<CapacityThresholds as core::clone::TrivialClone>",
       "required": true,
       "selected": false
     },
     {
       "def_id": 71,
-      "has_body": true,
-      "kind": "AssocFn",
-      "path": "<DeviceStateTransition as core::clone::Clone>::clone",
+      "has_body": false,
+      "kind": "Impl { of_trait: true }",
+      "path": "<CapacityThresholds as core::clone::Clone>",
       "required": true,
       "selected": false
     },
     {
       "def_id": 72,
-      "has_body": false,
-      "kind": "Impl { of_trait: true }",
-      "path": "<DeviceStateTransition as core::fmt::Debug>",
+      "has_body": true,
+      "kind": "AssocFn",
+      "path": "<CapacityThresholds as core::clone::Clone>::clone",
       "required": true,
       "selected": false
     },
     {
       "def_id": 73,
-      "has_body": true,
-      "kind": "AssocFn",
-      "path": "<DeviceStateTransition as core::fmt::Debug>::fmt",
+      "has_body": false,
+      "kind": "Impl { of_trait: true }",
+      "path": "<CapacityThresholds as core::marker::Copy>",
       "required": true,
       "selected": false
     },
@@ -41169,7 +43307,7 @@
       "def_id": 74,
       "has_body": false,
       "kind": "Impl { of_trait: true }",
-      "path": "<DeviceStateTransition as core::cmp::Eq>",
+      "path": "<CapacityThresholds as core::fmt::Debug>",
       "required": true,
       "selected": false
     },
@@ -41177,7 +43315,7 @@
       "def_id": 75,
       "has_body": true,
       "kind": "AssocFn",
-      "path": "<DeviceStateTransition as core::cmp::Eq>::assert_fields_are_eq",
+      "path": "<CapacityThresholds as core::fmt::Debug>::fmt",
       "required": true,
       "selected": false
     },
@@ -41185,55 +43323,55 @@
       "def_id": 76,
       "has_body": false,
       "kind": "Impl { of_trait: true }",
-      "path": "<DeviceStateTransition as core::marker::StructuralPartialEq>",
+      "path": "<CapacityThresholds as core::cmp::Eq>",
       "required": true,
       "selected": false
     },
     {
       "def_id": 77,
-      "has_body": false,
-      "kind": "Impl { of_trait: true }",
-      "path": "<DeviceStateTransition as core::cmp::PartialEq>",
+      "has_body": true,
+      "kind": "AssocFn",
+      "path": "<CapacityThresholds as core::cmp::Eq>::assert_fields_are_eq",
       "required": true,
       "selected": false
     },
     {
       "def_id": 78,
-      "has_body": true,
-      "kind": "AssocFn",
-      "path": "<DeviceStateTransition as core::cmp::PartialEq>::eq",
+      "has_body": false,
+      "kind": "Impl { of_trait: true }",
+      "path": "<CapacityThresholds as core::marker::StructuralPartialEq>",
       "required": true,
       "selected": false
     },
     {
       "def_id": 79,
       "has_body": false,
-      "kind": "Struct",
-      "path": "ManagedDevice",
+      "kind": "Impl { of_trait: true }",
+      "path": "<CapacityThresholds as core::cmp::PartialEq>",
       "required": true,
       "selected": false
     },
     {
       "def_id": 80,
-      "has_body": false,
-      "kind": "Field",
-      "path": "ManagedDevice::id",
-      "required": false,
+      "has_body": true,
+      "kind": "AssocFn",
+      "path": "<CapacityThresholds as core::cmp::PartialEq>::eq",
+      "required": true,
       "selected": false
     },
     {
       "def_id": 81,
       "has_body": false,
-      "kind": "Field",
-      "path": "ManagedDevice::path",
-      "required": false,
+      "kind": "Struct",
+      "path": "DeviceStateTransition",
+      "required": true,
       "selected": false
     },
     {
       "def_id": 82,
       "has_body": false,
       "kind": "Field",
-      "path": "ManagedDevice::state",
+      "path": "DeviceStateTransition::device_id",
       "required": false,
       "selected": false
     },
@@ -41241,7 +43379,7 @@
       "def_id": 83,
       "has_body": false,
       "kind": "Field",
-      "path": "ManagedDevice::chunk_count",
+      "path": "DeviceStateTransition::old_state",
       "required": false,
       "selected": false
     },
@@ -41249,7 +43387,7 @@
       "def_id": 84,
       "has_body": false,
       "kind": "Field",
-      "path": "ManagedDevice::capacity_bytes",
+      "path": "DeviceStateTransition::new_state",
       "required": false,
       "selected": false
     },
@@ -41257,12 +43395,140 @@
       "def_id": 85,
       "has_body": false,
       "kind": "Field",
-      "path": "ManagedDevice::smart_wear_pct",
+      "path": "DeviceStateTransition::reason",
       "required": false,
       "selected": false
     },
     {
       "def_id": 86,
+      "has_body": false,
+      "kind": "Impl { of_trait: true }",
+      "path": "<DeviceStateTransition as core::clone::Clone>",
+      "required": true,
+      "selected": false
+    },
+    {
+      "def_id": 87,
+      "has_body": true,
+      "kind": "AssocFn",
+      "path": "<DeviceStateTransition as core::clone::Clone>::clone",
+      "required": true,
+      "selected": false
+    },
+    {
+      "def_id": 88,
+      "has_body": false,
+      "kind": "Impl { of_trait: true }",
+      "path": "<DeviceStateTransition as core::fmt::Debug>",
+      "required": true,
+      "selected": false
+    },
+    {
+      "def_id": 89,
+      "has_body": true,
+      "kind": "AssocFn",
+      "path": "<DeviceStateTransition as core::fmt::Debug>::fmt",
+      "required": true,
+      "selected": false
+    },
+    {
+      "def_id": 90,
+      "has_body": false,
+      "kind": "Impl { of_trait: true }",
+      "path": "<DeviceStateTransition as core::cmp::Eq>",
+      "required": true,
+      "selected": false
+    },
+    {
+      "def_id": 91,
+      "has_body": true,
+      "kind": "AssocFn",
+      "path": "<DeviceStateTransition as core::cmp::Eq>::assert_fields_are_eq",
+      "required": true,
+      "selected": false
+    },
+    {
+      "def_id": 92,
+      "has_body": false,
+      "kind": "Impl { of_trait: true }",
+      "path": "<DeviceStateTransition as core::marker::StructuralPartialEq>",
+      "required": true,
+      "selected": false
+    },
+    {
+      "def_id": 93,
+      "has_body": false,
+      "kind": "Impl { of_trait: true }",
+      "path": "<DeviceStateTransition as core::cmp::PartialEq>",
+      "required": true,
+      "selected": false
+    },
+    {
+      "def_id": 94,
+      "has_body": true,
+      "kind": "AssocFn",
+      "path": "<DeviceStateTransition as core::cmp::PartialEq>::eq",
+      "required": true,
+      "selected": false
+    },
+    {
+      "def_id": 95,
+      "has_body": false,
+      "kind": "Struct",
+      "path": "ManagedDevice",
+      "required": true,
+      "selected": false
+    },
+    {
+      "def_id": 96,
+      "has_body": false,
+      "kind": "Field",
+      "path": "ManagedDevice::id",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 97,
+      "has_body": false,
+      "kind": "Field",
+      "path": "ManagedDevice::path",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 98,
+      "has_body": false,
+      "kind": "Field",
+      "path": "ManagedDevice::state",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 99,
+      "has_body": false,
+      "kind": "Field",
+      "path": "ManagedDevice::chunk_count",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 100,
+      "has_body": false,
+      "kind": "Field",
+      "path": "ManagedDevice::capacity_bytes",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 101,
+      "has_body": false,
+      "kind": "Field",
+      "path": "ManagedDevice::smart_wear_pct",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 102,
       "has_body": false,
       "kind": "Field",
       "path": "ManagedDevice::reallocated_sectors",
@@ -41270,7 +43536,7 @@
       "selected": false
     },
     {
-      "def_id": 87,
+      "def_id": 103,
       "has_body": false,
       "kind": "Field",
       "path": "ManagedDevice::temperature_c",
@@ -41278,7 +43544,7 @@
       "selected": false
     },
     {
-      "def_id": 88,
+      "def_id": 104,
       "has_body": false,
       "kind": "Field",
       "path": "ManagedDevice::evacuation_progress",
@@ -41286,7 +43552,7 @@
       "selected": false
     },
     {
-      "def_id": 89,
+      "def_id": 105,
       "has_body": false,
       "kind": "Impl { of_trait: true }",
       "path": "<ManagedDevice as core::clone::Clone>",
@@ -41294,7 +43560,7 @@
       "selected": false
     },
     {
-      "def_id": 90,
+      "def_id": 106,
       "has_body": true,
       "kind": "AssocFn",
       "path": "<ManagedDevice as core::clone::Clone>::clone",
@@ -41302,7 +43568,7 @@
       "selected": false
     },
     {
-      "def_id": 91,
+      "def_id": 107,
       "has_body": false,
       "kind": "Impl { of_trait: true }",
       "path": "<ManagedDevice as core::fmt::Debug>",
@@ -41310,7 +43576,7 @@
       "selected": false
     },
     {
-      "def_id": 92,
+      "def_id": 108,
       "has_body": true,
       "kind": "AssocFn",
       "path": "<ManagedDevice as core::fmt::Debug>::fmt",
@@ -41318,138 +43584,10 @@
       "selected": false
     },
     {
-      "def_id": 93,
-      "has_body": false,
-      "kind": "LifetimeParam",
-      "path": "<DeviceState as core::fmt::Display>::fmt::'_",
-      "required": false,
-      "selected": false
-    },
-    {
-      "def_id": 94,
-      "has_body": false,
-      "kind": "LifetimeParam",
-      "path": "<DeviceState as core::fmt::Display>::fmt::'_",
-      "required": false,
-      "selected": false
-    },
-    {
-      "def_id": 95,
-      "has_body": false,
-      "kind": "LifetimeParam",
-      "path": "<DeviceState as core::fmt::Display>::fmt::'_",
-      "required": false,
-      "selected": false
-    },
-    {
-      "def_id": 96,
-      "has_body": false,
-      "kind": "LifetimeParam",
-      "path": "<PoolHealth as core::fmt::Display>::fmt::'_",
-      "required": false,
-      "selected": false
-    },
-    {
-      "def_id": 97,
-      "has_body": false,
-      "kind": "LifetimeParam",
-      "path": "<PoolHealth as core::fmt::Display>::fmt::'_",
-      "required": false,
-      "selected": false
-    },
-    {
-      "def_id": 98,
-      "has_body": false,
-      "kind": "LifetimeParam",
-      "path": "<PoolHealth as core::fmt::Display>::fmt::'_",
-      "required": false,
-      "selected": false
-    },
-    {
-      "def_id": 99,
-      "has_body": false,
-      "kind": "LifetimeParam",
-      "path": "CapacityThresholds::health::'_",
-      "required": false,
-      "selected": false
-    },
-    {
-      "def_id": 100,
-      "has_body": false,
-      "kind": "LifetimeParam",
-      "path": "ManagedDevice::new::'_",
-      "required": false,
-      "selected": false
-    },
-    {
-      "def_id": 101,
-      "has_body": false,
-      "kind": "LifetimeParam",
-      "path": "ManagedDevice::new::'_",
-      "required": false,
-      "selected": false
-    },
-    {
-      "def_id": 102,
-      "has_body": false,
-      "kind": "LifetimeParam",
-      "path": "ManagedDevice::should_auto_evacuate::'_",
-      "required": false,
-      "selected": false
-    },
-    {
-      "def_id": 103,
-      "has_body": false,
-      "kind": "LifetimeParam",
-      "path": "ManagedDevice::is_throttled::'_",
-      "required": false,
-      "selected": false
-    },
-    {
-      "def_id": 104,
-      "has_body": false,
-      "kind": "LifetimeParam",
-      "path": "<DeviceState as core::clone::Clone>::clone::'_",
-      "required": false,
-      "selected": false
-    },
-    {
-      "def_id": 105,
-      "has_body": false,
-      "kind": "LifetimeParam",
-      "path": "<DeviceState as core::fmt::Debug>::fmt::'_",
-      "required": false,
-      "selected": false
-    },
-    {
-      "def_id": 106,
-      "has_body": false,
-      "kind": "LifetimeParam",
-      "path": "<DeviceState as core::fmt::Debug>::fmt::'_",
-      "required": false,
-      "selected": false
-    },
-    {
-      "def_id": 107,
-      "has_body": false,
-      "kind": "LifetimeParam",
-      "path": "<DeviceState as core::fmt::Debug>::fmt::'_",
-      "required": false,
-      "selected": false
-    },
-    {
-      "def_id": 108,
-      "has_body": false,
-      "kind": "LifetimeParam",
-      "path": "<DeviceState as core::cmp::Eq>::assert_fields_are_eq::'_",
-      "required": false,
-      "selected": false
-    },
-    {
       "def_id": 109,
       "has_body": false,
       "kind": "LifetimeParam",
-      "path": "<DeviceState as core::cmp::PartialEq>::eq::'_",
+      "path": "<DeviceState as core::fmt::Display>::fmt::'_",
       "required": false,
       "selected": false
     },
@@ -41457,7 +43595,7 @@
       "def_id": 110,
       "has_body": false,
       "kind": "LifetimeParam",
-      "path": "<DeviceState as core::cmp::PartialEq>::eq::'_",
+      "path": "<DeviceState as core::fmt::Display>::fmt::'_",
       "required": false,
       "selected": false
     },
@@ -41465,7 +43603,7 @@
       "def_id": 111,
       "has_body": false,
       "kind": "LifetimeParam",
-      "path": "<PoolHealth as core::clone::Clone>::clone::'_",
+      "path": "<DeviceState as core::fmt::Display>::fmt::'_",
       "required": false,
       "selected": false
     },
@@ -41473,7 +43611,7 @@
       "def_id": 112,
       "has_body": false,
       "kind": "LifetimeParam",
-      "path": "<PoolHealth as core::fmt::Debug>::fmt::'_",
+      "path": "<PoolHealth as core::fmt::Display>::fmt::'_",
       "required": false,
       "selected": false
     },
@@ -41481,7 +43619,7 @@
       "def_id": 113,
       "has_body": false,
       "kind": "LifetimeParam",
-      "path": "<PoolHealth as core::fmt::Debug>::fmt::'_",
+      "path": "<PoolHealth as core::fmt::Display>::fmt::'_",
       "required": false,
       "selected": false
     },
@@ -41489,7 +43627,7 @@
       "def_id": 114,
       "has_body": false,
       "kind": "LifetimeParam",
-      "path": "<PoolHealth as core::fmt::Debug>::fmt::'_",
+      "path": "<PoolHealth as core::fmt::Display>::fmt::'_",
       "required": false,
       "selected": false
     },
@@ -41497,7 +43635,7 @@
       "def_id": 115,
       "has_body": false,
       "kind": "LifetimeParam",
-      "path": "<PoolHealth as core::cmp::Eq>::assert_fields_are_eq::'_",
+      "path": "CapacityThresholds::health::'_",
       "required": false,
       "selected": false
     },
@@ -41505,7 +43643,7 @@
       "def_id": 116,
       "has_body": false,
       "kind": "LifetimeParam",
-      "path": "<PoolHealth as core::cmp::PartialEq>::eq::'_",
+      "path": "ManagedDevice::new::'_",
       "required": false,
       "selected": false
     },
@@ -41513,7 +43651,7 @@
       "def_id": 117,
       "has_body": false,
       "kind": "LifetimeParam",
-      "path": "<PoolHealth as core::cmp::PartialEq>::eq::'_",
+      "path": "ManagedDevice::new::'_",
       "required": false,
       "selected": false
     },
@@ -41521,7 +43659,7 @@
       "def_id": 118,
       "has_body": false,
       "kind": "LifetimeParam",
-      "path": "<CapacityThresholds as core::clone::Clone>::clone::'_",
+      "path": "ManagedDevice::should_auto_evacuate::'_",
       "required": false,
       "selected": false
     },
@@ -41529,7 +43667,7 @@
       "def_id": 119,
       "has_body": false,
       "kind": "LifetimeParam",
-      "path": "<CapacityThresholds as core::fmt::Debug>::fmt::'_",
+      "path": "ManagedDevice::is_throttled::'_",
       "required": false,
       "selected": false
     },
@@ -41537,7 +43675,7 @@
       "def_id": 120,
       "has_body": false,
       "kind": "LifetimeParam",
-      "path": "<CapacityThresholds as core::fmt::Debug>::fmt::'_",
+      "path": "<DeviceState as core::clone::Clone>::clone::'_",
       "required": false,
       "selected": false
     },
@@ -41545,7 +43683,7 @@
       "def_id": 121,
       "has_body": false,
       "kind": "LifetimeParam",
-      "path": "<CapacityThresholds as core::fmt::Debug>::fmt::'_",
+      "path": "<DeviceState as core::fmt::Debug>::fmt::'_",
       "required": false,
       "selected": false
     },
@@ -41553,7 +43691,7 @@
       "def_id": 122,
       "has_body": false,
       "kind": "LifetimeParam",
-      "path": "<DeviceStateTransition as core::clone::Clone>::clone::'_",
+      "path": "<DeviceState as core::fmt::Debug>::fmt::'_",
       "required": false,
       "selected": false
     },
@@ -41561,7 +43699,7 @@
       "def_id": 123,
       "has_body": false,
       "kind": "LifetimeParam",
-      "path": "<DeviceStateTransition as core::fmt::Debug>::fmt::'_",
+      "path": "<DeviceState as core::fmt::Debug>::fmt::'_",
       "required": false,
       "selected": false
     },
@@ -41569,7 +43707,7 @@
       "def_id": 124,
       "has_body": false,
       "kind": "LifetimeParam",
-      "path": "<DeviceStateTransition as core::fmt::Debug>::fmt::'_",
+      "path": "<DeviceState as core::cmp::Eq>::assert_fields_are_eq::'_",
       "required": false,
       "selected": false
     },
@@ -41577,7 +43715,7 @@
       "def_id": 125,
       "has_body": false,
       "kind": "LifetimeParam",
-      "path": "<DeviceStateTransition as core::fmt::Debug>::fmt::'_",
+      "path": "<DeviceState as core::cmp::PartialEq>::eq::'_",
       "required": false,
       "selected": false
     },
@@ -41585,7 +43723,7 @@
       "def_id": 126,
       "has_body": false,
       "kind": "LifetimeParam",
-      "path": "<DeviceStateTransition as core::cmp::Eq>::assert_fields_are_eq::'_",
+      "path": "<DeviceState as core::cmp::PartialEq>::eq::'_",
       "required": false,
       "selected": false
     },
@@ -41593,7 +43731,7 @@
       "def_id": 127,
       "has_body": false,
       "kind": "LifetimeParam",
-      "path": "<DeviceStateTransition as core::cmp::PartialEq>::eq::'_",
+      "path": "<PoolHealth as core::clone::Clone>::clone::'_",
       "required": false,
       "selected": false
     },
@@ -41601,7 +43739,7 @@
       "def_id": 128,
       "has_body": false,
       "kind": "LifetimeParam",
-      "path": "<DeviceStateTransition as core::cmp::PartialEq>::eq::'_",
+      "path": "<PoolHealth as core::fmt::Debug>::fmt::'_",
       "required": false,
       "selected": false
     },
@@ -41609,7 +43747,7 @@
       "def_id": 129,
       "has_body": false,
       "kind": "LifetimeParam",
-      "path": "<ManagedDevice as core::clone::Clone>::clone::'_",
+      "path": "<PoolHealth as core::fmt::Debug>::fmt::'_",
       "required": false,
       "selected": false
     },
@@ -41617,7 +43755,7 @@
       "def_id": 130,
       "has_body": false,
       "kind": "LifetimeParam",
-      "path": "<ManagedDevice as core::fmt::Debug>::fmt::'_",
+      "path": "<PoolHealth as core::fmt::Debug>::fmt::'_",
       "required": false,
       "selected": false
     },
@@ -41625,12 +43763,164 @@
       "def_id": 131,
       "has_body": false,
       "kind": "LifetimeParam",
-      "path": "<ManagedDevice as core::fmt::Debug>::fmt::'_",
+      "path": "<PoolHealth as core::cmp::Eq>::assert_fields_are_eq::'_",
       "required": false,
       "selected": false
     },
     {
       "def_id": 132,
+      "has_body": false,
+      "kind": "LifetimeParam",
+      "path": "<PoolHealth as core::cmp::PartialEq>::eq::'_",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 133,
+      "has_body": false,
+      "kind": "LifetimeParam",
+      "path": "<PoolHealth as core::cmp::PartialEq>::eq::'_",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 134,
+      "has_body": false,
+      "kind": "LifetimeParam",
+      "path": "<CapacityThresholds as core::clone::Clone>::clone::'_",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 135,
+      "has_body": false,
+      "kind": "LifetimeParam",
+      "path": "<CapacityThresholds as core::fmt::Debug>::fmt::'_",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 136,
+      "has_body": false,
+      "kind": "LifetimeParam",
+      "path": "<CapacityThresholds as core::fmt::Debug>::fmt::'_",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 137,
+      "has_body": false,
+      "kind": "LifetimeParam",
+      "path": "<CapacityThresholds as core::fmt::Debug>::fmt::'_",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 138,
+      "has_body": false,
+      "kind": "LifetimeParam",
+      "path": "<CapacityThresholds as core::cmp::Eq>::assert_fields_are_eq::'_",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 139,
+      "has_body": false,
+      "kind": "LifetimeParam",
+      "path": "<CapacityThresholds as core::cmp::PartialEq>::eq::'_",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 140,
+      "has_body": false,
+      "kind": "LifetimeParam",
+      "path": "<CapacityThresholds as core::cmp::PartialEq>::eq::'_",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 141,
+      "has_body": false,
+      "kind": "LifetimeParam",
+      "path": "<DeviceStateTransition as core::clone::Clone>::clone::'_",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 142,
+      "has_body": false,
+      "kind": "LifetimeParam",
+      "path": "<DeviceStateTransition as core::fmt::Debug>::fmt::'_",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 143,
+      "has_body": false,
+      "kind": "LifetimeParam",
+      "path": "<DeviceStateTransition as core::fmt::Debug>::fmt::'_",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 144,
+      "has_body": false,
+      "kind": "LifetimeParam",
+      "path": "<DeviceStateTransition as core::fmt::Debug>::fmt::'_",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 145,
+      "has_body": false,
+      "kind": "LifetimeParam",
+      "path": "<DeviceStateTransition as core::cmp::Eq>::assert_fields_are_eq::'_",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 146,
+      "has_body": false,
+      "kind": "LifetimeParam",
+      "path": "<DeviceStateTransition as core::cmp::PartialEq>::eq::'_",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 147,
+      "has_body": false,
+      "kind": "LifetimeParam",
+      "path": "<DeviceStateTransition as core::cmp::PartialEq>::eq::'_",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 148,
+      "has_body": false,
+      "kind": "LifetimeParam",
+      "path": "<ManagedDevice as core::clone::Clone>::clone::'_",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 149,
+      "has_body": false,
+      "kind": "LifetimeParam",
+      "path": "<ManagedDevice as core::fmt::Debug>::fmt::'_",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 150,
+      "has_body": false,
+      "kind": "LifetimeParam",
+      "path": "<ManagedDevice as core::fmt::Debug>::fmt::'_",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 151,
       "has_body": false,
       "kind": "LifetimeParam",
       "path": "<ManagedDevice as core::fmt::Debug>::fmt::'_",
@@ -41683,48 +43973,66 @@
       "source": "cartridge"
     }
   ],
-  "request_sha256": "64052d67e87a14d460e9980bdeb25f1eae99ffc1bde17d37b09b614b679bcb7e",
+  "request_sha256": "4ea97922260f94ba283f80b60a95b6d0fd447e52ad083edc0e73178c9c7d6eda",
   "schema_version": 3,
   "scope": {
     "kind": "selected_unit",
     "roots": [
       "CapacityThresholds::hdd",
       "CapacityThresholds::health",
-      "CapacityThresholds::nvme"
+      "CapacityThresholds::nvme",
+      "PoolHealth::accepts_client_placements",
+      "PoolHealth::accepts_internal_writes",
+      "should_auto_evacuate_flags"
     ]
   },
   "selected": [
     {
       "body_index": 0,
-      "def_id": 9,
-      "path": "CapacityThresholds::nvme"
+      "def_id": 7,
+      "path": "PoolHealth::accepts_client_placements"
     },
     {
       "body_index": 1,
-      "def_id": 10,
-      "path": "CapacityThresholds::hdd"
+      "def_id": 8,
+      "path": "PoolHealth::accepts_internal_writes"
     },
     {
       "body_index": 2,
-      "def_id": 11,
+      "def_id": 12,
+      "path": "CapacityThresholds::nvme"
+    },
+    {
+      "body_index": 3,
+      "def_id": 13,
+      "path": "CapacityThresholds::hdd"
+    },
+    {
+      "body_index": 4,
+      "def_id": 14,
       "path": "CapacityThresholds::health"
+    },
+    {
+      "body_index": 5,
+      "def_id": 15,
+      "path": "should_auto_evacuate_flags"
     }
   ],
   "sources": [
     {
       "relative_path": "device.rs",
-      "sha256": "5d3eed70720b58dc1b3d58e74852d0747809dc5bd323cd9d0a33c3ba52eaedc3"
+      "sha256": "a1d1326a13e8b32ff4753b546d4cd7c4b75383d787890a90be2b2d5c8d8f6e63"
     }
   ],
   "spec_warnings": [],
-  "specification_manifest_sha256": "ee1d741a3c2c5dede9764544d42a2b183424fdaf9bf4ba1233ac56cef36dd2e7",
+  "specification_manifest_sha256": "d638b2dd6df82082d0ff3ec515ecbcbb4394b810f64e4b8669bfd2b4e5cd181c",
   "specification_manifest_version": 2,
   "status": "selected_unit_verified",
   "taint_reasons": [],
   "timing_ms": {
-    "capture": 240,
-    "proof_and_audit": 38990,
-    "total": 39254
+    "capture": 371,
+    "proof_and_audit": 81284,
+    "total": 81703
   },
   "toolchain_identity": {
     "sha256_locked": [

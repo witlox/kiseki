@@ -352,9 +352,15 @@ impl SessionThread {
             .take()
             .expect("kiseki-fuse: SessionThread::join called twice");
         match handle.join() {
-            Ok(0) => Ok(()),
-            Ok(rc) => Err(FuseError::Errno(rc)),
+            Ok(rc) => match crate::fuse_safety_kernel::classify_session_exit(false, rc == 0) {
+                crate::fuse_safety_kernel::SESSION_EXIT_GRACEFUL => Ok(()),
+                _ => Err(FuseError::Errno(rc)),
+            },
             Err(_panic) => {
+                debug_assert_eq!(
+                    crate::fuse_safety_kernel::classify_session_exit(true, false),
+                    crate::fuse_safety_kernel::SESSION_EXIT_PANIC
+                );
                 // Translate panic to a structured error; caller
                 // policy (abort vs auto-remount) decides what to do.
                 Err(FuseError::Io)
@@ -385,20 +391,27 @@ impl SessionThread {
             .name("kiseki-fuse-watchdog".into())
             .spawn(move || {
                 let result = self.join();
-                match (behavior, &result) {
-                    (CrashBehavior::Abort, Err(_)) => {
+                let exit_class = if result.is_ok() {
+                    crate::fuse_safety_kernel::SESSION_EXIT_GRACEFUL
+                } else {
+                    crate::fuse_safety_kernel::SESSION_EXIT_ERRNO
+                };
+                let propagate = matches!(behavior, CrashBehavior::PropagateError);
+                match crate::fuse_safety_kernel::watchdog_crash_action(
+                    exit_class, propagate, false, false,
+                ) {
+                    crate::fuse_safety_kernel::WATCHDOG_ABORT_PROCESS => {
                         tracing::error!(
                             "kiseki-fuse: session thread exited abnormally; \
                              aborting per I-FUSE-8 default"
                         );
                         std::process::abort();
                     }
-                    (CrashBehavior::Abort, Ok(())) => {
+                    crate::fuse_safety_kernel::WATCHDOG_GRACEFUL_DONE => {
                         tracing::info!("kiseki-fuse: session thread exited gracefully");
                     }
-                    (CrashBehavior::PropagateError, _) => {
-                        // The handle's join() result is what we
-                        // return; no abort.
+                    _ => {
+                        // PropagateError: the handle's join() result is what we return; no abort.
                     }
                 }
                 result

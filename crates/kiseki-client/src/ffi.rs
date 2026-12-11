@@ -17,6 +17,11 @@ use crate::staging::{StagingConfig, StagingManager};
 
 use kiseki_common::ids::ChunkId;
 
+pub use crate::ffi_kernel::{
+    kiseki_ffi_check_nonnull, kiseki_ffi_check_slice_ptr, kiseki_ffi_write_u64_out,
+    KisekiCacheStats, KisekiStatus,
+};
+
 // ---------------------------------------------------------------------------
 // Opaque handle
 // ---------------------------------------------------------------------------
@@ -31,49 +36,11 @@ pub struct KisekiHandle {
     _runtime: tokio::runtime::Runtime,
 }
 
-// ---------------------------------------------------------------------------
-// Status codes
-// ---------------------------------------------------------------------------
-
-/// Status codes returned by FFI functions.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KisekiStatus {
-    /// Operation succeeded.
-    Ok = 0,
-    /// File or object not found.
-    NotFound = 1,
-    /// Permission denied.
-    PermissionDenied = 2,
-    /// I/O error.
-    IoError = 3,
-    /// Invalid argument.
-    InvalidArgument = 4,
-    /// Client not connected.
-    NotConnected = 5,
-    /// Operation timed out.
-    TimedOut = 6,
-}
+// Status codes live in `crate::ffi_kernel::KisekiStatus` (verified in place via Anneal).
 
 // ---------------------------------------------------------------------------
-// C-compatible cache stats
+// C-compatible cache stats (`KisekiCacheStats` lives in `crate::ffi_kernel`)
 // ---------------------------------------------------------------------------
-
-/// Cache statistics returned via FFI.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct KisekiCacheStats {
-    pub l1_hits: u64,
-    pub l2_hits: u64,
-    pub misses: u64,
-    pub bypasses: u64,
-    pub errors: u64,
-    pub l1_bytes: u64,
-    pub l2_bytes: u64,
-    pub meta_hits: u64,
-    pub meta_misses: u64,
-    pub wipes: u64,
-}
 
 impl From<CacheStats> for KisekiCacheStats {
     fn from(s: CacheStats) -> Self {
@@ -179,10 +146,12 @@ unsafe fn cstr_to_str<'a>(ptr: *const std::ffi::c_char) -> Result<&'a str, Kisek
 /// The returned handle must be freed with `kiseki_close`.
 #[no_mangle]
 pub unsafe extern "C" fn kiseki_open(
-    _seed_addr: *const std::ffi::c_char,
+    seed_addr: *const std::ffi::c_char,
     handle_out: *mut *mut KisekiHandle,
 ) -> KisekiStatus {
-    if handle_out.is_null() {
+    if unsafe { kiseki_ffi_check_nonnull(seed_addr.cast::<u8>()) } != KisekiStatus::Ok
+        || unsafe { kiseki_ffi_check_nonnull(handle_out.cast::<u8>()) } != KisekiStatus::Ok
+    {
         return KisekiStatus::InvalidArgument;
     }
 
@@ -227,7 +196,7 @@ pub unsafe extern "C" fn kiseki_open(
 /// `handle` must have been returned by `kiseki_open`.
 #[no_mangle]
 pub unsafe extern "C" fn kiseki_close(handle: *mut KisekiHandle) -> KisekiStatus {
-    if handle.is_null() {
+    if unsafe { kiseki_ffi_check_nonnull(handle.cast::<u8>()) } != KisekiStatus::Ok {
         return KisekiStatus::InvalidArgument;
     }
     let mut h = unsafe { Box::from_raw(handle) };
@@ -256,7 +225,11 @@ pub unsafe extern "C" fn kiseki_read(
     buf_len: u64,
     bytes_read: *mut u64,
 ) -> KisekiStatus {
-    if handle.is_null() || path.is_null() || buf.is_null() || bytes_read.is_null() {
+    if unsafe { kiseki_ffi_check_nonnull(handle.cast::<u8>()) } != KisekiStatus::Ok
+        || unsafe { kiseki_ffi_check_nonnull(path.cast::<u8>()) } != KisekiStatus::Ok
+        || unsafe { kiseki_ffi_check_nonnull(bytes_read.cast::<u8>()) } != KisekiStatus::Ok
+        || unsafe { kiseki_ffi_check_slice_ptr(buf.cast_const(), buf_len) } != KisekiStatus::Ok
+    {
         return KisekiStatus::InvalidArgument;
     }
 
@@ -269,14 +242,15 @@ pub unsafe extern "C" fn kiseki_read(
 
     if let Some(data) = h.cache.get_chunk(&chunk_id) {
         let copy_len = data.len().min(buf_len as usize);
-        unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), buf, copy_len);
-            *bytes_read = copy_len as u64;
+        if copy_len > 0 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), buf, copy_len);
+            }
         }
-        KisekiStatus::Ok
+        unsafe { kiseki_ffi_write_u64_out(bytes_read, copy_len as u64) }
     } else {
         // TODO: fetch from canonical via gateway client.
-        unsafe { *bytes_read = 0 };
+        let _ = unsafe { kiseki_ffi_write_u64_out(bytes_read, 0) };
         KisekiStatus::NotFound
     }
 }
@@ -295,11 +269,15 @@ pub unsafe extern "C" fn kiseki_read(
 pub unsafe extern "C" fn kiseki_write(
     handle: *mut KisekiHandle,
     path: *const std::ffi::c_char,
-    _data: *const u8,
+    data: *const u8,
     data_len: u64,
     bytes_written: *mut u64,
 ) -> KisekiStatus {
-    if handle.is_null() || path.is_null() || bytes_written.is_null() {
+    if unsafe { kiseki_ffi_check_nonnull(handle.cast::<u8>()) } != KisekiStatus::Ok
+        || unsafe { kiseki_ffi_check_nonnull(path.cast::<u8>()) } != KisekiStatus::Ok
+        || unsafe { kiseki_ffi_check_nonnull(bytes_written.cast::<u8>()) } != KisekiStatus::Ok
+        || unsafe { kiseki_ffi_check_slice_ptr(data, data_len) } != KisekiStatus::Ok
+    {
         return KisekiStatus::InvalidArgument;
     }
 
@@ -314,8 +292,7 @@ pub unsafe extern "C" fn kiseki_write(
     }
 
     // TODO: write to canonical via gateway client.
-    unsafe { *bytes_written = data_len };
-    KisekiStatus::Ok
+    unsafe { kiseki_ffi_write_u64_out(bytes_written, data_len) }
 }
 
 /// Get file/object attributes.
@@ -332,13 +309,15 @@ pub unsafe extern "C" fn kiseki_stat(
     path: *const std::ffi::c_char,
     size_out: *mut u64,
 ) -> KisekiStatus {
-    if handle.is_null() || path.is_null() || size_out.is_null() {
+    if unsafe { kiseki_ffi_check_nonnull(handle.cast::<u8>()) } != KisekiStatus::Ok
+        || unsafe { kiseki_ffi_check_nonnull(path.cast::<u8>()) } != KisekiStatus::Ok
+        || unsafe { kiseki_ffi_check_nonnull(size_out.cast::<u8>()) } != KisekiStatus::Ok
+    {
         return KisekiStatus::InvalidArgument;
     }
 
     // TODO: query metadata service for real file size.
-    unsafe { *size_out = 0 };
-    KisekiStatus::Ok
+    unsafe { kiseki_ffi_write_u64_out(size_out, 0) }
 }
 
 /// Stage a dataset into the local cache.
@@ -356,7 +335,9 @@ pub unsafe extern "C" fn kiseki_stage(
     path: *const std::ffi::c_char,
     _timeout_secs: u32,
 ) -> KisekiStatus {
-    if handle.is_null() || path.is_null() {
+    if unsafe { kiseki_ffi_check_nonnull(handle.cast::<u8>()) } != KisekiStatus::Ok
+        || unsafe { kiseki_ffi_check_nonnull(path.cast::<u8>()) } != KisekiStatus::Ok
+    {
         return KisekiStatus::InvalidArgument;
     }
 
@@ -384,7 +365,9 @@ pub unsafe extern "C" fn kiseki_release(
     handle: *mut KisekiHandle,
     path: *const std::ffi::c_char,
 ) -> KisekiStatus {
-    if handle.is_null() || path.is_null() {
+    if unsafe { kiseki_ffi_check_nonnull(handle.cast::<u8>()) } != KisekiStatus::Ok
+        || unsafe { kiseki_ffi_check_nonnull(path.cast::<u8>()) } != KisekiStatus::Ok
+    {
         return KisekiStatus::InvalidArgument;
     }
 
@@ -414,7 +397,9 @@ pub unsafe extern "C" fn kiseki_cache_stats(
     handle: *mut KisekiHandle,
     stats_out: *mut KisekiCacheStats,
 ) -> KisekiStatus {
-    if handle.is_null() || stats_out.is_null() {
+    if unsafe { kiseki_ffi_check_nonnull(handle.cast::<u8>()) } != KisekiStatus::Ok
+        || unsafe { kiseki_ffi_check_nonnull(stats_out.cast::<u8>()) } != KisekiStatus::Ok
+    {
         return KisekiStatus::InvalidArgument;
     }
 

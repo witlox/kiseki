@@ -195,7 +195,9 @@ pub fn extract_canonical_tenant_san(cert_der: &[u8]) -> Result<CanonicalSanUri, 
     if hits.is_empty() {
         return Err(InterceptError::NotTenantRole);
     }
-    if hits.len() > 1 {
+    if !kiseki_common::spiffe_san_kernel::tenant_san_count_unique(
+        u32::try_from(hits.len()).unwrap_or(u32::MAX),
+    ) {
         return Err(InterceptError::MultipleTenantSans);
     }
     let single = hits.pop().expect("non-empty after length check");

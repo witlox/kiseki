@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ids::NodeId;
+use crate::time_kernel::{hlc_tick_logical, hlc_tick_phys, hlc_tick_valid};
 
 /// The HLC address space is exhausted: both the physical component
 /// (`u64::MAX`) and the logical counter (`u32::MAX`) are saturated.
@@ -60,21 +61,13 @@ impl HybridLogicalClock {
     ///
     /// Spec: I-T5, §HLC.
     pub fn tick(mut self, now_physical_ms: u64) -> Result<Self, HlcExhausted> {
-        if now_physical_ms > self.physical_ms {
-            self.physical_ms = now_physical_ms;
-            self.logical = 0;
-        } else if let Some(next) = self.logical.checked_add(1) {
-            self.logical = next;
-        } else {
-            // Logical counter saturated — try to advance physical.
-            match self.physical_ms.checked_add(1) {
-                Some(next_phys) => {
-                    self.physical_ms = next_phys;
-                    self.logical = 0;
-                }
-                None => return Err(HlcExhausted),
-            }
+        if !hlc_tick_valid(self.physical_ms, self.logical, now_physical_ms) {
+            return Err(HlcExhausted);
         }
+        let next_phys = hlc_tick_phys(self.physical_ms, self.logical, now_physical_ms);
+        let next_log = hlc_tick_logical(self.physical_ms, self.logical, now_physical_ms);
+        self.physical_ms = next_phys;
+        self.logical = next_log;
         Ok(self)
     }
 

@@ -1,0 +1,156 @@
+/-
+  Declarative whole-crate Profile v1 specification (`lean-miri`-bridged `CrateTheorem`)
+  for `crates/kiseki-log/src/shard_kernel.rs` (4/4 bodies):
+  1. `shard_code_accepts_writes` (`I-O6` / `F-O6` / `ADR-033` / `ADR-034`):
+     Maintenance (`6`), Election (`1`), QuorumLost (`2`), and Retiring (`5`) reject writes;
+     writes accepted iff state code ∈ `{0 (Healthy), 3 (Splitting), 4 (Merging)}`.
+  2. `shard_code_is_busy` (`F-O6`):
+     Shard rejects concurrent lifecycle operations iff state code ∈ `{3 (Splitting), 4 (Merging)}`.
+  3. `is_delta_gc_eligible` (`I-L4` & `I-A4`):
+     Delta `seq` is GC-eligible iff strictly below ALL consumer view watermarks AND the audit log.
+  4. `is_consumer_stalled` (`I-L4`):
+     Consumer at `consumer_pos` is stalled iff `consumer_pos + threshold_behind < max_pos`
+     in exact unbounded natural-number arithmetic (no underflow when `consumer_pos >= max_pos`).
+-/
+module
+prelude
+public import Init.Data.Nat.Lemmas
+public import Trusted.MirSemantics
+
+@[expose] public section
+
+namespace Spec
+
+open Trusted.MirAst Trusted.MirSemantics
+
+def idAcceptsWrites : String := "rust-path-v1::shard_code_accepts_writes"
+def idIsBusy : String := "rust-path-v1::shard_code_is_busy"
+def idGcEligible : String := "rust-path-v1::is_delta_gc_eligible"
+def idStalled : String := "rust-path-v1::is_consumer_stalled"
+
+def SatisfiesIO6 (code : Nat) (accepts : Bool) : Prop :=
+  (code = 6 → accepts = false) ∧
+  ((code = 1 ∨ code = 2 ∨ code = 5) → accepts = false) ∧
+  (accepts = true ↔ (code = 0 ∨ code = 3 ∨ code = 4))
+
+def SatisfiesFO6Busy (code : Nat) (busy : Bool) : Prop :=
+  busy = true ↔ (code = 3 ∨ code = 4)
+
+def SatisfiesIL4AndIA4 (seq wmNfs wmS3 wmAudit : Nat) (eligible : Bool) : Prop :=
+  (eligible = true ↔ (seq < wmNfs ∧ seq < wmS3 ∧ seq < wmAudit)) ∧
+  ((wmNfs ≤ seq ∨ wmS3 ≤ seq ∨ wmAudit ≤ seq) → eligible = false)
+
+def SatisfiesIL4Stalled (consumerPos maxPos thresholdBehind : Nat) (stalled : Bool) : Prop :=
+  stalled = true ↔ consumerPos + thresholdBehind < maxPos
+
+/-- Non-vacuity witness across all 4 shard/watermark predicates. -/
+theorem shard_kernel_nonvacuous :
+    SatisfiesIO6 0 true ∧
+    SatisfiesIO6 6 false ∧
+    SatisfiesFO6Busy 3 true ∧
+    SatisfiesIL4AndIA4 7999 9500 8000 9000 true ∧
+    SatisfiesIL4AndIA4 8000 9500 8000 9000 false ∧
+    SatisfiesIL4Stalled 1000 50000 10000 true ∧
+    SatisfiesIL4Stalled 50000 1000 10000 false := by
+  dsimp only [SatisfiesIO6, SatisfiesFO6Busy, SatisfiesIL4AndIA4, SatisfiesIL4Stalled]
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · exact ⟨fun h => (by cases h),
+           (fun h => by cases h with | inl h => cases h | inr h => cases h with | inl h => cases h | inr h => cases h),
+           ⟨fun _ => Or.inl rfl, fun _ => rfl⟩⟩
+  · exact ⟨fun _ => rfl, fun _ => rfl,
+           ⟨fun h => (by cases h),
+            fun h => by cases h with | inl h => cases h | inr h => cases h with | inl h => cases h | inr h => cases h⟩⟩
+  · exact ⟨fun _ => Or.inl rfl, fun _ => rfl⟩
+  · exact ⟨⟨fun _ => ⟨by decide, by decide, by decide⟩, fun _ => rfl⟩,
+           fun h => by cases h with
+             | inl h1 => exact absurd h1 (by decide)
+             | inr h2 => cases h2 with
+               | inl h3 => exact absurd h3 (by decide)
+               | inr h4 => exact absurd h4 (by decide)⟩
+  · exact ⟨⟨fun h => (by cases h), fun h => absurd h.2.1 (Nat.lt_irrefl _)⟩, fun _ => rfl⟩
+  · exact ⟨fun _ => by decide, fun _ => rfl⟩
+  · exact ⟨fun h => (by cases h), fun h => absurd h (by decide)⟩
+
+noncomputable def ShardAcceptsWritesContract (p : Program) : Prop :=
+  ∃ (defId : DefId) (body : Body),
+    Trusted.MirSemantics.getElem? p.bodies defId = some body ∧
+    body.identity = idAcceptsWrites ∧
+    ∀ (args : List Val),
+      ValidEntryArgs body args →
+      match args with
+      | [.scalar sCode] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody p defId
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ accepts : Bool,
+          SatisfiesIO6 sCode.bits.toNat accepts ∧
+          Behavior ep q (.returned ⟨.bool accepts, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.bool accepts, ⟨[]⟩⟩)
+      | _ => False
+
+noncomputable def ShardIsBusyContract (p : Program) : Prop :=
+  ∃ (defId : DefId) (body : Body),
+    Trusted.MirSemantics.getElem? p.bodies defId = some body ∧
+    body.identity = idIsBusy ∧
+    ∀ (args : List Val),
+      ValidEntryArgs body args →
+      match args with
+      | [.scalar sCode] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody p defId
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ busy : Bool,
+          SatisfiesFO6Busy sCode.bits.toNat busy ∧
+          Behavior ep q (.returned ⟨.bool busy, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.bool busy, ⟨[]⟩⟩)
+      | _ => False
+
+noncomputable def WatermarkGcContract (p : Program) : Prop :=
+  ∃ (defId : DefId) (body : Body),
+    Trusted.MirSemantics.getElem? p.bodies defId = some body ∧
+    body.identity = idGcEligible ∧
+    ∀ (args : List Val),
+      ValidEntryArgs body args →
+      match args with
+      | [.scalar sSeq, .scalar sNfs, .scalar sS3, .scalar sAudit] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody p defId
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ eligible : Bool,
+          SatisfiesIL4AndIA4
+            sSeq.bits.toNat sNfs.bits.toNat sS3.bits.toNat sAudit.bits.toNat
+            eligible ∧
+          Behavior ep q (.returned ⟨.bool eligible, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.bool eligible, ⟨[]⟩⟩)
+      | _ => False
+
+noncomputable def ConsumerStalledContract (p : Program) : Prop :=
+  ∃ (defId : DefId) (body : Body),
+    Trusted.MirSemantics.getElem? p.bodies defId = some body ∧
+    body.identity = idStalled ∧
+    ∀ (args : List Val),
+      ValidEntryArgs body args →
+      match args with
+      | [.scalar sCons, .scalar sMax, .scalar sThresh] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody p defId
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ stalled : Bool,
+          SatisfiesIL4Stalled
+            sCons.bits.toNat sMax.bits.toNat sThresh.bits.toNat
+            stalled ∧
+          Behavior ep q (.returned ⟨.bool stalled, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.bool stalled, ⟨[]⟩⟩)
+      | _ => False
+
+noncomputable def property (p : Program) : Prop :=
+  ShardAcceptsWritesContract p ∧
+  ShardIsBusyContract p ∧
+  WatermarkGcContract p ∧
+  ConsumerStalledContract p
+
+noncomputable def specs : Specs := ⟨fun _ _ => True, property⟩
+
+end Spec
+
+end

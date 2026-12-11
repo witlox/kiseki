@@ -392,6 +392,12 @@ async fn process_ds_op<G: GatewayOps + Send + Sync + 'static>(
     sessions: &SessionManager,
     state: &mut DsCompoundState,
 ) -> (u32, Vec<u8>) {
+    if !crate::pnfs_security_kernel::is_allowed_ds_opcode(op_code) {
+        let mut w = XdrWriter::new();
+        w.write_u32(op_code);
+        w.write_u32(nfs4_status::NFS4ERR_NOTSUPP);
+        return (nfs4_status::NFS4ERR_NOTSUPP, w.into_bytes());
+    }
     match op_code {
         op::EXCHANGE_ID => op_exchange_id_with_role(reader, sessions, ServerRole::Ds).await,
         op::CREATE_SESSION => op_create_session(reader, sessions).await,

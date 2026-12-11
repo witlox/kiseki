@@ -77,12 +77,18 @@ impl WorkflowEntry {
     /// Check TTL expiry. Returns true if expired.
     #[must_use]
     pub fn is_ttl_expired(&self, elapsed_seconds: u64) -> bool {
-        self.ttl_seconds > 0 && elapsed_seconds > self.ttl_seconds
+        kiseki_common::advisory_policy_kernel::workflow_ttl_is_expired(
+            self.ttl_seconds,
+            elapsed_seconds,
+        )
     }
 
     /// Advance to a new phase. Must be strictly greater than current (I-WA13).
     pub fn advance_phase(&mut self, new_phase: PhaseId) -> Result<(), AdvisoryError> {
-        if new_phase <= self.current_phase {
+        if !kiseki_common::advisory_policy_kernel::phase_advance_is_monotonic(
+            self.current_phase.0,
+            new_phase.0,
+        ) {
             return Err(AdvisoryError::PhaseNotMonotonic {
                 current: self.current_phase.0,
                 requested: new_phase.0,
@@ -90,7 +96,10 @@ impl WorkflowEntry {
         }
         self.current_phase = new_phase;
         self.phase_history.push(new_phase);
-        if self.phase_history.len() > self.max_history {
+        if kiseki_common::advisory_policy_kernel::phase_ring_should_evict(
+            self.phase_history.len() as u64,
+            self.max_history as u64,
+        ) {
             self.phase_history.remove(0);
             self.evicted_phase_count += 1;
         }

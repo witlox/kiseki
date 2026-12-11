@@ -17,6 +17,7 @@
 /// service (ADR-042 §1.7 / §1.8). Carried verbatim by every binding
 /// (gRPC, TCP-framed-postcard, ibverbs, libfabric).
 pub mod native_contract;
+pub mod native_gateway_kernel;
 
 /// v1 protobuf types and gRPC services.
 pub mod v1 {

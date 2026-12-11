@@ -78,7 +78,9 @@ impl<T: Zeroize> DerefMut for ZeroOnCancel<T> {
 
 impl<T: Zeroize> Drop for ZeroOnCancel<T> {
     fn drop(&mut self) {
-        self.inner.zeroize();
+        if crate::fuse_safety_kernel::zero_on_cancel_should_zeroize(false) {
+            self.inner.zeroize();
+        }
     }
 }
 

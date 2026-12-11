@@ -1,0 +1,58 @@
+name: Formal Verification (Lean 4 + Anneal)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "verification/**"
+      - ".github/workflows/formal-verification.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "verification/**"
+      - ".github/workflows/formal-verification.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: formal-verification-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  ANNEAL_VERSION: v0.2.0-alpha.17
+
+jobs:
+  verify-lean:
+    name: Lean 4 + Anneal Formal Proofs (24 MIR Units + 5 Protocol Models)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Enable bubblewrap sandbox for Anneal ExecSeal Tier 1
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap python3
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo-anneal binary & pinned Lean 4.35.0 toolchain
+        id: anneal-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-anneal
+            ~/.cache/anneal
+          key: ${{ runner.os }}-anneal-${{ env.ANNEAL_VERSION }}-v1
+
+      - name: Install cargo-anneal & provision pinned rustc + Lean 4 toolchain
+        run: |
+          if ! command -v cargo-anneal >/dev/null 2>&1; then
+            cargo install --git https://github.com/google/anneal --tag "${ANNEAL_VERSION}" cargo-anneal
+          fi
+          cargo anneal setup
+
+      - name: Run zero-duplication Anneal MIR batch + Lean 4 protocol verification
+        run: ./verification/verify.sh

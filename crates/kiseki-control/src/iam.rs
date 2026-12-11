@@ -6,7 +6,7 @@
 //!
 //! Spec: `ubiquitous-language.md#Authentication`, I-T4, I-Auth4.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::error::ControlError;
 
@@ -39,6 +39,19 @@ pub enum RequestStatus {
     Denied,
     /// Access window has closed.
     Expired,
+}
+
+impl RequestStatus {
+    /// Numeric code for formal lifecycle verification (`I-T4`).
+    #[must_use]
+    pub const fn as_code(&self) -> u8 {
+        match self {
+            Self::Pending => crate::tenant_policy_kernel::REQ_PENDING,
+            Self::Approved => crate::tenant_policy_kernel::REQ_APPROVED,
+            Self::Denied => crate::tenant_policy_kernel::REQ_DENIED,
+            Self::Expired => crate::tenant_policy_kernel::REQ_EXPIRED,
+        }
+    }
 }
 
 /// A cluster admin requesting access to tenant data (I-T4: deny by default).
@@ -91,7 +104,10 @@ impl AccessRequest {
 
     /// Approve the request — transitions pending -> approved.
     pub fn approve(&mut self) -> Result<(), ControlError> {
-        if self.status != RequestStatus::Pending {
+        if !crate::tenant_policy_kernel::access_request_transition_valid(
+            self.status.as_code(),
+            crate::tenant_policy_kernel::REQ_APPROVED,
+        ) {
             return Err(ControlError::Rejected(format!(
                 "cannot approve request in status {:?}",
                 self.status
@@ -104,7 +120,10 @@ impl AccessRequest {
 
     /// Deny the request — transitions pending -> denied.
     pub fn deny(&mut self) -> Result<(), ControlError> {
-        if self.status != RequestStatus::Pending {
+        if !crate::tenant_policy_kernel::access_request_transition_valid(
+            self.status.as_code(),
+            crate::tenant_policy_kernel::REQ_DENIED,
+        ) {
             return Err(ControlError::Rejected(format!(
                 "cannot deny request in status {:?}",
                 self.status
@@ -117,12 +136,13 @@ impl AccessRequest {
     /// Check whether the access grant is currently valid.
     #[must_use]
     pub fn is_active(&self) -> bool {
-        if self.status != RequestStatus::Approved {
-            return false;
-        }
         if let Some(approved_at) = self.approved_at {
-            let window = Duration::from_secs(u64::from(self.duration_hours) * 3600);
-            Instant::now() < approved_at + window
+            crate::tenant_policy_kernel::access_grant_is_active(
+                self.status.as_code(),
+                true,
+                self.duration_hours,
+                approved_at.elapsed().as_secs(),
+            )
         } else {
             false
         }
@@ -132,7 +152,16 @@ impl AccessRequest {
     /// given the current request state.
     #[must_use]
     pub fn can_access(&self, tenant_id: &str) -> bool {
-        self.tenant_id == tenant_id && self.is_active()
+        if let Some(approved_at) = self.approved_at {
+            crate::tenant_policy_kernel::access_grant_is_active(
+                self.status.as_code(),
+                self.tenant_id == tenant_id,
+                self.duration_hours,
+                approved_at.elapsed().as_secs(),
+            )
+        } else {
+            false
+        }
     }
 
     /// Build an audit event descriptor for this request.
@@ -165,7 +194,7 @@ pub struct AuditEventDesc {
     pub scope_target: String,
 }
 
-/// Check whether `acting_tenant_admin` can access `target_tenant_id`.
+/// Check whether `acting_tenant_admin` can access `target_tenant_id` (`I-T1`).
 /// Returns `Ok(())` if they match, `Err` otherwise (full tenant isolation).
 pub fn check_tenant_isolation(
     acting_tenant_id: &str,
@@ -176,6 +205,23 @@ pub fn check_tenant_isolation(
     } else {
         Err(ControlError::Rejected(format!(
             "tenant {acting_tenant_id} cannot access tenant {target_tenant_id}: full tenant isolation"
+        )))
+    }
+}
+
+/// Check 128-bit `OrgId` isolation directly via the formally verified `I-T1` kernel.
+pub fn check_org_id_isolation(
+    acting: kiseki_common::ids::OrgId,
+    target: kiseki_common::ids::OrgId,
+) -> Result<(), ControlError> {
+    let (a_hi, a_lo) = acting.0.as_u64_pair();
+    let (t_hi, t_lo) = target.0.as_u64_pair();
+    if crate::tenant_policy_kernel::is_same_tenant_u128(a_hi, a_lo, t_hi, t_lo) {
+        Ok(())
+    } else {
+        Err(ControlError::Rejected(format!(
+            "tenant {} cannot access tenant {}: full tenant isolation",
+            acting.0, target.0
         )))
     }
 }

@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../../crates/kiseki-crypto/src",
+    "crate_root": "key_epoch_dedup_kernel.rs",
+    "crate_name": "kiseki_crypto_key_epoch_dedup_kernel",
+    "edition": "2021",
+    "source_files": [
+      "key_epoch_dedup_kernel.rs"
+    ]
+  },
+  "scope": {
+    "kind": "crate"
+  },
+  "proof": {
+    "source_root": ".",
+    "sources": [
+      {
+        "module": "Spec",
+        "path": "Spec.lean",
+        "role": "specification"
+      },
+      {
+        "module": "Proof",
+        "path": "Proof.lean",
+        "role": "proof"
+      }
+    ]
+  }
+}

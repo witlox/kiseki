@@ -180,13 +180,13 @@ impl KeyManagerOps for MemKeyStore {
             return Err(KeyManagerError::Unavailable);
         }
 
-        let next_epoch = inner
+        let max_epoch = inner
             .epochs
             .iter()
             .map(|e| e.key.epoch.0)
             .max()
-            .unwrap_or(0)
-            + 1;
+            .unwrap_or(0);
+        let next_epoch = kiseki_crypto::key_epoch_dedup_kernel::next_rotated_epoch(max_epoch);
 
         let key_material = generate_master_key()?;
 

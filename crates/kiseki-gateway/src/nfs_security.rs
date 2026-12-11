@@ -86,38 +86,44 @@ pub fn evaluate(
     default_layout_ttl_seconds: u64,
     tenant_count_on_listener: usize,
 ) -> Result<NfsSecurity, NfsSecurityError> {
-    match (allow_plaintext_nfs, insecure_env_set) {
-        // Both flags set: plaintext fallback active.
-        (true, true) => {
-            if tenant_count_on_listener > 1 {
-                return Err(NfsSecurityError::PlaintextMultiTenant {
-                    tenant_count: tenant_count_on_listener,
-                });
-            }
-            Ok(NfsSecurity {
-                mode: NfsTransport::Plaintext,
-                effective_layout_ttl_seconds: 60, // ADR-038 §D4.2 — halved.
-                audit_event: Some(AuditEventType::SecurityDowngradeEnabled),
-                emit_warn_banner: true,
-            })
-        }
-        // Only one flag set: refuse to start.
-        (true, false) | (false, true) => Err(NfsSecurityError::PartialFlags {
-            config_flag: allow_plaintext_nfs,
-            env_flag: insecure_env_set,
+    match crate::pnfs_security_kernel::evaluate_nfs_security_outcome(
+        allow_plaintext_nfs,
+        insecure_env_set,
+        tls_bundle_present,
+        tenant_count_on_listener as u64,
+    ) {
+        crate::pnfs_security_kernel::NFS_OUTCOME_PLAINTEXT_OK => Ok(NfsSecurity {
+            mode: NfsTransport::Plaintext,
+            effective_layout_ttl_seconds:
+                crate::pnfs_security_kernel::effective_nfs_layout_ttl_secs(
+                    true,
+                    default_layout_ttl_seconds,
+                ),
+            audit_event: Some(AuditEventType::SecurityDowngradeEnabled),
+            emit_warn_banner: true,
         }),
-        // Neither flag: default TLS path.
-        (false, false) => {
-            if !tls_bundle_present {
-                return Err(NfsSecurityError::TlsBundleMissing);
-            }
-            Ok(NfsSecurity {
-                mode: NfsTransport::Tls,
-                effective_layout_ttl_seconds: default_layout_ttl_seconds,
-                audit_event: None,
-                emit_warn_banner: false,
+        crate::pnfs_security_kernel::NFS_OUTCOME_ERR_MULTI_TENANT => {
+            Err(NfsSecurityError::PlaintextMultiTenant {
+                tenant_count: tenant_count_on_listener,
             })
         }
+        crate::pnfs_security_kernel::NFS_OUTCOME_ERR_PARTIAL_FLAGS => {
+            Err(NfsSecurityError::PartialFlags {
+                config_flag: allow_plaintext_nfs,
+                env_flag: insecure_env_set,
+            })
+        }
+        crate::pnfs_security_kernel::NFS_OUTCOME_TLS_OK => Ok(NfsSecurity {
+            mode: NfsTransport::Tls,
+            effective_layout_ttl_seconds:
+                crate::pnfs_security_kernel::effective_nfs_layout_ttl_secs(
+                    false,
+                    default_layout_ttl_seconds,
+                ),
+            audit_event: None,
+            emit_warn_banner: false,
+        }),
+        _ => Err(NfsSecurityError::TlsBundleMissing),
     }
 }
 

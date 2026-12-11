@@ -8,6 +8,8 @@
 
 use kiseki_common::ids::ChunkId;
 
+use crate::crush_placement_kernel::can_place_fragments;
+
 /// A storage device within a pool.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeviceInfo {
@@ -27,10 +29,6 @@ pub fn place_fragments(
     n_fragments: usize,
     devices: &[DeviceInfo],
 ) -> Option<Vec<usize>> {
-    if n_fragments == 0 {
-        return None;
-    }
-
     let online: Vec<usize> = devices
         .iter()
         .enumerate()
@@ -38,7 +36,7 @@ pub fn place_fragments(
         .map(|(i, _)| i)
         .collect();
 
-    if online.len() < n_fragments {
+    if !can_place_fragments(n_fragments as u64, online.len() as u64) {
         return None;
     }
 

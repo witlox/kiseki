@@ -86,28 +86,49 @@ impl GatewayDataService for GrpcAdapter {
         let mut header: Option<np::PutObjectRequest> = None;
         let mut data: Vec<u8> = Vec::new();
         let mut committed = false;
+        let mut stream_state: u8 = 0; // 0 = Uninit, 1 = Active, 2 = Committed, 3 = AbortedError
         while let Some(chunk) = stream.message().await? {
             let Some(kind) = chunk.kind else {
                 return Err(Status::invalid_argument("PutObjectChunk.kind required"));
             };
             match kind {
                 np::put_object_chunk::Kind::First(h) => {
-                    if header.is_some() {
+                    let next = kiseki_proto::native_gateway_kernel::stream_frame_transition(
+                        stream_state,
+                        0,
+                    );
+                    if next == 3 {
                         return Err(Status::invalid_argument(
                             "First sent more than once on PutObjectStream",
                         ));
                     }
+                    stream_state = next;
                     header = Some(h);
                 }
                 np::put_object_chunk::Kind::Data(b) => {
-                    if header.is_none() {
+                    let next = kiseki_proto::native_gateway_kernel::stream_frame_transition(
+                        stream_state,
+                        1,
+                    );
+                    if next == 3 {
                         return Err(Status::invalid_argument(
                             "Data before First on PutObjectStream",
                         ));
                     }
+                    stream_state = next;
                     data.extend_from_slice(&b);
                 }
                 np::put_object_chunk::Kind::Commit(_) => {
+                    let next = kiseki_proto::native_gateway_kernel::stream_frame_transition(
+                        stream_state,
+                        2,
+                    );
+                    if next == 3 {
+                        return Err(Status::invalid_argument(
+                            "Commit before First on PutObjectStream",
+                        ));
+                    }
+                    let _ = next;
                     committed = true;
                     break;
                 }

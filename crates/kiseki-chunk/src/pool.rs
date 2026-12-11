@@ -12,6 +12,8 @@
 //! - `size > replication_ceiling_bytes` → a `Chunk` pool with
 //!   [`DurabilityStrategy::ErasureCoding`].
 
+use crate::crush_placement_kernel::{classify_write_band_code, effective_pool_inline_threshold};
+
 /// Durability strategy per pool.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum DurabilityStrategy {
@@ -253,8 +255,11 @@ impl AffinityPool {
     /// `[INLINE_FLOOR_BYTES, INLINE_CEILING_BYTES]`.
     #[must_use]
     pub fn effective_inline_threshold(&self) -> u64 {
-        self.inline_threshold_bytes
-            .clamp(INLINE_FLOOR_BYTES, INLINE_CEILING_BYTES)
+        effective_pool_inline_threshold(
+            self.inline_threshold_bytes,
+            INLINE_FLOOR_BYTES,
+            INLINE_CEILING_BYTES,
+        )
     }
 
     /// Create a pool with `n` auto-named online devices.
@@ -319,12 +324,10 @@ pub fn classify_write_size(
     inline_threshold: u64,
     replication_ceiling: u64,
 ) -> WriteSizeBand {
-    if data_size <= inline_threshold {
-        WriteSizeBand::Inline
-    } else if data_size <= replication_ceiling {
-        WriteSizeBand::Replicated
-    } else {
-        WriteSizeBand::Erasure
+    match classify_write_band_code(data_size, inline_threshold, replication_ceiling) {
+        0 => WriteSizeBand::Inline,
+        1 => WriteSizeBand::Replicated,
+        _ => WriteSizeBand::Erasure,
     }
 }
 

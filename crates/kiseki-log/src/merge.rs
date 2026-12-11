@@ -172,7 +172,7 @@ pub async fn copy_phase<L: LogOps + ?Sized>(log: &L, state: &MergeState) -> Resu
     // lift this refusal.
     for shard in [state.shard_a, state.shard_b] {
         let boundary = log.gc_boundary(shard).await?;
-        if boundary.0 > 1 {
+        if !crate::split_merge_kernel::can_replay_unpruned_delta_log(boundary.0) {
             return Err(LogError::DeltaLogPruned {
                 shard_id: shard,
                 gc_boundary: boundary.0,
@@ -273,10 +273,19 @@ pub fn complete_merge(state: &MergeState) -> ShardMergedEvent {
 /// the floor.
 #[must_use]
 pub fn check_merge_ratio(shard_count: u64, node_count: u64, ratio_floor: f64) -> bool {
+    if let (Ok(shards_u32), Ok(nodes_u32)) = (u32::try_from(shard_count), u32::try_from(node_count))
+    {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let ratio_milli = (ratio_floor.max(0.0) * 1000.0).round() as u32;
+        return crate::split_merge_kernel::can_merge_post_ratio_milli(
+            shards_u32,
+            nodes_u32,
+            ratio_milli,
+        );
+    }
     if node_count == 0 {
         return false;
     }
-    // After merging two shards, count decreases by 1.
     let after_merge = shard_count.saturating_sub(1);
     #[allow(clippy::cast_precision_loss)]
     let ratio = after_merge as f64 / node_count as f64;
@@ -296,7 +305,24 @@ pub fn merge_ordering_tiebreak(
     shard_a: ShardId,
     shard_b: ShardId,
 ) -> Ordering {
-    hlc_a.cmp(hlc_b).then_with(|| shard_a.0.cmp(&shard_b.0))
+    let (hi_a, lo_a) = shard_a.0.as_u64_pair();
+    let (hi_b, lo_b) = shard_b.0.as_u64_pair();
+    match crate::split_merge_kernel::merge_tiebreak_order_code(
+        hlc_a.physical_ms,
+        hlc_a.logical,
+        hlc_a.node_id.0,
+        hi_a,
+        lo_a,
+        hlc_b.physical_ms,
+        hlc_b.logical,
+        hlc_b.node_id.0,
+        hi_b,
+        lo_b,
+    ) {
+        0 => Ordering::Less,
+        1 => Ordering::Equal,
+        _ => Ordering::Greater,
+    }
 }
 
 #[cfg(test)]

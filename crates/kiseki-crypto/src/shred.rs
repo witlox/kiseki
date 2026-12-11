@@ -58,14 +58,13 @@ pub fn check_shred_allowed(
     has_hold_released: bool,
 ) -> Result<(), crate::error::CryptoError> {
     use kiseki_common::tenancy::ComplianceTag;
-    for tag in compliance_tags {
-        if let ComplianceTag::Hipaa = tag {
-            if !has_hold_released {
-                return Err(crate::error::CryptoError::InvalidEnvelope(
-                    "crypto-shred blocked: HIPAA namespace requires explicit retention hold release".into(),
-                ));
-            }
-        }
+    let has_hipaa = compliance_tags
+        .iter()
+        .any(|t| matches!(t, ComplianceTag::Hipaa));
+    if !crate::key_epoch_dedup_kernel::can_shred_with_compliance(has_hipaa, has_hold_released) {
+        return Err(crate::error::CryptoError::InvalidEnvelope(
+            "crypto-shred blocked: HIPAA namespace requires explicit retention hold release".into(),
+        ));
     }
     Ok(())
 }

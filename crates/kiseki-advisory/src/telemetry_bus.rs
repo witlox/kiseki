@@ -49,12 +49,7 @@ const SUBSCRIBER_CAPACITY: usize = 64;
 /// values is ever exposed to subscribers (I-WA5).
 #[must_use]
 pub fn bucket_retry_after_ms(raw_ms: u64) -> u64 {
-    const BUCKETS: [u64; 4] = [50, 100, 250, 500];
-    BUCKETS
-        .iter()
-        .copied()
-        .find(|b| *b >= raw_ms)
-        .unwrap_or(*BUCKETS.last().expect("non-empty"))
+    crate::telemetry_budget_kernel::select_retry_after_bucket_ms(raw_ms)
 }
 
 /// In-process subscription bus. Owned by the advisory runtime and shared

@@ -58,19 +58,34 @@ pub fn validate_budget_inheritance(
     parent: &HintBudget,
     child: &HintBudget,
 ) -> Result<(), ControlError> {
-    if child.hints_per_sec > parent.hints_per_sec {
-        return Err(ControlError::QuotaExceeded(format!(
-            "hints/sec {} exceeds parent ceiling {}",
-            child.hints_per_sec, parent.hints_per_sec
-        )));
-    }
-    if child.max_concurrent_flows > parent.max_concurrent_flows {
-        return Err(ControlError::QuotaExceeded(format!(
-            "concurrent flows {} exceeds parent ceiling {}",
-            child.max_concurrent_flows, parent.max_concurrent_flows
-        )));
-    }
-    if child.prefetch_bytes_max > parent.prefetch_bytes_max {
+    if !kiseki_common::advisory_policy_kernel::budget_child_within_parent(
+        parent.hints_per_sec,
+        parent.max_concurrent_flows,
+        parent.phases_per_workflow,
+        parent.prefetch_bytes_max,
+        child.hints_per_sec,
+        child.max_concurrent_flows,
+        child.phases_per_workflow,
+        child.prefetch_bytes_max,
+    ) {
+        if child.hints_per_sec > parent.hints_per_sec {
+            return Err(ControlError::QuotaExceeded(format!(
+                "hints/sec {} exceeds parent ceiling {}",
+                child.hints_per_sec, parent.hints_per_sec
+            )));
+        }
+        if child.max_concurrent_flows > parent.max_concurrent_flows {
+            return Err(ControlError::QuotaExceeded(format!(
+                "concurrent flows {} exceeds parent ceiling {}",
+                child.max_concurrent_flows, parent.max_concurrent_flows
+            )));
+        }
+        if child.phases_per_workflow > parent.phases_per_workflow {
+            return Err(ControlError::QuotaExceeded(format!(
+                "phases/workflow {} exceeds parent ceiling {}",
+                child.phases_per_workflow, parent.phases_per_workflow
+            )));
+        }
         return Err(ControlError::QuotaExceeded(format!(
             "prefetch bytes {} exceeds parent ceiling {}",
             child.prefetch_bytes_max, parent.prefetch_bytes_max
@@ -142,6 +157,14 @@ pub fn effective_profiles(
         .collect()
 }
 
+fn opt_out_to_code(s: &OptOutState) -> u8 {
+    match s {
+        OptOutState::Enabled => kiseki_common::advisory_policy_kernel::ADV_STATE_ENABLED,
+        OptOutState::Draining => kiseki_common::advisory_policy_kernel::ADV_STATE_DRAINING,
+        OptOutState::Disabled => kiseki_common::advisory_policy_kernel::ADV_STATE_DISABLED,
+    }
+}
+
 /// Transition the opt-out state machine.
 ///
 /// Valid transitions: Enabled -> Draining -> Disabled.
@@ -151,15 +174,36 @@ pub fn transition_opt_out(
     target: &OptOutState,
     is_cluster_admin: bool,
 ) -> Result<OptOutState, ControlError> {
-    match (current, target) {
-        (OptOutState::Enabled, OptOutState::Draining) => Ok(OptOutState::Draining),
-        (OptOutState::Draining, OptOutState::Disabled) => Ok(OptOutState::Disabled),
-        (OptOutState::Enabled, OptOutState::Disabled) if is_cluster_admin => {
-            Ok(OptOutState::Disabled)
-        }
-        _ => Err(ControlError::Rejected(format!(
+    if kiseki_common::advisory_policy_kernel::advisory_opt_out_transition_valid(
+        opt_out_to_code(current),
+        opt_out_to_code(target),
+        is_cluster_admin,
+        false,
+    ) {
+        Ok(target.clone())
+    } else {
+        Err(ControlError::Rejected(format!(
             "invalid opt-out transition: {current:?} -> {target:?}"
-        ))),
+        )))
+    }
+}
+
+/// Administrative reversal `Disabled -> Enabled` (`I-WA12`).
+pub fn reverse_opt_out(
+    current: &OptOutState,
+    target: &OptOutState,
+) -> Result<OptOutState, ControlError> {
+    if kiseki_common::advisory_policy_kernel::advisory_opt_out_transition_valid(
+        opt_out_to_code(current),
+        opt_out_to_code(target),
+        false,
+        true,
+    ) {
+        Ok(target.clone())
+    } else {
+        Err(ControlError::Rejected(format!(
+            "invalid administrative reversal: {current:?} -> {target:?}"
+        )))
     }
 }
 

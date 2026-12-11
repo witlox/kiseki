@@ -9,6 +9,8 @@
 
 use std::time::{Duration, Instant};
 
+use crate::time_kernel::{classify_skew_code, skew_abs_ms};
+
 /// Severity of observed clock skew.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SkewSeverity {
@@ -40,8 +42,7 @@ impl SkewObservation {
     /// Absolute skew between local and remote HLC components.
     #[must_use]
     pub fn skew(&self) -> Duration {
-        let diff = self.local_hlc_ms.abs_diff(self.remote_hlc_ms);
-        Duration::from_millis(diff)
+        Duration::from_millis(skew_abs_ms(self.local_hlc_ms, self.remote_hlc_ms))
     }
 }
 
@@ -121,7 +122,20 @@ impl ClockSkewDetector {
     #[must_use]
     pub fn severity(&self) -> SkewSeverity {
         let skew = self.max_skew();
-        if skew > self.hard_limit {
+        if skew <= Duration::from_millis(u64::MAX)
+            && self.soft_limit <= Duration::from_millis(u64::MAX)
+            && self.hard_limit <= Duration::from_millis(u64::MAX)
+        {
+            match classify_skew_code(
+                u64::try_from(skew.as_millis()).unwrap_or(u64::MAX),
+                u64::try_from(self.soft_limit.as_millis()).unwrap_or(u64::MAX),
+                u64::try_from(self.hard_limit.as_millis()).unwrap_or(u64::MAX),
+            ) {
+                2 => SkewSeverity::Critical,
+                1 => SkewSeverity::Warning,
+                _ => SkewSeverity::Normal,
+            }
+        } else if skew > self.hard_limit {
             SkewSeverity::Critical
         } else if skew > self.soft_limit {
             SkewSeverity::Warning

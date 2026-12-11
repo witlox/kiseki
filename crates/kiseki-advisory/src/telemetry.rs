@@ -131,19 +131,21 @@ impl TelemetryResponse {
         raw_saturation: f64,
         neighbour_count: usize,
     ) -> Self {
-        let aggregate_saturation = if neighbour_count < K_ANONYMITY_THRESHOLD {
+        let is_low = crate::telemetry_budget_kernel::is_low_k_anonymous(
+            neighbour_count as u64,
+            K_ANONYMITY_THRESHOLD as u64,
+        );
+        let aggregate_saturation = if is_low {
             LOW_K_SENTINEL
         } else {
             raw_saturation
         };
 
-        // Pick the smallest bucket that fits.
+        // Pick the smallest bucket that fits (formal kernel I-WA5 / I-WA15).
         let estimated_size = 64 + locality.len() * 8;
-        let size_bucket = Self::SIZE_BUCKETS
-            .iter()
-            .copied()
-            .find(|&b| b >= estimated_size)
-            .unwrap_or(*Self::SIZE_BUCKETS.last().unwrap_or(&1024));
+        let size_bucket =
+            crate::telemetry_budget_kernel::select_telemetry_size_bucket(estimated_size as u64)
+                as usize;
 
         Self {
             backpressure,
@@ -158,7 +160,10 @@ impl TelemetryResponse {
     /// Whether neighbour-derived fields use the sentinel value.
     #[must_use]
     pub fn is_low_k(&self) -> bool {
-        self.neighbour_count < K_ANONYMITY_THRESHOLD
+        crate::telemetry_budget_kernel::is_low_k_anonymous(
+            self.neighbour_count as u64,
+            K_ANONYMITY_THRESHOLD as u64,
+        )
     }
 
     /// Whether the size is in the fixed bucket set.
@@ -260,12 +265,12 @@ pub struct BatchedAuditCounter {
 impl BatchedAuditCounter {
     /// Record an accepted hint.
     pub fn record_accepted(&mut self) {
-        self.accepted += 1;
+        self.accepted = self.accepted.saturating_add(1);
     }
 
     /// Record a throttled hint.
     pub fn record_throttled(&mut self) {
-        self.throttled += 1;
+        self.throttled = self.throttled.saturating_add(1);
     }
 
     /// Flush the counter, returning (accepted, throttled) for audit emission.
@@ -279,7 +284,7 @@ impl BatchedAuditCounter {
     /// Whether a batched audit event should be emitted (at least one event).
     #[must_use]
     pub fn should_emit(&self) -> bool {
-        self.accepted > 0 || self.throttled > 0
+        crate::telemetry_budget_kernel::batched_audit_should_emit(self.accepted, self.throttled)
     }
 }
 

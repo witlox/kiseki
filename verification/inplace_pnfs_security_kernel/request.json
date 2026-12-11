@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../../crates/kiseki-gateway/src",
+    "crate_root": "pnfs_security_kernel.rs",
+    "crate_name": "kiseki_gateway_pnfs_security_kernel",
+    "edition": "2021",
+    "source_files": [
+      "pnfs_security_kernel.rs"
+    ]
+  },
+  "scope": {
+    "kind": "crate"
+  },
+  "proof": {
+    "source_root": ".",
+    "sources": [
+      {
+        "module": "Spec",
+        "path": "Spec.lean",
+        "role": "specification"
+      },
+      {
+        "module": "Proof",
+        "path": "Proof.lean",
+        "role": "proof"
+      }
+    ]
+  }
+}

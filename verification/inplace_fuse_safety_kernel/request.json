@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../../crates/kiseki-fuse/src",
+    "crate_root": "fuse_safety_kernel.rs",
+    "crate_name": "kiseki_fuse_safety_kernel",
+    "edition": "2021",
+    "source_files": [
+      "fuse_safety_kernel.rs"
+    ]
+  },
+  "scope": {
+    "kind": "crate"
+  },
+  "proof": {
+    "source_root": ".",
+    "sources": [
+      {
+        "module": "Spec",
+        "path": "Spec.lean",
+        "role": "specification"
+      },
+      {
+        "module": "Proof",
+        "path": "Proof.lean",
+        "role": "proof"
+      }
+    ]
+  }
+}

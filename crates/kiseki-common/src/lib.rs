@@ -22,8 +22,11 @@
 
 pub mod error;
 pub mod ids;
+pub mod inline_budget_kernel;
+pub mod spiffe_san_kernel;
 pub mod tenancy;
 pub mod time;
+pub mod time_kernel;
 pub mod versioning;
 
 // Clock skew detection for cluster health monitoring (I-T6).
@@ -41,6 +44,7 @@ pub mod raft_adapter;
 
 // Advisory surface lives here per ADR-021 §2 to preserve the no-cycle rule.
 pub mod advisory;
+pub mod advisory_policy_kernel;
 
 // Lock-poison helpers — see module docs for the storage-system rationale
 // (data-path locks fail-stop, telemetry locks recover; both emit

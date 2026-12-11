@@ -90,27 +90,40 @@ pub fn effective_compliance_tags(
     result
 }
 
-/// Validate that a child quota does not exceed the parent ceiling.
+/// Validate that a child quota does not exceed the parent ceiling (`I-T2`).
 pub fn validate_quota(parent: &Quota, child: &Quota) -> Result<(), ControlError> {
-    if child.capacity_bytes > parent.capacity_bytes {
-        return Err(ControlError::QuotaExceeded(format!(
-            "capacity {} exceeds parent ceiling {}",
-            child.capacity_bytes, parent.capacity_bytes
-        )));
-    }
-    if child.iops > parent.iops {
-        return Err(ControlError::QuotaExceeded(format!(
-            "IOPS {} exceeds parent ceiling {}",
-            child.iops, parent.iops
-        )));
-    }
-    if child.metadata_ops_per_sec > parent.metadata_ops_per_sec {
+    if !crate::tenant_policy_kernel::quota_child_within_parent(
+        parent.capacity_bytes,
+        parent.iops,
+        parent.metadata_ops_per_sec,
+        child.capacity_bytes,
+        child.iops,
+        child.metadata_ops_per_sec,
+    ) {
+        if child.capacity_bytes > parent.capacity_bytes {
+            return Err(ControlError::QuotaExceeded(format!(
+                "capacity {} exceeds parent ceiling {}",
+                child.capacity_bytes, parent.capacity_bytes
+            )));
+        }
+        if child.iops > parent.iops {
+            return Err(ControlError::QuotaExceeded(format!(
+                "IOPS {} exceeds parent ceiling {}",
+                child.iops, parent.iops
+            )));
+        }
         return Err(ControlError::QuotaExceeded(format!(
             "metadata ops/sec {} exceeds parent ceiling {}",
             child.metadata_ops_per_sec, parent.metadata_ops_per_sec
         )));
     }
     Ok(())
+}
+
+/// Check whether consuming `delta` units against `used` stays within `ceiling` (`I-T2`).
+#[must_use]
+pub const fn check_quota_consumption(used: u64, delta: u64, ceiling: u64) -> bool {
+    crate::tenant_policy_kernel::quota_op_admitted(used, delta, ceiling)
 }
 
 /// In-memory tenant store (ADV-4: sync `RwLock`, not async).

@@ -15,6 +15,7 @@
 pub mod advisory;
 pub mod batching;
 pub mod cache;
+pub mod client_cache_kernel;
 pub mod discovery;
 pub mod error;
 #[cfg(feature = "fuse")]
@@ -51,6 +52,9 @@ pub mod native_remote;
 /// `native` or `remote-http` is enabled.
 #[cfg(any(feature = "native", feature = "remote-http"))]
 pub mod bench;
+
+#[allow(unsafe_code)]
+pub mod ffi_kernel;
 
 #[cfg(feature = "ffi")]
 #[allow(missing_docs, unsafe_code, clippy::missing_safety_doc)]

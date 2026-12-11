@@ -7,6 +7,8 @@ use std::collections::HashMap;
 
 use kiseki_common::ids::SequenceNumber;
 
+use crate::shard_kernel::is_consumer_stalled;
+
 /// Tracks the consumption position of all downstream consumers.
 ///
 /// The GC boundary is `min(all watermarks)`: deltas strictly below it
@@ -71,7 +73,7 @@ impl ConsumerWatermarks {
         let Some(max_pos) = self.watermarks.values().max() else {
             return false;
         };
-        max_pos.0.saturating_sub(consumer_pos.0) > threshold_behind
+        is_consumer_stalled(consumer_pos.0, max_pos.0, threshold_behind)
     }
 
     /// Number of registered consumers.

@@ -96,7 +96,7 @@ pub enum SafetyValveAction {
 /// a documented audit gap. Otherwise, defer GC.
 #[must_use]
 pub fn evaluate_safety_valve(stall_hours: u64, threshold_hours: u64) -> SafetyValveAction {
-    if stall_hours > threshold_hours {
+    if crate::audit_policy_kernel::safety_valve_proceeds_with_gap(stall_hours, threshold_hours) {
         SafetyValveAction::ProceedWithGap { stall_hours }
     } else {
         SafetyValveAction::Defer
@@ -112,13 +112,16 @@ pub enum BackpressureAction {
     Normal,
 }
 
-/// Evaluate backpressure for a tenant.
+/// Evaluate backpressure for a tenant (`I-A5`).
 #[must_use]
 pub fn evaluate_backpressure(
     backpressure_enabled: bool,
     export_falling_behind: bool,
 ) -> BackpressureAction {
-    if backpressure_enabled && export_falling_behind {
+    if crate::audit_policy_kernel::backpressure_should_throttle(
+        backpressure_enabled,
+        export_falling_behind,
+    ) {
         BackpressureAction::Throttle
     } else {
         BackpressureAction::Normal

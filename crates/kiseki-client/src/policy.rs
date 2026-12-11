@@ -84,19 +84,60 @@ pub fn resolve_policy(pool_dir: Option<&Path>) -> CachePolicy {
     conservative_defaults()
 }
 
+const fn mode_to_code(mode: CacheMode) -> u8 {
+    match mode {
+        CacheMode::Pinned => crate::client_cache_kernel::CACHE_MODE_PINNED,
+        CacheMode::Organic => crate::client_cache_kernel::CACHE_MODE_ORGANIC,
+        CacheMode::Bypass => crate::client_cache_kernel::CACHE_MODE_BYPASS,
+    }
+}
+
+const fn code_to_mode(code: u8) -> CacheMode {
+    match code {
+        0 => CacheMode::Pinned,
+        1 => CacheMode::Organic,
+        _ => CacheMode::Bypass,
+    }
+}
+
 /// Apply a resolved policy to produce a `CacheConfig`.
 ///
 /// Client-requested mode is clamped to allowed modes.
 #[must_use]
 pub fn apply_policy(policy: &CachePolicy, requested_mode: Option<CacheMode>) -> CacheConfig {
-    let mode = if policy.cache_enabled {
-        match requested_mode {
-            Some(m) if is_mode_allowed(policy, m) => m,
-            _ => parse_mode(&policy.default_mode),
+    let allow_pinned = is_mode_allowed(policy, CacheMode::Pinned);
+    let allow_organic = is_mode_allowed(policy, CacheMode::Organic);
+    let allow_bypass = is_mode_allowed(policy, CacheMode::Bypass);
+    let def_mode = parse_mode(&policy.default_mode);
+    let def_code = mode_to_code(def_mode);
+    let def_ok = crate::client_cache_kernel::is_cache_mode_allowed(
+        def_code,
+        allow_pinned,
+        allow_organic,
+        allow_bypass,
+    );
+    let (req_code, req_ok) = match requested_mode {
+        Some(m) => {
+            let c = mode_to_code(m);
+            let ok = crate::client_cache_kernel::is_cache_mode_allowed(
+                c,
+                allow_pinned,
+                allow_organic,
+                allow_bypass,
+            );
+            (c, ok)
         }
-    } else {
-        CacheMode::Bypass
+        None => (255, false),
     };
+    let eff_code = crate::client_cache_kernel::resolve_effective_cache_mode(
+        policy.cache_enabled,
+        req_code,
+        req_ok,
+        def_code,
+        def_ok,
+        allow_organic,
+    );
+    let mode = code_to_mode(eff_code);
 
     CacheConfig {
         mode,
@@ -228,7 +269,10 @@ impl DisconnectDetector {
     /// Whether the disconnect threshold has been exceeded.
     #[must_use]
     pub fn is_disconnected(&self) -> bool {
-        self.last_successful_rpc.elapsed() > self.threshold
+        let elapsed_ms =
+            u64::try_from(self.last_successful_rpc.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let threshold_ms = u64::try_from(self.threshold.as_millis()).unwrap_or(u64::MAX);
+        crate::client_cache_kernel::disconnect_requires_cache_wipe(elapsed_ms, threshold_ms)
     }
 
     /// Time since last successful RPC.
@@ -249,7 +293,12 @@ pub fn check_key_health_and_wipe(
     checker: &KeyHealthChecker,
     cache: &mut crate::cache::CacheManager,
 ) -> bool {
-    if checker.status() == KeyHealth::Destroyed {
+    let code = match checker.status() {
+        KeyHealth::Healthy => crate::client_cache_kernel::KEY_HEALTH_HEALTHY,
+        KeyHealth::Destroyed => crate::client_cache_kernel::KEY_HEALTH_DESTROYED,
+        KeyHealth::Unreachable => crate::client_cache_kernel::KEY_HEALTH_UNREACHABLE,
+    };
+    if crate::client_cache_kernel::key_health_requires_cache_wipe(code) {
         cache.wipe();
         true
     } else {

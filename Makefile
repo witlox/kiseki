@@ -32,7 +32,7 @@
 #     branch in `crates/kiseki-acceptance/tests/acceptance.rs`. No
 #     new tags needed.
 
-.PHONY: all verify verify-full \
+.PHONY: all verify verify-full verify-lean \
         test test-fast test-slow test-full e2e perf-gate \
         rust-fmt rust-fmt-check rust-clippy rust-deny rust-build \
         check fmt build clean help arch-check \
@@ -187,6 +187,9 @@ test: test-fast ## Alias for `test-fast` — the pre-commit standard
 
 perf-gate: ## Perf floor: current tree vs pinned baseline on the local 3-node harness (run before merging write-path/perf PRs)
 	bash scripts/perf-gate.sh
+
+verify-lean: ## Formal verification: 24 in-place Anneal MIR units + 5 Lean 4 distributed protocol proofs
+	bash verification/verify.sh
 
 # ---------------------------------------------------------------------
 # Architecture enforcement (ADV-3)

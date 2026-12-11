@@ -98,7 +98,7 @@ impl KeyCache {
 
 impl Default for KeyCache {
     fn default() -> Self {
-        Self::new(300) // 5 minutes default
+        Self::new(60) // I-K15: 60s default within [5s, 300s]
     }
 }
 

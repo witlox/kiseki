@@ -24,6 +24,7 @@ pub mod error;
 pub mod mem_gateway;
 pub mod metrics;
 pub mod ops;
+pub mod pnfs_security_kernel;
 
 #[cfg(feature = "nfs")]
 pub mod nfs_auth;

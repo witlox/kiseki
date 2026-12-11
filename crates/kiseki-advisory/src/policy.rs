@@ -95,10 +95,16 @@ impl RetentionHoldGuard {
 
     /// Check whether a retention intent hint is compatible with the hold.
     pub fn check_intent(&self, intent: RetentionIntent) -> Result<(), AdvisoryError> {
-        if self.has_hold && intent == RetentionIntent::Temp {
-            Err(AdvisoryError::RetentionPolicyConflict)
-        } else {
+        if kiseki_common::advisory_policy_kernel::hint_within_capability_bounds(
+            self.has_hold,
+            intent == RetentionIntent::Temp,
+            0,
+            0,
+            true,
+        ) {
             Ok(())
+        } else {
+            Err(AdvisoryError::RetentionPolicyConflict)
         }
     }
 }
@@ -266,23 +272,37 @@ pub enum AdvisoryState {
 }
 
 impl AdvisoryState {
+    const fn to_code(self) -> u8 {
+        match self {
+            Self::Enabled => kiseki_common::advisory_policy_kernel::ADV_STATE_ENABLED,
+            Self::Draining => kiseki_common::advisory_policy_kernel::ADV_STATE_DRAINING,
+            Self::Disabled => kiseki_common::advisory_policy_kernel::ADV_STATE_DISABLED,
+        }
+    }
+
     /// Check whether a new workflow can be declared in this state.
     pub fn check_declare(&self) -> Result<(), AdvisoryError> {
-        match self {
-            Self::Enabled => Ok(()),
-            Self::Draining | Self::Disabled => Err(AdvisoryError::AdvisoryDisabled),
+        if kiseki_common::advisory_policy_kernel::advisory_state_allows_declare(self.to_code()) {
+            Ok(())
+        } else {
+            Err(AdvisoryError::AdvisoryDisabled)
         }
     }
 
     /// Check whether existing hints can continue in this state.
     #[must_use]
     pub fn allows_existing_hints(&self) -> bool {
-        matches!(self, Self::Enabled | Self::Draining)
+        kiseki_common::advisory_policy_kernel::advisory_state_allows_existing_hints(self.to_code())
     }
 
     /// Transition from enabled to draining.
     pub fn start_draining(&mut self) -> bool {
-        if *self == Self::Enabled {
+        if kiseki_common::advisory_policy_kernel::advisory_opt_out_transition_valid(
+            self.to_code(),
+            kiseki_common::advisory_policy_kernel::ADV_STATE_DRAINING,
+            false,
+            false,
+        ) {
             *self = Self::Draining;
             true
         } else {
@@ -292,8 +312,28 @@ impl AdvisoryState {
 
     /// Transition from draining to disabled (when all workflows ended).
     pub fn complete_drain(&mut self) -> bool {
-        if *self == Self::Draining {
+        if kiseki_common::advisory_policy_kernel::advisory_opt_out_transition_valid(
+            self.to_code(),
+            kiseki_common::advisory_policy_kernel::ADV_STATE_DISABLED,
+            false,
+            false,
+        ) {
             *self = Self::Disabled;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Administrative reversal from `Disabled` back to `Enabled` (`I-WA12`).
+    pub fn re_enable(&mut self) -> bool {
+        if kiseki_common::advisory_policy_kernel::advisory_opt_out_transition_valid(
+            self.to_code(),
+            kiseki_common::advisory_policy_kernel::ADV_STATE_ENABLED,
+            false,
+            true,
+        ) {
+            *self = Self::Enabled;
             true
         } else {
             false

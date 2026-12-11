@@ -110,7 +110,7 @@ impl InlineThroughputGuard {
         }
         let total_bytes: u64 = self.window.iter().map(|(_, b)| *b).sum();
         let window_s = self.window_duration.as_secs().max(1);
-        total_bytes / (1_000_000 * window_s)
+        (total_bytes / 1_000_000) / window_s
     }
 
     /// Effective threshold: the configured value if the current

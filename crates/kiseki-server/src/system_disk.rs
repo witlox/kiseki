@@ -108,8 +108,16 @@ pub fn compute_capacity(
     let used = total.saturating_sub(available);
     let media_type = detect_media_type(data_dir);
 
-    let soft_limit_bytes = total * u64::from(soft_limit_pct) / 100;
-    let hard_limit_bytes = total * u64::from(hard_limit_pct) / 100;
+    let pct_of = |bytes: u64, pct: u8| -> u64 {
+        if pct >= 100 {
+            bytes
+        } else {
+            let p = u64::from(pct);
+            (bytes / 100) * p + ((bytes % 100) * p) / 100
+        }
+    };
+    let soft_limit_bytes = pct_of(total, soft_limit_pct);
+    let hard_limit_bytes = pct_of(total, hard_limit_pct);
     let small_file_budget_bytes = soft_limit_bytes.saturating_sub(used);
 
     NodeMetadataCapacity {

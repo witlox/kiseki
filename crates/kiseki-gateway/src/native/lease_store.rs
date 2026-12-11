@@ -249,10 +249,16 @@ impl LeaseStore {
         presented_token: u64,
     ) -> bool {
         let fenc = self.fencing.lock();
-        match fenc.get(&(tenant_id, namespace_id, inode)) {
-            Some(current) => *current == presented_token,
-            None => presented_token == 0, // No lease ever issued; only "0" is valid (no fencing).
-        }
+        let (has_history, curr) = match fenc.get(&(tenant_id, namespace_id, inode)) {
+            Some(current) => (true, *current),
+            None => (false, 0),
+        };
+        kiseki_proto::native_gateway_kernel::fenced_write_check_order(
+            has_history,
+            curr,
+            presented_token,
+            false,
+        ) != 2
     }
 
     /// Initiate drain mode (I-NG14). Subsequent `acquire` calls return

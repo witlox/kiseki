@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../../crates/kiseki-block/src",
+    "crate_root": "extent_kernel.rs",
+    "crate_name": "kiseki_block_extent_kernel",
+    "edition": "2021",
+    "source_files": [
+      "extent_kernel.rs"
+    ]
+  },
+  "scope": {
+    "kind": "crate"
+  },
+  "proof": {
+    "source_root": ".",
+    "sources": [
+      {
+        "module": "Spec",
+        "path": "Spec.lean",
+        "role": "specification"
+      },
+      {
+        "module": "Proof",
+        "path": "Proof.lean",
+        "role": "proof"
+      }
+    ]
+  }
+}

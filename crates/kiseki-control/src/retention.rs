@@ -71,6 +71,13 @@ impl RetentionStore {
             .values()
             .any(|h| h.namespace_id == namespace_id && h.active)
     }
+
+    /// Check whether a chunk in `namespace_id` with `refcount` is eligible
+    /// for physical GC (`I-C2`, `I-C2b`, `I-K5`).
+    #[must_use]
+    pub fn can_gc_chunk(&self, namespace_id: &str, refcount: u64) -> bool {
+        crate::tenant_policy_kernel::can_gc_chunk_with_hold(refcount, self.is_held(namespace_id))
+    }
 }
 
 impl Default for RetentionStore {

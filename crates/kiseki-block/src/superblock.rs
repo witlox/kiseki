@@ -1,5 +1,6 @@
 //! On-disk superblock — per-device metadata at offset 0.
 
+use crate::block_alloc_kernel::{is_power_of_two_u32, superblock_headers_valid};
 use crate::error::BlockError;
 
 /// Superblock magic bytes.
@@ -153,28 +154,37 @@ impl Superblock {
                 .expect("byte slice has the exact fixed length required"),
         );
 
-        // Validate parsed fields.
-        if block_size == 0 || !block_size.is_power_of_two() {
-            return Err(BlockError::InvalidSuperblock(format!(
-                "block_size must be a positive power of two, got {block_size}"
-            )));
-        }
-        if bitmap_offset < SUPERBLOCK_SIZE {
-            return Err(BlockError::InvalidSuperblock(format!(
-                "bitmap_offset ({bitmap_offset}) must be >= SUPERBLOCK_SIZE ({SUPERBLOCK_SIZE})"
-            )));
-        }
-        if bitmap_mirror_offset <= bitmap_offset {
-            return Err(BlockError::InvalidSuperblock(format!(
-                "bitmap_mirror_offset ({bitmap_mirror_offset}) must be > bitmap_offset ({bitmap_offset})"
-            )));
-        }
-        if data_offset <= bitmap_mirror_offset {
-            return Err(BlockError::InvalidSuperblock(format!(
-                "data_offset ({data_offset}) must be > bitmap_mirror_offset ({bitmap_mirror_offset})"
-            )));
-        }
-        if total_blocks == 0 {
+        // Validate parsed fields via formally verified kernel (`ADR-029`, `I-C8`).
+        if !superblock_headers_valid(
+            version,
+            FORMAT_VERSION,
+            block_size,
+            total_blocks,
+            SUPERBLOCK_SIZE,
+            bitmap_offset,
+            bitmap_mirror_offset,
+            data_offset,
+        ) {
+            if !is_power_of_two_u32(block_size) {
+                return Err(BlockError::InvalidSuperblock(format!(
+                    "block_size must be a positive power of two, got {block_size}"
+                )));
+            }
+            if bitmap_offset < SUPERBLOCK_SIZE {
+                return Err(BlockError::InvalidSuperblock(format!(
+                    "bitmap_offset ({bitmap_offset}) must be >= SUPERBLOCK_SIZE ({SUPERBLOCK_SIZE})"
+                )));
+            }
+            if bitmap_mirror_offset <= bitmap_offset {
+                return Err(BlockError::InvalidSuperblock(format!(
+                    "bitmap_mirror_offset ({bitmap_mirror_offset}) must be > bitmap_offset ({bitmap_offset})"
+                )));
+            }
+            if data_offset <= bitmap_mirror_offset {
+                return Err(BlockError::InvalidSuperblock(format!(
+                    "data_offset ({data_offset}) must be > bitmap_mirror_offset ({bitmap_mirror_offset})"
+                )));
+            }
             return Err(BlockError::InvalidSuperblock(
                 "total_blocks must be > 0".into(),
             ));

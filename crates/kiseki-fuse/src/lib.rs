@@ -139,6 +139,7 @@
 pub mod bridge;
 pub mod error;
 pub mod filesystem;
+pub mod fuse_safety_kernel;
 pub mod mount;
 pub mod reply;
 pub mod request;

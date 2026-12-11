@@ -27,6 +27,7 @@ pub mod chunk_id;
 pub mod envelope;
 pub mod error;
 pub mod hkdf;
+pub mod key_epoch_dedup_kernel;
 pub mod keys;
 pub(crate) mod mem_protect;
 pub mod shred;

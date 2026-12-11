@@ -124,10 +124,20 @@ pub fn canonicalize(uri: &str) -> Result<CanonicalSanUri, SanError> {
     }
     // ASCII-only check on the whole URI: catches IDN homographs
     // anywhere (authority OR tenant id).
-    if !uri.is_ascii() {
+    if !uri
+        .as_bytes()
+        .iter()
+        .copied()
+        .all(kiseki_common::spiffe_san_kernel::is_ascii_byte)
+    {
         return Err(SanError::NonAsciiCharacter);
     }
-    if authority != authority.to_ascii_lowercase() {
+    if !authority
+        .as_bytes()
+        .iter()
+        .copied()
+        .all(kiseki_common::spiffe_san_kernel::is_ascii_lowercase_byte)
+    {
         return Err(SanError::AuthorityNotLowercased);
     }
     // No trailing slash.
@@ -167,12 +177,15 @@ fn reject_percent_encoded_unreserved(uri: &str) -> Result<(), SanError> {
             }
             let hi = bytes[i + 1];
             let lo = bytes[i + 2];
-            let hi_v = decode_hex(hi)
-                .ok_or_else(|| SanError::Malformed("invalid percent-encoding".into()))?;
-            let lo_v = decode_hex(lo)
-                .ok_or_else(|| SanError::Malformed("invalid percent-encoding".into()))?;
+            let hi_v = kiseki_common::spiffe_san_kernel::decode_hex_nibble(hi);
+            let lo_v = kiseki_common::spiffe_san_kernel::decode_hex_nibble(lo);
+            if hi_v >= 16 || lo_v >= 16 {
+                return Err(SanError::Malformed("invalid percent-encoding".into()));
+            }
             let decoded = (hi_v << 4) | lo_v;
-            if is_unreserved(decoded) {
+            let unres = kiseki_common::spiffe_san_kernel::is_rfc3986_unreserved_byte(decoded);
+            if !kiseki_common::spiffe_san_kernel::decoded_percent_byte_admissible(hi_v, lo_v, unres)
+            {
                 return Err(SanError::PercentEncodedUnreserved);
             }
             i += 3;
@@ -183,19 +196,8 @@ fn reject_percent_encoded_unreserved(uri: &str) -> Result<(), SanError> {
     Ok(())
 }
 
-fn decode_hex(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
-}
-
-fn is_unreserved(b: u8) -> bool {
-    matches!(b,
-        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~')
-}
+// decode_hex_nibble, is_rfc3986_unreserved_byte, and decoded_percent_byte_admissible
+// live in `kiseki_common::spiffe_san_kernel` (verified via Anneal in Lean 4).
 
 #[cfg(test)]
 mod tests {

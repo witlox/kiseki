@@ -10,46 +10,33 @@ use kiseki_common::tenancy::ComplianceTag;
 /// compliance tags set a non-overridable floor (I-K9).
 #[must_use]
 pub fn effective_staleness(tags: &[ComplianceTag], view_preference_ms: u64) -> u64 {
-    let floor = compliance_floor_ms(tags);
-    view_preference_ms.max(floor)
-}
-
-/// Minimum staleness bound implied by compliance tags.
-/// HIPAA has a 2-second floor.
-fn compliance_floor_ms(tags: &[ComplianceTag]) -> u64 {
-    let mut floor = 0u64;
-    for tag in tags {
-        if let ComplianceTag::Hipaa = tag {
-            floor = floor.max(2000);
-        }
-    }
-    floor
+    let has_hipaa = tags.iter().any(|t| matches!(t, ComplianceTag::Hipaa));
+    crate::tenant_policy_kernel::effective_staleness_ms(view_preference_ms, has_hipaa)
 }
 
 /// Check whether compression can be enabled for an org with the given compliance tags.
 ///
 /// HIPAA-tagged orgs cannot enable compression (data-at-rest integrity requirement).
 pub fn enable_compression(tags: &[ComplianceTag]) -> Result<(), crate::error::ControlError> {
-    for tag in tags {
-        if let ComplianceTag::Hipaa = tag {
-            return Err(crate::error::ControlError::Rejected(
-                "compression cannot be enabled for HIPAA-tagged organizations".into(),
-            ));
-        }
+    let has_hipaa = tags.iter().any(|t| matches!(t, ComplianceTag::Hipaa));
+    if !crate::tenant_policy_kernel::compression_allowed(has_hipaa) {
+        return Err(crate::error::ControlError::Rejected(
+            "compression cannot be enabled for HIPAA-tagged organizations".into(),
+        ));
     }
     Ok(())
 }
 
-/// Validate a crypto-shred cache TTL value.
+/// Validate a crypto-shred cache TTL value (`I-K15`).
 ///
 /// Acceptable range is [5, 300] seconds. Values outside this range are rejected.
 pub fn validate_cache_ttl(secs: u64) -> Result<u64, crate::error::ControlError> {
-    if secs < 5 {
-        return Err(crate::error::ControlError::Rejected(format!(
-            "cache TTL {secs}s below minimum of 5s"
-        )));
-    }
-    if secs > 300 {
+    if !crate::tenant_policy_kernel::cache_ttl_valid_secs(secs) {
+        if secs < crate::tenant_policy_kernel::MIN_CACHE_TTL_SECS {
+            return Err(crate::error::ControlError::Rejected(format!(
+                "cache TTL {secs}s below minimum of 5s"
+            )));
+        }
         return Err(crate::error::ControlError::Rejected(format!(
             "cache TTL {secs}s exceeds maximum of 300s"
         )));

@@ -106,35 +106,52 @@ impl InnerState {
     /// `None` if already consumed (which shouldn't happen — every
     /// consume method takes `self` by value).
     fn take(&mut self) -> Option<*mut sys::fuse_req> {
-        match std::mem::replace(self, Self::Consumed) {
-            Self::Pending(req) => Some(req),
-            Self::Consumed => None,
+        let prev = std::mem::replace(self, Self::Consumed);
+        let is_pending = matches!(prev, Self::Pending(_));
+        if crate::fuse_safety_kernel::reply_can_finalize(is_pending) {
+            match prev {
+                Self::Pending(req) => Some(req),
+                Self::Consumed => None,
+            }
+        } else {
+            None
         }
     }
 }
 
+/// Increment the `I-FUSE-2` Prometheus counter for a reply token or
+/// [`crate::bridge::BridgedReply`] dropped without consume.
+pub(crate) fn record_drop_without_consume(op: &'static str) {
+    drop_without_consume_counter()
+        .with_label_values(&[op])
+        .inc();
+}
+
 /// Common drop machinery: replies `EIO`, increments counter, warns.
 fn drop_pending(state: &mut InnerState, op: &'static str) {
-    if let Some(req) = state.take() {
-        // SAFETY: libfuse documents `fuse_reply_err` as thread-safe and
-        // valid until the request is consumed. We hold the only Rust
-        // reference to `req` (it's `*mut`), and the trampoline that
-        // built this token has not finalized via any other path.
-        unsafe {
-            sys::fuse_reply_err(req, libc::EIO);
+    let taken = state.take();
+    if crate::fuse_safety_kernel::reply_drop_action(taken.is_some())
+        == crate::fuse_safety_kernel::DROP_ACTION_REPLY_EIO_AND_COUNT
+    {
+        if let Some(req) = taken {
+            // SAFETY: libfuse documents `fuse_reply_err` as thread-safe and
+            // valid until the request is consumed. We hold the only Rust
+            // reference to `req` (it's `*mut`), and the trampoline that
+            // built this token has not finalized via any other path.
+            unsafe {
+                sys::fuse_reply_err(req, libc::EIO);
+            }
+            record_drop_without_consume(op);
+            tracing::warn!(
+                op,
+                "kiseki-fuse: reply token dropped without consume; replied EIO (I-FUSE-2)"
+            );
+            #[cfg(debug_assertions)]
+            panic!(
+                "kiseki-fuse: reply token for op={op} dropped without consume; \
+                 see I-FUSE-2 in specs/invariants.md"
+            );
         }
-        drop_without_consume_counter()
-            .with_label_values(&[op])
-            .inc();
-        tracing::warn!(
-            op,
-            "kiseki-fuse: reply token dropped without consume; replied EIO (I-FUSE-2)"
-        );
-        #[cfg(debug_assertions)]
-        panic!(
-            "kiseki-fuse: reply token for op={op} dropped without consume; \
-             see I-FUSE-2 in specs/invariants.md"
-        );
     }
 }
 

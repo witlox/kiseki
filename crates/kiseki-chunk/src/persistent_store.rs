@@ -1239,7 +1239,7 @@ impl ChunkOps for PersistentChunkStore {
                 .pools
                 .get_mut(pool_name)
                 .ok_or_else(|| format!("pool {pool_name} not found"))?;
-            if pool.used_bytes > 0 {
+            if !crate::crush_placement_kernel::can_change_pool_durability(pool.used_bytes) {
                 return Err(format!(
                     "pool {pool_name} is non-empty (used_bytes={}); durability \
                      change while data exists requires a separate migration plan",

@@ -126,17 +126,20 @@ impl CircuitBreaker {
         self.state
     }
 
-    /// Check whether a request should be allowed.
+    /// Check whether a request should be allowed (`ADR-028`, `I-K16`).
     #[must_use]
     pub fn allow_request(&self, now_epoch_secs: u64) -> bool {
-        match self.state {
-            CircuitState::Closed => true,
-            CircuitState::Open => {
-                // Allow a probe after the probe interval.
-                now_epoch_secs >= self.last_failure_epoch_secs + self.probe_interval_secs
-            }
-            CircuitState::HalfOpen => false, // probe already in flight
-        }
+        let code = match self.state {
+            CircuitState::Closed => kiseki_crypto::key_epoch_dedup_kernel::CIRCUIT_CLOSED,
+            CircuitState::Open => kiseki_crypto::key_epoch_dedup_kernel::CIRCUIT_OPEN,
+            CircuitState::HalfOpen => kiseki_crypto::key_epoch_dedup_kernel::CIRCUIT_HALF_OPEN,
+        };
+        kiseki_crypto::key_epoch_dedup_kernel::circuit_breaker_allows_request(
+            code,
+            now_epoch_secs,
+            self.last_failure_epoch_secs,
+            self.probe_interval_secs,
+        )
     }
 
     /// Record a successful operation.
@@ -147,7 +150,7 @@ impl CircuitBreaker {
 
     /// Record a failure.
     pub fn record_failure(&mut self, now_epoch_secs: u64) {
-        self.consecutive_failures += 1;
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         self.last_failure_epoch_secs = now_epoch_secs;
         if self.consecutive_failures >= self.threshold {
             self.state = CircuitState::Open;
@@ -157,7 +160,12 @@ impl CircuitBreaker {
     /// Transition to half-open (for probing).
     pub fn try_half_open(&mut self, now_epoch_secs: u64) {
         if self.state == CircuitState::Open
-            && now_epoch_secs >= self.last_failure_epoch_secs + self.probe_interval_secs
+            && kiseki_crypto::key_epoch_dedup_kernel::circuit_breaker_allows_request(
+                kiseki_crypto::key_epoch_dedup_kernel::CIRCUIT_OPEN,
+                now_epoch_secs,
+                self.last_failure_epoch_secs,
+                self.probe_interval_secs,
+            )
         {
             self.state = CircuitState::HalfOpen;
         }

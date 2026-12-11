@@ -21,10 +21,20 @@ pub struct ReadPin {
 }
 
 impl ReadPin {
-    /// Check if the pin has expired given the current wall-clock time.
+    /// Check if the pin has expired given the current wall-clock time (`I-V4`).
     #[must_use]
-    pub fn is_expired(&self, now_ms: u64) -> bool {
-        now_ms.saturating_sub(self.acquired_at_ms) > self.ttl_ms
+    pub const fn is_expired(&self, now_ms: u64) -> bool {
+        crate::view_pin_kernel::is_pin_expired(self.acquired_at_ms, self.ttl_ms, now_ms)
+    }
+
+    /// Check whether this pin actively protects `candidate_seq` from compaction/GC (`I-V4`, `I-L4`).
+    #[must_use]
+    pub const fn protects_sequence(&self, candidate_seq: u64, now_ms: u64) -> bool {
+        crate::view_pin_kernel::pin_protects_sequence(
+            self.position.0,
+            self.is_expired(now_ms),
+            candidate_seq,
+        )
     }
 }
 

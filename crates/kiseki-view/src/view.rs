@@ -44,8 +44,12 @@ impl MaterializedView {
         if let crate::descriptor::ConsistencyModel::BoundedStaleness { max_staleness_ms } =
             self.descriptor.consistency
         {
-            let lag = now_ms.saturating_sub(self.last_advanced_ms);
-            if lag > max_staleness_ms {
+            if !crate::view_pin_kernel::is_within_staleness_bound(
+                self.last_advanced_ms,
+                now_ms,
+                max_staleness_ms,
+            ) {
+                let lag = now_ms.saturating_sub(self.last_advanced_ms);
                 tracing::warn!(
                     view_id = %self.descriptor.view_id.0,
                     lag_ms = lag,
@@ -255,14 +259,23 @@ impl ViewOps for ViewStore {
         }
 
         let mut changed = false;
-        if position > view.watermark {
-            view.watermark = position;
+        let next_wm = crate::view_pin_kernel::next_view_watermark(view.watermark.0, position.0);
+        if next_wm > view.watermark.0 {
+            view.watermark = SequenceNumber(next_wm);
             view.last_advanced_ms = now_ms;
             changed = true;
         }
 
         // Transition from Building → Active once we have a non-zero watermark.
-        if view.state == ViewState::Building && view.watermark.0 > 0 {
+        let state_code = match view.state {
+            ViewState::Building => crate::view_pin_kernel::VIEW_BUILDING,
+            ViewState::Active => crate::view_pin_kernel::VIEW_ACTIVE,
+            ViewState::Discarded => crate::view_pin_kernel::VIEW_DISCARDED,
+        };
+        if crate::view_pin_kernel::next_view_state_on_advance(state_code, view.watermark.0)
+            == crate::view_pin_kernel::VIEW_ACTIVE
+            && view.state == ViewState::Building
+        {
             tracing::debug!("view: Building → Active");
             view.state = ViewState::Active;
             changed = true;
@@ -288,10 +301,15 @@ impl ViewOps for ViewStore {
         let pin_id = view.next_pin_id;
         view.next_pin_id += 1;
 
+        let bounded_ttl_ms = crate::view_pin_kernel::clamp_pin_ttl_ms(
+            ttl_ms,
+            crate::view_pin_kernel::DEFAULT_MAX_PIN_TTL_MS,
+        );
+
         view.pins.push(ReadPin {
             pin_id,
             position: view.watermark,
-            ttl_ms,
+            ttl_ms: bounded_ttl_ms,
             acquired_at_ms: now_ms,
         });
 

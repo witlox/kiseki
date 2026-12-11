@@ -21,6 +21,7 @@ pub mod pin;
 pub mod stream_processor;
 pub mod versioning;
 pub mod view;
+pub mod view_pin_kernel;
 
 pub use descriptor::{ConsistencyModel, ProtocolSemantics, ViewDescriptor};
 pub use error::ViewError;

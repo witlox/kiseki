@@ -6,6 +6,8 @@
 
 use kiseki_common::ids::{NodeId, OrgId, SequenceNumber, ShardId};
 
+use crate::shard_kernel::{shard_code_accepts_writes, shard_code_is_busy};
+
 /// Shard lifecycle state (ADR-033/034).
 ///
 /// State machine transitions (F-O6):
@@ -49,7 +51,7 @@ impl ShardState {
     /// Stable byte values — adding a variant must use a fresh code,
     /// never re-use a retired one.
     #[must_use]
-    pub fn as_u8(self) -> u8 {
+    pub const fn as_u8(self) -> u8 {
         match self {
             Self::Healthy => 0,
             Self::Election => 1,
@@ -83,15 +85,15 @@ impl ShardState {
 
     /// Whether this shard accepts writes.
     #[must_use]
-    pub fn accepts_writes(self) -> bool {
-        matches!(self, Self::Healthy | Self::Splitting | Self::Merging)
+    pub const fn accepts_writes(self) -> bool {
+        shard_code_accepts_writes(self.as_u8())
     }
 
     /// Whether this shard is busy with a lifecycle operation (split or merge)
     /// and rejects the other operation (F-O6).
     #[must_use]
-    pub fn is_busy(self) -> bool {
-        matches!(self, Self::Splitting | Self::Merging)
+    pub const fn is_busy(self) -> bool {
+        shard_code_is_busy(self.as_u8())
     }
 }
 

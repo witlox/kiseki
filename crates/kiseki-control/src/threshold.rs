@@ -6,6 +6,10 @@
 //! `[INLINE_FLOOR, INLINE_CEILING]`.
 
 use kiseki_common::ids::ShardId;
+use kiseki_common::inline_budget_kernel::{
+    classify_threshold_reason_code, is_system_disk_hard_breached, is_system_disk_soft_reached,
+    select_threshold_under_disk_pressure,
+};
 
 /// Per-node capacity report sent by each voter.
 #[derive(Debug, Clone)]
@@ -66,14 +70,7 @@ pub fn compute_shard_threshold(
     voter_reports: &[NodeCapacityReport],
     file_count_estimate: u64,
 ) -> ShardThreshold {
-    // If any voter is in emergency, force floor immediately.
-    if voter_reports.iter().any(is_emergency) {
-        return ShardThreshold {
-            shard_id,
-            threshold_bytes: INLINE_FLOOR,
-            reason: ThresholdReason::EmergencyFloor,
-        };
-    }
+    let any_emergency = voter_reports.iter().any(is_emergency);
 
     // Minimum available budget across all voters.
     let min_available = voter_reports
@@ -86,19 +83,23 @@ pub fn compute_shard_threshold(
     let divisor = file_count_estimate.max(1);
     let raw = min_available / divisor;
 
-    // Clamp to [FLOOR, CEILING].
-    let threshold_bytes = raw.clamp(INLINE_FLOOR, INLINE_CEILING);
+    // Clamp to [FLOOR, CEILING] and apply I-SF2 hard-limit override.
+    let clamped = raw.clamp(INLINE_FLOOR, INLINE_CEILING);
+    let threshold_bytes =
+        select_threshold_under_disk_pressure(any_emergency, clamped, INLINE_FLOOR);
 
-    // Determine reason.
-    let reason = if voter_reports
+    let any_soft = voter_reports
         .iter()
-        .any(|r| r.used_bytes >= r.soft_limit_bytes)
-    {
-        ThresholdReason::SoftLimitApproaching
-    } else if threshold_bytes == INLINE_FLOOR {
-        ThresholdReason::EmergencyFloor
-    } else {
-        ThresholdReason::Normal
+        .any(|r| is_system_disk_soft_reached(r.used_bytes, r.soft_limit_bytes));
+    let reason = match classify_threshold_reason_code(
+        any_emergency,
+        any_soft,
+        threshold_bytes,
+        INLINE_FLOOR,
+    ) {
+        1 => ThresholdReason::SoftLimitApproaching,
+        3 => ThresholdReason::EmergencyFloor,
+        _ => ThresholdReason::Normal,
     };
 
     ShardThreshold {
@@ -111,7 +112,7 @@ pub fn compute_shard_threshold(
 /// Returns `true` if the node has exceeded its hard capacity limit.
 #[must_use]
 pub fn is_emergency(report: &NodeCapacityReport) -> bool {
-    report.used_bytes > report.hard_limit_bytes
+    is_system_disk_hard_breached(report.used_bytes, report.hard_limit_bytes)
 }
 
 // ---------------------------------------------------------------------------

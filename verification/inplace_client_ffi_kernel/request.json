@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../../crates/kiseki-client/src",
+    "crate_root": "ffi_kernel.rs",
+    "crate_name": "kiseki_client_ffi_kernel",
+    "edition": "2021",
+    "source_files": [
+      "ffi_kernel.rs"
+    ]
+  },
+  "scope": {
+    "kind": "selected_unit",
+    "roots": [
+      "kiseki_ffi_write_u64_out",
+      "kiseki_ffi_check_nonnull",
+      "kiseki_ffi_check_slice_ptr"
+    ]
+  },
+  "proof": {
+    "source_root": ".",
+    "sources": [
+      {
+        "module": "Spec",
+        "path": "Spec.lean",
+        "role": "specification"
+      },
+      {
+        "module": "Proof",
+        "path": "Proof.lean",
+        "role": "proof"
+      }
+    ]
+  }
+}

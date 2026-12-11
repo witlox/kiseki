@@ -38,7 +38,14 @@ impl SplitConfig {
     /// Returns `true` when either threshold is breached.
     #[must_use]
     pub fn should_split(&self, delta_count: u64, byte_size: u64) -> bool {
-        delta_count >= self.max_delta_count || byte_size >= self.max_byte_size
+        crate::split_merge_kernel::should_split_3d(
+            delta_count,
+            self.max_delta_count,
+            byte_size,
+            self.max_byte_size,
+            0,
+            0,
+        )
     }
 }
 

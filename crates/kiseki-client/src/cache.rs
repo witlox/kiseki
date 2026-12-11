@@ -118,8 +118,13 @@ impl CacheL1 {
             self.current_bytes -= old.data.len() as u64;
         }
 
-        // Evict until we have room (skip pinned entries).
-        while self.current_bytes + data_len > self.max_bytes && !self.entries.is_empty() {
+        // Evict until we have room (skip pinned entries, overflow-safe via formal kernel).
+        while crate::client_cache_kernel::l1_needs_eviction(
+            self.current_bytes,
+            data_len,
+            self.max_bytes,
+        ) && !self.entries.is_empty()
+        {
             if !self.evict_one_lru() {
                 break; // only pinned entries remain
             }
@@ -266,11 +271,14 @@ impl CacheL2 {
 
     /// Write a chunk to L2 with CRC32 trailer.
     pub fn put(&mut self, chunk_id: &ChunkId, data: &[u8]) -> std::io::Result<()> {
-        let data_len = data.len() as u64 + 4; // +4 for CRC trailer
-
-        if self.current_bytes + data_len > self.max_bytes {
+        if !crate::client_cache_kernel::l2_entry_fits_capacity(
+            self.current_bytes,
+            data.len() as u64,
+            self.max_bytes,
+        ) {
             return Err(std::io::Error::other("L2 cache capacity exceeded"));
         }
+        let data_len = data.len() as u64 + 4; // safe: l2_entry_fits_capacity proved current + len + 4 <= max_bytes <= u64::MAX
 
         let path = self.chunk_path(chunk_id);
         if let Some(parent) = path.parent() {
@@ -371,7 +379,9 @@ impl MetadataCache {
     #[must_use]
     pub fn get(&self, file_path: &str) -> Option<&[ChunkId]> {
         self.entries.get(file_path).and_then(|e| {
-            if e.fetched_at.elapsed() <= self.ttl {
+            let elapsed_ms = u64::try_from(e.fetched_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let ttl_ms = u64::try_from(self.ttl.as_millis()).unwrap_or(u64::MAX);
+            if crate::client_cache_kernel::metadata_entry_is_fresh(elapsed_ms, ttl_ms) {
                 Some(e.chunk_list.as_slice())
             } else {
                 None

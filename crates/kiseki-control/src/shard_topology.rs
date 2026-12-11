@@ -11,6 +11,10 @@ use std::sync::RwLock;
 use kiseki_common::ids::{NodeId, OrgId, ShardId};
 
 use crate::error::ControlError;
+use crate::shard_topology_kernel::{
+    compute_initial_shards_u32, prefer_leader_candidate, ratio_floor_satisfied_milli,
+    resolve_tenant_requested_shards,
+};
 use kiseki_common::locks::LockOrDie;
 
 // ---------------------------------------------------------------------------
@@ -102,9 +106,30 @@ pub struct NamespaceShardMap {
 /// ```
 #[must_use]
 pub fn compute_initial_shards(config: &ShardTopologyConfig, active_node_count: u32) -> u32 {
-    let raw = config.multiplier.saturating_mul(active_node_count);
-    let capped = raw.min(config.shard_cap);
-    capped.max(config.shard_floor)
+    compute_initial_shards_u32(
+        config.multiplier,
+        active_node_count,
+        config.shard_cap,
+        config.shard_floor,
+    )
+}
+
+/// Select the eligible node currently hosting the fewest shard leaders for a
+/// namespace, breaking ties deterministically on lowest [`NodeId`] (`I-L12`).
+#[must_use]
+pub fn select_min_leader_node(candidates: &[(NodeId, u32)]) -> Option<NodeId> {
+    let mut best: Option<(NodeId, u32)> = None;
+    for &(cand_id, cand_count) in candidates {
+        match best {
+            None => best = Some((cand_id, cand_count)),
+            Some((curr_id, curr_count)) => {
+                if prefer_leader_candidate(curr_id.0, curr_count, cand_id.0, cand_count) {
+                    best = Some((cand_id, cand_count));
+                }
+            }
+        }
+    }
+    best.map(|(id, _)| id)
 }
 
 /// Compute disjoint shard ranges covering the full 256-bit key space.
@@ -217,8 +242,9 @@ pub fn check_ratio_floor(
         return None;
     }
 
-    let ratio = f64::from(current_shard_count) / f64::from(active_node_count);
-    if ratio >= config.ratio_floor {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let ratio_floor_milli = (config.ratio_floor.max(0.0) * 1000.0).round() as u32;
+    if ratio_floor_satisfied_milli(current_shard_count, active_node_count, ratio_floor_milli) {
         return None;
     }
 
@@ -320,13 +346,15 @@ impl NamespaceShardMapStore {
                 .read()
                 .lock_or_die("shard_topology.unknown");
             if let Some(b) = bounds.get(&tenant_id.0.to_string()) {
-                if requested > b.max_shards {
+                let resolved =
+                    resolve_tenant_requested_shards(requested, b.min_shards, b.max_shards);
+                if resolved == 0 && requested > b.max_shards {
                     return Err(ControlError::Rejected(format!(
                         "initial_shards exceeds tenant ceiling ({})",
                         b.max_shards
                     )));
                 }
-                requested.max(b.min_shards)
+                resolved
             } else {
                 requested
             }

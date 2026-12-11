@@ -38,17 +38,36 @@ impl fmt::Display for DeviceState {
     }
 }
 
-/// Pool health state based on capacity thresholds.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Pool health state based on capacity thresholds (ADR-024, I-C5).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PoolHealth {
-    /// Below warning threshold.
+    /// Below warning threshold — normal writes and background rebalance.
     Healthy,
-    /// Above warning threshold, writes still accepted.
+    /// At or above warning threshold — writes still accepted, telemetry emitted.
     Warning,
-    /// Above critical threshold, new placements rejected.
+    /// At or above critical threshold — new client placements rejected and
+    /// redirected to same-class sibling pools; internal compaction/repair allowed.
     Critical,
-    /// At or above full threshold, ENOSPC.
+    /// At or above read-only threshold — new internal migration/compaction
+    /// target writes also stopped; in-flight writes drain (ADR-024).
+    ReadOnly,
+    /// At or above full threshold — permanent ENOSPC.
     Full,
+}
+
+impl PoolHealth {
+    /// Whether external client chunk placements are admitted (I-C5).
+    #[must_use]
+    pub const fn accepts_client_placements(self) -> bool {
+        matches!(self, Self::Healthy | Self::Warning)
+    }
+
+    /// Whether internal space-reclaiming compaction (`ADR-048`) or EC repair
+    /// (`I-D1` / `I-D3`) writes are admitted (ADR-024).
+    #[must_use]
+    pub const fn accepts_internal_writes(self) -> bool {
+        matches!(self, Self::Healthy | Self::Warning | Self::Critical)
+    }
 }
 
 impl fmt::Display for PoolHealth {
@@ -57,18 +76,21 @@ impl fmt::Display for PoolHealth {
             Self::Healthy => write!(f, "Healthy"),
             Self::Warning => write!(f, "Warning"),
             Self::Critical => write!(f, "Critical"),
+            Self::ReadOnly => write!(f, "ReadOnly"),
             Self::Full => write!(f, "Full"),
         }
     }
 }
 
 /// Per-device-class capacity thresholds (ADR-024).
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CapacityThresholds {
     /// Warning threshold (%).
     pub warning_pct: u8,
-    /// Critical threshold (%) — new placements rejected.
+    /// Critical threshold (%) — new client placements rejected.
     pub critical_pct: u8,
+    /// Read-only threshold (%) — new internal target writes stopped, in-flight drain.
+    pub readonly_pct: u8,
     /// Full threshold (%) — ENOSPC.
     pub full_pct: u8,
 }
@@ -76,29 +98,33 @@ pub struct CapacityThresholds {
 impl CapacityThresholds {
     /// `NVMe` thresholds per ADR-024.
     #[must_use]
-    pub fn nvme() -> Self {
+    pub const fn nvme() -> Self {
         Self {
             warning_pct: 75,
             critical_pct: 85,
+            readonly_pct: 92,
             full_pct: 97,
         }
     }
 
     /// HDD thresholds per ADR-024.
     #[must_use]
-    pub fn hdd() -> Self {
+    pub const fn hdd() -> Self {
         Self {
             warning_pct: 85,
             critical_pct: 92,
+            readonly_pct: 97,
             full_pct: 99,
         }
     }
 
     /// Compute pool health from used percentage.
     #[must_use]
-    pub fn health(&self, used_pct: u8) -> PoolHealth {
+    pub const fn health(&self, used_pct: u8) -> PoolHealth {
         if used_pct >= self.full_pct {
             PoolHealth::Full
+        } else if used_pct >= self.readonly_pct {
+            PoolHealth::ReadOnly
         } else if used_pct >= self.critical_pct {
             PoolHealth::Critical
         } else if used_pct >= self.warning_pct {
@@ -148,6 +174,24 @@ pub struct ManagedDevice {
     pub evacuation_progress: Option<u8>,
 }
 
+/// Pure I-D3 auto-evacuation predicate (ADR-024, `specs/invariants.md` I-D3):
+/// triggers strictly above 90% SMART wear (SSD) or 100 reallocated sectors (HDD).
+#[must_use]
+pub const fn should_auto_evacuate_flags(
+    has_wear: bool,
+    wear_pct: u8,
+    has_sectors: bool,
+    reallocated_sectors: u32,
+) -> bool {
+    if has_wear && wear_pct > 90 {
+        return true;
+    }
+    if has_sectors && reallocated_sectors > 100 {
+        return true;
+    }
+    false
+}
+
 impl ManagedDevice {
     /// Create a new healthy device.
     #[must_use]
@@ -165,22 +209,18 @@ impl ManagedDevice {
         }
     }
 
-    /// Check if device should auto-evacuate based on health indicators.
+    /// Check if device should auto-evacuate based on health indicators (I-D3).
     #[must_use]
     pub fn should_auto_evacuate(&self) -> bool {
-        // SSD: SMART wear >= 90% (ADR-024).
-        if let Some(wear) = self.smart_wear_pct {
-            if wear >= 90 {
-                return true;
-            }
-        }
-        // HDD: reallocated sectors > 100.
-        if let Some(sectors) = self.reallocated_sectors {
-            if sectors > 100 {
-                return true;
-            }
-        }
-        false
+        let (has_wear, wear_pct) = match self.smart_wear_pct {
+            Some(w) => (true, w),
+            None => (false, 0),
+        };
+        let (has_sectors, sectors) = match self.reallocated_sectors {
+            Some(s) => (true, s),
+            None => (false, 0),
+        };
+        should_auto_evacuate_flags(has_wear, wear_pct, has_sectors, sectors)
     }
 
     /// Check if device is temperature-throttled.
@@ -200,7 +240,14 @@ mod tests {
         assert_eq!(t.health(74), PoolHealth::Healthy);
         assert_eq!(t.health(75), PoolHealth::Warning);
         assert_eq!(t.health(85), PoolHealth::Critical);
+        assert_eq!(t.health(91), PoolHealth::Critical);
+        assert_eq!(t.health(92), PoolHealth::ReadOnly);
+        assert_eq!(t.health(96), PoolHealth::ReadOnly);
         assert_eq!(t.health(97), PoolHealth::Full);
+        assert!(PoolHealth::Warning.accepts_client_placements());
+        assert!(!PoolHealth::Critical.accepts_client_placements());
+        assert!(PoolHealth::Critical.accepts_internal_writes());
+        assert!(!PoolHealth::ReadOnly.accepts_internal_writes());
     }
 
     #[test]
@@ -209,6 +256,9 @@ mod tests {
         assert_eq!(t.health(84), PoolHealth::Healthy);
         assert_eq!(t.health(85), PoolHealth::Warning);
         assert_eq!(t.health(92), PoolHealth::Critical);
+        assert_eq!(t.health(96), PoolHealth::Critical);
+        assert_eq!(t.health(97), PoolHealth::ReadOnly);
+        assert_eq!(t.health(98), PoolHealth::ReadOnly);
         assert_eq!(t.health(99), PoolHealth::Full);
     }
 
@@ -216,7 +266,10 @@ mod tests {
     fn auto_evacuate_ssd_wear() {
         let mut dev = ManagedDevice::new("d1", "/dev/nvme0n1", 1024);
         assert!(!dev.should_auto_evacuate());
-        dev.smart_wear_pct = Some(92);
+        // I-D3: strictly > 90% triggers auto-evacuation.
+        dev.smart_wear_pct = Some(90);
+        assert!(!dev.should_auto_evacuate());
+        dev.smart_wear_pct = Some(91);
         assert!(dev.should_auto_evacuate());
     }
 

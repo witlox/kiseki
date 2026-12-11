@@ -23,6 +23,7 @@ pub mod lookup;
 pub mod policy;
 pub mod stream;
 pub mod telemetry;
+pub mod telemetry_budget_kernel;
 pub mod telemetry_bus;
 pub mod workflow;
 

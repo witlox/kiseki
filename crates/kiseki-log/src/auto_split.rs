@@ -133,7 +133,7 @@ pub async fn execute_split<L: LogOps + ?Sized>(
     // (latest delta per hashed_key) instead of raw history, then
     // lift this refusal.
     let boundary = log.gc_boundary(plan.original_shard).await?;
-    if boundary.0 > 1 {
+    if !crate::split_merge_kernel::can_replay_unpruned_delta_log(boundary.0) {
         return Err(crate::error::LogError::DeltaLogPruned {
             shard_id: plan.original_shard,
             gc_boundary: boundary.0,

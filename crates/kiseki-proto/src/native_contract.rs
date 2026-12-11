@@ -149,23 +149,21 @@ impl NodeBindings {
     /// entry. Used by `TopologyCache` validation and contract tests.
     #[must_use]
     pub fn is_consistent(&self) -> bool {
-        let bindings_empty_required = matches!(self.state, NodeState::Failed | NodeState::Evicted);
-        if bindings_empty_required && !self.bindings.is_empty() {
-            return false;
-        }
-        if !bindings_empty_required && self.bindings.is_empty() {
-            return false;
-        }
-        let draining = matches!(self.state, NodeState::Draining);
-        for ep in &self.bindings {
-            if draining && ep.drain_state.is_none() {
-                return false;
-            }
-            if !draining && ep.drain_state.is_some() {
-                return false;
-            }
-        }
-        true
+        let state_code = match self.state {
+            NodeState::Active => 0,
+            NodeState::Degraded => 1,
+            NodeState::Draining => 2,
+            NodeState::Failed => 3,
+            NodeState::Evicted => 4,
+        };
+        let all_have_drain = self.bindings.iter().all(|ep| ep.drain_state.is_some());
+        let none_have_drain = self.bindings.iter().all(|ep| ep.drain_state.is_none());
+        crate::native_gateway_kernel::node_bindings_state_consistent(
+            state_code,
+            self.bindings.is_empty(),
+            all_have_drain,
+            none_have_drain,
+        )
     }
 }
 

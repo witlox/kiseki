@@ -5,6 +5,10 @@
 
 use std::collections::BTreeMap;
 
+use crate::block_alloc_kernel::{
+    alloc_split_remainder_len, extent_is_pow2_block_aligned, free_range_in_bounds,
+    is_power_of_two_u32, used_blocks_from_free,
+};
 use crate::error::AllocError;
 use crate::extent::Extent;
 
@@ -157,9 +161,9 @@ impl BitmapAllocator {
         self.free_list.remove(&offset);
 
         // If the free extent is larger, split and return the remainder.
-        if free_len > blocks_needed {
+        let remainder_len = alloc_split_remainder_len(free_len, blocks_needed);
+        if remainder_len > 0 {
             let remainder_offset = offset + blocks_needed;
-            let remainder_len = free_len - blocks_needed;
             self.free_list.insert(remainder_offset, remainder_len);
         }
 
@@ -175,10 +179,22 @@ impl BitmapAllocator {
 
     /// Free an extent, returning blocks to the free pool.
     pub fn free(&mut self, extent: &Extent) -> Result<(), AllocError> {
-        let block_offset = extent.offset / u64::from(self.block_size);
-        let block_count = extent.length / u64::from(self.block_size);
+        let bs = u64::from(self.block_size);
+        let aligned = if is_power_of_two_u32(self.block_size) {
+            extent_is_pow2_block_aligned(extent.offset, extent.length, self.block_size)
+        } else {
+            self.block_size > 0 && extent.offset % bs == 0 && extent.length % bs == 0
+        };
+        if !aligned {
+            return Err(AllocError::Inconsistency(format!(
+                "unaligned free extent: offset={}, length={}, block_size={}",
+                extent.offset, extent.length, self.block_size
+            )));
+        }
+        let block_offset = extent.offset / bs;
+        let block_count = extent.length / bs;
 
-        if block_offset + block_count > self.total_blocks {
+        if !free_range_in_bounds(block_offset, block_count, self.total_blocks) {
             tracing::warn!(
                 block_offset,
                 block_count,
@@ -213,7 +229,7 @@ impl BitmapAllocator {
     #[must_use]
     pub fn used_bytes(&self) -> u64 {
         let free_blocks: u64 = self.free_list.values().sum();
-        (self.total_blocks - free_blocks) * u64::from(self.block_size)
+        used_blocks_from_free(self.total_blocks, free_blocks) * u64::from(self.block_size)
     }
 
     /// Total capacity in bytes.

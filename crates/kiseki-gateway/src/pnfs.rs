@@ -612,12 +612,13 @@ fn layout_covers(layout: &ServerLayout, offset: u64, length: u64) -> bool {
     let Some(last) = layout.stripes.last() else {
         return false;
     };
-    if first.offset > offset {
-        return false;
-    }
-    let layout_end = last.offset.saturating_add(last.length);
-    let probe_end = offset.saturating_add(length.max(1));
-    layout_end >= probe_end
+    crate::pnfs_security_kernel::layout_segment_covers_request(
+        first.offset,
+        last.offset,
+        last.length,
+        offset,
+        length,
+    )
 }
 
 impl MdsLayoutManager {
@@ -711,9 +712,12 @@ impl MdsLayoutManager {
         {
             let inner = self.inner.lock().lock_or_die("pnfs.inner");
             if let Some(existing) = inner.cache.get(&composition_id) {
-                if now_ms < existing.issued_at_ms.saturating_add(existing.ttl_ms)
-                    && layout_covers(existing, offset, length)
-                {
+                if crate::pnfs_security_kernel::layout_cache_hit_valid(
+                    now_ms,
+                    existing.issued_at_ms,
+                    existing.ttl_ms,
+                    layout_covers(existing, offset, length),
+                ) {
                     return existing.clone();
                 }
             }

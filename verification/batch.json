@@ -17,14 +17,109 @@
       "receipt_out": "receipts/inplace_format_versioning.receipt.json"
     },
     {
-      "id": "kernel_core_invariants",
-      "request": "kernel_core_invariants/request.json",
-      "receipt_out": "receipts/kernel_core_invariants.receipt.json"
+      "id": "inplace_time_and_skew_kernel",
+      "request": "inplace_time_and_skew_kernel/request.json",
+      "receipt_out": "receipts/inplace_time_and_skew_kernel.receipt.json"
     },
     {
-      "id": "kernel_unsafe_ffi_and_extent",
-      "request": "kernel_unsafe_ffi_and_extent/request.json",
-      "receipt_out": "receipts/kernel_unsafe_ffi_and_extent.receipt.json"
+      "id": "inplace_block_extent_kernel",
+      "request": "inplace_block_extent_kernel/request.json",
+      "receipt_out": "receipts/inplace_block_extent_kernel.receipt.json"
+    },
+    {
+      "id": "inplace_log_shard_kernel",
+      "request": "inplace_log_shard_kernel/request.json",
+      "receipt_out": "receipts/inplace_log_shard_kernel.receipt.json"
+    },
+    {
+      "id": "inplace_node_drain_kernel",
+      "request": "inplace_node_drain_kernel/request.json",
+      "receipt_out": "receipts/inplace_node_drain_kernel.receipt.json"
+    },
+    {
+      "id": "inplace_client_ffi_kernel",
+      "request": "inplace_client_ffi_kernel/request.json",
+      "receipt_out": "receipts/inplace_client_ffi_kernel.receipt.json"
+    },
+    {
+      "id": "inplace_block_alloc_kernel",
+      "request": "inplace_block_alloc_kernel/request.json",
+      "receipt_out": "receipts/inplace_block_alloc_kernel.receipt.json"
+    },
+    {
+      "id": "inplace_crush_placement_kernel",
+      "request": "inplace_crush_placement_kernel/request.json",
+      "receipt_out": "receipts/inplace_crush_placement_kernel.receipt.json"
+    },
+    {
+      "id": "inplace_inline_budget_kernel",
+      "request": "inplace_inline_budget_kernel/request.json",
+      "receipt_out": "receipts/inplace_inline_budget_kernel.receipt.json"
+    },
+    {
+      "id": "inplace_shard_topology_kernel",
+      "request": "inplace_shard_topology_kernel/request.json",
+      "receipt_out": "receipts/inplace_shard_topology_kernel.receipt.json"
+    },
+    {
+      "id": "inplace_split_merge_kernel",
+      "request": "inplace_split_merge_kernel/request.json",
+      "receipt_out": "receipts/inplace_split_merge_kernel.receipt.json"
+    },
+    {
+      "id": "inplace_tenant_policy_kernel",
+      "request": "inplace_tenant_policy_kernel/request.json",
+      "receipt_out": "receipts/inplace_tenant_policy_kernel.receipt.json"
+    },
+    {
+      "id": "inplace_key_epoch_dedup_kernel",
+      "request": "inplace_key_epoch_dedup_kernel/request.json",
+      "receipt_out": "receipts/inplace_key_epoch_dedup_kernel.receipt.json"
+    },
+    {
+      "id": "inplace_view_pin_kernel",
+      "request": "inplace_view_pin_kernel/request.json",
+      "receipt_out": "receipts/inplace_view_pin_kernel.receipt.json"
+    },
+    {
+      "id": "inplace_audit_policy_kernel",
+      "request": "inplace_audit_policy_kernel/request.json",
+      "receipt_out": "receipts/inplace_audit_policy_kernel.receipt.json"
+    },
+    {
+      "id": "inplace_advisory_telemetry_budget_kernel",
+      "request": "inplace_advisory_telemetry_budget_kernel/request.json",
+      "receipt_out": "receipts/inplace_advisory_telemetry_budget_kernel.receipt.json"
+    },
+    {
+      "id": "inplace_advisory_workflow_policy_kernel",
+      "request": "inplace_advisory_workflow_policy_kernel/request.json",
+      "receipt_out": "receipts/inplace_advisory_workflow_policy_kernel.receipt.json"
+    },
+    {
+      "id": "inplace_client_cache_kernel",
+      "request": "inplace_client_cache_kernel/request.json",
+      "receipt_out": "receipts/inplace_client_cache_kernel.receipt.json"
+    },
+    {
+      "id": "inplace_spiffe_san_kernel",
+      "request": "inplace_spiffe_san_kernel/request.json",
+      "receipt_out": "receipts/inplace_spiffe_san_kernel.receipt.json"
+    },
+    {
+      "id": "inplace_pnfs_security_kernel",
+      "request": "inplace_pnfs_security_kernel/request.json",
+      "receipt_out": "receipts/inplace_pnfs_security_kernel.receipt.json"
+    },
+    {
+      "id": "inplace_native_gateway_kernel",
+      "request": "inplace_native_gateway_kernel/request.json",
+      "receipt_out": "receipts/inplace_native_gateway_kernel.receipt.json"
+    },
+    {
+      "id": "inplace_fuse_safety_kernel",
+      "request": "inplace_fuse_safety_kernel/request.json",
+      "receipt_out": "receipts/inplace_fuse_safety_kernel.receipt.json"
     }
   ]
 }

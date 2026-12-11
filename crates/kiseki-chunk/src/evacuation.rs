@@ -10,6 +10,47 @@ use std::sync::{Arc, Mutex};
 use kiseki_common::ids::ChunkId;
 use kiseki_common::locks::LockOrDie;
 
+use crate::crush_placement_kernel::{can_remove_device_state, device_transition_valid};
+use crate::device::{DeviceState, ManagedDevice};
+
+impl DeviceState {
+    /// Compact discriminant code `0..=5` used by the formally verified
+    /// `device_transition_valid` and `can_remove_device_state` kernels (`I-D2`, `I-D5`).
+    #[must_use]
+    pub const fn as_u8(&self) -> u8 {
+        match self {
+            Self::Healthy => 0,
+            Self::Warning => 1,
+            Self::Degraded => 2,
+            Self::Evacuating => 3,
+            Self::Removed => 4,
+            Self::Failed => 5,
+        }
+    }
+
+    /// Whether transitioning from `self` to `next` is valid in the 6-state
+    /// device lifecycle (`I-D2`, `I-D5`).
+    #[must_use]
+    pub const fn can_transition_to(&self, next: &Self) -> bool {
+        device_transition_valid(self.as_u8(), next.as_u8())
+    }
+
+    /// Whether a device in `self` with `chunk_count` chunks may be physically
+    /// removed via `RemoveDevice` (`I-D5`).
+    #[must_use]
+    pub const fn can_remove(&self, chunk_count: u64) -> bool {
+        can_remove_device_state(self.as_u8(), chunk_count)
+    }
+}
+
+impl ManagedDevice {
+    /// Whether this device satisfies `I-D5` (`state == Removed` and `chunk_count == 0`).
+    #[must_use]
+    pub const fn can_remove(&self) -> bool {
+        self.state.can_remove(self.chunk_count)
+    }
+}
+
 /// Live progress tracker for an in-flight evacuation.
 #[derive(Debug)]
 pub struct EvacuationProgress {

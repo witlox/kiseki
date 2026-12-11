@@ -3,6 +3,8 @@
 //! Parses SPIFFE URIs from X.509 certificates presented during mTLS.
 //! Format: `spiffe://<trust-domain>/<workload-path>`
 
+pub use kiseki_common::spiffe_san_kernel;
+
 /// A parsed SPIFFE SVID URI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpiffeId {
@@ -19,18 +21,17 @@ impl SpiffeId {
         let rest = uri.strip_prefix("spiffe://")?;
         let (domain, path_str) = rest.split_once('/')?;
 
-        if domain.is_empty() {
-            return None;
-        }
-
         let path: Vec<String> = path_str
             .split('/')
             .filter(|s| !s.is_empty())
             .map(String::from)
             .collect();
 
-        // SPIFFE spec requires at least one non-empty path segment.
-        if path.is_empty() {
+        // SPIFFE spec requires non-empty trust domain and at least one non-empty path segment.
+        if !spiffe_san_kernel::spiffe_domain_and_path_nonempty(
+            domain.len() as u64,
+            path.len() as u64,
+        ) {
             return None;
         }
 

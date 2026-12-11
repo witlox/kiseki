@@ -55,9 +55,23 @@ impl RewrapProgress {
     /// Whether re-wrap is done (all completed or cancelled).
     #[must_use]
     pub fn is_done(&self) -> bool {
-        self.cancelled.load(Ordering::Relaxed)
-            || self.completed.load(Ordering::Relaxed) + self.failed.load(Ordering::Relaxed)
-                >= self.total.load(Ordering::Relaxed)
+        kiseki_crypto::key_epoch_dedup_kernel::rewrap_progress_is_done(
+            self.completed.load(Ordering::Relaxed),
+            self.failed.load(Ordering::Relaxed),
+            self.total.load(Ordering::Relaxed),
+            self.cancelled.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Whether 100% of envelopes succeeded with zero failures (`I-K6`, `I-K20` atomic switch gate).
+    #[must_use]
+    pub fn ready_for_atomic_switch(&self) -> bool {
+        kiseki_crypto::key_epoch_dedup_kernel::rewrap_ready_for_atomic_switch(
+            self.completed.load(Ordering::Relaxed),
+            self.failed.load(Ordering::Relaxed),
+            self.total.load(Ordering::Relaxed),
+            self.cancelled.load(Ordering::Relaxed),
+        )
     }
 
     /// Cancel the re-wrap operation.

@@ -1,0 +1,48 @@
+//! Pure, zero-dependency shard lifecycle (`I-O6`, `F-O6`, `ADR-033`, `ADR-034`)
+//! and consumer watermark GC (`I-L4`, `I-A4`) decision kernel used by
+//! [`crate::shard`] and [`crate::watermark`].
+//!
+//! Verified whole-crate in place under Anneal Profile v1 (`lean-miri`-bridged
+//! `CrateTheorem`).
+
+/// Whether a shard encoded as [`crate::shard::ShardState::as_u8`] (`0..=6`)
+/// accepts writes (`I-O6`, `F-O6`).
+///
+/// Codes: `0 = Healthy`, `1 = Election`, `2 = QuorumLost`, `3 = Splitting`,
+/// `4 = Merging`, `5 = Retiring`, `6 = Maintenance`.
+#[must_use]
+pub const fn shard_code_accepts_writes(state_code: u8) -> bool {
+    state_code == 0 || state_code == 3 || state_code == 4
+}
+
+/// Whether a shard encoded as [`crate::shard::ShardState::as_u8`] (`0..=6`)
+/// is busy with an active split or merge (`F-O6`).
+#[must_use]
+pub const fn shard_code_is_busy(state_code: u8) -> bool {
+    state_code == 3 || state_code == 4
+}
+
+/// Multi-consumer + audit log delta GC eligibility (`I-L4` & `I-A4`):
+/// returns `true` iff `delta_seq` is strictly below every view watermark and
+/// the audit watermark.
+#[must_use]
+pub const fn is_delta_gc_eligible(delta_seq: u64, wm_nfs: u64, wm_s3: u64, wm_audit: u64) -> bool {
+    let min_views = if wm_nfs <= wm_s3 { wm_nfs } else { wm_s3 };
+    let gc_boundary = if min_views <= wm_audit {
+        min_views
+    } else {
+        wm_audit
+    };
+    delta_seq < gc_boundary
+}
+
+/// Whether a consumer at `consumer_pos` is stalled strictly more than
+/// `threshold_behind` behind `max_pos` (`I-L4`).
+#[must_use]
+pub const fn is_consumer_stalled(consumer_pos: u64, max_pos: u64, threshold_behind: u64) -> bool {
+    if max_pos <= consumer_pos {
+        false
+    } else {
+        (max_pos - consumer_pos) > threshold_behind
+    }
+}

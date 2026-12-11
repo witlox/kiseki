@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../../crates/kiseki-chunk/src",
+    "crate_root": "crush_placement_kernel.rs",
+    "crate_name": "kiseki_chunk_crush_placement_kernel",
+    "edition": "2021",
+    "source_files": ["crush_placement_kernel.rs"]
+  },
+  "scope": {
+    "kind": "crate"
+  },
+  "proof": {
+    "source_root": ".",
+    "sources": [
+      { "module": "Spec", "path": "Spec.lean", "role": "specification" },
+      { "module": "Proof", "path": "Proof.lean", "role": "proof" }
+    ]
+  }
+}

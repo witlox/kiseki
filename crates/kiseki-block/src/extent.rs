@@ -2,6 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::extent_kernel::{
+    extent_can_merge, extent_end_fits, extent_end_saturating, extent_is_adjacent_before,
+    extent_merged_offset,
+};
+
 /// A contiguous range of blocks on a device.
 ///
 /// All offsets and lengths are in bytes, aligned to the device's
@@ -21,25 +26,40 @@ impl Extent {
         Self { offset, length }
     }
 
-    /// End offset (exclusive).
+    /// End offset (exclusive), saturating at `u64::MAX` rather than panicking
+    /// or wrapping on pathological `(offset, length)` pairs.
     #[must_use]
-    pub fn end(&self) -> u64 {
-        self.offset + self.length
+    pub const fn end(&self) -> u64 {
+        extent_end_saturating(self.offset, self.length)
     }
 
-    /// Check if this extent is adjacent to (and directly before) another.
+    /// Checked exclusive end offset (`None` if `offset + length > u64::MAX`).
     #[must_use]
-    pub fn is_adjacent_before(&self, other: &Self) -> bool {
-        self.end() == other.offset
+    pub const fn checked_end(&self) -> Option<u64> {
+        if extent_end_fits(self.offset, self.length) {
+            Some(self.offset + self.length)
+        } else {
+            None
+        }
     }
 
-    /// Merge with an adjacent extent. Returns None if not adjacent.
+    /// Check if this extent is adjacent to (and directly before) another
+    /// in exact mathematical arithmetic (`self.offset + self.length == other.offset`).
     #[must_use]
-    pub fn merge(&self, other: &Self) -> Option<Self> {
-        if self.is_adjacent_before(other) {
-            Some(Self::new(self.offset, self.length + other.length))
-        } else if other.is_adjacent_before(self) {
-            Some(Self::new(other.offset, self.length + other.length))
+    pub const fn is_adjacent_before(&self, other: &Self) -> bool {
+        extent_is_adjacent_before(self.offset, self.length, other.offset)
+    }
+
+    /// Merge with an adjacent extent. Returns `None` if not adjacent or if
+    /// the combined length would overflow `u64`.
+    #[must_use]
+    pub const fn merge(&self, other: &Self) -> Option<Self> {
+        if extent_can_merge(self.offset, self.length, other.offset, other.length) {
+            let start = extent_merged_offset(self.offset, self.length, other.offset);
+            Some(Self {
+                offset: start,
+                length: self.length + other.length,
+            })
         } else {
             None
         }
@@ -95,5 +115,15 @@ mod tests {
         let b = Extent::new(0, 4096);
         let merged = a.merge(&b).unwrap();
         assert_eq!(merged, Extent::new(0, 8192));
+    }
+
+    #[test]
+    fn overflow_boundary_does_not_panic_or_false_merge() {
+        let top = Extent::new(u64::MAX, 1);
+        let zero = Extent::new(0, 4096);
+        assert_eq!(top.end(), u64::MAX);
+        assert_eq!(top.checked_end(), None);
+        assert!(!top.is_adjacent_before(&zero));
+        assert!(top.merge(&zero).is_none());
     }
 }

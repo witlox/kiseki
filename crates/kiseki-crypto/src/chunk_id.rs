@@ -108,6 +108,16 @@ pub fn derive_chunk_id(
     policy: DedupPolicy,
     tenant_hmac_key: Option<&[u8]>,
 ) -> Result<ChunkId, CryptoError> {
+    let policy_code = match policy {
+        DedupPolicy::CrossTenant => crate::key_epoch_dedup_kernel::DEDUP_CROSS_TENANT,
+        DedupPolicy::TenantIsolated => crate::key_epoch_dedup_kernel::DEDUP_TENANT_ISOLATED,
+    };
+    if !crate::key_epoch_dedup_kernel::dedup_mode_admissible(policy_code, tenant_hmac_key.is_some())
+    {
+        return Err(CryptoError::InvalidEnvelope(
+            "tenant HMAC key required for TenantIsolated dedup".into(),
+        ));
+    }
     match (chunk_hash_algorithm(), policy) {
         (ChunkHash::Blake3, DedupPolicy::CrossTenant) => {
             let hash = blake3::hash(plaintext);

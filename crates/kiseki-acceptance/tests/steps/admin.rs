@@ -206,6 +206,7 @@ async fn then_custom_threshold(w: &mut KisekiWorld, new_pct: u8, old_pct: u8) {
     let custom = CapacityThresholds {
         warning_pct: new_pct,
         critical_pct: 90,
+        readonly_pct: 94,
         full_pct: 97,
     };
     let default = CapacityThresholds::nvme();
@@ -1775,6 +1776,7 @@ async fn when_rebalance_move(w: &mut KisekiWorld, from: String, to: String) {
         let health = thresholds.health(used_pct);
         if health == kiseki_chunk::device::PoolHealth::Warning
             || health == kiseki_chunk::device::PoolHealth::Critical
+            || health == kiseki_chunk::device::PoolHealth::ReadOnly
             || health == kiseki_chunk::device::PoolHealth::Full
         {
             w.last_error = Some(format!("target pool {to} at {health} — backing off"));
