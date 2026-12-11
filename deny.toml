@@ -13,19 +13,79 @@ version = 2
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
-# Keep this list minimal: cargo-deny warns `advisory-not-detected` on any entry
-# that no longer matches a crate in the graph, and CI runs with warnings as
-# errors, so a stale suppression fails the build. Four pyo3/x509-parser entries
-# were removed 2026-12-11 after `cargo deny check` reported
-# "advisory was not encountered" for each — they had outlived the dependency
-# versions they covered (RUSTSEC-2025-0020, -2026-0176, -2026-0177 for pyo3 and
-# -2026-0104 for x509-parser). Removing a suppression RE-ARMS the advisory: if
-# any of those crates returns at an affected version, the build fails, which is
-# the behaviour we want. Re-add with a dated rationale only when a real advisory
-# fires and has been assessed.
+# SUPPRESSION POLICY — read before adding an entry.
+#
+# Prefer upgrading over suppressing. The 2026-12-11 sweep took the tree from 16
+# vulnerabilities to 0 errors, and all but two of those were closed by version
+# bumps, not by this list: rustls 0.23.48 + rustls-webpki + webpki-roots (six
+# TLS advisories, including RUSTSEC-2026-0349 which could downgrade a
+# connection off hybrid post-quantum key exchange), h2 0.4.21 (gRPC DoS),
+# serde_json 1.0.157 (three), tokio 1.54.1, pulldown-cmark 0.13.6 (two),
+# crossbeam-epoch 0.9.21, url 2.5.9.
+#
+# Every entry MUST carry: the date assessed, the dependency path, and a
+# reachability argument. "Not exploitable" without a reason is not acceptable —
+# an unjustified suppression is how a real advisory hides.
+#
+# Keep the list minimal in both directions. cargo-deny warns
+# `advisory-not-detected` for an entry that no longer matches any crate, and
+# removing a suppression RE-ARMS the advisory — which is the behaviour we want,
+# so prune aggressively. Four pyo3/x509-parser entries were dropped on
+# 2026-12-11 for exactly that reason (RUSTSEC-2025-0020, -2026-0176, -2026-0177,
+# -2026-0104).
+#
+# Re-assess the whole list on each advisory-db refresh and delete anything that
+# has gained an upgrade path.
 ignore = [
     "RUSTSEC-2024-0384", # `instant` unmaintained — transitive via openraft
     "RUSTSEC-2025-0134", # rustls-pemfile unmaintained — awaiting upstream migration
+
+    # --- assessed 2026-12-11 ---
+
+    # lru 0.7.8 — use-after-free if `LruCache::pop()` panics mid-operation.
+    # Path: reed-solomon-erasure 6.0.0 -> kiseki-chunk (PRODUCTION erasure
+    # coding). 6.0.0 is the newest published version, so there is no upgrade;
+    # replacing the crate would rewrite the EC path. Accepted as UNREACHABLE on
+    # two independent grounds, both verified against the vendored source:
+    #   1. reed-solomon-erasure never calls `pop()` — it uses only
+    #      `get`/`put`/`lock` on the cache (`src/core.rs`).
+    #   2. The cache is `LruCache<Vec<usize>, Arc<Matrix<F>>>`; the advisory
+    #      needs a panic inside `pop()`, which requires a panicking
+    #      `Drop`/`Hash`/`Eq`. `Vec<usize>` drop is a trivial deallocation and
+    #      `Arc<Matrix<F>>` drop decrements a refcount then frees a `Vec<F>` —
+    #      neither can panic.
+    # Re-assess if reed-solomon-erasure publishes a new major, or if we move to
+    # reed-solomon-turbo / erase.
+    "RUSTSEC-2026-0253",
+
+    # quick-xml 0.26.0 — two DoS parsing advisories (quadratic duplicate-
+    # attribute check; unbounded namespace-declaration allocation).
+    # Path: inferno -> pprof -> kiseki-profile, which is a TEST-ONLY crate and
+    # never ships. Fix needs quick-xml >= 0.41.0, a semver-major jump inferno
+    # does not support. No untrusted XML reaches this path: it parses our own
+    # profiler output. Re-assess when pprof/inferno bump quick-xml.
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
+
+    # chrono / chrono-tz / chrono-tz-build unmaintained. Path:
+    # openraft 0.10.0-alpha.21 -> display-more -> kiseki-audit. Not a kiseki
+    # dependency choice and not removable without replacing openraft; used by
+    # display-more for timestamp formatting only. "Unmaintained" with no
+    # known exploitable flaw. Re-assess on the next openraft bump — openraft is
+    # itself on an alpha, so this should resolve upstream.
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2026-0555",
+    "RUSTSEC-2026-0559",
+
+    # humantime unmaintained. Path: cucumber 0.23.0 as a DEV-DEPENDENCY only
+    # (BDD harness). Never linked into a shipped artefact.
+    "RUSTSEC-2026-0542",
+
+    # Yanked transitive versions, 2026-12-11. Yanked means withdrawn by the
+    # author, NOT a known vulnerability. Neither is upgradeable: flume 0.12 and
+    # pprof 0.15 pin these majors (newest spin is 0.12.3).
+    { crate = "spin@0.9.8", reason = "yanked; pinned by flume 0.12 -> fjall -> kiseki-chunk. No advisory attached." },
+    { crate = "spin@0.10.0", reason = "yanked; pinned by pprof 0.15 -> kiseki-profile (test-only). No advisory attached." },
 ]
 
 [licenses]

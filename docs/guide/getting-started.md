@@ -133,6 +133,12 @@ shard replication.
 
 ## Building from Source
 
+Building from source needs `libclang` and the libfuse3 headers in addition to a
+Rust toolchain — `kiseki-fuse-sys` generates its FFI bindings with `bindgen` at
+build time. On Debian/Ubuntu: `apt-get install libclang-dev libfuse3-dev`; on
+Arch: `pacman -S clang fuse3`. Without `libclang` the build script panics with
+`Unable to find libclang`. See the prerequisite table in the root `README.md`.
+
 ```bash
 # Clone and build
 git clone https://github.com/your-org/kiseki.git

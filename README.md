@@ -151,6 +151,20 @@ mdbook serve  # http://localhost:3000
 
 ## Development
 
+### Build prerequisites
+
+Beyond a Rust toolchain, building the **whole workspace** needs:
+
+| Need | Why | Debian/Ubuntu | Arch |
+|---|---|---|---|
+| `libclang` | `kiseki-fuse-sys`'s `build.rs` runs `bindgen` over `wrapper.h` to generate the libfuse3 FFI bindings. Without it the build script panics with `Unable to find libclang` — and because it fails in a *build script*, `cargo clippy` reports **no findings** for that crate rather than an error, so a lint sweep can look clean while silently skipping it. | `libclang-dev` | `clang` |
+| libfuse3 headers | same crate, via `pkg-config` | `libfuse3-dev` | `fuse3` |
+| `bubblewrap`, `python3` | `make verify-lean` sandbox (Anneal ExecSeal Tier 1) | `bubblewrap python3` | `bubblewrap python` |
+
+If `libclang` is missing elsewhere, set `LIBCLANG_PATH` to the directory
+containing `libclang.so`. To work without it, exclude the FUSE crates:
+`cargo build --workspace --exclude kiseki-fuse-sys --exclude kiseki-fuse`.
+
 ```bash
 # Build
 cargo build --workspace
