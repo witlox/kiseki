@@ -32,6 +32,7 @@
 - [Raft Consensus](architecture/raft.md)
 - [Transport Layer](architecture/transports.md)
 - [Client-Side Cache (ADR-031)](architecture/client-cache.md)
+- [Formal Verification (Lean 4)](architecture/formal-verification.md)
 
 # Security
 
