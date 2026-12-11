@@ -114,6 +114,10 @@
   - [ADR-047: Decoupled Write Acknowledgment](decisions/adr/047-decoupled-write-ack.md)
   - [ADR-048: Slab-EC Compactor](decisions/adr/048-slab-ec-compactor.md)
   - [ADR-049: Cluster Device Inventory & Metadata Placement](decisions/adr/049-cluster-device-inventory-and-metadata-placement.md)
+  - [ADR-050: Device Lifecycle State & Safe Removal](decisions/adr/050-device-lifecycle-state-and-safe-removal.md)
+  - [ADR-051: Chunk Namespace Attribution for Retention Holds](decisions/adr/051-chunk-namespace-attribution-for-retention-holds.md)
+  - [ADR-052: Audit Log as Delta-GC Consumer](decisions/adr/052-audit-log-as-delta-gc-consumer.md)
+  - [ADR-053: Drain Execution & Learner Catch-Up](decisions/adr/053-drain-execution-and-learner-catch-up.md)
 
 # Background
 

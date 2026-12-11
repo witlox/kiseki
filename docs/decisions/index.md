@@ -58,6 +58,10 @@ All architectural decisions are recorded as ADRs in
 | [ADR-047](adr/047-decoupled-write-ack.md) | Decoupled Write Acknowledgment — Quorum-Durable Intent + Async Raft Ordering | Proposed |
 | [ADR-048](adr/048-slab-ec-compactor.md) | Slab-EC Compactor — Amortise EC Fan-Out Across Writes | Proposed |
 | [ADR-049](adr/049-cluster-device-inventory-and-metadata-placement.md) | Cluster-Side Device Inventory and Per-Tier Metadata Placement | Proposed |
+| [ADR-050](adr/050-device-lifecycle-state-and-safe-removal.md) | Device Lifecycle State and Chunk Accounting for Safe Removal (I-D5) | Proposed |
+| [ADR-051](adr/051-chunk-namespace-attribution-for-retention-holds.md) | Chunk to Namespace Attribution so Retention Holds Veto GC (I-C2b) | Proposed |
+| [ADR-052](adr/052-audit-log-as-delta-gc-consumer.md) | Make the Audit Log a Delta-Log Consumer so it Gates GC (I-A4) | Proposed |
+| [ADR-053](adr/053-drain-execution-and-learner-catch-up.md) | Drain Execution — Production Membership Adapter and Learner Catch-Up | Proposed |
 
 ---
 
@@ -121,6 +125,10 @@ What else was evaluated and why it was rejected.
 - ADR-045: Tiered namespaces, per-class quotas, and placement steering
 - ADR-048: Slab-EC compactor
 - ADR-049: Cluster-side device inventory and per-tier metadata placement
+- ADR-050: Device lifecycle state and chunk accounting for safe removal
+- ADR-051: Chunk to namespace attribution for retention holds
+- ADR-052: Audit log as delta-GC consumer
+- ADR-053: Drain execution and learner catch-up
 
 ### Protocols and access
 - ADR-008: Native client fabric discovery
