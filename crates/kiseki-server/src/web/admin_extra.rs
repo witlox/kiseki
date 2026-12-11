@@ -3185,11 +3185,31 @@ async fn api_drain(
     };
     let admin = body.admin.unwrap_or_else(|| "admin-cli".to_string());
     match orch.request_drain(kiseki_common::ids::NodeId(body.node_id), &admin) {
+        // Report the ACTUAL scope of a drain request. `request_drain` performs
+        // the I-N4 RF-floor precheck, flips the node to `Draining`, audits the
+        // request, and emits `TopologyEvent::NodeDraining` — which steers
+        // native clients away (`edge_selector`) and recalls pNFS layouts
+        // (`RecallReason::NodeDraining`).
+        //
+        // It does NOT migrate shards or replace Raft voter slots: the
+        // orchestrator's `execute_drain` / `drive_voter_replacements` path has
+        // no production caller and `RaftMembershipAdapter` has no production
+        // implementation. A bare `{"status":"ok"}` previously implied a
+        // completed drain, so an operator could decommission hardware that
+        // still holds the only copy of its replicas and still counts toward
+        // quorum. See `specs/escalations/2026-12-11-proven-rules-not-enforced.md`.
         Ok(()) => (
-            axum::http::StatusCode::OK,
+            axum::http::StatusCode::ACCEPTED,
             axum::Json(serde_json::json!({
-                "status": "ok",
-                "message": format!("drain requested for node {}", body.node_id),
+                "status": "accepted",
+                "message": format!(
+                    "node {} marked Draining: traffic steered away and pNFS layouts recalled",
+                    body.node_id
+                ),
+                "performed": ["rf_floor_precheck", "state_transition", "client_steering", "pnfs_layout_recall"],
+                "not_performed": ["shard_migration", "raft_voter_replacement"],
+                "warning": "data has NOT been migrated and Raft voter slots are unchanged — \
+                            do NOT decommission this node based on this response",
             })),
         ),
         Err(e) => (

@@ -1,10 +1,91 @@
-# Enforcement Map — Invariant → Enforcement Point
+# Enforcement Map — Invariant → *Intended* Enforcement Point
 
-**Status**: Architect phase. Updated 2026-04-25: ADR-033/034/035 accepted — enforcement points designed (previously Spec-only). Enforcement code still absent; implementer to wire.
-**Last updated**: 2026-04-25.
+> ## READ THIS FIRST — what this document is, and is not
+>
+> This is a **design document**: it records where each invariant is *intended*
+> to be enforced. It is **not** a report of what the shipped system currently
+> enforces, and most rows have never been verified against the code.
+>
+> **A row in this table is not evidence of enforcement.** The default status of
+> every row is **UNVERIFIED**. Only the rows listed under
+> [Verified enforcement status](#verified-enforcement-status-2026-12-11) below
+> have been checked against the implementation.
+>
+> **Why this warning exists.** A 2026-12-11 boundary audit found that this file
+> asserted enforcement for roughly 26 rows whose enforcement point does not
+> exist — including 11 rows citing a `control/pkg/...` Go tree that was never
+> written, and ~15 naming symbols with zero occurrences in the repository. Of
+> 40 rows read in depth, 19 were not enforced. Because the formal verification
+> suite was simultaneously green (24/24 units, 0 sorry, untainted), the
+> combination read as "proven and enforced" when several rules had no caller at
+> all. Four were shipping blockers.
+>
+> **The three states are distinct and must not be conflated:**
+>
+> | | meaning |
+> |---|---|
+> | **Specified** | the rule is written down in `specs/invariants.md` |
+> | **Proven** | a Lean/Anneal proof shows a function satisfies the rule |
+> | **Enforced** | the shipped execution path actually applies the rule |
+>
+> A proof establishes *Proven*. It says nothing about *Enforced* — a verified
+> function with no caller protects code that never runs. See
+> `specs/escalations/2026-12-11-proven-rules-not-enforced.md`.
+
+**Status**: Design intent. Enforcement status per row is UNVERIFIED unless
+listed in the verified-status section below.
+**Originally written**: 2026-04-25 (architect phase — "enforcement code still
+absent; implementer to wire").
+**Audited**: 2026-12-11 (partial — 40 of 137 rows read in depth).
 
 Every invariant from specs/invariants.md mapped to WHERE in the
-architecture it gets enforced. Invariant without enforcement = violation.
+architecture it is intended to be enforced. Invariant without enforcement =
+violation — so an unverified row is an open question, not a reassurance.
+
+---
+
+## Verified enforcement status (2026-12-11)
+
+These are the only rows checked against the implementation. Everything else in
+this document is **UNVERIFIED**. Statuses:
+
+- **ENFORCED** — the shipped execution path applies the rule
+- **PARTIAL** — some conjuncts or behaviours apply; others do not
+- **UNBUILT** — the enforcement point does not exist in production code
+- **DIVERGENT** — production applies a *different* rule than the one specified
+
+| Invariant | Status | Evidence |
+|---|---|---|
+| I-D5 (safe device removal) | **UNBUILT** | `can_remove_device_state` proven but has no caller. `ManagedDevice` (the only type carrying `state` + `chunk_count`) is constructed **only inside `#[cfg(test)]`** — `device.rs:233` opens the test module, all four `::new` sites are below it. `DeviceState` appears nowhere in production outside `device.rs`/`evacuation.rs`/kernels. `RemoveDevice` (`kiseki-server/src/storage_admin.rs:598`) has only `PoolDevice { id, online }` — neither input exists at runtime. Needs device-lifecycle tracking as a subsystem. |
+| I-C2b (retention hold vetoes GC) | **UNBUILT** | Two disjoint registries. `SetRetentionHold` writes the **namespace** registry (`kiseki-control/src/grpc/control_service.rs:366`); the live GC path (`kiseki-chunk/src/store.rs:704`, `persistent_store.rs:962`) filters on **per-chunk** `retention_holds`, and nothing in production calls `ChunkOps::set_retention_hold`. No bridge is currently possible: `arch-check` forbids `kiseki-control` → `kiseki-chunk` (no push), and chunk entries carry **no `namespace_id`** (no pull join key). Needs namespace attribution on chunks. |
+| I-A4 (audit is a delta-GC floor) | **UNBUILT** | `is_delta_gc_eligible` and `audit_consumer_allows_delta_gc` both proven, both orphans. `gc_boundary()` (`kiseki-log/src/watermark.rs:54`) takes `min()` over registered consumers, but the only consumer registered in production is `HYDRATOR_CONSUMER`; `"audit"` appears as a watermark key only in a `#[cfg(test)]` fixture. Root cause: **`kiseki-audit` never reads the delta log** — `AuditStore::append(event)` is a push API, so there is no audit position to register. |
+| I-N3 / I-SF3 (learner catch-up before promotion) | **UNBUILT** | `can_promote_caught_up_learner` proven, orphan. `RaftMembershipAdapter` (`kiseki-common/src/raft_adapter.rs:39`) exposes `add_learner`/`replace_voter`/`voter_ids` with no way to observe catch-up, and has **no production implementation** despite the module doc citing one in `kiseki-raft` — only `CapturingAdapter` (`#[cfg(test)]`) and `RaftTestCluster`. `execute_drain`/`drive_voter_replacements` have no production caller, so the unguarded promotion never executes. |
+| I-N1 / I-N5 (node drain) | **PARTIAL** | `request_drain` genuinely performs the I-N4 RF-floor precheck, the state transition, the audit event, and emits `TopologyEvent::NodeDraining` — which **does** steer native clients away (`kiseki-client/src/native/edge_selector.rs`) and recall pNFS layouts (`kiseki-gateway/src/pnfs.rs:978`). It does **not** migrate shards or replace Raft voter slots. `POST /api/drain` now returns `202` with explicit `performed`/`not_performed` rather than a bare `200 ok`. |
+| I-L12 (round-robin leader placement) | **UNBUILT** | `prefer_leader_candidate` proven; its only wrapper `select_min_leader_node` (`kiseki-control/src/shard_topology.rs:120`) has zero callers. `kiseki-log/src/auto_split.rs:106` hardcodes `NodeId(1)`. The row below even says it "replaces auto_split.rs:107" — still aspirational. |
+| I-L13 (shard merge admission) | **UNBUILT** | The merge *mechanism* exists (`LogOps::merge_shards`), but the `<25%`/24h admission scanner this document describes does not. `merge.rs:110` checks adjacency + not-busy only; `check_merge_ratio` (`merge.rs:275`) has no production callers; `combined_under_quarter_ceiling` and `can_merge_adjacent_shards` are orphans. |
+| I-PN1 (DS file-handle validity) | **PARTIAL** | Revocation, MAC and expiry are enforced across the DS path (`pnfs_ds_server.rs:445`, `:458`). The proven rule's fourth conjunct `stripe_index == 0` is not — `:503`/`:590` deliberately *accept* non-zero stripe_index for pre-15c.9 layouts. Not exploitable (`stripe_index` is inside the MAC payload) but spec and code disagree. Decision taken 2026-12-11: split the predicate; not yet implemented. |
+| I-WA16 (hint payload admission) | **DIVERGENT** | Proven rule rejects over-budget payloads outright ("never silently truncated"); `kiseki-advisory/src/policy.rs:196` **truncates**. |
+| I-NG11 (per-tenant stream cap) | **DIVERGENT** | Enforced **client-side** only (`kiseki-client/src/native/stream_slot.rs:52`), bypassable by a hostile tenant; the server's `max_streams_per_tenant` has no read site. Semantics also differ: production treats `cap == 0` as *unlimited*, the proven rule rejects everything at `max == 0`. |
+| I-WA5 (k-anonymity floor) | **PARTIAL** | Proven rule is `max(5, policy_k)`; `kiseki-advisory/src/telemetry.rs:134` hardcodes `K_ANONYMITY_THRESHOLD = 5`, so a policy-configured higher k is ignored. |
+
+**Rows whose stated enforcement point does not exist.** 11 rows cite a
+`control/pkg/...` Go tree absent from the repository (lines for I-T2, I-T4,
+I-K9, I-K14, I-Auth4, I-A2, I-A3, I-CS3, I-WA7, I-WA12, I-WA17). A further ~15
+name symbols with zero repository occurrences, including `rebuild_view`
+(I-V1), `encrypt_chunk` (I-K1 — the real API is `ChunkCipher::seal`),
+`crypto_shred` (I-K5 — really `shred_tenant`, in a different crate), the
+`kiseki-keyserver` binary (I-K12), `DrainNode`/`CancelDrain` RPCs (I-N1 — drain
+is HTTP-only), `trigger_transfer_leader()` (I-N2), `GetNamespaceShardMap`
+(I-L15), the whole `LayoutManagerOps` trait (I-PN4/5/6/8), and `RAFT_INLINE_MBPS`
+(I-SF7 — it is an env var). Additionally I-T2 has no quota check on any write
+path (`check_quota_consumption` has zero callers), I-D2's
+`DeviceStateTransition` audit event is constructed only in a `#[cfg(test)]`
+function, I-V4 has no pin reaper (`expire_pins` is test-only), I-K5's
+`check_shred_allowed` is test-only while the live endpoint force-overrides, and
+I-L6/I-L11 have no background evaluators.
+
+These rows should be rewritten against real symbols or marked UNBUILT as they
+are triaged. Until then, treat them as UNVERIFIED like the rest.
 
 ---
 
@@ -213,9 +294,30 @@ architecture it gets enforced. Invariant without enforcement = violation.
 
 ---
 
-## Formal Verification Enforcement (`verification/` — Anneal MIR + Lean 4.35.0)
+## Formal Verification *Coverage* (`verification/` — Anneal MIR + Lean 4.35.0)
 
-In addition to runtime enforcement and ADR-037 unit/property/BDD tests, all **19 invariant families** in `specs/invariants.md` (including Native Gateway `I-NG*`, Client Cache `I-CC*`, Cross-Cutting/Hydrator `I-CP*`, Boundary Validation `I-B*`, and FUSE Safety `I-FUSE-*`) are formally verified via `make verify-lean` (`./verification/verify.sh`) with **zero duplicated `.rs` files**:
+> **This section lists proofs, not enforcement.** An Anneal receipt proves a
+> theorem about a captured function body; it is silent on whether any
+> execution path calls that body. Do not read a row here as evidence that the
+> shipped system applies the rule.
+>
+> Concretely, as of 2026-12-11: of the 145 `pub fn` items across the 21
+> `*_kernel.rs` modules, **32 have no caller anywhere** in `crates/*/src`, and
+> others are reached only through a wrapper that nothing calls. The orphan set
+> is tracked in `verification/kernel-coverage-allow.txt` and gated by
+> `verification/kernel-coverage.py`. Several invariants below are proven by a
+> kernel whose rule production does not apply — see the verified-status section
+> above and the escalation.
+>
+> The family mapping itself is also known to be imprecise: the 2026-12-11 audit
+> found at least 24 claimed invariant IDs that appear in neither the unit's
+> `Spec.lean` nor its target `.rs` (worst case: the Native Gateway row claims
+> `I-NG1..I-NG17` where the kernel covers a non-contiguous subset). Treat the
+> ID ranges below as approximate until re-derived from the specs.
+
+All **19 invariant families** in `specs/invariants.md` have at least one
+associated proof, verified via `make verify-lean` (`./verification/verify.sh`)
+with **zero duplicated `.rs` files**:
 
 | Invariant Family | Live Production MIR Kernel(s) (`crates/`) | Anneal Unit(s) & Lean 4 Protocol Proof(s) (`verification/`) |
 |---|---|---|

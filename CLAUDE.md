@@ -78,7 +78,12 @@ Diamond workflow via `.claude/CLAUDE.md`. Role definitions in `.claude/roles/`.
 3. `specs/invariants.md` — 185 invariants across 19 families (the rules)
 4. `specs/architecture/module-graph.md` — crate/package structure
 5. `specs/architecture/api-contracts.md` — per-context interfaces
-6. `specs/architecture/enforcement-map.md` — invariant → code location
+6. `specs/architecture/enforcement-map.md` — invariant → *intended* code
+   location. Design intent, **not** a report of what ships: rows are
+   UNVERIFIED by default, and ~26 cite code that does not exist. Read its
+   "Verified enforcement status" section for the rows actually checked, and
+   keep Specified / Proven / Enforced distinct — a proof does not imply a
+   caller.
 7. `specs/architecture/build-phases.md` — implementation order
 8. `specs/architecture/error-taxonomy.md` — typed errors
 9. `specs/features/*.feature` — Gherkin scenarios (the tests)
