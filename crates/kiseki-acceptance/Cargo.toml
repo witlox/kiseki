@@ -60,7 +60,7 @@ uuid = { workspace = true }
 
 # Server harness — steps talk to a running kiseki-server via network
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots", "json"] }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
 rustls-pemfile = "2"
 tokio-rustls = { workspace = true }
 tonic = { workspace = true }

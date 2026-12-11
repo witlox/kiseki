@@ -62,7 +62,7 @@ hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1", "http2", "server-auto", "service"] }
 kiseki-transport = { workspace = true }
 kiseki-view = { workspace = true }
-rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum"] }
+rustls = { version = "0.23.48", default-features = false, features = ["prefer-post-quantum"] }
 serde = { version = "1", features = ["derive"] }
 socket2 = "0.6"
 httpdate = "1"

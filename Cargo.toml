@@ -77,9 +77,19 @@ pedantic = { level = "warn", priority = -1 }
 # Pedantic lints we disable with justification:
 # - `module_name_repetitions`: domain naming (KisekiError, ChunkId) is intentional.
 # - `missing_errors_doc`/`missing_panics_doc`: redundant with thiserror + error-taxonomy.md.
+# - `unused_async_trait_impl`: structurally wrong for us, not wrong case by
+#   case. The openraft traits (`RaftLogStorage`, `RaftNetwork`,
+#   `RaftNetworkFactory`, `RaftStateMachine`) declare `async fn`, so an impl
+#   MUST be `async` whether or not its body awaits — several of ours are pure
+#   in-memory or synchronous-redb operations. The lint fires on a trait-impl
+#   signature the impl cannot change, so it is allowed workspace-wide rather
+#   than with 21 per-impl attributes in `kiseki-raft`.
+#   Note this is the trait-impl-only lint: plain `clippy::unused_async` stays
+#   active, so a needless `async` on an INHERENT fn is still caught.
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
+unused_async_trait_impl = "allow"
 # Domain-correctness lints elevated to deny:
 float_cmp = "deny"
 todo = "deny"
@@ -166,16 +176,32 @@ opentelemetry-otlp = { version = "0.31", features = ["grpc-tonic"] }
 prometheus = "0.14"
 
 # --- TLS ---
-# `prefer-post-quantum` is a rustls DEFAULT feature; `default-features =
-# false` drops it, which demotes the hybrid X25519MLKEM768 group to LAST
-# in `DEFAULT_KX_GROUPS` instead of first. Since the rustls server picks
-# the first group the *client* offered that it also supports, both ends
-# being kiseki means every internal handshake would silently settle on
-# classical X25519 — leaving fabric traffic open to harvest-now-decrypt-
-# later. Must be listed explicitly for as long as we pin < 0.23.48
-# (upstream made the preference unconditional there). Pinned by
+# Minimum 0.23.48. Below that, four advisories apply, all fixed by >= 0.23.46:
+#   RUSTSEC-2026-0349  unauthenticated ServerHello can downgrade LATER
+#                      connections to classical key exchange — i.e. it defeats
+#                      the hybrid post-quantum key exchange below
+#   RUSTSEC-2026-0348  Brotli cert decompression allocates up to 1 GiB
+#                      pre-authentication
+#   RUSTSEC-2026-0346  `Debug` impls for client session values expose TLS
+#                      secrets
+#   RUSTSEC-2026-0285  TLS 1.3 handshake messages accepted across encryption
+#                      level boundaries
+# Keep `rustls-webpki >= 0.103.16` (RUSTSEC-2026-0382, distrusted
+# intermediates) and `webpki-roots >= 1.0.10` (RUSTSEC-2026-0381, emSign) in
+# step — they are the same trust chain, and hardening the handshake while
+# leaving chain validation vulnerable is a half-fix.
+#
+# `prefer-post-quantum` is retained deliberately even though 0.23.48 prefers
+# X25519MLKEM768 unconditionally. It is a rustls DEFAULT feature, so a future
+# `default-features = false` edit silently drops it — which on any earlier
+# version demotes the hybrid group to LAST in `DEFAULT_KX_GROUPS`. The rustls
+# server picks the first group the *client* offered that it also supports, and
+# both ends of the fabric are kiseki, so losing it makes every internal
+# handshake settle on classical X25519 and reopens the harvest-now-decrypt-
+# later window. Listing it explicitly documents the intent and keeps the
+# guarantee if the version floor is ever lowered. Pinned by
 # `kiseki-transport/tests/rfc8446_contract.rs::s4_2_8_*`.
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "tls12", "prefer-post-quantum"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "logging", "tls12", "prefer-post-quantum"] }
 tokio-rustls = "0.26"
 rustls-pemfile = "2"
 
