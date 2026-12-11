@@ -46,6 +46,11 @@ Cluster CA (managed by cluster admin)
 - **Certificate revocation**: Supported via CRL (`KISEKI_CRL_PATH`).
   The CRL is reloaded periodically. Revoked certificates are rejected
   at the TLS handshake.
+- **Post-quantum key exchange**: Handshakes negotiate the hybrid group
+  `X25519MLKEM768` in preference to classical ECDHE. See
+  [Security model — post-quantum posture](model.md#post-quantum-posture).
+  Note this protects the *session keys*, not the certificates: the
+  certificates themselves are still ECDSA P-256.
 
 ### Configuration
 

@@ -45,6 +45,12 @@ replication, and caching transparently.
   authentication. Certificates work on the SAN with no control plane
   access needed on the hot path.
 
+- **Post-quantum key exchange** -- TLS 1.3 handshakes negotiate the
+  hybrid group X25519MLKEM768 (ML-KEM-768 per FIPS 203 concatenated
+  with classical X25519), so recorded fabric traffic is not exposed to
+  harvest-now-decrypt-later. Signatures remain ECDSA P-256 by design --
+  see [Security Model](security/model.md#post-quantum-posture).
+
 - **Workflow advisory** -- a bidirectional advisory channel carries
   workload hints (access pattern, prefetch range, priority) inbound and
   telemetry feedback (backpressure, locality, staleness) outbound. The

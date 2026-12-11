@@ -17,6 +17,7 @@ Distributed storage system for HPC/AI workloads. Kiseki (軌跡 — *trajectory*
 ## Design Principles
 
 - **Encryption-native** — all data encrypted at rest and in transit (AES-256-GCM, FIPS 140-2/3 via aws-lc-rs). No plaintext past the gateway boundary.
+- **Post-quantum key exchange** — TLS 1.3 handshakes negotiate the hybrid group X25519MLKEM768 (ML-KEM-768 per FIPS 203, concatenated with classical X25519), closing the harvest-now-decrypt-later window on recorded fabric traffic.
 - **Multi-tenant isolation** — per-tenant encryption keys, zero-trust admin boundary, HMAC-keyed chunk IDs, scoped audit trail
 - **HPC fabric-first** — Slingshot CXI, InfiniBand, RoCEv2 with automatic failover to TCP+TLS. GPU-direct for NVIDIA and AMD.
 - **Client-side caching** — two-tier (L1 memory + L2 NVMe) cache with staging API for training datasets. Slurm and Lattice integration.
@@ -120,6 +121,7 @@ kiseki-client cache --stats
 | **Transports** | CXI, InfiniBand, RoCEv2, TCP+TLS with automatic failover |
 | **GPU-Direct** | NVIDIA cuFile + AMD ROCm for zero-copy training data loading |
 | **Encryption** | AES-256-GCM, HKDF-SHA256, FIPS via aws-lc-rs, crypto-shred |
+| **TLS** | TLS 1.3 only, hybrid post-quantum key exchange (X25519MLKEM768) |
 | **KMS Providers** | Internal, HashiCorp Vault, AWS KMS, Azure Key Vault, GCP Cloud KMS |
 | **Authentication** | mTLS, SPIFFE, S3 SigV4, NFS Kerberos, OIDC/JWT (RS256/ES256) |
 | **Observability** | Prometheus metrics, structured tracing, OpenTelemetry/Jaeger |

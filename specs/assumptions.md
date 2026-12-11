@@ -22,7 +22,7 @@ Statuses: **Validated** (confirmed true), **Rejected** (confirmed false),
 | # | Assumption | Status | Evidence / risk if false |
 |---|---|---|---|
 | A-R1 | FIPS 140-2/3 validated crypto modules required | **Accepted** | HIPAA safe harbor requires FIPS. Rust options: aws-lc-rs (FIPS-validated), ring (FIPS-capable). If FIPS not actually required, algorithm choices widen. |
-| A-R2 | Post-quantum crypto readiness is future work, not initial build | **Accepted (risk)** | Envelope format MUST carry algorithm identifiers from day one to support PQ migration. If a regulatory requirement lands during build, this becomes urgent. |
+| A-R2 | Post-quantum crypto readiness is future work, not initial build | **Partially superseded** — key exchange hardened; signatures still deferred | Split by exposure window. **Key exchange no longer deferred**: TLS 1.3 negotiates hybrid `X25519MLKEM768` (ML-KEM-768 / FIPS 203 + X25519), because harvest-now-decrypt-later makes this exposure live today, not contingent on hardware existing. **Signatures remain deferred**: certs are ECDSA P-256, no ML-DSA — a forged signature in 2040 does not compromise a 2026 session, so this can wait for the PKI ecosystem. **Symmetric/hash need no action**: AES-256-GCM and SHA-256/BLAKE3 keep adequate margin under Grover. Envelope algorithm identifiers still required — see the known gap in `docs/security/model.md#post-quantum-posture` (wire format has the field; the on-disk Rust struct does not). |
 | A-R3 | Data residency constraints apply (revFADP cross-border transfer rules) | **Accepted** | Multi-site federation is in scope; data residency enforced per site. If no actual cross-border deployments planned, this simplifies. |
 
 ## Architecture

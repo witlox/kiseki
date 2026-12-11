@@ -425,7 +425,7 @@ Severity scale: **P0** (cluster-wide outage), **P1** (tenant-wide outage),
 | **Description** | An encryption algorithm in use becomes unsafe (CVE, NIST advisory) |
 | **Blast radius** | All data encrypted with the deprecated algorithm |
 | **Detection** | External (NIST, CVE database, security advisory) |
-| **Degradation** | Envelope format carries algorithm identifiers. System supports multiple algorithms concurrently during migration. |
+| **Degradation** | Envelope format carries algorithm identifiers. System supports multiple algorithms concurrently during migration. **Caveat**: this holds for the wire format (`kiseki.v1.Envelope.algorithm`) but NOT for the on-disk Rust `Envelope`, which omits the field — an at-rest swap would have to key off `CHUNK_RECORD_SCHEMA_VERSION`. See `docs/security/model.md#post-quantum-posture`. |
 | **Mitigation** | Background re-encryption to new algorithm. Epoch-based migration. |
 | **Recovery** | Full re-encryption. Old-algorithm data replaced over time. |
 | **Severity** | **P1** (security, but migration is possible due to crypto-agility) |

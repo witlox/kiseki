@@ -126,6 +126,89 @@ transition period.
 
 ---
 
+## Post-quantum posture
+
+The quantum threat is not uniform across the stack, and kiseki does not
+treat it as such. Shor's algorithm breaks RSA and elliptic-curve
+cryptography — key exchange and signatures. Grover's algorithm weakens
+symmetric primitives only quadratically, which leaves AES-256 and
+SHA-256 with adequate margin.
+
+What separates the layers is **when** the exposure begins:
+
+| Layer | Primitive | Quantum exposure | Status |
+|---|---|---|---|
+| Key exchange (TLS 1.3) | X25519MLKEM768 hybrid | **Already live** — harvest-now-decrypt-later | **Hardened** |
+| Signatures (certificates) | ECDSA P-256 | Only once hardware exists | Deferred (A-R2) |
+| Data at rest | AES-256-GCM | Quadratic only; 256-bit margin adequate | No action needed |
+| Key derivation | HKDF-SHA256 | Quadratic only | No action needed |
+| Content addressing | BLAKE3 / SHA-256 (32-byte) | Collision resistance adequate | No action needed |
+
+### Key exchange is hardened
+
+Fabric mTLS, gRPC, S3 HTTPS, and NFS-over-TLS all negotiate the hybrid
+group `X25519MLKEM768` in preference to classical ECDHE. The group
+concatenates ML-KEM-768 (FIPS 203) with classical X25519, so the
+handshake is **no weaker than X25519 alone** even if ML-KEM is broken —
+an adversary must break both.
+
+This is urgent in a way the other layers are not. An adversary who
+records fabric traffic today can decrypt it retroactively once a
+quantum computer exists. For a storage system holding long-lived data,
+that window is the live risk — not a future one.
+
+The implementation comes from rustls's `aws-lc-rs` provider; kiseki
+adds no post-quantum crate of its own. **It depends on the rustls
+`prefer-post-quantum` cargo feature**, which is a *default* feature and
+is therefore silently dropped by `default-features = false`. Dropping
+it does not remove ML-KEM — it demotes `X25519MLKEM768` to last in
+`DEFAULT_KX_GROUPS`. Because the rustls server picks the first group the
+*client* offered that it also supports, and both ends of the fabric are
+kiseki, losing the feature makes the entire cluster fall back to
+classical X25519 with the ML-KEM code linked in but never exercised.
+
+The feature is listed explicitly at all five rustls declaration sites
+(workspace root plus `kiseki-acceptance`, `kiseki-server`,
+`kiseki-client`, `kiseki-gateway`). It becomes unconditional upstream in
+rustls 0.23.48. Regressions are caught by:
+
+- `crates/kiseki-transport/tests/rfc8446_contract.rs::s4_2_8_*` — pins
+  the codepoint (`0x11ec`), the offered group order, and the group
+  negotiated by a live handshake
+- `specs/features/authentication.feature` — `@unit @smoke` scenario
+  "Fabric mTLS negotiates hybrid post-quantum key exchange (A-R2)",
+  which drives a real handshake through the production `TlsConfig`
+  builders and asserts both peers independently report the hybrid group
+
+### Signatures are deferred, deliberately
+
+Certificates remain ECDSA P-256 and tokens remain HMAC-SHA256. There is
+no ML-DSA (FIPS 204) or SLH-DSA (FIPS 205) anywhere in the tree.
+
+This is a considered position, not an oversight. A signature forged in
+2040 does not retroactively compromise a session that completed in
+2026 — there is no harvest-now-decrypt-later analogue for
+authentication. Migrating certificates can therefore wait for the PKI
+ecosystem (CA support, chain sizes, hardware tokens) to settle. rustls
+accepts ML-DSA certificates by default from 0.23.44 onward, so the
+transport layer will be ready ahead of the PKI.
+
+### Known gap: envelope algorithm identifier
+
+Assumption A-R2 requires the envelope format to carry algorithm
+identifiers from day one so a future algorithm swap is a data-format
+migration rather than a rewrite. This holds on the wire —
+`kiseki.v1.Envelope` has an `EncryptionAlgorithm algorithm` field — but
+**the Rust `Envelope` struct that is postcard-serialized to disk does
+not carry the field**. A future at-rest algorithm change would have to
+lean on the 1-byte `CHUNK_RECORD_SCHEMA_VERSION` prefix instead.
+
+This is not urgent — AES-256-GCM needs no quantum-driven replacement —
+but it is a divergence between the specs and the implementation, and it
+should be closed before any at-rest algorithm change is attempted.
+
+---
+
 ## No plaintext past gateway boundary (I-K1, I-K2)
 
 This is the fundamental security invariant. Kiseki guarantees:
