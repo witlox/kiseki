@@ -1,0 +1,78 @@
+/* Kiseki docs — figure styling.
+ *
+ * Two kinds of figure, deliberately:
+ *
+ *   1. ```mermaid   structural + behavioural diagrams (sequence, state,
+ *                   component graphs). Rendered as SVG online; readable as
+ *                   source in `glow` / `mdv`.
+ *   2. ```figure    byte-layout and wire-format diagrams drawn with
+ *                   box-drawing characters. Monospace is REQUIRED here —
+ *                   mermaid cannot express a 4096-byte layout with aligned
+ *                   offset columns. Renders identically in terminal and
+ *                   browser; this file just stops it looking like source code.
+ *
+ * Use ```figure (not a bare fence) for ASCII diagrams so they pick this up
+ * and are not syntax-highlighted as if they were code.
+ */
+
+/* ---------------------------------------------------------------- mermaid */
+
+pre.mermaid,
+.mermaid {
+  background: transparent !important;
+  border: none;
+  text-align: center;
+  margin: 1.6rem auto;
+  /* Diagrams must not force the page to scroll sideways. */
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.mermaid svg {
+  max-width: 100%;
+  height: auto;
+}
+
+/* ----------------------------------------------------------- ascii figures */
+
+pre > code.language-figure {
+  display: block;
+  background: var(--quote-bg, rgba(255, 255, 255, 0.03));
+  border: 1px solid var(--quote-border, rgba(255, 255, 255, 0.12));
+  border-left: 3px solid var(--links, #2b79a2);
+  border-radius: 4px;
+  padding: 1rem 1.15rem;
+  /* Byte-offset columns only line up in a monospace face with no ligatures. */
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0;
+  line-height: 1.35;
+  /* No syntax colouring — these are figures, not code. */
+  color: var(--fg, #bcbdd0);
+  overflow-x: auto;
+}
+
+/* highlight.js adds spans even for unknown languages; neutralise them so the
+ * figure keeps one consistent colour. */
+pre > code.language-figure span {
+  color: inherit !important;
+  font-weight: inherit !important;
+  font-style: inherit !important;
+}
+
+/* ------------------------------------------------------------- captions */
+
+/* A single-line emphasis immediately after a figure reads as its caption:
+ *
+ *     ```mermaid
+ *     ...
+ *     ```
+ *     *Figure 3 — write path, with each group-commit loss window.*
+ */
+pre.mermaid + p > em:only-child,
+pre:has(> code.language-figure) + p > em:only-child {
+  display: block;
+  text-align: center;
+  font-size: 0.9em;
+  opacity: 0.75;
+  margin-top: -0.6rem;
+}

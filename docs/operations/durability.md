@@ -15,6 +15,63 @@ dev / smoke-test setups; they tolerate the group-commit loss window
 because they don't carry production data, not because anyone has
 designed them to be safe under power loss.
 
+## Where each flag opens a loss window
+
+A single write touches four durable stores. Each group-commit flag
+converts one of them from fsync-per-write to a periodic flush, which is
+exactly where that store's loss window comes from. `fsync(2)` is the
+override: it drives `gateway.fsync_pending()`, which forces every
+windowed store to commit before the call returns — so an application
+that flushes explicitly is never exposed, whatever the flags say.
+
+```mermaid
+flowchart LR
+    app["Application<br/><code>write()</code>"]
+    gw["Gateway"]
+
+    subgraph windowed["Group-committed — bounded loss window"]
+        chunk["Chunk store<br/><code>CHUNK_FLUSH_INTERVAL_MS</code><br/>always on when DATA_DIR set"]
+        small["Inline small objects<br/><code>SMALL_OBJECT_FLUSH_INTERVAL_MS</code>"]
+        intent["Per-shard intent store<br/><code>INTENT_FLUSH_INTERVAL_MS</code>"]
+    end
+
+    subgraph durable["fsync per write by default"]
+        comp["Composition redb<br/><code>COMPOSITION_FLUSH_INTERVAL_MS</code>"]
+        raft["Raft log<br/><code>RAFT_FLUSH_INTERVAL_MS</code>"]
+    end
+
+    app --> gw
+    gw --> chunk
+    gw --> small
+    gw --> intent
+    gw --> comp
+    gw --> raft
+
+    app -. "<code>fsync(2)</code> forces<br/>fsync_pending()" .-> windowed
+
+    classDef data fill:#1d4a44,stroke:#2a9d8f,color:#d6efe9
+    classDef meta fill:#4a3a1c,stroke:#e9a13b,color:#f6e4c4
+    classDef fabric fill:#242a36,stroke:#6b7a90,color:#c8cad8
+    class chunk,small data
+    class comp,raft,intent meta
+    class app,gw fabric
+```
+
+*Teal is data, amber is the metadata spine. Everything inside the upper
+box can lose up to its flush interval on unclean power loss; everything
+in the lower box is durable per write until you set its flag.*
+
+Two consequences worth internalising before you touch a flag:
+
+- **Chunk group commit is always on** when `KISEKI_DATA_DIR` is set, so
+  the default configuration already carries a ~100 ms chunk window. It
+  is not opt-in.
+- **Composition and chunk windows interact.** If composition is durable
+  per write but chunks are windowed, a crash can leave a composition row
+  pointing at fragments that were never flushed — so the orphan check at
+  startup matters. Widening both is self-consistent; widening only one
+  is the case that needs the scrub.
+
 ---
 
 ## Default behavior

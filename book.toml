@@ -10,3 +10,10 @@ default-theme = "navy"
 preferred-dark-theme = "navy"
 git-repository-url = "https://github.com/witlox/kiseki"
 edit-url-template = "https://github.com/witlox/kiseki/edit/main/{path}"
+additional-js = ["mermaid.min.js", "mermaid-init.js"]
+additional-css = ["theme/kiseki-figures.css"]
+
+[preprocessor]
+
+[preprocessor.mermaid]
+command = "mdbook-mermaid"

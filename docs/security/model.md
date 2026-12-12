@@ -80,6 +80,40 @@ Every chunk stored on disk is encrypted. There are no exceptions.
 All data-fabric communication uses mTLS. No plaintext data crosses the
 network.
 
+**Where plaintext stops existing depends on which path the client takes** —
+this is the single most important thing to understand about the model, and
+the two paths differ:
+
+```mermaid
+flowchart LR
+    s3["S3 / NFS client"]
+    gw["Protocol gateway<br/>encrypts here"]
+    nc["Native client<br/>FUSE / FFI / Python<br/>encrypts here"]
+    fab["Data fabric<br/>mTLS + hybrid PQ key exchange"]
+    store["Chunk store<br/>AES-256-GCM envelopes"]
+
+    s3 -->|"plaintext over TLS"| gw
+    gw -->|"ciphertext"| fab
+    nc -->|"ciphertext"| fab
+    fab --> store
+
+    classDef crypto fill:#4a2630,stroke:#e07a7a,color:#f3d9dd
+    classDef data fill:#1d4a44,stroke:#2a9d8f,color:#d6efe9
+    classDef fabric fill:#242a36,stroke:#6b7a90,color:#c8cad8
+    class gw,nc crypto
+    class store data
+    class s3,fab fabric
+```
+
+*Rose marks where encryption happens. On the gateway path, plaintext exists
+in gateway process memory; on the native path it never leaves the workload
+process.*
+
+The practical consequence: a tenant who cannot accept plaintext in the
+gateway's address space must use the native client. TLS protects the
+S3/NFS hop on the wire, but the gateway necessarily sees cleartext in
+order to encrypt it.
+
 - **Data path**: mTLS with per-tenant certificates signed by the
   Cluster CA (I-K2).
 - **Raft consensus**: mTLS between Raft peers.

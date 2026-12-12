@@ -3,7 +3,22 @@ name: Docs
 on:
   push:
     branches: [main]
-    paths: ["docs/**", "book.toml", ".github/workflows/docs.yml"]
+    paths:
+      - "docs/**"
+      - "book.toml"
+      - "theme/**"
+      - "mermaid-init.js"
+      - "scripts/check-mermaid.mjs"
+      - ".github/workflows/docs.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "book.toml"
+      - "theme/**"
+      - "mermaid-init.js"
+      - "scripts/check-mermaid.mjs"
+      - ".github/workflows/docs.yml"
   workflow_dispatch:
 
 permissions:
@@ -20,9 +35,27 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+
+      # A malformed mermaid diagram does NOT fail `mdbook build` — the
+      # preprocessor passes it through and mermaid.js renders an error box in
+      # the published page. So the build going green says nothing about the
+      # figures. Parse them explicitly, pinned to the SAME mermaid version as
+      # the vendored mermaid.min.js, or the check validates a different
+      # grammar than the browser runs.
+      - name: Validate mermaid diagrams
+        run: |
+          set -euo pipefail
+          vendored="$(grep -oE 'version:"[0-9]+\.[0-9]+\.[0-9]+"' mermaid.min.js \
+            | sed 's/version:"//; s/"//' | sort -V | tail -1)"
+          echo "vendored mermaid.min.js reports version ${vendored}"
+          npm install --no-save --no-fund --no-audit "mermaid@${vendored}" jsdom
+          node scripts/check-mermaid.mjs
+
       - uses: peaceiris/actions-mdbook@v2
         with:
           mdbook-version: latest
+      - name: Install mdbook-mermaid preprocessor
+        run: cargo install mdbook-mermaid --locked
       - run: mdbook build
       - uses: actions/upload-pages-artifact@v5
         with:

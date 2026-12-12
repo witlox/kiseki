@@ -56,6 +56,11 @@ secrets*
 coverage.out
 coverage.html
 
+# Node is used only for the mermaid diagram parse check
+# (scripts/check-mermaid.mjs, installed with --no-save in CI).
+node_modules/
+package-lock.json
+
 # Python
 __pycache__/
 *.py[cod]
