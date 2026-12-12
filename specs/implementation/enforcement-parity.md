@@ -144,15 +144,24 @@ the granularity in ADR-050 rev 2 before any code.
 The audit found three instances of this plan's own core failure mode that it had not
 catalogued. All three are Phase 18 work:
 
-1. **`specs/features/device-inventory.feature` has 7 scenarios (DI-1..DI-7) and zero step
-   implementations, and CI reports them green.** They are not `@deferred-feature`, not
-   `@e2e-deferred`, not `@slow`, so `acceptance.rs:756` admits them; cucumber reports
-   undefined steps as *skipped*; `filter_run_and_exit` exits non-zero only on
-   `execution_has_failed()`; and **`fail_on_skipped` is never called anywhere in the
-   crate**. Seven scenarios of inert paper counted as coverage. Fix: call
-   `fail_on_skipped()` so undefined steps fail, and tag the seven `@deferred-feature`
-   with a pointer to ADR-049 phase 6 — which makes the gate real *and* the deferral
-   visible, instead of neither.
+1. **`specs/features/device-inventory.feature` had 8 scenarios (DI-1..DI-7 plus DI-4b) and
+   zero step implementations, and the suite reported them green.** They carried no
+   `@deferred-feature`, `@e2e-deferred` or `@slow` tag, so `acceptance.rs:756` admitted
+   them; cucumber reports undefined steps as *skipped*; `filter_run_and_exit` exits
+   non-zero only on `execution_has_failed()`; and **`fail_on_skipped` was never called
+   anywhere in the crate**. Eight scenarios of inert paper counted as coverage.
+
+   Reproduced 2026-12-12 — `KISEKI_FEATURE_FILTER=device-inventory cargo test -p
+   kiseki-acceptance --test acceptance` printed `8 scenarios (8 skipped)`, `8 steps
+   (8 skipped)`, every Background line reading "Background step failed", and
+   **exited 0**.
+
+   **CLOSED 2026-12-12** (commit on `parity/enforcement-phase-18`): all 8 tagged
+   `@deferred-feature` pointing at ADR-049 phase 6, and `.fail_on_skipped()` added to
+   the runner so a skipped step is a failure from now on. A full-suite run confirmed
+   those 8 were the **only** undefined steps in all 28 features, so the new gate starts
+   green rather than needing a grace period. Remove the tags in the commit that lands
+   the steps.
 2. **`specs/features/storage-admin.feature:134-138` — "RemoveDevice blocked if device has
    data" — passes while production does the opposite.** The step at
    `crates/kiseki-acceptance/tests/steps/admin.rs:1216-1237` implements the check inside
@@ -194,6 +203,31 @@ cosmetic: watermark-stall (its Risk 1) and unbounded intent accumulation (Risk 6
 two named liveness risks, and **neither is observable in production**. Add a Phase 18i for
 the seven missing metrics — cheap, and it is what makes the rest of this programme
 measurable.
+
+### Progress (branch `parity/enforcement-phase-18`)
+
+| Item | State | Effect |
+|---|---|---|
+| **18a** detection fix (`kernel-coverage.py`) | **landed** | orphans 32 → 30; depth-2 53 → **8 real + 28 test-only** |
+| I-SF7 inline threshold wired to the kernel | **landed** | orphans 30 → **29**; the byte-identical hand copy at `shard_inline_threshold.rs:126` is gone |
+| **18b** enforcement-map Proven/Enforced split | **landed** | 117 rows; **73** name a proven fn, **12** have a checked enforcement verdict |
+| BDD honesty gate (`fail_on_skipped` + 8 `@deferred-feature`) | **landed** | `device-inventory.feature` can no longer report 8 stepless scenarios as green |
+| `invariant-attribution` gate (22a, pulled early) | **landed** | **54** over-claims baselined shrink-only; wired into `make check` + CI |
+| ADR hygiene (duplicate 049, ADR-040 `${THIS_COMMIT}`) | **landed** | `adr/` and the docs mirror agree at 53 |
+
+Two numbers worth carrying forward, both worse than the plan first assumed:
+
+- **The honest enforcement figure is 79 of 145**, not the 115/145 the old gate
+  printed. 145 = 79 genuinely reachable + 29 orphans + 8 dead-wrapper + 28
+  reachable only from test code. The 28 are newly visible and include
+  `extent.rs::checked_end` — cited elsewhere as the canonical wiring example —
+  whose only callers are in its own `#[cfg(test)]` module, and
+  `lease_store.rs::check_fencing_token`, whose doc comment claims it sits on the
+  write path "BEFORE dedup short-circuit (gate-1 F-H4)" while only its own tests
+  call it.
+- **`verification/README.md` carries 54 unsupported invariant claims**, not the
+  audit's "at least 24". So root `CLAUDE.md`'s "covering all 19 invariant
+  families" is unsafe to quote until Phase 22a clears the baseline.
 
 ### Standing rules
 
@@ -730,3 +764,157 @@ structural reasons:
 The genuinely cheap, genuinely high-value slice is **18a + 18b**: two days, zero Rust, and
 after them every coverage number and every enforcement-map row means what it says. Worth
 doing before deciding whether to fund the rest.
+
+---
+
+## Phase 17.9 — the CI lane had to work first (2026-12-12)
+
+Unplanned, and it preceded everything above: the plan assumed a working Tier 2
+lane to verify against, and there wasn't one. `bdd.yml` ran for 185 minutes
+before being cancelled. Three independent defects, in increasing order of
+seriousness:
+
+### 1. No workflow job had a time bound
+
+`bdd.yml` had no `timeout-minutes` on either job, so a wedged run squatted
+toward GitHub's 360-minute default. The same defect existed on 22 of 25 jobs
+across all seven workflows — only `ci.yml::bdd-smoke` was bounded, and only
+because a 62-minute hang had already forced it. Every job now carries a bound
+sized at 3–4× its observed duration (measured from the last successful run of
+each workflow, not guessed). `release.yml::feature-matrix` is a reusable-workflow
+call, which GitHub does not allow `timeout-minutes` on; it is bounded
+transitively by `feature-matrix.yml::feature-check`.
+
+### 2. The harness polled dead servers, then retried the boot forever
+
+Two compounding bugs in `cluster_harness.rs`:
+
+- **`wait_for_admin` never checked child liveness.** It polled `/health` for a
+  fixed 180 s. A server that crashed during startup was polled for the full
+  three minutes while sitting unreaped as a zombie — the harness waiting for a
+  corpse to answer HTTP. It now checks `try_wait()` each iteration and fails
+  immediately, reporting the exit status and a tail of the child's log.
+- **`OnceCell::get_or_try_init` does not cache errors.** On `Err` the cell stays
+  uninitialised, so *every subsequent scenario* re-attempted the whole boot. The
+  cost was `scenarios × nodes × 180 s` with no upper bound. The singletons now
+  hold a `Result` and report one failed boot once.
+
+Together these are the mechanism behind the 185-minute run. Neither is
+flakiness; both are unbounded retry around a deterministic failure.
+
+Also fixed: cluster *boots* are now serialized across singletons by a single
+`BOOT_LOCK`. Nothing previously stopped the 3-, 6- and 20-node singletons
+booting at once, spawning 29 `kiseki-server` processes concurrently under
+`max_concurrent_scenarios(4)`. That is the cause the `@flaky` tag on the 6-node
+EC scenario names in its own comment.
+
+### 3. The product defect all of this was hiding — ADR-049 tier resolution
+
+Escalated in `specs/escalations/2026-12-12-adr049-tier-resolver-picks-unusable-mounts.md`.
+
+`PlacementPolicy::built_in_default()` orders the `SmallObject` tier
+`Tag("fast-small")`, `Class(Nvme)`, `Class(Ssd)`, `DataDir`. Discovery
+inventories every real mount, so on any host with an NVMe root filesystem — dev
+boxes and GitHub runners both — `/` matches `Class(Nvme)` and beats
+`DeviceMatcher::DataDir`. The runtime then opened fjall at `/kiseki/small-object`
+and the node died `EACCES` during startup.
+
+**The docker e2e lane runs as uid 0, where `/kiseki` is creatable, so it stayed
+green.** The lane that caught this was read as flaky BDD for weeks. Discovery now
+skips mounts the process cannot write to, which is what `PolicyMode::BestEffort`
+already promised. Two residual design questions are in the escalation; the
+serious one is that the reference docker deployment writes inline-object data
+into the container layer instead of the mounted volume, so it does not survive
+container replacement.
+
+### Lesson for the rest of this plan
+
+This is the same failure mode the programme exists to fix, one level up. A green
+`@integration` lane was not evidence the integration paths worked — the
+scenarios were dying at `Background` and the suite was reporting it as a pass.
+**`tested ≠ exercised` applies to the test harness itself**, and the sibling of
+"a wrapper is not enforcement" is "a green scenario is not a run".
+
+Concretely, two honesty gates landed with this work:
+
+- `fail_on_skipped()` on the runner — an undefined or skipped step is now a
+  failure. It immediately exposed 20 `native-gateway.feature` scenarios with no
+  step implementations, which the cluster-boot failure had been masking (they
+  died at `Background` before ever reaching an undefined step, so an earlier
+  survey wrongly concluded `device-inventory.feature` held the only ones).
+- 11 step patterns in `small_file.rs` / `operational.rs` matched
+  `small/objects.redb` while the feature text had been reworded to
+  `small/objects (fjall, ADR-022 rev-5)` by the ADR-022 rev-5 migration. Those
+  scenarios had silently matched nothing since. Patterns restored.
+
+A static feature↔step drift checker was considered as a `make verify` gate and
+rejected: a prototype produced false positives on escaped quotes and non-ASCII
+step text, and `fail_on_skipped()` already catches the same class
+authoritatively in the lane that actually runs the steps.
+
+### 4. Test ports were allocated inside the kernel's ephemeral range
+
+`PortReservation::allocate` bound `127.0.0.1:0` seven times per node, held the
+listeners, then released them immediately before spawning the child. Its doc
+comment claimed the release-to-bind window was "microseconds" and that
+concurrent reservations "never collide". Both claims were wrong in the way that
+mattered:
+
+- `:0` allocates from `ip_local_port_range` (32768-60999 on stock Linux), and a
+  released port returns straight to that pool.
+- The child does not bind all seven ports at once; it binds them progressively
+  through startup, so the NFS and native listeners are still unbound a second or
+  more after release. Throughout that second the harness is polling `/health`
+  and opening gRPC channels, each consuming an ephemeral port.
+
+The kernel would hand a just-released reservation to one of those outgoing
+connections; the server then died `EADDRINUSE` (observed on port 37817, inside
+the ephemeral range), and with a peer dead the cluster never elected a leader.
+All 13 "3-node cluster has no elected leader" failures were this, one step
+removed. Reservations now come from a band below the ephemeral floor
+(20000-32700) that the kernel never auto-assigns.
+
+One caution for anyone revisiting this: the first version of the fix seeded its
+walk cursor from the PID **on every call**, so each reservation restarted at the
+same base. Because a just-released port is not yet bound by the node spawning on
+it, the next reservation handed out the same port, two children raced, and the
+S3 listener lost and panicked (`s3_server.rs:1440`), aborting the node. That
+made things strictly worse than `:0` (35 failures → 48, with `SIGABRT`). The
+cursor must be process-global and monotonic so every reservation gets a disjoint
+window.
+
+### Remaining, not fixed here — hardcoded listener ports
+
+`runtime.rs:3449` registers the native TCP-framed probe at a literal
+`0.0.0.0:9103`, and the advisory stream server takes a literal `9102`. Neither
+is configurable, so on one host every node after the first starts with **no
+TCP-framed native listener and no advisory stream** — 86 `EADDRINUSE` lines
+across the run are almost entirely these two. It is non-fatal and the `@native`
+scenarios only exercise node 1, so it does not block CI.
+
+It is still worth closing, for two reasons. A Kiseki node cannot be co-located
+with another on one host, which the GCP perf profiles and any future
+single-host multi-node deployment would hit. And the comment directly above
+`TcpFramedProbe::new("0.0.0.0:9103")` records this *same bug class* biting on the
+2026-05-07 GCP run — where ADR-042 §2.2's specified 9101 collided with ADR-021's
+advisory listener and "the advisory listener won the race and TCP-framed exited
+with EADDRINUSE". The response then was to move to a different hardcoded port
+rather than make it configurable, which is why it recurred. Fixing it properly
+means an env knob per listener (defaulting to today's values) plus two more
+entries in `ServerPorts`. Folded into Phase 18g, which already touches the
+native gateway's listener setup.
+
+### Result
+
+| Run | Scenarios | Passed | Failed | Notes |
+|---|---|---|---|---|
+| Before | — | — | — | suite never completed; 185-minute CI run cancelled |
+| After harness + ADR-049 fixes | 389 | 354 | 35 | completes; 13 port collisions + 22 undefined steps |
+| After the bad port fix | 389 | 341 | 48 | regression — PID-seeded cursor, `SIGABRT` |
+| After the monotonic cursor | 389 | 367 | 22 | 0 bind failures, 0 retries used, all 22 are undefined steps |
+| After deferring the 22 | 367 | **367** | **0** | 2847/2847 steps, exit 0; the 22 are `@deferred-feature` contract pins |
+
+The `@flaky` scenarios passed without consuming a retry in the final run, which
+is consistent with port contention having been their actual cause. The tags are
+left in place: one green run is not enough evidence to remove a flake tag, and
+removing them should wait for a few consecutive green nightlies.
