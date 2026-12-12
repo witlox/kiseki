@@ -31,16 +31,55 @@
 > A proof establishes *Proven*. It says nothing about *Enforced* — a verified
 > function with no caller protects code that never runs. See
 > `specs/escalations/2026-12-11-proven-rules-not-enforced.md`.
+>
+> ### The two added columns (2026-12-12)
+>
+> Every per-family table now carries `Proven` and `Enforced` so the three states
+> can no longer collapse into one. Both are **evidence-backed or `—`**; neither
+> is ever inferred from the Mechanism prose.
+>
+> - **`Proven`** names the specific verified function(s) whose own rustdoc cites
+>   this invariant ID. Derived mechanically from the `///` block immediately
+>   above each `pub fn` in `crates/*/src/*_kernel.rs`. **Module-level `//!`
+>   headers are deliberately ignored** — they list every ID a file touches, and
+>   crediting a row from those is exactly the misattribution that put
+>   `I-NG1..I-NG17` in `verification/README.md` against a kernel covering only
+>   the non-contiguous `{NG6c,9,11,12,14,18,19,22,24,26,28}`.
+>   **73 of 117 rows** name a proven function.
+> - **`Enforced`** is populated *only* from the verified-status table below —
+>   **12 of 117 rows**. `—` means never checked, not "fine".
+>
+> A row reading `` `some_kernel::some_fn` `` in Proven and `—` in Enforced is
+> the characteristic shape of this whole problem: a proof exists, and nobody has
+> established that anything calls it.
 
 **Status**: Design intent. Enforcement status per row is UNVERIFIED unless
 listed in the verified-status section below.
 **Originally written**: 2026-04-25 (architect phase — "enforcement code still
 absent; implementer to wire").
 **Audited**: 2026-12-11 (partial — 40 of 137 rows read in depth).
+**Restructured**: 2026-12-12 (Proven/Enforced split — Phase 18b of
+`specs/implementation/enforcement-parity.md`).
 
 Every invariant from specs/invariants.md mapped to WHERE in the
 architecture it is intended to be enforced. Invariant without enforcement =
 violation — so an unverified row is an open question, not a reassurance.
+
+## Known coverage gaps in *this document*
+
+**The native-gateway family (`I-NG*`, ADR-042) has no section at all.** There is
+exactly one `I-NG` row in this file and it sits inside the verified-status table
+below (I-NG11). Meanwhile `crates/kiseki-proto/src/native_gateway_kernel.rs`
+proves 10 functions spanning `I-NG6c`, `I-NG9`, `I-NG11`, `I-NG12`, `I-NG14`,
+`I-NG18`, `I-NG19`, `I-NG22`, `I-NG24`, `I-NG26` and `I-NG28` — so an entire
+invariant family is Proven with no intended-enforcement row to check it against.
+Writing that section is Phase 22a work; until then the family is not merely
+unverified, it is unmapped.
+
+Row-count arithmetic, since the numbers in this file have been quoted
+inconsistently: **128** lines begin with `| I-`, of which **11** are the
+verified-status table and **117** are per-family data rows across 17 sections.
+Earlier text citing "137 rows" counted table headers and separators.
 
 ---
 
@@ -91,206 +130,206 @@ are triaged. Until then, treat them as UNVERIFIED like the rest.
 
 ## Log invariants
 
-| Invariant | Enforcement point | Mechanism |
-|---|---|---|
-| I-L1 (total order within shard) | `kiseki-log` Raft leader | Raft assigns monotonic sequence numbers |
-| I-L2 (durable on majority before ack) | `kiseki-log` Raft commit | openraft commit callback; no ack until majority persist |
-| I-L3 (delta immutable once committed) | `kiseki-log` storage layer | Append-only SSTable format; no mutation API |
-| I-L4 (GC requires all consumers advanced) | `kiseki-log` watermark-advance GC | ConsumerWatermarks checked; min(all watermarks) = GC boundary (deltas with `sequence < boundary` pruned; `== boundary` survives). Enforced at four points: `raft/state_machine.rs` prunes on every applied `AdvanceWatermark` (P3a — replicated, deterministic on all replicas); `raft_shard_store.rs` supervisor watermark round proposes min over EVERY voter's reported hydrator position (any missing voter skips the round); membership-add guard (`OpenRaftLogStore::guard_replica_add` + the `test_cluster.rs` add paths) refuses a NEW replica with `DeltaLogPruned` once boundary > 1 (a fresh replica's hydrator cannot replay pruned history — ADR-040 §D6.3); admin gRPC boundary (`kiseki-server/storage_admin.rs` SplitShard/MergeShards) fail-fast-refuses full-replay lifecycle ops with FAILED_PRECONDITION BEFORE the control-plane RecordSplit/RecordMerge mutates topology (no dangling shard group on refusal; the deep gates in `redistribute_upper_half` / `merge::copy_phase` remain as defense in depth). BDD: multi-node-raft.feature "SplitShard on a pruned delta log is refused" via the `/admin/test/shard/{id}/advance-watermark/{pos}` knob. |
-| I-L5 (composition visible only after chunks durable) | `kiseki-composition` write path | Finalize step gates visibility; chunks confirmed before delta commit |
-| I-L6 (hard shard ceiling) | `kiseki-log` shard monitor | Background task checks dimensions; triggers SplitShard |
-| I-L7 (header/payload structural separation) | `kiseki-log` + `kiseki-crypto` | DeltaHeader + DeltaPayload structs; compaction reads headers only |
-| I-L8 (cross-shard rename = EXDEV) | `kiseki-composition` rename handler | Check source/target shard; return EXDEV if different |
-| I-L9 (inline payload immutable after write) | `kiseki-log` delta storage | inline_threshold_bytes changes apply prospectively only; existing deltas untouched |
-| I-L10 (initial shard topology) | `kiseki-control` namespace creation | **ADR-033.** Two-phase creation: (1) create all N Raft groups, wait for quorum (rollback all on partial failure — ADV-033-1); (2) commit shard map atomically. `Creating` namespace state prevents partial-range coverage. Replaces `crates/kiseki-control/src/namespace.rs:64-67`. |
-| I-L11 (cluster ratio floor split trigger) | `kiseki-control` topology monitor | **ADR-033.** Background evaluator on topology-change events computes `shard_count / active_node_count` per namespace; if < `ratio_floor` (1.5), schedules auto-splits on largest shards until floor satisfied. Reuses I-L6 split mechanism. |
-| I-L12 (best-effort round-robin leader placement) | `kiseki-control` placement engine | **ADR-033.** On shard creation/split/merge: query namespace per-node leader counts, pick minimum, deterministic tie-break on lowest `NodeId`. Replaces `crates/kiseki-log/src/auto_split.rs:107` (leader inheritance bug). |
-| I-L13 (shard merge trigger) | `kiseki-control` merge candidate scanner | **ADR-034.** Periodic background scanner (5-min interval) evaluates adjacent shard pairs: combined utilization < 25% for merge interval (24h) AND post-merge ratio ≥ floor. At most one merge per namespace at a time. |
-| I-L14 (merge preserves total order) | `kiseki-log` merge protocol | **ADR-034.** Copy-then-cutover: interleave deltas by `hashed_key`; within same key, preserve per-shard sequence order by HLC. Cutover pause < 50ms. `ShardMerged` event records merge HLC for consumer switchover. |
-| I-L15 (persistent namespace shard map) | `kiseki-control` `NamespaceShardMapStore` + `kiseki-log` `AppendDelta` range check | **ADR-033.** Raft-replicated `NamespaceShardMap` with version counter. Atomic updates on create/split/merge. Gateway and client use pull-on-cache-miss via `GetNamespaceShardMap` RPC (tenant-authorized — ADV-033-9). `AppendDelta` validates `hashed_key ∈ [range_start, range_end)` and rejects with `KeyOutOfRange` (ADV-033-3) — this is the enforcement point that makes stale-cache routing safe. Replaces `crates/kiseki-control/src/namespace.rs:34` and `crates/kiseki-gateway/src/mem_gateway.rs:221`. |
+| Invariant | Intended enforcement point | Mechanism | Proven | Enforced |
+|---|---|---|---|---|
+| I-L1 (total order within shard) | `kiseki-log` Raft leader | Raft assigns monotonic sequence numbers | — | — |
+| I-L2 (durable on majority before ack) | `kiseki-log` Raft commit | openraft commit callback; no ack until majority persist | — | — |
+| I-L3 (delta immutable once committed) | `kiseki-log` storage layer | Append-only SSTable format; no mutation API | — | — |
+| I-L4 (GC requires all consumers advanced) | `kiseki-log` watermark-advance GC | ConsumerWatermarks checked; min(all watermarks) = GC boundary (deltas with `sequence < boundary` pruned; `== boundary` survives). Enforced at four points: `raft/state_machine.rs` prunes on every applied `AdvanceWatermark` (P3a — replicated, deterministic on all replicas); `raft_shard_store.rs` supervisor watermark round proposes min over EVERY voter's reported hydrator position (any missing voter skips the round); membership-add guard (`OpenRaftLogStore::guard_replica_add` + the `test_cluster.rs` add paths) refuses a NEW replica with `DeltaLogPruned` once boundary > 1 (a fresh replica's hydrator cannot replay pruned history — ADR-040 §D6.3); admin gRPC boundary (`kiseki-server/storage_admin.rs` SplitShard/MergeShards) fail-fast-refuses full-replay lifecycle ops with FAILED_PRECONDITION BEFORE the control-plane RecordSplit/RecordMerge mutates topology (no dangling shard group on refusal; the deep gates in `redistribute_upper_half` / `merge::copy_phase` remain as defense in depth). BDD: multi-node-raft.feature "SplitShard on a pruned delta log is refused" via the `/admin/test/shard/{id}/advance-watermark/{pos}` knob. | `shard_kernel::is_consumer_stalled`, `shard_kernel::is_delta_gc_eligible`, `view_pin_kernel::pin_protects_sequence` | — |
+| I-L5 (composition visible only after chunks durable) | `kiseki-composition` write path | Finalize step gates visibility; chunks confirmed before delta commit | — | — |
+| I-L6 (hard shard ceiling) | `kiseki-log` shard monitor | Background task checks dimensions; triggers SplitShard | `split_merge_kernel::should_split_3d` | — |
+| I-L7 (header/payload structural separation) | `kiseki-log` + `kiseki-crypto` | DeltaHeader + DeltaPayload structs; compaction reads headers only | — | — |
+| I-L8 (cross-shard rename = EXDEV) | `kiseki-composition` rename handler | Check source/target shard; return EXDEV if different | `split_merge_kernel::is_cross_shard_exdev` | — |
+| I-L9 (inline payload immutable after write) | `kiseki-log` delta storage | inline_threshold_bytes changes apply prospectively only; existing deltas untouched | — | — |
+| I-L10 (initial shard topology) | `kiseki-control` namespace creation | **ADR-033.** Two-phase creation: (1) create all N Raft groups, wait for quorum (rollback all on partial failure — ADV-033-1); (2) commit shard map atomically. `Creating` namespace state prevents partial-range coverage. Replaces `crates/kiseki-control/src/namespace.rs:64-67`. | `shard_topology_kernel::compute_initial_shards_u32`, `shard_topology_kernel::key_in_shard_range_u64`, `shard_topology_kernel::resolve_tenant_requested_shards` | — |
+| I-L11 (cluster ratio floor split trigger) | `kiseki-control` topology monitor | **ADR-033.** Background evaluator on topology-change events computes `shard_count / active_node_count` per namespace; if < `ratio_floor` (1.5), schedules auto-splits on largest shards until floor satisfied. Reuses I-L6 split mechanism. | `shard_topology_kernel::ratio_floor_satisfied_milli`, `split_merge_kernel::can_merge_adjacent_shards`, `split_merge_kernel::can_merge_post_ratio_milli` | — |
+| I-L12 (best-effort round-robin leader placement) | `kiseki-control` placement engine | **ADR-033.** On shard creation/split/merge: query namespace per-node leader counts, pick minimum, deterministic tie-break on lowest `NodeId`. Replaces `crates/kiseki-log/src/auto_split.rs:107` (leader inheritance bug). | `node_drain_kernel::node_is_voter_replacement_eligible`, `shard_topology_kernel::prefer_leader_candidate` | **UNBUILT** |
+| I-L13 (shard merge trigger) | `kiseki-control` merge candidate scanner | **ADR-034.** Periodic background scanner (5-min interval) evaluates adjacent shard pairs: combined utilization < 25% for merge interval (24h) AND post-merge ratio ≥ floor. At most one merge per namespace at a time. | `split_merge_kernel::can_merge_adjacent_shards`, `split_merge_kernel::can_merge_post_ratio_milli`, `split_merge_kernel::combined_under_quarter_ceiling` | **UNBUILT** |
+| I-L14 (merge preserves total order) | `kiseki-log` merge protocol | **ADR-034.** Copy-then-cutover: interleave deltas by `hashed_key`; within same key, preserve per-shard sequence order by HLC. Cutover pause < 50ms. `ShardMerged` event records merge HLC for consumer switchover. | `split_merge_kernel::merge_tiebreak_order_code` | — |
+| I-L15 (persistent namespace shard map) | `kiseki-control` `NamespaceShardMapStore` + `kiseki-log` `AppendDelta` range check | **ADR-033.** Raft-replicated `NamespaceShardMap` with version counter. Atomic updates on create/split/merge. Gateway and client use pull-on-cache-miss via `GetNamespaceShardMap` RPC (tenant-authorized — ADV-033-9). `AppendDelta` validates `hashed_key ∈ [range_start, range_end)` and rejects with `KeyOutOfRange` (ADV-033-3) — this is the enforcement point that makes stale-cache routing safe. Replaces `crates/kiseki-control/src/namespace.rs:34` and `crates/kiseki-gateway/src/mem_gateway.rs:221`. | `shard_topology_kernel::key_in_shard_range_u64` | — |
 
 ## Chunk invariants
 
-| Invariant | Enforcement point | Mechanism |
-|---|---|---|
-| I-C1 (chunks immutable) | `kiseki-chunk` write path | No update API; WriteChunk is create-or-dedup only |
-| I-C2 (no GC while refcount > 0) | `kiseki-log` Raft state machine + `cluster_chunk_state` apply path (Phase 16a); follower-ingress decrement forward in `mem_gateway` delete + `AppendForwarder::forward_decrement_chunk_refcount` → `LogService.DecrementChunkRefcount` (#111 delete half) | Refcount lives in the per-shard `cluster_chunk_state[(tenant_id, chunk_id)]` Raft table; ChunkAndDelta / IncrementChunkRefcount / DecrementChunkRefcount transitions are atomic with the composition delta they reference. The decrement is a Raft `client_write` (leader-only): a DELETE served by a non-leader node forwards it to the shard leader instead of dropping it (the pre-2026-06-11 silent-swallow leaked refcounts forever). Local `kiseki-chunk` GC sweep only fires once cluster_chunk_state.refcount hits 0 and the leader has fanned out DeleteFragment to every peer in the placement list. GH #241: a decrement applying BEFORE its chunk's create incorporation (ADR-047 async-ack window) parks in the SM's `pending_chunk_decrements` and drains inside `apply_new_chunks` when the row materializes — refcount 0 + tombstoned at birth, deterministic on every replica (the pre-fix no-op leaked the refcount permanently). |
-| I-C2b (no GC while retention hold) | `kiseki-chunk` GC process | Check retention_holds list before delete |
-| I-C3 (placement per affinity policy) | `kiseki-chunk` placement engine | Pool selection from view descriptor's affinity_pool |
-| I-C4 (EC per pool) | `kiseki-chunk` pool config | DurabilityStrategy on AffinityPool; applied at write time |
-| I-C5 (pool capacity thresholds) | `kiseki-chunk` placement engine | PoolHealth state machine; per-device-class thresholds; redirect within same class; ENOSPC at Full |
-| I-C6 (EC params immutable per pool) | `kiseki-chunk` pool config | SetPoolDurability applies to new chunks only; existing chunks retain original EC |
+| Invariant | Intended enforcement point | Mechanism | Proven | Enforced |
+|---|---|---|---|---|
+| I-C1 (chunks immutable) | `kiseki-chunk` write path | No update API; WriteChunk is create-or-dedup only | — | — |
+| I-C2 (no GC while refcount > 0) | `kiseki-log` Raft state machine + `cluster_chunk_state` apply path (Phase 16a); follower-ingress decrement forward in `mem_gateway` delete + `AppendForwarder::forward_decrement_chunk_refcount` → `LogService.DecrementChunkRefcount` (#111 delete half) | Refcount lives in the per-shard `cluster_chunk_state[(tenant_id, chunk_id)]` Raft table; ChunkAndDelta / IncrementChunkRefcount / DecrementChunkRefcount transitions are atomic with the composition delta they reference. The decrement is a Raft `client_write` (leader-only): a DELETE served by a non-leader node forwards it to the shard leader instead of dropping it (the pre-2026-06-11 silent-swallow leaked refcounts forever). Local `kiseki-chunk` GC sweep only fires once cluster_chunk_state.refcount hits 0 and the leader has fanned out DeleteFragment to every peer in the placement list. GH #241: a decrement applying BEFORE its chunk's create incorporation (ADR-047 async-ack window) parks in the SM's `pending_chunk_decrements` and drains inside `apply_new_chunks` when the row materializes — refcount 0 + tombstoned at birth, deterministic on every replica (the pre-fix no-op leaked the refcount permanently). | `tenant_policy_kernel::can_gc_chunk_with_hold` | — |
+| I-C2b (no GC while retention hold) | `kiseki-chunk` GC process | Check retention_holds list before delete | `key_epoch_dedup_kernel::can_shred_with_compliance`, `tenant_policy_kernel::can_gc_chunk_with_hold` | **UNBUILT** |
+| I-C3 (placement per affinity policy) | `kiseki-chunk` placement engine | Pool selection from view descriptor's affinity_pool | `crush_placement_kernel::classify_write_band_code`, `crush_placement_kernel::effective_pool_inline_threshold` | — |
+| I-C4 (EC per pool) | `kiseki-chunk` pool config | DurabilityStrategy on AffinityPool; applied at write time | `crush_placement_kernel::can_change_pool_durability` | — |
+| I-C5 (pool capacity thresholds) | `kiseki-chunk` placement engine | PoolHealth state machine; per-device-class thresholds; redirect within same class; ENOSPC at Full | — | — |
+| I-C6 (EC params immutable per pool) | `kiseki-chunk` pool config | SetPoolDurability applies to new chunks only; existing chunks retain original EC | `crush_placement_kernel::can_change_pool_durability` | — |
 
 ## Device invariants (ADR-024)
 
-| Invariant | Enforcement point | Mechanism |
-|---|---|---|
-| I-D1 (auto-repair on device failure) | `kiseki-chunk` repair subsystem (intra-node) + `kiseki-chunk-cluster` fabric fetch fallback (cross-node, Phase 16a) | Device failure event → identify affected chunks → EC reconstruct → re-place. Phase 16a adds: missing local fragment on read → ClusteredChunkStore walks the placement list and calls `GetFragment` on a healthy peer; the chunk is served degraded rather than failing the read. The 16b repair scrub then re-replicates back to a healthy device. |
-| I-D2 (device state transitions audited) | `kiseki-server` device monitor | State change → audit event to cluster audit shard with timestamp, reason, admin |
-| I-D3 (auto-evacuation on SMART/sectors) | `kiseki-server` device monitor | SMART wear >90% (SSD) or >100 bad sectors (HDD) → background evacuation |
-| I-D4 (EC fragments on distinct devices) | `kiseki-chunk` CRUSH placement | hash(chunk_id, frag_idx) → device; distinct-device constraint enforced |
-| I-D5 (RemoveDevice requires evacuated) | `StorageAdminService` RPC handler | Precondition check: reject if device state ≠ Removed |
+| Invariant | Intended enforcement point | Mechanism | Proven | Enforced |
+|---|---|---|---|---|
+| I-D1 (auto-repair on device failure) | `kiseki-chunk` repair subsystem (intra-node) + `kiseki-chunk-cluster` fabric fetch fallback (cross-node, Phase 16a) | Device failure event → identify affected chunks → EC reconstruct → re-place. Phase 16a adds: missing local fragment on read → ClusteredChunkStore walks the placement list and calls `GetFragment` on a healthy peer; the chunk is served degraded rather than failing the read. The 16b repair scrub then re-replicates back to a healthy device. | — | — |
+| I-D2 (device state transitions audited) | `kiseki-server` device monitor | State change → audit event to cluster audit shard with timestamp, reason, admin | `crush_placement_kernel::device_transition_valid` | — |
+| I-D3 (auto-evacuation on SMART/sectors) | `kiseki-server` device monitor | SMART wear >90% (SSD) or >100 bad sectors (HDD) → background evacuation | — | — |
+| I-D4 (EC fragments on distinct devices) | `kiseki-chunk` CRUSH placement | hash(chunk_id, frag_idx) → device; distinct-device constraint enforced | `crush_placement_kernel::can_place_fragments`, `crush_placement_kernel::lift_removed_device_slot` | — |
+| I-D5 (RemoveDevice requires evacuated) | `StorageAdminService` RPC handler | Precondition check: reject if device state ≠ Removed | `crush_placement_kernel::can_remove_device_state`, `crush_placement_kernel::device_transition_valid` | **UNBUILT** |
 
 ## Composition invariants
 
-| Invariant | Enforcement point | Mechanism |
-|---|---|---|
-| I-X1 (composition belongs to one tenant) | `kiseki-composition` create | tenant_id set at creation; immutable |
-| I-X2 (chunks respect dedup policy) | `kiseki-crypto` ChunkId derivation | derive_chunk_id checks DedupPolicy; sha256 or HMAC |
-| I-X3 (reconstructible from deltas) | `kiseki-log` + `kiseki-composition` | Composition state = replay of shard deltas; no out-of-band state |
+| Invariant | Intended enforcement point | Mechanism | Proven | Enforced |
+|---|---|---|---|---|
+| I-X1 (composition belongs to one tenant) | `kiseki-composition` create | tenant_id set at creation; immutable | — | — |
+| I-X2 (chunks respect dedup policy) | `kiseki-crypto` ChunkId derivation | derive_chunk_id checks DedupPolicy; sha256 or HMAC | `key_epoch_dedup_kernel::dedup_mode_admissible` | — |
+| I-X3 (reconstructible from deltas) | `kiseki-log` + `kiseki-composition` | Composition state = replay of shard deltas; no out-of-band state | — | — |
 
 ## View invariants
 
-| Invariant | Enforcement point | Mechanism |
-|---|---|---|
-| I-V1 (derivable from shards alone) | `kiseki-view` rebuild | rebuild_view replays from position 0; no external deps |
-| I-V2 (consistent prefix up to watermark) | `kiseki-view` stream processor | Sequential delta consumption; watermark tracks position |
-| I-V3 (cross-view consistency per protocol) | `kiseki-view` + `kiseki-gateway-*` | ViewDescriptor.consistency enforced by stream processor tick rate |
-| I-V4 (MVCC pin TTL) | `kiseki-view` pin manager | Background reaper expires pins past TTL |
+| Invariant | Intended enforcement point | Mechanism | Proven | Enforced |
+|---|---|---|---|---|
+| I-V1 (derivable from shards alone) | `kiseki-view` rebuild | rebuild_view replays from position 0; no external deps | `view_pin_kernel::next_view_state_on_advance` | — |
+| I-V2 (consistent prefix up to watermark) | `kiseki-view` stream processor | Sequential delta consumption; watermark tracks position | `view_pin_kernel::next_view_state_on_advance`, `view_pin_kernel::next_view_watermark` | — |
+| I-V3 (cross-view consistency per protocol) | `kiseki-view` + `kiseki-gateway-*` | ViewDescriptor.consistency enforced by stream processor tick rate | `view_pin_kernel::is_within_staleness_bound` | — |
+| I-V4 (MVCC pin TTL) | `kiseki-view` pin manager | Background reaper expires pins past TTL | `view_pin_kernel::clamp_pin_ttl_ms`, `view_pin_kernel::is_pin_expired`, `view_pin_kernel::pin_protects_sequence` | — |
 
 ## Tenant invariants
 
-| Invariant | Enforcement point | Mechanism |
-|---|---|---|
-| I-T1 (full tenant isolation) | `kiseki-gateway-*` + `kiseki-client` auth + `kiseki-chunk-cluster` (Phase 16a) | mTLS cert validation; tenant_id checked on every request. Phase 16a adds two layers: (1) the `cluster_chunk_state` Raft table is keyed by `(tenant_id, chunk_id)` so cross-tenant dedup cannot leak refcount inference between tenants; (2) the SAN-role interceptor on `ClusterChunkService` rejects `spiffe://cluster/org/<uuid>` tenant certs with PermissionDenied, blocking the leaked-tenant-cert exfil path. |
-| I-T2 (quota enforcement) | `control/pkg/policy` + gateway/client | Quota check before write; reject with QuotaExceeded |
-| I-T3 (tenant keys not accessible to others) | `kiseki-crypto` + process isolation | Separate processes per tenant (ADR-012); mlock on key material |
-| I-T4 (cluster admin needs approval) | `control/pkg/iam` | AccessRequest workflow; deny by default |
-| I-T4c (pool mods audited to tenant) | `StorageAdminService` + `kiseki-audit` | Pool modifications logged to affected tenant's audit shard |
+| Invariant | Intended enforcement point | Mechanism | Proven | Enforced |
+|---|---|---|---|---|
+| I-T1 (full tenant isolation) | `kiseki-gateway-*` + `kiseki-client` auth + `kiseki-chunk-cluster` (Phase 16a) | mTLS cert validation; tenant_id checked on every request. Phase 16a adds two layers: (1) the `cluster_chunk_state` Raft table is keyed by `(tenant_id, chunk_id)` so cross-tenant dedup cannot leak refcount inference between tenants; (2) the SAN-role interceptor on `ClusterChunkService` rejects `spiffe://cluster/org/<uuid>` tenant certs with PermissionDenied, blocking the leaked-tenant-cert exfil path. | `tenant_policy_kernel::is_same_tenant_u128` | — |
+| I-T2 (quota enforcement) | `control/pkg/policy` + gateway/client | Quota check before write; reject with QuotaExceeded | `tenant_policy_kernel::quota_child_within_parent`, `tenant_policy_kernel::quota_op_admitted` | — |
+| I-T3 (tenant keys not accessible to others) | `kiseki-crypto` + process isolation | Separate processes per tenant (ADR-012); mlock on key material | — | — |
+| I-T4 (cluster admin needs approval) | `control/pkg/iam` | AccessRequest workflow; deny by default | `tenant_policy_kernel::access_grant_is_active`, `tenant_policy_kernel::access_request_transition_valid` | — |
+| I-T4c (pool mods audited to tenant) | `StorageAdminService` + `kiseki-audit` | Pool modifications logged to affected tenant's audit shard | — | — |
 
 ## Encryption invariants
 
-| Invariant | Enforcement point | Mechanism |
-|---|---|---|
-| I-K1 (no plaintext at rest) | `kiseki-crypto` encrypt_chunk | Called before any write to disk; no bypass path |
-| I-K2 (no plaintext on wire) | `kiseki-transport` TLS + `kiseki-crypto` | All transport encrypted; chunk data encrypted before send |
-| I-K3 (delta payloads encrypted) | `kiseki-composition` → `kiseki-crypto` | Payload encrypted before AppendDelta; header in clear |
-| I-K4 (system enforces without plaintext) | Architecture-wide | System operates on hashed_keys, chunk_ids, refcounts — never decrypts |
-| I-K5 (crypto-shred renders unreadable) | `kiseki-keymanager` crypto_shred | KEK destroyed + invalidation broadcast (ADR-011) |
-| I-K6 (rotation preserves old access) | `kiseki-keymanager` epoch mgmt | Old epoch master keys retained during rotation window |
-| I-K7 (authenticated encryption) | `kiseki-crypto` AEAD | AES-256-GCM (FIPS); no unauthenticated mode |
-| I-K8 (keys never logged/printed) | `kiseki-crypto` + zeroize | zeroize::Zeroizing wrapper; keys excluded from Debug/Display |
-| I-K9 (compliance floor on staleness) | `kiseki-view` + `control/pkg/policy` | Effective staleness = max(view_pref, compliance_floor) |
-| I-K10 (chunk ID derivation per policy) | `kiseki-crypto` derive_chunk_id | DedupPolicy enum selects sha256 vs HMAC |
-| I-K11 (tenant KMS loss = data loss) | `kiseki-keymanager` | No escrow. Documentation in deployment guide. |
-| I-K12 (system key manager HA) | `kiseki-keyserver` binary | Dedicated Raft group (ADR-007) |
-| I-K13 (mTLS auth) | `kiseki-transport` + Cluster CA | TLS handshake validates cert chain to Cluster CA |
-| I-K14 (compression off by default) | `kiseki-chunk` + `control/pkg/policy` | Compression flag per tenant; default false; compliance can prohibit |
+| Invariant | Intended enforcement point | Mechanism | Proven | Enforced |
+|---|---|---|---|---|
+| I-K1 (no plaintext at rest) | `kiseki-crypto` encrypt_chunk | Called before any write to disk; no bypass path | — | — |
+| I-K2 (no plaintext on wire) | `kiseki-transport` TLS + `kiseki-crypto` | All transport encrypted; chunk data encrypted before send | — | — |
+| I-K3 (delta payloads encrypted) | `kiseki-composition` → `kiseki-crypto` | Payload encrypted before AppendDelta; header in clear | — | — |
+| I-K4 (system enforces without plaintext) | Architecture-wide | System operates on hashed_keys, chunk_ids, refcounts — never decrypts | — | — |
+| I-K5 (crypto-shred renders unreadable) | `kiseki-keymanager` crypto_shred | KEK destroyed + invalidation broadcast (ADR-011) | `key_epoch_dedup_kernel::can_shred_with_compliance`, `key_epoch_dedup_kernel::epoch_admissible_in_window`, `tenant_policy_kernel::can_gc_chunk_with_hold` | — |
+| I-K6 (rotation preserves old access) | `kiseki-keymanager` epoch mgmt | Old epoch master keys retained during rotation window | `key_epoch_dedup_kernel::epoch_admissible_in_window`, `key_epoch_dedup_kernel::next_rotated_epoch`, `key_epoch_dedup_kernel::rewrap_progress_is_done`, `key_epoch_dedup_kernel::rewrap_ready_for_atomic_switch` | — |
+| I-K7 (authenticated encryption) | `kiseki-crypto` AEAD | AES-256-GCM (FIPS); no unauthenticated mode | — | — |
+| I-K8 (keys never logged/printed) | `kiseki-crypto` + zeroize | zeroize::Zeroizing wrapper; keys excluded from Debug/Display | — | — |
+| I-K9 (compliance floor on staleness) | `kiseki-view` + `control/pkg/policy` | Effective staleness = max(view_pref, compliance_floor) | `tenant_policy_kernel::effective_staleness_ms`, `view_pin_kernel::is_within_staleness_bound` | — |
+| I-K10 (chunk ID derivation per policy) | `kiseki-crypto` derive_chunk_id | DedupPolicy enum selects sha256 vs HMAC | `key_epoch_dedup_kernel::dedup_mode_admissible` | — |
+| I-K11 (tenant KMS loss = data loss) | `kiseki-keymanager` | No escrow. Documentation in deployment guide. | — | — |
+| I-K12 (system key manager HA) | `kiseki-keyserver` binary | Dedicated Raft group (ADR-007) | — | — |
+| I-K13 (mTLS auth) | `kiseki-transport` + Cluster CA | TLS handshake validates cert chain to Cluster CA | — | — |
+| I-K14 (compression off by default) | `kiseki-chunk` + `control/pkg/policy` | Compression flag per tenant; default false; compliance can prohibit | `tenant_policy_kernel::compression_allowed` | — |
 
 ## Time invariants
 
-| Invariant | Enforcement point | Mechanism |
-|---|---|---|
-| I-T5 (HLC for ordering) | `kiseki-common` HLC impl | All delta timestamps use HLC; no wall-clock ordering decisions |
-| I-T6 (clock quality reporting) | `kiseki-common` + node health | ClockQuality reported in node heartbeat; Unsync flagged |
-| I-T7 (intra-shard Raft, cross-shard HLC) | `kiseki-log` + `kiseki-common` | Raft sequence within shard; HLC in delta timestamps for cross-shard |
+| Invariant | Intended enforcement point | Mechanism | Proven | Enforced |
+|---|---|---|---|---|
+| I-T5 (HLC for ordering) | `kiseki-common` HLC impl | All delta timestamps use HLC; no wall-clock ordering decisions | `time_kernel::hlc_tick_logical`, `time_kernel::hlc_tick_phys` | — |
+| I-T6 (clock quality reporting) | `kiseki-common` + node health | ClockQuality reported in node heartbeat; Unsync flagged | `time_kernel::classify_skew_code`, `time_kernel::should_refuse_skew_writes` | — |
+| I-T7 (intra-shard Raft, cross-shard HLC) | `kiseki-log` + `kiseki-common` | Raft sequence within shard; HLC in delta timestamps for cross-shard | — | — |
 
 ## Authentication invariants
 
-| Invariant | Enforcement point | Mechanism |
-|---|---|---|
-| I-Auth1 (mTLS on data fabric) | `kiseki-transport` TLS config | Require client cert; validate against Cluster CA |
-| I-Auth2 (optional tenant IdP) | `kiseki-gateway-*` auth middleware | Second-stage validation if tenant config specifies IdP |
-| I-Auth3 (SPIFFE alternative) | `kiseki-transport` SVID validation | Accept SPIFFE SVIDs as alternative to raw mTLS certs |
-| I-Auth4 (cluster admin on control network) | `control/cmd/kiseki-control` | gRPC server binds to management network only |
+| Invariant | Intended enforcement point | Mechanism | Proven | Enforced |
+|---|---|---|---|---|
+| I-Auth1 (mTLS on data fabric) | `kiseki-transport` TLS config | Require client cert; validate against Cluster CA | `spiffe_san_kernel::spiffe_domain_and_path_nonempty` | — |
+| I-Auth2 (optional tenant IdP) | `kiseki-gateway-*` auth middleware | Second-stage validation if tenant config specifies IdP | — | — |
+| I-Auth3 (SPIFFE alternative) | `kiseki-transport` SVID validation | Accept SPIFFE SVIDs as alternative to raw mTLS certs | `spiffe_san_kernel::spiffe_domain_and_path_nonempty` | — |
+| I-Auth4 (cluster admin on control network) | `control/cmd/kiseki-control` | gRPC server binds to management network only | `tenant_policy_kernel::access_request_transition_valid` | — |
 
 ## Audit invariants
 
-| Invariant | Enforcement point | Mechanism |
-|---|---|---|
-| I-A1 (append-only, immutable) | `kiseki-audit` | Append-only Raft shard; no mutation API |
-| I-A2 (tenant export coherent) | `control/pkg/audit` | Filter pipeline: tenant events + system event filter |
-| I-A3 (cluster admin: tenant-anonymous) | `control/pkg/audit` | Anonymization layer on system metrics export |
-| I-A4 (audit log is GC consumer) | `kiseki-log` + `kiseki-audit` | Audit watermark tracked per tenant audit shard (ADR-009) |
-| I-A6 (tuning changes audited) | `StorageAdminService` | SetTuningParams → TuningParameterChanged event to cluster audit shard |
+| Invariant | Intended enforcement point | Mechanism | Proven | Enforced |
+|---|---|---|---|---|
+| I-A1 (append-only, immutable) | `kiseki-audit` | Append-only Raft shard; no mutation API | `audit_policy_kernel::next_audit_sequence` | — |
+| I-A2 (tenant export coherent) | `control/pkg/audit` | Filter pipeline: tenant events + system event filter | `audit_policy_kernel::include_in_tenant_export` | — |
+| I-A3 (cluster admin: tenant-anonymous) | `control/pkg/audit` | Anonymization layer on system metrics export | `audit_policy_kernel::visible_in_cluster_admin_view` | — |
+| I-A4 (audit log is GC consumer) | `kiseki-log` + `kiseki-audit` | Audit watermark tracked per tenant audit shard (ADR-009) | `audit_policy_kernel::audit_consumer_allows_delta_gc`, `shard_kernel::is_delta_gc_eligible` | **UNBUILT** |
+| I-A6 (tuning changes audited) | `StorageAdminService` | SetTuningParams → TuningParameterChanged event to cluster audit shard | — | — |
 
 ## Operational invariants
 
-| Invariant | Enforcement point | Mechanism |
-|---|---|---|
-| I-O1 (shard split doesn't block writes) | `kiseki-log` split handler | Write buffer for new key range during split |
-| I-O2 (compaction never decrypts) | `kiseki-log` compaction | Reads DeltaHeader only; DeltaPayload carried as opaque bytes |
-| I-O3 (stream processors cache tenant key) | `kiseki-view` stream processor | CachedTenantKey with TTL in stream processor state |
-| I-O4 (client discovery without control plane) | `kiseki-client` + `kiseki-server` discovery responder | Seed-based discovery on data fabric (ADR-008) |
-| I-O5 (compaction trusts hash, explicit reconstruction) | `kiseki-log` compaction + verify command | Normal: merge by hashed_key. Verify: decrypt + re-hash with tenant key |
-| I-O6 (maintenance mode = read-only) | `kiseki-log` shard state machine | ShardState::Maintenance rejects AppendDelta |
+| Invariant | Intended enforcement point | Mechanism | Proven | Enforced |
+|---|---|---|---|---|
+| I-O1 (shard split doesn't block writes) | `kiseki-log` split handler | Write buffer for new key range during split | — | — |
+| I-O2 (compaction never decrypts) | `kiseki-log` compaction | Reads DeltaHeader only; DeltaPayload carried as opaque bytes | `split_merge_kernel::merge_tiebreak_order_code` | — |
+| I-O3 (stream processors cache tenant key) | `kiseki-view` stream processor | CachedTenantKey with TTL in stream processor state | — | — |
+| I-O4 (client discovery without control plane) | `kiseki-client` + `kiseki-server` discovery responder | Seed-based discovery on data fabric (ADR-008) | — | — |
+| I-O5 (compaction trusts hash, explicit reconstruction) | `kiseki-log` compaction + verify command | Normal: merge by hashed_key. Verify: decrypt + re-hash with tenant key | `split_merge_kernel::merge_tiebreak_order_code` | — |
+| I-O6 (maintenance mode = read-only) | `kiseki-log` shard state machine | ShardState::Maintenance rejects AppendDelta | `shard_kernel::shard_code_accepts_writes` | — |
 
 ## Node lifecycle invariants (ADR-035)
 
-| Invariant | Enforcement point | Mechanism |
-|---|---|---|
-| I-N1 (node state machine) | `kiseki-control` node registry + health monitor | **ADR-035.** `NodeRecord` with 5 states `{Active, Degraded, Failed, Draining, Evicted}` stored in control plane Raft group. Automatic: Active↔Degraded (device/SMART/error triggers), Active/Degraded→Failed (heartbeat timeout), Failed→Active (recovery). Operator: *→Draining (`DrainNode`), Draining→Active (`CancelDrain`). Evicted is terminal. RPCs: `DrainNode`, `CancelDrain`, `ListNodes`, `GetNodeStatus`. |
-| I-N2 (leadership transfer before evict) | `kiseki-control` drain orchestrator + `kiseki-raft` | **ADR-035 §3 Phase 1.** Orchestrator iterates shards led by draining node, calls openraft `trigger_transfer_leader()` to new leader selected per I-L12. Uses existing `kiseki-raft/src/membership.rs` primitives. |
-| I-N3 (voter replacement preserves RF) | `kiseki-control` drain orchestrator + `kiseki-raft` | **ADR-035 §3 Phase 2.** Per shard: AddLearner → catch up → PromoteVoter → RemoveVoter(draining). Voter count is RF+1 during promotion, never below RF. Bounded concurrency per I-SF4. |
-| I-N4 (drain refused at RF floor) | `kiseki-control` drain validator | **ADR-035 §3 Pre-check.** For every shard, simulate post-drain voter set; reject with `DrainRefused` if any shard cannot find a replacement host. No state change on refusal. |
-| I-N5 (re-replication completes before evict) | `kiseki-control` drain orchestrator | **ADR-035 §3 Phase 3.** `DrainProgress` tracks per-shard completion; Draining → Evicted only when all shards complete. Crash-safe: progress persisted in control plane Raft (§6). |
-| I-N6 (audit transitions) | `kiseki-control` + `kiseki-audit` | **ADR-035 §5.** Events: `NodeDrainRequested`, `NodeDrainRefused`, `NodeDrainCancelled`, `NodeLeadershipTransferred`, `NodeVoterReplaced`, `NodeEvicted`. All include admin identity and timestamp. |
-| I-N7 (drain cancellation) | `kiseki-control` drain orchestrator | **ADR-035 §4.** `CancelDrain` RPC: aborts pending replacements, transitions Draining → Active. Completed voter replacements are NOT rolled back (architect confirmed A-N7 — no-rollback is the correct safe behavior). |
+| Invariant | Intended enforcement point | Mechanism | Proven | Enforced |
+|---|---|---|---|---|
+| I-N1 (node state machine) | `kiseki-control` node registry + health monitor | **ADR-035.** `NodeRecord` with 5 states `{Active, Degraded, Failed, Draining, Evicted}` stored in control plane Raft group. Automatic: Active↔Degraded (device/SMART/error triggers), Active/Degraded→Failed (heartbeat timeout), Failed→Active (recovery). Operator: *→Draining (`DrainNode`), Draining→Active (`CancelDrain`). Evicted is terminal. RPCs: `DrainNode`, `CancelDrain`, `ListNodes`, `GetNodeStatus`. | `node_drain_kernel::node_accepts_new_leadership`, `node_drain_kernel::node_state_transition_valid` | **PARTIAL** |
+| I-N2 (leadership transfer before evict) | `kiseki-control` drain orchestrator + `kiseki-raft` | **ADR-035 §3 Phase 1.** Orchestrator iterates shards led by draining node, calls openraft `trigger_transfer_leader()` to new leader selected per I-L12. Uses existing `kiseki-raft/src/membership.rs` primitives. | `node_drain_kernel::can_evict_draining_node`, `node_drain_kernel::node_accepts_new_leadership` | — |
+| I-N3 (voter replacement preserves RF) | `kiseki-control` drain orchestrator + `kiseki-raft` | **ADR-035 §3 Phase 2.** Per shard: AddLearner → catch up → PromoteVoter → RemoveVoter(draining). Voter count is RF+1 during promotion, never below RF. Bounded concurrency per I-SF4. | `node_drain_kernel::can_promote_caught_up_learner`, `node_drain_kernel::node_is_voter_replacement_eligible` | **UNBUILT** |
+| I-N4 (drain refused at RF floor) | `kiseki-control` drain validator | **ADR-035 §3 Pre-check.** For every shard, simulate post-drain voter set; reject with `DrainRefused` if any shard cannot find a replacement host. No state change on refusal. | `node_drain_kernel::can_drain_node`, `node_drain_kernel::node_is_voter_replacement_eligible` | — |
+| I-N5 (re-replication completes before evict) | `kiseki-control` drain orchestrator | **ADR-035 §3 Phase 3.** `DrainProgress` tracks per-shard completion; Draining → Evicted only when all shards complete. Crash-safe: progress persisted in control plane Raft (§6). | `node_drain_kernel::can_evict_draining_node`, `node_drain_kernel::migration_within_concurrency_cap` | **PARTIAL** |
+| I-N6 (audit transitions) | `kiseki-control` + `kiseki-audit` | **ADR-035 §5.** Events: `NodeDrainRequested`, `NodeDrainRefused`, `NodeDrainCancelled`, `NodeLeadershipTransferred`, `NodeVoterReplaced`, `NodeEvicted`. All include admin identity and timestamp. | — | — |
+| I-N7 (drain cancellation) | `kiseki-control` drain orchestrator | **ADR-035 §4.** `CancelDrain` RPC: aborts pending replacements, transitions Draining → Active. Completed voter replacements are NOT rolled back (architect confirmed A-N7 — no-rollback is the correct safe behavior). | `node_drain_kernel::node_state_transition_valid` | — |
 
 ## Consistency invariants
 
-| Invariant | Enforcement point | Mechanism |
-|---|---|---|
-| I-CS1 (CP for writes) | `kiseki-log` Raft | Raft majority required for commit |
-| I-CS2 (bounded staleness for reads) | `kiseki-view` stream processor | Staleness check on materialization tick |
-| I-CS3 (federated sites eventually consistent) | `control/pkg/federation` | Async replication; no cross-site Raft |
+| Invariant | Intended enforcement point | Mechanism | Proven | Enforced |
+|---|---|---|---|---|
+| I-CS1 (CP for writes) | `kiseki-log` Raft | Raft majority required for commit | — | — |
+| I-CS2 (bounded staleness for reads) | `kiseki-view` stream processor | Staleness check on materialization tick | `tenant_policy_kernel::effective_staleness_ms`, `view_pin_kernel::is_within_staleness_bound` | — |
+| I-CS3 (federated sites eventually consistent) | `control/pkg/federation` | Async replication; no cross-site Raft | — | — |
 
 ## Integrity invariants
 
-| Invariant | Enforcement point | Mechanism |
-|---|---|---|
-| I-O5 (trust hash, explicit reconstruction) | `kiseki-log` + `kiseki-crypto` | Compaction: hashed_key ordering. Verify: tenant-key-decrypt + re-hash |
-| I-K11 (tenant KMS loss unrecoverable) | Documentation + audit trail | No code enforcement — by design |
+| Invariant | Intended enforcement point | Mechanism | Proven | Enforced |
+|---|---|---|---|---|
+| I-O5 (trust hash, explicit reconstruction) | `kiseki-log` + `kiseki-crypto` | Compaction: hashed_key ordering. Verify: tenant-key-decrypt + re-hash | `split_merge_kernel::merge_tiebreak_order_code` | — |
+| I-K11 (tenant KMS loss unrecoverable) | Documentation + audit trail | No code enforcement — by design | — | — |
 
 ## Workflow advisory invariants (ADR-020 — architect will refine)
 
-| Invariant | Enforcement point | Mechanism |
-|---|---|---|
-| I-WA1 (hints advisory only) | all data-path crates + `kiseki-advisory` | Data-path operations receive `Option<&OperationAdvisory>` (shared type from `kiseki-common`) and use it only for tuning preferences. Property test at Phase 11.5 exit: outcome equivalence with/without the bundle, byte-for-byte on durability/refcount/encryption outputs. |
-| I-WA2 (advisory isolated from data path) | `kiseki-advisory` runtime + `kiseki-server` wiring | Separate tokio runtime with own thread pool (ADR-021 §1); separate gRPC listener; `AdvisoryLookup` is a bounded-deadline (≤500 µs) snapshot-read that returns `None` on miss/timeout/unavailable; no data-path Cargo dependency on `kiseki-advisory` enforced by crate layout (ADR-021 §2). |
-| I-WA3 (workflow scoped to workload) | `kiseki-advisory` session manager + mTLS validator | WorkflowSession binds to mTLS peer identity at DeclareWorkflow; every subsequent op checks identity match |
-| I-WA4 (client_id pinned per process) | `kiseki-client` startup + `kiseki-advisory` registrar | client_id = CSPRNG(≥128 bits) generated at process start; registrar binds `(client_id, mTLS identity)` at first use and rejects re-registration or identity-mismatch |
-| I-WA5 (telemetry scoped + k-anonymous) | `kiseki-advisory` telemetry emitter | Ownership check before any metric computation; aggregator applies k-anonymity ≥5 over neighbour workloads before exposure |
-| I-WA6 (telemetry/hint not existence oracle) | `kiseki-advisory` ingress | Ownership check runs before hint/telemetry processing; unauthorized-target and absent-target both return `SCOPE_NOT_FOUND` (application code) mapped to gRPC status `NOT_FOUND` (5); response shape, payload size, and latency are bucketed uniformly (ADR-021 §8); integration test at Phase 11.5 exit compares status-code and latency distributions |
-| I-WA7 (hint budgets hierarchical) | `control/pkg/policy` + `kiseki-advisory` budget enforcer | Policy pipeline computes effective budget = min across levels; budget-exceeded → throttle + audit, local to offending workload |
-| I-WA8 (advisory operations audited, batching allowed) | `kiseki-advisory` → `kiseki-audit` | Lifecycle + policy-violation events emitted per occurrence; `hint-accepted` and `hint-throttled` MAY be batched with per-second per-(workflow_id, reason) sampling guarantee and exact per-second counts preserved |
-| I-WA9 (placement server-authoritative) | `kiseki-chunk` placement engine | Hint read as preference only; engine decision ordered: policy > durability > retention > hint |
-| I-WA10 (opaque correlation IDs) | `kiseki-advisory` id generator | ≥128-bit CSPRNG; per-workload namespace; GC on End/TTL; handle treated as capability-reference validated by mTLS every call |
-| I-WA11 (restricted advisory target fields) | `kiseki-advisory` schema + serde | Protobuf schema admits only enums, numeric metrics, and caller-owned opaque references (composition_id, view_id, workflow_id); shard_id, log_position, chunk_id, dedup_hash, node_id, device_id, rack_label are rejected at schema-validation with `forbidden_target_field`; lint rule on proto enforces at compile time |
-| I-WA12 (opt-out with enabled/draining/disabled) | `control/pkg/policy` + `kiseki-advisory` gate | State machine per scope (org/project/workload, cluster-wide): enabled → draining (reject new Declare, continue existing) → disabled (audit-end active, reject all); all transitions audited; data path unaffected in every state |
-| I-WA13 (phase monotonic, bounded) | `kiseki-advisory` session manager | phase_id strict-increase check; ring buffer of last-K phases; older phases → aggregate audit summary |
-| I-WA14 (hints don't extend capability) | All data-path crates | Authorisation, quota, and retention checks run before consulting `OperationAdvisory`; the bundle only tunes parameters within the already-authorized outcome space. Enforced by code-review + per-crate property test in Phase 11.5. |
-| I-WA15 (no covert channel via latency/size) | `kiseki-advisory` responder | Rejection path emits response after fixed delay bucket; telemetry messages padded to bucketed sizes; property test compares distributions |
-| I-WA16 (hint payload size bound) | `kiseki-advisory` ingress | Per-hint schema validator: prefetch-tuple cap from policy (default 4096, max 16384); 4 KiB hard cap for other hint types; oversize → `hint_too_large` + audit |
-| I-WA17 (declare-rate bound) | `kiseki-advisory` session manager + `control/pkg/policy` | Token-bucket rate limiter per `(workload_id)` at default 10/s; exceed → `declare_rate_exceeded` + audit |
-| I-WA18 (prospective policy application) | `kiseki-advisory` session manager | Snapshot effective policy at `DeclareWorkflow` into the workflow record; `PhaseAdvance` re-validates against current policy; revocation → `profile_revoked` / `priority_revoked`; active telemetry subscriptions re-evaluated on policy narrowing, terminated with `SUBSCRIPTION_REVOKED` StreamWarning |
+| Invariant | Intended enforcement point | Mechanism | Proven | Enforced |
+|---|---|---|---|---|
+| I-WA1 (hints advisory only) | all data-path crates + `kiseki-advisory` | Data-path operations receive `Option<&OperationAdvisory>` (shared type from `kiseki-common`) and use it only for tuning preferences. Property test at Phase 11.5 exit: outcome equivalence with/without the bundle, byte-for-byte on durability/refcount/encryption outputs. | `advisory_policy_kernel::hint_within_capability_bounds` | — |
+| I-WA2 (advisory isolated from data path) | `kiseki-advisory` runtime + `kiseki-server` wiring | Separate tokio runtime with own thread pool (ADR-021 §1); separate gRPC listener; `AdvisoryLookup` is a bounded-deadline (≤500 µs) snapshot-read that returns `None` on miss/timeout/unavailable; no data-path Cargo dependency on `kiseki-advisory` enforced by crate layout (ADR-021 §2). | — | — |
+| I-WA3 (workflow scoped to workload) | `kiseki-advisory` session manager + mTLS validator | WorkflowSession binds to mTLS peer identity at DeclareWorkflow; every subsequent op checks identity match | — | — |
+| I-WA4 (client_id pinned per process) | `kiseki-client` startup + `kiseki-advisory` registrar | client_id = CSPRNG(≥128 bits) generated at process start; registrar binds `(client_id, mTLS identity)` at first use and rejects re-registration or identity-mismatch | — | — |
+| I-WA5 (telemetry scoped + k-anonymous) | `kiseki-advisory` telemetry emitter | Ownership check before any metric computation; aggregator applies k-anonymity ≥5 over neighbour workloads before exposure | `telemetry_budget_kernel::effective_k_threshold`, `telemetry_budget_kernel::is_low_k_anonymous`, `telemetry_budget_kernel::select_retry_after_bucket_ms`, `telemetry_budget_kernel::select_telemetry_size_bucket` | **PARTIAL** |
+| I-WA6 (telemetry/hint not existence oracle) | `kiseki-advisory` ingress | Ownership check runs before hint/telemetry processing; unauthorized-target and absent-target both return `SCOPE_NOT_FOUND` (application code) mapped to gRPC status `NOT_FOUND` (5); response shape, payload size, and latency are bucketed uniformly (ADR-021 §8); integration test at Phase 11.5 exit compares status-code and latency distributions | `advisory_policy_kernel::uniform_scope_error_code` | — |
+| I-WA7 (hint budgets hierarchical) | `control/pkg/policy` + `kiseki-advisory` budget enforcer | Policy pipeline computes effective budget = min across levels; budget-exceeded → throttle + audit, local to offending workload | `telemetry_budget_kernel::hint_token_admitted` | — |
+| I-WA8 (advisory operations audited, batching allowed) | `kiseki-advisory` → `kiseki-audit` | Lifecycle + policy-violation events emitted per occurrence; `hint-accepted` and `hint-throttled` MAY be batched with per-second per-(workflow_id, reason) sampling guarantee and exact per-second counts preserved | `telemetry_budget_kernel::batched_audit_should_emit` | — |
+| I-WA9 (placement server-authoritative) | `kiseki-chunk` placement engine | Hint read as preference only; engine decision ordered: policy > durability > retention > hint | — | — |
+| I-WA10 (opaque correlation IDs) | `kiseki-advisory` id generator | ≥128-bit CSPRNG; per-workload namespace; GC on End/TTL; handle treated as capability-reference validated by mTLS every call | `advisory_policy_kernel::workflow_ttl_is_expired` | — |
+| I-WA11 (restricted advisory target fields) | `kiseki-advisory` schema + serde | Protobuf schema admits only enums, numeric metrics, and caller-owned opaque references (composition_id, view_id, workflow_id); shard_id, log_position, chunk_id, dedup_hash, node_id, device_id, rack_label are rejected at schema-validation with `forbidden_target_field`; lint rule on proto enforces at compile time | — | — |
+| I-WA12 (opt-out with enabled/draining/disabled) | `control/pkg/policy` + `kiseki-advisory` gate | State machine per scope (org/project/workload, cluster-wide): enabled → draining (reject new Declare, continue existing) → disabled (audit-end active, reject all); all transitions audited; data path unaffected in every state | `advisory_policy_kernel::advisory_opt_out_transition_valid`, `advisory_policy_kernel::advisory_state_allows_declare`, `advisory_policy_kernel::advisory_state_allows_existing_hints` | — |
+| I-WA13 (phase monotonic, bounded) | `kiseki-advisory` session manager | phase_id strict-increase check; ring buffer of last-K phases; older phases → aggregate audit summary | `advisory_policy_kernel::phase_advance_is_monotonic`, `advisory_policy_kernel::phase_ring_should_evict` | — |
+| I-WA14 (hints don't extend capability) | All data-path crates | Authorisation, quota, and retention checks run before consulting `OperationAdvisory`; the bundle only tunes parameters within the already-authorized outcome space. Enforced by code-review + per-crate property test in Phase 11.5. | `advisory_policy_kernel::hint_within_capability_bounds` | — |
+| I-WA15 (no covert channel via latency/size) | `kiseki-advisory` responder | Rejection path emits response after fixed delay bucket; telemetry messages padded to bucketed sizes; property test compares distributions | `advisory_policy_kernel::uniform_scope_error_code`, `telemetry_budget_kernel::select_retry_after_bucket_ms`, `telemetry_budget_kernel::select_telemetry_size_bucket` | — |
+| I-WA16 (hint payload size bound) | `kiseki-advisory` ingress | Per-hint schema validator: prefetch-tuple cap from policy (default 4096, max 16384); 4 KiB hard cap for other hint types; oversize → `hint_too_large` + audit | `telemetry_budget_kernel::hint_payload_admissible` | **DIVERGENT** |
+| I-WA17 (declare-rate bound) | `kiseki-advisory` session manager + `control/pkg/policy` | Token-bucket rate limiter per `(workload_id)` at default 10/s; exceed → `declare_rate_exceeded` + audit | `telemetry_budget_kernel::workflow_declare_admitted` | — |
+| I-WA18 (prospective policy application) | `kiseki-advisory` session manager | Snapshot effective policy at `DeclareWorkflow` into the workflow record; `PhaseAdvance` re-validates against current policy; revocation → `profile_revoked` / `priority_revoked`; active telemetry subscriptions re-evaluated on policy narrowing, terminated with `SUBSCRIPTION_REVOKED` StreamWarning | `advisory_policy_kernel::hint_within_capability_bounds` | — |
 | workflow_ref header carriage | `kiseki-server` gRPC interceptor | Binary metadata key `x-kiseki-workflow-ref-bin` (16 bytes); lifted into request-scoped context; data-path protos unchanged (ADR-021 §3.a) |
 
 ## Small-file placement invariants (ADR-030)
 
-| Invariant | Enforcement point | Mechanism |
-|---|---|---|
-| I-SF1 (per-shard inline threshold) | `kiseki-log` shard leader + `kiseki-server` control plane | Leader computes threshold = clamp(min(voter_budgets) / file_count, FLOOR, CEILING); stored in ShardConfig; replicated via Raft |
-| I-SF2 (system disk capacity limits) | `kiseki-server` boot + periodic monitor | Boot: detect disk type/capacity via sysfs, compute budget. Periodic: report `NodeMetadataCapacity` via gRPC health. Hard-limit breach → out-of-band gRPC alert to leader (not Raft). Leader commits threshold=FLOOR with 2/3 majority. |
-| I-SF3 (migration catch-up before promote) | `kiseki-log` Raft membership change | `add_learner` → wait until learner's last_applied matches leader's committed index → `change_membership`. Leader checks learner metrics before initiating promotion. |
-| I-SF4 (placement rate limiting) | `kiseki-server` control plane / placement policy | Per-shard exponential backoff timer (2h floor, 24h cap). Cluster-wide semaphore: `max(1, num_nodes/10)` concurrent migrations. Timer persisted in control plane state. |
-| I-SF5 (inline content in Raft, offloaded on apply) | `kiseki-log` state machine `apply()` + `build_snapshot()` | `apply()`: writes payload to `small/objects.redb`, keeps only header in memory. `build_snapshot()`: reads from redb, includes in snapshot. `install_snapshot()`: writes to redb on target. |
-| I-SF6 (GC covers small/objects.redb) | `kiseki-log` `truncate_log` + `compact_shard` | When removing a delta referencing inline content, delete corresponding `small/objects.redb` entry by chunk_id. Periodic scrub detects orphans. |
-| I-SF7 (Raft inline throughput guard) | `kiseki-log` shard leader write path | Sliding-window rate meter (10s). If inline_write_rate > `RAFT_INLINE_MBPS`, effective threshold drops to FLOOR. Rate check is pre-routing: before deciding inline vs chunk for each write. |
+| Invariant | Intended enforcement point | Mechanism | Proven | Enforced |
+|---|---|---|---|---|
+| I-SF1 (per-shard inline threshold) | `kiseki-log` shard leader + `kiseki-server` control plane | Leader computes threshold = clamp(min(voter_budgets) / file_count, FLOOR, CEILING); stored in ShardConfig; replicated via Raft | — | — |
+| I-SF2 (system disk capacity limits) | `kiseki-server` boot + periodic monitor | Boot: detect disk type/capacity via sysfs, compute budget. Periodic: report `NodeMetadataCapacity` via gRPC health. Hard-limit breach → out-of-band gRPC alert to leader (not Raft). Leader commits threshold=FLOOR with 2/3 majority. | `inline_budget_kernel::classify_threshold_reason_code`, `inline_budget_kernel::is_system_disk_hard_breached`, `inline_budget_kernel::is_system_disk_soft_reached`, `inline_budget_kernel::select_threshold_under_disk_pressure` | — |
+| I-SF3 (migration catch-up before promote) | `kiseki-log` Raft membership change | `add_learner` → wait until learner's last_applied matches leader's committed index → `change_membership`. Leader checks learner metrics before initiating promotion. | `node_drain_kernel::can_promote_caught_up_learner` | **UNBUILT** |
+| I-SF4 (placement rate limiting) | `kiseki-server` control plane / placement policy | Per-shard exponential backoff timer (2h floor, 24h cap). Cluster-wide semaphore: `max(1, num_nodes/10)` concurrent migrations. Timer persisted in control plane state. | `node_drain_kernel::migration_within_concurrency_cap`, `shard_topology_kernel::next_placement_backoff_secs` | — |
+| I-SF5 (inline content in Raft, offloaded on apply) | `kiseki-log` state machine `apply()` + `build_snapshot()` | `apply()`: writes payload to `small/objects.redb`, keeps only header in memory. `build_snapshot()`: reads from redb, includes in snapshot. `install_snapshot()`: writes to redb on target. | — | — |
+| I-SF6 (GC covers small/objects.redb) | `kiseki-log` `truncate_log` + `compact_shard` | When removing a delta referencing inline content, delete corresponding `small/objects.redb` entry by chunk_id. Periodic scrub detects orphans. | `split_merge_kernel::can_replay_unpruned_delta_log` | — |
+| I-SF7 (Raft inline throughput guard) | `kiseki-log` shard leader write path | Sliding-window rate meter (10s). If inline_write_rate > `RAFT_INLINE_MBPS`, effective threshold drops to FLOOR. Rate check is pre-routing: before deciding inline vs chunk for each write. | `inline_budget_kernel::effective_inline_threshold_under_mbps` | — |
 
 ## pNFS invariants (ADR-038)
 
-| Invariant | Enforcement point | Mechanism |
-|---|---|---|
-| I-PN1 (fh4 MAC + expiry) | `kiseki-gateway` DS request handler | On every DS op: recompute HMAC-SHA256 over `(tenant‖ns‖comp‖stripe‖expiry_ms)` with key `HKDF(master, info=b"kiseki/pnfs-fh/v1")`; constant-time compare against `fh.mac`; check `expiry_ms > now_ms`; failure → `NFS4ERR_BADHANDLE`. |
-| I-PN2 (DS stateless) | `kiseki-gateway` DS handler design | DS module owns no `RwLock<HashMap>` for opens, locks, layouts, or stateids. Crash recovery is restart-and-resume; tested by killing the DS task mid-flight and asserting client succeeds via fresh-fh4 retry. Audit by structural lint: no `static` mutable state in `pnfs_ds_server.rs`. |
-| I-PN3 (DS plaintext boundary) | `kiseki-gateway` DS → `GatewayOps` | DS handler decodes fh4 → builds `ReadRequest`/`WriteRequest` against `kiseki-gateway::ops::GatewayOps`. The trait already encrypts on write / decrypts on read via `kiseki-composition` → `kiseki-chunk` → `kiseki-crypto`. No DS-side crypto code. |
-| I-PN4 (layout TTL ≤ 5 min) | `kiseki-gateway` `LayoutManagerOps::layout_get` | `expiry_ms = now_ms + layout_ttl_seconds * 1000` stamped into every fh4 in the layout. DS rejects expired fh4s (I-PN1). Layout cache evicts entries older than TTL on read. |
-| I-PN5 (recall fires on topology event) | `kiseki-control` event hooks → `kiseki-gateway` | ADR-035 drain transition emits `NodeStateChanged{Drain}` → MDS subscribes via existing event channel and calls `LayoutManagerOps::layout_recall` for each affected composition. ADR-033/034 split/merge events similarly. fh4 MAC key rotation → bulk recall. SLA: 1 sec from event commit to recall send-out. |
-| I-PN6 (layouts respect namespace shard map) | `kiseki-gateway` `LayoutManagerOps::layout_get` | Stripe membership = active nodes from `GetNamespaceShardMap(ns)` (ADR-033). Drained nodes (ADR-035 state machine) are filtered out before stripe assignment. Property test: random topology + drains → no layout includes a drained node. |
-| I-PN7 (TLS default + audited fallback + DS op subset) | `kiseki-gateway` MDS+DS listener config; `kiseki-server` config-load + audit emitter | Both listeners wrap `TcpListener` with `TlsConfig::server_config` (Cluster CA per ADR-009) using the same cert/key/CA bundle already loaded for the gRPC data path. Plaintext bind allowed only if **both** `[security].allow_plaintext_nfs=true` AND `KISEKI_INSECURE_NFS=true` (process-start env). On plaintext: emit `SecurityDowngradeEnabled` audit event each boot, log a STARTUP banner, halve `layout_ttl_seconds` to 60s, refuse start if `tenant_count > 1` for any served namespace. Op dispatcher is a fixed match arm allowing only `EXCHANGE_ID`, `CREATE_SESSION`, `DESTROY_SESSION`, `PUTFH`, `READ`, `WRITE`, `COMMIT`, `GETATTR`; default → `NFS4ERR_NOTSUPP`. |
-| I-PN8 (layout cache bounded) | `kiseki-gateway` `LayoutManagerOps` impl | HashMap with explicit `max_entries` cap (default 100k). Background sweeper task runs every `sweep_interval_seconds` (default 75s) removing entries with `now_ms > issued_at_ms + ttl_ms`. On capacity, evict smallest `issued_at_ms` entry on insert. Sweeper is single-threaded, no MDS RPC. Property test: 1M random LAYOUTGETs over 1 hour → live-set bounded by cap × 1.1 (10% slack for in-flight inserts). |
-| I-PN9 (topology event bus delivery) | `kiseki-control` `TopologyEventBus` + `kiseki-gateway` subscriber | Producers (drain orchestrator, namespace shard map mutator, composition delete handler, key rotation handler) call `bus.emit(event)` **after** their respective control-Raft commit. Single `tokio::sync::broadcast::Sender<TopologyEvent>`, capacity 1024. Gateway subscribes at startup, processes events in a dedicated task. Lag → full layout-cache flush + `pnfs_topology_event_lag_total` counter increment. I-PN4 TTL remains ultimate fallback (test: kill the subscriber task, drain a node, verify recall fires within ≤ TTL). |
+| Invariant | Intended enforcement point | Mechanism | Proven | Enforced |
+|---|---|---|---|---|
+| I-PN1 (fh4 MAC + expiry) | `kiseki-gateway` DS request handler | On every DS op: recompute HMAC-SHA256 over `(tenant‖ns‖comp‖stripe‖expiry_ms)` with key `HKDF(master, info=b"kiseki/pnfs-fh/v1")`; constant-time compare against `fh.mac`; check `expiry_ms > now_ms`; failure → `NFS4ERR_BADHANDLE`. | `pnfs_security_kernel::pnfs_fh_valid_on_ds` | **PARTIAL** |
+| I-PN2 (DS stateless) | `kiseki-gateway` DS handler design | DS module owns no `RwLock<HashMap>` for opens, locks, layouts, or stateids. Crash recovery is restart-and-resume; tested by killing the DS task mid-flight and asserting client succeeds via fresh-fh4 retry. Audit by structural lint: no `static` mutable state in `pnfs_ds_server.rs`. | — | — |
+| I-PN3 (DS plaintext boundary) | `kiseki-gateway` DS → `GatewayOps` | DS handler decodes fh4 → builds `ReadRequest`/`WriteRequest` against `kiseki-gateway::ops::GatewayOps`. The trait already encrypts on write / decrypts on read via `kiseki-composition` → `kiseki-chunk` → `kiseki-crypto`. No DS-side crypto code. | — | — |
+| I-PN4 (layout TTL ≤ 5 min) | `kiseki-gateway` `LayoutManagerOps::layout_get` | `expiry_ms = now_ms + layout_ttl_seconds * 1000` stamped into every fh4 in the layout. DS rejects expired fh4s (I-PN1). Layout cache evicts entries older than TTL on read. | `pnfs_security_kernel::effective_nfs_layout_ttl_secs`, `pnfs_security_kernel::layout_cache_hit_valid` | — |
+| I-PN5 (recall fires on topology event) | `kiseki-control` event hooks → `kiseki-gateway` | ADR-035 drain transition emits `NodeStateChanged{Drain}` → MDS subscribes via existing event channel and calls `LayoutManagerOps::layout_recall` for each affected composition. ADR-033/034 split/merge events similarly. fh4 MAC key rotation → bulk recall. SLA: 1 sec from event commit to recall send-out. | — | — |
+| I-PN6 (layouts respect namespace shard map) | `kiseki-gateway` `LayoutManagerOps::layout_get` | Stripe membership = active nodes from `GetNamespaceShardMap(ns)` (ADR-033). Drained nodes (ADR-035 state machine) are filtered out before stripe assignment. Property test: random topology + drains → no layout includes a drained node. | `pnfs_security_kernel::node_eligible_for_new_layout` | — |
+| I-PN7 (TLS default + audited fallback + DS op subset) | `kiseki-gateway` MDS+DS listener config; `kiseki-server` config-load + audit emitter | Both listeners wrap `TcpListener` with `TlsConfig::server_config` (Cluster CA per ADR-009) using the same cert/key/CA bundle already loaded for the gRPC data path. Plaintext bind allowed only if **both** `[security].allow_plaintext_nfs=true` AND `KISEKI_INSECURE_NFS=true` (process-start env). On plaintext: emit `SecurityDowngradeEnabled` audit event each boot, log a STARTUP banner, halve `layout_ttl_seconds` to 60s, refuse start if `tenant_count > 1` for any served namespace. Op dispatcher is a fixed match arm allowing only `EXCHANGE_ID`, `CREATE_SESSION`, `DESTROY_SESSION`, `PUTFH`, `READ`, `WRITE`, `COMMIT`, `GETATTR`; default → `NFS4ERR_NOTSUPP`. | `pnfs_security_kernel::effective_nfs_layout_ttl_secs`, `pnfs_security_kernel::evaluate_nfs_security_outcome`, `pnfs_security_kernel::is_allowed_ds_opcode` | — |
+| I-PN8 (layout cache bounded) | `kiseki-gateway` `LayoutManagerOps` impl | HashMap with explicit `max_entries` cap (default 100k). Background sweeper task runs every `sweep_interval_seconds` (default 75s) removing entries with `now_ms > issued_at_ms + ttl_ms`. On capacity, evict smallest `issued_at_ms` entry on insert. Sweeper is single-threaded, no MDS RPC. Property test: 1M random LAYOUTGETs over 1 hour → live-set bounded by cap × 1.1 (10% slack for in-flight inserts). | `pnfs_security_kernel::layout_cache_hit_valid`, `pnfs_security_kernel::layout_segment_covers_request` | — |
+| I-PN9 (topology event bus delivery) | `kiseki-control` `TopologyEventBus` + `kiseki-gateway` subscriber | Producers (drain orchestrator, namespace shard map mutator, composition delete handler, key rotation handler) call `bus.emit(event)` **after** their respective control-Raft commit. Single `tokio::sync::broadcast::Sender<TopologyEvent>`, capacity 1024. Gateway subscribes at startup, processes events in a dedicated task. Lag → full layout-cache flush + `pnfs_topology_event_lag_total` counter increment. I-PN4 TTL remains ultimate fallback (test: kill the subscriber task, drain a node, verify recall fires within ≤ TTL). | — | — |
 
 ---
 
