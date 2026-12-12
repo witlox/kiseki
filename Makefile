@@ -229,6 +229,17 @@ arch-check: ## Verify cross-crate boundaries (kiseki-control isolation + ADR-042
 	@! grep -E '^\s*kiseki-(log|chunk|composition|view|gateway|client|keymanager|crypto|raft|transport|server|audit|advisory)\s*=' \
 	    crates/kiseki-control/Cargo.toml \
 	    || { echo "VIOLATION: kiseki-control depends on a data-path crate"; exit 1; }
+	@# Layering, the other direction: the log layer sits BELOW the control
+	@# plane, so kiseki-log must not take kiseki-control as a runtime
+	@# dependency ([dev-dependencies] is fine and is what it uses today).
+	@# The rule above only guards control -> data-path, so an inversion
+	@# here would have passed CI. Phase 18e nearly added one: the I-L15
+	@# range predicate was first written into kiseki-control and called
+	@# from kiseki-log, which only the compiler objected to. The predicate
+	@# now lives in kiseki-common, which both may depend on.
+	@awk '/^\[/{sec=$$0} /^[[:space:]]*kiseki-control[[:space:]]*=/{ \
+	    if (sec=="[dependencies]") { print "VIOLATION: kiseki-log takes kiseki-control as a runtime dependency (log is below control; put shared rules in kiseki-common)"; exit 1 } }' \
+	    crates/kiseki-log/Cargo.toml
 	@# ADR-042 §1.8: ServerImpl is binding-agnostic — no
 	@# `tonic::Request` / `tonic::Response` / `tonic::Streaming`, no
 	@# TCP-framed `ConnectionContext`, no cxi `AttestationContext`
