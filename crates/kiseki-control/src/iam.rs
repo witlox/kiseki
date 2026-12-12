@@ -133,9 +133,23 @@ impl AccessRequest {
         Ok(())
     }
 
-    /// Check whether the access grant is currently valid.
+    /// Is the approval *window* open — approved, and not yet expired?
+    ///
+    /// **This is not an authorization decision.** It passes `true` for
+    /// `access_grant_is_active`'s tenant-match conjunct, so it answers only
+    /// "has this grant been approved and is it still inside its duration",
+    /// deliberately saying nothing about *which* tenant the holder may
+    /// reach. Use [`AccessRequest::can_access`] to authorize access to a
+    /// tenant; it passes the real comparison.
+    ///
+    /// Renamed from `is_active` (2026-12-12, N5). Under the old name this
+    /// was a public method on an authorization type whose signature
+    /// suggested it decided access while hardcoding the isolation conjunct
+    /// — a strictly weaker duplicate of `can_access` that a caller reaching
+    /// for the obvious-looking name would have used by mistake. No
+    /// production caller existed; the name was the defect.
     #[must_use]
-    pub fn is_active(&self) -> bool {
+    pub fn grant_window_open(&self) -> bool {
         if let Some(approved_at) = self.approved_at {
             crate::tenant_policy_kernel::access_grant_is_active(
                 self.status.as_code(),
@@ -148,8 +162,11 @@ impl AccessRequest {
         }
     }
 
-    /// Check whether the requester can access the specified tenant data
-    /// given the current request state.
+    /// Authorize this grant's holder against `tenant_id` (`I-T1`).
+    ///
+    /// The authorization gate: unlike [`AccessRequest::grant_window_open`]
+    /// this passes the real tenant comparison into the verified kernel, so
+    /// an approved grant for one tenant does not authorize another.
     #[must_use]
     pub fn can_access(&self, tenant_id: &str) -> bool {
         if let Some(approved_at) = self.approved_at {
@@ -263,7 +280,10 @@ mod tests {
         let mut req = pending_request();
         req.approve().unwrap();
         assert_eq!(req.status, RequestStatus::Approved);
-        assert!(req.is_active(), "just-approved request should be active");
+        assert!(
+            req.grant_window_open(),
+            "just-approved request should be inside its window"
+        );
         assert_eq!(req.scope, AccessScope::Namespace);
         assert_eq!(req.scope_target, "trials");
         assert_eq!(req.access_level, AccessLevel::ReadOnly);

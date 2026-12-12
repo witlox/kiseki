@@ -460,7 +460,7 @@ async fn then_queued(w: &mut KisekiWorld, _admin: String) {
 async fn then_cannot_access(w: &mut KisekiWorld, _admin: String) {
     if let Some(ref req) = w.control.last_access_req {
         assert!(
-            !req.is_active(),
+            !req.grant_window_open(),
             "access should not be active while pending"
         );
     }
@@ -507,7 +507,10 @@ async fn then_can_read(w: &mut KisekiWorld, _admin: String, _namespace: String) 
         .last_access_req
         .as_ref()
         .expect("no access request");
-    assert!(req.is_active(), "access should be active after approval");
+    assert!(
+        req.grant_window_open(),
+        "access should be active after approval"
+    );
 }
 
 #[then(regex = r"^access expires after (\d+) hours automatically$")]
@@ -556,7 +559,10 @@ async fn then_still_denied(w: &mut KisekiWorld, _admin: String, _tenant: String)
         .last_access_req
         .as_ref()
         .expect("no access request");
-    assert!(!req.is_active(), "access should not be active after denial");
+    assert!(
+        !req.grant_window_open(),
+        "access should not be active after denial"
+    );
     assert_eq!(req.status, kiseki_control::iam::RequestStatus::Denied);
 }
 

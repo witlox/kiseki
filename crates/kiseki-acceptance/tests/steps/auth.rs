@@ -363,7 +363,7 @@ async fn then_no_tenant_access(w: &mut KisekiWorld) {
     );
     // Admin request for tenant data starts as Pending — not pre-approved.
     assert!(
-        !req.is_active(),
+        !req.grant_window_open(),
         "access request should not be pre-approved"
     );
 }
@@ -485,7 +485,7 @@ async fn then_authorized(w: &mut KisekiWorld) {
         1,
     );
     req.approve().unwrap();
-    assert!(req.is_active(), "approved request should be active");
+    assert!(req.grant_window_open(), "approved request should be active");
 }
 
 // === Scenario: Advisory re-validation ===
