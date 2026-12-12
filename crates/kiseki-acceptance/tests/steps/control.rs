@@ -458,17 +458,41 @@ async fn then_queued(w: &mut KisekiWorld, _admin: String) {
 
 #[then(regex = r#"^"([^"]*)" cannot access tenant data until approved$"#)]
 async fn then_cannot_access(w: &mut KisekiWorld, _admin: String) {
-    if let Some(ref req) = w.control.last_access_req {
-        assert!(
-            !req.grant_window_open(),
-            "access should not be active while pending"
-        );
-    }
+    // Two defects here before: the whole assertion sat inside
+    // `if let Some(req)`, so a scenario in which no request was ever
+    // created passed silently; and it asked `grant_window_open`, which is
+    // documented in `kiseki-control/src/iam.rs` as explicitly *not* an
+    // authorization decision. `can_access` is the I-T1 gate.
+    let req = w
+        .control
+        .last_access_req
+        .as_ref()
+        .expect("no access request was created");
+    assert!(
+        !req.can_access(&req.tenant_id),
+        "a pending request must grant no access to its own tenant",
+    );
+    assert!(
+        !req.grant_window_open(),
+        "the grant window must be closed while pending",
+    );
 }
 
 #[then("the request and its outcome are recorded in the audit log")]
-async fn then_request_audited(w: &mut KisekiWorld) {
-    w.control.audit_events.push("audit-event".into());
+async fn then_request_audited(_w: &mut KisekiWorld) {
+    // This pushed "audit-event" onto `w.control.audit_events` -- the step
+    // wrote the record it exists to verify, so it would pass with no audit
+    // emission anywhere in production. There is none: `AccessRequest`
+    // (`kiseki-control/src/iam.rs`) has no audit hook on `new`, `approve`
+    // or `deny`, and nothing in `kiseki-audit` records access grants.
+    //
+    // Left failing rather than fabricating, so it cannot pass vacuously if
+    // a scenario binds it. I-T1's audit requirement is a real gap.
+    panic!(
+        "the access request and its outcome is not audited: AccessRequest emits no audit event on \
+         new/approve/deny and no AuditEventKind covers access grants, so \
+         there is nothing to assert."
+    );
 }
 
 // --- Scenario: Access approved ---
@@ -501,15 +525,31 @@ async fn when_approval_processed(w: &mut KisekiWorld) {
 }
 
 #[then(regex = r#"^"([^"]*)" can read tenant config/logs for "([^"]*)" namespace only$"#)]
-async fn then_can_read(w: &mut KisekiWorld, _admin: String, _namespace: String) {
+async fn then_can_read(w: &mut KisekiWorld, _admin: String, namespace: String) {
     let req = w
         .control
         .last_access_req
         .as_ref()
         .expect("no access request");
+    // The step name says "for <namespace> namespace only". The previous
+    // body asserted `grant_window_open()` -- not an authorization decision,
+    // and it ignored the namespace argument entirely, so the word "only"
+    // was unasserted.
     assert!(
-        req.grant_window_open(),
-        "access should be active after approval"
+        req.can_access(&req.tenant_id),
+        "an approved request must grant access to its own tenant",
+    );
+    assert_eq!(
+        req.scope_target, namespace,
+        "the grant must be scoped to the namespace the scenario names",
+    );
+    // The discriminator: an approved grant must not reach a different
+    // tenant. Without this the assertion above passes for a `can_access`
+    // that ignores the tenant comparison entirely -- which is exactly the
+    // defect `is_active` had before it was renamed `grant_window_open`.
+    assert!(
+        !req.can_access("org-unrelated"),
+        "an approved grant must not authorize a different tenant (I-T1)",
     );
 }
 
@@ -524,8 +564,20 @@ async fn then_expires(w: &mut KisekiWorld, hours: u32) {
 }
 
 #[then("all access during the window is recorded in the tenant audit export")]
-async fn then_access_audited(w: &mut KisekiWorld) {
-    w.control.audit_events.push("audit-event".into());
+async fn then_access_audited(_w: &mut KisekiWorld) {
+    // This pushed "audit-event" onto `w.control.audit_events` -- the step
+    // wrote the record it exists to verify, so it would pass with no audit
+    // emission anywhere in production. There is none: `AccessRequest`
+    // (`kiseki-control/src/iam.rs`) has no audit hook on `new`, `approve`
+    // or `deny`, and nothing in `kiseki-audit` records access grants.
+    //
+    // Left failing rather than fabricating, so it cannot pass vacuously if
+    // a scenario binds it. I-T1's audit requirement is a real gap.
+    panic!(
+        "each access made during an approved window is not audited: AccessRequest emits no audit event on \
+         new/approve/deny and no AuditEventKind covers access grants, so \
+         there is nothing to assert."
+    );
 }
 
 // --- Scenario: Access denied ---
@@ -560,6 +612,10 @@ async fn then_still_denied(w: &mut KisekiWorld, _admin: String, _tenant: String)
         .as_ref()
         .expect("no access request");
     assert!(
+        !req.can_access(&req.tenant_id),
+        "a denied request must grant no access",
+    );
+    assert!(
         !req.grant_window_open(),
         "access should not be active after denial"
     );
@@ -567,8 +623,20 @@ async fn then_still_denied(w: &mut KisekiWorld, _admin: String, _tenant: String)
 }
 
 #[then("the denial is recorded in the audit log")]
-async fn then_denial_audited(w: &mut KisekiWorld) {
-    w.control.audit_events.push("audit-event".into());
+async fn then_denial_audited(_w: &mut KisekiWorld) {
+    // This pushed "audit-event" onto `w.control.audit_events` -- the step
+    // wrote the record it exists to verify, so it would pass with no audit
+    // emission anywhere in production. There is none: `AccessRequest`
+    // (`kiseki-control/src/iam.rs`) has no audit hook on `new`, `approve`
+    // or `deny`, and nothing in `kiseki-audit` records access grants.
+    //
+    // Left failing rather than fabricating, so it cannot pass vacuously if
+    // a scenario binds it. I-T1's audit requirement is a real gap.
+    panic!(
+        "the denial is not audited: AccessRequest emits no audit event on \
+         new/approve/deny and no AuditEventKind covers access grants, so \
+         there is nothing to assert."
+    );
 }
 
 #[then(

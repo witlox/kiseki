@@ -158,6 +158,20 @@ jobs:
   # invalidates the receipt's recorded source digest. Needs rustc for a
   # metadata-only pass, but neither cargo-anneal nor Lean, so it reports in
   # seconds instead of after the proof batch above.
+  # The honesty gate for the BDD suite rather than the proof suite, but the
+  # same failure mode and the same cost profile: cucumber's
+  # `fail_on_skipped` catches a scenario with undefined steps, nothing
+  # caught a step definition no scenario binds, and an unreachable step is
+  # where a fabricated assertion waits. Pure Python, no toolchain.
+  unbound-steps:
+    name: BDD Steps Are Reachable From A Scenario
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check no step definition is unreachable from every scenario
+        run: python3 verification/unbound-steps.py
+
   unit-source-integrity:
     name: Proof Sources Match Their Receipts
     runs-on: ubuntu-latest

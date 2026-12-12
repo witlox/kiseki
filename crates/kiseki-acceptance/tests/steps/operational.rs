@@ -2438,6 +2438,12 @@ async fn given_exactly_three_active(w: &mut KisekiWorld) {
     for i in 1..=3u64 {
         ensure_node(w, &format!("n{i}"), vec![i]);
     }
+    // One voter slot each, so the orchestrator has a membership to drive.
+    let voters: Vec<kiseki_common::ids::NodeId> = (1..=3u64)
+        .map(|i| *w.raft.node_names.get(&format!("n{i}")).expect("registered"))
+        .collect();
+    w.raft.drain_adapter =
+        crate::world::drain_adapter::RecordingMembershipAdapter::with_voters(voters);
 }
 
 #[then(regex = r#"^the request is refused with "([^"]+)".*$"#)]
@@ -2453,18 +2459,26 @@ async fn then_request_refused_with(w: &mut KisekiWorld, expected: String) {
     );
 }
 
-// Annotated as Then because cucumber inherits the `And` keyword from the
-// preceding `Then` line in the scenario.
-#[then("the operator adds a replacement node n4")]
+#[when("the operator adds a replacement node n4")]
 async fn then_replacement_n4(w: &mut KisekiWorld) {
     // Empty voter set — n4 starts free of shard assignments.
     ensure_node(w, "n4", vec![]);
 }
 
-#[then(regex = r#"^the operator re-runs `kiseki-admin node drain (\S+)`$"#)]
-async fn then_operator_reruns(w: &mut KisekiWorld, target: String) {
+/// Re-runs the drain *and lets it proceed*, which is what the scenario
+/// claims on the next line. The previous body called `request_drain`, so
+/// nothing after the state transition ever ran -- and its `Then` then
+/// asserted the node was still `Draining`, i.e. confirmed the drain had
+/// *not* proceeded while the scenario text said it had.
+#[when(regex = r#"^the operator re-runs `kiseki-admin node drain (\S+)`$"#)]
+async fn when_operator_reruns(w: &mut KisekiWorld, target: String) {
     let id = *w.raft.node_names.get(&target).expect("target registered");
-    match w.raft.drain_orch.request_drain(id, "operator") {
+    let replacement = *w.raft.node_names.get("n4").expect("n4 registered");
+    let orch = std::sync::Arc::clone(&w.raft.drain_orch);
+    let res = orch
+        .execute_drain(id, replacement, "operator", &mut w.raft.drain_adapter)
+        .await;
+    match res {
         Ok(()) => w.raft.last_drain_error = None,
         Err(e) => w.raft.last_drain_error = Some(e.to_string()),
     }
@@ -2490,7 +2504,40 @@ async fn then_drain_accepted(w: &mut KisekiWorld) {
         w.raft.last_drain_error,
     );
     let id = *w.raft.node_names.get("n1").expect("n1 registered");
-    assert_eq!(w.raft.drain_orch.state(id), Some(NodeState::Draining));
+    let n4 = *w.raft.node_names.get("n4").expect("n4 registered");
+
+    // "accepted" -- the transition was taken and audited.
+    let audit = w.raft.drain_orch.audit();
+    assert!(
+        audit
+            .iter()
+            .any(|e| matches!(e, NodeAuditEvent::DrainRequested { node_id, .. } if *node_id == id)),
+        "no DrainRequested audit event for n1: {audit:?}",
+    );
+
+    // "proceeds per the standard protocol" -- the part that was previously
+    // unasserted. Learner first, then the voter swap, then the slot is gone
+    // and the node is terminal.
+    assert!(
+        w.raft.drain_adapter.replacements_from_to(id, n4) > 0,
+        "the orchestrator never asked Raft to move n1's voter slot to n4: {:?}",
+        w.raft.drain_adapter.calls,
+    );
+    assert!(
+        w.raft.drain_adapter.learner_always_precedes_replacement(),
+        "a voter was replaced without first adding a learner: {:?}",
+        w.raft.drain_adapter.calls,
+    );
+    assert!(
+        w.raft.drain_adapter.is_fully_removed(id),
+        "n1 still holds a voter slot: {:?}",
+        w.raft.drain_adapter.voters,
+    );
+    assert_eq!(
+        w.raft.drain_orch.state(id),
+        Some(NodeState::Evicted),
+        "a completed drain ends Evicted, not Draining",
+    );
 }
 
 #[then("the audit log records both the refusal and the successful drain")]

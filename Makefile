@@ -36,7 +36,8 @@
         test test-fast test-slow test-full e2e perf-gate \
         rust-fmt rust-fmt-check rust-clippy rust-deny rust-build \
         check fmt build clean help arch-check \
-        kernel-coverage invariant-attribution check-tools
+        kernel-coverage invariant-attribution unit-source-integrity \
+        unbound-steps check-tools
 
 SHELL := /bin/bash
 
@@ -270,7 +271,17 @@ arch-check: ## Verify cross-crate boundaries (kiseki-control isolation + ADR-042
 
 fmt: rust-fmt ## Apply all formatters
 
-check: rust-fmt-check rust-clippy test-fast arch-check kernel-coverage invariant-attribution unit-source-integrity ## Pre-commit (Tier 1 + lint + arch + kernel reachability + proof-claim honesty + proof-source integrity)
+unbound-steps: ## Gate: no new BDD step definition is unreachable from every scenario
+	@# cucumber's `fail_on_skipped` catches a scenario whose steps are
+	@# undefined. Nothing caught the reverse -- a step definition no Gherkin
+	@# line matches -- and that direction hides fabrications: phase 18f found
+	@# two advisory steps deciding I-WA16/I-WA17 policy in the test itself
+	@# with the limits hardcoded, waiting for a scenario that would then pass
+	@# having tested nothing, plus 16 unbound steps covering the entire
+	@# AccessRequest lifecycle. Ratcheting ceiling, not a hard zero.
+	python3 verification/unbound-steps.py
+
+check: rust-fmt-check rust-clippy test-fast arch-check kernel-coverage invariant-attribution unit-source-integrity unbound-steps ## Pre-commit (Tier 1 + lint + arch + kernel reachability + proof-claim honesty + proof-source integrity + BDD step reachability)
 
 verify: check ## Alias for `check` — the pre-commit standard
 

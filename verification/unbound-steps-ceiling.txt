@@ -1,0 +1,14 @@
+# Maximum number of BDD step definitions that no scenario can reach.
+#
+# See verification/unbound-steps.py. This ceiling only ratchets DOWN: the
+# gate fails both when the count rises (a new step bound to nothing) and
+# when it falls without this file being updated, so a reduction has to be
+# recorded rather than silently absorbed.
+#
+# 2026-12-12, enforcement-parity phase 18f: measured at 1867 of 3531 step
+# definitions. Arithmetic floor is 3531 - 2114 raw gherkin step lines =
+# 1417, since cucumber requires a unique match per step, so this is a real
+# property of the suite and not a matcher artifact. Reducing it is its own
+# work and is not funded by 18f; the gate exists so it cannot grow while
+# that work is sequenced.
+1867

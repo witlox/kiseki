@@ -104,3 +104,33 @@ Feature: Control Plane - Tenancy, IAM, policy, placement, federation
     Then the audit query is refused with HTTP 403
     And the refusal names the "KISEKI_AUDIT_CROSS_TENANT_READ" opt-in knob
     And a system-scoped audit query on the same node still succeeds
+
+  # --- Cluster-admin break-glass access grants (I-T1) ---
+  # A full set of step definitions for these three scenarios has existed in
+  # `steps/control.rs` since the IAM work landed, bound to no scenario at
+  # all -- so `AccessRequest`'s approve/deny lifecycle and the `can_access`
+  # tenant-isolation gate were never exercised by the suite. The steps are
+  # homed here. `can_access` is the gate (I-T1); `grant_window_open` is
+  # deliberately not, and asserting it alone is what let a grant that
+  # ignored the tenant comparison look correct.
+
+  @library
+  Scenario: A pending cluster-admin access request grants nothing (I-T1)
+    Given cluster admin "ops-alice" needs to diagnose an issue with "org-pharma" data
+    When "ops-alice" submits an access request for "org-pharma" config/logs
+    Then the request is queued for tenant admin "pharma-admin" approval
+    And "ops-alice" cannot access tenant data until approved
+
+  @library
+  Scenario: An approved access grant reaches only the granting tenant (I-T1)
+    Given cluster admin "ops-alice" needs to diagnose an issue with "org-pharma" data
+    And "pharma-admin" approves "ops-alice" access request
+    When the approval is processed with:
+    Then "ops-alice" can read tenant config/logs for "trials" namespace only
+    And access expires after 4 hours automatically
+
+  @library
+  Scenario: A denied access request grants nothing (I-T1)
+    Given cluster admin "ops-alice" needs to diagnose an issue with "org-pharma" data
+    And "pharma-admin" denies "ops-alice" access request
+    Then "ops-alice" cannot access any "org-pharma" tenant data
