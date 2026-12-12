@@ -272,20 +272,27 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   # See specs/implementation/phase-16-cross-node-chunks.md (rev 4)
   # and ADR-026 for the design rationale (D-1, D-5, D-6, D-7, D-10).
   #
-  # `@smoke` tag on a curated subset:
-  #   * `Cross-node read after leader-only PUT (B-3)` — basic
-  #     cross-node read path
-  #   * `Read survives leader failure (D-1)` — leader-change
-  #   * `Write requires 2-of-3 quorum (D-5)` — quorum loss
-  #   * `Tenant cert presented to fabric port is rejected (I-Auth4)`
-  #     — mTLS / SAN role rejection
-  #   * `Admin SplitShard returns a new shard id` — control-plane
-  #     consensus + leader forwarding (ADR-033 §4)
+  # These scenarios are NO LONGER `@smoke` (changed 2026-12-12). They
+  # each spawn 3+ `kiseki-server` children through the cluster-harness
+  # singletons, and on a 4-vCPU GitHub runner that hits the port / fd
+  # contention deadlock documented at
+  # `crates/kiseki-acceptance/tests/acceptance.rs:723` — observed as a
+  # 62-minute hang with no output on run 48964037179, the first CI run
+  # in which the BDD job had ever executed (it had been skipped behind a
+  # failing Clippy job in every prior run).
   #
-  # CI fast lane (`KISEKI_BDD_FAST=1`) runs only the smoke set from
-  # `@integration` scenarios — full suite runs on release / nightly.
+  # They are not lost coverage: `bdd.yml` ("Slow Tier") runs the FULL
+  # BDD suite on every push to `main`, so these run ~10 minutes after
+  # merge instead of before it. The accepted window is one merge. The
+  # fast lane (`KISEKI_BDD_FAST=1`) now carries only in-process
+  # `@library` / `@unit @smoke` scenarios, which need no child
+  # processes and cannot deadlock on runner resources.
+  #
+  # Re-tagging any of these `@smoke` requires first fixing the harness
+  # contention — raising the concurrency cap is not sufficient, since
+  # the cap of 4 was tuned on a dev laptop, not a 4-vCPU runner.
 
-  @integration @multi-node @cross-node @smoke
+  @integration @multi-node @cross-node
   Scenario: Cross-node read after leader-only PUT (closes B-3)
     Given a 3-node kiseki cluster
     When a client writes 1MB via S3 PUT to node-1
@@ -376,7 +383,7 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     Then the cluster capacity report shows non-zero used bytes
     And the cluster dedup ratio exceeds 1.0
 
-  @integration @multi-node @cross-node @smoke
+  @integration @multi-node @cross-node
   Scenario: Read survives leader failure (D-1)
     Given a 3-node kiseki cluster
     When a client writes 1MB via S3 PUT to node-1
@@ -402,7 +409,7 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   # election. Distinct failure mode from the EC 4+2 6-node D-5 promotion
   # (which conflates fabric and Raft loss because killing 3 of 6 also
   # breaks Raft majority).
-  @integration @multi-node @cross-node @smoke
+  @integration @multi-node @cross-node
   Scenario: Write requires 2-of-3 quorum (D-5)
     Given a 3-node kiseki cluster
     And the two non-leader nodes have their incoming fabric denied
@@ -476,7 +483,7 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   # and calls `PutFragment` against node-1's data-path port — the
   # SAN-role interceptor (`fabric_san_interceptor`) rejects the call
   # with `PermissionDenied`. Closes I-Auth4 in the BDD harness.
-  @integration @multi-node @cross-node @smoke
+  @integration @multi-node @cross-node
   Scenario: Tenant cert presented to fabric port is rejected (I-Auth4)
     Given a 3-node mTLS kiseki cluster
     When a tenant cert calls PutFragment against node-1's data-path port
@@ -510,7 +517,7 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   # UNPRUNED-shard lifecycle, and the refusal contract itself is pinned
   # by the dedicated DeltaLogPruned scenario further down.
 
-  @integration @multi-node @shard-mgmt @smoke
+  @integration @multi-node @shard-mgmt
   Scenario: Admin SplitShard returns a new shard id on a 3-node cluster (ADR-033)
     Given a 3-node kiseki cluster
     When the admin calls SplitShard for the bootstrap shard via node-1 admin gRPC
@@ -565,7 +572,7 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   # scenarios only assert the shard-MAP placement metadata (the assigned
   # `leader_node` field), never real per-shard raft leadership — which
   # is exactly why this slipped through to the GCP perf run.
-  @integration @multi-node @shard-mgmt @cross-node @smoke
+  @integration @multi-node @shard-mgmt @cross-node
   Scenario: Multi-shard namespace-create elects a raft leader for every shard, distributed across nodes (GH #99, #101)
     Given a 3-node kiseki cluster
     When the admin creates a 6-shard namespace via admin HTTP

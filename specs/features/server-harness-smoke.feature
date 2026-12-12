@@ -1,4 +1,4 @@
-@integration @smoke
+@integration
 Feature: Server Harness Smoke Test
   Validates that the BDD harness can start a real kiseki-server
   binary, connect via gRPC and HTTP, and perform a basic roundtrip.
