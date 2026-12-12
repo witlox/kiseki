@@ -131,3 +131,15 @@ jobs:
       - uses: actions/checkout@v6
       - name: Check every verified kernel function has a production caller
         run: python3 verification/kernel-coverage.py
+
+  # Second toolchain-free gate, on the other side of the same boundary:
+  # kernel-coverage asks "does anything call the proven rule?", this asks
+  # "does the unit actually cover the invariant it claims?". Both are cheap
+  # and neither needs cargo-anneal or Lean, so they run as their own jobs.
+  invariant-attribution:
+    name: Proof Claims Match The Specs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check every claimed invariant ID is in the unit's Spec.lean or target
+        run: python3 verification/invariant-attribution.py

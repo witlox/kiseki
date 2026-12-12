@@ -36,7 +36,7 @@
         test test-fast test-slow test-full e2e perf-gate \
         rust-fmt rust-fmt-check rust-clippy rust-deny rust-build \
         check fmt build clean help arch-check \
-        kernel-coverage check-tools
+        kernel-coverage invariant-attribution check-tools
 
 SHELL := /bin/bash
 
@@ -198,6 +198,15 @@ kernel-coverage: ## Gate: every Anneal-verified kernel fn is reachable from prod
 	@# in seconds and needs neither cargo-anneal nor Lean.
 	python3 verification/kernel-coverage.py
 
+invariant-attribution: ## Gate: every invariant ID verification/README.md claims is actually in that unit's Spec.lean or target .rs
+	@# The README is the index of what the proof suite covers, and
+	@# CLAUDE.md's family-coverage figure is computed from it. A row
+	@# claiming ground the unit never touches inflates the apparent reach
+	@# of the whole suite -- the 2026-12-11 audit found `I-NG1..I-NG17`
+	@# asserted for a kernel covering {NG6c,9,11,12,14,18,19,22,24,26,28}.
+	@# Shrink-only allowlist; pure Python, no toolchain.
+	python3 verification/invariant-attribution.py
+
 # ---------------------------------------------------------------------
 # Architecture enforcement (ADV-3)
 # ---------------------------------------------------------------------
@@ -239,7 +248,7 @@ arch-check: ## Verify cross-crate boundaries (kiseki-control isolation + ADR-042
 
 fmt: rust-fmt ## Apply all formatters
 
-check: rust-fmt-check rust-clippy test-fast arch-check kernel-coverage ## Pre-commit (Tier 1 + lint + arch + kernel reachability)
+check: rust-fmt-check rust-clippy test-fast arch-check kernel-coverage invariant-attribution ## Pre-commit (Tier 1 + lint + arch + kernel reachability + proof-claim honesty)
 
 verify: check ## Alias for `check` — the pre-commit standard
 
