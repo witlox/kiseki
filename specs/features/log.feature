@@ -102,14 +102,31 @@ Feature: Log — Delta ordering, replication, and shard lifecycle
     And new deltas are routed to the appropriate shard by hashed_key range
     And "shard-alpha" continues serving reads for its existing range
 
+  # RETITLED and three claims PARKED. This scenario was named "Split fully
+  # wires the new shard end-to-end (I-L6, I-L12, I-L15)" and did not verify
+  # any of the three wiring claims:
+  #
+  #   * "full RF=3 voter set on three distinct surviving nodes" -- the step
+  #     asserted only `state == Healthy`. `MemShardStore::split_shard`, which
+  #     this scenario really drives via `auto_split::execute_split`, sets
+  #     `raft_members: vec![node_id]` -- a ONE-member Raft group. Asserting
+  #     RF=3 here fails, correctly, because the behaviour does not exist.
+  #   * the I-L12 round-robin leader placement -- the step asserted
+  #     `leader.is_some()`, which the same constructor makes vacuously true
+  #     (`leader: Some(node_id)`). There is no placement policy at all;
+  #     `auto_split.rs` hardcodes the node.
+  #   * the I-L15 control-plane shard-map update and the gateway cache
+  #     invalidation -- both step bodies were empty.
+  #
+  # What it does verify is real and kept: the range partition, and that a key
+  # in the new range commits on the new shard and is refused by the old one.
+  # The title now says that. See
+  # `specs/escalations/2026-12-12-split-midpoint-carry-loss-and-absent-placement-subsystem.md`.
   @library
-  Scenario: Split fully wires the new shard end-to-end (I-L6, I-L12, I-L15 — ADR-033)
+  Scenario: Split partitions the key range and routes writes by it (I-L6 — ADR-033)
     Given "shard-alpha" exceeds its hard ceiling
     When the auto-split trigger fires
-    Then a new Raft group is formed for "shard-alpha-2" with full RF=3 voter set on three distinct surviving nodes
-    And "shard-alpha-2"'s leader is placed per the best-effort round-robin policy (I-L12)
-    And the namespace shard map for the affected namespace is atomically updated through the control plane Raft group to record the new range partition (I-L15)
-    And the gateway routing cache is invalidated so subsequent writes resolve to the correct shard
+    Then a new shard "shard-alpha-2" exists in the Healthy state
     And a write whose hashed_key falls in the new range is committed on "shard-alpha-2" (not on "shard-alpha")
     And no write returns KeyOutOfRange after the split completes
 

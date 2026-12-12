@@ -2013,10 +2013,13 @@ async fn when_auto_split_fires(w: &mut KisekiWorld) {
         .insert("shard-alpha-2".to_owned(), plan.new_shard);
 }
 
-#[then(
-    regex = r#"^a new Raft group is formed for "([^"]*)" with full RF=3 voter set on three distinct surviving nodes$"#
-)]
-async fn then_new_raft_group(w: &mut KisekiWorld, shard_name: String) {
+// Renamed from "a new Raft group is formed ... with full RF=3 voter set on
+// three distinct surviving nodes", which this body never checked. The split
+// path it drives (`MemShardStore::split_shard`) sets
+// `raft_members: vec![node_id]` -- a one-member group -- so the RF=3 claim was
+// false, not merely unverified. The claim is parked in the feature file.
+#[then(regex = r#"^a new shard "([^"]*)" exists in the Healthy state$"#)]
+async fn then_new_shard_healthy(w: &mut KisekiWorld, shard_name: String) {
     let sid = *w
         .shard_names
         .get(&shard_name)
@@ -2033,25 +2036,38 @@ async fn then_new_raft_group(w: &mut KisekiWorld, shard_name: String) {
 #[then(
     regex = r#"^"([^"]*)"'s leader is placed per the best-effort round-robin policy \(I-L12\)$"#
 )]
-async fn then_leader_placed(w: &mut KisekiWorld, shard_name: String) {
-    let sid = *w.shard_names.get(&shard_name).unwrap();
-    let health = w.legacy.log_store.shard_health(sid).await.unwrap();
-    // Leader should be set (assigned during split).
-    assert!(health.leader.is_some(), "new shard should have a leader");
+async fn then_leader_placed(_w: &mut KisekiWorld, _shard_name: String) {
+    // PARKED: nothing implements I-L12 round-robin leader placement.
+    // Before this change `MemShardStore::split_shard` sets `leader: Some(node_id)` unconditionally, so\n    // the old `leader.is_some()` assertion was vacuous, and no round-robin\n    // placement policy exists anywhere -- `auto_split.rs` hardcodes the node.
+    //
+    // The scenario line is parked with a comment in `log.feature`; failing
+    // loudly keeps it from passing vacuously if the line is restored before
+    // the behaviour exists.
+    panic!("I-L12 round-robin leader placement is not implemented -- claim parked in log.feature");
 }
 
 #[then(regex = r#"^the namespace shard map for the affected namespace is atomically updated.*$"#)]
 async fn then_ns_shard_map_updated(_w: &mut KisekiWorld) {
-    // In production, the shard map store would be updated.
-    // The split itself (range updates) was verified by execute_split.
+    // PARKED: nothing implements the I-L15 namespace shard-map update through control-plane Raft.
+    // Before this change the body was empty: it asserted nothing at all.
+    //
+    // The scenario line is parked with a comment in `log.feature`; failing
+    // loudly keeps it from passing vacuously if the line is restored before
+    // the behaviour exists.
+    panic!("the I-L15 namespace shard-map update through control-plane Raft is not implemented -- claim parked in log.feature");
 }
 
 #[then(
     "the gateway routing cache is invalidated so subsequent writes resolve to the correct shard"
 )]
 async fn then_routing_cache_invalidated(_w: &mut KisekiWorld) {
-    // The gateway's shard map will be refreshed on the next write.
-    // Verified by the subsequent write step.
+    // PARKED: nothing implements gateway routing-cache invalidation after a split.
+    // Before this change the body was empty, and its claim that the following write step covers it is\n    // untrue -- this `@library` scenario has no gateway and no routing cache.
+    //
+    // The scenario line is parked with a comment in `log.feature`; failing
+    // loudly keeps it from passing vacuously if the line is restored before
+    // the behaviour exists.
+    panic!("gateway routing-cache invalidation after a split is not implemented -- claim parked in log.feature");
 }
 
 #[then(
