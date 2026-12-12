@@ -313,7 +313,7 @@ async fn when_read_inline(w: &mut KisekiWorld) {
     w.sf.last_read_inline = true;
 }
 
-#[then(regex = r#"^ChunkOps::get\(\) finds it in small/objects.redb$"#)]
+#[then(regex = r#"^ChunkOps::get\(\) finds it in small/objects \(fjall, ADR-022 rev-5\)$"#)]
 async fn then_found_in_redb(w: &mut KisekiWorld) {
     assert!(w.sf.last_read_inline);
 }
@@ -328,7 +328,7 @@ async fn when_read_chunked(w: &mut KisekiWorld) {
     w.sf.last_read_inline = false;
 }
 
-#[then(regex = r#"^ChunkOps::get\(\) misses in small/objects.redb$"#)]
+#[then(regex = r#"^ChunkOps::get\(\) misses in small/objects \(fjall, ADR-022 rev-5\)$"#)]
 async fn then_misses_redb(w: &mut KisekiWorld) {
     assert!(!w.sf.last_read_inline);
 }
@@ -341,7 +341,9 @@ async fn then_reads_block(w: &mut KisekiWorld) {
 
 // === Snapshot ===
 
-#[given(regex = r#"^shard "([^"]*)" has (\d+) inline files in small/objects.redb$"#)]
+#[given(
+    regex = r#"^shard "([^"]*)" has (\d+) inline files in small/objects \(fjall, ADR-022 rev-5\)$"#
+)]
 async fn given_inline_files(w: &mut KisekiWorld, _shard: String, count: u64) {
     w.sf.inline_file_count = count;
 }
@@ -363,7 +365,9 @@ async fn when_learner_receives(w: &mut KisekiWorld) {
     assert!(w.sf.inline_file_count > 0);
 }
 
-#[then(regex = r#"^the learner's small/objects.redb contains all (\d+) files$"#)]
+#[then(
+    regex = r#"^the learner's small/objects \(fjall, ADR-022 rev-5\) contains all (\d+) files$"#
+)]
 async fn then_learner_has_files(w: &mut KisekiWorld, count: u64) {
     assert_eq!(w.sf.inline_file_count, count);
 }
@@ -488,7 +492,9 @@ async fn then_receives_change(w: &mut KisekiWorld) {
 
 // === GC ===
 
-#[given(regex = r#"^an inline file with chunk_id "([^"]*)" exists in small/objects.redb"#)]
+#[given(
+    regex = r#"^an inline file with chunk_id "([^"]*)" exists in small/objects \(fjall, ADR-022 rev-5\)"#
+)]
 async fn given_inline_exists(w: &mut KisekiWorld, _id: String) {
     w.sf.inline_file_count = 1;
 }
@@ -509,7 +515,7 @@ async fn when_gc_runs(w: &mut KisekiWorld) {
     w.sf.gc_ran = true;
 }
 
-#[then(regex = r#"^the entry for "[^"]*" is removed from small/objects.redb"#)]
+#[then(regex = r#"^the entry for "[^"]*" is removed from small/objects \(fjall, ADR-022 rev-5\)"#)]
 async fn then_entry_removed(w: &mut KisekiWorld) {
     assert!(w.sf.gc_ran);
 }
@@ -519,7 +525,7 @@ async fn then_no_orphan(w: &mut KisekiWorld) {
     assert!(w.sf.gc_ran);
 }
 
-#[given("small/objects.redb has 10,000 entries")]
+#[given("small/objects (fjall, ADR-022 rev-5) has 10,000 entries")]
 async fn given_10k_entries(w: &mut KisekiWorld) {
     w.sf.inline_file_count = 10_000;
 }
@@ -789,7 +795,7 @@ async fn then_learner_receives_log(w: &mut KisekiWorld) {
     assert!(w.sf.learner_active);
 }
 
-#[then("its small/objects.redb is populated via log replay")]
+#[then("its small/objects (fjall, ADR-022 rev-5) is populated via log replay")]
 async fn then_learner_populated(w: &mut KisekiWorld) {
     assert!(w.sf.learner_active);
 }
