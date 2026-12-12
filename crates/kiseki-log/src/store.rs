@@ -235,10 +235,20 @@ impl MemShardStore {
             .get_mut(&shard_id)
             .ok_or(LogError::ShardNotFound(shard_id))?;
 
-        let mut midpoint = [0u8; 32];
-        for (i, mid) in midpoint.iter_mut().enumerate() {
-            *mid = shard.info.range_start[i] / 2 + shard.info.range_end[i] / 2;
-        }
+        // I-L6 split point. Previously computed per byte
+        // (`start[i]/2 + end[i]/2`), which drops the carry between bytes:
+        // the error compounds as ranges narrow, and three successive
+        // lower-half splits from a default 64-shard topology land the
+        // "midpoint" exactly on `range_start` while the range is still
+        // 2^248 wide. Nothing checked for that, so the source shard was
+        // left with an empty range and every delta moved to the new shard.
+        //
+        // `compute_midpoint` is the Anneal-verified full-width
+        // `(start + end) / 2` with carry propagation, and returns `None`
+        // precisely when no interior point exists.
+        let midpoint =
+            crate::auto_split::compute_midpoint(&shard.info.range_start, &shard.info.range_end)
+                .ok_or(LogError::ShardRangeIndivisible(shard_id))?;
 
         let old_end = shard.info.range_end;
         shard.info.range_end = midpoint;
@@ -1209,5 +1219,108 @@ mod tests {
         let health = store.shard_health(shard_id).await.unwrap();
         assert_eq!(health.tip, SequenceNumber(0));
         assert_eq!(health.delta_count, 0);
+    }
+
+    /// The other half of the fix: a range with no interior point must be
+    /// refused, not split into an empty half. The per-byte form had no such
+    /// check and would have produced `midpoint == range_start` here.
+    #[test]
+    fn scenario_split_refuses_a_range_with_no_interior_point() {
+        // Adjacent keys: nothing lies strictly between them.
+        let range_start = [0u8; 32];
+        let mut range_end = [0u8; 32];
+        range_end[31] = 0x01;
+
+        let store = MemShardStore::new();
+        let shard_id = ShardId(uuid::Uuid::from_u128(0x00AD_ACE1));
+        store.create_shard(
+            shard_id,
+            OrgId(uuid::Uuid::from_u128(1)),
+            NodeId(1),
+            ShardConfig::default(),
+        );
+        store.update_shard_range(shard_id, range_start, range_end);
+
+        let err = store
+            .split_shard(
+                shard_id,
+                ShardId(uuid::Uuid::from_u128(0x00AD_ACE2)),
+                NodeId(1),
+            )
+            .expect_err("an indivisible range must be refused");
+        assert!(
+            matches!(err, LogError::ShardRangeIndivisible(id) if id == shard_id),
+            "expected ShardRangeIndivisible, got {err:?}",
+        );
+
+        // And the source shard must be untouched by the refusal.
+        let shards = store.shards.lock().lock_or_die("test.shards");
+        let src = &shards.get(&shard_id).expect("source shard").info;
+        assert_eq!(
+            src.range_start, range_start,
+            "refusal must not mutate range"
+        );
+        assert_eq!(src.range_end, range_end, "refusal must not mutate range");
+    }
+
+    /// Regression: `split_shard` computed its midpoint per byte
+    /// (`start[i]/2 + end[i]/2`), which drops the carry between bytes. The
+    /// error compounds as ranges narrow, and after three successive splits
+    /// of a shard's lower half -- starting from a default 64-shard topology
+    /// -- the computed "midpoint" lands exactly on `range_start` while the
+    /// range is still 2^248 wide and the true midpoint is 2^247 away.
+    ///
+    /// Nothing checked for that, so the source shard's range became
+    /// `[start, start)` -- empty -- and the redistribution predicate
+    /// (`hashed_key >= midpoint`) sent every delta to the new shard. With
+    /// the I-L15 range pre-check now live on the Raft append path, the
+    /// source shard then refuses every write routed to it.
+    ///
+    /// `auto_split::compute_midpoint` does the full 256-bit `(start+end)/2`
+    /// with carry propagation and returns `None` when a range genuinely
+    /// cannot be divided, which is what this path must use.
+    #[test]
+    fn scenario_split_midpoint_is_strictly_inside_a_narrow_range() {
+        // The range a shard holds after three lower-half splits of shard 0
+        // in a 64-shard topology: [0x00…, 0x01 00…).
+        let range_start = [0u8; 32];
+        let mut range_end = [0u8; 32];
+        range_end[0] = 0x01;
+
+        let store = MemShardStore::new();
+        let shard_id = ShardId(uuid::Uuid::from_u128(0x0BAD_111D));
+        let tenant_id = OrgId(uuid::Uuid::from_u128(1));
+        let node_id = NodeId(1);
+        store.create_shard(shard_id, tenant_id, node_id, ShardConfig::default());
+        store.update_shard_range(shard_id, range_start, range_end);
+
+        let new_shard_id = ShardId(uuid::Uuid::from_u128(0x0BAD_111E));
+        store
+            .split_shard(shard_id, new_shard_id, node_id)
+            .expect("a 2^248-wide range is splittable");
+
+        let shards = store.shards.lock().lock_or_die("test.shards");
+        let src = &shards.get(&shard_id).expect("source shard").info;
+        let dst = &shards.get(&new_shard_id).expect("new shard").info;
+
+        // The source must keep a non-empty range.
+        assert!(
+            src.range_start < src.range_end,
+            "source shard left with an empty range [{:?}, {:?})",
+            &src.range_start[..4],
+            &src.range_end[..4],
+        );
+        // And the split point must be strictly inside the original range,
+        // not pinned to either edge.
+        assert!(
+            src.range_end > range_start && src.range_end < range_end,
+            "split point {:?} is not strictly inside [{:?}, {:?})",
+            &src.range_end[..4],
+            &range_start[..4],
+            &range_end[..4],
+        );
+        // The two halves must tile the original range exactly.
+        assert_eq!(dst.range_start, src.range_end, "halves must be adjacent");
+        assert_eq!(dst.range_end, range_end, "upper half must keep the old end");
     }
 }

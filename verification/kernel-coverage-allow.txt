@@ -38,10 +38,9 @@ pnfs_security_kernel::node_eligible_for_new_layout
 pnfs_security_kernel::pnfs_fh_valid_on_ds
 shard_kernel::is_delta_gc_eligible
 shard_topology_kernel::key_in_shard_range_u64  # blocked: domain mismatch — takes u64 prefixes, production keys/ranges are [u8;32]. See specs/escalations/2026-12-12-il15-range-kernel-domain-mismatch.md
-shard_topology_kernel::next_placement_backoff_secs
+shard_topology_kernel::next_placement_backoff_secs  # blocked: no enforcement point exists. I-SF4's per-shard placement-change rate limiter is absent -- no backoff state, no placement retry path, and the automatic placement subsystem it would govern is itself unbuilt (auto_split.rs and split.rs both have zero production callers). See specs/escalations/2026-12-12-split-midpoint-carry-loss-and-absent-placement-subsystem.md
 split_merge_kernel::can_merge_adjacent_shards
 split_merge_kernel::combined_under_quarter_ceiling
-split_merge_kernel::is_cross_shard_exdev
 telemetry_budget_kernel::effective_k_threshold
 telemetry_budget_kernel::hint_payload_admissible
 time_kernel::should_refuse_skew_writes

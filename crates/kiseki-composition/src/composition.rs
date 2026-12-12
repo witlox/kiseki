@@ -1030,6 +1030,20 @@ fn name_shard(ns: NamespaceId, name: &str) -> usize {
     usize::try_from(shard).expect("shard < NAME_LOCK_SHARDS fits in usize")
 }
 
+/// Whether a rename crosses independent shard consensus domains and must
+/// fail with `EXDEV` (`I-L8`).
+///
+/// Delegates to the Anneal-verified `is_cross_shard_exdev`. Both arms of
+/// `rename` (the volatile overlay row and the durable row) previously
+/// compared `shard_id != target_shard` inline, so the rule lived in two
+/// places and the proven kernel had no caller at all. One helper, so a
+/// third rename path cannot drift from the other two.
+fn crosses_shard_consensus_domain(src: ShardId, dst: ShardId) -> bool {
+    let (src_hi, src_lo) = src.0.as_u64_pair();
+    let (dst_hi, dst_lo) = dst.0.as_u64_pair();
+    kiseki_log::split_merge_kernel::is_cross_shard_exdev(src_hi, src_lo, dst_hi, dst_lo)
+}
+
 fn id_shard(id: CompositionId) -> usize {
     // UUID bytes are already random — fold the high bytes into a
     // shard index without invoking SipHash for a 1-byte modulo.
@@ -2185,7 +2199,7 @@ impl CompositionOps for CompositionStore {
         {
             let mut pend = self.pending.write();
             if let Some(comp) = pend.get_mut(&id) {
-                if comp.shard_id != target_shard {
+                if crosses_shard_consensus_domain(comp.shard_id, target_shard) {
                     return Err(CompositionError::CrossShardRename(
                         comp.shard_id,
                         target_shard,
@@ -2201,7 +2215,7 @@ impl CompositionOps for CompositionStore {
             .ok_or(CompositionError::CompositionNotFound(id))?;
 
         // I-L8: cross-shard rename → EXDEV.
-        if comp.shard_id != target_shard {
+        if crosses_shard_consensus_domain(comp.shard_id, target_shard) {
             return Err(CompositionError::CrossShardRename(
                 comp.shard_id,
                 target_shard,
@@ -2387,6 +2401,69 @@ mod tests {
             result,
             Err(CompositionError::CrossShardRename(_, _))
         ));
+    }
+
+    /// I-L8 discriminator for the kernel wiring, not just for the rule.
+    ///
+    /// `is_cross_shard_exdev` takes the two shard UUIDs as four `u64`s, so a
+    /// wiring that passed only one half -- or swapped hi and lo -- would
+    /// still pass `cross_shard_rename_returns_exdev` above, whose shard ids
+    /// (1 and 2) differ in the low half. These two cases differ in exactly
+    /// one half each, so either mistake reds one of them.
+    #[test]
+    fn scenario_cross_shard_rename_detects_a_high_half_only_difference() {
+        let store = CompositionStore::new();
+        // Source shard and destination shard share their low 64 bits.
+        let src = ShardId(uuid::Uuid::from_u64_pair(1, 0xFEED));
+        let dst = ShardId(uuid::Uuid::from_u64_pair(2, 0xFEED));
+        store.add_namespace(make_ns(10, test_tenant(), src));
+        store.add_namespace(make_ns(20, test_tenant(), dst));
+
+        let id = store.create(test_ns(), vec![], 0).unwrap();
+        let result = store.rename(id, NamespaceId(uuid::Uuid::from_u128(20)));
+        assert!(
+            matches!(result, Err(CompositionError::CrossShardRename(_, _))),
+            "shards differing only in the high 64 bits are still distinct \
+             consensus domains; got {result:?}",
+        );
+    }
+
+    #[test]
+    fn scenario_cross_shard_rename_detects_a_low_half_only_difference() {
+        let store = CompositionStore::new();
+        // This time the high halves match.
+        let src = ShardId(uuid::Uuid::from_u64_pair(0xFEED, 1));
+        let dst = ShardId(uuid::Uuid::from_u64_pair(0xFEED, 2));
+        store.add_namespace(make_ns(10, test_tenant(), src));
+        store.add_namespace(make_ns(20, test_tenant(), dst));
+
+        let id = store.create(test_ns(), vec![], 0).unwrap();
+        // Take the durable arm of `rename`, not the volatile overlay arm:
+        // both compare shards and both must apply the rule.
+        store.drain_pending(id);
+        let result = store.rename(id, NamespaceId(uuid::Uuid::from_u128(20)));
+        assert!(
+            matches!(result, Err(CompositionError::CrossShardRename(_, _))),
+            "the durable rename path must refuse a cross-shard rename too; \
+             got {result:?}",
+        );
+    }
+
+    /// The same-shard case on the durable arm. Without this, a check that
+    /// refuses *every* rename would pass both cases above.
+    #[test]
+    fn scenario_same_shard_rename_succeeds_on_the_durable_path() {
+        let store = setup();
+        store.add_namespace(make_ns(11, test_tenant(), test_shard()));
+
+        let id = store.create(test_ns(), vec![], 0).unwrap();
+        store.drain_pending(id);
+        let result = store.rename(id, NamespaceId(uuid::Uuid::from_u128(11)));
+        assert!(
+            result.is_ok(),
+            "a rename within one shard must succeed on the durable path; \
+             got {result:?}",
+        );
     }
 
     #[test]

@@ -230,7 +230,16 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     Then the request is rejected with "node identity is Evicted; re-add requires fresh node identity"
     And node-1 remains in state Evicted
 
-  @library @slow
+  # @deferred-feature: there is no auto-split trigger to fire. Both split
+  # planners (kiseki-log/src/auto_split.rs, kiseki-log/src/split.rs) have
+  # zero production callers -- the live path is the operator-driven
+  # SplitShard RPC -- and I-L12's leader placement engine is UNBUILT
+  # (enforcement-map.md:103,146). This scenario's steps previously
+  # fabricated both halves: the When pushed the string "AutoSplitFired:s5"
+  # and the Then for "leader is placed ... NOT on node-1" assigned the
+  # leader to node-2 itself. Goes green when the placement engine lands.
+  # See specs/escalations/2026-12-12-split-midpoint-carry-loss-and-absent-placement-subsystem.md
+  @library @slow @deferred-feature
   Scenario: Split fires during active drain — leader not placed on draining node (ADV-033-8)
     Given node-1 is in state Draining
     And shard "s5" exceeds its hard ceiling (I-L6)

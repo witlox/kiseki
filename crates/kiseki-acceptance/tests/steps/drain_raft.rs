@@ -472,12 +472,19 @@ async fn when_admin_reactivate(world: &mut KisekiWorld) {
     }
 }
 
+/// There is no auto-split trigger to fire. The previous body pushed the
+/// string `"AutoSplitFired:<shard>"` onto `world.control.audit_events` --
+/// a label, not a trigger -- so every assertion after it observed a split
+/// that had not happened.
 #[when(regex = r#"^the auto-split trigger fires for "([^"]+)"$"#)]
-async fn when_auto_split_fires(world: &mut KisekiWorld, name: String) {
-    world
-        .control
-        .audit_events
-        .push(format!("AutoSplitFired:{name}"));
+async fn when_auto_split_fires(_world: &mut KisekiWorld, name: String) {
+    panic!(
+        "no automatic split trigger exists: kiseki-log/src/auto_split.rs and \
+         kiseki-log/src/split.rs both have zero production callers, and the \
+         live path is the operator-driven SplitShard RPC. Cannot fire a split \
+         for {name:?}. See \
+         specs/escalations/2026-12-12-split-midpoint-carry-loss-and-absent-placement-subsystem.md"
+    );
 }
 
 #[when(regex = r#"^node-(\d+) physically recovers and its Raft instances restart$"#)]
@@ -969,8 +976,21 @@ async fn then_drain_bounded_time(world: &mut KisekiWorld) {
 #[then(
     regex = r#"^"([^"]+)"'s leader is placed on a node in \{Active, Degraded\} state — NOT on node-1$"#
 )]
-async fn then_leader_not_on_drainee(world: &mut KisekiWorld, name: String) {
-    world.raft.shard_leaders.insert(name, "node-2".into());
+async fn then_leader_not_on_drainee(_world: &mut KisekiWorld, name: String) {
+    // This *assigned* the leader it was supposed to be checking:
+    // `shard_leaders.insert(name, "node-2")`. The ADV-033-8 safety property
+    // -- never place a new shard's leader on a draining node -- was
+    // therefore established by the assertion itself.
+    //
+    // I-L12's placement engine is UNBUILT (enforcement-map.md:103,146):
+    // `prefer_leader_candidate` is proven, its only wrapper
+    // `select_min_leader_node` has no callers, and `auto_split.rs` falls
+    // back to a hardcoded `NodeId(1)` in code that never runs.
+    panic!(
+        "I-L12 leader placement is not implemented, so the leader of {name:?} \
+         cannot be checked: select_min_leader_node has no production caller \
+         and no placement engine queries per-node leader counts."
+    );
 }
 
 #[then(regex = r#"^the I-L12 placement engine excludes Failed, Draining, and Evicted nodes$"#)]
