@@ -3875,8 +3875,14 @@ mod tests {
     /// falls back to uniform-port derivation).
     #[test]
     fn parse_peer_data_addrs_explicit_and_malformed() {
-        assert!(super::parse_peer_data_addrs(None).is_empty());
-        assert!(super::parse_peer_data_addrs(Some("")).is_empty());
+        assert_eq!(
+            super::parse_peer_data_addrs(None),
+            [] as [(u64, std::string::String); 0]
+        );
+        assert_eq!(
+            super::parse_peer_data_addrs(Some("")),
+            [] as [(u64, std::string::String); 0]
+        );
         let got = super::parse_peer_data_addrs(Some(
             "1=127.0.0.1:41001, 2=127.0.0.1:41002 ,bad,3=,=127.0.0.1:9,4=127.0.0.1:41004",
         ));
@@ -3942,7 +3948,7 @@ mod tests {
     #[test]
     fn no_peers_no_local_addr_returns_empty() {
         let got = super::compute_storage_ds_addrs(&[], &[], None);
-        assert!(got.is_empty());
+        assert_eq!(got, [] as [std::string::String; 0]);
     }
 
     // === ADR-008 rev 2 / ADR-014 — S3 307 peer map for `runtime` ===

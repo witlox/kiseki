@@ -537,7 +537,7 @@ mod tests {
         assert_eq!(buf.total_bytes(), 0);
         // Drained — read returns nothing.
         let (bytes, _) = buf.read(cid(1), 0, 8);
-        assert!(bytes.is_empty());
+        assert_eq!(bytes, [] as [u8; 0]);
     }
 
     /// #74 regression: COMMIT must NOT remove the buffer. Linux pNFS +
@@ -613,7 +613,7 @@ mod tests {
             .expect("entry survives drain");
         assert_eq!(snap.base_composition_id, Some(cid(100)));
         assert_eq!(snap.base_bytes, 8);
-        assert!(snap.data.is_empty());
+        assert_eq!(snap.data, [] as [u8; 0]);
     }
 
     /// #146 — after a drain, the next WRITE at the file offset
@@ -643,7 +643,7 @@ mod tests {
         // Reading from file offset 0 (below the drain boundary) misses
         // the buffer — caller falls through to the gateway via redirect.
         let (bytes, full) = buf.read(cid(1), 0, 4);
-        assert!(bytes.is_empty());
+        assert_eq!(bytes, [] as [u8; 0]);
         assert!(!full);
     }
 
@@ -705,7 +705,7 @@ mod tests {
         let snap = buf.snapshot_for_commit(cid(1)).expect("entry alive");
         assert_eq!(snap.base_composition_id, Some(cid(102)));
         assert_eq!(snap.base_bytes, 24);
-        assert!(snap.data.is_empty());
+        assert_eq!(snap.data, [] as [u8; 0]);
     }
 
     /// #146 — `drain_post_commit` is idempotent on a missing buffer
@@ -736,7 +736,7 @@ mod tests {
         buf.record_redirect(cid(1), cid(2));
         buf.clear_all();
         let (bytes, _) = buf.read(cid(1), 0, 4);
-        assert!(bytes.is_empty());
+        assert_eq!(bytes, [] as [u8; 0]);
         assert_eq!(buf.resolve(cid(1)), cid(1)); // redirect cleared
         assert_eq!(buf.total_bytes(), 0);
     }

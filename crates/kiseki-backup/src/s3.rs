@@ -561,7 +561,10 @@ mod tests {
 
     #[test]
     fn parse_list_keys_returns_empty_for_no_contents() {
-        assert!(parse_list_keys("<ListBucketResult/>").is_empty());
+        assert_eq!(
+            parse_list_keys("<ListBucketResult/>"),
+            [] as [std::string::String; 0]
+        );
     }
 
     #[test]

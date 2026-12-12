@@ -754,7 +754,7 @@ fn policy_narrowing_revokes_subscriptions() {
 
     // Policy narrowing revokes subscriptions for the affected pool.
     let revoked = subs.revoke_for_pool();
-    assert!(!revoked.is_empty());
+    assert_ne!(revoked, [] as [kiseki_advisory::TelemetryChannel; 0]);
 
     // After revocation, no active subscriptions.
     assert!(!subs.is_subscribed(&TelemetryChannel::Backpressure));

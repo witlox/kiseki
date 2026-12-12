@@ -524,7 +524,7 @@ mod tests {
             "s3",
         );
         // The signing key is deterministic — just verify it's non-empty.
-        assert!(!key.as_ref().is_empty());
+        assert_ne!(key.as_ref(), [] as [u8; 0]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

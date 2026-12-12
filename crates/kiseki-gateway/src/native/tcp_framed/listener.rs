@@ -361,7 +361,7 @@ mod tests {
         assert_eq!(view.status, WireStatus::Ok);
         assert_eq!(view.request_id, 7);
         // PutObject response: bulk is empty, meta has the response.
-        assert!(view.bulk.is_empty());
+        assert_eq!(view.bulk, [] as [u8; 0]);
         let put_resp: np::PutObjectResponse = postcard::from_bytes(view.meta).unwrap();
         assert_eq!(put_resp.size, 5);
 

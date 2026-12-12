@@ -2447,7 +2447,7 @@ mod tests {
                 1_300,
             );
         }
-        assert!(inner.deltas.is_empty());
+        assert_eq!(inner.deltas, [] as [crate::delta::Delta; 0]);
         assert_eq!(store.len(), 0, "all inline offloads deleted (I-SF6)");
     }
 

@@ -370,7 +370,7 @@ async fn error_access_denied_xml_body_shape_documented() {
     // these fragments. The auditor / Group-VI implementer references
     // this constant.
     for f in EXPECTED_FRAGMENTS {
-        assert!(!f.is_empty());
+        assert_ne!(*f, "");
     }
 }
 
@@ -505,10 +505,10 @@ async fn aws_s3_error_response_required_fields_pinned() {
     const REQUIRED: &[&str] = &["Code", "Message"];
     const RECOMMENDED: &[&str] = &["Resource", "RequestId", "Key", "BucketName", "HostId"];
     for f in REQUIRED {
-        assert!(!f.is_empty());
+        assert_ne!(*f, "");
     }
     for f in RECOMMENDED {
-        assert!(!f.is_empty());
+        assert_ne!(*f, "");
     }
     assert_eq!(REQUIRED.len(), 2);
     assert_eq!(RECOMMENDED.len(), 5);

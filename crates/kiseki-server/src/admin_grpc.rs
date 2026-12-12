@@ -253,6 +253,6 @@ mod tests {
             .await
             .unwrap()
             .into_inner();
-        assert!(list.snapshots.is_empty());
+        assert_eq!(list.snapshots, [] as [kiseki_proto::v1::SnapshotInfo; 0]);
     }
 }

@@ -700,7 +700,7 @@ mod tests {
 
         // Empty input decodes to empty vec.
         let empty = base64url_decode("").unwrap();
-        assert!(empty.is_empty());
+        assert_eq!(empty, [] as [u8; 0]);
     }
 
     #[test]
@@ -1027,7 +1027,7 @@ mod tests {
             jwks_keys: None,
         };
         // An empty issuer_url indicates no IdP is configured.
-        assert!(no_idp.issuer_url.is_empty());
+        assert_eq!(no_idp.issuer_url, "");
         assert!(no_idp.shared_secret.is_none());
         assert!(no_idp.jwks_keys.is_none());
     }

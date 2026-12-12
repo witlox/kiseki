@@ -164,7 +164,7 @@ fn frame_length_prefix_round_trip_empty() {
     let bytes = frame(b"");
     assert_eq!(bytes, vec![0, 0, 0, 0], "empty body → length=0 prefix only");
     let body = unframe(&bytes).expect("unframe empty");
-    assert!(body.is_empty());
+    assert_eq!(body, []);
 }
 
 #[test]
@@ -263,7 +263,7 @@ fn append_entries_request_postcard_round_trip_empty_entries() {
         leader_commit: None,
     };
     let bytes = postcard::to_stdvec(&req).expect("encode AppendEntries");
-    assert!(!bytes.is_empty());
+    assert_ne!(bytes, [] as [u8; 0]);
 
     let back: AppendEntriesRequest<WireTestConfig> =
         postcard::from_bytes(&bytes).expect("decode AppendEntries");

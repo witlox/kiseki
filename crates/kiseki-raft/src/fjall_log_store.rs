@@ -672,7 +672,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = FjallLogStore::open(&dir.path().join("log")).unwrap();
         let got: Vec<(u64, String, usize)> = store.range_budgeted(10, 20, 1 << 20).unwrap();
-        assert!(got.is_empty());
+        assert_eq!(got, [] as [(u64, std::string::String, usize); 0]);
     }
 
     /// GH #255 — `append_batch` reports `(index, serialized_len)` per

@@ -240,7 +240,7 @@ mod tests {
     fn compact_empty_is_noop() {
         let progress = CompactionProgress::new();
         let retained = compact_deltas(&[], &progress, 1);
-        assert!(retained.is_empty());
+        assert_eq!(retained, [] as [crate::delta::Delta; 0]);
     }
 
     #[test]

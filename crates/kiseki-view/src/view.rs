@@ -436,7 +436,7 @@ mod tests {
             .unwrap_or_else(|_| unreachable!());
 
         let view = store.get_view(view_id).unwrap_or_else(|_| unreachable!());
-        assert!(view.pins.is_empty());
+        assert_eq!(view.pins, [] as [crate::pin::ReadPin; 0]);
     }
 
     #[test]

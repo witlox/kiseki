@@ -2311,7 +2311,7 @@ mod tests {
         assert_eq!(cs.shard_count, 1, "single-shard until W5");
         assert_eq!(cs.leader_node, "node-1");
         assert!(!cs.maintenance_mode);
-        assert!(!cs.sampled_at.is_empty());
+        assert_ne!(cs.sampled_at, "");
     }
 
     #[tokio::test]
@@ -2381,7 +2381,10 @@ mod tests {
             }))
             .await
             .expect("list_shards ok");
-        assert!(resp.into_inner().shards.is_empty());
+        assert_eq!(
+            resp.into_inner().shards,
+            [] as [kiseki_proto::v1::AdminShardInfo; 0]
+        );
     }
 
     #[tokio::test]
@@ -2428,7 +2431,10 @@ mod tests {
             .list_repairs(Request::new(pb::ListRepairsRequest::default()))
             .await
             .expect("list_repairs ok");
-        assert!(resp.into_inner().repairs.is_empty());
+        assert_eq!(
+            resp.into_inner().repairs,
+            [] as [kiseki_proto::v1::RepairRecord; 0]
+        );
     }
 
     #[tokio::test]
@@ -2476,7 +2482,10 @@ mod tests {
             .list_repairs(Request::new(pb::ListRepairsRequest::default()))
             .await
             .expect("list_repairs ok");
-        assert!(resp.into_inner().repairs.is_empty());
+        assert_eq!(
+            resp.into_inner().repairs,
+            [] as [kiseki_proto::v1::RepairRecord; 0]
+        );
     }
 
     // ====================================================================
@@ -2880,7 +2889,10 @@ mod tests {
             .list_devices(Request::new(pb::ListDevicesRequest::default()))
             .await
             .expect("ok");
-        assert!(r.into_inner().devices.is_empty());
+        assert_eq!(
+            r.into_inner().devices,
+            [] as [kiseki_proto::v1::DeviceInfo; 0]
+        );
     }
 
     #[tokio::test]
@@ -2905,7 +2917,7 @@ mod tests {
             .await
             .expect("ok")
             .into_inner();
-        assert!(!r.evacuation_id.is_empty());
+        assert_ne!(r.evacuation_id, "");
         assert!(registry.cancel(&r.evacuation_id), "id must be registered");
     }
 
@@ -3241,7 +3253,7 @@ mod tests {
             .expect("ok")
             .into_inner();
         assert_eq!(r.left_shard_id, shard.0.to_string());
-        assert!(!r.right_shard_id.is_empty());
+        assert_ne!(r.right_shard_id, "");
         assert_ne!(r.left_shard_id, r.right_shard_id);
     }
 

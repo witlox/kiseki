@@ -217,7 +217,7 @@ mod tests {
     fn record_returns_assigned_id() {
         let t = RepairTracker::new();
         let id = t.start(RepairTrigger::Manual, cid(1), "manual repair");
-        assert!(!id.is_empty());
+        assert_ne!(id, "");
         assert_eq!(t.len(), 1);
     }
 

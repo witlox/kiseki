@@ -239,6 +239,9 @@ mod tests {
         let store = InMemIntentStore::new();
         let mut sink = RaftLogIncorporationSink::new(RecordingAppender::new(), handle);
         assert_eq!(Committer::run(&store, &mut sink).unwrap(), 0);
-        assert!(sink.appender.batches().is_empty());
+        assert_eq!(
+            sink.appender.batches(),
+            [] as [std::vec::Vec<kiseki_common::HybridLogicalClock>; 0]
+        );
     }
 }

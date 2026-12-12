@@ -139,9 +139,9 @@ mod tests {
     #[test]
     fn empty_nodes_returns_empty_placement() {
         let placement = pick_placement(&cid(0x55), &[], 3);
-        assert!(placement.is_empty());
+        assert_eq!(placement, [] as [u64; 0]);
         let placement = pick_placement(&cid(0x55), &[1, 2, 3], 0);
-        assert!(placement.is_empty());
+        assert_eq!(placement, [] as [u64; 0]);
     }
 
     /// Removing a node only relocates the chunks that were on it —

@@ -163,8 +163,11 @@ mod tests {
     async fn empty_plan_yields_empty_bindings_and_empty_data_addr() {
         let plan = plan_with(Vec::new());
         let info = node_info_from_plan(1, np::NodeState::Active, &plan);
-        assert!(info.bindings.is_empty());
-        assert!(info.data_addr.is_empty());
+        assert_eq!(
+            info.bindings,
+            [] as [kiseki_proto::v1::native::BindingEndpoint; 0]
+        );
+        assert_eq!(info.data_addr, "");
     }
 
     #[tokio::test(flavor = "multi_thread")]

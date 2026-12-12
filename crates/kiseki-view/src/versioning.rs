@@ -242,7 +242,10 @@ mod tests {
     fn nonexistent_key() {
         let store = VersionStore::new();
         assert!(store.current_version(&key_a()).is_none());
-        assert!(store.list_versions(&key_a()).is_empty());
+        assert_eq!(
+            store.list_versions(&key_a()),
+            [] as [&crate::versioning::ObjectVersion; 0]
+        );
     }
 
     #[test]

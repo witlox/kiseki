@@ -552,6 +552,6 @@ mod tests {
         assert_eq!(short, [1, 2, 3, 4]);
         let mut empty: Vec<u8> = Vec::new();
         stamp_prefix(&mut empty, 7, 7);
-        assert!(empty.is_empty());
+        assert_eq!(empty, [] as [u8; 0]);
     }
 }

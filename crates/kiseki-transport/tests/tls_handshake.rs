@@ -156,7 +156,7 @@ async fn mtls_handshake_and_echo() {
 
     // Verify peer identity was extracted.
     let identity = conn.peer_identity();
-    assert!(!identity.common_name.is_empty());
+    assert_ne!(identity.common_name, "");
     assert_ne!(identity.cert_fingerprint, [0u8; 32]);
     assert_eq!(conn.remote_addr(), addr);
 

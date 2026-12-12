@@ -723,7 +723,7 @@ mod tests {
             .filter(|p| p.device_class == DeviceClass::NvmeSsd && p.name != "fast-nvme-a")
             .collect();
 
-        assert!(!healthy_same_class.is_empty());
+        assert_ne!(healthy_same_class, [] as [&crate::pool::AffinityPool; 0]);
         let redirected = healthy_same_class[0];
         assert_eq!(redirected.device_class, DeviceClass::NvmeSsd);
         assert_eq!(redirected.name, "fast-nvme-b");
@@ -755,7 +755,7 @@ mod tests {
             .filter(|p| p.device_class == DeviceClass::NvmeSsd && p.name != "fast-nvme")
             .collect();
 
-        assert!(same_class_healthy.is_empty());
+        assert_eq!(same_class_healthy, [] as [&crate::pool::AffinityPool; 0]);
 
         // This condition maps to ENOSPC (PoolFull error).
         let err = ChunkError::PoolFull("fast-nvme: no same-class sibling available".into());

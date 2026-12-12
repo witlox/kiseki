@@ -217,7 +217,7 @@ mod tests {
     #[test]
     fn integrity_check_runs() {
         let results = check_integrity();
-        assert!(!results.is_empty());
+        assert_ne!(results, [] as [crate::integrity::IntegrityStatus; 0]);
         // In test environment, should be OK (no debugger, or non-Linux).
         // We don't assert specific status since it depends on the environment.
     }

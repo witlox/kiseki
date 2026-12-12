@@ -270,7 +270,7 @@ mod tests {
         progress.cancel();
 
         let results = run_rewrap_batch(&aead, &old, &new, &envelopes, &progress);
-        assert!(results.is_empty());
+        assert_eq!(results, [] as [kiseki_crypto::envelope::Envelope; 0]);
         assert!(progress.is_done());
     }
 

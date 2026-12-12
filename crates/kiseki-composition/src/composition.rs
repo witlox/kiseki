@@ -2567,7 +2567,7 @@ mod tests {
         let comp = store.get(id).unwrap();
 
         assert!(comp.has_inline_data);
-        assert!(comp.chunks.is_empty());
+        assert_eq!(comp.chunks, [] as [kiseki_common::ChunkId; 0]);
         assert_eq!(comp.size, 512);
     }
 
@@ -3246,7 +3246,10 @@ mod tests {
         // Legacy fixed-length payload (no tier section) → empty policy.
         let legacy = &bytes[..NAMESPACE_CREATE_PAYLOAD_LEN];
         let back_legacy = decode_namespace_create_payload(legacy).expect("legacy decode");
-        assert!(back_legacy.tier_policy.is_empty());
+        assert_eq!(
+            back_legacy.tier_policy,
+            [] as [crate::namespace::TierQuota; 0]
+        );
     }
 
     /// ADR-048 — the `MigrateChunkLocations` payload round-trips
@@ -3269,7 +3272,7 @@ mod tests {
         // Empty entries section is valid.
         let empty = encode_migrate_chunk_locations_payload(comp, "p", slab, &[]);
         let decoded = decode_migrate_chunk_locations_payload(&empty).expect("decode-empty");
-        assert!(decoded.entries.is_empty());
+        assert_eq!(decoded.entries, [] as [(u32, u64, u32); 0]);
     }
 
     /// ADR-024 2026-05-31 amendment: the per-namespace size-band pool

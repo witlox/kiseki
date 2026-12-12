@@ -441,7 +441,7 @@ mod tests {
     fn release_nonexistent_returns_empty() {
         let mut mgr = StagingManager::new(None, StagingConfig::default());
         let released = mgr.release("/nonexistent");
-        assert!(released.is_empty());
+        assert_eq!(released, [] as [kiseki_common::ChunkId; 0]);
     }
 
     // ---------------------------------------------------------------

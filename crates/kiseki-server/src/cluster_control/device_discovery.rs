@@ -634,7 +634,7 @@ proc /proc proc rw 0 0
         assert_eq!(inv.node_id, NodeId(42));
         assert_eq!(inv.refreshed_ms, 1_700_000_000_000);
         // The non-existent path has total_bytes=0 so it's filtered out.
-        assert!(inv.devices.is_empty());
+        assert_eq!(inv.devices, [] as [kiseki_common::DeviceEntry; 0]);
     }
 
     #[test]
@@ -645,7 +645,7 @@ proc /proc proc rw 0 0
         let cwd = std::env::current_dir().expect("cwd");
         let inv = discover_with_proc_mounts(NodeId(1), Some(&cwd), &tags, 0, "");
         // Should have at least the data_dir fallback entry.
-        assert!(!inv.devices.is_empty());
+        assert_ne!(inv.devices, [] as [kiseki_common::DeviceEntry; 0]);
         let dir_entry = &inv.devices[0];
         assert_eq!(dir_entry.tag.as_deref(), Some("data-dir-default"));
         assert!(!dir_entry.exclusive);
@@ -657,7 +657,7 @@ proc /proc proc rw 0 0
         let cwd = std::env::current_dir().expect("cwd");
         let tags = DeviceTagMap::parse(&format!("{}=operator-tag", cwd.display()));
         let inv = discover_with_proc_mounts(NodeId(1), Some(&cwd), &tags, 0, "");
-        assert!(!inv.devices.is_empty());
+        assert_ne!(inv.devices, [] as [kiseki_common::DeviceEntry; 0]);
         assert_eq!(
             inv.devices[0].tag.as_deref(),
             Some("operator-tag"),

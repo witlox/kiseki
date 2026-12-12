@@ -405,7 +405,7 @@ mod tests {
         let envelope =
             seal_envelope(&aead, &master, &chunk_id, b"").unwrap_or_else(|_| unreachable!());
         let decrypted = open_envelope(&aead, &master, &envelope).unwrap_or_else(|_| unreachable!());
-        assert!(decrypted.is_empty());
+        assert_eq!(decrypted, [] as [u8; 0]);
     }
 
     #[test]

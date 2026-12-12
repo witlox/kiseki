@@ -307,7 +307,7 @@ mod tests {
         assert_eq!(format!("{old_state}"), "Healthy");
         assert_eq!(format!("{new_state}"), "Degraded");
         assert_eq!(dev.id, "dev-1");
-        assert!(!reason.is_empty());
+        assert_ne!(reason, "");
 
         // Structured event data must include: device_id, old_state, new_state, reason.
         let event = DeviceStateTransition {

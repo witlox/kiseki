@@ -203,7 +203,7 @@ mod tests {
         let chunks = vec![ChunkId([0x99; 32])];
 
         let plan = plan_evacuation(dev, chunks, vec![], 1024);
-        assert!(plan.target_devices.is_empty());
+        assert_eq!(plan.target_devices, [] as [[u8; 16]; 0]);
         assert_eq!(plan.chunks_to_evacuate.len(), 1);
     }
 
@@ -248,7 +248,7 @@ mod tests {
         r.register("ev-2".to_owned(), p);
         r.unregister("ev-2");
         assert!(!r.cancel("ev-2"), "after unregister id must be absent");
-        assert!(r.ids().is_empty());
+        assert_eq!(r.ids(), [] as [std::string::String; 0]);
     }
 
     #[test]

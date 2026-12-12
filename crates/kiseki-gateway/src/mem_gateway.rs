@@ -4407,7 +4407,7 @@ mod chunking_tests {
             })
             .await
             .unwrap();
-        assert!(read.data.is_empty());
+        assert_eq!(read.data, [] as [u8; 0]);
         assert!(read.eof);
     }
 
@@ -4446,7 +4446,7 @@ mod chunking_tests {
             })
             .await
             .unwrap();
-        assert!(read.data.is_empty());
+        assert_eq!(read.data, [] as [u8; 0]);
         assert!(!read.eof); // start (0) < comp.size, so not at EOF
     }
 

@@ -1474,10 +1474,9 @@ pub async fn run_s3_server(
                 }
             });
         }
-    } else {
-        tracing::warn!(addr = %addr, "S3 HTTP gateway listening (PLAINTEXT — development only)");
-        axum::serve(listener, router).await.ok();
     }
+    tracing::warn!(addr = %addr, "S3 HTTP gateway listening (PLAINTEXT — development only)");
+    axum::serve(listener, router).await.ok();
 }
 
 #[cfg(test)]

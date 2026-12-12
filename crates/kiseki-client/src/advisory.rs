@@ -703,7 +703,7 @@ mod tests {
         // Each hint is independently serializable.
         for hint in &hints {
             let json = serde_json::to_vec(hint).unwrap();
-            assert!(!json.is_empty());
+            assert_ne!(json, [] as [u8; 0]);
         }
     }
 

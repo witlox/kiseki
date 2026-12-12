@@ -1057,7 +1057,7 @@ mod tests {
             .start_multipart(NamespaceId(uuid::Uuid::nil()))
             .await
             .expect("start_multipart");
-        assert!(!uid.is_empty());
+        assert_ne!(uid, "");
 
         let etag = c.upload_part(&uid, 3, b"abc").await.expect("upload_part");
         // v4 impl uses the bare part_number as the ETag — distinct

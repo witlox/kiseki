@@ -375,7 +375,7 @@ mod tests {
         let (status, meta, bulk) = dispatch_verb(&server, &principal, "not_a_verb", &[], &[]).await;
         assert_eq!(status, WireStatus::UnknownVerb);
         assert_eq!(meta, b"not_a_verb");
-        assert!(bulk.is_empty());
+        assert_eq!(bulk, [] as [u8; 0]);
     }
 
     #[tokio::test]
@@ -385,7 +385,7 @@ mod tests {
         let (status, _meta, bulk) =
             dispatch_verb(&server, &principal, "lookup_by_name", &[0xFF; 4], &[]).await;
         assert_eq!(status, WireStatus::ProtocolError);
-        assert!(bulk.is_empty());
+        assert_eq!(bulk, [] as [u8; 0]);
     }
 
     #[tokio::test]
@@ -394,7 +394,7 @@ mod tests {
         let principal = anon_principal();
         let (status, meta, bulk) = dispatch_verb(&server, &principal, "fsync", &[], &[]).await;
         assert_eq!(status, WireStatus::Ok);
-        assert!(bulk.is_empty());
+        assert_eq!(bulk, [] as [u8; 0]);
         let _resp: np::FsyncResponse = postcard::from_bytes(&meta).expect("decode");
     }
 

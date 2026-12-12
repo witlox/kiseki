@@ -128,7 +128,7 @@ mod tests {
         // unambiguously to the cross-check.
         let req: Request<()> = Request::new(());
         let p = principal_from_request(&req);
-        assert!(p.cert_san_canonical().is_empty());
+        assert_eq!(p.cert_san_canonical(), "");
     }
 
     #[tokio::test(flavor = "multi_thread")]

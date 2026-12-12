@@ -98,7 +98,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn empty_canonical_san_yields_empty_string() {
         let p = TcpFramedPrincipal::new("", ConnectionId(0));
-        assert!(p.cert_san_canonical().is_empty());
+        assert_eq!(p.cert_san_canonical(), "");
     }
 
     /// Different connection ids on the same SAN — the principal can

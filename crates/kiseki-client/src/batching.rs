@@ -131,6 +131,6 @@ mod tests {
     fn empty_flush() {
         let mut batcher = WriteBatcher::new(BatchConfig::default());
         let batch = batcher.flush();
-        assert!(batch.is_empty());
+        assert_eq!(batch, [] as [u8; 0]);
     }
 }

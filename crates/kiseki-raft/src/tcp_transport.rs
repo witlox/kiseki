@@ -2574,7 +2574,7 @@ mod tests {
 
         let (status, body) = raw_rpc(&addr, shard, "something_unknown", &[]).await;
         assert_eq!(status, DispatchStatus::ParseError as u8);
-        assert!(body.is_empty());
+        assert_eq!(body, [] as [u8; 0]);
     }
 
     /// `unregister_aux` removes the aux dispatcher — a previously-routed
@@ -2597,7 +2597,7 @@ mod tests {
         registry.unregister_aux(shard);
         let (status, body) = raw_rpc(&addr, shard, "intent_test", &[]).await;
         assert_eq!(status, DispatchStatus::ParseError as u8);
-        assert!(body.is_empty());
+        assert_eq!(body, [] as [u8; 0]);
     }
 
     // -----------------------------------------------------------------

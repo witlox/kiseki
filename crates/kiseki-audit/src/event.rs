@@ -223,7 +223,7 @@ mod tests {
         let hold = hipaa_retention_hold();
         assert_eq!(hold.ttl_years, 6, "HIPAA §164.530(j) requires 6 years");
         assert_eq!(hold.compliance_tag, "HIPAA");
-        assert!(!hold.name.is_empty());
+        assert_ne!(hold.name, "");
     }
 
     // ---------------------------------------------------------------

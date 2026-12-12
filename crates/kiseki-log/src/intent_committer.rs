@@ -439,7 +439,7 @@ mod tests {
         let store = InMemIntentStore::new();
         let mut sink = RecordingSink::new();
         assert_eq!(Committer::run(&store, &mut sink).unwrap(), 0);
-        assert!(sink.incorporated.is_empty());
+        assert_eq!(sink.incorporated, [] as [crate::intent::PerspectiveSeq; 0]);
     }
 
     /// PART 8 §U — drain-all caps each pass at `DRAIN_BATCH_CAP`. A store

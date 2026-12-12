@@ -224,7 +224,7 @@ mod tests {
     #[test]
     fn flush_empty_returns_empty() {
         let mut q = TrimQueue::new(TrimConfig::default());
-        assert!(q.flush().is_empty());
+        assert_eq!(q.flush(), []);
     }
 
     #[test]

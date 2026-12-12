@@ -16,10 +16,19 @@
 //     The chain lowers to a `switchInt` cascade with one basic block per case,
 //     which is what the proof case-splits on; `a || b || c` would lower to
 //     short-circuit operators instead.
+//   - `needless_bool`: `can_drain_node`'s guard-then-`true` shape is
+//     deliberate. The early `return false` is the refusal branch the I-N4
+//     proof reasons about, and it lowers to a `switchInt` with a distinct
+//     basic block; collapsing it to `!(a && b)` lowers to short-circuit
+//     operators and a single block, changing the captured MIR.
+//     `cargo clippy --fix` DID attempt this rewrite on 2026-12-11 and was
+//     reverted — a silent MIR change here would leave
+//     `verification/inplace_node_drain_kernel/Proof.lean` proving a shape the
+//     crate no longer has, caught only by the receipt's source digest.
 //
 // Module-level rather than per-function: every item here is proof-shaped, so
 // there is no ordinary code for a blanket allow to mask.
-#![allow(clippy::if_same_then_else)]
+#![allow(clippy::if_same_then_else, clippy::needless_bool)]
 
 /// Returns `true` iff draining a node holding `target_voter_shards` voter slots
 /// can maintain `replication_factor` voters across `candidate_eligible_excluding_target`

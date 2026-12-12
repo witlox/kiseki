@@ -412,7 +412,7 @@ mod tests {
             let (request_id, verb, meta, bulk) = read_v3_request(&mut server_side).await;
             assert_eq!(verb, "ping");
             assert_eq!(meta, b"hello".to_vec());
-            assert!(bulk.is_empty());
+            assert_eq!(bulk, [] as [u8; 0]);
 
             let resp_frame =
                 encode_response_frame(WireStatus::Ok, request_id, b"world", &[]).unwrap();
@@ -427,7 +427,7 @@ mod tests {
             .unwrap();
         assert_eq!(status, WireStatus::Ok);
         assert_eq!(meta, b"world");
-        assert!(bulk.is_empty());
+        assert_eq!(bulk, [] as [u8; 0]);
 
         server_task.await.unwrap();
     }
@@ -445,7 +445,7 @@ mod tests {
         let client = TcpFramedClient::from_stream(client_side);
         let (meta, bulk) = client.call_ok("v", Vec::new(), Vec::new()).await.unwrap();
         assert_eq!(meta, vec![1, 2, 3]);
-        assert!(bulk.is_empty());
+        assert_eq!(bulk, [] as [u8; 0]);
         server_task.await.unwrap();
     }
 
@@ -620,7 +620,7 @@ mod tests {
             .await
             .unwrap();
         // PutObject response has no bulk.
-        assert!(resp_bulk.is_empty());
+        assert_eq!(resp_bulk, [] as [u8; 0]);
         let put_resp: np::PutObjectResponse = postcard::from_bytes(&resp_meta).unwrap();
         assert_eq!(put_resp.size, 5);
         assert!(put_resp.composition_id.is_some());

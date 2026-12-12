@@ -158,7 +158,7 @@ async fn read_past_eof_returns_empty() {
         .await
         .unwrap();
 
-    assert!(read_resp.data.is_empty());
+    assert_eq!(read_resp.data, [] as [u8; 0]);
     assert!(read_resp.eof);
 }
 
@@ -315,7 +315,7 @@ mod s3_tests {
             .await
             .unwrap();
 
-        assert!(!put_resp.etag.is_empty());
+        assert_ne!(put_resp.etag, "");
 
         // Parse the etag back to composition ID to read.
         let comp_id =

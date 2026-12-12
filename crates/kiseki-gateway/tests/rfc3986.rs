@@ -444,6 +444,6 @@ async fn s3_5_fragment_is_not_part_of_request_uri_on_server() {
     // server-side test is needed because the byte never reaches us.
     const RULE: &str = "request-target excludes URI fragment per RFC 7230 §5.3";
     // Sentinel — the rule string is non-empty and references RFC 7230.
-    assert!(!RULE.is_empty());
+    assert_ne!(RULE, "");
     assert!(RULE.contains("RFC 7230"));
 }

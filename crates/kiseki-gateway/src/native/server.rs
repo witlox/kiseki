@@ -1542,8 +1542,11 @@ mod tests {
             .unwrap();
         // 304-equivalent: same version, empty payload.
         assert_eq!(resp.topology_version, 1);
-        assert!(resp.nodes.is_empty());
-        assert!(resp.shards.is_empty());
+        assert_eq!(resp.nodes, [] as [kiseki_proto::v1::native::NodeInfo; 0]);
+        assert_eq!(
+            resp.shards,
+            [] as [kiseki_proto::v1::native::ShardLeadership; 0]
+        );
     }
 
     #[tokio::test]

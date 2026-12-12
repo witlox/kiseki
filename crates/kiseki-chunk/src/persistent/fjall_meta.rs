@@ -300,7 +300,10 @@ mod tests {
         let r = sample(11);
         store.put_chunk(&r).unwrap();
         store.remove_chunk(&ChunkId(r.chunk_id)).unwrap();
-        assert!(store.iter_chunks().unwrap().is_empty());
+        assert_eq!(
+            store.iter_chunks().unwrap(),
+            [] as [crate::persistent::encoding::ChunkRecord; 0]
+        );
     }
 
     #[test]
@@ -357,7 +360,13 @@ mod tests {
         store
             .remove_chunk_and_fragments(&id, &[0, 1, 2, 3])
             .unwrap();
-        assert!(store.iter_chunks().unwrap().is_empty());
-        assert!(store.iter_fragments().unwrap().is_empty());
+        assert_eq!(
+            store.iter_chunks().unwrap(),
+            [] as [crate::persistent::encoding::ChunkRecord; 0]
+        );
+        assert_eq!(
+            store.iter_fragments().unwrap(),
+            [] as [crate::persistent::encoding::FragmentRecord; 0]
+        );
     }
 }

@@ -269,7 +269,7 @@ mod tests {
         assert!(!plans.is_empty());
         assert_eq!(plans[0].source_device, [1; 16]);
         assert_eq!(plans[0].target_device, [2; 16]);
-        assert!(!plans[0].chunks_to_move.is_empty());
+        assert_ne!(plans[0].chunks_to_move, [] as [kiseki_common::ChunkId; 0]);
         assert!(plans[0].estimated_bytes > 0);
     }
 

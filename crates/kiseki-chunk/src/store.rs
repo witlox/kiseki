@@ -939,7 +939,7 @@ mod tests {
     #[test]
     fn list_chunk_ids_on_empty_store_is_empty() {
         let store = setup_store();
-        assert!(store.list_chunk_ids().is_empty());
+        assert_eq!(store.list_chunk_ids(), [] as [kiseki_common::ChunkId; 0]);
     }
 
     /// Phase 16c step 6: fragment storage is keyed by
@@ -991,7 +991,7 @@ mod tests {
         // Second delete: idempotent no-op.
         assert!(!store.delete_fragment(&cid, 1).unwrap());
         // list_fragments now returns empty for that chunk.
-        assert!(store.list_fragments(&cid).is_empty());
+        assert_eq!(store.list_fragments(&cid), [] as [u32; 0]);
     }
 
     #[test]
@@ -1270,7 +1270,10 @@ mod tests {
         let unauthorized_resp = LocalityResponse {
             chunk_classes: vec![],
         };
-        assert!(unauthorized_resp.chunk_classes.is_empty());
+        assert_eq!(
+            unauthorized_resp.chunk_classes,
+            [] as [(kiseki_common::ChunkId, LocalityClass); 0]
+        );
     }
 
     // ---------------------------------------------------------------

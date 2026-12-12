@@ -243,7 +243,7 @@ mod tests {
     #[test]
     fn parse_cpu_list_missing_file() {
         let cpus = parse_cpu_list(Path::new("/nonexistent/cpulist"));
-        assert!(cpus.is_empty());
+        assert_eq!(cpus, [] as [u32; 0]);
     }
 
     #[test]

@@ -241,7 +241,7 @@ mod tests {
             limit: 100,
             event_type: None,
         });
-        assert!(events.is_empty());
+        assert_eq!(events, [] as [crate::event::AuditEvent; 0]);
     }
 
     #[test]
@@ -297,7 +297,7 @@ mod tests {
             limit: 100,
             event_type: None,
         });
-        assert!(events.is_empty());
+        assert_eq!(events, [] as [crate::event::AuditEvent; 0]);
 
         // Tip is zero.
         assert_eq!(log.tip(Some(test_tenant())), SequenceNumber(0));
@@ -308,7 +308,7 @@ mod tests {
 
         // Export returns empty.
         let export = log.tenant_export(test_tenant());
-        assert!(export.is_empty());
+        assert_eq!(export, [] as [crate::event::AuditEvent; 0]);
     }
 
     #[test]

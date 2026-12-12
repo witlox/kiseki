@@ -306,7 +306,7 @@ mod tests {
         let mut frags: Vec<Option<Vec<u8>>> =
             encoded.fragments.iter().map(|f| Some(f.clone())).collect();
         let decoded = decode(&mut frags, 8, 3, 0).unwrap();
-        assert!(decoded.is_empty());
+        assert_eq!(decoded, [] as [u8; 0]);
     }
 
     #[test]
@@ -315,7 +315,7 @@ mod tests {
         // must succeed: there's nothing to reconstruct.
         let mut frags: Vec<Option<Vec<u8>>> = vec![None, None, None, None, None, None];
         let decoded = decode(&mut frags, 4, 2, 0).unwrap();
-        assert!(decoded.is_empty());
+        assert_eq!(decoded, [] as [u8; 0]);
     }
 
     #[test]

@@ -210,7 +210,7 @@ mod tests {
         let provider = InternalProvider::new(test_key());
         let wrapped = provider.wrap(b"", b"aad").unwrap();
         let unwrapped = provider.unwrap(&wrapped, b"aad").unwrap();
-        assert!(unwrapped.is_empty());
+        assert_eq!(unwrapped, [] as [u8; 0]);
     }
 
     #[test]

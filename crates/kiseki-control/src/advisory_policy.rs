@@ -495,7 +495,7 @@ mod tests {
         // Cluster-admin view: workflow_id is opaque hash
         for event in &events {
             let (event_type, opaque_id) = event.as_cluster_admin_view();
-            assert!(!event_type.is_empty());
+            assert_ne!(event_type, "");
             if !opaque_id.is_empty() {
                 assert!(
                     opaque_id.starts_with("hash:"),

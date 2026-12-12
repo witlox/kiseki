@@ -2383,7 +2383,10 @@ mod tests {
         let map = fresh_map();
         let s = shard(1);
         record_local_position(&map, s, HYDRATOR_CONSUMER, SequenceNumber::BUFFERED);
-        assert!(read_local_positions(&map, s).is_empty());
+        assert_eq!(
+            read_local_positions(&map, s),
+            [] as [(std::string::String, u64); 0]
+        );
     }
 
     /// `LogOps::report_consumer_position` on the production store
@@ -2401,7 +2404,10 @@ mod tests {
             store.local_consumer_positions(s),
             vec![(HYDRATOR_CONSUMER.to_owned(), 42)],
         );
-        assert!(store.local_consumer_positions(shard(0xDEAD)).is_empty());
+        assert_eq!(
+            store.local_consumer_positions(shard(0xDEAD)),
+            [] as [(std::string::String, u64); 0]
+        );
     }
 
     // --- watermark_advance_decision (P3 / I-L4) --------------------------

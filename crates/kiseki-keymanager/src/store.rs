@@ -374,7 +374,7 @@ mod tests {
         );
         assert_eq!(rotation_event.event_type, KeyEventType::KeyRotation);
         assert_eq!(rotation_event.tenant_id, Some("org-pharma".to_string()));
-        assert!(!rotation_event.timestamp.is_empty());
+        assert_ne!(rotation_event.timestamp, "");
 
         // 3. Key destruction event — crypto-shred.
         let destroy_event = KeyLifecycleEvent::tenant_event(

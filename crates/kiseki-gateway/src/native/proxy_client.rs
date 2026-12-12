@@ -392,6 +392,9 @@ mod tests {
         let pc = ProxyClient::new(nid(1));
         pc.register_node(nid(2), "127.0.0.1:9100".to_owned());
         pc.forget_node(nid(2));
-        assert!(pc.registered_nodes().is_empty());
+        assert_eq!(
+            pc.registered_nodes(),
+            [] as [(kiseki_common::NodeId, std::string::String); 0]
+        );
     }
 }
