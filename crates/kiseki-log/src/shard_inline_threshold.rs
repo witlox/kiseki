@@ -116,19 +116,26 @@ impl InlineThroughputGuard {
     /// Effective threshold: the configured value if the current
     /// rolling MB/s is at-or-below the cap, otherwise `floor` so the
     /// next writes get pushed to the chunk fabric and relieve the
-    /// Raft log.
+    /// Raft log (`I-SF7`).
     ///
     /// Intended to be called by the leader's periodic recompute
     /// (every few seconds) and by any reader that needs the live
     /// effective number (e.g. the gateway's per-write band check, if
     /// it is wired to consult the guard directly).
+    ///
+    /// The decision itself is the Anneal-verified kernel rule; this
+    /// method only supplies the live rate. Before 2026-12-12 the
+    /// `if/else` was reproduced here byte-for-byte, which left the
+    /// proof guarding an unreachable copy of the rule.
     #[must_use]
     pub fn effective_threshold(&mut self, now: Instant, configured: u64, floor: u64) -> u64 {
-        if self.current_mbps(now) > self.mbps_limit {
-            floor
-        } else {
-            configured
-        }
+        let current_mbps = self.current_mbps(now);
+        kiseki_common::inline_budget_kernel::effective_inline_threshold_under_mbps(
+            current_mbps,
+            self.mbps_limit,
+            configured,
+            floor,
+        )
     }
 
     /// Cap (`KISEKI_RAFT_INLINE_MBPS`) used by this guard. Surfaced for
