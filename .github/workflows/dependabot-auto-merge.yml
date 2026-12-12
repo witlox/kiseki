@@ -9,6 +9,8 @@ permissions:
 jobs:
   dependabot:
     runs-on: ubuntu-latest
+    # A hang must fail in minutes, not squat for GitHub's 360-minute default.
+    timeout-minutes: 10
     if: github.actor == 'dependabot[bot]'
     steps:
       # Parse dependabot's PR metadata so we can gate on update-type.

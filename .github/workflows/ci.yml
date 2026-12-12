@@ -52,6 +52,8 @@ jobs:
   fmt:
     name: Format
     runs-on: ubuntu-latest
+    # A hang must fail in minutes, not squat for GitHub's 360-minute default.
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -62,6 +64,8 @@ jobs:
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
+    # A hang must fail in minutes, not squat for GitHub's 360-minute default.
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -75,6 +79,8 @@ jobs:
   deny:
     name: Cargo Deny
     runs-on: ubuntu-latest
+    # A hang must fail in minutes, not squat for GitHub's 360-minute default.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -83,6 +89,8 @@ jobs:
   proto-coverage:
     name: Proto Coverage
     runs-on: ubuntu-latest
+    # A hang must fail in minutes, not squat for GitHub's 360-minute default.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
       - name: Check every .proto is in build.rs
@@ -101,6 +109,8 @@ jobs:
   arch-check:
     name: Architecture Check
     runs-on: ubuntu-latest
+    # A hang must fail in minutes, not squat for GitHub's 360-minute default.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
       - name: Verify kiseki-control dependency boundary (ADR-027)
@@ -125,6 +135,8 @@ jobs:
   unit-tests-fast:
     name: Unit Tests (Tier 1 fast)
     runs-on: ubuntu-latest
+    # A hang must fail in minutes, not squat for GitHub's 360-minute default.
+    timeout-minutes: 20
     needs: [fmt, clippy, deny]
     env:
       # ENOSPC guard, half 2: debuginfo dominates target-dir size and
@@ -182,9 +194,25 @@ jobs:
           # skip non-smoke @integration. The remaining ~5 multi-node
           # @smoke + ~200 @library scenarios run in 3-5 min.
           KISEKI_BDD_FAST: "1"
+          # Capture each spawned kiseki-server's stdout+stderr to files
+          # and upload them below. Without this a cluster-boot failure in
+          # CI reports only "never reached ready" and needs a local repro
+          # to diagnose -- which is exactly what the 2026-12-12 ADR-049
+          # tier-path regression cost.
+          KISEKI_HARNESS_LOG_DIR: ${{ runner.temp }}/kiseki-harness-logs
         # `cargo test` not `nextest run`: the cucumber binary is
         # `harness = false`, so nextest's libtest-style enumeration
         # (`--list --format terse`) fails on cucumber-rs's clap
         # parser. cargo test invokes the binary directly with no
         # libtest pre-flight, which is what cucumber expects.
         run: cargo test --locked -p kiseki-acceptance --test acceptance
+      - name: Upload harness server logs
+        # `always()` -- the logs are only interesting when the step above
+        # failed, and a failed `run` would otherwise skip this.
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bdd-smoke-server-logs
+          path: ${{ runner.temp }}/kiseki-harness-logs
+          if-no-files-found: ignore
+          retention-days: 7

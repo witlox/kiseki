@@ -23,6 +23,8 @@ jobs:
   preflight:
     name: Preflight (Tier 3 — fast + slow unit + full BDD + lint)
     runs-on: ubuntu-latest
+    # A hang must fail in minutes, not squat for GitHub's 360-minute default.
+    timeout-minutes: 20
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -87,6 +89,8 @@ jobs:
     name: Coverage
     needs: preflight
     runs-on: ubuntu-latest
+    # A hang must fail in minutes, not squat for GitHub's 360-minute default.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -116,6 +120,8 @@ jobs:
     name: Server (${{ matrix.arch }})
     needs: preflight
     runs-on: ${{ matrix.runner }}
+    # A hang must fail in minutes, not squat for GitHub's 360-minute default.
+    timeout-minutes: 45
     container:
       image: rockylinux:9
     strategy:
@@ -187,6 +193,8 @@ jobs:
     name: Client (${{ matrix.arch }})
     needs: preflight
     runs-on: ${{ matrix.runner }}
+    # A hang must fail in minutes, not squat for GitHub's 360-minute default.
+    timeout-minutes: 45
     container:
       image: rockylinux:9
     strategy:
@@ -269,6 +277,8 @@ jobs:
     name: Docker image
     needs: preflight
     runs-on: ubuntu-latest
+    # A hang must fail in minutes, not squat for GitHub's 360-minute default.
+    timeout-minutes: 40
     permissions:
       packages: write
     steps:
@@ -317,6 +327,8 @@ jobs:
     name: E2E Integration
     needs: preflight
     runs-on: ubuntu-latest
+    # A hang must fail in minutes, not squat for GitHub's 360-minute default.
+    timeout-minutes: 45
     env:
       # Release run 27322282644: FUSE-in-docker and kernel NFS/pNFS
       # mounts are infrastructure-infeasible on standard 2-vCPU runners
@@ -435,6 +447,8 @@ jobs:
     name: Publish release
     needs: [preflight, feature-matrix, coverage, server, client, docker, e2e]
     runs-on: ubuntu-latest
+    # A hang must fail in minutes, not squat for GitHub's 360-minute default.
+    timeout-minutes: 20
     permissions:
       contents: write
     steps:
