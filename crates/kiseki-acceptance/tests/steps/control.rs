@@ -1165,7 +1165,20 @@ async fn then_unconstrained_replicates(w: &mut KisekiWorld) {
 
 #[then("the blocked replication attempt is recorded in the audit log")]
 async fn then_blocked_replication_audited(w: &mut KisekiWorld) {
-    w.control.audit_events.push("audit-event".into());
+    // PARKED: this step used to append the audit event itself and then
+    // assert the log was non-empty — it passed whether or not any
+    // production path emitted. Nothing emits for a blocked cross-region replication attempt:
+    // `kiseki-keymanager` emits only `AuditEventType::KeyRotation`, and
+    // `crates/` contains no alerting or notification subsystem.
+    //
+    // The scenario line that bound this step is parked with a comment in
+    // its feature file; see `specs/escalations/audit-emission-gap.md`.
+    // Failing loudly keeps it from silently fabricating again if the
+    // line is ever restored before emission exists.
+    panic!(
+        "no audit emission exists for a blocked cross-region replication attempt — wire it, or keep this \
+         claim parked (specs/escalations/audit-emission-gap.md)"
+    );
 }
 
 // --- Config sync across sites ---

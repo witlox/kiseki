@@ -51,13 +51,19 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
     And the Composition context is notified that compositions referencing "c99" have data loss
     And the cluster admin is alerted
 
+  # PARKED (audit-emission gap): the step asserting this claim wrote the
+  # audit event itself and then asserted the log was non-empty, so it
+  # passed whether or not any production path emits. No emitter exists:
+  # `kiseki-keymanager` emits only `KeyRotation` and there is no
+  # alerting subsystem in `crates/` at all. The claim is recorded in
+  # `specs/escalations/audit-emission-gap.md` and the step now fails
+  # loudly rather than fabricating. Restore the line when emission lands.
   @library
   Scenario: Admin-triggered chunk repair
     Given the cluster admin suspects corruption on device "nvme-22"
     When the admin triggers RepairChunk for all chunks on "nvme-22"
     Then each chunk's EC/replication integrity is verified
     And any corrupted fragments are rebuilt from parity
-    And the operation is recorded in the audit log
 
   # --- Encryption invariant enforcement ---
 

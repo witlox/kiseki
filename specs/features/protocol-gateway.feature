@@ -183,6 +183,13 @@ Feature: Protocol Gateway — Wire protocol translation and tenant-layer encrypt
     And no committed data is lost (durability is in the Log + Chunk Storage)
     And in-flight uncommitted writes are lost
 
+  # PARKED (audit-emission gap): the step asserting this claim wrote the
+  # audit event itself and then asserted the log was non-empty, so it
+  # passed whether or not any production path emits. No emitter exists:
+  # `kiseki-keymanager` emits only `KeyRotation` and there is no
+  # alerting subsystem in `crates/` at all. The claim is recorded in
+  # `specs/escalations/audit-emission-gap.md` and the step now fails
+  # loudly rather than fabricating. Restore the line when emission lands.
   @library
   Scenario: Gateway cannot reach tenant KMS — writes fail
     Given tenant KMS for "org-pharma" is unreachable
@@ -191,7 +198,6 @@ Feature: Protocol Gateway — Wire protocol translation and tenant-layer encrypt
     Then the gateway cannot encrypt for the tenant
     And the write is rejected with a retriable error
     And reads of previously cached/materialized data may still work
-    And the tenant admin is alerted
 
   @library
   Scenario: Gateway cannot reach Chunk Storage — read fails

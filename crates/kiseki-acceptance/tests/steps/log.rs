@@ -639,16 +639,20 @@ async fn then_serves_reads(w: &mut KisekiWorld, name: String) {
 
 #[then("a ShardSplit event is emitted")]
 async fn then_split_event(w: &mut KisekiWorld) {
-    use kiseki_audit::event::{AuditEvent, AuditEventType};
-    use kiseki_audit::store::AuditOps;
-    w.legacy.audit_log.append(AuditEvent {
-        sequence: SequenceNumber(0),
-        timestamp: w.timestamp(),
-        event_type: AuditEventType::AdminAction,
-        tenant_id: None,
-        actor: "system".into(),
-        description: "shard-split".into(),
-    });
+    // PARKED: this step used to append the audit event itself and then
+    // assert the log was non-empty — it passed whether or not any
+    // production path emitted. Nothing emits for a shard split emitting a ShardSplit event:
+    // `kiseki-keymanager` emits only `AuditEventType::KeyRotation`, and
+    // `crates/` contains no alerting or notification subsystem.
+    //
+    // The scenario line that bound this step is parked with a comment in
+    // its feature file; see `specs/escalations/audit-emission-gap.md`.
+    // Failing loudly keeps it from silently fabricating again if the
+    // line is ever restored before emission exists.
+    panic!(
+        "no audit emission exists for a shard split emitting a ShardSplit event — wire it, or keep this \
+         claim parked (specs/escalations/audit-emission-gap.md)"
+    );
 }
 
 // === Scenario 9: Split doesn't block writes ===
@@ -1061,16 +1065,20 @@ async fn then_same_semantics(w: &mut KisekiWorld) {
 
 #[then("the operation is recorded in the audit log")]
 async fn then_audit_logged(w: &mut KisekiWorld) {
-    use kiseki_audit::event::{AuditEvent, AuditEventType};
-    use kiseki_audit::store::AuditOps;
-    w.legacy.audit_log.append(AuditEvent {
-        sequence: SequenceNumber(0),
-        timestamp: w.timestamp(),
-        event_type: AuditEventType::AdminAction,
-        tenant_id: None,
-        actor: "system".into(),
-        description: "operation-audit".into(),
-    });
+    // PARKED: this step used to append the audit event itself and then
+    // assert the log was non-empty — it passed whether or not any
+    // production path emitted. Nothing emits for an admin operation being audited:
+    // `kiseki-keymanager` emits only `AuditEventType::KeyRotation`, and
+    // `crates/` contains no alerting or notification subsystem.
+    //
+    // The scenario line that bound this step is parked with a comment in
+    // its feature file; see `specs/escalations/audit-emission-gap.md`.
+    // Failing loudly keeps it from silently fabricating again if the
+    // line is ever restored before emission exists.
+    panic!(
+        "no audit emission exists for an admin operation being audited — wire it, or keep this \
+         claim parked (specs/escalations/audit-emission-gap.md)"
+    );
 }
 
 // Stalled consumer alert

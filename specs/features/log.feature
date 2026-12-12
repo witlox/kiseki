@@ -83,6 +83,13 @@ Feature: Log — Delta ordering, replication, and shard lifecycle
 
   # --- Shard split ---
 
+  # PARKED (audit-emission gap): the step asserting this claim wrote the
+  # audit event itself and then asserted the log was non-empty, so it
+  # passed whether or not any production path emits. No emitter exists:
+  # `kiseki-keymanager` emits only `KeyRotation` and there is no
+  # alerting subsystem in `crates/` at all. The claim is recorded in
+  # `specs/escalations/audit-emission-gap.md` and the step now fails
+  # loudly rather than fabricating. Restore the line when emission lands.
   @library
   Scenario: Shard split triggered by hard ceiling (I-L6)
     Given the hard ceiling for "shard-alpha" is:
@@ -94,7 +101,6 @@ Feature: Log — Delta ordering, replication, and shard lifecycle
     And a new shard "shard-alpha-2" is created
     And new deltas are routed to the appropriate shard by hashed_key range
     And "shard-alpha" continues serving reads for its existing range
-    And a ShardSplit event is emitted
 
   @library
   Scenario: Split fully wires the new shard end-to-end (I-L6, I-L12, I-L15 — ADR-033)

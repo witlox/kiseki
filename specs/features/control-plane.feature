@@ -34,6 +34,13 @@ Feature: Control Plane - Tenancy, IAM, policy, placement, federation
     And data replication carries ciphertext (no key material)
     And both sites connect to the same tenant KMS per tenant
 
+  # PARKED (audit-emission gap): the step asserting this claim wrote the
+  # audit event itself and then asserted the log was non-empty, so it
+  # passed whether or not any production path emits. No emitter exists:
+  # `kiseki-keymanager` emits only `KeyRotation` and there is no
+  # alerting subsystem in `crates/` at all. The claim is recorded in
+  # `specs/escalations/audit-emission-gap.md` and the step now fails
+  # loudly rather than fabricating. Restore the line when emission lands.
   @library
   Scenario: Data residency enforcement in federation
     Given org "org-pharma" has namespace "swiss-patients" tagged [swiss-residency]
@@ -41,7 +48,6 @@ Feature: Control Plane - Tenancy, IAM, policy, placement, federation
     When data replication to site-EU is attempted for "swiss-patients"
     Then the replication is blocked
     And only data without residency constraints replicates
-    And the blocked replication attempt is recorded in the audit log
 
   @library
   Scenario: Tenant config sync across federated sites

@@ -11,6 +11,13 @@ Feature: External Tenant KMS Providers (ADR-028)
 
   # === Provider configuration ===
 
+  # PARKED (audit-emission gap): the step asserting this claim wrote the
+  # audit event itself and then asserted the log was non-empty, so it
+  # passed whether or not any production path emits. No emitter exists:
+  # `kiseki-keymanager` emits only `KeyRotation` and there is no
+  # alerting subsystem in `crates/` at all. The claim is recorded in
+  # `specs/escalations/audit-emission-gap.md` and the step now fails
+  # loudly rather than fabricating. Restore the line when emission lands.
   @library
   Scenario: Tenant configures Vault provider
     When tenant "org-pharma" configures KMS:
@@ -23,7 +30,6 @@ Feature: External Tenant KMS Providers (ADR-028)
     Then the provider is validated (health check passes)
     And a test wrap/unwrap round-trip succeeds
     And the configuration is stored in the control plane
-    And the configuration event is recorded in the audit log
 
   @library
   Scenario: Tenant configures KMIP 2.1 provider
@@ -130,6 +136,13 @@ Feature: External Tenant KMS Providers (ADR-028)
 
   # === Crypto-shred per provider ===
 
+  # PARKED (audit-emission gap): the step asserting this claim wrote the
+  # audit event itself and then asserted the log was non-empty, so it
+  # passed whether or not any production path emits. No emitter exists:
+  # `kiseki-keymanager` emits only `KeyRotation` and there is no
+  # alerting subsystem in `crates/` at all. The claim is recorded in
+  # `specs/escalations/audit-emission-gap.md` and the step now fails
+  # loudly rather than fabricating. Restore the line when emission lands.
   @library
   Scenario: Internal provider crypto-shred
     Given tenant "org-internal" with Internal KMS provider
@@ -137,7 +150,6 @@ Feature: External Tenant KMS Providers (ADR-028)
     Then the tenant KEK is deleted from the tenant key Raft group
     And the local cache is purged immediately
     And all tenant data becomes unreadable
-    And the shred event is recorded in the audit log
 
   @library
   Scenario: Vault provider crypto-shred

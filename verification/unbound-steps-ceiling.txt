@@ -5,10 +5,17 @@
 # when it falls without this file being updated, so a reduction has to be
 # recorded rather than silently absorbed.
 #
-# 2026-12-12, enforcement-parity phase 18f: measured at 1867 of 3531 step
+# 2026-12-12, enforcement-parity phase 18f: measured at 1874 of 3531 step
 # definitions. Arithmetic floor is 3531 - 2114 raw gherkin step lines =
 # 1417, since cucumber requires a unique match per step, so this is a real
 # property of the suite and not a matcher artifact. Reducing it is its own
 # work and is not funded by 18f; the gate exists so it cannot grow while
 # that work is sequenced.
-1867
+1874
+# 2026-12-12: 1867 -> 1874. The audit-emission tranche parked 8 scenario
+# lines whose steps fabricated the audit event they asserted on (one step
+# def bound two of those lines, hence +7 not +8). The claims are recorded
+# in specs/escalations/audit-emission-gap.md and the step bodies now fail
+# loudly. Raising the ceiling is the honest cost of parking a claim: the
+# gate makes it a number instead of letting it disappear. Lower it again
+# when audit emission lands and the lines are restored.
