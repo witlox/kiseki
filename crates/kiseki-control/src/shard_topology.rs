@@ -632,6 +632,80 @@ impl Default for NamespaceShardMapStore {
 mod tests {
     use super::*;
 
+    /// `route_to_shard` (map-level, positional "last") and
+    /// `kiseki_common::shard_range::key_in_shard_range_bytes32`
+    /// (replica-local, value-based "last") are two expressions of one rule
+    /// living in two crates that cannot depend on each other. They must
+    /// agree on every shard of a real computed topology, or a key the router
+    /// sends to a shard will be refused by that shard's own append
+    /// pre-check -- a write that fails with no correct destination.
+    ///
+    /// This is the drift guard for I-L15. It sweeps every shard count that
+    /// `compute_shard_ranges` is used with, and for each shard probes its
+    /// boundaries rather than its interior, because the boundaries are where
+    /// the two forms could differ.
+    #[test]
+    fn scenario_router_and_replica_range_check_agree_on_every_boundary() {
+        use kiseki_common::shard_range::key_in_shard_range_bytes32;
+
+        let nodes: Vec<NodeId> = (1..=3).map(NodeId).collect();
+        for shard_count in [1u32, 2, 3, 4, 7, 9, 16, 64] {
+            let ranges = compute_shard_ranges(shard_count, &nodes);
+            let map = NamespaceShardMap {
+                namespace_id: "ns-il15".to_owned(),
+                tenant_id: OrgId(uuid::Uuid::nil()),
+                version: 1,
+                shards: ranges.clone(),
+                state: NamespaceCreationState::Active,
+            };
+
+            for (idx, shard) in ranges.iter().enumerate() {
+                // Probe keys: the inclusive start, one below the start, and
+                // the exclusive end.
+                let mut below = shard.range_start;
+                let mut borrowed = false;
+                for byte in below.iter_mut().rev() {
+                    if *byte > 0 {
+                        *byte -= 1;
+                        borrowed = true;
+                        break;
+                    }
+                    *byte = 0xFF;
+                }
+
+                let mut probes = vec![(shard.range_start, true)];
+                if borrowed && idx > 0 {
+                    probes.push((below, false));
+                }
+                // The end belongs to the *next* shard, unless this is the
+                // final shard, which absorbs the tail.
+                probes.push((shard.range_end, idx + 1 == ranges.len()));
+
+                for (key, expected_in_range) in probes {
+                    let replica =
+                        key_in_shard_range_bytes32(&key, &shard.range_start, &shard.range_end);
+                    assert_eq!(
+                        replica,
+                        expected_in_range,
+                        "replica check disagreed for shard {idx}/{shard_count} on key \
+                         {:02x?}..",
+                        &key[..4],
+                    );
+                    // And the router must send an in-range key to this very
+                    // shard, so the append would be accepted where it lands.
+                    if replica {
+                        assert_eq!(
+                            route_to_shard(&map, &key),
+                            Some(shard.shard_id),
+                            "router sent a key to a different shard than the one \
+                             whose replica check accepts it ({idx}/{shard_count})",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn compute_initial_shards_default_3_nodes() {
         let config = ShardTopologyConfig::default();

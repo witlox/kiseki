@@ -421,3 +421,74 @@ fn logops_set_shard_state_persists_change() {
          working."
     );
 }
+
+/// I-L15: an append whose `hashed_key` lies outside the shard's replicated
+/// range must be refused, on the Raft path as well as the in-memory one.
+///
+/// Before this landed, `OpenRaftLogStore::append_delta` pre-checked only
+/// maintenance mode -- its docstring claimed it checked the key range too,
+/// and nothing on either side did: the state machine stores `range_start` /
+/// `range_end` from `UpdateShardRange` and never read them. So a misrouted
+/// write was *committed through consensus and replicated*, while
+/// `MemShardStore::append_delta` rejected the identical request. The window
+/// that matters is post-split: `split_shard` narrows the source's range and
+/// gives the new shard the upper half, so a client writing through a stale
+/// topology map lands on the wrong half.
+#[test]
+fn append_delta_outside_the_shard_range_is_refused() {
+    use kiseki_common::ids::ChunkId;
+    use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
+    use kiseki_log::traits::AppendDeltaRequest;
+    use kiseki_log::OperationType;
+
+    let rt = make_runtime();
+    let (store, shard_id) = single_node_store_with_shard(&rt);
+
+    // Narrow the shard to the upper half, exactly as `split_shard` does to
+    // the new shard (`raft_shard_store.rs:2125`).
+    let mut range_start = [0u8; 32];
+    range_start[0] = 0x80;
+    LogOps::update_shard_range(&store, shard_id, range_start, [0xFFu8; 32]);
+
+    let make_req = |hashed_key: [u8; 32]| AppendDeltaRequest {
+        shard_id,
+        tenant_id: test_tenant(),
+        operation: OperationType::Create,
+        timestamp: DeltaTimestamp {
+            hlc: HybridLogicalClock {
+                physical_ms: 1000,
+                logical: 0,
+                node_id: NodeId(1),
+            },
+            wall: WallTime {
+                millis_since_epoch: 1000,
+                timezone: "UTC".into(),
+            },
+            quality: ClockQuality::Ntp,
+        },
+        hashed_key,
+        chunk_refs: vec![ChunkId([0xab; 32])],
+        payload: vec![0xab; 64],
+        has_inline_data: false,
+    };
+
+    rt.block_on(async {
+        let err = LogOps::append_delta(&store, make_req([0x10u8; 32]))
+            .await
+            .expect_err(
+                "a lower-half key must not be committed to a shard that owns \
+                 only the upper half -- this is the misrouted-write case",
+            );
+        assert!(
+            matches!(err, LogError::KeyOutOfRange(s) if s == shard_id),
+            "expected KeyOutOfRange for the owning shard, got {err:?}",
+        );
+
+        // Discriminator: an in-range key still commits. Without this, a
+        // guard that rejected every append would satisfy the assertion
+        // above.
+        LogOps::append_delta(&store, make_req([0xa0u8; 32]))
+            .await
+            .expect("an in-range key must still commit");
+    });
+}

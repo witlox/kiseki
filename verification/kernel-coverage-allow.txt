@@ -37,7 +37,7 @@ node_drain_kernel::migration_within_concurrency_cap
 pnfs_security_kernel::node_eligible_for_new_layout
 pnfs_security_kernel::pnfs_fh_valid_on_ds
 shard_kernel::is_delta_gc_eligible
-shard_topology_kernel::key_in_shard_range_u64
+shard_topology_kernel::key_in_shard_range_u64  # blocked: domain mismatch — takes u64 prefixes, production keys/ranges are [u8;32]. See specs/escalations/2026-12-12-il15-range-kernel-domain-mismatch.md
 shard_topology_kernel::next_placement_backoff_secs
 split_merge_kernel::can_merge_adjacent_shards
 split_merge_kernel::combined_under_quarter_ceiling

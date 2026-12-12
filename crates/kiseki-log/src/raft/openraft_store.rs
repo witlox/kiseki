@@ -416,19 +416,53 @@ impl OpenRaftLogStore {
         self.raft.metrics().borrow_watched().current_leader
     }
 
+    /// Shard-local pre-flight every append shares: W4 maintenance mode and
+    /// the shard's hashed-key range (`I-L15`).
+    ///
+    /// Both checks are taken under one lock acquisition, which is also why
+    /// this exists as a helper. The six append entry points each carried
+    /// their own copy of the maintenance preamble; `append_delta`'s
+    /// docstring claimed it also pre-checked the key range and **no entry
+    /// point did**, on either side -- the state machine stores
+    /// `range_start`/`range_end` from `UpdateShardRange` and never reads
+    /// them. So an out-of-range key was committed through Raft consensus and
+    /// replicated, while the single-node `MemShardStore` rejected the same
+    /// request at `store.rs:333`. Two implementations of one operation
+    /// disagreeing is precisely what a sixth inline copy would have
+    /// preserved.
+    ///
+    /// A comment on `append_delta_with_forwarding` asked that the preamble
+    /// stay inline to keep the two methods diff-comparable during the
+    /// ADR-042 §4 review. That review has landed, and six copies of a
+    /// correctness check is how the drift above happened.
+    async fn precheck_append(&self, hashed_key: &[u8; 32]) -> Result<(), LogError> {
+        let inner = self.state.lock().await;
+        if inner.maintenance {
+            return Err(LogError::MaintenanceMode(self.shard_id));
+        }
+        if !kiseki_common::shard_range::key_in_shard_range_bytes32(
+            hashed_key,
+            &inner.range_start,
+            &inner.range_end,
+        ) {
+            return Err(LogError::KeyOutOfRange(self.shard_id));
+        }
+        Ok(())
+    }
+
     /// Append a delta through Raft consensus.
     ///
     /// Accepts an `AppendDeltaRequest` (the `LogOps` trait's request type).
-    /// Pre-checks maintenance mode and key range before writing.
-    /// Returns the assigned sequence number.
+    /// Pre-checks maintenance mode and the shard key range before writing
+    /// (see [`Self::precheck_append`]). Returns the assigned sequence
+    /// number.
+    ///
+    /// # Errors
+    /// - [`LogError::MaintenanceMode`] if the shard is in maintenance.
+    /// - [`LogError::KeyOutOfRange`] if `hashed_key` is outside this
+    ///   shard's replicated range.
     pub async fn append_delta(&self, req: AppendDeltaRequest) -> Result<SequenceNumber, LogError> {
-        // Pre-check state.
-        {
-            let inner = self.state.lock().await;
-            if inner.maintenance {
-                return Err(LogError::MaintenanceMode(self.shard_id));
-            }
-        }
+        self.precheck_append(&req.hashed_key).await?;
 
         let cmd = LogCommand::AppendDelta {
             tenant_id_bytes: *req.tenant_id.0.as_bytes(),
@@ -489,16 +523,7 @@ impl OpenRaftLogStore {
         &self,
         req: AppendDeltaRequest,
     ) -> Result<SequenceNumber, LogError> {
-        // Pre-check state. Mirror of `append_delta` — kept inline
-        // rather than refactored into a shared helper so the two
-        // methods stay easy to compare diff-side-by-side during
-        // ADR-042 §4 review.
-        {
-            let inner = self.state.lock().await;
-            if inner.maintenance {
-                return Err(LogError::MaintenanceMode(self.shard_id));
-            }
-        }
+        self.precheck_append(&req.hashed_key).await?;
 
         let cmd = LogCommand::AppendDelta {
             tenant_id_bytes: *req.tenant_id.0.as_bytes(),
@@ -534,13 +559,7 @@ impl OpenRaftLogStore {
         payload: Vec<u8>,
         has_inline_data: bool,
     ) -> Result<SequenceNumber, LogError> {
-        // Pre-check state.
-        {
-            let inner = self.state.lock().await;
-            if inner.maintenance {
-                return Err(LogError::MaintenanceMode(self.shard_id));
-            }
-        }
+        self.precheck_append(&hashed_key).await?;
 
         let cmd = LogCommand::AppendDelta {
             tenant_id_bytes,
@@ -579,12 +598,7 @@ impl OpenRaftLogStore {
         new_chunks: Vec<crate::raft_store::NewChunkMeta>,
         inline_payloads: Vec<([u8; 32], Vec<u8>)>,
     ) -> Result<SequenceNumber, LogError> {
-        {
-            let inner = self.state.lock().await;
-            if inner.maintenance {
-                return Err(LogError::MaintenanceMode(self.shard_id));
-            }
-        }
+        self.precheck_append(&req.hashed_key).await?;
 
         let cmd = LogCommand::ChunkAndDelta {
             tenant_id_bytes: *req.tenant_id.0.as_bytes(),
@@ -641,11 +655,11 @@ impl OpenRaftLogStore {
         &self,
         items: Vec<crate::raft_store::IncorporateItem>,
     ) -> Result<SequenceNumber, LogError> {
-        {
-            let inner = self.state.lock().await;
-            if inner.maintenance {
-                return Err(LogError::MaintenanceMode(self.shard_id));
-            }
+        // Every item carries its own key, so every item is checked. One
+        // out-of-range key rejects the whole batch rather than committing a
+        // partially-valid group through consensus.
+        for item in &items {
+            self.precheck_append(&item.hashed_key).await?;
         }
         if items.is_empty() {
             // Nothing to do — return the current tip so callers can rely on
@@ -732,12 +746,7 @@ impl OpenRaftLogStore {
         new_chunks: Vec<crate::raft_store::NewChunkMeta>,
         inline_payloads: Vec<([u8; 32], Vec<u8>)>,
     ) -> Result<SequenceNumber, LogError> {
-        {
-            let inner = self.state.lock().await;
-            if inner.maintenance {
-                return Err(LogError::MaintenanceMode(self.shard_id));
-            }
-        }
+        self.precheck_append(&req.hashed_key).await?;
 
         let cmd = LogCommand::ChunkAndDelta {
             tenant_id_bytes: *req.tenant_id.0.as_bytes(),

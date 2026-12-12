@@ -56,6 +56,11 @@ pub mod locks;
 // kiseki-chunk.
 pub mod storage_location;
 
+/// Replica-local shard key-range membership (`I-L10`, `I-L15`). Shared by the
+/// control plane's router and the log layer's append pre-check so the two
+/// cannot drift.
+pub mod shard_range;
+
 // ADR-049 device inventory + placement policy + capacity formula
 // inputs + the PER_FILE_METADATA_FOOTPRINT_BYTES constant (moved
 // here from kiseki-server::system_disk so every fjall consumer +
