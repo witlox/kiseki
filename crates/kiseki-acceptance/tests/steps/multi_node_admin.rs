@@ -96,6 +96,142 @@ async fn when_admin_split_bootstrap(w: &mut KisekiWorld) {
     }
 }
 
+/// Fetch one shard's `AdminShardInfo` through node-1's admin gRPC.
+async fn get_shard_info(w: &mut KisekiWorld, shard_id: &str) -> pb::AdminShardInfo {
+    let port = node1_admin_port(w);
+    let mut client = admin_client_for_port(port).await;
+    client
+        .get_shard(pb::GetShardRequest {
+            shard_id: shard_id.to_owned(),
+        })
+        .await
+        .unwrap_or_else(|s| {
+            panic!(
+                "GetShard({shard_id}) via node-1 admin gRPC failed: {:?}: {}",
+                s.code(),
+                s.message()
+            )
+        })
+        .into_inner()
+}
+
+fn split_id(w: &KisekiWorld, key: &str) -> String {
+    w.cluster
+        .name_index_state
+        .get(key)
+        .cloned()
+        .unwrap_or_else(|| panic!("{key} missing — the SplitShard step must run first"))
+}
+
+/// Enumeration: before the `ListShards` rewrite, this handler returned the
+/// bootstrap shard and nothing else, so a shard produced by `SplitShard`
+/// on this very service was invisible to every admin client.
+#[then("ListShards via node-1 admin gRPC reports both halves of the split")]
+async fn then_list_shards_reports_both_halves(w: &mut KisekiWorld) {
+    let left = split_id(w, "split_left_shard_id");
+    let right = split_id(w, "split_right_shard_id");
+
+    let port = node1_admin_port(w);
+    let mut client = admin_client_for_port(port).await;
+    let listed: Vec<String> = client
+        .list_shards(pb::ListShardsRequest {
+            tenant_id: String::new(),
+        })
+        .await
+        .expect("ListShards via node-1 admin gRPC")
+        .into_inner()
+        .shards
+        .into_iter()
+        .map(|s| s.shard_id)
+        .collect();
+
+    assert!(
+        listed.contains(&left),
+        "ListShards omitted the source shard {left}; got {listed:?}"
+    );
+    assert!(
+        listed.contains(&right),
+        "ListShards omitted the shard the split created ({right}) — enumeration \
+         is still pinned to the bootstrap shard; got {listed:?}"
+    );
+}
+
+/// The multi-node split boundary must be the true 256-bit midpoint.
+///
+/// This is the only coverage for `RaftShardStore::split_shard`'s midpoint —
+/// the path a real cluster takes. The per-byte form it replaced
+/// (`start[i]/2 + end[i]/2`) drops the carry between bytes; the oracle here
+/// is the Anneal-verified `compute_midpoint`, and the assertion that the
+/// observed boundary differs from the per-byte value is what proves this
+/// fixture can tell the two apart at all rather than passing vacuously.
+#[then(
+    "the split boundary GetShard reports is the full-width 256-bit midpoint, not the per-byte average"
+)]
+async fn then_split_boundary_is_full_width_midpoint(w: &mut KisekiWorld) {
+    let left_id = split_id(w, "split_left_shard_id");
+    let right_id = split_id(w, "split_right_shard_id");
+    let left = get_shard_info(w, &left_id).await;
+    let right = get_shard_info(w, &right_id).await;
+
+    let to32 = |v: &Vec<u8>, what: &str| -> [u8; 32] {
+        <[u8; 32]>::try_from(v.as_slice())
+            .unwrap_or_else(|_| panic!("{what} must be 32 bytes, got {}", v.len()))
+    };
+    let l_start = to32(&left.range_start, "left range_start");
+    let l_end = to32(&left.range_end, "left range_end");
+    let r_start = to32(&right.range_start, "right range_start");
+    let r_end = to32(&right.range_end, "right range_end");
+
+    // The halves must tile the original range with no gap or overlap.
+    assert_eq!(
+        l_end,
+        r_start,
+        "halves must be adjacent: left ends {:?}, right starts {:?}",
+        &l_end[..4],
+        &r_start[..4]
+    );
+
+    // The source must still be able to serve keys. Under the per-byte form
+    // a sufficiently narrow range left this empty.
+    assert!(
+        l_start < l_end,
+        "source shard left with an empty range [{:?}, {:?})",
+        &l_start[..4],
+        &l_end[..4]
+    );
+
+    // Oracle: the verified full-width midpoint of the original range.
+    let expected = kiseki_log::auto_split::compute_midpoint(&l_start, &r_end)
+        .expect("the bootstrap range must have an interior point");
+
+    // And the value the defect would have produced.
+    let mut per_byte = [0u8; 32];
+    for (i, b) in per_byte.iter_mut().enumerate() {
+        *b = l_start[i] / 2 + r_end[i] / 2;
+    }
+
+    // If these coincide the fixture cannot discriminate, and a pass would
+    // mean nothing — say so rather than reporting a green.
+    assert_ne!(
+        expected,
+        per_byte,
+        "this bootstrap range ({:?}..{:?}) makes the correct and per-byte \
+         midpoints identical, so this scenario cannot detect the defect",
+        &l_start[..4],
+        &r_end[..4]
+    );
+
+    assert_eq!(
+        r_start,
+        expected,
+        "split boundary is not the full-width midpoint. observed {:?}, \
+         expected {:?}, per-byte-defect value {:?}",
+        &r_start[..6],
+        &expected[..6],
+        &per_byte[..6]
+    );
+}
+
 #[then("the SplitShard response carries a non-empty right_shard_id distinct from the left")]
 async fn then_split_response_has_right(w: &mut KisekiWorld) {
     let left = w

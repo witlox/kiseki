@@ -178,3 +178,79 @@ to review. Two of its steps overclaim:
 ones. Recommend splitting it in two and tagging only the I-L12/I-L15 half
 `@deferred-feature`, so the mechanics coverage survives. Not done here to
 keep this change reviewable.
+
+---
+
+## Addendum, same day: there was a **third** site, and it was the multi-node one
+
+PR #303 fixed `storage_admin.rs` and `store.rs` and said "both production
+split paths". That was wrong. `RaftShardStore::split_shard`
+(`raft_shard_store.rs:2074`) carried the same per-byte loop — and it is the
+path a real multi-node cluster takes. So the defect stayed live on `main`
+after a merge whose description claimed the fix was complete.
+
+Its own comment is how it should have been found:
+
+```rust
+// Big-endian 256-bit average — same formula as
+// MemShardStore::split_shard at store.rs:240.
+*mid = info.range_start[i] / 2 + info.range_end[i] / 2;
+```
+
+It pointed directly at a site that had just been corrected, and the comment
+went stale at that moment without anything noticing.
+
+### How it surfaced
+
+A new unit test for the range exposure passed while `storage_admin.rs`'s
+midpoint was deliberately sabotaged. Tracing why: that handler's
+`compute_midpoint` result is used **only** for
+`ControlCommand::RecordSplit`, inside `if let Some(ctrl)`. The ranges are
+actually mutated by `LogOps::split_shard`. No unit fixture wires a
+control-plane handle, so nothing covered the RPC's own computation, and
+following the real mutation path led to the third site.
+
+Had the sabotage check been skipped, the green test would have shipped as
+coverage for a path it never touched.
+
+### Verification that the fix is now complete
+
+Not by inspection this time:
+
+- `grep -rnE 'range_start\[i\] */ *2'` over `crates/` → **no matches**.
+- All three production sites route through `auto_split::compute_midpoint`.
+- The new `@integration` scenario failed against a `kiseki-server` binary
+  built before the third-site fix — `observed [127,127,…]`, the per-byte
+  value exactly — and passes against one built after. A NETWORK-depth
+  witness, falsified in both directions against a real spawned server.
+
+### The lesson for the programme
+
+The thesis was "a proven rule with no caller lets the shipped path carry a
+divergent copy". The sharper form: **it lets the shipped path carry several,
+and fixing the ones you found reads as fixing them all.** The count of
+duplicate implementations of a verified rule is not knowable by reading the
+sites you already know about. A `grep` for the *shape of the wrong
+computation*, run after the fix, is what establishes completeness — and it
+costs one command.
+
+22b should add that check in general form: for each wired kernel rule, flag
+any production site that reimplements its arithmetic inline.
+
+## Two further findings in the same area
+
+**`ListShards` and `GetShard` were stubs, and `SplitShard` shipped without
+its enumeration half.** `ListShards` returned the bootstrap shard and
+nothing else ("Single-shard cluster today"); `GetShard` returned
+`NOT_FOUND` for every other id. So a shard created by `SplitShard` *on the
+same service* was invisible to every admin client, and
+`last_applied_log_index` / `entry_count` were hardcoded `0` for the one
+shard that was reported. `StorageAdminGrpc`'s own field comments still said
+"W5's `SplitShard` adds dynamic enumeration" — but `SplitShard` is the live
+path. Both handlers now read the store, and `AdminShardInfo` carries
+`range_start` / `range_end` so a shard's key range is observable at all.
+
+**The build also depends on `TMPDIR`.** `protoc` writes its descriptor set
+there, so an exhausted `/tmp` fails `cargo build` on any proto change, not
+just the BDD harness. The BDD lanes now pin `TMPDIR` to a disk-backed path
+under `target/`; a host-wide fix is out of scope here.

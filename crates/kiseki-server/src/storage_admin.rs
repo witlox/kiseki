@@ -1127,10 +1127,32 @@ impl StorageAdminService for StorageAdminGrpc {
     ) -> Result<Response<pb::ListShardsResponse>, Status> {
         self.with_obs("StorageAdminService.ListShards", || async move {
             let filter = req.into_inner().tenant_id;
-            // Single-shard cluster today. The bootstrap shard belongs to
-            // the bootstrap tenant by convention; tenant_id filter is
-            // best-effort — anything that isn't the bootstrap tenant
-            // returns empty.
+            // Enumerate what the store actually holds. Before this, the
+            // handler returned the bootstrap shard and nothing else —
+            // "Single-shard cluster today" — so a shard created by the
+            // `SplitShard` RPC on this very service was invisible to
+            // every admin client. `SplitShard` shipped without its
+            // enumeration half.
+            if let (Some(raft), Some(log)) = (self.raft_store.as_ref(), self.log_store.as_ref()) {
+                let mut shards = Vec::new();
+                for id in raft.shard_ids() {
+                    // A shard that disappears between the id snapshot and
+                    // the read (split, merge, eviction) is skipped, not
+                    // fatal — enumeration is a best-effort snapshot.
+                    let Ok(info) = log.shard_health(id).await else {
+                        continue;
+                    };
+                    if filter.is_empty() || filter == info.tenant_id.0.to_string() {
+                        shards.push(Self::admin_shard_info_from(&info));
+                    }
+                }
+                // Stable order so a client diffing successive calls sees
+                // real changes rather than map iteration order.
+                shards.sort_by(|a, b| a.shard_id.cmp(&b.shard_id));
+                return Ok(Response::new(pb::ListShardsResponse { shards }));
+            }
+            // No shard-store handle (unit fixtures, single-node runtimes
+            // predating the wiring): fall back to the bootstrap shard.
             if filter.is_empty() || filter == Self::bootstrap_tenant_string() {
                 Ok(Response::new(pb::ListShardsResponse {
                     shards: vec![self.bootstrap_admin_shard_info()],
@@ -1150,6 +1172,22 @@ impl StorageAdminService for StorageAdminGrpc {
             let id = req.into_inner().shard_id;
             if id.is_empty() {
                 return Err(Status::invalid_argument("shard_id is required"));
+            }
+            // Read the shard the caller asked for. Before this, any id
+            // other than the bootstrap shard's returned NOT_FOUND, so a
+            // shard produced by `SplitShard` could not be inspected at
+            // all — and the fields that were returned for the bootstrap
+            // shard (`last_applied_log_index`, `entry_count`) were
+            // hardcoded zero rather than read.
+            if let Some(log) = self.log_store.as_ref() {
+                let shard = parse_shard_id(&id)?;
+                return match log.shard_health(shard).await {
+                    Ok(info) => Ok(Response::new(Self::admin_shard_info_from(&info))),
+                    Err(kiseki_log::error::LogError::ShardNotFound(_)) => {
+                        Err(Status::not_found(format!("shard {id} not found")))
+                    }
+                    Err(e) => Err(Status::internal(format!("get_shard: {e}"))),
+                };
             }
             let info = self.bootstrap_admin_shard_info();
             if info.shard_id != id {
@@ -1724,6 +1762,34 @@ impl StorageAdminGrpc {
         }
     }
 
+    /// Build an `AdminShardInfo` from a shard store's own `ShardInfo`.
+    ///
+    /// Every field comes from the store rather than from this service's
+    /// construction-time guesses, which is what makes `range_start` /
+    /// `range_end`, `last_applied_log_index` and `entry_count` mean
+    /// anything. `bootstrap_admin_shard_info` below is the fallback for a
+    /// runtime with no shard-store handle, and reports the fields it
+    /// cannot know as empty or zero.
+    fn admin_shard_info_from(info: &kiseki_log::shard::ShardInfo) -> pb::AdminShardInfo {
+        pb::AdminShardInfo {
+            shard_id: info.shard_id.0.to_string(),
+            tenant_id: info.tenant_id.0.to_string(),
+            leader_node: info
+                .leader
+                .map_or_else(String::new, |n| format!("node-{}", n.0)),
+            members: info
+                .raft_members
+                .iter()
+                .map(|n| format!("node-{}", n.0))
+                .collect(),
+            last_applied_log_index: info.tip.0,
+            maintenance: matches!(info.state, kiseki_log::shard::ShardState::Maintenance),
+            entry_count: info.delta_count,
+            range_start: info.range_start.to_vec(),
+            range_end: info.range_end.to_vec(),
+        }
+    }
+
     fn bootstrap_admin_shard_info(&self) -> pb::AdminShardInfo {
         let leader_node = if self.self_node_id == 0 {
             String::new()
@@ -1748,6 +1814,10 @@ impl StorageAdminGrpc {
             last_applied_log_index: 0,
             maintenance: false,
             entry_count: 0,
+            // No shard-store handle: the key range is unknown, and an
+            // empty `bytes` says so rather than claiming [0, 0).
+            range_start: Vec::new(),
+            range_end: Vec::new(),
         }
     }
 }
@@ -3270,6 +3340,147 @@ mod tests {
         assert_eq!(r.left_shard_id, shard.0.to_string());
         assert_ne!(r.right_shard_id, "");
         assert_ne!(r.left_shard_id, r.right_shard_id);
+    }
+
+    /// `GetShard` must report the shard's real key range, and the range
+    /// a split produces must be the true full-width midpoint.
+    ///
+    /// A shard is created spanning `[0x00…00, 0xff…ff)`, so the midpoint
+    /// of `(start + end) / 2` is `0x7f` followed by 31 `0xff` bytes. The
+    /// per-byte form this replaced (`start[i]/2 + end[i]/2`) would halve
+    /// each byte independently and yield `0x7f` repeated 32 times — so
+    /// byte 1 alone separates the correct computation from the defect.
+    /// Confirmed by sabotage: restoring the per-byte form reds this test
+    /// with `got byte1=0x7f`.
+    ///
+    /// **Which midpoint this covers.** The fixture wires no
+    /// `cluster_control`, so `SplitShard` takes the single-node branch and
+    /// the ranges are mutated by `LogOps::split_shard`, i.e. the midpoint
+    /// in `kiseki-log`'s `store.rs`. This handler's *own*
+    /// `compute_midpoint` call feeds `ControlCommand::RecordSplit` and is
+    /// reached only when a control-plane handle is present — no unit
+    /// fixture exercises it, and the `@integration` scenario
+    /// "a split's new shard is enumerable and its range is the true
+    /// midpoint" in `multi-node-raft.feature` is what covers that path.
+    #[tokio::test]
+    async fn scenario_get_shard_reports_the_true_split_midpoint_as_the_range_boundary() {
+        let (grpc, shard) = fixture_with_log();
+        let split = grpc
+            .split_shard(Request::new(pb::SplitShardRequest {
+                shard_id: shard.0.to_string(),
+                pivot_key: String::new(),
+            }))
+            .await
+            .expect("split ok")
+            .into_inner();
+
+        let left = grpc
+            .get_shard(Request::new(pb::GetShardRequest {
+                shard_id: split.left_shard_id.clone(),
+            }))
+            .await
+            .expect("left readable")
+            .into_inner();
+        let right = grpc
+            .get_shard(Request::new(pb::GetShardRequest {
+                shard_id: split.right_shard_id.clone(),
+            }))
+            .await
+            .expect("right readable")
+            .into_inner();
+
+        // The ranges must be reported at all — the old handler had no
+        // such field and no way to read one.
+        assert_eq!(left.range_end.len(), 32, "left range_end must be 32 bytes");
+        assert_eq!(
+            right.range_start.len(),
+            32,
+            "right range_start must be 32 bytes"
+        );
+
+        // The boundary is the true 256-bit midpoint: 0x7f then all 0xff.
+        let mut expected = [0xffu8; 32];
+        expected[0] = 0x7f;
+        assert_eq!(
+            right.range_start, expected,
+            "split boundary must be the full-width midpoint 0x7fff…ff, not \
+             the per-byte 0x7f7f…7f; got byte1={:#04x}",
+            right.range_start[1],
+        );
+        // The discriminator, stated on its own so a failure is unambiguous.
+        assert_eq!(
+            right.range_start[1], 0xff,
+            "byte 1 of the boundary is 0x7f under the per-byte midpoint and \
+             0xff under the correct one"
+        );
+
+        // The two halves must tile the original range exactly.
+        assert_eq!(left.range_end, right.range_start, "halves must be adjacent");
+        assert_eq!(
+            left.range_start,
+            vec![0x00u8; 32],
+            "left keeps the old start"
+        );
+        assert_eq!(right.range_end, vec![0xffu8; 32], "right keeps the old end");
+
+        // And the source must still be able to serve keys.
+        assert!(
+            left.range_start < left.range_end,
+            "source shard must not be left with an empty range"
+        );
+    }
+
+    /// The shard a split creates must be readable through `GetShard`.
+    ///
+    /// The previous handler compared the requested id against
+    /// `bootstrap_admin_shard_info()` and returned `NOT_FOUND` for anything
+    /// else, so `SplitShard` — on this same service — produced a shard no
+    /// admin client could inspect. It also reported `entry_count` and
+    /// `last_applied_log_index` as hardcoded zero for the one shard it
+    /// did answer for; both now come from the store.
+    #[tokio::test]
+    async fn scenario_get_shard_resolves_a_shard_the_bootstrap_stub_could_not() {
+        let (grpc, shard) = fixture_with_log();
+        let split = grpc
+            .split_shard(Request::new(pb::SplitShardRequest {
+                shard_id: shard.0.to_string(),
+                pivot_key: String::new(),
+            }))
+            .await
+            .expect("split ok")
+            .into_inner();
+
+        // The new shard's id is not the bootstrap shard's.
+        let bootstrap = grpc.bootstrap_admin_shard_info().shard_id;
+        assert_ne!(
+            split.right_shard_id, bootstrap,
+            "the new shard must differ from the bootstrap shard, or this \
+             test cannot distinguish the fix"
+        );
+
+        let got = grpc
+            .get_shard(Request::new(pb::GetShardRequest {
+                shard_id: split.right_shard_id.clone(),
+            }))
+            .await
+            .expect("the new shard must be readable")
+            .into_inner();
+        assert_eq!(got.shard_id, split.right_shard_id);
+    }
+
+    /// A genuinely absent shard must still be `NOT_FOUND` once the store is
+    /// consulted — the new path must not turn every unknown id into an
+    /// internal error or an empty success.
+    #[tokio::test]
+    async fn scenario_get_shard_still_refuses_an_unknown_id_through_the_store() {
+        let (grpc, _) = fixture_with_log();
+        let err = grpc
+            .get_shard(Request::new(pb::GetShardRequest {
+                shard_id: uuid::Uuid::from_u128(0x00C0_FFEE).to_string(),
+            }))
+            .await
+            .expect_err("unknown shard must be refused");
+        assert_eq!(err.code(), Code::NotFound);
     }
 
     #[tokio::test]

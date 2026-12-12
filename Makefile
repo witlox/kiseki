@@ -37,7 +37,7 @@
         rust-fmt rust-fmt-check rust-clippy rust-deny rust-build \
         check fmt build clean help arch-check \
         kernel-coverage invariant-attribution unit-source-integrity \
-        unbound-steps check-tools
+        unbound-steps check-tools bdd-tmpdir
 
 SHELL := /bin/bash
 
@@ -103,7 +103,16 @@ NEXTEST_FAST_UNIT_TLS_PEER ?= $(CARGO) nextest run --profile fast -p kiseki-chun
 # `KISEKI_SERVER_BIN` points). nextest builds only test binaries —
 # not the runtime — so the BDD recipe carries an explicit prerequisite.
 KISEKI_SERVER_BIN  ?= target/debug/kiseki-server
-NEXTEST_FAST_BDD   ?= KISEKI_BDD_FAST=1 KISEKI_SERVER_BIN=$(abspath $(KISEKI_SERVER_BIN)) $(CARGO) test --locked -p kiseki-acceptance --test acceptance
+# The BDD harness gives every spawned node a `tempfile::tempdir()` data
+# dir (`cluster_harness.rs`), which honors TMPDIR and otherwise lands in
+# /tmp. On a host where /tmp is a tmpfs that puts every node's redb/fjall
+# store in RAM: four concurrent scenarios x three nodes exhausted a 14 GiB
+# tmpfs mid-run, and the failure mode is a hard EDQUOT partway through a
+# lane rather than a clean error. Pin it to a disk-backed path under
+# target/ so the full lane is bounded by disk, not RAM.
+BDD_TMPDIR         ?= $(abspath target/bdd-tmp)
+BDD_TMP_ENV        ?= TMPDIR=$(BDD_TMPDIR)
+NEXTEST_FAST_BDD   ?= $(BDD_TMP_ENV) KISEKI_BDD_FAST=1 KISEKI_SERVER_BIN=$(abspath $(KISEKI_SERVER_BIN)) $(CARGO) test --locked -p kiseki-acceptance --test acceptance
 # Tier 2 — only the slow-marked unit tests (Tier 1 already ran the
 # fast ones; this fills in the rest). Same TLS-peer split.
 # `--no-tests=warn` because nextest 0.9.x defaults to exit 4 when
@@ -116,7 +125,7 @@ NEXTEST_SLOW_UNIT_MAIN     ?= $(CARGO) nextest run --profile slow --run-ignored=
 NEXTEST_SLOW_UNIT_TLS_PEER ?= $(CARGO) nextest run --profile slow --run-ignored=only --no-tests=warn -p kiseki-chunk-cluster --locked
 # Tier 2 — full BDD (no env var → no @smoke / @slow filtering).
 # Same `cargo test` rationale as Tier 1.
-NEXTEST_SLOW_BDD   ?= KISEKI_SERVER_BIN=$(abspath $(KISEKI_SERVER_BIN)) $(CARGO) test --locked -p kiseki-acceptance --test acceptance
+NEXTEST_SLOW_BDD   ?= $(BDD_TMP_ENV) KISEKI_SERVER_BIN=$(abspath $(KISEKI_SERVER_BIN)) $(CARGO) test --locked -p kiseki-acceptance --test acceptance
 
 # Plain build (default-members → no acceptance).
 CARGO_BUILD  ?= $(CARGO) build --all-targets --locked
@@ -172,12 +181,15 @@ rust-build: ## cargo build (default-members — no acceptance)
 $(KISEKI_SERVER_BIN): ## kiseki-server runtime binary (BDD harness spawns this)
 	$(CARGO) build --locked -p kiseki-server
 
-test-fast: check-tools $(KISEKI_SERVER_BIN) ## Tier 1: fast unit + BDD @smoke (the default)
+bdd-tmpdir: ## Create the disk-backed TMPDIR the BDD harness uses for node data dirs
+	@mkdir -p $(BDD_TMPDIR)
+
+test-fast: check-tools bdd-tmpdir $(KISEKI_SERVER_BIN) ## Tier 1: fast unit + BDD @smoke (the default)
 	$(NEXTEST_FAST_UNIT_MAIN)
 	$(NEXTEST_FAST_UNIT_TLS_PEER)
 	$(NEXTEST_FAST_BDD)
 
-test-slow: test-fast ## Tier 2: Tier 1 + slow-marked unit + full BDD
+test-slow: test-fast bdd-tmpdir ## Tier 2: Tier 1 + slow-marked unit + full BDD
 	$(NEXTEST_SLOW_UNIT_MAIN)
 	$(NEXTEST_SLOW_UNIT_TLS_PEER)
 	$(NEXTEST_SLOW_BDD)

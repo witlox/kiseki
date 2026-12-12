@@ -2081,12 +2081,21 @@ impl LogOps for RaftShardStore {
         let source = self.get_shard(shard_id)?;
         let info = self.shard_health_blocking(&source)?;
 
-        let mut midpoint = [0u8; 32];
-        for (i, mid) in midpoint.iter_mut().enumerate() {
-            // Big-endian 256-bit average — same formula as
-            // MemShardStore::split_shard at store.rs:240.
-            *mid = info.range_start[i] / 2 + info.range_end[i] / 2;
-        }
+        // I-L6 split point. This is the multi-node path — the one a real
+        // cluster takes — and it carried the same per-byte defect as the
+        // two sites fixed in #303: halving each byte independently
+        // (`start[i]/2 + end[i]/2`) drops the carry between bytes, so the
+        // error compounds as ranges narrow. Three successive lower-half
+        // splits from a default 64-shard topology put the "midpoint"
+        // exactly on `range_start`, and the two
+        // `set_shard_range_blocking` calls below then hand the source
+        // `[start, start)` while the new shard claims the whole range.
+        //
+        // `compute_midpoint` is the Anneal-verified full-width
+        // `(start + end) / 2` with carry propagation, and returns `None`
+        // exactly when no interior point exists.
+        let midpoint = crate::auto_split::compute_midpoint(&info.range_start, &info.range_end)
+            .ok_or(LogError::ShardRangeIndivisible(shard_id))?;
 
         // Mark the source as `Splitting` BEFORE creating the new
         // shard. The state acts as a cutover gate so concurrent
