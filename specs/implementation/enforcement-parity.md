@@ -99,6 +99,102 @@ Six things I had wrong, two of which change the plan's shape:
    scenario — the I-WA16 scenario doesn't exist and must be written, not fixed. Same
    defect at `:567-575` (fabricates the I-WA17 rate limit), not in the escalation.
 
+### The open-ADR set is 11, not 4 — and most of it is a truth pass
+
+Added 2026-12-12 after auditing every ADR status line rather than only 050–053.
+**Seven more ADRs carry a non-`Accepted` status, and four of those are substantially
+built.** Implementation outran the status lines by roughly six months; the commits are
+in the log (`8ef8b4e` ADR-047 phases 1–5b, `e1d9508` ADR-048, `53f9c59`/`c1c2587`
+ADR-049 phases 1–5b, all May–June 2026) while every status line still reads `Proposed`.
+
+| ADR | Status line | Reality | Remaining work |
+|---|---|---|---|
+| **025** storage-admin-api | Proposed | **BUILT** — 26 RPCs, all with real handlers (`kiseki-server/src/storage_admin.rs`, 3899 lines), served at `runtime.rs:3240`; the `unimpl()` stub has zero call sites | 5 addendum RPCs absent from proto entirely; I-D5 precondition; de-mock the BDD |
+| **043** system-library-ffi | Proposed (rev 4) | **BUILT** — `kiseki-fuse-sys` + `kiseki-fuse` exist (~4341 lines), `fuser` is fully gone from `Cargo.lock`, plan doc marked Complete 2026-05-09 | Open item B only: *an external FIPS-evaluator letter*. Zero code. Treat as done for ordering. |
+| **047** decoupled-write-ack | Proposed (rev 2, "ready for build-phase planning") | **BUILT** — intent store, committer, watermark, per-surface split across 34 files; 7 dedicated integration tests; synchronous fallback deliberately ripped (`9290e3b`) | **All 3 promised metrics missing**; gate-2 adversary review; I-L2/I-CS1 truth pass |
+| **048** slab-ec-compactor | Proposed | **BUILT** — 9 of 11 sub-phases, ~31k lines across 20 files, runtime-wired | No LRU slab cache (5.6); 3 of 4 metrics; **4 BDD scenarios never written**; and it shipped without the adversary review its own header declares mandatory |
+| **045** tiered-namespaces | Proposed | **PARTIAL** — §D1–D5 built and wired through to `alloc_in_tier` | §D6 quota accounting (self-deferred on IAM), §D7, zero BDD |
+| **049** cluster-device-inventory | Proposed | **PARTIAL — 5 of 8 phases** | Phase 4 admin surface, phase 6 migration command, phase 8 gate-2 |
+| **049** bdd-impact-survey | *no status line* | **Not an ADR** — a survey with no `## Decision`, misfiled into `adr/` | Relocate out of `adr/`. Note this frees no number: 049 is legitimately taken, and this plan already reserves 054–056, so the first unclaimed number is **057**. |
+
+**ADR-046 is REJECTED-with-record** (built, measured flat, reverted) — correctly retained
+as a decision record, no work. **ADR-040's status line contains a literal unexpanded
+`${THIS_COMMIT}`.**
+
+**Correction to a correction: ADR-050 is NOT blocked on ADR-049.** `DeviceEntry` is live
+production code at `crates/kiseki-common/src/metadata.rs:72`, already carried in the
+control-plane Raft catalog (`metadata.rs:475` `inventories: BTreeMap<NodeId,
+NodeDeviceInventory>`) and already snapshot-serialized. ADR-050 needs two
+`#[serde(default)]` fields on it, a counter, and a `can_remove()` call at
+`storage_admin.rs:588` — not a prerequisite subsystem. Decision 4's device half is
+therefore already satisfied; only drain state is still an in-process mutex.
+
+**But ADR-050 has a real design blocker that is not about sequencing.** ADR-049 rev 5
+§D8.2 made fast-tier mounts always LVM-backed, and ruled that aggregation is an OS
+concern invisible to kiseki: *"An LVM-backed mount appears as one `DeviceEntry` — the
+resolver does not see (or care about) the underlying PVs"* (`049-...md:1303-1312`), with
+`media_class` read from the slowest PV. So a `DeviceEntry` may span N physical disks, and
+**I-D5's "device" (a disk you can unplug) is not ADR-049's `DeviceEntry` (a mount)**.
+ADR-050's open question 1 (`chunk_count` vs `fragment_count`) and open question 2 (where
+lifecycle state lives) are the same granularity mismatch surfacing on two axes. Resolve
+the granularity in ADR-050 rev 2 before any code.
+
+### Three more gates that pass without running
+
+The audit found three instances of this plan's own core failure mode that it had not
+catalogued. All three are Phase 18 work:
+
+1. **`specs/features/device-inventory.feature` has 7 scenarios (DI-1..DI-7) and zero step
+   implementations, and CI reports them green.** They are not `@deferred-feature`, not
+   `@e2e-deferred`, not `@slow`, so `acceptance.rs:756` admits them; cucumber reports
+   undefined steps as *skipped*; `filter_run_and_exit` exits non-zero only on
+   `execution_has_failed()`; and **`fail_on_skipped` is never called anywhere in the
+   crate**. Seven scenarios of inert paper counted as coverage. Fix: call
+   `fail_on_skipped()` so undefined steps fail, and tag the seven `@deferred-feature`
+   with a pointer to ADR-049 phase 6 — which makes the gate real *and* the deferral
+   visible, instead of neither.
+2. **`specs/features/storage-admin.feature:134-138` — "RemoveDevice blocked if device has
+   data" — passes while production does the opposite.** The step at
+   `crates/kiseki-acceptance/tests/steps/admin.rs:1216-1237` implements the check inside
+   the test (`if d.used_bytes > 0 && d.status != Decommissioned`) against an 863-line
+   in-memory model in `kiseki-control/src/storage_admin.rs`, never calling the server.
+   The real handler at `storage_admin.rs:588-614` checks only `id.is_empty()`. **This
+   green scenario is why B1 survived to December.** It is the same defect class as the two
+   self-driving drain steps already in Phase 18f, so it joins that tranche.
+3. **ADR-048 shipped without the adversary review its own header declares required before
+   implementation**, and no `specs/findings/*adr048*` exists. Its five named gate-1 risks
+   are formally unreviewed, including two with open questions about a cache that was never
+   built.
+
+### The third leg: invariants cited by code but absent from the catalogue
+
+This plan tracked Proven ↔ Enforced. The audit found a gap in the **Specified** leg that
+is arguably worse, because it inverts the usual direction — *code cites invariant IDs the
+authoritative catalogue does not define*:
+
+| IDs | Owner | In `specs/invariants.md` | Hits in `crates/` |
+|---|---|---|---|
+| `I-TQ1..I-TQ4` | ADR-045 | **0** | 0 |
+| `I-SE1..I-SE6` | ADR-048 | **0** | 4 |
+| `I-DI1..I-DI10` | ADR-049 | **0** | 18 (`I-DI8` alone) |
+| `I-CP-Move` | ADR-049 | **0** | 22 |
+
+ADR-043's `I-FUSE-1..8` *were* promoted (`specs/invariants.md:358`), so the pattern
+exists and these three simply skipped it. Promote them in Phase 22a, and recount the
+"185 invariants across 19 families" figure in root `CLAUDE.md` afterwards — it is wrong
+in both directions once this and the `verification/README.md` misattributions are fixed.
+
+### Observability is the consistent casualty
+
+Across three ADRs the functional path shipped and the metric did not: 3 of 4 ADR-048
+metrics, **3 of 3** ADR-047 metrics (`intent_pending_total`, `apply_lag_seconds`,
+`stability_watermark_seq` — zero hits each), and ADR-045's
+`kiseki_namespace_tier_spill_total`. For ADR-047 this is load-bearing rather than
+cosmetic: watermark-stall (its Risk 1) and unbounded intent accumulation (Risk 6) are the
+two named liveness risks, and **neither is observable in production**. Add a Phase 18i for
+the seven missing metrics — cheap, and it is what makes the rest of this programme
+measurable.
+
 ### Standing rules
 
 - **No byte of any `crates/*/src/*_kernel.rs` changes outside Phase 19** — including
