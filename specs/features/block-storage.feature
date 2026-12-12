@@ -33,13 +33,19 @@ Feature: Block Storage — raw device I/O, allocation, crash recovery (ADR-029)
     Then the operation is rejected with "existing filesystem detected"
     And the error message includes the detected filesystem type
 
+  # PARKED (audit-emission gap): the step asserting this claim wrote the
+  # audit event itself and then asserted the log was non-empty, so it
+  # passed whether or not any production path emits. No emitter exists:
+  # `kiseki-keymanager` emits only `KeyRotation` and there is no
+  # alerting subsystem in `crates/` at all. The claim is recorded in
+  # `specs/escalations/audit-emission-gap.md` and the step now fails
+  # loudly rather than fabricating. Restore the line when emission lands.
   @unit
   Scenario: Force-initialize over existing superblock
     Given a device already initialized with Kiseki superblock
     When initialization is attempted with --force
     Then the device is re-initialized with a new superblock
     And all previous data is lost
-    And the operation is recorded in the audit log
 
   # === Auto-detection ===
 

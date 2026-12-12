@@ -102,8 +102,16 @@ async fn then_quotas_enforced(w: &mut KisekiWorld) {
 }
 
 #[then("the tenant creation is recorded in the audit log")]
-async fn then_tenant_creation_audited(w: &mut KisekiWorld) {
-    w.control.audit_events.push("audit-event".into());
+async fn then_tenant_creation_audited(_w: &mut KisekiWorld) {
+    // PARKED: nothing in production emits an audit event for tenant creation.
+    // `kiseki-keymanager` emits only `AuditEventType::KeyRotation` and
+    // `crates/` has no alerting subsystem at all. This step used to write the
+    // event into the world itself, which made it pass regardless -- the defect
+    // `verification/self-witnessing-steps.py` now gates against. No scenario
+    // binds this step today; failing loudly keeps it from going green
+    // vacuously if one ever does.
+    // See `specs/escalations/audit-emission-gap.md`.
+    panic!("no audit emission exists for tenant creation -- claim parked");
 }
 
 // ---------------------------------------------------------------------------
@@ -353,8 +361,16 @@ async fn then_reads_from_views(w: &mut KisekiWorld) {
 }
 
 #[then("the maintenance window is recorded in the audit log")]
-async fn then_maintenance_audited(w: &mut KisekiWorld) {
-    w.control.audit_events.push("audit-event".into());
+async fn then_maintenance_audited(_w: &mut KisekiWorld) {
+    // PARKED: nothing in production emits an audit event for entering maintenance mode.
+    // `kiseki-keymanager` emits only `AuditEventType::KeyRotation` and
+    // `crates/` has no alerting subsystem at all. This step used to write the
+    // event into the world itself, which made it pass regardless -- the defect
+    // `verification/self-witnessing-steps.py` now gates against. No scenario
+    // binds this step today; failing loudly keeps it from going green
+    // vacuously if one ever does.
+    // See `specs/escalations/audit-emission-gap.md`.
+    panic!("no audit emission exists for entering maintenance mode -- claim parked");
 }
 
 // --- Scenario: Control plane unavailable ---
@@ -778,8 +794,16 @@ async fn then_new_quota_effective(w: &mut KisekiWorld) {
 }
 
 #[then("the change is recorded in the audit log")]
-async fn then_change_audited(w: &mut KisekiWorld) {
-    w.control.audit_events.push("audit-event".into());
+async fn then_change_audited(_w: &mut KisekiWorld) {
+    // PARKED: nothing in production emits an audit event for a control-plane configuration change.
+    // `kiseki-keymanager` emits only `AuditEventType::KeyRotation` and
+    // `crates/` has no alerting subsystem at all. This step used to write the
+    // event into the world itself, which made it pass regardless -- the defect
+    // `verification/self-witnessing-steps.py` now gates against. No scenario
+    // binds this step today; failing loudly keeps it from going green
+    // vacuously if one ever does.
+    // See `specs/escalations/audit-emission-gap.md`.
+    panic!("no audit emission exists for a control-plane configuration change -- claim parked");
 }
 
 // ---------------------------------------------------------------------------
@@ -1052,8 +1076,16 @@ async fn then_chunks_eligible(w: &mut KisekiWorld) {
 }
 
 #[then("the release is recorded in the audit log")]
-async fn then_release_audited(w: &mut KisekiWorld) {
-    w.control.audit_events.push("audit-event".into());
+async fn then_release_audited(_w: &mut KisekiWorld) {
+    // PARKED: nothing in production emits an audit event for a lease or hold release.
+    // `kiseki-keymanager` emits only `AuditEventType::KeyRotation` and
+    // `crates/` has no alerting subsystem at all. This step used to write the
+    // event into the world itself, which made it pass regardless -- the defect
+    // `verification/self-witnessing-steps.py` now gates against. No scenario
+    // binds this step today; failing loudly keeps it from going green
+    // vacuously if one ever does.
+    // See `specs/escalations/audit-emission-gap.md`.
+    panic!("no audit emission exists for a lease or hold release -- claim parked");
 }
 
 // ---------------------------------------------------------------------------
@@ -1165,7 +1197,20 @@ async fn then_unconstrained_replicates(w: &mut KisekiWorld) {
 
 #[then("the blocked replication attempt is recorded in the audit log")]
 async fn then_blocked_replication_audited(w: &mut KisekiWorld) {
-    w.control.audit_events.push("audit-event".into());
+    // PARKED: this step used to append the audit event itself and then
+    // assert the log was non-empty — it passed whether or not any
+    // production path emitted. Nothing emits for a blocked cross-region replication attempt:
+    // `kiseki-keymanager` emits only `AuditEventType::KeyRotation`, and
+    // `crates/` contains no alerting or notification subsystem.
+    //
+    // The scenario line that bound this step is parked with a comment in
+    // its feature file; see `specs/escalations/audit-emission-gap.md`.
+    // Failing loudly keeps it from silently fabricating again if the
+    // line is ever restored before emission exists.
+    panic!(
+        "no audit emission exists for a blocked cross-region replication attempt — wire it, or keep this \
+         claim parked (specs/escalations/audit-emission-gap.md)"
+    );
 }
 
 // --- Config sync across sites ---
@@ -1395,8 +1440,16 @@ async fn then_child_exceeds(w: &mut KisekiWorld) {
 // "the workload's effective budget remains its last-valid value" reused from advisory.rs.
 
 #[then("the rejected change is audited")]
-async fn then_rejected_audited(w: &mut KisekiWorld) {
-    w.control.audit_events.push("budget-rejected".into());
+async fn then_rejected_audited(_w: &mut KisekiWorld) {
+    // PARKED: nothing in production emits an audit event for a rejected control-plane request.
+    // `kiseki-keymanager` emits only `AuditEventType::KeyRotation` and
+    // `crates/` has no alerting subsystem at all. This step used to write the
+    // event into the world itself, which made it pass regardless -- the defect
+    // `verification/self-witnessing-steps.py` now gates against. No scenario
+    // binds this step today; failing loudly keeps it from going green
+    // vacuously if one ever does.
+    // See `specs/escalations/audit-emission-gap.md`.
+    panic!("no audit emission exists for a rejected control-plane request -- claim parked");
 }
 
 // --- Scenario 27: Three-state opt-out transition ---
@@ -1426,8 +1479,16 @@ async fn then_active_continue(w: &mut KisekiWorld, count: u32) {
 }
 
 #[then("when each active workflow ends or TTLs, it is audit-ended")]
-async fn then_workflows_audit_ended(w: &mut KisekiWorld) {
-    w.control.audit_events.push("workflow-audit-ended".into());
+async fn then_workflows_audit_ended(_w: &mut KisekiWorld) {
+    // PARKED: nothing in production emits an audit event for a workflow ending.
+    // `kiseki-keymanager` emits only `AuditEventType::KeyRotation` and
+    // `crates/` has no alerting subsystem at all. This step used to write the
+    // event into the world itself, which made it pass regardless -- the defect
+    // `verification/self-witnessing-steps.py` now gates against. No scenario
+    // binds this step today; failing loudly keeps it from going green
+    // vacuously if one ever does.
+    // See `specs/escalations/audit-emission-gap.md`.
+    panic!("no audit emission exists for a workflow ending -- claim parked");
 }
 
 #[when("the tenant admin subsequently transitions draining -> disabled")]

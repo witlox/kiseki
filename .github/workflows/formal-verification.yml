@@ -172,6 +172,19 @@ jobs:
       - name: Check no step definition is unreachable from every scenario
         run: python3 verification/unbound-steps.py
 
+  # The other half of BDD honesty. unbound-steps catches a step no scenario
+  # reaches; this catches one that runs, goes green, and means nothing --
+  # a `Then` that writes the state it then asserts on. Hard zero, because
+  # such a step is never the right way to express an assertion.
+  self-witnessing-steps:
+    name: BDD Then Steps Do Not Write What They Assert
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check no Then step asserts on state it wrote itself
+        run: python3 verification/self-witnessing-steps.py
+
   unit-source-integrity:
     name: Proof Sources Match Their Receipts
     runs-on: ubuntu-latest

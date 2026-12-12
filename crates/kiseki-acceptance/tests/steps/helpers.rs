@@ -1,3 +1,52 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Shared test helpers for step definitions.
 //! Utility functions used across multiple step files.
+
+/// Assert that the production code under test emitted an audit event of
+/// `event_type` into the World's shared audit log.
+///
+/// This is the helper `specs/fidelity/INDEX.md` §5 asks for, and the point
+/// of it is the direction of data flow: the step **queries** the log, it
+/// does not write to it. The anti-pattern this replaces was a `Then` body
+/// that did `world.audit_log.append(AuditEvent{…})` itself and then
+/// asserted the log was non-empty — a step that passes whether or not any
+/// production path ever emits.
+///
+/// No before/after snapshot is needed: cucumber builds a fresh `World` per
+/// scenario, so the log starts empty and any matching event necessarily
+/// arrived during this scenario. `from: SequenceNumber(1)` is the first
+/// sequence an append can occupy.
+///
+/// `tenant_id: None` queries across tenants — pass a tenant explicitly via
+/// [`assert_audit_event_for_tenant`] when the scenario is about isolation.
+pub fn assert_audit_event_emitted(
+    log: &std::sync::Arc<kiseki_audit::store::AuditLog>,
+    event_type: kiseki_audit::event::AuditEventType,
+    what_should_have_emitted: &str,
+) {
+    assert_audit_event_for_tenant(log, event_type, None, what_should_have_emitted);
+}
+
+/// As [`assert_audit_event_emitted`], scoped to one tenant — for scenarios
+/// whose claim is that the event is attributed to the right tenant.
+pub fn assert_audit_event_for_tenant(
+    log: &std::sync::Arc<kiseki_audit::store::AuditLog>,
+    event_type: kiseki_audit::event::AuditEventType,
+    tenant_id: Option<kiseki_common::ids::OrgId>,
+    what_should_have_emitted: &str,
+) {
+    use kiseki_audit::store::{AuditOps, AuditQuery};
+    let wanted = format!("{event_type:?}");
+    let events = log.query(&AuditQuery {
+        tenant_id,
+        from: kiseki_common::ids::SequenceNumber(1),
+        limit: 256,
+        event_type: Some(event_type),
+    });
+    assert!(
+        !events.is_empty(),
+        "no {wanted} audit event was emitted — {what_should_have_emitted} \
+         must emit one. This step queries the audit log; it does not write to \
+         it, so an empty log means the production path emitted nothing.",
+    );
+}

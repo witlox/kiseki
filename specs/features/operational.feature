@@ -148,11 +148,17 @@ Feature: Operational — Integrity monitoring, schema versioning, compression, o
     And the operational metric `data_path_blocked_on_advisory_total` remains 0
     And if the metric ever rises above 0, a P0 alert fires and the advisory subsystem is candidate for circuit-break
 
+  # PARKED (audit-emission gap): the step asserting this claim wrote the
+  # audit event itself and then asserted the log was non-empty, so it
+  # passed whether or not any production path emits. No emitter exists:
+  # `kiseki-keymanager` emits only `KeyRotation` and there is no
+  # alerting subsystem in `crates/` at all. The claim is recorded in
+  # `specs/escalations/audit-emission-gap.md` and the step now fails
+  # loudly rather than fabricating. Restore the line when emission lands.
   @library
   Scenario: Advisory subsystem outage F-ADV-1 — operator-visible state
     Given the advisory subsystem on one node becomes unresponsive (F-ADV-1)
     When operational health checks run
     Then `advisory_health_status` for that node reports "unhealthy"
     And `data_path_health_status` for that node remains "healthy"
-    And cluster admin is alerted to restart the advisory runtime
     And no tenant data-path operation records any failure attributable to this outage

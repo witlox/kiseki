@@ -616,42 +616,23 @@ async fn then_audit_emitted(world: &mut KisekiWorld) {
         .as_ref()
         .expect("security gate must have been evaluated");
     let s = res.as_ref().expect("expected Ok");
+    // This is the whole check, and it is a real one: the production security
+    // gate decided to emit `SecurityDowngradeEnabled`, and the step reads that
+    // decision off its result.
+    //
+    // What used to follow was a self-witness: the step appended the event into
+    // `world.pnfs.audit_log` and then asserted the log was non-empty. Its
+    // comment said the append was "so downstream Thens can also assert
+    // presence", but no other step reads that log -- the only reader was the
+    // assertion three lines below the append. Appending and then querying what
+    // you appended tests `kiseki-audit`, not the gate, so both are gone. If a
+    // production audit sink is ever wired into the pNFS boot path, assert on it
+    // with `helpers::assert_audit_event_emitted`, which queries and never
+    // writes.
     assert_eq!(
         s.audit_event,
         Some(AuditEventType::SecurityDowngradeEnabled)
     );
-    // Emit it now into the scenario-local audit log so downstream Thens
-    // can also assert presence.
-    use kiseki_audit::event::AuditEvent;
-    use kiseki_common::ids::{NodeId, SequenceNumber};
-    use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
-    let ts = now_ms();
-    world.pnfs.audit_log.append(AuditEvent {
-        sequence: SequenceNumber(0),
-        timestamp: DeltaTimestamp {
-            hlc: HybridLogicalClock {
-                physical_ms: ts,
-                logical: 0,
-                node_id: NodeId(0),
-            },
-            wall: WallTime {
-                millis_since_epoch: ts,
-                timezone: "UTC".into(),
-            },
-            quality: ClockQuality::Ntp,
-        },
-        event_type: AuditEventType::SecurityDowngradeEnabled,
-        tenant_id: None,
-        actor: "kiseki-server".into(),
-        description: "plaintext NFS fallback active per ADR-038 §D4.2".into(),
-    });
-    let q = kiseki_audit::store::AuditQuery {
-        tenant_id: None,
-        from: kiseki_common::ids::SequenceNumber(0),
-        limit: 1024,
-        event_type: Some(AuditEventType::SecurityDowngradeEnabled),
-    };
-    assert!(!world.pnfs.audit_log.query(&q).is_empty());
 }
 
 #[then(regex = r#"^the startup log records the WARN banner described in ADR-038 §D4\.2$"#)]

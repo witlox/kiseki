@@ -2071,24 +2071,15 @@ async fn then_gc_with_gap(_w: &mut KisekiWorld) {
 
 #[then("an operational alert is raised to cluster admin and tenant admin")]
 async fn then_op_alert_raised(_w: &mut KisekiWorld) {
-    // Verify: audit log can record the alert event.
-    use kiseki_audit::event::{AuditEvent, AuditEventType};
-    use kiseki_audit::store::AuditOps;
-    use kiseki_common::ids::SequenceNumber;
-
-    let event = AuditEvent {
-        sequence: SequenceNumber(0),
-        timestamp: _w.timestamp(),
-        event_type: AuditEventType::AdminAction,
-        tenant_id: None,
-        actor: "safety-valve".into(),
-        description: "I-A5 safety valve engaged — GC proceeding with audit gap".into(),
-    };
-    _w.legacy.audit_log.append(event);
-    assert!(
-        _w.legacy.audit_log.total_events() > 0,
-        "operational alert should be recorded"
-    );
+    // PARKED: nothing in production emits an audit event for an operational alert being raised.
+    // `kiseki-keymanager` emits only `AuditEventType::KeyRotation` and
+    // `crates/` has no alerting subsystem at all. This step used to write the
+    // event into the world itself, which made it pass regardless -- the defect
+    // `verification/self-witnessing-steps.py` now gates against. No scenario
+    // binds this step today; failing loudly keeps it from going green
+    // vacuously if one ever does.
+    // See `specs/escalations/audit-emission-gap.md`.
+    panic!("no audit emission exists for an operational alert being raised -- claim parked");
 }
 
 #[then("the advisory subsystem continues to emit new events (rate-limited per I-WA8)")]
@@ -2194,21 +2185,20 @@ async fn then_data_path_healthy(_w: &mut KisekiWorld) {
 
 #[then("cluster admin is alerted to restart the advisory runtime")]
 async fn then_alert_restart_advisory(w: &mut KisekiWorld) {
-    use kiseki_audit::event::{AuditEvent, AuditEventType};
-    use kiseki_audit::store::AuditOps;
-    use kiseki_common::ids::SequenceNumber;
-
-    let event = AuditEvent {
-        sequence: SequenceNumber(0),
-        timestamp: w.timestamp(),
-        event_type: AuditEventType::AdminAction,
-        tenant_id: None,
-        actor: "advisory-watchdog".into(),
-        description: "cluster admin alerted: advisory runtime needs restart".into(),
-    };
-    w.legacy.audit_log.append(event);
-    let tip = w.legacy.audit_log.tip(None);
-    assert!(tip.0 > 0, "advisory restart alert should be recorded");
+    // PARKED: this step used to append the audit event itself and then
+    // assert the log was non-empty — it passed whether or not any
+    // production path emitted. Nothing emits for the advisory watchdog alerting the cluster admin:
+    // `kiseki-keymanager` emits only `AuditEventType::KeyRotation`, and
+    // `crates/` contains no alerting or notification subsystem.
+    //
+    // The scenario line that bound this step is parked with a comment in
+    // its feature file; see `specs/escalations/audit-emission-gap.md`.
+    // Failing loudly keeps it from silently fabricating again if the
+    // line is ever restored before emission exists.
+    panic!(
+        "no audit emission exists for the advisory watchdog alerting the cluster admin — wire it, or keep this \
+         claim parked (specs/escalations/audit-emission-gap.md)"
+    );
 }
 
 #[then("no tenant data-path operation records any failure attributable to this outage")]

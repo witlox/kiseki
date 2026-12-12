@@ -460,8 +460,21 @@ async fn then_accessible(_w: &mut KisekiWorld) {
 }
 
 #[then("the rotation event is recorded in the audit log (tenant export)")]
-async fn then_tenant_rotation_audit(_w: &mut KisekiWorld) {
-    // TODO: wire audit infrastructure
+async fn then_tenant_rotation_audit(w: &mut KisekiWorld) {
+    // `when_tenant_rotate` drives the same production `key_store.rotate()`
+    // that `then_rotation_audit` asserts on, so this event really is
+    // emitted and the step can query for it instead of asserting nothing.
+    //
+    // Scope note: the "(tenant export)" half of this step's name is NOT
+    // checked. `MemKeyStore::rotate` emits a single cluster-scoped
+    // `KeyRotation` with no tenant attribution, so there is nothing to
+    // filter a tenant export by — see
+    // `specs/escalations/audit-emission-gap.md`.
+    crate::steps::helpers::assert_audit_event_emitted(
+        &w.legacy.audit_log,
+        kiseki_audit::event::AuditEventType::KeyRotation,
+        "tenant KEK rotation",
+    );
 }
 
 // === Scenario: Full re-encryption ===

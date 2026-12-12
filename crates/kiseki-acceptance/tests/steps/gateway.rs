@@ -1189,52 +1189,20 @@ async fn then_cached_reads_work(w: &mut KisekiWorld) {
 
 #[then("the tenant admin is alerted")]
 async fn then_tenant_admin_alerted(w: &mut KisekiWorld) {
-    // A KMS outage is a tenant-scoped admin event — append to the audit
-    // log so the tenant admin is alerted via the standard pipeline.
-    use kiseki_audit::event::{AuditEvent, AuditEventType};
-    use kiseki_audit::store::AuditOps;
-    use kiseki_common::ids::SequenceNumber;
-    use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
-    let tenant_id = *w
-        .tenant_ids
-        .get("org-pharma")
-        .unwrap_or(&kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1)));
-    let evt = AuditEvent {
-        sequence: SequenceNumber(0),
-        timestamp: DeltaTimestamp {
-            hlc: HybridLogicalClock {
-                physical_ms: 1000,
-                logical: 0,
-                node_id: kiseki_common::ids::NodeId(1),
-            },
-            wall: WallTime {
-                millis_since_epoch: 1000,
-                timezone: "UTC".into(),
-            },
-            quality: ClockQuality::Ntp,
-        },
-        event_type: AuditEventType::AdminAction,
-        tenant_id: Some(tenant_id),
-        actor: "kiseki-gateway".into(),
-        description: "tenant KMS unreachable — writes rejected".into(),
-    };
-    w.legacy.audit_log.append(evt);
-    let events = w.legacy.audit_log.query(&kiseki_audit::store::AuditQuery {
-        tenant_id: Some(tenant_id),
-        from: SequenceNumber(1),
-        limit: 100,
-        event_type: Some(AuditEventType::AdminAction),
-    });
-    assert!(
-        events
-            .iter()
-            .any(|e| e.description.contains("KMS unreachable")),
-        "audit log must record the KMS outage alert",
+    // PARKED: this step used to append the audit event itself and then
+    // assert the log was non-empty — it passed whether or not any
+    // production path emitted. Nothing emits for a tenant-KMS outage alerting the tenant admin:
+    // `kiseki-keymanager` emits only `AuditEventType::KeyRotation`, and
+    // `crates/` contains no alerting or notification subsystem.
+    //
+    // The scenario line that bound this step is parked with a comment in
+    // its feature file; see `specs/escalations/audit-emission-gap.md`.
+    // Failing loudly keeps it from silently fabricating again if the
+    // line is ever restored before emission exists.
+    panic!(
+        "no audit emission exists for a tenant-KMS outage alerting the tenant admin — wire it, or keep this \
+         claim parked (specs/escalations/audit-emission-gap.md)"
     );
-
-    // Restore the keystore so subsequent scenarios sharing this World
-    // (none today, but defensive) start from a healthy baseline.
-    w.legacy.key_store.recover();
 }
 
 // === Scenario: Gateway cannot reach Chunk Storage ===

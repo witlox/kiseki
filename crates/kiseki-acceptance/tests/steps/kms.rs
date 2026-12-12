@@ -309,11 +309,19 @@ async fn then_config_stored(w: &mut KisekiWorld) {
 
 #[then("the configuration event is recorded in the audit log")]
 async fn then_config_audit(w: &mut KisekiWorld) {
-    // Audit log records the event.
-    w.control.audit_events.push("kms_config_change".into());
-    assert!(
-        !w.control.audit_events.is_empty(),
-        "audit log should contain the config event"
+    // PARKED: this step used to append the audit event itself and then
+    // assert the log was non-empty — it passed whether or not any
+    // production path emitted. Nothing emits for an external-KMS configuration change:
+    // `kiseki-keymanager` emits only `AuditEventType::KeyRotation`, and
+    // `crates/` contains no alerting or notification subsystem.
+    //
+    // The scenario line that bound this step is parked with a comment in
+    // its feature file; see `specs/escalations/audit-emission-gap.md`.
+    // Failing loudly keeps it from silently fabricating again if the
+    // line is ever restored before emission exists.
+    panic!(
+        "no audit emission exists for an external-KMS configuration change — wire it, or keep this \
+         claim parked (specs/escalations/audit-emission-gap.md)"
     );
 }
 
@@ -642,9 +650,16 @@ async fn then_auth_failed(w: &mut KisekiWorld) {
 // "no data is returned" — already defined in auth.rs
 
 #[then("the tamper attempt is recorded in the audit log")]
-async fn then_tamper_audit(w: &mut KisekiWorld) {
-    w.control.audit_events.push("tamper_detected".into());
-    assert!(!w.control.audit_events.is_empty());
+async fn then_tamper_audit(_w: &mut KisekiWorld) {
+    // PARKED: nothing in production emits an audit event for KMS tamper detection.
+    // `kiseki-keymanager` emits only `AuditEventType::KeyRotation` and
+    // `crates/` has no alerting subsystem at all. This step used to write the
+    // event into the world itself, which made it pass regardless -- the defect
+    // `verification/self-witnessing-steps.py` now gates against. No scenario
+    // binds this step today; failing loudly keeps it from going green
+    // vacuously if one ever does.
+    // See `specs/escalations/audit-emission-gap.md`.
+    panic!("no audit emission exists for KMS tamper detection -- claim parked");
 }
 
 // --- Cloud KMS unwrap ---
@@ -1328,8 +1343,20 @@ async fn then_data_unreadable(_w: &mut KisekiWorld) {
 
 #[then("the shred event is recorded in the audit log")]
 async fn then_shred_audit(w: &mut KisekiWorld) {
-    w.control.audit_events.push("crypto_shred".into());
-    assert!(!w.control.audit_events.is_empty());
+    // PARKED: this step used to append the audit event itself and then
+    // assert the log was non-empty — it passed whether or not any
+    // production path emitted. Nothing emits for an internal-provider crypto-shred:
+    // `kiseki-keymanager` emits only `AuditEventType::KeyRotation`, and
+    // `crates/` contains no alerting or notification subsystem.
+    //
+    // The scenario line that bound this step is parked with a comment in
+    // its feature file; see `specs/escalations/audit-emission-gap.md`.
+    // Failing loudly keeps it from silently fabricating again if the
+    // line is ever restored before emission exists.
+    panic!(
+        "no audit emission exists for an internal-provider crypto-shred — wire it, or keep this \
+         claim parked (specs/escalations/audit-emission-gap.md)"
+    );
 }
 
 #[then("Vault key deletion is enabled (deletion_allowed=true)")]
