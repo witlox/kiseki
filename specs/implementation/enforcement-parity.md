@@ -1177,3 +1177,225 @@ own check accepts it.
 (`select_min_leader_node` dead wrapper / `auto_split.rs` hardcoded
 `NodeId(1)`) are not addressed here. N1 was separated out because it is a
 replicated-write correctness bug rather than a wiring gap.
+
+---
+
+## Phase 18f outcome — BDD honesty, part (a)
+
+Landed 2026-12-12 on `parity/phase-18f-bdd-honesty`. Test-only; zero
+production lines changed, zero receipt regenerations.
+
+The tranche was specified as "rewrite three steps that assert on state they
+wrote themselves". All three were confirmed, three more of the same class
+were found alongside them, and the sweep that found those turned up a
+structural problem in the suite an order of magnitude larger than the
+tranche. That last item is recorded as a new phase, not absorbed here.
+
+### The named defect, confirmed and wider
+
+Six `Then` steps across four ADR-035 drain scenarios performed the drain
+inside the assertion: each called `DrainOrchestrator::record_voter_replaced`
+in a loop and then asserted the state that loop had just written. Nothing
+the orchestrator does sat between the action and the check.
+
+Demonstrated rather than asserted: with `drive_voter_replacements` neutered
+to drive zero replacements, every one of these scenarios passed before the
+change and fails after it.
+
+| Step | Scenario | What it did |
+|---|---|---|
+| `then_drain_completes_standard` | I-N4 mitigation | drove the replacements, asserted `Evicted` |
+| `then_drain_bounded_time` | I-SF4 cap | drove them with a fabricated `NodeId(0xDEAD_BEEF)` replacement |
+| `then_drain_completes_successfully` | Degraded replacement | drove them, inside `if let Some(draining)` |
+| `then_each_shard_learner_added` | I-N3/I-N5 | empty body holding a comment |
+| `then_rf3_preserved` | I-N3/I-N5 | empty body citing a non-existent test |
+| `then_voter_target_node` | I-N4 mitigation | empty body citing a non-existent test |
+
+### `record_voter_replaced` is bookkeeping, so two scenarios asserted nothing
+
+The I-N3/I-N5 scenario claims *"a learner is added on a surviving node and
+caught up"* and *"RF=3 is preserved at every intermediate state — no shard
+observes RF<3 during the drain"*. Its `When` called `record_voter_replaced`,
+which touches no membership at all — so **`add_learner` was never called
+anywhere in the scenario**, and both steps were empty bodies. The scenario
+named the single most important safety property of the drain protocol and
+checked nothing.
+
+It now fails if a voter is replaced before its learner joins.
+
+### Three fabricated depth witnesses
+
+`then_concurrency_bound`, `then_rf3_preserved` and `then_voter_target_node`
+each named a `node_lifecycle::tests::*` unit test as the witness
+discharging their depth obligation:
+
+- `node_lifecycle::tests::concurrency_bound_respected`
+- `node_lifecycle::tests::voter_replacement_preserves_rf`
+- `node_lifecycle::tests::voter_replacement_prefers_active`
+
+**None of the three exists, or ever has.** This is worse than an empty
+assertion: the depth ladder in `.claude/roles/auditor.md` treats a named
+unit test as discharging the obligation, so an auditor reading the step
+would have marked it satisfied. A sweep of every `*::tests::*` citation in
+the acceptance crate found exactly one that resolves
+(`nfs_security::tests::warn_banner_text_is_pinned`), so the class was 3 of 4.
+
+**Gate suggestion for 22b**: a citation of the form `mod::tests::name` in a
+step comment should have to resolve to a real `fn name`. Six lines of
+Python, and it closes the class.
+
+### The honest version failed, so the test was changed to pass
+
+`then_drain_bounded_time`'s own comment recorded why it fabricated its
+outcome:
+
+> Prior version asserted termination without driving any work, which failed
+> deterministically on a fresh snapshot — this scenario was the persistent
+> flake on `main` until this fix.
+
+The assertion was made to pass by having the assertion do the work. The
+fabricated replacement was `NodeId(0xDEAD_BEEF)`, a node in no registry, so
+the orchestrator was recording voter slots as transferred to a node that
+does not exist. This is the clearest instance in the repo of a red test
+being resolved by weakening the test, and it is worth keeping as the
+cautionary example.
+
+### What the steps assert now
+
+A recording `RaftMembershipAdapter` in the acceptance crate
+(`tests/world/drain_adapter.rs`). `kiseki-control` has one, but it is a
+private `#[cfg(test)]` fixture in `node_lifecycle.rs`, so the acceptance
+crate cannot reach it — and a local one can additionally *record* every
+call, which is what lets a `Then` assert on what the orchestrator asked
+Raft to do rather than on orchestrator state.
+
+Its `replace_voter` really mutates the voter set (promote-then-remove, so
+the count never dips). An adapter that recorded calls without mutating
+would let a broken orchestrator still present a drained membership — the
+same shape of defect one level down.
+
+The drives moved into the `When`s, calling `execute_drain` where the
+scenario starts from `Active`, and `drive_voter_replacements` where the
+`Given` has pre-staged `Draining` (`execute_drain` would fail the
+Draining → Draining transition). Assertions are now: learner-adds per slot,
+learner-before-replacement ordering, the target absent from the voter set,
+and the adapter's call count cross-checked against the orchestrator's own
+audit trail — two independent records that have to agree.
+
+### `@deferred-feature` for the I-SF4 cap
+
+"Drain concurrency bounded by I-SF4 cap" is now tagged. Its cap is
+`migration_within_concurrency_cap`, a verified kernel with no production
+caller, and `drive_voter_replacements` has no concurrency notion: it drives
+one slot at a time, so "in flight" is never more than one and the bound was
+satisfied **vacuously rather than enforced**. There is also no queue, so
+*"remaining replacements are queued"* had nothing to observe.
+
+The scenario stays as the contract pin and goes green when ADR-054 lands
+(21c). The runner's deferral inventory in `tests/acceptance.rs` names it and
+the blocking phase, per the convention already documented there.
+
+### `operational.feature` — the unasserted half of a claim
+
+The scenario says the re-issued drain *"is accepted and proceeds per the
+standard protocol"*. `then_operator_reruns` called `request_drain` only, and
+the matching `Then` asserted `state == Draining` — that is, it confirmed the
+drain had **not** proceeded, while the scenario text said it had. The two
+action steps were also annotated `#[then]`, with a comment explaining that
+cucumber inherits the `And` keyword from the preceding `Then` line; they are
+`When`s in the feature file now and annotated to match.
+
+### The I-T1 access-grant scenarios had no scenario
+
+Sixteen step definitions covering the entire `AccessRequest` lifecycle —
+submit, queue, approve, deny, expiry, audit — were bound to **no scenario at
+all**, so `can_access`, `access_grant_is_active` and the N5/N6 chain were
+never exercised by the suite. Three scenarios now home them in
+`control-plane.feature`.
+
+Two defects in those steps beyond being unbound:
+
+1. `then_can_read` is named *"can read tenant config/logs for `<ns>`
+   namespace only"*. It asserted `grant_window_open()` — which 18d
+   documented as explicitly **not** an authorization decision — and ignored
+   its `namespace` argument entirely, so the word "only" was unasserted. It
+   now asserts `can_access(own_tenant)`, the scope target, **and**
+   `!can_access("org-unrelated")`. That last one is the discriminator:
+   neutering `can_access` to hardcode `same_tenant = true` — which is
+   precisely the N5 defect `is_active` shipped with — fails this scenario
+   and nothing else.
+2. Three audit steps did `audit_events.push("audit-event")`: the step wrote
+   the record it existed to verify. `AccessRequest` has no audit hook on
+   `new`/`approve`/`deny` and no `AuditEventKind` covers access grants, so
+   there was nothing to assert. They now fail loudly naming the gap.
+
+### Advisory: policy decided in the test
+
+`when_prefetch_hint_tuples` and `when_declare_burst` implemented I-WA16 and
+I-WA17 **in the test**, with the limits hardcoded (`tuples > 4096`,
+`count > 10`) and the verdict written straight into the world. Neither was
+bound to a scenario, so neither ran — but any scenario written against them
+would have gone green with `PrefetchBudget::cap` still silently truncating
+in production.
+
+Kept rather than deleted, so the intended scenario stays on record, and made
+to fail loudly so they cannot pass vacuously. 18c replaces them.
+
+---
+
+## New finding: over half the BDD step definitions are unreachable
+
+Found while homing the IAM steps, by asking the general form of the
+question. The number is large enough to be its own phase.
+
+| Measure | Count |
+|---|---|
+| step definitions in `tests/steps/*.rs` | **3 531** |
+| Gherkin step lines in `specs/features/*.feature` (raw) | **2 114** |
+| distinct step lines, `Scenario Outline`s expanded | 1 971 |
+| step definitions no scenario can reach | **1 867** |
+
+**The floor is arithmetic and independent of any matcher.** Cucumber
+requires a unique match per step, so at most 2 114 definitions can ever be
+bound, and **at least 1 417 of the 3 531 are unreachable** whatever the
+matching logic. Measured generously — plain strings matched exactly, regexes
+by search, outline placeholders substituted with every `Examples` cell in
+the file — the figure is 1 867, i.e. **53%**.
+
+Spot-checked against the feature files directly: `the workflow is declared`,
+`the response body is empty`, `a tenant admin role is provisioned`,
+`TCP is available as fallback`, `the metrics reflect the last 60-second
+window` — zero references each. Every step module is registered in
+`steps/mod.rs`, so this is not a build artifact.
+
+### Why it belongs in this plan
+
+It is the reverse of the defect `fail_on_skipped` was added to catch. That
+flag closed the forward direction — a scenario whose steps are undefined can
+no longer be reported "skipped" and pass. The reverse direction was never
+closed, and it is where fabrications wait: both advisory steps above, and
+all sixteen IAM steps, were in this set. An unreachable step runs never, so
+whatever it asserts or fabricates is invisible until someone binds it — at
+which point it passes having tested nothing.
+
+It also inflates every apparent-coverage number computed from step counts.
+
+### What landed now
+
+`verification/unbound-steps.py` + `verification/unbound-steps-ceiling.txt`,
+wired into `make check` and a new `BDD Steps Are Reachable From A Scenario`
+CI job. A **ratcheting ceiling, not a hard zero**: fails when the count
+rises (a new step bound to nothing) and also when it falls without the
+ceiling being lowered in the same commit, so reductions are recorded rather
+than silently absorbed. Verified in both directions.
+
+Reducing 1 867 is not funded by 18f. The gate exists so the number cannot
+grow while that work is sequenced — which is the same posture 18a took
+toward `kernel-coverage.py`: fix the measurement first, then remediate.
+
+### Open question for the auditor
+
+1 867 unreachable definitions is either dead weight to delete or scenarios
+never written. Those are very different pieces of work and the split is
+unknown. Sampling ~40 of them the way 22c samples enforcement-map rows would
+size it; until then the ceiling holds the line.

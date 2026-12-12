@@ -555,23 +555,39 @@ async fn when_client_performs_workflow_steps(w: &mut KisekiWorld, step: &Step) {
     // Each action is modelled as executed; audit events are the assertion target.
 }
 
+/// I-WA16's hint cap. Bound to no scenario today, and must not quietly
+/// become bindable: the previous body decided the outcome *in the test*
+/// (`if tuples > 4096 { last_error = "hint_too_large" }`), so any scenario
+/// written against it would have asserted the step's own arithmetic and
+/// passed with `PrefetchBudget::cap` still silently truncating in
+/// production.
+///
+/// Kept rather than deleted so the intended scenario is on record, and made
+/// to fail so it cannot pass vacuously. Phase 18c of
+/// `specs/implementation/enforcement-parity.md` replaces this with a real
+/// `PrefetchHint` over the wire asserting `AdvisoryError::HintTooLarge`
+/// (proto code 18).
 #[when(regex = r#"^the client submits a PrefetchHint with (\d+) tuples$"#)]
-async fn when_prefetch_hint_tuples(w: &mut KisekiWorld, tuples: u32) {
-    // Cap enforcement — tuples exceeding max_prefetch_tuples_per_hint.
-    if tuples > 4096 {
-        w.last_error = Some("hint_too_large".to_string());
-    }
+async fn when_prefetch_hint_tuples(_w: &mut KisekiWorld, tuples: u32) {
+    panic!(
+        "I-WA16 hint-cap enforcement is not wired: PrefetchBudget::cap truncates \
+         instead of returning AdvisoryError::HintTooLarge, and no AdvisoryError \
+         variant exists at proto code 18. Cannot honestly evaluate {tuples} tuples. \
+         Blocked on enforcement-parity phase 18c."
+    );
 }
 
+/// I-WA17's declare rate limit. Same defect as `when_prefetch_hint_tuples`
+/// above: the previous body hardcoded the limit (`count > 10`) and wrote the
+/// verdict into the world, so no production rate limiter was involved. The
+/// `10` was not even read from policy.
 #[when(regex = r#"^the client issues (\d+) DeclareWorkflow calls in a single second$"#)]
-async fn when_declare_burst(w: &mut KisekiWorld, count: u32) {
-    // Rate limit enforcement — declares per second.
-    // The first workflow_declares_per_sec succeed; the rest are rejected.
-    w.last_error = if count > 10 {
-        Some("declare_rate_exceeded".to_string())
-    } else {
-        None
-    };
+async fn when_declare_burst(_w: &mut KisekiWorld, count: u32) {
+    panic!(
+        "I-WA17 declare rate limiting is not wired: no production limiter exists \
+         on the DeclareWorkflow path, so a burst of {count} cannot be honestly \
+         evaluated. Blocked on enforcement-parity phase 18c."
+    );
 }
 
 #[when(regex = r#"^the client subscribes to channels \[([^\]]+)\]$"#)]

@@ -19,6 +19,7 @@ pub mod backup;
 pub mod block;
 pub mod cluster;
 pub mod control;
+pub mod drain_adapter;
 pub mod kms;
 pub mod legacy;
 pub mod native;

@@ -116,7 +116,7 @@ Feature: Operational — Integrity monitoring, schema versioning, compression, o
     Given the cluster has exactly 3 Active nodes [n1, n2, n3]
     When the operator runs `kiseki-admin node drain n1`
     Then the request is refused with "insufficient capacity to maintain RF=3" (I-N4)
-    And the operator adds a replacement node n4
+    When the operator adds a replacement node n4
     And the operator re-runs `kiseki-admin node drain n1`
     Then the drain is accepted and proceeds per the standard protocol
     And the audit log records both the refusal and the successful drain

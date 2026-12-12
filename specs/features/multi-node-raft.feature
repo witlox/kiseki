@@ -210,7 +210,12 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And the cluster operates correctly with the resulting placement
     And the cancellation is recorded in the cluster audit shard
 
-  @library @slow
+  # @deferred-feature: I-SF4's cap is `migration_within_concurrency_cap`, a
+  # verified kernel with no production caller. The drain orchestrator drives
+  # voter replacements serially, so there is no in-flight count to bound and
+  # no queue to observe. Kept as the contract pin; goes green when ADR-054
+  # lands (phase 21c of specs/implementation/enforcement-parity.md).
+  @library @slow @deferred-feature
   Scenario: Drain concurrency bounded by I-SF4 cap
     Given node-1 is Draining with voter slots in 100 shards
     When the drain orchestrator schedules voter replacements
@@ -238,7 +243,7 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   Scenario: Degraded node is eligible as drain replacement target (ADV-035-10)
     Given the cluster has 4 nodes: node-1 (Active), node-2 (Active), node-3 (Degraded), node-4 (Active)
     And node-4 holds voter slots in shards "s1", "s2", "s3"
-    When the cluster admin issues `DrainNode(node-4)`
+    When the cluster admin drains node-4 with node-3 as the replacement
     Then node-3 (Degraded) is eligible as a replacement voter target
     And voter replacements may be placed on node-3
     And the drain completes successfully

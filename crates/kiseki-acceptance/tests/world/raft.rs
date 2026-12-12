@@ -16,6 +16,11 @@ pub struct RaftState {
     pub last_drain_error: Option<String>,
     pub drain_raft: Option<kiseki_log::raft::test_cluster::RaftTestCluster>,
     pub shard_leaders: HashMap<String, String>,
+    /// Membership adapter the drain orchestrator drives (ADR-035 §3).
+    /// Shared across steps so a `Then` can assert on what the
+    /// orchestrator actually asked Raft to do, rather than on state the
+    /// step wrote itself.
+    pub drain_adapter: super::drain_adapter::RecordingMembershipAdapter,
 }
 
 impl RaftState {
@@ -30,6 +35,7 @@ impl RaftState {
             last_drain_error: None,
             drain_raft: None,
             shard_leaders: HashMap::new(),
+            drain_adapter: super::drain_adapter::RecordingMembershipAdapter::default(),
         }
     }
 }
