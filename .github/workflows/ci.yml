@@ -9,14 +9,29 @@ on:
       - "examples/**"
       - "*.md"
       - "infra/**"
+  # Deliberately NOT path-filtered, unlike the `push` trigger above.
+  #
+  # The `main` branch ruleset `main-2` marks five of this workflow's jobs as
+  # required status checks: Format, Clippy, Cargo Deny, Unit Tests (Tier 1
+  # fast), BDD @smoke (Tier 1 fast). A required check that is also path-
+  # filtered does not "pass by default" when the filter excludes a PR — it
+  # never reports at all, so GitHub holds it at "Expected" and the PR is
+  # BLOCKED permanently. A PR touching only `specs/`, `docs/`, `examples/`,
+  # `infra/` or `*.md` was therefore unmergeable, which is why every docs-only
+  # change since the ruleset was created (2026-09-15) went direct to `main`
+  # instead of through review. PR #306 is the first docs-only PR to hit it.
+  #
+  # Rejected alternative: a companion workflow triggered on the complementary
+  # path set, exporting the same five job names and exiting 0. That is the
+  # standard workaround and it is forbidden here — it is a required gate
+  # reporting green without having run, which is the exact failure mode the
+  # enforcement-parity programme exists to eliminate
+  # (`specs/implementation/enforcement-parity.md`).
+  #
+  # Cost accepted: a docs-only PR now pays a full Tier 1 run. In exchange, a
+  # green required check means the check actually executed against that diff.
   pull_request:
     branches: [main]
-    paths-ignore:
-      - "docs/**"
-      - "specs/**"
-      - "examples/**"
-      - "*.md"
-      - "infra/**"
 
 concurrency:
   group: ci-${{ github.ref }}
