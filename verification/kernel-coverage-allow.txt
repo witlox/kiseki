@@ -26,7 +26,6 @@ client_cache_kernel::can_serve_chunk_from_cache
 client_cache_kernel::shred_detection_latency_bound_ms
 client_cache_kernel::staging_within_bounds
 crush_placement_kernel::lift_removed_device_slot
-inline_budget_kernel::effective_inline_threshold_under_mbps
 key_epoch_dedup_kernel::epoch_admissible_in_window
 native_gateway_kernel::classify_write_rpc_mode
 native_gateway_kernel::cxi_pre_decode_dos_admitted

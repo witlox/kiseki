@@ -39,6 +39,8 @@ jobs:
   verify-lean:
     name: Lean 4 + Anneal Formal Proofs (24 MIR Units + 5 Protocol Models)
     runs-on: ubuntu-latest
+    # A hang must fail in minutes, not squat for GitHub's 360-minute default.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v6
 
@@ -127,6 +129,8 @@ jobs:
   kernel-coverage:
     name: Verified Kernel Functions Are Reachable
     runs-on: ubuntu-latest
+    # A hang must fail in minutes, not squat for GitHub's 360-minute default.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
       - name: Check every verified kernel function has a production caller
@@ -139,6 +143,8 @@ jobs:
   invariant-attribution:
     name: Proof Claims Match The Specs
     runs-on: ubuntu-latest
+    # A hang must fail in minutes, not squat for GitHub's 360-minute default.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
       - name: Check every claimed invariant ID is in the unit's Spec.lean or target
