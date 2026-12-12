@@ -1035,3 +1035,59 @@ warning in the harness.
 Closed: N6, the fan-out integrity defect, the cross-tenant read hole, and
 N5's naming half. Open: N5's enforcement half (`can_access` has no caller),
 and the grant mechanism it needs.
+
+---
+
+## A structural constraint the plan did not account for (2026-12-12)
+
+**An Anneal in-place unit compiles its target as a standalone crate: one
+`crate_root`, the files `source_files` lists, and no external crates
+linked.** A verified file therefore cannot reference another crate at all.
+
+This invalidates a move the plan prescribes repeatedly. "Replace the body
+with the kernel call" is *unperformable* inside a verified file — the
+`kiseki_common::` path does not resolve (E0433) even though `cargo build`
+succeeds, and editing the file at all invalidates the receipt's recorded
+source digest. Commit 63a462f did exactly this for I-SF7 and turned
+verify-lean red (23/24) in a way no local gate caught.
+
+**The correct form of every such item is: put the kernel call at the
+caller, and leave the verified file byte-identical.** That is also better
+enforcement — a depth-1 live call site instead of a wrapper — so this is a
+sharpening of the plan, not a concession. Phase 18h's
+`effective_inline_threshold_under_mbps` item should be read this way, and
+so should any other item whose target happens to sit in a verified file.
+
+### The freeze rule's glob is too narrow
+
+The standing rule says "no byte of any `crates/*/src/*_kernel.rs` changes
+outside Phase 19". **Three of the 24 unit targets are not `*_kernel.rs`
+files**, so nothing warns a developer who edits them:
+
+| Unit | Target (not a `*_kernel.rs` file) |
+|---|---|
+| `inplace_format_versioning` | `crates/kiseki-common/src/versioning.rs` |
+| `inplace_pool_capacity_thresholds` | `crates/kiseki-chunk/src/device.rs` |
+| `inplace_shard_inline_threshold` | `crates/kiseki-log/src/shard_inline_threshold.rs` |
+
+`device.rs` is an ordinary-looking device module and **Phase 20a (ADR-050
+device lifecycle) will land in it**. Budget a receipt regeneration for
+`inplace_pool_capacity_thresholds` in 20a, or keep 20a's new logic in a
+sibling module and call it from there. The same applies to any 20b work
+that reaches `versioning.rs` — which a persistence-format change
+plausibly does.
+
+The pre-commit check the plan proposes
+(`git diff --quiet -- 'crates/*/src/*_kernel.rs'`) inherits the same blind
+spot. It is superseded by `make unit-source-integrity`, which compares
+digests against the receipts directly and so cannot miss a target
+regardless of its filename.
+
+### The gate that now covers this
+
+`verification/unit-source-integrity.py`, in `make check`/`verify` and as
+its own fast CI job. Per unit: does the target still compile the way
+Anneal compiles it, and does its source still hash to what the receipt
+attests. No Lean toolchain, no cargo-anneal, seconds not minutes. It
+replays no proof — it only answers whether the code under the proof is
+still the code the proof was taken against.
