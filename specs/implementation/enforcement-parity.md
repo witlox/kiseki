@@ -1,0 +1,636 @@
+# Implementation plan: enforcement parity (proven = specified = enforced)
+
+**Status**: Planned.
+**Date opened**: 2026-12-12.
+**Predecessor**: `specs/implementation/post-2026-05-03-sweep.md` (Phase 17 follow-ups).
+**Driver**: `specs/escalations/2026-12-11-proven-rules-not-enforced.md` — 24/24 Anneal
+receipts untainted, `0 sorry`, and 30 of 145 verified kernel `pub fn` have no production
+caller. The proof suite is green *because* the shipped path does not consult the rule.
+
+**Cross-references**: `specs/architecture/build-phases.md` (phase spine; this plan
+continues at Phase 18), `specs/architecture/enforcement-map.md` §"Verified enforcement
+status (2026-12-11)", `verification/kernel-coverage-allow.txt` (the orphan set),
+`specs/architecture/adr/050-*.md`..`053-*.md` (four `Proposed`, zero implementation),
+`docs/architecture/formal-verification.md`.
+
+---
+
+## Context
+
+The 2026-12-11 boundary audit (`specs/escalations/2026-12-11-proven-rules-not-enforced.md`)
+established that Kiseki's proof suite is sound and its enforcement is not. All 24
+Anneal Receipt v3 files are untainted, `0 sorry`, single-axiom, and every
+`sources[].sha256` matches the on-disk kernel byte-for-byte. The defects are all on
+the other side of the boundary: **a proven rule is not an enforced rule.** Where a
+kernel predicate has no live caller, the proof passes regardless of what the shipped
+path does, so nothing detects the divergence.
+
+Three states must be kept distinct, and today they are conflated:
+
+| State | Meaning | Current count |
+|---|---|---|
+| **Specified** | written in `specs/invariants.md` | 185 invariants / 19 families |
+| **Proven** | a function satisfies a Lean contract | 153 fns across 24 units |
+| **Enforced** | the shipped path applies it | **11 of 128** enforcement-map rows verified |
+
+The gap, measured: **30 of 145 verified kernel `pub fn` have no production caller**
+(32 allowlisted, 2 of which are detection false positives). **4 ADRs are `Proposed`
+with zero lines of implementation.** **117 of 128** enforcement-map rows have never
+been checked against code; of the 40 that were deep-read, **19 were not enforced
+(47.5%)**.
+
+The outcome this plan targets is parity: every proven rule has a live production
+caller and a falsifiable test; every specified invariant is either enforced or
+explicitly marked unbuilt; and the gates can no longer go green without having run.
+
+### Two nearly-disjoint lists — the framing that matters
+
+"Wire the 32 orphans" does **not** close the blockers. Three of the four shipping
+blockers are *depth-2* cases — the kernel is called, by a function nothing invokes —
+and are absent from `verification/kernel-coverage-allow.txt`:
+
+- **B1** `can_remove_device_state` via `kiseki-chunk/src/evacuation.rs:41→:49` (zero callers)
+- **B2** `can_gc_chunk_with_hold` via `kiseki-control/src/retention.rs:78` (zero callers)
+- **N5** `is_same_tenant_u128` via `kiseki-control/src/iam.rs:137` (zero callers)
+
+Driving the allowlist to zero would leave three of four blockers open. **The plan
+tracks both lists.** This is also why Phase 22b (making the depth-2 check gating) is
+load-bearing rather than cosmetic.
+
+## Decisions taken
+
+| # | Decision | Consequence |
+|---|---|---|
+| 1 | **Wire everything; build what's missing.** No rule is deleted because its policy is unimplemented. | ADRs 054/055/056 become necessary — see Phase 21. |
+| 2 | **Code only; flag spec issues.** No existing frozen `Spec.lean` predicate is edited. | S2/I-NG22 is worked around by *appending* a new predicate, not weakening the old one. Escalation filed instead. |
+| 3 | **Known items first; the 117-row audit is its own phase.** | Remediation stays sequenced behind evidenced findings. *Measurement* starts in parallel at Phase 18 — see Phase 22c. |
+| 4 | **Lifecycle state lives in control-plane Raft.** | Closes I-N1/I-N5 as a side effect. Largest single item. ADR-027 forbids `kiseki-control → kiseki-log`, so this needs a port/adapter. |
+| 5 | **Drain does both voter replacement and fragment migration.** | Makes ADR-054 in-scope, which is what makes `migration_within_concurrency_cap` honestly wirable. |
+| 6 | **Fail closed on both retention and audit-GC.** | `SetRetentionHold` rejects until enforcement lands; an unregistered audit consumer blocks delta-GC with the I-A5 valve alerting. |
+| 7 | **Reverse index `chunk_id → {namespace}`** for retention attribution. | Hot write path untouched; a second structure to keep consistent. |
+
+### Corrections to the prior framing
+
+Six things I had wrong, two of which change the plan's shape:
+
+1. **Two "orphans" are already enforced.** `spiffe_san_kernel::is_ascii_byte` and
+   `is_ascii_lowercase_byte` are called at `crates/kiseki-gateway/src/native/canonical_san.rs:131,139`
+   on the live mTLS accept path (`san_interceptor.rs:204`, `tcp_framed/listener.rs:248`).
+   `kernel-coverage.py:93-95` requires `\bname\s*\(`, so a bare fn reference passed to
+   `.all()` matches nothing. **Fix is ~15 lines of Python, not Rust**, and it goes first.
+2. **`verification/kernel-coverage.py` is the plan's own instrumentation.** Four
+   false-positive classes make the depth-2 count (~53) overstate reality by ~20. Every
+   number this plan reports about itself depends on this file being right.
+3. **A kernel rustdoc fix forces a receipt regeneration.** `verify.sh:120-141` sha256s
+   every `sources[]` entry, so N16's `# Safety` correction at
+   `crates/kiseki-client/src/ffi_kernel.rs:98-102` and the false overflow-checks claim at
+   `crates/kiseki-block/src/extent_kernel.rs:30` each cost a regen. **Batch all kernel
+   doc edits into Phase 19c**, and impose the standing rule below.
+4. **Half the BDD honesty fix ships immediately.** Both affected scenarios are
+   `@library`, not `@integration` (`multi-node-raft.feature:193`, `operational.feature:114`),
+   and `execute_drain` already works against `CapturingAdapter`. Only the *new*
+   `@integration` scenario waits for ADR-053.
+5. **The N14 policies are less absent than the escalation implies.**
+   `CxiAttestationEnvelope` exists (`kiseki-proto/src/native_contract.rs:217`) with the
+   size caps already documented at `:214-215`; `TrustedCompute` exists as a namespace
+   class (`handle_token.rs:43`). Only the verifier and the `crypto_shred_policy` field
+   are missing.
+6. **The B5 BDD fabrication is dead code.** `advisory.rs:558-564` is bound to no
+   scenario — the I-WA16 scenario doesn't exist and must be written, not fixed. Same
+   defect at `:567-575` (fabricates the I-WA17 rate limit), not in the escalation.
+
+### Standing rules
+
+- **No byte of any `crates/*/src/*_kernel.rs` changes outside Phase 19** — including
+  comments. Add `git diff --quiet -- 'crates/*/src/*_kernel.rs'` as a pre-commit check.
+  A stray rustdoc fix costs a Lean toolchain round-trip.
+- **A wrapper is not enforcement.** Every wiring item requires a *depth-2 live caller*
+  plus a falsifiable test. The cautionary case is
+  `crates/kiseki-gateway/src/native/lease_store.rs:244-261` — it calls the kernel, its
+  only callers are its own unit tests, and its doc comment falsely claims it is on the
+  write path.
+- **Delete the allowlist line in the same commit as the wiring.** `kernel-coverage.py`
+  fails on stale entries as well as new orphans.
+- Per `.ghyll/instructions.md`: Critical/High findings close in-phase. No TODO/FIXME.
+
+---
+
+## Phase 18 — code-only wiring
+
+**Crates**: `kiseki-advisory`, `kiseki-audit`, `kiseki-server`, `kiseki-control`,
+`kiseki-log`, `kiseki-composition`, `kiseki-gateway`, `kiseki-client`, `kiseki-proto`
+**Depends on**: nothing
+**Zero receipt regenerations. Zero ADR dependencies.**
+
+### 18a — detection correctness (0 Rust LOC)
+
+Fix `kernel-coverage.py` on all four false-positive classes: bare path references
+(`(?<=::)name\b` not followed by `(`); same-file callers (`referencing_fns(…, exclude=wpath)`
+at `:142` excludes the wrapper's whole *file*, so exclude only its definition line);
+framework entry points (tonic `#[async_trait]` service impls, axum handlers,
+`fuser::Filesystem`, `openraft::RaftStorage`); and `#[no_mangle] pub extern "C"` exports
+whose callers are out of tree by design (ADR-043). Treat `#[cfg(test)]`-gated regions as
+non-production. Re-run `--update-allow`.
+
+**Exit criteria**: 32 → 30 orphans with no Rust change; the two SPIFFE lines are gone
+from `kernel-coverage-allow.txt`; the depth-2 report no longer names `process_ds_op`,
+`precheck`, `put_object_stream`, or any `kiseki_ffi_*` export.
+
+### 18b — documentation framing (docs only)
+
+Add explicit `Proven` / `Enforced` columns to all 137 `enforcement-map.md` data rows,
+defaulting both to `—`. The single "Enforcement point" column is what made the
+conflation possible. (The row-by-row truth pass is Phase 22a.)
+
+**Exit criteria**: no row can be read as a claim of enforcement without the column
+saying so.
+
+> **18a + 18b are two days, zero Rust, and after them every coverage number and every
+> enforcement-map row means what it says. Do them before deciding whether to fund the
+> rest.**
+
+### 18c — advisory (`~270 LOC + 6 unit + 2 BDD`)
+
+- **B5 / I-WA16** — `PrefetchBudget::cap()` (`kiseki-advisory/src/policy.rs:194-203`,
+  truncate branch at `:196`) → `Result<u64, AdvisoryError>`. Add
+  `AdvisoryError::HintTooLarge` at **proto code 18** (2..17 taken per `grpc.rs:67`;
+  required by `specs/invariants.md:249` and `error-taxonomy.md:140`, exists only in
+  `specs/architecture/data-models/advisory.rs:328`). Gate both wire paths:
+  `grpc.rs:134` `process_client_message` and `stream.rs:132` `process_hint_json`.
+  **`WorkloadPolicy` is entirely unreachable** (`policy.rs:390-401`; `new` called only
+  from tests) — a real construction path from the control-plane policy fetch is required
+  or this stays a depth-2 sham.
+- **N10 / I-WA5** — add `k_anonymity_minimum` to `WorkloadPolicy` (today only in
+  `data-models/advisory.rs:201-203`; zero `crates/` hits). Thread a policy arg into
+  `TelemetryResponse::new` (`telemetry.rs:126`) and `is_low_k` (`:163`) — both currently
+  take no policy, so both signatures change — and replace the `K_ANONYMITY_THRESHOLD`
+  literals at `:136,:170` with `effective_k_threshold(policy.k)`.
+- **`uniform_scope_error_code`** — widest blast radius here: every advisory lookup
+  returning not-found *or* unauthorized must collapse to code `14`, across
+  `grpc.rs:187-300` and `lookup.rs`. Needs a principal on the advisory service, which it
+  has none of today.
+
+### 18d — audit visibility and authorization (`~140 LOC + 4 unit + 2 BDD`) — **security**
+
+`api_audit_query` (`kiseki-server/src/web/admin_extra.rs:2541`) and `fragment_audit_table`
+(`:2806`) both build an `AuditQuery` from a `tenant` query param and return results with
+**no authorization check at all**. Wire `include_in_tenant_export` and
+`visible_in_cluster_admin_view` on both.
+
+**N5 lands here and is the sharpest finding in the phase.**
+`kiseki-control/src/iam.rs:138-149` `is_active` calls
+`access_grant_is_active(status, true, …)` — the tenant-isolation conjunct **hardcoded**.
+Its sibling `can_access` (`:154-164`) passes the real comparison. Both are dead. So
+`is_active` is a *strictly weaker duplicate of a correct function on the public API of an
+authorization type*. The fix is not to wire it: make it private and rename it
+`grant_window_open` so its name stops implying authorization, and wire `can_access` as
+the approval gate the two audit endpoints consult. One tranche closes N5, N6, and
+un-dead-wrappers `is_same_tenant_u128` and `access_grant_is_active`.
+
+### 18e — shard topology and log (`~110 LOC + 5 unit + 1 BDD`)
+
+- **N1 / I-L15** — `openraft_store.rs:424` `append_delta`'s own docstring at `:422`
+  says *"Pre-checks maintenance mode and key range"*. **There is no range check in the
+  function.** Wire `key_in_shard_range_u64`, return `LogError::KeyOutOfRange`, fix the
+  false docstring, and resolve the inclusive/half-open skew (`shard_topology.rs:205`
+  routes last-shard-inclusive; `kiseki-log/src/store.rs:333` rejects half-open — the
+  kernel already models both at `shard_topology_kernel.rs:104-108`).
+- **`is_cross_shard_exdev`** — `composition.rs:2203,:3810` reimplement the EXDEV
+  decision inline; `CompositionError` already has the variant.
+- **`next_placement_backoff_secs`** — no backoff state exists; add
+  `placement_backoff_secs` per shard with the `[7200, 86400]` envelope and the reset floor.
+- **N3** — `select_min_leader_node` (`shard_topology.rs:120`) is a dead wrapper;
+  `auto_split.rs:106` hardcodes `NodeId(1)`.
+
+### 18f — BDD honesty, part (a) (`~120 LOC test-only`)
+
+Rewrite `crates/kiseki-acceptance/tests/steps/drain_raft.rs:568-581` (and the identical
+`:682`, `:789`): move the drive into a `#[when]` calling
+`execute_drain(id, replacement, "operator", &mut adapter)`, and have the `Then` assert on
+`adapter.voter_ids()` and the audit trail — **not on state the step itself wrote**. Stays
+`@library`/MOCK, goes green on landing. Fix `operational.feature:119-120` prose (the
+action lives in `then_operator_reruns`, `operational.rs:2464-2471`) and add the missing
+assertion for "proceeds per the standard protocol", modelled on the observe-only `Then`
+at `operational.rs:2497-2512`. Remove the false witness claims at `drain_raft.rs:425-450`
+— they cite `record_voter_replaced` as the witness for a catch-up gate that is itself an
+orphan. Delete the two fabricating steps at `advisory.rs:558-575`.
+
+### 18g — native gateway contract (`~450 LOC + 10 unit + 3 BDD`)
+
+`ServerImpl` (`crates/kiseki-gateway/src/native/server.rs`) is the single seam — it
+already **owns** the state: `stream_caps` and `max_streams_per_tenant` (`:69-71`) are
+`#[allow(dead_code)]` with a doc comment saying "Phase 4 wires this".
+
+- **B6 / I-NG11** — new `ServerImpl::admit_stream(&self, org) -> Result<StreamGuard, Status>`,
+  called by all five gRPC streaming handlers **before** staging allocation:
+  `adapter.rs:76` `put_object_stream` (allocates at `:86`, grows unbounded at `:119`;
+  `principal_from_request` already in hand at `:84`), `:167`, `:254`, `:344`, `:360`.
+  **Drop the `cap == 0` sentinel** at `stream_slot.rs:52` and delete
+  `cap_zero_means_unlimited` (`:155-165`) — `SatisfiesING11StreamCap` is a complete iff
+  (`Spec.lean:71-72`), so `cap = 0 → reject` is already *required* by the frozen spec;
+  teaching the kernel `max == 0 || active < max` would contradict it. Unify types (server
+  `u64`, `cap_per_tenant` `usize`, kernel `u64`). Make `KISEKI_NATIVE_STREAM_CAP` actually
+  read — nothing reads it today, and `runtime.rs:3498-3509` reuses the name for a 64 MiB
+  message size. Emit `kiseki_native_stream_cap_rejected_total{tenant}`.
+- **`classify_write_rpc_mode`** (ADR-042 §1, never implemented) — classify
+  `payload_bytes` vs `inline_threshold_bytes` into unary/stream/multipart and route.
+  `MAX_SINGLE_STREAM_BYTES` has zero non-kernel references today.
+- **`trusted_compute_config_admissible`** — add `crypto_shred_policy` to `Namespace`
+  (`kiseki-control/src/namespace.rs:19-32`) + proto + create/update validation.
+- **N9 / `workflow_ref_write_policy_outcome`** — `required_for_writes` has zero repo
+  occurrences; `mem_gateway.rs:2724-2758` buckets `{absent, valid, invalid}` and always
+  accepts.
+- **N8 / `lease_acquire_on_node_allowed`** — cheapest item in the tranche; all three
+  inputs already in scope at `lease_store.rs:125-129`. Note it *relaxes* behaviour
+  (production rejects every acquire while draining; the proof admits
+  `ttl_ms <= quiesce_remaining_ms`). Liveness-only.
+
+### 18h — client-side enforcement (`~450 LOC + 12 unit + 2 BDD`)
+
+- **N2 / I-CC7** — `cache.rs:501-506` returns L1 with no check. `CacheL1` carries
+  **neither** `shred_detected` **nor** `hash_verified_at_fetch`; both fields must be added,
+  set at insert, and gated on L1 *and* L2 return paths. ADR-031 rev.
+- **`shred_detection_latency_bound_ms`** — **at risk of a sham wiring.** This is a bound
+  computation, not a gate. The only honest form: the key-health probe *scheduler* derives
+  its interval from it, and the bound is exported as
+  `kiseki_client_shred_detection_bound_ms`. "Compute and log" would pass depth 1 *and*
+  depth 2 and enforce nothing. Flag explicitly for the auditor.
+- **N13 / `staging_within_bounds`** — `staging.rs:89` `record_staged` performs no bounds
+  check; make it `Result<(), ClientError>`.
+- **`effective_inline_threshold_under_mbps`** — `shard_inline_threshold.rs:125-131` is a
+  **byte-identical hand copy** and is live at `runtime.rs:1704`; all four args are in scope
+  at `:127`. Replace the body with the kernel call. Then add the live per-shard MiB/s meter
+  — `KISEKI_RAFT_INLINE_MBPS` is read nowhere in production today.
+- **`should_refuse_skew_writes`** — a thin alias over `classify_skew_code`, which *is*
+  wired (`clock_skew.rs:129`); `ClockSkewDetector::should_refuse_writes` (`:150`) duplicates
+  it and is never constructed. `crates/kiseki-common/src/chaos.rs:28-31` already injects
+  clock skew, which gives the BDD lever for free.
+- **N15** — `ffi.rs:84-87` documents only `seed_addr` but `:127` writes `*handle_out`.
+  Comment-only; **`ffi.rs` is not a kernel file, so no regen** (unlike N16).
+- **`lift_removed_device_slot`** — deferred to 20a; it needs an evacuation path to exist.
+
+**Phase 18 exit criteria**: 30 orphans → ~10; `make verify` and `make test-slow` green;
+zero receipt regenerations; `git diff --quiet -- 'crates/*/src/*_kernel.rs'` holds across
+every commit in the phase.
+
+---
+
+## Phase 19 — kernel-append batch
+
+**Crates**: `kiseki-proto`, `kiseki-gateway`, `kiseki-client`, `kiseki-block`, `kiseki-audit`
+**Depends on**: Phase 18a (so coverage reports the truth)
+**The only receipt-regenerating phase. One serialized campaign, one person, one branch.**
+
+20 of 24 units are `"scope": {"kind": "crate"}`, which auto-covers every body in the
+target file — so appending costs **no** `request.json` / `batch.json` / `EXPECTED_UNITS`
+change, but you are then *forced* to prove it. **Bodies are identified positionally as
+`Captured.body_N` in source declaration order, so always append at EOF**; inserting
+mid-file renumbers every later body and forces ~8 edits per later proof.
+
+| Item | Unit | Work | Regen |
+|---|---|---|---|
+| **19a** append `inode_successor_exists` | `inplace_native_gateway_kernel` | `~25 LOC Rust + ~170 LOC Lean` | ×1 |
+| **19b** append `pnfs_fh_valid_on_ds_legacy_stripe` | `inplace_pnfs_security_kernel` | `~70 LOC Rust + ~160 LOC Lean` | ×1 |
+| **19c** kernel rustdoc truth pass | `inplace_client_ffi_kernel`, `inplace_block_extent_kernel` | `~10 LOC`, doc only | ×2 |
+| **19d** append `audit_consumer_is_registered` | `inplace_audit_policy_kernel` | `~15 LOC Rust + ~160 LOC Lean` | ×1 |
+
+### 19a — S2 / I-NG22, the item that reconciles decisions 1 and 2
+
+Do **not** change `next_monotonic_inode`'s signature — that would force editing the frozen
+`SatisfiesING22NextInode` and rewriting `Proof.lean:990-1100` from a bare scalar to an
+`Option` discrimination. Instead **append** `inode_successor_exists(last: u64) -> bool`
+(`= last < u64::MAX`) at EOF of `crates/kiseki-proto/src/native_gateway_kernel.rs:186`.
+The file has exactly 10 `pub const fn`, no private fns and no `cfg(test)`;
+`next_monotonic_inode` is `body_7` (confirmed against `Proof.lean:1647`), so appending
+makes the new fn `body_10` and leaves `body_0..body_9` untouched. The proof is a near-copy
+of `stream_cap_proof` (`Proof.lean:336-399`) with one argument instead of two.
+
+Production then does, at all three sites:
+
+```rust
+if !inode_successor_exists(self.next_ino.0) { return Err(libc::ENOSPC); }
+let next = next_monotonic_inode(self.next_ino.0);
+```
+
+`crates/kiseki-client/src/fuse_fs.rs:521` (`create_apply_response`), `:652` (`mkdir_in`),
+`:750` (`symlink_in`) — all three already return `Result<Ino, i32>`, so the errno fits
+without signature changes. This **wires both orphans, weakens nothing, edits no frozen
+predicate**, and makes the `else { 0 }` branch unreachable in production.
+
+Add `≥2` boundary non-vacuity witnesses including `last = u64Max`, and bump `Spec.lean:3`
+"10/10 bodies" → 11/11 plus `verification/README.md:66` "(10 fns)" → 11.
+
+### 19b — N12 / I-PN1
+
+Append `pnfs_fh_valid_on_ds_legacy_stripe` (3 conjuncts) to
+`crates/kiseki-gateway/src/pnfs_security_kernel.rs`. **Do not rename the existing
+`pnfs_fh_valid_on_ds`** — it already *is* the whole-segment rule (`:90-98`, 4 conjuncts);
+renaming changes `idFhValid`'s `rust-path-v1::` string for zero behavioural gain. Clarify
+its rustdoc instead (in this phase, since it costs the same regen).
+
+Wire both into `pnfs_ds_server.rs:434-470` `op_putfh`, which currently reimplements three
+conjuncts inline and never consults `stripe_index`. **Mandate one
+`fn fh_shape(&PnfsFileHandle) -> FhShape` helper** consumed by all three sites (PUTFH
+`:434`, READ `:503`, WRITE `:590`) so there is one classification rather than three
+independent `== 0` comparisons that can drift — otherwise a legacy FH can pass
+`..._legacy_stripe` and then be read with whole-segment offset math. `DsContext.stripe_size_bytes`
+is read only in the `else` arms (`:506`, `:592`), which is correct. Not exploitable today:
+`stripe_index` is inside the MAC payload (`pnfs.rs:240,247`) and issuance only emits 0
+(`pnfs.rs:775`).
+
+Also wire `node_eligible_for_new_layout` into `LayoutManager::layout_get` (`pnfs.rs:681`)
+in this tranche to share the regen — it needs per-node `NodeState` and the namespace
+`active_node_set` to reach the gateway, which 20a/20d provide; if they haven't landed,
+defer this one item to 20d.
+
+### 19e — escalation (no code)
+
+File `specs/escalations/2026-12-12-ing22-spec-echo-and-unwitnessed-boundaries.md`:
+(a) `SatisfiesING22NextInode`'s boundary conjunct is an echo of the implementation and its
+only witness is `100 101` (`Spec.lean:131`) — it never exercises `last = u64Max`;
+(b) `SatisfiesING11StreamCap`'s only witness is `255 256`, so the `cap = 0` boundary is
+also unwitnessed; (c) I-NG22's persisted per-namespace counter in the redb `meta` table,
+`Unauthenticated{inode_orphaned}` and `kiseki_native_handle_orphaned_inode_total{tenant}`
+(`specs/invariants.md:344`) remain unbuilt — the overflow fix is the small half. Do not
+silently absorb (c) into 19a.
+
+**Phase 19 exit criteria**: `make verify-lean` green with `EXPECTED_UNITS=24` unchanged,
+5 regenerated receipts committed, `0 sorry`, `taint_reasons: []`, and all 5 source digests
+matching the working tree.
+
+---
+
+## Phase 20 — the four open ADRs
+
+**Depends on**: Phase 19 (19d gates 20c). 20a, 20c, 20d are mutually independent — three
+implementers. **20b must start first**: it is the long pole, the only one with a
+hot-metadata-path format change, and 21a + N7 both depend on it.
+
+Resolve each ADR's open questions in a rev 2 **before** the first commit. Answers fixed by
+decisions 4–7 above; the remainder:
+
+| ADR | Open question | Answer |
+|---|---|---|
+| 050 | `chunk_count` per-device or per-(device,pool)? | **`fragment_count` per device** — EC fragments from one chunk land on several devices. Rename as the ADR itself suspects. |
+| 050 | Is `Removed` terminal? | Terminal. Re-admission is a new `DeviceEntry`. |
+| 051 | Hold check in `can_gc_chunk_with_hold`, or a new conjunct? | **Neither** — decision 2 forbids editing the frozen predicate. Interim: ADR-051 alternative C (refuse GC while *any* hold exists anywhere) in Phase 20b, which is one line and strictly safe; full attribution follows in the same phase. |
+| 052 | Does `audit_consumer_allows_delta_gc` need an "is registered at all" conjunct? | **Do not weaken it** — append `audit_consumer_is_registered` as a separate predicate in 19d. |
+| 052 | Per-shard or global audit watermark? | Per-shard — the delta log is per-shard. |
+| 052 | `Option<SequenceNumber>` for events with no delta? | Events with no delta must not block the watermark; order them at the highest contiguous persisted seq. |
+| 053 | `replication_progress` on the membership adapter, or a separate trait? | On the adapter — keeps the drain orchestrator's dependency surface to one trait. |
+| 053 | Catch-up timeout: abort or operator override? | **Abort.** Proceeding re-introduces exactly the risk the gate prevents. |
+
+- **20a — ADR-050 device lifecycle** (`~700 LOC + 15 unit + 4 BDD + 1 e2e`). Closes **B1**;
+  wires `can_remove_device_state` (depth-2 at `evacuation.rs:41`) and
+  `lift_removed_device_slot`. Today `storage_admin.rs:598-608` checks only
+  `device_id.is_empty()` and then strips the device from its pool with no `DeviceState` and
+  no fragment-count check.
+- **20b — ADR-051 chunk→namespace attribution** (`~900 LOC + 20 unit + 4 BDD + 2 e2e`).
+  Closes **B2**; wires `can_gc_chunk_with_hold`. New redb table
+  `chunk_refs: chunk_id → Set<NamespaceId>` per decision 7. `SetRetentionHold` fails closed
+  per decision 6.
+- **20c — ADR-052 audit as delta-GC floor** (`~600 LOC + 15 unit + 3 BDD`). Closes **B3**;
+  wires `audit_consumer_allows_delta_gc` and `is_delta_gc_eligible`. `"audit"` is a
+  watermark key only in a `#[cfg(test)]` fixture (`raft_shard_store.rs:2363`) today.
+- **20d — ADR-053 drain execution** (`~750 LOC + 18 unit + 5 BDD + 1 e2e`). Closes **B4**;
+  wires `can_promote_caught_up_learner` between `node_lifecycle.rs:501` and `:502`. Adds
+  `RaftMembershipAdapter::replication_progress` (the trait at
+  `kiseki-common/src/raft_adapter.rs:39-54` has `add_learner`/`replace_voter`/`voter_ids`
+  only and **no production impl**) plus a production adapter in `kiseki-raft`. Per decision
+  4, drain state moves to control-plane Raft. Delivers 18f part (b) and replaces
+  `admin_extra.rs:3187-3215`'s `"not_performed": ["shard_migration","raft_voter_replacement"]`
+  self-report.
+
+---
+
+## Phase 21 — new ADRs and completions
+
+| Phase | ADR | Why new | Size |
+|---|---|---|---|
+| **21a** | **ADR-055** key-epoch retention window and crypto-shred fence | `min_retained_epoch`/`shredded_before_epoch` have zero occurrences; production admits by set membership (`kiseki-crypto/src/keys.rs:146`). Replacing that with an ordered window is a durability/format change, so it fits neither ADR-014 nor ADR-028. Depends on 20b for the hold-release input. Also closes **N7**: `check_shred_allowed` (`shred.rs:56`) is test-only while `api_keys_shred` (`admin_extra.rs:2933`) emits a force-override and returns 200. `Namespace.compliance_tags` (`namespace.rs:29`) is the ready-made input. | `~400 LOC + 10 unit + 2 BDD` |
+| **21b** | **ADR-056** binding-agnostic attestation seam | ADR-042 §2.4.2 specifies the *policy* completely, but `build-phases.md` phase 10 requires Slingshot+Cassini or RoCE **hardware**, so as specified `cxi_pre_decode_dos_admitted` is unwireable and un-BDD-testable in CI. ADR-056 adds `CxiAttestationEnvelope::decode_checked(bytes, &Limiter)` calling the kernel **before** postcard decode, hooked into the TCP-framed listener behind `KISEKI_NATIVE_ATTESTATION=on`. cxi inherits it when hardware arrives. | `~550 LOC + 12 unit + 2 BDD` |
+| **21c** | **ADR-054** shard and fragment migration during drain | ADR-053 §Consequences explicitly scopes data movement out. In scope per decision 5 — and it is what makes `migration_within_concurrency_cap` honestly wirable. Pre-wiring the cap against a loop that moves nothing is literally ADR-053's rejected alternative A. | `~1 200 LOC + 25 unit + 5 BDD + 2 e2e` |
+| **21d** | **ADR-034** merge-admission scanner (completion, no new ADR) | Closes **N4**; wires `can_merge_adjacent_shards` and `combined_under_quarter_ceiling`. `merge.rs:110-138` checks adjacency + not-busy only; `check_merge_ratio` (`:275`) has zero production callers. Needs a per-shard throughput meter — `should_split_3d` concedes this today by passing literal `0, 0` at `split.rs:46-47`. | `~320 LOC + 6 unit + 2 BDD` |
+
+Amendments, not new ADRs: **ADR-042 rev** (name `ServerImpl` as the tiering enforcement
+point; add `crypto_shred_policy` to the §8 namespace config; add `required_for_writes`),
+**ADR-031 rev** (the two `CacheL1` entry fields + probe interval).
+
+**ADR hygiene, blocking 20a**: `specs/architecture/adr/` has **two ADR-049s** —
+`049-bdd-impact-survey.md` and `049-cluster-device-inventory-and-metadata-placement.md` —
+and the former is the one file absent from the `docs/decisions/adr/` mirror (53 vs 54).
+ADR-050 §Decision depends on "ADR-049's `DeviceEntry`", so the ambiguity is a live hazard.
+Renumber or relocate the survey first.
+
+---
+
+## Phase 22 — gates and ground truth
+
+### 22a — enforcement-map and `verification/README.md` truth pass (D1/D2, docs only)
+
+- **11 rows cite a `control/pkg/...` Go tree that does not exist** —
+  `enforcement-map.md` lines 75, 77, 92, 97, 114, 121, 122, 155, 174, 179, 184. Rewrite
+  against real symbols or mark UNBUILT.
+- **~15 phantom symbols**: `rebuild_view`, `encrypt_chunk` (real API `ChunkCipher::seal`),
+  `crypto_shred` (real name `shred_tenant`, different crate), the `kiseki-keyserver`
+  binary, `CachedTenantKey`, `DrainNode`/`CancelDrain` RPCs (drain is HTTP-only),
+  `trigger_transfer_leader()`, `GetNamespaceShardMap`, the whole `LayoutManagerOps` trait,
+  `pnfs_topology_event_lag_total`, `RAFT_INLINE_MBPS` (an env var).
+- **Aspirational prose in the present tense**: the I-L12 row says it "Replaces
+  `auto_split.rs:107`" for work never done. Audit every "Replaces" row for the same error.
+- **`verification/README.md`: ≥24 misattributed invariant IDs.** Row 23 (`:66`) claims
+  `I-NG1..I-NG17` where `Spec.lean:3-15` covers the non-contiguous
+  `{NG6c,9,11,12,14,18,19,22,24,26,28}` — wrong in both directions. Row 15 claims
+  `I-K1..I-K8` where I-K1 is client-side encryption and cannot be a scalar predicate. Rows
+  21 and 14 claim IDs that are entirely absent. **Row 12's `max(4, ceil(1.5*N))` is wrong**
+  — `compute_initial_shards_u32` computes `max(min(multiplier*N, cap), floor)` with an
+  integer multiplier (default 3, `shard_topology.rs:40`).
+  **Enforce the rule with a ~40-line script in `make verify`**: every claimed invariant ID
+  must appear in the unit's `Spec.lean` or its target `.rs`.
+- **Recompute `CLAUDE.md`'s "covering all 19 invariant families"** — it rests on the bad
+  attributions. State the real number.
+
+### 22b — make the depth-2 check gating (`~120 LOC Python`)
+
+**Depends on**: Phase 19 complete. Cannot be gated as currently written — ~20 of the 53
+findings are false positives across the four classes 18a fixes.
+
+Replace fixed depth-2 with **reachability to a declared root set**: `fn main`,
+`pub extern "C" fn`, framework-trait impl methods, and the `pub` surface of library crates
+`kiseki-server` links. Credit same-file calls. Widen `src_files()` (`kernel-coverage.py:72`,
+globs `crates/*/src/**` only) so test-only callers are *named* rather than vanishing.
+Report three buckets: **unreachable** (gate on this), **reachable only from tests** (report
+loudly — `view_pin_kernel::clamp_pin_ttl_ms` is this class, and it is the I-V4 "no pin
+reaper" finding `enforcement-map.md:84` already records), and **reachable from a root**.
+
+Gate with its own **shrink-only** allowlist mirroring `kernel-coverage-allow.txt`'s
+discipline — new entries fail, stale entries also fail. Not a hard zero: hard zero only
+after 20a–20d, because B1, B2, N5 and I-V4 are all depth-2 cases that need the ADR
+subsystems.
+
+**Add in the same change — a non-vacuity-witness boundary check.** A script that flags any
+`Satisfies*` predicate whose witness set never exercises a `u64Max`, `0`, or equality
+boundary mentioned in its own body **would have caught S2 before the spec froze**, and it
+will catch the next one. This is the cheapest available defence against the entire failure
+mode.
+
+### 22c — the 117-row audit (read-only; starts at Phase 18)
+
+Per decision 3 remediation stays sequenced behind the evidenced findings. But the
+*measurement* should start now, and the distinction matters: the audit is **read-only**, so
+it competes with implementation for neither merge conflicts nor CI.
+
+The 2026-12-11 pass deep-read 40 of 137 rows and found **19 not enforced (47.5%)**, of which
+four were shipping blockers. Extrapolated, the 117 unread rows hold roughly **50 more
+non-enforcement findings**. This is therefore not a cleanup phase — it is a **discovery
+phase that will change this plan's scope by a factor currently unbounded**. Running it from
+Phase 18 costs one auditor and buys the scope number *before* three implementers are
+committed to Phase 20; running it last means discovering a fifth blocker after ADR-050..053
+have shipped.
+
+Structure as the previous pass did: N rows deep-read per week, output appended to
+`enforcement-map.md`'s verified-status table, blockers escalated immediately.
+**Sizing**: 117 rows × 30–45 min ≈ 60–90 hours ≈ 2–3 weeks, plus unbounded remediation.
+
+---
+
+## Sequencing
+
+```
+  Phase 18 — code-only wiring  (0 regens, 0 ADR deps)
+  ┌──────────────────────────────────────────────────────────────┐
+  │ 18a detection fix ─┐                                         │
+  │ 18b doc framing ───┤ 2 days, zero Rust, ship first           │
+  │ 18c advisory       │                                         │
+  │ 18d audit authz ───┤ security — N5/N6                        │
+  │ 18e shard/log      │  five crates, no shared files:          │
+  │ 18f BDD honesty(a) │  five implementers in parallel          │
+  │ 18g native gateway │                                         │
+  │ 18h client-side ───┘                                         │
+  └─────────────────────────┬────────────────────────────────────┘
+                            │  30 orphans → ~10
+                            ▼
+  Phase 19 — kernel appends   ◄── ONE Lean campaign, one person, 5 regens
+  ┌──────────────────────────────────────────────────────────────┐
+  │ 19a inode_successor_exists   19c kernel rustdoc truth         │
+  │ 19b pnfs legacy_stripe       19d audit_consumer_is_registered │
+  │ 19e escalation (S2 + unwitnessed boundaries)                  │
+  └─────────────────────────┬────────────────────────────────────┘
+         ┌──────────────────┼──────────────┬──────────────────┐
+         ▼                  ▼              ▼                  ▼
+   20b ADR-051        20a ADR-050    20c ADR-052        20d ADR-053
+   retention (B2)     device (B1)    audit GC (B3)      drain (B4)
+   START FIRST                       needs 19d          + 18f(b)
+   long pole                                                   │
+         │                                                     │
+         ▼                                                     ▼
+   21a ADR-055 epoch fence + N7                 21c ADR-054 fragment migration
+   21b ADR-056 attestation seam                 21d ADR-034 merge scanner
+                            │
+                            ▼
+  Phase 22 — gates and ground truth
+  ┌──────────────────────────────────────────────────────────────┐
+  │ 22a enforcement-map + README truth pass                       │
+  │ 22b depth-2 → root-reachability, GATING + boundary-witness chk │
+  │ 22c the 117-row audit  ◄── runs in parallel from Phase 18      │
+  └──────────────────────────────────────────────────────────────┘
+```
+
+**Parallelism**: 18c/18d/18e/18g/18h touch five different crates and share no files — five
+implementers concurrent; only constraint is 18d before 18b's I-A2/I-A3 rows flip. Phase 19
+must be serialized to one person (four units, five receipts, `EXPECTED_UNITS` pinned
+exactly — two people regenerating the same unit is the failure mode). 20a/20c/20d are
+independent; 20b starts first. 21c is the only item deferrable indefinitely, and its
+allowlist entry can honestly carry `# blocked: ADR-054`.
+
+---
+
+## Verification
+
+Gates exactly as the Makefile defines them: `make verify` = fmt-check + clippy + Tier 1 +
+`arch-check` + `kernel-coverage` (`Makefile:242-244`); `make verify-lean` = 24 Anneal units
++ 24 protocol theorems (`:191`); `make test-slow` = Tier 1 + slow unit + full BDD (`:179`);
+`make test-full` = Tier 2 + Python e2e via docker compose (`:184`).
+
+| Tranche | Gates | Regen |
+|---|---|---|
+| 18a | `make verify` (`kernel-coverage` is the subject) | no |
+| 18b, 22a | none (docs) | no |
+| 18c–18g | `make verify`; `make test-slow` pre-PR | no |
+| 18h | + `make test-full` pre-merge (cache/staging need the e2e client) | no |
+| **19a–19d** | `make verify` **and `make verify-lean`** | **yes — 5 units** |
+| 20a–20d, 21a–21d | all four tiers | no |
+| 22b | `make verify` (the gate becomes part of it) | no |
+
+### BDD scenarios to add
+
+Depth requirement: `@integration` requires NETWORK depth — *killing the server process
+must make the step fail* (`.claude/roles/auditor.md:13-24`). Two templates do the heavy
+lifting:
+
+- **Metrics-delta** (`multi_node.rs:1493-1533`) — baseline a Prometheus counter before the
+  `When`, scrape `/metrics` after, assert the **delta**. This is the only way to prove a new
+  code path actually executed rather than some other path rejecting first. Use it for every
+  newly-wired gate.
+- **Refusal** (`multi_node_admin.rs:344-390`) — real RPC; the `Ok` arm panics naming *what
+  guarantee was silently lost*; the `Err` arm asserts the `tonic::Code` **plus one minimal
+  discriminating substring**, never the full message.
+
+| For | Scenario |
+|---|---|
+| 18c | **New** `@library`: "PrefetchHint above the tuple cap is rejected, not truncated" — 4097 tuples over the real wire; assert `HintAck.outcome == Throttled` **and** `error.code == 18`. **New**: "k_anonymity_minimum = 8 suppresses a 6-neighbour aggregate" — the only test that distinguishes `effective_k_threshold(policy.k)` from the `5` literal. |
+| 18d | **New** `@integration`: "cluster-admin audit query does not return tenant-scoped events" — real `GET /api/audit?tenant=<other-org>` via `NodeHandle::admin_url()`; assert 403 or empty **and** that a same-tenant query on the same node returns ≥1 event, so an always-empty bug fails. **New**: "tenant audit export excludes other tenants' events" on `acquire_cluster_3_mtls()`. |
+| 18e | **New** `@integration`: "AppendDelta with an out-of-range hashed_key is refused" — assert `InvalidArgument` + `KeyOutOfRange`, **and** a `kiseki_log_key_out_of_range_total` delta. |
+| 18g | **New** `@integration`: "stream cap rejects before staging allocation" — `KISEKI_NATIVE_STREAM_CAP=2`, three concurrent `put_object_stream`s; assert the third gets `ResourceExhausted` + `stream cap`, **a +1 counter delta**, **and** that the staging-bytes gauge did not grow — the "before allocation" half a status code cannot see. **New**: "cap of 0 rejects every stream" — the boundary the frozen spec requires and the current sentinel inverts. **New**: "TrustedCompute namespace without `crypto_shred_policy=best_effort` is refused at create". |
+| 18h | **New** `@integration`: "post-shred L1 hit is not served" — read (populates L1), shred the tenant key, read again, assert refusal. Needs `KISEKI_ENABLE_TEST_KNOBS=1` + a knob to force the key-health probe. **New**: "staging beyond `max_files` is refused". |
+| 19 | **New** `@integration`: "inode exhaustion returns ENOSPC, not inode 0" — a knob seeds `next_ino = u64::MAX`, then `create`; assert the errno **and** that no inode-2 collision appears in a later `lookup`. **New**: "legacy `stripe_index` FH is accepted on the legacy path and whole-segment FHs are not read with stripe offsets", extending the `pnfs_ds_server.rs:1138-1158` fixture. |
+| 20a | "RemoveDevice on a Healthy device holding fragments is refused" + ADR-050's own required "fragment_count matches a full scan" counter-drift guard. |
+| 20b | "GC does not reclaim a refcount-0 chunk in a held namespace" — set a hold, force a GC pass via knob, assert the chunk still reads, assert a `kiseki_chunk_gc_held_skipped_total` delta. |
+| 20c | "AdvanceWatermark does not truncate past a lagging audit consumer" — stall the exporter, advance the hydrator, assert the deltas survive. |
+| 20d | "POST /api/drain migrates voters off the node" on `acquire_cluster_6()`, polling the per-shard leader endpoint until the target is absent from every voter set. **Plus** "promotion waits for learner catch-up": knob-stall the learner's apply, assert the drain **aborts** rather than promoting. |
+
+### Definition of done
+
+`verification/kernel-coverage-allow.txt` is deleted (or contains only entries annotated
+with a blocking ADR); the depth-2 root-reachability check is gating; every
+`enforcement-map.md` row carries a `Proven`/`Enforced` verdict backed by a read; `make
+verify-lean` green at `EXPECTED_UNITS=24`; the four ADRs are `Accepted`; and root
+`CLAUDE.md`'s counts are recomputed from reality.
+
+---
+
+## Sizing, and an honest verdict
+
+| Phase | Size | Person-days |
+|---|---|---|
+| 18 | ~1 560 LOC + ~37 unit + ~10 BDD | ~34 (≈9 calendar days at 4–5 implementers) |
+| 19 | ~120 LOC Rust + ~490 LOC Lean + 5 regens | ~12, serialized, one person |
+| 20a/20b/20c/20d | ~2 950 LOC + 68 unit + 16 BDD + 4 e2e | 75–95 |
+| 21a/21b/21c/21d | ~2 470 LOC + 53 unit + 11 BDD + 2 e2e | 62–77 |
+| 22a/22b/22c | ~120 LOC Python + docs + audit | 28 (+ unbounded remediation) |
+| **Total** | **~7 900 LOC Rust + ~490 LOC Lean + ~175 unit + ~40 BDD + ~6 e2e** | **~230–280 ≈ 11–14 engineer-months** |
+
+With 4 implementers + 1 auditor and the parallelism above: **5–7 calendar months**, and
+that excludes remediating the ~50 findings 22c will produce.
+
+**This is a multi-month programme, not one effort, and the estimate is a floor** for three
+structural reasons:
+
+1. **20b is a persistence-format change in the hottest metadata path.** Its own ADR calls
+   the attribution mechanism "the main implementation cost and the main design risk". The
+   comparable change in this repo — ADR-040 — took two revisions and an adversary review
+   that produced 3 Critical + 4 High findings. Budget a rev 2 and a review cycle.
+2. **Phase 18 is labelled wiring, but half of it is feature-building.**
+   `required_for_writes`, `k_anonymity_minimum`, `crypto_shred_policy`, the two `CacheL1`
+   fields, the MiB/s meter, the skew monitor and a real `WorkloadPolicy` construction path
+   do not exist — each crosses proto, control plane and a data-path crate. "Just wire it" is
+   accurate for exactly five of the 30 orphans: `lease_acquire_on_node_allowed`,
+   `is_cross_shard_exdev`, `key_in_shard_range_u64`, `effective_inline_threshold_under_mbps`,
+   and `node_eligible_for_new_layout`.
+3. **The 47.5% non-enforcement rate on sampled rows is a measurement, not a guess.** If it
+   holds across the other 117, the work above is roughly **half** the total programme — and
+   you will not know until 22c runs, which is the argument for starting it at Phase 18.
+
+The genuinely cheap, genuinely high-value slice is **18a + 18b**: two days, zero Rust, and
+after them every coverage number and every enforcement-map row means what it says. Worth
+doing before deciding whether to fund the rest.
