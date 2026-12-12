@@ -1091,3 +1091,89 @@ Anneal compiles it, and does its source still hash to what the receipt
 attests. No Lean toolchain, no cargo-anneal, seconds not minutes. It
 replays no proof — it only answers whether the code under the proof is
 still the code the proof was taken against.
+
+---
+
+## Phase 18e — shard topology and log (2026-12-12)
+
+### N1 / I-L15 confirmed, and worse than stated
+
+The plan's finding was exact: `append_delta`'s docstring says it
+*"Pre-checks maintenance mode and key range"* and the body checks only
+maintenance. Reading further made it worse — **no append entry point on the
+Raft path checked the range, and neither did the apply side.** The state
+machine stores `range_start` / `range_end` from `LogCommand::UpdateShardRange`
+(`state_machine.rs:1133-4`) and **never reads them**: Raft-replicated fields
+that exist as dead state.
+
+So an out-of-range delta was *committed through consensus and replicated*,
+while the single-node `MemShardStore` rejected the identical request
+(`store.rs:333`). Two implementations of one operation, disagreeing. The
+window that matters is post-split: `split_shard` narrows the source's range
+and hands the upper half to the new shard (`raft_shard_store.rs:2125`,
+`:2165`), so a client writing through a stale topology map lands on the
+wrong half. Demonstrated: with the guard removed the out-of-range append
+returns `SequenceNumber(1)` — committed.
+
+Fixed in one `precheck_append` shared by all **six** append entry points
+(`append_delta`, `_with_forwarding`, `_raw`, `append_chunk_and_delta`,
+`_with_forwarding`, and `append_intents`, which checks every item so one bad
+key rejects the batch rather than committing a partially-valid group). Each
+previously carried its own copy of the maintenance preamble; a comment asked
+that they stay inline to keep them diff-comparable during the ADR-042 §4
+review, which has landed. Six copies of a correctness check is how the drift
+above happened.
+
+### The verified kernel could not be used — a new failure shape
+
+`key_in_shard_range_u64` takes `u64` prefixes. Production keys and ranges
+are `[u8; 32]`, and `compute_shard_ranges` fills all 32 bytes (the first
+3-shard boundary is `0x55` ×32). A key sharing a boundary's leading 8 bytes
+but lower beyond them is inside the lower shard by the routing comparison
+and *rejected* by a prefix comparison. **Wiring the verified predicate would
+have made shards refuse writes the router had just assigned to them.**
+
+So the rule ships as `kiseki_common::shard_range::key_in_shard_range_bytes32`
+at full width, the kernel stays allowlisted with the reason inline, and
+`specs/escalations/2026-12-12-il15-range-kernel-domain-mismatch.md` asks for
+a 256-bit predicate to be appended in Phase 19.
+
+**This is a third category the plan does not have.** Its taxonomy is
+"orphaned" (nothing calls it) and "depth-2" (only a wrapper calls it). This
+is neither: the kernel has no *reachable domain* — nothing in production
+carries `u64` keys, so no honest caller exists at any depth. Phase 22b's
+proposed boundary-witness check would not catch it; a **domain** check
+would, comparing each predicate's argument widths against the production
+types it is claimed to govern. Worth adding there, because the same question
+applies to every `u64` predicate in the suite.
+
+Note also what this does to the plan's cheap-items list: `key_in_shard_range_u64`
+was named one of the five "genuinely cheap, just wire it" orphans. Of those
+five, two have now turned out to be mis-specified rather than cheap — this
+one and `effective_inline_threshold_under_mbps`, which could not be called
+from inside its own verified file.
+
+### Crate layering
+
+The predicate sits in `kiseki-common`, not `kiseki-control`, because
+`kiseki-log` carries `kiseki-control` as a **dev-dependency only** — the log
+layer sits below the control plane. `arch-check` guards only the reverse
+direction (control must not depend on data-path crates), so nothing would
+have failed had the inversion been added; it was caught by the compiler and
+then by reading the manifest. A second arch-check rule for this direction
+would be cheap.
+
+`route_to_shard` keeps its positional "last shard" test (it holds the map);
+the replica form uses the value test (`range_end == [0xFF; 32]`, which
+`compute_shard_ranges` guarantees). Two forms, one rule, so they are pinned
+together by `scenario_router_and_replica_range_check_agree_on_every_boundary`
+— 8 shard counts × every shard × 3 boundary probes, asserting both that the
+checks agree and that the router sends each in-range key to the shard whose
+own check accepts it.
+
+### Still open in 18e
+
+`is_cross_shard_exdev`, `next_placement_backoff_secs` and N3
+(`select_min_leader_node` dead wrapper / `auto_split.rs` hardcoded
+`NodeId(1)`) are not addressed here. N1 was separated out because it is a
+replicated-write correctness bug rather than a wiring gap.
