@@ -1399,3 +1399,122 @@ toward `kernel-coverage.py`: fix the measurement first, then remediate.
 never written. Those are very different pieces of work and the split is
 unknown. Sampling ~40 of them the way 22c samples enforcement-map rows would
 size it; until then the ceiling holds the line.
+
+---
+
+## Phase 18e remainder outcome — and a High-severity defect found en route
+
+Landed 2026-12-12 on `parity/phase-18e-remainder`. One of three items
+wired, two blocked on a single absent subsystem, and a data-availability
+bug found and fixed in the live split path.
+
+### The defect: both split paths computed the midpoint wrongly
+
+Found by asking the question this plan exists to ask — does the live path
+use the verified rule? It did not, and its own version was incorrect.
+
+`storage_admin.rs` (`SplitShard` RPC) and `store.rs` (`split_shard`) both
+halved the 256-bit key range **per byte**
+(`range_start[i] / 2 + range_end[i] / 2`), dropping the carry between
+bytes. Verified against the real `range_point` algorithm: at **3
+successive lower-half splits from the default 64-shard topology** the
+computed midpoint lands exactly on `range_start`, while the range is still
+2^248 wide and the true midpoint is 2^247 away. Neither path checked that
+the midpoint was interior, so the source shard was left an empty range,
+every delta moved to the new shard, and — with 18e's I-L15 pre-check now
+live — the source shard refuses every write routed to it. Above ~129
+shards the midpoint can land *below* `range_start`, inverting the source
+range and overlapping the preceding shard.
+
+Both sites now use `auto_split::compute_midpoint`, plus a new
+`LogError::ShardRangeIndivisible` → `FAILED_PRECONDITION`. Two regression
+tests; the first failed before the fix with `source shard left with an
+empty range [[0,0,0,0], [0,0,0,0])`.
+
+**This is the clearest evidence so far for the plan's premise.**
+`compute_midpoint` was correct, unit-tested, and had zero production
+callers, while the shipped path carried a wrong hand-rolled copy of the
+same rule. A proven-but-unwired rule is not inert — it leaves the live
+path free to diverge, and nothing compares the two. Every previous finding
+in this programme was a rule *not applied*; this is the first where the
+unwired rule's absence actively admitted a defect.
+
+Full detail, including the operator question about already-split
+topologies, in
+`specs/escalations/2026-12-12-split-midpoint-carry-loss-and-absent-placement-subsystem.md`.
+
+### Item 1 — `is_cross_shard_exdev`: wired
+
+Both arms of `CompositionStore::rename` (volatile overlay and durable row)
+compared `shard_id != target_shard` inline, so the I-L8 rule lived in two
+places and the kernel had no caller. One helper now, so a third rename
+path cannot drift.
+
+Three tests, two of which exist specifically to discriminate the *wiring*
+rather than the rule: the kernel takes the two shard UUIDs as four `u64`s,
+so shard ids differing in only the high half catch a wiring that passed
+one half, and the same-shard case catches a hi/lo swap. Both sabotages
+were confirmed to red exactly those tests.
+
+Orphan count 27 → 26.
+
+### Items 2 and 3 — blocked, and blocked for the same reason
+
+The plan lists `next_placement_backoff_secs` and N3
+(`select_min_leader_node`) as independent wiring items. They are two faces
+of one absence: **there is no automatic split or placement subsystem in
+production.**
+
+| Module | Production call sites |
+|---|---|
+| `auto_split.rs` (`check_split`, `plan_split`, `compute_midpoint`, `execute_split`) | **0** |
+| `split.rs` (`compute_split_plan`, `check_and_plan`) | **0** |
+
+`compute_midpoint` now has one, from the fix above. The trigger machinery
+still has none. `enforcement-map.md:124` already records "I-L6/I-L11 have
+no background evaluators" and marks I-L12 UNBUILT at `:103`/`:146` — but
+`specs/invariants.md:27` still marks **I-L6 "Confirmed"**, which is the
+Specified/Proven/Enforced conflation the enforcement-map has separated and
+`invariants.md` has not.
+
+N3 is additionally blocked by layering: `select_min_leader_node` is in
+`kiseki-control`, `auto_split.rs` is in `kiseki-log`, which carries control
+as a dev-dependency only — so wiring it would invert the direction the
+`arch-check` rule added in 18e now forbids. **That rule earned its place
+within one tranche of being written.**
+
+### The scenario that covered I-L12 fabricated both halves
+
+ADV-033-8's `When` pushed the string `"AutoSplitFired:s5"`; no split
+occurred. Its `Then` for *"leader is placed on a node in {Active,
+Degraded} — NOT on node-1"* did
+`world.raft.shard_leaders.insert(name, "node-2".into())` — it **assigned
+the placement it existed to verify**. Now `@deferred-feature` with both
+steps failing loudly.
+
+### Running total: the plan's own hit rate
+
+Seven of fifteen attempted items across 18d/18e/18f/18e-remainder proved
+mis-specified — a domain mismatch, a structural impossibility, two
+estimate misses, and now three items blocked on absent subsystems rather
+than being wiring at all. Of the five the plan called "genuinely cheap,
+just wire it", **three** turned out not to be. The Phase 20 person-day
+figures should be read with that margin.
+
+### A pre-existing catalogue of the 18f defect class
+
+`specs/fidelity/INDEX.md:258-270` already describes the exact defect 18f
+fixed — `Then` steps that call `world.audit_log.append(AuditEvent{…})`
+themselves — with a prescribed fix (capture the tip before the `When`,
+assert it advanced as a side-effect) and a count: **6 in `chunk.rs`, 5 in
+`auth.rs`, plus uncounted sites in `operational.rs` and `admin.rs:331`**.
+It was never carried out.
+
+The three IAM audit steps fixed in 18f are instances, and the action item's
+clause (c) — "where the production code does not emit, file an escalation
+so the implementer either wires emission or marks the spec invariant as
+DOCUMENTED only" — is what those three now do.
+
+This is a better-sized follow-up than the open 1 867-unreachable-step
+question: it is a named list of ~11+ sites with an agreed fix. Recommend it
+as the next BDD-honesty tranche.

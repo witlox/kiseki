@@ -74,6 +74,16 @@ pub enum LogError {
     #[error("invalid sequence range for shard {0:?}")]
     InvalidRange(ShardId),
 
+    /// The shard's key range cannot be divided further — its start and end
+    /// are adjacent, so no midpoint exists strictly between them (`I-L6`).
+    ///
+    /// Not retriable: a range does not get wider. Splitting such a shard
+    /// would hand one half an empty range, and with the `I-L15` pre-check
+    /// live on the append path that half then refuses every write routed
+    /// to it.
+    #[error("shard {0:?} key range cannot be divided further")]
+    ShardRangeIndivisible(ShardId),
+
     /// The shard's delta log has been pruned at the consumer GC
     /// boundary (watermark-advance GC, I-L4/I-SF6). Full-history
     /// replay operations — split redistribution, merge copy — replay
@@ -138,7 +148,14 @@ impl From<LogError> for KisekiError {
                 KisekiError::Retriable(RetriableError::ShardUnavailable(shard_id))
             }
             LogError::QuorumLost(id) => KisekiError::Retriable(RetriableError::QuorumLost(id)),
-            LogError::KeyOutOfRange(id) | LogError::InvalidRange(id) => KisekiError::Permanent(
+            // ShardRangeIndivisible is permanent for the same reason as
+            // the other two: the condition does not clear on retry. It is
+            // an operator-request error (a split asked of a shard with no
+            // interior split point), not a violated invariant -- refusing
+            // it is what keeps I-L15 intact.
+            LogError::KeyOutOfRange(id)
+            | LogError::InvalidRange(id)
+            | LogError::ShardRangeIndivisible(id) => KisekiError::Permanent(
                 PermanentError::InvariantViolation(format!("log error on shard {id:?}")),
             ),
             // Permanent: retrying cannot un-prune history. The

@@ -1203,10 +1203,25 @@ impl StorageAdminService for StorageAdminGrpc {
                     Status::internal(format!("split: read source: {e}"))
                 }
             })?;
-            let mut midpoint = [0u8; 32];
-            for (i, mid) in midpoint.iter_mut().enumerate() {
-                *mid = source_info.range_start[i] / 2 + source_info.range_end[i] / 2;
-            }
+            // I-L6 split point via the Anneal-verified full-width
+            // `(start + end) / 2`. The per-byte form this replaces
+            // (`start[i]/2 + end[i]/2`) drops the carry between bytes, and
+            // the error compounds as ranges narrow: three successive
+            // lower-half splits from a default 64-shard topology put the
+            // midpoint exactly on `range_start`, leaving the source shard
+            // an empty range while the new shard claims the whole original
+            // one. Above ~129 shards it can land *below* `range_start`,
+            // producing an inverted source range and an overlap with the
+            // preceding shard. Neither case was checked for.
+            let midpoint = kiseki_log::auto_split::compute_midpoint(
+                &source_info.range_start,
+                &source_info.range_end,
+            )
+            .ok_or_else(|| {
+                Status::failed_precondition(
+                    kiseki_log::error::LogError::ShardRangeIndivisible(shard).to_string(),
+                )
+            })?;
 
             // P3a refusal gate (GH #223, error-taxonomy 41b23b5):
             // split redistribution replays the source's delta history

@@ -833,6 +833,11 @@ fn main() {
             //     fixing the three drain steps that had been asserting on
             //     state they wrote themselves. Blocked on ADR-054
             //     (enforcement-parity phase 21c).
+            //   - multi-node-raft.feature "Split fires during active drain"
+            //     (ADV-033-8) -- there is no auto-split trigger to fire and
+            //     I-L12's placement engine is UNBUILT. Tagged 2026-12-12:
+            //     its When pushed the string "AutoSplitFired:s5" and its
+            //     leader-placement Then assigned the leader itself.
             //   - pnfs-rfc8435.feature DS WRITE plaintext buffering (ADR-038)
             //   - small-file-placement.feature #129 multi-node inline
             if sc.tags.iter().any(|t| t == "deferred-feature") {

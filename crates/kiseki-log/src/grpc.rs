@@ -34,9 +34,11 @@ fn to_status(e: &LogError) -> Status {
         LogError::ShardNotFound(_) => Status::not_found(e.to_string()),
         // DeltaLogPruned (P3a) — full-replay lifecycle op refused on a
         // pruned delta log. Not retriable: history doesn't come back.
-        LogError::MaintenanceMode(_) | LogError::DeltaLogPruned { .. } => {
-            Status::failed_precondition(e.to_string())
-        }
+        // ShardRangeIndivisible — a split was requested on a shard whose
+        // range has no interior point. Not retriable: ranges don't widen.
+        LogError::MaintenanceMode(_)
+        | LogError::DeltaLogPruned { .. }
+        | LogError::ShardRangeIndivisible(_) => Status::failed_precondition(e.to_string()),
         LogError::ShardSplitting(_)
         | LogError::LeaderUnavailable(_)
         | LogError::ForwardToLeader { .. }
