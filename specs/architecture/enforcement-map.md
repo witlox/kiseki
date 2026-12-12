@@ -107,9 +107,43 @@ this document is **UNVERIFIED**. Statuses:
 | I-NG11 (per-tenant stream cap) | **DIVERGENT** | Enforced **client-side** only (`kiseki-client/src/native/stream_slot.rs:52`), bypassable by a hostile tenant; the server's `max_streams_per_tenant` has no read site. Semantics also differ: production treats `cap == 0` as *unlimited*, the proven rule rejects everything at `max == 0`. |
 | I-WA5 (k-anonymity floor) | **PARTIAL** | Proven rule is `max(5, policy_k)`; `kiseki-advisory/src/telemetry.rs:134` hardcodes `K_ANONYMITY_THRESHOLD = 5`, so a policy-configured higher k is ignored. |
 
-**Rows whose stated enforcement point does not exist.** 11 rows cite a
-`control/pkg/...` Go tree absent from the repository (lines for I-T2, I-T4,
-I-K9, I-K14, I-Auth4, I-A2, I-A3, I-CS3, I-WA7, I-WA12, I-WA17). A further ~15
+**Rows whose stated enforcement point does not exist.**
+
+*The Go-tree rows are fixed (2026-12-12).* All 11 rows that cited a
+`control/pkg/...` or `control/cmd/...` Go tree — which was never written, and
+of which the repository contains no trace: no `control/` directory and no
+first-party `.go` file — now name the real Rust module that owns the policy, or
+say UNBUILT. Each replacement was checked for the relevant concept before being
+cited, so one phantom was not swapped for another:
+
+| Row | Was | Now |
+|---|---|---|
+| I-T2 | `control/pkg/policy` | `kiseki-control/src/policy.rs` |
+| I-T4 | `control/pkg/iam` | `kiseki-control/src/iam.rs` |
+| I-K9 | `control/pkg/policy` | `kiseki-control/src/policy.rs` |
+| I-K14 | `control/pkg/policy` | `kiseki-control/src/policy.rs` |
+| I-A2, I-A3 | `control/pkg/audit` | `kiseki-audit` + `kiseki-server/src/web/admin_extra.rs` |
+| I-CS3 | `control/pkg/federation` | `kiseki-control/src/federation.rs` |
+| I-WA7 | `control/pkg/policy` | `kiseki-control/src/policy.rs` + `kiseki-advisory/src/budget.rs` |
+| I-WA12 | `control/pkg/policy` | `kiseki-control/src/advisory_policy.rs` |
+| I-WA17 | `control/pkg/policy` | `kiseki-advisory/src/workflow.rs` + `kiseki-control/src/policy.rs` |
+| I-Auth4 | `control/cmd/kiseki-control` | **UNBUILT** |
+
+I-Auth4 is the one that could not be rehomed. Its mechanism is "gRPC server
+binds to management network only", and nothing implements it: no `admin_addr`,
+no separate listener bind, no management-network config anywhere in `crates/`.
+The `kiseki-admin` binary is a client, not a separately-bound server. Its
+`Proven` column also cited
+`tenant_policy_kernel::access_request_transition_valid`, which proves
+access-request state transitions and says nothing about network binding — a
+reminder that the `Proven` column needs the same row-by-row scrutiny as the
+rest, since a predicate can be real, proven, and still not about the row.
+
+**Correcting these paths changes no verdict.** Every affected row keeps
+`Enforced: —`. Naming the right module is a precondition for checking
+enforcement, not a substitute for it.
+
+*Still outstanding.* ~15 rows
 name symbols with zero repository occurrences, including `rebuild_view`
 (I-V1), `encrypt_chunk` (I-K1 — the real API is `ChunkCipher::seal`),
 `crypto_shred` (I-K5 — really `shred_tenant`, in a different crate), the
@@ -123,8 +157,8 @@ function, I-V4 has no pin reaper (`expire_pins` is test-only), I-K5's
 `check_shred_allowed` is test-only while the live endpoint force-overrides, and
 I-L6/I-L11 have no background evaluators.
 
-These rows should be rewritten against real symbols or marked UNBUILT as they
-are triaged. Until then, treat them as UNVERIFIED like the rest.
+The remaining rows should be rewritten against real symbols or marked UNBUILT
+as they are triaged. Until then, treat them as UNVERIFIED like the rest.
 
 ---
 
@@ -135,7 +169,7 @@ are triaged. Until then, treat them as UNVERIFIED like the rest.
 | I-L1 (total order within shard) | `kiseki-log` Raft leader | Raft assigns monotonic sequence numbers | — | — |
 | I-L2 (durable on majority before ack) | `kiseki-log` Raft commit | openraft commit callback; no ack until majority persist | — | — |
 | I-L3 (delta immutable once committed) | `kiseki-log` storage layer | Append-only SSTable format; no mutation API | — | — |
-| I-L4 (GC requires all consumers advanced) | `kiseki-log` watermark-advance GC | ConsumerWatermarks checked; min(all watermarks) = GC boundary (deltas with `sequence < boundary` pruned; `== boundary` survives). Enforced at four points: `raft/state_machine.rs` prunes on every applied `AdvanceWatermark` (P3a — replicated, deterministic on all replicas); `raft_shard_store.rs` supervisor watermark round proposes min over EVERY voter's reported hydrator position (any missing voter skips the round); membership-add guard (`OpenRaftLogStore::guard_replica_add` + the `test_cluster.rs` add paths) refuses a NEW replica with `DeltaLogPruned` once boundary > 1 (a fresh replica's hydrator cannot replay pruned history — ADR-040 §D6.3); admin gRPC boundary (`kiseki-server/storage_admin.rs` SplitShard/MergeShards) fail-fast-refuses full-replay lifecycle ops with FAILED_PRECONDITION BEFORE the control-plane RecordSplit/RecordMerge mutates topology (no dangling shard group on refusal; the deep gates in `redistribute_upper_half` / `merge::copy_phase` remain as defense in depth). BDD: multi-node-raft.feature "SplitShard on a pruned delta log is refused" via the `/admin/test/shard/{id}/advance-watermark/{pos}` knob. | `shard_kernel::is_consumer_stalled`, `shard_kernel::is_delta_gc_eligible`, `view_pin_kernel::pin_protects_sequence` | — |
+| I-L4 (GC requires all consumers advanced) | `kiseki-log` watermark-advance GC | ConsumerWatermarks checked; min(all watermarks) = GC boundary (deltas with `sequence < boundary` pruned; `== boundary` survives). Enforced at four points: `raft/state_machine.rs` prunes on every applied `AdvanceWatermark` (P3a — replicated, deterministic on all replicas); `raft_shard_store.rs` supervisor watermark round proposes min over EVERY voter's reported hydrator position (any missing voter skips the round); membership-add guard (`OpenRaftLogStore::guard_replica_add` + the `test_cluster.rs` add paths) refuses a NEW replica with `DeltaLogPruned` once boundary > 1 (a fresh replica's hydrator cannot replay pruned history — ADR-040 §D6.3); admin gRPC boundary (`crates/kiseki-server/src/storage_admin.rs` SplitShard/MergeShards) fail-fast-refuses full-replay lifecycle ops with FAILED_PRECONDITION BEFORE the control-plane RecordSplit/RecordMerge mutates topology (no dangling shard group on refusal; the deep gates in `redistribute_upper_half` / `merge::copy_phase` remain as defense in depth). BDD: multi-node-raft.feature "SplitShard on a pruned delta log is refused" via the `/admin/test/shard/{id}/advance-watermark/{pos}` knob. | `shard_kernel::is_consumer_stalled`, `shard_kernel::is_delta_gc_eligible`, `view_pin_kernel::pin_protects_sequence` | — |
 | I-L5 (composition visible only after chunks durable) | `kiseki-composition` write path | Finalize step gates visibility; chunks confirmed before delta commit | — | — |
 | I-L6 (hard shard ceiling) | `kiseki-log` shard monitor | Background task checks dimensions; triggers SplitShard | `split_merge_kernel::should_split_3d` | — |
 | I-L7 (header/payload structural separation) | `kiseki-log` + `kiseki-crypto` | DeltaHeader + DeltaPayload structs; compaction reads headers only | — | — |
@@ -192,9 +226,9 @@ are triaged. Until then, treat them as UNVERIFIED like the rest.
 | Invariant | Intended enforcement point | Mechanism | Proven | Enforced |
 |---|---|---|---|---|
 | I-T1 (full tenant isolation) | `kiseki-gateway-*` + `kiseki-client` auth + `kiseki-chunk-cluster` (Phase 16a) | mTLS cert validation; tenant_id checked on every request. Phase 16a adds two layers: (1) the `cluster_chunk_state` Raft table is keyed by `(tenant_id, chunk_id)` so cross-tenant dedup cannot leak refcount inference between tenants; (2) the SAN-role interceptor on `ClusterChunkService` rejects `spiffe://cluster/org/<uuid>` tenant certs with PermissionDenied, blocking the leaked-tenant-cert exfil path. | `tenant_policy_kernel::is_same_tenant_u128` | — |
-| I-T2 (quota enforcement) | `control/pkg/policy` + gateway/client | Quota check before write; reject with QuotaExceeded | `tenant_policy_kernel::quota_child_within_parent`, `tenant_policy_kernel::quota_op_admitted` | — |
+| I-T2 (quota enforcement) | `kiseki-control/src/policy.rs` + gateway/client | Quota check before write; reject with QuotaExceeded | `tenant_policy_kernel::quota_child_within_parent`, `tenant_policy_kernel::quota_op_admitted` | — |
 | I-T3 (tenant keys not accessible to others) | `kiseki-crypto` + process isolation | Separate processes per tenant (ADR-012); mlock on key material | — | — |
-| I-T4 (cluster admin needs approval) | `control/pkg/iam` | AccessRequest workflow; deny by default | `tenant_policy_kernel::access_grant_is_active`, `tenant_policy_kernel::access_request_transition_valid` | — |
+| I-T4 (cluster admin needs approval) | `kiseki-control/src/iam.rs` | AccessRequest workflow; deny by default | `tenant_policy_kernel::access_grant_is_active`, `tenant_policy_kernel::access_request_transition_valid` | — |
 | I-T4c (pool mods audited to tenant) | `StorageAdminService` + `kiseki-audit` | Pool modifications logged to affected tenant's audit shard | — | — |
 
 ## Encryption invariants
@@ -209,12 +243,12 @@ are triaged. Until then, treat them as UNVERIFIED like the rest.
 | I-K6 (rotation preserves old access) | `kiseki-keymanager` epoch mgmt | Old epoch master keys retained during rotation window | `key_epoch_dedup_kernel::epoch_admissible_in_window`, `key_epoch_dedup_kernel::next_rotated_epoch`, `key_epoch_dedup_kernel::rewrap_progress_is_done`, `key_epoch_dedup_kernel::rewrap_ready_for_atomic_switch` | — |
 | I-K7 (authenticated encryption) | `kiseki-crypto` AEAD | AES-256-GCM (FIPS); no unauthenticated mode | — | — |
 | I-K8 (keys never logged/printed) | `kiseki-crypto` + zeroize | zeroize::Zeroizing wrapper; keys excluded from Debug/Display | — | — |
-| I-K9 (compliance floor on staleness) | `kiseki-view` + `control/pkg/policy` | Effective staleness = max(view_pref, compliance_floor) | `tenant_policy_kernel::effective_staleness_ms`, `view_pin_kernel::is_within_staleness_bound` | — |
+| I-K9 (compliance floor on staleness) | `kiseki-view` + `kiseki-control/src/policy.rs` | Effective staleness = max(view_pref, compliance_floor) | `tenant_policy_kernel::effective_staleness_ms`, `view_pin_kernel::is_within_staleness_bound` | — |
 | I-K10 (chunk ID derivation per policy) | `kiseki-crypto` derive_chunk_id | DedupPolicy enum selects sha256 vs HMAC | `key_epoch_dedup_kernel::dedup_mode_admissible` | — |
 | I-K11 (tenant KMS loss = data loss) | `kiseki-keymanager` | No escrow. Documentation in deployment guide. | — | — |
 | I-K12 (system key manager HA) | `kiseki-keyserver` binary | Dedicated Raft group (ADR-007) | — | — |
 | I-K13 (mTLS auth) | `kiseki-transport` + Cluster CA | TLS handshake validates cert chain to Cluster CA | — | — |
-| I-K14 (compression off by default) | `kiseki-chunk` + `control/pkg/policy` | Compression flag per tenant; default false; compliance can prohibit | `tenant_policy_kernel::compression_allowed` | — |
+| I-K14 (compression off by default) | `kiseki-chunk` + `kiseki-control/src/policy.rs` | Compression flag per tenant; default false; compliance can prohibit | `tenant_policy_kernel::compression_allowed` | — |
 
 ## Time invariants
 
@@ -231,15 +265,15 @@ are triaged. Until then, treat them as UNVERIFIED like the rest.
 | I-Auth1 (mTLS on data fabric) | `kiseki-transport` TLS config | Require client cert; validate against Cluster CA | `spiffe_san_kernel::spiffe_domain_and_path_nonempty` | — |
 | I-Auth2 (optional tenant IdP) | `kiseki-gateway-*` auth middleware | Second-stage validation if tenant config specifies IdP | — | — |
 | I-Auth3 (SPIFFE alternative) | `kiseki-transport` SVID validation | Accept SPIFFE SVIDs as alternative to raw mTLS certs | `spiffe_san_kernel::spiffe_domain_and_path_nonempty` | — |
-| I-Auth4 (cluster admin on control network) | `control/cmd/kiseki-control` | gRPC server binds to management network only | `tenant_policy_kernel::access_request_transition_valid` | — |
+| I-Auth4 (cluster admin on control network) | **UNBUILT** — no management-network bind exists | gRPC server binds to management network only. Nothing implements this: there is no `admin_addr`, no separate listener bind and no management-network config anywhere in `crates/`. The `kiseki-admin` binary (`kiseki-server/src/bin/kiseki_admin.rs`) is a client, not a separately-bound server. | — (the predicate previously cited here, `tenant_policy_kernel::access_request_transition_valid`, proves access-request state transitions and says nothing about network binding) | — |
 
 ## Audit invariants
 
 | Invariant | Intended enforcement point | Mechanism | Proven | Enforced |
 |---|---|---|---|---|
 | I-A1 (append-only, immutable) | `kiseki-audit` | Append-only Raft shard; no mutation API | `audit_policy_kernel::next_audit_sequence` | — |
-| I-A2 (tenant export coherent) | `control/pkg/audit` | Filter pipeline: tenant events + system event filter | `audit_policy_kernel::include_in_tenant_export` | — |
-| I-A3 (cluster admin: tenant-anonymous) | `control/pkg/audit` | Anonymization layer on system metrics export | `audit_policy_kernel::visible_in_cluster_admin_view` | — |
+| I-A2 (tenant export coherent) | `kiseki-audit` + `kiseki-server/src/web/admin_extra.rs` | Filter pipeline: tenant events + system event filter | `audit_policy_kernel::include_in_tenant_export` | — |
+| I-A3 (cluster admin: tenant-anonymous) | `kiseki-audit` + `kiseki-server/src/web/admin_extra.rs` | Anonymization layer on system metrics export | `audit_policy_kernel::visible_in_cluster_admin_view` | — |
 | I-A4 (audit log is GC consumer) | `kiseki-log` + `kiseki-audit` | Audit watermark tracked per tenant audit shard (ADR-009) | `audit_policy_kernel::audit_consumer_allows_delta_gc`, `shard_kernel::is_delta_gc_eligible` | **UNBUILT** |
 | I-A6 (tuning changes audited) | `StorageAdminService` | SetTuningParams → TuningParameterChanged event to cluster audit shard | — | — |
 
@@ -272,7 +306,7 @@ are triaged. Until then, treat them as UNVERIFIED like the rest.
 |---|---|---|---|---|
 | I-CS1 (CP for writes) | `kiseki-log` Raft | Raft majority required for commit | — | — |
 | I-CS2 (bounded staleness for reads) | `kiseki-view` stream processor | Staleness check on materialization tick | `tenant_policy_kernel::effective_staleness_ms`, `view_pin_kernel::is_within_staleness_bound` | — |
-| I-CS3 (federated sites eventually consistent) | `control/pkg/federation` | Async replication; no cross-site Raft | — | — |
+| I-CS3 (federated sites eventually consistent) | `kiseki-control/src/federation.rs` | Async replication; no cross-site Raft | — | — |
 
 ## Integrity invariants
 
@@ -291,17 +325,17 @@ are triaged. Until then, treat them as UNVERIFIED like the rest.
 | I-WA4 (client_id pinned per process) | `kiseki-client` startup + `kiseki-advisory` registrar | client_id = CSPRNG(≥128 bits) generated at process start; registrar binds `(client_id, mTLS identity)` at first use and rejects re-registration or identity-mismatch | — | — |
 | I-WA5 (telemetry scoped + k-anonymous) | `kiseki-advisory` telemetry emitter | Ownership check before any metric computation; aggregator applies k-anonymity ≥5 over neighbour workloads before exposure | `telemetry_budget_kernel::effective_k_threshold`, `telemetry_budget_kernel::is_low_k_anonymous`, `telemetry_budget_kernel::select_retry_after_bucket_ms`, `telemetry_budget_kernel::select_telemetry_size_bucket` | **PARTIAL** |
 | I-WA6 (telemetry/hint not existence oracle) | `kiseki-advisory` ingress | Ownership check runs before hint/telemetry processing; unauthorized-target and absent-target both return `SCOPE_NOT_FOUND` (application code) mapped to gRPC status `NOT_FOUND` (5); response shape, payload size, and latency are bucketed uniformly (ADR-021 §8); integration test at Phase 11.5 exit compares status-code and latency distributions | `advisory_policy_kernel::uniform_scope_error_code` | — |
-| I-WA7 (hint budgets hierarchical) | `control/pkg/policy` + `kiseki-advisory` budget enforcer | Policy pipeline computes effective budget = min across levels; budget-exceeded → throttle + audit, local to offending workload | `telemetry_budget_kernel::hint_token_admitted` | — |
+| I-WA7 (hint budgets hierarchical) | `kiseki-control/src/policy.rs` + `kiseki-advisory/src/budget.rs` | Policy pipeline computes effective budget = min across levels; budget-exceeded → throttle + audit, local to offending workload | `telemetry_budget_kernel::hint_token_admitted` | — |
 | I-WA8 (advisory operations audited, batching allowed) | `kiseki-advisory` → `kiseki-audit` | Lifecycle + policy-violation events emitted per occurrence; `hint-accepted` and `hint-throttled` MAY be batched with per-second per-(workflow_id, reason) sampling guarantee and exact per-second counts preserved | `telemetry_budget_kernel::batched_audit_should_emit` | — |
 | I-WA9 (placement server-authoritative) | `kiseki-chunk` placement engine | Hint read as preference only; engine decision ordered: policy > durability > retention > hint | — | — |
 | I-WA10 (opaque correlation IDs) | `kiseki-advisory` id generator | ≥128-bit CSPRNG; per-workload namespace; GC on End/TTL; handle treated as capability-reference validated by mTLS every call | `advisory_policy_kernel::workflow_ttl_is_expired` | — |
 | I-WA11 (restricted advisory target fields) | `kiseki-advisory` schema + serde | Protobuf schema admits only enums, numeric metrics, and caller-owned opaque references (composition_id, view_id, workflow_id); shard_id, log_position, chunk_id, dedup_hash, node_id, device_id, rack_label are rejected at schema-validation with `forbidden_target_field`; lint rule on proto enforces at compile time | — | — |
-| I-WA12 (opt-out with enabled/draining/disabled) | `control/pkg/policy` + `kiseki-advisory` gate | State machine per scope (org/project/workload, cluster-wide): enabled → draining (reject new Declare, continue existing) → disabled (audit-end active, reject all); all transitions audited; data path unaffected in every state | `advisory_policy_kernel::advisory_opt_out_transition_valid`, `advisory_policy_kernel::advisory_state_allows_declare`, `advisory_policy_kernel::advisory_state_allows_existing_hints` | — |
+| I-WA12 (opt-out with enabled/draining/disabled) | `kiseki-control/src/advisory_policy.rs` + `kiseki-advisory` gate | State machine per scope (org/project/workload, cluster-wide): enabled → draining (reject new Declare, continue existing) → disabled (audit-end active, reject all); all transitions audited; data path unaffected in every state | `advisory_policy_kernel::advisory_opt_out_transition_valid`, `advisory_policy_kernel::advisory_state_allows_declare`, `advisory_policy_kernel::advisory_state_allows_existing_hints` | — |
 | I-WA13 (phase monotonic, bounded) | `kiseki-advisory` session manager | phase_id strict-increase check; ring buffer of last-K phases; older phases → aggregate audit summary | `advisory_policy_kernel::phase_advance_is_monotonic`, `advisory_policy_kernel::phase_ring_should_evict` | — |
 | I-WA14 (hints don't extend capability) | All data-path crates | Authorisation, quota, and retention checks run before consulting `OperationAdvisory`; the bundle only tunes parameters within the already-authorized outcome space. Enforced by code-review + per-crate property test in Phase 11.5. | `advisory_policy_kernel::hint_within_capability_bounds` | — |
 | I-WA15 (no covert channel via latency/size) | `kiseki-advisory` responder | Rejection path emits response after fixed delay bucket; telemetry messages padded to bucketed sizes; property test compares distributions | `advisory_policy_kernel::uniform_scope_error_code`, `telemetry_budget_kernel::select_retry_after_bucket_ms`, `telemetry_budget_kernel::select_telemetry_size_bucket` | — |
 | I-WA16 (hint payload size bound) | `kiseki-advisory` ingress | Per-hint schema validator: prefetch-tuple cap from policy (default 4096, max 16384); 4 KiB hard cap for other hint types; oversize → `hint_too_large` + audit | `telemetry_budget_kernel::hint_payload_admissible` | **DIVERGENT** |
-| I-WA17 (declare-rate bound) | `kiseki-advisory` session manager + `control/pkg/policy` | Token-bucket rate limiter per `(workload_id)` at default 10/s; exceed → `declare_rate_exceeded` + audit | `telemetry_budget_kernel::workflow_declare_admitted` | — |
+| I-WA17 (declare-rate bound) | `kiseki-advisory/src/workflow.rs` + `kiseki-control/src/policy.rs` | Token-bucket rate limiter per `(workload_id)` at default 10/s; exceed → `declare_rate_exceeded` + audit | `telemetry_budget_kernel::workflow_declare_admitted` | — |
 | I-WA18 (prospective policy application) | `kiseki-advisory` session manager | Snapshot effective policy at `DeclareWorkflow` into the workflow record; `PhaseAdvance` re-validates against current policy; revocation → `profile_revoked` / `priority_revoked`; active telemetry subscriptions re-evaluated on policy narrowing, terminated with `SUBSCRIPTION_REVOKED` StreamWarning | `advisory_policy_kernel::hint_within_capability_bounds` | — |
 | workflow_ref header carriage | `kiseki-server` gRPC interceptor | Binary metadata key `x-kiseki-workflow-ref-bin` (16 bytes); lifted into request-scoped context; data-path protos unchanged (ADR-021 §3.a) |
 
