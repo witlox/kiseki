@@ -1700,8 +1700,34 @@ pub async fn run_main(
                             mbps_limit,
                         )
                     });
+                    // I-SF7: the verified kernel makes the decision, here at
+                    // the site that uses the result.
+                    //
+                    // `InlineThroughputGuard::effective_threshold` reproduces
+                    // the same rule, and commit 63a462f tried to collapse it
+                    // into a kernel call inside
+                    // `kiseki-log/src/shard_inline_threshold.rs`. That file is
+                    // compiled *standalone* as Anneal unit
+                    // `inplace_shard_inline_threshold` -- one source file, no
+                    // external crates linked -- so a `kiseki_common::` path in
+                    // it does not resolve, and editing it also invalidated the
+                    // receipt's recorded source digest. Both halves of
+                    // verify-lean broke.
+                    //
+                    // Calling the kernel here instead enforces the rule where
+                    // the decision is consumed, needs no wrapper, and leaves
+                    // the verified file byte-identical to what its receipt
+                    // attests. Collapsing the guard's duplicate body is a
+                    // Phase 19 item because it requires a receipt regeneration.
+                    let current_mbps = guard.current_mbps(now);
+                    let mbps_cap = guard.mbps_limit();
                     let effective =
-                        guard.effective_threshold(now, raw, info.config.inline_floor_bytes);
+                        kiseki_common::inline_budget_kernel::effective_inline_threshold_under_mbps(
+                            current_mbps,
+                            mbps_cap,
+                            raw,
+                            info.config.inline_floor_bytes,
+                        );
                     if effective == info.config.inline_threshold_bytes {
                         continue;
                     }
