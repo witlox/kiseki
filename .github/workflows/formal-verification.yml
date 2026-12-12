@@ -149,3 +149,21 @@ jobs:
       - uses: actions/checkout@v6
       - name: Check every claimed invariant ID is in the unit's Spec.lean or target
         run: python3 verification/invariant-attribution.py
+
+  # Third toolchain-free gate, and the one that fails fastest on the most
+  # common mistake in the enforcement-parity work: an Anneal unit compiles
+  # its target as a standalone crate with no external crates linked, so
+  # wiring a verified file to a kernel in another crate breaks that unit
+  # even though `cargo build` succeeds, and editing the file at all
+  # invalidates the receipt's recorded source digest. Needs rustc for a
+  # metadata-only pass, but neither cargo-anneal nor Lean, so it reports in
+  # seconds instead of after the proof batch above.
+  unit-source-integrity:
+    name: Proof Sources Match Their Receipts
+    runs-on: ubuntu-latest
+    # A hang must fail in minutes, not squat for GitHub's 360-minute default.
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check each unit compiles standalone and matches its receipt digests
+        run: python3 verification/unit-source-integrity.py

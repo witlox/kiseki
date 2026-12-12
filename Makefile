@@ -207,6 +207,17 @@ invariant-attribution: ## Gate: every invariant ID verification/README.md claims
 	@# Shrink-only allowlist; pure Python, no toolchain.
 	python3 verification/invariant-attribution.py
 
+unit-source-integrity: ## Gate: each Anneal unit still compiles standalone and matches its receipt's source digests (no toolchain needed)
+	@# An Anneal in-place unit compiles its target as a standalone crate with
+	@# no external crates linked. So wiring a verified file to a kernel in
+	@# another crate -- the single most common move in the enforcement-parity
+	@# plan -- breaks that unit's compilation even though `cargo build` is
+	@# happy, and editing the file at all invalidates the receipt's recorded
+	@# source digest. Commit 63a462f did both in one line and it took a
+	@# 10-minute CI job to find out. Pure Python + rustc metadata pass, so it
+	@# runs in seconds here rather than in the proof lane.
+	python3 verification/unit-source-integrity.py
+
 # ---------------------------------------------------------------------
 # Architecture enforcement (ADV-3)
 # ---------------------------------------------------------------------
@@ -248,7 +259,7 @@ arch-check: ## Verify cross-crate boundaries (kiseki-control isolation + ADR-042
 
 fmt: rust-fmt ## Apply all formatters
 
-check: rust-fmt-check rust-clippy test-fast arch-check kernel-coverage invariant-attribution ## Pre-commit (Tier 1 + lint + arch + kernel reachability + proof-claim honesty)
+check: rust-fmt-check rust-clippy test-fast arch-check kernel-coverage invariant-attribution unit-source-integrity ## Pre-commit (Tier 1 + lint + arch + kernel reachability + proof-claim honesty + proof-source integrity)
 
 verify: check ## Alias for `check` — the pre-commit standard
 
