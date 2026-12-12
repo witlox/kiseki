@@ -13,6 +13,7 @@
 //! healed cluster.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -223,7 +224,7 @@ impl ClusterHarness {
             .remove(&1)
             .expect("node 1 reservation")
             .release();
-        let n1 = spawn_node(
+        let mut n1 = spawn_node(
             &binary,
             1,
             &ports1,
@@ -234,7 +235,7 @@ impl ClusterHarness {
             mtls_certs.as_deref(),
             chunk_device_bytes,
         )?;
-        wait_for_admin(&n1, Duration::from_secs(180)).await?;
+        wait_for_admin(&mut n1, admin_ready_timeout()).await?;
         nodes.insert(1, n1);
 
         for id in 2..=node_count {
@@ -242,7 +243,7 @@ impl ClusterHarness {
                 .remove(&id)
                 .expect("node reservation")
                 .release();
-            let node = spawn_node(
+            let mut node = spawn_node(
                 &binary,
                 id,
                 &ports,
@@ -253,7 +254,7 @@ impl ClusterHarness {
                 mtls_certs.as_deref(),
                 chunk_device_bytes,
             )?;
-            wait_for_admin(&node, Duration::from_secs(180)).await?;
+            wait_for_admin(&mut node, admin_ready_timeout()).await?;
             nodes.insert(id, node);
         }
 
@@ -351,8 +352,9 @@ impl ClusterHarness {
         let old_child = std::mem::replace(&mut node.process, new_child);
         // Old child already reaped; drop it explicitly to be tidy.
         drop(old_child);
-        let id_for_log = node.node_id;
-        wait_for_admin(self.node(id_for_log), Duration::from_secs(180)).await
+        // Borrow `node` directly rather than re-looking-up via
+        // `self.node(id)`: readiness now needs &mut for the liveness probe.
+        wait_for_admin(node, admin_ready_timeout()).await
     }
 
     /// Wait until every live node reports the same non-zero `leader_id`.
@@ -389,20 +391,71 @@ impl ClusterHarness {
 // Process-level singletons (one per cluster size)
 // ---------------------------------------------------------------------------
 
-static CLUSTER_3: OnceCell<Arc<Mutex<ClusterHarness>>> = OnceCell::const_new();
-static CLUSTER_6: OnceCell<Arc<Mutex<ClusterHarness>>> = OnceCell::const_new();
+/// A process-level cluster singleton.
+///
+/// Holds a `Result`, not a bare handle, so a failed boot is cached.
+/// `OnceCell::get_or_try_init` deliberately does *not* cache errors: on
+/// `Err` the cell stays uninitialised and the next caller retries. For a
+/// cluster boot that is the wrong trade -- see [`acquire_cached`].
+type ClusterCell = OnceCell<Result<Arc<Mutex<ClusterHarness>>, String>>;
+
+/// Boot `cell`'s cluster once, and remember the outcome either way.
+///
+/// The previous `get_or_try_init` form retried the full boot for every
+/// scenario that asked for a cluster that could not start. At a per-node
+/// readiness budget of 180 s that cost `scenarios x nodes x 180 s` of
+/// dead wall-clock with no upper bound, which is how `bdd.yml` reached
+/// 185 minutes on 2026-12-12 without a single job timeout firing. A
+/// cluster that failed to boot will not boot on retry inside the same
+/// process -- the ports, certs and binary are identical -- so the only
+/// thing retrying bought was latency. Report it once, reuse it after.
+/// Serializes cluster *boots* across every singleton.
+///
+/// `OnceCell` already serializes initialisation per cell, but nothing
+/// stopped three different cells booting at once. With
+/// `max_concurrent_scenarios(4)`, the first scenarios to ask for the
+/// 3-node, 6-node and 20-node clusters spawned 29 `kiseki-server`
+/// processes concurrently, each racing for CPU during Raft election and
+/// fjall recovery. That is the documented cause of the `@flaky` tag on
+/// the 6-node EC scenario ("occasionally hits node-1 /health timeout
+/// when the BDD process is concurrently spinning up 3-node + 6-node +
+/// 20-node singletons"). Boots are one-time and sequential within a
+/// cluster anyway, so serializing them across clusters costs almost no
+/// wall-clock and removes the thrash.
+static BOOT_LOCK: Mutex<()> = Mutex::const_new(());
+
+async fn acquire_cached<F, Fut>(
+    cell: &ClusterCell,
+    label: &str,
+    start: F,
+) -> Result<Arc<Mutex<ClusterHarness>>, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<ClusterHarness, String>>,
+{
+    if let Some(Err(e)) = cell.get() {
+        return Err(format!(
+            "cluster `{label}` failed to boot earlier in this run and was not retried: {e}"
+        ));
+    }
+    cell.get_or_init(|| async {
+        let _boot = BOOT_LOCK.lock().await;
+        start()
+            .await
+            .map(|c| Arc::new(Mutex::new(c)))
+            .map_err(|e| format!("cluster `{label}`: {e}"))
+    })
+    .await
+    .clone()
+}
+
+static CLUSTER_3: ClusterCell = OnceCell::const_new();
+static CLUSTER_6: ClusterCell = OnceCell::const_new();
 
 /// Acquire the shared 3-node cluster handle (Replication-3 path).
 /// First caller pays the ~5-15s startup.
 pub async fn acquire_cluster() -> Result<Arc<Mutex<ClusterHarness>>, String> {
-    CLUSTER_3
-        .get_or_try_init(|| async {
-            ClusterHarness::start(NODE_COUNT_3)
-                .await
-                .map(|c| Arc::new(Mutex::new(c)))
-        })
-        .await
-        .cloned()
+    acquire_cached(&CLUSTER_3, "3-node", || ClusterHarness::start(NODE_COUNT_3)).await
 }
 
 /// Acquire the shared 6-node cluster handle (EC 4+2 path) — mirrors
@@ -410,17 +463,10 @@ pub async fn acquire_cluster() -> Result<Arc<Mutex<ClusterHarness>>, String> {
 /// where `defaults_for(6)` selects EC. Different singleton from the
 /// 3-node cluster so both can coexist within one test binary.
 pub async fn acquire_cluster_6() -> Result<Arc<Mutex<ClusterHarness>>, String> {
-    CLUSTER_6
-        .get_or_try_init(|| async {
-            ClusterHarness::start(NODE_COUNT_6)
-                .await
-                .map(|c| Arc::new(Mutex::new(c)))
-        })
-        .await
-        .cloned()
+    acquire_cached(&CLUSTER_6, "6-node", || ClusterHarness::start(NODE_COUNT_6)).await
 }
 
-static CLUSTER_3_MTLS: OnceCell<Arc<Mutex<ClusterHarness>>> = OnceCell::const_new();
+static CLUSTER_3_MTLS: ClusterCell = OnceCell::const_new();
 
 /// Acquire the shared 3-node cluster handle in mTLS mode. Used by
 /// the multi-node-raft "Tenant cert presented to fabric port is
@@ -428,17 +474,13 @@ static CLUSTER_3_MTLS: OnceCell<Arc<Mutex<ClusterHarness>>> = OnceCell::const_ne
 /// 3-node cluster so mTLS-mode and plaintext-mode scenarios can
 /// coexist within one test binary.
 pub async fn acquire_cluster_3_mtls() -> Result<Arc<Mutex<ClusterHarness>>, String> {
-    CLUSTER_3_MTLS
-        .get_or_try_init(|| async {
-            ClusterHarness::start_mtls(NODE_COUNT_3)
-                .await
-                .map(|c| Arc::new(Mutex::new(c)))
-        })
-        .await
-        .cloned()
+    acquire_cached(&CLUSTER_3_MTLS, "3-node mTLS", || {
+        ClusterHarness::start_mtls(NODE_COUNT_3)
+    })
+    .await
 }
 
-static CLUSTER_1_MTLS: OnceCell<Arc<Mutex<ClusterHarness>>> = OnceCell::const_new();
+static CLUSTER_1_MTLS: ClusterCell = OnceCell::const_new();
 
 /// Acquire the shared single-node cluster handle in mTLS mode. Used
 /// by the @native scenarios — the SAN-canonicalization checks at the
@@ -447,34 +489,26 @@ static CLUSTER_1_MTLS: OnceCell<Arc<Mutex<ClusterHarness>>> = OnceCell::const_ne
 /// default (multi-tenant routing is exercised via per-cert dialing
 /// against the same 1-node cluster).
 pub async fn acquire_cluster_1_mtls() -> Result<Arc<Mutex<ClusterHarness>>, String> {
-    CLUSTER_1_MTLS
-        .get_or_try_init(|| async {
-            ClusterHarness::start_mtls(1)
-                .await
-                .map(|c| Arc::new(Mutex::new(c)))
-        })
-        .await
-        .cloned()
+    acquire_cached(&CLUSTER_1_MTLS, "1-node mTLS", || {
+        ClusterHarness::start_mtls(1)
+    })
+    .await
 }
 
-static CLUSTER_20: OnceCell<Arc<Mutex<ClusterHarness>>> = OnceCell::const_new();
+static CLUSTER_20: ClusterCell = OnceCell::const_new();
 
 /// Acquire the shared 20-node cluster handle. Same EC 4+2 strategy
 /// as the 6-node singleton but exercises the non-degenerate
 /// placement-routing path: each chunk lands on a `pick_placement`-
 /// chosen subset of 6 from 20 (vs the full set on 6-node).
 pub async fn acquire_cluster_20() -> Result<Arc<Mutex<ClusterHarness>>, String> {
-    CLUSTER_20
-        .get_or_try_init(|| async {
-            ClusterHarness::start(NODE_COUNT_20)
-                .await
-                .map(|c| Arc::new(Mutex::new(c)))
-        })
-        .await
-        .cloned()
+    acquire_cached(&CLUSTER_20, "20-node", || {
+        ClusterHarness::start(NODE_COUNT_20)
+    })
+    .await
 }
 
-static CLUSTER_ENOSPC: OnceCell<Arc<Mutex<ClusterHarness>>> = OnceCell::const_new();
+static CLUSTER_ENOSPC: ClusterCell = OnceCell::const_new();
 
 /// Acquire a dedicated single-node cluster whose chunk-store device is
 /// capped to 16 MiB (`KISEKI_CHUNK_DEVICE_BYTES`). Used only by the
@@ -483,14 +517,10 @@ static CLUSTER_ENOSPC: OnceCell<Arc<Mutex<ClusterHarness>>> = OnceCell::const_ne
 /// `quorum lost`). Distinct singleton so filling it can't starve any
 /// other scenario's cluster.
 pub async fn acquire_cluster_enospc() -> Result<Arc<Mutex<ClusterHarness>>, String> {
-    CLUSTER_ENOSPC
-        .get_or_try_init(|| async {
-            ClusterHarness::start_with_device_cap(1, 16 * 1024 * 1024)
-                .await
-                .map(|c| Arc::new(Mutex::new(c)))
-        })
-        .await
-        .cloned()
+    acquire_cached(&CLUSTER_ENOSPC, "1-node ENOSPC", || {
+        ClusterHarness::start_with_device_cap(1, 16 * 1024 * 1024)
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -806,13 +836,78 @@ mod supervisor {
 // Readiness probes
 // ---------------------------------------------------------------------------
 
+/// Per-node readiness budget.
+///
+/// This was a hardcoded 180 s. A healthy node answers `/health` in
+/// ~1-3 s locally and well under 10 s on a cold CI runner, so 180 s
+/// never distinguished "slow" from "never" — it only decided how long
+/// a broken boot stalled the suite. With the liveness check in
+/// [`wait_for_admin`] a crashed child now fails immediately, so this
+/// budget only has to cover a node that is genuinely alive and slow.
+/// Overridable for constrained runners.
+fn admin_ready_timeout() -> Duration {
+    std::env::var("KISEKI_HARNESS_READY_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(Duration::from_secs(60), Duration::from_secs)
+}
+
+/// Where this node's captured log went, as a post-mortem hint appended
+/// to boot failures. Mirrors the naming in `spawn_with_env`.
+fn log_hint(node: &NodeHandle) -> String {
+    match std::env::var("KISEKI_HARNESS_LOG_DIR") {
+        Ok(dir) => {
+            let suffix = node
+                .data_dir
+                .path()
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unknown");
+            let path = format!("{dir}/node-{}-{suffix}.log", node.node_id);
+            match std::fs::read_to_string(&path) {
+                // The tail is what matters — a panic or a bind error is
+                // the last thing written before the child dies.
+                Ok(body) => {
+                    let tail: Vec<&str> = body.lines().rev().take(20).collect();
+                    let tail = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+                    format!("\n--- tail of {path} ---\n{tail}\n--- end ---")
+                }
+                Err(e) => format!(" (log {path} unreadable: {e})"),
+            }
+        }
+        // Without this hint a CI failure says only "never reached ready",
+        // which is why the 2026-12-12 hang needed a local repro to read.
+        Err(_) => " (set KISEKI_HARNESS_LOG_DIR to capture server logs)".to_owned(),
+    }
+}
+
 /// Block until `/health` returns 200 on the metrics port. The metrics
 /// HTTP server is the last thing the runtime starts, so once it's up
 /// the gRPC + S3 listeners are too.
-async fn wait_for_admin(node: &NodeHandle, deadline: Duration) -> Result<(), String> {
+///
+/// Checks child liveness on every iteration. Without that, a server
+/// that crashes during startup is polled for the entire deadline: the
+/// child sits unreaped as a zombie while the harness waits for a
+/// corpse to answer HTTP. That turned every startup crash into a
+/// multi-minute stall per scenario and was the mechanism behind the
+/// unbounded `bdd.yml` runs (2026-12-12).
+async fn wait_for_admin(node: &mut NodeHandle, deadline: Duration) -> Result<(), String> {
     let url = node.admin_url("health");
     let stop = Instant::now() + deadline;
     while Instant::now() < stop {
+        match node.process.try_wait() {
+            Ok(Some(status)) => {
+                return Err(format!(
+                    "node-{} exited before becoming ready ({status}){}",
+                    node.node_id,
+                    log_hint(node),
+                ));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return Err(format!("node-{} liveness probe failed: {e}", node.node_id));
+            }
+        }
         if let Ok(resp) = node.http.get(&url).send().await {
             if resp.status().is_success() {
                 return Ok(());
@@ -821,8 +916,10 @@ async fn wait_for_admin(node: &NodeHandle, deadline: Duration) -> Result<(), Str
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     Err(format!(
-        "node-{} admin endpoint never reached ready: {url}",
-        node.node_id
+        "node-{} admin endpoint never reached ready within {:?}: {url}{}",
+        node.node_id,
+        deadline,
+        log_hint(node),
     ))
 }
 

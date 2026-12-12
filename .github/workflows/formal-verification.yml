@@ -39,6 +39,8 @@ jobs:
   verify-lean:
     name: Lean 4 + Anneal Formal Proofs (24 MIR Units + 5 Protocol Models)
     runs-on: ubuntu-latest
+    # A hang must fail in minutes, not squat for GitHub's 360-minute default.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v6
 
@@ -127,7 +129,41 @@ jobs:
   kernel-coverage:
     name: Verified Kernel Functions Are Reachable
     runs-on: ubuntu-latest
+    # A hang must fail in minutes, not squat for GitHub's 360-minute default.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
       - name: Check every verified kernel function has a production caller
         run: python3 verification/kernel-coverage.py
+
+  # Second toolchain-free gate, on the other side of the same boundary:
+  # kernel-coverage asks "does anything call the proven rule?", this asks
+  # "does the unit actually cover the invariant it claims?". Both are cheap
+  # and neither needs cargo-anneal or Lean, so they run as their own jobs.
+  invariant-attribution:
+    name: Proof Claims Match The Specs
+    runs-on: ubuntu-latest
+    # A hang must fail in minutes, not squat for GitHub's 360-minute default.
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check every claimed invariant ID is in the unit's Spec.lean or target
+        run: python3 verification/invariant-attribution.py
+
+  # Third toolchain-free gate, and the one that fails fastest on the most
+  # common mistake in the enforcement-parity work: an Anneal unit compiles
+  # its target as a standalone crate with no external crates linked, so
+  # wiring a verified file to a kernel in another crate breaks that unit
+  # even though `cargo build` succeeds, and editing the file at all
+  # invalidates the receipt's recorded source digest. Needs rustc for a
+  # metadata-only pass, but neither cargo-anneal nor Lean, so it reports in
+  # seconds instead of after the proof batch above.
+  unit-source-integrity:
+    name: Proof Sources Match Their Receipts
+    runs-on: ubuntu-latest
+    # A hang must fail in minutes, not squat for GitHub's 360-minute default.
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check each unit compiles standalone and matches its receipt digests
+        run: python3 verification/unit-source-integrity.py

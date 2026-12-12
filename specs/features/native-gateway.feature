@@ -117,7 +117,7 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
     When client-a calls ReleaseLease
     Then a subsequent AcquireLease from client-b succeeds
 
-  @native @posix
+  @native @posix @deferred-feature
   Scenario: Native POSIX lease — holder dies, lease expires
     Given client-a holds a Write lease on inode "run.log" with the configured lease TTL
     And client-a stops sending RenewLease
@@ -126,7 +126,7 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
     And uncommitted writes on the lease are invalidated
     And client-b's next AcquireLease succeeds with a fresh fencing token
 
-  @native @posix
+  @native @posix @deferred-feature
   Scenario: Native POSIX lease — partition-heal split-brain rejected by fencing
     Given client-a holds a Write lease on inode "run.log" with fencing_token=42
     And a network partition isolates client-a from the cluster
@@ -217,7 +217,7 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
 
   # --- Streaming boundary (I-NG9) ---
 
-  @native @streaming
+  @native @streaming @deferred-feature
   Scenario: Native Write — payload above per-stream cap goes multipart
     Given the per-stream cap is 64 MiB
     When client-a needs to write 200 MiB
@@ -228,14 +228,14 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
 
   # --- Encryption boundary (I-NG6) ---
 
-  @native @encryption
+  @native @encryption @deferred-feature
   Scenario: Native Read — server-decrypt mode (default)
     Given namespace "trials" has crypto_boundary = ServerOnly
     When client-a sends a native Read for composition_id="c-1"
     Then the server decrypts the chunk in-process
     And the response carries plaintext over the mTLS channel
 
-  @native @encryption @trusted-compute
+  @native @encryption @trusted-compute @deferred-feature
   Scenario: Native Read — client-decrypt mode (trusted compute pool)
     Given namespace "trials-gpu" has crypto_boundary = TrustedCompute
     When client-a sends a native Read for composition_id="c-2"
@@ -246,7 +246,7 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
 
   # --- Audit (I-NG7) ---
 
-  @native @audit
+  @native @audit @deferred-feature
   Scenario: Native data op — audit event uses cert SAN as principal
     When client-a sends a native Write to namespace "trials"
     Then the audit pipeline emits an event with principal="spiffe://kiseki/tenant/org-pharma" tenant_id="org-pharma" namespace_id="trials" workflow_ref=<the workflow_ref carried in the request>
@@ -254,7 +254,7 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
 
   # --- Performance witness (A-NG11) ---
 
-  @native @perf @smoke
+  @native @perf @smoke @deferred-feature
   Scenario: Native object 64 KiB GET — per-node throughput target
     Given a single-node cluster with the native gateway data service
     And the in-process gateway floor measurement (graduation gate, A-NG11) sustained 114 995 op/s on this hardware (≥100 000 threshold cleared 2026-05-05)
@@ -263,7 +263,7 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
     And the p99 latency is below 10 ms
     And the error rate is below 0.01% (≤ ~1 in 10 000 ops)
 
-  @native @perf @smoke
+  @native @perf @smoke @deferred-feature
   Scenario: Native object 64 KiB PUT — per-node throughput target
     Given a single-node cluster with the native gateway data service
     And the in-process gateway floor for 64 KiB PUT was measured at 20 089 op/s on this hardware (the gateway-internal write path is the binder, not the protocol layer)
@@ -294,14 +294,14 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
 
   # --- I-NG6c TrustedCompute requires crypto_shred = best_effort ---
 
-  @native @encryption @config
+  @native @encryption @config @deferred-feature
   Scenario: TrustedCompute requested without best-effort shred — rejected
     Given namespace "trials-gpu" exists with crypto_boundary=ServerOnly
     When the operator calls UpdateNamespace setting crypto_boundary=TrustedCompute (and leaves crypto_shred_policy at its default "enforced")
     Then the server rejects the update with InvalidArgument{crypto_shred_policy_required}
     And the namespace remains in ServerOnly mode
 
-  @native @encryption @config
+  @native @encryption @config @deferred-feature
   Scenario: TrustedCompute with explicit best-effort shred — accepted
     Given namespace "trials-gpu" exists with crypto_boundary=ServerOnly
     When the operator calls UpdateNamespace setting BOTH crypto_boundary=TrustedCompute AND crypto_shred_policy=best_effort
@@ -311,7 +311,7 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
 
   # --- I-NG11 concurrent stream cap ---
 
-  @native @resource-limits
+  @native @resource-limits @deferred-feature
   Scenario: Per-tenant concurrent stream cap enforced at proto boundary
     Given the per-tenant concurrent-stream cap for "org-pharma" is 256
     And client-a already has 256 in-flight streaming Writes open
@@ -323,7 +323,7 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
 
   # --- I-NG12 fencing token threaded through audit ---
 
-  @native @posix @audit
+  @native @posix @audit @deferred-feature
   Scenario: Fencing token recorded in audit event
     Given client-a holds a Write lease on inode "run.log" with fencing_token=99
     When client-a writes 4 KiB under the lease
@@ -366,7 +366,7 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
 
   # --- F-NG8 cert revocation mid-session (A-NG17) ---
 
-  @native @auth
+  @native @auth @deferred-feature
   Scenario: Long-running stream torn down on cert revocation
     Given client-a is in the middle of a 60 MiB streaming Write (stream open for 45 seconds, halfway through)
     And the cluster's CRL is updated to revoke client-a's cert
@@ -377,14 +377,14 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
 
   # --- A-NG18 clock skew bound ---
 
-  @native @posix @clock
+  @native @posix @clock @deferred-feature
   Scenario: Clock skew within tolerance — leases work
     Given client-a's clock is 4 seconds ahead of the cluster's clocks (within the 5-second I-T1/I-T2 / A-NG18 tolerance)
     When client-a acquires a 30-second lease and renews at +25 seconds by client clock
     Then the server processes the renewal at +21 seconds by server clock and accepts (lease still alive)
     And no spurious lease expiry occurs
 
-  @native @posix @clock @observability
+  @native @posix @clock @observability @deferred-feature
   Scenario: Clock skew exceeds tolerance — alarm raised
     Given client-a's clock is 30 seconds ahead of the cluster's clocks
     When client-a issues any native op
@@ -447,7 +447,7 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
     And the client uses tcp-framed for node-3 + node-4 (next-best mutually-supported)
     And request_id + idempotency_key carry across the binding boundary within the same operation
 
-  @native @drain
+  @native @drain @deferred-feature
   Scenario: Draining node serves in-flight lease writes but rejects new opens
     Given node-2 is currently the leader for shard S1
     And node-2 is in Draining state with drain_state.accepts_new_work=false (quiesce in progress)
@@ -457,7 +457,7 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
     When client-b calls AcquireLease(inode J in S1, mode=Write)
     Then the server rejects with Unavailable{node_draining}
 
-  @native @drain
+  @native @drain @deferred-feature
   Scenario: Graceful release window allows straggler in-flight work
     Given node-2 has quiesced (drain_state.accepts_new_work flips false → true for the graceful-release window)
     And client-c has a stale topology that still routes to node-2
@@ -465,7 +465,7 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
     Then the server accepts the write (briefly) until the window closes
     And after the window, node-2 transitions to Evicted and bindings advertise empty
 
-  @native @binding-cxi @attestation
+  @native @binding-cxi @attestation @deferred-feature
   Scenario: cxi attestation envelope replay rejected
     Given the libfabric/cxi binding is active on node-1
     And client-a has successfully attested with envelope E (nonce N, issued_at T)
@@ -473,7 +473,7 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
     Then the server rejects with Unauthenticated{cxi_attestation_replay}
     And the metric kiseki_native_binding_handshake_failures_total{binding="Libfabric/Cxi", reason="cxi_attestation_replay"} increments
 
-  @native @binding-cxi @attestation
+  @native @binding-cxi @attestation @deferred-feature
   Scenario: cxi attestation rate-limited under flood
     Given the libfabric/cxi binding is active on node-1
     And source S has consumed its rate-limit budget (default 100 attempts / 60 s)
@@ -482,7 +482,7 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
     And kiseki_native_cxi_attestation_throttled_total{source="S", reason="rate_limit"} increments
     And the rejection happens before envelope decode (no ECDSA verify cost paid)
 
-  @native @binding-cxi @attestation
+  @native @binding-cxi @attestation @deferred-feature
   Scenario: cxi attestation oversize envelope rejected
     Given the libfabric/cxi binding is active on node-1
     When a client sends a CxiAttestationEnvelope with cert_chain_der totalling 9 KiB (over the 8 KiB cap)

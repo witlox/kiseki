@@ -305,6 +305,17 @@ pub fn discover_with_proc_mounts(
         if total_bytes == 0 {
             continue;
         }
+        // A device we cannot write to is not a placement candidate.
+        // The data_dir fallback below is never filtered — the resolver
+        // contract requires `DeviceMatcher::DataDir` to always have a
+        // target, and the server plainly owns its own data dir.
+        if !mount_is_writable(&m.mount_point) {
+            tracing::debug!(
+                mount = %m.mount_point.display(),
+                "ADR-049 discovery: skipping mount the server cannot write to"
+            );
+            continue;
+        }
         let media_class = detect_media_type(&m.mount_point);
         let tag = tags.tag_for(&m.mount_point);
         devices.push(DeviceEntry {
@@ -368,6 +379,38 @@ fn read_proc_mounts() -> String {
 /// Mirrors the helper in `system_disk.rs` but lives here to avoid a
 /// circular import — `system_disk` uses it for its own metrics, and
 /// `device_discovery` uses it for inventory.
+/// Can this process create `kiseki/` inside `mount`?
+///
+/// ADR-049's tier policies are `PolicyMode::BestEffort`, which means an
+/// unsuitable device must be passed over for the next preference — and a
+/// device the server cannot write to is unsuitable. Without this check
+/// the resolver selects purely on media class, so on any host whose root
+/// filesystem is `NVMe` (every modern dev box, and the GitHub runners) the
+/// `SmallObject` tier resolves to `/kiseki/small-object` ahead of
+/// `DeviceMatcher::DataDir`. Running as root that silently creates
+/// `/kiseki`; running as an ordinary user the fjall open fails EACCES and
+/// the node dies during startup. That is what broke every real-cluster
+/// BDD scenario while the docker e2e lane (uid 0) stayed green.
+///
+/// `access(2)` rather than a create-and-remove probe: probing would
+/// itself create `/kiseki` when the server does run as root. `W_OK` plus
+/// `X_OK` because creating an entry in a directory needs both, and
+/// `access` reports read-only filesystems for `W_OK`.
+// `access(2)` has no safe wrapper in this crate's dependency set, and the
+// house convention for a single libc call is a scoped allow with the
+// justification attached (cf. `kiseki-transport/src/lib.rs:26`).
+#[allow(unsafe_code)]
+fn mount_is_writable(mount: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = CString::new(mount.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated string that outlives the
+    // call, and `access` only reads it.
+    unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+}
+
 fn fs_stats(path: &Path) -> (u64, u64) {
     let output = std::process::Command::new("df")
         .arg("-k")
@@ -650,6 +693,55 @@ proc /proc proc rw 0 0
         assert_eq!(dir_entry.tag.as_deref(), Some("data-dir-default"));
         assert!(!dir_entry.exclusive);
         assert!(dir_entry.total_bytes > 0);
+    }
+
+    #[test]
+    fn mount_is_writable_accepts_a_writable_dir_and_rejects_a_missing_one() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        assert!(
+            mount_is_writable(tmp.path()),
+            "a freshly created tempdir must be writable by this process"
+        );
+        assert!(
+            !mount_is_writable(&tmp.path().join("definitely-absent")),
+            "a path that does not exist cannot be a placement target"
+        );
+    }
+
+    #[test]
+    fn discovery_skips_mounts_the_server_cannot_write_to() {
+        // `/proc` is a real mount that survives `filter_real_storage`'s
+        // fstype filter only if listed as a storage fstype, so use a
+        // directory that definitely exists and is definitely not writable
+        // by a non-root user. Skipped when running as root, where the
+        // premise does not hold -- which is exactly the uid difference
+        // that let this defect ship (docker e2e runs as uid 0).
+        let unwritable = std::path::Path::new("/proc/sys/kernel");
+        if !unwritable.exists() || mount_is_writable(unwritable) {
+            // Running as root, or the path is absent: nothing to assert.
+            return;
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let proc_mounts = format!(
+            "/dev/sda1 {} ext4 rw,relatime 0 0\n\
+             /dev/sda2 /proc/sys/kernel ext4 rw,relatime 0 0\n",
+            tmp.path().display(),
+        );
+        let inv = discover_with_proc_mounts(
+            NodeId(1),
+            Some(tmp.path()),
+            &DeviceTagMap::default(),
+            0,
+            &proc_mounts,
+        );
+        assert!(
+            inv.devices.iter().all(|d| d.mount_path != unwritable),
+            "an unwritable mount must not be offered as a placement candidate: {:?}",
+            inv.devices
+                .iter()
+                .map(|d| &d.mount_path)
+                .collect::<Vec<_>>(),
+        );
     }
 
     #[test]

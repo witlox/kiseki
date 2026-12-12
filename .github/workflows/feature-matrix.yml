@@ -48,6 +48,8 @@ jobs:
   feature-check:
     name: Feature Check (${{ matrix.name }})
     runs-on: ubuntu-latest
+    # A hang must fail in minutes, not squat for GitHub's 360-minute default.
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:

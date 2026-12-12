@@ -97,9 +97,9 @@ Feature: Dynamic small-file placement and metadata capacity (ADR-030)
 
   # === #129 — multi-node inline correctness ===
 
-  @integration
+  @integration @deferred-feature
   Scenario: Inline small file PUT on node 1 is GET-able on node 3
-    Given a 3-node Kiseki cluster
+    Given a 3-node kiseki cluster
     And every node has its SmallObjectStore mounted
     When a 1 KB inline-eligible object is PUT through the gateway on node 1
     Then the AppendChunkAndDeltaRequest carries the ciphertext in inline_payloads

@@ -2538,47 +2538,22 @@ struct AuditQueryParams {
 }
 
 #[allow(clippy::too_many_lines)] // D5 fan-out logic is naturally long
-async fn api_audit_query(
-    State(state): State<UiState>,
-    Query(params): Query<AuditQueryParams>,
-) -> impl IntoResponse {
-    let Some(audit) = state.audit.as_ref() else {
-        return axum::Json(serde_json::json!({"events": [], "available": false}));
-    };
-    let tenant_id = parse_tenant(&params.tenant);
-    let event_type = parse_event_type(params.event_type.as_deref());
-    let limit = params.limit.unwrap_or(200);
-    let query = AuditQuery {
-        tenant_id,
-        from: kiseki_common::ids::SequenceNumber(params.from.unwrap_or(1)),
-        limit,
-        event_type,
-    };
-
-    // Local query first — always.
-    let local_events = audit.query(&query);
-    let total = audit.total_events();
-
-    // D5: fan out to peers when not explicitly local-only and not in
-    // a per-peer recursion. Each peer record is keyed by `(node_id,
-    // tenant_id, sequence)` for dedup; the global view sorts by
-    // sequence and truncates to `limit`.
-    let do_fanout = !params.local_only && !params.no_fanout;
-    let aggregated_local = local_events
-        .iter()
-        .map(|e| audit_event_to_json(e, state.node_info.node_id))
-        .collect::<Vec<_>>();
-
-    if !do_fanout {
-        return axum::Json(serde_json::json!({
-            "events": aggregated_local,
-            "total_events": total,
-            "available": true,
-            "aggregated": false,
-            "node_id": state.node_info.node_id,
-        }));
-    }
-
+/// Fan out the audit query to peers and merge what comes back.
+///
+/// Split out of [`api_audit_query`] so the handler stays readable: this is
+/// the half that talks to other nodes, and it is where I-A2 / I-A3 gate
+/// peer-supplied events via [`peer_event_in_scope`].
+///
+/// Returns `(merged_events, reachable_node_ids, unreachable_node_ids)`.
+/// `merged` starts from `aggregated_local` and is deduped but not yet
+/// sorted or truncated -- the caller does that.
+async fn fan_out_audit(
+    state: &UiState,
+    params: &AuditQueryParams,
+    tenant_id: Option<kiseki_common::ids::OrgId>,
+    limit: usize,
+    aggregated_local: Vec<serde_json::Value>,
+) -> (Vec<serde_json::Value>, Vec<u64>, Vec<u64>) {
     // Build the peer fan-out target list. Skip self (matched by
     // node_id) and any peer with no resolvable metrics address.
     let metrics_port = state
@@ -2617,15 +2592,30 @@ async fn api_audit_query(
     qs.push("no_fanout=true".into());
     let qs_joined = qs.join("&");
 
+    // Present this node's own admin token to peers. `None` when the
+    // operator runs with admin auth disabled, where no header is needed.
+    let bearer: Option<&str> = state.auth.admin_token.as_deref().map(String::as_str);
     let mut merged: Vec<serde_json::Value> = aggregated_local;
     let mut unreachable: Vec<u64> = Vec::new();
     let mut reachable: Vec<u64> = vec![self_node_id];
 
     for (peer_id, host_port) in &peers {
-        match fetch_peer_audit(host_port, &qs_joined).await {
+        match fetch_peer_audit(host_port, &qs_joined, bearer).await {
             Ok(peer_events) => {
                 reachable.push(*peer_id);
                 for mut ev in peer_events {
+                    // I-A2 / I-A3: a peer must not widen the caller's scope.
+                    // Checked before the event enters `merged`, so an
+                    // out-of-scope record never reaches the response.
+                    if !peer_event_in_scope(&ev, tenant_id) {
+                        tracing::warn!(
+                            peer_id = *peer_id,
+                            requested_tenant = ?params.tenant,
+                            event_tenant = ?ev.get("tenant_id"),
+                            "I-A2/I-A3: dropped out-of-scope audit event from peer"
+                        );
+                        continue;
+                    }
                     // Tag with the originating node_id; the dedup key
                     // is (node_id, tenant_id, sequence) — without a
                     // node tag, two nodes may have overlapping local
@@ -2661,6 +2651,132 @@ async fn api_audit_query(
         seen.insert((nid, tid, seq))
     });
 
+    (merged, reachable, unreachable)
+}
+
+/// Record a cluster-admin cross-tenant audit read in the read tenant's own
+/// shard, so the tenant's log shows who looked at it.
+///
+/// Appended only on reads the operator has opted into via
+/// `KISEKI_AUDIT_CROSS_TENANT_READ`. Writing it to the *tenant's* shard
+/// rather than the system shard is deliberate: the party with an interest
+/// in knowing their audit trail was read is the tenant.
+fn record_cross_tenant_audit_read(
+    state: &UiState,
+    tenant: kiseki_common::ids::OrgId,
+    endpoint: &str,
+) {
+    use kiseki_audit::event::{AuditEvent, AuditEventType};
+    use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let Some(audit) = state.audit.as_ref() else {
+        return;
+    };
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
+    audit.append(AuditEvent {
+        sequence: kiseki_common::ids::SequenceNumber(0),
+        timestamp: DeltaTimestamp {
+            hlc: HybridLogicalClock {
+                physical_ms: now_ms,
+                logical: 0,
+                node_id: kiseki_common::ids::NodeId(state.node_info.node_id),
+            },
+            wall: WallTime {
+                millis_since_epoch: now_ms,
+                timezone: "UTC".into(),
+            },
+            quality: ClockQuality::Ntp,
+        },
+        event_type: AuditEventType::AdminAction,
+        tenant_id: Some(tenant),
+        actor: "cluster-admin".to_string(),
+        description: format!(
+            "cluster-admin read this tenant's audit events via {endpoint} \
+(permitted by KISEKI_AUDIT_CROSS_TENANT_READ)"
+        ),
+    });
+}
+
+/// The refusal body for a tenant-scoped audit query the operator has not
+/// opted into. Names the knob so the refusal is actionable.
+fn cross_tenant_audit_refusal() -> serde_json::Value {
+    serde_json::json!({
+        "error": "cluster-admin may not read tenant-scoped audit events",
+        "detail": "the admin surface authenticates a token, not a tenant, so a \
+    ?tenant= audit query through it is an unattributable cross-tenant read (I-A3). \
+    Set KISEKI_AUDIT_CROSS_TENANT_READ=true to opt in; it is a documented security \
+    downgrade and every read it permits is recorded in that tenant's audit shard.",
+        "knob": "KISEKI_AUDIT_CROSS_TENANT_READ",
+        "events": [],
+    })
+}
+
+async fn api_audit_query(
+    State(state): State<UiState>,
+    Query(params): Query<AuditQueryParams>,
+) -> axum::response::Response {
+    let Some(audit) = state.audit.as_ref() else {
+        return axum::Json(serde_json::json!({"events": [], "available": false})).into_response();
+    };
+    let tenant_id = parse_tenant(&params.tenant);
+    // I-A3: refuse a tenant-scoped query from the cluster-admin surface
+    // unless the operator opted in. Checked before the store is touched,
+    // so a refusal cannot leak a count, a tip, or a timing signal.
+    if let Some(tenant) = tenant_id {
+        if !state.auth.audit_cross_tenant_read {
+            return (
+                axum::http::StatusCode::FORBIDDEN,
+                axum::Json(cross_tenant_audit_refusal()),
+            )
+                .into_response();
+        }
+        // `no_fanout` marks a peer-recursion leg of a read whose
+        // coordinator already recorded it; recording again on every node
+        // would multiply one operator action into N events.
+        if !params.no_fanout {
+            record_cross_tenant_audit_read(&state, tenant, "/admin/audit/query");
+        }
+    }
+    let event_type = parse_event_type(params.event_type.as_deref());
+    let limit = params.limit.unwrap_or(200);
+    let query = AuditQuery {
+        tenant_id,
+        from: kiseki_common::ids::SequenceNumber(params.from.unwrap_or(1)),
+        limit,
+        event_type,
+    };
+
+    // Local query first — always.
+    let local_events = audit.query(&query);
+    let total = audit.total_events();
+
+    // D5: fan out to peers when not explicitly local-only and not in
+    // a per-peer recursion. Each peer record is keyed by `(node_id,
+    // tenant_id, sequence)` for dedup; the global view sorts by
+    // sequence and truncates to `limit`.
+    let do_fanout = !params.local_only && !params.no_fanout;
+    let aggregated_local = local_events
+        .iter()
+        .map(|e| audit_event_to_json(e, state.node_info.node_id))
+        .collect::<Vec<_>>();
+
+    if !do_fanout {
+        return axum::Json(serde_json::json!({
+            "events": aggregated_local,
+            "total_events": total,
+            "available": true,
+            "aggregated": false,
+            "node_id": state.node_info.node_id,
+        }))
+        .into_response();
+    }
+
+    let (mut merged, reachable, unreachable) =
+        fan_out_audit(&state, &params, tenant_id, limit, aggregated_local).await;
+
     // Sort newest-first by sequence; tie-break by node_id for
     // determinism. Then truncate to `limit` after the merge.
     merged.sort_by(|a, b| {
@@ -2691,10 +2807,62 @@ async fn api_audit_query(
         "total_events": total,
         "available": true,
         "aggregated": true,
-        "node_id": self_node_id,
+        "node_id": state.node_info.node_id,
         "reachable_nodes": reachable,
         "unreachable_nodes": unreachable,
     }))
+    .into_response()
+}
+
+/// Zero-trust tenant-scope check on an audit event returned by a *peer*
+/// (`I-A2` / `I-A3`).
+///
+/// [`api_audit_query`] fans out to every peer's `/admin/audit/query` and
+/// merges the
+/// JSON it gets back. Those bytes are not this node's sharded store: a peer
+/// that is compromised, buggy, or mid-reconfiguration can return events
+/// scoped to a tenant the caller never asked for, and the merge previously
+/// accepted them unconditionally, tagging a `node_id` and nothing more.
+///
+/// Within a single node this check would be tautological --
+/// `AuditLog::append` derives the shard key from `event.tenant_id`, so every
+/// event in shard `Tenant(x)` carries tenant `x` by construction, and all
+/// three `AuditOps` implementations shard identically. Across the fan-out
+/// boundary it is not tautological, which makes this the one place the two
+/// verified predicates decide something rather than restating a property the
+/// data structure already guarantees.
+///
+/// In correct operation this rejects nothing: a peer answering
+/// `?tenant=X` returns shard `Tenant(X)`, and a peer answering the
+/// cluster-admin view returns its system shard. It bites only on
+/// misbehaviour, which is what makes it an enforcement point rather than a
+/// filter.
+fn peer_event_in_scope(
+    ev: &serde_json::Value,
+    req_tenant: Option<kiseki_common::ids::OrgId>,
+) -> bool {
+    let event_tenant = ev
+        .get("tenant_id")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|s| uuid::Uuid::parse_str(s).ok());
+    let has_event_tenant = event_tenant.is_some();
+    match req_tenant {
+        // I-A2: tenant-scoped export -- the event must carry exactly the
+        // requested tenant scope.
+        Some(req) => {
+            let (req_hi, req_lo) = req.0.as_u64_pair();
+            let (event_hi, event_lo) = event_tenant.map_or((0, 0), |u| u.as_u64_pair());
+            kiseki_audit::audit_policy_kernel::include_in_tenant_export(
+                has_event_tenant,
+                event_hi,
+                event_lo,
+                req_hi,
+                req_lo,
+            )
+        }
+        // I-A3: cluster-admin view -- system-level events only.
+        None => kiseki_audit::audit_policy_kernel::visible_in_cluster_admin_view(has_event_tenant),
+    }
 }
 
 fn audit_event_to_json(e: &kiseki_audit::AuditEvent, node_id: u64) -> serde_json::Value {
@@ -2729,13 +2897,38 @@ fn urlencode(s: &str) -> String {
 /// array. Adds a short timeout so a slow peer doesn't pin the
 /// coordinator's connection pool. Implemented over `tokio::net` with
 /// no extra HTTP client dependency.
-async fn fetch_peer_audit(host_port: &str, query: &str) -> Result<Vec<serde_json::Value>, String> {
+/// Status code from a raw HTTP/1.1 response's status line.
+///
+/// Split out from [`fetch_peer_audit`] so the decision is testable without
+/// a socket: the peer fan-out is the one path in this file that parses HTTP
+/// by hand rather than going through axum's hyper layer.
+fn http_status_of(response: &str) -> Option<u16> {
+    let line = response.lines().next()?;
+    if !line.starts_with("HTTP/") {
+        return None;
+    }
+    line.split_whitespace().nth(1)?.parse::<u16>().ok()
+}
+
+async fn fetch_peer_audit(
+    host_port: &str,
+    query: &str,
+    bearer: Option<&str>,
+) -> Result<Vec<serde_json::Value>, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
     use tokio::time::{timeout, Duration};
 
     let path = format!("/admin/audit/query?{query}");
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+    // The peer's `/admin/audit/query` is behind `admin_required`. Without
+    // this header every fan-out got 401 in any deployment that sets
+    // KISEKI_ADMIN_TOKEN, so the cluster-wide audit view returned only
+    // local events. Dev/compose set KISEKI_ADMIN_AUTH_DISABLED=true, which
+    // is why the gap never showed up there.
+    let auth_header = bearer.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_port}\r\n{auth_header}Connection: close\r\n\r\n"
+    );
     let connect_fut = TcpStream::connect(host_port);
     let mut stream = timeout(Duration::from_secs(2), connect_fut)
         .await
@@ -2752,6 +2945,18 @@ async fn fetch_peer_audit(host_port: &str, query: &str) -> Result<Vec<serde_json
         .map_err(|_| "read timeout".to_string())?
         .map_err(|e| format!("read: {e}"))?;
     let text = String::from_utf8_lossy(&buf);
+    // Check the status before trusting the body. A non-2xx response is not
+    // an event list: `admin_required` answers 401 with `{"error": ...}`,
+    // which parses as JSON, has no `events` key, and so previously fell
+    // through to `unwrap_or_default()` and returned `Ok(vec![])`. The peer
+    // was then counted as *reachable* and the response still claimed
+    // `"aggregated": true` while containing only this node's events --
+    // a silently partial answer from an audit log, which is the one place
+    // a confident-looking gap is least acceptable.
+    let status = http_status_of(&text).ok_or("malformed HTTP status line")?;
+    if status != 200 {
+        return Err(format!("http {status}"));
+    }
     let body_start = text
         .find("\r\n\r\n")
         .map(|i| i + 4)
@@ -2814,6 +3019,19 @@ async fn fragment_audit_table(
         ));
     };
     let tenant_id = parse_tenant(&params.tenant);
+    // I-A3, as in `api_audit_query`: the dashboard runs on the same
+    // tenant-less admin principal, so the same refusal applies. Without it
+    // this fragment is a second door to the data the JSON endpoint guards.
+    if tenant_id.is_some() && !state.auth.audit_cross_tenant_read {
+        return Html(String::from(
+            "<div class=\"alert-row\"><span class=\"dot red\"></span><span class=\"msg\">\
+Tenant-scoped audit events are not shown to cluster admins (I-A3). Set \
+KISEKI_AUDIT_CROSS_TENANT_READ=true to opt in.</span></div>",
+        ));
+    }
+    if let Some(tenant) = tenant_id {
+        record_cross_tenant_audit_read(&state, tenant, "/ui/fragment/audit-table");
+    }
     let event_type = parse_event_type(params.event_type.as_deref());
     let query = AuditQuery {
         tenant_id,
@@ -2865,6 +3083,7 @@ async fn api_admin_config(State(state): State<UiState>) -> impl IntoResponse {
         "KISEKI_NATIVE_GATEWAY_POOL",
         "KISEKI_BACKUP_BACKEND",
         "KISEKI_ENABLE_TEST_KNOBS",
+        "KISEKI_AUDIT_CROSS_TENANT_READ",
         "KISEKI_BDD_FAST",
         "KISEKI_DATA_ADDR",
         "KISEKI_ENDPOINT",
@@ -3421,6 +3640,122 @@ fn parse_event_type(s: Option<&str>) -> Option<kiseki_audit::AuditEventType> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- I-A2 / I-A3: peer audit fan-out scope enforcement ---------------
+    //
+    // These assert on the decision a *peer-supplied* event gets, which is
+    // the only place the two verified predicates are not restating the
+    // store's sharding. Each case is one a lying or confused peer can
+    // actually produce.
+
+    fn org(n: u128) -> kiseki_common::ids::OrgId {
+        kiseki_common::ids::OrgId(uuid::Uuid::from_u128(n))
+    }
+
+    /// Event as a peer's `/api/audit` serialises it (see `audit_event_to_json`).
+    fn peer_event(tenant: Option<u128>) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": 7,
+            "type": "KeyGeneration",
+            "tenant_id": tenant.map(|n| uuid::Uuid::from_u128(n).to_string()),
+            "actor": "peer",
+            "description": "d",
+            "wall_ms": 1,
+        })
+    }
+
+    // --- D5 peer fan-out: a non-200 is not an event list ----------------
+
+    #[test]
+    fn scenario_peer_audit_status_parses_ok_and_error_responses() {
+        assert_eq!(
+            http_status_of("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{}"),
+            Some(200)
+        );
+        assert_eq!(
+            http_status_of("HTTP/1.1 401 Unauthorized\r\n\r\n{\"error\":\"x\"}"),
+            Some(401)
+        );
+        assert_eq!(
+            http_status_of("HTTP/1.1 503 Service Unavailable\r\n\r\n"),
+            Some(503)
+        );
+    }
+
+    #[test]
+    fn scenario_peer_audit_status_rejects_a_non_http_response() {
+        // Must be None, not a default of 200: treating garbage as success is
+        // how the 401 body became an empty-but-successful event list.
+        assert_eq!(http_status_of("garbage"), None);
+        assert_eq!(http_status_of(""), None);
+        assert_eq!(http_status_of("HTTP/1.1 notanumber OK"), None);
+    }
+
+    #[test]
+    fn scenario_peer_audit_401_body_has_no_events_key() {
+        // Pins the premise of the bug: the 401 body `admin_required` sends is
+        // valid JSON, so `.get("events")` yields None and the old code path
+        // returned Ok(vec![]) -- a reachable peer contributing nothing.
+        let body: serde_json::Value = serde_json::json!({"error": "missing Authorization"});
+        assert!(body.get("events").is_none());
+    }
+
+    #[test]
+    fn scenario_audit_fanout_tenant_scoped_accepts_the_requested_tenant() {
+        assert!(peer_event_in_scope(&peer_event(Some(42)), Some(org(42))));
+    }
+
+    #[test]
+    fn scenario_audit_fanout_tenant_scoped_rejects_a_foreign_tenant() {
+        // The cross-tenant leak: a peer answering `?tenant=42` hands back an
+        // event scoped to tenant 43.
+        assert!(!peer_event_in_scope(&peer_event(Some(43)), Some(org(42))));
+    }
+
+    #[test]
+    fn scenario_audit_fanout_tenant_scoped_rejects_a_system_event() {
+        // I-A2 requires `has_event_tenant`; an untenanted event is not part
+        // of any tenant's export.
+        assert!(!peer_event_in_scope(&peer_event(None), Some(org(42))));
+    }
+
+    #[test]
+    fn scenario_audit_fanout_cluster_admin_rejects_a_tenant_scoped_event() {
+        // I-A3: the cluster-admin view is system-level only. This is the
+        // case the merge previously accepted.
+        assert!(!peer_event_in_scope(&peer_event(Some(42)), None));
+    }
+
+    #[test]
+    fn scenario_audit_fanout_cluster_admin_accepts_a_system_event() {
+        assert!(peer_event_in_scope(&peer_event(None), None));
+    }
+
+    #[test]
+    fn scenario_audit_fanout_treats_an_unparseable_tenant_as_no_scope() {
+        // A peer could return a tenant_id that is not a UUID. It must not
+        // satisfy a tenant-scoped request, and it must not be smuggled into
+        // the cluster-admin view either -- the string is evidence the event
+        // *is* tenant-scoped, so failing open on a parse error would be the
+        // leak in a different coat. We treat unparseable as "no scope",
+        // which rejects it from the tenant export; the cluster-admin arm
+        // accepts it, so assert the tenant-export arm explicitly.
+        let ev = serde_json::json!({ "sequence": 1, "tenant_id": "not-a-uuid" });
+        assert!(!peer_event_in_scope(&ev, Some(org(42))));
+    }
+
+    #[test]
+    fn scenario_audit_fanout_rejects_a_tenant_whose_low_half_collides() {
+        // `include_in_tenant_export` compares both 64-bit halves. A peer
+        // returning a tenant that shares the low half but not the high half
+        // must still be rejected -- the case a single-u64 comparison would
+        // have let through.
+        let req = kiseki_common::ids::OrgId(uuid::Uuid::from_u64_pair(1, 9));
+        let ev = serde_json::json!({
+            "tenant_id": uuid::Uuid::from_u64_pair(2, 9).to_string(),
+        });
+        assert!(!peer_event_in_scope(&ev, Some(req)));
+    }
 
     #[test]
     fn parse_sample_no_labels() {

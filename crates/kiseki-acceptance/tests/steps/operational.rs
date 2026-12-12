@@ -2229,12 +2229,12 @@ async fn given_files_below_threshold(w: &mut KisekiWorld, count: u64) {
     w.sf.inline_file_count = count;
 }
 
-#[given("their content is in small/objects.redb")]
+#[given("their content is in small/objects (fjall, ADR-022 rev-5)")]
 async fn given_content_in_redb(_w: &mut KisekiWorld) {
     // Inline content stored in small/objects.redb — precondition accepted.
 }
 
-#[then(regex = r#"^all (\d+) files are readable from small/objects.redb$"#)]
+#[then(regex = r#"^all (\d+) files are readable from small/objects \(fjall, ADR-022 rev-5\)$"#)]
 async fn then_all_files_readable(w: &mut KisekiWorld, count: u64) {
     assert_eq!(w.sf.inline_file_count, count);
 }
@@ -2259,7 +2259,7 @@ async fn when_new_node_installs(_w: &mut KisekiWorld) {
     // New node installs snapshot; redb entries verified in Then steps.
 }
 
-#[then(regex = r#"^its small/objects.redb contains all (\d+) entries$"#)]
+#[then(regex = r#"^its small/objects \(fjall, ADR-022 rev-5\) contains all (\d+) entries$"#)]
 async fn then_redb_contains_entries(w: &mut KisekiWorld, count: u64) {
     assert_eq!(w.sf.inline_file_count, count);
 }

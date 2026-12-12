@@ -1,5 +1,16 @@
 # ADR-049 BDD impact survey
 
+**Relocated 2026-12-12** from `specs/architecture/adr/049-bdd-impact-survey.md`.
+This is a survey, not a decision record — it has no `## Decision`,
+`## Consequences`, `## Alternatives`, or `**Status**` line, and it was the only
+file in `adr/` lacking all four. Living in `adr/` it gave the directory two
+ADR-049s, which mattered because ADR-050 §Decision builds on "ADR-049's
+`DeviceEntry`" and the ambiguity was a live hazard for that work. It was also
+the one file absent from the `docs/decisions/adr/` mirror (54 vs 53); the two
+trees now agree at 53. The number 049 remains legitimately held by
+`049-cluster-device-inventory-and-metadata-placement.md`, so this move frees no
+number — the first unclaimed one is 057.
+
 User-requested companion to the ADR-049 implementation work. Lists every
 existing `specs/features/*.feature` that touches the affected paths (boot
 sequence, `data_dir` paths, the four catalog-resolved fjall stores,

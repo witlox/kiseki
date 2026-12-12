@@ -800,6 +800,59 @@ impl Default for KisekiMetrics {
     }
 }
 
+/// Record the `KISEKI_AUDIT_CROSS_TENANT_READ` posture at boot.
+///
+/// A cluster admin able to read tenant-scoped audit events is a documented
+/// security downgrade, so it is recorded like one: an audit event at every
+/// boot while it is active, following the ADR-038 §D4.2 precedent used for
+/// the plaintext-NFS fallback. Written to the system shard — it is a
+/// cluster posture, not any one tenant's event.
+fn emit_cross_tenant_audit_posture(
+    auth: &crate::web::auth::AuthConfig,
+    audit: Option<&crate::web::admin_extra::AuditHandle>,
+    node_id: u64,
+) {
+    use kiseki_audit::event::{AuditEvent, AuditEventType};
+    use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    if !auth.audit_cross_tenant_read {
+        return;
+    }
+    if let Some(store) = audit {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
+        store.append(AuditEvent {
+            sequence: kiseki_common::ids::SequenceNumber(0),
+            timestamp: DeltaTimestamp {
+                hlc: HybridLogicalClock {
+                    physical_ms: now_ms,
+                    logical: 0,
+                    node_id: kiseki_common::ids::NodeId(node_id),
+                },
+                wall: WallTime {
+                    millis_since_epoch: now_ms,
+                    timezone: "UTC".into(),
+                },
+                quality: ClockQuality::Ntp,
+            },
+            event_type: AuditEventType::SecurityDowngradeEnabled,
+            tenant_id: None,
+            actor: "kiseki-server".to_string(),
+            description: "cluster-admin cross-tenant audit reads permitted \
+(I-A3 downgrade) — operator opted in via KISEKI_AUDIT_CROSS_TENANT_READ=true"
+                .to_string(),
+        });
+    }
+    tracing::warn!(
+        target: "kiseki::audit::security",
+        "KISEKI_AUDIT_CROSS_TENANT_READ=true: cluster admins can read \
+    tenant-scoped audit events (I-A3 downgrade). Each such read is recorded in \
+    the read tenant's own audit shard."
+    );
+}
+
 /// Start the metrics + admin UI HTTP server on the given address.
 ///
 /// Serves:
@@ -838,6 +891,12 @@ pub async fn run_metrics_server(
 
     // Clone metrics for the encode closure.
     let metrics_for_ui = metrics.clone();
+    // Built before `UiState` so the state can carry it: the D5 audit
+    // fan-out needs the admin token to query a peer's `/admin/audit/query`.
+    let auth = web::auth::AuthConfig::from_env();
+
+    emit_cross_tenant_audit_posture(&auth, audit.as_ref(), node_info.node_id);
+
     let ui_state = web::api::UiState {
         aggregator: std::sync::Arc::clone(&aggregator),
         metrics_encode: std::sync::Arc::new(move || metrics_for_ui.encode()),
@@ -853,19 +912,20 @@ pub async fn run_metrics_server(
         tenants,
         namespaces,
         drain,
+        auth: auth.clone(),
     };
 
     // Auth config snapshot at boot. `/metrics`, `/health`, `/ui/logo`
     // intentionally stay open (probe surface); `/admin/*`, `/ui/*`
     // and `/cluster/info` go through the auth-tier router. See
     // `web::auth` for the env-var contract.
-    let auth = web::auth::AuthConfig::from_env();
     tracing::info!(
         addr = %addr,
         admin_token_set = auth.admin_token.is_some(),
         client_token_set = auth.client_token.is_some(),
         admin_auth_disabled = auth.admin_auth_disabled,
         cluster_info_public = auth.cluster_info_public,
+        audit_cross_tenant_read = auth.audit_cross_tenant_read,
         "metrics + admin UI auth posture",
     );
 

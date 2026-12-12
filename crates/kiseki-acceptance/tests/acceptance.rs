@@ -115,6 +115,13 @@ pub struct KisekiWorld {
     /// to "no error during the call" — the audit's bucket (iii)
     /// shallowness across `protocol.rs`.
     pub last_response: Option<Vec<u8>>,
+    /// HTTP status of the most recent admin-surface call made by a
+    /// When-step. Separate from `last_error`, which only tells a Then
+    /// that *something* failed -- an authorization scenario has to
+    /// distinguish 403 from 503 from a connection refusal, since
+    /// "refused" for the wrong reason would pass an assertion that only
+    /// checked for failure.
+    pub last_http_status: Option<u16>,
     pub writes_rejected: bool,
     pub reads_working: bool,
     /// ADR-047 MF-1 / MF-9 — set by the multi-node concurrent
@@ -178,6 +185,7 @@ impl KisekiWorld {
             last_workflow_ref: None,
             last_extent: None,
             last_response: None,
+            last_http_status: None,
             writes_rejected: false,
             reads_working: false,
             last_converged_value: None,
@@ -748,8 +756,26 @@ fn main() {
     // `process::exit(1)` if any scenario panicked. Without it the
     // surrounding `cargo test` returns 0 even when scenarios fail,
     // which silently green-lights broken BDD on pre-commit and CI.
+    // `fail_on_skipped` makes an undefined or skipped step a FAILURE rather
+    // than a silent pass. Without it, a scenario whose steps are not
+    // implemented at all is reported as "skipped" and the run still exits 0 —
+    // which is how `device-inventory.feature`'s 8 ADR-049 scenarios counted as
+    // coverage from the day they landed while having no step impls whatsoever.
+    // A scenario that is genuinely not ready must say so with
+    // `@deferred-feature` (filtered out above) so the deferral is visible;
+    // "skipped" must never again be indistinguishable from "passed".
+    //
+    // A first survey concluded those 8 were the only undefined steps in the
+    // suite. That was wrong, and instructively so: every real-cluster
+    // scenario was dying at `Background` on the ADR-049 tier-path defect, so
+    // cucumber never reached their later steps and never reported them
+    // undefined. Once clusters booted, 22 scenarios with no step impls
+    // surfaced -- 20 in native-gateway.feature, plus one each in
+    // pnfs-rfc8435 and small-file-placement. All are tagged
+    // `@deferred-feature` below. A masked failure hides the gaps behind it.
     let runner = KisekiWorld::cucumber()
         .max_concurrent_scenarios(4)
+        .fail_on_skipped()
         .retries(2)
         .retry_after(std::time::Duration::from_secs(1))
         .retry_filter(flaky_filter)
@@ -783,11 +809,24 @@ fn main() {
             // so the tests go green automatically once the
             // implementation lands.
             //
-            // Current users (as of 2026-05-07):
+            // Current users (as of 2026-12-12):
             //   - native-gateway.feature idempotency-key dedup retry
             //     (ADR-042 Phase 4 follow-up)
             //   - native-gateway.feature `@drain` × 2 scenarios
             //     (ADR-042 §16.1 phase 6 — drain RPC + quiesce wiring)
+            //   - device-inventory.feature DI-1..DI-7 + DI-4b × 8
+            //     (ADR-049 phase 6 — no step impls exist yet). These were
+            //     UNtagged until 2026-12-12 and so ran with an undefined
+            //     Background step, which cucumber reports as *skipped*;
+            //     combined with no `fail_on_skipped` the suite still exited
+            //     0. See the `fail_on_skipped` note below.
+            //   - native-gateway.feature × 20 — ADR-042 leases/fencing,
+            //     multipart tiering above the per-stream cap, crypto_boundary
+            //     /TrustedCompute, the proto-boundary stream cap, cxi
+            //     attestation, drain, clock skew. Built by Phase 18g / 19b /
+            //     21b of specs/implementation/enforcement-parity.md.
+            //   - pnfs-rfc8435.feature DS WRITE plaintext buffering (ADR-038)
+            //   - small-file-placement.feature #129 multi-node inline
             if sc.tags.iter().any(|t| t == "deferred-feature") {
                 return false;
             }

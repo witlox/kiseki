@@ -43,6 +43,8 @@ jobs:
   slow-unit:
     name: Slow-marked unit tests (run-ignored=only)
     runs-on: ubuntu-latest
+    # A hang must fail in minutes, not squat for GitHub's 360-minute default.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -65,6 +67,8 @@ jobs:
   slow-bdd:
     name: Full BDD suite (no @smoke filter)
     runs-on: ubuntu-latest
+    # A hang must fail in minutes, not squat for GitHub's 360-minute default.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -82,4 +86,21 @@ jobs:
         # ci.yml's BDD @smoke step: cucumber is `harness = false`
         # and rejects nextest's `--list --format terse` libtest
         # probe via cucumber-rs's clap CLI parser.
+        env:
+          # Capture each spawned kiseki-server's stdout+stderr to files
+          # and upload them below. Without this a cluster-boot failure in
+          # CI reports only "never reached ready" and needs a local repro
+          # to diagnose -- which is exactly what the 2026-12-12 ADR-049
+          # tier-path regression cost.
+          KISEKI_HARNESS_LOG_DIR: ${{ runner.temp }}/kiseki-harness-logs
         run: cargo test --locked --features kiseki-acceptance/slow-tests -p kiseki-acceptance --test acceptance --release
+      - name: Upload harness server logs
+        # `always()` -- the logs are only interesting when the step above
+        # failed, and a failed `run` would otherwise skip this.
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: slow-bdd-server-logs
+          path: ${{ runner.temp }}/kiseki-harness-logs
+          if-no-files-found: ignore
+          retention-days: 7

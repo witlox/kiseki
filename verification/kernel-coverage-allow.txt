@@ -1,26 +1,29 @@
 # Anneal-verified kernel functions with no production caller
-# (depth 1: no call or import anywhere in crates/*/src outside
-# the kernel's own file).
+# (depth 1: no call, import, or path-reference anywhere in production
+# code outside the kernel's own file. `#[cfg(test)] mod` regions and
+# crates/*/tests/ do NOT count as production).
 #
 # Each line is a proof that currently protects unreachable code.
 # Wire the function into its production call path and delete the
 # line, or drop the function and its spec. Regenerate with:
 #     python3 verification/kernel-coverage.py --update-allow
 #
-# NOTE: passing depth 1 is not sufficient. Run --report to list
-# rules reachable ONLY through a wrapper that nothing calls.
+# An entry blocked on unlanded design work carries an inline
+#   # blocked: ADR-0xx
+# annotation, so a deferral is visible rather than silent.
 #
-# 32 entries.
+# NOTE: passing depth 1 is not sufficient. Run --report to list
+# rules reachable ONLY through a wrapper nothing calls, and rules
+# reachable ONLY from test code.
+#
+# 30 entries.
 
 advisory_policy_kernel::uniform_scope_error_code
 audit_policy_kernel::audit_consumer_allows_delta_gc
-audit_policy_kernel::include_in_tenant_export
-audit_policy_kernel::visible_in_cluster_admin_view
 client_cache_kernel::can_serve_chunk_from_cache
 client_cache_kernel::shred_detection_latency_bound_ms
 client_cache_kernel::staging_within_bounds
 crush_placement_kernel::lift_removed_device_slot
-inline_budget_kernel::effective_inline_threshold_under_mbps
 key_epoch_dedup_kernel::epoch_admissible_in_window
 native_gateway_kernel::classify_write_rpc_mode
 native_gateway_kernel::cxi_pre_decode_dos_admitted
@@ -36,8 +39,6 @@ pnfs_security_kernel::pnfs_fh_valid_on_ds
 shard_kernel::is_delta_gc_eligible
 shard_topology_kernel::key_in_shard_range_u64
 shard_topology_kernel::next_placement_backoff_secs
-spiffe_san_kernel::is_ascii_byte
-spiffe_san_kernel::is_ascii_lowercase_byte
 split_merge_kernel::can_merge_adjacent_shards
 split_merge_kernel::combined_under_quarter_ceiling
 split_merge_kernel::is_cross_shard_exdev
