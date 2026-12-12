@@ -300,6 +300,17 @@ message AdminShardInfo {
   uint64 last_applied_log_index = 5;
   bool maintenance = 6;
   uint64 entry_count = 7;
+  // Inclusive start and exclusive end of the shard's 256-bit hashed-key
+  // range, big-endian, 32 bytes each (`I-L15`). Empty when the serving
+  // node has no shard-store handle to read them from.
+  //
+  // Exposed so an operator can see a shard's actual key range: without
+  // it, a split's effect on the keyspace is unobservable through any
+  // API, which is why the per-byte midpoint defect (PR #303) went
+  // unnoticed. `range_start >= range_end` means the shard can serve no
+  // key and needs repair.
+  bytes range_start = 8;
+  bytes range_end = 9;
 }
 
 message SplitShardRequest {
