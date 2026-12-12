@@ -838,6 +838,9 @@ pub async fn run_metrics_server(
 
     // Clone metrics for the encode closure.
     let metrics_for_ui = metrics.clone();
+    // Built before `UiState` so the state can carry it: the D5 audit
+    // fan-out needs the admin token to query a peer's `/admin/audit/query`.
+    let auth = web::auth::AuthConfig::from_env();
     let ui_state = web::api::UiState {
         aggregator: std::sync::Arc::clone(&aggregator),
         metrics_encode: std::sync::Arc::new(move || metrics_for_ui.encode()),
@@ -853,13 +856,13 @@ pub async fn run_metrics_server(
         tenants,
         namespaces,
         drain,
+        auth: auth.clone(),
     };
 
     // Auth config snapshot at boot. `/metrics`, `/health`, `/ui/logo`
     // intentionally stay open (probe surface); `/admin/*`, `/ui/*`
     // and `/cluster/info` go through the auth-tier router. See
     // `web::auth` for the env-var contract.
-    let auth = web::auth::AuthConfig::from_env();
     tracing::info!(
         addr = %addr,
         admin_token_set = auth.admin_token.is_some(),

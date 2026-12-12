@@ -54,6 +54,12 @@ pub struct UiState {
     pub namespaces: Option<super::admin_extra::NamespaceHandle>,
     /// Drain orchestrator — `kiseki-admin drain {start,cancel,status}`.
     pub drain: Option<super::admin_extra::DrainHandle>,
+    /// Auth posture snapshot taken at boot. `AuthConfig`'s own doc has
+    /// claimed "Stored on `UiState`" since it was written; this makes that
+    /// true. Needed because the D5 audit fan-out calls a peer's
+    /// `/admin/audit/query`, which sits behind `admin_required` — without
+    /// the token the peer answers 401 and the cluster-wide view degrades.
+    pub auth: super::auth::AuthConfig,
 }
 
 /// Static node identity exposed via `/cluster/info`.
@@ -1121,6 +1127,7 @@ mod cluster_info_rev2_tests {
             tenants: None,
             namespaces: None,
             drain: None,
+            auth: AuthConfig::default(),
         }
     }
 
@@ -1209,6 +1216,7 @@ mod cluster_info_rev2_tests {
             tenants: None,
             namespaces: None,
             drain: None,
+            auth: AuthConfig::default(),
         };
         let shards = build_shards_from_state(&state).await;
         assert!(shards.is_empty());
@@ -1295,6 +1303,7 @@ mod ui_router_auth_tests {
             tenants: None,
             namespaces: None,
             drain: None,
+            auth: AuthConfig::default(),
         }
     }
 
@@ -1474,6 +1483,7 @@ mod admin_inspect_composition_tests {
             tenants: None,
             namespaces: None,
             drain: None,
+            auth: AuthConfig::default(),
         }
     }
 
