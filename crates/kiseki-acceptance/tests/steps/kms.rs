@@ -650,9 +650,16 @@ async fn then_auth_failed(w: &mut KisekiWorld) {
 // "no data is returned" — already defined in auth.rs
 
 #[then("the tamper attempt is recorded in the audit log")]
-async fn then_tamper_audit(w: &mut KisekiWorld) {
-    w.control.audit_events.push("tamper_detected".into());
-    assert!(!w.control.audit_events.is_empty());
+async fn then_tamper_audit(_w: &mut KisekiWorld) {
+    // PARKED: nothing in production emits an audit event for KMS tamper detection.
+    // `kiseki-keymanager` emits only `AuditEventType::KeyRotation` and
+    // `crates/` has no alerting subsystem at all. This step used to write the
+    // event into the world itself, which made it pass regardless -- the defect
+    // `verification/self-witnessing-steps.py` now gates against. No scenario
+    // binds this step today; failing loudly keeps it from going green
+    // vacuously if one ever does.
+    // See `specs/escalations/audit-emission-gap.md`.
+    panic!("no audit emission exists for KMS tamper detection -- claim parked");
 }
 
 // --- Cloud KMS unwrap ---

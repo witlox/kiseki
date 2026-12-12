@@ -37,7 +37,7 @@
         rust-fmt rust-fmt-check rust-clippy rust-deny rust-build \
         check fmt build clean help arch-check \
         kernel-coverage invariant-attribution unit-source-integrity \
-        unbound-steps check-tools bdd-tmpdir
+        unbound-steps self-witnessing-steps check-tools bdd-tmpdir
 
 SHELL := /bin/bash
 
@@ -293,7 +293,14 @@ unbound-steps: ## Gate: no new BDD step definition is unreachable from every sce
 	@# AccessRequest lifecycle. Ratcheting ceiling, not a hard zero.
 	python3 verification/unbound-steps.py
 
-check: rust-fmt-check rust-clippy test-fast arch-check kernel-coverage invariant-attribution unit-source-integrity unbound-steps ## Pre-commit (Tier 1 + lint + arch + kernel reachability + proof-claim honesty + proof-source integrity + BDD step reachability)
+.PHONY: self-witnessing-steps
+self-witnessing-steps: ## Gate: no BDD Then step asserts on state it wrote itself
+	@# A Then that writes world state and then asserts on what it wrote passes
+	@# whether or not production does the thing the step is named for. Hard
+	@# zero -- unlike unbound-steps there is no backlog to drain.
+	python3 verification/self-witnessing-steps.py
+
+check: rust-fmt-check rust-clippy test-fast arch-check kernel-coverage invariant-attribution unit-source-integrity unbound-steps self-witnessing-steps ## Pre-commit (Tier 1 + lint + arch + kernel reachability + proof-claim honesty + proof-source integrity + BDD step reachability)
 
 verify: check ## Alias for `check` — the pre-commit standard
 

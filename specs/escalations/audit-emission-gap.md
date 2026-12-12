@@ -145,3 +145,82 @@ visible in a number rather than letting it vanish.
    population as the 1 867. Recommend they be swept with that cohort
    rather than individually, once the sizing sample in 22c decides
    delete-vs-write-the-scenario.
+
+---
+
+## Addendum, same day: the measurement was wrong, and a gate now exists
+
+Two corrections to §3 above, both found by writing the gate that §Asks did
+not ask for.
+
+### The reachability pass missed a live site
+
+The script behind §3's table matched step attributes with a pattern that
+required the attribute to sit on one line. `pnfs.rs::then_audit_emitted`
+is written across three:
+
+```rust
+#[then(
+    regex = r#"^a `SecurityDowngradeEnabled\{reason="plaintext_nfs"\}` audit event is emitted$"#
+)]
+```
+
+So it was never considered, and it is bound — `pnfs-rfc8435.feature:97`.
+There were **nine** live sites, not eight. The table above lists the eight
+that were parked; this is the ninth, and it is the most interesting of them
+because it is **half honest**:
+
+```rust
+let s = res.as_ref().expect("expected Ok");
+assert_eq!(s.audit_event, Some(AuditEventType::SecurityDowngradeEnabled));  // real
+...
+world.pnfs.audit_log.append(AuditEvent { ... });                            // fabricated
+assert!(!world.pnfs.audit_log.query(&q).is_empty());                        // tautology
+```
+
+The first assertion reads the production security gate's own decision and is
+worth keeping — sabotaging `nfs_security.rs:102` to `audit_event: None` makes
+the scenario fail, which is the proof that it discriminates. The append's
+comment said it was there "so downstream Thens can also assert presence", but
+no other step reads that log: the only reader was the assertion three lines
+below it. Both the append and the tautology are gone; the real assertion
+stands alone and the scenario still passes, so **no claim was parked for this
+one**.
+
+The lesson is the same one the third split-midpoint site taught, in a
+different medium: a hand-rolled pattern that finds most instances reads as
+having found all of them. §3's numbers were produced by exactly the kind of
+measurement this programme exists to distrust.
+
+### The defect class is now gated
+
+`verification/self-witnessing-steps.py`, in `make verify` and as its own CI
+job. It reports two shapes over every `Then` body:
+
+- **self-witness** — a path is written and that same path appears inside an
+  `assert!` in the same body.
+- **write-only** — the body writes world state and contains no assertion at
+  all, so it is a write wearing a `Then`'s name.
+
+It is a **hard zero**, not a ratchet: unlike unbound-steps there is no
+backlog, because a step of either shape is never the right way to express an
+assertion. The eight remaining unbound instances (`control.rs` ×6,
+`kms.rs::then_tamper_audit`, `operational.rs::then_op_alert_raised`) were
+converted to loud failures to reach it, which cost nothing — they were
+already unreachable, so the unbound ceiling did not move.
+
+Two deliberate non-findings, to keep the gate honest:
+
+- `log.rs::then_new_shard` writes `w.shard_names` and asserts the shard
+  exists. The write is bookkeeping for a later step, not evidence for its own
+  assertion, and it is not reported.
+- The parser is paren-matched rather than regexed when extracting an
+  assertion's arguments. A regex to the first `);` runs past a multi-line
+  `assert_eq!` and swallows the statements after it, which manufactures false
+  positives — the first draft of this gate did exactly that and flagged the
+  pNFS step for the wrong reason.
+
+Four separate steps in this sweep asserted a property their own setup
+guaranteed: `leader.is_some()` against an unconditional `Some(node_id)`,
+`!audit_events.is_empty()` after pushing to it, and the two above. That is
+the shape worth gating, and it now is.
