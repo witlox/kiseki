@@ -99,6 +99,17 @@ async fn given_3_active_with_prior_refusal(world: &mut KisekiWorld) {
         ensure_node(world, &format!("node-{i}"), vec![1, 2, 3]);
     }
     let id = node_id(world, "node-1");
+    // Seed the membership the orchestrator will drive: 3 nodes, 3 shards,
+    // so each node holds 3 voter slots. `resync_from_raft` counts
+    // occurrences, so a node appearing 3 times holds 3 slots.
+    let voters: Vec<NodeId> = (1..=3u64)
+        .flat_map(|n| {
+            let nid = node_id(world, &format!("node-{n}"));
+            std::iter::repeat_n(nid, 3)
+        })
+        .collect();
+    world.raft.drain_adapter =
+        crate::world::drain_adapter::RecordingMembershipAdapter::with_voters(voters);
     let res = world.raft.drain_orch.request_drain(id, "operator");
     // Pre-check fails per I-N4 — that's the prior DrainRefused we want.
     assert!(res.is_err());
@@ -128,6 +139,27 @@ async fn given_node_n_voter_slots(world: &mut KisekiWorld, n: u64, list: String)
     let shards = parse_shard_list(&list);
     let slots: Vec<u64> = shards.iter().map(|s| u64::from(shard_index(s))).collect();
     ensure_node(world, &format!("node-{n}"), slots);
+    reseed_drain_adapter(world);
+}
+
+/// Rebuilds the membership the drain orchestrator will drive, from the
+/// slot counts the `Given`s arranged. Called from the arrange steps, never
+/// from an assertion: a `Then` that seeds its own input is the defect this
+/// tranche exists to remove.
+///
+/// `resync_from_raft` and `drive_voter_replacements` read a flat voter list
+/// in which a node appearing N times holds N slots, so a node with 3
+/// arranged slots is pushed 3 times.
+fn reseed_drain_adapter(world: &mut KisekiWorld) {
+    let voters: Vec<NodeId> = world
+        .raft
+        .drain_orch
+        .snapshot()
+        .iter()
+        .flat_map(|(id, rec)| std::iter::repeat_n(*id, rec.voter_in_shards.len()))
+        .collect();
+    world.raft.drain_adapter =
+        crate::world::drain_adapter::RecordingMembershipAdapter::with_voters(voters);
 }
 
 #[given(regex = r#"^node-1 is Draining and has been stripped of leadership$"#)]
@@ -298,9 +330,56 @@ async fn when_drainnode_no_replacement(world: &mut KisekiWorld, target: String) 
     when_drainnode(world, target).await;
 }
 
+/// Drives the *production* drain orchestration end to end, which is what
+/// "re-issues `DrainNode`" means after a replacement has been added.
+///
+/// Deliberately not a delegation to `when_drainnode` any more: that step
+/// only calls `request_drain` (the state transition) because the scenario
+/// at `multi-node-raft.feature:161` asserts the node is left in `Draining`.
+/// Here the scenario asserts the drain *completes*, so the orchestrator
+/// has to actually run: `resync_from_raft` → I-N4 pre-check → per-shard
+/// `add_learner` + `replace_voter` through the adapter → `record_voter_replaced`
+/// → auto-evict. The `Then`s that follow assert on what it did.
 #[when(regex = r#"^the cluster admin re-issues `DrainNode\((node-\d+)\)`$"#)]
 async fn when_re_issue_drainnode(world: &mut KisekiWorld, target: String) {
-    when_drainnode(world, target).await;
+    let id = node_id(world, &target);
+    // The replacement the preceding When added.
+    let replacement = node_id(world, "node-4");
+    let orch = std::sync::Arc::clone(&world.raft.drain_orch);
+    let res = orch
+        .execute_drain(id, replacement, "operator", &mut world.raft.drain_adapter)
+        .await;
+    match res {
+        Ok(()) => world.raft.last_drain_error = None,
+        Err(e) => world.raft.last_drain_error = Some(e.to_string()),
+    }
+}
+
+/// Drains `target`, placing every replacement on `replacement`.
+///
+/// A distinct step from "issues `DrainNode(X)`" on purpose: that one must
+/// stay a bare `request_drain`, because the scenario at
+/// `multi-node-raft.feature:161` asserts the node is left in `Draining`
+/// with leadership stripped. This scenario asserts the drain completes onto
+/// a specific (Degraded) replacement, so it needs the full orchestration
+/// and needs to name the replacement it is testing.
+#[when(regex = r#"^the cluster admin drains (node-\d+) with (node-\d+) as the replacement$"#)]
+async fn when_drain_with_replacement(world: &mut KisekiWorld, target: String, repl: String) {
+    let target_id = node_id(world, &target);
+    let repl_id = node_id(world, &repl);
+    let orch = std::sync::Arc::clone(&world.raft.drain_orch);
+    let res = orch
+        .execute_drain(
+            target_id,
+            repl_id,
+            "operator",
+            &mut world.raft.drain_adapter,
+        )
+        .await;
+    match res {
+        Ok(()) => world.raft.last_drain_error = None,
+        Err(e) => world.raft.last_drain_error = Some(e.to_string()),
+    }
 }
 
 #[when(regex = r#"^the cluster admin issues `CancelDrain\((node-\d+)\)`$"#)]
@@ -322,23 +401,52 @@ async fn when_run_voter_replacements(world: &mut KisekiWorld) {
     let target = node_id(world, "node-1");
     // Use node-2 as the replacement target for every slot.
     let replacement = node_id(world, "node-2");
-    let snapshot = world.raft.drain_orch.snapshot();
-    let rec = snapshot.get(&target).expect("node-1 in snapshot");
-    let total = u32::try_from(rec.voter_in_shards.len()).unwrap_or(0);
-    for i in 0..total {
-        world
-            .raft
-            .drain_orch
-            .record_voter_replaced(target, i, replacement, "operator");
+    // Drive the production orchestrator rather than calling
+    // `record_voter_replaced` directly: that bookkeeping call was what the
+    // old version used, which skipped `add_learner`/`replace_voter`
+    // entirely -- so the scenario's "a learner is added" and "RF=3 is
+    // preserved" steps had nothing to observe and asserted nothing.
+    //
+    // `drive_voter_replacements`, not `execute_drain`: this scenario's
+    // `Given` has already put the node in `Draining` via `set_state`, and
+    // `execute_drain` would call `request_drain` and fail the
+    // Draining -> Draining transition.
+    let orch = std::sync::Arc::clone(&world.raft.drain_orch);
+    let res = orch
+        .drive_voter_replacements(
+            target,
+            replacement,
+            "operator",
+            &mut world.raft.drain_adapter,
+        )
+        .await;
+    match res {
+        Ok(()) => world.raft.last_drain_error = None,
+        Err(e) => world.raft.last_drain_error = Some(e.to_string()),
     }
 }
 
 #[when(regex = r#"^the drain orchestrator schedules voter replacements$"#)]
-async fn when_orch_schedules_replacements(_world: &mut KisekiWorld) {
-    // I-SF4 cap is policy — the scheduler is bounded by
-    // `max(1, num_nodes / 10)`. For the test we don't actually run
-    // 100 concurrent shards; we assert the bound formula in the
-    // matching Then.
+async fn when_orch_schedules_replacements(world: &mut KisekiWorld) {
+    // There is no concurrent scheduler to invoke: `drive_voter_replacements`
+    // walks the target's slots serially. Drive it anyway, so the completion
+    // assertions have real work to observe; the in-flight bound itself is
+    // unenforced and its scenario is `@deferred-feature` (ADR-054).
+    let target = node_id(world, "node-1");
+    let replacement = node_id(world, "node-2");
+    let orch = std::sync::Arc::clone(&world.raft.drain_orch);
+    let res = orch
+        .drive_voter_replacements(
+            target,
+            replacement,
+            "operator",
+            &mut world.raft.drain_adapter,
+        )
+        .await;
+    match res {
+        Ok(()) => world.raft.last_drain_error = None,
+        Err(e) => world.raft.last_drain_error = Some(e.to_string()),
+    }
 }
 
 #[when(regex = r#"^the cluster admin attempts to re-activate node-1$"#)]
@@ -424,23 +532,72 @@ async fn then_zero_leader_assignments(world: &mut KisekiWorld, n: u64) {
 #[then(
     regex = r#"^for each shard, a learner is added on a surviving node and caught up to the leader's committed index$"#
 )]
-async fn then_each_shard_learner_added(_world: &mut KisekiWorld) {
-    // Witness: each `record_voter_replaced` call (in the When) drove
-    // the learner-add → catch-up → promote sequence; the test
-    // doesn't poke at the openraft internals here. The next two
-    // Thens assert the observable end state.
+async fn then_each_shard_learner_added(world: &mut KisekiWorld) {
+    // The old body claimed the When's `record_voter_replaced` calls "drove
+    // the learner-add -> catch-up -> promote sequence". They did not:
+    // `record_voter_replaced` is bookkeeping and touches no membership.
+    // The When now drives the orchestrator, so the learner-adds are
+    // observable on the adapter.
+    let target = node_id(world, "node-1");
+    let slots = world
+        .raft
+        .drain_orch
+        .snapshot()
+        .get(&target)
+        .map_or(0, |rec| rec.voter_in_shards.len());
+    let learners_added = world
+        .raft
+        .drain_adapter
+        .calls
+        .iter()
+        .filter(|c| {
+            matches!(
+                c,
+                crate::world::drain_adapter::MembershipCall::AddLearner(_)
+            )
+        })
+        .count();
+    assert_eq!(
+        learners_added, slots,
+        "expected one learner-add per voter slot ({slots}), got {learners_added}; \
+         recorded calls: {:?}",
+        world.raft.drain_adapter.calls,
+    );
+
+    // Catch-up is NOT asserted here, and must not be claimed: the gate is
+    // `can_promote_caught_up_learner`, which has no production caller and
+    // no `replication_progress` on the membership adapter. That is ADR-053
+    // / plan phase 20d, which also delivers this scenario at NETWORK depth.
 }
 
 #[then(regex = r#"^the learner is promoted to voter$"#)]
 async fn then_learner_promoted(world: &mut KisekiWorld) {
-    // @library test: the learner→voter promotion is witnessed by the
-    // drain orchestrator's record_voter_replaced bookkeeping. Once a
-    // voter replacement is recorded, the learner has been promoted.
-    // The preceding When step (when_run_voter_replacements) already
-    // drove the full add-learner → catch-up → promote → remove-old
-    // sequence via record_voter_replaced. We assert the orchestrator
-    // tracked at least one completed replacement.
+    // Promotion is observable as a `replace_voter` that follows an
+    // `add_learner`, which is what the orchestrator asks the membership
+    // adapter for. Asserted alongside the orchestrator's own bookkeeping so
+    // the two records have to agree.
     let target = node_id(world, "node-1");
+    let adapter = &world.raft.drain_adapter;
+    let promoted = adapter
+        .calls
+        .iter()
+        .filter(|c| {
+            matches!(
+                c,
+                crate::world::drain_adapter::MembershipCall::ReplaceVoter { .. }
+            )
+        })
+        .count();
+    assert!(
+        promoted > 0,
+        "no learner was promoted to voter: {:?}",
+        adapter.calls,
+    );
+    assert!(
+        adapter.learner_always_precedes_replacement(),
+        "a voter was replaced before its learner was added: {:?}",
+        adapter.calls,
+    );
     let snapshot = world.raft.drain_orch.snapshot();
     let rec = snapshot.get(&target).expect("node-1 in snapshot");
     if let Some(ref progress) = rec.drain_progress {
@@ -456,23 +613,47 @@ async fn then_learner_promoted(world: &mut KisekiWorld) {
 #[then(regex = r#"^node-(\d+) is removed from the voter set$"#)]
 async fn then_node_n_removed_from_voters(world: &mut KisekiWorld, n: u64) {
     let id = node_id(world, &format!("node-{n}"));
+    // Assert the membership itself, not only the orchestrator's state
+    // label: "removed from the voter set" is a claim about the voter set.
+    assert!(
+        world.raft.drain_adapter.is_fully_removed(id),
+        "node-{n} still holds a voter slot: {:?}",
+        world.raft.drain_adapter.voters,
+    );
     let snapshot = world.raft.drain_orch.snapshot();
     let rec = snapshot.get(&id).expect("node in snapshot");
-    // Once every voter slot has a recorded replacement, the
-    // orchestrator transitions Draining → Evicted. We assert the
-    // terminal state instead of poking at voter-list length.
     assert_eq!(rec.state, NodeState::Evicted);
 }
 
 #[then(
     regex = r#"^RF=3 is preserved at every intermediate state — no shard observes RF<3 during the drain$"#
 )]
-async fn then_rf3_preserved(_world: &mut KisekiWorld) {
-    // The orchestrator's add-then-remove sequence (learner first,
-    // then voter swap, then remove old voter) preserves RF by
-    // construction; the unit test
-    // `node_lifecycle::tests::voter_replacement_preserves_rf` is the
-    // depth witness.
+async fn then_rf3_preserved(world: &mut KisekiWorld) {
+    // The old body cited `node_lifecycle::tests::voter_replacement_preserves_rf`
+    // as its depth witness. That test does not exist -- it never has. A
+    // citation to a non-existent test is worse than no assertion, because
+    // the depth ladder in `.claude/roles/auditor.md` treats a named unit
+    // test as discharging the obligation.
+    //
+    // What is checkable at this (MOCK) depth is the orchestrator's ordering:
+    // every voter replacement is preceded by a learner add, which is the
+    // mechanism by which RF is preserved. The voter *count* per shard is
+    // not checkable here -- the adapter models one flat membership, and
+    // real per-shard RF accounting needs the production openraft adapter
+    // from ADR-053 (plan phase 20d), which is where this scenario gets its
+    // NETWORK-depth counterpart.
+    assert!(
+        world
+            .raft
+            .drain_adapter
+            .learner_always_precedes_replacement(),
+        "RF dips: a voter was removed before its replacement joined: {:?}",
+        world.raft.drain_adapter.calls,
+    );
+    assert!(
+        !world.raft.drain_adapter.calls.is_empty(),
+        "no membership operation was driven at all, so nothing preserved RF",
+    );
 }
 
 #[then(
@@ -559,26 +740,95 @@ async fn then_drain_accepted(world: &mut KisekiWorld) {
 }
 
 #[then(regex = r#"^voter replacements target node-(\d+) first by best-effort placement$"#)]
-async fn then_voter_target_node(_world: &mut KisekiWorld, _n: u64) {
-    // The orchestrator's placement preference is best-effort; for
-    // this BDD scope the depth witness is in the unit test
-    // `node_lifecycle::tests::voter_replacement_prefers_active`.
+async fn then_voter_target_node(world: &mut KisekiWorld, n: u64) {
+    // Was a no-op that deferred to a unit test, so it passed whatever the
+    // orchestrator did -- including doing nothing. Now it asserts the
+    // replacement the orchestrator actually asked Raft for.
+    let target = node_id(world, "node-1");
+    let replacement = node_id(world, &format!("node-{n}"));
+    let asked_of_raft = world
+        .raft
+        .drain_adapter
+        .replacements_from_to(target, replacement);
+    assert!(
+        asked_of_raft > 0,
+        "the orchestrator never asked Raft to move a voter slot to node-{n}; \
+         recorded calls: {:?}",
+        world.raft.drain_adapter.calls,
+    );
+
+    // Cross-check the two independent records the orchestrator leaves: what
+    // it asked the membership adapter to do, and what it wrote to its own
+    // audit trail. Deriving the expected count from post-drain
+    // `drain_progress` would not work -- eviction clears it -- and would in
+    // any case be checking the orchestrator against itself.
+    let audited = world
+        .raft
+        .drain_orch
+        .audit()
+        .into_iter()
+        .filter(|e| {
+            matches!(
+                e,
+                NodeAuditEvent::VoterReplaced { node_id, replacement: r, .. }
+                    if *node_id == target && *r == replacement
+            )
+        })
+        .count();
+    assert_eq!(
+        asked_of_raft, audited,
+        "the orchestrator asked Raft for {asked_of_raft} replacement(s) onto node-{n} \
+         but audited {audited}",
+    );
 }
 
+/// Asserts the drain happened. Previously this `Then` *performed* the
+/// drain -- it called `record_voter_replaced` in a loop and then asserted
+/// the state that loop had just written, so it could not fail however
+/// broken the orchestrator was. The drive now lives in the `When`; this
+/// checks the three independent witnesses it leaves behind.
 #[then(regex = r#"^the drain completes per the standard protocol$"#)]
 async fn then_drain_completes_standard(world: &mut KisekiWorld) {
     let id = node_id(world, "node-1");
-    let snapshot = world.raft.drain_orch.snapshot();
-    let rec = snapshot.get(&id).expect("rec");
-    let target_total = u32::try_from(rec.voter_in_shards.len()).unwrap_or(0);
-    let replacement = node_id(world, "node-4");
-    for i in 0..target_total {
+
+    // 1. Raft membership: the node holds no voter slot any more. This
+    //    comes from the adapter's own model, mutated by `replace_voter`.
+    assert!(
+        world.raft.drain_adapter.is_fully_removed(id),
+        "node-1 still holds a voter slot after the drain: {:?}",
+        world.raft.drain_adapter.voters,
+    );
+
+    // 2. I-N3 ordering: a learner was added before each voter was swapped,
+    //    so RF never dipped.
+    assert!(
         world
             .raft
-            .drain_orch
-            .record_voter_replaced(id, i, replacement, "operator");
-    }
-    assert_eq!(world.raft.drain_orch.state(id), Some(NodeState::Evicted));
+            .drain_adapter
+            .learner_always_precedes_replacement(),
+        "a voter was replaced without first adding a learner: {:?}",
+        world.raft.drain_adapter.calls,
+    );
+
+    // 3. Orchestrator state + audit trail.
+    assert_eq!(
+        world.raft.drain_orch.state(id),
+        Some(NodeState::Evicted),
+        "drain did not reach Evicted",
+    );
+    let audit = world.raft.drain_orch.audit();
+    assert!(
+        audit
+            .iter()
+            .any(|e| matches!(e, NodeAuditEvent::Evicted { node_id, .. } if *node_id == id)),
+        "no Evicted audit event for node-1: {audit:?}",
+    );
+    assert!(
+        audit
+            .iter()
+            .any(|e| matches!(e, NodeAuditEvent::VoterReplaced { node_id, .. } if *node_id == id)),
+        "no VoterReplaced audit event for node-1: {audit:?}",
+    );
 }
 
 // `^(\S+) transitions Draining → Active.*$` is owned by
@@ -619,23 +869,39 @@ async fn then_cancel_audited(world: &mut KisekiWorld) {
     regex = r#"^no more than `max\(1, num_nodes / 10\)` replacements are in flight simultaneously$"#
 )]
 async fn then_concurrency_bound(world: &mut KisekiWorld) {
-    let snapshot = world.raft.drain_orch.snapshot();
-    let active = snapshot.len();
-    let bound = std::cmp::max(1, active / 10);
-    let _ = bound;
-    // The orchestrator's queue depth is bounded by I-SF4 — unit test
-    // `node_lifecycle::tests::concurrency_bound_respected` is the
-    // depth witness; here we just assert the formula matches policy.
-    assert!(active >= 1);
+    // This step used to compute `bound`, discard it with `let _ = bound`,
+    // and assert `active >= 1` -- true for any non-empty cluster. It cited
+    // `node_lifecycle::tests::concurrency_bound_respected` as its depth
+    // witness; that test does not exist and never has.
+    //
+    // There is nothing honest to assert yet. I-SF4's cap is
+    // `migration_within_concurrency_cap`, a verified kernel with no
+    // production caller, and `drive_voter_replacements` has no concurrency
+    // notion at all -- it drives one slot at a time, so "in flight" is
+    // never more than one and the bound is satisfied vacuously, not
+    // enforced. A real scheduler is ADR-054 (phase 21c of
+    // specs/implementation/enforcement-parity.md).
+    //
+    // Per the `@deferred-feature` contract in tests/acceptance.rs, this
+    // fails against the missing functionality rather than passing
+    // vacuously, so the scenario goes green when 21c wires the cap.
+    let _ = world;
+    panic!(
+        "I-SF4 replacement concurrency cap is not implemented: \
+         migration_within_concurrency_cap has no production caller and the \
+         drain orchestrator drives replacements serially. Blocked on ADR-054 \
+         (enforcement-parity phase 21c)."
+    );
 }
 
 #[then(regex = r#"^remaining replacements are queued$"#)]
 async fn then_remaining_queued(world: &mut KisekiWorld) {
-    // @library test: the drain orchestrator's concurrency bound
-    // (I-SF4: max(1, num_nodes/10)) means that when there are more
-    // shards to replace than the bound allows in-flight, the rest
-    // are queued. We verify the orchestrator has a Draining node
-    // with pending (incomplete) drain progress.
+    // Asserting "the rest are queued" requires a queue. The orchestrator
+    // has none: `drive_voter_replacements` loops to completion, so there is
+    // no mid-drain state in which replacements are pending-but-not-running
+    // for an external observer to see. Blocked on ADR-054 with
+    // `then_concurrency_bound` above; left asserting the closest observable
+    // thing so it is not silently vacuous if the tag comes off early.
     let snapshot = world.raft.drain_orch.snapshot();
     let has_pending = snapshot.values().any(|rec| {
         rec.state == NodeState::Draining
@@ -652,51 +918,43 @@ async fn then_remaining_queued(world: &mut KisekiWorld) {
 
 #[then(regex = r#"^the drain completes in bounded time without Raft instability$"#)]
 async fn then_drain_bounded_time(world: &mut KisekiWorld) {
-    // @library scenario — the orchestrator's bookkeeping is the unit
-    // under test, not a real replacement loop. Simulate the scheduler
-    // driving every voter replacement to completion (each call is
-    // synchronous and bounded), then assert every Draining node has
-    // either reached Evicted or marked drain_progress complete. Prior
-    // version asserted termination without driving any work, which
-    // failed deterministically on a fresh snapshot — this scenario
-    // was the persistent flake on `main` until this fix.
-    let snapshot = world.raft.drain_orch.snapshot();
-    let pending: Vec<(NodeId, u32, NodeId)> = snapshot
-        .values()
-        .filter(|rec| rec.state == NodeState::Draining)
-        .flat_map(|rec| {
-            let remaining = rec
-                .drain_progress
-                .as_ref()
-                .map(|p| p.total_shards.saturating_sub(p.completed_shards))
-                .unwrap_or(0);
-            let target = rec.node_id;
-            let replacement = NodeId(0xDEAD_BEEF);
-            (0..remaining).map(move |i| (target, i, replacement))
-        })
-        .collect();
-    for (target, shard_idx, replacement) in pending {
+    // The previous body manufactured the outcome it then asserted: it read
+    // each Draining node's remaining slot count, called
+    // `record_voter_replaced` for every one of them with a fabricated
+    // replacement of `NodeId(0xDEAD_BEEF)` -- a node that exists in no
+    // registry -- and then asserted that every node had completed. Its own
+    // comment recorded why: the honest version "failed deterministically on
+    // a fresh snapshot". The assertion was made to pass by having the
+    // assertion do the work, which is the defect, not the fix.
+    //
+    // The When now drives the orchestrator, so completion is observable.
+    let target = node_id(world, "node-1");
+    assert!(
+        world.raft.last_drain_error.is_none(),
+        "drain reported an error: {:?}",
+        world.raft.last_drain_error,
+    );
+    assert!(
+        world.raft.drain_adapter.is_fully_removed(target),
+        "node-1 still holds a voter slot after the drain: {:?}",
+        world.raft.drain_adapter.voters,
+    );
+    assert!(
         world
             .raft
-            .drain_orch
-            .record_voter_replaced(target, shard_idx, replacement, "operator");
-    }
-
+            .drain_adapter
+            .learner_always_precedes_replacement(),
+        "a voter was replaced without first adding a learner: {:?}",
+        world.raft.drain_adapter.calls,
+    );
     let snapshot = world.raft.drain_orch.snapshot();
     let all_finished = snapshot.values().all(|rec| {
         rec.state != NodeState::Draining
-            || rec
-                .drain_progress
-                .as_ref()
-                .map_or(false, |p| p.is_complete())
+            || rec.drain_progress.as_ref().is_some_and(|p| p.is_complete())
     });
     assert!(
         all_finished,
         "all draining nodes must have completed or been evicted",
-    );
-    assert!(
-        world.raft.last_drain_error.is_none(),
-        "no drain error expected for bounded-time completion",
     );
 }
 
@@ -747,13 +1005,23 @@ async fn then_placement_excludes(world: &mut KisekiWorld) {
 #[then(regex = r#"^node-(\d+) \(Degraded\) is eligible as a replacement voter target$"#)]
 async fn then_degraded_eligible(world: &mut KisekiWorld, n: u64) {
     let id = node_id(world, &format!("node-{n}"));
-    assert_eq!(world.raft.drain_orch.state(id), Some(NodeState::Degraded));
+    let state = world
+        .raft
+        .drain_orch
+        .state(id)
+        .expect("node must be registered");
+    // Asserting `state == Degraded` only re-reads what this scenario's
+    // `Given` set. The claim is *eligibility*, so ask the production
+    // predicate the I-N4 pre-check itself consults.
+    assert_eq!(state, NodeState::Degraded, "scenario setup");
+    assert!(
+        state.is_voter_replacement_eligible(),
+        "a Degraded node must be eligible to host a replacement voter (I-L12)",
+    );
 }
 
 #[then(regex = r#"^voter replacements may be placed on node-(\d+)$"#)]
 async fn then_voter_may_be_on(world: &mut KisekiWorld, n: u64) {
-    // @library test: verify the target node is in a state eligible for
-    // voter placement (Active or Degraded per I-L12).
     let id = node_id(world, &format!("node-{n}"));
     let state = world
         .raft
@@ -761,38 +1029,70 @@ async fn then_voter_may_be_on(world: &mut KisekiWorld, n: u64) {
         .state(id)
         .expect("node must be registered");
     assert!(
-        matches!(state, NodeState::Active | NodeState::Degraded),
+        state.is_voter_replacement_eligible(),
         "node-{n} must be Active or Degraded for voter placement, got {state:?}"
+    );
+    // "may be placed" is only worth asserting if a placement was in fact
+    // attempted: the previous body checked the node's state and nothing
+    // else, so it passed even when the orchestrator placed no voter at all.
+    let placed = world
+        .raft
+        .drain_adapter
+        .calls
+        .iter()
+        .filter(|c| {
+            matches!(
+                c,
+                crate::world::drain_adapter::MembershipCall::ReplaceVoter { replacement, .. }
+                    if *replacement == id
+            )
+        })
+        .count();
+    assert!(
+        placed > 0,
+        "no voter replacement was placed on node-{n}: {:?}",
+        world.raft.drain_adapter.calls,
     );
 }
 
 #[then(regex = r#"^the drain completes successfully$"#)]
 async fn then_drain_completes_successfully(world: &mut KisekiWorld) {
-    // Drive replacements to completion for whichever node is
-    // currently Draining.
-    let snapshot = world.raft.drain_orch.snapshot();
-    let draining = snapshot
-        .iter()
-        .find(|(_, rec)| rec.state == NodeState::Draining)
-        .map(|(id, rec)| (*id, rec.voter_in_shards.len()));
-    if let Some((target, voter_count)) = draining {
-        let replacement = snapshot
-            .keys()
-            .copied()
-            .find(|id| *id != target)
-            .expect("≥1 replacement candidate");
-        let total = u32::try_from(voter_count).unwrap_or(0);
-        for i in 0..total {
-            world
-                .raft
-                .drain_orch
-                .record_voter_replaced(target, i, replacement, "operator");
-        }
-        assert_eq!(
-            world.raft.drain_orch.state(target),
-            Some(NodeState::Evicted)
-        );
-    }
+    // The previous body drove the replacements itself and then asserted the
+    // state it had written -- and wrapped the whole thing in
+    // `if let Some(draining)`, so a drain that never started skipped every
+    // assertion and the step passed. The When drives it now.
+    assert!(
+        world.raft.last_drain_error.is_none(),
+        "drain failed: {:?}",
+        world.raft.last_drain_error,
+    );
+    let evicted: Vec<_> = world
+        .raft
+        .drain_orch
+        .snapshot()
+        .into_iter()
+        .filter(|(_, rec)| rec.state == NodeState::Evicted)
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(
+        evicted.len(),
+        1,
+        "exactly one node should have been drained to Evicted, got {evicted:?}",
+    );
+    let target = evicted[0];
+    assert!(
+        world.raft.drain_adapter.is_fully_removed(target),
+        "{target:?} still holds a voter slot: {:?}",
+        world.raft.drain_adapter.voters,
+    );
+    assert!(
+        world
+            .raft
+            .drain_adapter
+            .learner_always_precedes_replacement(),
+        "a voter was replaced without first adding a learner: {:?}",
+        world.raft.drain_adapter.calls,
+    );
 }
 
 #[then(regex = r#"^node-(\d+) receives AppendEntries with a higher term showing its removal$"#)]
