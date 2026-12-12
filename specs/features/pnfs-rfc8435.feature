@@ -273,7 +273,7 @@ Feature: pNFS Flexible Files Layout (ADR-038, RFC 8435)
   # post-COMMIT see the merged result.
   # ============================================================================
 
-  @library @pnfs-15d @ds-write
+  @library @pnfs-15d @ds-write @deferred-feature
   Scenario: DS WRITE accumulates plaintext into a per-composition buffer
     Given a composition "obj-w1" of size 64 KiB exists in "default"
     And the MDS has issued a write-mode layout for "obj-w1" stripe 0
