@@ -115,6 +115,13 @@ pub struct KisekiWorld {
     /// to "no error during the call" — the audit's bucket (iii)
     /// shallowness across `protocol.rs`.
     pub last_response: Option<Vec<u8>>,
+    /// HTTP status of the most recent admin-surface call made by a
+    /// When-step. Separate from `last_error`, which only tells a Then
+    /// that *something* failed -- an authorization scenario has to
+    /// distinguish 403 from 503 from a connection refusal, since
+    /// "refused" for the wrong reason would pass an assertion that only
+    /// checked for failure.
+    pub last_http_status: Option<u16>,
     pub writes_rejected: bool,
     pub reads_working: bool,
     /// ADR-047 MF-1 / MF-9 — set by the multi-node concurrent
@@ -178,6 +185,7 @@ impl KisekiWorld {
             last_workflow_ref: None,
             last_extent: None,
             last_response: None,
+            last_http_status: None,
             writes_rejected: false,
             reads_working: false,
             last_converged_value: None,

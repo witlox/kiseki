@@ -784,6 +784,11 @@ enum Command {
     /// metadata-role side that gates file count.)
     MetadataCapacity,
     /// `audit query [--tenant T] [--type X] [--limit N] [--from S] [--local-only]`
+    ///
+    /// `--tenant` is refused with 403 unless the server runs with
+    /// `KISEKI_AUDIT_CROSS_TENANT_READ=true` (I-A3): the admin surface
+    /// authenticates a token, not a tenant, so a tenant-scoped read through
+    /// it is unattributable. The refusal body names the knob.
     AuditQuery {
         tenant: Option<String>,
         event_type: Option<String>,
@@ -908,6 +913,9 @@ fn print_usage() {
          \x20 tenant describe <id>\n\
          \x20 tenant delete <id> [--yes]\n\
          \x20 audit query [--tenant T] [--type X] [--limit N] [--from S] [--local-only]\n\
+         \x20   (--tenant needs KISEKI_AUDIT_CROSS_TENANT_READ=true on the server:\n\
+         \x20    a tenant-scoped read from the admin surface is a documented\n\
+         \x20    downgrade per I-A3 and is logged in that tenant's audit shard)\n\
          \x20 snapshot create [--note T]     Create a snapshot\n\
          \x20 snapshot list                  List snapshots\n\
          \x20 snapshot restore <id>          Restore a snapshot\n\

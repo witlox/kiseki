@@ -90,3 +90,17 @@ Feature: Control Plane - Tenancy, IAM, policy, placement, federation
     When the client requests cache policy
     Then the storage node returns last-known cached TenantConfig (stale tolerance)
     And the client operates within the last-known policy
+
+  # --- Audit visibility (I-A3) ---
+  # The admin surface authenticates a token, not a tenant, so a `?tenant=`
+  # audit query through it is an unattributable cross-tenant read. Refused
+  # by default; KISEKI_AUDIT_CROSS_TENANT_READ is the operator opt-in and
+  # is treated as a documented downgrade per the ADR-038 §D4.2 pattern.
+
+  @integration @multi-node
+  Scenario: Cluster admin cannot read tenant-scoped audit events by default (I-A3)
+    Given a 3-node kiseki cluster
+    When the cluster admin queries the audit log scoped to tenant "00000000-0000-0000-0000-00000000002a"
+    Then the audit query is refused with HTTP 403
+    And the refusal names the "KISEKI_AUDIT_CROSS_TENANT_READ" opt-in knob
+    And a system-scoped audit query on the same node still succeeds

@@ -1273,3 +1273,96 @@ async fn then_dedup_ratio(w: &mut KisekiWorld) {
          (20 identical objects should dedup so logical > physical)",
     );
 }
+
+// ---------------------------------------------------------------------------
+// I-A3 — cluster-admin audit visibility (Phase 18d)
+//
+// The cluster-admin surface authenticates a token, not a tenant, so every
+// `?tenant=` audit query through it is an unattributable cross-tenant read.
+// Refused unless the operator sets KISEKI_AUDIT_CROSS_TENANT_READ; the
+// harness does not set it, so these steps observe the shipped default over
+// real HTTP against a spawned server.
+// ---------------------------------------------------------------------------
+
+#[when(regex = r#"^the cluster admin queries the audit log scoped to tenant "([^"]*)"$"#)]
+async fn when_admin_queries_tenant_audit(w: &mut KisekiWorld, tenant: String) {
+    // Don't hold the cluster borrow across the await.
+    let (url, http) = {
+        let n1 = cluster(w).node(1);
+        (
+            n1.admin_url(&format!(
+                "admin/audit/query?tenant={tenant}&local_only=true"
+            )),
+            n1.http.clone(),
+        )
+    };
+    match http.get(&url).send().await {
+        Ok(resp) => {
+            w.last_http_status = Some(resp.status().as_u16());
+            let body = resp.bytes().await.map(|b| b.to_vec()).unwrap_or_default();
+            w.last_response = Some(body);
+            w.last_error = None;
+        }
+        Err(e) => {
+            w.last_http_status = None;
+            w.last_error = Some(format!("audit query transport failure: {e}"));
+        }
+    }
+}
+
+#[then(regex = r"^the audit query is refused with HTTP (\d+)$")]
+async fn then_audit_query_refused(w: &mut KisekiWorld, want: u16) {
+    let got = w.last_http_status.unwrap_or_else(|| {
+        panic!(
+            "no HTTP status recorded — the audit query never reached the server: {:?}",
+            w.last_error
+        )
+    });
+    assert_eq!(
+        got,
+        want,
+        "a cluster admin must not read tenant-scoped audit events (I-A3). \
+         Body: {}",
+        String::from_utf8_lossy(w.last_response.as_deref().unwrap_or(b""))
+    );
+}
+
+#[then(regex = r#"^the refusal names the "([^"]*)" opt-in knob$"#)]
+async fn then_refusal_names_knob(w: &mut KisekiWorld, knob: String) {
+    // A refusal an operator cannot act on is a dead end, so the knob name
+    // is part of the contract, not decoration.
+    let body = String::from_utf8_lossy(w.last_response.as_deref().unwrap_or(b""));
+    assert!(
+        body.contains(&knob),
+        "the refusal must name {knob} so the operator can act on it; got: {body}"
+    );
+}
+
+#[then("a system-scoped audit query on the same node still succeeds")]
+async fn then_system_audit_query_succeeds(w: &mut KisekiWorld) {
+    // The discriminator: without this, an endpoint that refused or 500'd
+    // every audit query would satisfy the refusal assertions above.
+    let (url, http) = {
+        let n1 = cluster(w).node(1);
+        (
+            n1.admin_url("admin/audit/query?local_only=true"),
+            n1.http.clone(),
+        )
+    };
+    let resp = http
+        .get(&url)
+        .send()
+        .await
+        .expect("system-scoped audit query transport failure");
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    assert!(
+        status.is_success(),
+        "the refusal must be scoped to tenant queries — a system-scoped \
+         query must still work, got {status}: {body}"
+    );
+    assert!(
+        body.contains("\"available\""),
+        "expected an audit-query payload, got: {body}"
+    );
+}

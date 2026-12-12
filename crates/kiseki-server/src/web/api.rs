@@ -1274,6 +1274,7 @@ mod ui_router_auth_tests {
             client_token: client.map(|s| StdArc::new(s.to_owned())),
             admin_auth_disabled: false,
             cluster_info_public: false,
+            audit_cross_tenant_read: false,
         }
     }
 
@@ -1317,6 +1318,92 @@ mod ui_router_auth_tests {
 
     async fn status_of(router: Router, req: Request<Body>) -> StatusCode {
         router.oneshot(req).await.unwrap().status()
+    }
+
+    // --- I-A3: cluster-admin cross-tenant audit reads -------------------
+    //
+    // Driven through the real router, so the guard is checked where it
+    // ships rather than as a bare boolean. Removing the guard turns the
+    // two refusal tests red.
+
+    fn ui_state_with_audit(cross_tenant: bool) -> UiState {
+        let mut st = minimal_ui_state();
+        st.audit = Some(Arc::new(kiseki_audit::store::AuditLog::new()));
+        st.auth = AuthConfig {
+            audit_cross_tenant_read: cross_tenant,
+            ..AuthConfig::default()
+        };
+        st
+    }
+
+    /// A tenant-scoped audit query, which is what the knob governs.
+    const TENANT_QUERY: &str =
+        "/admin/audit/query?tenant=00000000-0000-0000-0000-00000000002a&local_only=true";
+
+    /// Admin *authentication* is orthogonal to the I-A3 decision, so the
+    /// router's auth tier is disabled in these tests. That is the point:
+    /// holding a valid admin token is exactly the situation the knob
+    /// governs, so passing the auth layer must not imply passing this one.
+    fn auth_tier_open() -> AuthConfig {
+        AuthConfig {
+            admin_auth_disabled: true,
+            ..AuthConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn scenario_audit_query_refuses_tenant_scope_by_default() {
+        let router = ui_router(ui_state_with_audit(false), auth_tier_open());
+        let got = status_of(router, get_req(TENANT_QUERY, None)).await;
+        assert_eq!(
+            got,
+            StatusCode::FORBIDDEN,
+            "a tenant-scoped audit query must be refused unless the operator opted in"
+        );
+    }
+
+    #[tokio::test]
+    async fn scenario_audit_query_permits_tenant_scope_when_operator_opts_in() {
+        let router = ui_router(ui_state_with_audit(true), auth_tier_open());
+        let got = status_of(router, get_req(TENANT_QUERY, None)).await;
+        assert_eq!(
+            got,
+            StatusCode::OK,
+            "KISEKI_AUDIT_CROSS_TENANT_READ=true must restore the operator capability"
+        );
+    }
+
+    #[tokio::test]
+    async fn scenario_audit_query_system_scope_is_unaffected_by_the_knob() {
+        // The guard must bite on `?tenant=` only. A blanket block would
+        // break the cluster-admin view the knob is not about, and this
+        // test is what distinguishes the two.
+        let router = ui_router(ui_state_with_audit(false), auth_tier_open());
+        let got = status_of(router, get_req("/admin/audit/query?local_only=true", None)).await;
+        assert_eq!(got, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn scenario_audit_fragment_refuses_tenant_scope_by_default() {
+        // The dashboard fragment is a second door to the same data on the
+        // same tenant-less principal; guarding only the JSON endpoint
+        // would leave it open.
+        let router = ui_router(ui_state_with_audit(false), auth_tier_open());
+        let resp = router
+            .oneshot(get_req(
+                "/ui/fragment/audit-table?tenant=00000000-0000-0000-0000-00000000002a",
+                None,
+            ))
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains("not shown to cluster admins"),
+            "fragment must refuse, got: {text}"
+        );
     }
 
     #[tokio::test]

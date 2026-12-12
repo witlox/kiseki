@@ -57,6 +57,24 @@ pub struct AuthConfig {
     /// in to unauthenticated `/cluster/info` (LB probes, public
     /// topology). Default `false`.
     pub cluster_info_public: bool,
+    /// `KISEKI_AUDIT_CROSS_TENANT_READ=true` — operator explicitly opts
+    /// in to letting the cluster-admin surface read *tenant-scoped*
+    /// audit events. Default `false`, which is a refusal.
+    ///
+    /// The admin surface authenticates a token, not a tenant, so it has
+    /// no tenant identity of its own: every `?tenant=<org>` audit query
+    /// made through it is an unattributable cross-tenant read. I-A3
+    /// excludes tenant-scoped events from *unapproved* cluster-admin
+    /// views, and until grant state exists in the control plane
+    /// (`AccessRequest::can_access` has no store to consult) this knob
+    /// is the only approval signal available. It is deliberately coarse:
+    /// cluster-wide, not per-tenant.
+    ///
+    /// Turning it on is a documented security downgrade and is treated
+    /// as one — `SecurityDowngradeEnabled` is emitted at every boot
+    /// while it is active, per the ADR-038 §D4.2 precedent, and each
+    /// read it permits lands in the read tenant's own audit shard.
+    pub audit_cross_tenant_read: bool,
 }
 
 impl AuthConfig {
@@ -81,11 +99,13 @@ impl AuthConfig {
             .map(Arc::new);
         let admin_auth_disabled = env_bool("KISEKI_ADMIN_AUTH_DISABLED");
         let cluster_info_public = env_bool("KISEKI_CLUSTER_INFO_PUBLIC");
+        let audit_cross_tenant_read = env_bool("KISEKI_AUDIT_CROSS_TENANT_READ");
         Self {
             admin_token,
             client_token,
             admin_auth_disabled,
             cluster_info_public,
+            audit_cross_tenant_read,
         }
     }
 
@@ -272,6 +292,7 @@ mod tests {
             client_token: client.map(|s| Arc::new(s.to_owned())),
             admin_auth_disabled: false,
             cluster_info_public: false,
+            audit_cross_tenant_read: false,
         }
     }
 
