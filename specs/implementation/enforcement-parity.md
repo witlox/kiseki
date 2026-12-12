@@ -918,3 +918,120 @@ The `@flaky` scenarios passed without consuming a retry in the final run, which
 is consistent with port contention having been their actual cause. The tags are
 left in place: one green run is not enough evidence to remove a flake tag, and
 removing them should wait for a few consecutive green nightlies.
+
+---
+
+## Phase 18d — audit visibility and authorization (landed 2026-12-12)
+
+Three of the tranche's four premises were wrong. Recording them because
+the same errors are likely in the tranches not yet read.
+
+### The plan's wiring target was tautological
+
+18d said to "wire `include_in_tenant_export` and `visible_in_cluster_admin_view`
+on both" audit endpoints. Inside one node that is a sham: `AuditLog::append`
+derives the shard key from `event.tenant_id` (`store.rs:87`), and all three
+`AuditOps` impls (`store.rs`, `raft_store.rs`, `persistent_store.rs`) shard
+identically, so every event in shard `Tenant(x)` carries tenant `x` by
+construction. Post-filtering an already-sharded result would have passed
+depth 1 and depth 2 and enforced nothing — exactly the failure mode the plan
+flags for `shred_detection_latency_bound_ms`.
+
+The predicates have real force at precisely one place: the **D5 peer
+fan-out**, where `api_audit_query` merges JSON returned by other nodes'
+`/admin/audit/query`. Those bytes are not this node's sharded store, so a
+peer that is compromised, buggy, or mid-reconfiguration can widen the
+caller's scope. Both kernels are wired there, in `peer_event_in_scope`.
+`fragment_audit_table` is deliberately left unwired: it is local-only, so
+the same check there really would be tautological.
+
+**Lesson**: "wire predicate P at call site S" is not a reviewable
+instruction until someone has checked whether S can observe a violation.
+Half of this plan's remaining wiring items are stated that way.
+
+### The real defect was authorization, and a second one was worse
+
+`?tenant=<uuid>` returned any tenant's audit events to any admin-token
+holder. Confirmed. But reading the fan-out turned up something sharper:
+`fetch_peer_audit` **never checked the HTTP status** and sent **no
+Authorization header**, while the peer endpoint sits behind
+`admin_required`. So in any deployment with `KISEKI_ADMIN_TOKEN` set, every
+peer answered 401; that body is valid JSON, has no `events` key, and fell
+through `unwrap_or_default()` to `Ok(vec![])`. The peer was then counted as
+*reachable* and the response still claimed `"aggregated": true` while
+containing only local events.
+
+An operator investigating an incident across nodes got a confident,
+complete-looking, silently partial answer out of an audit log. That is a
+worse property than the authorization hole it sat next to, and no test
+caught it because **the BDD harness sets `KISEKI_ADMIN_AUTH_DISABLED=true`
+(`cluster_harness.rs:628`) and docker-compose does the same**. The
+permissive config masked it, exactly as running as uid 0 masked the ADR-049
+tier-resolver defect on 2026-12-11.
+
+**Lesson**: every test lane in this repo runs with admin auth disabled, so
+no authenticated-path defect can be caught by any of them. This is a
+standing blind spot, not a one-off. Candidate follow-up: one `@integration`
+scenario that boots a cluster *with* a token set.
+
+### 18d's estimate was wrong because its design was unbuildable
+
+The plan said to "wire `can_access` as the approval gate the two audit
+endpoints consult". There is nothing to consult: `ControlCommand` has seven
+variants and none concerns access grants, no `AccessGrant`/`AccessRequest`
+state exists in `kiseki-server` at all, and admin auth has no tenant-scoped
+principal. Building it is 500–700 LOC against the tranche's ~140 LOC
+estimate and is ADR-shaped.
+
+Resolved (operator decision, 2026-12-12) as **secure default plus explicit
+audited opt-in**: `KISEKI_AUDIT_CROSS_TENANT_READ`, default off, treated as
+a documented downgrade per the ADR-038 §D4.2 precedent —
+`SecurityDowngradeEnabled` at every boot while active, and each permitted
+read recorded as an `AdminAction` in the read tenant's own shard. This
+closes the default-open hole without removing `kiseki-admin audit query
+--tenant`.
+
+**`can_access` therefore still has no production caller.** That half of N5
+is open and is not claimed as closed. The grant mechanism in control-plane
+Raft (decisions 1 and 4) remains a future tranche; when it lands, the knob
+becomes its coarse fallback rather than the only signal.
+
+### N5 closed by renaming, not by privacy
+
+`AccessRequest::is_active` hardcoded `access_grant_is_active`'s
+tenant-isolation conjunct to `true`, making it a strictly weaker duplicate
+of `can_access` under the name a caller would reach for first. The plan
+asked for it to be made private; it is renamed `grant_window_open` instead.
+Its callers are BDD steps in `kiseki-acceptance` that genuinely assert
+window state, and privacy would have hidden it from the one crate that
+legitimately wants it while leaving the misleading name for in-crate
+callers — the wrong half of the problem.
+
+Those steps are separately **bound to no scenario**: nothing in
+`specs/features/` matches "cannot access tenant data until approved" or
+"can read tenant config/logs". Giving them a home belongs to 18f.
+
+### A harness hazard found on the way
+
+`find_server_binary` (`cluster_harness.rs:940`) prefers
+`target/release/kiseki-server` over `target/debug`. A developer who builds
+debug and runs the BDD suite silently tests a **stale release binary** — my
+first run of the new scenario passed a 200 against server code from before
+the guard existed. Same class as everything else in this plan: the test ran,
+the thing under test did not. Worth a `--locked`-style guard or a staleness
+warning in the harness.
+
+### Results
+
+| Item | Before | After |
+|---|---|---|
+| Kernel fns referenced from production | 116/145 | **118/145** |
+| Orphaned | 29 | **27** |
+| `kernel-coverage-allow.txt` entries | 29 | **27** |
+| `kiseki-server` + `kiseki-control` + `kiseki-audit` unit tests | 523 | **558** (all pass) |
+| `control-plane.feature` scenarios | 8 | **9** (all pass) |
+| Receipt regenerations | — | **0** (`*_kernel.rs` diff clean) |
+
+Closed: N6, the fan-out integrity defect, the cross-tenant read hole, and
+N5's naming half. Open: N5's enforcement half (`can_access` has no caller),
+and the grant mechanism it needs.
