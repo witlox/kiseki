@@ -1,6 +1,6 @@
 # ADR-040: Persistent Metadata Stores (CompositionStore, ViewStore)
 
-**Status**: Accepted (CompositionStore landed in commit 9e55e64; ViewStore landed in commit ${THIS_COMMIT})
+**Status**: Accepted (CompositionStore landed in commit 9e55e64; ViewStore landed in commit 2de72ff)
 **Date**: 2026-04-30 (proposed); 2026-05-03 (fully implemented)
 **Deciders**: Architect role; implementer to execute after rev-2 adversary sign-off
 **Context**: Phase 17 items 2 + 3 follow-ups from
