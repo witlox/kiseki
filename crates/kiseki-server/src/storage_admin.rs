@@ -57,6 +57,13 @@ pub struct StorageAdminGrpc {
     /// wired the scrub scheduler — in that case `ListRepairs`
     /// returns an empty list (no records yet, not "unimplemented").
     repair_tracker: Option<Arc<RepairTracker>>,
+    /// Cluster audit log (ADR-057 §1, admin-triggered chunk repair).
+    /// `None` in unit tests and in callers that do not attach one —
+    /// emission is then skipped, never fabricated. Distinct from
+    /// `repair_tracker`: that ring is operational history served by
+    /// `ListRepairs`, bounded and node-local, while this is the
+    /// append-only compliance trail.
+    audit: Option<Arc<dyn kiseki_audit::AuditOps + Send + Sync>>,
     /// Cluster-wide tuning parameters store (ADR-025 W3). `None`
     /// in unit tests / `from_runtime` callers that pre-date the
     /// wiring — `GetTuningParams` / `SetTuningParams` then return
@@ -149,6 +156,7 @@ impl StorageAdminGrpc {
             self_node_id: 0,
             bootstrap_shard: ShardId(uuid::Uuid::nil()),
             repair_tracker: None,
+            audit: None,
             tuning: None,
             maintenance: None,
             evacuations: None,
@@ -235,6 +243,50 @@ impl StorageAdminGrpc {
     #[must_use]
     pub fn with_scrub(mut self, s: Arc<ScrubScheduler>) -> Self {
         self.scrub = Some(s);
+        self
+    }
+
+    /// Record an administrator-initiated action in the cluster audit log.
+    ///
+    /// System-scoped (`tenant_id: None`): a chunk is not attributable to a
+    /// single tenant here, and ADR-051's `chunk_id -> {namespace}` reverse
+    /// index — the structure that would make attribution possible — is not
+    /// built yet. Attributing to a guessed tenant would be worse than
+    /// leaving it cluster-scoped, since `tenant_export` would then carry a
+    /// claim about a tenant that may not own the chunk.
+    ///
+    /// The timestamp is left at epoch zero: `AuditOps::append` fills it
+    /// centrally (ADR-057 §4).
+    fn audit_admin_action(&self, description: String) {
+        let Some(audit) = self.audit.as_ref() else {
+            return;
+        };
+        audit.append(kiseki_audit::event::AuditEvent {
+            sequence: kiseki_common::ids::SequenceNumber(0),
+            timestamp: kiseki_common::time::DeltaTimestamp {
+                hlc: kiseki_common::time::HybridLogicalClock {
+                    physical_ms: 0,
+                    logical: 0,
+                    node_id: kiseki_common::ids::NodeId(self.self_node_id),
+                },
+                wall: kiseki_common::time::WallTime {
+                    millis_since_epoch: 0,
+                    timezone: "UTC".into(),
+                },
+                quality: kiseki_common::time::ClockQuality::Ntp,
+            },
+            event_type: kiseki_audit::event::AuditEventType::AdminAction,
+            tenant_id: None,
+            actor: "storage-admin-rpc".into(),
+            description,
+        });
+    }
+
+    /// Builder: attach the cluster audit log so admin actions that change
+    /// stored data are recorded (ADR-057 §1).
+    #[must_use]
+    pub fn with_audit(mut self, audit: Arc<dyn kiseki_audit::AuditOps + Send + Sync>) -> Self {
+        self.audit = Some(audit);
         self
     }
 
@@ -1599,24 +1651,34 @@ impl StorageAdminService for StorageAdminGrpc {
             } else {
                 uuid::Uuid::new_v4().to_string()
             };
+            // ADR-057 §1 + §2: the audit record is emitted inside the
+            // same `Result` arm as the outcome it describes, so a failed
+            // repair can never be recorded as a successful one, and a
+            // future caller cannot repair without recording.
             let already_healthy = scrub.repair_one_chunk(chunk_id).await.map_err(|e| {
                 if let Some(t) = self.repair_tracker.as_ref() {
                     t.update_state(&repair_id, RepairState::Failed, Some(e.clone()));
                 }
+                self.audit_admin_action(format!(
+                    "chunk repair of {chunk_id_hex} failed (repair_id {repair_id}): {e}"
+                ));
                 if e.contains("not found") {
                     Status::not_found(e)
                 } else {
                     Status::internal(e)
                 }
             })?;
+            let outcome = if already_healthy {
+                "already healthy — no fragments missing"
+            } else {
+                "repair triggered — see scrub scheduler logs"
+            };
             if let Some(t) = self.repair_tracker.as_ref() {
-                let detail = if already_healthy {
-                    "already healthy — no fragments missing".to_owned()
-                } else {
-                    "repair triggered — see scrub scheduler logs".to_owned()
-                };
-                t.update_state(&repair_id, RepairState::Succeeded, Some(detail));
+                t.update_state(&repair_id, RepairState::Succeeded, Some(outcome.to_owned()));
             }
+            self.audit_admin_action(format!(
+                "chunk repair of {chunk_id_hex} accepted (repair_id {repair_id}): {outcome}"
+            ));
             Ok(Response::new(pb::RepairChunkResponse {
                 repair_id,
                 already_healthy,
@@ -2843,6 +2905,53 @@ mod tests {
             .repair_chunk(Request::new(pb::AdminRepairChunkRequest::default()))
             .await;
         assert_eq!(r.expect_err("err").code(), Code::FailedPrecondition);
+    }
+
+    // --- ADR-057 §1: admin-triggered chunk repair is audited ---
+
+    #[tokio::test]
+    async fn admin_action_is_recorded_in_the_audit_log() {
+        use kiseki_audit::store::{AuditLog, AuditOps, AuditQuery};
+
+        let audit = Arc::new(AuditLog::new());
+        let svc = StorageAdminGrpc::for_tests()
+            .with_audit(Arc::clone(&audit) as Arc<dyn AuditOps + Send + Sync>);
+
+        svc.audit_admin_action("chunk repair of deadbeef accepted".to_owned());
+
+        let events = audit.query(&AuditQuery {
+            tenant_id: None,
+            from: kiseki_common::ids::SequenceNumber(1),
+            limit: 10,
+            event_type: None,
+        });
+        assert_eq!(events.len(), 1, "the admin action should be recorded once");
+        assert_eq!(
+            events[0].event_type,
+            kiseki_audit::event::AuditEventType::AdminAction
+        );
+        assert_eq!(events[0].actor, "storage-admin-rpc");
+        assert!(
+            events[0].description.contains("chunk repair of deadbeef"),
+            "description should name the chunk: {}",
+            events[0].description
+        );
+        // ADR-057 §4: the emitter leaves the timestamp zero and `append`
+        // fills it. If central stamping regresses this catches it here
+        // too — an emission is only useful if the event can be ordered.
+        assert!(
+            events[0].timestamp.wall.millis_since_epoch > 1_600_000_000_000,
+            "append should have stamped the timestamp, got {}",
+            events[0].timestamp.wall.millis_since_epoch
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_action_without_an_audit_log_is_a_no_op() {
+        // `for_tests()` attaches no audit log. Emission must be skipped
+        // rather than panicking or fabricating a sink, so a runtime that
+        // has not wired one still serves admin RPCs.
+        StorageAdminGrpc::for_tests().audit_admin_action("no sink attached".to_owned());
     }
 
     #[tokio::test]
