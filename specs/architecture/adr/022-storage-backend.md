@@ -1,9 +1,27 @@
-# ADR-022: Storage Backend — fjall on Hot Paths, redb on Low-Frequency Stores
+# ADR-022: Storage Backend — fjall
 
-**Status**: Accepted (rev-6 amendment 2026-12-13).
+**Status**: Accepted (rev-7 amendment 2026-12-13).
 **Date**: 2026-04-20 (rev-1 — redb), 2026-05-06 (rev-2 — fjall on
 composition, rev-3 — fjall on the Raft log, rev-4 — fjall on chunk
-+ fragment meta), 2026-12-13 (rev-6 — one fjall database per shard on the single-node log path).
++ fragment meta), **rev-5 — fjall on the small-object store (date
+unrecorded here; see rev-7 §"The rev-5 hole")**, 2026-12-13 (rev-6 —
+one fjall database per shard on the single-node log path), 2026-12-13
+(rev-7 — fjall on the view + tuning stores; redb removed from the
+workspace).
+
+> **The title AND filename changed at rev-7.** The title read "fjall on
+> Hot Paths, redb on Low-Frequency Stores" until the last two redb
+> consumers moved. The file was `022-storage-backend-redb.md`; it is now
+> `022-storage-backend.md` — **engine-neutral on purpose**, so the next
+> backend migration needs no third rename, and so a reader grepping for
+> `redb` no longer lands on a filename implying it is current.
+>
+> A first draft of this amendment kept the old filename, arguing that
+> "~15 documents reference it". **That figure was wrong — the real count
+> was 4**, two of which were this file and its mirror. The two external
+> references (`docs/SUMMARY.md`, `docs/decisions/index.md`) were rewritten
+> with the rename. Recorded because the number was repeated from a report
+> instead of counted — the same defect rev-7 documents elsewhere.
 **Deciders**: Architect + implementer.
 
 ## Context
@@ -593,3 +611,156 @@ rather than by test, and recorded so that status is not lost:
 2. **`truncate_log`, `compact_shard` and `gc_boundary` delegate to the
    in-memory store only** and never touch the persistent log, so GC'd and
    compacted deltas return on restart.
+
+---
+
+## rev-7 amendment (2026-12-13) — fjall on the view + tuning stores; redb removed
+
+### What changed
+
+The last two redb consumers moved to fjall, and the dependency is gone
+from the workspace.
+
+| Store | Pre-rev-7 | Post-rev-7 |
+|---|---|---|
+| Persistent views | `metadata/views.redb` (a redb **file**) | `metadata/views/` (a fjall **directory**) |
+| Tuning parameters (ADR-025) | `tuning/tuning.redb` (a redb **file**) | `tuning/` (the fjall database itself) |
+
+Verified absent, not assumed: `redb::` in `crates/*/src` → 0; any `use
+redb` / `extern crate redb` → 0; a `redb =` key in any `Cargo.toml` → 0;
+`^name = "redb"` in `Cargo.lock` → 0; `cargo tree --workspace -i redb` →
+"did not match any packages".
+
+**Record encoding is unchanged.** Views stay `[1B version][postcard]`,
+tuning stays bare postcard; only the container moved. The view store
+keeps its **own** `VIEW_RECORD_SCHEMA_VERSION`, explicitly *not* the
+shared `kiseki_raft::fjall_log_store::RECORD_SCHEMA_VERSION` — two
+independent formats that happen to both be at 1 today.
+
+### The trigger was not performance
+
+rev-2, rev-3 and rev-4 were throughput fixes with measured lifts. **This
+one is dependency hygiene.** There is no performance argument for it: two
+call sites, a view create/discard or a watermark advance apiece, and no
+measurable lift available. The cost it removes is carrying a second
+embedded storage engine — its CVEs, its lock discipline, its idioms, and
+a second mental model for anyone reading the persistence layer.
+
+### It deliberately overtakes rev-2/3/4, and does not refute them
+
+Those revisions each recorded that the view and tuning stores "stay on
+redb because the cost of migration would not return any measurable
+performance lift" (`:183`, `:392`). **That rationale is still true on its
+own terms** — there is no lift, and rev-7 does not claim one. It is
+overtaken by a *different* cost that those revisions did not weigh: the
+engine itself. Stated plainly here rather than by quietly rewriting those
+sections, because the reasoning was sound for the question it asked.
+
+Note the precedent: **rev-5 already overtook the small-object row in the
+same sections without recording that it had.** That is the failure mode
+this section exists to avoid repeating.
+
+### The rev-5 hole
+
+**rev-5 has no section in this ADR, and had no date-line entry until
+rev-7 added one.** It is cited in ~37 places — including ADR-049's
+integration table and phase-5 plan row, and three BDD step *regexes* that
+embed the string — so the gap is load-bearing, not cosmetic.
+
+What rev-5 was is recorded only in the code it changed
+(`crates/kiseki-chunk/src/small_object_store.rs:2,8,31-32,45,68`): fjall
+on the small-object store, with the path moving from
+`<data_dir>/small/objects.redb` (a redb file) to `<resolved SmallObject
+mount>/kiseki/small-object/` (a fjall directory). The date is not
+recoverable from this document. **The code is the source of truth for
+rev-5; this ADR is not.** Anyone writing the missing section should take
+it from there and from git history, not from this paragraph.
+
+### Durability: loud refusal, per store, typed
+
+Per ADR-004, both stores **refuse to open** while the pre-rev-7 redb file
+is present, with a typed error that names the file, cites ADR-004, and
+states the remediation:
+
+- view — `path.is_file()` (the old path passed directly) **or**
+  `path.with_file_name("views.redb")` exists → `LegacyRedbLayout`
+- tuning — `<dir>/tuning.redb` exists → `TuningStoreError::LegacyRedbLayout`
+
+**Why refusal and not an auto-wipe.** For tuning the quiet failure is not
+a data-loss message but a **config rollback**: `load()` returns `None`
+and the server reverts all eight ADR-025 parameters to defaults while the
+operator's values sit unread on disk. That is precisely what
+`TuningStore`'s "loaded values rehydrate on boot" contract promises not
+to do, and an auto-wipe would make it permanent. For views, deletion is
+cheap but not free — the bootstrap protocol view is re-installed from
+deterministic ids, but client-created descriptors must be re-created — so
+the choice belongs to the operator.
+
+**Why no layout marker, unlike rev-6.** rev-6 needed
+`PersistentShardStore::reject_legacy_layout` and a marker file because
+old and new layouts were *both fjall directories*, indistinguishable
+without a marker we own. Here the legacy artefact is a **file** at a
+**different path**, and `views.redb` / `tuning.redb` are names *this
+project chose* in `runtime.rs` — not redb internals. The check already
+keys on something we own, so it reuses rev-6's shape (refuse, cite
+ADR-004, name the remediation) without the marker.
+
+### Rollback
+
+`git revert`. The redb implementations (~210 LOC view, ~90 LOC tuning)
+are in git history. **There is no migration tool** — an operator with a
+pre-rev-7 data directory either reverts or deletes the two files and
+accepts the losses named above.
+
+### Statements elsewhere in this ADR that rev-7 makes historical
+
+These are rev-1 prose and should be read as history, not current state:
+
+- `:22` "Use **redb** v2 for all structured persistent storage"
+- the `:25-33` "What redb handles" table, including `view_wm`,
+  `sm_snapshot`, `chunk_meta` and `device_alloc`
+- `:108` "No LSM-tree compaction complexity" — **every** store is an LSM
+  now; the trade this bullet declined was taken, incrementally, across
+  rev-2 through rev-7
+
+### Corrections this revision records
+
+- **`deny.toml`'s `thiserror@1` skip was never about redb.** `redb
+  4.1.0`'s only dependency was `libc`. The skip is still required;
+  `thiserror@1` arrives via `protobuf` ← `prometheus`. Attribution
+  corrected in `deny.toml` with the two verifying commands in the
+  comment, so the next reader does not re-derive it.
+- **`ViewStorage`'s trait doc was false in the implementation it
+  documented.** It claimed last-applied-seq was "persisted in the same
+  redb transaction as the view writes" — the redb impl committed `put`
+  and `set_last_applied_seq` in **separate** transactions. Harmless
+  today, because no production caller uses either method; it would have
+  been a silent I-CP1 hole the moment a view hydrator was wired. Comment
+  replaced with the truth.
+- **`kiseki-block`'s I-C8 comment claimed a redb journal that never
+  existed** — `journal.rs` is and always was a JSON WAL at
+  `journal.json`.
+- **`runtime.rs` carried a live test asserting redb paths** —
+  `canonical_store_paths()` hard-coded `small/objects.redb` and asserted
+  `extension() == Some("redb")`. It drifted at **rev-5**, not rev-7,
+  because the list restates `run_main` rather than referencing it, so it
+  only ever checked properties of its own array. Now 7 paths, with the
+  assertion inverted ("every fjall path has no extension; only the chunk
+  device has `.dev`") and the drift named in the doc comment.
+
+### Follow-up this revision does not do
+
+**ADR-040 needs a matching amendment.** Its layout diagrams (`:197`,
+`:209`) and backup procedure (`:416`, `:498`) still name `views.redb` and
+`views.redb.staging`. ADR-040's diagram is a **current-state spec, not
+history**, so unlike the rev-1 prose above it is now simply wrong. Not
+amended here — the earlier ADR wins on its own subject, and changing it
+is its own decision.
+
+Further redb path-rot outside this ADR's scope, listed so it is not
+rediscovered: `docs/admin/configuration.md`, `docs/admin/deployment.md`,
+`docs/admin/backup-recovery.md`, `docs/operations/troubleshooting.md`
+(these are **commands an operator would run** that now return "No such
+file"), `docs/api/environment.md`, and in the spec layer
+`specs/architecture/module-graph.md:123` and
+`specs/architecture/enforcement-map.md:366-367`.

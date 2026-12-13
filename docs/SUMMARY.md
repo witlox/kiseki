@@ -86,7 +86,7 @@
   - [ADR-019: Gateway Deployment Model](decisions/adr/019-gateway-deployment-model.md)
   - [ADR-020: Workflow Advisory](decisions/adr/020-workflow-advisory.md)
   - [ADR-021: Advisory Architecture](decisions/adr/021-advisory-architecture.md)
-  - [ADR-022: Storage Backend redb](decisions/adr/022-storage-backend-redb.md)
+  - [ADR-022: Storage Backend fjall](decisions/adr/022-storage-backend.md)
   - [ADR-023: Protocol RFC Compliance](decisions/adr/023-protocol-rfc-compliance.md)
   - [ADR-024: Device Management](decisions/adr/024-device-management-and-capacity.md)
   - [ADR-025: Storage Admin API](decisions/adr/025-storage-admin-api.md)
