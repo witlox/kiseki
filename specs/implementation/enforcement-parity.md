@@ -1,5 +1,24 @@
 # Implementation plan: enforcement parity (proven = specified = enforced)
 
+> **PRIORITY CHANGED, 2026-12-13 — read before picking up this programme.**
+> The user redirected: **perf gates first, and never losing data.** Those are
+> the system's premise; enforcement parity is secondary to them. This document
+> stays the record of what was decided and measured, and Phase 18 plus the 22c
+> row audit remain live work — but new effort goes to the two gate classes
+> below until that changes.
+>
+> | Premise | Gate today | State |
+> |---|---|---|
+> | Performance | `make perf-gate` (`Makefile:201`) | **Not in CI** — zero matches in `.github/workflows/`. Relative gate (current tree vs pinned sha), so a stale pin makes it pass *trivially*: the pin `e00c9e5` predates `88d9d53` (#226) and `ea0b070` (#269), so giving those gains back still clears `min_ratio`. |
+> | Performance | per-layer probes | `crates/kiseki-raft/tests/fsync_isolation.rs` landed 2026-12-13 (`8b43f2f`) — first isolation numbers. In Tier 1. |
+> | Performance | `hot-path-trace` spans | Compiled by **no** CI lane; default-off feature, so a stock binary emits nothing. |
+> | Never lose data | shard restart survival | The 2026-12-13 sequence-collision fix (`0c759a6`) was a live data-loss defect no gate would have caught. Its tests are in-module in `persistent_store.rs`. |
+> | Never lose data | Tier 3 e2e | 79 tests, **not run since 2026-05-05**, when the suite held 31. Unmeasured. |
+>
+> Order of work: measure the gate (run it), ratchet the pin with the measured
+> ratio in the commit, then make it gate. Do not bump a pin without running it
+> — that is the defect this programme exists to remove.
+
 **Status**: Planned.
 **Date opened**: 2026-12-12.
 **Predecessor**: `specs/implementation/post-2026-05-03-sweep.md` (Phase 17 follow-ups).
@@ -1852,3 +1871,219 @@ on the ack path; relaxing it to this floor is the open write-perf work.)" is
 async-eligible surfaces — no capability gate"). That note describes an
 implementation that no longer exists, so here the *spec* is what needs
 amending, deliberately, not the code.
+
+## The `docs/decisions/adr/` mirror is 27 % divergent from `specs/architecture/adr/`
+
+Found while landing the ADR-022 rev-6 amendment (per-shard Raft log
+databases), measured rather than estimated:
+
+```
+identical at HEAD : 38
+DIVERGENT         : 14
+missing from docs : 0
+```
+
+Divergent: ADR-005, 008, 013, 014, **022**, 023, 024, 026, 029, 030, 032,
+038, 040, 042.
+
+ADR-022 was the worst case found: its mirror was still at **rev-1**, titled
+"Storage Backend — redb (Pure Rust)", status `Accepted`, dated 2026-04-20 —
+missing rev-2 (fjall on the composition path), rev-3 (fjall on the Raft log)
+and rev-4 (fjall on chunk + fragment meta) in their entirety. A reader of the
+`docs/` tree would conclude the system stores everything in redb. It does
+not: real `redb::` use is down to three files — `kiseki-view`'s
+`PersistentRedbStorage` (wired at `crates/kiseki-server/src/runtime.rs:2128`)
+and `kiseki-server/src/tuning.rs`'s `tuning_params` table.
+
+**Only ADR-022 was synced** — the file this tranche touched, brought from
+rev-1 to rev-6 in one copy. The other 13 are left divergent deliberately
+rather than fixed in passing: each needs a read to establish which side is
+right, and under the layer-precedence rule
+(`.claude/roles/architect.md`) specs are ground truth, so a blind copy would
+be asserting that without having checked.
+
+**Open question for the architect, not decided here:** a hand-maintained
+mirror that is 27 % divergent is not being maintained. Either it is generated
+from `specs/architecture/adr/` by a `make` target with a CI check that the
+trees match, or the duplication should end. Recording the measurement so the
+decision is taken on evidence.
+
+Related: ADR-022 rev-5 (the `SmallObjectStore` fjall swap) is cited by
+ADR-049 §5 and by `crates/kiseki-chunk/src/small_object_store.rs` but has no
+section in ADR-022 in either tree. Noted, not closed.
+
+## Tier 2 is not green on `main` — measured 2026-12-13, three runs
+
+`CLAUDE.md:15` says "BDD acceptance: 321 scenarios. CI green: 320 pass +
+1 `@flaky`". Both numbers are wrong. The suite runs **370 scenarios**, and
+a clean `main` worktree at `62e1f71` fails two of them.
+
+Three `make test-slow` runs, one of them a `git worktree` at `main` with
+the shard-key change absent:
+
+| Scenario | loaded (branch) | quiet (branch) | **main** |
+|---|---|---|---|
+| GH #99 — 2 of 6 shards never elect a leader (`multi-node-raft.feature:608`) | ✘ | ✘ | **✘** |
+| Write latency within SLO (`:273`) | ✘ | pass | pass |
+| Split boundary is the 256-bit midpoint (`:554`) | pass | ✘ | pass |
+| Native client dial (`native-gateway.feature:20`) | ✘ | ✘ | pass |
+| Writes resume after quorum restored (`:70`) | pass | pass | **✘** |
+
+Two conclusions, and one thing deliberately left unresolved:
+
+1. **GH #99 is deterministic and pre-existing** — 3/3 runs, including
+   main. Its panic names the mechanism: the control-plane apply hook
+   registers each shard's Raft group on every node, but the assigned
+   leader never calls `initialize_membership`, so the groups sit as
+   empty-membership learners that can never elect or accept a write.
+   That is a real unbuilt path, not a flake.
+2. **The rest of the suite is environment-flaky at ~2-3 failures per
+   run**, with a rotating cast — main produced a failure neither branch
+   run did. None of the five is tagged `@flaky`, so none gets the two
+   retries `acceptance.rs:781`'s `retry_filter` grants.
+3. **Not resolved:** the native-dial failure appeared in 2/2 branch runs
+   and 0/1 main runs. That is too little evidence to attribute to the
+   shard-key change and too much to dismiss. Settling it needs n≥3 per
+   side, which was not run.
+
+The first conclusion is the one that matters for this programme: a Tier 2
+gate that is red on main cannot gate anything, and a `CLAUDE.md` line
+claiming it is green is precisely the defect class these files exist to
+prevent. The count was stale by 49 scenarios.
+
+## 13 of 52 ADR mirrors disagree with ground truth (2026-12-13)
+
+`specs/architecture/adr/` and `docs/decisions/adr/` are **hand-maintained
+copies** — no Makefile target, no script syncs them. Measured today:
+
+```
+005 008 013 014 023 024 026 029 030 032 038 040 042
+```
+
+Found while amending ADR-029, whose `docs/` copy never received the
+**2026-05-04 sync-cadence amendment** — 17 lines covering group commit,
+`KISEKI_CHUNK_FLUSH_INTERVAL_MS`, and why `DirectAligned` under `O_DSYNC`
+makes group commit a no-op. So the published mirror of a durability ADR is
+missing the amendment that defines its durability window, and the two
+copies' I/O-strategy tables have different columns.
+
+**RESOLVED same day.** Two corrections to the paragraph above, both of
+which I had wrong when I wrote it:
+
+1. **"The mirror is the stale one" was false in one case, and it was the
+   one that mattered.** ADR-008's accepted **Rev 2** (2026-05-15, per-shard
+   leader exposure) existed ONLY in `docs/`; `specs/architecture/adr/008`
+   was a 46-line stub. For that decision the mirror was authoritative and
+   the source incomplete. Merged into `specs/` (46 -> 230 lines). A bulk
+   `cp specs -> docs` done without checking would have destroyed it.
+2. **"13 files is its own change" undersold how cheap it was.** Reading the
+   other 12 took one pass: all are cases where `specs/` holds a later
+   rewrite. One further detail was recovered rather than overwritten —
+   `docs/038`'s rev-2 status line named the shipped modules and feature
+   file where `specs/` said only "code fully shipped"; that is now a line
+   in specs/038's revision history.
+
+Fixed with `make docs-sync` (one-way, specs -> docs) plus
+`verification/adr-mirror.py` in `make check`. Byte equality, **no
+allowlist** — a per-file exemption is how 13 files drifted. Copy rather
+than symlink because `book.toml` sets `src = "docs"` and CI runs `mdbook
+build`; symlink traversal could not be verified locally (no mdbook here),
+so it would have been an unverifiable change to a CI-gated path.
+
+Two negative controls pass: a hand-edited mirror fails, and a published
+ADR with no source fails with a warning to READ IT BEFORE DELETING —
+the ADR-008 shape, encoded in the gate rather than left as a lesson.
+
+Also stale in the paragraph above, now checked: the plan's "two ADR-049s,
+`049-bdd-impact-survey.md` absent from the mirror (53 vs 54)" no longer
+holds. Only `049-cluster-device-inventory-and-metadata-placement.md`
+exists, and filename parity is exact at 52/52 — so the ADR-hygiene item
+recorded as blocking Phase 20a is already closed.
+
+## Two more gates that do not gate, and one doc/tracker contradiction (2026-12-13)
+
+Found while auditing `docs/performance/*.md`. Both are the programme's own
+thesis in places the plan does not look: **a gate that runs is not a gate
+that gates**, and neither of these even runs.
+
+### `make perf-gate` is not in CI, and its floor is below the measured state
+
+- The target exists (`Makefile:201`) and `scripts/perf-gate.sh` implements
+  what `docs/performance/perf-gate-baseline.toml` describes.
+- `grep -rln 'perf-gate' .github/workflows/` → **zero matches**. It is a
+  manual pre-merge convention, so nothing fails when it is skipped.
+- The pin is stale **by the file's own rule** ("bump `pin` whenever a
+  deliberate perf change lands"). `e00c9e5` is still an ancestor of `main`
+  so the gate still builds, but two deliberate perf changes landed after
+  it: `88d9d53` (#226, cut ingress per-op occupancy) and `ea0b070` (#269,
+  epoch-partitioned intent store, +42 % sustained). 80 commits, six months.
+- **Consequence:** the floor now sits below the measured state, so a
+  regression that gives back #226's and #269's gains passes.
+- Not fixed here. Bumping the pin honestly requires *running* the gate and
+  recording the measured ratio in the bump commit — which needs a build and
+  a local 3-node harness. Writing a new pin without that measurement is the
+  exact defect this programme exists to remove.
+
+### `hot-path-trace` is compiled by no CI lane
+
+Recorded already in `specs/escalations/2026-08-27-write-path-to-half-read.md`;
+repeated here because it is the same class. The `pif.*` sub-spans exist but
+are behind a default-off cargo feature, so a stock release binary emits
+nothing and no lane proves the macros still compile.
+
+### `#128` — the docs and the tracker disagree
+
+`docs/performance/README.md` and `roadmap.md` both assert #128 (NFSv3 mount
+on a multi-node cluster) is fixed. `gh issue view 128` → **OPEN**, titled
+"NFSv3 mount fails on multi-node cluster (showmount RPC 'Unable to
+receive')". Marked unreconciled in all three places rather than guessed at;
+resolving it needs a live multi-node NFSv3 mount, which is Tier 3 work.
+
+### Also found: two incompatible `W`-series
+
+`roadmap.md` runs W1–W7. The dated snapshot record runs a *different* W7
+plus W8–W12 (W8 = roadmap's W1 renumbered; W11, W12 landed). **W8–W12
+appear nowhere in `roadmap.md`** — three landed write-path levers absent
+from the gap-and-plan document, and `W5` names two different items inside
+one file. A ledger table now covers all of them in `roadmap.md`, with a
+"do not add a W13" note. `W10` exists in neither series.
+
+## Cluster scaling is blocked by an unimplemented invariant (2026-12-13)
+
+Escalation filed:
+[`specs/escalations/2026-12-13-cluster-idle-under-full-load-rf-n.md`](../escalations/2026-12-13-cluster-idle-under-full-load-rf-n.md).
+
+Measuring the write path for the perf programme turned up a parity defect of
+the exact shape this programme exists to find, on the scaling axis rather
+than the proof axis.
+
+**I-N3 specifies RF=3 per shard and is marked "Spec-only (ADR-035)". The
+code gives every shard the entire cluster as voters**
+(`runtime.rs:865-866` → `raft_shard_store.rs:1137` →
+`openraft_store.rs:316-325`), and no production code ever changes a voter
+set — every `change_membership` / `add_learner` / `remove_voter` in the tree
+is test-only.
+
+Consequences, one measured and one structural:
+
+- Under load the cluster runs at **0.28 cores and ~72 % off-CPU**; nothing
+  is saturated. It is blocked, not busy.
+- Aggregate write throughput is `B·N·D/RF`, which at `RF = N` collapses to
+  the constant `B·D`. **Adding nodes cannot raise it** — each node brings
+  one device of capacity and one more fsync per shard round, and the two
+  cancel. At RF=3 the same expression is linear in N.
+
+So one root cause blocks two specified behaviours: write scaling, and
+ADR-035's drain replacement step (which requires a node *outside* a shard's
+voter set — unsatisfiable when every node is in every set).
+
+**It also reclassifies the perf work.** The unexplained ~424 ms of the
+449 ms round is an efficiency defect, not the blocker: with RF=3 the
+existing 64-shard fanout clears the audited 100 k floor at today's round
+latency. The programme has been optimising per-shard latency while the
+scaling axis was blocked. Priority stated in the escalation: RF=3 placement
+over the 424 ms RCA, with a measurement (round latency vs node count vs
+shard count) to precede either.
+
+Not actioned here — this is a measurement and a filing, no code change.
+

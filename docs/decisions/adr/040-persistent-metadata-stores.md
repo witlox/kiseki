@@ -34,6 +34,104 @@ ADR-036 (LogOps shard management)
     in-memory.
   - F-8..F-17 acknowledged as Medium / Low — addressed inline
     during implementation review (auditor + post-impl adversary).
+- **rev 3** (2026-05-05): write-behind queue amendment for the S3
+  / FUSE hot path. The 2026-05-05 single-host profile run measured
+  S3 mixed at 35–40 % of the May-3 baseline (3 370 op/s vs
+  8 470 op/s) — flamegraph attributed the regression to the per-
+  write redb write-transaction added by rev 1/2. See §"Write-
+  behind amendment" below; pattern mirrors the chunk-store
+  group-commit fix from `681de37` and the I-L5 amendment.
+- **rev 4** (2026-05-06): rev-3's write-behind queue is **deleted**.
+  The composition path moved off redb to fjall per ADR-022 rev-2;
+  fjall's LSM memtable + WAL is what the rev-3 queue was emulating.
+  A 2026-05-06 single-host profile measurement showed
+  put-heavy lift from ~18 k op/s to 36 324 op/s and mixed lift from
+  ~28 k op/s to 47 933 op/s. Throughout this ADR, read every
+  occurrence of "redb" / "redb txn" / "redb commit" in the
+  composition context as "the persistent composition backend"
+  (currently fjall, ADR-022 §"Rev-2 amendment"). The trait, the
+  encoding, the I-CP1 / I-CP6 invariants, the
+  metric surface, and the namespace/multipart memory placement
+  (§D11) are unchanged. The write-behind amendment below is
+  retained for archaeology only — its overlay/drainer/fsync
+  triple is replaced by fjall's native memtable + `PersistMode`
+  knob.
+
+## Write-behind amendment (rev 3, 2026-05-05)
+
+**Problem.** rev 1/2 puts `CompositionStore::create` and
+`bind_name` on the synchronous redb write-transaction path. Even
+under `KISEKI_COMPOSITION_FLUSH_INTERVAL_MS` (which only switches
+durability from `Immediate` to `None`), redb's single-writer lock
+serializes every PUT through one txn-commit per op, costing
+~2-3 ms per op at c=16 — measured as a 60 % S3 throughput regression
+vs. the in-memory baseline.
+
+**Decision.** Composition writes adopt the same write-behind
+pattern the chunk store uses (commit `681de37`):
+
+1. **In-memory overlay first.** `PersistentRedbStorage` keeps a
+   `parking_lot::RwLock<HashMap<CompositionId, CompositionRecord>>`
+   overlay (and the analogous map for `name_index`). Every
+   `put` / `bind_name` updates the overlay synchronously and
+   enqueues the change on a bounded `tokio::sync::mpsc` channel.
+   The op returns as soon as the overlay is updated — no redb
+   write-transaction on the hot path.
+2. **Reads check overlay → redb.** `get` / `lookup_name` do a
+   read-lock on the overlay first; on miss, fall through to redb.
+   This preserves read-after-write for any client that reads its
+   own write through the same node, including the S3-PUT-then-GET
+   case the smoke test exercises.
+3. **Background drainer flushes batches.** A single async task
+   drains the channel, batches up to `N` ops, and commits one
+   redb write-transaction per batch. The batch boundary is the
+   smaller of `KISEKI_COMPOSITION_FLUSH_INTERVAL_MS` (default 100)
+   and a max-batch size (default 1024). After commit, the drainer
+   removes the just-flushed entries from the overlay.
+4. **`fsync_pending` hook still works.** The existing
+   `register_fsync_hook` path now drains the queue *and* fsyncs
+   redb, so POSIX `fsync(2)` from FUSE / NFS clients gets
+   correct durability semantics without waiting for the periodic
+   tick. (Same hook contract as today; the implementation just
+   has more to flush.)
+
+**Source-of-truth model unchanged.** Composition state is
+authoritatively held in the raft log; redb is a cache for fast
+restart hydration. A single-node hard crash that loses queued-but-
+not-flushed entries is recovered by raft-log replay on rejoin
+(same recovery path as a corrupt or missing
+`compositions.redb` — already specified in §D5/D6).
+
+**Read-path consistency.** The overlay is the *primary* state
+during the in-flight window. Reads MUST consult the overlay
+before redb; the `RwLock` read path is uncontended for the common
+case. New invariant **I-CP9**: every `get` and `lookup_name` reads
+overlay-then-redb in that order, and every `put` / `bind_name`
+inserts into the overlay *before* enqueuing for the drainer.
+Violating this ordering re-introduces the read-after-write race.
+
+**Loss windows.** Same as chunk-store group commit (I-L5): a
+single-node hard reset within `KISEKI_COMPOSITION_FLUSH_INTERVAL_MS`
+of an unflushed write loses the local copy on that node only.
+Multi-node R-3 / EC-4+2 + scrub recover via raft-log replay on
+rejoin. Operators with stricter requirements set the interval to
+0 to fall back to the rev-1/2 synchronous path.
+
+**Knobs (env vars unchanged).**
+
+- `KISEKI_COMPOSITION_FLUSH_INTERVAL_MS` (default `100`): batch
+  flush cadence. `0` disables the queue and uses
+  `Durability::Immediate` per write (rev-1/2 behavior).
+- New: `KISEKI_COMPOSITION_QUEUE_MAX` (default `4096`): bounded
+  queue capacity. Backpressure once full — writers block until
+  the drainer commits a batch.
+
+**Out of scope for this amendment.** Multi-tenant queue
+isolation. The drainer is global per node; a noisy tenant can
+delay another tenant's flush. Re-evaluate if telemetry shows
+queue saturation in practice. Raft-side composition replication
+is also unaffected — this amendment only changes the redb-cache
+write path on the leader.
 
 ## Problem
 
@@ -326,22 +424,63 @@ A separate ADR ratifies the bundle format + transfer protocol when
 log compaction is enabled. That ADR is **not** ADR-040; it's a
 sibling that depends on this one.
 
-**D6.3 Self-defense — gap detection without a new `LogOps` API.**
+**D6.3 Self-defense — gap detection via `earliest_visible_seq`.**
 
-The hydrator detects compaction by inspecting the deltas it
-receives, not by querying the log's earliest visible sequence
-directly. (Adversary finding F-3: `LogOps` exposes no
-`earliest_visible_seq` and adding one is more API surface than
-this case justifies.) The detection rule:
+> Amended 2026-05-19 (issue #87). The original §D6.3 used
+> `shard_health.tip > last_applied` as the empty-deltas gap
+> proxy and explicitly rejected adding an
+> `earliest_visible_seq` API as "more surface than this case
+> justifies" (adversary finding F-3). Production incident
+> 2026-05-19 (default-profile GCP cluster, 6 storage nodes)
+> proved that proxy is unsound: `tip` advances on every
+> `append_delta` AND on `install_snapshot` (state_machine.rs:589
+> sets `inner.tip = snap.tip` then replaces `inner.deltas`).
+> A follower receiving a compacted snapshot, OR any node where
+> a freshly-provisioned shard sits idle while sibling shards
+> emit deltas, can observe `tip > 0 && deltas.is_empty()`
+> from a benign state. The proxy fired on those benign states,
+> the halt persisted, and the node-global halt flag (storage.rs:
+> 291–293, see I-CP5b) propagated to every reader → cluster-wide
+> read outage. The corrected rule positively distinguishes
+> "compaction GC'd entries we hadn't read" from every other
+> source of `tip` advance.
+
+The hydrator detects compaction by reading the **earliest
+sequence still visible to the log**, not by inferring it from
+`tip`. The trait `LogOps` gains:
+
+```rust
+async fn earliest_visible_seq(
+    &self,
+    shard_id: ShardId,
+) -> Result<SequenceNumber, LogError>;
+```
+
+For an `OpenRaftLogStore`-backed shard this is
+`inner.deltas.first().map(|d| d.header.sequence).unwrap_or(SequenceNumber(0))`
+— i.e., the actual lowest sequence still in the state-machine
+view, after any truncate/compact. `SequenceNumber(0)` means
+"no deltas have been seen (or all GC'd)" and is treated as
+"no compaction yet."
 
 After `read_deltas(from = last_applied + 1, to = last_applied + 1000)`:
 
 | Response | Meaning | Action |
 |---|---|---|
 | Non-empty, first delta's `sequence == last_applied + 1` | Normal advance — no gap. | Apply per §D5.1. |
-| Non-empty, first delta's `sequence > last_applied + 1` | **Gap.** Compaction has eaten the deltas in between. | **Halt mode** (see below). |
-| Empty AND `shard_health(shard).tip > last_applied` | **Gap.** Tip is past us but no deltas are visible — they were compacted. | **Halt mode**. |
-| Empty AND `tip <= last_applied` | Steady state — no new deltas yet. | Sleep until next poll. |
+| Non-empty, first delta's `sequence > last_applied + 1` | **Gap** — positive evidence: a delta exists at `sequence = S` but `S > last_applied + 1`, so the entries in `(last_applied, S)` are not in the visible window. | **Halt mode** (see below). |
+| Empty AND `earliest_visible_seq > last_applied + 1` | **Gap** — positive evidence: the log's lowest visible sequence is past our expected next, so the entries we wanted have been GC'd. | **Halt mode**. |
+| Empty AND `earliest_visible_seq <= last_applied + 1` | Steady state. `tip` may be `> last_applied` (snapshot install in flight; fresh shard; transient race between `append_delta_inner`'s `tip++` and `deltas.push`); the hydrator's view will converge on the next poll. **Not a halt condition.** | Sleep until next poll. |
+| Empty AND `earliest_visible_seq` query failed | Transient log error. | Sleep until next poll. |
+
+The asymmetry between the second and third rows is the load-
+bearing claim: a non-empty response with a skipped sequence is
+positive evidence of compaction (we *see* sequence S without
+seeing S-1). An empty response with `earliest_visible_seq` past
+us is also positive evidence (the log itself says S-1 is gone).
+An empty response with `earliest_visible_seq <= last_applied+1`
+is *not* positive evidence — it's consistent with any number of
+benign states, so the hydrator just waits.
 
 **Halt mode**: the hydrator emits one `tracing::error!` per minute
 (throttled — don't spam the log), sets the
@@ -629,6 +768,19 @@ the implementation lands, then `Confirmed`):
   under persistence, the hydrator must distinguish so a transient
   upstream condition (e.g. namespace not yet replicated to this
   node) doesn't permanently lose deltas.
+
+- **I-CP9** (rev 3, 2026-05-05): When the persistent
+  `CompositionStore` runs in write-behind mode (any non-zero
+  `KISEKI_COMPOSITION_FLUSH_INTERVAL_MS`), every `put` /
+  `bind_name` MUST insert into the in-memory overlay *before*
+  enqueuing the change for the redb drainer, and every `get` /
+  `lookup_name` MUST consult the overlay before falling through
+  to redb. Violating this ordering re-introduces the read-after-
+  write race that the rev-1/2 synchronous path implicitly
+  prevented. Enforcement: a single `apply_overlay` helper is the
+  only mutation entrypoint; tests assert that a `put` followed by
+  a `get` on the same handle returns the just-written value even
+  while the drainer queue is non-empty.
 
 ## Alternatives considered
 

@@ -101,7 +101,7 @@ impl ShardState {
 ///
 /// Any single dimension exceeding its ceiling forces a mandatory split.
 /// The inline threshold determines whether small-file content is stored
-/// in `small/objects.redb` (metadata tier) or as a chunk extent on a
+/// in `small/objects` (metadata tier) or as a chunk extent on a
 /// raw block device (data tier). See I-SF1, I-L9.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ShardConfig {
@@ -112,7 +112,7 @@ pub struct ShardConfig {
     /// Inline data threshold in bytes (ADR-030, I-SF1).
     ///
     /// Files with encrypted payload <= this size are stored inline
-    /// in `small/objects.redb`. Files above go to chunk block devices.
+    /// in `small/objects`. Files above go to chunk block devices.
     /// Dynamic: computed from cluster topology, clamped to
     /// `[inline_floor, inline_ceiling]`. Changes are prospective only (I-L9).
     pub inline_threshold_bytes: u64,

@@ -30,7 +30,7 @@ All architectural decisions are recorded as ADRs in
 | [ADR-019](adr/019-gateway-deployment-model.md) | Gateway Deployment Model | Accepted |
 | [ADR-020](adr/020-workflow-advisory.md) | Workflow Advisory & Client Telemetry | Accepted |
 | [ADR-021](adr/021-advisory-architecture.md) | Workflow Advisory Architecture | Accepted |
-| [ADR-022](adr/022-storage-backend-redb.md) | Storage Backend -- redb (Pure Rust) | Accepted |
+| [ADR-022](adr/022-storage-backend.md) | Storage Backend -- fjall (Pure Rust) | Accepted |
 | [ADR-023](adr/023-protocol-rfc-compliance.md) | Protocol RFC Compliance Scope | Accepted |
 | [ADR-024](adr/024-device-management-and-capacity.md) | Device Management, Storage Tiers, and Capacity Thresholds | Accepted |
 | [ADR-025](adr/025-storage-admin-api.md) | Storage Administration API | Accepted |
@@ -95,7 +95,7 @@ What else was evaluated and why it was rejected.
 ### Language and architecture
 - ADR-001: Pure Rust (no Mochi dependency)
 - ADR-027: Single-language Rust (Go control plane replaced)
-- ADR-022: redb as storage backend (pure Rust, no RocksDB)
+- ADR-022: fjall as storage backend (pure Rust, no RocksDB; redb removed at rev-7)
 
 ### Encryption
 - ADR-002: Two-layer encryption model (system DEK + tenant KEK)

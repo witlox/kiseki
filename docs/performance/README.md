@@ -5,11 +5,37 @@ Time-series record of every matrix run lives in
 [`specs/performance/`](https://github.com/witlox/kiseki/blob/main/specs/performance/INDEX.md) — those
 files are immutable snapshots, this file moves with HEAD.
 
+> ## ⚠ This file's snapshots stop at 2026-05-28. They are not the latest.
+>
+> Re-checked 2026-12-13. The newest run in
+> [`specs/performance/`](../../specs/performance/INDEX.md) is
+> **2026-06-10**, and eleven runs landed between that date and the
+> "Latest snapshot" heading below. Current measured state, `default`
+> profile (6 × `c3-standard-22-lssd` + 3 × `c3-standard-22`,
+> europe-west1-b):
+>
+> | Op | Measured | Run |
+> |---|---:|---|
+> | native PUT 4 KiB (conn1 × 3) | **22 275 op/s** · p99 132 ms | 2026-06-10, main `41b23b5` |
+> | native GET (get-heavy conc16 × 3) | **296 808 op/s** · p99 ~240 µs | 2026-06-10, main `41b23b5` |
+> | 4 KB write IOPS, fresh / at 3.8 M objects | 27.9 k / 15.1 k op/s | 2026-06-11, main `896433a`, 18 shards |
+> | 4 KB read IOPS, settled | 275 k op/s | 2026-06-11, main `896433a` |
+>
+> **Bulk bandwidth (S3 / NFS / pNFS / FUSE) has NOT been re-measured
+> since 2026-05-28** and everything below about it is May-era. The
+> current binders are `intent_fan_inner` ≡ `pif.total` **12.0 ms** and
+> `composition_record` **13.5 ms**; see
+> [`specs/escalations/2026-08-27-write-path-to-half-read.md`](../../specs/escalations/2026-08-27-write-path-to-half-read.md).
+
 > **Gap + plan:** [`roadmap.md`](roadmap.md) is the gap-analysis layer —
 > where each protocol sits vs [`targets.md`](targets.md) on the 6-node
-> `default` profile and the prioritised work to close it. TL;DR: writes
-> are commit-bound (~250 op/s, one Raft round per write — #126);
-> batched commit (W1) is the one lever that matters. Reads scale.
+> `default` profile and the prioritised work to close it.
+> ~~TL;DR: writes are commit-bound (~250 op/s, one Raft round per write
+> — #126); batched commit (W1) is the one lever that matters.~~
+> **STALE:** W1 (batched commit) was built and **rejected** 2026-05-29 —
+> openraft already batches and the round is ~1 ms, not 35 ms. Writes
+> reached 22 275 op/s *without* it. Read `roadmap.md`'s banner, not its
+> TL;DR. Reads scale (296 808 op/s measured).
 >
 > **Competitive baseline:**
 > [`competitive-targets.md`](competitive-targets.md) — back-of-napkin
@@ -21,9 +47,11 @@ files are immutable snapshots, this file moves with HEAD.
 >
 > **Post-#116 correction:** the 2026-05-28 snapshot below predates the
 > #116 merge. #127 (FUSE/NFS/pNFS read-by-name) and #130 (NFSv3 write)
-> are now **fixed + verified live**; #128 (NFSv3 mount) fixed. The
-> functional blockers in that table are resolved — see the matrix
-> snapshot RUN 3 and `roadmap.md`.
+> are now **fixed + verified live** — both CLOSED 2026-05-28.
+> ~~#128 (NFSv3 mount) fixed.~~ **Not confirmed:** `gh issue view 128`
+> returns **OPEN** as of 2026-12-13. Either the fix landed and the issue
+> was never closed, or this claim was never verified. Do not repeat it
+> without a live mount.
 
 > Operators tuning a deployment for throughput should also read
 > [`docs/operations/durability.md`](../operations/durability.md) —
@@ -31,7 +59,45 @@ files are immutable snapshots, this file moves with HEAD.
 > throughput, and the matrix in that doc spells out the loss
 > windows under each failure mode.
 
-## Latest snapshot — 2026-05-28 (GCP `default`, full protocol matrix / PR #116)
+> ### The newest run predates a default-on fix to the biggest write-path arm
+>
+> **Measured 2026-12-13.** The newest *GCP* run is **2026-06-10**. The
+> pipelined committer drain landed **2026-06-11** — `1c8ae68` (#230),
+> `96fb901`, `5317a36` (#253) — and `DEFAULT_PIPELINE_DEPTH = 2`
+> (`committer_pipeline.rs:99`), so it is **ON in every build since**.
+> `KISEKI_COMMITTER_PIPELINE_DEPTH=0` opts back into the legacy serial drain.
+>
+> So the two figures quoted as the current write-path binders —
+> `intent_fan_inner` **12.0 ms** and `composition_record` **13.5 ms** — are
+> both pre-fix by one day.
+>
+> **A local 3-node probe has since measured the fix**
+> ([`2026-12-13`](../../specs/performance/2026-12-13-local-3node-committer-probe.md)):
+> pipelining is worth **+42 % at depth 2 and +73 % at depth 3** on the full
+> drain path (30.7k → 43.7k → 53.3k intents/s/shard). That is a loopback
+> number on three co-located nodes, so it bounds the non-networked floor
+> only — it does not give a post-fix `pif.total`.
+>
+> **Why that specifically matters for the intent fan.** The `pif.*`
+> decomposition exports and partitions cleanly (verified 2026-12-13,
+> `crates/kiseki-log/tests/hot_path_pif_spans.rs`: `pif.total` ≈
+> `enqueue_wait` + `flush_total`, 95.7 %), and `enqueue_wait` dominated at
+> ~80 %. `enqueue_wait` is time waiting for the flusher to take the batch —
+> i.e. queue wait behind the committer drain, whose round the 2026-06-10 GCP
+> run measured at **449 ms** per ~608-intent batch, serial. Pipelining is
+> precisely the fix for that wait, measured locally at **+33 % (depth 2)** to
+> **+47 %** on the full drain path, and the header of
+> `committer_pipeline.rs` argues the GCP lift is strictly larger because
+> those rounds are latency-dominated rather than CPU-bound.
+>
+> **This cannot be closed locally.** The 449 ms is replication RTT +
+> follower fsync + apply queue; the same 608-intent round costs 4.29 ms on
+> 3-node loopback release, ~105× less. Only a GCP run (`infra/gcp`,
+> `default` profile) settles it. Until then treat every write-path binder
+> here as **pre-fix and unverified**, not as current state.
+
+
+## ~~Latest~~ Earlier snapshot — 2026-05-28 (GCP `default`, full protocol matrix / PR #116)
 
 6 × `c3-standard-22-lssd` (1.5 TB NVMe each) + 3 × `c3-standard-22` clients, `europe-west1-b`, EC-4+2, rocky9 bins from `feat/115-capacity-tiering` (includes the #124 FUSE fix). Full breakdown in [`specs/performance/2026-05-28-gcp-matrix.md`](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-05-28-gcp-matrix.md).
 
@@ -94,24 +160,31 @@ Findings → write throughput is commit-bound (per-write forward-to-leader + com
 | FUSE mount + metadata | 2125 ops/s | 1000 × mkdir+create — pre-α |
 | FUSE I/O throughput | (unmeasurable) | GH #37 — fixed in PR #41 (released, not validated on GCP yet) |
 
-### Issues now open (post-evening run)
+### ~~Issues now open (post-evening run)~~ — all four CLOSED 2026-05-15
 
-- **GH [#36](https://github.com/witlox/kiseki/issues/36)** — chunk-store fills after ~200 GB cumulative writes. PR #45 wired the GC plumbing; awaits GCP re-run to confirm on real hardware.
-- **GH [#37](https://github.com/witlox/kiseki/issues/37)** — `kiseki-client mount` direct_io. PR #41 landed `FOPEN_DIRECT_IO`; end-to-end GCP verification deferred (the evening run's EIO is F-1, not #37).
-- **GH [#38](https://github.com/witlox/kiseki/issues/38)** — EC-4+2 fragment cap. PR #43 fixed; not validated on a real 6-node cluster.
-- **GH [#39](https://github.com/witlox/kiseki/issues/39)** — io_uring backend. PR #42 + follow-up wiring landed; runtime toggle not exercised on GCP yet.
-- **F-1** (new, file as bug) — Composition hydrator backlog saturates write path under sustained load. Symptom: NFS / FUSE / S3 writes all stall after a ~30-second burst.
-- **F-2** (new, file as bug) — FUSE `create()` defaults to RO; `--read-write` should be the default OR the daemon should log the RO posture loudly.
+Re-checked 2026-12-13 with `gh issue view`. **None of these is an open
+blocker.** Kept as the record of what the 2026-05-15 run surfaced:
 
-### Verification gaps (need a clean re-run)
+- **GH [#36](https://github.com/witlox/kiseki/issues/36)** — chunk-store fills after ~200 GB cumulative writes. **CLOSED 2026-05-15** (PR #45).
+- **GH [#37](https://github.com/witlox/kiseki/issues/37)** — `kiseki-client mount` direct_io. **CLOSED 2026-05-15** (PR #41, `FOPEN_DIRECT_IO`).
+- **GH [#38](https://github.com/witlox/kiseki/issues/38)** — EC-4+2 fragment cap. **CLOSED 2026-05-15** (PR #43). The `default` profile has been measured repeatedly since (2026-05-27 → 2026-06-11); it is no longer blocked.
+- **GH [#39](https://github.com/witlox/kiseki/issues/39)** — io_uring backend. **CLOSED 2026-05-15** (PR #42).
+- **F-1** — composition hydrator backlog saturates the write path. **Wedge fixed** (PR #146/#147 era; `competitive-targets.md` fn. 7). The surviving relative is **#261** (GET availability under deep hydration backlog), which is a different failure mode and is OPEN.
+- **F-2** — FUSE `create()` defaults to RO. Disposition not re-checked.
 
-- pNFS LAYOUTGET delegation post-`07e8a96` boot fix
-- #37 end-to-end FUSE `O_DIRECT` against real cluster
-- #36 200 GB cumulative chunk-fill resolved by PR #45
-- #38 EC-4+2 cap on 6-node default profile
-- Multi-shard write fan-out (Step B): `gateway_requests > 0` on all 3 nodes
-- β #48 307 routing to follower
-- γ #46 admin-tier Bearer-token enforcement
+### ~~Verification gaps (need a clean re-run)~~ — 2026-05-15 list, mostly closed
+
+- ~~#37 end-to-end FUSE `O_DIRECT`~~ · ~~#36 200 GB chunk-fill~~ ·
+  ~~#38 EC-4+2 cap on 6-node default~~ — all four issues closed; the
+  `default` profile ran clean from 2026-05-27 onward.
+- ~~Multi-shard write fan-out (Step B)~~ — landed as W2 (#99/#111/#114,
+  all closed 2026-05-27); 6 leaders, one per node, verified live.
+- pNFS LAYOUTGET delegation post-`07e8a96` boot fix — **still not
+  re-verified.**
+- β #48 307 routing to follower · γ #46 admin-tier Bearer-token
+  enforcement — dispositions not re-checked for this audit.
+- **The real current gap is bulk bandwidth**: S3 / NFSv4 / pNFS / FUSE
+  throughput has no measurement newer than 2026-05-28.
 
 ## Snapshot index
 
@@ -119,8 +192,19 @@ The chronological record lives in
 [`specs/performance/INDEX.md`](https://github.com/witlox/kiseki/blob/main/specs/performance/INDEX.md).
 Latest few:
 
+> This table was five months out of date until 2026-12-13 — it ended at
+> 2026-05-15 while seventeen newer snapshots existed. The authoritative
+> list is [`specs/performance/INDEX.md`](https://github.com/witlox/kiseki/blob/main/specs/performance/INDEX.md);
+> the rows below are the latest few as of 2026-12-13.
+
 | Date | Snapshot | One-liner |
 |---|---|---|
+| 2026-06-10 | [GCP P1/P2/P3 validation (#224)](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-06-10-gcp-p123-validation.md) | **Current reference run.** PUT ceiling 22.3 k op/s (cold ≡ warm, decay gone, p99 357→132 ms), GET 296.8 k. Ack wall is now entirely the intent fan: `pif.total` 12.0 ms + `composition_record` 13.5 ms. |
+| 2026-06-10 | [GCP group-commit saturation sweep](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-06-10-gcp-group-commit-sweep.md) | First honest saturation matrix (dedup-proof bench): 12.7 k warm / 14.5 k cold @ conc64/conn1. conn=4/8 pools LOSE ~40 % vs one multiplexed conn. Surfaced #220. |
+| 2026-06-04 | [GCP slice-4 realistic mount shape](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-06-04-gcp-slice4-realistic.md) | conn=1 sustains 61 % of conn=16 PUT (was 31 %). The idealised "35× short" framing was misleading — PUT was at the physics-derived ceiling for a synchronous-commit architecture. |
+| 2026-06-02 | [GCP W12 intent-fan coalescing](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-06-02-gcp-w12-intent-fan-coalescing.md) | +9 % PUT against a predicted 2–3×. |
+| 2026-06-01 | [GCP W6 rejected](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-06-01-gcp-w6-rejected.md) | Log fsync coalescing measured and REJECTED: floor 8.1 → 8.2 ms. The fsync wait is parallel to the chunk fan and the AE RTT. |
+| 2026-05-29 | [GCP post-#137 matrix](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-05-29-gcp-137-matrix.md) | #137 chunk-store write parallelism VALIDATED: native put-heavy 6.3× (253 → 1 595 op/s), mixed 7.0×. |
 | 2026-05-15 evening | [GCP compact PARTIAL](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-05-15-gcp-compact-evening-partial.md) | Phase 4 wedged on hydrator backlog; NFS/FUSE/pNFS not measured. F-1/F-2 to file. |
 | 2026-05-15 morning | [GCP compact](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-05-15-gcp-compact.md) | First post-libfuse-swap GCP run; 3 product bugs surfaced (#36/#37/#38). |
 | 2026-05-09 | [libfuse-swap](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-05-09-libfuse-swap.md) | FUSE GET +25% on multi-thread libfuse session loop. NFSv4.1 read 0.5 → 923 MB/s. |
@@ -164,8 +248,13 @@ Put the rest in `infra/gcp/perf.auto.tfvars` (gitignored — never commit it):
 project_id  = "<your-gcp-project>"
 region      = "europe-west1"     # required for transport (c3-standard-88-lssd unavailable in west6)
 zone        = "europe-west1-b"
-profile     = "compact"          # or "default" (broken — GH #38), "transport", "gpu"
+profile     = "compact"          # or "default", "transport", "gpu"
+                                 # ("default" was blocked by GH #38 — closed
+                                 #  2026-05-15; it is the profile every run
+                                 #  from 2026-05-27 onward used)
 release_tag = "v2026.43.759"     # pulls tarballs from GitHub releases
+                                 # (the 2026-05-15 release — pin the commit
+                                 #  you are actually testing, not this tag)
 ```
 
 Then:

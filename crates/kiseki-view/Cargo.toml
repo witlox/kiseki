@@ -17,11 +17,14 @@ kiseki-log = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
-# Persistent ViewStore (ADR-040): redb stores `views.redb`
+# Persistent ViewStore (ADR-040): fjall stores `metadata/views/`
 # (descriptor + state + watermark + last_advanced_ms + meta).
-# postcard matches the encoding used by the persistent
-# CompositionStore (deterministic, version-prefixed).
-redb = { workspace = true }
+# redb held this store through ADR-022 rev-2/3/4 ("low-frequency,
+# migration would cost more than it returns"); rev-7 moved it anyway
+# to drop the last two redb call sites in the workspace. postcard
+# matches the encoding used by the persistent CompositionStore
+# (deterministic, version-prefixed).
+fjall = "3.1"
 serde = { version = "1", features = ["derive"] }
 postcard = { workspace = true }
 prometheus = { workspace = true }

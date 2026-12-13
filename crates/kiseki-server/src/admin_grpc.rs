@@ -16,7 +16,7 @@ use crate::backup::{runtime_backup_manager, BackupError, BackupManager, ShardSna
 
 /// Source of [`ShardSnapshot`]s to feed [`BackupManager::create_snapshot`].
 ///
-/// Pluggable so the runtime can swap implementations: in-memory, redb,
+/// Pluggable so the runtime can swap implementations: in-memory, fjall,
 /// or test stubs. The default [`EmptyShardProvider`] yields no shards
 /// — useful for wiring tests and for runtimes that haven't yet
 /// enumerated their state.

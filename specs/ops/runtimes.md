@@ -55,7 +55,7 @@ is largely Raft election timing.
 
 | Cmd | Wall time | Notes |
 |---|---:|---|
-| `cargo test --workspace --exclude kiseki-acceptance --locked` | ~30-45s | All unit + integration tests across 12 production crates. Cached redb dependency. |
+| `cargo test --workspace --exclude kiseki-acceptance --locked` | ~30-45s | All unit + integration tests across 12 production crates. Cached dependency builds. |
 
 ## Lint + fmt
 

@@ -76,8 +76,8 @@ impl DurabilityStrategy {
 /// (ADR-024 2026-05-31 amendment).
 ///
 /// `Chunk` pools hold encrypted chunk fragments — the "data tier".
-/// `Metadata` pools hold the per-shard fjall + `small/objects.redb`
-/// — the structural metadata + inline content (ADR-030).
+/// `Metadata` pools hold the per-shard fjall databases, `small/objects`
+/// among them — the structural metadata + inline content (ADR-030).
 /// `Inline` is the role used by the runtime to identify the *target*
 /// pool name for an inline write, even though the actual storage lives
 /// on the metadata tier; it's a write-routing tag, not a device tag.
@@ -89,7 +89,8 @@ pub enum PoolRole {
     /// with pools created before the role tag existed).
     #[default]
     Chunk,
-    /// Holds fjall + small/objects.redb (the metadata + inline tier).
+    /// Holds the fjall databases, `small/objects` among them (the
+    /// metadata + inline tier).
     Metadata,
     /// Write-routing tag for the inline band — chunks logically destined
     /// for the inline pool route into the metadata pool's `small_store`.

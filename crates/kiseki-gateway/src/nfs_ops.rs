@@ -1229,7 +1229,7 @@ impl<G: GatewayOps> NfsContext<G> {
         Ok(())
     }
 
-    /// Commit (fsync). No-op for in-memory; would flush redb for persistent.
+    /// Commit (fsync). No-op for in-memory; would flush fjall for persistent.
     pub fn commit(&self) -> Result<(), GatewayError> {
         Ok(())
     }

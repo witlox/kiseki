@@ -2221,7 +2221,7 @@ async fn given_files_below_threshold(w: &mut KisekiWorld, count: u64) {
 
 #[given("their content is in small/objects (fjall, ADR-022 rev-5)")]
 async fn given_content_in_redb(_w: &mut KisekiWorld) {
-    // Inline content stored in small/objects.redb — precondition accepted.
+    // Inline content stored in small/objects — precondition accepted.
 }
 
 #[then(regex = r#"^all (\d+) files are readable from small/objects \(fjall, ADR-022 rev-5\)$"#)]

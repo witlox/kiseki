@@ -158,6 +158,16 @@ pub struct FjallStorage {
     /// explicit fsync at a bounded cadence. Same shape as the
     /// previous redb `eventual_durability` knob.
     sync_per_write: bool,
+    /// Perf-gate instrumentation for the rev-2 journal-mutex
+    /// invariant (see `gateway_put_costs_one_journal_acquisition`).
+    /// `write_ops` counts `persist_after_write` calls — i.e. distinct
+    /// journal-mutex acquisitions on a write path; `fsyncs` counts the
+    /// ones that actually issued `PersistMode::SyncAll`. `cfg(test)`
+    /// so the shipped struct is unchanged.
+    #[cfg(test)]
+    write_ops: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    fsyncs: std::sync::atomic::AtomicU64,
 }
 
 impl FjallStorage {
@@ -201,6 +211,10 @@ impl FjallStorage {
             name_seqs,
             meta,
             sync_per_write: true,
+            #[cfg(test)]
+            write_ops: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            fsyncs: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -238,9 +252,15 @@ impl FjallStorage {
     }
 
     fn persist_after_write(&self) -> Result<(), PersistentStoreError> {
+        #[cfg(test)]
+        self.write_ops
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if self.sync_per_write {
             // Per-write fsync (POSIX semantics on the eventual-
             // durability=false path).
+            #[cfg(test)]
+            self.fsyncs
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.db.persist(PersistMode::SyncAll)?;
         }
         // Eventual-durability path: nothing to do here. The WAL
@@ -966,6 +986,292 @@ mod tests {
         )
         .len();
         println!("create payload size at this shape: {payload_len} B");
+    }
+
+    /// Perf GATE — not a probe. One gateway PUT must cost ONE
+    /// journal-mutex acquisition and ONE fsync, not two.
+    ///
+    /// `put_with_name` packs the composition row, the forward name
+    /// binding, the reverse name binding and the seq-stamp clear into a
+    /// single `WriteBatch`. The `put` + `name_insert` pair it replaced
+    /// takes two acquisitions and two fsyncs. That halving was "the
+    /// rev-2 hot bottleneck" fix; nothing asserted it until now, so
+    /// splitting the batch back apart was a silent regression.
+    ///
+    /// **Why a COUNT and not a wall clock.** `composition_record` is
+    /// ~13.5 ms of a ~25 ms write path — the largest single arm.
+    /// `scripts/perf-gate.sh` is a *stacked* 4 KiB put-heavy cell with
+    /// `min_ratio = 0.80`, so it cannot attribute a regression to an arm
+    /// and tolerates 20% before failing: re-splitting this batch costs
+    /// one fsync (~5 ms measured, `kiseki-raft/tests/fsync_isolation.rs`)
+    /// and can hide inside that tolerance, especially while another arm
+    /// improves and nets it out. A count is exact, needs no quiet
+    /// machine: it is independent of how *expensive* an fsync is, so it
+    /// runs in Tier 1 on every commit. It still writes under the
+    /// workspace `target/` rather than /tmp, for both reasons its
+    /// neighbour documents and one more found by running it: /tmp here
+    /// is quota-limited and fjall fails with `QuotaExceeded`.
+    ///
+    /// Fails if someone splits the `WriteBatch`, adds a second write op
+    /// to the gateway PUT path, or reintroduces the `put` + `name_insert`
+    /// pair there.
+    ///
+    /// **Caveat, measured in `gateway_put_serializes_on_the_journal_mutex`'s
+    /// negative control:** a count is not a cost. An extra
+    /// `persist_after_write()` bolted on with no new dirty state is nearly
+    /// free, so this gate can fail on a change that costs almost nothing. It
+    /// still earns its place, because the regression it exists for — splitting
+    /// the batch back into `put` + `name_insert` — puts real work between the
+    /// two barriers, making both expensive. Read a failure here as "the shape
+    /// changed, go measure", not as "N ms were lost".
+    #[test]
+    fn gateway_put_costs_one_journal_acquisition_not_two() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/gate-journal-mutex");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = FjallStorage::open(&dir).unwrap();
+        let ns = NamespaceId(uuid::Uuid::from_u128(2));
+        assert!(
+            store.sync_per_write,
+            "a freshly opened store must fsync per write, else the \
+             fsync half of this gate is vacuous"
+        );
+
+        // Arm A — the batched gateway path (`create_with_name`).
+        let (ops0, fsy0) = (store.write_ops.load(Relaxed), store.fsyncs.load(Relaxed));
+        let comp_a = make_comp(1);
+        store
+            .put_with_name(comp_a.clone(), ns, "alpha".into(), None)
+            .unwrap();
+        let a_ops = store.write_ops.load(Relaxed) - ops0;
+        let a_fsyncs = store.fsyncs.load(Relaxed) - fsy0;
+
+        // Arm B — the unbatched pair it replaced, as a live control. If
+        // this stops costing 2, the comparison has gone stale and the
+        // gate above is no longer measuring a halving.
+        let (ops1, fsy1) = (store.write_ops.load(Relaxed), store.fsyncs.load(Relaxed));
+        let comp_b = make_comp(2);
+        store.put(comp_b.clone()).unwrap();
+        store.name_insert(ns, "beta".into(), comp_b.id).unwrap();
+        let b_ops = store.write_ops.load(Relaxed) - ops1;
+        let b_fsyncs = store.fsyncs.load(Relaxed) - fsy1;
+
+        println!(
+            "journal-mutex acquisitions: put_with_name={a_ops} (fsyncs {a_fsyncs}), \
+             put+name_insert={b_ops} (fsyncs {b_fsyncs})"
+        );
+
+        assert_eq!(
+            a_ops, 1,
+            "put_with_name took {a_ops} journal-mutex acquisitions, not 1 — the \
+             single-WriteBatch gateway PUT path has regressed; composition_record \
+             is the largest arm of the write path and the stacked perf-gate cannot \
+             see this"
+        );
+        assert_eq!(
+            a_fsyncs, 1,
+            "put_with_name issued {a_fsyncs} fsyncs, not 1 — each extra fsync is \
+             ~5 ms on the PUT path"
+        );
+        assert_eq!(
+            b_ops, 2,
+            "control arm (put + name_insert) took {b_ops} acquisitions, not 2 — the \
+             baseline this gate compares against has changed, so re-derive the \
+             invariant before trusting the assertions above"
+        );
+        assert_eq!(
+            b_fsyncs, 2,
+            "control arm issued {b_fsyncs} fsyncs, not 2 — see above"
+        );
+
+        // The write actually happened: a counting gate must not pass on
+        // a path that silently did nothing.
+        assert_eq!(store.name_lookup(ns, "alpha").unwrap(), Some(comp_a.id));
+        assert_eq!(store.get(comp_a.id).unwrap(), Some(comp_a));
+        assert_eq!(store.name_lookup(ns, "beta").unwrap(), Some(comp_b.id));
+    }
+
+    /// Perf GATE + measurement: the gateway PUT path **serializes on fjall's
+    /// journal mutex**, and this pins how badly.
+    ///
+    /// `CompositionStorage::put`/`put_with_name` take `&self`, not `&mut self`,
+    /// explicitly because "persistent backends rely on fjall's internal
+    /// journal-mutex for serialization" (see the trait doc in `storage.rs`).
+    /// So N concurrent gateway PUTs against ONE store cost ~N barriers in
+    /// series, while N PUTs against N stores cost ~1 barrier in parallel.
+    ///
+    /// **Why this probe exists, and why the sibling count-gate was not enough.**
+    /// `gateway_put_costs_one_journal_acquisition_not_two` proves the PUT takes
+    /// exactly one acquisition and one fsync. Measured here and in
+    /// `kiseki-raft/tests/fsync_isolation.rs`, one fsync is ~5 ms — but the
+    /// `composition_record` span is ~13.5 ms, the largest arm of the write
+    /// path. Stage/build/commit are ~3 us per op
+    /// (`measure_hydration_apply_cost_vs_batch_size`), so the missing ~8 ms is
+    /// not CPU and not the barrier the count-gate guards: it is *waiting* for
+    /// the mutex. A single-threaded count test cannot see that by construction.
+    ///
+    /// **What this gate does NOT catch — measured, not reasoned.** It does not
+    /// detect a change in acquisition count. Injecting a second
+    /// `persist_after_write()` into `put_with_name` moved the ratio from 7.58x
+    /// to 5.06x — DOWN, and still passing. Two reasons, both worth knowing:
+    /// a second `PersistMode::SyncAll` straight after the first is nearly free
+    /// (fjall has nothing newly dirty to flush), so acquisition *count* is an
+    /// unreliable proxy for barrier *cost*; and both arms scale together, so no
+    /// ratio of them can isolate the count. Use the sibling count-gate for
+    /// that. The two gates are complementary and neither substitutes for the
+    /// other.
+    ///
+    /// Run-to-run spread on the shared arm was 30.6-38.9 ms across runs even at
+    /// min-of-3, which is why the band below is wide rather than tight.
+    ///
+    /// **The assertion is two-sided, on a RATIO, deliberately.**
+    /// - Upper bound: catches super-linear degradation — a lock convoy or
+    ///   thundering herd where contention costs more than one-barrier-each.
+    ///   It does NOT catch acquisition count, per the paragraph above.
+    /// - Lower bound: if the ratio collapses toward 1, the serialization is
+    ///   GONE — which is the known lever (shard the store / one Database per
+    ///   shard, ADR-022 rev-6 did exactly this for the Raft log). That is good
+    ///   news, and it must still fail: the number below would then be stale and
+    ///   the budget in `docs/performance/roadmap.md` would need re-deriving.
+    ///   A gate that silently passes through an improvement stops describing
+    ///   the system.
+    ///
+    /// Ratio, not wall clock, so it survives a noisy host; min-of-REPS to damp
+    /// scheduler noise. Writes under `target/`, never /tmp — tmpfs fsync is
+    /// free (hiding the effect) and /tmp here is quota-limited.
+    ///
+    /// # Why this is `#[ignore]`d — it is an instrument, not a gate
+    ///
+    /// It was committed un-ignored and that was wrong. Unlike the canonical
+    /// shape probe (`tests/pending_overlay_scaling.rs`), whose two arms scale
+    /// TOGETHER so host load hurts both equally, this one compares a
+    /// *serialized* arm against a *parallel* arm. Starve the parallel arm of
+    /// cores and the ratio collapses toward 1 — not because the serialization
+    /// went away, but because nothing could run in parallel to contrast with.
+    ///
+    /// Measured, not reasoned: standalone it reports **6.7–7.6×**; inside
+    /// `make verify` (2,713 tests at nextest's default parallelism) it
+    /// reported **1.72×** and tripped its own `> 2.0` lower bound. The
+    /// workspace nextest config already documents this class — "tests that
+    /// pass in 80 ms in isolation take >180 s under workspace load"
+    /// (`.config/nextest.toml`). A `test-group` does not fix it: that caps
+    /// concurrency *within* the group while the rest of the suite still
+    /// competes.
+    ///
+    /// The load-insensitive guard is the sibling test
+    /// `gateway_put_costs_one_journal_acquisition_not_two`, which counts
+    /// acquisitions instead of timing them and stays in Tier 1. Run this one
+    /// on a quiet machine:
+    ///
+    /// ```sh
+    /// cargo nextest run -p kiseki-composition --release \
+    ///     --run-ignored=only journal_mutex
+    /// ```
+    #[test]
+    #[ignore = "slow: perf instrument — contrasts a serialized arm with a PARALLEL one, so it                 needs real idle cores; measured 1.72x under workspace-parallel load vs 6.7-7.6x                 standalone. Not a gate; the count gate is."]
+    #[allow(clippy::cast_precision_loss)] // N and REPS are small literals
+    fn gateway_put_serializes_on_the_journal_mutex() {
+        use std::sync::Arc;
+        use std::sync::Barrier;
+        use std::time::Instant;
+
+        const N: usize = 8;
+        const REPS: usize = 3;
+
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/gate-journal-contention");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let ns = NamespaceId(uuid::Uuid::from_u128(2));
+
+        // Time N concurrent put_with_name, each thread i using stores[i % len].
+        // len == 1 -> all contend on one journal mutex; len == N -> none do.
+        let run = |stores: &[Arc<FjallStorage>], tag: &str| -> f64 {
+            let mut best = f64::MAX;
+            for rep in 0..REPS {
+                let barrier = Arc::new(Barrier::new(N));
+                let t = std::thread::scope(|scope| {
+                    let handles: Vec<_> = (0..N)
+                        .map(|i| {
+                            let store = Arc::clone(&stores[i % stores.len()]);
+                            let b = Arc::clone(&barrier);
+                            let name = format!("{tag}-r{rep}-op{i}");
+                            #[allow(clippy::cast_possible_truncation)]
+                            let comp = make_comp((rep * N + i + 1) as u8);
+                            scope.spawn(move || {
+                                b.wait();
+                                store.put_with_name(comp, ns, name, None).unwrap();
+                            })
+                        })
+                        .collect();
+                    let start = Instant::now();
+                    for h in handles {
+                        h.join().unwrap();
+                    }
+                    start.elapsed().as_secs_f64() * 1000.0
+                });
+                best = best.min(t);
+            }
+            best
+        };
+
+        // Arm A — one store, N writers: barriers serialize.
+        let shared = vec![Arc::new(FjallStorage::open(&root.join("shared")).unwrap())];
+        assert!(
+            shared[0].sync_per_write,
+            "contention is only visible when each write fsyncs"
+        );
+        let shared_ms = run(&shared, "shared");
+
+        // Arm B — N stores, N writers: barriers run in parallel.
+        let isolated: Vec<Arc<FjallStorage>> = (0..N)
+            .map(|i| Arc::new(FjallStorage::open(&root.join(format!("iso-{i}"))).unwrap()))
+            .collect();
+        let isolated_ms = run(&isolated, "iso");
+
+        let ratio = shared_ms / isolated_ms.max(1e-9);
+        println!();
+        println!("journal-mutex contention, N={N} concurrent gateway PUTs (min of {REPS}):");
+        println!(
+            "  one shared store : {shared_ms:8.2} ms  ({:6.2} ms/op serialized)",
+            shared_ms / N as f64
+        );
+        println!(
+            "  {N} isolated stores: {isolated_ms:8.2} ms  ({:6.2} ms/op parallel)",
+            isolated_ms / N as f64
+        );
+        println!("  ratio            : {ratio:8.2}x   (ideal serialization = {N}x)");
+        println!();
+
+        assert!(
+            ratio > 2.0,
+            "N={N} concurrent PUTs on ONE store took only {ratio:.2}x the time of N \
+             on N stores. The journal-mutex serialization this gate documents is \
+             gone -- if that is deliberate (the store was sharded, as ADR-022 rev-6 \
+             did for the Raft log) this is GOOD NEWS, but the composition_record \
+             budget in docs/performance/roadmap.md was derived from the serialized \
+             regime and must be re-measured. Update this bound in the same commit."
+        );
+        assert!(
+            ratio < 3.0 * N as f64,
+            "N={N} concurrent PUTs on ONE store took {ratio:.2}x -- far past the {N}x \
+             that one-barrier-each serialization predicts. Each PUT is likely taking \
+             more than one journal-mutex acquisition under contention; see \
+             gateway_put_costs_one_journal_acquisition_not_two for the single-threaded \
+             count."
+        );
+
+        // Not vacuous: every write landed, in both arms.
+        for i in 0..N {
+            let want = format!("shared-r0-op{i}");
+            assert!(
+                shared[0].name_lookup(ns, &want).unwrap().is_some(),
+                "shared arm lost the write for {want}"
+            );
+        }
     }
 
     fn make_comp(idx: u8) -> Composition {

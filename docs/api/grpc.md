@@ -160,7 +160,7 @@ tenant KEK operations require network calls (ADR-003).
 | `ListShards` / `GetShard` | Unary | Query shard state (members, leader, last_applied) |
 | `SplitShard` / `MergeShards` | Unary | Shard split/merge per ADR-033/034 |
 | `SetShardMaintenance` | Unary | Per-shard atomic flag — gates writes (`PutFragment` returns `FailedPrecondition`); reads stay served |
-| `GetTuningParams` / `SetTuningParams` | Unary | Cluster-wide tuning (8 parameters; persisted to redb when KISEKI_DATA_DIR is set) |
+| `GetTuningParams` / `SetTuningParams` | Unary | Cluster-wide tuning (8 parameters; persisted to fjall when KISEKI_DATA_DIR is set) |
 | `TriggerScrub` / `RepairChunk` / `ListRepairs` | Unary | On-demand integrity ops + history ring (4096 records) |
 | `DeviceHealth` | Server streaming | Live device-state-transition events (broadcast(1024)) |
 | `IOStats` | Server streaming | Periodic I/O stats samples (broadcast(1024)) |

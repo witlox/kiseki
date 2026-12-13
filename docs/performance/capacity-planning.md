@@ -4,9 +4,11 @@
 > ADR-024 (2026-05-31 amendment) + ADR-030 + ADR-048.
 
 This is the planning artifact for "how much fast NVMe does each node
-need for the metadata + small-tier role". The numbers are derived from
-specs, not measured live — use them as planning input, not as a perf
-guarantee.
+need for the metadata + small-tier role". **The numbers are derived from
+specs, not measured live** — use them as planning input, not as a perf
+guarantee. Re-read 2026-12-13: the derivations are internally consistent
+and correctly flagged as derived; the one correction needed was to the
+admin commands in "Reading the metric" below.
 
 ## Per-file metadata footprint
 
@@ -116,33 +118,48 @@ dedicated metadata NVMe and see no fallback warning.
 
 ## Reading the metric
 
-`kiseki-admin status` (post Phase 1 of the 2026-05-31 escalation rollout)
-shows the live numbers:
+> ⚠️ **Command names corrected 2026-12-13 against
+> `crates/kiseki-server/src/bin/kiseki_admin.rs`.** The sample session
+> that stood here invoked `kiseki-admin status` and
+> `kiseki-admin pool add-device`; **neither surfaces these numbers and
+> the second is not a subcommand.** `status` renders exactly six fields
+> — Nodes / Raft / Requests / Written / Read / Connections
+> (`format_cluster_status`, `:448-479`). The sample output below was
+> illustrative, not a transcript; it is marked as such rather than
+> deleted, because the *fields* it names do exist server-side
+> (`cluster_max_files_estimate` at
+> `crates/kiseki-server/src/web/admin_extra.rs:1731,1740`).
+
+**The commands that exist** (`kiseki-admin help`, `:888-935`):
+
+```bash
+kiseki-admin metadata-capacity   # alias: meta-capacity
+                                 # → GET /admin/storage/cluster-capacity
+                                 #   metadata-role device capacity +
+                                 #   cluster_max_files (ADR-030)
+kiseki-admin capacity            # alias: df — storage capacity, usage, dedup
+kiseki-admin device list [--pool N]
+kiseki-admin device add <id> --pool N [--capacity S] [--class C]
+```
+
+**Illustrative shape of the capacity view** (not a captured transcript —
+run `kiseki-admin metadata-capacity --json` for the real field names):
 
 ```
-$ kiseki-admin status
-Cluster:
   nodes: 6
   metadata_pool: nvme-meta  (assigned: 6/6 nodes, 1.5 TB each)
-  cluster_max_files (current threshold): 50 B
+  cluster_max_files_estimate: 50 B
   cluster_used_files: 2.4 B (4.8%)
 
 Per-node metadata budget:
   node-1: total=1.5 TB used=120 GB (8%)  inline_threshold=16 KB
   node-2: total=1.5 TB used=125 GB (8.3%) inline_threshold=16 KB
-  ...
-
-Cluster warnings: none
 ```
 
-For nodes without a metadata-role device:
-
-```
-Cluster warnings:
-  - WARN node-3: metadata tier on boot disk. Run
-    `kiseki-admin pool add-device metadata-pool /dev/nvme0n1`
-    on node-3 to dedicate fast storage. See ADR-030.
-```
+For nodes without a metadata-role device, the boot-disk fallback warning
+(ADR-030) directs the operator to dedicate fast storage with
+`kiseki-admin device add <device-id> --pool <metadata-pool>` — **not**
+`pool add-device`, which does not exist.
 
 ## References
 

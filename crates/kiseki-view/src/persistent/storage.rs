@@ -3,7 +3,7 @@
 //! Decouples `ViewStore`'s `view_id` → `MaterializedView` map from
 //! the in-memory `HashMap` so the same `ViewStore` can be backed by
 //! either an in-memory store (tests, single-node deployments) or the
-//! redb-backed sibling that survives restart.
+//! fjall-backed sibling that survives restart.
 //!
 //! Pins are NOT part of the storage trait — they're transient
 //! session state (TTL'd in ms, see ADR-040 §D11) and recreated by
@@ -44,9 +44,15 @@ pub struct PersistedView {
 /// Errors a `ViewStorage` op can return.
 #[derive(Debug, Error)]
 pub enum PersistentStoreError {
-    /// redb returned an error (open, transaction, IO).
-    #[error("redb storage error: {0}")]
-    Redb(String),
+    /// The fjall LSM returned an error (open, keyspace, get, insert,
+    /// batch, persist).
+    #[error("fjall storage error: {0}")]
+    Fjall(#[from] fjall::Error),
+    /// A view store written by the pre-ADR-022-rev-7 redb backend is
+    /// present. Fail-closed: see
+    /// `PersistentFjallStorage::reject_legacy_redb_store`.
+    #[error("{0}")]
+    LegacyRedbLayout(String),
     /// postcard could not encode a `PersistedView`.
     #[error("encoding error: {0}")]
     Encode(String),
@@ -94,8 +100,15 @@ pub trait ViewStorage: Send + Sync {
     /// Symmetric to the `CompositionStore` meta key.
     fn last_applied_seq(&self) -> Result<SequenceNumber, PersistentStoreError>;
 
-    /// Advance `last_applied_seq`. Persisted in the same redb
-    /// transaction as the view writes the hydrator emitted.
+    /// Advance `last_applied_seq`.
+    ///
+    /// **Not** atomic with the view writes it accompanies: the redb
+    /// impl this replaced committed it in its own transaction too,
+    /// despite the comment that used to sit here claiming otherwise.
+    /// Harmless today because nothing calls it — `ViewStore` drives
+    /// only `list_all` + `put`. A real hydrator for views would need
+    /// the composition store's `apply_hydration_batch` shape (one
+    /// cross-keyspace batch) before it could rely on I-CP1.
     fn set_last_applied_seq(&mut self, seq: SequenceNumber) -> Result<(), PersistentStoreError>;
 }
 

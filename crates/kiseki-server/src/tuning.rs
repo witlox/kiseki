@@ -17,9 +17,9 @@
 //!    `InvalidArgument` on any out-of-range value, BEFORE touching
 //!    the backing store, so a partial update never lands.
 //! 2. Persists the new snapshot via the [`TuningPersistence`]
-//!    trait. The default in-process store no-ops; the redb-backed
+//!    trait. The default in-process store no-ops; the fjall-backed
 //!    impl writes a single postcard-encoded row to the
-//!    `tuning_params` table so a server restart rehydrates the
+//!    `tuning_params` keyspace so a server restart rehydrates the
 //!    last-set values.
 //! 3. Swaps the in-memory snapshot.
 //!
@@ -44,7 +44,6 @@
 
 use std::sync::Arc;
 
-use kiseki_common::locks::LockOrDie;
 use kiseki_proto::v1 as pb;
 use tokio::sync::{watch, RwLock};
 use tonic::Status;
@@ -162,7 +161,7 @@ fn check_range(field: &str, value: u32, lo: u32, hi: u32) -> Result<(), Status> 
 }
 
 /// Backing store for [`TuningParams`]. The default impl is a
-/// no-op (in-memory only); the redb-backed impl persists across
+/// no-op (in-memory only); the fjall-backed impl persists across
 /// restarts. Trait so tests can swap stubs.
 pub trait TuningPersistence: Send + Sync + std::fmt::Debug {
     /// Write the snapshot durably. Called inside `TuningStore::set`
@@ -176,12 +175,19 @@ pub trait TuningPersistence: Send + Sync + std::fmt::Debug {
 
 /// Errors that can occur in [`TuningPersistence`] impls. Mapped to
 /// `Status::internal` at the RPC boundary — operators don't need
-/// to distinguish redb error variants from each other.
+/// to distinguish backend error variants from each other.
 #[derive(Debug, thiserror::Error)]
 pub enum TuningStoreError {
-    /// Redb open / commit / read I/O failure.
-    #[error("redb: {0}")]
-    Redb(String),
+    /// Backend open / commit / read I/O failure (fjall or the
+    /// filesystem beneath it).
+    #[error("tuning store backend: {0}")]
+    Backend(String),
+    /// A `tuning.redb` file written by the pre-ADR-022-rev-7 redb
+    /// backend is present. Fail-closed rather than boot onto server
+    /// defaults with the operator's values unread on disk — see
+    /// [`FjallTuningPersistence::reject_legacy_redb_store`].
+    #[error("{0}")]
+    LegacyRedbLayout(String),
     /// Postcard serialize/deserialize failure.
     #[error("decode: {0}")]
     Decode(String),
@@ -301,86 +307,134 @@ impl Default for TuningStore {
 }
 
 // ===========================================================================
-// Redb-backed persistence — survives server restart. Mirrors the
-// PersistentRedbStorage pattern from kiseki-composition: one
-// dedicated db file under `<data_dir>/tuning.redb`, single
-// `tuning_params` row keyed by a fixed sentinel.
+// Fjall-backed persistence — survives server restart. Mirrors the
+// `PersistentFjallStorage` pattern from kiseki-view / kiseki-
+// composition: one dedicated fjall database under `<dir>/`, single
+// `tuning_params` keyspace, one row keyed by a fixed sentinel.
+//
+// Was redb through ADR-022 rev-2 … rev-6 (held back there as
+// "low-frequency; migration would cost more than it returns").
+// rev-7 moves it anyway: it and the view store were the last two
+// redb call sites, and carrying a second embedded storage engine for
+// them costs more than the port did.
 // ===========================================================================
 
-/// Redb-backed tuning persistence. Holds its own database file
-/// (`<dir>/tuning.redb`) — disjoint from the composition store
-/// because `TuningParams` isn't a composition / view artifact and
-/// its lifecycle is entirely admin-driven.
-#[derive(Debug)]
-pub struct RedbTuningPersistence {
-    db: std::sync::Mutex<::redb::Database>,
+/// Fjall-backed tuning persistence. Holds its own database directory
+/// (`<dir>/`) — disjoint from the composition store because
+/// `TuningParams` isn't a composition / view artifact and its
+/// lifecycle is entirely admin-driven.
+///
+/// No `Mutex` (the redb impl needed one): fjall's `Database` and
+/// `Keyspace` are `Clone + Send + Sync` and serialize writers on the
+/// journal mutex internally.
+pub struct FjallTuningPersistence {
+    db: fjall::Database,
+    params: fjall::Keyspace,
 }
 
-impl RedbTuningPersistence {
-    const TABLE: ::redb::TableDefinition<'_, &'static str, &'static [u8]> =
-        ::redb::TableDefinition::new("tuning_params");
-    const KEY: &'static str = "current";
-
-    /// Open or create `<dir>/tuning.redb`. Creates `dir` if missing.
-    pub fn open(dir: &std::path::Path) -> Result<Self, TuningStoreError> {
-        std::fs::create_dir_all(dir).map_err(|e| TuningStoreError::Redb(e.to_string()))?;
-        let path = dir.join("tuning.redb");
-        let db =
-            ::redb::Database::create(&path).map_err(|e| TuningStoreError::Redb(e.to_string()))?;
-        // Materialize the table so first-time reads don't error.
-        let txn = db
-            .begin_write()
-            .map_err(|e| TuningStoreError::Redb(e.to_string()))?;
-        {
-            let _ = txn
-                .open_table(Self::TABLE)
-                .map_err(|e| TuningStoreError::Redb(e.to_string()))?;
-        }
-        txn.commit()
-            .map_err(|e| TuningStoreError::Redb(e.to_string()))?;
-        Ok(Self {
-            db: std::sync::Mutex::new(db),
-        })
+// `TuningPersistence` requires `Debug` (so `TuningStore` can derive it)
+// but fjall's `Database` / `Keyspace` are not `Debug`. Hand-written
+// rather than dropping the bound: the trait object is stored in a
+// `#[derive(Debug)] TuningStore`, and printing the LSM's internals
+// would be noise even if it were available.
+impl std::fmt::Debug for FjallTuningPersistence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FjallTuningPersistence")
+            .field("keyspace", &Self::KEYSPACE)
+            .finish_non_exhaustive()
     }
 }
 
-impl TuningPersistence for RedbTuningPersistence {
+fn map_backend<E: std::fmt::Display>(e: E) -> TuningStoreError {
+    TuningStoreError::Backend(e.to_string())
+}
+
+impl FjallTuningPersistence {
+    /// Keyspace name. Same string the redb table used, so the schema
+    /// reads the same in a dump even though the container changed.
+    const KEYSPACE: &'static str = "tuning_params";
+    const KEY: &'static [u8] = b"current";
+
+    /// File name the redb backend wrote inside `dir`. Load-bearing
+    /// for [`Self::reject_legacy_redb_store`].
+    const LEGACY_REDB_FILE_NAME: &'static str = "tuning.redb";
+
+    /// Open or create the tuning database under `dir`. Creates `dir`
+    /// if missing.
+    ///
+    /// # Errors
+    /// [`TuningStoreError::LegacyRedbLayout`] if a `tuning.redb` from
+    /// the previous backend is present; [`TuningStoreError::Backend`]
+    /// on any filesystem or fjall failure.
+    pub fn open(dir: &std::path::Path) -> Result<Self, TuningStoreError> {
+        std::fs::create_dir_all(dir).map_err(map_backend)?;
+        Self::reject_legacy_redb_store(dir)?;
+        let db = fjall::Database::builder(dir).open().map_err(map_backend)?;
+        // Materialize the keyspace so a first-time `load` reads an
+        // empty keyspace instead of erroring.
+        let params = db
+            .keyspace(Self::KEYSPACE, fjall::KeyspaceCreateOptions::default)
+            .map_err(map_backend)?;
+        Ok(Self { db, params })
+    }
+
+    /// Refuse to open on top of a `tuning.redb` left by the previous
+    /// backend.
+    ///
+    /// fjall would otherwise happily create its own markers beside
+    /// that file, read nothing from it, and hand `TuningStore` a
+    /// `None` — so the server would silently revert every tuning
+    /// parameter to the ADR-025 defaults. That is the quiet shape of
+    /// a config rollback, and it is exactly what `TuningStore`'s
+    /// "loaded values rehydrate on boot" contract promises not to do.
+    ///
+    /// Pre-1.0 (ADR-004) no migration tool ships. The resolution is
+    /// the operator's and it is cheap here: `GetTuningParams` on the
+    /// old binary prints the eight values, `SetTuningParams` on the
+    /// new one restores them. The refusal exists so that choice is
+    /// made rather than skipped.
+    fn reject_legacy_redb_store(dir: &std::path::Path) -> Result<(), TuningStoreError> {
+        let legacy = dir.join(Self::LEGACY_REDB_FILE_NAME);
+        if !legacy.is_file() {
+            return Ok(());
+        }
+        Err(TuningStoreError::LegacyRedbLayout(format!(
+            "{} is a redb tuning store from ADR-022 rev-2 … rev-6; the \
+             fjall tuning store (rev-7) cannot read it, and opening beside \
+             it would silently revert every ADR-025 tuning parameter to its \
+             server default while the operator's values sit unread on disk. \
+             Pre-1.0: no migration tool ships (ADR-004) — read the eight \
+             values off the old binary with GetTuningParams, delete {}, then \
+             re-apply them with SetTuningParams.",
+            legacy.display(),
+            legacy.display(),
+        )))
+    }
+}
+
+impl TuningPersistence for FjallTuningPersistence {
     fn persist(&self, params: &TuningParams) -> Result<(), TuningStoreError> {
         let bytes =
             postcard::to_allocvec(params).map_err(|e| TuningStoreError::Decode(e.to_string()))?;
-        let db = self.db.lock().lock_or_die("tuning.db");
-        let txn = db
-            .begin_write()
-            .map_err(|e| TuningStoreError::Redb(e.to_string()))?;
-        {
-            let mut t = txn
-                .open_table(Self::TABLE)
-                .map_err(|e| TuningStoreError::Redb(e.to_string()))?;
-            t.insert(Self::KEY, bytes.as_slice())
-                .map_err(|e| TuningStoreError::Redb(e.to_string()))?;
-        }
-        txn.commit()
-            .map_err(|e| TuningStoreError::Redb(e.to_string()))?;
+        self.params
+            .insert(Self::KEY, bytes.as_slice())
+            .map_err(map_backend)?;
+        // One fsync per admin write — the same durability redb's
+        // `txn.commit()` gave. `SetTuningParams` is an operator RPC,
+        // so there is no rate to amortise and no reason to inherit
+        // the composition store's group-commit loss window.
+        self.db
+            .persist(fjall::PersistMode::SyncAll)
+            .map_err(map_backend)?;
         Ok(())
     }
 
     fn load(&self) -> Result<Option<TuningParams>, TuningStoreError> {
-        use ::redb::ReadableDatabase;
-        let db = self.db.lock().lock_or_die("tuning.db");
-        let txn = db
-            .begin_read()
-            .map_err(|e| TuningStoreError::Redb(e.to_string()))?;
-        let table = txn
-            .open_table(Self::TABLE)
-            .map_err(|e| TuningStoreError::Redb(e.to_string()))?;
-        let Some(g) = table
-            .get(Self::KEY)
-            .map_err(|e| TuningStoreError::Redb(e.to_string()))?
-        else {
+        let Some(slice) = self.params.get(Self::KEY).map_err(map_backend)? else {
             return Ok(None);
         };
-        let p: TuningParams =
-            postcard::from_bytes(g.value()).map_err(|e| TuningStoreError::Decode(e.to_string()))?;
+        let p: TuningParams = postcard::from_bytes(slice.as_ref())
+            .map_err(|e| TuningStoreError::Decode(e.to_string()))?;
         Ok(Some(p))
     }
 }
@@ -535,39 +589,71 @@ mod tests {
     }
 
     #[test]
-    fn redb_persistence_round_trips_across_open() {
+    fn fjall_persistence_round_trips_across_open() {
         let dir = tempfile::tempdir().expect("tmp");
         // Write side.
         {
-            let p = RedbTuningPersistence::open(dir.path()).expect("open");
+            let p = FjallTuningPersistence::open(dir.path()).expect("open");
             let params = TuningParams {
                 compaction_rate_mb_s: 333,
                 scrub_interval_h: 96,
                 ..TuningParams::default()
             };
             p.persist(&params).expect("persist");
-            // Drop p → release the file lock.
+            // Drop p → release the database lock.
         }
         // Read side — re-open, must observe.
-        let p = RedbTuningPersistence::open(dir.path()).expect("re-open");
+        let p = FjallTuningPersistence::open(dir.path()).expect("re-open");
         let loaded = p.load().expect("load").expect("Some");
         assert_eq!(loaded.compaction_rate_mb_s, 333);
         assert_eq!(loaded.scrub_interval_h, 96);
     }
 
     #[test]
-    fn redb_persistence_load_empty_returns_none() {
+    fn fjall_persistence_load_empty_returns_none() {
         let dir = tempfile::tempdir().expect("tmp");
-        let p = RedbTuningPersistence::open(dir.path()).expect("open");
+        let p = FjallTuningPersistence::open(dir.path()).expect("open");
         assert!(p.load().expect("load").is_none());
     }
 
+    /// ADR-004 / ADR-022 rev-7: a `tuning.redb` left by the previous
+    /// backend must stop the open. Without the refusal the server
+    /// boots on ADR-025 defaults with the operator's eight values
+    /// unread on disk — a silent config rollback.
+    #[test]
+    fn legacy_redb_tuning_store_is_refused_not_ignored() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let legacy = dir.path().join("tuning.redb");
+        std::fs::write(&legacy, b"redb header would be here").expect("write legacy");
+
+        let Err(err) = FjallTuningPersistence::open(dir.path()) else {
+            panic!("open must refuse while tuning.redb is present");
+        };
+        assert!(
+            matches!(err, TuningStoreError::LegacyRedbLayout(_)),
+            "expected LegacyRedbLayout, got {err:?}",
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("tuning.redb"),
+            "the refusal must name the file the operator has to deal with: {msg}",
+        );
+        assert!(
+            msg.contains("ADR-004"),
+            "the refusal must cite the pre-1.0 no-migration stance: {msg}",
+        );
+
+        // And it must clear once the operator has dealt with the file.
+        std::fs::remove_file(&legacy).expect("remove legacy");
+        FjallTuningPersistence::open(dir.path()).expect("open after the legacy file is gone");
+    }
+
     #[tokio::test]
-    async fn store_with_redb_persistence_rehydrates_on_restart() {
+    async fn store_with_fjall_persistence_rehydrates_on_restart() {
         let dir = tempfile::tempdir().expect("tmp");
         // Boot 1: customise + set.
         {
-            let p = Arc::new(RedbTuningPersistence::open(dir.path()).expect("open"));
+            let p = Arc::new(FjallTuningPersistence::open(dir.path()).expect("open"));
             let s = TuningStore::with_persistence(p);
             let params = TuningParams {
                 gc_interval_s: 1200,
@@ -576,7 +662,7 @@ mod tests {
             s.set(params).await.expect("valid");
         }
         // Boot 2: re-open with same dir.
-        let p = Arc::new(RedbTuningPersistence::open(dir.path()).expect("re-open"));
+        let p = Arc::new(FjallTuningPersistence::open(dir.path()).expect("re-open"));
         let s = TuningStore::with_persistence(p);
         assert_eq!(s.get().await.gc_interval_s, 1200);
     }

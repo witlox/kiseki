@@ -339,7 +339,7 @@ explicitly accept reduced durability.
 
 | sub-phase | what |
 |---|---|
-| 5.1 | Slab format types + serialization + tests (`crates/kiseki-chunk-cluster/src/slab.rs`) |
+| 5.1 | Slab format types + serialization + tests (`crates/kiseki-chunk/src/slab.rs`) |
 | 5.2 | `ChunkRefLocation` enum + ChunkRef changes; protobuf updates for delta payload |
 | 5.3 | Compactor task (per-shard background, configurable trigger thresholds) |
 | 5.4 | Slab fan-out via existing `pick_placement` + `write_chunk_ec` |

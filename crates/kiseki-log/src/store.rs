@@ -137,13 +137,25 @@ impl MemShardStore {
             range_end: [0xff; 32],
         };
         let mut shards = self.shards.lock().lock_or_die("store.shards");
-        // Idempotent: don't overwrite if shard already exists (e.g., restored from redb).
+        // Idempotent: don't overwrite if the shard already exists
+        // (e.g. restored from the persistent store).
         shards.entry(shard_id).or_insert(MemShard {
             info,
             deltas: Vec::new(),
             watermarks: ConsumerWatermarks::new(),
             gc_floor: SequenceNumber(0),
         });
+    }
+
+    /// Synchronous snapshot of a shard's record, or `None` if the shard
+    /// does not exist. Same read as the async `LogOps::shard_health`,
+    /// for callers that are not in an async context — the persistent
+    /// store's `&self` metadata setters persist the updated record from
+    /// here.
+    #[must_use]
+    pub fn shard_info(&self, shard_id: ShardId) -> Option<ShardInfo> {
+        let shards = self.shards.lock().lock_or_die("store.shards");
+        shards.get(&shard_id).map(|s| s.info.clone())
     }
 
     /// Update a shard's split thresholds (for testing auto-split).

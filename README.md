@@ -119,7 +119,7 @@ kiseki-client cache --stats
 | **Client Cache** | L1 (memory) + L2 (NVMe), pinned/organic/bypass modes |
 | **Staging API** | Pre-fetch datasets, Slurm prolog/epilog, Lattice integration |
 | **Erasure Coding** | 4+2, 8+3, degraded reads, automatic repair |
-| **Raft Consensus** | Per-shard groups, mTLS, persistent log (redb), dynamic membership |
+| **Raft Consensus** | Per-shard groups, mTLS, persistent log (fjall), dynamic membership |
 | **Transports** | CXI, InfiniBand, RoCEv2, TCP+TLS with automatic failover |
 | **GPU-Direct** | NVIDIA cuFile + AMD ROCm for zero-copy training data loading |
 | **Encryption** | AES-256-GCM, HKDF-SHA256, FIPS via aws-lc-rs, crypto-shred |

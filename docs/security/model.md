@@ -59,9 +59,9 @@ Every chunk stored on disk is encrypted. There are no exceptions.
 | Data | Encryption | Location |
 |------|-----------|----------|
 | Chunk data on disk | System DEK (AES-256-GCM) | Data devices |
-| Inline small-file content | System DEK | `small/objects.redb` |
-| Delta payloads (filenames, attributes) | System DEK, wrapped with tenant KEK | Raft log / redb |
-| Delta headers (sequence, shard, operation type, timestamp) | Cleartext or system-encrypted | Raft log / redb |
+| Inline small-file content | System DEK | Small-object store (fjall, `small/objects/`) |
+| Delta payloads (filenames, attributes) | System DEK, wrapped with tenant KEK | Raft log (fjall) |
+| Delta headers (sequence, shard, operation type, timestamp) | Cleartext or system-encrypted | Raft log (fjall) |
 | Backup data | System-encrypted | External backup target |
 | Federation replication | Ciphertext-only | Replication stream |
 

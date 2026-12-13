@@ -52,6 +52,22 @@ tempfile = "3"
 
 [dev-dependencies]
 kiseki-control = { workspace = true }
+# Manual CPU profiling of the 3-node committer probe
+# (tests/committer_round_probe.rs::profile_pipelined_drain_flamegraph).
+# pprof samples via `setitimer`, not `perf_event_open`, so it needs
+# neither a `perf` binary nor a relaxed perf_event_paranoid — the same
+# reason kiseki-server's `pprof` feature uses it.
+pprof = { version = "0.15", features = ["flamegraph"] }
+# Heap profiling of the same drain (tests/committer_drain_heap.rs).
+# That file is a SEPARATE test binary because dhat needs a
+# #[global_allocator], which is crate-scoped — instrumenting the
+# allocator in committer_round_probe.rs would contaminate the latency
+# numbers that probe publishes.
+dhat = "0.3"
+# Already a direct dependency above; repeated here so the `tests/`
+# integration targets can build a `prometheus::Registry` to gather the
+# `hot-path-trace` histogram from (tests/hot_path_pif_spans.rs).
+prometheus = { workspace = true }
 proptest = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tokio-stream = "0.1"
