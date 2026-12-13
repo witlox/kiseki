@@ -1,0 +1,10 @@
+# ADR implementation references that do not resolve.
+# SHRINK-ONLY: a new entry fails the gate, and a stale entry
+# (no longer a miss) also fails — delete it when you fix the ADR.
+# A RENAME does not belong here: correct the ADR instead.
+035-node-lifecycle-drain.md	symbol	trigger_transfer_leader
+037-test-infrastructure.md	symbol	active_sessions
+037-test-infrastructure.md	symbol	is_alive
+037-test-infrastructure.md	symbol	subscribe_health
+042-native-gateway-data-service.md	path	docs/admin/native-gateway.md
+049-cluster-device-inventory-and-metadata-placement.md	path	crates/kiseki-server/src/cluster_control/device_catalog.rs

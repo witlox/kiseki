@@ -37,7 +37,7 @@
         rust-fmt rust-fmt-check rust-clippy rust-deny rust-build \
         check fmt build clean help arch-check \
         kernel-coverage invariant-attribution unit-source-integrity \
-        unbound-steps self-witnessing-steps check-tools bdd-tmpdir
+        unbound-steps self-witnessing-steps adr-impl-refs check-tools bdd-tmpdir
 
 SHELL := /bin/bash
 
@@ -105,7 +105,7 @@ NEXTEST_FAST_UNIT_TLS_PEER ?= $(CARGO) nextest run --profile fast -p kiseki-chun
 KISEKI_SERVER_BIN  ?= target/debug/kiseki-server
 # The BDD harness gives every spawned node a `tempfile::tempdir()` data
 # dir (`cluster_harness.rs`), which honors TMPDIR and otherwise lands in
-# /tmp. On a host where /tmp is a tmpfs that puts every node's redb/fjall
+# /tmp. On a host where /tmp is a tmpfs that puts every node's fjall
 # store in RAM: four concurrent scenarios x three nodes exhausted a 14 GiB
 # tmpfs mid-run, and the failure mode is a hard EDQUOT partway through a
 # lane rather than a clean error. Pin it to a disk-backed path under
@@ -300,7 +300,16 @@ self-witnessing-steps: ## Gate: no BDD Then step asserts on state it wrote itsel
 	@# zero -- unlike unbound-steps there is no backlog to drain.
 	python3 verification/self-witnessing-steps.py
 
-check: rust-fmt-check rust-clippy test-fast arch-check kernel-coverage invariant-attribution unit-source-integrity unbound-steps self-witnessing-steps ## Pre-commit (Tier 1 + lint + arch + kernel reachability + proof-claim honesty + proof-source integrity + BDD step reachability)
+.PHONY: adr-impl-refs
+adr-impl-refs: ## Gate: ADRs must not cite implementation that does not exist
+	@# ADRs name files, lines and symbols; code moves and the references
+	@# rot. The expensive failure is a RENAME -- the reference reads as
+	@# "never built" when the code shipped elsewhere, which is how work
+	@# gets duplicated. Shrink-only baseline: a new miss fails, and a
+	@# baselined entry that no longer misses also fails.
+	python3 verification/adr-impl-refs.py
+
+check: rust-fmt-check rust-clippy test-fast arch-check kernel-coverage invariant-attribution unit-source-integrity unbound-steps self-witnessing-steps adr-impl-refs ## Pre-commit (Tier 1 + lint + arch + kernel reachability + proof-claim honesty + proof-source integrity + BDD step reachability)
 
 verify: check ## Alias for `check` — the pre-commit standard
 

@@ -5,7 +5,7 @@ This directory contains Kiseki's machine-checked formal verification suite combi
 1. **24 In-Place Rust MIR Verification Units** built with Google's [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`), capturing compiled MIR directly from **153 live production functions** under `crates/` and replaying total-correctness proofs inside a standalone, sandboxed Lean 4.35.0 kernel (`linux_bwrap`, ExecSeal Tier 1) with **zero duplicated `.rs` files** in `verification/`.
 2. **5 Mechanized Lean 4 Distributed Protocol & Crash-Recovery Modules** (`verification/protocols/`) proving **24 state-machine and crash-recovery theorems** across quorum intersection, decoupled write durability, out-of-order chunk refcount convergence, block-journal mid-apply crash recovery, per-shard hydrator compaction-gap safety, and dynamic shard split/merge/drain protocols — independently replayed through `leanexport` + `nanoda_bin`.
 
-Together, the suite provides formal proof coverage across **all 19 invariant families** defined in [`specs/invariants.md`](../specs/invariants.md). For the full architectural overview, spec-first methodology, memory/FFI contracts, and trust boundary documentation, see [`docs/architecture/formal-verification.md`](../docs/architecture/formal-verification.md).
+Together, the suite touches **all 19 invariant families** listed in [`specs/architecture/enforcement-map.md`](../specs/architecture/enforcement-map.md) (§"Invariant Family"), in the sense that each family has at least one invariant ID named by a unit's `Spec.lean` or its target kernel `.rs`. That is a *per-family* claim, not a per-invariant one: of the 185 invariants defined in [`specs/invariants.md`](../specs/invariants.md), the 24 units and 5 protocol modules between them name **136** (counted 2026-12-13 over every `Spec.lean`, every target kernel `.rs`, and `protocols/*.lean`). See [Claimed but not proven](#claimed-but-not-proven) for the IDs this file used to claim and no longer does. For the full architectural overview, spec-first methodology, memory/FFI contracts, and trust boundary documentation, see [`docs/architecture/formal-verification.md`](../docs/architecture/formal-verification.md).
 
 ---
 
@@ -17,8 +17,9 @@ All 24 in-place Anneal units (153 live production callable functions) pass stand
 > body. It says nothing about whether production code ever *calls* that body, so
 > the 153 figure is the size of the proven set, **not of the protected surface**.
 >
-> Of the 145 `pub fn` items across the 21 `*_kernel.rs` modules, **113 are
-> referenced from workspace `src/`** and 32 have no caller anywhere. Those 32
+> Of the 145 `pub fn` items across the 21 `*_kernel.rs` modules, **119 are
+> referenced from workspace `src/`** and 26 have no caller anywhere
+> (`python3 verification/kernel-coverage.py`, 2026-12-13). Those 26
 > are tracked line-by-line in
 > [`kernel-coverage-allow.txt`](kernel-coverage-allow.txt) and gated by
 > [`kernel-coverage.py`](kernel-coverage.py) (`make kernel-coverage`, step
@@ -30,41 +31,143 @@ All 24 in-place Anneal units (153 live production callable functions) pass stand
 > **Being referenced is still not being enforced.** The 2026-12-11 boundary
 > audit found rules that pass that check while their *only* caller is itself a
 > function nothing invokes — the proven rule sits behind a dead wrapper, so the
-> shipped system does not apply it. Four such cases were shipping blockers.
-> `kernel-coverage.py --report` lists these depth-2 candidates; they are
-> reported but deliberately **not** gated, because the regex call-graph is too
-> coarse to block on (trait dispatch collapses by name, binaries are not
-> modelled), so the list contains false positives and must be read by hand.
+> shipped system does not apply it. Four such cases were shipping blockers. The
+> same run reports **8** rules reachable only through a wrapper nothing calls
+> and **29** reachable only from test code. `kernel-coverage.py --report` lists
+> these depth-2 candidates; they are reported but deliberately **not** gated,
+> because the regex call-graph is too coarse to block on (trait dispatch
+> collapses by name, binaries are not modelled), so the list contains false
+> positives and must be read by hand.
 >
 > Treat "153 verified functions" as a statement about proofs, and this section
 > as the statement about coverage.
+
+> **What the invariant column is, and is not.** The **Invariants & ADRs
+> Verified** column lists only IDs that appear in the unit's `Spec.lean` or in
+> its target production `.rs` — that is, IDs the proof or the kernel rustdoc
+> actually names. `verification/invariant-attribution.py` (a `make check` gate)
+> enforces exactly that correspondence. Rows were narrowed to it on 2026-12-13;
+> IDs that earlier rows claimed and the units do not name are listed under
+> [Claimed but not proven](#claimed-but-not-proven) below rather than deleted,
+> because several are real intent against a future kernel.
+>
+> Two blind spots in that gate, so read them by hand: it parses only the
+> **section 1** table (the protocol table in section 2 has three columns, so the
+> gate reads an empty claim cell and checks nothing — section 2's claims were
+> checked manually on 2026-12-13 and all 29 IDs appear in their modules), and
+> its ID regex does not match the `I-FUSE-n` spelling, so row 24 is ungated.
 
 | # | Unit Directory | Mode & Profile | Live Production Rust Target | Invariants & ADRs Verified | Verdict |
 |---|----------------|----------------|-----------------------------|----------------------------|---------|
 | 1 | `inplace_shard_inline_threshold/` | `selected_unit` (`UnitTheoremV2`) | `crates/kiseki-log/src/shard_inline_threshold.rs` (1 fn) | **`I-SF1`**, **`ADR-030 §3`**: `[floor, ceiling]` clamp envelope, exact interior `avail / proj` quotient, `proj = 0` safety | `selected_unit_verified` |
 | 2 | `inplace_pool_capacity_thresholds/` | `selected_unit` (`UnitTheoremV2`) | `crates/kiseki-chunk/src/device.rs` (6 fns) | **`I-C5`**, **`I-D3`**, **`ADR-024`**, **`ADR-048`**: NVMe `(75,85,92,97)` & HDD `(85,92,97,99)`, 5-state `PoolHealth`, client vs internal write admission, SMART wear/sector evacuation | `selected_unit_verified` |
 | 3 | `inplace_format_versioning/` | `selected_unit` (`UnitTheoremV2`) | `crates/kiseki-common/src/versioning.rs` (1 fn) | **`I-CP3`**, **`ADR-004`**: Rolling-upgrade wire-format compatibility (`Compatible`, `ForwardCompatible`, fail-closed `Incompatible`) | `selected_unit_verified` |
-| 4 | `inplace_time_and_skew_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-common/src/time_kernel.rs` (6 fns) | **`I-T5`**, **`I-T6`**, **`I-T7`**: Joint HLC strict lexicographic monotonicity & ceiling detection; overflow-free clock-skew classification & write refusal | `crate_verified` |
+| 4 | `inplace_time_and_skew_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-common/src/time_kernel.rs` (6 fns) | **`I-T5`**, **`I-T6`**: Joint HLC strict lexicographic monotonicity & ceiling detection; overflow-free clock-skew classification & write refusal | `crate_verified` |
 | 5 | `inplace_block_extent_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-block/src/extent_kernel.rs` (5 fns) | **`I-C7`**, **`ADR-029`**: Overflow-immune `Extent` bounds, saturating end, bidirectional adjacency, and interval-union merge | `crate_verified` |
 | 6 | `inplace_log_shard_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-log/src/shard_kernel.rs` (4 fns) | **`I-O6`**, **`F-O6`**, **`I-L4`**, **`I-A4`**, **`ADR-033/034`**: 7-state `ShardState` write gate, busy mutex, multi-consumer + audit GC watermark floor | `crate_verified` |
-| 7 | `inplace_node_drain_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-control/src/node_drain_kernel.rs` (7 fns) | **`I-N1`..`I-N7`**, **`I-SF3`**, **`I-SF4`**, **`ADR-035`**: 5-state node lifecycle matrix, RF-floor drain gate, caught-up learner promotion, migration concurrency cap | `crate_verified` |
-| 8 | `inplace_client_ffi_kernel/` | `selected_unit` (`UnitTheoremV2` FFI) | `crates/kiseki-client/src/ffi_kernel.rs` (3 `extern "C"` fns) | **`I-B2`**, **`I-B4`**, **`ADR-043`**: C-ABI non-null handle/pointer check, `(ptr, len)` slice guard, `u64` out-pointer read-after-write & disjointness frame law across all 8 FFI exports | `selected_unit_verified` |
+| 7 | `inplace_node_drain_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-control/src/node_drain_kernel.rs` (7 fns) | **`I-N1`..`I-N5`**, **`I-N7`**, **`I-L12`**, **`I-SF3`**, **`I-SF4`**, **`ADR-035`**: 5-state node lifecycle matrix, RF-floor drain gate, caught-up learner promotion, migration concurrency cap | `crate_verified` |
+| 8 | `inplace_client_ffi_kernel/` | `selected_unit` (`UnitTheoremV2` FFI) | `crates/kiseki-client/src/ffi_kernel.rs` (3 `extern "C"` fns) | **`ADR-043`**: C-ABI non-null handle/pointer check, `(ptr, len)` slice guard, `u64` out-pointer read-after-write & universal `CallerMemory` disjointness frame law. The theorems cover the **three** kernel guards; all 8 `libkiseki_client` exports call them (`client/src/ffi.rs:152-153,199,228-231,276-279,312-314,338-339,368-369,400-401`), which is enforcement, not proof | `selected_unit_verified` |
 | 9 | `inplace_block_alloc_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-block/src/block_alloc_kernel.rs` (6 fns) | **`I-C7`**, **`I-C8`**, **`ADR-029`**: Power-of-two block alignment, free-range bounds, split-remainder conservation, dual-superblock magic/version/generation check | `crate_verified` |
-| 10 | `inplace_crush_placement_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-chunk/src/crush_placement_kernel.rs` (7 fns) | **`I-C3`**, **`I-C4`**, **`I-C6`**, **`I-C9`**, **`I-D1`..`I-D5`**, **`ADR-024/048`**: Distinct-device fragment placement, removed-device index lifting, 3-band inline/slab/direct routing, device lifecycle & safe removal | `crate_verified` |
-| 11 | `inplace_inline_budget_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-common/src/inline_budget_kernel.rs` (5 fns) | **`I-L7`**, **`I-L9`**, **`I-SF2`**, **`I-SF7`**, **`ADR-030`**: System-disk soft/hard metadata pressure clamp (`FLOOR = 128 B`) and Raft inline MiB/s throughput guard | `crate_verified` |
-| 12 | `inplace_shard_topology_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-control/src/shard_topology_kernel.rs` (6 fns) | **`I-L10`**, **`I-L11`**, **`I-L12`**, **`I-L15`**, **`I-SF4`**, **`ADR-033`**: Initial shard formula `max(4, ceil(1.5*N))`, ratio floor, round-robin leader tie-break, `[start, end)` key routing, `[2h, 24h]` backoff | `crate_verified` |
-| 13 | `inplace_split_merge_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-log/src/split_merge_kernel.rs` (7 fns) | **`I-L6`**, **`I-L8`**, **`I-L13`**, **`I-L14`**, **`I-O1`**, **`I-O2`**, **`I-O5`**, **`ADR-034/040`**: 3D shard ceiling split trigger, unpruned replay gate, cross-shard `EXDEV`, `< 25%` 24h merge admission, HLC tie-break order | `crate_verified` |
-| 14 | `inplace_tenant_policy_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-control/src/tenant_policy_kernel.rs` (9 fns) | **`I-T1`..`I-T4c`**, **`I-X1`**, **`I-K9`**, **`I-K14`**, **`I-O3`**, **`I-C2b`**: 128-bit tenant isolation, `AccessRequest` lifecycle & expiry, hierarchical quota, compliance staleness floor & compression veto, retention-hold GC veto | `crate_verified` |
-| 15 | `inplace_key_epoch_dedup_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-crypto/src/key_epoch_dedup_kernel.rs` (7 fns) | **`I-K1`..`I-K8`**, **`I-K10`..`I-K12`**, **`I-X2`**, **`I-CP2`**, **`ADR-044`**: Rotation epoch window, strictly monotonic rotation, atomic DEK re-wrap switch, crypto-shred compliance gate, dedup policy admission, circuit breaker | `crate_verified` |
-| 16 | `inplace_view_pin_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-view/src/view_pin_kernel.rs` (6 fns) | **`I-V1`..`I-V4`**, **`I-CS2`**, **`I-CS3`**: Positive MVCC pin TTL clamp, expiry & sequence protection, bounded-staleness read window, monotonic view watermark & `Building -> Ready` transition | `crate_verified` |
-| 17 | `inplace_audit_policy_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-audit/src/audit_policy_kernel.rs` (6 fns) | **`I-A1`..`I-A6`**: Strictly monotonic audit sequence, coherent tenant export filter, cluster-admin tenant anonymization, audit GC consumer watermark & safety-valve gap marker | `crate_verified` |
-| 18 | `inplace_advisory_telemetry_budget_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-advisory/src/telemetry_budget_kernel.rs` (8 fns) | **`I-WA5`**, **`I-WA8`**, **`I-WA15`**, **`I-WA16`**, **`I-WA17`**, **`ADR-020/021`**: `k >= 5` anonymity floor, covert-channel payload/delay bucketing, batched audit flush, hint payload & token-bucket rate caps | `crate_verified` |
-| 19 | `inplace_advisory_workflow_policy_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-common/src/advisory_policy_kernel.rs` (9 fns) | **`I-WA1`..`I-WA4`**, **`I-WA6`**, **`I-WA7`**, **`I-WA9`..`I-WA14`**, **`I-WA18`**: Hierarchical hint budgets, `Enabled/Draining/Disabled` opt-out lifecycle, strict monotonic phase ring, capability ceiling, uniform `SCOPE_NOT_FOUND` anti-oracle | `crate_verified` |
-| 20 | `inplace_client_cache_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-client/src/client_cache_kernel.rs` (10 fns) | **`I-CC1`..`I-CC12`**, **`I-O4`**, **`ADR-031`**: L1/L2 cache epoch & revocation check, 30s metadata TTL, 5s disconnect & crypto-shred cache wipe, shred detection latency bound, `CacheMode` compliance override, staging caps | `crate_verified` |
-| 21 | `inplace_spiffe_san_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-common/src/spiffe_san_kernel.rs` (8 fns) | **`I-Auth1`..`I-Auth4`**, **`I-K13`**, **`I-B1`**, **`I-B3`**, **`I-NG4`**, **`ADR-042`**: RFC 3986 percent-decode normalization, control/slash/NUL smuggling rejection, unique tenant SAN rule, non-empty `[1, 256]` idempotency key | `crate_verified` |
-| 22 | `inplace_pnfs_security_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-gateway/src/pnfs_security_kernel.rs` (7 fns) | **`I-PN1`..`I-PN8`**, **`ADR-038`**: Dual-opt-in NFS plaintext gate + single-tenant cap + halved 60s TTL, 8-op DS allowlist, constant-time `fh4` MAC + expiry check, active-node layout eligibility | `crate_verified` |
-| 23 | `inplace_native_gateway_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-proto/src/native_gateway_kernel.rs` (10 fns) | **`I-NG1`..`I-NG17`**, **`ADR-042`**, **`ADR-047`**: Trusted-compute dual opt-in, `sync_apply` POSIX vs async surface selection, stream cap, fenced-write precedence (`lease -> epoch`), stream framing FSM, monotonic inode, CXI pre-decode DoS guard | `crate_verified` |
-| 24 | `inplace_fuse_safety_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-fuse/src/fuse_safety_kernel.rs` (9 fns) | **`I-FUSE-1`..`I-FUSE-8`**, **`ADR-043`**: Exactly-once `ReplySlot` finalization & `EIO` drop fallback, panic/cancel isolation & guaranteed `in_flight` slot release, `ZeroOnCancel` drop zeroization, non-blocking `EAGAIN` backpressure, watchdog recovery | `crate_verified` |
+| 10 | `inplace_crush_placement_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-chunk/src/crush_placement_kernel.rs` (7 fns) | **`I-C3`**, **`I-C4`**, **`I-C6`**, **`I-D2`**, **`I-D4`**, **`I-D5`**, **`ADR-024`**, **`ADR-030`**: Distinct-device fragment placement, removed-device index lifting, 3-band inline/slab/direct routing, device lifecycle & safe removal | `crate_verified` |
+| 11 | `inplace_inline_budget_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-common/src/inline_budget_kernel.rs` (5 fns) | **`I-SF2`**, **`I-SF7`**, **`ADR-030`**: System-disk soft/hard metadata pressure clamp and Raft inline MiB/s throughput guard. The theorems are parametric in `floor`; the production call site passes `INLINE_FLOOR = 128 B` (`kiseki-control/src/threshold.rs:54,89`) | `crate_verified` |
+| 12 | `inplace_shard_topology_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-control/src/shard_topology_kernel.rs` (6 fns) | **`I-L10`**, **`I-L11`**, **`I-L12`**, **`I-L15`**, **`I-SF4`**, **`ADR-030`**, **`ADR-033`**: Initial shard formula `max(min(multiplier × N, shard_cap), shard_floor)` (ADR-033 §1; defaults `multiplier = 3`, `shard_cap = 64`, `shard_floor = 3` — `shard_topology.rs:38-42`), integer ratio floor, fewest-leaders / lowest-`NodeId` tie-break, `[start, end)` key routing with closed tail, `[2h, 24h]` default backoff clamp | `crate_verified` |
+| 13 | `inplace_split_merge_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-log/src/split_merge_kernel.rs` (7 fns) | **`I-L6`**, **`I-L8`**, **`I-L11`**, **`I-L13`**, **`I-L14`**, **`I-O2`**, **`I-O5`**, **`I-SF6`**, **`ADR-033`**, **`ADR-034`**: 3D shard ceiling split trigger, unpruned replay gate, cross-shard `EXDEV`, `< 25%`-on-every-dimension merge admission with post-merge ratio floor, HLC tie-break order. ADR-034's 24 h `merge_interval` is **not** a term in `can_merge_adjacent_shards` — the dwell is a caller obligation | `crate_verified` |
+| 14 | `inplace_tenant_policy_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-control/src/tenant_policy_kernel.rs` (9 fns) | **`I-T1`**, **`I-T2`**, **`I-T4`**, **`I-Auth4`**, **`I-K5`**, **`I-K9`**, **`I-K14`**, **`I-K15`**, **`I-C2`**, **`I-C2b`**, **`I-CS2`**: 128-bit tenant isolation, `AccessRequest` lifecycle & expiry, hierarchical quota, compliance staleness floor & compression veto, `[5, 300]`s crypto-shred cache TTL window, retention-hold GC veto | `crate_verified` |
+| 15 | `inplace_key_epoch_dedup_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-crypto/src/key_epoch_dedup_kernel.rs` (7 fns) | **`I-K5`**, **`I-K6`**, **`I-K10`**, **`I-K15`**, **`I-K16`**, **`I-K17`**, **`I-K20`**, **`I-X2`**, **`I-C2b`**, **`ADR-011`**, **`ADR-028`**: Rotation epoch window, strictly monotonic rotation, atomic DEK re-wrap switch, crypto-shred compliance gate, dedup policy admission, circuit breaker | `crate_verified` |
+| 16 | `inplace_view_pin_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-view/src/view_pin_kernel.rs` (6 fns) | **`I-V1`..`I-V4`**, **`I-CS2`**, **`I-K9`**, **`I-L4`**, **`ADR-040`**: Positive MVCC pin TTL clamp, expiry & sequence protection, bounded-staleness read window, monotonic view watermark & `Building -> Ready` transition | `crate_verified` |
+| 17 | `inplace_audit_policy_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-audit/src/audit_policy_kernel.rs` (6 fns) | **`I-A1`..`I-A5`**, **`ADR-009`**, **`ADR-015`**: Strictly monotonic audit sequence, coherent tenant export filter, cluster-admin tenant anonymization, audit GC consumer watermark & safety-valve gap marker | `crate_verified` |
+| 18 | `inplace_advisory_telemetry_budget_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-advisory/src/telemetry_budget_kernel.rs` (8 fns) | **`I-WA5`**, **`I-WA7`**, **`I-WA8`**, **`I-WA15`**, **`I-WA16`**, **`I-WA17`**, **`ADR-020/021`**: `k >= 5` anonymity floor (`MIN_K_ANONYMITY_FLOOR = 5`), covert-channel payload/delay bucketing, batched audit flush, hint payload & token-bucket rate caps | `crate_verified` |
+| 19 | `inplace_advisory_workflow_policy_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-common/src/advisory_policy_kernel.rs` (9 fns) | **`I-WA1`**, **`I-WA3`**, **`I-WA6`**, **`I-WA7`**, **`I-WA9`**, **`I-WA10`**, **`I-WA12`..`I-WA15`**, **`I-WA18`**, **`I-WA19`**: Hierarchical (`Cluster >= Org >= Project >= Workload`) hint budgets, `Enabled/Draining/Disabled` opt-out lifecycle, strict monotonic phase ring, capability ceiling, uniform `SCOPE_NOT_FOUND` anti-oracle | `crate_verified` |
+| 20 | `inplace_client_cache_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-client/src/client_cache_kernel.rs` (10 fns) | **`I-CC1`**, **`I-CC3`**, **`I-CC5`..`I-CC7`**, **`I-CC9`..`I-CC13`**, **`ADR-031`**: L1/L2 cache epoch & revocation check, parametric metadata-TTL freshness (`I-CC3` default **5 s**, `client/src/policy.rs:42`), parametric fabric-disconnect wipe trigger (`I-CC6` default **300 s**), crypto-shred cache wipe & detection-latency bound, `CacheMode` compliance override, staging caps (depth `<= 10`, files `<= 100 000`) | `crate_verified` |
+| 21 | `inplace_spiffe_san_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-common/src/spiffe_san_kernel.rs` (8 fns) | **`I-Auth1`**, **`I-Auth3`**, **`I-NG1`**, **`I-NG5`**, **`I-NG17`**, **`I-NG21`**: RFC 3986 percent-decode normalization, control/slash/NUL smuggling rejection, unique tenant SAN rule (`count = 1`), non-empty `[1, 64]`-byte idempotency key (`MAX_IDEMPOTENCY_KEY_BYTES = 64`, `spiffe_san_kernel.rs:17`) | `crate_verified` |
+| 22 | `inplace_pnfs_security_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-gateway/src/pnfs_security_kernel.rs` (7 fns) | **`I-PN1`**, **`I-PN4`**, **`I-PN6`**, **`I-PN7`**, **`I-PN8`**, **`ADR-038`**, **`ADR-039`**: Dual-opt-in NFS plaintext gate + single-tenant cap + halved 60 s TTL (`PLAINTEXT_HALVED_LAYOUT_TTL_SECS`), **11**-opcode RFC 8881/8435 DS allowlist, `fh4` admissibility (`!revoked ∧ mac_matches ∧ expiry > now ∧ stripe_index = 0`), active-node layout eligibility, full-segment MDS cache-hit coverage. `mac_matches` is an *input*: the constant-time compare itself lives at `gateway/src/pnfs.rs:213-223` and is outside the proof | `crate_verified` |
+| 23 | `inplace_native_gateway_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-proto/src/native_gateway_kernel.rs` (10 fns) | **`I-NG6c`**, **`I-NG9`**, **`I-NG11`**, **`I-NG12`**, **`I-NG14`**, **`I-NG18`**, **`I-NG19`**, **`I-NG22`**, **`I-NG24`**, **`I-NG26`**, **`I-NG28`**, **`ADR-042`**: Trusted-compute dual opt-in, unary / streaming / 64 MiB-multipart write tiering, pre-allocation stream cap, fencing token validated strictly *before* idempotency dedup (`I-NG18`), drain-quiesce lease TTL gate, `workflow_ref` write policy, single-`first`-frame stream automaton, never-reused monotonic inode, `NodeBindings` drain-state table, CXI 4-gate pre-decode DoS limiter | `crate_verified` |
+| 24 | `inplace_fuse_safety_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-fuse/src/fuse_safety_kernel.rs` (9 fns) | **`I-FUSE-1`..`I-FUSE-4`**, **`I-FUSE-7`**, **`I-FUSE-8`**, **`ADR-043`**: Exactly-once `ReplySlot` finalization & `EIO` drop fallback, panic/cancel isolation & guaranteed `in_flight` slot release, `ZeroOnCancel` drop zeroization, non-blocking `EAGAIN` backpressure, watchdog recovery | `crate_verified` |
+
+### Claimed but not proven
+
+Until 2026-12-13 the table above claimed **54 invariant IDs** that appear in
+neither the unit's `Spec.lean` nor its target `.rs`. They are recorded here
+rather than silently dropped, because the reason differs per ID and the repair
+differs with it. Nothing below is proven today; treat every line as **intent**.
+Each was checked against `specs/invariants.md`, the unit's `Spec.lean`,
+`Proof.lean`, `request.json`, and the target `.rs` on 2026-12-13.
+
+**Not expressible as a scalar MIR predicate** — the invariant is a whole-system
+or structural property, so narrowing the row is the correct repair and the ID
+should never return to it:
+
+| Row | Dropped | Why |
+|---|---|---|
+| Row 15 | `I-K1`, `I-K2`, `I-K3`, `I-K4`, `I-K7`, `I-K8` | "no plaintext chunk ever persisted", "no plaintext on the wire", envelope layering, ciphertext-without-plaintext access, AEAD-everywhere, keys-never-logged. None is a scalar function of scalar arguments. |
+| Row 15 | `I-K11`, `I-K12` | Tenant-KMS-loss responsibility and key-manager availability — operational contracts, not code predicates. |
+| Row 14 | `I-T3`, `I-T4c` | Cross-tenant key inaccessibility; audit-logging of cluster-admin pool changes. |
+| Row 17 | `I-A6` | `SetTuningParams` audit recording — an emit-site obligation, not a decision function. |
+| Row 7 | `I-N6` | Node-transition audit recording. The unit proves the transition *matrix*; it does not prove anything is written to the audit shard. |
+| Row 11 | `I-L7`, `I-L9` | Delta-envelope header/payload separation; inline-payload immutability. |
+| Row 10 | `I-D1` | Automatic EC/replica repair on device failure. |
+| Row 20 | `I-CC2`, `I-CC8` | Zeroize-before-deallocate; cache ephemerality / orphan-pool adoption. |
+| Row 19 | `I-WA2` | Advisory-subsystem isolation from the data path. |
+| Row 22 | `I-PN2`, `I-PN3` | DS statelessness; DS plaintext boundary. |
+| Row 24 | `I-FUSE-5`, `I-FUSE-6` | Dedicated `kiseki-fuse-session` thread; `Send + Sync + 'static` bound. Both are type- and thread-level facts. |
+
+**Proven elsewhere in this suite** — the ID is real and covered, by a different
+unit or by a section-2 protocol module, so only the row was wrong:
+
+| Row | Dropped | Actually proven in |
+|---|---|---|
+| Row 13 | `I-O1` | `protocols/TopologyDrainAndMerge.lean` |
+| Row 10 | `I-D3` | Row 2 (`inplace_pool_capacity_thresholds`, `chunk/src/device.rs`) |
+| Row 23 | `I-NG2`, `I-NG16` | `protocols/DecoupledAckRaft.lean` |
+| Row 22 | `I-PN5` | `protocols/TopologyDrainAndMerge.lean` |
+
+**Genuine coverage gaps** — plausible future kernel work, no proof today:
+row 4 `I-T7` (Raft-sequence vs HLC ordering layering; the unit proves HLC
+monotonicity, not the layering), row 14 `I-X1` and `I-O3`, row 15 `I-CP2`
+(single hydrator per node), row 16 `I-CS3` (cross-site eventual consistency),
+row 20 `I-O4` (control-plane-free discovery), row 21 `I-Auth2`, `I-Auth4` and
+`I-K13`, row 21 `I-NG4` (cross-shard rename `EXDEV`; the related `I-L8` is
+proven in row 13, but no unit proves `I-NG4` itself), row 19 `I-WA4` and
+`I-WA11`, row 23 `I-NG1`, `I-NG3`, `I-NG5`,
+`I-NG7`, `I-NG8`, `I-NG10`, `I-NG13`, `I-NG15`, `I-NG17`. (Row 21 *does* prove
+`I-NG1`, `I-NG5` and `I-NG17` for the SAN/idempotency-key surface; row 23's
+claim to them was about the proto-handler surface, which is unproven.)
+
+**IDs that do not exist.** Four of the dropped claims named invariants that
+`specs/invariants.md` does not define at all:
+
+* **`I-B1`..`I-B4`** (rows 8 and 21). Searched `specs/`, `docs/` and `crates/`
+  with `grep -rnoE '\bI-B[0-9]{1,2}[a-z]?\b'` and a whole-repo pass over
+  `*.md *.rs *.lean *.py *.txt *.feature *.json`: the only hits are *consumers*
+  — this file, `invariant-attribution-allow.txt`,
+  `docs/architecture/formal-verification.md`, `docs/security/model.md`,
+  `specs/architecture/enforcement-map.md:431` and
+  `specs/escalations/2026-12-11-proven-rules-not-enforced.md`. There is no
+  boundary/FFI invariant family in `specs/invariants.md` (its 26 `##` sections
+  are listed there); `I-B1`..`I-B4` are a shorthand four documents share and no
+  spec defines. Either add the family to `specs/invariants.md` or stop citing it.
+* **`I-C9`** (row 10). The Chunk family is `I-C1`..`I-C8` plus `I-C2b`.
+* **`I-CC4`** (row 20, via the `I-CC1`..`I-CC12` range). The Client Cache family
+  skips 4: it is `I-CC1`..`I-CC3`, `I-CC5`..`I-CC13`.
+* **`I-NG6`** (row 23, via the `I-NG1`..`I-NG17` range). The ID is split:
+  `I-NG6a`, `I-NG6b`, `I-NG6c`. Only `I-NG6c` is proven.
+Separately, `I-FUSE-3.1` appears in `fuse_safety_kernel.rs:2,17,61` and in unit
+24's `Spec.lean`, but not in `specs/invariants.md`. It is a kernel-local
+refinement of `I-FUSE-3`, not a spec ID — row 24 cites `I-FUSE-3` for it.
+
+**Family coverage is unaffected.** Each of the 19 families in
+`specs/architecture/enforcement-map.md:412-431` still has at least one ID named
+by a `Spec.lean` or kernel `.rs`, so `CLAUDE.md`'s "covering all 19 invariant
+families" survives the narrowing. The one sub-range with zero support is
+`I-B1`..`I-B4` inside family 19 ("Cross-Cutting, FFI & FUSE"); that family is
+carried by `I-CP1`, `I-CP3`, `I-CP4`, `I-CP5`, `I-CP5b`, `I-CP6` and
+`I-FUSE-1`..`I-FUSE-4`, `I-FUSE-7`, `I-FUSE-8`.
+
+> **Narrowing these rows makes the allowlist stale on purpose.**
+> `invariant-attribution-allow.txt` is shrink-only, and `make check` fails on an
+> entry that is no longer unsupported. Re-baseline with
+> `python3 verification/invariant-attribution.py --update-allow` and check the
+> diff only ever removes lines.
 
 ---
 
@@ -90,7 +193,14 @@ verification/
 ├── batch.json                                     # Anneal batch manifest (schema_version 1, all 24 MIR units)
 ├── verify.sh                                      # End-to-end gate: [1/5] zero-dup, [2/5] Anneal batch, [3/5] receipt audit, [4/5] protocols + kernel replay, [5/5] kernel reachability
 ├── kernel-coverage.py                             # Gate [5/5]: every verified kernel fn must have a production caller
-├── kernel-coverage-allow.txt                      # Burn-down list of verified-but-unreachable kernel fns (30)
+├── kernel-coverage-allow.txt                      # Burn-down list of verified-but-unreachable kernel fns (26)
+├── invariant-attribution.py                       # `make check` gate: every invariant ID a row claims is in that unit's Spec.lean or target .rs
+├── invariant-attribution-allow.txt                # Shrink-only baseline of unsupported claims (re-baseline after narrowing a row)
+├── unit-source-integrity.py                       # `make check` gate: each unit still compiles standalone & matches its receipt's source digests
+├── unbound-steps.py                               # `make check` gate: no new BDD step definition is unreachable from every scenario
+├── unbound-steps-ceiling.txt                      # Shrink-only ceiling for the above
+├── self-witnessing-steps.py                       # `make check` gate: no BDD Then step asserts on state it wrote itself
+├── self-witnessing-inert-baseline.txt             # Baseline for the above
 ├── inplace_shard_inline_threshold/                # Unit 1:  crates/kiseki-log/src/shard_inline_threshold.rs
 ├── inplace_pool_capacity_thresholds/              # Unit 2:  crates/kiseki-chunk/src/device.rs
 ├── inplace_format_versioning/                     # Unit 3:  crates/kiseki-common/src/versioning.rs
@@ -125,6 +235,14 @@ verification/
 │   └── AllProtocols.lean                          # Umbrella entrypoint & #print axioms audit
 └── receipts/                                      # Machine-verifiable Anneal Receipt v3 JSON artifacts (24 files)
 ```
+
+`verify.sh` runs five steps, the last of which is `kernel-coverage.py`. The
+other four Python gates — `invariant-attribution.py`,
+`unit-source-integrity.py`, `unbound-steps.py`, `self-witnessing-steps.py` —
+are **not** part of `verify.sh`; they run from `make check` (`Makefile:303`)
+and from their own jobs in `.github/workflows/formal-verification.yml`. A green
+`make verify-lean` therefore says nothing about whether the claims in this file
+are honest; `make invariant-attribution` is what says that.
 
 ---
 

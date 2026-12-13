@@ -70,10 +70,26 @@ ALLOW_HEADER = [
 ROW = re.compile(r"^\|\s*(\d+)\s*\|(.+)$")
 BACKTICKED = re.compile(r"`([^`]+)`")
 # `I-NG6c`, `I-L4`, `I-CP-Move`
-INV = re.compile(r"\bI-[A-Za-z]{1,4}(?:[0-9]{1,2}[a-z]?|-[A-Za-z]+)\b")
+# Third alternative (`-[0-9]{1,2}(\.[0-9])?`) added 2026-12-13. Without it
+# the `I-FUSE-n` family matched NEITHER of the first two — `FUSE` consumed
+# the name, then alt 1 wanted a digit (next char is `-`) and alt 2 wanted
+# `-[A-Za-z]+` (next is `-1`). All 8 of unit 24's claims were therefore
+# invisible to this gate: neither `ok` nor `BAD`, so the gate attested 18
+# of 19 invariant families while reporting a clean sweep. The `\.[0-9]`
+# tail is for `I-FUSE-3.1`. Cross-check: under the old pattern
+# specs/invariants.md yielded 177 distinct ids, under this one 185 — the
+# documented total.
+INV = re.compile(r"\bI-[A-Za-z]{1,4}(?:[0-9]{1,2}[a-z]?|-[A-Za-z]+|-[0-9]{1,2}(?:\.[0-9])?)\b")
 # `I-N1`..`I-N7` / `I-N1`-`I-N7` / I-N1..I-N7
+# The `-?` in the family capture is load-bearing (added 2026-12-13). Without
+# it, `I-FUSE-1`..`I-FUSE-4` did not match at all: `[A-Za-z]{1,4}` consumed
+# `FUSE` and the next char was `-`, not a digit. The row's range therefore
+# contributed only the two endpoints that INV found literally, so I-FUSE-2
+# and I-FUSE-3 were CLAIMED BUT NEVER CHECKED — a range silently narrowing to
+# its endpoints is worse than one that fails loudly. With `-?`, the family is
+# captured as `FUSE-` and `f"I-{fam}{n}"` rebuilds `I-FUSE-2` correctly.
 RANGE = re.compile(
-    r"`?(I-([A-Za-z]{1,4}))([0-9]{1,2})`?\s*(?:\.\.|-{1,2}|–|through)\s*`?I-\2([0-9]{1,2})`?"
+    r"`?(I-([A-Za-z]{1,4}-?))([0-9]{1,2})`?\s*(?:\.\.|-{1,2}|–|through)\s*`?I-\2([0-9]{1,2})`?"
 )
 
 
