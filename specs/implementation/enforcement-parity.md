@@ -1630,3 +1630,52 @@ tranche like 21a/21b. The rule it follows: before proposing an ADR for
 behaviour found unspecified in `specs/invariants.md`, grep the ADR set —
 the invariant index and the ADR set are not the same corpus, and a gap in
 one is not a gap in the other.
+### Crypto-shred: a force-override is recorded only when a hold was actually overridden (2026-12-13)
+
+Today `api_keys_shred` (`admin_extra.rs:3152`) emits
+`crypto_shred_force_override_event` **unconditionally on every request**,
+and `check_shred_allowed` (`kiseki-crypto/src/shred.rs:56`) — the function
+that evaluates retention holds — has **zero references anywhere**. So
+every shred is recorded as a force-override and no hold is ever checked,
+which means the audit log cannot distinguish a shred that legitimately had
+no holds from one that bypassed a retention hold. ADR-010 §4 makes
+override the exception, requiring `force_without_hold_check: true` plus a
+documented reason.
+
+**Decided**: `api_keys_shred` calls `check_shred_allowed` and **refuses**
+when a hold exists unless the request carries an explicit override. The
+force-override event is emitted **only when an override actually
+occurred**; an ordinary shred with no holds gets an ordinary
+`KeyDestruction`. ADR-010 §4 is not amended — it was right.
+
+Consequences: `KeysShredBody` gains the override flag and reason;
+`check_shred_allowed` gains its first production caller; the shred path
+needs the hold input, which is ADR-051's `RetentionOracle` — so this is
+**sequenced behind 20b**, not available now. Until it lands, the audit
+trail over-reports overrides, which is the safe direction (it claims less
+authority than it has, rather than more).
+
+### Tenant-selectable KMS is in scope (2026-12-13)
+
+Four `TenantKmsProvider` implementations exist and are feature-gated in
+`release.yml:170` (`kms-vault`, `kms-aws`, `kms-azure`, `kms-gcp`), but
+the only registry holding them is
+`crates/kiseki-acceptance/tests/world/kms.rs:11` — **test-only** — and
+`kiseki-server` contains no reference to `vault` at all. A tenant cannot
+select a KMS provider through the product.
+
+**Decided**: needed, not descoped. ADR-028's external-KMS story gets a
+configuration surface: a production provider registry, a per-tenant
+provider selection persisted in control-plane state, and the
+`PolicyChange` audit event ADR-057 §1 claim 4 describes.
+
+This also unblocks the honest form of the crypto-shred decision above —
+`api_keys_shred`'s message ("tenant-side KMS destruction is the
+authoritative step") is only true for a tenant who *could* configure a
+tenant-side KMS.
+
+**Not yet sized or sequenced.** It is a new configuration + persistence
+path across `kiseki-server`, `kiseki-control` and proto, so it is nearer
+21b than an 18x tranche. Per the ADR-precedence rule it needs **no new
+ADR** — ADR-028 owns external tenant KMS providers; this is an amendment
+to it if anything needs recording.
