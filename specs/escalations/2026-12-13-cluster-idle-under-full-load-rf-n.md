@@ -52,8 +52,40 @@ round. **The two cancel exactly.** Adding nodes cannot increase aggregate
 write throughput, which is precisely the symptom the perf programme has
 been chasing since June.
 
-`specs/invariants.md` I-N3 requires **RF=3**. The implementation does not
-restrict voter sets at all.
+**Correction (2026-12-13, same day): RF=N is NOT a spec violation.** An
+earlier revision of this file said "I-N3 requires RF=3. The implementation
+does not restrict voter sets at all." That was wrong, and wrong in the
+direction that would have sent someone to "fix" a conformant system.
+
+I-N3 reads "The cluster MUST NOT operate **below** RF=3 for any shard at any
+intermediate state during a drain." That is a **floor, not a target**, and
+RF=N satisfies it for every N >= 3 — conservatively, with more replicas than
+required. I-N4 goes further and writes the quota the other way round:
+`DrainRefused: insufficient capacity to maintain **RF=N**`.
+
+So no invariant is violated, and that is precisely why no gate flagged
+this: **there is nothing here for a gate to catch.** The cost is real and
+measured, but it is a consequence of a choice nobody recorded making, not a
+breach of a rule.
+
+What the spec layer actually contains is a **contradiction**, which is the
+question for the architect:
+
+| source | says | status |
+|---|---|---|
+| I-N3 | RF >= 3 (floor) | Spec-only (ADR-035) |
+| I-N4 | "maintain RF=N" | Spec-only (ADR-035) |
+| ADR-030:25 | "50-node cluster, RF=3" | assumed in a CAPACITY calculation |
+| code (`raft_shard_store.rs:1062`) | `cluster_size = peers.len()` -> RF=N | shipped |
+
+ADR-030 assumes RF=3 when sizing disks. Nothing decides it as the placement
+policy. Both I-N3 and I-N4 are marked **Spec-only** by `invariants.md`'s own
+status column — unbuilt, by the spec's own admission.
+
+Note also that RF=N and the throughput model are not in conflict about
+durability: RF=N is *stronger* on replication and *weaker* on aggregate
+throughput. The trade is real in both directions, which is why it is a
+decision and not a defect.
 
 ## 2. What is idle, measured
 
