@@ -1892,3 +1892,42 @@ decision is taken on evidence.
 Related: ADR-022 rev-5 (the `SmallObjectStore` fjall swap) is cited by
 ADR-049 §5 and by `crates/kiseki-chunk/src/small_object_store.rs` but has no
 section in ADR-022 in either tree. Noted, not closed.
+
+## Tier 2 is not green on `main` — measured 2026-12-13, three runs
+
+`CLAUDE.md:15` says "BDD acceptance: 321 scenarios. CI green: 320 pass +
+1 `@flaky`". Both numbers are wrong. The suite runs **370 scenarios**, and
+a clean `main` worktree at `62e1f71` fails two of them.
+
+Three `make test-slow` runs, one of them a `git worktree` at `main` with
+the shard-key change absent:
+
+| Scenario | loaded (branch) | quiet (branch) | **main** |
+|---|---|---|---|
+| GH #99 — 2 of 6 shards never elect a leader (`multi-node-raft.feature:608`) | ✘ | ✘ | **✘** |
+| Write latency within SLO (`:273`) | ✘ | pass | pass |
+| Split boundary is the 256-bit midpoint (`:554`) | pass | ✘ | pass |
+| Native client dial (`native-gateway.feature:20`) | ✘ | ✘ | pass |
+| Writes resume after quorum restored (`:70`) | pass | pass | **✘** |
+
+Two conclusions, and one thing deliberately left unresolved:
+
+1. **GH #99 is deterministic and pre-existing** — 3/3 runs, including
+   main. Its panic names the mechanism: the control-plane apply hook
+   registers each shard's Raft group on every node, but the assigned
+   leader never calls `initialize_membership`, so the groups sit as
+   empty-membership learners that can never elect or accept a write.
+   That is a real unbuilt path, not a flake.
+2. **The rest of the suite is environment-flaky at ~2-3 failures per
+   run**, with a rotating cast — main produced a failure neither branch
+   run did. None of the five is tagged `@flaky`, so none gets the two
+   retries `acceptance.rs:781`'s `retry_filter` grants.
+3. **Not resolved:** the native-dial failure appeared in 2/2 branch runs
+   and 0/1 main runs. That is too little evidence to attribute to the
+   shard-key change and too much to dismiss. Settling it needs n≥3 per
+   side, which was not run.
+
+The first conclusion is the one that matters for this programme: a Tier 2
+gate that is red on main cannot gate anything, and a `CLAUDE.md` line
+claiming it is green is precisely the defect class these files exist to
+prevent. The count was stale by 49 scenarios.

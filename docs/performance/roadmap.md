@@ -65,6 +65,15 @@ proven by 13× throughput scaling conc-1→16 *without* W1 — so
 coalescing adds nothing against a 1 ms round. Reverted; ADR-046 kept
 as a rejected record.
 
+> ⚠️ **SUPERSEDED by W6 (Pass 4, the same day) — read `### W6` below
+> before acting on the next paragraph.** Log fsync coalescing was
+> **built (PR #152, merged), measured on GCP, and REJECTED**: server
+> floor 8.1 → 8.2 ms, p50 3.95 → 3.89 ms. The fsync wait is *parallel*
+> to `chunks.write_chunk` and the AE replication RTT inside the
+> `tokio::try_join!` fan in `mem_gateway::write_impl`, so shortening it
+> changes nothing. This document was read top-down on 2026-12-13 and
+> produced the wrong recommendation because this notice was not here.
+
 **The actual multi-protocol lever is log group-commit / fsync
 coalescing.** Pass 1's off-CPU profile under sustained load: 12.2 %
 of all sched-switch events were `kiseki-committer` in D state
@@ -440,3 +449,218 @@ config tune). #126 carries this.
    relevant *after* the software write path stops being the bottleneck;
    on `default` the NIC is the cap anyway, so this is a `compact` /
    `transport` / on-prem story, not a `default` one.
+
+---
+
+## W5 — the fsync coalescing domain: NOT per node (design note, 2026-12-13)
+
+**Status: reasoning + a probe to settle it. Nothing here is measured yet.**
+Recorded because an earlier framing in conversation said "one WAL per
+node", and that is wrong for a reason worth writing down.
+
+`fsync_coalescer.rs:43` states the constraint: the coalescer is
+per-`FjallLogStore` (per-shard), and *"cross-shard coalescing would
+require the shards to share a Database."* `Database::persist(SyncAll)`
+is per-Database, so the Database boundary **is** the coalescing domain.
+
+The tempting conclusion — one Database per node, all shards sharing it —
+is wrong. A storage node has **4–16 NVMe devices** (`targets.md`: 4 ×
+375 GB on the 6-node `default`, 8 × on the 3-node, 16 × on `transport`),
+and ADR-049 routes each fjall store to a device through a per-node
+`DeviceResolver`. One Database per node puts every shard's journal on one
+device: fsync amortises perfectly and then every metadata write in the
+node queues behind a single device's barrier, discarding the write
+bandwidth and queue depth of the other 3–15.
+
+fsync is a barrier at the **device/filesystem**, not at the process. So
+the coalescing domain should be **one Database per (device, purpose)**,
+with the shards the resolver placed on a device sharing that device's
+Database:
+
+| Granularity | fsyncs per AE round | Cross-device parallelism |
+|---|---|---|
+| per shard (today) | N shards → N fsyncs | yes, but no amortisation |
+| per node | 1 | **none — 1 of 4–16 devices** |
+| **per device** | 1 per device | yes, and amortised within each |
+
+Three things follow, none of them established:
+
+1. The win is bounded by **shards per device**, not shards per node. At
+   6 shards over 4 devices the amortisation factor is ~1.5, not 6 — so
+   the projected 8 ms → ~3 ms may be optimistic at low shard counts and
+   only reachable when shards per device is high.
+2. It interacts with ADR-049's resolver: shard→device placement becomes
+   a *performance* decision, not only a capacity one.
+3. The per-shard layout that landed in ADR-022 rev-6 is the correct fix
+   for the sequence-collision defect but the wrong end of this axis. It
+   is reversible — shard-qualified keys in a shared Database fix that
+   defect equally — and should not be reversed on reasoning alone.
+
+**What settles it:** an isolation A/B at the log layer, not another
+vertical run. `crates/kiseki-log/tests/multi_shard_transport.rs:353`
+(`measure_openraft_round_latency_fjall`) is the right instrument but is
+single-shard, `#[ignore]`, and prints instead of asserting. Extend it to
+N shards and run both layouts — N Databases vs 1 shared — and the delta
+is the fsync amplification, measured directly. Assert the **scaling
+shape**, following `crates/kiseki-composition/tests/pending_overlay_scaling.rs`,
+not a wall-clock budget.
+
+### W5 probe results — measured 2026-12-13
+
+`crates/kiseki-raft/tests/fsync_isolation.rs` plus a `#[cfg(test)]`
+persist counter in `fsync_coalescer.rs`. All ratio-asserting, none
+`#[ignore]`d. **Machine: AMD Ryzen 7 6800H, ext4 on a Crucial
+CT1000P3PSSD8 consumer NVMe.** Absolute milliseconds do NOT transfer to
+the perf cluster; the shape does.
+
+**The mechanism is confirmed.** A shared Database amortises almost
+perfectly; per-shard Databases do not amortise at all:
+
+| N shards | round, N DBs (ms) | round, 1 shared DB (ms) | per-write, N DBs | per-write, shared | ratio |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 5.17 | 5.59 | 5.17 | 5.59 | 0.93 |
+| 2 | 11.05 | 4.50 | 5.53 | 2.25 | 2.45 |
+| 4 | 18.36 | 4.67 | 4.59 | 1.17 | 3.94 |
+| 8 | 42.74 | 5.06 | 5.34 | 0.63 | 8.45 |
+| 16 | 83.78 | 5.52 | 5.24 | 0.35 | 15.17 |
+| 32 | 169.85 | 5.01 | 5.31 | 0.16 | 33.93 |
+
+Shared-Database **round** cost is flat (4.5-6.0 ms) from N=1 to N=32;
+per-shard **round** cost scales x32.8 across x32 shards. One
+`persist(SyncAll)` closes a round for every shard sharing the Database.
+
+**The coalescer's counts are exact** - physical persists = ceil(M/max_batch)
+in every configuration tested (M=32/B=32 -> 1; M=64/B=8 -> 8; M=64/B=1 ->
+64 as a negative control). So `max_batch` is the parameter that matters
+and **`window_us` is inert at this concurrency**: the cap always fires
+first. First measurement of either since the module was written.
+
+**The barrier is 99.9% of a durable append**: append + `commit(SyncAll)`
+= 5.20 ms release / 8.67 ms under load, versus 0.0049 ms for the same
+append with `PersistMode::Buffer`.
+
+### Three corrections this forces
+
+1. **The budget's apportionment is wrong on this hardware.** "~3-4 ms of
+   an ~8 ms floor attributable to fsync" implies fsync is about half.
+   Measured, one barrier is **5.0-8.7 ms** - at or above the entire
+   floor - and everything else in a durable append is 5-30 us. Do not
+   restate the 3-4 ms figure without naming the device it came from.
+2. **A shared Database is a net LOSS at N=1** (5.99 vs 4.98 ms; 9.25 vs
+   5.87 ms contended), because a buffered commit plus a separate
+   `persist` costs more than one `SyncAll` commit. Break-even is near
+   N=2. So the per-device wording above - "may be optimistic at low
+   shard counts" - should read **"is a small loss at 1 shard per device,
+   break-even near 2, x3.9 at 4"**.
+3. **`multi_shard_transport.rs:261` is not an fsync probe.** W5 above
+   named it as an instrument to extend; it is
+   `measure_openraft_round_latency`, the deliberately in-memory control
+   with `data_dir=None`. Only `:353` carries fjall. Neither was
+   extended - both spin up 2-node loopback openraft clusters, i.e. the
+   vertical measurement W5 itself argues against.
+
+### What these probes do NOT settle - and it is the important part
+
+**W6 already built log fsync coalescing and it did not move the write
+path** (PR #152; Pass 4: 8.1 -> 8.2 ms). The probes above confirm the
+*mechanism* at the log layer and say nothing about the *critical path*.
+Per-device Databases would cut barrier count exactly as measured here,
+and W6's finding says that may again be invisible end-to-end, because
+the barrier runs parallel to `chunks.write_chunk` and the replication
+RTT inside the `try_join!` fan.
+
+"Is the Database boundary the coalescing domain?" is now answered: yes,
+and the amortisation is near-ideal. **"Does fixing it move the write
+path?" is not answered, and these numbers must not be read as answering
+it.**
+
+### CORRECTION (2026-12-13, same day): the instrument exists, and it contradicts W5
+
+Everything below this heading was written before I checked whether the
+per-fan breakdown already existed. **It does, and it has been read
+twice.** Rule 5 — don't create what exists — and I nearly commissioned
+it a second time.
+
+- **Built 2026-06-02**, the day after Pass 4, in
+  `crates/kiseki-gateway/src/mem_gateway.rs:3467-3545`. Its comment
+  documents the exact aliasing defect W6's post-mortem named, and the
+  fix: each fan future now returns its own inner duration, exported as
+  `chunk_fan_inner` / `intent_fan_inner` / `parallel_fan_wall`. The
+  legacy `chunk_write` / `raft_commit` / `composition_record` labels
+  were kept pointing at the join wall for dashboard back-compat.
+- **Read 2026-06-01** (`specs/performance/2026-06-01-gcp-instrumented-single-client.md`),
+  **again 2026-06-10** (`specs/performance/2026-06-10-gcp-p123-validation.md`,
+  1.03M ops), and analysed in
+  `specs/escalations/2026-08-27-write-path-to-half-read.md`.
+
+**Why W6 died, now visible:** in June `chunk_fan_inner` was 11 303 µs
+against `intent_fan_inner` 1 712 µs. W6 optimised the 1.7 ms branch
+while an 11.3 ms branch paced the write. Exactly the equal-parallel-branch
+trap, with the branches measured and very unequal.
+
+**The picture has since inverted.** Post-inlining, 2026-06-10:
+
+| Phase | Mean |
+|---|---:|
+| `inline_cache_insert` | 7.3 us |
+| `encrypt` | 8.1 us |
+| `chunk_fan_inner` | 0.07 us (inline: no fan) |
+| `sm.append_delta_inner` | 0.43 us |
+| **`intent_fan_inner` (= `pif.total`)** | **12.0 ms** |
+| **`composition_record`** | **13.5 ms** |
+
+**This contradicts the W5 recommendation above.** `composition_record`'s
+13.5 ms is characterised in the 2026-08-27 escalation as *"fjall
+journal-mutex contention on the shared SmallObjectStore Database under
+ingress load"* (#200-class: journal mutex + per-op overhead), despite
+100 ms buffered mode. So at ingress scale a **shared** Database is
+already measured as the second binder of the whole write path — and the
+known next lever is **KV separation / sharding the small-object store**
+(#267 verdict, #226 audit lever 3), i.e. *more* Databases, not fewer.
+
+W5 reasoned that shards should share a Database per device to amortise
+fsync. The amortisation is real (measured above, up to x33.9). But the
+probes measured 30 rounds on an idle journal with no ingress load, so
+they could not see journal-mutex contention — which is the cost that
+sharing actually incurs in production, and it is larger than the fsync
+it saves. **W5's per-device recommendation should not be acted on.** The
+per-shard layout that landed in ADR-022 rev-6 is, on this evidence, the
+right end of the axis after all — for a reason neither it nor W5 stated.
+
+That makes six redesigns aimed at an assumed mechanism, and the sixth is
+mine. The invariant across all of them: each was measured in isolation
+or in a profile, and the question "is this the longest pole on the
+critical path, under load?" was answered by reasoning rather than by the
+per-fan numbers that already existed.
+
+**The actual open question** is the one the 2026-08-27 escalation states:
+no finer `pif.*` sub-spans were exported, so in-fan attribution of the
+12.0 ms — ingress-to-leader forward hop vs. coalescer cap 16 vs.
+per-peer pool vs. remote intent-put service time — is unresolved. A live
+A/B of `KISEKI_INTENT_FAN_BATCH_MAX=128` was prepared and never run
+(operator called teardown). That A/B and the `pif.*` sub-spans are the
+next measurement, and ADR-047 is the tracked redesign — assessed in that
+escalation as the right shape but not buildable as specified, with four
+Critical findings, and explicitly at risk of W6's fate because removing
+the 12.0 ms forward leaves the 13.5 ms journal.
+
+### The instrument that would settle it
+
+Not another layer isolation. W6's own post-mortem names the gap: *"We
+needed an on-CPU + per-fan timing breakdown to see this, not just
+sched_switch."* The existing `chunk_write` / `raft_commit` /
+`composition_record` histograms are measured around the join, so they
+all report the same mean by construction and cannot rank the branches.
+
+**Time each branch inside the `tokio::try_join!` fan in
+`mem_gateway::write_impl` separately and compare their distributions.**
+If every branch is about the same length, no single-branch optimisation
+can help and the fan structure itself is the target.
+
+Five redesigns have now been aimed at an assumed mechanism: W1 (assumed
+a 35 ms consensus round; it is ~1 ms), the stacked-off-CPU-wait theory
+(no such wait), client-side route-to-leader (a cross-binary artefact),
+W6 (assumed fsync was on the critical path; it is parallel), and the
+per-device framing in W5 above (mechanism real, critical-path relevance
+unestablished). Each was plausible and each was measured - but four of
+the five were measured somewhere other than the critical path.

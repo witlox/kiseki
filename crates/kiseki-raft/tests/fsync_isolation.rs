@@ -1,0 +1,341 @@
+//! W5 isolation probes for the fjall log layer: **what does the fsync
+//! actually cost, and does the Database boundary amortise it?**
+//!
+//! Context. The write path tops out around 250 op/s and the budget
+//! attributed ~3-4 ms of an ~8 ms per-write floor to fjall WAL fsync —
+//! but that figure came from an aggregate off-CPU profile, never from
+//! isolation. `docs/performance/roadmap.md` §W5 reasons that the
+//! `fjall::Database` boundary *is* the fsync coalescing domain (because
+//! `Database::persist(SyncAll)` is per-Database) and that the per-shard
+//! layout which landed in ADR-022 rev-6 is therefore "the wrong end of
+//! this axis" — reversible, and explicitly not to be reversed on
+//! reasoning alone. These probes are the measurement that settles it.
+//!
+//! ## What these assert, and why it is a ratio
+//!
+//! Following `crates/kiseki-composition/tests/pending_overlay_scaling.rs`
+//! and the rule in `docs/performance/perf-gate-baseline.toml` — *assert
+//! the SCALING SHAPE, not wall-clock*. A probe that asserts a
+//! millisecond budget gets `#[ignore]`d the first time a dev box is
+//! slow, and then nobody reads it. The ~20 already-ignored perf tests
+//! in this workspace are the evidence.
+//!
+//! So the assertions here are ratios with wide headroom, and the
+//! **recorded numbers printed by each probe are the deliverable** — they
+//! belong in `roadmap.md` §W5, which currently holds a hypothesis.
+//!
+//! ## Host dependence, handled explicitly
+//!
+//! Two of the three shape claims only mean anything on a host where
+//! fsync is a real device barrier. On tmpfs, or behind a
+//! battery-backed cache, `persist(SyncAll)` is nearly free and *both*
+//! layouts look flat — the regimes become indistinguishable, and
+//! asserting that they differ would be a false failure, not a finding.
+//! Each probe therefore calibrates the cost of one durable append
+//! first and downgrades the device-dependent assertion to a printed
+//! note below [`MEASURABLE_FSYNC_SECS`]. The host-independent claim
+//! (a shared Database does not scale with shard count) is always
+//! asserted.
+
+use std::time::Instant;
+
+use kiseki_raft::FjallLogStore;
+
+/// Below this, one durable append is not dominated by a device
+/// barrier, so the two layouts cannot be told apart on this host.
+/// A real `NVMe` barrier is milliseconds; 200 µs is two orders of
+/// magnitude under the 5.2 ms measured on the reference box and still
+/// far above a tmpfs/no-op sync.
+const MEASURABLE_FSYNC_SECS: f64 = 200e-6;
+
+/// 256 B — same order as a `PersistedDelta` for a small-file write,
+/// and large enough that the record is not pure framing overhead.
+fn entry() -> Vec<u8> {
+    vec![0xABu8; 256]
+}
+
+/// Min over `reps` — a scheduler stall or a device hiccup inflates one
+/// sample only; the min is the uncontended cost. Same rationale as
+/// `pending_overlay_scaling::min_drain_secs`.
+fn min_of<F: FnMut() -> f64>(reps: usize, mut f: F) -> f64 {
+    (0..reps).map(|_| f()).fold(f64::INFINITY, f64::min)
+}
+
+/// Cost of one durably-committed append: `WriteBatch::commit` with
+/// `PersistMode::SyncAll`, which is exactly what the production
+/// per-shard store does per delta.
+fn durable_append_secs(count: u64, reps: usize) -> f64 {
+    min_of(reps, || {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = FjallLogStore::open(&dir.path().join("d")).expect("open");
+        let e = entry();
+        store.append(1, &e).expect("warm");
+        let t = Instant::now();
+        for i in 2..=count + 1 {
+            store.append(i, &e).expect("append");
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let per = t.elapsed().as_secs_f64() / count as f64;
+        per
+    })
+}
+
+/// Cost of one append with the durability barrier removed entirely
+/// (`PersistMode::Buffer`, no `persist`). The difference against
+/// [`durable_append_secs`] is the fsync, isolated.
+fn buffered_append_secs(count: u64, reps: usize) -> f64 {
+    min_of(reps, || {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = FjallLogStore::open(&dir.path().join("d"))
+            .expect("open")
+            .with_eventual_durability(true);
+        let e = entry();
+        store.append(1, &e).expect("warm");
+        let t = Instant::now();
+        for i in 2..=count + 1 {
+            store.append(i, &e).expect("append");
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let per = t.elapsed().as_secs_f64() / count as f64;
+        per
+    })
+}
+
+/// **Layout A — one `Database` per shard (what ships today).** Each
+/// shard's commit fsyncs its own journal, so a round of N shard
+/// appends costs N device barriers.
+fn per_shard_round_secs(shards: u64, rounds: u64, reps: usize) -> f64 {
+    min_of(reps, || {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stores: Vec<FjallLogStore> = (0..shards)
+            .map(|s| FjallLogStore::open(&dir.path().join(format!("shard-{s}"))).expect("open"))
+            .collect();
+        let e = entry();
+        for (s, st) in stores.iter().enumerate() {
+            st.append(1 + s as u64 * 1_000_000, &e).expect("warm");
+        }
+        let t = Instant::now();
+        for r in 0..rounds {
+            for (s, st) in stores.iter().enumerate() {
+                st.append(10 + r + s as u64 * 1_000_000, &e)
+                    .expect("append");
+            }
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let per = t.elapsed().as_secs_f64() / rounds as f64;
+        per
+    })
+}
+
+/// **Layout B — one shared `Database`, shard-qualified keys.** The
+/// shard id is folded into the key space (here: a disjoint index range
+/// per shard, which is what "shard-qualified keys" amounts to as far
+/// as the journal is concerned). Commits buffer; ONE
+/// `persist(SyncAll)` closes the round for every shard at once.
+fn shared_db_round_secs(shards: u64, rounds: u64, reps: usize) -> f64 {
+    min_of(reps, || {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = FjallLogStore::open(&dir.path().join("shared"))
+            .expect("open")
+            .with_eventual_durability(true);
+        let e = entry();
+        for s in 0..shards {
+            store.append(1 + s * 1_000_000, &e).expect("warm");
+        }
+        store.flush().expect("warm flush");
+        let t = Instant::now();
+        for r in 0..rounds {
+            for s in 0..shards {
+                store.append(10 + r + s * 1_000_000, &e).expect("append");
+            }
+            store.flush().expect("persist");
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let per = t.elapsed().as_secs_f64() / rounds as f64;
+        per
+    })
+}
+
+/// **Probe 1 — fsync amortisation vs layout.** The probe that decides
+/// the W5 architecture question.
+///
+/// A round is "every one of N shards appends one delta, and the round
+/// is durable afterwards". Layout A pays N device barriers for that;
+/// layout B pays one.
+///
+/// Shape asserted:
+/// * **Always** — layout B's round cost does not scale with shard
+///   count. This is host-independent: one barrier is one barrier
+///   however fast the device is.
+/// * **When fsync is a real barrier on this host** — layout B is
+///   materially cheaper per round at N shards than layout A, i.e. the
+///   amortisation is real and tracks N.
+///
+/// Reference numbers (AMD Ryzen 7 6800H, ext4 on Crucial CT1000P3PSSD8
+/// `NVMe`, `--release`), round cost in ms:
+///
+/// | N | layout A | layout B | A/B |
+/// |---:|---:|---:|---:|
+/// | 1 | 5.2 | 5.6 | 0.93 |
+/// | 2 | 11.1 | 4.5 | 2.45 |
+/// | 4 | 18.4 | 4.7 | 3.94 |
+/// | 8 | 42.7 | 5.1 | 8.45 |
+/// | 16 | 83.8 | 5.5 | 15.2 |
+/// | 32 | 169.8 | 5.0 | 33.9 |
+///
+/// Same host in the debug profile CI actually runs — the figures track,
+/// because fsync dominates and the profile only affects the encode:
+/// layout A 5.68 → 46.6 ms (×8.21), layout B 4.88 → 5.52 ms (×1.13),
+/// A/B at N=8 = 8.44×.
+///
+/// N=4 measures A/B = 3.94, *below* the 4.0 bound asserted here, which
+/// is why `N_HIGH` is 8 and not 4.
+///
+/// Layout A's *per-write* cost is flat (~5.3 ms = one fsync) and its
+/// round cost scales linearly. Layout B's round cost is flat and its
+/// per-write cost falls as 1/N (5.6 ms → 0.16 ms at N=32). Note
+/// layout B is slightly *worse* at N=1 — buffered-commit + a separate
+/// persist costs a little more than a single `SyncAll` commit — so the
+/// amortisation only pays from N≥2.
+#[test]
+fn fsync_amortises_with_a_shared_database_but_not_per_shard() {
+    const N_LOW: u64 = 1;
+    const N_HIGH: u64 = 8;
+    const ROUNDS: u64 = 5;
+    const REPS: usize = 2;
+
+    let one_append = durable_append_secs(10, 2);
+
+    let a_low = per_shard_round_secs(N_LOW, ROUNDS, REPS);
+    let a_high = per_shard_round_secs(N_HIGH, ROUNDS, REPS);
+    let b_low = shared_db_round_secs(N_LOW, ROUNDS, REPS);
+    let b_high = shared_db_round_secs(N_HIGH, ROUNDS, REPS);
+
+    let b_scaling = b_high / b_low.max(1e-9);
+    let a_scaling = a_high / a_low.max(1e-9);
+    let amortisation = a_high / b_high.max(1e-9);
+
+    eprintln!(
+        "one durable append = {:.3} ms\n\
+         layout A (N Databases) : N={N_LOW} {:.3} ms -> N={N_HIGH} {:.3} ms  (x{a_scaling:.2})\n\
+         layout B (1 Database)  : N={N_LOW} {:.3} ms -> N={N_HIGH} {:.3} ms  (x{b_scaling:.2})\n\
+         amortisation A/B at N={N_HIGH}: {amortisation:.2}x",
+        one_append * 1e3,
+        a_low * 1e3,
+        a_high * 1e3,
+        b_low * 1e3,
+        b_high * 1e3,
+    );
+
+    // Host-independent. Measured x0.90 and x0.65 on the reference box
+    // (i.e. flat, or better at N=8 than N=1); the per-shard layout
+    // measures x8.3 on the same host. 4.0 splits the regimes with an
+    // order of magnitude of headroom on both sides.
+    assert!(
+        b_scaling < 4.0,
+        "a shared Database's round cost scaled {b_scaling:.2}x from \
+         {N_LOW} to {N_HIGH} shards (limit 4.0x) — one persist(SyncAll) \
+         should close a round for every shard at once, so cost must be \
+         flat in shard count",
+    );
+
+    if one_append < MEASURABLE_FSYNC_SECS {
+        eprintln!(
+            "one durable append is {:.1} us (< {:.0} us): fsync is not a \
+             device barrier on this host, so the two layouts are \
+             indistinguishable here — amortisation assertion skipped, \
+             numbers above still recorded",
+            one_append * 1e6,
+            MEASURABLE_FSYNC_SECS * 1e6,
+        );
+        return;
+    }
+
+    // Measured 8.45x and 7.53x at N=8 on the reference box, rising
+    // ~linearly with N (33.9x at N=32). 4.0 keeps a 2x margin while
+    // still being unreachable if the Database boundary stopped
+    // amortising.
+    assert!(
+        amortisation > 4.0,
+        "at {N_HIGH} shards a shared Database was only {amortisation:.2}x \
+         cheaper per round than one Database per shard (expected > 4.0x \
+         where fsync is a real barrier; one durable append measured \
+         {:.3} ms here). Either the Database boundary stopped being the \
+         fsync coalescing domain, or the barrier is not where W5 thinks \
+         it is.",
+        one_append * 1e3,
+    );
+}
+
+/// **Probe 3 — raw fjall `persist(SyncAll)` cost, nothing else.** One
+/// Database, append + barrier, no raft, no gateway, no coalescer. This
+/// is the ~3-4 ms budget line in isolation.
+///
+/// **The recorded number, not the bound, is the deliverable.** The
+/// assertion is deliberately a ratio (barrier cost vs the same append
+/// with the barrier removed) because a millisecond bound here would be
+/// wrong on the next machine. What goes in the roadmap is the printed
+/// figure.
+///
+/// Reference numbers (AMD Ryzen 7 6800H, ext4 on Crucial CT1000P3PSSD8
+/// `NVMe`, `--release`), per append of a 256 B record:
+///
+/// | path | cost |
+/// |---|---:|
+/// | append + `commit(SyncAll)` | 5.20 ms (8.67 ms under parallel test load) |
+/// | append with `PersistMode::Buffer`, no barrier | 0.0049 ms |
+/// | append + explicit `persist(SyncAll)` | 5.27 ms |
+/// | bare `persist` with nothing newly written | 0.10 ms (1.33 ms under load) |
+///
+/// In the debug profile CI runs: 5.62 ms vs 0.0223 ms → 252×, barrier
+/// 99.60 % of the total. Only the non-fsync side moves with the
+/// profile (4.5× slower encode), which is itself the point.
+///
+/// So the durability barrier is ~99.6-99.9 % of a durable append's cost
+/// on this host, and a single barrier (5.2-8.7 ms) is on its own as
+/// large as the entire ~8 ms per-write floor the budget was
+/// apportioning across several components.
+#[test]
+fn durability_barrier_dominates_the_cost_of_an_append() {
+    const COUNT: u64 = 20;
+    const REPS: usize = 3;
+
+    let durable = durable_append_secs(COUNT, REPS);
+    let buffered = buffered_append_secs(COUNT, REPS);
+    let ratio = durable / buffered.max(1e-12);
+
+    eprintln!(
+        "append + commit(SyncAll) : {:>9.4} ms\n\
+         append + Buffer, no fsync: {:>9.4} ms\n\
+         => barrier is {ratio:.0}x the rest of the append, \
+         {:.2}% of its total cost",
+        durable * 1e3,
+        buffered * 1e3,
+        100.0 * (durable - buffered) / durable.max(1e-12),
+    );
+
+    if durable < MEASURABLE_FSYNC_SECS {
+        eprintln!(
+            "one durable append is {:.1} us (< {:.0} us): no device \
+             barrier on this host — ratio assertion skipped, numbers \
+             above still recorded",
+            durable * 1e6,
+            MEASURABLE_FSYNC_SECS * 1e6,
+        );
+        return;
+    }
+
+    // Measured ~1060x on the reference box (5.20 ms vs 4.9 us). 10x is
+    // three orders of magnitude of headroom and still proves the
+    // barrier, not the encode/memtable work, is what an append pays
+    // for — which is the claim the roadmap needs.
+    assert!(
+        ratio > 10.0,
+        "the durability barrier is only {ratio:.1}x the cost of the same \
+         append without it ({:.4} ms vs {:.4} ms). If this drops, the \
+         append path has grown non-fsync work worth profiling — or the \
+         barrier is no longer reaching the device.",
+        durable * 1e3,
+        buffered * 1e3,
+    );
+}

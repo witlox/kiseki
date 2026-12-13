@@ -12,7 +12,12 @@ protocol and crash-recovery modules (24 constructive theorems replayed
 through `nanoda_bin`) covering all 19 invariant families. See
 `docs/architecture/formal-verification.md`.
 
-BDD acceptance: 321 scenarios. CI green: 320 pass + 1 `@flaky`
+BDD acceptance: 370 scenarios. **Tier 2 is RED on `main`** (measured
+2026-12-13, `62e1f71`: 368 pass + 2 fail). GH #99 (6-shard leader
+election) fails deterministically; the rest of the suite is
+environment-flaky at ~2-3 rotating failures per run. Only 2 scenarios
+carry `@flaky`, so the others get no retries. See
+`specs/implementation/enforcement-parity.md`
 (retried 2× via cucumber `retry_filter`). Two scenarios currently
 tagged `@flaky`: D-10 cross-stream and 6-node EC PUT under cross-
 singleton compose pressure. Fidelity fix landed — @integration

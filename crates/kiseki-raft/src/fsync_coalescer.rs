@@ -93,6 +93,18 @@ struct FsyncCoalescerInner {
     state: Mutex<State>,
     window: Duration,
     max_batch: usize,
+    /// Count of **physical** `Database::persist(SyncAll)` calls.
+    ///
+    /// Test-only (`#[cfg(test)]`): the whole point of the coalescer is
+    /// that this is far below the number of `flush()` callers, and
+    /// until now that claim was only ever asserted through a timing
+    /// proxy (see `timing_proves_coalescing_actually_happens`, and the
+    /// note on `many_waiters_all_resolve` that the count is "hard to
+    /// assert without mocking fjall"). It is not mocking fjall: it
+    /// counts the real calls. Compiled out of non-test builds, so the
+    /// production path carries no counter.
+    #[cfg(test)]
+    persists: std::sync::atomic::AtomicU64,
 }
 
 struct State {
@@ -118,8 +130,19 @@ impl FsyncCoalescer {
                 }),
                 window: Duration::from_micros(window_us),
                 max_batch: max_batch.max(1),
+                #[cfg(test)]
+                persists: std::sync::atomic::AtomicU64::new(0),
             }),
         }
+    }
+
+    /// Test-only: how many physical `Database::persist(SyncAll)` calls
+    /// this coalescer has issued. See [`FsyncCoalescerInner::persists`].
+    #[cfg(test)]
+    pub(crate) fn persist_count(&self) -> u64 {
+        self.inner
+            .persists
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Request a fsync. Returns when the *merged* `Database::persist`
@@ -191,6 +214,10 @@ impl FsyncCoalescer {
     /// `flush()` directly in the inline-drain case. Either way, the
     /// caller is already willing to block on the fsync's wall time.
     fn do_persist_and_notify(&self, waiters: Vec<oneshot::Sender<io::Result<()>>>) {
+        #[cfg(test)]
+        self.inner
+            .persists
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let result = self
             .inner
             .db
@@ -357,6 +384,120 @@ mod tests {
         assert!(
             elapsed >= Duration::from_millis(40),
             "expected window-driven drain (~50 ms), got {elapsed:?} — coalescing not happening?",
+        );
+    }
+
+    /// Drive `m` concurrent `flush()` callers through one coalescer
+    /// with cap `max_batch` and a window long enough that every drain
+    /// must be triggered by the cap rather than the timer. Returns the
+    /// number of **physical** `Database::persist` calls.
+    async fn count_persists(m: usize, max_batch: usize) -> u64 {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_db(&dir.path().join("db"));
+        // 1 s window vs a sub-10 ms run: a timer drain would mean the
+        // host stalled for a second, not that the cap failed.
+        let c = FsyncCoalescer::new(db, 1_000_000, max_batch);
+        let mut handles = Vec::new();
+        for _ in 0..m {
+            let c2 = c.clone();
+            handles.push(tokio::spawn(async move { c2.flush().await }));
+        }
+        for h in handles {
+            h.await.expect("join").expect("fsync");
+        }
+        c.persist_count()
+    }
+
+    /// **Probe 2 — the coalescer's own window.** `FsyncCoalescer`
+    /// defaults to 500 µs / 32, documented above as "a reasonable
+    /// starting point" and never measured.
+    ///
+    /// M concurrent `flush()` callers must cost ≈ ⌈M/`max_batch`⌉
+    /// physical fsyncs, not M. Until now that claim rested on a timing
+    /// proxy — `timing_proves_coalescing_actually_happens` infers
+    /// coalescing from elapsed wall time, and `many_waiters_all_resolve`
+    /// records that the count was "hard to assert without mocking
+    /// fjall". The `#[cfg(test)]` counter on `FsyncCoalescerInner`
+    /// counts the real `persist` calls instead; nothing is mocked and
+    /// the counter is compiled out of non-test builds.
+    ///
+    /// Measured (AMD Ryzen 7 6800H, ext4 on Crucial CT1000P3PSSD8),
+    /// **exactly** ⌈M/B⌉ in every configuration:
+    ///
+    /// | M | `max_batch` | persists | ⌈M/B⌉ | elapsed |
+    /// |---:|---:|---:|---:|---:|
+    /// | 32 | 32 | 1 | 1 | 0.73 ms |
+    /// | 64 | 32 | 2 | 2 | 0.84 ms |
+    /// | 32 | 8 | 4 | 4 | 0.93 ms |
+    /// | 64 | 8 | 8 | 8 | 1.64 ms |
+    /// | 16 | 4 | 4 | 4 | 1.08 ms |
+    /// | 64 | 1 | 64 | 64 | 8.06 ms |
+    ///
+    /// The last row is the negative control: with the cap at 1 no
+    /// coalescing is possible and the count is exactly M, which is what
+    /// shows the counter is counting real calls rather than batches.
+    ///
+    /// Caveat on the elapsed column: these persists run against a
+    /// journal with nothing newly written between them, so they are
+    /// near-no-op barriers (~0.13 ms) and are **not** a measure of
+    /// fsync cost. For that see `fsync_isolation.rs`, probe 3.
+    ///
+    /// The assertion is an upper bound with slack rather than equality:
+    /// a cap-triggered drain takes *all* queued waiters via
+    /// `mem::take`, which can exceed `max_batch` when several push
+    /// concurrently, so the count can legitimately come in under
+    /// ⌈M/B⌉.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_flushes_cost_one_fsync_per_max_batch() {
+        for (m, max_batch) in [(32usize, 32usize), (64, 32), (32, 8), (64, 8), (16, 4)] {
+            let persists = count_persists(m, max_batch).await;
+            let expected = m.div_ceil(max_batch) as u64;
+            #[allow(clippy::cast_precision_loss)]
+            let amortisation = m as f64 / persists.max(1) as f64;
+            eprintln!(
+                "M={m:<3} max_batch={max_batch:<3} persists={persists:<3} \
+                 ceil(M/B)={expected:<3} amortisation={amortisation:.1}x"
+            );
+            // +1 absorbs a timer drain that fired alongside the
+            // cap-driven ones on a stalled host.
+            assert!(
+                persists <= expected + 1,
+                "M={m} concurrent flushes with max_batch={max_batch} cost \
+                 {persists} physical fsyncs, expected about {expected} \
+                 (ceil(M/max_batch)) — waiters are not merging into one \
+                 barrier",
+            );
+            assert!(
+                persists < m as u64,
+                "M={m} concurrent flushes cost {persists} physical fsyncs \
+                 — no coalescing happened at all",
+            );
+            // Without this the probe passes trivially if the counter
+            // stops incrementing: zero satisfies both bounds above.
+            // Found by mutation — removing the `fetch_add` left this
+            // test green until this line was added. The max_batch=1
+            // control did catch it, but a probe should not depend on a
+            // sibling test to be meaningful.
+            assert!(
+                persists >= 1,
+                "M={m} flushes recorded zero physical fsyncs — the \
+                 persist counter is not counting",
+            );
+        }
+    }
+
+    /// Negative control for the probe above: with `max_batch == 1` no
+    /// waiter may ever join another, so the count must be exactly M.
+    /// Without this, a counter that silently counted *batches* rather
+    /// than `persist` calls would satisfy the probe trivially.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn max_batch_of_one_coalesces_nothing() {
+        let m = 64usize;
+        let persists = count_persists(m, 1).await;
+        eprintln!("M={m} max_batch=1 persists={persists} (expected exactly {m})");
+        assert_eq!(
+            persists, m as u64,
+            "with max_batch=1 every flush must cost its own physical fsync",
         );
     }
 
