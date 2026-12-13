@@ -2087,3 +2087,47 @@ shard count) to precede either.
 
 Not actioned here — this is a measurement and a filing, no code change.
 
+## Programme sizing (migrated 2026-12-13, estimated 2026-12-12)
+
+Migrated from the plan-mode scratch file before deleting it — this was the
+only section of that file not already carried here. **An estimate from
+2026-12-12, not a measurement**, and partly overtaken: the open-ADR set was
+since recounted as 11 rather than 4 (see above), which this table predates.
+
+| Phase | Size | Person-days |
+|---|---|---|
+| 18 | ~1 560 LOC + ~37 unit + ~10 BDD | ~34 (~9 calendar days at 4-5 implementers) |
+| 19 | ~120 LOC Rust + ~490 LOC Lean + 5 regens | ~12, serialized, one person |
+| 20a/20b/20c/20d | ~2 950 LOC + 68 unit + 16 BDD + 4 e2e | 75-95 |
+| 21a/21b/21c/21d | ~2 470 LOC + 53 unit + 11 BDD + 2 e2e | 62-77 |
+| 22a/22b/22c | ~120 LOC Python + docs + audit | 28 (+ unbounded remediation) |
+| **Total** | **~7 900 LOC Rust + ~490 LOC Lean + ~175 unit + ~40 BDD + ~6 e2e** | **~230-280 = 11-14 engineer-months** |
+
+With 4 implementers + 1 auditor: **5-7 calendar months**, excluding
+remediation of the ~50 findings Phase 22c is expected to produce.
+
+**The estimate is a floor**, for three structural reasons:
+
+1. **20b is a persistence-format change in the hottest metadata path.** Its
+   own ADR calls the attribution mechanism "the main implementation cost and
+   the main design risk". The comparable change here — ADR-040 — took two
+   revisions and an adversary review producing 3 Critical + 4 High findings.
+2. **Phase 18 is labelled wiring, but half is feature-building.**
+   `required_for_writes`, `k_anonymity_minimum`, `crypto_shred_policy`, the
+   two `CacheL1` fields, the MiB/s meter, the skew monitor and a real
+   `WorkloadPolicy` construction path do not exist. "Just wire it" is
+   accurate for exactly five of the 30 orphans.
+3. **The 47.5 % non-enforcement rate on sampled rows is a measurement.** If
+   it holds across the other 117 rows, the work above is roughly *half* the
+   programme — unknown until 22c runs.
+
+### Why the plan file was deleted
+
+`~/.claude/plans/rustling-hugging-rocket.md` (43 KB, 2026-12-12) was a
+plan-mode scratch copy, superseded by this file (127 KB) and not referenced
+from the repository. It had become actively misleading: it still named
+**ADR-052 and ADR-053**, deleted in `ba75a31` ("delete ADR-052 and ADR-053;
+amend ADR-009 and ADR-035 instead"), and the closed "two ADR-049s" item.
+Reading from it produced two wrong ADR citations in one session before the
+tree was checked. State lives in the repository, where the gates can see it.
+
