@@ -1142,7 +1142,36 @@ mod tests {
     /// Ratio, not wall clock, so it survives a noisy host; min-of-REPS to damp
     /// scheduler noise. Writes under `target/`, never /tmp — tmpfs fsync is
     /// free (hiding the effect) and /tmp here is quota-limited.
+    ///
+    /// # Why this is `#[ignore]`d — it is an instrument, not a gate
+    ///
+    /// It was committed un-ignored and that was wrong. Unlike the canonical
+    /// shape probe (`tests/pending_overlay_scaling.rs`), whose two arms scale
+    /// TOGETHER so host load hurts both equally, this one compares a
+    /// *serialized* arm against a *parallel* arm. Starve the parallel arm of
+    /// cores and the ratio collapses toward 1 — not because the serialization
+    /// went away, but because nothing could run in parallel to contrast with.
+    ///
+    /// Measured, not reasoned: standalone it reports **6.7–7.6×**; inside
+    /// `make verify` (2,713 tests at nextest's default parallelism) it
+    /// reported **1.72×** and tripped its own `> 2.0` lower bound. The
+    /// workspace nextest config already documents this class — "tests that
+    /// pass in 80 ms in isolation take >180 s under workspace load"
+    /// (`.config/nextest.toml`). A `test-group` does not fix it: that caps
+    /// concurrency *within* the group while the rest of the suite still
+    /// competes.
+    ///
+    /// The load-insensitive guard is the sibling test
+    /// `gateway_put_costs_one_journal_acquisition_not_two`, which counts
+    /// acquisitions instead of timing them and stays in Tier 1. Run this one
+    /// on a quiet machine:
+    ///
+    /// ```sh
+    /// cargo nextest run -p kiseki-composition --release \
+    ///     --run-ignored=only journal_mutex
+    /// ```
     #[test]
+    #[ignore = "slow: perf instrument — contrasts a serialized arm with a PARALLEL one, so it                 needs real idle cores; measured 1.72x under workspace-parallel load vs 6.7-7.6x                 standalone. Not a gate; the count gate is."]
     #[allow(clippy::cast_precision_loss)] // N and REPS are small literals
     fn gateway_put_serializes_on_the_journal_mutex() {
         use std::sync::Arc;

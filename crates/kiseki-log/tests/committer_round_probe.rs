@@ -45,6 +45,7 @@ use std::time::{Duration, Instant};
 
 use kiseki_common::ids::{NodeId, OrgId, ShardId};
 use kiseki_common::time::HybridLogicalClock;
+use kiseki_log::committer_pipeline::DEFAULT_PIPELINE_DEPTH;
 use kiseki_log::raft::OpenRaftLogStore;
 use kiseki_log::raft_store::{IncorporateItem, InlinePayloadEntry};
 use kiseki_raft::tcp_transport::RaftRpcListener;
@@ -435,4 +436,139 @@ fn measure_incorporate_round_pipelined_depth() {
             );
         }
     });
+}
+
+/// (4) CPU flamegraph of the pipelined drain — **no docker, no `perf`**.
+///
+/// Three real Raft nodes over loopback TCP in ONE process, so this adds
+/// no container isolation and no bridge-network hop to what it measures.
+/// pprof samples via `setitimer`, so it needs neither a `perf` binary
+/// nor a relaxed `perf_event_paranoid` (2 on this host).
+///
+/// **Read the output with one caveat in mind:** all three nodes live in
+/// this process, so leader and follower CPU are merged into one
+/// flamegraph. Follower append/fsync work appears as its own stacks, not
+/// attributed to a node. Separating them needs process-per-node.
+///
+/// ```sh
+/// cargo nextest run -p kiseki-log --release --run-ignored=only \
+///     --test committer_round_probe --test-threads=1 flamegraph
+/// ```
+#[test]
+#[ignore = "slow: manual CPU profile — writes target/flamegraph-committer-drain.svg"]
+fn profile_pipelined_drain_flamegraph() {
+    use kiseki_common::time::{ClockQuality, DeltaTimestamp, WallTime};
+    use kiseki_log::committer_pipeline::PipelinedCommitter;
+    use kiseki_log::delta::OperationType;
+    use kiseki_log::intent::{InMemIntentStore, IntentStore, PerspectiveSeq, WriteIntent};
+    use kiseki_log::traits::{AppendChunkAndDeltaRequest, AppendDeltaRequest};
+
+    // Same fixture as `measure_drain_path_before_vs_after`, kept local
+    // to match this file's per-test style and to leave that measured
+    // probe untouched.
+    fn write_intent(seq_ms: u64) -> WriteIntent {
+        let mut hashed_key = [0u8; 32];
+        hashed_key[..8].copy_from_slice(&seq_ms.to_be_bytes());
+        let hlc = HybridLogicalClock {
+            physical_ms: seq_ms,
+            logical: 0,
+            node_id: NodeId(1),
+        };
+        WriteIntent {
+            perspective_seq: PerspectiveSeq(hlc),
+            idempotency_key: None,
+            append: AppendChunkAndDeltaRequest {
+                delta: AppendDeltaRequest {
+                    shard_id: shard_a(),
+                    tenant_id: test_tenant(),
+                    operation: OperationType::Create,
+                    timestamp: DeltaTimestamp {
+                        hlc,
+                        wall: WallTime {
+                            millis_since_epoch: seq_ms,
+                            timezone: "UTC".into(),
+                        },
+                        quality: ClockQuality::Ntp,
+                    },
+                    hashed_key,
+                    chunk_refs: vec![kiseki_common::ChunkId([0xcd; 32])],
+                    payload: vec![0xab; 512],
+                    has_inline_data: false,
+                },
+                new_chunks: vec![],
+                inline_payloads: vec![],
+            },
+        }
+    }
+
+    let guard = pprof::ProfilerGuardBuilder::default()
+        .frequency(999)
+        .blocklist(&["libc", "libgcc", "pthread", "vdso"])
+        .build()
+        .expect("pprof guard");
+
+    let rt = make_runtime();
+    let cluster = rt.block_on(spawn_cluster(3));
+    let leader = Arc::clone(&cluster.leader);
+
+    // Warmup, so election and fjall file creation stay out of the
+    // profile's hot stacks.
+    rt.block_on(async {
+        leader
+            .append_intents(batch(3_000, 8, 512, 0))
+            .await
+            .expect("warmup");
+    });
+
+    const BACKLOG: usize = 15_000;
+    // `ITIMER_PROF` only ticks while the process burns CPU, and this
+    // path is overwhelmingly off-CPU (fsync + replication wait): one
+    // 15k-intent drain yielded 91 samples for 331 ms of wall, ~0.27
+    // cores. Repeat the drain so the profile has enough samples to
+    // attribute. Each rep gets a fresh backlog; the cluster is reused.
+    const REPS: usize = 12;
+    let mut total = Duration::ZERO;
+    let mut base = 4_000_000u64;
+    for _ in 0..REPS {
+        let store = Arc::new(InMemIntentStore::new());
+        for i in 0..BACKLOG as u64 {
+            store.put(write_intent(base + i)).unwrap();
+        }
+        base += BACKLOG as u64;
+        let leader2 = Arc::clone(&leader);
+        total += rt.block_on(async move {
+            let mut pc = PipelinedCommitter::new(
+                store as Arc<dyn IntentStore>,
+                leader2,
+                DEFAULT_PIPELINE_DEPTH,
+                "flame-shard".into(),
+            );
+            let t0 = Instant::now();
+            let n = pc.drain_tick().await.expect("pipelined drain");
+            assert_eq!(n, BACKLOG, "one tick submits the whole backlog");
+            pc.flush_in_flight().await;
+            t0.elapsed()
+        });
+    }
+    let wall = total;
+
+    let report = guard.report().build().expect("pprof report");
+    // An integration test's CWD is the CRATE dir, not the workspace
+    // root, so a bare "target/..." resolves to crates/kiseki-log/target
+    // and fails with NotFound.
+    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/flamegraph-committer-drain.svg");
+    if let Some(dir) = out.parent() {
+        std::fs::create_dir_all(dir).expect("create target dir");
+    }
+    let file = std::fs::File::create(&out).expect("create svg");
+    report.flamegraph(file).expect("render flamegraph");
+
+    println!(
+        "FLAMEGRAPH drain depth={DEFAULT_PIPELINE_DEPTH} reps={REPS} \
+         intents={} wall={wall:?} → {:.0} intents/s/shard → {}",
+        BACKLOG * REPS,
+        (BACKLOG * REPS) as f64 / wall.as_secs_f64(),
+        out.display()
+    );
 }

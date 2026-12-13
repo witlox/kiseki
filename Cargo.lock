@@ -2384,6 +2384,7 @@ name = "kiseki-log"
 version = "2026.43.0"
 dependencies = [
  "async-trait",
+ "dhat",
  "fjall",
  "futures",
  "kiseki-common",
@@ -2393,6 +2394,7 @@ dependencies = [
  "kiseki-tracing",
  "openraft",
  "postcard",
+ "pprof",
  "prometheus",
  "proptest",
  "prost",
