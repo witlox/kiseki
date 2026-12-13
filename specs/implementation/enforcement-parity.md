@@ -2047,3 +2047,43 @@ appear nowhere in `roadmap.md`** — three landed write-path levers absent
 from the gap-and-plan document, and `W5` names two different items inside
 one file. A ledger table now covers all of them in `roadmap.md`, with a
 "do not add a W13" note. `W10` exists in neither series.
+
+## Cluster scaling is blocked by an unimplemented invariant (2026-12-13)
+
+Escalation filed:
+[`specs/escalations/2026-12-13-cluster-idle-under-full-load-rf-n.md`](../escalations/2026-12-13-cluster-idle-under-full-load-rf-n.md).
+
+Measuring the write path for the perf programme turned up a parity defect of
+the exact shape this programme exists to find, on the scaling axis rather
+than the proof axis.
+
+**I-N3 specifies RF=3 per shard and is marked "Spec-only (ADR-035)". The
+code gives every shard the entire cluster as voters**
+(`runtime.rs:865-866` → `raft_shard_store.rs:1137` →
+`openraft_store.rs:316-325`), and no production code ever changes a voter
+set — every `change_membership` / `add_learner` / `remove_voter` in the tree
+is test-only.
+
+Consequences, one measured and one structural:
+
+- Under load the cluster runs at **0.28 cores and ~72 % off-CPU**; nothing
+  is saturated. It is blocked, not busy.
+- Aggregate write throughput is `B·N·D/RF`, which at `RF = N` collapses to
+  the constant `B·D`. **Adding nodes cannot raise it** — each node brings
+  one device of capacity and one more fsync per shard round, and the two
+  cancel. At RF=3 the same expression is linear in N.
+
+So one root cause blocks two specified behaviours: write scaling, and
+ADR-035's drain replacement step (which requires a node *outside* a shard's
+voter set — unsatisfiable when every node is in every set).
+
+**It also reclassifies the perf work.** The unexplained ~424 ms of the
+449 ms round is an efficiency defect, not the blocker: with RF=3 the
+existing 64-shard fanout clears the audited 100 k floor at today's round
+latency. The programme has been optimising per-shard latency while the
+scaling axis was blocked. Priority stated in the escalation: RF=3 placement
+over the 424 ms RCA, with a measurement (round latency vs node count vs
+shard count) to precede either.
+
+Not actioned here — this is a measurement and a filing, no code change.
+
