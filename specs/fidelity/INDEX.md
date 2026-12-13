@@ -1,5 +1,53 @@
 # Fidelity Index — Kiseki
 
+> ## ⚠ Read this banner before trusting anything below
+>
+> **`.claude/CLAUDE.md`'s mode detection reads this file first to establish
+> project state.** Its checkpoint is **2026-04-26** — eight months stale as
+> of 2026-12-13 — and it said *"14 crates, 37 ADRs"* when reality was 22
+> and 52. A session starting from it starts from a false baseline and then
+> rebuilds state by grepping, which is how the programme loses its thread.
+>
+> **Headline counts, re-measured 2026-12-13** (the only figures in this
+> file verified at that date):
+>
+> | | Value | Source |
+> |---|---|---|
+> | Production crates | **22** (+2 test-only: `kiseki-acceptance`, `kiseki-profile`) | 24 `crates/*/Cargo.toml` |
+> | ADRs | **52** — 42 Accepted, 7 Proposed, 1 Rejected (ADR-046) | `specs/architecture/adr/` |
+> | Invariants | 185 across 19 families | `specs/invariants.md` |
+> | Anneal MIR units | **24**, `EXPECTED_UNITS=24` | `verification/verify.sh:17`, 24 `verification/inplace_*` |
+> | Lean protocol modules | **5** + an `AllProtocols` aggregator | `verification/protocols/` |
+> | Kernel coverage | **119 / 145** referenced from production — 26 orphaned, 26 allowlisted, **8 wrapper-only, 29 test-only** | `make kernel-coverage` |
+>
+> **The formal-verification lane is the project's correctness mechanism and
+> it is sound.** `make verify-lean` re-runs `cargo-anneal` and replays the
+> protocol theorems through `nanoda_bin`, checking each receipt's source
+> `sha256` against the working tree — so "the proof covers this function"
+> cannot be asserted, only verified. The `0 sorry` claim is real: the only
+> `sorry` strings in `verification/` are doc comments, and the enforcing
+> check is `verify.sh:284` grepping the axiom log for **`sorryAx`**, which
+> is how a proof hole actually manifests. Since 2026-12-13 all six
+> formal-verification jobs are **merge-blocking** (ruleset `main-2`, 13
+> required contexts).
+>
+> **Do not read 119/145 as an enforcement figure.** It counts a function as
+> referenced even when the only reference is a wrapper nothing calls or a
+> test. Keep **Specified / Proven / Enforced** distinct — a proof does not
+> imply a caller. That distinction is the whole subject of
+> `specs/implementation/enforcement-parity.md`.
+>
+> **Known stale and NOT refreshed here**, because each needs a real sweep
+> rather than a re-count: the per-crate confidence rollup, the BDD depth
+> distribution, the per-feature table, the invariant enforcement summary,
+> and the "ADRs (32 accepted)" section. Treat every number in those
+> sections as dated 2026-04-26.
+>
+> **Current sources of truth**: root `CLAUDE.md` (counts and phase),
+> `specs/implementation/enforcement-parity.md` (the programme, its
+> decisions and progress), `specs/escalations/` (open findings — 19+ as of
+> 2026-12-13).
+
 **Checkpoint**: 2026-04-26 (post-Phase 14 — backup/restore, security
 hardening, slow-suite Raft, end-to-end tracing)
 
@@ -206,6 +254,19 @@ the test body, seal/unwrap an envelope, and assert the round-trip.
 No `TenantKmsProvider` trait or implementation exists. ADR-028's
 provider-validated, audit-logged, in-hardware unwrap claims are
 non-falsifiable.
+
+> **Update 2026-12-13 — half resolved, and the gap moved up a level.**
+> The trait now exists and **four** implementations ship, feature-gated in
+> `release.yml:170` (`kms-vault`, `kms-aws`, `kms-azure`, `kms-gcp`), so
+> (a) and (b) below are done. But the only registry holding them is
+> `crates/kiseki-acceptance/tests/world/kms.rs:11` — **test-only** — and
+> `kiseki-server` contains no reference to `vault` at all. **No tenant can
+> select a KMS provider through the product**, so ADR-028 is built at the
+> provider layer with no configuration surface. Decided in scope
+> 2026-12-13; see
+> `specs/escalations/2026-12-13-adr-057-enforcement-points-verified.md`
+> claim 4 and the decision recorded in `enforcement-parity.md`. Needs no
+> new ADR — ADR-028 owns this.
 
 **Implementer action**:
 (a) Implement at least a stub `TenantKmsProvider` trait with one

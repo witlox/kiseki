@@ -4,7 +4,7 @@
 **Date**: 2026-12-13. Rev 2 same day — open questions 1–4 decided.
 **Deciders**: Architect. Adversarial review required before implementation.
 **Context**: ADR-021 (telemetry + audit), ADR-038 §D4.2 (security posture
-events), ADR-052 (audit log as delta-GC consumer), I-A1..I-A6 (audit
+events), ADR-009 §§29-33 (audit log sharding and GC), I-A1..I-A6 (audit
 invariants), I-K5 (key lifecycle recording). Raised by
 `specs/escalations/audit-emission-gap.md` and decided 2026-12-13.
 
@@ -451,7 +451,9 @@ implementation task, not an assumption to build on.
 - `specs/escalations/2026-12-13-proof-gates-do-not-gate.md` — why the
   gate that now forbids self-witnessing steps could not, until #309, block
   a merge.
-- `specs/architecture/adr/052-audit-log-as-delta-gc-consumer.md` — audit
-  as a delta-log consumer; this ADR supplies the events it consumes.
+- `specs/architecture/adr/009-audit-log-sharding.md` §§29-33 + Amendment
+  (2026-12-13) — audit as a delta-GC consumer; this ADR supplies the
+  events it consumes. (Previously cited ADR-052, which restated ADR-009
+  and was deleted.)
 - `verification/self-witnessing-steps.py` — the gate that keeps the
   restored scenarios honest.

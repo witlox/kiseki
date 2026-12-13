@@ -60,8 +60,7 @@ All architectural decisions are recorded as ADRs in
 | [ADR-049](adr/049-cluster-device-inventory-and-metadata-placement.md) | Cluster-Side Device Inventory and Per-Tier Metadata Placement | Proposed |
 | [ADR-050](adr/050-device-lifecycle-state-and-safe-removal.md) | Device Lifecycle State and Chunk Accounting for Safe Removal (I-D5) | Proposed |
 | [ADR-051](adr/051-chunk-namespace-attribution-for-retention-holds.md) | Chunk to Namespace Attribution so Retention Holds Veto GC (I-C2b) | Proposed |
-| [ADR-052](adr/052-audit-log-as-delta-gc-consumer.md) | Make the Audit Log a Delta-Log Consumer so it Gates GC (I-A4) | Proposed |
-| [ADR-053](adr/053-drain-execution-and-learner-catch-up.md) | Drain Execution — Production Membership Adapter and Learner Catch-Up | Proposed |
+| [ADR-057](adr/057-audit-emission-and-operator-alerting.md) | Audit Emission at the Enforcement Points, and an Operator Alerting Seam | Accepted |
 
 ---
 
@@ -127,8 +126,7 @@ What else was evaluated and why it was rejected.
 - ADR-049: Cluster-side device inventory and per-tier metadata placement
 - ADR-050: Device lifecycle state and chunk accounting for safe removal
 - ADR-051: Chunk to namespace attribution for retention holds
-- ADR-052: Audit log as delta-GC consumer
-- ADR-053: Drain execution and learner catch-up
+- ADR-057: Audit emission at the enforcement points, and an operator alerting seam
 
 ### Protocols and access
 - ADR-008: Native client fabric discovery
