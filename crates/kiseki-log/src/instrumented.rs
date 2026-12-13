@@ -207,6 +207,20 @@ impl LogOps for InstrumentedLogOps {
         self.inner.gc_boundary(shard_id).await
     }
 
+    /// Delegate to the inner store (ADR-040 §D6.3). Not metered, same as
+    /// `gc_boundary`: a per-poll read is too cheap for a histogram slot.
+    ///
+    /// Without this override the wrapper fell through to the trait default
+    /// (`SequenceNumber(0)` — `traits.rs`), and because this wrapper is on
+    /// by default (`KISEKI_OBSERVABILITY` != `off`) the composition
+    /// hydrator's compaction-gap detection — which halts only when
+    /// `earliest_visible_seq > from` — could never fire in the default
+    /// configuration, whatever the inner `RaftShardStore` reported.
+    #[tracing::instrument(level = "debug", skip(self), fields(shard_id = %shard_id.0))]
+    async fn earliest_visible_seq(&self, shard_id: ShardId) -> Result<SequenceNumber, LogError> {
+        self.inner.earliest_visible_seq(shard_id).await
+    }
+
     #[tracing::instrument(level = "debug", skip(self), fields(shard_id = %shard_id.0))]
     async fn compact_shard(&self, shard_id: ShardId) -> Result<u64, LogError> {
         let shard = shard_id.0.to_string();
@@ -325,5 +339,175 @@ impl LogOps for InstrumentedLogOps {
         shard_id: ShardId,
     ) -> Result<Vec<(OrgId, ChunkId, ClusterChunkStateEntry)>, LogError> {
         self.inner.cluster_chunk_state_iter(shard_id).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::MemShardStore;
+
+    /// A `LogOps` that GCs: it reports a non-zero `earliest_visible_seq`,
+    /// exactly as `RaftShardStore` does after a watermark-advance prune
+    /// (`raft_shard_store.rs:1992`). Everything else delegates to a plain
+    /// `MemShardStore`, so the only thing this double adds is the one
+    /// override under test.
+    fn test_metrics() -> LogMetrics {
+        LogMetrics::register(&prometheus::Registry::new()).expect("register log metrics")
+    }
+
+    struct GcingLog {
+        inner: MemShardStore,
+        earliest: SequenceNumber,
+    }
+
+    #[async_trait]
+    impl LogOps for GcingLog {
+        async fn earliest_visible_seq(
+            &self,
+            _shard_id: ShardId,
+        ) -> Result<SequenceNumber, LogError> {
+            Ok(self.earliest)
+        }
+
+        async fn put_intent_and_fan(
+            &self,
+            shard_id: ShardId,
+            intent: crate::intent::WriteIntent,
+        ) -> Result<(), LogError> {
+            self.inner.put_intent_and_fan(shard_id, intent).await
+        }
+
+        async fn append_delta(&self, req: AppendDeltaRequest) -> Result<SequenceNumber, LogError> {
+            self.inner.append_delta(req).await
+        }
+
+        async fn read_deltas(&self, req: ReadDeltasRequest) -> Result<Vec<Delta>, LogError> {
+            self.inner.read_deltas(req).await
+        }
+
+        async fn shard_health(&self, shard_id: ShardId) -> Result<ShardInfo, LogError> {
+            self.inner.shard_health(shard_id).await
+        }
+
+        async fn set_maintenance(&self, shard_id: ShardId, enabled: bool) -> Result<(), LogError> {
+            self.inner.set_maintenance(shard_id, enabled).await
+        }
+
+        async fn truncate_log(&self, shard_id: ShardId) -> Result<SequenceNumber, LogError> {
+            self.inner.truncate_log(shard_id).await
+        }
+
+        async fn compact_shard(&self, shard_id: ShardId) -> Result<u64, LogError> {
+            self.inner.compact_shard(shard_id).await
+        }
+
+        fn create_shard(
+            &self,
+            shard_id: ShardId,
+            tenant_id: OrgId,
+            node_id: NodeId,
+            config: ShardConfig,
+        ) {
+            LogOps::create_shard(&self.inner, shard_id, tenant_id, node_id, config);
+        }
+
+        fn update_shard_range(
+            &self,
+            shard_id: ShardId,
+            range_start: [u8; 32],
+            range_end: [u8; 32],
+        ) {
+            LogOps::update_shard_range(&self.inner, shard_id, range_start, range_end);
+        }
+
+        fn set_shard_state(&self, shard_id: ShardId, state: ShardState) {
+            LogOps::set_shard_state(&self.inner, shard_id, state);
+        }
+
+        fn set_shard_config(&self, shard_id: ShardId, config: ShardConfig) {
+            LogOps::set_shard_config(&self.inner, shard_id, config);
+        }
+
+        async fn register_consumer(
+            &self,
+            shard_id: ShardId,
+            consumer: &str,
+            position: SequenceNumber,
+        ) -> Result<(), LogError> {
+            self.inner.register_consumer(shard_id, consumer, position)
+        }
+
+        async fn advance_watermark(
+            &self,
+            shard_id: ShardId,
+            consumer: &str,
+            position: SequenceNumber,
+        ) -> Result<(), LogError> {
+            self.inner.advance_watermark(shard_id, consumer, position)
+        }
+    }
+
+    /// ADR-040 §D6.3: the composition hydrator halts on a compaction gap
+    /// only when the log reports `earliest_visible_seq > from`
+    /// (`kiseki-composition/src/hydrator.rs:377`). `InstrumentedLogOps` is
+    /// the default production wrapper (observability is on unless
+    /// `KISEKI_OBSERVABILITY=off` — `kiseki-server/src/runtime.rs:1174`),
+    /// so if it falls through to the trait default (`SequenceNumber(0)`,
+    /// `traits.rs:264`) the gap can never be detected in the default
+    /// configuration: `0 > from` is false for every `from >= 1`.
+    ///
+    /// `gc_boundary` is forwarded (`instrumented.rs`), which is why the
+    /// missing sibling reads as an oversight rather than a decision.
+    #[tokio::test]
+    async fn instrumented_forwards_earliest_visible_seq() {
+        let shard_id = ShardId(uuid::Uuid::from_u128(0xEA_111E_5100));
+        let inner = GcingLog {
+            inner: MemShardStore::new(),
+            earliest: SequenceNumber(42),
+        };
+        let wrapped = InstrumentedLogOps::new(Arc::new(inner), Arc::new(test_metrics()));
+
+        let got = wrapped
+            .earliest_visible_seq(shard_id)
+            .await
+            .expect("earliest_visible_seq");
+        assert_eq!(
+            got,
+            SequenceNumber(42),
+            "InstrumentedLogOps must forward earliest_visible_seq to the \
+             inner store; falling through to the trait default (0) makes \
+             the ADR-040 compaction-gap check at hydrator.rs:377 dead in \
+             the default configuration",
+        );
+    }
+
+    /// The consequence, stated as the hydrator states it: with a GC'd log
+    /// reporting `earliest_visible_seq = 42` and the hydrator expecting
+    /// `from = 5`, the wrapper must preserve the `earliest > from`
+    /// evidence that drives `enter_halt_mode`.
+    #[tokio::test]
+    async fn instrumented_preserves_compaction_gap_evidence() {
+        let shard_id = ShardId(uuid::Uuid::from_u128(0xEA_111E_5101));
+        let from = SequenceNumber(5);
+        let wrapped = InstrumentedLogOps::new(
+            Arc::new(GcingLog {
+                inner: MemShardStore::new(),
+                earliest: SequenceNumber(42),
+            }),
+            Arc::new(test_metrics()),
+        );
+
+        let earliest = wrapped
+            .earliest_visible_seq(shard_id)
+            .await
+            .expect("earliest_visible_seq");
+        assert!(
+            earliest.0 > from.0,
+            "I-CS2 / ADR-040 §D6.3: wrapped log reported earliest={} for \
+             from={}, so the hydrator's gap detection cannot fire",
+            earliest.0,
+            from.0,
+        );
     }
 }
