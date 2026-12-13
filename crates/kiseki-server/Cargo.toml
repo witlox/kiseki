@@ -84,7 +84,9 @@ opentelemetry-otlp = { workspace = true }
 parking_lot = { workspace = true }
 prometheus = { workspace = true }
 postcard = { workspace = true }
-redb = { workspace = true }
+# ADR-022 rev-7: tuning store moved off redb; same backend every
+# other persistent store in the workspace uses.
+fjall = "3.1"
 tokio = { workspace = true }
 tokio-stream = { version = "0.1", features = ["sync"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }

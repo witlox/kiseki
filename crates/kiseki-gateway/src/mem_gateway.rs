@@ -433,7 +433,7 @@ pub struct InMemoryGateway {
     retry_metrics: Option<Arc<crate::metrics::GatewayRetryMetrics>>,
     /// Optional fsync-pending hooks. When set, `GatewayOps::fsync_pending`
     /// invokes them in order; each one is responsible for forcing a
-    /// real fsync on its store (composition redb, chunk-store
+    /// real fsync on its store (composition fjall, chunk-store
     /// device, etc.). Wired by the runtime when group-commit is on
     /// so FUSE / NFS clients calling `fsync(2)` get POSIX-compliant
     /// durability under the eventual-durability optimization.
@@ -846,7 +846,7 @@ impl InMemoryGateway {
 
     /// Register a fsync-pending hook. Called by the runtime when
     /// group-commit is enabled on a backing store (composition
-    /// redb, chunk-store device). Each hook runs synchronously
+    /// fjall, chunk-store device). Each hook runs synchronously
     /// inside `GatewayOps::fsync_pending` to honor POSIX
     /// `fsync(2)` semantics for FUSE / NFS clients.
     #[allow(clippy::type_complexity)]
@@ -1681,7 +1681,7 @@ impl InMemoryGateway {
 #[async_trait::async_trait]
 impl GatewayOps for InMemoryGateway {
     /// Run all registered fsync hooks. Each drives a real `fsync(2)`
-    /// on its backing store (composition redb, chunk-store block
+    /// on its backing store (composition fjall, chunk-store block
     /// device). FUSE / NFS callers invoke this from their
     /// `fsync(2)` handlers when group-commit is enabled — without
     /// it the eventual-durability optimization would silently
@@ -1728,7 +1728,7 @@ impl GatewayOps for InMemoryGateway {
         // mode (compaction outran it), missing-composition lookups
         // map to `ServiceUnavailable` so the S3 gateway returns 503
         // and load balancers route around. Existing-composition
-        // lookups (cache or redb hit) still serve normally.
+        // lookups (cache or fjall hit) still serve normally.
         #[allow(clippy::items_after_statements)]
         const COMP_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
         // Parse env once via OnceLock — `std::env::var` takes a
@@ -2960,7 +2960,7 @@ impl InMemoryGateway {
             // async-ack, and at the sync-fan call site for POSIX.)
             // Try the inline (small-tier) path for single small pieces.
             // ADR-030 spillover: if the small tier can't take it (system
-            // disk over budget / objects.redb full), fall through to the
+            // disk over budget / small/objects full), fall through to the
             // chunk tier rather than failing the write — the small tier
             // is an optimization, not the only home for the bytes.
             let mut took_inline = false;

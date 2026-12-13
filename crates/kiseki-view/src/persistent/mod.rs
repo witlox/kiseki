@@ -8,10 +8,12 @@
 //!
 //! Module layout mirrors the composition equivalent:
 //!   - `storage` — `ViewStorage` trait + `MemoryStorage` impl
-//!   - `redb`    — `PersistentRedbStorage` impl
+//!   - `fjall`   — `PersistentFjallStorage` impl. Replaced the redb
+//!     backend in ADR-022 rev-7; unlike rev-2/3/4 this was a
+//!     dependency removal, not a throughput fix.
 
-pub mod redb;
+pub mod fjall;
 pub mod storage;
 
-pub use redb::PersistentRedbStorage;
-pub use storage::{MemoryStorage, ViewStorage};
+pub use fjall::{PersistentFjallStorage, VIEW_RECORD_SCHEMA_VERSION};
+pub use storage::{MemoryStorage, PersistedView, PersistentStoreError, ViewStorage};

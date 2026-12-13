@@ -879,7 +879,7 @@ async fn when_new_chunked(w: &mut KisekiWorld, count: u64, _kb: u64) {
 
 #[then(regex = r#"^reading old (\d+)KB files returns data from NVMe"#)]
 async fn then_old_from_nvme(w: &mut KisekiWorld, _kb: u64) {
-    // Old inline files are read from NVMe (small/objects.redb).
+    // Old inline files are read from NVMe (small/objects).
     assert!(w.sf.inline_file_count > 0);
 }
 

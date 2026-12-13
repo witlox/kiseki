@@ -32,7 +32,7 @@ pub struct ServerConfig {
     pub metrics_addr: SocketAddr,
     /// TLS configuration paths (None = plaintext, for development only).
     pub tls: Option<TlsFiles>,
-    /// Data directory for persistent storage (redb). None = in-memory only.
+    /// Data directory for persistent storage (fjall). None = in-memory only.
     pub data_dir: Option<std::path::PathBuf>,
     /// This node's Raft ID (0 = single-node mode).
     pub node_id: u64,

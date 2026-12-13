@@ -164,7 +164,7 @@ impl ViewStore {
 
     /// Persist a single view through to the backing storage if any.
     /// Best-effort: errors are logged but not propagated, so a
-    /// transient redb hiccup doesn't take the gateway down. The
+    /// transient backend hiccup doesn't take the gateway down. The
     /// in-memory `views` map remains the source of truth at runtime;
     /// recovery happens at next reopen via `with_storage`.
     fn persist(&mut self, view_id: ViewId) {

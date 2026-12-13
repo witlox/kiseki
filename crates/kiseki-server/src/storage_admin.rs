@@ -456,7 +456,7 @@ fn pool_to_proto_with_overrides(
             ),
             // ADR-024 amendment: inline pools surface as their own
             // durability kind. The replicated/EC counts stay 0 — the
-            // bytes live in `small/objects.redb` with the per-shard
+            // bytes live in `small/objects` with the per-shard
             // Raft topology providing replication.
             DurabilityStrategy::Inline => ("inline".to_owned(), 0, 0, 0),
         };

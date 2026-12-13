@@ -425,7 +425,7 @@ def test_persistence_survives_node_restart(cluster):
     """ADR-040 §D1 / I-CP1 (auditor finding A4 closure).
 
     Verifies the full integration path for persistent compositions:
-    docker-compose volume → KISEKI_DATA_DIR → metadata/compositions.redb →
+    docker-compose volume → KISEKI_DATA_DIR → metadata/compositions/ →
     open-or-init at boot → CompositionStore::with_storage(persistent) →
     gateway reads through it. The unit tests cover each layer in
     isolation; this proves they wire together correctly under a real
@@ -434,9 +434,9 @@ def test_persistence_survives_node_restart(cluster):
     Sequence:
       1. PUT on node-1 → composition created.
       2. Wait for hydration on node-2 → composition replicates.
-      3. `docker compose stop` node-2 (preserves volume + redb).
+      3. `docker compose stop` node-2 (preserves volume + store).
       4. `docker compose start` node-2 → fresh process opens the
-         existing redb at `/data/metadata/compositions.redb`.
+         existing fjall database at `/data/metadata/compositions/`.
       5. Wait for Raft + S3 to come back up.
       6. GET via node-2 → must still return 200 with the original
          bytes. The hydrator's last_applied_seq is durable so it

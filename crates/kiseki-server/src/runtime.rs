@@ -614,7 +614,7 @@ pub async fn run_main(
         );
     }
 
-    // Key Manager: persistent (redb) if KISEKI_DATA_DIR set, otherwise in-memory.
+    // Key Manager: persistent (fjall) if KISEKI_DATA_DIR set, otherwise in-memory.
     // Phase 14e: every persisted entry is wrapped in AES-GCM keyed off
     // a per-node identity (SPIFFE > mTLS > file fallback).
     let salt = cfg.node_id.to_be_bytes();
@@ -829,7 +829,7 @@ pub async fn run_main(
         key_store_inner
     };
 
-    // Log store: Raft (multi-node), persistent (redb), or in-memory.
+    // Log store: Raft (multi-node), persistent (fjall), or in-memory.
     let bootstrap_shard = kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1));
     let bootstrap_tenant = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1));
 
@@ -2119,20 +2119,25 @@ pub async fn run_main(
     // processor. With KISEKI_DATA_DIR set, persist views via the
     // ADR-040 sibling so descriptors + watermarks survive restart;
     // otherwise fall back to in-memory.
-    let view_storage: Box<dyn kiseki_view::persistent::ViewStorage> =
-        if let Some(ref dir) = cfg.data_dir {
-            let meta_dir = dir.join("metadata");
-            std::fs::create_dir_all(&meta_dir)
-                .map_err(|e| format!("create persistent view dir {}: {e}", meta_dir.display()))?;
-            let path = meta_dir.join("views.redb");
-            let store = kiseki_view::persistent::PersistentRedbStorage::open(&path)
-                .map_err(|e| format!("open persistent view store: {e}"))?;
-            tracing::info!(path = %path.display(), "view store: persistent (redb-backed, ADR-040)");
-            Box::new(store)
-        } else {
-            tracing::info!("view store: in-memory (no KISEKI_DATA_DIR)");
-            Box::new(kiseki_view::persistent::MemoryStorage::new())
-        };
+    let view_storage: Box<dyn kiseki_view::persistent::ViewStorage> = if let Some(ref dir) =
+        cfg.data_dir
+    {
+        let meta_dir = dir.join("metadata");
+        std::fs::create_dir_all(&meta_dir)
+            .map_err(|e| format!("create persistent view dir {}: {e}", meta_dir.display()))?;
+        // ADR-022 rev-7: `views.redb` (a file) became `views/`
+        // (a fjall directory). `open` refuses while the old file
+        // is still there rather than booting on an empty view
+        // set — ADR-004, no migration tool pre-1.0.
+        let path = meta_dir.join("views");
+        let store = kiseki_view::persistent::PersistentFjallStorage::open(&path)
+            .map_err(|e| format!("open persistent view store: {e}"))?;
+        tracing::info!(path = %path.display(), "view store: persistent (fjall-backed, ADR-040)");
+        Box::new(store)
+    } else {
+        tracing::info!("view store: in-memory (no KISEKI_DATA_DIR)");
+        Box::new(kiseki_view::persistent::MemoryStorage::new())
+    };
     // parking_lot::RwLock — read-mostly. The mem_gateway read path
     // takes a read lock to check view staleness on every gateway
     // read; std::sync::Mutex was 9.78% of CPU at 64 KiB GET on the
@@ -2719,7 +2724,7 @@ pub async fn run_main(
     let metrics_compositions = Some(gw.compositions_handle());
     let metrics_local_chunk_store = Some(Arc::clone(&local_chunk_store));
     // Pre-clone the §D10 composition metrics handle: the hydrator + the
-    // periodic redb-size refresher (spawned later) both need it after
+    // periodic store-size refresher (spawned later) both need it after
     // `metrics` is moved into the metrics-server task.
     let composition_metrics_for_hydrator = Arc::clone(&metrics.composition);
     let composition_metrics_for_size_refresh = Arc::clone(&metrics.composition);
@@ -3108,7 +3113,7 @@ pub async fn run_main(
     // Current key manager is bootstrapped with a fixed key; production
     // requires the Raft-backed OpenRaftKeyStore for distributed rotation.
 
-    // Periodic device scrub (P4c): bitmap vs redb consistency check.
+    // Periodic device scrub (P4c): bitmap vs chunk-meta consistency check.
     // Runs every 60 seconds when persistent chunk store is active.
     if cfg.data_dir.is_some() {
         tokio::spawn(async move {
@@ -3168,16 +3173,19 @@ pub async fn run_main(
     // shared handle here means the admin endpoint always returns a
     // stable empty list rather than UNIMPLEMENTED while we wire those.
     let repair_tracker = Arc::new(kiseki_chunk_cluster::repair_tracker::RepairTracker::new());
-    // ADR-025 W3: cluster-wide tuning store. Persistent (redb)
-    // when KISEKI_DATA_DIR is set, in-memory otherwise. Loaded
-    // values rehydrate on boot — server defaults apply only on
-    // first install or when persistence is unavailable.
+    // ADR-025 W3: cluster-wide tuning store. Persistent (fjall,
+    // ADR-022 rev-7) when KISEKI_DATA_DIR is set, in-memory
+    // otherwise. Loaded values rehydrate on boot — server defaults
+    // apply only on first install or when persistence is
+    // unavailable. `open` refuses while a pre-rev-7 `tuning.redb`
+    // is still in the directory; booting past it would revert every
+    // tuning parameter to its default without saying so.
     let tuning_store = if let Some(ref dir) = cfg.data_dir {
         let p = Arc::new(
-            crate::tuning::RedbTuningPersistence::open(&dir.join("tuning"))
+            crate::tuning::FjallTuningPersistence::open(&dir.join("tuning"))
                 .map_err(|e| format!("tuning store open: {e}"))?,
         );
-        tracing::info!(path = %dir.join("tuning").display(), "tuning store: persistent (redb)");
+        tracing::info!(path = %dir.join("tuning").display(), "tuning store: persistent (fjall)");
         crate::tuning::TuningStore::with_persistence(p)
     } else {
         tracing::info!("tuning store: in-memory (no persistence)");
@@ -3768,24 +3776,35 @@ mod tests {
         registrar.register_namespace("not-a-uuid", tenant, &fidelity);
     }
 
-    /// The 5 canonical persistent store paths that the runtime constructs
-    /// under `data_dir`. Three are fjall keyspaces (directories), one is
-    /// a redb database (small-object inline store), and one is a chunk
-    /// device file. All must be in distinct subdirectories under
-    /// `data_dir`.
+    /// The canonical persistent store paths that the runtime
+    /// constructs under `data_dir`. All but the chunk device are fjall
+    /// databases (directories); all must be in distinct subdirectories
+    /// under `data_dir`.
     ///
     /// Layout (from `runtime::run_main`):
     ///   raft/log/           — Raft log shard store (fjall, dir)
     ///   keys/epochs/        — Key manager epochs (fjall, dir)
     ///   chunks/meta/        — Chunk + fragment meta (fjall, dir; ADR-022 rev-4)
+    ///   small/objects/      — Small object inline store (fjall, dir;
+    ///                         ADR-022 rev-5 — `boot_paths.small_object`
+    ///                         fallback when no ADR-049 pointer resolves)
+    ///   metadata/views/     — Persistent `ViewStore` (fjall, dir;
+    ///                         ADR-040 / ADR-022 rev-7)
+    ///   tuning/             — ADR-025 tuning params (fjall, dir;
+    ///                         ADR-022 rev-7)
     ///   chunks/data.dev     — Raw block device for chunk ciphertext
-    ///   small/objects.redb  — Small object inline store (still redb)
-    fn canonical_store_paths(data_dir: &std::path::Path) -> [PathBuf; 5] {
+    ///
+    /// This list is a restatement of `run_main`, not a reference to it,
+    /// so it drifts silently. It said `small/objects.redb` until
+    /// ADR-022 rev-7 — a path rev-5 had already changed.
+    fn canonical_store_paths(data_dir: &std::path::Path) -> [PathBuf; 7] {
         [
             data_dir.join("raft").join("log"),
             data_dir.join("keys").join("epochs"),
             data_dir.join("chunks").join("meta"),
-            data_dir.join("small").join("objects.redb"),
+            data_dir.join("small").join("objects"),
+            data_dir.join("metadata").join("views"),
+            data_dir.join("tuning"),
             data_dir.join("chunks").join("data.dev"),
         ]
     }
@@ -3798,12 +3817,12 @@ mod tests {
 
         let paths = canonical_store_paths(&data_dir);
 
-        // All 5 paths must be distinct.
+        // All paths must be distinct.
         let unique: HashSet<&PathBuf> = paths.iter().collect();
         assert_eq!(
             unique.len(),
-            5,
-            "all 5 store paths must be distinct: {paths:?}"
+            paths.len(),
+            "all store paths must be distinct: {paths:?}"
         );
 
         // Each path must be under data_dir.
@@ -3814,25 +3833,25 @@ mod tests {
             );
         }
 
-        // The remaining redb store keeps the .redb extension; the
-        // three fjall keyspaces are directories with no extension;
-        // the chunk device file uses a `.dev` extension.
-        let redb_path = &paths[3];
-        assert_eq!(
-            redb_path.extension().and_then(|e| e.to_str()),
-            Some("redb"),
-            "redb store path must have .redb extension: {redb_path:?}"
-        );
-        for fjall_path in &paths[..3] {
+        // Every fjall database is a directory with no extension —
+        // ADR-022 rev-7 removed the last `.redb` path. Only the chunk
+        // device file carries an extension (`.dev`).
+        let (fjall_paths, device_path) = paths.split_at(paths.len() - 1);
+        for fjall_path in fjall_paths {
             assert!(
                 fjall_path.extension().is_none(),
-                "fjall keyspace path must have no extension: {fjall_path:?}"
+                "fjall database path must have no extension: {fjall_path:?}"
             );
         }
+        assert_eq!(
+            device_path[0].extension().and_then(|e| e.to_str()),
+            Some("dev"),
+            "chunk device path must have .dev extension: {device_path:?}"
+        );
 
-        // Subdirectories must collapse to {raft, keys, chunks, small}
-        // — chunks/meta + chunks/data.dev share the same first
-        // component.
+        // Subdirectories must collapse to {raft, keys, chunks, small,
+        // metadata, tuning} — chunks/meta + chunks/data.dev share the
+        // same first component.
         let subdirs: HashSet<_> = paths
             .iter()
             .filter_map(|p| {
@@ -3844,8 +3863,8 @@ mod tests {
             .collect();
         assert_eq!(
             subdirs.len(),
-            4,
-            "stores collapse to 4 distinct first-level subdirs \
+            6,
+            "stores collapse to 6 distinct first-level subdirs \
              (chunks/meta + chunks/data.dev share `chunks`): {subdirs:?}"
         );
 

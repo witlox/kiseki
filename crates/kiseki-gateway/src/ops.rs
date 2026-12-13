@@ -243,7 +243,7 @@ pub trait GatewayOps: Send + Sync {
     ///
     /// Honors POSIX `fsync(2)` semantics under the group-commit
     /// optimization: when the persistent composition store runs at
-    /// `Durability::None` (set via `KISEKI_COMPOSITION_FLUSH_INTERVAL_MS`)
+    /// eventual durability (set via `KISEKI_COMPOSITION_FLUSH_INTERVAL_MS`)
     /// and the chunk store runs with `sync_per_write=false`, individual
     /// `write` calls return before the bytes hit stable storage. A
     /// FUSE / NFS client invoking `fsync(2)` needs an explicit

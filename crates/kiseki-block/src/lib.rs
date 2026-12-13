@@ -9,7 +9,9 @@
 //!
 //! Invariant mapping:
 //!   - I-C7 — block-aligned I/O (auto-detected physical block size)
-//!   - I-C8 — bitmap is ground truth, journaled in redb
+//!   - I-C8 — bitmap is ground truth, journaled in `journal.rs`
+//!     (a JSON WAL file on the metadata partition — never redb,
+//!     despite what this line said until ADR-022 rev-7)
 
 // Default crate-wide: forbid `unsafe`. The optional `io_uring`
 // feature opens a narrow opt-in: `uring_file` contains documented

@@ -8,7 +8,7 @@
 //! In-memory commands hold plaintext key material — that's the
 //! working set. Per Phase 14e, when this store is wrapped by
 //! [`crate::persistent_store::PersistentKeyStore`], every command
-//! written to the redb log is sealed in an AES-GCM envelope keyed off
+//! written to the fjall log is sealed in an AES-GCM envelope keyed off
 //! the node's identity (`node_identity` module). The Raft transport
 //! between nodes is mTLS (I-Auth1), so plaintext-on-the-wire is also
 //! covered.

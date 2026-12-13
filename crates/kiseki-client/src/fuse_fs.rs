@@ -407,12 +407,12 @@ impl<G: GatewayOps> KisekiFuse<G> {
 
     /// POSIX `fsync(2)` semantics: drain the dirty buffer through
     /// the gateway AND force the gateway's backing stores
-    /// (composition redb, chunk-store device) to fsync. Distinct
+    /// (composition fjall, chunk-store device) to fsync. Distinct
     /// from `flush(2)` (called on `close(2)`), which has no
     /// durability guarantee per POSIX.
     ///
     /// Without this method, the eventual-durability optimization
-    /// (composition redb at `Durability::None`, chunk store with
+    /// (composition fjall at `PersistMode::Buffer`, chunk store with
     /// `sync_per_write=false`) would silently weaken `fsync(2)` —
     /// the call would return before bytes hit stable storage.
     /// `gateway.fsync_pending()` triggers all registered fsync
@@ -421,11 +421,12 @@ impl<G: GatewayOps> KisekiFuse<G> {
     pub fn fsync(&mut self, ino: Ino) -> Result<(), i32> {
         // Phase 1: same as flush — drain dirty buffer through the
         // gateway. After this returns, the composition is in the
-        // server's redb (perhaps still in the WAL if eventual).
+        // server's fjall (perhaps still in the WAL if eventual).
         self.flush(ino)?;
         // Phase 2: force durability of the just-written composition
         // and any other recent writes. One fsync call covers all
-        // pending writes — redb's flush is global, not per-row.
+        // pending writes — fjall's persist is per-database, not
+        // per-row.
         self.block_gateway(self.gateway.fsync_pending())
             .map_err(|_| libc_eio())?;
         Ok(())

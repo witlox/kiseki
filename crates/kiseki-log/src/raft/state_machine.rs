@@ -111,7 +111,8 @@ fn dedup_window_ms() -> u64 {
 /// (Phase 16a, D-4). Keyed by `(tenant_id, chunk_id)` so cross-
 /// tenant dedup doesn't leak refcounts (I-T1; round-2 fix).
 ///
-/// Distinct from the local `chunk_meta` redb table in ADR-022:
+/// Distinct from the local `chunk_meta` store in ADR-022 (a redb
+/// table in rev-1, a fjall keyspace since rev-4):
 /// that one maps `chunk_id → (device_id, offset, size, fragment_idx)`
 /// for the on-disk layout. This one is cluster-wide replication
 /// metadata.

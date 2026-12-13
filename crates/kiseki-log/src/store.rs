@@ -137,7 +137,8 @@ impl MemShardStore {
             range_end: [0xff; 32],
         };
         let mut shards = self.shards.lock().lock_or_die("store.shards");
-        // Idempotent: don't overwrite if shard already exists (e.g., restored from redb).
+        // Idempotent: don't overwrite if the shard already exists
+        // (e.g. restored from the persistent store).
         shards.entry(shard_id).or_insert(MemShard {
             info,
             deltas: Vec::new(),

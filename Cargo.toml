@@ -81,7 +81,7 @@ pedantic = { level = "warn", priority = -1 }
 #   case. The openraft traits (`RaftLogStorage`, `RaftNetwork`,
 #   `RaftNetworkFactory`, `RaftStateMachine`) declare `async fn`, so an impl
 #   MUST be `async` whether or not its body awaits — several of ours are pure
-#   in-memory or synchronous-redb operations. The lint fires on a trait-impl
+#   in-memory or synchronous-fjall operations. The lint fires on a trait-impl
 #   signature the impl cannot change, so it is allowed workspace-wide rather
 #   than with 21 per-impl attributes in `kiseki-raft`.
 #   Note this is the trait-impl-only lint: plain `clippy::unused_async` stays
@@ -143,9 +143,12 @@ serde_json = "1"
 x509-parser = "0.18"
 libc = "0.2"
 openraft = { version = "0.10.0-alpha.21", features = ["serde", "type-alias"] }
-# Persistent metadata stores (ADR-040): redb is reused from kiseki-chunk;
-# postcard provides deterministic encoding; lru is the hot-tail cache.
-redb = "4"
+# Persistent metadata stores (ADR-040): fjall is the single embedded
+# backend (ADR-022 rev-2 … rev-7 — redb removed in rev-7 once the view
+# and tuning stores, its last two call sites, were ported). fjall is
+# declared per-crate rather than here, matching the five crates that
+# already did so. postcard provides deterministic encoding; lru is the
+# hot-tail cache.
 postcard = { version = "1", features = ["alloc", "use-std"] }
 # serde_bytes: trigger postcard's serialize_bytes / deserialize_bytes
 # fast paths (length-prefix + memcpy) for Vec<u8> fields on the

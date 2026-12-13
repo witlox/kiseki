@@ -2486,6 +2486,7 @@ dependencies = [
  "async-trait",
  "axum",
  "dhat",
+ "fjall",
  "futures",
  "hyper",
  "kiseki-advisory",
@@ -2516,7 +2517,6 @@ dependencies = [
  "postcard",
  "pprof",
  "prometheus",
- "redb",
  "rustls",
  "serde",
  "serde_json",
@@ -2570,12 +2570,12 @@ dependencies = [
 name = "kiseki-view"
 version = "2026.43.0"
 dependencies = [
+ "fjall",
  "kiseki-common",
  "kiseki-log",
  "postcard",
  "prometheus",
  "proptest",
- "redb",
  "serde",
  "tempfile",
  "thiserror 2.0.18",
@@ -3765,15 +3765,6 @@ dependencies = [
  "time",
  "x509-parser",
  "yasna",
-]
-
-[[package]]
-name = "redb"
-version = "4.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e925444704b5f17d32bf42f5b6e2df050bceebc3dcd6e71cc73dafe8092e839"
-dependencies = [
- "libc",
 ]
 
 [[package]]

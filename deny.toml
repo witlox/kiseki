@@ -130,11 +130,16 @@ highlight = "all"
 # Never pull in `ring` in production — FIPS crypto must come from aws-lc-rs.
 # (Allowed transitively in tests/dev for now; promoted to deny when kiseki-crypto lands.)
 deny = []
-# Allow thiserror v1/v2 duplicate — redb 2.x uses thiserror v1, we use v2.
-# Will resolve when redb upgrades to thiserror v2.
+# Allow thiserror v1/v2 duplicate — `protobuf` (via `prometheus`) uses
+# thiserror v1, we use v2. Will resolve when prometheus/protobuf upgrade.
+# NOTE: this skip used to be attributed to redb. That was wrong well
+# before redb was removed in ADR-022 rev-7 — `redb 4.1.0`'s only
+# dependency was `libc` (`git show HEAD~:Cargo.lock`), and removing redb
+# did not drop thiserror@1. Verified with
+# `cargo tree --workspace -i thiserror@1`.
 skip = [
-    { crate = "thiserror@1", reason = "redb transitive dependency" },
-    { crate = "thiserror-impl@1", reason = "redb transitive dependency" },
+    { crate = "thiserror@1", reason = "protobuf (via prometheus) transitive dependency" },
+    { crate = "thiserror-impl@1", reason = "protobuf (via prometheus) transitive dependency" },
 ]
 
 [sources]
