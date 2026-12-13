@@ -97,11 +97,11 @@ impl StateMachineInner {
 
 #[derive(Clone)]
 pub struct KeyStateMachine {
-    pub(crate) inner: Arc<futures::lock::Mutex<StateMachineInner>>,
+    pub(crate) inner: Arc<tokio::sync::Mutex<StateMachineInner>>,
 }
 
 impl KeyStateMachine {
-    pub(crate) fn new(inner: Arc<futures::lock::Mutex<StateMachineInner>>) -> Self {
+    pub(crate) fn new(inner: Arc<tokio::sync::Mutex<StateMachineInner>>) -> Self {
         Self { inner }
     }
 }

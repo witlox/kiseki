@@ -134,9 +134,19 @@ pub struct ControlSnapshot {
 }
 
 /// Inner state shared between the `RaftStateMachine` impl and
-/// outside readers (e.g. routing). Wrapped in
-/// `futures::lock::Mutex` for compatibility with the openraft
-/// `apply` future.
+/// outside readers (e.g. routing).
+///
+/// **`tokio::sync::Mutex` because it is FIFO-fair.** This was
+/// `futures::lock::Mutex` until 2026-12-13, justified here as being "for
+/// compatibility with the openraft `apply` future" — which was never the
+/// real constraint; a tokio guard is equally usable in an async trait
+/// method. `futures::lock::Mutex::lock()` takes an uncontended mutex
+/// without queueing, so a reader looping on it barges ahead of a queued
+/// writer indefinitely. Measured in the sibling shard SM
+/// (`kiseki-log`, `measure_sm_mutex_contention`): write apply went from
+/// **zero completions in 20 s** to 564 us purely by changing the lock.
+/// This SM holds the namespace shard map that every node's resolver reads
+/// at boot, so the same exposure applied here.
 pub(crate) struct StateMachineInner {
     pub(crate) namespaces: HashMap<String, NamespaceShardMapSnapshot>,
     /// ADR-049 cluster device catalog. Mutated by
@@ -407,7 +417,7 @@ fn shard_record_to_snapshot(r: &ShardRecord) -> ShardSnapshot {
 /// with the namespace shard map mutation.
 #[derive(Clone)]
 pub struct ControlStateMachine {
-    pub(crate) inner: Arc<futures::lock::Mutex<StateMachineInner>>,
+    pub(crate) inner: Arc<tokio::sync::Mutex<StateMachineInner>>,
     /// Apply hook fired AFTER each command has been applied to
     /// `inner`. `None` for unit tests that don't wire side effects.
     apply_hook: Option<Arc<dyn ApplyHook>>,
@@ -433,7 +443,7 @@ impl ControlStateMachine {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(futures::lock::Mutex::new(StateMachineInner::new())),
+            inner: Arc::new(tokio::sync::Mutex::new(StateMachineInner::new())),
             apply_hook: None,
             metrics: None,
             shard_map: None,
@@ -446,7 +456,7 @@ impl ControlStateMachine {
     #[must_use]
     pub fn with_apply_hook(hook: Arc<dyn ApplyHook>) -> Self {
         Self {
-            inner: Arc::new(futures::lock::Mutex::new(StateMachineInner::new())),
+            inner: Arc::new(tokio::sync::Mutex::new(StateMachineInner::new())),
             apply_hook: Some(hook),
             metrics: None,
             shard_map: None,
