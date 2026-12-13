@@ -5,7 +5,9 @@
 important, why isn't it wired up?" about `should_refuse_skew_writes`
 **Severity**: HIGH — correctness, and an invariant marked `Confirmed`
 that is not implemented
-**Status**: open — needs an ADR, not a Phase 18 line item
+**Status**: open — an implementation gap against two **accepted** ADRs.
+**No new ADR is needed**; an earlier revision of this file wrongly asked for
+one. See §5a.
 
 ---
 
@@ -111,7 +113,7 @@ write-only: it logs `"chaos: clock skew ENABLED"`, increments
 So there is currently no way to write a falsifiable test for skew refusal
 even if the refusal were wired.
 
-## 5. The specification gap, which is the root cause
+## 5. I-T6 does not require the refusal — but two accepted ADRs do
 
 `specs/invariants.md:180`, verbatim, and marked **`Confirmed`**:
 
@@ -127,16 +129,41 @@ Measured against the code, all three clauses are unimplemented:
 | Unsync nodes are flagged | **no** — the enum is serialized, never branched on |
 | drift detection uses HLC/wall-clock pairs | **no** — `SkewObservation` models exactly this and is never constructed |
 
-And the clause that would justify the code that *does* exist is absent:
-**I-T6 does not require refusing writes.** The refusal behaviour lives in
-two implementations and one verified kernel predicate, and **no invariant
-mandates it**. That is why no scenario tests it, no enforcement-map row
-tracks it, and both implementations drifted into orphanhood without
-anything noticing: there was never a requirement for them to serve.
+I-T6 also does **not** require refusing writes, so no *invariant* mandates
+the behaviour the code implements. That is why no scenario tests it and no
+enforcement-map row tracks it.
 
-This is the same defect class as I-Auth4 — a real, proven predicate filed
-under an invariant that does not describe what it does. It is the second
-instance found, which makes it a pattern rather than an incident.
+### 5a. The correction: this is specified, and not by a missing document
+
+An earlier revision of this file asked for a new ADR for the measurement
+layer. **That was wrong, and the error is worth recording** because it is
+the same mistake in the opposite direction: having found code with no
+specification, I proposed writing one without first checking whether the
+specification already existed. It did, in two places, both `Accepted`:
+
+| Half | Already specified | Verbatim |
+|---|---|---|
+| measurement + flagging | **ADR-035:87**, `:144`, `:147` | *"Node self-reports clock quality `Unsync` (I-T6)"*; `DegradationKind` includes `ClockUnsync`; `NodeHealth.detected_at: HLC` |
+| write refusal | **ADR-047:94** | *"max-skew bound `B`: an intent whose `physical_ms` exceeds local HLC by > B is clamped (logical-extended) + alerted; **a node beyond B (NTP failure) is fenced from ingress**"* |
+
+ADR-047 also names the consequence of not doing it: `:61` lists *"HLC
+**clock skew** picking the wrong LWW winner (deterministic but
+incorrect)"* as a tracked risk, and `:48` makes O1's correctness
+explicitly *"depend on §1 skew bound"*.
+
+`ClockSkewDetector`'s `soft_limit` / `hard_limit` are plainly an
+implementation of that bound `B`. The type was built for ADR-047 §94 and
+then never connected to it.
+
+So the root cause is **not** an absent decision. It is that two accepted
+ADRs specify a mechanism, the types for it were written, the predicate for
+it was proven — and no one implemented the one piece that makes it run,
+which is reading the clock. The invariant most nearly covering it was
+marked `Confirmed` throughout, so nothing ever asked.
+
+This is the I-Auth4 class again, in its sharpest form yet: not a rule
+nobody wrote down, but a rule written down three times — ADR, type, proof —
+and enforced zero times.
 
 ## 6. Why this is not cosmetic
 
@@ -160,16 +187,24 @@ The system is not *wrong* about clock quality. It has never asked.
    says the opposite of the truth. Mark it UNBUILT or DOCUMENTED pending
    (2).
 
-2. **A clock-quality measurement layer needs an ADR.** It is a new data
-   path — per-node clock-source interrogation, peer skew exchange (which
-   needs a transport decision: piggyback on Raft heartbeats, or a separate
-   probe), and a decision about what `Unsync` actually *does* to a write.
-   Sizing is not an 18h line item; it is comparable to 21b.
+2. **Implement ADR-035 §87 and ADR-047 §94. No new ADR.** Both are
+   `Accepted` and between them specify the whole mechanism: per-node clock
+   self-report feeding `DegradationKind::ClockUnsync`, and ingress fencing
+   for a node beyond the skew bound `B`. The only genuinely open detail is
+   the transport for peer skew exchange — piggyback on Raft heartbeats
+   versus a separate probe — which is an implementation choice inside
+   ADR-047's existing decision, not a new one. If it turns out to need
+   recording, it is an **amendment to ADR-047**, in the same way ADR-042
+   rev and ADR-031 rev are handled in Phase 21.
 
-3. **Decide whether write refusal is in scope at all**, and if it is, add
-   the invariant that requires it. The code and the proof currently assert
-   a policy the specification does not contain. Per the standing "no
-   removals" rule the implementations stay, but
+   Sizing is still not an 18h line item — it crosses `kiseki-common`,
+   `kiseki-control` and the ingress path — but it is a *completion*
+   tranche like 21d (ADR-034), not a new-ADR tranche like 21a/21b.
+
+3. **Add the invariant that requires the refusal.** It is in scope —
+   ADR-047 §94 settles that — but no invariant states it, which is why it
+   went untested. The gap is in `specs/invariants.md`, not in the ADR set.
+   Per the standing "no removals" rule the implementations stay, but
    `ClockSkewDetector::should_refuse_writes` and
    `should_refuse_skew_writes` should be documented as awaiting (2) rather
    than left looking like oversights — the `wipe_decrypt_cache` lesson from

@@ -1595,5 +1595,20 @@ all.
 
 Escalated to
 `specs/escalations/2026-12-13-i-t6-clock-quality-is-asserted-never-measured.md`.
-Needs an ADR for the measurement layer; 18h's two claims about this item
-are false and should be struck.
+18h's two claims about this item are false and should be struck.
+
+**No new ADR.** I first wrote that the measurement layer needed one; it
+does not, and checking cost two greps. **ADR-035:87** already specifies
+*"Node self-reports clock quality `Unsync` (I-T6)"* with
+`DegradationKind::ClockUnsync` at `:144`, and **ADR-047:94** already
+specifies the refusal — *"a node beyond B (NTP failure) is fenced from
+ingress"* — with `:61` listing wrong-LWW-winner as the tracked risk and
+`:48` making O1's correctness depend on that bound. `ClockSkewDetector`'s
+`soft_limit`/`hard_limit` are an implementation of ADR-047's `B` that was
+never connected to it.
+
+So this becomes a **completion tranche** like 21d (ADR-034), not a new-ADR
+tranche like 21a/21b. The rule it follows: before proposing an ADR for
+behaviour found unspecified in `specs/invariants.md`, grep the ADR set —
+the invariant index and the ADR set are not the same corpus, and a gap in
+one is not a gap in the other.
