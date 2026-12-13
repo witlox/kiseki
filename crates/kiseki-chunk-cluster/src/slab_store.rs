@@ -262,9 +262,12 @@ impl SlabRefIndex {
         Ok(Some(out))
     }
 
-    /// Remove the per-slab owner index. Called from
-    /// [`SlabRefIndex::delete`] so a GC'd slab leaves no orphan
+    /// Remove the per-slab owner index, so a GC'd slab leaves no orphan
     /// owner rows behind.
+    ///
+    /// Not called: [`SlabRefIndex::delete`] performs the same removal
+    /// inline. This doc previously claimed `delete` called it, which
+    /// contradicted the `allow(dead_code)` note immediately below.
     #[allow(dead_code)] // surfaced for symmetry; SlabRefIndex::delete inlines the same removal.
     fn delete_owners(&self, slab_id: SlabId) -> Result<(), ChunkError> {
         self.owners_table

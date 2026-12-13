@@ -817,11 +817,26 @@ impl InMemoryGateway {
             .lock_or_die("mem_gateway.unknown") = Some(table);
     }
 
-    /// Wipe the plaintext decrypt cache. Called by the runtime on
-    /// crypto-shred signals from the keymanager (e.g., a tenant-key
-    /// rotation that destroys the previous epoch). Every cached
-    /// plaintext byte is zeroized via the `Zeroizing` drop. Returns
-    /// the number of entries wiped, for the audit event.
+    /// Wipe the plaintext decrypt cache. Every cached plaintext byte is
+    /// zeroized via the `Zeroizing` drop. Returns the number of entries
+    /// wiped.
+    ///
+    /// **NOT WIRED. Nothing calls this.** The previous version of this
+    /// comment said it was "called by the runtime on crypto-shred signals
+    /// from the keymanager" and that the return value was "for the audit
+    /// event". Neither is true: this function has no callers anywhere,
+    /// `kiseki-server` has no crypto-shred signal handling (only the
+    /// `kiseki_crypto_shred_total` metric and the `kiseki-admin` CLI
+    /// subcommand), and no audit event exists for it.
+    ///
+    /// The cache is otherwise live — inserted at the two decrypt sites and
+    /// read on the chunk-read path — so **plaintext bytes currently
+    /// outlive a crypto-shred of their tenant key by up to one
+    /// `read_decrypt_cache_ttl`**. Server-side counterpart of I-CC7 / N2.
+    /// Escalated in
+    /// `specs/escalations/2026-12-13-comments-that-claim-wiring-that-does-not-exist.md`
+    /// §1; the shred-signal subscriber that should call this is specified
+    /// in ADR-057 §1 and §5.
     pub fn wipe_decrypt_cache(&self) -> usize {
         let mut cache = self.decrypt_cache.lock();
         let n = cache.map.len();
