@@ -42,7 +42,7 @@ type C = KeyTypeConfig;
 /// reads from the shared `StateMachineInner`.
 pub struct OpenRaftKeyStore {
     raft: Raft<C, KeyStateMachine>,
-    state: Arc<futures::lock::Mutex<StateMachineInner>>,
+    state: Arc<tokio::sync::Mutex<StateMachineInner>>,
 }
 
 impl OpenRaftKeyStore {
@@ -56,7 +56,7 @@ impl OpenRaftKeyStore {
         data_dir: Option<&std::path::Path>,
     ) -> Result<Self, KeyManagerError> {
         let config = KisekiRaftConfig::default_config();
-        let state_inner = Arc::new(futures::lock::Mutex::new(StateMachineInner::new()));
+        let state_inner = Arc::new(tokio::sync::Mutex::new(StateMachineInner::new()));
         let state_machine = KeyStateMachine::new(Arc::clone(&state_inner));
 
         let members: BTreeMap<u64, KisekiNode> = if peers.len() > 1 {

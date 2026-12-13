@@ -41,7 +41,7 @@ type C = AuditTypeConfig;
 /// reads from the shared `AuditSmInner`.
 pub struct OpenRaftAuditStore {
     raft: Raft<C, AuditStateMachine>,
-    state: Arc<futures::lock::Mutex<AuditSmInner>>,
+    state: Arc<tokio::sync::Mutex<AuditSmInner>>,
 }
 
 impl OpenRaftAuditStore {
@@ -55,7 +55,7 @@ impl OpenRaftAuditStore {
         data_dir: Option<&std::path::Path>,
     ) -> Result<Self, AuditError> {
         let config = KisekiRaftConfig::default_config();
-        let state_inner = Arc::new(futures::lock::Mutex::new(AuditSmInner::new()));
+        let state_inner = Arc::new(tokio::sync::Mutex::new(AuditSmInner::new()));
         let state_machine = AuditStateMachine::new(Arc::clone(&state_inner));
 
         let members: BTreeMap<u64, KisekiNode> = if peers.len() > 1 {

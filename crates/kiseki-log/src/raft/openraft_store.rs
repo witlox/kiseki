@@ -42,7 +42,20 @@ type C = LogTypeConfig;
 /// `compact_shard`, and watermark operations.
 pub struct OpenRaftLogStore {
     raft: Raft<C, ShardStateMachine>,
-    state: Arc<futures::lock::Mutex<ShardSmInner>>,
+    /// Shared between the `RaftStateMachine` apply path and outside
+    /// readers (`read_deltas`, routing).
+    ///
+    /// **`tokio::sync::Mutex`, deliberately — it is FIFO-fair.** This was
+    /// `futures::lock::Mutex` until 2026-12-13, whose `lock()` takes an
+    /// uncontended mutex immediately without queueing. A hydrator draining a
+    /// backlog re-locks faster than a queued waiter can be woken and polled,
+    /// so write apply **starved outright**: `measure_sm_mutex_contention`
+    /// recorded 140.6 us baseline writes against **zero completions in 20 s**
+    /// while the reader logged 931,678 iterations, on a 16-worker runtime.
+    /// Fairness is what makes the lag-based backpressure of #261 safe to
+    /// build — throttling on a barging lock feeds the starvation it is
+    /// meant to relieve.
+    state: Arc<tokio::sync::Mutex<ShardSmInner>>,
     shard_id: ShardId,
     tenant_id: OrgId,
     /// Local Raft node id (ADR-042 §4). Stashed at construction so the
@@ -200,7 +213,7 @@ impl OpenRaftLogStore {
         if let Some(store) = inline_store {
             sm_inner = sm_inner.with_inline_store(store);
         }
-        let state_inner = Arc::new(futures::lock::Mutex::new(sm_inner));
+        let state_inner = Arc::new(tokio::sync::Mutex::new(sm_inner));
         let state_machine = ShardStateMachine::new(Arc::clone(&state_inner));
 
         // Select log store backend: persistent (fjall) or in-memory.

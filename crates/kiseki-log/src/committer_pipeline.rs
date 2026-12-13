@@ -277,6 +277,114 @@ impl BacklogTrend {
     }
 }
 
+/// Default for `KISEKI_INTENT_BACKLOG_LIMIT` (#261): the acked-but-
+/// unincorporated backlog at which `put_intent_and_fan` starts waiting
+/// before acking another write.
+///
+/// `8 * DRAIN_BATCH_CAP` — eight full rounds of slack. Below that the
+/// backlog clears within a few drain ticks and gating would throttle
+/// healthy bursts, which is the failure `DEFAULT_MIN_PIPELINE_BATCH`
+/// already documents for over-eager submission (GH #253). Above it the
+/// excess is visibility lag rather than throughput, per the module header.
+pub const DEFAULT_INTENT_BACKLOG_LIMIT: usize = DRAIN_BATCH_CAP * 8;
+
+/// `0` disables the gate, matching the pre-#261 behaviour exactly.
+#[must_use]
+pub fn intent_backlog_limit_from_env() -> u64 {
+    std::env::var("KISEKI_INTENT_BACKLOG_LIMIT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_INTENT_BACKLOG_LIMIT as u64)
+}
+
+/// How long one `put_intent_and_fan` may be parked by the #261 gate before
+/// it proceeds anyway.
+///
+/// **The gate delays an ack; it never fails one** — `intent.rs:709` already
+/// fixes that stance for the commit queue ("the backpressure is 'wait',
+/// never an error") and a second, contradictory stance on the same path
+/// would be worse than either. The cap exists so a wedged committer cannot
+/// convert into an unbounded client hang: past it the write proceeds and
+/// the backlog gauge plus `kiseki_log_ack_backpressure_exhausted_total`
+/// carry the signal instead.
+pub const ACK_BACKPRESSURE_MAX_WAIT: Duration = Duration::from_secs(5);
+
+/// Poll interval while parked. One drain tick is the granularity at which
+/// `backlog_signal` can change, so polling faster only burns wakeups.
+const ACK_BACKPRESSURE_POLL: Duration = Duration::from_millis(25);
+
+/// Seconds spent parked by the #261 ack gate, per shard.
+fn ack_backpressure_seconds() -> &'static prometheus::CounterVec {
+    static C: std::sync::OnceLock<prometheus::CounterVec> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        prometheus::register_counter_vec!(
+            prometheus::Opts::new(
+                "kiseki_log_ack_backpressure_seconds_total",
+                "Seconds PUT acks spent parked waiting for the committer backlog \
+                 to fall below KISEKI_INTENT_BACKLOG_LIMIT (#261). Nonzero means \
+                 offered load exceeds the incorporation ceiling and the gate is \
+                 converting it into latency instead of visibility lag."
+            ),
+            &["shard"],
+        )
+        .expect("kiseki-log: failed to register ack_backpressure_seconds counter")
+    })
+}
+
+/// Acks released by the wait cap rather than by the backlog clearing.
+fn ack_backpressure_exhausted() -> &'static prometheus::IntCounterVec {
+    static C: std::sync::OnceLock<prometheus::IntCounterVec> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        prometheus::register_int_counter_vec!(
+            prometheus::Opts::new(
+                "kiseki_log_ack_backpressure_exhausted_total",
+                "PUTs that hit ACK_BACKPRESSURE_MAX_WAIT and proceeded with the \
+                 backlog still over the limit (#261) — the committer is not \
+                 draining, not merely slow."
+            ),
+            &["shard"],
+        )
+        .expect("kiseki-log: failed to register ack_backpressure_exhausted counter")
+    })
+}
+
+/// Park until this shard's acked-but-unincorporated backlog falls below
+/// `limit`, or [`ACK_BACKPRESSURE_MAX_WAIT`] elapses (#261).
+///
+/// Returns the time parked. `limit == 0` and a backlog already under the
+/// limit both return immediately, so the uncontended ack path costs one
+/// relaxed atomic load.
+///
+/// `max_wait` is a parameter rather than reading
+/// [`ACK_BACKPRESSURE_MAX_WAIT`] directly so the cap behaviour is testable
+/// without a 5-second test or tokio's `test-util` time control. Production
+/// callers pass that constant.
+pub async fn await_backlog_headroom(
+    backlog: &std::sync::atomic::AtomicU64,
+    limit: u64,
+    shard_label: &str,
+    max_wait: Duration,
+) -> Duration {
+    if limit == 0 || backlog.load(std::sync::atomic::Ordering::Relaxed) < limit {
+        return Duration::ZERO;
+    }
+    let start = std::time::Instant::now();
+    while backlog.load(std::sync::atomic::Ordering::Relaxed) >= limit {
+        if start.elapsed() >= max_wait {
+            ack_backpressure_exhausted()
+                .with_label_values(&[shard_label])
+                .inc();
+            break;
+        }
+        tokio::time::sleep(ACK_BACKPRESSURE_POLL).await;
+    }
+    let waited = start.elapsed();
+    ack_backpressure_seconds()
+        .with_label_values(&[shard_label])
+        .inc_by(waited.as_secs_f64());
+    waited
+}
+
 /// Per-shard pending-intent backlog gauge (acked-but-unincorporated,
 /// including intents riding in-flight rounds).
 fn intent_backlog_gauge() -> &'static prometheus::IntGaugeVec {
@@ -364,6 +472,14 @@ pub struct PipelinedCommitter<A: PipelinedIntentAppender> {
     trend: BacklogTrend,
     shard_label: String,
     last_backlog_warn: Option<std::time::Instant>,
+    /// #261 actuation seam: the backlog this drain last observed, published
+    /// for the ack path to read.
+    ///
+    /// The gauges above are for humans and scrape — reading a Prometheus
+    /// gauge back as a control signal would be indirection with no owner.
+    /// `None` when no one is gating on this shard (tests, and the legacy
+    /// serial path).
+    backlog_signal: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl<A: PipelinedIntentAppender> PipelinedCommitter<A> {
@@ -389,7 +505,17 @@ impl<A: PipelinedIntentAppender> PipelinedCommitter<A> {
             trend: BacklogTrend::new(BACKLOG_TREND_WINDOW),
             shard_label,
             last_backlog_warn: None,
+            backlog_signal: None,
         }
+    }
+
+    /// Publish this shard's observed backlog into a shared cell so
+    /// `put_intent_and_fan` can gate on it (#261). Builder seam, mirroring
+    /// [`Self::with_min_batch`].
+    #[must_use]
+    pub fn with_backlog_signal(mut self, signal: Arc<std::sync::atomic::AtomicU64>) -> Self {
+        self.backlog_signal = Some(signal);
+        self
     }
 
     /// Builder seam pinning the #253 min-batch threshold — tests use
@@ -581,6 +707,11 @@ impl<A: PipelinedIntentAppender> PipelinedCommitter<A> {
     /// Gauge + trend bookkeeping for one tick's pending snapshot.
     fn observe_backlog(&mut self, pending: &[WriteIntent]) {
         let backlog = pending.len();
+        // #261: publish before the gauges. The ack path polls this; a stale
+        // value only delays the gate by one drain tick, never wedges it.
+        if let Some(ref sig) = self.backlog_signal {
+            sig.store(backlog as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         intent_backlog_gauge()
             .with_label_values(&[&self.shard_label])
             .set(i64::try_from(backlog).unwrap_or(i64::MAX));
@@ -1065,6 +1196,64 @@ mod tests {
         assert_eq!(
             pc.min_batch, DRAIN_BATCH_CAP,
             "oversized threshold clamps to the round cap"
+        );
+    }
+}
+
+#[cfg(test)]
+mod ack_backpressure_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// `limit == 0` is the documented opt-out and must cost nothing.
+    #[tokio::test]
+    async fn limit_zero_never_parks() {
+        let b = AtomicU64::new(u64::MAX);
+        let waited = await_backlog_headroom(&b, 0, "s", ACK_BACKPRESSURE_MAX_WAIT).await;
+        assert_eq!(waited, Duration::ZERO, "limit 0 must not gate");
+    }
+
+    /// Backlog under the limit is the common case: one atomic load.
+    #[tokio::test]
+    async fn under_limit_never_parks() {
+        let b = AtomicU64::new(10);
+        let waited = await_backlog_headroom(&b, 100, "s", ACK_BACKPRESSURE_MAX_WAIT).await;
+        assert_eq!(waited, Duration::ZERO);
+    }
+
+    /// The gate releases when the drain publishes headroom — proving it
+    /// waits on the SIGNAL, not merely on a timer.
+    #[tokio::test]
+    async fn parks_until_the_drain_publishes_headroom() {
+        let b = Arc::new(AtomicU64::new(500));
+        let writer = Arc::clone(&b);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            writer.store(1, Ordering::Relaxed);
+        });
+        let waited = await_backlog_headroom(&b, 100, "s", ACK_BACKPRESSURE_MAX_WAIT).await;
+        assert!(
+            waited >= Duration::from_millis(100),
+            "must have parked while over the limit, waited {waited:?}"
+        );
+        assert!(
+            waited < ACK_BACKPRESSURE_MAX_WAIT,
+            "must release on the signal, not the cap — waited {waited:?}"
+        );
+    }
+
+    /// A wedged committer must NOT become an unbounded client hang: the
+    /// cap releases the ack. This is the half that keeps "wait, never an
+    /// error" from turning into "wait forever".
+    #[tokio::test]
+    async fn a_wedged_committer_releases_at_the_cap() {
+        let b = AtomicU64::new(u64::MAX);
+        let cap = Duration::from_millis(150);
+        let waited = await_backlog_headroom(&b, 1, "s", cap).await;
+        assert!(waited >= cap, "must hold until the cap, waited {waited:?}");
+        assert!(
+            waited < cap * 4,
+            "must RELEASE at the cap, not hang — waited {waited:?}"
         );
     }
 }

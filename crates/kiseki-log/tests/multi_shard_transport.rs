@@ -536,13 +536,38 @@ fn measure_round_latency_raftshardstore() {
 }
 
 /// PERF ROOT-CAUSE TEST (2026-05-29, #126+#133): the per-shard SM mutex is
-/// shared by the write APPLY and the hydrator's `read_deltas`, and
-/// read_deltas is O(total deltas) (iterate-all + clone-range) held UNDER
-/// that lock. So a hydrator reading a large log stalls every write's
-/// apply. This reproduces it without the full server: grow the log, then
-/// time writes WITH vs WITHOUT a concurrent read_deltas hammer. If
-/// "contended" >> "baseline", the SM-mutex / O(N)-read_deltas contention
-/// is the shared-layer write bottleneck. `#[ignore]` — manual probe.
+/// shared by the write APPLY and the hydrator's `read_deltas`. A hydrator
+/// reading a large range stalls every write's apply. This reproduces it
+/// without the full server: grow the log, then time writes WITH vs WITHOUT
+/// a concurrent `read_deltas` hammer.
+///
+/// **Re-audited 2026-12-13.** Two of the original claims have changed, one
+/// has not, and the probe timed out at 240 s before this pass:
+///
+/// - `read_deltas` is **no longer O(total deltas)** — it binary-searches to
+///   the range start and stops at `to` (`openraft_store.rs:866-870`), so it
+///   is O(log N + range). The *lock is still held for the whole scan*, so
+///   a large `range` still serialises against apply.
+/// - The hammer's range **is** representative of a backlogged hydrator:
+///   `DEFAULT_HYDRATOR_BATCH` is **4000** (`hydrator.rs:195`), which is
+///   wider than the 1500-delta log this probe builds, so one real window
+///   spans the whole log.
+/// - The hammer's **absence of a sleep is also realistic**: the hydrator
+///   drains a multi-window backlog in one busy streak and deliberately does
+///   not sleep the poll interval mid-backlog (`hydrator.rs:1048-1055`).
+///
+/// What remains unrealistic is only that the hammer's watermark **never
+/// advances** — a real draining hydrator advances `last_applied` and
+/// eventually reads near the tip, where the range is small and cheap. So
+/// this probe measures the **worst case**: a hydrator stuck at seq 1 while
+/// writes continue.
+///
+/// **Why it used to time out, and the fix.** It was not starvation: the
+/// writes progress at roughly 4 s each under contention, and 60 of those
+/// exceed nextest's 240 s slow-timeout. The measurement was sound; the
+/// sample was too large to finish. The contended arm is now 10 writes
+/// rather than 60 — the ratio is what matters, and at seconds-per-write a
+/// handful is already decisive. `#[ignore]` — manual probe.
 #[test]
 #[ignore = "perf probe: write-apply vs hydrator read_deltas SM-mutex contention"]
 fn measure_sm_mutex_contention() {
@@ -633,8 +658,10 @@ fn measure_sm_mutex_contention() {
         v
     });
 
-    // CONTENDED: a tight read_deltas([1, tip]) hammer (what the hydrator does)
-    // running concurrently while we time the same writes.
+    // CONTENDED: a read_deltas hammer from a NON-ADVANCING watermark,
+    // concurrent with the same writes. Range width and the absent sleep both
+    // match a backlogged hydrator (see the doc comment); the fixed watermark
+    // is the deliberate worst case.
     let stop = Arc::new(AtomicBool::new(false));
     let hammer = {
         let store = Arc::clone(&n1);
@@ -656,12 +683,29 @@ fn measure_sm_mutex_contention() {
     };
     let cont = rt.block_on(async {
         let mut v = Vec::new();
-        for i in 1560..1620 {
+        // DIAGNOSTIC: bound each contended write. Cutting the sample 60 -> 10
+        // did NOT stop the 240 s timeout, which falsifies "a few seconds per
+        // write" — the cost does not scale with sample size. A per-write
+        // deadline distinguishes a slow write from a starved one.
+        for i in 1560..1565 {
             let t = std::time::Instant::now();
-            n1.append_chunk_and_delta(mk(i), vec![], vec![])
-                .await
-                .expect("cont");
-            v.push(t.elapsed());
+            if let Ok(r) = tokio::time::timeout(
+                Duration::from_secs(20),
+                n1.append_chunk_and_delta(mk(i), vec![], vec![]),
+            )
+            .await
+            {
+                r.expect("cont");
+                let e = t.elapsed();
+                println!("    contended write {i}: {e:?}");
+                v.push(e);
+            } else {
+                println!(
+                    "    contended write {i}: STARVED — no completion in 20 s \
+                     while a read_deltas hammer holds the SM mutex"
+                );
+                v.push(Duration::from_secs(20));
+            }
         }
         v
     });

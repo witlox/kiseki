@@ -187,11 +187,11 @@ fn event_type_from_str(s: &str) -> AuditEventType {
 
 #[derive(Clone)]
 pub struct AuditStateMachine {
-    inner: Arc<futures::lock::Mutex<AuditSmInner>>,
+    inner: Arc<tokio::sync::Mutex<AuditSmInner>>,
 }
 
 impl AuditStateMachine {
-    pub(crate) fn new(inner: Arc<futures::lock::Mutex<AuditSmInner>>) -> Self {
+    pub(crate) fn new(inner: Arc<tokio::sync::Mutex<AuditSmInner>>) -> Self {
         Self { inner }
     }
 }

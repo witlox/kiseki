@@ -572,3 +572,193 @@ fn profile_pipelined_drain_flamegraph() {
         out.display()
     );
 }
+
+/// (5) Scaling sweep — **does per-node fsync load bind?**
+///
+/// The escalation
+/// `specs/escalations/2026-12-13-cluster-idle-under-full-load-rf-n.md`
+/// models aggregate write throughput as `B x N x D / RF`, which at the
+/// implemented `RF = N` collapses to a node-count-independent constant.
+/// That model assumes the binding resource is **per-node fsync capacity**.
+/// This probe tests that assumption directly, and it is the half of the
+/// node-vs-shard experiment that is honest on one host.
+///
+/// **Why shard count and not node count.** N nodes here share ONE device,
+/// so raising N raises fsyncs against the same disk — whereas on a real
+/// cluster those land on N separate devices in parallel. A node-count
+/// sweep on one host therefore measures disk contention, not RF coupling,
+/// and would "confirm" the hypothesis for the wrong reason. Shard count is
+/// different: a node really does host one fjall Database per shard
+/// (`openraft_store.rs:217`, `raft/shard-{id}`), so S shards on one node is
+/// the production layout, not an artifact.
+///
+/// Fixed 3 nodes, S shards driven concurrently, R rounds of B intents each.
+///
+/// **Predictions, stated before running:**
+/// - If per-node fsync capacity binds, aggregate throughput **plateaus** as
+///   S grows and per-round latency grows roughly in proportion to S.
+/// - If it does not, aggregate grows ~linearly in S with **flat** latency,
+///   which falsifies the capacity model as the explanation for the GCP
+///   round and leaves the unexplained ~424 ms needing a different cause.
+///
+/// ```sh
+/// cargo nextest run -p kiseki-log --release --run-ignored=only \
+///     --test committer_round_probe --test-threads=1 shard_count --no-capture
+/// ```
+#[test]
+#[ignore = "slow: scaling sweep — spawns up to 3x16 Raft groups; minutes"]
+fn measure_round_latency_vs_shard_count() {
+    fn shard_n(i: usize) -> ShardId {
+        ShardId(uuid::Uuid::from_u128(0xc0c0_c0c0_u128 + i as u128))
+    }
+
+    /// Process CPU seconds (user+sys) from `/proc/self/stat`.
+    ///
+    /// Answers "is the node CPU-bound?" directly rather than extrapolating
+    /// per-intent CPU from the drain flamegraph, which profiles a different
+    /// path (pipelined drain, not `append_intents` rounds).
+    ///
+    /// Fields 14 (utime) and 15 (stime) are in USER_HZ ticks. `comm` can
+    /// contain spaces and parens, so parse after the LAST ')': the next
+    /// token is field 3, hence utime at index 11. USER_HZ is 100 on every
+    /// Linux target this runs on; a wrong value would scale cores linearly,
+    /// and ~1 core vs ~16 is not a 100x question.
+    fn proc_cpu_seconds() -> f64 {
+        let s = std::fs::read_to_string("/proc/self/stat").expect("read /proc/self/stat");
+        let rest = &s[s.rfind(')').expect("stat comm paren") + 1..];
+        let f: Vec<&str> = rest.split_whitespace().collect();
+        let utime: u64 = f[11].parse().expect("utime");
+        let stime: u64 = f[12].parse().expect("stime");
+        (utime + stime) as f64 / 100.0
+    }
+
+    const B: usize = 608; // same batch as probe (1), so figures compare
+    const R: usize = 10;
+    const NODES: usize = 3;
+
+    let rt = make_runtime();
+
+    println!();
+    println!("SHARD-SWEEP nodes={NODES} batch={B} rounds/shard={R} (RF=N=3)");
+    println!(
+        "  {:>6}  {:>10}  {:>10}  {:>12}  {:>14}  {:>9}",
+        "shards", "mean ms", "p50 ms", "agg int/s", "per-shard/s", "stores/node"
+    );
+    println!(
+        "  (plus per-row: CPU cores busy during the measured window, of {} online)",
+        std::thread::available_parallelism().map_or(0, std::num::NonZeroUsize::get)
+    );
+
+    for &shards in &[1usize, 2, 4, 8, 16] {
+        let tmp = tempfile::tempdir().unwrap();
+        let ports = find_ports(NODES);
+        let peers = peers_map(&ports);
+
+        let (leaders, all_stores) = rt.block_on(async {
+            let mut registries = Vec::with_capacity(NODES);
+            for port in &ports {
+                let listener = RaftRpcListener::new(format!("127.0.0.1:{port}"), None);
+                registries.push(listener.registry());
+                tokio::spawn(async move {
+                    let _ = listener.run().await;
+                });
+            }
+            let mut leaders = Vec::with_capacity(shards);
+            let mut all: Vec<Arc<OpenRaftLogStore>> = Vec::new();
+            for sh in 0..shards {
+                let sid = shard_n(sh);
+                let mut stores = Vec::with_capacity(NODES);
+                for (i, registry) in registries.iter().enumerate() {
+                    let node_id = (i + 1) as u64;
+                    let dir = tmp.path().join(format!("n{node_id}"));
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let store = Arc::new(
+                        OpenRaftLogStore::new(
+                            node_id,
+                            sid,
+                            test_tenant(),
+                            &peers,
+                            Some(&dir),
+                            None,
+                        )
+                        .await
+                        .unwrap(),
+                    );
+                    registry.register_shard(sid, store.raft_handle());
+                    stores.push(store);
+                }
+                stores[0].initialize_membership(&peers).await.unwrap();
+                leaders.push(Arc::clone(&stores[0]));
+                all.extend(stores);
+            }
+            // One settle for all groups; elections run concurrently.
+            tokio::time::sleep(Duration::from_secs(3 + shards as u64 / 4)).await;
+            (leaders, all)
+        });
+
+        // Warm each shard so first-touch is outside the measurement.
+        rt.block_on(async {
+            for (si, l) in leaders.iter().enumerate() {
+                let _ = l
+                    .append_intents(batch(1_000 + si as u64 * 100, 8, 512, 0))
+                    .await;
+            }
+        });
+
+        let cpu0 = proc_cpu_seconds();
+        let t0 = Instant::now();
+        let per_shard: Vec<Vec<Duration>> = rt.block_on(async {
+            let mut handles = Vec::with_capacity(leaders.len());
+            for (si, leader) in leaders.iter().enumerate() {
+                let l = Arc::clone(leader);
+                handles.push(tokio::spawn(async move {
+                    let mut lat = Vec::with_capacity(R);
+                    let mut base = 10_000_000u64 + si as u64 * 1_000_000;
+                    for _ in 0..R {
+                        let b = batch(base, B, 512, 0);
+                        base += B as u64;
+                        let t = Instant::now();
+                        l.append_intents(b).await.expect("append_intents");
+                        lat.push(t.elapsed());
+                    }
+                    lat
+                }));
+            }
+            let mut out = Vec::with_capacity(handles.len());
+            for h in handles {
+                out.push(h.await.expect("shard task"));
+            }
+            out
+        });
+        let wall = t0.elapsed();
+        let cpu_s = proc_cpu_seconds() - cpu0;
+
+        let mut all_lat: Vec<Duration> = per_shard.into_iter().flatten().collect();
+        all_lat.sort_unstable();
+        let mean_ms =
+            all_lat.iter().map(Duration::as_secs_f64).sum::<f64>() / all_lat.len() as f64 * 1000.0;
+        let p50_ms = all_lat[all_lat.len() / 2].as_secs_f64() * 1000.0;
+        let total_intents = (shards * B * R) as f64;
+        let agg = total_intents / wall.as_secs_f64();
+
+        println!(
+            "  {:>6}  {:>10.2}  {:>10.2}  {:>12.0}  {:>14.0}  {:>9}",
+            shards,
+            mean_ms,
+            p50_ms,
+            agg,
+            agg / shards as f64,
+            shards
+        );
+        println!(
+            "          cpu: {:.2} cores busy over {:.2}s wall ({:.1} us CPU per intent)",
+            cpu_s / wall.as_secs_f64(),
+            wall.as_secs_f64(),
+            cpu_s * 1e6 / (shards * B * R) as f64
+        );
+
+        drop(leaders);
+        drop(all_stores);
+    }
+    println!();
+}

@@ -52,8 +52,40 @@ round. **The two cancel exactly.** Adding nodes cannot increase aggregate
 write throughput, which is precisely the symptom the perf programme has
 been chasing since June.
 
-`specs/invariants.md` I-N3 requires **RF=3**. The implementation does not
-restrict voter sets at all.
+**Correction (2026-12-13, same day): RF=N is NOT a spec violation.** An
+earlier revision of this file said "I-N3 requires RF=3. The implementation
+does not restrict voter sets at all." That was wrong, and wrong in the
+direction that would have sent someone to "fix" a conformant system.
+
+I-N3 reads "The cluster MUST NOT operate **below** RF=3 for any shard at any
+intermediate state during a drain." That is a **floor, not a target**, and
+RF=N satisfies it for every N >= 3 — conservatively, with more replicas than
+required. I-N4 goes further and writes the quota the other way round:
+`DrainRefused: insufficient capacity to maintain **RF=N**`.
+
+So no invariant is violated, and that is precisely why no gate flagged
+this: **there is nothing here for a gate to catch.** The cost is real and
+measured, but it is a consequence of a choice nobody recorded making, not a
+breach of a rule.
+
+What the spec layer actually contains is a **contradiction**, which is the
+question for the architect:
+
+| source | says | status |
+|---|---|---|
+| I-N3 | RF >= 3 (floor) | Spec-only (ADR-035) |
+| I-N4 | "maintain RF=N" | Spec-only (ADR-035) |
+| ADR-030:25 | "50-node cluster, RF=3" | assumed in a CAPACITY calculation |
+| code (`raft_shard_store.rs:1062`) | `cluster_size = peers.len()` -> RF=N | shipped |
+
+ADR-030 assumes RF=3 when sizing disks. Nothing decides it as the placement
+policy. Both I-N3 and I-N4 are marked **Spec-only** by `invariants.md`'s own
+status column — unbuilt, by the spec's own admission.
+
+Note also that RF=N and the throughput model are not in conflict about
+durability: RF=N is *stronger* on replication and *weaker* on aggregate
+throughput. The trade is real in both directions, which is why it is a
+decision and not a defect.
 
 ## 2. What is idle, measured
 
@@ -174,3 +206,29 @@ Measure round latency and per-node fsync rate against **node count** and
 Both are testable on the `default` GCP profile without implementing
 anything, by varying node count and the shard multiplier. That measurement
 should precede the fix, so the fix has a number to be judged against.
+
+### Update, 2026-12-13 — the shard half has been run
+
+`measure_round_latency_vs_shard_count` (3 nodes, S shards concurrent;
+full table in
+[`../performance/2026-12-13-local-3node-committer-probe.md`](../performance/2026-12-13-local-3node-committer-probe.md)
+§6) returns a textbook saturation curve: latency flat to S=4 while
+aggregate scales 3.78x, then at S=16 latency **doubles** (28.65 -> 64.52 ms)
+while aggregate gains 5.5 %. The binding resource is barrier throughput at
+a measured **~710-745 fsync/s** per device.
+
+**Two results, one confirming and one falsifying:**
+
+1. **The capacity model's mechanism is real.** Per-node store count binds,
+   and `stores/node` is exactly where RF enters. At the 64-shard cap on 22
+   nodes, RF=3 gives 8.7 stores/node and RF=N gives **64** — the former at
+   or under the measured knee, the latter several times past it.
+2. **Shard fanout does NOT explain the 449 ms.** Saturated past its knee,
+   this host still commits in 64.5 ms. So the unexplained ~424 ms is
+   neither fsync capacity nor shard load, and §1's reclassification of it
+   as an efficiency defect is unaffected — but its cause is still
+   unidentified, and now with two more mechanisms ruled out.
+
+**RF is not isolated by this run**: at N=3, RF=N and RF=3 coincide. The
+node-count half remains unrun and cannot be run honestly on one host, where
+added nodes contend for the same device. It needs the GCP profile.

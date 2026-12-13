@@ -38,7 +38,7 @@ impl<C: RaftTypeConfig> Default for Inner<C> {
 /// Use this for any Raft group that doesn't need persistent storage.
 #[derive(Debug)]
 pub struct MemLogStore<C: RaftTypeConfig> {
-    inner: Arc<futures::lock::Mutex<Inner<C>>>,
+    inner: Arc<tokio::sync::Mutex<Inner<C>>>,
 }
 
 impl<C: RaftTypeConfig> Clone for MemLogStore<C> {
@@ -52,7 +52,7 @@ impl<C: RaftTypeConfig> Clone for MemLogStore<C> {
 impl<C: RaftTypeConfig> Default for MemLogStore<C> {
     fn default() -> Self {
         Self {
-            inner: Arc::new(futures::lock::Mutex::new(Inner::default())),
+            inner: Arc::new(tokio::sync::Mutex::new(Inner::default())),
         }
     }
 }

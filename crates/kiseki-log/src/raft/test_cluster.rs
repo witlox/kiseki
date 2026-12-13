@@ -29,7 +29,7 @@ pub struct RaftTestNode {
     /// The Raft handle for this node.
     pub raft: Arc<Raft<C, ShardStateMachine>>,
     /// Shared state machine inner (for direct reads).
-    pub state: Arc<futures::lock::Mutex<ShardSmInner>>,
+    pub state: Arc<tokio::sync::Mutex<ShardSmInner>>,
     /// Node ID.
     pub node_id: u64,
 }
@@ -198,7 +198,7 @@ async fn build_node(
     router: Arc<TestRouter>,
 ) -> Result<RaftTestNode, LogError> {
     let log_store = FjallRaftLogStore::<C>::open(path).map_err(|_| LogError::Unavailable)?;
-    let sm_inner = Arc::new(futures::lock::Mutex::new(ShardSmInner::new(
+    let sm_inner = Arc::new(tokio::sync::Mutex::new(ShardSmInner::new(
         shard_id, tenant_id,
     )));
     let state_machine = ShardStateMachine::new(Arc::clone(&sm_inner));

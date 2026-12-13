@@ -315,3 +315,135 @@ that drains repeatedly and watches the live figure settle.
   4.85 s wall of this run is **not** comparable to §1–§2's timings. Only
   the allocation figures transfer.
 
+
+---
+
+## 6. Shard-count sweep — the capacity model, tested
+
+Run 2026-12-13, same host, `measure_round_latency_vs_shard_count`
+(`committer_round_probe.rs`). Fixed 3 nodes, S shards driven concurrently,
+10 rounds of 608 intents each. **Predictions were written into the test's
+rustdoc before it was run**, so this is not a post-hoc reading.
+
+| shards | mean ms | p50 ms | agg int/s | per-shard/s | vs linear | device fsync/s |
+|---|---|---|---|---|---|---|
+| 1 | 28.65 | 28.34 | 21,131 | 21,131 | 1.00x | 105 |
+| 2 | 29.82 | 29.32 | 40,347 | 20,173 | 0.95x | 201 |
+| 4 | 30.22 | 29.79 | 79,771 | 19,943 | 0.94x | 397 |
+| 8 | 33.86 | 34.02 | 136,735 | 17,092 | 0.81x | 709 |
+| 16 | **64.52** | 63.60 | **144,245** | 9,015 | **0.43x** | 744 |
+
+`device fsync/s` = `S x (1000/mean_ms) x 3` — RF=N=3 here, and all three
+nodes share this host's single NVMe, so every voter's barrier lands on one
+device.
+
+### What it shows
+
+**The capacity model's signature is present and unambiguous.** Latency is
+flat to S=4 (+5.5 % across a 4x fanout) while aggregate scales 3.78x; by
+S=16 latency has **doubled** while aggregate gained 5.5 % over S=8. Flat
+latency under capacity, proportional latency growth and a flatlined
+aggregate past it — that is saturation, and the knee is between S=4 and
+S=8.
+
+**The ceiling is a measured constant: ~710-745 fsync/s on this device.**
+S=8 reaches 709 and bends; S=16 reaches 744 and stops. The resource that
+binds is barrier throughput, exactly as `throughput = B x N x D / RF`
+assumes.
+
+### What it falsifies
+
+**Shard fanout does not explain the GCP round.** Saturated at 16 shards —
+past the knee, latency inflated 2.25x — this host still commits in
+**64.5 ms** against GCP's **449 ms**. So the unexplained ~424 ms is **not**
+fsync capacity and **not** per-node shard load. Whatever produces it is
+absent from a 3-node loopback cluster: the network, the ingress/gateway
+layers above the committer, or the 6-node quorum width (4-of-6 vs 2-of-3).
+That narrows the search and rules out the mechanism this probe was built to
+test.
+
+### What it predicts for RF
+
+The binding quantity is **stores per node**, and that is precisely where RF
+enters. At the ADR-defined 64-shard cap on a 22-node cluster:
+
+| | stores/node | vs this host's knee |
+|---|---|---|
+| **RF=3** (specified) | `64x3/22` = **8.7** | at/below the knee |
+| **RF=N** (built) | `64x22/22` = **64** | **~8x past it** |
+
+Scaled for dedicated devices (each node owning ~720 fsync/s rather than
+three nodes sharing one), the per-node knee is ~22 stores; RF=3's 8.7 sits
+comfortably under it and RF=N's 64 sits ~3x past. Either way the ordering
+holds: **RF=3 keeps every node under its barrier ceiling at the designed
+shard cap, and RF=N puts every node well past it.**
+
+### The node bound is not CPU — measured
+
+Re-run with `/proc/self/stat` sampling bracketing the measured window:
+
+| shards | cores busy | us CPU/intent | agg int/s |
+|---|---|---|---|
+| 1 | 0.47 | 23.0 | 20,551 |
+| 2 | 0.89 | 22.2 | 40,162 |
+| 4 | 1.53 | 21.0 | 73,041 |
+| 8 | **3.00** | 21.4 | 140,297 |
+| 16 | **2.82** | 19.3 | 146,041 |
+
+**At saturation the process uses 3 of 16 cores (19 %), with 13 idle.** This
+process hosts all three nodes, so per node it is ~1 core. CPU per intent is
+**flat at ~21 us** across a 7x throughput range; divided by the 3 voters
+that is ~7 us per node per intent, which agrees with the drain flamegraph's
+6.3 us — two independent instruments, same figure.
+
+**Row 16 is the decisive one: CPU *falls* (3.00 -> 2.82 cores) while wall
+time doubles.** Same work, more waiting. A compute ceiling would pin CPU and
+hold it; this is blocking.
+
+### What blocks: one shared ext4 journal
+
+`findmnt` reports `target/` on `/dev/nvme0n1p2`, **ext4**. `/proc/fs/jbd2/
+nvme0n1p2-8/info` reports a single journal for that filesystem with
+**22,838 us average transaction commit time** and **25 handles per
+transaction**. The handle batching is how ~744 fsync/s coexists with 23 ms
+commits, and 23 ms is the same order as the measured 29 ms round.
+
+On ext4 every `fsync` forces a jbd2 commit, and **jbd2 serializes commits
+per filesystem**. All three nodes' data directories live on this one
+filesystem, so locally 3xS shard databases funnel through a single journal.
+
+**This corrects the per-node inference above.** The earlier draft scaled the
+local ceiling by 3 to guess a "~22 stores/node" knee on dedicated hardware,
+treating the contention as a pure co-location artifact. That reasoning was
+wrong in an instructive way: **a production node also has one filesystem for
+its `data_dir`, hence one journal**, so all of *that node's* shard databases
+serialize through it regardless of how many nodes exist. The knee is
+therefore a **per-journal** property — measured here at ~24 stores per
+journal (3 nodes x 8 shards) — and on dedicated hardware it maps directly
+onto stores per node:
+
+| at 64 shards / 22 nodes | stores/node | vs the ~24-store journal knee |
+|---|---|---|
+| **RF=3** (specified) | 8.7 | comfortably under |
+| **RF=N** (built) | 64 | **~2.7x past** |
+
+Same conclusion as before, now resting on the mechanism rather than on a
+scaling guess.
+
+**It also surfaces a second, independent lever.** Per-node journal
+contention is relievable *without* membership changes — by spreading a
+node's shard databases across filesystems, or by tuning the journal. That is
+orthogonal to RF=3 and cheaper; it does not fix the node-count-independence
+(only RF does), but it raises the per-node knee.
+
+**Caveats.** The jbd2 figures are cumulative since boot (490,054
+transactions), not sampled across the measured window, so 22.8 ms is this
+filesystem's lifetime average rather than this run's. Journal cost and raw
+device-flush cost are **not separated** by this evidence — a jbd2 commit
+contains device flushes. Separating them needs a run with each node on its
+own filesystem. One host, one device, three nodes sharing it: absolute
+figures do not transfer. RF is *not* isolated here: at N=3, RF=N and RF=3
+coincide, so this run measures the per-node-load mechanism, not the RF
+difference itself. A node-count sweep on one host cannot isolate RF either
+(added nodes would contend for the same device), which is why it was not
+run; separating them needs real hardware.
