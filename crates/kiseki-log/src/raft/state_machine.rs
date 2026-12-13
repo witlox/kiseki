@@ -1158,11 +1158,11 @@ impl ShardSmInner {
 /// openraft state machine for a Log shard.
 #[derive(Clone)]
 pub struct ShardStateMachine {
-    inner: Arc<futures::lock::Mutex<ShardSmInner>>,
+    inner: Arc<tokio::sync::Mutex<ShardSmInner>>,
 }
 
 impl ShardStateMachine {
-    pub(crate) fn new(inner: Arc<futures::lock::Mutex<ShardSmInner>>) -> Self {
+    pub(crate) fn new(inner: Arc<tokio::sync::Mutex<ShardSmInner>>) -> Self {
         Self { inner }
     }
 }
@@ -2482,7 +2482,7 @@ mod tests {
             Some(&payload[..])
         );
 
-        let mut sm_a = ShardStateMachine::new(Arc::new(futures::lock::Mutex::new(inner_a)));
+        let mut sm_a = ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(inner_a)));
         let snapshot = sm_a.build_snapshot().await.expect("build_snapshot");
         let bytes = snapshot.snapshot.get_ref().clone();
         // Postcard image carries the read-back ciphertext — both
@@ -2494,7 +2494,7 @@ mod tests {
 
         // Install into a fresh SM with its own (empty) inline store.
         let (inner_b, store_b) = inner_with_store();
-        let mut sm_b = ShardStateMachine::new(Arc::new(futures::lock::Mutex::new(inner_b)));
+        let mut sm_b = ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(inner_b)));
         sm_b.install_snapshot(&snapshot.meta, snapshot.snapshot)
             .await
             .expect("install_snapshot");
