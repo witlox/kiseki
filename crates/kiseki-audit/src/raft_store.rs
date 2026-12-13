@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use kiseki_common::ids::{OrgId, SequenceNumber};
+use kiseki_common::time::DeltaTimestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::event::{AuditEvent, AuditEventType};
@@ -18,6 +19,11 @@ use kiseki_common::locks::LockOrDie;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum AuditCommand {
     /// Append an event to a tenant or system shard.
+    ///
+    /// **Legacy, read-only (ADR-057 §4).** Carries no timestamp, so a
+    /// replay of one of these cannot recover when the event happened and
+    /// falls back to deriving a time from the log index. Retained because
+    /// existing persisted logs contain it; nothing writes it any more.
     AppendEvent {
         /// Tenant ID (None = system shard).
         tenant_id: Option<[u8; 16]>,
@@ -28,12 +34,38 @@ pub enum AuditCommand {
         /// Description.
         description: String,
     },
+    /// Append an event, carrying the time it happened (ADR-057 §4).
+    ///
+    /// Appended **after** `AppendEvent` deliberately: `postcard` encodes
+    /// the enum discriminant as a varint index, so adding a variant at
+    /// the end leaves every previously written record decoding exactly as
+    /// before. Adding a field to `AppendEvent` instead would not have
+    /// been compatible — postcard is positional and non-self-describing,
+    /// so an old record would hit end-of-input reading the new field, and
+    /// `FjallLogStore`'s `RECORD_SCHEMA_VERSION`
+    /// (`fjall_log_store.rs:58`) cannot help: it is one constant shared
+    /// by every store built on it, and `decode` only rejects
+    /// `version > supported` rather than dispatching per version.
+    AppendEventAt {
+        /// Tenant ID (None = system shard).
+        tenant_id: Option<[u8; 16]>,
+        /// Event type name.
+        event_type: String,
+        /// Actor.
+        actor: String,
+        /// Description.
+        description: String,
+        /// When the event happened, as stamped at the emission site or
+        /// filled centrally by `append`.
+        timestamp: DeltaTimestamp,
+    },
 }
 
 impl std::fmt::Display for AuditCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::AppendEvent { event_type, .. } => write!(f, "AppendEvent({event_type})"),
+            Self::AppendEventAt { event_type, .. } => write!(f, "AppendEventAt({event_type})"),
         }
     }
 }
@@ -127,12 +159,32 @@ impl RaftAuditStore {
             }
             inner.last_applied = *index;
 
-            let AuditCommand::AppendEvent {
-                tenant_id,
-                event_type,
-                actor,
-                description,
-            } = cmd;
+            // `AppendEventAt` carries the real time; the legacy
+            // `AppendEvent` does not, so for those we keep deriving a
+            // monotonic stand-in from the log index exactly as before —
+            // a replay of an old log reproduces its previous timestamps
+            // rather than inventing new wall-clock ones.
+            let (tenant_id, event_type, actor, description, persisted_ts) = match cmd {
+                AuditCommand::AppendEvent {
+                    tenant_id,
+                    event_type,
+                    actor,
+                    description,
+                } => (tenant_id, event_type, actor, description, None),
+                AuditCommand::AppendEventAt {
+                    tenant_id,
+                    event_type,
+                    actor,
+                    description,
+                    timestamp,
+                } => (
+                    tenant_id,
+                    event_type,
+                    actor,
+                    description,
+                    Some(timestamp.clone()),
+                ),
+            };
             {
                 let org_id = tenant_id.map(|b| OrgId(uuid::Uuid::from_bytes(b)));
                 let key = org_id.map_or(ShardKey::System, ShardKey::Tenant);
@@ -143,7 +195,7 @@ impl RaftAuditStore {
 
                 let next_seq =
                     SequenceNumber(crate::audit_policy_kernel::next_audit_sequence(shard.tip.0));
-                let timestamp = kiseki_common::time::DeltaTimestamp {
+                let timestamp = persisted_ts.unwrap_or_else(|| DeltaTimestamp {
                     hlc: kiseki_common::time::HybridLogicalClock {
                         physical_ms: *index,
                         logical: 0,
@@ -154,7 +206,7 @@ impl RaftAuditStore {
                         timezone: "UTC".into(),
                     },
                     quality: kiseki_common::time::ClockQuality::Ntp,
-                };
+                });
 
                 shard.events.push(AuditEvent {
                     sequence: next_seq,
@@ -230,13 +282,16 @@ impl Default for RaftAuditStore {
 
 impl AuditOps for RaftAuditStore {
     fn append(&self, event: AuditEvent) {
+        let mut event = event;
+        crate::store::stamp_if_zero(&mut event);
         let mut inner = self.inner.lock().lock_or_die("raft_store.inner");
 
-        let cmd = AuditCommand::AppendEvent {
+        let cmd = AuditCommand::AppendEventAt {
             tenant_id: event.tenant_id.map(|o| *o.0.as_bytes()),
             event_type: Self::event_type_to_str(&event.event_type).to_owned(),
             actor: event.actor.clone(),
             description: event.description.clone(),
+            timestamp: event.timestamp.clone(),
         };
 
         let index = inner.log.len() as u64 + 1;
@@ -330,6 +385,92 @@ mod tests {
 
     fn test_tenant() -> OrgId {
         OrgId(uuid::Uuid::from_u128(100))
+    }
+
+    // --- ADR-057 §4: the timestamp survives a replay ---
+
+    #[test]
+    fn replay_restores_the_persisted_timestamp() {
+        let store = RaftAuditStore::new();
+        store.append(make_event(Some(test_tenant()), AuditEventType::DataWrite));
+        store.replay();
+
+        let events = store.tenant_export(test_tenant());
+        assert_eq!(events.len(), 1);
+        // Before `AppendEventAt`, replay derived the time from the log
+        // index, so this read 1 instead of 1000 — the event survived but
+        // the time it happened did not.
+        assert_eq!(
+            events[0].timestamp.hlc.physical_ms, 1000,
+            "replay lost the event's timestamp and substituted the log index"
+        );
+        assert_eq!(events[0].timestamp.wall.millis_since_epoch, 1000);
+    }
+
+    #[test]
+    fn replay_of_a_legacy_append_event_keeps_index_derived_time() {
+        // An existing persisted log contains `AppendEvent`, which carries
+        // no timestamp. Replaying it must behave exactly as it did before
+        // this change rather than failing or stamping a fresh clock
+        // reading onto a historical event.
+        let store = RaftAuditStore::new();
+        {
+            let mut inner = store.inner.lock().lock_or_die("test");
+            inner.log.push((
+                7,
+                AuditCommand::AppendEvent {
+                    tenant_id: Some(*test_tenant().0.as_bytes()),
+                    event_type: "DataWrite".to_owned(),
+                    actor: "legacy".to_owned(),
+                    description: "written before ADR-057".to_owned(),
+                },
+            ));
+        }
+        store.replay();
+
+        let events = store.tenant_export(test_tenant());
+        assert_eq!(events.len(), 1, "a legacy command must still replay");
+        assert_eq!(
+            events[0].timestamp.hlc.physical_ms, 7,
+            "legacy replay should still derive the time from the log index"
+        );
+        assert_eq!(events[0].actor, "legacy");
+    }
+
+    #[test]
+    fn legacy_append_event_still_decodes_after_the_variant_was_added() {
+        // The compatibility claim in `AppendEventAt`'s doc comment: adding
+        // a variant at the END of the enum leaves previously written
+        // postcard records decoding unchanged, because the discriminant is
+        // a varint index. If anyone inserts a variant above `AppendEvent`,
+        // this fails — which is the whole point of the test.
+        let legacy = AuditCommand::AppendEvent {
+            tenant_id: Some(*test_tenant().0.as_bytes()),
+            event_type: "DataWrite".to_owned(),
+            actor: "legacy".to_owned(),
+            description: "written before ADR-057".to_owned(),
+        };
+        let bytes = postcard::to_stdvec(&legacy).expect("encode");
+        assert_eq!(bytes[0], 0, "AppendEvent must stay discriminant 0");
+
+        let decoded: AuditCommand = postcard::from_bytes(&bytes).expect("decode");
+        match decoded {
+            AuditCommand::AppendEvent { actor, .. } => assert_eq!(actor, "legacy"),
+            AuditCommand::AppendEventAt { .. } => {
+                panic!("a legacy record decoded as the new variant — discriminants shifted")
+            }
+        }
+
+        // And the new variant must encode as 1, after it.
+        let fresh = AuditCommand::AppendEventAt {
+            tenant_id: None,
+            event_type: "KeyRotation".to_owned(),
+            actor: "kiseki-keymanager".to_owned(),
+            description: "rotated".to_owned(),
+            timestamp: test_timestamp(),
+        };
+        let fresh_bytes = postcard::to_stdvec(&fresh).expect("encode");
+        assert_eq!(fresh_bytes[0], 1, "AppendEventAt must be discriminant 1");
     }
 
     #[test]
