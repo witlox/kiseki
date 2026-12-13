@@ -2,6 +2,35 @@
 
 Correctness over velocity. Every shortcut becomes debt.
 
+## Operating core
+
+**This file carries method, not state.** Method is true for months; state
+changes weekly. Never put counts, phases, timings, findings or environment
+notes here — they belong in the files below, which are re-read, not recalled.
+If this section grows past half a screen it has started collecting state:
+prune it.
+
+| Question | File |
+|---|---|
+| What is the state? | `specs/fidelity/INDEX.md` — the banner |
+| What are we doing; what was decided? | `specs/implementation/enforcement-parity.md` |
+| What is known broken? | `specs/escalations/` |
+
+1. **Check, don't infer.** Every error here has been an assertion where a
+   check was one command away. Read how a thing works before concluding what
+   it does.
+2. **Never write a claim you have not run.** A reasoned sentence in a state
+   file is the exact defect those files exist to prevent.
+3. **Specified ≠ Proven ≠ Enforced.** A proof does not imply a caller. A
+   wrapper is not enforcement. A gate that runs is not a gate that gates.
+4. **The earlier ADR wins.** Grep ADR *titles* first. A clear objection is an
+   escalation, never a rival document.
+5. **Don't create what exists.** A new file only after failing to find the slot.
+6. **Record a decision in the turn it is taken.** Then re-read state; don't
+   reconstruct it.
+7. **Report what happened, not what should have.** Name the checks that ran,
+   the ones that did not, and the work left undone.
+
 Role definitions in `.claude/roles/`. Read the relevant role file when
 activating a mode. These are behavioral constraints.
 
