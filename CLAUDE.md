@@ -2,15 +2,25 @@
 
 Distributed storage system for HPC/AI workloads. 22 production Rust
 crates (+ 2 test-only crates: `kiseki-acceptance`, `kiseki-profile`),
-49 ADRs, 185 invariants across 19 families.
+53 ADRs, 185 invariants across 19 families.
 
 Formal verification (`verification/`, `make verify-lean`): 24 in-place
-Anneal (`cargo-anneal v0.2.0-alpha.17`) MIR units verifying 153 live
+Anneal (`cargo-anneal v0.2.0-alpha.17`) MIR units proving 153
 production Rust functions (`0` duplicated `.rs` files in `verification/`,
 `0 sorry`, `taint_reasons: []`) + 5 mechanized Lean 4.35.0 distributed
 protocol and crash-recovery modules (24 constructive theorems replayed
-through `nanoda_bin`) covering all 19 invariant families. See
-`docs/architecture/formal-verification.md`.
+through `nanoda_bin`). See `docs/architecture/formal-verification.md`.
+
+**153 is the size of the proven set, not of the enforced surface.** Keep
+Specified / Proven / Enforced distinct: a proof does not imply a caller.
+`make kernel-coverage` is the measurement, and today it reports 119 of 145
+verified kernel fns referenced from production (26 orphaned, 26
+allowlisted), of which 8 are reachable only through a wrapper nothing
+calls and 29 only from test code. The "covering all 19 invariant
+families" claim previously made here rests on `verification/README.md`'s
+per-unit invariant attributions, which Phase 22a of
+`specs/implementation/enforcement-parity.md` is still auditing — do not
+repeat it until that lands.
 
 BDD acceptance: 321 scenarios. CI green: 320 pass + 1 `@flaky`
 (retried 2× via cucumber `retry_filter`). Two scenarios currently
@@ -102,5 +112,8 @@ Diamond workflow via `.claude/CLAUDE.md`. Role definitions in `.claude/roles/`.
 
 ## Pre-commit
 
-Run `make` (`make verify` = fmt-check + clippy + Tier 1 tests + `arch-check`) before committing.
+Run `make` before committing. `make verify` is an alias for `make check`
+(`Makefile:303`) and runs nine targets, not four: fmt-check, clippy,
+Tier 1 tests, `arch-check`, `kernel-coverage`, `invariant-attribution`,
+`unit-source-integrity`, `unbound-steps`, `self-witnessing-steps`.
 When modifying verified `*_kernel.rs` modules, C-FFI entrypoints, or `verification/`, also run `make verify-lean`.

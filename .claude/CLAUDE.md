@@ -28,12 +28,22 @@ Three test tiers, cascading. Each higher tier includes the lower:
 | **2 (slow)** | Tier 1 + slow-marked unit tests (`--run-ignored=only`) + full BDD suite | `make test-slow` | pre-PR |
 | **3 (full)** | Tier 2 + Python e2e via docker compose | `make test-full` | pre-merge / nightly / pre-release |
 
-`make` (no target) = `make verify` = fmt-check + clippy + Tier 1 + arch-check. Run before every commit.
+`make` (no target) = `make verify` = `make check` (`Makefile:303`): fmt-check + clippy +
+Tier 1 + `arch-check` + `kernel-coverage` + `invariant-attribution` +
+`unit-source-integrity` + `unbound-steps` + `self-witnessing-steps`. Run before every commit.
 
 GitHub Actions mirrors the tiers:
-- `ci.yml` runs Tier 1 on PR + push (merge-blocking).
+- `ci.yml` runs Tier 1 on PR + push. Seven jobs, **all merge-blocking**.
+- `formal-verification.yml` runs the 24 Anneal units + 5 Lean protocol models and
+  the five toolchain-free gates on PR + push. Six jobs, **all merge-blocking**.
 - `bdd.yml` runs Tier 2 on push-to-main + nightly (advisory).
 - `release.yml` runs Tier 3 weekly + on `workflow_dispatch` (gates the release).
+
+Ruleset `main-2` on `main` requires all 13 contexts from the first two workflows.
+Neither workflow is path-filtered on `pull_request`: a required check that is
+filtered out of a PR never reports, so GitHub holds it at "Expected" and the PR
+is BLOCKED permanently. See
+`specs/escalations/2026-12-13-proof-gates-do-not-gate.md`.
 
 To mark a unit test as slow so Tier 1 skips it:
 ```rust

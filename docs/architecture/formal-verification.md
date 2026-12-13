@@ -242,7 +242,17 @@ cargo anneal verify \
 
 ### CI gate
 
-GitHub Actions runs `./verification/verify.sh` automatically via [`.github/workflows/formal-verification.yml`](https://github.com/witlox/kiseki/blob/main/.github/workflows/formal-verification.yml) on pushes and pull requests touching `crates/**` or `verification/**`, caching `cargo-anneal` and its SHA-256-locked Lean 4.35.0 toolchain across runs.
+GitHub Actions runs `./verification/verify.sh` automatically via [`.github/workflows/formal-verification.yml`](https://github.com/witlox/kiseki/blob/main/.github/workflows/formal-verification.yml) on every push to `main` and every pull request, caching `cargo-anneal` and its
+SHA-256-locked Lean 4.35.0 toolchain across runs.
+
+The workflow is deliberately **not** path-filtered. All six of its jobs are
+required status checks on ruleset `main-2`, and a required check that is
+filtered out of a PR never reports — GitHub holds it at "Expected" and the PR
+is BLOCKED permanently rather than passing by default. The filter it used to
+carry was also wrong on its own terms: it omitted `specs/features/**`, which
+`verification/unbound-steps.py` reads, so a `.feature`-only edit changed that
+gate's answer without running it. See
+`specs/escalations/2026-12-13-proof-gates-do-not-gate.md`.
 
 ### Adding a new verified invariant
 
