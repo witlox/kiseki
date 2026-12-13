@@ -3231,6 +3231,10 @@ pub async fn run_main(
         .with_cluster(cluster_member_ids, cfg.node_id)
         .with_bootstrap_shard(bootstrap_shard)
         .with_repair_tracker(Arc::clone(&repair_tracker))
+        // ADR-057 §1: admin-triggered chunk repair is audited. Same
+        // `AuditLog` the admin UI reads, so a recorded repair is visible
+        // through `/api/audit` rather than only in logs.
+        .with_audit(Arc::clone(&audit_for_ui))
         .with_tuning_store(tuning_store)
         .with_maintenance(Arc::clone(&maintenance_mode))
         .with_evacuations(Arc::clone(&evacuation_registry))

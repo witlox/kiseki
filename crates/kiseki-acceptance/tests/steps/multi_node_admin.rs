@@ -1502,3 +1502,283 @@ async fn then_system_audit_query_succeeds(w: &mut KisekiWorld) {
         "expected an audit-query payload, got: {body}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// ADR-057 §1 claim 2: admin-triggered chunk repair is audited.
+//
+// Replaces the parked `@library` claim in `chunk-storage.feature`, whose
+// step did a local EC encode/decode round-trip and never called
+// RepairChunk at all — so it passed whether or not any production path
+// emitted an audit record. That is exactly the fabrication the parking
+// comment documented.
+//
+// NETWORK depth: both the RepairChunk call (gRPC, data port) and the
+// audit read (HTTP, metrics port) go to a spawned `kiseki-server`
+// process. Kill the node and both fail.
+//
+// The audit read uses `local_only=true` deliberately: no peer fan-out,
+// so an event found here was recorded by *this* node — the one that
+// served the RPC. A fan-out read would pass even if the serving node
+// recorded nothing and some other node had an unrelated event.
+//
+// Repair needs fabric peers (`runtime.rs`: the scrub scheduler is
+// `None` when `fabric_peers` is empty, and RepairChunk then returns
+// FAILED_PRECONDITION before reaching any emission), which is why
+// these are multi-node scenarios rather than single-node.
+// ---------------------------------------------------------------------------
+
+/// Read one node's own audit events via `/admin/audit/query`.
+async fn audit_events_on_node(
+    node: &crate::steps::cluster_harness::NodeHandle,
+) -> Vec<serde_json::Value> {
+    let url = node.admin_url("admin/audit/query?local_only=true&limit=500");
+    let resp = node
+        .http
+        .get(&url)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("GET {url}: {e}"));
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .unwrap_or_else(|e| panic!("audit query response was not JSON: {e}"));
+    assert_eq!(
+        json.get("available").and_then(serde_json::Value::as_bool),
+        Some(true),
+        "node has no audit log wired — `available: false` means the \
+         runtime never attached one, so this scenario cannot prove \
+         anything: {json}",
+    );
+    json.get("events")
+        .and_then(|e| e.as_array())
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The audit event whose description names `needle`, or `None`.
+fn audit_event_naming(events: &[serde_json::Value], needle: &str) -> Option<serde_json::Value> {
+    events
+        .iter()
+        .find(|e| {
+            e.get("description")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|d| d.contains(needle))
+        })
+        .cloned()
+}
+
+#[when(regex = r"^the cluster admin triggers RepairChunk on node-(\d+) for the written chunk$")]
+async fn when_admin_repair_written_chunk(w: &mut KisekiWorld, node_id: u64) {
+    let etag = w
+        .cluster
+        .last_etag
+        .clone()
+        .expect("no etag — a PUT step must run before RepairChunk");
+    let (port, chunk_hex) = {
+        let guard = cluster(w);
+        let chunks = crate::steps::multi_node::composition_chunks_any_node(guard, &etag).await;
+        assert!(
+            !chunks.is_empty(),
+            "no chunks found for composition {etag} — the PUT must land first",
+        );
+        (guard.node(node_id).ports.grpc_data, chunks[0].clone())
+    };
+
+    // `repair_one_chunk` looks the chunk up in `cluster_chunk_state`,
+    // which lands via Raft after the PUT acks (ADR-047 async-ack
+    // visibility). Wait for it on the node that will serve the repair —
+    // without this the step fails with "not found in cluster_chunk_state"
+    // and would look like a missing-emission bug rather than a race.
+    {
+        let guard = cluster(w);
+        let node = guard.node(node_id);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let info = crate::steps::multi_node::inspect_chunk(node, &chunk_hex).await;
+            if info.get("cluster_state").is_some_and(|v| !v.is_null()) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "chunk {chunk_hex} never appeared in node-{node_id}'s                  cluster_chunk_state within 15s, so RepairChunk cannot                  reach a repair decision",
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+
+    let mut client = admin_client_for_port(port).await;
+    let resp = client
+        .repair_chunk(tonic::Request::new(pb::AdminRepairChunkRequest {
+            chunk_id_hex: chunk_hex.clone(),
+        }))
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "RepairChunk for the written chunk {chunk_hex} on node-{node_id} \
+                 should succeed on a cluster with fabric peers, got {}: {}",
+                e.code(),
+                e.message(),
+            )
+        })
+        .into_inner();
+
+    // `repair_id` is a fresh uuid per call, so matching the audit record
+    // on it ties the record to *this* RPC — no count baseline needed, and
+    // immune to anything an earlier scenario left in the shared cluster's
+    // audit log.
+    assert!(
+        !resp.repair_id.is_empty(),
+        "RepairChunk returned an empty repair_id, so the audit record \
+         cannot be tied to this call",
+    );
+    w.cluster
+        .name_index_state
+        .insert("repair_id".to_owned(), resp.repair_id);
+    w.cluster
+        .name_index_state
+        .insert("repair_chunk_hex".to_owned(), chunk_hex);
+}
+
+#[when(regex = r"^the cluster admin triggers RepairChunk on node-(\d+) for an unknown chunk$")]
+async fn when_admin_repair_unknown_chunk(w: &mut KisekiWorld, node_id: u64) {
+    // A random content address no PUT produced. Random rather than
+    // fixed so a rerun against the same shared cluster cannot match an
+    // earlier scenario's audit record.
+    // Two v4 uuids give the 32 bytes a content address needs.
+    let chunk_hex: String = {
+        let a = uuid::Uuid::new_v4();
+        let b = uuid::Uuid::new_v4();
+        a.as_bytes()
+            .iter()
+            .chain(b.as_bytes().iter())
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    };
+    let port = cluster(w).node(node_id).ports.grpc_data;
+
+    let mut client = admin_client_for_port(port).await;
+    let err = client
+        .repair_chunk(tonic::Request::new(pb::AdminRepairChunkRequest {
+            chunk_id_hex: chunk_hex.clone(),
+        }))
+        .await
+        .err()
+        .unwrap_or_else(|| {
+            panic!(
+                "RepairChunk reported success for chunk {chunk_hex}, which no \
+                 PUT ever wrote — a repair of a nonexistent chunk must refuse, \
+                 or the audit trail records repairs of chunks that do not exist",
+            )
+        });
+    assert_eq!(
+        err.code(),
+        tonic::Code::NotFound,
+        "unknown chunk should refuse with NOT_FOUND, got {}: {}",
+        err.code(),
+        err.message(),
+    );
+    w.cluster
+        .name_index_state
+        .insert("repair_chunk_hex".to_owned(), chunk_hex);
+}
+
+#[then(regex = r"^node-(\d+) records that repair in its audit log as accepted$")]
+async fn then_audit_records_repair_accepted(w: &mut KisekiWorld, node_id: u64) {
+    let repair_id = w
+        .cluster
+        .name_index_state
+        .get("repair_id")
+        .cloned()
+        .expect("repair_id missing — the RepairChunk step must run first");
+    let guard = cluster(w);
+    let events = audit_events_on_node(guard.node(node_id)).await;
+
+    let event = audit_event_naming(&events, &repair_id).unwrap_or_else(|| {
+        panic!(
+            "no audit event names repair_id {repair_id} on node-{node_id}. \
+             The repair succeeded, so the audit record is what is missing. \
+             {} events present: {:?}",
+            events.len(),
+            events
+                .iter()
+                .filter_map(|e| e.get("description").and_then(serde_json::Value::as_str))
+                .collect::<Vec<_>>(),
+        )
+    });
+
+    assert_eq!(
+        event.get("type").and_then(serde_json::Value::as_str),
+        Some("AdminAction"),
+        "repair should be recorded as AdminAction: {event}",
+    );
+    assert_eq!(
+        event.get("actor").and_then(serde_json::Value::as_str),
+        Some("storage-admin-rpc"),
+        "repair should be attributed to the admin RPC surface: {event}",
+    );
+    let desc = event
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        desc.contains("accepted"),
+        "a successful repair must be recorded as accepted, not as a \
+         refusal (ADR-057 §2): {desc}",
+    );
+
+    // ADR-057 §4, end to end through a real server: before the central
+    // stamp this was 0 on a fresh node and a log index after a restart,
+    // so the event could not be ordered against anything.
+    let wall_ms = event
+        .get("wall_ms")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    assert!(
+        wall_ms > 1_600_000_000_000,
+        "audit event carries no real wall-clock time (wall_ms = {wall_ms}); \
+         an unordered compliance record is not a compliance record",
+    );
+}
+
+#[then(regex = r"^node-(\d+) records that repair in its audit log as refused, not accepted$")]
+async fn then_audit_records_repair_refused(w: &mut KisekiWorld, node_id: u64) {
+    let chunk_hex = w
+        .cluster
+        .name_index_state
+        .get("repair_chunk_hex")
+        .cloned()
+        .expect("repair_chunk_hex missing — the RepairChunk step must run first");
+    let guard = cluster(w);
+    let events = audit_events_on_node(guard.node(node_id)).await;
+
+    let event = audit_event_naming(&events, &chunk_hex).unwrap_or_else(|| {
+        panic!(
+            "no audit event names chunk {chunk_hex} on node-{node_id}. The \
+             RPC refused with NOT_FOUND, so a refused admin action went \
+             unrecorded — the case ADR-057 §2 exists to prevent.",
+        )
+    });
+
+    assert_eq!(
+        event.get("type").and_then(serde_json::Value::as_str),
+        Some("AdminAction"),
+        "a refused repair is still an admin action: {event}",
+    );
+    let desc = event
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    // The sharp assertion: §2 puts emission inside the same `Result` arm
+    // as the outcome so a refusal cannot be recorded as an acceptance.
+    // This is what a shared helper taking the outcome as an argument
+    // would eventually get wrong.
+    assert!(
+        desc.contains("failed"),
+        "a refused repair must be recorded as refused: {desc}",
+    );
+    assert!(
+        !desc.contains("accepted"),
+        "a refused repair was recorded as ACCEPTED — the audit trail now \
+         claims a repair happened that did not: {desc}",
+    );
+}

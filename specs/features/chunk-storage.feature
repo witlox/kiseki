@@ -51,19 +51,45 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
     And the Composition context is notified that compositions referencing "c99" have data loss
     And the cluster admin is alerted
 
-  # PARKED (audit-emission gap): the step asserting this claim wrote the
-  # audit event itself and then asserted the log was non-empty, so it
-  # passed whether or not any production path emits. No emitter exists:
-  # `kiseki-keymanager` emits only `KeyRotation` and there is no
-  # alerting subsystem in `crates/` at all. The claim is recorded in
-  # `specs/escalations/audit-emission-gap.md` and the step now fails
-  # loudly rather than fabricating. Restore the line when emission lands.
+  # UNPARKED (ADR-057 §1 claim 2, 2026-12-13). The audit claim was parked
+  # because the step wrote the audit event itself and then asserted the
+  # log was non-empty, so it passed whether or not any production path
+  # emitted. Emission now exists at the enforcement point, so the claim
+  # is restored as @integration rather than restored in place: the old
+  # @library step did a local EC encode/decode round-trip and never
+  # called RepairChunk, so adding the audit line back to it would have
+  # re-created the fabrication, not fixed it.
+  #
+  # These two drive the real `StorageAdminService.RepairChunk` over the
+  # data port and read the serving node's own audit log over HTTP
+  # (`local_only=true`, so a peer's unrelated event cannot satisfy the
+  # assertion). Multi-node because the scrub scheduler is `None` without
+  # fabric peers and RepairChunk then refuses before reaching emission.
   @library
-  Scenario: Admin-triggered chunk repair
+  Scenario: Admin-triggered chunk repair verifies integrity
     Given the cluster admin suspects corruption on device "nvme-22"
     When the admin triggers RepairChunk for all chunks on "nvme-22"
     Then each chunk's EC/replication integrity is verified
     And any corrupted fragments are rebuilt from parity
+
+  @integration @multi-node @cross-node
+  Scenario: Admin-triggered chunk repair is recorded in the audit log
+    Given a 3-node kiseki cluster
+    When a client writes 1MB via S3 PUT to node-1
+    And every follower has received the fragment
+    And the cluster admin triggers RepairChunk on node-1 for the written chunk
+    Then node-1 records that repair in its audit log as accepted
+
+  # The sharper half of ADR-057 §2: emission sits inside the same
+  # `Result` arm as the outcome, so a refused repair cannot be recorded
+  # as a successful one. A shared helper taking the outcome as an
+  # argument — which §2 rejects — is what would eventually get this
+  # wrong, and this scenario is what would catch it.
+  @integration @multi-node
+  Scenario: A refused chunk repair is recorded as refused, not accepted
+    Given a 3-node kiseki cluster
+    When the cluster admin triggers RepairChunk on node-1 for an unknown chunk
+    Then node-1 records that repair in its audit log as refused, not accepted
 
   # --- Encryption invariant enforcement ---
 
