@@ -1002,7 +1002,7 @@ async fn composition_chunks_via(node: &NodeHandle, comp_id: &str) -> Vec<String>
 /// the gateway's own 1 s read-retry posture) so the helper pins
 /// bounded-stale-with-budget, not eventual-maybe. Exhausting the
 /// budget returns empty and the caller's assertion fails loudly.
-async fn composition_chunks_any_node(
+pub(crate) async fn composition_chunks_any_node(
     cluster: &crate::steps::cluster_harness::ClusterHarness,
     comp_id: &str,
 ) -> Vec<String> {
@@ -1024,7 +1024,7 @@ async fn composition_chunks_any_node(
 /// `GET /admin/chunk/{chunk_id}` on `node`, returning the parsed body
 /// (or an empty `Value::Null` on error — callers handle missing
 /// fields gracefully).
-async fn inspect_chunk(node: &NodeHandle, chunk_id_hex: &str) -> serde_json::Value {
+pub(crate) async fn inspect_chunk(node: &NodeHandle, chunk_id_hex: &str) -> serde_json::Value {
     let url = node.admin_url(&format!("admin/chunk/{chunk_id_hex}"));
     match node.http.get(&url).send().await {
         Ok(resp) if resp.status().is_success() => {
