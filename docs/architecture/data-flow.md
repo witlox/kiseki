@@ -125,7 +125,7 @@ Client ──► Composition ──► Log (Raft)
                              │
                              ▼
                     State machine apply:
-                    store in small/objects.redb
+                    store in small/objects/ (fjall)
 ```
 
 **Threshold computation**: The inline threshold for a shard is the minimum
@@ -138,8 +138,10 @@ clamp(min(voter_budgets) / file_count_estimate, INLINE_FLOOR, INLINE_CEILING)
 **Key invariants**:
 - I-L9: Inlined payloads are immutable after write; threshold changes
   apply prospectively only
-- I-SF5: Inline content is offloaded to `small/objects.redb` on state
-  machine apply; snapshots include inline content from redb
+- I-SF5: Inline content is offloaded to the small-object store (fjall at
+  `<data_dir>/small/objects/`, or the ADR-049 pointer-resolved
+  `<mount>/kiseki/small-object/`) on state machine apply; snapshots
+  include inline content from that store
 - I-SF7: Per-shard Raft inline throughput capped at `KISEKI_RAFT_INLINE_MBPS`
   (default 10 MB/s)
 
@@ -159,7 +161,7 @@ Leader ──► Follower 1 (AppendEntries)
        ──► Follower 3 (AppendEntries)
 ```
 
-Committed entries are persisted in `RedbRaftLogStore` on each voter.
+Committed entries are persisted in `FjallRaftLogStore` on each voter.
 
 ### Snapshot transfer
 
@@ -167,8 +169,8 @@ When a follower is too far behind or a new voter joins, the leader sends
 a full snapshot. Snapshots are transferred as length-prefixed JSON over
 the Raft transport connection.
 
-For shards with inline data, the snapshot includes all entries from
-`small/objects.redb` (I-SF5).
+For shards with inline data, the snapshot includes all entries from the
+small-object store (I-SF5).
 
 ### Chunk replication and EC
 

@@ -378,8 +378,8 @@ follow this procedure:
    `kiseki-keyserver`, `kiseki-client-fuse`).
 
 5. **Start nodes one at a time.** On startup, each node detects the old
-   schema version (via the superblock on each data device and the redb
-   metadata version) and applies migration automatically.
+   schema version (via the superblock on each data device and the
+   metadata-store version) and applies migration automatically.
 
 6. **Verify migration** by checking the admin dashboard and node logs.
 

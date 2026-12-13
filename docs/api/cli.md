@@ -205,7 +205,7 @@ kiseki-storage tuning set KEY=VALUE [KEY=VALUE...]
 
 `tuning get` returns the 8 cluster-wide parameters from ADR-025 §"Cluster-wide tuning". `tuning set` accepts one or more `KEY=VALUE` overrides; the rest of the params keep their current values. Recognised keys: `compaction_rate_mb_s` (10..=1000), `gc_interval_s` (60..=3600), `rebalance_rate_mb_s` (0..=500), `scrub_interval_h` (24..=720), `max_concurrent_repairs` (1..=32), `stream_proc_poll_ms` (10..=1000), `inline_threshold_bytes` (512..=65536), `raft_snapshot_interval` (1000..=100000).
 
-Persisted to `<KISEKI_DATA_DIR>/tuning/tuning.redb` when the data dir is set; in-memory otherwise. Survives server restart.
+Persisted to `<KISEKI_DATA_DIR>/tuning/` (a fjall database; ADR-022 rev-7) when the data dir is set; in-memory otherwise. Survives server restart.
 
 ### Cluster + observability
 

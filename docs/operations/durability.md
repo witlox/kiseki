@@ -36,7 +36,7 @@ flowchart LR
     end
 
     subgraph durable["fsync per write by default"]
-        comp["Composition redb<br/><code>COMPOSITION_FLUSH_INTERVAL_MS</code>"]
+        comp["Composition store<br/><code>COMPOSITION_FLUSH_INTERVAL_MS</code>"]
         raft["Raft log<br/><code>RAFT_FLUSH_INTERVAL_MS</code>"]
     end
 
@@ -211,24 +211,26 @@ hosts data that matters (dev / smoke only).
 
 ---
 
-### `KISEKI_COMPOSITION_FLUSH_INTERVAL_MS` (composition redb group commit)
+### `KISEKI_COMPOSITION_FLUSH_INTERVAL_MS` (composition store group commit)
 
 | Aspect | Value |
 |---|---|
-| Default | unset (per-write fsync via `Durability::Immediate`) |
+| Default | unset (per-write fsync via `PersistMode::SyncAll`) |
 | Recommended value when set | `100` ms |
 | Recommended for production | unset on single-node, `100` on multi-node |
 | Recommended for perf bench | `100` |
 
-When set, the composition redb runs at `Durability::None` — every
-`txn.commit()` skips fsync and stays in the WAL. A periodic task
-issues one `Immediate`-durability commit every N ms, forcing the
-WAL to disk. The gateway's `fsync_pending` hook drives an immediate
-flush so FUSE / NFS `fsync(2)` callers are POSIX-compliant.
+When set, the composition store is opened with
+`with_eventual_durability(true)` (`fjall.rs:228`) — every write
+returns after its WAL append (`PersistMode::Buffer`) instead of
+fsyncing. A periodic task calls `flush()` every N ms, forcing the WAL
+to disk with `PersistMode::SyncAll`. The gateway's `fsync_pending`
+hook is handed the same flusher (`runtime.rs:2070`), so FUSE / NFS
+`fsync(2)` callers are POSIX-compliant.
 
 This was added to fix the FUSE p99 = 160 ms tail observed in the
 May 2026 single-node matrix — root cause was per-write composition
-redb fsync contending with the chunk store's periodic device.sync
+store fsync contending with the chunk store's periodic device.sync
 on the same disk.
 
 **Loss window on power loss:** up to N ms of composition metadata
@@ -336,11 +338,48 @@ up on a problematic one. A `stuck` hydrator surfaces via the
 
 Worker thread count for the dedicated Raft tokio runtime. **Does not
 affect durability** — every Raft write still goes through the
-configured per-shard log store (redb-backed when `KISEKI_DATA_DIR`
+configured per-shard log store (fjall-backed when `KISEKI_DATA_DIR`
 is set, in-memory otherwise). Tuning is purely a CPU-allocation
 trade-off between Raft and the data-path runtime.
 
 ---
+
+## A knob that is NOT a durability trade
+
+### `KISEKI_LOG_SEQUENCE_PRECHECK` (per-shard log collision assertion)
+
+Listed here because operators will look for it among the `KISEKI_*`
+knobs, **not** because it belongs with the flags above. It opens no loss
+window and trades nothing for throughput — it trades CPU for detection,
+which is the opposite direction.
+
+| | |
+|---|---|
+| Default | **off** |
+| Accepts | `1` / `true` / `on` / `yes` |
+| Loss window | **none** — this is not a durability knob |
+| Cost when on | one keyspace read per append, on the hot metadata path |
+| On detection | the append is **refused** with `AlreadyExists`; the existing record is never overwritten |
+
+When enabled, verifies the shard's log holds no record at the sequence
+about to be written. It exists to catch a regression in per-shard log
+keying — the defect fixed in ADR-022 rev-6, where every shard shared one
+fjall database keyed by a bare shard-local sequence, so one shard's
+delta 1 overwrote another's and the clobbered shard then ceased to exist
+on restart.
+
+Off by default because after rev-6 that collision is **structurally
+impossible**: each shard owns its database, so the key cannot collide.
+The check is therefore an assertion, and its value is catching a
+regression in the layout rather than guarding a live hazard — which is
+what the tests in `crates/kiseki-log/src/persistent_store.rs` are for.
+Paying a read before every append on the hot path for an impossible case
+is the wrong default.
+
+It exempts `SequenceNumber::BUFFERED` (`u64::MAX`, the split-cutover
+sentinel), because two buffered writes to one shard legitimately share
+it. Without that exemption the knob would convert a latent bug into a
+false-positive outage on the split path.
 
 ## fsync(2) semantics
 
@@ -398,7 +437,7 @@ recommended outside dev / perf-bench.
 | Process crash / SIGKILL | no loss | no loss | no loss |
 | OS reboot, no power loss | no loss | no loss | no loss |
 | Power loss after `close(2)` | up to 100 ms of chunk data (chunk GC always on; composition is durable per-write so the comp→chunks mapping points at chunks that may be lost) | up to 100 ms of chunk data + composition metadata; comp+chunks may not align — orphan checks at startup | no loss (Raft re-replicates both chunks and compositions from peers) |
-| Power loss after `fsync(2)` | no loss (`fsync_pending` forces device.sync) | no loss (`fsync_pending` forces both device.sync + redb commit) | no loss |
+| Power loss after `fsync(2)` | no loss (`fsync_pending` forces device.sync) | no loss (`fsync_pending` forces both device.sync + composition WAL fsync) | no loss |
 | Single disk failure | no loss (RAID / EC handles) | no loss | no loss |
 | Single node failure (multi-node) | no loss (Raft majority) | n/a | no loss |
 | Quorum loss (≥ 2 of 3 down) | accepted writes durable, new writes blocked | n/a | same |
@@ -496,7 +535,8 @@ cat /mnt/kiseki/durability-test.txt   # MUST print "hello world"
 
 If step 4 fails, the fsync hook isn't wired. File a bug with the
 `/metrics` snapshot showing `kiseki_chunk_persistent_write_phase_duration`
-and the runtime log line `fsync hook: composition redb registered`.
+and the runtime log line `fsync hook: composition store (fjall) registered`
+(`runtime.rs:2618`).
 
 ---
 
@@ -504,6 +544,6 @@ and the runtime log line `fsync hook: composition redb registered`.
 
 - Performance numbers and the May 2026 fix sweep: [`docs/performance/README.md`](../performance/README.md)
 - ADR-029 §Group commit for the chunk-store rationale
-- ADR-040 §D6 / §D8.1 for the composition redb / hydrator design
+- ADR-040 §D6 / §D8.1 for the composition store / hydrator design
 - `commit 681de37` — chunk-store group commit landing
-- `commit 56ec297` (todo, after this work) — composition redb group commit landing
+- `commit 56ec297` (todo, after this work) — composition store group commit landing

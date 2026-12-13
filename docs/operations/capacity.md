@@ -11,16 +11,22 @@ Each storage node has two distinct storage tiers:
 
 ### System disk (metadata tier)
 
-The system partition hosts:
+The system partition hosts the following stores. Each is a fjall
+database — a directory, not a file (ADR-022 rev-7):
 
-- **Raft log** (`raft/log.redb`): Bounded by snapshot interval.
-  Grows with write rate, compacted periodically.
-- **Key epochs** (`keys/epochs.redb`): Tiny (<10 MB). One entry per
+- **Raft log** (`raft/`): One database per shard
+  (`raft/log/shard-<uuid>/` single-node, `raft/shard-<uuid>/`
+  clustered, plus `raft/cluster_control/`). Bounded by snapshot
+  interval. Grows with write rate, compacted periodically.
+- **Key epochs** (`keys/epochs/`): Tiny (<10 MB). One entry per
   key epoch.
-- **Chunk metadata** (`chunks/meta.redb`): Scales linearly with file
+- **Chunk metadata** (`chunks/meta/`): Scales linearly with file
   count. Approximately 80 bytes per file.
-- **Inline content** (`small/objects.redb`): Variable. Controlled by
+- **Inline content** (`small/objects/`): Variable. Controlled by
   the dynamic inline threshold (ADR-030).
+- **Composition + view metadata** (`metadata/compositions/`,
+  `metadata/views/`) and **tuning parameters** (`tuning/`): small
+  relative to the above.
 
 **Requirements**:
 
@@ -51,7 +57,7 @@ as extents on raw block devices (ADR-029).
 | Component | Per file | Notes |
 |-----------|----------|-------|
 | Delta log entry | ~200 bytes | Raft log entry with header fields |
-| Chunk metadata | ~80 bytes | Extent index entry in `chunks/meta.redb` |
+| Chunk metadata | ~80 bytes | Extent index entry in `chunks/meta/` |
 | **Subtotal (no inline)** | **~280 bytes** | Fixed per file |
 | Inline content | 0 to 64 KB | Only if file is below inline threshold |
 

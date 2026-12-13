@@ -56,16 +56,25 @@ Each backup snapshot contains:
 
 1. **Per-shard metadata**: Raft log snapshots for each shard, capturing
    the delta history up to the snapshot point.
-2. **Chunk extent manifests**: The `chunks/meta.redb` index mapping
+2. **Chunk extent manifests**: The `chunks/meta/` index mapping
    chunk IDs to device extents.
-3. **Inline content**: The `small/objects.redb` database (small-file
-   data below the inline threshold).
+3. **Inline content**: The `small/objects/` database (small-file
+   data below the inline threshold). When an ADR-049 tier-pointer file
+   resolves the `SmallObject` tier this store lives at
+   `<resolved mount>/kiseki/small-object/` instead.
 4. **Control plane state**: Tenant configuration, namespace mappings,
    quotas, compliance tags, federation peer registry.
 5. **Key epoch metadata**: Key epoch records from
-   `keys/epochs.redb` (key material itself is NOT included in backups;
+   `keys/epochs/` (key material itself is NOT included in backups;
    it is managed by the system key manager and tenant KMS
    independently).
+
+> **Each of these stores is a fjall database — a directory tree, not a
+> single file** (ADR-022 rev-7). Any out-of-band copy of one is a
+> recursive copy (`tar`/`rsync -a` of the directory), never
+> `cp store.redb backup/`, and must include the database's WAL and
+> segment files as one consistent set. See
+> [`admin/configuration.md`](configuration.md) for the full layout.
 
 All backup data is encrypted. No plaintext chunk data appears in backup
 output. Backups reference chunk ciphertext on data devices by extent

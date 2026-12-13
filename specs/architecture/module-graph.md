@@ -120,7 +120,7 @@ kiseki-gateway-nfs  kiseki-gateway-s3
 - `kiseki-log` depends on `kiseki-common` + `kiseki-crypto` + openraft
 - `kiseki-audit` depends on `kiseki-common` + `kiseki-crypto`
 - `kiseki-keymanager` depends on `kiseki-common` + `kiseki-crypto` + openraft
-- `kiseki-block` depends on `kiseki-common` (raw device I/O, bitmap allocator, redb journal)
+- `kiseki-block` depends on `kiseki-common` (raw device I/O, bitmap allocator, write-ahead intent journal — a JSON WAL file, `journal.rs`)
 - `kiseki-chunk` depends on `kiseki-common` + `kiseki-crypto` + `kiseki-block`
 - `kiseki-composition` depends on `kiseki-common` + `kiseki-log` + `kiseki-chunk`
 - `kiseki-view` depends on `kiseki-common` + `kiseki-log` + `kiseki-chunk` + `kiseki-crypto`

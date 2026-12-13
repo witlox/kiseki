@@ -64,17 +64,17 @@ Severity scale: **P0** (cluster-wide outage), **P1** (tenant-wide outage),
 | **Description** | Allocation bitmap on a raw block device is corrupted (bit flip, partial write) |
 | **Blast radius** | One device's chunks — space accounting incorrect for that device |
 | **Detection** | Checksum mismatch on bitmap read (superblock carries bitmap checksum) |
-| **Degradation** | Device marked degraded. Reads for existing chunks unaffected (chunk_meta in redb is intact). New allocations on this device suspended. |
-| **Recovery** | Rebuild bitmap from redb `chunk_meta` reverse scan (`device_alloc` table). All extents recorded in redb are marked allocated; all others freed. Automatic on detection. |
+| **Degradation** | Device marked degraded. Reads for existing chunks unaffected (chunk_meta in the chunk-metadata store, `<data_dir>/chunks/meta/`, is intact). New allocations on this device suspended. |
+| **Recovery** | Rebuild bitmap from a `chunk_meta` reverse scan of the chunk-metadata store (`device_alloc` journal). All extents recorded in chunk metadata are marked allocated; all others freed. Automatic on detection. |
 | **Severity** | **P3** |
 
 ### F-I6: Extent leak — blocks allocated but chunk_meta not written (ADR-029)
 
 | Field | Value |
 |---|---|
-| **Description** | Blocks allocated in bitmap and journaled in redb, but chunk_meta entry never written (crash between allocation and chunk write completion) |
+| **Description** | Blocks allocated in bitmap and journaled in the intent journal, but chunk_meta entry never written (crash between allocation and chunk write completion) |
 | **Blast radius** | Wasted space on one device — orphan extents consume capacity but hold no valid data |
-| **Detection** | Periodic scrub comparing bitmap allocations vs redb `chunk_meta` entries. Orphan extents have bitmap bits set but no corresponding `chunk_meta` record. |
+| **Detection** | Periodic scrub comparing bitmap allocations vs the chunk-metadata store's `chunk_meta` entries. Orphan extents have bitmap bits set but no corresponding `chunk_meta` record. |
 | **Degradation** | Space waste only. No data loss. No read impact. |
 | **Recovery** | Scrub frees orphan extents (clear bitmap bits, remove `device_alloc` journal entry). Scrub runs periodically (default: every 6 hours) and on device startup. |
 | **Severity** | **P3** |

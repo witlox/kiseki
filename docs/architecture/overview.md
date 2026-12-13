@@ -16,7 +16,7 @@ The codebase is a single Rust workspace with 24 crates (22 production
 | `kiseki-proto` | Generated protobuf/gRPC code and Native Gateway decision kernel |
 | `kiseki-tracing` | OpenTelemetry tracing helpers (span macros, exporter glue) |
 | `kiseki-crypto` | FIPS AEAD (AES-256-GCM), envelope encryption, tenant KMS providers |
-| `kiseki-raft` | Shared Raft config, redb log store, TCP transport |
+| `kiseki-raft` | Shared Raft config, fjall log store, TCP transport |
 | `kiseki-transport` | Transport abstraction: TCP+TLS, RDMA verbs, CXI/libfabric |
 | `kiseki-log` | Log context: delta ordering, shard lifecycle, Raft consensus |
 | `kiseki-block` | Raw block device I/O, bitmap allocator, superblock (ADR-029) |

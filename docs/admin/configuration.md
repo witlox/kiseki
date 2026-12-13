@@ -36,17 +36,40 @@ all interfaces or a specific IP to restrict to one network.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `KISEKI_DATA_DIR` | `/var/lib/kiseki` | Root directory for all persistent state. Contains Raft log (`raft/log.redb`), key epochs (`keys/epochs.redb`), chunk metadata (`chunks/meta.redb`), and inline small-file content (`small/objects.redb`). Must reside on a low-latency device (NVMe or SSD strongly recommended; HDD triggers a boot warning). |
+| `KISEKI_DATA_DIR` | `/var/lib/kiseki` | Root directory for all persistent state. Contains the Raft log (`raft/`), key epochs (`keys/epochs/`), chunk metadata (`chunks/meta/`), composition metadata (`metadata/compositions/`), persistent views (`metadata/views/`), tuning parameters (`tuning/`), and inline small-file content (`small/objects/`). Must reside on a low-latency device (NVMe or SSD strongly recommended; HDD triggers a boot warning). |
 
 ### Data directory layout
 
+Every persistent store is a **fjall database, which is a directory, not
+a file** (ADR-022 rev-7 removed the last `.redb` path; see
+[ADR-022](../decisions/adr/022-storage-backend.md)). The only entry
+below that is a single file is the file-backed chunk device.
+
 ```
 KISEKI_DATA_DIR/
-  raft/log.redb            Raft log entries (bounded by snapshot policy)
-  keys/epochs.redb         Key epoch metadata (<10 MB)
-  chunks/meta.redb         Chunk extent index (scales with file count)
-  small/objects.redb        Small-file encrypted content (capacity-managed)
+  raft/                     Raft logs — one fjall database per shard
+    log/shard-<uuid>/         single-node log store (rev-6)
+    shard-<uuid>/             clustered per-shard log store
+    cluster_control/          control-plane Raft log
+  keys/epochs/              Key epoch metadata (<10 MB)
+  chunks/meta/              Chunk + fragment extent index (scales with file count)
+  chunks/data.dev           File-backed chunk device — only when
+                            KISEKI_RAW_DEVICES is unset (a file, not a directory)
+  small/objects/            Small-file encrypted content (capacity-managed).
+                            Relocated to <resolved SmallObject mount>/kiseki/small-object/
+                            when an ADR-049 tier-pointer file resolves that tier.
+  metadata/compositions/    Composition metadata (ADR-040)
+  metadata/views/           Persistent view store
+  tuning/                   ADR-025 tuning parameters
+  <shard-uuid>/intents/     Per-shard intent store (clustered deployments)
 ```
+
+**Upgrading from a pre-rev-7 data directory**: the node *refuses to
+start* if it finds `metadata/views.redb` or `tuning/tuning.redb` beside
+the new directories, rather than silently starting from an empty view
+set or reverting every tuning parameter to its default. Pre-1.0 no
+migration tool ships (ADR-004) — the boot error names the file and the
+resolution.
 
 ---
 
@@ -107,7 +130,7 @@ placement.
 | `KISEKI_META_HARD_LIMIT_PCT` | `75` | Absolute maximum for system disk metadata usage. Exceeding this forces the inline threshold to the floor (128 bytes) and emits an alert via out-of-band gRPC (not Raft). |
 
 The inline threshold determines whether a file's encrypted content is
-stored in `small/objects.redb` (metadata tier, NVMe) or as a chunk
+stored in `small/objects/` (metadata tier, NVMe) or as a chunk
 extent on a raw block device (data tier). The threshold is computed
 per-shard as the minimum affordable threshold across all Raft voters,
 clamped between 128 bytes (floor) and 64 KB (ceiling).

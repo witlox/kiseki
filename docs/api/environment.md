@@ -15,7 +15,7 @@ stored in configuration files).
 | `KISEKI_S3_ADDR` | `SocketAddr` | `0.0.0.0:9000` | S3 HTTP gateway listener address |
 | `KISEKI_NFS_ADDR` | `SocketAddr` | `0.0.0.0:2049` | NFS server listener address |
 | `KISEKI_METRICS_ADDR` | `SocketAddr` | `0.0.0.0:9090` | Prometheus metrics and admin UI listener address |
-| `KISEKI_DATA_DIR` | `PathBuf` | (none) | Persistent storage directory for redb databases. If unset, runs in-memory only. |
+| `KISEKI_DATA_DIR` | `PathBuf` | (none) | Persistent storage directory. Every store under it is a fjall database, and a fjall database is a **directory**, not a single file (ADR-022 rev-7 removed the last `.redb` path). If unset, runs in-memory only. See [`admin/configuration.md`](../admin/configuration.md) for the layout. |
 | `KISEKI_NODE_ID` | `u64` | `0` | Raft node ID. 0 = single-node mode. |
 | `KISEKI_BOOTSTRAP` | `bool` | `false` | Create a well-known bootstrap shard on startup. Set to `true` or `1` for development/testing. |
 
@@ -93,7 +93,7 @@ where R-3/EC-4+2 replicas + scrub recover per-node loss windows.
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `KISEKI_COMPOSITION_FLUSH_INTERVAL_MS` | `u64` | (unset = per-write fsync) | When set, composition redb writes use eventual durability and a background task fsyncs the database every N ms. `fsync(2)` from a FUSE client still drains via `gateway.fsync_pending()`. |
+| `KISEKI_COMPOSITION_FLUSH_INTERVAL_MS` | `u64` | (unset = per-write fsync) | When set, composition-store writes commit with fjall `PersistMode::Buffer` and a background task drives a `SyncAll` barrier every N ms. `fsync(2)` from a FUSE client still drains via `gateway.fsync_pending()`. |
 | `KISEKI_CHUNK_FLUSH_INTERVAL_MS` | `u64` | `1000` | Block-device fsync cadence. Lower = smaller loss window, more device sync overhead. |
 
 ---

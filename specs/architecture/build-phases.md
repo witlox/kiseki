@@ -132,11 +132,11 @@ EC rebuild works, GC respects holds, retention holds block deletion.
 
 - `DeviceBackend` trait with two implementations: `RawDevice`, `FileBacked`
 - Auto-detection of device characteristics (physical block size, optimal I/O size)
-- Bitmap allocator with redb journal (allocation bitmap updates journaled before application)
+- Bitmap allocator with write-ahead intent journal (allocation bitmap updates journaled before application)
 - Superblock per device (magic, version, device UUID, bitmap offset, capacity)
 - Block-aligned I/O (all writes aligned to physical block size)
 - File-backed fallback for VMs and CI (same trait, backed by a regular file)
-- Periodic scrub: bitmap vs redb `device_alloc` consistency check
+- Periodic scrub: bitmap vs `device_alloc` intent-journal consistency check
 
 **Exit criteria**: raw device write→read round-trip with alignment, bitmap
 allocate→free cycle, journal crash recovery (simulate crash between journal

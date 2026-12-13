@@ -174,10 +174,12 @@ Each storage node should follow the recommended disk layout:
 ```
 Server node:
   System partition (RAID-1 on 2x SSD):
-    /var/lib/kiseki/raft/log.redb       Raft log entries
-    /var/lib/kiseki/keys/epochs.redb    Key epoch metadata
-    /var/lib/kiseki/chunks/meta.redb    Chunk extent index
-    /var/lib/kiseki/small/objects.redb   Small-file inline content
+    /var/lib/kiseki/raft/               Raft logs (one fjall db per shard)
+    /var/lib/kiseki/keys/epochs/        Key epoch metadata
+    /var/lib/kiseki/chunks/meta/        Chunk extent index
+    /var/lib/kiseki/small/objects/      Small-file inline content
+    /var/lib/kiseki/metadata/           Compositions + persistent views
+    /var/lib/kiseki/tuning/             ADR-025 tuning parameters
     /var/lib/kiseki/config/             Node config, TLS certs
 
   Data devices (JBOD, managed by Kiseki):
@@ -189,8 +191,11 @@ Server node:
 
 JBOD for data devices, RAID-1 for the system partition. Kiseki manages
 data durability via EC/replication across JBOD members. The system
-partition uses RAID-1 because redb and Raft log must survive a single
-disk failure without Kiseki's own repair mechanism.
+partition uses RAID-1 because the metadata stores and the Raft log must
+survive a single disk failure without Kiseki's own repair mechanism.
+Every one of those stores is a fjall database — a directory, not a file
+(ADR-022 rev-7); see
+[`admin/configuration.md`](configuration.md) for the full layout.
 
 ### systemd unit: kiseki-server
 

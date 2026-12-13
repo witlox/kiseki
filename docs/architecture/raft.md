@@ -2,7 +2,7 @@
 
 Kiseki uses Raft for ordering and replicating deltas within each shard.
 The implementation is based on openraft 0.10 with a custom TCP transport
-and redb-backed persistent storage.
+and fjall-backed persistent storage.
 
 ---
 
@@ -33,7 +33,7 @@ The `kiseki-raft` crate defines `KisekiTypeConfig` used by all Raft groups:
 
 - **Node identity**: `u64` node IDs
 - **Async runtime**: tokio
-- **Log store**: `RedbRaftLogStore` (persistent) or `MemLogStore` (testing)
+- **Log store**: `FjallRaftLogStore` (persistent) or `MemLogStore` (testing)
 - **Entry format**: customized per context (log deltas, key manager ops,
   audit events)
 
@@ -43,19 +43,27 @@ async runtime configuration.
 
 ---
 
-## Persistent log: RedbRaftLogStore
+## Persistent log: FjallRaftLogStore
 
-Raft log entries are persisted using `redb` (ADR-022), a pure-Rust
-embedded key-value store. The `RedbRaftLogStore` provides:
+Raft log entries are persisted using `fjall` ([ADR-022](../decisions/adr/022-storage-backend.md)
+rev-3), a pure-Rust embedded LSM key-value store. The
+`FjallRaftLogStore` (`kiseki-raft::fjall_raft_log_store`) provides:
 
 - Durable append and truncation of log entries
 - Vote persistence (current term, voted-for)
 - Snapshot metadata storage
-- Crash-safe operations (redb uses write-ahead logging internally)
+- Crash-safe operations: writes commit through fjall's journal with
+  `PersistMode::SyncAll`, so openraft's `IOFlushed` callback signals
+  true durability. The eventual-durability mode
+  (`FjallLogStore::with_eventual_durability`) relaxes this to
+  `PersistMode::Buffer` plus a periodic or coalesced fsync.
 
 For shards with inline data (ADR-030), the state machine offloads inline
-content to `small/objects.redb` on apply. The in-memory state machine does
-not hold inline content after apply (I-SF5).
+content to the small-object store on apply — a fjall database at
+`<data_dir>/small/objects/`, or at the ADR-049 pointer-resolved
+`<mount>/kiseki/small-object/` when a tier pointer is present. The
+in-memory state machine does not hold inline content after apply
+(I-SF5).
 
 ---
 
@@ -66,7 +74,7 @@ sends a full snapshot:
 
 1. Leader serializes the current state machine as length-prefixed JSON
 2. For shards with inline data, the snapshot includes all entries from
-   `small/objects.redb`
+   the small-object store
 3. The snapshot is streamed over the Raft transport connection
 4. The follower installs the snapshot and resumes normal replication
 

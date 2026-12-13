@@ -197,7 +197,7 @@ carefully. Changing requires creating a new pool and migrating data.
 ## Inline threshold (ADR-030)
 
 The inline threshold determines whether small files are stored in the
-metadata tier (NVMe, redb) or the data tier (block device extents).
+metadata tier (NVMe, fjall) or the data tier (block device extents).
 
 ### Tuning the threshold
 
@@ -223,9 +223,9 @@ kiseki-server tuning set --inline-threshold-bytes 8192
 # Check system disk usage
 df -h /var/lib/kiseki
 
-# Check per-store sizes
-du -sh /var/lib/kiseki/small/objects.redb
-du -sh /var/lib/kiseki/raft/log.redb
+# Check per-store sizes (each store is a fjall database — a directory)
+du -sh /var/lib/kiseki/small/objects
+du -sh /var/lib/kiseki/raft
 ```
 
 The Raft inline throughput guard (I-SF7) automatically reduces the

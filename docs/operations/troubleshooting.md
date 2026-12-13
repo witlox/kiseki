@@ -170,21 +170,29 @@ system disk is completely full.
 # Check system partition usage
 df -h /var/lib/kiseki
 
-# Check individual redb sizes
-du -sh /var/lib/kiseki/raft/log.redb
-du -sh /var/lib/kiseki/chunks/meta.redb
-du -sh /var/lib/kiseki/small/objects.redb
+# Check individual store sizes. Each store is a fjall database —
+# a directory, not a file (ADR-022 rev-7), so `du -sh` sums the tree.
+du -sh /var/lib/kiseki/raft          # all per-shard log databases
+du -sh /var/lib/kiseki/chunks/meta
+du -sh /var/lib/kiseki/small/objects
+du -sh /var/lib/kiseki/metadata      # compositions + views
 ```
+
+The Raft log is one fjall database **per shard**
+(`raft/log/shard-<uuid>/` single-node, `raft/shard-<uuid>/` clustered,
+plus `raft/cluster_control/`), so size it per shard with
+`du -sh /var/lib/kiseki/raft/*/` when one shard is the suspect.
 
 **Resolution**:
 
 1. The system automatically reduces the inline threshold to the floor
    (128 bytes) when the hard limit is exceeded (I-SF2).
-2. Trigger Raft log compaction to reduce `raft/log.redb` size:
+2. Trigger Raft log compaction to reduce the `raft/` log databases'
+   size:
    ```bash
    kiseki-server compact
    ```
-3. Run GC to clean up orphaned entries in `small/objects.redb`
+3. Run GC to clean up orphaned entries in `small/objects/`
    (I-SF6).
 4. Consider migrating shards to nodes with larger system disks.
 5. If the system partition is persistently undersized, upgrade to
