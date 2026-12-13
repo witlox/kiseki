@@ -174,3 +174,29 @@ Measure round latency and per-node fsync rate against **node count** and
 Both are testable on the `default` GCP profile without implementing
 anything, by varying node count and the shard multiplier. That measurement
 should precede the fix, so the fix has a number to be judged against.
+
+### Update, 2026-12-13 — the shard half has been run
+
+`measure_round_latency_vs_shard_count` (3 nodes, S shards concurrent;
+full table in
+[`../performance/2026-12-13-local-3node-committer-probe.md`](../performance/2026-12-13-local-3node-committer-probe.md)
+§6) returns a textbook saturation curve: latency flat to S=4 while
+aggregate scales 3.78x, then at S=16 latency **doubles** (28.65 -> 64.52 ms)
+while aggregate gains 5.5 %. The binding resource is barrier throughput at
+a measured **~710-745 fsync/s** per device.
+
+**Two results, one confirming and one falsifying:**
+
+1. **The capacity model's mechanism is real.** Per-node store count binds,
+   and `stores/node` is exactly where RF enters. At the 64-shard cap on 22
+   nodes, RF=3 gives 8.7 stores/node and RF=N gives **64** — the former at
+   or under the measured knee, the latter several times past it.
+2. **Shard fanout does NOT explain the 449 ms.** Saturated past its knee,
+   this host still commits in 64.5 ms. So the unexplained ~424 ms is
+   neither fsync capacity nor shard load, and §1's reclassification of it
+   as an efficiency defect is unaffected — but its cause is still
+   unidentified, and now with two more mechanisms ruled out.
+
+**RF is not isolated by this run**: at N=3, RF=N and RF=3 coincide. The
+node-count half remains unrun and cannot be run honestly on one host, where
+added nodes contend for the same device. It needs the GCP profile.
