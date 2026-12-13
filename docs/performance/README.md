@@ -61,16 +61,22 @@ files are immutable snapshots, this file moves with HEAD.
 
 > ### The newest run predates a default-on fix to the biggest write-path arm
 >
-> **Measured 2026-12-13.** The newest run in
-> [`specs/performance/`](../../specs/performance/INDEX.md) is **2026-06-10**.
-> The pipelined committer drain landed **2026-06-11** — `1c8ae68` (#230),
+> **Measured 2026-12-13.** The newest *GCP* run is **2026-06-10**. The
+> pipelined committer drain landed **2026-06-11** — `1c8ae68` (#230),
 > `96fb901`, `5317a36` (#253) — and `DEFAULT_PIPELINE_DEPTH = 2`
 > (`committer_pipeline.rs:99`), so it is **ON in every build since**.
 > `KISEKI_COMMITTER_PIPELINE_DEPTH=0` opts back into the legacy serial drain.
 >
 > So the two figures quoted as the current write-path binders —
 > `intent_fan_inner` **12.0 ms** and `composition_record` **13.5 ms** — are
-> both pre-fix, and nothing has measured the post-fix path.
+> both pre-fix by one day.
+>
+> **A local 3-node probe has since measured the fix**
+> ([`2026-12-13`](../../specs/performance/2026-12-13-local-3node-committer-probe.md)):
+> pipelining is worth **+42 % at depth 2 and +73 % at depth 3** on the full
+> drain path (30.7k → 43.7k → 53.3k intents/s/shard). That is a loopback
+> number on three co-located nodes, so it bounds the non-networked floor
+> only — it does not give a post-fix `pif.total`.
 >
 > **Why that specifically matters for the intent fan.** The `pif.*`
 > decomposition exports and partitions cleanly (verified 2026-12-13,
