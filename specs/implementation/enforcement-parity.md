@@ -1807,3 +1807,48 @@ That did **not** apply to I-L1/L2/L3/L5: every named enforcement point exists
 and is production-reachable, and three of the four turned out substantially
 real. Recorded because a disconfirmed premise is worth as much as a finding —
 `—` meant "never checked", not "not enforced".
+
+### Layer precedence applied to these findings (2026-12-13)
+
+Re-framed under the rule now recorded in `.claude/roles/architect.md`
+("Layer precedence"): **specs are ground truth, ADRs are a view of them**, and
+code / tests / docs / `verification/` are assumed out of sync until checked.
+A finding is not complete until it names *which layer is wrong*. Two of the
+five above were written as neutral divergences; both are code defects.
+
+**Finding 4 (I-L5) — the code is in breach, and there is no ADR conflict.**
+I-L5's own text (`invariants.md:26`, status **Confirmed**) says "Normal
+writes: protocol enforces **chunk-before-delta ordering**", so the
+requirement is in ground truth and not merely in the two committer comments.
+ADR-047 does not authorize departing from it: `:19` names I-L5 "the existing
+floor (group-commit allowed)" and `:13` gates the ack on "data AND metadata on
+`min_acks`". ADR-047 defers *visibility in time* (async apply, bounded by
+I-CS2 per I-NG2 / §F-3); it nowhere permits visibility *before chunk
+durability*. The delegated audit reported "ADR-047's text never states the
+ordering" — true of ADR-047, and the wrong place to look, because the spec
+states it.
+
+Consequence: no architect decision is needed on **whether** this is wrong, only
+on **how** to fix it (serialize the fans / add a chunk-durability predicate to
+the committer / add intent retraction). The ack is in fact correct -- it waits
+on both fans via `try_join!`. The breach is **visibility**: the composition row
+and name binding are created before either fan and are resolvable through the
+volatile overlay, and on chunk-fan failure the durable intent survives with no
+retraction path and is later incorporated. Still unobserved: needs the
+`@integration` scenario.
+
+**Finding 5 (I-L7) — the code is in breach.** The spec requires a
+tenant-encrypted payload; production never populates the AEAD metadata and
+`kiseki-log` has no `kiseki-crypto` dependency. Ground truth wins, so this is
+a defect against a confidentiality invariant, not a difference of opinion. It
+is not fixable as a drive-by: it needs the key seam ADR-055/21a owns.
+
+**A spec-side correction, which is the rarer direction.** I-L2
+(`invariants.md:23`) is still status **Proposed**, and its parenthetical
+"(Impl note: current impl is the stricter synchronous form — Raft commit+apply
+on the ack path; relaxing it to this floor is the open write-perf work.)" is
+**stale** — the decoupled async form ships for S3/native
+(`runtime.rs:870-873`: "ADR-047 decoupled-ack is THE write path for
+async-eligible surfaces — no capability gate"). That note describes an
+implementation that no longer exists, so here the *spec* is what needs
+amending, deliberately, not the code.

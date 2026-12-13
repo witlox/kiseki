@@ -23,6 +23,9 @@ prune it.
    file is the exact defect those files exist to prevent.
 3. **Specified ≠ Proven ≠ Enforced.** A proof does not imply a caller. A
    wrapper is not enforcement. A gate that runs is not a gate that gates.
+   When layers disagree, **specs are ground truth and ADRs are a view of
+   them** — name which layer is wrong, don't call it "divergent"
+   (`roles/architect.md`, "Layer precedence").
 4. **The earlier ADR wins.** Grep ADR *titles* first. A clear objection is an
    escalation, never a rival document.
 5. **Don't create what exists.** A new file only after failing to find the slot.
