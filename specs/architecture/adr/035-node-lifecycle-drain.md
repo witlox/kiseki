@@ -341,3 +341,44 @@ kiseki-admin node status <node-id>        # detailed drain progress
 - No change to data path
 - Evicted state is terminal — consistent with "cattle not pets" for
   storage nodes
+
+---
+
+## Amendment (2026-12-13) — Observing learner catch-up, and what happens when it does not arrive
+
+§78 makes `Draining → Evicted` *"Automatic: all voter replacements
+complete"* and §115 specifies *"Raft log catch-up from leader (snapshot if
+too far behind)"*. Neither says how a caller **observes** that catch-up,
+nor what to do when it never completes. Two additions:
+
+**1. `RaftMembershipAdapter` gains a catch-up query.** The trait
+(`kiseki-common/src/raft_adapter.rs`) exposes `add_learner` /
+`replace_voter` / `voter_ids` and has no way to observe progress — yet
+`add_learner`'s own doc says *"so it can catch up before being
+promoted"*. Add:
+
+```rust
+/// Replication progress for `node` on the current shard, as known to the
+/// leader: (last_applied, leader_committed). Used to gate promotion.
+fn replication_progress(&self, node: NodeId)
+    -> MembershipFuture<'_, (u64, u64)>;
+```
+
+The data already exists: openraft tracks `committed`
+(`kiseki-raft/src/log_store.rs:122` `save_committed`) and exposes
+per-node replication progress via `metrics()`. It goes on the adapter
+rather than a second trait, so the drain orchestrator keeps a
+one-trait dependency surface.
+
+**2. A catch-up timeout aborts the drain; it does not promote.** The
+replacement voter is promoted only while
+`can_promote_caught_up_learner(applied, committed)` holds. On a bounded
+timeout, **abort** — proceeding would re-introduce exactly the
+under-replication risk the gate exists to prevent, and an operator
+override would make the gate advisory.
+
+*Origin: ADR-053 was deleted as a restatement of §§164-188 — its own
+Context line declared it an implementation of this ADR's §3 — but these
+two points were genuinely absent here. See
+`specs/escalations/2026-12-13-adr-frugality-review.md`. Implementation
+remains Phase 20d.*

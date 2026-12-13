@@ -89,7 +89,7 @@ Six things I had wrong, two of which change the plan's shape:
 4. **Half the BDD honesty fix ships immediately.** Both affected scenarios are
    `@library`, not `@integration` (`multi-node-raft.feature:193`, `operational.feature:114`),
    and `execute_drain` already works against `CapturingAdapter`. Only the *new*
-   `@integration` scenario waits for ADR-053.
+   `@integration` scenario waits for ADR-035's 2026-12-13 amendment.
 5. **The N14 policies are less absent than the escalation implies.**
    `CxiAttestationEnvelope` exists (`kiseki-proto/src/native_contract.rs:217`) with the
    size caps already documented at `:214-215`; `TrustedCompute` exists as a namespace
@@ -519,10 +519,10 @@ decisions 4–7 above; the remainder:
   Closes **B2**; wires `can_gc_chunk_with_hold`. New redb table
   `chunk_refs: chunk_id → Set<NamespaceId>` per decision 7. `SetRetentionHold` fails closed
   per decision 6.
-- **20c — ADR-052 audit as delta-GC floor** (`~600 LOC + 15 unit + 3 BDD`). Closes **B3**;
+- **20c — ADR-009 Amendment (2026-12-13): audit as delta-GC floor** (`~600 LOC + 15 unit + 3 BDD`). Closes **B3**;
   wires `audit_consumer_allows_delta_gc` and `is_delta_gc_eligible`. `"audit"` is a
   watermark key only in a `#[cfg(test)]` fixture (`raft_shard_store.rs:2363`) today.
-- **20d — ADR-053 drain execution** (`~750 LOC + 18 unit + 5 BDD + 1 e2e`). Closes **B4**;
+- **20d — ADR-035 Amendment (2026-12-13): drain execution** (`~750 LOC + 18 unit + 5 BDD + 1 e2e`). Closes **B4**;
   wires `can_promote_caught_up_learner` between `node_lifecycle.rs:501` and `:502`. Adds
   `RaftMembershipAdapter::replication_progress` (the trait at
   `kiseki-common/src/raft_adapter.rs:39-54` has `add_learner`/`replace_voter`/`voter_ids`
@@ -539,18 +539,36 @@ decisions 4–7 above; the remainder:
 |---|---|---|---|
 | **21a** | **ADR-055** key-epoch retention window and crypto-shred fence | `min_retained_epoch`/`shredded_before_epoch` have zero occurrences; production admits by set membership (`kiseki-crypto/src/keys.rs:146`). Replacing that with an ordered window is a durability/format change, so it fits neither ADR-014 nor ADR-028. Depends on 20b for the hold-release input. Also closes **N7**: `check_shred_allowed` (`shred.rs:56`) is test-only while `api_keys_shred` (`admin_extra.rs:2933`) emits a force-override and returns 200. `Namespace.compliance_tags` (`namespace.rs:29`) is the ready-made input. | `~400 LOC + 10 unit + 2 BDD` |
 | **21b** | **ADR-056** binding-agnostic attestation seam | ADR-042 §2.4.2 specifies the *policy* completely, but `build-phases.md` phase 10 requires Slingshot+Cassini or RoCE **hardware**, so as specified `cxi_pre_decode_dos_admitted` is unwireable and un-BDD-testable in CI. ADR-056 adds `CxiAttestationEnvelope::decode_checked(bytes, &Limiter)` calling the kernel **before** postcard decode, hooked into the TCP-framed listener behind `KISEKI_NATIVE_ATTESTATION=on`. cxi inherits it when hardware arrives. | `~550 LOC + 12 unit + 2 BDD` |
-| **21c** | **ADR-054** shard and fragment migration during drain | ADR-053 §Consequences explicitly scopes data movement out. In scope per decision 5 — and it is what makes `migration_within_concurrency_cap` honestly wirable. Pre-wiring the cap against a loop that moves nothing is literally ADR-053's rejected alternative A. | `~1 200 LOC + 25 unit + 5 BDD + 2 e2e` |
+| **21c** | **ADR-054** shard and fragment migration during drain | ADR-035 §Consequences explicitly scopes data movement out. In scope per decision 5 — and it is what makes `migration_within_concurrency_cap` honestly wirable. Pre-wiring the cap against a loop that moves nothing is literally the rejected alternative A of the deleted ADR-053. | `~1 200 LOC + 25 unit + 5 BDD + 2 e2e` |
 | **21d** | **ADR-034** merge-admission scanner (completion, no new ADR) | Closes **N4**; wires `can_merge_adjacent_shards` and `combined_under_quarter_ceiling`. `merge.rs:110-138` checks adjacency + not-busy only; `check_merge_ratio` (`:275`) has zero production callers. Needs a per-shard throughput meter — `should_split_3d` concedes this today by passing literal `0, 0` at `split.rs:46-47`. | `~320 LOC + 6 unit + 2 BDD` |
 
 Amendments, not new ADRs: **ADR-042 rev** (name `ServerImpl` as the tiering enforcement
 point; add `crypto_shred_policy` to the §8 namespace config; add `required_for_writes`),
 **ADR-031 rev** (the two `CacheL1` entry fields + probe interval).
 
-**ADR hygiene, blocking 20a**: `specs/architecture/adr/` has **two ADR-049s** —
-`049-bdd-impact-survey.md` and `049-cluster-device-inventory-and-metadata-placement.md` —
-and the former is the one file absent from the `docs/decisions/adr/` mirror (53 vs 54).
-ADR-050 §Decision depends on "ADR-049's `DeviceEntry`", so the ambiguity is a live hazard.
-Renumber or relocate the survey first.
+**~~ADR hygiene, blocking 20a~~ — resolved 2026-12-12, and this paragraph
+was stale for a day.** The duplicate ADR-049 was real when written and was
+fixed by commit `89da90d` ("docs: resolve the duplicate ADR-049 and
+ADR-040's unexpanded placeholder"); the survey now lives at
+`specs/implementation/adr-049-bdd-impact-survey.md` and records the
+relocation in its own header. **Nothing blocks 20a on numbering.**
+
+Two things worth noting rather than just deleting the paragraph:
+
+1. **This file already said so**, at the status row 333 lines above —
+   *"ADR hygiene (duplicate 049, ADR-040 `${THIS_COMMIT}`) | **landed**"*.
+   The document contradicted itself, and the stale half is the one that
+   got read and repeated.
+2. **A gitignored worktree kept the ghost alive.**
+   `.claude/worktrees/wf_a92b06f0-088-1/` — a June 11 snapshot, 21 MB,
+   broken `.git` pointer — still held the pre-relocation copy at the old
+   `adr/` path. Of its 1 121 files that was the only one absent from the
+   repo. Any search not excluding gitignored paths read it as a second
+   ADR-049. Deleted 2026-12-13.
+
+Counts as of 2026-12-13: **52** ADRs, `specs/architecture/adr/` and the
+`docs/decisions/adr/` mirror agreeing at 52, after ADR-052 and ADR-053
+were deleted as duplicates.
 
 ---
 
@@ -1518,3 +1536,97 @@ DOCUMENTED only" — is what those three now do.
 This is a better-sized follow-up than the open 1 867-unreachable-step
 question: it is a named list of ~11+ sites with an agreed fix. Recommend it
 as the next BDD-honesty tranche.
+
+---
+
+## Phase 18 decisions, 2026-12-13
+
+Four decisions taken after the tranche items were grounded against code.
+The groundings matter as much as the answers, because three of the four
+items were described incorrectly in the plan.
+
+### 18c — `WorkloadPolicy` is derived from `Namespace` config
+
+`WorkloadPolicy` (`kiseki-advisory/src/policy.rs:390`) has **no production
+construction path** — `new` is called only from
+`tests/workflow_advisory_unit.rs:270,:716`. Since every 18c item reads
+policy, the tranche had no runtime source for the thing it gates on.
+
+**Decided**: build it from the per-namespace config the control plane
+already stores and serves. No new RPC and no new proto surface; the cost
+is coupling the advisory service to the `Namespace` shape, which is
+acceptable against the alternatives (a dedicated fetch RPC with its own
+staleness semantics, or a cluster-wide static policy that would defeat
+`k_anonymity_minimum` and per-tenant priority caps outright).
+
+This unblocks `k_anonymity_minimum` as genuinely per-tenant.
+
+### 18g — the server becomes the stream-cap enforcement point
+
+Grounding, which inverts how the plan reads: **the native server does not
+enforce per-tenant stream caps at all.** `ServerImpl.stream_caps` and
+`ServerImpl.max_streams_per_tenant` (`native/server.rs:69-71`) are
+`#[allow(dead_code)]`, `max_streams_per_tenant` is read **nowhere**, and
+the comment at `:66-67` says the fields exist so "runtime wiring in Phase
+4 doesn't churn the public `ServerImpl` shape."
+
+The only live guard is **client-side and cooperative**
+(`kiseki-client/src/native/stream_slot.rs`, whose own module doc says "the
+client cooperates"). A well-behaved client limits itself; a buggy or
+hostile one is unbounded. I-NG11 is therefore not enforced against
+untrusted clients today.
+
+**Decided**: `ServerImpl::admit_stream` calls the kernel before staging
+allocation on all five streaming handlers; the client-side slot guard stays
+as an early-reject optimisation.
+
+### 18g — `cap == 0` means reject-all, matching the frozen spec
+
+Client production code treats `cap == 0` as "no cap"
+(`stream_slot.rs:52`: `if self.cap_per_tenant > 0 && current >= …`). The
+verified kernel is `active_tenant_streams < max_streams_per_tenant`
+(`kiseki-proto/src/native_gateway_kernel.rs:49`), so `max = 0` rejects
+every stream, and `SatisfiesING11StreamCap` is a complete iff — the proof
+*requires* that reading.
+
+**Decided**: flip the client to match the kernel. Spec-correct, and it
+keeps the proof meaningful without touching frozen Lean.
+
+**This is a breaking change** for any deployment that set `0` expecting
+unlimited: it silently becomes reject-all. Needs a release note, and the
+BDD scenario "cap of 0 rejects every stream" that Phase 19e records as an
+unwitnessed boundary.
+
+### 18h — `should_refuse_skew_writes` is removed from the tranche
+
+**Not** decided as delete-or-construct, because the premise was wrong.
+Investigating "why isn't it wired up?" found that the input does not
+exist: nothing measures clock quality (every site hardcodes
+`ClockQuality::Ntp`), nothing constructs a `SkewObservation`, and the chaos
+injector the plan says gives the BDD lever "for free" is write-only.
+Wiring the refusal today would produce a gate that is reachable, covered,
+and refuses nothing — ever.
+
+I-T6 is marked `Confirmed` and none of its three clauses is implemented,
+while the write-refusal behaviour the code implements is in no invariant at
+all.
+
+Escalated to
+`specs/escalations/2026-12-13-i-t6-clock-quality-is-asserted-never-measured.md`.
+18h's two claims about this item are false and should be struck.
+
+**No new ADR.** I first wrote that the measurement layer needed one; it
+does not, and checking cost two greps. **ADR-035:87** already specifies
+*"Node self-reports clock quality `Unsync` (I-T6)"* with
+`DegradationKind::ClockUnsync` at `:144`, and **ADR-047:94** already
+specifies the refusal — *"a node beyond B (NTP failure) is fenced from
+ingress"* — with `:61` listing wrong-LWW-winner as the tracked risk and
+`:48` making O1's correctness depend on that bound. `ClockSkewDetector`'s
+`soft_limit`/`hard_limit` are an implementation of ADR-047's `B` that was
+never connected to it.
+
+So this becomes a **completion tranche** like 21d (ADR-034), not a new-ADR
+tranche like 21a/21b. The rule it follows: before proposing an ADR for
+behaviour found unspecified in `specs/invariants.md`, grep the ADR set —
+the invariant index and the ADR set are not the same corpus, and a gap in
+one is not a gap in the other.
