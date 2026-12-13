@@ -1743,3 +1743,67 @@ path across `kiseki-server`, `kiseki-control` and proto, so it is nearer
 21b than an 18x tranche. Per the ADR-precedence rule it needs **no new
 ADR** — ADR-028 owns external tenant KMS providers; this is an amendment
 to it if anything needs recording.
+
+## 22c Log family: 11 rows audited, 5 findings, and their epistemic status (2026-12-13)
+
+First 22c tranche, run as three delegated read-only audits against
+`.claude/roles/delegate.md`. 11 of the family's 15 rows carried `—`; all 11
+now have a verdict. I-L6, I-L11, I-L12, I-L13 already had one.
+
+**Read the status column before acting on any row below.** Every finding here
+is recorded with how it was established, because the failure mode this
+programme exists to prevent is exactly a reasoned claim hardening into a
+remembered fact. Grep-confirmed code *shape* is not a manifested bug.
+
+### Verdicts
+
+| Row | Verdict | Note |
+|---|---|---|
+| I-L1 (total order within shard) | PARTIAL | enforced on both durable paths; one reachable breach on the mem path |
+| I-L2 (durable on majority before ack) | PARTIAL | POSIX path waits on Raft commit; S3/native ack on the intent quorum instead |
+| I-L3 (delta immutable once committed) | **ENFORCED** | by structural absence of any mutation path. Row's "Append-only SSTable format" is wrong — fjall LSM + postcard snapshot |
+| I-L4 (GC requires all consumers advanced) | PARTIAL | 3 of its 4 claims hold; claim 3 does not |
+| I-L5 (composition visible only after chunks durable) | PARTIAL / arguably DIVERGENT | holds on POSIX + multipart; not on the default S3/native single-shot path |
+| I-L7 (header/payload structural separation) | PARTIAL | structure enforced; "tenant-encrypted payload" divergent |
+| I-L8 (cross-shard rename = EXDEV) | PARTIAL | kernel wired and correct; `CompositionOps::rename` has no production caller |
+| I-L9 (inline payload immutable after write) | PARTIAL | true by absence of a rewrite path; nothing checks it |
+| I-L10 (initial shard topology) | PARTIAL | formula enforced on one path; two-phase creation + rollback UNBUILT; "Replaces" claim false |
+| I-L14 (merge preserves total order) | **UNBUILT** | shipped merge does no copy; ADR-034 protocol has zero production callers |
+| I-L15 (persistent namespace shard map) | PARTIAL | durable as a projection of the control-plane Raft log, conditional on `data_dir` |
+
+### The five findings, with what established each
+
+| # | Finding | Status | Settled by |
+|---|---|---|---|
+| 1 | `MemShardStore::split_shard` re-issues a live sequence: moved deltas keep `header.sequence` (`store.rs:257-264`) but the new shard's `tip` is set to the moved *count* (`:282`), and `next_seq = tip + 1` (`:371`). Reachable via `storage_admin.rs:1351`. | **INFERRED — arithmetic read off the source, never executed** | a ~20-line unit test in `store.rs` |
+| 2 | `persistent_store.rs:240` does `let _ = self.store.append(seq.0, &persisted);` then `Ok(seq)`. On that path `min_acks` is 1, so the discarded write *is* the quorum. | `let _` CONFIRMED by read; that it acks a *failure* is INFERRED | unit test with a failing backing store |
+| 3 | `InstrumentedLogOps` (the default wrapper — observability defaults on) does not override `earliest_visible_seq`; 0 occurrences in `instrumented.rs`, trait default returns `0` (`traits.rs:264`). The hydrator's ADR-040 compaction-gap detection reads that value (`hydrator.rs:377`). | absence CONFIRMED; "detection can never fire" is INFERRED | unit test on the wrapper |
+| 4 | I-L5: chunk fan and intent fan run concurrently (`mem_gateway.rs:3529` `tokio::try_join!`); the committer incorporates every pending intent with no chunk-durability predicate; **no intent retraction exists anywhere** (0 grep hits). `intent_committer.rs:240` and `shard_committer.rs:142` cite data-before-metadata ordering *as their I-L5 proof* — the producer stopped honouring it when the fans were parallelized (`e1d9508`). | structure CONFIRMED; **nothing observed — no cluster run** | `@integration` BDD on a real 3-node cluster. Most likely of the five to be a false alarm |
+| 5 | I-L7: delta payloads are not encrypted. Every production construction leaves AEAD metadata empty (`state_machine.rs:688` and `:267`, `raft_store.rs:508,601,664`); the hydrator never decrypts and writes the file name as cleartext; `kiseki-log` has **no `kiseki-crypto` dependency at all**. | ESTABLISHED by reading; no execution needed | nothing — it is a spec/code divergence, not a bug. Needs a decision, not a fix |
+
+### Sequencing
+
+- **Tier A — settle by unit test.** Findings 1, 2, 3. All three live in
+  `kiseki-log`, so **one agent serially**, not three in parallel: three would
+  contend on the same crate's files and the cargo lock. Failing test first per
+  the bugfix protocol; a test that passes on unmodified code kills the finding,
+  which is a result, not a waste.
+- **Tier B — finding 4, diagnose only.** The fix is a design decision
+  (serialize the fans / add a chunk-durability predicate to the committer / add
+  retraction) and **ADR-047 owns the decoupled ack**, so this escalates rather
+  than spawning a competing ADR.
+- **Tier C — documentation.** These 11 verdicts into `enforcement-map.md`,
+  I-L3's "SSTable" wording, and finding 5 as an escalation.
+
+**Lean is the wrong tool for 1–3** and was considered: a kernel predicate
+would cost a Phase 19 receipt regeneration and a proof to learn what a unit
+test settles in two minutes. Lean is how these become unfalsifiable later, not
+how we find out whether they are broken now.
+
+### A premise of the brief that did not hold
+
+The briefs warned that ~26 enforcement-map rows cite code that does not exist.
+That did **not** apply to I-L1/L2/L3/L5: every named enforcement point exists
+and is production-reachable, and three of the four turned out substantially
+real. Recorded because a disconfirmed premise is worth as much as a finding —
+`—` meant "never checked", not "not enforced".
