@@ -2,7 +2,7 @@
 
 Distributed storage system for HPC/AI workloads. 22 production Rust
 crates (+ 2 test-only crates: `kiseki-acceptance`, `kiseki-profile`),
-54 ADRs, 185 invariants across 19 families.
+49 ADRs, 185 invariants across 19 families.
 
 Formal verification (`verification/`, `make verify-lean`): 24 in-place
 Anneal (`cargo-anneal v0.2.0-alpha.17`) MIR units proving 153
