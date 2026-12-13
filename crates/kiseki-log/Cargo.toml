@@ -52,6 +52,10 @@ tempfile = "3"
 
 [dev-dependencies]
 kiseki-control = { workspace = true }
+# Already a direct dependency above; repeated here so the `tests/`
+# integration targets can build a `prometheus::Registry` to gather the
+# `hot-path-trace` histogram from (tests/hot_path_pif_spans.rs).
+prometheus = { workspace = true }
 proptest = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tokio-stream = "0.1"
