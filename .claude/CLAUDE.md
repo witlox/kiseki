@@ -44,6 +44,7 @@ activating a mode. These are behavioral constraints.
 | implementer | `roles/implementer.md`, `coding/rust.md`, `coding/python.md`, `guidelines/engineering.md` |
 | auditor | `roles/auditor.md` |
 | integrator | `roles/integrator.md`, `guidelines/ci.md` |
+| **any delegated subagent** | `roles/delegate.md` — the return contract |
 
 Standards: `.claude/guidelines/`. Coding: `.claude/coding/`.
 
