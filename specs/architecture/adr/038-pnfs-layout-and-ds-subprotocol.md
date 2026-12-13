@@ -8,6 +8,7 @@
 ## Revision history
 
 - rev 1 (2026-04-27): initial proposal. Returned by adversary with 4 blocking findings.
+- rev 2 status update (2026-05-03): code shipped in `kiseki-gateway::pnfs` + `pnfs_ds_server` — LAYOUTGET / GETDEVICEINFO / DS-side READ end-to-end against the Linux 6.x pNFS client; scenarios in `specs/features/pnfs-rfc8435.feature`. (Recovered 2026-12-13 from the `docs/` copy's status line, which carried this detail while `specs/` had only "code fully shipped" — see `verification/adr-mirror.py` for why that divergence existed at all.)
 - rev 2 (2026-04-27): NFS-over-TLS as default + audited plaintext fallback for older kernels; explicit fh4 MAC field encoding; introduced TopologyEvent bus (§D10) and Phase 15d; layout cache eviction explicit (§D11) with new I-PN8; reconciled `expiry_ms` throughout.
 - **§D1 layout encoding superseded by ADR-039 (2026-04-29)**:
   Phase 15c.5 → 15c.10 found that the "per-stripe `nfsv4_1_file_layout_ds_addr4`-style

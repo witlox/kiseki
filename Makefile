@@ -37,7 +37,7 @@
         rust-fmt rust-fmt-check rust-clippy rust-deny rust-build \
         check fmt build clean help arch-check \
         kernel-coverage invariant-attribution unit-source-integrity \
-        unbound-steps self-witnessing-steps adr-impl-refs check-tools bdd-tmpdir
+        unbound-steps self-witnessing-steps adr-impl-refs adr-mirror docs-sync check-tools bdd-tmpdir
 
 SHELL := /bin/bash
 
@@ -300,6 +300,24 @@ self-witnessing-steps: ## Gate: no BDD Then step asserts on state it wrote itsel
 	@# zero -- unlike unbound-steps there is no backlog to drain.
 	python3 verification/self-witnessing-steps.py
 
+.PHONY: docs-sync
+docs-sync: ## Copy specs/architecture/adr/ -> docs/decisions/adr/ (specs is the source)
+	@# `specs/` is ground truth ("Layer precedence"); the published book needs
+	@# the files under mdbook's src (`book.toml` has src = "docs"), so they are
+	@# copied rather than symlinked -- a symlink could not be verified against
+	@# the CI mdbook build from here. One-way, no allowlist: if the book needs
+	@# different text, change the source.
+	cp specs/architecture/adr/*.md docs/decisions/adr/
+	@echo "docs-sync: $$(ls specs/architecture/adr/*.md | wc -l) ADR(s) copied"
+
+.PHONY: adr-mirror
+adr-mirror: ## Gate: docs/decisions/adr/ is a byte-exact copy of the source
+	@# Both trees were hand-maintained and 13 of 52 had drifted. Twelve were
+	@# harmless (specs held the later rewrite); ADR-008's accepted Rev 2 existed
+	@# ONLY in docs/, so the mirror -- not the source -- was authoritative for
+	@# one decision, and nothing reported it. Fix with `make docs-sync`.
+	python3 verification/adr-mirror.py
+
 .PHONY: adr-impl-refs
 adr-impl-refs: ## Gate: ADRs must not cite implementation that does not exist
 	@# ADRs name files, lines and symbols; code moves and the references
@@ -309,7 +327,7 @@ adr-impl-refs: ## Gate: ADRs must not cite implementation that does not exist
 	@# baselined entry that no longer misses also fails.
 	python3 verification/adr-impl-refs.py
 
-check: rust-fmt-check rust-clippy test-fast arch-check kernel-coverage invariant-attribution unit-source-integrity unbound-steps self-witnessing-steps adr-impl-refs ## Pre-commit (Tier 1 + lint + arch + kernel reachability + proof-claim honesty + proof-source integrity + BDD step reachability)
+check: rust-fmt-check rust-clippy test-fast arch-check kernel-coverage invariant-attribution unit-source-integrity unbound-steps self-witnessing-steps adr-impl-refs adr-mirror ## Pre-commit (Tier 1 + lint + arch + kernel reachability + proof-claim honesty + proof-source integrity + BDD step reachability)
 
 verify: check ## Alias for `check` — the pre-commit standard
 

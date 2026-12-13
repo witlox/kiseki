@@ -191,12 +191,22 @@ Diamond workflow via `.claude/CLAUDE.md`. Role definitions in `.claude/roles/`.
 ## Pre-commit
 
 Run `make` before committing. `make verify` is an alias for `check`
-(`Makefile:303`) and runs **nine** targets, not four: `rust-fmt-check`,
-`rust-clippy`, `test-fast`, `arch-check`, plus the five Python gates
+and runs **eleven** targets, not four: `rust-fmt-check`, `rust-clippy`,
+`test-fast`, `arch-check`, plus **seven** Python gates —
 `kernel-coverage`, `invariant-attribution`, `unit-source-integrity`,
-`unbound-steps`, `self-witnessing-steps`. Those five are regex heuristics
-over source text — strictly weaker than the proofs they police, and the
-only thing connecting the proofs to shipped code.
+`unbound-steps`, `self-witnessing-steps`, `adr-impl-refs` (ADRs must not
+cite implementation that does not exist) and `adr-mirror`
+(`docs/decisions/adr/` must be a byte-exact copy of
+`specs/architecture/adr/`; fix with `make docs-sync`). Derive the list
+from the `check:` line rather than trusting this count.
+
+Six of the seven are regex heuristics over source text — strictly weaker
+than the proofs they police, and the only thing connecting the proofs to
+shipped code. `adr-mirror` is the exception: it compares bytes, so it is
+exact. It exists because the two ADR trees are hand-maintained copies and
+13 of 52 had drifted — mostly harmlessly, but **ADR-008's accepted Rev 2
+existed only in the `docs/` copy**, making the mirror authoritative for
+one decision while nothing reported it.
 
 `make verify` contains **no Lean**. When modifying verified `*_kernel.rs`
 modules, C-FFI entrypoints, or `verification/`, also run `make verify-lean`

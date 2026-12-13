@@ -1967,17 +1967,38 @@ makes group commit a no-op. So the published mirror of a durability ADR is
 missing the amendment that defines its durability window, and the two
 copies' I/O-strategy tables have different columns.
 
-`specs/` is ground truth (`.claude/CLAUDE.md`, "Layer precedence"), so in
-every case the mirror is the stale one. **Not fixed here** — 13 files is
-its own change, and some drift may be deliberate editing for the published
-book rather than omission. It needs reading per file, not a bulk copy.
+**RESOLVED same day.** Two corrections to the paragraph above, both of
+which I had wrong when I wrote it:
 
-**The cheap durable fix is a gate**, in the same shrink-only style as
-`adr-impl-refs`: assert the two trees agree, with an allowlist for
-deliberate divergence. Without one, the count only ever grows — nothing
-today reports it. Note the existing asymmetry that makes this worse:
-`049-bdd-impact-survey.md` has no mirror at all (53 vs 54 files), which is
-already recorded as blocking 20a.
+1. **"The mirror is the stale one" was false in one case, and it was the
+   one that mattered.** ADR-008's accepted **Rev 2** (2026-05-15, per-shard
+   leader exposure) existed ONLY in `docs/`; `specs/architecture/adr/008`
+   was a 46-line stub. For that decision the mirror was authoritative and
+   the source incomplete. Merged into `specs/` (46 -> 230 lines). A bulk
+   `cp specs -> docs` done without checking would have destroyed it.
+2. **"13 files is its own change" undersold how cheap it was.** Reading the
+   other 12 took one pass: all are cases where `specs/` holds a later
+   rewrite. One further detail was recovered rather than overwritten —
+   `docs/038`'s rev-2 status line named the shipped modules and feature
+   file where `specs/` said only "code fully shipped"; that is now a line
+   in specs/038's revision history.
+
+Fixed with `make docs-sync` (one-way, specs -> docs) plus
+`verification/adr-mirror.py` in `make check`. Byte equality, **no
+allowlist** — a per-file exemption is how 13 files drifted. Copy rather
+than symlink because `book.toml` sets `src = "docs"` and CI runs `mdbook
+build`; symlink traversal could not be verified locally (no mdbook here),
+so it would have been an unverifiable change to a CI-gated path.
+
+Two negative controls pass: a hand-edited mirror fails, and a published
+ADR with no source fails with a warning to READ IT BEFORE DELETING —
+the ADR-008 shape, encoded in the gate rather than left as a lesson.
+
+Also stale in the paragraph above, now checked: the plan's "two ADR-049s,
+`049-bdd-impact-survey.md` absent from the mirror (53 vs 54)" no longer
+holds. Only `049-cluster-device-inventory-and-metadata-placement.md`
+exists, and filename parity is exact at 52/52 — so the ADR-hygiene item
+recorded as blocking Phase 20a is already closed.
 
 ## Two more gates that do not gate, and one doc/tracker contradiction (2026-12-13)
 
