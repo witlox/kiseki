@@ -20,16 +20,40 @@
 > | Lean protocol modules | **5** + an `AllProtocols` aggregator | `verification/protocols/` |
 > | Kernel coverage | **119 / 145** referenced from production — 26 orphaned, 26 allowlisted, **8 wrapper-only, 29 test-only** | `make kernel-coverage` |
 >
-> **The formal-verification lane is the project's correctness mechanism and
-> it is sound.** `make verify-lean` re-runs `cargo-anneal` and replays the
-> protocol theorems through `nanoda_bin`, checking each receipt's source
-> `sha256` against the working tree — so "the proof covers this function"
-> cannot be asserted, only verified. The `0 sorry` claim is real: the only
-> `sorry` strings in `verification/` are doc comments, and the enforcing
-> check is `verify.sh:284` grepping the axiom log for **`sorryAx`**, which
-> is how a proof hole actually manifests. Since 2026-12-13 all six
+> **The formal-verification lane is the project's correctness mechanism, and
+> its design does not let a proof claim be asserted** — `make verify-lean`
+> re-runs `cargo-anneal` and replays the protocol theorems through
+> `nanoda_bin`, checking each receipt's source `sha256` against the working
+> tree, so "the proof covers this function" is recomputed rather than
+> trusted. The `0 sorry` claim holds: the only `sorry` strings under
+> `verification/` are doc comments, and the enforcing check is
+> `verify.sh:284` grepping the axiom log for **`sorryAx`**, which is how a
+> proof hole actually manifests.
+>
+> **Who verified what, because the distinction is the point of this file.**
+> The two statements above were established by *reading* `verify.sh` and
+> grepping the tree. They are not a report that the proofs pass. The lane
+> is executed only by the CI job **"Lean 4 + Anneal Formal Proofs (24 MIR
+> Units + 5 Protocol Models)"** (`.github/workflows/formal-verification.yml:47`),
+> which takes ~10 minutes and needs `cargo-anneal`, `lake` and `nanoda_bin`
+> — **none of which are installed on a default developer machine**, so
+> `make verify-lean` is not runnable locally without provisioning them.
+> Most recent observed pass: PR #317, 10m08s. Since 2026-12-13 all six
 > formal-verification jobs are **merge-blocking** (ruleset `main-2`, 13
-> required contexts).
+> required contexts), so CI is the authority here, not a local run.
+>
+> **`make verify` contains no Lean.** It is `rust-fmt-check`,
+> `rust-clippy`, `test-fast`, `arch-check` and **five Python scripts**
+> (`Makefile:303`): `kernel-coverage`, `invariant-attribution`,
+> `unit-source-integrity`, `unbound-steps`, `self-witnessing-steps`. Those
+> scripts are what connect the proofs to shipped code — reachability, step
+> honesty, proof-claim attribution, receipt digests — and they are regex
+> heuristics over source text, strictly weaker than the proofs they
+> police. The proofs cannot be fooled by a bad regex; equally, they say
+> nothing about whether a caller exists. **Enforcement parity lives in the
+> Python half**, which is why `kernel-coverage.py` is called the
+> programme's own instrumentation and why its correctness (Phase 18a) came
+> before any wiring.
 >
 > **Do not read 119/145 as an enforcement figure.** It counts a function as
 > referenced even when the only reference is a wrapper nothing calls or a
