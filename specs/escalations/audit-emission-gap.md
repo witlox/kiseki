@@ -15,6 +15,20 @@ nobody filed, sitting next to a prescribed fix that nobody applied.
 
 ## 1. What production actually emits
 
+> **SUPERSEDED 2026-12-13 by
+> [ADR-057](../architecture/adr/057-audit-emission-and-operator-alerting.md)
+> §Problem.** The inventory below was incomplete. It missed
+> `kiseki-server/src/metrics.rs:826`, so there are **five** emission sites,
+> not four. ADR-057 also records two defects in the events that *do* ship,
+> neither visible from this table: `AuditOps::append` never stamps
+> `timestamp`, so every `KeyRotation` and every shred force-override is
+> persisted at epoch zero; and `append` shards on `tenant_id`, so the
+> keymanager's hardcoded `None` routes all key rotations into the System
+> shard, making `tenant_export` — the I-A2 implementation — return none of
+> them for any tenant. Read ADR-057's table instead of this one. Kept here
+> rather than rewritten, because the point of this file is the record of
+> what was believed when the scenarios were parked.
+
 Exhaustively, across `crates/*/src/`:
 
 | Crate | Emits |
