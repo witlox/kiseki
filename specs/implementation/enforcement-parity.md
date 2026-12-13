@@ -89,7 +89,7 @@ Six things I had wrong, two of which change the plan's shape:
 4. **Half the BDD honesty fix ships immediately.** Both affected scenarios are
    `@library`, not `@integration` (`multi-node-raft.feature:193`, `operational.feature:114`),
    and `execute_drain` already works against `CapturingAdapter`. Only the *new*
-   `@integration` scenario waits for ADR-053.
+   `@integration` scenario waits for ADR-035's 2026-12-13 amendment.
 5. **The N14 policies are less absent than the escalation implies.**
    `CxiAttestationEnvelope` exists (`kiseki-proto/src/native_contract.rs:217`) with the
    size caps already documented at `:214-215`; `TrustedCompute` exists as a namespace
@@ -519,10 +519,10 @@ decisions 4–7 above; the remainder:
   Closes **B2**; wires `can_gc_chunk_with_hold`. New redb table
   `chunk_refs: chunk_id → Set<NamespaceId>` per decision 7. `SetRetentionHold` fails closed
   per decision 6.
-- **20c — ADR-052 audit as delta-GC floor** (`~600 LOC + 15 unit + 3 BDD`). Closes **B3**;
+- **20c — ADR-009 Amendment (2026-12-13): audit as delta-GC floor** (`~600 LOC + 15 unit + 3 BDD`). Closes **B3**;
   wires `audit_consumer_allows_delta_gc` and `is_delta_gc_eligible`. `"audit"` is a
   watermark key only in a `#[cfg(test)]` fixture (`raft_shard_store.rs:2363`) today.
-- **20d — ADR-053 drain execution** (`~750 LOC + 18 unit + 5 BDD + 1 e2e`). Closes **B4**;
+- **20d — ADR-035 Amendment (2026-12-13): drain execution** (`~750 LOC + 18 unit + 5 BDD + 1 e2e`). Closes **B4**;
   wires `can_promote_caught_up_learner` between `node_lifecycle.rs:501` and `:502`. Adds
   `RaftMembershipAdapter::replication_progress` (the trait at
   `kiseki-common/src/raft_adapter.rs:39-54` has `add_learner`/`replace_voter`/`voter_ids`
@@ -539,7 +539,7 @@ decisions 4–7 above; the remainder:
 |---|---|---|---|
 | **21a** | **ADR-055** key-epoch retention window and crypto-shred fence | `min_retained_epoch`/`shredded_before_epoch` have zero occurrences; production admits by set membership (`kiseki-crypto/src/keys.rs:146`). Replacing that with an ordered window is a durability/format change, so it fits neither ADR-014 nor ADR-028. Depends on 20b for the hold-release input. Also closes **N7**: `check_shred_allowed` (`shred.rs:56`) is test-only while `api_keys_shred` (`admin_extra.rs:2933`) emits a force-override and returns 200. `Namespace.compliance_tags` (`namespace.rs:29`) is the ready-made input. | `~400 LOC + 10 unit + 2 BDD` |
 | **21b** | **ADR-056** binding-agnostic attestation seam | ADR-042 §2.4.2 specifies the *policy* completely, but `build-phases.md` phase 10 requires Slingshot+Cassini or RoCE **hardware**, so as specified `cxi_pre_decode_dos_admitted` is unwireable and un-BDD-testable in CI. ADR-056 adds `CxiAttestationEnvelope::decode_checked(bytes, &Limiter)` calling the kernel **before** postcard decode, hooked into the TCP-framed listener behind `KISEKI_NATIVE_ATTESTATION=on`. cxi inherits it when hardware arrives. | `~550 LOC + 12 unit + 2 BDD` |
-| **21c** | **ADR-054** shard and fragment migration during drain | ADR-053 §Consequences explicitly scopes data movement out. In scope per decision 5 — and it is what makes `migration_within_concurrency_cap` honestly wirable. Pre-wiring the cap against a loop that moves nothing is literally ADR-053's rejected alternative A. | `~1 200 LOC + 25 unit + 5 BDD + 2 e2e` |
+| **21c** | **ADR-054** shard and fragment migration during drain | ADR-035 §Consequences explicitly scopes data movement out. In scope per decision 5 — and it is what makes `migration_within_concurrency_cap` honestly wirable. Pre-wiring the cap against a loop that moves nothing is literally the rejected alternative A of the deleted ADR-053. | `~1 200 LOC + 25 unit + 5 BDD + 2 e2e` |
 | **21d** | **ADR-034** merge-admission scanner (completion, no new ADR) | Closes **N4**; wires `can_merge_adjacent_shards` and `combined_under_quarter_ceiling`. `merge.rs:110-138` checks adjacency + not-busy only; `check_merge_ratio` (`:275`) has zero production callers. Needs a per-shard throughput meter — `should_split_3d` concedes this today by passing literal `0, 0` at `split.rs:46-47`. | `~320 LOC + 6 unit + 2 BDD` |
 
 Amendments, not new ADRs: **ADR-042 rev** (name `ServerImpl` as the tiering enforcement

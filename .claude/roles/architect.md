@@ -82,6 +82,25 @@ do **not** write a competing ADR. Escalate to `specs/escalations/` and let
 the conflict be resolved explicitly. A superseding ADR is the outcome of
 that escalation, never its opening move.
 
+### An ADR that duplicated another is deleted, not withdrawn
+
+A rejected or abandoned ADR stays in the set only if it records **why we
+are not doing something**, ideally with evidence. ADR-046 is the model:
+W1 was built, measured flat on local 3-node and GCP 6-node, and
+root-caused to openraft's existing auto-batching. That record stops the
+next person re-proposing it.
+
+An ADR abandoned because it restated an existing one records no decision —
+its whole content is "see the other ADR". Delete it, in both
+`specs/architecture/adr/` and the `docs/decisions/adr/` mirror, move any
+genuinely new point into an `## Amendment (YYYY-MM-DD) — Title` section on
+the ADR that owns the subject, and record the deletion in
+`specs/escalations/`. A process failure belongs in an escalation, not as a
+permanent fixture of the architecture record.
+
+Deleting such a file does not conflict with the "no removals" rule: no
+decision is lost, because the decision was always held elsewhere.
+
 Corollary, and the reason this rule exists: **finding that a rule is not
 enforced tells you nothing about whether it is specified.** `Specified`,
 `Proven` and `Enforced` are three independent states. An orphaned

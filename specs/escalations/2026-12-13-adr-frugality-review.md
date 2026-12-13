@@ -6,7 +6,8 @@ enough already? be a bit more frugal here? otherwise we end up in the
 woods?"*
 **Severity**: MEDIUM — two ADRs re-decide what an `Accepted` ADR already
 decided
-**Status**: open — needs an architect's call on withdrawing two
+**Status**: **resolved** — ADR-052 and ADR-053 deleted 2026-12-13; their
+non-duplicate content moved into amendments to ADR-009 and ADR-035.
 
 ---
 
@@ -73,14 +74,21 @@ lifecycle. So 050 is genuinely new ground.
 **Caveat, and it is structural**: ADR-050 builds on ADR-049, which has
 been `Proposed` since 2026-06-02 and is unimplemented. Stacking a
 `Proposed` ADR on a `Proposed` ADR means neither has been reviewed against
-a shipped reality. Compounding it, the plan already records that
-`specs/architecture/adr/` contains **two ADR-049s** —
-`049-bdd-impact-survey.md` and
-`049-cluster-device-inventory-and-metadata-placement.md` — so "ADR-049's
-`DeviceEntry`" is ambiguous as written.
+a shipped reality. **A second correction to this review.** An earlier revision repeated the
+plan's claim that `specs/architecture/adr/` contains **two ADR-049s**.
+**It does not.** The directory holds 52 files with 52 distinct numbers and
+no duplicates. The only `049-bdd-impact-survey.md` lives in
+`.claude/worktrees/wf_a92b06f0-088-1/`, which is **gitignored**
+(`.gitignore:78`); the tracked file is
+`specs/implementation/adr-049-bdd-impact-survey.md`, an implementation
+document, not an ADR. The plan's hazard — "renumber or relocate first",
+listed as blocking 20a — was produced by a search that swept a gitignored
+worktree, and I propagated it without checking. **Nothing blocks 20a on
+numbering.**
 
-**Action**: keep, but resolve the duplicate-049 numbering before 20a, and
-decide whether ADR-049 is still the intended design before building on it.
+**Action**: keep. Strike the duplicate-049 item from the plan. Decide
+whether ADR-049 is still the intended design before building on it, since
+it has been `Proposed` and unimplemented since 2026-06-02.
 
 ### 057 — earns it on the emission half; §5 should cite ADR-018
 
@@ -101,6 +109,21 @@ and presented it as new. ADR-015 has no alerting section, so the
 
 **Action**: keep. Amend §5 to cite ADR-018:25 as the precedent for the two
 audiences, and scope §5's novelty to the delivery seam only.
+
+### Citation defects, with one correction to this review
+
+- **ADR-051** cites ADR-028 (external KMS), ADR-040 and ADR-044 — but not
+  **ADR-010**, the `Accepted` ADR that owns retention holds.
+- **ADR-057 §5** re-derives the two alert audiences **ADR-018:25 already
+  decided**.
+- **ADR-052** cites ADR-021, ADR-033/034 and ADR-040 — not ADR-009.
+- **ADR-053 did cite its owner, and an earlier revision of this file said
+  it did not.** Its Context line reads *"ADR-035 (node drain protocol —
+  **this ADR implements its §3**)"*. That is not a citation defect; it is
+  a self-description as an implementation plan, which strengthens the
+  deletion rather than weakening it. The claim that "052 and 053 cite
+  neither owner" was true of 052 only, and is corrected here rather than
+  removed.
 
 ### 052 — does not earn it
 
@@ -127,9 +150,9 @@ ADR-052 does contain one thing ADR-009 does not: the "is the consumer
 registered at all" conjunct, which Phase 19d handles by appending
 `audit_consumer_is_registered`. That is one paragraph, not a document.
 
-**Action**: **withdraw**. Fold the registered-consumer point into an
-ADR-009 amendment. Phase 20c keeps its implementation scope unchanged —
-the work is needed; the document is not.
+**Action**: **delete.** The registered-consumer point moved to **ADR-009
+Amendment (2026-12-13)**. Phase 20c keeps its implementation scope
+unchanged — the work is needed; the document is not.
 
 ### 053 — does not earn it
 
@@ -156,9 +179,10 @@ open question — "on the membership adapter, or a separate trait?" — was
 answered "on the adapter, keeps the dependency surface to one trait",
 which is a one-line call inside an existing interface.
 
-**Action**: **withdraw**. The catch-up-timeout decision (abort rather than
-operator override) is the one thing worth recording; it belongs in an
-ADR-035 amendment. Phase 20d keeps its implementation scope unchanged.
+**Action**: **delete.** The two genuinely new points — the catch-up
+timeout **aborts** rather than promoting, and `replication_progress` on
+the adapter — moved to **ADR-035 Amendment (2026-12-13)**. Phase 20d
+keeps its implementation scope unchanged.
 
 ## The pattern, which is the actual finding
 
@@ -221,15 +245,14 @@ protocol.
 
 ## What is asked
 
-1. **Withdraw ADR-052 and ADR-053.** Mark them `Withdrawn` with a pointer
-   to ADR-009 and ADR-035 respectively, rather than deleting — the
-   analysis in them is useful and the implementation phases still need it.
-   Per the standing "no removals" rule, withdrawal is a status change, not
-   a deletion.
-2. **Amend ADR-009** (registered-consumer conjunct) and **ADR-035**
-   (catch-up timeout aborts; the `replication_progress` query), in the
-   same manner as the ADR-042 and ADR-031 revs already planned in Phase
-   21.
+1. ~~Withdraw ADR-052 and ADR-053 in place.~~ **Done, but as deletion
+   rather than withdrawal** — see "Tombstones" below. Both files removed
+   from `specs/architecture/adr/` and the `docs/decisions/adr/` mirror.
+2. **Done: ADR-009 and ADR-035 amended** — the registered-consumer
+   fail-open gap, and the `replication_progress` query plus
+   abort-on-timeout, following the existing
+   `## Amendment (YYYY-MM-DD) — Title` convention used three times in
+   ADR-024/ADR-049.
 3. **Add the missing citations**: ADR-051 → ADR-010, ADR-057 §5 →
    ADR-018:25.
 4. **Resolve the duplicate ADR-049** before 20a, per the plan's existing
@@ -247,3 +270,35 @@ Five ADRs, those added since 2026-12-11. The other 49 were not reviewed
 for redundancy against each other. Nothing here claims the *work* in any
 of the five is unnecessary — all five describe real gaps, and the two
 withdrawals leave Phase 20c's and 20d's implementation scope untouched.
+
+---
+
+## Tombstones: when a non-standing ADR earns its place
+
+The first version of this change marked ADR-052 and ADR-053 `❌ WITHDRAWN`
+in place, following ADR-046's precedent. That was wrong, and the
+distinction is worth keeping:
+
+> *"if there is a conclusive decision, on why we aren't doing something, it
+> earns its keep. if we 'didn't look correctly and duplicated shit', is not
+> a valid reason to keep it"*
+
+**ADR-046 earns its place** as a rejected-decision record because it holds
+a conclusive negative result with evidence: W1 was built, measured flat on
+local 3-node and GCP 6-node, and root-caused — openraft already
+auto-batches concurrent `client_write`s, and the consensus round is ~1 ms
+rather than the 30-45 ms the design assumed. That record stops the next
+person re-proposing it. It is knowledge.
+
+**ADR-052 and ADR-053 held no such thing.** They were not decisions
+rejected on their merits; they were restatements written because nobody
+grepped the ADR titles. Keeping them as tombstones would preserve a
+research failure, not a decision — two documents whose entire content is
+"see ADR-009" and "see ADR-035", padding the set that frugality is
+supposed to protect.
+
+**The rule**: a rejected or abandoned ADR stays only if it records *why we
+are not doing something*, ideally with evidence. An ADR abandoned because
+it duplicated an existing one is deleted, and the deletion is recorded
+here — in an escalation, which is the right home for a process failure —
+not as a permanent fixture of the architecture record.
