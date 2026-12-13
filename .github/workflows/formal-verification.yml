@@ -6,24 +6,32 @@ on:
   # `[profile.release] overflow-checks = true` would invalidate all 24
   # receipts' recorded configuration without touching crates/ or
   # verification/ — i.e. without re-running a single proof.
+  # Unfiltered for the same reason as `pull_request` below: the omitted
+  # specs/features/** path meant a direct push of a .feature file skipped the
+  # unbound-steps gate on `main` itself, so main's history was not continuously
+  # verified either.
   push:
     branches: [main]
-    paths:
-      - "crates/**"
-      - "verification/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - ".github/workflows/formal-verification.yml"
+  # Deliberately NOT path-filtered. Every job here is a required status check
+  # on ruleset `main-2`, and a required check that is filtered out of a PR does
+  # not pass by default -- it never reports, so GitHub holds it at "Expected"
+  # and the PR is BLOCKED permanently. That is the #306 deadlock; see
+  # specs/escalations/2026-12-13-proof-gates-do-not-gate.md.
+  #
+  # The filter was also wrong on its own terms. verification/unbound-steps.py
+  # reads specs/features/*.feature, which the allowlist omitted, so a
+  # .feature-only edit changed that gate's answer without running it:
+  # dropping one scenario block from specs/features/log.feature moved the gate
+  # from OK (1877 unreachable) to FAIL (1882), on neither trigger. The failure
+  # would surface on the next PR that happened to touch crates/, attributed to
+  # an innocent change.
+  #
+  # Cost: a docs-only PR now pays the proof replay (~9-13 min). On a PR that
+  # touches crates/ the cost is zero -- this workflow already ran there, in
+  # parallel with ci.yml; requiring it changes only whether a red proof can be
+  # merged past, which until now it could.
   pull_request:
     branches: [main]
-    paths:
-      - "crates/**"
-      - "verification/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - ".github/workflows/formal-verification.yml"
   workflow_dispatch:
 
 concurrency:
