@@ -69,7 +69,7 @@ real multi-node clusters via `ClusterHarness`
 binaries; in-memory stores remain in the single-node and domain step
 files, and Phase 18f found fabricated depth witnesses among them.
 
-Workspace tests: **2,841** in Tier 1, plus **28** `#[ignore = "slow:…"]`
+Workspace tests: **2,841** in Tier 1, plus **29** `#[ignore = "slow:…"]`
 added in Tier 2 (was 23 until 2026-12-13: `47d21d7` added the CPU and heap
 drain probes and demoted the load-sensitive journal-mutex contention gate
 out of Tier 1; then the shard-count scaling sweep and the demoted fsync
