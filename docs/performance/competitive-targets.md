@@ -392,10 +392,16 @@ Reading the table top-to-bottom on the targets column:
 - **Aggregate write — 5.2 GB/s @ EC-4+2** → **1.5× better than Ceph
   (R-3)**, close to VAST-without-Optane, beats Lustre-with-durability
   (which on GCP would be ~1 GB/s).
-- **Small-file IOPS — 360 k op/s** → **2–4× better than VAST,
-  ~30× better than Ceph, ~3–5× better than Lustre.** This is the
-  ADR-042 + ADR-047 design point — the leaderless decoupled-ack
-  write path is what targets this delta.
+- ~~**Small-file IOPS — 360 k op/s** → **2–4× better than VAST,
+  ~30× better than Ceph, ~3–5× better than Lustre.**~~ **The 360 k
+  derivation was RETRACTED 2026-06-11** (hostile audit, GH #226 — see
+  [`targets.md`](targets.md) §360k-retraction); the table above already
+  strikes it, this paragraph had not caught up. **Read instead:
+  small-file write IOPS — 100–200 k, conditional.** At the audited
+  budget's midpoint that is still ~1× VAST's floor, ~10× Ceph, and
+  below Lustre's ceiling — a materially weaker claim than the one struck
+  above. The ADR-042 + ADR-047 design point stands as the *mechanism*;
+  the number it was quoted with does not.
 - **Write latency p99 — 5 ms** → matches Ceph 4 KB write, beats
   Lustre under MDS load, loses to VAST-with-Optane (sub-1 ms) but
   matches VAST-without-Optane.
@@ -412,13 +418,26 @@ sweeps, P1–P4, the fan/committer roadmap, the #256 O(N²) overlay fix,
   design promise today.
 - **4 KB write IOPS: 23.7 k aggregate** — **beats Ceph's entire band
   for the first time**; below Lustre's floor and ~half VAST's floor.
+  *(Three write figures circulate for this week and they are not the
+  same measurement: **22 275 op/s** = 2026-06-10 reference cell, main
+  `41b23b5`, conn1/conc64 × 3 clients, cold throwaway namespace;
+  **23.7 k** = this section, 2026-06-11; **27.9 k fresh / 15.1 k at
+  3.8 M objects** = the table above, 2026-06-11 post-#256/#255, main
+  `896433a`, 18-shard. Quote one with its date, shape and commit — never
+  the bare number.)*
   Cumulative ×97 since the May matrix, ×2.4 since the June-10
   baseline (day-normalized ×3.0 vs the 10 k calibration reference).
 - **The remaining write gap is architectural, not implementational.**
   Per-op ack costs one intent-quorum network round (~8 ms blocking at
-  saturation, conc64 closed-loop); levers since June 10 each measured
+  saturation, conc64 closed-loop — on GCP `c3-standard-22-lssd`; the
+  per-fan decomposition of the same path names **two** binders,
+  `intent_fan_inner` ≡ `pif.total` **12.0 ms** and `composition_record`
+  **13.5 ms**, with everything else in microseconds); levers since June 10 each measured
   ×1.3–1.4 against ×2 projections — the signature of a latency-bound
-  path. Reaching the 360 k design point (and the ~5 ms p99 goal)
+  path. Reaching ~~the 360 k design point~~ **the audited 100–200 k
+  conditional budget that replaced it** (the 360 k derivation was
+  retracted the same week — [`targets.md`](targets.md)
+  §360k-retraction) and the ~5 ms p99 goal
   requires changing the unit of consensus at the ingress boundary
   (batched quorum rounds with per-op acks riding the batch) — an
   ADR-grade design decision, tracked as the successor to the #226

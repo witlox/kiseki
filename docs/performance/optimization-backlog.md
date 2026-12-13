@@ -5,6 +5,24 @@ shipped. Captured here so if a future change lands in the same code
 path, the relevant items can be picked up at the same time without a
 fresh investigation.
 
+> ## ⚠ Hardware and date, because this whole file is one profile
+>
+> **Every number in this file comes from the 2026-05-05 in-process
+> `kiseki-profile` spike on a single dev workstation (16 cores, no
+> network, no quorum, no replication).** None of it was measured on a
+> cluster. In-process op/s from this spike are not comparable to the
+> GCP `default` numbers in [`README.md`](README.md) — different
+> hardware, different path, different units of work.
+>
+> **Re-checked 2026-12-13: B1's premise is false against the code, and
+> the ranking claim built on it is superseded.** See the note on B1
+> below. The current write-path binders are `intent_fan_inner` 12.0 ms
+> and `composition_record` 13.5 ms (2026-06-10, GCP `default`) — neither
+> is a B-item, and every remaining B-item is a sub-millisecond
+> micro-optimisation against a path whose binders are measured in
+> milliseconds. **Treat this file as a parked micro-optimisation list,
+> not as a perf plan.**
+
 Cross-reference: `docs/performance/README.md` (top-level perf state,
 post-spike numbers) and the analyst handoff at
 `specs/escalations/2026-05-05-analyst-handoff-adr-042-native-gateway.md`.
@@ -27,27 +45,52 @@ For context — what's already in the tree and what gain it carried:
 | S10 | Removed `#[tracing::instrument]` from `write` / `read` / `delete` hot-path methods. Phase histograms cover the observability surface; per-call span machinery was a measurable per-op cost on the in-process flamegraph. Was B3. | kiseki-gateway | <5 % per-call CPU |
 | S11 | Dropped eager-format `tracing::debug!` calls from per-PUT and per-chunk hot paths (`?chunk_id` in pieces loop, `entry`/`success` markers, `composition created (pre-Raft)`). `tracing::warn!` paths preserved. Was B9. | kiseki-gateway | <2 % per-call CPU |
 
-End state: PUT 20 089 op/s → **82 k op/s** (4× lift, **1.53× read/write ratio** — at the user's 1.5× target).
+End state: PUT 20 089 op/s → **82 k op/s** (4× lift, **1.53× read/write ratio** — at the user's 1.5× target). *In-process, single dev workstation, 2026-05-05.* (Item 3 under "What to do with this backlog" quotes **1.74×** for the same spike — one of the two is a typo and the spike log would have to settle it; the ratio on real hardware is neither: 296.8 k GET / 22.3 k PUT ≈ **13×** on GCP `default`, 2026-06-10.)
 
 ## Not shipped — performance backlog
 
 If a future change touches any of these areas, consider also picking up
 the corresponding item below.
 
-### B1 (largest remaining lift) — `CompositionStore` HashMap → DashMap
+### B1 ~~(largest remaining lift)~~ — `CompositionStore` HashMap → DashMap · ⚠️ **PREMISE FALSE; effectively superseded**
+
+> **Checked 2026-12-13.** The "single Mutex-protected HashMap" this item
+> is built on no longer exists. `CompositionStore` carries sharded
+> `name_locks: Box<[parking_lot::Mutex<()>; NAME_LOCK_SHARDS]>` and
+> `id_locks: Box<[parking_lot::Mutex<()>; ID_LOCK_SHARDS]>`
+> (`crates/kiseki-composition/src/composition.rs:838,846`, constructed at
+> `:1100-1107`, taken per-operation at `:1305,1410,1573,1770,1868,…`),
+> plus an `RwLock` namespace map and an LRU read-cache. `roadmap.md`'s
+> 2026-05-28 code audit reached the same conclusion independently.
+>
+> **What remains is not shardable**: the I-CP1-mandated single fjall
+> write batch (`last_applied_seq` + state changes atomic —
+> `crates/kiseki-composition/src/persistent/fjall.rs:583,675-678`) cannot
+> be sharded away without breaking crash-consistency.
+>
+> **And the live cost in this area is a different one.** The measured
+> 13.5 ms `composition_record` binder is characterised in
+> [`specs/escalations/2026-08-27-write-path-to-half-read.md`](../../specs/escalations/2026-08-27-write-path-to-half-read.md)
+> as *fjall journal-mutex contention on the shared SmallObjectStore
+> Database under ingress load* (#200-class), and the named lever is **KV
+> separation / sharding the small-object store into N Databases** — a
+> storage-layout change, not a map swap. Do not pick up B1 expecting to
+> move that number.
 
 **Where**: `kiseki-composition::composition::CompositionStore` (the
 `HashMap<CompositionId, Composition>` and the `name_index` map).
 
-**Why**: The post-spike flamegraph shows ~30 % of PUT-path CPU is in
+**Why** (2026-05-05 reading, premise since falsified): The post-spike
+flamegraph shows ~30 % of PUT-path CPU is in
 `CompositionStore::create` + downstream HashMap insert. With 16
 concurrent writers on a single Mutex-protected HashMap, all inserts
 serialize even though the keys never collide (composition_ids are
 fresh UUIDs). A sharded HashMap (`DashMap` or per-shard `RwLock<HashMap>`)
 lets parallel inserts proceed.
 
-**Expected lift**: +30 % on PUT under contention; pushes us through
-100 k op/s in-process floor.
+**Expected lift**: ~~+30 % on PUT under contention; pushes us through
+100 k op/s in-process floor.~~ Unknown — the sharding it proposes is
+already present in a different form.
 
 **Effort**: 1 day. **Risk**: Medium.
 
@@ -55,12 +98,14 @@ lets parallel inserts proceed.
 - DashMap's API differs from HashMap in subtle places (e.g. iteration
   doesn't lock the whole map; entry-API guards have different
   drop-order semantics). Every call site needs review.
-- The persistent backend (redb-backed `PersistentRedbStorage` from
-  ADR-040 rev 3) sits *behind* the in-memory `CompositionStore` and
-  has its own write-behind queue. The DashMap change is at the
-  `MemoryStorage` layer; the persistent layer's overlay (also a
-  `parking_lot::RwLock<HashMap>`) is a separate target — it could
-  benefit from the same change.
+- The persistent backend (fjall-backed `FjallStorage`, ADR-040 with the
+  ADR-022 rev-2 engine swap — `kiseki-composition::persistent::fjall`)
+  sits *behind* the in-memory `CompositionStore`. The DashMap change is
+  at the `MemoryStorage` layer. **The two follow-on targets this bullet
+  named are gone**: `FjallStorage` carries no write-behind queue (fjall
+  batches natively; `persistent/fjall.rs:35-40`) and no
+  `parking_lot::RwLock<HashMap>` overlay — the struct is five keyspaces
+  plus a `sync_per_write` flag (`persistent/fjall.rs:143-170`).
 - The hydrator's `apply_hydration_batch` (`kiseki-composition::hydrator`)
   takes the composition mutex and applies a batch atomically. Sharding
   changes "atomic batch" semantics to "atomic per-key with eventual
@@ -94,7 +139,12 @@ The `crossbeam-utils::CachePadded` wrapper is the canonical fix.
 
 Removed from `write` / `read` / `delete` on `InMemoryGateway`. Multipart and admin methods retain instrumentation since their per-op cost dominates the span overhead. **Persistent-store methods cleared 2026-05-28** — `ChunkStore::{read_chunk,write_chunk}` and `ClusteredChunkStore::{read_chunk_ec,write_chunk_ec}` carried `#[instrument]` + per-op `debug!` on the per-chunk read/write path *every protocol funnels through* (the GET fast path especially). Since no `release_max_level_*` cap is set, disabled callsites still cost the runtime level-check + icache footprint; span machinery is the heaviest. `warn!`/`error!` preserved.
 
-### B4 — Pre-allocate Vec capacities on the write path
+### B4 — Pre-allocate Vec capacities on the write path · ⚠️ **largely a no-op**
+
+> `roadmap.md`'s 2026-05-28 code audit found the cited allocation
+> (`landed.iter().map().collect()`) already pre-sizes via `size_hint`.
+> Expected lift was already "<2 %"; the real figure is nearer zero.
+
 
 **Where**: `InMemoryGateway::write` — `let mut landed: Vec<ChunkLanded>`
 is `with_capacity(pieces_len)`, but other allocations
@@ -129,18 +179,19 @@ Side benefit: the conditional check is now race-free against concurrent writers 
 
 ### B8 — Composition record encoding lazy on persistent backend
 
-**Where**: `kiseki-composition::persistent::redb::PersistentRedbStorage::put`
-(and the write-behind queue's `commit_snapshot_to_redb`).
+**Where**: `kiseki-composition::persistent::fjall::FjallStorage::put`
+(`persistent/fjall.rs:327`). The write-behind queue this item's second
+target named (`commit_snapshot_to_redb`) no longer exists — the ADR-022
+rev-2 fjall backend batches natively instead.
 
-**Why**: Every put encodes the `Composition` via `postcard::to_stdvec`.
-With write-behind enabled, this encoding happens in the drainer task,
-off the hot path. With write-behind disabled (the per-write-fsync
-default), it's on the hot path. The drainer path is fine; the inline
-path could amortize the encoding by batching multiple puts in one
-encode pass.
+**Why**: Every put encodes the `Composition` via `encode_composition`
+(a 1-byte version prefix + `postcard::to_stdvec`,
+`persistent/encoding.rs:19-22`) before the keyspace insert, so the
+encode sits inline on the write path. It could be amortized by batching
+multiple puts in one encode pass.
 
-**Expected lift**: only relevant when write-behind is disabled.
-Marginal otherwise.
+**Expected lift**: Marginal — with the write-behind drainer gone there
+is no longer an "off the hot path" variant to compare against.
 
 **Effort**: 0.5 day. **Risk**: Low.
 
@@ -175,11 +226,17 @@ be eliminated.
 2. **If a future perf measurement shows a specific hot frame** that
    matches one of these areas, the entry has the proposed fix and
    risk profile already worked out — saves the investigation step.
-3. **B1 (DashMap) is the only entry that meaningfully improves the
+3. ~~**B1 (DashMap) is the only entry that meaningfully improves the
    1.74× read/write ratio** toward the WekaFS-class 1× target. The
    rest are micro-optimizations that compound but don't change the
    shape of the curve. If WekaFS-parity becomes a hard target, B1 is
-   the first ADR-grade follow-up.
+   the first ADR-grade follow-up.~~ **STALE on three counts** (checked
+   2026-12-13): B1's premise is false (see its note above); the ratio
+   quoted here (1.74×) contradicts the 1.53× recorded for the same
+   spike twenty lines up; and the real read/write ratio on cluster
+   hardware is ~13× (296.8 k GET / 22.3 k PUT, 2026-06-10), which no
+   entry in this file addresses. The ADR-grade follow-up that actually
+   exists is **ADR-047**, not a map swap.
 4. **B5 (DEK cache)** is captured separately in the architect handoff
    for ADR-042 because it requires its own security-review-grade ADR.
 

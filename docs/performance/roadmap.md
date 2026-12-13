@@ -11,6 +11,47 @@ Baseline measurements are the 2026-05-28 `default` matrix (RUN 3) —
 6 × `c3-standard-22-lssd` + 3 clients, EC-4+2,
 [`specs/performance/2026-05-28-gcp-matrix.md`](../../specs/performance/2026-05-28-gcp-matrix.md).
 
+> ## ⚠ READ THIS BEFORE ACTING ON ANYTHING BELOW (added 2026-12-13)
+>
+> **This document's baseline is 2026-05-28. The write path was
+> re-measured eleven times after that, most recently 2026-06-10, and the
+> bottleneck named in the TL;DR is no longer the bottleneck.** Sections
+> below that were written against the May baseline are individually
+> marked; where a section is unmarked and quotes a May number, treat the
+> number as history, not state.
+>
+> **Current measured state** — 2026-06-10, `default` profile
+> (6 × `c3-standard-22-lssd` + 3 × `c3-standard-22`, europe-west1-b),
+> main `41b23b5`, 1.03 M ingress ops
+> ([`specs/performance/2026-06-10-gcp-p123-validation.md`](../../specs/performance/2026-06-10-gcp-p123-validation.md)):
+>
+> | | Measured | vs. this doc's May baseline |
+> |---|---:|---|
+> | PUT ceiling (4 KiB, conn1 × 3) | **22 275 op/s** · p99 132 ms | 243 op/s → ×92 |
+> | GET (get-heavy, conn1/conc16 × 3) | **296 808 op/s** · p99 ~240 µs | 23 k op/s → ×13 |
+>
+> **The two current binders** (per
+> [`specs/escalations/2026-08-27-write-path-to-half-read.md`](../../specs/escalations/2026-08-27-write-path-to-half-read.md)):
+> `intent_fan_inner` ≡ `pif.total` at **12.0 ms** and
+> `composition_record` at **13.5 ms**. Everything else on the put path is
+> microseconds (`inline_cache_insert` 7.3 µs, `encrypt` 8.1 µs,
+> `sm.append_delta_inner` 0.43 µs, `chunk_fan_inner` 0.07 µs on the
+> inline path). **Any sentence below naming a different current
+> bottleneck — the Raft round, log fsync, the chunk fan, the hydrator —
+> is history.**
+>
+> **The tracked redesign is ADR-047 (decoupled write ack), not ADR-046.**
+> ADR-046 is the project's one Rejected ADR. ADR-047 is assessed in the
+> 2026-08-27 escalation as the right shape but **not buildable as
+> specified** (four Critical + three High findings), and at risk of W6's
+> fate because removing the 12.0 ms forward leaves the 13.5 ms journal.
+>
+> **Millisecond figures in this doc are not interchangeable across
+> hardware.** A durability barrier measures **5.0–8.7 ms** on a consumer
+> NVMe (AMD Ryzen 7 6800H / ext4 / Crucial CT1000P3PSSD8, measured
+> 2026-12-13) and **~1 ms class** on GCP c3 local NVMe. Any figure below
+> that does not name its device cannot be compared to one that does.
+
 > Honest framing (per the project's perf-reporting posture): the
 > minimal target is the `targets.md` derived number — `min(NIC, storage,
 > CPU, fabric) ÷ replication`. The "ideal" is that number at full
@@ -21,17 +62,35 @@ Baseline measurements are the 2026-05-28 `default` matrix (RUN 3) —
 
 ## TL;DR
 
+> ⚠️ **The whole of this TL;DR is the 2026-06-01 state.** Every figure in
+> it has been superseded by the 2026-06-10 measurement in the banner
+> above (PUT 22 275 op/s, GET 296 808 op/s, binders `pif.total` 12.0 ms /
+> `composition_record` 13.5 ms). It is kept because the three
+> *falsifications* it records — no stacked off-CPU wait, no 41 ms
+> route-to-leader headroom, W1 rejected — are still true and still worth
+> not re-deriving. Read it as a ledger of what was ruled out, not as a
+> description of the system.
+
 **Writes top out at ~250 op/s · ~15 MB/s aggregate** on the 6-node run
 (vs derived targets 5.2 GB/s S3 / 10 GB/s pNFS / 360 k op/s native);
 reads scale (23 k op/s · 1.4 GiB/s).
+*(2026-05-28 RUN 3. Superseded: 22 275 op/s PUT / 296 808 op/s GET on
+2026-06-10. The 360 k native target was retracted 2026-06-11 — see
+[`targets.md`](targets.md) §360k-retraction.)*
 
 **2026-06-01 — three GCP passes settled the "where's the time"
 question** (this supersedes both the "stacked off-CPU wait of unknown
 mechanism" and the "client-side route-to-leader saves 41 ms" framings
 that lived in earlier revisions of this doc — both were wrong):
 
-> **The per-write floor under aggregate load is ~8 ms.** That's
-> ~3-4 ms fjall WAL fsync + ~3-4 ms quorum-replication RTT.
+> **The per-write floor under aggregate load is ~8 ms.** ~~That's
+> ~3-4 ms fjall WAL fsync + ~3-4 ms quorum-replication RTT.~~
+> **The apportionment is withdrawn** — see "Three corrections this
+> forces" §1 below. The 8.1 ms wall was measured on GCP
+> `c3-standard-22-lssd`; the 3–4 ms fsync half was never measured on
+> that hardware, and on the one device where a barrier *has* been timed
+> (consumer NVMe) it costs 5.0–8.7 ms — at or above the entire floor.
+> Do not restate the 3–4 ms split.
 > Under-loaded clusters look slower (12 ms mean at 1 client / 16 conc)
 > because each openraft AppendEntries round amortises over too few
 > entries. Optimally-loaded clusters approach the 8 ms floor — proven
@@ -66,7 +125,10 @@ coalescing adds nothing against a 1 ms round. Reverted; ADR-046 kept
 as a rejected record.
 
 > ⚠️ **SUPERSEDED by W6 (Pass 4, the same day) — read `### W6` below
-> before acting on the next paragraph.** Log fsync coalescing was
+> before acting on the next THREE paragraphs** (the "actual
+> multi-protocol lever" claim, the "Expected lift" projection, and the
+> "Path to target" plan: all three rest on the same falsified
+> hypothesis). Log fsync coalescing was
 > **built (PR #152, merged), measured on GCP, and REJECTED**: server
 > floor 8.1 → 8.2 ms, p50 3.95 → 3.89 ms. The fsync wait is *parallel*
 > to `chunks.write_chunk` and the AE replication RTT inside the
@@ -74,8 +136,8 @@ as a rejected record.
 > changes nothing. This document was read top-down on 2026-12-13 and
 > produced the wrong recommendation because this notice was not here.
 
-**The actual multi-protocol lever is log group-commit / fsync
-coalescing.** Pass 1's off-CPU profile under sustained load: 12.2 %
+~~**The actual multi-protocol lever is log group-commit / fsync
+coalescing.**~~ **FALSIFIED — see `### W6`.** Pass 1's off-CPU profile under sustained load: 12.2 %
 of all sched-switch events were `kiseki-committer` in D state
 (uninterruptible kernel wait on local NVMe fsync completion). Each
 shard has its own `fjall::Database` today → each shard's per-AE-round
@@ -86,16 +148,24 @@ because all of NFS / S3 / pNFS / native / FUSE land on the same
 `emit_chunk_and_delta` → openraft `client_write` →
 `FjallRaftLogStore::append` path.
 
-Expected lift: 8 ms server floor → ~3 ms (replication RTT alone with
+~~Expected lift: 8 ms server floor → ~3 ms (replication RTT alone with
 fsync ~1 ms inside the same window). 5–8 ms p50 → ~2 ms p50. p99 75 ms
-→ ~10-15 ms. **All protocols benefit by the same factor.**
+→ ~10-15 ms. **All protocols benefit by the same factor.**~~
+**NOT OBSERVED.** Measured on GCP the same day: floor 8.1 → 8.2 ms,
+p50 3.95 → 3.89 ms, p99 108 → 93 ms. See the W6 table below.
 
-**Path to target:** log group-commit (fixes the fsync floor for all
+~~**Path to target:** log group-commit (fixes the fsync floor for all
 protocols) + concurrency × shards (already pipelined via openraft's
 batching). Per-write floor with group-commit ≈ ~3 ms → 6 shards × ~30
 conc × 6 nodes / 3 ms ≈ 360 k aggregate, matching the ADR-042 §14
-native target without consensus changes. Tracked at the "Write fix
-plan" section below.
+native target without consensus changes.~~ **WITHDRAWN on two counts:**
+the group-commit premise was falsified (W6), and the 360 k arithmetic
+itself was retracted by the 2026-06-11 hostile audit (GH #226) — the
+60 k/node figure it multiplies is ADR-042 §14's single-host number with
+no quorum and no replication. The audited budget is **100–200 k,
+conditional**; see [`targets.md`](targets.md) §360k-retraction. The live
+path to target is the ADR-047 sequencing in
+[`specs/escalations/2026-08-27-write-path-to-half-read.md`](../../specs/escalations/2026-08-27-write-path-to-half-read.md) §6.
 
 ---
 
@@ -121,7 +191,25 @@ aggregate concurrency.
 
 ---
 
-## Where each protocol stands (6-node `default`)
+## Where each protocol stands (6-node `default`) — **as of 2026-05-28; the write rows are superseded**
+
+> **Every cell below is RUN 3 (2026-05-28, 6 × `c3-standard-22-lssd` +
+> 3 × `c3-standard-22`, EC-4+2).** The native-PUT and native-GET rows
+> are superseded by 2026-06-10 (22 275 op/s PUT / 296 808 op/s GET) —
+> the "Gap" and "Bound by" columns for those two rows are wrong by ~2
+> orders. The S3 / NFS / pNFS / FUSE rows have **not been re-measured
+> since May**; they are the oldest live numbers in this directory and
+> the June write-path campaign (~25 merged perf PRs) should have moved
+> them substantially. Treat the bulk rows as *unknown*, not as *low*.
+> `competitive-targets.md` marks the same cells *stale (May)* for this
+> reason.
+>
+> The **"Minimal target" column is also stale for the native rows**: the
+> 360 k op/s figure was retracted on 2026-06-11 and replaced with
+> **100–200 k, conditional** ([`targets.md`](targets.md)
+> §360k-retraction). The "~1500×" gap in the native-PUT row is therefore
+> wrong twice over — wrong measurement and wrong target. The honest
+> current figure is **22 275 measured vs 100–200 k budgeted ≈ 5–9×**.
 
 | Protocol / op | Measured (RUN 3) | Minimal target | Gap | Bound by |
 |---|---:|---:|---:|---|
@@ -147,7 +235,25 @@ the per-object commit tax that crushes the small-object aggregate.
 
 ---
 
-## The write critical path (diagnosis)
+## The write critical path (diagnosis) — **SUPERSEDED (2026-05-28 reading)**
+
+> ⚠️ **Three of the four steps below are wrong as a description of the
+> code today, and the fourth is mis-ranked.** Kept as the record of what
+> the May reading said, because two of the errors are instructive.
+>
+> - Step 1's line reference is stale: `mem_gateway.rs:2346` is now shard
+>   routing, not `chunks.write_chunk` (`wc -l` on that file is 4 871).
+>   The chunk fan is now timed directly as `chunk_fan_inner` and measured
+>   **0.07 µs** on the inline path (2026-06-10).
+> - Step 3's "~30–45 ms RTT. One Raft entry per write. No batching, no
+>   pipelining, no coalescing" is contradicted by this document's own
+>   code audit two sections down: openraft batches at
+>   `max_payload_entries: 300` and the round is **~1 ms**.
+> - Step 4's forward hop is the one item that survived — it is now the
+>   main suspect *inside* `pif.total` (12.0 ms), unresolved pending the
+>   `pif.*` sub-span decomposition.
+> - The current decomposition is the per-fan one, not this trace: see the
+>   banner at the top of this file.
 
 Traced through `mem_gateway::write` → `log_bridge` →
 `append_forwarder` → `openraft_store`:
@@ -172,6 +278,35 @@ target.
 ---
 
 ## Write fix plan (prioritised)
+
+### ⚠ Wn numbering: two incompatible series, and W8–W12 are not in this doc
+
+There are **two** W-series in the project and they collide. Checked
+2026-12-13 against `specs/performance/*.md` and `gh issue view`:
+
+| Label | This doc's fix plan | The dated snapshot record | Disposition |
+|---|---|---|---|
+| W1 | batched/pipelined Raft commit (#126, ADR-046) | — | **BUILT and REJECTED** 2026-05-29 (`3fd8cc8`, reverted; retraction `92e5c5a`). ADR-046 is the project's one Rejected ADR. |
+| W2 | distributed shard leaders (#99/#111/#114) | — | **LANDED.** All three issues CLOSED 2026-05-27. |
+| W3 | hydrator throughput (#133) | — | **NEVER BUILT as specified; premise withdrawn.** #133 still OPEN, but this doc's own §"What getting there looks like" item 2 concludes the ~50 deltas/s was the hydrator keeping pace with a commit-bound write rate, not a hydrator defect. `KISEKI_HYDRATOR_BATCH` default was raised 1000 → 4000 in `2d3e84f` (#231) — a different fix than the one W3 proposed. |
+| W4 | per-chunk fsync → group commit | — | **NEVER BUILT; largely obsolete.** Folded into #126. `chunk_fan_inner` measures 0.07 µs on the inline path (2026-06-10); W4's "~5–10 ms/chunk" can only apply to multi-chunk (>64 MiB) objects, which have not been re-measured. |
+| W5 | ForwardToLeader WARN→DEBUG (#123) | — | **LANDED** 2026-05-31, PR #149. #123 CLOSED. Signal clarity, not a perf lever. |
+| W6 | log fsync coalescing (#151 / PR #152) | — | **BUILT, MERGED, MEASURED, REJECTED** at production parameters. Code stays, gated off. #151 CLOSED, #152 MERGED. |
+| W7 | forward-path decomposition (profile pass) | **batch `remove_seqs`** (different item!) | *This doc's* W7: **NEVER RUN.** *The snapshot series'* W7: **LANDED** (PR #170). |
+| W8 | — | batched Raft commit (= this doc's W1, renumbered) | **RULED OUT** — "Raft already batches" (`2026-06-02-gcp-w11-pending-index.md:112`). |
+| W9 | — | `raft_transport_rpc{op=unknown}` label cleanup (#167) | **LANDED** with W7 (PR #170). |
+| W11 | — | in-memory pending-index mirror (PR #171) | **LANDED.** PUT 6 603 → 7 382 op/s. |
+| W12 | — | intent-fan coalescing (PR #172) | **LANDED, UNDER-DELIVERED.** +9 % PUT against a predicted 2–3×. |
+
+**W10 does not appear in either series** — searched
+`grep -rn 'W10' specs/performance docs/performance`: no hits. Either it
+was never assigned or it was assigned in conversation and never
+recorded.
+
+**Do not add a W13.** The numbering is now ambiguous enough that a new
+entry would compound it; track new write-path work by GH issue and ADR,
+which is what the June campaign actually did (#226, #253, #255, #256,
+#267, #269 — none of them carry a W).
 
 ### W1 — Batched / pipelined Raft commit · **#126** — ❌ REJECTED (2026-05-29)
 **Built (ADR-046, R+R+1) and reverted.** openraft already auto-batches
@@ -208,7 +343,18 @@ already parallelises writes across shards — verified live (6 leaders,
 one per node). This is the multiplier W1 batches *within*. Keep it; it's
 why aggregate isn't worse. **No further work**, but note W4.
 
-### W3 — Hydrator throughput (F-1) · **#133**
+### W3 — Hydrator throughput (F-1) · **#133** — ⚠️ PREMISE WITHDRAWN, never built
+> The ~50 deltas/s figure is the hydrator *keeping pace with a
+> commit-bound write rate*, not a hydrator ceiling — see §"What getting
+> there looks like" item 2 below, which measured 5 k deltas drained in
+> 0.03 s (~166 k/s) in-memory. #133 is still OPEN on the tracker. What
+> actually landed in this area is `2d3e84f` (#231), raising
+> `KISEKI_HYDRATOR_BATCH` 1000 → 4000 and making it env-tunable
+> (`crates/kiseki-composition/src/hydrator.rs:180-231`) — not the
+> per-delta apply-cost fix W3 proposes. The live hydrator concern is
+> **#261** (GET availability collapses during deep hydration backlog),
+> which is a different failure mode.
+
 The composition hydrator applies ~50 deltas/s under burst vs a ~10 k/s
 theoretical ceiling (200× under) — its RED SLA test
 `hydrator_drains_5k_delta_burst_within_5s` pins this. Under sustained
@@ -219,7 +365,14 @@ per-delta apply cost (lock contention / per-delta decode) in
 - **Expected lift:** removes the sustained-write ceiling + the p99 tail;
   no steady-state op/s change on its own.
 
-### W4 — Per-chunk fsync → group commit · folded into #126
+### W4 — Per-chunk fsync → group commit · folded into #126 — ⚠️ never built; scope now narrow
+> `chunk_fan_inner` measured **0.07 µs** on the inline path (2026-06-10,
+> 1.03 M ops) — the chunk fan is not on the critical path for small
+> objects at all. W4 can only matter for multi-chunk (>64 MiB) objects,
+> which have not been measured since May. Treat as a parked hypothesis
+> scoped to bulk writes, not as pending write-path work. The line
+> reference below is stale (`mem_gateway.rs:2346` is now shard routing).
+
 Chunk writes fsync per chunk and serialise on a shared device
 (`mem_gateway.rs:2346`). Batch chunk fsyncs (one fsync per device per
 flush window) the way composition group-commit already does
@@ -291,45 +444,116 @@ the window). Two reasons:
   (`KISEKI_RAFT_FSYNC_WINDOW_US`, `KISEKI_RAFT_FSYNC_BATCH`); logs
   `info!` when enabled
 
-#### What the real lever is (next diagnostic, ~$3)
+#### What the real lever is (next diagnostic, ~$3) — ✅ **RUN; ANSWERED. Do not commission it again.**
 
-> **Pass 5 — hot_path span decomposition.** Same binary, same env,
-> single client, snapshot the `kiseki_gateway_hot_path_*` histograms
-> before/after. Separates `chunk_write` (chunk-store fan) from
-> `raft_commit` (intent fan). Whichever has the higher mean is the
-> real target.
+> ⚠️ **This diagnostic was built 2026-06-02 (`mem_gateway.rs:3470-3553`)
+> and run twice** — 2026-06-01 single-client and 2026-06-10 P1/P2/P3
+> validation. The `chunk_write` / `raft_commit` / `composition_record`
+> labels it proposes to compare **cannot rank the branches**: all three
+> are observed around the `try_join!` wall, so they report the same mean
+> by construction. The real per-fan labels are `chunk_fan_inner` /
+> `intent_fan_inner` / `parallel_fan_wall`
+> (`crates/kiseki-gateway/src/mem_gateway.rs:36-52, 3530-3553`); the
+> legacy three were deliberately kept pointing at the join wall for
+> dashboard back-compat. **Answer: both outcomes happened in sequence** —
+> `chunk_fan_inner` dominated in June (11 303 µs vs `intent_fan_inner`
+> 1 712 µs), then inverted post-inlining (0.07 µs vs 12.0 ms). See the
+> CORRECTION section at the end of this file.
 
-Three plausible outcomes:
-- **chunk_write dominates** → fix is in `kiseki-chunk` (per-chunk
-  fsync, EC fan latency); skip EC for inline-tier sizes; analogue of
-  W6 on the chunk store
-- **intent fan dominates** → openraft replication RTT is the floor;
-  network tuning, h2 flow-control, or per-shard transport batching
-- **Balanced (within ~1 ms)** → both need work; W6 deserves re-test
-  after one of them moves
+~~Three plausible outcomes:~~ (resolved; kept for the record)
+- ~~**chunk_write dominates**~~ → was true in June; fixed by inlining,
+  not by an fsync change
+- ~~**intent fan dominates**~~ → **is true now** (12.0 ms), and the
+  in-fan attribution is the open question
+- ~~**Balanced (within ~1 ms)**~~ → never observed
 
-### W7 — Forward-path decomposition · **profile pass, not landed**
+### W7 — Forward-path decomposition · **still not run — and now the top-priority measurement**
+> ⚠️ **Numbering:** this is *not* the W7 of the dated snapshot record,
+> which is "batch `remove_seqs`" (PR #170, landed). See the numbering
+> table above.
+>
+> "Once W6 lands" is stale — W6 landed and was rejected on 2026-06-01.
+> This item has since been **promoted**, not demoted: the forward hop is
+> the main suspect inside the 12.0 ms `pif.total` that is now the
+> write path's primary binder, and the instrument to split it
+> **already exists** — seven `pif.*` sub-spans
+> (`pif.total`, `.enqueue_wait`, `.flush_total`, `.local_put`,
+> `.leader_first_hop`, `.topup`, `.rescue_fan`) landed in `3e02fec`
+> (#226, 2026-06-10) in `crates/kiseki-log/src/intent_fan_coalescer.rs`
+> and `crates/kiseki-log/src/raft_shard_store.rs:498`. The 2026-06-10
+> snapshot ran against `41b23b5`, *before* that commit, which is why the
+> escalation records "only `pif.total` was exported" — true of that
+> build, not of the tree.
+>
+> **One build requirement, easy to miss:** the `pif.*` spans are behind
+> the **`hot-path-trace` cargo feature, which is OFF by default**
+> (`crates/kiseki-server/Cargo.toml` fans it to six crates;
+> `crates/kiseki-tracing/src/hot_path.rs:11-19` — off expands to `()`,
+> zero cost). A stock release binary emits nothing on
+> `kiseki_hotpath_step_duration_seconds`. Build the GCP binary with
+> `--features hot-path-trace` or the pass returns an empty histogram and
+> looks like the instrument is missing again.
+>
+> **Three caveats on reading the output, before you book the cluster.**
+> The 2026-12-13 amendment to
+> [`specs/escalations/2026-08-27-write-path-to-half-read.md`](../../specs/escalations/2026-08-27-write-path-to-half-read.md)
+> establishes: (1) `pif.flush_total` has an **unspanned region** —
+> per-intent wire conversion + batch encode + peer/leader resolution —
+> that only exists when `min_acks > 1`, i.e. in every real multi-node
+> deployment and never single-node; children account for only ~47.6 % of
+> `flush_total` at `min_acks = 2`. (2) `pif.total` / `.enqueue_wait` are
+> observed **per intent** while `.flush_total` / `.local_put` / `.topup`
+> are **per batch** — do not sum them per-intent at batch cap 16.
+> (3) `pif.leader_first_hop` — *the* span this hunt needs, since it is
+> the forward hop — is **confirmed reachable only remotely and not
+> confirmed emitting**; the 3-node test covering it is `#[ignore]`d. Also
+> **no CI lane compiles `hot-path-trace`**, so the ON branch of every
+> `hot_timer!` site is untype-checked. Confirm emission on a real 3-node
+> shard *before* spending cluster time.
+>
+> The prepared-but-never-run A/B is
+> `KISEKI_INTENT_FAN_BATCH_MAX=128` (operator called teardown).
+
 Pass 3's data says the forward hop adds ~30 % under aggregate load
 (amortised by openraft batching, not the 9-ms-per-write earlier
-reading). Still worth profiling once W6 lands to see if there's a
-config-tune left (channel-pool reuse, etc). One follow-up GCP
-mini-pass (~30 min, ~$2). Probably not the headline lever; capture
-the numbers to confirm.
+reading). One follow-up GCP mini-pass (~30 min, ~$2).
 
-**Write target trajectory (6-node):** today ~3 k op/s aggregate
+~~**Write target trajectory (6-node):** today ~3 k op/s aggregate
 (Pass 3 measured)
 → **W6 ≈ 8–12 k op/s aggregate** (fsync coalesced, floor drops to
 ~3 ms) → W3 sustains it under burst → the native 360 k gate needs
 heavier sharding (6 shards × ~30 concurrency × 6 nodes × 1.5 ms
-post-W6 floor ≈ 360 k), realistically post-W6 re-measure.
+post-W6 floor ≈ 360 k), realistically post-W6 re-measure.~~
+
+**Write target trajectory — superseded on every term.** W6 delivered
+nothing; W3 was never built; the 360 k gate was retracted. What actually
+happened: **3 k → 22 275 op/s** by 2026-06-10, via #226 (P1/P2/P3
+ingress occupancy), #253, #255, #256 — none of which are in the W-series
+above. The forward trajectory is the ADR-047 sequencing in
+[`specs/escalations/2026-08-27-write-path-to-half-read.md`](../../specs/escalations/2026-08-27-write-path-to-half-read.md) §6,
+against an audited budget of **100–200 k conditional**, not 360 k.
 
 ---
 
-## The read path (within reach)
+## The read path (within reach) — **small-object reads are DONE; bulk rows unmeasured since May**
 
-Reads already scale (23 k op/s · 1.4 GiB/s, 0 err) but sit below the
-bandwidth targets. They are **not** commit-bound; the gaps are
-concurrency + per-protocol overhead, not a structural wall.
+> **R3 is closed.** Small-object native reads measured **296 808 op/s
+> aggregate, p99 ~240 µs** on 2026-06-10 (`default`, 6 × c3-standard-22-lssd
+> + 3 clients) — ×13 the 23 k below, and above every competitor band in
+> [`competitive-targets.md`](competitive-targets.md) on this hardware.
+> R1's "re-measure at higher ∥ before concluding a read gap" was the
+> right call and the re-measure happened.
+>
+> **R2 (bulk single-stream) is still open and still unmeasured** since
+> 2026-05-28. It is the one item in this section that is live work.
+>
+> One live read *availability* caveat, not in this section: **#261** —
+> GETs fail, not merely slow, while a deep hydration backlog drains.
+
+~~Reads already scale (23 k op/s · 1.4 GiB/s, 0 err) but sit below the
+bandwidth targets.~~ (2026-05-28; superseded above.) They are **not**
+commit-bound; the gaps are concurrency + per-protocol overhead, not a
+structural wall.
 
 ### R1 — Read concurrency / multi-stream
 get-heavy at ×3 clients × 16 = 1.4 GiB/s is ~18 % of one node's NIC per
@@ -347,35 +571,60 @@ multi-node single-stream needs the same scrutiny (is the 64 MiB chunk
 decrypt cloned/serialised on the gateway read path?). **Profile a
 single-stream bulk GET on the cluster** before optimising.
 
-### R3 — Small-object read IOPS (native 23 k → 360 k gate)
-The native read gate (ADR-042 §14) is 60 k op/s/node TCP-framed; 23 k
-aggregate is below even one node's gate. Same in-process backlog (B1
-DashMap on `CompositionStore`, B2 per-thread counters) applies — these
-are documented in [`optimization-backlog.md`](optimization-backlog.md)
-and were measured at 82 k op/s in-process; the multi-node delta is
-network + the read-resolution path.
+### R3 — Small-object read IOPS (native 23 k → 360 k gate) — ✅ **CLOSED**
+~~The native read gate (ADR-042 §14) is 60 k op/s/node TCP-framed; 23 k
+aggregate is below even one node's gate.~~ **296 808 op/s aggregate
+measured 2026-06-10** — comfortably past 6 × 60 k. The B1/B2
+in-process backlog items cited here did **not** turn out to be what
+moved it (see the note on B1 in
+[`optimization-backlog.md`](optimization-backlog.md) — its premise of a
+single store-wide mutex is false against
+`crates/kiseki-composition/src/composition.rs:838,846`, which carry
+sharded `name_locks` / `id_locks`).
 
 ---
 
 ## Bugs & findings collected this pass
 
-| Ref | What | Status |
-|---|---|---|
-| **#126** | Commit-bound writes — **root cause added** (no batched Raft commit) + W1/W4 fix plan | updated this pass |
-| **#133** | Hydrator applies ~50 deltas/s vs ~10 k ceiling; RED SLA test; saturates sustained writes (was F-1) | filed this pass |
-| **#123** | forward-to-leader at WARN on the hot path | open (W5) |
-| **#132** | forwarded writes (#114) skip fabric PutFragment quorum (durable via Raft) — interacts with W2 | open |
-| **#64** | FUSE write+fsync+drop_caches → size 0 (read-before-async-flush; matches the RUN-3 organic-cache timing) | open |
+Issue states re-checked 2026-12-13 with `gh issue view <n>`:
 
-Per-protocol functional state (post-#116): #127 (pNFS/NFS read-by-name)
-and #130 (NFSv3 write) are **fixed + verified live**; #128 (NFSv3 mount)
-fixed. So the perf path is now unblocked on correctness — the remaining
-work is throughput, dominated by W1.
+| Ref | What | Status (2026-05-28 claim) | **Tracker, 2026-12-13** |
+|---|---|---|---|
+| **#126** | Commit-bound writes — root cause "no batched Raft commit" + W1/W4 fix plan | updated this pass | **OPEN**, but its root cause is *withdrawn*: openraft does batch, W1 was rejected, and the binders are now `pif.total` / `composition_record` |
+| **#133** | Hydrator applies ~50 deltas/s vs ~10 k ceiling | filed this pass | **OPEN**, premise withdrawn (see W3) |
+| **#123** | forward-to-leader at WARN on the hot path | open (W5) | **CLOSED** 2026-05-31 |
+| **#132** | forwarded writes (#114) skip fabric PutFragment quorum | open | **OPEN** |
+| **#64** | FUSE write+fsync+drop_caches → size 0 | open | **OPEN** |
+
+Per-protocol functional state (post-#116): #127 (pNFS/NFS read-by-name,
+**CLOSED** 2026-05-28) and #130 (NFSv3 write, **CLOSED** 2026-05-28) are
+fixed + verified live.
+
+> ⚠️ **#128 (NFSv3 mount) is NOT closed.** This doc and
+> [`README.md`](README.md) both assert it is fixed; `gh issue view 128`
+> returns **OPEN** ("NFSv3 mount fails on multi-node cluster (showmount
+> RPC 'Unable to receive')"). One of the two is wrong and this doc cannot
+> tell which — either the fix landed and the issue was never closed, or
+> the claim was never verified. **Verify against a live cluster before
+> repeating either statement.**
+
+~~So the perf path is now unblocked on correctness — the remaining work
+is throughput, dominated by W1.~~ W1 was rejected the following day.
 
 ---
 
 ## Code-audit findings (2026-05-28) — the roadmap above was written from
 ## numbers; the code says most "fixes" are already in or need profiling
+
+> **Conclusions here held up; the line references did not.** Re-checked
+> 2026-12-13: `composition.rs:573-581` is now payload encode/decode —
+> the sharded `name_locks` / `id_locks` are at
+> `composition.rs:838,846` (declared) and `1100-1107` (constructed).
+> `mem_gateway.rs:2346` is now shard routing; `:2366` is
+> `emit_chunk_and_delta_forwarding_to`. `openraft_store.rs:539` is still
+> `.client_write(cmd)` — that one is accurate. The file has grown from
+> ~2.5 k to 4 871 lines; expect every `mem_gateway.rs:2xxx` reference in
+> this document to be off.
 
 A deep read of the write path (gateway → log → raft → state machine)
 before attempting to land the fixes turned up that **the optimisations
@@ -416,16 +665,25 @@ fixes are already in; W1/W3 are **profiling-blocked**, and shipping a
 speculative change to the Raft commit/durability path would violate the
 correctness-over-velocity posture for no measured gain.
 
-**Revised W1** is therefore *profile-first*: run a CPU + off-CPU
-(blocking) profile of a sustained write under the matrix, decompose the
-180 ms into {replication RTT, log fsync, apply, hydrator wait, lock},
-and *then* pick the targeted fix (application-level write coalescing
-into one `LogCommand` batch — ADR-grade — vs an apply-path change vs a
-config tune). #126 carries this.
+~~**Revised W1** is therefore *profile-first*~~ — the profile was run
+(2026-06-01 Passes 1–4), W1 was built, measured, and reverted, and the
+180 ms it set out to decompose no longer exists (p99 132 ms, mean path
+~12–13 ms, 2026-06-10).
 
-## What "getting there" looks like, in order
+## What "getting there" looks like, in order — **SUPERSEDED (2026-05-28 plan)**
 
-1. **W1 — write coalescing → [ADR-046](../../specs/architecture/adr/046-write-coalescing-batched-commit.md).**
+> ⚠️ **Item 1 contradicts this document's own W1 section.** ADR-046 was
+> built, measured flat, reverted, and is the project's **one Rejected
+> ADR** (`specs/fidelity/INDEX.md`: "52 ADRs — 42 Accepted, 7 Proposed,
+> 1 Rejected (ADR-046)"). It does not need adversary gate-1; it was
+> tried. The live redesign is **ADR-047** (decoupled write ack), whose
+> own sequencing and unmet preconditions are in
+> [`specs/escalations/2026-08-27-write-path-to-half-read.md`](../../specs/escalations/2026-08-27-write-path-to-half-read.md) §5–6.
+> Item 1's "the `raft_commit` put-phase histogram (landed) measures the
+> lift" is also wrong: `raft_commit` is observed around the `try_join!`
+> wall and cannot attribute a branch — use `intent_fan_inner`.
+
+1. ~~**W1 — write coalescing → [ADR-046](../../specs/architecture/adr/046-write-coalescing-batched-commit.md).**
    The 2026-05-28 work pin pointed the bottleneck: openraft log-fsync +
    replication are already batched/pipelined; the gap is the **serial
    per-shard apply with no coalescing of independent writes into a
@@ -434,15 +692,22 @@ config tune). #126 carries this.
    item result fan-out, atomicity/idempotency/I-CP preserved). ~40× per
    cluster (≈250 → ~10 k op/s); 360 k needs coalescing × heavy sharding
    (ADR-041). Needs adversary gate-1 before impl. #126. The `raft_commit`
-   put-phase histogram (landed) measures the lift.
+   put-phase histogram (landed) measures the lift.~~ **REJECTED — see
+   above.**
 2. **#2 large-object write parallelism + #3 hydrator (#133) — confirmed
    DOWNSTREAM of W1, deferred.** The chunk loop only bites >64 MB objects
    and is masked by the per-PUT commit; the hydrator drains 5 k deltas in
    0.03 s in-memory (~166 k/s) and the GCP "~50/s" is just it keeping
    pace with the commit-bound write rate. Both become measurable/worth
    doing only *after* W1 raises the write rate. Re-measure then.
-3. **Re-measure the 6-node matrix** — with W1+W3+W4 the write rows
-   become meaningful; reads get an honest high-∥ number.
+3. **Re-measure the 6-node matrix** — ~~with W1+W3+W4~~ none of which
+   shipped. Partially done: the *small-object* rows were re-measured
+   through 2026-06-11 and reads got their honest high-∥ number
+   (296.8 k). **The bulk / NFS / pNFS / FUSE rows are still the May
+   numbers and this is the single largest measurement debt in this
+   directory** — one Pass-D bulk cell would refresh both this doc's
+   standings table and `competitive-targets.md`'s four *stale (May)*
+   rows.
 4. **R1/R2/R3 read tuning** — close the read bandwidth gap (concurrency,
    single-stream decrypt path, in-process backlog B1/B2).
 5. **Fabric / transport** (RoCEv2, libfabric/cxi per `targets.md`) — only
@@ -453,6 +718,15 @@ config tune). #126 carries this.
 ---
 
 ## W5 — the fsync coalescing domain: NOT per node (design note, 2026-12-13)
+
+> ⚠️ **Numbering error, kept so the cross-references below still
+> resolve.** "W5" in the fix plan above is ForwardToLeader WARN→DEBUG
+> (#123, landed 2026-05-31). This section is a *different* item that
+> reused the label. Every "W5" *inside this section* means this section,
+> not #123. See the numbering table in the fix plan.
+>
+> ⚠️ **Read the CORRECTION at the end of this section before acting on
+> any of it — the per-device recommendation is withdrawn.**
 
 **Status: reasoning + a probe to settle it. Nothing here is measured yet.**
 Recorded because an earlier framing in conversation said "one WAL per
@@ -634,33 +908,72 @@ critical path, under load?" was answered by reasoning rather than by the
 per-fan numbers that already existed.
 
 **The actual open question** is the one the 2026-08-27 escalation states:
-no finer `pif.*` sub-spans were exported, so in-fan attribution of the
-12.0 ms — ingress-to-leader forward hop vs. coalescer cap 16 vs.
-per-peer pool vs. remote intent-put service time — is unresolved. A live
-A/B of `KISEKI_INTENT_FAN_BATCH_MAX=128` was prepared and never run
-(operator called teardown). That A/B and the `pif.*` sub-spans are the
+in-fan attribution of the 12.0 ms — ingress-to-leader forward hop vs.
+coalescer cap 16 vs. per-peer pool vs. remote intent-put service time —
+is unresolved. A live A/B of `KISEKI_INTENT_FAN_BATCH_MAX=128` was
+prepared and never run (operator called teardown).
+
+> ⚠️ **Correction to the escalation's wording, checked 2026-12-13: the
+> `pif.*` sub-spans are NOT missing.** The escalation says "no finer
+> `pif.*` sub-spans were exported in this build" — true of `41b23b5`,
+> the build the 2026-06-10 snapshot ran on, and **false of the tree.**
+> Seven labels exist and are emitted: `pif.total`
+> (`crates/kiseki-log/src/raft_shard_store.rs:498`), `pif.enqueue_wait`,
+> `pif.flush_total`, `pif.local_put`, `pif.leader_first_hop`,
+> `pif.topup`, `pif.rescue_fan` (all in
+> `crates/kiseki-log/src/intent_fan_coalescer.rs:211,299,345,383,431,533`),
+> exported as `kiseki_hotpath_step_duration_seconds{step="pif.…"}` —
+> **but only in a binary built with `--features hot-path-trace`**, which
+> is not the default.
+> They landed in `3e02fec` ("perf(put): composition row volatile-at-ack
+> (P4) + `pif.*` fan sub-spans", #226, 2026-06-10) — *after* the snapshot
+> was taken. **What is missing is a cluster run that reads them, not the
+> instrument.** That is a ~30-minute GCP pass, not an implementation
+> task. (`grep -rn 'pif\.' --include=*.rs crates/`.)
+
+That A/B and a run that reads the existing `pif.*` sub-spans are the
 next measurement, and ADR-047 is the tracked redesign — assessed in that
 escalation as the right shape but not buildable as specified, with four
 Critical findings, and explicitly at risk of W6's fate because removing
 the 12.0 ms forward leaves the 13.5 ms journal.
 
-### The instrument that would settle it
+### ~~The instrument that would settle it~~ — **ALREADY BUILT. This section is the mistake it warns about.**
 
-Not another layer isolation. W6's own post-mortem names the gap: *"We
+> ⚠️ **Written before the CORRECTION above; left in place as the
+> specimen.** It proposes building the per-fan breakdown. The per-fan
+> breakdown has existed since 2026-06-02
+> (`crates/kiseki-gateway/src/mem_gateway.rs:3470-3553`, labels declared
+> at `:36-52`) and has been read twice. **Do not commission it.** Its
+> diagnosis of why the legacy histograms cannot rank branches is
+> correct — and is exactly the defect that commit's comment documents
+> and fixes.
+
+~~Not another layer isolation.~~ W6's own post-mortem names the gap: *"We
 needed an on-CPU + per-fan timing breakdown to see this, not just
 sched_switch."* The existing `chunk_write` / `raft_commit` /
 `composition_record` histograms are measured around the join, so they
-all report the same mean by construction and cannot rank the branches.
+all report the same mean by construction and cannot rank the branches —
+**which is why `chunk_fan_inner` / `intent_fan_inner` /
+`parallel_fan_wall` were added beside them.** Use those.
 
-**Time each branch inside the `tokio::try_join!` fan in
-`mem_gateway::write_impl` separately and compare their distributions.**
-If every branch is about the same length, no single-branch optimisation
-can help and the fan structure itself is the target.
+~~**Time each branch inside the `tokio::try_join!` fan in
+`mem_gateway::write_impl` separately and compare their distributions.**~~
+Done. The branches are **very** unequal, and which one dominates has
+already inverted once (June: `chunk_fan_inner` 11 303 µs vs
+`intent_fan_inner` 1 712 µs; post-inlining 2026-06-10: 0.07 µs vs
+12.0 ms).
 
-Five redesigns have now been aimed at an assumed mechanism: W1 (assumed
-a 35 ms consensus round; it is ~1 ms), the stacked-off-CPU-wait theory
-(no such wait), client-side route-to-leader (a cross-binary artefact),
-W6 (assumed fsync was on the critical path; it is parallel), and the
-per-device framing in W5 above (mechanism real, critical-path relevance
-unestablished). Each was plausible and each was measured - but four of
-the five were measured somewhere other than the critical path.
+~~Five redesigns~~ **Six** redesigns have now been aimed at an assumed
+mechanism: W1 (assumed a 35 ms consensus round; it is ~1 ms), the
+stacked-off-CPU-wait theory (no such wait), client-side
+route-to-leader (a cross-binary artefact), W6 (assumed fsync was on the
+critical path; it is parallel), the per-device framing in the design
+note above (mechanism real, critical-path relevance now **contradicted**
+by `composition_record`), and — counting honestly — this section, which
+assumed an instrument was absent when it had been in the tree for six
+months. The 2026-08-27 escalation's ledger adds two more falsified
+levers outside the W-series (PR #182 receiver coalescer, reverted;
+#267 blind-write, falsified) for **four-for-four on write-path levers
+that looked like clear wins on paper.** Each was plausible and each was
+measured — but almost all were measured somewhere other than the
+critical path, under load.

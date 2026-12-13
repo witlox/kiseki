@@ -10,11 +10,22 @@ target, something is wrong (bug, regression, contention) and should be
 investigated. If a measurement *exceeds* a target, the derivation is
 likely too pessimistic — update the derivation, don't celebrate.
 
+> **Every number in this doc is a TARGET — a derivation, not a
+> measurement** — except where a cell is explicitly labelled measured.
+> Measured numbers live in [`README.md`](README.md) and
+> [`specs/performance/`](https://github.com/witlox/kiseki/blob/main/specs/performance/INDEX.md).
+> **Bug/blocker annotations in the tables below were re-checked
+> 2026-12-13 and several were stale — see each table.**
+
 > The **gap analysis + plan** for closing these targets on the 6-node
 > `default` profile lives in [`roadmap.md`](roadmap.md). Short version:
-> the writes are commit-bound (one Raft round per write, #126), not
-> NIC/disk/CPU-bound — so the per-node ceilings below are not the binding
-> constraint on writes until batched commit (W1) lands.
+> writes are still the binding side and the per-node ceilings below are
+> still not what binds them — but ~~until batched commit (W1) lands~~ is
+> **stale**: W1 was built and **rejected** 2026-05-29 (openraft already
+> batches; the round is ~1 ms, not 35 ms), and writes reached 22 275 op/s
+> without it. The current binders are `intent_fan_inner` 12.0 ms and
+> `composition_record` 13.5 ms — see
+> [`specs/escalations/2026-08-27-write-path-to-half-read.md`](../../specs/escalations/2026-08-27-write-path-to-half-read.md).
 >
 > The **competitive view** — these same targets compared against
 > Lustre / Ceph / VAST on identical GCP hardware — lives in
@@ -115,6 +126,17 @@ ships those numbers per-binding; this doc cites them.
 | Native TCP-framed PUT 64 KiB | 60 k op/s (ADR-042 §14 gate) | 180 k op/s aggregate | — | — | — |
 | S3 PUT latency 1 KB | p99 ≤ 5 ms | — | p50 7.0 ms · p99 7.5 ms | **p50 2.5 ms · p99 93.8 ms** | p50 ✓ (m2); p99 ✗ (F-1 backlog spike) |
 
+> **The `compact` rows are 2026-05-15 and have not been touched since.**
+> Both m1 and m2 predate every fix in the June write-path campaign, and
+> the F-1 wedge that dominates the m2 column was itself fixed (PR
+> #146/#147 era). Treat this whole table as 2026-05-15 history; no row in
+> it describes the current system. The 🚧 F-1 markers are stale
+> *mechanism* labels, not current blockers.
+>
+> **Why aggregate is so far off** (below) is also stale: the
+> single-leader routing it blames was fixed on 2026-05-27 by #99 / #111 /
+> #114 (6 shard leaders, one per node, verified live).
+
 **Why m2 is worse than m1 on almost every row**: the composition hydrator on the leader cannot drain a 30-second fio write burst before downstream phases run. m1 ran on a quieter pre-sweep binary; m2 ran on current main and hit the wall (F-1, to file). Performance numbers under hydrator backlog are not meaningful — they reflect commit-queue depth, not protocol throughput.
 
 **Why aggregate is so far off**: today's perf-suite routes every PUT through the single leader (see write-routing posture plan). Post plan A+B+C, the 2.3 GB/s aggregate target becomes the right comparison; pre-plan, single-leader bottleneck holds the cluster at ~530 MB/s.
@@ -133,12 +155,21 @@ ships those numbers per-binding; this doc cites them.
 
 **Targets**:
 
-| Op | Target (per node) | Target (cluster aggregate) | Measured 2026-05-15 | Status |
+> **Blocker column corrected 2026-12-13.** `gh issue view 38` →
+> **CLOSED 2026-05-15**. The 🚧 markers below were live for about two
+> weeks in May 2026 and have been wrong ever since: this profile has been
+> the primary measurement platform for every run from 2026-05-27 to
+> 2026-06-11. The bulk rows are not *blocked* — they are **unmeasured
+> since 2026-05-28**, which is a different and more actionable state.
+
+| Op | Target (per node) | Target (cluster aggregate) | Measured | Status (2026-12-13) |
 |---|---:|---:|---:|---|
-| S3 PUT 64 MB, single client | 1.8 GB/s | — | — | 🚧 GH #38 blocks all ≥ 6-node writes |
-| S3 PUT aggregate 3 clients | — | 7.8 GB/s ÷ EC-1.5 = **5.2 GB/s** | — | 🚧 GH #38 |
-| S3 GET aggregate 3 clients | — | 16 GB/s (no replication overhead on reads) | — | 🚧 |
-| NFSv4.1 (pNFS) write aggregate | — | 6 nodes × 2.6 ÷ EC-1.5 = **10 GB/s** | — | 🚧 |
+| S3 PUT 64 MB, single client | 1.8 GB/s | — | ~190 MB/s (2026-05-28) | — not measured since May; GH #38 closed |
+| S3 PUT aggregate 3 clients | — | 7.8 GB/s ÷ EC-1.5 = **5.2 GB/s** | — | — not measured since May |
+| S3 GET aggregate 3 clients | — | 16 GB/s (no replication overhead on reads) | ~180 MB/s single-stream (2026-05-28) | — bulk aggregate never measured |
+| NFSv4.1 (pNFS) write aggregate | — | 6 nodes × 2.6 ÷ EC-1.5 = **10 GB/s** | 4.6 MB/s (2026-05-28) | — not measured since May |
+| Native 4 KiB PUT aggregate (3 clients) | — | **100–200 k op/s, conditional** (audited; see below) | **22 275 op/s** (2026-06-10, `41b23b5`) · 27.9 k fresh / 15.1 k at 3.8 M objects (2026-06-11, `896433a`) | ✗ — binders named: `intent_fan_inner` 12.0 ms, `composition_record` 13.5 ms |
+| Native 4 KiB GET aggregate (3 clients) | — | similar order to the write budget | **296 808 op/s** · p99 ~240 µs (2026-06-10) | ✓ |
 | Native TCP-framed PUT aggregate | — | ~~6 × 60 k = **360 k op/s**~~ **INVALID DERIVATION** — see below | — | ❌ |
 
 > **360 k retraction (2026-06-11 hostile audit, GH #226):** the 60 k/node
@@ -157,7 +188,7 @@ ships those numbers per-binding; this doc cites them.
 > / 10.6 k at 4 M objects — the gap to budget is 65× WAIT (blocking
 > occupancy 2.6 ms/op vs ~40 µs CPU), not work.
 
-**Status overall**: default is unusable for write measurement until GH #38 (EC-4+2 fragment 16 MiB+8 byte cap) lands. Once that's fixed, this is the most useful profile for cluster-aggregate measurement on a budget.
+~~**Status overall**: default is unusable for write measurement until GH #38 (EC-4+2 fragment 16 MiB+8 byte cap) lands.~~ **#38 closed 2026-05-15.** `default` *is* the project's measurement platform — every GCP run from 2026-05-27 onward used it. **Status overall (2026-12-13): small-object rows are current to 2026-06-10/11; bulk rows have no measurement newer than 2026-05-28.**
 
 ---
 
@@ -180,7 +211,7 @@ ships those numbers per-binding; this doc cites them.
 | S3 GET aggregate 3 clients | — | 37 GB/s | 110 Gbps reported (page-cache effect — see snapshot) | not trustworthy |
 | Native TCP-framed PUT aggregate | — | 3 × 60 k = **180 k op/s** | — | — |
 
-**Status overall**: re-measure pending. The 2026-05-03 numbers had the fabric Nagle bug; should re-run on this profile after the A+B+C write-routing posture lands.
+**Status overall**: re-measure pending — and now long overdue. The 2026-05-03 numbers had the fabric quorum-loss / H2 flow-control bug (fixed in `f362060`). ~~should re-run after the A+B+C write-routing posture lands~~ — **that landed 2026-05-27** (#99 / #111 / #114). Nothing has blocked this re-run since; it has simply not happened. Note `transport` requires `europe-west1` (c3-standard-88-lssd is unavailable in west6).
 
 ---
 
@@ -267,33 +298,47 @@ software stack while keeping the hardware.
 
 | Op | Target | Notes |
 |---|---:|---|
-| S3 PUT aggregate (post A+B+C) | **40-50 GB/s** | bound by mixed-tier EC + spinning ingest; flash absorbs bursts |
+| S3 PUT aggregate (per-shard leader spread — landed 2026-05-27) | **40-50 GB/s** | bound by mixed-tier EC + spinning ingest; flash absorbs bursts |
 | S3 GET aggregate | **100 GB/s** | flash tier serves hot data; spinning serves cold |
-| pNFS write aggregate (post GH #38 + layout fix) | **40-50 GB/s** | LAYOUTGET points each NFS client at the DS that owns the target shard; flash DSes for hot namespaces, spinning for cold |
+| pNFS write aggregate (GH #38 closed 2026-05-15; layout fix still unverified) | **40-50 GB/s** | LAYOUTGET points each NFS client at the DS that owns the target shard; flash DSes for hot namespaces, spinning for cold |
 | Native gRPC PUT aggregate | **400-500 k op/s** | 14 nodes × 30 k op/s/node (lower than TCP-framed because of gRPC tax) |
 | Native TCP-framed PUT aggregate | **800 k - 1 M op/s** | 14 nodes × 60 k op/s/node (ADR-042 §14 per-node gate) |
 | Native libfabric/cxi PUT aggregate | **> 2 M op/s** | RDMA bypass; latency-dominant workloads (4 K random) lift 5-10× over TCP |
-| FUSE 4 K random read IOPS aggregate | **2-4 M IOPS** | flash tier; FUSE direct_io + io_uring (GH #37 + #39) required to actually measure this |
+| FUSE 4 K random read IOPS aggregate | **2-4 M IOPS** | flash tier; FUSE direct_io + io_uring (GH #37 + #39 — both closed 2026-05-15) required to actually measure this |
 
 **What kiseki is missing to land this scenario**:
 
 1. **Tier-aware placement** (ADR-030 small-file placement is the right spec section; needs extension for "hot tier vs cold tier"). Today's DeviceBackend treats all devices uniformly within a node — no class differentiation across nodes.
 2. **Mixed-EC policy per tier** — ADR-005 supports both R-N and EC-K+M; ADR-038 mirror-list encodes the policy. Operator-side, the policy needs to be declared per-tier (today it's per-namespace).
 3. **Mixed-NIC operator pin per node-pair** — ADR-042 §4 already supports this (heterogeneous-binding clusters); operator just needs to configure.
-4. **GH #38 (EC-4+2 cap)** is on the critical path — without it, EC-4+2 doesn't work at all, so the spinning tier's EC-8+2 sibling is at risk too.
-5. **GH #37 (FUSE direct_io)** is on the critical path for the IOPS number — without it, the FUSE row above can't be measured.
+4. ~~**GH #38 (EC-4+2 cap)** is on the critical path~~ — **closed 2026-05-15**; EC-4+2 works and is the `default` profile's standing configuration.
+5. ~~**GH #37 (FUSE direct_io)** is on the critical path for the IOPS number~~ — **closed 2026-05-15** (PR #41, `FOPEN_DIRECT_IO`). The FUSE row is measurable; it has simply never been measured on this hypothetical shape.
 
 ---
 
-## Open bugs that gate validation of these targets
+## ~~Open bugs that gate validation of these targets~~ — none of these is open
 
-| Bug | Blocks | Why |
+**Every row in this table was re-checked with `gh issue view` on
+2026-12-13. All five are resolved.** The table is kept because the
+"Blocks" column still records which target rows each bug used to gate.
+
+| Bug | Blocks | **State 2026-12-13** |
 |---|---|---|
-| [GH #36](https://github.com/witlox/kiseki/issues/36) — chunk allocator fills after ~200 GB | Long-running tests on compact + default + ClusterStor | The "device full" path doesn't reclaim across runs |
-| [GH #37](https://github.com/witlox/kiseki/issues/37) — FUSE O_DIRECT not exposed | All FUSE bulk-IO + 4 K random rows | Workaround `dd conv=fdatasync` gives partial signal only |
-| [GH #38](https://github.com/witlox/kiseki/issues/38) — EC-4+2 cap | All ≥ 6-node measurements (default, ClusterStor, any future profile with EC) | Every write fails with "device full" — measurement impossible |
-| [GH #39](https://github.com/witlox/kiseki/issues/39) — io_uring | FUSE 4 K random IOPS target | Current `spawn_blocking` floor is ~tens of k IOPS; io_uring required for ≥ 60 k |
-| Write-routing posture (A+B+C plan) | Cluster-aggregate write targets across all profiles | Today routes all writes through one leader; targets assume per-shard leader spread |
+| [GH #36](https://github.com/witlox/kiseki/issues/36) — chunk allocator fills after ~200 GB | Long-running tests on compact + default + ClusterStor | **CLOSED 2026-05-15** |
+| [GH #37](https://github.com/witlox/kiseki/issues/37) — FUSE O_DIRECT not exposed | All FUSE bulk-IO + 4 K random rows | **CLOSED 2026-05-15** |
+| [GH #38](https://github.com/witlox/kiseki/issues/38) — EC-4+2 cap | All ≥ 6-node measurements | **CLOSED 2026-05-15** |
+| [GH #39](https://github.com/witlox/kiseki/issues/39) — io_uring | FUSE 4 K random IOPS target | **CLOSED 2026-05-15** |
+| Write-routing posture (A+B+C plan) | Cluster-aggregate write targets across all profiles | **LANDED** as roadmap W2 — #99 / #111 / #114 all closed 2026-05-27; 6 shard leaders, one per node, verified live |
+
+**What actually gates validation now** (checked against the tracker, not
+inferred):
+
+| Item | Gates | State |
+|---|---|---|
+| No bulk measurement since 2026-05-28 | every S3 / NFS / pNFS / FUSE bandwidth row in this doc | **the binding gap** — one Pass-D bulk cell closes it |
+| [#220](https://github.com/witlox/kiseki/issues/220) — SM snapshot with inline payloads exceeds the transport frame cap (~540 MB RPC) | restart-under-inline-heavy-data arms of any sustained run | **OPEN** |
+| [#261](https://github.com/witlox/kiseki/issues/261) — GET availability collapses during deep hydration backlog | mixed sustained read+write measurement; release-gating | **OPEN** |
+| [#128](https://github.com/witlox/kiseki/issues/128) — NFSv3 mount fails on multi-node | all NFSv3 rows | **OPEN** on the tracker, though `README.md` claims it was fixed — unreconciled |
 
 ## When to update this doc
 

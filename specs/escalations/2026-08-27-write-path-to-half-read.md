@@ -271,3 +271,80 @@ escalation.
   will be the post-ADR-047 profile pass: if `composition_record` did
   not move in the same window, stop and fix it before claiming
   half-of-read.
+
+---
+
+## Amendment (2026-12-13) — the `pif.*` sub-spans did not fail to export; they post-date the measured binary
+
+§4 says *"No finer `pif.*` sub-spans were exported in this build (only
+`pif.total`)"*. That is literally true and has been misread — including
+by me today — as an export defect to go and fix. It is not.
+
+| commit | time | content |
+|---|---|---|
+| `41b23b5` | 2026-06-10 **18:07** | the commit the measured binary was built from (`2026-06-10-gcp-p123-validation.md:3`) |
+| `3e02fec` | 2026-06-10 **20:02** | *"composition row volatile-at-ack (P4) + `pif.*` fan sub-spans (#226)"* |
+
+`git merge-base --is-ancestor 3e02fec 41b23b5` → **false**. The
+sub-spans landed 1 h 55 m after the binary was cut, which is why that
+snapshot's own next-step line (`:81`) asks for a decomposition with
+**restored** `pif.*` sub-spans. Nothing was dropped at scrape time and
+no rig needs re-checking.
+
+**At HEAD the instrument works**, proven by
+`crates/kiseki-log/tests/hot_path_pif_spans.rs` — five of seven labels
+emit with the documented decomposition holding as an inequality
+(`enqueue_wait + flush_total` = 95.7 % of `total`), and the test fails
+with an empty registry if `register` is not called. The chain is
+verified end to end: `kiseki-server/Cargo.toml:31-37` fans
+`hot-path-trace` to all six crates and `metrics.rs:716` calls
+`hot_path::register`.
+
+### Three limits on what the next attribution pass can see
+
+**1. `pif.flush_total` has an unspanned region, and it only exists in
+multi-node configs.** `intent_fan_coalescer.rs:320-342` builds
+`outer_bytes` — one `WireIntent::from` per intent in the batch plus one
+`encode_aux_outer_tuple` of the whole batch — inside `pif.flush_total`,
+before `pif.local_put` (`:344`), covered by **no** child span. Peer and
+leader resolution (`(cfg.resolver)()`, `:368`) is likewise unspanned.
+Both are guarded by `min_acks > 1`, so they run in every real
+multi-node deployment and never on the single-node fast path. Measured
+consequence: the children account for 84.6 % of `flush_total` on the
+`min_acks = 1` path but only **47.6 %** when `min_acks = 2`. At batch
+cap 16 and 22 k op/s a per-intent wire conversion plus a batch encode is
+not self-evidently negligible, and on a 12.0 ms fan this unattributed
+region is the first place to look.
+
+**2. The documented identity mixes per-intent and per-batch samples.**
+`pif.total` and `pif.enqueue_wait` are observed **once per intent**;
+`pif.flush_total`, `pif.local_put` and `pif.topup` **once per batch**.
+At batch size 1 they are 1:1 and compose directly, which is why the
+single-node test looks clean. Under load with
+`KISEKI_INTENT_FAN_BATCH_MAX=16`, `flush_total` carries ~1/16 the sample
+count of `total`, so **summing them per intent is wrong**. Normalise by
+`kiseki_intent_put_batch_size` (already exported) or compare
+`rate(sum)` over the same window. `raft_shard_store.rs:498-536` states
+the identity without saying which side is per-batch.
+
+**3. `pif.leader_first_hop` has never been observed emitting — and it is
+the span this escalation most needs.** §4's leading candidate for the
+12.0 ms is the ingress→shard-leader forward hop on 5/6 of writes; that
+hop *is* this span. It is guarded by `if !leader_is_local`
+(`intent_fan_coalescer.rs:378`), so nothing single-node can reach it,
+and `pif.rescue_fan` needs a leader-first hop that *failed*. Both are
+confirmed reachable-only-remotely, neither confirmed emitting. The
+existing 3-node test is `#[ignore]`d as flaky under workspace-parallel
+load. **Confirming these two emit on a real 3-node shard is a
+prerequisite for trusting the next attribution pass, not a follow-up.**
+
+### Separately: no CI lane compiles `hot-path-trace`
+
+Zero matches in `Makefile`, `.config/nextest.toml` and every
+`.github/workflows/` file. Demonstrated: `cargo nextest run -p
+kiseki-log --test hot_path_pif_spans` without the feature reports *"0
+tests run"*. This is not why the snapshot lacked the spans — the commit
+ordering is — but it means nothing in CI type-checks the ON branch of
+any `hot_timer!` site, so an instrumentation site can rot unnoticed
+until someone builds a profile binary. Adding a lane is a CI-policy
+call and was not taken.

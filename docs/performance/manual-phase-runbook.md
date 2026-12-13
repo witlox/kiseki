@@ -5,6 +5,34 @@ capture diagnostics if any phase wedges. Mirrors the suite script
 phase-for-phase but runs each block on its own so a single wedge
 doesn't poison the downstream measurements.
 
+> ## ⚠ Written 2026-05-16 for the `compact` profile; three framings are stale
+>
+> Re-checked 2026-12-13. The *procedure* still holds — phase-at-a-time,
+> capture-before-unstick — and `infra/gcp/benchmarks/perf-suite.sh`,
+> `perf-common.sh` and `phases/` all still exist. What is stale:
+>
+> 1. **"F-1 risk phase" throughout is a 2026-05-15 label.** The hydrator
+>    *wedge* was fixed (PR #146/#147 era) and the `default` profile has
+>    since run the full matrix repeatedly. Keep the pre/post hydrator
+>    snapshots in Phase 4 — they are cheap and still diagnostic — but do
+>    not skip phases 4b / 9 / 9b on the assumption that F-1 is live.
+>    The surviving hydrator-adjacent failure is **#261** (GET
+>    availability collapses during deep hydration backlog), which is an
+>    *error-rate* symptom on reads, not a write wedge.
+> 2. **"returns a leader + 3 shards"** (pre-flight) is the 3-node
+>    `compact` shape. Runs from 2026-05-27 onward used 6-node `default`
+>    with 6 shards, and the 2026-06-11 run used **18 shards**. Assert the
+>    shard count you provisioned, not 3.
+> 3. **Phase 6's S3 PUT latency loop (1 KB × 100 serial curl)** is a
+>    latency probe only. It cannot produce a throughput number and must
+>    not be quoted as one; it also does not exercise the per-op quorum
+>    tax that binds the current write path.
+>
+> Also still missing from this runbook: **a phase that snapshots the
+> `pif.*` and `*_fan_inner` histograms.** Those are the current binders'
+> only attribution surface and they are emitted by the server
+> (`/metrics`) — see the note in `roadmap.md`'s W7.
+
 ## Why
 
 The 2026-05-15 evening GCP run wedged at Phase 4 (+205 s). The suite
@@ -207,6 +235,52 @@ Same F-1 risk. Skip if Phase 9 wedged.
 
 Always safe to run. Captures end-state hydrator + raft + chunk-store
 counters for the postmortem.
+
+### Phase 11 — per-fan + `pif.*` decomposition (add this; it is the current binder's only attribution surface)
+
+The write path's two binders are `intent_fan_inner` (12.0 ms) and
+`composition_record` (13.5 ms). Nothing in phases 0–10 reads them.
+
+**Build requirement**: the `pif.*` sub-spans are behind the
+`hot-path-trace` cargo feature, **off by default**
+(`crates/kiseki-tracing/src/hot_path.rs:11-19`). A stock release binary
+emits nothing on `kiseki_hotpath_step_duration_seconds`. Build the
+server with `--features hot-path-trace`, or this phase returns empty.
+
+```bash
+for ip in $ALL_STORAGE; do
+  curl -sf "http://$ip:9090/metrics" | grep -E \
+    'kiseki_gateway_put_phase_duration|kiseki_hotpath_step_duration_seconds' \
+    > "$RESULTS/fan-decomp-$ip.txt"
+done
+```
+
+Read in this order:
+
+- `kiseki_gateway_put_phase_duration_seconds{phase=chunk_fan_inner|intent_fan_inner|parallel_fan_wall}`
+  — the real per-branch latencies. **Ignore
+  `phase=chunk_write|raft_commit|composition_record`**: those are
+  deliberately observed around the `try_join!` wall for dashboard
+  back-compat and all report the same mean by construction
+  (`crates/kiseki-gateway/src/mem_gateway.rs:3470-3553`).
+- `kiseki_hotpath_step_duration_seconds{step="pif.*"}` — splits
+  `intent_fan_inner` into `enqueue_wait` / `flush_total` /
+  `local_put` / `leader_first_hop` / `topup` / `rescue_fan`. This is
+  the measurement the 2026-08-27 escalation names as the next pass.
+
+The paired A/B to run in the same session:
+`KISEKI_INTENT_FAN_BATCH_MAX=128` vs the default 16 — prepared on
+2026-06-10 and never run.
+
+**Do not sum the `pif.*` children naively.** `pif.total` and
+`pif.enqueue_wait` are observed per *intent*; `pif.flush_total`,
+`pif.local_put` and `pif.topup` per *batch* — at cap 16 they carry ~1/16
+the sample count. `pif.flush_total` also has an unspanned region (wire
+conversion, batch encode, peer/leader resolution) that exists only when
+`min_acks > 1`, and `pif.leader_first_hop` is not yet confirmed to emit
+on a real multi-node shard. See the 2026-12-13 amendment to
+`specs/escalations/2026-08-27-write-path-to-half-read.md` before
+interpreting anything this phase captures.
 
 ## When something wedges
 
