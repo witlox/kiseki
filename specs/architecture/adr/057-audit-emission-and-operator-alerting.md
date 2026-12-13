@@ -19,8 +19,10 @@ collide with those reservations.
 ## Problem
 
 `kiseki-audit` is a complete audit *log*. It has an append-only store with
-a Raft-backed and a persistent variant, an `AuditOps` trait
-(`append`/`query`/`tip`), a health report, a verified
+a Raft-backed and a persistent variant, a five-method `AuditOps` trait
+(`append`/`query`/`tip`/`total_events`/`tenant_export` — earlier notes in
+this programme, including `audit-emission-gap.md`, recorded three), a
+health report, a verified
 `audit_policy_kernel`, and **18** `AuditEventType` variants. What it does
 not have is callers.
 
@@ -30,25 +32,66 @@ inventories of this were incomplete, in opposite directions, so the list
 below supersedes the one in
 `specs/escalations/audit-emission-gap.md` §1:
 
-| Crate | Site | Event |
-|---|---|---|
-| `kiseki-keymanager` | `store.rs:76` → `:214`, behind an optional `OnceLock` sink set via `set_audit_log` at `:66` | `KeyRotation` only |
-| `kiseki-server` | `runtime.rs:2809` | boot-time posture |
-| `kiseki-server` | `web/admin_extra.rs:2679` | admin action |
-| `kiseki-server` | `web/admin_extra.rs:3176`, via `kiseki_audit::event::crypto_shred_force_override_event` | shred force-override, **with tenant attribution** |
-| `kiseki-server` | `metrics.rs:826` | — (absent from the escalation's list) |
+| Site | `event_type` | `tenant_id` | `timestamp` |
+|---|---|---|---|
+| `kiseki-keymanager/src/store.rs:76` → `:214`, behind an optional `OnceLock` sink set at `:66` | `KeyRotation` | **`None`, hardcoded at `:85`** | **zeroed** |
+| `kiseki-server/src/runtime.rs:2809` | a variable, `audit_type` | `None` | `now_ms` |
+| `kiseki-server/src/web/admin_extra.rs:2679` | `AdminAction` | `Some(tenant)` | `now_ms` |
+| `kiseki-server/src/web/admin_extra.rs:3176`, via `event.rs:154` `crypto_shred_force_override_event` | `KeyDestruction` | `Some(tenant)` | **zeroed** |
+| `kiseki-server/src/metrics.rs:826` | `SecurityDowngradeEnabled` | `None` | `now_ms` |
 
 `kiseki-audit`'s own `raft_store.rs:159` and `raft/state_machine.rs:133`
 also construct events, but those are the store replicating what it was
 given, not an enforcement point emitting.
 
-**Five emission sites for eighteen event types.**
+**Five emission sites for eighteen event types.** Four variants are
+provably emitted — `KeyRotation`, `AdminAction`, `KeyDestruction`,
+`SecurityDowngradeEnabled` — plus whatever `audit_type` takes at
+`runtime.rs:2809`. So roughly thirteen of eighteen variants are declared,
+documented and never constructed outside tests.
 
 Note `crypto_shred_force_override_event` (`event.rs:154`): it takes
-`tenant_id: OrgId` and is live in production. The tenant-attribution
-pattern this ADR applies to `KeyRotation` in §4 already exists and
-already ships — it simply was not applied to the one event type that
-ships everywhere else.
+`tenant_id: OrgId` and is live. The tenant-attribution pattern §4 applies
+to `KeyRotation` already exists and already ships; it was simply not
+applied to the event type emitted everywhere else.
+
+### Two defects in the events that *do* ship
+
+Reading `AuditOps::append`'s concrete implementation
+(`store.rs`, `impl AuditOps for AuditLog`) settles both.
+
+**(a) The timestamp is never stamped on append, and two emitters send
+zero.** `append` takes `mut event`, overwrites `event.sequence` from the
+verified `audit_policy_kernel::next_audit_sequence`, and sets the shard
+tip. It does **not** touch `event.timestamp`. So the keymanager's zeroed
+`DeltaTimestamp` (`physical_ms: 0`, `millis_since_epoch: 0`,
+`node_id: NodeId(0)`) persists, as does
+`crypto_shred_force_override_event`'s.
+
+Every `KeyRotation` and every shred force-override in the audit log is
+therefore recorded at epoch zero. Those are the two **key-lifecycle**
+events — precisely the ones where *when* is the point. A crypto-shred that
+cannot be placed in time cannot be shown to have occurred before a
+retention deadline, which is the question such a record exists to answer.
+The three `kiseki-server` sites stamp `now_ms` correctly, so the pattern
+is known and followed in three places out of five. The `SequenceNumber(0)`
+in the same constructors *is* a harmless placeholder; the timestamp is
+not.
+
+**(b) `tenant_id: None` is not merely unfilterable — it is the wrong
+shard.** `append` computes
+`event.tenant_id.map_or(ShardKey::System, ShardKey::Tenant)`. With the
+keymanager hardcoding `None`, every `KeyRotation` lands in the **System**
+shard, so `tenant_export(tenant_id)` — which exists, and is the I-A2
+implementation — returns no key rotations for any tenant. The problem §4
+fixes is a routing error, not a missing filter.
+
+The keymanager's own doc comment at `store.rs:74-75` justifies the `None`:
+*"Tenant scope is left as `None` because system-wide rotations apply to
+every tenant."* `rotate()` is also the call the tenant-KEK path uses, so
+the comment defends a wrong value with a false premise. Same defect class
+as `openraft_store.rs:422`'s docstring in Phase 18e — a comment asserting
+a property the code does not have.
 
 There is no alerting subsystem at all — no `Notifier`, no `AlertSink`, no
 webhook, no delivery path of any kind. Two invariants and two BDD
@@ -187,13 +230,32 @@ with decision 6 of the enforcement-parity plan (fail closed on audit).
 
 ### 4. `KeyRotation` gains tenant attribution
 
-`KeyRotation` is currently one cluster-scoped event with no tenant field,
-so per-tenant audit export cannot filter it and
-`include_in_tenant_export` (wired in Phase 18d,
-`admin_extra.rs`) has nothing to act on for the only event type that
-ships today. Add the tenant attribution at the keymanager emission site.
-Rotation of the *system* KEK remains cluster-scoped and is recorded with
-no tenant; rotation of a *tenant* KEK carries that tenant.
+**No schema change is needed.** `AuditEvent` already carries
+`tenant_id: Option<OrgId>` (`event.rs:73`). The defect is that
+`kiseki-keymanager`'s `audit_event` constructor hardcodes `None`
+(`store.rs:85`), which per Problem §(b) routes every `KeyRotation` into
+the System shard and makes `tenant_export` return nothing for any
+tenant's key rotations. `include_in_tenant_export`, wired in Phase 18d,
+has nothing to act on for the only event type that ships.
+
+The fix: thread the tenant through to the emission site and delete the
+doc comment at `store.rs:74-75` that justifies the `None`. Rotation of the
+*system* KEK stays cluster-scoped and is recorded with no tenant;
+rotation of a *tenant* KEK carries that tenant. This is a small change,
+not a design — the shipped `crypto_shred_force_override_event` is the
+pattern.
+
+**Fix the timestamp in the same change.** Per Problem §(a) the keymanager
+and `crypto_shred_force_override_event` both persist an epoch-zero
+`DeltaTimestamp`. Leaving that while adding tenant attribution would
+produce correctly-attributed events that still cannot be ordered. Two
+options, and this ADR picks the second: stamp at each emitter as the three
+`kiseki-server` sites already do, or stamp centrally in `append` as it
+already does for `sequence`. **Stamp in `append`** — it is one place
+instead of eleven, it cannot be forgotten by a new emitter, and it mirrors
+the existing `sequence` handling. An emitter-supplied non-zero timestamp
+must then be preserved rather than overwritten, so that a replayed or
+forwarded event keeps its original time; `append` fills only a zero.
 
 ### 5. The alerting seam
 
@@ -227,7 +289,7 @@ is down, the record survives.
 
 ## Alternatives considered
 
-**Mark the fifteen unemitted variants DOCUMENTED and build nothing.**
+**Mark the ~13 unemitted variants DOCUMENTED and build nothing.**
 Cheapest and fully honest; rejected at the 2026-12-13 decision point
 because it leaves eight specified invariants permanently unenforced and
 `AuditEventType` advertising capability it does not have.
@@ -263,6 +325,11 @@ and that is the defect being fixed.
   This is a prerequisite discovered by this ADR, not scoped by it, and it
   may belong with the Phase 20 lifecycle work (plan decision 4 moves
   lifecycle state into control-plane Raft).
+- `append` gains timestamp stamping for zero-valued timestamps, which
+  changes the recorded time of `KeyRotation` and shred force-override
+  events from epoch zero to the real time. Existing persisted events keep
+  their zeros; a migration note is needed, and any retention or export
+  logic that reads those timestamps must tolerate both.
 - A deployment with no audit sink configured now fails to start. This is a
   breaking operational change and needs a release note.
 - The eight parked scenario lines are restored and must then assert via
@@ -289,8 +356,14 @@ and that is the defect being fixed.
    deployments, or does it need a `KISEKI_ALLOW_UNAUDITED=1` escape hatch?
    An escape hatch is how `KISEKI_ALLOW_MISSING_KERNEL_REPLAY` stayed
    honest — it is read only as `"1"` and CI pins it to `"0"`.
-4. `AlertSink` in `kiseki-common` needs confirming against `arch-check`'s
-   dependency rules before implementation.
+4. ~~`AlertSink` in `kiseki-common` needs confirming against
+   `arch-check`'s dependency rules.~~ **Answered while writing this ADR**:
+   permitted. `kiseki-common` is absent from the forbidden-dependency
+   pattern in `Makefile:242`, and `arch-check`'s own comment records
+   `kiseki-common` as the correct home for a rule two layers must share,
+   citing the Phase 18e I-L15 predicate as precedent. Left visible rather
+   than deleted, because an open question that turns out answerable from
+   the repo should be recorded as answered, not quietly dropped.
 
 ## Spec references
 
