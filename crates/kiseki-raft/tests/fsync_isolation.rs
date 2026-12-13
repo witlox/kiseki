@@ -198,6 +198,7 @@ fn shared_db_round_secs(shards: u64, rounds: u64, reps: usize) -> f64 {
 /// persist costs a little more than a single `SyncAll` commit — so the
 /// amortisation only pays from N≥2.
 #[test]
+#[ignore = "slow: perf instrument — ratio bound calibrated on one idle host; CI measured 4.70x against the 4.0x limit. Not a gate."]
 fn fsync_amortises_with_a_shared_database_but_not_per_shard() {
     const N_LOW: u64 = 1;
     const N_HIGH: u64 = 8;
@@ -227,10 +228,17 @@ fn fsync_amortises_with_a_shared_database_but_not_per_shard() {
         b_high * 1e3,
     );
 
-    // Host-independent. Measured x0.90 and x0.65 on the reference box
-    // (i.e. flat, or better at N=8 than N=1); the per-shard layout
-    // measures x8.3 on the same host. 4.0 splits the regimes with an
-    // order of magnitude of headroom on both sides.
+    // NOT host-independent — that claim was wrong and CI falsified it.
+    // Measured x0.90 and x0.65 on the reference box (flat, or better at
+    // N=8 than N=1), but the GitHub runner measured **4.70x** against this
+    // 4.0 limit, which is why the test is now #[ignore]d.
+    //
+    // The finding still holds: the per-shard layout measures x8.3 on the
+    // reference host, so the two layouts are genuinely in different
+    // regimes. What does not hold is gating Tier 1 on the boundary — at
+    // 4.70x under load versus 8.3x for the other layout there is under 2x
+    // of real separation, and widening the bound far enough to be safe
+    // would stop it distinguishing the layouts at all.
     assert!(
         b_scaling < 4.0,
         "a shared Database's round cost scaled {b_scaling:.2}x from \
