@@ -1518,3 +1518,82 @@ DOCUMENTED only" — is what those three now do.
 This is a better-sized follow-up than the open 1 867-unreachable-step
 question: it is a named list of ~11+ sites with an agreed fix. Recommend it
 as the next BDD-honesty tranche.
+
+---
+
+## Phase 18 decisions, 2026-12-13
+
+Four decisions taken after the tranche items were grounded against code.
+The groundings matter as much as the answers, because three of the four
+items were described incorrectly in the plan.
+
+### 18c — `WorkloadPolicy` is derived from `Namespace` config
+
+`WorkloadPolicy` (`kiseki-advisory/src/policy.rs:390`) has **no production
+construction path** — `new` is called only from
+`tests/workflow_advisory_unit.rs:270,:716`. Since every 18c item reads
+policy, the tranche had no runtime source for the thing it gates on.
+
+**Decided**: build it from the per-namespace config the control plane
+already stores and serves. No new RPC and no new proto surface; the cost
+is coupling the advisory service to the `Namespace` shape, which is
+acceptable against the alternatives (a dedicated fetch RPC with its own
+staleness semantics, or a cluster-wide static policy that would defeat
+`k_anonymity_minimum` and per-tenant priority caps outright).
+
+This unblocks `k_anonymity_minimum` as genuinely per-tenant.
+
+### 18g — the server becomes the stream-cap enforcement point
+
+Grounding, which inverts how the plan reads: **the native server does not
+enforce per-tenant stream caps at all.** `ServerImpl.stream_caps` and
+`ServerImpl.max_streams_per_tenant` (`native/server.rs:69-71`) are
+`#[allow(dead_code)]`, `max_streams_per_tenant` is read **nowhere**, and
+the comment at `:66-67` says the fields exist so "runtime wiring in Phase
+4 doesn't churn the public `ServerImpl` shape."
+
+The only live guard is **client-side and cooperative**
+(`kiseki-client/src/native/stream_slot.rs`, whose own module doc says "the
+client cooperates"). A well-behaved client limits itself; a buggy or
+hostile one is unbounded. I-NG11 is therefore not enforced against
+untrusted clients today.
+
+**Decided**: `ServerImpl::admit_stream` calls the kernel before staging
+allocation on all five streaming handlers; the client-side slot guard stays
+as an early-reject optimisation.
+
+### 18g — `cap == 0` means reject-all, matching the frozen spec
+
+Client production code treats `cap == 0` as "no cap"
+(`stream_slot.rs:52`: `if self.cap_per_tenant > 0 && current >= …`). The
+verified kernel is `active_tenant_streams < max_streams_per_tenant`
+(`kiseki-proto/src/native_gateway_kernel.rs:49`), so `max = 0` rejects
+every stream, and `SatisfiesING11StreamCap` is a complete iff — the proof
+*requires* that reading.
+
+**Decided**: flip the client to match the kernel. Spec-correct, and it
+keeps the proof meaningful without touching frozen Lean.
+
+**This is a breaking change** for any deployment that set `0` expecting
+unlimited: it silently becomes reject-all. Needs a release note, and the
+BDD scenario "cap of 0 rejects every stream" that Phase 19e records as an
+unwitnessed boundary.
+
+### 18h — `should_refuse_skew_writes` is removed from the tranche
+
+**Not** decided as delete-or-construct, because the premise was wrong.
+Investigating "why isn't it wired up?" found that the input does not
+exist: nothing measures clock quality (every site hardcodes
+`ClockQuality::Ntp`), nothing constructs a `SkewObservation`, and the chaos
+injector the plan says gives the BDD lever "for free" is write-only.
+Wiring the refusal today would produce a gate that is reachable, covered,
+and refuses nothing — ever.
+
+I-T6 is marked `Confirmed` and none of its three clauses is implemented,
+while the write-refusal behaviour the code implements is in no invariant at
+all.
+
+Escalated to
+`specs/escalations/2026-12-13-i-t6-clock-quality-is-asserted-never-measured.md`.
+Needs an ADR for the measurement layer; 18h's two claims about this item
+are false and should be struck.
