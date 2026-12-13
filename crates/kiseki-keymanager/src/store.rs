@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use kiseki_audit::event::{AuditEvent, AuditEventType};
 use kiseki_audit::store::AuditOps;
-use kiseki_common::ids::{NodeId, SequenceNumber};
+use kiseki_common::ids::{NodeId, OrgId, SequenceNumber};
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
 use kiseki_crypto::keys::SystemMasterKey;
@@ -71,9 +71,24 @@ impl MemKeyStore {
     }
 
     /// Build the canonical audit event for a key-lifecycle operation
-    /// driven by this store. Tenant scope is left as `None` because
-    /// system-wide rotations apply to every tenant.
-    fn audit_event(event_type: AuditEventType, description: String) -> AuditEvent {
+    /// driven by this store.
+    ///
+    /// `tenant_id` is a parameter rather than a hardcoded `None` so that
+    /// each call site states its own scope (ADR-057 §4). The only rotation
+    /// this store performs today is of the **system** master key, which is
+    /// genuinely cluster-scoped and so passes `None` — but a future
+    /// tenant-KEK operation must not inherit that silently, because
+    /// `tenant_id` is what routes an event to a tenant shard and therefore
+    /// what decides whether `tenant_export` can ever return it.
+    ///
+    /// The timestamp is left at epoch zero deliberately: `AuditOps::append`
+    /// fills a zero centrally, for the same reason it assigns `sequence`
+    /// there. This store reads no clock of its own.
+    fn audit_event(
+        event_type: AuditEventType,
+        tenant_id: Option<OrgId>,
+        description: String,
+    ) -> AuditEvent {
         AuditEvent {
             sequence: SequenceNumber(0),
             timestamp: DeltaTimestamp {
@@ -89,7 +104,7 @@ impl MemKeyStore {
                 quality: ClockQuality::Ntp,
             },
             event_type,
-            tenant_id: None,
+            tenant_id,
             actor: "kiseki-keymanager".into(),
             description,
         }
@@ -213,6 +228,8 @@ impl KeyManagerOps for MemKeyStore {
         if let Some(audit) = self.audit.get() {
             audit.append(Self::audit_event(
                 AuditEventType::KeyRotation,
+                // The system master key is cluster-scoped: no tenant.
+                None,
                 format!("system master key rotated to epoch {next_epoch}"),
             ));
         }

@@ -27,6 +27,57 @@ pub struct AuditQuery {
     pub event_type: Option<AuditEventType>,
 }
 
+/// Wall-clock milliseconds since the Unix epoch, or `0` if the clock is
+/// before the epoch.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// A `DeltaTimestamp` reading the current wall clock, for emission sites
+/// that have no `AuditEvent` to stamp (ADR-057 §4).
+///
+/// `quality` is `Ntp` because that is what every other production site
+/// asserts; nothing here measures it. See the I-T6 escalation.
+pub(crate) fn stamped_now() -> kiseki_common::time::DeltaTimestamp {
+    let ms = now_ms();
+    kiseki_common::time::DeltaTimestamp {
+        hlc: kiseki_common::time::HybridLogicalClock {
+            physical_ms: ms,
+            logical: 0,
+            node_id: kiseki_common::ids::NodeId(0),
+        },
+        wall: kiseki_common::time::WallTime {
+            millis_since_epoch: ms,
+            timezone: "UTC".into(),
+        },
+        quality: kiseki_common::time::ClockQuality::Ntp,
+    }
+}
+
+/// Stamp `event.timestamp` with the current wall clock **only if the
+/// emitter left it zero** (ADR-057 §4).
+///
+/// Emission sites are many and `append` is few, so the timestamp is
+/// filled centrally for the same reason `sequence` is: one place that a
+/// new emitter cannot forget. A non-zero emitter-supplied timestamp is
+/// preserved, so a replayed or forwarded event keeps its original time —
+/// which is what makes this safe to call on the replay path too.
+///
+/// `quality` is deliberately left as the emitter set it. Nothing in this
+/// system measures clock quality (every production site hardcodes `Ntp`),
+/// so stamping one here would manufacture a fact; see
+/// `specs/escalations/2026-12-13-i-t6-clock-quality-is-asserted-never-measured.md`.
+pub(crate) fn stamp_if_zero(event: &mut AuditEvent) {
+    if event.timestamp.hlc.physical_ms != 0 || event.timestamp.wall.millis_since_epoch != 0 {
+        return;
+    }
+    let ms = now_ms();
+    event.timestamp.hlc.physical_ms = ms;
+    event.timestamp.wall.millis_since_epoch = ms;
+}
+
 /// Audit log operations trait.
 ///
 /// All methods take `&self` — implementations use interior mutability.
@@ -83,6 +134,7 @@ impl Default for AuditLog {
 
 impl AuditOps for AuditLog {
     fn append(&self, mut event: AuditEvent) {
+        stamp_if_zero(&mut event);
         let mut shards = self.shards.lock().lock_or_die("store.shards");
         let key = event.tenant_id.map_or(ShardKey::System, ShardKey::Tenant);
         let shard = shards.entry(key).or_insert_with(|| AuditShard {
@@ -171,6 +223,87 @@ mod tests {
 
     fn test_tenant() -> OrgId {
         OrgId(uuid::Uuid::from_u128(100))
+    }
+
+    /// An event as the keymanager and `crypto_shred_force_override_event`
+    /// actually build one: epoch-zero, because the emitter reads no clock.
+    fn unstamped_event() -> AuditEvent {
+        AuditEvent {
+            sequence: SequenceNumber(0),
+            timestamp: DeltaTimestamp {
+                hlc: HybridLogicalClock {
+                    physical_ms: 0,
+                    logical: 0,
+                    node_id: NodeId(0),
+                },
+                wall: WallTime {
+                    millis_since_epoch: 0,
+                    timezone: "UTC".into(),
+                },
+                quality: ClockQuality::Ntp,
+            },
+            event_type: AuditEventType::KeyRotation,
+            tenant_id: None,
+            actor: "kiseki-keymanager".into(),
+            description: "system master key rotated".into(),
+        }
+    }
+
+    // --- ADR-057 §4: append fills a zero timestamp, preserves a real one ---
+
+    #[test]
+    fn append_fills_an_epoch_zero_timestamp() {
+        let log = AuditLog::new();
+        log.append(unstamped_event());
+
+        let events = log.query(&AuditQuery {
+            tenant_id: None,
+            from: SequenceNumber(1),
+            limit: 10,
+            event_type: None,
+        });
+        assert_eq!(events.len(), 1, "the event should be queryable");
+
+        // Falsifiable both ways: a non-zero value proves `append` stamped
+        // it, and a plausible one proves it stamped a clock reading rather
+        // than a constant. 1_600_000_000_000 ms is 2020-09-13.
+        let ts = &events[0].timestamp;
+        assert!(
+            ts.hlc.physical_ms > 1_600_000_000_000,
+            "append left the HLC at epoch zero: {}",
+            ts.hlc.physical_ms
+        );
+        assert!(
+            ts.wall.millis_since_epoch > 1_600_000_000_000,
+            "append left the wall clock at epoch zero: {}",
+            ts.wall.millis_since_epoch
+        );
+    }
+
+    #[test]
+    fn append_preserves_an_emitter_supplied_timestamp() {
+        // A replayed or forwarded event must keep its original time —
+        // `append` fills only a zero.
+        let log = AuditLog::new();
+        log.append(make_event(Some(test_tenant()), AuditEventType::DataWrite));
+
+        let events = log.query(&AuditQuery {
+            tenant_id: Some(test_tenant()),
+            from: SequenceNumber(1),
+            limit: 10,
+            event_type: None,
+        });
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].timestamp.hlc.physical_ms, 1000,
+            "append overwrote a timestamp the emitter had already set"
+        );
+        assert_eq!(events[0].timestamp.wall.millis_since_epoch, 1000);
+        assert_eq!(
+            events[0].timestamp.hlc.node_id,
+            NodeId(1),
+            "stamping must not disturb the rest of the timestamp"
+        );
     }
 
     #[test]

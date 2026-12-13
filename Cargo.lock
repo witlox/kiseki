@@ -2066,6 +2066,7 @@ dependencies = [
  "kiseki-common",
  "kiseki-raft",
  "openraft",
+ "postcard",
  "proptest",
  "serde",
  "serde_json",
