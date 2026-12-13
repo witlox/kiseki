@@ -83,10 +83,20 @@ Earlier text citing "137 rows" counted table headers and separators.
 
 ---
 
-## Verified enforcement status (2026-12-11)
+## Verified enforcement status (2026-12-11, extended 2026-12-13)
 
 These are the only rows checked against the implementation. Everything else in
-this document is **UNVERIFIED**. Statuses:
+this document is **UNVERIFIED**.
+
+**Read `—` in the per-family `Enforced` columns as "never checked", not as
+"not enforced"** — and note that it equally cannot mean "checked and fine".
+The 2026-12-11 pass deep-read 40 rows and found 19 not enforced, but recorded
+only the clearest; the ~21 rows that were fine were never written down. Of
+**118** family-table rows, **18** now carry a verdict and **100 do not**. No
+row in this document has ever been marked `ENFORCED`. Phase 22c is the pass
+that closes this, and it must record positives as it goes.
+
+Statuses:
 
 - **ENFORCED** — the shipped execution path applies the rule
 - **PARTIAL** — some conjuncts or behaviours apply; others do not
@@ -106,6 +116,12 @@ this document is **UNVERIFIED**. Statuses:
 | I-WA16 (hint payload admission) | **DIVERGENT** | Proven rule rejects over-budget payloads outright ("never silently truncated"); `kiseki-advisory/src/policy.rs:196` **truncates**. |
 | I-NG11 (per-tenant stream cap) | **DIVERGENT** | Enforced **client-side** only (`kiseki-client/src/native/stream_slot.rs:52`), bypassable by a hostile tenant; the server's `max_streams_per_tenant` has no read site. Semantics also differ: production treats `cap == 0` as *unlimited*, the proven rule rejects everything at `max == 0`. |
 | I-WA5 (k-anonymity floor) | **PARTIAL** | Proven rule is `max(5, policy_k)`; `kiseki-advisory/src/telemetry.rs:134` hardcodes `K_ANONYMITY_THRESHOLD = 5`, so a policy-configured higher k is ignored. |
+| I-T2 (quota enforcement) | **UNBUILT** | `check_quota_consumption` (`kiseki-control/src/tenant.rs:125`) has **zero callers**. No write path checks quota. Unlike the rows above this one it has no hits under `verification/`, so this is specified-but-unenforced, not proven-but-unenforced. *(2026-12-13: named by the 2026-12-11 pass, re-verified.)* |
+| I-V4 (MVCC pin TTL) | **UNBUILT** | No pin reaper. `expire_pins` (`kiseki-view/src/view.rs:92`, impl `:328`) is called only from `kiseki-acceptance/tests/steps/view.rs` (`:166`, `:531`, `:538`). Pins therefore never expire in production, so the TTL is advisory. *(2026-12-13: re-verified.)* |
+| I-D2 (device state transitions audited) | **UNBUILT** | `DeviceStateTransition` (`kiseki-chunk/src/device.rs:143`) is constructed only at `:313`, past the `#[cfg(test)]` boundary at `:233`. No production path emits it. *(2026-12-13: re-verified.)* |
+| I-A6 (tuning changes audited) | **UNBUILT** | `SetTuningParams` (`kiseki-server/src/storage_admin.rs:945`) emits nothing. Three compounding problems: (a) the only `TuningParameterChanged` in the tree is a struct declared **inside a unit test body** (`kiseki-control/src/storage_admin.rs:779`) which sets `old_value: 100` and then asserts `event.old_value == 100` — a self-asserting test named `compaction_rate_change_audited`; (b) its three BDD steps (`kiseki-acceptance/tests/steps/admin.rs:1115`, `:1119`, `:1124`) are bound to **no scenario at all** — zero `.feature` hits — and two of them are `todo!()`, so nothing ever runs them; (c) `then_tuning_values` (`:1124`) builds two local `CompactionConfig`s and asserts they differ, which is self-witnessing but invisible to `self-witnessing-steps.py` because the values are locals rather than world state. *(2026-12-13: found during the 22c inspection.)* |
+| I-L6 (hard shard ceiling) | **UNBUILT** | No background shard monitor. `compute_split_plan` (`kiseki-log/src/split.rs:137`) and `check_and_plan` (`:181`) are the only production callers of `SplitConfig::should_split`, and **both have zero callers outside `split.rs`**. Compounding: `should_split` passes literal `0, 0` for the two throughput arguments (`split.rs:46-47`), so even once driven the 3-D kernel check degenerates to 2-D. *(2026-12-13: re-verified and extended.)* |
+| I-L11 (cluster ratio floor split trigger) | **UNBUILT** | No topology-change evaluator. `check_ratio_floor` and `evaluate_ratio_floor` are called only from `kiseki-acceptance/tests/steps/cluster.rs` (`:802`, `:824`, `:898`, `:915`, `:1070`). ADR-033's background evaluator does not exist. *(2026-12-13: re-verified.)* |
 
 **Rows whose stated enforcement point does not exist.**
 
@@ -171,12 +187,12 @@ as they are triaged. Until then, treat them as UNVERIFIED like the rest.
 | I-L3 (delta immutable once committed) | `kiseki-log` storage layer | Append-only SSTable format; no mutation API | — | — |
 | I-L4 (GC requires all consumers advanced) | `kiseki-log` watermark-advance GC | ConsumerWatermarks checked; min(all watermarks) = GC boundary (deltas with `sequence < boundary` pruned; `== boundary` survives). Enforced at four points: `raft/state_machine.rs` prunes on every applied `AdvanceWatermark` (P3a — replicated, deterministic on all replicas); `raft_shard_store.rs` supervisor watermark round proposes min over EVERY voter's reported hydrator position (any missing voter skips the round); membership-add guard (`OpenRaftLogStore::guard_replica_add` + the `test_cluster.rs` add paths) refuses a NEW replica with `DeltaLogPruned` once boundary > 1 (a fresh replica's hydrator cannot replay pruned history — ADR-040 §D6.3); admin gRPC boundary (`crates/kiseki-server/src/storage_admin.rs` SplitShard/MergeShards) fail-fast-refuses full-replay lifecycle ops with FAILED_PRECONDITION BEFORE the control-plane RecordSplit/RecordMerge mutates topology (no dangling shard group on refusal; the deep gates in `redistribute_upper_half` / `merge::copy_phase` remain as defense in depth). BDD: multi-node-raft.feature "SplitShard on a pruned delta log is refused" via the `/admin/test/shard/{id}/advance-watermark/{pos}` knob. | `shard_kernel::is_consumer_stalled`, `shard_kernel::is_delta_gc_eligible`, `view_pin_kernel::pin_protects_sequence` | — |
 | I-L5 (composition visible only after chunks durable) | `kiseki-composition` write path | Finalize step gates visibility; chunks confirmed before delta commit | — | — |
-| I-L6 (hard shard ceiling) | `kiseki-log` shard monitor | Background task checks dimensions; triggers SplitShard | `split_merge_kernel::should_split_3d` | — |
+| I-L6 (hard shard ceiling) | `kiseki-log` shard monitor | Background task checks dimensions; triggers SplitShard | `split_merge_kernel::should_split_3d` | **UNBUILT** |
 | I-L7 (header/payload structural separation) | `kiseki-log` + `kiseki-crypto` | DeltaHeader + DeltaPayload structs; compaction reads headers only | — | — |
 | I-L8 (cross-shard rename = EXDEV) | `kiseki-composition` rename handler | Check source/target shard; return EXDEV if different | `split_merge_kernel::is_cross_shard_exdev` | — |
 | I-L9 (inline payload immutable after write) | `kiseki-log` delta storage | inline_threshold_bytes changes apply prospectively only; existing deltas untouched | — | — |
 | I-L10 (initial shard topology) | `kiseki-control` namespace creation | **ADR-033.** Two-phase creation: (1) create all N Raft groups, wait for quorum (rollback all on partial failure — ADV-033-1); (2) commit shard map atomically. `Creating` namespace state prevents partial-range coverage. Replaces `crates/kiseki-control/src/namespace.rs:64-67`. | `shard_topology_kernel::compute_initial_shards_u32`, `shard_topology_kernel::key_in_shard_range_u64`, `shard_topology_kernel::resolve_tenant_requested_shards` | — |
-| I-L11 (cluster ratio floor split trigger) | `kiseki-control` topology monitor | **ADR-033.** Background evaluator on topology-change events computes `shard_count / active_node_count` per namespace; if < `ratio_floor` (1.5), schedules auto-splits on largest shards until floor satisfied. Reuses I-L6 split mechanism. | `shard_topology_kernel::ratio_floor_satisfied_milli`, `split_merge_kernel::can_merge_adjacent_shards`, `split_merge_kernel::can_merge_post_ratio_milli` | — |
+| I-L11 (cluster ratio floor split trigger) | `kiseki-control` topology monitor | **ADR-033.** Background evaluator on topology-change events computes `shard_count / active_node_count` per namespace; if < `ratio_floor` (1.5), schedules auto-splits on largest shards until floor satisfied. Reuses I-L6 split mechanism. | `shard_topology_kernel::ratio_floor_satisfied_milli`, `split_merge_kernel::can_merge_adjacent_shards`, `split_merge_kernel::can_merge_post_ratio_milli` | **UNBUILT** |
 | I-L12 (best-effort round-robin leader placement) | `kiseki-control` placement engine | **ADR-033.** On shard creation/split/merge: query namespace per-node leader counts, pick minimum, deterministic tie-break on lowest `NodeId`. Replaces `crates/kiseki-log/src/auto_split.rs:107` (leader inheritance bug). | `node_drain_kernel::node_is_voter_replacement_eligible`, `shard_topology_kernel::prefer_leader_candidate` | **UNBUILT** |
 | I-L13 (shard merge trigger) | `kiseki-control` merge candidate scanner | **ADR-034.** Periodic background scanner (5-min interval) evaluates adjacent shard pairs: combined utilization < 25% for merge interval (24h) AND post-merge ratio ≥ floor. At most one merge per namespace at a time. | `split_merge_kernel::can_merge_adjacent_shards`, `split_merge_kernel::can_merge_post_ratio_milli`, `split_merge_kernel::combined_under_quarter_ceiling` | **UNBUILT** |
 | I-L14 (merge preserves total order) | `kiseki-log` merge protocol | **ADR-034.** Copy-then-cutover: interleave deltas by `hashed_key`; within same key, preserve per-shard sequence order by HLC. Cutover pause < 50ms. `ShardMerged` event records merge HLC for consumer switchover. | `split_merge_kernel::merge_tiebreak_order_code` | — |
@@ -199,7 +215,7 @@ as they are triaged. Until then, treat them as UNVERIFIED like the rest.
 | Invariant | Intended enforcement point | Mechanism | Proven | Enforced |
 |---|---|---|---|---|
 | I-D1 (auto-repair on device failure) | `kiseki-chunk` repair subsystem (intra-node) + `kiseki-chunk-cluster` fabric fetch fallback (cross-node, Phase 16a) | Device failure event → identify affected chunks → EC reconstruct → re-place. Phase 16a adds: missing local fragment on read → ClusteredChunkStore walks the placement list and calls `GetFragment` on a healthy peer; the chunk is served degraded rather than failing the read. The 16b repair scrub then re-replicates back to a healthy device. | — | — |
-| I-D2 (device state transitions audited) | `kiseki-server` device monitor | State change → audit event to cluster audit shard with timestamp, reason, admin | `crush_placement_kernel::device_transition_valid` | — |
+| I-D2 (device state transitions audited) | `kiseki-server` device monitor | State change → audit event to cluster audit shard with timestamp, reason, admin | `crush_placement_kernel::device_transition_valid` | **UNBUILT** |
 | I-D3 (auto-evacuation on SMART/sectors) | `kiseki-server` device monitor | SMART wear >90% (SSD) or >100 bad sectors (HDD) → background evacuation | — | — |
 | I-D4 (EC fragments on distinct devices) | `kiseki-chunk` CRUSH placement | hash(chunk_id, frag_idx) → device; distinct-device constraint enforced | `crush_placement_kernel::can_place_fragments`, `crush_placement_kernel::lift_removed_device_slot` | — |
 | I-D5 (RemoveDevice requires evacuated) | `StorageAdminService` RPC handler | Precondition check: reject if device state ≠ Removed | `crush_placement_kernel::can_remove_device_state`, `crush_placement_kernel::device_transition_valid` | **UNBUILT** |
@@ -219,14 +235,14 @@ as they are triaged. Until then, treat them as UNVERIFIED like the rest.
 | I-V1 (derivable from shards alone) | `kiseki-view` rebuild | rebuild_view replays from position 0; no external deps | `view_pin_kernel::next_view_state_on_advance` | — |
 | I-V2 (consistent prefix up to watermark) | `kiseki-view` stream processor | Sequential delta consumption; watermark tracks position | `view_pin_kernel::next_view_state_on_advance`, `view_pin_kernel::next_view_watermark` | — |
 | I-V3 (cross-view consistency per protocol) | `kiseki-view` + `kiseki-gateway-*` | ViewDescriptor.consistency enforced by stream processor tick rate | `view_pin_kernel::is_within_staleness_bound` | — |
-| I-V4 (MVCC pin TTL) | `kiseki-view` pin manager | Background reaper expires pins past TTL | `view_pin_kernel::clamp_pin_ttl_ms`, `view_pin_kernel::is_pin_expired`, `view_pin_kernel::pin_protects_sequence` | — |
+| I-V4 (MVCC pin TTL) | `kiseki-view` pin manager | Background reaper expires pins past TTL | `view_pin_kernel::clamp_pin_ttl_ms`, `view_pin_kernel::is_pin_expired`, `view_pin_kernel::pin_protects_sequence` | **UNBUILT** |
 
 ## Tenant invariants
 
 | Invariant | Intended enforcement point | Mechanism | Proven | Enforced |
 |---|---|---|---|---|
 | I-T1 (full tenant isolation) | `kiseki-gateway-*` + `kiseki-client` auth + `kiseki-chunk-cluster` (Phase 16a) | mTLS cert validation; tenant_id checked on every request. Phase 16a adds two layers: (1) the `cluster_chunk_state` Raft table is keyed by `(tenant_id, chunk_id)` so cross-tenant dedup cannot leak refcount inference between tenants; (2) the SAN-role interceptor on `ClusterChunkService` rejects `spiffe://cluster/org/<uuid>` tenant certs with PermissionDenied, blocking the leaked-tenant-cert exfil path. | `tenant_policy_kernel::is_same_tenant_u128` | — |
-| I-T2 (quota enforcement) | `kiseki-control/src/policy.rs` + gateway/client | Quota check before write; reject with QuotaExceeded | `tenant_policy_kernel::quota_child_within_parent`, `tenant_policy_kernel::quota_op_admitted` | — |
+| I-T2 (quota enforcement) | `kiseki-control/src/policy.rs` + gateway/client | Quota check before write; reject with QuotaExceeded | `tenant_policy_kernel::quota_child_within_parent`, `tenant_policy_kernel::quota_op_admitted` | **UNBUILT** |
 | I-T3 (tenant keys not accessible to others) | `kiseki-crypto` + process isolation | Separate processes per tenant (ADR-012); mlock on key material | — | — |
 | I-T4 (cluster admin needs approval) | `kiseki-control/src/iam.rs` | AccessRequest workflow; deny by default | `tenant_policy_kernel::access_grant_is_active`, `tenant_policy_kernel::access_request_transition_valid` | — |
 | I-T4c (pool mods audited to tenant) | `StorageAdminService` + `kiseki-audit` | Pool modifications logged to affected tenant's audit shard | — | — |
@@ -275,7 +291,7 @@ as they are triaged. Until then, treat them as UNVERIFIED like the rest.
 | I-A2 (tenant export coherent) | `kiseki-audit` + `kiseki-server/src/web/admin_extra.rs` | Filter pipeline: tenant events + system event filter | `audit_policy_kernel::include_in_tenant_export` | — |
 | I-A3 (cluster admin: tenant-anonymous) | `kiseki-audit` + `kiseki-server/src/web/admin_extra.rs` | Anonymization layer on system metrics export | `audit_policy_kernel::visible_in_cluster_admin_view` | — |
 | I-A4 (audit log is GC consumer) | `kiseki-log` + `kiseki-audit` | Audit watermark tracked per tenant audit shard (ADR-009) | `audit_policy_kernel::audit_consumer_allows_delta_gc`, `shard_kernel::is_delta_gc_eligible` | **UNBUILT** |
-| I-A6 (tuning changes audited) | `StorageAdminService` | SetTuningParams → TuningParameterChanged event to cluster audit shard | — | — |
+| I-A6 (tuning changes audited) | `StorageAdminService` | SetTuningParams → TuningParameterChanged event to cluster audit shard | — | **UNBUILT** |
 
 ## Operational invariants
 
@@ -337,7 +353,7 @@ as they are triaged. Until then, treat them as UNVERIFIED like the rest.
 | I-WA16 (hint payload size bound) | `kiseki-advisory` ingress | Per-hint schema validator: prefetch-tuple cap from policy (default 4096, max 16384); 4 KiB hard cap for other hint types; oversize → `hint_too_large` + audit | `telemetry_budget_kernel::hint_payload_admissible` | **DIVERGENT** |
 | I-WA17 (declare-rate bound) | `kiseki-advisory/src/workflow.rs` + `kiseki-control/src/policy.rs` | Token-bucket rate limiter per `(workload_id)` at default 10/s; exceed → `declare_rate_exceeded` + audit | `telemetry_budget_kernel::workflow_declare_admitted` | — |
 | I-WA18 (prospective policy application) | `kiseki-advisory` session manager | Snapshot effective policy at `DeclareWorkflow` into the workflow record; `PhaseAdvance` re-validates against current policy; revocation → `profile_revoked` / `priority_revoked`; active telemetry subscriptions re-evaluated on policy narrowing, terminated with `SUBSCRIPTION_REVOKED` StreamWarning | `advisory_policy_kernel::hint_within_capability_bounds` | — |
-| workflow_ref header carriage | `kiseki-server` gRPC interceptor | Binary metadata key `x-kiseki-workflow-ref-bin` (16 bytes); lifted into request-scoped context; data-path protos unchanged (ADR-021 §3.a) |
+| workflow_ref header carriage | `kiseki-server` gRPC interceptor | Binary metadata key `x-kiseki-workflow-ref-bin` (16 bytes); lifted into request-scoped context; data-path protos unchanged (ADR-021 §3.a) | — | — |
 
 ## Small-file placement invariants (ADR-030)
 

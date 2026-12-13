@@ -213,7 +213,12 @@ measurable.
 | **18b** enforcement-map Proven/Enforced split | **landed** | 117 rows; **73** name a proven fn, **12** have a checked enforcement verdict |
 | BDD honesty gate (`fail_on_skipped` + 8 `@deferred-feature`) | **landed** | `device-inventory.feature` can no longer report 8 stepless scenarios as green |
 | `invariant-attribution` gate (22a, pulled early) | **landed** | **54** over-claims baselined shrink-only; wired into `make check` + CI |
-| ADR hygiene (duplicate 049, ADR-040 `${THIS_COMMIT}`) | **landed** | `adr/` and the docs mirror agree at 53 |
+| ADR hygiene (duplicate 049, ADR-040 `${THIS_COMMIT}`) | **landed** | `adr/` and the docs mirror agree at **52** (053 after this row was written; ADR-052 and ADR-053 were later deleted as duplicates — see the 2026-12-13 frugality review) |
+| **18d** audit visibility + authorization | **landed 2026-12-12** | see "Phase 18d" below; N5 closed by renaming, the real defect was authorization |
+| **18e** shard topology and log | **landed 2026-12-12** | `is_cross_shard_exdev` wired; **2 items blocked**, same root cause; a High-severity midpoint defect found en route |
+| **18f** BDD honesty part (a) | **landed** | see "Phase 18f outcome"; three fabricated depth witnesses removed |
+| **ADR-057** audit emission + alerting seam | **Accepted rev 2; §4 + claim 2 landed 2026-12-13** | emitted events with real callers 5 → 7. Claim 2 also unparked as 2 `@integration` scenarios. **Not a Phase 18–22 item** — it came out of the 2026-12-13 escalations and has no home in the phase structure below |
+| **22c** the 117-row audit | **inspection done + first tranche landed 2026-12-13** | baseline corrected below: the backlog was **106, not 117**; 6 known-but-untranscribed findings verified and recorded, so **100 remain**. I-A6 and I-L6 grew new sub-findings on re-verification |
 
 Two numbers worth carrying forward, both worse than the plan first assumed:
 
@@ -638,7 +643,66 @@ have shipped.
 
 Structure as the previous pass did: N rows deep-read per week, output appended to
 `enforcement-map.md`'s verified-status table, blockers escalated immediately.
-**Sizing**: 117 rows × 30–45 min ≈ 60–90 hours ≈ 2–3 weeks, plus unbounded remediation.
+
+### Inspection before starting (2026-12-13) — the baseline was wrong in four ways
+
+This plan quotes **three different counts** for the document 22c audits — "128
+rows" (Context), "137 data rows" (18b's description), "117 rows" (18b's landed
+row). None is today's number. Measured against
+`specs/architecture/enforcement-map.md` on 2026-12-13:
+
+| Quantity | Measured | Note |
+|---|---|---|
+| Family-table data rows | **118** | lines 165–369, the 19 per-family tables |
+| Rows with an `Enforced` verdict | **12** → **18** after the first tranche | and **every one is negative** |
+| Rows with no `Enforced` verdict | **106** → **100** after the first tranche | ← the real 22c backlog |
+| Rows with a `Proven` entry | 73 | matches 18b |
+| Rows in the `Verified enforcement status` table | **11** | 6 UNBUILT, 3 PARTIAL, 2 DIVERGENT |
+| Malformed rows (wrong column count) | **1, now fixed** | `workflow_ref header carriage` kept 3 cells through 18b's migration, so it was invisible to any column-aware check |
+
+Four corrections that change how 22c should run:
+
+1. **The backlog is 106, not 117.** Not a rounding difference: 12 rows already
+   carry a verdict, and the document has changed shape since the plan was
+   written.
+
+2. **Not one row in the document is marked `ENFORCED`.** All 12 verdicts are
+   UNBUILT, PARTIAL or DIVERGENT. This is *not* the same as a 100 % failure
+   rate — the 2026-12-11 pass deep-read **40** rows and found **19** not
+   enforced (the 47.5 % base rate), but only the 11 clearest were tabled. The
+   21 rows that were fine were never recorded as fine. The `ENFORCED` status
+   **is** defined (`enforcement-map.md:90`) — it has simply never been used.
+   **So a reader cannot distinguish "checked and enforced" from "never
+   checked": both read as `—`.** 22c must therefore record positives as it
+   goes, not only findings. An audit that writes down only what it broke
+   leaves its own output with the defect it exists to find.
+
+3. **~8 findings are already known and never transcribed.** The 2026-12-11 pass
+   named I-T2, I-D2, I-A6, I-V4, I-L6/I-L11 and I-N1/I-N5 as not enforced
+   beyond the 11 it tabled. Three were spot-checked today and all three still
+   hold, two days and two landed tranches later:
+   - **I-T2** — `check_quota_consumption` (`kiseki-control/src/tenant.rs:125`)
+     still has **zero callers**. Worth stating precisely: it has no hits under
+     `verification/`, so this is specified-but-unenforced, not
+     proven-but-unenforced.
+   - **I-V4** — `expire_pins` (`kiseki-view/src/view.rs:92`, impl `:328`) is
+     called only from `kiseki-acceptance/tests/steps/view.rs`. Still no pin
+     reaper.
+   - **I-D2** — `DeviceStateTransition` is still constructed only at
+     `device.rs:313`, past the `#[cfg(test)]` boundary at `:233`.
+   Transcribing these costs minutes and stops them being rediscovered a third
+   time.
+
+4. **22a's phantom-Go-tree fix is already done in the family tables.** Zero
+   `control/pkg` or `control/cmd` citations survive past line 164; the 10
+   corrections are recorded in the second table of the verified-status section.
+   22c should not re-litigate them.
+
+**Revised sizing**: 100 remaining rows × 30–45 min ≈ **53–80 hours ≈ 2–3 weeks**, plus
+unbounded remediation. Unchanged in character: at the measured 47.5 % base rate
+the 100 unread rows hold roughly **47 more non-enforcement findings**, which is
+still the number that decides whether Phase 20 should be funded before it
+arrives.
 
 ---
 
