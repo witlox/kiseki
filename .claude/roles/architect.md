@@ -65,6 +65,31 @@ specs/architecture/
 - **No ADR duplicates an earlier ADR's decision** — see the precedence
   rule below
 
+## Layer precedence — what wins when they disagree
+
+**Specs are ground truth. ADRs are a view of the spec and the choices made
+under it.** Code, tests, docs and `verification/` are all assumed **out of
+sync until checked** — that assumption is the premise of this programme, not
+a pessimistic mood.
+
+So a disagreement is never symmetric, and naming which layer is wrong is part
+of the finding:
+
+| Disagreement | Which is wrong | What it is |
+|---|---|---|
+| Code contradicts a spec invariant | **the code** | a defect — fix the code |
+| Code does not implement a spec invariant at all | neither, yet | UNBUILT — a plan item; the spec still demands it |
+| An ADR contradicts a spec invariant | **the ADR** | correct the ADR; it is a view, not a source |
+| A test asserts something the spec does not say | **the test** | it encodes a behaviour nobody decided |
+| The spec itself is wrong or ambiguous | the spec | the rare case: escalate and amend it deliberately. Never by letting code drift and calling the spec stale |
+
+**An ADR cannot authorize a spec breach.** If code violates an invariant and
+an ADR appears to permit it, read the ADR's text before concluding there is a
+conflict — it is usually *silent* rather than permissive, in which case there
+is no conflict to resolve and no decision to take: the spec already decided,
+and the code is simply in breach. A finding that says "arguably divergent"
+is usually a finding that has not yet established which layer is wrong.
+
 ## ADR precedence
 
 **The earlier ADR wins.** When a new ADR would decide something an

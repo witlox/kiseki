@@ -20,16 +20,69 @@
 > | Lean protocol modules | **5** + an `AllProtocols` aggregator | `verification/protocols/` |
 > | Kernel coverage | **119 / 145** referenced from production — 26 orphaned, 26 allowlisted, **8 wrapper-only, 29 test-only** | `make kernel-coverage` |
 >
-> **The formal-verification lane is the project's correctness mechanism and
-> it is sound.** `make verify-lean` re-runs `cargo-anneal` and replays the
-> protocol theorems through `nanoda_bin`, checking each receipt's source
-> `sha256` against the working tree — so "the proof covers this function"
-> cannot be asserted, only verified. The `0 sorry` claim is real: the only
-> `sorry` strings in `verification/` are doc comments, and the enforcing
-> check is `verify.sh:284` grepping the axiom log for **`sorryAx`**, which
-> is how a proof hole actually manifests. Since 2026-12-13 all six
-> formal-verification jobs are **merge-blocking** (ruleset `main-2`, 13
-> required contexts).
+> **The formal-verification lane is the project's correctness mechanism, and
+> its design does not let a proof claim be asserted** — `make verify-lean`
+> re-runs `cargo-anneal` and replays the protocol theorems through
+> `nanoda_bin`, checking each receipt's source `sha256` against the working
+> tree, so "the proof covers this function" is recomputed rather than
+> trusted. The `0 sorry` claim holds: the only `sorry` strings under
+> `verification/` are doc comments, and the enforcing check is
+> `verify.sh:284` grepping the axiom log for **`sorryAx`**, which is how a
+> proof hole actually manifests.
+>
+> **Executed locally, 2026-12-13 — not inferred.** `make verify-lean`
+> (`bash verification/verify.sh`) run in full, 5m30s:
+>
+> ```
+> [2/5] Batch summary: 24/24 passed (0 failed) in 325497 ms (jobs=4)
+> [3/5] All 24 Anneal Receipt v3 files verified with taint_reasons=[];
+>       24 source digest(s) match the working tree.
+> [4/5] Audited 24 protocol theorems (0 sorryAx, constructive axioms
+>       <= {propext, Quot.sound}). Independent nanoda_bin kernel replay passed.
+> [5/5] kernel coverage: 119/145 ... 8 wrapper-only; 29 test-only
+> Formal verification suite passed (independent kernel replay included).
+> ```
+>
+> **Running it needs no provisioning, but the binaries are not on `PATH`.**
+> `verify.sh` resolves them itself and that is worth knowing before
+> concluding, as an earlier revision of this banner wrongly did, that the
+> toolchain is absent:
+>
+> - `cargo-anneal` — `~/.cargo/bin/cargo-anneal` (v0.2.0-alpha.17), or the
+>   `CARGO_ANNEAL` env var (`verify.sh:34`).
+> - Lean, `leanexport`, `nanoda_bin` — the anneal-managed **pinned**
+>   toolchain under `~/.cache/anneal/toolchain/<hash>/lean/bin/`, found by
+>   `resolve_lean_bin` (`verify.sh:165`), or the `LEAN_BIN` env var. Lean
+>   reports **4.35.0**, matching the pin. `lake` is *not* required —
+>   `verify.sh` drives `lean` and `leanexport` directly.
+> - A `command -v` check therefore reports "not installed" when everything
+>   is in fact present. Read `resolve_lean_bin`, or just run the target.
+>
+> CI runs the same lane as the merge-blocking job **"Lean 4 + Anneal Formal
+> Proofs (24 MIR Units + 5 Protocol Models)"**
+> (`.github/workflows/formal-verification.yml:47`, ~10 min; observed pass on
+> PR #317, 10m08s). Since 2026-12-13 all six formal-verification jobs are
+> required (ruleset `main-2`, 13 contexts). Local and CI agree.
+>
+> **Two counts that look inconsistent and are not.** `verify.sh` says "6
+> modules" where root `CLAUDE.md` says 5: there are 5 real protocol modules
+> plus an `AllProtocols` aggregator. And `grep -c '^theorem'` over
+> `verification/` returns ~64 against the claimed 24 — the 24 are the
+> *protocol* theorems replayed through `nanoda_bin`; the rest are the Anneal
+> units' own proof obligations.
+>
+> **`make verify` contains no Lean.** It is `rust-fmt-check`,
+> `rust-clippy`, `test-fast`, `arch-check` and **five Python scripts**
+> (`Makefile:303`): `kernel-coverage`, `invariant-attribution`,
+> `unit-source-integrity`, `unbound-steps`, `self-witnessing-steps`. Those
+> scripts are what connect the proofs to shipped code — reachability, step
+> honesty, proof-claim attribution, receipt digests — and they are regex
+> heuristics over source text, strictly weaker than the proofs they
+> police. The proofs cannot be fooled by a bad regex; equally, they say
+> nothing about whether a caller exists. **Enforcement parity lives in the
+> Python half**, which is why `kernel-coverage.py` is called the
+> programme's own instrumentation and why its correctness (Phase 18a) came
+> before any wiring.
 >
 > **Do not read 119/145 as an enforcement figure.** It counts a function as
 > referenced even when the only reference is a wrapper nothing calls or a

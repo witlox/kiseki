@@ -274,12 +274,30 @@ impl MemShardStore {
         let tenant_id = shard.info.tenant_id;
         let config = shard.info.config.clone();
 
+        // I-L1 (total order within a shard): the moved deltas keep their
+        // original `header.sequence`, so the new shard's tip must be the
+        // highest sequence it actually holds — not the number of deltas
+        // moved. Seeding it from the count re-issues a live sequence
+        // whenever the moved set is non-contiguous or does not start at 1:
+        // moving seqs {1, 3} gave `tip = 2`, so the next append was handed
+        // sequence 3, which delta 3 already owned.
+        //
+        // `max` (not the source's pre-split tip) keeps `tip` equal to the
+        // highest sequence present in this log, which is what the
+        // composition hydrator's gap detection assumes (an empty read with
+        // `tip > last_applied` is read as a compaction gap).
+        let new_tip = new_deltas
+            .iter()
+            .map(|d| d.header.sequence)
+            .max()
+            .unwrap_or(SequenceNumber(0));
+
         let new_info = ShardInfo {
             shard_id: new_shard_id,
             tenant_id,
             raft_members: vec![node_id],
             leader: Some(node_id),
-            tip: SequenceNumber(new_deltas.len() as u64),
+            tip: new_tip,
             delta_count: new_deltas.len() as u64,
             byte_size: new_deltas
                 .iter()
@@ -1322,5 +1340,150 @@ mod tests {
         // The two halves must tile the original range exactly.
         assert_eq!(dst.range_start, src.range_end, "halves must be adjacent");
         assert_eq!(dst.range_end, range_end, "upper half must keep the old end");
+    }
+
+    /// Build an append request for a shard at a given key.
+    fn append_req(shard_id: ShardId, tenant_id: OrgId, hashed_key: [u8; 32]) -> AppendDeltaRequest {
+        AppendDeltaRequest {
+            shard_id,
+            tenant_id,
+            operation: OperationType::Create,
+            timestamp: test_timestamp(),
+            hashed_key,
+            chunk_refs: vec![],
+            payload: vec![0xAA; 16],
+            has_inline_data: false,
+        }
+    }
+
+    /// Every sequence number in a shard's log, in storage order.
+    async fn shard_sequences(store: &MemShardStore, shard_id: ShardId) -> Vec<u64> {
+        store
+            .read_deltas(ReadDeltasRequest {
+                shard_id,
+                from: SequenceNumber(0),
+                to: SequenceNumber(u64::MAX),
+            })
+            .await
+            .expect("read_deltas")
+            .iter()
+            .map(|d| d.header.sequence.0)
+            .collect()
+    }
+
+    /// I-L1 (total order within a shard): `split_shard` moves the upper-half
+    /// deltas to the new shard **keeping their original `header.sequence`**,
+    /// but seeds the new shard's `tip` from the moved *count*. Appends issue
+    /// `tip + 1`, so when the moved sequences are non-contiguous the first
+    /// append to the split-off shard re-issues a sequence an existing delta
+    /// already owns: two distinct deltas, one sequence, no total order.
+    ///
+    /// Source keys are interleaved so the upper half carries sequences
+    /// {1, 3} — count 2, so `tip = 2` and the next append is 3.
+    #[tokio::test]
+    async fn scenario_split_does_not_reissue_a_live_sequence_number() {
+        let store = MemShardStore::new();
+        let shard_id = ShardId(uuid::Uuid::from_u128(0x5EC0_0001));
+        let new_shard_id = ShardId(uuid::Uuid::from_u128(0x5EC0_0002));
+        let tenant_id = OrgId(uuid::Uuid::from_u128(1));
+        let node_id = NodeId(1);
+        store.create_shard(shard_id, tenant_id, node_id, ShardConfig::default());
+
+        // Default range is [0x00…, 0xff…), midpoint 0x7fff…ff: keys with a
+        // leading byte >= 0x80 land in the upper half.
+        let upper_a = [0x80u8; 32];
+        let lower = [0x10u8; 32];
+        let upper_b = [0x90u8; 32];
+
+        let s1 = store
+            .append_delta(append_req(shard_id, tenant_id, upper_a))
+            .await
+            .expect("append 1");
+        let s2 = store
+            .append_delta(append_req(shard_id, tenant_id, lower))
+            .await
+            .expect("append 2");
+        let s3 = store
+            .append_delta(append_req(shard_id, tenant_id, upper_b))
+            .await
+            .expect("append 3");
+        assert_eq!((s1.0, s2.0, s3.0), (1, 2, 3), "pre-split sequencing");
+
+        store
+            .split_shard(shard_id, new_shard_id, node_id)
+            .expect("default range is splittable");
+
+        let moved = shard_sequences(&store, new_shard_id).await;
+        assert_eq!(moved, vec![1, 3], "upper half must carry seqs 1 and 3");
+
+        // One more write routed to the split-off shard.
+        let next = store
+            .append_delta(append_req(new_shard_id, tenant_id, [0xA0u8; 32]))
+            .await
+            .expect("append to split-off shard");
+
+        let after = shard_sequences(&store, new_shard_id).await;
+        let mut unique = after.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(
+            unique.len(),
+            after.len(),
+            "I-L1: duplicate sequence in shard log after split + append: \
+             {after:?} (append returned {next:?})",
+        );
+        assert!(
+            !moved.contains(&next.0),
+            "I-L1: append re-issued sequence {} which a moved delta already owns \
+             (moved: {moved:?})",
+            next.0,
+        );
+    }
+
+    /// The contiguous counterpart: when the whole log moves to the upper
+    /// half, the moved sequences are 1..=n and `tip = n`, so the next append
+    /// gets n+1 and nothing collides. Kept as the control case so a fix to
+    /// the interleaved scenario above cannot regress the simple one.
+    #[tokio::test]
+    async fn scenario_split_contiguous_upper_half_keeps_sequences_unique() {
+        let store = MemShardStore::new();
+        let shard_id = ShardId(uuid::Uuid::from_u128(0x5EC0_0011));
+        let new_shard_id = ShardId(uuid::Uuid::from_u128(0x5EC0_0012));
+        let tenant_id = OrgId(uuid::Uuid::from_u128(1));
+        let node_id = NodeId(1);
+        store.create_shard(shard_id, tenant_id, node_id, ShardConfig::default());
+
+        for key in [[0x80u8; 32], [0x90u8; 32], [0xA0u8; 32]] {
+            store
+                .append_delta(append_req(shard_id, tenant_id, key))
+                .await
+                .expect("pre-split append");
+        }
+
+        store
+            .split_shard(shard_id, new_shard_id, node_id)
+            .expect("default range is splittable");
+
+        let moved = shard_sequences(&store, new_shard_id).await;
+        assert_eq!(
+            moved,
+            vec![1, 2, 3],
+            "whole log must move to the upper half"
+        );
+
+        let next = store
+            .append_delta(append_req(new_shard_id, tenant_id, [0xB0u8; 32]))
+            .await
+            .expect("append to split-off shard");
+
+        let after = shard_sequences(&store, new_shard_id).await;
+        let mut unique = after.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(
+            unique.len(),
+            after.len(),
+            "I-L1: duplicate sequence in shard log: {after:?} (append returned {next:?})",
+        );
     }
 }

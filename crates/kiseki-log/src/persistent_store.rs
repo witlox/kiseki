@@ -237,7 +237,20 @@ impl LogOps for PersistentShardStore {
                 kiseki_common::time::ClockQuality::Unsync => 3,
             },
         };
-        let _ = self.store.append(seq.0, &persisted);
+        // I-L2 (durable before ack): this was `let _ = …`, so a backing-store
+        // write that failed was still acked as a durable success. Nothing
+        // downstream re-checks it — `flush`/`fsync_pending` only persist what
+        // already reached the store, and `read_deltas` is served from the
+        // in-memory mirror — so the loss stayed invisible until a restart.
+        //
+        // Residual: the in-memory mirror has already applied the delta at
+        // this point, so on failure the mirror is one delta ahead of the
+        // durable log. That is the same state a crash between apply and
+        // fsync leaves behind, and `reload()` drops it; refusing the ack is
+        // strictly better than acking a write the log never took. A proper
+        // rollback (or durable-first ordering) needs a sequence-reservation
+        // seam on `MemShardStore` and is an architect call, not a local one.
+        self.store.append(seq.0, &persisted).map_err(LogError::Io)?;
 
         Ok(seq)
     }
@@ -504,5 +517,88 @@ mod tests {
             assert_eq!(d.header.timestamp.wall.timezone, "Europe/Zurich");
             assert_eq!(d.header.timestamp.quality, ClockQuality::Ptp);
         }
+    }
+
+    /// Drive the backing fjall store into its terminal failure state
+    /// (`Error::Poisoned`) by clobbering its directory and then writing
+    /// until the flush worker trips. Returns the error text of the first
+    /// failed backing-store append, or `None` if the store never failed
+    /// within the bound (in which case the caller skips the assertion
+    /// rather than asserting on a store that is still healthy).
+    fn poison_backing_store(store: &PersistentShardStore, dir: &std::path::Path) -> Option<String> {
+        std::fs::remove_dir_all(dir).ok()?;
+        std::fs::write(dir, b"not a directory").ok()?;
+
+        let filler: Vec<u8> = vec![0x5A; 64 * 1024];
+        for i in 1_000_000u64..1_040_000 {
+            if let Err(e) = store.fjall().append(i, &filler) {
+                return Some(format!("{e}"));
+            }
+        }
+        None
+    }
+
+    /// I-L2 (durable before ack): `append_delta` wrote the delta to the
+    /// backing fjall store with `let _ = self.store.append(...)` and then
+    /// returned `Ok(seq)` regardless. A backing-store write that was
+    /// discarded was therefore acked as a durable success, and nothing
+    /// downstream re-checks it — `flush`/`fsync_pending` only persist what
+    /// already reached the store, and `read_deltas` is served from the
+    /// in-memory mirror, so a dropped durable write is invisible until a
+    /// restart silently loses it.
+    ///
+    /// The failure is injected through the real backing store: once its
+    /// directory is gone, fjall's flush worker poisons the database and
+    /// every subsequent `append` returns `Error::Poisoned`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "slow: writes ~1 GiB through fjall to trip its poison flag"]
+    async fn append_delta_surfaces_a_failed_durable_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ack");
+        let store = PersistentShardStore::open(&path).await.unwrap();
+        store.create_shard(
+            test_shard(),
+            test_tenant(),
+            NodeId(1),
+            ShardConfig::default(),
+        );
+
+        let req = |key: [u8; 32]| AppendDeltaRequest {
+            shard_id: test_shard(),
+            tenant_id: test_tenant(),
+            operation: OperationType::Create,
+            timestamp: test_timestamp(),
+            hashed_key: key,
+            chunk_refs: vec![],
+            payload: b"payload".to_vec(),
+            has_inline_data: false,
+        };
+
+        // Baseline: a healthy store acks.
+        store
+            .append_delta(req([0x01; 32]))
+            .await
+            .expect("healthy append must succeed");
+
+        let Some(backing_err) = poison_backing_store(&store, &path) else {
+            // The backing store refused to fail within the bound. Assert
+            // nothing rather than assert against a healthy store.
+            eprintln!("backing store never failed — nothing to assert, skipping");
+            return;
+        };
+        eprintln!("backing store now failing with: {backing_err}");
+
+        // Confirm the injection really is live for the next write.
+        store
+            .fjall()
+            .append(2_000_000u64, &b"probe".to_vec())
+            .expect_err("backing store must still be failing");
+
+        let result = store.append_delta(req([0x02; 32])).await;
+        assert!(
+            result.is_err(),
+            "I-L2: append_delta acked {result:?} while the durable write \
+             failed with: {backing_err}",
+        );
     }
 }

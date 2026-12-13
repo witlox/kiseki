@@ -213,7 +213,12 @@ measurable.
 | **18b** enforcement-map Proven/Enforced split | **landed** | 117 rows; **73** name a proven fn, **12** have a checked enforcement verdict |
 | BDD honesty gate (`fail_on_skipped` + 8 `@deferred-feature`) | **landed** | `device-inventory.feature` can no longer report 8 stepless scenarios as green |
 | `invariant-attribution` gate (22a, pulled early) | **landed** | **54** over-claims baselined shrink-only; wired into `make check` + CI |
-| ADR hygiene (duplicate 049, ADR-040 `${THIS_COMMIT}`) | **landed** | `adr/` and the docs mirror agree at 53 |
+| ADR hygiene (duplicate 049, ADR-040 `${THIS_COMMIT}`) | **landed** | `adr/` and the docs mirror agree at **52** (053 after this row was written; ADR-052 and ADR-053 were later deleted as duplicates — see the 2026-12-13 frugality review) |
+| **18d** audit visibility + authorization | **landed 2026-12-12** | see "Phase 18d" below; N5 closed by renaming, the real defect was authorization |
+| **18e** shard topology and log | **landed 2026-12-12** | `is_cross_shard_exdev` wired; **2 items blocked**, same root cause; a High-severity midpoint defect found en route |
+| **18f** BDD honesty part (a) | **landed** | see "Phase 18f outcome"; three fabricated depth witnesses removed |
+| **ADR-057** audit emission + alerting seam | **Accepted rev 2; §4 + claim 2 landed 2026-12-13** | emitted events with real callers 5 → 7. Claim 2 also unparked as 2 `@integration` scenarios. **Not a Phase 18–22 item** — it came out of the 2026-12-13 escalations and has no home in the phase structure below |
+| **22c** the 117-row audit | **inspection done + first tranche landed 2026-12-13** | baseline corrected below: the backlog was **106, not 117**; 6 known-but-untranscribed findings verified and recorded, so **100 remain**. I-A6 and I-L6 grew new sub-findings on re-verification |
 
 Two numbers worth carrying forward, both worse than the plan first assumed:
 
@@ -638,7 +643,66 @@ have shipped.
 
 Structure as the previous pass did: N rows deep-read per week, output appended to
 `enforcement-map.md`'s verified-status table, blockers escalated immediately.
-**Sizing**: 117 rows × 30–45 min ≈ 60–90 hours ≈ 2–3 weeks, plus unbounded remediation.
+
+### Inspection before starting (2026-12-13) — the baseline was wrong in four ways
+
+This plan quotes **three different counts** for the document 22c audits — "128
+rows" (Context), "137 data rows" (18b's description), "117 rows" (18b's landed
+row). None is today's number. Measured against
+`specs/architecture/enforcement-map.md` on 2026-12-13:
+
+| Quantity | Measured | Note |
+|---|---|---|
+| Family-table data rows | **118** | lines 165–369, the 19 per-family tables |
+| Rows with an `Enforced` verdict | **12** → **18** after the first tranche | and **every one is negative** |
+| Rows with no `Enforced` verdict | **106** → **100** after the first tranche | ← the real 22c backlog |
+| Rows with a `Proven` entry | 73 | matches 18b |
+| Rows in the `Verified enforcement status` table | **11** | 6 UNBUILT, 3 PARTIAL, 2 DIVERGENT |
+| Malformed rows (wrong column count) | **1, now fixed** | `workflow_ref header carriage` kept 3 cells through 18b's migration, so it was invisible to any column-aware check |
+
+Four corrections that change how 22c should run:
+
+1. **The backlog is 106, not 117.** Not a rounding difference: 12 rows already
+   carry a verdict, and the document has changed shape since the plan was
+   written.
+
+2. **Not one row in the document is marked `ENFORCED`.** All 12 verdicts are
+   UNBUILT, PARTIAL or DIVERGENT. This is *not* the same as a 100 % failure
+   rate — the 2026-12-11 pass deep-read **40** rows and found **19** not
+   enforced (the 47.5 % base rate), but only the 11 clearest were tabled. The
+   21 rows that were fine were never recorded as fine. The `ENFORCED` status
+   **is** defined (`enforcement-map.md:90`) — it has simply never been used.
+   **So a reader cannot distinguish "checked and enforced" from "never
+   checked": both read as `—`.** 22c must therefore record positives as it
+   goes, not only findings. An audit that writes down only what it broke
+   leaves its own output with the defect it exists to find.
+
+3. **~8 findings are already known and never transcribed.** The 2026-12-11 pass
+   named I-T2, I-D2, I-A6, I-V4, I-L6/I-L11 and I-N1/I-N5 as not enforced
+   beyond the 11 it tabled. Three were spot-checked today and all three still
+   hold, two days and two landed tranches later:
+   - **I-T2** — `check_quota_consumption` (`kiseki-control/src/tenant.rs:125`)
+     still has **zero callers**. Worth stating precisely: it has no hits under
+     `verification/`, so this is specified-but-unenforced, not
+     proven-but-unenforced.
+   - **I-V4** — `expire_pins` (`kiseki-view/src/view.rs:92`, impl `:328`) is
+     called only from `kiseki-acceptance/tests/steps/view.rs`. Still no pin
+     reaper.
+   - **I-D2** — `DeviceStateTransition` is still constructed only at
+     `device.rs:313`, past the `#[cfg(test)]` boundary at `:233`.
+   Transcribing these costs minutes and stops them being rediscovered a third
+   time.
+
+4. **22a's phantom-Go-tree fix is already done in the family tables.** Zero
+   `control/pkg` or `control/cmd` citations survive past line 164; the 10
+   corrections are recorded in the second table of the verified-status section.
+   22c should not re-litigate them.
+
+**Revised sizing**: 100 remaining rows × 30–45 min ≈ **53–80 hours ≈ 2–3 weeks**, plus
+unbounded remediation. Unchanged in character: at the measured 47.5 % base rate
+the 100 unread rows hold roughly **47 more non-enforcement findings**, which is
+still the number that decides whether Phase 20 should be funded before it
+arrives.
 
 ---
 
@@ -1679,3 +1743,112 @@ path across `kiseki-server`, `kiseki-control` and proto, so it is nearer
 21b than an 18x tranche. Per the ADR-precedence rule it needs **no new
 ADR** — ADR-028 owns external tenant KMS providers; this is an amendment
 to it if anything needs recording.
+
+## 22c Log family: 11 rows audited, 5 findings, and their epistemic status (2026-12-13)
+
+First 22c tranche, run as three delegated read-only audits against
+`.claude/roles/delegate.md`. 11 of the family's 15 rows carried `—`; all 11
+now have a verdict. I-L6, I-L11, I-L12, I-L13 already had one.
+
+**Read the status column before acting on any row below.** Every finding here
+is recorded with how it was established, because the failure mode this
+programme exists to prevent is exactly a reasoned claim hardening into a
+remembered fact. Grep-confirmed code *shape* is not a manifested bug.
+
+### Verdicts
+
+| Row | Verdict | Note |
+|---|---|---|
+| I-L1 (total order within shard) | PARTIAL | enforced on both durable paths; one reachable breach on the mem path |
+| I-L2 (durable on majority before ack) | PARTIAL | POSIX path waits on Raft commit; S3/native ack on the intent quorum instead |
+| I-L3 (delta immutable once committed) | **ENFORCED** | by structural absence of any mutation path. Row's "Append-only SSTable format" is wrong — fjall LSM + postcard snapshot |
+| I-L4 (GC requires all consumers advanced) | PARTIAL | 3 of its 4 claims hold; claim 3 does not |
+| I-L5 (composition visible only after chunks durable) | PARTIAL / arguably DIVERGENT | holds on POSIX + multipart; not on the default S3/native single-shot path |
+| I-L7 (header/payload structural separation) | PARTIAL | structure enforced; "tenant-encrypted payload" divergent |
+| I-L8 (cross-shard rename = EXDEV) | PARTIAL | kernel wired and correct; `CompositionOps::rename` has no production caller |
+| I-L9 (inline payload immutable after write) | PARTIAL | true by absence of a rewrite path; nothing checks it |
+| I-L10 (initial shard topology) | PARTIAL | formula enforced on one path; two-phase creation + rollback UNBUILT; "Replaces" claim false |
+| I-L14 (merge preserves total order) | **UNBUILT** | shipped merge does no copy; ADR-034 protocol has zero production callers |
+| I-L15 (persistent namespace shard map) | PARTIAL | durable as a projection of the control-plane Raft log, conditional on `data_dir` |
+
+### The five findings, with what established each
+
+| # | Finding | Status | Settled by |
+|---|---|---|---|
+| 1 | `MemShardStore::split_shard` re-issues a live sequence: moved deltas keep `header.sequence` (`store.rs:257-264`) but the new shard's `tip` is set to the moved *count* (`:282`), and `next_seq = tip + 1` (`:371`). Reachable via `storage_admin.rs:1351`. | **INFERRED — arithmetic read off the source, never executed** | a ~20-line unit test in `store.rs` |
+| 2 | `persistent_store.rs:240` does `let _ = self.store.append(seq.0, &persisted);` then `Ok(seq)`. On that path `min_acks` is 1, so the discarded write *is* the quorum. | `let _` CONFIRMED by read; that it acks a *failure* is INFERRED | unit test with a failing backing store |
+| 3 | `InstrumentedLogOps` (the default wrapper — observability defaults on) does not override `earliest_visible_seq`; 0 occurrences in `instrumented.rs`, trait default returns `0` (`traits.rs:264`). The hydrator's ADR-040 compaction-gap detection reads that value (`hydrator.rs:377`). | absence CONFIRMED; "detection can never fire" is INFERRED | unit test on the wrapper |
+| 4 | I-L5: chunk fan and intent fan run concurrently (`mem_gateway.rs:3529` `tokio::try_join!`); the committer incorporates every pending intent with no chunk-durability predicate; **no intent retraction exists anywhere** (0 grep hits). `intent_committer.rs:240` and `shard_committer.rs:142` cite data-before-metadata ordering *as their I-L5 proof* — the producer stopped honouring it when the fans were parallelized (`e1d9508`). | structure CONFIRMED; **nothing observed — no cluster run** | `@integration` BDD on a real 3-node cluster. Most likely of the five to be a false alarm |
+| 5 | I-L7: delta payloads are not encrypted. Every production construction leaves AEAD metadata empty (`state_machine.rs:688` and `:267`, `raft_store.rs:508,601,664`); the hydrator never decrypts and writes the file name as cleartext; `kiseki-log` has **no `kiseki-crypto` dependency at all**. | ESTABLISHED by reading; no execution needed | nothing — it is a spec/code divergence, not a bug. Needs a decision, not a fix |
+
+### Sequencing
+
+- **Tier A — settle by unit test.** Findings 1, 2, 3. All three live in
+  `kiseki-log`, so **one agent serially**, not three in parallel: three would
+  contend on the same crate's files and the cargo lock. Failing test first per
+  the bugfix protocol; a test that passes on unmodified code kills the finding,
+  which is a result, not a waste.
+- **Tier B — finding 4, diagnose only.** The fix is a design decision
+  (serialize the fans / add a chunk-durability predicate to the committer / add
+  retraction) and **ADR-047 owns the decoupled ack**, so this escalates rather
+  than spawning a competing ADR.
+- **Tier C — documentation.** These 11 verdicts into `enforcement-map.md`,
+  I-L3's "SSTable" wording, and finding 5 as an escalation.
+
+**Lean is the wrong tool for 1–3** and was considered: a kernel predicate
+would cost a Phase 19 receipt regeneration and a proof to learn what a unit
+test settles in two minutes. Lean is how these become unfalsifiable later, not
+how we find out whether they are broken now.
+
+### A premise of the brief that did not hold
+
+The briefs warned that ~26 enforcement-map rows cite code that does not exist.
+That did **not** apply to I-L1/L2/L3/L5: every named enforcement point exists
+and is production-reachable, and three of the four turned out substantially
+real. Recorded because a disconfirmed premise is worth as much as a finding —
+`—` meant "never checked", not "not enforced".
+
+### Layer precedence applied to these findings (2026-12-13)
+
+Re-framed under the rule now recorded in `.claude/roles/architect.md`
+("Layer precedence"): **specs are ground truth, ADRs are a view of them**, and
+code / tests / docs / `verification/` are assumed out of sync until checked.
+A finding is not complete until it names *which layer is wrong*. Two of the
+five above were written as neutral divergences; both are code defects.
+
+**Finding 4 (I-L5) — the code is in breach, and there is no ADR conflict.**
+I-L5's own text (`invariants.md:26`, status **Confirmed**) says "Normal
+writes: protocol enforces **chunk-before-delta ordering**", so the
+requirement is in ground truth and not merely in the two committer comments.
+ADR-047 does not authorize departing from it: `:19` names I-L5 "the existing
+floor (group-commit allowed)" and `:13` gates the ack on "data AND metadata on
+`min_acks`". ADR-047 defers *visibility in time* (async apply, bounded by
+I-CS2 per I-NG2 / §F-3); it nowhere permits visibility *before chunk
+durability*. The delegated audit reported "ADR-047's text never states the
+ordering" — true of ADR-047, and the wrong place to look, because the spec
+states it.
+
+Consequence: no architect decision is needed on **whether** this is wrong, only
+on **how** to fix it (serialize the fans / add a chunk-durability predicate to
+the committer / add intent retraction). The ack is in fact correct -- it waits
+on both fans via `try_join!`. The breach is **visibility**: the composition row
+and name binding are created before either fan and are resolvable through the
+volatile overlay, and on chunk-fan failure the durable intent survives with no
+retraction path and is later incorporated. Still unobserved: needs the
+`@integration` scenario.
+
+**Finding 5 (I-L7) — the code is in breach.** The spec requires a
+tenant-encrypted payload; production never populates the AEAD metadata and
+`kiseki-log` has no `kiseki-crypto` dependency. Ground truth wins, so this is
+a defect against a confidentiality invariant, not a difference of opinion. It
+is not fixable as a drive-by: it needs the key seam ADR-055/21a owns.
+
+**A spec-side correction, which is the rarer direction.** I-L2
+(`invariants.md:23`) is still status **Proposed**, and its parenthetical
+"(Impl note: current impl is the stricter synchronous form — Raft commit+apply
+on the ack path; relaxing it to this floor is the open write-perf work.)" is
+**stale** — the decoupled async form ships for S3/native
+(`runtime.rs:870-873`: "ADR-047 decoupled-ack is THE write path for
+async-eligible surfaces — no capability gate"). That note describes an
+implementation that no longer exists, so here the *spec* is what needs
+amending, deliberately, not the code.
