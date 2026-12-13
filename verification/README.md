@@ -2,7 +2,7 @@
 
 This directory contains Kiseki's machine-checked formal verification suite combining:
 
-1. **24 In-Place Rust MIR Verification Units** built with Google's [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`), capturing compiled MIR directly from **153 live production functions** under `crates/` and replaying total-correctness proofs inside a standalone, sandboxed Lean 4.35.0 kernel (`linux_bwrap`, ExecSeal Tier 1) with **zero duplicated `.rs` files** in `verification/`.
+1. **24 In-Place Rust MIR Verification Units** built with Google's [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`), capturing compiled MIR directly from **153 production functions** under `crates/` and replaying total-correctness proofs inside a standalone, sandboxed Lean 4.35.0 kernel (`linux_bwrap`, ExecSeal Tier 1) with **zero duplicated `.rs` files** in `verification/`.
 2. **5 Mechanized Lean 4 Distributed Protocol & Crash-Recovery Modules** (`verification/protocols/`) proving **24 state-machine and crash-recovery theorems** across quorum intersection, decoupled write durability, out-of-order chunk refcount convergence, block-journal mid-apply crash recovery, per-shard hydrator compaction-gap safety, and dynamic shard split/merge/drain protocols — independently replayed through `leanexport` + `nanoda_bin`.
 
 Together, the suite provides formal proof coverage across **all 19 invariant families** defined in [`specs/invariants.md`](../specs/invariants.md). For the full architectural overview, spec-first methodology, memory/FFI contracts, and trust boundary documentation, see [`docs/architecture/formal-verification.md`](../docs/architecture/formal-verification.md).
@@ -11,14 +11,14 @@ Together, the suite provides formal proof coverage across **all 19 invariant fam
 
 ## 1. In-Place Rust MIR Units (`verification/inplace_*/`)
 
-All 24 in-place Anneal units (153 live production callable functions) pass standalone Lean 4 kernel replay (`[6/6]`) with **`0 sorry`**, **`taint_reasons: []`**, and only Lean's standard propositional extensionality axiom (`[propext]`).
+All 24 in-place Anneal units (153 proven production functions) pass standalone Lean 4 kernel replay (`[6/6]`) with **`0 sorry`**, **`taint_reasons: []`**, and only Lean's standard propositional extensionality axiom (`[propext]`).
 
 > **Reachability caveat.** A receipt proves a theorem about a captured function
 > body. It says nothing about whether production code ever *calls* that body, so
 > the 153 figure is the size of the proven set, **not of the protected surface**.
 >
-> Of the 145 `pub fn` items across the 21 `*_kernel.rs` modules, **113 are
-> referenced from workspace `src/`** and 32 have no caller anywhere. Those 32
+> Of the 145 `pub fn` items across the 21 `*_kernel.rs` modules, **119 are
+> referenced from workspace `src/`** and 26 have no caller anywhere. Those 26
 > are tracked line-by-line in
 > [`kernel-coverage-allow.txt`](kernel-coverage-allow.txt) and gated by
 > [`kernel-coverage.py`](kernel-coverage.py) (`make kernel-coverage`, step
@@ -35,6 +35,11 @@ All 24 in-place Anneal units (153 live production callable functions) pass stand
 > reported but deliberately **not** gated, because the regex call-graph is too
 > coarse to block on (trait dispatch collapses by name, binaries are not
 > modelled), so the list contains false positives and must be read by hand.
+> The gate's current summary line reports the split: of the 119 referenced,
+> **8 are reachable only through a wrapper nothing calls** and **29 only from
+> test code**. Phase 22b of `specs/implementation/enforcement-parity.md`
+> replaces the fixed depth-2 heuristic with reachability to a declared root
+> set and makes it gating.
 >
 > Treat "153 verified functions" as a statement about proofs, and this section
 > as the statement about coverage.
