@@ -146,6 +146,17 @@ impl MemShardStore {
         });
     }
 
+    /// Synchronous snapshot of a shard's record, or `None` if the shard
+    /// does not exist. Same read as the async `LogOps::shard_health`,
+    /// for callers that are not in an async context — the persistent
+    /// store's `&self` metadata setters persist the updated record from
+    /// here.
+    #[must_use]
+    pub fn shard_info(&self, shard_id: ShardId) -> Option<ShardInfo> {
+        let shards = self.shards.lock().lock_or_die("store.shards");
+        shards.get(&shard_id).map(|s| s.info.clone())
+    }
+
     /// Update a shard's split thresholds (for testing auto-split).
     pub fn set_shard_config(&self, shard_id: ShardId, config: ShardConfig) {
         let mut shards = self.shards.lock().lock_or_die("store.shards");

@@ -1127,9 +1127,10 @@ pub async fn run_main(
             // Periodic Raft-log fsync. Same shape as the
             // composition store flusher: cheap memtable + WAL append
             // inline, durability barrier at a bounded cadence.
-            // Borrow a clone of the underlying FjallLogStore for
-            // the flush task.
-            let fjall = store.fjall().clone();
+            // Borrow a flush handle over every per-shard log database
+            // for the flush task. The handle also covers shards
+            // created after this point.
+            let fjall = store.flusher();
             tracing::info!(
                 interval_ms,
                 "log store: persistent fjall (eventual durability)"

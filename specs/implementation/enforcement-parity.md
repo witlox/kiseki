@@ -1852,3 +1852,43 @@ on the ack path; relaxing it to this floor is the open write-perf work.)" is
 async-eligible surfaces — no capability gate"). That note describes an
 implementation that no longer exists, so here the *spec* is what needs
 amending, deliberately, not the code.
+
+## The `docs/decisions/adr/` mirror is 27 % divergent from `specs/architecture/adr/`
+
+Found while landing the ADR-022 rev-6 amendment (per-shard Raft log
+databases), measured rather than estimated:
+
+```
+identical at HEAD : 38
+DIVERGENT         : 14
+missing from docs : 0
+```
+
+Divergent: ADR-005, 008, 013, 014, **022**, 023, 024, 026, 029, 030, 032,
+038, 040, 042.
+
+ADR-022 was the worst case found: its mirror was still at **rev-1**, titled
+"Storage Backend — redb (Pure Rust)", status `Accepted`, dated 2026-04-20 —
+missing rev-2 (fjall on the composition path), rev-3 (fjall on the Raft log)
+and rev-4 (fjall on chunk + fragment meta) in their entirety. A reader of the
+`docs/` tree would conclude the system stores everything in redb. It does
+not: real `redb::` use is down to three files — `kiseki-view`'s
+`PersistentRedbStorage` (wired at `crates/kiseki-server/src/runtime.rs:2128`)
+and `kiseki-server/src/tuning.rs`'s `tuning_params` table.
+
+**Only ADR-022 was synced** — the file this tranche touched, brought from
+rev-1 to rev-6 in one copy. The other 13 are left divergent deliberately
+rather than fixed in passing: each needs a read to establish which side is
+right, and under the layer-precedence rule
+(`.claude/roles/architect.md`) specs are ground truth, so a blind copy would
+be asserting that without having checked.
+
+**Open question for the architect, not decided here:** a hand-maintained
+mirror that is 27 % divergent is not being maintained. Either it is generated
+from `specs/architecture/adr/` by a `make` target with a CI check that the
+trees match, or the duplication should end. Recording the measurement so the
+decision is taken on evidence.
+
+Related: ADR-022 rev-5 (the `SmallObjectStore` fjall swap) is cited by
+ADR-049 §5 and by `crates/kiseki-chunk/src/small_object_store.rs` but has no
+section in ADR-022 in either tree. Noted, not closed.
