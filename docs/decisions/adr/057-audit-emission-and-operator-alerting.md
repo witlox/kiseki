@@ -1,7 +1,7 @@
 # ADR-057: Audit emission at the enforcement points, and an operator alerting seam
 
-**Status**: Proposed.
-**Date**: 2026-12-13.
+**Status**: Accepted (rev 2).
+**Date**: 2026-12-13. Rev 2 same day — open questions 1–4 decided.
 **Deciders**: Architect. Adversarial review required before implementation.
 **Context**: ADR-021 (telemetry + audit), ADR-038 §D4.2 (security posture
 events), ADR-052 (audit log as delta-GC consumer), I-A1..I-A6 (audit
@@ -176,14 +176,16 @@ the parked claims require.
 | blocked federation replication (data residency) | `ReplicationBlocked` | `kiseki-control` federation gate → **descriptor**, recorded by the `kiseki-server` consumer of §2b | **yes** |
 | tenant configures a Vault provider | `PolicyChange` | external-KMS config path | no |
 | internal-provider crypto-shred | `KeyDestruction` | shred path | no |
-| shard split | `ShardSplit` | split apply hook | **yes** |
+| ~~shard split~~ | — | — | **withdrawn, R1**: splits are already Raft-replicated; no audit copy |
+| post-shred decrypt-cache wipe (**R4**) | `KeyDestruction` | shred-signal subscriber → `MemGateway::wipe_decrypt_cache` | no |
 | cluster admin alerted: advisory runtime down | — | alert seam, cluster audience | — |
 | tenant admin alerted: tenant KMS unreachable | — | alert seam, tenant audience | — |
 
-Two new `AuditEventType` variants, not fifteen. `ReplicationBlocked`
-rather than reusing `PolicyChange`, because residency denial is policy
-*enforcement*, not policy *mutation*, and conflating them makes a tenant's
-denied-replication history unqueryable.
+**One** new `AuditEventType` variant after R1, not two and not fifteen:
+`ReplicationBlocked`, rather than reusing `PolicyChange`, because residency
+denial is policy *enforcement*, not policy *mutation*, and conflating them
+makes a tenant's denied-replication history unqueryable. The enum goes
+from 18 to 19.
 
 ### 2. Emission is a side effect of the enforcement point, never a separate call
 
@@ -308,10 +310,10 @@ and that is the defect being fixed.
 
 ## Consequences
 
-- Five emission sites become eleven.
-- Two new `AuditEventType` variants take the enum from 18 to 20, so every
-  exhaustive `match` over it needs an arm. Intentional: the compiler
-  enumerates the callers.
+- Five emission sites become eleven (seven emission claims after R1's withdrawal, plus R4's shred-signal wipe, plus the two alert audiences).
+- One new `AuditEventType` variant (`ReplicationBlocked`) takes the enum
+  from 18 to 19 after R1, so every exhaustive `match` over it needs an
+  arm. Intentional: the compiler enumerates the callers.
 - Variants still unemitted after this ADR must be marked DOCUMENTED in
   `specs/invariants.md` with the reason. The enum must stop advertising
   capability the system does not have; that is half of what made the
@@ -344,26 +346,102 @@ and that is the defect being fixed.
   plausible flood under a misconfigured federation. Needs a rate
   consideration before implementation, not after.
 
-## Open questions
+## Resolutions (rev 2)
 
-1. Does `ShardSplit` belong to the audit log or only to the delta log that
-   ADR-052 makes audit a consumer of? Splits are already Raft-replicated;
-   an audit copy is a second record of the same fact.
-2. Should `ReplicationBlocked` be sampled or aggregated under flood, and
-   if aggregated, does an aggregated audit event still satisfy I-A2's
-   per-event requirement?
-3. Does the fail-to-start rule in §3 apply to single-node and development
-   deployments, or does it need a `KISEKI_ALLOW_UNAUDITED=1` escape hatch?
-   An escape hatch is how `KISEKI_ALLOW_MISSING_KERNEL_REPLAY` stayed
-   honest — it is read only as `"1"` and CI pins it to `"0"`.
-4. ~~`AlertSink` in `kiseki-common` needs confirming against
-   `arch-check`'s dependency rules.~~ **Answered while writing this ADR**:
-   permitted. `kiseki-common` is absent from the forbidden-dependency
-   pattern in `Makefile:242`, and `arch-check`'s own comment records
-   `kiseki-common` as the correct home for a rule two layers must share,
-   citing the Phase 18e I-L15 predicate as precedent. Left visible rather
-   than deleted, because an open question that turns out answerable from
-   the repo should be recorded as answered, not quietly dropped.
+All four open questions were decided 2026-12-13. Recorded with the
+mechanism each decision implies, because three of the four were answered
+with a question mark — the answer was the direction, and the detail below
+is mine.
+
+### R1 — `ShardSplit` does **not** go in the audit log
+
+Decided: no. Splits are already Raft-replicated through the delta log, and
+an audit copy is a second record of the same fact with its own drift risk.
+
+Consequence: **only one new `AuditEventType` variant**,
+`ReplicationBlocked`. The enum goes from 18 to 19, not 20. §1's shard-split
+row is withdrawn.
+
+`specs/features/log.feature`'s parked claim — *"a `ShardSplit` event is
+emitted"* — is therefore **not restorable**. It must be marked DOCUMENTED
+against this decision, or rewritten to assert the delta-log record that
+does exist. Seven of the eight parked claims remain in scope; this one is
+closed by deciding the behaviour away, which is a legitimate outcome and
+must be recorded as such rather than left looking unbuilt.
+
+### R2 — `ReplicationBlocked` is sampled, and I-A2 permits it
+
+Decided: sample.
+
+**The I-A2 objection in the original open question was wrong, and it was
+my error.** That question asserted "I-A2's per-event requirement". I-A2
+(`specs/invariants.md:123`) says no such thing. Verbatim: *"Tenant audit
+export: filtered to tenant's events + relevant system events. Delivered on
+tenant VLAN. **Coherent enough for independent compliance demonstration**."*
+The bar is coherence for compliance, not one row per occurrence. Sampling
+was never prohibited; I invented the prohibition while citing the
+invariant.
+
+Mechanism: emit per-event up to a per-tenant-per-window threshold, then
+switch to a windowed aggregate record carrying the suppressed count, so
+the export never loses either the **fact** of denial or its **magnitude**.
+That is more coherent for a compliance reader than ten thousand identical
+rows, not less. Also emit
+`kiseki_replication_blocked_total{tenant,reason}` so the magnitude is
+available without reading the audit log at all.
+
+### R3 — the unaudited hatch exists for development and is **unreachable in production**
+
+Decided: a hatch, but never available in production.
+
+A runtime env var cannot deliver that. The repo's existing convention —
+`KISEKI_ENABLE_TEST_KNOBS=1`, read at request time
+(`kiseki-server/src/web/api.rs:922`) — is settable by anyone on any
+deployment, so it would make "never in prod" a policy rather than a
+property.
+
+Mechanism: a **compile-time cargo feature**, off by default. The env var
+is consulted only inside `#[cfg(feature = "unaudited-dev")]`; without the
+feature the code does not exist, so no environment can enable it.
+
+This is enforceable here because release binaries are built with explicit
+feature lists and never `--all-features`:
+`.github/workflows/release.yml:63` (`cargo build --locked --release -p
+kiseki-server`) and `:169-170` (explicit `kms-*` features only). The
+precedent is `[features] default = []` in
+`crates/kiseki-server/Cargo.toml:15` with `pprof` and `dhat` as opt-ins.
+
+Required alongside: a check asserting `unaudited-dev` appears in no
+release build command and in no default feature set. Without it the
+property decays to a convention the first time someone adds
+`--all-features` to a release job.
+
+### R4 — the decrypt-cache shred gap is wired per this ADR
+
+Decided: wire it, not accept the exposure window.
+
+`crates/kiseki-gateway/src/mem_gateway.rs`'s `wipe_decrypt_cache` has no
+callers, so plaintext chunk bytes outlive a crypto-shred of their tenant
+key by up to one `read_decrypt_cache_ttl`
+(`specs/escalations/2026-12-13-comments-that-claim-wiring-that-does-not-exist.md`
+§1). It becomes a **ninth** item in §1: the shred-signal subscriber that
+§1 and §5 specify must call it, and the wipe emits `KeyDestruction` with
+the entry count — which is what that function's doc already claimed and
+what made the gap invisible.
+
+### R5 — `AlertSink` in `kiseki-common` (answered in rev 1)
+
+Permitted. `kiseki-common` is absent from the forbidden-dependency pattern
+at `Makefile:242`, and `arch-check`'s own comment names it as the correct
+home for a rule two layers must share, citing the Phase 18e I-L15
+predicate as precedent.
+
+### Still to verify before any descriptor is wired
+
+§2b.3 requires each emission claim's enforcement point be confirmed live
+first. Only `enter_maintenance` has been checked, and it is **not** live.
+The remaining five are unverified and that verification is the first
+implementation task, not an assumption to build on.
 
 ## Spec references
 
