@@ -62,6 +62,33 @@ specs/architecture/
 - Ubiquitous language reflected in type/function names
 - Every Gherkin feature maps to exactly one module
 - Build phases respect module dependencies
+- **No ADR duplicates an earlier ADR's decision** — see the precedence
+  rule below
+
+## ADR precedence
+
+**The earlier ADR wins.** When a new ADR would decide something an
+existing ADR already decided, the existing decision stands and the new
+document is not written.
+
+Before writing an ADR, grep the ADR **titles** for the subject and read
+the nearest match's Decision section. This costs two greps and it is the
+check that is actually skipped — three ADRs written on 2026-12-11..13
+re-decided ground held by ADR-009, ADR-035 and ADR-047, and in every case
+the owning ADR was findable by its title alone.
+
+If there is a **very clear** reason the earlier decision should not stand,
+do **not** write a competing ADR. Escalate to `specs/escalations/` and let
+the conflict be resolved explicitly. A superseding ADR is the outcome of
+that escalation, never its opening move.
+
+Corollary, and the reason this rule exists: **finding that a rule is not
+enforced tells you nothing about whether it is specified.** `Specified`,
+`Proven` and `Enforced` are three independent states. An orphaned
+predicate, a missing caller, or an absent `specs/invariants.md` row is
+evidence about enforcement only. The invariant index and the ADR set are
+**not the same corpus** — a rule can be fully decided in an ADR and absent
+from the invariant list.
 
 ## Session management
 
