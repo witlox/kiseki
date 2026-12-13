@@ -24,5 +24,8 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+# postcard: the on-disk encoding for AuditCommand (via FjallLogStore), so
+# the ADR-057 §4 variant-compatibility claim is tested rather than argued.
+postcard = { workspace = true }
 proptest = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -98,12 +98,32 @@ impl AuditSmInner {
 
     /// Apply a command to the state machine, constructing and storing the event.
     fn apply_command(&mut self, cmd: &AuditCommand) {
-        let AuditCommand::AppendEvent {
-            tenant_id,
-            event_type,
-            actor,
-            description,
-        } = cmd;
+        // ADR-057 §4: `AppendEventAt` carries the time the event
+        // happened. The legacy `AppendEvent` does not, so for those the
+        // log index stands in as a monotonic ordering key exactly as
+        // before — applying an old log reproduces its previous
+        // timestamps rather than inventing new wall-clock ones.
+        let (tenant_id, event_type, actor, description, persisted_ts) = match cmd {
+            AuditCommand::AppendEvent {
+                tenant_id,
+                event_type,
+                actor,
+                description,
+            } => (tenant_id, event_type, actor, description, None),
+            AuditCommand::AppendEventAt {
+                tenant_id,
+                event_type,
+                actor,
+                description,
+                timestamp,
+            } => (
+                tenant_id,
+                event_type,
+                actor,
+                description,
+                Some(timestamp.clone()),
+            ),
+        };
 
         let org_id = tenant_id.map(|b| OrgId(uuid::Uuid::from_bytes(b)));
         let key = tenant_id.map_or(ShardKey::System, ShardKey::Tenant);
@@ -117,7 +137,7 @@ impl AuditSmInner {
             .last_applied_log
             .as_ref()
             .map_or(0, openraft::LogId::index);
-        let timestamp = kiseki_common::time::DeltaTimestamp {
+        let timestamp = persisted_ts.unwrap_or_else(|| kiseki_common::time::DeltaTimestamp {
             hlc: kiseki_common::time::HybridLogicalClock {
                 physical_ms: log_index,
                 logical: 0,
@@ -128,7 +148,7 @@ impl AuditSmInner {
                 timezone: "UTC".into(),
             },
             quality: kiseki_common::time::ClockQuality::Ntp,
-        };
+        });
 
         shard.events.push(AuditEvent {
             sequence: next_seq,

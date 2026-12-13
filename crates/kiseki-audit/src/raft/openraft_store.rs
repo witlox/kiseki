@@ -147,11 +147,15 @@ impl OpenRaftAuditStore {
         description: &str,
     ) -> Result<(), AuditError> {
         self.raft
-            .client_write(AuditCommand::AppendEvent {
+            .client_write(AuditCommand::AppendEventAt {
                 tenant_id,
                 event_type: event_type.to_owned(),
                 actor: actor.to_owned(),
                 description: description.to_owned(),
+                // This entry point takes loose fields rather than an
+                // `AuditEvent`, so there is no emitter timestamp to
+                // preserve: read the clock here (ADR-057 §4).
+                timestamp: crate::store::stamped_now(),
             })
             .await
             .map_err(|e| {
@@ -180,16 +184,19 @@ impl OpenRaftAuditStore {
     /// Append an `AuditEvent` through Raft consensus.
     ///
     /// This is the async equivalent of `AuditOps::append`. The event is
-    /// serialized into an `AuditCommand::AppendEvent` and written through
-    /// the Raft log for consensus-replicated, append-only storage.
+    /// serialized into an `AuditCommand::AppendEventAt` and written
+    /// through the Raft log for consensus-replicated, append-only storage.
     pub async fn append(&self, event: AuditEvent) -> Result<(), AuditError> {
+        let mut event = event;
+        crate::store::stamp_if_zero(&mut event);
         self.raft
-            .client_write(AuditCommand::AppendEvent {
+            .client_write(AuditCommand::AppendEventAt {
                 tenant_id: event.tenant_id.map(|o| *o.0.as_bytes()),
                 event_type: crate::raft_store::RaftAuditStore::event_type_to_str_pub(
                     &event.event_type,
                 )
                 .to_owned(),
+                timestamp: event.timestamp,
                 actor: event.actor,
                 description: event.description,
             })

@@ -50,12 +50,18 @@ impl PersistentAuditStore {
 
 impl AuditOps for PersistentAuditStore {
     fn append(&self, event: AuditEvent) {
-        // Build the command before appending (for persistence).
-        let cmd = AuditCommand::AppendEvent {
+        // Stamp before building the command, so the persisted record and
+        // the in-memory event carry the same time (ADR-057 §4). Building
+        // the command first would persist a zero timestamp while the
+        // in-memory copy got a real one.
+        let mut event = event;
+        crate::store::stamp_if_zero(&mut event);
+        let cmd = AuditCommand::AppendEventAt {
             tenant_id: event.tenant_id.map(|o| *o.0.as_bytes()),
             event_type: RaftAuditStore::event_type_to_str_pub(&event.event_type).to_owned(),
             actor: event.actor.clone(),
             description: event.description.clone(),
+            timestamp: event.timestamp.clone(),
         };
 
         // Append to in-memory state machine.
