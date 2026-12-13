@@ -1,5 +1,24 @@
 # Implementation plan: enforcement parity (proven = specified = enforced)
 
+> **PRIORITY CHANGED, 2026-12-13 — read before picking up this programme.**
+> The user redirected: **perf gates first, and never losing data.** Those are
+> the system's premise; enforcement parity is secondary to them. This document
+> stays the record of what was decided and measured, and Phase 18 plus the 22c
+> row audit remain live work — but new effort goes to the two gate classes
+> below until that changes.
+>
+> | Premise | Gate today | State |
+> |---|---|---|
+> | Performance | `make perf-gate` (`Makefile:201`) | **Not in CI** — zero matches in `.github/workflows/`. Relative gate (current tree vs pinned sha), so a stale pin makes it pass *trivially*: the pin `e00c9e5` predates `88d9d53` (#226) and `ea0b070` (#269), so giving those gains back still clears `min_ratio`. |
+> | Performance | per-layer probes | `crates/kiseki-raft/tests/fsync_isolation.rs` landed 2026-12-13 (`8b43f2f`) — first isolation numbers. In Tier 1. |
+> | Performance | `hot-path-trace` spans | Compiled by **no** CI lane; default-off feature, so a stock binary emits nothing. |
+> | Never lose data | shard restart survival | The 2026-12-13 sequence-collision fix (`0c759a6`) was a live data-loss defect no gate would have caught. Its tests are in-module in `persistent_store.rs`. |
+> | Never lose data | Tier 3 e2e | 79 tests, **not run since 2026-05-05**, when the suite held 31. Unmeasured. |
+>
+> Order of work: measure the gate (run it), ratchet the pin with the measured
+> ratio in the commit, then make it gate. Do not bump a pin without running it
+> — that is the defect this programme exists to remove.
+
 **Status**: Planned.
 **Date opened**: 2026-12-12.
 **Predecessor**: `specs/implementation/post-2026-05-03-sweep.md` (Phase 17 follow-ups).
@@ -1931,3 +1950,51 @@ The first conclusion is the one that matters for this programme: a Tier 2
 gate that is red on main cannot gate anything, and a `CLAUDE.md` line
 claiming it is green is precisely the defect class these files exist to
 prevent. The count was stale by 49 scenarios.
+
+## Two more gates that do not gate, and one doc/tracker contradiction (2026-12-13)
+
+Found while auditing `docs/performance/*.md`. Both are the programme's own
+thesis in places the plan does not look: **a gate that runs is not a gate
+that gates**, and neither of these even runs.
+
+### `make perf-gate` is not in CI, and its floor is below the measured state
+
+- The target exists (`Makefile:201`) and `scripts/perf-gate.sh` implements
+  what `docs/performance/perf-gate-baseline.toml` describes.
+- `grep -rln 'perf-gate' .github/workflows/` → **zero matches**. It is a
+  manual pre-merge convention, so nothing fails when it is skipped.
+- The pin is stale **by the file's own rule** ("bump `pin` whenever a
+  deliberate perf change lands"). `e00c9e5` is still an ancestor of `main`
+  so the gate still builds, but two deliberate perf changes landed after
+  it: `88d9d53` (#226, cut ingress per-op occupancy) and `ea0b070` (#269,
+  epoch-partitioned intent store, +42 % sustained). 80 commits, six months.
+- **Consequence:** the floor now sits below the measured state, so a
+  regression that gives back #226's and #269's gains passes.
+- Not fixed here. Bumping the pin honestly requires *running* the gate and
+  recording the measured ratio in the bump commit — which needs a build and
+  a local 3-node harness. Writing a new pin without that measurement is the
+  exact defect this programme exists to remove.
+
+### `hot-path-trace` is compiled by no CI lane
+
+Recorded already in `specs/escalations/2026-08-27-write-path-to-half-read.md`;
+repeated here because it is the same class. The `pif.*` sub-spans exist but
+are behind a default-off cargo feature, so a stock release binary emits
+nothing and no lane proves the macros still compile.
+
+### `#128` — the docs and the tracker disagree
+
+`docs/performance/README.md` and `roadmap.md` both assert #128 (NFSv3 mount
+on a multi-node cluster) is fixed. `gh issue view 128` → **OPEN**, titled
+"NFSv3 mount fails on multi-node cluster (showmount RPC 'Unable to
+receive')". Marked unreconciled in all three places rather than guessed at;
+resolving it needs a live multi-node NFSv3 mount, which is Tier 3 work.
+
+### Also found: two incompatible `W`-series
+
+`roadmap.md` runs W1–W7. The dated snapshot record runs a *different* W7
+plus W8–W12 (W8 = roadmap's W1 renumbered; W11, W12 landed). **W8–W12
+appear nowhere in `roadmap.md`** — three landed write-path levers absent
+from the gap-and-plan document, and `W5` names two different items inside
+one file. A ledger table now covers all of them in `roadmap.md`, with a
+"do not add a W13" note. `W10` exists in neither series.

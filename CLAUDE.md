@@ -2,40 +2,98 @@
 
 Distributed storage system for HPC/AI workloads. 22 production Rust
 crates (+ 2 test-only crates: `kiseki-acceptance`, `kiseki-profile`),
-52 ADRs, 185 invariants across 19 families.
+52 ADRs (43 Accepted, 8 Proposed, 1 Rejected — ADR-046), 185
+invariants across 19 families. All counts re-measured 2026-12-13.
 
 Formal verification (`verification/`, `make verify-lean`): 24 in-place
 Anneal (`cargo-anneal v0.2.0-alpha.17`) MIR units verifying 153 live
 production Rust functions (`0` duplicated `.rs` files in `verification/`,
 `0 sorry`, `taint_reasons: []`) + 5 mechanized Lean 4.35.0 distributed
 protocol and crash-recovery modules (24 constructive theorems replayed
-through `nanoda_bin`) covering all 19 invariant families. See
-`docs/architecture/formal-verification.md`.
+through `nanoda_bin`; `verification/verify.sh:247` `REPLAY_DECLS` is the
+single source of that 24). See `docs/architecture/formal-verification.md`.
+
+**"Covers all 19 invariant families" now means it**, as of 2026-12-13 —
+it did not until that date. The figure is computed from
+`verification/README.md`'s claim column, gated by
+`verification/invariant-attribution.py`, which reports **130 claims
+supported, 0 unsupported, 0 allowlisted** across 29 unit rows.
+
+Until the regex fix in `7a2b33c` the gate attested **18** families, not
+19: `I-FUSE-n` matched neither alternative of the `INV` pattern, so unit
+24's claims were reported as neither `ok` nor `BAD` — skipped entirely,
+while an empty allowlist made the sweep read as perfect. Six I-FUSE
+claims (`-1, -2, -3, -4, -7, -8`) are now gated. The pattern's third
+alternative also admits `I-FUSE-3.1`; `-5` is named nowhere, and `-6`
+only via a compile-fail test, so those two still rest on
+`inplace_fuse_safety_kernel/Spec.lean`'s prose rather than the gate.
+
+The lesson generalises past this one family: **a gate that cannot parse
+an id reports neither pass nor fail for it.** Zero unsupported claims is
+not evidence that every claim was examined.
+
+Kernel coverage is **119/145** referenced from production (26 orphaned,
+26 allowlisted, 8 wrapper-only, 29 test-only) — not an enforcement
+figure. A proof does not imply a caller.
 
 BDD acceptance: 370 scenarios. **Tier 2 is RED on `main`** (measured
 2026-12-13, `62e1f71`: 368 pass + 2 fail). GH #99 (6-shard leader
 election) fails deterministically; the rest of the suite is
-environment-flaky at ~2-3 rotating failures per run. Only 2 scenarios
-carry `@flaky`, so the others get no retries. See
-`specs/implementation/enforcement-parity.md`
-(retried 2× via cucumber `retry_filter`). Two scenarios currently
-tagged `@flaky`: D-10 cross-stream and 6-node EC PUT under cross-
-singleton compose pressure. Fidelity fix landed — @integration
-steps drive real multi-node clusters via ClusterHarness against
-spawned `kiseki-server` binaries; in-memory mocks retired for the
-cross-node paths.
+environment-flaky at ~2-3 rotating failures per run. See
+`specs/implementation/enforcement-parity.md` §"Tier 2 is not green on
+`main`".
 
-Workspace tests: ~1650 unit + integration via cargo nextest. CI
-splits Unit Tests into two invocations (workspace minus
-kiseki-chunk-cluster, then chunk-cluster alone) to dodge a
-process-wide rustls CryptoProvider clash in the gRPC TLS
-round-trip tests. See `.config/nextest.toml`.
+Four scenarios carry `@flaky` and so get `acceptance.rs:779`'s two
+retries — D-10 cross-stream (`multi-node-raft.feature:472`), 6-node EC
+PUT (`chunk-storage.feature:192`), NFSv4 10KB write/read-back
+(`nfs4-rfc7862.feature:49`), and one `@deferred-feature` scenario that
+never runs (`device-inventory.feature:102`). The rotating failures are
+not among them, so they retry zero times.
 
-E2e tests: 31 tests across 18 Python test files via docker compose
-(real server, real protocols — these are the ground truth). 2026-05-05
-run: 28 / 31 pass + 2 skipped + 3 ReadTimeout pressure flakes
-flagged for follow-up (S3 PUT, S3 HEAD, FUSE remote-HTTP cross-
-protocol).
+**The 370 reconciles exactly**, so neither number needs re-deriving: 402
+`Scenario:` headers in `specs/features/`, minus the one `Scenario
+Outline` plus its 6 `Examples` rows (`native-gateway.feature:281`) = 407,
+minus **36 `@deferred-feature`** (23 in `native-gateway.feature`, 8 in
+`device-inventory.feature`, 1 each in `cluster-formation`,
+`pnfs-rfc8435`, `small-file-placement` and 2 in `multi-node-raft`), minus
+1 `@e2e-deferred` = **370**.
+
+Only **64 of the 402 carry `@integration`** — the tag the 2026-04 depth
+sweep was built around no longer describes most of the suite, so every
+per-tier figure in `specs/fidelity/INDEX.md` rates a sixth of it. And
+**1,877 of 3,533 step definitions are unreachable from any scenario**
+(`python3 verification/unbound-steps.py`): a step existing says nothing
+about a scenario exercising it. Cross-node steps do drive
+real multi-node clusters via `ClusterHarness`
+(`tests/steps/cluster_harness.rs`) against spawned `kiseki-server`
+binaries; in-memory stores remain in the single-node and domain step
+files, and Phase 18f found fabricated depth witnesses among them.
+
+Workspace tests: **2,831** in Tier 1, plus **23** `#[ignore = "slow:…"]`
+added in Tier 2. Measured 2026-12-13 by
+`cargo nextest list --profile fast --workspace --exclude kiseki-acceptance
+| wc -l` (and `--profile slow --run-ignored=only` for the 23). The old
+"~1650" figure is retired. Largest contributors: `kiseki-gateway` **651**
+(363 unit + 288 across 17 RFC-contract integration binaries),
+`kiseki-server` **383** across three binaries, `kiseki-log` 274,
+`kiseki-client` 257, `kiseki-chunk` 152, `kiseki-control` 149,
+`kiseki-chunk-cluster` 119.
+
+CI splits those 2,831 across two invocations (`ci.yml:184-185`): workspace
+minus `kiseki-chunk-cluster` (2,712), then `kiseki-chunk-cluster` alone
+(119). The split dodges a process-wide rustls CryptoProvider clash in the
+gRPC TLS round-trip tests; `.config/nextest.toml` additionally pins
+`grpc_tls_san_round_trip` and `grpc_peer_round_trip` to a serial
+`tls-server` test-group with `max-threads = 1`.
+
+E2e tests: **79** tests across 18 Python test files via docker compose
+(`tests/e2e/`, `make e2e` — real server, real protocols, the ground
+truth). Count from `pytest --collect-only -q`, 2026-12-13. **The suite
+has not been run since 2026-05-05**, when it held 31 tests and reported
+28 pass + 2 skipped + 3 ReadTimeout pressure flakes (S3 PUT, S3 HEAD,
+FUSE remote-HTTP cross-protocol). The 48 tests added since have no
+recorded result; treat the whole suite as unmeasured until Tier 3 runs
+again.
 
 GCP perf cluster: 3 Terraform profiles (default/transport/gpu) in
 `infra/gcp/`. **`transport` requires europe-west1**
@@ -43,15 +101,29 @@ GCP perf cluster: 3 Terraform profiles (default/transport/gpu) in
 fabric write quorum-loss root-caused to H2 flow-control window
 default (commit `f362060` bumped to 16 MiB stream / 32 MiB
 connection). TCP_NODELAY on the fabric Channel was confirmed
-default-on in tonic 0.14.5. Re-run on real hardware pending. See
+default-on in tonic 0.14.5; the workspace is now on **0.14.6**
+(`Cargo.lock`) and that finding has not been re-confirmed against it.
+Re-run on real hardware still pending. See
 `docs/performance/README.md`.
 
-Phase 16 (cross-node chunk replication) complete in code. Phase 17
-follow-ups landed: ADR-040 persistent CompositionStore, per-shard
-leader endpoint, delta hydration with `name_inserts` / `name_removes`
-on followers. ADR-041 (multiplexed Raft transport — single port per
-node) + ADR-033 §4 (cluster-wide split apply hook) landed
-2026-05-04 — see `specs/implementation/post-2026-05-03-sweep.md`.
+**Current programme: `specs/implementation/enforcement-parity.md`**
+(opened 2026-12-12, continues the `build-phases.md` spine at Phase 18;
+work recorded through Phase 22c). Its target — not a description of
+today — is parity between Specified, Proven and Enforced: every proven
+rule with a live production caller and a falsifiable test, every
+specified invariant either enforced or explicitly marked unbuilt, and
+gates that cannot go green without having run. Read it for what was
+decided and what is in flight; read `specs/escalations/` (22 files) for
+what is known broken. `specs/architecture/build-phases.md` itself stops
+at Phase 16.
+
+Landed earlier, kept as history: Phase 16 (cross-node chunk
+replication) complete in code; Phase 17 follow-ups — ADR-040 persistent
+CompositionStore (commit `9e55e64`), per-shard leader endpoint, delta
+hydration with `name_inserts` / `name_removes` on followers; ADR-041
+(multiplexed Raft transport — single port per node) + ADR-033 §4
+(cluster-wide split apply hook), 2026-05-04. See
+`specs/implementation/post-2026-05-03-sweep.md`.
 
 May 2026 perf-fix sweep: local single-node matrix shows NFSv4 GET
 went from 24 op/s · p99 30 s to 27 291 op/s · p99 4 ms, pNFS GET
@@ -68,8 +140,15 @@ per-node loss window.
 
 - Core: Rust (22 production crates + `kiseki-acceptance` & `kiseki-profile` test crates)
 - Boundary: gRPC / protobuf (service definitions in `specs/architecture/proto/kiseki/v1/`)
-- Client bindings: Rust native + C FFI (`kiseki-client`, `kiseki-fuse`), Python (PyO3), C++ wrapper
-- Crypto: FIPS 140-2/3 validated (aws-lc-rs, AES-256-GCM, HKDF-SHA256)
+- Client bindings: Rust native + C FFI (`kiseki-client/include/kiseki_client.h`),
+  Python via PyO3 (`kiseki-client/src/python.rs`, `python` feature). A **C++
+  wrapper is planned, not written** — ADR-043 §D5 names it as a cdylib
+  consumer; the tree contains no `.cpp`/`.hpp` and no `cxx` dependency.
+- Crypto: aws-lc-rs, AES-256-GCM, HKDF-SHA256. **FIPS is opt-in and off by
+  default** — `kiseki-crypto`'s `fips` feature (`default = []`) gates
+  `aws-lc-rs/fips`, nothing in the workspace enables it, and CI only
+  `cargo check`s it (`feature-matrix.yml:58`). "FIPS-validated" describes the
+  intended deployment profile, not the default build.
 - Formal proofs: Lean 4.35.0 + Anneal MIR (`verification/`)
 
 ## Workflow
@@ -85,10 +164,14 @@ Diamond workflow via `.claude/CLAUDE.md`. Role definitions in `.claude/roles/`.
 5. `specs/architecture/api-contracts.md` — per-context interfaces
 6. `specs/architecture/enforcement-map.md` — invariant → *intended* code
    location. Design intent, **not** a report of what ships: rows are
-   UNVERIFIED by default, and ~26 cite code that does not exist. Read its
-   "Verified enforcement status" section for the rows actually checked, and
-   keep Specified / Proven / Enforced distinct — a proof does not imply a
-   caller.
+   UNVERIFIED by default. 18 of its 118 family-table rows carry a verdict;
+   100 have never been checked, and **no row has ever been marked
+   ENFORCED**. The 11 rows that cited a Go tree that was never written are
+   fixed (2026-12-12); **~15 still name symbols with zero repository
+   occurrences** (`rebuild_view`, `kiseki-keyserver`, `LayoutManagerOps`,
+   `GetNamespaceShardMap`, …). Read its "Verified enforcement status"
+   section for the rows actually checked, and keep Specified / Proven /
+   Enforced distinct — a proof does not imply a caller.
 7. `specs/architecture/build-phases.md` — implementation order
 8. `specs/architecture/error-taxonomy.md` — typed errors
 9. `specs/features/*.feature` — Gherkin scenarios (the tests)
@@ -99,7 +182,7 @@ Diamond workflow via `.claude/CLAUDE.md`. Role definitions in `.claude/roles/`.
 - `docs/analysis/design-conversation.md` — original design conversation
 - `docs/prior-art/deltafs-mochi-evaluation.md` — DeltaFS + Mochi comparison
 - `specs/SEED.md` — original analyst seed
-- `specs/assumptions.md` — 50+ tracked assumptions
+- `specs/assumptions.md` — 74 tracked assumptions
 - `specs/failure-modes.md` — failure modes (P0-P3)
 - `specs/adversarial-findings.md` — analyst adversarial findings
 - `specs/findings/architecture-review.md` — architect adversarial findings
@@ -107,5 +190,23 @@ Diamond workflow via `.claude/CLAUDE.md`. Role definitions in `.claude/roles/`.
 
 ## Pre-commit
 
-Run `make` (`make verify` = fmt-check + clippy + Tier 1 tests + `arch-check`) before committing.
-When modifying verified `*_kernel.rs` modules, C-FFI entrypoints, or `verification/`, also run `make verify-lean`.
+Run `make` before committing. `make verify` is an alias for `check`
+(`Makefile:303`) and runs **nine** targets, not four: `rust-fmt-check`,
+`rust-clippy`, `test-fast`, `arch-check`, plus the five Python gates
+`kernel-coverage`, `invariant-attribution`, `unit-source-integrity`,
+`unbound-steps`, `self-witnessing-steps`. Those five are regex heuristics
+over source text — strictly weaker than the proofs they police, and the
+only thing connecting the proofs to shipped code.
+
+`make verify` contains **no Lean**. When modifying verified `*_kernel.rs`
+modules, C-FFI entrypoints, or `verification/`, also run `make verify-lean`
+(~5m30s). It needs no provisioning, but the binaries are not on a bare
+`PATH`: `cargo-anneal` lives at `~/.cargo/bin/cargo-anneal` (or set
+`CARGO_ANNEAL`, `verify.sh:34`) and Lean/`leanexport`/`nanoda_bin` come from
+the anneal-managed pinned toolchain under
+`~/.cache/anneal/toolchain/<hash>/lean/bin/`, resolved by `resolve_lean_bin`
+(`verify.sh:165`) or `LEAN_BIN`. A `command -v` check reports "not
+installed" when everything is present.
+
+All 13 required status checks on ruleset `main-2` must pass, including all
+six formal-verification jobs (`gh api repos/:owner/:repo/rulesets/23463414`).
