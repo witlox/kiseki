@@ -69,7 +69,7 @@ real multi-node clusters via `ClusterHarness`
 binaries; in-memory stores remain in the single-node and domain step
 files, and Phase 18f found fabricated depth witnesses among them.
 
-Workspace tests: **2,831** in Tier 1, plus **28** `#[ignore = "slow:…"]`
+Workspace tests: **2,841** in Tier 1, plus **28** `#[ignore = "slow:…"]`
 added in Tier 2 (was 23 until 2026-12-13: `47d21d7` added the CPU and heap
 drain probes and demoted the load-sensitive journal-mutex contention gate
 out of Tier 1; then the shard-count scaling sweep and the demoted fsync
@@ -83,8 +83,8 @@ bound). Measured 2026-12-13 by
 `kiseki-client` 257, `kiseki-chunk` 152, `kiseki-control` 149,
 `kiseki-chunk-cluster` 119.
 
-CI splits those 2,831 across two invocations (`ci.yml:184-185`): workspace
-minus `kiseki-chunk-cluster` (2,712), then `kiseki-chunk-cluster` alone
+CI splits those 2,841 across two invocations (`ci.yml:184-185`): workspace
+minus `kiseki-chunk-cluster` (2,722), then `kiseki-chunk-cluster` alone
 (119). The split dodges a process-wide rustls CryptoProvider clash in the
 gRPC TLS round-trip tests; `.config/nextest.toml` additionally pins
 `grpc_tls_san_round_trip` and `grpc_peer_round_trip` to a serial

@@ -120,6 +120,10 @@ pub struct RaftShardStore {
     /// store opened durably (ADR-047 §F-P5b-rpc-1 — no committer on a
     /// non-durable shard). Stopped in [`Self::shutdown`] / `Drop`.
     committers: Mutex<HashMap<ShardId, ShardCommitterHandle>>,
+    /// #261 gate threshold, read from the environment once at construction
+    /// — `put_intent_and_fan` is the hot path and must not touch `getenv`
+    /// per ack. `0` disables the gate.
+    intent_backlog_limit: u64,
     node_id: u64,
     peers: BTreeMap<u64, String>,
     /// Dedicated runtime for Raft async operations. Kept separate from
@@ -169,8 +173,23 @@ type SharedConsumerPositions = Arc<Mutex<HashMap<(ShardId, String), SequenceNumb
 /// W12 (2026-06-02): per-shard handle map for the intent-fan coalescer.
 /// Aliased so the field declaration on [`RaftShardStore`] stays inside the
 /// `type_complexity` clippy budget.
-type IntentFanCoalescerMap =
-    Mutex<HashMap<ShardId, crate::intent_fan_coalescer::IntentFanCoalescer>>;
+/// Everything `put_intent_and_fan` needs for one shard, behind ONE lock.
+///
+/// The #261 backlog signal lives here rather than in a map of its own so the
+/// ack path's existing coalescer lookup returns both in a single acquisition.
+/// A separate map would have added a third `Mutex<HashMap>` acquisition per
+/// ack to a path that already takes two — and after the 2026-12-13 barging
+/// -lock starvation, adding uninstrumented lock traffic to the hot write
+/// path is not a tradeoff worth making for one atomic read.
+#[derive(Clone)]
+struct ShardAckPath {
+    coalescer: crate::intent_fan_coalescer::IntentFanCoalescer,
+    /// Acked-but-unincorporated backlog, written by this shard's committer
+    /// drain tick and read by the ack gate. Shared with the drain.
+    backlog: Arc<std::sync::atomic::AtomicU64>,
+}
+
+type IntentFanCoalescerMap = Mutex<HashMap<ShardId, ShardAckPath>>;
 
 /// Default flush cadence for the intent store's group commit (#212).
 /// Matches `KISEKI_CHUNK_FLUSH_INTERVAL_MS` / the composition flusher.
@@ -225,6 +244,7 @@ impl RaftShardStore {
             shards: Mutex::new(HashMap::new()),
             intent_stores: Mutex::new(HashMap::new()),
             durable_intent_shards: Mutex::new(HashSet::new()),
+            intent_backlog_limit: crate::committer_pipeline::intent_backlog_limit_from_env(),
             min_acks,
             committers: Mutex::new(HashMap::new()),
             node_id,
@@ -519,12 +539,29 @@ impl RaftShardStore {
             return Err(LogError::Unavailable);
         }
 
+        // #261 ACK BACKPRESSURE. Park here, BEFORE the write is accepted,
+        // while this shard's acked-but-unincorporated backlog is over the
+        // limit. `committer_pipeline`'s header states the gap this closes:
+        // "the ack path has no backpressure — PUT op/s can numerically
+        // exceed the committer's ceiling, which is unbounded acked-but-
+        // unincorporated backlog, not honest throughput."
+        //
+        // Placed AFTER the durability guard and BEFORE submission on
+        // purpose. Gating a write that is about to be refused would add
+        // latency to a refusal, and gating after submission would throttle
+        // something already accepted — the point is to not promise
+        // visibility the committer cannot deliver.
+        //
+        // It waits; it never fails. See ACK_BACKPRESSURE_MAX_WAIT.
         // W12 (2026-06-02): route through the per-shard intent-fan
         // coalescer. The coalescer owns the local `put_batch` + the fan,
         // amortising both across up to `KISEKI_INTENT_FAN_BATCH_MAX`
         // concurrent submissions. The submitter just sends + awaits a
         // oneshot.
-        let coalescer = {
+        //
+        // ONE acquisition yields the coalescer AND the #261 backlog signal
+        // (see `ShardAckPath`) — the gate below adds no lock traffic.
+        let ack_path = {
             self.intent_fan_coalescers
                 .lock()
                 .lock_or_die("raft_shard_store.intent_fan_coalescers")
@@ -532,7 +569,27 @@ impl RaftShardStore {
                 .cloned()
         }
         .ok_or(LogError::ShardNotFound(shard_id))?;
-        coalescer.submit(intent).await
+
+        // #261 ACK BACKPRESSURE: park while this shard's acked-but-
+        // unincorporated backlog is over the limit, BEFORE submitting.
+        // `committer_pipeline`'s header states the gap this closes: "the ack
+        // path has no backpressure — PUT op/s can numerically exceed the
+        // committer's ceiling, which is unbounded acked-but-unincorporated
+        // backlog, not honest throughput."
+        //
+        // After the durability guard (gating a write about to be refused
+        // would only slow the refusal) and before submission (gating after
+        // would throttle something already accepted). It waits; it never
+        // fails — see ACK_BACKPRESSURE_MAX_WAIT.
+        crate::committer_pipeline::await_backlog_headroom(
+            &ack_path.backlog,
+            self.intent_backlog_limit,
+            &shard_id.0.to_string(),
+            crate::committer_pipeline::ACK_BACKPRESSURE_MAX_WAIT,
+        )
+        .await;
+
+        ack_path.coalescer.submit(intent).await
     }
 
     /// Stop every spawned per-shard committer task cleanly: signal shutdown on
@@ -826,12 +883,12 @@ impl RaftShardStore {
         // snapshot (PART 8 §T) — removing exactly the intents this replica
         // has already applied.
         if intent_store_durable {
-            self.spawn_supervisor(shard_id, &store, Arc::clone(&intent_store));
+            let backlog = self.spawn_supervisor(shard_id, &store, Arc::clone(&intent_store));
             // W12 (2026-06-02): producer-side intent-fan coalescer. Same
             // F-P5b-rpc-1 gate as the supervisor — only durable intent
             // stores get batching (a non-durable store refuses
             // `put_intent_and_fan` outright in the public API).
-            self.spawn_intent_fan_coalescer(shard_id, &store, intent_store);
+            self.spawn_intent_fan_coalescer(shard_id, &store, intent_store, backlog);
         }
     }
 
@@ -924,6 +981,7 @@ impl RaftShardStore {
         shard_id: ShardId,
         store: &Arc<OpenRaftLogStore>,
         intent_store: Arc<dyn IntentStore>,
+        backlog: Arc<std::sync::atomic::AtomicU64>,
     ) {
         let resolver_store = Arc::clone(store);
         let resolver_peers = self.peers.clone();
@@ -959,7 +1017,7 @@ impl RaftShardStore {
         self.intent_fan_coalescers
             .lock()
             .lock_or_die("raft_shard_store.intent_fan_coalescers")
-            .insert(shard_id, coalescer);
+            .insert(shard_id, ShardAckPath { coalescer, backlog });
     }
 
     /// Spawn the per-shard committer **supervisor** (ADR-047 `LeaderSink`, MF-2 +
@@ -1000,7 +1058,7 @@ impl RaftShardStore {
         shard_id: ShardId,
         store: &Arc<OpenRaftLogStore>,
         intent_store: Arc<dyn IntentStore>,
-    ) {
+    ) -> Arc<std::sync::atomic::AtomicU64> {
         let cluster_size = self.peers.len().max(1);
         let min_acks = self.min_acks;
         // The supervisor spawns at create_shard time — BEFORE membership is
@@ -1024,6 +1082,16 @@ impl RaftShardStore {
         });
         let gatherer = TransportIntentGatherer::with_resolver(shard_id, resolver, None);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        // #261: the cell this shard's drain publishes its backlog into.
+        // Created HERE, before the supervisor thread is spawned, because
+        // inside that `move` closure `self` is gone. Returned to the caller,
+        // which hands it to the coalescer registration so the ack gate and
+        // the drain share one cell.
+        let backlog_signal = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        // The drain thread takes one handle; the other is returned to the
+        // caller for the ack gate. Same cell, two owners — that sharing IS
+        // the mechanism.
+        let backlog_for_drain = Arc::clone(&backlog_signal);
         let raft_handle = self.rt.handle().clone();
         let appender = Arc::clone(store);
         let leadership_store = Arc::clone(store);
@@ -1074,6 +1142,7 @@ impl RaftShardStore {
                             pipeline_depth,
                             shard_id.0.to_string(),
                         )
+                        .with_backlog_signal(backlog_for_drain)
                     });
                     run_supervisor_loop(
                         shard_id,
@@ -1101,6 +1170,7 @@ impl RaftShardStore {
                 },
             );
         tracing::info!(shard_id = %shard_id.0, cluster_size, min_acks, "LeaderSink committer supervisor spawned (ADR-047)");
+        backlog_signal
     }
 
     /// Initialize the Raft membership for a shard's group. Must be
