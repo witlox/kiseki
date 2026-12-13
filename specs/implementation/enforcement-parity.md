@@ -1951,6 +1951,34 @@ gate that is red on main cannot gate anything, and a `CLAUDE.md` line
 claiming it is green is precisely the defect class these files exist to
 prevent. The count was stale by 49 scenarios.
 
+## 13 of 52 ADR mirrors disagree with ground truth (2026-12-13)
+
+`specs/architecture/adr/` and `docs/decisions/adr/` are **hand-maintained
+copies** — no Makefile target, no script syncs them. Measured today:
+
+```
+005 008 013 014 023 024 026 029 030 032 038 040 042
+```
+
+Found while amending ADR-029, whose `docs/` copy never received the
+**2026-05-04 sync-cadence amendment** — 17 lines covering group commit,
+`KISEKI_CHUNK_FLUSH_INTERVAL_MS`, and why `DirectAligned` under `O_DSYNC`
+makes group commit a no-op. So the published mirror of a durability ADR is
+missing the amendment that defines its durability window, and the two
+copies' I/O-strategy tables have different columns.
+
+`specs/` is ground truth (`.claude/CLAUDE.md`, "Layer precedence"), so in
+every case the mirror is the stale one. **Not fixed here** — 13 files is
+its own change, and some drift may be deliberate editing for the published
+book rather than omission. It needs reading per file, not a bulk copy.
+
+**The cheap durable fix is a gate**, in the same shrink-only style as
+`adr-impl-refs`: assert the two trees agree, with an allowlist for
+deliberate divergence. Without one, the count only ever grows — nothing
+today reports it. Note the existing asymmetry that makes this worse:
+`049-bdd-impact-survey.md` has no mirror at all (53 vs 54 files), which is
+already recorded as blocking 20a.
+
 ## Two more gates that do not gate, and one doc/tracker contradiction (2026-12-13)
 
 Found while auditing `docs/performance/*.md`. Both are the programme's own

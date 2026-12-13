@@ -5,6 +5,71 @@
 **Date**: 2026-04-22
 **Context**: ADR-022, ADR-024, ADR-005, I-C1 through I-C6
 
+---
+
+> ## Amendment (2026-12-13) — the `device_alloc` WAL was never built, and crash safety does not depend on it
+>
+> **Status of this amendment**: the DECISION below stands; its crash-safety
+> *mechanism* did not ship as written, and the shipped alternative is
+> stronger. Nothing here needs building.
+>
+> §"Crash safety" (`:174-177`), the allocation flow (`:179-193`), the
+> dealloc flow (`:200`), the table definition (`:270`) and risk row 1
+> (`:384`) all specify a write-ahead intent journal in a `device_alloc`
+> table: *alloc -> journal intent -> write data -> commit meta -> clear
+> intent*, with recovery by scanning pending intents.
+>
+> **Two things are true about that, checked 2026-12-13:**
+>
+> 1. **`device_alloc` has zero code occurrences, ever** — not a rename, not
+>    a move. The name exists only in this ADR, I-C8, F-I5 and F-I6. It is
+>    kept in those documents because this ADR defines it, not because
+>    anything reads it.
+> 2. **The journal type exists but has no caller.**
+>    `kiseki-block/src/journal.rs` implements `Journal` with `record_alloc`,
+>    `record_free`, `mark_applied` and `unapplied`, and it is exported at
+>    `lib.rs:51`. Every one of those symbols has **zero** references outside
+>    its own module. It is a JSON WAL, not redb — the "journaled in redb"
+>    wording at `:174`, `:148`, `:340` and `:370` was never true in any
+>    engine, which ADR-022 rev-7 also records.
+>
+> **What provides the guarantee instead.** `sync_per_write` defaults true
+> (`kiseki-chunk/src/persistent_store.rs:221,262,348`), so every
+> `write_chunk` calls `device.sync()` inline before returning (`:415`), and
+> `sync()` is `flush_bitmap()` — writing the bitmap to **both** the primary
+> and mirror regions this ADR's risk row 3 specifies — followed by
+> `sync_all()` (`kiseki-block/src/file.rs:157,312`, and identically
+> `raw.rs:208,341`, `uring_file.rs:239,524`). The bitmap is on stable
+> storage before the write is acknowledged.
+>
+> That is **strictly stronger** than WAL-ordering: journal-then-apply exists
+> to make a crash *between* intent and apply recoverable, and here there is
+> no such window to recover. `BitmapAllocator` is pure in-memory (no fsync,
+> no journal of its own); the device backends own persistence.
+>
+> **Where a window does exist**, and it is the documented trade rather than
+> a defect: group-commit mode (`set_sync_per_write(false)`,
+> `KISEKI_CHUNK_FLUSH_INTERVAL_MS`) defers the sync to a periodic `flush()`.
+> `flush()` deliberately orders the meta WAL *before* the device sync, so a
+> crash in that window leaves a scrub-reclaimable orphan extent (F-I5)
+> rather than a dangling pointer to data that is gone. See
+> `specs/escalations/2026-05-04-group-commit-i-l5-durability-window.md`,
+> whose "what I did NOT change" section already noted this WAL gap and
+> correctly judged it not made worse.
+>
+> **Residual work, none of it durability**: `Journal` is dead code and
+> should be deleted or marked; this ADR's flow sections above describe an
+> unbuilt design and should be read as such. The exit criterion in
+> `specs/architecture/build-phases.md:141-144` ("journal crash recovery —
+> simulate crash between journal and bitmap apply") was never met as
+> written, because the condition it simulates cannot arise on the shipped
+> path.
+>
+> Recorded here rather than in a new ADR: the earlier ADR wins, and this is
+> a correction to its mechanism, not a competing decision. I-C8 is marked
+> **ENFORCED** in `specs/architecture/enforcement-map.md` — the first row
+> ever to carry that verdict — with the caller evidence.
+
 ## Problem
 
 Chunk ciphertext needs to persist on JBOD data devices. ADR-024

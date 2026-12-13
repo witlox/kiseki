@@ -72,7 +72,7 @@ Severity scale: **P0** (cluster-wide outage), **P1** (tenant-wide outage),
 
 | Field | Value |
 |---|---|
-| **Description** | Blocks allocated in bitmap and journaled in the intent journal, but chunk_meta entry never written (crash between allocation and chunk write completion) |
+| **Description** | Blocks allocated in the bitmap and fsynced with the data write (`device.sync()`), but chunk_meta entry never written (crash between allocation and chunk write completion). Note the two live in different durability domains — bitmap on the device, chunk_meta in fjall — which is what makes the skew possible; `flush()` orders meta first so the surviving skew is this one (a reclaimable orphan) rather than a dangling pointer. |
 | **Blast radius** | Wasted space on one device — orphan extents consume capacity but hold no valid data |
 | **Detection** | Periodic scrub comparing bitmap allocations vs the chunk-metadata store's `chunk_meta` entries. Orphan extents have bitmap bits set but no corresponding `chunk_meta` record. |
 | **Degradation** | Space waste only. No data loss. No read impact. |

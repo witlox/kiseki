@@ -132,16 +132,22 @@ EC rebuild works, GC respects holds, retention holds block deletion.
 
 - `DeviceBackend` trait with two implementations: `RawDevice`, `FileBacked`
 - Auto-detection of device characteristics (physical block size, optimal I/O size)
-- Bitmap allocator with write-ahead intent journal (allocation bitmap updates journaled before application)
+- Bitmap allocator with write-ahead intent journal (allocation bitmap updates journaled before application) — **built as `journal.rs` but never wired; shipped crash safety is a synchronous bitmap fsync instead. See ADR-029's 2026-12-13 amendment and I-C8.**
 - Superblock per device (magic, version, device UUID, bitmap offset, capacity)
 - Block-aligned I/O (all writes aligned to physical block size)
 - File-backed fallback for VMs and CI (same trait, backed by a regular file)
 - Periodic scrub: bitmap vs `device_alloc` intent-journal consistency check
 
 **Exit criteria**: raw device write→read round-trip with alignment, bitmap
-allocate→free cycle, journal crash recovery (simulate crash between journal
-write and bitmap apply), file-backed fallback passes same test suite,
+allocate→free cycle, ~~journal crash recovery (simulate crash between journal
+write and bitmap apply)~~, file-backed fallback passes same test suite,
 auto-detection returns correct block size for NVMe and file backends.
+
+> The struck criterion was never met **and cannot be**: the shipped path
+> fsyncs the bitmap inside `write_chunk`, so no state exists between
+> "journal write" and "bitmap apply" to crash between. Recorded rather than
+> deleted, because a silently dropped exit criterion is how a phase gets
+> marked complete on a test that never ran.
 
 ---
 
