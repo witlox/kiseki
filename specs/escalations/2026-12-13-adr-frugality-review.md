@@ -74,17 +74,32 @@ lifecycle. So 050 is genuinely new ground.
 **Caveat, and it is structural**: ADR-050 builds on ADR-049, which has
 been `Proposed` since 2026-06-02 and is unimplemented. Stacking a
 `Proposed` ADR on a `Proposed` ADR means neither has been reviewed against
-a shipped reality. **A second correction to this review.** An earlier revision repeated the
-plan's claim that `specs/architecture/adr/` contains **two ADR-049s**.
-**It does not.** The directory holds 52 files with 52 distinct numbers and
-no duplicates. The only `049-bdd-impact-survey.md` lives in
-`.claude/worktrees/wf_a92b06f0-088-1/`, which is **gitignored**
-(`.gitignore:78`); the tracked file is
-`specs/implementation/adr-049-bdd-impact-survey.md`, an implementation
-document, not an ADR. The plan's hazard — "renumber or relocate first",
-listed as blocking 20a — was produced by a search that swept a gitignored
-worktree, and I propagated it without checking. **Nothing blocks 20a on
-numbering.**
+a shipped reality. **A second correction to this review — and the plan was right, it just went
+stale.** An earlier revision of this file repeated the plan's
+duplicate-ADR-049 hazard as still live, then over-corrected to claim it had
+never existed. Both are wrong.
+
+The duplicate **was** real, and was **resolved on 2026-12-12** by commit
+`89da90d`, *"docs: resolve the duplicate ADR-049 and ADR-040's unexpanded
+placeholder"*. The survey now lives at
+`specs/implementation/adr-049-bdd-impact-survey.md` and says so in its own
+header: *"Relocated 2026-12-12 … This is a survey, not a decision record —
+it has no `## Decision`"*. `specs/architecture/adr/` holds 52 files with 52
+distinct numbers and no duplicates.
+
+What made it look unresolved: a **stale gitignored worktree**,
+`.claude/worktrees/wf_a92b06f0-088-1/` (`.gitignore:78`) — a June 11
+snapshot, 21 MB, with a broken `.git` pointer — still contained the
+pre-relocation copy at the old path. Of its 1 121 files, that was the
+**only one** absent from the repo, and it is the 158-line predecessor of
+the tracked 169-line version. Searches that do not exclude gitignored
+paths read it as a second ADR-049. The worktree has been deleted.
+
+So: the plan was accurate when written on 2026-12-11 and stale one day
+later. **Nothing blocks 20a on numbering**; strike that item from the plan.
+The lesson is narrower than "the plan was wrong" — it is that a six-month
+-old worktree inside the repo silently falsifies any search that walks it,
+which is worth more than the one finding it produced here.
 
 **Action**: keep. Strike the duplicate-049 item from the plan. Decide
 whether ADR-049 is still the intended design before building on it, since

@@ -546,11 +546,29 @@ Amendments, not new ADRs: **ADR-042 rev** (name `ServerImpl` as the tiering enfo
 point; add `crypto_shred_policy` to the §8 namespace config; add `required_for_writes`),
 **ADR-031 rev** (the two `CacheL1` entry fields + probe interval).
 
-**ADR hygiene, blocking 20a**: `specs/architecture/adr/` has **two ADR-049s** —
-`049-bdd-impact-survey.md` and `049-cluster-device-inventory-and-metadata-placement.md` —
-and the former is the one file absent from the `docs/decisions/adr/` mirror (53 vs 54).
-ADR-050 §Decision depends on "ADR-049's `DeviceEntry`", so the ambiguity is a live hazard.
-Renumber or relocate the survey first.
+**~~ADR hygiene, blocking 20a~~ — resolved 2026-12-12, and this paragraph
+was stale for a day.** The duplicate ADR-049 was real when written and was
+fixed by commit `89da90d` ("docs: resolve the duplicate ADR-049 and
+ADR-040's unexpanded placeholder"); the survey now lives at
+`specs/implementation/adr-049-bdd-impact-survey.md` and records the
+relocation in its own header. **Nothing blocks 20a on numbering.**
+
+Two things worth noting rather than just deleting the paragraph:
+
+1. **This file already said so**, at the status row 333 lines above —
+   *"ADR hygiene (duplicate 049, ADR-040 `${THIS_COMMIT}`) | **landed**"*.
+   The document contradicted itself, and the stale half is the one that
+   got read and repeated.
+2. **A gitignored worktree kept the ghost alive.**
+   `.claude/worktrees/wf_a92b06f0-088-1/` — a June 11 snapshot, 21 MB,
+   broken `.git` pointer — still held the pre-relocation copy at the old
+   `adr/` path. Of its 1 121 files that was the only one absent from the
+   repo. Any search not excluding gitignored paths read it as a second
+   ADR-049. Deleted 2026-12-13.
+
+Counts as of 2026-12-13: **52** ADRs, `specs/architecture/adr/` and the
+`docs/decisions/adr/` mirror agreeing at 52, after ADR-052 and ADR-053
+were deleted as duplicates.
 
 ---
 
