@@ -1,8 +1,18 @@
 //! Bridge between Composition and Log contexts.
 //!
-//! When attached to a `CompositionStore`, composition mutations
-//! (create, update, delete) emit deltas to the log shard. This
-//! wires the Composition → Log data path per api-contracts.md.
+//! Delta-emission helpers for the **gateway**. `CompositionOps` is
+//! synchronous and in-memory only; it does not write to the log. Log
+//! emission is the gateway's responsibility per ADR-032 and
+//! `specs/architecture/api-contracts.md:38`, and
+//! `tests/pipeline_integration.rs::composition_does_not_emit_deltas_to_log`
+//! asserts it.
+//!
+//! This doc previously said composition mutations "emit deltas to the log
+//! shard … per api-contracts.md", citing as authority the one file that
+//! says the opposite. Five of the seven helpers here are live and called
+//! from the gateway; `emit_delta` and `emit_chunk_and_delta_with_forwarding`
+//! are left over from the superseded Composition → Log design and have no
+//! callers.
 
 use kiseki_common::ids::{ChunkId, NodeId, OrgId, SequenceNumber, ShardId};
 use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
@@ -13,7 +23,8 @@ use kiseki_log::traits::{AppendChunkAndDeltaRequest, AppendDeltaRequest, AppendF
 
 /// Emit a delta to the log for a composition mutation.
 ///
-/// Called by `CompositionStore` after a successful create/update/delete.
+/// **No callers.** Left over from the superseded Composition → Log design;
+/// `CompositionStore` does not call this and must not — see the module doc.
 /// The payload is the composition ID serialized as bytes (opaque to
 /// the log per I-L7).
 ///
