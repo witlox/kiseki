@@ -64,3 +64,46 @@ audit completeness at the cost of write performance.
 - Archival pipeline is a background process
 - Safety valve prevents storage exhaustion from stalled audit export
 - Backpressure mode available for tenants with strict audit requirements
+
+---
+
+## Amendment (2026-12-13) — An unregistered audit consumer must not read as "nothing to wait for"
+
+§29's *"Delta GC checks the relevant tenant audit shard's watermark"*
+holds only once that shard is **registered** as a consumer. It is not,
+and the omission fails **open**.
+
+Measured 2026-12-11/13:
+
+- the GC boundary is `min()` over *registered* consumers —
+  `kiseki-log/src/watermark.rs:54` `gc_boundary()`, consumed at
+  `raft/state_machine.rs:798` and `store.rs:457`
+- the only consumer registered in production is `HYDRATOR_CONSUMER`
+  (`raft_shard_store.rs:1467`)
+- `"audit"` appears as a watermark key **only** in a `#[cfg(test)]`
+  fixture (`raft_shard_store.rs:2363`)
+
+So delta GC today advances without consulting audit at all, and I-A4 is
+unenforced.
+
+The architectural reason is not an omission in §29 but a direction
+mismatch: **`kiseki-audit` never reads the delta log.**
+`AuditStore::append(event)` is a *push* API called by whatever performs
+an auditable action, so nothing in audit is positioned to advance a
+consumer watermark.
+
+**Amendment**: `min()` over registered consumers already gives
+fail-closed behaviour once `"audit"` is registered — a missing or stale
+consumer holds the boundary down. What must be added is that an
+**unregistered** audit consumer is a *refusal to GC*, not an absence of
+constraint. Phase 19d appends `audit_consumer_is_registered` as a
+separate predicate for this, rather than weakening the existing
+`audit_consumer_allows_delta_gc` (per the plan's decision 2: no frozen
+predicate is edited).
+
+Granularity is unchanged — per-shard, as §29 already specifies.
+
+*Origin: this was the one point in the withdrawn ADR-052 that ADR-009 did
+not already decide. ADR-052 restated §§29-33 without citing them and was
+deleted; see `specs/escalations/2026-12-13-adr-frugality-review.md`.
+Implementation remains Phase 20c.*
