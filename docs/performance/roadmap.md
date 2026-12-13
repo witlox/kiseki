@@ -58,6 +58,38 @@ Baseline measurements are the 2026-05-28 `default` matrix (RUN 3) —
 > multi-stream saturation. We are nowhere near either on **writes**;
 > **reads** are within striking distance with concurrency.
 
+> ### The newest run predates a default-on fix to the biggest write-path arm
+>
+> **Measured 2026-12-13.** The newest run in
+> [`specs/performance/`](../../specs/performance/INDEX.md) is **2026-06-10**.
+> The pipelined committer drain landed **2026-06-11** — `1c8ae68` (#230),
+> `96fb901`, `5317a36` (#253) — and `DEFAULT_PIPELINE_DEPTH = 2`
+> (`committer_pipeline.rs:99`), so it is **ON in every build since**.
+> `KISEKI_COMMITTER_PIPELINE_DEPTH=0` opts back into the legacy serial drain.
+>
+> So the two figures quoted as the current write-path binders —
+> `intent_fan_inner` **12.0 ms** and `composition_record` **13.5 ms** — are
+> both pre-fix, and nothing has measured the post-fix path.
+>
+> **Why that specifically matters for the intent fan.** The `pif.*`
+> decomposition exports and partitions cleanly (verified 2026-12-13,
+> `crates/kiseki-log/tests/hot_path_pif_spans.rs`: `pif.total` ≈
+> `enqueue_wait` + `flush_total`, 95.7 %), and `enqueue_wait` dominated at
+> ~80 %. `enqueue_wait` is time waiting for the flusher to take the batch —
+> i.e. queue wait behind the committer drain, whose round the 2026-06-10 GCP
+> run measured at **449 ms** per ~608-intent batch, serial. Pipelining is
+> precisely the fix for that wait, measured locally at **+33 % (depth 2)** to
+> **+47 %** on the full drain path, and the header of
+> `committer_pipeline.rs` argues the GCP lift is strictly larger because
+> those rounds are latency-dominated rather than CPU-bound.
+>
+> **This cannot be closed locally.** The 449 ms is replication RTT +
+> follower fsync + apply queue; the same 608-intent round costs 4.29 ms on
+> 3-node loopback release, ~105× less. Only a GCP run (`infra/gcp`,
+> `default` profile) settles it. Until then treat every write-path binder
+> here as **pre-fix and unverified**, not as current state.
+
+
 ---
 
 ## TL;DR
