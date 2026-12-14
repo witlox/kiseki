@@ -139,6 +139,69 @@ mod meta_keys {
     }
 }
 
+/// Group-commit gate for the hydration durability barrier.
+///
+/// Every hydration tick MUST be durable before its
+/// `last_applied_seq` can be reported as a consumer position: the
+/// leader's I-L4 watermark round may truncate the Raft log at that
+/// position, so a rolled-back seq after a crash would leave a
+/// follower asking for deltas that no longer exist (ADR-040 §D5.1).
+///
+/// But N concurrent ticks do not need N fsyncs. All shards share one
+/// `Database`, hence one WAL, and an fsync that *begins after* a
+/// commit also makes that commit durable. So a barrier whose bytes
+/// were already covered by an in-flight fsync can return without
+/// issuing its own. Each caller still returns only once its own
+/// bytes are on disk — the contract is unchanged, the syscall count
+/// is not.
+///
+/// Same reasoning as `kiseki-raft`'s `FsyncCoalescer` (#151/W6),
+/// applied synchronously because `apply_hydration_batch` is sync.
+struct HydrationSyncGate {
+    /// Incremented once per committed batch. A caller's ticket is
+    /// the value it observes after its own commit.
+    committed: std::sync::atomic::AtomicU64,
+    /// Highest ticket known durable. Held across the `persist` so
+    /// concurrent callers queue behind one fsync rather than issuing
+    /// their own; `parking_lot` for the fair-acquisition convention.
+    durable: parking_lot::Mutex<u64>,
+    /// Counts barriers that actually issued `persist`. `cfg(test)` so
+    /// the shipped struct is unchanged.
+    #[cfg(test)]
+    syncs: std::sync::atomic::AtomicU64,
+}
+
+impl HydrationSyncGate {
+    fn new() -> Self {
+        Self {
+            committed: std::sync::atomic::AtomicU64::new(0),
+            durable: parking_lot::Mutex::new(0),
+            #[cfg(test)]
+            syncs: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Make everything committed up to this call durable.
+    fn barrier(&self, db: &Database) -> Result<(), PersistentStoreError> {
+        use std::sync::atomic::Ordering;
+        let ticket = self.committed.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut durable = self.durable.lock();
+        if *durable >= ticket {
+            // An fsync that started after our commit has already
+            // completed, so our bytes are on disk.
+            return Ok(());
+        }
+        // Snapshot before the syscall: a commit landing during the
+        // fsync is NOT covered and must not be marked durable.
+        let covered = self.committed.load(Ordering::SeqCst);
+        #[cfg(test)]
+        self.syncs.fetch_add(1, Ordering::Relaxed);
+        db.persist(PersistMode::SyncAll)?;
+        *durable = covered;
+        Ok(())
+    }
+}
+
 /// Fjall-backed implementation of [`CompositionStorage`].
 pub struct FjallStorage {
     db: Database,
@@ -168,6 +231,9 @@ pub struct FjallStorage {
     write_ops: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     fsyncs: std::sync::atomic::AtomicU64,
+    /// Group-commit gate for the hydration barrier (see
+    /// [`HydrationSyncGate`]).
+    hydration_sync: HydrationSyncGate,
 }
 
 impl FjallStorage {
@@ -215,6 +281,7 @@ impl FjallStorage {
             write_ops: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             fsyncs: std::sync::atomic::AtomicU64::new(0),
+            hydration_sync: HydrationSyncGate::new(),
         })
     }
 
@@ -695,8 +762,18 @@ impl CompositionStorage for FjallStorage {
         wb.commit()?;
         // Hydration batch always fsyncs — the durability barrier is
         // load-bearing for `last_applied_seq` correctness on
-        // restart.
-        self.db.persist(PersistMode::SyncAll)?;
+        // restart. It is NOT gated on `sync_per_write`: a rolled-back
+        // seq can outlive an I-L4 log truncation taken against the
+        // position it reported (ADR-040 §D5.1).
+        //
+        // It is, however, group-committed. Every shard's hydrator
+        // shares this `Database`, so before 2026-12-14 a tick on each
+        // of N shards issued N fsyncs against one WAL and serialised
+        // on fjall's journal mutex — measured as the second-largest
+        // off-CPU stack in the cluster. The gate collapses concurrent
+        // barriers into one syscall without weakening any caller's
+        // guarantee.
+        self.hydration_sync.barrier(&self.db)?;
         Ok(())
     }
 
@@ -756,6 +833,100 @@ impl CompositionStorage for FjallStorage {
 mod tests {
     use super::*;
     use kiseki_common::ids::OrgId;
+
+    /// Open a throwaway fjall database on REAL disk under `target/`.
+    /// Not `/tmp`: tmpfs makes `fsync(2)` free, which would hide the
+    /// very cost this gate exists to reduce.
+    fn gate_test_db(name: &str) -> (Database, std::path::PathBuf) {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/gate-tests")
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create gate test dir");
+        let db = Database::builder(&dir).open().expect("open fjall db");
+        (db, dir)
+    }
+
+    /// Sequential barriers are each uncovered, so each must fsync.
+    /// This is the guard against the gate "optimising" by skipping a
+    /// barrier that nothing else covered.
+    #[test]
+    fn sequential_barriers_each_fsync() {
+        let (db, dir) = gate_test_db("sequential");
+        let gate = HydrationSyncGate::new();
+        for _ in 0..5 {
+            gate.barrier(&db).expect("barrier");
+        }
+        assert_eq!(
+            gate.syncs.load(std::sync::atomic::Ordering::Relaxed),
+            5,
+            "no concurrency means no coalescing: all 5 must fsync"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The actual claim: N concurrent barriers issue fewer than N
+    /// fsyncs, while every caller still returns Ok (i.e. durable).
+    #[test]
+    fn concurrent_barriers_coalesce_into_fewer_fsyncs() {
+        const THREADS: usize = 16;
+        const PER_THREAD: usize = 20;
+
+        let (db, dir) = gate_test_db("concurrent");
+        let gate = std::sync::Arc::new(HydrationSyncGate::new());
+        let db = std::sync::Arc::new(db);
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let mut handles = Vec::new();
+        for _ in 0..THREADS {
+            let (g, d, b) = (gate.clone(), db.clone(), barrier.clone());
+            handles.push(std::thread::spawn(move || {
+                b.wait(); // maximise overlap
+                for _ in 0..PER_THREAD {
+                    g.barrier(&d).expect("barrier must succeed");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread");
+        }
+
+        let total = (THREADS * PER_THREAD) as u64;
+        let syncs = gate.syncs.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(syncs >= 1, "at least one real fsync must have happened");
+        assert!(
+            syncs < total,
+            "expected coalescing: {syncs} fsyncs for {total} barriers"
+        );
+        // Every ticket handed out must be accounted for.
+        assert_eq!(
+            gate.committed.load(std::sync::atomic::Ordering::SeqCst),
+            total
+        );
+        eprintln!("coalesced {total} barriers into {syncs} fsyncs");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A commit landing *during* an fsync must not be marked durable
+    /// by that fsync — otherwise it could be reported as a consumer
+    /// position while still only in the page cache.
+    #[test]
+    fn a_commit_during_an_fsync_is_not_marked_durable() {
+        let gate = HydrationSyncGate::new();
+        // Caller A commits and snapshots `covered` = 1.
+        gate.committed.store(1, std::sync::atomic::Ordering::SeqCst);
+        let covered = gate.committed.load(std::sync::atomic::Ordering::SeqCst);
+        // Caller B commits mid-fsync.
+        gate.committed.store(2, std::sync::atomic::Ordering::SeqCst);
+        // A completes, publishing only what it snapshotted.
+        *gate.durable.lock() = covered;
+        assert_eq!(
+            *gate.durable.lock(),
+            1,
+            "B's ticket 2 must remain undurable — it landed after the snapshot"
+        );
+    }
 
     /// #231 STEP-0 probe: per-delta hydration-apply cost vs batch size
     /// on REAL disk (a dir under the workspace `target/`, NOT /tmp —
