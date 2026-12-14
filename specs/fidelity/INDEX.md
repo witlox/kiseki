@@ -15,15 +15,15 @@
 > |---|---|---|
 > | Production crates | **22** (+2 test-only: `kiseki-acceptance`, `kiseki-profile`) | 24 `crates/*/Cargo.toml` |
 > | ADRs | **52** — 43 Accepted, 8 Proposed, 1 Rejected (ADR-046) | `specs/architecture/adr/` |
-> | Invariants | **185** across **19** families | `grep -cE '^\| *I-[A-Za-z]' specs/invariants.md`; families = distinct `I-<prefix>` |
+> | Invariants | **211** across **22** families | `grep -cE '^\| *I-[A-Za-z]' specs/invariants.md`; families = distinct `I-<prefix>` |
 > | Verified production fns | **153** across the 24 units | sum of `selected[]` over `verification/receipts/*.json` |
-> | Lean theorems replayed | **24** | `verify.sh:247` `REPLAY_DECLS` (not `grep '^theorem'`, which gives 32 in `protocols/` and 64 tree-wide) |
+> | Lean theorems replayed | **37** | `verify.sh` `REPLAY_DECLS` (not `grep '^theorem'`, which gives 65 in `protocols/` and 97 tree-wide) |
 > | BDD `Scenario:` headers | **402** (36 `@deferred-feature`, 62 `@slow`, 64 `@integration`, 4 `@flaky`) | `specs/features/*.feature` tag census |
 > | …scenarios the runner executes | **370** | 402 − 1 outline + 6 `Examples` − 36 deferred − 1 `@e2e-deferred` = 370; matches the Tier 2 run exactly |
-> | Workspace tests | **2,831** Tier 1 (2,712 + 119 across CI's two invocations) + **23** slow-marked in Tier 2 | `cargo nextest list --profile fast --workspace --exclude kiseki-acceptance \| wc -l` |
+> | Workspace tests | **2,854** Tier 1 (2,735 + 119 across CI's two invocations) + **31** slow-marked in Tier 2 — re-measured 2026-12-14 | `cargo nextest list --profile fast --workspace --exclude kiseki-acceptance \| wc -l` |
 > | E2e tests | **79** across 18 files | `cd tests/e2e && pytest --collect-only -q` |
 > | Anneal MIR units | **24**, `EXPECTED_UNITS=24` | `verification/verify.sh:17`, 24 `verification/inplace_*` |
-> | Lean protocol modules | **5** + an `AllProtocols` aggregator | `verification/protocols/` |
+> | Lean protocol modules | **8** + an `AllProtocols` aggregator | `verification/protocols/` |
 > | Kernel coverage | **119 / 145** referenced from production — 26 orphaned, 26 allowlisted, **8 wrapper-only, 29 test-only** | `make kernel-coverage` |
 >
 > **The formal-verification lane is the project's correctness mechanism, and
@@ -94,23 +94,51 @@
 > Steps Are Reachable From A Scenario`, `BDD Then Steps Do Not Write What
 > They Assert`, `Proof Sources Match Their Receipts`. Local and CI agree.
 >
-> **Three counts that look inconsistent and are not.** `verify.sh` says "6
-> modules" where root `CLAUDE.md` says 5: there are 5 real protocol modules
-> plus an `AllProtocols` aggregator. `grep -rhc '^theorem' verification/`
-> returns **64** against the claimed 24 — the 24 are the *protocol* theorems
-> replayed through `nanoda_bin`; the rest are the Anneal units' own proof
-> obligations. And `verification/protocols/*.lean` alone holds **32**
-> `^theorem` declarations: the replayed set is the 24 named in
-> `verify.sh:247`'s `REPLAY_DECLS`, which is the single source driving both
-> the `#print axioms` audit and the kernel replay — the other 8 are helper
-> lemmas. Do not re-derive any of these three by grep; read `REPLAY_DECLS`.
+> **Three counts that look inconsistent and are not** (re-measured
+> 2026-12-14). `verify.sh` says "9 modules" where root `CLAUDE.md` says 8:
+> there are 8 real protocol modules plus an `AllProtocols` aggregator.
+> `grep -rh '^theorem' verification/ | wc -l` returns **97** against the
+> claimed 37 — the 37 are the *protocol* theorems replayed through
+> `nanoda_bin`; the rest are the Anneal units' own proof obligations. And
+> `verification/protocols/*.lean` alone holds **65** `^theorem`
+> declarations: the replayed set is the 37 named in `verify.sh`'s
+> `REPLAY_DECLS`, which is the single source driving both the
+> `#print axioms` audit and the kernel replay — the other 28 are helper
+> lemmas and theorems the audit does not claim. Do not re-derive any of
+> these three by grep; read `REPLAY_DECLS`.
+>
+> **Modules 6-8 are not equal in standing to 1-5.** `TierQuotaAccounting`,
+> `SlabCompactorTiering` and `DeviceInventoryBudgets` (added 2026-12-14,
+> `e120fab0`) prove the `I-TQ` / `I-SE` / `I-DI` rules as *specified*. Their
+> owning ADRs (045, 048, 049) are all `Proposed` and no Anneal unit binds
+> them to production Rust, so they are Specified-and-Proven and never
+> Enforced. `DeviceInventoryBudgets` additionally models capacities as
+> `Nat`, which cannot capture the Float64 non-associativity that `I-DI10`
+> exists to defend against; the module says so in its header.
 >
 > **One count in root `CLAUDE.md` that the gate does not actually check.**
-> "Covering all 19 invariant families" (stale — now 19 of 22, see root CLAUDE.md) is computed from
+> "Covering all 19 invariant families" (stale — the catalogue is now 22
+> families; modules 6-8 give the three new ones their first and weakest
+> proof, see above) is computed from
 > `verification/README.md`'s claim column via
-> `verification/invariant-attribution.py`, which as of 2026-12-13 reports
-> **124 supported, 0 unsupported, 0 allowlisted** — Phase 22a emptied the
-> allowlist. That clean sweep covers **18** families, not 19:
+> `verification/invariant-attribution.py`, which as of **2026-12-14**
+> reports **178 supported, 0 unsupported, 0 allowlisted** — Phase 22a
+> emptied the allowlist.
+>
+> **That figure was 130 the day before, and the 48-claim jump is a gate
+> fix, not new proof.** `invariant-attribution.py` read `cells[3]` for every
+> README row. After its `ROW` regex consumes the leading `| n |`, that is
+> the claims column for a 6-cell Anneal row but the **trailing empty cell**
+> for a 4-cell protocol row — so all five protocol modules contributed
+> exactly zero claims while still counting as scanned rows, and the sweep
+> read as perfect because it had nothing to check. 130 → 159 on the column
+> fix alone, → 178 with the three new module rows. **A row whose claims
+> cannot be located is not a row that passed.** Residual weakness, unfixed:
+> a protocol row's haystack is its own `.lean` file, so those claims are
+> self-witnessing — the gate confirms the module *names* the ID, never that
+> it proves anything about it.
+>
+> The earlier clean sweep covered **18** families, not 19:
 > its `INV` pattern (`invariant-attribution.py:73`,
 > `I-[A-Za-z]{1,4}(?:[0-9]{1,2}[a-z]?|-[A-Za-z]+)`) matches neither
 > `I-FUSE-1` nor any other `I-FUSE-n`, so unit 24's claims are reported as

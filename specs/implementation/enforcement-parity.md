@@ -2153,3 +2153,73 @@ amend ADR-009 and ADR-035 instead"), and the closed "two ADR-049s" item.
 Reading from it produced two wrong ADR citations in one session before the
 tree was checked. State lives in the repository, where the gates can see it.
 
+
+## Phase 22d — the three promoted families now have proof, and the gate that was not reading it (2026-12-14)
+
+Phase 22a promoted 26 ADR-only invariant IDs into `specs/invariants.md`,
+taking the catalogue to **211 invariants / 22 families**. Three of the
+resulting families arrived with no proof of any kind: `I-TQ` (ADR-045),
+`I-SE` (ADR-048), `I-DI` (ADR-049). `16b62d09` reconciled the document
+layer; `e120fab0` closes the proof gap.
+
+### What landed
+
+| Module | Family | Theorems |
+|---|---|---|
+| `protocols/TierQuotaAccounting.lean` | `I-TQ1`..`4` | 10 |
+| `protocols/SlabCompactorTiering.lean` | `I-SE1`..`6` | 9 |
+| `protocols/DeviceInventoryBudgets.lean` | `I-DI2`/`4`/`6`..`12` | 13 |
+
+`verify.sh` now reports **9 modules / 37 theorems** (was 5 / 24). All 37
+replay through `leanexport` + `nanoda_bin` with `0 sorryAx` and
+constructive axioms only; full `make verify-lean` green including 24/24
+Anneal units and a clean receipt audit.
+
+### These are deliberately the weakest proofs in the tree
+
+Modules 6-8 differ in kind from 1-5, and their headers plus
+`verification/README.md` say so rather than leaving it to be discovered:
+their owning ADRs are **all `Proposed`**, and **no Anneal MIR unit binds
+them to production Rust**. They are Specified-and-Proven. They are not
+Enforced, and nothing in this phase moved them toward Enforced.
+
+`DeviceInventoryBudgets` also records the limit that matters most:
+**`I-DI10` exists precisely because Float64 addition is non-associative**,
+and the model uses `Nat`, where it is associative. So
+`canonical_sum_is_order_insensitive` proves the exact-arithmetic skeleton
+and explicitly **not** the hazard the invariant was written to defend
+against. Closing that needs a Float model. Writing the theorem without
+that note would have been the more dangerous outcome than not writing it.
+
+### The attribution gate was reading the wrong column
+
+`invariant-attribution.py` took `cells[3]` for every README row. After
+`ROW` consumes the leading `| n |`, that is the claims column for a
+6-cell Anneal row but the **trailing empty cell** for a 4-cell protocol
+row. So all five protocol modules contributed **exactly zero claims**
+while still counting as scanned rows — and the sweep reported
+"0 unsupported" because it had nothing to check.
+
+Supported claims: **130 → 159** on the column fix alone, **→ 178** with
+the three new rows. Still 0 unsupported. This is the `I-FUSE-n` regex gap
+one level in, and the same lesson: **a row whose claims cannot be located
+is not a row that passed.** Zero unsupported is not evidence that every
+claim was examined.
+
+**Residual weakness, unfixed and recorded:** a protocol row's haystack is
+its own `.lean` file, so those claims are self-witnessing. The gate
+confirms the module names the ID it claims; it cannot confirm the module
+proves anything about it. Only the Anneal rows get an independent
+haystack (the target `.rs`).
+
+### What this phase did NOT do
+
+"Align the code to the proofs" is **not executable for these three
+families** and was not attempted. All of `I-TQ`, `I-SE` and `I-DI` are
+`Proposed` with enforcement UNVERIFIED; there is no existing
+implementation to bring into line. Aligning code to them would mean
+*implementing* ADR-045, ADR-048 and ADR-049 — three unreviewed Proposed
+ADRs — which is a far larger decision than a verification phase should
+take unasked. No production code was changed in either commit, so no test
+fell over: `make verify` green (Tier 1, 251 BDD scenarios, all 7 Python
+gates).
