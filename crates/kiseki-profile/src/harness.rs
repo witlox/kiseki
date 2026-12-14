@@ -314,6 +314,47 @@ impl ProfileServer {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+
+        // Data-path readiness. Neither probe above says anything about
+        // KISEKI_DATA_ADDR: `/health` comes from the metrics/admin
+        // server (`runtime.rs:2729`) and the S3 probe from the S3
+        // listener, while tonic binds the data port **last** — the
+        // `router.serve_with_shutdown(cfg.data_addr, …)` at the end of
+        // `run_main` (`runtime.rs:3696`). The TCP-framed native
+        // listener (`:3687`) is spawned immediately before it.
+        //
+        // So `--protocol native` would dial a port that was not yet
+        // listening and fail outright with "native connect: transport
+        // error" / "tcp-framed connect: Connection refused", having
+        // just printed "single-node up". Same class as the BDD
+        // harness's `ClusterHarness::wait_for_data_path`.
+        for (label, port) in [
+            ("data", server.ports.grpc_data),
+            ("tcp-framed", server.ports.tcp_framed),
+        ] {
+            let addr = format!("127.0.0.1:{port}");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                if tokio::net::TcpStream::connect(&addr).await.is_ok() {
+                    break;
+                }
+                if let Some(status) = server
+                    .process
+                    .try_wait()
+                    .map_err(|e| format!("try_wait: {e}"))?
+                {
+                    return Err(format!(
+                        "kiseki-server exited before {label} port {addr} bound: {status}"
+                    ));
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "{label} port {addr} never accepted a connection within 30s"
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
         Ok(server)
     }
 
