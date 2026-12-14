@@ -455,7 +455,7 @@ as they are triaged. Until then, treat them as UNVERIFIED like the rest.
 > `I-NG1..I-NG17` where the kernel covers a non-contiguous subset). Treat the
 > ID ranges below as approximate until re-derived from the specs.
 
-**19 of the 22 invariant families** (promotion of 26 ADR-only IDs on 2026-12-14 added `I-TQ`, `I-SE`, `I-DI`, none of which have a proof) in `specs/invariants.md` have at least one
+**All 22 invariant families** — and **202 of the 211 individual invariants** (re-measured 2026-12-14; 17 families full, 5 partial; the 9 uncovered are deliberately not mechanized, see `verification/README.md`) — in `specs/invariants.md` have at least one
 associated proof, verified via `make verify-lean` (`./verification/verify.sh`)
 with **zero duplicated `.rs` files**:
 

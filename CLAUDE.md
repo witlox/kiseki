@@ -8,34 +8,55 @@ invariants across 22 families (counts re-measured 2026-12-14 after promoting 26 
 Formal verification (`verification/`, `make verify-lean`): 24 in-place
 Anneal (`cargo-anneal v0.2.0-alpha.17`) MIR units verifying 153 live
 production Rust functions (`0` duplicated `.rs` files in `verification/`,
-`0 sorry`, `taint_reasons: []`) + **8** mechanized Lean 4.35.0 distributed
-protocol and crash-recovery modules (**37** constructive theorems replayed
+`0 sorry`, `taint_reasons: []`) + **14** mechanized Lean 4.35.0 distributed
+protocol and crash-recovery modules (**93** constructive theorems replayed
 through `nanoda_bin`; `verification/verify.sh` `REPLAY_DECLS` is the
-single source of that 37 — derive it from the array, not from this line).
+single source of that 93 — derive it from the array, not from this line).
 See `docs/architecture/formal-verification.md`.
 
-Modules 6-8 (`TierQuotaAccounting`, `SlabCompactorTiering`,
-`DeviceInventoryBudgets`) were added 2026-12-14 for the newly promoted
-`I-TQ` / `I-SE` / `I-DI` families and are **weaker evidence than modules
-1-5**: their owning ADRs (045, 048, 049) are all `Proposed`, and no Anneal
-unit binds them to production Rust. They prove the specified rules only —
-Specified-and-Proven, never Enforced.
+**Per-invariant Lean coverage is 202 of 211** (re-measured 2026-12-14). It
+was **151 of 211** that morning: 60 invariants were named by no `.lean` file
+at all, concentrated in `I-NG` (13), `I-K` (12), `I-O` and `I-WA` (5 each).
+Modules 9-14 closed 51 of those. The remaining **9** are deliberately not
+mechanized — `I-Auth2`, `I-FUSE-5`, `I-FUSE-6`, `I-K11`, `I-K13`, `I-NG27`,
+`I-O3`, `I-O4`, `I-O7` — because each is an optionality statement, a Rust
+trait bound, a PKI/deployment topology, an architectural layering claim, a
+trust-domain classification, a deferred mechanism, or OS-level monitoring.
+`verification/README.md` §"Invariants deliberately not mechanized" gives the
+reason per ID. **Do not read "202 of 211" as "9 proofs outstanding"**, and do
+not read it as enforcement: it counts invariants whose ID a `.lean` file
+names.
+
+Modules 6-14 are **weaker evidence than modules 1-5** and say so in their own
+headers: no Anneal unit binds any of them to production Rust, and modules 6-8
+additionally rest on ADRs (045, 048, 049) that are all `Proposed`. They prove
+the specified rules only — Specified-and-Proven, never Enforced.
 
 The attribution gate was also fixed that day. It read `cells[3]` for every
 README row, which is the claims column for a 24-unit row but the **trailing
 empty cell** for a protocol row — so all five protocol modules contributed
 zero claims while still counting as scanned rows, and the sweep read as
-perfect because it had nothing to check. Supported claims went 130 → 178
-on the fix alone. This is the same lesson as the `I-FUSE-n` regex gap below,
-one level in: **a row whose claims cannot be located is not a row that
-passed.** The residual weakness is unfixed — a protocol row's haystack is
-its own `.lean` file, so those claims are self-witnessing.
+perfect because it had nothing to check. Supported claims went 130 → 178 on
+the fix plus modules 6-8, and → **228 across 38 rows** with modules 9-14.
+This is the same lesson as the `I-FUSE-n` regex gap below, one level in:
+**a row whose claims cannot be located is not a row that passed.** The
+residual weakness is unfixed — a protocol row's haystack is its own `.lean`
+file, so those claims are self-witnessing.
 
-**"Covers all 19 invariant families" is stale as of 2026-12-14.** It was true when written on 2026-12-13;
-promoting 26 ADR-only IDs took the catalogue to **22** families, so the honest figure is now **19 of 22** — the three promoted families (`I-TQ`, `I-SE`, `I-DI`) carry no proof at all. The 19-family figure is computed from
-`verification/README.md`'s claim column, gated by
-`verification/invariant-attribution.py`, which reports **130 claims
-supported, 0 unsupported, 0 allowlisted** across 29 unit rows.
+**The family figure moved twice on 2026-12-14; quote the per-invariant one
+instead.** "Covers all 19 invariant families" was true on 2026-12-13.
+Promoting 26 ADR-only IDs took the catalogue to **22** families, making it
+19 of 22. Modules 6-14 then gave every family coverage, so the family figure
+is now **22 of 22** — which is precisely why it is a bad number to lead with:
+it went from complete to incomplete to complete again without the proofs
+underneath it changing character.
+
+Use the per-invariant figure, which is harder to satisfy trivially:
+**202 of 211 invariants named by some `.lean` file; 17 of 22 families
+fully covered, 5 partial** — `I-NG` 29/30, `I-K` 18/20, `I-FUSE` 6/8,
+`I-O` 6/9, `I-Auth` 3/4. Gated by `verification/invariant-attribution.py`,
+which reports **228 claims supported, 0 unsupported, 0 allowlisted** across
+38 rows.
 
 Until the regex fix in `7a2b33c` the gate attested **18** families, not
 19: `I-FUSE-n` matched neither alternative of the `INV` pattern, so unit

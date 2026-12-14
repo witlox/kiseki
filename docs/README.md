@@ -61,7 +61,7 @@ replication, and caching transparently.
   units prove total correctness, overflow freedom, and memory/FFI safety
   across 153 live production Rust functions with zero duplicated `.rs`
   files, complemented by 8 mechanized Lean 4 distributed protocol and
-  crash-recovery models covering 19 of the 22 invariant families (see root CLAUDE.md — three families promoted 2026-12-14 have no proof) -- see
+  crash-recovery models covering all 22 invariant families at family level and 202 of the 211 individual invariants (see root CLAUDE.md — prefer the per-invariant figure have no proof) -- see
   [Formal Verification (Lean 4)](architecture/formal-verification.md).
 
 ## Architecture at a Glance

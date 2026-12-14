@@ -241,5 +241,5 @@ depends on `kiseki-advisory`.
 Every bounded context's decision kernels and cross-context state-machine
 protocols are formally verified in Lean 4 via `make verify-lean`. See
 [Formal Verification (Lean 4)](formal-verification.md) for the mapping of
-19 of the 22 invariant families to their Anneal MIR units and Lean 4 distributed
+all 22 invariant families (202 of 211 individual invariants) to their Anneal MIR units and Lean 4 distributed
 protocol models.

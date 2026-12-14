@@ -2223,3 +2223,121 @@ ADRs — which is a far larger decision than a verification phase should
 take unasked. No production code was changed in either commit, so no test
 fell over: `make verify` green (Tier 1, 251 BDD scenarios, all 7 Python
 gates).
+
+## Phase 22e — the 60-invariant Lean hole, measured and closed to 9 (2026-12-14)
+
+Phase 22d gave the three newly promoted families their first proof. It did
+not ask the obvious next question: **how many of the 211 invariants are
+named by no Lean file at all?** The answer was **60**.
+
+### The measurement
+
+Comparing every `I-xxx` table row in `specs/invariants.md` against the IDs
+named in `verification/protocols/*.lean` plus every
+`verification/inplace_*/Spec.lean`:
+
+| | morning | after 22e |
+|---|---|---|
+| Invariants named by some `.lean` | 151 / 211 | **202 / 211** |
+| Families with zero coverage | 0 | 0 |
+| Families fully covered | — | **17 / 22** |
+| Protocol modules | 8 | **14** |
+| Replayed theorems | 37 | **93** |
+| Attribution claims supported | 178 | **228** across 38 rows |
+
+The hole was concentrated: `I-NG` 13, `I-K` 12, `I-O` 5, `I-WA` 5, `I-DI` 4.
+The `I-NG` and `I-K` families — the native gateway data plane and the entire
+crypto envelope — were the two largest, and between them accounted for 25 of
+the 60.
+
+### What landed
+
+Six modules, 148 theorems written, 55 added to `REPLAY_DECLS`:
+
+| Module | Invariants | Theorems |
+|---|---|---|
+| `KeyEnvelopeSeparation.lean` | `I-K1/2/3/4/7/8/17/19`, `I-L7`, `I-T3`, `I-CC2`, `I-X1` | 20 |
+| `NativeGatewaySemantics.lean` | `I-NG3/4/6a/6b/7/8/10/13/15/20/23/25` | 38 |
+| `AdvisoryIsolation.lean` | `I-WA2/3/4/9/11` | 25 |
+| `BootOrderAndPlacement.lean` | `I-DI1/3/5/13`, `I-CP-Move`, `I-SF8` | 22 |
+| `CompositionOverlayAndCache.lean` | `I-CP2/9`, `I-CC8`, `I-L9`, `I-O8`, `I-PN2` | 19 |
+| `AuditOrderingAndAvailability.lean` | `I-A6`, `I-N6`, `I-T4c`, `I-T7`, `I-CS3`, `I-O9`, `I-K12/18`, `I-D1` | 24 |
+
+Full `make verify-lean` green: 24/24 Anneal units, receipts clean, **93/93
+theorems replayed through `nanoda_bin`**, `0 sorryAx`, constructive axioms
+only.
+
+### The theorems worth naming
+
+Three are trace properties that a per-call check could not give:
+
+- `no_app_data_without_attestation_first` (`I-NG25`) — if the first frame on
+  a cxi connection is not a valid attestation envelope, the connection never
+  becomes established, however many frames follow. Absorption of `closed` is
+  what carries it; checking each frame in isolation does not.
+- `boot_opening_catalog_store_first_is_rejected` (`I-DI3`) — a boot sequence
+  that opens a catalog-governed fjall store before reading policy is
+  rejected whatever it does afterwards. The invariant constrains the
+  sequencing in `runtime::start`, not any single call.
+- `read_after_write_sees_the_write` (`I-CP9`) — a read immediately after a
+  write sees it **even though the drainer has not run and redb does not
+  contain it**. This is exactly the read-after-write race the overlay
+  ordering exists to prevent.
+
+Several are stated as *independence across two arbitrary values*, which is
+stronger than the obvious formulation and much harder to satisfy by
+accident: `advisory_failure_never_delays` (latency agrees across any two
+`AdvisoryHealth` states, not merely "fast when healthy"),
+`posix_handle_pinned_to_open_time_mode` (`I-NG6b`, agrees across any two
+current namespace modes, so no flip is observable in either direction),
+`threshold_changes_apply_prospectively_only` (`I-L9`), and
+`ds_crash_recovery_is_a_noop` (`I-PN2`, agrees across any two crash counts).
+
+`internal_wire_never_carries_plaintext` (`I-K2`) is proved over the whole
+`Edge.isInternal` predicate rather than edge-by-edge, so an internal edge
+added without an admission check cannot satisfy it. `I-K2`'s client-edge
+exemption — narrowed on 2026-12-14 because as an absolute it contradicted
+`I-PN3` — is recorded as its own theorem rather than left as an unstated
+hole.
+
+### The nine that remain, and why they are not a backlog
+
+Each was examined and judged to have no state machine to prove:
+`I-Auth2` (an optionality statement), `I-FUSE-5` (runtime thread placement
+and naming), `I-FUSE-6` (a Rust trait bound the compiler already proves),
+`I-K11` (explicitly a documentation claim — the content is the *absence* of
+escrow), `I-K13` (PKI topology), `I-NG27` (architectural layering),
+`I-O3` (trust-domain classification), `I-O4` (mechanism explicitly deferred
+to the architect), `I-O7` (OS-level integrity monitoring).
+
+Four of them (`I-FUSE-5`, `I-FUSE-6`, `I-K13`, `I-O7`) would be better served
+by a falsifiable test than by a proof; `I-O4` cannot be served by either
+until a mechanism is specified. **Do not read "202 of 211" as "9 proofs
+outstanding."** `verification/README.md` §"Invariants deliberately not
+mechanized" carries the per-ID reason.
+
+### Why the family figure was retired as a headline
+
+It moved twice in one day — 19 of 19, then 19 of 22 when 26 ADR-only IDs
+were promoted, then 22 of 22 once modules 6-14 landed — without the evidence
+underneath changing character at all. A number that round-trips from
+"complete" to "complete" through a real regression is a number that was not
+measuring the thing it was being quoted for. Every state file now leads with
+the per-invariant figure and names the five partial families
+(`I-NG` 29/30, `I-K` 18/20, `I-FUSE` 6/8, `I-O` 6/9, `I-Auth` 3/4).
+
+### Standing caveats, unchanged
+
+- **None of modules 6-14 is bound to production Rust by an Anneal unit.**
+  Their whole contribution is Specified-and-Proven. A proof here still does
+  not imply a caller.
+- **Protocol-row claims remain self-witnessing.** The attribution gate's
+  haystack for a protocol row is the module's own `.lean` file, so it
+  confirms the module *names* the ID it claims and nothing more. Only the 24
+  Anneal rows get an independent haystack.
+- The audit-completeness theorems (`I-A6`, `I-N6`, `I-T4c`) are the weakest
+  in the tree: they prove the specified record shape is complete and that no
+  enumerated transition is exempt, not that the shipped emitter populates
+  the fields. Both the module header and `INDEX.md` say so.
+- Receipts were reverted again — the diff was pure `timingMs` and
+  `captureSha256` churn, with every source digest still matching.

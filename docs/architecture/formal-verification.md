@@ -30,7 +30,7 @@ Kiseki's formal verification suite operates at two complementary layers:
    - **Total termination (`¬ Diverges`)**: Every verified function terminates in a finite number of MIR steps.
    - **Absence of panics, arithmetic traps, and UB (`WellFormed`)**: No integer overflow traps, division-by-zero faults, out-of-bounds accesses, misaligned pointer dereferences, or uninitialized reads occur for any valid input.
    - **Exact relational postconditions (`Behavior` & `SatisfiesPost`)**: Return values and mutated `CallerMemory` allocations satisfy declarative specifications authored directly from `specs/invariants.md` and Kiseki's ADRs.
-2. **Mechanized distributed protocol & crash-recovery proofs (`verification/protocols/`)**: 8 Lean 4 modules proving **37 inductive and trace-equivalence theorems** for multi-node quorum durability, out-of-order Raft refcount convergence, mid-apply block-journal crash recovery, per-shard hydrator compaction-gap handling, and dynamic shard split/merge/drain protocols.
+2. **Mechanized distributed protocol & crash-recovery proofs (`verification/protocols/`)**: 14 Lean 4 modules proving **93 inductive and trace-equivalence theorems** for multi-node quorum durability, out-of-order Raft refcount convergence, mid-apply block-journal crash recovery, per-shard hydrator compaction-gap handling, and dynamic shard split/merge/drain protocols.
 
 ---
 
@@ -131,14 +131,24 @@ Where pure decision logic lives alongside `serde`-, `tokio`-, or `libc`-dependen
 
 ---
 
-## Coverage across 19 of the 22 invariant families
+## Coverage: all 22 invariant families, 202 of 211 invariants
 
-> **Heading corrected 2026-12-14.** It read "Complete coverage across all 19
-> invariant families". The catalogue now defines **22** families: `I-TQ`
-> (ADR-045), `I-SE` (ADR-048) and `I-DI` (ADR-049) were promoted into
-> `specs/invariants.md` on 2026-12-14, having previously existed only in
-> their ADRs. None of the three has any Anneal unit or Lean module, so
-> coverage is **19 of 22** and the word "complete" no longer applies.
+> **Heading corrected twice on 2026-12-14 — read the per-invariant figure,
+> not the family one.** It originally read "Complete coverage across all 19
+> invariant families". The catalogue then grew to **22** families (`I-TQ`
+> from ADR-045, `I-SE` from ADR-048, `I-DI` from ADR-049 were promoted out
+> of their ADRs), making it 19 of 22. Lean modules 6-14, added later the same
+> day, gave every family coverage — so it is now 22 of 22.
+>
+> That round trip is the reason the family count is a poor headline: it went
+> complete → incomplete → complete without the evidence underneath changing
+> character. The per-invariant figure is harder to satisfy trivially:
+> **202 of 211 invariants are named by some `.lean` file; 17 families are
+> fully covered and 5 are partial** (`I-NG` 29/30, `I-K` 18/20, `I-FUSE`
+> 6/8, `I-O` 6/9, `I-Auth` 3/4). The 9 uncovered invariants are
+> deliberately not mechanized; `verification/README.md` gives the reason per
+> ID. And none of modules 6-14 is bound to production Rust by an Anneal unit,
+> so their share of that coverage is Specified-and-Proven, never Enforced.
 
 ### Layer 1: 24 In-Place Anneal MIR Units (`153` live production functions)
 
@@ -169,7 +179,7 @@ Where pure decision logic lives alongside `serde`-, `tokio`-, or `libc`-dependen
 | 23 | `inplace_native_gateway_kernel` | Profile v1 | `crates/kiseki-proto/src/native_gateway_kernel.rs` | `I-NG1`..`I-NG17`, [ADR-042](../decisions/adr/042-native-gateway-data-service.md), [ADR-047](../decisions/adr/047-decoupled-write-ack.md) | Trusted-compute dual opt-in + transport gate, `sync_apply` POSIX vs async write classification, stream-count cap, fenced-write evaluation order (`lease -> epoch -> write`), active-node lease gate, workflow-ref write policy, `Open -> Data -> Finalized` stream FSM, monotonic non-zero inode allocation, node-bindings consistency, and CXI pre-decode DoS bounds. |
 | 24 | `inplace_fuse_safety_kernel` | Profile v1 | `crates/kiseki-fuse/src/fuse_safety_kernel.rs` | `I-FUSE-1`..`I-FUSE-8`, [ADR-043](../decisions/adr/043-system-library-ffi.md) | Exactly-once `ReplySlot` CAS finalization, `EIO` + metric fallback on unconsumed drop, bridge panic/cancel isolation -> `EIO` + guaranteed `in_flight` slot release, `ZeroOnCancel` drop zeroization, non-blocking `EAGAIN` slot backpressure, underflow-free pending counter release, session exit classification, and bounded watchdog remount vs lazy unmount (`MNT_DETACH`). |
 
-### Layer 2: 8 Mechanized Lean 4 Distributed Protocol & Crash-Recovery Modules (`37` theorems)
+### Layer 2: 14 Mechanized Lean 4 Distributed Protocol & Crash-Recovery Modules (`93` theorems)
 
 | # | Module (`verification/protocols/`) | Invariants & ADRs | Mechanized Guarantees |
 |---|---|---|---|
@@ -235,7 +245,7 @@ cargo anneal setup
 ### Verification commands
 
 ```bash
-# Full gate: zero-duplication check + 24 Anneal MIR units + Receipt v3 taint audit + 8 Lean 4 protocol proofs
+# Full gate: zero-duplication check + 24 Anneal MIR units + Receipt v3 taint audit + 14 Lean 4 protocol proofs
 make verify-lean
 
 # Fast protocol-only gate (~1s): compile 5 distributed protocol modules + axiom audit + nanoda_bin replay
