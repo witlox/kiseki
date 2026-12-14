@@ -276,6 +276,51 @@ mode is untouched. Recommend building it only as a companion to, never
 instead of, the composition-bootstrap path the code comment already names
 as the lift.
 
+## 3b. Note for the architect — ask 2: the latch conflates two populations
+
+**Cause is singular.** The latch is set from exactly two call sites, both
+compaction-gap evidence: `hydrator.rs:370` (first delta's sequence > `from`)
+and `:379` (empty response + `earliest_visible_seq > from`). Nothing else
+trips it.
+
+**No clear mechanism exists at any layer** — this is not a missing CLI verb.
+The `CompositionStorage` trait exposes only `halted(shard_id)` and
+`halted_any()`, both readers; there is no setter. The flag is written solely
+inside `apply_hydration_batch` (`fjall.rs:758`) and lives in the fjall meta
+partition (`:628`). The admin surface only *reports* it, as
+`composition_hydrator_halted` (`web/api.rs:690-705`). The only way to clear
+it today is deleting the store on disk.
+
+**One cause, two populations by recoverability:**
+
+1. **Recoverable** — the log still holds the range (transient fall-behind,
+   snapshot-install race; the shapes issue #87 tightened the predicate
+   against). Wiping this node's composition store and restarting re-derives
+   from seq 1 and succeeds: an empty store starts at `last_applied = 0`.
+2. **Unrecoverable** — the range is pruned. Wipe, restart, re-derive from 1,
+   meet the same gap, halt again. No operator action fixes it; this is
+   §3a's ratchet.
+
+The latch, the metric text and the absent verb treat these identically.
+That conflation is the defect, more than the missing mechanism.
+
+**Recommendation — do not add a bare "clear the halt" verb.** The latch is
+what converts "my index is incomplete" into a loud 503 (I-CP5b). Clearing
+the flag without making the index complete makes the node answer **404 for
+compositions that exist** — a silent wrong answer replacing a loud
+unavailable, which is strictly worse than today.
+
+The safe operation is not "clear the latch" but **"re-bootstrap this
+shard's index"**, with clearing as a *consequence* of a verified
+re-derivation. Population 1 is buildable now (wipe + rehydrate already
+works). Population 2 is blocked on ask 1.
+
+**Minimum honest action either way:** `metrics.rs:150` reads *"Latches;
+operator clears."* That documents a capability that does not exist, on a
+gauge an operator reads during an incident. Build the population-1 path or
+correct the text; what must not happen is leaving it advertising an escape
+hatch that is not there.
+
 ## 4. Asks
 
 1. **Superseded by §3a — read that first.** The question is not whether
@@ -290,9 +335,13 @@ as the lift.
    §3a sets out the circularity, the two starving blocks and the
    redundancy ratchet that make this a single architectural choice
    rather than a missing guard.
-2. **Should the halt latch be clearable?** "Latches; operator clears"
-   describes intent, but no mechanism exists to clear it — not a CLI
-   verb, not an admin RPC. Either build one or stop claiming it.
+2. **See §3b.** Not "should the latch be clearable" — there is no setter
+   at any layer, and a bare clear verb would turn a loud 503 into a
+   silent 404. The question is whether to build **re-bootstrap** (clear
+   as a consequence of verified re-derivation) for the recoverable
+   population now, and whether to correct `metrics.rs:150`'s "operator
+   clears" immediately regardless, since it advertises an escape hatch
+   that does not exist.
 3. **Does I-CP5b's 503-on-lookup-miss cover a permanently halted
    shard?** It is written for a transient gap. A latch with no release
    is not transient.
