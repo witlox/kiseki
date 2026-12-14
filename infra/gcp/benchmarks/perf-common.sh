@@ -74,7 +74,12 @@ if [ -z "${KISEKI_RUN_ID:-}" ]; then
 fi
 # Legacy compatibility: some downstream tooling still reads $RUN_TS.
 RUN_TS="$KISEKI_RUN_ID"
-RESULTS="/tmp/kiseki-perf-${KISEKI_PROFILE:-unknown}-${KISEKI_RUN_ID}"
+# Results root is overridable, matching $KISEKI_RUN_ID_MARKER above.
+# Default stays /tmp (what bench-ctrl expects). A dev box whose /tmp is
+# a quota'd tmpfs cannot take the results at all — every write fails
+# with EDQUOT and the phase reports a partial file — so local runs set
+# KISEKI_RESULTS_ROOT to somewhere under the repo's target/.
+RESULTS="${KISEKI_RESULTS_ROOT:-/tmp}/kiseki-perf-${KISEKI_PROFILE:-unknown}-${KISEKI_RUN_ID}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[1]:-$0}")" && pwd)"
 mkdir -p "$RESULTS"
 
