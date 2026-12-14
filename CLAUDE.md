@@ -8,10 +8,28 @@ invariants across 22 families (counts re-measured 2026-12-14 after promoting 26 
 Formal verification (`verification/`, `make verify-lean`): 24 in-place
 Anneal (`cargo-anneal v0.2.0-alpha.17`) MIR units verifying 153 live
 production Rust functions (`0` duplicated `.rs` files in `verification/`,
-`0 sorry`, `taint_reasons: []`) + 5 mechanized Lean 4.35.0 distributed
-protocol and crash-recovery modules (24 constructive theorems replayed
-through `nanoda_bin`; `verification/verify.sh:247` `REPLAY_DECLS` is the
-single source of that 24). See `docs/architecture/formal-verification.md`.
+`0 sorry`, `taint_reasons: []`) + **8** mechanized Lean 4.35.0 distributed
+protocol and crash-recovery modules (**37** constructive theorems replayed
+through `nanoda_bin`; `verification/verify.sh` `REPLAY_DECLS` is the
+single source of that 37 — derive it from the array, not from this line).
+See `docs/architecture/formal-verification.md`.
+
+Modules 6-8 (`TierQuotaAccounting`, `SlabCompactorTiering`,
+`DeviceInventoryBudgets`) were added 2026-12-14 for the newly promoted
+`I-TQ` / `I-SE` / `I-DI` families and are **weaker evidence than modules
+1-5**: their owning ADRs (045, 048, 049) are all `Proposed`, and no Anneal
+unit binds them to production Rust. They prove the specified rules only —
+Specified-and-Proven, never Enforced.
+
+The attribution gate was also fixed that day. It read `cells[3]` for every
+README row, which is the claims column for a 24-unit row but the **trailing
+empty cell** for a protocol row — so all five protocol modules contributed
+zero claims while still counting as scanned rows, and the sweep read as
+perfect because it had nothing to check. Supported claims went 130 → 178
+on the fix alone. This is the same lesson as the `I-FUSE-n` regex gap below,
+one level in: **a row whose claims cannot be located is not a row that
+passed.** The residual weakness is unfixed — a protocol row's haystack is
+its own `.lean` file, so those claims are self-witnessing.
 
 **"Covers all 19 invariant families" is stale as of 2026-12-14.** It was true when written on 2026-12-13;
 promoting 26 ADR-only IDs took the catalogue to **22** families, so the honest figure is now **19 of 22** — the three promoted families (`I-TQ`, `I-SE`, `I-DI`) carry no proof at all. The 19-family figure is computed from

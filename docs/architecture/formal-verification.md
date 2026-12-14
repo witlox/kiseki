@@ -30,7 +30,7 @@ Kiseki's formal verification suite operates at two complementary layers:
    - **Total termination (`¬ Diverges`)**: Every verified function terminates in a finite number of MIR steps.
    - **Absence of panics, arithmetic traps, and UB (`WellFormed`)**: No integer overflow traps, division-by-zero faults, out-of-bounds accesses, misaligned pointer dereferences, or uninitialized reads occur for any valid input.
    - **Exact relational postconditions (`Behavior` & `SatisfiesPost`)**: Return values and mutated `CallerMemory` allocations satisfy declarative specifications authored directly from `specs/invariants.md` and Kiseki's ADRs.
-2. **Mechanized distributed protocol & crash-recovery proofs (`verification/protocols/`)**: 5 Lean 4 modules proving **24 inductive and trace-equivalence theorems** for multi-node quorum durability, out-of-order Raft refcount convergence, mid-apply block-journal crash recovery, per-shard hydrator compaction-gap handling, and dynamic shard split/merge/drain protocols.
+2. **Mechanized distributed protocol & crash-recovery proofs (`verification/protocols/`)**: 8 Lean 4 modules proving **37 inductive and trace-equivalence theorems** for multi-node quorum durability, out-of-order Raft refcount convergence, mid-apply block-journal crash recovery, per-shard hydrator compaction-gap handling, and dynamic shard split/merge/drain protocols.
 
 ---
 
@@ -169,7 +169,7 @@ Where pure decision logic lives alongside `serde`-, `tokio`-, or `libc`-dependen
 | 23 | `inplace_native_gateway_kernel` | Profile v1 | `crates/kiseki-proto/src/native_gateway_kernel.rs` | `I-NG1`..`I-NG17`, [ADR-042](../decisions/adr/042-native-gateway-data-service.md), [ADR-047](../decisions/adr/047-decoupled-write-ack.md) | Trusted-compute dual opt-in + transport gate, `sync_apply` POSIX vs async write classification, stream-count cap, fenced-write evaluation order (`lease -> epoch -> write`), active-node lease gate, workflow-ref write policy, `Open -> Data -> Finalized` stream FSM, monotonic non-zero inode allocation, node-bindings consistency, and CXI pre-decode DoS bounds. |
 | 24 | `inplace_fuse_safety_kernel` | Profile v1 | `crates/kiseki-fuse/src/fuse_safety_kernel.rs` | `I-FUSE-1`..`I-FUSE-8`, [ADR-043](../decisions/adr/043-system-library-ffi.md) | Exactly-once `ReplySlot` CAS finalization, `EIO` + metric fallback on unconsumed drop, bridge panic/cancel isolation -> `EIO` + guaranteed `in_flight` slot release, `ZeroOnCancel` drop zeroization, non-blocking `EAGAIN` slot backpressure, underflow-free pending counter release, session exit classification, and bounded watchdog remount vs lazy unmount (`MNT_DETACH`). |
 
-### Layer 2: 5 Mechanized Lean 4 Distributed Protocol & Crash-Recovery Modules (`24` theorems)
+### Layer 2: 8 Mechanized Lean 4 Distributed Protocol & Crash-Recovery Modules (`37` theorems)
 
 | # | Module (`verification/protocols/`) | Invariants & ADRs | Mechanized Guarantees |
 |---|---|---|---|
@@ -235,7 +235,7 @@ cargo anneal setup
 ### Verification commands
 
 ```bash
-# Full gate: zero-duplication check + 24 Anneal MIR units + Receipt v3 taint audit + 5 Lean 4 protocol proofs
+# Full gate: zero-duplication check + 24 Anneal MIR units + Receipt v3 taint audit + 8 Lean 4 protocol proofs
 make verify-lean
 
 # Fast protocol-only gate (~1s): compile 5 distributed protocol modules + axiom audit + nanoda_bin replay

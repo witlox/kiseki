@@ -236,6 +236,9 @@ PROTOCOL_MODULES=(
   BlockJournalCrash
   HydratorCompactionGap
   TopologyDrainAndMerge
+  TierQuotaAccounting
+  SlabCompactorTiering
+  DeviceInventoryBudgets
   AllProtocols
 )
 
@@ -268,6 +271,19 @@ REPLAY_DECLS=(
   Kiseki.Protocols.TopologyDrainAndMerge.mergeDeltasByHlc_preserves_sorted
   Kiseki.Protocols.TopologyDrainAndMerge.inline_redb_gc_preserves_all_live_deltas
   Kiseki.Protocols.TopologyDrainAndMerge.topology_event_or_lag_always_evicts_affected_layout
+  Kiseki.Protocols.TierQuotaAccounting.placement_determined_by_policy_and_hint
+  Kiseki.Protocols.TierQuotaAccounting.charge_increases_total_by_exactly
+  Kiseki.Protocols.TierQuotaAccounting.charge_leaves_others_untouched
+  Kiseki.Protocols.TierQuotaAccounting.full_delete_leaves_no_residue
+  Kiseki.Protocols.SlabCompactorTiering.cold_flip_implies_slab_durable
+  Kiseki.Protocols.SlabCompactorTiering.cold_flip_implies_hot_durable
+  Kiseki.Protocols.SlabCompactorTiering.evict_implies_cold_and_durable
+  Kiseki.Protocols.SlabCompactorTiering.slab_deletable_head_unreferenced
+  Kiseki.Protocols.DeviceInventoryBudgets.admissible_implies_fits
+  Kiseki.Protocols.DeviceInventoryBudgets.gate_admits_implies_head_fits
+  Kiseki.Protocols.DeviceInventoryBudgets.canonical_sum_is_order_insensitive
+  Kiseki.Protocols.DeviceInventoryBudgets.interval_independent_of_store_count
+  Kiseki.Protocols.DeviceInventoryBudgets.idle_stores_cost_no_fsyncs
   Kiseki.Protocols.all_protocols_verified
 )
 

@@ -3,9 +3,11 @@
 This directory contains Kiseki's machine-checked formal verification suite combining:
 
 1. **24 In-Place Rust MIR Verification Units** built with Google's [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`), capturing compiled MIR directly from **153 live production functions** under `crates/` and replaying total-correctness proofs inside a standalone, sandboxed Lean 4.35.0 kernel (`linux_bwrap`, ExecSeal Tier 1) with **zero duplicated `.rs` files** in `verification/`.
-2. **5 Mechanized Lean 4 Distributed Protocol & Crash-Recovery Modules** (`verification/protocols/`) proving **24 state-machine and crash-recovery theorems** across quorum intersection, decoupled write durability, out-of-order chunk refcount convergence, block-journal mid-apply crash recovery, per-shard hydrator compaction-gap safety, and dynamic shard split/merge/drain protocols — independently replayed through `leanexport` + `nanoda_bin`.
+2. **8 Mechanized Lean 4 Distributed Protocol & Crash-Recovery Modules** (`verification/protocols/`) proving **37 state-machine and crash-recovery theorems** across quorum intersection, decoupled write durability, out-of-order chunk refcount convergence, block-journal mid-apply crash recovery, per-shard hydrator compaction-gap safety, and dynamic shard split/merge/drain protocols — independently replayed through `leanexport` + `nanoda_bin`.
 
-Together, the suite touches **all 19 invariant families** listed in [`specs/architecture/enforcement-map.md`](../specs/architecture/enforcement-map.md) (§"Invariant Family"), in the sense that each family has at least one invariant ID named by a unit's `Spec.lean` or its target kernel `.rs`. That is a *per-family* claim, not a per-invariant one: of the 185 invariants defined in [`specs/invariants.md`](../specs/invariants.md), the 24 units and 5 protocol modules between them name **136** (counted 2026-12-13 over every `Spec.lean`, every target kernel `.rs`, and `protocols/*.lean`). See [Claimed but not proven](#claimed-but-not-proven) for the IDs this file used to claim and no longer does. For the full architectural overview, spec-first methodology, memory/FFI contracts, and trust boundary documentation, see [`docs/architecture/formal-verification.md`](../docs/architecture/formal-verification.md).
+Together, the suite touches **22 of the 22 invariant families** listed in [`specs/invariants.md`](../specs/invariants.md), in the sense that each family has at least one invariant ID named by a unit's `Spec.lean`, its target kernel `.rs`, or a protocol module. That is a *per-family* claim, not a per-invariant one.
+
+> **Recount pending (2026-12-14).** Three families — `I-TQ` (ADR-045), `I-SE` (ADR-048) and `I-DI` (ADR-049) — were promoted into `specs/invariants.md` on 2026-12-14, taking the catalogue from 185 invariants / 19 families to **211 / 22**. Protocol modules 6-8, added the same day, give each of the three at least one named ID, so the per-family figure is restored to complete — but **by the weakest available means**: all three owning ADRs are `Proposed` and none of the three modules is bound to production Rust by an Anneal unit. Elsewhere in the tree the figure is still written as "19 families"; root `CLAUDE.md`, `specs/architecture/enforcement-map.md`, `specs/fidelity/INDEX.md`, `docs/README.md` and `docs/architecture/*` now say "19 of 22" because they describe *proof* coverage of the pre-promotion families. The per-invariant figure formerly given here as **136 of 185** is **stale and deliberately not restated**: its denominator moved and recomputing it requires reading every target kernel `.rs`, which this pass did not do. Do not quote a per-invariant coverage number until it has been re-measured. See [Claimed but not proven](#claimed-but-not-proven) for the IDs this file used to claim and no longer does. For the full architectural overview, spec-first methodology, memory/FFI contracts, and trust boundary documentation, see [`docs/architecture/formal-verification.md`](../docs/architecture/formal-verification.md).
 
 ---
 
@@ -182,6 +184,27 @@ Multi-node Raft message interleavings, out-of-order RPC arrivals, and mid-flush 
 | 3 | `protocols/BlockJournalCrash.lean` | **`I-C8`**, **`ADR-029`** | `applyOp_idempotent`, `crash_mid_apply_recovery_exact` (crashing after any partial bitmap flush `k` and wiping volatile memory recovers the exact target bitmap and free-list complement), `replay_batch_idempotent` |
 | 4 | `protocols/HydratorCompactionGap.lean` | **`I-CP1`**, **`I-CP4`**, **`I-CP5`**, **`I-CP5b`**, **`I-CP6`**, **`I-V1`**, **`I-V2`**, **`I-X3`**, **`ADR-040`** | `empty_read_deltas_never_false_halts` (`I-CP5b`), `positive_gap_evidence_halts` (`I-CP5`), `batch_commit_preserves_replay_prefix`, `halt_noninterference_across_shards` (`I-CP4`), `transient_retry_bounded_and_promotes` (`I-CP6`) |
 | 5 | `protocols/TopologyDrainAndMerge.lean` | **`I-N3`**, **`I-N5`**, **`I-L14`**, **`I-L15`**, **`I-O1`**, **`I-SF3`**, **`I-SF5`**, **`I-SF6`**, **`I-PN5`**, **`I-PN9`** | `stepMigration_preserves_rf_floor`, `eviction_implies_all_shards_replaced_and_at_rf`, `split_range_exact_partition`, `mergeDeltasByHlc_preserves_sorted`, `inline_redb_gc_preserves_all_live_deltas`, `topology_event_or_lag_always_evicts_affected_layout` |
+| 6 | `protocols/TierQuotaAccounting.lean` | **`I-TQ1`**, **`I-TQ2`**, **`I-TQ3`**, **`I-TQ4`**, **`ADR-045`** | `placement_determined_by_policy_and_hint`, `charge_increases_total_by_exactly` (conservation across spill), `charge_leaves_others_untouched` (the "exactly one counter" of `I-TQ2`), `full_delete_leaves_no_residue` |
+| 7 | `protocols/SlabCompactorTiering.lean` | **`I-SE1`**, **`I-SE2`**, **`I-SE3`**, **`I-SE4`**, **`I-SE5`**, **`I-SE6`**, **`ADR-048`** | `cold_flip_implies_slab_durable` (`I-SE1`), `cold_flip_implies_hot_durable` (`I-SE2`, preserves `I-CS1`), `evict_implies_cold_and_durable` (`I-SE4`), `slab_deletable_head_unreferenced` (`I-SE3`) |
+| 8 | `protocols/DeviceInventoryBudgets.lean` | **`I-DI2`**, **`I-DI4`**, **`I-DI6`**, **`I-DI7`**, **`I-DI8`**, **`I-DI9`**, **`I-DI10`**, **`I-DI11`**, **`I-DI12`**, **`ADR-049`** | `admissible_implies_fits` (`I-DI8`), `gate_admits_implies_head_fits` (`I-DI9` Strict apply gate), `canonical_sum_is_order_insensitive` (`I-DI10`, exact-arithmetic skeleton only — see below), `interval_independent_of_store_count` (`I-DI11`), `idle_stores_cost_no_fsyncs` (`I-DI12`) |
+
+> **Modules 6-8 are weaker evidence than modules 1-5, by construction.** They
+> were added 2026-12-14 when the `I-TQ`, `I-SE` and `I-DI` families were
+> promoted into `specs/invariants.md` from ADR-045, ADR-048 and ADR-049 — all
+> three of which are **Proposed**, not Accepted. No Anneal MIR unit binds any
+> of these modules to production Rust, so they prove the *specified* rules and
+> nothing about shipped behaviour. Treat them as Specified-and-Proven, never
+> as Enforced.
+>
+> Two specific limits worth naming rather than discovering later:
+>
+> - `canonical_sum_is_order_insensitive` models capacities as `Nat`. `I-DI10`
+>   exists *because* Float64 addition is non-associative, so the theorem
+>   captures the exact-arithmetic skeleton and explicitly **not** the hazard
+>   the invariant defends against. Closing that needs a Float model.
+> - `I-DI1`, `I-DI3`, `I-DI5` and `I-DI13` are boot-sequencing, freshness and
+>   observability requirements with no proof here; `I-SE5`'s determinism is
+>   modelled abstractly over an uninterpreted score function.
 
 ---
 
@@ -232,6 +255,9 @@ verification/
 │   ├── BlockJournalCrash.lean                     # Mid-apply redb journal crash recovery & idempotence (I-C8)
 │   ├── HydratorCompactionGap.lean                 # Atomic hydrator progression & no-false-halt (I-CP1..6, ADR-040)
 │   ├── TopologyDrainAndMerge.lean                 # Voter drain RF floor, split partition, HLC merge, bus lag (I-N3/5, I-L14/15, I-PN5/9)
+│   ├── TierQuotaAccounting.lean                   # Tier placement determinism & exactly-one-counter quota accounting (I-TQ1..4, ADR-045) [spec-only]
+│   ├── SlabCompactorTiering.lean                  # Durability-ordered hot/cold flips & whole-slab deletion (I-SE1..6, ADR-048) [spec-only]
+│   ├── DeviceInventoryBudgets.lean                # Budget admissibility, apply gate, per-store WAL bound (I-DI2/4/6..12, ADR-049) [spec-only]
 │   └── AllProtocols.lean                          # Umbrella entrypoint & #print axioms audit
 └── receipts/                                      # Machine-verifiable Anneal Receipt v3 JSON artifacts (24 files)
 ```
@@ -257,7 +283,7 @@ are honest; `make invariant-attribution` is what says that.
    cargo anneal setup
    ```
 
-### Run the Full Suite (24 MIR Units + Receipt Audit + 5 Protocol Proofs)
+### Run the Full Suite (24 MIR Units + Receipt Audit + 8 Protocol Proofs)
 
 ```bash
 make verify-lean

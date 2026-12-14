@@ -60,7 +60,7 @@ replication, and caching transparently.
 - **Formal verification (Lean 4 + Anneal)** -- 24 in-place MIR verification
   units prove total correctness, overflow freedom, and memory/FFI safety
   across 153 live production Rust functions with zero duplicated `.rs`
-  files, complemented by 5 mechanized Lean 4 distributed protocol and
+  files, complemented by 8 mechanized Lean 4 distributed protocol and
   crash-recovery models covering 19 of the 22 invariant families (see root CLAUDE.md — three families promoted 2026-12-14 have no proof) -- see
   [Formal Verification (Lean 4)](architecture/formal-verification.md).
 

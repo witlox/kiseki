@@ -1,17 +1,30 @@
 /-
-  Umbrella verification entrypoint importing all five Kiseki distributed
+  Umbrella verification entrypoint importing all eight Kiseki distributed
   protocol & crash-recovery Lean 4 modules (`0 sorry`, standard axioms only):
   1. `DecoupledAckRaft` (`I-L1`, `I-L2`, `I-L3`, `I-L5`, `I-CS1`, `I-NG2`, `I-NG16`, `ADR-047`)
   2. `ChunkRefcountConvergence` (`I-C1`, `I-C2`, `I-C2b`, GH `#241`)
   3. `BlockJournalCrash` (`I-C8`, `ADR-029`)
   4. `HydratorCompactionGap` (`I-CP1`, `I-CP4`, `I-CP5`, `I-CP5b`, `I-CP6`, `I-V1`, `I-V2`, `I-X3`, `ADR-040`)
   5. `TopologyDrainAndMerge` (`I-N3`, `I-N5`, `I-L14`, `I-L15`, `I-O1`, `I-SF3`, `I-SF5`, `I-SF6`, `I-PN5`, `I-PN9`)
+  6. `TierQuotaAccounting` (`I-TQ1`, `I-TQ2`, `I-TQ3`, `I-TQ4`, `ADR-045`)
+  7. `SlabCompactorTiering` (`I-SE1`..`I-SE6`, `ADR-048`)
+  8. `DeviceInventoryBudgets` (`I-DI2`, `I-DI4`, `I-DI6`, `I-DI7`, `I-DI8`, `I-DI9`, `I-DI10`, `I-DI11`, `I-DI12`, `ADR-049`)
+
+  Modules 6-8 were added 2026-12-14 alongside the promotion of the `I-TQ`,
+  `I-SE` and `I-DI` families into `specs/invariants.md`. They differ in kind
+  from modules 1-5: their owning ADRs are all **Proposed**, and no Anneal MIR
+  unit binds them to production Rust. They prove the *specified* rules, which
+  is strictly weaker than proving shipped behaviour — do not read them as
+  enforcement. See `verification/README.md`.
 -/
 import DecoupledAckRaft
 import ChunkRefcountConvergence
 import BlockJournalCrash
 import HydratorCompactionGap
 import TopologyDrainAndMerge
+import TierQuotaAccounting
+import SlabCompactorTiering
+import DeviceInventoryBudgets
 
 namespace Kiseki.Protocols
 
@@ -53,6 +66,22 @@ theorem all_protocols_verified :
 #print axioms TopologyDrainAndMerge.mergeDeltasByHlc_preserves_sorted
 #print axioms TopologyDrainAndMerge.inline_redb_gc_preserves_all_live_deltas
 #print axioms TopologyDrainAndMerge.topology_event_or_lag_always_evicts_affected_layout
+
+#print axioms TierQuotaAccounting.placement_determined_by_policy_and_hint
+#print axioms TierQuotaAccounting.charge_increases_total_by_exactly
+#print axioms TierQuotaAccounting.charge_leaves_others_untouched
+#print axioms TierQuotaAccounting.full_delete_leaves_no_residue
+
+#print axioms SlabCompactorTiering.cold_flip_implies_slab_durable
+#print axioms SlabCompactorTiering.cold_flip_implies_hot_durable
+#print axioms SlabCompactorTiering.evict_implies_cold_and_durable
+#print axioms SlabCompactorTiering.slab_deletable_head_unreferenced
+
+#print axioms DeviceInventoryBudgets.admissible_implies_fits
+#print axioms DeviceInventoryBudgets.gate_admits_implies_head_fits
+#print axioms DeviceInventoryBudgets.canonical_sum_is_order_insensitive
+#print axioms DeviceInventoryBudgets.interval_independent_of_store_count
+#print axioms DeviceInventoryBudgets.idle_stores_cost_no_fsyncs
 
 #print axioms all_protocols_verified
 
