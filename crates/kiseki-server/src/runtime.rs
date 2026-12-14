@@ -2041,12 +2041,35 @@ pub async fn run_main(
     // can stat the on-disk footprint; None when the composition store
     // is in-memory.
     let mut comp_store_path: Option<std::path::PathBuf> = None;
+    // The composition index is **derived state** — the Raft log and its
+    // snapshots are authoritative, and the runtime has always said so
+    // (see the scrub note at the top of this section). Keeping a second
+    // durable copy bought nothing but cost an fsync (F3) and put ~9
+    // per-shard hydrators behind one shared fjall journal mutex, which
+    // ADR-049 I-DI12 already names as the shape that loses ~5x under
+    // concurrent writers.
+    //
+    // So: hold it in memory and rebuild it from the log at boot — but
+    // ONLY where a rebuild actually runs. This predicate must stay
+    // identical to `multi_node` below, which gates
+    // `rebuild_blocking`. If the two drift, a node starts with an empty
+    // index and no replay to fill it, and answers 404 for objects that
+    // exist. They are the same expression for that reason; do not
+    // "simplify" one of them.
+    let composition_rebuilds_at_boot = !fabric_peers_for_scrub.is_empty();
     // `comp_flusher_for_fsync` declared at the runtime scope above
     // (before chunk-store construction) so both the chunk and
     // composition sections can populate it for the gateway
     // `fsync_pending` hook registration further down.
     let comp_storage: Box<dyn kiseki_composition::persistent::CompositionStorage> =
-        if let Some(ref dir) = cfg.data_dir {
+        if composition_rebuilds_at_boot {
+            tracing::info!(
+                "composition store: in-memory, rebuilt from the delta log at boot \
+                 (derived state — the Raft log is authoritative, so no second \
+                  durable copy and no F3 fsync)",
+            );
+            Box::new(kiseki_composition::persistent::MemoryStorage::new())
+        } else if let Some(ref dir) = cfg.data_dir {
             // ADR-049 phase 5a continued: CompositionMeta resolved
             // via boot_paths. Falls back to `<data_dir>/metadata/
             // compositions/` when the pointer doesn't supply a
@@ -2302,7 +2325,11 @@ pub async fn run_main(
     // rev-5 fjall-backed, keyed by chunk_id per ADR-030 §2). Cross-node GETs
     // read the local SmallObjectStore by the same chunk_id that the
     // composition references — no fabric round-trip for small files.
-    let multi_node = !fabric_peers_for_scrub.is_empty();
+    // Bound to the composition-backend choice rather than recomputed:
+    // this gates the boot rebuild, and a node whose index is in-memory
+    // but whose rebuild never runs serves 404 for live objects. One
+    // binding, so the two cannot drift.
+    let multi_node = composition_rebuilds_at_boot;
     if let Some(ref ss) = small_store {
         gw_builder = gw_builder.with_inline_threshold(
             kiseki_log::ShardConfig::default().inline_threshold_bytes,
@@ -3058,34 +3085,80 @@ pub async fn run_main(
             hyd_log,
             Some(hyd_metrics),
         ));
-        // Pre-register the bootstrap shard so its hydrator starts
-        // immediately, before any control-plane CreateNamespace
-        // commits land.
-        registry.register(bootstrap_shard);
-        // Hand the registry to the cluster-control apply hook so
-        // every subsequent shard creation also registers a hydrator.
-        if let Some(hook) = apply_hook_for_registry.as_ref() {
-            hook.attach_hydrator_registry(Arc::clone(&registry));
-        }
+        // Collect the shard set FIRST, hydrate nothing yet. The boot
+        // rebuild below must finish before any background poll loop
+        // starts: two hydrators on one shard share the backend's
+        // `last_applied_seq`, so running them concurrently re-applies
+        // the same deltas. Applies are idempotent, so this is waste
+        // rather than corruption — but it also makes the rebuild's
+        // completion unobservable, which is the point of doing it
+        // inline.
+        let mut boot_shards: Vec<kiseki_common::ids::ShardId> = vec![bootstrap_shard];
         // GH #192 (hydrator half): a restart's control-plane log
         // replay can fire `on_create_namespace` BEFORE the attach
-        // above — the hook's registry `OnceLock` was empty, so those
+        // below — the hook's registry `OnceLock` was empty, so those
         // shards' Raft groups exist but have no hydrator poll loop
         // (followers would silently stop installing Create deltas
         // for tenant namespaces). Drain the state machine's current
-        // namespace set and register every known shard. Idempotent
+        // namespace set and collect every known shard. Idempotent
         // and concurrency-safe against applies racing this pass.
         // The namespace registrar half already drained right after
         // gateway construction; re-running it here is a no-op.
         if let Some(ctrl_store) = cluster_control_store.as_ref() {
             ctrl_store
                 .rehydrate_gateway_namespaces(gw_namespace_registrar.as_ref(), |shard_id| {
-                    registry.register(shard_id);
+                    boot_shards.push(shard_id);
                 })
                 .await;
         }
+        boot_shards.sort_unstable_by_key(|s| s.0);
+        boot_shards.dedup();
+
+        // The boot rebuild. The composition index is derived state and
+        // is no longer persisted, so it starts empty on every restart;
+        // without this drain the node would answer 404 for objects
+        // that exist until the background loops caught up. Runs before
+        // the protocol listeners bind, so nothing can observe the
+        // empty index. ~1.2 µs/delta — see
+        // `kiseki_composition::hydrator::tests::measure_boot_rebuild_vs_durable_materialisation`.
+        let rebuild = registry.rebuild_blocking(&boot_shards).await;
+        if rebuild.halted.is_empty() {
+            tracing::info!(
+                shards = rebuild.shards,
+                deltas = rebuild.deltas_applied,
+                elapsed_ms = rebuild.elapsed.as_millis(),
+                "composition index rebuilt from the delta log",
+            );
+        } else {
+            // A halted shard serves 503 on lookup-miss rather than 404
+            // (I-CP5b), so boot proceeds rather than wedging — but the
+            // index for that shard is incomplete and an operator needs
+            // to know.
+            tracing::error!(
+                shards = rebuild.shards,
+                deltas = rebuild.deltas_applied,
+                elapsed_ms = rebuild.elapsed.as_millis(),
+                halted = ?rebuild.halted.iter().map(|s| s.0).collect::<Vec<_>>(),
+                "composition index rebuild finished with halted shards — those \
+                 shards answer 503 on lookup-miss until the compaction gap is resolved",
+            );
+        }
+
+        // Now start the background poll loops, resuming from where the
+        // rebuild left each shard.
+        for shard_id in &boot_shards {
+            registry.register(*shard_id);
+        }
+        // Hand the registry to the cluster-control apply hook so
+        // every subsequent shard creation also registers a hydrator.
+        // Shards created after boot start empty, so they need no
+        // rebuild — the background loop is enough.
+        if let Some(hook) = apply_hook_for_registry.as_ref() {
+            hook.attach_hydrator_registry(Arc::clone(&registry));
+        }
         tracing::info!(
-            "composition hydrator registry spawned (bootstrap shard pre-registered; \
+            shards = boot_shards.len(),
+            "composition hydrator registry spawned (post-rebuild; \
              apply hook will register per-namespace shards)",
         );
     }
