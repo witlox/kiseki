@@ -1773,6 +1773,64 @@ mod tests {
         assert!(store.with_storage_locked(|s| s.halted(ShardId(uuid::Uuid::from_u128(1))).unwrap()));
     }
 
+    /// **The constraint that bounds a non-durable composition index.**
+    ///
+    /// A shard whose delta log has been pruned cannot have its index
+    /// rebuilt. `prune_deltas_below_gc_boundary`
+    /// (`kiseki-log/src/raft/state_machine.rs:799`) does
+    /// `self.deltas.drain(..cut)`, and `snapshot_bytes` serialises
+    /// that same `Vec` — so pruned deltas are gone from the snapshot
+    /// too. There is nothing left to replay.
+    ///
+    /// The rebuild halts loudly rather than returning a quietly
+    /// partial index, and a halted shard answers 503 on lookup-miss
+    /// (I-CP5b) instead of 404. That is the right failure mode, but it
+    /// is still a failure: those compositions are unrecoverable.
+    ///
+    /// This is why the composition store's *durability* is
+    /// load-bearing and cannot simply be deleted — it is the record
+    /// that survives delta pruning, and it is what licenses pruning in
+    /// the first place. An in-memory-only index is safe exactly while
+    /// the log remains complete.
+    #[tokio::test]
+    async fn boot_rebuild_cannot_restore_a_pruned_shard_and_says_so() {
+        let shard_id = ShardId(uuid::Uuid::from_u128(1));
+        let store = fresh_store_with_default_ns();
+        let comp_id = CompositionId(uuid::Uuid::new_v4());
+        let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
+
+        // A pruned shard: every sequence below 10 has been GC'd.
+        let log: Arc<dyn LogOps + Send + Sync> = Arc::new(GapInjectingLog {
+            deltas: std::sync::Mutex::new(vec![build_delta_at_seq(
+                10,
+                enc_create(comp_id, ns_id, 1024),
+            )]),
+            tip: kiseki_common::ids::SequenceNumber(10),
+            earliest_visible: kiseki_common::ids::SequenceNumber(10),
+            shard_id,
+            tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+        });
+
+        let report = crate::hydrator_registry::HydratorRegistry::new(Arc::clone(&store), log, None)
+            .rebuild_blocking(&[shard_id])
+            .await;
+
+        assert_eq!(
+            report.deltas_applied, 0,
+            "nothing can be replayed past a prune boundary",
+        );
+        assert_eq!(
+            report.halted,
+            vec![shard_id],
+            "the rebuild must report the shard halted, not report success",
+        );
+        assert_eq!(
+            store.count().unwrap(),
+            0,
+            "index is empty, not silently half-filled",
+        );
+    }
+
     /// Issue #87 (2026-05-19): the pre-amendment §D6.3 said "empty +
     /// `tip > last_applied` is a gap → halt." That predicate fires
     /// on benign states (snapshot install replaces deltas Vec while

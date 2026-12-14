@@ -2041,35 +2041,32 @@ pub async fn run_main(
     // can stat the on-disk footprint; None when the composition store
     // is in-memory.
     let mut comp_store_path: Option<std::path::PathBuf> = None;
-    // The composition index is **derived state** — the Raft log and its
-    // snapshots are authoritative, and the runtime has always said so
-    // (see the scrub note at the top of this section). Keeping a second
-    // durable copy bought nothing but cost an fsync (F3) and put ~9
-    // per-shard hydrators behind one shared fjall journal mutex, which
-    // ADR-049 I-DI12 already names as the shape that loses ~5x under
-    // concurrent writers.
+    // The composition index looks like pure derived state — the Raft
+    // log is authoritative and the scrub note above says lost
+    // compositions re-replicate. It is tempting to hold it in memory
+    // and rebuild it at boot, deleting the F3 fsync and the ~9
+    // per-shard hydrators that share one fjall journal mutex (the
+    // shape ADR-049 I-DI12 names as losing ~5x under concurrent
+    // writers).
     //
-    // So: hold it in memory and rebuild it from the log at boot — but
-    // ONLY where a rebuild actually runs. This predicate must stay
-    // identical to `multi_node` below, which gates
-    // `rebuild_blocking`. If the two drift, a node starts with an empty
-    // index and no replay to fill it, and answers 404 for objects that
-    // exist. They are the same expression for that reason; do not
-    // "simplify" one of them.
-    let composition_rebuilds_at_boot = !fabric_peers_for_scrub.is_empty();
+    // **That does not work, and the reason is delta pruning.**
+    // `prune_deltas_below_gc_boundary`
+    // (`kiseki-log/src/raft/state_machine.rs:799`) does
+    // `self.deltas.drain(..cut)`, and `snapshot_bytes` serialises that
+    // same `Vec` — so pruned deltas leave the snapshot too. A rebuild
+    // has nothing to replay below the boundary, halts (I-CP5b), and
+    // those compositions are unrecoverable. Pinned by
+    // `kiseki_composition::hydrator::tests::boot_rebuild_cannot_restore_a_pruned_shard_and_says_so`.
+    //
+    // So this store's durability is load-bearing: it is the record
+    // that survives pruning, and it is what licenses pruning at all.
+    // It can be made cheaper (group commit, below) but not deleted.
     // `comp_flusher_for_fsync` declared at the runtime scope above
     // (before chunk-store construction) so both the chunk and
     // composition sections can populate it for the gateway
     // `fsync_pending` hook registration further down.
     let comp_storage: Box<dyn kiseki_composition::persistent::CompositionStorage> =
-        if composition_rebuilds_at_boot {
-            tracing::info!(
-                "composition store: in-memory, rebuilt from the delta log at boot \
-                 (derived state — the Raft log is authoritative, so no second \
-                  durable copy and no F3 fsync)",
-            );
-            Box::new(kiseki_composition::persistent::MemoryStorage::new())
-        } else if let Some(ref dir) = cfg.data_dir {
+        if let Some(ref dir) = cfg.data_dir {
             // ADR-049 phase 5a continued: CompositionMeta resolved
             // via boot_paths. Falls back to `<data_dir>/metadata/
             // compositions/` when the pointer doesn't supply a
@@ -2325,11 +2322,7 @@ pub async fn run_main(
     // rev-5 fjall-backed, keyed by chunk_id per ADR-030 §2). Cross-node GETs
     // read the local SmallObjectStore by the same chunk_id that the
     // composition references — no fabric round-trip for small files.
-    // Bound to the composition-backend choice rather than recomputed:
-    // this gates the boot rebuild, and a node whose index is in-memory
-    // but whose rebuild never runs serves 404 for live objects. One
-    // binding, so the two cannot drift.
-    let multi_node = composition_rebuilds_at_boot;
+    let multi_node = !fabric_peers_for_scrub.is_empty();
     if let Some(ref ss) = small_store {
         gw_builder = gw_builder.with_inline_threshold(
             kiseki_log::ShardConfig::default().inline_threshold_bytes,
@@ -3114,13 +3107,22 @@ pub async fn run_main(
         boot_shards.sort_unstable_by_key(|s| s.0);
         boot_shards.dedup();
 
-        // The boot rebuild. The composition index is derived state and
-        // is no longer persisted, so it starts empty on every restart;
-        // without this drain the node would answer 404 for objects
-        // that exist until the background loops caught up. Runs before
-        // the protocol listeners bind, so nothing can observe the
-        // empty index. ~1.2 µs/delta — see
-        // `kiseki_composition::hydrator::tests::measure_boot_rebuild_vs_durable_materialisation`.
+        // Drain each shard to its tip BEFORE the protocol listeners
+        // bind, instead of letting the background loops catch up
+        // asynchronously.
+        //
+        // This closes the other half of GH #192: re-registering a
+        // shard on restart resumes from durable `last_applied_seq`, so
+        // the backlog is usually small — but it is not always empty (a
+        // node that was down while peers took writes resumes behind
+        // the tip), and until it drains this node answers 404 for
+        // objects that exist elsewhere in the cluster. Draining inline
+        // makes that window unobservable.
+        //
+        // Cheap: ~1.2 µs/delta, and nothing at all when already
+        // current — see
+        // `kiseki_composition::hydrator::tests::measure_boot_rebuild_vs_durable_materialisation`
+        // and `boot_rebuild_is_a_no_op_once_the_index_is_current`.
         let rebuild = registry.rebuild_blocking(&boot_shards).await;
         if rebuild.halted.is_empty() {
             tracing::info!(

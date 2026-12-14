@@ -22,17 +22,28 @@
 //! through snapshot install + tail catch-up, so the same shard set
 //! gets re-registered).
 //!
-//! **A full log replay on restart is now the expected path, not the
-//! exception.** On the multi-node arm the composition index is held in
-//! `MemoryStorage` — it is derived state, the Raft log is
-//! authoritative — so `last_applied_seq` starts empty and every shard
-//! replays from its first visible delta. That replay is
-//! [`HydratorRegistry::rebuild_blocking`], which the runtime drives
-//! inline before the protocol listeners bind; the background loops
-//! started by [`HydratorRegistry::register`] then resume from where it
-//! finished. An earlier revision of this paragraph said durable
-//! `last_applied_seq` meant re-registration caused no replay — true
-//! while the index was persisted to fjall, false now.
+//! Per-shard `last_applied_seq` in `CompositionStorage` survives
+//! restart, so re-registration does not cause a full log replay.
+//!
+//! The backlog is usually small, but it is not always empty — a node
+//! that was down while peers took writes resumes behind the tip, and
+//! until it catches up that node answers 404 for objects that exist
+//! elsewhere. [`HydratorRegistry::rebuild_blocking`] drains every
+//! known shard inline, before the protocol listeners bind, so the
+//! window is unobservable; [`HydratorRegistry::register`]'s background
+//! loops then resume from where the drain finished.
+//!
+//! **Why the index is still persisted at all.** It looks like pure
+//! derived state, and a rebuild-from-log would delete both the F3
+//! fsync and the shared-journal contention between per-shard
+//! hydrators. Delta pruning is what stops that:
+//! `prune_deltas_below_gc_boundary` drains `deltas`, and
+//! `snapshot_bytes` serialises that same `Vec`, so pruned deltas leave
+//! the snapshot too and a rebuild has nothing to replay below the
+//! boundary. See
+//! `hydrator::tests::boot_rebuild_cannot_restore_a_pruned_shard_and_says_so`.
+//! This store is the record that survives pruning, and it is what
+//! licenses pruning at all.
 
 use std::collections::HashSet;
 use std::sync::Arc;
