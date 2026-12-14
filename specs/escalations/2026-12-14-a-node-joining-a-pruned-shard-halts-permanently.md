@@ -6,9 +6,16 @@
 materialised composition index instead of a parallel fjall store, so
 there is one mechanism fewer?"
 **Stance:** adversary. Every code claim is cited by file and line. The
-answer to the question asked is **no, for a reason I had wrong** (§2);
-the investigation found an unrelated defect on the way (§3), which is
-the reason this file exists.
+answer to the question asked is **no** (§2); the investigation found an
+unrelated defect on the way (§3), which is the reason this file exists.
+
+**§2 carries a correction block that retracts two claims from this
+file's first revision** — "`read_deltas` has exactly one production
+caller" and "`register_consumer`/`advance_watermark` have zero". Both
+were false, both were mine, and the corrected count turns up a second
+defect (§2, "A second gap"). Read that block before reusing any call-site
+count from here. §1 and §3 never depended on those numbers and are
+unchanged.
 
 ## Cross-references
 
@@ -46,23 +53,64 @@ The hypothesis was that if the snapshot carried the materialised index
 rather than raw deltas, the separate store would be redundant and
 pruning would stay safe by construction.
 
-**The obstacle I expected is not real.** I had assumed followers replay
-deltas for other consumers (the view stream processor, watermarks), so
-the snapshot would have to carry both. Measured against the tree:
+> **Correction (same day, after review).** The first revision of this
+> section claimed the obstacle was not real, on the strength of
+> "`read_deltas` has exactly one production caller" and "the `LogOps`
+> `register_consumer`/`advance_watermark` have zero". **Both claims
+> were false.** They came from a `grep -v "mod tests"` filter that
+> excludes `tests/` directories but *not* `#[cfg(test)]` modules inside
+> `src/` files — so test call sites in `store.rs`, `persistent_store.rs`
+> and `raft_store.rs` were miscounted as absent while production ones
+> were missed. The corrected method compares each call site's line
+> number against its own file's test-module start. The §2 **verdict**
+> below is unaffected — it never depended on those counts — but the
+> evidence paragraph did, and this is what it should have said.
 
-- `read_deltas` has **exactly one** production caller —
-  `crates/kiseki-composition/src/hydrator.rs:346`. Every other call site
-  is under `tests/`.
-- The `LogOps` `register_consumer` / `advance_watermark` have **zero**
-  production callers. The `sp-nfs`, `sp-fast` and `audit` consumers
-  exist only as test fixtures (`tests/steps/log.rs:781`, `:854`,
-  `kiseki-log/src/store.rs:1005`).
-- Shard split does not read below the boundary — it *refuses*
-  (`kiseki-server/src/storage_admin.rs:3733`,
-  `split_shard_pruned_boundary_refuses_failed_precondition`).
+**The obstacle I expected is real.** Production `read_deltas` callers,
+excluding forwarding wrappers (`instrumented.rs`, `persistent_store.rs`,
+`grpc.rs`):
 
-So the snapshot's `deltas` field serves exactly one consumer, and the
-swap would be a swap, not an addition.
+- `kiseki-composition/src/hydrator.rs:346` — the composition hydrator.
+- **`kiseki-view/src/stream_processor.rs:153` — the view stream
+  processor**, the very consumer I claimed did not exist. It is live:
+  `runtime.rs:3037` spawns it on a 100 ms loop.
+- `kiseki-log/src/auto_split.rs:153` and `merge.rs:185`, `:196` —
+  split/merge redistribution. (Split *also* has a pruned-boundary
+  refusal, `storage_admin.rs:3733`; "it refuses instead of reading" was
+  the wrong way to put it — it does both.)
+- `kiseki-log/src/raft_shard_store.rs:2046`, `:2365`.
+
+And `register_consumer`/`advance_watermark` have **ten** production call
+sites, including `raft_shard_store.rs:1537` (the hydrator watermark
+round) and `web/api.rs:1038`.
+
+So the snapshot's `deltas` field does **not** serve one consumer, and
+the swap would have been an addition, not a swap.
+
+### A second gap, found by the correction
+
+The view stream processor reads deltas in production but **does not
+register a log consumer watermark**. Its `advance_watermark`
+(`stream_processor.rs:185`) is the *`ViewStore`'s* — `(view_id,
+position, now_ms)` — not the log's `ConsumerWatermarks`
+`(shard_id, consumer, position)`. Nothing in `runtime.rs:3025-3052`
+registers one on its behalf.
+
+`gc_boundary()` is the min across *log* consumers
+(`watermark.rs:54-56`), so **it does not account for the view stream
+processor at all**, and pruning can outrun it.
+
+It also has no gap detection. The hydrator halts when
+`deltas.first().sequence > from` (`hydrator.rs:368`); the stream
+processor's loop (`:153-160`) checks only `is_empty()`, so a pruned
+prefix is **silently skipped** and the watermark advances past it — no
+halt, no warning, strictly weaker than the hydrator.
+
+Impact today is limited, not absent: the production wiring builds the
+processor via `TrackedStreamProcessor::new`, which binds `NoopHandler`
+(`stream_processor.rs:89`), so the deltas are read and dropped. The
+defect is latent until a real `DeltaHandler` is wired — at which point a
+view can silently miss a pruned range.
 
 **The actual blocker is bounded vs unbounded.** The delta window is
 bounded by the prune boundary. The materialised index is O(objects in
@@ -157,7 +205,18 @@ and write that test before acting on it.
 3. **Does I-CP5b's 503-on-lookup-miss cover a permanently halted
    shard?** It is written for a transient gap. A latch with no release
    is not transient.
-4. Record §2's finding — that the hydrator is the *only* production
-   delta consumer — somewhere durable. It is load-bearing for any
-   future change to snapshot contents, and it is currently discoverable
-   only by grepping for test-only call sites.
+4. **Should the view stream processor hold the GC boundary?** It reads
+   deltas in production but registers no log consumer watermark, so
+   `gc_boundary()` ignores it and pruning can outrun it. Either register
+   it as a consumer (then the convoy covers it, at the cost of one more
+   voice that can stall pruning) or state explicitly that views are
+   best-effort and may miss a pruned prefix.
+5. **Should the stream processor detect compaction gaps?** The hydrator
+   halts on `deltas.first().sequence > from`; the stream processor
+   checks only `is_empty()` and silently advances past a pruned range.
+   `NoopHandler` masks this today — it becomes real the moment a
+   `DeltaHandler` is wired.
+6. Record the production delta-consumer set somewhere durable. It is
+   load-bearing for any change to snapshot contents, and establishing
+   it took a corrected grep method (see §2's correction note) — the
+   naive one gets it wrong in both directions.
