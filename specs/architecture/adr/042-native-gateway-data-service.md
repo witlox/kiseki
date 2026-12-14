@@ -728,7 +728,7 @@ A `put_object_stream` of size > `MAX_PLAINTEXT_PER_CHUNK` (default 4 MiB) splits
 
 ### §7.2 Streaming threshold
 
-The `put_object` / `get_object` / `write` / `read` unary forms accept payloads ≤ inline_threshold (default 8 KiB, ADR-006). Above, clients use the `stream` form. **Per-stream cap**: 64 MiB per stream (I-NG9). Server tracks cumulative bytes for each open stream and rejects with `OutOfRange{stream_cap_exceeded}` when a frame would push past.
+The `put_object` / `get_object` / `write` / `read` unary forms accept payloads ≤ inline_threshold (default 8 KiB, ADR-042 / I-NG9 — **not** ADR-006, which governs the unrelated delta inline-data threshold (see ADR-006 amendment 2026-12-14)). Above, clients use the `stream` form. **Per-stream cap**: 64 MiB per stream (I-NG9). Server tracks cumulative bytes for each open stream and rejects with `OutOfRange{stream_cap_exceeded}` when a frame would push past.
 
 ### §7.3 Multipart (above 64 MiB)
 

@@ -1,6 +1,6 @@
 # ADR-044: Convergent encryption for content-addressed dedup
 
-**Status:** Accepted (adversary-reviewed 2026-05-27; findings addressed below;
+**Status**: Accepted (adversary-reviewed 2026-05-27; findings addressed below;
 rev-2 hash-algorithm amendment 2026-06-03)
 **Date:** 2026-05-27
 **Relates to:** ADR-002 (two-layer encryption), ADR-003 (HKDF DEK derivation), ADR-017 (dedup + refcount), GH #102

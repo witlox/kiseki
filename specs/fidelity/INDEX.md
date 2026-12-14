@@ -106,7 +106,7 @@
 > lemmas. Do not re-derive any of these three by grep; read `REPLAY_DECLS`.
 >
 > **One count in root `CLAUDE.md` that the gate does not actually check.**
-> "Covering all 19 invariant families" is computed from
+> "Covering all 19 invariant families" (stale — now 19 of 22, see root CLAUDE.md) is computed from
 > `verification/README.md`'s claim column via
 > `verification/invariant-attribution.py`, which as of 2026-12-13 reports
 > **124 supported, 0 unsupported, 0 allowlisted** — Phase 22a emptied the

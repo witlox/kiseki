@@ -48,7 +48,7 @@ Three states must be kept distinct, and today they are conflated:
 
 | State | Meaning | Current count |
 |---|---|---|
-| **Specified** | written in `specs/invariants.md` | 185 invariants / 19 families |
+| **Specified** | written in `specs/invariants.md` | 211 invariants / 22 families |
 | **Proven** | a function satisfies a Lean contract | 153 fns across 24 units |
 | **Enforced** | the shipped path applies it | **11 of 128** enforcement-map rows verified |
 
@@ -202,15 +202,37 @@ authoritative catalogue does not define*:
 
 | IDs | Owner | In `specs/invariants.md` | Hits in `crates/` |
 |---|---|---|---|
-| `I-TQ1..I-TQ4` | ADR-045 | **0** | 0 |
-| `I-SE1..I-SE6` | ADR-048 | **0** | 4 |
-| `I-DI1..I-DI10` | ADR-049 | **0** | 18 (`I-DI8` alone) |
-| `I-CP-Move` | ADR-049 | **0** | 22 |
+| `I-TQ1..I-TQ4` | ADR-045 | ~~**0**~~ → promoted | 0 |
+| `I-SE1..I-SE6` | ADR-048 | ~~**0**~~ → promoted | 4 |
+| `I-DI1..I-DI13` | ADR-049 | ~~**0**~~ → promoted | 18 (`I-DI8` alone) |
+| `I-CP-Move` | ADR-049 | ~~**0**~~ → promoted | 22 |
 
 ADR-043's `I-FUSE-1..8` *were* promoted (`specs/invariants.md:358`), so the pattern
-exists and these three simply skipped it. Promote them in Phase 22a, and recount the
-"185 invariants across 19 families" figure in root `CLAUDE.md` afterwards — it is wrong
-in both directions once this and the `verification/README.md` misattributions are fixed.
+exists and these three simply skipped it.
+
+**RESOLVED 2026-12-14 (this was Phase 22a's item).** All of the above are now in
+`specs/invariants.md`, each with a provenance clause naming the owning ADR and its
+Status, and each marked `Proposed` with enforcement UNVERIFIED — a promotion records
+the rule, it does not evidence a caller.
+
+Three corrections to this table as it was written:
+
+1. **The `I-DI` family is thirteen, not ten.** ADR-049 §D4.6 also defines `I-DI11`
+   (per-WAL age bound), `I-DI12` (batched barrier, with its load-bearing
+   separate-`Database` precondition) and `I-DI13` (derivation is observable). The row
+   above said `I-DI1..I-DI10`, so the undercount was in this plan, not only in the
+   catalogue.
+2. **Two more orphans existed that this table missed** — `I-SF8` (ADR-030, **Accepted**)
+   and `I-CP9` (ADR-040, **Accepted**). Both are worse than the four rows above,
+   because both ADRs are Accepted and both state in writing that the invariant was
+   added to `specs/invariants.md`. Promoted the same day. Total promoted: **26**.
+3. **The recount is done, and it breaks a published claim.** The catalogue is now
+   **211 invariants across 22 families** (was 185/19). Because the three new families
+   carry no proof, "covers all 19 invariant families" is no longer true as written —
+   the honest figure is **19 of 22**. Corrected in root `CLAUDE.md`,
+   `specs/architecture/enforcement-map.md`, `specs/fidelity/INDEX.md` and
+   `docs/README.md`. The `verification/README.md` misattributions referenced below are
+   **not** addressed by this pass.
 
 ### Observability is the consistent casualty
 

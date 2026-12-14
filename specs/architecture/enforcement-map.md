@@ -81,6 +81,50 @@ inconsistently: **128** lines begin with `| I-`, of which **11** are the
 verified-status table and **117** are per-family data rows across 17 sections.
 Earlier text citing "137 rows" counted table headers and separators.
 
+### The gap is far wider than the `I-NG` family (measured 2026-12-14)
+
+The section above admitted one unmapped family. Measured against the
+catalogue — every `I-*` ID defined in `specs/invariants.md` diffed against
+every ID appearing **anywhere** in this document, headers and prose
+included — **76 of 211 defined invariants (36%) are absent from this file
+entirely**:
+
+| Family | Unmapped | IDs |
+|---|---|---|
+| `I-NG` | 17 | 2, 3, 4, 5, 6a, 6b, 7, 8, 10, 13, 15, 16, 20, 21, 23, 25, 27 |
+| `I-DI` | 13 | 1–13 (whole family) |
+| `I-CC` | 11 | 2, 3, 5, 6, 7, 8, 9, 10, 11, 13 |
+| `I-CP` | 7 | 2, 3, 4, 5, 5b, 9, `I-CP-Move` |
+| `I-FUSE` | 6 | 2–7 |
+| `I-K` | 6 | 15–20 (whole post-backpass block) |
+| `I-SE` | 6 | 1–6 (whole family) |
+| `I-TQ` | 4 | 1–4 (whole family) |
+| `I-O` | 3 | 7, 8, 9 |
+| `I-A`, `I-C`, `I-SF`, `I-WA` | 1 each | `I-A5`, `I-C7`, `I-SF8`, `I-WA19` |
+
+Four families — `I-TQ`, `I-SE`, `I-DI` and the `I-CP-Move` row — are
+unmapped because they were only promoted into the catalogue on 2026-12-14;
+before that they were not specified anywhere, so this document could not
+have mapped them. The other 50 predate that and have no such excuse.
+
+Two cautions on reading the table:
+
+1. **This measures mention, not coverage.** An ID counted as "mapped" may
+   appear only in a prose aside or a range like `I-C1..C8`, not in a
+   family-table row with an intended enforcement location. The row-level
+   gap is therefore **at least** 76, and the honest reading of this
+   document's coverage is weaker than the number suggests.
+2. **An earlier audit put this at "68 of 185".** That figure does not
+   reconcile with this one under either method and should not be reused —
+   subtracting the 26 IDs promoted on 2026-12-14 gives 50, not 68. Use the
+   measurement, not the recollection.
+
+Closing the gap is not a documentation chore that can be done by pattern:
+a row asserts an *intended* enforcement location, which is a design
+decision per invariant. Until those decisions are made and recorded,
+**this document's silence about an invariant must not be read as that
+invariant being enforced, unenforced, or anything at all.**
+
 ---
 
 ## Verified enforcement status (2026-12-11, extended 2026-12-13)
@@ -411,7 +455,7 @@ as they are triaged. Until then, treat them as UNVERIFIED like the rest.
 > `I-NG1..I-NG17` where the kernel covers a non-contiguous subset). Treat the
 > ID ranges below as approximate until re-derived from the specs.
 
-All **19 invariant families** in `specs/invariants.md` have at least one
+**19 of the 22 invariant families** (promotion of 26 ADR-only IDs on 2026-12-14 added `I-TQ`, `I-SE`, `I-DI`, none of which have a proof) in `specs/invariants.md` have at least one
 associated proof, verified via `make verify-lean` (`./verification/verify.sh`)
 with **zero duplicated `.rs` files**:
 
@@ -435,4 +479,4 @@ with **zero duplicated `.rs` files**:
 | pNFS (`I-PN1`..`I-PN9`) | `kiseki-gateway::pnfs_security_kernel` | `inplace_pnfs_security_kernel`, `protocols/TopologyDrainAndMerge.lean` |
 | Native Gateway (`I-NG1`..`I-NG17`) | `kiseki-proto::native_gateway_kernel` | `inplace_native_gateway_kernel`, `protocols/DecoupledAckRaft.lean` |
 | Client Cache (`I-CC1`..`I-CC12`) | `kiseki-client::client_cache_kernel` | `inplace_client_cache_kernel` |
-| Cross-Cutting, FFI & FUSE (`I-CP1`..`I-CP6`, `I-B1`..`I-B4`, `I-FUSE-1`..`I-FUSE-8`) | `kiseki-common::{versioning, spiffe_san_kernel}`, `kiseki-crypto::key_epoch_dedup_kernel`, `kiseki-client::ffi_kernel`, `kiseki-fuse::fuse_safety_kernel` | `inplace_format_versioning`, `inplace_key_epoch_dedup_kernel`, `inplace_spiffe_san_kernel`, `inplace_client_ffi_kernel`, `inplace_fuse_safety_kernel`, `protocols/HydratorCompactionGap.lean` |
+| Cross-Cutting, FFI & FUSE (`I-CP1`..`I-CP6`, `I-B1`..`I-B4` (**UNDEFINED** — see `specs/invariants.md` §"Catalogue notes"), `I-FUSE-1`..`I-FUSE-8`) | `kiseki-common::{versioning, spiffe_san_kernel}`, `kiseki-crypto::key_epoch_dedup_kernel`, `kiseki-client::ffi_kernel`, `kiseki-fuse::fuse_safety_kernel` | `inplace_format_versioning`, `inplace_key_epoch_dedup_kernel`, `inplace_spiffe_san_kernel`, `inplace_client_ffi_kernel`, `inplace_fuse_safety_kernel`, `protocols/HydratorCompactionGap.lean` |

@@ -2,8 +2,8 @@
 
 Distributed storage system for HPC/AI workloads. 22 production Rust
 crates (+ 2 test-only crates: `kiseki-acceptance`, `kiseki-profile`),
-52 ADRs (43 Accepted, 8 Proposed, 1 Rejected — ADR-046), 185
-invariants across 19 families. All counts re-measured 2026-12-13.
+52 ADRs (43 Accepted, 8 Proposed, 1 Rejected — ADR-046), 211
+invariants across 22 families (counts re-measured 2026-12-14 after promoting 26 ADR-only IDs; other counts 2026-12-13).
 
 Formal verification (`verification/`, `make verify-lean`): 24 in-place
 Anneal (`cargo-anneal v0.2.0-alpha.17`) MIR units verifying 153 live
@@ -13,8 +13,8 @@ protocol and crash-recovery modules (24 constructive theorems replayed
 through `nanoda_bin`; `verification/verify.sh:247` `REPLAY_DECLS` is the
 single source of that 24). See `docs/architecture/formal-verification.md`.
 
-**"Covers all 19 invariant families" now means it**, as of 2026-12-13 —
-it did not until that date. The figure is computed from
+**"Covers all 19 invariant families" is stale as of 2026-12-14.** It was true when written on 2026-12-13;
+promoting 26 ADR-only IDs took the catalogue to **22** families, so the honest figure is now **19 of 22** — the three promoted families (`I-TQ`, `I-SE`, `I-DI`) carry no proof at all. The 19-family figure is computed from
 `verification/README.md`'s claim column, gated by
 `verification/invariant-attribution.py`, which reports **130 claims
 supported, 0 unsupported, 0 allowlisted** across 29 unit rows.
@@ -164,7 +164,7 @@ Diamond workflow via `.claude/CLAUDE.md`. Role definitions in `.claude/roles/`.
 
 1. `specs/ubiquitous-language.md` — domain terms (read first, always)
 2. `specs/domain-model.md` — 8 bounded contexts and relationships
-3. `specs/invariants.md` — 185 invariants across 19 families (the rules)
+3. `specs/invariants.md` — 211 invariants across 22 families (the rules)
 4. `specs/architecture/module-graph.md` — crate/package structure
 5. `specs/architecture/api-contracts.md` — per-context interfaces
 6. `specs/architecture/enforcement-map.md` — invariant → *intended* code

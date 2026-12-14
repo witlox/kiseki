@@ -60,6 +60,26 @@ retention holds (ADR-051). So:
    `DeviceState` is the existing 5-state enum (`Active`, `Draining`,
    `Evacuating`, `Failed`, `Removed`); `state_code` for the kernel is its
    `as_u8()`.
+
+   > **Naming conflict with I-D2 — unresolved, spec is authoritative
+   > (recorded 2026-12-14).** `specs/invariants.md` I-D2 (**Confirmed**)
+   > specifies the device lifecycle as `Healthy → Degraded → Evacuating →
+   > Failed → Removed`. Three of the five names agree; the first two do
+   > not (`Active` vs `Healthy`, `Draining` vs `Degraded`). Both documents
+   > claim five states, so this is a naming divergence, not a cardinality
+   > one. Per layer precedence a **Confirmed** invariant outranks this
+   > **Proposed** ADR, so I-D2's names govern the specification. This ADR
+   > must either adopt them or carry a recorded decision to amend I-D2;
+   > it currently does neither, and described its own names as "the
+   > existing enum" without noting that the catalogue says otherwise.
+   > Resolve before implementation — the adversarial review this ADR
+   > already requires is the right gate.
+   >
+   > Do not confuse this five-state **device lifecycle** with the
+   > five-state **`PoolHealth`** capacity classification of I-C5 /
+   > ADR-024 / ADR-048 (`Healthy`, `Warning`, `Critical`, `ReadOnly`,
+   > `Full`). They are different entities that share the name `Healthy`,
+   > and an earlier audit conflated them.
 2. **`chunk_count` is maintained by the chunk store**, incremented on fragment
    placement and decremented on fragment deletion/GC. It is an accounting
    counter, not a scan: a full scan at removal time is O(chunks) and races with

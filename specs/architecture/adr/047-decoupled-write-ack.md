@@ -1,6 +1,6 @@
 # ADR-047: Decoupled Write Acknowledgment — Quorum-Durable Intent + Perspective Sequencing + Async Raft Ordering
 
-**Status**: **Proposed (rev-2 2026-05-29 — adversary gate-1 Criticals resolved)**. Ready for build-phase planning + gate-2 (implementation mode). Relaxes the synchronous-commit-before-ack form of **I-L2** and **I-CS1** (both `Proposed (rev 2026-05-29)`). Gate-1: `specs/findings/2026-05-29-adv-gate1-adr047-decoupled-write-ack.md`. Resolutions in Rev-2 below.
+**Status**: Proposed (rev-2 2026-05-29 — adversary gate-1 Criticals resolved). Ready for build-phase planning + gate-2 (implementation mode). Relaxes the synchronous-commit-before-ack form of **I-L2** and **I-CS1** (both `Proposed (rev 2026-05-29)`). Gate-1: `specs/findings/2026-05-29-adv-gate1-adr047-decoupled-write-ack.md`. Resolutions in Rev-2 below.
 
 ## Problem
 
@@ -41,7 +41,7 @@ Dedup is keyed on the **client `idempotency_key`** (stable across retries and re
 | class | data floor | metadata floor | scales by |
 |---|---|---|---|
 | meta (every write) | — | delta intent on `min_acks` + seq | shard (≤64) |
-| small (inline ≤4 KB, ADR-006) | = metadata (bytes ride the delta) | one intent on `min_acks` + seq | shard (≤64) |
+| small (inline ≤4 KB per ADR-006 as written; superseded to **16 KB default / 64 KB ceiling** by ADR-024/030 — see ADR-006 amendment 2026-12-14) | = metadata (bytes ride the delta) | one intent on `min_acks` + seq | shard (≤64) |
 | chunk-EC (large) | chunks on `min_acks` (EC, all nodes) | one delta intent on `min_acks` + seq | **node (all 100)** |
 
 ## The four safety obligations (gate-1 must verify each)

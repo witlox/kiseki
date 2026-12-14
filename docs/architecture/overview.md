@@ -141,7 +141,7 @@ data path. Advisory failures never block data-path operations (I-WA2).
 ## Formal verification
 
 Core decision kernels, C-FFI memory boundaries, and distributed protocol
-state machines across all 19 invariant families are formally verified with
+state machines across 19 of the 22 invariant families (three promoted 2026-12-14 have no proof) are formally verified with
 [Anneal](https://github.com/google/anneal) (`rustc` MIR capture) and
 **Lean 4** (`make verify-lean`), with zero code duplication between
 `crates/` and `verification/`. See
