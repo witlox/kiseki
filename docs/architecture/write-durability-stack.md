@@ -223,6 +223,25 @@ metadata fsync latency contend for entirely different device
 characteristics. When the intent tier has no pointer it falls back to
 `data_dir` (`boot_paths.rs:100`), which collapses the separation.
 
+**But only the mounts are separated, not their tuning.**
+`setup-raw-storage.sh:99-100` provisions both through **one**
+`provision_lvm_mount` function: identical `mkfs.ext4 -F -E
+lazy_itable_init=0,lazy_journal_init=0`, identical `-o noatime,discard`,
+identical `-I 64k` stripe, only the label differing. So `fast-meta` —
+which carries F1·F2·F3 — gets a filesystem tuned no differently from the
+payload store. Separate mounts do buy separate jbd2 journals, which is
+real; separate tuning was never applied. See
+[`2026-12-14-fast-meta-and-fast-small-get-identical-filesystems.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-14-fast-meta-and-fast-small-get-identical-filesystems.md).
+
+Note also that only one of these four stores is authoritative. The Raft
+log is; composition is a materialised view the runtime already treats as
+rebuildable (*"multi-node deployments are safe because Raft
+re-replicates lost compositions via the under-replication scrub on
+restart"*, `runtime.rs:2070-2072`), bounded by
+`state_machine.rs:178`'s `ancient_cutoff_log_index`; intent is
+pre-commit staging that ADR-047's LeaderSink would retire; chunk meta is
+node-local physical layout that must **not** be replicated.
+
 ---
 
 ## Metadata is sharded across nodes, and converges within one

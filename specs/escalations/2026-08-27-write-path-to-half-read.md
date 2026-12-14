@@ -100,6 +100,37 @@ means the next lever is a queueing/serialisation redesign, not a
 
 ## 4. The two surviving binders (2026-06-10 profile)
 
+> **RETRACTED 2026-12-14 — they are ONE binder, nested, not two.**
+> `composition_record` does not sit *beside* the fan; it **encloses** it.
+> `mem_gateway.rs:3129` captures the start, `:3748` observes it at
+> function level on every path, and the `tokio::try_join!` fan is at
+> `:3529` — *inside* that span. So composition-specific work is
+> **1.5 ms (11%)**, not 13.5 ms, and `12.0 + 13.5 = 25.5 ms`
+> double-counts the fan. `chunk_write` and `raft_commit` are worse:
+> `:3553`/`:3554` observe them with `parallel_fan_wall` **literally**, as
+> declared back-compat aliases (the fix comment at `:3466` says so).
+>
+> **This inverts the §4 implication below.** "Remove the 12 ms forward,
+> leave the 13.5 ms journal, ceiling barely moves" is wrong — removing
+> the fan would leave ~1.5 ms. The reading of `composition_record` as
+> *"fjall journal-mutex contention on the shared SmallObjectStore
+> Database"* was applied to a number that is 89% the fan.
+>
+> Journal-mutex contention is still real — probe 4
+> (`fsync_isolation.rs`) measures a shared `Database` as linear in writer
+> count (5.47 → 42.93 ms, 1 → 8 writers). The KV-separation lever (#267,
+> #226 lever 3) may well be right; it is **not** supported by this
+> metric, and its size is not 13.5 ms.
+>
+> **Unresolved:** Little's Law on this run — 192 in flight at 22,275 op/s
+> implies a **8.62 ms** mean, which *both* binders exceed. The block is
+> labelled `storage-1, 1.03M ingress ops` across conc64/128/256 cells
+> (implied means 8.6/23.6/42.6 ms), so these are plausibly a blend and
+> **not attributable to the 22,275 op/s cell**. Phase histograms need
+> exporting per cell.
+>
+> Full working: [`../performance/2026-12-14-write-envelope-matrix.md`](../performance/2026-12-14-write-envelope-matrix.md).
+
 From `specs/performance/2026-06-10-gcp-p123-validation.md`, 1.03M
 ingress ops, phase decomposition:
 
