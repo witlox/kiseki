@@ -28,6 +28,7 @@
 - [System Overview](architecture/overview.md)
 - [Bounded Contexts](architecture/bounded-contexts.md)
 - [Data Flow](architecture/data-flow.md)
+- [Write Durability Stack](architecture/write-durability-stack.md)
 - [Encryption Model](architecture/encryption.md)
 - [Raft Consensus](architecture/raft.md)
 - [Transport Layer](architecture/transports.md)

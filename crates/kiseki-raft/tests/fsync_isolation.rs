@@ -347,3 +347,156 @@ fn durability_barrier_dominates_the_cost_of_an_append() {
         buffered * 1e3,
     );
 }
+
+// ---------------------------------------------------------------
+// Probe 4 — the concurrency dimension probes 1-3 structurally cannot
+// see. Added 2026-12-14.
+//
+// Probes 1-3 drive both layouts from ONE thread (`for s in 0..shards`),
+// so the journal mutex is never contended. `docs/performance/roadmap.md`
+// §W5 records the consequence: the amortisation they measure is real,
+// but "the probes measured 30 rounds on an idle journal with no ingress
+// load, so they could not see journal-mutex contention". Meanwhile
+// `composition_record` (13.5 ms) is characterised in the 2026-08-27
+// escalation as exactly that contention on the SHARED SmallObjectStore
+// Database, and the named lever there is MORE Databases, not fewer —
+// the opposite of what probe 1 recommends.
+//
+// These are probe 1's two layouts driven by N writer THREADS instead
+// of one writer loop. Sequential favours sharing (one barrier per
+// round); concurrent should favour separation (independent journals)
+// if the mutex cost is real. Running both settles which cost dominates
+// on this host instead of reasoning about it.
+// ---------------------------------------------------------------
+
+/// **Layout A, concurrent.** N threads, each with its own `Database`,
+/// each appending durably. Independent journals, no shared mutex.
+fn concurrent_per_shard_secs(threads: u64, rounds: u64, reps: usize) -> f64 {
+    min_of(reps, || {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stores: Vec<std::sync::Arc<FjallLogStore>> = (0..threads)
+            .map(|s| {
+                std::sync::Arc::new(
+                    FjallLogStore::open(&dir.path().join(format!("shard-{s}"))).expect("open"),
+                )
+            })
+            .collect();
+        let e = entry();
+        for (s, st) in stores.iter().enumerate() {
+            st.append(1 + s as u64 * 1_000_000, &e).expect("warm");
+        }
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(
+            usize::try_from(threads).expect("thread count fits usize"),
+        ));
+        let t = Instant::now();
+        let handles: Vec<_> = stores
+            .iter()
+            .enumerate()
+            .map(|(s, st)| {
+                let st = std::sync::Arc::clone(st);
+                let b = std::sync::Arc::clone(&barrier);
+                let e = e.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    for r in 0..rounds {
+                        st.append(10 + r + s as u64 * 1_000_000, &e)
+                            .expect("append");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("join");
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let per = t.elapsed().as_secs_f64() / rounds as f64;
+        per
+    })
+}
+
+/// **Layout B, concurrent.** N threads, ONE shared `Database`,
+/// shard-qualified keys, each thread closing its own round with
+/// `flush()`. Every writer contends for the same journal.
+fn concurrent_shared_db_secs(threads: u64, rounds: u64, reps: usize) -> f64 {
+    min_of(reps, || {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = std::sync::Arc::new(
+            FjallLogStore::open(&dir.path().join("shared"))
+                .expect("open")
+                .with_eventual_durability(true),
+        );
+        let e = entry();
+        for s in 0..threads {
+            store.append(1 + s * 1_000_000, &e).expect("warm");
+        }
+        store.flush().expect("warm flush");
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(
+            usize::try_from(threads).expect("thread count fits usize"),
+        ));
+        let t = Instant::now();
+        let handles: Vec<_> = (0..threads)
+            .map(|s| {
+                let st = std::sync::Arc::clone(&store);
+                let b = std::sync::Arc::clone(&barrier);
+                let e = e.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    for r in 0..rounds {
+                        st.append(10 + r + s * 1_000_000, &e).expect("append");
+                        st.flush().expect("persist");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("join");
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let per = t.elapsed().as_secs_f64() / rounds as f64;
+        per
+    })
+}
+
+/// **Probe 4 — does the shared-`Database` win survive concurrency?**
+///
+/// Prints the sequential/concurrent pair per shard count and asserts
+/// nothing about the winner; the recorded numbers are the deliverable.
+/// Probe 1 says shared is cheaper when one thread drives it. If shared
+/// is *dearer* under concurrent writers, then W5's layout
+/// recommendation and the measured `composition_record` binder are
+/// consistent, and the cost that decides the architecture is journal
+/// contention rather than fsync count.
+///
+/// Asserts only that this host still has a real device barrier, so a
+/// green run on tmpfs cannot be mistaken for a result.
+#[test]
+#[ignore = "slow: perf instrument — concurrent journal contention vs fsync amortisation. Prints the pair; asserts no bound."]
+fn shared_database_amortisation_under_concurrent_writers() {
+    let durable = durable_append_secs(8, 3);
+    assert!(
+        durable > MEASURABLE_FSYNC_SECS,
+        "one durable append measured {:.3} ms — below the {:.3} ms floor, so this host has no \
+         real device barrier and the two layouts cannot be told apart",
+        durable * 1e3,
+        MEASURABLE_FSYNC_SECS * 1e3,
+    );
+
+    println!("one durable append = {:.3} ms", durable * 1e3);
+    for n in [1u64, 2, 4, 8] {
+        let seq_a = per_shard_round_secs(n, 30, 3);
+        let seq_b = shared_db_round_secs(n, 30, 3);
+        let con_a = concurrent_per_shard_secs(n, 30, 3);
+        let con_b = concurrent_shared_db_secs(n, 30, 3);
+        println!(
+            "N={n}: seq A/B {:.2}x (A {:.2} ms, B {:.2} ms) | con A/B {:.2}x (A {:.2} ms, B {:.2} ms)",
+            seq_a / seq_b,
+            seq_a * 1e3,
+            seq_b * 1e3,
+            con_a / con_b,
+            con_a * 1e3,
+            con_b * 1e3,
+        );
+    }
+}

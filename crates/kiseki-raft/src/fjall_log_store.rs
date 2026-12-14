@@ -41,11 +41,15 @@
 
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
 
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, OwnedWriteBatch, PersistMode};
 use serde::{de::DeserializeOwned, Serialize};
 
 use crate::fsync_coalescer::FsyncCoalescer;
+use crate::log_metrics::RaftLogMetrics;
 
 const KS_LOG: &str = "raft_log";
 const KS_META: &str = "raft_meta";
@@ -113,6 +117,17 @@ pub struct FjallLogStore {
     /// When unset, `sync_per_write` controls the batch's own
     /// durability mode as before.
     coalescer: Option<FsyncCoalescer>,
+    /// Log entries appended since the last durability barrier. Read
+    /// and reset by every barrier so
+    /// `kiseki_raft_log_barrier_entries` reports how many entries that
+    /// fsync actually made durable. Shared via `Arc` because
+    /// `FjallLogStore` is cloned per shard
+    /// (`PersistentShardStore::shard_log`) and every clone must charge
+    /// the same counter.
+    entries_since_barrier: Arc<AtomicU64>,
+    /// `None` is a no-op — tests and library users need not configure
+    /// metrics. Set via [`Self::with_log_metrics`].
+    log_metrics: Option<Arc<RaftLogMetrics>>,
 }
 
 fn io_err<E: std::fmt::Display>(e: E) -> io::Error {
@@ -142,7 +157,43 @@ impl FjallLogStore {
             meta_ks,
             sync_per_write: true,
             coalescer: None,
+            entries_since_barrier: Arc::new(AtomicU64::new(0)),
+            log_metrics: None,
         })
+    }
+
+    /// Attach the #151/W6 barrier metrics. `None` (the default) keeps
+    /// every barrier unmeasured, which is the state the 2026-12-14
+    /// escalation was filed about. Returns `self` for builder
+    /// chaining.
+    #[must_use]
+    pub fn with_log_metrics(mut self, metrics: Arc<RaftLogMetrics>) -> Self {
+        self.log_metrics = Some(metrics);
+        self
+    }
+
+    /// Take the entry count accumulated since the previous barrier,
+    /// resetting it to zero.
+    fn take_entries_since_barrier(&self) -> u64 {
+        self.entries_since_barrier.swap(0, Ordering::Relaxed)
+    }
+
+    /// Drive `op` as a durability barrier and record it. The counter
+    /// is taken *before* the barrier so entries appended while the
+    /// fsync is in flight are charged to the next one rather than
+    /// being silently dropped from both.
+    fn observe_barrier<F>(&self, op: F) -> io::Result<()>
+    where
+        F: FnOnce() -> io::Result<()>,
+    {
+        let Some(metrics) = self.log_metrics.clone() else {
+            return op();
+        };
+        let entries = self.take_entries_since_barrier();
+        let started = Instant::now();
+        let result = op();
+        metrics.observe_barrier(entries, started.elapsed(), result.is_ok());
+        result
     }
 
     /// Switch the store between `SyncAll` (default) and `Buffer`
@@ -205,13 +256,24 @@ impl FjallLogStore {
     /// [`Self::flush`].
     pub(crate) async fn fsync_barrier(&self) -> io::Result<()> {
         if let Some(coalescer) = self.coalescer.clone() {
-            coalescer.flush().await
+            // Async, so it cannot go through the sync `observe_barrier`
+            // helper; same take-then-measure order.
+            let (entries, started) = (self.take_entries_since_barrier(), Instant::now());
+            let result = coalescer.flush().await;
+            if let Some(m) = self.log_metrics.as_ref() {
+                m.observe_barrier(entries, started.elapsed(), result.is_ok());
+            }
+            result
         } else if self.sync_per_write {
             // Inline-SyncAll already happened in `commit_batch`'s
-            // `OwnedWriteBatch::commit` — nothing more to do.
+            // `OwnedWriteBatch::commit`. The barrier is the commit, so
+            // the entries are already durable — reset the counter so
+            // they are not re-attributed to a later barrier, but
+            // record nothing: there is no separate fsync to time.
+            self.take_entries_since_barrier();
             Ok(())
         } else {
-            self.db.persist(PersistMode::SyncAll).map_err(io_err)
+            self.observe_barrier(|| self.db.persist(PersistMode::SyncAll).map_err(io_err))
         }
     }
 
@@ -230,7 +292,9 @@ impl FjallLogStore {
         let bytes = encode(entry)?;
         let mut batch = self.commit_batch();
         batch.insert(&self.log_ks, index.to_be_bytes().to_vec(), bytes);
-        batch.commit().map_err(io_err)
+        batch.commit().map_err(io_err)?;
+        self.entries_since_barrier.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Append N entries in one atomic `WriteBatch` + one fsync.
@@ -268,6 +332,8 @@ impl FjallLogStore {
             return Ok(sizes);
         }
         batch.commit().map_err(io_err)?;
+        self.entries_since_barrier
+            .fetch_add(sizes.len() as u64, Ordering::Relaxed);
         Ok(sizes)
     }
 
@@ -475,7 +541,7 @@ impl FjallLogStore {
     /// that batch external writes (e.g. openraft's multi-entry
     /// `append`) can drive a single fsync after building the batch.
     pub fn flush(&self) -> io::Result<()> {
-        self.db.persist(PersistMode::SyncAll).map_err(io_err)
+        self.observe_barrier(|| self.db.persist(PersistMode::SyncAll).map_err(io_err))
     }
 
     /// Build a fresh batch with the configured durability:

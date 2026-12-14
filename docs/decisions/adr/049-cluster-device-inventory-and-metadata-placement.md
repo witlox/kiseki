@@ -15,7 +15,33 @@ namespaces).
 
 ## Revision history
 
-- **rev 5** (2026-06-02, this revision): fast-tier mount aggregation
+- **rev 6** (2026-12-14, this revision): **durability cadence becomes a
+  tier dimension** (§D4.6). Every policy dimension up to rev 5 is
+  spatial — `preferences` decides *where* a store lands, `capacity`
+  decides *how big*. Nothing decided *how often it fsyncs*, so each
+  store's flush cadence lives outside this ADR as a bare per-store
+  constant. A sweep (escalation
+  `2026-12-14-raft-flush-interval-is-inert-in-multi-node.md` §3b)
+  appeared to price that omission at 1.70× write throughput on the
+  intent tier; **that figure is retracted as within-noise — see §D4.6,
+  consequence 1.** What stands is §3c's structural point: the per-store
+  knob multiplies by a shard count nobody connects to fsync rate, and
+  the three cadence constants are anchored to nothing. Rev 6 is
+  justified by that **unquantified** gap, not by a measured gain.
+  Rev 6 adds `TierDurability` to
+  `TierPolicy`, replaces the raw per-store interval with a
+  **loss-window budget** plus a device-derived floor, requires the
+  barrier be **batched and demand-driven** (§D4.6), adds a
+  **durable-write hardware requirement with a boot probe** (§D4.6.1),
+  and adds I-DI11 / I-DI12 / I-DI13. The budget is a
+  **per-WAL age bound**, NOT a per-node quantity divided by shard
+  count: a write lands in exactly one store, so its exposure is that
+  store's interval irrespective of sibling count. What scales with
+  shard count is unfsynced *volume* and hence recovery time, which
+  rev 6 explicitly defers for want of a write-rate estimate.
+  **This revision specifies; it does not claim implementation** —
+  §D12 phase 6 carries it.
+- **rev 5** (2026-06-02): fast-tier mount aggregation
   is an **OS-layer LVM concern**, NOT a kiseki concern. The setup
   script provisions each catalog-resolved fast-tier mount
   (`fast-small`, `fast-meta`) as an ext4 filesystem on a striped LV
@@ -878,6 +904,331 @@ cluster-wide budgets. Per-node shares are then computed from the
 node's local `fast_capacity / F_total` ratio. No time, no random
 input. The resolver is re-runnable for "what-if" admin previews
 without touching cluster state.
+
+### D4.6. Durability cadence is a tier dimension (rev 6)
+
+#### Problem
+
+`TierPolicy` as of rev 5 answers *where* and *how big*. It does not
+answer *how often the store fsyncs*, so each store carries its own
+constant, set independently of the device it resolved to and of how
+many sibling stores share that device:
+
+| store | constant | justification in tree |
+|---|---|---|
+| intent | `DEFAULT_INTENT_FLUSH_INTERVAL_MS = 100` (`raft_shard_store.rs:196`) | "Matches `KISEKI_CHUNK_FLUSH_INTERVAL_MS` / the composition flusher" |
+| chunk | `100` (`runtime.rs:1332`) | — |
+| composition | `100` recommended (`durability.md`) | — |
+
+ADR-047, which owns the ack durability contract, names **no interval at
+all**: rev-2 §O4 / I-L5 fix the durability *point* (page cache on
+`min_acks` nodes) but never the window that sizes it. So three knobs
+sit at 100 ms by mutual reference, none anchored to a device
+characteristic, a measurement, or a stated loss tolerance.
+
+Two consequences. The first was thought to be measured and **is not**;
+the second is arithmetic from the config and stands.
+
+1. **The default's cost is UNMEASURED.** ⚠ *Retracted 2026-12-14.*
+   A sweep of `KISEKI_INTENT_FLUSH_INTERVAL_MS` on a 3-node × 9-shard
+   cluster (64 KiB PUT, concurrency 16, 30 s/arm, 0 errors) read
+   `0` → 349.7 op/s, `100` → 882.9, `500` → 1132.3, `2000` → 1498.7,
+   and this ADR originally priced the default at **1.70×** on that
+   basis.
+
+   **That figure is within measurement noise and must not be used.**
+   On the same host a byte-identical control arm later moved
+   **552.6 → 252.9 op/s — 2.19× with nothing changed**
+   (`specs/performance/2026-12-14-local-3node-raft-fsync-void.md`).
+   An error bar of 2.19× cannot resolve a 1.70× effect. The knob *does*
+   reach the spawned servers (`harness.rs:891` forwards it), so the
+   reading is not a plumbing artifact — it is simply unresolvable on a
+   host where three nodes, the client and the chunk devices share one
+   consumer SSD.
+
+   The cadence default may still be costly; nothing here shows it
+   either way. **Deciding it needs the `default` GCP profile** (Q39).
+   Nothing in this amendment should be read as quantifying the gain.
+2. **The knob is per-store; the cost is per-node × shards.** Each
+   shard opens its own `FjallIntentStore` and its own flusher
+   (`raft_shard_store.rs:831`). Under ADR-033
+   (`shards = max(min(3N, 64), 3)`, RF=3) per-node replicas are
+   `RF × shards / N` = **~9 for any cluster below the 64-shard cap**,
+   so the designed steady state is **9 × 10 = 90 fsyncs/sec/node**,
+   not 10. `multiplier` is admin-tunable, so raising it silently
+   raises per-node fsync rate with nothing indicating that linkage.
+
+The inventory needed to do better already exists in this ADR: §D1
+detects media class per mount
+(`system_disk::detect_media_type` → `/sys/block/<dev>/queue/rotational`),
+§D5 resolves `(mount_path, media_class)` per tier, and the node knows
+its own shard count from topology.
+
+#### Decision
+
+Add a third dimension to `TierPolicy`:
+
+```rust
+struct TierPolicy {
+    tier: FjallStoreTier,
+    preferences: Vec<DeviceMatcher>,   // rev 1: where
+    mode: PolicyMode,
+    capacity: TierCapacity,            // rev 3: how big
+    durability: TierDurability,        // rev 6: how often
+}
+
+enum TierDurability {
+    /// Per-write fsync. The I-L5 escape hatch; equivalent to
+    /// today's `*_FLUSH_INTERVAL_MS=0`.
+    Synchronous,
+    /// Group commit, cadence derived per node (see below). The
+    /// budget is the operator-facing control.
+    Budgeted {
+        /// Maximum age of acked-but-unfsynced data this tier may
+        /// hold on one node, in ms. This is a POLICY statement
+        /// about tolerable loss, not a timer.
+        loss_window_ms: u32,
+    },
+    /// Explicit per-store interval. Escape hatch for operators who
+    /// have measured their own value; bypasses derivation and is
+    /// logged at `warn!` on boot so it cannot drift silently.
+    FixedIntervalMs(u32),
+}
+```
+
+**`loss_window_ms` is an age bound, and it is per WAL.** A write lands
+in exactly one store — its shard — so its exposure is the time until
+*that* store's next flush, bounded by that store's interval and
+independent of how many sibling stores the node hosts. The window
+therefore does **not** divide by store count, and the per-WAL and
+per-node figures are the same number in the time dimension.
+
+What does scale with store count is the *volume* of
+acked-but-unfsynced bytes a node holds (`n × interval × write_rate`)
+and hence recovery time after correlated loss — a capacity and
+RTO concern, not a loss-age one. ADR-047 rev-2 §O4 / I-L5 frame the
+contract as "an acked write is lost", so age is the dimension the
+budget governs. Stating a per-node *volume* bound as well is
+deferred: it needs a write-rate estimate the resolver does not have.
+
+So derivation is not a division — it is a floor check plus a batching
+rule:
+
+```
+stores_on_node = number of this tier's fjall stores this node hosts
+                 (shard replicas for per-shard tiers; 1 otherwise)
+
+# Each store's interval IS the budget, unless the resolved device
+# cannot sustain flushing that often.
+interval_ms = loss_window_ms
+
+# All dirty stores of a tier flush TOGETHER, on one node-level
+# barrier, with their fsyncs in flight concurrently. See below —
+# do NOT stagger.
+```
+
+**When the device cannot meet the budget, say so.** If
+`tier_min_interval_ms > loss_window_ms` the tier physically cannot
+honour the policy — a p99 fsync of 200 ms cannot sustain a 100 ms
+window. This MUST NOT be silently clamped in either direction:
+clamping down to the floor breaks the operator's stated durability,
+clamping up to the budget guarantees a permanently-behind flusher.
+It resolves by `PolicyMode`, matching §D4's existing convention:
+
+- **Strict** — the node fails to start, logging budget, measured
+  floor, resolved mount and media class (same shape as I-DI5).
+- **BestEffort** — the node honours the floor, exports
+  `kiseki_placement_budget_unmet{tier}`, and warns at boot. The
+  operator is then over budget *and knows it*, which is the whole
+  difference from today.
+
+`tier_min_interval_ms` is a floor derived from observed fsync cost on
+the resolved device, NOT a static media→interval table: a table would
+reproduce exactly the defect this section exists to fix, substituting
+a new unanchored constant for the old one. The floor is
+`p99(fsync_duration) × safety_factor`, read from the barrier
+histograms (§D10), so a tier whose fsync costs 50 ms is never asked
+to flush every 5 ms. Until a tier has observations, derivation uses
+the budget directly and the floor engages once the histogram has a
+quorum of samples.
+
+#### Batch the flushes; do NOT stagger them
+
+An earlier draft of this section specified staggered flush phases,
+reasoning that `n` simultaneous fsyncs contend for one jbd2 journal.
+**Measurement refutes that** (2026-12-14, local NVMe, `diskfloor.py`):
+concurrent `fdatasync` against separate files scales **8.93× from 1 to
+16 threads** (180 → 1,605 IOPS). fsync does not serialise on the
+journal; the device rewards queue depth.
+
+The consequence inverts the rule. For `n = 30` stores needing a
+barrier, at a measured 5.6 ms per serial `fdatasync`:
+
+| strategy | wall-clock for the batch |
+|---|---|
+| staggered / serialised | 30 × 5.6 ms ≈ **168 ms** |
+| issued concurrently | 30 / 1,605 ≈ **19 ms** |
+
+Batching is ~9× faster for the same fsync count and the same
+exposure. Therefore: when a node must flush several stores of one
+tier, it issues their fsyncs **concurrently from one node-level
+barrier**, and MUST NOT spread them across the interval.
+
+#### Flush on demand, not on a blind timer
+
+Today's per-store flusher (`raft_shard_store.rs:907`) is a bare
+`tokio::time::interval` that calls `flush()` unconditionally — it does
+not check whether anything was written. An idle shard therefore fsyncs
+every interval forever: at the default, 30 stores × 10/s = **300
+fsync/s burned at zero load**, which on the measured device is ~20 % of
+its entire durable-write budget spent on nothing.
+
+Rev 6 requires the barrier be **demand-driven**: a deadline is armed
+by the first write after a flush, and a store with no dirty state is
+skipped. The fsync rate then tracks the *write* rate, capped at
+`1/interval`, instead of tracking `stores × 1/interval` unconditionally.
+This is independent of the budget and of batching, and it is the only
+one of the three that reduces idle cost.
+
+#### What is deliberately NOT auto-detected
+
+`loss_window_ms` is a durability policy and MUST come from the
+operator. The system derives the interval *within* a stated budget
+and never selects the budget: auto-tuning cadence against throughput
+alone would trade an operator's durability for latency without
+telling them. Detection answers "how do I meet this budget most
+cheaply on this hardware", never "how much loss should you accept".
+
+#### Defaults and migration
+
+| tier | rev-6 default | rationale |
+|---|---|---|
+| `IntentStore` | `Budgeted { loss_window_ms: 100 }` | preserves today's observable behaviour exactly |
+| `ChunkMeta`, `CompositionMeta`, `SmallObject` | `Budgeted { loss_window_ms: 100 }` | same |
+| `RaftLog` | `Synchronous` | matches today's multi-node behaviour, where the flush knob is inert (escalation §1) |
+
+Defaulting every tier to its current effective value makes rev 6
+behaviour-preserving on adoption: the gain in §D4.6 "Problem" is then
+available by editing a budget rather than by discovering a constant.
+Operators who have already set `*_FLUSH_INTERVAL_MS` keep working —
+those env vars map to `FixedIntervalMs` and warn.
+
+#### Invariants (added to §D9)
+
+**I-DI11 (budget is a per-WAL age bound):** for a tier with
+`Budgeted { loss_window_ms: W }`, **no single store** of that tier on
+any node may hold acked-but-unfsynced data older than `W` ms, for any
+shard count and any resolved device. The bound is per store, not
+per node, and does not weaken as store count rises — a node with 9
+stores and a node with 1 both bound each store at `W`. Violated if
+derivation returns `interval_ms > W` while reporting the budget as
+met; a device that cannot sustain `W` resolves via `PolicyMode`
+(fail under Strict, `budget_unmet` under BestEffort) and is NOT a
+violation of this invariant.
+
+**I-DI12 (batched barrier, demand-driven):** when a node hosts
+`n > 1` stores of one tier **held in separate `fjall::Database`s**,
+their flushes MUST be issued from one node-level barrier with the
+fsyncs concurrently in flight — NOT spread across the interval
+(measurement: concurrent `fdatasync` scales 8.93× to 16 threads, so
+serialising costs ~9× wall-clock for identical durability). A store
+with no writes since its last flush MUST be skipped, so idle stores
+cost zero fsyncs.
+
+**The separate-`Database` precondition is load-bearing, not
+incidental.** Probe 4 (2026-12-14,
+`fsync_isolation.rs::shared_database_amortisation_under_concurrent_writers`)
+measures concurrent writers against one shared `Database` as **linear
+in `n`** (5.47 → 42.93 ms for 1 → 8 writers) versus **near-flat**
+across separate ones (5.69 → 8.75 ms, 1.54×) — a serialising journal
+mutex. Batching concurrent barriers onto a *shared* `Database` would
+therefore make contention worse, not better, inverting this rule.
+Today's per-shard intent and Raft log stores satisfy the precondition;
+the per-node `SmallObjectStore` and composition store do **not**, and
+are the measured `composition_record` binder
+(`specs/escalations/2026-08-27-write-path-to-half-read.md` §4). Do not
+apply I-DI12 across stores sharing a `Database`.
+
+**I-DI13 (derivation is observable):** the derived interval, the
+budget it came from, the store count, and the resolved media class
+MUST be logged at boot and exported per tier. A derived value that
+cannot be read back is indistinguishable from the constant it
+replaced.
+
+#### D4.6.1 Durable-write capability is a hardware requirement (rev 6)
+
+Media class (`Nvme | Ssd | Hdd`) does **not** predict fsync cost, and
+the resolver currently treats "NVMe" as sufficient. It is not. Measured
+2026-12-14 on `CT1000P3PSSD8` (Crucial P3 Plus — DRAM-less QLC
+consumer NVMe, `write_cache = write back`, no power-loss protection):
+
+| operation | QD1 | QD16 | QD32 |
+|---|---|---|---|
+| random 4 KiB read | 5,664 | 111,279 | 133,981 |
+| 4 KiB write, unsynced | 281,948 | — | — |
+| 4 KiB write + `fdatasync` | **178** | **1,605** | — |
+| 4 KiB write + `fsync` | **81** | — | — |
+
+Reads exceed 130 k IOPS while durable writes manage 178/s at QD1 — a
+**69× gap at matched 16-way concurrency** and ~1,580× between buffered
+and durable at QD1. The cause is device class, not software: unsynced
+writes on the same path reach 281 k IOPS (so not CPU or kernel), reads
+reach 134 k (so not the device or link), and concurrent fsync scales
+8.93× (so not a lock or journal). Without power-loss protection every
+FLUSH must commit to NAND; a PLP drive acks from capacitor-backed DRAM
+and sustains 10 k–100 k+ fsync/s.
+
+So the same `MediaType::Nvme` label spans a three-orders-of-magnitude
+range in the only metric a WAL cares about. **A tier hosting a WAL
+therefore carries a durable-write requirement, not just a media
+preference:**
+
+- The `IntentStore`, `RaftLog`, `CompositionMeta` and `ChunkMeta`
+  tiers MUST resolve to power-loss-protected storage in production.
+  Consumer QLC/DRAM-less NVMe is disqualifying, not merely slow (the
+  same requirement Ceph places on its WAL/DB devices).
+- Stated as a number, not an adjective: **≥ 10 000 `fdatasync`/s** per
+  node for the WAL tier. Derivation: ~90 fsync/s/node idle floor at
+  the default cadence, plus ~3 700 op/s/node (the 2026-06 GCP figure)
+  at 1–2 amortised durable ops per PUT, plus headroom.
+- **Probe at boot rather than trusting procurement.** §D1 already
+  stats each mount; rev 6 adds a bounded `fdatasync` probe per
+  resolved WAL tier (preallocated file, fixed op count, discarded
+  afterwards) whose p99 feeds `tier_min_interval_ms` directly. This is
+  where the floor in §D4.6 comes from — a measurement on the actual
+  device, never a static media→interval table.
+- `write_cache = write back` **without** PLP is a durability hazard
+  independent of throughput: the cache is lost on power failure, which
+  is exactly the I-L5 correlated-loss case. Deployments in that state
+  are relying on a cache they cannot trust and SHOULD be warned at
+  boot.
+
+Caveat on scope: these figures are one consumer drive on one dev host.
+They establish that media class is insufficient and that a probe is
+required; they are not a performance baseline for any target
+deployment. No throughput number measured on such a device
+characterises kiseki.
+
+#### Open question for gate 1
+
+Q39: §3c measured 142 s/node of off-CPU fsync with all 27 WALs on one
+ext4 filesystem, because the intent tier fell back to `data_dir`
+(no tier pointer). §D4.6.1 since established that the dominant cost on
+that host was the **device's** durable-write path (178 `fdatasync`/s),
+not journal contention — concurrent fsync scaled 8.93×, which a shared
+journal would have prevented. So separating mounts is expected to help
+far less than replacing the device. It remains **unmeasured** what a
+PLP-class WAL tier does to any of these figures, and that measurement
+subsumes the original question. Phase 6 MUST take it before the
+derivation formula is tuned; the amendment's *shape* (policy
+dimension, budget-not-interval, probe-not-table, batched and
+demand-driven) holds either way.
+
+Q40: on a device where `p99(fdatasync)` is milliseconds, is group
+commit per *tier* even the right granularity, or should a node run one
+barrier across all tiers sharing a device? §D4.6 batches within a
+tier; two tiers on one device still issue independent barriers.
+Unresolved, and only worth answering after Q39.
 
 ### D5. Per-node path + budget resolver
 

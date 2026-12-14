@@ -210,6 +210,14 @@ impl ProfileServer {
             // group-commit default (finding C-5a).
             "KISEKI_SMALL_OBJECT_FLUSH_INTERVAL_MS",
             "KISEKI_INTENT_FLUSH_INTERVAL_MS",
+            // #151/W6 Raft log fsync coalescer. BOTH are required or
+            // `openraft_store.rs:247` falls through to inline SyncAll,
+            // so omitting them here makes every arm of a W6 sweep
+            // measure the coalescer-OFF default — the same shape as
+            // finding C-5a above. A 2026-12-14 local sweep lost all
+            // five arms to exactly that.
+            "KISEKI_RAFT_FSYNC_WINDOW_US",
+            "KISEKI_RAFT_FSYNC_BATCH",
             // ADR-047 escalation harness knob — simulated outbound
             // RTT (µs) injected into every Raft client RPC. Read once
             // at module init by kiseki-raft::tcp_transport. Forwarded
@@ -796,6 +804,49 @@ impl Drop for Cluster {
     }
 }
 
+/// Operator-tuning env vars forwarded to each spawned cluster node.
+///
+/// `spawn_cluster_node` calls `env_clear()`, so a knob absent from this
+/// list **cannot** reach the server and every arm of a sweep silently
+/// measures the default. That has now happened twice: `#217`'s strict
+/// arm (finding C-5a) and a 2026-12-14 W6 sweep that lost all five arms
+/// because `KISEKI_RAFT_FSYNC_*` was missing here
+/// (`specs/performance/2026-12-14-local-3node-raft-fsync-void.md`).
+///
+/// Kept as a module-level const rather than inline so it can be read
+/// against `ProfileServer`'s own list — the two drifting apart is what
+/// produced both failures. Sweeping a knob absent from the relevant
+/// list requires adding it here first.
+const CLUSTER_NODE_FORWARDED_ENV: &[&str] = &[
+    "DHAT_OUTPUT_FILE",
+    "KISEKI_OBSERVABILITY",
+    // ADR-047 escalation harness knob — every spawned node sees the
+    // same simulated outbound Raft RTT so cross-node traffic is
+    // delayed symmetrically.
+    "KISEKI_RAFT_FAKE_RTT_US",
+    // #151/W6 coalescer — BOTH required, else inline SyncAll.
+    "KISEKI_RAFT_FSYNC_WINDOW_US",
+    "KISEKI_RAFT_FSYNC_BATCH",
+    // Chunk-device backing size; lets the bench size a per-node chunk
+    // store to its actual write volume instead of the 4 GiB default.
+    "KISEKI_CHUNK_DEVICE_BYTES",
+    // #217 group-commit A/B knobs — the strict arm (=0) must reach
+    // every spawned node or both arms measure the group-commit
+    // default (finding C-5a).
+    "KISEKI_SMALL_OBJECT_FLUSH_INTERVAL_MS",
+    "KISEKI_INTENT_FLUSH_INTERVAL_MS",
+    // #230/#253 committer drain levers — pipeline depth (0 = legacy
+    // serial drain) and the min-batch threshold for an additional
+    // in-flight round.
+    "KISEKI_COMMITTER_PIPELINE_DEPTH",
+    "KISEKI_COMMITTER_MIN_PIPELINE_BATCH",
+    // #228 fan levers — targeted-topup per-candidate window and the
+    // aux-mux connection count; #231 hydrator window.
+    "KISEKI_INTENT_TOPUP_TIMEOUT_MS",
+    "KISEKI_AUX_MUX_CONNS_PER_PEER",
+    "KISEKI_HYDRATOR_BATCH",
+];
+
 /// Single-node `kiseki-server` spawn for the cluster harness. Same
 /// env wiring as `cluster_harness::spawn_with_env` from BDD plus the
 /// profile-specific bits: `KISEKI_NATIVE_TCP_ADDR` (for
@@ -879,38 +930,9 @@ fn spawn_cluster_node(
     // mirrors ProfileServer's passthrough. dhat lands a per-node
     // suffix the same way pprof does, but the server uses the literal
     // path so we hand it a {base}.node{i} variant when set.
-    for var in [
-        "DHAT_OUTPUT_FILE",
-        "KISEKI_OBSERVABILITY",
-        // ADR-047 escalation harness knob — every spawned node sees
-        // the same simulated outbound Raft RTT so cross-node traffic
-        // is delayed symmetrically. Same pass-through pattern as the
-        // single-node ProfileServer above.
-        "KISEKI_RAFT_FAKE_RTT_US",
-        // Chunk-device backing size; matches the ProfileServer
-        // forward list. Lets the bench size a per-node chunk store
-        // to its actual write volume instead of the 4 GiB default.
-        "KISEKI_CHUNK_DEVICE_BYTES",
-        // #217 group-commit A/B knobs — the strict arm (=0) must
-        // reach every spawned node or both arms measure the
-        // group-commit default (finding C-5a).
-        "KISEKI_SMALL_OBJECT_FLUSH_INTERVAL_MS",
-        "KISEKI_INTENT_FLUSH_INTERVAL_MS",
-        // #230/#253 committer drain levers — pipeline depth (0 =
-        // legacy serial drain) and the min-batch threshold for an
-        // additional in-flight round. Forwarded so A/B cells can
-        // sweep the submission policy without a recompile.
-        "KISEKI_COMMITTER_PIPELINE_DEPTH",
-        "KISEKI_COMMITTER_MIN_PIPELINE_BATCH",
-        // #228 fan levers — the targeted-topup per-candidate window
-        // and the aux-mux connection count; #231 hydrator window.
-        // Forwarded for the same A/B-without-recompile reason.
-        "KISEKI_INTENT_TOPUP_TIMEOUT_MS",
-        "KISEKI_AUX_MUX_CONNS_PER_PEER",
-        "KISEKI_HYDRATOR_BATCH",
-    ] {
+    for var in CLUSTER_NODE_FORWARDED_ENV {
         if let Ok(v) = std::env::var(var) {
-            if var == "DHAT_OUTPUT_FILE" {
+            if *var == "DHAT_OUTPUT_FILE" {
                 cmd.env(var, format!("{v}.node{node_id}"));
             } else {
                 cmd.env(var, v);

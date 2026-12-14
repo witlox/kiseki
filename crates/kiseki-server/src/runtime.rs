@@ -637,7 +637,7 @@ pub async fn run_main(
         // In-memory: use a process-scoped tempdir for both the
         // keyspace and the file-based node identity. Ephemeral by
         // design.
-        let tmp = std::env::temp_dir().join(format!("kiseki-keys-{}", std::process::id()));
+        let tmp = kiseki_common::tmp_root().join(format!("kiseki-keys-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).ok();
         let identity = kiseki_keymanager::node_identity::FileIdentitySource::new(
             tmp.join("node-identity.key"),
@@ -1110,7 +1110,15 @@ pub async fn run_main(
             .and_then(|s| s.parse::<u64>().ok());
         let log_path = dir.join("raft").join("log");
         let store = if raft_flush_interval_ms.is_some() {
-            kiseki_log::persistent_store::PersistentShardStore::open_eventual(&log_path).await
+            // #151/W6 barrier metrics are attached only on this arm:
+            // the `open` arm fsyncs inline per write, so there is no
+            // separate barrier to measure (see `fsync_barrier`'s
+            // `sync_per_write` branch).
+            kiseki_log::persistent_store::PersistentShardStore::open_eventual_with_metrics(
+                &log_path,
+                Some(Arc::clone(&metrics.raft_log)),
+            )
+            .await
         } else {
             kiseki_log::persistent_store::PersistentShardStore::open(&log_path).await
         }

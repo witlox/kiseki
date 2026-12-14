@@ -184,6 +184,17 @@ pub struct KisekiMetrics {
     /// `RaftRpcListener` via `with_metrics(...)`.
     pub raft_transport: std::sync::Arc<kiseki_raft::transport_metrics::RaftTransportMetrics>,
 
+    // --- Raft-log durability barrier (#151 W6) ---
+    /// 3 metrics covering entries-per-barrier, barrier duration and
+    /// barrier count by outcome. Wired into every per-shard
+    /// `FjallLogStore` via `PersistentShardStore::open_eventual_with_metrics`
+    /// when `KISEKI_RAFT_FLUSH_INTERVAL_MS` is set — i.e. whenever a
+    /// periodic barrier exists to measure. Filed as the first ask of
+    /// `specs/escalations/2026-12-14-raft-flush-interval-is-an-unmeasured-fixed-tax.md`,
+    /// which measured a 3.7× throughput swing on that knob and could
+    /// not attribute it because the barrier had no metrics at all.
+    pub raft_log: std::sync::Arc<kiseki_raft::log_metrics::RaftLogMetrics>,
+
     // --- Control-plane Raft (ADR-033 §4) ---
     /// 6 metrics covering control-plane submit count + duration,
     /// apply count, apply-hook duration, namespace gauge, and
@@ -655,6 +666,11 @@ impl KisekiMetrics {
                 .expect("raft transport metrics register"),
         );
 
+        let raft_log = std::sync::Arc::new(
+            kiseki_raft::log_metrics::RaftLogMetrics::register(&registry)
+                .expect("raft log metrics register"),
+        );
+
         let cluster_control = std::sync::Arc::new(
             crate::cluster_control::ClusterControlMetrics::register(&registry)
                 .expect("cluster-control metrics register"),
@@ -757,6 +773,7 @@ impl KisekiMetrics {
             crypto_shred_total,
             fabric,
             raft_transport,
+            raft_log,
             cluster_control,
             log,
             keymanager,

@@ -25,6 +25,7 @@ pub mod config;
 )]
 pub mod fjall_log_store;
 pub mod fsync_coalescer;
+pub mod log_metrics;
 pub mod log_store;
 pub mod mem_transport;
 pub mod membership;
