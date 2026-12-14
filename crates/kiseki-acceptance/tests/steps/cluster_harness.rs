@@ -271,7 +271,58 @@ impl ClusterHarness {
             .wait_for_quorum(Duration::from_secs(30))
             .await
             .map_err(|e| format!("cluster never elected a leader: {e}"))?;
+        cluster
+            .wait_for_data_path(Duration::from_secs(30))
+            .await
+            .map_err(|e| format!("cluster data path never came up: {e}"))?;
         Ok(cluster)
+    }
+
+    /// Wait until every node's data-path gRPC port accepts a TCP
+    /// connection.
+    ///
+    /// Without this a cluster could be "ready" with its data path
+    /// still unbound. `wait_for_admin` gates on the metrics/admin HTTP
+    /// port, which the server binds early
+    /// (`kiseki-server/src/runtime.rs:2729`), and `wait_for_quorum`
+    /// scrapes that same endpoint. Neither says anything about
+    /// `KISEKI_DATA_ADDR`, which tonic binds **last** — the
+    /// `router.serve_with_shutdown(cfg.data_addr, …)` at the very end
+    /// of `run_main` (`runtime.rs:3696`), after chunk-store
+    /// construction, the composition boot drain and every service
+    /// registration.
+    ///
+    /// The gap is a per-cluster-start race, and the harness is a lazy
+    /// process-level singleton, so it only ever hit the **first**
+    /// scenario whose Background dials that port
+    /// (`native-gateway.feature:20` →
+    /// `native_gateway.rs:given_native_client_configured`, a single
+    /// `Endpoint::connect()` with no retry). Observed as a 1-in-29
+    /// `connect: transport error` on the same scenario every time,
+    /// in a Tier 1 `@smoke` step — i.e. merge-blocking in `ci.yml`.
+    ///
+    /// A TCP accept is the right signal: tonic binds and serves in one
+    /// step, so a socket that accepts has the services behind it.
+    async fn wait_for_data_path(&self, deadline: Duration) -> Result<(), String> {
+        let stop = Instant::now() + deadline;
+        for node in self.nodes.values() {
+            let addr = format!("127.0.0.1:{}", node.ports.grpc_data);
+            loop {
+                if tokio::net::TcpStream::connect(&addr).await.is_ok() {
+                    break;
+                }
+                if Instant::now() >= stop {
+                    return Err(format!(
+                        "node-{} data-path port {addr} never accepted a connection \
+                         within {deadline:?}{}",
+                        node.node_id,
+                        log_hint(node),
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        Ok(())
     }
 
     /// Borrow a node by id (panics if unknown — scenarios pass ids 1..=3).
@@ -311,7 +362,10 @@ impl ClusterHarness {
     /// and data dir. The new child rejoins via the existing peer config.
     pub async fn restart_node(&mut self, id: u64) -> Result<(), String> {
         self.restart_node_inner(id).await?;
-        self.wait_for_quorum(Duration::from_secs(30)).await
+        self.wait_for_quorum(Duration::from_secs(30)).await?;
+        // A restarted child rebinds its data path just as late as a
+        // fresh one — see `wait_for_data_path`.
+        self.wait_for_data_path(Duration::from_secs(30)).await
     }
 
     /// Restart a batch of previously-killed nodes. Spawns each child
@@ -324,7 +378,8 @@ impl ClusterHarness {
         for id in ids {
             self.restart_node_inner(*id).await?;
         }
-        self.wait_for_quorum(Duration::from_secs(30)).await
+        self.wait_for_quorum(Duration::from_secs(30)).await?;
+        self.wait_for_data_path(Duration::from_secs(30)).await
     }
 
     async fn restart_node_inner(&mut self, id: u64) -> Result<(), String> {

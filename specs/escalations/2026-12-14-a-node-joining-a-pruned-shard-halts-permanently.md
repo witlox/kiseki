@@ -1,0 +1,222 @@
+# A node joining a shard whose deltas have been pruned halts permanently — the composition store is the post-prune record, and there is no way to obtain one
+
+**Date:** 2026-12-14
+**HEAD:** `5ee3a0b3` (`docs/write-envelope-and-fs-escalation`)
+**Asked of:** architect — arising from "can the snapshot carry the
+materialised composition index instead of a parallel fjall store, so
+there is one mechanism fewer?"
+**Stance:** adversary. Every code claim is cited by file and line. The
+answer to the question asked is **no** (§2); the investigation found an
+unrelated defect on the way (§3), which is the reason this file exists.
+
+**§2 carries a correction block that retracts two claims from this
+file's first revision** — "`read_deltas` has exactly one production
+caller" and "`register_consumer`/`advance_watermark` have zero". Both
+were false, both were mine, and the corrected count turns up a second
+defect (§2, "A second gap"). Read that block before reusing any call-site
+count from here. §1 and §3 never depended on those numbers and are
+unchanged.
+
+## Cross-references
+
+- `specs/architecture/adr/040-persistent-metadata-stores.md` — the ADR
+  that establishes `CompositionStore` as a durable store. §D7 rejects
+  leader write-through.
+- `specs/invariants.md` I-CP5 / I-CP5b — the compaction-gap halt.
+- `specs/implementation/enforcement-parity.md` — the programme this sits
+  under (Specified ≠ Proven ≠ Enforced).
+- Commits `6e4d0e6e` (made the index non-durable) and `5ee3a0b3`
+  (reverted it, with the constraint test-pinned). The revert's reasoning
+  is §1 here.
+
+---
+
+## 1. Settled: the composition index cannot be made non-durable
+
+`prune_deltas_below_gc_boundary`
+(`crates/kiseki-log/src/raft/state_machine.rs:799`) ends in
+`self.deltas.drain(..cut)` (`:838`). `snapshot_bytes` (`:854`)
+serialises that **same `Vec`**. So a pruned delta is gone from the
+snapshot too — there is no second copy anywhere in `kiseki-log`.
+
+A composition index held only in memory therefore cannot be rebuilt
+below the prune boundary. Pinned by
+`kiseki_composition::hydrator::tests::boot_rebuild_cannot_restore_a_pruned_shard_and_says_so`.
+
+**The store's durability is what licenses pruning.** It is not a
+redundant copy of the log; it is the materialised state that outlives
+the log's bounded window.
+
+## 2. The question asked: move the record into the snapshot — no
+
+The hypothesis was that if the snapshot carried the materialised index
+rather than raw deltas, the separate store would be redundant and
+pruning would stay safe by construction.
+
+> **Correction (same day, after review).** The first revision of this
+> section claimed the obstacle was not real, on the strength of
+> "`read_deltas` has exactly one production caller" and "the `LogOps`
+> `register_consumer`/`advance_watermark` have zero". **Both claims
+> were false.** They came from a `grep -v "mod tests"` filter that
+> excludes `tests/` directories but *not* `#[cfg(test)]` modules inside
+> `src/` files — so test call sites in `store.rs`, `persistent_store.rs`
+> and `raft_store.rs` were miscounted as absent while production ones
+> were missed. The corrected method compares each call site's line
+> number against its own file's test-module start. The §2 **verdict**
+> below is unaffected — it never depended on those counts — but the
+> evidence paragraph did, and this is what it should have said.
+
+**The obstacle I expected is real.** Production `read_deltas` callers,
+excluding forwarding wrappers (`instrumented.rs`, `persistent_store.rs`,
+`grpc.rs`):
+
+- `kiseki-composition/src/hydrator.rs:346` — the composition hydrator.
+- **`kiseki-view/src/stream_processor.rs:153` — the view stream
+  processor**, the very consumer I claimed did not exist. It is live:
+  `runtime.rs:3037` spawns it on a 100 ms loop.
+- `kiseki-log/src/auto_split.rs:153` and `merge.rs:185`, `:196` —
+  split/merge redistribution. (Split *also* has a pruned-boundary
+  refusal, `storage_admin.rs:3733`; "it refuses instead of reading" was
+  the wrong way to put it — it does both.)
+- `kiseki-log/src/raft_shard_store.rs:2046`, `:2365`.
+
+And `register_consumer`/`advance_watermark` have **ten** production call
+sites, including `raft_shard_store.rs:1537` (the hydrator watermark
+round) and `web/api.rs:1038`.
+
+So the snapshot's `deltas` field does **not** serve one consumer, and
+the swap would have been an addition, not a swap.
+
+### A second gap, found by the correction
+
+The view stream processor reads deltas in production but **does not
+register a log consumer watermark**. Its `advance_watermark`
+(`stream_processor.rs:185`) is the *`ViewStore`'s* — `(view_id,
+position, now_ms)` — not the log's `ConsumerWatermarks`
+`(shard_id, consumer, position)`. Nothing in `runtime.rs:3025-3052`
+registers one on its behalf.
+
+`gc_boundary()` is the min across *log* consumers
+(`watermark.rs:54-56`), so **it does not account for the view stream
+processor at all**, and pruning can outrun it.
+
+It also has no gap detection. The hydrator halts when
+`deltas.first().sequence > from` (`hydrator.rs:368`); the stream
+processor's loop (`:153-160`) checks only `is_empty()`, so a pruned
+prefix is **silently skipped** and the watermark advances past it — no
+halt, no warning, strictly weaker than the hydrator.
+
+Impact today is limited, not absent: the production wiring builds the
+processor via `TrackedStreamProcessor::new`, which binds `NoopHandler`
+(`stream_processor.rs:89`), so the deltas are read and dropped. The
+defect is latent until a real `DeltaHandler` is wired — at which point a
+view can silently miss a pruned range.
+
+**The actual blocker is bounded vs unbounded.** The delta window is
+bounded by the prune boundary. The materialised index is O(objects in
+the shard's namespaces). And snapshots are whole-blob, in memory, on
+both sides:
+
+- `snapshot_bytes(&self) -> io::Result<Vec<u8>>` (`:854`)
+- `install_snapshot` → `postcard::from_bytes(&data)` (`:1261`)
+- no chunking, streaming or partial-snapshot path anywhere in
+  `state_machine.rs`
+
+Moving the index into the snapshot converts a bounded transfer into one
+that scales with object count, per shard, resident on leader and
+follower. That is the structural reason the two are separate, and it
+**reinforces** §1 rather than overturning it: the log is a bounded
+recent window, the composition store is the unbounded materialised set.
+They answer different questions.
+
+**Recommendation: close this line.** Six-to-three is not available by
+merging these two.
+
+## 3. The defect: a joining node halts, permanently, and nothing clears it
+
+Found while establishing §2. This is independent of §1 and §2 and is
+the part that needs a decision.
+
+The composition store is the post-prune record **for a node that was
+present while those deltas were live**. A node that was not present
+cannot obtain one. The chain:
+
+1. A fresh node's composition store is empty, so its hydrator seeds
+   `last_applied_cache` from
+   `last_applied_seq(shard_id).unwrap_or(SequenceNumber(0))`
+   (`hydrator.rs:246-254`) — it starts at 0.
+2. It polls from seq 1. The first visible delta is at the prune
+   boundary.
+3. `first.header.sequence.0 > from.0` → `enter_halt_mode`
+   (`hydrator.rs:368`).
+4. **Nothing clears a halt.** There is no `clear_halt`, `unhalt` or
+   halt-reset anywhere in the workspace. The metric help text states
+   the intent: *"Latches; operator clears."*
+   (`kiseki-composition/src/metrics.rs:150`). The flag is durable
+   (`persistent/fjall.rs:628`, `:758`).
+5. `install_snapshot` restores `inner.watermarks` from the snapshot
+   (`state_machine.rs:1315-1319`) but populates **no** composition
+   state. The follower inherits the boundary without the materialised
+   state beneath it.
+
+There is no seeding path. `kiseki-chunk-cluster/src/scrub.rs` contains
+**zero** occurrences of "composition" — the under-replication scrub
+covers chunks, not compositions. (`runtime.rs`'s remark that "Raft
+re-replicates lost compositions via the under-replication scrub on
+restart" should be read as covering chunk data; it does not describe a
+composition-index recovery path, and I over-read it in `6e4d0e6e`'s
+commit message.)
+
+### Blast radius is bounded, by accident
+
+A halted node's reported position freezes. `gc_boundary()` is the min
+across consumers (`kiseki-log/src/watermark.rs:54-56`), and
+`advance_hydrator_watermark_round` skips the round entirely unless
+**every** voter reports (`raft_shard_store.rs:1505-1525`), warning
+*"delta pruning (I-L4) is stalled until every voter reports"*. So the
+first halt pins the boundary and stops further pruning cluster-wide.
+
+That caps the damage but is not a fix: the halted node still serves 503
+on lookup-miss for that shard until an operator intervenes, and the
+cluster stops reclaiming log space meanwhile.
+
+### What I did not run
+
+I did not stand up a multi-node cluster, prune a shard, and then join a
+new node. The chain above is read from code, and every link is cited,
+but the end-to-end reachability is **inferred, not observed**. The
+reachability linchpin is that a joining node registers hydrators for
+every shard the control-plane state machine knows about — which is
+`hydrator_registry.rs`'s own documented behaviour, not something I
+exercised. Treat §3 as a strong code-level argument awaiting a test,
+and write that test before acting on it.
+
+## 4. Asks
+
+1. **Is a node joining a pruned shard a supported operation?** If yes,
+   §3 is a P1 correctness gap and needs a seeding path (snapshot-side
+   index transfer for the *joining* case only, or a peer-to-peer
+   composition-store copy, or a documented operator procedure). If no,
+   say so in ADR-040 and in `docs/operations/`, because nothing
+   currently says it.
+2. **Should the halt latch be clearable?** "Latches; operator clears"
+   describes intent, but no mechanism exists to clear it — not a CLI
+   verb, not an admin RPC. Either build one or stop claiming it.
+3. **Does I-CP5b's 503-on-lookup-miss cover a permanently halted
+   shard?** It is written for a transient gap. A latch with no release
+   is not transient.
+4. **Should the view stream processor hold the GC boundary?** It reads
+   deltas in production but registers no log consumer watermark, so
+   `gc_boundary()` ignores it and pruning can outrun it. Either register
+   it as a consumer (then the convoy covers it, at the cost of one more
+   voice that can stall pruning) or state explicitly that views are
+   best-effort and may miss a pruned prefix.
+5. **Should the stream processor detect compaction gaps?** The hydrator
+   halts on `deltas.first().sequence > from`; the stream processor
+   checks only `is_empty()` and silently advances past a pruned range.
+   `NoopHandler` masks this today — it becomes real the moment a
+   `DeltaHandler` is wired.
+6. Record the production delta-consumer set somewhere durable. It is
+   load-bearing for any change to snapshot contents, and establishing
+   it took a corrected grep method (see §2's correction note) — the
+   naive one gets it wrong in both directions.

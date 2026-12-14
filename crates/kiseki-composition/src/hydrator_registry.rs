@@ -20,9 +20,30 @@
 //! the bootstrap shard and the apply hook re-fires for every shard the
 //! control-plane state machine knows about (apply hooks run on replay
 //! through snapshot install + tail catch-up, so the same shard set
-//! gets re-registered). Per-shard `last_applied_seq` in
-//! `CompositionStorage` survives restart, so re-registration does not
-//! cause a full log replay.
+//! gets re-registered).
+//!
+//! Per-shard `last_applied_seq` in `CompositionStorage` survives
+//! restart, so re-registration does not cause a full log replay.
+//!
+//! The backlog is usually small, but it is not always empty — a node
+//! that was down while peers took writes resumes behind the tip, and
+//! until it catches up that node answers 404 for objects that exist
+//! elsewhere. [`HydratorRegistry::rebuild_blocking`] drains every
+//! known shard inline, before the protocol listeners bind, so the
+//! window is unobservable; [`HydratorRegistry::register`]'s background
+//! loops then resume from where the drain finished.
+//!
+//! **Why the index is still persisted at all.** It looks like pure
+//! derived state, and a rebuild-from-log would delete both the F3
+//! fsync and the shared-journal contention between per-shard
+//! hydrators. Delta pruning is what stops that:
+//! `prune_deltas_below_gc_boundary` drains `deltas`, and
+//! `snapshot_bytes` serialises that same `Vec`, so pruned deltas leave
+//! the snapshot too and a rebuild has nothing to replay below the
+//! boundary. See
+//! `hydrator::tests::boot_rebuild_cannot_restore_a_pruned_shard_and_says_so`.
+//! This store is the record that survives pruning, and it is what
+//! licenses pruning at all.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -157,11 +178,90 @@ impl HydratorRegistry {
         });
     }
 
+    /// Drain every listed shard to its log tip **inline**, before the
+    /// node serves traffic.
+    ///
+    /// This is the boot rebuild. It exists because a non-durable
+    /// composition index starts empty on every restart: `register`'s
+    /// background loop would catch up eventually, but until it did,
+    /// lookups would miss and the gateway would answer 404 for objects
+    /// that exist. Draining before the listeners bind means no caller
+    /// can observe the empty index.
+    ///
+    /// Cost is ~1.2 µs/delta, flat from 1k to 25k deltas — see
+    /// `hydrator::tests::measure_boot_rebuild_vs_durable_materialisation`
+    /// — so roughly 1.2 s per million resident deltas. That is the
+    /// whole price of dropping the durable index, and it is 4-5x
+    /// cheaper *per delta* than the durable write it replaces.
+    ///
+    /// Composes with [`HydratorRegistry::register`] rather than
+    /// replacing it: both resume from the backend's
+    /// `last_applied_seq`, so a shard drained here continues from
+    /// where this stopped. Harmless against a durable backend — it
+    /// simply finds nothing to apply.
+    ///
+    /// A shard that halts on a compaction gap stops contributing
+    /// (`poll` returns 0) and is reported in `halted`, so a gap cannot
+    /// wedge boot.
+    pub async fn rebuild_blocking(&self, shards: &[ShardId]) -> RebuildReport {
+        let started = std::time::Instant::now();
+        let mut report = RebuildReport {
+            shards: shards.len(),
+            deltas_applied: 0,
+            halted: Vec::new(),
+            elapsed: std::time::Duration::ZERO,
+        };
+        for &shard_id in shards {
+            let mut hydrator = CompositionHydrator::new(Arc::clone(&self.compositions), shard_id);
+            if let Some(m) = self.metrics.clone() {
+                hydrator = hydrator.with_metrics(m);
+            }
+            if let Some(w) = self.batch_window {
+                hydrator = hydrator.with_batch_window(w);
+            }
+            loop {
+                let applied = hydrator.poll(self.log.as_ref()).await;
+                if applied == 0 {
+                    break;
+                }
+                report.deltas_applied += applied;
+            }
+            // Same I-L4 report the background loop makes, so the
+            // leader's watermark gather sees this node's rebuilt
+            // position immediately rather than one poll interval late.
+            self.log
+                .report_consumer_position(shard_id, HYDRATOR_CONSUMER, hydrator.last_applied());
+            if self
+                .compositions
+                .with_storage_locked(|s| s.halted(shard_id).unwrap_or(false))
+            {
+                report.halted.push(shard_id);
+            }
+        }
+        report.elapsed = started.elapsed();
+        report
+    }
+
     /// Number of shards currently registered (test/observability helper).
     #[must_use]
     pub fn active_count(&self) -> usize {
         self.active.lock().len()
     }
+}
+
+/// What [`HydratorRegistry::rebuild_blocking`] cost, for the boot log.
+#[derive(Debug, Clone)]
+pub struct RebuildReport {
+    /// Shards drained.
+    pub shards: usize,
+    /// Deltas materialised into the index.
+    pub deltas_applied: u64,
+    /// Shards that ended the drain halted on a compaction gap. These
+    /// serve 503 on lookup-miss rather than 404 (I-CP5b), so boot
+    /// proceeds instead of wedging.
+    pub halted: Vec<ShardId>,
+    /// Wall time for the whole drain.
+    pub elapsed: std::time::Duration,
 }
 
 #[cfg(test)]
@@ -394,6 +494,80 @@ mod tests {
     /// backlog tip, every reported position carries `last_applied`
     /// (monotonic, ≤ tip), and the report reaches the underlying
     /// store's watermark machinery.
+    /// D1's load-bearing claim: an index that is **not** persisted
+    /// comes back intact from the delta log alone.
+    ///
+    /// Simulates a restart — the index is thrown away and a fresh,
+    /// empty one is built over the *same* log — then runs the boot
+    /// rebuild and checks every composition is back. If this test
+    /// fails, dropping the durable composition store loses data, and
+    /// the whole "composition is derived state" premise is wrong.
+    #[tokio::test]
+    async fn boot_rebuild_restores_a_lost_index_from_the_log_alone() {
+        const N: u64 = 64;
+        let (log, shard_id) = fresh_log();
+        append_creates(&log, shard_id, N, 0).await;
+        let log_ops = Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>;
+
+        // Steady state: the index is materialised and complete.
+        let before = fresh_store_with_default_ns();
+        let first = HydratorRegistry::new(Arc::clone(&before), Arc::clone(&log_ops), None)
+            .rebuild_blocking(&[shard_id])
+            .await;
+        assert_eq!(first.deltas_applied, N);
+        assert_eq!(before.count().unwrap(), N);
+        drop(before);
+
+        // Restart: a brand-new, empty index over the same durable log.
+        let after = fresh_store_with_default_ns();
+        assert_eq!(after.count().unwrap(), 0, "a fresh index starts empty");
+
+        let report = HydratorRegistry::new(Arc::clone(&after), Arc::clone(&log_ops), None)
+            .rebuild_blocking(&[shard_id])
+            .await;
+
+        assert_eq!(report.shards, 1);
+        assert_eq!(report.deltas_applied, N, "rebuild replayed every delta");
+        assert!(report.halted.is_empty(), "no halt on a gapless log");
+        assert_eq!(after.count().unwrap(), N, "index fully restored");
+
+        // Counted is not the same as present — check each one.
+        for i in 0..N {
+            let id = CompositionId(uuid::Uuid::from_u128(u128::from(i) + 1));
+            let got = after
+                .with_storage_locked(|s| s.get(id))
+                .unwrap_or_else(|e| panic!("composition {i} errored after rebuild: {e}"))
+                .unwrap_or_else(|| panic!("composition {i} missing after rebuild"));
+            assert_eq!(
+                got.namespace_id,
+                NamespaceId(uuid::Uuid::from_u128(TEST_NS)),
+                "composition {i} rebuilt into the wrong namespace",
+            );
+        }
+    }
+
+    /// The rebuild runs before the background poll loops start, and
+    /// both resume from the backend's `last_applied_seq`. A second
+    /// drain must therefore apply nothing — otherwise registering
+    /// after a rebuild would replay the whole log a second time.
+    #[tokio::test]
+    async fn boot_rebuild_is_a_no_op_once_the_index_is_current() {
+        const N: u64 = 16;
+        let (log, shard_id) = fresh_log();
+        append_creates(&log, shard_id, N, 0).await;
+        let log_ops = Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>;
+        let store = fresh_store_with_default_ns();
+        let registry = HydratorRegistry::new(Arc::clone(&store), Arc::clone(&log_ops), None);
+
+        assert_eq!(
+            registry.rebuild_blocking(&[shard_id]).await.deltas_applied,
+            N
+        );
+        let second = registry.rebuild_blocking(&[shard_id]).await;
+        assert_eq!(second.deltas_applied, 0, "second drain re-applied deltas");
+        assert_eq!(store.count().unwrap(), N, "index unchanged by the no-op");
+    }
+
     #[tokio::test]
     async fn poll_loop_reports_last_applied_through_local_seam() {
         let store = fresh_store_with_default_ns();

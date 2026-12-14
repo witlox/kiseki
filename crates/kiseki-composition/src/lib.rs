@@ -35,6 +35,6 @@ pub use composition::{
 };
 pub use error::CompositionError;
 pub use hydrator::CompositionHydrator;
-pub use hydrator_registry::HydratorRegistry;
+pub use hydrator_registry::{HydratorRegistry, RebuildReport};
 pub use multipart::{MultipartState, MultipartUpload};
 pub use namespace::{ComplianceTag, Namespace};

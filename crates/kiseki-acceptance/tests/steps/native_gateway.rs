@@ -207,9 +207,23 @@ async fn given_namespace_registered(w: &mut KisekiWorld, namespace: String, tena
 }
 
 #[given("the cluster's data-path gRPC port serves GatewayDataService")]
-async fn given_native_service_running(_w: &mut KisekiWorld) {
+async fn given_native_service_running(w: &mut KisekiWorld) {
     // Phase 4 wires the service unconditionally when the data path
-    // comes up. Witness step.
+    // comes up, so there is nothing to assert about *which* services
+    // are registered. What this step CAN check — and used to claim
+    // without checking — is that the port is actually accepting.
+    //
+    // It was a bare witness, and that is how a 1-in-29 `connect:
+    // transport error` in the next step went unexplained: the harness
+    // gates readiness on the admin HTTP port, while tonic binds
+    // KISEKI_DATA_ADDR last (`runtime.rs:3696`). The real fix is
+    // `ClusterHarness::wait_for_data_path`; this assertion is the
+    // cheap local guard that keeps the step honest about its own text.
+    let addr = format!("127.0.0.1:{}", data_port(w));
+    assert!(
+        tokio::net::TcpStream::connect(&addr).await.is_ok(),
+        "data-path gRPC port {addr} is not accepting connections",
+    );
 }
 
 #[given(

@@ -2041,6 +2041,26 @@ pub async fn run_main(
     // can stat the on-disk footprint; None when the composition store
     // is in-memory.
     let mut comp_store_path: Option<std::path::PathBuf> = None;
+    // The composition index looks like pure derived state — the Raft
+    // log is authoritative and the scrub note above says lost
+    // compositions re-replicate. It is tempting to hold it in memory
+    // and rebuild it at boot, deleting the F3 fsync and the ~9
+    // per-shard hydrators that share one fjall journal mutex (the
+    // shape ADR-049 I-DI12 names as losing ~5x under concurrent
+    // writers).
+    //
+    // **That does not work, and the reason is delta pruning.**
+    // `prune_deltas_below_gc_boundary`
+    // (`kiseki-log/src/raft/state_machine.rs:799`) does
+    // `self.deltas.drain(..cut)`, and `snapshot_bytes` serialises that
+    // same `Vec` — so pruned deltas leave the snapshot too. A rebuild
+    // has nothing to replay below the boundary, halts (I-CP5b), and
+    // those compositions are unrecoverable. Pinned by
+    // `kiseki_composition::hydrator::tests::boot_rebuild_cannot_restore_a_pruned_shard_and_says_so`.
+    //
+    // So this store's durability is load-bearing: it is the record
+    // that survives pruning, and it is what licenses pruning at all.
+    // It can be made cheaper (group commit, below) but not deleted.
     // `comp_flusher_for_fsync` declared at the runtime scope above
     // (before chunk-store construction) so both the chunk and
     // composition sections can populate it for the gateway
@@ -3058,34 +3078,89 @@ pub async fn run_main(
             hyd_log,
             Some(hyd_metrics),
         ));
-        // Pre-register the bootstrap shard so its hydrator starts
-        // immediately, before any control-plane CreateNamespace
-        // commits land.
-        registry.register(bootstrap_shard);
-        // Hand the registry to the cluster-control apply hook so
-        // every subsequent shard creation also registers a hydrator.
-        if let Some(hook) = apply_hook_for_registry.as_ref() {
-            hook.attach_hydrator_registry(Arc::clone(&registry));
-        }
+        // Collect the shard set FIRST, hydrate nothing yet. The boot
+        // rebuild below must finish before any background poll loop
+        // starts: two hydrators on one shard share the backend's
+        // `last_applied_seq`, so running them concurrently re-applies
+        // the same deltas. Applies are idempotent, so this is waste
+        // rather than corruption — but it also makes the rebuild's
+        // completion unobservable, which is the point of doing it
+        // inline.
+        let mut boot_shards: Vec<kiseki_common::ids::ShardId> = vec![bootstrap_shard];
         // GH #192 (hydrator half): a restart's control-plane log
         // replay can fire `on_create_namespace` BEFORE the attach
-        // above — the hook's registry `OnceLock` was empty, so those
+        // below — the hook's registry `OnceLock` was empty, so those
         // shards' Raft groups exist but have no hydrator poll loop
         // (followers would silently stop installing Create deltas
         // for tenant namespaces). Drain the state machine's current
-        // namespace set and register every known shard. Idempotent
+        // namespace set and collect every known shard. Idempotent
         // and concurrency-safe against applies racing this pass.
         // The namespace registrar half already drained right after
         // gateway construction; re-running it here is a no-op.
         if let Some(ctrl_store) = cluster_control_store.as_ref() {
             ctrl_store
                 .rehydrate_gateway_namespaces(gw_namespace_registrar.as_ref(), |shard_id| {
-                    registry.register(shard_id);
+                    boot_shards.push(shard_id);
                 })
                 .await;
         }
+        boot_shards.sort_unstable_by_key(|s| s.0);
+        boot_shards.dedup();
+
+        // Drain each shard to its tip BEFORE the protocol listeners
+        // bind, instead of letting the background loops catch up
+        // asynchronously.
+        //
+        // This closes the other half of GH #192: re-registering a
+        // shard on restart resumes from durable `last_applied_seq`, so
+        // the backlog is usually small — but it is not always empty (a
+        // node that was down while peers took writes resumes behind
+        // the tip), and until it drains this node answers 404 for
+        // objects that exist elsewhere in the cluster. Draining inline
+        // makes that window unobservable.
+        //
+        // Cheap: ~1.2 µs/delta, and nothing at all when already
+        // current — see
+        // `kiseki_composition::hydrator::tests::measure_boot_rebuild_vs_durable_materialisation`
+        // and `boot_rebuild_is_a_no_op_once_the_index_is_current`.
+        let rebuild = registry.rebuild_blocking(&boot_shards).await;
+        if rebuild.halted.is_empty() {
+            tracing::info!(
+                shards = rebuild.shards,
+                deltas = rebuild.deltas_applied,
+                elapsed_ms = rebuild.elapsed.as_millis(),
+                "composition index rebuilt from the delta log",
+            );
+        } else {
+            // A halted shard serves 503 on lookup-miss rather than 404
+            // (I-CP5b), so boot proceeds rather than wedging — but the
+            // index for that shard is incomplete and an operator needs
+            // to know.
+            tracing::error!(
+                shards = rebuild.shards,
+                deltas = rebuild.deltas_applied,
+                elapsed_ms = rebuild.elapsed.as_millis(),
+                halted = ?rebuild.halted.iter().map(|s| s.0).collect::<Vec<_>>(),
+                "composition index rebuild finished with halted shards — those \
+                 shards answer 503 on lookup-miss until the compaction gap is resolved",
+            );
+        }
+
+        // Now start the background poll loops, resuming from where the
+        // rebuild left each shard.
+        for shard_id in &boot_shards {
+            registry.register(*shard_id);
+        }
+        // Hand the registry to the cluster-control apply hook so
+        // every subsequent shard creation also registers a hydrator.
+        // Shards created after boot start empty, so they need no
+        // rebuild — the background loop is enough.
+        if let Some(hook) = apply_hook_for_registry.as_ref() {
+            hook.attach_hydrator_registry(Arc::clone(&registry));
+        }
         tracing::info!(
-            "composition hydrator registry spawned (bootstrap shard pre-registered; \
+            shards = boot_shards.len(),
+            "composition hydrator registry spawned (post-rebuild; \
              apply hook will register per-namespace shards)",
         );
     }

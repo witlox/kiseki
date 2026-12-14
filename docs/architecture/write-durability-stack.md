@@ -223,6 +223,43 @@ metadata fsync latency contend for entirely different device
 characteristics. When the intent tier has no pointer it falls back to
 `data_dir` (`boot_paths.rs:100`), which collapses the separation.
 
+**But only the mounts are separated, not their tuning.**
+`setup-raw-storage.sh:99-100` provisions both through **one**
+`provision_lvm_mount` function: identical `mkfs.ext4 -F -E
+lazy_itable_init=0,lazy_journal_init=0`, identical `-o noatime,discard`,
+identical `-I 64k` stripe, only the label differing. So `fast-meta` —
+which carries F1·F2·F3 — gets a filesystem tuned no differently from the
+payload store. Separate mounts do buy separate jbd2 journals, which is
+real; separate tuning was never applied. See
+[`2026-12-14-fast-meta-and-fast-small-get-identical-filesystems.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-14-fast-meta-and-fast-small-get-identical-filesystems.md).
+
+Note also that these four stores are not equivalent. The Raft log is
+authoritative; intent is pre-commit staging that ADR-047's LeaderSink
+would retire; chunk meta is node-local physical layout that must **not**
+be replicated.
+
+Composition is the interesting one, and an earlier revision of this
+paragraph got it wrong. It called the index "a materialised view the
+runtime already treats as rebuildable", citing `runtime.rs:2070-2072`
+(*"Raft re-replicates lost compositions via the under-replication scrub
+on restart"*). That was an over-read on two counts:
+`kiseki-chunk-cluster/src/scrub.rs` contains **zero** occurrences of
+"composition" — the under-replication scrub covers chunk data — and the
+index cannot in general be replayed from the log at all.
+`prune_deltas_below_gc_boundary` (`state_machine.rs:799`) drains
+`deltas`, and `snapshot_bytes` serialises that same `Vec`, so below the
+GC boundary there is nothing left to replay; a rebuild there halts
+(I-CP5b). Pinned by
+`kiseki_composition::hydrator::tests::boot_rebuild_cannot_restore_a_pruned_shard_and_says_so`.
+
+So the composition store's durability is **load-bearing**: it is the
+materialised state that outlives the log's bounded window, and it is
+what licenses pruning in the first place. The log is a bounded recent
+window; this store is the unbounded materialised set. See
+[`2026-12-14-a-node-joining-a-pruned-shard-halts-permanently.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-14-a-node-joining-a-pruned-shard-halts-permanently.md)
+for the case this still does **not** cover — a node that joins after
+pruning has advanced cannot obtain that record at all.
+
 ---
 
 ## Metadata is sharded across nodes, and converges within one
