@@ -69,14 +69,15 @@ real multi-node clusters via `ClusterHarness`
 binaries; in-memory stores remain in the single-node and domain step
 files, and Phase 18f found fabricated depth witnesses among them.
 
-Workspace tests: **2,841** in Tier 1, plus **29** `#[ignore = "slow:…"]`
+Workspace tests: **2,841** in Tier 1, plus **31** `#[ignore = "slow:…"]`
 added in Tier 2 (was 23 until 2026-12-13: `47d21d7` added the CPU and heap
 drain probes and demoted the load-sensitive journal-mutex contention gate
 out of Tier 1; then the shard-count scaling sweep and the demoted fsync
 amortisation probe — the latter failed CI at 4.70x against its own 4.0x
-bound). Measured 2026-12-13 by
+bound; then the 2026-12-14 boot-rebuild probe). Tier 1 measured
+2026-12-13, Tier 2 re-measured 2026-12-14 by
 `cargo nextest list --profile fast --workspace --exclude kiseki-acceptance
-| wc -l` (and `--profile slow --run-ignored=only` for the 28). The old
+| wc -l` (and `--profile slow --run-ignored=only` for the 31). The old
 "~1650" figure is retired. Largest contributors: `kiseki-gateway` **651**
 (363 unit + 288 across 17 RFC-contract integration binaries),
 `kiseki-server` **383** across three binaries, `kiseki-log` 274,

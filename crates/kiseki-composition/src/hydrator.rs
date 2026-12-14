@@ -1253,6 +1253,154 @@ mod tests {
         }
     }
 
+    /// Build a `CompositionStore` over an arbitrary backend, with the
+    /// probe's bootstrap namespace already registered. `stage_create`
+    /// `TransientSkip`s when the namespace is missing, so this has to
+    /// run before the first poll or every arm measures a skip loop.
+    fn probe_store(
+        storage: Box<dyn crate::persistent::CompositionStorage>,
+    ) -> Arc<CompositionStore> {
+        let store = CompositionStore::with_storage(storage);
+        store.add_namespace(Namespace {
+            id: NamespaceId(uuid::Uuid::from_u128(2)),
+            tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+            shard_id: ShardId(uuid::Uuid::from_u128(1)),
+            read_only: false,
+            versioning_enabled: false,
+            compliance_tags: Vec::new(),
+            tier_policy: Vec::new(),
+            size_band_pools: crate::namespace::NamespaceSizeBandPools::default(),
+        });
+        Arc::new(store)
+    }
+
+    /// Drain a hydrator to completion over `log`, returning wall time.
+    /// Only the drain is timed — delta construction happens before the
+    /// clock starts so the two arms are compared on materialisation
+    /// cost alone.
+    async fn drain_and_time(
+        store: &Arc<CompositionStore>,
+        log: &MemShardStore,
+        shard_id: ShardId,
+        n: u64,
+    ) -> std::time::Duration {
+        let mut hydrator = CompositionHydrator::new(Arc::clone(store), shard_id);
+        let started = std::time::Instant::now();
+        let mut applied = 0u64;
+        let mut polls = 0u64;
+        while applied < n {
+            applied += hydrator.poll(log).await;
+            polls += 1;
+            assert!(polls < n + 16, "stuck: {applied}/{n} after {polls} polls");
+        }
+        started.elapsed()
+    }
+
+    /// **Boot-rebuild gate (2026-12-14).** What does it cost to rebuild
+    /// the composition index from deltas with no durable store behind
+    /// it?
+    ///
+    /// The target shape is three mechanisms instead of six: Raft log +
+    /// snapshot (authoritative, durable), an in-memory composition
+    /// index (derived, rebuilt at boot), and the node-local chunk map.
+    /// Deleting the composition store's *durability* is what retires
+    /// the hydrator convoy — the leader-side watermark round
+    /// (`raft_shard_store.rs:1485-1555`), `report_consumer_position`,
+    /// halt-on-gap and the stuck-state retries all exist only because
+    /// a durable index can lag the log. If the index is rebuilt rather
+    /// than persisted, `prune_deltas_below_gc_boundary` cannot outrun
+    /// it and there is no lag to bound.
+    ///
+    /// The one cost that buys is **boot time**: the index must be
+    /// rebuilt from snapshot + log tail on every start instead of read
+    /// back from fjall. This probe measures that rebuild against the
+    /// durable path it would replace.
+    ///
+    /// - Arm A — `FjallStorage`: today's durable materialisation (F3).
+    /// - Arm B — `MemoryStorage`: the proposed in-memory rebuild.
+    ///
+    /// Read `B/A`: below 1.0 means the rebuild is cheaper than the
+    /// durable write it replaces, so boot pays less per delta than
+    /// steady state does. The decision input is **per-delta µs in arm
+    /// B** — multiply by the realistic post-prune delta count to get
+    /// the added boot time.
+    ///
+    /// **Ratios and scaling shape are the result; absolute
+    /// milliseconds are not** — same caveat as probe 4
+    /// (`kiseki-raft/tests/fsync_isolation.rs`). Asserts no bound.
+    #[tokio::test]
+    #[ignore = "slow: perf instrument — boot-rebuild cost vs the durable write it replaces. \
+                Prints the pair; asserts no bound."]
+    async fn measure_boot_rebuild_vs_durable_materialisation() {
+        let probe_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/probe-boot-rebuild");
+        let _ = std::fs::remove_dir_all(&probe_root);
+
+        println!();
+        println!("boot-rebuild cost: in-memory index vs durable fjall materialisation");
+        println!("arm A = FjallStorage (today, F3)   arm B = MemoryStorage (rebuild)");
+        println!();
+        println!(
+            "{:>8} {:>11} {:>11} {:>9} {:>14} {:>13}",
+            "deltas", "A wall ms", "B wall ms", "B/A", "B per-delta µs", "B deltas/s",
+        );
+
+        for &n in &[1_000u64, 5_000, 10_000, 25_000] {
+            // One log per size, shared by both arms: each hydrator
+            // tracks its own position, so both replay from seq 1.
+            let (log, shard_id) = fresh_log();
+            let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
+            for i in 0..n {
+                let comp_id = CompositionId(uuid::Uuid::from_u128(u128::from(i) + 1));
+                let name = format!("bench/boot-rebuild/obj-{i:08}");
+                let seq = PerspectiveSeq(kiseki_common::time::HybridLogicalClock {
+                    physical_ms: 1_700_000_000_000 + i,
+                    logical: 0,
+                    node_id: NodeId(3),
+                });
+                let payload = encode_composition_create_payload(
+                    comp_id,
+                    ns_id,
+                    65_536,
+                    Some(&name),
+                    &[],
+                    Some(seq),
+                );
+                append_create(&log, shard_id, payload, vec![ChunkId([7u8; 32])]).await;
+            }
+
+            let dir = probe_root.join(format!("n{n}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let fjall_store = probe_store(Box::new(
+                crate::persistent::FjallStorage::open(&dir).unwrap(),
+            ));
+            let a = drain_and_time(&fjall_store, &log, shard_id, n).await;
+
+            let mem_store = probe_store(Box::new(crate::persistent::MemoryStorage::default()));
+            let b = drain_and_time(&mem_store, &log, shard_id, n).await;
+
+            // Both arms must have materialised the same thing, or the
+            // comparison is between a drain and a skip loop.
+            assert_eq!(fjall_store.count().unwrap(), n, "arm A materialised {n}");
+            assert_eq!(mem_store.count().unwrap(), n, "arm B materialised {n}");
+
+            // Lossless: probe sizes are far below 2^32, and a bare
+            // `n as f64` trips `clippy::cast_precision_loss` for a
+            // non-const `u64` (the older probe escapes it only because
+            // its `N` is a `const`).
+            let n_f = f64::from(u32::try_from(n).expect("probe sizes fit in u32"));
+            println!(
+                "{:>8} {:>11.1} {:>11.1} {:>9.2} {:>14.2} {:>13.0}",
+                n,
+                a.as_secs_f64() * 1e3,
+                b.as_secs_f64() * 1e3,
+                b.as_secs_f64() / a.as_secs_f64(),
+                b.as_secs_f64() * 1e6 / n_f,
+                n_f / b.as_secs_f64(),
+            );
+        }
+    }
+
     #[tokio::test]
     async fn hydrator_installs_composition_from_create_delta() {
         let store = fresh_store_with_default_ns();
