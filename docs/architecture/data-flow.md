@@ -3,6 +3,10 @@
 This page describes the write, read, inline, and cross-node data paths
 through the Kiseki system.
 
+For the layers *below* this one — the storage engine, filesystem
+journal, block layer and device, and every point at which something
+calls `fsync` — see [Write Durability Stack](write-durability-stack.md).
+
 ---
 
 ## Write path
