@@ -101,17 +101,25 @@ fn sequence_precheck_from_env() -> bool {
 /// that a shard created after `open` gets the same configuration as the
 /// ones restored by `reload` — a shard opened with the wrong mode would
 /// have a silently different loss window.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct ShardDbConfig {
     /// `open_eventual` → `PersistMode::Buffer` + periodic flusher.
     eventual: bool,
+    /// #151/W6 barrier metrics, handed to every per-shard database so
+    /// a shard created after `open` is measured too. `None` leaves
+    /// the barrier unmeasured (the pre-2026-12-14 behaviour).
+    log_metrics: Option<Arc<kiseki_raft::log_metrics::RaftLogMetrics>>,
 }
 
 impl ShardDbConfig {
-    fn open(self, path: &Path) -> Result<FjallLogStore, LogError> {
+    fn open(&self, path: &Path) -> Result<FjallLogStore, LogError> {
         let store = FjallLogStore::open(path)
             .map_err(|e| LogError::StoreConstruction(format!("{}: {e}", path.display())))?;
-        Ok(store.with_eventual_durability(self.eventual))
+        let store = store.with_eventual_durability(self.eventual);
+        Ok(match self.log_metrics.clone() {
+            Some(m) => store.with_log_metrics(m),
+            None => store,
+        })
     }
 }
 
@@ -176,7 +184,14 @@ impl PersistentShardStore {
     /// the previous single-database layout, or if a shard database
     /// cannot be opened.
     pub async fn open(path: &Path) -> Result<Self, LogError> {
-        Self::open_with(path, ShardDbConfig { eventual: false }).await
+        Self::open_with(
+            path,
+            ShardDbConfig {
+                eventual: false,
+                log_metrics: None,
+            },
+        )
+        .await
     }
 
     /// Open in eventual-durability mode: writes commit with
@@ -193,7 +208,28 @@ impl PersistentShardStore {
     /// # Errors
     /// As [`Self::open`].
     pub async fn open_eventual(path: &Path) -> Result<Self, LogError> {
-        Self::open_with(path, ShardDbConfig { eventual: true }).await
+        Self::open_eventual_with_metrics(path, None).await
+    }
+
+    /// As [`Self::open_eventual`], but attaches the #151/W6 barrier
+    /// metrics to every per-shard database. This is the mode the
+    /// runtime uses when `KISEKI_RAFT_FLUSH_INTERVAL_MS` is set —
+    /// i.e. exactly when a periodic barrier exists to be measured.
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub async fn open_eventual_with_metrics(
+        path: &Path,
+        log_metrics: Option<Arc<kiseki_raft::log_metrics::RaftLogMetrics>>,
+    ) -> Result<Self, LogError> {
+        Self::open_with(
+            path,
+            ShardDbConfig {
+                eventual: true,
+                log_metrics,
+            },
+        )
+        .await
     }
 
     async fn open_with(path: &Path, db_config: ShardDbConfig) -> Result<Self, LogError> {

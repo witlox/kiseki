@@ -94,3 +94,83 @@ pub use metadata::{
     NodeDeviceInventory, PlacementPolicy, PolicyMode, TierCapacity, TierPolicy, WorkloadParams,
     PER_FILE_METADATA_FOOTPRINT_BYTES,
 };
+
+/// Root directory for ephemeral scratch state (in-memory-mode
+/// keyspaces, node identity, test fixtures).
+///
+/// Honours `KISEKI_TMP_DIR` first, then falls back to
+/// [`std::env::temp_dir`] (which itself honours `TMPDIR` on Unix).
+///
+/// The override exists because `/tmp` is not always usable: it is a
+/// quota'd tmpfs on some hosts, where writes fail with `EDQUOT`
+/// while `df` still reports free space, and it is memory-backed on
+/// most, which makes `fsync(2)` free and silently invalidates any
+/// durability measurement taken there.
+///
+/// A relative or empty value is ignored rather than resolved against
+/// the process CWD, which a server inherits from whoever launched it.
+#[must_use]
+pub fn tmp_root() -> std::path::PathBuf {
+    match std::env::var_os("KISEKI_TMP_DIR") {
+        Some(v) if !v.is_empty() && std::path::Path::new(&v).is_absolute() => {
+            std::path::PathBuf::from(v)
+        }
+        _ => std::env::temp_dir(),
+    }
+}
+
+#[cfg(test)]
+mod tmp_root_tests {
+    use std::sync::Mutex;
+
+    /// These mutate a process-global env var.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn with_var<T>(val: Option<&str>, f: impl FnOnce() -> T) -> T {
+        let _g = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = std::env::var_os("KISEKI_TMP_DIR");
+        match val {
+            Some(v) => std::env::set_var("KISEKI_TMP_DIR", v),
+            None => std::env::remove_var("KISEKI_TMP_DIR"),
+        }
+        let out = f();
+        match prev {
+            Some(p) => std::env::set_var("KISEKI_TMP_DIR", p),
+            None => std::env::remove_var("KISEKI_TMP_DIR"),
+        }
+        out
+    }
+
+    #[test]
+    fn an_absolute_override_is_honoured() {
+        with_var(Some("/var/tmp/kiseki-probe"), || {
+            assert_eq!(
+                super::tmp_root(),
+                std::path::PathBuf::from("/var/tmp/kiseki-probe")
+            );
+        });
+    }
+
+    #[test]
+    fn a_relative_override_is_ignored_not_resolved_against_cwd() {
+        with_var(Some("relative/path"), || {
+            assert_eq!(super::tmp_root(), std::env::temp_dir());
+        });
+    }
+
+    #[test]
+    fn an_empty_override_falls_back() {
+        with_var(Some(""), || {
+            assert_eq!(super::tmp_root(), std::env::temp_dir());
+        });
+    }
+
+    #[test]
+    fn no_override_falls_back_to_temp_dir() {
+        with_var(None, || {
+            assert_eq!(super::tmp_root(), std::env::temp_dir());
+        });
+    }
+}
