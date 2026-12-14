@@ -939,6 +939,35 @@ it saves. **W5's per-device recommendation should not be acted on.** The
 per-shard layout that landed in ADR-022 rev-6 is, on this evidence, the
 right end of the axis after all — for a reason neither it nor W5 stated.
 
+> **Measured 2026-12-14 — the reason, with numbers.** The above was
+> reached by reasoning from the `composition_record` binder. Probe 4
+> (`fsync_isolation.rs::shared_database_amortisation_under_concurrent_writers`)
+> now measures it directly, by running probe 1's two layouts with N
+> writer *threads* instead of one writer loop. The sign inverts:
+>
+> | N stores | sequential A/B | concurrent A/B |
+> |---:|---:|---:|
+> | 1 | 0.76× | 1.04× |
+> | 2 | 2.07× | **0.54×** |
+> | 4 | 4.16× | **0.32×** |
+> | 8 | **7.88×** (shared wins) | **0.20×** (shared loses ~5×) |
+>
+> At N=8: sequential A 39.50 ms vs B 5.01 ms (sharing 7.9× cheaper);
+> concurrent A 8.75 ms vs B 42.93 ms (sharing **4.9× dearer**). The
+> scaling shapes are unambiguous — concurrent layout A is near-flat
+> (5.69 → 8.75 ms for 1 → 8 writers, 1.54×) while concurrent layout B
+> is linear in N (5.47 → 42.93 ms, 7.85×), the signature of a
+> serialising journal mutex.
+>
+> So **both W5 and lever 3 are right about different regimes**, and
+> production is the loaded one. Probes 1-3 could not see this because
+> they drive both layouts from a single thread, so the mutex is never
+> contended — the blind spot was load-bearing and pointed the
+> recommendation the wrong way. Stand on the ratios and shapes, not the
+> absolute milliseconds: `one durable append` read 16.1 ms in this run
+> against 5.6 ms in the probe-1 run, 2.9× absolute variance even with
+> `min_of(3)`.
+
 That makes six redesigns aimed at an assumed mechanism, and the sixth is
 mine. The invariant across all of them: each was measured in isolation
 or in a profile, and the question "is this the longest pole on the

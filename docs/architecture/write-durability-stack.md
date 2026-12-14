@@ -105,8 +105,23 @@ flowchart TB
     B2 --> V1
 ```
 
-Thick edge `F2` is the dominant durability cost. Dotted edges are
-timer- or batch-amortised; solid is per-operation.
+Thick edge `F2` is the only durability point that scales with request
+rate. Dotted edges are timer- or batch-amortised.
+
+> **It is not therefore the dominant cost.** F2 sits in a
+> `tokio::try_join!` fan *parallel* to `chunks.write_chunk` and the
+> AppendEntries RTT, so shortening it does nothing while the other
+> branches are the same length. Measured on GCP 2026-06-01: enabling
+> the #151/W6 coalescer moved throughput **725 → 725 op/s (0 %)**, p99
+> −14 % tail-only
+> (`specs/performance/2026-06-01-gcp-w6-rejected.md`). The measured
+> binders are `intent_fan_inner` ≡ `pif.total` **12.0 ms** and
+> `composition_record` **13.5 ms**
+> (`specs/escalations/2026-08-27-write-path-to-half-read.md` §4) — the
+> latter being journal-mutex contention on the single shared
+> `SmallObjectStore` `Database`, not an fsync-count problem. An earlier
+> revision of this page called F2 "the dominant durability cost"; that
+> was wrong.
 
 ---
 
@@ -138,7 +153,7 @@ node **at zero load**.
 `KISEKI_INTENT_FLUSH_INTERVAL_MS=0` opts back into strict per-write
 fsync.
 
-### F2 — the Raft log, and why it dominates
+### F2 — the Raft log, the only load-scaling fsync
 
 The multi-node path takes `RaftShardStore` (`runtime.rs:861`), whose
 log store resolves as:
@@ -174,9 +189,13 @@ per node           = ÷ 6         = 11,100 appends/s
 | ~10 entries per round | ~1,110 |
 | plus F1 timer traffic | +~100 |
 
-So a WAL tier needs **thousands of `fdatasync`/s**, and the figure is
-dominated by F2 rather than by the cadence knobs. This is arithmetic
-from the config, not a measurement.
+So a WAL tier needs **thousands of `fdatasync`/s** of *capability*, and
+that requirement is set by F2 rather than by the cadence knobs. This is
+arithmetic from the config, not a measurement — and capability is not
+the same as it being the binding constraint. On the measured GCP
+profile it is not (see the note under the diagram); openraft batches
+entries per AppendEntries round, so the no-batching row above is an
+upper bound that production does not reach.
 
 ### Note: `KISEKI_RAFT_FLUSH_INTERVAL_MS` is inert here
 
@@ -205,6 +224,51 @@ characteristics. When the intent tier has no pointer it falls back to
 `data_dir` (`boot_paths.rs:100`), which collapses the separation.
 
 ---
+
+## Metadata is sharded across nodes, and converges within one
+
+The sharding stops one layer above the disk:
+
+| Store | Scope | Per node |
+|---|---|---|
+| Intent store (`FjallIntentStore`) | **per shard** | ~9 |
+| Raft log (`FjallRaftLogStore`) | **per shard** | ~9 |
+| **`SmallObjectStore`** (`runtime.rs:731`) | **per node** | **1** |
+| **Composition store** (`FjallStorage`, `runtime.rs:2076`) | **per node** | **1** |
+| Chunk meta (`fjall_meta.rs:76`) | per node | 1 |
+
+ADR-033 spreads 18 shards (6 nodes) over independent Raft groups with
+distributed leaders, so metadata genuinely is distributed *between*
+nodes. But every one of those shards funnels its applies back through
+one `SmallObjectStore`. `runtime.rs:720` states the consequence:
+
+> *"this store is hit once per inline PUT on the gateway ack path AND
+> per-entry in every hosted shard's Raft apply — all through one fjall
+> journal whose per-write `SyncAll` serialized the node."*
+
+**Measured penalty (2026-12-14, probe 4,
+`fsync_isolation.rs::shared_database_amortisation_under_concurrent_writers`).**
+Probe 1 drives both layouts from a single thread and concludes a shared
+`Database` amortises fsync. Re-running with N writer *threads* inverts
+the sign:
+
+| N stores | sequential A/B | concurrent A/B |
+|---:|---:|---:|
+| 1 | 0.76× | 1.04× |
+| 4 | 4.16× | **0.32×** |
+| 8 | **7.88×** shared wins | **0.20×** shared loses ~5× |
+
+Concurrent separate `Database`s are near-flat (5.69 → 8.75 ms for 1 → 8
+writers); one shared `Database` is linear in N (5.47 → 42.93 ms) — a
+serialising journal mutex. So sharing wins only with a single writer,
+and production is the loaded case. This is the `composition_record`
+13.5 ms binder, and the named unbuilt lever is **more** `Database`s —
+KV separation or sharding the `SmallObjectStore` (#267 verdict, #226
+audit lever 3).
+
+Ratios and scaling shapes are the result here; absolute milliseconds
+are not (`one durable append` read 16.1 ms in that run against 5.6 ms
+in probe 1's).
 
 ## Why layers 7–9 are not pass-through
 

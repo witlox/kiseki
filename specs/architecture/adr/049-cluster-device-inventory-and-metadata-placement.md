@@ -20,11 +20,15 @@ namespaces).
   spatial — `preferences` decides *where* a store lands, `capacity`
   decides *how big*. Nothing decided *how often it fsyncs*, so each
   store's flush cadence lives outside this ADR as a bare per-store
-  constant. Measurement (escalation
+  constant. A sweep (escalation
   `2026-12-14-raft-flush-interval-is-inert-in-multi-node.md` §3b)
-  priced that omission at **1.70×** write throughput on the intent
-  tier, and §3c showed the per-store knob multiplies by a shard count
-  nobody connects to fsync rate. Rev 6 adds `TierDurability` to
+  appeared to price that omission at 1.70× write throughput on the
+  intent tier; **that figure is retracted as within-noise — see §D4.6,
+  consequence 1.** What stands is §3c's structural point: the per-store
+  knob multiplies by a shard count nobody connects to fsync rate, and
+  the three cadence constants are anchored to nothing. Rev 6 is
+  justified by that **unquantified** gap, not by a measured gain.
+  Rev 6 adds `TierDurability` to
   `TierPolicy`, replaces the raw per-store interval with a
   **loss-window budget** plus a device-derived floor, requires the
   barrier be **batched and demand-driven** (§D4.6), adds a
@@ -922,14 +926,29 @@ all**: rev-2 §O4 / I-L5 fix the durability *point* (page cache on
 sit at 100 ms by mutual reference, none anchored to a device
 characteristic, a measurement, or a stated loss tolerance.
 
-Two consequences, both measured:
+Two consequences. The first was thought to be measured and **is not**;
+the second is arithmetic from the config and stands.
 
-1. **The default is not free.** Sweeping only
-   `KISEKI_INTENT_FLUSH_INTERVAL_MS` on a 3-node × 9-shard cluster
-   (64 KiB PUT, concurrency 16, 30 s/arm, 0 errors throughout):
-   `0` → 349.7 op/s, `100` → 882.9, `500` → 1132.3, `2000` → 1498.7
-   op/s. Monotonic, p99 improving with the interval, **not asymptotic
-   at 2000 ms**. The default costs 1.70× against 2000 ms.
+1. **The default's cost is UNMEASURED.** ⚠ *Retracted 2026-12-14.*
+   A sweep of `KISEKI_INTENT_FLUSH_INTERVAL_MS` on a 3-node × 9-shard
+   cluster (64 KiB PUT, concurrency 16, 30 s/arm, 0 errors) read
+   `0` → 349.7 op/s, `100` → 882.9, `500` → 1132.3, `2000` → 1498.7,
+   and this ADR originally priced the default at **1.70×** on that
+   basis.
+
+   **That figure is within measurement noise and must not be used.**
+   On the same host a byte-identical control arm later moved
+   **552.6 → 252.9 op/s — 2.19× with nothing changed**
+   (`specs/performance/2026-12-14-local-3node-raft-fsync-void.md`).
+   An error bar of 2.19× cannot resolve a 1.70× effect. The knob *does*
+   reach the spawned servers (`harness.rs:891` forwards it), so the
+   reading is not a plumbing artifact — it is simply unresolvable on a
+   host where three nodes, the client and the chunk devices share one
+   consumer SSD.
+
+   The cadence default may still be costly; nothing here shows it
+   either way. **Deciding it needs the `default` GCP profile** (Q39).
+   Nothing in this amendment should be read as quantifying the gain.
 2. **The knob is per-store; the cost is per-node × shards.** Each
    shard opens its own `FjallIntentStore` and its own flusher
    (`raft_shard_store.rs:831`). Under ADR-033
@@ -1108,12 +1127,27 @@ met; a device that cannot sustain `W` resolves via `PolicyMode`
 violation of this invariant.
 
 **I-DI12 (batched barrier, demand-driven):** when a node hosts
-`n > 1` stores of one tier, their flushes MUST be issued from one
-node-level barrier with the fsyncs concurrently in flight — NOT
-spread across the interval (measurement: concurrent `fdatasync`
-scales 8.93× to 16 threads, so serialising costs ~9× wall-clock for
-identical durability). A store with no writes since its last flush
-MUST be skipped, so idle stores cost zero fsyncs.
+`n > 1` stores of one tier **held in separate `fjall::Database`s**,
+their flushes MUST be issued from one node-level barrier with the
+fsyncs concurrently in flight — NOT spread across the interval
+(measurement: concurrent `fdatasync` scales 8.93× to 16 threads, so
+serialising costs ~9× wall-clock for identical durability). A store
+with no writes since its last flush MUST be skipped, so idle stores
+cost zero fsyncs.
+
+**The separate-`Database` precondition is load-bearing, not
+incidental.** Probe 4 (2026-12-14,
+`fsync_isolation.rs::shared_database_amortisation_under_concurrent_writers`)
+measures concurrent writers against one shared `Database` as **linear
+in `n`** (5.47 → 42.93 ms for 1 → 8 writers) versus **near-flat**
+across separate ones (5.69 → 8.75 ms, 1.54×) — a serialising journal
+mutex. Batching concurrent barriers onto a *shared* `Database` would
+therefore make contention worse, not better, inverting this rule.
+Today's per-shard intent and Raft log stores satisfy the precondition;
+the per-node `SmallObjectStore` and composition store do **not**, and
+are the measured `composition_record` binder
+(`specs/escalations/2026-08-27-write-path-to-half-read.md` §4). Do not
+apply I-DI12 across stores sharing a `Database`.
 
 **I-DI13 (derivation is observable):** the derived interval, the
 budget it came from, the store count, and the resolved media class

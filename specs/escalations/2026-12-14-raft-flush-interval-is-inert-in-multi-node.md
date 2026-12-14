@@ -131,7 +131,7 @@ while ops are failing"), so the honest reading is: one valid data point at
 investigation. **No throughput ratio is claimed.** Whatever difference
 exists belongs to the chunk and composition flushers, not to the Raft knob.
 
-## 3b. The dominant off-CPU stack is the per-shard intent flusher — and its cadence is worth 1.70×
+## 3b. The dominant off-CPU stack is the per-shard intent flusher — its cadence effect is RETRACTED as within-noise
 
 A frame-pointer rebuild (`RUSTFLAGS="-C force-frame-pointers=yes"`, full
 workspace, 2026-12-14) resolved a caller chain that two earlier traces
@@ -172,11 +172,30 @@ Cadence sweep — untraced, 3 nodes × 9 shards, concurrency 16, 64 KiB,
 | `500` | 1132.3 | 70.77 | 2.6 ms | 206.9 ms | 0 |
 | `2000` | **1498.7** | 93.67 | 2.6 ms | **137.6 ms** | 0 |
 
-Monotonic, zero errors throughout, and **not yet asymptotic at
-2000 ms**. The default leaves **1.70×** on the table against 2000 ms;
-`0` costs 2.5× against the default. p99 *improves* with the interval as
-well, so this is not a throughput-for-latency trade — it is the first
-lever in this investigation that demonstrably moves the number.
+Monotonic, zero errors throughout, and not yet asymptotic at 2000 ms.
+This was originally read as the default leaving **1.70×** on the table
+against 2000 ms, and as the first lever in this investigation that
+demonstrably moved the number.
+
+> ⚠ **RETRACTED 2026-12-14 — within noise.** A later sweep on this same
+> host re-ran a byte-identical control arm and measured **552.6 →
+> 252.9 op/s, a 2.19× swing with nothing changed**
+> (`specs/performance/2026-12-14-local-3node-raft-fsync-void.md`). An
+> error bar of 2.19× cannot resolve a 1.70× effect, so **no cadence
+> conclusion survives from this table.**
+>
+> The knob is *not* the problem: `harness.rs:891` does forward
+> `KISEKI_INTENT_FLUSH_INTERVAL_MS` to the spawned servers, so unlike
+> the W6 sweep this reading is not a plumbing artifact. It is simply
+> unresolvable on a host where three nodes, the client and the chunk
+> devices share one consumer SSD. The monotonicity is the kind of
+> pattern that noise produces readily in four samples — the W6 sweep
+> produced an equally clean-looking 3.89× ordering that a repeated
+> control arm then destroyed.
+>
+> The cadence default may still be costly. Deciding it needs the
+> `default` GCP profile (ADR-049 Q39). ADR-049 rev 6 cites this section
+> and has been corrected accordingly.
 
 Raising the interval does widen the I-L5 window, which is a real cost,
 not a free win — but a bounded and spec-sanctioned one: ADR-047 rev-2
@@ -247,8 +266,10 @@ the specs (ADR-026's Raft heartbeat, the hydrator poll cadence in
 I-CP6) are unrelated parameters that happen to share the number.
 
 This is the same defect class as §1: a durability/throughput parameter
-governed by a commit message rather than by a decision record. §3b now
-prices it — the arbitrary default costs 1.70×.
+governed by a commit message rather than by a decision record. **Its
+cost remains unpriced** — §3b's 1.70× is retracted as within-noise, so
+the objection here is that the constant is unjustified, not that it is
+expensive. Those are different claims and only the first is supported.
 
 ## 3e. Ground truth: what the disk can actually do
 
@@ -359,10 +380,11 @@ scales with `stores × 1/interval`, not with write rate.
   op/s/node was PLP-class Local SSD. Every PUT figure in this document
   measures 30 WALs plus chunk payload plus composition on one consumer
   QLC SSD.
-- **The 1.70 % cadence result is configuration-specific.** It is real
-  for *this* configuration and it is what ADR-049 rev 6 was built on.
-  Whether the effect exists at all when each node has its own
-  PLP-class device is exactly Q39, and unmeasured. The amendment's
+- **The 1.70× cadence result is retracted entirely** (§3b), not merely
+  configuration-specific: a 2.19× control-arm swing on this host cannot
+  resolve it. ADR-049 rev 6 was built on it and now rests on the
+  structural argument alone. Whether cadence matters on a PLP-class
+  per-node device is Q39, unmeasured. The amendment's
   *shape* survives either way; its magnitude does not transfer.
 
 ### Production consequence
