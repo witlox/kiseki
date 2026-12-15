@@ -1,7 +1,16 @@
 # ADR-003's tenant KEK wraps no secret, so crypto-shred cannot hold
 
-**Status** (2026-12-15): **open**. The spec and the theorem are correct
-and unchanged. ADR-003 is the wrong layer, and ADR-002 is ambiguous.
+**Status** (2026-12-15): **open; the architect layer is resolved, and the
+analyst and implementer layers are owed.**
+- **Architect (done):**
+  - ADR-003 Rev 2: a tenant-protected object secret in a two-stage
+    derivation;
+  - ADR-044 rev 3: the tenant root;
+  - ADR-002 clarified;
+  - ADR-007, ADR-028, ADR-040, ADR-042 and ADR-044 made consistent.
+- **Analyst (next):** I-K3, I-K10, D12 (b), A-K4, the glossary and F-K4.
+- **Implementer:** the code change. It is a separate story and out of
+  Phase 23d's scope.
 
 **Date:** 2026-12-15
 **From:** Phase 23c of the theorem mechanization. The review of the
@@ -84,3 +93,46 @@ declassifies that chunk's content for default-dedup tenants.
 not touch `crates/`). `specs/findings/phase1-gate2.md:117` records that
 `unwrap_tenant` extracts `(epoch, chunk_id)` from the tenant-wrapped
 material, so the build most likely follows ADR-003.
+
+## Resolution (architect, 2026-12-15)
+
+The ADRs are corrected and no new ADR is written. The spec and the
+theorem were right.
+
+**What ADR-003 Rev 2 decides:**
+- **Two-stage derivation.** `sys_key = HKDF(master[e], object_id)`, then
+  `DEK = HKDF(sys_key ‖ object_secret, object_id)`.
+- **The object secret:**
+  - for a chunk, a convergent keyed hash of its plaintext, scoped by the
+    tenant root (per-tenant dedup, the default) or by a public constant
+    (cross-tenant dedup, opt-in);
+  - for a delta payload, a CSPRNG value.
+- **Inline content** is sealed as a chunk.
+- **Storage of the secret.** It exists only wrapped under `K_t`, and is
+  copied as an opaque blob through replication, the hydrator and
+  ADR-040's stores.
+
+**An adversary review of the first draft** found:
+- **Two blocking problems**, both fixed:
+  - the composition store could hold secrets in the clear;
+  - ADR-042's `fetch_dek` could not work under a single-stage derivation.
+- **Should-fix items**, now stated in ADR-003's Consequences:
+  - re-encryption on master-key rotation needs tenant participation;
+  - the tenant root is tenant key material, and a captured root is not
+    recovered by KEK rotation;
+  - inline content needed a DEK assignment;
+  - six artifacts still stated the Rev 1 model.
+
+**Owner decision (2026-12-15):** per-tenant dedup is the default, and
+cross-tenant dedup is opt-in. The analyst step amends I-K10, D12 (b) and
+A-K4 to match.
+
+**Found by the review, older than this work, and not decided here:**
+- ADR-030 sends "delta with chunk_ref (no payload)". ADR-017 says tenant
+  attribution is protected because chunk references sit inside the
+  encrypted payload.
+- If chunk references are system-visible, ADR-017's no-attribution claim
+  is already false.
+- That question is open for the architect and the analyst. Rev 2 does
+  not depend on its answer, because the wrapped secret is opaque wherever
+  the reference sits.

@@ -3096,3 +3096,65 @@ and in `formal-verification.yml`, so a deferred §4 line fails the build.
 - Computational soundness of the symbolic reading.
 - Enforcement of every lemma.
 - The ADR-003 escalation.
+
+## Phase 23d — resolving the ADR-003 escalation in the design layers (2026-12-15, in progress)
+
+**Scope, decided by the owner:**
+
+- Three steps, each with its own PR, merged when green:
+  - **architect:** correct ADR-003, ADR-044 and ADR-002;
+  - **analyst:** agreement, and the spec updates the ADR change exposes;
+  - **Lean:** model and bridge updates.
+- **The code change is out of scope.** It is a separate story.
+  `specs/escalations/2026-12-15-tenant-kek-wraps-no-secret.md` stays open
+  for the implementer.
+
+**Precedence.** The ADRs contradict Confirmed invariants (I-K3, I-K4,
+I-K5), so the ADRs are corrected and no new ADR is written
+(`roles/architect.md`, "Layer precedence"). ADR-044's convergent
+encryption (GH #102) and ADR-003's two motivations (no per-chunk key
+storage, no per-chunk key-manager RPC) are constraints on the fix.
+
+**Decision: the default dedup policy for tenant data (owner, 2026-12-15).**
+
+- **The default is per-tenant (keyed) dedup.** Cross-tenant dedup
+  becomes an explicit per-tenant opt-in.
+- **Why it needed deciding:** `I-K10`, `theorem.md` D12 (b) and `A-K4`
+  made cross-tenant dedup the default. ADR-044 required per-tenant dedup
+  for all tenant data, because a visible chunk ID `H(p)` is a confirmation
+  oracle for any guessed plaintext. The two contradicted each other.
+- **Why the analyst could not settle it:** the choice trades
+  confidentiality against storage savings.
+- **The analyst step amends** `I-K10`, D12 (b) and `A-K4` to match, and
+  ADR-044 then agrees with the spec as written.
+
+**Architect step, done in the working tree:**
+
+- **ADR-003 Rev 2.** The DEK derivation takes a tenant-protected object
+  secret as a second input:
+  - for chunks, a convergent keyed hash of the plaintext;
+  - for delta payloads, a CSPRNG value.
+- **Where the secret is wrapped.**
+  - A chunk's secret is recorded in each referencing tenant's composition,
+    not in the chunk envelope. This came from a self-review: a wrapping
+    per tenant in the envelope would break ADR-017's no-attribution rule.
+  - A delta payload's secret is wrapped in that delta's own envelope.
+- **ADR-044 rev 3.** The tenant root replaces the master-key derivation
+  of the dedup key, which closes ADR-044's Finding B.
+- **ADR-002.** Clarified: "derivation material" must include a secret.
+- **Review.** An adversary review of the draft found two blocking
+  problems: chunk secrets would be in the clear in ADR-040's composition
+  store, and ADR-042's `fetch_dek` cannot work under a single-stage
+  derivation. It also found four should-fix items. All are addressed:
+  - a two-stage derivation;
+  - secrets copied only as opaque wrapped blobs;
+  - inline content sealed as a chunk;
+  - delta object IDs defined;
+  - the KDFs named;
+  - the rotation and tenant-root limits stated;
+  - ADR-007, -028, -040, -042 and -044 made consistent.
+
+  One older contradiction the review found is recorded in the escalation
+  and left open: chunk references outside the encrypted payload (ADR-030)
+  versus ADR-017's no-attribution claim.
+- **Checks:** adr-mirror OK, adr-impl-refs OK.

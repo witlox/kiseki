@@ -1,12 +1,37 @@
 # ADR-044: Convergent encryption for content-addressed dedup
 
 **Status**: Accepted (adversary-reviewed 2026-05-27; findings addressed below;
-rev-2 hash-algorithm amendment 2026-06-03)
+rev-2 hash-algorithm amendment 2026-06-03; rev-3 tenant-root amendment
+2026-12-15)
 **Date:** 2026-05-27
 **Relates to:** ADR-002 (two-layer encryption), ADR-003 (HKDF DEK derivation), ADR-017 (dedup + refcount), GH #102
 
 ## Revision history
 
+- **rev 3** (2026-12-15): **tenant-scoped dedup material hangs off a tenant
+  root, not the system master key.**
+  - **Why:** the wiring below derives the tenant-isolated dedup key from
+    the system master key (`kiseki_crypto::hkdf::derive_tenant_dedup_key`).
+    Any holder of the master key can therefore compute a tenant's keyed
+    chunk IDs, and confirm a candidate plaintext of a tenant that opted
+    out of cross-tenant dedup. That contradicts `I-K10`: "HMAC(plaintext,
+    tenant_key)", with "zero co-occurrence leak". It also contradicts
+    (N) in `specs/theorem.md`, because D12 (c) declassifies only the
+    equality pattern within the tenant.
+  - **The decision:**
+    - Each tenant has a **tenant root**: 32 bytes from the CSPRNG,
+      generated when the tenant is created.
+    - The root is stored only wrapped under the tenant KEK, and re-wrapped
+      on KEK rotation (`I-K20`).
+    - Both the dedup key and ADR-003 Rev 2's chunk-secret scope key are
+      derived from it, each under its own label.
+  - **What follows:**
+    - The root is stable across master-key and KEK rotation, which closes
+      Finding B below.
+    - Crypto-shred makes it unrecoverable.
+    - Kiseki cannot derive it without acting for the tenant.
+  - **Code:** the code still uses the master-key derivation; changing it
+    is owed. See `specs/escalations/2026-12-15-tenant-kek-wraps-no-secret.md`.
 - **rev 2** (2026-06-03): **BLAKE3 becomes the default `chunk_id` hash**;
   SHA-256 + HMAC-SHA256 is still selectable via `KISEKI_CHUNK_HASH=sha256`
   for FIPS-only deployments. Both produce 32-byte outputs so `ChunkId([u8;32])`
@@ -37,7 +62,8 @@ produce the **same `chunk_id`**, which is the intended dedup signal
 
 Chunks are encrypted with AES-256-GCM. The DEK is derived per chunk:
 `dek = HKDF-SHA256(master[epoch], salt=chunk_id, info="kiseki-chunk-dek-v1")`
-(ADR-003). But `Aead::seal` generates a **random** GCM nonce per call. So two
+(ADR-003 Rev 1; Rev 2 adds the tenant-protected chunk secret, a keyed hash of the
+plaintext, as a second input). But `Aead::seal` generates a **random** GCM nonce per call. So two
 writes of identical content produce the **same `chunk_id` and DEK** but
 **different ciphertext + nonce + auth_tag**.
 
@@ -86,8 +112,9 @@ become deterministic.
 ## Why this is GCM-safe
 
 AES-GCM is catastrophic under (key, nonce) reuse across **distinct** plaintexts.
-That never happens here: the DEK is `HKDF(master, salt=chunk_id, …)`, i.e.
-**unique per `chunk_id`**, and `chunk_id` is a collision-resistant hash of the
+That never happens here: the DEK is derived from `(master, chunk_id,
+chunk_secret)` (ADR-003 Rev 2), and the chunk secret is itself a function of
+the content, so the DEK is **unique per `chunk_id`**, and `chunk_id` is a collision-resistant hash of the
 content. So each DEK encrypts exactly one plaintext (the content that hashes to
 its `chunk_id`), under exactly one deterministic nonce. The only "reuse" is
 identical content → identical (key, nonce, plaintext) → identical ciphertext,
@@ -122,7 +149,8 @@ plaintexts.
     `TenantIsolated`.
 - **Two open constraints on the dedup key (adversary review of the wiring,
   2026-05-27):**
-  - **Rotation stability (Finding B — tracked in GH #110).** Content-addressed dedup needs the
+  - **Rotation stability (Finding B — tracked in GH #110; decided by rev 3, the
+    tenant root).** Content-addressed dedup needs the
     dedup key to be **stable for the life of the tenant's data** — if it
     changes, identical content re-derives a new `chunk_id`, splitting
     refcount identity and breaking dedup continuity. `derive_tenant_dedup_key`
