@@ -188,6 +188,21 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
     # up; the periodic e2e perf cluster catches any stuck-fragment
     # regressions in real time.
 
+  # I-C2 falsifier: the scenario above would pass if every decrement
+  # tombstoned. Here a second key still references the chunk, so no
+  # node may tombstone it.
+  # @deferred-feature: fails today (GH #343). A dedup hit never raises the
+  # cluster refcount (`increment_chunk_refcount` has no production caller),
+  # so the shared chunk sits at refcount 1 and one delete tombstones it.
+  # This is the failing test for Phase 24 step 6; it goes green with #343.
+  @integration @multi-node @cross-node @lemma:I-C2 @deferred-feature
+  Scenario: A chunk still referenced by another key is not tombstoned (I-C2)
+    Given a 3-node kiseki cluster
+    When a client writes the same 1MB under two keys
+    Then both keys share one chunk with refcount 2 on the leader
+    When the first key is deleted via S3 DELETE
+    Then within 30 seconds the shared chunk's refcount on the leader drops to 1 and no node tombstones it
+
   # --- Multi-node integration (requires multi-server harness) ---
 
   @integration

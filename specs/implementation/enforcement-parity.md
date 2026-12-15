@@ -4624,6 +4624,25 @@ written.
     follower answered 404.
   - No kernel decides the rule, so the row is tested, not proven.
   - New test knob: `POST /admin/test/hydrator/pause/{0|1}`.
+- **`I-L4`: WIRED; its mutant SURVIVED (2026-12-15).**
+  - The hydrator is the only consumer a shipped shard registers, so the
+    minimum over consumers is degenerate.
+  - A mutant that prunes 3 past the slowest consumer survives: the prune
+    fires only on a watermark advance, and the scenario creates no
+    advance during a catch-up.
+  - The deciding rule is `I-X3`'s (killed). The view and audit
+    conjuncts have no consumer (#337; `I-A4` not checked).
+  - Not tagged: a scenario that does not kill the row's mutant is not
+    its falsifier.
+- **`I-C2`: WIRED → UNBUILT against #343 (2026-12-15).**
+  - The falsifier's precondition failed on a real cluster: two identical
+    objects share one chunk at cluster refcount 1. Deleting one
+    tombstones the chunk, and the scrub will then delete the survivor's
+    data.
+  - A dedup hit never calls `increment_chunk_refcount`, which has no
+    production caller.
+  - The scenario is parked `@deferred-feature` as step 6's failing test.
+  - Escalation owed with the others.
 - Harness: `ClusterHarness::start_with_env` adds per-cluster server
   environment. I-A2 runs on its own 3-node cluster with
   `KISEKI_AUDIT_CROSS_TENANT_READ`, because the default cluster must

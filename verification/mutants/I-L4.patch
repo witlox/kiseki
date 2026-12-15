@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-log/src/watermark.rs b/crates/kiseki-log/src/watermark.rs
+index 80590317..b5f64747 100644
+--- a/crates/kiseki-log/src/watermark.rs
++++ b/crates/kiseki-log/src/watermark.rs
+@@ -52,7 +52,8 @@ impl ConsumerWatermarks {
+     /// Returns `None` if no consumers are registered.
+     #[must_use]
+     pub fn gc_boundary(&self) -> Option<SequenceNumber> {
+-        self.watermarks.values().min().copied()
++        // MUTANT (I-L4): the boundary runs 3 past the slowest consumer.
++        self.watermarks.values().min().map(|s| SequenceNumber(s.0 + 3))
+     }
+ 
+     /// A single consumer's watermark, `None` if it never registered.

@@ -891,6 +891,172 @@ async fn then_every_chunk_tombstoned(w: &mut KisekiWorld) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// I-C2: a chunk is tombstoned only when no composition references it.
+//
+// Identical content under two keys dedups to one chunk (content-addressed
+// ids, `megabyte_payload`), refcount 2. Deleting one key must leave the
+// chunk live — refcount 1, tombstoned on no node — since the other key
+// still references it. The decision is the state machine's
+// `DecrementChunkRefcount` arm (tombstone on refcount 0).
+// ---------------------------------------------------------------------------
+
+async fn put_body_to_leader(w: &KisekiWorld, key: &str, body: &[u8]) -> String {
+    let guard = cluster(w);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let leader_id = guard.leader_id().await.expect("no leader");
+        let leader = guard.node(leader_id);
+        let url = format!("{}/default/{key}", leader.s3_base);
+        if let Ok(resp) = leader.http.put(&url).body(body.to_vec()).send().await {
+            if resp.status().is_success() {
+                return resp
+                    .headers()
+                    .get("etag")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.trim_matches('"').to_owned())
+                    .expect("S3 PUT response must carry ETag");
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "S3 PUT of {key} did not succeed within 30s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+async fn chunks_of(w: &KisekiWorld, etag: &str) -> Vec<String> {
+    let guard = cluster(w);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let mut chunks = composition_chunks_any_node(&guard, etag).await;
+        if !chunks.is_empty() {
+            chunks.sort();
+            return chunks;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "composition {etag} named no chunks on any node within 15s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
+async fn leader_refcount(w: &KisekiWorld, chunk_id_hex: &str) -> u64 {
+    let guard = cluster(w);
+    let leader_id = guard.leader_id().await.expect("no leader");
+    inspect_chunk(guard.node(leader_id), chunk_id_hex)
+        .await
+        .get("cluster_state")
+        .and_then(|v| v.get("refcount"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(u64::MAX)
+}
+
+#[when("a client writes the same 1MB under two keys")]
+async fn when_same_body_two_keys(w: &mut KisekiWorld) {
+    let body = megabyte_payload();
+    let stamp = unique_key();
+    let (k1, k2) = (format!("c2-{stamp}-a"), format!("c2-{stamp}-b"));
+    let e1 = put_body_to_leader(w, &k1, &body).await;
+    let e2 = put_body_to_leader(w, &k2, &body).await;
+    let s = &mut w.cluster.name_index_state;
+    s.insert("c2_key1".to_owned(), k1);
+    s.insert("c2_etag1".to_owned(), e1);
+    s.insert("c2_etag2".to_owned(), e2);
+}
+
+#[then("both keys share one chunk with refcount 2 on the leader")]
+async fn then_shared_refcount_two(w: &mut KisekiWorld) {
+    let e1 = w.cluster.name_index_state["c2_etag1"].clone();
+    let e2 = w.cluster.name_index_state["c2_etag2"].clone();
+    let c1 = chunks_of(w, &e1).await;
+    let c2 = chunks_of(w, &e2).await;
+    assert_eq!(c1, c2, "identical bodies must dedup to the same chunks");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    for c in &c1 {
+        loop {
+            let rc = leader_refcount(w, c).await;
+            if rc == 2 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "shared chunk {c} has refcount {rc} on the leader, want 2 — no dedup, \
+                 so the scenario would be vacuous",
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+    w.cluster
+        .name_index_state
+        .insert("c2_chunks".to_owned(), c1.join(","));
+}
+
+#[when("the first key is deleted via S3 DELETE")]
+async fn when_first_key_deleted(w: &mut KisekiWorld) {
+    let k1 = w.cluster.name_index_state["c2_key1"].clone();
+    let guard = cluster(w);
+    let leader_id = guard.leader_id().await.expect("no leader");
+    let leader = guard.node(leader_id);
+    let url = format!("{}/default/{k1}", leader.s3_base);
+    let resp = leader
+        .http
+        .delete(&url)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("DELETE {url}: {e}"));
+    assert!(
+        resp.status().is_success(),
+        "S3 DELETE {url} returned {}",
+        resp.status()
+    );
+}
+
+#[then(
+    "within 30 seconds the shared chunk's refcount on the leader drops to 1 and no node tombstones it"
+)]
+async fn then_refcount_one_not_tombstoned(w: &mut KisekiWorld) {
+    let chunks: Vec<String> = w.cluster.name_index_state["c2_chunks"]
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    for c in &chunks {
+        loop {
+            let rc = leader_refcount(w, c).await;
+            if rc == 1 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "shared chunk {c}: leader refcount {rc}, want 1 after one of two deletes",
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+    // The decrement has applied on the leader; give followers a moment
+    // to apply it too, then no node may hold a tombstone.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let guard = cluster(w);
+    for c in &chunks {
+        for n in guard.nodes() {
+            let state = inspect_chunk(n, c).await;
+            let tomb = state
+                .get("cluster_state")
+                .and_then(|v| v.get("tombstoned"))
+                .and_then(serde_json::Value::as_bool);
+            assert_eq!(
+                tomb,
+                Some(false),
+                "node-{} tombstoned chunk {c} while a live key still references it (I-C2): {state}",
+                n.node_id,
+            );
+        }
+    }
+}
+
 #[then("every chunk of the composition has refcount 1 on the new leader")]
 async fn then_refcount_one_on_new_leader(w: &mut KisekiWorld) {
     let etag = w.cluster.last_etag.clone().expect("etag missing");
