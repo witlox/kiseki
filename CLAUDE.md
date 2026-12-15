@@ -10,7 +10,7 @@ Formal verification (`verification/`, `make verify-lean`) has three parts.
 - **24 in-place Anneal units** (`cargo-anneal v0.2.0-alpha.17`) verify 153
   live production Rust functions against MIR: `0` duplicated `.rs` files in
   `verification/`, `0 sorry`, `taint_reasons: []`.
-- **10 mechanized Lean 4.35.0 protocol modules** have **71** constructive
+- **10 mechanized Lean 4.35.0 protocol modules** have **73** constructive
   theorems replayed through `nanoda_bin`. Four more were retired on
   2026-12-15.
 - **The mechanized theorem** (`verification/theorem/`, 29 modules) has **11**
@@ -29,7 +29,7 @@ Formal verification (`verification/`, `make verify-lean`) has three parts.
     `specs/theorem.md` §8.
 
 `verification/verify.sh` `REPLAY_DECLS` is the single source of all these
-figures. It has 122 entries; the `Kiseki.Theorem.*` ones are the theorem's
+figures. It has 124 entries; the `Kiseki.Theorem.*` ones are the theorem's
 and the bridges'. Derive the figures from the array, not from this
 paragraph. See `docs/architecture/formal-verification.md`.
 
@@ -55,21 +55,21 @@ verification/invariant-attribution.py --coverage` computes both and
 excludes `verification/theorem/` by rule: a lemma hypothesis that names an
 ID assumes the invariant, it does not prove it.
 
-- **156 of 218 invariants are claimed** by a README row that the
+- **158 of 218 invariants are claimed** by a README row that the
   attribution gate checks.
-- **180 of 218 are named** by some `.lean` file. This includes docstring
+- **182 of 218 are named** by some `.lean` file. This includes docstring
   mentions whose claims the review dropped.
 
 Before the bridge review the figures were 201 claimed and 202 of 211 named.
 The drop is the review working: retired modules, plus claims no theorem
-supported. It is not lost proof. The 62 unclaimed IDs are:
+supported. It is not lost proof. The 60 unclaimed IDs are:
 
 - 9 deliberately not mechanized: `I-Auth2`, `I-FUSE-5`, `I-FUSE-6`,
   `I-K11`, `I-K13`, `I-NG27`, `I-O3`, `I-O4`, `I-O7`.
   `verification/README.md` §"Invariants deliberately not mechanized" gives
   the reason per ID.
 - The 4 G34 invariants, which are named only as lemma hypotheses.
-- The 3 Phase 23e invariants (G39): `I-K21`, named only as a lemma hypothesis, and `I-Auth5` and `I-NG29`, not yet mechanized.
+- `I-K21` (Phase 23e, G39a), named only as a lemma hypothesis.
 - 46 dropped by the review: 42 in Phase 23b, plus `I-X1`, `I-K3`,
   `I-WA4` and `I-CC2` in Phase 23c. `I-TQ` and `I-DI` now have no claim
   at all.
@@ -81,7 +81,7 @@ complete inside 2026-12-14 without the proofs underneath changing. Today 0
 of 22 families are fully claimed and 20 partly. Phase 23c's trims took X,
 WA and CC from full to partial.
 
-The gate, `verification/invariant-attribution.py`, reports **173 claims
+The gate, `verification/invariant-attribution.py`, reports **175 claims
 supported, 0 unsupported, 0 allowlisted** across 34 rows. It was 228
 across 38 rows before the review.
 

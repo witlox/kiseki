@@ -52,7 +52,7 @@ crates/
                                     ADR-035: NodeRecord, DrainOrchestrator)
 ```
 
-Depends only on `kiseki-common` + `kiseki-proto` (crate-graph firewall).
+Depends only on `kiseki-common` + `kiseki-proto` + `kiseki-tracing` (crate-graph firewall, ADR-057).
 
 ## Shared
 
@@ -129,13 +129,15 @@ proto/
 - `kiseki-view` depends on `kiseki-common` + `kiseki-log` + `kiseki-chunk` + `kiseki-crypto`
 - `kiseki-gateway` depends on `kiseki-common` + `kiseki-view` + `kiseki-composition` + `kiseki-crypto`
 - `kiseki-fuse-sys` contains only bindgen output; `kiseki-fuse` wraps it safely (ADR-043 §D2)
-- **Owed (architect):** dependency rules for `kiseki-chunk-cluster`, `kiseki-tracing` and `kiseki-backup` are not yet stated here
+- `kiseki-tracing` depends on `kiseki-common` at most. It sits under the control-plane firewall, because `kiseki-control` depends on it (ADR-057), so a domain-crate dependency here would be a path around the firewall
+- `kiseki-chunk-cluster` depends on `kiseki-common` + `kiseki-chunk` + `kiseki-transport` + `kiseki-proto`. It moves sealed chunks and EC fragments between nodes (ADR-041 fabric, I-NG29) and sits below composition: it never depends on `kiseki-log`, `kiseki-composition`, `kiseki-view` or `kiseki-gateway`
+- `kiseki-backup` depends on `kiseki-common` + `kiseki-crypto`. It writes ciphertext chunks, log snapshots and control-plane state that `kiseki-server` hands it, and never depends on `kiseki-keymanager`: backups carry no key material (ADR-016)
 - `kiseki-client` depends on `kiseki-common` + `kiseki-view` + `kiseki-composition` + `kiseki-chunk` + `kiseki-crypto` + `kiseki-transport`
 - `kiseki-proto` depends on nothing (generated code)
 - `kiseki-advisory` depends on `kiseki-common` + `kiseki-audit` + `kiseki-proto`. Notably: **no data-path crate depends on `kiseki-advisory`** (ADR-021 §1). Shared advisory domain types (`WorkflowRef`, `OperationAdvisory`, the hint enums, **`PoolHandle` and `PoolDescriptor`**) live in `kiseki-common` and are passed by value to data-path operations. `PoolHandle` is an opaque 16-byte tenant-scoped token — the cluster-internal `AffinityPoolId` stays in `kiseki-chunk` and is translated by `kiseki-advisory` when a hint is consumed, preserving the no-cycle rule. The advisory runtime is wired at the `kiseki-server` binary level only.
 
-**Control-plane boundary** (ADR-027): `kiseki-control` depends only on
-`kiseki-common` + `kiseki-proto`. The crate-graph firewall replaces the
+**Control-plane boundary** (ADR-027, ADR-057): `kiseki-control` depends only on
+`kiseki-common` + `kiseki-proto` + `kiseki-tracing`. The crate-graph firewall replaces the
 former language wall. Enforced by `make arch-check`.
 
 **No cycles.** Every dependency is downward in the graph.

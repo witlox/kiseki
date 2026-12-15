@@ -3490,3 +3490,32 @@ Defaults taken without an owner question:
   - revocation on every mTLS listener;
   - the three Gherkin step texts;
   - the proof of (P).
+
+**The Phase 23e owed list is closed on the non-code side (2026-12-15).**
+
+- `module-graph.md` gives dependency rules for `kiseki-tracing`,
+  `kiseki-chunk-cluster` and `kiseki-backup`, derived from ADR-057, -041
+  and -016.
+- The control-plane firewall now includes `kiseki-tracing`, as ADR-057
+  records.
+- Every ADR-040 section written for redb carries a marked historical
+  engine note. §D6.2 is engine-neutral and exempt.
+- `NativeGatewaySemantics` mechanizes `I-NG29`
+  (`plaintext_never_on_unencrypted_binding`, with a naive-selector
+  counter-model) and `I-Auth5` (`admitted_request_has_exactly_one_tenant`,
+  where ambiguous and unknown credentials are refused). Both are added to
+  `REPLAY_DECLS`.
+
+New figures:
+
+- `REPLAY_DECLS` has 124 entries: 73 + 11 + 40.
+- `^theorem` returns 496.
+- Claimed: 158 of 218. Named: 182 of 218. Unclaimed: 60.
+- The gate reports 175 claims supported.
+
+Still open, all code or proof:
+
+- the implementer items (ADR-003 Rev 2, the ADR-040 §D6.2 base transfer,
+  I-NG29 binding selection, revocation on every mTLS listener, the three
+  Gherkin step texts);
+- the proof of (P).

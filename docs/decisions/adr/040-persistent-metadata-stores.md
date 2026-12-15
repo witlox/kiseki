@@ -191,6 +191,8 @@ the same change.
 
 ### D1. Storage layout
 
+> **Engine note (historical).** This section was written for redb (ADR-022 rev-1). Since ADR-022 rev-2 the composition store is fjall, and rev-7 removed redb. The decision is the contract stated here (what is atomic, what survives a crash, what is transferred), not the engine. File names and APIs below are the rev-1 sketch.
+
 One redb file per logical store, sibling to existing per-node redbs:
 
 ```
@@ -241,6 +243,8 @@ const META: TableDefinition<'_, &str, &[u8]>
 
 ### D2. Encoding
 
+> **Engine note (historical).** This section was written for redb (ADR-022 rev-1). Since ADR-022 rev-2 the composition store is fjall, and rev-7 removed redb. The decision is the contract stated here (what is atomic, what survives a crash, what is transferred), not the engine. File names and APIs below are the rev-1 sketch.
+
 Each `Composition` and `ViewState` record is encoded as:
 
 ```
@@ -254,6 +258,8 @@ a newer redb refuses to corrupt state silently. See D8 for the
 upgrade path.
 
 ### D3. Hot-tail caching
+
+> **Engine note (historical).** This section was written for redb (ADR-022 rev-1). Since ADR-022 rev-2 the composition store is fjall, and rev-7 removed redb. The decision is the contract stated here (what is atomic, what survives a crash, what is transferred), not the engine. File names and APIs below are the rev-1 sketch.
 
 A bounded LRU sits in front of each redb reader. Hits skip the redb
 transaction; misses fall through and populate the cache:
@@ -284,6 +290,8 @@ torn.
 
 ### D4. Lock semantics
 
+> **Engine note (historical).** This section was written for redb (ADR-022 rev-1). Since ADR-022 rev-2 the composition store is fjall, and rev-7 removed redb. The decision is the contract stated here (what is atomic, what survives a crash, what is transferred), not the engine. File names and APIs below are the rev-1 sketch.
+
 Three locks, three responsibilities:
 
 | Lock | Type | Held for | Held across `.await`? |
@@ -306,6 +314,8 @@ risk and is the pattern `kiseki-chunk::SmallObjectStore` already
 uses.
 
 ### D5. Crash semantics — atomic `last_applied + state`
+
+> **Engine note (historical).** This section was written for redb (ADR-022 rev-1). Since ADR-022 rev-2 the composition store is fjall, and rev-7 removed redb. The decision is the contract stated here (what is atomic, what survives a crash, what is transferred), not the engine. File names and APIs below are the rev-1 sketch.
 
 The hydrator's invariant (Phase 16f, Phase 17 item 1):
 **`last_applied_seq` advances only when the corresponding state
@@ -392,6 +402,8 @@ pub enum HydratorOutcome {
 hydrator to map to the right variant. See I-CP6.
 
 ### D6. Snapshot integration
+
+> **Engine note (historical).** This section was written for redb (ADR-022 rev-1). Since ADR-022 rev-2 the composition store is fjall, and rev-7 removed redb. The decision is the contract stated here (what is atomic, what survives a crash, what is transferred), not the engine. File names and APIs below are the rev-1 sketch. §D6.2 is the exception: rev 3 states it engine-neutrally.
 
 Two regimes — current and future:
 
@@ -531,6 +543,8 @@ for the ADR sibling that turns on log compaction:**
 
 ### D7. Concurrency
 
+> **Engine note (historical).** This section was written for redb (ADR-022 rev-1). Since ADR-022 rev-2 the composition store is fjall, and rev-7 removed redb. The decision is the contract stated here (what is atomic, what survives a crash, what is transferred), not the engine. File names and APIs below are the rev-1 sketch.
+
 - **One hydrator per node.** Enforced by the runtime (single spawn
   in `runtime.rs`). redb's single-writer transaction model would
   serialize concurrent writers anyway, but we don't rely on that —
@@ -578,6 +592,8 @@ for the ADR sibling that turns on log compaction:**
 
 ### D8. Schema versioning
 
+> **Engine note (historical).** This section was written for redb (ADR-022 rev-1). Since ADR-022 rev-2 the composition store is fjall, and rev-7 removed redb. The decision is the contract stated here (what is atomic, what survives a crash, what is transferred), not the engine. File names and APIs below are the rev-1 sketch.
+
 Each persisted record is `[1 byte version][postcard payload]`. The
 current version is `1`. When a future schema change happens:
 
@@ -597,6 +613,8 @@ ADR-004 (schema versioning) covers the broader pattern; this
 section says the redb stores opt into it.
 
 ### D8.1. Typed errors (`PersistentStoreError`)
+
+> **Engine note (historical).** This section was written for redb (ADR-022 rev-1). Since ADR-022 rev-2 the composition store is fjall, and rev-7 removed redb. The decision is the contract stated here (what is atomic, what survives a crash, what is transferred), not the engine. File names and APIs below are the rev-1 sketch.
 
 Closes adversary finding F-5: the rev 1 ADR named `SchemaTooNew`
 without placing it in the error taxonomy.
@@ -636,6 +654,8 @@ the persistent-store row, mapped to `GatewayError::Upstream`.
 
 ### D9. Migration from in-memory
 
+> **Engine note (historical).** This section was written for redb (ADR-022 rev-1). Since ADR-022 rev-2 the composition store is fjall, and rev-7 removed redb. The decision is the contract stated here (what is atomic, what survives a crash, what is transferred), not the engine. File names and APIs below are the rev-1 sketch.
+
 First-boot detection: opening a path that doesn't exist creates an
 empty redb with `meta.schema_version = 1` and `meta.last_applied_seq
 = 0`. The hydrator runs from delta sequence 1 and rebuilds the store.
@@ -651,6 +671,8 @@ is acceptable because the upgrade is a planned operation, not a
 crash recovery.
 
 ### D10. Observability surface
+
+> **Engine note (historical).** This section was written for redb (ADR-022 rev-1). Since ADR-022 rev-2 the composition store is fjall, and rev-7 removed redb. The decision is the contract stated here (what is atomic, what survives a crash, what is transferred), not the engine. File names and APIs below are the rev-1 sketch.
 
 Closes adversary finding F-6: rev 1 was silent on metrics, leaving
 operators no way to diagnose F-1 (silent skip), F-4 (RYW retry
@@ -687,6 +709,8 @@ The same shape applies to the persistent ViewStore (replace
 factors a small helper to avoid duplication.
 
 ### D11. Persistence scope — only `compositions`
+
+> **Engine note (historical).** This section was written for redb (ADR-022 rev-1). Since ADR-022 rev-2 the composition store is fjall, and rev-7 removed redb. The decision is the contract stated here (what is atomic, what survives a crash, what is transferred), not the engine. File names and APIs below are the rev-1 sketch.
 
 Closes adversary finding F-7: rev 1 said "make CompositionStore
 persistent" without distinguishing the three independent maps
