@@ -4498,6 +4498,90 @@ Of the 11 PROVEN-ONLY rows, two have a kernel that decides on the shipped
 path: `I-A1` and `I-A2`. Only they can become proof-backed without new
 code. The other WIRED rows need a scenario and a mutant (step 4).
 
+### Step 3 sweep: clause (A), UNCHECKED rows (2026-12-15)
+
+Read by a delegated agent; the load-bearing claims were re-checked.
+
+- The shipped audit log is one in-memory `AuditLog`.
+- Only `repair_chunk`, cross-tenant audit reads, `/admin/keys/shred` and
+  security-downgrade banners append to it.
+- **UNBUILT against #336:** `I-A6`, `I-A7` (partly recorded), `I-D2`,
+  `I-N6`, `I-NG7`, `I-NG23`, `I-T4c`, `I-WA8`.
+- **`I-A3` stays UNCHECKED.** Its Lean statement (plaintext confinement)
+  has no decision point to bind.
+- Not checked: route (c) for topology, and `I-A4`'s audit-before-prune.
+
+### Step 3 sweep: clauses (R) and (T), UNCHECKED rows (2026-12-15)
+
+Read by a delegated agent; the load-bearing claims were re-checked.
+
+- **Shipped reads do not go through views.** Every surface reads
+  `CompositionStore::get`, including the volatile overlay. The one view
+  holds a watermark and gates nothing that fires.
+- **UNBUILT against #337:** `I-V1`, `I-V2`, `I-V3`, `I-V5`.
+  - `I-V1`: views are not GC consumers.
+  - `I-V2`: reads come from the composition store, not log-prefix views.
+  - `I-V3`: the read-your-writes gate is inert; `last_written_seq` is
+    never written.
+  - `I-V5`: perspective sequences are not built.
+- **`I-V2` is owed a decision before any code.** Either the Lean read
+  model must include the intent set, which ADR-047 serves from (analyst),
+  or the code contradicts the lemma.
+- **UNBUILT against #338:** `I-L14` and `I-L17`.
+  - The shipped merge copies no deltas.
+  - The shipped split commits the map change before the redistribution.
+- **WIRED:** `I-X3`. Prunes are gated on every voter's hydrator position.
+
+### Step 3 sweep: clauses (N), (D) and (O), UNCHECKED rows (2026-12-15)
+
+Read by delegated agents; the load-bearing claims were re-checked.
+
+| Lemma | Finding | Verdict |
+|---|---|---|
+| `I-Auth1` | no listener checks revocation; Raft is plaintext; S3/NFS fall back to plaintext | UNBUILT, #339 |
+| `I-L7` | delta payloads, object names included, are persisted unsealed | UNBUILT, #340 |
+| `I-T3` | the data-plane master key is the constant `[0x42; 32]`; no tenant KEK | UNBUILT, #109 |
+| `I-WA5`, `I-CC12` | telemetry is a stub; the client never detects a shred | UNBUILT, #341 |
+| `I-K21`, `I-K6` | no Raft key-manager group; the data path ignores the key manager | UNBUILT, #109 |
+| `I-N3` | a drain migrates no shards | UNBUILT, #342 |
+| `I-L16` | merge retires without checking intents; nothing proposes `RetireShard` | UNBUILT, #338 |
+| `I-K10` | the dedup kernel decides chunk ids, for the bootstrap tenant only | WIRED |
+| `I-L1` | openraft log matching, multi-node only | WIRED |
+| `I-L2` | the supervisor prunes only incorporated intents | WIRED |
+| `I-L15` | single-shard retopo through control-plane Raft; gateway routing goes stale after split or merge | WIRED |
+
+### Step 3 result (2026-12-15)
+
+`lemma-obligations`: 14 WIRED, 29 UNBUILT, 1 PROVEN-ONLY (`I-T1`, fetch
+path not traced), 1 UNCHECKED (`I-A3`, no shipped decision to bind),
+0 ENFORCED.
+
+**What it shows.** The theorem's lemmas mostly describe a system the
+shipped server does not yet build. The largest gaps:
+- the constant master key (#109), which makes every tenant's data keys
+  derivable;
+- plaintext transport and no revocation (#339);
+- unsealed metadata (#340);
+- an audit log that is in memory and records few classes (#336);
+- reads that bypass views (#337);
+- retopology that copies or checks nothing (#338).
+
+**Scope of the evidence.** All findings come from reading the code. None
+was reproduced. Each issue names the failing test owed first, under
+rule 4.
+
+**Not done.** The amended exit asks for "an open issue and escalation"
+per UNBUILT row. The issues exist; per-row escalation files were not
+written.
+
+**Owed before any code:**
+- `I-V2`: whether the read model includes the intent set (analyst).
+- `I-L2`: whether the intent set is per-shard or per-replica (analyst).
+- `I-L7`: whether the Lean payload kind covers metadata (analyst).
+
+**Next: step 4** for the 14 WIRED rows, as a scenario plus a mutant each.
+`I-A1` and `I-A2` can also become ENFORCED.
+
 ### Step 0: split-execution trade-off (2026-12-15)
 
 The evaluation is in the escalation
