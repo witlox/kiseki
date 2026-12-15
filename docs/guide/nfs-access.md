@@ -1,5 +1,11 @@
 # NFS Access
 
+> **Implementation reference (ist), not verified against the code.** This page describes
+> how the current build is run: its names, paths, ports, flags and figures were taken from the
+> code when the page was written and have not been re-checked since. What the system must
+> guarantee is stated in `specs/` and the [architecture](../architecture/overview.md) pages;
+> where this page disagrees with them, they win.
+
 Kiseki exposes an NFS gateway on port 2049 (configurable via
 `KISEKI_NFS_ADDR`) that serves both NFSv3 and NFSv4.x from one listener.
 The gateway translates NFS operations into reads and writes against the

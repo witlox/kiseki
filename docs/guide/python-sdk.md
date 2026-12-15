@@ -1,5 +1,11 @@
 # Python SDK
 
+> **Implementation reference (ist), not verified against the code.** This page describes
+> how the current build is run: its names, paths, ports, flags and figures were taken from the
+> code when the page was written and have not been re-checked since. What the system must
+> guarantee is stated in `specs/` and the [architecture](../architecture/overview.md) pages;
+> where this page disagrees with them, they win.
+
 Kiseki has Python bindings via [PyO3](https://pyo3.rs/) in
 `crates/kiseki-client/src/python.rs`, enabled with the `kiseki-client`
 crate's `python` feature. They expose the client cache library, staging

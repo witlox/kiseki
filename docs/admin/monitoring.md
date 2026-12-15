@@ -1,5 +1,11 @@
 # Monitoring & Observability
 
+> **Implementation reference (ist), not verified against the code.** This page describes
+> how the current build is run: its names, paths, ports, flags and figures were taken from the
+> code when the page was written and have not been re-checked since. What the system must
+> guarantee is stated in `specs/` and the [architecture](../architecture/overview.md) pages;
+> where this page disagrees with them, they win.
+
 Kiseki provides three observability pillars: metrics (Prometheus),
 structured logging (tracing), and distributed traces (OpenTelemetry).
 All three are tenant-aware, respecting the zero-trust boundary between

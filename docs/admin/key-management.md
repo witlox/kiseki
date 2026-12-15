@@ -1,5 +1,16 @@
 # Key Management
 
+> **Implementation reference (ist), not verified against the code.** This page describes
+> how the current build is run: its names, paths, ports, flags and figures were taken from the
+> code when the page was written and have not been re-checked since. What the system must
+> guarantee is stated in `specs/` and the [architecture](../architecture/overview.md) pages;
+> where this page disagrees with them, they win.
+
+> **Key hierarchy.** The derivation this page describes is ADR-003 Rev 1. The required one is
+> Rev 2, in [Encryption](../architecture/encryption.md): a system DEK derives from the system
+> master key *and* an object secret held only wrapped under the tenant KEK, and per-tenant
+> dedup is the default. The operational steps below have not been re-checked against it.
+
 Kiseki uses a two-layer encryption model where system-level encryption
 protects data at rest and tenant-level key wrapping controls access.
 This page covers operational aspects of key management: rotation,

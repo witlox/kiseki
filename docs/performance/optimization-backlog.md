@@ -1,5 +1,11 @@
 # Performance Optimization Backlog
 
+> **Implementation reference (ist), not verified against the code.** This page describes
+> how the current build is run: its names, paths, ports, flags and figures were taken from the
+> code when the page was written and have not been re-checked since. What the system must
+> guarantee is stated in `specs/` and the [architecture](../architecture/overview.md) pages;
+> where this page disagrees with them, they win.
+
 Optimizations discovered during the 2026-05-05 in-process spike but not
 shipped. Captured here so if a future change lands in the same code
 path, the relevant items can be picked up at the same time without a

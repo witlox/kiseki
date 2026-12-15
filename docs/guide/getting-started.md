@@ -1,5 +1,11 @@
 # Getting Started
 
+> **Implementation reference (ist), not verified against the code.** This page describes
+> how the current build is run: its names, paths, ports, flags and figures were taken from the
+> code when the page was written and have not been re-checked since. What the system must
+> guarantee is stated in `specs/` and the [architecture](../architecture/overview.md) pages;
+> where this page disagrees with them, they win.
+
 This guide walks through running a single-node Kiseki stack with Docker
 Compose, verifying the deployment, and performing basic S3 operations.
 

@@ -1,5 +1,11 @@
 # ADR-049 storage migration runbook
 
+> **Implementation reference (ist), not verified against the code.** This page describes
+> how the current build is run: its names, paths, ports, flags and figures were taken from the
+> code when the page was written and have not been re-checked since. What the system must
+> guarantee is stated in `specs/` and the [architecture](../architecture/overview.md) pages;
+> where this page disagrees with them, they win.
+
 How to move a fjall keyspace from one path to another when a node's
 ADR-049 tier resolver picks a new path for a tier that already holds
 data. ADR-049 phase 6 specifies a `kiseki-admin storage migrate`

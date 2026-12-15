@@ -1,5 +1,11 @@
 # Competitive perf targets — kiseki vs the field on identical GCP hardware
 
+> **Implementation reference (ist), not verified against the code.** This page describes
+> how the current build is run: its names, paths, ports, flags and figures were taken from the
+> code when the page was written and have not been re-checked since. What the system must
+> guarantee is stated in `specs/` and the [architecture](../architecture/overview.md) pages;
+> where this page disagrees with them, they win.
+
 Back-of-napkin comparison of kiseki against the systems we get asked
 about. The core three: **Lustre** (HPC reference), **Ceph**
 (general-purpose open source), **VAST** (commercial disaggregated
