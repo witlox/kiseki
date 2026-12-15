@@ -91,6 +91,16 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
     When the cluster admin triggers RepairChunk on node-1 for an unknown chunk
     Then node-1 records that repair in its audit log as refused, not accepted
 
+  # I-A1 falsifier: the shipped audit log is append-only with strictly
+  # increasing sequences. Two refused repairs give two admin-action events
+  # on node-1; both must remain, in strictly increasing sequence order.
+  @integration @multi-node @lemma:I-A1
+  Scenario: The audit log keeps every event in strictly increasing sequence order (I-A1)
+    Given a 3-node kiseki cluster
+    When the cluster admin triggers RepairChunk on node-1 for an unknown chunk
+    And the cluster admin triggers RepairChunk on node-1 for an unknown chunk
+    Then node-1's audit log holds both refused repairs in strictly increasing sequence order
+
   # --- Encryption invariant enforcement ---
 
   # --- Edge cases ---

@@ -121,6 +121,9 @@ pub struct ClusterHarness {
     /// Optional chunk-store device-size cap (`KISEKI_CHUNK_DEVICE_BYTES`),
     /// re-applied on restart. `Some` only for the GH #115 ENOSPC cluster.
     chunk_device_bytes: Option<u64>,
+    /// Extra environment for every spawned node, re-applied on restart.
+    /// Empty except for clusters that need a non-default server knob.
+    extra_env: Vec<(String, String)>,
     /// Phase 24, `I-K2`: when `Some`, every inter-node hop (Raft and
     /// fabric/data) goes through this recording forwarder.
     wire_tap: Option<Arc<WireTap>>,
@@ -229,13 +232,13 @@ impl ClusterHarness {
     /// same non-zero `leader_id` (30s deadline) — i.e. an election
     /// has converged.
     pub async fn start(node_count: u64) -> Result<Self, String> {
-        Self::start_inner(node_count, None, None, None).await
+        Self::start_inner(node_count, None, None, None, Vec::new()).await
     }
 
     /// Variant whose inter-node hops all pass through a recording
     /// [`WireTap`] (Phase 24, `I-K2`).
     pub async fn start_tapped(node_count: u64, tap: Arc<WireTap>) -> Result<Self, String> {
-        Self::start_inner(node_count, None, None, Some(tap)).await
+        Self::start_inner(node_count, None, None, Some(tap), Vec::new()).await
     }
 
     /// The cluster's wire tap, if it was started with one.
@@ -251,7 +254,16 @@ impl ClusterHarness {
         node_count: u64,
         chunk_device_bytes: u64,
     ) -> Result<Self, String> {
-        Self::start_inner(node_count, None, Some(chunk_device_bytes), None).await
+        Self::start_inner(node_count, None, Some(chunk_device_bytes), None, Vec::new()).await
+    }
+
+    /// Variant that sets extra server environment on every node, e.g.
+    /// an operator opt-in that the shared default cluster must not have.
+    pub async fn start_with_env(
+        node_count: u64,
+        extra_env: Vec<(String, String)>,
+    ) -> Result<Self, String> {
+        Self::start_inner(node_count, None, None, None, extra_env).await
     }
 
     /// Variant that wires mTLS for the data-path / fabric layer.
@@ -262,7 +274,7 @@ impl ClusterHarness {
     pub async fn start_mtls(node_count: u64) -> Result<Self, String> {
         let node_ids: Vec<u64> = (1..=node_count).collect();
         let certs = Arc::new(crate::steps::mtls_certs::MtlsCerts::generate(&node_ids));
-        Self::start_inner(node_count, Some(certs), None, None).await
+        Self::start_inner(node_count, Some(certs), None, None, Vec::new()).await
     }
 
     /// Borrow the harness's mTLS certs (if any). The negative
@@ -278,6 +290,7 @@ impl ClusterHarness {
         mtls_certs: Option<Arc<crate::steps::mtls_certs::MtlsCerts>>,
         chunk_device_bytes: Option<u64>,
         wire_tap: Option<Arc<WireTap>>,
+        extra_env: Vec<(String, String)>,
     ) -> Result<Self, String> {
         let binary = find_server_binary()?;
 
@@ -367,6 +380,7 @@ impl ClusterHarness {
             true,
             mtls_certs.as_deref(),
             chunk_device_bytes,
+            &extra_env,
         )?;
         wait_for_admin(&mut n1, admin_ready_timeout()).await?;
         nodes.insert(1, n1);
@@ -386,6 +400,7 @@ impl ClusterHarness {
                 false,
                 mtls_certs.as_deref(),
                 chunk_device_bytes,
+                &extra_env,
             )?;
             wait_for_admin(&mut node, admin_ready_timeout()).await?;
             nodes.insert(id, node);
@@ -399,6 +414,7 @@ impl ClusterHarness {
             binary,
             mtls_certs,
             chunk_device_bytes,
+            extra_env,
             wire_tap,
         };
         cluster
@@ -535,6 +551,7 @@ impl ClusterHarness {
             node.data_dir.path(),
             self.mtls_certs.as_deref(),
             self.chunk_device_bytes,
+            &self.extra_env,
         )?;
         // Replace in place — Drop on the old Child has already run via
         // `kill`+`wait` above; we just need to swap the field.
@@ -669,6 +686,22 @@ pub async fn acquire_cluster_3_mtls() -> Result<Arc<Mutex<ClusterHarness>>, Stri
     .await
 }
 
+static CLUSTER_3_AUDIT_XREAD: ClusterCell = OnceCell::const_new();
+
+/// Acquire a 3-node cluster started with `KISEKI_AUDIT_CROSS_TENANT_READ`
+/// (the operator opt-in for tenant-scoped audit queries through the admin
+/// surface). Distinct singleton: the default cluster must keep refusing
+/// those queries (I-A3 scenario). Used by the I-A2 export-isolation scenario.
+pub async fn acquire_cluster_3_audit_xread() -> Result<Arc<Mutex<ClusterHarness>>, String> {
+    acquire_cached(&CLUSTER_3_AUDIT_XREAD, "3-node audit cross-read", || {
+        ClusterHarness::start_with_env(
+            NODE_COUNT_3,
+            vec![("KISEKI_AUDIT_CROSS_TENANT_READ".to_owned(), "1".to_owned())],
+        )
+    })
+    .await
+}
+
 static CLUSTER_1_MTLS: ClusterCell = OnceCell::const_new();
 
 /// Acquire the shared single-node cluster handle in mTLS mode. Used
@@ -741,6 +774,7 @@ fn spawn_node(
     bootstrap: bool,
     mtls_certs: Option<&crate::steps::mtls_certs::MtlsCerts>,
     chunk_device_bytes: Option<u64>,
+    extra_env: &[(String, String)],
 ) -> Result<NodeHandle, String> {
     let data_dir = tempfile::tempdir().map_err(|e| format!("tempdir for node-{node_id}: {e}"))?;
     let child = spawn_with_env(
@@ -754,6 +788,7 @@ fn spawn_node(
         data_dir.path(),
         mtls_certs,
         chunk_device_bytes,
+        extra_env,
     )?;
     Ok(NodeHandle {
         node_id,
@@ -777,6 +812,7 @@ fn spawn_with_env(
     data_dir: &Path,
     mtls_certs: Option<&crate::steps::mtls_certs::MtlsCerts>,
     chunk_device_bytes: Option<u64>,
+    extra_env: &[(String, String)],
 ) -> Result<Child, String> {
     let mut cmd = Command::new(binary);
     cmd.env_clear()
@@ -858,6 +894,9 @@ fn spawn_with_env(
         // GH #115 ENOSPC scenario: cap the file-backed chunk device so
         // a handful of PUTs fills it and the gateway returns a clean 507.
         cmd.env("KISEKI_CHUNK_DEVICE_BYTES", bytes.to_string());
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
     }
     if let Some(certs) = mtls_certs {
         let node = certs.node(node_id);

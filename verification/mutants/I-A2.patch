@@ -1,0 +1,24 @@
+diff --git a/crates/kiseki-audit/src/store.rs b/crates/kiseki-audit/src/store.rs
+index a55529ba..bca177b5 100644
+--- a/crates/kiseki-audit/src/store.rs
++++ b/crates/kiseki-audit/src/store.rs
+@@ -150,14 +150,11 @@ impl AuditOps for AuditLog {
+ 
+     fn query(&self, q: &AuditQuery) -> Vec<AuditEvent> {
+         let shards = self.shards.lock().lock_or_die("store.shards");
+-        let key = q.tenant_id.map_or(ShardKey::System, ShardKey::Tenant);
+-        let Some(shard) = shards.get(&key) else {
+-            return Vec::new();
+-        };
+-
+-        shard
+-            .events
+-            .iter()
++        // MUTANT (I-A2): the tenant scope is ignored; every shard is read.
++        let _ = q.tenant_id;
++        shards
++            .values()
++            .flat_map(|s| s.events.iter())
+             .filter(|e| e.sequence >= q.from)
+             .filter(|e| q.event_type.as_ref().is_none_or(|t| &e.event_type == t))
+             .take(q.limit)

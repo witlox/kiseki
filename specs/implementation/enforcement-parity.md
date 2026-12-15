@@ -4596,6 +4596,67 @@ written.
 - **Step 4 order:** `I-A1`, `I-A2` (ENFORCED candidates), then `I-X3`,
   `I-L4`, `I-C2`, `I-K10`, `I-L1`, `I-L15`, and `I-L2` last.
 
+### Step 4 progress
+
+- **`I-A1`: ENFORCED (2026-12-15), the first row to reach it.**
+  - Scenario: two refused repairs on a real cluster; both events remain,
+    with strictly increasing sequences.
+  - Mutant: the kernel call is replaced by one that stops advancing.
+    Killed on the ordering assertion.
+  - A first mutant (every sequence 0) was killed only because `query`
+    hides sequence 0. It was replaced: **a kill must land on the
+    assertion that states the lemma.**
+- **`I-A2`: stays WIRED.**
+  - The step 3 claim that its kernel decides was wrong. A probe mutant
+    that makes `include_in_tenant_export` always admit SURVIVED the
+    scenario.
+  - Isolation on the shipped path is decided by `AuditLog::query`'s
+    per-tenant shard, which no unit verifies. The kernel only filters
+    peer replies.
+  - The point moved to `store.rs::query`. The store mutant is killed.
+  - Lesson for the remaining rows: step 3's "the kernel decides" is a
+    reading. Step 4 checks it with a kernel-only probe mutant before any
+    ENFORCED.
+- Harness: `ClusterHarness::start_with_env` adds per-cluster server
+  environment. I-A2 runs on its own 3-node cluster with
+  `KISEKI_AUDIT_CROSS_TENANT_READ`, because the default cluster must
+  keep refusing (the I-A3 scenario).
+
+### Analyst answers to the three step 3 questions (2026-12-15, recommendations)
+
+Read by a delegated analyst; the claims that change the picture were
+re-checked. These are recommendations. The owner decides.
+
+- **`I-V2`: the spec is right and the code contradicts it.**
+  - D5 says intents are "durable but not yet visible". (R) reads log
+    prefixes, and the Lean matches that.
+  - ADR-047 §6 says an S3 GET before apply "may 404".
+  - The read-your-intent behaviour comes from #226 P4's volatile overlay,
+    not from ADR-047. The overlay row is created **before** the intent
+    quorum (`mem_gateway.rs:3208`, then the fan at `:3523`), so a reader
+    can see a write that is never acknowledged.
+  - Recommended: gate overlay visibility on incorporation, and serve
+    object read-your-writes through `I-V5`. No spec change.
+  - ADR-047 Follow-up 4 ("pending-intent resolve") contradicts its own §6
+    and should be struck.
+- **`I-L2`: the intent set is per shard, abstracted over replicas.**
+  - Evidence: D2b; `TheoremModel.lean`'s `intents` versus `replicas`;
+    `BridgeDecoupledAckRaft`'s `heldB` filter.
+  - The recovery filter drops only the leader's gathered copy, so `I-L2`
+    holds. The filter is a progress (P) defect, and it exposes `I-L16`.
+  - Not checked: whether any path deletes a peer's copy without
+    incorporating it. Only that would make it a (D) violation.
+  - `I-L2`'s scenario therefore targets the per-shard reading.
+- **`I-L7`: object names are confidential, so the shipped payload breaks
+  `I-L7`.**
+  - D12 and I-K3 put names in the encrypted payload.
+  - Size, composition id, namespace and perspective sequence could become
+    header fields, but only after I-K3's header list is amended (an I-K14
+    carve-out is needed for size).
+  - Seen in passing, by reading: `DeltaHeader.hashed_key` is documented as
+    `sha256(parent_dir_id || name)`, an unkeyed hash of a confidential
+    name in a cleartext header. Recorded on #340; nothing chased.
+
 ### Step 0: split-execution trade-off (2026-12-15)
 
 The evaluation is in the escalation

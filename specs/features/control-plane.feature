@@ -111,6 +111,18 @@ Feature: Control Plane - Tenancy, IAM, policy, placement, federation
     And the refusal names the "KISEKI_AUDIT_CROSS_TENANT_READ" opt-in knob
     And a system-scoped audit query on the same node still succeeds
 
+  # I-A2 falsifier: tenant-scoped audit export never carries another
+  # tenant's events. Tenant exports exist on the shipped server only
+  # under the KISEKI_AUDIT_CROSS_TENANT_READ opt-in, so this runs on a
+  # dedicated cluster started with it. The isolating decision is the
+  # per-tenant shard selection in `AuditLog::query`.
+  @integration @multi-node @lemma:I-A2
+  Scenario: A tenant's audit export holds no other tenant's events (I-A2)
+    Given a 3-node kiseki cluster with cross-tenant audit reads enabled
+    When the cluster admin records a crypto-shred for tenant 00000000-0000-0000-0000-0000000000a1 on node-1
+    Then the audit export for tenant 00000000-0000-0000-0000-0000000000b2 on node-1 holds no event of tenant 00000000-0000-0000-0000-0000000000a1
+    And the audit export for tenant 00000000-0000-0000-0000-0000000000a1 on node-1 holds its crypto-shred event
+
   # --- Cluster-admin break-glass access grants (I-T1) ---
   # A full set of step definitions for these three scenarios has existed in
   # `steps/control.rs` since the IAM work landed, bound to no scenario at

@@ -1543,6 +1543,110 @@ async fn then_system_audit_query_succeeds(w: &mut KisekiWorld) {
 // these are multi-node scenarios rather than single-node.
 // ---------------------------------------------------------------------------
 
+/// I-A2: a cluster started with `KISEKI_AUDIT_CROSS_TENANT_READ`, the
+/// operator opt-in without which tenant-scoped audit queries are refused.
+#[given("a 3-node kiseki cluster with cross-tenant audit reads enabled")]
+async fn given_3_node_audit_xread_cluster(w: &mut KisekiWorld) {
+    let cluster_arc = crate::steps::cluster_harness::acquire_cluster_3_audit_xread()
+        .await
+        .expect("failed to start the audit cross-read 3-node cluster");
+    let guard = cluster_arc.lock_owned().await;
+    assert!(
+        guard.leader_id().await.is_some(),
+        "audit cross-read cluster has no elected leader",
+    );
+    w.cluster.cluster_guard = Some(guard);
+    w.cluster.bucket = Some("default".to_owned());
+}
+
+/// I-A2: record a tenant-scoped audit event through a shipped emitter,
+/// `POST /admin/keys/shred` (appends a `KeyDestruction` event to the
+/// tenant's audit shard on the serving node).
+#[when(regex = r"^the cluster admin records a crypto-shred for tenant (\S+) on node-(\d+)$")]
+async fn when_admin_records_shred(w: &mut KisekiWorld, tenant: String, node_id: u64) {
+    let guard = cluster(w);
+    let node = guard.node(node_id);
+    let url = node.admin_url("admin/keys/shred");
+    let resp = node
+        .http
+        .post(&url)
+        .json(&serde_json::json!({ "tenant_id": tenant, "reason": "bdd I-A2" }))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("POST {url}: {e}"));
+    assert!(
+        resp.status().is_success(),
+        "shred for tenant {tenant} on node-{node_id} failed: {}",
+        resp.status(),
+    );
+}
+
+/// Tenant-scoped audit query through the admin surface (with fan-out).
+async fn tenant_audit_events(
+    node: &crate::steps::cluster_harness::NodeHandle,
+    tenant: &str,
+) -> Vec<serde_json::Value> {
+    let url = node.admin_url(&format!("admin/audit/query?tenant={tenant}&limit=500"));
+    let resp = node
+        .http
+        .get(&url)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("GET {url}: {e}"));
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    assert!(
+        status.is_success(),
+        "tenant audit query {url} returned {status}: {body}"
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(&body).unwrap_or_else(|e| panic!("not JSON ({e}): {body}"));
+    json.get("events")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_else(|| panic!("no `events` array in {body}"))
+}
+
+fn names_tenant(e: &serde_json::Value, tenant: &str) -> bool {
+    e.get("tenant_id")
+        .map(|v| v.to_string().contains(tenant))
+        .unwrap_or(false)
+}
+
+/// I-A2: tenant B's export holds no event of tenant A. The discriminator
+/// step below shows tenant A's own export does hold it, so an export that
+/// returned nothing at all cannot pass this scenario.
+#[then(regex = r"^the audit export for tenant (\S+) on node-(\d+) holds no event of tenant (\S+)$")]
+async fn then_export_excludes_other_tenant(
+    w: &mut KisekiWorld,
+    asked: String,
+    node_id: u64,
+    other: String,
+) {
+    let guard = cluster(w);
+    let events = tenant_audit_events(guard.node(node_id), &asked).await;
+    let leaked: Vec<&serde_json::Value> =
+        events.iter().filter(|e| names_tenant(e, &other)).collect();
+    assert!(
+        leaked.is_empty(),
+        "tenant {asked}'s audit export leaked {} event(s) of tenant {other} (I-A2): {leaked:?}",
+        leaked.len(),
+    );
+}
+
+#[then(regex = r"^the audit export for tenant (\S+) on node-(\d+) holds its crypto-shred event$")]
+async fn then_export_holds_own_shred(w: &mut KisekiWorld, tenant: String, node_id: u64) {
+    let guard = cluster(w);
+    let events = tenant_audit_events(guard.node(node_id), &tenant).await;
+    assert!(
+        events.iter().any(|e| names_tenant(e, &tenant)
+            && e.get("description")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|d| d.contains("bdd I-A2"))),
+        "tenant {tenant}'s own export must hold its crypto-shred event: {events:?}",
+    );
+}
+
 /// Read one node's own audit events via `/admin/audit/query`.
 async fn audit_events_on_node(
     node: &crate::steps::cluster_harness::NodeHandle,
@@ -1753,6 +1857,45 @@ async fn then_audit_records_repair_accepted(w: &mut KisekiWorld, node_id: u64) {
         wall_ms > 1_600_000_000_000,
         "audit event carries no real wall-clock time (wall_ms = {wall_ms}); \
          an unordered compliance record is not a compliance record",
+    );
+}
+
+/// I-A1 (append-only, strictly increasing per shard): node-N's own audit
+/// log returns every recorded event, earlier ones included, with strictly
+/// increasing sequence numbers. The server's `AuditLog::append` takes the
+/// next sequence from `audit_policy_kernel::next_audit_sequence`; a
+/// sequence that repeats or goes backwards fails here.
+#[then(
+    regex = r"^node-(\d+)'s audit log holds both refused repairs in strictly increasing sequence order$"
+)]
+async fn then_audit_log_append_only(w: &mut KisekiWorld, node_id: u64) {
+    let guard = cluster(w);
+    let events = audit_events_on_node(guard.node(node_id)).await;
+    let repairs = events
+        .iter()
+        .filter(|e| {
+            e.get("type").and_then(serde_json::Value::as_str) == Some("AdminAction")
+                && e.get("description")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|d| d.contains("failed"))
+        })
+        .count();
+    assert!(
+        repairs >= 2,
+        "node-{node_id}'s audit log must still hold both refused repairs \
+         (append-only); found {repairs} in {events:?}",
+    );
+    let seqs: Vec<u64> = events
+        .iter()
+        .map(|e| {
+            e.get("sequence")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_else(|| panic!("audit event without a sequence: {e}"))
+        })
+        .collect();
+    assert!(
+        seqs.windows(2).all(|p| p[0] < p[1]),
+        "node-{node_id}'s audit sequences must strictly increase (I-A1), got {seqs:?}",
     );
 }
 
