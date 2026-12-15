@@ -18,7 +18,7 @@
 > | Invariants | **215** across **22** families (+4 from `theorem.md` G34, 2026-12-15) | `grep -cE '^\| *I-[A-Za-z]' specs/invariants.md`; families = distinct `I-<prefix>` |
 > | Invariant roles under the theorem | **44** safety lemmas, all derived (32 for (T)–(A), 11 + `I-A3` for (N) and `π_adm`) · **23** progress · **9** corollaries · **73** refinements (ρ) · **66** policy obligations = 215 (2026-12-15, derived from the proofs) | `specs/theorem.md` §5 lemma index; `make lemma-index` checks it against the derivation's signatures |
 > | Verified production fns | **153** across the 24 units | sum of `selected[]` over `verification/receipts/*.json` |
-> | Lean theorems replayed | **71** protocol + **9** theorem + **40** bridge (2026-12-15) | `verify.sh` `REPLAY_DECLS`, 120 entries; `Kiseki.Theorem.*` are the theorem's and the bridges' (not `grep '^theorem'`) |
+> | Lean theorems replayed | **71** protocol + **11** theorem + **40** bridge (2026-12-15) | `verify.sh` `REPLAY_DECLS`, 122 entries; `Kiseki.Theorem.*` are the theorem's and the bridges' (not `grep '^theorem'`) |
 > | BDD `Scenario:` headers | **402** (36 `@deferred-feature`, 62 `@slow`, 64 `@integration`, 4 `@flaky`) | `specs/features/*.feature` tag census |
 > | …scenarios the runner executes | **370** | 402 − 1 outline + 6 `Examples` − 36 deferred − 1 `@e2e-deferred` = 370; matches the Tier 2 run exactly |
 > | Workspace tests | **2,854** Tier 1 (2,735 + 119 across CI's two invocations) + **31** slow-marked in Tier 2 — re-measured 2026-12-14 | `cargo nextest list --profile fast --workspace --exclude kiseki-acceptance \| wc -l` |
@@ -107,10 +107,10 @@
 >   - 10 bridges;
 >   - the `TheoremAll` umbrella.
 > - `find verification -name '*.lean' | xargs grep -h '^theorem' | wc -l`
->   returns **476**. The replayed set is the **120** named in `verify.sh`'s
+>   returns **487**. The replayed set is the **122** named in `verify.sh`'s
 >   `REPLAY_DECLS`:
 >   - 71 protocol theorems;
->   - 9 for the theorem;
+>   - 11 for the theorem;
 >   - 40 bridge theorems.
 >
 >   `REPLAY_DECLS` is the single source for both the `#print axioms` audit
