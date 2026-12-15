@@ -1,6 +1,6 @@
 # Clause (T): shard merge copies no deltas, and split is not atomic
 
-**Status** (2026-12-15): **open, owed to code** (Phase 24 step 6). Tracked
+**Status** (2026-12-15): **decided (owner), owed to code** (Phase 24 step 6). Tracked
 as GH #338; the issue holds the evidence. This file records the
 rows, the layer at fault and the decision owed.
 
@@ -34,3 +34,8 @@ A scenario that writes to both shards, merges, and reads every key from the surv
 ## Decision owed
 
 Whether merge is disabled on the shipped server until the copy and retire phases are wired.
+
+**Decided (owner, 2026-12-15): refuse.** `MergeShards` answers
+`FAILED_PRECONDITION`, naming the unbuilt copy and retire phases, until
+both are wired. Today it reports success and copies no deltas. Failing test
+first: a scenario that expects the refusal and an unchanged shard map.

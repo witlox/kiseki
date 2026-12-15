@@ -1,6 +1,6 @@
 # The data-plane system master key is the constant `[0x42; 32]`
 
-**Status** (2026-12-15): **open, owed to code** (Phase 24 step 6). Tracked
+**Status** (2026-12-15): **decided (owner), owed to code** (Phase 24 step 6). Tracked
 as GH #109; the issue holds the evidence. This file records the
 rows, the layer at fault and the decision owed.
 
@@ -34,3 +34,25 @@ A real-cluster scenario that fails while the server derives chunk DEKs from a ke
 ## Decision owed
 
 Where the data-plane master key comes from at boot (keymanager fetch, sealed local file, or operator-supplied), and what a node does when it cannot obtain it.
+
+**Decided (owner, 2026-12-15).** ADR-007 already fixes the source: the
+system key manager (the earlier ADR wins). The open half is decided as
+fail-closed:
+
+- **Never serve without the key.** The constant `[0x42; 32]` survives only
+  behind an explicit development opt-in that logs loudly at boot.
+- **Boot:** fetch from the key manager with backoff for a short window
+  (about 30–60 s). On failure the node stays up, reports **not ready**,
+  refuses data requests with a typed error, and keeps retrying in the
+  background; it serves once the key arrives. No crash loop.
+- **Readiness must mean it.** `/health` answers a constant "OK" today
+  (`metrics.rs:1005`); it must reflect key presence.
+- **Key manager lost after boot:** keep serving with the in-memory key; it
+  does not expire, and crypto-shred is per tenant KEK, not the master key.
+  A missed rotation fails closed per chunk.
+- The key is held in memory only, zeroized on shutdown, never written
+  unsealed.
+
+Failing test first: a node started with no reachable key manager is not
+ready and refuses a PUT; it serves after the key manager appears. Owed
+before it: the key-manager fetch path, which does not exist yet.

@@ -4836,3 +4836,30 @@ The owner accepted the three recommendations ("yes"):
   breaks `I-L7` (#340). Moving any field into the header needs an `I-K3`
   amendment first, which is not made here. The unkeyed `hashed_key`
   observation stays on #340.
+
+### Step 5: inventory (2026-12-15, delegated read, partly re-checked)
+
+- No test calls a `*_kernel.rs` function directly; every candidate reaches
+  the kernel through a production wrapper. Of 24 units, 13 have candidates.
+- **Rule applied (decided here):** a test stays if it checks anything the
+  unit's `Proof.verify` does not prove: an enum or code mapping, a tag
+  scan, error wording, a config default. That keeps all 21 tests the
+  inventory marked UNCERTAIN. Only example-only tests of a pure
+  pass-through are deleted; one smoke test per function stays.
+- The inventory proposed 14 deletions. Each is re-read before it goes.
+  **First correction:** `compute_initial_shards_cap` stays, as the only
+  test pinning the default cap 64; the report wrongly said the 3-node
+  test pins the defaults.
+- Deletions wait until Tier 2 run 5 finishes, so the run tests one tree.
+
+### Owner decisions on #109, #338, #342 (2026-12-15)
+
+- **#109:** fail-closed. Key from the system key manager (ADR-007); short
+  boot retry, then up but not ready and refusing data, retrying in the
+  background; keep serving on the in-memory key if the key manager is lost
+  later. `/health` must reflect key presence. Details in the escalation.
+- **#338:** `MergeShards` is refused until copy and retire are wired.
+- **#342:** drain is refused until execution is wired.
+
+All three are step 6 work, each from a failing test, after Tier 2 run 5
+and the step 5 deletions. #109 first needs the key-manager fetch path.
