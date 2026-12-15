@@ -4773,3 +4773,16 @@ lists what changed, the checks run and what stays owed.
 - Tier 1 flake seen once in `make`: `kiseki-transport`
   `health::tests::reprobe_after_interval` (asserts "too soon" against a
   10 ms interval). It passed 3/3 alone; not filed.
+
+### I-T1 traced (2026-12-15)
+
+The last PROVEN-ONLY row is now UNBUILT. No shipped client fills a library
+plaintext cache, so the bridge's hypothesis has nothing to bind to; the
+only plaintext a client keeps is the FUSE page cache, filled through the
+gateway's inline tenant compare, and that compare cannot fire because S3
+serves every request as the bootstrap tenant (#117; shipped-surfaces
+escalation row 1). Evidence in the `I-T1` row. Read, not run: no mutant was
+built, since no shipped surface can present a second tenant.
+
+Gate tally: 1 UNCHECKED (I-A3), 31 UNBUILT, 0 PROVEN-ONLY, 12 WIRED,
+1 ENFORCED.
