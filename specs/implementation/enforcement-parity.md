@@ -4478,6 +4478,26 @@ refcount 0, and the oracle) but no falsifying scenario yet:
 `chunk-storage.feature:168` would not fail if a still-referenced chunk
 were tombstoned.
 
+**Owner, same day: land the sweep.** Classify every row against the code,
+record what is broken with an issue, and leave fixes to step 6.
+`I-C2b` is UNBUILT against #335.
+
+### Step 3 sweep: the PROVEN-ONLY rows (2026-12-15)
+
+| Lemma | Kernel on the shipped path? | Verdict |
+|---|---|---|
+| `I-A1` | yes: `AuditLog::append` takes `next_audit_sequence` | WIRED; ENFORCED candidate |
+| `I-A2` | yes: `/admin/audit/query` filters through `include_in_tenant_export` | WIRED; ENFORCED candidate |
+| `I-L4` | no: `gc_boundary` re-implements the minimum over consumers | WIRED (stops there) |
+| `I-C2` | no: tombstone on refcount 0, plus the orphan scrub | WIRED (stops there) |
+| `I-T1` | no: the read path compares tenants inline | PROVEN-ONLY; bridge mapping not read |
+| `I-CC12` | no: nothing calls the wipe, nothing marks a key destroyed | UNBUILT (issue to file) |
+| `I-V4`, `I-CS2`, `I-K9`, `I-K15`, `I-C2b` | see above | UNBUILT |
+
+Of the 11 PROVEN-ONLY rows, two have a kernel that decides on the shipped
+path: `I-A1` and `I-A2`. Only they can become proof-backed without new
+code. The other WIRED rows need a scenario and a mutant (step 4).
+
 ### Step 0: split-execution trade-off (2026-12-15)
 
 The evaluation is in the escalation
