@@ -1,14 +1,14 @@
 diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
-index ee723eb3..48b2135b 100644
+index 1bee81f1..6df6865a 100644
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
 @@ -1349,7 +1349,8 @@ impl StorageAdminService for StorageAdminGrpc {
                      midpoint,
                      new_leader: kiseki_common::ids::NodeId(self.self_node_id.max(1)),
                  };
--                submit_with_leader_retry(ctrl.as_ref(), cmd, "split").await?;
+-                self.submit_control(cmd, "split").await?;
 +                // MUTANT (I-L15): the split is not proposed to the control-plane log.
-+                let _ = (ctrl, cmd);
++                let _ = cmd;
  
                  // 2. Initialize membership on the new shard's Raft
                  //    group (this node is the new leader). Retry
