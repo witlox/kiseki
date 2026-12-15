@@ -4295,6 +4295,40 @@ Neither was checked.
 - `make` passed: Tier 1 2,737 + 119, 251 smoke scenarios, every gate.
 - **Not run:** `mdbook build`, because `mdbook` is not installed here. `theorem.md` changed by one table cell.
 
+
+### Step 3 record: `I-CS1` (2026-12-15)
+
+**Enforcement point.** `ClusteredChunkStore::quorum_required`, used by the
+replication write's gate (`lib.rs:896`). The runtime sets `min_acks` from
+`defaults_for(cluster_size)`. The EC path computes its own quorum,
+`max(min_acks, fragments needed to read)`, without a cap.
+
+**Defect found and fixed** (`baf8f10a`, red first).
+- The replication quorum was `min(min_acks, 1 + peers.len())`.
+- The server skips a fabric peer whose channel fails to build, with a
+  warning only.
+- In a 3-node cluster with both peers skipped, a write was therefore
+  acknowledged on one copy.
+- The cap was active only in that case. `defaults_for` never sets
+  `min_acks` above the copy count, and one node gets `min_acks = 1`.
+- A 6-node cluster takes the EC path and was not affected. A claim made
+  in conversation that it was is withdrawn.
+- One unit test leaned on the cap: `single_node_write_succeeds_with_no_peers`,
+  with default `min_acks` 2 and no peers. It now configures
+  `defaults_for(1).min_acks`, as the server does.
+
+**Step 4.**
+- D-5 is tagged `@lemma:I-CS1`. Baseline: it passes on the real code.
+- `verification/mutants/I-CS1.patch` makes the quorum 1.
+  `run-mutant.sh I-CS1` reports KILLED: the PUT to the leader returned
+  200 where D-5 requires `quorum lost`.
+- D-5 denies fabric on configured peers, so it would not have caught the
+  cap. The unit test does.
+
+**Verdict: WIRED, data half only.** The metadata half has an enforcement
+point but no tagged scenario: the intent quorum in `put_intent_and_fan`
+for S3 and native writes, and the synchronous emit for POSIX.
+
 ### Step 0: split-execution trade-off (2026-12-15)
 
 The evaluation is in the escalation

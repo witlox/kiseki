@@ -423,7 +423,7 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   # election. Distinct failure mode from the EC 4+2 6-node D-5 promotion
   # (which conflates fabric and Raft loss because killing 3 of 6 also
   # breaks Raft majority).
-  @integration @multi-node @cross-node
+  @integration @multi-node @cross-node @lemma:I-CS1
   Scenario: Write requires 2-of-3 quorum (D-5)
     Given a 3-node kiseki cluster
     And the two non-leader nodes have their incoming fabric denied
