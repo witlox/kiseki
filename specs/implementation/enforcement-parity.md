@@ -3361,3 +3361,28 @@ analyst and architect. No page invents a soll for them.
 8. **G16 is still open.** No lemma states that system key material is
    durable.
 9. **ADR-022's Decision section still says "Use redb".**
+10. **S3 SigV4** and the mapping from access key to tenant rest only on
+    ADR-023 conformance; no invariant states them.
+11. **Revocation** is specified only on the native path (I-NG17,
+    Proposed). Raft peer authentication has no I-Auth row and rests on
+    I-K2 and Ax-C.
+12. **NFS.** Kerberos is unspecified, and NFS-to-tenant mapping is only
+    implied by I-PN7.
+13. **SPIFFE.** I-Auth3 maps SPIFFE IDs to the tenant hierarchy, but
+    I-NG21's canonical pattern carries only `org_id`.
+14. **FIPS.** A-R1 requires FIPS-validated modules, while ADR-044 rev 2
+    makes non-FIPS BLAKE3 the default.
+15. **Admin anonymity.** I-A3 and ADR-015 keep admin views
+    tenant-anonymous, but G38 declassifies attribution, so anonymity is
+    policy above (N), not confidentiality.
+16. **I-Auth2's credential format** is unspecified.
+17. **ADR-003 and ADR-007 still name `kiseki-keyserver`**, a crate that
+    does not exist.
+
+Docs citations the sweep corrected:
+
+- Isolation was called "clause (I)". It is (N).
+- I-NG4 was cited for SAN hardening. The right IDs are I-NG1 and I-NG21.
+- I-C7 and I-C8 were cited for on-disk CRC. The source is ADR-029.
+- I-FUSE-5 was cited for ZeroOnCancel. I-FUSE-5 is the session-thread
+  rule.
