@@ -13,8 +13,8 @@ Formal verification (`verification/`, `make verify-lean`) has three parts.
 - **10 mechanized Lean 4.35.0 protocol modules** have **79** constructive
   theorems replayed through `nanoda_bin`. Four more were retired on
   2026-12-15.
-- **The mechanized theorem** (`verification/theorem/`, 31 modules) has **11**
-  replayed theorems plus **47** replayed bridge theorems:
+- **The mechanized theorem** (`verification/theorem/`, 34 modules) has **11**
+  replayed theorems plus **54** replayed bridge theorems:
   - `kiseki_safety` proves T∧O∧D∧R∧I∧N∧A, plus (A)'s `π_adm` line, from 45
     lemma hypotheses: 33 for (T)–(A) and 12 for (N) and `π_adm`. (N) is
     proven symbolically, under symbolic Ax-C as a hypothesis.
@@ -29,7 +29,7 @@ Formal verification (`verification/`, `make verify-lean`) has three parts.
     `specs/theorem.md` §8.
 
 `verification/verify.sh` `REPLAY_DECLS` is the single source of all these
-figures. It has 137 entries; the `Kiseki.Theorem.*` ones are the theorem's
+figures. It has 144 entries; the `Kiseki.Theorem.*` ones are the theorem's
 and the bridges'. Derive the figures from the array, not from this
 paragraph. See `docs/architecture/formal-verification.md`.
 
@@ -55,14 +55,14 @@ verification/invariant-attribution.py --coverage` computes both and
 excludes `verification/theorem/` by rule: a lemma hypothesis that names an
 ID assumes the invariant, it does not prove it.
 
-- **156 of 218 invariants are claimed** by a README row that the
+- **154 of 218 invariants are claimed** by a README row that the
   attribution gate checks.
 - **182 of 218 are named** by some `.lean` file. This includes docstring
   mentions whose claims the review dropped.
 
 Before the bridge review the figures were 201 claimed and 202 of 211 named.
 The drop is the review working: retired modules, plus claims no theorem
-supported. It is not lost proof. The 62 unclaimed IDs are:
+supported. It is not lost proof. The 64 unclaimed IDs are:
 
 - 9 deliberately not mechanized: `I-Auth2`, `I-FUSE-5`, `I-FUSE-6`,
   `I-K11`, `I-K13`, `I-NG27`, `I-O3`, `I-O4`, `I-O7`.
@@ -70,11 +70,11 @@ supported. It is not lost proof. The 62 unclaimed IDs are:
   the reason per ID.
 - The 4 G34 invariants, which are named only as lemma hypotheses.
 - `I-K21` (Phase 23e, G39a), named only as a lemma hypothesis.
-- 48 dropped by the review: 42 in Phase 23b, plus `I-X1`, `I-K3`,
+- 50 dropped by the review: 42 in Phase 23b, plus `I-X1`, `I-K3`,
   `I-WA4` and `I-CC2` in Phase 23c, less `I-L1` and `I-L2`, which
   `DecoupledAckRaft` now supports (Phase 23f), plus `I-V1`, `I-V3`,
-  `I-A3` and `I-Auth1`, which their Anneal units do not support (Phase 24
-  step 2). `I-TQ` and `I-DI` now have no claim
+  `I-A3`, `I-Auth1`, `I-L15` and `I-D2`, which their Anneal units do not
+  support (Phase 24 step 2). `I-TQ` and `I-DI` now have no claim
   at all.
 
 **Neither figure is proof depth or enforcement.**
@@ -84,7 +84,7 @@ complete inside 2026-12-14 without the proofs underneath changing. Today 0
 of 22 families are fully claimed and 20 partly. Phase 23c's trims took X,
 WA and CC from full to partial.
 
-The gate, `verification/invariant-attribution.py`, reports **172 claims
+The gate, `verification/invariant-attribution.py`, reports **168 claims
 supported, 0 unsupported, 0 allowlisted** across 34 rows. It was 228
 across 38 rows before the review.
 
@@ -199,7 +199,7 @@ today — is parity between Specified, Proven and Enforced: every proven
 rule with a live production caller and a falsifiable test, every
 specified invariant either enforced or explicitly marked unbuilt, and
 gates that cannot go green without having run. Read it for what was
-decided and what is in flight; read `specs/escalations/` (30 files as of 2026-12-15; read each Status line, the formats vary) for
+decided and what is in flight; read `specs/escalations/` (31 files as of 2026-12-15; read each Status line, the formats vary) for
 what is known broken. `specs/architecture/build-phases.md` itself stops
 at Phase 16.
 
@@ -293,7 +293,9 @@ cite implementation that does not exist), `adr-mirror`
 `lemma-index`, `lemma-obligations` (one evidence row per safety lemma,
 no verdict above its evidence; Phase 24) and `kernel-bridge-sync` (a
 kernel predicate restated in a bridge is byte-identical to its Anneal
-unit's `Spec.lean`; Phase 24). Derive the list
+unit's `Spec.lean`; Phase 24 — the fast pre-check; the binding check is
+`verify.sh`'s Lean link step, which proves each restatement equal to the
+unit's own definition by `rfl`). Derive the list
 from the `check:` line rather than trusting this count.
 
 Nine of the eleven are regex heuristics over source text — strictly weaker

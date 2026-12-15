@@ -4119,7 +4119,133 @@ so there is nothing for it to support. The unit keeps its `I-Auth3` and
   - Both changes alter a lemma or a clause, so they are the analyst's. No
     bridge is written before them.
 
-**Remaining for step 2** (computed from the obligation table, not estimated): 14 lemmas with an Anneal unit and no bridge, across 10 units, of which `I-WA8` is blocked on G40. `inplace_view_pin_kernel` still claims `I-K9` and `I-L4`.
+**Remaining for step 2 after the first batch:** 14 lemmas across 10 units.
+
+### Step 2 record, second batch (2026-12-15)
+
+**Rule, applied throughout.** The README claims cell speaks for the
+invariant's *row text*. The obligation table's Anneal column speaks for the
+*Lean lemma*. A unit stays in the column only if a bridge uses its
+predicate in a way that removing the predicate breaks. Where a unit serves
+the row and not the lemma, the README claim stays and the column entry
+goes, with the reason in the row's notes.
+
+| Lemma | Unit | Outcome |
+|---|---|---|
+| `I-L4` | `log_shard`, `view_pin` | **Bridged, three of five conjuncts** (`BridgeLogShardKernel.bridge_I_L4_retention`): views, live pins and audit. Quorum and a transferable base are not the kernels'. |
+| `I-K9` | `tenant_policy` | **Bridged** (`bridge_I_K9`), given a HIPAA read's floor ≥ 2000 ms. `view_pin` leaves the column, keeps the README claim. |
+| `I-C2`, `I-C2b` | `tenant_policy` | **Bridged** (`bridge_I_C2`, `bridge_I_C2b`) from the chunk-GC predicate, under `GcByKernel`. |
+| `I-T1` | `tenant_policy` | **Bridged** (`bridge_I_T1`): plaintexts admitted by the same-tenant check under an injective id encoding are confined for every other tenant (`allPt_owner_confined`). |
+| `I-K15` | `tenant_policy` | **Bridged** (`bridge_I_K15`), given a cached KEK is gone once its TTL has passed since the destroy, and `β ≥ 300` s. |
+| `I-C2b` | `key_epoch_dedup` | **Dropped, README too: contradicted.** See below. |
+| `I-K15` | `key_epoch_dedup` | **Dropped, README too:** none of its seven functions touches a cache TTL. |
+| `I-K10` | `key_epoch_dedup` | **Column only.** `dedup_mode_admissible` serves the row; `IdsOk` is about which ID form a chunk carries. |
+| `I-K6` | `key_epoch_dedup` | **Deferred.** `I_K6` is preserved over time. Its content is the cutover rule, which needs a re-wrap progress model before a bridge is more than its hypothesis. |
+| `I-L14` | `split_merge` | **Column only.** The tie-break is a strict total order, which serves the row; σ-preservation holds for any order-keeping interleaving of disjoint ranges. |
+| `I-L15` | `shard_topology` | **Dropped, README too:** persistence and atomicity, which the kernel never touches. |
+| `I-D2` | `crush_placement` | **Dropped, README too:** the row is auditing transitions; the kernel validates them. |
+
+**Findings.**
+- **The verified shred-compliance kernel encodes the inverse of ADR-010
+  §3.**
+  - ADR-010: with a hold, shred proceeds; without one, a compliance
+    tenant's shred is blocked unless overridden.
+  - `can_shred_with_compliance` blocks a HIPAA shred *while* the hold is in
+    place. It has no production caller.
+  - The production admin endpoint checks no hold and logs every shred as a
+    forced override.
+  - New escalation:
+    `specs/escalations/2026-12-15-shred-compliance-kernel-inverts-adr-010.md`.
+- **The pin rule freezes GC.** `pin_protects_sequence` protects
+  `cand ≤ pin_pos`. That is stricter than `I_L4`'s `b' ≤ p.w`, so any live
+  pin at or above the base blocks every advance
+  (`gc_frozen_by_live_pin`). It is safe for (I). Under a steady stream of
+  pins it is a progress concern for (P), not yet escalated.
+- **Three bridges first came back non-constructive.** `omega` over `Nat`
+  subtraction, and `by_cases` on the undecidable `NoKek`, pulled in
+  `Classical.choice`. The per-file `#print axioms` caught them before
+  `verify.sh` did. They were rewritten with `Nat` lemmas and a positive
+  hypothesis form.
+- **A per-module build hides import order.** Each bridge was compiled
+  alone into a persistent build directory, where every `.olean` already
+  existed. `verify.sh` builds fresh, in `THEOREM_MODULES` order, and
+  `BridgeTenantPolicyKernel` sat ahead of `TheoremNLemmas`, which it
+  imports. The fresh build failed, and **failed silently**: `lean`'s
+  output goes to `axioms.log` in a temporary directory that the exit trap
+  deletes, so the run printed nothing but its step header. The module was
+  moved after the N-layer bridges. `verify.sh` now prints the log when a
+  module fails to compile.
+
+- `I-CC12` (`client_cache`): **bridged** (`BridgeClientCacheKernel.bridge_I_CC12`).
+  It uses both the detection bound (≤ the health interval) and the wipe
+  decision (wipe iff status destroyed).
+- `I-N3` (`node_drain`): **column only.** The caught-up promotion and
+  evict checks serve the row's ordering. `I_N3` needs the drain protocol's
+  model to carry them, and that model belongs to a protocol bridge
+  (`BridgeTopologyDrainAndMerge`, Phase 23b).
+
+**Step 2 stands at:**
+- **11 lemmas PROVEN-ONLY on a kernel bridge:** `I-V4`, `I-CS2`, `I-A1`
+  (one conjunct), `I-A2`, `I-L4` (three conjuncts), `I-K9`, `I-C2`,
+  `I-C2b`, `I-T1`, `I-K15`, `I-CC12`.
+- **2 lemmas left with a unit and no bridge:** `I-K6` (deferred, needs a
+  re-wrap model) and `I-WA8` (blocked on G40).
+- **14 unit–lemma pairs removed** from the column. That count was
+  computed from the table's notes; a first draft of this line said 12.
+  - Nine of them also lost the README claim: `I-V1`, `I-V2`, `I-V3`,
+    `I-A3`, `I-Auth1`, `I-L15`, `I-D2`, plus `key_epoch_dedup`'s
+    `I-C2b` and `I-K15`.
+  - Six of those invariants are now claimed by no row: `I-V1`, `I-V3`,
+    `I-A3`, `I-Auth1`, `I-L15`, `I-D2`.
+- **The figures** were re-derived after each batch. The bridge count is in
+  `verify.sh`'s `REPLAY_DECLS`.
+
+### Step 2 record: the Anneal → bridge link made a Lean check (2026-12-15)
+
+**The question.** The owner asked whether the Anneal MIR layer was still
+right. It was: the full `make verify-lean` passed, with 24/24 units, 144
+declarations and the replay. But the link from a unit to a kernel bridge
+was weaker than it read.
+- A bridge restated the unit's predicate as text.
+- Only `kernel-bridge-sync.py`'s byte comparison tied the copy to the
+  predicate Anneal proved.
+
+**Decided.**
+- `verify.sh` now compiles each unit's `Spec.lean` outside Anneal, against
+  Anneal's prebuilt `Trusted` library. This is the same file Anneal proves
+  the Rust against in step [2/5].
+- It then compiles one generated file per (unit, bridge) pair.
+  `kernel-bridge-sync.py --emit-links` writes them, and each states
+  `@Spec.<Name> = @<bridge>.<Name> := rfl` for every restated predicate.
+- Pairs are separate environments because every unit's module is `Spec`
+  and declares `Spec.specs`, so two cannot be imported together.
+- The byte comparison stays as `make`'s fast pre-check. Lean's check is the
+  binding one.
+
+**Checks.**
+- Positive: 15 predicates linked across 5 pairs. `verify.sh
+  --protocols-only` passed with 144 audited and the replay passing.
+- Negative: in `BridgeClientCacheKernel`'s copy, a conjunct the bridge
+  proof does not use was changed from `* 1000` to `* 1001`.
+  - The bridge module still compiled.
+  - The link step failed and named the pair.
+  - The file was restored.
+  - Lean reported the failure as a recursion-depth limit while comparing
+    the numerals, not a clean mismatch. It is still a failure.
+- A same-type, wrong-body definition was also rejected (`Type mismatch`
+  on `rfl`) in a hand test.
+
+**What is still not checked by Lean.**
+- That a unit's spec is the right rule. The shred-compliance unit is
+  verified and inverts ADR-010 §3; see that escalation.
+- The bridges' hypotheses about how production calls a kernel. That is
+  step 3.
+- The receipt binds a spec-manifest digest, not `Spec.lean`'s file hash. The
+  link is to the file in the tree, which the same `make verify-lean` run
+  re-proves.
+
+**Also corrected:** `formal-verification.md` said the theorem modules have
+"51 theorems". `REPLAY_DECLS` has 65 `Kiseki.Theorem.*` entries.
 
 **Checks run for this batch (commit `416c21c1`).**
 - `make verify-lean` passed with `BridgeViewPinKernel` registered: 24/24 units, 135 declarations, 0 `sorryAx`, nanoda replay passed.
