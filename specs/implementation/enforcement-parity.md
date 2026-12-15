@@ -3386,3 +3386,52 @@ Docs citations the sweep corrected:
 - I-C7 and I-C8 were cited for on-disk CRC. The source is ADR-029.
 - I-FUSE-5 was cited for ZeroOnCancel. I-FUSE-5 is the session-thread
   rule.
+
+**Phase 23e is to be finalized across specs, ADRs, Lean and docs (owner,
+2026-12-15).**
+
+Owner decisions:
+
+- **Native crypto boundary.** Follow I-K2 and ADR-042 §10. ServerOnly is
+  the default. The server seals every write in both modes, because the
+  chunk ID and the object secret need the tenant scope key. Plaintext
+  crosses only the authenticated client edge. TrustedCompute changes
+  reads only. `domain-model.md` §6 is amended to match.
+- **RDMA bindings (cxi, ibverbs) carry only ciphertext.** They carry
+  tenant data only as sealed envelopes: TrustedCompute reads and
+  server-to-server chunk traffic. A ServerOnly plaintext response must
+  use an encrypted binding. Ax-C then holds with no new assumption.
+- **FIPS is a profile requirement.** A-R1 is amended: a regulated
+  deployment must run the FIPS profile. Both profiles satisfy Ax-C, and
+  the default stays BLAKE3.
+- **Base transfer is settled in ADR-040.** An ADR-040 revision makes
+  D6.2 the decision, in engine-neutral terms:
+  - a shard snapshot carries the base and its boundary `b`;
+  - it is installed atomically;
+  - the receiver resumes from `b`.
+
+  The wire format is left to implementation. This closes the spec side
+  of the 2026-12-14 pruned-shard escalation; the code stays owed.
+
+Defaults taken without an owner question:
+
+- **Tenant attribution at the client edge.** One new invariant: every
+  client-edge request is attributed to exactly one tenant from its
+  authenticated credential. That credential is the mTLS SAN for native
+  and NFS-over-TLS, and the SigV4 access key for S3. Kerberos is not part
+  of the soll.
+- **Revocation.** I-Auth1 gains certificate revocation on every mTLS
+  listener.
+- **SPIFFE.** I-Auth3 is reconciled with I-NG21's canonical pattern.
+  I-Auth2's credential format stays the tenant IdP's choice.
+- **G16 is closed by a new (D) lemma:** system key material is held to
+  the quorum standard and can be restored. It is mechanized in the (D)
+  derivation.
+- **I-CC1** uses I-K10's chunk-ID function, not SHA-256.
+- **I-C5** adopts ADR-024's ReadOnly and Full thresholds.
+- **I-A3:** admin anonymity is policy above (N), not confidentiality
+  (G38).
+- **Stale names in ADRs.** `domain-model.md`, `module-graph.md` and the
+  stale ADR text (ADR-022, -026, -030 and -040 on redb; ADR-003 and -007
+  on `kiseki-keyserver`) are corrected, and ist notes are marked as
+  historical.
