@@ -1,6 +1,10 @@
 # ADR-030: Dynamic Small-File Placement and Metadata Capacity Management
 
 **Status**: Accepted
+**Note (Phase 23e):** the `.redb` file names in §2 are the storage layout of
+ADR-022 rev-1. ADR-022 rev-5 and rev-7 moved these stores to fjall and removed
+redb. The placement decision (a metadata tier and a capacity-managed
+small-object tier on system NVMe) does not depend on the engine.
 **Date**: 2026-04-22
 **Deciders**: Architect + domain expert
 **Adversarial review**: 2026-04-22 (6 findings: 1C 2H 2M 1L, all resolved)

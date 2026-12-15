@@ -83,7 +83,9 @@ permits (§7, G2).
 **Ax-C — cryptography.** The AEAD (AES-256-GCM) is IND-CCA secure; `H`
 is collision-resistant; HMAC is a PRF; keys are generated with full
 entropy (`I-K7`, `A-R1`). Every link that carries tenant data is
-authenticated and encrypted. `I-PN7`'s plaintext NFS fallback, which
+authenticated, and either encrypts its channel or carries tenant data
+only sealed — the RDMA bindings take the second route (`I-NG29`).
+`I-PN7`'s plaintext NFS fallback, which
 needs two flags, takes a deployment outside the theorem (§7 G36d).
 
 **Ax-K — key custody.** `K_t` is held only by tenant `t`'s KMS and by
@@ -177,8 +179,8 @@ ack(δ, t)  ⇒  □ ( refs(δ) ⊆ durable(C) )     while any composition refer
 δ ∈ L_s ∪ I_s, tenant t  ⇒  decryptable by t's authorized principals, until destroy(K_t) or F7
 ```
 
-and **the truth itself** — `κ_s,b`, `L_s[b..]` and `I_s` — is held to the
-quorum standard, and after any failure `F` permits it can be **restored
+and **the truth itself** — `κ_s,b`, `L_s[b..]` and `I_s` — and the
+system key material it needs (`I-K21`) are held to the quorum standard, and after any failure `F` permits it can be **restored
 to full redundancy**. The second half is not implied by the first; F6 is
 why it is needed (§7, G2).
 
@@ -189,8 +191,8 @@ is part of the truth. The third line closes the case where every byte is
 durable and the key is not: losing a system key epoch loses the data.
 Destroying `K_t` is the one sanctioned exception — it is what (N)'s
 shred line requires.
-`I-K6` covers rotation; no lemma yet states that system key material is
-itself durable (G16).
+`I-K6` keeps every needed epoch in use through a rotation; `I-K21` holds
+those epochs to the quorum standard of the truth (G16).
 
 ### (R) Reads — every answer is a projection of a durable prefix
 
@@ -371,20 +373,20 @@ The counts below are derived from this table, not maintained separately.
 |---|---|---|
 | **T** | I-X3, I-V1, I-L14, I-L17 | 4 |
 | **O** | I-L1, I-L3, I-L15, I-L16 | 4 |
-| **D** | I-L2, I-L5, I-CS1, I-K6, I-N3 | 5 |
+| **D** | I-L2, I-L5, I-CS1, I-K6, I-K21, I-N3 | 6 |
 | **R** | I-V2, I-V3, I-V5, I-CS2, I-K9 | 5 |
 | **I** | I-L4, I-C2, I-C2b, I-V4 | 4 |
 | **N** | I-T1, I-T3, I-K1, I-K2, I-K4, I-K10, I-K15, I-L7, I-Auth1, I-WA5, I-CC12 | 11 |
 | **A** | I-A1, I-A2, I-A3, I-A6, I-A7, I-T4c, I-D2, I-N6, I-NG7, I-NG23, I-WA8 | 11 |
 | **P** | I-L6, I-K12, I-K18, I-O1, I-O9, I-N2, I-N7, I-WA2, I-SE6, I-SF7, I-PN5, I-PN9, I-CC9, I-NG8, I-NG11, I-NG14, I-NG28, I-FUSE-1, I-FUSE-2, I-FUSE-3, I-FUSE-4, I-FUSE-7, I-FUSE-8 | 23 |
 | **C** | I-L8, I-NG4, I-K5, I-K11, I-CS3, I-WA1, I-WA9, I-PN2, I-CC8 | 9 |
-| **ρ** | I-L9→I-L3, I-CP1→I-X3, I-CP2→I-X3, I-CP3→I-X3, I-CP6→I-X3, I-CP9→I-V2, I-SF5→I-N3, I-NG22→I-V2, I-O5→I-L14, I-T5→I-L1, I-T7→I-L1, I-NG5→I-L16, I-NG10→I-L1, I-NG12→I-L1, I-NG18→I-L16, I-NG24→I-L16, I-C1→I-L5, I-C8→I-L5, I-D1→I-L5, I-D4→I-L5, I-D5→I-L5, I-N4→I-N3, I-N5→I-N3, I-SF3→I-N3, I-SE1→I-C2, I-SE2→I-C2, I-SE4→I-C2, I-CP-Move→I-X3, I-CP4→I-V2, I-CP5→I-V2, I-CP5b→I-V2, I-NG2→I-V2, I-NG3→I-V5, I-NG6a→I-V2, I-NG6b→I-V2, I-NG16→I-V2, I-CC1→I-V2, I-CC3→I-CS2, I-CC5→I-CS2, I-CC6→I-CS2, I-CC7→I-V2, I-CC11→I-V2, I-CC13→I-V2, I-O8→I-CS1, I-SE3→I-C2, I-A4→I-L4, I-X1→I-T1, I-X2→I-K10, I-T4→I-T3, I-K3→I-L7, I-K8→I-K4, I-K13→I-Auth1, I-K17→I-K4, I-K19→I-T3, I-O2→I-L7, I-O3→I-T3, I-NG1→I-T1, I-NG15→I-T1, I-NG17→I-T1, I-NG20→I-WA5, I-NG21→I-Auth1, I-NG25→I-Auth1, I-WA3→I-WA5, I-WA4→I-WA5, I-WA6→I-WA5, I-WA10→I-WA5, I-WA11→I-WA5, I-WA14→I-T1, I-WA15→I-WA5, I-CC2→I-CC12, I-PN1→I-T1, I-PN3→I-Auth1, I-PN7→I-Auth1 | 73 |
+| **ρ** | I-L9→I-L3, I-CP1→I-X3, I-CP2→I-X3, I-CP3→I-X3, I-CP6→I-X3, I-CP9→I-V2, I-SF5→I-N3, I-NG22→I-V2, I-O5→I-L14, I-T5→I-L1, I-T7→I-L1, I-NG5→I-L16, I-NG10→I-L1, I-NG12→I-L1, I-NG18→I-L16, I-NG24→I-L16, I-C1→I-L5, I-C8→I-L5, I-D1→I-L5, I-D4→I-L5, I-D5→I-L5, I-N4→I-N3, I-N5→I-N3, I-SF3→I-N3, I-SE1→I-C2, I-SE2→I-C2, I-SE4→I-C2, I-CP-Move→I-X3, I-CP4→I-V2, I-CP5→I-V2, I-CP5b→I-V2, I-NG2→I-V2, I-NG3→I-V5, I-NG6a→I-V2, I-NG6b→I-V2, I-NG16→I-V2, I-CC1→I-V2, I-CC3→I-CS2, I-CC5→I-CS2, I-CC6→I-CS2, I-CC7→I-V2, I-CC11→I-V2, I-CC13→I-V2, I-O8→I-CS1, I-SE3→I-C2, I-A4→I-L4, I-X1→I-T1, I-X2→I-K10, I-T4→I-T3, I-K3→I-L7, I-K8→I-K4, I-K13→I-Auth1, I-K17→I-K4, I-K19→I-T3, I-O2→I-L7, I-O3→I-T3, I-NG1→I-T1, I-NG15→I-T1, I-NG17→I-T1, I-NG20→I-WA5, I-NG21→I-Auth1, I-NG25→I-Auth1, I-WA3→I-WA5, I-WA4→I-WA5, I-WA6→I-WA5, I-WA10→I-WA5, I-WA11→I-WA5, I-WA14→I-T1, I-WA15→I-WA5, I-CC2→I-CC12, I-PN1→I-T1, I-PN3→I-Auth1, I-PN7→I-Auth1, I-Auth5→I-T1, I-NG29→I-T1 | 75 |
 | **Π** | I-L10, I-L11, I-L12, I-L13, I-C3, I-C5, I-D3, I-T2, I-O4, I-O6, I-O7, I-K20, I-Auth2, I-N1, I-WA7, I-WA12, I-WA13, I-WA16, I-WA17, I-WA18, I-WA19, I-SF1, I-SF2, I-SF4, I-SF8, I-CC10, I-PN4, I-PN6, I-PN8, I-NG9, I-NG13, I-NG19, I-NG27, I-FUSE-5, I-FUSE-6, I-TQ1, I-TQ2, I-TQ3, I-TQ4, I-SE5, I-DI1, I-DI2, I-DI3, I-DI4, I-DI5, I-DI6, I-DI7, I-DI8, I-DI9, I-DI10, I-DI12, I-DI13, I-C4, I-C6, I-C7, I-DI11, I-T6, I-SF6, I-A5, I-K7, I-K14, I-K16, I-Auth3, I-Auth4, I-NG6c, I-NG26 | 66 |
 <!-- lemma-index:end -->
 
-**44 safety lemmas, 23 progress
-lemmas, 9 corollaries, 73 refinements, 66 obligations — 215.** The
-derivation needs 32 lemmas for (T)(O)(D)(R)(I)(A). (N) and the `π_adm`
+**45 safety lemmas, 23 progress
+lemmas, 9 corollaries, 75 refinements, 66 obligations — 218.** The
+derivation needs 33 lemmas for (T)(O)(D)(R)(I)(A). (N) and the `π_adm`
 line need 12: the 11 of row N, plus `I-A3`. Among the invariants that
 concern confidentiality but are not (N) lemmas, `I-K7` is Ax-C's AEAD
 (Π), `I-K14` is an opt-in that D12 (a) prices (Π), and the rest are
@@ -439,10 +441,10 @@ hypothesis and every clause.
 | Part | Where |
 |---|---|
 | Abstract model (D1–D15), failure model F, and every §4 line, one tagged `def` each. `theorem-sync --final` passes: 23 of 23 lines are stated and none is deferred | `TheoremModel.lean`, `TheoremFailure.lean`, `TheoremClauses.lean`, `TheoremCrypto.lean` |
-| **(T)(O)(D)(R)(I)(A) derived from 32 lemmas** (`safety_from_lemmas`), for every execution, not only the reference's | `TheoremLemmas.lean`, `TheoremDerivation.lean` |
+| **(T)(O)(D)(R)(I)(A) derived from 33 lemmas** (`safety_from_lemmas`), for every execution, not only the reference's | `TheoremLemmas.lean`, `TheoremDerivation.lean` |
 | **(N), both lines, and (A)'s `π_adm` line derived from 12 lemmas** (`clause_N`, `clause_A_adm`, `n_from_lemmas`), symbolically | `TheoremNLemmas.lean`, `TheoremNDerivation.lean` |
 | **The theorem as one statement** (`kiseki_safety`) | `TheoremMain.lean` |
-| Satisfiable: every execution of a reference system in F satisfies (T)–(A) (`reference_satisfies`). The reference meets all 32 + 12 lemmas (`reference_lemmas`, `ref_NLemmas`). `refS` meets every hypothesis of `kiseki_safety` (`reference_satisfies_all`) | `TheoremSatisfiable.lean`, `TheoremRefLemmas.lean`, `TheoremNReference.lean`, `TheoremMain.lean` |
+| Satisfiable: every execution of a reference system in F satisfies (T)–(A) (`reference_satisfies`). The reference meets all 33 + 12 lemmas (`reference_lemmas`, `ref_NLemmas`). `refS` meets every hypothesis of `kiseki_safety` (`reference_satisfies_all`) | `TheoremSatisfiable.lean`, `TheoremRefLemmas.lean`, `TheoremNReference.lean`, `TheoremMain.lean` |
 | Not vacuous (`witness`, `n_witness`). The witness execution acks a write, answers a read with it, prunes past a stalled audit consumer and records the gap, pins, splits a shard and destroys a tenant key. In its security layer, an outsider without `K_0` sees tenant 0's sealed payload. Two contents differing in that payload are `≈_0` and give the outsider symbolically equal observations, while tenant 0's own workload tells them apart | `TheoremWitness.lean`, `TheoremNReference.lean` |
 | **Key derivation** (§7 G37, ADR-003 Rev 2). Knowledge is closed under derivation as well as unwrapping, and `I_K4` requires that deriving a key of `t`'s domain needs a key of `t`'s domain. The reference derives each DEK from the system master key and the object's `K_t`-wrapped secret; its cluster admin holds the master key and still learns nothing (`n_witness`). Under Rev 1's derivation, a DEK from the master key alone, the same execution meets every other (N) lemma and (N) fails (`rev1_breaks_N`, `rev1_other_lemmas`) | `TheoremCrypto.lean`, `TheoremNReference.lean` |
 | Each lemma's docstring is its `invariants.md` row, generated (`gen_lemmas.py --check`). §5's roles are checked against the proofs (`lemma-index.py`) | `gen_lemmas.py`, `verification/lemma-index.py` |

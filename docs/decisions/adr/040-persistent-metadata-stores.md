@@ -19,6 +19,10 @@ ADR-036 (LogOps shard management)
 
 ## Revision history
 
+- **rev 3** (Phase 23e): §D6.2 is decided, in engine-neutral terms. A
+  shard snapshot carries the shard base and its boundary; the bundle's
+  format and channel are implementation choices, not a sibling ADR
+  (`theorem.md` G39e). §D6.1 is the regime before log compaction.
 - **rev 1** (2026-04-30, commit `a08e479`): initial draft.
 - **rev 2** (2026-04-30, this revision): incorporates adversary
   findings F-1..F-7 from
@@ -406,29 +410,30 @@ works without a coordinated bundle transfer**, and it's correct
 *as long as* the snapshot exposes the full delta history (which it
 does today).
 
-**D6.2 Future (when log compaction lands).** A snapshot at log
-index N replaces deltas before N with a state summary; deltas before
-N are no longer visible to `read_deltas`. The hydrator's `read_deltas(from = 1)` returns nothing in `[1, N)`, only deltas
-`[N+1, tip]`. Compositions created by deltas `[1, N)` are lost on
-the receiving node.
+**D6.2 Base transfer (decided, rev 3).** Once log compaction prunes
+deltas below the boundary `b`, a replica that joins or falls behind
+cannot rebuild the shard from deltas alone: everything below `b` exists
+only as the shard base `κ_s,b` (`theorem.md` D4). The shard snapshot at
+boundary `b` therefore carries:
 
-Resolution (deferred, captured here so the implementer doesn't have
-to redesign): the per-shard openraft snapshot grows two new fields,
-`compositions_blob` and `views_blob`, each a redb-encoded byte slice
-(or path-pointer to a sidechannel transfer). On `install_snapshot`,
-the receiving node:
+1. the composition store's state as of `b` — the base itself, the store
+   whose abstraction is `κ_s,b` (`I-X3`); and
+2. `b`, recorded as the store's `last_applied_seq`.
 
-1. Stages the bundled redbs to `metadata/compositions.redb.staging`
-   and `metadata/views.redb.staging`.
-2. Atomic-renames the staging files into place once the snapshot
-   install fully succeeds (mirror the openraft state-machine
-   commit point — both succeed or both fail).
-3. The `meta.last_applied_seq` in the bundled redb tells the
-   hydrator where to resume.
+On install, the receiver stages the bundle and makes it current
+**atomically with the Raft state machine's snapshot commit**: both take
+effect or neither does. The hydrator then resumes from `b + 1`, so the
+receiver's truth is `(κ_s,b, L_s[b..], I_s)` with nothing missing.
 
-A separate ADR ratifies the bundle format + transfer protocol when
-log compaction is enabled. That ADR is **not** ADR-040; it's a
-sibling that depends on this one.
+Views are not part of the truth. They are rebuilt from the base and the
+retained suffix (`I-V1`); a bundle may carry them only as an
+optimisation. Wrapped object secrets travel inside the composition
+records as opaque blobs, never unwrapped (ADR-003 Rev 2).
+
+This is the construction of the transferable base that `I-L4` and
+`theorem.md` `D_truth` require. The bundle's wire format, and whether it
+travels inside the Raft snapshot or over a side channel, are
+implementation choices recorded with the implementation.
 
 **D6.3 Self-defense — gap detection via `earliest_visible_seq`.**
 

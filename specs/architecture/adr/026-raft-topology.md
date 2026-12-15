@@ -147,7 +147,7 @@ If Strategy A proves insufficient at extreme scale:
 ## References
 
 - ADR-005: EC and chunk durability
-- ADR-022: Storage backend (redb)
+- ADR-022: Storage backend (fjall since rev-7; redb at rev-1)
 - ADR-024: Device management
 - TiKV Multi-Raft: https://tikv.org/deep-dive/scalability/multi-raft/
 - openraft: https://datafuselabs.github.io/openraft/

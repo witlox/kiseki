@@ -127,7 +127,7 @@ in place above; the table records what was wrong.
 | G13 | (P) | Satisfied by a system that rejects every request with a typed error | Valid requests must succeed |
 | G14 | (T) | Truth was defined over a fixed shard set; nothing required split or merge to preserve state | `σ(t⁻) = σ(t⁺)` across topology changes. Escalation `2026-12-12-split-midpoint-carry-loss-…` is the violation this names |
 | G15 | (D) | The built ADR-047 ancient cutoff drops re-gathered intents behind a log-index cutoff during leader recovery (`raft_shard_store.rs` §"PART 8 §6", counter `kiseki_log_dedup_ancient_refused_total`). F5 permits a partition of any length. If an acknowledged intent that was **never incorporated** can reach that path, the shipped code violates (D) inside `F` | None to the clause: (D) is the spec. **Not checked** whether such an intent can reach the cutoff — an enforcement question for ADR-047's gate-2 |
-| G16 | (D) | Durable ciphertext whose key is lost satisfies "nothing acknowledged is lost" | Decryptability line in (D). `I-K6` covers rotation only; no lemma states that system key material is durable — a lemma is owed |
+| G16 | (D) | Durable ciphertext whose key is lost satisfies "nothing acknowledged is lost" | Decryptability line in (D). `I-K6` covers rotation only; no lemma stated that system key material is durable. **Closed by G39a**: `I-K21` is a (D) lemma, and `clause_D` takes it |
 | G17 | (N) | D12 declassified only cross-tenant plaintext equality. `H(p)` as chunk ID lets anyone who sees IDs confirm any candidate plaintext — more than equality with another tenant's data | D12 (b) declassifies `H(p)`, which is exactly what `A-K4` already accepts |
 
 Also corrected: (A) said "exactly one" of its three routes; leases use
@@ -260,4 +260,20 @@ Neither part changes a clause; both change what the lemmas and D12 say.
 | ID | Where | Defect | Resolution |
 |---|---|---|---|
 | G38 | D12, ADR-017 | ADR-017 said the cluster admin cannot see which tenants reference which chunks. No invariant required that, and the soll rules it out. Shards are single-tenant, and a delta's cleartext header names its shard (`I-K3`), so every chunk reference is attributable. D12 kept the execution's structure fixed without saying so | Owner decision: attribution is declassified explicitly. D12 states that structure is common to `E` and `E'`. ADR-017 now promises only what the soll does: content stays hidden, while refcount and attribution are visible. The clause and the Lean statement are unchanged, because `EquivT` already varies contents only |
+
+### G39 — Phase 23e: what the soll-docs sweep found (2026-12-15)
+
+Found while rewriting the architecture and security pages from the
+specs alone. Each was decided by the owner or taken as the default the
+owner was shown; see `implementation/enforcement-parity.md` Phase 23e.
+
+| ID | Where | Defect | Resolution |
+|---|---|---|---|
+| G39a | (D), G16 | No lemma held system key material to the quorum standard, so losing every replica of a key epoch was not a violation of any lemma | New `I-K21`, a (D) lemma. The model gains a `keys` Raft group, `D_truth` its quorum conjunct, and `clause_D` takes `I_K21` |
+| G39b | Ax-C, `I-NG25`–`I-NG27` | The RDMA bindings authenticate but do not encrypt their channel, and under the ServerOnly default they would carry plaintext. Ax-C was false for them | New `I-NG29` (ρ → `I-T1`): an RDMA binding carries tenant data only sealed, and ServerOnly responses use an encrypted binding. Ax-C now reads "encrypts its channel or carries tenant data only sealed" |
+| G39c | `domain-model.md` §6, `I-K2`, ADR-042 §10 | The domain model put all encryption in the native client; `I-K2` and ADR-042 make the server seal and, by default, decrypt | `I-K2` and ADR-042 hold. The domain model is amended: the server seals every write; TrustedCompute changes reads only |
+| G39d | `A-R1`, ADR-044 rev 2 | A-R1 required FIPS-validated modules of every build; the default profile is BLAKE3 | A-R1 is a deployment-profile requirement: regulated deployments run the FIPS profile. Both profiles satisfy Ax-C |
+| G39e | `I-L4`, `D_truth`, ADR-040 §D6.2 | `D_truth` requires a transferable base, and the only construction was a deferred sketch | ADR-040 Rev 2 decides it: a shard snapshot carries `κ_s,b` and `b`, installed atomically |
+| G39f | `I-Auth1`, `I-Auth3`, client edge | Revocation was specified only on the native path, the S3 and NFS tenant mapping had no invariant, and `I-Auth3`'s "tenant hierarchy" disagreed with `I-NG21`'s pattern | `I-Auth1` rejects revoked certificates on every mTLS listener; new `I-Auth5` (ρ → `I-T1`) attributes every client-edge request to one tenant; `I-Auth3` follows `I-NG21` |
+| G39g | `I-A3`, G38 | Admin anonymity read as a confidentiality property, which G38 rules out | `I-A3` is presentation policy above (N) |
 
