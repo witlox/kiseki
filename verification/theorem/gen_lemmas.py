@@ -61,6 +61,7 @@ LEMMAS = [
     ¬ (E.sys t).refsLive c"""),
     ("I-K6", "I_K6", """∀ t s, ∀ d ∈ ((E.sys t).shards s).log ++ ((E.sys t).shards s).intents,
     (E.sys t).tenantKey d.key.1 = .live → d.epoch ∈ (E.sys t).sysKeys"""),
+    ("I-K21", "I_K21", """∀ t, E.cfg.maj .keys ≤ (E.sys t).copies .keys"""),
     ("I-N3", "I_N3", """∀ t s, ((E.sys t).shards s).used = true → ((E.sys t).shards s).retired = false →
     E.cfg.maj (.shard s) ≤ (E.sys t).copies (.shard s) ∧ ((E.sys t).shards s).transferable = true"""),
     ("I-V3", "I_V3", """∀ t r w v, E.label t = .read r → r.answer = .ok w v → r.surface = .posix →

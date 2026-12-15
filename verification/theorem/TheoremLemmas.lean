@@ -127,6 +127,10 @@ def I_K6 (E : Exec) : Prop :=
   ∀ t s, ∀ d ∈ ((E.sys t).shards s).log ++ ((E.sys t).shards s).intents,
     (E.sys t).tenantKey d.key.1 = .live → d.epoch ∈ (E.sys t).sysKeys
 
+/-- **I-K21**: System key material is held to the quorum standard of the truth: every system master key epoch that any retained object still needs (I-K6) is durable on a quorum of the system key manager's Raft group (I-K12), and after any failure the failure model permits it can be restored to full redundancy. Losing an epoch loses every object sealed under it, so this is a durability rule, not an availability one (`theorem.md` (D), G16). -/
+def I_K21 (E : Exec) : Prop :=
+  ∀ t, E.cfg.maj .keys ≤ (E.sys t).copies .keys
+
 /-- **I-N3**: For every shard the draining node holds a voter slot in, a replacement voter is added on a surviving node, caught up to the leader's committed index, and promoted to voter before the old voter is removed. The cluster MUST NOT operate below RF=3 for any shard at any intermediate state during a drain (consistent with I-CS1, ADR-026). -/
 def I_N3 (E : Exec) : Prop :=
   ∀ t s, ((E.sys t).shards s).used = true → ((E.sys t).shards s).retired = false →

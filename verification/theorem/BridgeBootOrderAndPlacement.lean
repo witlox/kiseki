@@ -158,7 +158,7 @@ theorem cp_move_reference_safety (E : Exec) (L : Nat → ShardId → Keyspace)
   have h := reference_lemmas hR hInF hX
   have hm : SafetyLemmas (withStores E L) :=
     ⟨cp_move_supports_I_X3 E L h.X3 hF hAdm, h.V1, h.V2, h.L14, h.L17, h.L15, h.L16,
-      h.L3, h.L1, h.CS1, h.L2, h.L5, h.C2, h.C2b, h.V4, h.K6, h.N3, h.V3, h.CS2,
+      h.L3, h.L1, h.CS1, h.L2, h.L5, h.C2, h.C2b, h.V4, h.K6, h.K21, h.N3, h.V3, h.CS2,
       h.K9, h.V5, h.L4, h.A1, h.A2, h.NG7, h.NG23, h.A6, h.T4c, h.D2, h.N6, h.WA8,
       h.A7⟩
   exact ⟨hm, safety_from_lemmas hm⟩

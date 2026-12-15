@@ -535,6 +535,7 @@ theorem inv_retopo (h : Inv cfg S) (G : RetopoOK S retire fresh map') :
       · exact h.copies _
     | cp => exact h.copies .cp
     | audit => exact h.copies .audit
+    | keys => exact h.copies .keys
   keys := fun x d hd hl => by
     simp only [retopo_sysKeys]
     simp only [retopo_tenantKey] at hl
