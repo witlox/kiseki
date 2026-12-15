@@ -3239,3 +3239,16 @@ inductive lemma, and the axiom audit is clean.
 
 **Replay list.** Two new entries: 122 in total, 11 for the theorem. The
 `^theorem` count is re-measured at 487.
+
+**Correction (2026-12-15): stale storage names.** ADR-003 Rev 2 named
+`compositions.redb` and `small/objects.redb`, and its note in ADR-040
+sat inside the redb layout sketch. redb has been gone since ADR-022 rev-7
+(2026-12-13). Compositions moved to fjall in rev-2 and the small-object
+store in rev-5, with the same postcard record, so the design is
+unaffected. Only the names were stale.
+- The names are now engine-neutral.
+- The ADR-040 note moved under its Status line, marked as the reason the
+  redb layout is historical.
+- **Cause:** ADR-040 and ADR-030 were read as current without checking.
+  They still describe redb as current in about 80 places, and ADR-022
+  rev-7 does not reach them.

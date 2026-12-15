@@ -1,6 +1,12 @@
 # ADR-040: Persistent Metadata Stores (CompositionStore, ViewStore)
 
 **Status**: Accepted (CompositionStore landed in commit 9e55e64; ViewStore landed in commit 2de72ff)
+**Note (2026-12-15, ADR-003 Rev 2):** each chunk reference in a stored
+`Composition` carries its chunk secret only as an opaque blob wrapped under
+the tenant KEK. The hydrator copies the blob and never unwraps it, so the
+composition store holds no unwrapped secret, whatever engine backs it. The
+redb layout below is historical: ADR-022 rev-2 moved compositions to fjall,
+and rev-7 moved views and removed redb.
 **Date**: 2026-04-30 (proposed); 2026-05-03 (fully implemented)
 **Deciders**: Architect role; implementer to execute after rev-2 adversary sign-off
 **Context**: Phase 17 items 2 + 3 follow-ups from
@@ -203,9 +209,6 @@ Each redb has two tables:
 // compositions.redb
 const COMPOSITIONS: TableDefinition<'_, &[u8;16], &[u8]>
     = TableDefinition::new("compositions");      // value = postcard(Composition)
-// Each chunk reference in a Composition carries its chunk secret only as
-// an opaque blob wrapped under the tenant KEK (ADR-003 Rev 2). The hydrator
-// copies the blob and never unwraps it; this store holds no unwrapped secret.
 const META: TableDefinition<'_, &str, &[u8]>
     = TableDefinition::new("meta");              // see D4
 
