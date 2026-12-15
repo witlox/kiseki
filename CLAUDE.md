@@ -199,7 +199,7 @@ today — is parity between Specified, Proven and Enforced: every proven
 rule with a live production caller and a falsifiable test, every
 specified invariant either enforced or explicitly marked unbuilt, and
 gates that cannot go green without having run. Read it for what was
-decided and what is in flight; read `specs/escalations/` (31 files as of 2026-12-15; read each Status line, the formats vary) for
+decided and what is in flight; read `specs/escalations/` (43 files as of 2026-12-15, counted by `ls specs/escalations | wc -l`; read each Status line, the formats vary) for
 what is known broken. `specs/architecture/build-phases.md` itself stops
 at Phase 16.
 
