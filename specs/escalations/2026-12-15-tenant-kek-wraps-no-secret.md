@@ -167,3 +167,9 @@ step. They still state the old model:
   enabled (default)" and "opted out (HMAC chunk IDs)";
 - `specs/features/external-kms.feature:79`: "unwrapped derivation
   parameters".
+
+**Decided (2026-12-15, owner): the older attribution question.**
+Attribution is declassified explicitly (`theorem.md` §7 G38):
+- D12 states that structure is common to `E` and `E'`;
+- ADR-017 Rev 2 promises that content stays hidden, while refcount and
+  attribution are visible.

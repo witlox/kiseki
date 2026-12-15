@@ -1,14 +1,34 @@
 # ADR-017: Dedup Refcount Metadata Access Control
 
-**Status**: Accepted
+**Status**: Accepted. **Rev 2** accepted 2026-12-15 (`theorem.md` §7 G38).
+
+## Revision history
+
+- **Rev 2** (2026-12-15).
+  - **What Rev 1 said:** chunk metadata carries no per-tenant attribution,
+    and the cluster admin cannot see which tenants reference which chunks.
+  - **Why that was wrong:** no invariant required it, and the soll rules
+    it out. Shards are single-tenant, and a delta's cleartext header names
+    its shard (`I-K3`), so every chunk reference is attributable to its
+    tenant.
+  - **The decision (owner):** attribution is declassified explicitly in
+    `theorem.md` D12. This ADR now promises what the soll does: content
+    stays hidden, while refcount and attribution are visible.
+- **Rev 1** (2026-04-17): total refcount only, without per-tenant
+  attribution.
 **Date**: 2026-04-17
 **Context**: B-ADV-2 (cross-tenant dedup refcount metadata)
 
 ## Decision
 
-Chunk refcount metadata stores **total refcount only**, without per-tenant
-attribution. Tenant-to-chunk mapping is derived from composition metadata
-(which is tenant-encrypted).
+**Rev 2.** Chunk refcount metadata is system-visible and may be keyed by
+tenant (`cluster chunk state`, keyed by `(tenant_id, chunk_id)`). Tenant
+attribution is **declassified**, not protected (`theorem.md` D12, §7 G38).
+What stays hidden is content: names, attributes and chunk plaintext
+(`I-K3`, (N)).
+
+The rest of this section is Rev 1 and is kept as the record of what was
+decided then. Its attribution claims are superseded.
 
 ### Mechanism
 

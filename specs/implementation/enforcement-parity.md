@@ -3252,3 +3252,31 @@ unaffected. Only the names were stale.
 - **Cause:** ADR-040 and ADR-030 were read as current without checking.
   They still describe redb as current in about 80 places, and ADR-022
   rev-7 does not reach them.
+
+**Decision: tenant-to-chunk attribution (owner, 2026-12-15).
+Attribution is declassified explicitly** (`theorem.md` §7 G38).
+
+The question was settled from the spec alone, also by owner decision. The
+layers are:
+- **specs and Lean state the soll;**
+- **code is the ist;**
+- **ADRs and docs** may carry ist notes, but only marked ones.
+
+**What the soll says:**
+- No invariant protects attribution.
+- Single-tenant shards plus the cleartext shard header (`I-K3`) make
+  attribution visible by construction.
+- D12 kept the execution's structure fixed without saying so.
+
+**Changes:**
+- D12 now says that structure is common to `E` and `E'`.
+- ADR-017 Rev 2 promises only what the soll does.
+- The glossary's *Cluster chunk state* is rewritten as soll. It had been
+  reporting ist: phases and gateway messages.
+- No Lean change. `EquivT` already varies contents only, so the Lean
+  already stated this soll.
+
+**Not done (owed):**
+- ADR-026, ADR-030 and ADR-040 still describe redb-era storage as
+  current. Their implementation notes need marking as historical, as
+  ADR-022 rev-7 did for itself.
