@@ -4385,6 +4385,24 @@ theorem-level fact is a model change, and was not taken.
   POSIX read-after-sync, the lemma's second conjunct, have no tagged
   scenario.
 
+### Steps 3–4 on PROVEN-ONLY rows, batch 1: view pin kernel (2026-12-15)
+
+The kernel is called from shipped code in both rows, but the feature it
+guards is not built, so it never decides. Verdicts stay PROVEN-ONLY.
+
+- **`I-V4`.** No production path acquires a read pin.
+  - `view.proto` has the messages but no RPC.
+  - Only acceptance steps call `acquire_pin`.
+  - `protects_sequence` has no production caller.
+  - Log GC uses the consumer-watermark floor, which ignores pins.
+  - The lemma's pin half holds vacuously.
+- **`I-CS2`.** The read path calls the staleness kernel only for a
+  `BoundedStaleness` view. The server creates a single `ReadYourWrites`
+  view, and nothing else creates views.
+- **Owed: the owner's choice per row.** Build the feature (the pin RPC
+  with GC honouring pins; configurable `BoundedStaleness` views), or mark
+  the row UNBUILT with an issue.
+
 ### Step 0: split-execution trade-off (2026-12-15)
 
 The evaluation is in the escalation
