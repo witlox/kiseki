@@ -599,11 +599,14 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   # node — leader explicitly initializes membership after the
   # control-plane RecordSplit commits. Pins that gap closure: pre-#4
   # the new shard existed only on the calling node.
-  @integration @multi-node @shard-mgmt @cross-node
+  # Also the I-L15 falsifier: the split reaches every node only through
+  # the control-plane log, so each node must know the new shard by id.
+  @integration @multi-node @shard-mgmt @cross-node @lemma:I-L15
   Scenario: SplitShard creates the new shard's per-shard Raft group on every node (ADR-033 §4)
     Given a 3-node kiseki cluster
     When the admin calls SplitShard for the bootstrap shard via node-1 admin gRPC
     Then every node logged the apply hook registering the new shard locally
+    And every node knows the split's new shard locally
 
   # P3a refusal contract (error-taxonomy 41b23b5, GH #223): a shard
   # whose delta log has been pruned (gc boundary > 1) REFUSES

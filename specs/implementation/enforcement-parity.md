@@ -4652,6 +4652,14 @@ written.
   - Every node's own `ReadDeltas` must be byte-identical once the tips
     meet.
   - Mutant: apply stamps the replica's local wall clock. Killed.
+- **`I-L15`: WIRED (2026-12-15).**
+  - The split scenario now requires every node to know the new shard by
+    id.
+  - Mutant: skip the control-plane `RecordSplit` proposal. Killed at the
+    `SplitShard` RPC, not at that assertion: no node, the serving one
+    included, can create the shard without the log.
+  - A per-node divergence mutant would need the apply hook, which is in
+    the owner's WIP file. Not written.
 - **Build caveat, all step 4 runs.**
   - Servers were built from the working tree, so they carry the owner's
     uncommitted GH #192 WIP (`runtime.rs`, `cluster_control/store.rs`:

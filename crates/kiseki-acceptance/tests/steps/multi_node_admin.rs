@@ -612,6 +612,40 @@ async fn then_apply_hook_fired_on_every_node(w: &mut KisekiWorld) {
     );
 }
 
+/// I-L15: a topology change reaches every replica through the
+/// control-plane log. `GET /cluster/shards/{id}/leader` answers 404 on a
+/// node that does not know the shard, so each node must stop answering
+/// 404 for the split's new shard. Unlike the registry-size gauge above,
+/// this names the new shard, so an earlier split in the same suite run
+/// cannot satisfy it.
+#[then("every node knows the split's new shard locally")]
+async fn then_every_node_knows_new_shard(w: &mut KisekiWorld) {
+    let right = w
+        .cluster
+        .name_index_state
+        .get("split_right_shard_id")
+        .cloned()
+        .expect("SplitShard step must run first");
+    let guard = cluster(w);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    for n in guard.nodes() {
+        let url = n.admin_url(&format!("cluster/shards/{right}/leader"));
+        loop {
+            let status = n.http.get(&url).send().await.map(|r| r.status());
+            if matches!(status, Ok(s) if s != reqwest::StatusCode::NOT_FOUND) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "node-{} does not know the split's new shard {right} within 10s \
+                 (last: {status:?}) — the topology change did not reach it (I-L15)",
+                n.node_id,
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+}
+
 /// Parse `kiseki_raft_transport_registry_size` from a Prometheus
 /// text-format scrape. Returns `0.0` when the metric is missing —
 /// the scenario assertion treats that as a failure too.
