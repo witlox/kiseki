@@ -40,7 +40,7 @@ def I_WA5 (S : SecExec) : Prop :=
 def I_A3 (S : SecExec) : Prop :=
   ∀ τ P, ∀ a ∈ S.arts τ P, a.1 = .audit → ∀ t, ConfinedP t (Conf S t) a.2
 
-/-- **I-T1**: Tenants are fully isolated. No cross-tenant data access. No delegation tokens, no cross-tenant key sharing. **Declassified by design (`theorem.md` D12, §7 G3):** for tenants on the default global-hash dedup (I-K10), whether their plaintext equals another tenant's is observable (`A-K4`); plaintext lengths are observable except where I-K14 padding applies. "No cross-tenant data access" holds unqualified; "no cross-tenant information flow" holds only up to this declassification. Opted-out (HMAC) tenants are not subject to the equality leak. -/
+/-- **I-T1**: Tenants are fully isolated. No cross-tenant data access. No delegation tokens, no cross-tenant key sharing. **Declassified by design (`theorem.md` D12, §7 G3):** for tenants that opt in to global-hash cross-tenant dedup (I-K10), whether their plaintext equals another tenant's is observable (`A-K4`); plaintext lengths are observable except where I-K14 padding applies. "No cross-tenant data access" holds unqualified; "no cross-tenant information flow" holds only up to this declassification. Tenants on the default per-tenant (HMAC) dedup are not subject to the equality leak. -/
 def I_T1 (S : SecExec) : Prop :=
   ∀ τ P, ∀ a ∈ S.arts τ P, ∀ u, a.1 = .cache u → ∀ t, t ≠ u →
     ConfinedP t (Conf S t) a.2
@@ -50,7 +50,7 @@ def I_CC12 (S : SecExec) : Prop :=
   ∀ t id τd, S.E.label τd = .destroyKey t id → ∀ τ, τd + 1 + S.beta ≤ τ →
     ∀ P, ∀ a ∈ S.arts τ P, a.1 = .cache t → ConfinedP t (Conf S t) a.2
 
-/-- **I-K10**: Chunk ID derivation: hash(plaintext) for default tenants (cross-tenant dedup active). HMAC(plaintext, tenant_key) for opted-out tenants (cross-tenant dedup impossible, zero co-occurrence leak). -/
+/-- **I-K10**: Chunk ID derivation: HMAC(plaintext, tenant_key) by default (cross-tenant dedup impossible, zero co-occurrence leak). hash(plaintext) only for tenants that opt in to cross-tenant dedup (cross-tenant dedup active, co-occurrence observable per `A-K4`). Amended 2026-12-15 (`theorem.md` §7 G37): the default was hash(plaintext); owner decision. -/
 def I_K10 (S : SecExec) : Prop :=
   ∀ τ P, ∀ a ∈ S.arts τ P, IdsOk S a.2
 
