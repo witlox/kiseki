@@ -814,7 +814,10 @@ fn spawn_with_env(
         // Pin the harness to gRPC fabric until the harness learns to
         // allocate a fabric-tcp port and thread `KISEKI_FABRIC_TCP_*`
         // env vars through. Production stays on TCP-framed by default
-        // (no env var → default = tcp). Tracked in followup #350.
+        // (no env var → default = tcp). Tracked in #161. Observed
+        // 2026-12-15: under this pin the server still binds the
+        // TCP-framed listener on `data_port + 50`, and a 20-node start
+        // hit `Address already in use` there.
         .env("KISEKI_FABRIC_TRANSPORT", "grpc")
         .env("KISEKI_ALLOW_PLAINTEXT_NFS", "true")
         .env("KISEKI_INSECURE_NFS", "true")

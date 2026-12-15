@@ -3802,7 +3802,55 @@ steps 5 and 6 interleaved.
     its record so far is 4 failures in 5 full-suite runs and 0 failures in
     3 isolated runs.
   - New failure: "Given a 20-node kiseki cluster". node-10's admin
-    endpoint never became ready within 60 s. Not yet diagnosed.
+    endpoint never became ready within 60 s.
+    - Its log shows three `Address already in use` errors, all logged as
+      non-fatal, on ports the server *derives* from its allocated ones:
+      the advisory stream server, the TCP-framed fabric listener on
+      `data_port + 50`, and the TCP-framed native binding.
+    - So the harness's `KISEKI_FABRIC_TRANSPORT=grpc` pin does not stop
+      the `+50` bind. The issue is #161; the harness comment had cited a
+      nonexistent #350 and now cites #161.
+    - Not established: why node-10 then stopped logging without becoming
+      ready. Collision is a lead, not the cause.
+- **Tier 2 run 3 (2026-12-15, `05af7f7e`, node logs on).**
+  - Unit tiers all passed. BDD: **374 passed, 1 failed** of 375.
+  - **GH #99 passed again.** Its record is now 4 failures in 6 full-suite
+    runs; the last two passed. The split fix did not touch its path. The
+    multi-node cluster is one singleton shared by every `@multi-node`
+    scenario (`acquire_cluster`), so state left by earlier scenarios fits
+    better than load. Not settled; it needs more runs.
+  - **The split scenario passed.** That says only that the control-plane
+    leader also led the source shard this time. The escalation stands.
+  - **The 20-node start failed again at node-10: 2 of 3 runs, the same
+    node each time.** `/health` is a constant "OK" (`metrics.rs:1005`),
+    so readiness means only that node-10's metrics listener answers, and
+    it never did. Its log looks like a normal boot at this log level.
+    - The port map, rebuilt from the run's node logs, puts node-4's
+      `data_port + 50` on node-10's *raft* port, 31010, not its metrics
+      port. Node-10 still bound raft, because the harness held its reserved
+      ports until spawn. So these collisions cost the *earlier* node a
+      derived listener; they do not explain node-10.
+    - No cluster-size cap exists in the code.
+    - **Passes alone: 2 of 2** (`KISEKI_SCENARIO_FILTER`). Like #99, it
+      depends on the rest of the suite.
+    - **Hypothesis, not checked:** the reservation window. The harness
+      releases each port reservation just before spawning
+      (`cluster_harness.rs`, `PortReservation::release`), while other
+      scenarios run concurrently and other singleton clusters stay alive.
+      An ephemeral bind or connect elsewhere can take the released metrics
+      port before node-10 binds it.
+    - **Against that hypothesis:** a failed metrics bind would log
+      `ERROR metrics server error` (`runtime.rs:2794`), which `warn`
+      level keeps, and node-10 logged none. Boot also got past the metrics
+      spawn to the data-path listener. So the listener most likely bound,
+      and `/health` still went unanswered for 60 s. A starved runtime fits
+      better than a stolen port.
+    - **Not root-caused.** Next: a full-suite run with node logs at
+      `info` for `kiseki_server`, plus a thread dump of node-10 when
+      `/health` times out.
+- **Step 0 exit not met.** Three consecutive green runs need: the split
+  escalation decided, the 20-node start root-caused, and #99 settled.
+  Tier 3 (`make e2e`) has not run.
   - The midpoint scenario failed again, *with* the 10 s convergence wait
     added after run 1. node-2's log names the cause:
 
