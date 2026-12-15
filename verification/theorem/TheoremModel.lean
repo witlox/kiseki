@@ -106,6 +106,9 @@ inductive Group where
   | shard (s : ShardId)
   | cp
   | audit
+  /-- The system key manager's group, which holds the system master key
+      epochs (`I-K12`, `I-K21`). -/
+  | keys
 deriving DecidableEq
 
 /-- D9. A pin keeps prefix `w` of a shard readable until `expiry` (`I-V4`). -/

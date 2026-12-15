@@ -83,7 +83,10 @@ replication, durability guarantee.
 
 **Key invariants**:
 - Within a shard, deltas have a total order (I-L1)
-- A committed delta is durable on a majority of replicas before ack (I-L2)
+- A write is acked once its chunks and its delta (as an intent with a
+  perspective sequence) are durable on a quorum (`min_acks`, a majority of
+  the shard's voters) of replicas; Raft then incorporates the intent into
+  the log (I-L2, ADR-047)
 - A delta is immutable once committed (I-L3)
 
 **Failure domain**: Per-shard. Leader loss → transient latency (election).
@@ -115,7 +118,8 @@ enforcement.
 **Failure domain**: Per-chunk or per-device. Chunk loss recoverable
 via replication/EC. Device loss affects chunks placed on that device.
 
-**Consumes from**: Key Management (system DEKs for encryption),
+**Consumes from**: Key Management (the system master key, from which the
+sealing side derives each DEK together with the object secret),
 Control Plane (placement policy, retention holds).
 **Produces for**: View Materialization (chunk reads), Native Client
 (chunk reads), Protocol Gateway (chunk reads via views).
@@ -136,8 +140,8 @@ bookkeeping (refcounts).
 **Key invariants**:
 - A composition belongs to exactly one tenant (I-X1)
 - A composition's chunks respect the tenant's dedup policy (I-X2)
-- A composition's mutation history is fully reconstructible from its
-  shard's deltas (I-X3)
+- A composition's current state is fully reconstructible from its
+  shard's truth: the shard base plus the retained deltas (I-X3)
 
 **Failure domain**: Coupled to Log — if a shard fails, its compositions
 are affected.
@@ -159,7 +163,8 @@ discard, rebuild from log.
 **Owns**: View state, materialization lag, view lifecycle.
 
 **Key invariants**:
-- A view is derivable from its source shard(s) alone (I-V1)
+- A view is derivable from its source shard(s) alone: each shard's base
+  plus its retained deltas, with no external state (I-V1)
 - A view's observed state is a consistent prefix of its source log(s)
   up to some watermark (I-V2)
 - Reads from a view see a snapshot at a specific log position (I-V3)
@@ -203,22 +208,30 @@ Key Management (tenant KEK for wrapping), Control Plane (gateway placement).
 
 **Responsibility**: Client-side library running in workload processes.
 Expose POSIX (FUSE) and native API. Detect access patterns, select best
-transport (libfabric/CXI → verbs → TCP), cache, and perform tenant-layer
-encryption. Plaintext never leaves the workload process.
+transport (libfabric/CXI → verbs → TCP), and cache. The client is a tenant
+client at the client edge (`I-K2`): the server seals every write, because
+the chunk ID and object secret need the tenant scope key. Reads are
+decrypted by the server by default (ServerOnly) and reach the client over
+an encrypted binding; a namespace in TrustedCompute mode returns sealed
+envelopes that the client decrypts itself (ADR-042 §10, I-NG29).
 
 **Key entities**: Native client instance, FUSE mount, Transport selector.
 
 **Owns**: Client-side caching, transport negotiation, access pattern
-detection, client-side encryption.
+detection, and TrustedCompute decryption of reads.
 
-**Trust boundary**: Runs on tenant compute. Holds tenant key material
-in process memory. Encrypts before any data leaves the process.
+**Trust boundary**: Runs on tenant compute, inside the tenant's client
+domain (`theorem.md` D11). Plaintext it receives or caches is the
+tenant's, and is wiped on crypto-shred (I-CC12). Under TrustedCompute it
+also holds per-chunk `sys_key` and the tenant's unwrap results in process
+memory (I-NG6c accepts that a shred cannot revoke them).
 
 **Failure domain**: Per-client-process. Crash loses in-flight uncommitted
 writes (same as any client). No cluster-wide impact.
 
 **Consumes from**: View Materialization (view reads), Log (delta writes),
-Chunk Storage (chunk reads/writes), Key Management (tenant KEK).
+Chunk Storage (sealed chunk reads under TrustedCompute), Key Management
+(`sys_key`, TrustedCompute only).
 **Produces for**: Workload (POSIX/native API).
 
 ---
@@ -237,10 +250,13 @@ secret, Tenant root, Key epoch, Envelope, System key manager, Tenant KMS.
 operations, epoch tracking, crypto-shred orchestration, audit trail
 for key events.
 
-**Two-layer encryption model (C)**:
-- System layer: system DEK encrypts chunk data. Always on.
-- Tenant layer: tenant KEK wraps system DEK for tenant-scoped access.
-  No double encryption — one data encryption pass, key wrapping for access control.
+**Two-layer encryption model (C, ADR-003 Rev 2)**:
+- System layer: the system master key (one per epoch) is one input to
+  every DEK. A DEK seals each object once (AES-256-GCM). Always on.
+- Tenant layer: the tenant KEK wraps each object's **object secret** and
+  the tenant root. The DEK is derived from the master key **and** the
+  object secret and is never stored, so neither layer alone yields it.
+  No double encryption — one data encryption pass; wrapping controls access.
 
 **Key rotation**: Epoch-based (C). New data uses current epoch keys.
 Background re-encryption migrates old data. Full re-encryption available
@@ -254,6 +270,7 @@ as admin action for key-compromise incidents.
 - Key rotation does not lose access to old data until explicit cutover (I-K6)
 - Authenticated encryption everywhere (I-K7)
 - Keys are never logged, printed, transmitted in the clear, or in config files (I-K8)
+- System key material is durable to the quorum standard of the truth (I-K21)
 
 **Failure domain**: KMS unavailability blocks new encrypt/decrypt
 operations. Cached keys may sustain a bounded window. Tenant key loss
@@ -261,8 +278,9 @@ without escrow = data loss. This context's availability is as critical
 as the Log's.
 
 **Consumes from**: Control Plane (tenant/key policy, compliance regime).
-**Produces for**: Chunk Storage (system DEKs), Protocol Gateway (tenant
-KEK for wrapping), Native Client (tenant KEK for wrapping).
+**Produces for**: Protocol Gateway (the system master key for local
+derivation; unwrap of object secrets under the tenant KEK), Native Client
+(`sys_key` per chunk, TrustedCompute reads only, ADR-042 §10).
 
 ---
 
@@ -366,8 +384,8 @@ delays, or corrupts a data-path operation. See I-WA1 / I-WA2 in invariants.
 | Control Plane | All contexts | Policy, placement, tenant config, compliance tags |
 | Log | Composition, View Materialization | Deltas (ordered, durable) |
 | Composition | Chunk Storage | Chunk references (refcounts) |
-| Key Management | Chunk Storage | System DEKs |
-| Key Management | Protocol Gateway, Native Client | Tenant KEK (wrapping) |
+| Key Management | Protocol Gateway | System master key (local DEK derivation); object-secret unwrap under the tenant KEK |
+| Key Management | Native Client | `sys_key` per chunk, TrustedCompute reads only (ADR-042 §10) |
 | View Materialization | Protocol Gateway, Native Client | Materialized view state |
 | Chunk Storage | View Materialization, Native Client | Chunk data (encrypted) |
 | Native Client | Advisory Channel → all contexts | Workflow advisory hints (advisory only) |

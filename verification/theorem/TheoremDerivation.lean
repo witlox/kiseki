@@ -79,8 +79,8 @@ theorem refs_durable (hL5 : I_L5 E) (hC2 : I_C2 E) (hV4 : I_V4 E) :
     · exact hd
 
 theorem clause_D (hCS1 : I_CS1 E) (hL2 : I_L2 E) (hL3 : I_L3 E) (hL5 : I_L5 E)
-    (hC2 : I_C2 E) (hV4 : I_V4 E) (hK6 : I_K6 E) (hN3 : I_N3 E) (hL15 : I_L15 E) : D E := by
-  refine ⟨?_, ?_, hK6, fun t => ⟨fun s hu hr => hN3 t s hu hr, hL15.2.1 t⟩⟩
+    (hC2 : I_C2 E) (hV4 : I_V4 E) (hK6 : I_K6 E) (hN3 : I_N3 E) (hL15 : I_L15 E) (hK21 : I_K21 E) : D E := by
+  refine ⟨?_, ?_, hK6, fun t => ⟨fun s hu hr => hN3 t s hu hr, hL15.2.1 t, hK21 t⟩⟩
   · intro t s d hack t' ht'
     refine mono_prop (fun u => ∃ s', d.idem ∈ (((E.sys u).shards s').log ++
         ((E.sys u).shards s').intents).map Delta.idem) (fun u hu => ?_) (t + 1) t' ht'
@@ -186,6 +186,7 @@ structure SafetyLemmas (E : Exec) : Prop where
   C2b : I_C2b E
   V4 : I_V4 E
   K6 : I_K6 E
+  K21 : I_K21 E
   N3 : I_N3 E
   V3 : I_V3 E
   CS2 : I_CS2 E
@@ -208,7 +209,7 @@ structure SafetyLemmas (E : Exec) : Prop where
 theorem safety_from_lemmas (h : SafetyLemmas E) : SafetyTODRIA E :=
   ⟨clause_T h.X3 h.V1 h.V2 h.L14 h.L17 h.L15 h.L16,
     clause_O h.L3 h.L1 h.L15 h.L16,
-    clause_D h.CS1 h.L2 h.L3 h.L5 h.C2 h.V4 h.K6 h.N3 h.L15,
+    clause_D h.CS1 h.L2 h.L3 h.L5 h.C2 h.V4 h.K6 h.N3 h.L15 h.K21,
     clause_R h.V2 h.V3 h.CS1 h.CS2 h.K9 h.L3 h.V5,
     clause_I h.L5 h.C2 h.C2b h.V4 h.L4,
     clause_A h.A1 h.A2 h.NG7 h.NG23 h.A6 h.T4c h.D2 h.N6 h.WA8 h.A7⟩

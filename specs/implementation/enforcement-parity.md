@@ -3280,3 +3280,242 @@ layers are:
 - ADR-026, ADR-030 and ADR-040 still describe redb-era storage as
   current. Their implementation notes need marking as historical, as
   ADR-022 rev-7 did for itself.
+
+## Phase 23e — docs swept to the soll (2026-12-15, in progress)
+
+**Decided by the owner:**
+
+- **Soll pages are rewritten from specs, ADRs and Lean only:**
+  `docs/architecture/`, `docs/security/` and the formal pages. No code
+  is read.
+- **Ist pages get a banner saying they are unverified:** `docs/admin/`,
+  `api/`, `guide/`, `operations/` and `performance/`. They are not
+  checked against code in this phase.
+- **History moves out of the published spec.**
+  - `theorem.md` §7's gap log moves to `specs/theorem-gaps.md`, and its
+    references are updated.
+  - `theorem.md` keeps the soll; its §8 states what is proven, assumed
+    and stated.
+  - `formal-verification.md` becomes a present-tense description.
+  - History stays here and in git.
+- **Execution:** parallel by section, through background delegates under
+  `roles/delegate.md`. Every diff is reviewed before it lands, with one
+  PR per section.
+
+**Moved here from `docs/architecture/formal-verification.md` (Phase 23e):
+the defects that spec-first verification found.** This is history, so it
+no longer appears in the published page. The text below is verbatim.
+
+### Production defects caught and closed during formal verification
+
+Authoring `Spec.lean` directly from `specs/invariants.md` and Kiseki's ADRs — rather than transcribing existing Rust branches — surfaced five classes of concrete spec-vs-code discrepancies and edge-case defects, all fixed in production `crates/`:
+
+| Subsystem & Governing Spec | Defect Surfaced by Spec-First Verification | Production Resolution |
+|---|---|---|
+| **Pool capacity headroom** (`I-C5`, [ADR-024](../decisions/adr/024-device-management-and-capacity.md), [ADR-048](../decisions/adr/048-slab-ec-compactor.md)) | `PoolHealth` in `crates/kiseki-chunk/src/device.rs` modeled only 4 states (omitting `ReadOnly`), conflating client placement rejection (`Critical`) with internal compaction/repair cutoff. | Expanded `PoolHealth` to 5 states (`Healthy`, `Warning`, `Critical`, `ReadOnly`, `Full`) with distinct `accepts_client_placements` (`< critical_pct`) and `accepts_internal_writes` (`< readonly_pct`) gates so slab compaction and EC repair retain headroom above `critical_pct`. |
+| **64-bit integer overflow at multi-PiB scale** (`I-SF2`, `I-L10`, `I-L11`, `I-L13`) | `total * u64::from(pct) / 100` in `system_disk.rs` overflowed `u64` above `~184 PiB`, and shard-ratio multiplications (`shards * 1000 >= nodes * floor`) could wrap at extreme `u32`/`u64` boundaries. | Replaced raw multiplication-before-division with exact `(bytes / 100) * p + ((bytes % 100) * p) / 100` quotient-remainder decomposition and `u128`-widened ratio comparisons across `inline_budget_kernel.rs`, `shard_topology_kernel.rs`, and `split_merge_kernel.rs`. |
+| **SPIFFE URI percent-encoding & SAN uniqueness** (`I-Auth3`, `I-NG4`, [ADR-042](../decisions/adr/042-native-gateway-data-service.md)) | Ad-hoc URI checks risked inconsistent handling of percent-encoded path separators/NUL/control bytes (`%2F`, `%5C`, `%00`), uppercase unreserved percent-encoding evasion, or certificates carrying multiple tenant SANs. | Unified `kiseki-transport::spiffe` and `kiseki-gateway::native::canonical_san` on `spiffe_san_kernel.rs`, enforcing RFC 3986 decoded-byte admission and strict `tenant_san_count == 1` uniqueness. |
+| **FUSE cancelled-task slot leak & drop telemetry** (`I-FUSE-2`, `I-FUSE-4`, `I-FUSE-7`, [ADR-043](../decisions/adr/043-system-library-ffi.md)) | `CancelGuard::drop` in `crates/kiseki-fuse/src/bridge.rs` replied `EIO` on task cancellation/panic without calling `release_slot`, permanently leaking an `in_flight` slot and `pending_count`; `BridgedReply::drop` also omitted the `kiseki_fuse_drop_without_consume_total` increment. | Wired `fuse_safety_kernel.rs` (`bridge_outcome_releases_slot`, `reply_drop_action`) into `bridge.rs` and `reply.rs`, guaranteeing `in_flight` slot release on every task exit path (`Normal`, `Panicked`, `Cancelled`) and consistent unconsumed-reply telemetry. |
+| **C-FFI raw pointer & slice guards** ([ADR-043](../decisions/adr/043-system-library-ffi.md)) | `kiseki_open` lacked a `seed_addr == NULL` check prior to C-string traversal, `kiseki_write` lacked a `(data == NULL && data_len > 0)` guard before `slice::from_raw_parts`, and `kiseki_read` invoked `copy_nonoverlapping` unconditionally even when `copy_len == 0`. | Routed all 8 `extern "C"` exports in `crates/kiseki-client/src/ffi.rs` through `kiseki_ffi_check_nonnull`, `kiseki_ffi_check_slice_ptr`, and `kiseki_ffi_write_u64_out` in `ffi_kernel.rs`, and guarded `copy_nonoverlapping` on `copy_len > 0`. |
+
+**Write durability is split into two pages (owner, 2026-12-15).** The soll
+picture is `docs/architecture/write-durability.md`. It is drawn from
+theorem D2–D7, F, (D), (T) and (I), the lemmas that `clause_D` and
+`clause_I` take, and the bridges. The operational picture (fsync points,
+mounts, kernel layers, measurements) moved to
+`docs/operations/write-durability-stack.md` and carries the ist banner.
+
+**Spec questions the docs sweep surfaced.** These are owed to the
+analyst and architect. No page invents a soll for them.
+
+1. `domain-model.md` is stale against ADR-003 Rev 2, ADR-047 and G1:
+   - §7 says "tenant KEK wraps system DEK";
+   - its I-L2, I-X3 and I-V1 summaries predate ADR-047 and G1;
+   - its cross-context row reads "Key Management → Chunk Storage: System
+     DEKs".
+2. `module-graph.md` is stale:
+   - it lists binaries that do not exist (`kiseki-gateway-nfs`/`-s3`,
+     `kiseki-keyserver`, `kiseki-client-fuse`);
+   - it omits `kiseki-chunk-cluster`, `kiseki-fuse`, `kiseki-tracing`
+     and `kiseki-backup`;
+   - it lists `cxi` and `verbs` as cargo features, against ADR-042
+     §2.3–2.4.
+3. **Where a native client encrypts.** The domain model §6 and the
+   glossary say the native client encrypts, so plaintext never leaves
+   the workload. ADR-042 §10 makes server-side decrypt (`ServerOnly`)
+   the default for reads. The soll for native writes is not stated.
+4. I-CC1 names SHA-256 for the content-address check. That conflicts
+   with ADR-044 rev 2 (BLAKE3) and with I-K10 (keyed IDs by default). It
+   is also unstated how a `ServerOnly` client verifies a keyed ID.
+5. **Ax-C on the cxi and ibverbs links.** Every link that carries tenant
+   data must be encrypted:
+   - cxi has attestation, but no stated channel encryption;
+   - for ibverbs it is unstated whether rdma-cm TLS covers bulk RDMA
+     payload.
+6. **I-C5** states only the Critical thresholds. The ReadOnly and Full
+   thresholds, and the compaction/EC-repair headroom, are in ADR-024
+   only.
+7. **Base transfer.** I-L4 and `D_truth` require a transferable shard
+   base, but ADR-040 §D6.2 is a deferred sketch. No accepted construction
+   exists.
+8. **G16 is still open.** No lemma states that system key material is
+   durable.
+9. **ADR-022's Decision section still says "Use redb".**
+10. **S3 SigV4** and the mapping from access key to tenant rest only on
+    ADR-023 conformance; no invariant states them.
+11. **Revocation** is specified only on the native path (I-NG17,
+    Proposed). Raft peer authentication has no I-Auth row and rests on
+    I-K2 and Ax-C.
+12. **NFS.** Kerberos is unspecified, and NFS-to-tenant mapping is only
+    implied by I-PN7.
+13. **SPIFFE.** I-Auth3 maps SPIFFE IDs to the tenant hierarchy, but
+    I-NG21's canonical pattern carries only `org_id`.
+14. **FIPS.** A-R1 requires FIPS-validated modules, while ADR-044 rev 2
+    makes non-FIPS BLAKE3 the default.
+15. **Admin anonymity.** I-A3 and ADR-015 keep admin views
+    tenant-anonymous, but G38 declassifies attribution, so anonymity is
+    policy above (N), not confidentiality.
+16. **I-Auth2's credential format** is unspecified.
+17. **ADR-003 and ADR-007 still name `kiseki-keyserver`**, a crate that
+    does not exist.
+
+Docs citations the sweep corrected:
+
+- Isolation was called "clause (I)". It is (N).
+- I-NG4 was cited for SAN hardening. The right IDs are I-NG1 and I-NG21.
+- I-C7 and I-C8 were cited for on-disk CRC. The source is ADR-029.
+- I-FUSE-5 was cited for ZeroOnCancel. I-FUSE-5 is the session-thread
+  rule.
+
+**Phase 23e is to be finalized across specs, ADRs, Lean and docs (owner,
+2026-12-15).**
+
+Owner decisions:
+
+- **Native crypto boundary.** Follow I-K2 and ADR-042 §10. ServerOnly is
+  the default. The server seals every write in both modes, because the
+  chunk ID and the object secret need the tenant scope key. Plaintext
+  crosses only the authenticated client edge. TrustedCompute changes
+  reads only. `domain-model.md` §6 is amended to match.
+- **RDMA bindings (cxi, ibverbs) carry only ciphertext.** They carry
+  tenant data only as sealed envelopes: TrustedCompute reads and
+  server-to-server chunk traffic. A ServerOnly plaintext response must
+  use an encrypted binding. Ax-C then holds with no new assumption.
+- **FIPS is a profile requirement.** A-R1 is amended: a regulated
+  deployment must run the FIPS profile. Both profiles satisfy Ax-C, and
+  the default stays BLAKE3.
+- **Base transfer is settled in ADR-040.** An ADR-040 revision makes
+  D6.2 the decision, in engine-neutral terms:
+  - a shard snapshot carries the base and its boundary `b`;
+  - it is installed atomically;
+  - the receiver resumes from `b`.
+
+  The wire format is left to implementation. This closes the spec side
+  of the 2026-12-14 pruned-shard escalation; the code stays owed.
+
+Defaults taken without an owner question:
+
+- **Tenant attribution at the client edge.** One new invariant: every
+  client-edge request is attributed to exactly one tenant from its
+  authenticated credential. That credential is the mTLS SAN for native
+  and NFS-over-TLS, and the SigV4 access key for S3. Kerberos is not part
+  of the soll.
+- **Revocation.** I-Auth1 gains certificate revocation on every mTLS
+  listener.
+- **SPIFFE.** I-Auth3 is reconciled with I-NG21's canonical pattern.
+  I-Auth2's credential format stays the tenant IdP's choice.
+- **G16 is closed by a new (D) lemma:** system key material is held to
+  the quorum standard and can be restored. It is mechanized in the (D)
+  derivation.
+- **I-CC1** uses I-K10's chunk-ID function, not SHA-256.
+- **I-C5** adopts ADR-024's ReadOnly and Full thresholds.
+- **I-A3:** admin anonymity is policy above (N), not confidentiality
+  (G38).
+- **Stale names in ADRs.** `domain-model.md`, `module-graph.md` and the
+  stale ADR text (ADR-022, -026, -030 and -040 on redb; ADR-003 and -007
+  on `kiseki-keyserver`) are corrected, and ist notes are marked as
+  historical.
+
+**Phase 23e: finalized across specs, ADRs, Lean and docs (2026-12-15).**
+
+- **Specs:**
+  - G39a–g are recorded in `theorem-gaps.md`.
+  - Invariants: three new (I-K21, I-Auth5, I-NG29) and six amended
+    (I-Auth1, I-Auth3, I-CC1, I-C5, I-A3, and A-R1 in `assumptions.md`).
+  - `domain-model.md` §6/§7 and `module-graph.md` are aligned with the
+    decisions.
+  - Ax-C now covers the RDMA bindings.
+  - The lemma index holds 218 invariants: 45 lemmas, 75 refinements.
+- **ADRs:**
+  - ADR-040 rev 3 decides §D6.2.
+  - ADR-042 §2 and §10 state that RDMA carries ciphertext only and that
+    the server seals every write.
+  - ADR-044 records FIPS as a profile requirement.
+  - ADR-007's Decision line now says the keyserver derives nothing per
+    chunk.
+  - ADR-022 rev-1, ADR-026 and ADR-030 mark their redb text as
+    historical.
+  - Mirrors are synced.
+- **Lean:**
+  - The model gains a `keys` group, `D_truth` its quorum conjunct, and
+    `clause_D` takes `I_K21`.
+  - The reference and the BootOrderAndPlacement bridge supply it.
+  - No replayed declaration was added or removed.
+- **Docs:**
+  - The pages touched by each decision are updated: data-flow, overview,
+    bounded-contexts, transports, authentication, model, encryption,
+    tenant-isolation, client-cache and write-durability.
+  - The counts are re-derived in CLAUDE.md, INDEX.md, the
+    `verification/README.md` and formal-verification.md: 156 of 218
+    claimed, 180 of 218 named, 62 unclaimed.
+
+**Corrections to the sweep's question list:**
+
+- **Item 17 was wrong.** ADR-007 *decides* `kiseki-keyserver` as the
+  binary for the dedicated key-manager nodes, so the name is soll and
+  stays. Only its stale "derives per-chunk DEKs" line was fixed.
+
+**Still owed:**
+
+- **Architect:**
+  - dependency rules in `module-graph.md` for `kiseki-chunk-cluster`,
+    `kiseki-tracing` and `kiseki-backup`;
+  - redb text inside ADR-040's body (§D5 and the recovery procedure),
+    which the Status note marks as historical.
+- **Not mechanized:** I-Auth5 and I-NG29 have no protocol-module claim.
+- **Implementer:**
+  - ADR-003 Rev 2;
+  - the ADR-040 §D6.2 base transfer;
+  - I-NG29 binding selection;
+  - revocation on every mTLS listener;
+  - the three Gherkin step texts;
+  - the proof of (P).
+
+**The Phase 23e owed list is closed on the non-code side (2026-12-15).**
+
+- `module-graph.md` gives dependency rules for `kiseki-tracing`,
+  `kiseki-chunk-cluster` and `kiseki-backup`, derived from ADR-057, -041
+  and -016.
+- The control-plane firewall now includes `kiseki-tracing`, as ADR-057
+  records.
+- Every ADR-040 section written for redb carries a marked historical
+  engine note. §D6.2 is engine-neutral and exempt.
+- `NativeGatewaySemantics` mechanizes `I-NG29`
+  (`plaintext_never_on_unencrypted_binding`, with a naive-selector
+  counter-model) and `I-Auth5` (`admitted_request_has_exactly_one_tenant`,
+  where ambiguous and unknown credentials are refused). Both are added to
+  `REPLAY_DECLS`.
+
+New figures:
+
+- `REPLAY_DECLS` has 124 entries: 73 + 11 + 40.
+- `^theorem` returns 496.
+- Claimed: 158 of 218. Named: 182 of 218. Unclaimed: 60.
+- The gate reports 175 claims supported.
+
+Still open, all code or proof:
+
+- the implementer items (ADR-003 Rev 2, the ADR-040 §D6.2 base transfer,
+  I-NG29 binding selection, revocation on every mTLS listener, the three
+  Gherkin step texts);
+- the proof of (P).

@@ -1,162 +1,215 @@
 # Client-Side Cache (ADR-031)
 
-The native client (`kiseki-client`) includes a two-tier read-only cache
-of decrypted plaintext chunks. The cache is a performance feature, not a
-correctness mechanism: by theorem corollary C1 it is disposable and can
-be rebuilt from the shard's truth ([The Correctness Theorem](theorem.md)).
+The native client includes a two-tier, read-only cache of **decrypted
+plaintext chunks**, keyed by `ChunkId`. Every linkage mode shares it:
+FUSE, C FFI, Python and native Rust (ADR-031 §1; glossary: *Client
+cache*).
 
-Its confidentiality is a different matter. Corollary C2 says
-crypto-shred holds for caches **only because** I-CC12 wipes them within
-the shred bound. On the shipped client the wipe triggers are specified,
-not wired:
+The cache is a performance feature, not a correctness mechanism. By
+corollary C1 of [The Correctness Theorem](theorem.md), it is disposable
+and can be rebuilt from the shard's truth.
 
-| Trigger | Specified | Shipped |
-|---|---|---|
-| Crypto-shred detected (I-CC12) | Wipe L1 and L2 | `check_key_health_and_wipe` is called only by tests |
-| Disconnect beyond `max_disconnect_seconds` (I-CC6) | Wipe L1 and L2 | `DisconnectDetector` has no production caller; there is no heartbeat RPC |
-| Explicit close | Wipe | `kiseki_close` (C FFI) and Python `close()`/`wipe()` call `wipe()` |
-| Process start (I-CC8) | Scrub orphaned pools | `scrub.rs` has no caller and no `kiseki-cache-scrub` binary exists; a new process creates a fresh pool, and a pool left without `wipe()` stays on disk |
-
-Separately, `kiseki-client cache --wipe` wipes a freshly created empty
-pool rather than existing ones, according to auditors (not re-verified;
-[escalation](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md) §2).
+Its confidentiality is a different matter. The cache sits inside the
+tenant's **client domain** (theorem D11), so clause (N)'s first line
+does not cover it. Corollary C2 says crypto-shred holds for caches
+**only because** I-CC12 wipes them within the shred bound. Clause (N)'s
+shred bound β is the larger of the I-K15 bound and I-CC12's wipe bound.
+The wipe triggers below are therefore part of the safety argument, not
+housekeeping.
 
 ---
 
 ## Architecture
 
-```
-┌────────────────────────────────────────────┐
-│            kiseki-client process           │
-│                                            │
-│  ┌──────────────────────────────────────┐  │
-│  │  L1: In-memory cache               │  │
-│  │  Zeroizing<Vec<u8>> entries         │  │
-│  │  Content-addressed by ChunkId       │  │
-│  └──────────────┬───────────────────────┘  │
-│                 │ miss                      │
-│  ┌──────────────▼───────────────────────┐  │
-│  │  L2: Local NVMe cache pool          │  │
-│  │  CRC32 integrity per entry          │  │
-│  │  Per-process, per-tenant isolation   │  │
-│  └──────────────┬───────────────────────┘  │
-│                 │ miss                      │
-│                 ▼                           │
-│         Fetch from canonical               │
-│         (content-addressed by ChunkId)     │
-└────────────────────────────────────────────┘
+```mermaid
+flowchart TB
+    R["Read from caller"] --> L1{"L1: in-memory<br/>zeroizing entries"}
+    L1 -->|hit| OUT["Serve plaintext"]
+    L1 -->|miss| L2{"L2: local NVMe pool<br/>per process, per tenant<br/>CRC32 trailer per entry"}
+    L2 -->|"hit, CRC32 ok"| OUT
+    L2 -->|"miss or any cache error"| CAN["Fetch from canonical<br/>verify content address<br/>decrypt"]
+    CAN --> INS["Insert into L1 / L2"]
+    INS --> OUT
 ```
 
-**L1 (in-memory)**: Fast access to recently-used chunks. Entries use
-`Zeroizing<Vec<u8>>` so plaintext is overwritten with zeros on eviction
-or deallocation (I-CC2).
+- **L1 (in-memory).** Holds the active working set, evicted LRU at
+  `max_memory_bytes`. Entries are zeroized on eviction or deallocation
+  (I-CC2).
+- **L2 (local NVMe).** The large tier for datasets and weights. Each
+  entry stores the plaintext plus a 4-byte CRC32 trailer computed at
+  insert time. The CRC32 is verified on every L2 read. A mismatch
+  bypasses to canonical and deletes the entry (I-CC13, I-CC7). Full
+  content-address verification happens once, at fetch from canonical
+  (I-CC1).
 
-**L2 (local NVMe)**: Larger cache on local storage. Each entry has a
-CRC32 checksum trailer computed at insert time (I-CC13). On read, the
-CRC32 is verified before serving; mismatch triggers bypass to canonical
-and entry deletion (I-CC7).
+**Pool isolation.** Each client process creates its own L2 pool,
+identified by a 128-bit CSPRNG `pool_id`, under a per-tenant directory.
+A `flock` on the pool's lock file proves the owning process is alive.
+Concurrent processes of the same tenant on one node do not share pools
+(ADR-031 §1). Files are readable only by the owning UID.
+
+**Residual risk.** Software zeroize on flash gives logical erasure only.
+Physical erasure needs self-encrypting drives (OPAL/SED) (I-CC2,
+ADR-031 §1).
 
 ---
 
 ## Cache modes
 
-Three modes are available per client session (selected at session
-establishment):
+The mode is chosen per client session at establishment, within the
+modes the admin allows (ADR-031 §2, §5):
 
-| Mode | Behavior | Use case |
+| Mode | Behaviour | Use case |
 |---|---|---|
-| **Pinned** | Staging-driven, eviction-resistant; for declared datasets | HPC pre-staging (Slurm prolog) |
-| **Organic** | LRU with usage-weighted retention | Mixed workloads (default) |
-| **Bypass** | No caching | Streaming, checkpoint workloads |
+| **Pinned** | Retained against eviction until explicit release; populated by staging or first access | Declared datasets: training epochs, model weights |
+| **Organic** | LRU with usage-weighted retention (default) | Mixed workloads |
+| **Bypass** | No caching; every read goes to canonical | Streaming ingest, one-shot scans, checkpoint writes |
 
-Mode is per session, not per file. The admin controls which modes are
-available for each workload.
+Organic eviction never touches pinned chunks. Staging beyond capacity
+fails with an error rather than evicting pinned data (ADR-031 §8).
 
 ---
 
-## Staging API
+## Policy
 
-Staging pre-fetches a dataset's chunks into the L2 cache with pinned
-retention:
+Cache policy narrows down the hierarchy: cluster → org → project →
+workload → session. A child never broadens its parent (ADR-031 §5).
+The attributes include:
+
+- `cache_enabled`;
+- `allowed_modes`;
+- `max_cache_bytes`;
+- `metadata_ttl_ms`;
+- `max_disconnect_seconds`;
+- `key_health_interval_ms`;
+- `staging_enabled`.
+
+- **Resolution at session start (I-CC9).** The client tries, in order:
+  1. the data-path RPC to a storage node;
+  2. the gateway;
+  3. the last-known policy persisted in the pool.
+
+  If none is reachable, it uses conservative defaults: cache enabled,
+  organic mode, 10 GB ceiling, 5 s metadata TTL.
+- **Changes (I-CC10).** A policy change applies to new sessions only.
+
+---
+
+## Staging
+
+Staging pre-fetches a dataset into L2 with pinned retention (glossary:
+*Staging*; ADR-031 §6). It is used by a Slurm prolog, Lattice, or by
+hand:
 
 ```
 kiseki-client stage --dataset /path/to/data
 ```
 
-1. Takes a namespace path and recursively enumerates compositions
-2. Fetches all chunks from canonical (I-CC1 requires content-address
-   verification; chunk IDs are BLAKE3 by default, SHA-256 with
-   `KISEKI_CHUNK_HASH=sha256`)
-3. Stores chunks in L2 with pinned retention
-4. Produces a manifest file listing staged compositions and chunk IDs
+1. Enumerate the compositions under a namespace path recursively. The
+   walk is bounded at `max_staging_depth` 10 and `max_staging_files`
+   100,000.
+2. Fetch every chunk from canonical and verify its content address.
+3. Store the chunks in L2 with pinned retention.
+4. Write a manifest of the staged compositions and chunk IDs.
 
-Staging is idempotent and resumable. Limits: `max_staging_depth` (10),
-`max_staging_files` (100,000).
+Staging is idempotent and resumable. The staged set is a
+**point-in-time snapshot**: it does not follow later changes in
+canonical. To pick up updates, release and re-stage (I-CC11).
 
 ### Pool handoff
 
-The staging daemon and workload process can be different processes (e.g.,
-Slurm prolog stages, then the workload runs):
+The staging process and the workload may be different processes. A
+Slurm prolog stages, then the job runs (ADR-031 §6, I-CC8):
 
-1. Staging daemon holds the L2 pool via `flock` on `pool.lock`
-2. Workload process adopts the pool via `KISEKI_CACHE_POOL_ID` env var
-3. Workload takes over the `flock`
-
-Each cache pool is identified by a 128-bit CSPRNG `pool_id`, isolated
-per process and per tenant.
+1. The staging process creates the pool and holds its `flock`.
+2. The workload starts with `KISEKI_CACHE_POOL_ID=<pool_id>` and adopts
+   that pool, taking over the `flock`.
+3. The staging process sees the lock loss and exits.
 
 ---
 
-## Freshness and staleness
+## Freshness
 
-**Metadata TTL** (default 5s): File-to-chunk-list mappings are cached
-with a configurable TTL. Within the TTL, cached metadata is authoritative
-and may serve data for files that have since been modified (I-CC3, I-CC5).
-
-**Chunk data**: No TTL needed. Chunks are immutable (I-C1), so a verified
-chunk remains correct indefinitely absent crypto-shred.
-
----
-
-## Crypto-shred detection
-
-> **Specified, not wired.** This section and the next describe I-CC12
-> and I-CC6. The predicates exist (`client_cache_kernel.rs`,
-> `policy.rs`) but no production code calls them; see the table at the
-> top of this page. Crypto-shred itself also has no production caller
-> ([escalation](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md) #6).
-
-On crypto-shred (tenant KEK destruction), all cached plaintext must be
-wiped (I-CC12):
-
-**Detection mechanisms** (in priority order):
-1. Advisory channel notification (if active)
-2. KMS error on next operation
-3. Periodic key health check (default every 30s)
-
-**Response**: Immediate wipe of L1 and L2 with zeroize.
-
-Maximum detection latency: `min(key_health_interval, max_disconnect_seconds)`.
+- **Metadata.** File-to-chunk-list mappings are cached for at most the
+  metadata TTL (default 5 s). Within the TTL the cached mapping is
+  authoritative. It may serve a file that has since been modified or
+  deleted in canonical (I-CC3). The TTL is the upper bound on read
+  staleness (I-CC5). There is no push invalidation (ADR-031 §7).
+- **Chunk data.** No TTL. Chunks are immutable (I-C1), so a verified
+  chunk stays correct until a crypto-shred.
+- **Key rotation.** Needs no cache action: the cache holds plaintext,
+  and rotation changes only the encryption at rest (ADR-031 §7).
 
 ---
 
-## Disconnect handling
+## Lifecycle and wipe triggers
 
-Specified (I-CC6): if the client loses connectivity to all canonical
-endpoints for longer than `max_disconnect_seconds` (default 300s), the
-entire cache (L1 + L2) is wiped, with a background heartbeat RPC (every
-60s) maintaining the `last_successful_rpc` timestamp. Neither the
-heartbeat nor the disconnect check is wired in the shipped client.
+The cache is ephemeral (I-CC8). Every path that ends a cache's life
+zeroizes it:
+
+| Trigger | Required response | Source |
+|---|---|---|
+| Process start | Adopt a pool via `KISEKI_CACHE_POOL_ID`, or create a fresh pool. In both cases, wipe orphaned pools: those whose lock has no live holder | I-CC8, ADR-031 §9 |
+| Node boot, and periodically | The `kiseki-cache-scrub` service wipes orphaned pools left by crashed processes | I-CC8 |
+| Clean process exit | Zeroize and delete the L2 pool, free L1, release the lock | ADR-031 §9 |
+| Crypto-shred detected | Wipe **all** of the tenant's cached plaintext, L1 and L2, with zeroize | I-CC12 |
+| Disconnect beyond `max_disconnect_seconds` | Wipe the entire cache, L1 and L2 | I-CC6 |
+
+### Crypto-shred detection (I-CC12)
+
+Crypto-shred destroys the tenant KEK (I-K5). A cache can be wiped only
+after the shred is detected. The client watches three signals:
+
+1. a notification on the advisory channel, if one is open (fast path,
+   best effort);
+2. a KMS error reporting the KEK destroyed, on the next key operation;
+3. a periodic key health check (default every 30 s).
+
+Detection latency is bounded by `min(key_health_interval,
+max_disconnect_seconds)`. Once a shred is detected, no cached data of
+that tenant is served.
+
+### Disconnect (I-CC6)
+
+Cached entries stay authoritative across disconnects shorter than
+`max_disconnect_seconds` (default 300 s). A disconnect means no
+successful RPC to any canonical endpoint. A background heartbeat RPC,
+every 60 s, keeps the last-success timestamp current. Past the
+threshold, the whole cache is wiped.
+
+This also covers a KMS that is unreachable *because* the KEK was
+destroyed (ADR-031 §7).
 
 ---
 
 ## Error handling
 
-Any local cache error bypasses to canonical unconditionally (I-CC7):
+The cache never serves data it cannot verify. Any local cache error
+bypasses to canonical unconditionally (I-CC7):
 
-- L2 I/O failure: bypass and flag pool for scrub
-- CRC32 mismatch: bypass, delete corrupt entry
-- Metadata lookup failure: bypass to canonical
+- an L2 I/O failure bypasses and flags the pool for scrub;
+- a CRC32 mismatch bypasses and deletes the entry;
+- a metadata lookup failure bypasses to canonical.
+
+---
+
+## Configuration
+
+Values are taken in this order: API or mount options, then environment,
+then policy defaults. Every client-set value is clamped to the policy
+ceilings (ADR-031 §10). The environment variables named by ADR-031 are:
+
+| Variable | Meaning |
+|---|---|
+| `KISEKI_CACHE_MODE` | `organic`, `pinned` or `bypass` |
+| `KISEKI_CACHE_DIR` | Root directory for L2 pools, on local NVMe |
+| `KISEKI_CACHE_L1_MAX` | L1 ceiling (default 256 MB) |
+| `KISEKI_CACHE_L2_MAX` | L2 ceiling (default 50 GB, clamped to policy) |
+| `KISEKI_CACHE_META_TTL_MS` | Metadata TTL, clamped to policy |
+| `KISEKI_CACHE_POOL_ID` | Adopt an existing pool (staging handoff) |
+
+A per-node ceiling, `max_node_cache_bytes`, is enforced cooperatively
+across all pools on the node (ADR-031 §8).
 
 ---
 
@@ -164,41 +217,37 @@ Any local cache error bypasses to canonical unconditionally (I-CC7):
 
 | ID | Rule |
 |---|---|
-| I-CC1 | A cached chunk is served only if content-address verified and no crypto-shred detected |
-| I-CC2 | Cached plaintext is zeroized before deallocation, eviction, or cache wipe |
-| I-CC3 | File-to-chunk metadata served from cache only within TTL (default 5s) |
-| I-CC5 | Metadata TTL is the upper bound on read staleness |
-| I-CC6 | Disconnect beyond threshold triggers full cache wipe (not wired) |
-| I-CC7 | Any cache error bypasses to canonical unconditionally |
-| I-CC8 | Cache is ephemeral; wiped on process start (or adopted via pool handoff). Orphan scrubbing is not wired |
-| I-CC9 | Unreachable cache policy falls back to conservative defaults |
-| I-CC10 | Cache policy changes apply to new sessions only |
-| I-CC11 | Staged chunks are a point-in-time snapshot; re-stage to pick up updates |
-| I-CC12 | Crypto-shred triggers immediate cache wipe with zeroize (not wired) |
-| I-CC13 | L2 entries protected by CRC32 checksum trailer |
+| I-CC1 | A cached chunk is served only if it was content-address verified at fetch, with the tenant's chunk-ID function (I-K10), and no crypto-shred has been detected since |
+| I-CC2 | Cached plaintext is zeroized before deallocation, eviction or wipe |
+| I-CC3 | File-to-chunk metadata is served from cache only within the TTL (default 5 s) |
+| I-CC5 | The metadata TTL is the upper bound on read staleness |
+| I-CC6 | A disconnect beyond `max_disconnect_seconds` wipes L1 and L2 |
+| I-CC7 | Any cache error bypasses to canonical |
+| I-CC8 | The cache is ephemeral: a fresh or adopted pool at start; orphaned pools scrubbed |
+| I-CC9 | An unreachable policy falls back to conservative defaults |
+| I-CC10 | Policy changes apply to new sessions only |
+| I-CC11 | Staged chunks are a point-in-time snapshot |
+| I-CC12 | Crypto-shred triggers a zeroizing wipe of the tenant's cached plaintext |
+| I-CC13 | L2 entries carry a CRC32 trailer, verified before serving |
 
----
-
-## Environment variables
-
-| Variable | Default | Description |
-|---|---|---|
-| `KISEKI_CACHE_MODE` | `organic` | Cache mode: `organic`, `pinned`, or `bypass` |
-| `KISEKI_CACHE_DIR` | `/tmp/kiseki-cache` | L2 pool directory on local NVMe |
-| `KISEKI_CACHE_L2_MAX` | 50 GB | Maximum L2 cache size in bytes |
-| `KISEKI_CACHE_POOL_ID` | (generated) | Adopt an existing pool (for staging handoff) |
-
----
+There is no I-CC4.
 
 ## Formal verification
 
-Cache read admission (`I-CC1`), metadata TTL freshness (`I-CC3`, `I-CC5`),
-disconnect and crypto-shred wipe triggers (`I-CC6`, `I-CC12`), compliance
-`CacheMode` overrides (`I-CC10`), and staging bounds are proven as kernel
-functions in `crates/kiseki-client/src/client_cache_kernel.rs` via
-`inplace_client_cache_kernel` — see
-[Formal Verification (Lean 4)](formal-verification.md). The proof covers
-the predicates, not their use: `disconnect_requires_cache_wipe` and
-`key_health_requires_cache_wipe` are reached only through
-`DisconnectDetector` and `check_key_health_and_wipe`, neither of which
-has a production caller.
+These rules are mechanized as predicates:
+
+- cache read admission (I-CC1);
+- metadata TTL freshness (I-CC3, I-CC5);
+- the disconnect and crypto-shred wipe triggers (I-CC6, I-CC12);
+- policy overrides (I-CC9, I-CC10);
+- staging bounds (I-CC11);
+- the L2 integrity rule (I-CC13).
+
+Cache ephemerality (I-CC8) is stated in a protocol module. See
+[Formal Verification](formal-verification.md). A proof of a wipe
+predicate says nothing about whether anything calls it.
+
+Gaps between this design and the shipped client are tracked in
+[`specs/escalations/`](https://github.com/witlox/kiseki/tree/main/specs/escalations),
+notably
+[`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).

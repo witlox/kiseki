@@ -1,6 +1,8 @@
-# Write Durability Stack
+# Write Durability Stack (operational)
 
-[Data Flow](data-flow.md) describes *what* a write passes through —
+> **Implementation reference (ist), not verified against the code.** This page describes how the current build is run: its names, paths, ports, flags and figures were taken from the code when the page was written and have not been re-checked since. What the system must guarantee is stated in `specs/` and the [architecture](../architecture/overview.md) pages; where this page disagrees with them, they win.
+
+[Data Flow](../architecture/data-flow.md) describes *what* a write passes through —
 contexts, deltas, chunks. This page describes *where it becomes
 durable*: every layer between the client call and the NAND cell, and
 every point at which something calls `fsync`.
@@ -24,8 +26,9 @@ flowchart TB
 
     subgraph GW["2 · Gateway"]
         direction LR
-        G1["Encrypt<br/>tenant KEK wraps system DEK"]
-        G2["Fixed-size chunking<br/>64 MiB pieces (Rabin CDC specified, not built)"]
+        G1["Chunking<br/>content-defined"]
+        G2["Seal each chunk<br/>DEK derived from system master key + object secret<br/>object secret stored wrapped under tenant KEK"]
+        G1 --> G2
     end
 
     subgraph CMP["3 · Composition"]
@@ -108,6 +111,14 @@ flowchart TB
 Thick edge `F2` is the only durability point that scales with request
 rate. Dotted edges are timer- or batch-amortised.
 
+The gateway chunks first and then seals each chunk, because a chunk's
+ID and object secret derive from that chunk's plaintext (ADR-003 Rev 2,
+I-K10).
+
+> *Implementation note (unverified against code):* when this page was
+> written the build chunked at a fixed 64 MiB size; content-defined
+> (Rabin) chunking is specified but was not built.
+
 > **It is not therefore the dominant cost.** F2 sits in a
 > `tokio::try_join!` fan *parallel* to `chunks.write_chunk` and the
 > AppendEntries RTT, so shortening it does nothing while the other
@@ -115,7 +126,7 @@ rate. Dotted edges are timer- or batch-amortised.
 > the #151/W6 coalescer moved throughput **725 → 725 op/s (0 %)**, p99
 > −14 % tail-only
 > (`specs/performance/2026-06-01-gcp-w6-rejected.md`). The measured
-> binders are `intent_fan_inner` ≡ `pif.total` **12.0 ms** and
+> binders, as recorded 2026-08-27, were `intent_fan_inner` ≡ `pif.total` **12.0 ms** and
 > `composition_record` **13.5 ms**
 > (`specs/escalations/2026-08-27-write-path-to-half-read.md` §4) — the
 > latter being journal-mutex contention on the single shared
@@ -178,7 +189,7 @@ An opt-in coalescer exists (#151 / W6): setting **both**
 Order-of-magnitude demand, 6 nodes at RF=3:
 
 ```
-cluster ops        = 6 × 3,700   = 22,200 op/s
+cluster ops        = 6 × 3,700   = 22,200 op/s   (3,700 op/s/node: GCP measurement, 2026-06)
 log appends (RF=3) = × 3         = 66,600 appends/s
 per node           = ÷ 6         = 11,100 appends/s
 ```
@@ -192,8 +203,8 @@ per node           = ÷ 6         = 11,100 appends/s
 So a WAL tier needs **thousands of `fdatasync`/s** of *capability*, and
 that requirement is set by F2 rather than by the cadence knobs. This is
 arithmetic from the config, not a measurement — and capability is not
-the same as it being the binding constraint. On the measured GCP
-profile it is not (see the note under the diagram); openraft batches
+the same as it being the binding constraint. On the GCP profile
+measured 2026-06-01 it was not (see the note under the diagram); openraft batches
 entries per AppendEntries round, so the no-batching row above is an
 upper bound that production does not reach.
 
@@ -234,7 +245,7 @@ real; separate tuning was never applied. See
 [`2026-12-14-fast-meta-and-fast-small-get-identical-filesystems.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-14-fast-meta-and-fast-small-get-identical-filesystems.md).
 
 Note also that these four stores are not equivalent. Under
-[The Correctness Theorem](theorem.md) (D5) a shard's truth is three
+[The Correctness Theorem](../architecture/theorem.md) (D5) a shard's truth is three
 things: the shard base (the composition store below the GC boundary),
 the retained Raft log, and the intent set. Intents are not disposable
 staging: an S3 or native write is acknowledged while it exists **only**
@@ -310,9 +321,9 @@ the sign:
 
 Concurrent separate `Database`s are near-flat (5.69 → 8.75 ms for 1 → 8
 writers); one shared `Database` is linear in N (5.47 → 42.93 ms) — a
-serialising journal mutex. So sharing wins only with a single writer,
-and production is the loaded case. This is the `composition_record`
-13.5 ms binder, and the named unbuilt lever is **more** `Database`s —
+serialising journal mutex. In that 2026-12-14 run, sharing won only
+with a single writer, and production is the loaded case. It was read as
+the `composition_record` 13.5 ms binder (recorded 2026-08-27), and the named unbuilt lever is **more** `Database`s —
 KV separation or sharding the `SmallObjectStore` (#267 verdict, #226
 audit lever 3).
 
@@ -351,10 +362,10 @@ illustration, not a baseline for any deployment.**
 | 4 KiB write + `fdatasync` | **178** | **1,605** | — |
 | 4 KiB write + `fsync` | **81** | — | — |
 
-Two things follow. Reads exceed durable writes by **69×** at matched
-concurrency, so read IOPS predicts nothing about WAL throughput. And
-concurrent `fdatasync` scales **8.93×** from 1 to 16 threads — fsync
-does *not* serialise on the journal, so a node with several stores to
+Two things followed from that 2026-12-14 measurement. Reads exceeded
+durable writes by **69×** at matched concurrency, so read IOPS predicts
+nothing about WAL throughput. And concurrent `fdatasync` scaled
+**8.93×** from 1 to 16 threads — fsync did *not* serialise on the journal, so a node with several stores to
 flush should issue them **together** rather than staggered (I-DI12).
 
 ---
@@ -363,8 +374,8 @@ flush should issue them **together** rather than staggered (I-DI12).
 
 | Claim | Basis |
 |---|---|
-| Layer order, store types, fsync call sites | Read from source, cited above |
-| Device ladder (178 `fdatasync`/s, 8.93× scaling) | Measured, one consumer drive |
+| Layer order, store types, fsync call sites | Read from source when the page was written, cited above; not re-checked |
+| Device ladder (178 `fdatasync`/s, 8.93× scaling) | Measured 2026-12-14, one consumer drive |
 | Per-node fsync demand (~11,100 appends/s) | Arithmetic from config — **not measured** |
 | GCP tier split | Terraform, `perf-cluster.tf:63` |
 | PLP drives sustain 10k–100k fsync/s | **Expectation — unmeasured** |
@@ -379,8 +390,8 @@ per-node aggregation the durability path depends on.
 
 ## See also
 
-- [Data Flow](data-flow.md) — the logical path
-- [Durability](../operations/durability.md) — per-knob loss windows
-- [Raft Consensus](raft.md)
+- [Data Flow](../architecture/data-flow.md) — the logical path
+- [Durability](durability.md) — per-knob loss windows
+- [Raft Consensus](../architecture/raft.md)
 - ADR-047 — decoupled ack, intent stores
 - ADR-049 — device inventory and tier placement

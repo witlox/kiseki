@@ -1,5 +1,11 @@
 # REST & Admin API
 
+> **Implementation reference (ist), not verified against the code.** This page describes
+> how the current build is run: its names, paths, ports, flags and figures were taken from the
+> code when the page was written and have not been re-checked since. What the system must
+> guarantee is stated in `specs/` and the [architecture](../architecture/overview.md) pages;
+> where this page disagrees with them, they win.
+
 The `kiseki-server` binary runs an HTTP server (axum) on
 `KISEKI_METRICS_ADDR`, default `0.0.0.0:9090`. It serves health checks,
 Prometheus metrics, an admin dashboard and an admin JSON API.

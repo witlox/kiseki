@@ -38,6 +38,10 @@ but does not commit to a specific engine. RocksDB is C++ and brings
 
 ## Decision
 
+> **Superseded by the amendments below.** Since rev-7, fjall backs every
+> structured store and redb is not used. The rev-1 decision is kept as the
+> record; read the rev-2 to rev-7 amendments for the current decision.
+
 Use **redb** v2 for all structured persistent storage.
 
 ### What redb handles

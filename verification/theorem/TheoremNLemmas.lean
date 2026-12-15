@@ -28,7 +28,7 @@ def I_L7 (S : SecExec) : Prop :=
 def I_K2 (S : SecExec) : Prop :=
   ∀ τ P, ∀ a ∈ S.arts τ P, a.1 = .wire → ∀ t, ConfinedP t (Conf S t) a.2
 
-/-- **I-Auth1**: Data-fabric authentication is mTLS with per-tenant certificates signed by Cluster CA. No real-time auth server on data path. -/
+/-- **I-Auth1**: Data-fabric authentication is mTLS with per-tenant certificates signed by Cluster CA. No real-time auth server on data path. Every mTLS listener rejects, at handshake, a certificate the Cluster CA has revoked. -/
 def I_Auth1 (S : SecExec) : Prop :=
   ∀ τ P, ∀ a ∈ S.arts τ P, a.1 = .edge → ∀ t, ConfinedP t (Conf S t) a.2
 
@@ -36,7 +36,7 @@ def I_Auth1 (S : SecExec) : Prop :=
 def I_WA5 (S : SecExec) : Prop :=
   ∀ τ P, ∀ a ∈ S.arts τ P, a.1 = .telemetry → ∀ t, ConfinedP t (Conf S t) a.2
 
-/-- **I-A3**: Cluster admin audit view: system-level events only. Tenant-anonymous or aggregated per zero-trust boundary. -/
+/-- **I-A3**: Cluster admin audit view: system-level events only. Tenant-anonymous or aggregated per zero-trust boundary. This is presentation policy above (N), not confidentiality: which tenant references which chunk is declassified (`theorem.md` D12, G38), so anonymity here limits what the view shows, not what the system can know. -/
 def I_A3 (S : SecExec) : Prop :=
   ∀ τ P, ∀ a ∈ S.arts τ P, a.1 = .audit → ∀ t, ConfinedP t (Conf S t) a.2
 

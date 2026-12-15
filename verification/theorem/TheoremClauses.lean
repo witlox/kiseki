@@ -91,12 +91,14 @@ def D_decrypt (E : Exec) : Prop :=
 
 /-- The prose after the (D) block: the truth is held to the quorum standard
     and can be restored to full redundancy — for every shard in the map and
-    for the control-plane log (D5b). -/
+    for the control-plane log (D5b), and for the system key material the
+    retained objects need (`I-K21`, G16). -/
 def D_truth (E : Exec) : Prop :=
   ∀ t, (∀ s, ((E.sys t).shards s).used = true → ((E.sys t).shards s).retired = false →
       E.cfg.maj (.shard s) ≤ (E.sys t).copies (.shard s) ∧
       ((E.sys t).shards s).transferable = true) ∧
-    E.cfg.maj .cp ≤ (E.sys t).copies .cp
+    E.cfg.maj .cp ≤ (E.sys t).copies .cp ∧
+    E.cfg.maj .keys ≤ (E.sys t).copies .keys
 
 def D (E : Exec) : Prop := D_ack E ∧ D_refs E ∧ D_decrypt E ∧ D_truth E
 

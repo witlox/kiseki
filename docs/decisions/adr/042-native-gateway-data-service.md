@@ -329,7 +329,7 @@ trait NativeTransportClient<C: NativeGatewayServiceClient> {
 - Probe `/sys/class/infiniband/*` for at least one device with an Active port and either `link_layer == InfiniBand` (IB) or RoCEv2 GID type (Ethernet + RoCEv2 GID).
 - Self-disqualifies on no usable port.
 
-**Build deps**: `libibverbs-dev` (header files for the FFI shim) on the build host. Not feature-gated — the FFI shim is small (~2–3K SLOC) and ships in every binary. `kiseki-transport` build-script verifies `libibverbs-dev` is installed on Linux build hosts and emits a clear error if missing (HPC&AI storage builds require it; not optional).
+**Build deps**: `libibverbs-dev` (header files for the FFI shim) on the build host. Not feature-gated — the FFI shim is small (~2–3K SLOC) and ships in every binary. Carries tenant data only as sealed envelopes (`I-NG29`). `kiseki-transport` build-script verifies `libibverbs-dev` is installed on Linux build hosts and emits a clear error if missing (HPC&AI storage builds require it; not optional).
 
 **Supported architectures**: `x86_64`, `aarch64` (ARM HPC — Grace Hopper, A64FX, Ampere Altra, Cobalt), `powerpc64le`. Any Linux target where Rust + libibverbs build. The dlopen path-search list above covers all three via `${arch}` substitution; `cargo` builds the FFI shim cleanly on any tier-1/tier-2 Rust Linux target.
 
@@ -349,7 +349,7 @@ trait NativeTransportClient<C: NativeGatewayServiceClient> {
 - Call `fi_getinfo()` filtered for the kiseki capability set. If at least one supported provider returns endpoints, we're available. Self-disqualifies on empty results.
 - Provider-specific NIC presence checks (e.g. `/sys/class/net/.../device/cxi/` for cxi).
 
-**Build deps**: `libfabric-dev` on the build host. Not feature-gated. `kiseki-transport` build-script verifies presence on Linux build hosts.
+**Build deps**: `libfabric-dev` on the build host. Not feature-gated. Carries tenant data only as sealed envelopes (`I-NG29`): attestation (`I-NG25`) authenticates the link, and the payload is ciphertext. `kiseki-transport` build-script verifies presence on Linux build hosts.
 
 **Supported architectures**: same as §2.3 — `x86_64`, `aarch64`, `powerpc64le`. libfabric upstream supports all three; the cxi provider in particular targets HPE Cray Slingshot which ships on both `x86_64` (EX-class) and `aarch64` (Grace-Hopper-class) compute nodes.
 
@@ -790,7 +790,8 @@ Per I-NG10 + I-NG12 + I-NG14:
 
 Per I-NG6a/b/c + A-NG7 (resolves F-C1, F-H5):
 
-- **`crypto_boundary = ServerOnly` (default)**: every read returns plaintext. The wire is mTLS-encrypted (or RDMA-attested-equivalent for the RDMA bindings); no plaintext escapes the server's TLS / RDMA-secured context.
+- **`crypto_boundary = ServerOnly` (default)**: every read returns plaintext, so it is served only over a binding whose channel is encrypted: gRPC/h2 or TCP-framed, over mTLS. The RDMA bindings carry tenant data only as sealed envelopes (`I-NG29`, Phase 23e); a ServerOnly client on an RDMA binding is moved to an encrypted binding or refused. No plaintext escapes the server's TLS context.
+- **Writes, in both modes**: the server seals every write (chunk ID, object secret, DEK, AEAD). `crypto_boundary` changes reads only (Phase 23e, `theorem.md` G39c).
 - **`crypto_boundary = TrustedCompute`**: requires the namespace to ALSO declare `crypto_shred_policy = best_effort` (I-NG6c). Server returns sealed envelopes (`ciphertext + nonce + tag`) plus a `dek_fetch_ticket` per chunk. Client calls `fetch_dek(ticket)` (or `batch_fetch_dek` for multi-chunk reads) to obtain the per-chunk **system-layer key** `sys_key = HKDF(master[epoch], chunk_id)` (ADR-003 Rev 2), unwraps the chunk's object secret under the tenant KEK it already holds, derives the DEK locally and decrypts. The keymanager never sees the object secret, and `sys_key` alone yields no DEK. Unlocks GPU-direct + zero-copy paths.
 - **DEK-fetch ticket**: HMAC-SHA256-signed under the `dek_fetch_ticket_signing_key` (see §11.1); commits to `(tenant_id, namespace_id, composition_id, chunk_id, namespace crypto_boundary at Read time, master_key_epoch, expires_at)`. Keymanager re-derives the signing key, validates HMAC, validates at-Read-time mode against namespace's current policy, validates master_key_epoch ± grace. On mismatch returns `NamespaceModeChanged` or `Unauthenticated{ticket_epoch_stale}`.
 - **Mode flip on object verbs (I-NG6a)**: object reads commit the at-Read-time mode into the ticket. A flip from `TrustedCompute` → `ServerOnly` between Read and `fetch_dek` does NOT break in-flight reads — the keymanager honors the ticket's at-Read-time mode.

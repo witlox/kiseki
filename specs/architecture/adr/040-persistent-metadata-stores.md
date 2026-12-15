@@ -19,6 +19,10 @@ ADR-036 (LogOps shard management)
 
 ## Revision history
 
+- **rev 3** (Phase 23e): §D6.2 is decided, in engine-neutral terms. A
+  shard snapshot carries the shard base and its boundary; the bundle's
+  format and channel are implementation choices, not a sibling ADR
+  (`theorem.md` G39e). §D6.1 is the regime before log compaction.
 - **rev 1** (2026-04-30, commit `a08e479`): initial draft.
 - **rev 2** (2026-04-30, this revision): incorporates adversary
   findings F-1..F-7 from
@@ -187,6 +191,8 @@ the same change.
 
 ### D1. Storage layout
 
+> **Engine note (historical).** This section was written for redb (ADR-022 rev-1). Since ADR-022 rev-2 the composition store is fjall, and rev-7 removed redb. The decision is the contract stated here (what is atomic, what survives a crash, what is transferred), not the engine. File names and APIs below are the rev-1 sketch.
+
 One redb file per logical store, sibling to existing per-node redbs:
 
 ```
@@ -237,6 +243,8 @@ const META: TableDefinition<'_, &str, &[u8]>
 
 ### D2. Encoding
 
+> **Engine note (historical).** This section was written for redb (ADR-022 rev-1). Since ADR-022 rev-2 the composition store is fjall, and rev-7 removed redb. The decision is the contract stated here (what is atomic, what survives a crash, what is transferred), not the engine. File names and APIs below are the rev-1 sketch.
+
 Each `Composition` and `ViewState` record is encoded as:
 
 ```
@@ -250,6 +258,8 @@ a newer redb refuses to corrupt state silently. See D8 for the
 upgrade path.
 
 ### D3. Hot-tail caching
+
+> **Engine note (historical).** This section was written for redb (ADR-022 rev-1). Since ADR-022 rev-2 the composition store is fjall, and rev-7 removed redb. The decision is the contract stated here (what is atomic, what survives a crash, what is transferred), not the engine. File names and APIs below are the rev-1 sketch.
 
 A bounded LRU sits in front of each redb reader. Hits skip the redb
 transaction; misses fall through and populate the cache:
@@ -280,6 +290,8 @@ torn.
 
 ### D4. Lock semantics
 
+> **Engine note (historical).** This section was written for redb (ADR-022 rev-1). Since ADR-022 rev-2 the composition store is fjall, and rev-7 removed redb. The decision is the contract stated here (what is atomic, what survives a crash, what is transferred), not the engine. File names and APIs below are the rev-1 sketch.
+
 Three locks, three responsibilities:
 
 | Lock | Type | Held for | Held across `.await`? |
@@ -302,6 +314,8 @@ risk and is the pattern `kiseki-chunk::SmallObjectStore` already
 uses.
 
 ### D5. Crash semantics — atomic `last_applied + state`
+
+> **Engine note (historical).** This section was written for redb (ADR-022 rev-1). Since ADR-022 rev-2 the composition store is fjall, and rev-7 removed redb. The decision is the contract stated here (what is atomic, what survives a crash, what is transferred), not the engine. File names and APIs below are the rev-1 sketch.
 
 The hydrator's invariant (Phase 16f, Phase 17 item 1):
 **`last_applied_seq` advances only when the corresponding state
@@ -389,6 +403,8 @@ hydrator to map to the right variant. See I-CP6.
 
 ### D6. Snapshot integration
 
+> **Engine note (historical).** This section was written for redb (ADR-022 rev-1). Since ADR-022 rev-2 the composition store is fjall, and rev-7 removed redb. The decision is the contract stated here (what is atomic, what survives a crash, what is transferred), not the engine. File names and APIs below are the rev-1 sketch. §D6.2 is the exception: rev 3 states it engine-neutrally.
+
 Two regimes — current and future:
 
 **D6.1 Current (no openraft log compaction).** The state machine's
@@ -406,29 +422,30 @@ works without a coordinated bundle transfer**, and it's correct
 *as long as* the snapshot exposes the full delta history (which it
 does today).
 
-**D6.2 Future (when log compaction lands).** A snapshot at log
-index N replaces deltas before N with a state summary; deltas before
-N are no longer visible to `read_deltas`. The hydrator's `read_deltas(from = 1)` returns nothing in `[1, N)`, only deltas
-`[N+1, tip]`. Compositions created by deltas `[1, N)` are lost on
-the receiving node.
+**D6.2 Base transfer (decided, rev 3).** Once log compaction prunes
+deltas below the boundary `b`, a replica that joins or falls behind
+cannot rebuild the shard from deltas alone: everything below `b` exists
+only as the shard base `κ_s,b` (`theorem.md` D4). The shard snapshot at
+boundary `b` therefore carries:
 
-Resolution (deferred, captured here so the implementer doesn't have
-to redesign): the per-shard openraft snapshot grows two new fields,
-`compositions_blob` and `views_blob`, each a redb-encoded byte slice
-(or path-pointer to a sidechannel transfer). On `install_snapshot`,
-the receiving node:
+1. the composition store's state as of `b` — the base itself, the store
+   whose abstraction is `κ_s,b` (`I-X3`); and
+2. `b`, recorded as the store's `last_applied_seq`.
 
-1. Stages the bundled redbs to `metadata/compositions.redb.staging`
-   and `metadata/views.redb.staging`.
-2. Atomic-renames the staging files into place once the snapshot
-   install fully succeeds (mirror the openraft state-machine
-   commit point — both succeed or both fail).
-3. The `meta.last_applied_seq` in the bundled redb tells the
-   hydrator where to resume.
+On install, the receiver stages the bundle and makes it current
+**atomically with the Raft state machine's snapshot commit**: both take
+effect or neither does. The hydrator then resumes from `b + 1`, so the
+receiver's truth is `(κ_s,b, L_s[b..], I_s)` with nothing missing.
 
-A separate ADR ratifies the bundle format + transfer protocol when
-log compaction is enabled. That ADR is **not** ADR-040; it's a
-sibling that depends on this one.
+Views are not part of the truth. They are rebuilt from the base and the
+retained suffix (`I-V1`); a bundle may carry them only as an
+optimisation. Wrapped object secrets travel inside the composition
+records as opaque blobs, never unwrapped (ADR-003 Rev 2).
+
+This is the construction of the transferable base that `I-L4` and
+`theorem.md` `D_truth` require. The bundle's wire format, and whether it
+travels inside the Raft snapshot or over a side channel, are
+implementation choices recorded with the implementation.
 
 **D6.3 Self-defense — gap detection via `earliest_visible_seq`.**
 
@@ -526,6 +543,8 @@ for the ADR sibling that turns on log compaction:**
 
 ### D7. Concurrency
 
+> **Engine note (historical).** This section was written for redb (ADR-022 rev-1). Since ADR-022 rev-2 the composition store is fjall, and rev-7 removed redb. The decision is the contract stated here (what is atomic, what survives a crash, what is transferred), not the engine. File names and APIs below are the rev-1 sketch.
+
 - **One hydrator per node.** Enforced by the runtime (single spawn
   in `runtime.rs`). redb's single-writer transaction model would
   serialize concurrent writers anyway, but we don't rely on that —
@@ -573,6 +592,8 @@ for the ADR sibling that turns on log compaction:**
 
 ### D8. Schema versioning
 
+> **Engine note (historical).** This section was written for redb (ADR-022 rev-1). Since ADR-022 rev-2 the composition store is fjall, and rev-7 removed redb. The decision is the contract stated here (what is atomic, what survives a crash, what is transferred), not the engine. File names and APIs below are the rev-1 sketch.
+
 Each persisted record is `[1 byte version][postcard payload]`. The
 current version is `1`. When a future schema change happens:
 
@@ -592,6 +613,8 @@ ADR-004 (schema versioning) covers the broader pattern; this
 section says the redb stores opt into it.
 
 ### D8.1. Typed errors (`PersistentStoreError`)
+
+> **Engine note (historical).** This section was written for redb (ADR-022 rev-1). Since ADR-022 rev-2 the composition store is fjall, and rev-7 removed redb. The decision is the contract stated here (what is atomic, what survives a crash, what is transferred), not the engine. File names and APIs below are the rev-1 sketch.
 
 Closes adversary finding F-5: the rev 1 ADR named `SchemaTooNew`
 without placing it in the error taxonomy.
@@ -631,6 +654,8 @@ the persistent-store row, mapped to `GatewayError::Upstream`.
 
 ### D9. Migration from in-memory
 
+> **Engine note (historical).** This section was written for redb (ADR-022 rev-1). Since ADR-022 rev-2 the composition store is fjall, and rev-7 removed redb. The decision is the contract stated here (what is atomic, what survives a crash, what is transferred), not the engine. File names and APIs below are the rev-1 sketch.
+
 First-boot detection: opening a path that doesn't exist creates an
 empty redb with `meta.schema_version = 1` and `meta.last_applied_seq
 = 0`. The hydrator runs from delta sequence 1 and rebuilds the store.
@@ -646,6 +671,8 @@ is acceptable because the upgrade is a planned operation, not a
 crash recovery.
 
 ### D10. Observability surface
+
+> **Engine note (historical).** This section was written for redb (ADR-022 rev-1). Since ADR-022 rev-2 the composition store is fjall, and rev-7 removed redb. The decision is the contract stated here (what is atomic, what survives a crash, what is transferred), not the engine. File names and APIs below are the rev-1 sketch.
 
 Closes adversary finding F-6: rev 1 was silent on metrics, leaving
 operators no way to diagnose F-1 (silent skip), F-4 (RYW retry
@@ -682,6 +709,8 @@ The same shape applies to the persistent ViewStore (replace
 factors a small helper to avoid duplication.
 
 ### D11. Persistence scope — only `compositions`
+
+> **Engine note (historical).** This section was written for redb (ADR-022 rev-1). Since ADR-022 rev-2 the composition store is fjall, and rev-7 removed redb. The decision is the contract stated here (what is atomic, what survives a crash, what is transferred), not the engine. File names and APIs below are the rev-1 sketch.
 
 Closes adversary finding F-7: rev 1 said "make CompositionStore
 persistent" without distinguishing the three independent maps

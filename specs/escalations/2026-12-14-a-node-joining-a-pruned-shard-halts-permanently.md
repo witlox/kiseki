@@ -1,6 +1,6 @@
 # A node joining a shard whose deltas have been pruned halts permanently — the composition store is the post-prune record, and there is no way to obtain one
 
-**Status** (triaged 2026-12-15 against `specs/theorem.md`, from this file's own text; not re-verified against code): **open** — §5 records the spec-level resolution (`theorem.md` §7 G1, G2); the construction, ADR-040 §D6.2, is unbuilt, and shipped pruning violates `I-L4` as amended. Clauses: (T), (D), (R).
+**Status** (triaged 2026-12-15 against `specs/theorem.md`, from this file's own text; not re-verified against code): **open** — §5 records the spec-level resolution (`theorem.md` §7 G1, G2); the construction is now decided (ADR-040 rev 3 §D6.2, Phase 23e, `theorem.md` G39e), and nothing is owed on the spec side. It is unbuilt, and shipped pruning violates `I-L4` as amended. What remains is implementer work. Clauses: (T), (D), (R).
 
 **Date:** 2026-12-14
 **HEAD:** `5ee3a0b3` (`docs/write-envelope-and-fs-escalation`)

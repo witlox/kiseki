@@ -1,5 +1,11 @@
 # Performance roadmap — closing the gap on the 6-node GCP `default` cluster
 
+> **Implementation reference (ist), not verified against the code.** This page describes
+> how the current build is run: its names, paths, ports, flags and figures were taken from the
+> code when the page was written and have not been re-checked since. What the system must
+> guarantee is stated in `specs/` and the [architecture](../architecture/overview.md) pages;
+> where this page disagrees with them, they win.
+
 Companion to [`targets.md`](targets.md) (what "good" is, derived from
 hardware), [`README.md`](README.md) (latest measured numbers), and
 [`competitive-targets.md`](competitive-targets.md) (where those same

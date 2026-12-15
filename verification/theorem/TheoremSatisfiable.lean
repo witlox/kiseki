@@ -493,7 +493,8 @@ theorem ref_D {E : Exec} (hR : Reference E) (hF : InF E) : D E := by
     exact (trace_inv hR hF t).keys s d hd hl
   · intro t
     exact ⟨fun s _ _ => ⟨(trace_inv hR hF t).copies _,
-      ((trace_inv hR hF t).shard s).transferable⟩, (trace_inv hR hF t).copies _⟩
+      ((trace_inv hR hF t).shard s).transferable⟩, (trace_inv hR hF t).copies _,
+      (trace_inv hR hF t).copies _⟩
 
 theorem ref_R {E : Exec} (hR : Reference E) (hF : InF E) : R E := by
   intro t r hl

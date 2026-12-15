@@ -332,6 +332,8 @@ REPLAY_DECLS=(
   Kiseki.Protocols.NativeGatewaySemantics.renew_does_not_audit_but_is_metered
   Kiseki.Protocols.NativeGatewaySemantics.concurrent_acquire_is_rejected
   Kiseki.Protocols.NativeGatewaySemantics.no_app_data_without_attestation_first
+  Kiseki.Protocols.NativeGatewaySemantics.plaintext_never_on_unencrypted_binding
+  Kiseki.Protocols.NativeGatewaySemantics.admitted_request_has_exactly_one_tenant
   Kiseki.Protocols.AdvisoryIsolation.advisory_failure_never_blocks
   Kiseki.Protocols.AdvisoryIsolation.advisory_failure_never_delays
   Kiseki.Protocols.AdvisoryIsolation.workflow_has_exactly_one_workload

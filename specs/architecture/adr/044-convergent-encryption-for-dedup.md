@@ -3,6 +3,9 @@
 **Status**: Accepted (adversary-reviewed 2026-05-27; findings addressed below;
 rev-2 hash-algorithm amendment 2026-06-03; rev-3 tenant-root amendment
 2026-12-15)
+**Note (Phase 23e):** A-R1 is now a deployment-profile requirement. A
+regulated deployment runs the FIPS profile; the BLAKE3 default carries no
+FIPS compliance claim. Both profiles satisfy `theorem.md` Ax-C.
 **Date:** 2026-05-27
 **Relates to:** ADR-002 (two-layer encryption), ADR-003 (HKDF DEK derivation), ADR-017 (dedup + refcount), GH #102
 

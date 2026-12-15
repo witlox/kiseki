@@ -87,7 +87,7 @@ theorem reference_lemmas (hX : E.cfg.tenantExport = exportFor) : SafetyLemmas E 
   L14 := fun _ _ _ _ _ hl _ => ref_retopo_sigma hR hF hl
   L17 := fun _ _ _ _ _ hl _ => ref_retopo_sigma hR hF hl
   L15 := ⟨fun t => (ref_O hR hF).1 t (t + 1) (Nat.le_succ t) |>.2,
-    fun t => (ref_D hR hF).2.2.2 t |>.2,
+    fun t => (ref_D hR hF).2.2.2 t |>.2.1,
     fun t retire fresh map' i hl => by
       have he := (trace_step hR t).1
       rw [hl] at he
@@ -115,6 +115,7 @@ theorem reference_lemmas (hX : E.cfg.tenantExport = exportFor) : SafetyLemmas E 
   C2b := fun t c h1 h2 => ((ref_I hR hF).2.1 t c h1 h2).2.1
   V4 := fun t c h1 h2 => ((ref_I hR hF).2.1 t c h1 h2).2.2
   K6 := (ref_D hR hF).2.2.1
+  K21 := fun t => (ref_D hR hF).2.2.2 t |>.2.2
   N3 := fun t s hu hr => (ref_D hR hF).2.2.2 t |>.1 s hu hr
   V3 := fun t r w v hl ha _ t₀ h₀ s₀ d hd _ hk =>
     ref_read_covers hR hF hl ha h₀ (Or.inl hd) hk

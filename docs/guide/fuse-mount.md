@@ -1,5 +1,11 @@
 # FUSE Mount
 
+> **Implementation reference (ist), not verified against the code.** This page describes
+> how the current build is run: its names, paths, ports, flags and figures were taken from the
+> code when the page was written and have not been re-checked since. What the system must
+> guarantee is stated in `specs/` and the [architecture](../architecture/overview.md) pages;
+> where this page disagrees with them, they win.
+
 The Kiseki native client (`kiseki-client`) can mount a Kiseki namespace
 as a local filesystem through FUSE. This page has two parts:
 

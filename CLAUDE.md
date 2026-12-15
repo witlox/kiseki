@@ -2,21 +2,21 @@
 
 Distributed storage system for HPC/AI workloads. 22 production Rust
 crates (+ 2 test-only crates: `kiseki-acceptance`, `kiseki-profile`),
-52 ADRs (51 Accepted, 0 Proposed, 1 Rejected — ADR-046; the last eight Proposed ADRs were settled against `specs/theorem.md` 2026-12-15, all accepted, five after amendment), 215
-invariants across 22 families (the four newest added 2026-12-15 by `theorem.md` G34; other counts 2026-12-13).
+52 ADRs (51 Accepted, 0 Proposed, 1 Rejected — ADR-046; the last eight Proposed ADRs were settled against `specs/theorem.md` 2026-12-15, all accepted, five after amendment), 218
+invariants across 22 families (four added by `theorem.md` G34 and three by G39, Phase 23e, 2026-12-15; other counts 2026-12-13).
 
 Formal verification (`verification/`, `make verify-lean`) has three parts.
 
 - **24 in-place Anneal units** (`cargo-anneal v0.2.0-alpha.17`) verify 153
   live production Rust functions against MIR: `0` duplicated `.rs` files in
   `verification/`, `0 sorry`, `taint_reasons: []`.
-- **10 mechanized Lean 4.35.0 protocol modules** have **71** constructive
+- **10 mechanized Lean 4.35.0 protocol modules** have **73** constructive
   theorems replayed through `nanoda_bin`. Four more were retired on
   2026-12-15.
 - **The mechanized theorem** (`verification/theorem/`, 29 modules) has **11**
   replayed theorems plus **40** replayed bridge theorems:
-  - `kiseki_safety` proves T∧O∧D∧R∧I∧N∧A, plus (A)'s `π_adm` line, from 44
-    lemma hypotheses: 32 for (T)–(A) and 12 for (N) and `π_adm`. (N) is
+  - `kiseki_safety` proves T∧O∧D∧R∧I∧N∧A, plus (A)'s `π_adm` line, from 45
+    lemma hypotheses: 33 for (T)–(A) and 12 for (N) and `π_adm`. (N) is
     proven symbolically, under symbolic Ax-C as a hypothesis.
   - `reference_satisfies_all` shows some execution in F meets every
     hypothesis, non-vacuously.
@@ -29,7 +29,7 @@ Formal verification (`verification/`, `make verify-lean`) has three parts.
     `specs/theorem.md` §8.
 
 `verification/verify.sh` `REPLAY_DECLS` is the single source of all these
-figures. It has 122 entries; the `Kiseki.Theorem.*` ones are the theorem's
+figures. It has 124 entries; the `Kiseki.Theorem.*` ones are the theorem's
 and the bridges'. Derive the figures from the array, not from this
 paragraph. See `docs/architecture/formal-verification.md`.
 
@@ -55,20 +55,21 @@ verification/invariant-attribution.py --coverage` computes both and
 excludes `verification/theorem/` by rule: a lemma hypothesis that names an
 ID assumes the invariant, it does not prove it.
 
-- **156 of 215 invariants are claimed** by a README row that the
+- **158 of 218 invariants are claimed** by a README row that the
   attribution gate checks.
-- **180 of 215 are named** by some `.lean` file. This includes docstring
+- **182 of 218 are named** by some `.lean` file. This includes docstring
   mentions whose claims the review dropped.
 
 Before the bridge review the figures were 201 claimed and 202 of 211 named.
 The drop is the review working: retired modules, plus claims no theorem
-supported. It is not lost proof. The 59 unclaimed IDs are:
+supported. It is not lost proof. The 60 unclaimed IDs are:
 
 - 9 deliberately not mechanized: `I-Auth2`, `I-FUSE-5`, `I-FUSE-6`,
   `I-K11`, `I-K13`, `I-NG27`, `I-O3`, `I-O4`, `I-O7`.
   `verification/README.md` §"Invariants deliberately not mechanized" gives
   the reason per ID.
 - The 4 G34 invariants, which are named only as lemma hypotheses.
+- `I-K21` (Phase 23e, G39a), named only as a lemma hypothesis.
 - 46 dropped by the review: 42 in Phase 23b, plus `I-X1`, `I-K3`,
   `I-WA4` and `I-CC2` in Phase 23c. `I-TQ` and `I-DI` now have no claim
   at all.
@@ -80,7 +81,7 @@ complete inside 2026-12-14 without the proofs underneath changing. Today 0
 of 22 families are fully claimed and 20 partly. Phase 23c's trims took X,
 WA and CC from full to partial.
 
-The gate, `verification/invariant-attribution.py`, reports **173 claims
+The gate, `verification/invariant-attribution.py`, reports **175 claims
 supported, 0 unsupported, 0 allowlisted** across 34 rows. It was 228
 across 38 rows before the review.
 
@@ -243,10 +244,10 @@ Diamond workflow via `.claude/CLAUDE.md`. Role definitions in `.claude/roles/`.
 3. `specs/theorem.md` — the one theorem everything else serves:
    definitions, axioms (the failure model), seven safety clauses plus
    progress, and a lemma index giving every invariant exactly one role
-   (44 safety lemmas, 23 progress, 9 corollaries, 73 refinements, 66 policy
+   (45 safety lemmas, 23 progress, 9 corollaries, 75 refinements, 66 policy
    obligations). Read it before the invariants; an invariant that
    contradicts a clause is wrong. The safety clauses (T)–(A), (N) included, are mechanized and derived from the lemmas; (P) is stated, not proved.
-4. `specs/invariants.md` — 215 invariants across 22 families (the lemmas)
+4. `specs/invariants.md` — 218 invariants across 22 families (the lemmas)
 5. `specs/architecture/module-graph.md` — crate/package structure
 6. `specs/architecture/api-contracts.md` — per-context interfaces
 7. `specs/architecture/enforcement-map.md` — invariant → *intended* code

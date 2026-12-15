@@ -1,7 +1,7 @@
 # Module Graph — Kiseki
 
-**Status**: Architect phase.
-**Last updated**: 2026-04-25. Updated for ADR-033/034/035 (cluster topology, shard merge, node lifecycle).
+**Status**: Architect phase. Crate set aligned with ADR-016, -041, -042,
+-043 and -057 in Phase 23e.
 
 Maps bounded contexts to Rust crates. Every module traces to a spec
 artifact. Go removed per ADR-027 — single-language Rust.
@@ -20,18 +20,24 @@ kiseki/
 │   ├── kiseki-log/               ← Log context: delta, shard, Raft
 │   ├── kiseki-block/             ← Raw block device I/O: DeviceBackend, bitmap allocator (ADR-029)
 │   ├── kiseki-chunk/             ← Chunk Storage: placement, EC, device, GC
+│   ├── kiseki-chunk-cluster/     ← Cross-node chunk replication and EC fan-out over the fabric (ADR-041)
 │   ├── kiseki-composition/       ← Composition context: namespace, refcount
 │   ├── kiseki-view/              ← View Materialization: stream processors
-│   ├── kiseki-gateway/           ← Protocol Gateway: NFS3, NFSv4.2, S3
-│   ├── kiseki-client/            ← Native Client: FUSE, transport, cache
+│   ├── kiseki-gateway/           ← Protocol Gateway: NFSv3, NFSv4.x + pNFS (ADR-038), S3, native data service (ADR-042)
+│   ├── kiseki-client/            ← Native Client: transport, cache, C FFI, PyO3
+│   ├── kiseki-fuse/              ← Safe libfuse 3.x wrapper (ADR-043)
+│   ├── kiseki-fuse-sys/          ← libfuse bindgen bindings only (ADR-043)
 │   ├── kiseki-keymanager/        ← Key Management: system key manager (HA)
 │   ├── kiseki-transport/         ← Transport abstraction: TCP, libfabric/CXI
 │   ├── kiseki-proto/             ← Generated protobuf/gRPC
 │   ├── kiseki-audit/             ← Audit log: append-only, export
+│   ├── kiseki-tracing/           ← Tracing and operator alerting (ADR-057)
+│   ├── kiseki-backup/            ← Backup / DR: sealed snapshots (ADR-016)
 │   ├── kiseki-advisory/          ← Workflow Advisory: runtime, router, budgets
 │   ├── kiseki-control/           ← Control Plane: tenancy, IAM, policy (ADR-027)
 │   ├── kiseki-server/            ← Storage node binary
-│   └── kiseki-acceptance/        ← BDD tests (cucumber-rs)
+│   ├── kiseki-acceptance/        ← BDD tests (cucumber-rs), test-only
+│   └── kiseki-profile/           ← Performance driver, test-only
 ```
 
 ## Control plane (Rust — ADR-027)
@@ -46,7 +52,7 @@ crates/
                                     ADR-035: NodeRecord, DrainOrchestrator)
 ```
 
-Depends only on `kiseki-common` + `kiseki-proto` (crate-graph firewall).
+Depends only on `kiseki-common` + `kiseki-proto` + `kiseki-tracing` (crate-graph firewall, ADR-057).
 
 ## Shared
 
@@ -75,9 +81,8 @@ proto/
 | Chunk Storage | `kiseki-chunk` | Rust | kiseki-server |
 | Composition | `kiseki-composition` | Rust | kiseki-server |
 | View Materialization | `kiseki-view` | Rust | kiseki-server |
-| Protocol Gateway (NFS) | `kiseki-gateway-nfs` | Rust | kiseki-server |
-| Protocol Gateway (S3) | `kiseki-gateway-s3` | Rust | kiseki-server |
-| Native Client | `kiseki-client` | Rust | kiseki-client-fuse |
+| Protocol Gateway (NFS, pNFS, S3, native) | `kiseki-gateway` | Rust | kiseki-server |
+| Native Client | `kiseki-client`, `kiseki-fuse` | Rust | kiseki-client-fuse |
 | Key Management (system) | `kiseki-keymanager` | Rust | kiseki-keyserver |
 | Key Management (tenant KMS integration) | `kiseki-crypto` | Rust | (library) |
 | Control Plane | `kiseki-control` | Rust | kiseki-server (or standalone) |
@@ -105,11 +110,9 @@ proto/
         |
         |
    kiseki-view
-      /    \
-     /      \
-kiseki-gateway-nfs  kiseki-gateway-s3
-     \      /
-      \    /
+        |
+      kiseki-gateway
+           |
    kiseki-client ← kiseki-transport
 ```
 
@@ -124,14 +127,17 @@ kiseki-gateway-nfs  kiseki-gateway-s3
 - `kiseki-chunk` depends on `kiseki-common` + `kiseki-crypto` + `kiseki-block`
 - `kiseki-composition` depends on `kiseki-common` + `kiseki-log` + `kiseki-chunk`
 - `kiseki-view` depends on `kiseki-common` + `kiseki-log` + `kiseki-chunk` + `kiseki-crypto`
-- `kiseki-gateway-nfs` depends on `kiseki-common` + `kiseki-view` + `kiseki-composition` + `kiseki-crypto`
-- `kiseki-gateway-s3` depends on `kiseki-common` + `kiseki-view` + `kiseki-composition` + `kiseki-crypto`
+- `kiseki-gateway` depends on `kiseki-common` + `kiseki-view` + `kiseki-composition` + `kiseki-crypto`
+- `kiseki-fuse-sys` contains only bindgen output; `kiseki-fuse` wraps it safely (ADR-043 §D2)
+- `kiseki-tracing` depends on `kiseki-common` at most. It sits under the control-plane firewall, because `kiseki-control` depends on it (ADR-057), so a domain-crate dependency here would be a path around the firewall
+- `kiseki-chunk-cluster` depends on `kiseki-common` + `kiseki-chunk` + `kiseki-transport` + `kiseki-proto`. It moves sealed chunks and EC fragments between nodes (ADR-041 fabric, I-NG29) and sits below composition: it never depends on `kiseki-log`, `kiseki-composition`, `kiseki-view` or `kiseki-gateway`
+- `kiseki-backup` depends on `kiseki-common` + `kiseki-crypto`. It writes ciphertext chunks, log snapshots and control-plane state that `kiseki-server` hands it, and never depends on `kiseki-keymanager`: backups carry no key material (ADR-016)
 - `kiseki-client` depends on `kiseki-common` + `kiseki-view` + `kiseki-composition` + `kiseki-chunk` + `kiseki-crypto` + `kiseki-transport`
 - `kiseki-proto` depends on nothing (generated code)
 - `kiseki-advisory` depends on `kiseki-common` + `kiseki-audit` + `kiseki-proto`. Notably: **no data-path crate depends on `kiseki-advisory`** (ADR-021 §1). Shared advisory domain types (`WorkflowRef`, `OperationAdvisory`, the hint enums, **`PoolHandle` and `PoolDescriptor`**) live in `kiseki-common` and are passed by value to data-path operations. `PoolHandle` is an opaque 16-byte tenant-scoped token — the cluster-internal `AffinityPoolId` stays in `kiseki-chunk` and is translated by `kiseki-advisory` when a hint is consumed, preserving the no-cycle rule. The advisory runtime is wired at the `kiseki-server` binary level only.
 
-**Control-plane boundary** (ADR-027): `kiseki-control` depends only on
-`kiseki-common` + `kiseki-proto`. The crate-graph firewall replaces the
+**Control-plane boundary** (ADR-027, ADR-057): `kiseki-control` depends only on
+`kiseki-common` + `kiseki-proto` + `kiseki-tracing`. The crate-graph firewall replaces the
 former language wall. Enforced by `make arch-check`.
 
 **No cycles.** Every dependency is downward in the graph.
@@ -142,25 +148,24 @@ former language wall. Enforced by `make arch-check`.
 
 | Binary | Contains | Deployment |
 |---|---|---|
-| `kiseki-server` | log + chunk + composition + view + gateway-nfs + gateway-s3 + audit | Every storage node |
+| `kiseki-server` | log + chunk + chunk-cluster + composition + view + gateway + audit + advisory | Every storage node |
 | `kiseki-keyserver` | keymanager | Dedicated HA cluster (3-5 nodes) |
-| `kiseki-client-fuse` | client + transport | Compute nodes (workload-side) |
+| `kiseki-client-fuse` | client + fuse + transport | Compute nodes (workload-side) |
 | `kiseki-control` | control plane (Rust, ADR-027) | Management network (3+ instances) |
 | `kiseki-cli` | admin CLI (Rust) | Admin workstations (future) |
-| `kiseki-keyserver` | system key manager (HA) | Dedicated cluster (future) |
 
 ---
 
 ## Crate feature flags
 
+The ibverbs and libfabric/cxi bindings are not feature-gated: they ship in
+every binary (ADR-042 §2).
+
 | Crate | Feature | Purpose |
 |---|---|---|
-| `kiseki-transport` | `cxi` | Enable libfabric/CXI Slingshot support |
-| `kiseki-transport` | `verbs` | Enable RDMA verbs support |
 | `kiseki-crypto` | `fips` | FIPS 140-2/3 validated backend (aws-lc-rs) |
 | `kiseki-chunk` | `compression` | Enable tenant opt-in compression |
-| `kiseki-gateway-nfs` | (always) | NFSv4.1 |
-| `kiseki-gateway-s3` | (always) | S3 API subset |
+| `kiseki-gateway` | (always) | NFS, pNFS, S3, native data service |
 | `kiseki-advisory` | (always) | Workflow Advisory & Client Telemetry |
 
 ---

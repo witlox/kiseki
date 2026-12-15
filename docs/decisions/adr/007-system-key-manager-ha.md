@@ -8,7 +8,9 @@
 
 The system key manager is a dedicated Raft group (3 or 5 members) running
 as `kiseki-keyserver` on dedicated nodes. It stores system master keys
-(one per epoch) and derives per-chunk DEKs via HKDF at runtime (ADR-003).
+(one per epoch). It derives nothing per chunk: DEKs are derived where data
+is sealed or opened, from the master key and the object secret (ADR-003
+Rev 2). Its durability is `I-K21`.
 
 ## Architecture
 
