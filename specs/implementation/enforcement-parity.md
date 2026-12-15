@@ -4863,3 +4863,20 @@ The owner accepted the three recommendations ("yes"):
 
 All three are step 6 work, each from a failing test, after Tier 2 run 5
 and the step 5 deletions. #109 first needs the key-manager fetch path.
+
+### Step 0: Tier 2 run 5 (2026-12-15, `35feaf22` + owner WIP)
+
+- Tier 1 2,738 + 120, 251 smoke; slow units 16/16 (serial, 256 s) plus
+  3/3 TLS-peer; full BDD **383 of 384**.
+- The split scenarios, including the new leader-separation one, the I-L4
+  scenario and the #99 scenario all passed.
+- **The one failure is the 20-node start, at node-10 again** (`/health` on
+  its metrics port unanswered for 60 s): 3 of 4 full runs, always node-10.
+  Nodes spawn one at a time and the first nine come up. It is now the only
+  step 0 blocker seen in a run.
+- Live load sampled mid-BDD: 16 `kiseki-server` processes, 1.4 GB RSS in
+  total, ~70 threads each. Memory is not the limit.
+- The `data_port + 50` clash costs the *earlier* node its fabric TCP
+  listener, not node-10 (the later reservation holds the port). Not the
+  cause; still a defect (#161). Also seen while reading: a fabric TLS build
+  failure falls back to plaintext (`runtime.rs:3482`, HEAD), fail-open.

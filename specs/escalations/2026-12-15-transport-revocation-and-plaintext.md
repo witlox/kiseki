@@ -15,6 +15,13 @@ rows, the layer at fault and the decision owed.
 
 `KISEKI_CRL_PATH` is parsed and never read; the Raft listener is built with `RaftRpcListener::new(addr, None)` and `set_tls_acceptor` has no caller; S3 and NFS accept plaintext under the documented downgrade knobs.
 
+**Added 2026-12-15 (read, Phase 24 step 0):** the fabric TCP-framed
+listener fails open. When `build_fabric_tls_server_config` fails, the
+runtime logs a warning and binds the listener in **plaintext**
+(`crates/kiseki-server/src/runtime.rs:3482`, HEAD, "TLS build failed,
+falling back to plaintext"), on a cluster configured for mTLS. It must
+refuse to start the listener instead. Not run.
+
 ## Obligation rows
 
 From `specs/architecture/enforcement-map.md` (rows naming #339):
