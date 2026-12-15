@@ -4431,6 +4431,53 @@ For each lemma, here is what decides on the shipped path:
 live in `kiseki-control`. Wiring the GC and TTL kernels needs the pure
 functions moved below the firewall, and their Anneal unit retargeted.
 
+**Decided (owner, same day): no move.**
+- The two kernels are one-liners: `refcount == 0 && !held` and
+  `5 <= secs <= 300`. Moving them would make the rows ENFORCED while the
+  proof only restates the one-liner.
+- `I-C2`'s substance is the bridge's assumption (`GcByKernel`): the
+  refcount is positive while anything references the chunk. No unit proves
+  that.
+- So `I-C2`, `I-C2b` and `I-K15` stop at WIRED, with a scenario and a
+  mutant on the shipped decision. Their notes say the unit adds no proof
+  beyond the one-liner.
+- `I-K9` is UNBUILT against #334.
+- **Rule for the remaining PROVEN-ONLY rows:** before wiring, check whether
+  the kernel encodes a non-trivial rule. A proof counts only where it does.
+
+**`I-K15`: UNBUILT against #332.** No shipped path obtains or caches a
+tenant KEK. `KeyCache` is built only in its own tests, so there is no TTL
+to bound. The cache arrives with ADR-003 Rev 2.
+
+**`I-C2`, `I-C2b`: the shipped deletion is the orphan scrub, not `gc()`.**
+- Nothing in production calls `ChunkOps::gc` (the `refcount == 0 &&
+  holds.is_empty()` filter).
+- Chunks are physically deleted by
+  `kiseki-chunk-cluster/src/scrub.rs::OrphanScrubPolicy::evaluate`, which
+  deletes a chunk when it has no live `cluster_chunk_state` row and is
+  older than `DEFAULT_ORPHAN_TTL` (24 h).
+- `LogChunkOracle` counts a tombstoned row as no row.
+
+**`I-C2b` looks violated, by reading; not yet reproduced.**
+1. `SetRetentionHold` is served by the shipped `ControlService` and
+   returns OK.
+2. It records the hold only in `kiseki-control`'s in-memory
+   `RetentionStore`.
+3. `cluster_chunk_state` has no hold field, and nothing passes the hold to
+   the chunk stores or to the scrub.
+4. So a chunk under an accepted hold is tombstoned when its refcount
+   reaches 0, then deleted by the scrub after 24 h.
+
+Owed, under rule 4:
+- a failing test that reproduces this;
+- a design choice of where a hold must live for the scrub to see it.
+  That choice is the architect's.
+
+`I-C2`'s refcount half has an enforcement point (the tombstone on
+refcount 0, and the oracle) but no falsifying scenario yet:
+`chunk-storage.feature:168` would not fail if a still-referenced chunk
+were tombstoned.
+
 ### Step 0: split-execution trade-off (2026-12-15)
 
 The evaluation is in the escalation
