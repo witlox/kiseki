@@ -3568,3 +3568,185 @@ sound; it is assumed here, not proved.
 - `^theorem` returns 515.
 - Claimed: 160 of 218. Named: 182. Unclaimed: 58.
 - The gate reports 177 claims supported.
+
+## Phase 24 — pull code and tests to the theorem (opened 2026-12-15)
+
+Phase 23 mechanized the theorem. `kiseki_safety` derives the safety clauses
+from **45 safety lemmas**, and `reference_satisfies_all` shows they can all
+hold together. Whether the shipped code meets each lemma is not proven by
+any of that.
+
+Measured at the start of the phase:
+
+- 18 of the 45 are claimed by an Anneal unit row.
+- 16 are named, in prose only, by some feature file. No scenario tag
+  carries an invariant ID.
+- **20 have neither.** They include `I-K1`, `I-K2`, `I-K4`, `I-L3`,
+  `I-CS1`, `I-X3`, `I-V2` and `I-T3`.
+
+There are three more gaps. No Anneal spec is shown to imply the lemma it
+claims. Kernel coverage counts *a reference from production*, not *the
+decision at the enforcement point*. And Tier 2 is red on `main`.
+
+The owner decided (2026-12-15) that Phase 24 runs steps 0–6 below, with
+code back in scope. The no-code rule held through Phase 23 only.
+
+### Fixed rules
+
+1. **The unit of work is the safety lemma**, not the crate or the feature
+   file. The 45 IDs come from `theorem.md` §5 (`lemma-index.py`). Each ρ
+   refinement belongs to the lemma it refines.
+2. **Specs are ground truth.** When code disagrees with a lemma, the code
+   is wrong. If the lemma itself looks wrong, the spec route of Phase 23
+   applies: a G-entry in `theorem-gaps.md`, a spec fix, and an escalation
+   when two Confirmed invariants conflict. Never weaken a Lean statement or
+   a test to make something pass.
+3. **A verdict is never reasoned, only run.** A row reaches ENFORCED only
+   when every evidence column below has been executed and its result is
+   recorded.
+4. **Bugfix protocol.** First a red test (a BDD scenario that asserts an
+   observable artifact, or a `scenario_<context>_<behavior>` unit test),
+   then the fix, then green. No `TODO`/`FIXME` is left behind.
+5. **Tests are deleted only with a record.** Step 5 lists each one, with
+   the proof that makes it redundant.
+6. **Commits.** `make` before every commit, plus `make verify-lean` when
+   `*_kernel.rs`, C-FFI entrypoints or `verification/` change. Lean-only
+   commits carry no Claude footer; everything else does. Builds use
+   `TMPDIR=$PWD/target/test-tmp`, never `/tmp`. Never stage the owner's
+   uncommitted `store.rs` / `runtime.rs` edits or the untracked profile
+   files.
+7. **Pacing.** Re-read this section and the latest step record every one
+   or two actions, and record each decision in the turn it is taken.
+   Delegates work under `roles/delegate.md`, and every delegated diff is
+   reviewed before it lands.
+8. **The only stop** is rule 2's conflict between two Confirmed
+   invariants. Every other finding is fixed in the phase or recorded with
+   an issue.
+
+### Step 0 — a test base that can gate
+
+- **GH #99.** On 2026-12-13 the scenario failed 3 of 3 runs on `main`,
+  but the issue is closed. The apply hook registers each new shard's Raft
+  group on every node, and the assigned leader never calls
+  `initialize_membership`. First reproduce it red on this branch, then
+  fix it: rendezvous on "all replicas registered", then the assigned
+  leader initializes. Finally reopen #99 or file a new issue, so the
+  tracker matches the suite.
+- **Rotating failures.** Run `make test-slow` three times and record each
+  failure.
+  - A failure that reproduces is a bug, and gets rule 4.
+  - A failure that is environmental gets a root cause, or `@flaky` with
+    an issue. Never a silent retry.
+- **Tier 3.** Run `make e2e` once and record the result per test. It has
+  not run since 2026-05-05.
+- **Exit:** three consecutive green `make test-slow` runs on the branch,
+  and the Tier 3 result recorded.
+
+### Step 1 — the obligation table
+
+`specs/architecture/enforcement-map.md` is the slot, so this step does not
+create a new file. It gains a machine-parsed section with one row per
+safety lemma:
+
+| lemma | clause | ρ | enforcement point (`path::symbol`) | Anneal unit | kernel ⇒ lemma bridge | caller evidence | scenario tags | mutant | verdict |
+
+- **Verdicts:**
+  - `UNBUILT`: no enforcement point exists; the row names an issue.
+  - `PROVEN-ONLY`: a kernel is verified, but the decision is not made by
+    it.
+  - `WIRED`: the kernel decides at the point; the mutant has not run yet.
+  - `ENFORCED`: every column is filled and the mutant was killed.
+- **Gate:** a new `verification/lemma-obligations.py`, added to
+  `make verify`, checks:
+  - every safety lemma has exactly one row;
+  - every named symbol and file exists;
+  - every named unit exists;
+  - every tag occurs in some scenario;
+  - no verdict is above what its columns support.
+
+  A row whose evidence cannot be located fails. It does not pass.
+- The old family rows stay as design intent, under their existing banner.
+
+### Step 2 — kernel ⇒ lemma bridges (Lean only)
+
+For each lemma that an Anneal unit claims, add a Lean bridge from the
+unit's `Spec.lean` statement to the lemma's per-step form. This is the
+Phase 23b technique: a map, plus a theorem proven from the unit's own
+spec.
+
+- A unit whose spec is weaker than the lemma is a finding. Its claim is
+  narrowed, or its spec is strengthened and the kernel re-proven.
+- The bridges are added to `REPLAY_DECLS` and to the umbrella. Every
+  count is re-derived.
+
+### Step 3 — caller binding (reads code)
+
+For each row, read the enforcement point and show that the verified kernel
+makes the decision there: on the shipped path, with its result used.
+
+- A wrapper nothing calls is not enforcement. Neither is a kernel called
+  only from tests.
+- Where the decision is re-implemented beside the kernel, wire the kernel
+  in under rule 4.
+- `kernel-coverage.py` gains a per-lemma mode that checks the row's
+  enforcement-point symbol, not "any reference from production".
+
+### Step 4 — BDD ↔ lemma
+
+- Tag the scenarios that falsify a lemma `@lemma:I-xx`, and those that
+  falsify a refinement `@rho:I-yy`.
+- **Gate:** every safety lemma has at least one tagged scenario that:
+  - runs in Tier 2 (not `@deferred-feature`, not `@e2e-deferred`);
+  - is not self-witnessing.
+
+  This lands as an extension of `unbound-steps.py`.
+- **Mutants.** Each lemma gets one recorded patch in
+  `verification/mutants/<lemma>.patch` that disables its enforcement
+  point. A slow-tier script applies it, runs the tagged scenarios, expects
+  at least one to fail, and reverts. A mutant that survives means the
+  scenario cannot fail, and the row stays below ENFORCED.
+- **Pruning.** The 1,877 unreachable step definitions are removed, and the
+  `unbound-steps` ceiling ratchets down with them.
+
+### Step 5 — prune tests the proofs replace
+
+A unit test that only checks examples of a pure kernel, which Anneal
+proves for all inputs, is deleted or kept as a single smoke test.
+
+- Each deletion is listed here with the unit and spec clause that covers
+  it.
+- Tests of wiring, composition, crash, concurrency or performance are not
+  touched.
+
+### Step 6 — fix what steps 0–4 find
+
+The work is done lemma by lemma, under rule 4. It includes the open
+implementer items:
+
+- ADR-003 Rev 2 key derivation (`I-K4`);
+- the ADR-040 §D6.2 base transfer;
+- `I-NG29` binding selection;
+- revocation on every mTLS listener (`I-Auth1`);
+- the three Gherkin step texts owed from Phase 23e;
+- the code side of the open escalations.
+
+Each fix moves its row's verdict up, and only on evidence that was run.
+
+### Order and exit
+
+**Order:** step 0, then step 1, then steps 2–4 in lemma batches, with
+steps 5 and 6 interleaved.
+
+- **Priority:** the 20 lemmas with no evidence come first. Within them,
+  crypto (`I-K1`, `I-K2`, `I-K4`), then the log (`I-L3`, `I-CS1`), then the
+  rest.
+- **Then:** the 18 Anneal-claimed lemmas.
+- **Last:** the progress lemmas, which wait for (P).
+
+**Exit:**
+
+- Every safety lemma row is ENFORCED, or UNBUILT with an open issue and
+  escalation.
+- Tier 2 is green, and its gates run in CI.
+- `lemma-obligations` is in `make verify`.
+- The step 5 list is recorded.

@@ -191,7 +191,8 @@ Re-run on real hardware still pending. See
 
 **Current programme: `specs/implementation/enforcement-parity.md`**
 (opened 2026-12-12, continues the `build-phases.md` spine at Phase 18;
-work recorded through Phase 22c). Its target — not a description of
+work recorded through Phase 23f; Phase 24, pulling code and tests to
+the theorem lemma by lemma, opened 2026-12-15). Its target — not a description of
 today — is parity between Specified, Proven and Enforced: every proven
 rule with a live production caller and a falsifiable test, every
 specified invariant either enforced or explicitly marked unbuilt, and
