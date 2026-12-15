@@ -78,7 +78,7 @@ found when the theorem was stated are recorded in its §7.
 | ID | Invariant | Status |
 |---|---|---|
 | I-X1 | A composition belongs to exactly one tenant. | Confirmed |
-| I-X2 | A composition's chunks respect the tenant's dedup policy: global hash (default, cross-tenant dedup active) or per-tenant HMAC (opted-out, cross-tenant dedup impossible). | Confirmed |
+| I-X2 | A composition's chunks respect the tenant's dedup policy: per-tenant HMAC (default, cross-tenant dedup impossible) or global hash (opted in, cross-tenant dedup active). Amended 2026-12-15 (`theorem.md` §7 G37): the default was global hash. | Confirmed |
 | I-X3 | A composition's current state is fully reconstructible from its shard's truth — the shard base plus the retained deltas (`theorem.md` D4–D5). Its mutation *history* is reconstructible from deltas only above the GC boundary. Amended 2026-12-15 (`theorem.md` §7 G1): the previous text — "mutation history is fully reconstructible from its shard's deltas" — could not hold alongside I-L4's pruning. | Confirmed (amended 2026-12-15) |
 
 ---
@@ -99,7 +99,7 @@ found when the theorem was stated are recorded in its §7.
 
 | ID | Invariant | Status |
 |---|---|---|
-| I-T1 | Tenants are fully isolated. No cross-tenant data access. No delegation tokens, no cross-tenant key sharing. **Declassified by design (`theorem.md` D12, §7 G3):** for tenants on the default global-hash dedup (I-K10), whether their plaintext equals another tenant's is observable (`A-K4`); plaintext lengths are observable except where I-K14 padding applies. "No cross-tenant data access" holds unqualified; "no cross-tenant information flow" holds only up to this declassification. Opted-out (HMAC) tenants are not subject to the equality leak. | Confirmed (declassification stated 2026-12-15) |
+| I-T1 | Tenants are fully isolated. No cross-tenant data access. No delegation tokens, no cross-tenant key sharing. **Declassified by design (`theorem.md` D12, §7 G3):** for tenants that opt in to global-hash cross-tenant dedup (I-K10), whether their plaintext equals another tenant's is observable (`A-K4`); plaintext lengths are observable except where I-K14 padding applies. "No cross-tenant data access" holds unqualified; "no cross-tenant information flow" holds only up to this declassification. Tenants on the default per-tenant (HMAC) dedup are not subject to the equality leak. | Confirmed (declassification stated 2026-12-15) |
 | I-T2 | A tenant's resource consumption (capacity, IOPS, metadata ops) is bounded by quotas at org and workload levels. Project-level quotas optional. Org sets ceiling; workload gets allocation within it. | Confirmed |
 | I-T3 | A tenant's keys are not accessible to other tenants or to shared system processes. | Confirmed |
 | I-T4 | Cluster admin cannot access tenant config, logs, or data without explicit tenant admin approval. Zero-trust infra/tenant boundary. | Confirmed |
@@ -113,14 +113,14 @@ found when the theorem was stated are recorded in its §7.
 |---|---|---|
 | I-K1 | No plaintext chunk is ever persisted to storage. | Confirmed |
 | I-K2 | No plaintext payload is ever sent on the wire **between Kiseki components** (gateway↔log, gateway↔chunk, inter-node fabric, inter-node replication). This does **not** cover the client protocol edge: a client authorized for the tenant receives plaintext by design — that is what I-PN3 states for the pNFS Data Server, and the S3 / NFS / FUSE gateway surfaces do the same. Scoped 2026-12-14: read literally, "between any components" contradicted I-PN3 and every shipped read path. | Confirmed |
-| I-K3 | Log delta payloads (filenames, attributes, inline data) are encrypted with system DEK, wrapped with tenant KEK. System-visible headers (sequence, shard, hashed_key, operation type, timestamp) are cleartext or system-encrypted. | Confirmed |
+| I-K3 | Log delta payloads (filenames, attributes, inline data) are encrypted with a system DEK that cannot be derived without the tenant KEK: the tenant KEK wraps a secret input to the DEK's derivation (ADR-003). Amended 2026-12-15 (`theorem.md` §7 G37): the row said the DEK is "wrapped with tenant KEK", which states a mechanism; the property is what is required. System-visible headers (sequence, shard, hashed_key, operation type, timestamp) are cleartext or system-encrypted. | Confirmed |
 | I-K4 | The system can enforce access to ciphertext without being able to read plaintext without tenant key material. | Confirmed |
 | I-K5 | Crypto-shred (tenant KEK destruction) renders previously-accessible data unreadable. Physical GC runs separately when refcount = 0 AND no retention hold. | Confirmed |
 | I-K6 | Key rotation does not lose access to data encrypted under prior keys until explicit cutover. Epoch-based: two epochs coexist during rotation window. Full re-encryption available as admin action. | Confirmed |
 | I-K7 | Authenticated encryption is used everywhere. Unauthenticated encryption is never acceptable. | Confirmed |
 | I-K8 | Keys are never logged, printed, transmitted in the clear, or stored in configuration files. | Confirmed |
 | I-K9 | Staleness bounds: compliance tags set a non-overridable floor (minimum strictness). View descriptors set preference within that floor. Effective bound = max(view_preference, compliance_floor). | Confirmed |
-| I-K10 | Chunk ID derivation: hash(plaintext) for default tenants (cross-tenant dedup active). HMAC(plaintext, tenant_key) for opted-out tenants (cross-tenant dedup impossible, zero co-occurrence leak). | Confirmed |
+| I-K10 | Chunk ID derivation: HMAC(plaintext, tenant_key) by default (cross-tenant dedup impossible, zero co-occurrence leak). hash(plaintext) only for tenants that opt in to cross-tenant dedup (cross-tenant dedup active, co-occurrence observable per `A-K4`). Amended 2026-12-15 (`theorem.md` §7 G37): the default was hash(plaintext); owner decision. | Confirmed |
 
 ---
 
@@ -175,10 +175,10 @@ found when the theorem was stated are recorded in its §7.
 | ID | Invariant | Status |
 |---|---|---|
 | I-K16 | Provider abstraction is opaque to callers. No access-control, correctness, or crypto decision depends on which TenantKmsProvider backend is selected. Provider failures are handled identically regardless of backend. | Confirmed |
-| I-K17 | Wrap/unwrap operations include AAD (chunk_id) binding. A wrapped blob cannot be spliced from one envelope to another without authentication failure. Each provider maps AAD to its native mechanism (Vault context, KMS EncryptionContext, KMIP Correlation Value, PKCS#11 pParameter). | Confirmed |
+| I-K17 | Wrap/unwrap operations include AAD binding to the wrapped object's ID (the chunk_id for a chunk). Amended 2026-12-15: a delta payload's secret is wrapped too, and has no chunk_id. A wrapped blob cannot be spliced from one envelope to another without authentication failure. Each provider maps AAD to its native mechanism (Vault context, KMS EncryptionContext, KMIP Correlation Value, PKCS#11 pParameter). | Confirmed |
 | I-K18 | Tenant KMS provider is validated on configuration: connectivity test, wrap/unwrap round-trip, certificate chain (if mTLS). Validation failure prevents tenant activation. Invalid configurations are rejected atomically — no partial state. | Confirmed |
 | I-K19 | Internal provider stores tenant KEKs in a separate Raft group from system master keys. Compromise of one group does not expose the other. Internal mode does not provide the full two-layer security guarantee of ADR-002 — operators with access to both groups have full access. | Confirmed |
-| I-K20 | Provider migration (e.g., Internal → Vault) requires re-wrapping all existing envelopes. Migration is operator-initiated, background, audited, and preserves data availability throughout. Provider switch is atomic after 100% re-wrap. | Confirmed |
+| I-K20 | Provider migration (e.g., Internal → Vault) requires re-wrapping every existing tenant-wrapped secret (object secrets and the tenant root, ADR-003, ADR-044). Migration is operator-initiated, background, audited, and preserves data availability throughout. Provider switch is atomic after 100% re-wrap. | Confirmed |
 
 ---
 

@@ -3158,3 +3158,39 @@ storage, no per-chunk key-manager RPC) are constraints on the fix.
   and left open: chunk references outside the encrypted payload (ADR-030)
   versus ADR-017's no-attribution claim.
 - **Checks:** adr-mirror OK, adr-impl-refs OK.
+
+**Analyst step (2026-12-15).** `theorem.md` §7 G37 records it.
+
+**G37a: the dedup default.** I-K10, I-X2, I-T1, D7, D12 (b)/(c), A-K3
+and A-K4 now say per-tenant dedup is the default and cross-tenant dedup
+an opt-in.
+
+**G37b: the key rows.**
+- I-K3 states the property, not the mechanism.
+- I-K17 binds the object's ID.
+- I-K20 re-wraps every tenant-wrapped secret.
+
+**Supporting text.** The glossary gains three terms:
+- *System master key*, replacing "system KEK";
+- *Object secret*;
+- *Tenant root*.
+
+*System DEK*, *Tenant KEK*, *Envelope*, *Crypto-shred* and *Tenant KMS
+provider* are updated. The domain model's key entities and F-K4 are
+updated too.
+
+**Lemma docstrings.** `gen_lemmas.py` regenerated I_T1 and I_K10. Only the
+docstrings changed. The proofs are untouched and compile.
+
+**Checks run:**
+- gen_lemmas `--check`: 44.
+- lemma-index: OK.
+- theorem-sync `--final`: 23/23.
+- invariant-attribution: 173 / 0.
+- adr-impl-refs: OK.
+- adr-mirror: OK.
+- Strict Lean compile of TheoremCrypto and TheoremNLemmas: OK.
+- Not run: the full `make verify-lean`. CI runs it.
+
+**Owed to the implementer:** three Gherkin step texts still state the old
+model. They are listed in the escalation.
