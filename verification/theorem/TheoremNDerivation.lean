@@ -85,29 +85,70 @@ theorem not_learned_of {A : List (Loc × Term)} {kb : KeyName → Bool} {k : Key
   subst hkk
   exact h a ha hk'
 
-/-- `K_t` never becomes known when nothing observed carries it. -/
-theorem knowN_noKek {A : List (Loc × Term)} {b : KeyName → Bool} {t : TenantId}
-    (hb : b (.kek t) = false) (hn : ∀ a ∈ A, NoKek t a.2) :
-    ∀ n, knowN A b n (.kek t) = false
+/-- A key with no derivation is never derived. -/
+theorem derivable_nil {dv : KeyName → List KeyName} {kb : KeyName → Bool} {k : KeyName}
+    (h : dv k = []) : derivable dv kb k = false := by
+  simp [derivable, h]
+
+/-- A list one of whose members fails `kb` does not pass `all kb`. Proved
+    by induction: core's `List.all_eq_false` is classical. -/
+theorem all_false_of_mem {kb : KeyName → Bool} {k' : KeyName} (hu : kb k' = false) :
+    ∀ {l : List KeyName}, k' ∈ l → l.all kb = false
+  | [], hm => nomatch hm
+  | x :: xs, hm => by
+    rw [List.all_cons]
+    rcases List.mem_cons.mp hm with h | h
+    · subst h
+      rw [hu, Bool.false_and]
+    · rw [all_false_of_mem hu h, Bool.and_false]
+
+/-- A key one of whose inputs is unknown is not derived. -/
+theorem derivable_of_unknown {dv : KeyName → List KeyName} {kb : KeyName → Bool} {k k' : KeyName}
+    (hm : k' ∈ dv k) (hu : kb k' = false) : derivable dv kb k = false := by
+  unfold derivable
+  rw [all_false_of_mem hu hm, Bool.and_false]
+
+/-- `K_t` never becomes known when nothing observed carries it and it
+    cannot be derived. -/
+theorem knowN_noKek {A : List (Loc × Term)} {b : KeyName → Bool} {dv : KeyName → List KeyName}
+    {t : TenantId} (hb : b (.kek t) = false) (hn : ∀ a ∈ A, NoKek t a.2)
+    (hd : dv (.kek t) = []) : ∀ n, knowN A b dv n (.kek t) = false
   | 0 => hb
   | n + 1 => by
-      show (knowN A b n (.kek t) || _) = false
-      rw [knowN_noKek hb hn n, Bool.false_or]
+      show (knowN A b dv n (.kek t) || _ || _) = false
+      rw [knowN_noKek hb hn hd n, Bool.false_or, derivable_nil hd, Bool.or_false]
       exact not_learned_of (fun a ha hk => learned_noKek a.2 _ (hn a ha) hk rfl)
 
 /-- A principal that never learns `K_t` learns no key of `t`'s domain. -/
-theorem knowN_nodom {A : List (Loc × Term)} {b : KeyName → Bool} {t : TenantId}
-    (hb : NoDom b t) (hw : ∀ a ∈ A, KeysWrapped t a.2)
-    (hkek : ∀ n, knowN A b n (.kek t) = false) : ∀ n, NoDom (knowN A b n) t
+theorem knowN_nodom {A : List (Loc × Term)} {b : KeyName → Bool} {dv : KeyName → List KeyName}
+    {t : TenantId} (hb : NoDom b t) (hw : ∀ a ∈ A, KeysWrapped t a.2)
+    (hdv : DerivesInDomain dv t)
+    (hkek : ∀ n, knowN A b dv n (.kek t) = false) : ∀ n, NoDom (knowN A b dv n) t
   | 0 => hb
   | n + 1 => fun k hd => by
-      have ih := knowN_nodom hb hw hkek n
+      have ih := knowN_nodom hb hw hdv hkek n
       cases decEq k (.kek t) with
       | isTrue hk => subst hk; exact hkek (n + 1)
       | isFalse hk =>
-        show (knowN A b n k || _) = false
-        rw [ih k hd, Bool.false_or]
+        have hder : derivable dv (knowN A b dv n) k = false := by
+          cases hk' : dv k with
+          | nil => exact derivable_nil hk'
+          | cons x xs =>
+            have hne : dv k ≠ [] := by rw [hk']; exact List.cons_ne_nil x xs
+            obtain ⟨_, k', hm, hd'⟩ := hdv k hd hne
+            exact derivable_of_unknown hm (ih k' hd')
+        show (knowN A b dv n k || _ || _) = false
+        rw [ih k hd, Bool.false_or, hder, Bool.or_false]
         exact not_learned_of (fun a ha hl => hk (learned_wrapped ih a.2 k (hw a ha) hl hd))
+
+/-- Under `DerivesInDomain`, `K_t` has no derivation. -/
+theorem kek_underivable {dv : KeyName → List KeyName} {t : TenantId}
+    (hdv : DerivesInDomain dv t) : dv (.kek t) = [] := by
+  cases h : dv (.kek t) with
+  | nil => rfl
+  | cons x xs =>
+    have hne : dv (.kek t) ≠ [] := by rw [h]; exact List.cons_ne_nil x xs
+    exact absurd rfl (hdv (.kek t) rfl hne).1
 
 theorem base_nodom {S : SecExec} (hT3 : I_T3 S) {τ : Nat} {P : Principal} {t : TenantId}
     (hk : S.base τ P (.kek t) = false) : NoDom (S.base τ P) t := by
@@ -129,7 +170,7 @@ theorem fixed_of_not_conf {S : SecExec} {t : TenantId} {C C' : Content} (hax : A
     cases hk : r.kind with
     | payload => exact absurd ⟨ho, Or.inl hk⟩ hr
     | chunk =>
-      cases hopt : S.optOut t with
+      cases hopt : S.keyed t with
       | true => exact absurd ⟨ho, Or.inr hopt⟩ hr
       | false => exact hax.hInj _ _ (he.hash r ho hk hopt)
 
@@ -164,7 +205,7 @@ theorem erase_view {S : SecExec} {t : TenantId} {C C' : Content} (hax : AxCsym S
       cases decEq r.owner t with
       | isFalse ho => rw [he.off r ho]
       | isTrue ho =>
-        have hopt : S.optOut t = false := by rw [← ho]; exact hi.2
+        have hopt : S.keyed t = false := by rw [← ho]; exact hi.2
         rw [he.hash r ho hi.1 hopt]
   | .seal k n m, hc, hi => by
       cases h : kb k with
@@ -210,7 +251,7 @@ theorem macs_view (S : SecExec) (C : Content) (kb : KeyName → Bool) :
       rw [macs_view S C kb a, macs_view S C kb b]
 
 theorem macRefs_ok {S : SecExec} {kb : KeyName → Bool} :
-    ∀ m r, r ∈ macRefs kb m → IdsOk S m → r.kind = .chunk ∧ S.optOut r.owner = true
+    ∀ m r, r ∈ macRefs kb m → IdsOk S m → r.kind = .chunk ∧ S.keyed r.owner = true
   | .hdr _, _, hr, _ => nomatch hr
   | .pt _, _, hr, _ => nomatch hr
   | .keyMat _, _, hr, _ => nomatch hr
@@ -230,8 +271,8 @@ theorem macRefs_ok {S : SecExec} {kb : KeyName → Bool} :
 
 theorem macVal_iff {S : SecExec} {t : TenantId} {C C' : Content} (hax : AxCsym S)
     (he : EquivT S t C C') (x y : PRef)
-    (hx : x.kind = .chunk ∧ S.optOut x.owner = true)
-    (hy : y.kind = .chunk ∧ S.optOut y.owner = true) :
+    (hx : x.kind = .chunk ∧ S.keyed x.owner = true)
+    (hy : y.kind = .chunk ∧ S.keyed y.owner = true) :
     (macVal S C x = macVal S C y ↔ macVal S C' x = macVal S C' y) := by
   have key : ∀ D : Content, macVal S D x = macVal S D y ↔ x.owner = y.owner ∧ D x = D y := by
     intro D
@@ -252,7 +293,7 @@ theorem macVal_iff {S : SecExec} {t : TenantId} {C C' : Content} (hax : AxCsym S
       have hn' : y.owner ≠ t := by rw [← ho]; exact hn
       rw [he.off x hn, he.off y hn']
     | isTrue ht =>
-      have hopt : S.optOut t = true := by rw [← ht]; exact hx.2
+      have hopt : S.keyed t = true := by rw [← ht]; exact hx.2
       have hy' : y.owner = t := by rw [← ho]; exact ht
       exact he.eqp hopt x y ht hy' hx.1 hy.1
   rw [key C, key C']
@@ -375,7 +416,7 @@ theorem n_iso (S : SecExec) (hax : AxCsym S) (hK1 : I_K1 S) (hL7 : I_L7 S) (hK2 
     (hT3 : I_T3 S) (hK4 : I_K4 S) : N_iso S := by
   intro t τ P hlack C C' he n
   have hnd : NoDom (S.know τ P n) t :=
-    knowN_nodom (base_nodom hT3 (hlack 0)) (fun a ha => hK4 τ P a ha t) hlack n
+    knowN_nodom (base_nodom hT3 (hlack 0)) (fun a ha => hK4.2 τ P a ha t) (hK4.1 t) hlack n
   apply symEq_of hax he hnd
   · intro a ha
     have hm := List.mem_filter.mp ha
@@ -390,7 +431,8 @@ theorem n_shred (S : SecExec) (hax : AxCsym S) (hK1 : I_K1 S) (hL7 : I_L7 S) (hK
   intro t i τd hd τ hτ P C C' he n
   have hk := hK15 t i τd hd τ hτ P
   have hnd : NoDom (S.know τ P n) t :=
-    knowN_nodom (base_nodom hT3 hk.1) (fun a ha => hK4 τ P a ha t) (knowN_noKek hk.1 hk.2) n
+    knowN_nodom (base_nodom hT3 hk.1) (fun a ha => hK4.2 τ P a ha t) (hK4.1 t)
+      (knowN_noKek hk.1 hk.2 (kek_underivable (hK4.1 t))) n
   apply symEq_of hax he hnd
   · intro a ha
     have hm := (List.mem_filter.mp ha).1
@@ -411,7 +453,7 @@ theorem clause_A_adm (S : SecExec) (hax : AxCsym S) (hA3 : I_A3 S) (hK10 : I_K10
     (hT3 : I_T3 S) (hK4 : I_K4 S) : A_adm S := by
   intro t τ hlack C C' he n
   have hnd : NoDom (S.know τ S.admin n) t :=
-    knowN_nodom (base_nodom hT3 (hlack 0)) (fun a ha => hK4 τ S.admin a ha t) hlack n
+    knowN_nodom (base_nodom hT3 (hlack 0)) (fun a ha => hK4.2 τ S.admin a ha t) (hK4.1 t) hlack n
   apply symEq_of hax he hnd
   · intro a ha
     have hm := List.mem_filter.mp ha

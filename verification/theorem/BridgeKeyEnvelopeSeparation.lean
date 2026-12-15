@@ -50,6 +50,11 @@
     *owner's* domain. This is assumed. The module's `Payload.sealed` names no
     key, so whether the right tenant's key was used (`I-K3`'s content) is
     outside it.
+  * `DerivesInDomain`: deriving a key of `t`'s domain needs a key of
+    `t`'s domain (`I_K4`'s derivation half, ADR-003 Rev 2). The module names
+    no key derivation at all, so this half of `I_K4` is assumed, not
+    bridged. Rev 1 of ADR-003 broke it, and `rev1_breaks_N` in
+    `TheoremNReference.lean` shows that (N) fails without it.
   * `ImagesAt` / `Images`: the artifacts are exactly the images of
     `persist`, of `admitOnWire` on internal edges, and of `emit`. The
     module's docstring calls `persist` "the only admission path"; the module
@@ -382,12 +387,14 @@ theorem bridge_I_K2 {keyOf : PRef → KeyName} {kn : Nat → KeyName} {S : SecEx
     let ⟨s, hs⟩ := h τ P a ha hl
     srcImage_confined hkey (fun _ hr => hr.1) s a hs
 
-/-- **I-K4** for an execution all of whose artifacts are module images. -/
+/-- **I-K4** for an execution all of whose artifacts are module images.
+    The placement half comes from the module; the derivation half is the
+    hypothesis `hdv`. -/
 theorem bridge_I_K4 {keyOf : PRef → KeyName} {kn : Nat → KeyName} {S : SecExec}
-    (h : Images keyOf kn S) : I_K4 S :=
-  fun τ P a ha t =>
+    (hdv : ∀ t, DerivesInDomain S.derive t) (h : Images keyOf kn S) : I_K4 S :=
+  ⟨hdv, fun τ P a ha t =>
     let ⟨s, hs⟩ := h τ P a ha
-    (srcImage_keys t s a hs).1
+    (srcImage_keys t s a hs).1⟩
 
 /-- The `NoKek` conjunct of **I-K15**, at every time rather than only after
     a shred. The `base` conjunct of `I_K15` is not shown. -/
@@ -408,10 +415,11 @@ theorem bridge_I_T3 {S : SecExec} {grp : Nat → Principal → Option KeyGroup}
 /-- All five, from the hypotheses together. -/
 theorem bridge_lemmas {keyOf : PRef → KeyName} {kn : Nat → KeyName} {S : SecExec}
     {grp : Nat → Principal → Option KeyGroup}
-    (hkey : KeyOfOwner keyOf) (h : Images keyOf kn S) (hc : GroupCustody S grp) :
+    (hkey : KeyOfOwner keyOf) (hdv : ∀ t, DerivesInDomain S.derive t)
+    (h : Images keyOf kn S) (hc : GroupCustody S grp) :
     I_K1 S ∧ I_L7 S ∧ I_K2 S ∧ I_K4 S ∧ I_T3 S :=
   ⟨bridge_I_K1 hkey (imagesAt_of_images h _), bridge_I_L7 hkey (imagesAt_of_images h _),
-    bridge_I_K2 hkey (imagesAt_of_images h _), bridge_I_K4 h, bridge_I_T3 hc⟩
+    bridge_I_K2 hkey (imagesAt_of_images h _), bridge_I_K4 hdv h, bridge_I_T3 hc⟩
 
 /-! ## Non-vacuity -/
 
@@ -447,7 +455,8 @@ def wGrp (_ : Nat) : Principal → Option KeyGroup
   | 1 => some .systemMaster
   | _ + 2 => none
 
-/-- Tenant 0 opted out of global dedup, so its chunk is in `Conf`. -/
+/-- Tenant 0 is on keyed chunk IDs, the default, so its chunk is in `Conf`.
+    No key is derived. -/
 def wS : SecExec where
   E := Witness.execW
   arts := fun _ _ => wArts
@@ -455,7 +464,8 @@ def wS : SecExec where
   len := id
   H := id
   Hm := fun _ v => v
-  optOut := fun _ => true
+  keyed := fun _ => true
+  derive := fun _ => []
   beta := 0
   admin := 2
 
@@ -513,7 +523,7 @@ theorem witness :
       ∧ (∀ τ P, (S.arts τ P).length = 4)
       ∧ (I_K1 S ∧ I_L7 S ∧ I_K2 S ∧ I_K4 S ∧ I_T3 S) :=
   ⟨wS, wKey, wKn, wGrp, wKey_owner, wS_images, wS_custody, fun _ _ => rfl,
-    bridge_lemmas wKey_owner wS_images wS_custody⟩
+    bridge_lemmas wKey_owner (fun _ _ _ hne => absurd rfl hne) wS_images wS_custody⟩
 
 /-- The witness's sources really are the module's: each is a source in
     `wSrc`, and the log source carried a key that `emit` dropped. -/

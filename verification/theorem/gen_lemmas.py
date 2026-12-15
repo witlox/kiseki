@@ -161,7 +161,7 @@ NLEMMAS = [
     ∀ P, ∀ a ∈ S.arts τ P, a.1 = .cache t → ConfinedP t (Conf S t) a.2"""),
     ("I-K10", "I_K10", """∀ τ P, ∀ a ∈ S.arts τ P, IdsOk S a.2"""),
     ("I-T3", "I_T3", """∀ τ P k t, S.base τ P k = true → k.dom = some t → S.base τ P (.kek t) = true"""),
-    ("I-K4", "I_K4", """∀ τ P, ∀ a ∈ S.arts τ P, ∀ t, KeysWrapped t a.2"""),
+    ("I-K4", "I_K4", """(∀ t, DerivesInDomain S.derive t) ∧ ∀ τ P, ∀ a ∈ S.arts τ P, ∀ t, KeysWrapped t a.2"""),
     ("I-K15", "I_K15", """∀ t id τd, S.E.label τd = .destroyKey t id → ∀ τ, τd + 1 + S.beta ≤ τ →
     ∀ P, S.base τ P (.kek t) = false ∧ ∀ a ∈ S.arts τ P, NoKek t a.2"""),
 ]

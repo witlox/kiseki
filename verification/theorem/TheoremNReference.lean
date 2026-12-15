@@ -4,12 +4,18 @@
   vacuous there.
 
   Every principal observes every artifact, which is the strongest observer
-  the model has. Tenant 0 runs on the default global-hash dedup; tenant 1
-  opted out. On the device are:
+  the model has. Tenant 0 opted in to cross-tenant dedup; tenant 1 is on
+  the default keyed IDs (`I-K10`, §7 G37). On the device are:
   - tenant 0's payload and a chunk, each sealed under a data key;
-  - the data key, wrapped under `K_0`;
+  - the object secret, wrapped under `K_0`. The data key is never stored:
+    it is derived from the system master key `sys 0` and the object secret
+    (ADR-003 Rev 2);
   - the chunk's global ID;
   - tenant 1's chunk and two keyed IDs.
+
+  The cluster admin (principal 2) holds the system master key.
+  `rev1_breaks_N` shows that under Rev 1's derivation, a DEK from the
+  master key alone, the same execution falsifies (N).
 
   Tenant 0's payload also crosses a link and the client edge, sealed under
   session keys. The client cache on tenant 0's compute node holds the
@@ -34,11 +40,11 @@ def betaW : Nat := 2
 
 def commonArts : List (Loc × Term) :=
   [ (.device, .pair (.hdr 7) (.seal (.dek 0 0) 1 (.pt pay0))),
-    (.device, .seal (.kek 0) 2 (.keyMat (.dek 0 0))),
+    (.device, .seal (.kek 0) 2 (.keyMat (.osec 0 0))),
     (.device, .seal (.dek 0 0) 3 (.pt chunk0)),
     (.device, .hashId chunk0),
     (.device, .seal (.dek 1 0) 4 (.pt c1a)),
-    (.device, .seal (.kek 1) 5 (.keyMat (.dek 1 0))),
+    (.device, .seal (.kek 1) 5 (.keyMat (.osec 1 0))),
     (.device, .macId c1a),
     (.device, .macId c1b),
     (.wire, .seal (.sess 0 0 0) 6 (.pt pay0)),
@@ -52,11 +58,19 @@ def cacheArts (τ : Nat) : List (Loc × Term) :=
 def refArts (τ : Nat) (_ : Principal) : List (Loc × Term) := commonArts ++ cacheArts τ
 
 /-- Tenant 0's workload holds its domain's keys until `β` after the shred;
-    tenant 1's workload holds its own. -/
+    tenant 1's workload holds its own; the cluster admin holds the system
+    master key. -/
 def refBase (τ : Nat) : Principal → KeyName → Bool
   | 0, k => decide (τ < 8 + betaW) && decide (k.dom = some 0)
   | 1, k => decide (k.dom = some 1)
+  | 2, k => decide (k = .sys 0)
   | _, _ => false
+
+/-- ADR-003 Rev 2: a DEK is derived from the system master key and the
+    object's tenant-wrapped secret. -/
+def revTwo : KeyName → List KeyName
+  | .dek t i => [.sys 0, .osec t i]
+  | _ => []
 
 def refS : SecExec where
   E := execW
@@ -65,7 +79,8 @@ def refS : SecExec where
   len := fun v => v / 2
   H := id
   Hm := fun _ v => v
-  optOut := fun t => decide (t = 1)
+  keyed := fun t => decide (t = 1)
+  derive := revTwo
   beta := betaW
   admin := 2
 
@@ -108,6 +123,7 @@ theorem sealedB_sound {t : TenantId} {A : PRef → Prop} (hA : ∀ r, A r → r.
 def keysB (cov : TenantId → Bool) : Term → Bool
   | .keyMat (.kek _) => false
   | .keyMat (.dek u _) => cov u
+  | .keyMat (.osec u _) => cov u
   | .keyMat (.sess u _ _) => cov u
   | .keyMat (.sys _) => true
   | .seal k _ m => keysB (fun x => cov x || decide (k.dom = some x)) m
@@ -119,6 +135,12 @@ theorem keysB_wrapped {t : TenantId} :
       KeysWrapped t m
   | _, .keyMat (.kek _), h, _ => by simp [keysB] at h
   | cov, .keyMat (.dek u _), h, hc => fun hd => by
+      have hu : u = t := Option.some.inj hd
+      subst hu
+      have h' : cov u = true := h
+      rw [hc] at h'
+      cases h'
+  | cov, .keyMat (.osec u _), h, hc => fun hd => by
       have hu : u = t := Option.some.inj hd
       subst hu
       have h' : cov u = true := h
@@ -151,6 +173,7 @@ theorem keysB_noKek {t : TenantId} :
     ∀ (cov : TenantId → Bool) (m : Term), keysB cov m = true → NoKek t m
   | _, .keyMat (.kek _), h => by simp [keysB] at h
   | _, .keyMat (.dek _ _), _ => fun h => nomatch h
+  | _, .keyMat (.osec _ _), _ => fun h => nomatch h
   | _, .keyMat (.sess _ _ _), _ => fun h => nomatch h
   | _, .keyMat (.sys _), _ => fun h => nomatch h
   | _, .seal _ _ m, h => keysB_noKek _ m h
@@ -163,8 +186,8 @@ theorem keysB_noKek {t : TenantId} :
   | _, .macId _, _ => trivial
 
 def idsB (S : SecExec) : Term → Bool
-  | .hashId r => decide (r.kind = .chunk ∧ S.optOut r.owner = false)
-  | .macId r => decide (r.kind = .chunk ∧ S.optOut r.owner = true)
+  | .hashId r => decide (r.kind = .chunk ∧ S.keyed r.owner = false)
+  | .macId r => decide (r.kind = .chunk ∧ S.keyed r.owner = true)
   | .seal _ _ m => idsB S m
   | .pair a b => idsB S a && idsB S b
   | _ => true
@@ -279,9 +302,28 @@ theorem ref_T3 : I_T3 refS := by
     simp only [refS, refBase, decide_eq_true_eq] at h ⊢
     rw [hd] at h
     exact h
-  | _ + 2, h => exact nomatch h
+  | 2, h =>
+    simp only [refS, refBase, decide_eq_true_eq] at h
+    subst h
+    exact nomatch hd
+  | _ + 3, h => exact nomatch h
+
+/-- Rev 2's derivation keeps every tenant key in its domain. -/
+theorem revTwo_inDomain (t : TenantId) : DerivesInDomain revTwo t := by
+  intro k hd hne
+  match k, hd, hne with
+  | .dek u i, hd, _ =>
+    have hu : u = t := Option.some.inj hd
+    subst hu
+    refine ⟨fun h => (nomatch h), KeyName.osec u i, ?_, rfl⟩
+    exact List.mem_cons_of_mem _ (List.mem_singleton.mpr rfl)
+  | .kek _, _, hne => exact absurd rfl hne
+  | .osec _ _, _, hne => exact absurd rfl hne
+  | .sess _ _ _, _, hne => exact absurd rfl hne
+  | .sys _, hd, _ => exact nomatch hd
 
 theorem ref_K4 : I_K4 refS := by
+  refine ⟨revTwo_inDomain, ?_⟩
   intro τ P a ha t
   rcases mem_refArts ha with h | ⟨rfl, _⟩
   · exact keysB_wrapped _ a.2 (common_keys a h) rfl
@@ -304,7 +346,8 @@ theorem ref_K15 : I_K15 refS := by
   match P with
   | 0 => simp [refS, refBase, hge]
   | 1 => simp [refS, refBase, KeyName.dom]
-  | _ + 2 => rfl
+  | 2 => simp [refS, refBase]
+  | _ + 3 => rfl
 
 theorem ref_NLemmas : NLemmas refS :=
   ⟨ref_K1, ref_L7, ref_K2, ref_Auth1, ref_WA5, ref_A3, ref_T1, ref_CC12, ref_K10, ref_T3,
@@ -332,17 +375,78 @@ theorem Cw_equiv : EquivT refS 0 Cw Cw' where
   eqp := fun h => absurd h (by decide)
 
 /-- **Rule 5 for (N).** In `refS`:
-    - a principal without `K_0` observes tenant 0's sealed payload;
+    - the cluster admin, which holds the system master key but not `K_0`,
+      observes tenant 0's sealed payload;
     - two contents that differ on that payload are `≈_0`;
     - tenant 0's own workload, which holds `K_0`, tells them apart, so the
       equality (N) gives the outsider is not trivial;
     - tenant 0's key is destroyed. -/
 theorem n_witness :
-    refS.lacks 0 3 0 ∧ EquivT refS 0 Cw Cw' ∧ Cw pay0 ≠ Cw' pay0 ∧
-    (Loc.device, Term.pair (.hdr 7) (.seal (.dek 0 0) 1 (.pt pay0))) ∈ refS.arts 0 3 ∧
+    refS.base 0 2 (.sys 0) = true ∧ refS.lacks 0 2 0 ∧ EquivT refS 0 Cw Cw' ∧ Cw pay0 ≠ Cw' pay0 ∧
+    (Loc.device, Term.pair (.hdr 7) (.seal (.dek 0 0) 1 (.pt pay0))) ∈ refS.arts 0 2 ∧
     ¬ SymEq (refS.obs (fun _ => true) 0 0 0 Cw) (refS.obs (fun _ => true) 0 0 0 Cw') ∧
     refS.E.label 7 = .destroyKey 0 300 :=
-  ⟨knowN_noKek rfl ref_noKek, Cw_equiv, by decide, by decide,
+  ⟨rfl, knowN_noKek rfl ref_noKek rfl, Cw_equiv, by decide, by decide,
     fun h => absurd h.1 (by decide), rfl⟩
+
+/-! ## Rev 1 of ADR-003 falsifies (N)
+
+`refS1` is `refS` with Rev 1's derivation: a DEK from the system master
+key alone. It differs from `refS` in nothing else, so it meets every other
+(N) lemma. It fails only the derivation half of `I_K4`, and (N) fails with
+it: the cluster admin derives tenant 0's data key and reads the payload.
+So that half of the hypothesis is not idle. -/
+
+/-- ADR-003 Rev 1: `system_dek = HKDF(master_key, chunk_id)`. -/
+def revOne : KeyName → List KeyName
+  | .dek _ _ => [.sys 0]
+  | _ => []
+
+def refS1 : SecExec := { refS with derive := revOne }
+
+theorem common_ids1 : ∀ a ∈ commonArts, idsB refS1 a.2 = true :=
+  List.all_eq_true.mp (by decide)
+
+theorem rev1_K10 : I_K10 refS1 := by
+  intro τ P a ha
+  rcases mem_refArts (τ := τ) (P := P) ha with h | ⟨rfl, _⟩
+  · exact idsB_sound refS1 a.2 (common_ids1 a h)
+  · trivial
+
+theorem rev1_other_lemmas :
+    I_K1 refS1 ∧ I_L7 refS1 ∧ I_K2 refS1 ∧ I_Auth1 refS1 ∧ I_WA5 refS1 ∧ I_A3 refS1 ∧
+    I_T1 refS1 ∧ I_CC12 refS1 ∧ I_K10 refS1 ∧ I_T3 refS1 ∧ I_K15 refS1 ∧
+    (∀ τ P, ∀ a ∈ refS1.arts τ P, ∀ t, KeysWrapped t a.2) :=
+  ⟨ref_K1, ref_L7, ref_K2, ref_Auth1, ref_WA5, ref_A3, ref_T1, ref_CC12, rev1_K10, ref_T3,
+    ref_K15, ref_K4.2⟩
+
+theorem rev1_not_inDomain : ¬ DerivesInDomain revOne 0 := by
+  intro h
+  obtain ⟨_, k', hm, hd⟩ := h (.dek 0 0) rfl (fun h => nomatch h)
+  have hk : k' = .sys 0 := List.mem_singleton.mp hm
+  subst hk
+  exact nomatch hd
+
+theorem Cw_equiv1 : EquivT refS1 0 Cw Cw' where
+  off := fun r hr => by
+    show 0 = (if r = pay0 then 1 else 0)
+    split
+    · next h => subst h; exact absurd rfl hr
+    · rfl
+  len := fun r _ => by
+    show 0 / 2 = (if r = pay0 then 1 else 0) / 2
+    split <;> rfl
+  hash := fun r _ hk _ => by
+    show 0 = (if r = pay0 then 1 else 0)
+    split
+    · next h => subst h; exact nomatch hk
+    · rfl
+  eqp := fun h => absurd h (by decide)
+
+theorem rev1_breaks_N : refS1.lacks 0 2 0 ∧ ¬ N_iso refS1 := by
+  have hl : refS1.lacks 0 2 0 := knowN_noKek rfl (ref_noKek (τ := 0) (P := 2)) rfl
+  refine ⟨hl, fun h => ?_⟩
+  have hs := h 0 0 2 hl Cw Cw' Cw_equiv1 1
+  exact absurd hs.1 (by decide)
 
 end Kiseki.Theorem
