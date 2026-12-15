@@ -22,6 +22,17 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
     When a client S3 PUTs an inline-size and a chunk-size object carrying a plaintext marker
     Then after the server stops, no file under its data dir contains the marker
 
+  # I-K2, falsified on the wire. A dedicated 3-node cluster with plaintext
+  # transport routes every Raft and fabric hop through a recording
+  # forwarder; the same marker objects are written to node-1. The step
+  # requires at least the large object's size to have crossed, so a tap
+  # that saw no replication cannot pass. Mutant: verification/mutants/I-K2.patch.
+  @integration @multi-node @lemma:I-K2
+  Scenario: No plaintext crosses between nodes (I-K2)
+    Given a 3-node kiseki cluster whose inter-node traffic is recorded
+    When a client S3 PUTs the plaintext-marker objects to node-1
+    Then no byte that crossed between nodes contains the marker
+
   # --- Crypto-shred ---
 
   @library

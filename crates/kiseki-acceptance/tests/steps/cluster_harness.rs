@@ -121,6 +121,106 @@ pub struct ClusterHarness {
     /// Optional chunk-store device-size cap (`KISEKI_CHUNK_DEVICE_BYTES`),
     /// re-applied on restart. `Some` only for the GH #115 ENOSPC cluster.
     chunk_device_bytes: Option<u64>,
+    /// Phase 24, `I-K2`: when `Some`, every inter-node hop (Raft and
+    /// fabric/data) goes through this recording forwarder.
+    wire_tap: Option<Arc<WireTap>>,
+}
+
+/// Phase 24, `I-K2`: a recording TCP forwarder on the inter-node hops.
+///
+/// Peers are told to dial the tap's ports (`KISEKI_RAFT_PEERS`,
+/// `KISEKI_FABRIC_PEERS`, `KISEKI_PEER_DATA_ADDRS`); each node still binds
+/// its real ports, and the tap forwards both directions while scanning for
+/// `marker`. Only meaningful on a plaintext-transport cluster: under mTLS
+/// the tap would see TLS records, and a plaintext payload could not show.
+pub struct WireTap {
+    marker: Vec<u8>,
+    bytes: std::sync::atomic::AtomicU64,
+    hit: std::sync::atomic::AtomicBool,
+}
+
+impl WireTap {
+    #[must_use]
+    pub fn new(marker: &[u8]) -> Arc<Self> {
+        Arc::new(Self {
+            marker: marker.to_vec(),
+            bytes: std::sync::atomic::AtomicU64::new(0),
+            hit: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// Bytes forwarded so far, both directions, all hops.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether any forwarded byte stream contained the marker.
+    #[must_use]
+    pub fn marker_seen(&self) -> bool {
+        self.hit.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Listen on a fresh port and forward every connection to
+    /// `127.0.0.1:upstream`. Returns the listening port.
+    async fn forward(self: &Arc<Self>, upstream: u16) -> std::io::Result<u16> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let tap = Arc::clone(self);
+        tokio::spawn(async move {
+            while let Ok((down, _)) = listener.accept().await {
+                let tap = Arc::clone(&tap);
+                tokio::spawn(async move {
+                    let Ok(up) = tokio::net::TcpStream::connect(("127.0.0.1", upstream)).await
+                    else {
+                        return;
+                    };
+                    let _ = down.set_nodelay(true);
+                    let _ = up.set_nodelay(true);
+                    let (dr, dw) = down.into_split();
+                    let (ur, uw) = up.into_split();
+                    let a = tokio::spawn(Self::pump(Arc::clone(&tap), dr, uw));
+                    let b = tokio::spawn(Self::pump(tap, ur, dw));
+                    let _ = tokio::join!(a, b);
+                });
+            }
+        });
+        Ok(port)
+    }
+
+    async fn pump(
+        tap: Arc<Self>,
+        mut r: tokio::net::tcp::OwnedReadHalf,
+        mut w: tokio::net::tcp::OwnedWriteHalf,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut carry: Vec<u8> = Vec::new();
+        let keep = tap.marker.len().saturating_sub(1);
+        loop {
+            let n = match r.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            tap.bytes
+                .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+            carry.extend_from_slice(&buf[..n]);
+            if !tap.marker.is_empty()
+                && carry
+                    .windows(tap.marker.len())
+                    .any(|win| win == tap.marker.as_slice())
+            {
+                tap.hit.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            if carry.len() > keep {
+                carry.drain(..carry.len() - keep);
+            }
+            if w.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+        }
+        let _ = w.shutdown().await;
+    }
 }
 
 impl ClusterHarness {
@@ -129,7 +229,19 @@ impl ClusterHarness {
     /// same non-zero `leader_id` (30s deadline) — i.e. an election
     /// has converged.
     pub async fn start(node_count: u64) -> Result<Self, String> {
-        Self::start_inner(node_count, None, None).await
+        Self::start_inner(node_count, None, None, None).await
+    }
+
+    /// Variant whose inter-node hops all pass through a recording
+    /// [`WireTap`] (Phase 24, `I-K2`).
+    pub async fn start_tapped(node_count: u64, tap: Arc<WireTap>) -> Result<Self, String> {
+        Self::start_inner(node_count, None, None, Some(tap)).await
+    }
+
+    /// The cluster's wire tap, if it was started with one.
+    #[must_use]
+    pub fn wire_tap(&self) -> Option<&WireTap> {
+        self.wire_tap.as_deref()
     }
 
     /// Variant that caps each node's chunk-store device size
@@ -139,7 +251,7 @@ impl ClusterHarness {
         node_count: u64,
         chunk_device_bytes: u64,
     ) -> Result<Self, String> {
-        Self::start_inner(node_count, None, Some(chunk_device_bytes)).await
+        Self::start_inner(node_count, None, Some(chunk_device_bytes), None).await
     }
 
     /// Variant that wires mTLS for the data-path / fabric layer.
@@ -150,7 +262,7 @@ impl ClusterHarness {
     pub async fn start_mtls(node_count: u64) -> Result<Self, String> {
         let node_ids: Vec<u64> = (1..=node_count).collect();
         let certs = Arc::new(crate::steps::mtls_certs::MtlsCerts::generate(&node_ids));
-        Self::start_inner(node_count, Some(certs), None).await
+        Self::start_inner(node_count, Some(certs), None, None).await
     }
 
     /// Borrow the harness's mTLS certs (if any). The negative
@@ -165,6 +277,7 @@ impl ClusterHarness {
         node_count: u64,
         mtls_certs: Option<Arc<crate::steps::mtls_certs::MtlsCerts>>,
         chunk_device_bytes: Option<u64>,
+        wire_tap: Option<Arc<WireTap>>,
     ) -> Result<Self, String> {
         let binary = find_server_binary()?;
 
@@ -181,14 +294,34 @@ impl ClusterHarness {
             reservations.insert(id, PortReservation::allocate());
         }
 
-        let raft_peers_env = reservations
+        // Peer addresses: the nodes' own ports, or the wire tap's
+        // forwarders in front of them (Phase 24, I-K2).
+        let mut raft_peer_ports: BTreeMap<u64, u16> = BTreeMap::new();
+        let mut data_peer_ports: BTreeMap<u64, u16> = BTreeMap::new();
+        for (id, r) in &reservations {
+            let p = r.ports();
+            let (raft, data) = match wire_tap.as_ref() {
+                Some(tap) => (
+                    tap.forward(p.raft)
+                        .await
+                        .map_err(|e| format!("wire tap for node-{id} raft: {e}"))?,
+                    tap.forward(p.grpc_data)
+                        .await
+                        .map_err(|e| format!("wire tap for node-{id} data: {e}"))?,
+                ),
+                None => (p.raft, p.grpc_data),
+            };
+            raft_peer_ports.insert(*id, raft);
+            data_peer_ports.insert(*id, data);
+        }
+        let raft_peers_env = raft_peer_ports
             .iter()
-            .map(|(id, r)| format!("{id}=127.0.0.1:{}", r.ports().raft))
+            .map(|(id, port)| format!("{id}=127.0.0.1:{port}"))
             .collect::<Vec<_>>()
             .join(",");
-        let fabric_peers_env = reservations
+        let fabric_peers_env = data_peer_ports
             .iter()
-            .map(|(id, r)| format!("{id}=127.0.0.1:{}", r.ports().grpc_data))
+            .map(|(id, port)| format!("{id}=127.0.0.1:{port}"))
             .collect::<Vec<_>>()
             .join(",");
         let ds_peers_env = reservations
@@ -266,6 +399,7 @@ impl ClusterHarness {
             binary,
             mtls_certs,
             chunk_device_bytes,
+            wire_tap,
         };
         cluster
             .wait_for_quorum(Duration::from_secs(30))
@@ -559,6 +693,21 @@ static CLUSTER_20: ClusterCell = OnceCell::const_new();
 pub async fn acquire_cluster_20() -> Result<Arc<Mutex<ClusterHarness>>, String> {
     acquire_cached(&CLUSTER_20, "20-node", || {
         ClusterHarness::start(NODE_COUNT_20)
+    })
+    .await
+}
+
+static CLUSTER_3_TAPPED: ClusterCell = OnceCell::const_new();
+
+/// Acquire a dedicated 3-node cluster whose inter-node traffic passes
+/// through a recording [`WireTap`] scanning for `marker` (Phase 24,
+/// `I-K2`). Plaintext transport, so a plaintext payload would be visible.
+/// The marker is fixed by the first caller.
+pub async fn acquire_cluster_3_tapped(
+    marker: &'static [u8],
+) -> Result<Arc<Mutex<ClusterHarness>>, String> {
+    acquire_cached(&CLUSTER_3_TAPPED, "3-node wire-tapped", || {
+        ClusterHarness::start_tapped(NODE_COUNT_3, WireTap::new(marker))
     })
     .await
 }

@@ -251,7 +251,7 @@
 >
 > **Current sources of truth**: root `CLAUDE.md` (counts and phase),
 > `specs/implementation/enforcement-parity.md` (the programme, its
-> decisions and progress), `specs/escalations/` (**27 files, 15 open** as of
+> decisions and progress), `specs/escalations/` (**30 files, 22 open** as of
 > 2026-12-15; `ls specs/escalations/*.md | wc -l`; open = no closed or superseded status line).
 
 **Checkpoint**: 2026-04-26 (post-Phase 14 — backup/restore, security

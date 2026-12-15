@@ -33,7 +33,8 @@ Verdicts, lowest first. A verdict needs the evidence on its line:
     UNBUILT      notes name an issue (`#123`)
     PROVEN-ONLY  an Anneal unit, or a kernel ⇒ lemma bridge
     WIRED        an enforcement point and caller evidence
-    ENFORCED     WIRED's, at least one tagged scenario, and a killed mutant
+    ENFORCED     every column: WIRED's, an Anneal unit and a kernel => lemma
+                 bridge, at least one tagged scenario, and a killed mutant
 
 A row whose evidence cannot be located fails; it does not pass.
 """
@@ -205,6 +206,10 @@ def main() -> int:
             if caller == NONE:
                 need.append("caller evidence")
         if verdict == "ENFORCED":
+            if unit == NONE:
+                need.append("an Anneal unit")
+            if bridge == NONE:
+                need.append("a kernel => lemma bridge")
             if not tags.get(lemma):
                 need.append("a runnable scenario tagged @lemma:" + lemma)
             if not mutant.startswith("killed"):

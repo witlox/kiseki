@@ -3794,22 +3794,43 @@ steps 5 and 6 interleaved.
     it. Owed as its own issue.
   - **"Split boundary is the 256-bit midpoint" (`multi-node-raft.feature:554`)
     failed again: 2 of 4 full-suite runs.** The new right shard reported
-    the correct start; the source still reported its pre-split end. The
-    cause was read, not guessed:
-    - node-1 forwards SplitShard to the control-plane leader;
-    - the source's tightened range is a Raft write on the *source* shard's
-      group;
-    - `GetShard` returns node-1's local `shard_health`, with no
-      linearizable read.
+    the correct start, while the source still reported its pre-split end.
+    *My first reading (a follower's stale read) was wrong, and run 2 showed
+    it.* See below.
+- **Tier 2 run 2 (2026-12-15, `1da5cf25`, node logs on).**
+  - BDD: **371 passed, 2 failed** of 373. GH #99 **passed** this time;
+    its record so far is 4 failures in 5 full-suite runs and 0 failures in
+    3 isolated runs.
+  - New failure: "Given a 20-node kiseki cluster". node-10's admin
+    endpoint never became ready within 60 s. Not yet diagnosed.
+  - The midpoint scenario failed again, *with* the 10 s convergence wait
+    added after run 1. node-2's log names the cause:
 
-    A follower that has not yet applied the tightening returns the old
-    range. No spec requires an admin read on a follower to be fresh. I-L15
-    makes the control-plane map, which a split updates atomically, the
-    routing authority, not this per-shard copy. So the defect is in the
-    step, not the code. Fixed: the step now polls node-1 until the
-    source's end equals the new shard's start, for up to 10 s, then runs
-    the unchanged assertions on that read. Passes 3 of 3 in isolation,
-    which it did before too. Runs 2 and 3 decide it.
+        set_shard_range_blocking: Raft write failed error=leader unavailable: ShardId(…0001)
+
+  - **Root cause (read and run): SplitShard reports success after the
+    split's per-shard writes fail.**
+    - SplitShard is forwarded to the *control-plane* leader. There,
+      `RaftShardStore::split_shard` makes Raft writes on the *source
+      shard's* group (state, range) and the new shard's group.
+    - The node that serves SplitShard leads those groups only by chance.
+      In isolation node-1 leads everything, which is why the scenario
+      passes there. Later in the suite, control-plane leadership has
+      moved.
+    - `set_shard_range_blocking` and `set_shard_state_blocking` log a
+      failed write and return `Ok` (their doc comment says so). The split
+      therefore returns success while the source keeps its full range,
+      overlapping the new shard.
+  - **Why it matters: ADR-033 §5a.** The shard's own range is the
+    ADV-033-3 enforcement point. AppendDelta must reject a key outside it
+    with `KeyOutOfRange`, which is what makes pull-on-cache-miss safe. A
+    source that keeps its full range accepts upper-half writes from stale
+    caches, silently misplacing them.
+  - **Correction.** Run 1's record said no spec needs the per-shard range
+    to be fresh, because I-L15 makes the control-plane map the authority.
+    That was wrong: §5a makes the per-shard range authoritative for
+    admission. The poll added to the step stays, as harmless apply-lag
+    tolerance, but it fixes nothing.
 
 ### Step 1 record
 
@@ -3872,13 +3893,90 @@ steps 5 and 6 interleaved.
   Tier 2 run 1 to finish, because rebuilding the server would replace the
   binary under the running suite. I-K1 stays UNCHECKED until both are
   recorded.
-- **The structural fix, decided, not yet built.** Make `Envelope`'s fields
-  private, with two constructors: one that seals, and one that reassembles
-  from stored or wire parts. The latter is the only door for ciphertext
-  that already exists. That turns the enforcement point into one symbol
-  per door, and the dozen construction sites into reviewable calls.
-- **Found on the way** (owed Gherkin texts, to fix with this batch):
+- **Run (2026-12-15).**
+  - The scenario passes on the code.
+  - `run-mutant.sh I-K1` reports **KILLED**: the scan found the marker
+    in `chunks/data.dev`.
+  - The patch was reverted and the server rebuilt.
+  - The row is **WIRED**, with enforcement point `seal_envelope` and
+    caller evidence `mem_gateway.rs:2939` and `:1245`.
+- **Amendment 3 to the plan (the gate was weaker than the plan).** The
+  plan defines ENFORCED as "every column is filled". The gate as built
+  accepted WIRED's evidence plus a scenario and a killed mutant, with no
+  Anneal unit and no bridge; it would have passed I-K1 at ENFORCED. The
+  gate now requires both, and a negative test (I-K1 set to ENFORCED)
+  exits 1, naming them.
+
+  The plan's WIRED wording, "the kernel decides at the point", is amended
+  to "an enforcement point with caller evidence". As written it gave no
+  verdict to a lemma enforced at a call site with no verified kernel, and
+  I-K1 is one.
+- **What ENFORCED needs for I-K1:** an Anneal unit and a kernel ⇒ lemma
+  bridge, which do not exist. Making `Envelope`'s fields private is not
+  that route.
+  - The fields are all `pub`. There are about 20 non-test literal
+    constructions across 4 crates and about 230 field accesses.
+  - A private-field type would still need a constructor from stored or
+    wire parts, so it narrows the door without closing it.
+  - It stays a candidate for when a unit is designed, not a step on its
+    own.
+- **Not falsified: slab tiering.**
+  `kiseki-chunk-cluster/src/slab_store.rs::synthetic_envelope` wraps a
+  serialized slab as `ciphertext`, with a zero tag and nonce. Its comment
+  says the chunks inside are already sealed. No scenario writes through
+  ADR-048 slab tiering and scans the device.
+- **Fixed in `1da5cf25`: the three Gherkin step texts owed from Phase 23e**
+  (step 6's list), plus a fourth found on the way. Steps rebound;
+  `unbound-steps` still at its ceiling. Were:
   - `key-management.feature`'s Background still reads "system KEK …
     wrapping system DEKs" (ADR-003 Rev 1).
   - A `chunk-storage` Background reads "cross-tenant dedup enabled
     (default)", where per-tenant dedup is the default since G37.
+
+### Steps 3–4 record: `I-K2`, `I-L3`, `I-K4` (2026-12-15)
+
+- **`I-K2`: WIRED, mutant KILLED.**
+  - The harness gained `WireTap`, a recording TCP forwarder.
+    `ClusterHarness::start_tapped` points `KISEKI_RAFT_PEERS`,
+    `KISEKI_FABRIC_PEERS` and `KISEKI_PEER_DATA_ADDRS` at it, while each
+    node binds its real ports.
+  - It runs as a dedicated 3-node singleton with plaintext transport.
+    Under mTLS the tap would see TLS records, and a plaintext mutant would
+    survive.
+  - Scenario: the I-K1 marker objects are written to node-1. No forwarded
+    byte may contain the marker, and at least 4 MiB must have crossed, so
+    a tap that saw no replication cannot pass.
+  - Green on the code. `I-K2.patch` (the seal stores plaintext) is
+    KILLED: "the marker was on the wire".
+  - Not observed: in-process hops, which have no wire.
+- **`I-L3`: WIRED, mutant KILLED, after two failed attempts.** Both
+  failures are recorded because each one taught something.
+  1. *First attempt, single-node:* the mutant **survived**. The cause was
+     read, not guessed: with no Raft peers the server uses
+     `PersistentShardStore`, and the mutant patched the Raft
+     `state_machine.rs`. The scenario and the mutant were on different
+     stores, so the survival said nothing about either.
+  2. *Moved to the shared 3-node cluster:* the recording step then found
+     **no** delta. ADR-047's decoupled ack had acknowledged the S3 PUT on
+     the intent, and the delta landed only when the committer incorporated
+     it. A bounded wait for incorporation fixed that.
+
+  The scenario then passed on the code, and the strengthened mutant (the
+  Raft apply rewrites the previous delta's `hashed_key` and ciphertext)
+  is KILLED: "committed delta 1 changed after later writes". The first
+  mutant, which rewrote `chunk_refs` and `payload_size`, was dropped; it
+  was not shown to bite on any store. The single-node
+  `PersistentShardStore` path stays uncovered.
+- **`I-K4`: UNBUILT, #332.** ADR-003 Rev 2's derivation is not built. The
+  escalation's status now cites #332, and its stale "analyst owed" line is
+  corrected.
+- **Lead, read and not run: LogService has no per-tenant admission.**
+  - `LogServiceServer` is mounted on the data port with no interceptor
+    (`runtime.rs:3287`, `:3487`). `kiseki_log::grpc::auth_interceptor` is
+    a pass-through TODO.
+  - ClusterChunkService gets the SAN-role interceptor under mTLS; LogService
+    does not.
+  - As read, any certificate the cluster CA signed, a tenant's included,
+    could call `AppendDelta` or `ReadDeltas` on any shard.
+  - Owed: falsify it on the mTLS cluster before calling it a finding
+    (I-T1, I-Auth4).

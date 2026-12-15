@@ -1282,3 +1282,86 @@ async fn then_no_marker_on_device(w: &mut KisekiWorld) {
         "I-K1: plaintext reached a device — the marker is in {hits:?}"
     );
 }
+
+// === I-K2: no plaintext crosses a component boundary (Phase 24) ===
+//
+// A dedicated 3-node cluster whose Raft and fabric hops all pass through a
+// recording forwarder. The same marker objects are written to node-1; no
+// byte that crossed between nodes may contain the marker. The step also
+// requires that at least the large object's size crossed, so a tap that
+// saw no replication cannot pass. In-process hops (gateway to log, gateway
+// to chunk on one node) have no wire and are not observed here. Mutant:
+// `verification/mutants/I-K2.patch` (seal stores the plaintext).
+
+#[given("a 3-node kiseki cluster whose inter-node traffic is recorded")]
+async fn given_tapped_cluster(w: &mut KisekiWorld) {
+    let arc = crate::steps::cluster_harness::acquire_cluster_3_tapped(IK1_MARKER)
+        .await
+        .expect("failed to start the wire-tapped 3-node cluster");
+    let guard = arc.lock_owned().await;
+    assert!(
+        guard.leader_id().await.is_some(),
+        "the wire-tapped cluster has no elected leader"
+    );
+    w.cluster.cluster_guard = Some(guard);
+}
+
+#[when("a client S3 PUTs the plaintext-marker objects to node-1")]
+async fn when_put_marker_objects_node1(w: &mut KisekiWorld) {
+    let guard = w
+        .cluster
+        .cluster_guard
+        .as_ref()
+        .expect("no cluster: the Given must run first");
+    for (key, body) in [
+        ("ik2-small.bin", IK1_MARKER.to_vec()),
+        ("ik2-large.bin", ik1_large_body()),
+    ] {
+        // Leader-aware: a follower may answer "leader unavailable"
+        // rather than forward; retry on the leader it names.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut node_id = 1;
+        loop {
+            let node = guard.node(node_id);
+            let url = format!("{}/default/{key}", node.s3_base);
+            let resp = node.http.put(&url).body(body.clone()).send().await;
+            if matches!(&resp, Ok(r) if r.status().is_success()) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "S3 PUT {key} did not succeed within 30s: {resp:?}"
+            );
+            node_id = guard.leader_id().await.unwrap_or(1);
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+}
+
+#[then("no byte that crossed between nodes contains the marker")]
+async fn then_no_marker_on_wire(w: &mut KisekiWorld) {
+    let guard = w
+        .cluster
+        .cluster_guard
+        .as_ref()
+        .expect("no cluster: the Given must run first");
+    let tap = guard
+        .wire_tap()
+        .expect("this cluster was not started with a wire tap");
+    // Replication-3 sends the chunk to peers before the PUT is acked; give
+    // the remaining replica a moment, bounded.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while tap.bytes() < IK1_LARGE_LEN as u64 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        tap.bytes() >= IK1_LARGE_LEN as u64,
+        "only {} bytes crossed between nodes, less than the {IK1_LARGE_LEN}-byte object: \
+         replication did not pass the tap, so the scan shows nothing",
+        tap.bytes()
+    );
+    assert!(
+        !tap.marker_seen(),
+        "I-K2: plaintext crossed between Kiseki components — the marker was on the wire"
+    );
+}

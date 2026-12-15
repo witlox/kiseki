@@ -101,7 +101,7 @@ evidence that the kernel decides on the shipped path (step 3).
 | `I-L14` | T | — | `inplace_split_merge_kernel` | — | — | — | UNCHECKED | |
 | `I-L17` | T | — | — | — | — | — | UNCHECKED | |
 | `I-L1` | O | — | — | — | — | — | UNCHECKED | |
-| `I-L3` | O | — | — | — | — | — | UNCHECKED | |
+| `I-L3` | O | `crates/kiseki-log/src/raft/state_machine.rs::append_delta_inner` | — | — | the Raft apply only appends (`crates/kiseki-log/src/raft/state_machine.rs:699`); `ReadDeltas` serves that vector (`crates/kiseki-log/src/raft/openraft_store.rs:870`); GC and compaction drop or clone deltas, never edit one (`crates/kiseki-log/src/raft/openraft_store.rs:1314`) | killed (2026-12-15) | WIRED | Enforced by absence of any mutation path; no Anneal unit. The scenario runs the Raft path on 3 nodes; the single-node `PersistentShardStore` path is not covered. |
 | `I-L15` | O | — | `inplace_shard_topology_kernel` | — | — | — | UNCHECKED | |
 | `I-L16` | O | — | — | — | — | — | UNCHECKED | |
 | `I-L2` | D | — | — | — | — | — | UNCHECKED | |
@@ -121,9 +121,9 @@ evidence that the kernel decides on the shipped path (step 3).
 | `I-V4` | I | — | `inplace_view_pin_kernel` | — | — | — | UNCHECKED | |
 | `I-T1` | N | — | `inplace_tenant_policy_kernel` | — | — | — | UNCHECKED | |
 | `I-T3` | N | — | — | — | — | — | UNCHECKED | |
-| `I-K1` | N | `crates/kiseki-crypto/src/envelope.rs::seal_envelope` | — | — | gateway seals before every chunk write: `crates/kiseki-gateway/src/mem_gateway.rs:2939` (write), `crates/kiseki-gateway/src/mem_gateway.rs:1245` (multipart part); every persistence path takes `Envelope` (`crates/kiseki-chunk/src/store.rs:111`) | killed (2026-12-15) | WIRED | ENFORCED waits on `Envelope` going private: its fields are `pub` (`crates/kiseki-crypto/src/envelope.rs:22`), so a path that builds one around plaintext is not excluded by type. The scenario covers the S3 write path. |
-| `I-K2` | N | — | — | — | — | — | UNCHECKED | |
-| `I-K4` | N | — | — | — | — | — | UNCHECKED | |
+| `I-K1` | N | `crates/kiseki-crypto/src/envelope.rs::seal_envelope` | — | — | gateway seals before every chunk write: `crates/kiseki-gateway/src/mem_gateway.rs:2939` (write), `crates/kiseki-gateway/src/mem_gateway.rs:1245` (multipart part); every persistence path takes `Envelope` (`crates/kiseki-chunk/src/store.rs:111`) | killed (2026-12-15) | WIRED | ENFORCED needs an Anneal unit and a bridge; none exists for I-K1. `Envelope`'s fields are `pub` (`crates/kiseki-crypto/src/envelope.rs:22`), so a path that builds one around plaintext is not excluded by type. The scenario covers the single-node S3 write path, not ADR-048 slab tiering. |
+| `I-K2` | N | `crates/kiseki-crypto/src/envelope.rs::seal_envelope` | — | — | the gateway seals before any chunk leaves the process (`crates/kiseki-gateway/src/mem_gateway.rs:2939`); the fabric encodes the `Envelope` it is handed (`crates/kiseki-chunk-cluster/src/peer/grpc.rs:122`) | killed (2026-12-15) | WIRED | The scenario taps every Raft and fabric hop of a plaintext-transport 3-node cluster. In-process hops (gateway to log and chunk on one node) have no wire and are not observed. No Anneal unit. |
+| `I-K4` | N | — | — | — | — | — | UNBUILT | #332. ADR-003 Rev 2 derivation not built: `seal_envelope` derives the DEK from the master key and chunk ID alone, so the master key opens every chunk. Escalation `specs/escalations/2026-12-15-tenant-kek-wraps-no-secret.md`; `rev1_breaks_N` mechanizes the break. |
 | `I-K10` | N | — | `inplace_key_epoch_dedup_kernel` | — | — | — | UNCHECKED | |
 | `I-K15` | N | — | `inplace_key_epoch_dedup_kernel`, `inplace_tenant_policy_kernel` | — | — | — | UNCHECKED | |
 | `I-L7` | N | — | — | — | — | — | UNCHECKED | |

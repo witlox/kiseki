@@ -1283,11 +1283,12 @@ impl RaftShardStore {
         self.run_blocking(store, |s| Box::pin(async move { s.shard_health().await }))
     }
 
-    /// Sync helper for `OpenRaftLogStore::set_shard_range` from sync
-    /// trait methods. Errors from the Raft write are logged but
-    /// swallowed — the trait method has no error channel; production
-    /// callers needing strict propagation should use
-    /// `LogOps::split_shard` / `merge_shards` which return `Result`.
+    /// Sync helper for `OpenRaftLogStore::set_shard_range`. A failed Raft
+    /// write is returned, not swallowed: until 2026-12-15 it was logged
+    /// and turned into `Ok`, so `split_shard` reported success while the
+    /// source kept its full range on any node that did not lead the
+    /// source's group (Phase 24 step 0; ADR-033 §5a). The trait methods
+    /// with no error channel log it at their call site.
     fn set_shard_range_blocking(
         &self,
         store: &Arc<OpenRaftLogStore>,
@@ -1295,27 +1296,20 @@ impl RaftShardStore {
         range_end: [u8; 32],
     ) -> Result<(), LogError> {
         self.run_blocking(store, move |s| {
-            Box::pin(async move {
-                if let Err(e) = s.set_shard_range(range_start, range_end).await {
-                    tracing::warn!(error = %e, "set_shard_range_blocking: Raft write failed");
-                }
-            })
-        })
+            Box::pin(async move { s.set_shard_range(range_start, range_end).await })
+        })?
     }
 
-    /// Sync helper for `OpenRaftLogStore::set_shard_state`.
+    /// Sync helper for `OpenRaftLogStore::set_shard_state`. Returns a
+    /// failed Raft write; see [`Self::set_shard_range_blocking`].
     fn set_shard_state_blocking(
         &self,
         store: &Arc<OpenRaftLogStore>,
         state: ShardState,
     ) -> Result<(), LogError> {
         self.run_blocking(store, move |s| {
-            Box::pin(async move {
-                if let Err(e) = s.set_shard_state(state).await {
-                    tracing::warn!(error = %e, "set_shard_state_blocking: Raft write failed");
-                }
-            })
-        })
+            Box::pin(async move { s.set_shard_state(state).await })
+        })?
     }
 }
 
@@ -2116,7 +2110,9 @@ impl LogOps for RaftShardStore {
             tracing::warn!(shard_id = %shard_id.0, "update_shard_range: shard not found");
             return;
         };
-        let _ = self.set_shard_range_blocking(&store, range_start, range_end);
+        if let Err(e) = self.set_shard_range_blocking(&store, range_start, range_end) {
+            tracing::warn!(shard_id = %shard_id.0, error = %e, "update_shard_range: Raft write failed");
+        }
     }
 
     fn set_shard_state(&self, shard_id: ShardId, state: ShardState) {
@@ -2124,7 +2120,9 @@ impl LogOps for RaftShardStore {
             tracing::warn!(shard_id = %shard_id.0, "set_shard_state: shard not found");
             return;
         };
-        let _ = self.set_shard_state_blocking(&store, state);
+        if let Err(e) = self.set_shard_state_blocking(&store, state) {
+            tracing::warn!(shard_id = %shard_id.0, error = %e, "set_shard_state: Raft write failed");
+        }
     }
 
     fn set_shard_config(&self, shard_id: ShardId, config: ShardConfig) {
@@ -2486,6 +2484,42 @@ mod tests {
         assert_eq!(
             store.local_consumer_positions(shard(0xDEAD)),
             [] as [(std::string::String, u64); 0]
+        );
+    }
+
+    /// A split must not report success when its per-shard Raft writes
+    /// fail. The source here has a Raft group but no leader -- what the
+    /// control-plane leader sees for a source shard it does not lead, the
+    /// position `SplitShard` is served from (Tier 2, 2026-12-15). Before the
+    /// fix the range and state writes logged their failure and returned
+    /// `Ok`, so the split "succeeded" while the source kept its full range:
+    /// the ADR-033 §5a range check could then never reject upper-half keys.
+    #[test]
+    fn split_fails_when_the_source_range_write_fails() {
+        std::env::set_var("KISEKI_RAFT_THREADS", "2");
+        let store = RaftShardStore::new(1, BTreeMap::new(), None);
+        let source = shard(0x5011);
+        store.create_shard(
+            source,
+            OrgId(uuid::Uuid::from_u128(7)),
+            NodeId(1),
+            ShardConfig::default(),
+            None,
+        );
+        // Deliberately never initialized: no leader, every write refused.
+        let res = LogOps::split_shard(&store, source, shard(0x5012), NodeId(1));
+        assert!(
+            res.is_err(),
+            "split_shard reported success although the source has no leader \
+             and its range could not be tightened: {res:?}"
+        );
+        let info = store
+            .shard_health_blocking(&store.get_shard(source).unwrap())
+            .unwrap();
+        assert_eq!(
+            info.state,
+            ShardState::Healthy,
+            "a refused split must leave the source as it was"
         );
     }
 
