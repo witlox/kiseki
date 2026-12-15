@@ -34,8 +34,8 @@
   class `lease`.
 
   Proved: `I_NG7` for every trace; `Recorded _ .policy` — the second
-  conjunct of `I_A7` — for every trace; `I_NG23` for every trace without
-  `RenewLease` (renewals await `I_NG23`'s route-(b) amendment). These are
+  conjunct of `I_A7` — for every trace; `I_NG23` for every trace. A
+  `RenewLease` is not an E_sec event (G40d), so the map gives it none. These are
   weak theorems: the map supplies the appending, the module only the count.
 
   Lean 4.35.0, core only, constructive (`propext`, `Quot.sound`).
@@ -275,6 +275,7 @@ def clsOf : OpOutcome → Cls
 
 def nlabel : NOp → Label
   | .data id ten o => .emit id ten (clsOf o)
+  | .lease _ _ .renew => .noop
   | .lease id ten _ => .emit id ten .lease
   | .idle => .noop
 
@@ -302,6 +303,14 @@ theorem event_of_emit {e : Event} {id ten : Nat} {c : Cls} {now : Nat}
   | head => rfl
   | tail _ h' => exact nomatch h'
 
+/-- A lease op's only event, if any, is its `.lease` event; a renewal has none. -/
+theorem lease_event {e : Event} {id ten : Nat} {l : LeaseOp} {now : Nat}
+    (h : e ∈ (nlabel (.lease id ten l)).events now) : e = ⟨id, ten, .lease, now, none⟩ := by
+  cases l with
+  | renew => exact nomatch h
+  | acquire => exact event_of_emit h
+  | release => exact event_of_emit h
+
 /-- **Bridge: `I-NG7`** for every native trace, from the module's
     `dispatched_op_audits_exactly_once`. Weak: the map does the appending;
     the module supplies only the count. -/
@@ -324,7 +333,7 @@ theorem bridge_I_NG7 (ops : Nat → NOp) : I_NG7 (execA ops) := by
     | rejectedAtProto => exact nomatch hc
   | lease id ten l =>
     intro he'
-    have hev := event_of_emit he'
+    have hev := lease_event he'
     subst hev
     exact nomatch hc
   | idle => intro he'; exact nomatch he'
@@ -354,61 +363,43 @@ theorem bridge_I_A7_policy (ops : Nat → NOp) : Recorded (execA ops) .policy :=
     | dispatched => exact nomatch hc
   | lease id ten l =>
     intro he'
-    have hev := event_of_emit he'
+    have hev := lease_event he'
     subst hev
     exact nomatch hc
   | idle => intro he'; exact nomatch he'
 
-/-- **Bridge: `I-NG23`** for every native trace with no `RenewLease`, from the
-    module's `lease_acquire_and_release_audit`. Weak in the same way.
-    Renewals are excluded (`hnr`): the module meters them with a counter,
-    route (b), and this map has no aggregate record for it. `I_NG23`'s
-    renewal conjunct is therefore vacuous here. -/
-theorem bridge_I_NG23 (ops : Nat → NOp)
-    (hnr : ∀ t id ten, ops t = .lease id ten .renew → False) : I_NG23 (execA ops) := by
-  refine ⟨?_, ?_⟩
-  · intro t e he hc
-    have he' : e ∈ (nlabel (ops t)).events t := he
-    show Record.single e.id e.tenant e.cls ∈ naudit ops t ++ nrecs (ops t)
-    revert he'
-    cases hop : ops t with
-    | data id ten o =>
-      intro he'
+/-- **Bridge: `I-NG23`** for every native trace, from the module's
+    `lease_acquire_and_release_audit`. Weak in the same way. A renewal is
+    not an E_sec event (G40d): the module meters it with a counter and
+    `I-NG23` writes no record, so the map gives it no event. -/
+theorem bridge_I_NG23 (ops : Nat → NOp) : I_NG23 (execA ops) := by
+  intro t e he hc
+  have he' : e ∈ (nlabel (ops t)).events t := he
+  show Record.single e.id e.tenant e.cls ∈ naudit ops t ++ nrecs (ops t)
+  revert he'
+  cases ops t with
+  | data id ten o =>
+    intro he'
+    have hev := event_of_emit he'
+    subst hev
+    cases o <;> exact nomatch hc
+  | lease id ten l =>
+    intro he'
+    have ⟨ha, hr⟩ := lease_acquire_and_release_audit
+    cases l with
+    | acquire =>
       have hev := event_of_emit he'
       subst hev
-      cases o <;> exact nomatch hc
-    | lease id ten l =>
-      intro he'
+      show Record.single id ten .lease ∈
+        naudit ops t ++ List.replicate (leaseAuditEvents .acquire) (.single id ten .lease)
+      rw [ha]; exact List.mem_append_right _ (List.Mem.head _)
+    | release =>
       have hev := event_of_emit he'
       subst hev
-      have ⟨ha, hr⟩ := lease_acquire_and_release_audit
-      cases l with
-      | acquire =>
-        show Record.single id ten .lease ∈
-          naudit ops t ++ List.replicate (leaseAuditEvents .acquire) (.single id ten .lease)
-        rw [ha]; exact List.mem_append_right _ (List.Mem.head _)
-      | release =>
-        show Record.single id ten .lease ∈
-          naudit ops t ++ List.replicate (leaseAuditEvents .release) (.single id ten .lease)
-        rw [hr]; exact List.mem_append_right _ (List.Mem.head _)
-      | renew => exact (hnr t id ten hop).elim
-    | idle => intro he'; exact nomatch he'
-  · -- The map emits every lease op as class `.lease`, so there is no
-    -- `.leaseRenewal` event: the renewal conjunct is not exercised here.
-    intro t e he hc
-    have he' : e ∈ (nlabel (ops t)).events t := he
-    revert he'
-    cases hop : ops t with
-    | data id ten o =>
-      intro he'
-      have hev := event_of_emit he'
-      subst hev
-      cases o <;> exact nomatch hc
-    | lease id ten l =>
-      intro he'
-      have hev := event_of_emit he'
-      subst hev
-      exact nomatch hc
-    | idle => intro he'; exact nomatch he'
+      show Record.single id ten .lease ∈
+        naudit ops t ++ List.replicate (leaseAuditEvents .release) (.single id ten .lease)
+      rw [hr]; exact List.mem_append_right _ (List.Mem.head _)
+    | renew => exact nomatch he'
+  | idle => intro he'; exact nomatch he'
 
 end Kiseki.Theorem.BridgeNativeGatewaySemantics

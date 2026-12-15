@@ -164,10 +164,27 @@ def I (E : Exec) : Prop := I_live E ∧ I_gc E ∧ I_prune E
 def Exec.eventsAt (E : Exec) (t₀ : Nat) : List Event :=
   (E.label t₀).events (E.sys t₀).now
 
--- spec: e ∈ E_sec ⇒ e is recoverable from 𝒜 ∪ 𝕋, in at least one of four ways: (a) a record of e in 𝒜 (b) an aggregate record in 𝒜 preserving the fact of e and the count of its class (c) e is itself an entry of 𝕋 — a log entry or an intent — while that entry is retained (d) a gap record in 𝒜 naming the class, tenant and interval lost — only under I-A5's safety valve, and never for a tenant in backpressure mode
+-- spec: e ∈ E_sec ⇒ e is recoverable from 𝒜 ∪ 𝕋, in at least one of four ways: (a) a record of e in 𝒜 (b) an aggregate record in 𝒜 preserving the fact of e and the count of its class — only for a windowed class, and owed only from δ_A after e (c) e is itself an entry of 𝕋 — a log entry or an intent — while that entry is retained (d) a gap record in 𝒜 naming the class, tenant and interval lost — only under I-A5's safety valve or for a windowed class's window lost to a crash, and never for a tenant in backpressure mode
+/-- §4 (A), G40b: `e` is owed at step `t` — at once, or for a windowed
+    class from `δ_A` after it. -/
+def Exec.due (E : Exec) (e : Event) (t : Nat) : Prop :=
+  e.cls.windowed = false ∨ e.time + E.cfg.aggWindow ≤ (E.sys t).now
+
+/-- §4 (A) route (d), G40b: a windowed event's window was lost to a crash.
+    Some crash step lies between the event and `t` (the model does not say
+    which group hosts the aggregator), and `recs` holds a gap record naming
+    the class, the tenant and an interval containing the event. Never for a
+    tenant in backpressure mode. -/
+def Exec.windowLost (E : Exec) (recs : List Record) (t₀ t : Nat) (e : Event) : Prop :=
+  e.cls.windowed = true ∧
+  (∃ t', t₀ ≤ t' ∧ t' < t ∧ ∃ g, E.label t' = .crash g) ∧
+  ∃ fr to, Record.windowGap e.cls e.tenant fr to ∈ recs ∧ fr ≤ e.time ∧ e.time < to ∧
+    E.cfg.backpressure e.tenant = false
+
 def A_recoverable (E : Exec) : Prop :=
-  ∀ t₀ t, t₀ < t → ∀ e ∈ E.eventsAt t₀,
-    recoverableFrom (E.sys t).audit (E.sys t) E.cfg.backpressure e
+  ∀ t₀ t, t₀ < t → ∀ e ∈ E.eventsAt t₀, E.due e t →
+    recoverableFrom (E.sys t).audit (E.sys t) E.cfg.backpressure e ∨
+    E.windowLost (E.sys t).audit t₀ t e
 
 -- spec: 𝒜 is append-only and satisfies (D)
 def A_appendOnly (E : Exec) : Prop :=
@@ -176,8 +193,9 @@ def A_appendOnly (E : Exec) : Prop :=
 
 -- spec: π_t(𝒜) is complete for t
 def A_export (E : Exec) : Prop :=
-  ∀ t₀ t, t₀ < t → ∀ e ∈ E.eventsAt t₀,
-    recoverableFrom (E.cfg.tenantExport e.tenant (E.sys t).audit) (E.sys t) E.cfg.backpressure e
+  ∀ t₀ t, t₀ < t → ∀ e ∈ E.eventsAt t₀, E.due e t →
+    recoverableFrom (E.cfg.tenantExport e.tenant (E.sys t).audit) (E.sys t) E.cfg.backpressure e ∨
+    E.windowLost (E.cfg.tenantExport e.tenant (E.sys t).audit) t₀ t e
 
 
 def A (E : Exec) : Prop := A_recoverable E ∧ A_appendOnly E ∧ A_export E

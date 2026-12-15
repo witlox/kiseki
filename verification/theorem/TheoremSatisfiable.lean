@@ -572,8 +572,8 @@ theorem ref_A {E : Exec} (hR : Reference E) (hF : InF E)
     have h1 : Record.single e.id e.tenant e.cls ∈ (E.sys (t₀ + 1)).audit := by
       rw [(trace_step hR t₀).2]; exact step_records e he
     exact (trace_audit_prefix hR (t₀ + 1) t h).subset h1
-  refine ⟨fun t₀ t h e he => Or.inl (hrec t₀ t h e he), fun t => ⟨?_, ?_⟩,
-    fun t₀ t h e he => Or.inl ?_⟩
+  refine ⟨fun t₀ t h e he _ => Or.inl (Or.inl (hrec t₀ t h e he)), fun t => ⟨?_, ?_⟩,
+    fun t₀ t h e he _ => Or.inl (Or.inl ?_)⟩
   · exact trace_audit_prefix hR t (t + 1) (Nat.le_succ t)
   · exact (trace_inv hR hF t).copies _
   · rw [hX]; unfold exportFor

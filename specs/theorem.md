@@ -270,9 +270,11 @@ property is exactly as strong as that relation, and no stronger.
 e ∈ E_sec  ⇒  e is recoverable from 𝒜 ∪ 𝕋, in at least one of four ways:
                (a) a record of e in 𝒜
                (b) an aggregate record in 𝒜 preserving the fact of e and the count of its class
+                   — only for a windowed class, and owed only from δ_A after e
                (c) e is itself an entry of 𝕋 — a log entry or an intent — while that entry is retained
                (d) a gap record in 𝒜 naming the class, tenant and interval lost — only under
-                   I-A5's safety valve, and never for a tenant in backpressure mode
+                   I-A5's safety valve or for a windowed class's window lost to a crash,
+                   and never for a tenant in backpressure mode
 𝒜 is append-only and satisfies (D)
 π_t(𝒜) is complete for t
 π_adm(𝒜) reveals nothing (N) forbids
@@ -283,8 +285,24 @@ e ∈ E_sec  ⇒  e is recoverable from 𝒜 ∪ 𝕋, in at least one of four w
 log records it). Without them the clause would demand a second record of
 facts the truth already holds, with its own drift risk.
 
-Route (d) is the one place the specification deliberately trades a
-safety clause for progress. `I-A5` (Confirmed) and ADR-009 let data GC
+**Route (b) is windowed, and says what a crash costs (G40b).** An
+aggregate's count is known only when its window closes, so no aggregate
+can be in `𝒜` the moment its event happens. (A) holds at all times, so
+without a stated window route (b) could be met only by a record written
+at once, which is route (a). Three rules follow.
+- Only a class the E_sec table marks *windowed* may use (b). For such an
+  event, (A) is owed from `δ_A` after it, where `δ_A` is the configured
+  aggregation window. Every other class is owed at once.
+- A window still open when its writer crashes is never written. Its
+  events are then lost, not late. Recovery writes a gap record naming the
+  class, the tenant and the interval, in route (d)'s shape, so the *fact*
+  of the loss stays recoverable.
+- A tenant in backpressure mode gets no such gap. Its open windows must
+  survive a crash; recording its events by (a) meets that trivially.
+
+Route (d)'s safety valve is the one place the specification
+deliberately trades a safety clause for progress. The crash-window gap
+above trades it, for one windowed class only, for audit volume. `I-A5` (Confirmed) and ADR-009 let data GC
 proceed when a tenant's audit export stalls past its threshold: "storage
 exhaustion is worse than an auditable gap". The gap is recorded, so the
 *fact* that events were lost is recoverable even though the events are
@@ -305,16 +323,29 @@ requires it; the set is closed (D13b).
 | Class | Required by | Recorded as |
 |---|---|---|
 | Tenant data-plane operations (S3, NFS, FUSE, native) | `I-NG7` | (a) |
-| Lease acquire / release; renewals as aggregates | `I-NG23` | (a), (b) |
+| Lease acquire / release | `I-NG23` | (a) |
 | Key lifecycle — rotation, destruction / crypto-shred, post-shred cache wipe, provider configuration and migration | `I-A7` (G34); ADR-057 §1 | (a) |
 | Tuning-parameter changes | `I-A6` | (a) |
 | Cluster-admin modifications to pools holding tenant data, to the affected tenant's shard | `I-T4c` | (a) |
 | Device lifecycle transitions | `I-D2` | (a) |
 | Node lifecycle transitions | `I-N6` | (a) |
-| Advisory lifecycle, budget breaches, policy violations | `I-WA8` | (a), (b) |
-| Policy changes, and policy-enforcement denials | `I-A7` (G34); ADR-057 §1 (`PolicyChange`, `ReplicationBlocked`) | (a), (b) |
+| Advisory lifecycle, budget breaches, policy violations | `I-WA8` | (a) |
+| Policy changes, and policy-enforcement denials other than the next row's | `I-A7` (G34); ADR-057 §1 (`PolicyChange`) | (a) |
+| Blocked federation replication (`ReplicationBlocked`) — **windowed** | `I-A7` (G34); ADR-057 §1, R2 | (a), or (b) within `δ_A` |
 | Cluster-admin access to tenant config, logs or data, and the tenant-admin approval that permits it | `I-A7` (G34) | (a) |
 | Shard topology changes — split, merge, map updates | `I-A7` (G34); ADR-057 R1 | (c), then (a) before the entry is pruned or its shard retired |
+
+**Outside E_sec, deliberately (G40a, G40d).** Two event kinds that
+invariants mention are not in the table, and so (A) does not cover them.
+- Advisory hints (`hint-accepted`, `hint-throttled`). `I-WA8` lets them be
+  batched and keeps exact per-second counts. That rule is an
+  observability obligation, not accountability. A hint acts inside a
+  workflow whose lifecycle is already recorded by (a), and the
+  policy-violation rejections that matter are lifecycle events.
+- Lease renewals. `I-NG23` meters them with a metric and writes no record.
+  A renewal extends a grant whose acquire and release are recorded by (a).
+
+Adding either kind back is a spec change (D13b).
 
 This resolves the catalogue's long-deferred "audit event enumeration"
 item. It is a **spec** enumeration; which of these the code emits is
@@ -503,9 +534,10 @@ What the derivation does and does not say:
   the line follows from something weaker.
 - The reference system records each event at the step that produces it,
   so (A)'s routes (b), (c) and (d) are never exercised.
-  - The derivation does carry route (b), because `I_NG23` lets lease
-    renewals be aggregated.
-  - Routes (c) and (d) appear in no lemma.
+  - The derivation does carry route (b) and (d)'s crash-window gap,
+    because `I_A7`'s `ReplicationBlocked` conjunct admits them (G40b,
+    G40e). No witness execution exercises either yet.
+  - Route (c) and (d)'s log gap appear in no lemma.
 - ρ invariants are not proven to refine the lemma they name, with one
   exception: where a bridge supports one, it does so through a module, a
   map and stated hypotheses, and the bridge says which.

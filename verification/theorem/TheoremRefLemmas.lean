@@ -138,14 +138,14 @@ theorem reference_lemmas (hX : E.cfg.tenantExport = exportFor) : SafetyLemmas E 
     rw [List.mem_filter]
     exact ⟨hr, ht ▸ Nat.beq_refl ten⟩
   NG7 := ref_recorded hR _
-  NG23 := ⟨ref_recorded hR _, fun t e he hc => Or.inl (ref_recorded hR _ t e he hc)⟩
+  NG23 := ref_recorded hR _
   A6 := ref_recorded hR _
   T4c := ref_recorded hR _
   D2 := ref_recorded hR _
   N6 := ref_recorded hR _
   WA8 := ref_recorded hR _
   A7 := ⟨ref_recorded hR _, ref_recorded hR _, ref_recorded hR _,
-    ref_recorded hR _⟩
+    ref_recorded hR _, windowed_of_recorded (ref_A hR hF hX).2.1 (ref_recorded hR _)⟩
 
 end Ref
 
