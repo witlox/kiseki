@@ -4617,6 +4617,13 @@ written.
   - Lesson for the remaining rows: step 3's "the kernel decides" is a
     reading. Step 4 checks it with a kernel-only probe mutant before any
     ENFORCED.
+- **`I-X3`: WIRED with a killed mutant (2026-12-15).**
+  - A follower's hydrator is held behind while the watermark round runs
+    every 500 ms. On resume the follower must serve every object.
+  - Mutant: prune to the most advanced voter, not the least. Killed: the
+    follower answered 404.
+  - No kernel decides the rule, so the row is tested, not proven.
+  - New test knob: `POST /admin/test/hydrator/pause/{0|1}`.
 - Harness: `ClusterHarness::start_with_env` adds per-cluster server
   environment. I-A2 runs on its own 3-node cluster with
   `KISEKI_AUDIT_CROSS_TENANT_READ`, because the default cluster must

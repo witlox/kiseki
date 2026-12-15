@@ -56,6 +56,18 @@ use crate::composition::CompositionStore;
 use crate::hydrator::CompositionHydrator;
 use crate::metrics::CompositionMetrics;
 
+/// Test-only: when set, every hydrator loop on this node skips its poll
+/// but still reports its (now lagging) position. Process-wide, mirroring
+/// the log's `set_intent_put_deny_incoming`; the server exposes it only
+/// behind its test knobs (`POST /admin/test/hydrator/pause/{0|1}`). Lets a
+/// scenario hold one replica behind while the watermark round runs (I-X3).
+static HYDRATOR_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set or clear [`HYDRATOR_PAUSED`].
+pub fn set_hydrator_paused(paused: bool) {
+    HYDRATOR_PAUSED.store(paused, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Tracks one hydrator task per registered shard.
 pub struct HydratorRegistry {
     compositions: Arc<CompositionStore>,
@@ -151,6 +163,15 @@ impl HydratorRegistry {
                 "composition hydrator: per-shard poll loop started",
             );
             loop {
+                if HYDRATOR_PAUSED.load(std::sync::atomic::Ordering::Relaxed) {
+                    log.report_consumer_position(
+                        shard_id,
+                        HYDRATOR_CONSUMER,
+                        hydrator.last_applied(),
+                    );
+                    tokio::time::sleep(interval).await;
+                    continue;
+                }
                 let applied = hydrator.poll(log.as_ref()).await;
                 // P3 / I-L4: report this NODE's consumption position —
                 // synchronous, infallible, node-local (NEVER a Raft

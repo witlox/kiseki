@@ -441,6 +441,20 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     Then a 1MB S3 PUT to the leader fails with intent quorum lost
     And all nodes' incoming intents are allowed
 
+  # I-X3 falsifier: a replica's composition store stays reconstructible
+  # from its shard's retained deltas. The watermark round prunes only to
+  # the minimum hydrator position over every voter; a follower held behind
+  # (test-only `POST /admin/test/hydrator/pause/{0|1}`) must find its
+  # deltas still there when it resumes. Own cluster: the round runs every
+  # 500 ms instead of the harness's 24 h pin.
+  @integration @multi-node @cross-node @lemma:I-X3
+  Scenario: Pruning never passes a lagging replica's composition store (I-X3)
+    Given a 3-node kiseki cluster with a fast watermark round
+    And one follower's hydrator is paused
+    When a client writes 5 objects via the leader while it is paused
+    And the follower's hydrator is resumed
+    Then the follower serves every object written while it was paused, without a stalled hydrator
+
   # Promoted to @integration. Now reproducible: `write_chunk`
   # early-exits on `min_acks` (the slow peer's PutFragment is
   # still in flight when PUT returns success), so a follower can

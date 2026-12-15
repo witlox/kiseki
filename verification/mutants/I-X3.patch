@@ -1,0 +1,17 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+index caa85361..35936847 100644
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -1414,9 +1414,10 @@ fn watermark_advance_decision(positions: &[Option<u64>], current: u64) -> Option
+     if positions.is_empty() {
+         return None;
+     }
+-    let mut min = u64::MAX;
++    // MUTANT (I-X3): prune to the most advanced voter, not the least.
++    let mut min = 0;
+     for p in positions {
+-        min = min.min((*p)?);
++        min = min.max((*p)?);
+     }
+     (min > current).then_some(min)
+ }

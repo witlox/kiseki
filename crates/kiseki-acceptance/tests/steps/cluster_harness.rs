@@ -702,6 +702,24 @@ pub async fn acquire_cluster_3_audit_xread() -> Result<Arc<Mutex<ClusterHarness>
     .await
 }
 
+static CLUSTER_3_FAST_WATERMARK: ClusterCell = OnceCell::const_new();
+
+/// Acquire a 3-node cluster whose watermark round runs every 500 ms
+/// instead of the harness's 24 h pin. Distinct singleton: the default
+/// cluster's lifecycle scenarios need an unpruned shard. Used by I-X3.
+pub async fn acquire_cluster_3_fast_watermark() -> Result<Arc<Mutex<ClusterHarness>>, String> {
+    acquire_cached(&CLUSTER_3_FAST_WATERMARK, "3-node fast watermark", || {
+        ClusterHarness::start_with_env(
+            NODE_COUNT_3,
+            vec![(
+                "KISEKI_WATERMARK_ADVANCE_INTERVAL_MS".to_owned(),
+                "500".to_owned(),
+            )],
+        )
+    })
+    .await
+}
+
 static CLUSTER_1_MTLS: ClusterCell = OnceCell::const_new();
 
 /// Acquire the shared single-node cluster handle in mTLS mode. Used

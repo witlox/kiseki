@@ -207,6 +207,7 @@ pub fn ui_router(state: UiState, auth: AuthConfig) -> Router {
         //   POST /admin/test/fabric/slow-ms/{ms}     — set per-RPC sleep on incoming PutFragment
         //   POST /admin/test/fabric/deny-incoming/{0|1}  — refuse all incoming PutFragment
         //   POST /admin/test/intent/deny-incoming/{0|1}  — refuse all incoming intent_put
+        //   POST /admin/test/hydrator/pause/{0|1}        — hold this node's hydrators
         //   DELETE /admin/test/chunk/{id}/fragment/{idx} — drop a single
         //                                                  local fragment file
         //   POST /admin/test/shard/{id}/advance-watermark/{pos} — drive the
@@ -222,6 +223,10 @@ pub fn ui_router(state: UiState, auth: AuthConfig) -> Router {
         .route(
             "/admin/test/intent/deny-incoming/{enabled}",
             post(admin_test_intent_deny),
+        )
+        .route(
+            "/admin/test/hydrator/pause/{enabled}",
+            post(admin_test_hydrator_pause),
         )
         .route(
             "/admin/test/chunk/{chunk_id}/fragment/{fragment_index}",
@@ -974,6 +979,20 @@ async fn admin_test_intent_deny(
     (
         axum::http::StatusCode::OK,
         axum::Json(serde_json::json!({ "intent_deny_incoming": deny })),
+    )
+}
+
+async fn admin_test_hydrator_pause(
+    axum::extract::Path(enabled): axum::extract::Path<u8>,
+) -> impl IntoResponse {
+    if !test_knobs_enabled() {
+        return test_knobs_disabled_response();
+    }
+    let paused = enabled != 0;
+    kiseki_composition::hydrator_registry::set_hydrator_paused(paused);
+    (
+        axum::http::StatusCode::OK,
+        axum::Json(serde_json::json!({ "hydrator_paused": paused })),
     )
 }
 

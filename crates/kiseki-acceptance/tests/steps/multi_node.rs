@@ -1966,6 +1966,131 @@ fn s3_node_url(node: &NodeHandle, key: &str) -> String {
     format!("{}/default/{flat}", node.s3_base)
 }
 
+// ---------------------------------------------------------------------------
+// I-X3: pruning never outruns a replica's composition store.
+//
+// The watermark round proposes the minimum hydrator position over every
+// voter (`watermark_advance_decision`). A follower whose hydrator is held
+// keeps reporting its lagging position; pruning must stop there, so when
+// the follower resumes it rebuilds its composition store from the retained
+// deltas. If pruning passed it, its hydrator halts (I-CP5b) and the objects
+// written meanwhile never reach its store.
+// ---------------------------------------------------------------------------
+
+#[given("a 3-node kiseki cluster with a fast watermark round")]
+async fn given_3_node_fast_watermark(w: &mut KisekiWorld) {
+    let cluster_arc = crate::steps::cluster_harness::acquire_cluster_3_fast_watermark()
+        .await
+        .expect("failed to start the fast-watermark 3-node cluster");
+    let guard = cluster_arc.lock_owned().await;
+    let leader = guard.leader_id().await;
+    assert!(
+        leader.is_some(),
+        "fast-watermark cluster has no elected leader"
+    );
+    w.cluster.cluster_guard = Some(guard);
+    w.cluster.bucket = Some("default".to_owned());
+}
+
+async fn set_hydrator_paused(node: &NodeHandle, paused: bool) {
+    let url = node.admin_url(&format!("admin/test/hydrator/pause/{}", u8::from(paused)));
+    let resp = node
+        .http
+        .post(&url)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("POST {url}: {e}"));
+    assert!(
+        resp.status().is_success(),
+        "hydrator pause knob {url}: {}",
+        resp.status()
+    );
+}
+
+#[given("one follower's hydrator is paused")]
+async fn given_follower_hydrator_paused(w: &mut KisekiWorld) {
+    let follower = {
+        let guard = cluster(w);
+        let leader = guard.leader_id().await.expect("no leader");
+        let follower = (1..=3).find(|id| *id != leader).expect("no follower");
+        set_hydrator_paused(guard.node(follower), true).await;
+        follower
+    };
+    w.cluster
+        .name_index_state
+        .insert("paused_follower".to_owned(), follower.to_string());
+}
+
+fn paused_follower(w: &KisekiWorld) -> u64 {
+    w.cluster
+        .name_index_state
+        .get("paused_follower")
+        .and_then(|s| s.parse().ok())
+        .expect("paused_follower missing — the pause step must run first")
+}
+
+#[when(regex = r"^a client writes (\d+) objects via the leader while it is paused$")]
+async fn when_writes_while_paused(w: &mut KisekiWorld, n: usize) {
+    let stamp = unique_key();
+    let keys: Vec<String> = (0..n).map(|i| format!("x3-{stamp}-{i}")).collect();
+    for k in &keys {
+        let leader = cluster(w).leader_id().await.expect("no leader");
+        when_s3_put_keyed_to_node(w, format!("body-{k}"), k.clone(), leader).await;
+    }
+    w.cluster
+        .name_index_state
+        .insert("x3_keys".to_owned(), keys.join(","));
+    // Several 500 ms watermark rounds run while the follower lags.
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+}
+
+#[when("the follower's hydrator is resumed")]
+async fn when_follower_resumed(w: &mut KisekiWorld) {
+    let id = paused_follower(w);
+    let guard = cluster(w);
+    set_hydrator_paused(guard.node(id), false).await;
+}
+
+#[then("the follower serves every object written while it was paused, without a stalled hydrator")]
+async fn then_follower_caught_up(w: &mut KisekiWorld) {
+    let id = paused_follower(w);
+    let keys: Vec<String> = w
+        .cluster
+        .name_index_state
+        .get("x3_keys")
+        .expect("x3_keys missing")
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    for k in &keys {
+        then_s3_get_keyed_on_node(w, k.clone(), id, format!("body-{k}")).await;
+    }
+    let guard = cluster(w);
+    let node = guard.node(id);
+    let url = format!("http://127.0.0.1:{}/metrics", node.ports.metrics);
+    let body = node
+        .http
+        .get(&url)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("GET {url}: {e}"))
+        .text()
+        .await
+        .unwrap_or_default();
+    let stalled: Vec<&str> = body
+        .lines()
+        .filter(|l| l.starts_with("kiseki_composition_hydrator_stalled"))
+        .collect();
+    assert!(
+        !stalled.is_empty(),
+        "node-{id} exposes no hydrator_stalled gauge: {url}"
+    );
+    assert!(
+        stalled.iter().all(|l| l.trim_end().ends_with(" 0")),
+        "node-{id}'s hydrator halted: pruning passed its lagging position (I-X3): {stalled:?}",
+    );
+}
+
 #[when(regex = r#"^a client S3 PUTs "([^"]*)" to key "([^"]*)" on node-(\d+)$"#)]
 async fn when_s3_put_keyed_to_node(w: &mut KisekiWorld, body: String, key: String, node_id: u64) {
     let guard = cluster(w);
