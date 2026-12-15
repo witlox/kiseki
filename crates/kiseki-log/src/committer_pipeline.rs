@@ -219,11 +219,28 @@ pub trait PipelinedIntentAppender: Send + Sync {
     ) -> Result<BoxFuture<'static, Result<(), LogError>>, LogError>;
 }
 
+/// Test-only: when set, this node's committer cannot incorporate (every
+/// `submit_intents` round is refused as if the shard were unavailable), so
+/// writes it acknowledges on the intent quorum stay pending as intents.
+/// Process-wide; the server exposes it only behind its test knobs
+/// (`POST /admin/test/incorporate/pause/{0|1}`). Lets a scenario lose the
+/// leader between ack and incorporation (I-L2).
+static INCORPORATE_PAUSED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Set or clear [`INCORPORATE_PAUSED`].
+pub fn set_incorporate_paused(paused: bool) {
+    INCORPORATE_PAUSED.store(paused, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl PipelinedIntentAppender for Arc<crate::raft::openraft_store::OpenRaftLogStore> {
     async fn submit_intents(
         &self,
         items: Vec<IncorporateItem>,
     ) -> Result<BoxFuture<'static, Result<(), LogError>>, LogError> {
+        if INCORPORATE_PAUSED.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(LogError::LeaderUnavailable(self.shard_id()));
+        }
         let rx = crate::raft::openraft_store::OpenRaftLogStore::submit_intents(self, items).await?;
         Ok(rx.boxed())
     }

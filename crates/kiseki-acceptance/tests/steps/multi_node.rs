@@ -1213,6 +1213,125 @@ async fn then_logs_identical(w: &mut KisekiWorld) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// I-L2: an acknowledged write is never lost between ack and incorporation.
+//
+// The leader acknowledges on the intent quorum and incorporates later. With
+// its committer held, a write is acknowledged but not in the log; killing
+// the leader then leaves the write only in the replicas' intent stores, and
+// the new leader's recovery must incorporate it. An intent removed before
+// its delta is incorporated is an acknowledged write lost for good.
+// ---------------------------------------------------------------------------
+
+#[given("the leader's incorporation is paused")]
+async fn given_leader_incorporation_paused(w: &mut KisekiWorld) {
+    let guard = cluster(w);
+    let leader = guard.leader_id().await.expect("no leader");
+    let node = guard.node(leader);
+    let url = node.admin_url("admin/test/incorporate/pause/1");
+    let resp = node
+        .http
+        .post(&url)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("POST {url}: {e}"));
+    assert!(
+        resp.status().is_success(),
+        "incorporate pause knob {url}: {}",
+        resp.status()
+    );
+}
+
+#[when("a client S3 PUTs an object to the leader and it is acknowledged")]
+async fn when_put_acked_on_leader(w: &mut KisekiWorld) {
+    let key = format!("l2-{}", unique_key());
+    let body = format!("body-{key}");
+    {
+        let guard = cluster(w);
+        let leader = guard.leader_id().await.expect("no leader");
+        let node = guard.node(leader);
+        let url = s3_node_url(node, &key);
+        let resp = node
+            .http
+            .put(&url)
+            .body(body.clone().into_bytes())
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("PUT {url}: {e}"));
+        let status = resp.status();
+        assert!(
+            status.is_success(),
+            "the leader must acknowledge on the intent quorum even while \
+             incorporation is held; got {status}: {}",
+            resp.text().await.unwrap_or_default(),
+        );
+    }
+    let s = &mut w.cluster.name_index_state;
+    s.insert("l2_key".to_owned(), key);
+    s.insert("l2_body".to_owned(), body);
+}
+
+#[then("no follower can read the acknowledged object yet")]
+async fn then_followers_cannot_read_yet(w: &mut KisekiWorld) {
+    // The discriminator: if incorporation were not actually held, the
+    // write would reach the log, the kill below would lose nothing, and
+    // the scenario could not fail.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let key = w.cluster.name_index_state["l2_key"].clone();
+    let guard = cluster(w);
+    let leader = guard.leader_id().await.expect("no leader");
+    for n in guard.nodes().filter(|n| n.node_id != leader) {
+        let url = s3_node_url(n, &key);
+        let status = n.http.get(&url).send().await.map(|r| r.status());
+        assert!(
+            matches!(status, Ok(s) if s == reqwest::StatusCode::NOT_FOUND),
+            "node-{} can read {key} already ({status:?}) — incorporation was not held",
+            n.node_id,
+        );
+    }
+}
+
+#[then(regex = r"^within (\d+) seconds the acknowledged object is readable from the new leader$")]
+async fn then_acked_object_readable(w: &mut KisekiWorld, secs: u64) {
+    let key = w.cluster.name_index_state["l2_key"].clone();
+    let body = w.cluster.name_index_state["l2_body"].clone();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let mut last: String;
+    loop {
+        {
+            // `ClusterHarness::leader_id` asks node-1, which may be the
+            // killed leader; ask a surviving node instead.
+            let guard = cluster(w);
+            let killed = w.cluster.killed_leader;
+            let alive = guard
+                .nodes()
+                .find(|n| Some(n.node_id) != killed)
+                .expect("at least one alive node");
+            if let Some(leader) = leader_id_via(alive).await.filter(|l| Some(*l) != killed) {
+                let node = guard.node(leader);
+                let url = s3_node_url(node, &key);
+                match node.http.get(&url).send().await {
+                    Ok(r) if r.status().is_success() => {
+                        let got = r.text().await.unwrap_or_default();
+                        assert_eq!(got, body, "the recovered object has the wrong body");
+                        return;
+                    }
+                    Ok(r) => last = format!("node-{leader}: {}", r.status()),
+                    Err(e) => last = format!("node-{leader}: {e}"),
+                }
+            } else {
+                last = "no leader reported by a surviving node".to_owned();
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "acknowledged write {key} is not readable from the new leader within {secs}s \
+             (last {last}) — it was lost between ack and incorporation (I-L2)",
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
 #[then("every chunk of the composition has refcount 1 on the new leader")]
 async fn then_refcount_one_on_new_leader(w: &mut KisekiWorld) {
     let etag = w.cluster.last_etag.clone().expect("etag missing");

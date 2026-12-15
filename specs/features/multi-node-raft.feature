@@ -450,6 +450,22 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     When a client writes 5 objects via the leader
     Then every node holds the same committed log for the shard
 
+  # I-L2 falsifier: an intent leaves the intent set only into the log.
+  # The leader's committer is held (test-only
+  # `POST /admin/test/incorporate/pause/{0|1}`), so a write is acknowledged
+  # on the intent quorum but not incorporated; the leader is then killed,
+  # and the new leader must recover the write from the replicas' intents.
+  @integration @multi-node @cross-node @lemma:I-L2
+  Scenario: An acknowledged write survives losing the leader before incorporation (I-L2)
+    Given a 3-node kiseki cluster
+    And the leader's incorporation is paused
+    When a client S3 PUTs an object to the leader and it is acknowledged
+    Then no follower can read the acknowledged object yet
+    When the current leader is killed
+    Then a new leader is elected within 15 seconds
+    And within 30 seconds the acknowledged object is readable from the new leader
+    And the killed node is restarted and rejoins the cluster
+
   # I-X3 falsifier: a replica's composition store stays reconstructible
   # from its shard's retained deltas. The watermark round prunes only to
   # the minimum hydrator position over every voter; a follower held behind
