@@ -4751,3 +4751,25 @@ RPC. The same RPC would fix the second failure the evaluation found:
 
 The decision is the owner's. Ordering and rollback stay open under every
 option.
+
+### Step 0: split routing built (2026-12-15)
+
+Option 1 is in code; the escalation's "Built in Phase 24 step 0" section
+lists what changed, the checks run and what stays owed.
+
+- Failing test first: "SplitShard succeeds when the source shard's leader
+  does not lead the control plane" separates the two leaders with a
+  test-only transfer-leader knob. It failed at SplitShard ("leader
+  unavailable") before the change and passes 7/7 after it.
+- Regressions run: the five `SplitShard` scenarios, "A split's new shard
+  is enumerable…", all 20 `storage-admin.feature` scenarios, `make`.
+- The I-L15 mutant patch named the removed `submit_with_leader_retry` call
+  and no longer applied; it is regenerated against `submit_control` and
+  re-run in the next commit.
+- **Step 0 exit is still not met.** Of its three blockers only the split
+  is addressed. The 20-node start is not root-caused and #99 is not
+  settled, so three green Tier 2 runs are not yet expected. Tier 3 has
+  not run.
+- Tier 1 flake seen once in `make`: `kiseki-transport`
+  `health::tests::reprobe_after_interval` (asserts "too soon" against a
+  10 ms interval). It passed 3/3 alone; not filed.

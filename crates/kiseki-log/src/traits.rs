@@ -265,6 +265,16 @@ pub trait LogOps: Send + Sync {
         Ok(SequenceNumber(0))
     }
 
+    /// Ask `shard_id`'s leader — which must be this node — to hand Raft
+    /// leadership to node `to`. Test seam behind the server's test knobs:
+    /// it lets a scenario separate a shard's leader from the control-plane
+    /// leader (Phase 24 step 0, split routing). Backends without per-shard
+    /// Raft return [`LogError::Unavailable`].
+    async fn transfer_shard_leader(&self, shard_id: ShardId, to: u64) -> Result<(), LogError> {
+        let _ = (shard_id, to);
+        Err(LogError::Unavailable)
+    }
+
     /// The shard's consumer GC boundary (I-L4): deltas with
     /// `sequence < boundary` may have been pruned — by the Raft state
     /// machine's watermark-advance GC (P3a) or an explicit

@@ -615,6 +615,19 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   # node — leader explicitly initializes membership after the
   # control-plane RecordSplit commits. Pins that gap closure: pre-#4
   # the new shard existed only on the calling node.
+  # Split escalation (2026-12-15, option 1): a split writes the source
+  # shard's group and the new shard's, so it must run where the source is
+  # led, not wherever the control-plane leader happens to be. Before the
+  # fix this failed whenever the two leaders differed; the scenario forces
+  # them apart (test-only transfer-leader knob) on a cluster of its own.
+  @integration @multi-node @shard-mgmt @cross-node
+  Scenario: SplitShard succeeds when the source shard's leader does not lead the control plane (ADR-033 §4)
+    Given a 3-node kiseki cluster of its own for split routing
+    And the bootstrap shard's leadership is moved off the control-plane leader
+    When the admin calls SplitShard for the bootstrap shard via node-1 admin gRPC
+    Then ListShards via node-1 admin gRPC reports both halves of the split
+    And the split boundary GetShard reports is the full-width 256-bit midpoint, not the per-byte average
+
   # Also the I-L15 falsifier: the split reaches every node only through
   # the control-plane log, so each node must know the new shard by id.
   @integration @multi-node @shard-mgmt @cross-node @lemma:I-L15

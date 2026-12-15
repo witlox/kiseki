@@ -209,6 +209,9 @@ pub fn ui_router(state: UiState, auth: AuthConfig) -> Router {
         //   POST /admin/test/intent/deny-incoming/{0|1}  — refuse all incoming intent_put
         //   POST /admin/test/hydrator/pause/{0|1}        — hold this node's hydrators
         //   POST /admin/test/incorporate/pause/{0|1}     — hold this node's committer
+        //   POST /admin/test/shard/{id}/transfer-leader/{node} — move a shard's
+        //                                                  Raft leadership (run on its leader)
+        //   GET  /admin/test/control/leader              — the control-plane leader
         //   DELETE /admin/test/chunk/{id}/fragment/{idx} — drop a single
         //                                                  local fragment file
         //   POST /admin/test/shard/{id}/advance-watermark/{pos} — drive the
@@ -233,6 +236,11 @@ pub fn ui_router(state: UiState, auth: AuthConfig) -> Router {
             "/admin/test/incorporate/pause/{enabled}",
             post(admin_test_incorporate_pause),
         )
+        .route(
+            "/admin/test/shard/{shard_id}/transfer-leader/{node}",
+            post(admin_test_transfer_leader),
+        )
+        .route("/admin/test/control/leader", get(admin_test_control_leader))
         .route(
             "/admin/test/chunk/{chunk_id}/fragment/{fragment_index}",
             axum::routing::delete(admin_test_drop_fragment),
@@ -1012,6 +1020,54 @@ async fn admin_test_incorporate_pause(
     (
         axum::http::StatusCode::OK,
         axum::Json(serde_json::json!({ "incorporate_paused": paused })),
+    )
+}
+
+async fn admin_test_transfer_leader(
+    State(state): State<UiState>,
+    axum::extract::Path((shard_id_str, node)): axum::extract::Path<(String, u64)>,
+) -> impl IntoResponse {
+    if !test_knobs_enabled() {
+        return test_knobs_disabled_response();
+    }
+    let Ok(uuid) = uuid::Uuid::parse_str(&shard_id_str) else {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({"error": "shard_id must be a UUID"})),
+        );
+    };
+    let Some(ref log) = state.log_store else {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(serde_json::json!({"error": "log store not initialized"})),
+        );
+    };
+    match log
+        .transfer_shard_leader(kiseki_common::ids::ShardId(uuid), node)
+        .await
+    {
+        Ok(()) => (
+            axum::http::StatusCode::OK,
+            axum::Json(serde_json::json!({ "shard_id": shard_id_str, "to": node })),
+        ),
+        Err(e) => (
+            axum::http::StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({"error": e.to_string()})),
+        ),
+    }
+}
+
+async fn admin_test_control_leader(State(state): State<UiState>) -> impl IntoResponse {
+    if !test_knobs_enabled() {
+        return test_knobs_disabled_response();
+    }
+    let leader = match state.cluster_control_store {
+        Some(ref ctrl) => ctrl.raft().current_leader().await,
+        None => None,
+    };
+    (
+        axum::http::StatusCode::OK,
+        axum::Json(serde_json::json!({ "leader_id": leader })),
     )
 }
 

@@ -720,6 +720,18 @@ pub async fn acquire_cluster_3_fast_watermark() -> Result<Arc<Mutex<ClusterHarne
     .await
 }
 
+static CLUSTER_3_SPLIT_ROUTING: ClusterCell = OnceCell::const_new();
+
+/// Acquire a 3-node cluster of its own for split-routing scenarios, which
+/// move the bootstrap shard's Raft leadership away from the control-plane
+/// leader. Distinct singleton so the shared cluster keeps its layout.
+pub async fn acquire_cluster_3_split_routing() -> Result<Arc<Mutex<ClusterHarness>>, String> {
+    acquire_cached(&CLUSTER_3_SPLIT_ROUTING, "3-node split routing", || {
+        ClusterHarness::start_with_env(NODE_COUNT_3, Vec::new())
+    })
+    .await
+}
+
 static CLUSTER_1_MTLS: ClusterCell = OnceCell::const_new();
 
 /// Acquire the shared single-node cluster handle in mTLS mode. Used

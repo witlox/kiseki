@@ -2053,6 +2053,19 @@ impl LogOps for RaftShardStore {
         Ok(store.gc_boundary().await)
     }
 
+    async fn transfer_shard_leader(&self, shard_id: ShardId, to: u64) -> Result<(), LogError> {
+        let store = self.get_shard(shard_id)?;
+        if !store.is_leader() {
+            return Err(LogError::LeaderUnavailable(shard_id));
+        }
+        store
+            .raft_handle()
+            .trigger()
+            .transfer_leader(to)
+            .await
+            .map_err(|_| LogError::Unavailable)
+    }
+
     async fn earliest_visible_seq(&self, shard_id: ShardId) -> Result<SequenceNumber, LogError> {
         let store = self.get_shard(shard_id)?;
         Ok(store.earliest_visible_seq().await)

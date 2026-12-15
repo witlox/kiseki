@@ -50,6 +50,11 @@ service StorageAdminService {
   // ADR-034 follow-up: included so we don't have to revisit the proto
   // boundary when merge lands (see W5 in the implementation plan).
   rpc MergeShards(MergeShardsRequest) returns (MergeShardsResponse);
+  // Internal, node to node (split escalation 2026-12-15, option 1): submit
+  // a control-plane command on the control-plane leader for a peer that
+  // runs a topology operation where the shard is led. Under TLS it admits
+  // only fabric node certificates (`spiffe://cluster/fabric/node-*`).
+  rpc SubmitControlCommand(SubmitControlCommandRequest) returns (SubmitControlCommandResponse);
   rpc SetShardMaintenance(SetShardMaintenanceRequest) returns (SetShardMaintenanceResponse);
 
   // === Repair and scrub (W4 trigger, W2 list) ===
@@ -332,6 +337,14 @@ message MergeShardsResponse {
   string merged_shard_id = 1;
   uint64 committed_at_log_index = 2;
 }
+
+// A serialized `ControlCommand` (the server's control-plane command,
+// JSON-encoded). Internal: not a client API.
+message SubmitControlCommandRequest {
+  bytes command_json = 1;
+}
+
+message SubmitControlCommandResponse {}
 
 message SetShardMaintenanceRequest {
   string shard_id = 1;

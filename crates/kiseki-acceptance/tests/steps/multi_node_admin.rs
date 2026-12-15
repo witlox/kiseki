@@ -56,6 +56,97 @@ fn node1_admin_port(w: &KisekiWorld) -> u16 {
     cluster(w).node(1).ports.grpc_data
 }
 
+// ---------------------------------------------------------------------------
+// Phase 24 step 0 (split escalation, option 1): a split must not depend on
+// the control-plane leader also leading the source shard.
+// ---------------------------------------------------------------------------
+
+#[given("a 3-node kiseki cluster of its own for split routing")]
+async fn given_split_routing_cluster(w: &mut KisekiWorld) {
+    let cluster_arc = crate::steps::cluster_harness::acquire_cluster_3_split_routing()
+        .await
+        .expect("failed to start the split-routing 3-node cluster");
+    let guard = cluster_arc.lock_owned().await;
+    assert!(
+        guard.leader_id().await.is_some(),
+        "split-routing cluster has no leader"
+    );
+    w.cluster.cluster_guard = Some(guard);
+    w.cluster.bucket = Some("default".to_owned());
+}
+
+async fn get_json(
+    node: &crate::steps::cluster_harness::NodeHandle,
+    path: &str,
+) -> serde_json::Value {
+    let url = node.admin_url(path);
+    node.http
+        .get(&url)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("GET {url}: {e}"))
+        .json()
+        .await
+        .unwrap_or_else(|e| panic!("GET {url}: not JSON: {e}"))
+}
+
+#[given("the bootstrap shard's leadership is moved off the control-plane leader")]
+async fn given_bootstrap_leader_moved(w: &mut KisekiWorld) {
+    let shard = bootstrap_shard_id_string();
+    let guard = cluster(w);
+    let control = get_json(guard.node(1), "admin/test/control/leader")
+        .await
+        .get("leader_id")
+        .and_then(serde_json::Value::as_u64)
+        .expect("no control-plane leader");
+    let shard_leader =
+        |v: serde_json::Value| v.get("leader_id").and_then(serde_json::Value::as_u64);
+    let current =
+        shard_leader(get_json(guard.node(1), &format!("cluster/shards/{shard}/leader")).await)
+            .expect("bootstrap shard has no leader");
+    let target = (1..=3)
+        .find(|id| *id != control)
+        .expect("a non-control node");
+    if current == control {
+        let node = guard.node(current);
+        let url = node.admin_url(&format!(
+            "admin/test/shard/{shard}/transfer-leader/{target}"
+        ));
+        let resp = node
+            .http
+            .post(&url)
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("POST {url}: {e}"));
+        assert!(
+            resp.status().is_success(),
+            "transfer-leader {url}: {}: {}",
+            resp.status(),
+            resp.text().await.unwrap_or_default()
+        );
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let now =
+            shard_leader(get_json(guard.node(1), &format!("cluster/shards/{shard}/leader")).await);
+        let ctl = get_json(guard.node(1), "admin/test/control/leader")
+            .await
+            .get("leader_id")
+            .and_then(serde_json::Value::as_u64);
+        if let (Some(s), Some(c)) = (now, ctl) {
+            if s != c {
+                return;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "could not separate the bootstrap shard's leader from the control-plane \
+             leader within 15s (shard {now:?}, control {ctl:?})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
 #[when("the admin calls SplitShard for the bootstrap shard via node-1 admin gRPC")]
 async fn when_admin_split_bootstrap(w: &mut KisekiWorld) {
     let shard_id = bootstrap_shard_id_string();

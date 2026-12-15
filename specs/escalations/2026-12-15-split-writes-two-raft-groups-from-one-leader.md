@@ -1,9 +1,14 @@
 # SplitShard writes two Raft groups but runs where only one is led
 
-**Status** (2026-12-15): **decided, owed to code.** The owner took option 1
-with its two constraints (below, "Recommendation"); implementation is
-Phase 24 step 6, after steps 3–4 on the PROVEN-ONLY rows. Ordering and
-rollback remain undecided. Earlier status, kept: **open (architect).** The silent half is fixed:
+**Status** (2026-12-15): **routing fixed; ordering and rollback open.**
+Option 1 is built (below, "Built in Phase 24 step 0"): SplitShard and
+MergeShards run on the leader of the shard they rewrite, and the one
+control-plane write is forwarded through the new internal
+`SubmitControlCommand`. The scenario that separates the two leaders fails
+before the change and passes after it. Still open: ordering, rollback,
+merge's remote Retiring write, forwarding under mTLS, and the boot-time
+inventory gap (fact 2). Earlier status, kept: **decided, owed to code.**
+The owner took option 1 with its two constraints. Earlier still: **open (architect).** The silent half is fixed:
 a failed per-shard write now fails the split instead of reporting success.
 Choosing which node runs a split, and how the other group's write reaches
 its leader, is owed. Until that is decided, SplitShard and MergeShards
@@ -145,6 +150,56 @@ hook path that already fires on every node.
 **Still undecided under any option:** ordering and rollback. RecordSplit
 commits before the source-side steps; a failure partway leaves the map and
 the shard disagreeing.
+
+## Built in Phase 24 step 0 (2026-12-15)
+
+Failing test first: `multi-node-raft.feature`, "SplitShard succeeds when
+the source shard's leader does not lead the control plane (ADR-033 §4)".
+It runs on a 3-node cluster of its own and moves the bootstrap shard's
+Raft leadership off the control-plane leader through a test-only knob
+(`POST /admin/test/shard/{id}/transfer-leader/{node}`, openraft
+`trigger().transfer_leader`, behind `KISEKI_TEST_KNOBS`). Before the change
+it failed at SplitShard with `Internal: split: source rebalance: leader
+unavailable`; after it, 7/7 steps pass.
+
+What changed (`crates/kiseki-server/src/storage_admin.rs`):
+
+- `SplitShard` forwards to the **source shard's** leader
+  (`forward_split_to_source_leader`), `MergeShards` to the **surviving**
+  shard's leader. A forwarded request carries `x-kiseki-admin-forwarded`
+  and is never forwarded a second time.
+- `RecordSplit` / `RecordMerge` go through `submit_control`: a local
+  `submit` when this node leads the control plane, otherwise the leader's
+  `SubmitControlCommand`, retried across leader changes for 15 s.
+- `SubmitControlCommand` (storage_admin.proto; ADR-025 amended, 27 RPCs)
+  runs only on the control-plane leader. Under TLS it admits only fabric
+  node certificates, checked with `kiseki_chunk_cluster::verify_fabric_san`.
+- Constraint 2 holds by construction: `RecordSplit`'s `new_leader` is the
+  serving node, which is now the source's leader.
+- It replaced the control-leader forwarders and `submit_with_leader_retry`.
+
+Checks run: the new scenario; the five `SplitShard` scenarios and "A
+split's new shard is enumerable…" in `multi-node-raft.feature`; all 20
+`storage-admin.feature` scenarios; `make` (Tier 1 2,738 + 120, 251 smoke
+scenarios, all gates). Built from the working tree, which includes the
+owner's GH #192 WIP in `runtime.rs` and `cluster_control/store.rs`.
+
+Still owed, none of it touched here:
+
+- **Ordering and rollback**, unchanged: RecordSplit still commits before
+  the source-side steps, and a failure after `Splitting` is not rolled back.
+- **Merge's remote write.** When the retired shard is led elsewhere, its
+  Retiring write is still remote. The recommended `RecordMerge` apply-hook
+  path is not built.
+- **Forwarding under mTLS.** `open_admin_channel` dials `http://`, as the
+  old forwarders did; on a TLS data port every forward fails. Pre-existing,
+  now on the path of every split whose source is led elsewhere.
+- **Plaintext posture.** With no TLS, `SubmitControlCommand` admits any
+  caller, like every other admin RPC; it is strictly more powerful than
+  they are, since it commits any `ControlCommand`.
+- **Fact 2 (boot inventory).** The same RPC could carry phase 5a's
+  `UpsertNodeInventory`; that call site is in `runtime.rs` (owner WIP) and
+  was not changed.
 
 ## Effect on Phase 24
 
