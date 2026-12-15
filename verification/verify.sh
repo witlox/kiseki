@@ -290,6 +290,12 @@ REPLAY_DECLS=(
   Kiseki.Protocols.DecoupledAckRaft.committed_log_entry_immutable
   Kiseki.Protocols.DecoupledAckRaft.step_preserves_invariant
   Kiseki.Protocols.DecoupledAckRaft.posix_sync_commit_immediately_visible
+  Kiseki.Protocols.DecoupledAckRaft.replica_logs_prefix_comparable
+  Kiseki.Protocols.DecoupledAckRaft.acked_intent_held_by_live_replica
+  Kiseki.Protocols.DecoupledAckRaft.intent_kept_or_logged
+  Kiseki.Protocols.DecoupledAckRaft.step_preserves_quorum_invariant
+  Kiseki.Protocols.DecoupledAckRaft.witness_ack_crash_incorporate_replicate
+  Kiseki.Protocols.DecoupledAckRaft.ack_below_quorum_is_lost
   Kiseki.Protocols.ChunkRefcountConvergence.applyTrace_preserves_digest
   Kiseki.Protocols.ChunkRefcountConvergence.refcount_converges_order_independently
   Kiseki.Protocols.ChunkRefcountConvergence.early_decrement_commutes_with_create
@@ -374,6 +380,9 @@ REPLAY_DECLS=(
   Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_L5
   Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_CS1_ack
   Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_V2_watermark
+  Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_L1
+  Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_L2
+  Kiseki.Theorem.BridgeDecoupledAckRaft.witness_meets_bridge_hypotheses
   Kiseki.Theorem.BridgeChunkRefcountConvergence.bridge_I_C2
   Kiseki.Theorem.BridgeChunkRefcountConvergence.coupled_admits_deletion
   Kiseki.Theorem.BridgeBootOrderAndPlacement.cp_move_supports_I_X3

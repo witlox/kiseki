@@ -10,24 +10,30 @@
   * `chunkDurable` is `durable(C)` (D7);
   * the two view watermarks `posixAppliedSeq` and `asyncViewSeq` are two
     derived stores on `s0`;
+  * `replicaLog r`, for each `r` in the replica universe, is `L_s^r`;
+  * the intents a live replica holds are the shard's intent set (D2b): an
+    intent no live replica holds is not in the abstract state, so `I_L2`
+    needs the module's quorum theorem, not only its bookkeeping;
   * a successful `commitDelta d true` (a POSIX write, applied synchronously)
     is `ackSync s0 d`; a successful `commitDelta d false` is `incorporate s0`;
-    `markChunkDurable c` is `writeChunk c`; everything else is `noop`.
+    a successful `ackIntent d q` is `ackIntent s0 d`; `incorporateIntent` is
+    `incorporate s0`; `markChunkDurable c` is `writeChunk c`; everything
+    else is `noop`.
 
-  Not mapped, because the module does not model them: intents, replicas'
-  own logs, pins, holds, copies, the audit log, reads. Those fields take
-  their defaults. In particular the module's acknowledgement of an
-  *asynchronous* write — `IsWriteAcked`, a property of the static function
-  `writeDurableOn` — is not a step of the module, so no `ackIntent` label
-  is produced and nothing here speaks about async acks or the intent set.
+  Not mapped, because the module does not model them: pins, holds, copies,
+  the audit log, reads. Those fields take their defaults.
 
   What is bridged, each from a named module theorem:
 
+  * `I_L1` from `replica_logs_prefix_comparable`;
+  * `I_L2` from `intent_kept_or_logged` and `acked_intent_held_by_live_replica`;
   * `I_L3` from `committed_log_entry_immutable`;
   * `I_L5` from `step_preserves_invariant` (every committed delta's chunks
-    are durable — the module's all-or-nothing visibility);
-  * the ack conjunct of `I_CS1`, for synchronous (POSIX) acks, from
-    `posix_sync_commit_immediately_visible`;
+    are durable — the module's all-or-nothing visibility) and, for intents,
+    `step_preserves_quorum_invariant`;
+  * the ack conjunct of `I_CS1`, for synchronous (POSIX) acks from
+    `posix_sync_commit_immediately_visible`, and for intent acks from
+    `acked_intent_held_by_live_replica`;
   * the watermark half of `I_V2`'s first conjunct from
     `step_preserves_invariant`. The content half is NOT claimed: the module
     has no view content, and the map sets it to the prefix fold, which would
@@ -42,7 +48,9 @@ namespace Kiseki.Theorem.BridgeDecoupledAckRaft
 
 open Kiseki.Protocols.DecoupledAckRaft (ShardProtocolState ProtocolStep CompositionDelta
   Invariant step IsWriteAcked NoDup committed_log_entry_immutable step_preserves_invariant
-  posix_sync_commit_immediately_visible acked_write_survives_in_every_recovery_quorum)
+  posix_sync_commit_immediately_visible acked_write_survives_in_every_recovery_quorum
+  QuorumInv step_preserves_quorum_invariant replica_logs_prefix_comparable
+  acked_intent_held_by_live_replica intent_kept_or_logged ackOk)
 
 /-! ## The map -/
 
@@ -61,8 +69,14 @@ def toDelta (s0 : ShardId) (d : CompositionDelta) : Delta :=
   { idem := d.compId, key := (s0.1, d.compId), client := 0, persp := 0, epoch := 0,
     refs := d.chunks, tomb := false }
 
+/-- An intent some live replica holds. -/
+def heldB (st : ShardProtocolState) (p : CompositionDelta × List Nat) : Bool :=
+  p.2.any (fun r => decide (r ∈ st.live))
+
 def toShard (s0 : ShardId) (st : ShardProtocolState) : Shard :=
-  { used := true, log := st.committedLog.map (toDelta s0) }
+  { used := true, log := st.committedLog.map (toDelta s0)
+    intents := (st.intents.filter (heldB st)).map (fun p => toDelta s0 p.1)
+    replicas := st.universeReplicas.map (fun r => (st.replicaLog r).map (toDelta s0)) }
 
 /-- The POSIX and the asynchronous view, at the module's watermarks. -/
 def toViews (s0 : ShardId) (st : ShardProtocolState) : List Derived :=
@@ -91,6 +105,13 @@ def toLabel (s0 : ShardId) (st : ShardProtocolState) : ProtocolStep → Label
     | true, false => .incorporate s0
     | false, _ => .noop
   | .advanceAsyncView => .noop
+  | .replicate _ => .noop
+  | .ackIntent d q =>
+    match ackOk st d q with
+    | true => .ackIntent s0 (toDelta s0 d)
+    | false => .noop
+  | .incorporateIntent => .incorporate s0
+  | .crash _ => .noop
 
 /-- The abstract execution of a module run. -/
 def toExec (cfg : Cfg) (s0 : ShardId) (R : Run) : Exec :=
@@ -141,11 +162,23 @@ theorem fold_mem : ∀ (L : List Delta) (σ : State) (k : Key) (d : Delta),
 /-! ## What every mapped shard holds -/
 
 theorem shard_init (s0 : ShardId) (t : Nat) (st : ShardProtocolState) (s : ShardId) :
-    ((toSys s0 t st).shards s).init = State.empty ∧
-    ((toSys s0 t st).shards s).intents = [] := by
-  show (if s = s0 then toShard s0 st else ({} : Shard)).init = State.empty ∧
-    (if s = s0 then toShard s0 st else ({} : Shard)).intents = []
-  split <;> exact ⟨rfl, rfl⟩
+    ((toSys s0 t st).shards s).init = State.empty := by
+  show (if s = s0 then toShard s0 st else ({} : Shard)).init = State.empty
+  split <;> rfl
+
+theorem shard_intents_mem (s0 : ShardId) (t : Nat) (st : ShardProtocolState) (s : ShardId)
+    (d : Delta) (hd : d ∈ ((toSys s0 t st).shards s).intents) :
+    s = s0 ∧ ∃ p ∈ st.intents, heldB st p = true ∧ toDelta s0 p.1 = d := by
+  have hd' : d ∈ (if s = s0 then toShard s0 st else ({} : Shard)).intents := hd
+  cases Decidable.em (s = s0) with
+  | inl hs =>
+    rw [ite_eq_left hs] at hd'
+    obtain ⟨p, hp, hpd⟩ := List.mem_map.mp hd'
+    obtain ⟨hp1, hp2⟩ := List.mem_filter.mp hp
+    exact ⟨hs, p, hp1, hp2, hpd⟩
+  | inr hs =>
+    rw [ite_eq_right hs] at hd'
+    cases hd'
 
 theorem shard_log_mem (s0 : ShardId) (t : Nat) (st : ShardProtocolState) (s : ShardId)
     (d : Delta) (hd : d ∈ ((toSys s0 t st).shards s).log) :
@@ -162,7 +195,7 @@ theorem refs_durable (s0 : ShardId) (t : Nat) (st : ShardProtocolState) (hInv : 
     (hr : refsOf (((toSys s0 t st).shards s).viewAt w) c) : st.chunkDurable c = true := by
   obtain ⟨k, d, hk, hc⟩ := hr
   unfold Shard.viewAt at hk
-  rw [(shard_init s0 t st s).1] at hk
+  rw [shard_init s0 t st s] at hk
   cases fold_mem _ State.empty k d hk with
   | inl he => cases he
   | inr hm =>
@@ -170,26 +203,51 @@ theorem refs_durable (s0 : ShardId) (t : Nat) (st : ShardProtocolState) (hInv : 
     rw [← had] at hc
     exact hInv.1 a ha c hc
 
-theorem not_refsIntent (s0 : ShardId) (t : Nat) (st : ShardProtocolState) (c : ChunkId) :
-    ¬ (toSys s0 t st).refsIntent c := by
-  intro ⟨s, d, hd, _⟩
-  rw [(shard_init s0 t st s).2] at hd
-  cases hd
+/-- Under `QuorumInv`, every chunk an intent references is durable. -/
+theorem intent_refs_durable (s0 : ShardId) (t : Nat) (st : ShardProtocolState)
+    (hQ : QuorumInv st) (c : ChunkId) (h : (toSys s0 t st).refsIntent c) :
+    (toSys s0 t st).durable c = true := by
+  obtain ⟨s, d, hd, hc⟩ := h
+  obtain ⟨_, p, hp, _, hpd⟩ := shard_intents_mem s0 t st s d hd
+  rw [← hpd] at hc
+  exact List.all_eq_true.mp (hQ.2.2.2.2.2.1 p hp).2.2.2 c hc
 
 theorem live_or_intent_durable (s0 : ShardId) (t : Nat) (st : ShardProtocolState)
-    (hInv : Invariant st) (c : ChunkId)
+    (hInv : Invariant st) (hQ : QuorumInv st) (c : ChunkId)
     (h : (toSys s0 t st).refsLive c ∨ (toSys s0 t st).refsIntent c) :
     (toSys s0 t st).durable c = true := by
   cases h with
   | inl hl =>
     obtain ⟨s, w, _, hr⟩ := hl
     exact refs_durable s0 t st hInv s w c hr
-  | inr hi => exact absurd hi (not_refsIntent s0 t st c)
+  | inr hi => exact intent_refs_durable s0 t st hQ c hi
 
 /-- The module's invariant holds at every instant of a run that starts in it. -/
 theorem inv_all (R : Run) (h0 : Invariant R.st0) : ∀ t, Invariant (R.st t)
   | 0 => h0
   | t + 1 => step_preserves_invariant (R.st t) (R.ops t) (inv_all R h0 t)
+
+/-- `QuorumInv` holds at every instant of a run that starts in it. -/
+theorem qinv_all (R : Run) (h0 : QuorumInv R.st0) : ∀ t, QuorumInv (R.st t)
+  | 0 => h0
+  | t + 1 => step_preserves_quorum_invariant (R.st t) (R.ops t) (qinv_all R h0 t)
+
+/-- A held intent of the next state is in the mapped shard's intents. -/
+theorem held_in_next (s0 : ShardId) (t : Nat) (st : ShardProtocolState) (hQ : QuorumInv st)
+    (p : CompositionDelta × List Nat) (hp : p ∈ st.intents) :
+    toDelta s0 p.1 ∈ ((toSys s0 t st).shards s0).intents := by
+  obtain ⟨r, hr, hl⟩ := acked_intent_held_by_live_replica st hQ p hp
+  have hh : heldB st p = true := List.any_eq_true.mpr ⟨r, hr, decide_eq_true hl⟩
+  show toDelta s0 p.1 ∈ (if s0 = s0 then toShard s0 st else ({} : Shard)).intents
+  rw [ite_eq_left rfl]
+  exact List.mem_map.mpr ⟨p, List.mem_filter.mpr ⟨hp, hh⟩, rfl⟩
+
+theorem logged_in_next (s0 : ShardId) (t : Nat) (st : ShardProtocolState)
+    (d : CompositionDelta) (hd : d ∈ st.committedLog) :
+    toDelta s0 d ∈ ((toSys s0 t st).shards s0).log := by
+  show toDelta s0 d ∈ (if s0 = s0 then toShard s0 st else ({} : Shard)).log
+  rw [ite_eq_left rfl]
+  exact List.mem_map.mpr ⟨d, hd, rfl⟩
 
 /-! ## The bridges -/
 
@@ -212,17 +270,17 @@ theorem bridge_I_L3 (cfg : Cfg) (s0 : ShardId) (R : Run) : I_L3 (toExec cfg s0 R
 /-- **`I-L5` from `step_preserves_invariant`.** In every mapped run that
     starts in the module's invariant, a chunk is durable whenever a live
     prefix or an intent references it. -/
-theorem bridge_I_L5 (cfg : Cfg) (s0 : ShardId) (R : Run) (h0 : Invariant R.st0) :
-    I_L5 (toExec cfg s0 R) :=
-  ⟨fun c h => live_or_intent_durable s0 0 (R.st 0) (inv_all R h0 0) c h,
+theorem bridge_I_L5 (cfg : Cfg) (s0 : ShardId) (R : Run) (h0 : Invariant R.st0)
+    (hq0 : QuorumInv R.st0) : I_L5 (toExec cfg s0 R) :=
+  ⟨fun c h => live_or_intent_durable s0 0 (R.st 0) (inv_all R h0 0) (qinv_all R hq0 0) c h,
    fun t c h => Or.inr (live_or_intent_durable s0 (t + 1) (R.st (t + 1))
-     (inv_all R h0 (t + 1)) c h)⟩
+     (inv_all R h0 (t + 1)) (qinv_all R hq0 (t + 1)) c h)⟩
 
 /-- **`I-CS1`, ack conjunct, from `posix_sync_commit_immediately_visible`.**
     Every acknowledged write of a mapped run is in its shard's truth at the
-    next instant. The module acknowledges synchronously only (POSIX); its
-    asynchronous acknowledgement is not a step, so produces no `ack` here. -/
-theorem bridge_I_CS1_ack (cfg : Cfg) (s0 : ShardId) (R : Run) :
+    next instant: a synchronous (POSIX) ack in the log, an intent ack among
+    the intents a live replica holds. -/
+theorem bridge_I_CS1_ack (cfg : Cfg) (s0 : ShardId) (R : Run) (hq0 : QuorumInv R.st0) :
     ∀ t s d, (toExec cfg s0 R).ack t s d → ∃ s',
       d.idem ∈ ((((toExec cfg s0 R).sys (t + 1)).shards s').log ++
         (((toExec cfg s0 R).sys (t + 1)).shards s').intents).map Delta.idem := by
@@ -274,6 +332,45 @@ theorem bridge_I_CS1_ack (cfg : Cfg) (s0 : ShardId) (R : Run) :
           rw [ite_eq_left rfl]
           exact List.mem_map.mpr ⟨toDelta s0 cd,
             List.mem_append.mpr (Or.inl (List.mem_map.mpr ⟨cd, hmem, rfl⟩)), rfl⟩
+  | replicate _ =>
+    rw [hop] at hl
+    cases hl with
+    | inl h => cases h
+    | inr h => cases h
+  | incorporateIntent =>
+    rw [hop] at hl
+    cases hl with
+    | inl h => cases h
+    | inr h => cases h
+  | crash _ =>
+    rw [hop] at hl
+    cases hl with
+    | inl h => cases h
+    | inr h => cases h
+  | ackIntent cd q =>
+    rw [hop] at hl hst
+    cases hOk : ackOk (R.st t) cd q with
+    | false =>
+      simp only [toLabel, hOk] at hl
+      cases hl with
+      | inl h => cases h
+      | inr h => cases h
+    | true =>
+      simp only [toLabel, hOk] at hl
+      cases hl with
+      | inr h => cases h
+      | inl h =>
+        injection h with _ hd
+        subst hd
+        refine ⟨s0, ?_⟩
+        have hmem : (cd, q) ∈ (R.st (t + 1)).intents := by
+          rw [hst]
+          show (cd, q) ∈ (if ackOk (R.st t) cd q then
+            { R.st t with intents := (R.st t).intents ++ [(cd, q)] } else R.st t).intents
+          rw [hOk, ite_eq_left rfl]
+          exact List.mem_append.mpr (Or.inr (List.Mem.head _))
+        exact List.mem_map.mpr ⟨toDelta s0 cd, List.mem_append.mpr (Or.inr
+          (held_in_next s0 (t + 1) (R.st (t + 1)) (qinv_all R hq0 (t + 1)) (cd, q) hmem)), rfl⟩
 
 /-- **`I-V2`, watermark half of the first conjunct, from
     `step_preserves_invariant`.** Both mapped views stay within their
@@ -297,13 +394,68 @@ theorem bridge_I_V2_watermark (cfg : Cfg) (s0 : ShardId) (R : Run) (h0 : Invaria
     | head _ => rw [hlen]; exact hInv.2.2
     | tail _ hNil => cases hNil
 
+/-- **`I-L1` from `replica_logs_prefix_comparable`.** In every mapped run
+    that starts in `QuorumInv`, any two replicas' logs are prefixes of one
+    another. -/
+theorem bridge_I_L1 (cfg : Cfg) (s0 : ShardId) (R : Run) (hq0 : QuorumInv R.st0) :
+    I_L1 (toExec cfg s0 R) := by
+  intro t s r hr r' hr'
+  have hr1 : r ∈ (if s = s0 then toShard s0 (R.st t) else ({} : Shard)).replicas := hr
+  have hr2 : r' ∈ (if s = s0 then toShard s0 (R.st t) else ({} : Shard)).replicas := hr'
+  cases Decidable.em (s = s0) with
+  | inr hs => rw [ite_eq_right hs] at hr1; cases hr1
+  | inl hs =>
+    rw [ite_eq_left hs] at hr1 hr2
+    obtain ⟨x, _, hx⟩ := List.mem_map.mp hr1
+    obtain ⟨y, _, hy⟩ := List.mem_map.mp hr2
+    subst hx
+    subst hy
+    cases replica_logs_prefix_comparable (R.st t) (qinv_all R hq0 t) x y with
+    | inl h =>
+      obtain ⟨w, hw⟩ := h
+      exact Or.inl ⟨w.map (toDelta s0), by rw [← List.map_append, hw]⟩
+    | inr h =>
+      obtain ⟨w, hw⟩ := h
+      exact Or.inr ⟨w.map (toDelta s0), by rw [← List.map_append, hw]⟩
+
+/-- **`I-L2` from `intent_kept_or_logged` and
+    `acked_intent_held_by_live_replica`.** In every mapped run that starts in
+    `QuorumInv`, an intent is at the next instant still an intent or in the
+    log. The quorum theorem is what keeps a surviving intent in the abstract
+    state across a crash. -/
+theorem bridge_I_L2 (cfg : Cfg) (s0 : ShardId) (R : Run) (hq0 : QuorumInv R.st0) :
+    I_L2 (toExec cfg s0 R) := by
+  intro t s i hi
+  obtain ⟨d, hd, hdi⟩ := List.mem_map.mp hi
+  obtain ⟨hs, p, hp, _, hpd⟩ := shard_intents_mem s0 t (R.st t) s d hd
+  subst hs
+  rw [← hdi, ← hpd]
+  have hst : R.st (t + 1) = step (R.st t) (R.ops t) := rfl
+  cases intent_kept_or_logged (R.st t) (R.ops t) p hp with
+  | inl hk =>
+    rw [← hst] at hk
+    exact List.mem_map.mpr ⟨toDelta s p.1, List.mem_append.mpr (Or.inr
+      (held_in_next s (t + 1) (R.st (t + 1)) (qinv_all R hq0 (t + 1)) p hk)), rfl⟩
+  | inr hk =>
+    rw [← hst] at hk
+    exact List.mem_map.mpr ⟨toDelta s p.1, List.mem_append.mpr (Or.inl
+      (logged_in_next s (t + 1) (R.st (t + 1)) p.1 hk)), rfl⟩
+
+/-- Not vacuous: the module's three-replica witness state meets both
+    hypotheses the bridges take. -/
+theorem witness_meets_bridge_hypotheses :
+    Invariant Kiseki.Protocols.DecoupledAckRaft.st3 ∧
+    QuorumInv Kiseki.Protocols.DecoupledAckRaft.st3 :=
+  ⟨⟨fun _ h => (by cases h), Nat.le_refl 0, Nat.le_refl 0⟩,
+   Kiseki.Protocols.DecoupledAckRaft.st3_quorum_invariant⟩
+
 /-! ## Not a bridge: the quorum theorem against the model's majority
 
-`acked_write_survives_in_every_recovery_quorum` has no abstract lemma to
-target. The abstract model counts durable copies (`Sys.copies`) and `F2`
-assumes a crash leaves a majority; the module's theorem is the reason that
-abstraction loses no acknowledged write. The two facts below show only that
-the model's `Cfg.maj` meets the module's quorum hypothesis. -/
+`acked_write_survives_in_every_recovery_quorum` is about the static
+`writeDurableOn`, and has no abstract lemma to target; its step-level form,
+`acked_intent_held_by_live_replica`, is what `bridge_I_L2` uses. The two
+facts below show only that the model's `Cfg.maj` meets the module's quorum
+hypothesis. -/
 
 /-- The model's majority satisfies the module's `hMajority`. -/
 theorem maj_meets_quorum_hypothesis (cfg : Cfg) (g : Group) :

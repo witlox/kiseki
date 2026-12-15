@@ -2851,7 +2851,7 @@ the top theorem; each was then bisected across all 69 lemmas.
 
 | Module | Verdict | What the bridge proves, from which module theorem | Condition / limit |
 |---|---|---|---|
-| DecoupledAckRaft | **BRIDGE** | `I_L3` (`committed_log_entry_immutable`); `I_L5` (`step_preserves_invariant`); `I_CS1`'s ack conjunct (`posix_sync_commit_immediately_visible`); the watermark half of `I_V2` (`step_preserves_invariant`) | Covers POSIX (sync) acks only. **I-L1 and I-L2 are not supported.** The module has one committed log and no replicas, and `step` never changes its `IsWriteAcked`. The quorum theorem meets `Cfg.maj` (F2), and that is not a lemma |
+| DecoupledAckRaft | **BRIDGE** | `I_L3` (`committed_log_entry_immutable`); `I_L5` (`step_preserves_invariant`); `I_CS1`'s ack conjunct (`posix_sync_commit_immediately_visible`); the watermark half of `I_V2` (`step_preserves_invariant`) | Covers POSIX (sync) acks only. **I-L1 and I-L2 were not supported** (the module had one log and no replicas, and `step` never acked); **Phase 23f supports both**, see there. The module has one committed log and no replicas, and `step` never changes its `IsWriteAcked`. The quorum theorem meets `Cfg.maj` (F2), and that is not a lemma |
 | ChunkRefcountConvergence | **BRIDGE, conditional** | `I_C2` (`gc_eligible_iff_zero_net_refs_and_no_holds`) | Goes through the relation `Coupled`. Its four fields are implementation obligations, and the module does not prove them. `I_C2b` follows from the definition of `isGcEligible` alone, so it does **not** count as proof-backed. I-C1 has no target, because the model has no chunk content |
 | BootOrderAndPlacement | **BRIDGE, conditional** | `I_X3` across a keyspace re-open (`cannot_move_while_prior_path_nonempty`). Without the guard, `I_X3` fails (`move_without_guard_falsifies_I_X3`) | Three facts about the disk (`Keyspace.Faithful`) are hypotheses. The claim it bridges is I-CP-Move, not I-CP1. The Π claims I-DI1/3/5/13 and I-SF8 stay unbridged: I-SF8 refuses inline writes only, so it guards no abstract step |
 | BlockJournalCrash | **RETIRE** | — | An allocation bit records space, not durability. Mapping it to `durable` would invent a placement the module does not have. I-C8's own row says the journal-replay path has no production caller |
@@ -3519,3 +3519,52 @@ Still open, all code or proof:
   I-NG29 binding selection, revocation on every mTLS listener, the three
   Gherkin step texts);
 - the proof of (P).
+
+## Phase 23f — `I-L1` and `I-L2` bridged from `DecoupledAckRaft` (2026-12-15)
+
+The Phase 23b review dropped both claims: the module had one committed log
+and no replicas, and no step acknowledged anything. The owner chose to
+extend the module, not to wipe the claims. Lean only; no code read or
+changed.
+
+**Model.** The module gains per-replica committed logs, a live set, and
+intents that record the replicas each is durable on. Four steps are new:
+
+- `replicate r` installs the next committed entry;
+- `ackIntent d q` acknowledges only on a quorum of live replicas with the
+  chunks durable;
+- `incorporateIntent` moves the oldest intent into the log;
+- `crash r` removes a replica only while a quorum stays live (`F2`).
+
+The existing theorems still hold over the new steps.
+
+**Theorems.** All replayed:
+
+- `replica_logs_prefix_comparable` (`I-L1`) — under
+  `step_preserves_quorum_invariant`.
+- `acked_intent_held_by_live_replica` — quorum intersection acting on
+  the state. It is the step-level form of the old static quorum theorem.
+- `intent_kept_or_logged` — no step drops an intent except into the log.
+- Witness: an ack on `[0, 1]`, a crash of 0, then the intent is
+  incorporated, and one replica installs it while another lags.
+- Counter-model: `ack_below_quorum_is_lost`. An intent durable on one
+  replica has no live holder after a crash that `F2` allows.
+
+**Bridge.** Abstract replicas are the replica logs. Abstract intents are
+the intents a live replica holds, so `bridge_I_L2` needs the quorum
+theorem as well as the bookkeeping. `bridge_I_L1` and `bridge_I_L2` take
+`QuorumInv` of the initial state; `witness_meets_bridge_hypotheses`
+shows it is satisfiable. `bridge_I_L5` and `bridge_I_CS1_ack` now also
+cover intents and intent acks, under the same hypothesis.
+
+**What it does not model.** Leader election and log repair. Replicas
+install only committed entries, and that the committed log is append-only
+is `I-L3`. Raft's leader-completeness is the reason this abstraction is
+sound; it is assumed here, not proved.
+
+**Figures.**
+
+- `REPLAY_DECLS` has 133 entries: 79 + 11 + 43.
+- `^theorem` returns 515.
+- Claimed: 160 of 218. Named: 182. Unclaimed: 58.
+- The gate reports 177 claims supported.
