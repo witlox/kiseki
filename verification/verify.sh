@@ -248,6 +248,21 @@ PROTOCOL_MODULES=(
   AllProtocols
 )
 
+# The mechanized theorem (specs/theorem.md, Phase 23). Compiled in dependency
+# order into the same build dir, audited by the same axiom gate, replayed by
+# the same nanoda_bin run (exported from the TheoremAll umbrella).
+THEOREM_MODULES=(
+  TheoremModel
+  TheoremFailure
+  TheoremClauses
+  TheoremReference
+  TheoremInvariant
+  TheoremPreservation
+  TheoremSatisfiable
+  TheoremWitness
+  TheoremAll
+)
+
 # Single source of truth for the audited protocol theorem set: this list
 # drives BOTH the expected `#print axioms` count in step 4's audit AND the
 # independent nanoda_bin kernel replay below. Adding a theorem here without a
@@ -347,9 +362,19 @@ REPLAY_DECLS=(
   Kiseki.Protocols.AuditOrderingAndAvailability.tuning_audit_carries_all_five_fields
   Kiseki.Protocols.AuditOrderingAndAvailability.audit_routing_never_crosses_tenants
   Kiseki.Protocols.all_protocols_verified
+  Kiseki.Theorem.reference_satisfies
+  Kiseki.Theorem.witness
 )
+PROTOCOL_DECLS=()
+THEOREM_DECLS=()
+for decl in "${REPLAY_DECLS[@]}"; do
+  case "${decl}" in
+    Kiseki.Theorem.*) THEOREM_DECLS+=("${decl}") ;;
+    *) PROTOCOL_DECLS+=("${decl}") ;;
+  esac
+done
 
-echo "[4/5] Verifying Lean 4 distributed protocol & crash-recovery proofs (${#PROTOCOL_MODULES[@]} modules, ${#REPLAY_DECLS[@]} theorems)..."
+echo "[4/5] Verifying Lean 4 distributed protocol & crash-recovery proofs (${#PROTOCOL_MODULES[@]} modules, ${#PROTOCOL_DECLS[@]} theorems) and the mechanized theorem (${#THEOREM_MODULES[@]} modules, ${#THEOREM_DECLS[@]} theorems)..."
 AXIOM_LOG="${PROTO_BUILD_DIR}/axioms.log"
 : > "${AXIOM_LOG}"
 
@@ -357,6 +382,11 @@ for mod in "${PROTOCOL_MODULES[@]}"; do
   "${LEAN_EXE}" -DwarningAsError=true \
     -o "${PROTO_BUILD_DIR}/${mod}.olean" \
     "${SCRIPT_DIR}/protocols/${mod}.lean" >> "${AXIOM_LOG}" 2>&1
+done
+for mod in "${THEOREM_MODULES[@]}"; do
+  "${LEAN_EXE}" -DwarningAsError=true \
+    -o "${PROTO_BUILD_DIR}/${mod}.olean" \
+    "${SCRIPT_DIR}/theorem/${mod}.lean" >> "${AXIOM_LOG}" 2>&1
 done
 
 if grep -q "sorryAx" "${AXIOM_LOG}"; then
@@ -397,12 +427,13 @@ for ln in lines:
 expected = int(sys.argv[2])
 if checked != expected:
     raise SystemExit(
-        f"error: expected exactly {expected} audited protocol theorems, got {checked}. "
+        f"error: expected exactly {expected} audited theorems, got {checked}. "
         "A floor would let deleted theorems pass silently; this count is pinned to the "
-        "`#print axioms` directives in protocols/AllProtocols.lean and to the nanoda_bin "
-        "replay list in verify.sh. If you added or removed a theorem, update both."
+        "`#print axioms` directives in protocols/AllProtocols.lean and theorem/TheoremAll.lean "
+        "and to the nanoda_bin replay list in verify.sh. If you added or removed a theorem, "
+        "update both."
     )
-print(f"      Audited {checked} protocol theorems (0 sorryAx, constructive axioms <= {{propext, Quot.sound}}).")
+print(f"      Audited {checked} protocol + theorem declarations (0 sorryAx, constructive axioms <= {{propext, Quot.sound}}).")
 PY
 
 if [[ "${REPLAY_AVAILABLE}" == "1" ]]; then
@@ -419,7 +450,9 @@ if [[ "${REPLAY_AVAILABLE}" == "1" ]]; then
   "print_success_message": false
 }
 EOF
-  "${LEAN_BIN_DIR}/leanexport" AllProtocols -- "${REPLAY_DECLS[@]}" \
+  "${LEAN_BIN_DIR}/leanexport" AllProtocols -- "${PROTOCOL_DECLS[@]}" \
+    | "${LEAN_BIN_DIR}/nanoda_bin" "${PROTO_BUILD_DIR}/nanoda_config.json" >/dev/null
+  "${LEAN_BIN_DIR}/leanexport" TheoremAll -- "${THEOREM_DECLS[@]}" \
     | "${LEAN_BIN_DIR}/nanoda_bin" "${PROTO_BUILD_DIR}/nanoda_config.json" >/dev/null
   REPLAY_OK=1
   echo "      Independent nanoda_bin kernel replay passed."

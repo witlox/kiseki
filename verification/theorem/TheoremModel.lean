@@ -1,0 +1,326 @@
+/-
+  The abstract model of `specs/theorem.md` §1 (Definitions D1–D15).
+
+  Phase 23a. This file defines objects only; it proves nothing about Kiseki.
+  It is the vocabulary in which `TheoremClauses.lean` states the clauses and
+  `TheoremReference.lean` shows them satisfiable.
+
+  Level of abstraction, stated once so nobody reads more into it:
+
+  * Replication is abstracted to a per-group **count of durable copies**
+    (`Sys.copies`) plus per-replica committed logs (`Shard.replicas`).
+    Consensus itself is not modelled here; it is what the lemmas of
+    `specs/invariants.md` (Phase 23b) must supply.
+  * A shard's logical log `L_s` (D2) is ghost state: it keeps every
+    committed delta, including those pruned below the boundary `b`. What is
+    physically held is the suffix `log.drop b` and the base.
+  * Time is discrete. An execution is a trace `Nat → Sys` with a label per
+    step; `label t` is what happened between `t` and `t + 1`.
+  * Keys and shard ids carry their tenant in the first component, so a
+    namespace never spans tenants (`I-L15`, D6).
+
+  Lean 4.35.0, core only, constructive (`propext`, `Quot.sound`).
+-/
+
+namespace Kiseki.Theorem
+
+abbrev TenantId := Nat
+/-- `hashed_key` within a tenant's namespace (D6). -/
+abbrev Key := TenantId × Nat
+/-- A shard is identified within its tenant. -/
+abbrev ShardId := TenantId × Nat
+abbrev ChunkId := Nat
+abbrev ClientId := Nat
+
+/-- D1. A delta. `idem` is the client idempotency key — the write's identity
+    across retries (ADR-047 §4). `persp` is the perspective sequence, an HLC
+    triple flattened to a total order (ADR-047 §1). `epoch` is the system key
+    epoch sealing the payload. -/
+structure Delta where
+  idem : Nat
+  key : Key
+  client : ClientId
+  persp : Nat
+  epoch : Nat
+  refs : List ChunkId
+  tomb : Bool
+deriving DecidableEq
+
+/-- The state a shard folds to: the latest live delta per key. -/
+abbrev State := Key → Option Delta
+
+def State.empty : State := fun _ => none
+
+/-- D1. `apply` is total: every delta applies. Last-writer-wins on a key is
+    how `apply` resolves two writes, not a reason to drop one (G26). -/
+def apply (σ : State) (d : Delta) : State :=
+  fun k => if k = d.key then (if d.tomb then none else some d) else σ k
+
+/-- `fold(σ, L) = foldl apply σ L`. -/
+def fold (σ : State) (L : List Delta) : State := L.foldl apply σ
+
+/-- D8. `c ∈ refs(σ)`. -/
+def refsOf (σ : State) (c : ChunkId) : Prop := ∃ k d, σ k = some d ∧ c ∈ d.refs
+
+/-- One shard. Unused ids are the default value. -/
+structure Shard where
+  used : Bool := false
+  retired : Bool := false
+  /-- The state the shard was created with: the part of the system state its
+      key range held when a split or merge created it (ADR-034). Empty for a
+      shard created with its namespace. -/
+  init : State := State.empty
+  /-- Ghost: idempotency keys of writes folded into `init`. -/
+  inherited : List Nat := []
+  /-- D2. The logical log, pruned prefix included. -/
+  log : List Delta := []
+  /-- D3. The GC boundary, as a log position. -/
+  b : Nat := 0
+  /-- The composition store, through its abstraction function `α_cs` (D15). -/
+  cstore : State := State.empty
+  /-- D2b. Acknowledged, quorum-durable, not yet incorporated. -/
+  intents : List Delta := []
+  /-- The base can be obtained by a replica that joins the shard (`I-L4`, G2). -/
+  transferable : Bool := true
+  /-- `L_s^r` for each replica `r`. -/
+  replicas : List (List Delta) := []
+  /-- The audit consumer's watermark on this shard's log (`I-A4`). -/
+  auditW : Nat := 0
+
+/-- D4. The shard base `κ_s,b`. -/
+def Shard.kappa (s : Shard) : State := fold s.init (s.log.take s.b)
+
+/-- D5. The visible state `σ_s = fold(κ, L[b..])`. -/
+def Shard.visible (s : Shard) : State := fold s.kappa (s.log.drop s.b)
+
+/-- D9. `σ_s|≤w`, the fold of the truth up to log position `w`. -/
+def Shard.viewAt (s : Shard) (w : Nat) : State := fold s.init (s.log.take w)
+
+/-- Every write identity the shard's truth holds. -/
+def Shard.truthIdems (s : Shard) : List Nat :=
+  s.inherited ++ (s.log ++ s.intents).map Delta.idem
+
+/-- Raft groups whose durable copies are counted: one per shard, the control
+    plane (D5b), and the audit log. -/
+inductive Group where
+  | shard (s : ShardId)
+  | cp
+  | audit
+deriving DecidableEq
+
+/-- D9. A pin keeps prefix `w` of a shard readable until `expiry` (`I-V4`). -/
+structure Pin where
+  shard : ShardId
+  w : Nat
+  expiry : Nat
+
+/-- A store outside the truth — view, cache, materialization — at its
+    watermark, through its abstraction function. -/
+structure Derived where
+  shard : ShardId
+  w : Nat
+  content : State
+
+inductive KeyState where
+  | live
+  | destroyed
+  | lost
+deriving DecidableEq
+
+/-- D13b. The event classes of `E_sec`, as enumerated in §4 (A). -/
+inductive Cls where
+  | dataPlane
+  | lease
+  | keyLifecycle
+  | tuning
+  | adminPoolModification
+  | device
+  | node
+  | advisory
+  | policy
+  | adminAccess
+  | topology
+deriving DecidableEq
+
+/-- An occurrence of a security-relevant event. `anchor` names the shard whose
+    truth holds the event as an entry, when there is one (route (c)). -/
+structure Event where
+  id : Nat
+  tenant : TenantId
+  cls : Cls
+  time : Nat
+  anchor : Option ShardId
+
+/-- D13. Audit records: (a) single, (b) aggregate, (d) gap. -/
+inductive Record where
+  | single (id : Nat) (tenant : TenantId) (cls : Cls)
+  | aggregate (cls : Cls) (tenant : TenantId) (fromT toT : Nat) (count : Nat)
+  | gap (s : ShardId) (lo hi : Nat)
+
+def Record.tenant : Record → TenantId
+  | .single _ t _ => t
+  | .aggregate _ t _ _ _ => t
+  | .gap s _ _ => s.1
+
+/-- D5b. A control-plane log entry (shard map updates and the rest). -/
+structure CpEntry where
+  id : Nat
+
+/-- The whole system at one instant. -/
+structure Sys where
+  now : Nat
+  shards : ShardId → Shard
+  /-- D6. The shard map `M`. -/
+  map : Key → ShardId
+  /-- D7. `durable(C)`. -/
+  durable : ChunkId → Bool
+  holds : List ChunkId
+  pins : List Pin
+  derived : List Derived
+  /-- System key epochs still held. -/
+  sysKeys : List Nat
+  tenantKey : TenantId → KeyState
+  copies : Group → Nat
+  /-- D5b. `L_cp`. -/
+  cpLog : List CpEntry
+  /-- D13. `𝒜`. -/
+  audit : List Record
+
+/-- D6. `σ(t) = ⨆_{s ∈ M(t)} σ_s(t)`. -/
+def Sys.sigma (S : Sys) : State := fun k => (S.shards (S.map k)).visible k
+
+/-- D9. `w ∈ Live(t)` for shard `s`: the current state of a shard in the map,
+    or an unexpired pin. -/
+def Sys.liveAt (S : Sys) (s : ShardId) (w : Nat) : Prop :=
+  ((S.shards s).used = true ∧ (S.shards s).retired = false ∧
+      w = (S.shards s).log.length) ∨
+    ∃ p ∈ S.pins, p.shard = s ∧ p.w = w ∧ S.now < p.expiry
+
+/-- Some live prefix references `c`. -/
+def Sys.refsLive (S : Sys) (c : ChunkId) : Prop :=
+  ∃ s w, S.liveAt s w ∧ refsOf ((S.shards s).viewAt w) c
+
+/-- The current state references `c` — `refcount(c) > 0`. -/
+def Sys.refsCurrent (S : Sys) (c : ChunkId) : Prop :=
+  ∃ s, (S.shards s).used = true ∧ (S.shards s).retired = false ∧
+    refsOf (S.shards s).visible c
+
+/-- A pending intent references `c`. -/
+def Sys.refsIntent (S : Sys) (c : ChunkId) : Prop :=
+  ∃ s, ∃ d ∈ (S.shards s).intents, c ∈ d.refs
+
+inductive Surface where
+  /-- POSIX, NFS, FUSE. -/
+  | posix
+  /-- S3, object, native. -/
+  | object
+deriving DecidableEq
+
+inductive Answer where
+  | error
+  | unavailable
+  /-- A projection of prefix `w` at the key read: `none` is "not found". -/
+  | ok (w : Nat) (v : Option Delta)
+
+/-- A read of one key. A multi-shard read is several of these (§4 (R)). -/
+structure Read where
+  op : Nat
+  key : Key
+  client : ClientId
+  surface : Surface
+  /-- The perspective sequence the client presents, if any (ADR-014). -/
+  presented : Option Nat
+  /-- `max(view preference, compliance floor)` (`I-K9`, `I-CS2`). -/
+  bound : Nat
+  answer : Answer
+
+/-- What happened between `t` and `t + 1`. The last four are the environment:
+    failures and losses. `F` (`TheoremFailure.lean`) restricts them. -/
+inductive Label where
+  | noop
+  | tick
+  | writeChunk (c : ChunkId)
+  /-- An intent became quorum-durable and the write was acknowledged (ADR-047). -/
+  | ackIntent (s : ShardId) (d : Delta)
+  /-- A POSIX write applied synchronously and acknowledged. -/
+  | ackSync (s : ShardId) (d : Delta)
+  | incorporate (s : ShardId)
+  | addDerived (s : ShardId)
+  | advanceDerived (j : Nat) (w : Nat)
+  | auditAdvance (s : ShardId) (w : Nat)
+  | prune (s : ShardId) (b' : Nat)
+  /-- `I-A5`'s safety valve: prune past a stalled audit consumer, leaving a gap. -/
+  | pruneWithGap (s : ShardId) (b' : Nat)
+  | pin (s : ShardId) (expiry : Nat)
+  | gc (c : ChunkId)
+  /-- Split or merge: retire `retire`, create `fresh`, install map `map'`. -/
+  | retopo (retire fresh : List ShardId) (map' : Key → ShardId) (id : Nat)
+  | read (r : Read)
+  | rotateKey (epoch : Nat)
+  | retireEpoch (epoch : Nat)
+  | destroyKey (t : TenantId) (id : Nat)
+  | crash (g : Group)
+  | repair (g : Group)
+  | kmsLoss (t : TenantId)
+  | loseChunk (c : ChunkId)
+
+def Label.isRetopo : Label → Bool
+  | .retopo .. => true
+  | _ => false
+
+/-- D13b. The security-relevant events a step produces. -/
+def Label.events (now : Nat) : Label → List Event
+  | .ackIntent s d => [⟨d.idem, d.key.1, .dataPlane, now, some s⟩]
+  | .ackSync s d => [⟨d.idem, d.key.1, .dataPlane, now, some s⟩]
+  | .read r => [⟨r.op, r.key.1, .dataPlane, now, none⟩]
+  | .destroyKey t id => [⟨id, t, .keyLifecycle, now, none⟩]
+  | .retopo retire _ _ id => [⟨id, (retire.headD (0, 0)).1, .topology, now, none⟩]
+  | _ => []
+
+/-- Static configuration: replication factor per group, and each tenant's
+    audit mode (`I-A5`: `true` is backpressure). -/
+structure Cfg where
+  rf : Group → Nat
+  rf_pos : ∀ g, 1 ≤ rf g
+  backpressure : TenantId → Bool
+
+/-- A majority of a group's voters. -/
+def Cfg.maj (cfg : Cfg) (g : Group) : Nat := cfg.rf g / 2 + 1
+
+/-- An execution. -/
+structure Exec where
+  cfg : Cfg
+  sys : Nat → Sys
+  label : Nat → Label
+
+/-- D14. `ack(δ, t)` on shard `s`. -/
+def Exec.ack (E : Exec) (t : Nat) (s : ShardId) (d : Delta) : Prop :=
+  E.label t = .ackIntent s d ∨ E.label t = .ackSync s d
+
+/-- The log position at or below `w` that holds write `id`, or `id` was
+    folded into the shard's creation state. -/
+def Sys.covers (S : Sys) (s : ShardId) (w : Nat) (id : Nat) : Prop :=
+  id ∈ (S.shards s).inherited ∨ id ∈ ((S.shards s).log.take w).map Delta.idem
+
+/-- Route (c)'s and (d)'s view of where a log entry with identity `id` sits. -/
+def Sys.entryAt (S : Sys) (s : ShardId) (i : Nat) (id : Nat) : Prop :=
+  ((S.shards s).log[i]?).map Delta.idem = some id
+
+/-- §4 (A): `e` is recoverable from the records `recs` together with the
+    truth of `S`, by route (a), (b), (c) or (d). -/
+def recoverableFrom (recs : List Record) (S : Sys) (bp : TenantId → Bool)
+    (e : Event) : Prop :=
+  Record.single e.id e.tenant e.cls ∈ recs ∨
+  (∃ fr to n, Record.aggregate e.cls e.tenant fr to n ∈ recs ∧
+      fr ≤ e.time ∧ e.time < to ∧ 0 < n) ∨
+  (∃ s, e.anchor = some s ∧
+      e.id ∈ (((S.shards s).log.drop (S.shards s).b) ++ (S.shards s).intents).map
+        Delta.idem) ∨
+  (∃ s lo hi i, e.anchor = some s ∧ Record.gap s lo hi ∈ recs ∧ lo ≤ i ∧ i < hi ∧
+      S.entryAt s i e.id ∧ bp e.tenant = false)
+
+/-- D13. `π_t(𝒜)`. -/
+def exportFor (t : TenantId) (recs : List Record) : List Record :=
+  recs.filter (fun r => r.tenant == t)
+
+end Kiseki.Theorem

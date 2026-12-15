@@ -318,6 +318,14 @@ adr-mirror: ## Gate: docs/decisions/adr/ is a byte-exact copy of the source
 	@# one decision, and nothing reported it. Fix with `make docs-sync`.
 	python3 verification/adr-mirror.py
 
+.PHONY: theorem-sync
+theorem-sync: ## Gate: every specs/theorem.md section-4 line has exactly one tagged Lean def
+	@# The clauses are stated twice -- in theorem.md section 4 and in
+	@# verification/theorem/TheoremClauses.lean. Each Lean def carries a
+	@# `-- spec:` tag holding its normalized section-4 line; a line with no tag,
+	@# a tag with no line, or a duplicate fails, so the two cannot drift.
+	python3 verification/theorem-sync.py
+
 .PHONY: adr-impl-refs
 adr-impl-refs: ## Gate: ADRs must not cite implementation that does not exist
 	@# ADRs name files, lines and symbols; code moves and the references
@@ -327,7 +335,7 @@ adr-impl-refs: ## Gate: ADRs must not cite implementation that does not exist
 	@# baselined entry that no longer misses also fails.
 	python3 verification/adr-impl-refs.py
 
-check: rust-fmt-check rust-clippy test-fast arch-check kernel-coverage invariant-attribution unit-source-integrity unbound-steps self-witnessing-steps adr-impl-refs adr-mirror ## Pre-commit (Tier 1 + lint + arch + kernel reachability + proof-claim honesty + proof-source integrity + BDD step reachability)
+check: rust-fmt-check rust-clippy test-fast arch-check kernel-coverage invariant-attribution unit-source-integrity unbound-steps self-witnessing-steps adr-impl-refs adr-mirror theorem-sync ## Pre-commit (Tier 1 + lint + arch + kernel reachability + proof-claim honesty + proof-source integrity + BDD step reachability)
 
 verify: check ## Alias for `check` — the pre-commit standard
 
