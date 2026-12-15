@@ -2902,3 +2902,197 @@ To retire a module, remove it from `verify.sh`, `AllProtocols.lean`, the README 
 - 180 of 215 are named by some `.lean` file. Before the review it was 202 of 211.
 - `I-TQ` and `I-DI` have no claim at all.
 - The 55 unclaimed IDs are 9 deliberately not mechanized, 4 from G34, and 42 dropped by the review.
+
+## Phase 23c — (N) symbolically, (P) stated, the theorem as one statement (2026-12-15, complete)
+
+**Spec decisions taken before any Lean (rule 1):** `theorem.md` §7 G36a–d.
+
+- D12 (a) now covers every plaintext length. It previously stopped short of
+  `I-T1`.
+- The client-edge exemption is now in the formula:
+  - D10's `keys(P)` includes authority;
+  - D11 adds `obs_P^{∖t}`;
+  - line 1 uses `obs_P^{∖t}`.
+- `β` now covers `I-CC12`'s cache wipe.
+- Ax-C now requires encrypted links, so `I-PN7`'s plaintext fallback is
+  outside the theorem.
+
+None of these weakens (N) as the prose meant it. Each makes the formula
+say what the prose already said, or names a mode the prose never covered.
+
+**Design of the symbolic layer (`TheoremCrypto.lean`), decided now:**
+
+- **Content is a separate layer.** The abstract model's `Delta` carries
+  no content. A `SecExec` adds four things to an `Exec`:
+  - the artifacts each principal can observe at each time, as symbolic
+    terms over plaintext *references*, tagged by location (device, wire,
+    edge, telemetry, audit, client cache);
+  - each principal's base key material;
+  - the content parameters `len`, `H`, `Hm`;
+  - the dedup policy.
+
+  A content assignment `C : PRef → Nat` instantiates the plaintexts.
+  `E ≈_t E'` is the same `SecExec` under two assignments that agree off
+  `t` and on D12 (a)–(c).
+- **Observation.** `view` opens a seal only under a key the principal
+  knows. Otherwise it shows (key name, nonce, length). Knowledge is the
+  base keys closed under unwrapping observed artifacts, to any depth.
+- **`≈_c`, read symbolically,** is equality up to renaming of
+  keyed-MAC values. The observations must be equal once MAC values are
+  erased, and the MAC values must have the same equality pattern. That
+  is the symbolic analogue of computational indistinguishability for
+  PRF outputs.
+- **Symbolic Ax-C is a hypothesis of the clause, never a Lean axiom.**
+  `H` and each `Hm t` are injective, which is collision resistance read
+  symbolically. One consequence: under (b), a default-dedup tenant's
+  chunk contents are fixed by their IDs. The symbolic (N) therefore
+  claims nothing about them, which is D12's own "confirm a candidate
+  plaintext".
+- **Not modelled, and stated in §8 as assumptions:**
+  - computational soundness of the symbolic reading;
+  - nonce uniqueness;
+  - timing.
+
+**Decisions taken while deriving (N), 2026-12-15:**
+
+- **Twelve lemmas derive (N) and the `π_adm` line.** They are
+  generated into `TheoremNLemmas.lean` by `gen_lemmas.py` from the
+  verbatim rows. Each reading is a placement rule.
+  - Where plaintext may lie, one location per row:
+    - device: `I-K1` (chunks) and `I-L7` (payloads);
+    - wire: `I-K2`;
+    - client edge: `I-Auth1`;
+    - telemetry: `I-WA5`;
+    - audit view: `I-A3`;
+    - another tenant's client cache: `I-T1`;
+    - the tenant's own cache after a shred: `I-CC12`.
+  - IDs follow the dedup policy: `I-K10`.
+  - Holding any of `t`'s keys means holding `t`'s authority: `I-T3`.
+  - `t`'s keys travel only wrapped by `t`'s keys: `I-K4`.
+  - `β` after a shred nobody holds `K_t`: `I-K15`.
+- **`I-A3` stays in row A** and is taken by both `clause_N` and
+  `clause_A_adm`. D11 lists logs among what `P` observes, so (N) cannot
+  hold unless the audit view confines plaintext. That gives `I-A3` a
+  second user; it does not change its role.
+- **`kiseki_safety` takes no `InF` hypothesis.** The derivation never
+  uses one: lemmas ⇒ clauses holds for every execution. The failure model
+  enters where the lemmas are discharged (`reference_lemmas`). Without
+  `InF` the statement is stronger, and the unused-variable linter would
+  reject the hypothesis anyway.
+
+**The two modules Phase 23b left waiting for (N):**
+
+- **`AdvisoryIsolation`: bridged, conditionally**
+  (`BridgeAdvisoryIsolation.lean`).
+  - `bridge_WA5` proves `I_WA5` from the module's I-WA11 theorems
+    (`admitted_request_has_only_admissible_fields`,
+    `no_key_material_or_payload_on_channel`). It holds only under
+    `TelemetryFromAdmitted`, which says every telemetry artifact is
+    built from a request the module admits.
+    - That hypothesis reads a *request* filter as governing
+      *responses*. It is stated, not derived.
+    - It is satisfiable (`wa5_witness` over `refS`). Without it a raw
+      payload reaches telemetry (`payload_kept_out_by_admission`).
+  - The telemetry conjuncts of `I_K4` and `I_K10` follow the same way.
+  - `module_P_iff_one_aux` reduces (P) to a single auxiliary trace for
+    the module's data path, using `advisory_failure_never_blocks` and
+    `advisory_failure_never_delays`. (P) is still not proved. The module's
+    I-WA2 functions ignore health by definition, so this is a fact about
+    the model, not about the code.
+  - Module theorems the security layer cannot use:
+    - I-WA3, I-WA4, I-WA9 and `unverified_owned_ref_rejected`: the
+      layer has no authorization, registration or ownership;
+    - `advisory_failure_never_reorders`: (P) does not observe order.
+  - Recorded departures from the spec rows; none contradicts a row:
+    - the module has no plaintext-chunk field;
+    - `admitRequest` filters every field, where I-WA11 restricts only
+      target fields;
+    - I-WA2 names three components, and the module models one health
+      value.
+
+- **`KeyEnvelopeSeparation`: bridged, conditionally**
+  (`BridgeKeyEnvelopeSeparation.lean`).
+  - `bridge_I_K1`, `bridge_I_L7` and `bridge_I_K2` follow from
+    `persisted_is_sealed_and_authenticated`,
+    `compaction_carries_payload_opaquely`,
+    `internal_wire_never_carries_plaintext` and
+    `internal_wire_refuses_unauthenticated`. They hold only under two
+    hypotheses:
+    - `ImagesAt`: device and wire artifacts are exactly the images of
+      `persist`, `compact` and internal `admitOnWire`;
+    - `KeyOfOwner`: a sealed payload is sealed under its owner's key.
+      That is `I-K3`'s content, assumed.
+  - `bridge_I_K4` follows from `emitted_log_has_no_key_material`, under
+    `Images`, which admits no wrapped key at all. So the bridge does not
+    show correct wrapping (`I-K3`, `I-K17`).
+  - `bridge_I_T3` follows from the key-group separation, under
+    `GroupCustody`. The module's contribution is close to definitional,
+    because `mayRead` is equality.
+  - `I_K1` and `I_L7` rest on one generic lemma and are not told apart.
+  - The module's own I-K4 theorem (`enforcement_is_payload_independent`)
+    reads I-K4 as payload-independent authorization. That is not the
+    placement lemma, and the bridge does not use it.
+  - Non-vacuity: `witness` gives four artifacts over `execW`, and two
+    tests show the module's gates bite.
+- **The review of this bridge found an ADR-layer defect:**
+  `specs/escalations/2026-12-15-tenant-kek-wraps-no-secret.md`.
+  - ADR-003 derives every DEK from the system master key alone. The
+    tenant KEK wraps only `(epoch, chunk_id)`, which is not secret.
+  - That contradicts the Confirmed `I-K3`, `I-K4` and `I-K5`, and both
+    lines of (N).
+  - Specs win, so neither the theorem nor any invariant changes. The
+    lemmas, and `KeyOfOwner`, fail for the design ADR-003 describes, so
+    `kiseki_safety` does not cover it.
+- With these two bridged, **all 10 remaining protocol modules are
+  bridged**, and 4 were retired in Phase 23b. 40 bridge theorems are
+  replayed.
+
+**Result.** `kiseki_safety` (`TheoremMain.lean`) derives
+T∧O∧D∧R∧I∧N∧A, plus `π_adm`, from 44 lemma hypotheses under symbolic
+Ax-C. `reference_satisfies_all` shows some execution in F meets every
+hypothesis. (P) is stated (`TheoremProgress.lean`) and not proved. The
+theorem's own §8 now separates proven, assumed and stated.
+
+**Gate change.** `theorem-sync` now runs with `--final` in the Makefile
+and in `formal-verification.yml`, so a deferred §4 line fails the build.
+
+**Checks run (2026-12-15):**
+
+- `make verify-lean`: exit 0.
+  - Anneal 24/24.
+  - Audited 120 declarations: 0 `sorryAx`, axioms within {propext,
+    Quot.sound}.
+  - The nanoda replay passed.
+  - The run rewrote the receipts' capture fields only. They were restored
+    with `git checkout`.
+- The nine Python gates pass:
+  - kernel-coverage: 119/145;
+  - invariant-attribution: 173 supported / 0 / 0 across 34 rows;
+  - unit-source-integrity: 24/24;
+  - unbound-steps: 1877, at the ceiling;
+  - self-witnessing-steps: 0;
+  - adr-impl-refs: OK;
+  - adr-mirror: OK;
+  - theorem-sync `--final`: 23 of 23 lines, 0 deferred;
+  - lemma-index: 44 lemmas, 58 clause uses, 73 refinements.
+- `gen_lemmas --check`: 44 lemmas.
+- mdbook builds (exit 0).
+- Negative tests. Each edit was reverted after it was seen to fail:
+  - dropping the (N) line-1 tag fails theorem-sync, and so does dropping
+    the `π_adm` tag;
+  - `clause_N` without `I_K15` fails lemma-index;
+  - moving I-K15 from N to Π fails lemma-index on the role itself, not
+    only on the counts;
+  - a drifted I-K15 row fails `gen_lemmas --check`.
+- Coverage:
+  - 156 of 215 invariants are claimed (160 before), and 180 are named;
+  - families: 0 full, 20 partial, 2 with no claim (I-TQ, I-DI).
+- **Not run:** the Rust targets of `make check`. No Rust changed, and
+  nothing under `crates/` was read or edited.
+
+**Left undone, and owed:**
+
+- (P)'s proof, and the 23 progress lemmas as hypotheses.
+- Computational soundness of the symbolic reading.
+- Enforcement of every lemma.
+- The ADR-003 escalation.

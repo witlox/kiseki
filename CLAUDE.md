@@ -13,30 +13,37 @@ Formal verification (`verification/`, `make verify-lean`) has three parts.
 - **10 mechanized Lean 4.35.0 protocol modules** have **71** constructive
   theorems replayed through `nanoda_bin`. Four more were retired on
   2026-12-15.
-- **The mechanized theorem** (`verification/theorem/`, 21 modules) has **4**
-  replayed theorems plus **25** replayed bridge theorems:
-  - (T)(O)(D)(R)(I)(A) are stated in Lean, jointly satisfiable on every
-    execution in F (non-vacuously), and **derived from 32 lemma
-    hypotheses** (Phases 23a and 23b).
-  - (N) and (P) are not yet proven. See `specs/theorem.md` §8.
+- **The mechanized theorem** (`verification/theorem/`, 29 modules) has **9**
+  replayed theorems plus **40** replayed bridge theorems:
+  - `kiseki_safety` proves T∧O∧D∧R∧I∧N∧A, plus (A)'s `π_adm` line, from 44
+    lemma hypotheses: 32 for (T)–(A) and 12 for (N) and `π_adm`. (N) is
+    proven symbolically, under symbolic Ax-C as a hypothesis.
+  - `reference_satisfies_all` shows some execution in F meets every
+    hypothesis, non-vacuously.
+  - (P) is stated and **not proved**.
+  - Assumed, not proved: the lemmas themselves, computational soundness of
+    the symbolic reading, nonce uniqueness, and no timing channel. See
+    `specs/theorem.md` §8.
 
 `verification/verify.sh` `REPLAY_DECLS` is the single source of all these
-figures. It has 100 entries; the `Kiseki.Theorem.*` ones are the theorem's
+figures. It has 120 entries; the `Kiseki.Theorem.*` ones are the theorem's
 and the bridges'. Derive the figures from the array, not from this
 paragraph. See `docs/architecture/formal-verification.md`.
 
-**Each protocol module was bridged to the theorem or retired (Phase 23b,
-2026-12-15).** A bridge maps the module's model into the abstract one and
-proves an abstract lemma *from the module's own theorems*. Eight modules
-are bridged, four are retired, and `KeyEnvelopeSeparation` and
-`AdvisoryIsolation` wait for (N).
+**Each protocol module was bridged to the theorem or retired (Phases 23b
+and 23c, 2026-12-15).** A bridge maps the module's model into the abstract
+one and proves an abstract lemma *from the module's own theorems*. All ten
+surviving modules are bridged, most conditionally, and four are retired.
 - Claims a module's theorems do not support were dropped from its README
   row.
 - Bridges that contradicted the spec produced G35a–c rather than a weaker
   proof. G35c amends I-CP6 against ADR-040; see
   `specs/escalations/2026-12-15-hydrator-exhausted-retries-advances-past-an-acked-write.md`.
+- Stating (N) found G36a–d. The `KeyEnvelopeSeparation` bridge review
+  found that ADR-003's tenant KEK wraps no secret, so crypto-shred cannot
+  hold; see `specs/escalations/2026-12-15-tenant-kek-wraps-no-secret.md`.
 - Per-module verdicts are in `specs/implementation/enforcement-parity.md`
-  Phase 23b.
+  Phases 23b and 23c.
 - No module is bound to production Rust. A bridge makes a module
   Specified-and-Proven against the theorem, never Enforced.
 
@@ -45,29 +52,32 @@ verification/invariant-attribution.py --coverage` computes both and
 excludes `verification/theorem/` by rule: a lemma hypothesis that names an
 ID assumes the invariant, it does not prove it.
 
-- **160 of 215 invariants are claimed** by a README row that the
+- **156 of 215 invariants are claimed** by a README row that the
   attribution gate checks.
 - **180 of 215 are named** by some `.lean` file. This includes docstring
   mentions whose claims the review dropped.
 
 Before the bridge review the figures were 201 claimed and 202 of 211 named.
 The drop is the review working: retired modules, plus claims no theorem
-supported. It is not lost proof. The 55 unclaimed IDs are:
+supported. It is not lost proof. The 59 unclaimed IDs are:
 
 - 9 deliberately not mechanized: `I-Auth2`, `I-FUSE-5`, `I-FUSE-6`,
   `I-K11`, `I-K13`, `I-NG27`, `I-O3`, `I-O4`, `I-O7`.
   `verification/README.md` §"Invariants deliberately not mechanized" gives
   the reason per ID.
 - The 4 G34 invariants, which are named only as lemma hypotheses.
-- 42 dropped by the review. `I-TQ` and `I-DI` now have no claim at all.
+- 46 dropped by the review: 42 in Phase 23b, plus `I-X1`, `I-K3`,
+  `I-WA4` and `I-CC2` in Phase 23c. `I-TQ` and `I-DI` now have no claim
+  at all.
 
 **Neither figure is proof depth or enforcement.**
 
 **Do not lead with the family figure.** It went complete → incomplete →
-complete inside 2026-12-14 without the proofs underneath changing. Today 3
-of 22 families are fully claimed and 17 partly.
+complete inside 2026-12-14 without the proofs underneath changing. Today 0
+of 22 families are fully claimed and 20 partly. Phase 23c's trims took X,
+WA and CC from full to partial.
 
-The gate, `verification/invariant-attribution.py`, reports **180 claims
+The gate, `verification/invariant-attribution.py`, reports **173 claims
 supported, 0 unsupported, 0 allowlisted** across 34 rows. It was 228
 across 38 rows before the review.
 
@@ -181,7 +191,7 @@ today — is parity between Specified, Proven and Enforced: every proven
 rule with a live production caller and a falsifiable test, every
 specified invariant either enforced or explicitly marked unbuilt, and
 gates that cannot go green without having run. Read it for what was
-decided and what is in flight; read `specs/escalations/` (27 files; 15 open as of 2026-12-15) for
+decided and what is in flight; read `specs/escalations/` (29 files as of 2026-12-15; read each Status line, the formats vary) for
 what is known broken. `specs/architecture/build-phases.md` itself stops
 at Phase 16.
 
@@ -230,9 +240,9 @@ Diamond workflow via `.claude/CLAUDE.md`. Role definitions in `.claude/roles/`.
 3. `specs/theorem.md` — the one theorem everything else serves:
    definitions, axioms (the failure model), seven safety clauses plus
    progress, and a lemma index giving every invariant exactly one role
-   (78 safety lemmas, 23 progress, 9 corollaries, 46 refinements, 59 policy
+   (44 safety lemmas, 23 progress, 9 corollaries, 73 refinements, 66 policy
    obligations). Read it before the invariants; an invariant that
-   contradicts a clause is wrong. (T)–(A) are mechanized and derived from the lemmas; (N) and (P) are not yet.
+   contradicts a clause is wrong. The safety clauses (T)–(A), (N) included, are mechanized and derived from the lemmas; (P) is stated, not proved.
 4. `specs/invariants.md` — 215 invariants across 22 families (the lemmas)
 5. `specs/architecture/module-graph.md` — crate/package structure
 6. `specs/architecture/api-contracts.md` — per-context interfaces
