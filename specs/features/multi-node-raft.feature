@@ -431,6 +431,16 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And the leader's fabric_quorum_lost_total ticked at least 1
     And all nodes' incoming fabric is allowed
 
+  # I-CS1 falsifier: the intent-path twin of D-5. The chunk fabric stays
+  # open, so the chunk quorum (I-L5) is met; only the intent quorum can
+  # refuse. Uses the test-only `POST /admin/test/intent/deny-incoming/{0|1}`.
+  @integration @multi-node @cross-node @lemma:I-CS1
+  Scenario: Write is not acknowledged without a 2-of-3 intent quorum (I-CS1)
+    Given a 3-node kiseki cluster
+    And the two non-leader nodes have their incoming intents denied
+    Then a 1MB S3 PUT to the leader fails with intent quorum lost
+    And all nodes' incoming intents are allowed
+
   # Promoted to @integration. Now reproducible: `write_chunk`
   # early-exits on `min_acks` (the slow peer's PutFragment is
   # still in flight when PUT returns success), so a follower can

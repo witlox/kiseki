@@ -4347,6 +4347,21 @@ the intents". So a bridge from `acks >= min_acks` would only restate its
 own hypothesis, the reason `I-K6` was deferred. Making the count a
 theorem-level fact is a model change, and was not taken.
 
+**`I-CS1` on its own point (same day).**
+- New test knob: `POST /admin/test/intent/deny-incoming/{0|1}`, behind
+  the server's existing test-knob gate. A node with it set answers every
+  incoming `intent_put` batch with `false` per intent.
+- New scenario: "Write is not acknowledged without a 2-of-3 intent
+  quorum", tagged `@lemma:I-CS1`. It denies intents on both followers
+  and leaves the chunk fabric open. Its PUT step requires `intent quorum`
+  in the error, so a chunk-side refusal cannot pass it.
+- Baseline on the real code: 1 scenario, 6 steps passed.
+- `verification/mutants/I-CS1.patch` makes the coalescer's shortfall
+  branch ack. `run-mutant.sh I-CS1`: KILLED (the PUT returned 200).
+- **Verdict: WIRED, decoupled-ack half.** The POSIX synchronous emit and
+  POSIX read-after-sync, the lemma's second conjunct, have no tagged
+  scenario.
+
 ### Step 0: split-execution trade-off (2026-12-15)
 
 The evaluation is in the escalation

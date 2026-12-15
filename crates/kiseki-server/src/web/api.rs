@@ -206,6 +206,7 @@ pub fn ui_router(state: UiState, auth: AuthConfig) -> Router {
         // deterministic fault injection without iptables/netfilter:
         //   POST /admin/test/fabric/slow-ms/{ms}     — set per-RPC sleep on incoming PutFragment
         //   POST /admin/test/fabric/deny-incoming/{0|1}  — refuse all incoming PutFragment
+        //   POST /admin/test/intent/deny-incoming/{0|1}  — refuse all incoming intent_put
         //   DELETE /admin/test/chunk/{id}/fragment/{idx} — drop a single
         //                                                  local fragment file
         //   POST /admin/test/shard/{id}/advance-watermark/{pos} — drive the
@@ -217,6 +218,10 @@ pub fn ui_router(state: UiState, auth: AuthConfig) -> Router {
         .route(
             "/admin/test/fabric/deny-incoming/{enabled}",
             post(admin_test_fabric_deny),
+        )
+        .route(
+            "/admin/test/intent/deny-incoming/{enabled}",
+            post(admin_test_intent_deny),
         )
         .route(
             "/admin/test/chunk/{chunk_id}/fragment/{fragment_index}",
@@ -955,6 +960,20 @@ async fn admin_test_fabric_deny(
     (
         axum::http::StatusCode::OK,
         axum::Json(serde_json::json!({ "fabric_deny_incoming": deny })),
+    )
+}
+
+async fn admin_test_intent_deny(
+    axum::extract::Path(enabled): axum::extract::Path<u8>,
+) -> impl IntoResponse {
+    if !test_knobs_enabled() {
+        return test_knobs_disabled_response();
+    }
+    let deny = enabled != 0;
+    kiseki_log::intent_sync::set_intent_put_deny_incoming(deny);
+    (
+        axum::http::StatusCode::OK,
+        axum::Json(serde_json::json!({ "intent_deny_incoming": deny })),
     )
 }
 

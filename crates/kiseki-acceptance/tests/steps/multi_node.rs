@@ -1634,6 +1634,79 @@ async fn then_all_fabric_allowed(w: &mut KisekiWorld) {
     }
 }
 
+/// I-CS1: deny incoming `intent_put` on the two non-leader nodes, the
+/// intent-path twin of D-5's fabric deny. The chunk fabric stays open, so
+/// the chunk quorum (I-L5) is met and only the intent quorum can refuse.
+#[given("the two non-leader nodes have their incoming intents denied")]
+async fn given_non_leader_intents_denied(w: &mut KisekiWorld) {
+    let followers: Vec<u64> = {
+        let guard = cluster(w);
+        let any = guard.nodes().next().expect("at least one node");
+        let leader = leader_id_via(any)
+            .await
+            .expect("leader_id from /admin/cluster/info");
+        guard
+            .nodes()
+            .map(|n| n.node_id)
+            .filter(|id| *id != leader)
+            .collect()
+    };
+    for id in &followers {
+        set_node_intent_deny(w, *id, true).await;
+    }
+}
+
+/// I-CS1 cleanup: re-allow every node's incoming `intent_put`.
+#[then("all nodes' incoming intents are allowed")]
+async fn then_all_intents_allowed(w: &mut KisekiWorld) {
+    let ids: Vec<u64> = {
+        let guard = cluster(w);
+        guard.nodes().map(|n| n.node_id).collect()
+    };
+    for id in ids {
+        set_node_intent_deny(w, id, false).await;
+    }
+}
+
+/// I-CS1: the PUT must be refused by the INTENT quorum, not the chunk
+/// quorum. The gateway reports an intent shortfall as `intent quorum: …`
+/// (`mem_gateway.rs`, decoupled-ack path), so a chunk-side `quorum lost`
+/// cannot satisfy this step.
+#[then(regex = r"^a (\d+)MB S3 PUT to the leader fails with intent quorum lost$")]
+async fn then_put_to_leader_fails_intent_quorum_lost(w: &mut KisekiWorld, mb: usize) {
+    let body = vec![0u8; mb * ONE_MEBIBYTE];
+    let bucket = w
+        .cluster
+        .bucket
+        .clone()
+        .unwrap_or_else(|| "default".to_owned());
+    let key = format!("bdd-intent-quorum-lost-{}", uuid::Uuid::new_v4().simple());
+    let guard = cluster(w);
+    let any = guard.nodes().next().expect("at least one node");
+    let lid = leader_id_via(any)
+        .await
+        .expect("leader_id from /admin/cluster/info");
+    let leader = guard.node(lid);
+    let url = format!("{}/{bucket}/{key}", leader.s3_base);
+    let resp = leader
+        .http
+        .put(&url)
+        .body(body)
+        .send()
+        .await
+        .expect("HTTP PUT to leader failed at transport layer");
+    let status = resp.status();
+    let body_txt = resp.text().await.unwrap_or_default();
+    assert!(
+        !status.is_success()
+            && body_txt.contains("intent quorum")
+            && body_txt.contains("quorum lost"),
+        "direct S3 PUT to the leader (node-{lid}) returned {status} body={body_txt:?}; \
+         wanted 5xx with `intent quorum` and `quorum lost` — the write must not be \
+         acknowledged when neither peer accepts the intent (I-CS1)",
+    );
+}
+
 /// Drops every local fragment of the most-recently-written chunk
 /// on `node_id` via the test-only `DELETE
 /// /admin/test/chunk/{id}/fragment/{idx}` endpoint. Discovers the
@@ -1777,6 +1850,25 @@ async fn set_node_fabric_deny(w: &mut KisekiWorld, node_id: u64, deny: bool) {
     assert!(
         resp.status().is_success(),
         "set fabric deny={deny} on node-{node_id}: {}",
+        resp.status(),
+    );
+}
+
+/// Toggle the test-only `intent_put` deny knob on `node_id`.
+async fn set_node_intent_deny(w: &mut KisekiWorld, node_id: u64, deny: bool) {
+    let guard = cluster(w);
+    let node = guard.node(node_id);
+    let flag = if deny { "1" } else { "0" };
+    let url = node.admin_url(&format!("admin/test/intent/deny-incoming/{flag}"));
+    let resp = node
+        .http
+        .post(&url)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("POST {url}: {e}"));
+    assert!(
+        resp.status().is_success(),
+        "set intent deny={deny} on node-{node_id}: {}",
         resp.status(),
     );
 }
