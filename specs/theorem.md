@@ -380,7 +380,7 @@ The counts below are derived from this table, not maintained separately.
 | **A** | I-A1, I-A2, I-A3, I-A6, I-A7, I-T4c, I-D2, I-N6, I-NG7, I-NG23, I-WA8 | 11 |
 | **P** | I-L6, I-K12, I-K18, I-O1, I-O9, I-N2, I-N7, I-WA2, I-SE6, I-SF7, I-PN5, I-PN9, I-CC9, I-NG8, I-NG11, I-NG14, I-NG28, I-FUSE-1, I-FUSE-2, I-FUSE-3, I-FUSE-4, I-FUSE-7, I-FUSE-8 | 23 |
 | **C** | I-L8, I-NG4, I-K5, I-K11, I-CS3, I-WA1, I-WA9, I-PN2, I-CC8 | 9 |
-| **ρ** | I-L9→I-L3, I-CP1→I-X3, I-CP2→I-X3, I-CP3→I-X3, I-CP6→I-X3, I-CP9→I-V2, I-SF5→I-N3, I-NG22→I-V2, I-O5→I-L14, I-T5→I-L1, I-T7→I-L1, I-NG5→I-L16, I-NG10→I-L1, I-NG12→I-L1, I-NG18→I-L16, I-NG24→I-L16, I-C1→I-L5, I-C8→I-L5, I-D1→I-L5, I-D4→I-L5, I-D5→I-L5, I-N4→I-N3, I-N5→I-N3, I-SF3→I-N3, I-SE1→I-L5, I-SE2→I-L5, I-SE4→I-L5, I-CP-Move→I-X3, I-CP4→I-V2, I-CP5→I-V2, I-CP5b→I-V2, I-NG2→I-V2, I-NG3→I-CS1, I-NG6a→I-V2, I-NG6b→I-V2, I-NG16→I-V2, I-CC1→I-V2, I-CC3→I-CS2, I-CC5→I-CS2, I-CC6→I-CS2, I-CC7→I-V2, I-CC11→I-V2, I-CC13→I-V2, I-O8→I-CS1, I-SE3→I-C2, I-A4→I-L4 | 46 |
+| **ρ** | I-L9→I-L3, I-CP1→I-X3, I-CP2→I-X3, I-CP3→I-X3, I-CP6→I-X3, I-CP9→I-V2, I-SF5→I-N3, I-NG22→I-V2, I-O5→I-L14, I-T5→I-L1, I-T7→I-L1, I-NG5→I-L16, I-NG10→I-L1, I-NG12→I-L1, I-NG18→I-L16, I-NG24→I-L16, I-C1→I-L5, I-C8→I-L5, I-D1→I-L5, I-D4→I-L5, I-D5→I-L5, I-N4→I-N3, I-N5→I-N3, I-SF3→I-N3, I-SE1→I-C2, I-SE2→I-C2, I-SE4→I-C2, I-CP-Move→I-X3, I-CP4→I-V2, I-CP5→I-V2, I-CP5b→I-V2, I-NG2→I-V2, I-NG3→I-V5, I-NG6a→I-V2, I-NG6b→I-V2, I-NG16→I-V2, I-CC1→I-V2, I-CC3→I-CS2, I-CC5→I-CS2, I-CC6→I-CS2, I-CC7→I-V2, I-CC11→I-V2, I-CC13→I-V2, I-O8→I-CS1, I-SE3→I-C2, I-A4→I-L4 | 46 |
 | **Π** | I-L10, I-L11, I-L12, I-L13, I-C3, I-C5, I-D3, I-T2, I-O4, I-O6, I-O7, I-K20, I-Auth2, I-N1, I-WA7, I-WA12, I-WA13, I-WA16, I-WA17, I-WA18, I-WA19, I-SF1, I-SF2, I-SF4, I-SF8, I-CC10, I-PN4, I-PN6, I-PN8, I-NG9, I-NG13, I-NG19, I-NG27, I-FUSE-5, I-FUSE-6, I-TQ1, I-TQ2, I-TQ3, I-TQ4, I-SE5, I-DI1, I-DI2, I-DI3, I-DI4, I-DI5, I-DI6, I-DI7, I-DI8, I-DI9, I-DI10, I-DI12, I-DI13, I-C4, I-C6, I-C7, I-DI11, I-T6, I-SF6, I-A5 | 59 |
 <!-- lemma-index:end -->
 
@@ -616,6 +616,28 @@ The table also changed in bulk:
   `I-A5`. `I-A5` is a *permission* (the safety valve), and a permission
   is never a lemma.
 
+### G35 — found by bridging the protocol modules (Phase 23b, same day)
+
+These came from mapping each protocol module into the abstract model
+(§8). A bridge that has to contradict the spec to go through shows the
+spec, the lemma index or the module is wrong, and the finding names
+which one.
+
+| # | Where | Defect | Fix |
+|---|---|---|---|
+| G35a | §5 ρ, `I-NG3` | It refined `I-CS1`. But `I-CS1` puts native on the asynchronous object surface (ADR-047 §F-3), so its POSIX visibility line does not apply to native reads at all. Mapping native reads to POSIX made the module falsify `I-CS1` for a second client, which `I-NG3` explicitly permits | `I-NG3→I-V5`: the same-client fsync floor is a presented-perspective floor, with the fsync lsn as the presented sequence |
+| G35b | §5 ρ, `I-SE1`, `I-SE2`, `I-SE4` | They refined `I-L5`. Under ADR-048 rev 2 and C9 a compactor step never creates a reference, so `I-L5`'s step conjunct holds for any compactor. What the slab rules prevent is a *referenced* chunk losing durability | `→I-C2` |
+| G35c | `I-CP6` | It copied ADR-040: after the retry budget, a *transient* skip is promoted to permanent and the hydrator advances. A transient delta is not structurally un-applyable, so D1 does not make it the identity. Advancing leaves the store differing from `κ_b` when the dependency arrives, which breaks (T)'s refinement line, and once pruned the acknowledged write is lost (`I-CS1`) | `I-CP6` amended: alarm and keep retrying, never advance. ADR-040 is the wrong layer: `specs/escalations/2026-12-15-hydrator-exhausted-retries-advances-past-an-acked-write.md` |
+
+Bridging also found Lean defects. They are recorded in
+`enforcement-parity.md` Phase 23b, and none is a spec change:
+
+- `I_NG23` required route (a) for renewals, although `I-NG23` and the
+  E_sec table allow (b).
+- `NativeGatewaySemantics` still proved that proto-boundary rejections
+  are not audited, against the current `I-NG7`.
+- Several modules claimed IDs their theorems do not support.
+
 ## 8. Mechanization
 
 **Mechanization is in progress (Phase 23).** For (T)(O)(D)(R)(I)(A), three
@@ -631,10 +653,12 @@ derivation from the lemmas. (N) and (P) are not yet.
 | Non-vacuity | **Proven**: some such execution acknowledges a write, answers a read with it, prunes past a stalled audit consumer and records the gap, pins, splits a shard and destroys a tenant key (`witness`) | `TheoremWitness.lean` |
 | Derivation: the §5 safety lemmas imply (T)(O)(D)(R)(I)(A) | **Proven**, for every execution, not only the reference's (`safety_from_lemmas`). Each clause's proof takes exactly the lemmas of its §5 row as hypotheses. Each lemma is a Lean `Prop` whose docstring is its `invariants.md` row, generated so it cannot drift (`gen_lemmas.py --check`) | `TheoremLemmas.lean`, `TheoremDerivation.lean` |
 | The lemmas are jointly satisfiable | **Proven**: the reference system satisfies all 32 (`reference_lemmas`), so the derivation is not vacuous | `TheoremRefLemmas.lean` |
+| Protocol modules support the lemmas | **Proven for 8 of 14 modules** (25 bridge theorems). A bridge maps a module's model into this one and proves an abstract lemma, or a named conjunct of one, *from the module's own theorems*. Several are conditional on stated hypotheses. 4 modules were retired, and 2 wait for (N) | `verification/theorem/Bridge*.lean`; per-module verdicts in `enforcement-parity.md` Phase 23b |
 | (N), (P) | Not yet (Phase C) | — |
 
-All four proved theorems use only `propext` and `Quot.sound` and pass
-the independent `nanoda_bin` replay in `verify.sh`.
+Every proved theorem uses only `propext` and `Quot.sound` and passes the
+independent `nanoda_bin` replay in `verify.sh`. That is 4 for the theorem
+and 25 for the bridges.
 
 What the derivation does and does not say:
 
@@ -646,11 +670,14 @@ What the derivation does and does not say:
   restatement, as for (T) refinement, (D) decryptability and (I) prune.
   The latter still fix which ID carries which line. They do not show that
   the line follows from something weaker.
-- The audit log in the model records each event at the step that produces
-  it, so (A)'s routes (b), (c) and (d) are never needed and not exercised.
-- ρ invariants are not proven to refine the lemma they name. That
-  refinement is the bridge work Phase 23b's module review does for the
-  protocol modules, and nothing does it for the rest.
+- The reference system records each event at the step that produces it,
+  so (A)'s routes (b), (c) and (d) are never exercised.
+  - The derivation does carry route (b), because `I_NG23` lets lease
+    renewals be aggregated.
+  - Routes (c) and (d) appear in no lemma.
+- ρ invariants are not proven to refine the lemma they name, with one
+  exception: where a bridge supports one, it does so through a module, a
+  map and stated hypotheses, and the bridge says which.
 
 What satisfiability does and does not say:
 
@@ -676,16 +703,27 @@ What exists outside `verification/theorem/` is weaker in specific ways:
 - The 24 Anneal units (`verification/inplace_*`) prove per-function
   contracts against production MIR. Each supports some lemma; none
   states a clause.
-- The protocol modules (`verification/protocols/`) prove lemma-level
-  statements over models that are connected neither to each other, nor
-  to the code, nor to this theorem. Some cannot express its gaps:
-  `HydratorCompactionGap.lean`'s `replayPrefix` takes an immutable
-  `fullLog`, so G1 is unstatable in it.
+- The protocol modules (`verification/protocols/`) prove statements over
+  their own small models, and none is connected to the code.
+  - Phase 23b connected eight of them to this theorem by bridges, and
+    each bridge supports a named abstract lemma.
+  - Where a module claimed an ID that its theorems do not support, the
+    claim was dropped. A bridge proof that contradicted the spec produced
+    a finding (G35) instead.
+  - Four modules were retired: `BlockJournalCrash`,
+    `TierQuotaAccounting`, `DeviceInventoryBudgets` and
+    `AuditOrderingAndAvailability`. No honest map existed, or the module
+    had no non-vacuous decision to guard a step with.
+  - `HydratorCompactionGap`'s immutable `fullLog` turned out to be the
+    ghost log of D2, so it bridges to `I_X3`. It still has no boundary
+    `b`, so it cannot support `I-V1`.
 - G7, G10 and G11 are the kind of error a mechanized statement catches
   at once: a false equality, an unsatisfiable conjunction between two
   lines, and a progress claim with no synchrony hypothesis.
-- "202 of 211 invariants named by a `.lean` file" counts lemmas that are
-  mentioned, not clauses that are proven.
+- "160 of 215 invariants claimed by a gated row" (180 named by some
+  `.lean` file) counts lemmas that are mentioned, not clauses that are
+  proven. Before the bridge review it was 202 of 211 named, and part of
+  that came from claims the modules did not support.
 
 The target remains one statement: clauses (T)–(A) and (P) over the
 abstract model with Ax-F explicit, plus a proof that the §5 lemmas imply

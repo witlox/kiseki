@@ -2,68 +2,85 @@
 
 Distributed storage system for HPC/AI workloads. 22 production Rust
 crates (+ 2 test-only crates: `kiseki-acceptance`, `kiseki-profile`),
-52 ADRs (51 Accepted, 0 Proposed, 1 Rejected — ADR-046; the last eight Proposed ADRs were settled against `specs/theorem.md` 2026-12-15, all accepted, five after amendment), 211
-invariants across 22 families (counts re-measured 2026-12-14 after promoting 26 ADR-only IDs; other counts 2026-12-13).
+52 ADRs (51 Accepted, 0 Proposed, 1 Rejected — ADR-046; the last eight Proposed ADRs were settled against `specs/theorem.md` 2026-12-15, all accepted, five after amendment), 215
+invariants across 22 families (the four newest added 2026-12-15 by `theorem.md` G34; other counts 2026-12-13).
 
-Formal verification (`verification/`, `make verify-lean`): 24 in-place
-Anneal (`cargo-anneal v0.2.0-alpha.17`) MIR units verifying 153 live
-production Rust functions (`0` duplicated `.rs` files in `verification/`,
-`0 sorry`, `taint_reasons: []`) + **14** mechanized Lean 4.35.0 distributed
-protocol and crash-recovery modules (**93** constructive theorems replayed
-through `nanoda_bin`) + the **mechanized theorem** (`verification/theorem/`,
-9 modules, **2** replayed theorems: (T)(O)(D)(R)(I)(A) are jointly
-satisfiable on every execution in F, and non-vacuously so — Phase 23a;
-derivation from the lemmas, (N) and (P) are not yet proven, see
-`specs/theorem.md` §8). `verification/verify.sh` `REPLAY_DECLS` is the
-single source of both figures (95 entries, `Kiseki.Theorem.*` the theorem's)
-— derive them from the array, not from this line.
-See `docs/architecture/formal-verification.md`.
+Formal verification (`verification/`, `make verify-lean`) has three parts.
 
-**Per-invariant Lean coverage is 202 of 211** (re-measured 2026-12-14). It
-was **151 of 211** that morning: 60 invariants were named by no `.lean` file
-at all, concentrated in `I-NG` (13), `I-K` (12), `I-O` and `I-WA` (5 each).
-Modules 9-14 closed 51 of those. The remaining **9** are deliberately not
-mechanized — `I-Auth2`, `I-FUSE-5`, `I-FUSE-6`, `I-K11`, `I-K13`, `I-NG27`,
-`I-O3`, `I-O4`, `I-O7` — because each is an optionality statement, a Rust
-trait bound, a PKI/deployment topology, an architectural layering claim, a
-trust-domain classification, a deferred mechanism, or OS-level monitoring.
-`verification/README.md` §"Invariants deliberately not mechanized" gives the
-reason per ID. **Do not read "202 of 211" as "9 proofs outstanding"**, and do
-not read it as enforcement: it counts invariants whose ID a `.lean` file
-names.
+- **24 in-place Anneal units** (`cargo-anneal v0.2.0-alpha.17`) verify 153
+  live production Rust functions against MIR: `0` duplicated `.rs` files in
+  `verification/`, `0 sorry`, `taint_reasons: []`.
+- **10 mechanized Lean 4.35.0 protocol modules** have **71** constructive
+  theorems replayed through `nanoda_bin`. Four more were retired on
+  2026-12-15.
+- **The mechanized theorem** (`verification/theorem/`, 21 modules) has **4**
+  replayed theorems plus **25** replayed bridge theorems:
+  - (T)(O)(D)(R)(I)(A) are stated in Lean, jointly satisfiable on every
+    execution in F (non-vacuously), and **derived from 32 lemma
+    hypotheses** (Phases 23a and 23b).
+  - (N) and (P) are not yet proven. See `specs/theorem.md` §8.
 
-Modules 6-14 are **weaker evidence than modules 1-5** and say so in their own
-headers: no Anneal unit binds any of them to production Rust, and modules 6-8
-additionally rest on ADRs (045, 048, 049) that were `Proposed` until
-2026-12-15 and are now Accepted — accepted, not built: 048 at a rev 2 that
-changes the design its module models. They prove the specified rules only —
-Specified-and-Proven, never Enforced.
+`verification/verify.sh` `REPLAY_DECLS` is the single source of all these
+figures. It has 100 entries; the `Kiseki.Theorem.*` ones are the theorem's
+and the bridges'. Derive the figures from the array, not from this
+paragraph. See `docs/architecture/formal-verification.md`.
 
-The attribution gate was also fixed that day. It read `cells[3]` for every
-README row, which is the claims column for a 24-unit row but the **trailing
-empty cell** for a protocol row — so all five protocol modules contributed
-zero claims while still counting as scanned rows, and the sweep read as
-perfect because it had nothing to check. Supported claims went 130 → 178 on
-the fix plus modules 6-8, and → **228 across 38 rows** with modules 9-14.
-This is the same lesson as the `I-FUSE-n` regex gap below, one level in:
-**a row whose claims cannot be located is not a row that passed.** The
-residual weakness is unfixed — a protocol row's haystack is its own `.lean`
-file, so those claims are self-witnessing.
+**Each protocol module was bridged to the theorem or retired (Phase 23b,
+2026-12-15).** A bridge maps the module's model into the abstract one and
+proves an abstract lemma *from the module's own theorems*. Eight modules
+are bridged, four are retired, and `KeyEnvelopeSeparation` and
+`AdvisoryIsolation` wait for (N).
+- Claims a module's theorems do not support were dropped from its README
+  row.
+- Bridges that contradicted the spec produced G35a–c rather than a weaker
+  proof. G35c amends I-CP6 against ADR-040; see
+  `specs/escalations/2026-12-15-hydrator-exhausted-retries-advances-past-an-acked-write.md`.
+- Per-module verdicts are in `specs/implementation/enforcement-parity.md`
+  Phase 23b.
+- No module is bound to production Rust. A bridge makes a module
+  Specified-and-Proven against the theorem, never Enforced.
 
-**The family figure moved twice on 2026-12-14; quote the per-invariant one
-instead.** "Covers all 19 invariant families" was true on 2026-12-13.
-Promoting 26 ADR-only IDs took the catalogue to **22** families, making it
-19 of 22. Modules 6-14 then gave every family coverage, so the family figure
-is now **22 of 22** — which is precisely why it is a bad number to lead with:
-it went from complete to incomplete to complete again without the proofs
-underneath it changing character.
+**Lean coverage has two figures. Quote the claimed one.** `python3
+verification/invariant-attribution.py --coverage` computes both and
+excludes `verification/theorem/` by rule: a lemma hypothesis that names an
+ID assumes the invariant, it does not prove it.
 
-Use the per-invariant figure, which is harder to satisfy trivially:
-**202 of 211 invariants named by some `.lean` file; 17 of 22 families
-fully covered, 5 partial** — `I-NG` 29/30, `I-K` 18/20, `I-FUSE` 6/8,
-`I-O` 6/9, `I-Auth` 3/4. Gated by `verification/invariant-attribution.py`,
-which reports **228 claims supported, 0 unsupported, 0 allowlisted** across
-38 rows.
+- **160 of 215 invariants are claimed** by a README row that the
+  attribution gate checks.
+- **180 of 215 are named** by some `.lean` file. This includes docstring
+  mentions whose claims the review dropped.
+
+Before the bridge review the figures were 201 claimed and 202 of 211 named.
+The drop is the review working: retired modules, plus claims no theorem
+supported. It is not lost proof. The 55 unclaimed IDs are:
+
+- 9 deliberately not mechanized: `I-Auth2`, `I-FUSE-5`, `I-FUSE-6`,
+  `I-K11`, `I-K13`, `I-NG27`, `I-O3`, `I-O4`, `I-O7`.
+  `verification/README.md` §"Invariants deliberately not mechanized" gives
+  the reason per ID.
+- The 4 G34 invariants, which are named only as lemma hypotheses.
+- 42 dropped by the review. `I-TQ` and `I-DI` now have no claim at all.
+
+**Neither figure is proof depth or enforcement.**
+
+**Do not lead with the family figure.** It went complete → incomplete →
+complete inside 2026-12-14 without the proofs underneath changing. Today 3
+of 22 families are fully claimed and 17 partly.
+
+The gate, `verification/invariant-attribution.py`, reports **180 claims
+supported, 0 unsupported, 0 allowlisted** across 34 rows. It was 228
+across 38 rows before the review.
+
+On 2026-12-14 the gate was fixed: it had read `cells[3]` for every README
+row. That cell is the claims column for a unit row but the **trailing empty
+cell** for a protocol row. As a result every protocol module contributed
+zero claims while still counting as scanned, and the sweep read as perfect
+because it had nothing to check. **A row whose claims cannot be located is
+not a row that passed.**
+
+A protocol row's haystack is its own `.lean` file, so the gate confirms
+only that a module *names* an ID. The bridges in `verification/theorem/`
+are what show a module's theorems *support* the lemma.
 
 Until the regex fix in `7a2b33c` the gate attested **18** families, not
 19: `I-FUSE-n` matched neither alternative of the `INV` pattern, so unit
@@ -213,10 +230,10 @@ Diamond workflow via `.claude/CLAUDE.md`. Role definitions in `.claude/roles/`.
 3. `specs/theorem.md` — the one theorem everything else serves:
    definitions, axioms (the failure model), seven safety clauses plus
    progress, and a lemma index giving every invariant exactly one role
-   (127 safety lemmas, 23 progress, 9 corollaries, 52 policy
+   (78 safety lemmas, 23 progress, 9 corollaries, 46 refinements, 59 policy
    obligations). Read it before the invariants; an invariant that
-   contradicts a clause is wrong. Not mechanized.
-4. `specs/invariants.md` — 211 invariants across 22 families (the lemmas)
+   contradicts a clause is wrong. (T)–(A) are mechanized and derived from the lemmas; (N) and (P) are not yet.
+4. `specs/invariants.md` — 215 invariants across 22 families (the lemmas)
 5. `specs/architecture/module-graph.md` — crate/package structure
 6. `specs/architecture/api-contracts.md` — per-context interfaces
 7. `specs/architecture/enforcement-map.md` — invariant → *intended* code

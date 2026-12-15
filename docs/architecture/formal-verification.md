@@ -1,16 +1,20 @@
 # Formal Verification (Lean 4)
 
-Kiseki uses [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`) and the **Lean 4** (`v4.35.0`) theorem prover at two layers: **24 Anneal units** prove per-function contracts of **153 production Rust functions** against their compiled MIR, **14 Lean 4 protocol modules** prove **93 replayed theorems** about abstract models of distributed protocols and crash recovery, and **9 theorem modules** (`verification/theorem/`) prove the theorem's six safety clauses satisfiable (**2 replayed theorems**). **202 of the 211 invariants** in `specs/invariants.md` are named by some `.lean` file (17 of 22 families fully, 5 partially).
+Kiseki uses [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`) and the **Lean 4** (`v4.35.0`) theorem prover at two layers: **24 Anneal units** prove per-function contracts of **153 production Rust functions** against their compiled MIR, **10 Lean 4 protocol modules** prove **71 replayed theorems** about abstract models of distributed protocols. The **mechanized theorem** (`verification/theorem/`, 21 modules) states the theorem's six safety clauses, proves them satisfiable, and **derives them from 32 lemma hypotheses** (**4 replayed theorems**). Its **25 replayed bridge theorems** connect eight protocol modules to those lemmas. **160 of the 215 invariants** in `specs/invariants.md` are claimed by a gated row, and 180 are named by some `.lean` file.
 
 Where [ADR-037](../decisions/adr/037-test-infrastructure.md) (unit tests, property-based tests, Cucumber BDD scenarios, and multi-node fault injection) exercises runtime behavior across sampled executions, an Anneal proof covers **every** legal input and caller-memory layout of the function it targets — with **zero code duplication** (`0` `.rs` files in `verification/`). A protocol module covers every interleaving **of its model**, and nothing connects the model to the shipped code.
 
 ## What this does and does not establish
 
-[The Correctness Theorem](theorem.md) states what Kiseki must guarantee: clauses (T), (O), (D), (R), (I), (N), (A) and progress (P), under the failure model Ax-F. **The theorem is partly mechanized** (its §8). `verification/theorem/` states the model, the failure model and every line of (T)(O)(D)(R)(I)(A) in Lean, and proves them **jointly satisfiable**: an idealized reference system meets all six on every execution in F (`reference_satisfies`), and some such execution acks, reads, prunes with an audit gap, pins, splits and crypto-shreds (`witness`). It does **not** yet prove that the safety lemmas imply the clauses, and (N) and (P) are not stated. Everything else is weaker in specific ways:
+[The Correctness Theorem](theorem.md) states what Kiseki must guarantee: clauses (T), (O), (D), (R), (I), (N), (A) and progress (P), under the failure model Ax-F. **The theorem is partly mechanized** (its §8). `verification/theorem/` states the model, the failure model and every line of (T)(O)(D)(R)(I)(A) in Lean, and proves them **jointly satisfiable**: an idealized reference system meets all six on every execution in F (`reference_satisfies`), and some such execution acks, reads, prunes with an audit gap, pins, splits and crypto-shreds (`witness`). It also proves that 32 safety lemmas imply the clauses (`safety_from_lemmas`) and that the lemmas are jointly satisfiable (`reference_lemmas`). (N) and (P) are not yet stated. Everything else is weaker in specific ways:
 
 - **Anneal units** prove that a function meets its contract. Each supports some lemma of the theorem; none states a clause. A proven function is enforcement only where the shipped path calls it — `make kernel-coverage` reports 119 of 145 kernel functions referenced from production (26 orphaned, 26 allowlisted, 8 wrapper-only, 29 test-only), and several orphans guard rules that ship unenforced (see the unit table below).
-- **Protocol modules** prove lemma-level statements over models that are connected neither to each other, nor to the production code, nor to the theorem. **This holds for all 14 modules, 1–5 included**: none references a `crates/` path, and no Anneal unit binds one to production Rust. Some cannot express the theorem's gaps — `HydratorCompactionGap.lean`'s `replayPrefix` takes an immutable `fullLog`, so the pruned-log case (theorem §7 G1) is unstatable in it.
-- **"202 of 211"** counts invariants whose ID a `.lean` file names. It is an attribution figure, not proof depth and not enforcement. For protocol rows the evidence is the module's own file, so those claims are self-witnessing.
+- **Protocol modules** prove statements over their own models. **None is connected to the production code.** None references a `crates/` path, and no Anneal unit binds one to production Rust.
+  - Since Phase 23b, eight modules are connected to the theorem: a bridge in `verification/theorem/` maps each module's model into the abstract one and proves an abstract lemma from the module's own theorems. Several bridges are conditional on stated hypotheses.
+  - Four modules had no honest map and were retired.
+  - Claims that no module theorem supports were dropped.
+  - Bridge proofs that contradicted the spec produced findings rather than weaker proofs (theorem §7 G35).
+- **"160 of 215"** counts invariants whose ID a gated README row claims. 180 of 215 are named by some `.lean` file, and that count includes docstring mentions. Both are attribution figures, not proof depth and not enforcement. For protocol rows the attribution gate checks the module's own file, and the bridges are what check support.
 
 Read every "proves" below as Specified-and-Proven. Whether a rule is **Enforced** is recorded in `specs/escalations/` and `specs/architecture/enforcement-map.md`, not here.
 
@@ -40,7 +44,7 @@ Kiseki's formal verification suite operates at two complementary layers:
    - **Total termination (`¬ Diverges`)**: Every verified function terminates in a finite number of MIR steps.
    - **Absence of panics, arithmetic traps, and UB (`WellFormed`)**: No integer overflow traps, division-by-zero faults, out-of-bounds accesses, misaligned pointer dereferences, or uninitialized reads occur for any valid input.
    - **Exact relational postconditions (`Behavior` & `SatisfiesPost`)**: Return values and mutated `CallerMemory` allocations satisfy declarative specifications authored directly from `specs/invariants.md` and Kiseki's ADRs.
-2. **Mechanized distributed protocol & crash-recovery proofs (`verification/protocols/`)**: 14 Lean 4 modules (plus an `AllProtocols` aggregator) whose **93 replayed theorems** (`verify.sh` `REPLAY_DECLS`) prove properties of abstract models — quorum durability, out-of-order refcount convergence, block-journal crash recovery, hydrator compaction-gap handling, shard split/merge/drain, tier quotas, slab compaction, device inventory, key/envelope separation, native-gateway semantics, advisory isolation, boot order, composition overlay, and audit ordering. The models are not bound to production code.
+2. **Mechanized distributed protocol & crash-recovery proofs (`verification/protocols/`)**: 10 Lean 4 modules (plus an `AllProtocols` aggregator) whose **71 replayed theorems** (`verify.sh` `REPLAY_DECLS`) prove properties of abstract models — decoupled ack and durability, out-of-order refcount convergence, hydrator compaction-gap handling, shard drain, slab compaction, key/envelope separation, native-gateway semantics, advisory isolation, boot order and composition overlay. Eight are bridged to the theorem's lemmas (`verification/theorem/Bridge*.lean`); four were retired on 2026-12-15. The models are not bound to production code.
 
 ---
 
@@ -81,7 +85,7 @@ Each Anneal unit executes six fail-closed phases inside a `bubblewrap` (`linux_b
 5. **Proof elaboration**: Elaborates `Proof.lean` against `Expected.claim`, discharging `Trusted.MirSemantics.CrateTheorem` (Profile v1 `lean-miri`) or `Trusted.MirSemantics.UnitTheoremV2` (Profile v2 `CallerMemory`).
 6. **Standalone kernel replay & receipt emission**: Replays all compiled `.olean` declarations from scratch in an independent kernel checker (`leanexport` + `nanoda_bin`), verifying **`0 sorry`**, **`[propext]`**-only axioms, and **`taint_reasons: []`**, then emits a cryptographic Receipt v3 JSON artifact under `verification/receipts/`.
 
-In parallel, `./verification/verify.sh` compiles the 14 protocol modules and the `AllProtocols` aggregator in `verification/protocols/` with `-DwarningAsError=true`, audits `#print axioms` across the 93 theorems listed in `REPLAY_DECLS` (`0 sorryAx`, constructive axioms `⊆ {propext, Quot.sound}`), and replays their transitive declaration cone through `nanoda_bin`. The 9 theorem modules in `verification/theorem/` go through the same compile, axiom audit and replay; their 2 theorems are the `Kiseki.Theorem.*` entries of `REPLAY_DECLS`.
+In parallel, `./verification/verify.sh` compiles the 10 protocol modules and the `AllProtocols` aggregator in `verification/protocols/` with `-DwarningAsError=true`, audits `#print axioms` across the 100 theorems listed in `REPLAY_DECLS` (71 protocol, 4 theorem, 25 bridge) (`0 sorryAx`, constructive axioms `⊆ {propext, Quot.sound}`), and replays their transitive declaration cone through `nanoda_bin`. The 9 theorem modules in `verification/theorem/` go through the same compile, axiom audit and replay; their 2 theorems are the `Kiseki.Theorem.*` entries of `REPLAY_DECLS`.
 
 ---
 
@@ -141,26 +145,27 @@ Where pure decision logic lives alongside `serde`-, `tokio`-, or `libc`-dependen
 
 ---
 
-## Coverage: all 22 invariant families, 202 of 211 invariants
+## Coverage: 160 of 215 invariants claimed
 
-> **Heading corrected twice on 2026-12-14 — read the per-invariant figure,
-> not the family one.** It originally read "Complete coverage across all 19
-> invariant families". The catalogue then grew to **22** families (`I-TQ`
-> from ADR-045, `I-SE` from ADR-048, `I-DI` from ADR-049 were promoted out
-> of their ADRs), making it 19 of 22. Lean modules 6-14, added later the same
-> day, gave every family coverage — so it is now 22 of 22.
->
-> That round trip is the reason the family count is a poor headline: it went
-> complete → incomplete → complete without the evidence underneath changing
-> character. The per-invariant figure is harder to satisfy trivially:
-> **202 of 211 invariants are named by some `.lean` file; 17 families are
-> fully covered and 5 are partial** (`I-NG` 29/30, `I-K` 18/20, `I-FUSE`
-> 6/8, `I-O` 6/9, `I-Auth` 3/4). The 9 uncovered invariants are
-> deliberately not mechanized; `verification/README.md` gives the reason per
-> ID. And none of the 14 protocol modules is bound to production Rust by an
-> Anneal unit — an earlier revision said this only of modules 6-14, which
-> implied that 1-5 were bound; they are not. Every protocol module's share
-> of the coverage is Specified-and-Proven, never Enforced.
+`python3 verification/invariant-attribution.py --coverage` computes two figures:
+
+- **160 of 215 invariants are claimed** by a README row, and the attribution gate checks every such claim.
+- **180 of 215 are named** by some `.lean` file outside `verification/theorem/`.
+
+Lemma hypotheses are excluded by rule, because naming an ID as a hypothesis assumes the invariant rather than proving it.
+
+**Before the Phase 23b bridge review the figures were 201 claimed and 202 of 211 named.** The drop is the review doing its job, not lost proof:
+
+- Four modules were retired.
+- Claims that no module theorem supports were removed.
+
+**The 55 unclaimed invariants:**
+
+- 9 are deliberately not mechanized. `verification/README.md` gives the reason for each.
+- 4 were added by theorem §7 G34 and are named only as lemma hypotheses.
+- 42 were dropped by the review. `I-TQ` and `I-DI` now have no claim.
+
+**Lead with neither family figure.** It went complete → incomplete → complete within 2026-12-14 without the evidence underneath changing. **No protocol module is bound to production Rust.** Each one's share is Specified-and-Proven, never Enforced.
 
 ### Layer 1: 24 In-Place Anneal MIR Units (`153` live production functions)
 
@@ -203,28 +208,29 @@ and I-CC6/I-CC12 (no production caller of the wipe triggers).
 
 Every row is a theorem about an abstract model. No row is bound to
 production code, so no row is evidence that the shipped system behaves
-this way. Modules 6-8 model ADR-045, ADR-048 and ADR-049; those ADRs were
-accepted on 2026-12-15, and 048 was accepted at a rev 2 that changes the
-design the module models. The theorem names per row are in
+this way. `SlabCompactorTiering` models ADR-048, which was accepted on
+2026-12-15 at a rev 2 that changes the design the module models. Four
+modules were retired on 2026-12-15, so the numbering has gaps.
+
+The Invariants column lists only:
+
+- IDs that a bridge to the theorem supports;
+- N, P and C IDs deferred to Phase 23c. The theorem names per row are in
 `verification/README.md`; the replayed set is `REPLAY_DECLS` in
 `verification/verify.sh`.
 
 | # | Module (`verification/protocols/`) | Invariants & ADRs | Mechanized Guarantees |
 |---|---|---|---|
-| 1 | `DecoupledAckRaft.lean` | `I-L1`, `I-L2`, `I-L3`, `I-L5`, `I-CS1`, `I-NG2`, `I-NG16`, [ADR-047](../decisions/adr/047-decoupled-write-ack.md) | Pigeonhole quorum intersection (`univ.length < |qW| + |qR| -> qW ∩ qR ≠ ∅`); zero lost acknowledged writes across arbitrary leader-election quorums; append-only committed Raft log immutability; inductive invariance of all-or-nothing multi-chunk composition visibility; immediate `posixAppliedSeq = committedLog.length` visibility on `syncPosix = true` commits. |
-| 2 | `ChunkRefcountConvergence.lean` | `I-C1`, `I-C2`, `I-C2b`, GH `#241` | Immutable payload digest once created; mutual exclusion (`liveRefcount = 0 ∨ pendingDecrements = 0`) and signed balance conservation (`liveRefcount + decs = pendingDecrements + adds`); order-independent convergence to `(pendingDecrements = 0, liveRefcount = adds - decs)` across arbitrary out-of-order `DecrementChunkRefcount` / `ChunkAndDelta` arrivals; exact commutativity of `[decRef, createOrDedup d]` and `[createOrDedup d, decRef]`; GC eligibility iff `adds = decs ∧ retentionHolds = 0` **in the model** — shipped GC does not consult namespace retention holds (I-C2b, escalation 2026-12-11 B2). |
-| 3 | `BlockJournalCrash.lean` | `I-C8`, [ADR-029](../decisions/adr/029-raw-block-device-allocator.md) | Per-record `AllocExtent`/`FreeExtent` bitmap idempotence; universal mid-apply crash-recovery exactness (`crash_mid_apply_recovery_exact`: crashing after flushing any prefix `k` of a committed journal batch — even with overlapping extents — and corrupting volatile memory, then running `recoverFromJournal`, yields the exact target bitmap `applyBatchToBitmap bm0 batch` and exact free-list complement `!(diskBitmap blk)`); crash-during-recovery batch replay idempotence. The journal modelled here is the block allocator's JSON WAL at `journal.json` (`kiseki-block::journal`), not a key-value store — earlier wording calling it a `redb` journal was never accurate, and `verification/protocols/BlockJournalCrash.lean` still carries it in its own doc comments. |
-| 4 | `HydratorCompactionGap.lean` | `I-CP1`, `I-CP4`, `I-CP5`, `I-CP5b`, `I-CP6`, `I-V1`, `I-V2`, `I-X3`, [ADR-040](../decisions/adr/040-persistent-metadata-stores.md) | Empty `read_deltas` responses never trigger false compaction-gap halts even when `shardTip > lastAppliedSeq` (`I-CP5b`); positive gap evidence (`first.seq > lastAppliedSeq + 1` or `logPrunedError`) immediately halts while preserving `(derivedState, lastAppliedSeq)` (`I-CP5`); contiguous batch commits preserve exact `replayPrefix fullLog lastAppliedSeq` equivalence (`I-CP1`, `I-V1`, `I-V2`, `I-X3`); halting one shard never interferes with sibling shards (`I-CP4`); transient errors promote to permanent skip at `maxRetries` (`I-CP6`). **Limit:** `replayPrefix` reads an immutable `fullLog`, so the model cannot express pruning. Its `I-V1`/`I-X3` claims are about the pre-2026-12-15 wording (rebuild from the log); the amended invariants rebuild from the shard base plus the retained deltas (theorem §7 G1, §8), which this module does not state. |
-| 5 | `TopologyDrainAndMerge.lean` | `I-N3`, `I-N5`, `I-L14`, `I-L15`, `I-O1`, `I-SF3`, `I-SF5`, `I-SF6`, `I-PN5`, `I-PN9`, [ADR-033](../decisions/adr/033-initial-shard-topology.md), [ADR-034](../decisions/adr/034-shard-merge.md), [ADR-035](../decisions/adr/035-node-lifecycle-drain.md), [ADR-038](../decisions/adr/038-pnfs-layout-and-ds-subprotocol.md) | `AddLearner -> CatchUp -> PromoteVoter -> RemoveVoter` preserves `activeVoters >= RF` at every step (peaking at `RF + 1`); node eviction completion implies every shard reached `drainingVoterRemoved` with `activeVoters >= RF`; key-range split partitions `[lo, hi)` into `[lo, mid) ⊔ [mid, hi)` with zero gap and zero overlap; HLC merge of sorted shard delta streams preserves total `SortedByHlc` causal order; inline small-object store GC below `gcWatermark` preserves 100% of live deltas; `TopologyEventBus` normal delivery and lag-overflow flush both guarantee immediate eviction of affected pNFS layouts. The shipped drain does not wait for catch-up before promotion (escalation 2026-12-11 B4). |
-| 6 | `TierQuotaAccounting.lean` | `I-TQ1`..`I-TQ4`, [ADR-045](../decisions/adr/045-tiered-namespaces-and-per-class-quotas.md) | Placement determined by policy and hint; a charge increases the total by exactly its size and leaves other counters untouched (the "exactly one counter" of `I-TQ2`); a full delete leaves no residue. |
-| 7 | `SlabCompactorTiering.lean` | `I-SE1`..`I-SE6`, [ADR-048](../decisions/adr/048-slab-ec-compactor.md) | Cold flip implies the slab is durable (`I-SE1`) and the hot copy durable (`I-SE2`); eviction implies cold and durable (`I-SE4`); a slab is deletable only when its head is unreferenced (`I-SE3`). Models the design before ADR-048 rev 2. |
-| 8 | `DeviceInventoryBudgets.lean` | `I-DI2`, `I-DI4`, `I-DI6`..`I-DI12`, [ADR-049](../decisions/adr/049-cluster-device-inventory-and-metadata-placement.md) | Admissible implies fits (`I-DI8`); the Strict apply gate admits only a fitting head (`I-DI9`); canonical sum is order-insensitive (`I-DI10`, exact-arithmetic skeleton only); flush interval independent of store count (`I-DI11`); idle stores cost no fsyncs (`I-DI12`). |
+| 1 | `DecoupledAckRaft.lean` | `I-L3`, `I-L5`, `I-CS1`, `I-NG2`, `I-NG16`, [ADR-047](../decisions/adr/047-decoupled-write-ack.md) | Pigeonhole quorum intersection (`univ.length < |qW| + |qR| -> qW ∩ qR ≠ ∅`); zero lost acknowledged writes across arbitrary leader-election quorums; append-only committed Raft log immutability; inductive invariance of all-or-nothing multi-chunk composition visibility; immediate `posixAppliedSeq = committedLog.length` visibility on `syncPosix = true` commits. |
+| 2 | `ChunkRefcountConvergence.lean` | `I-C2`, GH `#241` | Immutable payload digest once created; mutual exclusion (`liveRefcount = 0 ∨ pendingDecrements = 0`) and signed balance conservation (`liveRefcount + decs = pendingDecrements + adds`); order-independent convergence to `(pendingDecrements = 0, liveRefcount = adds - decs)` across arbitrary out-of-order `DecrementChunkRefcount` / `ChunkAndDelta` arrivals; exact commutativity of `[decRef, createOrDedup d]` and `[createOrDedup d, decRef]`; GC eligibility iff `adds = decs ∧ retentionHolds = 0` **in the model** — shipped GC does not consult namespace retention holds (I-C2b, escalation 2026-12-11 B2). |
+| 4 | `HydratorCompactionGap.lean` | `I-CP1`, `I-CP5`, `I-CP5b`, `I-V2`, `I-X3`, [ADR-040](../decisions/adr/040-persistent-metadata-stores.md) | Empty `read_deltas` responses never trigger false compaction-gap halts even when `shardTip > lastAppliedSeq` (`I-CP5b`); positive gap evidence (`first.seq > lastAppliedSeq + 1` or `logPrunedError`) immediately halts while preserving `(derivedState, lastAppliedSeq)` (`I-CP5`); contiguous batch commits preserve exact `replayPrefix fullLog lastAppliedSeq` equivalence (`I-CP1`, `I-V1`, `I-V2`, `I-X3`); halting one shard never interferes with sibling shards (`I-CP4`); transient errors promote to permanent skip at `maxRetries` (`I-CP6`). **Limit:** `replayPrefix` reads an immutable `fullLog`, so the model cannot express pruning. Its `I-V1`/`I-X3` claims are about the pre-2026-12-15 wording (rebuild from the log); the amended invariants rebuild from the shard base plus the retained deltas (theorem §7 G1, §8), which this module does not state. |
+| 5 | `TopologyDrainAndMerge.lean` | `I-N3`, `I-SF3`, `I-O1`, `I-PN5`, `I-PN9`, [ADR-033](../decisions/adr/033-initial-shard-topology.md), [ADR-034](../decisions/adr/034-shard-merge.md), [ADR-035](../decisions/adr/035-node-lifecycle-drain.md), [ADR-038](../decisions/adr/038-pnfs-layout-and-ds-subprotocol.md) | `AddLearner -> CatchUp -> PromoteVoter -> RemoveVoter` preserves `activeVoters >= RF` at every step (peaking at `RF + 1`); node eviction completion implies every shard reached `drainingVoterRemoved` with `activeVoters >= RF`; key-range split partitions `[lo, hi)` into `[lo, mid) ⊔ [mid, hi)` with zero gap and zero overlap; HLC merge of sorted shard delta streams preserves total `SortedByHlc` causal order; inline small-object store GC below `gcWatermark` preserves 100% of live deltas; `TopologyEventBus` normal delivery and lag-overflow flush both guarantee immediate eviction of affected pNFS layouts. The shipped drain does not wait for catch-up before promotion (escalation 2026-12-11 B4). |
+| 7 | `SlabCompactorTiering.lean` | `I-SE1`, `I-SE3`, `I-SE4`, `I-SE6`, [ADR-048](../decisions/adr/048-slab-ec-compactor.md) | Cold flip implies the slab is durable (`I-SE1`) and the hot copy durable (`I-SE2`); eviction implies cold and durable (`I-SE4`); a slab is deletable only when its head is unreferenced (`I-SE3`). Models the design before ADR-048 rev 2. |
 | 9 | `KeyEnvelopeSeparation.lean` | `I-K1`..`I-K4`, `I-K7`, `I-K8`, `I-K17`, `I-K19`, `I-L7`, `I-T3`, `I-CC2`, `I-X1`, [ADR-002](../decisions/adr/002-two-layer-encryption-model-c.md) | Plaintext never persists and persisted data is sealed and authenticated (`I-K1`/`I-K7`); the internal wire never carries plaintext, over an `isInternal` predicate, with the client-edge exemption recorded (`I-K2`); splicing into another envelope fails (`I-K17`); compaction carries payloads opaquely (`I-L7`); enforcement is payload-independent (`I-K4`); tenants cannot read other tenants' keys (`I-T3`/`I-K19`); the emitted log has no key material (`I-K8`); release zeroizes (`I-CC2`). The model's internal wire is encrypted; the shipped Raft transport is plaintext (escalation 2026-12-15 #3). |
-| 10 | `NativeGatewaySemantics.lean` | `I-NG3`, `I-NG4`, `I-NG6a`, `I-NG6b`, `I-NG7`, `I-NG8`, `I-NG10`, `I-NG13`, `I-NG15`, `I-NG20`, `I-NG23`, `I-NG25`, [ADR-042](../decisions/adr/042-native-gateway-data-service.md) | Unfsynced writes not visible (`I-NG3`); cross-shard rename is `EXDEV` (`I-NG4`); POSIX handles pinned to open-time mode (`I-NG6b`); object reads independent of a later mode flip (`I-NG6a`); redirects fall back to proxy (`I-NG8`); topology events strictly increase the version (`I-NG13`); handle tokens invalid as DEK tickets (`I-NG15`); topology leaks no foreign shard (`I-NG20`); concurrent acquire rejected (`I-NG10`); no application data before attestation (`I-NG25`). |
+| 10 | `NativeGatewaySemantics.lean` | `I-NG3`, `I-NG4`, `I-NG7`, `I-NG8`, `I-NG15`, `I-NG20`, `I-NG23`, `I-NG25`, [ADR-042](../decisions/adr/042-native-gateway-data-service.md) | Unfsynced writes not visible (`I-NG3`); cross-shard rename is `EXDEV` (`I-NG4`); POSIX handles pinned to open-time mode (`I-NG6b`); object reads independent of a later mode flip (`I-NG6a`); redirects fall back to proxy (`I-NG8`); topology events strictly increase the version (`I-NG13`); handle tokens invalid as DEK tickets (`I-NG15`); topology leaks no foreign shard (`I-NG20`); concurrent acquire rejected (`I-NG10`); no application data before attestation (`I-NG25`). |
 | 11 | `AdvisoryIsolation.lean` | `I-WA2`, `I-WA3`, `I-WA4`, `I-WA9`, `I-WA11` | Advisory failure never blocks, delays or reorders the data path (`I-WA2`); a workflow has exactly one workload and an invalid certificate denies every operation (`I-WA3`); re-registration is rejected (`I-WA4`); a hint is overridden on retention hold (`I-WA9`); admitted requests carry only admissible fields (`I-WA11`). |
-| 12 | `BootOrderAndPlacement.lean` | `I-DI1`, `I-DI3`, `I-DI5`, `I-DI13`, `I-CP-Move`, `I-SF8`, [ADR-049](../decisions/adr/049-cluster-device-inventory-and-metadata-placement.md), [ADR-030](../decisions/adr/030-dynamic-small-file-placement.md) | Freshness bound is refresh plus tolerance (`I-DI1`); opening a catalog store first at boot is rejected, Raft log exempt (`I-DI3`); Strict without a matching device fails to start (`I-DI5`); distinct derivations stay distinguishable (`I-DI13`); no move while the prior path is non-empty (`I-CP-Move`); no metadata device raises a persistent error and over-hard-limit refuses inline writes (`I-SF8`). |
-| 13 | `CompositionOverlayAndCache.lean` | `I-CP2`, `I-CP9`, `I-CC8`, `I-L9`, `I-O8`, `I-PN2`, [ADR-040](../decisions/adr/040-persistent-metadata-stores.md) | Read-after-write sees the write (`I-CP9`); double spawn for the same shard refused (`I-CP2`); scrub wipes every orphan (`I-CC8`) — the shipped orphan scrub has no caller; threshold changes apply prospectively (`I-L9`); writable shared mmap is `ENOTSUP` (`I-O8`); DS crash recovery is a no-op (`I-PN2`). |
-| 14 | `AuditOrderingAndAvailability.lean` | `I-A6`, `I-N6`, `I-T4c`, `I-T7`, `I-CS3`, `I-O9`, `I-K12`, `I-K18`, `I-D1`, [ADR-035](../decisions/adr/035-node-lifecycle-drain.md) | Raft sequence is a total order and HLC breaks ties on the logical counter (`I-T7`); no cross-site Raft (`I-CS3`); multi-endpoint survives one failure (`I-O9`); key-manager outage blocks all chunk writes (`I-K12`); activation is all-or-nothing (`I-K18`); every node transition is audited (`I-N6`); audit routing never crosses tenants (`I-T4c`). The shipped audit log is in memory (escalation 2026-12-15 #4). |
+| 12 | `BootOrderAndPlacement.lean` | `I-CP-Move`, [ADR-049](../decisions/adr/049-cluster-device-inventory-and-metadata-placement.md), [ADR-030](../decisions/adr/030-dynamic-small-file-placement.md) | Freshness bound is refresh plus tolerance (`I-DI1`); opening a catalog store first at boot is rejected, Raft log exempt (`I-DI3`); Strict without a matching device fails to start (`I-DI5`); distinct derivations stay distinguishable (`I-DI13`); no move while the prior path is non-empty (`I-CP-Move`); no metadata device raises a persistent error and over-hard-limit refuses inline writes (`I-SF8`). |
+| 13 | `CompositionOverlayAndCache.lean` | `I-CP9`, `I-CC8`, `I-L9`, `I-PN2`, [ADR-040](../decisions/adr/040-persistent-metadata-stores.md) | Read-after-write sees the write (`I-CP9`); double spawn for the same shard refused (`I-CP2`); scrub wipes every orphan (`I-CC8`) — the shipped orphan scrub has no caller; threshold changes apply prospectively (`I-L9`); writable shared mmap is `ENOTSUP` (`I-O8`); DS crash recovery is a no-op (`I-PN2`). |
 
 ---
 
@@ -282,10 +288,10 @@ cargo anneal setup
 ### Verification commands
 
 ```bash
-# Full gate: zero-duplication check + 24 Anneal MIR units + Receipt v3 taint audit + 14 Lean 4 protocol proofs
+# Full gate: zero-duplication check + 24 Anneal MIR units + Receipt v3 taint audit + 10 Lean 4 protocol modules + the theorem and its bridges
 make verify-lean
 
-# Protocol-only gate: compile the 14 protocol modules + aggregator and the 9 theorem modules, axiom audit, nanoda_bin replay of the 93 + 2 theorems
+# Protocol-only gate: compile the 10 protocol modules + aggregator and the 21 theorem modules, axiom audit, nanoda_bin replay of the 100 theorems
 ./verification/verify.sh --protocols-only
 
 # Single Anneal MIR unit
