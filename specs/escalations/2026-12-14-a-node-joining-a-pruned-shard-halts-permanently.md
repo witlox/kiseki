@@ -360,3 +360,41 @@ hatch that is not there.
    load-bearing for any change to snapshot contents, and establishing
    it took a corrected grep method (see §2's correction note) — the
    naive one gets it wrong in both directions.
+
+## 5. Spec-level resolution (2026-12-15) — escalation stays open
+
+Stating the system's theorem (`specs/theorem.md`) settled the
+*specification* side of §4; the *construction* is still unbuilt, so this
+file remains open.
+
+- **The circularity was a spec contradiction before it was a code
+  defect.** `I-L4` permitted pruning while `I-X3` and `I-V1` required
+  reconstruction from deltas alone — all three Confirmed. `theorem.md`
+  §7 G1 resolves it: a shard's truth is the pair (shard base, retained
+  suffix), and `I-X3` / `I-V1` are amended accordingly.
+- **Ask 1 — which invariant gives:** neither truth nor durability.
+  `I-L4` narrows: the GC boundary may advance only when the shard base is
+  quorum-durable **and obtainable by any replica that joins**; until a
+  construction provides that, the boundary does not advance
+  (`theorem.md` §7 G2). This is option (ii) as the interim and (i)/(iii)
+  as the destination. The construction is **ADR-040 §D6.2**, the earlier
+  ADR: its §D6.1 made rebuild-from-deltas correct only *"as long as the
+  snapshot exposes the full delta history"*, and pruning shipped without
+  §D6.2. §2's "no" stands for its own question — replacing the
+  snapshot's deltas with the index — and does not apply to §D6.2, which
+  *adds* the base alongside them and allows a side-channel transfer for
+  size.
+- **Asks 2 and 3 — the latch:** with the precondition in force there is
+  no unrecoverable population (`theorem.md` C5); the halt means
+  "re-bootstrap in progress". A bare clear that converts 503 into 404 is
+  forbidden by clause (R). `I-CP5` now says so.
+- **Asks 4 and 5 — the view stream processor:** no spec change was
+  needed. `I-L4` already requires *all* consumers, views included, to
+  hold the boundary, and `theorem.md` C4 forbids any consumer advancing
+  past a gap. Both are enforcement gaps against an unchanged spec.
+- **Ask 6** is record-keeping and stands.
+
+**Consequence for the running system, stated plainly:** shipped pruning
+now violates `I-L4` as amended. Whether to stop pruning until §D6.2 is
+built is an enforcement decision for the architect; the spec no longer
+permits it.

@@ -2341,3 +2341,60 @@ the per-invariant figure and names the five partial families
   the fields. Both the module header and `INDEX.md` say so.
 - Receipts were reverted again — the diff was pure `timingMs` and
   `captureSha256` churn, with every source digest still matching.
+
+## Phase 22f — the theorem the invariants serve, stated; four spec gaps it exposed (2026-12-15)
+
+**Why.** Phase 22e drove per-invariant Lean coverage to 202/211 and the
+question that followed was what any of it was *for*. The 211 invariants
+were a flat catalogue with no statement above them, so nothing could say
+which ones were load-bearing, and the protocol modules were lemmas
+without a theorem. The decision was to state the theorem first, in
+`specs/`, before any further Lean work.
+
+**What landed.**
+
+- **`specs/theorem.md`** (new; read order position 3, between
+  `domain-model.md` and `invariants.md`). Definitions D1-D14 (including
+  the new *shard base* and *shard truth*), axioms (Ax-F failure model
+  F1-F7, Ax-C, Ax-K, Ax-H), the theorem, seven safety clauses — (T)
+  truth, (O) order, (D) durability, (R) reads, (I) integrity, (N)
+  isolation, (A) accountability — and (P) progress, a lemma index, eight
+  corollaries, and the gaps.
+- **Lemma index: every one of the 211 invariants has exactly one role.**
+  127 safety lemmas (T 11, O 11, D 21, R 22, I 5, N 45, A 12), 23 progress
+  lemmas, 9 corollaries, 52 policy obligations. Checked by script: 211
+  assigned, 0 unknown IDs, 0 duplicates. The assignment is a judgement and
+  is stated as contestable per row.
+- **Four gaps, resolved at the spec layer only:**
+  - **G1** — (T) was false as written: `I-L4` (prune) contradicted `I-X3`
+    and `I-V1` (reconstruct from deltas alone), all three Confirmed.
+    Truth is now `(shard base, retained suffix)`; `I-X3`, `I-V1` amended.
+  - **G2** — (D) did not cover the base, and its redundancy could not be
+    restored. `I-L4` gains a precondition: the GC boundary advances only
+    when the base is quorum-durable **and obtainable by a joining
+    replica**; until then it does not advance. Not a new decision —
+    ADR-040 (Accepted) §D6.1/§D6.2 already conditioned correctness on
+    exactly this, and pruning shipped without §D6.2. Earlier ADR wins.
+  - **G3** — (N) was overstated: `I-T1` now states the dedup-equality and
+    length declassification that `A-K4` had already accepted.
+  - **G4** — the failure model lived only in row qualifications; now
+    Ax-F, and `I-L5` / `I-CS1` point to it.
+- `ubiquitous-language.md` gains **GC boundary** and **Shard base**.
+- Escalation `2026-12-14-a-node-joining-a-pruned-shard-halts-permanently.md`
+  §5 records the spec-level answers to asks 1-5. **It stays open**: the
+  construction (ADR-040 §D6.2) is unbuilt.
+
+**Consequence, stated plainly.** Shipped pruning now violates `I-L4` as
+amended. Stopping pruning until §D6.2 exists is an enforcement decision
+for the architect; the spec no longer permits the current behaviour.
+
+**What did not change.** No code, no ADR, no Lean, no invariant added or
+removed (still 211). `theorem.md` §8 says no machine-checked statement of
+the theorem exists, and that "202 of 211 named by a `.lean` file" counts
+mentioned lemmas, not proven clauses.
+
+**Checks.** The seven Python gates of `make verify` were run and pass.
+Its Rust targets (fmt, clippy, test-fast, arch-check) were not run: no
+code changed, and no gate reads `theorem.md`. The lemma-index completeness check is a
+scratch script, not a gate: nothing yet fails if an invariant is added
+without a role.

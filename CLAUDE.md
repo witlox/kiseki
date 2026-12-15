@@ -203,10 +203,16 @@ Diamond workflow via `.claude/CLAUDE.md`. Role definitions in `.claude/roles/`.
 
 1. `specs/ubiquitous-language.md` — domain terms (read first, always)
 2. `specs/domain-model.md` — 8 bounded contexts and relationships
-3. `specs/invariants.md` — 211 invariants across 22 families (the rules)
-4. `specs/architecture/module-graph.md` — crate/package structure
-5. `specs/architecture/api-contracts.md` — per-context interfaces
-6. `specs/architecture/enforcement-map.md` — invariant → *intended* code
+3. `specs/theorem.md` — the one theorem everything else serves:
+   definitions, axioms (the failure model), seven safety clauses plus
+   progress, and a lemma index giving every invariant exactly one role
+   (127 safety lemmas, 23 progress, 9 corollaries, 52 policy
+   obligations). Read it before the invariants; an invariant that
+   contradicts a clause is wrong. Not mechanized.
+4. `specs/invariants.md` — 211 invariants across 22 families (the lemmas)
+5. `specs/architecture/module-graph.md` — crate/package structure
+6. `specs/architecture/api-contracts.md` — per-context interfaces
+7. `specs/architecture/enforcement-map.md` — invariant → *intended* code
    location. Design intent, **not** a report of what ships: rows are
    UNVERIFIED by default. 18 of its 118 family-table rows carry a verdict;
    100 have never been checked, and **no row has ever been marked
@@ -216,10 +222,10 @@ Diamond workflow via `.claude/CLAUDE.md`. Role definitions in `.claude/roles/`.
    `GetNamespaceShardMap`, …). Read its "Verified enforcement status"
    section for the rows actually checked, and keep Specified / Proven /
    Enforced distinct — a proof does not imply a caller.
-7. `specs/architecture/build-phases.md` — implementation order
-8. `specs/architecture/error-taxonomy.md` — typed errors
-9. `specs/features/*.feature` — Gherkin scenarios (the tests)
-10. `specs/architecture/adr/*.md` — architecture decision records
+8. `specs/architecture/build-phases.md` — implementation order
+9. `specs/architecture/error-taxonomy.md` — typed errors
+10. `specs/features/*.feature` — Gherkin scenarios (the tests)
+11. `specs/architecture/adr/*.md` — architecture decision records
 
 ## Background documents (reference as needed)
 
