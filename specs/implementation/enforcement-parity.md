@@ -3770,6 +3770,8 @@ and escalation"):
     would add no proof; a unit whose bridge only restates its hypothesis
     (as for `I-CS1` and `I-L5`) is that reason.
   - **UNBUILT** with an open issue and escalation.
+    (2026-12-15: one escalation file per issue suffices; it must name every
+    row it covers.)
 - Tier 2 is green, and its gates run in CI.
 - `lemma-obligations` is in `make verify`.
 - The step 5 list is recorded.
@@ -4581,6 +4583,18 @@ written.
 
 **Next: step 4** for the 14 WIRED rows, as a scenario plus a mutant each.
 `I-A1` and `I-A2` can also become ENFORCED.
+
+**Owner, same day: two obligations added to the exit, and the order fixed.**
+- **Escalations before the plan closes.** Each UNBUILT row needs an issue
+  and an escalation. Write one escalation file per issue, naming its rows:
+  #109, #332, #333, #334 and #335–#342. Each file gives the failing test
+  owed and the layer that owns the fix. Until they exist, step 3 is not
+  closed against the exit.
+- **Analyst questions run beside step 4, not before it.** `I-V2` and
+  `I-L7` gate step 6 code, not scenarios. `I-L2` is a WIRED row, and its
+  scenario depends on the answer, so it goes last in step 4.
+- **Step 4 order:** `I-A1`, `I-A2` (ENFORCED candidates), then `I-X3`,
+  `I-L4`, `I-C2`, `I-K10`, `I-L1`, `I-L15`, and `I-L2` last.
 
 ### Step 0: split-execution trade-off (2026-12-15)
 
