@@ -4399,9 +4399,9 @@ guards is not built, so it never decides. Verdicts stay PROVEN-ONLY.
 - **`I-CS2`.** The read path calls the staleness kernel only for a
   `BoundedStaleness` view. The server creates a single `ReadYourWrites`
   view, and nothing else creates views.
-- **Owed: the owner's choice per row.** Build the feature (the pin RPC
-  with GC honouring pins; configurable `BoundedStaleness` views), or mark
-  the row UNBUILT with an issue.
+- **Decided (owner): UNBUILT, not built now.** `I-V4` against #333 and
+  `I-CS2` against #334. Their units and bridges stand, so building the
+  feature takes either row straight to steps 3–4.
 
 ### Step 0: split-execution trade-off (2026-12-15)
 
