@@ -3317,3 +3317,47 @@ Authoring `Spec.lean` directly from `specs/invariants.md` and Kiseki's ADRs — 
 | **SPIFFE URI percent-encoding & SAN uniqueness** (`I-Auth3`, `I-NG4`, [ADR-042](../decisions/adr/042-native-gateway-data-service.md)) | Ad-hoc URI checks risked inconsistent handling of percent-encoded path separators/NUL/control bytes (`%2F`, `%5C`, `%00`), uppercase unreserved percent-encoding evasion, or certificates carrying multiple tenant SANs. | Unified `kiseki-transport::spiffe` and `kiseki-gateway::native::canonical_san` on `spiffe_san_kernel.rs`, enforcing RFC 3986 decoded-byte admission and strict `tenant_san_count == 1` uniqueness. |
 | **FUSE cancelled-task slot leak & drop telemetry** (`I-FUSE-2`, `I-FUSE-4`, `I-FUSE-7`, [ADR-043](../decisions/adr/043-system-library-ffi.md)) | `CancelGuard::drop` in `crates/kiseki-fuse/src/bridge.rs` replied `EIO` on task cancellation/panic without calling `release_slot`, permanently leaking an `in_flight` slot and `pending_count`; `BridgedReply::drop` also omitted the `kiseki_fuse_drop_without_consume_total` increment. | Wired `fuse_safety_kernel.rs` (`bridge_outcome_releases_slot`, `reply_drop_action`) into `bridge.rs` and `reply.rs`, guaranteeing `in_flight` slot release on every task exit path (`Normal`, `Panicked`, `Cancelled`) and consistent unconsumed-reply telemetry. |
 | **C-FFI raw pointer & slice guards** ([ADR-043](../decisions/adr/043-system-library-ffi.md)) | `kiseki_open` lacked a `seed_addr == NULL` check prior to C-string traversal, `kiseki_write` lacked a `(data == NULL && data_len > 0)` guard before `slice::from_raw_parts`, and `kiseki_read` invoked `copy_nonoverlapping` unconditionally even when `copy_len == 0`. | Routed all 8 `extern "C"` exports in `crates/kiseki-client/src/ffi.rs` through `kiseki_ffi_check_nonnull`, `kiseki_ffi_check_slice_ptr`, and `kiseki_ffi_write_u64_out` in `ffi_kernel.rs`, and guarded `copy_nonoverlapping` on `copy_len > 0`. |
+
+**Write durability is split into two pages (owner, 2026-12-15).** The soll
+picture is `docs/architecture/write-durability.md`. It is drawn from
+theorem D2–D7, F, (D), (T) and (I), the lemmas that `clause_D` and
+`clause_I` take, and the bridges. The operational picture (fsync points,
+mounts, kernel layers, measurements) moved to
+`docs/operations/write-durability-stack.md` and carries the ist banner.
+
+**Spec questions the docs sweep surfaced.** These are owed to the
+analyst and architect. No page invents a soll for them.
+
+1. `domain-model.md` is stale against ADR-003 Rev 2, ADR-047 and G1:
+   - §7 says "tenant KEK wraps system DEK";
+   - its I-L2, I-X3 and I-V1 summaries predate ADR-047 and G1;
+   - its cross-context row reads "Key Management → Chunk Storage: System
+     DEKs".
+2. `module-graph.md` is stale:
+   - it lists binaries that do not exist (`kiseki-gateway-nfs`/`-s3`,
+     `kiseki-keyserver`, `kiseki-client-fuse`);
+   - it omits `kiseki-chunk-cluster`, `kiseki-fuse`, `kiseki-tracing`
+     and `kiseki-backup`;
+   - it lists `cxi` and `verbs` as cargo features, against ADR-042
+     §2.3–2.4.
+3. **Where a native client encrypts.** The domain model §6 and the
+   glossary say the native client encrypts, so plaintext never leaves
+   the workload. ADR-042 §10 makes server-side decrypt (`ServerOnly`)
+   the default for reads. The soll for native writes is not stated.
+4. I-CC1 names SHA-256 for the content-address check. That conflicts
+   with ADR-044 rev 2 (BLAKE3) and with I-K10 (keyed IDs by default). It
+   is also unstated how a `ServerOnly` client verifies a keyed ID.
+5. **Ax-C on the cxi and ibverbs links.** Every link that carries tenant
+   data must be encrypted:
+   - cxi has attestation, but no stated channel encryption;
+   - for ibverbs it is unstated whether rdma-cm TLS covers bulk RDMA
+     payload.
+6. **I-C5** states only the Critical thresholds. The ReadOnly and Full
+   thresholds, and the compaction/EC-repair headroom, are in ADR-024
+   only.
+7. **Base transfer.** I-L4 and `D_truth` require a transferable shard
+   base, but ADR-040 §D6.2 is a deferred sketch. No accepted construction
+   exists.
+8. **G16 is still open.** No lemma states that system key material is
+   durable.
+9. **ADR-022's Decision section still says "Use redb".**

@@ -29,7 +29,7 @@
 - [Bounded Contexts](architecture/bounded-contexts.md)
 - [The Correctness Theorem](architecture/theorem.md)
 - [Data Flow](architecture/data-flow.md)
-- [Write Durability Stack](architecture/write-durability-stack.md)
+- [Write Durability](architecture/write-durability.md)
 - [Encryption Model](architecture/encryption.md)
 - [Raft Consensus](architecture/raft.md)
 - [Transport Layer](architecture/transports.md)
@@ -54,6 +54,7 @@
 - [Perf Capacity Planning](performance/capacity-planning.md)
 - [Manual Perf-Phase Runbook](performance/manual-phase-runbook.md)
 - [Durability & Data-Loss Windows](operations/durability.md)
+- [Write Durability Stack (operational)](operations/write-durability-stack.md)
 - [Capacity Planning](operations/capacity.md)
 - [ADR-049 Migration Runbook](operations/adr-049-migration-runbook.md)
 

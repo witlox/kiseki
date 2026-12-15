@@ -1,99 +1,132 @@
 # System Overview
 
-Kiseki is a distributed storage system designed for HPC and AI workloads.
-It provides a unified data fabric with POSIX (FUSE), NFS, and S3 access
-paths, two-layer encryption, and pluggable HPC transports
-(CXI/Slingshot, InfiniBand, RoCEv2). Tenant-controlled crypto-shred is
-specified (I-K5) but has no production caller today.
+Kiseki is a distributed storage system for HPC and AI workloads. It
+offers one data fabric with POSIX (FUSE), NFS, S3 and native access
+paths, two-layer encryption with tenant-controlled crypto-shred, and
+pluggable HPC transports (CXI/Slingshot, InfiniBand, RoCEv2).
 
-What the system must guarantee is stated once in
+What the system must guarantee is stated once, in
 [The Correctness Theorem](theorem.md): the filesystem is the fold of a
 replicated, append-only log over a durable base, and every other store
-is a cache of it. This page describes the shipped structure; where it
-falls short of the theorem it says so, and the defects are tracked in
-[`specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
-
-## Workspace structure
-
-The codebase is a single Rust workspace with 24 crates (22 production
-+ 2 test-only):
-
-| Crate | Purpose |
-|---|---|
-| `kiseki-common` | Shared types, HLC, identifiers, errors, verified scalar kernels |
-| `kiseki-proto` | Generated protobuf/gRPC code and Native Gateway decision kernel |
-| `kiseki-tracing` | OpenTelemetry tracing helpers (span macros, exporter glue) |
-| `kiseki-crypto` | AEAD (AES-256-GCM), envelope encryption, chunk-ID derivation; FIPS mode opt-in via the `fips` feature (off by default) |
-| `kiseki-raft` | Shared Raft config, fjall log store, TCP transport |
-| `kiseki-transport` | Transport abstraction: TCP+TLS, RDMA verbs, CXI/libfabric |
-| `kiseki-log` | Log context: delta ordering, shard lifecycle, Raft consensus |
-| `kiseki-block` | Raw block device I/O, bitmap allocator, superblock (ADR-029) |
-| `kiseki-chunk` | Chunk storage: placement, erasure coding, GC, device management |
-| `kiseki-chunk-cluster` | Cross-node chunk replication: gRPC fabric peers, EC fan-out, scrub (Phase 16) |
-| `kiseki-composition` | Composition context: namespace, refcount, multipart, persistent CompositionStore (ADR-040) |
-| `kiseki-view` | View materialization: stream processors, MVCC pins |
-| `kiseki-gateway` | Protocol gateway: Native gRPC/TCP/CXI (ADR-042), NFSv3/v4.1, pNFS Flex Files (ADR-038/039), S3 |
-| `kiseki-fuse-sys` | Low-level FFI bindings to `libfuse3` (`fuse_lowlevel.h`, ADR-043) |
-| `kiseki-fuse` | Safe Rust FUSE session, reply discipline, async bridge, zeroization, watchdog (ADR-043) |
-| `kiseki-client` | Native client: FUSE mount, C FFI, transport selection, client-side cache, pooled NFSv3/v4 clients |
-| `kiseki-keymanager` | System key store, tenant KMS provider implementations, Raft key store (the server runs the per-node `PersistentKeyStore`; the Raft store is not wired) |
-| `kiseki-audit` | Append-only audit log with per-tenant shards (the server runs the in-memory `AuditLog`; records do not survive a restart) |
-| `kiseki-advisory` | Workflow advisory: hints, telemetry, budgets (ADR-020/021) |
-| `kiseki-backup` | Snapshot + restore: FS / S3 backends, AES-GCM-sealed (ADR-016) |
-| `kiseki-control` | Control plane: tenancy, IAM, policy, federation |
-| `kiseki-server` | Storage node binary (composes all server-side crates) |
-| `kiseki-acceptance` | BDD acceptance tests (cucumber-rs) — test-only |
-| `kiseki-profile` | Single-node profile-driver matrix (5 protocols × 3 shapes) — test-only |
+is a projection of it. This page describes the design that discharges
+the theorem. It states the required design, not an audit of the shipped
+code; known gaps are tracked in
+[`specs/escalations/`](https://github.com/witlox/kiseki/tree/main/specs/escalations).
 
 ## Bounded contexts
 
-The domain is organized into eight bounded contexts
-(`specs/domain-model.md`), each with a distinct responsibility, failure
-domain, and scaling concern:
+The domain has eight bounded contexts
+([`specs/domain-model.md`](https://github.com/witlox/kiseki/blob/main/specs/domain-model.md)),
+each with its own responsibility, failure domain and scaling concern:
 
-1. **Log** -- Delta ordering, Raft consensus, shard lifecycle
-2. **Chunk Storage** -- Encrypted chunk persistence, placement, EC, GC
-3. **Composition** -- Tenant-scoped metadata assembly, namespace management
-4. **View Materialization** -- Protocol-shaped materialized projections
-5. **Protocol Gateway** -- NFS and S3 wire protocol translation
-6. **Native Client** -- Client-side library on compute nodes: FUSE, native API, transport selection, cache
-7. **Key Management** -- System DEK/KEK, tenant KMS providers, crypto-shred
-8. **Control Plane** -- Tenancy, IAM, quota, policy, federation
+1. **Log**: delta ordering, Raft consensus per shard, shard lifecycle.
+2. **Chunk Storage**: encrypted chunk persistence, placement, EC, GC.
+3. **Composition**: tenant-scoped assembly of chunks into files and
+   objects; namespace management.
+4. **View Materialization**: protocol-shaped projections of shards.
+5. **Protocol Gateway**: NFS and S3 wire-protocol translation.
+6. **Native Client**: client library on compute nodes (FUSE, native API,
+   transport selection, cache).
+7. **Key Management**: the system master key, tenant KMS providers,
+   rotation, crypto-shred.
+8. **Control Plane**: tenancy, IAM, quota, policy, placement, federation.
 
-**Workflow Advisory** is cross-cutting, not a bounded context, and
-**Block I/O** handles raw device management underneath chunk storage.
+**Workflow Advisory** is cross-cutting, not a bounded context. **Block
+I/O** manages raw devices underneath Chunk Storage (ADR-029). See
+[Bounded Contexts](bounded-contexts.md) for each context's invariants.
+
+## Workspace structure
+
+The system is a single Rust workspace (ADR-027). The context-to-crate
+map is
+[`specs/architecture/module-graph.md`](https://github.com/witlox/kiseki/blob/main/specs/architecture/module-graph.md):
+
+| Crate | Purpose |
+|---|---|
+| `kiseki-common` | Shared types, HLC, identifiers, errors, advisory domain types (ADR-021) |
+| `kiseki-proto` | Generated protobuf/gRPC code; the wire boundary between contexts |
+| `kiseki-tracing` | Tracing and telemetry helpers (ADR-015) |
+| `kiseki-crypto` | AEAD (AES-256-GCM), envelopes, key derivation, tenant KMS provider trait (ADR-003, ADR-028) |
+| `kiseki-raft` | Shared Raft configuration, log store and multiplexed transport (ADR-026, ADR-041) |
+| `kiseki-transport` | Transport abstraction: TCP+TLS, RDMA verbs, CXI/libfabric |
+| `kiseki-log` | Log context: deltas, shards, intent store, Raft groups |
+| `kiseki-block` | Raw block device I/O, bitmap allocator (ADR-029) |
+| `kiseki-chunk` | Chunk Storage: placement, erasure coding, GC, devices |
+| `kiseki-chunk-cluster` | Cross-node chunk fragment fabric |
+| `kiseki-composition` | Composition context: namespaces, refcounts, composition store (ADR-040) |
+| `kiseki-view` | View Materialization: stream processors, MVCC pins |
+| `kiseki-gateway` | Protocol Gateway: NFS, pNFS (ADR-038), S3, native data service (ADR-042) |
+| `kiseki-fuse-sys`, `kiseki-fuse` | FUSE bindings and session (ADR-043) |
+| `kiseki-client` | Native Client: FUSE mount, C FFI, transport selection, cache (ADR-031) |
+| `kiseki-keymanager` | System key manager (ADR-007) |
+| `kiseki-audit` | Append-only audit log, per-tenant shards (ADR-009) |
+| `kiseki-advisory` | Workflow advisory runtime (ADR-020, ADR-021) |
+| `kiseki-backup` | Snapshot and restore (ADR-016) |
+| `kiseki-control` | Control plane: tenancy, IAM, policy, federation (ADR-027) |
+| `kiseki-server` | Storage node binary |
 
 ## Data path
 
 ```
-Client (plaintext) ──► Gateway (encrypts)
-                              │
-                              ▼
-                         Composition
-                         (assemble chunks, record delta)
-                              │
-               ┌──────────────┴──────────────┐
-               ▼                             ▼
-     Intent store → Log (Raft)          Chunk Storage
-     (quorum-durable intent;            (write encrypted
-      Raft orders it later)              chunk to device)
+Client ──► Gateway / Native Client (encrypt)
+                     │
+                     ▼
+                Composition
+       (chunk references, build delta)
+                     │
+          ┌──────────┴───────────┐
+          ▼                      ▼
+     Chunk Storage          Intent store
+   (encrypted chunks,      (delta intent on
+    durable on min_acks)    min_acks replicas)
+          └──────────┬───────────┘
+                     │  ack once both are durable
+                     ▼
+              Shard log (Raft)
+     (incorporates intents in perspective-sequence order)
 ```
 
-**Write path**: The gateway encrypts chunk data with a system DEK; the
-tenant KEK wraps access to it. On the shipped system this is the gateway
-for every client, the FUSE client included — it sends plaintext, and
-client-side encryption (domain model §6) is specified, not built. The
-composition layer assembles chunk references and records a delta. For
-S3, object and native writes the acknowledgement comes once the chunks
-(I-L5) and the delta's intent are durable on a quorum of replicas
-(I-L2, ADR-047); Raft incorporates the intent into the shard log
-afterwards. POSIX surfaces apply synchronously. Until incorporation the
-write lives in the intent set (theorem [D2b](theorem.md)).
+**Write path.** Chunk data is encrypted with a per-object system DEK
+before it leaves the component acting for the tenant (I-K1, I-K2). The
+gateway encrypts for NFS and S3 clients; the domain model assigns the
+same work to the native client. The composition layer records the chunk
+references and builds a delta. A write is acknowledged once its chunks
+(I-L5) and its delta's intent (I-L2) are durable on a quorum
+(`min_acks`) of replicas, with an ingress-assigned perspective sequence
+(ADR-047). Raft incorporates the intent into the shard log afterwards,
+which gives the single per-shard order (I-L1) and reader visibility.
+Until then the write is in the shard's intent set (theorem
+[D2b](theorem.md)). POSIX surfaces (NFS, FUSE) apply synchronously, so
+their acknowledged writes are already visible (ADR-047 Rev-2 F-3).
 
-**Read path**: The client issues a view lookup. The view is derived from
-the shard's truth — the shard base plus the retained deltas (I-V1,
-theorem D4–D5). The view resolves chunk references. Chunks are read from
-devices, decrypted, and returned to the client.
+**Read path.** A read resolves a path or key through a view, which is a
+projection of a prefix of the shard's truth: the shard base plus the
+retained deltas (I-V1, I-V2; theorem D4, D5, D9). The view yields chunk
+references; chunks are read, decrypted and returned. POSIX surfaces see
+every write whose close or fsync completed first; S3 and native reads
+may be bounded-stale (I-CS2), and a client that presents its
+perspective sequence reads its own writes (I-V5).
+
+See [Data Flow](data-flow.md) for the full paths.
+
+## Key hierarchy
+
+Encryption has two layers (ADR-002, ADR-003):
+
+- The **system master key** (one per key epoch) is held by the system
+  key manager, a Raft-replicated service (ADR-007, I-K12).
+- The **tenant KEK** is held by the tenant's KMS (ADR-028). It wraps
+  each object's **object secret** and the tenant root.
+- A **system DEK** is never stored. It is derived per object in two
+  stages: `sys_key = HKDF(system_master_key[epoch], object_id)`, then
+  `DEK = HKDF(sys_key ‖ object_secret, object_id)`. Neither the master
+  key nor the tenant KEK alone yields a DEK (I-K3, I-K4).
+
+Destroying the tenant KEK is crypto-shred (I-K5): the tenant's objects
+become unreadable to everyone, Kiseki included. The exception is a chunk
+shared through opt-in cross-tenant dedup that another tenant still
+references. Dedup is per tenant by default (I-K10, I-X2). See
+[Encryption](encryption.md).
 
 ## Control path
 
@@ -102,16 +135,18 @@ Admin ──► Control Plane (gRPC)
               │
               ├── Tenant / Namespace / Quota / Policy
               ├── Flavor management
+              ├── Namespace shard map (I-L15)
               ├── Federation (async cross-site)
               └── Advisory policy (hint budgets, profiles)
 ```
 
-The control plane manages tenant lifecycle, IAM, quotas, compliance tags,
-placement policy, and federation. It communicates with storage nodes via
-gRPC on the management network. The `kiseki-control` crate depends only
-on `kiseki-common`, `kiseki-proto` and `kiseki-tracing` (crate-graph
-firewall, ADR-027); it is linked into `kiseki-server`, not shipped as a
-separate binary.
+The control plane manages tenant lifecycle, IAM, quotas, compliance
+tags, placement policy and federation. Its state is a Raft log of its
+own (theorem D5b), which holds the namespace shard map (I-L15) and node
+and device lifecycle. `kiseki-control` depends only on `kiseki-common`
+and `kiseki-proto`; the crate-graph firewall keeps it off the data path
+(ADR-027). If the control plane is unavailable, the data path continues
+on last-known configuration.
 
 ## Advisory path (ADR-020)
 
@@ -123,59 +158,36 @@ Client ──hints──► Advisory Runtime ──telemetry──► Client
                       └── Audit advisory events
 ```
 
-The workflow advisory system is a cross-cutting concern (not a bounded
-context). It carries two flows over a bidirectional gRPC channel per
-declared workflow:
+The workflow advisory system carries two flows over one bidirectional
+channel per declared workflow, on the data fabric under the workload's
+mTLS identity (I-WA3):
 
-- **Hints** (client to storage): advisory steering signals for prefetch,
-  affinity, priority, and phase-adaptive tuning. Never authoritative (I-WA1).
+- **Hints** (client to storage): steering signals for prefetch,
+  affinity, priority and phase-adaptive tuning. Never authoritative
+  (I-WA1); a hint cannot extend a tenant's capabilities (I-WA14).
 - **Telemetry feedback** (storage to client): caller-scoped signals about
-  backpressure, locality, materialization lag, and QoS headroom (I-WA5).
+  backpressure, locality, materialization lag and QoS headroom (I-WA5).
 
-The advisory runtime runs on a dedicated tokio runtime, isolated from the
-data path. Advisory failures never block data-path operations (I-WA2).
+The advisory runtime is isolated from the data path, and advisory
+failures never block a data-path operation (I-WA2, ADR-021).
 
-## Network ports
+## Networks and transport security
 
-| Port | Purpose |
-|---|---|
-| 9100 | Data-path gRPC (Log, Chunk, Composition, View, Discovery) |
-| 9101 | Advisory gRPC (WorkflowAdvisoryService) |
-| 9102 | Advisory stream (`KISEKI_ADVISORY_STREAM_ADDR`) |
-| 9000 | S3 HTTP gateway |
-| 2049 | NFS MDS (v3 + v4.1 + v4.2) |
-| 111 | Portmapper (`KISEKI_PORTMAP_ADDR`; `disabled` turns it off) |
-| 2052 | pNFS Data Server (NFSv4.1 Flex Files layout) |
-| 9090 | Prometheus metrics + health + admin UI |
-| — | Raft (`KISEKI_RAFT_ADDR`; no default). **Plaintext TCP** — see [Raft](raft.md#transport-and-security) |
+Every link that carries tenant data is authenticated and encrypted
+(theorem Ax-C; I-K2). Data-fabric connections use mTLS with per-tenant
+certificates signed by the cluster CA (I-Auth1, I-K13). Raft runs on the
+data fabric over one multiplexed TLS listener per node (ADR-026,
+ADR-041). The client protocol edge carries plaintext to an authorized
+client by design (I-K2, I-PN3), over TLS.
 
-Defaults from `crates/kiseki-server/src/config.rs`. TLS on these
-listeners is enabled only when `KISEKI_CA_PATH`, `KISEKI_CERT_PATH` and
-`KISEKI_KEY_PATH` are all set; otherwise the server runs plaintext.
-
-## Binaries
-
-| Binary | Contents | Deployment |
-|---|---|---|
-| `kiseki-server` | Log, Chunk, Composition, View, Gateway, Audit, Advisory, control plane, per-node key store | Every storage node |
-| `kiseki-client` | Client CLI: staging, cache, FUSE mount (`kiseki-client mount`) | Compute nodes |
-| `kiseki-admin` | Remote administration CLI over the REST API (`:9090`) | Operator workstation |
-| `kiseki-storage` | gRPC client for `StorageAdminService` (ADR-025) | Operator workstation |
-
-There is no separate key-server or control-plane binary. ADR-007's
-Raft-replicated key manager exists as `OpenRaftKeyStore` in
-`kiseki-keymanager` but is not wired into the server.
+Listener ports and their configuration are operational settings; see
+[Environment variables](../api/environment.md).
 
 ## Formal verification
 
-24 Anneal units prove per-function contracts of 153 production Rust
-functions against their compiled MIR
-([Anneal](https://github.com/google/anneal), `make verify-lean`), with
-zero code duplication between `crates/` and `verification/`. 14 Lean 4
-protocol modules (93 replayed theorems) prove lemma-level statements
-over abstract models that are bound to no production code. 202 of the
-211 invariants are named by some `.lean` file: that counts attribution,
-not enforcement, and a proven kernel function is not necessarily called
-by the shipped path. The [correctness theorem](theorem.md) is not
-mechanized (its §8). See
-[Formal Verification (Lean 4)](formal-verification.md).
+The theorem's safety clauses are mechanized in Lean 4 and derived from
+the lemmas; progress (P) is stated, not proved. Verified kernel
+functions are proven against their compiled MIR. A proof is not
+enforcement: a proven function is enforcement only where the shipped
+path calls it. See [Formal Verification (Lean 4)](formal-verification.md)
+for what is proven and how the figures are derived.

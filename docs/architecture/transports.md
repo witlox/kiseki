@@ -1,157 +1,191 @@
 # Transport Layer
 
-The `kiseki-transport` crate provides a pluggable transport abstraction
-for bidirectional byte-stream connections. It ships with a TCP+TLS
-reference implementation and feature-flagged support for HPC fabric
-transports.
+Kiseki separates *what* a native client may ask for from *how the bytes
+travel*. The native gateway's **service contract** defines the verbs,
+their semantics and the error taxonomy once; a **transport binding** maps
+that contract onto one wire protocol. No binding redefines a verb or a
+type (ADR-042 §1–§2, I-NG27).
+
+This page covers the native data path and the links between Kiseki
+nodes. Protocol gateways (S3, NFS, pNFS) speak their own wire protocols
+over TLS; see [Data Flow](data-flow.md).
 
 ---
 
-## Transport trait
+## Bindings
 
-The `Transport` trait is the core abstraction:
+Four bindings are specified (ADR-042 §2):
 
-```rust
-// crates/kiseki-transport/src/traits.rs
-pub trait Connection: AsyncRead + AsyncWrite + Send + Unpin + 'static {
-    fn peer_identity(&self) -> &PeerIdentity;
-    fn remote_addr(&self) -> SocketAddr;
-}
+| Binding | Wire | Authentication | Latency class |
+|---|---|---|---|
+| **gRPC/h2** | protobuf over HTTP/2 over TLS/TCP | mTLS | Standard |
+| **TCP-framed** | length-prefixed postcard frames over TLS/TCP, multiplexed by request ID | mTLS | Low |
+| **ibverbs** | RDMA send/recv for control, RDMA read/write for bulk payload (InfiniBand, RoCEv2) | mTLS over rdma-cm | RDMA |
+| **libfabric** | tagged messages via OFI (Slingshot/Cassini via the `cxi` provider; generic `verbs`) | per provider, below | RDMA |
 
-pub trait Transport: Debug + Send + Sync + 'static {
-    type Conn: Connection;
-    fn connect(&self, addr: SocketAddr)
-        -> impl Future<Output = Result<Self::Conn, TransportError>> + Send;
-    fn name(&self) -> &'static str;
-}
+- **gRPC/h2** is the universal fallback. It is the binding for clients
+  outside the HPC fabric and for compliance or audit deployments that
+  want standard tooling (ADR-042 §2.1, §3.3).
+- **TCP-framed** is the default on commodity datacenter networks. It has
+  the same frame shape as the Raft transport (ADR-041) and avoids the
+  HTTP/2 framing cost (ADR-042 §2.2).
+- **ibverbs** and **libfabric** serve RDMA-capable fabrics. Inside
+  libfabric, providers rank `cxi > verbs > sockets/tcp`. The `efa`
+  provider is deferred (ADR-042 §2.4.3–§2.4.4).
+
+---
+
+## Runtime selection
+
+Bindings are chosen at runtime from what the hardware and OS offer, not
+at build time (ADR-042 Decision, §3).
+
+**Server side** (ADR-042 §3.1). Startup runs three phases:
+
+1. **Probe.** Each binding checks its own prerequisites and either
+   reports itself available, with a latency class, or disqualifies
+   itself. Probes run one at a time and are read-only. A system library
+   is loaded only from a validated absolute path.
+2. **Port-conflict check.** Two bindings on the same address is fatal.
+3. **Listener spawn.** A binding that fails to spawn is dropped. The
+   node fails to start only if no binding survives.
+
+The node listens on every surviving binding and advertises them, per
+node, in the topology.
+
+**Client side** (ADR-042 §3.2, I-NG27). The client probes its own
+environment and reads the topology from a seed node (ADR-008). It then
+picks a binding **per edge**: each client-to-node connection takes the
+highest latency class (`RDMA > Low > Standard`) that both ends support.
+One session may use libfabric to some nodes and TCP-framed to others,
+because the contract types are identical across bindings.
+
+**Operator pin.** `KISEKI_NATIVE_TRANSPORT={grpc|tcp|ibverbs|libfabric|auto}`
+pins one binding, for diagnosis or audit (ADR-042 §3.1, I-NG27). Pinning
+a binding that cannot serve is an error, never a silent fallback.
+
+**Failure.** If a binding's listener fails mid-flight, the node removes
+it from its advertisement and bumps `topology_version`. It then restarts
+the listener with backoff. Clients fall back to the next mutually
+supported binding (ADR-042 §3.4, I-NG13). The class ranking is coarse
+by design; ADR-042 §3.6 lists what it hides.
+
+```mermaid
+flowchart LR
+    C["Native client<br/>local probe"] -->|"seed, then topology"| T["Topology<br/>bindings per node"]
+    T --> S{"Per edge:<br/>best class both ends support"}
+    S -->|"RDMA"| R["libfabric / ibverbs"]
+    S -->|"Low"| F["TCP-framed"]
+    S -->|"Standard"| G["gRPC/h2"]
 ```
 
-`kiseki-server` and `kiseki-client` depend on `kiseki-transport`. Raft
-does **not**: `kiseki-raft` has its own TCP transport
-(`kiseki-raft/src/tcp_transport.rs`), which the server runs without TLS
-— see [Raft: transport and security](raft.md#transport-and-security).
+---
+
+## Authentication
+
+Data-fabric authentication is mTLS with per-tenant certificates signed
+by the **Cluster CA**. No real-time auth server sits on the data path
+(I-K13, I-Auth1). SPIFFE/SPIRE is an alternative to raw mTLS (I-Auth3).
+Every binding uses the same trust root, so operators manage one PKI
+(ADR-042 §2.4.2, §5).
+
+The tenant identity is the certificate's SAN URI
+(`spiffe://kiseki/tenant/<org_id>`):
+
+- The SAN is reduced to a **canonical form** (glossary: *Canonical SAN
+  URI form*). A certificate must carry exactly one matching SAN
+  (I-NG21).
+- Each request's `tenant_id` must equal the canonical SAN byte for byte.
+  A request that fails this check is rejected before any gateway work
+  runs (I-NG1). Handle tokens are bound to the SAN that minted them
+  (I-NG17).
+- Each binding extracts the SAN at its own connection hook, and handlers
+  read it through one interface (ADR-042 §5.1).
+
+**cxi.** Slingshot/Cassini auth-keys prove that a peer is a cluster
+member, not which tenant it acts for. Every libfabric/cxi connection
+therefore opens with a `CxiAttestationEnvelope`, checked before any
+other frame (I-NG25, glossary: *CXI attestation envelope*). The envelope
+carries:
+
+- the certificate chain;
+- the canonical SAN;
+- a timestamp and a nonce, for replay protection;
+- a signature over the message.
+
+Four DoS controls run before the envelope is decoded (I-NG26):
+per-source rate limiting, size caps, a failure cooldown, and a bounded
+pool for signature verification.
+
+**Revocation.** Each binding checks revocation (CRL/OCSP, ADR-023) when
+a connection is established, and re-checks it periodically. A revoked
+certificate's connections are closed (ADR-042 §5.5). A revoked
+certificate cannot open a new connection, so its handle tokens become
+unusable (I-NG17).
 
 ---
 
-## TCP+TLS (reference implementation)
+## Links between Kiseki nodes
 
-The `TcpTlsTransport` is always available and serves as the universal
-fallback:
+- **Raft.** Each node has one listener that carries every shard group,
+  in length-prefixed frames tagged with the shard ID (ADR-041,
+  amending ADR-026). Peers authenticate with mTLS at the handshake
+  (ADR-041 "What does NOT change").
+- **Chunk fabric.** Fragment traffic between storage nodes
+  (`ClusterChunkService`) is internal only. It runs over mTLS and is
+  restricted to fabric-node identities (api-contracts.md).
 
-- **mTLS**: Cluster CA validation with per-tenant certificates (I-Auth1,
-  I-K13)
-- **SPIFFE**: SAN-based SVID validation for workload identity (I-Auth3)
-- **CRL**: `TlsConfig::server_config_with_crl` accepts a revocation
-  list, but **the server never applies one**: `KISEKI_CRL_PATH` is parsed
-  into the config and then only copied, never passed to a TLS builder, so
-  a revoked certificate keeps access
-  ([escalation](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md) #7)
-- **Connection pooling**: Configurable pool size per peer
-- **Keepalive**: TCP keepalive for connection health
-- **Timeouts**: Configurable connect, read, and write timeouts
-
-Configuration: `TlsConfig` with CA cert, node cert, node key, and
-optional CRL path.
+No plaintext payload crosses any of these links (I-K2). Ax-C of
+[The Correctness Theorem](theorem.md) assumes every link that carries
+tenant data is authenticated and encrypted. Clause (N)'s adversaries
+include the network observer (A-E4, theorem D10).
 
 ---
 
-## RDMA verbs (feature: `verbs`)
+## Encryption boundary at the client edge
 
-Native InfiniBand and RoCEv2 support for low-latency HPC fabrics:
+A client authorized for a tenant receives plaintext by design (I-K2,
+theorem (N)). ADR-042 §10 defines two modes per namespace:
 
-- **InfiniBand**: Direct RDMA over InfiniBand fabric (`VerbsIb`)
-- **RoCEv2**: RDMA over Converged Ethernet (`VerbsRoce`)
-- **Device selection**: Auto-detects the first available IB device, or
-  uses the device named in `KISEKI_IB_DEVICE`
-- **Zero-copy**: RDMA read/write for chunk data transfer
-
-The verbs module uses `unsafe` code for FFI calls to `libibverbs`.
-Each unsafe block has a per-block SAFETY comment.
-
----
-
-## CXI/libfabric (feature: `cxi`)
-
-HPE Slingshot fabric support via libfabric:
-
-- **CXI provider**: Lowest-latency transport on Slingshot-equipped systems
-- **libfabric**: Uses the libfabric API (`fi_*` calls) for fabric
-  operations
-- **Feature-flagged**: Only compiled when `cxi` feature is enabled
-
-The CXI module uses `unsafe` code for FFI calls to libfabric.
+- **`crypto_boundary = ServerOnly`** (default). The server decrypts and
+  returns plaintext over the binding's secured channel.
+- **`crypto_boundary = TrustedCompute`**. The server returns sealed
+  envelopes plus a DEK-fetch ticket. The client obtains the per-object
+  system-layer key and unwraps the object secret under the tenant KEK,
+  which it already holds. It then derives the DEK and decrypts locally
+  (ADR-003 Rev 2). This mode requires
+  `crypto_shred_policy = best_effort` (I-NG6c) and cluster-admin
+  approval. It is what makes GPU-direct and zero-copy receive possible
+  on the RDMA bindings.
 
 ---
 
-## FabricSelector
+## Observability
 
-The `FabricSelector` provides priority-based transport selection with
-automatic failover:
-
-```
-Priority 0: CXI        (Slingshot, lowest latency)
-Priority 1: VerbsIb    (InfiniBand)
-Priority 2: VerbsRoce  (RoCEv2)
-Priority 3: TcpTls     (always available, universal fallback)
-```
-
-At boot, the selector probes for available transports (hardware presence
-check). On connection, it selects the highest-priority available transport.
-On failure, it falls back to the next-best transport.
-
-The `TransportHealthTracker` monitors transport health and marks transports
-as unhealthy after repeated failures, temporarily removing them from
-selection until they recover.
-
----
-
-## GPU-direct (planned)
-
-Future support for direct GPU memory access:
-
-- **NVIDIA cuFile** (feature: `gpu-cuda`): GPUDirect Storage for direct
-  NVMe-to-GPU data transfer
-- **AMD ROCm** (feature: `gpu-rocm`): ROCm-based GPU direct access
-
-These features bypass CPU memory for chunk data, reducing latency for
-AI training workloads.
-
----
-
-## NUMA-aware thread pinning
-
-The `NumaTopology` module provides NUMA-aware thread pinning for optimal
-memory locality:
-
-- Auto-detects NUMA topology on Linux via `sched_setaffinity`
-- Pins I/O threads to the NUMA node closest to the network device
-- Reduces cross-NUMA memory access latency for high-throughput workloads
-
----
-
-## Metrics and health
-
-The transport layer exports Prometheus metrics via `TransportMetrics`:
-
-- Connection count per transport type
-- Bytes sent/received per transport
-- Connection errors and failover events
-- Latency histograms per transport
-
-Health tracking (`TransportHealthTracker`) provides per-transport health
-status for the selector's failover decisions.
+Contract-level metrics and audit events are the same on every binding
+(I-NG7). Per-binding metrics cover connection counts, handshake failures
+by reason, listener crashes, pins, and topology refreshes by reason
+(ADR-042 §12.1).
 
 ---
 
 ## Invariant mapping
 
-| Invariant | What `TcpTlsTransport` provides | Shipped gaps |
-|---|---|---|
-| I-K2 | TLS on connections made through it | The server enables TLS only when `KISEKI_CA_PATH`, `KISEKI_CERT_PATH` and `KISEKI_KEY_PATH` are all set, otherwise plaintext; the chunk fabric falls back to plaintext if its TLS build fails (`runtime.rs`); Raft never uses TLS; `kiseki-client mount` connects with `connect_plaintext` |
-| I-K13 | mTLS with Cluster CA validation | Not on Raft, nor on the FUSE client's native connection |
-| I-Auth1 | Client certificate required | As for I-K13; revocation not applied (see CRL above) |
-| I-Auth3 | SPIFFE SVID validation via SAN matching (RFC 3986 percent-decode & SAN uniqueness proven in `inplace_spiffe_san_kernel`; see [Formal Verification](formal-verification.md)) | — |
+| Invariant | What the transport layer provides |
+|---|---|
+| I-K2 | No plaintext payload between Kiseki components; plaintext only to an authorized client |
+| I-K13, I-Auth1 | mTLS against the Cluster CA on every binding; no auth server on the data path |
+| I-Auth3 | SPIFFE SVIDs as the tenant identity (SAN URI) |
+| I-NG1, I-NG17, I-NG21 | Canonical SAN equals request tenant; tokens bound to SAN; exactly one tenant SAN |
+| I-NG25, I-NG26 | cxi attestation before any frame; pre-auth DoS controls |
+| I-NG27 | Contract/binding split, runtime probe, per-edge selection, operator pin |
 
-Confidentiality on the wire is part of clause (N) of
-[The Correctness Theorem](theorem.md), whose adversaries include the
-network observer (A-E4).
+SAN canonicalization (I-Auth1, I-Auth3, I-NG1, I-NG17, I-NG21) is among
+the mechanized kernels. I-K2 is stated in a protocol module. See
+[Formal Verification](formal-verification.md). A proof covers the
+predicate, not its callers.
+
+Gaps between this design and the shipped code are tracked in
+[`specs/escalations/`](https://github.com/witlox/kiseki/tree/main/specs/escalations),
+notably
+[`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).

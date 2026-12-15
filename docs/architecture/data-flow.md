@@ -1,181 +1,225 @@
 # Data Flow
 
-This page describes the write, read, inline, and cross-node data paths
-through the Kiseki system.
+This page describes the write, read, inline and cross-node data paths
+through Kiseki, as the specification requires them.
 
-For the layers *below* this one — the storage engine, filesystem
-journal, block layer and device, and every point at which something
-calls `fsync` — see [Write Durability Stack](write-durability-stack.md).
+When a write may be acknowledged, and what it must then survive, is on
+[Write Durability](write-durability.md). How the current build makes it
+durable (storage engine, filesystem journal, block layer and device) is
+on the operational page,
+[Write Durability Stack](../operations/write-durability-stack.md).
 
-The durability and read guarantees these paths must meet are clauses
-(D) and (R) of [The Correctness Theorem](theorem.md). An acknowledged
-write is in the shard's intent set or its log (D2b, clause D); a read
-returns a projection of a durable prefix (clause R).
+The guarantees these paths must meet are clauses (D) and (R) of
+[The Correctness Theorem](theorem.md). An acknowledged write is in the
+shard's intent set or its log (D2b, clause D); a read returns a
+projection of a durable prefix (clause R).
 
 ---
 
 ## Write path
 
 ```
-┌──────────┐    plaintext     ┌──────────────────┐
-│  Client  │ ──────────────► │     Gateway       │
-│          │                 │                   │
+┌──────────┐    plaintext    ┌───────────────────┐
+│  Client  │ ──────────────► │ Gateway           │
+│          │   (over TLS)    │                   │
 └──────────┘                 └────────┬──────────┘
                                       │ 1. Split into chunks
-                                      │ 2. Chunk ID from plaintext;
-                                      │    encrypt with system DEK
+                                      │ 2. Chunk ID; derive DEK;
+                                      │    encrypt
                                       ▼
                              ┌──────────────────┐
                              │   Composition    │
-                             │                  │
-                             │ 3. Record chunk  │
-                             │    references    │
-                             │ 4. Build delta   │
+                             │ 3. Chunk refs    │
+                             │    + build delta │
+                             │ 4. Route to shard│
                              └───────┬──────────┘
                                      │
                             ┌────────┴────────┐
                             ▼                 ▼
-                   ┌──────────────┐   ┌──────────────┐
-                   │ Intent store │   │ Chunk Storage │
-                   │              │   │               │
-                   │ 5. Intent    │   │ 5. Write      │
-                   │    durable   │   │    encrypted  │
-                   │    on quorum │   │    chunk; EC  │
-                   │      ↓       │   │    across     │
-                   │ 7. Raft      │   │    pool       │
-                   │    orders it │   │               │
-                   └──────────────┘   └──────────────┘
-                     6. Ack (after both halves of 5)
+                   ┌──────────────┐   ┌───────────────┐
+                   │ Chunk Storage│   │ Intent store  │
+                   │ 5a. Write    │   │ 5b. Intent    │
+                   │  encrypted   │   │  durable on   │
+                   │  chunk; EC / │   │  min_acks     │
+                   │  replication │   │  replicas     │
+                   └──────────────┘   └───────┬───────┘
+                     6. Ack (after 5a and 5b) │
+                                              ▼
+                                     ┌───────────────┐
+                                     │ Shard log     │
+                                     │ 7. Raft       │
+                                     │  incorporates │
+                                     │  the intent   │
+                                     └───────────────┘
 ```
 
-### Step-by-step
+### Step by step
 
-1. **Chunking**: The gateway cuts each write payload into fixed-size
-   pieces of `MAX_PLAINTEXT_PER_CHUNK` (64 MiB, `mem_gateway.rs:75`); a
-   smaller payload is a single chunk. Content-defined chunking with Rabin fingerprinting is
-   specified (`specs/ubiquitous-language.md`, ADR-005) but not built.
+1. **Chunking.** Write payloads are cut into variable-size chunks by
+   content-defined chunking (Rabin fingerprinting;
+   [ubiquitous language](https://github.com/witlox/kiseki/blob/main/specs/ubiquitous-language.md),
+   ADR-005).
 
-2. **Chunk ID and encryption**: Each chunk gets a content-addressed ID
-   — BLAKE3 of the plaintext by default, a keyed BLAKE3 hash when the
-   tenant opts out of cross-tenant dedup, or SHA-256 / HMAC-SHA256 with
-   `KISEKI_CHUNK_HASH=sha256` (ADR-044 rev 2). The chunk is encrypted
-   with a system DEK derived from the chunk ID (ADR-003, ADR-044).
-   Encryption happens in the gateway for every client on the shipped
-   system: S3/NFS clients send plaintext to it (over TLS only when the
-   server's TLS variables are set), and the FUSE client does too, over
-   plaintext TCP. Client-side encryption (domain model §6) is specified,
-   not built.
+2. **Chunk ID and encryption.** Each chunk's ID is a per-tenant keyed
+   hash of its plaintext by default, or the plain hash for a tenant
+   that opts in to cross-tenant dedup (I-K10, I-X2). The hash profile
+   is BLAKE3 (keyed BLAKE3 for the per-tenant ID) by default, and
+   SHA-256 / HMAC-SHA256 under the FIPS profile (ADR-044 rev 2,
+   ADR-003 Rev 2). The chunk's object secret is a convergent keyed hash of
+   its plaintext. The DEK is derived, never stored (ADR-003 Rev 2):
+   `sys_key = HKDF(system_master_key[epoch], chunk_id)`, then
+   `DEK = HKDF(sys_key ‖ object_secret, chunk_id)`. The chunk is sealed
+   with AES-256-GCM (I-K7). Plaintext does not cross the wire between
+   Kiseki components (I-K2): for NFS and S3 the gateway encrypts; the
+   domain model assigns the same work to the native client.
 
-3. **Compose**: The composition layer records chunk references and
-   constructs a delta describing the mutation (create, update, delete).
+3. **Compose.** The composition layer records the chunk references and
+   builds a delta describing the mutation (create, update, delete).
+   Each chunk reference carries the tenant's wrapped object secret for
+   that chunk; the chunk envelope carries none (ADR-003 Rev 2). The
+   delta's payload (names, attributes, inline data) is encrypted under
+   its own derived DEK, with a random object secret wrapped in the
+   delta's envelope (I-K3, I-L7).
 
-4. **Route**: The delta is routed to the owning shard (ADR-033).
+4. **Route.** The delta goes to the shard that owns its `hashed_key`,
+   per the namespace shard map (I-L15, ADR-033).
 
-5. **Make durable**: Encrypted chunks are written to affinity pool
-   devices with erasure coding (or N-copy replication, per pool policy),
-   and the delta's intent is written to the intent store on a quorum
-   (`min_acks`) of the shard's replicas with a perspective sequence
-   (ADR-047).
+5. **Make durable.**
+   - (a) Encrypted chunks are written to devices in the affinity pool,
+     with erasure coding or N-copy replication per pool policy (I-C3,
+     I-C4). Chunks are durable before the delta that references them
+     becomes visible (I-L5).
+   - (b) The delta's intent, stamped with an ingress-assigned
+     perspective sequence (an HLC triple), is written to the shard's
+     intent store on a quorum (`min_acks`) of its replicas (I-L2,
+     ADR-047 §1–2). `min_acks` is a majority of the shard's voters
+     (theorem D2b).
 
-6. **Ack**: For S3, object and native writes the client is acknowledged
-   once the chunks are durable (I-L5) and the intent is quorum-durable
-   (I-L2) — **before** Raft orders the delta. POSIX surfaces apply
-   synchronously (ADR-047 Rev-2 F-3).
+6. **Ack.** For S3, object and native writes the client is acknowledged
+   once 5a and 5b are both quorum-durable, **before** Raft orders the
+   delta (I-L2, I-CS1). POSIX surfaces (NFS, FUSE) apply synchronously:
+   `close()` returns only once the write is applied, which preserves
+   close-to-open (ADR-047 Rev-2 F-3, ADR-013).
 
-7. **Incorporation**: Raft incorporates the intent into the shard log
-   in perspective-sequence order, after which it becomes visible to
-   readers. Between 6 and 7 the write lives in the intent set (theorem
-   D2b).
+7. **Incorporation.** The shard leader appends pending intents into the
+   Raft log in perspective-sequence order, up to a stability watermark
+   computed from a majority of replicas (ADR-047 §3, Rev-2 F-1). The
+   delta then becomes visible to readers. Between 6 and 7 the write is
+   in the intent set (theorem D2b). Each acknowledged write enters the
+   log exactly once; retries are recognised by their client idempotency
+   key (I-L16, ADR-047 §5).
 
-NFSv4 departs from this: WRITE replies `FILE_SYNC` while buffering in
-memory, and data is flushed only on CLOSE
-([escalation](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md) #2).
+"Durable" admits page cache on replicated peers. Whole-cluster
+correlated power loss inside the flush window is outside the failure
+model (theorem Ax-F F4); `sync_per_write` closes it (I-L5).
 
 ---
 
 ## Read path
 
 ```
-┌──────────┐                 ┌──────────────────┐
-│  Client  │ ◄────────────── │     Gateway       │
+┌──────────┐                 ┌───────────────────┐
+│  Client  │ ◄────────────── │ Gateway           │
 │          │   plaintext     │                   │
-└──────────┘                └────────┬──────────┘
-                                      ▲ 5. Decrypt
-                                      │
+└──────────┘   (over TLS)    └────────┬──────────┘
+                                      ▲ 4. Derive DEK,
+                                      │    decrypt
                              ┌────────┴──────────┐
-                             │   View Lookup     │
-                             │                   │
+                             │   View lookup     │
                              │ 1. Resolve path   │
-                             │    to composition │
-                             │ 2. Get chunk list │
+                             │    or key to a    │
+                             │    composition    │
+                             │    and chunk refs │
                              └────────┬──────────┘
                                       │
                                       ▼
                              ┌──────────────────┐
                              │  Chunk Storage   │
-                             │                  │
-                             │ 3. Read chunks   │
-                             │    from device   │
-                             │ 4. EC decode if  │
+                             │ 2. Read chunks   │
+                             │ 3. EC decode if  │
                              │    degraded      │
                              └──────────────────┘
 ```
 
-### Step-by-step
+### Step by step
 
-1. **View lookup**: The gateway queries a materialized view to resolve a
-   path (POSIX) or key (S3) to a composition and its chunk list. The
-   view is a projection of a prefix of the shard's truth (I-V2; theorem
-   clause R): POSIX surfaces see every write whose close or fsync
-   completed first; S3 and native reads may be bounded-stale (I-CS2).
+1. **View lookup.** The gateway resolves a path (POSIX) or key (S3) to
+   a composition and its chunk references through a materialized view.
+   The view is a projection of a prefix of the shard's truth (I-V2;
+   theorem D9, clause R). The floor depends on the surface:
+   - POSIX, NFS and FUSE readers see every write whose close or fsync
+     completed before the read began (I-V3);
+   - S3, object and native reads may be bounded-stale within
+     `max(view preference, compliance floor)` (I-CS2, I-K9), and a read
+     that presents a perspective sequence covers the client's own writes
+     up to it (I-V5).
 
-2. **Chunk read**: Encrypted chunks are read from the storage devices.
-   If a device is degraded, EC parity reconstructs the missing data.
+   A node that cannot serve a prefix at or above the floor answers
+   unavailable, never "not found" (clause R).
 
-3. **Decrypt**: The gateway derives the system DEK, then decrypts the
-   chunk data with AES-256-GCM. ADR-042 §10 makes server-side decryption
-   (`ServerOnly`) the default and specifies an opt-in `TrustedCompute`
-   mode that returns sealed envelopes for the client to decrypt.
+2. **Chunk read.** Encrypted chunks are read from the devices. Inline
+   content is read from the small-object store (ADR-030 §4).
 
-4. **Return**: Plaintext is returned to the client.
+3. **Reconstruction.** If a device is degraded, EC parity or a replica
+   supplies the missing data.
+
+4. **Decrypt.** The component acting for the tenant unwraps the chunk's
+   object secret from the chunk reference under the tenant KEK, derives
+   the DEK, and decrypts. ADR-042 §10 makes server-side decryption
+   (`ServerOnly`) the default for native reads. Its opt-in
+   `TrustedCompute` mode returns sealed envelopes and the per-chunk
+   `sys_key`, and the client derives the DEK itself; it requires the
+   namespace's `crypto_shred_policy = best_effort`.
+
+5. **Return.** Plaintext goes to the authorized client. The client edge
+   is exempt from I-K2 by design.
 
 ---
 
 ## Inline path (ADR-030)
 
-Small files below the configurable inline threshold bypass chunk storage
-entirely:
+Content below the shard's inline threshold rides in the delta instead
+of chunk storage:
 
 ```
-Client ──► Composition ──► Log (Raft)
-                             │
-                             ▼
-                    Delta with inline payload
-                             │
-                             ▼
-                    Raft replication to voters
-                             │
-                             ▼
-                    State machine apply:
-                    store in small/objects/ (fjall)
+Client ──► Gateway ──► Composition
+                         │
+                         ▼
+             Delta with inline payload
+                         │
+                         ▼
+             Intent on min_acks replicas ──► ack
+                         │
+                         ▼
+             Raft incorporates and replicates to voters
+                         │
+                         ▼
+             State machine apply: offload payload
+             to the per-node small-object store
 ```
 
-**Threshold computation**: The inline threshold for a shard is the minimum
-affordable threshold across all nodes hosting that shard's voter set:
+Inline content is sealed exactly like a chunk and keyed by `chunk_id`
+(ADR-003 Rev 2). For the small class, the data floor and the metadata
+floor are the same intent (ADR-047 §7).
+
+**Threshold.** The inline threshold is per shard: the minimum
+affordable threshold across the nodes hosting the shard's voters
+(I-SF1):
 
 ```
 clamp(min(voter_budgets) / file_count_estimate, INLINE_FLOOR, INLINE_CEILING)
 ```
 
 **Key invariants**:
-- I-L9: Inlined payloads are immutable after write; threshold changes
-  apply prospectively only
-- I-SF5: Inline content is offloaded to the small-object store (fjall at
-  `<data_dir>/small/objects/`, or the ADR-049 pointer-resolved
-  `<mount>/kiseki/small-object/`) on state machine apply; snapshots
-  include inline content from that store
-- I-SF7: Per-shard Raft inline throughput capped at `KISEKI_RAFT_INLINE_MBPS`
-  (default 10 MB/s)
+
+- I-L9: inlined payloads are immutable; threshold changes apply
+  prospectively only.
+- I-SF5: inline content is offloaded to the small-object store on
+  apply, and snapshots include it from there. The in-memory state
+  machine holds no inline content after apply.
+- I-SF6: delta GC deletes the matching small-object entries.
+- I-SF7: per-shard Raft inline throughput is capped (default 10 MB/s);
+  above the cap the effective threshold drops to `INLINE_FLOOR`.
 
 ---
 
@@ -183,51 +227,43 @@ clamp(min(voter_budgets) / file_count_estimate, INLINE_FLOOR, INLINE_CEILING)
 
 ### Raft replication
 
-Each shard runs an independent Raft group (ADR-026). The leader replicates
-log entries (deltas) to followers via the Raft RPC transport. **The Raft
-transport is plaintext, unauthenticated TCP** — TLS is not plumbed into
-`kiseki-log`'s transport (`raft_shard_store.rs:454`;
-[escalation](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md) #3).
-Do not expose Raft ports to untrusted networks.
+Each shard is an independent Raft group (ADR-026). The leader replicates
+log entries (deltas, which are metadata) to the followers. Chunk
+ciphertext never rides Raft. The Raft transport runs on the data fabric
+over one TLS listener per node, multiplexed by shard (ADR-041, I-K2).
 
 ```
 Leader ──► Follower 1 (AppendEntries)
        ──► Follower 2 (AppendEntries)
-       ──► Follower 3 (AppendEntries)
 ```
 
-Committed entries are persisted in `FjallRaftLogStore` on each voter.
+See [Raft Consensus](raft.md).
 
 ### Snapshot transfer
 
-When a follower is too far behind or a new voter joins, the leader sends
-a snapshot: the state machine serialized with postcard as one in-memory
-blob, sent over the Raft transport connection.
-
-For shards with inline data, the snapshot includes all entries from the
-small-object store (I-SF5).
-
-The snapshot carries the retained deltas, not the shard base. On a shard
-whose deltas have been pruned, a newly joining node cannot obtain the
-composition store, and its hydrator halts permanently
-([escalation](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-14-a-node-joining-a-pruned-shard-halts-permanently.md),
-open; the construction is ADR-040 §D6.2, not built).
+A follower that is too far behind, or a new voter, receives a snapshot.
+The snapshot must let it rebuild the shard's truth: the shard base, the
+retained deltas, and the inline content from the small-object store
+(I-L4, I-SF5). The log may not be pruned past a base that a joining
+replica cannot obtain (I-L4). ADR-040 §D6.2 names the base transfer.
 
 ### Chunk replication and EC
 
-Chunks are placed across distinct physical devices within a pool using
-deterministic hashing (CRUSH-like). No two EC fragments of the same chunk
-reside on the same device (I-D4).
+Chunks are placed across distinct physical devices within a pool by
+deterministic hashing (CRUSH-like); no two EC fragments of one chunk
+share a device (I-D4). Fragments travel over the chunk fabric, not over
+Raft; the per-chunk refcount and placement record (cluster chunk state)
+is Raft-replicated metadata (ADR-026).
 
-Device failure triggers automatic repair from EC parity or replicas (I-D1,
-specified; its production trigger was not traced for this page).
-Removing a device is **not** safe today: `RemoveDevice` can delete a
-device that still holds live chunks (I-D5;
-[escalation 2026-12-11](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-11-proven-rules-not-enforced.md)
-B1; ADR-050 accepted, not built).
+A device failure triggers immediate repair from EC parity or replicas
+(I-D1). A device is removed only after evacuation completes (I-D5,
+ADR-050). Moving bytes between devices or tiers never changes the
+folded state (theorem C9).
 
 ### Federation
 
-Federated sites replicate data asynchronously. Only ciphertext is
-replicated -- no key material in the replication stream (I-CS3). All
-federated sites for a tenant connect to the same tenant KMS.
+Federated sites replicate asynchronously and converge eventually; there
+is no cross-site Raft (I-CS3, theorem C8). Only ciphertext is
+replicated, and the replication stream carries no key material. All
+federated sites for a tenant use the same tenant KMS
+([domain model](https://github.com/witlox/kiseki/blob/main/specs/domain-model.md)).
