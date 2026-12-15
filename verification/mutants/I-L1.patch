@@ -1,0 +1,20 @@
+diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
+index dc4095e8..6852b801 100644
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -651,8 +651,14 @@ impl ShardSmInner {
+                 logical: 0,
+                 node_id: kiseki_common::ids::NodeId(0),
+             },
++            // MUTANT (I-L1): each replica stamps its own wall clock at apply.
+             wall: kiseki_common::time::WallTime {
+-                millis_since_epoch: log_index,
++                millis_since_epoch: u64::try_from(
++                    std::time::SystemTime::now()
++                        .duration_since(std::time::UNIX_EPOCH)
++                        .map_or(0, |d| d.as_millis()),
++                )
++                .unwrap_or(log_index),
+                 timezone: "UTC".into(),
+             },
+             quality: kiseki_common::time::ClockQuality::Ntp,

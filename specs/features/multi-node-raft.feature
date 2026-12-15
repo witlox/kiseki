@@ -441,6 +441,15 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     Then a 1MB S3 PUT to the leader fails with intent quorum lost
     And all nodes' incoming intents are allowed
 
+  # I-L1 falsifier: replicas agree on the committed log. Each node's
+  # ReadDeltas answers from its own replica; once their tips meet, the
+  # logs must be byte-identical.
+  @integration @multi-node @cross-node @lemma:I-L1
+  Scenario: Every replica holds the same committed log (I-L1)
+    Given a 3-node kiseki cluster
+    When a client writes 5 objects via the leader
+    Then every node holds the same committed log for the shard
+
   # I-X3 falsifier: a replica's composition store stays reconstructible
   # from its shard's retained deltas. The watermark round prunes only to
   # the minimum hydrator position over every voter; a follower held behind

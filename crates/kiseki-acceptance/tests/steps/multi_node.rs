@@ -1057,6 +1057,162 @@ async fn then_refcount_one_not_tombstoned(w: &mut KisekiWorld) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// I-K10: a chunk id is keyed by default — never the plain content hash.
+//
+// The shipped server derives every chunk id `TenantIsolated` (keyed
+// BLAKE3 / HMAC-SHA256 under the tenant's dedup key). A chunk id equal to
+// the unkeyed hash of its plaintext piece is the opt-in cross-tenant form,
+// which no shipped tenant has chosen, and would make co-occurrence across
+// tenants observable (A-K4).
+// ---------------------------------------------------------------------------
+
+#[then("every chunk id of the written object is keyed, not the hash of its plaintext")]
+async fn then_chunk_ids_keyed(w: &mut KisekiWorld) {
+    let etag = w.cluster.last_etag.clone().expect("etag missing");
+    let body = w
+        .cluster
+        .expected_body
+        .clone()
+        .expect("expected_body missing");
+    let mut chunks = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while chunks.is_empty() {
+        let guard = cluster(w);
+        chunks = composition_chunks_any_node(&guard, &etag).await;
+        assert!(
+            !chunks.is_empty() || std::time::Instant::now() < deadline,
+            "composition {etag} named no chunks on any node within 15s"
+        );
+        if chunks.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+    let unkeyed: Vec<String> = body
+        .chunks(kiseki_gateway::mem_gateway::MAX_PLAINTEXT_PER_CHUNK)
+        .map(|piece| {
+            let id = kiseki_crypto::chunk_id::derive_chunk_id(
+                piece,
+                kiseki_common::tenancy::DedupPolicy::CrossTenant,
+                None,
+            )
+            .expect("unkeyed derivation");
+            id.0.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        })
+        .collect();
+    assert_eq!(
+        chunks.len(),
+        unkeyed.len(),
+        "one chunk per {}-byte piece expected: chunks={chunks:?}",
+        kiseki_gateway::mem_gateway::MAX_PLAINTEXT_PER_CHUNK,
+    );
+    for c in &chunks {
+        assert!(
+            !unkeyed.contains(&c.to_ascii_lowercase()),
+            "chunk id {c} is the unkeyed hash of its plaintext — the opt-in \
+             cross-tenant form, which no shipped tenant chose (I-K10)",
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// I-L1: every replica holds the same committed log.
+//
+// Each node's `LogService.ReadDeltas` answers from its own replica's state
+// machine. After writes, once every node has applied up to the same tip,
+// the three logs must be byte-identical (wire encoding, header included).
+// A replica that applies a committed entry differently — local clock,
+// local state — diverges here.
+// ---------------------------------------------------------------------------
+
+async fn node_log(node: &NodeHandle) -> std::collections::BTreeMap<u64, Vec<u8>> {
+    use prost::Message;
+    let port = node.ports.grpc_data;
+    let channel = tonic::transport::Channel::from_shared(format!("http://127.0.0.1:{port}"))
+        .expect("data URI")
+        .connect()
+        .await
+        .unwrap_or_else(|e| panic!("connect to node-{}'s data port: {e}", node.node_id));
+    let mut client = kiseki_proto::v1::log_service_client::LogServiceClient::new(channel);
+    let mut out = std::collections::BTreeMap::new();
+    let mut from = 1u64;
+    loop {
+        let page = client
+            .read_deltas(kiseki_proto::v1::ReadDeltasRequest {
+                shard_id: Some(kiseki_proto::v1::ShardId {
+                    value: uuid::Uuid::from_u128(1).to_string(),
+                }),
+                from,
+                to: u64::MAX,
+            })
+            .await
+            .unwrap_or_else(|e| panic!("ReadDeltas on node-{}: {e}", node.node_id))
+            .into_inner()
+            .deltas;
+        let Some(last) = page
+            .last()
+            .and_then(|d| d.header.as_ref())
+            .map(|h| h.sequence)
+        else {
+            return out;
+        };
+        for d in page {
+            let seq = d.header.as_ref().map_or(0, |h| h.sequence);
+            out.insert(seq, d.encode_to_vec());
+        }
+        from = last + 1;
+    }
+}
+
+#[when(regex = r"^a client writes (\d+) objects via the leader$")]
+async fn when_writes_n_via_leader(w: &mut KisekiWorld, n: usize) {
+    let stamp = unique_key();
+    for i in 0..n {
+        let leader = cluster(w).leader_id().await.expect("no leader");
+        let k = format!("l1-{stamp}-{i}");
+        when_s3_put_keyed_to_node(w, format!("body-{k}"), k, leader).await;
+    }
+}
+
+#[then("every node holds the same committed log for the shard")]
+async fn then_logs_identical(w: &mut KisekiWorld) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let guard = cluster(w);
+        let mut logs = Vec::new();
+        for n in guard.nodes() {
+            logs.push((n.node_id, node_log(n).await));
+        }
+        let tips: Vec<u64> = logs
+            .iter()
+            .map(|(_, l)| l.keys().next_back().copied().unwrap_or(0))
+            .collect();
+        if tips.iter().all(|t| *t == tips[0]) && tips[0] > 0 {
+            let (id0, base) = &logs[0];
+            for (id, l) in &logs[1..] {
+                let differing: Vec<u64> = base
+                    .iter()
+                    .filter(|(s, b)| l.get(*s) != Some(*b))
+                    .map(|(s, _)| *s)
+                    .take(5)
+                    .collect();
+                assert!(
+                    differing.is_empty() && l.len() == base.len(),
+                    "node-{id} and node-{id0} hold different committed logs at tip {} \
+                     (I-L1); first differing sequences: {differing:?}",
+                    tips[0],
+                );
+            }
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "replica tips did not converge within 20s: {tips:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
 #[then("every chunk of the composition has refcount 1 on the new leader")]
 async fn then_refcount_one_on_new_leader(w: &mut KisekiWorld) {
     let etag = w.cluster.last_etag.clone().expect("etag missing");

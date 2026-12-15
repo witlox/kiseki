@@ -103,6 +103,15 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
 
   # --- Encryption invariant enforcement ---
 
+  # I-K10 falsifier: by default a chunk id is keyed by the tenant's dedup
+  # key; the unkeyed content hash is only for tenants that opt in to
+  # cross-tenant dedup, which no shipped path offers.
+  @integration @multi-node @cross-node @lemma:I-K10
+  Scenario: A chunk id is keyed, never the plain hash of its content (I-K10)
+    Given a 3-node kiseki cluster
+    When a client writes 1MB via S3 PUT to node-1
+    Then every chunk id of the written object is keyed, not the hash of its plaintext
+
   # --- Edge cases ---
 
   @library

@@ -4643,6 +4643,22 @@ written.
     production caller.
   - The scenario is parked `@deferred-feature` as step 6's failing test.
   - Escalation owed with the others.
+- **`I-K10`: WIRED with a killed mutant (2026-12-15).**
+  - The scenario requires that no chunk id equals the unkeyed hash of its
+    plaintext piece.
+  - Mutant: drop the tenant key from keyed BLAKE3. Killed.
+  - Tested, not proven: no kernel decides the id form.
+- **`I-L1`: WIRED with a killed mutant (2026-12-15).**
+  - Every node's own `ReadDeltas` must be byte-identical once the tips
+    meet.
+  - Mutant: apply stamps the replica's local wall clock. Killed.
+- **Build caveat, all step 4 runs.**
+  - Servers were built from the working tree, so they carry the owner's
+    uncommitted GH #192 WIP (`runtime.rs`, `cluster_control/store.rs`:
+    an apply-hook flag and debug log for a late hydrator attach, plus a
+    unit test).
+  - By reading, it changes nothing these scenarios exercise. Not
+    re-run at HEAD.
 - Harness: `ClusterHarness::start_with_env` adds per-cluster server
   environment. I-A2 runs on its own 3-node cluster with
   `KISEKI_AUDIT_CROSS_TENANT_READ`, because the default cluster must
