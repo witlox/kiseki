@@ -93,6 +93,56 @@ Also owed, whichever is chosen:
 
 Neither ordering nor rollback is specified.
 
+## Trade-off evaluation (2026-12-15, architect analysis)
+
+Facts the evaluation rests on, all read or run:
+
+1. **The log layer cannot forward a per-shard write.**
+   `append_delta_with_forwarding` only turns openraft's `ForwardToLeader`
+   into `LogError::ForwardToLeader { leader }`, and the caller (the
+   ADR-042 §4 gateway proxy) redials. No range or state write has any
+   forward path.
+2. **The control plane cannot take a write from a non-leader.**
+   ControlService has no submit RPC. Run 3's node logs show **25 of 28
+   node boots** failing ADR-049 phase 5a's `UpsertNodeInventory` with
+   `has to forward request to: None`, logged as "non-fatal". The same gap
+   silently drops most nodes' inventory, so it is wider than split.
+3. **Redistribution reads and writes.** It reads the source's deltas (a
+   consistent read wants the source's leader) and appends them to the new
+   shard (a write wants the new shard's leader). Today the new shard is
+   initialized on whichever node serves SplitShard.
+4. **ADR-033 §2 places only a new shard's initial leader** ("fewest
+   leaders for that namespace"), and permits drift. That placement engine
+   is unbuilt (see `2026-12-12-split-midpoint-carry-loss…`); the code puts
+   the new leader on the serving node.
+5. **Merge crosses groups too:** it writes the target's range and the
+   source's state.
+
+| | 1. Run on the source leader, forward the control write | 2. Run on the control leader, forward the shard steps | 3. Move the source's leadership to the control leader |
+|---|---|---|---|
+| New interface | One internal "submit control command" RPC | A shard-side admin RPC, or a phase flag on SplitShard | An RPC to the current leader to call `transfer_leader` |
+| Per-shard writes | All local: source and new shard on one node | Remote; redistribution then appends to a new shard led elsewhere, unless the new shard is also initialized on the source leader | Local after the transfer |
+| Consistent source read | Yes, on the leader | Only if forwarded | Yes, after the transfer |
+| Merge | Run on the target leader; the source's Retiring write is still remote | Two remote groups | Two transfers |
+| Fixes the boot-time inventory gap (fact 2) | **Yes, the same RPC** | No | No |
+| Cost to availability | None | None | A leadership change on a live shard, an election under load, and leaders piling onto the control leader |
+| Main risk | One RPC that submits any control command must admit only node (fabric) certificates, never a tenant's | More cross-node hops, and a partial split if a hop fails | Transfer and election can fail or flap |
+
+**Recommendation: option 1, with two constraints.**
+- The RPC admits only `spiffe://cluster/fabric/node-*` callers and is
+  never mounted without the SAN interceptor under mTLS. LogService's
+  missing admission (the Phase 24 lead) is exactly the hazard to avoid.
+- A split initializes the new shard on the source's leader. Leader
+  placement (§2) remains a separate, already-escalated gap.
+
+Merge's one remote write (the source becoming Retiring) can be driven by
+the `RecordMerge` apply hook on whichever node leads the source, using the
+hook path that already fires on every node.
+
+**Still undecided under any option:** ordering and rollback. RecordSplit
+commits before the source-side steps; a failure partway leaves the map and
+the shard disagreeing.
+
 ## Effect on Phase 24
 
 Tier 2 cannot be green while `:554` depends on which node leads. The

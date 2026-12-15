@@ -4028,3 +4028,114 @@ steps 5 and 6 interleaved.
     could call `AppendDelta` or `ReadDeltas` on any shard.
   - Owed: falsify it on the mTLS cluster before calling it a finding
     (I-T1, I-Auth4).
+
+### Step 2 record: `inplace_view_pin_kernel` (first kernel bridge, 2026-12-15)
+
+**Mechanism, decided here.** A theorem module cannot import an Anneal
+unit's `Spec.lean`: Anneal builds it in its own environment (`prelude`,
+`Trusted.MirSemantics`). The bridge therefore restates the unit's
+`Satisfies*` predicates, each under a `-- kernel-bridge-sync: <unit>
+<Name>` marker.
+- The new gate `verification/kernel-bridge-sync.py` (Makefile `check:`,
+  CI "Proof Claims" job) fails on any copy that differs from its source,
+  and on a marker whose unit or definition it cannot find.
+- Negative test: changing one `<` to `≤` in the copy failed the gate. The
+  copy was then restored.
+- What this chain shows: Anneal proves the Rust body meets the predicate;
+  the bridge proves the predicate supports the lemma. It does not show a
+  caller. That is step 3.
+
+**`theorem/BridgeViewPinKernel.lean`.** The unit's README row claimed
+`I-V1`–`I-V4`, `I-CS2`, `I-K9` and `I-L4`. Each claim was checked against
+the lemma's statement in `TheoremLemmas.lean`:
+
+| Lemma | Outcome | Why |
+|---|---|---|
+| `I-V4` | **Bridged, conditional** (`bridge_I_V4`) | `is_pin_expired` is exactly the model's pin liveness under `expiry = acquired + ttl + 1`, with no off-by-one (`unexpired_iff_live`). A `≤` kernel would disagree at the boundary (`off_by_one_kernel_disagrees`). Hypothesis: GC drops a chunk only when no current prefix references it and the kernel calls every referencing pin expired. |
+| `I-CS2` | **Bridged, conditional** (`bridge_I_CS2`) | From `I_L3` (log length monotone, `log_length_mono`) and the hypothesis that an object read is served by a view caught up to its log at an instant the staleness kernel accepts. Steps stand for the kernel's clock. That is an assumption of the abstraction. |
+| `I-V2` | **Narrowed, claim dropped** | `next_view_watermark` keeps `w` monotone and within the log (`watermark_within_log`). `I_V2`'s content half is not the kernel's. `I-V2` stays claimed by `HydratorCompactionGap`. |
+| `I-V1` | **Dropped** | `I_V1` is "watermark ≥ the shard's GC boundary". The view state machine never mentions the boundary. |
+| `I-V3` | **Dropped** | `I_V3` is POSIX read-your-writes. The function the claim cited is the staleness bound, which is `I-CS2`'s. |
+| `I-K9`, `I-L4` | Not examined | Not safety lemmas of (T)–(A) in this batch; left for a later pass. |
+
+- Strict compile passed (`-DwarningAsError=true`). `#print axioms`: all 9
+  declarations ⊆ {`propext`, `Quot.sound`}.
+- `bridge_I_V4` and `bridge_I_CS2` were added to `REPLAY_DECLS` and the
+  umbrella.
+- Obligation rows: `I-V4` and `I-CS2` went to PROVEN-ONLY. `I-V1`,
+  `I-V2` and `I-V3` lost the unit from their Anneal column, and each row
+  says why.
+- The first run of `lemma-obligations.py` after the README trim failed
+  on exactly those three rows. The gate bit as designed.
+
+**Figures after the view-pin bridge alone** (superseded below):
+`REPLAY_DECLS` 135; 30 theorem modules; 158 claimed; gate 174.
+
+**`theorem/BridgeAuditPolicyKernel.lean` (second unit).** The unit
+claimed `I-A1`..`I-A5`. `I-A4` and `I-A5` are not safety lemmas.
+
+| Lemma | Outcome | Why |
+|---|---|---|
+| `I-A1` | **One conjunct bridged** (`bridge_I_A1_append_only`) | `I_A1` is append-only ∧ quorum-durable. Through a sequence-keyed store, a write at the kernel's `next_audit_sequence` appends (`write_at_next_appends`), but only below `u64::MAX`. At the maximum the kernel returns the tip itself (`saturation_reuses_tip`), so a write keyed by it would replace the last record. Durability is not the kernel's. |
+| `I-A2` | **Bridged, conditional** (`bridge_I_A2`) | Given the export is the filter the kernel decides, with every record carrying a tenant. An injective tenant encoding also gives no cross-tenant record (`export_no_cross_tenant`), which `I_A2` does not state. |
+| `I-A3` | **Dropped** | `I_A3` is plaintext confinement of audit artifacts (`TheoremNLemmas.lean`). The kernel decides which events the admin view shows, by tenancy, not by content. |
+
+- **Finding, G40c.** `I-A2`'s row says the export carries the tenant's
+  events "+ relevant system events". The kernel drops every tenantless
+  event (`hasTenant = false → inc = false`). `I_A2` states only
+  completeness for the tenant's own records, so neither Lean nor the kernel
+  covers the row's second half, and "relevant" is defined nowhere.
+  Recorded in `specs/theorem-gaps.md` as open, for the analyst.
+- **A gate trap, caught.** The first README edit named the dropped ID
+  inside the claims cell's note. The attribution gate reads every ID in
+  that cell, so the claim was still counted. The note now names no ID.
+- `lemma-obligations` failed on `I-A1` and `I-A2` until the two bridges
+  were in `REPLAY_DECLS`. It checks that, as designed.
+
+**`inplace_spiffe_san_kernel` → `I-Auth1`: dropped, no bridge file.**
+`I_Auth1` (`TheoremNLemmas.lean`) is confinement of edge artifacts, what
+crosses the wire. The kernel's `spiffe_domain_and_path_nonempty` checks
+that a SAN's trust domain and path are non-empty. It constrains no term,
+so there is nothing for it to support. The unit keeps its `I-Auth3` and
+`I-NG*` claims, which are not safety lemmas.
+
+**`inplace_advisory_telemetry_budget_kernel` → `I-WA5`, `I-WA8`.**
+- `I-WA5`: the unit is removed from the row's Anneal column, and its README
+  claim stays. The k-anonymity floor and fixed response sizes serve the
+  row's anti-inference sentences. The symbolic `I_WA5` (plaintext
+  confinement) does not model them: D12 declassifies lengths.
+  - This sets the rule for the table: the README claim speaks for the row
+    text, and the obligation table's Anneal column for the Lean lemma.
+  - `BridgeAdvisoryIsolation.bridge_WA5` is a protocol-module bridge. The
+    column is defined as kernel ⇒ lemma, so that bridge does not fill it.
+- `I-WA8`: **blocked, G40a and G40b** (`specs/theorem-gaps.md`).
+  - The kernel implements the row's per-second hint batching (route (b)).
+  - Lean's `I_WA8 := Recorded E .advisory` admits route (a) only, and the
+    model has no hint class.
+  - Lean's `A_recoverable` requires recoverability by the step after the
+    event, which no windowed aggregate can meet. The prose of (A) has no
+    such bound, and route (b)'s own citation (ADR-057 R2 sampling) needs
+    one.
+  - Both changes alter a lemma or a clause, so they are the analyst's. No
+    bridge is written before them.
+
+**Remaining for step 2** (computed from the obligation table, not estimated): 14 lemmas with an Anneal unit and no bridge, across 10 units, of which `I-WA8` is blocked on G40. `inplace_view_pin_kernel` still claims `I-K9` and `I-L4`.
+
+**Checks run for this batch (commit `416c21c1`).**
+- `make verify-lean` passed with `BridgeViewPinKernel` registered: 24/24 units, 135 declarations, 0 `sorryAx`, nanoda replay passed.
+- `verify.sh --protocols-only` passed with both bridges: 31 theorem modules, 137 declarations, replay passed. Units and Rust were unchanged between the two runs.
+- `make` passed: Tier 1 2,737 + 119, 251 smoke scenarios, every gate.
+- **Not run:** `mdbook build`, because `mdbook` is not installed here. `theorem.md` changed by one table cell.
+
+### Step 0: split-execution trade-off (2026-12-15)
+
+The evaluation is in the escalation
+(`2026-12-15-split-writes-two-raft-groups-from-one-leader.md`). It
+recommends option 1: run the split on the source shard's leader, and
+forward only the control-plane write through one node-certificate-only
+RPC. The same RPC would fix the second failure the evaluation found:
+**25 of 28 node boots** in Tier 2 run 3 failed ADR-049 phase 5a's
+`UpsertNodeInventory` with "has to forward request to: None".
+
+The decision is the owner's. Ordering and rollback stay open under every
+option.

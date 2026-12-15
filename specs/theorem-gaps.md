@@ -277,3 +277,15 @@ owner was shown; see `implementation/enforcement-parity.md` Phase 23e.
 | G39f | `I-Auth1`, `I-Auth3`, client edge | Revocation was specified only on the native path, the S3 and NFS tenant mapping had no invariant, and `I-Auth3`'s "tenant hierarchy" disagreed with `I-NG21`'s pattern | `I-Auth1` rejects revoked certificates on every mTLS listener; new `I-Auth5` (ρ → `I-T1`) attributes every client-edge request to one tenant; `I-Auth3` follows `I-NG21` |
 | G39g | `I-A3`, G38 | Admin anonymity read as a confidentiality property, which G38 rules out | `I-A3` is presentation policy above (N) |
 
+### G40 — Phase 24 step 2: what bridging the Anneal units found (2026-12-15)
+
+Found by proving kernel ⇒ lemma bridges
+(`implementation/enforcement-parity.md` Phase 24, step 2 record). **Open:
+the resolution is the analyst's**, because both items change what (A) or
+a lemma says.
+
+| ID | Where | Defect | Resolution |
+|---|---|---|---|
+| G40a | `I-WA8`, §4 (A) E_sec table, `Cls` | The `I-WA8` row requires one record per advisory lifecycle event, and lets `hint-accepted` / `hint-throttled` be batched or sampled per second. The E_sec table lumps all advisory events under (a), (b). Lean's `I_WA8 := Recorded E .advisory` demands route (a) for every advisory event, and the model has no class for hint events. A spec-conforming batching implementation falsifies the Lean lemma, and `kiseki-advisory`'s `batched_audit_should_emit` kernel is that implementation | **Open.** The shape `I_NG23` already uses would fit: a `Cls.advisoryHint` and `I_WA8 := Recorded E .advisory ∧ RecordedOrAggregated E .advisoryHint`, with the table row split. G40b blocks it from being enough |
+| G40b | §4 (A), `A_recoverable` | The prose of (A) says `e ∈ E_sec ⇒ e is recoverable`, with no time bound. Lean's `A_recoverable` requires recoverability at every `t > t₀`, so by the step after the event. An aggregate written at the end of a batching window (`I-WA8`) or a sampling window (ADR-057 R2, route (b)'s own citation) is written later than that, so route (b) as the specs use it cannot meet the Lean clause | **Open.** Either (A) gains an explicit bound (recoverable from `t₀ + δ_A`, with `δ_A` the batching window), or the spec rules out delayed aggregates and `I-WA8`'s batching sentence and ADR-057 R2 are amended |
+| G40c | `I-A2`, `I_A2` | The `I-A2` row says a tenant's export carries its events "+ relevant system events". `I_A2` states only that every record of the tenant is in the export. "Relevant" is defined nowhere, and `kiseki-audit`'s `include_in_tenant_export` kernel drops every tenantless event | **Open.** Either define "relevant system events" and add the conjunct to `I_A2`, or strike the phrase from the row |
