@@ -4,7 +4,9 @@
 store (G5) and ADR-057's audit decisions (G6), and again after an
 adversarial re-read found eleven defects in the statement itself
 (G7–G17), and a consistency pass found nine conflicts between its own
-clauses (G18–G26). Not mechanized (§8).
+clauses (G18–G26), and a correctness pass found four places where it
+claimed more than the Confirmed specification gives (G27–G30). Not
+mechanized (§8).
 **Read after** `domain-model.md`. **Read before** `invariants.md`.
 
 `domain-model.md` says what exists. This file says what must be true of
@@ -20,8 +22,8 @@ it, as one theorem. Everything else in `specs/` is subordinate to it:
 An invariant that serves no clause, corollary or obligation here is
 misfiled or unnecessary. An invariant whose rule contradicts a clause is
 wrong, whatever its status column says — §7 records the gaps found in
-the lemmas (G1–G6), in this statement itself (G7–G17), and between its
-clauses (G18–G26).
+the lemmas (G1–G6), in this statement itself (G7–G17), between its
+clauses (G18–G26), and against the Confirmed specification (G27–G30).
 
 Structure: Definitions (§1) → Axioms (§2) → Theorem (§3) → Clauses (§4)
 → Lemma index (§5) → Corollaries (§6) → Gaps found and resolved (§7) →
@@ -54,7 +56,7 @@ advantage.
 | D9 | View | Descriptor `d` with projection `π_d : State → View_d`. A view at watermark `w` is `π_d(σ_s|≤w)`, where `σ_s|≤w` is the fold of the truth up to sequence `w`. A **pin** keeps a prefix `w` readable until its TTL expires (`I-V4`). `Live(t)` — the prefixes readable at `t`: each shard's current state plus every unexpired pin |
 | D10 | Principals `P` | Tenant workloads, tenant admins, the cluster admin, Kiseki processes, and the adversaries of `A-E4` (malicious insider, physical thief, network observer). `keys(P)` — the key material `P` holds |
 | D11 | Observation `obs_P(E)` | Everything `P` can observe in execution `E`: bytes on any device it can read, traffic on any link it can watch, logs, metrics, admin / advisory / telemetry responses, timing. A **random variable** over the system's coins (nonces, key generation). `obs_P^{≥τ}(E)` — the part observed at or after `τ` |
-| D12 | Tenant-equivalence `E ≈_t E'` | `E` and `E'` differ only in tenant `t`'s plaintexts, and agree on (a) their lengths and (b) for default-dedup tenants, the chunk ID `H(p)` of each plaintext `p`. (b) lets anyone who sees chunk IDs confirm a candidate plaintext, and subsumes equality with another tenant's plaintext. (a) and (b) are the **declared declassification** — `A-K4` accepts (b) as "existence confirmation with candidate plaintext"; `I-K10`, `I-K14` |
+| D12 | Tenant-equivalence `E ≈_t E'` | `E` and `E'` differ only in tenant `t`'s plaintexts, and agree on (a) their chunking — the length of every chunk, which under content-defined chunking is a function of content, not only of total length; (b) for default-dedup tenants, the chunk ID `H(p)` of each chunk `p`, which lets anyone who sees chunk IDs confirm a candidate plaintext and subsumes equality with another tenant's; (c) for opted-out tenants, which of `t`'s own chunks are equal — the per-tenant keyed ID still deduplicates within the tenant. (a)–(c) are the **declared declassification**: `A-K4` accepts (b); `I-X2` and `I-K10` imply (c); (a) follows from the chunking rule in `ubiquitous-language.md` and **no assumption yet accepts it** (G27) |
 | D13 | Audit log `𝒜` | Append-only sequence of audit records. `π_t(𝒜)` — tenant `t`'s export; `π_adm(𝒜)` — the cluster-admin view |
 | D13b | Security-relevant events `E_sec` | The **closed** set of event classes clause (A) quantifies over — enumerated in §4 (A). An event outside it is not required to be audited. Adding a class is a spec change |
 | D14 | `ack(δ, t)` | The client receives success, at time `t`, for the write carrying `δ` |
@@ -198,7 +200,8 @@ A read either fails with a typed error, or returns `π_d(σ_s|≤w)` for
 some `w ≥ floor`, where the surface sets the floor (`I-V3`):
 
 ```
-POSIX / NFS / FUSE      floor covers every write whose close or fsync completed before the read began
+POSIX / NFS / FUSE      floor covers every write the reader's own client had acknowledged before the read began
+                        (I-V3), and every other client's write whose close or fsync completed before it
 S3 / object / native    now − time(floor) ≤ max(view preference, compliance floor)    (I-K9, I-CS2)
                         and covers the client's perspective sequence if it presents one (ADR-014)
 ```
@@ -263,6 +266,8 @@ e ∈ E_sec  ⇒  e is recoverable from 𝒜 ∪ 𝕋, in at least one of three 
                (a) a record of e in 𝒜
                (b) an aggregate record in 𝒜 preserving the fact of e and the count of its class
                (c) e is itself an entry of a log in 𝕋 — while that entry is retained
+               (d) a gap record in 𝒜 naming the class, tenant and interval lost — only under
+                   I-A5's safety valve, and never for a tenant in backpressure mode
 𝒜 is append-only and satisfies (D)
 π_t(𝒜) is complete for t;   π_adm(𝒜) reveals nothing (N) forbids
 ```
@@ -272,11 +277,21 @@ e ∈ E_sec  ⇒  e is recoverable from 𝒜 ∪ 𝕋, in at least one of three 
 log records it). Without them the clause would demand a second record of
 facts the truth already holds, with its own drift risk.
 
+Route (d) is the one place the specification deliberately trades a
+safety clause for progress. `I-A5` (Confirmed) and ADR-009 let data GC
+proceed when a tenant's audit export stalls past its threshold: "storage
+exhaustion is worse than an auditable gap". The gap is recorded, so the
+*fact* that events were lost is recoverable even though the events are
+not. A tenant that opts into backpressure gets (A) without route (d),
+paid for with throttled writes. (A) is therefore exactly as strong as
+each tenant's audit mode, and no stronger.
+
 Route (c) lasts only as long as the entry does. Logs are pruned (`I-L4`)
 and shards retired (ADR-034), so **before an entry that is some `e`'s
 only record leaves its log, `𝒜` must hold a record of `e`** — which is
-exactly `I-A4` (the audit log is a GC consumer). Route (c) defers the
-audit record; it does not waive it.
+exactly `I-A4` (the audit log is a GC consumer) — or, under the safety
+valve, a route-(d) gap record. Route (c) defers the audit record; it does
+not waive it.
 
 **`E_sec`, enumerated.** Every class is pinned to the lemma that
 requires it; the set is closed (D13b).
@@ -512,6 +527,25 @@ theorem disagreeing with itself, or with a Confirmed lemma.
 | G24 | Nothing stopped a shard retiring with intents pending, which would leave acknowledged writes in no log | `retired ⇒ I_s = ∅` in (T) |
 | G25 | `I_s` was "quorum-durable" with `min_acks` unconstrained. An intent on fewer than a majority can be lost to failures F2 permits, and the recovery gather need not overlap it | `min_acks ≥ ⌊RF_s/2⌋ + 1` (D2b). **Not checked** whether shipped configurations meet it: under RF=N with a small `min_acks` they would not |
 | G26 | "Last-writer-wins on a name" at incorporation read as dropping the losing intent — an acknowledged write in no log | Every intent is appended; LWW is `apply`'s resolution |
+
+### G27–G30 — the theorem claimed more than the specification gives (correctness pass, same day)
+
+Checked clause by clause against the Confirmed invariants and accepted
+ADRs: does each clause say what the specification requires — no more, no
+less? Four said more. In each case the specification is ground truth and
+the theorem is corrected to it; where that exposes a risk nobody has
+accepted, the gap is named.
+
+| # | Clause | Overclaim | Fix |
+|---|---|---|---|
+| G27 | (N) | D12 declassified plaintext lengths only. `ubiquitous-language.md` specifies content-defined (Rabin) chunking, under which chunk lengths are a function of content, observable to anyone who sees chunk sizes | D12 (a) declassifies the chunking. **No assumption accepts this leak** — `A-K4` covers chunk IDs only. Owed: an assumption accepting it, or a padding rule. The shipped code chunks at a fixed 64 MiB, so today only total length leaks |
+| G28 | (N) | D12 declassified nothing for opted-out tenants, but their keyed chunk IDs still deduplicate within the tenant, so equality among a tenant's own chunks is observable | D12 (c), implied by `I-X2` and `I-K10` |
+| G29 | (R) | The POSIX floor covered only writes whose close or fsync had completed. `I-V3` (Confirmed) requires read-your-writes: a client sees its own acknowledged writes before close | The floor includes the reader's own acknowledged writes |
+| G30 | (A) | Required every `E_sec` event to be recoverable. `I-A5` (Confirmed) and ADR-009 let GC proceed with a recorded gap when a tenant's audit export stalls | Route (d), a gap record, under the safety valve only; backpressure tenants keep (A) in full |
+
+`hashed_key` was checked for the same kind of leak and is clean: it
+derives from `(namespace_id, composition_id)` (`composition_hash_key`),
+not from the object name, so routing does not allow name confirmation.
 
 ## 8. Mechanization
 

@@ -43,24 +43,47 @@ GET http://<node>:9090/metrics
 
 ### Registered metrics
 
+The registry is built in `crates/kiseki-server/src/metrics.rs`. Being
+registered is not the same as being populated: a metric whose field is
+never updated stays at 0 (counters) or exports no series at all
+(labelled vectors with no label values set). The two tables below
+separate them; checked 2026-12-15 by grepping every update site of
+each `ServerMetrics` field.
+
+**Populated** (updated on a live code path):
+
 | Metric name | Type | Labels | Description |
 |-------------|------|--------|-------------|
-| `kiseki_raft_commit_latency_seconds` | Histogram | `shard` | Raft commit latency per shard. Buckets: 100us to 1s. |
-| `kiseki_raft_entries_total` | Counter | (none) | Total Raft entries applied on this node. |
-| `kiseki_chunk_write_bytes_total` | Counter | (none) | Total chunk bytes written. |
-| `kiseki_chunk_read_bytes_total` | Counter | (none) | Total chunk bytes read. |
-| `kiseki_chunk_ec_encode_seconds` | Histogram | `strategy` | EC encode latency. Buckets: 100us to 50ms. |
-| `kiseki_gateway_requests_total` | Counter | `method`, `status` | Gateway request count by method (GET, PUT, DELETE, etc.) and HTTP status. |
-| `kiseki_gateway_request_duration_seconds` | Histogram | `method` | Gateway request duration. Buckets: 1ms to 5s. |
-| `kiseki_pool_capacity_total_bytes` | Gauge | `pool` | Total capacity per pool in bytes. |
-| `kiseki_pool_capacity_used_bytes` | Gauge | `pool` | Used capacity per pool in bytes. |
-| `kiseki_pool_device_capacity_bytes` | Gauge | `pool`, `device_id`, `kind=total\|used\|free` | Per-device capacity (D2). One row per `(device, kind)`. |
-| `kiseki_pool_device_errors_total` | Counter | `device_id`, `op=read\|write` | Per-device IO error counter. Cheap signal that surfaces struggling media before a full health probe. |
-| `kiseki_transport_connections_active` | Gauge | (none) | Active transport connections. |
-| `kiseki_transport_connections_idle` | Gauge | (none) | Idle transport connections. |
-| `kiseki_shard_delta_count` | Gauge | `shard` | Current delta count per shard. |
-| `kiseki_key_rotation_total` | Counter | (none) | Key rotations performed (system + tenant). |
-| `kiseki_crypto_shred_total` | Counter | (none) | Crypto-shred operations performed. |
+| `kiseki_chunk_write_bytes_total` | Counter | (none) | Chunk bytes written through the gateway. |
+| `kiseki_chunk_read_bytes_total` | Counter | (none) | Chunk bytes read through the gateway. |
+| `kiseki_chunk_persistent_write_phase_duration_seconds` | Histogram | `phase` | Persistent chunk-store write phases (`dedup_check`, `extent_io`, `save_meta`, `device_sync`). |
+| `kiseki_gateway_requests_total` | Counter | `method`, `status` | **S3** request count by method and HTTP status. NFS and native requests are not counted. |
+| `kiseki_gateway_request_duration_seconds` | Histogram | `method` | **S3** request duration. Buckets: 1 ms to 5 s. |
+| `kiseki_native_topology_stale_leader_redirects_total` | Counter | `protocol`, `tenant` | Stale-leader redirects (S3 307s). |
+| `kiseki_storage_device_used_bytes` / `kiseki_storage_device_total_bytes` | Gauge | (none) | This node's chunk-store device pool usage and size. |
+| `kiseki_storage_tier_{fast,bulk,cold}_{used,total}_bytes` | Gauge | (none) | Per-tier usage and size on this node. |
+| `kiseki_pool_device_capacity_bytes` | Gauge | `pool`, `device_id`, `kind=total\|used\|free` | Per-device capacity, refreshed periodically. |
+
+**Registered, not yet populated** — do not alert on these; they read
+0 or are absent:
+
+| Metric name | Why it is empty |
+|-------------|-----------------|
+| `kiseki_raft_commit_latency_seconds` | no observe call |
+| `kiseki_raft_entries_total` | no increment |
+| `kiseki_chunk_ec_encode_seconds` | no observe call |
+| `kiseki_pool_capacity_total_bytes`, `kiseki_pool_capacity_used_bytes` | labelled gauge, no label values ever set — no series exported |
+| `kiseki_pool_device_errors_total` | no increment |
+| `kiseki_transport_connections_active`, `kiseki_transport_connections_idle` | never set |
+| `kiseki_shard_delta_count` | never set |
+| `kiseki_key_rotation_total` | no increment |
+| `kiseki_crypto_shred_total` | no increment (crypto-shred itself has no production caller) |
+| `kiseki_native_proxy_forwards_total` | no increment |
+
+Recorded in §2 of
+[`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
+Other crates register further families (Raft transport, fabric, log,
+key manager, composition, block); this page does not audit them.
 
 ### Metric scoping (zero-trust)
 
@@ -78,10 +101,14 @@ Per ADR-015, metric scoping respects the zero-trust boundary:
 
 ### Metric cardinality
 
-Metric cardinality is bounded by design. Label values are drawn from
-fixed sets (shard IDs, pool names, HTTP methods, strategy names). There
-are no unbounded label values such as file paths, tenant IDs, or user
-identifiers in metrics labels.
+Metric cardinality is intended to be bounded: label values drawn from
+fixed sets (shard IDs, pool names, HTTP methods, strategy names), with
+no file paths or user identifiers. One shipped exception:
+`kiseki_native_topology_stale_leader_redirects_total` carries a
+`tenant` label, so it grows with the tenant count and exposes tenant
+IDs to anyone who can scrape `/metrics` (which is unauthenticated).
+The tenant-anonymisation scheme described above is the ADR-015 design;
+this page has not verified that it is applied.
 
 ---
 
@@ -95,7 +122,10 @@ is a structured record with typed fields.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `RUST_LOG` | `info` | Filter directive. Supports per-module granularity. |
-| `KISEKI_LOG_FORMAT` | `text` | Output format: `text` (human-readable) or `json` (structured). |
+
+Output is human-readable text only (`tracing_subscriber::fmt` in
+`kiseki-server/src/telemetry.rs`). A `KISEKI_LOG_FORMAT` variable is
+not read.
 
 ### Filter examples
 
@@ -113,22 +143,11 @@ RUST_LOG=kiseki_chunk=trace,kiseki=info
 RUST_LOG=warn
 ```
 
-### JSON output format
+### Structured log output
 
-In production, set `KISEKI_LOG_FORMAT=json` for structured log
-aggregation (ELK, Loki, Datadog, etc.):
-
-```json
-{
-  "timestamp": "2026-04-23T14:30:00.123Z",
-  "level": "INFO",
-  "target": "kiseki_raft",
-  "message": "Raft leader elected",
-  "shard": "shard-0001",
-  "node_id": 1,
-  "term": 42
-}
-```
+JSON log output is **not implemented**. For structured aggregation,
+ship spans via OTLP (below) or parse the text format in your log
+pipeline.
 
 ### Log levels
 
@@ -202,9 +221,19 @@ Traces respect the zero-trust boundary:
 ## Event store
 
 The admin dashboard maintains an in-memory event store for diagnostic
-events. Events are categorized and severity-tagged.
+events (lost on restart). Events are categorized and severity-tagged.
 
-### Event categories
+**What is emitted today** (`kiseki-server/src/web/`): only two sources
+write to the store —
+
+- `admin` — the dashboard / `kiseki-admin` maintenance, backup and scrub
+  buttons (which do nothing else; see [Cluster Management](cluster-management.md#maintenance-mode)).
+- `node` — a warning "N of M nodes unreachable" from the peer scraper.
+
+Every other category below is accepted by the query API but has no
+producer, so queries for it return nothing.
+
+### Event categories (specified)
 
 | Category | Events |
 |----------|--------|
@@ -279,37 +308,36 @@ scrape_configs:
 
 ### Recommended Grafana dashboards
 
+Build panels only on the **populated** metrics listed above.
+
 **Cluster overview dashboard**:
 
-- Cluster health (up/down per node)
-- Total Raft entries/sec (rate of `kiseki_raft_entries_total`)
-- Gateway request rate (rate of `kiseki_gateway_requests_total`)
-- Gateway latency p50/p99 (`kiseki_gateway_request_duration_seconds`)
-- Pool utilization (`kiseki_pool_capacity_used_bytes` /
-  `kiseki_pool_capacity_total_bytes`)
+- Cluster health (up/down per node, from Prometheus `up`)
+- S3 request rate (rate of `kiseki_gateway_requests_total`)
+- S3 latency p50/p99 (`kiseki_gateway_request_duration_seconds`)
+- Chunk read/write throughput (rate of `kiseki_chunk_{read,write}_bytes_total`)
+- Device utilization (`kiseki_storage_device_used_bytes` /
+  `kiseki_storage_device_total_bytes`)
 
 **Per-node dashboard**:
 
-- Raft commit latency histogram
-  (`kiseki_raft_commit_latency_seconds`)
-- Chunk read/write throughput
-- Transport connection count
-- Shard delta count per shard
+- Chunk write phase latency (`kiseki_chunk_persistent_write_phase_duration_seconds`)
+- Per-tier fill (`kiseki_storage_tier_*_used_bytes` / `*_total_bytes`)
+- Per-device fill (`kiseki_pool_device_capacity_bytes{kind="used"}` /
+  `{kind="total"}`)
 
 **Capacity dashboard**:
 
-- Pool fill percentage over time
-- Pool capacity trend (linear projection for capacity planning)
-- Delta count growth rate (shard split prediction)
+- Device and tier fill percentage over time
+- Capacity trend (linear projection for capacity planning)
 
-**Key management dashboard**:
-
-- Key rotation count over time (`kiseki_key_rotation_total`)
-- Crypto-shred count (`kiseki_crypto_shred_total`)
+Raft commit latency, shard delta count, connection counts, key-rotation
+and crypto-shred counts cannot be graphed yet — their metrics are
+registered but not populated.
 
 ### Alerting rules
 
-Recommended Prometheus alerting rules:
+Recommended Prometheus alerting rules, on populated metrics only:
 
 ```yaml
 groups:
@@ -321,31 +349,42 @@ groups:
         labels:
           severity: critical
 
-      - alert: KisekiPoolCapacityWarning
+      - alert: KisekiDeviceCapacityWarning
         expr: >
-          kiseki_pool_capacity_used_bytes / kiseki_pool_capacity_total_bytes > 0.85
+          kiseki_storage_device_used_bytes / kiseki_storage_device_total_bytes > 0.75
         for: 5m
         labels:
           severity: warning
 
-      - alert: KisekiPoolCapacityCritical
+      - alert: KisekiDeviceCapacityCritical
         expr: >
-          kiseki_pool_capacity_used_bytes / kiseki_pool_capacity_total_bytes > 0.92
+          kiseki_storage_device_used_bytes / kiseki_storage_device_total_bytes > 0.85
         for: 1m
         labels:
           severity: critical
 
-      - alert: KisekiGatewayLatencyHigh
+      - alert: KisekiPoolDeviceCapacityCritical
+        expr: >
+          kiseki_pool_device_capacity_bytes{kind="used"}
+            / ignoring(kind) kiseki_pool_device_capacity_bytes{kind="total"} > 0.85
+        for: 1m
+        labels:
+          severity: critical
+
+      - alert: KisekiS3LatencyHigh
         expr: >
           histogram_quantile(0.99, rate(kiseki_gateway_request_duration_seconds_bucket[5m])) > 1
         for: 5m
         labels:
           severity: warning
-
-      - alert: KisekiRaftCommitLatencyHigh
-        expr: >
-          histogram_quantile(0.99, rate(kiseki_raft_commit_latency_seconds_bucket[5m])) > 0.1
-        for: 5m
-        labels:
-          severity: warning
 ```
+
+The 75 % / 85 % thresholds follow the NVMe/SSD Warning/Critical
+boundaries in [Capacity Planning](../operations/capacity.md#pool-capacity-thresholds);
+use 85 % / 92 % for HDD. Do not use the previously documented
+`kiseki_pool_capacity_*` or `kiseki_raft_commit_latency_seconds`
+expressions — they evaluate to an empty vector and never fire.
+
+Note: `/metrics` is served without authentication on the metrics
+port (`dashboard.md` lists it as "open"). Restrict that port to the
+monitoring network.

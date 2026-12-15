@@ -1,155 +1,150 @@
 # NFS Access
 
 Kiseki exposes an NFS gateway on port 2049 (configurable via
-`KISEKI_NFS_ADDR`) supporting both NFSv3 and NFSv4.2. The gateway
-translates NFS operations into reads and writes against materialized
-views and the composition log.
+`KISEKI_NFS_ADDR`) that serves both NFSv3 and NFSv4.x from one listener.
+The gateway translates NFS operations into reads and writes against the
+composition store. This page describes what the gateway
+(`crates/kiseki-gateway/src/nfs3_server.rs`, `nfs4_server.rs`) does
+today. Where that falls short of ADR-013 (POSIX semantics scope), the gap
+is labelled "Specified, not built".
+
+> **Warning** — over NFSv4, written data is durable only after `CLOSE`.
+> The gateway buffers WRITE data in memory and replies `FILE_SYNC`
+> (telling the client the data is stable), and `COMMIT` is a no-op, so
+> `fsync(2)` on an NFSv4 mount does **not** force the data to storage. A
+> gateway crash before `CLOSE` loses those writes. Recorded in
+> [`specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
 
 ## Protocol Support
 
 | Protocol | Status | Notes |
 |----------|--------|-------|
-| NFSv3 | Supported | Stateless, lower overhead |
-| NFSv4.2 | Supported | Stateful, with lock support and extended attributes |
+| NFSv3 | Served | WRITE replies `UNSTABLE`; `COMMIT` flushes the buffered writes for the handle |
+| NFSv4.2 | Served | Sessions, OPEN/CLOSE, LOCK (no LOCKU/LOCKT), pNFS layouts. v4.2 `ALLOCATE`, `COPY`, `DEALLOCATE` and `READ_PLUS` return `NFS4ERR_NOTSUPP` |
+
+## Transport security
+
+TLS is the default. Without a TLS bundle (`KISEKI_CA_PATH`,
+`KISEKI_CERT_PATH`, `KISEKI_KEY_PATH`) the server **refuses to start**,
+unless both plaintext opt-ins are set: `KISEKI_ALLOW_PLAINTEXT_NFS=true`
+and `KISEKI_INSECURE_NFS=true` (ADR-038 §D4.2). Plaintext mode emits a
+`SecurityDowngradeEnabled` audit event at every boot, halves the pNFS
+layout TTL, and is single-tenant only. The Docker Compose stack sets both
+opt-ins.
+
+With a TLS bundle, the gateway wraps every accepted TCP connection in TLS
+before any RPC is read. The client-side mount options needed to
+interoperate with this (for example Linux `xprtsec=tls`, which uses the
+RFC 9289 STARTTLS exchange) have not been verified against this
+listener. Test against your kernel before relying on it.
 
 ## Mounting
 
-### Basic Mount
-
-```bash
-mount -t nfs <node>:/ /mnt/kiseki
-```
-
-With explicit version and options:
+The export is a single namespace (see [Namespace Mapping](#namespace-mapping)).
 
 ```bash
 # NFSv4.2
 mount -t nfs -o vers=4.2,proto=tcp <node>:/ /mnt/kiseki
 
-# NFSv3
-mount -t nfs -o vers=3,proto=tcp <node>:/ /mnt/kiseki
+# NFSv3 — the server runs a minimal portmapper on 0.0.0.0:111 by default
+# (KISEKI_PORTMAP_ADDR; "disabled" turns it off). If it cannot bind 111
+# it logs a warning and continues; then pass the ports explicitly:
+mount -t nfs -o vers=3,proto=tcp,port=2049,mountport=2049 <node>:/ /mnt/kiseki
 ```
 
 ### Docker Compose (Development)
 
-When using the development Docker Compose stack, the NFS port is
-published to the host:
+The compose stack publishes port 2049 but not 111. NFSv4.2 works
+directly:
 
 ```bash
 mount -t nfs -o vers=4.2,proto=tcp,port=2049 127.0.0.1:/ /mnt/kiseki
 ```
 
-### fstab Entry
-
-```
-<node>:/ /mnt/kiseki nfs vers=4.2,proto=tcp,hard,intr 0 0
-```
-
 ## Authentication
 
-| Mode | Use case | Notes |
-|------|----------|-------|
-| AUTH_SYS | Development and testing | UID/GID-based, no Kerberos |
-| Kerberos (RPCSEC_GSS) | Production | krb5, krb5i, or krb5p security flavors |
+**What ships:** AUTH_SYS. There is no RPCSEC_GSS implementation on the
+wire.
 
-In development (Docker Compose), AUTH_SYS is used with no additional
-configuration. For production deployments, Kerberos provides
-authentication and optional integrity/privacy protection on the wire.
+**Specified, not built:** Kerberos (RPCSEC_GSS: krb5, krb5i, krb5p) for
+production. `nfs_auth.rs` defines the credential types and a
+`validate_credentials` function, but nothing outside that file calls it,
+and there is no RPCSEC_GSS on the wire.
 
-Kiseki always encrypts data at rest regardless of the NFS authentication
-mode. The gateway performs tenant-layer encryption: clients send
-plaintext over TLS to the gateway, and the gateway encrypts before
-writing to the log and chunk store.
+Data at rest is encrypted regardless (invariant I-K1). The gateway
+performs tenant-layer encryption: clients send plaintext to the gateway
+(over TLS unless the plaintext fallback is enabled), and the gateway
+encrypts before writing to the log and chunk store.
 
 ## Supported Operations
 
-### Full Semantics
+### What ships
 
-| Operation | Notes |
-|-----------|-------|
-| `open`, `close`, `read`, `write` | Standard file I/O |
-| `create`, `unlink` | File creation and deletion |
-| `mkdir`, `rmdir` | Directory creation and deletion |
-| `rename` (within namespace) | Atomic within shard |
-| `stat`, `fstat`, `lstat` | File metadata |
-| `chmod`, `chown` | Permission changes (stored in delta attributes) |
-| `readdir`, `readdirplus` | Directory listing from materialized view |
-| `symlink`, `readlink` | Stored as inline data in delta |
-| `truncate`, `ftruncate` | Composition resize |
-| `fsync`, `fdatasync` | Flush to durable (delta committed to Raft quorum) |
-| Extended attributes (xattr) | `getxattr`, `setxattr`, `listxattr`, `removexattr` |
-| POSIX file locks (`fcntl`) | Per-gateway lock state |
-| `O_APPEND` | Atomic append via delta |
-| `O_CREAT`, `O_EXCL` | Atomic create-if-not-exists |
+| Operation | NFSv4 | NFSv3 |
+|-----------|-------|-------|
+| `open`, `close`, `read`, `write` | Yes. Data is buffered and committed on `CLOSE` (see warning) | Yes. Data is buffered and committed on `COMMIT` |
+| `create`, `unlink`, `mkdir`, `rmdir` | Yes | Yes |
+| `rename` | Yes (by name) | Yes |
+| `symlink`, `readlink` | Yes | Yes |
+| Hard links | `LINK` | `LINK` |
+| `readdir` | Yes | `READDIR`, `READDIRPLUS` |
+| `chmod` | **Silently ignored**: SETATTR discards every attribute and replies OK | Mode is applied |
+| `chown`, `truncate`, `utimes` | **Silently ignored** (SETATTR replies OK, nothing changes) | **Silently ignored** (uid/gid/size/times are parsed and dropped; reply OK) |
+| `fsync`, `fdatasync` | **No effect**: `COMMIT` is a no-op | `COMMIT` flushes buffered writes to the gateway |
+| POSIX locks (`fcntl`) | `LOCK` only. `LOCKU` and `LOCKT` return `NFS4ERR_OP_ILLEGAL`, so a lock cannot be released or tested | Not checked |
+| Extended attributes | **Not implemented**: no GETXATTR/SETXATTR/LISTXATTRS/REMOVEXATTR | n/a |
+| `mknod` | n/a | `NFS3ERR_NOTSUPP` |
 
-### Limited Semantics
+NFSv4 SETATTR, LOCKU and COMMIT are recorded in the escalation linked
+above (§2).
 
-| Operation | Limitation |
+### Specified, not built (ADR-013)
+
+| Operation | Specified behaviour |
 |-----------|-----------|
-| `rename` (cross-namespace) | Returns `EXDEV` -- cannot rename across shards |
-| Hard links | Within namespace only; cross-namespace returns `EXDEV` |
-| Sparse files | Holes tracked in composition; zero-fill on read |
-| `O_DIRECT` | Bypasses client cache but still traverses the gateway |
-| `flock` (advisory) | Best-effort; not guaranteed across gateway failover |
+| `fsync`, `fdatasync` | Flush to durable before returning |
+| `chmod`, `chown` | Stored in delta attributes |
+| `truncate`, `ftruncate` | Composition resize |
+| Extended attributes | `getxattr`, `setxattr`, `listxattr`, `removexattr` |
+| POSIX file locks (`fcntl`) | Per-gateway lock state, lost on gateway failover |
+| `O_APPEND`, `O_CREAT\|O_EXCL` | Atomic via delta |
+| `rename` across namespaces, hard links across namespaces | `EXDEV` |
+| Sparse files | Holes tracked in the composition; zero-fill on read |
 
-### Not Supported
+### Not supported by design (ADR-013)
 
 | Operation | Reason |
 |-----------|--------|
-| Writable shared `mmap` | Distributed shared writable mmap requires page-level coherence that is not tractable at HPC scale. Read-only mmap is supported. The gateway returns `ENOTSUP`. See ADR-013. |
-| POSIX ACLs (POSIX.1e) | Unix permissions only (uid/gid/mode). POSIX ACLs add complexity without benefit for the target workloads. |
+| Writable shared `mmap` | Distributed shared writable mmap needs page-level coherence that is not tractable at HPC scale. Read-only mmap is the supported pattern. The kernel NFS client handles mmap; the gateway has no mmap-specific code path. |
+| POSIX ACLs (POSIX.1e) | Unix permissions only (uid/gid/mode) |
 
 ## Namespace Mapping
 
-The NFS root (`/`) lists the tenant's namespaces as top-level
-directories. Each namespace contains the compositions (files and
-directories) belonging to that namespace. This is analogous to the S3
-bucket mapping -- the same namespace appears as a bucket via S3 and as a
-top-level directory via NFS.
+**What ships:** the NFS listener exports a single namespace, the
+bootstrap tenant's namespace `default` (UUIDv5 of `"default"`). The NFS
+root `/` is the content of that namespace. The S3 bucket named `default`
+maps to the same namespace ID, so objects written to it via S3 appear in
+the NFS root.
 
-```
-/mnt/kiseki/
-  training/          <- namespace "training"
-    imagenet/
-      train.tar
-      val.tar
-  checkpoints/       <- namespace "checkpoints"
-    epoch-001.pt
-```
+**Specified, not built:** an NFS root that lists each of the tenant's
+namespaces as a top-level directory, matching the S3 bucket mapping.
 
 ## Performance Considerations
 
-- **Readdir performance** -- directory listings are served from
-  materialized views, not reconstructed from the log on each request.
-  Views are updated incrementally by stream processors.
+- **Write path** — writes are buffered per file handle in the gateway and
+  written as one composition on `CLOSE` (NFSv4) or `COMMIT` (NFSv3).
 
-- **Write path** -- writes flow through the gateway to the composition
-  context, which appends deltas to the shard log. An `fsync` ensures
-  the delta is committed to a Raft quorum before returning.
-
-- **Concurrent access** -- multiple NFS clients can read the same files
-  concurrently. Write contention within a shard is serialized by the
-  Raft leader.
-
-- **Large files** -- large files are chunked using content-defined
-  chunking (Rabin fingerprinting). Byte-range reads are served by
-  fetching only the relevant chunks.
+- **Large files** — the gateway splits payloads into chunks of at most
+  64 MiB (`MAX_PLAINTEXT_PER_CHUNK`). Content-defined chunking (Rabin
+  fingerprinting, `specs/ubiquitous-language.md` "Chunk") is specified,
+  not built.
 
 ## Limitations Summary
 
-1. **No writable shared mmap** -- applications that use writable shared
-   memory-mapped files must use `write()` instead. Read-only mmap works
-   and is useful for model loading.
-
-2. **Cross-namespace rename returns EXDEV** -- renaming a file from one
-   namespace to another requires a copy-and-delete at the application
-   level, same as moving files across filesystem boundaries on a
-   traditional system.
-
-3. **No POSIX ACLs** -- only standard Unix permissions (mode bits).
-   Fine-grained access control is handled by Kiseki's tenant IAM model,
-   not filesystem-level ACLs.
-
-4. **Lock state is per-gateway** -- POSIX file locks (`fcntl`) are
-   maintained by the gateway instance. If a gateway fails over, lock
-   state is lost. Advisory locks (`flock`) are best-effort.
+1. **NFSv4 durability is on CLOSE**, not on fsync/COMMIT (see warning).
+2. **NFSv4 SETATTR is a no-op**: chmod, chown and truncate report success
+   and change nothing.
+3. **No unlock over NFSv4**: LOCKU and LOCKT are not implemented.
+4. **No Kerberos**: AUTH_SYS only.
+5. **No extended attributes, no POSIX ACLs, no writable shared mmap.**
+6. **One exported namespace** per listener.

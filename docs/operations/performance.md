@@ -6,9 +6,11 @@ minimizing latency.
 
 > **Read [`durability.md`](durability.md) before enabling any
 > `KISEKI_*_FLUSH_INTERVAL_MS` knob below.** Group-commit flags
-> shift latency from per-write fsync to a periodic background flush
-> — they're safe under multi-node Raft replication, lossy on
-> single-node power loss.
+> shift latency from per-write fsync to a periodic background flush.
+> Several are on by default (100 ms). Multi-node replication shrinks
+> the loss window — an acknowledged write is lost only if every
+> replica loses power inside the same window — but does not remove it,
+> and a single-node deployment loses the window on any power loss.
 
 ---
 
@@ -24,7 +26,7 @@ selects the best available transport, but manual override is possible.
 | CXI (HPE Slingshot) | 200 Gbps | <1 us | `kiseki-transport/cxi` | Requires libfabric with CXI provider. CSCS/Alps native. |
 | InfiniBand verbs | 100-400 Gbps | 1-2 us | `kiseki-transport/verbs` | Requires RDMA-capable NICs and verbs libraries. |
 | RoCE v2 | 25-100 Gbps | 2-5 us | `kiseki-transport/verbs` | RDMA over Converged Ethernet. Requires lossless fabric (PFC/ECN). |
-| TCP | 10-100 Gbps | 50-200 us | (always available) | Fallback. Uses kernel TCP with TLS. |
+| TCP | 10-100 Gbps | 50-200 us | (always available) | Fallback. Kernel TCP; the FUSE client's native path is plaintext (no TLS). |
 
 ### Enabling high-performance transports
 
@@ -36,20 +38,26 @@ cargo build --release --features kiseki-transport/cxi
 cargo build --release --features kiseki-transport/verbs
 ```
 
-The client automatically detects available transports and selects the
-fastest one. Override with:
+**What the FUSE client does today:** `kiseki-client mount` with a
+`kiseki://host:9103` endpoint (or `--seeds`) dials the native
+TCP-framed protocol in plaintext; an `http(s)://host:9000` endpoint
+uses the S3 listener. Automatic selection of CXI or verbs by the client
+was not verified for this page. There is no transport override
+variable — `KISEKI_TRANSPORT` is not read.
 
 ```bash
-# Force TCP transport (e.g., for debugging)
-KISEKI_TRANSPORT=tcp kiseki-client-fuse --mountpoint /mnt/kiseki
+# Native TCP-framed (preferred)
+kiseki-client mount --endpoint kiseki://node1:9103 --mountpoint /mnt/kiseki
+# S3 listener (one HTTP round trip per FUSE op)
+kiseki-client mount --endpoint http://node1:9000 --mountpoint /mnt/kiseki
 ```
 
 ### Transport tuning
 
 - **Connection pooling**: The transport layer maintains a pool of
-  connections per peer. Pool size adapts to workload.
-- **Keepalive**: Connections are kept alive to avoid handshake overhead.
-  Configure via `KISEKI_TRANSPORT_KEEPALIVE_MS`.
+  connections per peer.
+- **Keepalive**: `KISEKI_TRANSPORT_KEEPALIVE_MS` is **not read**; there
+  is no keepalive knob.
 - **Zero-copy**: CXI and verbs transports use zero-copy DMA where
   possible.
 
@@ -58,8 +66,9 @@ KISEKI_TRANSPORT=tcp kiseki-client-fuse --mountpoint /mnt/kiseki
 ## NFSv4.1 / pNFS
 
 Kiseki implements NFSv4.1 with the Flex Files Layout type (RFC 8435):
-the gateway is the metadata server (MDS) and `kiseki-pnfs-ds` ports
-on each node serve as data servers (DS). On a Linux NFSv4.1 client
+the gateway is the metadata server (MDS) and an in-process DS listener
+on each node (`KISEKI_DS_ADDR`, default `0.0.0.0:2052`) serves as the
+data server (DS); there is no separate `kiseki-pnfs-ds` binary. On a Linux NFSv4.1 client
 that fully understands Flex Files this is a fast path — reads and
 writes go directly to the DS that owns the chunks, bypassing the
 MDS metadata stream.
@@ -118,7 +127,8 @@ grep -A5 'kiseki' /proc/self/mountstats | grep -iE 'layout|flexfiles'
 If no `LAYOUTGET` appears, either (a) the MDS isn't advertising
 layouts (check `KISEKI_DISABLE_PNFS_LAYOUT` above), or (b) the
 firewall is blocking the DS port (2052 — see
-[`docs/admin/deployment.md`](../admin/deployment.md#network)).
+[`docs/admin/deployment.md`](../admin/deployment.md#network); the
+single-node `docker-compose.yml` does not publish 2052 at all).
 
 ---
 
@@ -201,13 +211,15 @@ metadata tier (NVMe, fjall) or the data tier (block device extents).
 
 ### Tuning the threshold
 
-The system automatically adjusts the threshold per-shard based on
-system disk capacity (I-SF1, I-SF2). Manual adjustment:
+I-SF1 and I-SF2 specify that the threshold adjusts per shard with
+system disk capacity; this page has not verified that runtime path.
 
-```bash
-# Set cluster-wide default for new shards
-kiseki-server tuning set --inline-threshold-bytes 8192
-```
+The `inline_threshold_bytes` tuning parameter can be set
+(`kiseki-storage --endpoint http://node1:9100 tuning set inline_threshold_bytes=8192`),
+but tuning parameters are **stored and logged only — no subsystem
+consumes them yet**, and they are not replicated (see
+[Configuration](../admin/configuration.md#tuning-parameters-runtime)). Setting
+it has no effect on placement today.
 
 ### Trade-offs
 
@@ -260,7 +272,7 @@ The L1 cache holds decrypted plaintext chunks in process memory.
 
 | Parameter | Default | Recommendation |
 |-----------|---------|----------------|
-| `KISEKI_CACHE_L1_MAX` | 1 GB | Set to 10-25% of available process memory. AI training with large datasets: increase. Memory-constrained compute: decrease. |
+| `KISEKI_CACHE_L1_MAX` | 256 MiB (268435456) | Set to 10-25% of available process memory. AI training with large datasets: increase. Memory-constrained compute: decrease. |
 
 ### L2 cache (local NVMe)
 
@@ -268,13 +280,14 @@ The L2 cache uses local NVMe on compute nodes.
 
 | Parameter | Default | Recommendation |
 |-----------|---------|----------------|
-| `KISEKI_CACHE_L2_MAX` | 100 GB | Set based on available NVMe capacity. Training datasets: size to fit the working set. Inference: size to fit model weights. |
+| `KISEKI_CACHE_L2_MAX` | 50 GB (53687091200) | Set based on available NVMe capacity. Training datasets: size to fit the working set. Inference: size to fit model weights. |
 
 ### Metadata TTL
 
-| Parameter | Default | Recommendation |
-|-----------|---------|----------------|
-| `KISEKI_CACHE_META_TTL_MS` | 5000 (5s) | Read-heavy workloads: increase for fewer metadata fetches. Low-latency requirements: decrease for fresher data. POSIX close-to-open consistency: 0 (no caching). |
+`KISEKI_CACHE_META_TTL_MS` is **specified, not read** by the shipped
+client; the metadata TTL is the compiled-in default. The intended
+guidance (ADR-031): increase for read-heavy workloads, decrease for
+fresher data, 0 for POSIX close-to-open consistency.
 
 ### Cache mode selection
 
@@ -292,21 +305,30 @@ Pre-stage datasets before training begins to avoid cold-start latency:
 
 ```bash
 # Slurm prolog script
-kiseki-client-fuse --stage /datasets/imagenet --mountpoint /mnt/kiseki
-export KISEKI_CACHE_POOL_ID=$(cat /var/cache/kiseki/pool_id)
-
-# Workload picks up the staged cache via KISEKI_CACHE_POOL_ID
-srun --export=ALL python train.py
+kiseki-client stage --dataset /datasets/imagenet [--timeout <seconds>]
+kiseki-client stage --status
 ```
+
+Handing a staged L2 pool to a later process via
+`KISEKI_CACHE_POOL_ID` is **specified, not built**: the variable is not
+read, and each `kiseki-client mount` process opens its own new L2 pool.
+Whether a mount reuses data staged by a separate `stage` invocation
+was not verified for this page.
 
 ---
 
 ## Raft tuning
 
+> **These parameters are stored, not applied.** `kiseki-storage tuning
+> set KEY=VALUE` range-checks and stores the value on the addressed node
+> and logs it; no subsystem consumes tuning parameters yet, and they are
+> not replicated. The commands below record intent only. See
+> [Configuration](../admin/configuration.md#tuning-parameters-runtime).
+
 ### Snapshot interval
 
 ```bash
-kiseki-server tuning set --raft-snapshot-interval 10000
+kiseki-storage --endpoint http://node1:9100 tuning set raft_snapshot_interval=10000
 ```
 
 - **Lower values** (1000-5000): More frequent snapshots. Faster
@@ -317,7 +339,7 @@ kiseki-server tuning set --raft-snapshot-interval 10000
 ### Compaction rate
 
 ```bash
-kiseki-server tuning set --compaction-rate-mb-s 200
+kiseki-storage --endpoint http://node1:9100 tuning set compaction_rate_mb_s=200
 ```
 
 Higher compaction rate reduces Raft log size faster but consumes more
@@ -326,7 +348,7 @@ I/O bandwidth.
 ### View materialization poll interval
 
 ```bash
-kiseki-server tuning set --stream-proc-poll-ms 50
+kiseki-storage --endpoint http://node1:9100 tuning set stream_proc_poll_ms=50
 ```
 
 Lower poll interval reduces view staleness but increases CPU usage.

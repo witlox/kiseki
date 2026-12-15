@@ -2535,3 +2535,64 @@ including G17 and Ax-S. No code changed.
 A consistency pass — clauses against each other and against Confirmed lemmas, not against code, since the theorem describes the target — found nine conflicts (theorem §7 G18–G26), all fixed in place. Two reach outside the theorem: the control-plane log is now part of the truth (D5b), and ADR-057 R1 is narrowed to rev 3, because `I-A4` (Confirmed) requires an audit record before a split's log entry is pruned or its shard retired, which R1 had waived. One new constraint is not checked against shipped configuration: `min_acks ≥ ⌊RF/2⌋ + 1` (G25), which RF=N with a small `min_acks` would break.
 
 **Checks.** Lemma index 211/211; `adr-mirror`, `adr-impl-refs` and `invariant-attribution` pass after `make docs-sync`. No code changed.
+
+## Phase 22k — the docs audited against what ships, and rewritten to say it (2026-12-15)
+
+**Why.** The theorem gave the docs a standard to be read against, and the
+owner noted they were stale. Four read-only auditors covered the 44
+hand-written pages (guide/API, admin/operations, architecture/security,
+performance) against code and specs; the same four then applied their own
+findings under one rule set. The two Background pages (design
+conversation, prior art) were left as historical records.
+
+**What the audit found.** Not staleness, mostly: across all four areas
+the docs described specified behaviour as shipped. Eleven code defects
+were verified against source by the orchestrator and recorded in
+`specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`;
+seven of them violate safety clauses (S3 unauthenticated; NFSv4
+`FILE_SYNC` for buffered data; plaintext unauthenticated Raft; in-memory
+audit log; fixed-key key manager; crypto-shred with no caller; CRL
+ignored; the ControlService role check defaulting to admin; `kiseki-admin`
+unable to authenticate). Fifteen more are recorded there as reported and
+not re-verified.
+
+**What changed in the docs.** 43 pages, ~4,000 lines added, ~3,000 removed.
+Each page now says what ships first, marks the rest "Specified, not
+built / not enforced" with its invariant or ADR, and carries a warning
+where a reader could lose or expose data. Rewritten rather than patched:
+S3, NFS, FUSE, Python SDK, client cache, gRPC, backup/recovery, cluster
+management, key management, troubleshooting, the ADR-049 runbook. The
+performance pages carry the retracted "two binders" correction and an
+RF=N banner; their capacity tables are labelled as the RF=3 design target
+pending the architect's answer on whether RF=N is deliberate.
+
+**Theorem.** Published as `docs/architecture/theorem.md`, an mdbook include
+of `specs/theorem.md`. A correctness pass — each clause against the
+Confirmed spec — found four overclaims (G27–G30): content-defined
+chunking leaks chunk lengths, which no assumption accepts; opted-out
+tenants still reveal intra-tenant equality; the POSIX read floor omitted
+`I-V3`'s read-your-writes; and (A) ignored `I-A5`'s audit-gap safety
+valve, the one place the spec deliberately trades a safety clause for
+progress.
+
+**Links.** 114 links from `docs/` to files outside the book's source
+(specs, verification, crates) were rewritten to GitHub URLs; several
+were already broken on the published book. They point at `main`, so
+they resolve once this branch merges.
+
+**Checks.** `mdbook build` — no warnings outside the ADR mirror's
+pre-existing ones; every out-of-book link target exists; every
+intra-book anchor resolves (script-checked against mdbook's slugs, one
+stale anchor fixed); the seven Python gates pass; lemma index 211/211.
+No code changed. The docs were not checked against a running cluster —
+every claim rests on reading source.
+
+**Owed.** Architect: the escalation's asks, and whether RF=N is
+deliberate. Analyst: an assumption accepting G27's chunk-length leak, or
+a padding rule; a lemma for durable system key material (G16).
+Spec-side text the docs pass could not touch: `ubiquitous-language.md`
+still describes Rabin chunking as the shipped behaviour,
+`enforcement-map.md:341` calls the audit log a Raft shard,
+`specs/findings/ADVERSARY-SWEEP.md:22` marks Raft transport security
+done, and `verification/README.md:199` implies protocol modules 1–5 are
+bound to production code.

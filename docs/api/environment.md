@@ -1,8 +1,10 @@
 # Environment Variables
 
-All Kiseki configuration is done via environment variables. No
-configuration files are used for runtime settings (I-K8: keys are never
-stored in configuration files).
+`kiseki-server` is configured with environment variables only; it reads
+no configuration file (I-K8: keys are never stored in configuration
+files). This page covers the main variables. The code reads more than
+100 `KISEKI_*` variables in total; `grep -rhoE '"KISEKI_[A-Z0-9_]+"' crates`
+lists them all.
 
 ---
 
@@ -18,13 +20,36 @@ stored in configuration files).
 | `KISEKI_DATA_DIR` | `PathBuf` | (none) | Persistent storage directory. Every store under it is a fjall database, and a fjall database is a **directory**, not a single file (ADR-022 rev-7 removed the last `.redb` path). If unset, runs in-memory only. See [`admin/configuration.md`](../admin/configuration.md) for the layout. |
 | `KISEKI_NODE_ID` | `u64` | `0` | Raft node ID. 0 = single-node mode. |
 | `KISEKI_BOOTSTRAP` | `bool` | `false` | Create a well-known bootstrap shard on startup. Set to `true` or `1` for development/testing. |
+| `KISEKI_ADVISORY_STREAM_ADDR` | `SocketAddr` | `0.0.0.0:9102` | Advisory stream listener address |
+| `KISEKI_PORTMAP_ADDR` | `SocketAddr` | `0.0.0.0:111` | Minimal portmapper for NFSv3 mounts; `disabled` turns it off. A failed bind is logged, not fatal. |
+| `KISEKI_DS_ADDR` | `SocketAddr` | `0.0.0.0:2052` | pNFS data-server listener address |
+| `KISEKI_PNFS_ENABLED` | `bool` | `true` | pNFS layouts on/off |
+
+---
+
+## Security and access (development opt-outs)
+
+| Variable | Default | Description |
+|---|---|---|
+| `KISEKI_ALLOW_PLAINTEXT_NFS` | `false` | With `KISEKI_INSECURE_NFS`, permits the audited plaintext NFS fallback (ADR-038 §D4.2). Without a TLS bundle and without **both** flags, the server refuses to start. |
+| `KISEKI_INSECURE_NFS` | `false` | Second required flag for plaintext NFS (`true` or `1`). |
+| `KISEKI_ADMIN_TOKEN` | (unset) | Bearer token for the admin HTTP tier (`/admin/*`, `/ui/*`). |
+| `KISEKI_ADMIN_AUTH_DISABLED` | `false` | `true` disables admin-tier auth. If neither this nor `KISEKI_ADMIN_TOKEN` is set, admin routes return a misconfiguration error. |
+| `KISEKI_CLIENT_TOKEN` | (unset) | Non-admin Bearer token accepted on `/cluster/info`. |
+| `KISEKI_CLUSTER_INFO_PUBLIC` | `false` | `true` makes `/cluster/info` unauthenticated. |
+
+See [REST API](rest.md#authentication-tiers). The S3 gateway has no
+authentication setting: it does not authenticate at all (see
+[S3 API](../guide/s3-api.md#authentication)).
 
 ---
 
 ## TLS configuration
 
-TLS is enabled when all three path variables are set. Otherwise the server
-runs in plaintext mode (development only, logged as a warning).
+TLS is enabled when all three path variables are set. Without them, the
+S3 and gRPC listeners serve plaintext, and the NFS listener **refuses to
+start** unless both `KISEKI_ALLOW_PLAINTEXT_NFS=true` and
+`KISEKI_INSECURE_NFS=true` are set (see above).
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
@@ -56,12 +81,19 @@ runs in plaintext mode (development only, logged as a warning).
 
 ## Client cache configuration
 
+Read by the `kiseki-client` CLI's `stage` and `cache` subcommands only.
+The FUSE mount does not use the cache, and the Python bindings read no
+environment variables (see [Client Cache & Staging](../guide/client-cache.md)).
+
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `KISEKI_CACHE_MODE` | `String` | `organic` | Cache mode: `organic` (LRU), `pinned` (staging-driven), or `bypass` (no caching) |
-| `KISEKI_CACHE_DIR` | `PathBuf` | `/tmp/kiseki-cache` | L2 cache pool directory on local NVMe |
-| `KISEKI_CACHE_L2_MAX` | `u64` | 53687091200 (50 GB) | Maximum L2 cache size in bytes |
-| `KISEKI_CACHE_POOL_ID` | `String` | (generated) | Adopt an existing L2 pool (128-bit hex). Used for staging handoff between processes. |
+| `KISEKI_CACHE_MODE` | `String` | `organic` | `organic`, `pinned` or `bypass`; anything else → `organic` |
+| `KISEKI_CACHE_DIR` | `PathBuf` | `/tmp/kiseki-cache` | Cache pool directory |
+| `KISEKI_CACHE_L1_MAX` | `u64` | 268435456 (256 MiB) | L1 size in bytes |
+| `KISEKI_CACHE_L2_MAX` | `u64` | 53687091200 (50 GiB) | L2 size in bytes |
+
+`KISEKI_CACHE_POOL_ID` (staging handoff) is specified in ADR-031 but not
+built.
 
 ---
 
@@ -69,7 +101,9 @@ runs in plaintext mode (development only, logged as a warning).
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `KISEKI_IB_DEVICE` | `String` | (auto-detect) | InfiniBand device name for RDMA verbs transport. If unset, auto-detects the first available device. |
+| `KISEKI_NATIVE_TRANSPORT` | `String` | `auto` | Server-side native binding pin: `grpc`, `tcp`, `ibverbs`, `libfabric` or `auto` |
+| `KISEKI_NATIVE_IBVERBS_DEV` | `String` | (unset) | InfiniBand device for the ibverbs binding probe |
+| `KISEKI_NATIVE_IBVERBS_PORT` | `u8` | `1` | InfiniBand port for the ibverbs binding probe |
 
 ---
 
@@ -93,8 +127,20 @@ where R-3/EC-4+2 replicas + scrub recover per-node loss windows.
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `KISEKI_COMPOSITION_FLUSH_INTERVAL_MS` | `u64` | (unset = per-write fsync) | When set, composition-store writes commit with fjall `PersistMode::Buffer` and a background task drives a `SyncAll` barrier every N ms. `fsync(2)` from a FUSE client still drains via `gateway.fsync_pending()`. |
-| `KISEKI_CHUNK_FLUSH_INTERVAL_MS` | `u64` | `1000` | Block-device fsync cadence. Lower = smaller loss window, more device sync overhead. |
+| `KISEKI_COMPOSITION_FLUSH_INTERVAL_MS` | `u64` | (unset = per-write fsync) | When set, composition-store writes commit with fjall `PersistMode::Buffer` and a background task drives a `SyncAll` barrier every N ms. See the note below on what `fsync(2)` does and does not drain. |
+| `KISEKI_CHUNK_FLUSH_INTERVAL_MS` | `u64` | `100` | Block-device fsync cadence. Lower = smaller loss window, more device sync overhead. |
+
+On the server, these windows are drained early by `gateway.fsync_pending()`.
+In the shipped code, only the native `GatewayDataService` `Fsync` handler
+calls it. The shipped clients do not trigger it:
+
+- the remote FUSE mount's `fsync_pending()` is the no-op trait default and
+  never sends `Fsync`;
+- the NFS gateway does not call it (NFSv4 COMMIT is a no-op; NFSv3 COMMIT
+  only flushes the gateway's write buffer).
+
+So a client `fsync(2)` does not shorten the loss window. See
+[FUSE Mount](../guide/fuse-mount.md) and [NFS Access](../guide/nfs-access.md).
 
 ---
 
@@ -103,6 +149,11 @@ where R-3/EC-4+2 replicas + scrub recover per-node loss windows.
 ```bash
 export KISEKI_DATA_DIR=/var/lib/kiseki
 export KISEKI_BOOTSTRAP=true
+# No TLS bundle: NFS refuses to start without both plaintext opt-ins.
+export KISEKI_ALLOW_PLAINTEXT_NFS=true
+export KISEKI_INSECURE_NFS=true
+# Admin tier: set a token, or opt out for local development.
+export KISEKI_ADMIN_AUTH_DISABLED=true
 kiseki-server
 ```
 

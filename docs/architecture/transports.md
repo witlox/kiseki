@@ -12,19 +12,24 @@ transports.
 The `Transport` trait is the core abstraction:
 
 ```rust
-pub trait Transport: Send + Sync + 'static {
-    type Connection: Connection;
-    async fn connect(&self, addr: SocketAddr) -> Result<Self::Connection>;
-    async fn listen(&self, addr: SocketAddr) -> Result<Listener>;
+// crates/kiseki-transport/src/traits.rs
+pub trait Connection: AsyncRead + AsyncWrite + Send + Unpin + 'static {
+    fn peer_identity(&self) -> &PeerIdentity;
+    fn remote_addr(&self) -> SocketAddr;
 }
 
-pub trait Connection: AsyncRead + AsyncWrite + Send + Unpin + 'static {
-    fn peer_identity(&self) -> Option<&PeerIdentity>;
+pub trait Transport: Debug + Send + Sync + 'static {
+    type Conn: Connection;
+    fn connect(&self, addr: SocketAddr)
+        -> impl Future<Output = Result<Self::Conn, TransportError>> + Send;
+    fn name(&self) -> &'static str;
 }
 ```
 
-All components (client, server, Raft) use this trait, enabling transport
-selection without code changes.
+`kiseki-server` and `kiseki-client` depend on `kiseki-transport`. Raft
+does **not**: `kiseki-raft` has its own TCP transport
+(`kiseki-raft/src/tcp_transport.rs`), which the server runs without TLS
+— see [Raft: transport and security](raft.md#transport-and-security).
 
 ---
 
@@ -36,8 +41,11 @@ fallback:
 - **mTLS**: Cluster CA validation with per-tenant certificates (I-Auth1,
   I-K13)
 - **SPIFFE**: SAN-based SVID validation for workload identity (I-Auth3)
-- **CRL**: Optional certificate revocation list support via
-  `KISEKI_CRL_PATH`
+- **CRL**: `TlsConfig::server_config_with_crl` accepts a revocation
+  list, but **the server never applies one**: `KISEKI_CRL_PATH` is parsed
+  into the config and then only copied, never passed to a TLS builder, so
+  a revoked certificate keeps access
+  ([escalation](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md) #7)
 - **Connection pooling**: Configurable pool size per peer
 - **Keepalive**: TCP keepalive for connection health
 - **Timeouts**: Configurable connect, read, and write timeouts
@@ -137,9 +145,13 @@ status for the selector's failover decisions.
 
 ## Invariant mapping
 
-| Invariant | How the transport layer enforces it |
-|---|---|
-| I-K2 | All data on the wire is TLS-encrypted (or pre-encrypted chunks over CXI) |
-| I-K13 | mTLS with Cluster CA validation on every data-fabric connection |
-| I-Auth1 | Client certificate required on data fabric |
-| I-Auth3 | SPIFFE SVID validation via SAN matching (RFC 3986 percent-decode & SAN uniqueness verified in `inplace_spiffe_san_kernel`; see [Formal Verification](formal-verification.md)) |
+| Invariant | What `TcpTlsTransport` provides | Shipped gaps |
+|---|---|---|
+| I-K2 | TLS on connections made through it | The server enables TLS only when `KISEKI_CA_PATH`, `KISEKI_CERT_PATH` and `KISEKI_KEY_PATH` are all set, otherwise plaintext; the chunk fabric falls back to plaintext if its TLS build fails (`runtime.rs`); Raft never uses TLS; `kiseki-client mount` connects with `connect_plaintext` |
+| I-K13 | mTLS with Cluster CA validation | Not on Raft, nor on the FUSE client's native connection |
+| I-Auth1 | Client certificate required | As for I-K13; revocation not applied (see CRL above) |
+| I-Auth3 | SPIFFE SVID validation via SAN matching (RFC 3986 percent-decode & SAN uniqueness proven in `inplace_spiffe_san_kernel`; see [Formal Verification](formal-verification.md)) | — |
+
+Confidentiality on the wire is part of clause (N) of
+[The Correctness Theorem](theorem.md), whose adversaries include the
+network observer (A-E4).

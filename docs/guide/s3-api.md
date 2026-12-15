@@ -1,9 +1,16 @@
 # S3 API
 
-Kiseki exposes an S3-compatible HTTP gateway on port 9000 (configurable
-via `KISEKI_S3_ADDR`). The gateway implements the subset of S3 API
-operations needed by HPC/AI workloads (ADR-014). Unsupported operations
-return `501 Not Implemented`.
+Kiseki exposes an HTTP object gateway on port 9000 (configurable via
+`KISEKI_S3_ADDR`). It implements a subset of the S3 REST surface. The
+intended scope is ADR-014. This page describes what the gateway
+(`crates/kiseki-gateway/src/s3_server.rs`) does today and labels the rest
+"Specified, not built".
+
+> **Warning** — the S3 gateway does not enforce authentication. Any
+> credentials (or none) are accepted, and every request runs as the
+> bootstrap tenant. Bucket names are cluster-global, not per-tenant. Do
+> not expose port 9000 to untrusted networks. Recorded in
+> [`specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
 
 ## Endpoint
 
@@ -12,105 +19,123 @@ http://<node>:9000
 ```
 
 In the Docker Compose development stack, the endpoint is
-`http://localhost:9000`.
+`http://localhost:9000`. When the server has a TLS bundle configured
+(`KISEKI_CA_PATH` / `KISEKI_CERT_PATH` / `KISEKI_KEY_PATH`) the listener
+requires mTLS client certificates; otherwise it serves plaintext.
 
 ## Authentication
 
-Kiseki supports **AWS Signature Version 4** authentication:
+**What ships:** none. `kiseki-server` builds the S3 router with an empty
+access-key store, and every handler operates as the bootstrap tenant.
+The SigV4 validator (`s3_auth.rs`, including presigned-URL checks) is
+used only to label the `stale_leader_redirects_total` metric; its result
+does not gate any request. Any `AWS_ACCESS_KEY_ID` /
+`AWS_SECRET_ACCESS_KEY` values work, including none.
 
-- **Authorization header** -- standard SigV4 signing for aws-cli, boto3,
-  and other SDK clients.
-- **Presigned URLs** -- inbound validation is implemented (a
-  presigned URL minted by an external service is accepted on the
-  signed-headers + expiry checks). Server-side *generation* of
-  presigned URLs is not yet exposed via an endpoint.
-
-In development mode (Docker Compose), any access key and secret key
-values are accepted.
+**Specified, not built:** tenant isolation (invariant I-T1, see
+[the theorem](../architecture/theorem.md)) requires an authenticated
+request identity. ADR-023 names AWS SigV4 as the S3 conformance target.
+ADR-045 §D6 records that the default data path attributes every request
+to the bootstrap tenant because the SigV4 key store is empty. The function
+that would map a SigV4 principal to a tenant, `resolve_tenant`, is marked
+`#[allow(dead_code)]`. ADR-014 defers presigned URLs.
 
 ## Supported Operations
 
 ### Bucket Operations
 
-S3 buckets map to Kiseki namespaces. Creating a bucket creates a
-tenant-scoped namespace; deleting a bucket deletes the namespace.
-
-| Operation | S3 API | Notes |
+| Operation | S3 API | What ships |
 |-----------|--------|-------|
-| Create bucket | `PUT /{bucket}` | Maps to namespace creation |
-| Delete bucket | `DELETE /{bucket}` | Maps to namespace deletion |
-| Head bucket | `HEAD /{bucket}` | Existence check |
-| List buckets | `GET /` | Per-tenant bucket listing |
+| Create bucket | `PUT /{bucket}` | Registers the namespace (UUIDv5 of the bucket name) and adds the name to this gateway's in-memory bucket set. A second create of the same name returns `409 BucketAlreadyExists`. |
+| Delete bucket | `DELETE /{bucket}` | Removes the name from the in-memory bucket set only. The namespace and its objects are **not** deleted and stay readable by key. |
+| Head bucket | `HEAD /{bucket}` | `200` or `404` from the in-memory bucket set. |
+| List buckets | `GET /` | XML `ListAllMyBucketsResult` from the in-memory bucket set. |
+
+The bucket set is per process. It is not persisted across restarts and
+not shared between nodes, so `HEAD` / `GET /` can report a bucket as
+missing while its objects are still readable.
 
 ### Object Operations
 
-| Operation | S3 API | Notes |
+| Operation | S3 API | What ships |
 |-----------|--------|-------|
-| Put object | `PUT /{bucket}/{key}` | Single-part upload |
-| Get object | `GET /{bucket}/{key}` | Including byte-range reads (`Range` header) |
-| Head object | `HEAD /{bucket}/{key}` | Metadata retrieval |
-| Delete object | `DELETE /{bucket}/{key}` | Tombstone or delete marker (versioning) |
-| List objects | `GET /{bucket}?list-type=2` | ListObjectsV2 with prefix, delimiter, pagination |
+| Put object | `PUT /{bucket}/{key}` | Single PUT, body limit 5 GiB. `Content-Type` is stored and returned on GET. |
+| Get object | `GET /{bucket}/{key}` | Supports a `Range` header. The gateway reads the whole object, then slices it. |
+| Head object | `HEAD /{bucket}/{key}` | Metadata only. |
+| Delete object | `DELETE /{bucket}/{key}` | Deletes the key. |
+| List objects | `GET /{bucket}` | Returns **JSON**, not S3 XML: `{"contents":[{"key","size"}],"key_count","is_truncated","next_continuation_token"}`. Supports `prefix`, `max-keys` (default 1000) and `continuation-token`. `list-type` is ignored; `delimiter` is not supported. |
 
 ### Multipart Upload
 
-For objects larger than a single PUT (large datasets, model weights):
-
-| Operation | S3 API | Notes |
+| Operation | S3 API | What ships |
 |-----------|--------|-------|
-| Create multipart upload | `POST /{bucket}/{key}?uploads` | Returns upload ID |
-| Upload part | `PUT /{bucket}/{key}?partNumber={n}&uploadId={id}` | Upload one part |
-| Complete multipart upload | `POST /{bucket}/{key}?uploadId={id}` | Assemble parts into final object |
-| Abort multipart upload | `DELETE /{bucket}/{key}?uploadId={id}` | Clean up incomplete upload |
-| List multipart uploads | `GET /{bucket}?uploads` | List in-progress uploads |
-| List parts | `GET /{bucket}/{key}?uploadId={id}` | List parts of an in-progress upload |
+| Create multipart upload | `POST /{bucket}/{key}?uploads` | Returns **JSON** `{"uploadId": …}`, not S3 XML. |
+| Upload part | `PUT /{bucket}/{key}?partNumber={n}&uploadId={id}` | Supported. |
+| Complete multipart upload | `POST /{bucket}/{key}?uploadId={id}` | Returns **JSON** `{"etag": …}` plus an `ETag` header. |
+| Abort multipart upload | `DELETE /{bucket}/{key}?uploadId={id}` | Supported. |
 
-### Versioning
+Because listing and multipart responses are JSON, AWS SDKs and `aws-cli`
+cannot parse them. That breaks `aws s3 ls`, `aws s3 sync`,
+`list_objects_v2` and the automatic multipart path of `aws s3 cp` for
+large files. This was inferred from the response format; no SDK test runs
+against the gateway (the e2e suite uses raw HTTP).
 
-| Operation | S3 API | Notes |
-|-----------|--------|-------|
-| Get object version | `GET /{bucket}/{key}?versionId={v}` | Specific version retrieval |
-| List object versions | `GET /{bucket}?versions` | Version listing |
-| Delete object version | `DELETE /{bucket}/{key}?versionId={v}` | Delete specific version |
+### Conditional Requests
 
-### Conditional Operations
+| Header | Direction | What ships |
+|-----------|-----------|-------|
+| `If-None-Match` | Write | `*` and explicit ETag values honoured |
+| `If-Match` | Write | ETag compare |
+| `If-None-Match` | Read | `304` when the ETag matches or is `*` |
+| `If-Match` | Read | `412` when the ETag does not match |
+| `If-Modified-Since` | Read | Per-object Last-Modified is not tracked: only a date in the future returns `304` |
+| `If-Unmodified-Since` | Read | Only a date in the past returns `412` |
 
-| Header | Direction | Notes |
-|--------|-----------|-------|
-| `If-None-Match` | Write | Conditional write (create-if-not-exists) |
-| `If-Match` | Write | Conditional write (update-if-matches) |
-| `If-Modified-Since` | Read | Conditional read |
+### Writes on a follower
+
+A write that reaches a node that is not the shard leader gets
+`307 Temporary Redirect` to the leader's S3 address. A read that hits the
+same condition gets `503` with `Retry-After: 1` (ADR-008 rev 2).
+
+### Specified, not built
+
+The following are in the ADR-014 scope but have no handler today:
+
+- `DeleteBucket` deleting the namespace (today it only forgets the name).
+- `ListBuckets` scoped per tenant.
+- `ListObjectsV2` `delimiter`.
+- `ListMultipartUploads` (`GET /{bucket}?uploads`) and `ListParts`
+  (`GET /{bucket}/{key}?uploadId=…`).
+- Versioning: `versionId` on GET and DELETE, and `GET /{bucket}?versions`.
+  These query parameters are ignored; the request is served as if they
+  were absent.
+- S3 XML responses for listing and multipart.
+- `501 Not Implemented` for unsupported operations. Today unrecognised
+  query parameters fall through to the matching method handler, and
+  unrouted methods get axum's default response.
 
 ## Examples
+
+These examples are limited to the operations that work with standard
+clients today.
 
 ### aws-cli
 
 ```bash
-# Set up environment
-export AWS_ACCESS_KEY_ID=kiseki
+export AWS_ACCESS_KEY_ID=kiseki        # any value; not checked
 export AWS_SECRET_ACCESS_KEY=kiseki
 export AWS_DEFAULT_REGION=us-east-1
 ENDPOINT="--endpoint-url http://localhost:9000"
 
-# Bucket operations
 aws $ENDPOINT s3 mb s3://datasets
-aws $ENDPOINT s3 ls
-
-# Upload a directory
-aws $ENDPOINT s3 sync ./training-data/ s3://datasets/imagenet/
-
-# Download a file
-aws $ENDPOINT s3 cp s3://datasets/imagenet/train.tar /tmp/train.tar
-
-# Multipart upload (automatic for large files)
-aws $ENDPOINT s3 cp ./large-model.bin s3://datasets/models/gpt.bin
-
-# List objects with prefix
-aws $ENDPOINT s3 ls s3://datasets/imagenet/ --recursive
-
-# Delete
-aws $ENDPOINT s3 rm s3://datasets/imagenet/train.tar
+aws $ENDPOINT s3 cp ./config.json s3://datasets/config.json
+aws $ENDPOINT s3 cp s3://datasets/config.json /tmp/config.json
+aws $ENDPOINT s3 rm s3://datasets/config.json
 ```
+
+`aws s3 ls`, `aws s3 sync` and multipart `cp` of large files depend on
+XML listing and multipart responses, which the gateway does not yet
+return (see above).
 
 ### curl
 
@@ -136,10 +161,10 @@ curl -s http://localhost:9000/my-bucket/large-file.bin \
 # DELETE an object
 curl -X DELETE http://localhost:9000/my-bucket/config.json
 
-# List objects (ListObjectsV2)
-curl -s "http://localhost:9000/my-bucket?list-type=2&prefix=models/"
+# List objects (JSON response)
+curl -s "http://localhost:9000/my-bucket?prefix=models/"
 
-# Delete a bucket
+# Remove the bucket name (objects are not deleted)
 curl -X DELETE http://localhost:9000/my-bucket
 ```
 
@@ -151,61 +176,67 @@ import boto3
 s3 = boto3.client(
     "s3",
     endpoint_url="http://localhost:9000",
-    aws_access_key_id="kiseki",
+    aws_access_key_id="kiseki",       # any value; not checked
     aws_secret_access_key="kiseki",
     region_name="us-east-1",
 )
 
-# Create bucket
 s3.create_bucket(Bucket="training")
-
-# Upload
 s3.put_object(Bucket="training", Key="data.csv", Body=b"col1,col2\n1,2\n")
-
-# Download
 obj = s3.get_object(Bucket="training", Key="data.csv")
 print(obj["Body"].read().decode())
-
-# List
-for item in s3.list_objects_v2(Bucket="training")["Contents"]:
-    print(item["Key"], item["Size"])
 ```
+
+`list_objects_v2` is not usable from boto3 today, because the gateway
+answers in JSON.
 
 ## Bucket-to-Namespace Mapping
 
-Every S3 bucket maps 1:1 to a Kiseki namespace within the authenticated
-tenant's scope. Bucket names become namespace identifiers. Buckets from
-different tenants are fully isolated -- two tenants can have buckets with
-the same name without conflict.
+**What ships:** a bucket name maps deterministically to a namespace ID
+(UUIDv5 of the name), and every request runs as the bootstrap tenant.
+Two buckets with the same name are the same namespace, whoever creates
+them. The NFS export is the namespace `default`, so S3 bucket `default`
+and the NFS root show the same objects.
 
-Objects within a bucket map to Kiseki compositions. Each object version
-corresponds to a sequence of deltas in the shard that owns the
-namespace.
+**Specified, not built:** per-tenant bucket scoping, so that two tenants
+can each own a bucket with the same name (ADR-014). This depends on the
+authentication above.
+
+Objects map to Kiseki compositions. Each object write appends deltas to
+the shard that owns the namespace.
 
 ## Encryption Handling
 
-Kiseki always encrypts all data (invariant I-K1). S3 server-side
-encryption headers are handled as follows:
+Data at rest is encrypted by the gateway before it reaches the log and
+chunk store (invariant I-K1).
 
-| Header | Behavior |
+**What ships:** S3 server-side-encryption request headers
+(`x-amz-server-side-encryption*`, SSE-KMS, SSE-C) are **ignored**. They
+are neither acknowledged nor rejected.
+
+**Specified, not built (ADR-014):**
+
+| Header | Specified behaviour |
 |--------|----------|
 | SSE-S3 (`x-amz-server-side-encryption: AES256`) | Acknowledged, no-op. System encryption is always on. |
 | SSE-KMS with matching ARN | Acknowledged if the ARN matches the tenant KMS config. |
 | SSE-KMS with different ARN | Rejected. Tenants cannot specify arbitrary keys. |
 | SSE-C (`x-amz-server-side-encryption-customer-*`) | Rejected. Kiseki manages encryption, not the client. |
 
-## Limitations
+## Not supported
 
-The following S3 features are **not implemented**:
+ADR-014 lists these as not supported in the initial build:
 
-| Feature | Reason |
+| Feature | Reason (ADR-014) |
 |---------|--------|
-| Lifecycle policies | Kiseki has its own tiering and retention model |
-| Event notifications (SNS/SQS) | Requires message bus integration |
-| Presigned URLs | Planned for future release |
+| Lifecycle policies | Kiseki has its own tiering and retention model (future: maybe) |
+| Event notifications (SNS/SQS) | Requires message bus integration (future: maybe) |
+| Presigned URLs | Deferred until the core is stable (future: yes) |
 | Bucket policies / IAM | Kiseki uses its own IAM and policy model |
 | CORS | Not relevant for HPC/AI workloads |
 | Object Lock | Covered by Kiseki's retention hold mechanism |
 | S3 Select | Out of scope |
-| Replication configuration | Kiseki manages replication internally |
-| Storage classes | Kiseki uses affinity pools, not S3 storage classes |
+
+Replication configuration and S3 storage classes are also not
+implemented: Kiseki manages replication internally and uses affinity
+pools.

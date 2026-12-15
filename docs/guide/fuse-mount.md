@@ -1,204 +1,194 @@
 # FUSE Mount
 
-The Kiseki native client provides a FUSE mount that exposes the
-distributed storage as a local filesystem on compute nodes. Unlike the
-NFS gateway, the FUSE client runs in the workload's process space and
-performs client-side encryption -- plaintext never leaves the process.
+The Kiseki native client (`kiseki-client`) can mount a Kiseki namespace
+as a local filesystem through FUSE. This page has two parts:
 
-## Building
+- **What ships today**: the binary, flags and behaviour verified against
+  `crates/kiseki-client/src/bin/kiseki_client.rs` and
+  `crates/kiseki-client/src/fuse_daemon.rs`.
+- **Designed, not built**: the ADR-013 / ADR-031 / ADR-008 behaviour the
+  mount is meant to have. It is kept here for design intent and is
+  clearly labelled.
 
-The FUSE mount is feature-gated. Build the client binary with the `fuse`
-feature:
+> **Warning** — the FUSE client sends file data in **plaintext over
+> plaintext TCP** to the server. `kiseki-client mount` always dials
+> `NativeRemoteGateway::connect_plaintext`, and the client does no
+> encryption: the server's gateway encrypts at rest. Use it only on a
+> trusted network. Recorded in
+> [`specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md) §2.
+
+## What ships today
+
+### Building
+
+The mount needs the `fuse` feature, plus the feature for the endpoint
+scheme you will use: `native` for `kiseki://`, `remote-http` for
+`http(s)://`.
 
 ```bash
-cargo build --release --bin kiseki-client-fuse --features fuse
+cargo build --release -p kiseki-client --bin kiseki-client --features fuse,native
 ```
 
+A binary built without the matching feature refuses that endpoint scheme
+with an explicit error, rather than falling back to a sandbox.
+
 This builds `kiseki-fuse` and `kiseki-fuse-sys` against `libfuse3`
-(`fuse_lowlevel.h`, see [ADR-043](../decisions/adr/043-system-library-ffi.md)),
-which requires the FUSE 3 headers/library and `libclang` (for `bindgen`) on
-the build host:
+(`fuse_lowlevel.h`, see [ADR-043](../decisions/adr/043-system-library-ffi.md)).
+The build host needs the FUSE 3 headers/library and `libclang` (for
+`bindgen`):
 
 - **Linux (Debian/Ubuntu)**: `apt-get install fuse3 libfuse3-dev libclang-dev pkg-config`
 - **Linux (Fedora/RHEL)**: `dnf install fuse3 fuse3-devel clang-libs pkgconf-pkg-config`
 
-The `kiseki-fuse` session wrapper enforces exactly-once `ReplySlot`
-finalization (`EIO` fallback on drop), panic/cancellation isolation with
-guaranteed `in_flight` slot release, `ZeroOnCancel` buffer zeroization,
-non-blocking `EAGAIN` backpressure, and bounded watchdog crash recovery
-(`I-FUSE-1..8`, formally verified in `inplace_fuse_safety_kernel` -- see
-[Formal Verification (Lean 4)](../architecture/formal-verification.md)).
+The `kiseki-fuse` session wrapper enforces:
 
-## Mounting
+- exactly-once `ReplySlot` finalization (`EIO` fallback on drop);
+- panic/cancellation isolation with guaranteed `in_flight` slot release;
+- `ZeroOnCancel` buffer zeroization;
+- non-blocking `EAGAIN` backpressure;
+- bounded watchdog crash recovery.
+
+These are `I-FUSE-1..8`, specified and proven in
+`inplace_fuse_safety_kernel`; see
+[Formal Verification (Lean 4)](../architecture/formal-verification.md).
+
+### Mounting
 
 ```bash
-# Single endpoint (back-compat).
+# Native TCP-framed endpoint (ADR-042). The server's TCP-framed listener
+# binds 0.0.0.0:9103.
 kiseki-client mount \
     --endpoint kiseki://storage-1:9103 \
     --mountpoint /mnt/kiseki
 
-# Multi-seed dial (recommended for HPC fabrics — any seed serves
-# discovery; the client routes per-shard via the topology cache).
+# Multi-seed dial: the first seed that accepts a connection wins
+# (native kiseki:// only).
 kiseki-client mount \
     --seeds storage-1:9103,storage-2:9103,storage-3:9103 \
     --mountpoint /mnt/kiseki
+
+# S3 listener as transport (one HTTP round trip per FUSE op; needs the
+# remote-http feature).
+kiseki-client mount --endpoint http://storage-1:9000 --mountpoint /mnt/kiseki
+
+# In-process sandbox, no server (development only).
+kiseki-client mount --in-memory --mountpoint /mnt/kiseki
 ```
 
-`--seeds` takes precedence over `--endpoint` when both are given. The
-client tries each seed in order; the first one that accepts a TCP
-connection wins. Subsequent operations route to per-shard leaders via
-the topology cache (no per-RPC fan-out).
+The Docker Compose stack does not publish port 9103.
+
+| Flag | Effect |
+|------|--------|
+| `--endpoint <url>` | `kiseki://host:port` (native) or `http(s)://host:port` (S3 listener) |
+| `--seeds h1,h2,...` | Multi-seed dial; takes precedence over `--endpoint` |
+| `--mountpoint <path>` | Required |
+| `--in-memory` | In-process sandbox; mutually exclusive with `--endpoint` / `--seeds` |
+| `--read-only` | Mount read-only (default is read-write); writes fail with `EROFS` |
+| `--read-write` | Compatibility alias for the default |
+| `--cache-mode <mode>` | Accepted and printed, but has **no effect**: the mount does not use the client cache |
+| `--cache-dir <path>` | Accepted, but has **no effect** |
+
+`KISEKI_NATIVE_GATEWAY_POOL` sets the number of native connections
+(default 16).
+
+The mount always serves the bootstrap tenant's namespace `default`, the
+same namespace as the NFS export and the S3 bucket `default`.
+
+There are no `-o key=value` mount options, and no
+`KISEKI_CACHE_META_TTL_MS` / `KISEKI_CACHE_POOL_ID` environment
+variables.
 
 ### Client diagnostics
 
 ```bash
 kiseki-client --version
-kiseki-client whoami                       # client identity + connected node
-kiseki-client namespaces list              # namespaces visible to this tenant
-kiseki-client quota                        # gateway-counter usage proxy
-kiseki-client topology                     # per-shard leader map
+kiseki-client whoami                       # scrapes /admin/whoami, falls back to /cluster/info
+kiseki-client namespaces list              # scrapes /admin/tenants/namespaces
+kiseki-client quota                        # scrapes /metrics (gateway-counter usage proxy)
+kiseki-client topology                     # scrapes /admin/topology/shards
 ```
 
-All four take an optional `--endpoint URL` (defaults to
-`KISEKI_ENDPOINT` or `http://localhost:9090`) and scrape the admin
-HTTP surface of the targeted node.
+Each takes an optional `--endpoint URL`. The default is `KISEKI_ENDPOINT`,
+or `http://localhost:9090`. The client sends no Bearer token. `whoami`,
+`namespaces` and `topology` hit admin-tier routes, so they fail unless the
+server runs with `KISEKI_ADMIN_AUTH_DISABLED=true` (see
+[REST API](../api/rest.md)).
 
-### Mount Options
+### Supported operations
 
-Options are passed with `-o`:
+| Operation | What ships |
+|-----------|------------|
+| `read`, `write`, `open`, `close`, `create`, `unlink` | Yes. Writes are buffered per inode and flushed on `flush` / `fsync` / `release` |
+| `mkdir`, `rmdir`, `readdir`, `rename` | Yes |
+| `symlink`, `readlink` | Yes |
+| `chmod` | Yes: `setattr` applies mode only |
+| `chown`, `truncate`/`ftruncate`, `utimes` | **`EOPNOTSUPP`**: `setattr` rejects uid/gid/size/atime/mtime/ctime |
+| Hard links | **Not implemented**: no `link` handler |
+| Extended attributes | **Not implemented**: the `kiseki-fuse` defaults reply `NotImplemented` |
+| POSIX locks | **Not implemented** in the daemon |
+| `fsync` | Drains the dirty buffer to the gateway, then calls `fsync_pending()`. For remote mounts (`kiseki://`, `http://`), `fsync_pending()` is the trait default no-op: it never sends the native `Fsync` RPC, so it does **not** force the server's group-commit flush (see `KISEKI_COMPOSITION_FLUSH_INTERVAL_MS` in [Environment Variables](../api/environment.md)) |
+| `O_DIRECT` | Honoured: the file is opened with FUSE `direct_io` and bypasses the kernel page cache |
 
-```bash
-kiseki-client-fuse mount /mnt/kiseki \
-    -o cache_mode=organic \
-    -o cache_dir=/local-nvme/kiseki-cache \
-    -o cache_l2_max=100G \
-    -o meta_ttl_ms=5000
-```
+Remote `fsync_pending` is recorded in the escalation linked above (§2).
 
-| Option | Values | Default | Description |
-|--------|--------|---------|-------------|
-| `cache_mode` | `pinned`, `organic`, `bypass` | `organic` | Cache operating mode (see [Client Cache](client-cache.md)) |
-| `cache_dir` | path | `/tmp/kiseki-cache` | L2 NVMe cache directory |
-| `cache_l1_max` | bytes | `256M` | L1 (in-memory) cache size |
-| `cache_l2_max` | bytes | `50G` | L2 (NVMe) cache size per process |
-| `meta_ttl_ms` | milliseconds | `5000` | Metadata cache TTL |
-
-### Environment Variables
-
-Mount options can also be set via environment variables. Mount options
-take priority over environment variables.
-
-| Variable | Equivalent option |
-|----------|-------------------|
-| `KISEKI_CACHE_MODE` | `cache_mode` |
-| `KISEKI_CACHE_DIR` | `cache_dir` |
-| `KISEKI_CACHE_L1_MAX` | `cache_l1_max` |
-| `KISEKI_CACHE_L2_MAX` | `cache_l2_max` |
-| `KISEKI_CACHE_META_TTL_MS` | `meta_ttl_ms` |
-| `KISEKI_CACHE_POOL_ID` | Adopt an existing cache pool (see [staging handoff](client-cache.md#staging-handoff)) |
-
-## Supported Operations
-
-### Read/Write
-
-| Operation | Supported | Notes |
-|-----------|-----------|-------|
-| `read` | Yes | Served from cache (L1 -> L2 -> canonical) |
-| `write` | Yes | Writes to canonical; local metadata cache updated immediately |
-| `open` / `close` | Yes | Standard file handles |
-| `fsync` / `fdatasync` | Yes | Flushes delta to Raft quorum |
-| `truncate` / `ftruncate` | Yes | Composition resize |
-| `O_APPEND` | Yes | Atomic append via delta |
-| `O_CREAT` / `O_EXCL` | Yes | Atomic create-if-not-exists |
-| `O_DIRECT` | Limited | Bypasses client cache, still goes through FUSE |
-
-### Directory Operations
-
-| Operation | Supported | Notes |
-|-----------|-----------|-------|
-| `mkdir` / `rmdir` | Yes | Create and remove directories |
-| `readdir` / `readdirplus` | Yes | Listing from materialized view |
-| `rename` (within namespace) | Yes | Atomic within shard |
-| `rename` (cross-namespace) | No | Returns `EXDEV` |
-
-### Metadata and Links
-
-| Operation | Supported | Notes |
-|-----------|-----------|-------|
-| `stat` / `fstat` / `lstat` | Yes | File metadata |
-| `chmod` / `chown` | Yes | Stored in delta attributes |
-| `symlink` / `readlink` | Yes | Symlink targets stored as inline data |
-| Hard links (within namespace) | Yes | |
-| Hard links (cross-namespace) | No | Returns `EXDEV` |
-| `xattr` operations | Yes | `getxattr`, `setxattr`, `listxattr`, `removexattr` |
-
-### Nested Directories and Write-at-Offset
-
-The FUSE filesystem supports full directory trees within a namespace.
-Files can be created in nested directories, and writes at arbitrary
-offsets within a file are supported (the composition tracks chunk
-references and handles sparse regions with zero-fill).
-
-```bash
-mkdir -p /mnt/kiseki/experiments/run-42/logs
-echo "epoch 1 loss: 0.3" > /mnt/kiseki/experiments/run-42/logs/train.log
-
-# Write at offset (sparse file)
-dd if=/dev/zero of=/mnt/kiseki/data/sparse.bin bs=1 count=1 seek=1048576
-```
-
-### Not Supported
-
-| Operation | Reason |
-|-----------|--------|
-| Writable shared `mmap` | Returns `ENOTSUP`. Read-only mmap works. Use `write()` instead. (ADR-013) |
-| POSIX ACLs | Unix permissions only (uid/gid/mode) |
-
-## Cache Mode Selection
-
-The cache mode determines how aggressively the client caches data on
-local storage. Choose the mode that matches your workload:
-
-| Mode | Best for | Behavior |
-|------|----------|----------|
-| `pinned` | Training (epoch reuse), inference (model weights) | Chunks retained until explicit release. Populate via staging API. |
-| `organic` | Mixed workloads, interactive use | LRU eviction with usage-weighted retention. Default. |
-| `bypass` | Streaming ingest, checkpoint writes, one-shot scans | No caching. All reads go directly to canonical storage. |
-
-```bash
-# Training job: pin the dataset
-kiseki-client-fuse mount /mnt/kiseki -o cache_mode=pinned
-
-# Interactive exploration
-kiseki-client-fuse mount /mnt/kiseki -o cache_mode=organic
-
-# Checkpoint writer
-kiseki-client-fuse mount /mnt/kiseki -o cache_mode=bypass
-```
-
-See [Client Cache & Staging](client-cache.md) for staging pre-fetch,
-Slurm integration, and policy configuration.
-
-## Transport Selection
-
-The native client automatically selects the fastest available transport
-to reach storage nodes:
-
-1. **libfabric/CXI** (Slingshot) -- if available on the fabric
-2. **RDMA verbs** -- if InfiniBand/RoCE is available
-3. **TCP+TLS** -- universal fallback
-
-Transport selection is automatic and requires no configuration. The
-client discovers available transports during fabric discovery at
-startup (ADR-008).
-
-## Unmounting
+### Unmounting
 
 ```bash
 fusermount -u /mnt/kiseki    # Linux
 umount /mnt/kiseki           # macOS
 ```
 
-On clean unmount, the L2 cache pool is wiped (all chunk files are
-zeroized and deleted). On crash, the orphaned cache pool is cleaned up
-by the next client process or by the `kiseki-cache-scrub` service.
+At mount time the client evicts a stale FUSE mount left on the same
+mountpoint by a daemon that died without unmounting.
+
+## Designed, not built
+
+Everything below is specified (ADR-013 POSIX scope, ADR-031 client cache,
+ADR-008 discovery and transport) but not implemented in the shipped mount.
+
+### Client-side encryption
+
+Specified: the native client would do client-side encryption so that
+plaintext never leaves the workload process. Today the client sends
+plaintext, and the server's gateway encrypts.
+
+### Cache modes on the mount
+
+Specified (ADR-031): the mount would use the client cache, with these
+modes:
+
+| Mode | Best for | Behavior |
+|------|----------|----------|
+| `pinned` | Training (epoch reuse), inference (model weights) | Chunks retained until explicit release. Populated via staging. |
+| `organic` | Mixed workloads, interactive use | LRU with usage-weighted retention. Default. |
+| `bypass` | Streaming ingest, checkpoint writes, one-shot scans | No caching. |
+
+The mount would also wipe its L2 cache pool on clean unmount, and a
+`kiseki-cache-scrub` service would clean pools orphaned by crashes. None
+of this is wired: `KisekiFuse::new` takes no cache, and there is no
+`kiseki-cache-scrub` binary. See [Client Cache & Staging](client-cache.md)
+for what the cache library does ship.
+
+### POSIX operations (ADR-013)
+
+| Operation | Specified behaviour |
+|-----------|---------------------|
+| `fsync` / `fdatasync` | Durable before returning |
+| `truncate` / `ftruncate` | Composition resize |
+| `chown` | Stored in delta attributes |
+| Hard links | Within namespace; cross-namespace returns `EXDEV` |
+| `xattr` | `getxattr`, `setxattr`, `listxattr`, `removexattr` |
+| `O_APPEND`, `O_CREAT\|O_EXCL` | Atomic via delta |
+| `rename` across namespaces | `EXDEV` |
+
+Writable shared `mmap` and POSIX ACLs are out of scope by design
+(ADR-013). The daemon has no mmap-specific handler.
+
+### Transport selection (ADR-008)
+
+Specified: the client would pick the fastest transport automatically
+(libfabric/CXI, then RDMA verbs, then TCP+TLS). Today `kiseki-client
+mount` always uses the native TCP-framed binding over plaintext TCP. The
+server side has a binding selector (`KISEKI_NATIVE_TRANSPORT={grpc|tcp|ibverbs|libfabric|auto}`)
+that decides which native listeners the server spawns. It does not
+change what the mount dials.

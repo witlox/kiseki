@@ -23,9 +23,13 @@ likely too pessimistic — update the derivation, don't celebrate.
 > still not what binds them — but ~~until batched commit (W1) lands~~ is
 > **stale**: W1 was built and **rejected** 2026-05-29 (openraft already
 > batches; the round is ~1 ms, not 35 ms), and writes reached 22 275 op/s
-> without it. The current binders are `intent_fan_inner` 12.0 ms and
-> `composition_record` 13.5 ms — see
-> [`specs/escalations/2026-08-27-write-path-to-half-read.md`](../../specs/escalations/2026-08-27-write-path-to-half-read.md).
+> without it. The binder measured on the last GCP binary (2026-06-10,
+> `41b23b5`) is **one, nested**: the intent fan (`intent_fan_inner`,
+> 12.0 ms) inside the 13.5 ms `composition_record` span, leaving ~1.5 ms
+> composition-specific — see
+> [`2026-12-14-write-envelope-matrix.md`](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-12-14-write-envelope-matrix.md) §1,
+> which retracts the "two binders" reading of
+> [`specs/escalations/2026-08-27-write-path-to-half-read.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-08-27-write-path-to-half-read.md) §4.
 >
 > The **competitive view** — these same targets compared against
 > Lustre / Ceph / VAST on identical GCP hardware — lives in
@@ -61,12 +65,27 @@ replication / EC overhead:
 cluster_target = (N_nodes × per_node_target) / replication_factor
 ```
 
+> **This scaling assumes RF = 3 voter placement, which is specified (I-N3)
+> but not built.** As shipped, every node is a voter in every shard
+> (RF = N: `crates/kiseki-log/src/raft_shard_store.rs:1062`
+> `cluster_size = self.peers.len()`; `raft/openraft_store.rs:333-337` makes
+> every peer a member). The metadata / small-object write path — every
+> write's delta and every inline payload goes through a shard's Raft
+> group — then follows `throughput = B × N × D / RF`, which at RF = N is
+> the constant `B × D`: **aggregate small-object write throughput does not
+> rise with node count** (B = intents per round, D = durable barriers/s per
+> device). See
+> [`specs/escalations/2026-12-13-cluster-idle-under-full-load-rf-n.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-13-cluster-idle-under-full-load-rf-n.md)
+> §1 and §4. Bulk chunk data is placed by EC/replication separately and is
+> not covered by this caveat. Whether RF = N is deliberate is an open
+> architect question; the formula above is the RF = 3 design target.
+
 Constants used:
 
 | Quantity | Value | Source |
 |---|---|---|
 | TCP NIC utilization (single stream) | 70 % of line rate | empirical; tonic + h2 + per-syscall context switches |
-| TCP NIC utilization (multi-stream, ≥ 8∥) | 90 % of line rate | observed on 2026-05-15 GCP compact (46 Gbps line, 1170 MB/s GET single client = ~25 %, scales to ~90 % at 8∥) |
+| TCP NIC utilization (multi-stream, ≥ 8∥) | 90 % of line rate | **assumed, not observed.** The run this row used to cite (2026-05-15 GCP compact, 46 Gbps line) measured S3 GET at 1170 MB/s from a single client *already* at 8∥ — ~20 % of the 5.75 GB/s line. No run in `specs/performance/` has observed 90 %. Every bulk target below inherits this assumption. |
 | RoCEv2 utilization | 95 % of line rate | RDMA bypass eliminates kernel TCP stack, near line-rate |
 | Slingshot 11 utilization | 95 % of line rate, < 2 µs p99 | Cassini NIC's hardware retransmit + ordered delivery |
 | Per-NVMe sequential read | 3.2 GB/s | c3 local NVMe spec; ~5 GB/s peak read on a 375 GB partition |
@@ -100,6 +119,9 @@ ships those numbers per-binding; this doc cites them.
 **Per-node ceiling**:
 - NIC: 46 Gbps (Tier_1 egress, measured on 2026-05-15) = 5.75 GB/s per direction
 - Storage: 8 × 1.6 GB/s write = 12.8 GB/s write; 8 × 3.2 GB/s read = 25.6 GB/s read
+  — *as provisioned today* (ADR-049 §D8.2, `infra/gcp/perf-cluster.tf`
+  `compact`: 8 NVMe → 5 chunk + 2 fast-small + 1 fast-meta) the chunk pool
+  is 5 devices: **8 GB/s write, 16 GB/s read**. Still above the NIC.
 - AES-256-GCM: 44 cores × 5 GB/s = 220 GB/s (not bottleneck — far above NIC)
 - **Per-node ceiling = NIC = 5.75 GB/s sequential**
 
@@ -148,10 +170,20 @@ ships those numbers per-binding; this doc cites them.
 **Cluster shape**: 6 storage (22 vCPU, sub-Tier_1 NIC ~21 Gbps, 4 × 375 GB NVMe = 1.5 TB raw/node) + 3 clients (22 vCPU, sub-Tier_1 ~21 Gbps, 200 GB PD-SSD cache). **EC-4+2 eligible** (6 nodes) — 1.5× write overhead, not 3×.
 
 **Per-node ceiling**:
-- NIC: 21 Gbps = 2.6 GB/s per direction
-- Storage: 4 × 1.6 GB/s write = 6.4 GB/s; 4 × 3.2 GB/s read = 12.8 GB/s
+- NIC: 21 Gbps = 2.6 GB/s per direction. (Unreconciled: the
+  `perf-cluster.tf` comment says "6×23 Gbps aggregate" and
+  [`2026-12-14-write-envelope-matrix.md`](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-12-14-write-envelope-matrix.md)
+  derives from 23 Gbps/node; neither figure is an iperf3 measurement on
+  this profile.)
+- Storage: **only 2 of the 4 NVMe are chunk devices.** ADR-049 §D8.2
+  (`perf-cluster.tf` `default`: `fast_small_disks = 1`,
+  `fast_meta_disks = 1`) splits them 2 chunk + 1 fast-small + 1 fast-meta,
+  so the chunk pool is 2 × 1.6 = **3.2 GB/s write**, 2 × 3.2 = 6.4 GB/s
+  read, and 0.75 TB raw/node — **3.00 TB usable cluster-wide at EC-4+2**
+  (write-envelope matrix §4). The write ceiling is ~1.2× the NIC, not
+  2.5×.
 - AES-256-GCM: 22 × 5 = 110 GB/s
-- **Per-node ceiling = NIC = 2.6 GB/s**
+- **Per-node ceiling = NIC = 2.6 GB/s** (storage write is close behind)
 
 **Targets**:
 
@@ -160,7 +192,16 @@ ships those numbers per-binding; this doc cites them.
 > weeks in May 2026 and have been wrong ever since: this profile has been
 > the primary measurement platform for every run from 2026-05-27 to
 > 2026-06-11. The bulk rows are not *blocked* — they are **unmeasured
-> since 2026-05-28**, which is a different and more actionable state.
+> since May 2026**, which is a different and more actionable state.
+>
+> **Provenance caveat (2026-12-15):** the 2026-05-28 bulk figures below
+> (~190 MB/s, ~180 MB/s, 4.6 MB/s) have **no backing dated snapshot**. The
+> 2026-05-28 snapshot reports no S3 bulk MB/s and explicitly withholds
+> NFS/pNFS/FUSE throughput because #127/#128 broke those paths
+> ([`2026-05-28-gcp-matrix.md`](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-05-28-gcp-matrix.md));
+> the figures first appear in `roadmap.md`'s "RUN 3" table (`94feb3c8`).
+> The newest dated bulk cell is NFSv4.2 write 11.7 MiB/s on 2026-05-29
+> ([`2026-05-29-gcp-137-matrix.md`](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-05-29-gcp-137-matrix.md)).
 
 | Op | Target (per node) | Target (cluster aggregate) | Measured | Status (2026-12-13) |
 |---|---:|---:|---:|---|
@@ -168,7 +209,7 @@ ships those numbers per-binding; this doc cites them.
 | S3 PUT aggregate 3 clients | — | 7.8 GB/s ÷ EC-1.5 = **5.2 GB/s** | — | — not measured since May |
 | S3 GET aggregate 3 clients | — | 16 GB/s (no replication overhead on reads) | ~180 MB/s single-stream (2026-05-28) | — bulk aggregate never measured |
 | NFSv4.1 (pNFS) write aggregate | — | 6 nodes × 2.6 ÷ EC-1.5 = **10 GB/s** | 4.6 MB/s (2026-05-28) | — not measured since May |
-| Native 4 KiB PUT aggregate (3 clients) | — | **100–200 k op/s, conditional** (audited; see below) | **22 275 op/s** (2026-06-10, `41b23b5`) · 27.9 k fresh / 15.1 k at 3.8 M objects (2026-06-11, `896433a`) | ✗ — binders named: `intent_fan_inner` 12.0 ms, `composition_record` 13.5 ms |
+| Native 4 KiB PUT aggregate (3 clients) | — | **100–200 k op/s, conditional** (audited; see below) | **22 275 op/s** (2026-06-10, `41b23b5`) · 23 666 reference cell (2026-06-11, `896433a`, GH #256) · 27.9 k fresh / 15.1 k at 3.8 M objects (2026-06-11, `896433a` — source not located in `specs/performance/` or GH #256) | ✗ — one nested binder on `41b23b5`: intent fan 12.0 ms inside `composition_record` 13.5 ms (~1.5 ms composition-specific). **As shipped (RF = N) this aggregate does not scale with node count** — see the methodology caveat |
 | Native 4 KiB GET aggregate (3 clients) | — | similar order to the write budget | **296 808 op/s** · p99 ~240 µs (2026-06-10) | ✓ |
 | Native TCP-framed PUT aggregate | — | ~~6 × 60 k = **360 k op/s**~~ **INVALID DERIVATION** — see below | — | ❌ |
 
@@ -184,11 +225,21 @@ ships those numbers per-binding; this doc cites them.
 > needs two ADR-grade SM changes (disk-backed cluster_chunk_state — RAM
 > grows O(objects), ~2 h OOM horizon at 100 k/s — and off-mutex
 > incremental snapshots) plus #261 visibility backpressure; 200 k+ needs
-> the ingress batch-quorum protocol change. Measured today: 25.6 k fresh
-> / 10.6 k at 4 M objects — the gap to budget is 65× WAIT (blocking
-> occupancy 2.6 ms/op vs ~40 µs CPU), not work.
+> the ingress batch-quorum protocol change. Measured at the time of the
+> audit (2026-06-11, pre-#269): 25.6 k fresh / 10.6 k at 4 M objects —
+> the gap to budget is 65× WAIT (blocking occupancy 2.6 ms/op vs ~40 µs
+> CPU), not work.
+>
+> **Added 2026-12-15 — the envelope presumes RF = 3.** The 100–200 k
+> budget is a per-op CPU/occupancy budget; it does not account for voter
+> placement. As shipped (RF = N, see the methodology caveat) the
+> 2026-12-13 escalation models the 6-node aggregate at ~24 k and **flat in
+> node count**, reproducing the 22.3 k measurement within 9 %; under RF = 3
+> the same model reaches 86.6 k at the 64-shard cap (~123 k with the
+> depth-2 pipelining credit) — **derived, not measured**
+> ([`2026-12-13-cluster-idle-under-full-load-rf-n.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-13-cluster-idle-under-full-load-rf-n.md) §4).
 
-~~**Status overall**: default is unusable for write measurement until GH #38 (EC-4+2 fragment 16 MiB+8 byte cap) lands.~~ **#38 closed 2026-05-15.** `default` *is* the project's measurement platform — every GCP run from 2026-05-27 onward used it. **Status overall (2026-12-13): small-object rows are current to 2026-06-10/11; bulk rows have no measurement newer than 2026-05-28.**
+~~**Status overall**: default is unusable for write measurement until GH #38 (EC-4+2 fragment 16 MiB+8 byte cap) lands.~~ **#38 closed 2026-05-15.** `default` *is* the project's measurement platform — every GCP run from 2026-05-27 onward used it. **Status overall (2026-12-15): small-object rows were last measured 2026-06-10/11 (on binaries that predate later write-path commits); bulk rows have no measurement newer than 2026-05-29.**
 
 ---
 
@@ -198,7 +249,10 @@ ships those numbers per-binding; this doc cites them.
 
 **Per-node ceiling**:
 - NIC: ~100 Gbps Tier_1 = 12.5 GB/s
-- Storage: 16 × 1.6 GB/s write = 25.6 GB/s
+- Storage: 16 × 1.6 GB/s write = 25.6 GB/s — *as provisioned today*
+  (ADR-049 §D8.2, `perf-cluster.tf` `transport`: 16 NVMe → 10 chunk +
+  4 fast-small + 2 fast-meta) the chunk pool writes at **16 GB/s**. Still
+  above the NIC.
 - AES-256-GCM: 88 × 5 = 440 GB/s
 - **Per-node ceiling = NIC = 12.5 GB/s**
 
@@ -246,17 +300,17 @@ for three fabric classes.
 
 **Reading this:**
 
-- **RoCEv2 lifts compact significantly** (2× per-node) because today's TCP only achieves 46/100 of the Tier_1 wire. RDMA recovers the unused 54 Gbps. Requires ADR-042 ibverbs binding (currently spec-only, §14.1 procedure). No hardware change — same Mellanox CX-7-class NIC, different driver path.
+- **RoCEv2 lifts compact significantly** (2× per-node) because today's TCP only achieves 46/100 of the Tier_1 wire. RDMA recovers the unused 54 Gbps. Requires ADR-042 ibverbs binding. Status checked 2026-12-15: a feature-gated ibverbs `Transport` exists (`crates/kiseki-transport/src/verbs.rs`, feature `verbs`) plus a native-binding probe (`native/ibverbs_probe.rs`); no production wiring of an ibverbs native data service was found, and nothing has been measured. No hardware change — same Mellanox CX-7-class NIC, different driver path.
 - **RoCEv2 on default / transport** is bottlenecked by the NIC itself, not the TCP stack — limited lift. Worth doing only if latency p99 matters (RoCEv2 drops from p99 ~200 µs to < 5 µs).
-- **Slingshot 11** is the lift HPC users care about: 4× per-node throughput on compact, 2× on transport. Requires libfabric/cxi binding (ADR-042 §14.1 procedure, no implementation yet). Hardware-dependent: GCP doesn't expose Slingshot; this is an on-prem-fabric story.
+- **Slingshot 11** is the lift HPC users care about: 4× per-node throughput on compact, 2× on transport. Requires libfabric/cxi binding. Status checked 2026-12-15: a feature-gated CXI `Transport` exists (`crates/kiseki-transport/src/cxi.rs`, feature `cxi`) plus `native/libfabric_probe.rs`; no production wiring of a libfabric native data service was found, and nothing has been measured. Hardware-dependent: GCP doesn't expose Slingshot; this is an on-prem-fabric story.
 - **Latency lift** (separate from throughput): TCP p99 ≈ 200 µs round-trip; RoCEv2 p99 ≈ 5 µs; Slingshot p99 < 2 µs. For metadata-heavy workloads (small file IOPS), this matters more than bandwidth.
 
 ### What changes in kiseki to enable each
 
 | Layer | TCP (today) | RoCEv2 | Slingshot |
 |---|---|---|---|
-| ADR-042 binding | `gRPC/h2` (default) + `TCP-framed-postcard` | `ibverbs` (new) | `libfabric/cxi` (new) |
-| Operator pin (`KISEKI_NATIVE_TRANSPORT`) | unset → TCP-framed | `verbs` | `cxi` |
+| ADR-042 binding | `gRPC/h2` (default) + `TCP-framed-postcard` | `ibverbs` (transport + probe exist, feature-gated; not wired as a data service) | `libfabric/cxi` (transport + probe exist, feature-gated; not wired as a data service) |
+| Operator pin (`KISEKI_NATIVE_TRANSPORT`) | unset/`auto` → highest-ranked available binding | `ibverbs` (aliases `verbs`, `rdma_verbs`) | **not a pin value** — `cxi` and `libfabric` are rejected; libfabric needs `KISEKI_NATIVE_LIBFABRIC_PROVIDER` (`crates/kiseki-transport/src/native/selector.rs:43-61`) |
 | Cluster config | nothing | DCBx + PFC + ECN tuning on switches | Cassini provider available |
 | Client | `kiseki://host:9100` | same endpoint, fabric resolved via topology | same |
 
@@ -308,7 +362,7 @@ software stack while keeping the hardware.
 
 **What kiseki is missing to land this scenario**:
 
-1. **Tier-aware placement** (ADR-030 small-file placement is the right spec section; needs extension for "hot tier vs cold tier"). Today's DeviceBackend treats all devices uniformly within a node — no class differentiation across nodes.
+1. ~~**Tier-aware placement** … Today's DeviceBackend treats all devices uniformly within a node~~ — **stale (checked 2026-12-15):** per ADR-045's own Problem section, GH #115 delivered class-aware placement (fastest-tier-first with spill), and ADR-045 §D1–D5 (per-namespace tier policy and per-class quotas) have landed (`adr/045` status line; `tier_policy` in `crates/kiseki-composition/src/namespace.rs:91`). What has not been done is measuring a mixed-media cluster; every GCP profile is all-NVMe.
 2. **Mixed-EC policy per tier** — ADR-005 supports both R-N and EC-K+M; ADR-038 mirror-list encodes the policy. Operator-side, the policy needs to be declared per-tier (today it's per-namespace).
 3. **Mixed-NIC operator pin per node-pair** — ADR-042 §4 already supports this (heterogeneous-binding clusters); operator just needs to configure.
 4. ~~**GH #38 (EC-4+2 cap)** is on the critical path~~ — **closed 2026-05-15**; EC-4+2 works and is the `default` profile's standing configuration.
@@ -335,10 +389,10 @@ inferred):
 
 | Item | Gates | State |
 |---|---|---|
-| No bulk measurement since 2026-05-28 | every S3 / NFS / pNFS / FUSE bandwidth row in this doc | **the binding gap** — one Pass-D bulk cell closes it |
+| No bulk measurement since May 2026 (newest: 2026-05-29) | every S3 / NFS / pNFS / FUSE bandwidth row in this doc | **the binding gap** — one Pass-D bulk cell closes it |
 | [#220](https://github.com/witlox/kiseki/issues/220) — SM snapshot with inline payloads exceeds the transport frame cap (~540 MB RPC) | restart-under-inline-heavy-data arms of any sustained run | **OPEN** |
 | [#261](https://github.com/witlox/kiseki/issues/261) — GET availability collapses during deep hydration backlog | mixed sustained read+write measurement; release-gating | **OPEN** |
-| [#128](https://github.com/witlox/kiseki/issues/128) — NFSv3 mount fails on multi-node | all NFSv3 rows | **OPEN** on the tracker, though `README.md` claims it was fixed — unreconciled |
+| [#128](https://github.com/witlox/kiseki/issues/128) — NFSv3 mount fails on multi-node | all NFSv3 rows | **OPEN** on the tracker; `README.md` no longer claims it fixed (struck through there). Not verified on a live mount. |
 
 ## When to update this doc
 

@@ -1,7 +1,20 @@
 # Troubleshooting
 
 This guide covers common issues, diagnostic tools, and resolution
-procedures for Kiseki clusters.
+procedures for Kiseki clusters. Commands use the two shipped operator
+CLIs: `kiseki-admin` (HTTP, metrics port `:9090`) and `kiseki-storage`
+(gRPC `StorageAdminService`, served on the data port — always pass
+`--endpoint http://<node>:9100`). The `kiseki-server` binary's own
+subcommands are placeholders; where an earlier version of this page
+used one, the shipped equivalent is given, or the absence of one is
+stated.
+
+`kiseki-admin` sends no `Authorization` header, so it only works
+against nodes running with `KISEKI_ADMIN_AUTH_DISABLED=true`. On a node
+with `KISEKI_ADMIN_TOKEN` set it gets HTTP 401; use `curl -H
+"Authorization: Bearer $KISEKI_ADMIN_TOKEN"` against the same `/admin/*`
+and `/ui/*` routes instead (see
+[Cluster Management](../admin/cluster-management.md)).
 
 ---
 
@@ -10,53 +23,51 @@ procedures for Kiseki clusters.
 ### Health endpoint
 
 ```bash
-# Quick liveness check (returns "OK" or connection refused)
+# Liveness only: "OK" whenever the metrics HTTP server is up, or
+# connection refused. It does not check Raft, storage or keys.
 curl http://node1:9090/health
 ```
 
 ### Event log
 
-The event log captures categorized diagnostic events in memory.
-Query via the admin API:
+The event log holds categorized diagnostic events in memory (lost on
+restart). Today only two producers write to it: `admin` events from the
+maintenance/backup/scrub buttons, and a `node` warning "N of M nodes
+unreachable". Queries for other categories (`device`, `raft`,
+`security`, …) are accepted and return nothing. See
+[Monitoring](../admin/monitoring.md#event-store).
 
 ```bash
 # All events from the last 3 hours
+kiseki-admin events
 curl http://node1:9090/ui/api/events
 
-# Error events only
-curl 'http://node1:9090/ui/api/events?severity=error'
-
-# Critical events from the last 24 hours
-curl 'http://node1:9090/ui/api/events?severity=critical&hours=24'
-
-# Device-related events
-curl 'http://node1:9090/ui/api/events?category=device'
-
-# Raft events (elections, membership changes)
-curl 'http://node1:9090/ui/api/events?category=raft'
+# Warnings from the last 24 hours (e.g. unreachable peers)
+kiseki-admin events --severity warning --hours 24
+curl 'http://node1:9090/ui/api/events?severity=warning&hours=24'
 ```
 
 ### Node status
 
 ```bash
-# Per-node metrics and health
-curl http://node1:9090/ui/api/nodes
-
-# Cluster summary
-curl http://node1:9090/ui/api/cluster
+kiseki-admin status                        # cluster summary
+kiseki-admin nodes                         # per-node metrics and health
+kiseki-admin shards                        # per-shard leader map
+kiseki-storage --endpoint http://node1:9100 cluster status
 ```
 
-### Structured logs
+### Logs
+
+The server logs human-readable text to stdout (there is no JSON log
+format). Under systemd every line lands at journald's default priority,
+so filter on the level text rather than `--priority`:
 
 ```bash
-# Tail logs for errors (systemd)
-journalctl -u kiseki-server -f --priority=err
+# Errors and warnings
+journalctl -u kiseki-server -f | grep -E ' (ERROR|WARN) '
 
-# Search for specific errors in JSON logs
-journalctl -u kiseki-server --output=json | jq 'select(.level == "ERROR")'
-
-# Raft-specific logs
-journalctl -u kiseki-server | grep kiseki_raft
+# Raft-related lines
+journalctl -u kiseki-server | grep -i raft
 ```
 
 ---
@@ -117,13 +128,14 @@ openssl s_client -connect node1:9100 \
 - CA mismatch: Client and server certificates signed by different CAs.
 - Missing SAN: Server certificate does not include the hostname or IP
   the client is connecting to.
-- CRL revocation: Certificate revoked via `KISEKI_CRL_PATH`. Check the
-  CRL:
-  ```bash
-  openssl crl -in /etc/kiseki/tls/crl.pem -text -noout
-  ```
 - Wrong OU: Tenant certificate has wrong OU, or admin certificate does
   not have `kiseki-admin` OU.
+
+> **Warning — CRL revocation is not the cause, and is not protecting
+> you.** `KISEKI_CRL_PATH` is parsed and ignored: a certificate listed
+> in the CRL is still accepted. Do not rely on revocation to cut off a
+> compromised client; rotate the Cluster CA instead. Recorded as #7 in
+> [`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
 
 ### Capacity full (ENOSPC)
 
@@ -133,8 +145,11 @@ returns HTTP 507. NFS writes return EIO or ENOSPC.
 **Diagnosis**:
 
 ```bash
-# Check pool capacity
-curl -s http://node1:9090/metrics | grep kiseki_pool_capacity
+# Device pool and per-device fill (these metrics are populated;
+# kiseki_pool_capacity_* are not)
+curl -s http://node1:9090/metrics | grep -E 'kiseki_storage_device_(used|total)_bytes|kiseki_pool_device_capacity_bytes'
+kiseki-admin capacity
+kiseki-storage --endpoint http://node1:9100 pools status <pool>
 
 # Check system disk usage
 df -h /var/lib/kiseki
@@ -142,33 +157,37 @@ df -h /var/lib/kiseki
 
 **Resolution**:
 
-1. **Add devices** to the pool to increase capacity.
-2. **Rebalance** to distribute data more evenly:
-   ```bash
-   kiseki-server pool rebalance --pool-id fast-nvme
-   ```
-3. **Evacuate** devices from an over-full pool to a different pool
-   (within the same device class).
-4. **Delete data**: Remove compositions/objects to free space. GC runs
-   periodically (default every 300 seconds).
+1. **Add devices** to the pool:
+   `kiseki-storage --endpoint http://node1:9100 devices add <pool> <device-id> [--capacity <bytes>]`.
+2. **Rebalance** — not available: `pools rebalance` records an id and
+   moves no data (no rebalance worker ships).
+3. **Evacuate** — not available: evacuation moves no data. See the
+   device warning [below](#device-evacuation).
+4. **Delete data**: Remove compositions/objects to free space. Chunk GC
+   runs every `KISEKI_CHUNK_GC_INTERVAL_S` seconds (default 60).
+   Retention holds are **not** honoured by GC today (I-C2b, B2 in
+   [`2026-12-11-proven-rules-not-enforced.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-11-proven-rules-not-enforced.md)).
 5. **Adjust thresholds** if the defaults are too conservative for your
    deployment:
    ```bash
-   kiseki-server pool set-thresholds --pool-id fast-nvme \
-     --warning-pct 80 --critical-pct 90
+   kiseki-storage --endpoint http://node1:9100 pools set-thresholds fast-nvme \
+     --warn 80 --critical 90
    ```
+   Whether the write path applies the percentage thresholds was not
+   verified for this page; the always-applied check is "pool has fewer
+   free bytes than the write".
 
 ### Metadata disk full (system partition)
 
-**Symptoms**: Inline threshold drops to floor (128 bytes). Alert:
-"system disk metadata usage exceeds hard limit." Raft may stall if the
-system disk is completely full.
+**Symptoms**: Alert: "system disk metadata usage exceeds hard limit."
+Raft may stall if the system disk is completely full.
 
 **Diagnosis**:
 
 ```bash
 # Check system partition usage
 df -h /var/lib/kiseki
+kiseki-admin metadata-capacity
 
 # Check individual store sizes. Each store is a fjall database —
 # a directory, not a file (ADR-022 rev-7), so `du -sh` sums the tree.
@@ -176,6 +195,9 @@ du -sh /var/lib/kiseki/raft          # all per-shard log databases
 du -sh /var/lib/kiseki/chunks/meta
 du -sh /var/lib/kiseki/small/objects
 du -sh /var/lib/kiseki/metadata      # compositions + views
+
+# Stores the ADR-049 resolver moved outside the data dir
+cat /var/lib/kiseki/kiseki-tier-paths.json
 ```
 
 The Raft log is one fjall database **per shard**
@@ -185,16 +207,16 @@ plus `raft/cluster_control/`), so size it per shard with
 
 **Resolution**:
 
-1. The system automatically reduces the inline threshold to the floor
-   (128 bytes) when the hard limit is exceeded (I-SF2).
-2. Trigger Raft log compaction to reduce the `raft/` log databases'
-   size:
-   ```bash
-   kiseki-server compact
-   ```
-3. Run GC to clean up orphaned entries in `small/objects/`
-   (I-SF6).
-4. Consider migrating shards to nodes with larger system disks.
+1. I-SF2 specifies that the inline threshold drops to the floor
+   (128 bytes) when the hard limit is exceeded; this page has not
+   verified that the runtime does so.
+2. There is no operator command to trigger Raft log compaction (the
+   `kiseki-server compact` form shown in earlier versions of this page
+   does not exist).
+3. Delete data you no longer need; chunk GC (default every 60 s)
+   reclaims unreferenced chunks.
+4. Shard migration between nodes does not ship (see
+   [Cluster Management](../admin/cluster-management.md#removing-a-node)).
 5. If the system partition is persistently undersized, upgrade to
    larger NVMe for the system RAID-1.
 
@@ -209,23 +231,27 @@ plus `raft/cluster_control/`), so size it per shard with
 **Diagnosis**:
 
 ```bash
-# Check shard health
-kiseki-server shard health --shard-id shard-0001
+# Per-shard leaders
+kiseki-admin shards
+kiseki-storage --endpoint http://node1:9100 shards get <shard-id>
 
-# Check Raft events
-curl 'http://node1:9090/ui/api/events?category=raft'
-
-# Check election metrics
-curl -s http://node1:9090/metrics | grep kiseki_raft
+# Raft lines in the log
+journalctl -u kiseki-server | grep -i -E 'election|leader|vote'
 ```
+
+`kiseki_raft_entries_total` and `kiseki_raft_commit_latency_seconds`
+are registered but not populated, so `/metrics` cannot show election
+or commit behaviour.
 
 **Common causes**:
 
 - **Network partition**: Raft peers cannot communicate. Check
   connectivity on port 9300 between all nodes.
-- **Clock skew**: Large clock differences can cause election timeouts.
-  Verify NTP synchronization. Nodes with `Unsync` clock quality are
-  flagged (I-T6).
+- **Clock skew**: Large clock differences can affect election timing.
+  Verify NTP synchronization yourself — I-T6 specifies that nodes with
+  `Unsync` clock quality are flagged, but clock quality is never
+  measured
+  ([`2026-12-13-i-t6-clock-quality-is-asserted-never-measured.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-13-i-t6-clock-quality-is-asserted-never-measured.md)).
 - **Disk latency**: HDD system disks cause 5-10ms fsync latency per
   Raft commit. Use NVMe or SSD for the system partition.
 
@@ -240,7 +266,7 @@ consistency model).
 # Check how many nodes are reachable
 for node in node1 node2 node3; do
   echo -n "$node: "
-  curl -s http://$node:9090/health && echo "OK" || echo "DOWN"
+  curl -fs http://$node:9090/health >/dev/null && echo "OK" || echo "DOWN"
 done
 ```
 
@@ -248,32 +274,28 @@ done
 
 - If one node is down (3-node cluster): The remaining 2 nodes form a
   majority. Raft continues. Repair or replace the failed node.
-- If two nodes are down: Quorum is lost. See
-  [Backup & Recovery](../admin/backup-recovery.md) for recovery
-  procedures.
+- If two nodes are down: Quorum is lost, and no shipped tool forces a
+  new voter set. See
+  [Backup & Recovery](../admin/backup-recovery.md#multiple-node-failure-quorum-lost).
 
-### Shard split stalls
+### Shard grows without splitting
 
-**Symptoms**: Shard reports high delta count or throughput but split
-does not complete.
+**Symptoms**: A shard keeps growing; no split happens.
 
-**Diagnosis**:
-
-```bash
-kiseki-server shard info --shard-id shard-0001
-```
+**Cause**: automatic split (I-L6) is not wired — the planner in
+`kiseki-log/src/auto_split.rs` has no production caller. Shards split
+only on request.
 
 **Resolution**:
 
-- Verify the shard is not in maintenance mode (I-O6).
-- Check if the cluster-wide concurrent migration limit is reached
-  (I-SF4): `max(1, num_nodes / 10)`.
-- Check the exponential backoff timer (I-SF4): Minimum 2 hours between
-  placement changes per shard.
-- Manually trigger a split if auto-split is not firing:
-  ```bash
-  kiseki-server shard split --shard-id shard-0001
-  ```
+```bash
+kiseki-admin shard split <shard-id> [--pivot <64-hex-char key>]
+# or
+kiseki-storage --endpoint http://node1:9100 shards split <shard-id>
+```
+
+If the split RPC fails, check that the shard has a leader
+(`kiseki-admin shards`) — the handler forwards to it.
 
 ---
 
@@ -281,110 +303,92 @@ kiseki-server shard info --shard-id shard-0001
 
 ### Integrity scrub
 
-Trigger a manual integrity scrub to verify chunk data against EC parity:
-
 ```bash
-# Scrub all devices
-curl -X POST http://node1:9090/ui/api/ops/scrub
+# Cross-node scrub (multi-node clusters only; single-node returns
+# FailedPrecondition "no fabric peers to scrub against")
+kiseki-storage --endpoint http://node1:9100 scrub [--pool <name>]
 
-# Scrub a specific device
-kiseki-server device scrub --device-id nvme-0001
+# Progress / results
+kiseki-storage --endpoint http://node1:9100 repairs list
 ```
 
-The periodic scrub runs every 7 days by default (`scrub_interval_h`).
+What runs on its own: the cross-node scrub scheduler every 600 s on
+multi-node clusters, and a device bitmap-vs-chunk-metadata consistency
+check every 60 s when the persistent chunk store is active. The
+`scrub_interval_h` tuning parameter is stored but not consumed.
+
+`kiseki-admin scrub`, `POST /ui/api/ops/scrub` and the dashboard Scrub
+button only log an event; they start nothing.
 
 ### SMART warnings
 
-Automatic evacuation triggers when a device reports:
-
-- SSD: SMART wear indicator > 90%.
-- HDD: > 100 bad sectors.
-
-Check device health:
-
 ```bash
-kiseki-server device info --device-id nvme-0001
+kiseki-storage --endpoint http://node1:9100 device-health [--device <id>]
+kiseki-storage --endpoint http://node1:9100 devices get <device-id>
 ```
+
+I-D3 specifies automatic evacuation when an SSD reports SMART wear
+> 90 % or an HDD reports > 100 bad sectors. **Not wired**: the
+predicate exists but has no caller. Act on SMART warnings yourself.
 
 ### Device evacuation
 
-Monitor evacuation progress:
+> **Warning — evacuation moves no data, and removal is unguarded.**
+> `kiseki-storage … devices evacuate <id>` registers an evacuation id
+> with zero progress and starts no worker;
+> `devices cancel-evacuation <evac-id>` (it takes the evacuation id,
+> not the device id) only removes that registration. `devices remove
+> <id>` removes the device immediately whatever its state — I-D5
+> ("reject unless `Removed`") is not enforced (B1 in
+> [`2026-12-11-proven-rules-not-enforced.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-11-proven-rules-not-enforced.md),
+> ADR-050). Removing a device that holds the only copy of a chunk loses
+> it. On a multi-node cluster, run a scrub and check `repairs list`
+> before removing anything.
 
-```bash
-# List active repairs/evacuations
-kiseki-server repair list
-
-# Check device state
-kiseki-server device info --device-id nvme-0001
-```
-
-Device state transitions: `Healthy -> Degraded -> Evacuating -> Failed -> Removed` (I-D2).
-
-A device in `Evacuating` state can be cancelled:
-
-```bash
-kiseki-server device cancel-evacuation --device-id nvme-0001
-```
-
-`RemoveDevice` is rejected unless the device state is `Removed`
-(post-evacuation) (I-D5).
+Specified device states (I-D2): `Healthy -> Degraded -> Evacuating -> Failed -> Removed`.
 
 ---
 
 ## Key management issues
 
-### Key manager unreachable
+### Key manager errors
 
-**Symptoms**: `KeyManagerUnavailable` errors. All chunk writes fail
-cluster-wide (I-K12).
-
-**Diagnosis**:
+The key manager runs in-process on every node (there is no separate
+key-manager service to be unreachable). Key-manager errors at boot
+usually mean the node identity or the store under
+`$KISEKI_DATA_DIR/keys/epochs/` could not be opened:
 
 ```bash
-# Check key manager health
-kiseki-server keymanager health
-
-# Check connectivity from storage node
-curl -s http://node1:9090/metrics | grep kms_reachability
+journalctl -u kiseki-server | grep -E 'key store|key manager|node identity'
+kiseki-admin --endpoint http://node1:9090 keys status
 ```
 
-**Resolution**:
-
-- The key manager is a Raft-replicated HA service. If one node is down,
-  the remaining majority continues serving.
-- If the entire key manager cluster is unreachable, storage nodes use
-  cached master keys (mlock'd in memory) for reads but cannot process
-  new writes.
-- Restore key manager connectivity as soon as possible.
+Key stores are per node and not replicated: compare `keys status`
+across nodes after any `keys rotate`. There is no `kiseki-server
+keymanager …` subcommand and no `kms_reachability` metric. A
+Raft-replicated HA key manager (I-K12) is specified, not built — see
+[Key Management](../admin/key-management.md#system-key-manager).
 
 ### Tenant KMS unreachable
 
-**Symptoms**: `TenantKmsUnreachable` errors for operations involving
-the affected tenant. Other tenants are unaffected.
-
-**Diagnosis**:
-
-```bash
-kiseki-server keymanager check-kms --tenant-id acme-corp
-```
-
-**Resolution**:
-
-- Check network connectivity to the tenant's KMS endpoint.
-- Check KMS credentials and certificate validity.
-- The tenant admin is responsible for their KMS availability (I-K11).
+Not applicable to shipped builds: no tenant KMS provider is wired into
+the server, so there is no tenant-KMS connectivity to fail and no
+check command. See
+[Key Management](../admin/key-management.md#external-kms-providers-adr-028).
 
 ### Crypto-shred verification
 
-After a crypto-shred, verify that all clients have wiped their caches:
+Crypto-shred has no production caller (#6 in
+[`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md)).
+`kiseki-admin keys shred` records an in-memory audit event only, so
+there is nothing on the Kiseki side to verify beyond that event:
 
 ```bash
-# Check crypto-shred count
-curl -s http://node1:9090/metrics | grep kiseki_crypto_shred_total
-
-# Check security events
-curl 'http://node1:9090/ui/api/events?category=security'
+kiseki-admin audit query --type key-destruction --limit 5
 ```
+
+`kiseki_crypto_shred_total` stays at 0 and no `security` events are
+produced.
 
 ---
 
@@ -396,17 +400,21 @@ Common S3 error codes returned by the gateway:
 
 | Error | Cause | Resolution |
 |-------|-------|------------|
-| 403 Forbidden | SigV4 authentication failure | Check access key/secret key. |
+| 403 Forbidden | Not returned for bad credentials today: SigV4 is not verified and every request acts as the bootstrap tenant (#1 in the 2026-12-15 escalation). Do not expose the S3 port to untrusted networks. | — |
 | 404 Not Found | Bucket or object does not exist | Verify namespace and key. |
 | 507 Insufficient Storage | Pool full | Add capacity. See Capacity Full above. |
-| 503 Service Unavailable | Raft quorum lost or maintenance mode | Wait for recovery or disable maintenance. |
+| 503 Service Unavailable | Raft quorum lost | Wait for recovery. (Maintenance mode does not reject writes today.) |
 
 ### NFS errors
 
 | Error | Cause | Resolution |
 |-------|-------|------------|
 | ESTALE | Shard split caused file handle invalidation | Retry the operation. |
-| EIO | Internal error (chunk read failure, key manager unreachable) | Check server logs. |
+| EIO | Internal error (chunk read failure, key manager error) | Check server logs. |
 | ENOSPC | Pool full | Add capacity. |
 | EXDEV | Cross-shard rename (I-L8) | Use copy + delete instead. |
 | ENOTSUP | Writable shared mmap (I-O8) | Use read/write instead of mmap for writes. |
+
+NFS `COMMIT` / `fsync(2)` returning success does not mean the data is on
+disk today — see
+[Durability](durability.md#fsync2-semantics).

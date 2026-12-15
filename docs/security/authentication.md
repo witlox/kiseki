@@ -1,17 +1,32 @@
 # Authentication
 
-Kiseki uses a layered authentication model. The primary mechanism is
-mTLS with certificates signed by a Cluster CA. Optional second-stage
+Kiseki specifies a layered authentication model. The primary mechanism
+is mTLS with certificates signed by a Cluster CA. Optional second-stage
 authentication via tenant identity providers adds workload-level
-authorization.
+authorization. Authentication is what lets clause (I) of
+[The Correctness Theorem](../architecture/theorem.md) attribute every
+operation to one tenant.
+
+> **What ships is narrower than what this page specifies.** Raft runs
+> over plaintext, unauthenticated TCP; S3 requests are not
+> authenticated; the CRL is ignored; Kerberos is not implemented; and
+> the FUSE client connects without TLS. Each is marked below and listed
+> in [the escalation for shipped surfaces](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
 
 ---
 
 ## mTLS with Cluster CA (I-Auth1)
 
-The Cluster CA is the trust root for all data-fabric authentication.
-Every participant in the data fabric (storage nodes, gateways, clients,
-stream processors) presents a certificate signed by the Cluster CA.
+The Cluster CA is the trust root for data-fabric authentication.
+Specified: every participant in the data fabric (storage nodes,
+gateways, clients, stream processors) presents a certificate signed by
+the Cluster CA.
+
+Shipped: the server enables TLS only when `KISEKI_CA_PATH`,
+`KISEKI_CERT_PATH` and `KISEKI_KEY_PATH` are all set, and runs plaintext
+otherwise. Even with them set, two participants present no certificate:
+Raft peers (the Raft listener is built without TLS, escalation #3) and
+the FUSE client (`kiseki-client mount` uses `connect_plaintext`).
 
 ### Certificate hierarchy
 
@@ -22,10 +37,6 @@ Cluster CA (managed by cluster admin)
   |     SAN: node hostname, IP address
   |     OU: kiseki-server
   |
-  +-- Key manager certificates (per key server)
-  |     SAN: keyserver hostname, IP address
-  |     OU: kiseki-keyserver
-  |
   +-- Admin certificates (cluster admin)
   |     OU: kiseki-admin
   |
@@ -33,6 +44,11 @@ Cluster CA (managed by cluster admin)
         SAN: tenant identifier
         OU: tenant-{org_id}
 ```
+
+There is no separate key-manager certificate: the key manager runs
+inside each `kiseki-server` process, and no `kiseki-keyserver` binary
+exists. Nothing in the server reads the `kiseki-admin` OU to grant a
+role (see [gRPC role-based authorization](#grpc-role-based-authorization)).
 
 ### Properties
 
@@ -43,9 +59,12 @@ Cluster CA (managed by cluster admin)
 - **Per-tenant certificates**: Each tenant's clients and gateways
   present certificates that identify the tenant. The storage layer
   validates the certificate chain and extracts the tenant identity.
-- **Certificate revocation**: Supported via CRL (`KISEKI_CRL_PATH`).
-  The CRL is reloaded periodically. Revoked certificates are rejected
-  at the TLS handshake.
+- **Certificate revocation**: Specified via CRL (`KISEKI_CRL_PATH`), with
+  revoked certificates rejected at the TLS handshake. **Not enforced:**
+  the server parses `KISEKI_CRL_PATH` and never passes it to a TLS
+  builder (`server_config_with_crl` has no caller outside its own
+  module), so a revoked certificate keeps access (escalation #7). No
+  periodic reload exists.
 - **Post-quantum key exchange**: Handshakes negotiate the hybrid group
   `X25519MLKEM768` in preference to classical ECDHE. See
   [Security model — post-quantum posture](model.md#post-quantum-posture).
@@ -59,7 +78,7 @@ Cluster CA (managed by cluster admin)
 KISEKI_CA_PATH=/etc/kiseki/tls/ca.crt
 KISEKI_CERT_PATH=/etc/kiseki/tls/server.crt
 KISEKI_KEY_PATH=/etc/kiseki/tls/server.key
-KISEKI_CRL_PATH=/etc/kiseki/tls/crl.pem  # optional
+KISEKI_CRL_PATH=/etc/kiseki/tls/crl.pem  # optional; currently parsed and ignored
 
 # On client nodes
 KISEKI_CA_PATH=/etc/kiseki/tls/ca.crt
@@ -147,10 +166,17 @@ rotation automatically:
 
 ## S3 SigV4 authentication
 
-The S3 gateway supports AWS Signature Version 4 authentication for S3
-API clients.
+> **Not enforced.** The shipped S3 router is built with an empty access
+> key store; the function that verifies SigV4 (`resolve_tenant`) is
+> marked dead code "wired when per-request auth middleware is added";
+> and every handler acts as the bootstrap tenant. Any request that
+> reaches the S3 port is accepted (escalation #1). Do not expose it to
+> untrusted networks.
 
-### How it works
+Specified: the S3 gateway authenticates S3 API clients with AWS
+Signature Version 4.
+
+### How it is specified to work
 
 1. The S3 client signs each request with an access key and secret key.
 2. The gateway validates the signature.
@@ -159,15 +185,12 @@ API clients.
 
 ### Configuration
 
-Access keys are provisioned via the control plane:
-
-```bash
-kiseki-server s3-credentials create --tenant-id acme-corp --workload-id training-job-1
-```
+No command provisions S3 access keys: `kiseki-server` has no
+`s3-credentials` subcommand.
 
 ### Compatibility
 
-The SigV4 implementation supports standard S3 clients:
+Standard S3 clients work against the gateway (today, unauthenticated):
 
 ```bash
 # AWS CLI
@@ -183,24 +206,21 @@ s3 = boto3.client('s3', endpoint_url='http://node1:9000',
 
 ## NFS authentication
 
-The NFS gateway supports two authentication mechanisms:
+The NFS gateway accepts `AUTH_NONE` and `AUTH_SYS` only.
 
-### Kerberos (recommended for production)
+### Kerberos (not implemented)
 
-NFSv4.2 with Kerberos provides strong authentication:
+RPCSEC_GSS (`krb5`, `krb5i`, `krb5p`) is **not implemented**; the
+RFC 2203 contract tests record it as not-implemented
+(`kiseki-gateway/tests/rpcsec_gss.rs`). The specified design maps a
+Kerberos principal to a tenant identity.
 
-- `krb5` — Authentication only.
-- `krb5i` — Authentication + integrity.
-- `krb5p` — Authentication + integrity + privacy (encrypted).
+### AUTH_SYS
 
-The Kerberos principal maps to a tenant identity.
-
-### AUTH_SYS (development only)
-
-AUTH_SYS (traditional UNIX UID/GID authentication) is supported for
-development and testing. It provides no real security and should not
-be used in production. When AUTH_SYS is used, the NFS gateway maps
-the export path to a tenant identity.
+AUTH_SYS (traditional UNIX UID/GID authentication) trusts the UID the
+client asserts. It provides no real security, and since Kerberos is not
+available, NFS must be restricted to trusted networks. The NFS gateway
+maps the export path to a tenant identity.
 
 ---
 
@@ -244,8 +264,19 @@ OIDC/JWT (Tenant IdP)  -->  "This workload is authorized by tenant X's admin"
 
 ## gRPC role-based authorization
 
-After authentication (mTLS + optional OIDC), gRPC services enforce
-role-based authorization:
+Specified: after authentication (mTLS + optional OIDC), gRPC services
+enforce role-based authorization, with the role taken from the caller's
+certificate.
+
+> **Not enforced for ControlService.** `require_admin` reads the role
+> from the request metadata key `x-kiseki-role`, and when the key is
+> absent it treats the caller as cluster admin ("dev mode, assume
+> admin"; `kiseki-control/src/grpc/authz.rs`). Its doc comment says a
+> server interceptor sets that key from the certificate OU in
+> production; no code in the repository sets it. So any client that
+> reaches the data-path gRPC port and omits the key, or sends
+> `cluster-admin` itself, passes the admin check. ControlService is
+> mounted on that port by `kiseki-server`.
 
 ### Roles
 

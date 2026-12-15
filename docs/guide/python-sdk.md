@@ -1,261 +1,108 @@
 # Python SDK
 
-Kiseki provides Python bindings via [PyO3](https://pyo3.rs/), exposing
-the native client's cache, staging, and workflow advisory APIs to Python
-workloads. The bindings are part of the `kiseki-client` crate, enabled
-with the `python` feature flag.
+Kiseki has Python bindings via [PyO3](https://pyo3.rs/) in
+`crates/kiseki-client/src/python.rs`, enabled with the `kiseki-client`
+crate's `python` feature. They expose the client cache library, staging
+bookkeeping and workflow-advisory session IDs. They do **not** expose
+data reads or writes: workloads read through a [FUSE mount](fuse-mount.md)
+or the S3/NFS gateways.
 
-## Building
+This page has two parts: **What ships today** (verified against
+`python.rs`) and **Designed (ADR-031), not built**.
 
-Build and install the Python module using
-[maturin](https://www.maturin.rs/):
+## What ships today
+
+### Building
+
+There is no `pyproject.toml` for the bindings, and no CI job builds them.
+The PyO3 module is declared as `kiseki` (`#[pymodule] fn kiseki`), while
+the Rust library is named `kiseki_client`. The build recipe below has not
+been verified. Treat it as a starting point:
 
 ```bash
 pip install maturin
-maturin develop --features python
+maturin develop -m crates/kiseki-client/Cargo.toml --features python
 ```
-
-This builds the native Rust code and installs the `kiseki` module into
-the active Python environment.
-
-For a release build:
-
-```bash
-maturin build --release --features python
-pip install target/wheels/kiseki-*.whl
-```
-
-## Quick Start
-
-```python
-import kiseki
-
-# Create a client with organic caching (default)
-client = kiseki.Client(cache_mode="organic", cache_dir="/tmp/kiseki-cache")
-
-# Stage a dataset into the local cache
-client.stage("/training/imagenet")
-
-# ... workload reads via FUSE or native API ...
-
-# Check cache statistics
-stats = client.cache_stats()
-print(stats)
-# CacheStats(l1_hits=42, l2_hits=1500, misses=200, l1_bytes=134217728, l2_bytes=5368709120, wipes=0)
-
-# Release the staged dataset
-client.release("/training/imagenet")
-
-# Clean up
-client.close()
-```
-
-## API Reference
 
 ### `kiseki.Client`
 
-The main entry point. Each `Client` instance manages its own cache pool
-(L1 in-memory + L2 NVMe) and advisory session.
-
-#### Constructor
-
 ```python
+import kiseki
+
 client = kiseki.Client(
     cache_mode="organic",           # "pinned", "organic", or "bypass"
-    cache_dir="/tmp/kiseki-cache",  # L2 NVMe cache directory
-    cache_l2_max=50 * 1024**3,      # L2 max bytes (default: 50 GB)
-    meta_ttl_ms=5000,               # Metadata TTL in ms (default: 5000)
+    cache_dir="/tmp/kiseki-cache",  # L2 directory
+    cache_l2_max=50 * 1024**3,      # L2 max bytes (default: 50 GiB)
+    meta_ttl_ms=5000,               # metadata TTL in ms (default: 5000)
 )
 ```
 
-| Parameter | Type | Default | Description |
+| Parameter | Type | Default | Behaviour |
 |-----------|------|---------|-------------|
-| `cache_mode` | `str` | `"organic"` | Cache mode: `"pinned"`, `"organic"`, or `"bypass"` |
-| `cache_dir` | `str` | `"/tmp/kiseki-cache"` | Directory for L2 NVMe cache files |
-| `cache_l2_max` | `int` or `None` | `None` (50 GB) | Maximum L2 cache size in bytes |
-| `meta_ttl_ms` | `int` | `5000` | Metadata cache TTL in milliseconds |
+| `cache_mode` | `str` | `"organic"` | `"pinned"`, `"bypass"`; **any other string silently becomes `"organic"`** |
+| `cache_dir` | `str` | `"/tmp/kiseki-cache"` | A new pool directory `<cache_dir>/default-tenant/<id>/` is created per `Client` (except in bypass mode) |
+| `cache_l2_max` | `int` or `None` | `None` → 50 GiB | L2 capacity in bytes |
+| `meta_ttl_ms` | `int` | `5000` | Metadata cache TTL |
 
-#### `stage(namespace_path: str) -> None`
+The constructor reads **no environment variables**. Values are not
+clamped to any tenant or cluster policy.
 
-Pre-fetch a dataset's chunks into the local cache with pinned retention.
-The dataset is identified by its namespace path (e.g.,
-`"/training/imagenet"`). Staging is idempotent -- re-staging an
-already-staged dataset is a no-op.
+| Method | What it does today |
+|--------|--------------------|
+| `stage(namespace_path) -> None` | Records a staging entry with **no chunks**. Nothing is fetched. |
+| `stage_status() -> list[str]` | Paths recorded by `stage()` |
+| `release(namespace_path) -> None` | Removes the entry and invalidates its recorded chunks (none, since `stage()` records none) |
+| `release_all() -> None` | Same, for all entries |
+| `cache_stats() -> CacheStatsView` | Counters of this client's cache instance |
+| `cache_mode() -> str` | `"pinned"`, `"organic"` or `"bypass"` |
+| `declare_workflow() -> int` | Returns a 128-bit workflow ID from a local `ClientAdvisory` session |
+| `end_workflow(workflow_id) -> None` | Ends that local session |
+| `wipe() -> None` | Wipes L1 and this client's L2 pool. Zeroizes L1 entries on drop and L2 chunk files before deletion |
+| `close() -> None` | Same as `wipe()` |
 
-```python
-client.stage("/training/imagenet")
-client.stage("/training/imagenet")  # no-op, already staged
-```
-
-For directory paths, staging recursively enumerates all files up to a
-depth of 10 and a maximum of 100,000 files.
-
-#### `stage_status() -> list[str]`
-
-Return the namespace paths of all currently staged datasets.
-
-```python
-paths = client.stage_status()
-# ["/training/imagenet", "/models/gpt-3"]
-```
-
-#### `release(namespace_path: str) -> None`
-
-Release a staged dataset, unpinning its chunks and making them eligible
-for eviction.
-
-```python
-client.release("/training/imagenet")
-```
-
-#### `release_all() -> None`
-
-Release all staged datasets.
-
-```python
-client.release_all()
-```
-
-#### `cache_stats() -> CacheStatsView`
-
-Return current cache statistics.
-
-```python
-stats = client.cache_stats()
-print(f"L1 hits: {stats.l1_hits}")
-print(f"L2 hits: {stats.l2_hits}")
-print(f"Misses:  {stats.misses}")
-print(f"L1 used: {stats.l1_bytes / 1024**2:.0f} MB")
-print(f"L2 used: {stats.l2_bytes / 1024**3:.1f} GB")
-print(f"Wipes:   {stats.wipes}")
-```
-
-#### `cache_mode() -> str`
-
-Return the current cache mode as a string.
-
-```python
-print(client.cache_mode())  # "organic"
-```
-
-#### `declare_workflow() -> int`
-
-Declare a new workflow for advisory integration. Returns a workflow ID
-(128-bit integer) that can be used to correlate operations with the
-advisory channel for telemetry feedback.
-
-```python
-wf_id = client.declare_workflow()
-# ... run training epochs ...
-client.end_workflow(wf_id)
-```
-
-#### `end_workflow(workflow_id: int) -> None`
-
-End a previously declared workflow.
-
-#### `wipe() -> None`
-
-Immediately wipe the entire cache (L1 + L2). All cached plaintext is
-zeroized before deletion.
-
-#### `close() -> None`
-
-Wipe the cache and release resources. Call this when the workload is
-done. Equivalent to `wipe()`.
+Nothing in the bindings puts chunks into the cache. The Python API has no
+read path, so the hit and miss counters stay at zero unless other code in
+the same process uses this cache instance.
 
 ### `kiseki.CacheStatsView`
 
-Read-only statistics object returned by `cache_stats()`.
+Read-only attributes: `l1_hits`, `l2_hits`, `misses`, `l1_bytes`,
+`l2_bytes`, `wipes` (all `int`). `repr()` is
+`CacheStats(l1_hits=…, l2_hits=…, misses=…, l1_bytes=…, l2_bytes=…, wipes=…)`.
 
-| Attribute | Type | Description |
-|-----------|------|-------------|
-| `l1_hits` | `int` | Number of L1 (memory) cache hits |
-| `l2_hits` | `int` | Number of L2 (NVMe) cache hits |
-| `misses` | `int` | Number of cache misses (fetched from canonical) |
-| `l1_bytes` | `int` | Current L1 memory usage in bytes |
-| `l2_bytes` | `int` | Current L2 disk usage in bytes |
-| `wipes` | `int` | Number of full cache wipes |
-
-## Example: Training Workflow
+### Example
 
 ```python
 import kiseki
 
-def train():
-    # Pin the dataset for the duration of training
-    client = kiseki.Client(cache_mode="pinned", cache_dir="/local-nvme/cache")
-
-    # Pre-stage the dataset (ideally done in Slurm prolog)
-    client.stage("/training/imagenet-22k")
-
-    # Declare a workflow for advisory telemetry
-    wf_id = client.declare_workflow()
-
-    try:
-        for epoch in range(100):
-            # Dataset reads hit L2 cache after first epoch
-            # ... training loop reads from /mnt/kiseki/training/imagenet-22k/ ...
-            pass
-
-        stats = client.cache_stats()
-        print(f"Cache hit rate: {(stats.l1_hits + stats.l2_hits) / "
-              f"(stats.l1_hits + stats.l2_hits + stats.misses) * 100:.1f}%")
-    finally:
-        client.end_workflow(wf_id)
-        client.release_all()
-        client.close()
-
-if __name__ == "__main__":
-    train()
-```
-
-## Example: Inference with Organic Caching
-
-```python
-import kiseki
-
-client = kiseki.Client(cache_mode="organic", cache_l2_max=20 * 1024**3)
-
-# Model weights are cached on first load, then served from L2
-# Prompt data is cached with LRU eviction
-
+client = kiseki.Client(cache_mode="pinned", cache_dir="/local-nvme/cache")
 wf_id = client.declare_workflow()
 try:
-    # ... inference serving loop ...
-    pass
+    # ... training loop reads from a FUSE mount, e.g. /mnt/kiseki/... ...
+    print(client.cache_stats())
 finally:
     client.end_workflow(wf_id)
     client.close()
 ```
 
-## Example: Checkpoint Writer (No Caching)
+## Designed (ADR-031), not built
 
-```python
-import kiseki
+The ADR-031 design gives the Python client the full cache and staging
+behaviour described in [Client Cache & Staging](client-cache.md):
 
-# Bypass mode: checkpoint writes go straight to canonical
-client = kiseki.Client(cache_mode="bypass")
-
-# ... write checkpoints to /mnt/kiseki/checkpoints/ ...
-
-client.close()
-```
-
-## Environment Variable Overrides
-
-The Python client respects the same environment variables as the FUSE
-mount and CLI:
-
-| Variable | Description |
-|----------|-------------|
-| `KISEKI_CACHE_MODE` | Override cache mode |
-| `KISEKI_CACHE_DIR` | Override cache directory |
-| `KISEKI_CACHE_L1_MAX` | Override L1 max bytes |
-| `KISEKI_CACHE_L2_MAX` | Override L2 max bytes |
-| `KISEKI_CACHE_META_TTL_MS` | Override metadata TTL |
-| `KISEKI_CACHE_POOL_ID` | Adopt an existing cache pool (staging handoff) |
-
-Constructor parameters take priority over environment variables.
-All client-set values are clamped to the effective policy ceilings set
-by tenant and cluster administrators.
+- **Staging** that resolves a namespace path to compositions, recursively
+  enumerates directories (up to depth 10 and 100,000 files), fetches and
+  verifies every chunk, and pins it in L2. Staging would be idempotent
+  and resumable.
+- **Environment overrides** `KISEKI_CACHE_MODE`, `KISEKI_CACHE_DIR`,
+  `KISEKI_CACHE_L1_MAX`, `KISEKI_CACHE_L2_MAX`, with constructor
+  parameters taking priority. These variables are read today only by the
+  `kiseki-client` CLI, not by the bindings.
+- **Policy clamping**: client-set values clamped to the effective tenant
+  and cluster policy ceilings. `policy.rs` has the resolution and
+  clamping functions, but nothing in production calls them.
+- **Advisory integration**: workflow IDs correlated with the server's
+  `WorkflowAdvisoryService` for telemetry feedback. Today
+  `declare_workflow()` makes a local ID only.
+- **Staging handoff** via a cache-pool ID (`KISEKI_CACHE_POOL_ID`). Not
+  present in code.

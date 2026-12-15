@@ -1,8 +1,10 @@
 # Configuration Reference
 
-Kiseki is configured entirely through environment variables. There are
-no configuration files to manage. Every tunable parameter has a
-sensible default. Variables are grouped by function below.
+Kiseki is configured through environment variables. The server also
+writes state files it manages itself (for example the ADR-049
+`kiseki-tier-paths.json` pointer). Most variables have a default, but
+not all defaults are safe for production — `KISEKI_DATA_DIR` in
+particular. Variables are grouped by function below.
 
 ---
 
@@ -26,8 +28,8 @@ all interfaces or a specific IP to restrict to one network.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `KISEKI_NODE_ID` | (required) | Unique integer identifier for this node within the cluster. Must be stable across restarts. |
-| `KISEKI_RAFT_PEERS` | (required) | Comma-separated list of `id=host:port` pairs for all Raft voters. Example: `1=node1:9300,2=node2:9300,3=node3:9300`. Must be identical on every node. |
+| `KISEKI_NODE_ID` | `0` | Unique integer identifier for this node within the cluster. Must be stable across restarts. Required for a cluster: the node runs the multi-node Raft path only when `KISEKI_NODE_ID > 0` **and** `KISEKI_RAFT_PEERS` lists more than one peer; otherwise it silently starts as a single-node deployment. |
+| `KISEKI_RAFT_PEERS` | (empty) | Comma-separated list of `id=host:port` pairs for all Raft voters. Example: `1=node1:9300,2=node2:9300,3=node3:9300`. Must be identical on every node. Malformed entries are skipped, not rejected. |
 | `KISEKI_BOOTSTRAP` | `false` | When `true`, the node creates an initial shard on first start. Set to `true` on exactly one node during initial cluster formation, then set back to `false`. |
 
 ---
@@ -36,7 +38,24 @@ all interfaces or a specific IP to restrict to one network.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `KISEKI_DATA_DIR` | `/var/lib/kiseki` | Root directory for all persistent state. Contains the Raft log (`raft/`), key epochs (`keys/epochs/`), chunk metadata (`chunks/meta/`), composition metadata (`metadata/compositions/`), persistent views (`metadata/views/`), tuning parameters (`tuning/`), and inline small-file content (`small/objects/`). Must reside on a low-latency device (NVMe or SSD strongly recommended; HDD triggers a boot warning). |
+| `KISEKI_DATA_DIR` | (unset — **in-memory mode**) | Root directory for persistent state. Contains the Raft log (`raft/`), key epochs (`keys/epochs/`), chunk metadata (`chunks/meta/`), composition metadata (`metadata/compositions/`), persistent views (`metadata/views/`), tuning parameters (`tuning/`), and inline small-file content (`small/objects/`) — unless an ADR-049 tier-pointer file relocates some of them (see below). Must reside on a low-latency device (NVMe or SSD strongly recommended; HDD triggers a boot warning). |
+
+> **Warning — `KISEKI_DATA_DIR` has no default.** When it is unset the
+> node keeps every store in memory (the boot log says
+> `log store: in-memory (no persistence)`, `chunk store: in-memory (no persistence)`,
+> `key manager: in-memory (ephemeral)`) and loses all data on restart.
+> `/var/lib/kiseki` is the conventional value, not a default. Always set it.
+
+> **Warning — not all state stays under `KISEKI_DATA_DIR`.** The ADR-049
+> tier resolver may open the small-object, intent, composition and
+> chunk-metadata stores at `<mount>/kiseki/<tier>` on a different mount.
+> Its built-in policy prefers any writable NVMe/SSD mount over the data
+> directory, and a root-run process can write `/`. In a container that is
+> the writable layer, lost on redeploy. ADR-049 rev 7 (tier paths must be
+> persistent) is **specified, not built** —
+> [escalation](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-12-adr049-tier-resolver-picks-unusable-mounts.md).
+> Run as a non-root user and inspect `$KISEKI_DATA_DIR/kiseki-tier-paths.json`
+> after first boot.
 
 ### Data directory layout
 
@@ -62,7 +81,15 @@ KISEKI_DATA_DIR/
   metadata/views/           Persistent view store
   tuning/                   ADR-025 tuning parameters
   <shard-uuid>/intents/     Per-shard intent store (clustered deployments)
+  kiseki-tier-paths.json    ADR-049 pointer file: where each tier was opened
 ```
+
+`small/objects/`, `<shard-uuid>/intents/`, `metadata/compositions/` and
+`chunks/meta/` are the fallback locations. When the pointer file names a
+resolved mount for the `small_object`, `intent_store`,
+`composition_meta` or `chunk_meta` tier, that store opens at
+`<mount>/kiseki/<tier>` instead. The Raft log always stays under
+`raft/`.
 
 **Upgrading from a pre-rev-7 data directory**: the node *refuses to
 start* if it finds `metadata/views.redb` or `tuning/tuning.redb` beside
@@ -80,26 +107,42 @@ resolution.
 | `KISEKI_CA_PATH` | (none) | Path to the Cluster CA certificate (PEM). Required for production. When set, all gRPC connections require mTLS. |
 | `KISEKI_CERT_PATH` | (none) | Path to this node's TLS certificate (PEM), signed by the Cluster CA. |
 | `KISEKI_KEY_PATH` | (none) | Path to this node's TLS private key (PEM). Never logged, printed, or transmitted. |
-| `KISEKI_CRL_PATH` | (none) | Path to a CRL file (PEM) for certificate revocation. Reloaded periodically. Optional; if not set, CRL checking is disabled. |
+| `KISEKI_CRL_PATH` | (none) | Path to a CRL file (PEM). **Parsed but not applied** — see the warning below. |
 
-When `KISEKI_CA_PATH` is not set, the server runs without TLS. This is
-acceptable for development but must not be used in production.
+TLS is enabled only when `KISEKI_CA_PATH`, `KISEKI_CERT_PATH` and
+`KISEKI_KEY_PATH` are all set; otherwise the server runs without TLS.
+This is acceptable for development but must not be used in production.
+
+> **Warning — certificate revocation is not enforced.** `KISEKI_CRL_PATH`
+> is read into the config but the server's TLS setup loads only the CA,
+> certificate and key; the CRL-aware constructor
+> (`kiseki_transport::TlsConfig::server_config_with_crl`) has no caller.
+> A revoked certificate keeps access. To revoke a principal today,
+> re-issue the Cluster CA. Recorded as #7 in
+> [`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
 
 ---
 
 ## Client-side cache (ADR-031)
 
 These variables configure the native client cache on compute nodes
-running `kiseki-client-fuse`.
+running the `kiseki-client` binary (`kiseki-client mount --mountpoint …`).
+Defaults are from `kiseki-client/src/bin/kiseki_client.rs` and
+`kiseki-client/src/cache.rs`.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `KISEKI_CACHE_MODE` | `organic` | Cache operating mode. One of: `pinned` (staging-driven, eviction-resistant), `organic` (LRU with usage-weighted retention), `bypass` (no caching). Mode is per session, not per file. |
-| `KISEKI_CACHE_DIR` | `$KISEKI_DATA_DIR/cache` | Directory for L2 cache pools on local NVMe. Each client process creates an isolated pool with a unique `pool_id`. |
-| `KISEKI_CACHE_L1_MAX` | `1073741824` (1 GB) | Maximum bytes for the in-memory L1 cache (decrypted plaintext chunks). Bounded by process memory. |
-| `KISEKI_CACHE_L2_MAX` | `107374182400` (100 GB) | Maximum bytes for the on-disk L2 cache on local NVMe. Per-process, per-tenant isolation via pool directories. |
-| `KISEKI_CACHE_META_TTL_MS` | `5000` (5 seconds) | Metadata TTL in milliseconds. File-to-chunk-list mappings are served from cache within this window. After expiry, mappings are re-fetched from canonical. This is the sole freshness window: chunk data itself has no TTL because chunks are immutable (I-C1). |
-| `KISEKI_CACHE_POOL_ID` | (none) | Adopt an existing L2 cache pool instead of creating a new one. Used for staging handoff from a Slurm prolog daemon to a workload process. |
+| `KISEKI_CACHE_DIR` | `/tmp/kiseki-cache` | Directory for L2 cache pools on local NVMe. Set it explicitly: `/tmp` is often small or tmpfs. |
+| `KISEKI_CACHE_L1_MAX` | `268435456` (256 MiB) | Maximum bytes for the in-memory L1 cache (decrypted plaintext chunks). Read by the `kiseki-client` binary; the C FFI ignores it and uses the same 256 MiB default. |
+| `KISEKI_CACHE_L2_MAX` | `53687091200` (50 GB) | Maximum bytes for the on-disk L2 cache on local NVMe. |
+
+Specified (ADR-031), **not read by any shipped code**:
+
+| Variable | Status |
+|----------|--------|
+| `KISEKI_CACHE_META_TTL_MS` | Not read. The metadata TTL is the compiled-in default of 5 s (`CacheConfig::default`). |
+| `KISEKI_CACHE_POOL_ID` | Not read. Adopting a staged pool from another process is not wired; staging is `kiseki-client stage --dataset …`. |
 
 ### Cache behavior notes
 
@@ -110,12 +153,17 @@ running `kiseki-client-fuse`.
   for mixed workloads.
 - **Bypass mode**: No caching at all. Best for checkpoint/restart and
   streaming workloads.
-- On process restart, the client creates a new L2 pool (wiping orphaned
-  pools). A `kiseki-cache-scrub` service cleans orphans on node boot.
-- Disconnects longer than 300 seconds (configurable) wipe the entire
-  cache.
-- Crypto-shred events wipe all cached plaintext for the affected tenant
-  within the key health check interval (default 30 seconds).
+- On process restart, the client creates a new L2 pool. The orphan-pool
+  scrub logic exists as a library (`kiseki-client/src/scrub.rs`), but no
+  `kiseki-cache-scrub` binary ships, so nothing runs it on node boot —
+  clean `KISEKI_CACHE_DIR` yourself (e.g. a boot-time `tmpfiles.d` rule).
+- Disconnects longer than `max_disconnect_seconds` (compiled-in default
+  300) are specified to wipe the entire cache.
+- Crypto-shred events are specified to wipe cached plaintext for the
+  affected tenant (I-CC12). Crypto-shred itself has no production
+  caller today (#6 in
+  [`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md)),
+  so do not rely on this path.
 
 ---
 
@@ -142,17 +190,34 @@ clamped between 128 bytes (floor) and 64 KB (ceiling).
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | (none) | OpenTelemetry OTLP gRPC endpoint for distributed traces. Example: `http://jaeger:4317`. When not set, tracing is disabled. |
-| `OTEL_SERVICE_NAME` | `kiseki-server` | Service name reported in traces. Set to `kiseki-keyserver` or `kiseki-client` for other binaries. |
+| `OTEL_SERVICE_NAME` | `kiseki-server` | Service name reported in traces. |
+| `OTEL_TRACES_SAMPLER_ARG` | `1.0` | Sampling ratio (`1.0` = always on, `≤ 0` = always off). |
 | `RUST_LOG` | `info` | Logging filter directive for the `tracing` crate. Supports per-module granularity. Examples: `kiseki=debug`, `kiseki_raft=trace,kiseki=info`, `warn`. |
-| `KISEKI_LOG_FORMAT` | `text` | Log output format. `text` for human-readable, `json` for structured JSON (one line per event). Use `json` in production for log aggregation. |
+
+Log output is always human-readable text (`tracing_subscriber::fmt`
+in `kiseki-server/src/telemetry.rs`). A `KISEKI_LOG_FORMAT=json` switch
+is **not implemented** — the variable is not read. For structured
+export, use the OTLP endpoint above.
 
 ---
 
 ## Tuning parameters (runtime)
 
 The following parameters are set at runtime via the `StorageAdminService`
-gRPC API (`SetTuningParams` / `GetTuningParams`), not via environment
-variables. They are listed here for reference.
+gRPC API (`SetTuningParams` / `GetTuningParams`; CLI:
+`kiseki-storage --endpoint http://<node>:9100 tuning get` and
+`tuning set KEY=VALUE`), not via environment variables.
+
+> **What ships:** the values are range-checked and stored in the node's
+> local `tuning/` store, and a change is written to the server log
+> (`tuning: SetTuningParams applied`). **No subsystem consumes them
+> yet** (`runtime.rs`, the ADR-025 W3 observer, which only logs). They
+> are not Raft-replicated (`committed_at_log_index` is always 0, "Raft
+> replication lands in W5") and no audit event is emitted. The live
+> cadences are fixed or env-driven instead: chunk GC every
+> `KISEKI_CHUNK_GC_INTERVAL_S` (default 60 s) and the cross-node scrub
+> every 600 s. The table below is the ADR-025 specification —
+> **specified, not built**.
 
 ### Cluster-wide tuning
 
@@ -189,15 +254,18 @@ Default capacity thresholds by device class:
 | ReadOnly | 92-97% | 97-99% |
 | Full | 97-100% | 99-100% |
 
-All tuning parameter changes via `SetTuningParams` are recorded in the
-cluster audit shard with parameter name, old value, new value, timestamp,
-and admin identity (I-A6).
+I-A6 specifies that every `SetTuningParams` change is recorded in the
+cluster audit shard with parameter name, old value, new value,
+timestamp and admin identity. **Not enforced:** `set_tuning_params`
+(`storage_admin.rs`) emits no audit event.
 
 ---
 
 ## Environment variable summary
 
-Quick reference of all environment variables:
+Quick reference of the variables on this page (the server reads more —
+see [`durability.md`](../operations/durability.md) for the flush knobs
+and [`dashboard.md`](dashboard.md) for the admin-token variables):
 
 ```bash
 # Network
@@ -220,14 +288,13 @@ KISEKI_DATA_DIR=/var/lib/kiseki
 KISEKI_CA_PATH=/etc/kiseki/tls/ca.crt
 KISEKI_CERT_PATH=/etc/kiseki/tls/server.crt
 KISEKI_KEY_PATH=/etc/kiseki/tls/server.key
-KISEKI_CRL_PATH=/etc/kiseki/tls/crl.pem
+# KISEKI_CRL_PATH is parsed but not enforced (see TLS section)
 
 # Cache (client only)
 KISEKI_CACHE_MODE=organic
 KISEKI_CACHE_DIR=/var/cache/kiseki
-KISEKI_CACHE_L1_MAX=1073741824
-KISEKI_CACHE_L2_MAX=107374182400
-KISEKI_CACHE_META_TTL_MS=5000
+KISEKI_CACHE_L1_MAX=268435456
+KISEKI_CACHE_L2_MAX=53687091200
 
 # Metadata capacity
 KISEKI_META_SOFT_LIMIT_PCT=50
@@ -237,5 +304,4 @@ KISEKI_META_HARD_LIMIT_PCT=75
 OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4317
 OTEL_SERVICE_NAME=kiseki-server
 RUST_LOG=kiseki=info
-KISEKI_LOG_FORMAT=json
 ```

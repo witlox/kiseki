@@ -3,7 +3,10 @@
 Kiseki uses a two-layer encryption model where system-level encryption
 protects data at rest and tenant-level key wrapping controls access.
 This page covers operational aspects of key management: rotation,
-re-encryption, crypto-shred, and external KMS integration.
+re-encryption, crypto-shred, and external KMS integration. Each section
+says what ships today and marks the rest **specified, not built**.
+The confidentiality guarantees the design is meant to meet are stated in
+[the theorem](../architecture/theorem.md).
 
 ---
 
@@ -32,12 +35,15 @@ Tenant KEK (wraps system DEK derivation parameters per tenant)
   storage node via HKDF-SHA256 (ADR-003). Never stored, never
   transmitted. Derivation: `HKDF(master_key[epoch], chunk_id,
   "kiseki-chunk-dek-v1")`.
-- **System master key**: Per-epoch master key stored in the system key
-  manager (kiseki-keyserver). Storage nodes fetch it at startup and on
-  epoch rotation, then derive per-chunk DEKs locally. The key manager
-  never sees individual chunk IDs.
-- **System KEK**: Wraps system master keys. Managed by the cluster
-  admin.
+- **System master key**: Per-epoch master key. **Ships:** held by the
+  in-process key manager of each `kiseki-server` (see
+  [System key manager](#system-key-manager)). **Specified:** held by a
+  dedicated, Raft-replicated system key manager that storage nodes fetch
+  from at startup and on rotation, never seeing individual chunk IDs.
+- **System KEK**: Wraps system master keys. **Ships:** each node's
+  persisted key entries are AES-GCM-wrapped under a per-node identity
+  key (SPIFFE, then mTLS, then a file fallback). A cluster-admin-managed
+  system KEK is the ADR-007 design.
 
 ### Tenant keys
 
@@ -60,31 +66,50 @@ Tenant KEK (wraps system DEK derivation parameters per tenant)
 
 ## System key manager
 
-The system key manager (`kiseki-keyserver`) is a dedicated HA service
-backed by its own Raft consensus group.
+### What ships
 
-### Deployment
+There is no `kiseki-keyserver` binary. Every `kiseki-server` runs its
+own key manager in-process (`runtime.rs`):
 
-Deploy on 3-5 dedicated nodes, separate from storage nodes. The system
-key manager must be at least as available as the log (I-K12) because
-its unavailability blocks all chunk writes cluster-wide.
+- With `KISEKI_DATA_DIR` set: a fjall store at
+  `$KISEKI_DATA_DIR/keys/epochs/`, entries wrapped under the node's
+  identity key (boot log: `key manager: persistent (fjall) ready`).
+- Without it: an ephemeral store in a process-scoped temp directory
+  (`key manager: in-memory (ephemeral) ready`) — lost on restart.
 
-### Key distribution
+The store is **per node and not Raft-replicated**. `kiseki-admin keys
+status` and `keys rotate` act on the node you address
+(`--endpoint`), not the cluster. The server's own comment describes it
+as "bootstrapped with a fixed key; production requires the Raft-backed
+OpenRaftKeyStore" (`runtime.rs`); whether that key is a constant has not
+been traced. Recorded as #5 in
+[`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
+
+The key manager is also exposed as the `KeyManagerService` gRPC service
+on the data port.
+
+### Specified, not built (ADR-007, I-K12)
+
+A dedicated HA system key manager on 3-5 nodes, separate from storage
+nodes, backed by its own Raft group and at least as available as the
+log, because its unavailability blocks all chunk writes:
 
 ```
-kiseki-keyserver:
+system key manager:
   Stores: master_key per epoch (Raft-replicated)
   Serves: master_key to authenticated kiseki-server processes (mTLS)
   Never sees: individual chunk_ids or per-chunk operations
 
 kiseki-server:
-  Caches: master_key (mlock'd, MADV_DONTDUMP, seccomp)
+  Caches: master_key (mlock'd, MADV_DONTDUMP)
   Derives: per-chunk DEK = HKDF(master_key, chunk_id) -- locally
   Never sends: chunk_ids to the key manager
 ```
 
 This design prevents the key manager from building an index of all
-chunk IDs, which would leak per-tenant access patterns.
+chunk IDs, which would leak per-tenant access patterns. A Raft-backed
+key store exists in the crate (`kiseki-keymanager/src/raft_store.rs`)
+but the server does not use it.
 
 ---
 
@@ -92,8 +117,16 @@ chunk IDs, which would leak per-tenant access patterns.
 
 ### System key rotation
 
-System key rotation creates a new epoch with a new master key. The
-rotation process:
+**What ships:** `kiseki-admin keys rotate` (`POST /admin/keys/rotate`)
+cuts a new epoch in the addressed node's local key store and returns
+`new_epoch`. Other nodes are not told. The rotation monitor and rewrap
+worker (`kiseki-keymanager/src/rotation_monitor.rs`, `rewrap_worker.rs`)
+exist but are not started (`runtime.rs`: "TODO: Wire
+rotation_monitor::run_rotation_monitor() here"), so nothing re-encrypts
+or re-wraps old-epoch data.
+
+**Specified** — system key rotation creates a new epoch with a new
+master key:
 
 1. Cluster admin initiates rotation via `RotateSystemKey()`.
 2. The key manager generates a new master key and assigns a new epoch.
@@ -115,7 +148,11 @@ Tenant key rotation creates a new epoch for the tenant's KEK:
 4. Old wrapped material remains valid until background re-wrapping
    completes.
 
-### Background re-encryption
+Tenant key rotation is **specified, not built**: no shipped tenant KMS
+provider is constructed outside tests (see
+[External KMS providers](#external-kms-providers-adr-028)).
+
+### Background re-encryption (specified, not wired)
 
 A background monitor detects envelopes wrapped under old epochs and
 schedules re-wrapping. The rewrap worker:
@@ -133,29 +170,48 @@ storage node.
 
 ## Crypto-shred
 
-Crypto-shred is the authoritative deletion mechanism in Kiseki.
-Destroying the tenant KEK renders all tenant data unreadable.
+Crypto-shred is the specified authoritative deletion mechanism in
+Kiseki: destroying the tenant KEK renders all tenant data unreadable.
 
-### Process
+> **Warning — crypto-shred is not built end to end.** The shred logic
+> (`shred_tenant`, `check_shred_allowed` in
+> `kiseki-crypto/src/shred.rs`) has no production caller (#6 in
+> [`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md)).
+> `kiseki-admin keys shred` records an audit event and destroys
+> nothing; the audit event lives in an in-memory log that is lost on
+> restart (#4). Data you shred through Kiseki today remains readable.
+> Destroy the key at the tenant's own KMS, and treat cache wipe and
+> gateway decrypt-cache invalidation as unverified
+> ([`2026-12-13-comments-that-claim-wiring-that-does-not-exist.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-13-comments-that-claim-wiring-that-does-not-exist.md) §1).
+
+> **Warning — retention holds do not block GC.** I-C2b says ciphertext
+> is collected only when refcount = 0 **and** no retention hold is
+> active. The hold check is not enforced on the GC path (B2 in
+> [`2026-12-11-proven-rules-not-enforced.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-11-proven-rules-not-enforced.md);
+> ADR-051 accepted, not built). A legal hold set through Kiseki will not
+> keep unreferenced chunks on disk.
+
+### Process (specified)
 
 1. Tenant admin initiates via `CryptoShred(tenant)`.
 2. The tenant KMS destroys the KEK (provider-specific: Vault key
-   deletion, AWS KMS key scheduling, PKCS#11 key destruction).
+   deletion, AWS KMS key scheduling).
 3. All cached key material for the tenant is invalidated across the
    cluster.
 4. Native clients detect the shred via key health checks (default every
    30 seconds) and wipe their caches (I-CC12).
 
-### What happens after crypto-shred
+### What happens after crypto-shred (specified)
 
 - **Data is semantically deleted**: No component can decrypt the tenant's
   data because the KEK is destroyed.
 - **Ciphertext remains on disk**: Physical GC runs separately when chunk
-  refcount = 0 AND no retention hold is active (I-C2b).
+  refcount = 0 AND no retention hold is active (I-C2b — hold check not
+  enforced, see the warning above).
 - **Audit trail preserved**: Crypto-shred events are recorded in the
-  audit log.
+  audit log (in memory today — not preserved across restarts).
 
-### Ordering requirement
+### Ordering requirement (specified)
 
 If retention holds are needed, they must be set before crypto-shred:
 
@@ -163,7 +219,8 @@ If retention holds are needed, they must be set before crypto-shred:
 Set retention hold -> Crypto-shred -> Hold expires -> GC eligible
 ```
 
-This prevents a race between crypto-shred and GC (I-C2b).
+This is meant to prevent a race between crypto-shred and GC (I-C2b).
+Since GC ignores holds today, the ordering protects nothing yet.
 
 ### Detection latency
 
@@ -179,14 +236,14 @@ within [5s, 300s], default 60s (I-K15).
 kiseki-admin keys shred <tenant-id> [--yes]
 ```
 
-`shred` posts to `/admin/keys/shred` (which records a
+`shred` posts to `/admin/keys/shred`, which records a
 `KeyDestruction` audit event via
-`kiseki_audit::event::crypto_shred_force_override_event`) and is the
-audit-trail surface for the operation. The tenant-side KMS destruction
-remains the authoritative step — Kiseki cannot delete material it does
-not hold. Pair this CLI call with the provider-specific destroy verb
-(e.g. `vault delete transit/keys/<name>`, `aws kms schedule-key-deletion`,
-`pkcs11-tool --delete-object`).
+`kiseki_audit::event::crypto_shred_force_override_event` — and does
+nothing else. It is an audit-trail surface only, and that trail is in
+memory. The tenant-side KMS destruction is the only step that destroys
+anything — Kiseki cannot delete material it does not hold. Pair this
+CLI call with the provider-specific destroy verb (e.g.
+`vault delete transit/keys/<name>`, `aws kms schedule-key-deletion`).
 
 Confirmation: without `--yes`, the CLI prompts the operator to retype
 the tenant id. A mismatch cancels the call before any HTTP request is
@@ -197,28 +254,44 @@ After the audit event is recorded, the next step in the runbook is:
 1. Verify the audit row landed:
    `kiseki-admin audit query --type key-destruction --limit 5`
 2. Trigger the tenant KMS destruction (provider-specific).
-3. Watch `kiseki_crypto_shred_total` and the cluster-wide audit
-   aggregator (`kiseki-admin audit query`, no `--local-only`) for
-   propagation across all nodes.
+3. Check the cluster-wide audit aggregator (`kiseki-admin audit query`,
+   no `--local-only`). `kiseki_crypto_shred_total` is registered but
+   never incremented, so it stays at 0.
+4. Record the destruction outside Kiseki as well — the in-memory audit
+   log will not survive a restart.
 
 ---
 
 ## External KMS providers (ADR-028)
 
-Kiseki supports five tenant KMS backends via the `TenantKmsProvider`
-trait. The provider is selected per-tenant at onboarding.
+### What ships
 
-### Provider comparison
+The `TenantKmsProvider` trait and five implementations exist in
+`kiseki-keymanager`: `internal_provider.rs`, `vault_provider.rs`,
+`aws_provider.rs`, `gcp_provider.rs`, `azure_provider.rs`. **None is
+constructed by `kiseki-server`** — the trait is referenced only inside
+the `kiseki-keymanager` crate and its tests — and there is no
+configuration surface to select a provider per tenant. KMIP and PKCS#11
+providers do not exist. Recorded in §2 of
+[`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
 
-| # | Backend | Transport | Material model | Key material location |
-|---|---------|-----------|----------------|----------------------|
-| 1 | Kiseki Internal | In-process | Local | Separate Raft group in Kiseki |
-| 2 | HashiCorp Vault | HTTPS | Local (cached) | Vault Transit engine |
-| 3 | KMIP 2.1 | mTLS (TTLV) | Remote or local | KMIP server / HSM |
-| 4 | AWS KMS | HTTPS | Remote only | AWS KMS |
-| 5 | PKCS#11 v3.0 | Local (FFI) | Remote only (HSM) | Hardware Security Module |
+Everything below is the ADR-028 design: **specified, not built** as an
+operator-selectable feature.
 
-### Provider invariants
+### Provider comparison (specified)
+
+| # | Backend | Transport | Material model | Key material location | Code |
+|---|---------|-----------|----------------|----------------------|------|
+| 1 | Kiseki Internal | In-process | Local | Separate Raft group in Kiseki | implementation exists, unwired |
+| 2 | HashiCorp Vault | HTTPS | Local (cached) | Vault Transit engine | implementation exists, unwired |
+| 3 | KMIP 2.1 | mTLS (TTLV) | Remote or local | KMIP server / HSM | does not exist |
+| 4 | AWS KMS | HTTPS | Remote only | AWS KMS | implementation exists, unwired |
+| 5 | PKCS#11 v3.0 | Local (FFI) | Remote only (HSM) | Hardware Security Module | does not exist |
+
+GCP and Azure implementations also exist (unwired) but are not in the
+ADR-028 table.
+
+### Provider invariants (specified)
 
 - I-K16: Provider abstraction is opaque to callers. No correctness
   decision depends on which backend is selected.
@@ -256,10 +329,10 @@ Uses Vault's Transit secrets engine for encryption-as-a-service:
 | `rewrap` | `POST /transit/rewrap/:name` (server-side, no plaintext exposure) |
 | `destroy` | `DELETE /transit/keys/:name` |
 
-### Provider 3: KMIP 2.1
+### Provider 3: KMIP 2.1 (not implemented)
 
-Standards-based integration with enterprise KMS and HSM appliances.
-Uses mTLS over TTLV binary protocol.
+Standards-based integration with enterprise KMS and HSM appliances,
+using mTLS over the TTLV binary protocol. No code exists.
 
 ### Provider 4: AWS KMS
 
@@ -267,11 +340,10 @@ Cloud-native KMS integration. Key material never leaves AWS. All
 wrap/unwrap operations are remote HTTPS calls. Suitable for hybrid
 cloud deployments.
 
-### Provider 5: PKCS#11 v3.0
+### Provider 5: PKCS#11 v3.0 (not implemented)
 
-Direct HSM integration via the PKCS#11 C API (FFI). Key material
-stays in the HSM. Highest security level, requires HSM hardware on
-or accessible from storage nodes.
+Direct HSM integration via the PKCS#11 C API (FFI), with key material
+staying in the HSM. No code exists.
 
 ---
 
@@ -297,31 +369,43 @@ testing.
 
 | Key type | Recommended interval | Enforcement |
 |----------|---------------------|-------------|
-| System master key | Quarterly | Manual (cluster admin) |
-| Tenant KEK | Per tenant policy | Manual or automated via KMS |
-| TLS certificates | Annual | Cluster CA renewal |
+| System master key | Quarterly | Manual, **per node** (`kiseki-admin --endpoint … keys rotate` on each node; no re-encryption of old data) |
+| Tenant KEK | Per tenant policy | At the tenant's own KMS; no Kiseki integration ships |
+| TLS certificates | Annual | Cluster CA renewal. Revocation via `KISEKI_CRL_PATH` is **not enforced** (#7 in the 2026-12-15 escalation) — a revoked certificate keeps access until it expires or the CA is rotated |
 
 ### Monitoring key health
 
 ```bash
-# Check key manager health
-kiseki-server keymanager health
+# Current epoch and epoch history of one node's key store
+kiseki-admin --endpoint http://node1:9090 keys status
 
-# Check tenant KMS connectivity
-kiseki-server keymanager check-kms
-
-# Monitor key rotation metrics
-curl -s http://node1:9090/metrics | grep kiseki_key_rotation_total
-
-# Monitor crypto-shred events
-curl -s http://node1:9090/metrics | grep kiseki_crypto_shred_total
+# Repeat per node: key stores are not replicated, so epochs can differ
+for n in node1 node2 node3; do
+  kiseki-admin --endpoint http://$n:9090 --json keys status
+done
 ```
+
+There is no `kiseki-server keymanager …` subcommand and no tenant-KMS
+connectivity check. `kiseki_key_rotation_total` and
+`kiseki_crypto_shred_total` are registered but never incremented; do
+not monitor them.
 
 ### Key material security
 
-- Master keys are mlock'd in memory on storage nodes (prevent swapping).
-- Core dumps are disabled (`LimitCORE=0` in systemd, `MADV_DONTDUMP`).
-- seccomp filters restrict system calls on key-handling threads.
-- Runtime integrity monitor detects ptrace, `/proc/pid/mem` access, and
-  debugger attachment (I-O7).
-- Keys are zeroized on deallocation (`Zeroizing<Vec<u8>>`).
+What ships:
+
+- `SystemMasterKey` and `TenantKek` material is `mlock`ed and marked
+  `MADV_DONTDUMP` when created (`kiseki-crypto/src/keys.rs`,
+  `mem_protect.rs`; `MADV_DONTDUMP` is Linux-only).
+- Keys are zeroized on drop.
+- Disable core dumps yourself with `LimitCORE=0` in the systemd unit
+  (the shipped unit in [Deployment](deployment.md) does).
+
+Specified, not wired:
+
+- Process-wide `disable_core_dumps` / `lock_memory_pages` and the
+  runtime integrity monitor that detects ptrace, `/proc/pid/mem` access
+  and debugger attachment (I-O7) exist in
+  `kiseki-server/src/integrity.rs` but have no caller (#9 in
+  [`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md)).
+- seccomp filtering of key-handling threads: no code exists.

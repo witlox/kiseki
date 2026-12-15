@@ -5,6 +5,23 @@ It provides a unified data plane that serves files and objects through
 multiple protocol gateways (S3, NFS, FUSE) while handling encryption,
 replication, and caching transparently.
 
+What Kiseki must guarantee is stated once, as a theorem, in
+[The Correctness Theorem](architecture/theorem.md). The pages below
+describe what ships and say where it falls short of that statement.
+
+> **Known gaps in the shipped system (2026-12-15).** Several features
+> below are specified but not enforced. Verified against source and
+> tracked in
+> [`specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md):
+> S3 authentication is not enforced; Raft runs over plaintext TCP; the
+> audit log is in memory and lost on restart; the system key manager is
+> per node, not Raft-replicated, and is "bootstrapped with a fixed key"
+> per the code's own comment; crypto-shred has no production caller;
+> certificate revocation (`KISEKI_CRL_PATH`) is parsed and ignored;
+> NFSv4 WRITE replies `FILE_SYNC` while buffering, so NFSv4 data is
+> durable only after CLOSE. Do not expose the S3 or Raft ports to untrusted
+> networks.
+
 ## Key Features
 
 - **S3 and NFS gateways** -- access the same data through S3-compatible
@@ -17,38 +34,56 @@ replication, and caching transparently.
   patterns: epoch-reuse training, mixed inference, and streaming ingest.
 
 - **Per-shard Raft consensus** -- every shard is a single-tenant Raft
-  group. Deltas (metadata mutations) are totally ordered within a shard
-  and replicated to a quorum before acknowledgement.
+  group. Deltas (metadata mutations) are totally ordered within a shard.
+  S3, object and native writes are acknowledged once the delta's intent
+  and its chunks are durable on a quorum, before Raft orders it
+  (ADR-047); POSIX surfaces apply synchronously.
 
 - **Erasure coding and placement** -- chunks are stored across affinity
   pools with configurable EC profiles. The placement engine distributes
   data across device classes (fast-NVMe, bulk-NVMe) and rebuilds lost
   chunks from parity.
 
-- **FIPS 140-2/3 encryption** -- always-on, two-layer envelope
-  encryption. System DEKs (AES-256-GCM via aws-lc-rs) encrypt chunk
-  data; tenant KEKs wrap the DEKs for access control. Five tenant KMS
-  backends: Kiseki-Internal, HashiCorp Vault, KMIP 2.1, AWS KMS,
-  PKCS#11.
+- **Encryption at rest** -- always-on, two-layer envelope encryption.
+  System DEKs (AES-256-GCM via aws-lc-rs) encrypt chunk data; tenant
+  KEKs wrap the DEKs for access control. FIPS mode is **opt-in and off
+  by default**: it needs the `kiseki-crypto/fips` build feature and
+  `KISEKI_CHUNK_HASH=sha256` (the default chunk hash, BLAKE3, is not
+  FIPS-approved). Tenant KMS: ADR-028 specifies five backends
+  (Internal, Vault, KMIP 2.1, AWS KMS, PKCS#11). Internal, Vault, AWS,
+  GCP and Azure providers exist in `kiseki-keymanager` but every one is
+  constructed only in tests; KMIP and PKCS#11 are not built. The server
+  uses a per-node key store (`PersistentKeyStore`).
 
-- **GPU-direct and fabric transports** -- the native client selects the
-  fastest available transport: libfabric/CXI (Slingshot), RDMA verbs,
-  or TCP+TLS. Transport selection is automatic based on fabric discovery.
+- **Fabric transports** -- `kiseki-transport` provides libfabric/CXI
+  (Slingshot) and RDMA verbs behind feature flags, plus TCP+TLS, with a
+  priority-based selector. GPU-direct is planned, not built. The shipped
+  `kiseki-client mount` connects over plaintext TCP and sends plaintext:
+  the server encrypts. Client-side encryption is specified
+  (domain model §6), not built.
 
 - **Multi-tenant isolation** -- tenant hierarchy
   (organization / project / workload) with per-level quotas, compliance
   tags, and key isolation. Shards are single-tenant. Cross-tenant data
-  access is out of scope by design.
+  access is out of scope by design. Under default dedup, whether two
+  tenants hold the same plaintext, and plaintext lengths, are
+  observable by design (I-T1; theorem D12). Org/workload quotas are
+  specified (I-T2) but not enforced: `check_quota_consumption` has no
+  caller.
 
 - **OIDC and mTLS authentication** -- Keycloak (or any OIDC provider)
   for identity; Cluster CA-signed mTLS certificates for data-fabric
   authentication. Certificates work on the SAN with no control plane
-  access needed on the hot path.
+  access needed on the hot path. TLS is enabled only when
+  `KISEKI_CA_PATH`, `KISEKI_CERT_PATH` and `KISEKI_KEY_PATH` are all
+  set, and the Raft transport is plaintext regardless — see
+  [Security Model](security/model.md#encryption-in-transit).
 
 - **Post-quantum key exchange** -- TLS 1.3 handshakes negotiate the
   hybrid group X25519MLKEM768 (ML-KEM-768 per FIPS 203 concatenated
-  with classical X25519), so recorded fabric traffic is not exposed to
-  harvest-now-decrypt-later. Signatures remain ECDSA P-256 by design --
+  with classical X25519), so recorded TLS traffic is not exposed to
+  harvest-now-decrypt-later. This protects only connections that use
+  TLS; Raft traffic does not. Signatures remain ECDSA P-256 by design --
   see [Security Model](security/model.md#post-quantum-posture).
 
 - **Workflow advisory** -- a bidirectional advisory channel carries
@@ -59,9 +94,13 @@ replication, and caching transparently.
 
 - **Formal verification (Lean 4 + Anneal)** -- 24 in-place MIR verification
   units prove total correctness, overflow freedom, and memory/FFI safety
-  across 153 live production Rust functions with zero duplicated `.rs`
-  files, complemented by 8 mechanized Lean 4 distributed protocol and
-  crash-recovery models covering all 22 invariant families at family level and 202 of the 211 individual invariants (see root CLAUDE.md — prefer the per-invariant figure have no proof) -- see
+  of 153 production Rust functions with zero duplicated `.rs` files.
+  14 Lean 4 protocol and crash-recovery modules (93 replayed theorems)
+  prove statements over abstract models that no Anneal unit binds to
+  production code. 202 of the 211 invariants are named by some `.lean`
+  file — an attribution count, not an enforcement count: a proven
+  kernel function is not necessarily called by the shipped path. The
+  correctness theorem itself is not mechanized. See
   [Formal Verification (Lean 4)](architecture/formal-verification.md).
 
 ## Architecture at a Glance
@@ -86,14 +125,20 @@ content-addressed, encrypted **chunks** assemble into files or objects.
 **Views** are materialized projections of shard state, maintained
 incrementally by stream processors and served by protocol gateways.
 
-Four binaries are produced:
+Binaries produced (`[[bin]]` targets):
 
-| Binary | Role |
-|--------|------|
-| `kiseki-server` | Storage node (log + chunk + composition + view + gateways + audit + advisory) |
-| `kiseki-keyserver` | HA system key manager (Raft-replicated) |
-| `kiseki-client-fuse` | Compute-node FUSE mount with native client |
-| `kiseki-control` | Control plane (tenancy, IAM, policy, federation) |
+| Binary | Crate | Role |
+|--------|-------|------|
+| `kiseki-server` | `kiseki-server` | Storage node (log + chunk + composition + view + gateways + audit + advisory + key store) |
+| `kiseki-admin` | `kiseki-server` | Remote cluster-administration CLI (REST API on `:9090`) |
+| `kiseki-storage` | `kiseki-server` | gRPC client for `StorageAdminService` (ADR-025) |
+| `kiseki-client` | `kiseki-client` | Client CLI: staging, cache management, FUSE mount (`kiseki-client mount`) |
+| `kiseki-profile` | `kiseki-profile` | Test-only performance driver |
+
+There is no separate key-server or control-plane binary: the
+`kiseki-control` crate is a library linked into `kiseki-server`, and the
+system key manager runs per node inside it (not Raft-replicated — see
+the known-gaps note above).
 
 ## Target Workloads
 
@@ -113,3 +158,4 @@ Four binaries are produced:
 - [Python SDK](guide/python-sdk.md) -- PyO3 bindings
 - [Client Cache & Staging](guide/client-cache.md) -- ADR-031 cache modes
 - [Formal Verification (Lean 4)](architecture/formal-verification.md) -- Anneal MIR & Lean 4 protocol proofs
+- [The Correctness Theorem](architecture/theorem.md) -- what every other page serves

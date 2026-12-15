@@ -28,10 +28,16 @@ doesn't poison the downstream measurements.
 >    not be quoted as one; it also does not exercise the per-op quorum
 >    tax that binds the current write path.
 >
-> Also still missing from this runbook: **a phase that snapshots the
-> `pif.*` and `*_fan_inner` histograms.** Those are the current binders'
-> only attribution surface and they are emitted by the server
-> (`/metrics`) — see the note in `roadmap.md`'s W7.
+> Phase 11 below adds the snapshot of the `pif.*` and `*_fan_inner`
+> histograms — the write-path binder's only attribution surface.
+>
+> **Re-checked 2026-12-15 — further corrections applied in place:**
+> VM names are `kiseki-ctrl` and `kiseki-storage-N`
+> (`infra/gcp/perf-cluster.tf:262,446`), not `bench-ctrl` / `storage-1`;
+> `.gcp-build/` is gitignored and not part of the repository; the
+> personal staging bucket is replaced by `<your-bucket>`; the intent-fan
+> batch-cap default is 64, not 16; and there is one nested write-path
+> binder, not two.
 
 ## Why
 
@@ -43,12 +49,16 @@ per-phase log capture.
 
 ## Pre-flight checklist (do all three before any phase)
 
-- **Binaries are current**: `gs://kiseki-bench-binaries-pwitlox-20260502/`
-  tarballs match the commit you're testing. Build with
-  `.gcp-build/build.sh` inside rockylinux:9; if the build host can't
-  reach `objects.githubusercontent.com` (sandbox/firewall), bind-mount
-  a host-provided protoc at `/usr/local/bin/protoc:ro` — the script
-  honors a pre-staged protoc and skips the download:
+- **Binaries are current**: the tarballs in `gs://<your-bucket>/` match
+  the commit you're testing. The build below assumes a
+  `.gcp-build/build.sh` run inside rockylinux:9. **`.gcp-build/` is
+  gitignored (`.gitignore:76`) — that script is not in the repository**;
+  it exists only in a maintainer's working tree, so supply your own
+  rocky9 build script producing `kiseki-{server,client}-x86_64.tar.gz`.
+  If the build host can't reach `objects.githubusercontent.com`
+  (sandbox/firewall), bind-mount a host-provided protoc at
+  `/usr/local/bin/protoc:ro` (the maintainer's script honoured a
+  pre-staged protoc; yours must do the same for this to help):
 
       docker run --rm \
         -v $(pwd):/src \
@@ -59,31 +69,33 @@ per-phase log capture.
         -w /src rockylinux:9 \
         bash /src/.gcp-build/build.sh
 
-  Upload with `gcloud storage cp .gcp-build/dist/kiseki-{server,client}-x86_64.tar.gz gs://kiseki-bench-binaries-pwitlox-20260502/`.
+  Upload with `gcloud storage cp .gcp-build/dist/kiseki-{server,client}-x86_64.tar.gz gs://<your-bucket>/`
+  and point `binary_url_base` in `infra/gcp/perf.auto.tfvars` at it.
 - **Benchmark scripts are staged**: `bash infra/gcp/scripts/stage-benchmarks.sh`
   packages `infra/gcp/benchmarks/` into a tarball and uploads it
   alongside the binaries. `setup-bench-ctrl.sh` fetches it on boot
   and lands `bench`, `perf-common.sh`, `phases/`, etc. at
-  `/opt/kiseki-bench/` (#54). Without this, the bench-ctrl boots with
+  `/opt/kiseki-bench/` (#54). Without this, the controller VM boots with
   an empty results dir and the operator has to ssh-tee scripts up.
 - **Local wire smoke passes**: `docker compose -f docker-compose.3node.yml up -d --wait`
   followed by a kernel `mount -t nfs4 -o vers=4.2 kiseki-node1:/ /mnt/test`
   from the `kiseki-pnfs-client:test` image. If mount fails, the wire
   fixes broke the kernel path — stop, don't apply terraform.
 - **Cluster is up + healthy**: `terraform -chdir=infra/gcp apply` ;
-  `gcloud compute ssh bench-ctrl -- 'curl -sf http://<storage-1>:9090/cluster/info'`
-  returns a leader + 3 shards.
+  `gcloud compute ssh kiseki-ctrl -- 'curl -sf http://<storage-1-ip>:9090/cluster/info'`
+  returns a leader and the shard count you provisioned (3 on the old
+  `compact` runs; 18 on the 2026-06-11 `default` run).
 
 ## Running one phase at a time
 
-SSH to `bench-ctrl`, then `cd` into the benchmarks dir and source the
-shared helpers:
+SSH to `kiseki-ctrl` (the bench controller VM), then `cd` into the
+benchmarks dir and source the shared helpers:
 
 ```bash
-gcloud compute ssh bench-ctrl --zone=europe-west1-b
+gcloud compute ssh kiseki-ctrl --zone=<your-zone>
 cd /opt/kiseki-bench
-source ./perf-common.sh
-discover_leader     # populates LEADER_*, ALL_STORAGE, CLIENT_ARRAY
+source ./perf-common.sh   # sets ALL_STORAGE, CLIENT_ARRAY, RESULTS (perf-common.sh:39-41,82)
+discover_leader           # sets LEADER_S3, LEADER_ID, LEADER_HOST (perf-common.sh:262-286)
 echo "leader=$LEADER_HOST"
 mkdir -p $RESULTS
 ```
@@ -117,7 +129,8 @@ for ip in $ALL_STORAGE; do
 done
 ```
 
-Expected: every node reports the same leader_id and same 3 shards.
+Expected: every node reports the same leader_id and the same shard set
+(the count you provisioned — not necessarily 3).
 Drift means a follower hasn't fully joined.
 
 ### Phase 3 — inter-node TCP bandwidth (iperf3 baseline)
@@ -132,7 +145,11 @@ for cip in "${CLIENT_ARRAY[@]}"; do
 done
 ```
 
-Expected: ~45 Gbps on Tier_1, ~10 Gbps elsewhere. **If iperf3 is below
+Expected: ~45 Gbps on Tier_1 (`compact`, measured 46.3 Gbps on
+2026-05-15). The `default` profile is below the Tier_1 floor; its
+per-node figure is unmeasured — `targets.md` uses ~21 Gbps and
+`perf-cluster.tf` comments ~23 Gbps — so record what you get rather than
+comparing to a fixed number. **If iperf3 is below
 expected, stop — kiseki throughput will be wire-bound and no other
 phase is interpretable.**
 
@@ -200,7 +217,7 @@ If "NO LAYOUT", pNFS fell back to MDS — record that and continue.
 ### Phase 5 — FUSE single-client (write/read/random/metadata)
 
 Single-client, ~5 min wall clock. F-1 risk minimal (single writer).
-Lift from perf-suite.sh lines 168–222.
+Lift from perf-suite.sh lines 168–228 (section `# 5.`).
 
 ### Phase 6 — S3 PUT latency (1 KB × 100)
 
@@ -215,12 +232,12 @@ done | python3 -c 'import sys; lats=sorted(float(l)*1000 for l in sys.stdin if l
 
 ### Phase 7 — S3 sequential write (single client, sweep object size)
 
-Single-client. Lift from perf-suite.sh lines 248–268.
+Single-client. Lift from perf-suite.sh lines 254–278 (section `# 7.`).
 
 ### Phase 8 — S3 read throughput
 
 Reads back the objects Phase 7 wrote. Lift from perf-suite.sh
-lines 274–289.
+lines 280–298 (section `# 8.`).
 
 ### Phase 9 — S3 parallel write (single namespace fan-out)
 
@@ -238,8 +255,11 @@ counters for the postmortem.
 
 ### Phase 11 — per-fan + `pif.*` decomposition (add this; it is the current binder's only attribution surface)
 
-The write path's two binders are `intent_fan_inner` (12.0 ms) and
-`composition_record` (13.5 ms). Nothing in phases 0–10 reads them.
+The write path's binder on the last measured GCP binary (2026-06-10) is
+the intent fan, `intent_fan_inner` (12.0 ms), nested inside the 13.5 ms
+`composition_record` span — one binder, not two
+([`2026-12-14-write-envelope-matrix.md`](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-12-14-write-envelope-matrix.md) §1).
+Nothing in phases 0–10 reads it.
 
 **Build requirement**: the `pif.*` sub-spans are behind the
 `hot-path-trace` cargo feature, **off by default**
@@ -250,7 +270,7 @@ server with `--features hot-path-trace`, or this phase returns empty.
 ```bash
 for ip in $ALL_STORAGE; do
   curl -sf "http://$ip:9090/metrics" | grep -E \
-    'kiseki_gateway_put_phase_duration|kiseki_hotpath_step_duration_seconds' \
+    'kiseki_gateway_put_phase_duration|kiseki_hotpath_step_duration_seconds|kiseki_intent_put_batch_size' \
     > "$RESULTS/fan-decomp-$ip.txt"
 done
 ```
@@ -258,24 +278,31 @@ done
 Read in this order:
 
 - `kiseki_gateway_put_phase_duration_seconds{phase=chunk_fan_inner|intent_fan_inner|parallel_fan_wall}`
-  — the real per-branch latencies. **Ignore
-  `phase=chunk_write|raft_commit|composition_record`**: those are
-  deliberately observed around the `try_join!` wall for dashboard
-  back-compat and all report the same mean by construction
-  (`crates/kiseki-gateway/src/mem_gateway.rs:3470-3553`).
+  — the real per-branch latencies. **Do not rank branches with
+  `phase=chunk_write|raft_commit|composition_record`**: `chunk_write`
+  and `raft_commit` are observed with the `try_join!` wall value itself
+  (`crates/kiseki-gateway/src/mem_gateway.rs:3553-3554`), and
+  `composition_record` is the outer function-level span that *encloses*
+  the fan (started `:3129`, observed `:3748`), so it reads the fan plus
+  ~1.5 ms of composition work.
 - `kiseki_hotpath_step_duration_seconds{step="pif.*"}` — splits
   `intent_fan_inner` into `enqueue_wait` / `flush_total` /
   `local_put` / `leader_first_hop` / `topup` / `rescue_fan`. This is
   the measurement the 2026-08-27 escalation names as the next pass.
 
 The paired A/B to run in the same session:
-`KISEKI_INTENT_FAN_BATCH_MAX=128` vs the default 16 — prepared on
-2026-06-10 and never run.
+`KISEKI_INTENT_FAN_BATCH_MAX=128` vs the default — prepared on
+2026-06-10 against the then-default 16 and never run. **The default has
+been 64 since `88d9d53f` (2026-06-11)**, and the cap only short-circuits
+the 500 µs flush timer: `run_flush_cycle` takes all pending intents, so
+the cap does not bound batch size
+(`crates/kiseki-log/src/intent_fan_coalescer.rs:586-605`). Capture
+`kiseki_intent_put_batch_size` alongside so the A/B can be read.
 
 **Do not sum the `pif.*` children naively.** `pif.total` and
 `pif.enqueue_wait` are observed per *intent*; `pif.flush_total`,
-`pif.local_put` and `pif.topup` per *batch* — at cap 16 they carry ~1/16
-the sample count. `pif.flush_total` also has an unspanned region (wire
+`pif.local_put` and `pif.topup` per *batch* — normalise by the observed
+`kiseki_intent_put_batch_size`, not by a fixed 1/cap. `pif.flush_total` also has an unspanned region (wire
 conversion, batch encode, peer/leader resolution) that exists only when
 `min_acks > 1`, and `pif.leader_first_hop` is not yet confirmed to emit
 on a real multi-node shard. See the 2026-12-13 amendment to
@@ -294,7 +321,7 @@ for cip in "${CLIENT_ARRAY[@]}"; do
 done
 
 # 2. Capture leader stack trace (gdb attached → log) — last resort
-gcloud compute ssh storage-1 --zone=europe-west1-b -- \
+gcloud compute ssh kiseki-storage-1 --zone=<your-zone> -- \
   'sudo gdb -batch -ex "thread apply all bt" -p $(pidof kiseki-server)' \
   > "$RESULTS/leader-stacks.txt"
 

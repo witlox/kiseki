@@ -7,25 +7,45 @@ files are immutable snapshots, this file moves with HEAD.
 
 > ## ⚠ This file's snapshots stop at 2026-05-28. They are not the latest.
 >
-> Re-checked 2026-12-13. The newest run in
-> [`specs/performance/`](../../specs/performance/INDEX.md) is
-> **2026-06-10**, and eleven runs landed between that date and the
-> "Latest snapshot" heading below. Current measured state, `default`
-> profile (6 × `c3-standard-22-lssd` + 3 × `c3-standard-22`,
-> europe-west1-b):
+> Re-checked 2026-12-15. The newest *GCP* run in
+> [`specs/performance/`](https://github.com/witlox/kiseki/blob/main/specs/performance/INDEX.md) is
+> **2026-06-10**; the newest records of any kind are local probes and an
+> envelope analysis dated 2026-12-13/14 (see the snapshot index below).
+> Last measured state on GCP, `default` profile (6 × `c3-standard-22-lssd`
+> + 3 × `c3-standard-22`, europe-west1-b). **These are the last measured
+> binaries, not HEAD:** at least 14 commits have touched the write-path
+> crates since `896433a`
+> (`git rev-list --count 896433a..HEAD -- crates/kiseki-{log,gateway,composition,raft}/src`,
+> 2026-12-15), and GH #256 records a ±20 % GCP day-to-day factor.
 >
 > | Op | Measured | Run |
 > |---|---:|---|
 > | native PUT 4 KiB (conn1 × 3) | **22 275 op/s** · p99 132 ms | 2026-06-10, main `41b23b5` |
 > | native GET (get-heavy conc16 × 3) | **296 808 op/s** · p99 ~240 µs | 2026-06-10, main `41b23b5` |
-> | 4 KB write IOPS, fresh / at 3.8 M objects | 27.9 k / 15.1 k op/s | 2026-06-11, main `896433a`, 18 shards |
-> | 4 KB read IOPS, settled | 275 k op/s | 2026-06-11, main `896433a` |
+> | native PUT reference cell, post-#256 fix | 23 666 op/s · p99 142 ms (60 s sustained 22 487) | 2026-06-11, main `896433a`, 18 shards — GH #256 comment, **no dated snapshot in `specs/performance/`** |
+> | 4 KB write IOPS, fresh / at 3.8 M objects | 27.9 k / 15.1 k op/s | 2026-06-11, main `896433a` — **source not located** in `specs/performance/` or GH #256; quote with that caveat |
+> | 4 KB read IOPS, settled | 275 k op/s (275 261, 0 errors) | 2026-06-11, main `896433a` — GH #256 comment |
 >
-> **Bulk bandwidth (S3 / NFS / pNFS / FUSE) has NOT been re-measured
-> since 2026-05-28** and everything below about it is May-era. The
-> current binders are `intent_fan_inner` ≡ `pif.total` **12.0 ms** and
-> `composition_record` **13.5 ms**; see
-> [`specs/escalations/2026-08-27-write-path-to-half-read.md`](../../specs/escalations/2026-08-27-write-path-to-half-read.md).
+> **Bulk bandwidth (S3 / NFS / pNFS / FUSE) has not been re-measured
+> since May 2026** — the newest bulk cell is NFSv4.2 write **11.7 MiB/s**
+> on 2026-05-29 ([`2026-05-29-gcp-137-matrix.md`](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-05-29-gcp-137-matrix.md)),
+> and everything below about bulk is May-era.
+>
+> **Write-path binder (2026-06-10 binary `41b23b5`):** one, not two. The
+> intent fan (`intent_fan_inner` ≡ `pif.total`, **12.0 ms**) is nested
+> *inside* `composition_record` (**13.5 ms** outer span), so
+> composition-specific work is ~1.5 ms and `12.0 + 13.5` double-counts the
+> fan — see
+> [`2026-12-14-write-envelope-matrix.md`](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-12-14-write-envelope-matrix.md) §1,
+> which retracts the "two binders" reading in
+> [`specs/escalations/2026-08-27-write-path-to-half-read.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-08-27-write-path-to-half-read.md) §4.
+> That binary also predates P4 (`3e02fec`) and the pipelined committer.
+>
+> **Scaling, as shipped:** every node is a voter in every shard (RF = N,
+> `crates/kiseki-log/src/raft_shard_store.rs:1062`), so aggregate write
+> throughput is modelled as constant in node count — see
+> [`specs/escalations/2026-12-13-cluster-idle-under-full-load-rf-n.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-13-cluster-idle-under-full-load-rf-n.md).
+> Whether RF = N is deliberate is an open architect question.
 
 > **Gap + plan:** [`roadmap.md`](roadmap.md) is the gap-analysis layer —
 > where each protocol sits vs [`targets.md`](targets.md) on the 6-node
@@ -67,16 +87,20 @@ files are immutable snapshots, this file moves with HEAD.
 > (`committer_pipeline.rs:99`), so it is **ON in every build since**.
 > `KISEKI_COMMITTER_PIPELINE_DEPTH=0` opts back into the legacy serial drain.
 >
-> So the two figures quoted as the current write-path binders —
-> `intent_fan_inner` **12.0 ms** and `composition_record` **13.5 ms** — are
-> both pre-fix by one day.
+> So the write-path binder measured on 2026-06-10 — the intent fan,
+> **12.0 ms**, nested inside the 13.5 ms `composition_record` span (one
+> binder, not two; see the banner above) — is pre-fix by one day.
 >
 > **A local 3-node probe has since measured the fix**
-> ([`2026-12-13`](../../specs/performance/2026-12-13-local-3node-committer-probe.md)):
-> pipelining is worth **+42 % at depth 2 and +73 % at depth 3** on the full
-> drain path (30.7k → 43.7k → 53.3k intents/s/shard). That is a loopback
-> number on three co-located nodes, so it bounds the non-networked floor
-> only — it does not give a post-fix `pif.total`.
+> ([`2026-12-13`](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-12-13-local-3node-committer-probe.md)):
+> pipelining is worth **+42 % at depth 2** on the full drain path
+> (30.7k → 43.7k intents/s/shard), which is what the default takes. The
+> probe's further +73 % at depth 3 is **an artifact of its pre-built
+> saturating backlog** — corrected in the same record (§"Correction"):
+> depth 3 measured flat on the production-drain A/B, which is why the
+> default is 2. That is a loopback number on three co-located nodes, so
+> it bounds the non-networked floor only — it does not give a post-fix
+> `pif.total`.
 >
 > **Why that specifically matters for the intent fan.** The `pif.*`
 > decomposition exports and partitions cleanly (verified 2026-12-13,
@@ -85,14 +109,18 @@ files are immutable snapshots, this file moves with HEAD.
 > ~80 %. `enqueue_wait` is time waiting for the flusher to take the batch —
 > i.e. queue wait behind the committer drain, whose round the 2026-06-10 GCP
 > run measured at **449 ms** per ~608-intent batch, serial. Pipelining is
-> precisely the fix for that wait, measured locally at **+33 % (depth 2)** to
-> **+47 %** on the full drain path, and the header of
-> `committer_pipeline.rs` argues the GCP lift is strictly larger because
-> those rounds are latency-dominated rather than CPU-bound.
+> precisely the fix for that wait (June 2026 local measurement: +33 % at
+> depth 2 on raw rounds, +47 % on the drain path; 2026-12-13: +42 % on the
+> drain path), and the header of `committer_pipeline.rs` argues the GCP
+> lift is strictly larger because those rounds are latency-dominated
+> rather than CPU-bound.
 >
-> **This cannot be closed locally.** The 449 ms is replication RTT +
-> follower fsync + apply queue; the same 608-intent round costs 4.29 ms on
-> 3-node loopback release, ~105× less. Only a GCP run (`infra/gcp`,
+> **This cannot be closed locally.** ~424 ms of the 449 ms round is
+> **unexplained**: the record has ruled out CPU, memory, fsync physics,
+> shard fan-out and the protocol chain
+> ([RF = N escalation](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-13-cluster-idle-under-full-load-rf-n.md)
+> §5 and its 2026-12-13 update). The same 608-intent round costs 4.29 ms
+> on 3-node loopback release, ~105× less. Only a GCP run (`infra/gcp`,
 > `default` profile) settles it. Until then treat every write-path binder
 > here as **pre-fix and unverified**, not as current state.
 
@@ -184,7 +212,11 @@ blocker.** Kept as the record of what the 2026-05-15 run surfaced:
 - β #48 307 routing to follower · γ #46 admin-tier Bearer-token
   enforcement — dispositions not re-checked for this audit.
 - **The real current gap is bulk bandwidth**: S3 / NFSv4 / pNFS / FUSE
-  throughput has no measurement newer than 2026-05-28.
+  throughput has no measurement newer than May 2026 (newest cell:
+  NFSv4.2 write 11.7 MiB/s, 2026-05-29). Per
+  [`2026-12-14-write-envelope-matrix.md`](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-12-14-write-envelope-matrix.md),
+  6-node bulk aggregate has never been measured; the largest aggregate in
+  the record is 1.71 GB/s on 3 nodes.
 
 ## Snapshot index
 
@@ -195,11 +227,14 @@ Latest few:
 > This table was five months out of date until 2026-12-13 — it ended at
 > 2026-05-15 while seventeen newer snapshots existed. The authoritative
 > list is [`specs/performance/INDEX.md`](https://github.com/witlox/kiseki/blob/main/specs/performance/INDEX.md);
-> the rows below are the latest few as of 2026-12-13.
+> the rows below are the latest few as of 2026-12-15.
 
 | Date | Snapshot | One-liner |
 |---|---|---|
-| 2026-06-10 | [GCP P1/P2/P3 validation (#224)](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-06-10-gcp-p123-validation.md) | **Current reference run.** PUT ceiling 22.3 k op/s (cold ≡ warm, decay gone, p99 357→132 ms), GET 296.8 k. Ack wall is now entirely the intent fan: `pif.total` 12.0 ms + `composition_record` 13.5 ms. |
+| 2026-12-14 | [Write envelope matrix + binder correction](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-12-14-write-envelope-matrix.md) | Envelope math, not a run. The "two binders" are **one, nested**: `composition_record` (13.5 ms) encloses the 12.0 ms fan; composition-specific work ~1.5 ms. 6-node bulk aggregate never measured. |
+| 2026-12-14 | [Local 3-node W6 sweep, void twice](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-12-14-local-3node-raft-fsync-void.md) | No perf conclusion: a byte-identical control arm swung 2.19×. One consumer QLC SSD under three nodes — local write numbers do not characterise kiseki. |
+| 2026-12-13 | [Local 3-node committer-round probe](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-12-13-local-3node-committer-probe.md) | Probe, no protocol op/s. Pipelined drain +42 % at depth 2 (the default); ~0.28 cores busy, ~72 % off-CPU under load. |
+| 2026-06-10 | [GCP P1/P2/P3 validation (#224)](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-06-10-gcp-p123-validation.md) | **Last GCP reference run.** PUT ceiling 22.3 k op/s (cold ≡ warm, decay gone, p99 357→132 ms), GET 296.8 k. Ack wall is the intent fan, `pif.total` 12.0 ms, nested inside the 13.5 ms `composition_record` span (the snapshot's "12.0 + 13.5" reading is retracted by the 2026-12-14 matrix). |
 | 2026-06-10 | [GCP group-commit saturation sweep](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-06-10-gcp-group-commit-sweep.md) | First honest saturation matrix (dedup-proof bench): 12.7 k warm / 14.5 k cold @ conc64/conn1. conn=4/8 pools LOSE ~40 % vs one multiplexed conn. Surfaced #220. |
 | 2026-06-04 | [GCP slice-4 realistic mount shape](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-06-04-gcp-slice4-realistic.md) | conn=1 sustains 61 % of conn=16 PUT (was 31 %). The idealised "35× short" framing was misleading — PUT was at the physics-derived ceiling for a synchronous-commit architecture. |
 | 2026-06-02 | [GCP W12 intent-fan coalescing](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-06-02-gcp-w12-intent-fan-coalescing.md) | +9 % PUT against a predicted 2–3×. |
@@ -234,6 +269,20 @@ bash crates/kiseki-profile/run-all.sh
 bash crates/kiseki-profile/resume.sh
 ```
 
+Before running, note three things about these scripts (checked 2026-12-15):
+
+- **This is a profiling matrix, not a performance matrix.** `run-all.sh`
+  drives the pprof- and dhat-enabled servers; the 2026-12-14 escalation
+  measured the attached pprof guard as a ~5× throughput confound
+  ([`2026-12-14-raft-flush-interval-is-inert-in-multi-node.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-14-raft-flush-interval-is-inert-in-multi-node.md)
+  §7 item 2). Treat any op/s it prints as a profiling number.
+- **Binary paths default to one maintainer's checkout** (`run-all.sh:24-26`,
+  `resume.sh:17-19`). Set `PROFILE_BIN`, `SERVER_PPROF_BIN` and
+  `SERVER_DHAT_BIN` to your own build outputs.
+- **Server data dirs default to a tempdir**, usually tmpfs, where fsync is
+  close to free (`run-all.sh:9-14`). Export `KISEKI_PROFILE_DATA_ROOT` on a
+  real disk for anything durability-related.
+
 ### Multi-node on GCP
 
 Set your GCP project ID once:
@@ -248,10 +297,9 @@ Put the rest in `infra/gcp/perf.auto.tfvars` (gitignored — never commit it):
 project_id  = "<your-gcp-project>"
 region      = "europe-west1"     # required for transport (c3-standard-88-lssd unavailable in west6)
 zone        = "europe-west1-b"
-profile     = "compact"          # or "default", "transport", "gpu"
-                                 # ("default" was blocked by GH #38 — closed
-                                 #  2026-05-15; it is the profile every run
-                                 #  from 2026-05-27 onward used)
+profile     = "default"          # or "compact", "transport", "gpu"
+                                 # ("default" is the terraform default and the
+                                 #  profile every run from 2026-05-27 onward used)
 release_tag = "v2026.43.759"     # pulls tarballs from GitHub releases
                                  # (the 2026-05-15 release — pin the commit
                                  #  you are actually testing, not this tag)
@@ -267,9 +315,16 @@ terraform apply -auto-approve
 # Drive each phase manually rather than running the full suite at
 # once — that way you stop at the first error instead of carrying
 # on for several minutes through 500-class failures.
-bash .gcp-build/ssh-helper.sh kiseki-ctrl
+gcloud compute ssh kiseki-ctrl --zone=<your-zone>
 # on ctrl: source /etc/kiseki-bench.env, then run individual sections
 ```
+
+> **`.gcp-build/` is gitignored** (`.gitignore:76`). The `ssh-helper.sh`
+> and `build.sh` scripts this page used to reference live only in one
+> maintainer's working tree and carry that maintainer's project and key
+> settings; they are not part of the repository. The VM names above come
+> from `infra/gcp/perf-cluster.tf` (`kiseki-ctrl`, `kiseki-storage-N`,
+> `kiseki-client-N`).
 
 Tear down when done — `c3-standard-44-lssd` is ~€10/hr; `c3-standard-88-lssd` is ~€22-30/hr:
 
@@ -280,7 +335,9 @@ terraform destroy -auto-approve
 **Testing unreleased binaries**: build in a rocky9 container, push to your own
 GCS staging bucket, and override `binary_url_base` in your tfvars to point at
 it. The boot scripts append `/kiseki-{server,client}-<arch>.tar.gz` to whatever
-URL you set.
+URL you set. The build command below assumes a `.gcp-build/build.sh` that
+**is not in the repository** (gitignored, see above); you need your own
+rocky9 build script producing those tarballs.
 
 ```bash
 docker run --rm \

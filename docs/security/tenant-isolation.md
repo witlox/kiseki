@@ -1,8 +1,21 @@
 # Tenant Isolation
 
-Tenant isolation is a foundational invariant of Kiseki. Tenants are
-fully isolated with no cross-tenant data access, no delegation tokens,
-and no cross-tenant key sharing (I-T1).
+Tenant isolation is a foundational invariant of Kiseki: no cross-tenant
+data access, no delegation tokens, and no cross-tenant key sharing
+(I-T1). It is clause (I) of
+[The Correctness Theorem](../architecture/theorem.md), and the theorem
+states it precisely: isolation holds **modulo a declared
+declassification** (D12) — what other tenants may learn is the length
+of each plaintext and, for tenants on default dedup, its chunk ID, which
+lets anyone holding a candidate plaintext confirm that it is stored. A
+tenant that cannot accept that opts out of cross-tenant dedup (below).
+
+Several mechanisms this page describes are specified and not enforced
+by the shipped server; each is marked, and they are collected in
+[the escalation for shipped surfaces](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
+In particular, S3 requests are not authenticated (escalation #1), so
+the S3 surface attributes every request to the bootstrap tenant and
+provides no isolation between tenants today.
 
 ---
 
@@ -25,10 +38,10 @@ Organization (billing, admin, master key authority)
 
 | Property | Guarantee | Invariant |
 |----------|-----------|-----------|
-| Data access | No cross-tenant data access | I-T1 |
+| Data access | No cross-tenant data access, modulo D12 | I-T1 |
 | Key material | Per-tenant encryption keys, never shared | I-T3, I-K3 |
-| Resource consumption | Bounded by quotas at org and workload levels | I-T2 |
-| Audit visibility | Tenant sees only their own events | I-A2 |
+| Resource consumption | Bounded by quotas at org and workload levels. **Not enforced:** no write path calls the quota check (`check_quota_consumption` has no caller) | I-T2 |
+| Audit visibility | Tenant sees only their own events. The shipped audit log is in memory and lost on restart (escalation #4) | I-A2 |
 | Metrics | Tenant-anonymous for cluster admin | ADR-015 |
 | Admin access | Zero-trust: cluster admin cannot access tenant data without approval | I-T4 |
 
@@ -52,20 +65,26 @@ derivation parameters for that tenant's data.
 
 ### Key storage isolation
 
-When using the internal KMS provider (default), tenant KEKs are stored
-in a separate Raft group from system master keys (I-K19). Compromise
-of one group does not expose the other.
+Specified: with the internal KMS provider (default), tenant KEKs are
+stored in a separate Raft group from system master keys (I-K19), so
+compromise of one group does not expose the other. With an external
+KMS provider, tenant key material is managed entirely outside Kiseki's
+storage, under the tenant's own operational control.
 
-When using external KMS providers (Vault, KMIP, AWS KMS, PKCS#11),
-tenant key material is managed entirely outside of Kiseki's storage,
-under the tenant's own operational control.
+Shipped: the `TenantKmsProvider` implementations that exist — Internal,
+Vault, AWS KMS, GCP KMS, Azure Key Vault — are each constructed only in
+tests; KMIP and PKCS#11 do not exist. The server keeps keys in a
+per-node `PersistentKeyStore`, bootstrapped (per the code's own comment)
+"with a fixed key"; the Raft-backed key store is not wired (escalation
+#5). The two-group separation of I-K19 is therefore not in effect.
 
 ---
 
-## HMAC-keyed chunk IDs for opted-out tenants
+## Keyed chunk IDs for opted-out tenants
 
 By default, chunk IDs are derived from plaintext content:
-`chunk_id = SHA-256(plaintext)`. This enables cross-tenant
+`chunk_id = BLAKE3(plaintext)` (SHA-256 with `KISEKI_CHUNK_HASH=sha256`).
+This enables cross-tenant
 deduplication: identical data stored by different tenants produces the
 same chunk ID and shares storage.
 
@@ -73,9 +92,14 @@ Tenants that require stronger isolation can opt out of cross-tenant
 dedup (I-X2, I-K10):
 
 ```
-Default:     chunk_id = SHA-256(plaintext)
-Opted-out:   chunk_id = HMAC-SHA256(plaintext, tenant_key)
+                 BLAKE3 mode (default)              SHA-256 mode
+Default:     BLAKE3(plaintext)                  SHA-256(plaintext)
+Opted-out:   BLAKE3 keyed_hash(tenant-derived    HMAC-SHA256(plaintext, tenant_key)
+                key, plaintext)
 ```
+
+The default row is the D12 declassification: equal plaintexts give equal
+chunk IDs across tenants.
 
 ### What opt-out provides
 
@@ -102,8 +126,10 @@ Opt-out is recommended for tenants with:
 
 ## Audit log scoping
 
-The audit log is append-only, immutable, and system-wide (I-A1). Audit
-visibility is strictly scoped:
+Specified: the audit log is append-only, immutable, durable and
+system-wide (I-A1). **Not enforced:** the shipped log is in memory and
+lost on restart (escalation #4). Audit visibility is specified to be
+strictly scoped:
 
 ### Tenant audit export (I-A2)
 
@@ -165,14 +191,24 @@ The client-side cache maintains strict per-tenant isolation:
   - **Per-process directory**: No cross-process sharing.
 - Concurrent same-tenant processes have independent pools. There is no
   cross-process cache sharing.
-- Orphaned pools (no live flock holder) are scavenged on startup or by
-  `kiseki-cache-scrub`.
+- Specified: orphaned pools (no live flock holder) are scavenged on
+  startup or by `kiseki-cache-scrub` (I-CC8). **Not wired:** the scrub
+  functions have no caller and no `kiseki-cache-scrub` binary exists, so
+  a pool left by a crashed process stays on disk.
 - On eviction or cache wipe, L2 entries are overwritten with zeros
   before unlink (I-CC2).
 
 ### Crypto-shred cache wipe (I-CC12)
 
-When a crypto-shred event is detected for a tenant:
+> **Specified, not wired.** Crypto-shred has no production caller
+> (escalation #6), and on the client the key-health wipe
+> (`check_key_health_and_wipe`) is called only by tests. The gateway's
+> decrypt cache is not wiped after a shred either
+> ([escalation 2026-12-13](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-13-comments-that-claim-wiring-that-does-not-exist.md),
+> ADR-057 R4). Theorem corollary C2 says shred holds for caches only
+> because of this wipe; see [Client-Side Cache](../architecture/client-cache.md).
+
+Specified: when a crypto-shred event is detected for a tenant:
 
 1. All cached plaintext for that tenant is wiped from L1 and L2.
 2. L1 entries: `Zeroizing<Vec<u8>>` ensures memory-level erasure.
@@ -200,13 +236,22 @@ part of the compute node security policy.
 
 ### Data fabric
 
-All data-fabric traffic is mTLS-encrypted. Tenant identity is extracted
-from the client certificate and validated on every RPC.
+Specified: all data-fabric traffic is mTLS-encrypted, and tenant
+identity is extracted from the client certificate and validated on
+every RPC. Shipped: TLS is on only when `KISEKI_CA_PATH`,
+`KISEKI_CERT_PATH` and `KISEKI_KEY_PATH` are set; Raft is plaintext and
+unauthenticated (escalation #3); and the FUSE client connects over
+plaintext TCP. See
+[Security model — encryption in transit](model.md#encryption-in-transit).
 
 ### Management network
 
-The management network (control plane, admin API) is separate from the
-data fabric. Cluster admin access requires admin-OU certificates.
+Specified: the management network (control plane, admin API) is
+separate from the data fabric, and cluster admin access requires
+admin-OU certificates. Shipped: ControlService is mounted on the
+data-path gRPC port, and its admin check trusts a caller-supplied
+metadata key, defaulting to admin when it is absent (see
+[Authentication — gRPC role-based authorization](authentication.md#grpc-role-based-authorization)).
 
 ### Tenant VLAN
 
@@ -248,15 +293,17 @@ cluster-internal pool IDs:
 
 ## Compliance support
 
-Kiseki's tenant isolation model supports the following compliance
-regimes:
+Kiseki's tenant isolation model is designed to support the following
+compliance regimes. The right-hand column marks which supporting
+mechanisms the shipped server does not yet provide; a deployment cannot
+rely on those for compliance today.
 
-| Regime | Relevant guarantees |
-|--------|-------------------|
-| HIPAA | Per-tenant encryption, audit export for Section 164.312, crypto-shred, bounded staleness (2s floor). |
-| SOC 2 | Audit log immutability, access control separation, key management lifecycle. |
-| GDPR | Crypto-shred as right-to-erasure mechanism, data isolation by design. |
-| ITAR | HMAC-keyed chunk IDs (no cross-tenant correlation), dedicated tenant KMS. |
+| Regime | Relevant guarantees (specified) | Not enforced today |
+|--------|-------------------|---|
+| HIPAA | Per-tenant encryption, audit export for Section 164.312, crypto-shred, bounded staleness (2s floor). | Durable audit (#4); crypto-shred (#6) |
+| SOC 2 | Audit log immutability, access control separation, key management lifecycle. | Durable audit (#4); ControlService admin check (above); key rotation monitor not wired |
+| GDPR | Crypto-shred as right-to-erasure mechanism, data isolation by design. | Crypto-shred has no production caller (#6) |
+| ITAR | Keyed chunk IDs (no cross-tenant correlation), dedicated tenant KMS. | External KMS providers are constructed only in tests |
 
 Compliance tags attach at any level of the tenant hierarchy
 (organization, project, workload) and inherit downward. Tags may impose

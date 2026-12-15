@@ -7,22 +7,45 @@ fsync to a periodic background flush, which means a power loss can
 discard writes that the application has already seen succeed.
 
 **Production target is 10-100+ nodes** with Replication-3 or EC-4+2 (or
-larger codes). At that scale Raft replication + the under-replication
-scrub recover any per-node loss window automatically — the group-commit
-flags are a pure throughput win with no operator-visible durability
-cost. The single-node and 3-node configurations documented below are
+larger codes). At that scale Raft replication and the under-replication
+scrub shrink the per-node loss window, but they do not remove it:
+a correlated power loss across every node holding a write inside its
+flush window loses that write (I-L5; the failure model is stated in
+[the theorem](../architecture/theorem.md), axiom Ax-F4). The group-commit
+flags trade a bounded loss window for throughput; they are not free.
+The single-node and 3-node configurations documented below are
 dev / smoke-test setups; they tolerate the group-commit loss window
 because they don't carry production data, not because anyone has
 designed them to be safe under power loss.
+
+> **Warning — group commit is the default.** With no env vars set,
+> chunk data, inline small objects and (multi-node) intents are
+> flushed every 100 ms, not per write. An unclean power loss can drop
+> up to ~100 ms of writes the application already saw succeed, unless
+> the write path you use really forces durability (see
+> [fsync(2) semantics](#fsync2-semantics) — several do not today).
+
+> **Warning — data outside `KISEKI_DATA_DIR`.** The ADR-049 tier resolver
+> can place the inline small-object, intent, composition and chunk-metadata
+> stores on a mount other than `KISEKI_DATA_DIR`. When the server runs as
+> root on a host whose root filesystem is NVMe or SSD, that mount can be
+> `/` — in docker compose, the container's writable layer, which is
+> discarded on redeploy. Acknowledged inline data has been lost this way.
+> ADR-049 rev 7 requires tier paths to lie on persistent storage;
+> **specified, not built** — see
+> [`2026-12-12-adr049-tier-resolver-picks-unusable-mounts.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-12-adr049-tier-resolver-picks-unusable-mounts.md).
+> Run the server as a non-root user, or check
+> `$KISEKI_DATA_DIR/kiseki-tier-paths.json` after first boot.
 
 ## Where each flag opens a loss window
 
 A single write touches four durable stores. Each group-commit flag
 converts one of them from fsync-per-write to a periodic flush, which is
-exactly where that store's loss window comes from. `fsync(2)` is the
-override: it drives `gateway.fsync_pending()`, which forces every
-windowed store to commit before the call returns — so an application
-that flushes explicitly is never exposed, whatever the flags say.
+exactly where that store's loss window comes from. `fsync(2)` is meant
+to be the override: it should drive `gateway.fsync_pending()`, which
+forces every windowed store to commit before the call returns. That is
+**specified, not enforced** for NFS and remote FUSE clients today — see
+[fsync(2) semantics](#fsync2-semantics).
 
 ```mermaid
 flowchart LR
@@ -59,7 +82,11 @@ flowchart LR
 
 *Teal is data, amber is the metadata spine. Everything inside the upper
 box can lose up to its flush interval on unclean power loss; everything
-in the lower box is durable per write until you set its flag.*
+in the lower box is durable per write until you set its flag.
+`RAFT_FLUSH_INTERVAL_MS` is read only on single-node deployments; on a
+cluster the Raft log is not driven by it at all. The dotted `fsync(2)`
+arrow is the design — which client paths reach it today is listed under
+[fsync(2) semantics](#fsync2-semantics).*
 
 Two consequences worth internalising before you touch a flag:
 
@@ -76,22 +103,30 @@ Two consequences worth internalising before you touch a flag:
 
 ## Default behavior
 
-With **no env vars set**, Kiseki provides the following durability
-guarantees:
+With **no env vars set** (and `KISEKI_DATA_DIR` set — without it every
+store is in memory and nothing survives a restart; see
+[configuration](../admin/configuration.md#storage)), the shipped
+behaviour is:
 
-| Operation | Durability |
-|-----------|------------|
-| `gateway.write()` returns | composition row + chunk fragments are on disk (fsync per write) |
-| `gateway.delete()` returns | tombstone is on disk |
-| FUSE / NFS `close(2)` | best-effort flush — POSIX permits losing writes that weren't `fsync`'d |
-| FUSE / NFS `fsync(2)` | data is on disk before the call returns |
-| Process crash / SIGKILL | no loss — kernel still owns the dirty pages |
-| Power loss / kernel panic | no loss — every accepted write was fsynced |
+| Store | Default | Code |
+|-------|---------|------|
+| Chunk store | group commit, 100 ms (always on) | `runtime.rs`, `KISEKI_CHUNK_FLUSH_INTERVAL_MS` `.unwrap_or(100)` |
+| Inline small-object store | group commit, 100 ms | `KISEKI_SMALL_OBJECT_FLUSH_INTERVAL_MS` `.unwrap_or(100)` |
+| Per-shard intent store (multi-node) | group commit, 100 ms | `raft_shard_store.rs` `DEFAULT_INTENT_FLUSH_INTERVAL_MS = 100` |
+| Composition store | fsync per write | `KISEKI_COMPOSITION_FLUSH_INTERVAL_MS` unset |
+| Raft log, single-node | fsync per write | `KISEKI_RAFT_FLUSH_INTERVAL_MS` unset |
 
-This is the conservative configuration. It is also the slowest. The
-local single-node FUSE put-heavy benchmark hits ~2 800 op/s under this
-mode (May 2026 matrix). Group commit moves the ceiling to ~10 000+
-op/s in exchange for a bounded loss window.
+| Event | Effect |
+|-------|--------|
+| Process crash / SIGKILL | no loss — the kernel still owns the dirty pages |
+| Power loss / kernel panic | up to ~100 ms of chunk, inline and intent writes on that node that were accepted but not yet flushed |
+
+Do not read this as "per-write fsync by default": three of the five
+stores are windowed out of the box. The "fsync per write" rows are the
+conservative half; setting `KISEKI_COMPOSITION_FLUSH_INTERVAL_MS` makes
+the composition store windowed too. The local single-node FUSE
+put-heavy benchmark hit ~2 800 op/s with the composition store at
+per-write fsync and ~10 000+ op/s with it windowed (May 2026 matrix).
 
 ---
 
@@ -99,7 +134,7 @@ op/s in exchange for a bounded loss window.
 
 > Looking for `KISEKI_DISABLE_PNFS_LAYOUT`? It's a perf-correctness
 > knob (NFSv4.1 fast-path workaround), not a durability knob —
-> documented in [`performance.md`](performance.md#kiseki_disable_pnfs_layout-force-mds-only-nfsv4).
+> documented in [`performance.md`](performance.md#kiseki_disable_pnfs_layout-deprecated--leave-unset).
 
 
 ### `KISEKI_CHUNK_FLUSH_INTERVAL_MS` (chunk-store flush interval)
@@ -108,7 +143,7 @@ op/s in exchange for a bounded loss window.
 |---|---|
 | Default interval | `100` ms |
 | Group commit | **always on** when `KISEKI_DATA_DIR` is set (since `681de37`) |
-| Disable group commit | not exposed — would require code change to `set_sync_per_write(true)` |
+| Disable group commit | not exposed — would require code change to `set_sync_per_write(true)`. Do **not** set `0`: unlike the small-object and intent knobs, `0` is not an opt-out here and is reported to reach `tokio::time::interval(0)`, which panics (not run; [escalation §2](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md)) |
 | Recommended for production | default (`100` ms) |
 | Recommended for perf bench | default |
 
@@ -185,7 +220,9 @@ un-flushed inline puts.
 | Recommended for production | default (`100` ms) |
 | Recommended for perf bench | default |
 
-ADR-047's decoupled write ack records every PUT in a per-shard
+ADR-047's decoupled write ack — which applies to the S3 and native
+surfaces only (`WriteSurface::is_async_ack_eligible`); NFS and FUSE
+writes stay synchronous — records every such PUT in a per-shard
 durable intent store and fans it to `min_acks` peers before acking.
 Until #212 every coalesced intent batch paid a full fsync on the
 producer AND on each fanned peer — stricter than the spec: ADR-047
@@ -225,8 +262,10 @@ When set, the composition store is opened with
 returns after its WAL append (`PersistMode::Buffer`) instead of
 fsyncing. A periodic task calls `flush()` every N ms, forcing the WAL
 to disk with `PersistMode::SyncAll`. The gateway's `fsync_pending`
-hook is handed the same flusher (`runtime.rs:2070`), so FUSE / NFS
-`fsync(2)` callers are POSIX-compliant.
+hook is handed the same flusher (`runtime.rs`, the
+`KISEKI_COMPOSITION_FLUSH_INTERVAL_MS` block) — but see
+[fsync(2) semantics](#fsync2-semantics) for which client paths actually
+reach that hook today.
 
 This was added to fix the FUSE p99 = 160 ms tail observed in the
 May 2026 single-node matrix — root cause was per-write composition
@@ -250,16 +289,24 @@ to applications.
 
 ---
 
-### `KISEKI_RAFT_FLUSH_INTERVAL_MS` (Raft log group commit)
+### `KISEKI_RAFT_FLUSH_INTERVAL_MS` (Raft log group commit — single-node only)
+
+> **This knob has no effect on any cluster of 2+ nodes.** It is read
+> only on the single-node log-store path (`runtime.rs`, the
+> `else if let Some(ref dir) = cfg.data_dir` arm). Whenever
+> `KISEKI_NODE_ID > 0` and `KISEKI_RAFT_PEERS` lists more than one peer,
+> the node builds `RaftShardStore` instead, and the value is never read:
+> it neither widens the loss window nor raises throughput. See
+> [`2026-12-14-raft-flush-interval-is-inert-in-multi-node.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-14-raft-flush-interval-is-inert-in-multi-node.md).
 
 | Aspect | Value |
 |---|---|
 | Default | unset (per-write fsync via `PersistMode::SyncAll`) |
-| Recommended value when set | `100` ms |
-| Recommended for production | `100` (multi-node Raft re-replicates the loss window) |
-| Recommended for perf bench | `100` |
+| Applies to | single-node deployments only |
+| Recommended for production (multi-node) | leave unset — it is ignored |
+| Recommended for single-node perf bench | `100` |
 
-When set, the Raft log (`kiseki-log::persistent_store::PersistentShardStore`)
+When set on a single-node deployment, the Raft log (`kiseki-log::persistent_store::PersistentShardStore`)
 opens via the `open_eventual` constructor — every log append commits
 with `PersistMode::Buffer` (queues in the WAL, no fsync) and a
 periodic background task drives one `PersistMode::SyncAll` every
@@ -272,20 +319,12 @@ shape to the chunk + composition group-commit flags above; landed
 in `d5c56ad` (perf: eventual durability for FjallLogStore via
 flush interval).
 
-**Loss window on power loss:** up to N ms of Raft log entries
-that the leader accepted but hadn't yet flushed. Followers may have
-seen those entries via AppendEntries replication and persisted them;
-quorum durability still holds at the cluster level even when the
-leader's local copy is briefly behind disk.
+**Loss window on power loss (single-node):** up to N ms of Raft log
+entries that were accepted but not yet flushed. With no peers there is
+nothing to recover them from — single-node group commit moves writes
+the application already saw succeed into the loss window. Dev only.
 
-**Multi-node mitigation:** Raft replication itself is the answer.
-On restart, a node that lost the last 100 ms of its log catches up
-from peers via the standard append-entries / install-snapshot
-machinery before it can vote or serve reads. Production is safe.
-
-**Single-node:** dev only. Same caveat as the chunk + composition
-flags — single-node group commit moves writes the application
-already saw succeed into the loss window.
+**Multi-node:** not applicable — the knob is not read (see above).
 
 ---
 
@@ -316,7 +355,7 @@ turn off only when measuring against a sub-µs baseline.
 
 | Aspect | Value |
 |---|---|
-| Default | `5` |
+| Default | `100` (`DEFAULT_TRANSIENT_RETRY_THRESHOLD`, `kiseki-composition/src/hydrator.rs`) |
 | Range | any non-negative integer |
 | Recommended for production | default |
 
@@ -324,8 +363,9 @@ Number of retries before the hydrator declares a delta `stuck` and
 halts. Lower values fail faster on a malformed delta; higher values
 absorb more transient failures. **Does not affect durability of
 already-applied deltas** — only how aggressively the hydrator gives
-up on a problematic one. A `stuck` hydrator surfaces via the
-`kiseki_composition_hydrator_halted` gauge.
+up on a problematic one. A halted hydrator surfaces as the
+`composition_hydrator_halted` field of the dashboard JSON
+(`/ui/api/...`); there is no Prometheus gauge of that name.
 
 ---
 
@@ -361,6 +401,11 @@ which is the opposite direction.
 | Cost when on | one keyspace read per append, on the hot metadata path |
 | On detection | the append is **refused** with `AlreadyExists`; the existing record is never overwritten |
 
+**Single-node only.** The variable is read by
+`kiseki-log::persistent_store::PersistentShardStore`, which is the
+single-node log store; multi-node clusters use `RaftShardStore` and
+never read it — the same shape as `KISEKI_RAFT_FLUSH_INTERVAL_MS`.
+
 When enabled, verifies the shard's log holds no record at the sequence
 about to be written. It exists to catch a regression in per-shard log
 keying — the defect fixed in ADR-022 rev-6, where every shard shared one
@@ -391,61 +436,63 @@ POSIX defines `close(2)` and `fsync(2)` differently:
 - **`fsync(2)`**: blocks until all of this file's data and metadata
   is on stable storage.
 
-Kiseki's FUSE driver follows POSIX:
+**The design** (specified): `fsync(2)` drives `gateway.fsync_pending()`,
+which runs every registered server-side fsync hook (composition store +
+chunk-store device + small-object store + per-shard intent stores, #212)
+and returns only once data is durable.
 
-- `FUSE_FLUSH` (called on `close(2)`) drains the dirty buffer through
-  the gateway but does **not** force fsync on the backing stores.
-  Group commit's bounded loss window applies.
-- `FUSE_FSYNC` (called on `fsync(2)`) drains the dirty buffer **and**
-  drives `gateway.fsync_pending()` — every registered fsync hook
-  runs (composition store + chunk-store device + small-object store
-  + per-shard intent stores, #212). The call only returns once data
-  is durable.
+**What ships** — verified 2026-12-15:
 
-Apps that need durability must call `fsync(2)` after critical writes.
-This matches the contract of every other Linux filesystem (ext4,
-btrfs, XFS); apps that rely on `close(2)` for durability are buggy
-even on those filesystems.
+| Client path | `close(2)` | `fsync(2)` / COMMIT |
+|---|---|---|
+| FUSE (`kiseki-client mount`) against a server | drains the dirty buffer through the gateway; group-commit window applies | calls the client gateway's `fsync_pending()`. None of the client's remote gateways (`NativeRemoteGateway`, `RemoteHttpGateway`, `Nfs4Client`) override it, so it is the trait default `Ok(())` (`kiseki-gateway/src/ops.rs`): **no server-side flush is forced** |
+| Native protocol `Fsync` RPC | — | the server handler calls `fsync_pending()` (`native/server.rs`) — the only production call site. No shipped client sends this RPC (escalation §2, not traced here), so in practice nothing reaches it |
+| NFSv3 | — | COMMIT flushes the per-handle write buffer through the gateway (`flush_writes`) but does **not** call `fsync_pending()`; group-commit windows apply |
+| NFSv4 | data is flushed to the gateway on CLOSE only | WRITE buffers in memory and replies `FILE_SYNC`; COMMIT is a no-op (`nfs4_server.rs` `op_commit`, "#50 fix") — **data the client was told is stable may still be only in server memory** |
 
-NFS clients get the same behavior via the `COMMIT` operation
-(`NFSv3::commit`, `NFSv4::commit`) — the server-side handler invokes
-the same `gateway.fsync_pending()` path. (NFSv3 with `O_SYNC` writes
-also forces durability per write.)
+> **Warning — NFS COMMIT and FUSE fsync do not force durability today.**
+> An application that calls `fsync(2)` on an NFS or remote FUSE mount gets
+> success without the server forcing its group-commit stores to disk; on
+> NFSv4 the data may not have left server memory. Recorded as #2 (NFSv4)
+> and §2 (remote `fsync_pending`) of
+> [`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
+> Until fixed, the only bound on loss is the flush intervals above.
+
+Apps that need durability must still call `fsync(2)` after critical
+writes — that is the POSIX contract of every Linux filesystem (ext4,
+btrfs, XFS), and it is the call the fix will honour.
 
 ---
 
 ## Failure-mode matrix
 
 Three columns to track:
-- **Default** = `KISEKI_DATA_DIR` set, no other env vars. Chunk group
-  commit is on (always — see above), composition + Raft log are at
-  per-write fsync.
+- **Default** = `KISEKI_DATA_DIR` set, no other env vars. Chunk,
+  small-object and (multi-node) intent group commit are on at 100 ms;
+  composition and the single-node Raft log are at per-write fsync.
 - **+composition GC, single-node** = `KISEKI_COMPOSITION_FLUSH_INTERVAL_MS=100`.
 - **+composition GC, multi-node R-3** = same env var on a 3-node
   Replication-3 cluster.
 
-`KISEKI_RAFT_FLUSH_INTERVAL_MS=100` widens the per-node loss window
-to also cover the last ≤ 100 ms of Raft log appends. On multi-node
-R-3 the recovery story is identical to the composition column —
-followers refill from peers via AppendEntries on restart, so the
-cluster-level durability is unchanged. On single-node it adds the
-Raft loss window to the existing chunk + composition windows; not
-recommended outside dev / perf-bench.
+`KISEKI_RAFT_FLUSH_INTERVAL_MS` is not a column: on multi-node it is
+ignored, and on single-node it adds the Raft log to the windowed stores.
 
 | Failure | Default | +composition GC, single-node | +composition GC, multi-node R-3 |
 |---|---|---|---|
 | Process crash / SIGKILL | no loss | no loss | no loss |
 | OS reboot, no power loss | no loss | no loss | no loss |
-| Power loss after `close(2)` | up to 100 ms of chunk data (chunk GC always on; composition is durable per-write so the comp→chunks mapping points at chunks that may be lost) | up to 100 ms of chunk data + composition metadata; comp+chunks may not align — orphan checks at startup | no loss (Raft re-replicates both chunks and compositions from peers) |
-| Power loss after `fsync(2)` | no loss (`fsync_pending` forces device.sync) | no loss (`fsync_pending` forces both device.sync + composition WAL fsync) | no loss |
+| Single-node power loss after `close(2)` | up to 100 ms of chunk + inline data (composition is durable per write, so a comp→chunks mapping can point at chunks that were lost) | up to 100 ms of chunk + inline data + composition metadata; comp and chunks may not align — orphan checks at startup | the lost node recovers from peers (chunk scrub, composition hydrator); no loss unless the same writes were also in the window on every other replica |
+| Power loss after `fsync(2)` | **not guaranteed today** — see [fsync(2) semantics](#fsync2-semantics): remote FUSE and NFS fsync/COMMIT do not force the server stores | same | same |
 | Single disk failure | no loss (RAID / EC handles) | no loss | no loss |
 | Single node failure (multi-node) | no loss (Raft majority) | n/a | no loss |
 | Quorum loss (≥ 2 of 3 down) | accepted writes durable, new writes blocked | n/a | same |
-| Whole-cluster power loss | per-node loss window depends on most-recent chunk fsync; operator runs scrub at startup | per-node loss window of chunk + composition state | same as default for chunk; composition recovers from Raft log on each node — cluster recovery reconciles via leader log |
+| Whole-cluster power loss | each node can lose its last ~100 ms window; writes in the window on every replica are lost; run scrub at startup | per-node loss window of chunk + inline + composition state | same as default for chunk and inline; composition recovers from the Raft log on each node |
 
-Key invariant: **`fsync(2)` is always durable**, regardless of which
-flags are on. The group-commit flags only affect the implicit
-durability of writes that the application didn't explicitly flush.
+The intended invariant is that **`fsync(2)` is always durable**,
+regardless of which flags are on, and that the group-commit flags only
+affect writes the application didn't explicitly flush. That invariant is
+**specified, not enforced** on the NFS and remote FUSE paths today (see
+above).
 
 ---
 
@@ -464,10 +511,11 @@ unset KISEKI_OBSERVABILITY
 ### Multi-node production (3+ nodes, Replication-3 or EC)
 
 ```bash
-# All three group-commit flags ON. Raft re-replication + chunk
-# under-replication scrub recover the ≤ 100 ms loss window from
-# peers on restart.
-export KISEKI_RAFT_FLUSH_INTERVAL_MS=100
+# Composition group commit ON; chunk, inline and intent group commit
+# are already on at 100 ms by default. A node that loses its window
+# recovers from peers (chunk scrub, composition hydrator) unless the
+# same writes were in the window on every replica.
+# Do NOT set KISEKI_RAFT_FLUSH_INTERVAL_MS — multi-node ignores it.
 export KISEKI_COMPOSITION_FLUSH_INTERVAL_MS=100
 export KISEKI_CHUNK_FLUSH_INTERVAL_MS=100
 ```
@@ -475,11 +523,11 @@ export KISEKI_CHUNK_FLUSH_INTERVAL_MS=100
 ### Perf cluster (GCP `compact` / `transport` profile, throughput baseline)
 
 ```bash
-# All three group-commit flags ON + observability OFF for clean baseline.
-# Without KISEKI_RAFT_FLUSH_INTERVAL_MS the PUT path saturates at
-# ~31 k op/s on Raft fsync; with it set the in-process-persistent
-# matrix lifts to ~125 k op/s.
-export KISEKI_RAFT_FLUSH_INTERVAL_MS=100
+# Group-commit flags ON + observability OFF for clean baseline.
+# KISEKI_RAFT_FLUSH_INTERVAL_MS is omitted: the GCP profiles are
+# multi-node, where it is ignored. The "~31 k → ~125 k op/s" lift
+# quoted for it was measured on the single-node in-process-persistent
+# matrix and does not apply to a cluster.
 export KISEKI_COMPOSITION_FLUSH_INTERVAL_MS=100
 export KISEKI_CHUNK_FLUSH_INTERVAL_MS=100
 export KISEKI_OBSERVABILITY=off
@@ -514,8 +562,7 @@ export KISEKI_OBSERVABILITY=off
 
 ## Verifying durability under group commit
 
-After enabling either group-commit flag, sanity-check the fsync hook
-path:
+After enabling a group-commit flag, sanity-check the read-back path:
 
 ```bash
 # 1. Write a file via FUSE.
@@ -533,10 +580,15 @@ sleep 2
 cat /mnt/kiseki/durability-test.txt   # MUST print "hello world"
 ```
 
-If step 4 fails, the fsync hook isn't wired. File a bug with the
-`/metrics` snapshot showing `kiseki_chunk_persistent_write_phase_duration`
-and the runtime log line `fsync hook: composition store (fjall) registered`
-(`runtime.rs:2618`).
+Note what this does and does not test: `kill -9` leaves dirty pages in
+the kernel, so it passes even when no fsync reached the server stores —
+it cannot detect the remote-FUSE / NFS gap described above. Only a
+power cut (or a VM hard reset) between steps 2 and 3 tests the fsync
+path.
+
+If step 4 fails, file a bug with the `/metrics` snapshot showing
+`kiseki_chunk_persistent_write_phase_duration_seconds` and whether the
+runtime log contains `fsync hook: composition store (fjall) registered`.
 
 ---
 
@@ -546,4 +598,5 @@ and the runtime log line `fsync hook: composition store (fjall) registered`
 - ADR-029 §Group commit for the chunk-store rationale
 - ADR-040 §D6 / §D8.1 for the composition store / hydrator design
 - `commit 681de37` — chunk-store group commit landing
-- `commit 56ec297` (todo, after this work) — composition store group commit landing
+- [`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md) — the NFS COMMIT and remote-fsync gaps above
+- [The theorem](../architecture/theorem.md) — clause (D) and the failure model (Ax-F4) these windows are measured against

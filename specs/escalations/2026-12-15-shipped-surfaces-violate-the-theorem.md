@@ -9,8 +9,8 @@ hiding these. That is disclosure, not a fix.
 `docs/guide`, `docs/api`, `docs/admin`, `docs/operations`,
 `docs/architecture`, `docs/security`, `docs/performance`)
 **To:** architect, implementer
-**Severity:** nine defects **verified against source** by the orchestrator
-(§1), six of them against safety clauses of `specs/theorem.md`. Further
+**Severity:** eleven defects **verified against source** by the orchestrator
+(§1), seven of them against safety clauses of `specs/theorem.md`. Further
 defects reported by the auditors and **not re-verified** (§2).
 
 ## Why this is an escalation and not a doc fix
@@ -36,6 +36,8 @@ Defects already tracked elsewhere are listed in §3, not duplicated.
 | 7 | **Certificate revocation is not applied.** `KISEKI_CRL_PATH` is parsed and ignored | (N): a revoked principal keeps access | `server_config_with_crl` has no caller outside its own module (only test comments mention it) |
 | 8 | **Backups capture no shards** on either path | not a clause — operator expectation; Π | `admin_grpc.rs:62` `EmptyShardProvider`; `web/admin_extra.rs:3308` `create_snapshot(&[])` |
 | 9 | **The runtime integrity monitor is unwired** | Π (`I-O7`) | `check_integrity`, `disable_core_dumps`, `lock_memory_pages` have no caller outside `integrity.rs` and acceptance steps |
+| 10 | **ControlService admin check is bypassable.** `extract_role` trusts the caller-supplied metadata key `x-kiseki-role` and, when it is absent, returns `ClusterAdmin` ("dev mode, assume admin"). Nothing sets the key from the certificate, though the doc comment says an interceptor does. ControlService is served on the data-path port | (N), and `I-T4` (cluster-admin access requires tenant approval) | `kiseki-control/src/grpc/authz.rs:39-55`; no other occurrence of `x-kiseki-role` in `crates/`; mounted at `runtime.rs:3276` |
+| 11 | **`kiseki-admin` cannot authenticate.** It sends no `Authorization` header and reads no token, while every route it calls requires one (401 without a header, 503 if `KISEKI_ADMIN_TOKEN` is unset). The operator CLI works only with `KISEKI_ADMIN_AUTH_DISABLED=true` — which is how operators are pushed to open the admin tier | (N) once auth is disabled to make the CLI work | `kiseki_admin.rs:97-140` send no header (the only matches for `authorization` are an error comment at `:54` and tests at `:2844`, `:2851`); gate at `web/auth.rs:195-215` |
 
 ### Note on #2
 
@@ -53,10 +55,14 @@ COMMIT reaches `gateway.fsync_pending()`; its only call site is
 | NFSv4 SETATTR replies OK and applies nothing (chmod, chown, truncate) | (D)/(R) | `nfs4_server.rs:2275-2305` |
 | NFSv4 LOCKU/LOCKT return `NFS4ERR_OP_ILLEGAL` — a lock can be taken, never released | (P) | `nfs4_server.rs:436-489` |
 | The FUSE client ships plaintext over a plaintext native transport; client-side encryption (`domain-model.md` §6) is unbuilt. Two auditors independently | (N) against the A-E4 network observer | `kiseki_client.rs:394`; `remote_http.rs:31-34` |
-| Remote `fsync_pending` is the trait default `Ok(())` | (R)'s POSIX floor; (D) | `kiseki-gateway/src/ops.rs:257-259` |
+| Remote `fsync_pending` is the trait default `Ok(())`; no override in `native_remote.rs`, `remote_http.rs` or `remote_nfs/v4.rs` (re-verified by the admin auditor; the only override is `mem_gateway.rs:1689`) | (R)'s POSIX floor; (D) | `kiseki-gateway/src/ops.rs:257-259` |
+| NFSv3 COMMIT flushes the gateway write buffer but never calls `fsync_pending()`, so neither NFS version drains the group-commit windows on fsync. Two auditors independently | (D), (R)'s POSIX floor | `nfs3_server.rs:999-1008`; the only production `fsync_pending()` caller is `native/server.rs:956` |
+| No shipped client calls the native `GatewayDataService` `Fsync` RPC, so that one production fsync path has no caller | (D) | found while editing `docs/guide`; not traced |
+| NFSv3 SETATTR applies mode only; chown, truncate and utimes are dropped with an OK reply | (D)/(R) | `nfs3_server.rs:585-627` |
 | `/ui/api/ops/{maintenance,backup,scrub}` log an event and return ok. Two auditors independently | operator safety; maintenance does not freeze writes | `web/api.rs:471-504` |
 | Device evacuation records progress and moves no data; SMART auto-evacuation has no caller | (D) once a device is removed | `storage_admin.rs:668-711`; `kiseki-chunk/src/device.rs:180` |
-| Tenant KMS providers (Vault, AWS, GCP, Azure) are constructed only in tests; KMIP/PKCS#11 do not exist | — | provider `::new` call sites |
+| Every `TenantKmsProvider`, `InternalProvider` included, is constructed only in tests; KMIP/PKCS#11 do not exist | — | provider `::new` call sites |
+| NFS can silently drop TLS: the TLS config is built with `.ok()?` after the posture gate has passed on `cfg.tls.is_some()`, so an unreadable bundle yields `nfs_tls = None`. What `nfs_server` then does was **not traced** | (N) | `runtime.rs:2823`, `:2872-2881` |
 | No RPCSEC_GSS (Kerberos) | — | `kiseki-gateway/tests/rpcsec_gss.rs:6-11` |
 | Capacity and Raft metrics registered but never updated, so the documented alerts cannot fire | Π | per-field grep of `ServerMetrics` |
 | `kiseki-client cache --wipe` wipes a fresh empty pool, never existing ones | (N) via `I-CC12` if relied on | `kiseki_client.rs:646-675` |
@@ -76,8 +82,8 @@ COMMIT reaches `gateway.fsync_pending()`; its only call site is
 
 ## Asks
 
-1. **Architect:** confirm #1–#7 as violations of the clauses named, and
-   order them against the open enforcement work. #1, #2 and #3 are each
+1. **Architect:** confirm #1–#7 and #10 as violations of the clauses named, and
+   order them against the open enforcement work. #1, #2, #3 and #10 are each
    reachable by an unauthenticated network peer or an ordinary crash.
 2. **Implementer:** confirm #5's key value; re-verify §2 before acting.
 3. **Until fixed**, the docs carry warnings: do not expose the S3 port or
