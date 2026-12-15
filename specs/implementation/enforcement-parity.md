@@ -4822,3 +4822,17 @@ helper; `make` green.
 
 **Every row now meets the amended exit:** 1 ENFORCED (I-A1), 12 WIRED, each
 with a killed mutant, and 32 UNBUILT, each naming an open issue.
+
+### Owner decisions on the analyst answers (2026-12-15)
+
+The owner accepted the three recommendations ("yes"):
+
+- **`I-V2`:** the spec stands; the code is wrong. Step 6 gates the #226
+  P4 overlay on incorporation and serves object read-your-writes through
+  `I-V5` (#337). ADR-047 Follow-up 4's "pending-intent resolve" is struck
+  in this turn.
+- **`I-L2`:** per-shard reading confirmed; no change.
+- **`I-L7`:** object names are confidential; the shipped cleartext payload
+  breaks `I-L7` (#340). Moving any field into the header needs an `I-K3`
+  amendment first, which is not made here. The unkeyed `hashed_key`
+  observation stays on #340.
