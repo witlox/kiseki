@@ -1169,8 +1169,11 @@ fn log_hint(node: &NodeHandle) -> String {
 /// unbounded `bdd.yml` runs (2026-12-12).
 async fn wait_for_admin(node: &mut NodeHandle, deadline: Duration) -> Result<(), String> {
     let url = node.admin_url("health");
-    let stop = Instant::now() + deadline;
-    while Instant::now() < stop {
+    let started = Instant::now();
+    let stop = started + deadline;
+    let mut last: String;
+    let mut probes = 0u32;
+    loop {
         match node.process.try_wait() {
             Ok(Some(status)) => {
                 return Err(format!(
@@ -1184,17 +1187,33 @@ async fn wait_for_admin(node: &mut NodeHandle, deadline: Duration) -> Result<(),
                 return Err(format!("node-{} liveness probe failed: {e}", node.node_id));
             }
         }
-        if let Ok(resp) = node.http.get(&url).send().await {
-            if resp.status().is_success() {
-                return Ok(());
-            }
+        // Every probe is bounded, and one more always runs once the deadline
+        // has passed: in the 20-node start (Phase 24 step 0) node-10 served
+        // `/health` 5 s after spawn, yet this loop woke 36 s past its
+        // deadline and gave up without asking again.
+        probes += 1;
+        match node
+            .http
+            .get(&url)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => return Ok(()),
+            Ok(resp) => last = format!("HTTP {}", resp.status()),
+            Err(e) => last = format!("request error: {e}"),
+        }
+        if Instant::now() >= stop {
+            break;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     Err(format!(
-        "node-{} admin endpoint never reached ready within {:?}: {url}{}",
+        "node-{} admin endpoint never reached ready within {:?}: {url} \
+         ({probes} probes over {:?}; last: {last}){}",
         node.node_id,
         deadline,
+        started.elapsed(),
         log_hint(node),
     ))
 }

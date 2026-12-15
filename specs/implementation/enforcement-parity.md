@@ -4903,3 +4903,28 @@ Covering unit in brackets; each is proven by that unit's `Proof.verify`.
 - `kiseki-log` lost its now-unused `kiseki-control` dev-dependency.
 - `operational.feature` comments that pointed at two deleted tests now
   point at the kept ones.
+
+### Step 0: node-10 is ready; the harness does not see it (2026-12-15)
+
+A BDD-only run with node logs at `info` and an external watcher on
+node-10 of the 20-node cluster (383/384 again, same failure):
+
+- node-10 spawned at 20:36:19, logged "metrics + admin UI server
+  listening" on `127.0.0.1:29047` at 20:36:24.7, and the **watcher got
+  HTTP 200 from `/health` at 20:36:26**.
+- The harness reported that URL "never reached ready within 60s" and sent
+  SIGTERM at 20:37:55: 96 s after spawn, **36 s past its own deadline**.
+  The probe task was not polled on time.
+- `wait_for_admin` gave up on waking past the deadline without probing
+  again, used no per-request timeout and discarded every error.
+- Refuted on the way: no node's `data_port + 50` listener held 29047.
+  (One did take `0.0.0.0:29048` while node-10's Raft listener held
+  `127.0.0.1:29048`; both bound.)
+- **Fixed:** the probe now times out each request at 2 s, always probes
+  once more at the deadline, and reports its probe count, elapsed time and
+  last outcome.
+- **Not checked (hypothesis):** why the harness task starves. cucumber
+  runs four scenarios concurrently, and synchronous work in steps (for
+  example `NodeHandle`'s `Drop`, up to 1 s of `std::thread::sleep` per
+  node) may block the runner. If so, other wall-clock deadlines in steps
+  are exposed too.
