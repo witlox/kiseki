@@ -103,6 +103,8 @@ theorem all_protocols_verified :
 #print axioms NativeGatewaySemantics.renew_does_not_audit_but_is_metered
 #print axioms NativeGatewaySemantics.concurrent_acquire_is_rejected
 #print axioms NativeGatewaySemantics.no_app_data_without_attestation_first
+#print axioms NativeGatewaySemantics.plaintext_never_on_unencrypted_binding
+#print axioms NativeGatewaySemantics.admitted_request_has_exactly_one_tenant
 
 #print axioms AdvisoryIsolation.advisory_failure_never_blocks
 #print axioms AdvisoryIsolation.advisory_failure_never_delays

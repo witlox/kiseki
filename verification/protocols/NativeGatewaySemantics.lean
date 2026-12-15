@@ -4,10 +4,12 @@
   atomicity, crypto-boundary flip observability for object vs POSIX verbs,
   audit-event coverage, hybrid leader routing, lease exclusivity and fencing,
   topology-version monotonicity, token key-domain separation, tenant-scoped
-  topology responses, lease audit/metric asymmetry, and cxi attestation
-  ordering
+  topology responses, lease audit/metric asymmetry, cxi attestation
+  ordering, binding selection for plaintext responses, and client-edge
+  tenant attribution
   (`I-NG3`, `I-NG4`, `I-NG6a`, `I-NG6b`, `I-NG7`, `I-NG8`, `I-NG10`,
-   `I-NG13`, `I-NG15`, `I-NG20`, `I-NG23`, `I-NG25`, `ADR-042`).
+   `I-NG13`, `I-NG15`, `I-NG20`, `I-NG23`, `I-NG25`, `I-NG29`, `I-Auth5`,
+   `ADR-042`).
 
   All twelve were `Proposed` with **no Lean coverage of any kind** before
   2026-12-14 — the `I-NG` family was the single largest hole in the proof
@@ -506,5 +508,122 @@ theorem no_app_data_after_failed_attestation (fs : List Frame) :
     the connection, after which RPC frames are served. -/
 theorem valid_attestation_establishes :
     step ConnState.awaitingAttestation (Frame.attestation true) = ConnState.established := rfl
+
+/-! ## `I-NG29` — RDMA bindings carry tenant data only sealed -/
+
+inductive Binding where
+  | grpc
+  | tcpFramed
+  | ibverbs
+  | cxi
+  deriving DecidableEq, Repr
+
+/-- Whether a binding's channel is encrypted. gRPC/h2 and TCP-framed run over
+    TLS; the RDMA bindings authenticate (`I-NG25`) but do not encrypt. -/
+def channelEncrypted : Binding → Bool
+  | Binding.grpc => true
+  | Binding.tcpFramed => true
+  | Binding.ibverbs => false
+  | Binding.cxi => false
+
+inductive Boundary where
+  | serverOnly
+  | trustedCompute
+  deriving DecidableEq, Repr
+
+/-- A ServerOnly read response carries plaintext; a TrustedCompute one carries
+    sealed envelopes (ADR-042 §10). -/
+def carriesPlaintext : Boundary → Bool
+  | Boundary.serverOnly => true
+  | Boundary.trustedCompute => false
+
+/-- `I-NG29`'s selection rule. A response that carries plaintext, requested on
+    an unencrypted binding, is moved to `fallback` if that binding is
+    encrypted, and refused otherwise. Every other response is served where it
+    was requested. -/
+def serveOn (mode : Boundary) (requested fallback : Binding) : Option Binding :=
+  if carriesPlaintext mode && !channelEncrypted requested then
+    if channelEncrypted fallback then some fallback else none
+  else some requested
+
+/-- `I-NG29`: whatever binding was requested, a response that carries
+    plaintext is only ever served on an encrypted channel. This is how the
+    RDMA bindings meet `theorem.md` Ax-C without encrypting. -/
+theorem plaintext_never_on_unencrypted_binding (mode : Boundary) (req fb b : Binding)
+    (hp : carriesPlaintext mode = true) (h : serveOn mode req fb = some b) :
+    channelEncrypted b = true := by
+  cases mode with
+  | trustedCompute => exact absurd hp (by decide)
+  | serverOnly =>
+    cases req <;> cases fb <;> cases h <;> rfl
+
+/-- `I-NG29` is not a dead rule: a ServerOnly request on ibverbs is moved to
+    gRPC, not refused. -/
+theorem serverOnly_on_rdma_is_moved :
+    serveOn Boundary.serverOnly Binding.ibverbs Binding.grpc = some Binding.grpc := rfl
+
+/-- Sealed traffic still uses RDMA: a TrustedCompute response stays on cxi. -/
+theorem sealed_response_stays_on_rdma :
+    serveOn Boundary.trustedCompute Binding.cxi Binding.grpc = some Binding.cxi := rfl
+
+/-- With no encrypted fallback, a ServerOnly request on RDMA is refused. -/
+theorem serverOnly_refused_without_encrypted_fallback :
+    serveOn Boundary.serverOnly Binding.cxi Binding.ibverbs = none := rfl
+
+/-- Counter-model: a selector that serves every response where it was
+    requested puts plaintext on an unencrypted RDMA channel, so the rule is
+    what carries the guarantee. -/
+def serveNaive (_ : Boundary) (requested _ : Binding) : Option Binding := some requested
+
+theorem naive_selector_puts_plaintext_on_rdma :
+    carriesPlaintext Boundary.serverOnly = true ∧
+    serveNaive Boundary.serverOnly Binding.ibverbs Binding.grpc = some Binding.ibverbs ∧
+    channelEncrypted Binding.ibverbs = false := ⟨rfl, rfl, rfl⟩
+
+/-! ## `I-Auth5` — every client-edge request maps to exactly one tenant -/
+
+inductive Credential where
+  /-- The canonical SAN of the client's mTLS certificate (native, NFS-over-TLS). -/
+  | san (uri : Nat)
+  /-- A SigV4 access key (S3). -/
+  | sigv4 (accessKey : Nat)
+  deriving DecidableEq, Repr
+
+/-- The tenants a credential is registered to. -/
+def tenantsOf (reg : List (Credential × TenantId)) (c : Credential) : List TenantId :=
+  (reg.filter (fun p => decide (p.1 = c))).map Prod.snd
+
+/-- `I-Auth5`'s admission rule: a request is attributed to a tenant only if
+    its credential maps to exactly one. -/
+def admit (reg : List (Credential × TenantId)) (c : Credential) : Option TenantId :=
+  match tenantsOf reg c with
+  | [t] => some t
+  | _ => none
+
+/-- `I-Auth5`: an admitted request acts for exactly one tenant, the one its
+    credential is registered to. -/
+theorem admitted_request_has_exactly_one_tenant (reg : List (Credential × TenantId))
+    (c : Credential) (t : TenantId) (h : admit reg c = some t) :
+    tenantsOf reg c = [t] := by
+  unfold admit at h
+  generalize tenantsOf reg c = l at h ⊢
+  cases l with
+  | nil => cases h
+  | cons a tl =>
+    cases tl with
+    | nil => cases h; rfl
+    | cons b tl' => cases h
+
+/-- Not vacuous: a singly registered credential is admitted. -/
+theorem single_registration_is_admitted :
+    admit [(Credential.san 1, 7)] (Credential.san 1) = some 7 := rfl
+
+/-- A credential registered to two tenants is refused, not resolved. -/
+theorem ambiguous_credential_is_refused :
+    admit [(Credential.san 1, 7), (Credential.san 1, 8)] (Credential.san 1) = none := rfl
+
+/-- An unregistered credential is refused. -/
+theorem unknown_credential_is_refused :
+    admit [(Credential.san 1, 7)] (Credential.sigv4 2) = none := rfl
 
 end Kiseki.Protocols.NativeGatewaySemantics
