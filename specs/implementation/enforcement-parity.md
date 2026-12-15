@@ -4403,6 +4403,34 @@ guards is not built, so it never decides. Verdicts stay PROVEN-ONLY.
   `I-CS2` against #334. Their units and bridges stand, so building the
   feature takes either row straight to steps 3–4.
 
+### Steps 3–4, batch 2: tenant policy kernel (2026-12-15, step 3 reading)
+
+Every kernel call in this batch goes through a `kiseki-control` wrapper,
+and none of the four wrappers has a production caller: `can_gc_chunk`,
+`effective_staleness`, `validate_cache_ttl` and `check_org_id_isolation`.
+For each lemma, here is what decides on the shipped path:
+
+- **`I-C2`, `I-C2b`: re-implemented.** Chunk GC filters
+  `refcount == 0 && retention_holds.is_empty()` in `kiseki-chunk`
+  (`store.rs:704`, `persistent_store.rs:962`), beside
+  `can_gc_chunk_with_hold`. `kiseki-chunk` cannot call the kernel: the
+  module graph allows it `common`, `crypto` and `block` only, and
+  `kiseki-control`'s ADV-3 firewall keeps the control plane off the data
+  path.
+- **`I-K15`: re-implemented, if at all.** `kiseki-keymanager`'s `KeyCache`
+  takes a TTL without calling `cache_ttl_valid_secs`. The keymanager does
+  not depend on `kiseki-control`.
+- **`I-K9`: not built.** No shipped read applies a compliance staleness
+  floor; nothing on the read path names HIPAA. This is the same missing
+  feature as #334.
+- **`I-T1`: callable.** The gateway depends on `kiseki-control` and
+  compares tenants inline (`mem_gateway.rs:1819`). Mapping the bridge's
+  cache-fill hypothesis to that check is still to be read.
+
+**The structural point:** a kernel that a data-path crate must call cannot
+live in `kiseki-control`. Wiring the GC and TTL kernels needs the pure
+functions moved below the firewall, and their Anneal unit retargeted.
+
 ### Step 0: split-execution trade-off (2026-12-15)
 
 The evaluation is in the escalation
