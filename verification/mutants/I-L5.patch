@@ -7,7 +7,7 @@ index f5556bf3..409ca129 100644
          // the cap; with peers missing the write fails `QuorumLost`, which
          // (P) permits when the quorum is unreachable.
 -        self.cfg.min_acks
-+        // MUTANT (I-CS1): the quorum gate is disabled; the local copy alone acks.
++        // MUTANT (I-L5): the chunk quorum gate is disabled; the local copy alone acks.
 +        let _ = self.cfg.min_acks;
 +        1
      }

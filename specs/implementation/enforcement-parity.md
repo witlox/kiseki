@@ -4329,6 +4329,24 @@ replication write's gate (`lib.rs:896`). The runtime sets `min_acks` from
 point but no tagged scenario: the intent quorum in `put_intent_and_fan`
 for S3 and native writes, and the synchronous emit for POSIX.
 
+**Corrected the same day: this was `I-L5`'s evidence, not `I-CS1`'s.**
+- Lean's `I_CS1` states the metadata half: an acknowledged delta is in
+  the log or the intents, plus POSIX read-after-sync.
+- The chunk quorum is `I_L5`: a referenced chunk is durable. The `I-L5`
+  row names "`min_acks` peers" outright. Under step 2's rule, the row
+  speaks for the Lean lemma.
+- The point, the caller, D-5's tag and the mutant (now `I-L5.patch`)
+  moved to `I-L5`. The mutant was re-run under that name.
+- `I-CS1` is back to UNCHECKED. Its point is the intent quorum gate in
+  `intent_fan_coalescer.rs::flush_batch`. It has no scenario, because
+  the fabric deny knob blocks only `PutFragment`.
+
+**No Anneal unit for the quorum decision.** No lemma counts a write's
+replicas. Chunks are `durable`, a Bool, and an acknowledged delta is "in
+the intents". So a bridge from `acks >= min_acks` would only restate its
+own hypothesis, the reason `I-K6` was deferred. Making the count a
+theorem-level fact is a model change, and was not taken.
+
 ### Step 0: split-execution trade-off (2026-12-15)
 
 The evaluation is in the escalation
