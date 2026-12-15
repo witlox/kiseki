@@ -1,6 +1,9 @@
 # SplitShard writes two Raft groups but runs where only one is led
 
-**Status** (2026-12-15): **open (architect).** The silent half is fixed:
+**Status** (2026-12-15): **decided, owed to code.** The owner took option 1
+with its two constraints (below, "Recommendation"); implementation is
+Phase 24 step 6, after steps 3–4 on the PROVEN-ONLY rows. Ordering and
+rollback remain undecided. Earlier status, kept: **open (architect).** The silent half is fixed:
 a failed per-shard write now fails the split instead of reporting success.
 Choosing which node runs a split, and how the other group's write reaches
 its leader, is owed. Until that is decided, SplitShard and MergeShards

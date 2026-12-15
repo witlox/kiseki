@@ -3737,16 +3737,39 @@ Each fix moves its row's verdict up, and only on evidence that was run.
 **Order:** step 0, then step 1, then steps 2–4 in lemma batches, with
 steps 5 and 6 interleaved.
 
+**Order from 2026-12-15 (owner).** The named priorities (crypto, then the
+log) are done. Next, in this order:
+1. Steps 3–4 on the 11 PROVEN-ONLY rows, two or three at a time, with
+   step 5 per kernel. These are the only rows that can become
+   proof-backed. A kernel found off the shipped path is fixed under rule 4.
+2. The split fix (escalation decided: option 1), then step 0's three
+   Tier 2 runs and one Tier 3 run.
+3. The remaining UNCHECKED rows, to WIRED or UNBUILT.
+
+Not now: the POSIX half of `I-CS1`, and a model change that counts
+replicas.
+
 - **Priority:** the 20 lemmas with no evidence come first. Within them,
   crypto (`I-K1`, `I-K2`, `I-K4`), then the log (`I-L3`, `I-CS1`), then the
   rest.
 - **Then:** the 18 Anneal-claimed lemmas.
 - **Last:** the progress lemmas, which wait for (P).
 
-**Exit:**
+**Exit** (amended 2026-12-15 by the owner; the superseded first line
+was "Every safety lemma row is ENFORCED, or UNBUILT with an open issue
+and escalation"):
 
-- Every safety lemma row is ENFORCED, or UNBUILT with an open issue and
-  escalation.
+- Every safety lemma row is one of:
+  - **ENFORCED**, where a kernel decides the rule. Only these rows are
+    *proof-backed*: an Anneal unit verifies the shipped function's MIR, a
+    bridge proves the lemma from that unit's spec, and step 3 shows the
+    function makes the decision on the shipped path.
+  - **WIRED with a killed mutant**, where no kernel can decide the rule.
+    These rows are *tested* against the lemma, not proven, and every
+    summary says so. A row may stop here only if its notes say why a unit
+    would add no proof; a unit whose bridge only restates its hypothesis
+    (as for `I-CS1` and `I-L5`) is that reason.
+  - **UNBUILT** with an open issue and escalation.
 - Tier 2 is green, and its gates run in CI.
 - `lemma-obligations` is in `make verify`.
 - The step 5 list is recorded.
