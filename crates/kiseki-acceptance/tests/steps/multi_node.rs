@@ -2495,11 +2495,17 @@ async fn when_follower_resumed(w: &mut KisekiWorld) {
 #[then("the follower serves every object written while it was paused, without a stalled hydrator")]
 async fn then_follower_caught_up(w: &mut KisekiWorld) {
     let id = paused_follower(w);
+    assert_caught_up(w, id, "x3_keys", "I-X3").await;
+}
+
+/// Node `id` serves every object listed under `keys_name`, and its
+/// composition hydrator is not halted on a gap.
+async fn assert_caught_up(w: &mut KisekiWorld, id: u64, keys_name: &str, lemma: &str) {
     let keys: Vec<String> = w
         .cluster
         .name_index_state
-        .get("x3_keys")
-        .expect("x3_keys missing")
+        .get(keys_name)
+        .unwrap_or_else(|| panic!("{keys_name} missing"))
         .split(',')
         .map(str::to_owned)
         .collect();
@@ -2528,8 +2534,77 @@ async fn then_follower_caught_up(w: &mut KisekiWorld) {
     );
     assert!(
         stalled.iter().all(|l| l.trim_end().ends_with(" 0")),
-        "node-{id}'s hydrator halted: pruning passed its lagging position (I-X3): {stalled:?}",
+        "node-{id}'s hydrator halted: pruning passed its lagging position ({lemma}): {stalled:?}",
     );
+}
+
+// I-L4: two followers paused at different positions. When the first
+// resumes, the slowest consumer becomes the second, and the watermark
+// advances to its position while the tip is already well past it. A GC
+// boundary beyond the slowest consumer prunes deltas the second still
+// needs; its hydrator then halts on the gap when it resumes.
+
+#[when("the second follower's hydrator is paused")]
+async fn given_second_follower_paused(w: &mut KisekiWorld) {
+    let first = paused_follower(w);
+    let second = {
+        let guard = cluster(w);
+        let leader = guard.leader_id().await.expect("no leader");
+        let second = (1..=3)
+            .find(|id| *id != leader && *id != first)
+            .expect("no second follower");
+        set_hydrator_paused(guard.node(second), true).await;
+        second
+    };
+    w.cluster
+        .name_index_state
+        .insert("second_paused_follower".to_owned(), second.to_string());
+}
+
+fn second_paused_follower(w: &KisekiWorld) -> u64 {
+    w.cluster
+        .name_index_state
+        .get("second_paused_follower")
+        .and_then(|s| s.parse().ok())
+        .expect("second_paused_follower missing — its pause step must run first")
+}
+
+#[when(regex = r"^a client writes (\d+) more objects via the leader$")]
+async fn when_writes_more(w: &mut KisekiWorld, n: usize) {
+    let stamp = unique_key();
+    let keys: Vec<String> = (0..n).map(|i| format!("l4-{stamp}-{i}")).collect();
+    for k in &keys {
+        let leader = cluster(w).leader_id().await.expect("no leader");
+        when_s3_put_keyed_to_node(w, format!("body-{k}"), k.clone(), leader).await;
+    }
+    w.cluster
+        .name_index_state
+        .insert("l4_keys".to_owned(), keys.join(","));
+}
+
+#[when("the first follower's hydrator is resumed and the watermark advances")]
+async fn when_first_resumed_and_advances(w: &mut KisekiWorld) {
+    let id = paused_follower(w);
+    {
+        let guard = cluster(w);
+        set_hydrator_paused(guard.node(id), false).await;
+    }
+    // The first follower catches up; several 500 ms rounds then advance
+    // the watermark to the second follower's (paused) position.
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+}
+
+#[when("the second follower's hydrator is resumed")]
+async fn when_second_resumed(w: &mut KisekiWorld) {
+    let id = second_paused_follower(w);
+    let guard = cluster(w);
+    set_hydrator_paused(guard.node(id), false).await;
+}
+
+#[then("the second follower serves every object written while it was paused, without a stalled hydrator")]
+async fn then_second_caught_up(w: &mut KisekiWorld) {
+    let id = second_paused_follower(w);
+    assert_caught_up(w, id, "l4_keys", "I-L4").await;
 }
 
 #[when(regex = r#"^a client S3 PUTs "([^"]*)" to key "([^"]*)" on node-(\d+)$"#)]

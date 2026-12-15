@@ -4809,3 +4809,16 @@ GC runs, which `gc_boundary` +3 should break; else I-L4 is demoted.
 - Fix: the `slow` nextest profile now runs each test alone
   (`threads-required = "num-cpus"`); its tests are timing probes that
   measured each other. 16/16 passed serially in 258 s (was 73 s).
+
+### I-L4 killed (2026-12-15)
+
+New scenario "Pruning never passes the slowest consumer while another
+catches up (I-L4)": two followers paused at different positions, so the
+watermark advances to the slower one's position with live deltas above
+it. The `gc_boundary` +3 patch that survived I-X3's scenario is KILLED
+here, at the lemma's assertion (404 on the second follower). Baseline
+10/10; I-X3's baseline re-run 7/7 after its check moved into a shared
+helper; `make` green.
+
+**Every row now meets the amended exit:** 1 ENFORCED (I-A1), 12 WIRED, each
+with a killed mutant, and 32 UNBUILT, each naming an open issue.

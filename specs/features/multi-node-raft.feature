@@ -480,6 +480,22 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And the follower's hydrator is resumed
     Then the follower serves every object written while it was paused, without a stalled hydrator
 
+  # I-L4 falsifier: the GC boundary never passes the slowest consumer. Two
+  # followers are paused at different positions; resuming the first makes
+  # the second the slowest while the tip is already past it, so the
+  # watermark advances to a position with live deltas above it. A boundary
+  # beyond the slowest consumer prunes deltas the second still needs.
+  @integration @multi-node @cross-node @lemma:I-L4
+  Scenario: Pruning never passes the slowest consumer while another catches up (I-L4)
+    Given a 3-node kiseki cluster with a fast watermark round
+    And one follower's hydrator is paused
+    When a client writes 5 objects via the leader while it is paused
+    And the second follower's hydrator is paused
+    And a client writes 5 more objects via the leader
+    And the first follower's hydrator is resumed and the watermark advances
+    And the second follower's hydrator is resumed
+    Then the second follower serves every object written while it was paused, without a stalled hydrator
+
   # Promoted to @integration. Now reproducible: `write_chunk`
   # early-exits on `min_acks` (the slow peer's PutFragment is
   # still in flight when PUT returns success), so a follower can
