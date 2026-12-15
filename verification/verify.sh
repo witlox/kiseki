@@ -270,6 +270,7 @@ THEOREM_MODULES=(
   BridgeNativeGatewaySemantics
   BridgeViewPinKernel
   BridgeAuditPolicyKernel
+  BridgeLogShardKernel
   TheoremCrypto
   TheoremNLemmas
   TheoremNDerivation
@@ -278,6 +279,8 @@ THEOREM_MODULES=(
   TheoremMain
   BridgeKeyEnvelopeSeparation
   BridgeAdvisoryIsolation
+  BridgeTenantPolicyKernel
+  BridgeClientCacheKernel
   TheoremAll
 )
 
@@ -409,6 +412,13 @@ REPLAY_DECLS=(
   Kiseki.Theorem.BridgeViewPinKernel.bridge_I_CS2
   Kiseki.Theorem.BridgeAuditPolicyKernel.bridge_I_A1_append_only
   Kiseki.Theorem.BridgeAuditPolicyKernel.bridge_I_A2
+  Kiseki.Theorem.BridgeLogShardKernel.bridge_I_L4_retention
+  Kiseki.Theorem.BridgeTenantPolicyKernel.bridge_I_K9
+  Kiseki.Theorem.BridgeTenantPolicyKernel.bridge_I_C2
+  Kiseki.Theorem.BridgeTenantPolicyKernel.bridge_I_C2b
+  Kiseki.Theorem.BridgeTenantPolicyKernel.bridge_I_T1
+  Kiseki.Theorem.BridgeTenantPolicyKernel.bridge_I_K15
+  Kiseki.Theorem.BridgeClientCacheKernel.bridge_I_CC12
   Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_K1
   Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_L7
   Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_K2
@@ -438,16 +448,73 @@ echo "[4/5] Verifying Lean 4 distributed protocol & crash-recovery proofs (${#PR
 AXIOM_LOG="${PROTO_BUILD_DIR}/axioms.log"
 : > "${AXIOM_LOG}"
 
+# A failed compile must say so. The log lives in PROTO_BUILD_DIR, which the
+# exit trap deletes, so under `set -e` a bare failure printed nothing but the
+# step header (Phase 24 step 2: a module listed before one it imports).
+compile_lean_module() {
+  local dir="$1" mod="$2"
+  if ! "${LEAN_EXE}" -DwarningAsError=true \
+      -o "${PROTO_BUILD_DIR}/${mod}.olean" \
+      "${SCRIPT_DIR}/${dir}/${mod}.lean" >> "${AXIOM_LOG}" 2>&1; then
+    echo "error: ${dir}/${mod}.lean failed to compile (modules build in list order;" >&2
+    echo "       a module must come after every module it imports). Log tail:" >&2
+    tail -n 40 "${AXIOM_LOG}" >&2
+    exit 1
+  fi
+}
 for mod in "${PROTOCOL_MODULES[@]}"; do
-  "${LEAN_EXE}" -DwarningAsError=true \
-    -o "${PROTO_BUILD_DIR}/${mod}.olean" \
-    "${SCRIPT_DIR}/protocols/${mod}.lean" >> "${AXIOM_LOG}" 2>&1
+  compile_lean_module protocols "${mod}"
 done
 for mod in "${THEOREM_MODULES[@]}"; do
-  "${LEAN_EXE}" -DwarningAsError=true \
-    -o "${PROTO_BUILD_DIR}/${mod}.olean" \
-    "${SCRIPT_DIR}/theorem/${mod}.lean" >> "${AXIOM_LOG}" 2>&1
+  compile_lean_module theorem "${mod}"
 done
+
+# Kernel => lemma bridges (theorem/Bridge*Kernel.lean) restate Anneal unit
+# predicates instead of importing them: every unit's spec is a module named
+# `Spec` declaring `Spec.specs`, so no one environment can import two. Here
+# Lean checks each restatement against the unit's own Spec.lean -- the file
+# step [2/5] proves the Rust against -- by `rfl`, in one environment per
+# (unit, bridge) pair. kernel-bridge-sync.py's byte comparison is only the
+# fast pre-check `make` runs; this is the binding one. A marker with no
+# matching unit definition fails here, it does not pass.
+ANNEAL_PREBUILT="$(cd "${LEAN_BIN_DIR}/../.." && pwd)/share/anneal/prebuilt/lib"
+if [[ ! -d "${ANNEAL_PREBUILT}/Trusted" ]]; then
+  echo "error: Anneal prebuilt library not found at ${ANNEAL_PREBUILT} (needed to compile unit Spec.lean files)." >&2
+  exit 2
+fi
+LINK_DIR="${PROTO_BUILD_DIR}/kernel-links"
+LINK_LOG="${PROTO_BUILD_DIR}/kernel-links.log"
+if ! python3 "${SCRIPT_DIR}/kernel-bridge-sync.py" --emit-links "${LINK_DIR}/src" > "${LINK_DIR}.lst"; then
+  echo "error: could not generate the kernel-bridge link files." >&2
+  exit 1
+fi
+link_files=0
+link_preds=0
+while read -r unit file; do
+  udir="${LINK_DIR}/units/${unit}"
+  if [[ ! -f "${udir}/Spec.olean" ]]; then
+    mkdir -p "${udir}"
+    if ! LEAN_PATH="${udir}:${ANNEAL_PREBUILT}:${LEAN_LIBDIR}/lean:${LEAN_LIBDIR}" \
+        "${LEAN_EXE}" -o "${udir}/Spec.olean" "${SCRIPT_DIR}/${unit}/Spec.lean" >> "${LINK_LOG}" 2>&1; then
+      echo "error: ${unit}/Spec.lean failed to compile outside Anneal. Log tail:" >&2
+      tail -n 40 "${LINK_LOG}" >&2
+      exit 1
+    fi
+  fi
+  if ! LEAN_PATH="${udir}:${PROTO_BUILD_DIR}:${ANNEAL_PREBUILT}:${LEAN_LIBDIR}/lean:${LEAN_LIBDIR}" \
+      "${LEAN_EXE}" -DwarningAsError=true "${file}" >> "${LINK_LOG}" 2>&1; then
+    echo "error: a kernel bridge restates a predicate that is not ${unit}'s ($(basename "${file}")). Log tail:" >&2
+    tail -n 40 "${LINK_LOG}" >&2
+    exit 1
+  fi
+  link_files=$((link_files + 1))
+  link_preds=$((link_preds + $(grep -c '^example' "${file}")))
+done < "${LINK_DIR}.lst"
+if [[ "${link_files}" -eq 0 ]]; then
+  echo "error: no kernel-bridge link files were checked." >&2
+  exit 1
+fi
+echo "      Linked ${link_preds} restated kernel predicates to their Anneal unit specs by rfl (${link_files} unit/bridge pairs)."
 
 if grep -q "sorryAx" "${AXIOM_LOG}"; then
   echo "error: sorryAx detected in distributed protocol proofs:" >&2

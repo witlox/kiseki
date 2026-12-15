@@ -13,6 +13,18 @@ and the definition (from `def <Name>` up to the next blank line) must equal,
 after stripping trailing whitespace, the definition of the same name in
 verification/<unit>/Spec.lean. A marker whose unit, file or definition
 cannot be found fails; it does not pass.
+
+The byte comparison is the fast pre-check that `make` runs. The binding
+check is Lean's: `--emit-links DIR` writes one file per (bridge, unit)
+pair that imports the unit's own `Spec` and the bridge module and states,
+for every restated predicate,
+
+    example : @Spec.<Name> = @<bridge namespace>.<Name> := rfl
+
+`verification/verify.sh` compiles each unit's `Spec.lean` (the file Anneal
+proves the Rust against in the same run) and then these files. So Lean,
+not this script, decides that the predicate a bridge uses is the one the
+kernel was proven to meet. It prints `<unit> <file>` per link file.
 """
 from __future__ import annotations
 
@@ -42,7 +54,39 @@ def find_def(text: str, name: str) -> str | None:
     return block(lines, hits[0])
 
 
+NS = re.compile(r"^namespace (\S+)\s*$")
+
+
+def emit_links(out: pathlib.Path) -> int:
+    out.mkdir(parents=True, exist_ok=True)
+    groups: dict[tuple[str, str, str], list[str]] = {}
+    for f in sorted((ROOT / "theorem").glob("*.lean")):
+        lines = f.read_text().splitlines()
+        ns = next((m.group(1) for line in lines if (m := NS.match(line))), None)
+        for line in lines:
+            m = MARK.match(line)
+            if not m:
+                continue
+            if ns is None:
+                print(f"kernel-bridge-sync: {f.name} has markers but no namespace", file=sys.stderr)
+                return 1
+            unit, name = m.groups()
+            groups.setdefault((unit, f.stem, ns), []).append(name)
+    if not groups:
+        print("kernel-bridge-sync: no markers; nothing to link", file=sys.stderr)
+        return 1
+    for (unit, mod, ns), names in sorted(groups.items()):
+        link = out / f"Link_{unit}__{mod}.lean"
+        body = ["import Spec", f"import {mod}", ""]
+        body += [f"example : @Spec.{n} = @{ns}.{n} := rfl" for n in names]
+        link.write_text("\n".join(body) + "\n")
+        print(f"{unit} {link}")
+    return 0
+
+
 def main() -> int:
+    if len(sys.argv) == 3 and sys.argv[1] == "--emit-links":
+        return emit_links(pathlib.Path(sys.argv[2]))
     errors: list[str] = []
     checked = 0
     for f in sorted((ROOT / "theorem").glob("*.lean")):
