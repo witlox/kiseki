@@ -76,6 +76,16 @@ filter = 'binary(grpc_tls_san_round_trip) | binary(grpc_peer_round_trip)'
 test-group = 'tls-server'
 slow-timeout = { period = "120s", terminate-after = 3 }
 
+# Every test this profile runs is a slow-marked one (it is only ever invoked
+# with --run-ignored=only), and most are timing probes: the journal-mutex
+# contention gate, fsync amortisation, the shard-count sweep, the cold-read
+# curve, the CPU and heap drain probes. Run side by side they measure each
+# other; the contention gate failed at 1.73x in Tier 2 (2026-12-15) and
+# passed 3/3 alone. Each runs with the machine to itself.
+[[profile.slow.overrides]]
+filter = 'all()'
+threads-required = 'num-cpus'
+
 [profile.ci]
 # GitHub-hosted Linux runners — 4 vCPU. Cap test concurrency at 2 so
 # each test still has a CPU to share with its own multi-thread tokio

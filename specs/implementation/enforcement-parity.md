@@ -4798,3 +4798,14 @@ Tally: 0 UNCHECKED, 32 UNBUILT, 0 PROVEN-ONLY, 12 WIRED, 1 ENFORCED.
 One row misses the amended exit: **I-L4 is WIRED with a surviving mutant.**
 Next: a scenario that requires a hydrator-paused replica to catch up after
 GC runs, which `gc_boundary` +3 should break; else I-L4 is demoted.
+
+### Step 0: Tier 2 run 4 (2026-12-15, `43a9cb60` + working tree)
+
+- Tier 1: 2,738 + 120 passed; 251 smoke scenarios passed.
+- Slow units: 15 of 16 passed. `kiseki-composition`
+  `gateway_put_serializes_on_the_journal_mutex` failed at 1.73x under
+  concurrent load and passed 3/3 alone. `make test-slow` stops at the
+  first failing stage, so **the full BDD suite did not run**.
+- Fix: the `slow` nextest profile now runs each test alone
+  (`threads-required = "num-cpus"`); its tests are timing probes that
+  measured each other. 16/16 passed serially in 258 s (was 73 s).
