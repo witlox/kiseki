@@ -2690,3 +2690,82 @@ Re-derived after each phase: `verification/README.md`,
   - put an ID in the wrong role.
 - `mdbook build` renders theorem.md through its include.
 - Commit per phase, push, open a PR to `main`, and merge if green.
+
+## Phase 23a — the statement and its satisfiability, machine-checked (2026-12-15)
+
+**What landed.** `verification/theorem/`: 9 modules, about 2,400 lines.
+`verify.sh` compiles them with `-DwarningAsError=true`, after the protocol
+modules.
+
+| Module | Content |
+|---|---|
+| `TheoremModel` | D1–D15: deltas, a total `apply`, `fold`, shards with log / `b` / base / intents / replicas / audit watermark, groups, pins, derived stores, keys, events and audit records, reads and answers, the label alphabet, and executions as `Nat`-indexed traces |
+| `TheoremFailure` | F as `F2 ∧ F3`. The header says why F1, F4, F5 and F6 add nothing at this abstraction, and why F7 is unrestricted |
+| `TheoremClauses` | one `def` per §4 line, each tagged `-- spec:` with the line's normalized text |
+| `TheoremReference` | the reference system: a guard per label (`enabled`) and a transition (`rstep`) |
+| `TheoremInvariant`, `TheoremPreservation` | an inductive invariant over the reference, and a proof that every label preserves it |
+| `TheoremSatisfiable` | `reference_satisfies`: every reference execution in F satisfies (T)(O)(D)(R)(I)(A) |
+| `TheoremWitness` | `witness`: a concrete such execution that acks, reads `ok`, prunes past a stalled audit consumer with a gap record, pins, splits a shard and destroys a tenant key |
+| `TheoremAll` | the umbrella that `verify.sh` exports for the replay |
+
+**Checks that ran.**
+- Both theorems are in `REPLAY_DECLS`.
+  - The array now has 95 entries: 93 protocol theorems and 2
+    `Kiseki.Theorem.*`.
+  - The two theorems use only `[propext, Quot.sound]` and pass the
+    `nanoda_bin` replay.
+- `verify.sh --protocols-only` passed: 95 declarations audited, replay
+  passed.
+- New gate `theorem-sync.py`: 23 §4 lines, 20 stated and 3 deferred to
+  Phase C (the two (N) lines and `π_adm`).
+  - It runs in `make check` and in the "Proof Claims Match The Specs" job.
+  - CI job names are unchanged.
+- Negative tests, each observed failing and then reverted:
+  - an untagged line fails the gate;
+  - an orphan tag fails it;
+  - `--final` fails on the 3 deferred lines;
+  - swapping a theorem's `#print axioms` for `Classical.em` fails
+    `verify.sh`'s audit.
+- The other 7 Python gates are unchanged:
+  - kernel coverage 119/145;
+  - attribution 228 / 0 / 0;
+  - unit integrity 24/24;
+  - unbound steps 1877;
+  - self-witnessing 0;
+  - adr-impl-refs and adr-mirror OK.
+- The 202-of-211 attribution figure is unchanged by construction: every
+  invariant ID the theorem files name is already named by another `.lean`
+  file.
+
+**Spec defects found by stating the lines** (fixed in `theorem.md`, §7):
+- G31: the no-second-truth line was false for lagging views.
+- G32: D4 was wrong for shards created by a split or merge.
+- G33: (A) said "three ways" and listed four, and its route (c) excluded
+  intents.
+- The (A) block's last line was also split into a `π_t` line and a `π_adm`
+  line.
+
+**Two constructivity traps**, recorded because the next phases will hit
+them again:
+- Core's `List.take_add` depends on `Classical.choice`.
+  `TheoremPreservation.take_add_c` re-proves it by induction.
+- `simp` closing `(x == x) = true` on `Nat` pulled in `Classical.choice`.
+  `Nat.beq_refl` does not.
+
+Neither appeared as a compile error. Only `#print axioms` caught them, at
+the top theorem; each was then bisected across all 69 lemmas.
+
+**What this does not establish.**
+- The reference system is idealized: one logical log per shard, every
+  replica equal to it, and reads at the full log or `unavailable`. It
+  shows the six clauses can be met together. It does not show that a
+  replicated system with real quorums meets them, and it says nothing
+  about the code.
+- The witness does not exercise the intent path (`ackIntent` then
+  `incorporate`). Its ack is synchronous, because a concrete trace through
+  `incorporate` needs the elaborator to reduce `mergeSort`, which is
+  defined by well-founded recursion and does not reduce. The universal
+  proof covers the intent path; the witness does not.
+- Derivation (Phase B), (N) and (P) (Phase C) have not started.
+- `make check`'s Rust targets (fmt, clippy, Tier 1) were not re-run for
+  this phase, because no Rust changed. CI runs them.

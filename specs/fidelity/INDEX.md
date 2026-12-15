@@ -18,13 +18,14 @@
 > | Invariants | **211** across **22** families | `grep -cE '^\| *I-[A-Za-z]' specs/invariants.md`; families = distinct `I-<prefix>` |
 > | Invariant roles under the theorem | **127** safety lemmas · **23** progress · **9** corollaries · **52** policy obligations = 211 (2026-12-15) | `specs/theorem.md` §5 lemma index; each ID exactly once |
 > | Verified production fns | **153** across the 24 units | sum of `selected[]` over `verification/receipts/*.json` |
-> | Lean theorems replayed | **93** | `verify.sh` `REPLAY_DECLS` (not `grep '^theorem'`, which gives 213 in `protocols/` and 245 tree-wide) |
+> | Lean theorems replayed | **93** protocol + **2** theorem (2026-12-15) | `verify.sh` `REPLAY_DECLS`, 95 entries; `Kiseki.Theorem.*` are the theorem's (not `grep '^theorem'`) |
 > | BDD `Scenario:` headers | **402** (36 `@deferred-feature`, 62 `@slow`, 64 `@integration`, 4 `@flaky`) | `specs/features/*.feature` tag census |
 > | …scenarios the runner executes | **370** | 402 − 1 outline + 6 `Examples` − 36 deferred − 1 `@e2e-deferred` = 370; matches the Tier 2 run exactly |
 > | Workspace tests | **2,854** Tier 1 (2,735 + 119 across CI's two invocations) + **31** slow-marked in Tier 2 — re-measured 2026-12-14 | `cargo nextest list --profile fast --workspace --exclude kiseki-acceptance \| wc -l` |
 > | E2e tests | **79** across 18 files | `cd tests/e2e && pytest --collect-only -q` |
 > | Anneal MIR units | **24**, `EXPECTED_UNITS=24` | `verification/verify.sh:17`, 24 `verification/inplace_*` |
 > | Lean protocol modules | **14** + an `AllProtocols` aggregator | `verification/protocols/` |
+> | Mechanized theorem | statement + **satisfiability** of (T)(O)(D)(R)(I)(A), non-vacuous; derivation, (N), (P) not proven (2026-12-15) | `verification/theorem/` (9 modules); `specs/theorem.md` §8 |
 > | Kernel coverage | **119 / 145** referenced from production — 26 orphaned, 26 allowlisted, **8 wrapper-only, 29 test-only** | `make kernel-coverage` |
 >
 > **The formal-verification lane is the project's correctness mechanism, and

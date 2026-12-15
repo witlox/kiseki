@@ -1,12 +1,12 @@
 # Formal Verification (Lean 4)
 
-Kiseki uses [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`) and the **Lean 4** (`v4.35.0`) theorem prover at two layers: **24 Anneal units** prove per-function contracts of **153 production Rust functions** against their compiled MIR, and **14 Lean 4 protocol modules** prove **93 replayed theorems** about abstract models of distributed protocols and crash recovery. **202 of the 211 invariants** in `specs/invariants.md` are named by some `.lean` file (17 of 22 families fully, 5 partially).
+Kiseki uses [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`) and the **Lean 4** (`v4.35.0`) theorem prover at two layers: **24 Anneal units** prove per-function contracts of **153 production Rust functions** against their compiled MIR, **14 Lean 4 protocol modules** prove **93 replayed theorems** about abstract models of distributed protocols and crash recovery, and **9 theorem modules** (`verification/theorem/`) prove the theorem's six safety clauses satisfiable (**2 replayed theorems**). **202 of the 211 invariants** in `specs/invariants.md` are named by some `.lean` file (17 of 22 families fully, 5 partially).
 
 Where [ADR-037](../decisions/adr/037-test-infrastructure.md) (unit tests, property-based tests, Cucumber BDD scenarios, and multi-node fault injection) exercises runtime behavior across sampled executions, an Anneal proof covers **every** legal input and caller-memory layout of the function it targets — with **zero code duplication** (`0` `.rs` files in `verification/`). A protocol module covers every interleaving **of its model**, and nothing connects the model to the shipped code.
 
 ## What this does and does not establish
 
-[The Correctness Theorem](theorem.md) states what Kiseki must guarantee: clauses (T), (O), (D), (R), (I), (N), (A) and progress (P), under the failure model Ax-F. **The theorem is not mechanized** (its §8). What exists is weaker in specific ways:
+[The Correctness Theorem](theorem.md) states what Kiseki must guarantee: clauses (T), (O), (D), (R), (I), (N), (A) and progress (P), under the failure model Ax-F. **The theorem is partly mechanized** (its §8). `verification/theorem/` states the model, the failure model and every line of (T)(O)(D)(R)(I)(A) in Lean, and proves them **jointly satisfiable**: an idealized reference system meets all six on every execution in F (`reference_satisfies`), and some such execution acks, reads, prunes with an audit gap, pins, splits and crypto-shreds (`witness`). It does **not** yet prove that the safety lemmas imply the clauses, and (N) and (P) are not stated. Everything else is weaker in specific ways:
 
 - **Anneal units** prove that a function meets its contract. Each supports some lemma of the theorem; none states a clause. A proven function is enforcement only where the shipped path calls it — `make kernel-coverage` reports 119 of 145 kernel functions referenced from production (26 orphaned, 26 allowlisted, 8 wrapper-only, 29 test-only), and several orphans guard rules that ship unenforced (see the unit table below).
 - **Protocol modules** prove lemma-level statements over models that are connected neither to each other, nor to the production code, nor to the theorem. **This holds for all 14 modules, 1–5 included**: none references a `crates/` path, and no Anneal unit binds one to production Rust. Some cannot express the theorem's gaps — `HydratorCompactionGap.lean`'s `replayPrefix` takes an immutable `fullLog`, so the pruned-log case (theorem §7 G1) is unstatable in it.
@@ -81,7 +81,7 @@ Each Anneal unit executes six fail-closed phases inside a `bubblewrap` (`linux_b
 5. **Proof elaboration**: Elaborates `Proof.lean` against `Expected.claim`, discharging `Trusted.MirSemantics.CrateTheorem` (Profile v1 `lean-miri`) or `Trusted.MirSemantics.UnitTheoremV2` (Profile v2 `CallerMemory`).
 6. **Standalone kernel replay & receipt emission**: Replays all compiled `.olean` declarations from scratch in an independent kernel checker (`leanexport` + `nanoda_bin`), verifying **`0 sorry`**, **`[propext]`**-only axioms, and **`taint_reasons: []`**, then emits a cryptographic Receipt v3 JSON artifact under `verification/receipts/`.
 
-In parallel, `./verification/verify.sh` compiles the 14 protocol modules and the `AllProtocols` aggregator in `verification/protocols/` with `-DwarningAsError=true`, audits `#print axioms` across the 93 theorems listed in `REPLAY_DECLS` (`0 sorryAx`, constructive axioms `⊆ {propext, Quot.sound}`), and replays their transitive declaration cone through `nanoda_bin`.
+In parallel, `./verification/verify.sh` compiles the 14 protocol modules and the `AllProtocols` aggregator in `verification/protocols/` with `-DwarningAsError=true`, audits `#print axioms` across the 93 theorems listed in `REPLAY_DECLS` (`0 sorryAx`, constructive axioms `⊆ {propext, Quot.sound}`), and replays their transitive declaration cone through `nanoda_bin`. The 9 theorem modules in `verification/theorem/` go through the same compile, axiom audit and replay; their 2 theorems are the `Kiseki.Theorem.*` entries of `REPLAY_DECLS`.
 
 ---
 
@@ -285,7 +285,7 @@ cargo anneal setup
 # Full gate: zero-duplication check + 24 Anneal MIR units + Receipt v3 taint audit + 14 Lean 4 protocol proofs
 make verify-lean
 
-# Protocol-only gate: compile the 14 protocol modules + aggregator, axiom audit, nanoda_bin replay of the 93 theorems
+# Protocol-only gate: compile the 14 protocol modules + aggregator and the 9 theorem modules, axiom audit, nanoda_bin replay of the 93 + 2 theorems
 ./verification/verify.sh --protocols-only
 
 # Single Anneal MIR unit

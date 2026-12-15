@@ -10,8 +10,13 @@ Anneal (`cargo-anneal v0.2.0-alpha.17`) MIR units verifying 153 live
 production Rust functions (`0` duplicated `.rs` files in `verification/`,
 `0 sorry`, `taint_reasons: []`) + **14** mechanized Lean 4.35.0 distributed
 protocol and crash-recovery modules (**93** constructive theorems replayed
-through `nanoda_bin`; `verification/verify.sh` `REPLAY_DECLS` is the
-single source of that 93 — derive it from the array, not from this line).
+through `nanoda_bin`) + the **mechanized theorem** (`verification/theorem/`,
+9 modules, **2** replayed theorems: (T)(O)(D)(R)(I)(A) are jointly
+satisfiable on every execution in F, and non-vacuously so — Phase 23a;
+derivation from the lemmas, (N) and (P) are not yet proven, see
+`specs/theorem.md` §8). `verification/verify.sh` `REPLAY_DECLS` is the
+single source of both figures (95 entries, `Kiseki.Theorem.*` the theorem's)
+— derive them from the array, not from this line.
 See `docs/architecture/formal-verification.md`.
 
 **Per-invariant Lean coverage is 202 of 211** (re-measured 2026-12-14). It

@@ -47,13 +47,13 @@ advantage.
 | D2 | Shard log `L_s(t) ∈ Δ*` | The **logical** log: every delta of shard `s` committed by time `t`, in sequence order — including those since pruned. Only the suffix `L_s[b..]` is physically held (D3); the pruned prefix survives as `κ` (D4). `L_s^r(t)` — the committed log as known to replica `r` |
 | D2b | Intent set `I_s(t)` | The writes acknowledged on shard `s` by time `t` whose intents are durable on `min_acks` replicas but not yet incorporated into `L_s` (ADR-047 §2). **`min_acks ≥ ⌊RF_s/2⌋ + 1`**, a majority of the shard's voters: only then does an intent survive every loss F2 permits, and only then does the recovery gather's quorum overlap it (ADR-047 §4). Incorporation appends **every** intent to `L_s` in perspective-sequence order — an HLC triple, totally ordered (ADR-047 §1) — and removes it from `I_s` |
 | D3 | GC boundary `b_s(t)` | The lowest sequence still retained. `L_s[b..]` is the **retained suffix** |
-| D4 | **Shard base** `κ_s,b` | `fold(σ₀, L_s[..b])` — the materialized state of everything below the boundary. The *composition store* is the base's current construction (ADR-040) |
+| D4 | **Shard base** `κ_s,b` | `fold(σ⁰_s, L_s[..b])` — the materialized state of everything below the boundary. `σ⁰_s` is the state the shard was created with: empty for a namespace's first shard, and for a shard created by a split or merge (ADR-034) the part of the system state its key range held at that moment (G32). The *composition store* is the base's current construction (ADR-040) |
 | D5 | **Shard truth** `𝕋_s` | The triple `(κ_s,b , L_s[b..] , I_s)`. The **visible** shard state is `σ_s = fold(κ_s,b , L_s[b..])`; `I_s` is truth that is durable but not yet visible. A write through a POSIX surface is never in `I_s` when acknowledged, because those surfaces apply synchronously (ADR-047 Rev-2 F-3); `I_s` may still hold other surfaces' writes at that moment |
 | D5b | **Control-plane log** `L_cp` | The control plane's Raft log: the shard map `M`, tenants, namespaces, policies, placement, device and node lifecycle (ADR-049 §D2, ADR-050). It has its own base below its own compaction point, as D4. **System truth** `𝕋 = (⨆_s 𝕋_s , L_cp)`; (O) and (D) apply to `L_cp` as to every `L_s` |
 | D6 | Shard map `M(t)` | Partitions each namespace's `hashed_key` space among the shards live at `t` (`I-L15`); split and merge change it. System state `σ(t) = ⨆_{s ∈ M(t)} σ_s(t)`, a disjoint union. This is a **definition**, so (T) has to say more than it |
 | D7 | Chunk store `C` | `ChunkId ⇀ Envelope`, write-once (`I-C1`). `id = H(plaintext)` for default tenants, `HMAC_{k_t}(plaintext)` for opted-out ones (`I-K10`). `durable(C, t) ⊆ dom C` — chunks meeting the durability standard at `t` |
 | D8 | References `refs(σ)` | The chunk IDs referenced by the compositions in `σ` |
-| D9 | View | Descriptor `d` with projection `π_d : State → View_d`. A view at watermark `w` is `π_d(σ_s|≤w)`, where `σ_s|≤w` is the fold of the truth up to sequence `w`. A **pin** keeps a prefix `w` readable until its TTL expires (`I-V4`). `Live(t)` — the prefixes readable at `t`: each shard's current state plus every unexpired pin |
+| D9 | View | Descriptor `d` with projection `π_d : State → View_d`. A view at watermark `w` is `π_d(σ_s|≤w)`, where `σ_s|≤w = fold(σ⁰_s, L_s[..w])` is the fold of the truth up to sequence `w`. A **pin** keeps a prefix `w` readable until its TTL expires (`I-V4`). `Live(t)` — the prefixes readable at `t`: each shard's current state plus every unexpired pin |
 | D10 | Principals `P` | Tenant workloads, tenant admins, the cluster admin, Kiseki processes, and the adversaries of `A-E4` (malicious insider, physical thief, network observer). `keys(P)` — the key material `P` holds |
 | D11 | Observation `obs_P(E)` | Everything `P` can observe in execution `E`: bytes on any device it can read, traffic on any link it can watch, logs, metrics, admin / advisory / telemetry responses, timing. A **random variable** over the system's coins (nonces, key generation). `obs_P^{≥τ}(E)` — the part observed at or after `τ` |
 | D12 | Tenant-equivalence `E ≈_t E'` | `E` and `E'` differ only in tenant `t`'s plaintexts, and agree on (a) their chunking — the length of every chunk, which under content-defined chunking is a function of content, not only of total length; (b) for default-dedup tenants, the chunk ID `H(p)` of each chunk `p`, which lets anyone who sees chunk IDs confirm a candidate plaintext and subsumes equality with another tenant's; (c) for opted-out tenants, which of `t`'s own chunks are equal — the per-tenant keyed ID still deduplicates within the tenant. (a)–(c) are the **declared declassification**: `A-K4` accepts (b); `I-X2` and `I-K10` imply (c); (a) follows from the chunking rule in `ubiquitous-language.md` and **no assumption yet accepts it** (G27) |
@@ -130,7 +130,7 @@ tenant's key the system is independent of that tenant's plaintext.*
 
 ```
 ∀t, s.   α_cs(composition store of s) = κ_s,b(t)          (refinement)
-∀t, X.   X not in 𝕋  ⇒  α_X(X) is a function of 𝕋(t)       (no second truth)
+∀t, X.   X not in 𝕋  ⇒  α_X(X) = π_X(σ_s|≤w_X) for its watermark w_X ≥ b   (no second truth)
 split or merge at t:   σ(t⁻) = σ(t⁺)                      (topology is invisible)
 shard s retired at t  ⇒  I_s(t) = ∅                        (no intent outlives its shard)
 
@@ -139,7 +139,9 @@ compaction:  b ≤ b'  ⇒  fold(κ_b , L[b..]) = fold(κ_b' , L[b'..])   where 
 
 `σ = ⨆ fold(κ, L[b..])` is D6's definition and asserts nothing. The
 content of (T) is the first three lines: the physical base **is** `κ`;
-nothing outside the truth is authoritative; and changing the shard map
+nothing outside the truth is authoritative — every other store is a
+projection of some prefix of it, at the store's own watermark, never
+behind the boundary; and changing the shard map
 changes no state — a split carries every name to exactly one child, and
 a merge loses none. The compaction line holds by construction (`foldl`
 over a concatenation is `foldl` over its parts); what makes advancing `b`
@@ -262,14 +264,15 @@ property is exactly as strong as that relation, and no stronger.
 ### (A) Accountability — every security-relevant act is recorded
 
 ```
-e ∈ E_sec  ⇒  e is recoverable from 𝒜 ∪ 𝕋, in at least one of three ways:
+e ∈ E_sec  ⇒  e is recoverable from 𝒜 ∪ 𝕋, in at least one of four ways:
                (a) a record of e in 𝒜
                (b) an aggregate record in 𝒜 preserving the fact of e and the count of its class
-               (c) e is itself an entry of a log in 𝕋 — while that entry is retained
+               (c) e is itself an entry of 𝕋 — a log entry or an intent — while that entry is retained
                (d) a gap record in 𝒜 naming the class, tenant and interval lost — only under
                    I-A5's safety valve, and never for a tenant in backpressure mode
 𝒜 is append-only and satisfies (D)
-π_t(𝒜) is complete for t;   π_adm(𝒜) reveals nothing (N) forbids
+π_t(𝒜) is complete for t
+π_adm(𝒜) reveals nothing (N) forbids
 ```
 
 (b) is ADR-057 R2 (`ReplicationBlocked` is sampled); (c) is ADR-057 R1
@@ -547,10 +550,60 @@ accepted, the gap is named.
 derives from `(namespace_id, composition_id)` (`composition_hash_key`),
 not from the object name, so routing does not allow name confirmation.
 
+### G31–G33 — found by mechanizing the statement (Phase 23a, same day)
+
+Writing each §4 line as a Lean definition over the abstract model
+(`verification/theorem/`) forced three lines to say exactly what they
+meant. Each was wrong as written.
+
+| # | Clause | Defect | Fix |
+|---|---|---|---|
+| G31 | (T) | "α_X(X) is a function of 𝕋(t)" is false for every view that lags: while it catches up its content changes and the truth does not | Every store outside the truth is the projection of a prefix of it, at the store's own watermark, never behind `b` |
+| G32 | D4 | `κ_s,b = fold(σ₀, L_s[..b])` is false for a shard created by a split or merge: its history before creation is in its parent's log, not its own | `σ⁰_s`, the state the shard was created with; D9's `σ_s|≤w` folds from it too |
+| G33 | (A) | Said "three ways" and listed four. Route (c) named only log entries, but D5 makes the intent set part of the truth, and an acknowledged S3 or native write is an intent before it is a log entry | "Four ways"; route (c) covers log entries and intents |
+
+The (A) block's last line was also split in two — `π_t` completeness and
+`π_adm` disclosure — because they belong to different clauses: the first
+is (A)'s, the second is (N)'s and is mechanized with it.
+
 ## 8. Mechanization
 
-**No machine-checked statement of this theorem exists.** What does exist
-is weaker in specific ways:
+**Mechanization is in progress (Phase 23). What is machine-checked today
+is the statement and its satisfiability, not its derivation.**
+
+| Part | Status | Where |
+|---|---|---|
+| Abstract model (D1–D15) and failure model F | Stated | `verification/theorem/TheoremModel.lean`, `TheoremFailure.lean` |
+| Every §4 line of (T)(O)(D)(R)(I)(A) | Stated, one tagged `def` each; `make theorem-sync` fails if a line and its `def` drift apart | `TheoremClauses.lean` |
+| The two (N) lines and the `π_adm` line | Not yet stated (deferred to Phase C; the gate's `--final` mode rejects them) | — |
+| Satisfiability of (T)(O)(D)(R)(I)(A) | **Proven**: every execution of a reference system inside F satisfies all six (`reference_satisfies`) | `TheoremSatisfiable.lean` |
+| Non-vacuity | **Proven**: some such execution acknowledges a write, answers a read with it, prunes past a stalled audit consumer and records the gap, pins, splits a shard and destroys a tenant key (`witness`) | `TheoremWitness.lean` |
+| Derivation: the §5 safety lemmas imply the clauses | Not yet (Phase B) | — |
+| (N), (P) | Not yet (Phase C) | — |
+
+Both proved theorems use only `propext` and `Quot.sound` and pass the
+independent `nanoda_bin` replay in `verify.sh`.
+
+What satisfiability does and does not say:
+
+- It says the six clauses are **jointly consistent**: one system meets
+  all of them at once, on every execution in F, and the witness shows
+  that set of executions is not trivial. Reading had already found lines
+  that contradicted each other (§7); until this proof nothing showed the
+  repaired set could be met.
+- The reference system is **idealized**. Each shard has one logical log,
+  and every replica holds exactly that log, so (O)'s no-split-brain line
+  holds by construction. Reads answer at the full log, or `unavailable`
+  while intents are pending. It shows the clauses can be met. It does not
+  show that a replicated system with real quorums meets them, and it says
+  nothing about the code.
+- F is modelled through its observable effect at this abstraction. F2
+  bounds crashes by the copy count, F3 forbids chunk loss, and F7's
+  `kmsLoss` is unrestricted. F1, F4, F5 and F6 impose nothing further
+  here; `TheoremFailure.lean` says why for each.
+- Writing the lines down found G31–G33 (§7).
+
+What exists outside `verification/theorem/` is weaker in specific ways:
 
 - The 24 Anneal units (`verification/inplace_*`) prove per-function
   contracts against production MIR. Each supports some lemma; none
@@ -566,8 +619,7 @@ is weaker in specific ways:
 - "202 of 211 invariants named by a `.lean` file" counts lemmas that are
   mentioned, not clauses that are proven.
 
-If this theorem is mechanized, the target is one statement: clauses
-(T)–(A) and (P) over an abstract model with Ax-F explicit, plus a proof
-that the §5 lemmas imply them. That is also the test for whether a
-lemma earns its place: a lemma the proof does not use belongs in Π or
-nowhere.
+The target remains one statement: clauses (T)–(A) and (P) over the
+abstract model with Ax-F explicit, plus a proof that the §5 lemmas imply
+them. That is also the test for whether a lemma earns its place: a lemma
+the proof does not use belongs in Π or nowhere.
