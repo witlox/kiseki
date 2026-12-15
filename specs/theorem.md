@@ -1,7 +1,9 @@
 # Theorem — Kiseki
 
 **Status**: Stated 2026-12-15; amended the same day for ADR-047's intent
-store (G5) and ADR-057's audit decisions (G6). Not mechanized (§8).
+store (G5) and ADR-057's audit decisions (G6), and again after an
+adversarial re-read found eleven defects in the statement itself
+(G7–G17). Not mechanized (§8).
 **Read after** `domain-model.md`. **Read before** `invariants.md`.
 
 `domain-model.md` says what exists. This file says what must be true of
@@ -16,8 +18,8 @@ it, as one theorem. Everything else in `specs/` is subordinate to it:
 
 An invariant that serves no clause, corollary or obligation here is
 misfiled or unnecessary. An invariant whose rule contradicts a clause is
-wrong, whatever its status column says — §7 records the six found when
-this file was written.
+wrong, whatever its status column says — §7 records the gaps found in
+the lemmas (G1–G6) and in this statement itself (G7–G17).
 
 Structure: Definitions (§1) → Axioms (§2) → Theorem (§3) → Clauses (§4)
 → Lemma index (§5) → Corollaries (§6) → Gaps found and resolved (§7) →
@@ -28,27 +30,32 @@ Mechanization (§8).
 ## 1. Definitions
 
 Notation: `u ⊑ v` — `u` is a prefix of `v`. `L[..b]` — the deltas of
-`L` with sequence `< b`; `L[b..]` — those with sequence `≥ b`.
+`L` with sequence `< b`; `L[b..]` — those with sequence `≥ b`; `L[a..c]` — those with
+`a ≤` sequence `< c`.
 `fold(σ, L) = foldl apply σ L`. `□φ` — `φ` holds at every later time.
+`X ≈_c Y` — the distributions `X` and `Y` are computationally
+indistinguishable: no polynomial-time distinguisher has non-negligible
+advantage.
 
 | # | Object | Definition |
 |---|---|---|
 | D1 | Delta `δ ∈ Δ` | `(header, payload)`: header system-visible, payload tenant-encrypted (`I-L7`). `apply : State × Δ → State` is **total** — a structurally un-applyable delta applies as the identity (`I-CP6`) |
-| D2 | Shard log `L_s(t) ∈ Δ*` | The deltas of shard `s` committed by time `t`, in sequence order |
+| D2 | Shard log `L_s(t) ∈ Δ*` | The **logical** log: every delta of shard `s` committed by time `t`, in sequence order — including those since pruned. Only the suffix `L_s[b..]` is physically held (D3); the pruned prefix survives as `κ` (D4). `L_s^r(t)` — the committed log as known to replica `r` |
 | D2b | Intent set `I_s(t)` | The writes acknowledged on shard `s` by time `t` whose intents are quorum-durable but not yet incorporated into `L_s` (ADR-047 §2). Incorporation appends them to `L_s` in perspective-sequence order and removes them from `I_s` |
 | D3 | GC boundary `b_s(t)` | The lowest sequence still retained. `L_s[b..]` is the **retained suffix** |
 | D4 | **Shard base** `κ_s,b` | `fold(σ₀, L_s[..b])` — the materialized state of everything below the boundary. The *composition store* is the base's current construction (ADR-040) |
 | D5 | **Shard truth** `𝕋_s` | The triple `(κ_s,b , L_s[b..] , I_s)`. The **visible** shard state is `σ_s = fold(κ_s,b , L_s[b..])`; `I_s` is truth that is durable but not yet visible. On POSIX surfaces `I_s` is empty at every acknowledgement, because they apply synchronously (ADR-047 Rev-2 F-3) |
-| D6 | Shard map `M` | Partitions each namespace's `hashed_key` space among shards (`I-L15`). System state `σ = ⨆_s σ_s`, a disjoint union over `M` |
+| D6 | Shard map `M(t)` | Partitions each namespace's `hashed_key` space among the shards live at `t` (`I-L15`); split and merge change it. System state `σ(t) = ⨆_{s ∈ M(t)} σ_s(t)`, a disjoint union. This is a **definition**, so (T) has to say more than it |
 | D7 | Chunk store `C` | `ChunkId ⇀ Envelope`, write-once (`I-C1`). `id = H(plaintext)` for default tenants, `HMAC_{k_t}(plaintext)` for opted-out ones (`I-K10`). `durable(C, t) ⊆ dom C` — chunks meeting the durability standard at `t` |
 | D8 | References `refs(σ)` | The chunk IDs referenced by the compositions in `σ` |
-| D9 | View | Descriptor `d` with projection `π_d : State → View_d`. A view at watermark `w` is `π_d(σ_s|≤w)`, where `σ_s|≤w` is the fold of the truth up to sequence `w` |
+| D9 | View | Descriptor `d` with projection `π_d : State → View_d`. A view at watermark `w` is `π_d(σ_s|≤w)`, where `σ_s|≤w` is the fold of the truth up to sequence `w`. A **pin** keeps a prefix `w` readable until its TTL expires (`I-V4`). `Live(t)` — the prefixes readable at `t`: each shard's current state plus every unexpired pin |
 | D10 | Principals `P` | Tenant workloads, tenant admins, the cluster admin, Kiseki processes, and the adversaries of `A-E4` (malicious insider, physical thief, network observer). `keys(P)` — the key material `P` holds |
-| D11 | Observation `obs_P(E)` | Everything `P` can observe in execution `E`: bytes on any device it can read, traffic on any link it can watch, logs, metrics, admin / advisory / telemetry responses, timing |
-| D12 | Tenant-equivalence `E ≈_t E'` | `E` and `E'` differ only in tenant `t`'s plaintexts, and agree on (a) their lengths and (b) for default-dedup tenants, which of them equal another tenant's plaintext. (a) and (b) are the **declared declassification** (`A-K4`, `I-K10`, `I-K14`) |
+| D11 | Observation `obs_P(E)` | Everything `P` can observe in execution `E`: bytes on any device it can read, traffic on any link it can watch, logs, metrics, admin / advisory / telemetry responses, timing. A **random variable** over the system's coins (nonces, key generation). `obs_P^{≥τ}(E)` — the part observed at or after `τ` |
+| D12 | Tenant-equivalence `E ≈_t E'` | `E` and `E'` differ only in tenant `t`'s plaintexts, and agree on (a) their lengths and (b) for default-dedup tenants, the chunk ID `H(p)` of each plaintext `p`. (b) lets anyone who sees chunk IDs confirm a candidate plaintext, and subsumes equality with another tenant's plaintext. (a) and (b) are the **declared declassification** — `A-K4` accepts (b) as "existence confirmation with candidate plaintext"; `I-K10`, `I-K14` |
 | D13 | Audit log `𝒜` | Append-only sequence of audit records. `π_t(𝒜)` — tenant `t`'s export; `π_adm(𝒜)` — the cluster-admin view |
 | D13b | Security-relevant events `E_sec` | The **closed** set of event classes clause (A) quantifies over — enumerated in §4 (A). An event outside it is not required to be audited. Adding a class is a spec change |
 | D14 | `ack(δ, t)` | The client receives success, at time `t`, for the write carrying `δ` |
+| D15 | Abstraction `α_X` | For a physical store `X`, the map from its contents to the object of this table it represents. The composition store's is `α_cs`, onto `κ_s,b` |
 
 ---
 
@@ -86,17 +93,23 @@ rule (`I-T5`). Wall clock is authoritative only for durations; any bound
 expressed in wall time inherits the clock quality of the nodes measuring
 it (`I-T6`).
 
+**Ax-S — partial synchrony.** After some unknown time GST, every message
+between two non-crashed, connected nodes is delivered within an unknown
+bound Δ. Before GST, F5 holds unrestricted. Only (P) uses Ax-S; no
+safety clause may depend on it. Without it (P) is unprovable: no
+deterministic consensus terminates under unbounded delay (FLP).
+
 ---
 
 ## 3. The theorem
 
 > **For every execution `E ∈ F`, Kiseki satisfies (T) ∧ (O) ∧ (D) ∧ (R)
-> ∧ (I) ∧ (N) ∧ (A) at all times, and (P) whenever the quorums of F2 are
-> reachable.**
+> ∧ (I) ∧ (N) ∧ (A) at all times, and (P) after GST (Ax-S) whenever the
+> quorums of F2 are reachable.**
 
 The first seven clauses are **safety**: they may never be violated, even
-while the system is unavailable. (P) is **progress**: it may lapse while
-quorums are unreachable, and must return when they are.
+while the system is unavailable. (P) is **progress**: it may lapse before GST
+or while quorums are unreachable, and must return once both hold.
 
 In one sentence: *the filesystem is the fold of a replicated, append-only
 log over a durable base; every read is a projection of a durable prefix
@@ -111,15 +124,21 @@ tenant's key the system is independent of that tenant's plaintext.*
 ### (T) Truth — state is a function of the truth
 
 ```
-∀t.  σ(t) = ⨆_s fold(κ_s,b(t) , L_s(t)[b(t)..])
+∀t, s.   α_cs(composition store of s) = κ_s,b(t)          (refinement)
+∀t, X.   X not in 𝕋  ⇒  α_X(X) is a function of 𝕋(t)       (no second truth)
+split or merge at t:   σ(t⁻) = σ(t⁺)                      (topology is invisible)
 
-and the right-hand side does not depend on where b sits:
-     b ≤ b'  ⇒  fold(κ_b , L[b..]) = fold(κ_b' , L[b'..])   where κ_b' = fold(κ_b , L[b..b'])
+compaction:  b ≤ b'  ⇒  fold(κ_b , L[b..]) = fold(κ_b' , L[b'..])   where κ_b' = fold(κ_b , L[b..b'])
 ```
 
-The second line is the **compaction lemma**: advancing the boundary
-moves deltas into the base without changing the state. Every store other
-than the truth is a cache of `σ` and may be rebuilt from it (C1).
+`σ = ⨆ fold(κ, L[b..])` is D6's definition and asserts nothing. The
+content of (T) is the first three lines: the physical base **is** `κ`;
+nothing outside the truth is authoritative; and changing the shard map
+changes no state — a split carries every name to exactly one child, and
+a merge loses none. The compaction line holds by construction (`foldl`
+over a concatenation is `foldl` over its parts); what makes advancing `b`
+harmless is the refinement line, not the algebra. Every store outside
+the truth may be rebuilt from it (C1).
 
 Intents are truth that is not yet state. Incorporation is the only
 transition from `I_s` to `L_s`, and it is deterministic — perspective
@@ -142,8 +161,9 @@ Order across shards is causal only (HLC, `I-T7`), never total.
 ### (D) Durability — nothing acknowledged is lost
 
 ```
-ack(δ, t)  ⇒  □ ( δ ∈ I_s  ∨  δ ∈ L_s[b..]  ∨  δ's effect is in κ_s,b )
+ack(δ, t)  ⇒  □ ( δ ∈ I_s  ∨  δ ∈ L_s )                     (L_s logical, D2)
 ack(δ, t)  ⇒  □ ( refs(δ) ⊆ durable(C) )     while any composition references them
+δ ∈ L_s ∪ I_s, tenant t  ⇒  □ decryptable by t's authorized principals, unless F7
 ```
 
 and **the truth itself** — `κ_s,b`, `L_s[b..]` and `I_s` — is held to the
@@ -151,34 +171,66 @@ quorum standard, and after any failure `F` permits it can be **restored
 to full redundancy**. The second half is not implied by the first; F6 is
 why it is needed (§7, G2).
 
+Membership in the logical log is the test, not the presence of `δ`'s
+effect: a later write may overwrite or delete that effect, and that is
+not loss. A pruned `δ` is held physically as `κ`, which is why the base
+is part of the truth. The third line closes the case where every byte is
+durable and the key is not: losing a system key epoch loses the data.
+`I-K6` covers rotation; no lemma yet states that system key material is
+itself durable (G16).
+
 ### (R) Reads — every answer is a projection of a durable prefix
 
 A read either fails with a typed error, or returns `π_d(σ_s|≤w)` for
-some `w ≥ w_p`:
+some `w ≥ floor`, where the surface sets the floor (`I-V3`):
 
 ```
-POSIX / NFS / FUSE      w covers every write whose close or fsync completed before the read began
-S3 / object / native    now − time(w) ≤ max(view preference, compliance floor)     (I-K9, I-CS2)
+POSIX / NFS / FUSE      floor covers every write whose close or fsync completed before the read began
+S3 / object / native    now − time(floor) ≤ max(view preference, compliance floor)    (I-K9, I-CS2)
+                        and covers the client's perspective sequence if it presents one (ADR-014)
 ```
 
-Forbidden outright: an answer that is not a projection of **any**
-prefix — a state that skipped a range — and reporting an object absent
-while it exists. Unavailable is permitted. Wrong is not.
+A read touching several shards returns, per shard `s`, a projection of
+some `w_s ≥ floor_s`; no cross-shard cut is promised (C6). (R) does not
+require monotonic reads — two reads may be served from prefixes in
+either order — and no lemma currently adds that for any surface.
+
+Forbidden outright: an answer that is not a projection of a prefix at or
+above the floor. That covers a state that skipped a range (C4), and a
+"not found" that no such prefix supports: a node that cannot serve a
+prefix must answer unavailable, not absent. An object absent from the
+prefix served may be reported absent — that is the bounded staleness
+`I-CS2` permits and ADR-014 describes for S3. Unavailable is permitted.
+Wrong is not.
 
 ### (I) Integrity — nothing visible dangles, nothing needed is reclaimed
 
 ```
-∀ w visible to any reader:   refs(σ_s|≤w) ⊆ durable(C)
-chunk c leaves C   ⇒  refcount(c) = 0  ∧  no retention hold on c
-delta δ leaves L_s ⇒  every consumer has passed δ  ∧  κ_s,b covers δ under (D)
+∀ w ∈ Live(t):    refs(σ_s|≤w) ⊆ durable(C)
+chunk c leaves C  ⇒  refcount(c) = 0  ∧  no retention hold on c  ∧  no w ∈ Live(t) references c
+δ leaves the retained suffix  ⇒  every consumer has passed δ  ∧  κ_s,b covers δ under (D)
 ```
+
+The pin condition is not redundant. `refcount` counts the current state,
+and an unexpired pin (`I-V4`) can hold an older prefix that references a
+chunk the current state has dropped. `I-C2` alone does not discharge the
+second line; `I-V4` — pins hold back GC until they expire — supplies
+the rest. An expired pin is out of `Live` and protects nothing: that is
+`I-V4`'s revocation.
 
 ### (N) Isolation — independence from plaintext without the key
 
 ```
-∀t. ∀P with K_t ∉ keys(P):   E ≈_t E'  ⇒  obs_P(E) = obs_P(E')
-after destroy(K_t) at τ:     the same holds for every P, Kiseki included, from τ + the I-K15 bound
+∀t. ∀P with K_t ∉ keys(P):   E ≈_t E'  ⇒  obs_P(E) ≈_c obs_P(E')
+after destroy(K_t) at τ:     ∀P, Kiseki included:  E ≈_t E'  ⇒  obs_P^{≥τ+β}(E) ≈_c obs_P^{≥τ+β}(E')
+                             where β is the I-K15 bound
 ```
+
+Equality would be false: different plaintexts encrypt to different
+bytes, and the bytes are observable. The clause is computational because
+Ax-C is. The shred line covers only what is observed after the bound — a
+workload that read plaintext before `τ` keeps it, and no system can take
+it back.
 
 The client edge is exempt by design: a workload authorized for `t`
 receives plaintext (`I-K2`, `I-PN3`) because it acts with `t`'s
@@ -188,7 +240,7 @@ property is exactly as strong as that relation, and no stronger.
 ### (A) Accountability — every security-relevant act is recorded
 
 ```
-e ∈ E_sec  ⇒  e is recoverable from 𝒜 ∪ 𝕋, in exactly one of three ways:
+e ∈ E_sec  ⇒  e is recoverable from 𝒜 ∪ 𝕋, in at least one of three ways:
                (a) a record of e in 𝒜
                (b) an aggregate record in 𝒜 preserving the fact of e and the count of its class
                (c) e is itself a delta in 𝕋 — the log already is its record
@@ -224,11 +276,16 @@ ADR-057's and its escalation's concern, not this file's.
 
 ### (P) Progress — whenever F2's quorums are reachable
 
-Every request completes in bounded time — acknowledged, or rejected with
-a typed retriable or terminal error. Every quorum-durable intent is
-incorporated in bounded time: the stability watermark advances on a
-majority, so one slow replica cannot stall it (ADR-047 Rev-2 F-1). The GC
-boundary advances whenever every consumer advances. No advisory, telemetry or cache component can
+Every request completes in bounded time. A request that is well formed,
+authorized and within quota — and, for a read, names an object present
+in some prefix at or above its floor — **succeeds**; a typed error is
+permitted only when one of those conditions fails or the target's quorum
+is unreachable. Without that sentence a system that rejects everything
+satisfies the theorem. Every quorum-durable intent is incorporated in
+bounded time: the stability watermark advances on a majority, so one
+slow replica cannot stall it (ADR-047 Rev-2 F-1). The GC boundary
+advances whenever every consumer advances and the base meets `I-L4`'s
+precondition (G2). No advisory, telemetry or cache component can
 delay the data path.
 
 ---
@@ -387,6 +444,32 @@ keeps shard splits out of the audit log and whose R2 samples
 class pinned to its lemma, and (A) requires recoverability from
 `𝒜 ∪ 𝕋` in one of three stated ways.
 
+### G7–G17 — defects in the statement itself (adversarial re-read, same day)
+
+G1–G6 were lemmas that could not prove the theorem. These eleven were
+the theorem stating something false, unprovable or empty. Each is fixed
+in place above; the table records what was wrong.
+
+| # | Clause | Defect | Fix |
+|---|---|---|---|
+| G7 | (N) | Required `obs_P(E) = obs_P(E')`. Different plaintexts encrypt to different bytes, so this is false the moment anything is stored. The shred line also covered observations made *before* destruction | `≈_c` over observations as random variables (D11), matching Ax-C. Shred line restricted to `obs^{≥τ+β}` |
+| G8 | (D) | "δ's effect is in κ" — undefined, and false once a later write overwrites δ, which is not loss | Membership in the **logical** log (D2) |
+| G9 | (R) | Forbade reporting an object absent "while it exists", which `I-CS2` (Confirmed) and ADR-014 permit for S3. Used an undefined floor `w_p`; silent on multi-shard and monotonic reads | Floor defined per surface. Forbidden: an answer — including "not found" — that no prefix at or above the floor supports. Multi-shard and monotonicity stated |
+| G10 | (I) | Reclamation keyed on `refcount`, which counts the current state; an unexpired pin can still reference the chunk | `Live(t)` (D9); reclamation also requires that no live prefix references `c`. `I-C2` alone is insufficient; `I-V4` supplies the rest |
+| G11 | (P) | Unprovable: bounded-time completion under F5's unbounded delays contradicts FLP | Ax-S, partial synchrony; (P) holds after GST |
+| G12 | (T) | Its first line was D6's definition — true by construction, asserting nothing | Refinement via an abstraction function (D15): the composition store **is** `κ`; nothing else is authoritative |
+| G13 | (P) | Satisfied by a system that rejects every request with a typed error | Valid requests must succeed |
+| G14 | (T) | Truth was defined over a fixed shard set; nothing required split or merge to preserve state | `σ(t⁻) = σ(t⁺)` across topology changes. Escalation `2026-12-12-split-midpoint-carry-loss-…` is the violation this names |
+| G15 | (D) | The built ADR-047 ancient cutoff drops re-gathered intents behind a log-index cutoff during leader recovery (`raft_shard_store.rs` §"PART 8 §6", counter `kiseki_log_dedup_ancient_refused_total`). F5 permits a partition of any length. If an acknowledged intent that was **never incorporated** can reach that path, the shipped code violates (D) inside `F` | None to the clause: (D) is the spec. **Not checked** whether such an intent can reach the cutoff — an enforcement question for ADR-047's gate-2 |
+| G16 | (D) | Durable ciphertext whose key is lost satisfies "nothing acknowledged is lost" | Decryptability line in (D). `I-K6` covers rotation only; no lemma states that system key material is durable — a lemma is owed |
+| G17 | (N) | D12 declassified only cross-tenant plaintext equality. `H(p)` as chunk ID lets anyone who sees IDs confirm any candidate plaintext — more than equality with another tenant's data | D12 (b) declassifies `H(p)`, which is exactly what `A-K4` already accepts |
+
+Also corrected: (A) said "exactly one" of its three routes; leases use
+two. It now says "at least one". The lemma index is unchanged, but G10
+and G16 show that the role assignment is a classification rather than a
+derivation: `I-V4` (filed under R) is also load-bearing for (I), and (D)
+now needs a lemma that does not exist.
+
 ## 8. Mechanization
 
 **No machine-checked statement of this theorem exists.** What does exist
@@ -400,6 +483,9 @@ is weaker in specific ways:
   to the code, nor to this theorem. Some cannot express its gaps:
   `HydratorCompactionGap.lean`'s `replayPrefix` takes an immutable
   `fullLog`, so G1 is unstatable in it.
+- G7, G10 and G11 are the kind of error a mechanized statement catches
+  at once: a false equality, an unsatisfiable conjunction between two
+  lines, and a progress claim with no synchrony hypothesis.
 - "202 of 211 invariants named by a `.lean` file" counts lemmas that are
   mentioned, not clauses that are proven.
 

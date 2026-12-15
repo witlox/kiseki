@@ -2486,3 +2486,46 @@ settles design, not enforcement.
 
 **Checks.** Seven Python gates pass; lemma index still 211/211; mirror
 synced. No code changed.
+
+## Phase 22i — the theorem's own statement re-read adversarially: eleven defects fixed in place (2026-12-15)
+
+**Why.** Asked whether the theorem was complete and sound, a re-read found
+that it was neither. These were not lemma gaps like G1–G6: the statement
+itself said something false, unprovable or empty.
+
+**What was wrong, and the fix (theorem §7 G7–G17).**
+- **False:** (N) demanded exact equality of observations, which
+  encryption makes false (G7 → computational indistinguishability). (D)
+  tested "δ's effect is in κ", which an overwrite makes false (G8 →
+  membership in the logical log). (R) forbade the bounded-stale 404 that
+  Confirmed `I-CS2` and ADR-014 permit (G9 → "not found" must be backed by
+  a prefix at or above the floor). (I) let a chunk be reclaimed while an
+  unexpired pin still referenced it (G10 → `Live(t)`).
+- **Unprovable:** (P) under F5's unbounded delays contradicts FLP (G11 →
+  Ax-S, partial synchrony).
+- **Empty:** (T)'s first line was D6's definition (G12 → refinement via an
+  abstraction function). (P) was satisfied by rejecting every request
+  (G13 → valid requests must succeed).
+- **Missing:** shard split and merge preserving state (G14), decryptability
+  of durable data (G16), and the declassification `A-K4` already accepts
+  (G17 → D12 declassifies `H(p)`).
+- **Against the code, not the clause:** G15 — the built ADR-047 ancient
+  cutoff drops re-gathered intents during leader recovery. If an acked,
+  never-incorporated intent can reach it, the shipped path violates (D).
+  **Not checked** whether it can; owed to ADR-047 gate-2.
+
+**Owed as a result.** A lemma stating that system key material is durable
+(G16) — none exists; `I-K6` covers rotation only. The lemma index is
+unchanged (211/211), but `I-V4` is now load-bearing for (I) as well as (R).
+
+**Also this phase.** The theorem is published in the book as
+`docs/architecture/theorem.md`, an mdbook `{{#include}}` of
+`specs/theorem.md`, so the published copy cannot drift. The book was built
+locally and the page renders. The Lean module 6–8 headers were
+committed (`e35f8670`) after `make verify-lean` passed: 24/24 Anneal
+units, 93 protocol theorems, 0 sorry. Its first two attempts failed on
+the environment (`cargo-anneal` not on `PATH`, then the `/tmp` quota)
+before checking any proof.
+
+**Checks.** Lemma index 211/211; `mdbook build` renders the page,
+including G17 and Ax-S. No code changed.
