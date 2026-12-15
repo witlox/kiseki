@@ -1,0 +1,77 @@
+/-
+  Umbrella for the mechanized theorem (`specs/theorem.md`). `verify.sh`
+  audits every `#print axioms` line below against {propext, Quot.sound} and
+  replays the same declarations through nanoda_bin; the count is pinned to the
+  `Kiseki.Theorem.*` entries of `REPLAY_DECLS`.
+-/
+import TheoremWitness
+import TheoremRefLemmas
+import TheoremBridge
+import TheoremMain
+import BridgeKeyEnvelopeSeparation
+import BridgeAdvisoryIsolation
+import BridgeDecoupledAckRaft
+import BridgeChunkRefcountConvergence
+import BridgeBootOrderAndPlacement
+import BridgeHydratorCompactionGap
+import BridgeCompositionOverlayAndCache
+import BridgeTopologyDrainAndMerge
+import BridgeSlabCompactorTiering
+import BridgeNativeGatewaySemantics
+
+#print axioms Kiseki.Theorem.reference_satisfies
+#print axioms Kiseki.Theorem.witness
+#print axioms Kiseki.Theorem.safety_from_lemmas
+#print axioms Kiseki.Theorem.reference_lemmas
+
+-- Phase 23c: (N), the π_adm line, and the theorem as one statement.
+#print axioms Kiseki.Theorem.kiseki_safety
+#print axioms Kiseki.Theorem.reference_satisfies_all
+#print axioms Kiseki.Theorem.n_from_lemmas
+#print axioms Kiseki.Theorem.ref_NLemmas
+#print axioms Kiseki.Theorem.n_witness
+
+-- Phase 23b bridges (rule 6): each proves an abstract lemma from a
+-- protocol module's own theorems.
+#print axioms Kiseki.Theorem.policy_falsifies_no_clause
+#print axioms Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_L3
+#print axioms Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_L5
+#print axioms Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_CS1_ack
+#print axioms Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_V2_watermark
+#print axioms Kiseki.Theorem.BridgeChunkRefcountConvergence.bridge_I_C2
+#print axioms Kiseki.Theorem.BridgeChunkRefcountConvergence.coupled_admits_deletion
+#print axioms Kiseki.Theorem.BridgeBootOrderAndPlacement.cp_move_supports_I_X3
+#print axioms Kiseki.Theorem.BridgeBootOrderAndPlacement.move_without_guard_falsifies_I_X3
+#print axioms Kiseki.Theorem.BridgeBootOrderAndPlacement.ordinary_restart_meets_hypotheses
+#print axioms Kiseki.Theorem.BridgeHydratorCompactionGap.hydrator_store_I_X3
+#print axioms Kiseki.Theorem.BridgeHydratorCompactionGap.hydrator_views_I_V2
+#print axioms Kiseki.Theorem.BridgeHydratorCompactionGap.advance_without_apply_breaks_refinement
+#print axioms Kiseki.Theorem.BridgeHydratorCompactionGap.witness_commits
+#print axioms Kiseki.Theorem.BridgeCompositionOverlayAndCache.overlay_store_I_V2
+#print axioms Kiseki.Theorem.BridgeCompositionOverlayAndCache.redb_first_read_breaks_refinement
+#print axioms Kiseki.Theorem.BridgeCompositionOverlayAndCache.inline_threshold_I_L3
+#print axioms Kiseki.Theorem.BridgeTopologyDrainAndMerge.drain_I_N3_quorum
+#print axioms Kiseki.Theorem.BridgeTopologyDrainAndMerge.drain_witness
+#print axioms Kiseki.Theorem.BridgeSlabCompactorTiering.bridge_I_C2
+#print axioms Kiseki.Theorem.BridgeSlabCompactorTiering.bridge_I_V4
+#print axioms Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_V5
+#print axioms Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_A7_policy
+#print axioms Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_NG7
+#print axioms Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_NG23
+
+-- Phase 23c bridges: the two modules Phase 23b left waiting for (N).
+#print axioms Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_K1
+#print axioms Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_L7
+#print axioms Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_K2
+#print axioms Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_K4
+#print axioms Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_T3
+#print axioms Kiseki.Theorem.BridgeKeyEnvelopeSeparation.witness
+#print axioms Kiseki.Theorem.BridgeKeyEnvelopeSeparation.plaintext_image_not_confined
+#print axioms Kiseki.Theorem.BridgeKeyEnvelopeSeparation.unfiltered_log_not_wrapped
+#print axioms Kiseki.Theorem.BridgeAdvisoryIsolation.bridge_WA5
+#print axioms Kiseki.Theorem.BridgeAdvisoryIsolation.bridge_K4
+#print axioms Kiseki.Theorem.BridgeAdvisoryIsolation.bridge_K10
+#print axioms Kiseki.Theorem.BridgeAdvisoryIsolation.wa5_witness
+#print axioms Kiseki.Theorem.BridgeAdvisoryIsolation.payload_kept_out_by_admission
+#print axioms Kiseki.Theorem.BridgeAdvisoryIsolation.module_P_iff_one_aux
+#print axioms Kiseki.Theorem.BridgeAdvisoryIsolation.hypotheses_bite

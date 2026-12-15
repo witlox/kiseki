@@ -233,19 +233,50 @@ fi
 PROTOCOL_MODULES=(
   DecoupledAckRaft
   ChunkRefcountConvergence
-  BlockJournalCrash
   HydratorCompactionGap
   TopologyDrainAndMerge
-  TierQuotaAccounting
   SlabCompactorTiering
-  DeviceInventoryBudgets
   KeyEnvelopeSeparation
   NativeGatewaySemantics
   AdvisoryIsolation
   BootOrderAndPlacement
   CompositionOverlayAndCache
-  AuditOrderingAndAvailability
   AllProtocols
+)
+
+# The mechanized theorem (specs/theorem.md, Phase 23). Compiled in dependency
+# order into the same build dir, audited by the same axiom gate, replayed by
+# the same nanoda_bin run (exported from the TheoremAll umbrella).
+THEOREM_MODULES=(
+  TheoremModel
+  TheoremFailure
+  TheoremClauses
+  TheoremReference
+  TheoremInvariant
+  TheoremPreservation
+  TheoremSatisfiable
+  TheoremWitness
+  TheoremLemmas
+  TheoremDerivation
+  TheoremRefLemmas
+  TheoremBridge
+  BridgeDecoupledAckRaft
+  BridgeChunkRefcountConvergence
+  BridgeBootOrderAndPlacement
+  BridgeHydratorCompactionGap
+  BridgeCompositionOverlayAndCache
+  BridgeTopologyDrainAndMerge
+  BridgeSlabCompactorTiering
+  BridgeNativeGatewaySemantics
+  TheoremCrypto
+  TheoremNLemmas
+  TheoremNDerivation
+  TheoremNReference
+  TheoremProgress
+  TheoremMain
+  BridgeKeyEnvelopeSeparation
+  BridgeAdvisoryIsolation
+  TheoremAll
 )
 
 # Single source of truth for the audited protocol theorem set: this list
@@ -263,9 +294,6 @@ REPLAY_DECLS=(
   Kiseki.Protocols.ChunkRefcountConvergence.refcount_converges_order_independently
   Kiseki.Protocols.ChunkRefcountConvergence.early_decrement_commutes_with_create
   Kiseki.Protocols.ChunkRefcountConvergence.gc_eligible_iff_zero_net_refs_and_no_holds
-  Kiseki.Protocols.BlockJournalCrash.applyOp_idempotent
-  Kiseki.Protocols.BlockJournalCrash.crash_mid_apply_recovery_exact
-  Kiseki.Protocols.BlockJournalCrash.replay_batch_idempotent
   Kiseki.Protocols.HydratorCompactionGap.empty_read_deltas_never_false_halts
   Kiseki.Protocols.HydratorCompactionGap.positive_gap_evidence_halts
   Kiseki.Protocols.HydratorCompactionGap.batch_commit_preserves_replay_prefix
@@ -277,19 +305,10 @@ REPLAY_DECLS=(
   Kiseki.Protocols.TopologyDrainAndMerge.mergeDeltasByHlc_preserves_sorted
   Kiseki.Protocols.TopologyDrainAndMerge.inline_redb_gc_preserves_all_live_deltas
   Kiseki.Protocols.TopologyDrainAndMerge.topology_event_or_lag_always_evicts_affected_layout
-  Kiseki.Protocols.TierQuotaAccounting.placement_determined_by_policy_and_hint
-  Kiseki.Protocols.TierQuotaAccounting.charge_increases_total_by_exactly
-  Kiseki.Protocols.TierQuotaAccounting.charge_leaves_others_untouched
-  Kiseki.Protocols.TierQuotaAccounting.full_delete_leaves_no_residue
   Kiseki.Protocols.SlabCompactorTiering.cold_flip_implies_slab_durable
   Kiseki.Protocols.SlabCompactorTiering.cold_flip_implies_hot_durable
   Kiseki.Protocols.SlabCompactorTiering.evict_implies_cold_and_durable
   Kiseki.Protocols.SlabCompactorTiering.slab_deletable_head_unreferenced
-  Kiseki.Protocols.DeviceInventoryBudgets.admissible_implies_fits
-  Kiseki.Protocols.DeviceInventoryBudgets.gate_admits_implies_head_fits
-  Kiseki.Protocols.DeviceInventoryBudgets.canonical_sum_is_order_insensitive
-  Kiseki.Protocols.DeviceInventoryBudgets.interval_independent_of_store_count
-  Kiseki.Protocols.DeviceInventoryBudgets.idle_stores_cost_no_fsyncs
   Kiseki.Protocols.KeyEnvelopeSeparation.plaintext_never_persists
   Kiseki.Protocols.KeyEnvelopeSeparation.persisted_is_sealed_and_authenticated
   Kiseki.Protocols.KeyEnvelopeSeparation.internal_wire_never_carries_plaintext
@@ -336,20 +355,67 @@ REPLAY_DECLS=(
   Kiseki.Protocols.CompositionOverlayAndCache.threshold_changes_apply_prospectively_only
   Kiseki.Protocols.CompositionOverlayAndCache.writable_shared_mmap_is_enotsup
   Kiseki.Protocols.CompositionOverlayAndCache.ds_crash_recovery_is_a_noop
-  Kiseki.Protocols.AuditOrderingAndAvailability.raft_sequence_is_a_total_order
-  Kiseki.Protocols.AuditOrderingAndAvailability.hlc_breaks_ties_on_logical_counter
-  Kiseki.Protocols.AuditOrderingAndAvailability.no_cross_site_raft
-  Kiseki.Protocols.AuditOrderingAndAvailability.multi_endpoint_survives_one_failure
-  Kiseki.Protocols.AuditOrderingAndAvailability.key_manager_outage_blocks_all_chunk_writes
-  Kiseki.Protocols.AuditOrderingAndAvailability.activation_is_all_or_nothing
-  Kiseki.Protocols.AuditOrderingAndAvailability.failure_with_redundancy_repairs_immediately
-  Kiseki.Protocols.AuditOrderingAndAvailability.every_node_transition_is_audited
-  Kiseki.Protocols.AuditOrderingAndAvailability.tuning_audit_carries_all_five_fields
-  Kiseki.Protocols.AuditOrderingAndAvailability.audit_routing_never_crosses_tenants
   Kiseki.Protocols.all_protocols_verified
+  Kiseki.Theorem.reference_satisfies
+  Kiseki.Theorem.witness
+  Kiseki.Theorem.safety_from_lemmas
+  Kiseki.Theorem.reference_lemmas
+  Kiseki.Theorem.kiseki_safety
+  Kiseki.Theorem.reference_satisfies_all
+  Kiseki.Theorem.n_from_lemmas
+  Kiseki.Theorem.ref_NLemmas
+  Kiseki.Theorem.n_witness
+  Kiseki.Theorem.policy_falsifies_no_clause
+  Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_L3
+  Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_L5
+  Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_CS1_ack
+  Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_V2_watermark
+  Kiseki.Theorem.BridgeChunkRefcountConvergence.bridge_I_C2
+  Kiseki.Theorem.BridgeChunkRefcountConvergence.coupled_admits_deletion
+  Kiseki.Theorem.BridgeBootOrderAndPlacement.cp_move_supports_I_X3
+  Kiseki.Theorem.BridgeBootOrderAndPlacement.move_without_guard_falsifies_I_X3
+  Kiseki.Theorem.BridgeBootOrderAndPlacement.ordinary_restart_meets_hypotheses
+  Kiseki.Theorem.BridgeHydratorCompactionGap.hydrator_store_I_X3
+  Kiseki.Theorem.BridgeHydratorCompactionGap.hydrator_views_I_V2
+  Kiseki.Theorem.BridgeHydratorCompactionGap.advance_without_apply_breaks_refinement
+  Kiseki.Theorem.BridgeHydratorCompactionGap.witness_commits
+  Kiseki.Theorem.BridgeCompositionOverlayAndCache.overlay_store_I_V2
+  Kiseki.Theorem.BridgeCompositionOverlayAndCache.redb_first_read_breaks_refinement
+  Kiseki.Theorem.BridgeCompositionOverlayAndCache.inline_threshold_I_L3
+  Kiseki.Theorem.BridgeTopologyDrainAndMerge.drain_I_N3_quorum
+  Kiseki.Theorem.BridgeTopologyDrainAndMerge.drain_witness
+  Kiseki.Theorem.BridgeSlabCompactorTiering.bridge_I_C2
+  Kiseki.Theorem.BridgeSlabCompactorTiering.bridge_I_V4
+  Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_V5
+  Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_A7_policy
+  Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_NG7
+  Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_NG23
+  Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_K1
+  Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_L7
+  Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_K2
+  Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_K4
+  Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_T3
+  Kiseki.Theorem.BridgeKeyEnvelopeSeparation.witness
+  Kiseki.Theorem.BridgeKeyEnvelopeSeparation.plaintext_image_not_confined
+  Kiseki.Theorem.BridgeKeyEnvelopeSeparation.unfiltered_log_not_wrapped
+  Kiseki.Theorem.BridgeAdvisoryIsolation.bridge_WA5
+  Kiseki.Theorem.BridgeAdvisoryIsolation.bridge_K4
+  Kiseki.Theorem.BridgeAdvisoryIsolation.bridge_K10
+  Kiseki.Theorem.BridgeAdvisoryIsolation.wa5_witness
+  Kiseki.Theorem.BridgeAdvisoryIsolation.payload_kept_out_by_admission
+  Kiseki.Theorem.BridgeAdvisoryIsolation.module_P_iff_one_aux
+  Kiseki.Theorem.BridgeAdvisoryIsolation.hypotheses_bite
 )
+PROTOCOL_DECLS=()
+THEOREM_DECLS=()
+for decl in "${REPLAY_DECLS[@]}"; do
+  case "${decl}" in
+    Kiseki.Theorem.*) THEOREM_DECLS+=("${decl}") ;;
+    *) PROTOCOL_DECLS+=("${decl}") ;;
+  esac
+done
 
-echo "[4/5] Verifying Lean 4 distributed protocol & crash-recovery proofs (${#PROTOCOL_MODULES[@]} modules, ${#REPLAY_DECLS[@]} theorems)..."
+echo "[4/5] Verifying Lean 4 distributed protocol & crash-recovery proofs (${#PROTOCOL_MODULES[@]} modules, ${#PROTOCOL_DECLS[@]} theorems) and the mechanized theorem (${#THEOREM_MODULES[@]} modules, ${#THEOREM_DECLS[@]} theorems)..."
 AXIOM_LOG="${PROTO_BUILD_DIR}/axioms.log"
 : > "${AXIOM_LOG}"
 
@@ -357,6 +423,11 @@ for mod in "${PROTOCOL_MODULES[@]}"; do
   "${LEAN_EXE}" -DwarningAsError=true \
     -o "${PROTO_BUILD_DIR}/${mod}.olean" \
     "${SCRIPT_DIR}/protocols/${mod}.lean" >> "${AXIOM_LOG}" 2>&1
+done
+for mod in "${THEOREM_MODULES[@]}"; do
+  "${LEAN_EXE}" -DwarningAsError=true \
+    -o "${PROTO_BUILD_DIR}/${mod}.olean" \
+    "${SCRIPT_DIR}/theorem/${mod}.lean" >> "${AXIOM_LOG}" 2>&1
 done
 
 if grep -q "sorryAx" "${AXIOM_LOG}"; then
@@ -397,12 +468,13 @@ for ln in lines:
 expected = int(sys.argv[2])
 if checked != expected:
     raise SystemExit(
-        f"error: expected exactly {expected} audited protocol theorems, got {checked}. "
+        f"error: expected exactly {expected} audited theorems, got {checked}. "
         "A floor would let deleted theorems pass silently; this count is pinned to the "
-        "`#print axioms` directives in protocols/AllProtocols.lean and to the nanoda_bin "
-        "replay list in verify.sh. If you added or removed a theorem, update both."
+        "`#print axioms` directives in protocols/AllProtocols.lean and theorem/TheoremAll.lean "
+        "and to the nanoda_bin replay list in verify.sh. If you added or removed a theorem, "
+        "update both."
     )
-print(f"      Audited {checked} protocol theorems (0 sorryAx, constructive axioms <= {{propext, Quot.sound}}).")
+print(f"      Audited {checked} protocol + theorem declarations (0 sorryAx, constructive axioms <= {{propext, Quot.sound}}).")
 PY
 
 if [[ "${REPLAY_AVAILABLE}" == "1" ]]; then
@@ -419,7 +491,9 @@ if [[ "${REPLAY_AVAILABLE}" == "1" ]]; then
   "print_success_message": false
 }
 EOF
-  "${LEAN_BIN_DIR}/leanexport" AllProtocols -- "${REPLAY_DECLS[@]}" \
+  "${LEAN_BIN_DIR}/leanexport" AllProtocols -- "${PROTOCOL_DECLS[@]}" \
+    | "${LEAN_BIN_DIR}/nanoda_bin" "${PROTO_BUILD_DIR}/nanoda_config.json" >/dev/null
+  "${LEAN_BIN_DIR}/leanexport" TheoremAll -- "${THEOREM_DECLS[@]}" \
     | "${LEAN_BIN_DIR}/nanoda_bin" "${PROTO_BUILD_DIR}/nanoda_config.json" >/dev/null
   REPLAY_OK=1
   echo "      Independent nanoda_bin kernel replay passed."

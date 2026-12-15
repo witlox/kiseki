@@ -2,8 +2,11 @@
   Mechanized Lean 4 distributed protocol proof for Kiseki's per-shard view /
   composition hydrator atomic batch progression, positive-evidence-only
   compaction-gap halt, sibling-shard non-interference, and bounded
-  transient-to-permanent error promotion (`I-CP1`, `I-CP4`, `I-CP5`,
-  `I-CP5b`, `I-CP6`, `I-V1`, `I-V2`, `I-X3`, `ADR-040`).
+  transient-retry counters (`I-CP1`, `I-CP5`, `I-CP5b`, `I-V2`, `I-X3`,
+  `ADR-040`). Relabelled 2026-12-15 (Phase 23b): the per-shard halt theorem
+  was tagged `I-CP4` (the LRU cache, not modelled) and the no-false-halt
+  theorem `I-CP5b`; the retry counters do not model `I-CP6`, which advances
+  nothing on promotion since G35c.
 
   Verified with Lean 4.35.0 (`0 sorry`, standard axioms only).
 -/
@@ -56,8 +59,8 @@ inductive ReadDeltasResult where
   | transientError
 
 /-- `ADR-040` single-shard hydrator step (`maxRetries` threshold for `I-CP6`):
-    - Already halted shards remain halted until operator rebuild (`I-CP4`).
-    - `deltas _ []` NEVER halts (`I-CP5b`: `shardTip > lastAppliedSeq` with empty
+    - Already halted shards remain halted until operator rebuild (`I-CP5b`).
+    - `deltas _ []` NEVER halts (`I-CP5`: `shardTip > lastAppliedSeq` with empty
       `read_deltas` is NOT positive gap evidence!).
     - `deltas _ (first :: rest)`:
       - If `first.seq > lastAppliedSeq + 1`, positive compaction-gap evidence -> halt (`I-CP5`).
@@ -84,7 +87,7 @@ def stepShardHydrator
       else
         st
     | .deltas _shardTip [] =>
-      -- I-CP5b: Empty read_deltas NEVER halts, regardless of shardTip!
+      -- I-CP5: Empty read_deltas NEVER halts, regardless of shardTip!
       st
     | .deltas _shardTip (first :: rest) =>
       if st.lastAppliedSeq + 1 < first.seq then
@@ -106,7 +109,7 @@ def stepShardHydrator
       else
         { st with transientRetries := st.transientRetries + 1 }
 
-/-- **`I-CP5b` No-False-Halt Theorem**:
+/-- **`I-CP5` No-False-Halt Theorem**:
     An empty `read_deltas` response (`.deltas shardTip []`), EVEN when
     `st.lastAppliedSeq < shardTip`, NEVER halts an unhalted hydrator! -/
 theorem empty_read_deltas_never_false_halts
@@ -176,7 +179,7 @@ theorem batch_commit_preserves_replay_prefix
   rw [take_add_eq_append_drop_take fullLog n batch.length, hTakeLen,
       List.foldl_append, ← hState]
 
-/-! ## Multi-Shard Halt Non-Interference (`I-CP4`) & Bounded Retry Promotion (`I-CP6`) -/
+/-! ## Multi-Shard Halt Non-Interference (`I-CP5b`) & Bounded Retry Counters -/
 
 def ClusterHydratorMap := ShardId → ShardHydratorState
 
@@ -189,7 +192,7 @@ def stepClusterShard
     else
       cluster sid
 
-/-- **`I-CP4` Per-Shard Halt Non-Interference Theorem**:
+/-- **`I-CP5b` Per-Shard Halt Non-Interference Theorem**:
     Halting or stepping `target` leaves every sibling shard `other ≠ target`
     completely unchanged (sibling shards continue hydrating independently). -/
 theorem halt_noninterference_across_shards

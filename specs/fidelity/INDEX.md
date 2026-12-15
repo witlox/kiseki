@@ -15,16 +15,17 @@
 > |---|---|---|
 > | Production crates | **22** (+2 test-only: `kiseki-acceptance`, `kiseki-profile`) | 24 `crates/*/Cargo.toml` |
 > | ADRs | **52** — 51 Accepted, 0 Proposed, 1 Rejected (ADR-046) — re-measured 2026-12-15 after every Proposed ADR was settled | `specs/architecture/adr/` |
-> | Invariants | **211** across **22** families | `grep -cE '^\| *I-[A-Za-z]' specs/invariants.md`; families = distinct `I-<prefix>` |
-> | Invariant roles under the theorem | **127** safety lemmas · **23** progress · **9** corollaries · **52** policy obligations = 211 (2026-12-15) | `specs/theorem.md` §5 lemma index; each ID exactly once |
+> | Invariants | **215** across **22** families (+4 from `theorem.md` G34, 2026-12-15) | `grep -cE '^\| *I-[A-Za-z]' specs/invariants.md`; families = distinct `I-<prefix>` |
+> | Invariant roles under the theorem | **44** safety lemmas, all derived (32 for (T)–(A), 11 + `I-A3` for (N) and `π_adm`) · **23** progress · **9** corollaries · **73** refinements (ρ) · **66** policy obligations = 215 (2026-12-15, derived from the proofs) | `specs/theorem.md` §5 lemma index; `make lemma-index` checks it against the derivation's signatures |
 > | Verified production fns | **153** across the 24 units | sum of `selected[]` over `verification/receipts/*.json` |
-> | Lean theorems replayed | **93** | `verify.sh` `REPLAY_DECLS` (not `grep '^theorem'`, which gives 213 in `protocols/` and 245 tree-wide) |
+> | Lean theorems replayed | **71** protocol + **9** theorem + **40** bridge (2026-12-15) | `verify.sh` `REPLAY_DECLS`, 120 entries; `Kiseki.Theorem.*` are the theorem's and the bridges' (not `grep '^theorem'`) |
 > | BDD `Scenario:` headers | **402** (36 `@deferred-feature`, 62 `@slow`, 64 `@integration`, 4 `@flaky`) | `specs/features/*.feature` tag census |
 > | …scenarios the runner executes | **370** | 402 − 1 outline + 6 `Examples` − 36 deferred − 1 `@e2e-deferred` = 370; matches the Tier 2 run exactly |
 > | Workspace tests | **2,854** Tier 1 (2,735 + 119 across CI's two invocations) + **31** slow-marked in Tier 2 — re-measured 2026-12-14 | `cargo nextest list --profile fast --workspace --exclude kiseki-acceptance \| wc -l` |
 > | E2e tests | **79** across 18 files | `cd tests/e2e && pytest --collect-only -q` |
 > | Anneal MIR units | **24**, `EXPECTED_UNITS=24` | `verification/verify.sh:17`, 24 `verification/inplace_*` |
-> | Lean protocol modules | **14** + an `AllProtocols` aggregator | `verification/protocols/` |
+> | Lean protocol modules | **10** + an `AllProtocols` aggregator. 4 were retired 2026-12-15, and all 10 are bridged to the theorem, most conditionally | `verification/protocols/`; verdicts in `enforcement-parity.md` Phases 23b and 23c |
+> | Mechanized theorem | `kiseki_safety`: T∧O∧D∧R∧I∧N∧A and `π_adm` **derived from 44 lemmas**, satisfiable and non-vacuous. (N) is symbolic, with computational soundness assumed. (P) is stated and **not proved** (2026-12-15) | `verification/theorem/` (29 modules incl. 11 bridge); `specs/theorem.md` §8 |
 > | Kernel coverage | **119 / 145** referenced from production — 26 orphaned, 26 allowlisted, **8 wrapper-only, 29 test-only** | `make kernel-coverage` |
 >
 > **The formal-verification lane is the project's correctness mechanism, and
@@ -95,59 +96,100 @@
 > Steps Are Reachable From A Scenario`, `BDD Then Steps Do Not Write What
 > They Assert`, `Proof Sources Match Their Receipts`. Local and CI agree.
 >
-> **Three counts that look inconsistent and are not** (re-measured
-> 2026-12-14 after modules 9-14). `verify.sh` says "15 modules" where root
-> `CLAUDE.md` says 14: there are 14 real protocol modules plus an
-> `AllProtocols` aggregator.
-> `grep -rh '^theorem' verification/ | wc -l` returns **245** against the
-> claimed 93 — the 93 are the *protocol* theorems replayed through
-> `nanoda_bin`; the rest are the Anneal units' own proof obligations. And
-> `verification/protocols/*.lean` alone holds **213** `^theorem`
-> declarations: the replayed set is the 93 named in `verify.sh`'s
-> `REPLAY_DECLS`, which is the single source driving both the
-> `#print axioms` audit and the kernel replay — the other 120 are helper
-> lemmas and companion theorems the audit does not claim. Do not re-derive
-> any of these three by grep; read `REPLAY_DECLS`.
+> **Counts that look inconsistent and are not** (re-measured 2026-12-15,
+> after Phase 23c).
 >
-> **Prefer the per-invariant coverage figure to the per-family one.** The
-> family figure went complete → incomplete → complete inside 2026-12-14
-> (19 of 19, then 19 of 22 after 26 ADR-only IDs were promoted, then 22 of
-> 22 once modules 6-14 landed) without the evidence underneath changing
-> character. The per-invariant figure is **202 of 211**: 17 families fully
-> covered, 5 partial (`I-NG` 29/30, `I-K` 18/20, `I-FUSE` 6/8, `I-O` 6/9,
-> `I-Auth` 3/4). The 9 uncovered invariants are deliberately not
-> mechanized — see `verification/README.md` §"Invariants deliberately not
-> mechanized" for the reason per ID. That morning it was 151 of 211.
+> - `verify.sh` says "11 modules", while root `CLAUDE.md` says 10. There
+>   are 10 real protocol modules plus an `AllProtocols` aggregator.
+> - The 29 theorem modules are:
+>   - 17 for the theorem itself (`Theorem*.lean`);
+>   - `TheoremBridge`;
+>   - 10 bridges;
+>   - the `TheoremAll` umbrella.
+> - `find verification -name '*.lean' | xargs grep -h '^theorem' | wc -l`
+>   returns **476**. The replayed set is the **120** named in `verify.sh`'s
+>   `REPLAY_DECLS`:
+>   - 71 protocol theorems;
+>   - 9 for the theorem;
+>   - 40 bridge theorems.
 >
-> **Modules 6-14 are not equal in standing to 1-5.** `TierQuotaAccounting`,
-> `SlabCompactorTiering` and `DeviceInventoryBudgets` (added 2026-12-14,
-> `e120fab0`) prove the `I-TQ` / `I-SE` / `I-DI` rules as *specified*. Their
-> owning ADRs (045, 048, 049) were `Proposed` until 2026-12-15 (now
-> Accepted, not built) and no Anneal unit binds
-> them to production Rust, so they are Specified-and-Proven and never
-> Enforced. `DeviceInventoryBudgets` additionally models capacities as
-> `Nat`, which cannot capture the Float64 non-associativity that `I-DI10`
-> exists to defend against; the module says so in its header.
+>   `REPLAY_DECLS` is the single source for both the `#print axioms` audit
+>   and the kernel replay. The other declarations are helper lemmas,
+>   companion theorems and the Anneal units' own obligations. Do not
+>   re-derive any of these counts by grep; read `REPLAY_DECLS`.
 >
-> Modules 9-14 (`KeyEnvelopeSeparation`, `NativeGatewaySemantics`,
-> `AdvisoryIsolation`, `BootOrderAndPlacement`, `CompositionOverlayAndCache`,
-> `AuditOrderingAndAvailability`) carry the same caveat — no Anneal binding —
-> and were added the same day to close the 60-invariant hole. Their owning
-> invariants are a mix of `Confirmed` and `Proposed`, so unlike 6-8 they are
-> not uniformly resting on unreviewed ADRs; but the audit-completeness
-> theorems in `AuditOrderingAndAvailability` (`I-A6`, `I-N6`, `I-T4c`) are
-> the weakest in the tree — they prove the *specified record shape* is
-> complete and that no enumerated transition is exempt, not that the shipped
-> emitter populates the fields. The module header says so.
+> **Coverage has two figures, and the claimed one is the headline.**
+> `python3 verification/invariant-attribution.py --coverage` computes both
+> and excludes `verification/theorem/` by rule, because a lemma hypothesis
+> naming an ID assumes it.
 >
-> **One count in root `CLAUDE.md` that the gate does not actually check.**
-> "Covering all 19 invariant families" (stale twice over — see the
-> per-invariant note above; the family figure is now 22 of 22 and is the
-> wrong headline) is computed from
-> `verification/README.md`'s claim column via
-> `verification/invariant-attribution.py`, which as of **2026-12-14**
-> reports **228 supported, 0 unsupported, 0 allowlisted** across 38 rows —
-> Phase 22a emptied the allowlist.
+> - **Claimed:** 156 of 215 invariants appear in a README claims cell,
+>   which the attribution gate checks.
+>   - 0 families are fully claimed and 20 partly. Phase 23c's trims took
+>     X, WA and CC from full to partial.
+>   - `I-TQ` and `I-DI` have no claim. Both lost their only module when it
+>     was retired.
+> - **Named:** 180 of 215 are named by some `.lean` file. This figure
+>   counts docstring mentions, including IDs whose claims the bridge review
+>   dropped.
+>
+> Before the review the figures were 201 claimed and 202 of 211 named. The
+> drop is the review working, not proof lost:
+> - Four modules were retired: `BlockJournalCrash`,
+>   `TierQuotaAccounting`, `DeviceInventoryBudgets` and
+>   `AuditOrderingAndAvailability`.
+> - Claims that no module theorem supports were removed from the
+>   surviving rows.
+>
+> Per-module verdicts are in `enforcement-parity.md` Phases 23b and 23c.
+> The 59 unclaimed IDs break down as:
+> - 9 deliberately not mechanized (`verification/README.md`);
+> - 4 G34 invariants, named only as lemma hypotheses;
+> - 46 dropped by the review: 42 in Phase 23b, plus `I-X1`, `I-K3`,
+>   `I-WA4` and `I-CC2` in Phase 23c.
+>
+> The family figure is still the wrong headline. It went complete →
+> incomplete → complete inside 2026-12-14 without the evidence underneath
+> changing.
+>
+> **No protocol module is bound to production Rust.** Phases 23b and 23c
+> bridged all ten *to the theorem*: each bridge proves an abstract lemma
+> from the module's own theorems. That makes them Specified-and-Proven against
+> the theorem, never Enforced.
+>
+> Several bridges are conditional on stated hypotheses:
+> - `ChunkRefcountConvergence`'s `Coupled` obligations;
+> - `BootOrderAndPlacement`'s disk facts;
+> - crash-free traces only for `TopologyDrainAndMerge`;
+> - `KeyEnvelopeSeparation`'s `ImagesAt` and `KeyOfOwner`. `KeyOfOwner`
+>   is `I-K3`'s content, assumed;
+> - `AdvisoryIsolation`'s `TelemetryFromAdmitted`.
+>
+> Several are weak because the map does the work:
+> - `NativeGatewaySemantics`' audit counts;
+> - `CompositionOverlayAndCache`'s I-L9, where the threshold change is the
+>   identity.
+>
+> The bridges also found two modules wrong against the spec:
+> - `NativeGatewaySemantics` claimed rejections are not audited. It is
+>   fixed.
+> - `HydratorCompactionGap` mislabelled its theorems. They are relabelled.
+>
+> They also found G35a–c in `theorem.md` §7. Stating (N) found G36a–d.
+> The `KeyEnvelopeSeparation` review found that ADR-003's tenant KEK wraps
+> no secret (`specs/escalations/2026-12-15-tenant-kek-wraps-no-secret.md`).
+> Under ADR-003 the (N) lemmas fail, so `kiseki_safety` does not cover that
+> design.
+
+> **The attribution gate's figure.** It is computed from
+> `verification/README.md`'s claims column by
+> `verification/invariant-attribution.py`.
+> - On **2026-12-15**, after Phase 23c, it reports **173 supported, 0
+>   unsupported, 0 allowlisted** across 34 rows. That is 180 after Phase
+>   23b, less the claims trimmed from rows 9 and 11.
+> - On 2026-12-14 it reported 228 across 38 rows. Retiring 4 rows and
+>   trimming the others removed 48 claims.
+> - Phase 22a emptied the allowlist.
 >
 > **That figure was 130 the day before, and the 48-claim jump is a gate
 > fix, not new proof.** `invariant-attribution.py` read `cells[3]` for every

@@ -169,29 +169,35 @@ theorem posix_handle_pinned_to_open_time_mode
 theorem posix_handle_mode_is_open_mode (h : InodeHandle) (m : CryptoMode) :
     posixReadMode h m = h.modeAtOpen := rfl
 
-/-! ## `I-NG7` / `I-NG23` — audit coverage, and its deliberate exceptions -/
+/-! ## `I-NG7` / `I-NG23` — audit coverage, and the renewal exception -/
 
 inductive OpOutcome where
   | dispatched
   | rejectedAtProto
   deriving DecidableEq, Repr
 
-/-- Audit auto-fires through `GatewayOps`, so reaching dispatch is exactly
-    the condition for an audit event. -/
+/-- Audit events one native op produces. A dispatched op audits through
+    `GatewayOps`; an op rejected at the proto-handler boundary emits one
+    *security-failure* audit event through the explicit emit hook there
+    (`I-NG7`). No native op, accepted or rejected, escapes the audit
+    pipeline. -/
 def auditEvents : OpOutcome → Nat
   | OpOutcome.dispatched => 1
-  | OpOutcome.rejectedAtProto => 0
+  | OpOutcome.rejectedAtProto => 1
 
 /-- `I-NG7`: every operation that reaches the gateway dispatch path produces
     exactly one audit event. -/
 theorem dispatched_op_audits_exactly_once :
     auditEvents OpOutcome.dispatched = 1 := rfl
 
-/-- `I-NG7`: operations rejected at the proto-handler boundary produce none.
-    This is the invariant's own stated exception, recorded as a theorem so
-    the gap is visible rather than looking like missing coverage. -/
-theorem proto_boundary_rejection_does_not_audit :
-    auditEvents OpOutcome.rejectedAtProto = 0 := rfl
+/-- `I-NG7`: an operation rejected at the proto-handler boundary (SAN/payload
+    mismatch, missing dual-flag, stream cap, fenced write, lease against a
+    draining node, …) emits exactly one security-failure audit event. Until
+    2026-12-15 this theorem stated zero events and called that the
+    invariant's exception; the `I-NG7` row requires the opposite, and the
+    specification is ground truth. -/
+theorem proto_boundary_rejection_audits_once :
+    auditEvents OpOutcome.rejectedAtProto = 1 := rfl
 
 inductive LeaseOp where
   | acquire

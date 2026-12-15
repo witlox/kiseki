@@ -2596,3 +2596,503 @@ still describes Rabin chunking as the shipped behaviour,
 `specs/findings/ADVERSARY-SWEEP.md:22` marks Raft transport security
 done, and `verification/README.md:199` implies protocol modules 1–5 are
 bound to production code.
+
+## Phase 23 — mechanize the theorem (plan, adopted 2026-12-15)
+
+**Why.** `specs/theorem.md` §8: no machine-checked statement of the
+theorem exists. Three reading passes found G1–G30. Two questions are
+beyond reading: **satisfiability** (can any system meet every clause at
+once?) and **derivation** (do the safety lemmas imply the clauses?). The
+14 protocol modules prove lemma-level facts over models connected to
+nothing. This phase mechanizes the theorem, makes the lemma index
+machine-checked, and makes each existing module bridge into the proof or
+retire. The owner set it as one end-to-end run with no deviation.
+
+**Scope.** Specs and `verification/` only. No Rust in `crates/` is read or
+edited. No `*_kernel.rs` or Anneal unit changes. `make verify-lean` and
+`kernel-coverage.py` touch `crates/` mechanically, and their results must
+not change. Enforcement questions stay owed: G15, G25 and the 2026-12-15
+escalation.
+
+**Rules, fixed before the work starts:**
+
+1. **Specs are ground truth.** If a clause will not prove from the lemmas,
+   the spec is fixed (`theorem.md` / `invariants.md`, recorded as G31+ in
+   the same turn). A Lean statement is never weakened to make a proof go
+   through.
+2. **Constructive only.** Axioms are limited to `{propext, Quot.sound}`:
+   no `Classical`, `axiom` or `sorry`. Predicates are `Decidable` where
+   proofs case-split. Core Lean only, no Mathlib, as in the existing
+   modules.
+3. **Lemmas are hypotheses, not axioms.** Each safety lemma is a `Prop`
+   named after its ID (`I_L4`), with a docstring quoting its
+   `invariants.md` row verbatim. A clause theorem takes as explicit
+   arguments only the lemmas its proof uses.
+4. **The lemma index is derived from the proofs.**
+   - Each safety lemma's role is a clause whose proof uses it.
+   - Use is checked by the compiler. A spike on 2026-12-15 confirmed that
+     Lean 4.35.0 with `-DwarningAsError=true` rejects an unused theorem
+     hypothesis via `linter.unusedVariables`.
+   - An unused safety lemma becomes **ρ (refinement)** if it refines a used
+     lemma for a specific surface, with §5 recording which one. It becomes
+     **Π** if it is policy or a tunable. It is deleted only if it is
+     neither. *(Owner's decision, 2026-12-15. §8's "Π or nowhere" is
+     amended once, and §5 gains a ρ row.)*
+   - A hypothesis a proof needs that no invariant supplies becomes a new
+     invariant. G16, durable system key material, is expected first.
+     Counts are re-derived.
+5. **No vacuous truth.**
+   - The reference model satisfies every lemma hypothesis, not only the
+     clauses.
+   - Witness executions contain an ack, a successful read, a prune that
+     advances `b`, a split, a pin, a crypto-shred and an audit gap.
+6. **Each existing module bridges or retires.**
+   - A bridge is a refinement map from the module's model into the
+     abstract one, plus a proof that the module's result implies an
+     abstract lemma.
+   - A Π-module stays only if it proves its rule falsifies no clause.
+   - Retiring a module removes it from `verify.sh`, `AllProtocols`, the
+     README and every count. A drop in coverage is reported, not hidden.
+7. **Working practice.**
+   - Lean commits carry no Claude footer.
+   - Builds use `TMPDIR=$PWD/target/test-tmp`.
+   - State is re-read every 1–2 steps, and each decision is recorded in the
+     turn it is taken.
+8. **The only stop:** a conflict between two Confirmed invariants that
+   neither "specs over ADRs" nor "earlier ADR wins" decides. That gets an
+   escalation and a question to the owner. Every other finding is
+   resolved by rules 1–6 and the work continues.
+
+**Phases.** Everything lives in a new `verification/theorem/` directory,
+compiled by `verify.sh` in the protocol loop.
+
+| Phase | Content | Exit |
+|---|---|---|
+| A | `Model.lean` (D1–D15); `Failure.lean` (Ax-F, Ax-H, Ax-S as hypotheses); `Clauses.lean`, one tagged `def` per line of every §4 block, kept in step by a new gate `theorem-sync.py`; `Reference.lean`, an idealized N-replica cluster proving (T)(O)(D)(R)(I)(A) on every trace in F, plus the rule-5 witnesses | Builds warning-free; 0 sorry; allowed axioms only; nanoda replay; any unsatisfiable line fixed as G31+ |
+| B | `Lemmas.lean`, the 82 T/O/D/R/I/A-row lemmas; `Derivation.lean`, `clause_T … clause_A` from the lemmas they use; the reference satisfies every lemma; gate `lemma-index.py`; ρ/Π reclassification; bridges or retirement of the 14 modules; `invariant-attribution.py` stops counting a hypothesis as coverage | As A, plus `lemma-index` green and coverage re-measured |
+| C | `Crypto.lean`: (N) symbolically, with opaque `Enc`, equality-revealing `H`/HMAC tokens and D12 (a)–(c) as the declassified fields, plus the shred line; the 45 N-row lemmas through B's machinery; computational soundness stated in §8 as an **assumption**. `Progress.lean`: (P) stated and typechecked, **not proved**. `Theorem.lean`: `kiseki_safety` and `reference_satisfies_all` | As B; §8 rewritten as proven / assumed / stated |
+
+**Integration, in each phase.** New theorems go into `REPLAY_DECLS`, and
+the umbrella gets their `#print axioms`. CI jobs are not renamed, because
+ruleset `main-2` requires them by name. The new gates run inside the
+existing "Proof Claims Match The Specs" job and the Makefile `check:` line.
+Re-derived after each phase: `verification/README.md`,
+`docs/architecture/formal-verification.md`, the CLAUDE.md counts and
+`specs/fidelity/INDEX.md`.
+
+**Verification.**
+- `make verify-lean` passes, with Anneal receipts unchanged.
+- All gates pass.
+- Negative tests show each gate bites; each is reverted after it is
+  observed failing:
+  - remove a clause tag;
+  - add an unused hypothesis;
+  - put an ID in the wrong role.
+- `mdbook build` renders theorem.md through its include.
+- Commit per phase, push, open a PR to `main`, and merge if green.
+
+## Phase 23a — the statement and its satisfiability, machine-checked (2026-12-15)
+
+**What landed.** `verification/theorem/`: 9 modules, about 2,400 lines.
+`verify.sh` compiles them with `-DwarningAsError=true`, after the protocol
+modules.
+
+| Module | Content |
+|---|---|
+| `TheoremModel` | D1–D15: deltas, a total `apply`, `fold`, shards with log / `b` / base / intents / replicas / audit watermark, groups, pins, derived stores, keys, events and audit records, reads and answers, the label alphabet, and executions as `Nat`-indexed traces |
+| `TheoremFailure` | F as `F2 ∧ F3`. The header says why F1, F4, F5 and F6 add nothing at this abstraction, and why F7 is unrestricted |
+| `TheoremClauses` | one `def` per §4 line, each tagged `-- spec:` with the line's normalized text |
+| `TheoremReference` | the reference system: a guard per label (`enabled`) and a transition (`rstep`) |
+| `TheoremInvariant`, `TheoremPreservation` | an inductive invariant over the reference, and a proof that every label preserves it |
+| `TheoremSatisfiable` | `reference_satisfies`: every reference execution in F satisfies (T)(O)(D)(R)(I)(A) |
+| `TheoremWitness` | `witness`: a concrete such execution that acks, reads `ok`, prunes past a stalled audit consumer with a gap record, pins, splits a shard and destroys a tenant key |
+| `TheoremAll` | the umbrella that `verify.sh` exports for the replay |
+
+**Checks that ran.**
+- Both theorems are in `REPLAY_DECLS`.
+  - The array now has 95 entries: 93 protocol theorems and 2
+    `Kiseki.Theorem.*`.
+  - The two theorems use only `[propext, Quot.sound]` and pass the
+    `nanoda_bin` replay.
+- `verify.sh --protocols-only` passed: 95 declarations audited, replay
+  passed.
+- New gate `theorem-sync.py`: 23 §4 lines, 20 stated and 3 deferred to
+  Phase C (the two (N) lines and `π_adm`).
+  - It runs in `make check` and in the "Proof Claims Match The Specs" job.
+  - CI job names are unchanged.
+- Negative tests, each observed failing and then reverted:
+  - an untagged line fails the gate;
+  - an orphan tag fails it;
+  - `--final` fails on the 3 deferred lines;
+  - swapping a theorem's `#print axioms` for `Classical.em` fails
+    `verify.sh`'s audit.
+- The other 7 Python gates are unchanged:
+  - kernel coverage 119/145;
+  - attribution 228 / 0 / 0;
+  - unit integrity 24/24;
+  - unbound steps 1877;
+  - self-witnessing 0;
+  - adr-impl-refs and adr-mirror OK.
+- The 202-of-211 attribution figure is unchanged by construction: every
+  invariant ID the theorem files name is already named by another `.lean`
+  file.
+
+**Spec defects found by stating the lines** (fixed in `theorem.md`, §7):
+- G31: the no-second-truth line was false for lagging views.
+- G32: D4 was wrong for shards created by a split or merge.
+- G33: (A) said "three ways" and listed four, and its route (c) excluded
+  intents.
+- The (A) block's last line was also split into a `π_t` line and a `π_adm`
+  line.
+
+**Two constructivity traps**, recorded because the next phases will hit
+them again:
+- Core's `List.take_add` depends on `Classical.choice`.
+  `TheoremPreservation.take_add_c` re-proves it by induction.
+- `simp` closing `(x == x) = true` on `Nat` pulled in `Classical.choice`.
+  `Nat.beq_refl` does not.
+
+Neither appeared as a compile error. Only `#print axioms` caught them, at
+the top theorem; each was then bisected across all 69 lemmas.
+
+**What this does not establish.**
+- The reference system is idealized: one logical log per shard, every
+  replica equal to it, and reads at the full log or `unavailable`. It
+  shows the six clauses can be met together. It does not show that a
+  replicated system with real quorums meets them, and it says nothing
+  about the code.
+- The witness does not exercise the intent path (`ackIntent` then
+  `incorporate`). Its ack is synchronous, because a concrete trace through
+  `incorporate` needs the elaborator to reduce `mergeSort`, which is
+  defined by well-founded recursion and does not reduce. The universal
+  proof covers the intent path; the witness does not.
+- Derivation (Phase B), (N) and (P) (Phase C) have not started.
+- `make check`'s Rust targets (fmt, clippy, Tier 1) were not re-run for
+  this phase, because no Rust changed. CI runs them.
+
+## Phase 23b — the safety clauses derived from the lemmas (2026-12-15, in progress)
+
+**What landed** (`c0f2abb5`, `b4741887`):
+- `TheoremLemmas.lean`: 32 lemmas. It is generated by `gen_lemmas.py`, and
+  each lemma's docstring is its `invariants.md` row verbatim
+  (`--check` fails on drift).
+- `TheoremDerivation.lean`: `clause_T` … `clause_A`, plus
+  `safety_from_lemmas`. Each clause takes exactly the lemmas it uses, and
+  the build's unused-variable linter enforces that.
+- `TheoremRefLemmas.lean`: `reference_lemmas`. The reference system
+  satisfies all 32 lemmas, so the derivation is not vacuous (rule 5).
+
+**Decisions taken in this phase:**
+
+1. **A lemma is its row's reading in the abstract model.**
+   - Temporal clause lines get per-step lemmas, and the derivation does
+     the induction. This covers (O) append-only, (D) ack, chunk durability
+     for (D) and (I), the (R) object floor, and (A).
+   - State-predicate lines get the predicate itself, and the derivation is
+     close to restatement. This covers (T) refinement, (D) decryptability
+     and (I) prune.
+   - `theorem.md` §8 says this.
+2. **Model changes the lemmas forced:**
+   - an `emit` label, so every `E_sec` class can occur, which makes the
+     per-class audit lemmas necessary rather than vacuous;
+   - per-read `pref` and `compFloor`, so I-K9's `max` is part of the
+     clause;
+   - `Cfg.tenantExport`, so I-A2 constrains π_t instead of a hard-coded
+     filter. `reference_satisfies` now takes `tenantExport = exportFor`;
+   - topology changes restricted to split or merge (I-L15).
+3. **G34: four missing lemmas became invariants.** They are I-L17 (split
+   preserves state), I-L16 (at-most-once append, perspective order,
+   intent-free retirement), I-V5 (the presented-perspective floor) and
+   I-A7 (audit of key lifecycle, policy, admin access and topology).
+   The catalogue is now 215.
+4. **Role moves:** I-L3 T→O, I-L14 O→T, I-V4 R→I.
+5. **ρ, as the owner decided:** 46 safety IDs now state rules *below* the
+   abstract model (caches, hydrator, wire protocol, devices, chunk
+   content). Each names the lemma it refines (`X→Y`), and the gate checks
+   that Y is a used lemma.
+   - ρ invariants stay requirements. Their refinement is **not** proven
+     except where a bridge does it.
+6. **Seven IDs moved to Π:** I-C4, I-C6, I-C7, I-DI11, I-T6, I-SF6 and
+   I-A5. I-A5 is a permission (the safety valve), and a permission is not
+   a lemma.
+7. **I-L5 restated constructively.** The step form is "referenced after
+   ⇒ referenced before ∨ durable after", because a case split on
+   "referenced" (an unbounded `∃`) needed `Classical.choice`. This is not
+   a spec change: the Lean reading changed, not the row.
+8. **Coverage is now computed, not hand-measured.**
+   `invariant-attribution.py --coverage` excludes `verification/theorem/`
+   by rule, because a hypothesis naming an ID assumes it. Result: 202 of
+   215. The four G34 IDs are named only as hypotheses, so they are
+   uncounted.
+9. **Bridges (rule 6).** `TheoremBridge.lean` provides the bridge base,
+   `GuardedReference` and `policy_falsifies_no_clause`: any guard on
+   reference steps falsifies no clause.
+   - A bridge must map the module's model into the abstract one and prove
+     a lemma **from the module's own theorems**.
+   - A Π bridge must show its guard is not vacuous.
+   - Four delegates review the 12 modules that claim (T)–(A), ρ or Π
+     IDs.
+   - KeyEnvelopeSeparation and AdvisoryIsolation (mostly (N)) wait for
+     Phase 23c, because (N) is not stated yet.
+
+**Checks that ran:**
+- `lemma-index.py` is green. Negative tests, each observed failing and then
+  reverted:
+  - an ID in the wrong row;
+  - a ρ entry naming an unused lemma;
+  - a drifted invariant row.
+- An unused hypothesis added to `clause_I` was rejected by the build.
+- Axioms are `[propext, Quot.sound]` for `safety_from_lemmas` and
+  `reference_lemmas`.
+- `verify.sh --protocols-only`: 97 declarations audited, and the replay
+  passed.
+
+**Bridge verdicts under rule 6, recorded as each was decided:**
+
+| Module | Verdict | What the bridge proves, from which module theorem | Condition / limit |
+|---|---|---|---|
+| DecoupledAckRaft | **BRIDGE** | `I_L3` (`committed_log_entry_immutable`); `I_L5` (`step_preserves_invariant`); `I_CS1`'s ack conjunct (`posix_sync_commit_immediately_visible`); the watermark half of `I_V2` (`step_preserves_invariant`) | Covers POSIX (sync) acks only. **I-L1 and I-L2 are not supported.** The module has one committed log and no replicas, and `step` never changes its `IsWriteAcked`. The quorum theorem meets `Cfg.maj` (F2), and that is not a lemma |
+| ChunkRefcountConvergence | **BRIDGE, conditional** | `I_C2` (`gc_eligible_iff_zero_net_refs_and_no_holds`) | Goes through the relation `Coupled`. Its four fields are implementation obligations, and the module does not prove them. `I_C2b` follows from the definition of `isGcEligible` alone, so it does **not** count as proof-backed. I-C1 has no target, because the model has no chunk content |
+| BootOrderAndPlacement | **BRIDGE, conditional** | `I_X3` across a keyspace re-open (`cannot_move_while_prior_path_nonempty`). Without the guard, `I_X3` fails (`move_without_guard_falsifies_I_X3`) | Three facts about the disk (`Keyspace.Faithful`) are hypotheses. The claim it bridges is I-CP-Move, not I-CP1. The Π claims I-DI1/3/5/13 and I-SF8 stay unbridged: I-SF8 refuses inline writes only, so it guards no abstract step |
+| BlockJournalCrash | **RETIRE** | — | An allocation bit records space, not durability. Mapping it to `durable` would invent a placement the module does not have. I-C8's own row says the journal-replay path has no production caller |
+| TierQuotaAccounting | **RETIRE** | — | It has no admission decision: `resolveTier` admits every write, so a guard built from it is `True`. I-TQ3 is a signal, not a refusal. Several of its theorems are trivial (`x - x = 0`, congruence) |
+| DeviceInventoryBudgets | **RETIRE** | — | The only candidate guard is the I-DI9 apply gate on `.policy` events, and it contradicts (A): denials are audited too. Everything else in it lies below the model |
+| HydratorCompactionGap | **BRIDGE** | `I_X3`, with `b` read as the store's watermark (`batch_commit_preserves_replay_prefix`); `I_V2`'s view conjunct | `b` = watermark is (T) line 1's own reading, and whether the build's GC boundary equals it is an enforcement question. Its proof also exposed G35c (I-CP6). **I-V1, I-CP4 and I-CP6 are not supported.** The module has no `b`, no LRU cache, and a promotion that only touches counters. Its labels were wrong: the theorem tagged I-CP4 proves I-CP5b's rule, and the one tagged I-CP5b proves I-CP5's |
+| CompositionOverlayAndCache | **BRIDGE** | `I_V2` views for the overlay store (`read_after_write_sees_the_write`); `I_L3` for I-L9 (`threshold_change_leaves_existing_delta_untouched`) | The I-L9 bridge is weak: the module defines the threshold change as the identity. **I-CP2 and I-O8 are not supported.** The model has one store per shard by type and no mmap |
+| TopologyDrainAndMerge | **BRIDGE** | `I_N3`'s quorum conjunct (`stepMigration_preserves_rf_floor`), on crash-free traces | **I-L14, I-L15, I-N5, I-SF5 and I-SF6 are not supported.** The merge theorem proves only that the result is sorted, and `[]` is sorted. The split theorem is about key ranges. The I-N5 floor restates its hypothesis. `I_N3` (majority) is weaker than its row (RF ≥ 3). The derivation needs only the majority, and the RF floor above it is policy |
+| SlabCompactorTiering | **BRIDGE** | `I_C2` and `I_V4`, unconditionally (`cold_flip_implies_slab_durable`, `evict_implies_cold_and_durable`, `slab_deletable_head_unreferenced`) | The ρ targets were stale (G35b). **I-SE2 is not supported:** migration is atomic in the module. I-SE5 (Π) has no non-vacuous guard |
+| NativeGatewaySemantics | **BRIDGE, after a module fix** | `I_V5` for I-NG3 (`follower_behind_own_fsync_routes_to_leader`); `Recorded .policy`, which is `I_A7`'s second conjunct, from the fixed `proto_boundary_rejection_audits_once`; `I_NG7`; `I_NG23` with renewals excluded | The module claimed zero audit events on a proto-boundary rejection, against the I-NG7 row. That theorem is replaced, because specs win. The first map, native reads as POSIX against `I_CS1`, contradicted I-CS1 itself and is deleted (G35a). The `I_NG7` and `I_NG23` bridges are weak: the map does the appending. **I-NG6a/b, I-NG10, I-NG12 and I-NG13 are not supported** |
+| AuditOrderingAndAvailability | **RETIRE** | — | Its A, ρ and D claims have no honest map: its theorems are field flags of constant records, `rfl` on a mode enum, and `Nat.le_total`. Its remaining claims are P and C, and Phase 23c only *states* (P), so it could never be bridged |
+| KeyEnvelopeSeparation, AdvisoryIsolation | **DEFER to Phase 23c** | — | Mostly (N), which is not stated yet |
+
+To retire a module, remove it from `verify.sh`, `AllProtocols.lean`, the README and every count, and report the drop in coverage (rule 6).
+
+
+**Lean defects found by bridging (not spec changes):**
+- **`I_NG23` was stronger than its row.** It required route (a) for renewals, which I-NG23 and the E_sec table send through (b).
+  - The model now splits `Cls.lease` from `Cls.leaseRenewal`.
+  - `I_NG23` is now `Recorded E .lease ∧ RecordedOrAggregated E .leaseRenewal`.
+  - `recorded_all` and `clause_A` now carry both routes.
+- **Claims were trimmed.** A module's README row now claims only the IDs a bridge supports, plus the N, P and C IDs deferred to Phase 23c. The coverage figure moves with it.
+
+**Spec decisions:** G35a–c in `theorem.md` §7.
+- I-NG3→I-V5.
+- I-SE1/2/4→I-C2.
+- I-CP6 amended: after the retry budget the hydrator alarms and keeps retrying, and never advances.
+- ADR-040 is escalated as the wrong layer (`specs/escalations/2026-12-15-hydrator-exhausted-retries-advances-past-an-acked-write.md`).
+- No stop condition arose. Every conflict was Proposed against Confirmed, or spec against ADR.
+
+**Checks run at the end of Phase 23b (2026-12-15):**
+- `make verify-lean`: exit 0. Anneal ran 24/24 units. 100 declarations were audited (71 protocol, 4 theorem, 25 bridge) with 0 `sorryAx` and axioms ⊆ {propext, Quot.sound}, and the `nanoda_bin` replay passed. The receipt churn touched capture and timing fields only, and the receipts were restored.
+- All nine Python gates are OK:
+  - kernel coverage 119/145;
+  - attribution 180/0/0 across 34 rows;
+  - unit source integrity 24/24;
+  - unbound steps 1877;
+  - self-witnessing 0;
+  - adr-impl-refs;
+  - adr-mirror;
+  - theorem-sync 20 + 3 deferred;
+  - lemma-index.
+- `gen_lemmas.py --check` is OK, and `mdbook build` is OK.
+- **Not run:** the Rust targets of `make check`. No Rust changed; CI runs them.
+
+**Coverage after the review:**
+- 160 of 215 invariants are claimed by a gated row. Before the review the figure was 201.
+- 180 of 215 are named by some `.lean` file. Before the review it was 202 of 211.
+- `I-TQ` and `I-DI` have no claim at all.
+- The 55 unclaimed IDs are 9 deliberately not mechanized, 4 from G34, and 42 dropped by the review.
+
+## Phase 23c — (N) symbolically, (P) stated, the theorem as one statement (2026-12-15, complete)
+
+**Spec decisions taken before any Lean (rule 1):** `theorem.md` §7 G36a–d.
+
+- D12 (a) now covers every plaintext length. It previously stopped short of
+  `I-T1`.
+- The client-edge exemption is now in the formula:
+  - D10's `keys(P)` includes authority;
+  - D11 adds `obs_P^{∖t}`;
+  - line 1 uses `obs_P^{∖t}`.
+- `β` now covers `I-CC12`'s cache wipe.
+- Ax-C now requires encrypted links, so `I-PN7`'s plaintext fallback is
+  outside the theorem.
+
+None of these weakens (N) as the prose meant it. Each makes the formula
+say what the prose already said, or names a mode the prose never covered.
+
+**Design of the symbolic layer (`TheoremCrypto.lean`), decided now:**
+
+- **Content is a separate layer.** The abstract model's `Delta` carries
+  no content. A `SecExec` adds four things to an `Exec`:
+  - the artifacts each principal can observe at each time, as symbolic
+    terms over plaintext *references*, tagged by location (device, wire,
+    edge, telemetry, audit, client cache);
+  - each principal's base key material;
+  - the content parameters `len`, `H`, `Hm`;
+  - the dedup policy.
+
+  A content assignment `C : PRef → Nat` instantiates the plaintexts.
+  `E ≈_t E'` is the same `SecExec` under two assignments that agree off
+  `t` and on D12 (a)–(c).
+- **Observation.** `view` opens a seal only under a key the principal
+  knows. Otherwise it shows (key name, nonce, length). Knowledge is the
+  base keys closed under unwrapping observed artifacts, to any depth.
+- **`≈_c`, read symbolically,** is equality up to renaming of
+  keyed-MAC values. The observations must be equal once MAC values are
+  erased, and the MAC values must have the same equality pattern. That
+  is the symbolic analogue of computational indistinguishability for
+  PRF outputs.
+- **Symbolic Ax-C is a hypothesis of the clause, never a Lean axiom.**
+  `H` and each `Hm t` are injective, which is collision resistance read
+  symbolically. One consequence: under (b), a default-dedup tenant's
+  chunk contents are fixed by their IDs. The symbolic (N) therefore
+  claims nothing about them, which is D12's own "confirm a candidate
+  plaintext".
+- **Not modelled, and stated in §8 as assumptions:**
+  - computational soundness of the symbolic reading;
+  - nonce uniqueness;
+  - timing.
+
+**Decisions taken while deriving (N), 2026-12-15:**
+
+- **Twelve lemmas derive (N) and the `π_adm` line.** They are
+  generated into `TheoremNLemmas.lean` by `gen_lemmas.py` from the
+  verbatim rows. Each reading is a placement rule.
+  - Where plaintext may lie, one location per row:
+    - device: `I-K1` (chunks) and `I-L7` (payloads);
+    - wire: `I-K2`;
+    - client edge: `I-Auth1`;
+    - telemetry: `I-WA5`;
+    - audit view: `I-A3`;
+    - another tenant's client cache: `I-T1`;
+    - the tenant's own cache after a shred: `I-CC12`.
+  - IDs follow the dedup policy: `I-K10`.
+  - Holding any of `t`'s keys means holding `t`'s authority: `I-T3`.
+  - `t`'s keys travel only wrapped by `t`'s keys: `I-K4`.
+  - `β` after a shred nobody holds `K_t`: `I-K15`.
+- **`I-A3` stays in row A** and is taken by both `clause_N` and
+  `clause_A_adm`. D11 lists logs among what `P` observes, so (N) cannot
+  hold unless the audit view confines plaintext. That gives `I-A3` a
+  second user; it does not change its role.
+- **`kiseki_safety` takes no `InF` hypothesis.** The derivation never
+  uses one: lemmas ⇒ clauses holds for every execution. The failure model
+  enters where the lemmas are discharged (`reference_lemmas`). Without
+  `InF` the statement is stronger, and the unused-variable linter would
+  reject the hypothesis anyway.
+
+**The two modules Phase 23b left waiting for (N):**
+
+- **`AdvisoryIsolation`: bridged, conditionally**
+  (`BridgeAdvisoryIsolation.lean`).
+  - `bridge_WA5` proves `I_WA5` from the module's I-WA11 theorems
+    (`admitted_request_has_only_admissible_fields`,
+    `no_key_material_or_payload_on_channel`). It holds only under
+    `TelemetryFromAdmitted`, which says every telemetry artifact is
+    built from a request the module admits.
+    - That hypothesis reads a *request* filter as governing
+      *responses*. It is stated, not derived.
+    - It is satisfiable (`wa5_witness` over `refS`). Without it a raw
+      payload reaches telemetry (`payload_kept_out_by_admission`).
+  - The telemetry conjuncts of `I_K4` and `I_K10` follow the same way.
+  - `module_P_iff_one_aux` reduces (P) to a single auxiliary trace for
+    the module's data path, using `advisory_failure_never_blocks` and
+    `advisory_failure_never_delays`. (P) is still not proved. The module's
+    I-WA2 functions ignore health by definition, so this is a fact about
+    the model, not about the code.
+  - Module theorems the security layer cannot use:
+    - I-WA3, I-WA4, I-WA9 and `unverified_owned_ref_rejected`: the
+      layer has no authorization, registration or ownership;
+    - `advisory_failure_never_reorders`: (P) does not observe order.
+  - Recorded departures from the spec rows; none contradicts a row:
+    - the module has no plaintext-chunk field;
+    - `admitRequest` filters every field, where I-WA11 restricts only
+      target fields;
+    - I-WA2 names three components, and the module models one health
+      value.
+
+- **`KeyEnvelopeSeparation`: bridged, conditionally**
+  (`BridgeKeyEnvelopeSeparation.lean`).
+  - `bridge_I_K1`, `bridge_I_L7` and `bridge_I_K2` follow from
+    `persisted_is_sealed_and_authenticated`,
+    `compaction_carries_payload_opaquely`,
+    `internal_wire_never_carries_plaintext` and
+    `internal_wire_refuses_unauthenticated`. They hold only under two
+    hypotheses:
+    - `ImagesAt`: device and wire artifacts are exactly the images of
+      `persist`, `compact` and internal `admitOnWire`;
+    - `KeyOfOwner`: a sealed payload is sealed under its owner's key.
+      That is `I-K3`'s content, assumed.
+  - `bridge_I_K4` follows from `emitted_log_has_no_key_material`, under
+    `Images`, which admits no wrapped key at all. So the bridge does not
+    show correct wrapping (`I-K3`, `I-K17`).
+  - `bridge_I_T3` follows from the key-group separation, under
+    `GroupCustody`. The module's contribution is close to definitional,
+    because `mayRead` is equality.
+  - `I_K1` and `I_L7` rest on one generic lemma and are not told apart.
+  - The module's own I-K4 theorem (`enforcement_is_payload_independent`)
+    reads I-K4 as payload-independent authorization. That is not the
+    placement lemma, and the bridge does not use it.
+  - Non-vacuity: `witness` gives four artifacts over `execW`, and two
+    tests show the module's gates bite.
+- **The review of this bridge found an ADR-layer defect:**
+  `specs/escalations/2026-12-15-tenant-kek-wraps-no-secret.md`.
+  - ADR-003 derives every DEK from the system master key alone. The
+    tenant KEK wraps only `(epoch, chunk_id)`, which is not secret.
+  - That contradicts the Confirmed `I-K3`, `I-K4` and `I-K5`, and both
+    lines of (N).
+  - Specs win, so neither the theorem nor any invariant changes. The
+    lemmas, and `KeyOfOwner`, fail for the design ADR-003 describes, so
+    `kiseki_safety` does not cover it.
+- With these two bridged, **all 10 remaining protocol modules are
+  bridged**, and 4 were retired in Phase 23b. 40 bridge theorems are
+  replayed.
+
+**Result.** `kiseki_safety` (`TheoremMain.lean`) derives
+T∧O∧D∧R∧I∧N∧A, plus `π_adm`, from 44 lemma hypotheses under symbolic
+Ax-C. `reference_satisfies_all` shows some execution in F meets every
+hypothesis. (P) is stated (`TheoremProgress.lean`) and not proved. The
+theorem's own §8 now separates proven, assumed and stated.
+
+**Gate change.** `theorem-sync` now runs with `--final` in the Makefile
+and in `formal-verification.yml`, so a deferred §4 line fails the build.
+
+**Checks run (2026-12-15):**
+
+- `make verify-lean`: exit 0.
+  - Anneal 24/24.
+  - Audited 120 declarations: 0 `sorryAx`, axioms within {propext,
+    Quot.sound}.
+  - The nanoda replay passed.
+  - The run rewrote the receipts' capture fields only. They were restored
+    with `git checkout`.
+- The nine Python gates pass:
+  - kernel-coverage: 119/145;
+  - invariant-attribution: 173 supported / 0 / 0 across 34 rows;
+  - unit-source-integrity: 24/24;
+  - unbound-steps: 1877, at the ceiling;
+  - self-witnessing-steps: 0;
+  - adr-impl-refs: OK;
+  - adr-mirror: OK;
+  - theorem-sync `--final`: 23 of 23 lines, 0 deferred;
+  - lemma-index: 44 lemmas, 58 clause uses, 73 refinements.
+- `gen_lemmas --check`: 44 lemmas.
+- mdbook builds (exit 0).
+- Negative tests. Each edit was reverted after it was seen to fail:
+  - dropping the (N) line-1 tag fails theorem-sync, and so does dropping
+    the `π_adm` tag;
+  - `clause_N` without `I_K15` fails lemma-index;
+  - moving I-K15 from N to Π fails lemma-index on the role itself, not
+    only on the counts;
+  - a drifted I-K15 row fails `gen_lemmas --check`.
+- Coverage:
+  - 156 of 215 invariants are claimed (160 before), and 180 are named;
+  - families: 0 full, 20 partial, 2 with no claim (I-TQ, I-DI).
+- **Not run:** the Rust targets of `make check`. No Rust changed, and
+  nothing under `crates/` was read or edited.
+
+**Left undone, and owed:**
+
+- (P)'s proof, and the 23 progress lemmas as hypotheses.
+- Computational soundness of the symbolic reading.
+- Enforcement of every lemma.
+- The ADR-003 escalation.
