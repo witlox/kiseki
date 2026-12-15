@@ -6,8 +6,12 @@ multiple protocol gateways (S3, NFS, FUSE) while handling encryption,
 replication, and caching transparently.
 
 What Kiseki must guarantee is stated once, as a theorem, in
-[The Correctness Theorem](architecture/theorem.md). The pages below
-describe what ships and say where it falls short of that statement.
+[The Correctness Theorem](architecture/theorem.md). The architecture and
+security pages describe the design that statement requires (the soll).
+The administration, API, guide, operations and performance pages describe
+how the current build is run (the ist); each says it has not been
+re-checked against the code. Where the shipped system falls short of the
+soll, the gap is tracked in `specs/escalations/`, as summarised below.
 
 > **Known gaps in the shipped system (2026-12-15).** Several features
 > below are specified but not enforced. Verified against source and
@@ -92,15 +96,15 @@ describe what ships and say where it falls short of that statement.
   advisory path is side-by-side with the data path -- it never blocks or
   delays data operations.
 
-- **Formal verification (Lean 4 + Anneal)** -- 24 in-place MIR verification
-  units prove total correctness, overflow freedom, and memory/FFI safety
-  of 153 production Rust functions with zero duplicated `.rs` files.
-  14 Lean 4 protocol and crash-recovery modules (93 replayed theorems)
-  prove statements over abstract models that no Anneal unit binds to
-  production code. 202 of the 211 invariants are named by some `.lean`
-  file — an attribution count, not an enforcement count: a proven
-  kernel function is not necessarily called by the shipped path. The
-  correctness theorem itself is not mechanized. See
+- **Formal verification (Lean 4 + Anneal)** -- the [correctness
+  theorem](architecture/theorem.md) is mechanized: its safety clauses
+  (T)(O)(D)(R)(I)(N)(A) are derived in Lean from the invariants they rest
+  on, and shown jointly satisfiable. Progress (P) is stated, not proved.
+  Protocol modules prove properties of abstract models and are bridged to
+  the theorem's lemmas. Separately, Anneal proves contracts of individual
+  production Rust functions against their compiled MIR. A proof says what
+  the design guarantees; whether the shipped code calls a proven function
+  is a separate question. See
   [Formal Verification (Lean 4)](architecture/formal-verification.md).
 
 ## Architecture at a Glance
