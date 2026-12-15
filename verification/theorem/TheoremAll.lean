@@ -30,6 +30,8 @@ import BridgeNativeGatewaySemantics
 #print axioms Kiseki.Theorem.n_from_lemmas
 #print axioms Kiseki.Theorem.ref_NLemmas
 #print axioms Kiseki.Theorem.n_witness
+#print axioms Kiseki.Theorem.rev1_breaks_N
+#print axioms Kiseki.Theorem.rev1_other_lemmas
 
 -- Phase 23b bridges (rule 6): each proves an abstract lemma from a
 -- protocol module's own theorems.

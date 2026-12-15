@@ -230,10 +230,13 @@ theorem telemetry_keys (S : SecExec) (hT : TelemetryFromAdmitted S) :
     (fun _ _ h₁ h₂ => ⟨⟨h₁.1, h₂.1⟩, ⟨h₁.2, h₂.2⟩⟩) he
 
 /-- **Bridge: the telemetry conjunct of `I_K4`.** With `I_K4` assumed at
-    every other location, the module's key exclusion supplies the rest. -/
+    every other location, and its derivation half assumed (the module names
+    no key derivation), the module's key exclusion supplies the rest. -/
 theorem bridge_K4 (S : SecExec) (hT : TelemetryFromAdmitted S)
+    (hDv : ∀ t, DerivesInDomain S.derive t)
     (hRest : ∀ τ P, ∀ a ∈ S.arts τ P, a.1 ≠ .telemetry → ∀ t, KeysWrapped t a.2) :
     I_K4 S := by
+  refine ⟨hDv, ?_⟩
   intro τ P a ha t
   match decEq a.1 Loc.telemetry with
   | isTrue hl => exact (telemetry_keys S hT τ P a ha hl t).1

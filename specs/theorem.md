@@ -697,11 +697,12 @@ hypothesis and every clause.
 | **The theorem as one statement** (`kiseki_safety`) | `TheoremMain.lean` |
 | Satisfiable: every execution of a reference system in F satisfies (T)–(A) (`reference_satisfies`). The reference meets all 32 + 12 lemmas (`reference_lemmas`, `ref_NLemmas`). `refS` meets every hypothesis of `kiseki_safety` (`reference_satisfies_all`) | `TheoremSatisfiable.lean`, `TheoremRefLemmas.lean`, `TheoremNReference.lean`, `TheoremMain.lean` |
 | Not vacuous (`witness`, `n_witness`). The witness execution acks a write, answers a read with it, prunes past a stalled audit consumer and records the gap, pins, splits a shard and destroys a tenant key. In its security layer, an outsider without `K_0` sees tenant 0's sealed payload. Two contents differing in that payload are `≈_0` and give the outsider symbolically equal observations, while tenant 0's own workload tells them apart | `TheoremWitness.lean`, `TheoremNReference.lean` |
+| **Key derivation** (§7 G37, ADR-003 Rev 2). Knowledge is closed under derivation as well as unwrapping, and `I_K4` requires that deriving a key of `t`'s domain needs a key of `t`'s domain. The reference derives each DEK from the system master key and the object's `K_t`-wrapped secret; its cluster admin holds the master key and still learns nothing (`n_witness`). Under Rev 1's derivation, a DEK from the master key alone, the same execution meets every other (N) lemma and (N) fails (`rev1_breaks_N`, `rev1_other_lemmas`) | `TheoremCrypto.lean`, `TheoremNReference.lean` |
 | Each lemma's docstring is its `invariants.md` row, generated (`gen_lemmas.py --check`). §5's roles are checked against the proofs (`lemma-index.py`) | `gen_lemmas.py`, `verification/lemma-index.py` |
 | Protocol modules support the lemmas: **all 10 surviving modules are bridged** (40 bridge theorems), most conditionally on stated hypotheses. 4 modules were retired. A bridge maps a module's model into this one and proves an abstract lemma, or a named conjunct of one, *from the module's own theorems* | `verification/theorem/Bridge*.lean`; verdicts in `enforcement-parity.md` Phase 23b and 23c |
 
 Every proved theorem passes the independent `nanoda_bin` replay in
-`verify.sh` and uses only `propext` and `Quot.sound`. That is 9 theorems for the theorem and 40 for the bridges, the `Kiseki.Theorem.*` entries of `REPLAY_DECLS`.
+`verify.sh` and uses only `propext` and `Quot.sound`. That is 11 theorems for the theorem and 40 for the bridges, the `Kiseki.Theorem.*` entries of `REPLAY_DECLS`.
 
 ### Assumed
 

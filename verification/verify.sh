@@ -365,6 +365,8 @@ REPLAY_DECLS=(
   Kiseki.Theorem.n_from_lemmas
   Kiseki.Theorem.ref_NLemmas
   Kiseki.Theorem.n_witness
+  Kiseki.Theorem.rev1_breaks_N
+  Kiseki.Theorem.rev1_other_lemmas
   Kiseki.Theorem.policy_falsifies_no_clause
   Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_L3
   Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_L5

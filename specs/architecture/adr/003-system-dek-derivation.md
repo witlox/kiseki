@@ -58,7 +58,8 @@ the object secret.
 
 - **A chunk** is anything stored under a `chunk_id`. Its `object_id` is
   the `chunk_id` (`I-K10`). That includes inline content below the
-  ADR-030 threshold, which `small/objects.redb` keys by `chunk_id`. Inline
+  ADR-030 threshold, which the small-object store keys by `chunk_id`
+  (fjall since ADR-022 rev-5). Inline
   content is sealed exactly like a chunk, so two writers of the same
   inline content produce the same ciphertext (ADR-044) and the store's
   overwrite cannot tear it.
@@ -118,7 +119,7 @@ That is ADR-002's "tenant wrapping metadata".
     delta.
   - Every downstream copy carries it as an **opaque blob**, never
     unwrapped: Raft replication, the hydrator, ADR-040's
-    `compositions.redb`, snapshots and views. None of them holds a tenant
+    composition store (fjall since ADR-022 rev-2), snapshots and views. None of them holds a tenant
     KEK, and none needs one to copy it.
   - A reader that resolves the composition to a chunk ID holds the
     wrapped secret too, so no extra lookup or RPC is needed.

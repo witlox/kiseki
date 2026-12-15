@@ -3194,3 +3194,61 @@ docstrings changed. The proofs are untouched and compile.
 
 **Owed to the implementer:** three Gherkin step texts still state the old
 model. They are listed in the escalation.
+
+**Lean step (2026-12-15).**
+
+**Model.** `TheoremCrypto.lean`:
+- adds the object secret `osec t i`;
+- adds a key-derivation map `SecExec.derive`;
+- closes knowledge under derivation as well as unwrapping (`knowN`);
+- renames the dedup flag `optOut` to `keyed`, with the same polarity:
+  `true` means per-tenant IDs, now the default.
+
+**Lemma.** `I_K4` gains a derivation half, `DerivesInDomain`: deriving a
+key of `t`'s domain needs a key of `t`'s domain, and `K_t` is never
+derived.
+- The I-K4 row, "without tenant key material", already covers keys
+  reached by derivation. So no new lemma was added, the count stays at
+  44, and I-K3 stays a refinement.
+- `knowN_nodom` and `knowN_noKek` take the derivation hypothesis.
+
+**Reference.** `TheoremNReference.lean`:
+- the reference model now derives each DEK from `sys 0` and the
+  `K_0`-wrapped object secret;
+- its cluster admin holds `sys 0` and lacks `K_0` (`n_witness`).
+
+**Rev 1 counter-model.** `refS1` is the same execution with Rev 1's
+derivation.
+- `rev1_other_lemmas`: it meets every other (N) lemma.
+- `rev1_not_inDomain`: it fails the derivation half.
+- `rev1_breaks_N`: (N) fails, because the admin derives tenant 0's DEK
+  and reads the payload.
+
+So the derivation half is necessary. This is the escalation's finding,
+checked by the kernel.
+
+**Bridges.** `BridgeKeyEnvelopeSeparation` and `BridgeAdvisoryIsolation`
+take the derivation half as an explicit hypothesis. Neither module models
+key derivation, so this half is assumed, not bridged.
+- Making `KeyOfOwner` proven needs a derivation model in the protocol
+  module. That is not done; it is owed.
+
+**Constructivity.** Core's `List.all_eq_false` pulled in
+`Classical.choice`, through `kiseki_safety`. It was replaced by an
+inductive lemma, and the axiom audit is clean.
+
+**Replay list.** Two new entries: 122 in total, 11 for the theorem. The
+`^theorem` count is re-measured at 487.
+
+**Correction (2026-12-15): stale storage names.** ADR-003 Rev 2 named
+`compositions.redb` and `small/objects.redb`, and its note in ADR-040
+sat inside the redb layout sketch. redb has been gone since ADR-022 rev-7
+(2026-12-13). Compositions moved to fjall in rev-2 and the small-object
+store in rev-5, with the same postcard record, so the design is
+unaffected. Only the names were stale.
+- The names are now engine-neutral.
+- The ADR-040 note moved under its Status line, marked as the reason the
+  redb layout is historical.
+- **Cause:** ADR-040 and ADR-030 were read as current without checking.
+  They still describe redb as current in about 80 places, and ADR-022
+  rev-7 does not reach them.

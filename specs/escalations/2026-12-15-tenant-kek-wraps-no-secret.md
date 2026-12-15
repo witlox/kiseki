@@ -11,7 +11,13 @@ analyst and implementer layers are owed.**
 - **Analyst (done):** G37 in `theorem.md` §7. I-K3, I-K10, I-K17,
   I-K20, I-X2, I-T1, D7, D12 (b)/(c), A-K3, A-K4, the glossary, the
   domain model and F-K4 now agree with ADR-003 Rev 2.
-- **Lean (next):** the model and the bridge.
+- **Lean (done):**
+  - Knowledge is now closed under key derivation, and `I_K4` gains a
+    derivation half.
+  - The reference model uses Rev 2's derivation.
+  - `rev1_breaks_N` proves that Rev 1's derivation falsifies (N).
+  - Both key bridges assume the derivation half, because neither module
+    models derivation.
 - **Implementer:** the code change. It is a separate story and out of
   Phase 23d's scope.
 

@@ -60,7 +60,7 @@ def I_T3 (S : SecExec) : Prop :=
 
 /-- **I-K4**: The system can enforce access to ciphertext without being able to read plaintext without tenant key material. -/
 def I_K4 (S : SecExec) : Prop :=
-  ∀ τ P, ∀ a ∈ S.arts τ P, ∀ t, KeysWrapped t a.2
+  (∀ t, DerivesInDomain S.derive t) ∧ ∀ τ P, ∀ a ∈ S.arts τ P, ∀ t, KeysWrapped t a.2
 
 /-- **I-K15**: Crypto-shred cache TTL configurable per tenant within [5s, 300s], default 60s. Minimum 5s is hard engineering limit. -/
 def I_K15 (S : SecExec) : Prop :=

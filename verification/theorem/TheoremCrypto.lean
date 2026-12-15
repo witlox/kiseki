@@ -13,6 +13,9 @@
   - the content parameters: `len`, the global hash `H`, the per-tenant
     keyed hash `Hm`.
   - the dedup policy.
+  - the **key derivations**: which keys can be computed from which others
+    (ADR-003 Rev 2: a DEK from the system master key and the object's
+    tenant-wrapped secret).
 
   A content assignment `C : PRef → Nat` instantiates the plaintexts.
   `E ≈_t E'` is one `SecExec` under two assignments related by `EquivT`
@@ -36,8 +39,12 @@ abbrev Principal := Nat
 inductive KeyName where
   /-- `K_t`, the tenant KEK. -/
   | kek (t : TenantId)
-  /-- A data key for `t`'s plaintext, wrapped with `K_t` (`I-K3`). -/
+  /-- A data key for `t`'s plaintext. Under ADR-003 Rev 2 it is never
+      stored: it is derived from a system key and `osec t i`. -/
   | dek (t : TenantId) (i : Nat)
+  /-- The object secret of `t`'s object `i`: the tenant-protected input to
+      its DEK's derivation, stored only wrapped with `K_t` (`I-K3`). -/
+  | osec (t : TenantId) (i : Nat)
   /-- A session key for a link that carries `t`'s data to principal `p`. -/
   | sess (t : TenantId) (p : Principal) (i : Nat)
   /-- A system key. -/
@@ -47,6 +54,7 @@ deriving DecidableEq
 def KeyName.dom : KeyName → Option TenantId
   | .kek t => some t
   | .dek t _ => some t
+  | .osec t _ => some t
   | .sess t _ _ => some t
   | .sys _ => none
 
@@ -101,7 +109,12 @@ structure SecExec where
   len : Nat → Nat
   H : Nat → Nat
   Hm : TenantId → Nat → Nat
-  optOut : TenantId → Bool
+  /-- The dedup policy: `true` for per-tenant keyed chunk IDs, the
+      default; `false` for a tenant that opted in to cross-tenant dedup
+      (`I-K10`, §7 G37). -/
+  keyed : TenantId → Bool
+  /-- The inputs from which a key can be derived; `[]` if it cannot be. -/
+  derive : KeyName → List KeyName
   /-- The shred bound `β`: the larger of the `I-K15` and `I-CC12` bounds. -/
   beta : Nat
   /-- The cluster admin. -/
@@ -119,14 +132,22 @@ def learned (kb : KeyName → Bool) : Term → List KeyName
   | .pair a b => learned kb a ++ learned kb b
   | _ => []
 
-/-- Knowledge after `n` rounds of unwrapping. -/
-def knowN (A : List (Loc × Term)) (b : KeyName → Bool) : Nat → KeyName → Bool
+/-- A key is derivable from `kb` if it has a derivation and every input
+    to it is known. -/
+def derivable (dv : KeyName → List KeyName) (kb : KeyName → Bool) (k : KeyName) : Bool :=
+  !(dv k).isEmpty && (dv k).all kb
+
+/-- Knowledge after `n` rounds of unwrapping and deriving. -/
+def knowN (A : List (Loc × Term)) (b : KeyName → Bool) (dv : KeyName → List KeyName) :
+    Nat → KeyName → Bool
   | 0 => b
   | n + 1 => fun k =>
-      knowN A b n k || A.any (fun a => (learned (knowN A b n) a.2).any (fun k' => decide (k' = k)))
+      knowN A b dv n k ||
+      A.any (fun a => (learned (knowN A b dv n) a.2).any (fun k' => decide (k' = k))) ||
+      derivable dv (knowN A b dv n) k
 
 def SecExec.know (S : SecExec) (τ : Nat) (P : Principal) (n : Nat) : KeyName → Bool :=
-  knowN (S.arts τ P) (S.base τ P) n
+  knowN (S.arts τ P) (S.base τ P) S.derive n
 
 /-- D10: `K_t ∉ keys(P)` at `τ`. No depth of unwrapping yields it. -/
 def SecExec.lacks (S : SecExec) (τ : Nat) (P : Principal) (t : TenantId) : Prop :=
@@ -194,10 +215,10 @@ def SymEq (l l' : List Obs) : Prop :=
 /-! ## `≈_t` (D12) and symbolic Ax-C -/
 
 /-- A reference whose content `≈_t` lets vary: `t`'s payloads, and the
-    chunks of `t` if `t` opted out of global dedup. A default-dedup chunk is
-    pinned by its ID under (b) and `AxCsym`. -/
+    chunks of `t` if `t` uses keyed chunk IDs (the default). A chunk opted in
+    to cross-tenant dedup is pinned by its ID under (b) and `AxCsym`. -/
 def Conf (S : SecExec) (t : TenantId) (r : PRef) : Prop :=
-  r.owner = t ∧ (r.kind = .payload ∨ S.optOut t = true)
+  r.owner = t ∧ (r.kind = .payload ∨ S.keyed t = true)
 
 /-- D12. `E ≈_t E'`: the same execution, contents differing only in `t`'s
     plaintexts, agreeing on the declared declassification. -/
@@ -205,11 +226,11 @@ structure EquivT (S : SecExec) (t : TenantId) (C C' : Content) : Prop where
   off : ∀ r : PRef, r.owner ≠ t → C r = C' r
   /-- (a), with G36a: the length of every plaintext. -/
   len : ∀ r : PRef, r.owner = t → S.len (C r) = S.len (C' r)
-  /-- (b): a default-dedup tenant's chunk IDs. -/
-  hash : ∀ r : PRef, r.owner = t → r.kind = .chunk → S.optOut t = false →
+  /-- (b): the chunk IDs of a tenant opted in to cross-tenant dedup. -/
+  hash : ∀ r : PRef, r.owner = t → r.kind = .chunk → S.keyed t = false →
     S.H (C r) = S.H (C' r)
-  /-- (c): an opted-out tenant's chunk equalities. -/
-  eqp : S.optOut t = true → ∀ r₁ r₂ : PRef, r₁.owner = t → r₂.owner = t →
+  /-- (c): the chunk equalities of a tenant on keyed IDs. -/
+  eqp : S.keyed t = true → ∀ r₁ r₂ : PRef, r₁.owner = t → r₂.owner = t →
     r₁.kind = .chunk → r₂.kind = .chunk → (C r₁ = C r₂ ↔ C' r₁ = C' r₂)
 
 /-- Ax-C, symbolically: `H` is collision-resistant and HMAC is a PRF, read
@@ -239,6 +260,12 @@ def KeysWrapped (t : TenantId) : Term → Prop
   | .pair a b => KeysWrapped t a ∧ KeysWrapped t b
   | _ => True
 
+/-- Deriving a key of `t`'s domain needs a key of `t`'s domain, and
+    `K_t` itself cannot be derived. Rev 1 of ADR-003 broke this: a DEK was
+    derived from the system master key alone. -/
+def DerivesInDomain (dv : KeyName → List KeyName) (t : TenantId) : Prop :=
+  ∀ k, k.dom = some t → dv k ≠ [] → k ≠ .kek t ∧ ∃ k' ∈ dv k, k'.dom = some t
+
 /-- `K_t`'s key material does not occur. -/
 def NoKek (t : TenantId) : Term → Prop
   | .keyMat k => k ≠ .kek t
@@ -246,11 +273,11 @@ def NoKek (t : TenantId) : Term → Prop
   | .pair a b => NoKek t a ∧ NoKek t b
   | _ => True
 
-/-- Chunk IDs follow the dedup policy: a global hash only for a default
-    tenant's chunk, a keyed ID only for an opted-out tenant's. -/
+/-- Chunk IDs follow the dedup policy: a keyed ID only for a chunk of a
+    tenant on keyed IDs, a global hash only for an opted-in tenant's. -/
 def IdsOk (S : SecExec) : Term → Prop
-  | .hashId r => r.kind = .chunk ∧ S.optOut r.owner = false
-  | .macId r => r.kind = .chunk ∧ S.optOut r.owner = true
+  | .hashId r => r.kind = .chunk ∧ S.keyed r.owner = false
+  | .macId r => r.kind = .chunk ∧ S.keyed r.owner = true
   | .seal _ _ m => IdsOk S m
   | .pair a b => IdsOk S a ∧ IdsOk S b
   | _ => True
