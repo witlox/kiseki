@@ -133,30 +133,38 @@ theorem clause_I (hL5 : I_L5 E) (hC2 : I_C2 E) (hC2b : I_C2b E) (hV4 : I_V4 E)
     one lemma per class of `E_sec` (`theorem.md` §4 (A)). -/
 theorem recorded_all (hNG7 : I_NG7 E) (hNG23 : I_NG23 E) (hA6 : I_A6 E) (hT4c : I_T4c E)
     (hD2 : I_D2 E) (hN6 : I_N6 E) (hWA8 : I_WA8 E) (hA7 : I_A7 E) :
-    ∀ t, ∀ e ∈ E.eventsAt t, Record.single e.id e.tenant e.cls ∈ (E.sys (t + 1)).audit := by
+    ∀ t, ∀ e ∈ E.eventsAt t, InAudit (E.sys (t + 1)).audit e := by
   intro t e he
   cases hc : e.cls with
-  | dataPlane => rw [← hc]; exact hNG7 t e he hc
-  | lease => rw [← hc]; exact hNG23 t e he hc
-  | keyLifecycle => rw [← hc]; exact hA7.1 t e he hc
-  | tuning => rw [← hc]; exact hA6 t e he hc
-  | adminPoolModification => rw [← hc]; exact hT4c t e he hc
-  | device => rw [← hc]; exact hD2 t e he hc
-  | node => rw [← hc]; exact hN6 t e he hc
-  | advisory => rw [← hc]; exact hWA8 t e he hc
-  | policy => rw [← hc]; exact hA7.2.1 t e he hc
-  | adminAccess => rw [← hc]; exact hA7.2.2.1 t e he hc
-  | topology => rw [← hc]; exact hA7.2.2.2 t e he hc
+  | dataPlane => exact Or.inl (hNG7 t e he hc)
+  | lease => exact Or.inl (hNG23.1 t e he hc)
+  | leaseRenewal => exact hNG23.2 t e he hc
+  | keyLifecycle => exact Or.inl (hA7.1 t e he hc)
+  | tuning => exact Or.inl (hA6 t e he hc)
+  | adminPoolModification => exact Or.inl (hT4c t e he hc)
+  | device => exact Or.inl (hD2 t e he hc)
+  | node => exact Or.inl (hN6 t e he hc)
+  | advisory => exact Or.inl (hWA8 t e he hc)
+  | policy => exact Or.inl (hA7.2.1 t e he hc)
+  | adminAccess => exact Or.inl (hA7.2.2.1 t e he hc)
+  | topology => exact Or.inl (hA7.2.2.2 t e he hc)
 
 theorem clause_A (hA1 : I_A1 E) (hA2 : I_A2 E) (hNG7 : I_NG7 E) (hNG23 : I_NG23 E)
     (hA6 : I_A6 E) (hT4c : I_T4c E) (hD2 : I_D2 E) (hN6 : I_N6 E) (hWA8 : I_WA8 E)
     (hA7 : I_A7 E) : A E := by
-  have hrec : ∀ t₀ t, t₀ < t → ∀ e ∈ E.eventsAt t₀,
-      Record.single e.id e.tenant e.cls ∈ (E.sys t).audit := fun t₀ t h e he =>
-    (mono_prefix (fun u => (E.sys u).audit) (fun u => (hA1 u).1) (t₀ + 1) t h).subset
-      (recorded_all hNG7 hNG23 hA6 hT4c hD2 hN6 hWA8 hA7 t₀ e he)
-  exact ⟨fun t₀ t h e he => Or.inl (hrec t₀ t h e he), hA1,
-    fun t₀ t h e he => Or.inl (hA2 _ _ _ (hrec t₀ t h e he) rfl)⟩
+  have hrec : ∀ t₀ t, t₀ < t → ∀ e ∈ E.eventsAt t₀, InAudit (E.sys t).audit e :=
+    fun t₀ t h e he =>
+      have hs := (mono_prefix (fun u => (E.sys u).audit) (fun u => (hA1 u).1) (t₀ + 1) t h).subset
+      match recorded_all hNG7 hNG23 hA6 hT4c hD2 hN6 hWA8 hA7 t₀ e he with
+      | .inl h1 => .inl (hs h1)
+      | .inr ⟨fr, to, n, hm, h2⟩ => .inr ⟨fr, to, n, hs hm, h2⟩
+  refine ⟨fun t₀ t h e he => ?_, hA1, fun t₀ t h e he => ?_⟩
+  · rcases hrec t₀ t h e he with h1 | h1
+    · exact Or.inl h1
+    · exact Or.inr (Or.inl h1)
+  · rcases hrec t₀ t h e he with h1 | ⟨fr, to, n, hm, h2⟩
+    · exact Or.inl (hA2 _ _ _ h1 rfl)
+    · exact Or.inr (Or.inl ⟨fr, to, n, hA2 _ _ _ hm rfl, h2⟩)
 
 /-! ## The six together -/
 

@@ -130,7 +130,10 @@ deriving DecidableEq
 /-- D13b. The event classes of `E_sec`, as enumerated in §4 (A). -/
 inductive Cls where
   | dataPlane
+  /-- Lease acquire and release. -/
   | lease
+  /-- Lease renewal: route (a) or (b), per the E_sec table and `I-NG23`. -/
+  | leaseRenewal
   | keyLifecycle
   | tuning
   | adminPoolModification

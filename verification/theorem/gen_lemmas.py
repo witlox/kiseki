@@ -87,7 +87,7 @@ LEMMAS = [
     ("I-A2", "I_A2", """∀ ten (recs : List Record) r, r ∈ recs → r.tenant = ten →
     r ∈ E.cfg.tenantExport ten recs"""),
     ("I-NG7", "I_NG7", """Recorded E .dataPlane"""),
-    ("I-NG23", "I_NG23", """Recorded E .lease"""),
+    ("I-NG23", "I_NG23", """Recorded E .lease ∧ RecordedOrAggregated E .leaseRenewal"""),
     ("I-A6", "I_A6", """Recorded E .tuning"""),
     ("I-T4c", "I_T4c", """Recorded E .adminPoolModification"""),
     ("I-D2", "I_D2", """Recorded E .device"""),
@@ -120,6 +120,18 @@ namespace Kiseki.Theorem
 def Recorded (E : Exec) (c : Cls) : Prop :=
   ∀ t, ∀ e ∈ E.eventsAt t, e.cls = c →
     Record.single e.id e.tenant e.cls ∈ (E.sys (t + 1)).audit
+
+/-- Routes (a) or (b) of §4 (A): `e` has its own record in `recs`, or an
+    aggregate record of its class and tenant whose window contains it. -/
+def InAudit (recs : List Record) (e : Event) : Prop :=
+  Record.single e.id e.tenant e.cls ∈ recs ∨
+  ∃ fr to n, Record.aggregate e.cls e.tenant fr to n ∈ recs ∧
+    fr ≤ e.time ∧ e.time < to ∧ 0 < n
+
+/-- Every event of class `c` is recorded by route (a) or (b) by the step
+    that produces it. -/
+def RecordedOrAggregated (E : Exec) (c : Cls) : Prop :=
+  ∀ t, ∀ e ∈ E.eventsAt t, e.cls = c → InAudit (E.sys (t + 1)).audit e
 '''
 
 

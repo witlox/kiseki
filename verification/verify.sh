@@ -233,18 +233,14 @@ fi
 PROTOCOL_MODULES=(
   DecoupledAckRaft
   ChunkRefcountConvergence
-  BlockJournalCrash
   HydratorCompactionGap
   TopologyDrainAndMerge
-  TierQuotaAccounting
   SlabCompactorTiering
-  DeviceInventoryBudgets
   KeyEnvelopeSeparation
   NativeGatewaySemantics
   AdvisoryIsolation
   BootOrderAndPlacement
   CompositionOverlayAndCache
-  AuditOrderingAndAvailability
   AllProtocols
 )
 
@@ -263,6 +259,15 @@ THEOREM_MODULES=(
   TheoremLemmas
   TheoremDerivation
   TheoremRefLemmas
+  TheoremBridge
+  BridgeDecoupledAckRaft
+  BridgeChunkRefcountConvergence
+  BridgeBootOrderAndPlacement
+  BridgeHydratorCompactionGap
+  BridgeCompositionOverlayAndCache
+  BridgeTopologyDrainAndMerge
+  BridgeSlabCompactorTiering
+  BridgeNativeGatewaySemantics
   TheoremAll
 )
 
@@ -281,9 +286,6 @@ REPLAY_DECLS=(
   Kiseki.Protocols.ChunkRefcountConvergence.refcount_converges_order_independently
   Kiseki.Protocols.ChunkRefcountConvergence.early_decrement_commutes_with_create
   Kiseki.Protocols.ChunkRefcountConvergence.gc_eligible_iff_zero_net_refs_and_no_holds
-  Kiseki.Protocols.BlockJournalCrash.applyOp_idempotent
-  Kiseki.Protocols.BlockJournalCrash.crash_mid_apply_recovery_exact
-  Kiseki.Protocols.BlockJournalCrash.replay_batch_idempotent
   Kiseki.Protocols.HydratorCompactionGap.empty_read_deltas_never_false_halts
   Kiseki.Protocols.HydratorCompactionGap.positive_gap_evidence_halts
   Kiseki.Protocols.HydratorCompactionGap.batch_commit_preserves_replay_prefix
@@ -295,19 +297,10 @@ REPLAY_DECLS=(
   Kiseki.Protocols.TopologyDrainAndMerge.mergeDeltasByHlc_preserves_sorted
   Kiseki.Protocols.TopologyDrainAndMerge.inline_redb_gc_preserves_all_live_deltas
   Kiseki.Protocols.TopologyDrainAndMerge.topology_event_or_lag_always_evicts_affected_layout
-  Kiseki.Protocols.TierQuotaAccounting.placement_determined_by_policy_and_hint
-  Kiseki.Protocols.TierQuotaAccounting.charge_increases_total_by_exactly
-  Kiseki.Protocols.TierQuotaAccounting.charge_leaves_others_untouched
-  Kiseki.Protocols.TierQuotaAccounting.full_delete_leaves_no_residue
   Kiseki.Protocols.SlabCompactorTiering.cold_flip_implies_slab_durable
   Kiseki.Protocols.SlabCompactorTiering.cold_flip_implies_hot_durable
   Kiseki.Protocols.SlabCompactorTiering.evict_implies_cold_and_durable
   Kiseki.Protocols.SlabCompactorTiering.slab_deletable_head_unreferenced
-  Kiseki.Protocols.DeviceInventoryBudgets.admissible_implies_fits
-  Kiseki.Protocols.DeviceInventoryBudgets.gate_admits_implies_head_fits
-  Kiseki.Protocols.DeviceInventoryBudgets.canonical_sum_is_order_insensitive
-  Kiseki.Protocols.DeviceInventoryBudgets.interval_independent_of_store_count
-  Kiseki.Protocols.DeviceInventoryBudgets.idle_stores_cost_no_fsyncs
   Kiseki.Protocols.KeyEnvelopeSeparation.plaintext_never_persists
   Kiseki.Protocols.KeyEnvelopeSeparation.persisted_is_sealed_and_authenticated
   Kiseki.Protocols.KeyEnvelopeSeparation.internal_wire_never_carries_plaintext
@@ -354,21 +347,36 @@ REPLAY_DECLS=(
   Kiseki.Protocols.CompositionOverlayAndCache.threshold_changes_apply_prospectively_only
   Kiseki.Protocols.CompositionOverlayAndCache.writable_shared_mmap_is_enotsup
   Kiseki.Protocols.CompositionOverlayAndCache.ds_crash_recovery_is_a_noop
-  Kiseki.Protocols.AuditOrderingAndAvailability.raft_sequence_is_a_total_order
-  Kiseki.Protocols.AuditOrderingAndAvailability.hlc_breaks_ties_on_logical_counter
-  Kiseki.Protocols.AuditOrderingAndAvailability.no_cross_site_raft
-  Kiseki.Protocols.AuditOrderingAndAvailability.multi_endpoint_survives_one_failure
-  Kiseki.Protocols.AuditOrderingAndAvailability.key_manager_outage_blocks_all_chunk_writes
-  Kiseki.Protocols.AuditOrderingAndAvailability.activation_is_all_or_nothing
-  Kiseki.Protocols.AuditOrderingAndAvailability.failure_with_redundancy_repairs_immediately
-  Kiseki.Protocols.AuditOrderingAndAvailability.every_node_transition_is_audited
-  Kiseki.Protocols.AuditOrderingAndAvailability.tuning_audit_carries_all_five_fields
-  Kiseki.Protocols.AuditOrderingAndAvailability.audit_routing_never_crosses_tenants
   Kiseki.Protocols.all_protocols_verified
   Kiseki.Theorem.reference_satisfies
   Kiseki.Theorem.witness
   Kiseki.Theorem.safety_from_lemmas
   Kiseki.Theorem.reference_lemmas
+  Kiseki.Theorem.policy_falsifies_no_clause
+  Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_L3
+  Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_L5
+  Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_CS1_ack
+  Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_V2_watermark
+  Kiseki.Theorem.BridgeChunkRefcountConvergence.bridge_I_C2
+  Kiseki.Theorem.BridgeChunkRefcountConvergence.coupled_admits_deletion
+  Kiseki.Theorem.BridgeBootOrderAndPlacement.cp_move_supports_I_X3
+  Kiseki.Theorem.BridgeBootOrderAndPlacement.move_without_guard_falsifies_I_X3
+  Kiseki.Theorem.BridgeBootOrderAndPlacement.ordinary_restart_meets_hypotheses
+  Kiseki.Theorem.BridgeHydratorCompactionGap.hydrator_store_I_X3
+  Kiseki.Theorem.BridgeHydratorCompactionGap.hydrator_views_I_V2
+  Kiseki.Theorem.BridgeHydratorCompactionGap.advance_without_apply_breaks_refinement
+  Kiseki.Theorem.BridgeHydratorCompactionGap.witness_commits
+  Kiseki.Theorem.BridgeCompositionOverlayAndCache.overlay_store_I_V2
+  Kiseki.Theorem.BridgeCompositionOverlayAndCache.redb_first_read_breaks_refinement
+  Kiseki.Theorem.BridgeCompositionOverlayAndCache.inline_threshold_I_L3
+  Kiseki.Theorem.BridgeTopologyDrainAndMerge.drain_I_N3_quorum
+  Kiseki.Theorem.BridgeTopologyDrainAndMerge.drain_witness
+  Kiseki.Theorem.BridgeSlabCompactorTiering.bridge_I_C2
+  Kiseki.Theorem.BridgeSlabCompactorTiering.bridge_I_V4
+  Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_V5
+  Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_A7_policy
+  Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_NG7
+  Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_NG23
 )
 PROTOCOL_DECLS=()
 THEOREM_DECLS=()

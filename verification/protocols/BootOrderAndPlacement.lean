@@ -8,7 +8,7 @@
    `ADR-049`, `ADR-030`).
 
   These six are the `I-DI` / placement invariants that
-  `DeviceInventoryBudgets.lean` deliberately left out, plus the two rows
+  `DeviceInventoryBudgets.lean` (retired 2026-12-15) deliberately left out, plus the two rows
   (`I-CP-Move`, `I-SF8`) promoted on 2026-12-14. All were `Proposed` with no
   Lean coverage of any kind. No Anneal unit binds this module to production
   Rust: it proves the specified rules only.

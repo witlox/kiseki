@@ -247,6 +247,22 @@ def main() -> int:
     return rc
 
 
+def claimed_ids() -> set[str]:
+    """IDs claimed in a README row's claims cell -- the claims `main()` gates.
+    Same two table shapes as `main()`."""
+    out: set[str] = set()
+    for raw in README.read_text(errors="replace").splitlines():
+        m = ROW.match(raw)
+        if not m:
+            continue
+        cells = [c.strip() for c in m.group(2).split("|")]
+        if len(cells) >= 6:
+            out |= expand_ranges(cells[3])[0]
+        elif len(cells) == 4:
+            out |= expand_ranges(cells[1])[0]
+    return out
+
+
 def coverage() -> int:
     """Print the per-invariant attribution figure: how many catalogue IDs some
     `.lean` file under `verification/` names.
@@ -267,10 +283,19 @@ def coverage() -> int:
              if re.search(r"(?<![A-Za-z0-9-])" + re.escape(i) + r"(?![0-9A-Za-z]|\.[0-9])", text)]
     print(f"invariant coverage: {len(named)} of {len(ids)} invariants are named by some "
           f".lean file outside verification/theorem/ (attribution, not proof depth)")
+    # The naming figure counts docstring mentions too: a module keeps naming an
+    # ID after a bridge review drops its claim (Phase 23b). The claimed figure
+    # counts only IDs in a README claims cell, each checked by `main()`.
+    claimed = [i for i in ids if i in claimed_ids()]
+    print(f"invariant claims: {len(claimed)} of {len(ids)} invariants are claimed by a "
+          f"README row that the attribution gate checks")
     if "--report" in sys.argv:
         for i in ids:
             if i not in named:
                 print(f"  not named: {i}")
+        for i in ids:
+            if i in named and i not in claimed:
+                print(f"  named, not claimed: {i}")
     return 0
 
 

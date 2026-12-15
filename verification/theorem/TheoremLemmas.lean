@@ -22,6 +22,18 @@ def Recorded (E : Exec) (c : Cls) : Prop :=
   ∀ t, ∀ e ∈ E.eventsAt t, e.cls = c →
     Record.single e.id e.tenant e.cls ∈ (E.sys (t + 1)).audit
 
+/-- Routes (a) or (b) of §4 (A): `e` has its own record in `recs`, or an
+    aggregate record of its class and tenant whose window contains it. -/
+def InAudit (recs : List Record) (e : Event) : Prop :=
+  Record.single e.id e.tenant e.cls ∈ recs ∨
+  ∃ fr to n, Record.aggregate e.cls e.tenant fr to n ∈ recs ∧
+    fr ≤ e.time ∧ e.time < to ∧ 0 < n
+
+/-- Every event of class `c` is recorded by route (a) or (b) by the step
+    that produces it. -/
+def RecordedOrAggregated (E : Exec) (c : Cls) : Prop :=
+  ∀ t, ∀ e ∈ E.eventsAt t, e.cls = c → InAudit (E.sys (t + 1)).audit e
+
 /-- **I-X3**: A composition's current state is fully reconstructible from its shard's truth — the shard base plus the retained deltas (`theorem.md` D4–D5). Its mutation *history* is reconstructible from deltas only above the GC boundary. Amended 2026-12-15 (`theorem.md` §7 G1): the previous text — "mutation history is fully reconstructible from its shard's deltas" — could not hold alongside I-L4's pruning. -/
 def I_X3 (E : Exec) : Prop :=
   ∀ t s, ((E.sys t).shards s).used = true →
@@ -170,7 +182,7 @@ def I_NG7 (E : Exec) : Prop :=
 
 /-- **I-NG23**: `AcquireLease` and `ReleaseLease` produce audit events as gateway-dispatched ops do (per I-NG7). `RenewLease` does NOT emit per-event audit; instead the metric `kiseki_native_lease_renewals_total{tenant, namespace}` increments on each successful renewal. Renewals at default 1/3-TTL cadence on 10 000 active leases would otherwise produce 3.6 M audit events / hour; the counter conveys the same SLO signal at fixed cost. (Resolves gate-1 F-M2.) -/
 def I_NG23 (E : Exec) : Prop :=
-  Recorded E .lease
+  Recorded E .lease ∧ RecordedOrAggregated E .leaseRenewal
 
 /-- **I-A6**: All tuning parameter changes via `SetTuningParams` are recorded in the cluster audit shard with parameter name, old value, new value, timestamp, and admin identity. -/
 def I_A6 (E : Exec) : Prop :=

@@ -6,8 +6,45 @@
 -/
 import TheoremWitness
 import TheoremRefLemmas
+import TheoremBridge
+import BridgeDecoupledAckRaft
+import BridgeChunkRefcountConvergence
+import BridgeBootOrderAndPlacement
+import BridgeHydratorCompactionGap
+import BridgeCompositionOverlayAndCache
+import BridgeTopologyDrainAndMerge
+import BridgeSlabCompactorTiering
+import BridgeNativeGatewaySemantics
 
 #print axioms Kiseki.Theorem.reference_satisfies
 #print axioms Kiseki.Theorem.witness
 #print axioms Kiseki.Theorem.safety_from_lemmas
 #print axioms Kiseki.Theorem.reference_lemmas
+
+-- Phase 23b bridges (rule 6): each proves an abstract lemma from a
+-- protocol module's own theorems.
+#print axioms Kiseki.Theorem.policy_falsifies_no_clause
+#print axioms Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_L3
+#print axioms Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_L5
+#print axioms Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_CS1_ack
+#print axioms Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_V2_watermark
+#print axioms Kiseki.Theorem.BridgeChunkRefcountConvergence.bridge_I_C2
+#print axioms Kiseki.Theorem.BridgeChunkRefcountConvergence.coupled_admits_deletion
+#print axioms Kiseki.Theorem.BridgeBootOrderAndPlacement.cp_move_supports_I_X3
+#print axioms Kiseki.Theorem.BridgeBootOrderAndPlacement.move_without_guard_falsifies_I_X3
+#print axioms Kiseki.Theorem.BridgeBootOrderAndPlacement.ordinary_restart_meets_hypotheses
+#print axioms Kiseki.Theorem.BridgeHydratorCompactionGap.hydrator_store_I_X3
+#print axioms Kiseki.Theorem.BridgeHydratorCompactionGap.hydrator_views_I_V2
+#print axioms Kiseki.Theorem.BridgeHydratorCompactionGap.advance_without_apply_breaks_refinement
+#print axioms Kiseki.Theorem.BridgeHydratorCompactionGap.witness_commits
+#print axioms Kiseki.Theorem.BridgeCompositionOverlayAndCache.overlay_store_I_V2
+#print axioms Kiseki.Theorem.BridgeCompositionOverlayAndCache.redb_first_read_breaks_refinement
+#print axioms Kiseki.Theorem.BridgeCompositionOverlayAndCache.inline_threshold_I_L3
+#print axioms Kiseki.Theorem.BridgeTopologyDrainAndMerge.drain_I_N3_quorum
+#print axioms Kiseki.Theorem.BridgeTopologyDrainAndMerge.drain_witness
+#print axioms Kiseki.Theorem.BridgeSlabCompactorTiering.bridge_I_C2
+#print axioms Kiseki.Theorem.BridgeSlabCompactorTiering.bridge_I_V4
+#print axioms Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_V5
+#print axioms Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_A7_policy
+#print axioms Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_NG7
+#print axioms Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_NG23
