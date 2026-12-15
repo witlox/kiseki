@@ -90,16 +90,18 @@ them is already in `L_s` when acknowledged (ADR-047 Rev-2 F-3).
 | `ack(δ,t) ⇒ □(δ ∈ I_s ∨ δ ∈ L_s)` | An acknowledged delta is in the intent set or the **logical** log forever. A later overwrite is not loss; a pruned delta survives in `κ` | `D_ack` |
 | `ack(δ,t) ⇒ □(refs(δ) ⊆ durable(C))` | Its chunks stay durable while any composition references them | `D_refs` |
 | decryptable until `destroy(K_t)` or F7 | Durable bytes under a lost key are lost data. Destroying `K_t` (crypto-shred) is the one sanctioned exception | `D_decrypt` |
-| the truth is held to the quorum standard and can be restored to full redundancy | Surviving one failure is not enough. F6 lets failures recur without bound, so redundancy must be restorable after each | `D_truth` |
+| the truth, and the system key material it needs, is held to the quorum standard and can be restored to full redundancy | Surviving one failure is not enough. F6 lets failures recur without bound, so redundancy must be restorable after each | `D_truth` |
 
 `clause_D` derives all four from the lemmas `I-CS1`, `I-L2`, `I-L3`,
-`I-L5`, `I-C2`, `I-V4`, `I-K6`, `I-N3` and `I-L15`. §5 of the theorem
-assigns `I-L2`, `I-L5`, `I-CS1`, `I-K6` and `I-N3` to (D); the others
-are lemmas of (O), (I) and (T) that the proof reuses.
+`I-L5`, `I-C2`, `I-V4`, `I-K6`, `I-K21`, `I-N3` and `I-L15`. §5 of the
+theorem assigns `I-L2`, `I-L5`, `I-CS1`, `I-K6`, `I-K21` and `I-N3` to
+(D); the others are lemmas of (O), (I) and (T) that the proof reuses.
 
-What (D) does not yet cover: no lemma states that **system key material
-is itself durable** (G16). `I-K6` keeps old epochs readable through a
-rotation, but nothing requires the master key epochs to survive F.
+**System key material is part of what must survive.** Durable
+ciphertext under a lost key epoch is lost data. `I-K6` keeps every
+needed epoch in use through a rotation, and `I-K21` holds those epochs
+to the same quorum standard as the truth, in the system key manager's
+Raft group (`D_truth`'s third conjunct).
 
 ---
 
@@ -182,6 +184,9 @@ a report.
   - `TopologyDrainAndMerge` supports `I-N3`.
 
   Most bridges hold under hypotheses they state.
+- **Shard base transfer** is decided (ADR-040 rev 3 §D6.2): a shard
+  snapshot carries the base and its boundary `b`, installed atomically,
+  so `D_truth`'s "can be restored" has a construction.
 - **Assumed:** the lemmas themselves, and F. Whether the shipped code
   meets a lemma is enforcement, which no proof here addresses. Known
   gaps are tracked in `specs/escalations/`.

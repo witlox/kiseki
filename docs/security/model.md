@@ -137,23 +137,25 @@ Protocol Gateway).
 
 ### Native client encryption
 
-The domain model places the native client's encryption in the workload
-process. Plaintext never leaves that process (domain model §6). ADR-042,
-for the native gateway data service, specifies two modes:
+The server seals every write, for every surface, native included
+(domain model §6, ADR-042 §10). For reads, the native gateway data
+service has two modes:
 
 - `crypto_boundary = ServerOnly`, the default: the server decrypts and
-  returns plaintext over mTLS;
+  returns plaintext over an encrypted binding (gRPC/h2 or TCP-framed over
+  TLS; never over RDMA, I-NG29);
 - `crypto_boundary = TrustedCompute`: the client derives the DEK and
   decrypts locally.
 
-The specs have not yet reconciled the domain model's rule with
-ServerOnly.
+Plaintext therefore crosses only the authenticated, encrypted client
+edge, as I-K2 allows.
 
 ---
 
 ## FIPS 140-2/3
 
-FIPS-validated crypto modules are required (`A-R1`). The backend is
+A regulated deployment runs the FIPS profile (`A-R1`); the default
+BLAKE3 profile carries no FIPS compliance claim. The backend is
 `aws-lc-rs`, which offers a validated module for AES-256-GCM,
 HKDF-SHA256, SHA-256 and HMAC-SHA256. BLAKE3, the default hash profile
 for chunk IDs (ADR-044 rev 2), is not FIPS-approved. A FIPS deployment

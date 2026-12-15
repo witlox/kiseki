@@ -3435,3 +3435,58 @@ Defaults taken without an owner question:
   stale ADR text (ADR-022, -026, -030 and -040 on redb; ADR-003 and -007
   on `kiseki-keyserver`) are corrected, and ist notes are marked as
   historical.
+
+**Phase 23e: finalized across specs, ADRs, Lean and docs (2026-12-15).**
+
+- **Specs:**
+  - G39a–g are recorded in `theorem-gaps.md`.
+  - Invariants: three new (I-K21, I-Auth5, I-NG29) and six amended
+    (I-Auth1, I-Auth3, I-CC1, I-C5, I-A3, and A-R1 in `assumptions.md`).
+  - `domain-model.md` §6/§7 and `module-graph.md` are aligned with the
+    decisions.
+  - Ax-C now covers the RDMA bindings.
+  - The lemma index holds 218 invariants: 45 lemmas, 75 refinements.
+- **ADRs:**
+  - ADR-040 rev 3 decides §D6.2.
+  - ADR-042 §2 and §10 state that RDMA carries ciphertext only and that
+    the server seals every write.
+  - ADR-044 records FIPS as a profile requirement.
+  - ADR-007's Decision line now says the keyserver derives nothing per
+    chunk.
+  - ADR-022 rev-1, ADR-026 and ADR-030 mark their redb text as
+    historical.
+  - Mirrors are synced.
+- **Lean:**
+  - The model gains a `keys` group, `D_truth` its quorum conjunct, and
+    `clause_D` takes `I_K21`.
+  - The reference and the BootOrderAndPlacement bridge supply it.
+  - No replayed declaration was added or removed.
+- **Docs:**
+  - The pages touched by each decision are updated: data-flow, overview,
+    bounded-contexts, transports, authentication, model, encryption,
+    tenant-isolation, client-cache and write-durability.
+  - The counts are re-derived in CLAUDE.md, INDEX.md, the
+    `verification/README.md` and formal-verification.md: 156 of 218
+    claimed, 180 of 218 named, 62 unclaimed.
+
+**Corrections to the sweep's question list:**
+
+- **Item 17 was wrong.** ADR-007 *decides* `kiseki-keyserver` as the
+  binary for the dedicated key-manager nodes, so the name is soll and
+  stays. Only its stale "derives per-chunk DEKs" line was fixed.
+
+**Still owed:**
+
+- **Architect:**
+  - dependency rules in `module-graph.md` for `kiseki-chunk-cluster`,
+    `kiseki-tracing` and `kiseki-backup`;
+  - redb text inside ADR-040's body (§D5 and the recovery procedure),
+    which the Status note marks as historical.
+- **Not mechanized:** I-Auth5 and I-NG29 have no protocol-module claim.
+- **Implementer:**
+  - ADR-003 Rev 2;
+  - the ADR-040 §D6.2 base transfer;
+  - I-NG29 binding selection;
+  - revocation on every mTLS listener;
+  - the three Gherkin step texts;
+  - the proof of (P).

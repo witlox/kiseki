@@ -70,8 +70,9 @@ projection of a durable prefix (clause R).
    `sys_key = HKDF(system_master_key[epoch], chunk_id)`, then
    `DEK = HKDF(sys_key ‖ object_secret, chunk_id)`. The chunk is sealed
    with AES-256-GCM (I-K7). Plaintext does not cross the wire between
-   Kiseki components (I-K2): for NFS and S3 the gateway encrypts; the
-   domain model assigns the same work to the native client.
+   Kiseki components (I-K2). The server seals every write, for every
+   surface, native included; the native client's `crypto_boundary` mode
+   changes reads only (ADR-042 §10).
 
 3. **Compose.** The composition layer records the chunk references and
    builds a delta describing the mutation (create, update, delete).
@@ -166,7 +167,8 @@ model (theorem Ax-F F4); `sync_per_write` closes it (I-L5).
 4. **Decrypt.** The component acting for the tenant unwraps the chunk's
    object secret from the chunk reference under the tenant KEK, derives
    the DEK, and decrypts. ADR-042 §10 makes server-side decryption
-   (`ServerOnly`) the default for native reads. Its opt-in
+   (`ServerOnly`) the default for native reads, served only over an
+   encrypted binding (I-NG29). Its opt-in
    `TrustedCompute` mode returns sealed envelopes and the per-chunk
    `sys_key`, and the client derives the DEK itself; it requires the
    namespace's `crypto_shred_policy = best_effort`.

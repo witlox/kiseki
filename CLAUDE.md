@@ -2,8 +2,8 @@
 
 Distributed storage system for HPC/AI workloads. 22 production Rust
 crates (+ 2 test-only crates: `kiseki-acceptance`, `kiseki-profile`),
-52 ADRs (51 Accepted, 0 Proposed, 1 Rejected — ADR-046; the last eight Proposed ADRs were settled against `specs/theorem.md` 2026-12-15, all accepted, five after amendment), 215
-invariants across 22 families (the four newest added 2026-12-15 by `theorem.md` G34; other counts 2026-12-13).
+52 ADRs (51 Accepted, 0 Proposed, 1 Rejected — ADR-046; the last eight Proposed ADRs were settled against `specs/theorem.md` 2026-12-15, all accepted, five after amendment), 218
+invariants across 22 families (four added by `theorem.md` G34 and three by G39, Phase 23e, 2026-12-15; other counts 2026-12-13).
 
 Formal verification (`verification/`, `make verify-lean`) has three parts.
 
@@ -15,8 +15,8 @@ Formal verification (`verification/`, `make verify-lean`) has three parts.
   2026-12-15.
 - **The mechanized theorem** (`verification/theorem/`, 29 modules) has **11**
   replayed theorems plus **40** replayed bridge theorems:
-  - `kiseki_safety` proves T∧O∧D∧R∧I∧N∧A, plus (A)'s `π_adm` line, from 44
-    lemma hypotheses: 32 for (T)–(A) and 12 for (N) and `π_adm`. (N) is
+  - `kiseki_safety` proves T∧O∧D∧R∧I∧N∧A, plus (A)'s `π_adm` line, from 45
+    lemma hypotheses: 33 for (T)–(A) and 12 for (N) and `π_adm`. (N) is
     proven symbolically, under symbolic Ax-C as a hypothesis.
   - `reference_satisfies_all` shows some execution in F meets every
     hypothesis, non-vacuously.
@@ -55,20 +55,21 @@ verification/invariant-attribution.py --coverage` computes both and
 excludes `verification/theorem/` by rule: a lemma hypothesis that names an
 ID assumes the invariant, it does not prove it.
 
-- **156 of 215 invariants are claimed** by a README row that the
+- **156 of 218 invariants are claimed** by a README row that the
   attribution gate checks.
-- **180 of 215 are named** by some `.lean` file. This includes docstring
+- **180 of 218 are named** by some `.lean` file. This includes docstring
   mentions whose claims the review dropped.
 
 Before the bridge review the figures were 201 claimed and 202 of 211 named.
 The drop is the review working: retired modules, plus claims no theorem
-supported. It is not lost proof. The 59 unclaimed IDs are:
+supported. It is not lost proof. The 62 unclaimed IDs are:
 
 - 9 deliberately not mechanized: `I-Auth2`, `I-FUSE-5`, `I-FUSE-6`,
   `I-K11`, `I-K13`, `I-NG27`, `I-O3`, `I-O4`, `I-O7`.
   `verification/README.md` §"Invariants deliberately not mechanized" gives
   the reason per ID.
 - The 4 G34 invariants, which are named only as lemma hypotheses.
+- The 3 Phase 23e invariants (G39): `I-K21`, named only as a lemma hypothesis, and `I-Auth5` and `I-NG29`, not yet mechanized.
 - 46 dropped by the review: 42 in Phase 23b, plus `I-X1`, `I-K3`,
   `I-WA4` and `I-CC2` in Phase 23c. `I-TQ` and `I-DI` now have no claim
   at all.
@@ -243,10 +244,10 @@ Diamond workflow via `.claude/CLAUDE.md`. Role definitions in `.claude/roles/`.
 3. `specs/theorem.md` — the one theorem everything else serves:
    definitions, axioms (the failure model), seven safety clauses plus
    progress, and a lemma index giving every invariant exactly one role
-   (44 safety lemmas, 23 progress, 9 corollaries, 73 refinements, 66 policy
+   (45 safety lemmas, 23 progress, 9 corollaries, 75 refinements, 66 policy
    obligations). Read it before the invariants; an invariant that
    contradicts a clause is wrong. The safety clauses (T)–(A), (N) included, are mechanized and derived from the lemmas; (P) is stated, not proved.
-4. `specs/invariants.md` — 215 invariants across 22 families (the lemmas)
+4. `specs/invariants.md` — 218 invariants across 22 families (the lemmas)
 5. `specs/architecture/module-graph.md` — crate/package structure
 6. `specs/architecture/api-contracts.md` — per-context interfaces
 7. `specs/architecture/enforcement-map.md` — invariant → *intended* code

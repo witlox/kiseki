@@ -323,7 +323,7 @@ The threat model includes full regulatory scope: HIPAA, GDPR and revFADP
 
 | Regime | Supporting guarantees |
 |--------|-------------------|
-| HIPAA | Per-tenant keys; tenant audit export for §164.312 (I-A2); crypto-shred (I-K5); compliance staleness floor (I-K9); compression prohibition (I-K14); FIPS-validated crypto (`A-R1`) |
+| HIPAA | Per-tenant keys; tenant audit export for §164.312 (I-A2); crypto-shred (I-K5); compliance staleness floor (I-K9); compression prohibition (I-K14); the FIPS profile (`A-R1`: a HIPAA deployment runs it) |
 | GDPR | Crypto-shred as the right-to-erasure mechanism (I-K5, C2); isolation by design (I-T1) |
 | revFADP | Data residency enforced per site (`A-R3`); federation replicates ciphertext only |
 

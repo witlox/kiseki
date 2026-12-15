@@ -289,7 +289,10 @@ chosen per tenant at onboarding:
 
 ## FIPS
 
-Assumption `A-R1` requires FIPS 140-2/3 validated crypto modules. The
+Assumption `A-R1` makes FIPS a deployment-profile requirement: a
+regulated deployment (HIPAA safe harbor and similar) runs the FIPS
+profile, and the default BLAKE3 profile carries no FIPS compliance
+claim. Both profiles satisfy the theorem's Ax-C. The
 cryptographic backend is `aws-lc-rs`, which offers a validated module
 for:
 

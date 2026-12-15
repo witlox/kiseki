@@ -68,7 +68,7 @@ map is
 ## Data path
 
 ```
-Client ──► Gateway / Native Client (encrypt)
+Client ──► Gateway (seals every write)
                      │
                      ▼
                 Composition
@@ -88,8 +88,9 @@ Client ──► Gateway / Native Client (encrypt)
 
 **Write path.** Chunk data is encrypted with a per-object system DEK
 before it leaves the component acting for the tenant (I-K1, I-K2). The
-gateway encrypts for NFS and S3 clients; the domain model assigns the
-same work to the native client. The composition layer records the chunk
+server seals every write, for NFS, S3 and native clients alike; a
+native client's `crypto_boundary` changes reads only (ADR-042 §10). The
+composition layer records the chunk
 references and builds a delta. A write is acknowledged once its chunks
 (I-L5) and its delta's intent (I-L2) are durable on a quorum
 (`min_acks`) of replicas, with an ingress-assigned perspective sequence

@@ -117,6 +117,15 @@ Four DoS controls run before the envelope is decoded (I-NG26):
 per-source rate limiting, size caps, a failure cooldown, and a bounded
 pool for signature verification.
 
+**What the RDMA bindings carry (I-NG29).** Attestation authenticates a
+cxi link; it does not encrypt it, and neither binding encrypts its
+channel. So the ibverbs and libfabric/cxi bindings carry tenant data only
+as sealed envelopes: `TrustedCompute` read responses and server-to-server
+chunk traffic. A `ServerOnly` response carries plaintext, so it is served
+only over gRPC/h2 or TCP-framed, both over TLS; a `ServerOnly` client on
+an RDMA binding is moved to an encrypted binding or refused. This is how
+the RDMA bindings meet the theorem's Ax-C.
+
 **Revocation.** Each binding checks revocation (CRL/OCSP, ADR-023) when
 a connection is established, and re-checks it periodically. A revoked
 certificate's connections are closed (ADR-042 §5.5). A revoked
@@ -175,9 +184,11 @@ by reason, listener crashes, pins, and topology refreshes by reason
 |---|---|
 | I-K2 | No plaintext payload between Kiseki components; plaintext only to an authorized client |
 | I-K13, I-Auth1 | mTLS against the Cluster CA on every binding; no auth server on the data path |
-| I-Auth3 | SPIFFE SVIDs as the tenant identity (SAN URI) |
+| I-Auth3 | SPIFFE SVIDs as the tenant identity, in I-NG21's canonical pattern |
+| I-Auth5 | Every client-edge request maps to exactly one tenant |
 | I-NG1, I-NG17, I-NG21 | Canonical SAN equals request tenant; tokens bound to SAN; exactly one tenant SAN |
 | I-NG25, I-NG26 | cxi attestation before any frame; pre-auth DoS controls |
+| I-NG29 | RDMA bindings carry tenant data only sealed; `ServerOnly` uses an encrypted binding |
 | I-NG27 | Contract/binding split, runtime probe, per-edge selection, operator pin |
 
 SAN canonicalization (I-Auth1, I-Auth3, I-NG1, I-NG17, I-NG21) is among

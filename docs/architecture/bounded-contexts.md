@@ -180,10 +180,10 @@ clients on that protocol; restart and reconnect recover.
 selector.
 
 **Trust boundary**: Runs on tenant compute, inside the tenant's client
-domain (theorem D11). The domain model assigns it tenant-layer
-encryption. For native reads, ADR-042 §10 makes server-side decryption
-(`ServerOnly`) the default and offers `TrustedCompute`, where the client
-derives the DEK itself, as an opt-in.
+domain (theorem D11). It seals nothing: the server seals every write.
+For reads, ADR-042 §10 makes server-side decryption (`ServerOnly`) the
+default, served over an encrypted binding (I-NG29), and offers
+`TrustedCompute`, where the client derives the DEK itself, as an opt-in.
 
 **Failure domain**: Per client process. A crash loses in-flight
 unacknowledged writes; there is no cluster-wide impact.

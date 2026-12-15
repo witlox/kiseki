@@ -1,6 +1,6 @@
 # Formal Verification (Lean 4)
 
-Kiseki uses [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`) and the **Lean 4** (`v4.35.0`) theorem prover at two layers: **24 Anneal units** prove per-function contracts of **153 production Rust functions** against their compiled MIR, **10 Lean 4 protocol modules** prove **71 replayed theorems** about abstract models of distributed protocols. The **mechanized theorem** (`verification/theorem/`, 29 modules) **derives all seven safety clauses**, (N) included, **from 44 lemma hypotheses** and proves them satisfiable and non-vacuous (**11 replayed theorems**, including a proof that ADR-003 Rev 1's key derivation falsifies (N)). (N) is proven symbolically. Progress (P) is stated and not proved. Its **40 replayed bridge theorems** connect all ten protocol modules to those lemmas. **156 of the 215 invariants** in `specs/invariants.md` are claimed by a gated row, and 180 are named by some `.lean` file.
+Kiseki uses [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`) and the **Lean 4** (`v4.35.0`) theorem prover at two layers: **24 Anneal units** prove per-function contracts of **153 production Rust functions** against their compiled MIR, **10 Lean 4 protocol modules** prove **71 replayed theorems** about abstract models of distributed protocols. The **mechanized theorem** (`verification/theorem/`, 29 modules) **derives all seven safety clauses**, (N) included, **from 45 lemma hypotheses** and proves them satisfiable and non-vacuous (**11 replayed theorems**, including a proof that ADR-003 Rev 1's key derivation falsifies (N)). (N) is proven symbolically. Progress (P) is stated and not proved. Its **40 replayed bridge theorems** connect all ten protocol modules to those lemmas. **156 of the 218 invariants** in `specs/invariants.md` are claimed by a gated row, and 180 are named by some `.lean` file.
 
 Where [ADR-037](../decisions/adr/037-test-infrastructure.md) (unit tests, property-based tests, Cucumber BDD scenarios, and multi-node fault injection) exercises runtime behavior across sampled executions, an Anneal proof covers **every** legal input and caller-memory layout of the function it targets — with **zero code duplication** (`0` `.rs` files in `verification/`). A protocol module covers every interleaving **of its model**, and nothing connects the model to the shipped code.
 
@@ -8,7 +8,7 @@ Where [ADR-037](../decisions/adr/037-test-infrastructure.md) (unit tests, proper
 
 [The Correctness Theorem](theorem.md) states what Kiseki must guarantee: clauses (T), (O), (D), (R), (I), (N), (A) and progress (P), under the failure model Ax-F. **The safety half of the theorem is mechanized** (its §8). `verification/theorem/` states the model, the failure model and every §4 line in Lean. It proves:
 
-- **The derivation.** 44 safety lemmas imply T∧O∧D∧R∧I∧N∧A, plus (A)'s `π_adm` line, for every execution (`kiseki_safety`).
+- **The derivation.** 45 safety lemmas imply T∧O∧D∧R∧I∧N∧A, plus (A)'s `π_adm` line, for every execution (`kiseki_safety`).
 - **Satisfiability.** Some execution in F meets every lemma (`reference_satisfies_all`).
 - **Non-vacuity.** That execution acks, reads, prunes with an audit gap, pins, splits and crypto-shreds, and an outsider sees a sealed payload it cannot tell apart from another (`witness`, `n_witness`).
 
@@ -19,7 +19,7 @@ Where [ADR-037](../decisions/adr/037-test-infrastructure.md) (unit tests, proper
   - All ten modules are connected to the theorem: a bridge in `verification/theorem/` maps each module's model into the abstract one and proves an abstract lemma from the module's own theorems. Most bridges are conditional on hypotheses they state.
   - A module claims only the invariants its theorems support.
   - A bridge that contradicts the spec produces a spec finding (`specs/theorem-gaps.md`), never a weaker proof.
-- **"156 of 215"** counts invariants whose ID a gated README row claims. 180 of 215 are named by some `.lean` file, and that count includes docstring mentions. Both are attribution figures, not proof depth and not enforcement. For protocol rows the attribution gate checks the module's own file, and the bridges are what check support.
+- **"156 of 218"** counts invariants whose ID a gated README row claims. 180 of 218 are named by some `.lean` file, and that count includes docstring mentions. Both are attribution figures, not proof depth and not enforcement. For protocol rows the attribution gate checks the module's own file, and the bridges are what check support.
 
 Read every "proves" below as Specified-and-Proven. Whether a rule is **Enforced** is recorded in `specs/escalations/` and `specs/architecture/enforcement-map.md`, not here.
 
@@ -53,7 +53,7 @@ Kiseki's formal verification suite operates at three layers:
    - **Absence of panics, arithmetic traps, and UB (`WellFormed`)**: No integer overflow traps, division-by-zero faults, out-of-bounds accesses, misaligned pointer dereferences, or uninitialized reads occur for any valid input.
    - **Exact relational postconditions (`Behavior` & `SatisfiesPost`)**: Return values and mutated `CallerMemory` allocations satisfy declarative specifications authored directly from `specs/invariants.md` and Kiseki's ADRs.
 2. **Mechanized distributed protocol & crash-recovery proofs (`verification/protocols/`)**: 10 Lean 4 modules (plus an `AllProtocols` aggregator) whose **71 replayed theorems** (`verify.sh` `REPLAY_DECLS`) prove properties of abstract models — decoupled ack and durability, out-of-order refcount convergence, hydrator compaction-gap handling, shard drain, slab compaction, key/envelope separation, native-gateway semantics, advisory isolation, boot order and composition overlay. All ten are bridged to the theorem's lemmas (`verification/theorem/Bridge*.lean`). The models are not bound to production code.
-3. **The mechanized theorem (`verification/theorem/`)**: the abstract model, the failure model and every clause line of [the theorem](theorem.md) in Lean. `kiseki_safety` derives the safety clauses (T)(O)(D)(R)(I)(N)(A) from 44 lemma hypotheses, each generated from its `invariants.md` row; `reference_satisfies_all` shows them jointly satisfiable, and the witnesses show them non-vacuous. Progress (P) is stated, not proved. The theorem's §8 lists what is proven, assumed and stated.
+3. **The mechanized theorem (`verification/theorem/`)**: the abstract model, the failure model and every clause line of [the theorem](theorem.md) in Lean. `kiseki_safety` derives the safety clauses (T)(O)(D)(R)(I)(N)(A) from 45 lemma hypotheses, each generated from its `invariants.md` row; `reference_satisfies_all` shows them jointly satisfiable, and the witnesses show them non-vacuous. Progress (P) is stated, not proved. The theorem's §8 lists what is proven, assumed and stated.
 
 ---
 
@@ -154,19 +154,20 @@ Where pure decision logic lives alongside `serde`-, `tokio`-, or `libc`-dependen
 
 ---
 
-## Coverage: 156 of 215 invariants claimed
+## Coverage: 156 of 218 invariants claimed
 
 `python3 verification/invariant-attribution.py --coverage` computes two figures:
 
-- **156 of 215 invariants are claimed** by a README row, and the attribution gate checks every such claim.
-- **180 of 215 are named** by some `.lean` file outside `verification/theorem/`.
+- **156 of 218 invariants are claimed** by a README row, and the attribution gate checks every such claim.
+- **180 of 218 are named** by some `.lean` file outside `verification/theorem/`.
 
 Lemma hypotheses are excluded by rule, because naming an ID as a hypothesis assumes the invariant rather than proving it.
 
-**The 59 unclaimed invariants:**
+**The 62 unclaimed invariants:**
 
 - 9 are deliberately not mechanized. `verification/README.md` gives the reason for each.
 - 4 are named only as lemma hypotheses (theorem gap G34).
+- 3 were added in Phase 23e (G39): `I-K21`, named only as a lemma hypothesis, and `I-Auth5` and `I-NG29`, not yet mechanized.
 - 46 are supported by no module theorem. No invariant of the `I-TQ` or `I-DI` families is claimed.
 
 **Neither figure measures proof depth, and the per-family figure is the least stable of all.** **No protocol module is bound to production Rust.** Each one's share is Specified-and-Proven, never Enforced.

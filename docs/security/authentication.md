@@ -71,15 +71,18 @@ On the native gateway path, a revoked certificate cannot establish a
 new mTLS connection, which also invalidates every handle token bound to
 it (I-NG17, proposed). Long-running streams are re-validated
 periodically and torn down when their certificate is revoked
-(`native-gateway.feature`, deferred). The specs state no
-revocation rule for the rest of the data fabric.
+(`native-gateway.feature`, deferred). Every other mTLS listener
+applies the same rule at handshake: a certificate the Cluster CA has
+revoked is rejected (I-Auth1).
 
 ---
 
 ## SPIFFE SVID (I-Auth3)
 
 SPIFFE/SPIRE is available as an alternative to raw mTLS certificate
-management, and maps to the tenant hierarchy (I-Auth3).
+management (I-Auth3). A SPIFFE ID names the tenant in I-NG21's canonical
+pattern, `spiffe://kiseki/tenant/<org_id>`; projects and workloads below
+the tenant are not encoded in it.
 
 ### Tenant identity in the SAN
 
@@ -163,7 +166,12 @@ sends plaintext over TLS, and the gateway encrypts before writing
   outside the theorem, because tenant plaintext then crosses a link in
   the clear (Ax-C).
 
-The specs do not specify Kerberos (RPCSEC_GSS) for NFS.
+**Which tenant a request acts for (I-Auth5).** Every client-edge
+request is attributed to exactly one tenant, from its authenticated
+credential: the canonical SAN of the client's mTLS certificate (native
+gateway; NFS-over-TLS with `xprtsec=mtls`) or the SigV4 access key (S3).
+A credential that maps to no tenant, or to more than one, is rejected.
+Kerberos (RPCSEC_GSS) is not a credential of the specification.
 
 ---
 

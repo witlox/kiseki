@@ -217,7 +217,7 @@ across all pools on the node (ADR-031 §8).
 
 | ID | Rule |
 |---|---|
-| I-CC1 | A cached chunk is served only if it was content-address verified at fetch and no crypto-shred has been detected since |
+| I-CC1 | A cached chunk is served only if it was content-address verified at fetch, with the tenant's chunk-ID function (I-K10), and no crypto-shred has been detected since |
 | I-CC2 | Cached plaintext is zeroized before deallocation, eviction or wipe |
 | I-CC3 | File-to-chunk metadata is served from cache only within the TTL (default 5 s) |
 | I-CC5 | The metadata TTL is the upper bound on read staleness |
