@@ -2596,3 +2596,97 @@ still describes Rabin chunking as the shipped behaviour,
 `specs/findings/ADVERSARY-SWEEP.md:22` marks Raft transport security
 done, and `verification/README.md:199` implies protocol modules 1–5 are
 bound to production code.
+
+## Phase 23 — mechanize the theorem (plan, adopted 2026-12-15)
+
+**Why.** `specs/theorem.md` §8: no machine-checked statement of the
+theorem exists. Three reading passes found G1–G30. Two questions are
+beyond reading: **satisfiability** (can any system meet every clause at
+once?) and **derivation** (do the safety lemmas imply the clauses?). The
+14 protocol modules prove lemma-level facts over models connected to
+nothing. This phase mechanizes the theorem, makes the lemma index
+machine-checked, and makes each existing module bridge into the proof or
+retire. The owner set it as one end-to-end run with no deviation.
+
+**Scope.** Specs and `verification/` only. No Rust in `crates/` is read or
+edited. No `*_kernel.rs` or Anneal unit changes. `make verify-lean` and
+`kernel-coverage.py` touch `crates/` mechanically, and their results must
+not change. Enforcement questions stay owed: G15, G25 and the 2026-12-15
+escalation.
+
+**Rules, fixed before the work starts:**
+
+1. **Specs are ground truth.** If a clause will not prove from the lemmas,
+   the spec is fixed (`theorem.md` / `invariants.md`, recorded as G31+ in
+   the same turn). A Lean statement is never weakened to make a proof go
+   through.
+2. **Constructive only.** Axioms are limited to `{propext, Quot.sound}`:
+   no `Classical`, `axiom` or `sorry`. Predicates are `Decidable` where
+   proofs case-split. Core Lean only, no Mathlib, as in the existing
+   modules.
+3. **Lemmas are hypotheses, not axioms.** Each safety lemma is a `Prop`
+   named after its ID (`I_L4`), with a docstring quoting its
+   `invariants.md` row verbatim. A clause theorem takes as explicit
+   arguments only the lemmas its proof uses.
+4. **The lemma index is derived from the proofs.**
+   - Each safety lemma's role is a clause whose proof uses it.
+   - Use is checked by the compiler. A spike on 2026-12-15 confirmed that
+     Lean 4.35.0 with `-DwarningAsError=true` rejects an unused theorem
+     hypothesis via `linter.unusedVariables`.
+   - An unused safety lemma becomes **ρ (refinement)** if it refines a used
+     lemma for a specific surface, with §5 recording which one. It becomes
+     **Π** if it is policy or a tunable. It is deleted only if it is
+     neither. *(Owner's decision, 2026-12-15. §8's "Π or nowhere" is
+     amended once, and §5 gains a ρ row.)*
+   - A hypothesis a proof needs that no invariant supplies becomes a new
+     invariant. G16, durable system key material, is expected first.
+     Counts are re-derived.
+5. **No vacuous truth.**
+   - The reference model satisfies every lemma hypothesis, not only the
+     clauses.
+   - Witness executions contain an ack, a successful read, a prune that
+     advances `b`, a split, a pin, a crypto-shred and an audit gap.
+6. **Each existing module bridges or retires.**
+   - A bridge is a refinement map from the module's model into the
+     abstract one, plus a proof that the module's result implies an
+     abstract lemma.
+   - A Π-module stays only if it proves its rule falsifies no clause.
+   - Retiring a module removes it from `verify.sh`, `AllProtocols`, the
+     README and every count. A drop in coverage is reported, not hidden.
+7. **Working practice.**
+   - Lean commits carry no Claude footer.
+   - Builds use `TMPDIR=$PWD/target/test-tmp`.
+   - State is re-read every 1–2 steps, and each decision is recorded in the
+     turn it is taken.
+8. **The only stop:** a conflict between two Confirmed invariants that
+   neither "specs over ADRs" nor "earlier ADR wins" decides. That gets an
+   escalation and a question to the owner. Every other finding is
+   resolved by rules 1–6 and the work continues.
+
+**Phases.** Everything lives in a new `verification/theorem/` directory,
+compiled by `verify.sh` in the protocol loop.
+
+| Phase | Content | Exit |
+|---|---|---|
+| A | `Model.lean` (D1–D15); `Failure.lean` (Ax-F, Ax-H, Ax-S as hypotheses); `Clauses.lean`, one tagged `def` per line of every §4 block, kept in step by a new gate `theorem-sync.py`; `Reference.lean`, an idealized N-replica cluster proving (T)(O)(D)(R)(I)(A) on every trace in F, plus the rule-5 witnesses | Builds warning-free; 0 sorry; allowed axioms only; nanoda replay; any unsatisfiable line fixed as G31+ |
+| B | `Lemmas.lean`, the 82 T/O/D/R/I/A-row lemmas; `Derivation.lean`, `clause_T … clause_A` from the lemmas they use; the reference satisfies every lemma; gate `lemma-index.py`; ρ/Π reclassification; bridges or retirement of the 14 modules; `invariant-attribution.py` stops counting a hypothesis as coverage | As A, plus `lemma-index` green and coverage re-measured |
+| C | `Crypto.lean`: (N) symbolically, with opaque `Enc`, equality-revealing `H`/HMAC tokens and D12 (a)–(c) as the declassified fields, plus the shred line; the 45 N-row lemmas through B's machinery; computational soundness stated in §8 as an **assumption**. `Progress.lean`: (P) stated and typechecked, **not proved**. `Theorem.lean`: `kiseki_safety` and `reference_satisfies_all` | As B; §8 rewritten as proven / assumed / stated |
+
+**Integration, in each phase.** New theorems go into `REPLAY_DECLS`, and
+the umbrella gets their `#print axioms`. CI jobs are not renamed, because
+ruleset `main-2` requires them by name. The new gates run inside the
+existing "Proof Claims Match The Specs" job and the Makefile `check:` line.
+Re-derived after each phase: `verification/README.md`,
+`docs/architecture/formal-verification.md`, the CLAUDE.md counts and
+`specs/fidelity/INDEX.md`.
+
+**Verification.**
+- `make verify-lean` passes, with Anneal receipts unchanged.
+- All gates pass.
+- Negative tests show each gate bites; each is reverted after it is
+  observed failing:
+  - remove a clause tag;
+  - add an unused hypothesis;
+  - put an ID in the wrong role.
+- `mdbook build` renders theorem.md through its include.
+- Commit per phase, push, open a PR to `main`, and merge if green.
