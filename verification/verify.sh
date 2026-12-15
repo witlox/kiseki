@@ -268,6 +268,14 @@ THEOREM_MODULES=(
   BridgeTopologyDrainAndMerge
   BridgeSlabCompactorTiering
   BridgeNativeGatewaySemantics
+  TheoremCrypto
+  TheoremNLemmas
+  TheoremNDerivation
+  TheoremNReference
+  TheoremProgress
+  TheoremMain
+  BridgeKeyEnvelopeSeparation
+  BridgeAdvisoryIsolation
   TheoremAll
 )
 
@@ -352,6 +360,11 @@ REPLAY_DECLS=(
   Kiseki.Theorem.witness
   Kiseki.Theorem.safety_from_lemmas
   Kiseki.Theorem.reference_lemmas
+  Kiseki.Theorem.kiseki_safety
+  Kiseki.Theorem.reference_satisfies_all
+  Kiseki.Theorem.n_from_lemmas
+  Kiseki.Theorem.ref_NLemmas
+  Kiseki.Theorem.n_witness
   Kiseki.Theorem.policy_falsifies_no_clause
   Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_L3
   Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_L5
@@ -377,6 +390,21 @@ REPLAY_DECLS=(
   Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_A7_policy
   Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_NG7
   Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_NG23
+  Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_K1
+  Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_L7
+  Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_K2
+  Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_K4
+  Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_T3
+  Kiseki.Theorem.BridgeKeyEnvelopeSeparation.witness
+  Kiseki.Theorem.BridgeKeyEnvelopeSeparation.plaintext_image_not_confined
+  Kiseki.Theorem.BridgeKeyEnvelopeSeparation.unfiltered_log_not_wrapped
+  Kiseki.Theorem.BridgeAdvisoryIsolation.bridge_WA5
+  Kiseki.Theorem.BridgeAdvisoryIsolation.bridge_K4
+  Kiseki.Theorem.BridgeAdvisoryIsolation.bridge_K10
+  Kiseki.Theorem.BridgeAdvisoryIsolation.wa5_witness
+  Kiseki.Theorem.BridgeAdvisoryIsolation.payload_kept_out_by_admission
+  Kiseki.Theorem.BridgeAdvisoryIsolation.module_P_iff_one_aux
+  Kiseki.Theorem.BridgeAdvisoryIsolation.hypotheses_bite
 )
 PROTOCOL_DECLS=()
 THEOREM_DECLS=()

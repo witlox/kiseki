@@ -155,8 +155,6 @@ def I (E : Exec) : Prop := I_live E ∧ I_gc E ∧ I_prune E
 
 /-! ## (N) Isolation — Phase 23c -/
 
--- spec-deferred: ∀t. ∀P with K_t ∉ keys(P): E ≈_t E' ⇒ obs_P(E) ≈_c obs_P(E')
--- spec-deferred: after destroy(K_t) at τ: ∀P, Kiseki included: E ≈_t E' ⇒ obs_P^{≥τ+β}(E) ≈_c obs_P^{≥τ+β}(E') where β is the I-K15 bound
 
 /-! ## (A) Accountability -/
 
@@ -179,7 +177,6 @@ def A_export (E : Exec) : Prop :=
   ∀ t₀ t, t₀ < t → ∀ e ∈ E.eventsAt t₀,
     recoverableFrom (E.cfg.tenantExport e.tenant (E.sys t).audit) (E.sys t) E.cfg.backpressure e
 
--- spec-deferred: π_adm(𝒜) reveals nothing (N) forbids
 
 def A (E : Exec) : Prop := A_recoverable E ∧ A_appendOnly E ∧ A_export E
 

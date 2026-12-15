@@ -7,6 +7,9 @@
 import TheoremWitness
 import TheoremRefLemmas
 import TheoremBridge
+import TheoremMain
+import BridgeKeyEnvelopeSeparation
+import BridgeAdvisoryIsolation
 import BridgeDecoupledAckRaft
 import BridgeChunkRefcountConvergence
 import BridgeBootOrderAndPlacement
@@ -20,6 +23,13 @@ import BridgeNativeGatewaySemantics
 #print axioms Kiseki.Theorem.witness
 #print axioms Kiseki.Theorem.safety_from_lemmas
 #print axioms Kiseki.Theorem.reference_lemmas
+
+-- Phase 23c: (N), the π_adm line, and the theorem as one statement.
+#print axioms Kiseki.Theorem.kiseki_safety
+#print axioms Kiseki.Theorem.reference_satisfies_all
+#print axioms Kiseki.Theorem.n_from_lemmas
+#print axioms Kiseki.Theorem.ref_NLemmas
+#print axioms Kiseki.Theorem.n_witness
 
 -- Phase 23b bridges (rule 6): each proves an abstract lemma from a
 -- protocol module's own theorems.
@@ -48,3 +58,20 @@ import BridgeNativeGatewaySemantics
 #print axioms Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_A7_policy
 #print axioms Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_NG7
 #print axioms Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_NG23
+
+-- Phase 23c bridges: the two modules Phase 23b left waiting for (N).
+#print axioms Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_K1
+#print axioms Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_L7
+#print axioms Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_K2
+#print axioms Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_K4
+#print axioms Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_T3
+#print axioms Kiseki.Theorem.BridgeKeyEnvelopeSeparation.witness
+#print axioms Kiseki.Theorem.BridgeKeyEnvelopeSeparation.plaintext_image_not_confined
+#print axioms Kiseki.Theorem.BridgeKeyEnvelopeSeparation.unfiltered_log_not_wrapped
+#print axioms Kiseki.Theorem.BridgeAdvisoryIsolation.bridge_WA5
+#print axioms Kiseki.Theorem.BridgeAdvisoryIsolation.bridge_K4
+#print axioms Kiseki.Theorem.BridgeAdvisoryIsolation.bridge_K10
+#print axioms Kiseki.Theorem.BridgeAdvisoryIsolation.wa5_witness
+#print axioms Kiseki.Theorem.BridgeAdvisoryIsolation.payload_kept_out_by_admission
+#print axioms Kiseki.Theorem.BridgeAdvisoryIsolation.module_P_iff_one_aux
+#print axioms Kiseki.Theorem.BridgeAdvisoryIsolation.hypotheses_bite

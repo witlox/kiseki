@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Gate: specs/theorem.md section 5 (the lemma index) agrees with the proofs.
 
-The safety rows T, O, D, R, I, A are derived from
-verification/theorem/TheoremDerivation.lean: an ID's role is a clause whose
-proof takes the ID's lemma as a hypothesis (Phase 23, rule 4). The Lean
+The safety rows T, O, D, R, I, N, A are derived from
+verification/theorem/TheoremDerivation.lean and TheoremNDerivation.lean: an
+ID's role is a clause whose proof takes the ID's lemma as a hypothesis
+(Phase 23, rule 4). clause_A_adm, (A)'s pi_adm line, counts as clause A. The Lean
 build already rejects an unused hypothesis; this gate checks the other
 direction -- that the table says what the signatures say.
 
@@ -11,16 +12,15 @@ Fails when:
   * an invariant in specs/invariants.md has no role, or more than one, or
     the table names an ID the catalogue does not define;
   * a row's count, or the section-5 totals line, disagrees with the table;
-  * an ID in a safety row is not a hypothesis of that clause's proof
-    (except I-A3, whose pi_adm line is stated in Phase 23c);
+  * an ID in a safety row is not a hypothesis of that clause's proof;
   * a hypothesis of a clause's proof is an ID whose row is not one of the
     clauses that take it;
   * a rho entry X->Y names a Y that no clause's proof takes;
   * TheoremLemmas.lean's docstrings have drifted from invariants.md
     (delegated to gen_lemmas.py --check).
 
-The (N), P, C and Pi rows are not derived yet and are only checked for
-partition and counts.
+The P, C and Pi rows are not derived and are only checked for partition
+and counts.
 """
 import pathlib
 import re
@@ -30,11 +30,16 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 THEOREM = ROOT / "specs" / "theorem.md"
 INVARIANTS = ROOT / "specs" / "invariants.md"
-LEMMAS = ROOT / "verification" / "theorem" / "TheoremLemmas.lean"
-DERIVATION = ROOT / "verification" / "theorem" / "TheoremDerivation.lean"
+THDIR = ROOT / "verification" / "theorem"
+# (lemma file, derivation file, the binder's type: Exec or SecExec)
+SOURCES = [
+    (THDIR / "TheoremLemmas.lean", THDIR / "TheoremDerivation.lean", "E", "Exec"),
+    (THDIR / "TheoremNLemmas.lean", THDIR / "TheoremNDerivation.lean", "S", "SecExec"),
+]
+# Hypotheses a clause may take that are assumptions, not lemmas.
+ASSUMPTIONS = {"AxCsym"}
 
-SAFETY = ["T", "O", "D", "R", "I", "A"]
-NOT_YET_DERIVED = {"I-A3"}  # (A)'s pi_adm line is stated with (N), Phase 23c
+SAFETY = ["T", "O", "D", "R", "I", "N", "A"]
 ID = r"I-[A-Za-z]+(?:-[A-Za-z]+)?-?[0-9]*[a-z]?(?:\.[0-9]+)?"
 
 
@@ -68,27 +73,34 @@ def table():
 def lemma_names():
     """Lean lemma name -> invariant ID, from the generated docstrings."""
     names = {}
-    text = LEMMAS.read_text()
-    for m in re.finditer(r"/-- \*\*(" + ID + r")\*\*:.*?-/\ndef (\w+) \(E : Exec\)", text, re.S):
-        names[m.group(2)] = m.group(1)
+    for lemmas, _, var, typ in SOURCES:
+        text = lemmas.read_text()
+        pat = r"/-- \*\*(" + ID + r")\*\*:.*?-/\ndef (\w+) \(" + var + " : " + typ + r"\)"
+        for m in re.finditer(pat, text, re.S):
+            names[m.group(2)] = m.group(1)
     return names
 
 
 def clause_hypotheses(names):
     """Clause letter -> set of IDs its proof takes as hypotheses."""
-    text = DERIVATION.read_text()
     used = {}
-    for m in re.finditer(r"^theorem clause_([TODRIA]) (.*?) : \1 E :=", text, re.S | re.M):
-        hyps = re.findall(r"\(\w+ : (\w+) E\)", m.group(2))
-        ids = set()
-        for h in hyps:
-            if h not in names:
-                fail([f"clause_{m.group(1)} takes `{h}`, which is not a lemma in TheoremLemmas.lean"])
-            ids.add(names[h])
-        used[m.group(1)] = ids
+    for _, derivation, var, _ in SOURCES:
+        text = derivation.read_text()
+        pat = r"^theorem clause_([TODRIAN](?:_adm)?) (.*?) : \1 " + var + " :="
+        for m in re.finditer(pat, text, re.S | re.M):
+            clause = m.group(1).split("_")[0]
+            hyps = re.findall(r"\(\w+ : (\w+) " + var + r"\)", m.group(2))
+            ids = set()
+            for h in hyps:
+                if h in ASSUMPTIONS:
+                    continue
+                if h not in names:
+                    fail([f"clause_{m.group(1)} takes `{h}`, which is not a generated lemma"])
+                ids.add(names[h])
+            used.setdefault(clause, set()).update(ids)
     missing = [c for c in SAFETY if c not in used]
     if missing:
-        fail([f"no `theorem clause_{c}` found in TheoremDerivation.lean" for c in missing])
+        fail([f"no `theorem clause_{c}` found in the derivation files" for c in missing])
     return used
 
 
@@ -116,8 +128,8 @@ def main():
 
     # Totals line.
     n = {r: len(rows.get(r, ([], 0))[0]) for r in rows}
-    safety = sum(n.get(r, 0) for r in SAFETY + ["N"])
-    m = re.search(r"\*\*(\d+) safety lemmas .*?(\d+) progress\s+lemmas, (\d+) corollaries, "
+    safety = sum(n.get(r, 0) for r in SAFETY)
+    m = re.search(r"\*\*(\d+) safety lemmas.*?(\d+) progress\s+lemmas, (\d+) corollaries, "
                   r"(\d+) refinements, (\d+) obligations — (\d+)\.\*\*", text, re.S)
     if not m:
         errors.append("section-5 totals line not found or not in the expected form")
@@ -137,8 +149,6 @@ def main():
             users.setdefault(h, set()).add(clause)
     for clause in SAFETY:
         for iid in rows.get(clause, ([], 0))[0]:
-            if iid in NOT_YET_DERIVED:
-                continue
             if iid not in used[clause]:
                 errors.append(f"{iid} is in row {clause} but clause_{clause}'s proof does not take it")
     for h, clauses in sorted(users.items()):
@@ -163,8 +173,8 @@ def main():
         fail(errors)
     derived = sum(len(v) for v in used.values())
     print(f"lemma-index: OK — {len(ids)} invariants, one role each; "
-          f"{len(users)} lemmas derive (T)(O)(D)(R)(I)(A) ({derived} clause uses); "
-          f"{n.get('ρ', 0)} refinements name a used lemma; (N) not yet derived")
+          f"{len(users)} lemmas derive (T)(O)(D)(R)(I)(N)(A) ({derived} clause uses); "
+          f"{n.get('ρ', 0)} refinements name a used lemma")
 
 
 if __name__ == "__main__":

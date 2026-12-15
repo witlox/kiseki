@@ -1,0 +1,277 @@
+/-
+  Phase 23c: (N) and (A)'s `π_adm` line, symbolically.
+
+  The abstract model's deltas carry no content, so isolation needs a layer
+  on top of it.
+
+  A `SecExec` adds four things to an `Exec`:
+  - the **artifacts** each principal can observe at each time. These are
+    symbolic terms over plaintext *references*, tagged with where they live
+    (D11).
+  - each principal's **base key material**: D10's `keys(P)` before
+    unwrapping.
+  - the content parameters: `len`, the global hash `H`, the per-tenant
+    keyed hash `Hm`.
+  - the dedup policy.
+
+  A content assignment `C : PRef → Nat` instantiates the plaintexts.
+  `E ≈_t E'` is one `SecExec` under two assignments related by `EquivT`
+  (D12).
+
+  The reading of `≈_c` is symbolic: equality up to renaming of keyed-MAC
+  values (`SymEq`). Ax-C enters only as the hypothesis `AxCsym`, never as a
+  Lean axiom. Computational soundness of this reading is an assumption,
+  stated in `theorem.md` §8. So are nonce uniqueness and the absence of a
+  timing model.
+-/
+import TheoremClauses
+
+namespace Kiseki.Theorem
+
+/-! ## Keys, plaintext references, terms -/
+
+abbrev Principal := Nat
+
+/-- Key names. `dom` is the tenant whose trust domain holds the key. -/
+inductive KeyName where
+  /-- `K_t`, the tenant KEK. -/
+  | kek (t : TenantId)
+  /-- A data key for `t`'s plaintext, wrapped with `K_t` (`I-K3`). -/
+  | dek (t : TenantId) (i : Nat)
+  /-- A session key for a link that carries `t`'s data to principal `p`. -/
+  | sess (t : TenantId) (p : Principal) (i : Nat)
+  /-- A system key. -/
+  | sys (i : Nat)
+deriving DecidableEq
+
+def KeyName.dom : KeyName → Option TenantId
+  | .kek t => some t
+  | .dek t _ => some t
+  | .sess t _ _ => some t
+  | .sys _ => none
+
+inductive RefKind where
+  | payload
+  | chunk
+deriving DecidableEq
+
+/-- A plaintext reference: a delta payload or a chunk, owned by a tenant. -/
+structure PRef where
+  owner : TenantId
+  kind : RefKind
+  id : Nat
+deriving DecidableEq
+
+/-- Symbolic terms: what lies on a device, crosses a link, or is returned. -/
+inductive Term where
+  /-- A system-visible header field. -/
+  | hdr (n : Nat)
+  /-- Plaintext. -/
+  | pt (r : PRef)
+  /-- AEAD encryption of `m` under `k` with nonce `nonce` (`I-K7`). -/
+  | seal (k : KeyName) (nonce : Nat) (m : Term)
+  /-- Key material. -/
+  | keyMat (k : KeyName)
+  /-- A global-hash chunk ID, `H(p)`. -/
+  | hashId (r : PRef)
+  /-- A per-tenant keyed chunk ID, `HMAC(p, K_owner)`. -/
+  | macId (r : PRef)
+  | pair (a b : Term)
+deriving DecidableEq
+
+/-- Where an artifact lives (D11). -/
+inductive Loc where
+  | device
+  | wire
+  /-- The client protocol edge: responses to and requests from clients. -/
+  | edge
+  /-- Advisory, telemetry and metrics responses. -/
+  | telemetry
+  /-- The cluster-admin audit view, `π_adm(𝒜)`. -/
+  | audit
+  /-- The client library's cache on the compute nodes of `t`'s workloads. -/
+  | cache (t : TenantId)
+deriving DecidableEq
+
+/-- The security layer over an execution. -/
+structure SecExec where
+  E : Exec
+  arts : Nat → Principal → List (Loc × Term)
+  base : Nat → Principal → KeyName → Bool
+  len : Nat → Nat
+  H : Nat → Nat
+  Hm : TenantId → Nat → Nat
+  optOut : TenantId → Bool
+  /-- The shred bound `β`: the larger of the `I-K15` and `I-CC12` bounds. -/
+  beta : Nat
+  /-- The cluster admin. -/
+  admin : Principal
+
+abbrev Content := PRef → Nat
+
+/-! ## Knowledge: base keys closed under unwrapping what is observed -/
+
+/-- The keys a holder of `kb` learns from `a`: key material it can reach
+    by opening seals whose keys it knows. -/
+def learned (kb : KeyName → Bool) : Term → List KeyName
+  | .keyMat k => [k]
+  | .seal k _ m => if kb k then learned kb m else []
+  | .pair a b => learned kb a ++ learned kb b
+  | _ => []
+
+/-- Knowledge after `n` rounds of unwrapping. -/
+def knowN (A : List (Loc × Term)) (b : KeyName → Bool) : Nat → KeyName → Bool
+  | 0 => b
+  | n + 1 => fun k =>
+      knowN A b n k || A.any (fun a => (learned (knowN A b n) a.2).any (fun k' => decide (k' = k)))
+
+def SecExec.know (S : SecExec) (τ : Nat) (P : Principal) (n : Nat) : KeyName → Bool :=
+  knowN (S.arts τ P) (S.base τ P) n
+
+/-- D10: `K_t ∉ keys(P)` at `τ`. No depth of unwrapping yields it. -/
+def SecExec.lacks (S : SecExec) (τ : Nat) (P : Principal) (t : TenantId) : Prop :=
+  ∀ n, S.know τ P n (.kek t) = false
+
+/-! ## Observation -/
+
+inductive Obs where
+  | hdr (n : Nat)
+  | plain (v : Nat)
+  | sealed (k : KeyName) (nonce len : Nat)
+  | opened (k : KeyName) (nonce : Nat) (o : Obs)
+  | key (k : KeyName)
+  | hashId (v : Nat)
+  | macId (t : TenantId) (v : Nat)
+  | pair (a b : Obs)
+deriving DecidableEq
+
+/-- The length of a term's encoding. -/
+def size (S : SecExec) (C : Content) : Term → Nat
+  | .pt r => S.len (C r)
+  | .seal _ _ m => size S C m
+  | .pair a b => size S C a + size S C b
+  | _ => 1
+
+/-- What a holder of `kb` sees of a term. A seal under an unknown key shows
+    its key name, nonce and length; Ax-C says nothing more. -/
+def view (S : SecExec) (C : Content) (kb : KeyName → Bool) : Term → Obs
+  | .hdr n => .hdr n
+  | .pt r => .plain (C r)
+  | .seal k n m => if kb k then .opened k n (view S C kb m) else .sealed k n (size S C m)
+  | .keyMat k => .key k
+  | .hashId r => .hashId (S.H (C r))
+  | .macId r => .macId r.owner (S.Hm r.owner (C r))
+  | .pair a b => .pair (view S C kb a) (view S C kb b)
+
+/-- `obs_P` at `τ`, over the locations `sel` admits, at unwrapping depth `n`. -/
+def SecExec.obs (S : SecExec) (sel : Loc → Bool) (τ : Nat) (P : Principal) (n : Nat)
+    (C : Content) : List Obs :=
+  ((S.arts τ P).filter (fun a => sel a.1)).map (fun a => view S C (S.know τ P n) a.2)
+
+/-- MAC values erased. -/
+def Obs.erase : Obs → Obs
+  | .opened k n o => .opened k n o.erase
+  | .macId t _ => .macId t 0
+  | .pair a b => .pair a.erase b.erase
+  | o => o
+
+def Obs.macs : Obs → List (TenantId × Nat)
+  | .opened _ _ o => o.macs
+  | .macId t v => [(t, v)]
+  | .pair a b => a.macs ++ b.macs
+  | _ => []
+
+/-- Two lists with the same equality pattern. -/
+def PatternEq {α : Type} (m m' : List α) : Prop :=
+  m.length = m'.length ∧ ∀ i j : Nat, (m[i]? = m[j]? ↔ m'[i]? = m'[j]?)
+
+/-- `≈_c`, read symbolically: equal once keyed-MAC values are erased, with
+    the same MAC equality pattern. MAC outputs under an unknown key are
+    names, and only their equalities are observable. -/
+def SymEq (l l' : List Obs) : Prop :=
+  l.map Obs.erase = l'.map Obs.erase ∧ PatternEq (l.flatMap Obs.macs) (l'.flatMap Obs.macs)
+
+/-! ## `≈_t` (D12) and symbolic Ax-C -/
+
+/-- A reference whose content `≈_t` lets vary: `t`'s payloads, and the
+    chunks of `t` if `t` opted out of global dedup. A default-dedup chunk is
+    pinned by its ID under (b) and `AxCsym`. -/
+def Conf (S : SecExec) (t : TenantId) (r : PRef) : Prop :=
+  r.owner = t ∧ (r.kind = .payload ∨ S.optOut t = true)
+
+/-- D12. `E ≈_t E'`: the same execution, contents differing only in `t`'s
+    plaintexts, agreeing on the declared declassification. -/
+structure EquivT (S : SecExec) (t : TenantId) (C C' : Content) : Prop where
+  off : ∀ r : PRef, r.owner ≠ t → C r = C' r
+  /-- (a), with G36a: the length of every plaintext. -/
+  len : ∀ r : PRef, r.owner = t → S.len (C r) = S.len (C' r)
+  /-- (b): a default-dedup tenant's chunk IDs. -/
+  hash : ∀ r : PRef, r.owner = t → r.kind = .chunk → S.optOut t = false →
+    S.H (C r) = S.H (C' r)
+  /-- (c): an opted-out tenant's chunk equalities. -/
+  eqp : S.optOut t = true → ∀ r₁ r₂ : PRef, r₁.owner = t → r₂.owner = t →
+    r₁.kind = .chunk → r₂.kind = .chunk → (C r₁ = C r₂ ↔ C' r₁ = C' r₂)
+
+/-- Ax-C, symbolically: `H` is collision-resistant and HMAC is a PRF, read
+    as injectivity. A hypothesis of the clauses, never an axiom. -/
+structure AxCsym (S : SecExec) : Prop where
+  hInj : ∀ a b, S.H a = S.H b → a = b
+  mInj : ∀ t a b, S.Hm t a = S.Hm t b → a = b
+
+/-- Line 1's locations: everything outside `t`'s client domain (G36b). -/
+def outside (t : TenantId) (l : Loc) : Bool := l != .cache t
+
+/-! ## Placement predicates the lemmas are stated with -/
+
+/-- Every plaintext occurrence that `sel` selects lies under a seal by one
+    of `t`'s keys. -/
+def ConfinedP (t : TenantId) (sel : PRef → Prop) : Term → Prop
+  | .pt r => ¬ sel r
+  | .seal k _ m => k.dom = some t ∨ ConfinedP t sel m
+  | .pair a b => ConfinedP t sel a ∧ ConfinedP t sel b
+  | _ => True
+
+/-- `t`'s key material other than `K_t` lies only under a seal by one of
+    `t`'s keys. -/
+def KeysWrapped (t : TenantId) : Term → Prop
+  | .keyMat k => k.dom = some t → k = .kek t
+  | .seal k _ m => k.dom = some t ∨ KeysWrapped t m
+  | .pair a b => KeysWrapped t a ∧ KeysWrapped t b
+  | _ => True
+
+/-- `K_t`'s key material does not occur. -/
+def NoKek (t : TenantId) : Term → Prop
+  | .keyMat k => k ≠ .kek t
+  | .seal _ _ m => NoKek t m
+  | .pair a b => NoKek t a ∧ NoKek t b
+  | _ => True
+
+/-- Chunk IDs follow the dedup policy: a global hash only for a default
+    tenant's chunk, a keyed ID only for an opted-out tenant's. -/
+def IdsOk (S : SecExec) : Term → Prop
+  | .hashId r => r.kind = .chunk ∧ S.optOut r.owner = false
+  | .macId r => r.kind = .chunk ∧ S.optOut r.owner = true
+  | .seal _ _ m => IdsOk S m
+  | .pair a b => IdsOk S a ∧ IdsOk S b
+  | _ => True
+
+/-! ## The clause lines -/
+
+-- spec: ∀t. ∀P with K_t ∉ keys(P): E ≈_t E' ⇒ obs_P^{∖t}(E) ≈_c obs_P^{∖t}(E')
+def N_iso (S : SecExec) : Prop :=
+  ∀ t τ P, S.lacks τ P t → ∀ C C', EquivT S t C C' → ∀ n,
+    SymEq (S.obs (outside t) τ P n C) (S.obs (outside t) τ P n C')
+
+-- spec: after destroy(K_t) at τ: ∀P, Kiseki included: E ≈_t E' ⇒ obs_P^{≥τ+β}(E) ≈_c obs_P^{≥τ+β}(E') where β is the larger of the I-K15 bound and I-CC12's wipe bound
+def N_shred (S : SecExec) : Prop :=
+  ∀ t id τd, S.E.label τd = .destroyKey t id → ∀ τ, τd + 1 + S.beta ≤ τ → ∀ P C C',
+    EquivT S t C C' → ∀ n, SymEq (S.obs (fun _ => true) τ P n C) (S.obs (fun _ => true) τ P n C')
+
+def N (S : SecExec) : Prop := N_iso S ∧ N_shred S
+
+-- spec: π_adm(𝒜) reveals nothing (N) forbids
+def A_adm (S : SecExec) : Prop :=
+  ∀ t τ, S.lacks τ S.admin t → ∀ C C', EquivT S t C C' → ∀ n,
+    SymEq (S.obs (fun l => l == .audit) τ S.admin n C) (S.obs (fun l => l == .audit) τ S.admin n C')
+
+end Kiseki.Theorem

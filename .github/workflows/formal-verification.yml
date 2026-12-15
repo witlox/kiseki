@@ -158,7 +158,7 @@ jobs:
       - name: Check every claimed invariant ID is in the unit's Spec.lean or target
         run: python3 verification/invariant-attribution.py
       - name: Check every specs/theorem.md section-4 line is stated in Lean, and nothing else is
-        run: python3 verification/theorem-sync.py
+        run: python3 verification/theorem-sync.py --final
       - name: Check the lemma index in specs/theorem.md section 5 matches the derivation's hypotheses
         run: python3 verification/lemma-index.py
 

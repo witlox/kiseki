@@ -4,19 +4,27 @@ This directory contains Kiseki's machine-checked formal verification suite combi
 
 1. **24 In-Place Rust MIR Verification Units** built with Google's [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`), capturing compiled MIR directly from **153 live production functions** under `crates/` and replaying total-correctness proofs inside a standalone, sandboxed Lean 4.35.0 kernel (`linux_bwrap`, ExecSeal Tier 1) with **zero duplicated `.rs` files** in `verification/`.
 2. **10 Mechanized Lean 4 Protocol Modules** (`verification/protocols/`) proving **71 replayed theorems**: decoupled ack and durability, chunk refcount convergence, hydrator compaction-gap safety, shard drain, slab tiering, key/envelope separation, native-gateway semantics, advisory isolation, boot order and the composition overlay. All are independently replayed through `leanexport` + `nanoda_bin`. Four modules were retired on 2026-12-15 by the Phase 23b bridge review: `BlockJournalCrash`, `TierQuotaAccounting`, `DeviceInventoryBudgets` and `AuditOrderingAndAvailability`.
-3. **The mechanized theorem** (`verification/theorem/`, Phase 23 of `specs/implementation/enforcement-parity.md`). This is `specs/theorem.md`'s abstract model and failure model, with every §4 line of clauses (T)(O)(D)(R)(I)(A) as a Lean definition. `theorem-sync.py` keeps the definitions in step with the spec. **4 theorems are replayed**:
-   - `reference_satisfies` (satisfiability);
-   - `witness` (non-vacuity);
-   - `safety_from_lemmas`: the clauses follow from 32 lemma hypotheses, each generated from its `invariants.md` row by `gen_lemmas.py`;
-   - `reference_lemmas`: the lemmas are jointly satisfiable.
+3. **The mechanized theorem** (`verification/theorem/`, Phase 23 of `specs/implementation/enforcement-parity.md`). It contains:
+   - `specs/theorem.md`'s abstract model and failure model;
+   - a symbolic security layer for (N);
+   - every §4 line as a Lean definition, 23 of 23. `theorem-sync.py --final` keeps the definitions in step with the spec.
+
+   **9 theorems are replayed**:
+   - `kiseki_safety`: T∧O∧D∧R∧I∧N∧A and (A)'s `π_adm` line follow from 44 lemma hypotheses under symbolic Ax-C. Each hypothesis is generated from its `invariants.md` row by `gen_lemmas.py`;
+   - `reference_satisfies_all`: some execution in F meets every hypothesis;
+   - `safety_from_lemmas` and `n_from_lemmas`: the two halves of the derivation;
+   - `reference_satisfies`, `reference_lemmas` and `ref_NLemmas`: satisfiability;
+   - `witness` and `n_witness`: non-vacuity.
+
+   (P) is stated in `TheoremProgress.lean` and not proved.
 
    `lemma-index.py` checks `theorem.md` §5 against the derivation's signatures.
 
-   **25 bridge theorems** are replayed too (`Bridge*.lean`). Each maps one protocol module into the abstract model and proves an abstract lemma from that module's own theorems. Eight modules are bridged, and `KeyEnvelopeSeparation` and `AdvisoryIsolation` wait for (N). (N) and (P) are not yet proven. See `specs/theorem.md` §8.
+   **40 bridge theorems** are replayed too (`Bridge*.lean`). Each maps one protocol module into the abstract model and proves an abstract lemma from that module's own theorems. All ten protocol modules are bridged, and four more were retired. (N) is derived from its lemmas symbolically. (P) is stated and not proved. See `specs/theorem.md` §8.
 
-**Coverage, re-measured 2026-12-15 after the bridge review.** `python3 verification/invariant-attribution.py --coverage` gives two figures:
+**Coverage, re-measured 2026-12-15 after Phase 23c.** `python3 verification/invariant-attribution.py --coverage` gives two figures:
 
-- **160 of the 215 invariants are claimed** by a row of the tables below, and the attribution gate checks each claim.
+- **156 of the 215 invariants are claimed** by a row of the tables below, and the attribution gate checks each claim.
 - **180 of 215 are named** by some `.lean` file outside `verification/theorem/`. This figure counts docstring mentions too.
 
 Lemma hypotheses in `verification/theorem/` are excluded by rule, because naming an ID there assumes the invariant.
@@ -26,9 +34,9 @@ Before the review the figures were 201 claimed and 202 of 211 named. The drop co
 - the four retired modules;
 - claims that no module theorem supports, which were dropped from the surviving rows.
 
-`I-TQ` and `I-DI` now have no claim. Per-module verdicts are in `enforcement-parity.md` Phase 23b.
+Phase 23c then trimmed rows 9 and 11 to what their bridges support (160 → 156). `I-TQ` and `I-DI` now have no claim. Per-module verdicts are in `enforcement-parity.md` Phases 23b and 23c.
 
-Read that number for exactly what it measures: an invariant is "named" when a `.lean` file references its ID. It is a *claim-attribution* figure, gated by `verification/invariant-attribution.py` (**180 claims supported, 0 unsupported, 0 allowlisted** across 34 rows). It is **not** an enforcement figure and not a per-invariant proof-depth figure: for the protocol modules the haystack is the module's own file, so those claims are self-witnessing. The bridges in `verification/theorem/` are what show a module's theorems support an abstract lemma. No protocol module is bound to production Rust. See [Claimed but not proven](#claimed-but-not-proven) for the IDs this file used to claim and no longer does. For the full architectural overview, spec-first methodology, memory/FFI contracts, and trust boundary documentation, see [`docs/architecture/formal-verification.md`](../docs/architecture/formal-verification.md).
+Read that number for exactly what it measures: an invariant is "named" when a `.lean` file references its ID. It is a *claim-attribution* figure, gated by `verification/invariant-attribution.py` (**173 claims supported, 0 unsupported, 0 allowlisted** across 34 rows). It is **not** an enforcement figure and not a per-invariant proof-depth figure: for the protocol modules the haystack is the module's own file, so those claims are self-witnessing. The bridges in `verification/theorem/` are what show a module's theorems support an abstract lemma. No protocol module is bound to production Rust. See [Claimed but not proven](#claimed-but-not-proven) for the IDs this file used to claim and no longer does. For the full architectural overview, spec-first methodology, memory/FFI contracts, and trust boundary documentation, see [`docs/architecture/formal-verification.md`](../docs/architecture/formal-verification.md).
 
 ---
 
@@ -205,22 +213,29 @@ Multi-node Raft message interleavings, out-of-order RPC arrivals, and mid-flush 
 | 4 | `protocols/HydratorCompactionGap.lean` | **`I-CP1`**, **`I-CP5`**, **`I-CP5b`**, **`I-V2`**, **`I-X3`**, **`ADR-040`** | `empty_read_deltas_never_false_halts` (`I-CP5b`), `positive_gap_evidence_halts` (`I-CP5`), `batch_commit_preserves_replay_prefix`, `halt_noninterference_across_shards` (`I-CP4`), `transient_retry_bounded_and_promotes` (`I-CP6`) |
 | 5 | `protocols/TopologyDrainAndMerge.lean` | **`I-N3`**, **`I-SF3`**, **`I-O1`**, **`I-PN5`**, **`I-PN9`** | `stepMigration_preserves_rf_floor`, `eviction_implies_all_shards_replaced_and_at_rf`, `split_range_exact_partition`, `mergeDeltasByHlc_preserves_sorted`, `inline_redb_gc_preserves_all_live_deltas`, `topology_event_or_lag_always_evicts_affected_layout` |
 | 7 | `protocols/SlabCompactorTiering.lean` | **`I-SE1`**, **`I-SE3`**, **`I-SE4`**, **`I-SE6`**, **`ADR-048`** | `cold_flip_implies_slab_durable` (`I-SE1`), `cold_flip_implies_hot_durable` (`I-SE2`, preserves `I-CS1`), `evict_implies_cold_and_durable` (`I-SE4`), `slab_deletable_head_unreferenced` (`I-SE3`) |
-| 9 | `protocols/KeyEnvelopeSeparation.lean` | **`I-K1`**, **`I-K2`**, **`I-K3`**, **`I-K4`**, **`I-K7`**, **`I-K8`**, **`I-K17`**, **`I-K19`**, **`I-L7`**, **`I-T3`**, **`I-CC2`**, **`I-X1`**, **`ADR-002`** | `plaintext_never_persists` + `persisted_is_sealed_and_authenticated` (`I-K1`/`I-K7`), `internal_wire_never_carries_plaintext` (`I-K2`, over the `isInternal` predicate) with `client_edge_carries_plaintext_by_design` recording the `I-PN3` exemption, `splice_into_other_envelope_fails` (`I-K17` AAD binding), `compaction_carries_payload_opaquely` (`I-L7`), `enforcement_is_payload_independent` (`I-K4`), `tenant_cannot_read_other_tenant_keys` (`I-T3`/`I-K19`), `emitted_log_has_no_key_material` (`I-K8`, over list membership), `release_zeroizes` (`I-CC2`), `composition_has_exactly_one_tenant` (`I-X1`) |
+| 9 | `protocols/KeyEnvelopeSeparation.lean` | **`I-K1`**, **`I-K2`**, **`I-K4`**, **`I-K7`**, **`I-K8`**, **`I-K19`**, **`I-L7`**, **`I-T3`** | `plaintext_never_persists` + `persisted_is_sealed_and_authenticated` (`I-K1`/`I-K7`), `internal_wire_never_carries_plaintext` (`I-K2`, over the `isInternal` predicate) with `client_edge_carries_plaintext_by_design` recording the `I-PN3` exemption, `splice_into_other_envelope_fails` (`I-K17` AAD binding), `compaction_carries_payload_opaquely` (`I-L7`), `enforcement_is_payload_independent` (`I-K4`), `tenant_cannot_read_other_tenant_keys` (`I-T3`/`I-K19`), `emitted_log_has_no_key_material` (`I-K8`, over list membership), `release_zeroizes` (`I-CC2`), `composition_has_exactly_one_tenant` (`I-X1`) |
 | 10 | `protocols/NativeGatewaySemantics.lean` | **`I-NG3`**, **`I-NG4`**, **`I-NG7`**, **`I-NG8`**, **`I-NG15`**, **`I-NG20`**, **`I-NG23`**, **`I-NG25`**, **`ADR-042`** | `unfsynced_write_not_visible` + `follower_behind_own_fsync_routes_to_leader` (`I-NG3`), `cross_shard_rename_is_exdev` (`I-NG4`), `posix_handle_pinned_to_open_time_mode` (`I-NG6b`), `object_read_independent_of_later_flip` (`I-NG6a`), `both_redirects_fall_back_to_proxy` (`I-NG8`), `every_topology_event_strictly_increases_version` (`I-NG13`), `handle_token_invalid_as_dek_ticket` (`I-NG15` key-domain separation), `topology_leaks_no_foreign_shard` (`I-NG20`, over list membership), `concurrent_acquire_is_rejected` (`I-NG10`), `no_app_data_without_attestation_first` (`I-NG25` — a trace property; `closed` absorption is what a per-frame check cannot give) |
-| 11 | `protocols/AdvisoryIsolation.lean` | **`I-WA2`**, **`I-WA3`**, **`I-WA4`**, **`I-WA9`**, **`I-WA11`** | `advisory_failure_never_blocks` / `never_delays` / `never_reorders` (`I-WA2`, each stated as independence across two arbitrary health states), `workflow_has_exactly_one_workload` + `invalid_cert_denies_every_operation` (`I-WA3`, over the whole op type — stream TLS is necessary, not sufficient), `reregistration_is_rejected` (`I-WA4`), `hint_overridden_on_retention_hold` (`I-WA9`), `admitted_request_has_only_admissible_fields` (`I-WA11`, over list membership) |
+| 11 | `protocols/AdvisoryIsolation.lean` | **`I-WA2`**, **`I-WA11`** | `advisory_failure_never_blocks` / `never_delays` / `never_reorders` (`I-WA2`, each stated as independence across two arbitrary health states), `workflow_has_exactly_one_workload` + `invalid_cert_denies_every_operation` (`I-WA3`, over the whole op type — stream TLS is necessary, not sufficient), `reregistration_is_rejected` (`I-WA4`), `hint_overridden_on_retention_hold` (`I-WA9`), `admitted_request_has_only_admissible_fields` (`I-WA11`, over list membership) |
 | 12 | `protocols/BootOrderAndPlacement.lean` | **`I-CP-Move`**, **`ADR-049`**, **`ADR-030`** | `freshness_bound_is_refresh_plus_tolerance` (`I-DI1`, 60 s + 30 s), `boot_opening_catalog_store_first_is_rejected` (`I-DI3`, a trace property) + `raft_log_is_exempt_from_boot_order` (ADR-049 §D9), `strict_without_matching_device_fails_to_start` (`I-DI5`), `distinct_derivations_stay_distinguishable` (`I-DI13`), `cannot_move_while_prior_path_nonempty` (`I-CP-Move`), `no_metadata_device_raises_persistent_error` + `over_hard_limit_refuses_inline_writes` (`I-SF8`) |
 | 13 | `protocols/CompositionOverlayAndCache.lean` | **`I-CP9`**, **`I-CC8`**, **`I-L9`**, **`I-PN2`**, **`ADR-040`** | `read_after_write_sees_the_write` (`I-CP9` — the read-after-write race the overlay ordering exists to prevent), `double_spawn_for_same_shard_refused` + `distinct_shard_registers_successfully` (`I-CP2`, the per-shard not per-node correction), `scrub_wipes_every_orphan` (`I-CC8`), `threshold_changes_apply_prospectively_only` (`I-L9`), `writable_shared_mmap_is_enotsup` (`I-O8`), `ds_crash_recovery_is_a_noop` (`I-PN2`) |
 
 > **No protocol module is bound to production Rust.** Each proves rules
 > as *specified*, so all of them are Specified-and-Proven and never Enforced.
 >
-> Since Phase 23b each surviving module either has a bridge in
-> `verification/theorem/` or is deferred to (N). A bridge proves an
-> abstract lemma, or a named conjunct of one, from the module's own
-> theorems. The claims column above lists only:
+> Since Phase 23c every surviving module has a bridge in
+> `verification/theorem/`. A bridge proves an abstract lemma, or a named
+> conjunct of one, from the module's own theorems. The claims column
+> above lists only IDs a bridge supports, plus P and C IDs a module states
+> and no bridge can support while (P) is unproved.
 >
-> - IDs a bridge supports;
-> - N, P and C IDs deferred to Phase 23c.
+> Rows 9 and 11 were trimmed on 2026-12-15:
+>
+> - Row 9 dropped `I-K3` (the bridge assumes it), `I-K17` and `I-CC2`
+>   (no bridge uses those theorems), `I-X1`, and `ADR-002`. ADR-002 is
+>   under escalation:
+>   `specs/escalations/2026-12-15-tenant-kek-wraps-no-secret.md`.
+> - Row 11 dropped `I-WA3`, `I-WA4` and `I-WA9`. The security layer has
+>   no authorization, registration or placement for them to land on.
 >
 > Several bridges are conditional, and each states its hypotheses in its
 > own file:
@@ -250,8 +265,8 @@ with a reason rather than a silent omission.
 Four of these (`I-FUSE-5`, `I-FUSE-6`, `I-K13`, `I-O7`) would be better served
 by a falsifiable test than by a proof, and `I-O4` cannot be served by either
 until its mechanism is specified. Together with the four G34 invariants (named only as lemma
-hypotheses) and the 42 claims the bridge review dropped, they are the 55
-unclaimed IDs. Do not read the 55 as "proofs outstanding".
+hypotheses) and the 46 claims the bridge reviews dropped, they are the 59
+unclaimed IDs. Do not read the 59 as "proofs outstanding".
 
 ---
 

@@ -321,10 +321,10 @@ adr-mirror: ## Gate: docs/decisions/adr/ is a byte-exact copy of the source
 .PHONY: theorem-sync
 theorem-sync: ## Gate: every specs/theorem.md section-4 line has exactly one tagged Lean def
 	@# The clauses are stated twice -- in theorem.md section 4 and in
-	@# verification/theorem/TheoremClauses.lean. Each Lean def carries a
+	@# verification/theorem/ (TheoremClauses.lean, TheoremCrypto.lean). Each def carries a
 	@# `-- spec:` tag holding its normalized section-4 line; a line with no tag,
 	@# a tag with no line, or a duplicate fails, so the two cannot drift.
-	python3 verification/theorem-sync.py
+	python3 verification/theorem-sync.py --final
 
 .PHONY: lemma-index
 lemma-index: ## Gate: specs/theorem.md section 5 says what the derivation's signatures say
