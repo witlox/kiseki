@@ -4880,3 +4880,26 @@ and the step 5 deletions. #109 first needs the key-manager fetch path.
   listener, not node-10 (the later reservation holds the port). Not the
   cause; still a defect (#161). Also seen while reading: a fabric TLS build
   failure falls back to plaintext (`runtime.rs:3482`, HEAD), fail-open.
+
+### Step 5: deletions (2026-12-15)
+
+Twelve tests deleted; each re-read against its wrapper before removal.
+Covering unit in brackets; each is proven by that unit's `Proof.verify`.
+
+| Deleted test | Covered by | Kept smoke test |
+|---|---|---|
+| `versioning.rs` `forward_compatible`, `incompatible_old_reader` | `inplace_format_versioning` (ADR-004) | `compatible_same_version` |
+| `shard_inline_threshold.rs` `formula_divides_budget_…`, `formula_clamps_to_floor_…` | `inplace_shard_inline_threshold` (I-SF1) | `formula_handles_zero_file_count…`; the floor > ceiling test stays (outside the proof's precondition) |
+| `event.rs` `advisory_audit_growth_triggers_safety_valve` (exact duplicate) | `inplace_audit_policy_kernel` (I-A5) | `audit_gc_safety_valve_triggers` |
+| `event.rs` `audit_backpressure_throttles_when_enabled_and_behind` (subsumed) | `inplace_audit_policy_kernel` (I-A5) | `audit_backpressure_tenant_scoped` |
+| `pool.rs` `effective_inline_threshold_clamps_to_floor` | `inplace_crush_placement_kernel` | `…_clamps_to_ceiling` |
+| `shard_topology.rs` `compute_initial_shards_floor`, `…_custom_multiplier` | `inplace_shard_topology_kernel` (I-L10) | `…_default_3_nodes`, `…_cap` |
+| `tests/raft_shard_store_topology.rs` `adr_033_default_for_3_node_…` (duplicate) | same | `…_default_3_nodes` |
+| `split.rs` `should_split_detects_delta_…`, `…_byte_ceiling_breach` | `inplace_split_merge_kernel` (I-L6) | `should_split_returns_false_below_thresholds` |
+
+- Kept against the inventory: `audit_gc_safety_valve_defers_within_threshold`
+  (the only test of the `Defer` branch of an unproven bool→enum mapping)
+  and `compute_initial_shards_cap` (the only pin on the default cap 64).
+- `kiseki-log` lost its now-unused `kiseki-control` dev-dependency.
+- `operational.feature` comments that pointed at two deleted tests now
+  point at the kept ones.

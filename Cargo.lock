@@ -2388,7 +2388,6 @@ dependencies = [
  "fjall",
  "futures",
  "kiseki-common",
- "kiseki-control",
  "kiseki-proto",
  "kiseki-raft",
  "kiseki-tracing",

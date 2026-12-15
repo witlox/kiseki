@@ -11,7 +11,7 @@
       "propext"
     ],
     "bindings": {
-      "captureSha256": "2cf74030bbab0e715809e0e21cba9d01eac2c2ef37182e1ef20206cb21b11f35",
+      "captureSha256": "0f3b9933047804949a47d10fedd37dab2e669af7044ad3ab0cf00e0629db2e91",
       "modelManifestSha256": "847ff43c6ebfe09ff61fdfa820c32f04b9008e362d011e69f603f4de40a16afd",
       "requestSha256": "f09f559fddc2acb096d7ae096aabfe3ac100b98f94e434f2be7d69a8920c3423",
       "specificationManifestSha256": "ed01b676f334229bcab27b40b8f1faac26c13a5d0ff84228cc48c50f33e5ab02"
@@ -42608,16 +42608,16 @@
     "sysrootPinsSha256": "3f1087b3c5763b582fca517ac1d1e9dbfa7463e1195685314725c48c6b83c8aa",
     "theorem": "Proof.verify",
     "timingMs": {
-      "conRon": 3215,
-      "exportExpected": 1595,
-      "exportProof": 2020,
+      "conRon": 2877,
+      "exportExpected": 1632,
+      "exportProof": 1987,
       "initPrimitives": 0,
       "nanoda": 0,
       "paranoidQuorum": 0,
-      "rustCompare": 1099,
-      "sysrootPins": 698,
+      "rustCompare": 1018,
+      "sysrootPins": 714,
       "targetConsts": 1,
-      "total": 6213
+      "total": 6105
     },
     "toolchain": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)"
   },
@@ -42626,7 +42626,7 @@
     "mir_semantics"
   ],
   "capture_binary_sha256": "822c0d9f2767ea017ba10ae2851abb5f1c1032b994732d7289c7e2b6745ce923",
-  "capture_sha256": "2cf74030bbab0e715809e0e21cba9d01eac2c2ef37182e1ef20206cb21b11f35",
+  "capture_sha256": "0f3b9933047804949a47d10fedd37dab2e669af7044ad3ab0cf00e0629db2e91",
   "census": [
     {
       "def_id": 0,
@@ -42948,7 +42948,7 @@
   "sources": [
     {
       "relative_path": "versioning.rs",
-      "sha256": "02de9a0572eb9e6b064c1fa9d2b6228cb87c8b8a982b33618413975b45e2d9b6"
+      "sha256": "4954ce69b56c6deef566074c5354fdc273e74d5182e6b638ec4f40d9446218ac"
     }
   ],
   "spec_warnings": [],
@@ -42957,9 +42957,9 @@
   "status": "selected_unit_verified",
   "taint_reasons": [],
   "timing_ms": {
-    "capture": 350,
-    "proof_and_audit": 68558,
-    "total": 68950
+    "capture": 353,
+    "proof_and_audit": 62684,
+    "total": 63085
   },
   "toolchain_identity": {
     "sha256_locked": [

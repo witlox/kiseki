@@ -28,7 +28,6 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use kiseki_common::ids::{NodeId, OrgId, ShardId};
-use kiseki_control::shard_topology::{compute_initial_shards, ShardTopologyConfig};
 use kiseki_log::error::LogError;
 use kiseki_log::shard::{ShardConfig, ShardState};
 use kiseki_log::traits::LogOps;
@@ -202,37 +201,6 @@ fn logops_update_shard_range_persists_change() {
     assert_eq!(
         info.range_end, new_end,
         "update_shard_range did not persist range_end through Raft.",
-    );
-}
-
-/// ADR-033 §1 specifies a "sane default" for initial shard count:
-/// `initial_shards = max(min(multiplier × node_count, shard_cap),
-/// shard_floor)`. The formula is implemented in
-/// `kiseki_control::shard_topology::compute_initial_shards` and
-/// exercised by `@library` BDD scenarios — but no production caller
-/// uses it. `crates/kiseki-server/src/runtime.rs:274` hardcodes
-/// `bootstrap_shard = ShardId::from_u128(1)` and creates exactly one
-/// shard regardless of cluster size.
-///
-/// For a 3-node cluster the ADR default produces 9 shards; the
-/// runtime produces 1. This pins the formula's contract — the
-/// follow-up bootstrap-wiring change can then assert against this.
-#[test]
-fn adr_033_default_for_3_node_cluster_yields_at_least_3_shards() {
-    let cfg = ShardTopologyConfig::default();
-    let n = compute_initial_shards(&cfg, 3);
-    assert!(
-        n >= 3,
-        "ADR-033 §1 shard_floor default is 3; compute_initial_shards \
-         returned {n} for a 3-node cluster — defaults must yield at \
-         least the floor.",
-    );
-    assert_eq!(
-        n, 9,
-        "ADR-033 §1 with default multiplier=3 + 3 nodes should produce \
-         9 shards (3 × 3 = 9, below cap of 64); got {n}. The runtime \
-         currently ignores this formula and bootstraps a single shard, \
-         giving up the 9× write-parallelism the ADR designs in.",
     );
 }
 

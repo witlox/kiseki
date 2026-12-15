@@ -34,7 +34,7 @@ Feature: Operational — Integrity monitoring, schema versioning, compression, o
 
   # @unit scenarios moved to crate-level unit tests:
   # "Audit export stalls — safety valve" → kiseki-audit/src/event.rs::audit_gc_safety_valve_triggers
-  # "Audit backpressure mode" → kiseki-audit/src/event.rs::audit_backpressure_throttles_when_enabled_and_behind
+  # "Audit backpressure mode" → kiseki-audit/src/event.rs::audit_backpressure_tenant_scoped (its throttle half; the rule is proven by `inplace_audit_policy_kernel`)
   # "Audit backpressure does not affect other tenants" → kiseki-audit/src/event.rs::audit_backpressure_tenant_scoped
 
   # --- Retention hold auto-creation (ADR-010) ---
@@ -138,7 +138,7 @@ Feature: Operational — Integrity monitoring, schema versioning, compression, o
   # @unit scenarios moved to crate-level unit tests:
   # "Advisory subsystem health" → kiseki-audit/src/event.rs::advisory_health_metrics_shape
   # "Advisory audit batching" → kiseki-audit/src/event.rs::advisory_audit_batching_ratio
-  # "Advisory audit growth triggers safety valve" → kiseki-audit/src/event.rs::advisory_audit_growth_triggers_safety_valve
+  # "Advisory audit growth triggers safety valve" → kiseki-audit/src/event.rs::audit_gc_safety_valve_triggers (same check; the rule is proven by `inplace_audit_policy_kernel`)
 
   @library
   Scenario: Advisory subsystem isolation verified operationally
