@@ -2529,3 +2529,9 @@ before checking any proof.
 
 **Checks.** Lemma index 211/211; `mdbook build` renders the page,
 including G17 and Ax-S. No code changed.
+
+## Phase 22j — the theorem made consistent with itself (2026-12-15)
+
+A consistency pass — clauses against each other and against Confirmed lemmas, not against code, since the theorem describes the target — found nine conflicts (theorem §7 G18–G26), all fixed in place. Two reach outside the theorem: the control-plane log is now part of the truth (D5b), and ADR-057 R1 is narrowed to rev 3, because `I-A4` (Confirmed) requires an audit record before a split's log entry is pruned or its shard retired, which R1 had waived. One new constraint is not checked against shipped configuration: `min_acks ≥ ⌊RF/2⌋ + 1` (G25), which RF=N with a small `min_acks` would break.
+
+**Checks.** Lemma index 211/211; `adr-mirror`, `adr-impl-refs` and `invariant-attribution` pass after `make docs-sync`. No code changed.
