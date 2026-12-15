@@ -207,8 +207,8 @@
 >
 > **Current sources of truth**: root `CLAUDE.md` (counts and phase),
 > `specs/implementation/enforcement-parity.md` (the programme, its
-> decisions and progress), `specs/escalations/` (**22 files** as of
-> 2026-12-13; `ls specs/escalations/*.md | wc -l`).
+> decisions and progress), `specs/escalations/` (**27 files, 15 open** as of
+> 2026-12-15; `ls specs/escalations/*.md | wc -l`; open = no closed or superseded status line).
 
 **Checkpoint**: 2026-04-26 (post-Phase 14 — backup/restore, security
 hardening, slow-suite Raft, end-to-end tracing). **Everything below this
