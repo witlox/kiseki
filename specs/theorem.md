@@ -64,7 +64,7 @@ inside them.
 | F1 | Nodes crash-stop or crash-recover; no Byzantine behaviour on consensus or replication paths | `F-I2`, `F-C1` |
 | F2 | Per Raft group, fewer than a quorum of voters lose durable state between repairs. Quorum loss (`F-C2`) is outside `F`: availability may go, safety may not | `F-C2` |
 | F3 | Per chunk, fewer fragments are lost between repairs than its durability strategy tolerates. `F-D5` is outside `F` | `F-I4`, `F-D5`, `I-C4` |
-| F4 | No whole-cluster correlated power loss inside the flush window, unless `sync_per_write` is set | `I-L5`, `I-CS1`, ADR-029 |
+| F4 | No whole-cluster correlated power loss inside the flush window, unless `sync_per_write` is set. The window is **per tier**: each tier declares its loss window and no store of it may hold acked-but-unflushed data older than that (ADR-049 §D4.6) | `I-L5`, `I-CS1`, `I-DI11`, ADR-029 |
 | F5 | Partitions are arbitrary; messages may be delayed, reordered, duplicated or lost | `F-I3` |
 | F6 | Failures recur without bound; repair may complete between them | — |
 | F7 | Tenant KMS availability is the tenant's responsibility; its permanent loss is outside (D) and inside (N) — see C3 | `A-K7b`, `F-K2` |

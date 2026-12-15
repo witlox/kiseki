@@ -2450,3 +2450,39 @@ No code, Lean or `verification/` file changed.
 ADR-047 owes gate-2. Shipped pruning still violates amended `I-L4`. ADR-057
 R4 (post-shred cache wipe) is decided and unbuilt, which leaves clause (N)'s
 shred condition unmet in production.
+
+## Phase 22h — every Proposed ADR settled: all accepted, none rejected (2026-12-15)
+
+**Decision.** The owner asked for accept-or-reject on the six remaining
+Proposed ADRs. Each was judged by `specs/theorem.md`: reject if it falsifies
+a clause and cannot be amended not to. None did after amendment, so all six
+are **Accepted**. ADR count re-measured: **51 Accepted, 0 Proposed, 1
+Rejected**. This is not a rubber stamp — five of the eight ADRs settled in
+22g–22h were changed to pass, and every acceptance below carries a condition.
+
+| ADR | Accepted with |
+|---|---|
+| 043 | FIPS evaluator reference (item B) re-scoped: it gates enabling `fips` in a shipped build and any FIPS-validated claim, not the policy. FIPS is opt-in and off by default |
+| 045 | Its §D6 adversary review was done 2026-05-27 (3H + 4M, none blocking); the "awaiting review" status had been stale for six months. Review resolutions binding on §D6; `I-TQ5`/`I-TQ6` promote with the implementation |
+| 048 | At rev 2 (22g). Rev 1 was measured correctness-neutral on the hot path. Whether the code follows rev 1 or rev 2 is not checked |
+| 049 | **Rev 7**: escalation Q2 decided — a tier path must lie on persistent storage. The reference compose deployment runs as root, so the resolver put inline objects in the container's writable layer and an ordinary redeploy lost acknowledged data: a clause (D) violation inside the failure model. Q1 decided — inventory and mark (`usable: bool`). Gate-1's rev-4 condition (Q22–Q38 in code) stands |
+| 050, 051 | At rev 2 (22g). They are the only constructions for Confirmed `I-D5` and `I-C2b`; rejecting them would leave both with no mechanism |
+
+For 048, 050 and 051, adversary gate-1 on the rev-2 changes is still
+required before implementation; each status line says so. Acceptance
+settles design, not enforcement.
+
+**Knock-on.**
+- 24 invariant rows (`I-TQ1..4`, `I-SE1..6`, `I-DI1..13`, `I-CP-Move`)
+  moved from Proposed to Confirmed, citing the owning ADR's acceptance.
+- `theorem.md` Ax-F4: the loss window is per tier (ADR-049 §D4.6, `I-DI11`).
+- Escalations: `2026-05-31-tiered-storage-three-tier-and-slab-ec` closed
+  (consumed); the ADR-049 resolver escalation is now open for enforcement
+  only. Count: **14 open, 12 closed or superseded**.
+- `CLAUDE.md` and `INDEX.md` no longer say modules 6-8 rest on Proposed
+  ADRs. The three `verification/protocols/` headers that say so are
+  corrected in a separate commit, because `verification/` changes run
+  `make verify-lean` and carry no footer.
+
+**Checks.** Seven Python gates pass; lemma index still 211/211; mirror
+synced. No code changed.

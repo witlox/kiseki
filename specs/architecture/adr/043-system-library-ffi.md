@@ -1,6 +1,6 @@
 # ADR-043: System Library FFI Policy
 
-**Status**: Proposed (rev 4 — gate-1 round-3 plan-specific findings closed; acceptance pending only on Open item B)
+**Status**: Accepted (2026-12-15). Rev 4 closed gate-1 rounds 1–3. Open item B no longer gates the ADR: it gates any claim of FIPS validation and the enabling of `kiseki-crypto`'s `fips` feature in a shipped build (see Open items). FIPS is opt-in and off by default, so the policy can stand while the evaluator reference is outstanding.
 **Date**: 2026-05-09 (rev 1); 2026-05-09 (rev 2 same day, post gate-1); 2026-05-09 (rev 3 same day, post gate-1 round 2); 2026-05-09 (rev 4 same day, post gate-1 round 3 / plan-specific)
 **Deciders**: Architect (this draft); Adversary gate-1 rounds 1, 2, and 3 all closed.
 
@@ -203,7 +203,7 @@ The fuser-PR-only path was considered and rejected for reliability reasons, not 
 ## Open items (carry into the libfuse-swap implementation plan)
 
 - **A**: Confirm `libfuse3` LGPL-2.1 license is compatible with kiseki's overall license and downstream wrapper distribution. The libfuse-swap plan owns the explicit decision and CONTRIBUTING.md note.
-- **B**: Verify the FIPS argument concretely under FIPS 140-3 IG §A.5 (cryptographic boundary scope) and §C.G (loadable libraries). Existing precedent (kernel TCP, libfabric, network switches) says transport-only C libraries don't enter the boundary, but get a written reference from a FIPS evaluator before the certification effort starts. Until the reference is filed, ADR-043 stays Proposed.
+- **B**: Verify the FIPS argument concretely under FIPS 140-3 IG §A.5 (cryptographic boundary scope) and §C.G (loadable libraries). Existing precedent (kernel TCP, libfabric, network switches) says transport-only C libraries don't enter the boundary, but get a written reference from a FIPS evaluator before the certification effort starts. ~~Until the reference is filed, ADR-043 stays Proposed.~~ Re-scoped 2026-12-15: until the reference is filed, no build may enable the `fips` feature for production and no document may describe the FFI-using build as FIPS-validated. The ADR itself is accepted.
 - **C**: Cross-platform FUSE policy is silently retired here. If macOS / Windows FUSE later becomes a requirement, that ADR adds D2 rows under the same rules.
 
 ## Review schedule

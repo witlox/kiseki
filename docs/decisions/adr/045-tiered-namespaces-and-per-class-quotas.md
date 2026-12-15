@@ -1,8 +1,11 @@
 # ADR-045: Tiered Namespaces, Per-Class Quotas, and Placement Steering
 
-**Status**: Proposed (awaiting adversary review before the quota-accounting
-implementation lands; the placement-steering substrate in §D1–D5 is
-lower-risk and implemented incrementally).
+**Status**: Accepted (2026-12-15). §D1–D5 have landed; the §D6 adversary
+review was done 2026-05-27 (`specs/findings/adr-045-quota-adversary-review.md`:
+3 High + 4 Medium, none blocking if its resolutions are honoured) — the
+"awaiting review" status had been stale since then. Under
+`specs/theorem.md` every `I-TQ` row is a policy obligation (Π): it
+falsifies no safety clause.
 **Date**: 2026-05-27.
 **Deciders**: Architect role; implementer after adversary sign-off on §D6.
 **Context**: ADR-005 (EC + durability), ADR-022 rev-4 (fjall meta),
@@ -300,7 +303,7 @@ for the strategy's overhead.
 
 ## Adversary review
 
-Required before §D6 (quota accounting/enforcement) implementation lands.
+**Done 2026-05-27** — `specs/findings/adr-045-quota-adversary-review.md`. Its resolutions are binding on §D6's implementation, and `I-TQ5` / `I-TQ6` are promoted into the catalogue when that implementation lands, as the review directs. The original request read: required before §D6 (quota accounting/enforcement) implementation lands.
 Focus: crash-safety of the derived counters (boot-scan correctness under
 partial writes / orphan extents), the soft-quota overshoot bound under
 concurrent + cross-node writes, replication of `tier_policy` vs. the

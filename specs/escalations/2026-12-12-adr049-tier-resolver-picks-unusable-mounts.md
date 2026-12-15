@@ -1,6 +1,6 @@
 # Escalation: ADR-049 tier resolver selects mounts the server cannot use
 
-**Status** (triaged 2026-12-15 against `specs/theorem.md`, from this file's own text; not re-verified against code): **open** — the shipped defect was fixed in this file; its two design questions remain against ADR-049 (Proposed). Clauses: Π, and (D) through `I-CP-Move`.
+**Status** (triaged 2026-12-15 against `specs/theorem.md`, from this file's own text; not re-verified against code): **open for enforcement only** — the shipped defect was fixed in this file, and both design questions were decided in ADR-049 rev 7 (accepted 2026-12-15): Q2, tier paths must lie on persistent storage, is a clause (D) requirement; Q1, inventory and mark. Neither decision is built yet. Clauses: (D), Π.
 
 **Date:** 2026-12-12
 **From:** implementer (CI unblock for the enforcement-parity programme)

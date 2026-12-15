@@ -1,7 +1,10 @@
 # ADR-048: Slab-EC compactor — amortise EC fan-out across writes
 
-**Status**: Proposed (rev 2, 2026-12-15 — chunk location moved out of
-compositions; see "Rev 2" below). Adversary gate-1 still owed.
+**Status**: Accepted (2026-12-15) at rev 2 — chunk location moved out of
+compositions; see "Rev 2" below. Rev 1 was measured correctness-neutral
+on the hot path (`specs/performance/2026-05-31-local-slab-ec.md`: median
+Δ −0.01 %, 0/30 cells beyond ±10 %). Whether the code follows rev 1 or
+rev 2 is not checked here. Adversary gate-1 on the rev-2 changes is still required before they are implemented; acceptance settles the design, not its enforcement.
 **Date**: 2026-05-31.
 **Deciders**: Architect + domain expert.
 **Adversarial review**: pending; required before implementation (Phase 5

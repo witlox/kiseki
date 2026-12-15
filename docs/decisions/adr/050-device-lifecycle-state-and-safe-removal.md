@@ -1,7 +1,8 @@
 # ADR-050: Device lifecycle state + chunk accounting for safe removal (I-D5)
 
-**Status**: Proposed (rev 2, 2026-12-15 — adopts I-D2's lifecycle; open
-questions 1–3 answered. See "Rev 2" below). Adversary gate-1 still owed.
+**Status**: Accepted (2026-12-15) at rev 2 — adopts I-D2's lifecycle; open
+questions 1–3 answered (see "Rev 2" below). It is the construction for
+Confirmed `I-D5`, which has none otherwise. Adversary gate-1 on the rev-2 changes is still required before they are implemented; acceptance settles the design, not its enforcement.
 **Date**: 2026-12-11.
 **Deciders**: Architect. Adversarial review required before implementation.
 **Context**: ADR-024 (device management + capacity thresholds), ADR-048

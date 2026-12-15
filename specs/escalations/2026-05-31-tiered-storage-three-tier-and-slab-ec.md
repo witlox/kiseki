@@ -1,6 +1,6 @@
 # Escalation: Tiered storage — three-tier durability + slab-EC compactor
 
-**Status**: Open — drives ADR-024 / ADR-030 / ADR-045 amendments and new ADR-048.
+**Status**: ~~Open — drives ADR-024 / ADR-030 / ADR-045 amendments and new ADR-048.~~ **Closed** (triaged 2026-12-15): ADR-048 was written and is Accepted at rev 2, and ADR-045 is Accepted with its 2026-05-31 three-tier amendment. Enforcement of either is not asserted here.
 **Date**: 2026-05-31
 **Raised by**: Architect, after GCP n=6 perf measurement (2026-05-30) and structural review.
 **Crosses**: ADR-024 (device management), ADR-030 (small-file placement),

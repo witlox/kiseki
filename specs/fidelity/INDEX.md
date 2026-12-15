@@ -14,7 +14,7 @@
 > | | Value | Source |
 > |---|---|---|
 > | Production crates | **22** (+2 test-only: `kiseki-acceptance`, `kiseki-profile`) | 24 `crates/*/Cargo.toml` |
-> | ADRs | **52** — 45 Accepted, 6 Proposed, 1 Rejected (ADR-046) — re-measured 2026-12-15 after ADR-025 and ADR-047 were accepted | `specs/architecture/adr/` |
+> | ADRs | **52** — 51 Accepted, 0 Proposed, 1 Rejected (ADR-046) — re-measured 2026-12-15 after every Proposed ADR was settled | `specs/architecture/adr/` |
 > | Invariants | **211** across **22** families | `grep -cE '^\| *I-[A-Za-z]' specs/invariants.md`; families = distinct `I-<prefix>` |
 > | Invariant roles under the theorem | **127** safety lemmas · **23** progress · **9** corollaries · **52** policy obligations = 211 (2026-12-15) | `specs/theorem.md` §5 lemma index; each ID exactly once |
 > | Verified production fns | **153** across the 24 units | sum of `selected[]` over `verification/receipts/*.json` |
@@ -122,7 +122,8 @@
 > **Modules 6-14 are not equal in standing to 1-5.** `TierQuotaAccounting`,
 > `SlabCompactorTiering` and `DeviceInventoryBudgets` (added 2026-12-14,
 > `e120fab0`) prove the `I-TQ` / `I-SE` / `I-DI` rules as *specified*. Their
-> owning ADRs (045, 048, 049) are all `Proposed` and no Anneal unit binds
+> owning ADRs (045, 048, 049) were `Proposed` until 2026-12-15 (now
+> Accepted, not built) and no Anneal unit binds
 > them to production Rust, so they are Specified-and-Proven and never
 > Enforced. `DeviceInventoryBudgets` additionally models capacities as
 > `Nat`, which cannot capture the Float64 non-associativity that `I-DI10`

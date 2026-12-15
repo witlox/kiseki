@@ -1,8 +1,9 @@
 # ADR-051: Chunk → namespace attribution so retention holds veto GC (I-C2b)
 
-**Status**: Proposed (rev 2, 2026-12-15 — attribution is recorded at
+**Status**: Accepted (2026-12-15) at rev 2 — attribution is recorded at
 release, not derived; interim enforcement chosen; open questions 1, 3 and
-4 answered. See "Rev 2" below). Adversary gate-1 still owed.
+4 answered (see "Rev 2" below). It is the construction for Confirmed
+`I-C2b`, which has none otherwise. Adversary gate-1 on the rev-2 changes is still required before they are implemented; acceptance settles the design, not its enforcement.
 **Date**: 2026-12-11.
 **Deciders**: Architect. Adversarial review required before implementation.
 **Context**: ADR-028 (external tenant KMS), ADR-040 (persistent metadata

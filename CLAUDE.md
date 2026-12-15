@@ -2,7 +2,7 @@
 
 Distributed storage system for HPC/AI workloads. 22 production Rust
 crates (+ 2 test-only crates: `kiseki-acceptance`, `kiseki-profile`),
-52 ADRs (45 Accepted, 6 Proposed, 1 Rejected — ADR-046; ADR-025 and ADR-047 accepted 2026-12-15), 211
+52 ADRs (51 Accepted, 0 Proposed, 1 Rejected — ADR-046; the last eight Proposed ADRs were settled against `specs/theorem.md` 2026-12-15, all accepted, five after amendment), 211
 invariants across 22 families (counts re-measured 2026-12-14 after promoting 26 ADR-only IDs; other counts 2026-12-13).
 
 Formal verification (`verification/`, `make verify-lean`): 24 in-place
@@ -29,8 +29,10 @@ names.
 
 Modules 6-14 are **weaker evidence than modules 1-5** and say so in their own
 headers: no Anneal unit binds any of them to production Rust, and modules 6-8
-additionally rest on ADRs (045, 048, 049) that are all `Proposed`. They prove
-the specified rules only — Specified-and-Proven, never Enforced.
+additionally rest on ADRs (045, 048, 049) that were `Proposed` until
+2026-12-15 and are now Accepted — accepted, not built: 048 at a rev 2 that
+changes the design its module models. They prove the specified rules only —
+Specified-and-Proven, never Enforced.
 
 The attribution gate was also fixed that day. It read `cells[3]` for every
 README row, which is the claims column for a 24-unit row but the **trailing
