@@ -2,8 +2,24 @@
 
 The native client (`kiseki-client`) includes a two-tier read-only cache
 of decrypted plaintext chunks. The cache is a performance feature, not a
-correctness mechanism -- it is ephemeral and wiped on process restart or
-extended disconnect.
+correctness mechanism: by theorem corollary C1 it is disposable and can
+be rebuilt from the shard's truth ([The Correctness Theorem](theorem.md)).
+
+Its confidentiality is a different matter. Corollary C2 says
+crypto-shred holds for caches **only because** I-CC12 wipes them within
+the shred bound. On the shipped client the wipe triggers are specified,
+not wired:
+
+| Trigger | Specified | Shipped |
+|---|---|---|
+| Crypto-shred detected (I-CC12) | Wipe L1 and L2 | `check_key_health_and_wipe` is called only by tests |
+| Disconnect beyond `max_disconnect_seconds` (I-CC6) | Wipe L1 and L2 | `DisconnectDetector` has no production caller; there is no heartbeat RPC |
+| Explicit close | Wipe | `kiseki_close` (C FFI) and Python `close()`/`wipe()` call `wipe()` |
+| Process start (I-CC8) | Scrub orphaned pools | `scrub.rs` has no caller and no `kiseki-cache-scrub` binary exists; a new process creates a fresh pool, and a pool left without `wipe()` stays on disk |
+
+Separately, `kiseki-client cache --wipe` wipes a freshly created empty
+pool rather than existing ones, according to auditors (not re-verified;
+[escalation](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md) §2).
 
 ---
 
@@ -27,7 +43,7 @@ extended disconnect.
 │                 │ miss                      │
 │                 ▼                           │
 │         Fetch from canonical               │
-│         (verify by ChunkId SHA-256)        │
+│         (content-addressed by ChunkId)     │
 └────────────────────────────────────────────┘
 ```
 
@@ -68,7 +84,9 @@ kiseki-client stage --dataset /path/to/data
 ```
 
 1. Takes a namespace path and recursively enumerates compositions
-2. Fetches and verifies all chunks from canonical (SHA-256 match)
+2. Fetches all chunks from canonical (I-CC1 requires content-address
+   verification; chunk IDs are BLAKE3 by default, SHA-256 with
+   `KISEKI_CHUNK_HASH=sha256`)
 3. Stores chunks in L2 with pinned retention
 4. Produces a manifest file listing staged compositions and chunk IDs
 
@@ -102,6 +120,12 @@ chunk remains correct indefinitely absent crypto-shred.
 
 ## Crypto-shred detection
 
+> **Specified, not wired.** This section and the next describe I-CC12
+> and I-CC6. The predicates exist (`client_cache_kernel.rs`,
+> `policy.rs`) but no production code calls them; see the table at the
+> top of this page. Crypto-shred itself also has no production caller
+> ([escalation](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md) #6).
+
 On crypto-shred (tenant KEK destruction), all cached plaintext must be
 wiped (I-CC12):
 
@@ -118,12 +142,11 @@ Maximum detection latency: `min(key_health_interval, max_disconnect_seconds)`.
 
 ## Disconnect handling
 
-If the client loses connectivity to all canonical endpoints for longer
-than `max_disconnect_seconds` (default 300s), the entire cache (L1 + L2)
-is wiped (I-CC6).
-
-A background heartbeat RPC (every 60s) maintains the `last_successful_rpc`
-timestamp for disconnect detection.
+Specified (I-CC6): if the client loses connectivity to all canonical
+endpoints for longer than `max_disconnect_seconds` (default 300s), the
+entire cache (L1 + L2) is wiped, with a background heartbeat RPC (every
+60s) maintaining the `last_successful_rpc` timestamp. Neither the
+heartbeat nor the disconnect check is wired in the shipped client.
 
 ---
 
@@ -145,13 +168,13 @@ Any local cache error bypasses to canonical unconditionally (I-CC7):
 | I-CC2 | Cached plaintext is zeroized before deallocation, eviction, or cache wipe |
 | I-CC3 | File-to-chunk metadata served from cache only within TTL (default 5s) |
 | I-CC5 | Metadata TTL is the upper bound on read staleness |
-| I-CC6 | Disconnect beyond threshold triggers full cache wipe |
+| I-CC6 | Disconnect beyond threshold triggers full cache wipe (not wired) |
 | I-CC7 | Any cache error bypasses to canonical unconditionally |
-| I-CC8 | Cache is ephemeral; wiped on process start (or adopted via pool handoff) |
+| I-CC8 | Cache is ephemeral; wiped on process start (or adopted via pool handoff). Orphan scrubbing is not wired |
 | I-CC9 | Unreachable cache policy falls back to conservative defaults |
 | I-CC10 | Cache policy changes apply to new sessions only |
 | I-CC11 | Staged chunks are a point-in-time snapshot; re-stage to pick up updates |
-| I-CC12 | Crypto-shred triggers immediate cache wipe with zeroize |
+| I-CC12 | Crypto-shred triggers immediate cache wipe with zeroize (not wired) |
 | I-CC13 | L2 entries protected by CRC32 checksum trailer |
 
 ---
@@ -171,7 +194,11 @@ Any local cache error bypasses to canonical unconditionally (I-CC7):
 
 Cache read admission (`I-CC1`), metadata TTL freshness (`I-CC3`, `I-CC5`),
 disconnect and crypto-shred wipe triggers (`I-CC6`, `I-CC12`), compliance
-`CacheMode` overrides (`I-CC10`), and staging bounds are formally verified
-on `crates/kiseki-client/src/client_cache_kernel.rs` via
+`CacheMode` overrides (`I-CC10`), and staging bounds are proven as kernel
+functions in `crates/kiseki-client/src/client_cache_kernel.rs` via
 `inplace_client_cache_kernel` — see
-[Formal Verification (Lean 4)](formal-verification.md).
+[Formal Verification (Lean 4)](formal-verification.md). The proof covers
+the predicates, not their use: `disconnect_requires_cache_wipe` and
+`key_health_requires_cache_wipe` are reached only through
+`DisconnectDetector` and `check_key_health_and_wipe`, neither of which
+has a production caller.

@@ -1,0 +1,91 @@
+# Shipped behaviour that violates the theorem, hidden by the docs
+
+**Status** (2026-12-15): **open** — code defects; none fixed. The docs are
+being corrected to describe shipped behaviour with warnings, so they stop
+hiding these. That is disclosure, not a fix.
+
+**Date:** 2026-12-15
+**From:** auditor (docs staleness audit — four read-only auditors over
+`docs/guide`, `docs/api`, `docs/admin`, `docs/operations`,
+`docs/architecture`, `docs/security`, `docs/performance`)
+**To:** architect, implementer
+**Severity:** eleven defects **verified against source** by the orchestrator
+(§1), seven of them against safety clauses of `specs/theorem.md`. Further
+defects reported by the auditors and **not re-verified** (§2).
+
+## Why this is an escalation and not a doc fix
+
+The audit was asked to find stale docs. For these items the docs describe
+the specified behaviour and the code is what falls short. Rewriting the docs
+to match the code would publish defects as features; fixing the code is out
+of scope for a docs pass. None of these was recorded in `specs/escalations/`
+before this file (searched for `fallback_tenant`, `resolve_tenant`,
+`FILE_SYNC`, `op_commit`, `connect_plaintext`, `ops_maintenance`; no hits).
+Defects already tracked elsewhere are listed in §3, not duplicated.
+
+## 1. Verified (source read 2026-12-15)
+
+| # | Defect | Clause | Evidence |
+|---|---|---|---|
+| 1 | **S3 authentication is not enforced.** The router gets an empty key store; the only SigV4-verifying function is dead code; every handler acts as the bootstrap tenant | (N) | `runtime.rs:2710` `AccessKeyStore::new()`; `s3_server.rs:88-89` `resolve_tenant` is `#[allow(dead_code)] // wired when per-request auth middleware is added`; 26 uses of `fallback_tenant` |
+| 2 | **NFSv4 acknowledges buffered data as stable.** WRITE buffers in memory and replies `FILE_SYNC`; COMMIT is a no-op; data is flushed only on CLOSE | (D) | `nfs4_server.rs:1193-1198`; `:2504-2532` ("#50 fix: COMMIT is a no-op for the flush path") |
+| 3 | **Raft runs over plaintext, unauthenticated TCP.** | (N); and Ax-F1 ("no Byzantine behaviour on consensus paths") has nothing behind it — any host that reaches the port can speak Raft | `raft_shard_store.rs:454-456`: "TLS is not plumbed into kiseki-log's transport yet (the Raft network uses plaintext `TcpNetworkFactory::new`)". The auditor reports the key-manager and audit Raft stores are the same (not re-verified) |
+| 4 | **The audit log is in memory.** It is lost on every restart | (A): `𝒜` must satisfy (D) | `runtime.rs:1199-1204`, logged as "audit log: in-memory" |
+| 5 | **The key manager is bootstrapped with a fixed key**, per node, not Raft-backed | (N) via Ax-C / `I-K7` if the key is a constant; (D) via G16 | `runtime.rs:3234-3238` (comment: "Current key manager is bootstrapped with a fixed key; production requires the Raft-backed OpenRaftKeyStore"). **The key's value was not traced** — confirm whether it is a constant before rating |
+| 6 | **Crypto-shred has no production caller** | (N)'s shred line; C2 | `shred_tenant` and `check_shred_allowed` (`kiseki-crypto/src/shred.rs:21`, `:56`) are called only from that file's tests |
+| 7 | **Certificate revocation is not applied.** `KISEKI_CRL_PATH` is parsed and ignored | (N): a revoked principal keeps access | `server_config_with_crl` has no caller outside its own module (only test comments mention it) |
+| 8 | **Backups capture no shards** on either path | not a clause — operator expectation; Π | `admin_grpc.rs:62` `EmptyShardProvider`; `web/admin_extra.rs:3308` `create_snapshot(&[])` |
+| 9 | **The runtime integrity monitor is unwired** | Π (`I-O7`) | `check_integrity`, `disable_core_dumps`, `lock_memory_pages` have no caller outside `integrity.rs` and acceptance steps |
+| 10 | **ControlService admin check is bypassable.** `extract_role` trusts the caller-supplied metadata key `x-kiseki-role` and, when it is absent, returns `ClusterAdmin` ("dev mode, assume admin"). Nothing sets the key from the certificate, though the doc comment says an interceptor does. ControlService is served on the data-path port | (N), and `I-T4` (cluster-admin access requires tenant approval) | `kiseki-control/src/grpc/authz.rs:39-55`; no other occurrence of `x-kiseki-role` in `crates/`; mounted at `runtime.rs:3276` |
+| 11 | **`kiseki-admin` cannot authenticate.** It sends no `Authorization` header and reads no token, while every route it calls requires one (401 without a header, 503 if `KISEKI_ADMIN_TOKEN` is unset). The operator CLI works only with `KISEKI_ADMIN_AUTH_DISABLED=true` — which is how operators are pushed to open the admin tier | (N) once auth is disabled to make the CLI work | `kiseki_admin.rs:97-140` send no header (the only matches for `authorization` are an error comment at `:54` and tests at `:2844`, `:2851`); gate at `web/auth.rs:195-215` |
+
+### Note on #2
+
+The #50 fix (avoid a flush per `fio --direct=1` COMMIT) is a performance
+fix. A (D)-conformant version must reply `UNSTABLE` from WRITE and make
+COMMIT durable, as NFSv3 does. It cannot keep `FILE_SYNC` while
+buffering. `docs/operations/durability.md:410` additionally claims NFS
+COMMIT reaches `gateway.fsync_pending()`; its only call site is
+`native/server.rs:956`.
+
+## 2. Reported by the auditors, not re-verified here
+
+| Defect | Clause | Auditor's evidence |
+|---|---|---|
+| NFSv4 SETATTR replies OK and applies nothing (chmod, chown, truncate) | (D)/(R) | `nfs4_server.rs:2275-2305` |
+| NFSv4 LOCKU/LOCKT return `NFS4ERR_OP_ILLEGAL` — a lock can be taken, never released | (P) | `nfs4_server.rs:436-489` |
+| The FUSE client ships plaintext over a plaintext native transport; client-side encryption (`domain-model.md` §6) is unbuilt. Two auditors independently | (N) against the A-E4 network observer | `kiseki_client.rs:394`; `remote_http.rs:31-34` |
+| Remote `fsync_pending` is the trait default `Ok(())`; no override in `native_remote.rs`, `remote_http.rs` or `remote_nfs/v4.rs` (re-verified by the admin auditor; the only override is `mem_gateway.rs:1689`) | (R)'s POSIX floor; (D) | `kiseki-gateway/src/ops.rs:257-259` |
+| NFSv3 COMMIT flushes the gateway write buffer but never calls `fsync_pending()`, so neither NFS version drains the group-commit windows on fsync. Two auditors independently | (D), (R)'s POSIX floor | `nfs3_server.rs:999-1008`; the only production `fsync_pending()` caller is `native/server.rs:956` |
+| No shipped client calls the native `GatewayDataService` `Fsync` RPC, so that one production fsync path has no caller | (D) | found while editing `docs/guide`; not traced |
+| NFSv3 SETATTR applies mode only; chown, truncate and utimes are dropped with an OK reply | (D)/(R) | `nfs3_server.rs:585-627` |
+| `/ui/api/ops/{maintenance,backup,scrub}` log an event and return ok. Two auditors independently | operator safety; maintenance does not freeze writes | `web/api.rs:471-504` |
+| Device evacuation records progress and moves no data; SMART auto-evacuation has no caller | (D) once a device is removed | `storage_admin.rs:668-711`; `kiseki-chunk/src/device.rs:180` |
+| Every `TenantKmsProvider`, `InternalProvider` included, is constructed only in tests; KMIP/PKCS#11 do not exist | — | provider `::new` call sites |
+| NFS can silently drop TLS: the TLS config is built with `.ok()?` after the posture gate has passed on `cfg.tls.is_some()`, so an unreadable bundle yields `nfs_tls = None`. What `nfs_server` then does was **not traced** | (N) | `runtime.rs:2823`, `:2872-2881` |
+| No RPCSEC_GSS (Kerberos) | — | `kiseki-gateway/tests/rpcsec_gss.rs:6-11` |
+| Capacity and Raft metrics registered but never updated, so the documented alerts cannot fire | Π | per-field grep of `ServerMetrics` |
+| `kiseki-client cache --wipe` wipes a fresh empty pool, never existing ones | (N) via `I-CC12` if relied on | `kiseki_client.rs:646-675` |
+| `cluster_max_files` estimator sums across nodes with no replication divisor: overstates N× under RF=N | Π | `web/admin_extra.rs:1731` |
+| `KISEKI_CHUNK_FLUSH_INTERVAL_MS=0` reaches `tokio::time::interval(0)`, which panics | (P) | `runtime.rs:1332-1338` (not run) |
+
+## 3. Already tracked elsewhere (not duplicated)
+
+- Retention holds do not block GC (`I-C2b`) — `2026-12-11-proven-rules-not-enforced.md` B2; ADR-051 accepted, unbuilt.
+- `RemoveDevice` deletes a device holding live chunks (`I-D5`) — same file, B1; ADR-050 accepted, unbuilt.
+- Learners promoted with no catch-up gate (`I-SF3`) — same file, B4.
+- Gateway decrypt cache not wiped after shred — `2026-12-13-comments-that-claim-wiring-that-does-not-exist.md` §1 (ADR-057 R4).
+- Shipped pruning violates amended `I-L4` — `2026-12-14-a-node-joining-a-pruned-shard-halts-permanently.md`.
+- Tier data on the container's writable layer — `2026-12-12-adr049-tier-resolver-picks-unusable-mounts.md`; ADR-049 rev 7.
+- `KISEKI_RAFT_FLUSH_INTERVAL_MS` inert on multi-node — `2026-12-14-raft-flush-interval-is-inert-in-multi-node.md`.
+- RF=N: aggregate throughput independent of node count — `2026-12-13-cluster-idle-under-full-load-rf-n.md`.
+
+## Asks
+
+1. **Architect:** confirm #1–#7 and #10 as violations of the clauses named, and
+   order them against the open enforcement work. #1, #2, #3 and #10 are each
+   reachable by an unauthenticated network peer or an ordinary crash.
+2. **Implementer:** confirm #5's key value; re-verify §2 before acting.
+3. **Until fixed**, the docs carry warnings: do not expose the S3 port or
+   the Raft ports to untrusted networks; NFSv4 data is durable only after
+   CLOSE; audit records do not survive a restart; backups capture nothing.

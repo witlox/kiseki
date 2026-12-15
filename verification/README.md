@@ -3,9 +3,13 @@
 This directory contains Kiseki's machine-checked formal verification suite combining:
 
 1. **24 In-Place Rust MIR Verification Units** built with Google's [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`), capturing compiled MIR directly from **153 live production functions** under `crates/` and replaying total-correctness proofs inside a standalone, sandboxed Lean 4.35.0 kernel (`linux_bwrap`, ExecSeal Tier 1) with **zero duplicated `.rs` files** in `verification/`.
-2. **5 Mechanized Lean 4 Distributed Protocol & Crash-Recovery Modules** (`verification/protocols/`) proving **24 state-machine and crash-recovery theorems** across quorum intersection, decoupled write durability, out-of-order chunk refcount convergence, block-journal mid-apply crash recovery, per-shard hydrator compaction-gap safety, and dynamic shard split/merge/drain protocols — independently replayed through `leanexport` + `nanoda_bin`.
+2. **14 Mechanized Lean 4 Distributed Protocol & Crash-Recovery Modules** (`verification/protocols/`) proving **93 state-machine and crash-recovery theorems** across quorum intersection, decoupled write durability, out-of-order chunk refcount convergence, block-journal mid-apply crash recovery, per-shard hydrator compaction-gap safety, and dynamic shard split/merge/drain protocols — independently replayed through `leanexport` + `nanoda_bin`.
 
-Together, the suite touches **all 19 invariant families** listed in [`specs/architecture/enforcement-map.md`](../specs/architecture/enforcement-map.md) (§"Invariant Family"), in the sense that each family has at least one invariant ID named by a unit's `Spec.lean` or its target kernel `.rs`. That is a *per-family* claim, not a per-invariant one: of the 185 invariants defined in [`specs/invariants.md`](../specs/invariants.md), the 24 units and 5 protocol modules between them name **136** (counted 2026-12-13 over every `Spec.lean`, every target kernel `.rs`, and `protocols/*.lean`). See [Claimed but not proven](#claimed-but-not-proven) for the IDs this file used to claim and no longer does. For the full architectural overview, spec-first methodology, memory/FFI contracts, and trust boundary documentation, see [`docs/architecture/formal-verification.md`](../docs/architecture/formal-verification.md).
+Together, the suite touches **22 of the 22 invariant families** listed in [`specs/invariants.md`](../specs/invariants.md), in the sense that each family has at least one invariant ID named by a unit's `Spec.lean`, its target kernel `.rs`, or a protocol module. That is a *per-family* claim, not a per-invariant one.
+
+> **Recount pending (2026-12-14).** Three families — `I-TQ` (ADR-045), `I-SE` (ADR-048) and `I-DI` (ADR-049) — were promoted into `specs/invariants.md` on 2026-12-14, taking the catalogue from 185 invariants / 19 families to **211 / 22**. Protocol modules 6-8, added the same day, give each of the three at least one named ID, so the per-family figure is restored to complete — but **by the weakest available means**: all three owning ADRs are `Proposed` and none of the three modules is bound to production Rust by an Anneal unit. **Per-invariant coverage, re-measured 2026-12-14 after modules 9-14: 202 of the 211 invariants are named by some Lean file** — a protocol module or a unit's `Spec.lean`. It was **151 of 211** that morning; the 60-invariant hole is down to 9, each of which is listed with its reason under "Invariants deliberately not mechanized" below.
+
+Read that number for exactly what it measures: an invariant is "named" when a `.lean` file references its ID. It is a *claim-attribution* figure, gated by `verification/invariant-attribution.py` (**228 claims supported, 0 unsupported, 0 allowlisted** across 38 rows). It is **not** an enforcement figure and not a per-invariant proof-depth figure: for the 14 protocol modules the haystack is the module's own file, so those claims are self-witnessing, and none of modules 6-14 is bound to production Rust at all. See [Claimed but not proven](#claimed-but-not-proven) for the IDs this file used to claim and no longer does. For the full architectural overview, spec-first methodology, memory/FFI contracts, and trust boundary documentation, see [`docs/architecture/formal-verification.md`](../docs/architecture/formal-verification.md).
 
 ---
 
@@ -182,6 +186,65 @@ Multi-node Raft message interleavings, out-of-order RPC arrivals, and mid-flush 
 | 3 | `protocols/BlockJournalCrash.lean` | **`I-C8`**, **`ADR-029`** | `applyOp_idempotent`, `crash_mid_apply_recovery_exact` (crashing after any partial bitmap flush `k` and wiping volatile memory recovers the exact target bitmap and free-list complement), `replay_batch_idempotent` |
 | 4 | `protocols/HydratorCompactionGap.lean` | **`I-CP1`**, **`I-CP4`**, **`I-CP5`**, **`I-CP5b`**, **`I-CP6`**, **`I-V1`**, **`I-V2`**, **`I-X3`**, **`ADR-040`** | `empty_read_deltas_never_false_halts` (`I-CP5b`), `positive_gap_evidence_halts` (`I-CP5`), `batch_commit_preserves_replay_prefix`, `halt_noninterference_across_shards` (`I-CP4`), `transient_retry_bounded_and_promotes` (`I-CP6`) |
 | 5 | `protocols/TopologyDrainAndMerge.lean` | **`I-N3`**, **`I-N5`**, **`I-L14`**, **`I-L15`**, **`I-O1`**, **`I-SF3`**, **`I-SF5`**, **`I-SF6`**, **`I-PN5`**, **`I-PN9`** | `stepMigration_preserves_rf_floor`, `eviction_implies_all_shards_replaced_and_at_rf`, `split_range_exact_partition`, `mergeDeltasByHlc_preserves_sorted`, `inline_redb_gc_preserves_all_live_deltas`, `topology_event_or_lag_always_evicts_affected_layout` |
+| 6 | `protocols/TierQuotaAccounting.lean` | **`I-TQ1`**, **`I-TQ2`**, **`I-TQ3`**, **`I-TQ4`**, **`ADR-045`** | `placement_determined_by_policy_and_hint`, `charge_increases_total_by_exactly` (conservation across spill), `charge_leaves_others_untouched` (the "exactly one counter" of `I-TQ2`), `full_delete_leaves_no_residue` |
+| 7 | `protocols/SlabCompactorTiering.lean` | **`I-SE1`**, **`I-SE2`**, **`I-SE3`**, **`I-SE4`**, **`I-SE5`**, **`I-SE6`**, **`ADR-048`** | `cold_flip_implies_slab_durable` (`I-SE1`), `cold_flip_implies_hot_durable` (`I-SE2`, preserves `I-CS1`), `evict_implies_cold_and_durable` (`I-SE4`), `slab_deletable_head_unreferenced` (`I-SE3`) |
+| 8 | `protocols/DeviceInventoryBudgets.lean` | **`I-DI2`**, **`I-DI4`**, **`I-DI6`**, **`I-DI7`**, **`I-DI8`**, **`I-DI9`**, **`I-DI10`**, **`I-DI11`**, **`I-DI12`**, **`ADR-049`** | `admissible_implies_fits` (`I-DI8`), `gate_admits_implies_head_fits` (`I-DI9` Strict apply gate), `canonical_sum_is_order_insensitive` (`I-DI10`, exact-arithmetic skeleton only — see below), `interval_independent_of_store_count` (`I-DI11`), `idle_stores_cost_no_fsyncs` (`I-DI12`) |
+| 9 | `protocols/KeyEnvelopeSeparation.lean` | **`I-K1`**, **`I-K2`**, **`I-K3`**, **`I-K4`**, **`I-K7`**, **`I-K8`**, **`I-K17`**, **`I-K19`**, **`I-L7`**, **`I-T3`**, **`I-CC2`**, **`I-X1`**, **`ADR-002`** | `plaintext_never_persists` + `persisted_is_sealed_and_authenticated` (`I-K1`/`I-K7`), `internal_wire_never_carries_plaintext` (`I-K2`, over the `isInternal` predicate) with `client_edge_carries_plaintext_by_design` recording the `I-PN3` exemption, `splice_into_other_envelope_fails` (`I-K17` AAD binding), `compaction_carries_payload_opaquely` (`I-L7`), `enforcement_is_payload_independent` (`I-K4`), `tenant_cannot_read_other_tenant_keys` (`I-T3`/`I-K19`), `emitted_log_has_no_key_material` (`I-K8`, over list membership), `release_zeroizes` (`I-CC2`), `composition_has_exactly_one_tenant` (`I-X1`) |
+| 10 | `protocols/NativeGatewaySemantics.lean` | **`I-NG3`**, **`I-NG4`**, **`I-NG6a`**, **`I-NG6b`**, **`I-NG7`**, **`I-NG8`**, **`I-NG10`**, **`I-NG13`**, **`I-NG15`**, **`I-NG20`**, **`I-NG23`**, **`I-NG25`**, **`ADR-042`** | `unfsynced_write_not_visible` + `follower_behind_own_fsync_routes_to_leader` (`I-NG3`), `cross_shard_rename_is_exdev` (`I-NG4`), `posix_handle_pinned_to_open_time_mode` (`I-NG6b`), `object_read_independent_of_later_flip` (`I-NG6a`), `both_redirects_fall_back_to_proxy` (`I-NG8`), `every_topology_event_strictly_increases_version` (`I-NG13`), `handle_token_invalid_as_dek_ticket` (`I-NG15` key-domain separation), `topology_leaks_no_foreign_shard` (`I-NG20`, over list membership), `concurrent_acquire_is_rejected` (`I-NG10`), `no_app_data_without_attestation_first` (`I-NG25` — a trace property; `closed` absorption is what a per-frame check cannot give) |
+| 11 | `protocols/AdvisoryIsolation.lean` | **`I-WA2`**, **`I-WA3`**, **`I-WA4`**, **`I-WA9`**, **`I-WA11`** | `advisory_failure_never_blocks` / `never_delays` / `never_reorders` (`I-WA2`, each stated as independence across two arbitrary health states), `workflow_has_exactly_one_workload` + `invalid_cert_denies_every_operation` (`I-WA3`, over the whole op type — stream TLS is necessary, not sufficient), `reregistration_is_rejected` (`I-WA4`), `hint_overridden_on_retention_hold` (`I-WA9`), `admitted_request_has_only_admissible_fields` (`I-WA11`, over list membership) |
+| 12 | `protocols/BootOrderAndPlacement.lean` | **`I-DI1`**, **`I-DI3`**, **`I-DI5`**, **`I-DI13`**, **`I-CP-Move`**, **`I-SF8`**, **`ADR-049`**, **`ADR-030`** | `freshness_bound_is_refresh_plus_tolerance` (`I-DI1`, 60 s + 30 s), `boot_opening_catalog_store_first_is_rejected` (`I-DI3`, a trace property) + `raft_log_is_exempt_from_boot_order` (ADR-049 §D9), `strict_without_matching_device_fails_to_start` (`I-DI5`), `distinct_derivations_stay_distinguishable` (`I-DI13`), `cannot_move_while_prior_path_nonempty` (`I-CP-Move`), `no_metadata_device_raises_persistent_error` + `over_hard_limit_refuses_inline_writes` (`I-SF8`) |
+| 13 | `protocols/CompositionOverlayAndCache.lean` | **`I-CP2`**, **`I-CP9`**, **`I-CC8`**, **`I-L9`**, **`I-O8`**, **`I-PN2`**, **`ADR-040`** | `read_after_write_sees_the_write` (`I-CP9` — the read-after-write race the overlay ordering exists to prevent), `double_spawn_for_same_shard_refused` + `distinct_shard_registers_successfully` (`I-CP2`, the per-shard not per-node correction), `scrub_wipes_every_orphan` (`I-CC8`), `threshold_changes_apply_prospectively_only` (`I-L9`), `writable_shared_mmap_is_enotsup` (`I-O8`), `ds_crash_recovery_is_a_noop` (`I-PN2`) |
+| 14 | `protocols/AuditOrderingAndAvailability.lean` | **`I-A6`**, **`I-N6`**, **`I-T4c`**, **`I-T7`**, **`I-CS3`**, **`I-O9`**, **`I-K12`**, **`I-K18`**, **`I-D1`**, **`ADR-035`** | `raft_sequence_is_a_total_order`, `hlc_breaks_ties_on_logical_counter` (`I-T7`), `no_cross_site_raft` (`I-CS3`, stated as a refutation), `multi_endpoint_survives_one_failure` (`I-O9`), `key_manager_outage_blocks_all_chunk_writes` (`I-K12`), `activation_is_all_or_nothing` (`I-K18`), `every_node_transition_is_audited` (`I-N6`, over the whole transition type), `audit_routing_never_crosses_tenants` (`I-T4c`) |
+
+> **Modules 6-8 are weaker evidence than modules 1-5, by construction.** They
+> were added 2026-12-14 when the `I-TQ`, `I-SE` and `I-DI` families were
+> promoted into `specs/invariants.md` from ADR-045, ADR-048 and ADR-049 — all
+> three of which are **Proposed**, not Accepted. No Anneal MIR unit binds any
+> of these modules to production Rust, so they prove the *specified* rules and
+> nothing about shipped behaviour. Treat them as Specified-and-Proven, never
+> as Enforced.
+>
+> Two specific limits worth naming rather than discovering later:
+>
+> - `canonical_sum_is_order_insensitive` models capacities as `Nat`. `I-DI10`
+>   exists *because* Float64 addition is non-associative, so the theorem
+>   captures the exact-arithmetic skeleton and explicitly **not** the hazard
+>   the invariant defends against. Closing that needs a Float model.
+> - `I-SE5`'s determinism is modelled abstractly over an uninterpreted score
+>   function. (`I-DI1`, `I-DI3`, `I-DI5` and `I-DI13` were also listed here as
+>   unproved until module 12 landed later the same day; they are now covered
+>   by `BootOrderAndPlacement.lean`.)
+
+**Modules 9-14 carry the same caveat and exist to close a measured gap.** On
+2026-12-14, **60 of the 211 catalogued invariants were named by no Lean file
+at all** — not by a protocol module, not by any unit's `Spec.lean`. The
+concentration was `I-NG` (13), `I-K` (12), `I-O` and `I-WA` (5 each). Modules
+9-14 take the covered count to **202 of 211**. None of them is bound to
+production Rust by an Anneal unit, so every one is Specified-and-Proven and
+none is Enforced.
+
+### Invariants deliberately not mechanized
+
+The nine below are **not** an accidental remainder — each was examined and
+judged to have no state machine to prove. Recorded so the gap is a decision
+with a reason rather than a silent omission.
+
+| ID | Why no Lean theorem |
+|---|---|
+| `I-Auth2` | States that a second-stage auth is *optional*. An optionality statement has no behaviour to constrain. |
+| `I-FUSE-5` | A runtime thread-placement and naming requirement (`std::thread` named `kiseki-fuse-session`, not `spawn_blocking`). Observable only by inspecting a running process; belongs to a test, not a model. |
+| `I-FUSE-6` | A Rust trait-bound property (`Send + Sync + 'static`). The Rust compiler already proves it; a Lean restatement would assert it, not check it. |
+| `I-K11` | Explicitly a documentation claim — Kiseki "provides no system-side escrow". The content is the *absence* of a feature; there is nothing to verify. |
+| `I-K13` | A PKI configuration statement (per-tenant certs signed by the Cluster CA). Deployment topology, not an algorithm. |
+| `I-NG27` | An architectural layering statement (service contract split from transport binding). A claim about code organisation. |
+| `I-O3` | A trust-domain classification. Assigns a component to a domain; asserts no transition. |
+| `I-O4` | The invariant itself records the mechanism as "deferred to architect". There is no specified mechanism to model. |
+| `I-O7` | OS-level runtime integrity monitoring (ptrace, `/proc/pid/mem`, debugger attach, core dumps). Outside any model of Kiseki's own state. |
+
+Four of these (`I-FUSE-5`, `I-FUSE-6`, `I-K13`, `I-O7`) would be better served
+by a falsifiable test than by a proof, and `I-O4` cannot be served by either
+until its mechanism is specified. Do not read "202 of 211" as "9 proofs
+outstanding".
 
 ---
 
@@ -232,6 +295,15 @@ verification/
 │   ├── BlockJournalCrash.lean                     # Mid-apply redb journal crash recovery & idempotence (I-C8)
 │   ├── HydratorCompactionGap.lean                 # Atomic hydrator progression & no-false-halt (I-CP1..6, ADR-040)
 │   ├── TopologyDrainAndMerge.lean                 # Voter drain RF floor, split partition, HLC merge, bus lag (I-N3/5, I-L14/15, I-PN5/9)
+│   ├── TierQuotaAccounting.lean                   # Tier placement determinism & exactly-one-counter quota accounting (I-TQ1..4, ADR-045) [spec-only]
+│   ├── SlabCompactorTiering.lean                  # Durability-ordered hot/cold flips & whole-slab deletion (I-SE1..6, ADR-048) [spec-only]
+│   ├── DeviceInventoryBudgets.lean                # Budget admissibility, apply gate, per-store WAL bound (I-DI2/4/6..12, ADR-049) [spec-only]
+│   ├── KeyEnvelopeSeparation.lean                 # No plaintext at rest/on internal wire, AEAD-only, AAD splice resistance, key-group isolation (I-K1/2/3/4/7/8/17/19, I-L7, I-T3, I-CC2, I-X1) [spec-only]
+│   ├── NativeGatewaySemantics.lean                # fsync visibility, rename, crypto-flip scope, lease fencing, topology version, cxi attestation order (I-NG3/4/6a/6b/7/8/10/13/15/20/23/25) [spec-only]
+│   ├── AdvisoryIsolation.lean                     # Advisory/data-path isolation, per-op authz, client-id pinning, field vocabulary (I-WA2/3/4/9/11) [spec-only]
+│   ├── BootOrderAndPlacement.lean                 # Inventory freshness, no-fjall-before-policy, Strict start failure, path-move safety (I-DI1/3/5/13, I-CP-Move, I-SF8) [spec-only]
+│   ├── CompositionOverlayAndCache.lean            # Write-behind overlay ordering, hydrator-per-shard gate, cache ephemerality, mmap surface (I-CP2/9, I-CC8, I-L9, I-O8, I-PN2) [spec-only]
+│   ├── AuditOrderingAndAvailability.lean          # Audit record completeness, Raft/HLC ordering, endpoint failover, KMS validation atomicity (I-A6, I-N6, I-T4c, I-T7, I-CS3, I-O9, I-K12/18, I-D1) [spec-only]
 │   └── AllProtocols.lean                          # Umbrella entrypoint & #print axioms audit
 └── receipts/                                      # Machine-verifiable Anneal Receipt v3 JSON artifacts (24 files)
 ```
@@ -257,7 +329,7 @@ are honest; `make invariant-attribution` is what says that.
    cargo anneal setup
    ```
 
-### Run the Full Suite (24 MIR Units + Receipt Audit + 5 Protocol Proofs)
+### Run the Full Suite (24 MIR Units + Receipt Audit + 14 Protocol Proofs)
 
 ```bash
 make verify-lean

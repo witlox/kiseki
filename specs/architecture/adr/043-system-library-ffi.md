@@ -1,6 +1,6 @@
 # ADR-043: System Library FFI Policy
 
-**Status**: Proposed (rev 4 — gate-1 round-3 plan-specific findings closed; acceptance pending only on Open item B)
+**Status**: Accepted (2026-12-15). Rev 4 closed gate-1 rounds 1–3. Open item B no longer gates the ADR: it gates any claim of FIPS validation and the enabling of `kiseki-crypto`'s `fips` feature in a shipped build (see Open items). FIPS is opt-in and off by default, so the policy can stand while the evaluator reference is outstanding.
 **Date**: 2026-05-09 (rev 1); 2026-05-09 (rev 2 same day, post gate-1); 2026-05-09 (rev 3 same day, post gate-1 round 2); 2026-05-09 (rev 4 same day, post gate-1 round 3 / plan-specific)
 **Deciders**: Architect (this draft); Adversary gate-1 rounds 1, 2, and 3 all closed.
 
@@ -116,6 +116,26 @@ Active plans:
 
 Pre-existing pure-Rust paths (`fuser` 0.17 in `kiseki-client/src/fuse_daemon.rs`) remain in tree and CI-tested until the plan delivers a replacement that passes the existing `@integration` suite at parity. No big-bang removal.
 
+> **Stale as of 2026-12-14 — the transition this sentence describes has
+> already completed, and nothing recorded it.** `fuser` has **zero
+> occurrences in `Cargo.lock`**, so it is no longer in tree and cannot be
+> CI-tested. The paragraph above reads in the present tense as though the
+> dual-path period were still running; it is over. Two consequences the
+> project should not discover by accident:
+>
+> 1. **The §D5 review clock has fired.** Its trigger is keyed to `fuser`'s
+>    removal from `Cargo.lock`. That removal has happened, so the review is
+>    due now, not at some future date. Nothing has reported it because the
+>    trigger was never wired to anything that watches.
+> 2. **The rollback story named in §D4 is gone.** "Reversal cost = swap the
+>    crate pair" assumed a pure-Rust path still present to swap back to.
+>    With `fuser` absent, reverting the libfuse binding means reinstating a
+>    dependency, not switching between two that both build.
+>
+> Left as a factual correction rather than a decision change: whether the
+> removal was correct is a separate question from whether this ADR
+> described it accurately. It did not.
+
 **Review discipline**: even without a per-binding ADR, the implementation plan IS reviewed by adversary gate-1 (per `.claude/CLAUDE.md` Diamond workflow) BEFORE implementer phase 0. Skipping the per-binding ADR does not skip the adversary review — it relocates the review from "attack the ADR" to "attack the plan." Findings live in `specs/findings/` keyed on the plan basename and date: `YYYY-MM-DD-adv-gate1-<plan-base-name>-findings.md` (per the existing convention used for ADR findings). The review verifies the architect's answers to the checklist above; if any answer is plausibly **yes** but was answered **no**, the adversary requires a per-binding ADR before implementer phase 0.
 
 **Amendment-trigger rule**: material amendments to a reviewed plan (new phases, new dependencies, scope expansion, removal of acceptance criteria) trigger a gate-1 round-N+1 on the amended sections only. Cosmetic edits (typos, formatting, citation fixes) do not. The architect tags the commit message with `gate-1-amendment` so the review trigger is visible in `git log`.
@@ -183,7 +203,7 @@ The fuser-PR-only path was considered and rejected for reliability reasons, not 
 ## Open items (carry into the libfuse-swap implementation plan)
 
 - **A**: Confirm `libfuse3` LGPL-2.1 license is compatible with kiseki's overall license and downstream wrapper distribution. The libfuse-swap plan owns the explicit decision and CONTRIBUTING.md note.
-- **B**: Verify the FIPS argument concretely under FIPS 140-3 IG §A.5 (cryptographic boundary scope) and §C.G (loadable libraries). Existing precedent (kernel TCP, libfabric, network switches) says transport-only C libraries don't enter the boundary, but get a written reference from a FIPS evaluator before the certification effort starts. Until the reference is filed, ADR-043 stays Proposed.
+- **B**: Verify the FIPS argument concretely under FIPS 140-3 IG §A.5 (cryptographic boundary scope) and §C.G (loadable libraries). Existing precedent (kernel TCP, libfabric, network switches) says transport-only C libraries don't enter the boundary, but get a written reference from a FIPS evaluator before the certification effort starts. ~~Until the reference is filed, ADR-043 stays Proposed.~~ Re-scoped 2026-12-15: until the reference is filed, no build may enable the `fips` feature for production and no document may describe the FFI-using build as FIPS-validated. The ADR itself is accepted.
 - **C**: Cross-platform FUSE policy is silently retired here. If macOS / Windows FUSE later becomes a requirement, that ADR adds D2 rows under the same rules.
 
 ## Review schedule

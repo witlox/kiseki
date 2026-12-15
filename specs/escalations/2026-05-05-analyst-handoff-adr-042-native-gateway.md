@@ -1,5 +1,7 @@
 # Analyst → Architect Handoff: ADR-042 Native Gateway Data Service
 
+**Status** (triaged 2026-12-15 against `specs/theorem.md`, from this file's own text; not re-verified against code): **closed** — consumed: the architect wrote ADR-042, now Accepted (gate-1 round-3 PASS). Clauses: (N), (R) via the `I-NG` lemmas.
+
 **Date**: 2026-05-05
 **From**: Analyst
 **To**: Architect

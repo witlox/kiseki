@@ -1,5 +1,7 @@
 # 2026-05-30 — ADR-047 decoupled-ack perf: where does 10× live?
 
+**Status** (triaged 2026-12-15 against `specs/theorem.md`, from this file's own text; not re-verified against code): **superseded** for its open performance question by `2026-08-27-write-path-to-half-read.md`; kept as the record of the analysis. Clause: (P) only — no safety clause at stake.
+
 We built decoupled-ack (`8ef8b4e`…`453160c` on main) on the assumption it would
 break through the commit-bound write throughput. It moved native PUT from 261
 to 712 op/s on a 6-node GCP cluster — **+13 %, not 10×**. This deliberation

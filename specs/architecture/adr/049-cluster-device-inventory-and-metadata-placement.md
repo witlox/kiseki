@@ -1,6 +1,7 @@
 # ADR-049: Cluster-side device inventory + per-tier metadata placement
 
-**Status**: Proposed
+**Status**: Accepted (2026-12-15, rev 7 — see revision history). Gate-1
+PASS at rev 4, conditional on Q22–Q38 landing in code.
 **Date**: 2026-06-02
 **Deciders**: Architect role; implementer + adversary review before code
 **Context**: #129 perf-unblock surfaced that small-object store on redb is
@@ -15,7 +16,30 @@ namespaces).
 
 ## Revision history
 
-- **rev 6** (2026-12-14, this revision): **durability cadence becomes a
+- **rev 7** (2026-12-15): **accepted**, with the two design questions of
+  escalation `2026-12-12-adr049-tier-resolver-picks-unusable-mounts.md`
+  decided, because one of them is a durability hole under
+  `specs/theorem.md` clause (D).
+  - **Q2 — a tier path must lie on persistent storage.** The resolver
+    MUST NOT select a location that does not survive the process's
+    container or host being replaced in normal operation; the root
+    filesystem is eligible only when it *is* the configured data
+    directory, and `DataDir` is preferred over a media-class match on the
+    root filesystem. The reference compose deployment, which runs as root
+    and so placed inline objects in the container's writable layer, lost
+    acknowledged inline data on an ordinary redeploy — a (D) violation
+    inside the failure model, not outside it.
+  - **Q1 — inventory and mark, do not drop.** Discovery reports every
+    device that exists, with `usable: bool`; the resolver filters. This
+    keeps §D1's "discovery reports what is there" and lets an operator
+    tell "absent" from "present but not ours". It is a catalog format
+    change; Kiseki is pre-production, so no migration is owed.
+  - Gate-1 passed at rev 4 conditional on Q22–Q38 landing in code; that
+    condition stands. Rev 6's §D4.6 is retained on its second ground —
+    the loss window becomes a declared per-tier parameter, which is what
+    `theorem.md` Ax-F4 now refers to — its first ground having been
+    retracted 2026-12-14.
+- **rev 6** (2026-12-14): **durability cadence becomes a
   tier dimension** (§D4.6). Every policy dimension up to rev 5 is
   spatial — `preferences` decides *where* a store lands, `capacity`
   decides *how big*. Nothing decided *how often it fsyncs*, so each

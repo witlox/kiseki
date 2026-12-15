@@ -1,5 +1,7 @@
 # Escalation: proven rules that do not govern the shipped code paths
 
+**Status** (triaged 2026-12-15 against `specs/theorem.md`, from this file's own text; not re-verified against code): **open** — B1 (`I-D5`) now has ADR-050 rev 2 and B2 (`I-C2b`) ADR-051 rev 2, both accepted 2026-12-15 and unbuilt; B3 (`I-A4`), B4 (`I-SF3`/`I-N3`), B5 (`I-WA16`) and B6 (`I-NG11`) are enforcement gaps with no ADR. Clauses: (D) B1, B4; (I) B2; (A)/(I) B3; Π/(P) B5, B6.
+
 **Date:** 2026-12-11
 **From:** auditor (Anneal/Lean 4 boundary audit, `cargo-anneal` @ `anneal-v0.2.0-alpha.17`)
 **To:** architect

@@ -16,10 +16,13 @@ fresh investigation.
 >
 > **Re-checked 2026-12-13: B1's premise is false against the code, and
 > the ranking claim built on it is superseded.** See the note on B1
-> below. The current write-path binders are `intent_fan_inner` 12.0 ms
-> and `composition_record` 13.5 ms (2026-06-10, GCP `default`) — neither
-> is a B-item, and every remaining B-item is a sub-millisecond
-> micro-optimisation against a path whose binders are measured in
+> below. The write-path binder on the last measured GCP binary
+> (2026-06-10, `default`) is one: the intent fan (`intent_fan_inner`,
+> 12.0 ms), nested inside the 13.5 ms `composition_record` span, leaving
+> ~1.5 ms composition-specific
+> ([`2026-12-14-write-envelope-matrix.md`](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-12-14-write-envelope-matrix.md) §1).
+> It is not a B-item, and every remaining B-item is a sub-millisecond
+> micro-optimisation against a path whose binder is measured in
 > milliseconds. **Treat this file as a parked micro-optimisation list,
 > not as a perf plan.**
 
@@ -68,14 +71,17 @@ the corresponding item below.
 > `crates/kiseki-composition/src/persistent/fjall.rs:583,675-678`) cannot
 > be sharded away without breaking crash-consistency.
 >
-> **And the live cost in this area is a different one.** The measured
-> 13.5 ms `composition_record` binder is characterised in
-> [`specs/escalations/2026-08-27-write-path-to-half-read.md`](../../specs/escalations/2026-08-27-write-path-to-half-read.md)
-> as *fjall journal-mutex contention on the shared SmallObjectStore
-> Database under ingress load* (#200-class), and the named lever is **KV
-> separation / sharding the small-object store into N Databases** — a
-> storage-layout change, not a map swap. Do not pick up B1 expecting to
-> move that number.
+> **And the live cost in this area is a different one.** Journal-mutex
+> contention on a shared fjall `Database` is real — probe 4
+> (`fsync_isolation.rs::shared_database_amortisation_under_concurrent_writers`,
+> 2026-12-14) measures it linear in writer count (5.47 → 42.93 ms, 1 → 8
+> writers) — and the named lever is **KV separation / sharding the
+> small-object store into N Databases**, a storage-layout change, not a
+> map swap. (The 13.5 ms `composition_record` figure is **not** evidence
+> for it: that span encloses the 12.0 ms fan, leaving ~1.5 ms
+> composition-specific — retracted reading in
+> [`specs/escalations/2026-08-27-write-path-to-half-read.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-08-27-write-path-to-half-read.md) §4.)
+> Do not pick up B1 expecting to move write latency.
 
 **Where**: `kiseki-composition::composition::CompositionStore` (the
 `HashMap<CompositionId, Composition>` and the `name_index` map).

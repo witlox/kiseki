@@ -1,0 +1,573 @@
+# Theorem — Kiseki
+
+**Status**: Stated 2026-12-15; amended the same day for ADR-047's intent
+store (G5) and ADR-057's audit decisions (G6), and again after an
+adversarial re-read found eleven defects in the statement itself
+(G7–G17), and a consistency pass found nine conflicts between its own
+clauses (G18–G26), and a correctness pass found four places where it
+claimed more than the Confirmed specification gives (G27–G30). Not
+mechanized (§8).
+**Read after** `domain-model.md`. **Read before** `invariants.md`.
+
+`domain-model.md` says what exists. This file says what must be true of
+it, as one theorem. Everything else in `specs/` is subordinate to it:
+
+| Layer | Role relative to the theorem |
+|---|---|
+| `invariants.md` | **Lemmas** (discharge a clause), **corollaries** (follow from the theorem), or **obligations** (policy that must not falsify any clause) — §5 assigns every ID exactly one role |
+| `architecture/adr/` | **Constructions**: the mechanisms that discharge lemmas |
+| `features/*.feature` | **Witnesses**: executions that exhibit a clause holding |
+| `failure-modes.md`, `assumptions.md` | Sources of the **axioms** (§2) |
+
+An invariant that serves no clause, corollary or obligation here is
+misfiled or unnecessary. An invariant whose rule contradicts a clause is
+wrong, whatever its status column says — §7 records the gaps found in
+the lemmas (G1–G6), in this statement itself (G7–G17), between its
+clauses (G18–G26), and against the Confirmed specification (G27–G30).
+
+Structure: Definitions (§1) → Axioms (§2) → Theorem (§3) → Clauses (§4)
+→ Lemma index (§5) → Corollaries (§6) → Gaps found and resolved (§7) →
+Mechanization (§8).
+
+---
+
+## 1. Definitions
+
+Notation: `u ⊑ v` — `u` is a prefix of `v`. `L[..b]` — the deltas of
+`L` with sequence `< b`; `L[b..]` — those with sequence `≥ b`; `L[a..c]` — those with
+`a ≤` sequence `< c`.
+`fold(σ, L) = foldl apply σ L`. `□φ` — `φ` holds at every later time.
+`X ≈_c Y` — the distributions `X` and `Y` are computationally
+indistinguishable: no polynomial-time distinguisher has non-negligible
+advantage.
+
+| # | Object | Definition |
+|---|---|---|
+| D1 | Delta `δ ∈ Δ` | `(header, payload)`: header system-visible, payload tenant-encrypted (`I-L7`). `apply : State × Δ → State` is **total** — a structurally un-applyable delta applies as the identity (`I-CP6`) |
+| D2 | Shard log `L_s(t) ∈ Δ*` | The **logical** log: every delta of shard `s` committed by time `t`, in sequence order — including those since pruned. Only the suffix `L_s[b..]` is physically held (D3); the pruned prefix survives as `κ` (D4). `L_s^r(t)` — the committed log as known to replica `r` |
+| D2b | Intent set `I_s(t)` | The writes acknowledged on shard `s` by time `t` whose intents are durable on `min_acks` replicas but not yet incorporated into `L_s` (ADR-047 §2). **`min_acks ≥ ⌊RF_s/2⌋ + 1`**, a majority of the shard's voters: only then does an intent survive every loss F2 permits, and only then does the recovery gather's quorum overlap it (ADR-047 §4). Incorporation appends **every** intent to `L_s` in perspective-sequence order — an HLC triple, totally ordered (ADR-047 §1) — and removes it from `I_s` |
+| D3 | GC boundary `b_s(t)` | The lowest sequence still retained. `L_s[b..]` is the **retained suffix** |
+| D4 | **Shard base** `κ_s,b` | `fold(σ₀, L_s[..b])` — the materialized state of everything below the boundary. The *composition store* is the base's current construction (ADR-040) |
+| D5 | **Shard truth** `𝕋_s` | The triple `(κ_s,b , L_s[b..] , I_s)`. The **visible** shard state is `σ_s = fold(κ_s,b , L_s[b..])`; `I_s` is truth that is durable but not yet visible. A write through a POSIX surface is never in `I_s` when acknowledged, because those surfaces apply synchronously (ADR-047 Rev-2 F-3); `I_s` may still hold other surfaces' writes at that moment |
+| D5b | **Control-plane log** `L_cp` | The control plane's Raft log: the shard map `M`, tenants, namespaces, policies, placement, device and node lifecycle (ADR-049 §D2, ADR-050). It has its own base below its own compaction point, as D4. **System truth** `𝕋 = (⨆_s 𝕋_s , L_cp)`; (O) and (D) apply to `L_cp` as to every `L_s` |
+| D6 | Shard map `M(t)` | Partitions each namespace's `hashed_key` space among the shards live at `t` (`I-L15`); split and merge change it. System state `σ(t) = ⨆_{s ∈ M(t)} σ_s(t)`, a disjoint union. This is a **definition**, so (T) has to say more than it |
+| D7 | Chunk store `C` | `ChunkId ⇀ Envelope`, write-once (`I-C1`). `id = H(plaintext)` for default tenants, `HMAC_{k_t}(plaintext)` for opted-out ones (`I-K10`). `durable(C, t) ⊆ dom C` — chunks meeting the durability standard at `t` |
+| D8 | References `refs(σ)` | The chunk IDs referenced by the compositions in `σ` |
+| D9 | View | Descriptor `d` with projection `π_d : State → View_d`. A view at watermark `w` is `π_d(σ_s|≤w)`, where `σ_s|≤w` is the fold of the truth up to sequence `w`. A **pin** keeps a prefix `w` readable until its TTL expires (`I-V4`). `Live(t)` — the prefixes readable at `t`: each shard's current state plus every unexpired pin |
+| D10 | Principals `P` | Tenant workloads, tenant admins, the cluster admin, Kiseki processes, and the adversaries of `A-E4` (malicious insider, physical thief, network observer). `keys(P)` — the key material `P` holds |
+| D11 | Observation `obs_P(E)` | Everything `P` can observe in execution `E`: bytes on any device it can read, traffic on any link it can watch, logs, metrics, admin / advisory / telemetry responses, timing. A **random variable** over the system's coins (nonces, key generation). `obs_P^{≥τ}(E)` — the part observed at or after `τ` |
+| D12 | Tenant-equivalence `E ≈_t E'` | `E` and `E'` differ only in tenant `t`'s plaintexts, and agree on (a) their chunking — the length of every chunk, which under content-defined chunking is a function of content, not only of total length; (b) for default-dedup tenants, the chunk ID `H(p)` of each chunk `p`, which lets anyone who sees chunk IDs confirm a candidate plaintext and subsumes equality with another tenant's; (c) for opted-out tenants, which of `t`'s own chunks are equal — the per-tenant keyed ID still deduplicates within the tenant. (a)–(c) are the **declared declassification**: `A-K4` accepts (b); `I-X2` and `I-K10` imply (c); (a) follows from the chunking rule in `ubiquitous-language.md` and **no assumption yet accepts it** (G27) |
+| D13 | Audit log `𝒜` | Append-only sequence of audit records. `π_t(𝒜)` — tenant `t`'s export; `π_adm(𝒜)` — the cluster-admin view |
+| D13b | Security-relevant events `E_sec` | The **closed** set of event classes clause (A) quantifies over — enumerated in §4 (A). An event outside it is not required to be audited. Adding a class is a spec change |
+| D14 | `ack(δ, t)` | The client receives success, at time `t`, for the write carrying `δ` |
+| D15 | Abstraction `α_X` | For a physical store `X`, the map from its contents to the object of this table it represents. The composition store's is `α_cs`, onto `κ_s,b` |
+
+---
+
+## 2. Axioms
+
+Assumed, not proven. A clause may fail outside them; it must not fail
+inside them.
+
+**Ax-F — the failure model `F`.** An execution is in `F` iff:
+
+| # | Axiom | Source |
+|---|---|---|
+| F1 | Nodes crash-stop or crash-recover; no Byzantine behaviour on consensus or replication paths | `F-I2`, `F-C1` |
+| F2 | Per Raft group, fewer than a quorum of voters lose durable state between repairs. Quorum loss (`F-C2`) is outside `F`: availability may go, safety may not | `F-C2` |
+| F3 | Per chunk, fewer fragments are lost between repairs than its durability strategy tolerates. `F-D5` is outside `F` | `F-I4`, `F-D5`, `I-C4` |
+| F4 | No whole-cluster correlated power loss inside the flush window, unless `sync_per_write` is set. The window is **per tier**: each tier declares its loss window and no store of it may hold acked-but-unflushed data older than that (ADR-049 §D4.6) | `I-L5`, `I-CS1`, `I-DI11`, ADR-029 |
+| F5 | Partitions are arbitrary; messages may be delayed, reordered, duplicated or lost | `F-I3` |
+| F6 | Failures recur without bound; repair may complete between them | — |
+| F7 | Tenant KMS availability is the tenant's responsibility; its permanent loss is outside (D) and inside (N) — see C3 | `A-K7b`, `F-K2` |
+
+F6 is what turns "redundancy can be restored" into a requirement rather
+than a nicety: a record that survives one failure but cannot be
+re-replicated is lost to a sequence of failures every one of which `F`
+permits (§7, G2).
+
+**Ax-C — cryptography.** The AEAD (AES-256-GCM) is IND-CCA secure; `H`
+is collision-resistant; HMAC is a PRF; keys are generated with full
+entropy (`I-K7`, `A-R1`).
+
+**Ax-K — key custody.** `K_t` is held only by tenant `t`'s KMS and by
+processes inside `t`'s trust domain (`I-T3`, `I-O3`).
+
+**Ax-H — time.** HLC is monotonic per node and merges by the Lamport
+rule (`I-T5`). Wall clock is authoritative only for durations; any bound
+expressed in wall time inherits the clock quality of the nodes measuring
+it (`I-T6`).
+
+**Ax-S — partial synchrony.** After some unknown time GST, every message
+between two non-crashed, connected nodes is delivered within an unknown
+bound Δ. Before GST, F5 holds unrestricted. Only (P) uses Ax-S; no
+safety clause may depend on it. Without it (P) is unprovable: no
+deterministic consensus terminates under unbounded delay (FLP).
+
+---
+
+## 3. The theorem
+
+> **For every execution `E ∈ F`, Kiseki satisfies (T) ∧ (O) ∧ (D) ∧ (R)
+> ∧ (I) ∧ (N) ∧ (A) at all times, and (P) after GST (Ax-S) whenever the
+> quorums of F2 are reachable.**
+
+The first seven clauses are **safety**: they may never be violated, even
+while the system is unavailable. (P) is **progress**: it may lapse before GST
+or while quorums are unreachable, and must return once both hold.
+
+In one sentence: *the filesystem is the fold of a replicated, append-only
+log over a durable base; every read is a projection of a durable prefix
+of that fold; nothing acknowledged is lost, nothing visible dangles,
+every security-relevant act is recorded, and to anyone without a
+tenant's key the system is independent of that tenant's plaintext.*
+
+---
+
+## 4. Clauses
+
+### (T) Truth — state is a function of the truth
+
+```
+∀t, s.   α_cs(composition store of s) = κ_s,b(t)          (refinement)
+∀t, X.   X not in 𝕋  ⇒  α_X(X) is a function of 𝕋(t)       (no second truth)
+split or merge at t:   σ(t⁻) = σ(t⁺)                      (topology is invisible)
+shard s retired at t  ⇒  I_s(t) = ∅                        (no intent outlives its shard)
+
+compaction:  b ≤ b'  ⇒  fold(κ_b , L[b..]) = fold(κ_b' , L[b'..])   where κ_b' = fold(κ_b , L[b..b'])
+```
+
+`σ = ⨆ fold(κ, L[b..])` is D6's definition and asserts nothing. The
+content of (T) is the first three lines: the physical base **is** `κ`;
+nothing outside the truth is authoritative; and changing the shard map
+changes no state — a split carries every name to exactly one child, and
+a merge loses none. The compaction line holds by construction (`foldl`
+over a concatenation is `foldl` over its parts); what makes advancing `b`
+harmless is the refinement line, not the algebra. Every store outside
+the truth may be rebuilt from it (C1).
+
+Splits and merges create new shards and retire the old ones (ADR-034),
+so (O) holds per shard identity. A retired shard's pending intents must
+be incorporated, or carried, before it retires; otherwise they are
+acknowledged writes in no log.
+
+Intents are truth that is not yet state. Incorporation is the only
+transition from `I_s` to `L_s`. It is deterministic — every intent is
+appended in perspective order; last-writer-wins on a name is how
+`apply` resolves them, not a reason to drop one — and idempotent in two
+ways: an intent whose sequence the log already holds is a re-gather and
+is dropped (ADR-047 Rev-2 F-2), and a client retry, which arrives with a
+new sequence, is recognised by its client idempotency key (ADR-047 §4).
+
+### (O) Order — one log per shard
+
+```
+t ≤ t'          ⇒  L_s(t) ⊑ L_s(t')                    (append-only)
+replicas r, r'  ⇒  L_s^r ⊑ L_s^r'  ∨  L_s^r' ⊑ L_s^r   (no split-brain)
+each acknowledged write appears in L_s at most once,
+  and exactly once after its incorporation             (idempotent append)
+incorporation order = perspective-sequence order       (ADR-047 §1)
+```
+
+Order across shards is causal only (HLC, `I-T7`), never total.
+
+### (D) Durability — nothing acknowledged is lost
+
+```
+ack(δ, t)  ⇒  □ ( δ ∈ I_s  ∨  δ ∈ L_s )                     (L_s logical, D2)
+ack(δ, t)  ⇒  □ ( refs(δ) ⊆ durable(C) )     while any composition references them
+δ ∈ L_s ∪ I_s, tenant t  ⇒  decryptable by t's authorized principals, until destroy(K_t) or F7
+```
+
+and **the truth itself** — `κ_s,b`, `L_s[b..]` and `I_s` — is held to the
+quorum standard, and after any failure `F` permits it can be **restored
+to full redundancy**. The second half is not implied by the first; F6 is
+why it is needed (§7, G2).
+
+Membership in the logical log is the test, not the presence of `δ`'s
+effect: a later write may overwrite or delete that effect, and that is
+not loss. A pruned `δ` is held physically as `κ`, which is why the base
+is part of the truth. The third line closes the case where every byte is
+durable and the key is not: losing a system key epoch loses the data.
+Destroying `K_t` is the one sanctioned exception — it is what (N)'s
+shred line requires.
+`I-K6` covers rotation; no lemma yet states that system key material is
+itself durable (G16).
+
+### (R) Reads — every answer is a projection of a durable prefix
+
+A read either fails with a typed error, or returns `π_d(σ_s|≤w)` for
+some `w ≥ floor`, where the surface sets the floor (`I-V3`):
+
+```
+POSIX / NFS / FUSE      floor covers every write the reader's own client had acknowledged before the read began
+                        (I-V3), and every other client's write whose close or fsync completed before it
+S3 / object / native    now − time(floor) ≤ max(view preference, compliance floor)    (I-K9, I-CS2)
+                        and covers the client's perspective sequence if it presents one (ADR-014)
+```
+
+A read touching several shards returns, per shard `s`, a projection of
+some `w_s ≥ floor_s`; no cross-shard cut is promised (C6). (R) does not
+require monotonic reads — two reads may be served from prefixes in
+either order — and no lemma currently adds that for any surface.
+
+Forbidden outright: an answer that is not a projection of a prefix at or
+above the floor. That covers a state that skipped a range (C4), and a
+"not found" that no such prefix supports: a node that cannot serve a
+prefix must answer unavailable, not absent. An object absent from the
+prefix served may be reported absent — that is the bounded staleness
+`I-CS2` permits and ADR-014 describes for S3. Unavailable is permitted.
+Wrong is not.
+
+### (I) Integrity — nothing visible dangles, nothing needed is reclaimed
+
+```
+∀ w ∈ Live(t):    refs(σ_s|≤w) ⊆ durable(C)
+chunk c leaves C  ⇒  refcount(c) = 0  ∧  no retention hold on c  ∧  no w ∈ Live(t) references c
+δ leaves the retained suffix  ⇒  every consumer, unexpired pins included, has passed δ  ∧  κ_s,b covers δ under (D)
+```
+
+The pin condition is not redundant. `refcount` counts the current state,
+and an unexpired pin (`I-V4`) can hold an older prefix that references a
+chunk the current state has dropped. `I-C2` alone does not discharge the
+second line; `I-V4` — pins hold back GC until they expire — supplies
+the rest. An expired pin is out of `Live` and protects nothing: that is
+`I-V4`'s revocation.
+
+A pin is a consumer for the third line too. `σ_s|≤w` for `w < b` cannot
+be computed from `(κ_b, L[b..])`, so a pinned prefix behind the boundary
+would be a store that is not a function of the truth — which (T)
+forbids. The boundary therefore does not pass an unexpired pin; that is
+what `I-V4` means by pins holding back GC until they expire.
+
+### (N) Isolation — independence from plaintext without the key
+
+```
+∀t. ∀P with K_t ∉ keys(P):   E ≈_t E'  ⇒  obs_P(E) ≈_c obs_P(E')
+after destroy(K_t) at τ:     ∀P, Kiseki included:  E ≈_t E'  ⇒  obs_P^{≥τ+β}(E) ≈_c obs_P^{≥τ+β}(E')
+                             where β is the I-K15 bound
+```
+
+Equality would be false: different plaintexts encrypt to different
+bytes, and the bytes are observable. The clause is computational because
+Ax-C is. The shred line covers only what is observed after the bound — a
+workload that read plaintext before `τ` keeps it, and no system can take
+it back.
+
+The client edge is exempt by design: a workload authorized for `t`
+receives plaintext (`I-K2`, `I-PN3`) because it acts with `t`'s
+authority. `≈_t` carries the declared declassification of D12 — the
+property is exactly as strong as that relation, and no stronger.
+
+### (A) Accountability — every security-relevant act is recorded
+
+```
+e ∈ E_sec  ⇒  e is recoverable from 𝒜 ∪ 𝕋, in at least one of three ways:
+               (a) a record of e in 𝒜
+               (b) an aggregate record in 𝒜 preserving the fact of e and the count of its class
+               (c) e is itself an entry of a log in 𝕋 — while that entry is retained
+               (d) a gap record in 𝒜 naming the class, tenant and interval lost — only under
+                   I-A5's safety valve, and never for a tenant in backpressure mode
+𝒜 is append-only and satisfies (D)
+π_t(𝒜) is complete for t;   π_adm(𝒜) reveals nothing (N) forbids
+```
+
+(b) is ADR-057 R2 (`ReplicationBlocked` is sampled); (c) is ADR-057 R1
+(`ShardSplit` is not copied into the audit log at the time, because the
+log records it). Without them the clause would demand a second record of
+facts the truth already holds, with its own drift risk.
+
+Route (d) is the one place the specification deliberately trades a
+safety clause for progress. `I-A5` (Confirmed) and ADR-009 let data GC
+proceed when a tenant's audit export stalls past its threshold: "storage
+exhaustion is worse than an auditable gap". The gap is recorded, so the
+*fact* that events were lost is recoverable even though the events are
+not. A tenant that opts into backpressure gets (A) without route (d),
+paid for with throttled writes. (A) is therefore exactly as strong as
+each tenant's audit mode, and no stronger.
+
+Route (c) lasts only as long as the entry does. Logs are pruned (`I-L4`)
+and shards retired (ADR-034), so **before an entry that is some `e`'s
+only record leaves its log, `𝒜` must hold a record of `e`** — which is
+exactly `I-A4` (the audit log is a GC consumer) — or, under the safety
+valve, a route-(d) gap record. Route (c) defers the audit record; it does
+not waive it.
+
+**`E_sec`, enumerated.** Every class is pinned to the lemma that
+requires it; the set is closed (D13b).
+
+| Class | Required by | Recorded as |
+|---|---|---|
+| Tenant data-plane operations (S3, NFS, FUSE, native) | `I-NG7` | (a) |
+| Lease acquire / release; renewals as aggregates | `I-NG23` | (a), (b) |
+| Key lifecycle — rotation, destruction / crypto-shred, post-shred cache wipe, provider configuration and migration | `I-K5`, `I-K20`, ADR-057 §1 | (a) |
+| Tuning-parameter changes | `I-A6` | (a) |
+| Cluster-admin modifications to pools holding tenant data, to the affected tenant's shard | `I-T4c` | (a) |
+| Device lifecycle transitions | `I-D2` | (a) |
+| Node lifecycle transitions | `I-N6` | (a) |
+| Advisory lifecycle, budget breaches, policy violations | `I-WA8` | (a), (b) |
+| Policy changes, and policy-enforcement denials | ADR-057 §1 (`PolicyChange`, `ReplicationBlocked`) | (a), (b) |
+| Cluster-admin access to tenant config, logs or data, and the tenant-admin approval that permits it | `I-T4` | (a) |
+| Shard topology changes — split, merge, map updates | ADR-057 R1, `I-A4` | (c), then (a) before the entry is pruned or its shard retired |
+
+This resolves the catalogue's long-deferred "audit event enumeration"
+item. It is a **spec** enumeration; which of these the code emits is
+ADR-057's and its escalation's concern, not this file's.
+
+### (P) Progress — whenever F2's quorums are reachable
+
+Every request completes in bounded time. A request that is well formed,
+authorized, within quota and within capacity is **answered, not
+rejected**: a write is acknowledged, and a read returns an answer that
+(R) permits. A typed error is permitted only when one of those
+conditions fails or the target's quorum is unreachable. Without that sentence a system that rejects everything
+satisfies the theorem. Every quorum-durable intent is incorporated in
+bounded time: the stability watermark advances on a majority, so one
+slow replica cannot stall it (ADR-047 Rev-2 F-1). The GC boundary
+advances whenever every consumer advances and the base meets `I-L4`'s
+precondition (G2). No advisory, telemetry or cache component can
+delay the data path.
+
+---
+
+## 5. Lemma index
+
+Every invariant in `invariants.md` has exactly one role. The rule: an
+ID's role is **the clause whose proof fails without it**. Corollaries
+follow from the theorem and need no mechanism beyond the clauses' own
+lemmas. Obligations (Π) are policy — thresholds, placement, quotas,
+resource management, deployment shape — whose only correctness condition
+is that they falsify no clause.
+
+The assignment is a judgement made 2026-12-15 and is contestable row by
+row; a change to it is a spec change. The counts below are derived from
+this table, not maintained separately.
+
+<!-- lemma-index:begin -->
+| Role | Invariants | Count |
+|---|---|---|
+| **T** | I-L3, I-L9, I-X3, I-V1, I-CP1, I-CP2, I-CP3, I-CP6, I-CP9, I-SF5, I-NG22 | 11 |
+| **O** | I-L1, I-L14, I-L15, I-O5, I-T5, I-T7, I-NG5, I-NG10, I-NG12, I-NG18, I-NG24 | 11 |
+| **D** | I-L2, I-L5, I-CS1, I-C1, I-C4, I-C6, I-C7, I-C8, I-D1, I-D4, I-D5, I-N3, I-N4, I-N5, I-SF3, I-SE1, I-SE2, I-SE4, I-DI11, I-CP-Move, I-K6 | 21 |
+| **R** | I-V2, I-V3, I-V4, I-CS2, I-K9, I-T6, I-CP4, I-CP5, I-CP5b, I-NG2, I-NG3, I-NG6a, I-NG6b, I-NG16, I-CC1, I-CC3, I-CC5, I-CC6, I-CC7, I-CC11, I-CC13, I-O8 | 22 |
+| **I** | I-L4, I-C2, I-C2b, I-SE3, I-SF6 | 5 |
+| **N** | I-X1, I-X2, I-T1, I-T3, I-T4, I-K1, I-K2, I-K3, I-K4, I-K7, I-K8, I-K10, I-K13, I-K14, I-K15, I-K16, I-K17, I-K19, I-L7, I-O2, I-O3, I-Auth1, I-Auth3, I-Auth4, I-NG1, I-NG6c, I-NG15, I-NG17, I-NG20, I-NG21, I-NG25, I-NG26, I-WA3, I-WA4, I-WA5, I-WA6, I-WA10, I-WA11, I-WA14, I-WA15, I-CC2, I-CC12, I-PN1, I-PN3, I-PN7 | 45 |
+| **A** | I-A1, I-A2, I-A3, I-A4, I-A5, I-A6, I-T4c, I-D2, I-N6, I-NG7, I-NG23, I-WA8 | 12 |
+| **P** | I-L6, I-K12, I-K18, I-O1, I-O9, I-N2, I-N7, I-WA2, I-SE6, I-SF7, I-PN5, I-PN9, I-CC9, I-NG8, I-NG11, I-NG14, I-NG28, I-FUSE-1, I-FUSE-2, I-FUSE-3, I-FUSE-4, I-FUSE-7, I-FUSE-8 | 23 |
+| **C** | I-L8, I-NG4, I-K5, I-K11, I-CS3, I-WA1, I-WA9, I-PN2, I-CC8 | 9 |
+| **Π** | I-L10, I-L11, I-L12, I-L13, I-C3, I-C5, I-D3, I-T2, I-O4, I-O6, I-O7, I-K20, I-Auth2, I-N1, I-WA7, I-WA12, I-WA13, I-WA16, I-WA17, I-WA18, I-WA19, I-SF1, I-SF2, I-SF4, I-SF8, I-CC10, I-PN4, I-PN6, I-PN8, I-NG9, I-NG13, I-NG19, I-NG27, I-FUSE-5, I-FUSE-6, I-TQ1, I-TQ2, I-TQ3, I-TQ4, I-SE5, I-DI1, I-DI2, I-DI3, I-DI4, I-DI5, I-DI6, I-DI7, I-DI8, I-DI9, I-DI10, I-DI12, I-DI13 | 52 |
+<!-- lemma-index:end -->
+
+**127 safety lemmas, 23 progress lemmas, 9 corollaries, 52 obligations
+— 211.** (N) alone carries 45, more than a third of the safety lemmas.
+(I) carries 5, and one of them — `I-L4` — is where G1 and G2 surfaced.
+
+---
+
+## 6. Corollaries
+
+| # | Corollary | From | States it |
+|---|---|---|---|
+| C1 | Every view, cache and materialization **other than the truth** is disposable: it can be dropped and rebuilt from `𝕋`. The composition store **below `b`** is not covered — it *is* `κ_b` (D4) | T, R | `I-V1`, `I-CC8`, `I-PN2` |
+| C2 | **Crypto-shred**: destroying `K_t` makes every observation independent of `t`'s plaintext, within the `I-K15` bound. Holds for caches only because `I-CC12` wipes them inside that bound | N | `I-K5` |
+| C3 | **Losing** a tenant KMS is indistinguishable from crypto-shred: (N) cannot tell destruction from loss | N, F7 | `I-K11` |
+| C4 | **No consumer may advance past a gap.** A state that skipped `L[a..c]` is not `σ|≤w` for any `w`, so (R) forbids serving it. Applies to every consumer — hydrator, view stream processor, audit | R | `I-CP5` (hydrator only, today) |
+| C5 | **Every gap is recoverable.** Under (D) for the base, a consumer behind `b` restarts from `κ_b`. A compaction-gap halt is therefore transient by construction; a halt that cannot clear is a (D) violation, not a state to operate in | D, T | — (§7, G2) |
+| C6 | Cross-shard operations cannot be atomic: atomicity needs a total order across the shards involved, which (O) does not provide | O | `I-L8`, `I-NG4` |
+| C7 | Hints cannot affect correctness: no safety clause mentions a hint, so a hint acts only through (P) | T–A | `I-WA1`, `I-WA9` |
+| C8 | Federation: the theorem holds per site; across sites the truths converge eventually and nothing stronger | O, D | `I-CS3` |
+| C9 | **Placement is invisible to the truth.** Tiering, slab compaction, device evacuation and rebalancing move bytes between locations but never change `σ`: where a chunk lives is recorded against the chunk, not in the folded state, so a migration emits no delta and needs no cross-shard step | T, I, C6 | `I-SE1` (as restated 2026-12-15) |
+
+---
+
+## 7. Gaps found when the theorem was first written, and their resolution
+
+Stating the theorem exposed six places where the lemmas, as written,
+could not prove it. Each is resolved **at the specification layer** on
+2026-12-15. None of the resolutions is enforced yet; enforcement status
+lives in `architecture/enforcement-map.md` and `escalations/`, not here.
+
+### G1 — (T) was false as specified
+
+`I-L4` permits deleting deltas below `b`. `I-X3` ("fully reconstructible
+from its shard's deltas") and `I-V1` ("derivable from its source shard(s)
+alone — no external state") were both Confirmed. Once anything is
+pruned, `σ ≠ fold(σ₀, L_s)`, so the three rows could not all hold. The
+design conversation's "the log, not any materialized state, is
+authoritative" (`docs/analysis/design-conversation.md` §2.1) was the
+same claim in prose.
+
+**Resolution.** The truth is the pair `(κ_b, L[b..])` (D4, D5), and the
+compaction lemma (T) is what makes advancing `b` harmless. `I-X3` and
+`I-V1` are amended to reconstruct from the base plus the suffix. The
+base is a defined term in `ubiquitous-language.md`.
+
+### G2 — (D) did not cover the base, and redundancy could not be restored
+
+With G1 fixed, (D) must hold for `κ_b`. As built, the base exists as N
+node-local composition stores, each **independently derived** from the
+log while the log still held the range — not replicated, not
+transferable. A replacement node cannot obtain one; its hydrator halts.
+So redundancy of the base decays monotonically and cannot be restored —
+and F6 permits exactly the sequence of single failures that exhausts it.
+(Mechanism and evidence: escalation
+`2026-12-14-a-node-joining-a-pruned-shard-halts-permanently.md` §3a.)
+
+**Resolution.** `I-L4` gains a precondition: the boundary may advance
+only when `κ_b` is durable to the quorum standard **and obtainable by
+any replica that joins the shard**. Until a construction provides that,
+`b` does not advance.
+
+This is not a new decision. ADR-040 (Accepted) §D6.1 states that
+rebuilding from deltas is correct *"as long as the snapshot exposes the
+full delta history"*, and §D6.2 names the construction for when it no
+longer does — a snapshot carrying the materialized state, ratified by a
+sibling ADR. Pruning shipped without §D6.2, which broke §D6.1's
+precondition. The earlier ADR wins; the amendment to `I-L4` makes its
+precondition a rule instead of a remark.
+
+The escalation's asks resolve as follows at the spec layer. **Ask 1**
+(which invariant gives): neither (T) nor (D); `I-L4` narrows, and the
+construction is ADR-040 §D6.2. **Asks 2 and 3** (the latch; whether
+503 covers a permanent halt): by C5 there is no unrecoverable
+population once G2 holds — the latch becomes "re-bootstrap in
+progress", and a bare "clear" that turns 503 into 404 is forbidden by
+(R). **Asks 4 and 5** (the view stream processor): `I-L4` already
+requires *all* consumers, views included, to hold the boundary, and C4
+forbids advancing past a gap — both are enforcement gaps against an
+unchanged spec. **Ask 6** is record-keeping and stands.
+
+### G3 — (N) was overstated
+
+`I-T1` said "fully isolated". Under the default global-hash dedup
+(`I-K10`), whether two tenants hold the same plaintext is observable —
+`A-K4` records this as validated and accepted, and `I-K10`'s "zero
+co-occurrence leak" for opted-out tenants implies it. Lengths are
+observable as well (`I-K14`'s padding addresses only the compressed
+case).
+
+**Resolution.** `I-T1` states the declassification, and D12 makes it
+part of the definition of `≈_t`. Nothing about the system changes; the
+claim now matches it.
+
+### G4 — the failure model existed only as qualifications
+
+`F` was spread across `I-L5`'s and `I-CS1`'s 2026-12-14 qualifications
+and `failure-modes.md`. A durability claim without its failure model is
+not a claim. **Resolution:** Ax-F (§2). `I-L5` and `I-CS1` now point to
+it.
+
+---
+
+### G5 — the truth omitted ADR-047's intents (found the same day)
+
+As first stated, (D) required every acknowledged delta to be in the log
+or the base. Under ADR-047 — built, per `enforcement-parity.md` — an S3
+or native write is acknowledged once its intent is quorum-durable and
+reaches the log only at incorporation. In between it is in neither, so
+the first statement was false for the shipped write path.
+
+**Resolution.** The truth is a triple with the intent set `I_s` (D2b,
+D5); (D) admits `I_s`; (O) makes incorporation order explicit; (P)
+requires incorporation in bounded time. `I-L2`'s stale "current impl is
+the stricter synchronous form" note is corrected in the catalogue.
+
+### G6 — (A) quantified over an undefined set, and ignored two decisions
+
+"Every security-relevant event is in 𝒜" had no definition of
+security-relevant — the catalogue had carried "audit event enumeration"
+as open since Layer 2 — and it contradicted ADR-057 (Accepted), whose R1
+keeps shard splits out of the audit log and whose R2 samples
+`ReplicationBlocked`.
+
+**Resolution.** `E_sec` is a closed set (D13b) enumerated in §4 (A), each
+class pinned to its lemma, and (A) requires recoverability from
+`𝒜 ∪ 𝕋` in one of three stated ways.
+
+### G7–G17 — defects in the statement itself (adversarial re-read, same day)
+
+G1–G6 were lemmas that could not prove the theorem. These eleven were
+the theorem stating something false, unprovable or empty. Each is fixed
+in place above; the table records what was wrong.
+
+| # | Clause | Defect | Fix |
+|---|---|---|---|
+| G7 | (N) | Required `obs_P(E) = obs_P(E')`. Different plaintexts encrypt to different bytes, so this is false the moment anything is stored. The shred line also covered observations made *before* destruction | `≈_c` over observations as random variables (D11), matching Ax-C. Shred line restricted to `obs^{≥τ+β}` |
+| G8 | (D) | "δ's effect is in κ" — undefined, and false once a later write overwrites δ, which is not loss | Membership in the **logical** log (D2) |
+| G9 | (R) | Forbade reporting an object absent "while it exists", which `I-CS2` (Confirmed) and ADR-014 permit for S3. Used an undefined floor `w_p`; silent on multi-shard and monotonic reads | Floor defined per surface. Forbidden: an answer — including "not found" — that no prefix at or above the floor supports. Multi-shard and monotonicity stated |
+| G10 | (I) | Reclamation keyed on `refcount`, which counts the current state; an unexpired pin can still reference the chunk | `Live(t)` (D9); reclamation also requires that no live prefix references `c`. `I-C2` alone is insufficient; `I-V4` supplies the rest |
+| G11 | (P) | Unprovable: bounded-time completion under F5's unbounded delays contradicts FLP | Ax-S, partial synchrony; (P) holds after GST |
+| G12 | (T) | Its first line was D6's definition — true by construction, asserting nothing | Refinement via an abstraction function (D15): the composition store **is** `κ`; nothing else is authoritative |
+| G13 | (P) | Satisfied by a system that rejects every request with a typed error | Valid requests must succeed |
+| G14 | (T) | Truth was defined over a fixed shard set; nothing required split or merge to preserve state | `σ(t⁻) = σ(t⁺)` across topology changes. Escalation `2026-12-12-split-midpoint-carry-loss-…` is the violation this names |
+| G15 | (D) | The built ADR-047 ancient cutoff drops re-gathered intents behind a log-index cutoff during leader recovery (`raft_shard_store.rs` §"PART 8 §6", counter `kiseki_log_dedup_ancient_refused_total`). F5 permits a partition of any length. If an acknowledged intent that was **never incorporated** can reach that path, the shipped code violates (D) inside `F` | None to the clause: (D) is the spec. **Not checked** whether such an intent can reach the cutoff — an enforcement question for ADR-047's gate-2 |
+| G16 | (D) | Durable ciphertext whose key is lost satisfies "nothing acknowledged is lost" | Decryptability line in (D). `I-K6` covers rotation only; no lemma states that system key material is durable — a lemma is owed |
+| G17 | (N) | D12 declassified only cross-tenant plaintext equality. `H(p)` as chunk ID lets anyone who sees IDs confirm any candidate plaintext — more than equality with another tenant's data | D12 (b) declassifies `H(p)`, which is exactly what `A-K4` already accepts |
+
+Also corrected: (A) said "exactly one" of its three routes; leases use
+two. It now says "at least one". The lemma index is unchanged, but G10
+and G16 show that the role assignment is a classification rather than a
+derivation: `I-V4` (filed under R) is also load-bearing for (I), and (D)
+now needs a lemma that does not exist.
+
+### G18–G26 — conflicts between the clauses (consistency pass, same day)
+
+The theorem describes the target, so a gap between it and shipped code
+is an enforcement finding, not an inconsistency. These nine are the
+theorem disagreeing with itself, or with a Confirmed lemma.
+
+| # | Conflict | Fix |
+|---|---|---|
+| G18 | (D)'s decryptability line held "unless F7" only, so crypto-shred — which (N) requires — violated (D) | (D) holds until `destroy(K_t)` or F7 |
+| G19 | (A) route (c) let the delta log be an event's only record, but logs are pruned and shards retired, so the record vanished. The topology it names lives in the control plane, which the truth did not include at all | Control-plane log in the truth (D5b). Route (c) holds only while the entry is retained; before it leaves, `𝒜` records the event — `I-A4`. **ADR-057 R1 narrowed accordingly** |
+| G20 | (I) let the boundary pass an unexpired pin, but a prefix behind `b` is not computable from the truth, so (T) was violated | Pins are consumers: `b` does not pass one |
+| G21 | (P) required a read of an object present in *some* admissible prefix to "succeed", while (R) lets a read be served from a prefix where it is absent | (P) requires an answer (R) permits, not a particular one |
+| G22 | D5 said `I_s` is empty at every POSIX acknowledgement — false when other surfaces' writes are pending on the same shard | A POSIX write is never in `I_s` when acknowledged |
+| G23 | (O)'s "at most once" relied on sequence dedup, but a client retry carries a new sequence (ADR-047 §4) | Dedup by sequence (re-gather) and by client idempotency key (retry) |
+| G24 | Nothing stopped a shard retiring with intents pending, which would leave acknowledged writes in no log | `retired ⇒ I_s = ∅` in (T) |
+| G25 | `I_s` was "quorum-durable" with `min_acks` unconstrained. An intent on fewer than a majority can be lost to failures F2 permits, and the recovery gather need not overlap it | `min_acks ≥ ⌊RF_s/2⌋ + 1` (D2b). **Not checked** whether shipped configurations meet it: under RF=N with a small `min_acks` they would not |
+| G26 | "Last-writer-wins on a name" at incorporation read as dropping the losing intent — an acknowledged write in no log | Every intent is appended; LWW is `apply`'s resolution |
+
+### G27–G30 — the theorem claimed more than the specification gives (correctness pass, same day)
+
+Checked clause by clause against the Confirmed invariants and accepted
+ADRs: does each clause say what the specification requires — no more, no
+less? Four said more. In each case the specification is ground truth and
+the theorem is corrected to it; where that exposes a risk nobody has
+accepted, the gap is named.
+
+| # | Clause | Overclaim | Fix |
+|---|---|---|---|
+| G27 | (N) | D12 declassified plaintext lengths only. `ubiquitous-language.md` specifies content-defined (Rabin) chunking, under which chunk lengths are a function of content, observable to anyone who sees chunk sizes | D12 (a) declassifies the chunking. **No assumption accepts this leak** — `A-K4` covers chunk IDs only. Owed: an assumption accepting it, or a padding rule. The shipped code chunks at a fixed 64 MiB, so today only total length leaks |
+| G28 | (N) | D12 declassified nothing for opted-out tenants, but their keyed chunk IDs still deduplicate within the tenant, so equality among a tenant's own chunks is observable | D12 (c), implied by `I-X2` and `I-K10` |
+| G29 | (R) | The POSIX floor covered only writes whose close or fsync had completed. `I-V3` (Confirmed) requires read-your-writes: a client sees its own acknowledged writes before close | The floor includes the reader's own acknowledged writes |
+| G30 | (A) | Required every `E_sec` event to be recoverable. `I-A5` (Confirmed) and ADR-009 let GC proceed with a recorded gap when a tenant's audit export stalls | Route (d), a gap record, under the safety valve only; backpressure tenants keep (A) in full |
+
+`hashed_key` was checked for the same kind of leak and is clean: it
+derives from `(namespace_id, composition_id)` (`composition_hash_key`),
+not from the object name, so routing does not allow name confirmation.
+
+## 8. Mechanization
+
+**No machine-checked statement of this theorem exists.** What does exist
+is weaker in specific ways:
+
+- The 24 Anneal units (`verification/inplace_*`) prove per-function
+  contracts against production MIR. Each supports some lemma; none
+  states a clause.
+- The protocol modules (`verification/protocols/`) prove lemma-level
+  statements over models that are connected neither to each other, nor
+  to the code, nor to this theorem. Some cannot express its gaps:
+  `HydratorCompactionGap.lean`'s `replayPrefix` takes an immutable
+  `fullLog`, so G1 is unstatable in it.
+- G7, G10 and G11 are the kind of error a mechanized statement catches
+  at once: a false equality, an unsatisfiable conjunction between two
+  lines, and a progress claim with no synchrony hypothesis.
+- "202 of 211 invariants named by a `.lean` file" counts lemmas that are
+  mentioned, not clauses that are proven.
+
+If this theorem is mechanized, the target is one statement: clauses
+(T)–(A) and (P) over an abstract model with Ax-F explicit, plus a proof
+that the §5 lemmas imply them. That is also the test for whether a
+lemma earns its place: a lemma the proof does not use belongs in Π or
+nowhere.

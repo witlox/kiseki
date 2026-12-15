@@ -1,19 +1,46 @@
 # Cluster Management
 
-This guide covers day-to-day cluster operations: adding and removing
-nodes, managing shards and pools, maintenance mode, and schema
-migration.
+This guide covers day-to-day cluster operations: nodes, shards, pools,
+devices, maintenance and upgrades. Each section gives **what ships
+today** with real commands first, then marks the specified behaviour
+that is **not built** or **not enforced**, citing the ADR or invariant.
 
-The `kiseki-admin` CLI is the primary operator surface. It uses raw
-HTTP to the metrics port (default `:9090`) so it has no external
-dependencies. Add `--json` to any command for machine-readable output
-and `--endpoint URL` (or `KISEKI_ENDPOINT`) to target a specific node.
+Two operator CLIs ship:
+
+- **`kiseki-admin`** — raw HTTP to the metrics port (default `:9090`).
+  Global flags go **before** the subcommand: `--json` for
+  machine-readable output and `--endpoint URL` (or `KISEKI_ENDPOINT`) to
+  target a specific node. A trailing `--json` is silently ignored.
+- **`kiseki-storage`** — gRPC client for `StorageAdminService`, which
+  the server serves on its data-path port (`KISEKI_DATA_ADDR`, default
+  `:9100`). The CLI's own default endpoint is `http://localhost:50051`,
+  so always pass `--endpoint http://<node>:9100` (or set
+  `KISEKI_STORAGE_ENDPOINT`).
+
+> **Warning — `kiseki-admin` cannot authenticate.** Every route it calls
+> (`/admin/*`, `/ui/*`) requires `Authorization: Bearer
+> $KISEKI_ADMIN_TOKEN` unless the server sets
+> `KISEKI_ADMIN_AUTH_DISABLED=true`, but the CLI sends no
+> `Authorization` header and reads no token variable
+> (`kiseki-server/src/bin/kiseki_admin.rs` `http_get` / `http_post`).
+> Against a node with `KISEKI_ADMIN_TOKEN` set, every verb fails with
+> `HTTP 401: missing Authorization: Bearer header`; with neither variable
+> set the server answers 503. Disabling auth to make the CLI work leaves
+> the admin API open to anyone who can reach port 9090. On an
+> authenticated node, call the same routes with
+> `curl -fsS -H "Authorization: Bearer $KISEKI_ADMIN_TOKEN" http://node1:9090/admin/...`.
+> `kiseki-storage` (gRPC on 9100) is not behind this middleware.
+
+`kiseki-server` itself has `status`, `pool list`, `device list`,
+`shard list` and `maintenance on|off` subcommands, but they are
+placeholders that print a message and do nothing. Do not use them.
 
 ```bash
 kiseki-admin --version
 kiseki-admin status                       # cluster summary
-kiseki-admin nodes --json | jq            # all nodes, JSON output
+kiseki-admin --json nodes | jq            # all nodes, JSON output
 kiseki-admin --endpoint http://node2:9090 status
+kiseki-storage --endpoint http://node1:9100 cluster status
 ```
 
 ## Tenant management
@@ -55,6 +82,11 @@ Backups are only available when `KISEKI_BACKUP_BACKEND=fs|s3` is set
 on the target node; otherwise the CLI receives `503 Service Unavailable`
 with a message naming the missing env var.
 
+> **Warning — snapshots contain no data.** `snapshot create` builds the
+> archive from an empty shard list and `snapshot restore` applies
+> nothing to the running cluster. A "pre-upgrade" snapshot cannot roll
+> an upgrade back. See [Backup & Recovery](backup-recovery.md).
+
 ## Drain (ADR-035 §5)
 
 ```bash
@@ -63,9 +95,17 @@ kiseki-admin drain status                  # show all active drains
 kiseki-admin drain cancel 3
 ```
 
-The drain orchestrator records the request and surfaces progress over
-HTTP. Voter-replacement execution is the openraft membership pump
-(tracked separately — see the followups doc).
+A drain request runs the I-N4 replication-floor precheck, marks the node
+`Draining`, writes an audit event, steers native clients away and
+recalls pNFS layouts. It returns `202 Accepted` with
+`"not_performed": ["shard_migration", "raft_voter_replacement"]`.
+
+> **Warning — a drain moves no data.** Shard migration and Raft voter
+> replacement have no production caller (`execute_drain` /
+> `drive_voter_replacements`; no production `RaftMembershipAdapter`).
+> A drained node still holds its replicas and still counts toward
+> quorum. **Do not decommission hardware on the strength of a drain.**
+> See [`2026-12-11-proven-rules-not-enforced.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-11-proven-rules-not-enforced.md).
 
 ## Key rotation (ADR-007)
 
@@ -75,12 +115,12 @@ kiseki-admin keys rotate                   # cut a new epoch
 kiseki-admin keys shred <tenant-id> [--yes]
 ```
 
-`keys shred` posts to `/admin/keys/shred` which records a
-`KeyDestruction` audit event (the authoritative trail). The actual
-tenant-side KMS destruction is provider-specific and remains the
-load-bearing step — see `docs/admin/key-management.md` for the full
-runbook. Without `--yes`, the CLI prompts the operator to retype the
-tenant id before any HTTP call goes out.
+`keys shred` posts to `/admin/keys/shred`, which records a
+`KeyDestruction` audit event and nothing else: it does not destroy a
+key, and the audit log it writes to is in memory (lost on restart). See
+[Key Management](key-management.md#crypto-shred) for what crypto-shred
+does and does not do today. Without `--yes`, the CLI prompts the
+operator to retype the tenant id before any HTTP call goes out.
 
 ## Config show
 
@@ -98,53 +138,37 @@ kiseki-admin config show --all             # every peer
 ## Node management
 
 Kiseki uses Raft consensus groups for metadata and log replication.
-Adding or removing nodes is done through Raft membership changes, which
-are zero-downtime and zero-data-loss operations.
+Membership is fixed by `KISEKI_RAFT_PEERS` at start-up; there is no
+operator command to add or remove a voter.
 
 ### Adding a node
 
-1. Deploy `kiseki-server` on the new host with a unique `KISEKI_NODE_ID`
-   and the full `KISEKI_RAFT_PEERS` list (including the new node).
+**What ships:** start `kiseki-server` with a unique `KISEKI_NODE_ID` and
+a `KISEKI_RAFT_PEERS` list that includes it, and restart the existing
+nodes with the same list. There is no `node add` command (the
+`kiseki-server node add` form shown in earlier versions of this page
+does not exist).
 
-2. Start the service. The node registers with the cluster and begins
-   receiving Raft log entries as a learner.
-
-3. Promote the node to a voter once it has caught up:
-
-   ```bash
-   kiseki-server node add --node-id 4
-   ```
-
-4. The node receives shard assignments and begins participating in Raft
-   elections and commit quorums.
-
-**Catch-up requirement (I-SF3)**: A learner must fully catch up with the
-leader's committed index before being promoted to voter. The old voter
-remains in membership until the new voter is promoted.
+**Specified, not enforced — learner catch-up (I-SF3):** a new member
+must catch up to the leader's committed index as a learner before
+being promoted to voter, and the old voter stays in membership until
+then. The rule is proven but has no production caller; see B4 in
+[`2026-12-11-proven-rules-not-enforced.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-11-proven-rules-not-enforced.md).
+Add one node at a time and watch `kiseki-admin shards` until every shard
+reports a leader before adding the next.
 
 ### Removing a node
 
-1. Drain the node to migrate its shard assignments to other nodes:
+**What ships:** `kiseki-admin drain <node-id>` steers traffic away (see
+[Drain](#drain-adr-035-5)). Nothing migrates the node's shards or
+replaces its Raft voter slots, and there is no `node remove` command.
 
-   ```bash
-   kiseki-server node drain --node-id 4
-   ```
-
-2. Wait for all shards to be migrated. The drain operation uses Raft
-   membership changes (add learner on target, promote, demote source)
-   for each shard hosted on the node.
-
-3. Once drained, remove the node from the cluster:
-
-   ```bash
-   kiseki-server node remove --node-id 4
-   ```
-
-4. Stop the `kiseki-server` process and decommission the hardware.
-
-**Safety**: Removing a node without draining first triggers automatic
-shard repair, but this is reactive rather than proactive. Always drain
-first for orderly removal.
+**Specified, not built:** an orderly removal that adds a learner on a
+target, promotes it, and demotes the source for every shard on the node
+(ADR-035). Until it ships, removing a node means a planned
+`KISEKI_RAFT_PEERS` change with a full restart, and the node's
+chunk fragments are re-created only by the cross-node scrub (every
+600 s, multi-node clusters only) from surviving replicas.
 
 ### Cluster sizing
 
@@ -152,70 +176,68 @@ first for orderly removal.
   writes).
 - **Recommended**: 5+ nodes for production. Tolerates 2 simultaneous
   node failures.
-- **Key manager**: Deploy on a dedicated 3-5 node HA cluster, separate
-  from storage nodes. The system key manager must be at least as
-  available as the log (I-K12).
+- **Key manager**: runs in-process on every storage node today. A
+  dedicated 3-5 node key-manager cluster at least as available as the
+  log (I-K12) is **specified, not built** — see
+  [Key Management](key-management.md#system-key-manager).
 
 ---
 
 ## Shard management
 
 Shards are the smallest unit of totally-ordered deltas, backed by one
-Raft group. They split automatically when size or throughput thresholds
-are exceeded (I-L6).
+Raft group.
 
 ### Viewing shard status
 
 ```bash
-# List all shards
-kiseki-server shard list
-
-# Get details for a specific shard
-kiseki-server shard info --shard-id shard-0001
-
-# Check shard health
-kiseki-server shard health --shard-id shard-0001
+kiseki-admin shards                                        # per-shard leader map
+kiseki-storage --endpoint http://node1:9100 shards list [--tenant <id>]
+kiseki-storage --endpoint http://node1:9100 shards get <shard-id>
 ```
 
-### Automatic shard split
+### Shard split
 
-Shards have a hard ceiling triggering mandatory split (I-L6). The
-ceiling is configurable across three dimensions:
-
-- **Delta count**: Maximum number of deltas in a shard.
-- **Byte size**: Maximum total size of shard data.
-- **Write throughput**: Maximum sustained write rate.
-
-Any dimension exceeding its ceiling forces a split. The split operation:
-
-1. Selects a split boundary (key range partition).
-2. Creates a new shard for the upper range.
-3. Continues accepting writes during the split (I-O1).
-4. Notifies the control plane, views, and clients of the new shard
-   topology.
-
-### Manual shard split
+**What ships:** manual split only.
 
 ```bash
-kiseki-server shard split --shard-id shard-0001 --boundary "..."
+kiseki-admin shard split <shard-id> [--pivot <64-hex-char key>]   # via HTTP → gRPC
+kiseki-storage --endpoint http://node1:9100 shards split <shard-id>
+kiseki-storage --endpoint http://node1:9100 shards merge <left> <right>
 ```
+
+Without `--pivot` the split point is the midpoint of the shard's key
+range. The gRPC handler forwards to the shard leader.
+
+**Specified, not built — automatic split (I-L6):** a hard ceiling on
+delta count, byte size or write throughput forces a split, while
+writes continue (I-O1). The planner exists
+(`kiseki-log/src/auto_split.rs`: `check_split`, `plan_split`,
+`execute_split`) but has no production caller, so a shard never splits
+on its own. Watch shard growth yourself; note that
+`kiseki_shard_delta_count` is not populated (see
+[Monitoring](monitoring.md#registered-metrics)).
 
 ### Shard maintenance mode
 
-Set a shard to read-only for maintenance operations:
+**What ships:**
 
 ```bash
-# Enable maintenance mode (writes rejected with retriable error)
-kiseki-server shard maintenance --shard-id shard-0001 --enabled
+kiseki-storage --endpoint http://node1:9100 shards maintenance <shard-id> on
+kiseki-storage --endpoint http://node1:9100 shards maintenance <shard-id> off
 ```
 
-During maintenance mode (I-O6):
+This RPC accepts only the bootstrap shard (any other id returns
+`NotFound`), flips a **node-local** flag that is not replicated
+(`committed_at_log_index` is always 0), and that flag is consulted only
+by the cross-node chunk server when a peer pushes a fragment to this
+node. It does **not** put the shard's log into the `Maintenance` state,
+so client writes through the gateways continue.
 
-- Write commands are rejected with a retriable error.
-- Read operations continue normally.
-- In-progress compaction and GC continue but no new triggers fire from
-  write pressure.
-- Shard splits do not initiate.
+The log does reject `AppendDelta` with a retriable `MaintenanceMode`
+error when a shard's state is `Maintenance` (I-O6), but no operator CLI
+sets that state; it is reachable only through the `LogService`
+`SetMaintenance` gRPC call.
 
 ### Cross-shard operations
 
@@ -229,80 +251,99 @@ cross-shard moves via copy + delete.
 
 Affinity pools are groups of storage devices sharing a device class.
 Pools are the unit of capacity management and durability policy.
+All pool verbs below are `kiseki-storage --endpoint http://<node>:9100 …`.
 
 ### Viewing pools
 
 ```bash
-# List all pools
-kiseki-server pool list
-
-# Get pool details including capacity and health
-kiseki-server pool status --pool-id fast-nvme
+kiseki-storage --endpoint http://node1:9100 pools list
+kiseki-storage --endpoint http://node1:9100 pools get fast-nvme
+kiseki-storage --endpoint http://node1:9100 pools status fast-nvme
 ```
 
 ### Creating a pool
 
 ```bash
-kiseki-server pool create --pool-id fast-nvme --device-class NvmeU2 \
-  --ec-data 4 --ec-parity 2
+kiseki-storage --endpoint http://node1:9100 pools create fast-nvme \
+  --class nvme --durability erasure_coding --data-shards 4 --parity-shards 2
+# or: --durability replication --copies 3
 ```
 
-**Important**: EC parameters (`ec_data_chunks`, `ec_parity_chunks`) are
-immutable per pool after creation (I-C6). Changing them requires
-creating a new pool and migrating data via `ReencodePool`.
+**Important**: EC parameters are immutable per pool after creation
+(I-C6).
 
 ### Setting pool durability
 
 ```bash
-# Switch pool durability strategy (applies to new chunks only)
-kiseki-server pool set-durability --pool-id fast-nvme \
-  --ec-data 4 --ec-parity 2
+kiseki-storage --endpoint http://node1:9100 pools set-durability fast-nvme \
+  --durability erasure_coding --data-shards 4 --parity-shards 2
 ```
 
-Existing chunks retain their original EC config. Re-encoding requires
-an explicit `ReencodePool` RPC.
+**What ships:** the RPC rejects any pool that already holds data
+(`FailedPrecondition`); it only changes an empty pool. Re-encoding
+existing chunks (`ReencodePool`) is **specified, not built**.
 
 ### Rebalancing a pool
 
-Rebalance distributes data evenly across devices in a pool:
-
 ```bash
-# Start rebalance
-kiseki-server pool rebalance --pool-id fast-nvme
-
-# Cancel a running rebalance
-kiseki-server pool cancel-rebalance --pool-id fast-nvme
+kiseki-storage --endpoint http://node1:9100 pools rebalance fast-nvme [--throughput <mb/s>]
+kiseki-admin pool rebalance <pool>        # HTTP equivalent
 ```
 
-Rebalance runs at the configured `rebalance_rate_mb_s` (default
-50 MB/s) to limit impact on production traffic.
+**What ships:** the RPC records a rebalance id and returns it. No
+rebalance worker exists (`storage_admin.rs`: "Real rebalance worker
+isn't implemented"), so no data moves. There is no cancel-rebalance
+command. Recorded in §2 of
+[`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
 
-### Device evacuation
-
-When a device shows signs of failure (SMART wear > 90% for SSD, > 100
-bad sectors for HDD), automatic evacuation is triggered (I-D3).
-Evacuation can also be initiated manually:
+### Devices and evacuation
 
 ```bash
-# Start evacuation
-kiseki-server device evacuate --device-id nvme-0001
-
-# Cancel evacuation
-kiseki-server device cancel-evacuation --device-id nvme-0001
+kiseki-storage --endpoint http://node1:9100 devices list [--pool <name>]
+kiseki-storage --endpoint http://node1:9100 devices get <device-id>
+kiseki-storage --endpoint http://node1:9100 devices add <pool> <device-id> [--capacity <bytes>] [--class <kind>]
+kiseki-storage --endpoint http://node1:9100 device-health [--device <id>]
 ```
 
-Evacuation migrates all chunks from the device to other devices in the
-same pool. Device removal (`RemoveDevice`) is rejected unless the device
-state is `Removed` (post-evacuation) (I-D5).
+> **Warning — device removal is unguarded and evacuation moves no data.**
+>
+> - `devices evacuate <device-id>` (and `kiseki-admin device evacuate`)
+>   checks the device exists, registers an evacuation id with zero
+>   progress, and returns. No worker copies chunks off the device.
+>   `devices cancel-evacuation <id>` only deletes that registration.
+> - `devices remove <device-id>` (and `kiseki-admin device remove`)
+>   strips the device from its pool **immediately, whatever its state**.
+>   I-D5 says removal must be rejected unless the device is `Removed`
+>   after evacuation; that guard is not enforced (B1 in
+>   [`2026-12-11-proven-rules-not-enforced.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-11-proven-rules-not-enforced.md),
+>   ADR-050). Removing a device that holds the only copy of a chunk
+>   loses that chunk.
+> - Automatic evacuation on SMART wear (> 90 % SSD, > 100 bad sectors
+>   HDD, I-D3) is **not wired**: the predicate exists but has no caller.
+>
+> Before removing a device on a multi-node cluster, confirm with
+> `kiseki-storage … repairs list` and a scrub
+> (`kiseki-storage … scrub`) that its chunks have replicas elsewhere.
 
-Device state transitions: `Healthy -> Degraded -> Evacuating -> Failed -> Removed`.
-All transitions are recorded in the audit log (I-D2).
+Specified device lifecycle (I-D2, not verified as enforced here):
+`Healthy -> Degraded -> Evacuating -> Failed -> Removed`, with every
+transition audited.
 
 ### Pool capacity thresholds
 
-Pool writes are rejected when the pool reaches the Critical threshold
-(I-C5). Thresholds vary by device class to account for SSD/NVMe GC
-pressure at high fill levels:
+```bash
+kiseki-storage --endpoint http://node1:9100 pools set-thresholds fast-nvme \
+  [--warn N] [--critical N] [--readonly N] [--target N]
+kiseki-admin pool set-threshold <pool> --warning N --critical N --readonly N
+```
+
+**What ships (checked):** the chunk store rejects a write with
+`PoolFull` (→ ENOSPC / HTTP 507) when the pool has fewer free bytes
+than the write needs (`has_capacity`). Whether the write path applies
+the percentage states below was **not verified** for this page.
+
+**Specified (I-C5)** — thresholds by device class, to account for
+SSD/NVMe GC pressure at high fill levels:
 
 | State | NVMe/SSD | HDD | Behavior |
 |-------|----------|-----|----------|
@@ -312,91 +353,77 @@ pressure at high fill levels:
 | ReadOnly | 92-97% | 97-99% | In-flight writes drain, no new writes |
 | Full | 97-100% | 99-100% | ENOSPC to clients |
 
-Pool redirection stays within the same device class only. ENOSPC is
-returned when the pool is Full.
+Pool redirection stays within the same device class only.
 
 ---
 
 ## Maintenance mode
 
-Cluster-wide or per-shard maintenance mode sets the cluster (or specific
-shards) to read-only (I-O6).
+> **Warning — cluster-wide maintenance mode does not stop writes.**
+> `kiseki-admin maintenance on`, the dashboard toggle and
+> `POST /ui/api/ops/maintenance` only record an `admin` event and
+> return `{"status": "ok"}`. Writes, compaction, GC and splits all
+> continue. `kiseki-server maintenance on` is a placeholder that prints
+> a message. Recorded in §2 of
+> [`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
 
-### Enabling cluster-wide maintenance
+To actually quiesce writes today, stop client traffic at the source
+(unmount FUSE clients, stop S3/NFS clients, or firewall the gateway
+ports).
 
-```bash
-# Via the admin dashboard
-curl -X POST http://node1:9090/ui/api/ops/maintenance \
-  -H 'Content-Type: application/json' \
-  -d '{"enabled": true}'
+**Specified, not built (I-O6):** cluster-wide or per-shard
+maintenance makes the cluster read-only:
 
-# Via the kiseki-server CLI
-kiseki-server maintenance on
-```
-
-### Maintenance mode behavior
-
-- All write commands are rejected with a retriable error code
-  (`MaintenanceMode`). Clients can retry after maintenance ends.
-- Read operations continue normally.
-- In-progress compaction and GC complete their current run.
-- New shard splits, compaction triggers, and GC triggers from write
-  pressure are suppressed.
-- Maintenance mode is the prerequisite for:
-  - Schema migration on upgrade
-  - Inline threshold increase (optional migration of small chunked files
-    back to inline)
-  - Full cluster re-encryption
-
-### Disabling maintenance
-
-```bash
-curl -X POST http://node1:9090/ui/api/ops/maintenance \
-  -H 'Content-Type: application/json' \
-  -d '{"enabled": false}'
-```
-
-Writes resume immediately. Clients that were retrying will succeed on
-their next attempt.
+- All write commands are rejected with a retriable `MaintenanceMode`
+  error; clients retry after maintenance ends.
+- Reads continue.
+- In-progress compaction and GC complete their current run; new shard
+  splits, compaction and GC triggers from write pressure are
+  suppressed.
+- Maintenance mode is the prerequisite for schema migration, an inline
+  threshold increase, and full cluster re-encryption.
 
 ---
 
 ## Schema migration on upgrade
 
-Kiseki uses versioned on-disk formats. Upgrades that change the schema
-follow this procedure:
+Kiseki uses versioned on-disk formats; the superblock on each data
+device carries a format version (ADR-029). This page has not verified
+the migration path that consumes it.
+
+Because maintenance mode does not stop writes (above), a schema-changing
+upgrade must be done with **all nodes stopped**:
 
 1. **Read the release notes** for migration requirements. Not every
    release requires migration.
-
-2. **Enable maintenance mode** on the cluster to prevent writes during
-   migration.
-
-3. **Stop all nodes** in the cluster.
-
-4. **Upgrade the binaries** on all nodes (`kiseki-server`,
-   `kiseki-keyserver`, `kiseki-client-fuse`).
-
-5. **Start nodes one at a time.** On startup, each node detects the old
-   schema version (via the superblock on each data device and the
-   metadata-store version) and applies migration automatically.
-
-6. **Verify migration** by checking the admin dashboard and node logs.
-
-7. **Disable maintenance mode** to resume normal operations.
+2. **Stop client traffic** at the source (maintenance mode will not do
+   it).
+3. **Take a cold copy** of each node's stores — the snapshot command
+   captures no data. See
+   [Backup & Recovery](backup-recovery.md#manual-cold-copy-the-only-backup-that-captures-data).
+4. **Stop all nodes** in the cluster.
+5. **Upgrade the binaries** on all nodes (`kiseki-server`, and
+   `kiseki-admin`, `kiseki-storage`, `kiseki-client` where installed).
+6. **Start nodes one at a time** and read each node's log before
+   starting the next. A boot that would move a tier store refuses to
+   start with an `ADR-049 I-CP-Move tripped` error — see the
+   [ADR-049 migration runbook](../operations/adr-049-migration-runbook.md).
+7. **Verify** with `kiseki-admin status`, `kiseki-admin shards` and the
+   node logs.
+8. **Resume client traffic.**
 
 ### Rolling upgrades
 
-For minor releases that do not change the on-disk format, rolling
-upgrades are supported:
+For releases that do not change the on-disk format:
 
-1. Drain a node (`DrainNode`).
+1. `kiseki-admin drain <node-id>` to steer clients away (it does not
+   migrate data — see [Drain](#drain-adr-035-5)).
 2. Stop the node.
 3. Upgrade the binary.
 4. Start the node.
-5. Wait for it to rejoin and catch up.
-6. Repeat for the next node.
+5. Wait until `kiseki-admin shards` shows a leader for every shard and
+   the node's log shows it serving.
+6. `kiseki-admin drain cancel <node-id>`, then repeat for the next node.
 
-The superblock on each data device carries a format version (ADR-029).
-Format version mismatches are detected at device open and handled by
-the migration path.
+Only one node may be down at a time on a 3-node cluster, or quorum is
+lost.

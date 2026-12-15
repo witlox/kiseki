@@ -1,6 +1,10 @@
 # ADR-048: Slab-EC compactor — amortise EC fan-out across writes
 
-**Status**: Proposed.
+**Status**: Accepted (2026-12-15) at rev 2 — chunk location moved out of
+compositions; see "Rev 2" below. Rev 1 was measured correctness-neutral
+on the hot path (`specs/performance/2026-05-31-local-slab-ec.md`: median
+Δ −0.01 %, 0/30 cells beyond ±10 %). Whether the code follows rev 1 or
+rev 2 is not checked here. Adversary gate-1 on the rev-2 changes is still required before they are implemented; acceptance settles the design, not its enforcement.
 **Date**: 2026-05-31.
 **Deciders**: Architect + domain expert.
 **Adversarial review**: pending; required before implementation (Phase 5
@@ -12,6 +16,57 @@ I-CS1 (no-loss floor), I-L5 (chunks-before-metadata visibility), F-D7
 (orphan-fragment scrub).
 
 ---
+
+## Rev 2 (2026-12-15) — a chunk's location belongs to the chunk, not to its referrers
+
+Rev 1 stored `ChunkRefLocation` in every composition's `chunk_refs` and
+flipped it with a per-shard Raft delta from a per-shard compactor. Checked
+against `specs/theorem.md`, that fails clause (I):
+
+- Under cross-tenant dedup (the default, ADR-044) one physical chunk is
+  referenced by compositions on many shards. A per-shard compactor that
+  migrates a chunk flips **its own** shard's references and then — by
+  rev 1's eviction rule 1 — may evict the hot copy, while a composition on
+  another shard still says `Hot`. That composition's next read finds no
+  bytes: `refs(σ) ⊄ durable(C)`.
+- Flipping every referrer together would need atomicity across shards,
+  which the theorem's corollary C6 shows (O) cannot provide.
+- Slab rewrites ("Slab GC") re-locate live chunks again, multiplying the
+  cross-shard flips.
+
+It also put physical placement inside the folded state `σ`, so a storage
+migration became a semantic state change. Tiering should be invisible to
+the filesystem; the theorem now states that as corollary C9.
+
+**Decision (rev 2).**
+
+1. A chunk's location (`Hot { pool }` | `Cold { slab_id, offset_in_slab,
+   length }`) is recorded **once**, in a replicated per-chunk location
+   record keyed by `chunk_id` alone — the physical identity, so that
+   cross-tenant dedup yields one record, not one per tenant. Compositions
+   carry the `chunk_id` and nothing about placement. `ChunkRefLocation`
+   leaves `ChunkRef`.
+2. The compactor is **per pool**, not per shard, and is the single writer
+   of the location records for its pool. Step 6a writes one location
+   record per migrated chunk; no composition delta is emitted.
+3. Reads resolve `chunk_id → location` through that record (cached on
+   the gateway); the composition lookup is unchanged.
+4. Hot-tier eviction (rule 1) and slab rewrites consult and update the
+   location record only.
+5. `I-SE1` and `I-SE4` are restated in `specs/invariants.md` to say this.
+
+Open for gate-1: which replicated store holds the location record. It
+must meet the theorem's (D), because losing it loses the only map from a
+`chunk_id` to its cold-tier bytes. The cluster chunk state layer is the
+obvious candidate, but it is keyed by `(tenant_id, chunk_id)`, so using
+it needs a per-`chunk_id` sub-record.
+
+The protocol model `verification/protocols/SlabCompactorTiering.lean`
+already models location as a field of a single per-chunk state, so it
+matches rev 2 and never matched rev 1.
+
+Where the sections below still say "composition store's chunk_refs" or
+match on `ref.location`, rev 2 governs.
 
 ## Problem
 
@@ -245,10 +300,10 @@ New invariants added by this ADR (ID space continues from ADR-030):
 
 | ID | Statement |
 |---|---|
-| I-SE1 | A composition's `chunk_refs[i].location` flips from `Hot` to `Cold` atomically via Raft delta, AFTER the cold-tier slab is durable on `min_acks` placement nodes (preserves I-L5). |
+| I-SE1 | ~~A composition's `chunk_refs[i].location` flips from `Hot` to `Cold` atomically via Raft delta~~ (rev 1) — **rev 2:** a chunk's location record flips from `Hot` to `Cold` atomically, written once by the pool's compactor, AFTER the cold-tier slab is durable on `min_acks` placement nodes (preserves I-L5). Compositions carry no location. |
 | I-SE2 | The compactor MUST NOT migrate a chunk to a slab before the chunk's `min_acks`-durable confirmation on the hot tier (preserves I-CS1). |
 | I-SE3 | A slab fragment is deleted from a placement node ONLY when the slab's per-chunk refcount table shows every chunk in the slab is unreferenced. Partial deletions rewrite the slab; they do not delete fragments. |
-| I-SE4 | Hot-tier eviction of a chunk is permitted ONLY when its `ChunkRef::location == Cold` AND the slab quorum has confirmed durability. |
+| I-SE4 | Hot-tier eviction of a chunk is permitted ONLY when its location record says `Cold` AND the slab quorum has confirmed durability (rev 2: the record, not any composition's `ChunkRef`). |
 | I-SE5 | Slab fragment placement uses the same `pick_placement` rendezvous hash as per-PUT EC (deterministic, stateless, no separate slab placement state to corrupt). |
 | I-SE6 | Compactor backlog metric reflects per-pool oldest pending-migration chunk's age. Sustained `> 60 s` at hard-limit triggers backpressure on the gateway's `is_async_ack_eligible` for that pool. |
 

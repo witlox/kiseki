@@ -1,111 +1,99 @@
 # gRPC Services
 
-Kiseki exposes several gRPC services across two network ports. Data-path
-services run on port 9100. The advisory service runs on a separate
-listener at port 9101 (isolated runtime, ADR-021).
+Service definitions live in `specs/architecture/proto/kiseki/v1/*.proto`.
+Code is generated into the `kiseki-proto` crate. This page lists every
+service in those files and says whether `kiseki-server` actually serves
+it (`crates/kiseki-server/src/runtime.rs`).
+
+## Listeners
+
+| Port (default) | Env var | What is served |
+|---|---|---|
+| 9100 | `KISEKI_DATA_ADDR` | Data-path gRPC: `ControlService`, `KeyManagerService`, `LogService`, `AdminService`, `StorageAdminService`, `ClusterChunkService`, and `GatewayDataService` when the native binding selector plans its gRPC binding |
+| 9101 | `KISEKI_ADVISORY_ADDR` | `WorkflowAdvisoryService` (isolated runtime, ADR-021) |
+| 9102 | `KISEKI_ADVISORY_STREAM_ADDR` | Advisory stream listener |
+| 9103 | — | Native TCP-framed binding of `GatewayDataService` (ADR-042 §2.2; postcard-framed, not gRPC) |
+| data port + 50 (9150) | — | Inter-node fabric TCP-framed listener for chunk fragments (same handler as `ClusterChunkService`) |
+
+| Service | Proto | Served by `kiseki-server`? |
+|---|---|---|
+| `LogService` | `log.proto` | Yes, 9100 |
+| `KeyManagerService` | `key.proto` | Yes, 9100 |
+| `TenantKeyService` | `key.proto` | **No** — defined, not registered |
+| `ControlService` | `control.proto` | Yes, 9100 |
+| `AdminService` | `admin.proto` | Yes, 9100 |
+| `StorageAdminService` | `storage_admin.proto` | Yes, 9100 |
+| `ClusterChunkService` | `cluster_chunks.proto` | Yes, 9100 |
+| `GatewayDataService` (`kiseki.v1.native`) | `gateway_data.proto` | Yes, gRPC on 9100 and TCP-framed on 9103 |
+| `WorkflowAdvisoryService` | `advisory.proto` | Yes, 9101 |
+| `AuditExportService` | `audit.proto` | **No** — defined, not registered |
 
 ---
 
 ## LogService
 
-**Port**: 9100 (data fabric)
-**Provider**: `kiseki-log` (via `kiseki-server`)
-**Consumers**: Composition, View stream processors, Gateway, Client
+**Port**: 9100 · **Provider**: `kiseki-log` via `kiseki-server`
 
-| RPC | Type | Description |
-|---|---|---|
-| `AppendDelta` | Unary | Append a delta to a shard. Returns the assigned sequence number. Commits via Raft majority before ack (I-L2). |
-| `ReadDeltas` | Server streaming | Read a range of deltas from a shard. Used by view stream processors for materialization. |
-| `TruncateLog` | Unary | Trigger delta GC up to the minimum consumer watermark. Returns the new GC boundary. |
-| `ShardHealth` | Unary | Query shard health, Raft state, and replication status. |
-| `SplitShard` | Unary | Trigger mandatory shard split at a given boundary. |
-| `SetMaintenance` | Unary | Enable or disable maintenance mode on a shard (I-O6). |
-| `CompactShard` | Unary | Trigger compaction (header-only merge, I-O2). |
+| RPC | Description (from `log.proto`) |
+|---|---|
+| `AppendDelta` | Append a delta to a shard. Returns the assigned sequence number. |
+| `AppendChunkAndDelta` | Append a delta and its new `cluster_chunk_state` rows atomically. A follower gateway that hits `ForwardToLeader` re-issues the append here against the shard leader. |
+| `ReadDeltas` | Read deltas in `[from, to]` inclusive from a shard. |
+| `ShardHealth` | Shard health and metadata. |
+| `SetMaintenance` | Set or clear maintenance mode on a shard (I-O6). |
+| `DecrementChunkRefcount` | Decrement a chunk's replicated refcount on the shard leader (forward half of the delete path, I-C2). |
+
+Log truncation/GC, shard split and compaction are not `LogService` RPCs.
+Split and merge are exposed through `StorageAdminService`
+(`SplitShard`, `MergeShards`).
 
 ---
 
 ## KeyManagerService
 
-**Port**: Internal network (dedicated key manager cluster)
-**Provider**: `kiseki-keymanager` (via `kiseki-keyserver`)
-**Consumers**: Storage nodes (chunk encryption), Gateway, Client
+**Port**: 9100, served in-process by `kiseki-server` · **Provider**: `kiseki-keymanager`
 
-| RPC | Type | Description |
-|---|---|---|
-| `FetchMasterKey` | Unary | Fetch the master key for a given epoch. Used at node startup and rotation. |
-| `RotateKey` | Unary | Rotate system or tenant keys. Creates a new epoch. |
-| `CryptoShred` | Unary | Destroy tenant KEK, rendering all tenant data unreadable. |
-| `FullReEncrypt` | Unary | Trigger full re-encryption of a tenant's data under new keys. |
-| `FetchTenantKek` | Unary | Fetch tenant KEK for wrapping/unwrapping operations. |
-| `CheckKmsHealth` | Unary | Check tenant KMS provider connectivity. |
-| `KeyManagerHealth` | Unary | Query key manager cluster health and Raft state. |
+| RPC | Description (from `key.proto`) |
+|---|---|
+| `FetchMasterKey` | Fetch the master key for an epoch. Called at server startup and on rotation. |
+| `CurrentEpoch` | Current epoch. |
+| `RotateSystemKey` | Rotate the system key; creates a new epoch. |
+| `Health` | Health check. |
 
-System DEK derivation is local (HKDF, no RPC). Only master key fetch and
-tenant KEK operations require network calls (ADR-003).
+The key manager never sees individual chunk IDs (ADR-003). System DEK
+derivation is local (HKDF, no RPC).
+
+## TenantKeyService (not served)
+
+Defined in `key.proto`, not registered by `kiseki-server`:
+`RotateTenantKey`, `CryptoShred`, `FullReEncrypt`, `CheckKmsHealth`.
+The `kiseki-admin keys rotate` / `keys shred` commands go through the
+HTTP admin API instead (see [CLI](cli.md)).
 
 ---
 
 ## ControlService
 
-**Port**: Management network
-**Provider**: `kiseki-control`
-**Consumers**: Admin CLI, storage nodes, advisory runtime
+**Port**: 9100 (the proto comment says "management network"; in the
+shipped server it shares the data-path listener) · **Provider**: `kiseki-control`
 
-### Tenant management
-
-| RPC | Description |
+| Group | RPCs |
 |---|---|
-| `CreateOrg` | Create a new organization (top-level tenant) |
-| `CreateProject` | Create a project within an organization |
-| `CreateWorkload` | Create a workload within an org or project |
-| `DeleteOrg` / `DeleteProject` / `DeleteWorkload` | Remove tenant hierarchy nodes |
+| Tenant lifecycle | `CreateOrganization`, `CreateProject`, `CreateWorkload`, `GetOrganization`, `ListOrganizations` |
+| Namespace | `CreateNamespace` |
+| IAM | `RequestAccess`, `ApproveAccess`, `DenyAccess` |
+| Policy | `SetQuota`, `SetComplianceTags`, `SetRetentionHold`, `ReleaseRetentionHold` |
+| Flavor | `ListFlavors`, `MatchFlavor` |
+| Federation | `RegisterPeer`, `ListPeers` |
+| Maintenance | `SetMaintenanceMode` |
 
-### Namespace and policy
-
-| RPC | Description |
-|---|---|
-| `CreateNamespace` | Create a tenant-scoped namespace |
-| `SetComplianceTags` | Set compliance regime tags (inherit downward) |
-| `SetQuota` | Set resource quotas at org/project/workload level |
-| `SetRetentionHold` | Create a retention hold on a namespace or composition |
-| `ReleaseRetentionHold` | Release an active retention hold |
-
-### IAM
-
-| RPC | Description |
-|---|---|
-| `RequestAccess` | Cluster admin requests access to tenant data |
-| `ApproveAccess` | Tenant admin approves access request |
-| `DenyAccess` | Tenant admin denies access request |
-
-### Operations
-
-| RPC | Description |
-|---|---|
-| `SetMaintenanceMode` | Enable/disable cluster-wide maintenance mode |
-| `ListFlavors` / `MatchFlavor` | Query and match deployment flavors |
-
-### Federation
-
-| RPC | Description |
-|---|---|
-| `RegisterFederationPeer` | Register a remote Kiseki cluster for async replication |
-
-### Advisory policy
-
-| RPC | Description |
-|---|---|
-| `SetAdvisoryPolicy` | Configure profiles, budgets, and state per scope |
-| `TransitionAdvisoryState` | Transition advisory state (enabled/draining/disabled) |
-| `GetEffectiveAdvisoryPolicy` | Compute effective policy for a workload (min across hierarchy) |
+There are no delete RPCs, and no advisory-policy RPCs, in `ControlService`.
 
 ---
 
 ## WorkflowAdvisoryService
 
-**Port**: 9101 (data fabric, separate listener)
-**Provider**: `kiseki-advisory` (via `kiseki-server`, isolated tokio runtime)
-**Consumers**: Native client, any authorized tenant caller
+**Port**: 9101 (separate listener) · **Provider**: `kiseki-advisory` via `kiseki-server`, isolated tokio runtime
 
 | RPC | Type | Description |
 |---|---|---|
@@ -142,10 +130,13 @@ tenant KEK operations require network calls (ADR-003).
 
 ## StorageAdminService (ADR-025)
 
-**Port**: Same as the data-path gRPC server (default `:50051`)
+**Port**: 9100, the data-path listener (`KISEKI_DATA_ADDR`). The
+`kiseki-storage` CLI defaults to `http://localhost:50051`, which does
+**not** match; pass `--endpoint http://<node>:9100` or set
+`KISEKI_STORAGE_ENDPOINT`.
 **Provider**: `kiseki-server`
-**Consumers**: Cluster admin via `kiseki-storage` CLI; programmatic admin tooling
-**Status**: 26 of 26 RPCs implemented end-to-end (W2-W7 landed 2026-05-03)
+**Consumers**: cluster admin via the `kiseki-storage` CLI; programmatic admin tooling
+**Status**: 26 RPCs defined in `storage_admin.proto`, all handled by `kiseki-server`
 
 | RPC | Type | Description |
 |---|---|---|
@@ -167,27 +158,50 @@ tenant KEK operations require network calls (ADR-003).
 
 **Observability**: every RPC emits `StorageAdminService.<RpcName>` OTEL span and bumps `kiseki_storage_admin_calls_total{rpc, outcome}` (outcome ∈ ok / client_error / server_error / unimplemented).
 
-**Cluster scope**: W4/W5 mutations are *node-local* today (`committed_at_log_index = 0` in responses). Multi-node Raft replication of these mutations via the cluster control shard's delta enum is documented as a follow-up in `specs/implementation/adr-025-storage-admin-api.md`.
+**Cluster scope**: device and pool mutations are *node-local* today:
+responses carry `committed_at_log_index = 0`. Raft replication of these
+mutations through the cluster control shard is a follow-up documented in
+`specs/implementation/adr-025-storage-admin-api.md`.
 
-**Producer wiring (W7 streams)**: the `DeviceHealth` and `IOStats` channels exist and admin clients can subscribe today, but the data-path producers (chunk-store device-state observer, chunk-cluster periodic IOStats sampler) land in follow-on PRs. Until then the streams hold open subscriptions but emit nothing.
+**Producer wiring**: the `DeviceHealth` and `IOStats` channels exist and
+admin clients can subscribe, but no production code publishes to them.
+The streams hold open subscriptions and emit nothing.
 
 ---
 
-## DiscoveryService
+## Other services
 
-**Port**: 9100 (data fabric)
-**Provider**: `kiseki-server`
-**Consumers**: Native client
+- **AdminService** (`admin.proto`, served on 9100): `CreateSnapshot`,
+  `RestoreSnapshot`, `ListSnapshots`.
+- **ClusterChunkService** (`cluster_chunks.proto`, served on 9100):
+  node-to-node fragment RPCs `PutFragment`, `GetFragment`,
+  `DeleteFragment`, `HasFragment`. When a TLS bundle is configured the
+  server wraps it with a SAN check.
+- **GatewayDataService** (`gateway_data.proto`, package
+  `kiseki.v1.native`, ADR-042): the native client data path. Covers
+  object ops (`PutObject`, `GetObject`, streams, multipart), POSIX-style
+  ops (`PathLookup`, `Open`, `Read`, `Write`, `Fsync`, `Close`,
+  `Setattr`, `Getattr`, `ReadDir`, `Mkdir`, `Unlink`, `RenameWithinShard`),
+  leases, `FetchDek` / `BatchFetchDek`, and `GetTopology`.
+- **AuditExportService** (`audit.proto`, **not served**):
+  `StreamTenantAudit`, `GetAuditConfig`, `SetAuditConfig`.
 
-Used by the native client to discover shards, views, and gateways from
-the data fabric without requiring direct control plane access (I-O4,
-ADR-008).
+## Discovery
+
+There is no `DiscoveryService` proto. It is listed in
+`specs/architecture/api-contracts.md` and is specified, not built
+(ADR-008). What ships for native-client discovery:
+
+- `GatewayDataService.GetTopology` (gRPC on 9100, TCP-framed on 9103).
+- The HTTP endpoints `GET /cluster/info` and
+  `GET /cluster/shards/{shard_id}/leader` on the metrics port (9090); see
+  [REST API](rest.md).
 
 ---
 
 ## Protocol binding
 
-- **Protobuf definitions**: `proto/kiseki/v1/*.proto`
+- **Protobuf definitions**: `specs/architecture/proto/kiseki/v1/*.proto`
 - **Generated code**: `kiseki-proto` crate
 - **Workflow ref header**: `x-kiseki-workflow-ref-bin` (16 raw bytes as
   gRPC binary metadata, not a proto field, per ADR-021)

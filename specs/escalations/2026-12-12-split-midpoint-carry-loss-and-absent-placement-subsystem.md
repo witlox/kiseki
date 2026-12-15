@@ -1,5 +1,7 @@
 # Split midpoint carry loss, and the absent automatic placement subsystem
 
+**Status** (triaged 2026-12-15 against `specs/theorem.md`, from this file's own text; not re-verified against code): **open (scope)** — the midpoint defect was fixed in this file; the absent automatic placement subsystem is a scope finding. Clauses: (O) for split; Π for placement.
+
 **Date**: 2026-12-12
 **From**: implementer (enforcement-parity phase 18e remainder)
 **To**: architect

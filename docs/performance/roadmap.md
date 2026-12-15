@@ -7,50 +7,45 @@ targets sit vs Lustre / Ceph / VAST on identical hardware). This doc
 is the **gap + plan** layer: where each protocol stands on the 6-node
 `default` profile, why, and the prioritised work to close it.
 
-Baseline measurements are the 2026-05-28 `default` matrix (RUN 3) —
-6 × `c3-standard-22-lssd` + 3 clients, EC-4+2,
-[`specs/performance/2026-05-28-gcp-matrix.md`](../../specs/performance/2026-05-28-gcp-matrix.md).
+## Current state (2026-12-15) — read this, not the body
 
-> ## ⚠ READ THIS BEFORE ACTING ON ANYTHING BELOW (added 2026-12-13)
->
-> **This document's baseline is 2026-05-28. The write path was
-> re-measured eleven times after that, most recently 2026-06-10, and the
-> bottleneck named in the TL;DR is no longer the bottleneck.** Sections
-> below that were written against the May baseline are individually
-> marked; where a section is unmarked and quotes a May number, treat the
-> number as history, not state.
->
-> **Current measured state** — 2026-06-10, `default` profile
-> (6 × `c3-standard-22-lssd` + 3 × `c3-standard-22`, europe-west1-b),
-> main `41b23b5`, 1.03 M ingress ops
-> ([`specs/performance/2026-06-10-gcp-p123-validation.md`](../../specs/performance/2026-06-10-gcp-p123-validation.md)):
->
-> | | Measured | vs. this doc's May baseline |
-> |---|---:|---|
-> | PUT ceiling (4 KiB, conn1 × 3) | **22 275 op/s** · p99 132 ms | 243 op/s → ×92 |
-> | GET (get-heavy, conn1/conc16 × 3) | **296 808 op/s** · p99 ~240 µs | 23 k op/s → ×13 |
->
-> **The two current binders** (per
-> [`specs/escalations/2026-08-27-write-path-to-half-read.md`](../../specs/escalations/2026-08-27-write-path-to-half-read.md)):
-> `intent_fan_inner` ≡ `pif.total` at **12.0 ms** and
-> `composition_record` at **13.5 ms**. Everything else on the put path is
-> microseconds (`inline_cache_insert` 7.3 µs, `encrypt` 8.1 µs,
-> `sm.append_delta_inner` 0.43 µs, `chunk_fan_inner` 0.07 µs on the
-> inline path). **Any sentence below naming a different current
-> bottleneck — the Raft round, log fsync, the chunk fan, the hydrator —
-> is history.**
->
-> **The tracked redesign is ADR-047 (decoupled write ack), not ADR-046.**
-> ADR-046 is the project's one Rejected ADR. ADR-047 is assessed in the
-> 2026-08-27 escalation as the right shape but **not buildable as
-> specified** (four Critical + three High findings), and at risk of W6's
-> fate because removing the 12.0 ms forward leaves the 13.5 ms journal.
->
-> **Millisecond figures in this doc are not interchangeable across
-> hardware.** A durability barrier measures **5.0–8.7 ms** on a consumer
-> NVMe (AMD Ryzen 7 6800H / ext4 / Crucial CT1000P3PSSD8, measured
-> 2026-12-13) and **~1 ms class** on GCP c3 local NVMe. Any figure below
-> that does not name its device cannot be compared to one that does.
+- **Last measured binary:** GCP `default`, 2026-06-10, main `41b23b5`:
+  PUT 22 275 op/s · p99 132 ms, GET 296 808 op/s
+  ([`2026-06-10-gcp-p123-validation.md`](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-06-10-gcp-p123-validation.md));
+  post-#256 reference cell 23 666 op/s on `896433a`, 2026-06-11 (GH #256).
+  Bulk: nothing since May 2026. Later write-path commits are unmeasured.
+- **One binder, nested:** the intent fan (`pif.total` 12.0 ms) sits
+  *inside* the 13.5 ms `composition_record` span; ~1.5 ms is
+  composition-specific. The "two binders" reading is retracted
+  ([`2026-12-14-write-envelope-matrix.md`](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-12-14-write-envelope-matrix.md) §1).
+- **ADR-047 decoupled ack is built** and has been the S3/native write path
+  since 2026-05-30 (`9290e3b1`); Accepted 2026-12-15, gate-2 owed. The
+  forward hop is **still on the ack path** (`pif.leader_first_hop`; no
+  off-ack-path `INTENT_FORWARD` exists in `crates/`).
+- **RF = N is the scaling blocker:** every node votes in every shard, so
+  aggregate write throughput is modelled flat in node count; RF = 3 is
+  specified (I-N3), not built
+  ([`2026-12-13-cluster-idle-under-full-load-rf-n.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-13-cluster-idle-under-full-load-rf-n.md)).
+  ~424 ms of the 449 ms GCP committer round is unexplained.
+- **Record:** [`specs/performance/INDEX.md`](https://github.com/witlox/kiseki/blob/main/specs/performance/INDEX.md).
+  Numbering: "W5" means #123 (ForwardToLeader WARN→DEBUG) only; the
+  fsync-domain design note further down is now titled without a W-label.
+
+Everything below is **history (2026-05-28 → 2026-12-13), not state.**
+Millisecond figures in it are not interchangeable across hardware: a
+durability barrier measured 5.0–8.7 ms on a consumer NVMe (2026-12-13)
+and ~1 ms class on GCP c3 local NVMe.
+
+---
+
+# History — not state
+
+Original baseline: the 2026-05-28 `default` matrix (RUN 3) — 6 ×
+`c3-standard-22-lssd` + 3 clients, EC-4+2,
+[`specs/performance/2026-05-28-gcp-matrix.md`](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-05-28-gcp-matrix.md).
+That snapshot records only native and S3-correctness cells; the RUN 3
+bulk figures in §"Where each protocol stands" have no dated snapshot
+behind them.
 
 > Honest framing (per the project's perf-reporting posture): the
 > minimal target is the `targets.md` derived number — `min(NIC, storage,
@@ -66,16 +61,18 @@ Baseline measurements are the 2026-05-28 `default` matrix (RUN 3) —
 > (`committer_pipeline.rs:99`), so it is **ON in every build since**.
 > `KISEKI_COMMITTER_PIPELINE_DEPTH=0` opts back into the legacy serial drain.
 >
-> So the two figures quoted as the current write-path binders —
-> `intent_fan_inner` **12.0 ms** and `composition_record` **13.5 ms** — are
-> both pre-fix by one day.
+> So the binder measured on 2026-06-10 — the intent fan, 12.0 ms, nested
+> inside the 13.5 ms `composition_record` span (one binder; see the
+> current-state header) — is pre-fix by one day.
 >
 > **A local 3-node probe has since measured the fix**
-> ([`2026-12-13`](../../specs/performance/2026-12-13-local-3node-committer-probe.md)):
-> pipelining is worth **+42 % at depth 2 and +73 % at depth 3** on the full
-> drain path (30.7k → 43.7k → 53.3k intents/s/shard). That is a loopback
-> number on three co-located nodes, so it bounds the non-networked floor
-> only — it does not give a post-fix `pif.total`.
+> ([`2026-12-13`](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-12-13-local-3node-committer-probe.md)):
+> pipelining is worth **+42 % at depth 2** (the default) on the full drain
+> path (30.7k → 43.7k intents/s/shard). The probe's +73 % at depth 3 is an
+> artifact of its pre-built saturating backlog, corrected in the same
+> record — depth 3 measured flat on the production-drain A/B. That is a
+> loopback number on three co-located nodes, so it bounds the
+> non-networked floor only — it does not give a post-fix `pif.total`.
 >
 > **Why that specifically matters for the intent fan.** The `pif.*`
 > decomposition exports and partitions cleanly (verified 2026-12-13,
@@ -84,13 +81,17 @@ Baseline measurements are the 2026-05-28 `default` matrix (RUN 3) —
 > ~80 %. `enqueue_wait` is time waiting for the flusher to take the batch —
 > i.e. queue wait behind the committer drain, whose round the 2026-06-10 GCP
 > run measured at **449 ms** per ~608-intent batch, serial. Pipelining is
-> precisely the fix for that wait, measured locally at **+33 % (depth 2)** to
-> **+47 %** on the full drain path, and the header of
-> `committer_pipeline.rs` argues the GCP lift is strictly larger because
-> those rounds are latency-dominated rather than CPU-bound.
+> precisely the fix for that wait (June 2026, local: +33 % at depth 2 on
+> raw rounds, +47 % on the drain path; 2026-12-13: +42 % on the drain
+> path), and the header of `committer_pipeline.rs` argues the GCP lift is
+> strictly larger because those rounds are latency-dominated rather than
+> CPU-bound.
 >
-> **This cannot be closed locally.** The 449 ms is replication RTT +
-> follower fsync + apply queue; the same 608-intent round costs 4.29 ms on
+> **This cannot be closed locally.** ~424 ms of the 449 ms is
+> **unexplained** — CPU, memory, fsync physics, shard fan-out and the
+> protocol chain have been ruled out
+> ([RF = N escalation](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-13-cluster-idle-under-full-load-rf-n.md)
+> §5 and update); the same 608-intent round costs 4.29 ms on
 > 3-node loopback release, ~105× less. Only a GCP run (`infra/gcp`,
 > `default` profile) settles it. Until then treat every write-path binder
 > here as **pre-fix and unverified**, not as current state.
@@ -101,9 +102,9 @@ Baseline measurements are the 2026-05-28 `default` matrix (RUN 3) —
 ## TL;DR
 
 > ⚠️ **The whole of this TL;DR is the 2026-06-01 state.** Every figure in
-> it has been superseded by the 2026-06-10 measurement in the banner
-> above (PUT 22 275 op/s, GET 296 808 op/s, binders `pif.total` 12.0 ms /
-> `composition_record` 13.5 ms). It is kept because the three
+> it has been superseded by the 2026-06-10 measurement in the header
+> above (PUT 22 275 op/s, GET 296 808 op/s, one nested binder: `pif.total`
+> 12.0 ms inside `composition_record` 13.5 ms). It is kept because the three
 > *falsifications* it records — no stacked off-CPU wait, no 41 ms
 > route-to-leader headroom, W1 rejected — are still true and still worth
 > not re-deriving. Read it as a ledger of what was ruled out, not as a
@@ -142,7 +143,7 @@ processing inbound AppendEntries — which is what we want them
 doing — and the 47× DROP in sched-switches between 1-client and
 3-client runs proves threads stay on CPU under more load. No
 contention, no idle puzzle, no hidden serialisation. See
-[`specs/performance/2026-06-01-gcp-partial.md`](../../specs/performance/2026-06-01-gcp-partial.md)
+[`specs/performance/2026-06-01-gcp-partial.md`](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-06-01-gcp-partial.md)
 for the actual numbers.
 
 **There is no 9-ms / 41-ms client-side-route-to-leader headroom.**
@@ -203,7 +204,7 @@ itself was retracted by the 2026-06-11 hostile audit (GH #226) — the
 no quorum and no replication. The audited budget is **100–200 k,
 conditional**; see [`targets.md`](targets.md) §360k-retraction. The live
 path to target is the ADR-047 sequencing in
-[`specs/escalations/2026-08-27-write-path-to-half-read.md`](../../specs/escalations/2026-08-27-write-path-to-half-read.md) §6.
+[`specs/escalations/2026-08-27-write-path-to-half-read.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-08-27-write-path-to-half-read.md) §6.
 
 ---
 
@@ -437,7 +438,7 @@ on its own — the headline win is signal clarity).
 | p99 (1 client) | 75 ms → 10-15 ms | 108 ms → 93 ms | ⚠️ tail-only −14 % |
 | sched-switches | −50 % | 1.7 M → 1.0 M (−41 %) | ✅ as predicted |
 
-Snapshot: [`specs/performance/2026-06-01-gcp-w6-rejected.md`](../../specs/performance/2026-06-01-gcp-w6-rejected.md).
+Snapshot: [`specs/performance/2026-06-01-gcp-w6-rejected.md`](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-06-01-gcp-w6-rejected.md).
 
 #### Why the hypothesis was wrong
 
@@ -487,13 +488,15 @@ the window). Two reasons:
 > ⚠️ **This diagnostic was built 2026-06-02 (`mem_gateway.rs:3470-3553`)
 > and run twice** — 2026-06-01 single-client and 2026-06-10 P1/P2/P3
 > validation. The `chunk_write` / `raft_commit` / `composition_record`
-> labels it proposes to compare **cannot rank the branches**: all three
-> are observed around the `try_join!` wall, so they report the same mean
-> by construction. The real per-fan labels are `chunk_fan_inner` /
-> `intent_fan_inner` / `parallel_fan_wall`
-> (`crates/kiseki-gateway/src/mem_gateway.rs:36-52, 3530-3553`); the
-> legacy three were deliberately kept pointing at the join wall for
-> dashboard back-compat. **Answer: both outcomes happened in sequence** —
+> labels it proposes to compare **cannot rank the branches**:
+> `chunk_write` and `raft_commit` are observed with the `try_join!` wall
+> value itself (`mem_gateway.rs:3553-3554`), and `composition_record` is
+> a function-level span that *encloses* the fan (started `:3129`,
+> observed `:3748`), so none of the three isolates a branch. The real
+> per-fan labels are `chunk_fan_inner` / `intent_fan_inner` /
+> `parallel_fan_wall` (`crates/kiseki-gateway/src/mem_gateway.rs:36-52,
+> 3530-3553`); the legacy labels were deliberately kept for dashboard
+> back-compat. **Answer: both outcomes happened in sequence** —
 > `chunk_fan_inner` dominated in June (11 303 µs vs `intent_fan_inner`
 > 1 712 µs), then inverted post-inlining (0.07 µs vs 12.0 ms). See the
 > CORRECTION section at the end of this file.
@@ -534,14 +537,17 @@ the window). Two reasons:
 >
 > **Three caveats on reading the output, before you book the cluster.**
 > The 2026-12-13 amendment to
-> [`specs/escalations/2026-08-27-write-path-to-half-read.md`](../../specs/escalations/2026-08-27-write-path-to-half-read.md)
+> [`specs/escalations/2026-08-27-write-path-to-half-read.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-08-27-write-path-to-half-read.md)
 > establishes: (1) `pif.flush_total` has an **unspanned region** —
 > per-intent wire conversion + batch encode + peer/leader resolution —
 > that only exists when `min_acks > 1`, i.e. in every real multi-node
 > deployment and never single-node; children account for only ~47.6 % of
 > `flush_total` at `min_acks = 2`. (2) `pif.total` / `.enqueue_wait` are
 > observed **per intent** while `.flush_total` / `.local_put` / `.topup`
-> are **per batch** — do not sum them per-intent at batch cap 16.
+> are **per batch** — do not sum them per-intent; normalise by
+> `kiseki_intent_put_batch_size` (the batch-max default is 64 since
+> 2026-06-11 and does not bound batch size, so the ratio is not a fixed
+> 1/16).
 > (3) `pif.leader_first_hop` — *the* span this hunt needs, since it is
 > the forward hop — is **confirmed reachable only remotely and not
 > confirmed emitting**; the 3-node test covering it is `#[ignore]`d. Also
@@ -550,7 +556,8 @@ the window). Two reasons:
 > shard *before* spending cluster time.
 >
 > The prepared-but-never-run A/B is
-> `KISEKI_INTENT_FAN_BATCH_MAX=128` (operator called teardown).
+> `KISEKI_INTENT_FAN_BATCH_MAX=128` (operator called teardown) — prepared
+> against the old default 16; the default has been 64 since `88d9d53f`.
 
 Pass 3's data says the forward hop adds ~30 % under aggregate load
 (amortised by openraft batching, not the 9-ms-per-write earlier
@@ -568,7 +575,7 @@ nothing; W3 was never built; the 360 k gate was retracted. What actually
 happened: **3 k → 22 275 op/s** by 2026-06-10, via #226 (P1/P2/P3
 ingress occupancy), #253, #255, #256 — none of which are in the W-series
 above. The forward trajectory is the ADR-047 sequencing in
-[`specs/escalations/2026-08-27-write-path-to-half-read.md`](../../specs/escalations/2026-08-27-write-path-to-half-read.md) §6,
+[`specs/escalations/2026-08-27-write-path-to-half-read.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-08-27-write-path-to-half-read.md) §6,
 against an audited budget of **100–200 k conditional**, not 360 k.
 
 ---
@@ -628,7 +635,7 @@ Issue states re-checked 2026-12-13 with `gh issue view <n>`:
 
 | Ref | What | Status (2026-05-28 claim) | **Tracker, 2026-12-13** |
 |---|---|---|---|
-| **#126** | Commit-bound writes — root cause "no batched Raft commit" + W1/W4 fix plan | updated this pass | **OPEN**, but its root cause is *withdrawn*: openraft does batch, W1 was rejected, and the binders are now `pif.total` / `composition_record` |
+| **#126** | Commit-bound writes — root cause "no batched Raft commit" + W1/W4 fix plan | updated this pass | **OPEN**, but its root cause is *withdrawn*: openraft does batch, W1 was rejected, and the 2026-06-10 binder is the intent fan (`pif.total`), nested inside `composition_record` |
 | **#133** | Hydrator applies ~50 deltas/s vs ~10 k ceiling | filed this pass | **OPEN**, premise withdrawn (see W3) |
 | **#123** | forward-to-leader at WARN on the hot path | open (W5) | **CLOSED** 2026-05-31 |
 | **#132** | forwarded writes (#114) skip fabric PutFragment quorum | open | **OPEN** |
@@ -638,9 +645,9 @@ Per-protocol functional state (post-#116): #127 (pNFS/NFS read-by-name,
 **CLOSED** 2026-05-28) and #130 (NFSv3 write, **CLOSED** 2026-05-28) are
 fixed + verified live.
 
-> ⚠️ **#128 (NFSv3 mount) is NOT closed.** This doc and
-> [`README.md`](README.md) both assert it is fixed; `gh issue view 128`
-> returns **OPEN** ("NFSv3 mount fails on multi-node cluster (showmount
+> ⚠️ **#128 (NFSv3 mount) is NOT closed.** This doc asserted it fixed
+> (README.md's copy of that claim is struck through);
+> `gh issue view 128` returns **OPEN** ("NFSv3 mount fails on multi-node cluster (showmount
 > RPC 'Unable to receive')"). One of the two is wrong and this doc cannot
 > tell which — either the fix landed and the issue was never closed, or
 > the claim was never verified. **Verify against a live cluster before
@@ -712,16 +719,17 @@ correctness-over-velocity posture for no measured gain.
 
 > ⚠️ **Item 1 contradicts this document's own W1 section.** ADR-046 was
 > built, measured flat, reverted, and is the project's **one Rejected
-> ADR** (`specs/fidelity/INDEX.md`: "52 ADRs — 42 Accepted, 7 Proposed,
-> 1 Rejected (ADR-046)"). It does not need adversary gate-1; it was
-> tried. The live redesign is **ADR-047** (decoupled write ack), whose
-> own sequencing and unmet preconditions are in
-> [`specs/escalations/2026-08-27-write-path-to-half-read.md`](../../specs/escalations/2026-08-27-write-path-to-half-read.md) §5–6.
+> ADR** (`specs/fidelity/INDEX.md`, re-measured 2026-12-15: "52 — 51
+> Accepted, 0 Proposed, 1 Rejected (ADR-046)"). It does not need adversary
+> gate-1; it was tried. **ADR-047** (decoupled write ack) is built and has
+> been the S3/native write path since 2026-05-30 (Accepted 2026-12-15,
+> gate-2 owed); the remaining sequencing questions are in
+> [`specs/escalations/2026-08-27-write-path-to-half-read.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-08-27-write-path-to-half-read.md) §5–6.
 > Item 1's "the `raft_commit` put-phase histogram (landed) measures the
 > lift" is also wrong: `raft_commit` is observed around the `try_join!`
 > wall and cannot attribute a branch — use `intent_fan_inner`.
 
-1. ~~**W1 — write coalescing → [ADR-046](../../specs/architecture/adr/046-write-coalescing-batched-commit.md).**
+1. ~~**W1 — write coalescing → [ADR-046](https://github.com/witlox/kiseki/blob/main/specs/architecture/adr/046-write-coalescing-batched-commit.md).**
    The 2026-05-28 work pin pointed the bottleneck: openraft log-fsync +
    replication are already batched/pipelined; the gap is the **serial
    per-shard apply with no coalescing of independent writes into a
@@ -755,13 +763,12 @@ correctness-over-velocity posture for no measured gain.
 
 ---
 
-## W5 — the fsync coalescing domain: NOT per node (design note, 2026-12-13)
+## Fsync coalescing domain: NOT per node (design note, 2026-12-13)
 
-> ⚠️ **Numbering error, kept so the cross-references below still
-> resolve.** "W5" in the fix plan above is ForwardToLeader WARN→DEBUG
-> (#123, landed 2026-05-31). This section is a *different* item that
-> reused the label. Every "W5" *inside this section* means this section,
-> not #123. See the numbering table in the fix plan.
+> **Label note.** This note was first written under the label "W5", which
+> already belonged to #123 (ForwardToLeader WARN→DEBUG). The heading no
+> longer carries it; where the text below still says "W5" it means *this
+> design note*, never #123.
 >
 > ⚠️ **Read the CORRECTION at the end of this section before acting on
 > any of it — the per-device recommendation is withdrawn.**
@@ -817,7 +824,7 @@ is the fsync amplification, measured directly. Assert the **scaling
 shape**, following `crates/kiseki-composition/tests/pending_overlay_scaling.rs`,
 not a wall-clock budget.
 
-### W5 probe results — measured 2026-12-13
+### Fsync-domain probe results — measured 2026-12-13
 
 `crates/kiseki-raft/tests/fsync_isolation.rs` plus a `#[cfg(test)]`
 persist counter in `fsync_coalescer.rs`. All ratio-asserting, none
@@ -919,16 +926,24 @@ trap, with the branches measured and very unequal.
 | `chunk_fan_inner` | 0.07 us (inline: no fan) |
 | `sm.append_delta_inner` | 0.43 us |
 | **`intent_fan_inner` (= `pif.total`)** | **12.0 ms** |
-| **`composition_record`** | **13.5 ms** |
+| `composition_record` (outer span — **encloses** the fan) | 13.5 ms (~1.5 ms composition-specific) |
 
-**This contradicts the W5 recommendation above.** `composition_record`'s
+> **Retracted 2026-12-14:** the paragraph below read `composition_record`
+> as a second, parallel binder. It is the outer span around the fan
+> ([`2026-12-14-write-envelope-matrix.md`](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-12-14-write-envelope-matrix.md) §1),
+> so the 13.5 ms is ~89 % fan and is **not** evidence of journal-mutex
+> contention. The conclusion about shared Databases survives on probe 4
+> below, not on this metric.
+
+~~**This contradicts the W5 recommendation above.** `composition_record`'s
 13.5 ms is characterised in the 2026-08-27 escalation as *"fjall
 journal-mutex contention on the shared SmallObjectStore Database under
 ingress load"* (#200-class: journal mutex + per-op overhead), despite
 100 ms buffered mode. So at ingress scale a **shared** Database is
-already measured as the second binder of the whole write path — and the
-known next lever is **KV separation / sharding the small-object store**
-(#267 verdict, #226 audit lever 3), i.e. *more* Databases, not fewer.
+already measured as the second binder of the whole write path~~ — the
+known next lever is still **KV separation / sharding the small-object
+store** (#267 verdict, #226 audit lever 3), i.e. *more* Databases, not
+fewer, now supported by probe 4 rather than by `composition_record`.
 
 W5 reasoned that shards should share a Database per device to amortise
 fsync. The amortisation is real (measured above, up to x33.9). But the
@@ -976,9 +991,13 @@ per-fan numbers that already existed.
 
 **The actual open question** is the one the 2026-08-27 escalation states:
 in-fan attribution of the 12.0 ms — ingress-to-leader forward hop vs.
-coalescer cap 16 vs. per-peer pool vs. remote intent-put service time —
+coalescer cap vs. per-peer pool vs. remote intent-put service time —
 is unresolved. A live A/B of `KISEKI_INTENT_FAN_BATCH_MAX=128` was
-prepared and never run (operator called teardown).
+prepared against that binary's default of 16 and never run (operator
+called teardown). **The default has been 64 since `88d9d53f`
+(2026-06-11)**, and the cap only short-circuits the 500 µs flush timer —
+`run_flush_cycle` takes all pending, so the cap does not bound batch size
+(`crates/kiseki-log/src/intent_fan_coalescer.rs:586-605`).
 
 > ⚠️ **Correction to the escalation's wording, checked 2026-12-13: the
 > `pif.*` sub-spans are NOT missing.** The escalation says "no finer
@@ -998,11 +1017,15 @@ prepared and never run (operator called teardown).
 > instrument.** That is a ~30-minute GCP pass, not an implementation
 > task. (`grep -rn 'pif\.' --include=*.rs crates/`.)
 
-That A/B and a run that reads the existing `pif.*` sub-spans are the
-next measurement, and ADR-047 is the tracked redesign — assessed in that
-escalation as the right shape but not buildable as specified, with four
-Critical findings, and explicitly at risk of W6's fate because removing
-the 12.0 ms forward leaves the 13.5 ms journal.
+A run that reads the existing `pif.*` sub-spans is the next measurement.
+~~ADR-047 is the tracked redesign — assessed in that escalation as the
+right shape but not buildable as specified … removing the 12.0 ms
+forward leaves the 13.5 ms journal.~~ **Superseded (2026-12-15):** ADR-047
+decoupled ack is built and has been the S3/native write path since
+2026-05-30 (`9290e3b1`; Accepted 2026-12-15, gate-2 owed); what remains
+unbuilt is moving the forward hop off the ack path. And the "13.5 ms
+journal" is the outer span around the fan, not a parallel branch — see
+the current-state header.
 
 ### ~~The instrument that would settle it~~ — **ALREADY BUILT. This section is the mistake it warns about.**
 

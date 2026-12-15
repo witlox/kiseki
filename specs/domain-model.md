@@ -3,6 +3,9 @@
 **Status**: Layer 1 complete. Updated for ADR-027 (Rust-only) and ADR-028 (External KMS).
 **Last updated**: 2026-04-22.
 
+What must be true of this model — the theorem every invariant serves — is
+stated in `specs/theorem.md`, which is read next.
+
 ---
 
 ## Bounded contexts

@@ -104,11 +104,14 @@ automatically via HTMX polling.
 | Card | Source metric | Description |
 |------|-------------|-------------|
 | Cluster Health | Node liveness | `N/M nodes healthy` with color coding: green (all healthy), yellow (degraded), red (all down). |
-| Raft Entries | `kiseki_raft_entries_total` | Total Raft entries applied across the cluster. |
-| Gateway Requests | `kiseki_gateway_requests_total` | Total S3 and NFS requests served. |
+| Raft Entries | `kiseki_raft_entries_total` | **Always 0** — the metric is registered but never incremented. |
+| Gateway Requests | `kiseki_gateway_requests_total` | Total **S3** requests served (NFS and native are not counted). |
 | Data Written | `kiseki_chunk_write_bytes_total` | Aggregate chunk bytes written. |
 | Data Read | `kiseki_chunk_read_bytes_total` | Aggregate chunk bytes read. |
-| Connections | `kiseki_transport_connections_active` | Active transport connections. |
+| Connections | `kiseki_transport_connections_active` | **Always 0** — registered but never set. |
+
+See [Monitoring](monitoring.md#registered-metrics) for which metrics are
+populated.
 
 Numbers are formatted with SI suffixes (K, M, B) and byte units (KB,
 MB, GB, TB) for readability.
@@ -118,10 +121,10 @@ MB, GB, TB) for readability.
 The dashboard stores up to 3 hours of metric history (configurable) in
 memory. Time-series charts show:
 
-- Raft entries over time
-- Gateway request rate
+- Gateway (S3) request rate
 - Chunk write/read throughput
-- Connection count
+
+(Raft-entry and connection series are flat at 0 — see the cards above.)
 
 Historical data is available via the API:
 
@@ -141,8 +144,8 @@ A table listing every node in the cluster with per-node metrics:
 |--------|-------------|
 | Node | Node address (hostname:port) |
 | Status | Health badge: green "Healthy" or red "Unreachable" |
-| Raft | Raft entries applied by this node |
-| Requests | Gateway requests served by this node |
+| Raft | Raft entries applied by this node (always 0 today) |
+| Requests | S3 requests served by this node |
 | Written | Chunk bytes written by this node |
 | Read | Chunk bytes read by this node |
 | Conns | Active transport connections on this node |
@@ -160,7 +163,9 @@ hotspots and imbalances:
   per node.
 - **Read throughput by node**: Bar chart comparing chunk bytes read per
   node.
-- **Request count by node**: Bar chart comparing gateway requests per
+- **Raft entries by node**: Bar chart — flat at 0 until
+  `kiseki_raft_entries_total` is populated.
+- **Request count by node**: Bar chart comparing S3 requests per
   node.
 
 Chart data is sourced from the chart-data API:
@@ -181,8 +186,8 @@ leader assignments and proxy-fallback / stale-leader counters.
 |-------|--------|
 | Per-shard leaders | `/ui/fragment/topology-shards` (mirrors `/cluster/info` `shards`) |
 | Proxy fallback toggle | `KISEKI_NATIVE_PROXY_FALLBACK` env var |
-| Proxy forwards | `kiseki_native_proxy_forwards_total{source_node,leader_node}` |
-| Stale-leader redirects | `kiseki_native_topology_stale_leader_redirects_total{protocol}` |
+| Proxy forwards | `kiseki_native_proxy_forwards_total{source_node,leader_node}` — registered, never incremented; reads 0 |
+| Stale-leader redirects | `kiseki_native_topology_stale_leader_redirects_total{protocol,tenant}` |
 
 Operators can also pull this via `kiseki-admin shards` and
 `kiseki-admin forwarding` (both honour `--json`).
@@ -191,11 +196,15 @@ Operators can also pull this via `kiseki-admin shards` and
 
 ## Pools tab
 
-The Pools tab surfaces per-pool capacity from
-`kiseki_pool_capacity_total_bytes` and `kiseki_pool_capacity_used_bytes`,
-**plus** per-device capacity and IO error counters from
+The Pools tab reads per-pool capacity from
+`kiseki_pool_capacity_total_bytes` and `kiseki_pool_capacity_used_bytes`
+and per-device data from
 `kiseki_pool_device_capacity_bytes{pool,device_id,kind=total|used|free}`
 and `kiseki_pool_device_errors_total{device_id,op=read|write}` (D2).
+Of these only `kiseki_pool_device_capacity_bytes` is populated today;
+the per-pool gauges export no series and the error counter is never
+incremented, so per-pool capacity figures derived from those gauges are
+missing and error counts read 0.
 
 The same data is reachable via:
 
@@ -255,6 +264,12 @@ shard.  This is the compliance-facing trail (key rotations, namespace
 lifecycle, drain requests, ...) — *distinct* from the Alerts tab,
 which surfaces severity-driven operational state.
 
+> **Warning — the audit log is in memory.** The server builds its audit
+> store in memory (boot log: `audit log: in-memory`) and loses every
+> event on restart. Do not treat it as a compliance record until a
+> persistent audit store ships. Recorded as #4 in
+> [`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
+
 Backed by `GET /admin/audit/query` (tenant-scoped queries take
 `?tenant=<uuid>` and event-type filters take `?event_type=key-rotation`
 or any other variant in `AuditEventType`).  The CLI equivalent is
@@ -301,16 +316,24 @@ curl http://node1:9090/ui/fragment/alerts
 ## Operations tab
 
 The operations tab provides buttons for common administrative actions.
-Each action calls a REST endpoint and records an event in the diagnostic
-event store.
+
+> **Warning — these buttons only record an event.** The handlers
+> (`kiseki-server/src/web/api.rs` `ops_maintenance`, `ops_backup`,
+> `ops_scrub`) write an `admin` event to the diagnostic store and return
+> `{"status": "ok", "message": "… initiated (background)"}`. **Nothing
+> else happens**: maintenance mode does not block writes, no backup is
+> taken, no scrub is started. `kiseki-admin maintenance|backup|scrub`
+> call the same endpoints. The "Rotate Keys" and "Rebalance Pools"
+> buttons are placeholders that show a browser alert. Recorded in §2 of
+> [`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
 
 ### Available operations
 
-| Operation | Endpoint | Method | Description |
-|-----------|----------|--------|-------------|
-| Maintenance Mode | `/ui/api/ops/maintenance` | POST | Enable or disable cluster-wide maintenance mode. Body: `{"enabled": true}` or `{"enabled": false}`. |
-| Backup | `/ui/api/ops/backup` | POST | Initiate a background backup. |
-| Scrub | `/ui/api/ops/scrub` | POST | Initiate a background integrity scrub. |
+| Operation | Endpoint | Method | What it does today | Real alternative |
+|-----------|----------|--------|--------------------|------------------|
+| Maintenance Mode | `/ui/api/ops/maintenance` | POST | logs an event | per shard: `kiseki-storage shards maintenance ID on` |
+| Backup | `/ui/api/ops/backup` | POST | logs an event | none that captures data — see [Backup & Recovery](backup-recovery.md) |
+| Scrub | `/ui/api/ops/scrub` | POST | logs an event | `kiseki-storage scrub [--pool NAME]` (multi-node only) |
 
 Example:
 
@@ -324,19 +347,21 @@ curl -X POST http://node1:9090/ui/api/ops/maintenance \
 curl -X POST http://node1:9090/ui/api/ops/scrub
 ```
 
-All operations return `{"status": "ok", "message": "..."}` on success.
+All operations return `{"status": "ok", "message": "..."}` — including
+when they did nothing.
 
 ---
 
 ## Node drill-down
 
-Click a node in the node table to see its detailed view. The drill-down
-shows:
+Click a node in the node table to open a node tab. It shows:
 
-- Node-specific metric history (time-series)
-- Device health for devices attached to that node
-- Shard assignments on that node
-- Raft role (leader/follower/learner) per shard
+- Summary cards for that node
+- Node-specific data I/O and request charts (last 5 minutes)
+
+Per-node device health, shard assignments and per-shard Raft role are
+not shown; use `kiseki-storage device-health`, `kiseki-storage shards
+list` and `kiseki-admin shards`.
 
 ---
 
@@ -357,29 +382,30 @@ integration:
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `severity` | string | (all) | Filter by severity: `info`, `warning`, `error`, `critical`. |
-| `category` | string | (all) | Filter by category: `node`, `shard`, `device`, `tenant`, `security`, `admin`, `gateway`, `raft`. |
+| `category` | string | (all) | Filter by category: `node`, `shard`, `device`, `tenant`, `security`, `admin`, `gateway`, `raft`. Only `admin` and `node` events are produced today — see [Monitoring](monitoring.md#event-store). |
 | `hours` | float | 3 | Hours to look back. |
 | `limit` | integer | 100 | Maximum events to return. |
 
 Example:
 
 ```bash
-# Get last 50 error events in the past hour
-curl 'http://node1:9090/ui/api/events?severity=error&hours=1&limit=50'
+# Get the last 50 warning events in the past hour
+curl 'http://node1:9090/ui/api/events?severity=warning&hours=1&limit=50'
 ```
 
-Response format:
+Response format (newest first):
 
 ```json
 {
-  "count": 2,
+  "count": 1,
   "events": [
     {
-      "timestamp": "2026-04-23T14:30:00Z",
-      "severity": "error",
-      "category": "device",
-      "source": "nvme-0001",
-      "message": "Device SMART wear exceeds 90%"
+      "timestamp_ms": 1776954600000,
+      "severity": "warning",
+      "category": "node",
+      "source": "cluster",
+      "message": "1 of 3 nodes unreachable",
+      "details": null
     }
   ]
 }

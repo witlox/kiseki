@@ -28,6 +28,15 @@ database — a directory, not a file (ADR-022 rev-7):
   `metadata/views/`) and **tuning parameters** (`tuning/`): small
   relative to the above.
 
+These are the paths under `KISEKI_DATA_DIR`. The ADR-049 tier resolver
+may open the inline small-object, intent, composition and
+chunk-metadata stores on another writable NVMe/SSD mount instead
+(`<mount>/kiseki/<tier>`); the chosen paths are recorded in
+`$KISEKI_DATA_DIR/kiseki-tier-paths.json`. Size **those** mounts too,
+and make sure they are persistent and redundant — ADR-049 rev 7, which
+would require that, is specified, not built
+([escalation](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-12-adr049-tier-resolver-picks-unusable-mounts.md)).
+
 **Requirements**:
 
 - NVMe or SSD strongly recommended. HDD system disks trigger a boot
@@ -88,7 +97,10 @@ system disk usage approaches the soft limit.
 
 ### Capacity monitoring
 
-The system automatically monitors metadata disk usage and adjusts:
+Specified behaviour (I-SF1, I-SF2; the two limit variables are read by
+`kiseki-server/src/config.rs`, but this page has not verified the
+runtime path that acts on them). Check usage yourself with
+`kiseki-admin metadata-capacity` and `df`:
 
 | Usage level | Response |
 |-------------|----------|
@@ -146,7 +158,12 @@ storms.
 ## Pool capacity thresholds
 
 Data-tier capacity is managed per pool. Thresholds vary by device class
-to account for SSD/NVMe GC pressure at high fill levels (ADR-024):
+to account for SSD/NVMe GC pressure at high fill levels (ADR-024). This
+table is the specification (I-C5); what the write path was checked to
+enforce is narrower — a write is rejected with `PoolFull` when the pool
+has fewer free bytes than the write (see
+[Cluster Management](../admin/cluster-management.md#pool-capacity-thresholds)).
+"Background rebalance" does not ship (no rebalance worker).
 
 | State | NVMe/SSD | HDD | Behavior |
 |-------|----------|-----|----------|
@@ -177,23 +194,31 @@ conservative.
 
 ### File count growth
 
-Monitor `kiseki_shard_delta_count` to track delta (file) accumulation:
+`kiseki_shard_delta_count` is registered but never set, so it cannot
+be used to track delta (file) accumulation. Track the metadata tier
+directly instead:
 
 ```bash
-# Current delta count per shard
-curl -s http://node1:9090/metrics | grep kiseki_shard_delta_count
+kiseki-admin metadata-capacity            # per-node metadata devices + cluster_max_files estimate
+du -sh /var/lib/kiseki/raft /var/lib/kiseki/chunks/meta /var/lib/kiseki/small/objects
 ```
 
-Use the rate of delta count increase to project when the metadata tier
-will reach capacity.
+Use the growth rate of those sizes to project when the metadata tier
+will reach capacity. The `cluster_max_files` estimate sums across nodes
+with no replication divisor, so under RF=N it overstates capacity
+roughly N× (reported in §2 of
+[`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md),
+not re-verified here).
 
 ### Data volume growth
 
-Monitor pool capacity metrics:
+Monitor the populated device and tier metrics (`kiseki_pool_capacity_*`
+is registered but exports no series):
 
 ```bash
-# Current pool utilization
-curl -s http://node1:9090/metrics | grep kiseki_pool_capacity
+curl -s http://node1:9090/metrics | grep -E \
+  'kiseki_storage_device_(used|total)_bytes|kiseki_storage_tier_.*_bytes|kiseki_pool_device_capacity_bytes'
+kiseki-admin capacity
 ```
 
 ### Projection formula
@@ -221,7 +246,7 @@ days_until_full = (system_disk_capacity * soft_limit_pct - current_used) /
 | Nodes | 3 (minimum for Raft) |
 | System disk | 256 GB NVMe each (RAID-1 on 2x SSD) |
 | Data devices | 2x 1 TB NVMe per node |
-| Key manager | Co-located with storage nodes (internal KMS) |
+| Key manager | In-process on every storage node (the only shipped option) |
 | File count | Up to 100 million |
 
 ### Medium deployment (departmental HPC)
@@ -231,7 +256,7 @@ days_until_full = (system_disk_capacity * soft_limit_pct - current_used) /
 | Nodes | 5-10 |
 | System disk | 512 GB NVMe each (RAID-1) |
 | Data devices | 4-8 NVMe per node (2-8 TB each) |
-| Key manager | 3 dedicated nodes |
+| Key manager | 3 dedicated nodes (specified, not built — in-process today) |
 | File count | Up to 1 billion |
 
 ### Large deployment (institutional HPC/AI)
@@ -241,7 +266,7 @@ days_until_full = (system_disk_capacity * soft_limit_pct - current_used) /
 | Nodes | 50-200 |
 | System disk | 1 TB NVMe each (RAID-1) |
 | Data devices | 8-24 devices per node, mixed tiers (NVMe + SSD + HDD) |
-| Key manager | 5 dedicated nodes |
+| Key manager | 5 dedicated nodes (specified, not built — in-process today) |
 | File count | Up to 10 billion |
 | Total capacity | 100 PB+ |
 

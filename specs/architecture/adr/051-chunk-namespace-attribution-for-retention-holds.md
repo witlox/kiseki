@@ -1,6 +1,9 @@
 # ADR-051: Chunk → namespace attribution so retention holds veto GC (I-C2b)
 
-**Status**: Proposed.
+**Status**: Accepted (2026-12-15) at rev 2 — attribution is recorded at
+release, not derived; interim enforcement chosen; open questions 1, 3 and
+4 answered (see "Rev 2" below). It is the construction for Confirmed
+`I-C2b`, which has none otherwise. Adversary gate-1 on the rev-2 changes is still required before they are implemented; acceptance settles the design, not its enforcement.
 **Date**: 2026-12-11.
 **Deciders**: Architect. Adversarial review required before implementation.
 **Context**: ADR-028 (external tenant KMS), ADR-040 (persistent metadata
@@ -10,6 +13,49 @@ I-K9/I-K14 (compliance tags), I-X2 (tenant-isolated dedup). Raised by the
 2026-12-11 boundary audit: escalation finding B2.
 
 ---
+
+## Rev 2 (2026-12-15) — the derived attribution vetoes nothing
+
+Decision §1 derives `held_by_namespaces` from the compositions
+**currently** referencing a chunk. GC only considers a chunk at
+`refcount == 0` — when, by definition, no composition references it. The
+derived set is therefore empty at the one moment it is consulted, and no
+hold ever vetoes anything: exactly the defect this ADR exists to remove,
+reproduced one level down. Checked against `specs/theorem.md` clause (I)
+("a chunk leaves `C` only if `refcount = 0` and no hold applies to it").
+
+**Decision (rev 2).**
+
+1. **Attribution is recorded at release.** Every reference release — the
+   refcount decrement — adds the releasing namespace to the chunk's
+   `released_by` set. The set persists until the chunk is physically
+   reclaimed. This is open question 1's second option; the reverse index
+   derived from live references is insufficient on its own.
+2. **The predicate is unchanged; its input is defined.**
+   `can_gc_chunk_with_hold(refcount, is_held)` stays as proven, with
+   `is_held := ∃ ns ∈ released_by ∪ referencing(chunk). held(ns)`. At
+   `refcount == 0` the second set is empty and the check is over
+   `released_by`. This answers open question 3 without weakening the
+   existing spec.
+3. **Semantics this gives.** A hold placed after a release but before
+   reclamation still vetoes, because `released_by` outlives the reference.
+   A chunk written after the hold is protected by its refcount while
+   referenced and by `released_by` once released. That is what a legal
+   hold means.
+4. **Interim enforcement: Alternative C**, effective until (1)–(2) are
+   built — GC reclaims nothing on a node while any retention hold exists
+   anywhere. Under the theorem (I) is a safety clause and reclamation is
+   progress (P), so over-enforcing a hold is permitted and
+   under-enforcing it is not. This also answers open question 4:
+   `SetRetentionHold` need not fail closed, because with C in force its
+   success is true.
+
+Open question 2 (a hold pinning bytes another namespace also references)
+stands, narrowed: while the other namespace references the chunk its own
+refcount pins it regardless; the hold only matters once every referrer
+has released, at which point the bytes are the held namespace's record.
+Whether those bytes count against the held tenant's quota is a policy
+question (Π), not a safety one.
 
 ## Problem
 

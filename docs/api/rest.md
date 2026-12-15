@@ -1,8 +1,22 @@
 # REST & Admin API
 
-The `kiseki-server` binary exposes an HTTP server (default port 9090) for
-health checks, Prometheus metrics, and an admin dashboard. All endpoints
-are served via axum.
+The `kiseki-server` binary runs an HTTP server (axum) on
+`KISEKI_METRICS_ADDR`, default `0.0.0.0:9090`. It serves health checks,
+Prometheus metrics, an admin dashboard and an admin JSON API.
+
+## Authentication tiers
+
+| Tier | Routes | Requirement |
+|---|---|---|
+| Open | `/health`, `/metrics`, `/ui/logo` | None |
+| Cluster-info | `/cluster/info`, `/cluster/shards/{shard_id}/leader` | `Authorization: Bearer` with `KISEKI_ADMIN_TOKEN` or `KISEKI_CLIENT_TOKEN`; open when `KISEKI_CLUSTER_INFO_PUBLIC=true` |
+| Admin | every `/ui/*` route except `/ui/logo`, and every `/admin/*` route | `Authorization: Bearer <KISEKI_ADMIN_TOKEN>`; open when `KISEKI_ADMIN_AUTH_DISABLED=true` |
+
+The admin tier is on by default. If neither `KISEKI_ADMIN_TOKEN` nor
+`KISEKI_ADMIN_AUTH_DISABLED=true` is set, admin routes answer with a
+misconfiguration error. The `kiseki-admin` and `kiseki-client` CLIs send
+no token, so against a server with admin auth enabled their admin-tier
+commands fail (see [CLI](cli.md)).
 
 ---
 
@@ -10,23 +24,20 @@ are served via axum.
 
 ### GET /health
 
-Liveness probe for load balancers and orchestrators.
-
-**Response**: `200 OK` with body `ok` when the server is running.
+Liveness probe. **Response**: `200 OK` with body `OK`.
 
 ### GET /metrics
 
-Prometheus text-format metrics endpoint.
+Prometheus text-format metrics. Examples registered by
+`crates/kiseki-server/src/metrics.rs`:
 
-**Response**: `200 OK` with `text/plain` body containing all registered
-Prometheus metrics including:
-
-- Raft state per shard (leader, follower, candidate)
-- Chunk operations (reads, writes, dedup hits)
-- Transport metrics (connections, bytes, errors per transport type)
-- Pool utilization (capacity, used, free per pool)
-- View materialization lag
-- Advisory budget usage
+- Gateway: `kiseki_gateway_requests_total`, `kiseki_gateway_request_duration_seconds`
+- Raft: `kiseki_raft_entries_total`, `kiseki_raft_commit_latency_seconds`
+- Chunks: `kiseki_chunk_read_bytes_total`, `kiseki_chunk_write_bytes_total`
+- Pools and devices: `kiseki_pool_capacity_total_bytes`, `kiseki_pool_capacity_used_bytes`, `kiseki_pool_device_errors_total`
+- Transport: `kiseki_transport_connections_active`, `kiseki_transport_connections_idle`
+- Keys: `kiseki_key_rotation_total`, `kiseki_crypto_shred_total`
+- Admin: `kiseki_storage_admin_calls_total{rpc,outcome}`
 
 ---
 
@@ -34,98 +45,71 @@ Prometheus metrics including:
 
 ### GET /ui
 
-HTML admin dashboard with HTMX live polling. Provides a visual overview
-of cluster health, node status, and operational metrics.
-
-The dashboard polls the JSON API endpoints below for live updates.
+HTML admin dashboard with HTMX live polling (admin tier). It polls the
+JSON and fragment endpoints below.
 
 ---
 
-## JSON API endpoints
+## JSON API endpoints (admin tier)
 
 ### GET /ui/api/cluster
 
-Cluster-wide summary with aggregated metrics from all nodes.
-
-**Response**: JSON object with node count, total capacity, total used,
-shard count, and aggregated health status.
+Cluster-wide summary aggregated from all nodes.
 
 ### GET /ui/api/nodes
 
-List of all known nodes with per-node metrics.
-
-**Response**: JSON array of node objects, each with node ID, address,
-status, device count, shard count, and key metrics.
+Known nodes with per-node metrics.
 
 ### GET /ui/api/history
 
 Metric time series for charting.
 
-**Query parameters**:
-
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `hours` | float | 3 | Number of hours of history to retrieve |
+| `hours` | float | 3 | Hours of history to return |
 
-**Response**: JSON object with `hours` and `points` array containing
-timestamped metric snapshots.
+**Response**: JSON object with `hours` and a `points` array.
 
 ### GET /ui/api/events
 
-Filtered event log for diagnostics and alerting.
-
-**Query parameters**:
+Filtered event log.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `severity` | string | (all) | Filter by severity: `info`, `warning`, `error`, `critical` |
-| `category` | string | (all) | Filter by category: `node`, `shard`, `device`, `tenant`, `security`, `admin` |
+| `severity` | string | (all) | `info`, `warning`, `error`, `critical` |
+| `category` | string | (all) | `node`, `shard`, `device`, `tenant`, `security`, `admin` |
 | `hours` | float | 3 | Hours to look back |
+| `limit` | integer | 100 | Maximum events returned, newest first |
 
-**Response**: JSON array of event objects with timestamp, severity,
-category, message, and source.
-
----
-
-## Operations endpoints
-
-These endpoints trigger operational actions and require cluster admin
-authentication.
-
-### POST /ui/api/ops/maintenance
-
-Toggle maintenance mode for the cluster or specific shards.
-
-**Request body**: JSON with `enabled` (boolean) and optional `shard_id`.
-
-**Effect**: Sets shards to read-only. Write commands are rejected with a
-retriable error (I-O6). Shard splits, compaction, and GC for in-progress
-operations continue.
-
-### POST /ui/api/ops/backup
-
-Trigger a backup operation.
-
-**Request body**: JSON with backup configuration parameters.
-
-**Effect**: Initiates backup per ADR-016. Returns a job ID for status
-tracking.
-
-### POST /ui/api/ops/scrub
-
-Trigger a data integrity scrub.
-
-**Request body**: JSON with optional scope (pool, device, or cluster-wide).
-
-**Effect**: Verifies chunk integrity via EC checksums. Reports corrupt or
-missing chunks. Triggers automatic repair for recoverable issues.
+**Response**: JSON object `{"count": N, "events": [...]}`.
 
 ---
 
-## HTMX fragment endpoints
+## Operations endpoints (admin tier)
 
-These endpoints return HTML fragments for the admin dashboard's live
-polling:
+> **Warning** — these three endpoints are **no-ops**. Each one records an
+> "admin" event in the dashboard event log and returns
+> `{"status":"ok","message":…}`. Nothing else happens: maintenance mode is
+> not set, shards stay writable, and no backup or scrub runs. Recorded in
+> [`specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md) §2.
+
+| Endpoint | Body | What ships | Specified behaviour |
+|---|---|---|---|
+| `POST /ui/api/ops/maintenance` | `{"enabled": bool}` | Logs "Maintenance mode enabled/disabled" | Shards read-only; writes rejected with a retriable error (I-O6) |
+| `POST /ui/api/ops/backup` | ignored | Logs "Backup requested" | Backup per ADR-016 |
+| `POST /ui/api/ops/scrub` | ignored | Logs "Scrub requested" | Integrity scrub with automatic repair |
+
+Working equivalents:
+
+- Per-shard maintenance: `kiseki-storage shards maintenance <id> on`
+  (gRPC `SetShardMaintenance`).
+- Scrub: `kiseki-storage scrub` (gRPC `TriggerScrub`).
+- Snapshots: `kiseki-admin snapshot create`, which uses
+  `/admin/snapshots` and requires `KISEKI_BACKUP_BACKEND`.
+
+---
+
+## HTMX fragment endpoints (admin tier)
 
 | Endpoint | Description |
 |---|---|
@@ -133,3 +117,30 @@ polling:
 | `GET /ui/fragment/node-table` | Node list table rows |
 | `GET /ui/fragment/chart-data` | Chart data for metrics graphs |
 | `GET /ui/fragment/alerts` | Active alerts and warnings |
+| `GET /ui/fragment/pools-table` | Pools table |
+| `GET /ui/fragment/tenants-table` | Tenants table |
+| `GET /ui/fragment/audit-table` | Audit events table |
+
+---
+
+## Other routes
+
+Used by `kiseki-admin` and native clients; request and response shapes
+are not documented here.
+
+- Cluster-info tier: `GET /cluster/info`,
+  `GET /cluster/shards/{shard_id}/leader`.
+- Admin tier:
+  - `/admin/whoami`, `/admin/config`
+  - `/admin/audit/query`
+  - `/admin/chunk/{chunk_id}`, `/admin/composition/{composition_id}`
+  - `/admin/drains`, `/admin/drains/cancel`
+  - `/admin/keys/status`, `/admin/keys/rotate`, `/admin/keys/shred`
+  - `/admin/pools`, `/admin/probe`
+  - `/admin/snapshots`, `/admin/snapshots/restore`
+  - `/admin/storage/compactor`, `/admin/storage/devices[/add|/remove|/evacuate]`,
+    `/admin/storage/pools[/create|/rebalance|/{pool}]`
+  - `/admin/tenants/orgs|projects|workloads|namespaces|describe|delete`
+  - `/admin/topology/shards[/split|/merge]`, `/admin/topology/forwarding`
+- Test-only knobs under `/admin/test/*`, active only with
+  `KISEKI_ENABLE_TEST_KNOBS=1`.

@@ -2,22 +2,63 @@
 
 Distributed storage system for HPC/AI workloads. 22 production Rust
 crates (+ 2 test-only crates: `kiseki-acceptance`, `kiseki-profile`),
-52 ADRs (43 Accepted, 8 Proposed, 1 Rejected — ADR-046), 185
-invariants across 19 families. All counts re-measured 2026-12-13.
+52 ADRs (51 Accepted, 0 Proposed, 1 Rejected — ADR-046; the last eight Proposed ADRs were settled against `specs/theorem.md` 2026-12-15, all accepted, five after amendment), 211
+invariants across 22 families (counts re-measured 2026-12-14 after promoting 26 ADR-only IDs; other counts 2026-12-13).
 
 Formal verification (`verification/`, `make verify-lean`): 24 in-place
 Anneal (`cargo-anneal v0.2.0-alpha.17`) MIR units verifying 153 live
 production Rust functions (`0` duplicated `.rs` files in `verification/`,
-`0 sorry`, `taint_reasons: []`) + 5 mechanized Lean 4.35.0 distributed
-protocol and crash-recovery modules (24 constructive theorems replayed
-through `nanoda_bin`; `verification/verify.sh:247` `REPLAY_DECLS` is the
-single source of that 24). See `docs/architecture/formal-verification.md`.
+`0 sorry`, `taint_reasons: []`) + **14** mechanized Lean 4.35.0 distributed
+protocol and crash-recovery modules (**93** constructive theorems replayed
+through `nanoda_bin`; `verification/verify.sh` `REPLAY_DECLS` is the
+single source of that 93 — derive it from the array, not from this line).
+See `docs/architecture/formal-verification.md`.
 
-**"Covers all 19 invariant families" now means it**, as of 2026-12-13 —
-it did not until that date. The figure is computed from
-`verification/README.md`'s claim column, gated by
-`verification/invariant-attribution.py`, which reports **130 claims
-supported, 0 unsupported, 0 allowlisted** across 29 unit rows.
+**Per-invariant Lean coverage is 202 of 211** (re-measured 2026-12-14). It
+was **151 of 211** that morning: 60 invariants were named by no `.lean` file
+at all, concentrated in `I-NG` (13), `I-K` (12), `I-O` and `I-WA` (5 each).
+Modules 9-14 closed 51 of those. The remaining **9** are deliberately not
+mechanized — `I-Auth2`, `I-FUSE-5`, `I-FUSE-6`, `I-K11`, `I-K13`, `I-NG27`,
+`I-O3`, `I-O4`, `I-O7` — because each is an optionality statement, a Rust
+trait bound, a PKI/deployment topology, an architectural layering claim, a
+trust-domain classification, a deferred mechanism, or OS-level monitoring.
+`verification/README.md` §"Invariants deliberately not mechanized" gives the
+reason per ID. **Do not read "202 of 211" as "9 proofs outstanding"**, and do
+not read it as enforcement: it counts invariants whose ID a `.lean` file
+names.
+
+Modules 6-14 are **weaker evidence than modules 1-5** and say so in their own
+headers: no Anneal unit binds any of them to production Rust, and modules 6-8
+additionally rest on ADRs (045, 048, 049) that were `Proposed` until
+2026-12-15 and are now Accepted — accepted, not built: 048 at a rev 2 that
+changes the design its module models. They prove the specified rules only —
+Specified-and-Proven, never Enforced.
+
+The attribution gate was also fixed that day. It read `cells[3]` for every
+README row, which is the claims column for a 24-unit row but the **trailing
+empty cell** for a protocol row — so all five protocol modules contributed
+zero claims while still counting as scanned rows, and the sweep read as
+perfect because it had nothing to check. Supported claims went 130 → 178 on
+the fix plus modules 6-8, and → **228 across 38 rows** with modules 9-14.
+This is the same lesson as the `I-FUSE-n` regex gap below, one level in:
+**a row whose claims cannot be located is not a row that passed.** The
+residual weakness is unfixed — a protocol row's haystack is its own `.lean`
+file, so those claims are self-witnessing.
+
+**The family figure moved twice on 2026-12-14; quote the per-invariant one
+instead.** "Covers all 19 invariant families" was true on 2026-12-13.
+Promoting 26 ADR-only IDs took the catalogue to **22** families, making it
+19 of 22. Modules 6-14 then gave every family coverage, so the family figure
+is now **22 of 22** — which is precisely why it is a bad number to lead with:
+it went from complete to incomplete to complete again without the proofs
+underneath it changing character.
+
+Use the per-invariant figure, which is harder to satisfy trivially:
+**202 of 211 invariants named by some `.lean` file; 17 of 22 families
+fully covered, 5 partial** — `I-NG` 29/30, `I-K` 18/20, `I-FUSE` 6/8,
+`I-O` 6/9, `I-Auth` 3/4. Gated by `verification/invariant-attribution.py`,
+which reports **228 claims supported, 0 unsupported, 0 allowlisted** across
+38 rows.
 
 Until the regex fix in `7a2b33c` the gate attested **18** families, not
 19: `I-FUSE-n` matched neither alternative of the `INV` pattern, so unit
@@ -69,23 +110,23 @@ real multi-node clusters via `ClusterHarness`
 binaries; in-memory stores remain in the single-node and domain step
 files, and Phase 18f found fabricated depth witnesses among them.
 
-Workspace tests: **2,841** in Tier 1, plus **31** `#[ignore = "slow:…"]`
+Workspace tests: **2,854** in Tier 1, plus **31** `#[ignore = "slow:…"]`
 added in Tier 2 (was 23 until 2026-12-13: `47d21d7` added the CPU and heap
 drain probes and demoted the load-sensitive journal-mutex contention gate
 out of Tier 1; then the shard-count scaling sweep and the demoted fsync
 amortisation probe — the latter failed CI at 4.70x against its own 4.0x
-bound; then the 2026-12-14 boot-rebuild probe). Tier 1 measured
-2026-12-13, Tier 2 re-measured 2026-12-14 by
+bound; then the 2026-12-14 boot-rebuild probe). Both tiers re-measured
+2026-12-14 by
 `cargo nextest list --profile fast --workspace --exclude kiseki-acceptance
 | wc -l` (and `--profile slow --run-ignored=only` for the 31). The old
 "~1650" figure is retired. Largest contributors: `kiseki-gateway` **651**
 (363 unit + 288 across 17 RFC-contract integration binaries),
-`kiseki-server` **383** across three binaries, `kiseki-log` 274,
+`kiseki-server` **385** across three binaries, `kiseki-log` 278,
 `kiseki-client` 257, `kiseki-chunk` 152, `kiseki-control` 149,
-`kiseki-chunk-cluster` 119.
+`kiseki-composition` 126, `kiseki-chunk-cluster` 119.
 
-CI splits those 2,841 across two invocations (`ci.yml:184-185`): workspace
-minus `kiseki-chunk-cluster` (2,722), then `kiseki-chunk-cluster` alone
+CI splits those 2,854 across two invocations (`ci.yml:184-185`): workspace
+minus `kiseki-chunk-cluster` (2,735), then `kiseki-chunk-cluster` alone
 (119). The split dodges a process-wide rustls CryptoProvider clash in the
 gRPC TLS round-trip tests; `.config/nextest.toml` additionally pins
 `grpc_tls_san_round_trip` and `grpc_peer_round_trip` to a serial
@@ -118,7 +159,7 @@ today — is parity between Specified, Proven and Enforced: every proven
 rule with a live production caller and a falsifiable test, every
 specified invariant either enforced or explicitly marked unbuilt, and
 gates that cannot go green without having run. Read it for what was
-decided and what is in flight; read `specs/escalations/` (22 files) for
+decided and what is in flight; read `specs/escalations/` (27 files; 15 open as of 2026-12-15) for
 what is known broken. `specs/architecture/build-phases.md` itself stops
 at Phase 16.
 
@@ -164,10 +205,16 @@ Diamond workflow via `.claude/CLAUDE.md`. Role definitions in `.claude/roles/`.
 
 1. `specs/ubiquitous-language.md` — domain terms (read first, always)
 2. `specs/domain-model.md` — 8 bounded contexts and relationships
-3. `specs/invariants.md` — 185 invariants across 19 families (the rules)
-4. `specs/architecture/module-graph.md` — crate/package structure
-5. `specs/architecture/api-contracts.md` — per-context interfaces
-6. `specs/architecture/enforcement-map.md` — invariant → *intended* code
+3. `specs/theorem.md` — the one theorem everything else serves:
+   definitions, axioms (the failure model), seven safety clauses plus
+   progress, and a lemma index giving every invariant exactly one role
+   (127 safety lemmas, 23 progress, 9 corollaries, 52 policy
+   obligations). Read it before the invariants; an invariant that
+   contradicts a clause is wrong. Not mechanized.
+4. `specs/invariants.md` — 211 invariants across 22 families (the lemmas)
+5. `specs/architecture/module-graph.md` — crate/package structure
+6. `specs/architecture/api-contracts.md` — per-context interfaces
+7. `specs/architecture/enforcement-map.md` — invariant → *intended* code
    location. Design intent, **not** a report of what ships: rows are
    UNVERIFIED by default. 18 of its 118 family-table rows carry a verdict;
    100 have never been checked, and **no row has ever been marked
@@ -177,10 +224,10 @@ Diamond workflow via `.claude/CLAUDE.md`. Role definitions in `.claude/roles/`.
    `GetNamespaceShardMap`, …). Read its "Verified enforcement status"
    section for the rows actually checked, and keep Specified / Proven /
    Enforced distinct — a proof does not imply a caller.
-7. `specs/architecture/build-phases.md` — implementation order
-8. `specs/architecture/error-taxonomy.md` — typed errors
-9. `specs/features/*.feature` — Gherkin scenarios (the tests)
-10. `specs/architecture/adr/*.md` — architecture decision records
+8. `specs/architecture/build-phases.md` — implementation order
+9. `specs/architecture/error-taxonomy.md` — typed errors
+10. `specs/features/*.feature` — Gherkin scenarios (the tests)
+11. `specs/architecture/adr/*.md` — architecture decision records
 
 ## Background documents (reference as needed)
 

@@ -1,5 +1,7 @@
 # A node joining a shard whose deltas have been pruned halts permanently — the composition store is the post-prune record, and there is no way to obtain one
 
+**Status** (triaged 2026-12-15 against `specs/theorem.md`, from this file's own text; not re-verified against code): **open** — §5 records the spec-level resolution (`theorem.md` §7 G1, G2); the construction, ADR-040 §D6.2, is unbuilt, and shipped pruning violates `I-L4` as amended. Clauses: (T), (D), (R).
+
 **Date:** 2026-12-14
 **HEAD:** `5ee3a0b3` (`docs/write-envelope-and-fs-escalation`)
 **Asked of:** architect — arising from "can the snapshot carry the
@@ -191,17 +193,157 @@ every shard the control-plane state machine knows about — which is
 exercised. Treat §3 as a strong code-level argument awaiting a test,
 and write that test before acting on it.
 
+## 3a. Note for the architect — ask 1 investigated; it is one question, not a guard
+
+Asked 2026-12-14 after §3 was written. **Ask 1 as originally phrased is
+wrong twice over.** Read this before answering any of §4.
+
+**It is already documented.** `kiseki-control/src/node_lifecycle.rs:477-485`
+describes this exact scenario almost verbatim — *"a fresh replica cannot
+replay pruned history to rebuild its composition and its hydrator would
+halt permanently (ADR-040 §D6.3) … the lift is composition bootstrap under
+delta GC"*. So §4's "nothing currently says it" is false. What is missing
+is enforcement, not description.
+
+**And the documented guard does not exist.** The comment says the
+consensus-layer adapter refuses the replica add with `DeltaLogPruned`.
+But `RaftMembershipAdapter` has **no production implementation** — the only
+two are `CapturingAdapter` (`node_lifecycle.rs:654`, past that file's
+test-module start at 547) and `RecordingMembershipAdapter` (under
+`tests/`). `execute_drain`, which drives the replacement, has **no
+production caller**. And `drive_voter_replacements` loops
+`for shard_idx in 0..shard_count` calling `adapter.add_learner(replacement)`
+with **no shard id** — the adapter is never told which shard, so it could
+not refuse per-shard even in principle. Specified and documented; never
+built.
+
+### Two starving blocks
+
+1. **Log reclamation starves, silently.** A halted hydrator's `poll`
+   returns 0, but the background loop reports `last_applied()` after
+   *every* poll (`hydrator_registry.rs:166`, deliberately — "not just
+   applying ones"). The position freezes, so `gc_boundary` — the min
+   across consumers — pins forever. Both reclaim paths clamp to it:
+   `prune_deltas_below_gc_boundary` and `truncate_log`'s
+   `retain(|d| d.sequence >= gc_boundary)` (`openraft_store.rs:1270`).
+   **No path reclaims the log, including the operator-facing one.** The
+   delta log then grows until the disk fills.
+   It is silent because the "delta pruning (I-L4) is stalled until every
+   voter reports" WARN (`raft_shard_store.rs:1516`) fires only for a
+   *missing* voter. A halted voter reports normally; the round runs and
+   the `min` simply never moves. The sole signal is the latched halt
+   gauge — the one with no clear mechanism (ask 2).
+2. **Read starvation is node-wide, not shard-scoped.** `halted_any()` is
+   `self.halted.lock().values().any(...)`, so one halted shard makes that
+   node answer 503 on *any* lookup-miss (`mem_gateway.rs:1764`).
+   `CompositionId` is a UUIDv4 with no shard routing, so the narrower
+   question cannot be asked without a data-model change — the code says
+   so itself.
+
+### The ratchet: redundancy decays and cannot be restored
+
+Below the GC boundary the name→chunk mapping exists **only** as N
+node-local fjall composition stores. The log no longer has it; snapshots
+no longer have it (same `Vec`). Those N copies are not replicated — they
+are independently *derived* from the same log, which works only while the
+log still holds the range.
+
+Nothing transfers a composition store between nodes: the only cross-node
+composition code is `slab_compactor` reading its own local store, and
+`kiseki-chunk-cluster/src/scrub.rs` contains **zero** occurrences of
+"composition".
+
+So with 3 voters: lose one → 2 copies, and the cluster can never return to
+3, because the replacement's hydrator halts. **Redundancy decays
+monotonically and is unrestorable.** R-3 / EC-4+2 protect chunks; Raft
+protects the log *above* the boundary; nothing protects the composition
+index below it. When the last copy goes, every chunk is still present and
+nothing maps names to them.
+
+### The circularity — this is the actual question
+
+> The composition store is durable **so that the log can prune** (§1).
+> But once pruned, that store becomes the only record of the pruned range,
+> and it is node-local and un-re-derivable. So pruning trades bounded log
+> growth for a record that is unreplicated by construction — and the halt
+> that correctly refuses to read across a gap is also what freezes
+> reclamation.
+
+Both horns are bad: prune and take the ratchet; do not prune and the log
+grows unbounded. **Ask 1 is therefore not "build the refusal guard."** That
+guard converts "silently create a permanently-halted replica" into "cleanly
+refuse to create one" — more honest, but it *guarantees* redundancy can
+never be restored, and it would let the ask be closed while the failure
+mode is untouched. Recommend building it only as a companion to, never
+instead of, the composition-bootstrap path the code comment already names
+as the lift.
+
+## 3b. Note for the architect — ask 2: the latch conflates two populations
+
+**Cause is singular.** The latch is set from exactly two call sites, both
+compaction-gap evidence: `hydrator.rs:370` (first delta's sequence > `from`)
+and `:379` (empty response + `earliest_visible_seq > from`). Nothing else
+trips it.
+
+**No clear mechanism exists at any layer** — this is not a missing CLI verb.
+The `CompositionStorage` trait exposes only `halted(shard_id)` and
+`halted_any()`, both readers; there is no setter. The flag is written solely
+inside `apply_hydration_batch` (`fjall.rs:758`) and lives in the fjall meta
+partition (`:628`). The admin surface only *reports* it, as
+`composition_hydrator_halted` (`web/api.rs:690-705`). The only way to clear
+it today is deleting the store on disk.
+
+**One cause, two populations by recoverability:**
+
+1. **Recoverable** — the log still holds the range (transient fall-behind,
+   snapshot-install race; the shapes issue #87 tightened the predicate
+   against). Wiping this node's composition store and restarting re-derives
+   from seq 1 and succeeds: an empty store starts at `last_applied = 0`.
+2. **Unrecoverable** — the range is pruned. Wipe, restart, re-derive from 1,
+   meet the same gap, halt again. No operator action fixes it; this is
+   §3a's ratchet.
+
+The latch, the metric text and the absent verb treat these identically.
+That conflation is the defect, more than the missing mechanism.
+
+**Recommendation — do not add a bare "clear the halt" verb.** The latch is
+what converts "my index is incomplete" into a loud 503 (I-CP5b). Clearing
+the flag without making the index complete makes the node answer **404 for
+compositions that exist** — a silent wrong answer replacing a loud
+unavailable, which is strictly worse than today.
+
+The safe operation is not "clear the latch" but **"re-bootstrap this
+shard's index"**, with clearing as a *consequence* of a verified
+re-derivation. Population 1 is buildable now (wipe + rehydrate already
+works). Population 2 is blocked on ask 1.
+
+**Minimum honest action either way:** `metrics.rs:150` reads *"Latches;
+operator clears."* That documents a capability that does not exist, on a
+gauge an operator reads during an incident. Build the population-1 path or
+correct the text; what must not happen is leaving it advertising an escape
+hatch that is not there.
+
 ## 4. Asks
 
-1. **Is a node joining a pruned shard a supported operation?** If yes,
-   §3 is a P1 correctness gap and needs a seeding path (snapshot-side
-   index transfer for the *joining* case only, or a peer-to-peer
-   composition-store copy, or a documented operator procedure). If no,
-   say so in ADR-040 and in `docs/operations/`, because nothing
-   currently says it.
-2. **Should the halt latch be clearable?** "Latches; operator clears"
-   describes intent, but no mechanism exists to clear it — not a CLI
-   verb, not an admin RPC. Either build one or stop claiming it.
+1. **Superseded by §3a — read that first.** The question is not whether
+   joining a pruned shard is supported (the code already says it is not,
+   at `node_lifecycle.rs:477-485`) nor whether anything documents it (it
+   does). It is: **pruning is currently unsafe for compositions — which
+   invariant gives?** Either (i) build composition bootstrap under delta
+   GC so a joining node can obtain the post-prune record, or (ii) stop
+   pruning while compositions are node-local and un-re-derivable, and
+   accept unbounded delta-log growth with an explicit operational bound,
+   or (iii) make the composition record replicated rather than derived.
+   §3a sets out the circularity, the two starving blocks and the
+   redundancy ratchet that make this a single architectural choice
+   rather than a missing guard.
+2. **See §3b.** Not "should the latch be clearable" — there is no setter
+   at any layer, and a bare clear verb would turn a loud 503 into a
+   silent 404. The question is whether to build **re-bootstrap** (clear
+   as a consequence of verified re-derivation) for the recoverable
+   population now, and whether to correct `metrics.rs:150`'s "operator
+   clears" immediately regardless, since it advertises an escape hatch
+   that does not exist.
 3. **Does I-CP5b's 503-on-lookup-miss cover a permanently halted
    shard?** It is written for a transient gap. A latch with no release
    is not transient.
@@ -220,3 +362,41 @@ and write that test before acting on it.
    load-bearing for any change to snapshot contents, and establishing
    it took a corrected grep method (see §2's correction note) — the
    naive one gets it wrong in both directions.
+
+## 5. Spec-level resolution (2026-12-15) — escalation stays open
+
+Stating the system's theorem (`specs/theorem.md`) settled the
+*specification* side of §4; the *construction* is still unbuilt, so this
+file remains open.
+
+- **The circularity was a spec contradiction before it was a code
+  defect.** `I-L4` permitted pruning while `I-X3` and `I-V1` required
+  reconstruction from deltas alone — all three Confirmed. `theorem.md`
+  §7 G1 resolves it: a shard's truth is the pair (shard base, retained
+  suffix), and `I-X3` / `I-V1` are amended accordingly.
+- **Ask 1 — which invariant gives:** neither truth nor durability.
+  `I-L4` narrows: the GC boundary may advance only when the shard base is
+  quorum-durable **and obtainable by any replica that joins**; until a
+  construction provides that, the boundary does not advance
+  (`theorem.md` §7 G2). This is option (ii) as the interim and (i)/(iii)
+  as the destination. The construction is **ADR-040 §D6.2**, the earlier
+  ADR: its §D6.1 made rebuild-from-deltas correct only *"as long as the
+  snapshot exposes the full delta history"*, and pruning shipped without
+  §D6.2. §2's "no" stands for its own question — replacing the
+  snapshot's deltas with the index — and does not apply to §D6.2, which
+  *adds* the base alongside them and allows a side-channel transfer for
+  size.
+- **Asks 2 and 3 — the latch:** with the precondition in force there is
+  no unrecoverable population (`theorem.md` C5); the halt means
+  "re-bootstrap in progress". A bare clear that converts 503 into 404 is
+  forbidden by clause (R). `I-CP5` now says so.
+- **Asks 4 and 5 — the view stream processor:** no spec change was
+  needed. `I-L4` already requires *all* consumers, views included, to
+  hold the boundary, and `theorem.md` C4 forbids any consumer advancing
+  past a gap. Both are enforcement gaps against an unchanged spec.
+- **Ask 6** is record-keeping and stands.
+
+**Consequence for the running system, stated plainly:** shipped pruning
+now violates `I-L4` as amended. Whether to stop pruning until §D6.2 is
+built is an enforcement decision for the architect; the spec no longer
+permits it.

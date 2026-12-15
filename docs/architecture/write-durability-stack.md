@@ -25,7 +25,7 @@ flowchart TB
     subgraph GW["2 · Gateway"]
         direction LR
         G1["Encrypt<br/>tenant KEK wraps system DEK"]
-        G2["Content-defined chunking<br/>Rabin fingerprint"]
+        G2["Fixed-size chunking<br/>64 MiB pieces (Rabin CDC specified, not built)"]
     end
 
     subgraph CMP["3 · Composition"]
@@ -233,10 +233,16 @@ payload store. Separate mounts do buy separate jbd2 journals, which is
 real; separate tuning was never applied. See
 [`2026-12-14-fast-meta-and-fast-small-get-identical-filesystems.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-14-fast-meta-and-fast-small-get-identical-filesystems.md).
 
-Note also that these four stores are not equivalent. The Raft log is
-authoritative; intent is pre-commit staging that ADR-047's LeaderSink
-would retire; chunk meta is node-local physical layout that must **not**
-be replicated.
+Note also that these four stores are not equivalent. Under
+[The Correctness Theorem](theorem.md) (D5) a shard's truth is three
+things: the shard base (the composition store below the GC boundary),
+the retained Raft log, and the intent set. Intents are not disposable
+staging: an S3 or native write is acknowledged while it exists **only**
+as a quorum-durable intent, so losing intents loses acknowledged writes.
+(The code's `LeaderSink` — named in escalations and `kiseki-log`, not in
+ADR-047 — would change how intents reach the log, not whether they are
+truth.) Chunk meta is node-local physical layout that must **not** be
+replicated.
 
 Composition is the interesting one, and an earlier revision of this
 paragraph got it wrong. It called the index "a materialised view the
@@ -253,12 +259,19 @@ GC boundary there is nothing left to replay; a rebuild there halts
 `kiseki_composition::hydrator::tests::boot_rebuild_cannot_restore_a_pruned_shard_and_says_so`.
 
 So the composition store's durability is **load-bearing**: it is the
-materialised state that outlives the log's bounded window, and it is
-what licenses pruning in the first place. The log is a bounded recent
-window; this store is the unbounded materialised set. See
+materialised state that outlives the log's bounded window — the shard
+base of theorem D4. The log is a bounded recent window; this store is
+the unbounded materialised set.
+
+Node-local durability is **not** enough to license pruning. Amended
+I-L4 lets the GC boundary advance only when the base is durable to the
+quorum standard **and obtainable by any replica that joins the shard**.
+Each node's composition store is derived independently and cannot be
+transferred, so a node that joins after pruning cannot obtain it at all,
+and its hydrator halts. Shipped pruning therefore violates I-L4 today;
+the construction that would satisfy it (ADR-040 §D6.2) is not built. See
 [`2026-12-14-a-node-joining-a-pruned-shard-halts-permanently.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-14-a-node-joining-a-pruned-shard-halts-permanently.md)
-for the case this still does **not** cover — a node that joins after
-pruning has advanced cannot obtain that record at all.
+(open).
 
 ---
 

@@ -1,9 +1,22 @@
 # Security Model
 
 Kiseki is designed with security as a foundational constraint, not a
-bolted-on feature. The system enforces strong tenant isolation,
+bolted-on feature. The design specifies strong tenant isolation,
 mandatory encryption, and a zero-trust boundary between infrastructure
-operators and tenants.
+operators and tenants. The guarantees are clauses (I), (N) and (A) of
+[The Correctness Theorem](../architecture/theorem.md), which also
+defines the adversaries (A-E1..A-E4) and exactly what isolation
+declassifies.
+
+This page keeps three things apart: what is **specified**, what is
+**proven** (about a function or a model), and what the shipped server
+**enforces**. Several specified protections are not enforced today; they
+are marked where they occur and collected in
+[the escalation for shipped surfaces](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
+
+> **Do not expose the S3 port or the Raft port to untrusted networks.**
+> S3 requests are not authenticated (escalation #1) and Raft runs over
+> plaintext, unauthenticated TCP (#3).
 
 ---
 
@@ -48,11 +61,18 @@ Every chunk stored on disk is encrypted. There are no exceptions.
 
 - **Algorithm**: AES-256-GCM (authenticated encryption with associated
   data).
-- **Key derivation**: HKDF-SHA256 derives per-chunk DEKs from a system
-  master key and the chunk ID (ADR-003).
-- **Envelope**: Each chunk carries an envelope containing ciphertext,
-  system-layer wrapping metadata, tenant-layer wrapping metadata, and
-  authenticated metadata (chunk ID, algorithm identifiers, key epoch).
+- **Key derivation**: HKDF-SHA256 derives the per-chunk DEK and nonce
+  from the system master key for the epoch and the chunk ID (ADR-003,
+  ADR-044 convergent encryption).
+- **Envelope**: Each chunk carries an envelope with the ciphertext, the
+  GCM tag and nonce, the system epoch, an optional tenant epoch and
+  tenant-wrapped material, and the chunk ID. The on-disk Rust envelope
+  carries no algorithm identifier (see
+  [Known gap](#known-gap-envelope-algorithm-identifier)).
+- **Master key**: the shipped server keeps system keys in a per-node
+  `PersistentKeyStore`, bootstrapped — per the code's own comment — "with
+  a fixed key"; the Raft-backed key store ADR-007 specifies exists in
+  code but is not wired (escalation #5).
 
 ### What is encrypted
 
@@ -77,86 +97,68 @@ Every chunk stored on disk is encrypted. There are no exceptions.
 
 ## Encryption in transit
 
-All data-fabric communication uses mTLS. No plaintext data crosses the
-network.
+**Specified** (I-K2, I-K13, I-Auth1): every hop between components uses
+mTLS against the Cluster CA, and no plaintext payload crosses the
+network. In the specified design, where plaintext stops existing depends
+on the client's path: protocol clients (S3, NFS) send plaintext over TLS
+and the gateway encrypts, while native clients encrypt in the workload
+process (`domain-model.md` §6).
 
-**Where plaintext stops existing depends on which path the client takes** —
-this is the single most important thing to understand about the model, and
-the two paths differ:
+**Enforced** today is narrower:
 
-```mermaid
-flowchart LR
-    s3["S3 / NFS client"]
-    gw["Protocol gateway<br/>encrypts here"]
-    nc["Native client<br/>FUSE / FFI / Python<br/>encrypts here"]
-    fab["Data fabric<br/>mTLS + hybrid PQ key exchange"]
-    store["Chunk store<br/>AES-256-GCM envelopes"]
+| Hop | Specified | Shipped |
+|---|---|---|
+| Raft (log shards; key-manager and audit groups exist as code but are not wired) | mTLS between peers | **Plaintext, unauthenticated TCP**: the Raft network is built with `TcpNetworkFactory::new` and `RaftRpcListener::new(addr, None)`; any host that reaches the port can speak Raft (escalation #3). See [Raft: transport and security](../architecture/raft.md#transport-and-security) |
+| Data fabric (gRPC, chunk fabric) | mTLS | mTLS only when `KISEKI_CA_PATH`, `KISEKI_CERT_PATH` and `KISEKI_KEY_PATH` are all set; otherwise plaintext. The chunk-fabric listener falls back to plaintext if its TLS build fails |
+| S3 client to gateway | TLS + SigV4 | TLS when configured; **requests are not authenticated** — every handler acts as the bootstrap tenant (escalation #1) |
+| NFS client to gateway | TLS by default (I-PN7) | The server refuses to start without a TLS bundle unless both plaintext opt-ins are set (`[security].allow_plaintext_nfs` and `KISEKI_INSECURE_NFS`). AUTH_NONE / AUTH_SYS only; Kerberos (RPCSEC_GSS) is not implemented |
+| Native client (`kiseki-client mount`, FUSE) | Client-side encryption; ciphertext on the wire | **Plaintext over plaintext TCP**: the mount uses `NativeRemoteGateway::connect_plaintext`, and the server encrypts. Client-side encryption is not built (escalation §2) |
+| Storage node to key manager | mTLS | No network hop: each node holds its own key store (escalation #5) |
+| Revocation | Revoked certificates rejected | `KISEKI_CRL_PATH` is parsed and ignored (escalation #7) |
 
-    s3 -->|"plaintext over TLS"| gw
-    gw -->|"ciphertext"| fab
-    nc -->|"ciphertext"| fab
-    fab --> store
-
-    classDef crypto fill:#4a2630,stroke:#e07a7a,color:#f3d9dd
-    classDef data fill:#1d4a44,stroke:#2a9d8f,color:#d6efe9
-    classDef fabric fill:#242a36,stroke:#6b7a90,color:#c8cad8
-    class gw,nc crypto
-    class store data
-    class s3,fab fabric
-```
-
-*Rose marks where encryption happens. On the gateway path, plaintext exists
-in gateway process memory; on the native path it never leaves the workload
-process.*
-
-The practical consequence: a tenant who cannot accept plaintext in the
-gateway's address space must use the native client. TLS protects the
-S3/NFS hop on the wire, but the gateway necessarily sees cleartext in
-order to encrypt it.
-
-- **Data path**: mTLS with per-tenant certificates signed by the
-  Cluster CA (I-K2).
-- **Raft consensus**: mTLS between Raft peers.
-- **Key manager**: mTLS between storage nodes and the key manager.
-- **Client to gateway**: TLS (clients send plaintext over TLS; the
-  gateway encrypts before writing).
-- **Native client**: Client-side encryption (plaintext never leaves
-  the workload process).
+The consequence for a tenant today: plaintext exists in the gateway's
+address space on **every** path, including FUSE; a network observer on
+the cluster network (A-E4) sees the FUSE client's plaintext; and any host
+that reaches a Raft port can read and inject Raft messages.
 
 ### Protocol gateway encryption
 
-Protocol gateway clients (NFS, S3) send plaintext over TLS to the
-gateway. The gateway performs tenant-layer encryption before writing to
-the storage layer. This means plaintext exists in gateway process memory
-but never on the wire in cleartext and never at rest.
+Protocol gateway clients (NFS, S3) send plaintext to the gateway — over
+TLS where TLS is configured. The gateway performs encryption before
+writing to the storage layer, so plaintext exists in gateway process
+memory and never at rest.
 
 ### Native client encryption
 
-Native clients (FUSE, FFI, Python) perform tenant-layer encryption
-themselves. Plaintext never leaves the workload process and never
-traverses the data fabric.
+Specified: native clients (FUSE, FFI, Python) perform tenant-layer
+encryption themselves, so plaintext never leaves the workload process.
+**Not built.** The shipped FUSE client sends plaintext to a server-side
+gateway, which encrypts.
 
 ---
 
 ## FIPS 140-2/3 compliance
 
-Kiseki uses `aws-lc-rs` as its cryptographic backend, which provides
-a FIPS 140-2/3 validated implementation of:
+Kiseki uses `aws-lc-rs` as its cryptographic backend, which offers a
+FIPS 140-2/3 validated module for:
 
 - AES-256-GCM (authenticated encryption)
 - HKDF-SHA256 (key derivation)
-- SHA-256 (content-addressed chunk IDs)
-- HMAC-SHA256 (per-tenant chunk IDs for opted-out tenants)
+- SHA-256 (content-addressed chunk IDs when `KISEKI_CHUNK_HASH=sha256`)
+- HMAC-SHA256 (per-tenant chunk IDs for opted-out tenants in SHA-256 mode)
 
-The FIPS feature is controlled by the `kiseki-crypto/fips` feature
-flag at compile time.
+**FIPS is opt-in and off by default.** The `kiseki-crypto/fips` cargo
+feature (`default = []`) enables `aws-lc-rs/fips`; nothing in the
+workspace turns it on, and CI only `cargo check`s it. The default chunk
+ID hash is BLAKE3, which is not a FIPS-approved algorithm, so a FIPS
+deployment must also set `KISEKI_CHUNK_HASH=sha256`.
 
 ### Crypto-agility
 
-Envelope metadata carries algorithm identifiers for crypto-agility.
-If a new algorithm is needed (e.g., post-quantum), envelopes can carry
-the new algorithm identifier alongside the existing one during a
-transition period.
+Specified (A-R2): envelope metadata carries algorithm identifiers, so a
+new algorithm can coexist with the old during a transition. This holds
+for the protobuf envelope only; the on-disk envelope does not carry one
+(see [Known gap](#known-gap-envelope-algorithm-identifier)).
 
 ---
 
@@ -180,8 +182,12 @@ What separates the layers is **when** the exposure begins:
 
 ### Key exchange is hardened
 
-Fabric mTLS, gRPC, S3 HTTPS, and NFS-over-TLS all negotiate the hybrid
-group `X25519MLKEM768` in preference to classical ECDHE. The group
+Every connection that uses TLS — fabric mTLS, gRPC, S3 HTTPS, and
+NFS-over-TLS — negotiates the hybrid group `X25519MLKEM768` in
+preference to classical ECDHE. Connections that do not use TLS get no
+protection from this: Raft and the FUSE client's native transport are
+plaintext (see [Encryption in transit](#encryption-in-transit)), so
+their traffic is exposed to a recorder today, quantum computer or not. The group
 concatenates ML-KEM-768 (FIPS 203) with classical X25519, so the
 handshake is **no weaker than X25519 alone** even if ML-KEM is broken —
 an adversary must break both.
@@ -192,19 +198,18 @@ quantum computer exists. For a storage system holding long-lived data,
 that window is the live risk — not a future one.
 
 The implementation comes from rustls's `aws-lc-rs` provider; kiseki
-adds no post-quantum crate of its own. **It depends on the rustls
-`prefer-post-quantum` cargo feature**, which is a *default* feature and
-is therefore silently dropped by `default-features = false`. Dropping
-it does not remove ML-KEM — it demotes `X25519MLKEM768` to last in
-`DEFAULT_KX_GROUPS`. Because the rustls server picks the first group the
-*client* offered that it also supports, and both ends of the fabric are
-kiseki, losing the feature makes the entire cluster fall back to
-classical X25519 with the ML-KEM code linked in but never exercised.
-
-The feature is listed explicitly at all five rustls declaration sites
-(workspace root plus `kiseki-acceptance`, `kiseki-server`,
-`kiseki-client`, `kiseki-gateway`). It becomes unconditional upstream in
-rustls 0.23.48. Regressions are caught by:
+adds no post-quantum crate of its own. The workspace pins rustls
+0.23.48, which prefers `X25519MLKEM768` unconditionally. The rustls
+`prefer-post-quantum` cargo feature is still listed explicitly at all
+five rustls declaration sites (workspace root plus `kiseki-acceptance`,
+`kiseki-server`, `kiseki-client`, `kiseki-gateway`) as a guard: on
+rustls versions before 0.23.48 it is a *default* feature, silently
+dropped by `default-features = false`, and dropping it demotes the
+hybrid group to last in `DEFAULT_KX_GROUPS`. Because the rustls server
+picks the first group the *client* offered that it also supports, and
+both ends of the fabric are kiseki, that would make every internal
+handshake settle on classical X25519. The explicit feature keeps the
+guarantee if the version floor is ever lowered. Regressions are caught by:
 
 - `crates/kiseki-transport/tests/rfc8446_contract.rs::s4_2_8_*` — pins
   the codepoint (`0x11ec`), the offered group order, and the group
@@ -245,11 +250,20 @@ should be closed before any at-rest algorithm change is attempted.
 
 ## No plaintext past gateway boundary (I-K1, I-K2)
 
-This is the fundamental security invariant. Kiseki guarantees:
+This is the fundamental security invariant. Kiseki specifies:
 
 1. No plaintext chunk is ever persisted to storage (I-K1).
-2. No plaintext payload is ever sent on the wire between any components
-   (I-K2).
+2. No plaintext payload is sent on the wire between Kiseki components —
+   gateway to log, gateway to chunk, the inter-node fabric, and
+   replication (I-K2). The client protocol edge is outside I-K2: an
+   authorized client receives plaintext by design (I-PN3). The shipped
+   Raft transport carries no TLS of its own, so I-K2 on that link rests
+   entirely on whether a payload was encrypted before it was proposed
+   (I-K3, not re-verified for this page). And although the FUSE edge is
+   outside I-K2, the shipped FUSE client sends plaintext over
+   unencrypted TCP, which clause (N) of the theorem does not permit
+   against a network observer (see
+   [Encryption in transit](#encryption-in-transit)).
 3. The system can enforce access to ciphertext without being able to
    read plaintext without tenant key material (I-K4).
 
@@ -257,8 +271,11 @@ This is the fundamental security invariant. Kiseki guarantees:
 
 Plaintext exists only in:
 
-- **Client process memory**: For native clients that perform client-side
-  encryption.
+- **Client process memory**: For every client. (Client-side encryption,
+  which would make this the *only* place for native clients, is not
+  built.)
+- **On the wire from the FUSE client**: the shipped native transport is
+  plaintext TCP.
 - **Gateway process memory**: Transiently, while the gateway encrypts
   protocol-path data.
 - **Stream processor memory**: Stream processors cache tenant key
@@ -274,31 +291,54 @@ Plaintext exists only in:
 
 Chunk identity is derived from content, serving both dedup and integrity:
 
-- **Default**: `chunk_id = SHA-256(plaintext)`. Enables cross-tenant
-  dedup.
-- **Opted-out tenants**: `chunk_id = HMAC-SHA256(plaintext,
-  tenant_key)`. Cross-tenant dedup is impossible. Zero co-occurrence
+- **Default**: `chunk_id = BLAKE3(plaintext)` (`SHA-256(plaintext)` with
+  `KISEKI_CHUNK_HASH=sha256`). Enables cross-tenant dedup.
+- **Opted-out tenants**: a keyed hash — `blake3::keyed_hash` under a
+  tenant-derived key by default, `HMAC-SHA256(plaintext, tenant_key)` in
+  SHA-256 mode. Cross-tenant dedup is impossible. Zero co-occurrence
   leak (I-K10).
 
 Tenants that opt out of cross-tenant dedup pay a storage overhead
 (identical data stored separately per tenant) but gain the guarantee
 that no metadata (chunk IDs, refcounts) leaks information about data
-similarity across tenants.
+similarity across tenants. For tenants on default dedup, equality of
+chunk IDs across tenants is a **declared** leak: the theorem's
+declassification set D12 includes it, so isolation (clause I) holds
+modulo it rather than absolutely.
 
 ---
 
 ## Audit trail
 
-All security-relevant events are recorded in an append-only, immutable
-audit log with the same durability guarantees as the data log (I-A1).
+Specified (I-A1, theorem clause A): security-relevant events are
+recorded in an append-only, immutable audit log with the same durability
+guarantees as the data log.
 
-Audit events include:
+> **Not enforced.** The shipped server constructs the audit log in
+> memory (`kiseki_audit::AuditLog::new()`, logged at boot as "audit log:
+> in-memory"); every event is lost on restart (escalation #4). The
+> Raft-backed audit store exists in code and is not wired. Which of the
+> specified event classes the code emits is tracked separately; five of
+> ADR-057's six emission claims had no enforcement point when checked
+> ([escalation 2026-12-13](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-13-adr-057-enforcement-points-verified.md)).
 
-- Data access (read/write by tenant, workload, client)
-- Key lifecycle (rotation, crypto-shred, KMS health)
-- Admin actions (pool changes, device management, tuning parameters)
-- Policy changes (quotas, compliance tags, advisory policy)
-- Authentication events (mTLS success/failure, cert revocation)
+The set of events clause (A) requires is **closed** — `E_sec`, enumerated
+in §4 (A) of [the theorem](../architecture/theorem.md). It covers:
+
+- Tenant data-plane operations (S3, NFS, FUSE, native)
+- Lease acquire and release
+- Key lifecycle — rotation, crypto-shred, post-shred cache wipe, provider
+  configuration and migration
+- Tuning-parameter changes; cluster-admin modifications to pools holding
+  tenant data; device and node lifecycle transitions
+- Advisory lifecycle, budget breaches and policy violations; policy
+  changes and enforcement denials
+- Cluster-admin access to tenant data and the approval that permits it
+- Shard topology changes
+
+Authentication outcomes (mTLS success or failure, revocation) and KMS
+health are **not** in `E_sec`; the code may log them, but the theorem
+does not require them to be audited.
 
 ### Audit scoping
 
@@ -313,16 +353,15 @@ Audit events include:
 
 ## Runtime integrity
 
-An optional runtime integrity monitor detects attempts to access Kiseki
-process memory (I-O7):
+Specified (I-O7): an optional runtime integrity monitor detects attempts
+to access Kiseki process memory — ptrace, `/proc/pid/mem` access,
+debugger attachment, core dump attempts — alerts both cluster admin and
+tenant admin, and can optionally trigger key rotation.
 
-- ptrace detection
-- `/proc/pid/mem` access monitoring
-- Debugger attachment detection
-- Core dump attempt detection
-
-On detection, the monitor alerts both cluster admin and tenant admin.
-Optional auto-rotation of keys can be configured as a response.
+> **Not wired.** `check_integrity`, `disable_core_dumps` and
+> `lock_memory_pages` exist in `integrity.rs` and have no caller outside
+> it and the acceptance steps (escalation #9). The shipped server
+> neither monitors, disables core dumps, nor locks key pages.
 
 ---
 
@@ -330,27 +369,30 @@ Optional auto-rotation of keys can be configured as a response.
 
 Systematic analysis of Kiseki's attack surfaces using the
 [STRIDE](https://en.wikipedia.org/wiki/STRIDE_(security)) framework.
+The "Mitigation" column describes the **specified** mitigation; rows
+whose mitigation the shipped server does not enforce say so inline, and
+the [summary](#summary) counts both.
 
 ### Spoofing (identity)
 
 | Threat | Attack surface | Mitigation | Invariant |
 |--------|---------------|------------|-----------|
-| Rogue node joins cluster | Raft peer handshake | mTLS with Cluster CA — only certs signed by the cluster CA are accepted. Raft RPC server rejects plaintext when TLS is configured. | I-Auth1, I-K13 |
+| Rogue node joins cluster | Raft peer handshake | mTLS with Cluster CA — only certs signed by the cluster CA are accepted. **Not enforced:** the Raft listener is built with no TLS config, so any host that reaches the port can speak Raft (escalation #3). Theorem axiom Ax-F F1 assumes no Byzantine behaviour on consensus paths; nothing in the shipped transport backs that assumption. | I-Auth1, I-K13 |
 | Client impersonates tenant | Data fabric connection | mTLS required. OrgId extracted from cert OU or SPIFFE SAN. Fallback: UUID v5 from cert fingerprint (no anonymous access). | I-Auth1, I-Auth3 |
-| Forged S3 request | S3 gateway | SigV4 signature validation with HMAC-SHA256 (constant-time comparison). `x-amz-date` required, `host` must be signed. | SigV4 auth |
+| Forged S3 request | S3 gateway | SigV4 signature validation with HMAC-SHA256 (constant-time comparison). `x-amz-date` required, `host` must be signed. **Not enforced:** the router gets an empty key store, the SigV4-verifying `resolve_tenant` is dead code, and every handler acts as the bootstrap tenant (escalation #1). | SigV4 auth |
 | Forged JWT token | OIDC second-stage | `alg=none` rejected unconditionally. HS256 verified via HMAC. RS256/ES256 verified via JWKS with key ID matching. | I-Auth2 |
-| NFS UID spoofing | NFS gateway | AUTH_SYS trusts client-asserted UID (known limitation). Mitigated by: network segmentation, Kerberos for production, per-export allowed method list. | NFS auth |
-| Replay of captured request | S3 gateway | Timestamp validation (TODO: ±15min window). Captured Raft RPCs are harmless (Raft rejects stale term/log index). | SigV4 |
+| NFS UID spoofing | NFS gateway | AUTH_SYS trusts client-asserted UID (known limitation). Mitigated by network segmentation and a per-export allowed method list. Kerberos (RPCSEC_GSS) is **not implemented**. | NFS auth |
+| Replay or injection of requests | S3 gateway, Raft | S3: timestamp validation (TODO: ±15min window) — moot while S3 requests are unauthenticated. Raft rejects a *replayed* RPC with a stale term or log index, but an unauthenticated Raft port also accepts *fresh* RPCs from any host (escalation #3). | SigV4 |
 
-**Residual risk**: NFS AUTH_SYS is inherently spoofable. Production deployments MUST use Kerberos or restrict NFS to trusted networks.
+**Residual risk**: NFS AUTH_SYS is inherently spoofable and Kerberos is not built, so NFS must be restricted to trusted networks.
 
 ### Tampering (data integrity)
 
 | Threat | Attack surface | Mitigation | Invariant |
 |--------|---------------|------------|-----------|
 | Modify chunk on disk | Block device | CRC32C on every extent read. Mismatch → EC repair from parity. Periodic scrub with configurable sample rate. | I-C7, I-C8 |
-| Modify chunk in transit | Fabric | TLS 1.3 (authenticated encryption). RDMA paths use pre-encrypted chunks. | I-K2, I-Auth1 |
-| Modify Raft log entry | Raft replication | Raft consensus — committed entries are immutable (I-L3). Log entries validated by majority before commit. WAL journal for crash-safe bitmap. | I-L2, I-L3 |
+| Modify chunk in transit | Fabric | TLS 1.3 (authenticated encryption) where TLS is configured; plaintext otherwise. RDMA paths use pre-encrypted chunks. GCM authentication catches a modified envelope on decrypt. | I-K2, I-Auth1 |
+| Modify Raft log entry | Raft replication | Raft consensus — committed entries are immutable (I-L3). Log entries validated by majority before commit. **Not enforced against a network attacker:** Raft traffic is plaintext and unauthenticated, so entries can be modified in flight or injected by a non-member (escalation #3). | I-L2, I-L3 |
 | Tamper with envelope | Crypto layer | AES-256-GCM authenticated encryption. Tampered ciphertext, auth tag, or nonce → decryption failure. AAD binding to chunk_id prevents envelope splicing (I-K17). | I-K7, I-K17 |
 | Modify L2 cache file | Client NVMe | CRC32 trailer on every L2 read. Mismatch → bypass to canonical + delete corrupt entry. | I-CC7, I-CC13 |
 | Corrupt staging manifest | Client cache | Invalid JSON silently skipped during manifest load. No data served from unverifiable source. | I-CC7 |
@@ -359,23 +401,23 @@ Systematic analysis of Kiseki's attack surfaces using the
 
 | Threat | Attack surface | Mitigation | Invariant |
 |--------|---------------|------------|-----------|
-| Admin denies action | Control plane | All admin operations (maintenance, quota, compliance, key rotation) recorded in cluster audit shard with timestamp, identity, and parameters. | I-A1, I-A6 |
-| Tenant denies access | Data path | All data access operations auditable. Tenant audit export provides filtered, coherent trail for compliance (HIPAA §164.312). | I-A2 |
+| Admin denies action | Control plane | All admin operations (maintenance, quota, compliance, key rotation) recorded in cluster audit shard with timestamp, identity, and parameters. **Not enforced:** the audit log is in memory and lost on restart (escalation #4). | I-A1, I-A6 |
+| Tenant denies access | Data path | All data access operations auditable. Tenant audit export provides filtered, coherent trail for compliance (HIPAA §164.312). **Not enforced:** as above. | I-A2 |
 | Advisory abuse denied | Workflow advisory | Advisory lifecycle events (declare, end, phase-advance, budget-exceeded) logged per-occurrence. High-volume events sampled with per-second-per-workflow counts. | I-WA8 |
 | Device state change denied | Storage | Device state transitions (Healthy→Degraded→Evacuating→Failed→Removed) recorded with timestamp, reason, admin identity. | I-D2 |
-| Crypto-shred denied | Key management | Shred event logged in tenant audit shard. Key health check provides detection confirmation. Cache wipe events counted. | I-K5, I-CC12 |
+| Crypto-shred denied | Key management | Shred event logged in tenant audit shard. Key health check provides detection confirmation. Cache wipe events counted. **Not enforced:** crypto-shred itself has no production caller (escalation #6), and the client's key-health wipe is not wired. | I-K5, I-CC12 |
 
 ### Information disclosure (confidentiality)
 
 | Threat | Attack surface | Mitigation | Invariant |
 |--------|---------------|------------|-----------|
-| Plaintext leak on wire | All RPCs | TLS mandatory on all data fabric connections. No plaintext payloads transmitted. | I-K1, I-K2 |
+| Plaintext leak on wire | All RPCs | TLS on all data fabric connections; no plaintext payloads between components. **Not enforced:** TLS is off unless its three env vars are set; Raft has no TLS; the FUSE client sends plaintext over plaintext TCP (see [Encryption in transit](#encryption-in-transit)). | I-K2 |
 | Plaintext on disk (server) | Chunk storage | All chunks encrypted at rest with system DEK (AES-256-GCM). No plaintext persisted on storage nodes. Compaction operates on headers only — never decrypts payloads. | I-K1, I-O2 |
-| Plaintext on disk (client) | L2 cache | Cached plaintext on compute-node NVMe (same trust domain as process memory). File permissions 0600. Zeroize on eviction/wipe. Crash scrubber for orphaned pools. FTL residual risk documented. | I-CC2, I-CC8 |
-| Cross-tenant data leak | Multi-tenant | Full tenant isolation (I-T1). Per-tenant encryption keys. Cluster admin cannot access tenant data without approval (I-T4). HMAC-keyed chunk IDs for dedup-opted-out tenants prevent co-occurrence analysis. | I-T1, I-T3, I-K10 |
+| Plaintext on disk (client) | L2 cache | Cached plaintext on compute-node NVMe (same trust domain as process memory). File permissions 0600. Zeroize on eviction/wipe. Crash scrubber for orphaned pools — **not wired** (`scrub.rs` has no caller). FTL residual risk documented. | I-CC2, I-CC8 |
+| Cross-tenant data leak | Multi-tenant | Tenant isolation (I-T1) modulo the theorem's declassification set D12, which for default-dedup tenants includes cross-tenant chunk-ID equality and lengths. Per-tenant encryption keys. Cluster admin cannot access tenant data without approval (I-T4). Keyed chunk IDs for dedup-opted-out tenants prevent co-occurrence analysis. | I-T1, I-T3, I-K10 |
 | Telemetry leaks tenant info | Advisory | Telemetry scoped to caller's authorization. k-anonymity (k≥5) over neighbour workloads. Response shape unchanged under low-k conditions. Timing and size bucketed to prevent covert channels. | I-WA5, I-WA6, I-WA15 |
 | Error messages leak state | All APIs | `AuthError` returns generic failures. `KmsError` uses enum variants not freeform strings. Advisory requests for unauthorized targets return same shape as absent targets. | I-WA6 |
-| Core dump exposes keys | Server/client | Key material wrapped in `Zeroizing<Vec<u8>>`. Runtime integrity monitor detects debugger/ptrace. | I-K8, I-O7 |
+| Core dump exposes keys | Server/client | Key material wrapped in `Zeroizing<Vec<u8>>`. Runtime integrity monitor detects debugger/ptrace and disables core dumps — **not wired** (escalation #9). | I-K8, I-O7 |
 | Log messages leak data | Structured logging | Structured tracing with typed fields. No plaintext in log events. Tenant-scoped identifiers hashed in cluster-admin views. | I-A3, I-K8 |
 
 ### Denial of service (availability)
@@ -404,19 +446,25 @@ Systematic analysis of Kiseki's attack surfaces using the
 
 ### Summary
 
-| STRIDE Category | Threats identified | Mitigated | Residual risk |
-|----------------|-------------------|-----------|---------------|
-| **Spoofing** | 6 | 5 | NFS AUTH_SYS UID spoofing (use Kerberos in prod) |
-| **Tampering** | 6 | 6 | None — all paths have integrity verification |
-| **Repudiation** | 5 | 5 | None — comprehensive audit trail |
-| **Information disclosure** | 8 | 8 | Client L2 NVMe FTL residual (use OPAL/SED) |
-| **Denial of service** | 8 | 8 | None — all paths have rate limiting/backpressure |
-| **Elevation of privilege** | 6 | 6 | None — defense in depth at every boundary |
-| **Total** | **39** | **37** | **2 documented residual risks** |
+"Specified" counts threats with a designed mitigation. "Not enforced"
+counts rows above whose mitigation the shipped server does not apply.
+Rows not marked were not all re-verified against the code for this page;
+absence of a marking is not evidence of enforcement.
 
-Both residual risks have documented mitigations:
-1. NFS AUTH_SYS → deploy Kerberos or restrict to trusted networks
+| STRIDE Category | Threats | Specified mitigation | Not enforced in shipped code | Residual risk even when enforced |
+|---|---|---|---|---|
+| **Spoofing** | 6 | 5 | 3 — rogue Raft peer (#3), forged S3 request (#1), request injection on Raft | NFS AUTH_SYS UID spoofing; Kerberos not built |
+| **Tampering** | 6 | 6 | 1 — Raft entries in flight (#3); fabric only when TLS is configured | — |
+| **Repudiation** | 5 | 5 | 3 — admin and tenant audit trails are in memory (#4); crypto-shred has no caller (#6) | — |
+| **Information disclosure** | 8 | 8 | 3 — plaintext on Raft and FUSE wires; orphan cache scrub; integrity monitor (#9) | Client L2 NVMe FTL remanence; D12 declassification for default-dedup tenants |
+| **Denial of service** | 8 | 8 | not assessed for this page | — |
+| **Elevation of privilege** | 6 | 6 | not assessed for this page | — |
+| **Total** | **39** | **38** | **at least 10** | |
+
+Mitigations for the residual risks:
+1. NFS AUTH_SYS → restrict NFS to trusted networks (Kerberos is not built)
 2. NVMe FTL data remanence → deploy OPAL/SED with per-boot key rotation
+3. Chunk-ID declassification → opt the tenant out of cross-tenant dedup
 
 ---
 
@@ -424,15 +472,21 @@ Both residual risks have documented mitigations:
 
 Security-critical decision kernels and memory boundaries are machine-checked
 in **Lean 4** against compiled Rust MIR via
-[Anneal](https://github.com/google/anneal) (`make verify-lean`):
+[Anneal](https://github.com/google/anneal) (`make verify-lean`). A proof
+here establishes that a function meets its contract; it is enforcement
+only where the shipped path calls the function, and several do not
+(marked below). The theorem these serve is not mechanized
+([theorem §8](../architecture/theorem.md)).
 
 - **Tenant & admin isolation** (`inplace_tenant_policy_kernel`): 128-bit
   `TenantId` matching (`I-T1`), `AccessRequest` state-machine & TTL expiry
-  (`I-T4`), hierarchical quota admission (`I-T2`), and compliance compression
-  & staleness floors (`I-K9`, `I-K14`).
+  (`I-T4`), hierarchical quota admission (`I-T2` — **no write path calls
+  it**), and compliance compression & staleness floors (`I-K9`, `I-K14`).
 - **Key lifecycle & audit scoping** (`inplace_key_epoch_dedup_kernel`,
   `inplace_audit_policy_kernel`): rotation epoch windows (`I-K6`),
-  compliance-gated crypto-shredding (`I-K5`, `I-C2b`), `DedupPolicy` ceiling
+  compliance-gated crypto-shredding (`I-K5` — crypto-shred has no
+  production caller; `I-C2b` — retention holds do not block GC,
+  escalation 2026-12-11 B2), `DedupPolicy` ceiling
   admission (`I-K10`), coherent tenant audit export (`I-A2`), and
   cluster-admin tenant anonymization (`I-A3`).
 - **SPIFFE SAN & gateway security** (`inplace_spiffe_san_kernel`,
@@ -448,7 +502,7 @@ in **Lean 4** against compiled Rust MIR via
   size & retry-delay bucketing (`I-WA15`).
 - **FUSE zeroization & C-FFI memory safety** (`inplace_fuse_safety_kernel`,
   `inplace_client_ffi_kernel`): `ZeroOnCancel` drop zeroization (`I-FUSE-5`),
-  null/slice pointer guards (`I-B2`, `I-B4`), and `CallerMemory` disjointness
+  null/slice pointer guards (ADR-043's FFI boundary contract — no invariant ID; the `I-B2`/`I-B4` labels formerly used here were never defined), and `CallerMemory` disjointness
   frame laws ([ADR-043](../decisions/adr/043-system-library-ffi.md)).
 
 See [Formal Verification (Lean 4)](../architecture/formal-verification.md)

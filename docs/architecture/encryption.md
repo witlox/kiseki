@@ -4,6 +4,14 @@ Kiseki uses a two-layer encryption architecture (ADR-002, model C) that
 separates data encryption from access control. One encryption pass
 protects data; key wrapping controls who can read it.
 
+The confidentiality property this serves is clause (N) of
+[The Correctness Theorem](theorem.md): without a tenant's key, nothing
+observable depends on that tenant's plaintext beyond the declared
+declassification of D12 (lengths and, for default-dedup tenants, chunk
+IDs). Several mechanisms on this page are specified but not enforced
+on the shipped system. Each is marked below and tracked in
+[`specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
+
 ---
 
 ## Two-layer architecture
@@ -52,20 +60,20 @@ Each chunk is stored as an envelope containing:
 │  └──────────────────────────────────┘    │
 │                                          │
 │  auth_tag (16 bytes, GCM tag)            │
-│  nonce (12 bytes, unique per chunk)      │
-│  system_key_epoch (current epoch)        │
-│  tenant_key_epoch (current epoch)        │
+│  nonce (12 bytes, derived per chunk)     │
+│  system_epoch                            │
+│  tenant_epoch (optional)                 │
+│  tenant_wrapped_material (optional)      │
 │  chunk_id (content-addressed)            │
-│  algorithm_id (for crypto-agility)       │
-│                                          │
-│  System wrapping metadata                │
-│  Tenant wrapping metadata                │
 └──────────────────────────────────────────┘
 ```
 
-The envelope carries algorithm identifiers for crypto-agility (I-K7).
-All metadata is authenticated -- unauthenticated encryption is never
-acceptable.
+These are the fields of the Rust `Envelope` struct
+(`kiseki-crypto/src/envelope.rs`). Unauthenticated encryption is never
+acceptable (I-K7). Assumption A-R2 asks for an algorithm identifier in
+the envelope for crypto-agility: the wire form `kiseki.v1.Envelope`
+carries one, but the struct persisted to disk does not — see
+[Security Model](../security/model.md#known-gap-envelope-algorithm-identifier).
 
 ---
 
@@ -82,9 +90,15 @@ system_dek = HKDF-SHA256(
 )
 ```
 
-The master key is fetched from the system key manager at startup and on
-rotation events. DEK derivation is deterministic -- the same chunk ID
-and epoch always produce the same DEK.
+DEK derivation is deterministic -- the same chunk ID and epoch always
+produce the same DEK (ADR-044 also derives the nonce deterministically,
+so identical plaintext yields an identical envelope for dedup).
+
+**Shipped key manager.** ADR-007 specifies a Raft-replicated system key
+manager. The server instead runs a per-node `PersistentKeyStore`, and
+the runtime's own comment says the key manager "is bootstrapped with a
+fixed key"; the rotation monitor is not wired
+([escalation](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md) #5).
 
 ---
 
@@ -100,9 +114,24 @@ Key rotation is epoch-based (I-K6):
 6. Full re-encryption available as an explicit admin action for
    key-compromise incidents
 
+This is the specified protocol. On the shipped server the rotation
+monitor and re-wrap worker exist in `kiseki-keymanager` but are not
+wired: the runtime carries a `TODO: Wire rotation_monitor::run_rotation_monitor()`
+noting that it "need[s] a real KeyManagerOps reference from the Raft key
+store".
+
 ---
 
 ## Crypto-shred
+
+> **Not enforced.** `shred_tenant` and `check_shred_allowed`
+> (`kiseki-crypto/src/shred.rs`) have no production caller
+> ([escalation](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md) #6),
+> and the gateway's decrypt cache is not wiped after a shred
+> (ADR-057 R4, accepted, not built;
+> [escalation](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-13-comments-that-claim-wiring-that-does-not-exist.md)).
+> What follows is the specified protocol. Theorem corollary C2 states
+> what it must achieve.
 
 Destroying the tenant KEK renders all tenant data unreadable (I-K5):
 
@@ -115,40 +144,54 @@ Destroying the tenant KEK renders all tenant data unreadable (I-K5):
 ```
 
 The ordering contract (I-C2b): set hold before crypto-shred to prevent
-race with GC.
+race with GC. **Not enforced:** namespace retention holds do not block
+physical GC today
+([escalation 2026-12-11](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-11-proven-rules-not-enforced.md)
+B2; ADR-051 accepted, not built).
 
-Client-side detection: periodic key health check (default 30s) detects
-`KEK_DESTROYED` and triggers immediate cache wipe (I-CC12). Maximum
-detection latency: `min(key_health_interval, max_disconnect_seconds)`.
+Client-side detection (I-CC12, specified): a periodic key health check
+(default 30s) detects `KEK_DESTROYED` and triggers an immediate cache
+wipe, with maximum detection latency
+`min(key_health_interval, max_disconnect_seconds)`. **Not wired:**
+`check_key_health_and_wipe` (`kiseki-client/src/policy.rs`) is called
+only by tests.
 
 ---
 
 ## Chunk ID derivation
 
-| Mode | Algorithm | Cross-tenant dedup |
-|---|---|---|
-| Default | `SHA-256(plaintext)` | Yes |
-| Opted-out | `HMAC-SHA256(plaintext, tenant_key)` | No (zero co-occurrence leak) |
+| Mode | Default (BLAKE3) | `KISEKI_CHUNK_HASH=sha256` | Cross-tenant dedup |
+|---|---|---|---|
+| Default | `BLAKE3(plaintext)` | `SHA-256(plaintext)` | Yes |
+| Opted-out | `blake3::keyed_hash(derive_key(tenant_key), plaintext)` | `HMAC-SHA256(plaintext, tenant_key)` | No (zero co-occurrence leak) |
 
-When a tenant opts out of cross-tenant dedup (I-X2, I-K10), chunk IDs
-are derived using HMAC with a tenant-specific key, making it impossible
-to determine whether two tenants store the same data.
+BLAKE3 has been the default since ADR-044 rev 2
+(`kiseki-crypto/src/chunk_id.rs`); SHA-256 is selectable for FIPS
+deployments. When a tenant opts out of cross-tenant dedup (I-X2, I-K10),
+chunk IDs are a keyed hash under a tenant-specific key, so chunk IDs do
+not reveal whether two tenants store the same data. For default-dedup
+tenants they do: equal plaintexts have equal chunk IDs, which is the
+declared declassification of theorem D12.
 
 ---
 
 ## Tenant KMS providers (ADR-028)
 
-Five pluggable backends implement the `TenantKmsProvider` trait:
+ADR-028 specifies five pluggable backends behind the `TenantKmsProvider`
+trait. What the code contains differs:
 
-| Provider | Key model | Key location |
+| Provider | Key location | In code |
 |---|---|---|
-| Kiseki-Internal | Raft-replicated | On-cluster |
-| HashiCorp Vault | Transit secrets engine | External |
-| KMIP 2.1 | Standard key management protocol | External |
-| AWS KMS | Cloud-managed keys | External |
-| PKCS#11 | Hardware security modules | External |
+| Kiseki-Internal | On-cluster | Implemented; constructed only in tests |
+| HashiCorp Vault | External | Implemented; constructed only in tests |
+| KMIP 2.1 | External | Not built |
+| AWS KMS | External | Implemented; constructed only in tests |
+| PKCS#11 | External (HSM) | Not built |
+| GCP KMS, Azure Key Vault | External | Implemented (not in ADR-028); constructed only in tests |
 
-Provider selection is per-tenant at onboarding. The trait fully
+No production code path constructs a tenant KMS provider; the server's
+key material comes from its per-node `PersistentKeyStore`. Per ADR-028,
+provider selection is per-tenant at onboarding. The trait fully
 encapsulates protocol differences -- callers never branch on provider type
 (I-K16). Wrap/unwrap operations include AAD (chunk_id) binding to prevent
 envelope splicing (I-K17).
@@ -157,14 +200,18 @@ envelope splicing (I-K17).
 
 ## FIPS compliance
 
-Kiseki uses `aws-lc-rs` with the FIPS feature flag for FIPS 140-2/3
-validated cryptographic operations. The `kiseki-crypto` crate provides:
+FIPS mode is **opt-in and off by default**. `kiseki-crypto`'s `fips`
+feature (`default = []`) enables `aws-lc-rs/fips`; nothing in the
+workspace enables it, and CI only `cargo check`s it. A FIPS deployment
+must also set `KISEKI_CHUNK_HASH=sha256`, because the default chunk hash,
+BLAKE3, is not a FIPS-approved primitive. The `kiseki-crypto` crate
+provides:
 
 - AES-256-GCM authenticated encryption
 - HKDF-SHA256 key derivation
-- SHA-256 hashing
-- HMAC-SHA256 for opted-out chunk ID derivation
-- `zeroize` integration for all key material in memory
+- BLAKE3 (default) or SHA-256 chunk-ID hashing
+- keyed BLAKE3 or HMAC-SHA256 for opted-out chunk ID derivation
+- `zeroize` integration for key material in memory
 
 ---
 
@@ -189,7 +236,10 @@ Key rotation epoch windows (`I-K6`), strictly monotonic epoch progression,
 atomic DEK re-wrap completion (`I-K20`), compliance-gated crypto-shredding
 (`I-K5`, `I-C2b`), `DedupPolicy` ceiling admission (`I-K10`, `I-X2`,
 [ADR-044](../decisions/adr/044-convergent-encryption-for-dedup.md)), and
-KMS circuit-breaker transitions are verified directly on
+KMS circuit-breaker transitions are proven as kernel functions in
 `crates/kiseki-crypto/src/key_epoch_dedup_kernel.rs` via
 `inplace_key_epoch_dedup_kernel` — see
-[Formal Verification (Lean 4)](formal-verification.md).
+[Formal Verification (Lean 4)](formal-verification.md). A proof of a
+kernel function is not enforcement: the `DedupPolicy` gate is called by
+`derive_chunk_id`, but crypto-shred has no production caller and the
+retention-hold GC veto is not enforced (see above).

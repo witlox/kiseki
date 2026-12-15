@@ -11,7 +11,7 @@ Compose, verifying the deployment, and performing basic S3 operations.
 
 If building from source instead of Docker:
 
-- **Rust** 1.78+ (stable)
+- **Rust** 1.82+ (stable; the workspace `Cargo.toml` sets `rust-version = "1.82"`)
 - **Protobuf compiler** (`protoc`)
 
 ## Quick Start with Docker Compose
@@ -28,8 +28,13 @@ single-node Kiseki server with supporting services:
 | `kiseki-server` | 9101 | Advisory gRPC |
 | `jaeger` | 16686 | Tracing UI |
 | `jaeger` | 4317 | OTLP gRPC receiver |
-| `vault` | 8200 | HashiCorp Vault (dev mode, tenant KMS) |
+| `vault` | 8200 | HashiCorp Vault (dev mode) |
 | `keycloak` | 8080 | Keycloak (OIDC identity provider) |
+
+Vault and Keycloak are exercised by the e2e suite
+(`tests/e2e/test_vault_kms.py`, `tests/e2e/test_oidc_keycloak.py`). The
+`kiseki-server` service in this compose file is not configured to use
+either of them.
 
 Start the stack:
 
@@ -44,7 +49,11 @@ docker compose ps
 ```
 
 The `kiseki-server` container sets `KISEKI_BOOTSTRAP=true`, which
-creates an initial shard for immediate use.
+creates an initial shard for immediate use. It also sets the development
+opt-outs `KISEKI_ALLOW_PLAINTEXT_NFS=true`, `KISEKI_INSECURE_NFS=true`,
+`KISEKI_ADMIN_AUTH_DISABLED=true` and `KISEKI_CLUSTER_INFO_PUBLIC=true`.
+Production deployments drop them (see
+[Environment Variables](../api/environment.md)).
 
 ## Verify the Deployment
 
@@ -85,6 +94,12 @@ Keycloak is available at [http://localhost:8080](http://localhost:8080)
 with admin credentials `admin` / `admin`.
 
 ## S3 Operations
+
+> **Warning** — the S3 gateway does not enforce authentication. Any
+> credentials (or none) are accepted and every request runs as the
+> bootstrap tenant. Do not expose port 9000 to untrusted networks. See
+> [S3 API — Authentication](s3-api.md#authentication) and
+> [`specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
 
 With `aws-cli` configured to point at the local S3 gateway:
 
@@ -141,12 +156,17 @@ Arch: `pacman -S clang fuse3`. Without `libclang` the build script panics with
 
 ```bash
 # Clone and build
-git clone https://github.com/your-org/kiseki.git
+git clone https://github.com/witlox/kiseki.git
 cd kiseki
 cargo build --release
 
-# Run the server
+# Run the server. Without a TLS bundle (KISEKI_CA_PATH/CERT_PATH/KEY_PATH)
+# the NFS listener refuses to start unless BOTH plaintext opt-ins are set;
+# the admin/UI tier needs KISEKI_ADMIN_TOKEN or the explicit opt-out.
 KISEKI_BOOTSTRAP=true \
+KISEKI_ALLOW_PLAINTEXT_NFS=true \
+KISEKI_INSECURE_NFS=true \
+KISEKI_ADMIN_AUTH_DISABLED=true \
 KISEKI_DATA_DIR=/tmp/kiseki-data \
 KISEKI_S3_ADDR=0.0.0.0:9000 \
 KISEKI_NFS_ADDR=0.0.0.0:2049 \

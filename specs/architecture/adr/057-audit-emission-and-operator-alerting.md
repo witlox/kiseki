@@ -1,6 +1,6 @@
 # ADR-057: Audit emission at the enforcement points, and an operator alerting seam
 
-**Status**: Accepted (rev 2).
+**Status**: Accepted (rev 3 — R1 narrowed 2026-12-15 by `specs/theorem.md` G19; see R1).
 **Date**: 2026-12-13. Rev 2 same day — open questions 1–4 decided.
 **Deciders**: Architect. Adversarial review required before implementation.
 **Context**: ADR-021 (telemetry + audit), ADR-038 §D4.2 (security posture
@@ -357,6 +357,15 @@ is mine.
 
 Decided: no. Splits are already Raft-replicated through the delta log, and
 an audit copy is a second record of the same fact with its own drift risk.
+
+> **Rev 3 (2026-12-15) — narrowed, not reversed.** The delta log is a
+> record only while the entry is retained: logs are pruned (`I-L4`) and
+> shards retired (ADR-034). `I-A4` (Confirmed) makes the audit log a GC
+> consumer, so before a split's log entry is pruned or its shard retired,
+> the audit log must capture it. R1 therefore defers the audit record to
+> that point instead of waiving it, and the consequence below — "only one
+> new variant" — no longer holds: a topology variant is needed at GC time.
+> `specs/theorem.md` §4 (A), route (c), and §7 G19.
 
 Consequence: **only one new `AuditEventType` variant**,
 `ReplicationBlocked`. The enum goes from 18 to 19, not 20. §1's shard-split

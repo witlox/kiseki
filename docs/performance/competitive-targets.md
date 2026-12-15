@@ -39,13 +39,19 @@ is how much of them each system can actually use.
 | Resource | Per node | Cluster aggregate (6 nodes) | Aggregate to 3 clients |
 |---|---:|---:|---:|
 | NIC | ~21 Gbps = 2.6 GB/s each way | 15.6 GB/s each way | 7.8 GB/s each way (3 × 2.6) |
-| Local NVMe write | 4 × 1.6 GB/s = 6.4 GB/s | 38 GB/s | — |
-| Local NVMe read | 4 × 3.2 GB/s = 12.8 GB/s | 77 GB/s | — |
+| Local NVMe write (all 4 devices) | 4 × 1.6 GB/s = 6.4 GB/s | 38 GB/s | — |
+| Local NVMe read (all 4 devices) | 4 × 3.2 GB/s = 12.8 GB/s | 77 GB/s | — |
+| **kiseki chunk pool write** (2 of 4 devices, ADR-049 §D8.2) | 2 × 1.6 GB/s = 3.2 GB/s | 19 GB/s | — |
 | CPU AES-NI | 22 × 5 GB/s = 110 GB/s | 660 GB/s | — |
 
-**Binding constraint for bulk I/O: NIC.** Storage and CPU are
-≥ 2.5× above NIC; the ceiling for sequential reads/writes is set
-by the network. Differentiation between systems is mostly in how
+**Binding constraint for bulk I/O: NIC.** For a system using all four
+NVMe, storage and CPU are ≥ 2.5× above NIC. **kiseki as provisioned on
+this profile is not that system:** `infra/gcp/perf-cluster.tf` (`default`:
+`fast_small_disks = 1`, `fast_meta_disks = 1`) gives the chunk pool only 2
+of the 4 NVMe, so its write ceiling is ~1.2× the NIC and its usable
+chunk capacity is 3.00 TB at EC-4+2
+([`2026-12-14-write-envelope-matrix.md`](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-12-14-write-envelope-matrix.md) §4).
+The ceiling for sequential reads/writes is still set by the network. Differentiation between systems is mostly in how
 efficiently they use the NIC, what replication overhead they take,
 and how fast their metadata path is.
 
@@ -53,21 +59,30 @@ and how fast their metadata path is.
 
 | | **kiseki today**¹ | **kiseki targets**² | **Lustre**³ | **Ceph (CephFS)**⁴ | **VAST**⁵ |
 |---|---:|---:|---:|---:|---:|
-| **Replication shape** | EC-4+2 (1.5× write) | EC-4+2 (1.5× write) | typically R-1 + RAID (**none** on local SSD) | R-3 (3× write) | EC-4+2 + dedup (~0.75× effective) |
+| **Replication shape** | EC-4+2 (1.5× write) for chunk data; **metadata + inline small objects replicated to every node (RF = N, 6× on this profile)**⁰ | EC-4+2 (1.5× write) | typically R-1 + RAID (**none** on local SSD) | R-3 (3× write) | EC-4+2 + dedup (~0.75× effective) |
 | **Durability on GCP local SSD** | full (cross-node) | full (cross-node) | **none** — VM dies = data dies | full (3-way) | full (cross-DNode) |
-| **Aggregate sequential read** | *stale (May: 1.4 GiB/s at under-driven concurrency)* | ~16 GB/s | 8–10 GB/s | 11–13 GB/s | 12–14 GB/s |
-| **Aggregate sequential write** | *stale (May: ~15 MB/s, pre-fix era)* | ~5.2 GB/s | 5–8 GB/s (R-1, low durability) | ~5 GB/s (R-3) | 8–10 GB/s |
+| **Aggregate sequential read** | *never measured* (May's 1.4 GiB/s was 64 KB native get-heavy, an IOPS cell, not sequential) | ~16 GB/s | 8–10 GB/s | 11–13 GB/s | 12–14 GB/s |
+| **Aggregate sequential write** | *never measured* (May's ~15 MB/s was 64 KB native put-heavy, an IOPS cell) | ~5.2 GB/s | 5–8 GB/s (R-1, low durability) | ~5 GB/s (R-3) | 8–10 GB/s |
 | **Single-stream bulk read** (per client) | *stale (May: ~180 MB/s)* | ~1.8 GB/s | 2–3 GB/s | 0.8–1.5 GB/s | 2–3 GB/s |
 | **Single-stream bulk write** (per client) | *stale (May: ~190 MB/s)* | ~1.8 GB/s | 1.5–2.5 GB/s | 0.5–1.2 GB/s | 1.5–2 GB/s |
-| **Small-file 4 KB write IOPS** (aggregate, fresh) | **27.9 k op/s** | ~~360 k~~ audited: 100–200 k conditional | 30–80 k (MDS-bound) | 5–20 k (MDS + OSD) | 50–150 k |
+| **Small-file 4 KB write IOPS** (aggregate, fresh) | **27.9 k op/s**¹ | ~~360 k~~ audited: 100–200 k conditional, **presumes RF = 3** (see "Where kiseki is today") | 30–80 k (MDS-bound) | 5–20 k (MDS + OSD) | 50–150 k |
 | **Small-file 4 KB write IOPS** (sustained at 3.8 M objects) | **15.1 k op/s** (was 10.6 k pre-#269) | flat-at-fresh is the target | — | — | — |
 | **Small-file 4 KB read IOPS** (aggregate, settled) | **275 k op/s** | similar order | 100–200 k | 30–80 k | 100–200 k |
 | **Small-write p99 latency** | 39 ms @ conc16 · 142 ms @ saturation (closed-loop) | ~5 ms | ~1–3 ms | ~5–20 ms | ~0.3–1 ms with Optane; **~3–8 ms without**⁶ |
 | **Metadata create** (mkdir/create op/s) | *stale (May: ~30 op/s under the since-fixed F-1 wedge)*⁷ | ~5 k op/s | 80–150 k (single MDS) | 5–15 k | 50–100 k |
 
+⁰ Every node is a voter in every shard as shipped
+(`crates/kiseki-log/src/raft_shard_store.rs:1062`), and inline payloads
+travel in the shard's Raft log. I-N3 specifies RF = 3 but that placement
+is not built; see
+[`specs/escalations/2026-12-13-cluster-idle-under-full-load-rf-n.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-13-cluster-idle-under-full-load-rf-n.md).
 ¹ Small-file rows measured 2026-06-11 on GCP `default` (post-#256/#255
-fix validation, main `896433a`, 18-shard topology) — see GH #256 and
-[`specs/performance/`](../../specs/performance/) for the run ladder.
+fix validation, main `896433a`, 18-shard topology) — see GH #256. There
+is **no dated snapshot for this run in `specs/performance/`**. GH #256's
+post-fix comment records the reference cell at 23 666 op/s (60 s
+sustained 22 487) and settled GET at 275 261; the source of the 27.9 k
+fresh / 15.1 k at 3.8 M figures was not located (checked 2026-12-15) —
+quote them with that caveat.
 Bulk + metadata rows are **stale May-2026 numbers** that predate the
 entire June write-path campaign (~25 merged perf PRs, small-file
 writes ×97 since); re-measure before quoting (one Pass-D bulk cell
@@ -310,8 +325,10 @@ costs the client NIC directly (client-side parity). Operationally it
 assumes an HPC team.
 
 **Where kiseki competes:** durability-by-default and operational
-surface. A kiseki cluster's writes are durably quorum-acked
-(ADR-047) out of the box; DAOS's comparable-redundancy band (25–80 k
+surface. A kiseki cluster's writes are quorum-replicated before ack
+out of the box — for S3/native, to the page cache of `min_acks` nodes
+(ADR-047 §O4, I-L5 group-commit window), not fsync'd; see the durability
+note under "Extended-field verdict". DAOS's comparable-redundancy band (25–80 k
 writes at RF-2) overlaps kiseki's measured numbers once the
 redundancy tax is honestly applied. DAOS's metadata/IOPS ceiling on
 proper fabrics is far higher — on *this* TCP shape the gap compresses
@@ -335,8 +352,13 @@ field) is the durability-free configuration; mirrored, it lands at
 
 **Where kiseki competes:** same as vs Lustre — durability per byte of
 bandwidth. Apples-to-apples (mirrored BeeGFS vs EC-4+2 kiseki),
-kiseki's 1.5× write amplification beats BeeGFS's 2.0× with better
-failure semantics (fsync-honest acks, cross-node EC). On metadata,
+kiseki's 1.5× write amplification beats BeeGFS's 2.0× and adds
+cross-node EC. **It does not have "fsync-honest acks" on the S3/native
+path:** ADR-047 §O4 puts the ack durability point at page cache on
+`min_acks` nodes, so — like BeeGFS mirroring — correlated power loss of
+every `min_acks` holder inside the flush window loses acked writes. Per
+ADR-047 §O4, POSIX/synchronous surfaces and stricter pools use
+`sync_per_write=true`. On metadata,
 BeeGFS's per-directory→one-MDS design means hot-directory create
 storms hit the same wall kiseki's sharded composition avoids by
 hash-spreading names.
@@ -352,9 +374,16 @@ hash-spreading names.
   even deflated. The consensus-batching redesign (#226 successor) is
   what targets the upper halves of these bands.
 - **Durability-honesty ranking on cloud local SSD**: kiseki = WEKA =
-  SSS (full, by default) > DAOS (opt-in) > BeeGFS (paid, partial) >
-  Lustre (none). Half the field's headline numbers quietly assume the
-  durability-free configuration.
+  SSS (cross-node redundancy, by default) > DAOS (opt-in) > BeeGFS
+  (paid, partial) > Lustre (none). Half the field's headline numbers
+  quietly assume the durability-free configuration. **Qualifier
+  (2026-12-15):** kiseki's S3/native ack point is page cache on
+  `min_acks` nodes (ADR-047 §O4 / I-L5), not fsync — the same
+  correlated-power-loss exposure this page holds against BeeGFS mirroring,
+  bounded by the group-commit flush window (see
+  [`docs/operations/durability.md`](../operations/durability.md)). The
+  ranking is about redundancy by default, not about fsync-before-ack.
+  The competitor columns' ack semantics were not re-checked.
 - **Nobody in the field escapes the NIC**: all four aggregate-read
   columns converge on 5.5–7 GB/s because 3 clients × 2.6 GB/s is the
   ceiling for everyone. Differentiation on this shape is small-file
@@ -430,9 +459,22 @@ sweeps, P1–P4, the fan/committer roadmap, the #256 O(N²) overlay fix,
 - **The remaining write gap is architectural, not implementational.**
   Per-op ack costs one intent-quorum network round (~8 ms blocking at
   saturation, conc64 closed-loop — on GCP `c3-standard-22-lssd`; the
-  per-fan decomposition of the same path names **two** binders,
-  `intent_fan_inner` ≡ `pif.total` **12.0 ms** and `composition_record`
-  **13.5 ms**, with everything else in microseconds); levers since June 10 each measured
+  per-fan decomposition of the 2026-06-10 binary names **one** binder,
+  the intent fan `intent_fan_inner` ≡ `pif.total` **12.0 ms**, nested
+  inside the 13.5 ms `composition_record` span — ~1.5 ms
+  composition-specific, everything else in microseconds; the earlier
+  "two binders" reading is retracted by
+  [`2026-12-14-write-envelope-matrix.md`](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-12-14-write-envelope-matrix.md) §1).
+  **Added 2026-12-15:** a second, structural limit sits above this one.
+  As shipped every node is a voter in every shard (RF = N), so aggregate
+  write throughput is modelled as flat in node count (~24 k on 6 nodes,
+  reproducing the measurement within 9 %); the 100–200 k budget presumes
+  RF = 3 placement, which is specified (I-N3) but not built —
+  [`2026-12-13-cluster-idle-under-full-load-rf-n.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-13-cluster-idle-under-full-load-rf-n.md).
+  ADR-047's decoupled ack is not a future lever here: it has been the
+  S3/native write path since 2026-05-30 (`9290e3b1`; Accepted
+  2026-12-15, gate-2 owed), so every number above already includes it.
+  Levers since June 10 each measured
   ×1.3–1.4 against ×2 projections — the signature of a latency-bound
   path. Reaching ~~the 360 k design point~~ **the audited 100–200 k
   conditional budget that replaced it** (the 360 k derivation was
@@ -457,7 +499,9 @@ sweeps, P1–P4, the fan/committer roadmap, the #256 O(N²) overlay fix,
 > "Beats Ceph on small-file writes and beats everything in its class
 > on small-file reads (275 k/s aggregate, measured — above the
 > deflated bands of VAST, IBM Storage Scale, WEKA, DAOS, and BeeGFS
-> on this hardware), with full cross-node EC durability *by default*
+> on this hardware), with cross-node redundancy *by default* (EC for
+> chunk data, every-node replication for metadata and inline objects;
+> S3/native acks at page cache on `min_acks` nodes per ADR-047 §O4)
 > that Lustre and stock BeeGFS cannot offer on cloud local SSD, and
 > measured 6× dedup. Small-file write IOPS (27.9 k fresh / 15.1 k
 > sustained) is inside the Storage-Scale / DAOS-with-redundancy
@@ -534,14 +578,22 @@ section below or a separate table — the methodology in
 
 ## Known failure modes & limits (2026-06-12, measured)
 
-- **Write amplification ~15–35× is the throughput governor**: every
-  4 KiB PUT lands ~6+ durable copies cluster-wide (3 replicas ×
-  intent journal/raft log/small store/composition + WALs) before LSM
-  compaction re-writes; sustained load saturates the storage device
-  and queues every journal commit (the with-volume decay). Survivors
-  per the #226/#267 audits: fjall KV-separation; reducing required
-  copies. The intent store's share was fixed (#269: epoch-partitioned,
-  +42% sustained confirmed); the rest is open.
+- **Write amplification ~15–35×** (2026-06-12 reading): every 4 KiB PUT
+  lands several durable copies per replica (intent journal / raft log /
+  small store / composition + WALs) before LSM compaction re-writes.
+  **Corrected 2026-12-15:** the replica count is not 3 — as shipped every
+  node is a voter in every shard (RF = N, 6 on `default`;
+  `raft_shard_store.rs:1062`), so the cluster-wide copy count scales with
+  N. The 2026-06-12 reading that this amplification is *the throughput
+  governor* because "sustained load saturates the storage device" is not
+  supported by the later record: the 2026-12-13 local profile found
+  ~0.28 cores busy, ~72 % off-CPU and nothing saturated, and names RF = N
+  as the structural limit
+  ([`2026-12-13-cluster-idle-under-full-load-rf-n.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-13-cluster-idle-under-full-load-rf-n.md));
+  no GCP run has re-tested it. Survivors per the #226/#267 audits: fjall
+  KV-separation; reducing required copies. The intent store's share was
+  fixed (#269: epoch-partitioned, +42% sustained confirmed); the rest is
+  open.
 - **Read availability collapses under sustained cloud-rate ingest at
   volume (#261)**: GETs fail (not just slow) while millions of writes
   of apply backlog drain; reads on settled data are clean (68 k op/s

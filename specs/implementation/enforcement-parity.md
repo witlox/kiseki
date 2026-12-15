@@ -48,7 +48,7 @@ Three states must be kept distinct, and today they are conflated:
 
 | State | Meaning | Current count |
 |---|---|---|
-| **Specified** | written in `specs/invariants.md` | 185 invariants / 19 families |
+| **Specified** | written in `specs/invariants.md` | 211 invariants / 22 families |
 | **Proven** | a function satisfies a Lean contract | 153 fns across 24 units |
 | **Enforced** | the shipped path applies it | **11 of 128** enforcement-map rows verified |
 
@@ -202,15 +202,37 @@ authoritative catalogue does not define*:
 
 | IDs | Owner | In `specs/invariants.md` | Hits in `crates/` |
 |---|---|---|---|
-| `I-TQ1..I-TQ4` | ADR-045 | **0** | 0 |
-| `I-SE1..I-SE6` | ADR-048 | **0** | 4 |
-| `I-DI1..I-DI10` | ADR-049 | **0** | 18 (`I-DI8` alone) |
-| `I-CP-Move` | ADR-049 | **0** | 22 |
+| `I-TQ1..I-TQ4` | ADR-045 | ~~**0**~~ → promoted | 0 |
+| `I-SE1..I-SE6` | ADR-048 | ~~**0**~~ → promoted | 4 |
+| `I-DI1..I-DI13` | ADR-049 | ~~**0**~~ → promoted | 18 (`I-DI8` alone) |
+| `I-CP-Move` | ADR-049 | ~~**0**~~ → promoted | 22 |
 
 ADR-043's `I-FUSE-1..8` *were* promoted (`specs/invariants.md:358`), so the pattern
-exists and these three simply skipped it. Promote them in Phase 22a, and recount the
-"185 invariants across 19 families" figure in root `CLAUDE.md` afterwards — it is wrong
-in both directions once this and the `verification/README.md` misattributions are fixed.
+exists and these three simply skipped it.
+
+**RESOLVED 2026-12-14 (this was Phase 22a's item).** All of the above are now in
+`specs/invariants.md`, each with a provenance clause naming the owning ADR and its
+Status, and each marked `Proposed` with enforcement UNVERIFIED — a promotion records
+the rule, it does not evidence a caller.
+
+Three corrections to this table as it was written:
+
+1. **The `I-DI` family is thirteen, not ten.** ADR-049 §D4.6 also defines `I-DI11`
+   (per-WAL age bound), `I-DI12` (batched barrier, with its load-bearing
+   separate-`Database` precondition) and `I-DI13` (derivation is observable). The row
+   above said `I-DI1..I-DI10`, so the undercount was in this plan, not only in the
+   catalogue.
+2. **Two more orphans existed that this table missed** — `I-SF8` (ADR-030, **Accepted**)
+   and `I-CP9` (ADR-040, **Accepted**). Both are worse than the four rows above,
+   because both ADRs are Accepted and both state in writing that the invariant was
+   added to `specs/invariants.md`. Promoted the same day. Total promoted: **26**.
+3. **The recount is done, and it breaks a published claim.** The catalogue is now
+   **211 invariants across 22 families** (was 185/19). Because the three new families
+   carry no proof, "covers all 19 invariant families" is no longer true as written —
+   the honest figure is **19 of 22**. Corrected in root `CLAUDE.md`,
+   `specs/architecture/enforcement-map.md`, `specs/fidelity/INDEX.md` and
+   `docs/README.md`. The `verification/README.md` misattributions referenced below are
+   **not** addressed by this pass.
 
 ### Observability is the consistent casualty
 
@@ -2131,3 +2153,446 @@ amend ADR-009 and ADR-035 instead"), and the closed "two ADR-049s" item.
 Reading from it produced two wrong ADR citations in one session before the
 tree was checked. State lives in the repository, where the gates can see it.
 
+
+## Phase 22d — the three promoted families now have proof, and the gate that was not reading it (2026-12-14)
+
+Phase 22a promoted 26 ADR-only invariant IDs into `specs/invariants.md`,
+taking the catalogue to **211 invariants / 22 families**. Three of the
+resulting families arrived with no proof of any kind: `I-TQ` (ADR-045),
+`I-SE` (ADR-048), `I-DI` (ADR-049). `16b62d09` reconciled the document
+layer; `e120fab0` closes the proof gap.
+
+### What landed
+
+| Module | Family | Theorems |
+|---|---|---|
+| `protocols/TierQuotaAccounting.lean` | `I-TQ1`..`4` | 10 |
+| `protocols/SlabCompactorTiering.lean` | `I-SE1`..`6` | 9 |
+| `protocols/DeviceInventoryBudgets.lean` | `I-DI2`/`4`/`6`..`12` | 13 |
+
+`verify.sh` now reports **9 modules / 37 theorems** (was 5 / 24). All 37
+replay through `leanexport` + `nanoda_bin` with `0 sorryAx` and
+constructive axioms only; full `make verify-lean` green including 24/24
+Anneal units and a clean receipt audit.
+
+### These are deliberately the weakest proofs in the tree
+
+Modules 6-8 differ in kind from 1-5, and their headers plus
+`verification/README.md` say so rather than leaving it to be discovered:
+their owning ADRs are **all `Proposed`**, and **no Anneal MIR unit binds
+them to production Rust**. They are Specified-and-Proven. They are not
+Enforced, and nothing in this phase moved them toward Enforced.
+
+`DeviceInventoryBudgets` also records the limit that matters most:
+**`I-DI10` exists precisely because Float64 addition is non-associative**,
+and the model uses `Nat`, where it is associative. So
+`canonical_sum_is_order_insensitive` proves the exact-arithmetic skeleton
+and explicitly **not** the hazard the invariant was written to defend
+against. Closing that needs a Float model. Writing the theorem without
+that note would have been the more dangerous outcome than not writing it.
+
+### The attribution gate was reading the wrong column
+
+`invariant-attribution.py` took `cells[3]` for every README row. After
+`ROW` consumes the leading `| n |`, that is the claims column for a
+6-cell Anneal row but the **trailing empty cell** for a 4-cell protocol
+row. So all five protocol modules contributed **exactly zero claims**
+while still counting as scanned rows — and the sweep reported
+"0 unsupported" because it had nothing to check.
+
+Supported claims: **130 → 159** on the column fix alone, **→ 178** with
+the three new rows. Still 0 unsupported. This is the `I-FUSE-n` regex gap
+one level in, and the same lesson: **a row whose claims cannot be located
+is not a row that passed.** Zero unsupported is not evidence that every
+claim was examined.
+
+**Residual weakness, unfixed and recorded:** a protocol row's haystack is
+its own `.lean` file, so those claims are self-witnessing. The gate
+confirms the module names the ID it claims; it cannot confirm the module
+proves anything about it. Only the Anneal rows get an independent
+haystack (the target `.rs`).
+
+### What this phase did NOT do
+
+"Align the code to the proofs" is **not executable for these three
+families** and was not attempted. All of `I-TQ`, `I-SE` and `I-DI` are
+`Proposed` with enforcement UNVERIFIED; there is no existing
+implementation to bring into line. Aligning code to them would mean
+*implementing* ADR-045, ADR-048 and ADR-049 — three unreviewed Proposed
+ADRs — which is a far larger decision than a verification phase should
+take unasked. No production code was changed in either commit, so no test
+fell over: `make verify` green (Tier 1, 251 BDD scenarios, all 7 Python
+gates).
+
+## Phase 22e — the 60-invariant Lean hole, measured and closed to 9 (2026-12-14)
+
+Phase 22d gave the three newly promoted families their first proof. It did
+not ask the obvious next question: **how many of the 211 invariants are
+named by no Lean file at all?** The answer was **60**.
+
+### The measurement
+
+Comparing every `I-xxx` table row in `specs/invariants.md` against the IDs
+named in `verification/protocols/*.lean` plus every
+`verification/inplace_*/Spec.lean`:
+
+| | morning | after 22e |
+|---|---|---|
+| Invariants named by some `.lean` | 151 / 211 | **202 / 211** |
+| Families with zero coverage | 0 | 0 |
+| Families fully covered | — | **17 / 22** |
+| Protocol modules | 8 | **14** |
+| Replayed theorems | 37 | **93** |
+| Attribution claims supported | 178 | **228** across 38 rows |
+
+The hole was concentrated: `I-NG` 13, `I-K` 12, `I-O` 5, `I-WA` 5, `I-DI` 4.
+The `I-NG` and `I-K` families — the native gateway data plane and the entire
+crypto envelope — were the two largest, and between them accounted for 25 of
+the 60.
+
+### What landed
+
+Six modules, 148 theorems written, 55 added to `REPLAY_DECLS`:
+
+| Module | Invariants | Theorems |
+|---|---|---|
+| `KeyEnvelopeSeparation.lean` | `I-K1/2/3/4/7/8/17/19`, `I-L7`, `I-T3`, `I-CC2`, `I-X1` | 20 |
+| `NativeGatewaySemantics.lean` | `I-NG3/4/6a/6b/7/8/10/13/15/20/23/25` | 38 |
+| `AdvisoryIsolation.lean` | `I-WA2/3/4/9/11` | 25 |
+| `BootOrderAndPlacement.lean` | `I-DI1/3/5/13`, `I-CP-Move`, `I-SF8` | 22 |
+| `CompositionOverlayAndCache.lean` | `I-CP2/9`, `I-CC8`, `I-L9`, `I-O8`, `I-PN2` | 19 |
+| `AuditOrderingAndAvailability.lean` | `I-A6`, `I-N6`, `I-T4c`, `I-T7`, `I-CS3`, `I-O9`, `I-K12/18`, `I-D1` | 24 |
+
+Full `make verify-lean` green: 24/24 Anneal units, receipts clean, **93/93
+theorems replayed through `nanoda_bin`**, `0 sorryAx`, constructive axioms
+only.
+
+### The theorems worth naming
+
+Three are trace properties that a per-call check could not give:
+
+- `no_app_data_without_attestation_first` (`I-NG25`) — if the first frame on
+  a cxi connection is not a valid attestation envelope, the connection never
+  becomes established, however many frames follow. Absorption of `closed` is
+  what carries it; checking each frame in isolation does not.
+- `boot_opening_catalog_store_first_is_rejected` (`I-DI3`) — a boot sequence
+  that opens a catalog-governed fjall store before reading policy is
+  rejected whatever it does afterwards. The invariant constrains the
+  sequencing in `runtime::start`, not any single call.
+- `read_after_write_sees_the_write` (`I-CP9`) — a read immediately after a
+  write sees it **even though the drainer has not run and redb does not
+  contain it**. This is exactly the read-after-write race the overlay
+  ordering exists to prevent.
+
+Several are stated as *independence across two arbitrary values*, which is
+stronger than the obvious formulation and much harder to satisfy by
+accident: `advisory_failure_never_delays` (latency agrees across any two
+`AdvisoryHealth` states, not merely "fast when healthy"),
+`posix_handle_pinned_to_open_time_mode` (`I-NG6b`, agrees across any two
+current namespace modes, so no flip is observable in either direction),
+`threshold_changes_apply_prospectively_only` (`I-L9`), and
+`ds_crash_recovery_is_a_noop` (`I-PN2`, agrees across any two crash counts).
+
+`internal_wire_never_carries_plaintext` (`I-K2`) is proved over the whole
+`Edge.isInternal` predicate rather than edge-by-edge, so an internal edge
+added without an admission check cannot satisfy it. `I-K2`'s client-edge
+exemption — narrowed on 2026-12-14 because as an absolute it contradicted
+`I-PN3` — is recorded as its own theorem rather than left as an unstated
+hole.
+
+### The nine that remain, and why they are not a backlog
+
+Each was examined and judged to have no state machine to prove:
+`I-Auth2` (an optionality statement), `I-FUSE-5` (runtime thread placement
+and naming), `I-FUSE-6` (a Rust trait bound the compiler already proves),
+`I-K11` (explicitly a documentation claim — the content is the *absence* of
+escrow), `I-K13` (PKI topology), `I-NG27` (architectural layering),
+`I-O3` (trust-domain classification), `I-O4` (mechanism explicitly deferred
+to the architect), `I-O7` (OS-level integrity monitoring).
+
+Four of them (`I-FUSE-5`, `I-FUSE-6`, `I-K13`, `I-O7`) would be better served
+by a falsifiable test than by a proof; `I-O4` cannot be served by either
+until a mechanism is specified. **Do not read "202 of 211" as "9 proofs
+outstanding."** `verification/README.md` §"Invariants deliberately not
+mechanized" carries the per-ID reason.
+
+### Why the family figure was retired as a headline
+
+It moved twice in one day — 19 of 19, then 19 of 22 when 26 ADR-only IDs
+were promoted, then 22 of 22 once modules 6-14 landed — without the evidence
+underneath changing character at all. A number that round-trips from
+"complete" to "complete" through a real regression is a number that was not
+measuring the thing it was being quoted for. Every state file now leads with
+the per-invariant figure and names the five partial families
+(`I-NG` 29/30, `I-K` 18/20, `I-FUSE` 6/8, `I-O` 6/9, `I-Auth` 3/4).
+
+### Standing caveats, unchanged
+
+- **None of modules 6-14 is bound to production Rust by an Anneal unit.**
+  Their whole contribution is Specified-and-Proven. A proof here still does
+  not imply a caller.
+- **Protocol-row claims remain self-witnessing.** The attribution gate's
+  haystack for a protocol row is the module's own `.lean` file, so it
+  confirms the module *names* the ID it claims and nothing more. Only the 24
+  Anneal rows get an independent haystack.
+- The audit-completeness theorems (`I-A6`, `I-N6`, `I-T4c`) are the weakest
+  in the tree: they prove the specified record shape is complete and that no
+  enumerated transition is exempt, not that the shipped emitter populates
+  the fields. Both the module header and `INDEX.md` say so.
+- Receipts were reverted again — the diff was pure `timingMs` and
+  `captureSha256` churn, with every source digest still matching.
+
+## Phase 22f — the theorem the invariants serve, stated; four spec gaps it exposed (2026-12-15)
+
+**Why.** Phase 22e drove per-invariant Lean coverage to 202/211 and the
+question that followed was what any of it was *for*. The 211 invariants
+were a flat catalogue with no statement above them, so nothing could say
+which ones were load-bearing, and the protocol modules were lemmas
+without a theorem. The decision was to state the theorem first, in
+`specs/`, before any further Lean work.
+
+**What landed.**
+
+- **`specs/theorem.md`** (new; read order position 3, between
+  `domain-model.md` and `invariants.md`). Definitions D1-D14 (including
+  the new *shard base* and *shard truth*), axioms (Ax-F failure model
+  F1-F7, Ax-C, Ax-K, Ax-H), the theorem, seven safety clauses — (T)
+  truth, (O) order, (D) durability, (R) reads, (I) integrity, (N)
+  isolation, (A) accountability — and (P) progress, a lemma index, eight
+  corollaries, and the gaps.
+- **Lemma index: every one of the 211 invariants has exactly one role.**
+  127 safety lemmas (T 11, O 11, D 21, R 22, I 5, N 45, A 12), 23 progress
+  lemmas, 9 corollaries, 52 policy obligations. Checked by script: 211
+  assigned, 0 unknown IDs, 0 duplicates. The assignment is a judgement and
+  is stated as contestable per row.
+- **Four gaps, resolved at the spec layer only:**
+  - **G1** — (T) was false as written: `I-L4` (prune) contradicted `I-X3`
+    and `I-V1` (reconstruct from deltas alone), all three Confirmed.
+    Truth is now `(shard base, retained suffix)`; `I-X3`, `I-V1` amended.
+  - **G2** — (D) did not cover the base, and its redundancy could not be
+    restored. `I-L4` gains a precondition: the GC boundary advances only
+    when the base is quorum-durable **and obtainable by a joining
+    replica**; until then it does not advance. Not a new decision —
+    ADR-040 (Accepted) §D6.1/§D6.2 already conditioned correctness on
+    exactly this, and pruning shipped without §D6.2. Earlier ADR wins.
+  - **G3** — (N) was overstated: `I-T1` now states the dedup-equality and
+    length declassification that `A-K4` had already accepted.
+  - **G4** — the failure model lived only in row qualifications; now
+    Ax-F, and `I-L5` / `I-CS1` point to it.
+- `ubiquitous-language.md` gains **GC boundary** and **Shard base**.
+- Escalation `2026-12-14-a-node-joining-a-pruned-shard-halts-permanently.md`
+  §5 records the spec-level answers to asks 1-5. **It stays open**: the
+  construction (ADR-040 §D6.2) is unbuilt.
+
+**Consequence, stated plainly.** Shipped pruning now violates `I-L4` as
+amended. Stopping pruning until §D6.2 exists is an enforcement decision
+for the architect; the spec no longer permits the current behaviour.
+
+**What did not change.** No code, no ADR, no Lean, no invariant added or
+removed (still 211). `theorem.md` §8 says no machine-checked statement of
+the theorem exists, and that "202 of 211 named by a `.lean` file" counts
+mentioned lemmas, not proven clauses.
+
+**Checks.** The seven Python gates of `make verify` were run and pass.
+Its Rust targets (fmt, clippy, test-fast, arch-check) were not run: no
+code changed, and no gate reads `theorem.md`. The lemma-index completeness check is a
+scratch script, not a gate: nothing yet fails if an invariant is added
+without a role.
+
+## Phase 22g — Proposed ADRs and leftover spec items, settled against the theorem (2026-12-15)
+
+**Why.** With `specs/theorem.md` stated (22f), every open spec item could be
+judged by one test: which clause does it serve, and does it falsify one.
+
+**The theorem itself was wrong twice, and is amended (its §7 G5, G6).**
+- **G5** — (D) required every acked delta to be in the log or the base.
+  Under ADR-047 — built — an S3/native write lives only in the intent set
+  between ack and incorporation. The truth is now a triple with the intent
+  set; (O) states perspective-order incorporation; (P) requires it in
+  bounded time.
+- **G6** — (A) quantified over an undefined "security-relevant" and
+  contradicted ADR-057 R1/R2. `E_sec` is now a closed, enumerated set, each
+  class pinned to its lemma, and (A) requires recoverability from the audit
+  log or the truth. This resolves the catalogue's Layer-2 "audit event
+  enumeration" item.
+- New corollary **C9**: placement is invisible to the truth.
+
+**ADRs (counts re-measured: 45 Accepted, 6 Proposed, 1 Rejected).**
+
+| ADR | Outcome |
+|---|---|
+| 047 | **Accepted.** §6's POSIX pending-intent read struck as superseded by its own Rev-2 F-3. `I-L2`'s stale "synchronous form" note corrected; `I-L2`, `I-CS1` → Confirmed (gate-2 owed) |
+| 025 | **Accepted.** Built; adversarial addendum resolved |
+| 048 | **Rev 2, still Proposed.** Location moved from each composition's `chunk_refs` to one per-chunk record keyed by `chunk_id`; per-pool single-writer compactor. Rev 1 let one shard evict bytes another shard still referenced under cross-tenant dedup — a clause (I) failure. `I-SE1`, `I-SE4` restated |
+| 051 | **Rev 2, still Proposed.** Rev 1's derived attribution was empty at `refcount == 0`, so it vetoed nothing. Attribution now recorded at release (`released_by`); interim enforcement is its own Alternative C |
+| 050 | **Rev 2, still Proposed.** Adopts `I-D2`'s lifecycle; `Draining` → `Evacuating` is a semantic change, not a rename. `fragment_count`; lifecycle in control-plane Raft; `Removed` terminal |
+| 043, 045, 049 | Unchanged. 043 awaits the owner's call on its FIPS item B; 045 and 049 are policy (Π) with open escalations or reviews |
+
+**Hygiene.**
+- `I-B1..B4` and `I-C9` citations replaced in `docs/security/model.md`,
+  `docs/architecture/formal-verification.md` and `enforcement-map.md`; the
+  catalogue notes record both as resolved. `verification/README.md` was
+  deliberately not touched.
+- Every escalation now carries a status line: **15 open, 11 closed or
+  superseded** (counted by script). Five changed state in this pass: the
+  ADR-042 handoff and ADR-047 committer deliberation closed as consumed; the
+  2026-05-30 perf analysis and `audit-emission-gap` superseded; the ADR-038
+  gate-1 request closed as a moot blocker, with the note that the review it
+  asked for has no recorded output.
+- Pin-TTL defaults classified Π (waits on measurement). The five Unknown
+  assumptions are not axioms of the theorem; recorded in `assumptions.md`.
+
+**Checks.** The seven Python gates pass; the lemma index still assigns all
+211 invariants exactly once; `make docs-sync` copied the five changed ADRs.
+No code, Lean or `verification/` file changed.
+
+**Left open, deliberately.** Every rev-2 ADR still owes adversary gate-1;
+ADR-047 owes gate-2. Shipped pruning still violates amended `I-L4`. ADR-057
+R4 (post-shred cache wipe) is decided and unbuilt, which leaves clause (N)'s
+shred condition unmet in production.
+
+## Phase 22h — every Proposed ADR settled: all accepted, none rejected (2026-12-15)
+
+**Decision.** The owner asked for accept-or-reject on the six remaining
+Proposed ADRs. Each was judged by `specs/theorem.md`: reject if it falsifies
+a clause and cannot be amended not to. None did after amendment, so all six
+are **Accepted**. ADR count re-measured: **51 Accepted, 0 Proposed, 1
+Rejected**. This is not a rubber stamp — five of the eight ADRs settled in
+22g–22h were changed to pass, and every acceptance below carries a condition.
+
+| ADR | Accepted with |
+|---|---|
+| 043 | FIPS evaluator reference (item B) re-scoped: it gates enabling `fips` in a shipped build and any FIPS-validated claim, not the policy. FIPS is opt-in and off by default |
+| 045 | Its §D6 adversary review was done 2026-05-27 (3H + 4M, none blocking); the "awaiting review" status had been stale for six months. Review resolutions binding on §D6; `I-TQ5`/`I-TQ6` promote with the implementation |
+| 048 | At rev 2 (22g). Rev 1 was measured correctness-neutral on the hot path. Whether the code follows rev 1 or rev 2 is not checked |
+| 049 | **Rev 7**: escalation Q2 decided — a tier path must lie on persistent storage. The reference compose deployment runs as root, so the resolver put inline objects in the container's writable layer and an ordinary redeploy lost acknowledged data: a clause (D) violation inside the failure model. Q1 decided — inventory and mark (`usable: bool`). Gate-1's rev-4 condition (Q22–Q38 in code) stands |
+| 050, 051 | At rev 2 (22g). They are the only constructions for Confirmed `I-D5` and `I-C2b`; rejecting them would leave both with no mechanism |
+
+For 048, 050 and 051, adversary gate-1 on the rev-2 changes is still
+required before implementation; each status line says so. Acceptance
+settles design, not enforcement.
+
+**Knock-on.**
+- 24 invariant rows (`I-TQ1..4`, `I-SE1..6`, `I-DI1..13`, `I-CP-Move`)
+  moved from Proposed to Confirmed, citing the owning ADR's acceptance.
+- `theorem.md` Ax-F4: the loss window is per tier (ADR-049 §D4.6, `I-DI11`).
+- Escalations: `2026-05-31-tiered-storage-three-tier-and-slab-ec` closed
+  (consumed); the ADR-049 resolver escalation is now open for enforcement
+  only. Count: **14 open, 12 closed or superseded**.
+- `CLAUDE.md` and `INDEX.md` no longer say modules 6-8 rest on Proposed
+  ADRs. The three `verification/protocols/` headers that say so are
+  corrected in a separate commit, because `verification/` changes run
+  `make verify-lean` and carry no footer.
+
+**Checks.** Seven Python gates pass; lemma index still 211/211; mirror
+synced. No code changed.
+
+## Phase 22i — the theorem's own statement re-read adversarially: eleven defects fixed in place (2026-12-15)
+
+**Why.** Asked whether the theorem was complete and sound, a re-read found
+that it was neither. These were not lemma gaps like G1–G6: the statement
+itself said something false, unprovable or empty.
+
+**What was wrong, and the fix (theorem §7 G7–G17).**
+- **False:** (N) demanded exact equality of observations, which
+  encryption makes false (G7 → computational indistinguishability). (D)
+  tested "δ's effect is in κ", which an overwrite makes false (G8 →
+  membership in the logical log). (R) forbade the bounded-stale 404 that
+  Confirmed `I-CS2` and ADR-014 permit (G9 → "not found" must be backed by
+  a prefix at or above the floor). (I) let a chunk be reclaimed while an
+  unexpired pin still referenced it (G10 → `Live(t)`).
+- **Unprovable:** (P) under F5's unbounded delays contradicts FLP (G11 →
+  Ax-S, partial synchrony).
+- **Empty:** (T)'s first line was D6's definition (G12 → refinement via an
+  abstraction function). (P) was satisfied by rejecting every request
+  (G13 → valid requests must succeed).
+- **Missing:** shard split and merge preserving state (G14), decryptability
+  of durable data (G16), and the declassification `A-K4` already accepts
+  (G17 → D12 declassifies `H(p)`).
+- **Against the code, not the clause:** G15 — the built ADR-047 ancient
+  cutoff drops re-gathered intents during leader recovery. If an acked,
+  never-incorporated intent can reach it, the shipped path violates (D).
+  **Not checked** whether it can; owed to ADR-047 gate-2.
+
+**Owed as a result.** A lemma stating that system key material is durable
+(G16) — none exists; `I-K6` covers rotation only. The lemma index is
+unchanged (211/211), but `I-V4` is now load-bearing for (I) as well as (R).
+
+**Also this phase.** The theorem is published in the book as
+`docs/architecture/theorem.md`, an mdbook `{{#include}}` of
+`specs/theorem.md`, so the published copy cannot drift. The book was built
+locally and the page renders. The Lean module 6–8 headers were
+committed (`e35f8670`) after `make verify-lean` passed: 24/24 Anneal
+units, 93 protocol theorems, 0 sorry. Its first two attempts failed on
+the environment (`cargo-anneal` not on `PATH`, then the `/tmp` quota)
+before checking any proof.
+
+**Checks.** Lemma index 211/211; `mdbook build` renders the page,
+including G17 and Ax-S. No code changed.
+
+## Phase 22j — the theorem made consistent with itself (2026-12-15)
+
+A consistency pass — clauses against each other and against Confirmed lemmas, not against code, since the theorem describes the target — found nine conflicts (theorem §7 G18–G26), all fixed in place. Two reach outside the theorem: the control-plane log is now part of the truth (D5b), and ADR-057 R1 is narrowed to rev 3, because `I-A4` (Confirmed) requires an audit record before a split's log entry is pruned or its shard retired, which R1 had waived. One new constraint is not checked against shipped configuration: `min_acks ≥ ⌊RF/2⌋ + 1` (G25), which RF=N with a small `min_acks` would break.
+
+**Checks.** Lemma index 211/211; `adr-mirror`, `adr-impl-refs` and `invariant-attribution` pass after `make docs-sync`. No code changed.
+
+## Phase 22k — the docs audited against what ships, and rewritten to say it (2026-12-15)
+
+**Why.** The theorem gave the docs a standard to be read against, and the
+owner noted they were stale. Four read-only auditors covered the 44
+hand-written pages (guide/API, admin/operations, architecture/security,
+performance) against code and specs; the same four then applied their own
+findings under one rule set. The two Background pages (design
+conversation, prior art) were left as historical records.
+
+**What the audit found.** Not staleness, mostly: across all four areas
+the docs described specified behaviour as shipped. Eleven code defects
+were verified against source by the orchestrator and recorded in
+`specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`;
+seven of them violate safety clauses (S3 unauthenticated; NFSv4
+`FILE_SYNC` for buffered data; plaintext unauthenticated Raft; in-memory
+audit log; fixed-key key manager; crypto-shred with no caller; CRL
+ignored; the ControlService role check defaulting to admin; `kiseki-admin`
+unable to authenticate). Fifteen more are recorded there as reported and
+not re-verified.
+
+**What changed in the docs.** 43 pages, ~4,000 lines added, ~3,000 removed.
+Each page now says what ships first, marks the rest "Specified, not
+built / not enforced" with its invariant or ADR, and carries a warning
+where a reader could lose or expose data. Rewritten rather than patched:
+S3, NFS, FUSE, Python SDK, client cache, gRPC, backup/recovery, cluster
+management, key management, troubleshooting, the ADR-049 runbook. The
+performance pages carry the retracted "two binders" correction and an
+RF=N banner; their capacity tables are labelled as the RF=3 design target
+pending the architect's answer on whether RF=N is deliberate.
+
+**Theorem.** Published as `docs/architecture/theorem.md`, an mdbook include
+of `specs/theorem.md`. A correctness pass — each clause against the
+Confirmed spec — found four overclaims (G27–G30): content-defined
+chunking leaks chunk lengths, which no assumption accepts; opted-out
+tenants still reveal intra-tenant equality; the POSIX read floor omitted
+`I-V3`'s read-your-writes; and (A) ignored `I-A5`'s audit-gap safety
+valve, the one place the spec deliberately trades a safety clause for
+progress.
+
+**Links.** 114 links from `docs/` to files outside the book's source
+(specs, verification, crates) were rewritten to GitHub URLs; several
+were already broken on the published book. They point at `main`, so
+they resolve once this branch merges.
+
+**Checks.** `mdbook build` — no warnings outside the ADR mirror's
+pre-existing ones; every out-of-book link target exists; every
+intra-book anchor resolves (script-checked against mdbook's slugs, one
+stale anchor fixed); the seven Python gates pass; lemma index 211/211.
+No code changed. The docs were not checked against a running cluster —
+every claim rests on reading source.
+
+**Owed.** Architect: the escalation's asks, and whether RF=N is
+deliberate. Analyst: an assumption accepting G27's chunk-length leak, or
+a padding rule; a lemma for durable system key material (G16).
+Spec-side text the docs pass could not touch: `ubiquitous-language.md`
+still describes Rabin chunking as the shipped behaviour,
+`enforcement-map.md:341` calls the audit log a Raft shard,
+`specs/findings/ADVERSARY-SWEEP.md:22` marks Raft transport security
+done, and `verification/README.md:199` implies protocol modules 1–5 are
+bound to production code.

@@ -3,6 +3,12 @@
 All architectural decisions are recorded as ADRs in
 [`specs/architecture/adr/`](https://github.com/witlox/kiseki/tree/main/specs/architecture/adr).
 
+52 ADRs: **51 Accepted, 0 Proposed, 1 Rejected** (ADR-046). The last
+six Proposed ADRs were settled against the
+[correctness theorem](../architecture/theorem.md) on 2026-12-15.
+Accepted settles a design, not its enforcement: several of those six
+are accepted and not yet built, as the Status column says.
+
 ---
 
 ## ADR index
@@ -53,13 +59,13 @@ All architectural decisions are recorded as ADRs in
 | [ADR-042](adr/042-native-gateway-data-service.md) | Native Gateway Data Service — gRPC data-plane for native clients | Accepted |
 | [ADR-043](adr/043-system-library-ffi.md) | System Library FFI Policy (libfuse 3.x adoption) | Accepted |
 | [ADR-044](adr/044-convergent-encryption-for-dedup.md) | Convergent Encryption for Content-Addressed Dedup | Accepted |
-| [ADR-045](adr/045-tiered-namespaces-and-per-class-quotas.md) | Tiered Namespaces, Per-Class Quotas, and Placement Steering | Proposed |
+| [ADR-045](adr/045-tiered-namespaces-and-per-class-quotas.md) | Tiered Namespaces, Per-Class Quotas, and Placement Steering | Accepted (2026-12-15; §D1–D5 landed) |
 | [ADR-046](adr/046-write-coalescing-batched-commit.md) | Write Coalescing — Batched Raft Commit (W1) | Rejected |
-| [ADR-047](adr/047-decoupled-write-ack.md) | Decoupled Write Acknowledgment — Quorum-Durable Intent + Async Raft Ordering | Proposed |
-| [ADR-048](adr/048-slab-ec-compactor.md) | Slab-EC Compactor — Amortise EC Fan-Out Across Writes | Proposed |
-| [ADR-049](adr/049-cluster-device-inventory-and-metadata-placement.md) | Cluster-Side Device Inventory and Per-Tier Metadata Placement | Proposed |
-| [ADR-050](adr/050-device-lifecycle-state-and-safe-removal.md) | Device Lifecycle State and Chunk Accounting for Safe Removal (I-D5) | Proposed |
-| [ADR-051](adr/051-chunk-namespace-attribution-for-retention-holds.md) | Chunk to Namespace Attribution so Retention Holds Veto GC (I-C2b) | Proposed |
+| [ADR-047](adr/047-decoupled-write-ack.md) | Decoupled Write Acknowledgment — Quorum-Durable Intent + Async Raft Ordering | Accepted (2026-12-15; built — gate-2 review owed) |
+| [ADR-048](adr/048-slab-ec-compactor.md) | Slab-EC Compactor — Amortise EC Fan-Out Across Writes | Accepted (2026-12-15, rev 2) |
+| [ADR-049](adr/049-cluster-device-inventory-and-metadata-placement.md) | Cluster-Side Device Inventory and Per-Tier Metadata Placement | Accepted (2026-12-15, rev 7) |
+| [ADR-050](adr/050-device-lifecycle-state-and-safe-removal.md) | Device Lifecycle State and Chunk Accounting for Safe Removal (I-D5) | Accepted (2026-12-15, rev 2; not built) |
+| [ADR-051](adr/051-chunk-namespace-attribution-for-retention-holds.md) | Chunk to Namespace Attribution so Retention Holds Veto GC (I-C2b) | Accepted (2026-12-15, rev 2; not built) |
 | [ADR-057](adr/057-audit-emission-and-operator-alerting.md) | Audit Emission at the Enforcement Points, and an Operator Alerting Seam | Accepted |
 
 ---
@@ -155,7 +161,7 @@ What else was evaluated and why it was rejected.
 
 ### Testing and formal verification
 - ADR-037: Test infrastructure — Raft harness and subsystem trait boundaries
-- [Formal Verification (Lean 4)](../architecture/formal-verification.md): 24 in-place Anneal MIR units + 5 Lean 4 distributed protocol proofs across all 19 invariant families
+- [Formal Verification (Lean 4)](../architecture/formal-verification.md): 24 in-place Anneal MIR units (153 production functions) + 14 Lean 4 protocol modules (93 replayed theorems); 202 of the 211 invariants are named by some `.lean` file, which counts attribution, not enforcement
 
 ### Build and packaging
 - ADR-043: System library FFI policy (libfuse 3.x adoption rules)

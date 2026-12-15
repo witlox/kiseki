@@ -14,7 +14,7 @@ services for tracing, KMS, and identity.
 
 | Service | Image | Ports | Purpose |
 |---------|-------|-------|---------|
-| `kiseki-server` | `Dockerfile.server` (local build) | 2049, 2052, 9000, 9090, 9100, 9101 | Storage node |
+| `kiseki-server` | `Dockerfile.server` (local build) | 2049, 9000, 9090, 9100, 9101 | Storage node |
 | `jaeger` | `jaegertracing/all-in-one:latest` | 4317, 16686 | Distributed tracing (OTLP) |
 | `vault` | `hashicorp/vault:1.19` | 8200 | Tenant KMS backend (Transit engine) |
 | `keycloak` | `quay.io/keycloak/keycloak:26.0` | 8080 | OIDC identity provider |
@@ -34,7 +34,6 @@ docker compose up --build -d && pytest tests/e2e/
 | Port | Protocol | Service |
 |------|----------|---------|
 | 2049 | TCP | NFS MDS (v3 + v4.1 + v4.2) |
-| 2052 | TCP | pNFS Data Server (NFSv4.1 Flex Files layout — clients fetch from this port once the MDS issues a LAYOUTGET) |
 | 9000 | HTTP | S3 gateway |
 | 9090 | HTTP | Prometheus metrics + admin dashboard |
 | 9100 | gRPC | Data-path (log, chunk, composition, view) |
@@ -43,6 +42,12 @@ docker compose up --build -d && pytest tests/e2e/
 | 16686 | HTTP | Jaeger UI |
 | 8200 | HTTP | Vault API |
 | 8080 | HTTP | Keycloak admin console |
+
+The pNFS Data Server listens on 2052 inside the container
+(`KISEKI_DS_ADDR`, default `0.0.0.0:2052`) but the single-node
+`docker-compose.yml` does not publish it, so NFSv4.1 layouts handed to
+a host client point at an unreachable port. Add `"2052:2052"` to the
+`ports:` list if you test pNFS against this stack.
 
 ### Environment (dev defaults)
 
@@ -57,9 +62,28 @@ KISEKI_NFS_ADDR: "0.0.0.0:2049"
 KISEKI_METRICS_ADDR: "0.0.0.0:9090"
 KISEKI_DATA_DIR: "/data"
 KISEKI_BOOTSTRAP: "true"
+KISEKI_ALLOW_PLAINTEXT_NFS: "true"       # dev only — no Cluster CA
+KISEKI_INSECURE_NFS: "true"              # dev only
+KISEKI_ADMIN_AUTH_DISABLED: "true"       # dev only — /admin and /ui unauthenticated
+KISEKI_CLUSTER_INFO_PUBLIC: "true"       # dev only
+KISEKI_COMPOSITION_FLUSH_INTERVAL_MS: "100"  # composition group commit (loss window)
 OTEL_EXPORTER_OTLP_ENDPOINT: "http://jaeger:4317"
 OTEL_SERVICE_NAME: "kiseki-server"
+OTEL_TRACES_SAMPLER_ARG: "1.0"
 ```
+
+> **Warning — compose redeploys can lose acknowledged data.** The image
+> has no `USER` line, so the server runs as root. The ADR-049 tier
+> resolver prefers any writable NVMe/SSD mount over `KISEKI_DATA_DIR`
+> for the inline small-object and metadata tiers, and on a host whose
+> root filesystem is NVMe/SSD that mount is `/` — the container's
+> writable layer, not the `/data` volume — so recreating the container
+> discards acknowledged inline data and metadata. ADR-049 rev 7 (tier
+> paths must lie on persistent storage) is **specified, not built**;
+> see [the escalation](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-12-adr049-tier-resolver-picks-unusable-mounts.md).
+> Treat compose stacks as disposable, or check
+> `/data/kiseki-tier-paths.json` inside the container: every path in
+> it should start with `/data`.
 
 The `KISEKI_BOOTSTRAP=true` flag tells the node to create an initial
 shard on first start, enabling immediate use without manual cluster
@@ -94,8 +118,9 @@ The multi-node compose file (`docker-compose.3node.yml`) deploys a
 ```bash
 docker compose -f docker-compose.3node.yml up --build -d
 
-# Run multi-node tests
-KISEKI_E2E_COMPOSE=docker-compose.3node.yml pytest tests/e2e/test_multi_node.py
+# Run multi-node tests (the e2e helpers default to docker-compose.3node.yml;
+# extra overlays go in KISEKI_E2E_COMPOSE_OVERLAYS, ':'-separated)
+pytest tests/e2e/test_multi_node.py
 ```
 
 ### Node configuration
@@ -103,11 +128,14 @@ KISEKI_E2E_COMPOSE=docker-compose.3node.yml pytest tests/e2e/test_multi_node.py
 All three nodes share the same Raft peer list and each has a unique
 `KISEKI_NODE_ID`:
 
-| Node | Node ID | Data gRPC | Advisory gRPC | S3 | Raft |
-|------|---------|-----------|---------------|----|------|
-| `kiseki-node1` | 1 | `localhost:9100` | `localhost:9101` | `localhost:9000` | `9300` |
-| `kiseki-node2` | 2 | `localhost:9110` | `localhost:9111` | `localhost:9010` | `9300` |
-| `kiseki-node3` | 3 | `localhost:9120` | `localhost:9121` | `localhost:9020` | `9300` |
+| Node | Node ID | Data gRPC | Advisory gRPC | S3 | Metrics / UI | Raft |
+|------|---------|-----------|---------------|----|--------------|------|
+| `kiseki-node1` | 1 | `localhost:9100` | `localhost:9101` | `localhost:9000` | `localhost:9090` | `9300` (internal) |
+| `kiseki-node2` | 2 | `localhost:9110` | `localhost:9111` | `localhost:9010` | `localhost:9091` | `9300` (internal) |
+| `kiseki-node3` | 3 | `localhost:9120` | `localhost:9121` | `localhost:9020` | `localhost:9092` | `9300` (internal) |
+
+Node 1 additionally publishes NFS (`2049`) and the native TCP-framed
+port (`9103`).
 
 The Raft peer list is configured identically on all nodes:
 
@@ -115,15 +143,20 @@ The Raft peer list is configured identically on all nodes:
 KISEKI_RAFT_PEERS=1=kiseki-node1:9300,2=kiseki-node2:9300,3=kiseki-node3:9300
 ```
 
-Node 1 is the bootstrap node. Each node has an independent data volume
-(`node1-data`, `node2-data`, `node3-data`).
+Node 1 is the bootstrap node. Each node mounts an independent data
+volume (`node1-data`, `node2-data`, `node3-data`) at `/data` — but see
+the redeploy warning above: tier stores can land outside it.
+
+This file also sets `KISEKI_RAFT_FLUSH_INTERVAL_MS=100`. On a 3-node
+cluster that variable is ignored
+([escalation](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-14-raft-flush-interval-is-inert-in-multi-node.md)).
 
 ### Verifying cluster health
 
 ```bash
-# Check all nodes are healthy
-for port in 9100 9110 9120; do
-  curl -s http://localhost:${port/9100/9090}/health && echo " :$port OK"
+# /health is a liveness probe: it returns "OK" whenever the HTTP server is up
+for port in 9090 9091 9092; do
+  curl -fs http://localhost:$port/health && echo " :$port OK" || echo " :$port DOWN"
 done
 
 # View cluster status via the admin dashboard
@@ -148,11 +181,16 @@ cd kiseki
 cargo build --release
 
 # Binaries produced:
-# target/release/kiseki-server      — storage node
-# target/release/kiseki-keyserver    — system key manager (HA)
-# target/release/kiseki-client-fuse  — FUSE client for compute nodes
-# target/release/kiseki-control      — control plane
+# target/release/kiseki-server   — storage node (includes the key manager,
+#                                  control plane and all gateways in-process)
+# target/release/kiseki-admin    — operator CLI (HTTP, metrics port :9090)
+# target/release/kiseki-storage  — StorageAdminService CLI (gRPC, data port :9100)
+# target/release/kiseki-client   — client CLI, incl. FUSE mount (`kiseki-client mount`)
 ```
+
+There is no separate key-server, control-plane or `kiseki-client-fuse`
+binary. A dedicated system key-manager service is the ADR-007 design;
+**specified, not built** — see [Key Management](key-management.md).
 
 Optional feature flags:
 
@@ -162,10 +200,10 @@ cargo build --release --features kiseki-transport/cxi
 
 # Enable RDMA verbs transport
 cargo build --release --features kiseki-transport/verbs
-
-# Enable tenant opt-in compression
-cargo build --release --features kiseki-chunk/compression
 ```
+
+A `kiseki-chunk/compression` feature does not exist; tenant opt-in
+compression is not built.
 
 ### Disk layout
 
@@ -197,6 +235,15 @@ Every one of those stores is a fjall database — a directory, not a file
 (ADR-022 rev-7); see
 [`admin/configuration.md`](configuration.md) for the full layout.
 
+The layout above is where the stores land when the ADR-049 tier
+resolver falls back to the data directory. If another writable NVMe/SSD
+mount exists, the small-object, intent, composition and chunk-metadata
+stores may open at `<mount>/kiseki/<tier>` instead — check
+`/var/lib/kiseki/kiseki-tier-paths.json` after first boot and make sure
+every path is on the RAID-1 system partition. Running as the `kiseki`
+user with `ProtectSystem=strict` (below) keeps `/` unwritable and so
+out of the resolver's reach.
+
 ### systemd unit: kiseki-server
 
 ```ini
@@ -226,10 +273,13 @@ Environment=KISEKI_NODE_ID=1
 Environment=KISEKI_RAFT_PEERS=1=node1.example.com:9300,2=node2.example.com:9300,3=node3.example.com:9300
 Environment=KISEKI_RAFT_ADDR=0.0.0.0:9300
 
-# TLS
+# TLS (CA, cert and key must all be set; KISEKI_CRL_PATH is not enforced)
 Environment=KISEKI_CA_PATH=/etc/kiseki/tls/ca.crt
 Environment=KISEKI_CERT_PATH=/etc/kiseki/tls/server.crt
 Environment=KISEKI_KEY_PATH=/etc/kiseki/tls/server.key
+
+# Admin HTTP surface (/admin, /ui) — see dashboard.md
+Environment=KISEKI_ADMIN_TOKEN=<32+ random bytes, e.g. openssl rand -hex 32>
 
 # Observability
 Environment=OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger.internal:4317
@@ -249,42 +299,15 @@ LimitCORE=0
 WantedBy=multi-user.target
 ```
 
-### systemd unit: kiseki-keyserver
+### System key manager
 
-```ini
-[Unit]
-Description=Kiseki System Key Manager
-After=network-online.target
-Wants=network-online.target
+No separate key-manager binary or unit ships. The key manager runs
+inside each `kiseki-server` process and persists its epochs under
+`$KISEKI_DATA_DIR/keys/epochs/`. A dedicated, Raft-replicated
+`kiseki-keyserver` on its own hosts (ADR-007, I-K12) is **specified,
+not built**. See [Key Management](key-management.md#system-key-manager).
 
-[Service]
-Type=simple
-User=kiseki-keys
-Group=kiseki-keys
-ExecStart=/usr/local/bin/kiseki-keyserver
-Restart=on-failure
-RestartSec=5
-
-Environment=KISEKI_DATA_DIR=/var/lib/kiseki-keys
-Environment=KISEKI_RAFT_PEERS=1=keysrv1:9400,2=keysrv2:9400,3=keysrv3:9400
-Environment=KISEKI_RAFT_ADDR=0.0.0.0:9400
-Environment=KISEKI_CA_PATH=/etc/kiseki/tls/ca.crt
-Environment=KISEKI_CERT_PATH=/etc/kiseki/tls/keyserver.crt
-Environment=KISEKI_KEY_PATH=/etc/kiseki/tls/keyserver.key
-
-NoNewPrivileges=yes
-ProtectSystem=strict
-ProtectHome=yes
-ReadWritePaths=/var/lib/kiseki-keys
-PrivateTmp=yes
-MemoryDenyWriteExecute=yes
-LimitCORE=0
-
-[Install]
-WantedBy=multi-user.target
-```
-
-### systemd unit: kiseki-client-fuse
+### systemd unit: FUSE client (`kiseki-client mount`)
 
 ```ini
 [Unit]
@@ -295,23 +318,31 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=root
-ExecStart=/usr/local/bin/kiseki-client-fuse --mountpoint /mnt/kiseki
+ExecStart=/usr/local/bin/kiseki-client mount \
+  --seeds node1.example.com:9103,node2.example.com:9103,node3.example.com:9103 \
+  --mountpoint /mnt/kiseki --cache-mode organic --cache-dir /var/cache/kiseki
 ExecStop=/bin/fusermount -u /mnt/kiseki
 Restart=on-failure
 RestartSec=5
 
-Environment=KISEKI_DATA_ADDR=node1.example.com:9100,node2.example.com:9100,node3.example.com:9100
-Environment=KISEKI_CA_PATH=/etc/kiseki/tls/ca.crt
-Environment=KISEKI_CERT_PATH=/etc/kiseki/tls/client.crt
-Environment=KISEKI_KEY_PATH=/etc/kiseki/tls/client.key
-Environment=KISEKI_CACHE_MODE=organic
-Environment=KISEKI_CACHE_DIR=/var/cache/kiseki
-Environment=KISEKI_CACHE_L1_MAX=1073741824
-Environment=KISEKI_CACHE_L2_MAX=107374182400
+Environment=KISEKI_CACHE_L1_MAX=268435456
+Environment=KISEKI_CACHE_L2_MAX=53687091200
 
 [Install]
 WantedBy=multi-user.target
 ```
+
+`--seeds` dials the native TCP-framed port (9103) of the first
+reachable node; `--endpoint kiseki://host:9103` or an S3
+`http(s)://host:9000` URL also work.
+
+> **Warning — the FUSE client connects in plaintext.** The native
+> (`kiseki://` / `--seeds`) mount path dials
+> `NativeRemoteGateway::connect_plaintext`; the client does not
+> read `KISEKI_CA_PATH` / `KISEKI_CERT_PATH` / `KISEKI_KEY_PATH`, and
+> client-side encryption is not built. Data crosses the network in the
+> clear. Keep FUSE clients on a trusted, isolated network. Recorded in
+> §2 of [`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
 
 ---
 
@@ -324,14 +355,17 @@ Before starting a production cluster, verify the following:
 - [ ] Cluster CA certificate generated and distributed to all nodes
 - [ ] Per-node server certificate signed by Cluster CA
 - [ ] Per-tenant client certificates signed by Cluster CA
-- [ ] Key manager server certificate signed by Cluster CA
-- [ ] CRL distribution point configured (if using CRL-based revocation)
+- [ ] Revocation plan that does not rely on `KISEKI_CRL_PATH` (it is
+      parsed but not enforced — see [Configuration](configuration.md#tls--mtls))
 - [ ] Certificate SANs include all node hostnames and IP addresses
 - [ ] All certificates use ECDSA P-256 or RSA 2048+ keys
 
 ### Data directories
 
-- [ ] `KISEKI_DATA_DIR` exists and is owned by the `kiseki` user
+- [ ] `KISEKI_DATA_DIR` is **set** (unset = in-memory, all data lost on
+      restart), exists, and is owned by the `kiseki` user
+- [ ] After first boot, every path in `$KISEKI_DATA_DIR/kiseki-tier-paths.json`
+      is on persistent, redundant storage
 - [ ] System partition has sufficient capacity for metadata (see
   [Capacity Planning](../operations/capacity.md))
 - [ ] Data devices formatted and accessible (raw block or file-backed)
@@ -343,8 +377,13 @@ Before starting a production cluster, verify the following:
 - [ ] After initial bootstrap, set `KISEKI_BOOTSTRAP=false` on the
   bootstrap node (or remove the variable)
 - [ ] `KISEKI_RAFT_PEERS` is identical on all nodes
-- [ ] `KISEKI_NODE_ID` is unique per node
-- [ ] System key manager cluster is started before storage nodes
+- [ ] `KISEKI_NODE_ID` is unique per node and greater than 0 (0 or a
+      single-entry peer list silently starts a single-node deployment)
+- [ ] `KISEKI_ADMIN_TOKEN` set (and `KISEKI_CLIENT_TOKEN` if clients
+      bootstrap via `/cluster/info`); `KISEKI_ADMIN_AUTH_DISABLED` unset.
+      Note that `kiseki-admin` sends no bearer token, so with auth on it
+      gets HTTP 401 — use `curl -H "Authorization: Bearer …"` against the
+      `/admin/*` routes (see [Cluster Management](cluster-management.md))
 
 ### Network
 
@@ -371,7 +410,8 @@ After deployment, verify the cluster is healthy:
 ### HTTP health endpoint
 
 ```bash
-# Returns "OK" when the node is ready
+# Liveness only: returns "OK" whenever the metrics HTTP server is up.
+# It does not check Raft, storage or key-manager readiness.
 curl http://node1:9090/health
 ```
 
@@ -387,10 +427,12 @@ curl -s http://node1:9090/metrics | head -20
 Open `http://node1:9090/ui` in a browser. The dashboard shows:
 
 - Cluster health (nodes healthy / total)
-- Raft entries applied
 - Gateway requests served
 - Data written and read
-- Active transport connections
+
+The "Raft entries" and "connections" cards read metrics that are
+registered but never updated, so they stay at 0 — see
+[Monitoring](monitoring.md#registered-metrics).
 
 Any node in the cluster serves the full cluster-wide view by scraping
 metrics from its peers.
@@ -400,8 +442,10 @@ metrics from its peers.
 Verify that the Raft cluster has elected a leader:
 
 ```bash
-# Check the cluster status via the admin API
-curl -s http://node1:9090/ui/api/cluster | jq .
+# Per-shard leader map (admin token required unless auth is disabled;
+# kiseki-admin cannot send one, so use curl when auth is on)
+curl -fsS -H "Authorization: Bearer $KISEKI_ADMIN_TOKEN" \
+  http://node1:9090/admin/topology/shards | jq .
 ```
 
 ### S3 connectivity
@@ -422,6 +466,6 @@ mount -t nfs node1:/ /mnt/kiseki -o vers=4.2
 
 ```bash
 # Mount via FUSE (on a compute node)
-kiseki-client-fuse --mountpoint /mnt/kiseki
+kiseki-client mount --endpoint kiseki://node1:9103 --mountpoint /mnt/kiseki
 ls /mnt/kiseki
 ```

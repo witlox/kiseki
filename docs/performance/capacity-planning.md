@@ -7,8 +7,43 @@ This is the planning artifact for "how much fast NVMe does each node
 need for the metadata + small-tier role". **The numbers are derived from
 specs, not measured live** — use them as planning input, not as a perf
 guarantee. Re-read 2026-12-13: the derivations are internally consistent
-and correctly flagged as derived; the one correction needed was to the
-admin commands in "Reading the metric" below.
+and correctly flagged as derived, and the admin commands in "Reading the
+metric" were corrected. Re-read 2026-12-15: the derivations rest on a
+replication assumption the shipped code does not meet — see the banner.
+
+> ## ⚠ The tables below assume RF = 3 voter placement, which is not built (2026-12-15)
+>
+> Every `cluster_max_files` table on this page divides by RF = 3 and
+> multiplies by node count. That is the placement I-N3 specifies, and it
+> **is not what ships.** As shipped, every node is a voter in every shard
+> (RF = N): `crates/kiseki-log/src/raft_shard_store.rs:1062`
+> (`cluster_size = self.peers.len()`) and `raft/openraft_store.rs:333-337`
+> (every peer becomes a member). Deltas, compositions and inline payloads
+> all live in shard Raft groups, so **every node holds roughly every
+> file's metadata**, and metadata capacity does not grow with node count.
+> See
+> [`specs/escalations/2026-12-13-cluster-idle-under-full-load-rf-n.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-13-cluster-idle-under-full-load-rf-n.md);
+> whether RF = N is deliberate is an open architect question.
+>
+> **Shipped bound (RF = N), derived, not measured:**
+>
+> ```
+> cluster_max_files ≈ min over nodes(per_node_metadata_budget) / per_file_footprint
+> ```
+>
+> independent of N. With the code's footprint constant
+> (`PER_FILE_METADATA_FOOTPRINT_BYTES = 512`,
+> `crates/kiseki-common/src/metadata.rs:38`): 375 GB → **~730 M files**
+> (not the 12.5 B the RF = 3 table gives at N = 50); with 8 KB average
+> inline payloads (~8.5 KB per file) 375 GB → **~44 M files**. The
+> production inline-threshold path already takes the minimum over voters
+> (`crates/kiseki-server/src/runtime.rs:1635-1646`).
+>
+> The admin estimate (`kiseki-admin metadata-capacity`,
+> `crates/kiseki-server/src/web/admin_extra.rs:1731`) **sums** soft limits
+> across nodes with no replication divisor, so under RF = N it overstates
+> by N×. That defect is recorded in
+> [`specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md) §2.
 
 ## Per-file metadata footprint
 
@@ -23,9 +58,10 @@ admin commands in "Reading the metric" below.
 This is **per file, regardless of file size**. A 10 KB file pays the
 same metadata overhead as a 1 GB file.
 
-## Cluster_max_files (no inline)
+## Cluster_max_files (no inline) — RF = 3 design target, not shipped
 
 `cluster_max_files = (per_node_metadata_budget × node_count) / RF / 500B`
+(as shipped, RF = N: see the banner — the bound does not scale with N)
 
 | metadata NVMe per node | N=10 nodes (RF=3) | N=25 (RF=3) | N=50 (RF=3) | N=100 (RF=3) |
 |---:|---:|---:|---:|---:|
@@ -36,11 +72,12 @@ same metadata overhead as a 1 GB file.
 | 750 GB (2× c3-lssd) | 5 B | 12.5 B | 25 B | 50 B |
 | 1.5 TB (4× c3-lssd) | 10 B | 25 B | 50 B | 100 B |
 
-**Practical lower bound**: 1 c3-standard-22-lssd local SSD (375 GB)
-dedicated to metadata supports ~12.5 B files on a 50-node cluster.
-That's far above typical workloads.
+**Practical lower bound** (RF = 3 placement): 1 c3-standard-22-lssd
+local SSD (375 GB) dedicated to metadata supports ~12.5 B files on a
+50-node cluster. **As shipped (RF = N) the same device supports ~730 M
+files at any node count** — see the banner.
 
-## Cluster_max_files (with inline content)
+## Cluster_max_files (with inline content) — RF = 3 design target, not shipped
 
 When inline content is also stored on the metadata NVMe (the small-tier
 mode), per-file footprint grows by the inline payload size:
@@ -50,7 +87,7 @@ mode), per-file footprint grows by the inline payload size:
 For 16 KB inline threshold and average inlined payload of 8 KB:
 `per_file = 8 KB + 500 B ≈ 8.5 KB`
 
-| metadata NVMe per node | N=50 nodes (RF=3), 16 KB threshold |
+| metadata NVMe per node | N=50 nodes (RF=3), 16 KB threshold — shipped RF = N bound is ~1/17 of each cell |
 |---:|---:|
 | 50 GB | ~100 M files (per-file = 8.5 KB) |
 | 100 GB | ~200 M files |
@@ -92,7 +129,10 @@ JSON), the inline budget impact is minimal.
 ### Mixed cluster (heterogeneous nodes)
 
 - Each node carves whatever NVMe it has into metadata role
-- The cluster's effective `cluster_max_files` = sum across nodes
+- ~~The cluster's effective `cluster_max_files` = sum across nodes~~ —
+  only under RF = 3 placement (and then divided by 3). **As shipped
+  (RF = N) it is bounded by the smallest node's budget**, because every
+  node holds every shard; see the banner at the top.
 - ADR-045's tier-affinity routes hot-tier workloads to NVMe-heavy
   nodes; cold-tier to bulk-storage nodes
 
@@ -102,15 +142,26 @@ If no NVMe is assigned to the metadata role at boot, the runtime falls
 back to `KISEKI_DATA_DIR` on the system disk (per the warning emitted
 by ADR-030 amendment).
 
-**Hard limit**: the runtime stops accepting inline writes (and emits
-ERROR-level cluster warning) when:
+**Limits — corrected 2026-12-15 against the code.** The thresholds are
+percentages of the metadata device (here, the system partition), set by
+`KISEKI_META_SOFT_LIMIT_PCT` (default **50**) and
+`KISEKI_META_HARD_LIMIT_PCT` (default **75**)
+(`crates/kiseki-server/src/config.rs:302-311`). The earlier "70 % of
+total bytes / 50 % metadata" pair does not match either default.
 
-- System disk used > 70% of total bytes, or
-- Per-node metadata estimated > 50% of system partition
+What happens at the hard limit is **not** "stops accepting inline
+writes": when local usage reaches the hard limit, the shard leader forces
+the inline threshold down to the shard's configured inline floor
+(`force_floor`, `crates/kiseki-server/src/runtime.rs:1634`, `:1692-1697`;
+ADR-030 gives the floor default as 128 B). Payloads above the floor then
+go to the chunk path. Whether an ERROR-level cluster warning is also
+emitted was not re-checked.
 
-This caps the boot-disk fallback at ~half the system partition's free
-bytes for inline. For a 256 GB c3 boot disk that's ~80 GB of inline +
-metadata budget = ~9.4 M files cluster-wide at RF=3 on 50 nodes.
+For a 256 GB c3 boot disk, ~80 GB of inline + metadata budget at
+~8.5 KB per file is ~9.4 M files. Under shipped RF = N that is the
+**cluster-wide** bound regardless of node count (every node holds every
+file); the earlier label "cluster-wide at RF=3 on 50 nodes" does not
+follow from the arithmetic.
 
 The fallback is for "running a perf benchmark on a non-production
 cluster" or "single-node dev mode". Production runs MUST have a

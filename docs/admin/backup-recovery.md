@@ -1,234 +1,165 @@
 # Backup & Recovery
 
-Kiseki's primary disaster recovery mechanism is federation (async
-replication to a secondary site). External backup is additive and
-optional, providing defense-in-depth for deployments that require it.
+This page states what ships today, then what is specified but not
+built. Read the warnings before relying on any of it.
+
+> **Warning — backups capture no data.** Both snapshot paths build the
+> archive from an empty shard list: the gRPC `AdminService.CreateSnapshot`
+> uses `EmptyShardProvider` (`kiseki-server/src/admin_grpc.rs`), and the
+> HTTP path behind `kiseki-admin snapshot create` calls
+> `create_snapshot(&[])` (`kiseki-server/src/web/admin_extra.rs`). A
+> snapshot "succeeds" and contains a manifest and an empty tarball.
+> `kiseki-admin backup` and the dashboard **Backup** button do even
+> less: they only log an event. Recorded as #8 in
+> [`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
+
+> **Warning — there is no cross-site disaster recovery.** Federated
+> async replication (ADR-016) is specified, not implemented: the
+> replication types in `kiseki-control/src/replication.rs` have no
+> caller, and nothing in `kiseki-server` starts a federation stream.
+> Within one cluster, Raft and chunk replication are the only
+> redundancy.
 
 ---
 
-## Architecture overview
+## What ships today
 
-### Federation as primary DR
+### Backup manager configuration
 
-Federated-async replication to a secondary site is the recommended DR
-strategy (ADR-016). Properties:
+The backup manager is enabled only when `KISEKI_BACKUP_BACKEND` is set
+(`kiseki-server/src/config.rs`):
 
-- **RPO**: Bounded by async replication lag (seconds to minutes).
-- **RTO**: Secondary site is warm (has replicated data + tenant config);
-  switchover requires KMS connectivity and control plane
-  reconfiguration.
-- **Data replication**: Ciphertext-only. No key material in the
-  replication stream.
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `KISEKI_BACKUP_BACKEND` | (unset — backups disabled) | `fs` or `s3`. Any other value is ignored with a warning. |
+| `KISEKI_BACKUP_DIR` | — | Target directory; required for `fs`. |
+| `KISEKI_BACKUP_S3_ENDPOINT`, `_REGION`, `_BUCKET`, `_ACCESS_KEY`, `_SECRET_KEY` | — | All five required for `s3`. |
+| `KISEKI_BACKUP_RETENTION_DAYS` | `7` | Snapshots older than this are deleted by the cleanup task. |
+| `KISEKI_BACKUP_INCLUDE_DATA` | `false` | Include per-shard data blobs, not only metadata. |
+| `KISEKI_BACKUP_CLEANUP_INTERVAL_SECS` | `86400` | How often the cleanup task runs. |
 
-### What is replicated
+There is no automatic backup schedule and no maximum-count limit; the
+only automatic action is age-based cleanup.
 
-| Component | Replicated? | Mechanism |
-|-----------|-------------|-----------|
-| Chunk data (ciphertext) | Yes | Async replication to peer site |
-| Log deltas | Yes | Async replication of committed deltas |
-| Control plane config | Yes | Federation config sync |
-| Tenant KMS config | No | Same tenant KMS serves both sites |
-| System master keys | No | Per-site system key manager |
-| Audit log | Yes | Per-tenant audit shard replicated |
-
-### External backup
-
-Cluster admins can configure external backup targets (S3-compatible
-object store). Backup data is encrypted with the system key at rest.
-
----
-
-## Backup operations
-
-### Creating a backup
+### Commands
 
 ```bash
-# Via the admin dashboard
-curl -X POST http://node1:9090/ui/api/ops/backup
-
-# Via the kiseki-server CLI
-kiseki-server backup create
+kiseki-admin snapshot create [--note "pre-upgrade"]   # POST /admin/snapshots
+kiseki-admin snapshot list                            # GET  /admin/snapshots
+kiseki-admin snapshot restore <snapshot-id>           # POST /admin/snapshots/restore
 ```
 
-### Backup contents
+Without `KISEKI_BACKUP_BACKEND` the HTTP endpoints return
+`503` (`backups not configured`) for create and restore, and list returns
+`{"available": false}`.
 
-Each backup snapshot contains:
+- **create** — writes `<snapshot_id>/manifest.json` and
+  `<snapshot_id>/snapshot.tar` to the backend. Today the tarball holds
+  no shards (see the warning).
+- **list** — lists snapshots in the backend.
+- **restore** — reads and unpacks the archive and reports
+  `shards_restored`. It does **not** write anything back into the
+  running cluster.
 
-1. **Per-shard metadata**: Raft log snapshots for each shard, capturing
-   the delta history up to the snapshot point.
-2. **Chunk extent manifests**: The `chunks/meta/` index mapping
-   chunk IDs to device extents.
-3. **Inline content**: The `small/objects/` database (small-file
-   data below the inline threshold). When an ADR-049 tier-pointer file
-   resolves the `SmallObject` tier this store lives at
-   `<resolved mount>/kiseki/small-object/` instead.
-4. **Control plane state**: Tenant configuration, namespace mappings,
-   quotas, compliance tags, federation peer registry.
-5. **Key epoch metadata**: Key epoch records from
-   `keys/epochs/` (key material itself is NOT included in backups;
-   it is managed by the system key manager and tenant KMS
-   independently).
+There is no `kiseki-server backup …` subcommand.
 
-> **Each of these stores is a fjall database — a directory tree, not a
-> single file** (ADR-022 rev-7). Any out-of-band copy of one is a
-> recursive copy (`tar`/`rsync -a` of the directory), never
-> `cp store.redb backup/`, and must include the database's WAL and
-> segment files as one consistent set. See
-> [`admin/configuration.md`](configuration.md) for the full layout.
+### Manual cold copy (the only backup that captures data)
 
-All backup data is encrypted. No plaintext chunk data appears in backup
-output. Backups reference chunk ciphertext on data devices by extent
-coordinates, not by copying the raw ciphertext (which would require
-reading and re-encrypting terabytes of data).
+Until snapshots capture shard state, the only way to back up a node's
+data is an offline copy of its stores:
 
-### Listing backups
+1. Stop `kiseki-server` on the node (`systemctl stop kiseki-server`), so
+   no fjall database has a concurrent writer.
+2. Copy `$KISEKI_DATA_DIR` **and** every path listed in
+   `$KISEKI_DATA_DIR/kiseki-tier-paths.json` — the ADR-049 resolver may
+   have placed the small-object, intent, composition and chunk-metadata
+   stores outside the data directory. Each store is a fjall database (a
+   directory tree); copy it recursively (`tar` / `rsync -a`), never a
+   single file.
+3. If chunks live on a file-backed device, `chunks/data.dev` is inside
+   the data directory; raw block devices (`KISEKI_RAW_DEVICES`) must be
+   imaged separately.
+4. Start the node again.
 
-```bash
-kiseki-server backup list
-```
-
-### Deleting a backup
-
-```bash
-kiseki-server backup delete --backup-id backup-20260423-001
-```
-
----
-
-## Retention policy
-
-Backup retention is configurable per cluster. Defaults:
-
-| Setting | Default | Description |
-|---------|---------|-------------|
-| Retention period | 7 days | Backups older than this are automatically deleted. |
-| Maximum backups | 10 | Maximum number of retained backup snapshots. |
-| Backup frequency | Daily | How often automatic backups are created (if enabled). |
-
-Retention is enforced by a background task that runs on the Raft leader.
-Deletion of expired backups is recorded in the cluster audit log.
+This copy is node-local and crash-consistent only for that node. It has
+not been tested as a restore path for a cluster; treat restoring it as
+an expert procedure.
 
 ---
 
 ## Recovery procedures
 
-### Single node failure
+### Single node failure (multi-node cluster)
 
-**Recovery path**: Raft re-election + EC repair.
+1. The Raft groups the node belonged to elect a new leader if it led
+   any of them.
+2. The cross-node scrub scheduler (`kiseki-chunk-cluster`, started only
+   on multi-node clusters, every 600 s) re-fetches chunk fragments a
+   node is missing from its peers.
+3. Committed metadata is on a majority of voters.
 
-1. The Raft group detects the failed node and elects a new leader
-   (if the failed node was leader).
-2. EC repair automatically rebuilds chunk fragments that were on the
-   failed node's devices.
-3. RPO: 0 (committed data is on a majority of replicas). RTO: seconds
-   to minutes.
+Monitor with `kiseki-admin shards` (leaders) and
+`kiseki-storage --endpoint http://<node>:9100 repairs list`.
 
-No manual intervention required. Monitor the repair progress via:
+To replace the node, drain it first: see
+[Cluster Management](cluster-management.md#removing-a-node).
 
-```bash
-kiseki-server repair list
-```
+### Multiple node failure, quorum held
 
-### Multiple node failure (quorum maintained)
+Raft continues with the surviving majority. Bring replacement nodes up
+with the same `KISEKI_RAFT_PEERS` list. Note that learner catch-up
+before promotion (I-SF3) is **not enforced** — see
+[Cluster Management](cluster-management.md#adding-a-node).
 
-**Recovery path**: Raft reconfiguration + EC repair.
+### Multiple node failure, quorum lost
 
-If the cluster still has a Raft majority (e.g., 2 of 3 nodes alive),
-recovery is automatic:
-
-1. Raft continues operating with the surviving majority.
-2. EC repair rebuilds lost chunk fragments.
-3. Deploy replacement nodes and add them to the cluster.
-
-### Multiple node failure (quorum lost)
-
-**Recovery path**: Manual Raft reconfiguration.
-
-If the majority is lost (e.g., 2 of 3 nodes down), Raft cannot make
-progress. Recovery requires manual intervention:
-
-1. Identify the surviving node(s) with the most recent committed state.
-2. Force a new Raft configuration with the surviving node(s) as the
-   initial voter set.
-3. Deploy replacement nodes and add them as learners.
-4. Promote learners to voters once they catch up.
-
-**Data loss risk**: Deltas committed on the failed majority but not yet
-replicated to the surviving minority may be lost.
-
-### Full site failure (with federation)
-
-**Recovery path**: Failover to federated peer.
-
-1. Redirect clients to the secondary site (DNS, load balancer, or
-   manual reconfiguration).
-2. The secondary site has replicated chunk data, log deltas, and
-   control plane config.
-3. Tenant KMS must be reachable from the secondary site (same KMS
-   serves both sites).
-4. The secondary site's system key manager has its own master keys,
-   but tenant data is accessible because tenant KEKs come from the
-   shared tenant KMS.
-
-RPO: Replication lag. RTO: Minutes to hours (depends on control plane
-reconfiguration speed).
-
-### Full site failure (without federation)
-
-**Recovery path**: Restore from external backup.
-
-1. Deploy a new cluster.
-2. Restore the backup snapshot to the new cluster.
-3. The system key manager on the new cluster generates new system master
-   keys.
-4. Tenant KMS must be reconfigured to point to the new cluster.
-5. Re-wrap all envelopes with new system master keys.
-
-RPO: Time since last backup. RTO: Hours (depends on data volume).
+Raft cannot make progress. Recovery means forcing a new voter set from
+the surviving node(s) with the most recent committed state. **No
+shipped tool does this** — there is no `kiseki-admin` or
+`kiseki-storage` verb for forced reconfiguration. Deltas committed on
+the lost majority but not replicated to the survivors are lost.
 
 ### Tenant KMS loss
 
-**Unrecoverable** (I-K11). If the tenant loses their KMS and has no
-backup of their KEK material, all data encrypted under those keys is
-permanently unreadable. Kiseki documents this requirement but provides
-no system-side escrow. The tenant controls and is responsible for their
-keys.
+**Unrecoverable** by design (I-K11). If a tenant loses their KMS and
+has no backup of their KEK material, data encrypted under those keys is
+permanently unreadable. Kiseki provides no system-side escrow.
 
 ---
 
-## Recovery summary
+## Specified, not built
 
-| Scenario | Recovery path | RPO | RTO |
-|----------|---------------|-----|-----|
-| Single node loss | Raft re-election + EC repair | 0 | Seconds-minutes |
-| Multiple node loss (quorum held) | Raft reconfiguration + EC repair | 0 | Minutes |
-| Multiple node loss (quorum lost) | Manual Raft reconfig | Possible delta loss | Minutes-hours |
-| Full site loss (with federation) | Failover to peer | Replication lag | Minutes-hours |
-| Full site loss (no federation) | Restore from backup | Backup lag | Hours |
-| Tenant KMS loss | Unrecoverable | N/A | N/A |
+The following is the ADR-016 design. None of it ships; it is kept here
+so the gap is visible.
+
+- **Federation as primary DR**: async replication of ciphertext chunks,
+  committed log deltas, control-plane config and per-tenant audit shards
+  to a secondary site; RPO bounded by replication lag; failover by
+  redirecting clients, with the tenant KMS reachable from both sites.
+- **Snapshot contents**: per-shard Raft log snapshots, the
+  `chunks/meta/` extent index, inline content (`small/objects/` or its
+  resolved tier path), control-plane state (tenants, namespaces, quotas,
+  compliance tags, federation peers) and key-epoch metadata (never key
+  material). Chunk ciphertext referenced by extent, not copied.
+- **Retention policy**: a maximum snapshot count and a scheduled
+  (e.g. daily) backup, enforced by a task on the Raft leader with
+  deletions recorded in the cluster audit log.
+- **Full-site restore**: deploy a new cluster, restore a snapshot,
+  generate new system master keys, re-point tenant KMS and re-wrap
+  envelopes.
 
 ---
 
-## Limitations
+## Limitations (shipped)
 
-- **No point-in-time restore.** Backups are snapshots, not continuous
-  journals. Recovery restores the cluster to the state at the snapshot
-  time. Deltas committed after the snapshot are lost unless federation
-  has replicated them.
+- Snapshots contain no shard data today.
+- No point-in-time restore, and restore does not apply anything.
+- No cross-site replication.
+- Backup never includes key material; system master keys and tenant
+  KEKs are the responsibility of their key managers.
+- The audit log is in memory and lost on restart (#4 in the escalation
+  above), so backup and restore actions leave no durable audit trail.
 
-- **Backup does not include key material.** System master keys and
-  tenant KEKs are managed by their respective key managers. Backup and
-  recovery of key material is the responsibility of the key manager
-  operator (cluster admin for system keys, tenant admin for tenant
-  KEKs).
-
-- **Chunk ciphertext is referenced, not copied.** Backup manifests
-  reference chunk extents on data devices. If data devices are
-  destroyed, the chunk ciphertext is lost. Federation replicates the
-  actual ciphertext to a secondary site, which is why it is the
-  primary DR mechanism.
-
-- **Cross-site backup requires federation.** There is no built-in
-  mechanism to ship backup snapshots to a remote site outside of the
-  federation framework. For cross-site backup without federation,
-  operators must arrange their own transport of backup snapshots.
+The durability guarantees Kiseki is designed to meet are stated in
+[the theorem](../architecture/theorem.md); this page describes how far
+the shipped backup surface is from them.

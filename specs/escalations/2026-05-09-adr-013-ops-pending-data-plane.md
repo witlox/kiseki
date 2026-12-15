@@ -1,5 +1,7 @@
 # Escalation: ADR-013 ops awaiting data-plane support after libfuse swap
 
+**Status** (triaged 2026-12-15 against `specs/theorem.md`, from this file's own text; not re-verified against code): **open, acknowledged, non-blocking** — per its own recommendation; the remaining ADR-013 operations are data-plane roadmap. Clause: (R) for POSIX semantics; no safety clause is violated by an operation being unsupported.
+
 **Date:** 2026-05-09
 **From:** implementer (libfuse-swap Phase 2)
 **To:** architect

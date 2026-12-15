@@ -1,5 +1,7 @@
 # `KISEKI_RAFT_FLUSH_INTERVAL_MS` is inert in every multi-node deployment — recommended for production, set by GCP and compose, read only on the single-node path
 
+**Status** (triaged 2026-12-15 against `specs/theorem.md`, from this file's own text; not re-verified against code): **open** — performance and configuration; ADR-049 rev 6 (Proposed) carries the position. Clauses: (P), Π; the loss window it touches is Ax-F4.
+
 **Date:** 2026-12-14
 **HEAD:** `d4ee5615` (`perf/shard-sweep-journal-bound`; `origin/main` at
 `fcfe25a3`, the squash of PR #320)

@@ -1,14 +1,13 @@
 # CLI Reference
 
-Kiseki ships three binaries:
+Kiseki ships four binaries (plus the test-only `kiseki-profile`):
 
-| Binary | Purpose |
-|---|---|
-| `kiseki-server` | Storage node daemon. No subcommands — configuration is via environment variables (see [Environment Variables](environment.md)). |
-| `kiseki-admin` | Lightweight HTTP-based cluster summary CLI. Connects to any node's metrics port (default `:9090`). Zero external dependencies — safe to run from a workstation. |
-| `kiseki-storage` | Full `StorageAdminService` gRPC client (ADR-025). 26 verbs covering every storage admin RPC: pools, devices, shards, tuning, repair, scrub, streaming events. |
-
-The native client (`kiseki-client`) is documented at the end for dataset staging and cache management on compute nodes.
+| Binary | Crate | Purpose |
+|---|---|---|
+| `kiseki-server` | `kiseki-server` | Storage node daemon. No subcommands — configuration is via environment variables (see [Environment Variables](environment.md)). |
+| `kiseki-admin` | `kiseki-server` | Lightweight HTTP-based admin CLI. Connects to any node's metrics/admin port (default `:9090`). Zero external dependencies — safe to run from a workstation. |
+| `kiseki-storage` | `kiseki-server` | Full `StorageAdminService` gRPC client (ADR-025). 26 verbs covering every storage admin RPC: pools, devices, shards, tuning, repair, scrub, streaming events. |
+| `kiseki-client` | `kiseki-client` | Compute-node client: FUSE mount, staging bookkeeping, cache management, diagnostics. Documented at the end. |
 
 ---
 
@@ -18,15 +17,19 @@ The native client (`kiseki-client`) is documented at the end for dataset staging
 kiseki-server
 ```
 
-Starts the storage node. All configuration is via environment variables — there are no positional arguments or subcommands. Run with `KISEKI_DATA_DIR=/var/lib/kiseki` (or unset for in-memory mode), `KISEKI_DATA_ADDR=0.0.0.0:50051`, etc. Full list in [Environment Variables](environment.md).
+Starts the storage node. All configuration is via environment variables — there are no positional arguments or subcommands. Run with `KISEKI_DATA_DIR=/var/lib/kiseki` (or unset for in-memory mode), `KISEKI_DATA_ADDR=0.0.0.0:9100` (the default), etc. Full list in [Environment Variables](environment.md).
 
 ---
 
 ## kiseki-admin (HTTP cluster summary)
 
-Standalone remote administration CLI. Talks to any node's metrics+admin HTTP port (default `:9090`). No mTLS required (the metrics port is plaintext); intended for read-only cluster summaries and a small set of cluster-wide ops (maintenance, backup trigger, scrub trigger). For per-pool / per-device / per-shard mutations, use `kiseki-storage`.
+Standalone remote administration CLI. Talks to any node's metrics+admin HTTP port (default `:9090`) over plain HTTP. For per-pool / per-device / per-shard mutations, prefer `kiseki-storage`.
 
 Default endpoint: `KISEKI_ENDPOINT` env var, or `http://localhost:9090`.
+
+**Authentication:** the server's admin tier requires `Authorization: Bearer <KISEKI_ADMIN_TOKEN>` by default (see [REST API](rest.md#authentication-tiers)), but `kiseki-admin` sends no `Authorization` header and has no token option. Against a server with admin auth enabled, every command except those that hit open routes fails with 401 (or 500 when no token is configured on the server). Today it works only against servers running with `KISEKI_ADMIN_AUTH_DISABLED=true`, as the Docker Compose stack does.
+
+`kiseki-admin help` prints the authoritative command list. Besides the commands below it has `capacity` (alias `df`), `metadata-capacity`, `device list|add|remove|evacuate`, `pool rebalance|set-threshold`, and `shard split|merge`.
 
 ### status
 
@@ -80,7 +83,21 @@ kiseki-admin backup
 kiseki-admin scrub
 ```
 
-Toggle cluster-wide maintenance mode (sets all shards read-only — write commands return a retriable error per I-O6), trigger an immediate backup snapshot (ADR-016), or kick off an integrity scrub.
+> **Warning** — these three commands are **no-ops**. They POST to
+> `/ui/api/ops/{maintenance,backup,scrub}`, which only record an event in
+> the dashboard log and return `"status":"ok"`. Shards stay writable, and
+> no backup or scrub runs. Recorded in
+> [`specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md) §2.
+
+Specified behaviour (not built): cluster-wide maintenance mode (all shards
+read-only, writes return a retriable error per I-O6), an immediate backup
+snapshot (ADR-016), and an integrity scrub.
+
+Working equivalents:
+
+- Per-shard maintenance: `kiseki-storage shards maintenance <id> on|off`.
+- Scrub: `kiseki-storage scrub [--pool <name>]`.
+- Snapshot: `kiseki-admin snapshot create`.
 
 ### shards / forwarding
 
@@ -95,7 +112,7 @@ kiseki-admin forwarding                   # proxy + stale-leader counters
 kiseki-admin audit query [--tenant <uuid>] [--type key-rotation] [--limit 200] [--from 1]
 ```
 
-Reads the in-memory audit shard. `--type` accepts any
+Reads the in-memory audit shard. `--tenant` needs `KISEKI_AUDIT_CROSS_TENANT_READ=true` on the server: a tenant-scoped read from the admin surface is a documented downgrade per I-A3 and is logged in that tenant's audit shard. `--local-only` is also accepted. `--type` accepts any
 `AuditEventType` variant in kebab- or PascalCase (`key-rotation`,
 `KeyRotation`, `KEYROTATION`).
 
@@ -122,10 +139,10 @@ kiseki-admin drain cancel <node-id>
 ```
 kiseki-admin keys status                  # current epoch + per-epoch history
 kiseki-admin keys rotate                  # cut a new system master-key epoch
+kiseki-admin keys shred <tenant-id> [--yes]   # crypto-shred a tenant (IRREVERSIBLE)
 ```
 
-`keys shred` is intentionally not yet wired — see
-`specs/findings/2026-05-15-ui-cli-followups.md`.
+`keys shred` POSTs to `/admin/keys/shred`.
 
 ### tenant
 
@@ -135,10 +152,12 @@ kiseki-admin tenant list --type project
 kiseki-admin tenant list --type workload
 kiseki-admin tenant list --type namespace
 kiseki-admin tenant create-org "Acme Corp"
+kiseki-admin tenant create-project <org-id> <name>
+kiseki-admin tenant create-workload <project-id> <name>
+kiseki-admin tenant create-namespace <workload-id> <name>
+kiseki-admin tenant describe <id>
+kiseki-admin tenant delete <id> [--yes]
 ```
-
-Nested CRUD (project / workload / namespace) requires the gRPC
-`ControlService` — see `docs/api/grpc.md`.
 
 ### config show
 
@@ -163,7 +182,7 @@ kiseki-admin config show --all            # every peer
 
 Full client for the `StorageAdminService` defined in ADR-025. 26 verbs — one per RPC. Connects via tonic gRPC (mTLS-aware once the server is configured for it). Exhaustive coverage of pool / device / shard / tuning / repair / scrub admin surface.
 
-Default endpoint: `KISEKI_STORAGE_ENDPOINT` env var, or `http://localhost:50051` (the data-path gRPC port). Override with `--endpoint <url>`.
+Default endpoint: `KISEKI_STORAGE_ENDPOINT` env var, or `http://localhost:50051`. **That default does not match the server**: `StorageAdminService` is served on the data-path listener, default `0.0.0.0:9100` (`KISEKI_DATA_ADDR`). Pass `--endpoint http://<node>:9100` or set `KISEKI_STORAGE_ENDPOINT`.
 
 ### Devices
 
@@ -247,19 +266,29 @@ Every `kiseki-storage` RPC emits an OpenTelemetry span named `StorageAdminServic
 
 ## kiseki-client
 
-The native client binary provides FUSE mounts, dataset staging, cache
-management, and lightweight diagnostics for compute nodes.
+The native client binary provides FUSE mounts, staging bookkeeping,
+cache management, a load generator (`bench`), and lightweight
+diagnostics for compute nodes. See [FUSE Mount](../guide/fuse-mount.md)
+and [Client Cache & Staging](../guide/client-cache.md) for what ships and
+what is designed but not built.
 
 ### mount
 
 ```
 kiseki-client mount --endpoint kiseki://host:9103 --mountpoint /mnt/kiseki
 kiseki-client mount --seeds host1,host2,host3 --mountpoint /mnt/kiseki
+kiseki-client mount --endpoint http://host:9000 --mountpoint /mnt/kiseki
 kiseki-client mount --in-memory --mountpoint /mnt/kiseki
 ```
 
-`--seeds` takes precedence over `--endpoint` when both are given:
-each seed is tried in turn; the first one that accepts wins.
+Other flags: `--read-only`, `--read-write`, `--cache-mode`, `--cache-dir`.
+`--cache-mode` and `--cache-dir` are accepted but have no effect; the
+mount does not use the client cache. `--seeds` takes precedence over
+`--endpoint`: each seed is tried in turn, and the first that accepts
+wins.
+
+> **Warning** — the mount sends file data in plaintext over plaintext TCP
+> (see [FUSE Mount](../guide/fuse-mount.md)).
 
 ### Diagnostics (HTTP scrapers, no FUSE required)
 
@@ -271,57 +300,53 @@ kiseki-client topology [--endpoint URL]
 kiseki-client --version
 ```
 
-### stage --dataset
+The client sends no token. `whoami`, `namespaces` and `topology` hit
+admin-tier routes and work only against servers running with
+`KISEKI_ADMIN_AUTH_DISABLED=true`. `quota` scrapes `/metrics`, which is
+open.
+
+### stage
 
 ```
 kiseki-client stage --dataset <path> [--timeout <seconds>]
-```
-
-Pre-fetch a dataset's chunks into the L2 cache with pinned retention. Recursively enumerates compositions under the given namespace path, fetches all chunks from canonical, verifies by content-address (SHA-256), and stores in the L2 cache pool.
-
-Staging is idempotent and resumable. Produces a manifest file listing staged compositions and chunk IDs.
-
-Limits: `max_staging_depth` (10 levels), `max_staging_files` (100,000).
-
-### stage --status
-
-```
 kiseki-client stage --status
-```
-
-Show the status of the current staging operation: progress, number of chunks fetched, total size, and any errors.
-
-### stage --release
-
-```
 kiseki-client stage --release <path>
-```
-
-Release a staged dataset. Unpins cached chunks, making them eligible for LRU eviction. To pick up updates from canonical, release and re-stage.
-
-### stage --release-all
-
-```
 kiseki-client stage --release-all
 ```
 
-Release all staged datasets.
+What ships: `--dataset` **records a staging manifest with no chunks** under
+`<KISEKI_CACHE_DIR>/default-tenant/pool/staging/`. Nothing is fetched,
+and `--timeout` is parsed and ignored. `--status` lists the recorded
+manifests (path, chunk count, bytes). `--release` and `--release-all`
+remove manifests.
 
-### cache --stats
+Specified, not built (ADR-031): recursive enumeration up to
+`max_staging_depth` (10) and `max_staging_files` (100,000), fetch and
+SHA-256 verification of every chunk, pinned L2 retention, idempotent and
+resumable staging, and `--daemon` / `--pool` for Slurm handoff.
+
+### cache
 
 ```
 kiseki-client cache --stats
-```
-
-Print cache statistics: mode, L1/L2 bytes used, hit/miss counts, errors, metadata cache stats, and wipe count.
-
-### cache --wipe
-
-```
 kiseki-client cache --wipe
 ```
 
-Wipe all cached data (L1 + L2 + metadata). Zeroizes data before deletion (I-CC2).
+> **Warning** — both subcommands construct a **new, empty** cache pool on
+> each run. `--stats` therefore always reports zeros, and `--wipe` wipes
+> only that new pool, **not** any existing pool. Recorded in
+> [`specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md) §2.
+
+### bench
+
+```
+kiseki-client bench --help
+```
+
+PUT/GET workload driver against an external cluster (`--shape`,
+`--binding tcp|grpc`, `--concurrency`, `--object-size`,
+`--duration-secs`, …). Run `kiseki-client bench --help` for the full
+flag list.
 
 ### version
 
@@ -341,15 +366,17 @@ Print the client version.
 | `KISEKI_CACHE_MODE` | `organic` | Cache mode: `pinned`, `organic`, `bypass` |
 | `KISEKI_CACHE_L1_MAX` | `268435456` (256 MB) | L1 max bytes |
 | `KISEKI_CACHE_L2_MAX` | `53687091200` (50 GB) | L2 max bytes |
+| `KISEKI_ENDPOINT` | `http://localhost:9090` | Endpoint for the diagnostics subcommands |
+| `KISEKI_NATIVE_GATEWAY_POOL` | `16` | Native connection pool size for `mount` |
 
 ---
 
 ## Exit codes
 
+`kiseki-storage`, `kiseki-admin` and `kiseki-client` use only these:
+
 | Code | Meaning |
 |---|---|
 | 0 | Success |
-| 1 | General error (incl. RPC `server_error` outcome) |
+| 1 | Error (including connection, authentication and RPC failures) |
 | 2 | Invalid arguments |
-| 3 | Connection failure (server unreachable) |
-| 4 | Authentication failure (mTLS) |

@@ -119,10 +119,29 @@ def main() -> int:
         if not m:
             continue
         cells = [c.strip() for c in m.group(2).split("|")]
-        if len(cells) < 4:
+        # Two table shapes live in README.md, and `ROW` has already consumed
+        # the leading `| <n> |` cell, so the counts below exclude it:
+        #
+        #   6 cells -- Anneal MIR unit table:
+        #       unit | profile | target .rs | claims | (trailing empty)
+        #   4 cells -- Lean protocol module table:
+        #       module.lean | claims | theorems | (trailing empty)
+        #
+        # Until 2026-12-14 this read `cells[3]` unconditionally. That is the
+        # claims column for a 6-cell row, but for a 4-cell protocol row it is
+        # the TRAILING EMPTY cell -- so every protocol module contributed
+        # exactly zero claims while still counting as a scanned row, and the
+        # sweep reported "0 unsupported" because it had nothing to check.
+        # A row whose claims cannot be located is not a row that passed.
+        if len(cells) >= 6:
+            unit_cell, target_cell, claim_cell = cells[0], cells[2], cells[3]
+        elif len(cells) == 4:
+            # Protocol modules have no target Rust at all; the module is its
+            # own authority (see the haystack construction below).
+            unit_cell, target_cell, claim_cell = cells[0], "", cells[1]
+        else:
             unparseable.append(raw[:80])
             continue
-        unit_cell, target_cell, claim_cell = cells[0], cells[2], cells[3]
 
         unit_m = BACKTICKED.search(unit_cell)
         if not unit_m:

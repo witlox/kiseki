@@ -14,16 +14,17 @@
 > | | Value | Source |
 > |---|---|---|
 > | Production crates | **22** (+2 test-only: `kiseki-acceptance`, `kiseki-profile`) | 24 `crates/*/Cargo.toml` |
-> | ADRs | **52** — 43 Accepted, 8 Proposed, 1 Rejected (ADR-046) | `specs/architecture/adr/` |
-> | Invariants | **185** across **19** families | `grep -cE '^\| *I-[A-Za-z]' specs/invariants.md`; families = distinct `I-<prefix>` |
+> | ADRs | **52** — 51 Accepted, 0 Proposed, 1 Rejected (ADR-046) — re-measured 2026-12-15 after every Proposed ADR was settled | `specs/architecture/adr/` |
+> | Invariants | **211** across **22** families | `grep -cE '^\| *I-[A-Za-z]' specs/invariants.md`; families = distinct `I-<prefix>` |
+> | Invariant roles under the theorem | **127** safety lemmas · **23** progress · **9** corollaries · **52** policy obligations = 211 (2026-12-15) | `specs/theorem.md` §5 lemma index; each ID exactly once |
 > | Verified production fns | **153** across the 24 units | sum of `selected[]` over `verification/receipts/*.json` |
-> | Lean theorems replayed | **24** | `verify.sh:247` `REPLAY_DECLS` (not `grep '^theorem'`, which gives 32 in `protocols/` and 64 tree-wide) |
+> | Lean theorems replayed | **93** | `verify.sh` `REPLAY_DECLS` (not `grep '^theorem'`, which gives 213 in `protocols/` and 245 tree-wide) |
 > | BDD `Scenario:` headers | **402** (36 `@deferred-feature`, 62 `@slow`, 64 `@integration`, 4 `@flaky`) | `specs/features/*.feature` tag census |
 > | …scenarios the runner executes | **370** | 402 − 1 outline + 6 `Examples` − 36 deferred − 1 `@e2e-deferred` = 370; matches the Tier 2 run exactly |
-> | Workspace tests | **2,831** Tier 1 (2,712 + 119 across CI's two invocations) + **23** slow-marked in Tier 2 | `cargo nextest list --profile fast --workspace --exclude kiseki-acceptance \| wc -l` |
+> | Workspace tests | **2,854** Tier 1 (2,735 + 119 across CI's two invocations) + **31** slow-marked in Tier 2 — re-measured 2026-12-14 | `cargo nextest list --profile fast --workspace --exclude kiseki-acceptance \| wc -l` |
 > | E2e tests | **79** across 18 files | `cd tests/e2e && pytest --collect-only -q` |
 > | Anneal MIR units | **24**, `EXPECTED_UNITS=24` | `verification/verify.sh:17`, 24 `verification/inplace_*` |
-> | Lean protocol modules | **5** + an `AllProtocols` aggregator | `verification/protocols/` |
+> | Lean protocol modules | **14** + an `AllProtocols` aggregator | `verification/protocols/` |
 > | Kernel coverage | **119 / 145** referenced from production — 26 orphaned, 26 allowlisted, **8 wrapper-only, 29 test-only** | `make kernel-coverage` |
 >
 > **The formal-verification lane is the project's correctness mechanism, and
@@ -94,23 +95,74 @@
 > Steps Are Reachable From A Scenario`, `BDD Then Steps Do Not Write What
 > They Assert`, `Proof Sources Match Their Receipts`. Local and CI agree.
 >
-> **Three counts that look inconsistent and are not.** `verify.sh` says "6
-> modules" where root `CLAUDE.md` says 5: there are 5 real protocol modules
-> plus an `AllProtocols` aggregator. `grep -rhc '^theorem' verification/`
-> returns **64** against the claimed 24 — the 24 are the *protocol* theorems
-> replayed through `nanoda_bin`; the rest are the Anneal units' own proof
-> obligations. And `verification/protocols/*.lean` alone holds **32**
-> `^theorem` declarations: the replayed set is the 24 named in
-> `verify.sh:247`'s `REPLAY_DECLS`, which is the single source driving both
-> the `#print axioms` audit and the kernel replay — the other 8 are helper
-> lemmas. Do not re-derive any of these three by grep; read `REPLAY_DECLS`.
+> **Three counts that look inconsistent and are not** (re-measured
+> 2026-12-14 after modules 9-14). `verify.sh` says "15 modules" where root
+> `CLAUDE.md` says 14: there are 14 real protocol modules plus an
+> `AllProtocols` aggregator.
+> `grep -rh '^theorem' verification/ | wc -l` returns **245** against the
+> claimed 93 — the 93 are the *protocol* theorems replayed through
+> `nanoda_bin`; the rest are the Anneal units' own proof obligations. And
+> `verification/protocols/*.lean` alone holds **213** `^theorem`
+> declarations: the replayed set is the 93 named in `verify.sh`'s
+> `REPLAY_DECLS`, which is the single source driving both the
+> `#print axioms` audit and the kernel replay — the other 120 are helper
+> lemmas and companion theorems the audit does not claim. Do not re-derive
+> any of these three by grep; read `REPLAY_DECLS`.
+>
+> **Prefer the per-invariant coverage figure to the per-family one.** The
+> family figure went complete → incomplete → complete inside 2026-12-14
+> (19 of 19, then 19 of 22 after 26 ADR-only IDs were promoted, then 22 of
+> 22 once modules 6-14 landed) without the evidence underneath changing
+> character. The per-invariant figure is **202 of 211**: 17 families fully
+> covered, 5 partial (`I-NG` 29/30, `I-K` 18/20, `I-FUSE` 6/8, `I-O` 6/9,
+> `I-Auth` 3/4). The 9 uncovered invariants are deliberately not
+> mechanized — see `verification/README.md` §"Invariants deliberately not
+> mechanized" for the reason per ID. That morning it was 151 of 211.
+>
+> **Modules 6-14 are not equal in standing to 1-5.** `TierQuotaAccounting`,
+> `SlabCompactorTiering` and `DeviceInventoryBudgets` (added 2026-12-14,
+> `e120fab0`) prove the `I-TQ` / `I-SE` / `I-DI` rules as *specified*. Their
+> owning ADRs (045, 048, 049) were `Proposed` until 2026-12-15 (now
+> Accepted, not built) and no Anneal unit binds
+> them to production Rust, so they are Specified-and-Proven and never
+> Enforced. `DeviceInventoryBudgets` additionally models capacities as
+> `Nat`, which cannot capture the Float64 non-associativity that `I-DI10`
+> exists to defend against; the module says so in its header.
+>
+> Modules 9-14 (`KeyEnvelopeSeparation`, `NativeGatewaySemantics`,
+> `AdvisoryIsolation`, `BootOrderAndPlacement`, `CompositionOverlayAndCache`,
+> `AuditOrderingAndAvailability`) carry the same caveat — no Anneal binding —
+> and were added the same day to close the 60-invariant hole. Their owning
+> invariants are a mix of `Confirmed` and `Proposed`, so unlike 6-8 they are
+> not uniformly resting on unreviewed ADRs; but the audit-completeness
+> theorems in `AuditOrderingAndAvailability` (`I-A6`, `I-N6`, `I-T4c`) are
+> the weakest in the tree — they prove the *specified record shape* is
+> complete and that no enumerated transition is exempt, not that the shipped
+> emitter populates the fields. The module header says so.
 >
 > **One count in root `CLAUDE.md` that the gate does not actually check.**
-> "Covering all 19 invariant families" is computed from
+> "Covering all 19 invariant families" (stale twice over — see the
+> per-invariant note above; the family figure is now 22 of 22 and is the
+> wrong headline) is computed from
 > `verification/README.md`'s claim column via
-> `verification/invariant-attribution.py`, which as of 2026-12-13 reports
-> **124 supported, 0 unsupported, 0 allowlisted** — Phase 22a emptied the
-> allowlist. That clean sweep covers **18** families, not 19:
+> `verification/invariant-attribution.py`, which as of **2026-12-14**
+> reports **228 supported, 0 unsupported, 0 allowlisted** across 38 rows —
+> Phase 22a emptied the allowlist.
+>
+> **That figure was 130 the day before, and the 48-claim jump is a gate
+> fix, not new proof.** `invariant-attribution.py` read `cells[3]` for every
+> README row. After its `ROW` regex consumes the leading `| n |`, that is
+> the claims column for a 6-cell Anneal row but the **trailing empty cell**
+> for a 4-cell protocol row — so all five protocol modules contributed
+> exactly zero claims while still counting as scanned rows, and the sweep
+> read as perfect because it had nothing to check. 130 → 159 on the column
+> fix alone, → 178 with the three new module rows. **A row whose claims
+> cannot be located is not a row that passed.** Residual weakness, unfixed:
+> a protocol row's haystack is its own `.lean` file, so those claims are
+> self-witnessing — the gate confirms the module *names* the ID, never that
+> it proves anything about it.
+>
+> The earlier clean sweep covered **18** families, not 19:
 > its `INV` pattern (`invariant-attribution.py:73`,
 > `I-[A-Za-z]{1,4}(?:[0-9]{1,2}[a-z]?|-[A-Za-z]+)`) matches neither
 > `I-FUSE-1` nor any other `I-FUSE-n`, so unit 24's claims are reported as
@@ -155,8 +207,8 @@
 >
 > **Current sources of truth**: root `CLAUDE.md` (counts and phase),
 > `specs/implementation/enforcement-parity.md` (the programme, its
-> decisions and progress), `specs/escalations/` (**22 files** as of
-> 2026-12-13; `ls specs/escalations/*.md | wc -l`).
+> decisions and progress), `specs/escalations/` (**27 files, 15 open** as of
+> 2026-12-15; `ls specs/escalations/*.md | wc -l`; open = no closed or superseded status line).
 
 **Checkpoint**: 2026-04-26 (post-Phase 14 — backup/restore, security
 hardening, slow-suite Raft, end-to-end tracing). **Everything below this
