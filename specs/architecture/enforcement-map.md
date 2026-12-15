@@ -134,13 +134,13 @@ evidence that the kernel decides on the shipped path (step 3).
 | `I-A2` | A | — | `inplace_audit_policy_kernel` | `Kiseki.Theorem.BridgeAuditPolicyKernel.bridge_I_A2` | — | — | PROVEN-ONLY | Conditional bridge: the export is the filter the kernel decides, every record carrying a tenant. Finding: the row's "+ relevant system events" is neither in `I_A2` nor done by the kernel, which drops every tenantless event. Caller binding (step 3) not done. |
 | `I-A3` | A | — | — | — | — | — | UNCHECKED | Phase 24 step 2 dropped `inplace_audit_policy_kernel`'s claim: `I_A3` is plaintext confinement of audit artifacts, and the kernel decides tenancy, not content. |
 | `I-A6` | A | — | — | — | — | — | UNCHECKED | |
-| `I-A7` | A | — | — | — | — | — | UNCHECKED | |
+| `I-A7` | A | — | — | — | — | — | UNCHECKED | G40e (2026-12-15): `I_A7` gained a fifth conjunct, `WindowedRecorded E .replicationBlocked`, so ADR-057 R2's sampling meets the lemma. A falsifier must cover both the per-event classes and the window. |
 | `I-T4c` | A | — | — | — | — | — | UNCHECKED | |
 | `I-D2` | A | — | — | — | — | — | UNCHECKED | Step 2 dropped `inplace_crush_placement_kernel`'s claim: the row and `I_D2` (`Recorded E .device`) require device transitions to be audited; the kernel validates transitions and records nothing. |
 | `I-N6` | A | — | — | — | — | — | UNCHECKED | |
 | `I-NG7` | A | — | — | — | — | — | UNCHECKED | |
-| `I-NG23` | A | — | — | — | — | — | UNCHECKED | |
-| `I-WA8` | A | — | `inplace_advisory_telemetry_budget_kernel` | — | — | — | UNCHECKED | Step 2 blocked on G40a/b (`specs/theorem-gaps.md`): the kernel implements the row's per-second hint batching, which Lean's `I_WA8` and `A_recoverable` do not admit. No bridge until the analyst settles them. |
+| `I-NG23` | A | — | — | — | — | — | UNCHECKED | G40d (2026-12-15): renewals are outside E_sec, so `I_NG23 := Recorded E .lease`. The protocol bridge `bridge_I_NG23` (not counted in this column) is now unconditional. |
+| `I-WA8` | A | — | — | — | — | — | UNCHECKED | Step 2, corrected by G40's second pass: `inplace_advisory_telemetry_budget_kernel` removed from this column, README claim kept. Its `batched_audit_should_emit` decides the row's hint-batching half; hint events are not in the closed E_sec table, so it serves no (A) class. `I_WA8` (route (a) for lifecycle events) needs evidence from the lifecycle audit emitters, none yet. Whether hint events belong in E_sec is G40a, open. |
 <!-- lemma-obligations:end -->
 
 ## Known coverage gaps in *this document*

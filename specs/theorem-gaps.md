@@ -280,12 +280,49 @@ owner was shown; see `implementation/enforcement-parity.md` Phase 23e.
 ### G40 — Phase 24 step 2: what bridging the Anneal units found (2026-12-15)
 
 Found by proving kernel ⇒ lemma bridges
-(`implementation/enforcement-parity.md` Phase 24, step 2 record). **Open:
-the resolution is the analyst's**, because both items change what (A) or
-a lemma says.
+(`implementation/enforcement-parity.md` Phase 24, step 2 record). G40a,
+G40b, G40d and G40e were resolved on 2026-12-15 on the owner's go-ahead,
+after the second pass below. **G40c stays open** for the analyst.
 
 | ID | Where | Defect | Resolution |
 |---|---|---|---|
-| G40a | `I-WA8`, §4 (A) E_sec table, `Cls` | The `I-WA8` row requires one record per advisory lifecycle event, and lets `hint-accepted` / `hint-throttled` be batched or sampled per second. The E_sec table lumps all advisory events under (a), (b). Lean's `I_WA8 := Recorded E .advisory` demands route (a) for every advisory event, and the model has no class for hint events. A spec-conforming batching implementation falsifies the Lean lemma, and `kiseki-advisory`'s `batched_audit_should_emit` kernel is that implementation | **Open.** The shape `I_NG23` already uses would fit: a `Cls.advisoryHint` and `I_WA8 := Recorded E .advisory ∧ RecordedOrAggregated E .advisoryHint`, with the table row split. G40b blocks it from being enough |
-| G40b | §4 (A), `A_recoverable` | The prose of (A) says `e ∈ E_sec ⇒ e is recoverable`, with no time bound. Lean's `A_recoverable` requires recoverability at every `t > t₀`, so by the step after the event. An aggregate written at the end of a batching window (`I-WA8`) or a sampling window (ADR-057 R2, route (b)'s own citation) is written later than that, so route (b) as the specs use it cannot meet the Lean clause | **Open.** Either (A) gains an explicit bound (recoverable from `t₀ + δ_A`, with `δ_A` the batching window), or the spec rules out delayed aggregates and `I-WA8`'s batching sentence and ADR-057 R2 are amended |
+| G40a | `I-WA8`, §4 (A) E_sec table, `Cls` | The `I-WA8` row requires one record per advisory lifecycle event, and lets `hint-accepted` / `hint-throttled` be batched or sampled per second. The E_sec table lumps all advisory events under (a), (b). Lean's `I_WA8 := Recorded E .advisory` demands route (a) for every advisory event, and the model has no class for hint events. A spec-conforming batching implementation falsifies the Lean lemma, and `kiseki-advisory`'s `batched_audit_should_emit` kernel is that implementation | **Resolved 2026-12-15 (owner go-ahead).** Hint events stay outside E_sec. The §4 (A) table's advisory row is now (a) only, a paragraph names hints as outside E_sec deliberately, and the `I-WA8` row says so. `I_WA8` is unchanged (`Recorded E .advisory`). |
+| G40b | §4 (A), `A_recoverable` | The prose of (A) says `e ∈ E_sec ⇒ e is recoverable`, with no time bound. Lean's `A_recoverable` requires recoverability at every `t > t₀`, so by the step after the event. An aggregate written at the end of a batching window (`I-WA8`) or a sampling window (ADR-057 R2, route (b)'s own citation) is written later than that, so route (b) as the specs use it cannot meet the Lean clause | **Resolved 2026-12-15 (owner go-ahead).** Route (b) is windowed. Only a class the table marks windowed may use it, owed from `δ_A` after the event. A window lost to a crash is answered by a gap record, never for a tenant in backpressure mode. Lean: `Cls.windowed`, `Cfg.aggWindow`, `Record.windowGap`, `Exec.windowLost` (a window gap counts only with a crash step between the event and the check), `Exec.due` guarding `A_recoverable` / `A_export`, and `WindowedRecorded` replacing `RecordedOrAggregated`. ADR-057 R2 carries an amendment note. |
 | G40c | `I-A2`, `I_A2` | The `I-A2` row says a tenant's export carries its events "+ relevant system events". `I_A2` states only that every record of the tenant is in the export. "Relevant" is defined nowhere, and `kiseki-audit`'s `include_in_tenant_export` kernel drops every tenantless event | **Open.** Either define "relevant system events" and add the conjunct to `I_A2`, or strike the phrase from the row |
+| G40d | `I-NG23`, §4 (A) E_sec table, `I_NG23`, `Cls.leaseRenewal` | The `I-NG23` row says `RenewLease` "does NOT emit per-event audit"; a renewal only increments the metric `kiseki_native_lease_renewals_total`. A metric is not `𝒜`: it is not append-only, not in the tenant export, and not durable under (D). The E_sec table nevertheless lists "renewals as aggregates" under `I-NG23` with routes (a), (b), and Lean's `I_NG23` requires `RecordedOrAggregated E .leaseRenewal`. The table cites `I-NG23` as the requirement, and `I-NG23` requires no record, so the table misreads its own source | **Resolved 2026-12-15 (owner go-ahead).** Renewals leave E_sec. The table row is "Lease acquire / release", (a); `I_NG23 := Recorded E .lease`; `Cls.leaseRenewal` is removed; the `I-NG23` row says so. `BridgeNativeGatewaySemantics.bridge_I_NG23` loses its no-renewal hypothesis and holds for every native trace. |
+| G40e | `I-A7`, §4 (A) E_sec table, ADR-057 R2 | Found while drafting G40b. `I-A7` (added 2026-12-15 by G34) says "each occurrence" of a policy-enforcement denial is recorded, and Lean's `I_A7` required route (a) for `.policy`. ADR-057 R2 (accepted 2026-12-13) samples `ReplicationBlocked`, which is such a denial, and the table gave the policy row (a), (b). After G40a and G40d, this is route (b)'s only legitimate user | **Resolved 2026-12-15 (owner go-ahead).** The earlier ADR's decision stands. The table splits the row: policy changes and other denials (a); `ReplicationBlocked`, windowed, (a) or (b) within `δ_A`. `Cls.replicationBlocked` is the one windowed class, and `I_A7` gains `WindowedRecorded E .replicationBlocked` as a fifth conjunct. The `I-A7` row says so |
+
+**Second pass on G40a and G40b (2026-12-15).** The first pass framed
+`I-WA8` as blocked on a conflict. Reading the texts again:
+
+- **G40a is not a conflict between the row and Lean.** The `I-WA8` row
+  has two halves.
+  - Lifecycle events, budget breaches and policy-violation rejections
+    get "one audit event per occurrence", which is route (a). Lean's
+    `I_WA8 := Recorded E .advisory` says exactly that.
+  - `hint-accepted` / `hint-throttled` MAY be batched. The E_sec table
+    does not enumerate hint events, and E_sec is closed (D13b), so as
+    written they are outside (A).
+  - The defect is the table's "(a), (b)" on the advisory row. The row
+    it cites allows no (b) for lifecycle events.
+  - `batched_audit_should_emit` decides only the hint half, so it serves
+    no E_sec class. The `I-WA8` obligation row was wrong to call the
+    lemma "blocked": the kernel does not serve the lemma, as for `I-L14`
+    and `I-K10`.
+  - What is open is whether hint events *should* be in E_sec. That is a
+    spec decision.
+- **G40b is not Lean overstating the prose.** §3 asserts (A) "at all
+  times", so `A_recoverable`'s "by every later step" is the faithful
+  reading. The first pass's "the prose has no time bound" was wrong.
+  - Route (b) as specified is therefore met only by an aggregate written
+    at once, which is a per-event record. No windowed aggregate can meet
+    it: not ADR-057 R2's `ReplicationBlocked` aggregate, and not the E_sec
+    table's lease renewals.
+  - **A bound alone does not repair it.** Under F's crashes, an aggregate
+    still in memory when its writer crashes is never written. Its events
+    are then lost, not late.
+  - Any repair must therefore say what happens to an open window on a
+    crash. It must either be durable before the window closes, or be
+    answered on recovery by a gap record naming the class, the tenant
+    and the interval, in route (d)'s shape. Otherwise (A) weakens without
+    saying so.

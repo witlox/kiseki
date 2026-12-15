@@ -4188,9 +4188,12 @@ goes, with the reason in the row's notes.
 - **11 lemmas PROVEN-ONLY on a kernel bridge:** `I-V4`, `I-CS2`, `I-A1`
   (one conjunct), `I-A2`, `I-L4` (three conjuncts), `I-K9`, `I-C2`,
   `I-C2b`, `I-T1`, `I-K15`, `I-CC12`.
-- **2 lemmas left with a unit and no bridge:** `I-K6` (deferred, needs a
-  re-wrap model) and `I-WA8` (blocked on G40).
-- **14 unit–lemma pairs removed** from the column. That count was
+- **1 lemma left with a unit and no bridge:** `I-K6` (deferred, needs a
+  re-wrap model). `I-WA8` was recorded here as "blocked on G40". G40's
+  second pass (`specs/theorem-gaps.md`) showed its kernel decides only
+  hint batching, outside the closed E_sec table, so it serves no (A) class.
+  The unit was removed from the column, which makes 15 pairs below.
+- **14 unit–lemma pairs removed** from the column (15 with `I-WA8`). That count was
   computed from the table's notes; a first draft of this line said 12.
   - Nine of them also lost the README claim: `I-V1`, `I-V2`, `I-V3`,
     `I-A3`, `I-Auth1`, `I-L15`, `I-D2`, plus `key_epoch_dedup`'s
@@ -4246,6 +4249,45 @@ was weaker than it read.
 
 **Also corrected:** `formal-verification.md` said the theorem modules have
 "51 theorems". `REPLAY_DECLS` has 65 `Kiseki.Theorem.*` entries.
+
+### G40 amendments: route (b) windowed, renewals and hints outside E_sec (2026-12-15)
+
+**Decided on the owner's go-ahead.** The text is in `specs/theorem.md` §4
+(A) and `specs/theorem-gaps.md` G40.
+- **G40a.** Advisory hint events stay outside E_sec. The advisory row is
+  route (a) only.
+- **G40d.** Lease renewals leave E_sec. `I_NG23 := Recorded E .lease`,
+  and `Cls.leaseRenewal` is removed.
+- **G40e**, found while drafting. `I-A7` said "each occurrence", while
+  ADR-057 R2 samples `ReplicationBlocked`. The earlier ADR's decision
+  stands: `ReplicationBlocked` becomes the one windowed class, and
+  `I_A7` gains `WindowedRecorded E .replicationBlocked`.
+- **G40b.** Route (b) is owed from `δ_A` after the event, and only for
+  windowed classes. A window lost to a crash yields a gap record (route
+  (d)'s shape), never for a tenant in backpressure mode.
+  - Lean adds `Cls.windowed`, `Cfg.aggWindow` (default 0),
+    `Record.windowGap`, `Exec.windowLost` (a window gap counts only
+    with a crash step between the event and the check), and an `Exec.due` guard on `A_recoverable` and `A_export`.
+  - ADR-057 R2 carries an amendment note, mirrored by `make docs-sync`.
+- **G40c** stays open for the analyst.
+
+**What it bought.** `BridgeNativeGatewaySemantics.bridge_I_NG23` held only
+for traces with no `RenewLease`. It now holds for every native trace,
+because a renewal is no longer an E_sec event.
+
+**What it costs.**
+- (A) is weaker for one class. A `ReplicationBlocked` event is owed only
+  from `δ_A` after it. Its window can be lost to a crash, provided a gap
+  record names the class, tenant and interval, and the tenant is not in
+  backpressure mode.
+- Every other class is owed at once, as before.
+- No witness execution exercises route (b) or the window gap yet. Only
+  the derivation carries them.
+
+**Owed to the code (step 3).** ADR-057 R2's aggregator must do two
+things: write a gap record for a window open at a crash, and keep
+backpressure tenants' windows durable, or record their denials per event.
+Neither was checked.
 
 **Checks run for this batch (commit `416c21c1`).**
 - `make verify-lean` passed with `BridgeViewPinKernel` registered: 24/24 units, 135 declarations, 0 `sorryAx`, nanoda replay passed.
