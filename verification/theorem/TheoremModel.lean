@@ -230,7 +230,11 @@ structure Read where
   surface : Surface
   /-- The perspective sequence the client presents, if any (ADR-014). -/
   presented : Option Nat
-  /-- `max(view preference, compliance floor)` (`I-K9`, `I-CS2`). -/
+  /-- The view descriptor's staleness preference (`I-CS2`). -/
+  pref : Nat
+  /-- The compliance floor on staleness for the data read (`I-K9`). -/
+  compFloor : Nat
+  /-- The staleness bound the system applied to this read. -/
   bound : Nat
   answer : Answer
 
@@ -259,6 +263,11 @@ inductive Label where
   | rotateKey (epoch : Nat)
   | retireEpoch (epoch : Nat)
   | destroyKey (t : TenantId) (id : Nat)
+  /-- Any other security-relevant occurrence (D13b): a lease operation, a
+      tuning change, a device or node transition, an advisory event, a
+      policy change, a cluster-admin access, and so on. The model does not
+      describe what these do, only that they happen and must be audited. -/
+  | emit (id : Nat) (t : TenantId) (c : Cls)
   | crash (g : Group)
   | repair (g : Group)
   | kmsLoss (t : TenantId)
@@ -275,14 +284,17 @@ def Label.events (now : Nat) : Label → List Event
   | .read r => [⟨r.op, r.key.1, .dataPlane, now, none⟩]
   | .destroyKey t id => [⟨id, t, .keyLifecycle, now, none⟩]
   | .retopo retire _ _ id => [⟨id, (retire.headD (0, 0)).1, .topology, now, none⟩]
+  | .emit id t c => [⟨id, t, c, now, none⟩]
   | _ => []
 
-/-- Static configuration: replication factor per group, and each tenant's
-    audit mode (`I-A5`: `true` is backpressure). -/
+/-- Static configuration: replication factor per group, each tenant's
+    audit mode (`I-A5`: `true` is backpressure), and the tenant export
+    projection `π_t` of the audit log (D13). -/
 structure Cfg where
   rf : Group → Nat
   rf_pos : ∀ g, 1 ≤ rf g
   backpressure : TenantId → Bool
+  tenantExport : TenantId → List Record → List Record
 
 /-- A majority of a group's voters. -/
 def Cfg.maj (cfg : Cfg) (g : Group) : Nat := cfg.rf g / 2 + 1

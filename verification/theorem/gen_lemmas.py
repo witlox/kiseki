@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Generate TheoremLemmas.lean: each safety lemma the derivation uses, as a
+Prop named after its invariant ID, with the invariant's row quoted verbatim
+from specs/invariants.md as its docstring (Phase 23 rule 3).
+
+The Lean bodies live here; the docstrings are never hand-copied. Run with
+--check to fail when the committed file differs from what this generates
+(a quoted row drifted from invariants.md)."""
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+INV = ROOT / "specs" / "invariants.md"
+OUT = pathlib.Path(__file__).resolve().parent / "TheoremLemmas.lean"
+
+# (ID, Lean name, body). The body follows `def NAME (E : Exec) : Prop :=`.
+LEMMAS = [
+    ("I-X3", "I_X3", """∀ t s, ((E.sys t).shards s).used = true →
+    ((E.sys t).shards s).cstore = ((E.sys t).shards s).kappa"""),
+    ("I-V1", "I_V1", """∀ t, ∀ X ∈ (E.sys t).derived, ((E.sys t).shards X.shard).b ≤ X.w"""),
+    ("I-V2", "I_V2", """(∀ t, ∀ X ∈ (E.sys t).derived,
+    X.w ≤ ((E.sys t).shards X.shard).log.length ∧
+    X.content = ((E.sys t).shards X.shard).viewAt X.w) ∧
+  (∀ t r w v, E.label t = .read r → r.answer = .ok w v →
+    w ≤ ((E.sys t).shards ((E.sys t).map r.key)).log.length ∧
+    v = ((E.sys t).shards ((E.sys t).map r.key)).viewAt w r.key)"""),
+    ("I-L14", "I_L14", """∀ t retire fresh map' i, E.label t = .retopo retire fresh map' i →
+    fresh.length = 1 → (E.sys t).sigma = (E.sys (t + 1)).sigma"""),
+    ("I-L17", "I_L17", """∀ t retire fresh map' i, E.label t = .retopo retire fresh map' i →
+    retire.length = 1 → (E.sys t).sigma = (E.sys (t + 1)).sigma"""),
+    ("I-L15", "I_L15", """(∀ t, (E.sys t).cpLog <+: (E.sys (t + 1)).cpLog) ∧
+  (∀ t, E.cfg.maj .cp ≤ (E.sys t).copies .cp) ∧
+  (∀ t retire fresh map' i, E.label t = .retopo retire fresh map' i →
+    retire.length = 1 ∨ fresh.length = 1)"""),
+    ("I-L16", "I_L16", """(∀ t s, (((E.sys t).shards s).log.map Delta.idem).Nodup) ∧
+  (∀ t s, E.label t = .incorporate s →
+    (((E.sys (t + 1)).shards s).log.drop ((E.sys t).shards s).log.length).Pairwise
+      (fun a b => a.persp ≤ b.persp)) ∧
+  (∀ t s, ((E.sys t).shards s).retired = true → ((E.sys t).shards s).intents = [])"""),
+    ("I-L3", "I_L3", """∀ t s, ((E.sys t).shards s).log <+: ((E.sys (t + 1)).shards s).log"""),
+    ("I-L1", "I_L1", """∀ t s, ∀ r ∈ ((E.sys t).shards s).replicas, ∀ r' ∈ ((E.sys t).shards s).replicas,
+    r <+: r' ∨ r' <+: r"""),
+    ("I-CS1", "I_CS1", """(∀ t s d, E.ack t s d → ∃ s',
+    d.idem ∈ (((E.sys (t + 1)).shards s').log ++ ((E.sys (t + 1)).shards s').intents).map
+      Delta.idem) ∧
+  (∀ t r w v, E.label t = .read r → r.answer = .ok w v → r.surface = .posix →
+    ∀ t₀, t₀ < t → ∀ s₀ d, E.label t₀ = .ackSync s₀ d →
+      (E.sys t).map d.key = (E.sys t).map r.key →
+        (E.sys t).covers ((E.sys t).map r.key) w d.idem)"""),
+    ("I-L2", "I_L2", """∀ t s i, i ∈ ((E.sys t).shards s).intents.map Delta.idem →
+    i ∈ (((E.sys (t + 1)).shards s).log ++ ((E.sys (t + 1)).shards s).intents).map Delta.idem"""),
+    ("I-L5", "I_L5", """(∀ c, ((E.sys 0).refsLive c ∨ (E.sys 0).refsIntent c) → (E.sys 0).durable c = true) ∧
+  (∀ t c, ((E.sys (t + 1)).refsLive c ∨ (E.sys (t + 1)).refsIntent c) →
+    ((E.sys t).refsLive c ∨ (E.sys t).refsIntent c) ∨ (E.sys (t + 1)).durable c = true)"""),
+    ("I-C2", "I_C2", """∀ t c, (E.sys t).durable c = true → (E.sys (t + 1)).durable c = false →
+    ¬ (E.sys t).refsCurrent c ∧ ¬ (E.sys t).refsIntent c"""),
+    ("I-C2b", "I_C2b", """∀ t c, (E.sys t).durable c = true → (E.sys (t + 1)).durable c = false →
+    c ∉ (E.sys t).holds"""),
+    ("I-V4", "I_V4", """∀ t c, (E.sys t).durable c = true → (E.sys (t + 1)).durable c = false →
+    ¬ (E.sys t).refsLive c"""),
+    ("I-K6", "I_K6", """∀ t s, ∀ d ∈ ((E.sys t).shards s).log ++ ((E.sys t).shards s).intents,
+    (E.sys t).tenantKey d.key.1 = .live → d.epoch ∈ (E.sys t).sysKeys"""),
+    ("I-N3", "I_N3", """∀ t s, ((E.sys t).shards s).used = true → ((E.sys t).shards s).retired = false →
+    E.cfg.maj (.shard s) ≤ (E.sys t).copies (.shard s) ∧ ((E.sys t).shards s).transferable = true"""),
+    ("I-V3", "I_V3", """∀ t r w v, E.label t = .read r → r.answer = .ok w v → r.surface = .posix →
+    ∀ t₀, t₀ < t → ∀ s₀ d, E.label t₀ = .ackIntent s₀ d → d.client = r.client →
+      (E.sys t).map d.key = (E.sys t).map r.key →
+        (E.sys t).covers ((E.sys t).map r.key) w d.idem"""),
+    ("I-CS2", "I_CS2", """∀ t r w v, E.label t = .read r → r.answer = .ok w v → r.surface = .object →
+    ∀ i, i < ((E.sys (t - r.bound)).shards ((E.sys t).map r.key)).log.length → i < w"""),
+    ("I-K9", "I_K9", """∀ t r, E.label t = .read r → r.bound ≤ max r.pref r.compFloor"""),
+    ("I-V5", "I_V5", """∀ t r w v, E.label t = .read r → r.answer = .ok w v → r.surface = .object →
+    ∀ p, r.presented = some p → ∀ t₀, t₀ < t → ∀ s₀ d, E.ack t₀ s₀ d →
+      d.client = r.client → d.persp ≤ p → (E.sys t).map d.key = (E.sys t).map r.key →
+      (E.sys t).covers ((E.sys t).map r.key) w d.idem"""),
+    ("I-L4", "I_L4", """∀ t s, ((E.sys t).shards s).b < ((E.sys (t + 1)).shards s).b →
+    (∀ X ∈ (E.sys (t + 1)).derived, X.shard = s →
+        ((E.sys (t + 1)).shards s).b ≤ X.w) ∧
+    (∀ p ∈ (E.sys (t + 1)).pins, p.shard = s → (E.sys (t + 1)).now < p.expiry →
+        ((E.sys (t + 1)).shards s).b ≤ p.w) ∧
+    ((E.sys (t + 1)).shards s).b ≤ ((E.sys (t + 1)).shards s).auditW ∧
+    E.cfg.maj (.shard s) ≤ (E.sys (t + 1)).copies (.shard s) ∧
+    ((E.sys (t + 1)).shards s).transferable = true"""),
+    ("I-A1", "I_A1", """∀ t, (E.sys t).audit <+: (E.sys (t + 1)).audit ∧
+    E.cfg.maj .audit ≤ (E.sys t).copies .audit"""),
+    ("I-A2", "I_A2", """∀ ten (recs : List Record) r, r ∈ recs → r.tenant = ten →
+    r ∈ E.cfg.tenantExport ten recs"""),
+    ("I-NG7", "I_NG7", """Recorded E .dataPlane"""),
+    ("I-NG23", "I_NG23", """Recorded E .lease"""),
+    ("I-A6", "I_A6", """Recorded E .tuning"""),
+    ("I-T4c", "I_T4c", """Recorded E .adminPoolModification"""),
+    ("I-D2", "I_D2", """Recorded E .device"""),
+    ("I-N6", "I_N6", """Recorded E .node"""),
+    ("I-WA8", "I_WA8", """Recorded E .advisory"""),
+    ("I-A7", "I_A7", """Recorded E .keyLifecycle ∧ Recorded E .policy ∧ Recorded E .adminAccess ∧
+  Recorded E .topology"""),
+]
+
+HEADER = '''/-
+  GENERATED by gen_lemmas.py — do not edit by hand.
+
+  Phase 23b: the safety lemmas the derivation of (T)(O)(D)(R)(I)(A) uses,
+  each a `Prop` over an execution, named after its invariant ID, with the
+  invariant's row quoted verbatim from `specs/invariants.md`. They are
+  hypotheses, never axioms: `TheoremDerivation.lean` takes each as an
+  explicit argument of the clause it proves, and the unused-variable linter
+  (`-DwarningAsError=true`) rejects any argument a proof does not use.
+
+  A lemma is the row's reading in the abstract model. Where a clause line is
+  temporal the lemma is the per-step fact and the derivation does the
+  induction; where the line is a state predicate the lemma states it.
+-/
+import TheoremClauses
+
+namespace Kiseki.Theorem
+
+/-- Every event of class `c` is recorded, route (a), by the step that
+    produces it. -/
+def Recorded (E : Exec) (c : Cls) : Prop :=
+  ∀ t, ∀ e ∈ E.eventsAt t, e.cls = c →
+    Record.single e.id e.tenant e.cls ∈ (E.sys (t + 1)).audit
+'''
+
+
+def rows():
+    out = {}
+    for line in INV.read_text().splitlines():
+        m = re.match(r"^\| *(I-[A-Za-z0-9.-]+) *\| (.*) \| ([^|]*) \|$", line)
+        if m:
+            out[m.group(1)] = m.group(2).strip()
+    return out
+
+
+def generate():
+    r = rows()
+    parts = [HEADER]
+    for iid, name, body in LEMMAS:
+        if iid not in r:
+            raise SystemExit(f"gen_lemmas: {iid} has no row in specs/invariants.md")
+        text = r[iid]
+        if "-/" in text or "/-" in text:
+            raise SystemExit(f"gen_lemmas: {iid}'s row contains a Lean comment delimiter")
+        parts.append(f"/-- **{iid}**: {text} -/\ndef {name} (E : Exec) : Prop :=\n  {body}\n")
+    parts.append("end Kiseki.Theorem\n")
+    return "\n".join(parts)
+
+
+if __name__ == "__main__":
+    text = generate()
+    if "--check" in sys.argv:
+        if not OUT.exists() or OUT.read_text() != text:
+            raise SystemExit("gen_lemmas: TheoremLemmas.lean is stale against "
+                             "specs/invariants.md; run verification/theorem/gen_lemmas.py")
+        print(f"gen_lemmas: OK — {len(LEMMAS)} lemmas quote their rows verbatim")
+    else:
+        OUT.write_text(text)
+        print(f"gen_lemmas: wrote {len(LEMMAS)} lemmas")

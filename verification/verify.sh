@@ -260,6 +260,9 @@ THEOREM_MODULES=(
   TheoremPreservation
   TheoremSatisfiable
   TheoremWitness
+  TheoremLemmas
+  TheoremDerivation
+  TheoremRefLemmas
   TheoremAll
 )
 
@@ -364,6 +367,8 @@ REPLAY_DECLS=(
   Kiseki.Protocols.all_protocols_verified
   Kiseki.Theorem.reference_satisfies
   Kiseki.Theorem.witness
+  Kiseki.Theorem.safety_from_lemmas
+  Kiseki.Theorem.reference_lemmas
 )
 PROTOCOL_DECLS=()
 THEOREM_DECLS=()

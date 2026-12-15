@@ -123,7 +123,7 @@ def Sys.retopo (cfg : Cfg) (S : Sys) (retire fresh : List ShardId)
     audit := S.audit ++ [.single id (retire.headD (0, 0)).1 .topology] }
 
 def enabled (cfg : Cfg) (S : Sys) : Label → Prop
-  | .noop | .tick | .writeChunk _ | .rotateKey _ | .destroyKey _ _ => True
+  | .noop | .tick | .writeChunk _ | .rotateKey _ | .destroyKey _ _ | .emit _ _ _ => True
   | .crash _ | .repair _ | .kmsLoss _ | .loseChunk _ => True
   | .ackIntent s d => S.writable s d
   | .ackSync s d => S.writable s d ∧ (S.shards s).intents = []
@@ -142,13 +142,14 @@ def enabled (cfg : Cfg) (S : Sys) : Label → Prop
   | .pin s _ => (S.shards s).used = true ∧ (S.shards s).retired = false
   | .gc c => ¬ S.refsLive c ∧ ¬ S.refsIntent c ∧ c ∉ S.holds
   | .retopo retire fresh map' _ =>
+      (retire.length = 1 ∨ fresh.length = 1) ∧
       (∀ s ∈ retire, (S.shards s).used = true ∧ (S.shards s).retired = false ∧
         (S.shards s).intents = []) ∧
       (∀ s ∈ fresh, (S.shards s).used = false) ∧
       (∀ k, map' k = S.map k ∨ (S.map k ∈ retire ∧ map' k ∈ fresh)) ∧
       (∀ k, S.map k ∈ retire → map' k ∈ fresh) ∧
       (∀ k, (map' k).1 = k.1)
-  | .read r => r.answer = refAnswer S r
+  | .read r => r.answer = refAnswer S r ∧ r.bound ≤ max r.pref r.compFloor
   | .retireEpoch e => ∀ s, ∀ d ∈ (S.shards s).log ++ (S.shards s).intents, d.epoch ≠ e
 
 def rstep (cfg : Cfg) (S : Sys) : Label → Sys
@@ -188,6 +189,7 @@ def rstep (cfg : Cfg) (S : Sys) : Label → Sys
   | .gc c => { S with durable := fun x => if x = c then false else S.durable x }
   | .retopo retire fresh map' id => S.retopo cfg retire fresh map' id
   | .read r => { S with audit := S.audit ++ [.single r.op r.key.1 .dataPlane] }
+  | .emit id t c => { S with audit := S.audit ++ [.single id t c] }
   | .rotateKey e => { S with sysKeys := S.sysKeys ++ [e] }
   | .retireEpoch e => { S with sysKeys := S.sysKeys.filter (fun x => x != e) }
   | .destroyKey t id =>

@@ -17,12 +17,14 @@ def cfgW : Cfg where
   rf := fun _ => 3
   rf_pos := fun _ => by decide
   backpressure := fun _ => false
+  tenantExport := exportFor
 
 def d1 : Delta :=
   { idem := 1, key := (0, 1), client := 1, persp := 1, epoch := 0, refs := [7], tomb := false }
 
 def r1 : Read :=
-  { op := 100, key := (0, 1), client := 1, surface := .posix, presented := none, bound := 0,
+  { op := 100, key := (0, 1), client := 1, surface := .posix, presented := none,
+    pref := 0, compFloor := 0, bound := 0,
     answer := .ok 1 (some d1) }
 
 /-- Split tenant 0's namespace at name 5. -/
@@ -62,7 +64,7 @@ theorem enabled_W : ∀ t, enabled cfgW (sysW t) (labelW t) := by
       subst hc; rfl
     · exact List.mem_singleton_self _
   | 2 => exact ⟨Nat.le_refl _, Nat.zero_le _⟩
-  | 3 => show r1.answer = refAnswer (sysW 3) r1; rfl
+  | 3 => exact ⟨show r1.answer = refAnswer (sysW 3) r1 from rfl, Nat.le_refl _⟩
   | 4 =>
     refine ⟨rfl, Nat.zero_le _, by decide, by decide, ⟨?_, ?_⟩, by decide, rfl, rfl⟩
     · intro X hX; cases hX
@@ -70,7 +72,7 @@ theorem enabled_W : ∀ t, enabled cfgW (sysW t) (labelW t) := by
   | 5 => exact ⟨rfl, rfl⟩
   | 6 =>
     have hm := map_before_split 6 (Nat.le_refl 6)
-    refine ⟨?_, ?_, ?_, ?_, ?_⟩
+    refine ⟨Or.inl rfl, ?_, ?_, ?_, ?_, ?_⟩
     · intro s hs
       simp only [List.mem_singleton] at hs
       subst hs; exact ⟨rfl, rfl, rfl⟩
@@ -125,7 +127,7 @@ theorem witness :
       (∃ t s e, E.label t = .pin s e) ∧
       (∃ t, (E.label t).isRetopo = true) ∧
       (∃ t ten i, E.label t = .destroyKey ten i) :=
-  ⟨execW, reference_W, inF_W, reference_satisfies reference_W inF_W,
+  ⟨execW, reference_W, inF_W, reference_satisfies reference_W inF_W rfl,
     ⟨1, (0, 0), d1, Or.inr rfl⟩,
     ⟨3, r1, 1, some d1, rfl, rfl⟩,
     ⟨4, (0, 0), by decide⟩,

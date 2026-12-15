@@ -640,6 +640,7 @@ theorem inv_step {cfg : Cfg} {S : Sys} {l : Label} (h : Inv cfg S) (he : enabled
       · exact he.2.1 hc
     · exact h.chunks c' hc
   | read r => exact inv_frame h rfl rfl rfl rfl (Nat.le_refl _) h.chunks h.copies h.keys
+  | emit i t c => exact inv_frame h rfl rfl rfl rfl (Nat.le_refl _) h.chunks h.copies h.keys
   | ackIntent s d =>
     dsimp only [rstep]
     split
@@ -793,7 +794,7 @@ theorem inv_step {cfg : Cfg} {S : Sys} {l : Label} (h : Inv cfg S) (he : enabled
         · rw [List.mem_singleton] at hp; subst hp
           exact Or.inl ⟨hps ▸ hu, hps ▸ hr, by rw [← hpw, ← hps]⟩
   | retopo retire fresh map' i =>
-    obtain ⟨hR, hF, hM, hC, hT⟩ := he
+    obtain ⟨_, hR, hF, hM, hC, hT⟩ := he
     exact inv_retopo h ⟨hR, hF, hM, hC, hT⟩
 
 end Kiseki.Theorem

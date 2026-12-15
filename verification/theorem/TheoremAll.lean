@@ -5,6 +5,9 @@
   `Kiseki.Theorem.*` entries of `REPLAY_DECLS`.
 -/
 import TheoremWitness
+import TheoremRefLemmas
 
 #print axioms Kiseki.Theorem.reference_satisfies
 #print axioms Kiseki.Theorem.witness
+#print axioms Kiseki.Theorem.safety_from_lemmas
+#print axioms Kiseki.Theorem.reference_lemmas

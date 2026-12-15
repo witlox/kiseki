@@ -247,5 +247,32 @@ def main() -> int:
     return rc
 
 
+def coverage() -> int:
+    """Print the per-invariant attribution figure: how many catalogue IDs some
+    `.lean` file under `verification/` names.
+
+    `verification/theorem/` is excluded by rule (Phase 23b): its lemma files
+    name an ID as a *hypothesis* of a clause proof, which assumes the
+    invariant rather than proving it. Counting those would let the figure
+    rise by writing the assumption down."""
+    root = REPO
+    ids = [m.group(1) for line in (root / "specs" / "invariants.md").read_text().splitlines()
+           for m in [re.match(r"^\| *(I-[A-Za-z0-9.-]+) *\|", line)] if m]
+    theorem_dir = root / "verification" / "theorem"
+    text = "\n".join(
+        f.read_text(errors="ignore")
+        for f in (root / "verification").rglob("*.lean")
+        if theorem_dir not in f.parents and ".lake" not in f.parts)
+    named = [i for i in ids
+             if re.search(r"(?<![A-Za-z0-9-])" + re.escape(i) + r"(?![0-9A-Za-z]|\.[0-9])", text)]
+    print(f"invariant coverage: {len(named)} of {len(ids)} invariants are named by some "
+          f".lean file outside verification/theorem/ (attribution, not proof depth)")
+    if "--report" in sys.argv:
+        for i in ids:
+            if i not in named:
+                print(f"  not named: {i}")
+    return 0
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(coverage() if "--coverage" in sys.argv else main())

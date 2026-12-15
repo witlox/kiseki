@@ -111,7 +111,7 @@ def floorOK (E : Exec) (t : Nat) (r : Read) (s : ShardId) (w : Nat) : Prop :=
           E.label t₀ = .ackSync s₀ d) →
         (E.sys t).map d.key = s → (E.sys t).covers s w d.idem
   | .object =>
-      (∀ i, i < ((E.sys (t - r.bound)).shards s).log.length → i < w) ∧
+      (∀ i, i < ((E.sys (t - max r.pref r.compFloor)).shards s).log.length → i < w) ∧
       (∀ p, r.presented = some p → ∀ t₀, t₀ < t → ∀ s₀ d, E.ack t₀ s₀ d →
         d.client = r.client → d.persp ≤ p → (E.sys t).map d.key = s →
         (E.sys t).covers s w d.idem)
@@ -177,7 +177,7 @@ def A_appendOnly (E : Exec) : Prop :=
 -- spec: π_t(𝒜) is complete for t
 def A_export (E : Exec) : Prop :=
   ∀ t₀ t, t₀ < t → ∀ e ∈ E.eventsAt t₀,
-    recoverableFrom (exportFor e.tenant (E.sys t).audit) (E.sys t) E.cfg.backpressure e
+    recoverableFrom (E.cfg.tenantExport e.tenant (E.sys t).audit) (E.sys t) E.cfg.backpressure e
 
 -- spec-deferred: π_adm(𝒜) reveals nothing (N) forbids
 
