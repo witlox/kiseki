@@ -268,6 +268,8 @@ THEOREM_MODULES=(
   BridgeTopologyDrainAndMerge
   BridgeSlabCompactorTiering
   BridgeNativeGatewaySemantics
+  BridgeViewPinKernel
+  BridgeAuditPolicyKernel
   TheoremCrypto
   TheoremNLemmas
   TheoremNDerivation
@@ -403,6 +405,10 @@ REPLAY_DECLS=(
   Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_A7_policy
   Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_NG7
   Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_NG23
+  Kiseki.Theorem.BridgeViewPinKernel.bridge_I_V4
+  Kiseki.Theorem.BridgeViewPinKernel.bridge_I_CS2
+  Kiseki.Theorem.BridgeAuditPolicyKernel.bridge_I_A1_append_only
+  Kiseki.Theorem.BridgeAuditPolicyKernel.bridge_I_A2
   Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_K1
   Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_L7
   Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_K2

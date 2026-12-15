@@ -163,6 +163,8 @@ jobs:
         run: python3 verification/lemma-index.py
       - name: Check every safety lemma has an obligation row, and no verdict exceeds its evidence
         run: python3 verification/lemma-obligations.py
+      - name: Check restated kernel predicates match their Anneal unit specs byte for byte
+        run: python3 verification/kernel-bridge-sync.py
 
   # Third toolchain-free gate, and the one that fails fastest on the most
   # common mistake in the enforcement-parity work: an Anneal unit compiles

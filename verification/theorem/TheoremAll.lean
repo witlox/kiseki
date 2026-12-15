@@ -18,6 +18,8 @@ import BridgeCompositionOverlayAndCache
 import BridgeTopologyDrainAndMerge
 import BridgeSlabCompactorTiering
 import BridgeNativeGatewaySemantics
+import BridgeViewPinKernel
+import BridgeAuditPolicyKernel
 
 #print axioms Kiseki.Theorem.reference_satisfies
 #print axioms Kiseki.Theorem.witness
@@ -63,6 +65,10 @@ import BridgeNativeGatewaySemantics
 #print axioms Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_A7_policy
 #print axioms Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_NG7
 #print axioms Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_NG23
+#print axioms Kiseki.Theorem.BridgeViewPinKernel.bridge_I_V4
+#print axioms Kiseki.Theorem.BridgeViewPinKernel.bridge_I_CS2
+#print axioms Kiseki.Theorem.BridgeAuditPolicyKernel.bridge_I_A1_append_only
+#print axioms Kiseki.Theorem.BridgeAuditPolicyKernel.bridge_I_A2
 
 -- Phase 23c bridges: the two modules Phase 23b left waiting for (N).
 #print axioms Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_K1

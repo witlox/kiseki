@@ -97,7 +97,7 @@ evidence that the kernel decides on the shipped path (step 3).
 | lemma | clause | enforcement point | Anneal unit | kernel ⇒ lemma bridge | caller evidence | mutant | verdict | notes |
 |---|---|---|---|---|---|---|---|---|
 | `I-X3` | T | — | — | — | — | — | UNCHECKED | |
-| `I-V1` | T | — | `inplace_view_pin_kernel` | — | — | — | UNCHECKED | |
+| `I-V1` | T | — | — | — | — | — | UNCHECKED | Phase 24 step 2 dropped `inplace_view_pin_kernel`'s claim: `I_V1` is "a derived view's watermark is at or above its shard's GC boundary", and the kernel's view state machine never mentions the boundary (`verification/theorem/BridgeViewPinKernel.lean`). |
 | `I-L14` | T | — | `inplace_split_merge_kernel` | — | — | — | UNCHECKED | |
 | `I-L17` | T | — | — | — | — | — | UNCHECKED | |
 | `I-L1` | O | — | — | — | — | — | UNCHECKED | |
@@ -110,15 +110,15 @@ evidence that the kernel decides on the shipped path (step 3).
 | `I-K6` | D | — | `inplace_key_epoch_dedup_kernel` | — | — | — | UNCHECKED | |
 | `I-K21` | D | — | — | — | — | — | UNCHECKED | |
 | `I-N3` | D | — | `inplace_node_drain_kernel` | — | — | — | UNCHECKED | |
-| `I-V2` | R | — | `inplace_view_pin_kernel` | — | — | — | UNCHECKED | |
-| `I-V3` | R | — | `inplace_view_pin_kernel` | — | — | — | UNCHECKED | |
+| `I-V2` | R | — | — | — | — | — | UNCHECKED | Phase 24 step 2 narrowed `inplace_view_pin_kernel`: its watermark kernel keeps `w` within the log and monotone (`watermark_within_log`) but says nothing about view content, `I_V2`'s other half, so the claim was dropped. |
+| `I-V3` | R | — | — | — | — | — | UNCHECKED | Phase 24 step 2 dropped `inplace_view_pin_kernel`'s claim: `I_V3` is POSIX read-your-writes, and the kernel function the claim cited is the staleness bound, which is `I-CS2`'s. |
 | `I-V5` | R | — | — | — | — | — | UNCHECKED | |
-| `I-CS2` | R | — | `inplace_tenant_policy_kernel`, `inplace_view_pin_kernel` | — | — | — | UNCHECKED | |
+| `I-CS2` | R | — | `inplace_tenant_policy_kernel`, `inplace_view_pin_kernel` | `Kiseki.Theorem.BridgeViewPinKernel.bridge_I_CS2` | — | — | PROVEN-ONLY | Conditional bridge: given `I_L3` and that an object read is served by a view caught up to its log at an instant the staleness kernel accepts. Caller binding (step 3) not done. |
 | `I-K9` | R | — | `inplace_tenant_policy_kernel`, `inplace_view_pin_kernel` | — | — | — | UNCHECKED | |
 | `I-L4` | I | — | `inplace_log_shard_kernel`, `inplace_view_pin_kernel` | — | — | — | UNCHECKED | |
 | `I-C2` | I | — | `inplace_tenant_policy_kernel` | — | — | — | UNCHECKED | |
 | `I-C2b` | I | — | `inplace_key_epoch_dedup_kernel`, `inplace_tenant_policy_kernel` | — | — | — | UNCHECKED | |
-| `I-V4` | I | — | `inplace_view_pin_kernel` | — | — | — | UNCHECKED | |
+| `I-V4` | I | — | `inplace_view_pin_kernel` | `Kiseki.Theorem.BridgeViewPinKernel.bridge_I_V4` | — | — | PROVEN-ONLY | Conditional bridge: the kernel's expiry decision is exactly the model's pin liveness; given that GC drops a chunk only when the kernel calls every referencing pin expired and no current state references it. Caller binding (step 3) not done. |
 | `I-T1` | N | — | `inplace_tenant_policy_kernel` | — | — | — | UNCHECKED | |
 | `I-T3` | N | — | — | — | — | — | UNCHECKED | |
 | `I-K1` | N | `crates/kiseki-crypto/src/envelope.rs::seal_envelope` | — | — | gateway seals before every chunk write: `crates/kiseki-gateway/src/mem_gateway.rs:2939` (write), `crates/kiseki-gateway/src/mem_gateway.rs:1245` (multipart part); every persistence path takes `Envelope` (`crates/kiseki-chunk/src/store.rs:111`) | killed (2026-12-15) | WIRED | ENFORCED needs an Anneal unit and a bridge; none exists for I-K1. `Envelope`'s fields are `pub` (`crates/kiseki-crypto/src/envelope.rs:22`), so a path that builds one around plaintext is not excluded by type. The scenario covers the single-node S3 write path, not ADR-048 slab tiering. |
@@ -127,12 +127,12 @@ evidence that the kernel decides on the shipped path (step 3).
 | `I-K10` | N | — | `inplace_key_epoch_dedup_kernel` | — | — | — | UNCHECKED | |
 | `I-K15` | N | — | `inplace_key_epoch_dedup_kernel`, `inplace_tenant_policy_kernel` | — | — | — | UNCHECKED | |
 | `I-L7` | N | — | — | — | — | — | UNCHECKED | |
-| `I-Auth1` | N | — | `inplace_spiffe_san_kernel` | — | — | — | UNCHECKED | |
-| `I-WA5` | N | — | `inplace_advisory_telemetry_budget_kernel` | — | — | — | UNCHECKED | |
+| `I-Auth1` | N | — | — | — | — | — | UNCHECKED | Phase 24 step 2 dropped `inplace_spiffe_san_kernel`'s claim: `I_Auth1` is confinement of edge (wire) artifacts, and the kernel checks that a SAN's trust domain and path are non-empty, which constrains no term on the wire. The revocation sentence of the row is unbuilt (step 6). |
+| `I-WA5` | N | — | — | — | — | — | UNCHECKED | Step 2: `inplace_advisory_telemetry_budget_kernel` removed from this column. Its k-anonymity floor and fixed response sizes serve the row's anti-inference sentences, which the symbolic `I_WA5` (plaintext confinement) does not model, so it supports the row and not the lemma; the README claim stays. `BridgeAdvisoryIsolation.bridge_WA5` (Phase 23c) proves `I_WA5` from the protocol module, not from a kernel, so it does not fill this table's bridge column. |
 | `I-CC12` | N | — | `inplace_client_cache_kernel` | — | — | — | UNCHECKED | |
-| `I-A1` | A | — | `inplace_audit_policy_kernel` | — | — | — | UNCHECKED | |
-| `I-A2` | A | — | `inplace_audit_policy_kernel` | — | — | — | UNCHECKED | |
-| `I-A3` | A | — | `inplace_audit_policy_kernel` | — | — | — | UNCHECKED | |
+| `I-A1` | A | — | `inplace_audit_policy_kernel` | `Kiseki.Theorem.BridgeAuditPolicyKernel.bridge_I_A1_append_only` | — | — | PROVEN-ONLY | One conjunct only: append-only, through a sequence-keyed store, below `u64::MAX` (the kernel saturates and reuses the tip there, `saturation_reuses_tip`). The quorum-durability conjunct is not the kernel's and is unbridged. Caller binding (step 3) not done. |
+| `I-A2` | A | — | `inplace_audit_policy_kernel` | `Kiseki.Theorem.BridgeAuditPolicyKernel.bridge_I_A2` | — | — | PROVEN-ONLY | Conditional bridge: the export is the filter the kernel decides, every record carrying a tenant. Finding: the row's "+ relevant system events" is neither in `I_A2` nor done by the kernel, which drops every tenantless event. Caller binding (step 3) not done. |
+| `I-A3` | A | — | — | — | — | — | UNCHECKED | Phase 24 step 2 dropped `inplace_audit_policy_kernel`'s claim: `I_A3` is plaintext confinement of audit artifacts, and the kernel decides tenancy, not content. |
 | `I-A6` | A | — | — | — | — | — | UNCHECKED | |
 | `I-A7` | A | — | — | — | — | — | UNCHECKED | |
 | `I-T4c` | A | — | — | — | — | — | UNCHECKED | |
@@ -140,7 +140,7 @@ evidence that the kernel decides on the shipped path (step 3).
 | `I-N6` | A | — | — | — | — | — | UNCHECKED | |
 | `I-NG7` | A | — | — | — | — | — | UNCHECKED | |
 | `I-NG23` | A | — | — | — | — | — | UNCHECKED | |
-| `I-WA8` | A | — | `inplace_advisory_telemetry_budget_kernel` | — | — | — | UNCHECKED | |
+| `I-WA8` | A | — | `inplace_advisory_telemetry_budget_kernel` | — | — | — | UNCHECKED | Step 2 blocked on G40a/b (`specs/theorem-gaps.md`): the kernel implements the row's per-second hint batching, which Lean's `I_WA8` and `A_recoverable` do not admit. No bridge until the analyst settles them. |
 <!-- lemma-obligations:end -->
 
 ## Known coverage gaps in *this document*

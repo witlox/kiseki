@@ -336,6 +336,10 @@ lemma-index: ## Gate: specs/theorem.md section 5 says what the derivation's sign
 	@# lemma's docstring still quotes its invariants.md row.
 	python3 verification/lemma-index.py
 
+.PHONY: kernel-bridge-sync
+kernel-bridge-sync: ## Restated kernel predicates in verification/theorem/ match their Anneal unit specs (Phase 24)
+	python3 verification/kernel-bridge-sync.py
+
 .PHONY: lemma-obligations
 lemma-obligations: ## Gate: one evidence row per safety lemma, no verdict above its evidence (Phase 24)
 	@# specs/architecture/enforcement-map.md's lemma-obligations section
@@ -354,7 +358,7 @@ adr-impl-refs: ## Gate: ADRs must not cite implementation that does not exist
 	@# baselined entry that no longer misses also fails.
 	python3 verification/adr-impl-refs.py
 
-check: rust-fmt-check rust-clippy test-fast arch-check kernel-coverage invariant-attribution unit-source-integrity unbound-steps self-witnessing-steps adr-impl-refs adr-mirror theorem-sync lemma-index lemma-obligations ## Pre-commit (Tier 1 + lint + arch + kernel reachability + proof-claim honesty + proof-source integrity + BDD step reachability)
+check: rust-fmt-check rust-clippy test-fast arch-check kernel-coverage invariant-attribution unit-source-integrity unbound-steps self-witnessing-steps adr-impl-refs adr-mirror theorem-sync lemma-index lemma-obligations kernel-bridge-sync ## Pre-commit (Tier 1 + lint + arch + kernel reachability + proof-claim honesty + proof-source integrity + BDD step reachability)
 
 verify: check ## Alias for `check` — the pre-commit standard
 
