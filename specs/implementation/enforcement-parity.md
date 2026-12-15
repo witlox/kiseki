@@ -4660,6 +4660,36 @@ written.
     included, can create the shard without the log.
   - A per-node divergence mutant would need the apply hook, which is in
     the owner's WIP file. Not written.
+- **`I-L2`: WIRED with a killed mutant (2026-12-15).**
+  - The leader's committer is held, a write is acknowledged, the leader
+    is killed, and the new leader must serve the write.
+  - Mutant: prune every local intent. Killed (404).
+  - The first baseline failed on a harness slip, not a defect:
+    `ClusterHarness::leader_id` asks node-1, which was the killed leader.
+    The step now asks a surviving node.
+  - New test knob: `POST /admin/test/incorporate/pause/1` (and `/0`).
+- **Step 4 is complete for every WIRED row.**
+  - `I-A1` is ENFORCED.
+  - `I-A2`, `I-X3`, `I-K10`, `I-L1`, `I-L15` and `I-L2` are WIRED with
+    killed mutants, alongside the earlier `I-K1`, `I-K2`, `I-L3`,
+    `I-CS1` and `I-L5`.
+  - `I-L4` is WIRED with a surviving mutant, explained in its row.
+  - `I-C2` moved to UNBUILT (#343).
+  - Not done: the kernel-only probe was run for `I-A2` alone. `I-K1`,
+    `I-K2` and `I-L3` were not re-probed.
+- **Escalations written (2026-12-15).** One file per open issue, each
+  naming its obligation rows (generated from the table), the layer at
+  fault, the failing test owed and the decision owed:
+  `specs/escalations/2026-12-15-{data-plane-master-key-is-a-constant,
+  read-pins-are-not-built, bounded-staleness-views-are-not-configurable,
+  retention-hold-does-not-reach-chunk-deletion,
+  most-audit-event-classes-are-never-recorded, shipped-reads-bypass-views,
+  merge-copies-no-deltas-and-split-is-not-atomic,
+  transport-revocation-and-plaintext, delta-payloads-are-unsealed,
+  telemetry-and-client-shred-detection-not-built, drain-migrates-no-shards,
+  dedup-hit-does-not-raise-the-refcount}.md`. #332 was already covered by
+  `2026-12-15-tenant-kek-wraps-no-secret.md` and
+  `2026-12-15-shred-compliance-kernel-inverts-adr-010.md`.
 - **Build caveat, all step 4 runs.**
   - Servers were built from the working tree, so they carry the owner's
     uncommitted GH #192 WIP (`runtime.rs`, `cluster_control/store.rs`:
