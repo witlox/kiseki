@@ -303,15 +303,15 @@ requires it; the set is closed (D13b).
 |---|---|---|
 | Tenant data-plane operations (S3, NFS, FUSE, native) | `I-NG7` | (a) |
 | Lease acquire / release; renewals as aggregates | `I-NG23` | (a), (b) |
-| Key lifecycle — rotation, destruction / crypto-shred, post-shred cache wipe, provider configuration and migration | `I-K5`, `I-K20`, ADR-057 §1 | (a) |
+| Key lifecycle — rotation, destruction / crypto-shred, post-shred cache wipe, provider configuration and migration | `I-A7` (G34); ADR-057 §1 | (a) |
 | Tuning-parameter changes | `I-A6` | (a) |
 | Cluster-admin modifications to pools holding tenant data, to the affected tenant's shard | `I-T4c` | (a) |
 | Device lifecycle transitions | `I-D2` | (a) |
 | Node lifecycle transitions | `I-N6` | (a) |
 | Advisory lifecycle, budget breaches, policy violations | `I-WA8` | (a), (b) |
-| Policy changes, and policy-enforcement denials | ADR-057 §1 (`PolicyChange`, `ReplicationBlocked`) | (a), (b) |
-| Cluster-admin access to tenant config, logs or data, and the tenant-admin approval that permits it | `I-T4` | (a) |
-| Shard topology changes — split, merge, map updates | ADR-057 R1, `I-A4` | (c), then (a) before the entry is pruned or its shard retired |
+| Policy changes, and policy-enforcement denials | `I-A7` (G34); ADR-057 §1 (`PolicyChange`, `ReplicationBlocked`) | (a), (b) |
+| Cluster-admin access to tenant config, logs or data, and the tenant-admin approval that permits it | `I-A7` (G34) | (a) |
+| Shard topology changes — split, merge, map updates | `I-A7` (G34); ADR-057 R1 | (c), then (a) before the entry is pruned or its shard retired |
 
 This resolves the catalogue's long-deferred "audit event enumeration"
 item. It is a **spec** enumeration; which of these the code emits is
@@ -342,28 +342,53 @@ lemmas. Obligations (Π) are policy — thresholds, placement, quotas,
 resource management, deployment shape — whose only correctness condition
 is that they falsify no clause.
 
-The assignment is a judgement made 2026-12-15 and is contestable row by
-row; a change to it is a spec change. The counts below are derived from
-this table, not maintained separately.
+**The safety rows T, O, D, R, I and A are derived, not judged** (Phase 23b,
+2026-12-15). `verification/theorem/TheoremDerivation.lean` proves each
+clause from lemma hypotheses, one per ID. The build rejects a hypothesis
+a proof does not use, and `verification/lemma-index.py` fails unless:
+
+- each ID in a safety row is a hypothesis of that clause's proof;
+- each hypothesis's row is one of the clauses whose proof takes it.
+
+The two remaining exceptions:
+
+- `I-A3` stays in (A) unchecked until the `π_adm` line is stated with
+  (N) in Phase 23c.
+- The (N) row is still the 2026-12-15 judgement.
+
+The P, C and Π rows are judgement too.
+
+**ρ (refinement)** holds a safety invariant that no clause's proof uses
+because it states a rule *below the abstract model*. The model has no
+caches, no hydrator, no wire protocol, no devices and no chunk content. A
+ρ entry `X→Y` says that X is how the implementation meets lemma Y for one
+surface or mechanism. Y must be a lemma some clause's proof uses. X is
+still a correctness requirement: violating it can falsify Y. It is not
+policy, and a ρ invariant is not optional.
+
+The counts below are derived from this table, not maintained separately.
 
 <!-- lemma-index:begin -->
 | Role | Invariants | Count |
 |---|---|---|
-| **T** | I-L3, I-L9, I-X3, I-V1, I-CP1, I-CP2, I-CP3, I-CP6, I-CP9, I-SF5, I-NG22 | 11 |
-| **O** | I-L1, I-L14, I-L15, I-O5, I-T5, I-T7, I-NG5, I-NG10, I-NG12, I-NG18, I-NG24 | 11 |
-| **D** | I-L2, I-L5, I-CS1, I-C1, I-C4, I-C6, I-C7, I-C8, I-D1, I-D4, I-D5, I-N3, I-N4, I-N5, I-SF3, I-SE1, I-SE2, I-SE4, I-DI11, I-CP-Move, I-K6 | 21 |
-| **R** | I-V2, I-V3, I-V4, I-CS2, I-K9, I-T6, I-CP4, I-CP5, I-CP5b, I-NG2, I-NG3, I-NG6a, I-NG6b, I-NG16, I-CC1, I-CC3, I-CC5, I-CC6, I-CC7, I-CC11, I-CC13, I-O8 | 22 |
-| **I** | I-L4, I-C2, I-C2b, I-SE3, I-SF6 | 5 |
+| **T** | I-X3, I-V1, I-L14, I-L17 | 4 |
+| **O** | I-L1, I-L3, I-L15, I-L16 | 4 |
+| **D** | I-L2, I-L5, I-CS1, I-K6, I-N3 | 5 |
+| **R** | I-V2, I-V3, I-V5, I-CS2, I-K9 | 5 |
+| **I** | I-L4, I-C2, I-C2b, I-V4 | 4 |
 | **N** | I-X1, I-X2, I-T1, I-T3, I-T4, I-K1, I-K2, I-K3, I-K4, I-K7, I-K8, I-K10, I-K13, I-K14, I-K15, I-K16, I-K17, I-K19, I-L7, I-O2, I-O3, I-Auth1, I-Auth3, I-Auth4, I-NG1, I-NG6c, I-NG15, I-NG17, I-NG20, I-NG21, I-NG25, I-NG26, I-WA3, I-WA4, I-WA5, I-WA6, I-WA10, I-WA11, I-WA14, I-WA15, I-CC2, I-CC12, I-PN1, I-PN3, I-PN7 | 45 |
-| **A** | I-A1, I-A2, I-A3, I-A4, I-A5, I-A6, I-T4c, I-D2, I-N6, I-NG7, I-NG23, I-WA8 | 12 |
+| **A** | I-A1, I-A2, I-A3, I-A6, I-A7, I-T4c, I-D2, I-N6, I-NG7, I-NG23, I-WA8 | 11 |
 | **P** | I-L6, I-K12, I-K18, I-O1, I-O9, I-N2, I-N7, I-WA2, I-SE6, I-SF7, I-PN5, I-PN9, I-CC9, I-NG8, I-NG11, I-NG14, I-NG28, I-FUSE-1, I-FUSE-2, I-FUSE-3, I-FUSE-4, I-FUSE-7, I-FUSE-8 | 23 |
 | **C** | I-L8, I-NG4, I-K5, I-K11, I-CS3, I-WA1, I-WA9, I-PN2, I-CC8 | 9 |
-| **Π** | I-L10, I-L11, I-L12, I-L13, I-C3, I-C5, I-D3, I-T2, I-O4, I-O6, I-O7, I-K20, I-Auth2, I-N1, I-WA7, I-WA12, I-WA13, I-WA16, I-WA17, I-WA18, I-WA19, I-SF1, I-SF2, I-SF4, I-SF8, I-CC10, I-PN4, I-PN6, I-PN8, I-NG9, I-NG13, I-NG19, I-NG27, I-FUSE-5, I-FUSE-6, I-TQ1, I-TQ2, I-TQ3, I-TQ4, I-SE5, I-DI1, I-DI2, I-DI3, I-DI4, I-DI5, I-DI6, I-DI7, I-DI8, I-DI9, I-DI10, I-DI12, I-DI13 | 52 |
+| **ρ** | I-L9→I-L3, I-CP1→I-X3, I-CP2→I-X3, I-CP3→I-X3, I-CP6→I-X3, I-CP9→I-V2, I-SF5→I-N3, I-NG22→I-V2, I-O5→I-L14, I-T5→I-L1, I-T7→I-L1, I-NG5→I-L16, I-NG10→I-L1, I-NG12→I-L1, I-NG18→I-L16, I-NG24→I-L16, I-C1→I-L5, I-C8→I-L5, I-D1→I-L5, I-D4→I-L5, I-D5→I-L5, I-N4→I-N3, I-N5→I-N3, I-SF3→I-N3, I-SE1→I-L5, I-SE2→I-L5, I-SE4→I-L5, I-CP-Move→I-X3, I-CP4→I-V2, I-CP5→I-V2, I-CP5b→I-V2, I-NG2→I-V2, I-NG3→I-CS1, I-NG6a→I-V2, I-NG6b→I-V2, I-NG16→I-V2, I-CC1→I-V2, I-CC3→I-CS2, I-CC5→I-CS2, I-CC6→I-CS2, I-CC7→I-V2, I-CC11→I-V2, I-CC13→I-V2, I-O8→I-CS1, I-SE3→I-C2, I-A4→I-L4 | 46 |
+| **Π** | I-L10, I-L11, I-L12, I-L13, I-C3, I-C5, I-D3, I-T2, I-O4, I-O6, I-O7, I-K20, I-Auth2, I-N1, I-WA7, I-WA12, I-WA13, I-WA16, I-WA17, I-WA18, I-WA19, I-SF1, I-SF2, I-SF4, I-SF8, I-CC10, I-PN4, I-PN6, I-PN8, I-NG9, I-NG13, I-NG19, I-NG27, I-FUSE-5, I-FUSE-6, I-TQ1, I-TQ2, I-TQ3, I-TQ4, I-SE5, I-DI1, I-DI2, I-DI3, I-DI4, I-DI5, I-DI6, I-DI7, I-DI8, I-DI9, I-DI10, I-DI12, I-DI13, I-C4, I-C6, I-C7, I-DI11, I-T6, I-SF6, I-A5 | 59 |
 <!-- lemma-index:end -->
 
-**127 safety lemmas, 23 progress lemmas, 9 corollaries, 52 obligations
-— 211.** (N) alone carries 45, more than a third of the safety lemmas.
-(I) carries 5, and one of them — `I-L4` — is where G1 and G2 surfaced.
+**78 safety lemmas (33 derived, 45 (N) awaiting Phase 23c), 23 progress
+lemmas, 9 corollaries, 46 refinements, 59 obligations — 215.** The
+derivation needs 32 lemmas for (T)(O)(D)(R)(I)(A). Before it, those six
+rows held 82 IDs, and 4 of the lemmas it needs did not exist (G34).
+`I-L4`, where G1 and G2 surfaced, is still one of the four (I) lemmas.
 
 ---
 
@@ -566,10 +591,36 @@ The (A) block's last line was also split in two — `π_t` completeness and
 `π_adm` disclosure — because they belong to different clauses: the first
 is (A)'s, the second is (N)'s and is mechanized with it.
 
+### G34 — found by deriving the clauses from the lemmas (Phase 23b, same day)
+
+Proving each clause from lemma hypotheses found four clause lines that no
+invariant supplied. They are now invariants:
+
+| # | Clause line | Missing | Now |
+|---|---|---|---|
+| G34a | (T) topology is invisible | I-L14 covers merge; nothing covered split | `I-L17`: split preserves state |
+| G34b | (O) idempotent append, (O) incorporation order, (T) no intent outlives its shard | `I-NG5` deduplicates native writes only, and only within 5 minutes; the order and retirement rules lived only in D2b and ADR-047 | `I-L16` |
+| G34c | (R) object floor covers a presented perspective sequence | the line cited ADR-014 and no invariant | `I-V5` |
+| G34d | (A) for key lifecycle, policy, admin access and topology events | the E_sec table pinned them to `I-K5`, `I-K20`, `I-T4` and ADR-057; of those only `I-K20` requires an audit record, and only for migration | `I-A7` |
+
+The derivation also moved three IDs:
+
+- `I-L3` from (T) to (O): append-only order is what it supplies.
+- `I-L14` from (O) to (T): topology invisibility.
+- `I-V4` from (R) to (I) and (D): a pinned prefix's chunks survive.
+
+The table also changed in bulk:
+
+- 46 safety IDs became ρ.
+- 7 became Π: `I-C4`, `I-C6`, `I-C7`, `I-DI11`, `I-T6`, `I-SF6` and
+  `I-A5`. `I-A5` is a *permission* (the safety valve), and a permission
+  is never a lemma.
+
 ## 8. Mechanization
 
-**Mechanization is in progress (Phase 23). What is machine-checked today
-is the statement and its satisfiability, not its derivation.**
+**Mechanization is in progress (Phase 23).** For (T)(O)(D)(R)(I)(A), three
+things are now machine-checked: the statement, its satisfiability, and its
+derivation from the lemmas. (N) and (P) are not yet.
 
 | Part | Status | Where |
 |---|---|---|
@@ -578,11 +629,28 @@ is the statement and its satisfiability, not its derivation.**
 | The two (N) lines and the `π_adm` line | Not yet stated (deferred to Phase C; the gate's `--final` mode rejects them) | — |
 | Satisfiability of (T)(O)(D)(R)(I)(A) | **Proven**: every execution of a reference system inside F satisfies all six (`reference_satisfies`) | `TheoremSatisfiable.lean` |
 | Non-vacuity | **Proven**: some such execution acknowledges a write, answers a read with it, prunes past a stalled audit consumer and records the gap, pins, splits a shard and destroys a tenant key (`witness`) | `TheoremWitness.lean` |
-| Derivation: the §5 safety lemmas imply the clauses | Not yet (Phase B) | — |
+| Derivation: the §5 safety lemmas imply (T)(O)(D)(R)(I)(A) | **Proven**, for every execution, not only the reference's (`safety_from_lemmas`). Each clause's proof takes exactly the lemmas of its §5 row as hypotheses. Each lemma is a Lean `Prop` whose docstring is its `invariants.md` row, generated so it cannot drift (`gen_lemmas.py --check`) | `TheoremLemmas.lean`, `TheoremDerivation.lean` |
+| The lemmas are jointly satisfiable | **Proven**: the reference system satisfies all 32 (`reference_lemmas`), so the derivation is not vacuous | `TheoremRefLemmas.lean` |
 | (N), (P) | Not yet (Phase C) | — |
 
-Both proved theorems use only `propext` and `Quot.sound` and pass the
-independent `nanoda_bin` replay in `verify.sh`.
+All four proved theorems use only `propext` and `Quot.sound` and pass
+the independent `nanoda_bin` replay in `verify.sh`.
+
+What the derivation does and does not say:
+
+- A lemma is its row's reading **in the abstract model**. Where a clause
+  line is temporal, the lemma is the per-step fact and the proof does the
+  induction, as for (O) append-only, (D) ack, (D) and (I) chunk
+  durability, the (R) object floor and (A). Where the line is a state
+  predicate, the lemma states it and the derivation is close to
+  restatement, as for (T) refinement, (D) decryptability and (I) prune.
+  The latter still fix which ID carries which line. They do not show that
+  the line follows from something weaker.
+- The audit log in the model records each event at the step that produces
+  it, so (A)'s routes (b), (c) and (d) are never needed and not exercised.
+- ρ invariants are not proven to refine the lemma they name. That
+  refinement is the bridge work Phase 23b's module review does for the
+  protocol modules, and nothing does it for the rest.
 
 What satisfiability does and does not say:
 
@@ -622,4 +690,7 @@ What exists outside `verification/theorem/` is weaker in specific ways:
 The target remains one statement: clauses (T)–(A) and (P) over the
 abstract model with Ax-F explicit, plus a proof that the §5 lemmas imply
 them. That is also the test for whether a lemma earns its place: a lemma
-the proof does not use belongs in Π or nowhere.
+the proof does not use belongs in ρ, in Π, or nowhere (§5). *(Amended
+2026-12-15, Phase 23b. The sentence read "Π or nowhere"; the owner added
+ρ, because an invariant that states how one surface meets a lemma is a
+requirement, not policy.)*
