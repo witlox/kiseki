@@ -5,7 +5,11 @@
   durability, deterministic slab placement, and backlog-age backpressure
   (`I-SE1`, `I-SE2`, `I-SE3`, `I-SE4`, `I-SE5`, `I-SE6`, `ADR-048`).
 
-  Scope note. ADR-048 is **Proposed** and the `I-SE` family was promoted into
+  Scope note. ADR-048 was **Proposed** when this module was written and is
+  Accepted since 2026-12-15, at a rev 2 that moves chunk location out of
+  compositions into one per-chunk record; this model already keeps location
+  as a field of a single per-chunk state, so it matches rev 2. The `I-SE`
+  family was promoted into
   `specs/invariants.md` only on 2026-12-14. This module proves properties of
   the *specified* compactor rules. It is not evidence that any production
   function implements them, and no Anneal unit binds it to Rust.

@@ -6,7 +6,8 @@
   demand-driven flush barriers (`I-DI2`, `I-DI4`, `I-DI6`, `I-DI7`, `I-DI8`,
   `I-DI9`, `I-DI10`, `I-DI11`, `I-DI12`, `ADR-049`).
 
-  Scope note. ADR-049 is **Proposed** and the `I-DI` family was promoted into
+  Scope note. ADR-049 was **Proposed** when this module was written and is
+  Accepted since 2026-12-15 (rev 7); the `I-DI` family was promoted into
   `specs/invariants.md` only on 2026-12-14 (thirteen invariants, not the ten
   `enforcement-parity.md` listed). This module proves properties of the
   *specified* rules; no Anneal unit binds it to Rust.

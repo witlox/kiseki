@@ -5,7 +5,8 @@
   leak-freedom after full deletion (`I-TQ1`, `I-TQ2`, `I-TQ3`, `I-TQ4`,
   `ADR-045`).
 
-  Scope note. ADR-045 is **Proposed** and the `I-TQ` family was promoted into
+  Scope note. ADR-045 was **Proposed** when this module was written and is
+  Accepted since 2026-12-15; the `I-TQ` family was promoted into
   `specs/invariants.md` only on 2026-12-14. This module therefore proves
   properties of the *specified* accounting rules; it is not evidence that any
   production function implements them, and no Anneal unit binds it to Rust.
