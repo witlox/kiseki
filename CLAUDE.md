@@ -2,7 +2,7 @@
 
 Distributed storage system for HPC/AI workloads. 22 production Rust
 crates (+ 2 test-only crates: `kiseki-acceptance`, `kiseki-profile`),
-52 ADRs (43 Accepted, 8 Proposed, 1 Rejected — ADR-046), 211
+52 ADRs (45 Accepted, 6 Proposed, 1 Rejected — ADR-046; ADR-025 and ADR-047 accepted 2026-12-15), 211
 invariants across 22 families (counts re-measured 2026-12-14 after promoting 26 ADR-only IDs; other counts 2026-12-13).
 
 Formal verification (`verification/`, `make verify-lean`): 24 in-place

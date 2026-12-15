@@ -14,7 +14,7 @@
 > | | Value | Source |
 > |---|---|---|
 > | Production crates | **22** (+2 test-only: `kiseki-acceptance`, `kiseki-profile`) | 24 `crates/*/Cargo.toml` |
-> | ADRs | **52** — 43 Accepted, 8 Proposed, 1 Rejected (ADR-046) | `specs/architecture/adr/` |
+> | ADRs | **52** — 45 Accepted, 6 Proposed, 1 Rejected (ADR-046) — re-measured 2026-12-15 after ADR-025 and ADR-047 were accepted | `specs/architecture/adr/` |
 > | Invariants | **211** across **22** families | `grep -cE '^\| *I-[A-Za-z]' specs/invariants.md`; families = distinct `I-<prefix>` |
 > | Invariant roles under the theorem | **127** safety lemmas · **23** progress · **9** corollaries · **52** policy obligations = 211 (2026-12-15) | `specs/theorem.md` §5 lemma index; each ID exactly once |
 > | Verified production fns | **153** across the 24 units | sum of `selected[]` over `verification/receipts/*.json` |

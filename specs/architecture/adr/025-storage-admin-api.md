@@ -1,6 +1,6 @@
 # ADR-025: Storage Administration API
 
-**Status**: Proposed.
+**Status**: Accepted (2026-12-15). Its 2026-04-20 adversarial review is resolved in the addendum below (C1–C9, H5, M4); the storage admin service it specifies is built — `storage_admin.rs` is cited by escalation `2026-12-14-a-node-joining-a-pruned-shard-halts-permanently.md` §2. Accepted against `specs/theorem.md`: its admin operations are bound by clause (N) via `I-T4` and recorded under clause (A) via `I-A6` and `I-T4c`; enforcement of those rows is tracked in `enforcement-map.md`, not asserted here.
 **Date**: 2026-04-20.
 **Deciders**: Architect + domain expert.
 

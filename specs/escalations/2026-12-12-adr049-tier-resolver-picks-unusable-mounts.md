@@ -1,5 +1,7 @@
 # Escalation: ADR-049 tier resolver selects mounts the server cannot use
 
+**Status** (triaged 2026-12-15 against `specs/theorem.md`, from this file's own text; not re-verified against code): **open** — the shipped defect was fixed in this file; its two design questions remain against ADR-049 (Proposed). Clauses: Π, and (D) through `I-CP-Move`.
+
 **Date:** 2026-12-12
 **From:** implementer (CI unblock for the enforcement-parity programme)
 **To:** architect

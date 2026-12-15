@@ -1,5 +1,7 @@
 # Under full load the cluster is idle — RF=N makes aggregate throughput independent of node count
 
+**Status** (triaged 2026-12-15 against `specs/theorem.md`, from this file's own text; not re-verified against code): **open** — performance and architecture. Clause: (P) only.
+
 **Date:** 2026-12-13
 **HEAD:** `d286164` (`parity/22c-row-audit`, PR #319; main at `36fefa5`)
 **Asked of:** architect — "the goal is cluster performance, not node

@@ -1,6 +1,7 @@
 # ADR-050: Device lifecycle state + chunk accounting for safe removal (I-D5)
 
-**Status**: Proposed.
+**Status**: Proposed (rev 2, 2026-12-15 — adopts I-D2's lifecycle; open
+questions 1–3 answered. See "Rev 2" below). Adversary gate-1 still owed.
 **Date**: 2026-12-11.
 **Deciders**: Architect. Adversarial review required before implementation.
 **Context**: ADR-024 (device management + capacity thresholds), ADR-048
@@ -10,6 +11,39 @@ I-C3/I-C4 (fragment placement). Raised by the 2026-12-11 boundary audit:
 `specs/escalations/2026-12-11-proven-rules-not-enforced.md` finding B1.
 
 ---
+
+## Rev 2 (2026-12-15) — I-D2's lifecycle governs
+
+The naming conflict recorded under Decision §1 is resolved by layer
+precedence: `I-D2` is **Confirmed** and this ADR is Proposed, so the
+device lifecycle is `Healthy → Degraded → Evacuating → Failed → Removed`.
+
+**This is not a pure rename.** `Active → Healthy` is. `Draining →
+Degraded` is not: `Degraded` (partial device failure, SMART warnings) is
+a health observation, `Draining` an administrative intent. Under `I-D2`
+the administrative removal path is `Evacuating`, which `I-D3` already
+makes background and admin-cancellable. So the implementation enum loses
+`Draining` (its role moves to `Evacuating`) and gains `Degraded`. That
+enum change is an implementation follow-up; this ADR now specifies
+against `I-D2`.
+
+Do not confuse the device lifecycle with the **node** lifecycle of
+`I-N1`, which does have `Draining`.
+
+**Open questions, answered.**
+
+1. The counter is **`fragment_count`** — fragments on this device, not
+   chunks referencing it. EC places one chunk's fragments on several
+   devices, so a chunk count would be wrong. Where this ADR's body says
+   `chunk_count`, read `fragment_count`; the kernel's `chunk_count`
+   argument is fed from it.
+2. Lifecycle state lives in **control-plane Raft**. It is cluster-wide
+   administrative intent; under `specs/theorem.md` its transitions must
+   be audited (`I-D2`, clause (A)) and must survive node loss (clause
+   (D)). Gossip satisfies neither.
+3. **`Removed` is terminal.** A device brought back is enrolled as a new
+   device with a new identity, so the audit trail of the old one stays
+   unambiguous.
 
 ## Problem
 

@@ -2398,3 +2398,55 @@ Its Rust targets (fmt, clippy, test-fast, arch-check) were not run: no
 code changed, and no gate reads `theorem.md`. The lemma-index completeness check is a
 scratch script, not a gate: nothing yet fails if an invariant is added
 without a role.
+
+## Phase 22g — Proposed ADRs and leftover spec items, settled against the theorem (2026-12-15)
+
+**Why.** With `specs/theorem.md` stated (22f), every open spec item could be
+judged by one test: which clause does it serve, and does it falsify one.
+
+**The theorem itself was wrong twice, and is amended (its §7 G5, G6).**
+- **G5** — (D) required every acked delta to be in the log or the base.
+  Under ADR-047 — built — an S3/native write lives only in the intent set
+  between ack and incorporation. The truth is now a triple with the intent
+  set; (O) states perspective-order incorporation; (P) requires it in
+  bounded time.
+- **G6** — (A) quantified over an undefined "security-relevant" and
+  contradicted ADR-057 R1/R2. `E_sec` is now a closed, enumerated set, each
+  class pinned to its lemma, and (A) requires recoverability from the audit
+  log or the truth. This resolves the catalogue's Layer-2 "audit event
+  enumeration" item.
+- New corollary **C9**: placement is invisible to the truth.
+
+**ADRs (counts re-measured: 45 Accepted, 6 Proposed, 1 Rejected).**
+
+| ADR | Outcome |
+|---|---|
+| 047 | **Accepted.** §6's POSIX pending-intent read struck as superseded by its own Rev-2 F-3. `I-L2`'s stale "synchronous form" note corrected; `I-L2`, `I-CS1` → Confirmed (gate-2 owed) |
+| 025 | **Accepted.** Built; adversarial addendum resolved |
+| 048 | **Rev 2, still Proposed.** Location moved from each composition's `chunk_refs` to one per-chunk record keyed by `chunk_id`; per-pool single-writer compactor. Rev 1 let one shard evict bytes another shard still referenced under cross-tenant dedup — a clause (I) failure. `I-SE1`, `I-SE4` restated |
+| 051 | **Rev 2, still Proposed.** Rev 1's derived attribution was empty at `refcount == 0`, so it vetoed nothing. Attribution now recorded at release (`released_by`); interim enforcement is its own Alternative C |
+| 050 | **Rev 2, still Proposed.** Adopts `I-D2`'s lifecycle; `Draining` → `Evacuating` is a semantic change, not a rename. `fragment_count`; lifecycle in control-plane Raft; `Removed` terminal |
+| 043, 045, 049 | Unchanged. 043 awaits the owner's call on its FIPS item B; 045 and 049 are policy (Π) with open escalations or reviews |
+
+**Hygiene.**
+- `I-B1..B4` and `I-C9` citations replaced in `docs/security/model.md`,
+  `docs/architecture/formal-verification.md` and `enforcement-map.md`; the
+  catalogue notes record both as resolved. `verification/README.md` was
+  deliberately not touched.
+- Every escalation now carries a status line: **15 open, 11 closed or
+  superseded** (counted by script). Five changed state in this pass: the
+  ADR-042 handoff and ADR-047 committer deliberation closed as consumed; the
+  2026-05-30 perf analysis and `audit-emission-gap` superseded; the ADR-038
+  gate-1 request closed as a moot blocker, with the note that the review it
+  asked for has no recorded output.
+- Pin-TTL defaults classified Π (waits on measurement). The five Unknown
+  assumptions are not axioms of the theorem; recorded in `assumptions.md`.
+
+**Checks.** The seven Python gates pass; the lemma index still assigns all
+211 invariants exactly once; `make docs-sync` copied the five changed ADRs.
+No code, Lean or `verification/` file changed.
+
+**Left open, deliberately.** Every rev-2 ADR still owes adversary gate-1;
+ADR-047 owes gate-2. Shipped pruning still violates amended `I-L4`. ADR-057
+R4 (post-shred cache wipe) is decided and unbuilt, which leaves clause (N)'s
+shred condition unmet in production.

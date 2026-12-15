@@ -1,5 +1,7 @@
 # ADR-047 incorporation/commit mechanism — design deliberation (2026-05-29)
 
+**Status** (triaged 2026-12-15 against `specs/theorem.md`, from this file's own text; not re-verified against code): **closed** — a design deliberation whose synthesis was built: `2026-05-30-decoupled-ack-perf-10x-analysis.md` PART 0 describes the shipped committer draining the intent store via `IncorporateIntent` with the recent-incorporated set. ADR-047 accepted 2026-12-15. Clauses: (O), (D), (P).
+
 The decoupled-ack ack-path works, but the **incorporation** mechanism (getting a
 quorum-durable intent into the per-shard Raft total order so it becomes
 reader-visible) is broken in multi-node testing. This doc is a diamond-workflow

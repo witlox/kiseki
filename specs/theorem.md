@@ -1,6 +1,7 @@
 # Theorem — Kiseki
 
-**Status**: Stated 2026-12-15. Not mechanized (§8).
+**Status**: Stated 2026-12-15; amended the same day for ADR-047's intent
+store (G5) and ADR-057's audit decisions (G6). Not mechanized (§8).
 **Read after** `domain-model.md`. **Read before** `invariants.md`.
 
 `domain-model.md` says what exists. This file says what must be true of
@@ -15,8 +16,8 @@ it, as one theorem. Everything else in `specs/` is subordinate to it:
 
 An invariant that serves no clause, corollary or obligation here is
 misfiled or unnecessary. An invariant whose rule contradicts a clause is
-wrong, whatever its status column says — §7 records the four found when
-this file was first written.
+wrong, whatever its status column says — §7 records the six found when
+this file was written.
 
 Structure: Definitions (§1) → Axioms (§2) → Theorem (§3) → Clauses (§4)
 → Lemma index (§5) → Corollaries (§6) → Gaps found and resolved (§7) →
@@ -34,9 +35,10 @@ Notation: `u ⊑ v` — `u` is a prefix of `v`. `L[..b]` — the deltas of
 |---|---|---|
 | D1 | Delta `δ ∈ Δ` | `(header, payload)`: header system-visible, payload tenant-encrypted (`I-L7`). `apply : State × Δ → State` is **total** — a structurally un-applyable delta applies as the identity (`I-CP6`) |
 | D2 | Shard log `L_s(t) ∈ Δ*` | The deltas of shard `s` committed by time `t`, in sequence order |
+| D2b | Intent set `I_s(t)` | The writes acknowledged on shard `s` by time `t` whose intents are quorum-durable but not yet incorporated into `L_s` (ADR-047 §2). Incorporation appends them to `L_s` in perspective-sequence order and removes them from `I_s` |
 | D3 | GC boundary `b_s(t)` | The lowest sequence still retained. `L_s[b..]` is the **retained suffix** |
 | D4 | **Shard base** `κ_s,b` | `fold(σ₀, L_s[..b])` — the materialized state of everything below the boundary. The *composition store* is the base's current construction (ADR-040) |
-| D5 | **Shard truth** `𝕋_s` | The pair `(κ_s,b , L_s[b..])`. Shard state `σ_s = fold(κ_s,b , L_s[b..])` |
+| D5 | **Shard truth** `𝕋_s` | The triple `(κ_s,b , L_s[b..] , I_s)`. The **visible** shard state is `σ_s = fold(κ_s,b , L_s[b..])`; `I_s` is truth that is durable but not yet visible. On POSIX surfaces `I_s` is empty at every acknowledgement, because they apply synchronously (ADR-047 Rev-2 F-3) |
 | D6 | Shard map `M` | Partitions each namespace's `hashed_key` space among shards (`I-L15`). System state `σ = ⨆_s σ_s`, a disjoint union over `M` |
 | D7 | Chunk store `C` | `ChunkId ⇀ Envelope`, write-once (`I-C1`). `id = H(plaintext)` for default tenants, `HMAC_{k_t}(plaintext)` for opted-out ones (`I-K10`). `durable(C, t) ⊆ dom C` — chunks meeting the durability standard at `t` |
 | D8 | References `refs(σ)` | The chunk IDs referenced by the compositions in `σ` |
@@ -44,7 +46,8 @@ Notation: `u ⊑ v` — `u` is a prefix of `v`. `L[..b]` — the deltas of
 | D10 | Principals `P` | Tenant workloads, tenant admins, the cluster admin, Kiseki processes, and the adversaries of `A-E4` (malicious insider, physical thief, network observer). `keys(P)` — the key material `P` holds |
 | D11 | Observation `obs_P(E)` | Everything `P` can observe in execution `E`: bytes on any device it can read, traffic on any link it can watch, logs, metrics, admin / advisory / telemetry responses, timing |
 | D12 | Tenant-equivalence `E ≈_t E'` | `E` and `E'` differ only in tenant `t`'s plaintexts, and agree on (a) their lengths and (b) for default-dedup tenants, which of them equal another tenant's plaintext. (a) and (b) are the **declared declassification** (`A-K4`, `I-K10`, `I-K14`) |
-| D13 | Audit log `𝒜` | Append-only sequence of security-relevant events. `π_t(𝒜)` — tenant `t`'s export; `π_adm(𝒜)` — the cluster-admin view |
+| D13 | Audit log `𝒜` | Append-only sequence of audit records. `π_t(𝒜)` — tenant `t`'s export; `π_adm(𝒜)` — the cluster-admin view |
+| D13b | Security-relevant events `E_sec` | The **closed** set of event classes clause (A) quantifies over — enumerated in §4 (A). An event outside it is not required to be audited. Adding a class is a spec change |
 | D14 | `ack(δ, t)` | The client receives success, at time `t`, for the write carrying `δ` |
 
 ---
@@ -118,12 +121,20 @@ The second line is the **compaction lemma**: advancing the boundary
 moves deltas into the base without changing the state. Every store other
 than the truth is a cache of `σ` and may be rebuilt from it (C1).
 
+Intents are truth that is not yet state. Incorporation is the only
+transition from `I_s` to `L_s`, and it is deterministic — perspective
+order, last-writer-wins on a name — and idempotent: an intent whose
+sequence the log has already incorporated is dropped, not re-applied
+(ADR-047 Rev-2 F-2).
+
 ### (O) Order — one log per shard
 
 ```
 t ≤ t'          ⇒  L_s(t) ⊑ L_s(t')                    (append-only)
 replicas r, r'  ⇒  L_s^r ⊑ L_s^r'  ∨  L_s^r' ⊑ L_s^r   (no split-brain)
-each acknowledged write appears in L_s exactly once    (idempotent append)
+each acknowledged write appears in L_s at most once,
+  and exactly once after its incorporation             (idempotent append)
+incorporation order = perspective-sequence order       (ADR-047 §1)
 ```
 
 Order across shards is causal only (HLC, `I-T7`), never total.
@@ -131,11 +142,11 @@ Order across shards is causal only (HLC, `I-T7`), never total.
 ### (D) Durability — nothing acknowledged is lost
 
 ```
-ack(δ, t)  ⇒  □ ( δ ∈ L_s[b..]  ∨  δ's effect is in κ_s,b )
+ack(δ, t)  ⇒  □ ( δ ∈ I_s  ∨  δ ∈ L_s[b..]  ∨  δ's effect is in κ_s,b )
 ack(δ, t)  ⇒  □ ( refs(δ) ⊆ durable(C) )     while any composition references them
 ```
 
-and **the truth itself** — both `κ_s,b` and `L_s[b..]` — is held to the
+and **the truth itself** — `κ_s,b`, `L_s[b..]` and `I_s` — is held to the
 quorum standard, and after any failure `F` permits it can be **restored
 to full redundancy**. The second half is not implied by the first; F6 is
 why it is needed (§7, G2).
@@ -177,16 +188,47 @@ property is exactly as strong as that relation, and no stronger.
 ### (A) Accountability — every security-relevant act is recorded
 
 ```
-e security-relevant  ⇒  e ∈ 𝒜
+e ∈ E_sec  ⇒  e is recoverable from 𝒜 ∪ 𝕋, in exactly one of three ways:
+               (a) a record of e in 𝒜
+               (b) an aggregate record in 𝒜 preserving the fact of e and the count of its class
+               (c) e is itself a delta in 𝕋 — the log already is its record
 𝒜 is append-only and satisfies (D)
 π_t(𝒜) is complete for t;   π_adm(𝒜) reveals nothing (N) forbids
 ```
 
+(b) is ADR-057 R2 (`ReplicationBlocked` is sampled); (c) is ADR-057 R1
+(`ShardSplit` is not copied into the audit log because the delta log
+records it). Without them the clause would demand a second record of
+facts the truth already holds, with its own drift risk.
+
+**`E_sec`, enumerated.** Every class is pinned to the lemma that
+requires it; the set is closed (D13b).
+
+| Class | Required by | Recorded as |
+|---|---|---|
+| Tenant data-plane operations (S3, NFS, FUSE, native) | `I-NG7` | (a) |
+| Lease acquire / release; renewals as aggregates | `I-NG23` | (a), (b) |
+| Key lifecycle — rotation, destruction / crypto-shred, post-shred cache wipe, provider configuration and migration | `I-K5`, `I-K20`, ADR-057 §1 | (a) |
+| Tuning-parameter changes | `I-A6` | (a) |
+| Cluster-admin modifications to pools holding tenant data, to the affected tenant's shard | `I-T4c` | (a) |
+| Device lifecycle transitions | `I-D2` | (a) |
+| Node lifecycle transitions | `I-N6` | (a) |
+| Advisory lifecycle, budget breaches, policy violations | `I-WA8` | (a), (b) |
+| Policy changes, and policy-enforcement denials | ADR-057 §1 (`PolicyChange`, `ReplicationBlocked`) | (a), (b) |
+| Cluster-admin access to tenant config, logs or data, and the tenant-admin approval that permits it | `I-T4` | (a) |
+| Shard topology changes — split, merge, map updates | ADR-057 R1 | (c) |
+
+This resolves the catalogue's long-deferred "audit event enumeration"
+item. It is a **spec** enumeration; which of these the code emits is
+ADR-057's and its escalation's concern, not this file's.
+
 ### (P) Progress — whenever F2's quorums are reachable
 
 Every request completes in bounded time — acknowledged, or rejected with
-a typed retriable or terminal error. The GC boundary advances whenever
-every consumer advances. No advisory, telemetry or cache component can
+a typed retriable or terminal error. Every quorum-durable intent is
+incorporated in bounded time: the stability watermark advances on a
+majority, so one slow replica cannot stall it (ADR-047 Rev-2 F-1). The GC
+boundary advances whenever every consumer advances. No advisory, telemetry or cache component can
 delay the data path.
 
 ---
@@ -237,12 +279,13 @@ this table, not maintained separately.
 | C6 | Cross-shard operations cannot be atomic: atomicity needs a total order across the shards involved, which (O) does not provide | O | `I-L8`, `I-NG4` |
 | C7 | Hints cannot affect correctness: no safety clause mentions a hint, so a hint acts only through (P) | T–A | `I-WA1`, `I-WA9` |
 | C8 | Federation: the theorem holds per site; across sites the truths converge eventually and nothing stronger | O, D | `I-CS3` |
+| C9 | **Placement is invisible to the truth.** Tiering, slab compaction, device evacuation and rebalancing move bytes between locations but never change `σ`: where a chunk lives is recorded against the chunk, not in the folded state, so a migration emits no delta and needs no cross-shard step | T, I, C6 | `I-SE1` (as restated 2026-12-15) |
 
 ---
 
 ## 7. Gaps found when the theorem was first written, and their resolution
 
-Stating the theorem exposed four places where the lemmas, as written,
+Stating the theorem exposed six places where the lemmas, as written,
 could not prove it. Each is resolved **at the specification layer** on
 2026-12-15. None of the resolutions is enforced yet; enforcement status
 lives in `architecture/enforcement-map.md` and `escalations/`, not here.
@@ -318,6 +361,31 @@ not a claim. **Resolution:** Ax-F (§2). `I-L5` and `I-CS1` now point to
 it.
 
 ---
+
+### G5 — the truth omitted ADR-047's intents (found the same day)
+
+As first stated, (D) required every acknowledged delta to be in the log
+or the base. Under ADR-047 — built, per `enforcement-parity.md` — an S3
+or native write is acknowledged once its intent is quorum-durable and
+reaches the log only at incorporation. In between it is in neither, so
+the first statement was false for the shipped write path.
+
+**Resolution.** The truth is a triple with the intent set `I_s` (D2b,
+D5); (D) admits `I_s`; (O) makes incorporation order explicit; (P)
+requires incorporation in bounded time. `I-L2`'s stale "current impl is
+the stricter synchronous form" note is corrected in the catalogue.
+
+### G6 — (A) quantified over an undefined set, and ignored two decisions
+
+"Every security-relevant event is in 𝒜" had no definition of
+security-relevant — the catalogue had carried "audit event enumeration"
+as open since Layer 2 — and it contradicted ADR-057 (Accepted), whose R1
+keeps shard splits out of the audit log and whose R2 samples
+`ReplicationBlocked`.
+
+**Resolution.** `E_sec` is a closed set (D13b) enumerated in §4 (A), each
+class pinned to its lemma, and (A) requires recoverability from
+`𝒜 ∪ 𝕋` in one of three stated ways.
 
 ## 8. Mechanization
 

@@ -448,7 +448,7 @@ in **Lean 4** against compiled Rust MIR via
   size & retry-delay bucketing (`I-WA15`).
 - **FUSE zeroization & C-FFI memory safety** (`inplace_fuse_safety_kernel`,
   `inplace_client_ffi_kernel`): `ZeroOnCancel` drop zeroization (`I-FUSE-5`),
-  null/slice pointer guards (`I-B2`, `I-B4`), and `CallerMemory` disjointness
+  null/slice pointer guards (ADR-043's FFI boundary contract — no invariant ID; the `I-B2`/`I-B4` labels formerly used here were never defined), and `CallerMemory` disjointness
   frame laws ([ADR-043](../decisions/adr/043-system-library-ffi.md)).
 
 See [Formal Verification (Lean 4)](../architecture/formal-verification.md)

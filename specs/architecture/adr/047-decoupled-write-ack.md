@@ -1,6 +1,6 @@
 # ADR-047: Decoupled Write Acknowledgment — Quorum-Durable Intent + Perspective Sequencing + Async Raft Ordering
 
-**Status**: Proposed (rev-2 2026-05-29 — adversary gate-1 Criticals resolved). Ready for build-phase planning + gate-2 (implementation mode). Relaxes the synchronous-commit-before-ack form of **I-L2** and **I-CS1** (both `Proposed (rev 2026-05-29)`). Gate-1: `specs/findings/2026-05-29-adv-gate1-adr047-decoupled-write-ack.md`. Resolutions in Rev-2 below.
+**Status**: Accepted (2026-12-15). Rev-2 2026-05-29 resolved adversary gate-1; built per `specs/implementation/enforcement-parity.md` (34 files, 7 integration tests); gate-2 (implementation mode) still owed. Accepted against `specs/theorem.md`, whose truth now includes this ADR's intent set (D2b, D5; §7 G5). Relaxes the synchronous-commit-before-ack form of **I-L2** and **I-CS1** (both `Proposed (rev 2026-05-29)`). Gate-1: `specs/findings/2026-05-29-adv-gate1-adr047-decoupled-write-ack.md`. Resolutions in Rev-2 below.
 
 ## Problem
 
@@ -35,7 +35,7 @@ Dedup is keyed on the **client `idempotency_key`** (stable across retries and re
 
 ### 6. Per-protocol read semantics (visibility vs ack)
 - **S3 / object**: eventually consistent reads within the I-CS2 staleness bound; a GET before apply may 404 (acceptable, matches the S3 contract). Read-your-writes via routing on the client-held perspective-seq.
-- **POSIX / NFS / FUSE (close-to-open, ADR-013)**: read-after-close MUST see the write. The read path therefore **resolves pending intents**: a name lookup that misses the applied composition store consults the per-shard intent store for the latest pending intent for that name. close-to-open is preserved without forcing synchronous apply.
+- **POSIX / NFS / FUSE (close-to-open, ADR-013)**: read-after-close MUST see the write. ~~The read path therefore **resolves pending intents**: a name lookup that misses the applied composition store consults the per-shard intent store for the latest pending intent for that name. close-to-open is preserved without forcing synchronous apply.~~ **Superseded by Rev-2 F-3** (struck 2026-12-15; the original text was left standing when F-3 decided the opposite): these surfaces apply **synchronously** — `close()` / `CommitStream` returns only once the write is applied — so close-to-open holds without any pending-intent read, and the intent set is empty at every POSIX acknowledgement (`specs/theorem.md` D5).
 
 ### 7. Per-class handling (the 100-node walkthrough)
 | class | data floor | metadata floor | scales by |
@@ -72,7 +72,7 @@ Pre-production rollout: decoupled-ack is THE write path for async-eligible surfa
 ## Consequences
 - **I-L2 / I-CS1 revised** (done, marked Proposed) to the quorum-durable floor + async ordering.
 - New per-shard **intent store** (durable, quorum-replicated) alongside the Raft log; new async committer; leader-election intent-recovery.
-- Read path gains pending-intent resolution (POSIX) / bounded-stale (S3, I-CS2).
+- Read path: synchronous-apply on POSIX surfaces (Rev-2 F-3; the pending-intent resolution first proposed in §6 is withdrawn) / bounded-stale on S3, object and native (I-CS2).
 - I-NG2/I-NG16 must be restated: CommitStream `Ok` = quorum-durable intent (no loss); visibility = post-apply (bounded-stale).
 
 ## Rev-2 (2026-05-29) — adversary gate-1 resolutions

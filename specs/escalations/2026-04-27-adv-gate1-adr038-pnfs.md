@@ -3,7 +3,7 @@
 **Type**: Architect → Adversary
 **Date**: 2026-04-27
 **Author**: architect
-**Status**: open — block implementation until cleared
+**Status**: ~~open — block implementation until cleared~~ **closed as a blocker, moot** (triaged 2026-12-15): ADR-038 was accepted (rev 3) and implemented, and its DS-write and read-hang escalations are resolved. The review this file requested has **no recorded output** — no `specs/findings/*038*` exists — so whether gate-1 ever ran is unknown, not passed
 
 ## Artifacts to review
 

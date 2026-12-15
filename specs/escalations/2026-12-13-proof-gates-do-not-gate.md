@@ -1,5 +1,7 @@
 # The proof gates cannot block a merge
 
+**Status** (triaged 2026-12-15 against `specs/theorem.md`, from this file's own text; not re-verified against code): **open** — process and CI policy; no theorem clause, but it is why no proven lemma is gate-enforced.
+
 **Date**: 2026-12-13
 **From**: implementer (enforcement-parity, Phase 22a)
 **To**: architect, repository owner

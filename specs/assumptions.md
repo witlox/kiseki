@@ -6,6 +6,13 @@
 Statuses: **Validated** (confirmed true), **Rejected** (confirmed false),
 **Accepted** (acknowledged risk, proceeding), **Unknown** (needs investigation).
 
+**Unknown assumptions against `specs/theorem.md` (triaged 2026-12-15).** None
+of the five open Unknowns — A2, A4, A8, A9, A-K6 — is an axiom of the theorem,
+so none can falsify a safety clause. A2 and A4 bear on whether to build and at
+what scale; A9 and A-K6 on transport choice; A8 (reactive tiering is stable)
+is a progress assumption (P) behind ADR-045 and ADR-049. They close by
+measurement or by the market, not by spec work, and stay Unknown until then.
+
 ---
 
 ## Existential / framing

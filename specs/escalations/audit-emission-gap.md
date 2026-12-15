@@ -1,5 +1,7 @@
 # Audit emission: the claims the suite made and the subsystem it lacks
 
+**Status** (triaged 2026-12-15 against `specs/theorem.md`, from this file's own text; not re-verified against code): **superseded** — its §1 inventory by ADR-057 (Accepted), its residual enforcement by `2026-12-13-adr-057-enforcement-points-verified.md`. Kept as the record of the manufactured-evidence steps. Clause: (A).
+
 **Date**: 2026-12-12
 **From**: implementer (enforcement-parity, BDD-honesty tranche 2)
 **To**: architect

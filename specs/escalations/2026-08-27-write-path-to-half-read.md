@@ -1,5 +1,7 @@
 # Write path to half-of-read — feasibility, blocked at the design layer
 
+**Status** (triaged 2026-12-15 against `specs/theorem.md`, from this file's own text; not re-verified against code): **open** — performance, blocked at the design layer. Clause: (P) only — no safety clause at stake.
+
 **Date:** 2026-08-27
 **HEAD:** `925a1be` (main; last write-path commit `88d9d53` per #226, 2026-06-11)
 **Asked of:** analyst/adversary — "the architecture promises a write
