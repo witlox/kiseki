@@ -4675,8 +4675,10 @@ written.
     `I-CS1` and `I-L5`.
   - `I-L4` is WIRED with a surviving mutant, explained in its row.
   - `I-C2` moved to UNBUILT (#343).
-  - Not done: the kernel-only probe was run for `I-A2` alone. `I-K1`,
-    `I-K2` and `I-L3` were not re-probed.
+  - No further ENFORCED candidates. `I-A2` and `I-L4` are the only
+    WIRED rows with both a unit and a bridge, and step 4 showed that
+    neither kernel decides on the shipped path. Every other WIRED row
+    lacks a unit or a bridge.
 - **Escalations written (2026-12-15).** One file per open issue, each
   naming its obligation rows (generated from the table), the layer at
   fault, the failing test owed and the decision owed:
