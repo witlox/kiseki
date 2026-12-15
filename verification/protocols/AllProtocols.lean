@@ -52,6 +52,12 @@ theorem all_protocols_verified :
 #print axioms DecoupledAckRaft.committed_log_entry_immutable
 #print axioms DecoupledAckRaft.step_preserves_invariant
 #print axioms DecoupledAckRaft.posix_sync_commit_immediately_visible
+#print axioms DecoupledAckRaft.replica_logs_prefix_comparable
+#print axioms DecoupledAckRaft.acked_intent_held_by_live_replica
+#print axioms DecoupledAckRaft.intent_kept_or_logged
+#print axioms DecoupledAckRaft.step_preserves_quorum_invariant
+#print axioms DecoupledAckRaft.witness_ack_crash_incorporate_replicate
+#print axioms DecoupledAckRaft.ack_below_quorum_is_lost
 
 #print axioms ChunkRefcountConvergence.applyTrace_preserves_digest
 #print axioms ChunkRefcountConvergence.refcount_converges_order_independently

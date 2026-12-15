@@ -3,7 +3,7 @@
 This directory contains Kiseki's machine-checked formal verification suite combining:
 
 1. **24 In-Place Rust MIR Verification Units** built with Google's [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`), capturing compiled MIR directly from **153 live production functions** under `crates/` and replaying total-correctness proofs inside a standalone, sandboxed Lean 4.35.0 kernel (`linux_bwrap`, ExecSeal Tier 1) with **zero duplicated `.rs` files** in `verification/`.
-2. **10 Mechanized Lean 4 Protocol Modules** (`verification/protocols/`) proving **73 replayed theorems**: decoupled ack and durability, chunk refcount convergence, hydrator compaction-gap safety, shard drain, slab tiering, key/envelope separation, native-gateway semantics, advisory isolation, boot order and the composition overlay. All are independently replayed through `leanexport` + `nanoda_bin`. Four modules were retired on 2026-12-15 by the Phase 23b bridge review: `BlockJournalCrash`, `TierQuotaAccounting`, `DeviceInventoryBudgets` and `AuditOrderingAndAvailability`.
+2. **10 Mechanized Lean 4 Protocol Modules** (`verification/protocols/`) proving **79 replayed theorems**: decoupled ack and durability, chunk refcount convergence, hydrator compaction-gap safety, shard drain, slab tiering, key/envelope separation, native-gateway semantics, advisory isolation, boot order and the composition overlay. All are independently replayed through `leanexport` + `nanoda_bin`. Four modules were retired on 2026-12-15 by the Phase 23b bridge review: `BlockJournalCrash`, `TierQuotaAccounting`, `DeviceInventoryBudgets` and `AuditOrderingAndAvailability`.
 3. **The mechanized theorem** (`verification/theorem/`, Phase 23 of `specs/implementation/enforcement-parity.md`). It contains:
    - `specs/theorem.md`'s abstract model and failure model;
    - a symbolic security layer for (N);
@@ -21,11 +21,11 @@ This directory contains Kiseki's machine-checked formal verification suite combi
 
    `lemma-index.py` checks `theorem.md` §5 against the derivation's signatures.
 
-   **40 bridge theorems** are replayed too (`Bridge*.lean`). Each maps one protocol module into the abstract model and proves an abstract lemma from that module's own theorems. All ten protocol modules are bridged, and four more were retired. (N) is derived from its lemmas symbolically. (P) is stated and not proved. See `specs/theorem.md` §8.
+   **43 bridge theorems** are replayed too (`Bridge*.lean`). Each maps one protocol module into the abstract model and proves an abstract lemma from that module's own theorems. All ten protocol modules are bridged, and four more were retired. (N) is derived from its lemmas symbolically. (P) is stated and not proved. See `specs/theorem.md` §8.
 
 **Coverage, re-measured 2026-12-15 after Phase 23c.** `python3 verification/invariant-attribution.py --coverage` gives two figures:
 
-- **158 of the 218 invariants are claimed** by a row of the tables below, and the attribution gate checks each claim.
+- **160 of the 218 invariants are claimed** by a row of the tables below, and the attribution gate checks each claim.
 - **182 of 218 are named** by some `.lean` file outside `verification/theorem/`. This figure counts docstring mentions too.
 
 Lemma hypotheses in `verification/theorem/` are excluded by rule, because naming an ID there assumes the invariant.
@@ -37,7 +37,7 @@ Before the review the figures were 201 claimed and 202 of 211 named. The drop co
 
 Phase 23c then trimmed rows 9 and 11 to what their bridges support (160 → 156). `I-TQ` and `I-DI` now have no claim. Per-module verdicts are in `enforcement-parity.md` Phases 23b and 23c.
 
-Read that number for exactly what it measures: an invariant is "named" when a `.lean` file references its ID. It is a *claim-attribution* figure, gated by `verification/invariant-attribution.py` (**175 claims supported, 0 unsupported, 0 allowlisted** across 34 rows). It is **not** an enforcement figure and not a per-invariant proof-depth figure: for the protocol modules the haystack is the module's own file, so those claims are self-witnessing. The bridges in `verification/theorem/` are what show a module's theorems support an abstract lemma. No protocol module is bound to production Rust. See [Claimed but not proven](#claimed-but-not-proven) for the IDs this file used to claim and no longer does. For the full architectural overview, spec-first methodology, memory/FFI contracts, and trust boundary documentation, see [`docs/architecture/formal-verification.md`](../docs/architecture/formal-verification.md).
+Read that number for exactly what it measures: an invariant is "named" when a `.lean` file references its ID. It is a *claim-attribution* figure, gated by `verification/invariant-attribution.py` (**177 claims supported, 0 unsupported, 0 allowlisted** across 34 rows). It is **not** an enforcement figure and not a per-invariant proof-depth figure: for the protocol modules the haystack is the module's own file, so those claims are self-witnessing. The bridges in `verification/theorem/` are what show a module's theorems support an abstract lemma. No protocol module is bound to production Rust. See [Claimed but not proven](#claimed-but-not-proven) for the IDs this file used to claim and no longer does. For the full architectural overview, spec-first methodology, memory/FFI contracts, and trust boundary documentation, see [`docs/architecture/formal-verification.md`](../docs/architecture/formal-verification.md).
 
 ---
 
@@ -209,7 +209,7 @@ Multi-node Raft message interleavings, out-of-order RPC arrivals, and mid-flush 
 
 | # | Lean 4 Module | Invariants & ADRs Verified | Key Mechanized Theorems |
 |---|---------------|----------------------------|-------------------------|
-| 1 | `protocols/DecoupledAckRaft.lean` | **`I-L3`**, **`I-L5`**, **`I-CS1`**, **`I-NG2`**, **`I-NG16`**, **`ADR-047`** | `quorum_intersection_nonempty`, `acked_write_survives_in_every_recovery_quorum`, `committed_log_entry_immutable`, `step_preserves_invariant` (all-or-nothing multi-chunk visibility), `posix_sync_commit_immediately_visible` |
+| 1 | `protocols/DecoupledAckRaft.lean` | **`I-L1`**, **`I-L2`**, **`I-L3`**, **`I-L5`**, **`I-CS1`**, **`I-NG2`**, **`I-NG16`**, **`ADR-047`** | `quorum_intersection_nonempty`, `acked_write_survives_in_every_recovery_quorum`, `committed_log_entry_immutable`, `step_preserves_invariant` (all-or-nothing multi-chunk visibility), `posix_sync_commit_immediately_visible`, `replica_logs_prefix_comparable` (`I-L1` over per-replica committed logs), `acked_intent_held_by_live_replica` and `intent_kept_or_logged` (`I-L2`: an intent acked on a quorum survives every crash `F2` allows; an ack below quorum is the counter-model) |
 | 2 | `protocols/ChunkRefcountConvergence.lean` | **`I-C2`**, GH `#241` | `applyTrace_preserves_digest`, `refcount_converges_order_independently` (`pending_decrements` drains to `0` and `liveRefcount = adds - decs` under arbitrary arrival order), `early_decrement_commutes_with_create`, `gc_eligible_iff_zero_net_refs_and_no_holds` |
 | 4 | `protocols/HydratorCompactionGap.lean` | **`I-CP1`**, **`I-CP5`**, **`I-CP5b`**, **`I-V2`**, **`I-X3`**, **`ADR-040`** | `empty_read_deltas_never_false_halts` (`I-CP5b`), `positive_gap_evidence_halts` (`I-CP5`), `batch_commit_preserves_replay_prefix`, `halt_noninterference_across_shards` (`I-CP4`), `transient_retry_bounded_and_promotes` (`I-CP6`) |
 | 5 | `protocols/TopologyDrainAndMerge.lean` | **`I-N3`**, **`I-SF3`**, **`I-O1`**, **`I-PN5`**, **`I-PN9`** | `stepMigration_preserves_rf_floor`, `eviction_implies_all_shards_replaced_and_at_rf`, `split_range_exact_partition`, `mergeDeltasByHlc_preserves_sorted`, `inline_redb_gc_preserves_all_live_deltas`, `topology_event_or_lag_always_evicts_affected_layout` |
@@ -266,8 +266,8 @@ with a reason rather than a silent omission.
 Four of these (`I-FUSE-5`, `I-FUSE-6`, `I-K13`, `I-O7`) would be better served
 by a falsifiable test than by a proof, and `I-O4` cannot be served by either
 until its mechanism is specified. Together with the four G34 invariants (named only as lemma
-hypotheses), `I-K21` (Phase 23e), named only as a lemma hypothesis, and the 46 claims the bridge reviews dropped,
-they are the 60 unclaimed IDs. Do not read the 60 as "proofs outstanding".
+hypotheses), `I-K21` (Phase 23e), named only as a lemma hypothesis, and the 44 claims the bridge reviews dropped and no later module restored,
+they are the 58 unclaimed IDs. Do not read the 58 as "proofs outstanding".
 
 ---
 
@@ -313,7 +313,7 @@ verification/
 ├── inplace_fuse_safety_kernel/                    # Unit 24: crates/kiseki-fuse/src/fuse_safety_kernel.rs
 ├── protocols/                                     # Mechanized Lean 4.35.0 distributed protocol & crash proofs
 │   ├── lean-toolchain                             # Pinned leanprover/lean4:v4.35.0
-│   ├── DecoupledAckRaft.lean                      # Quorum intersection, ADR-047 durability, I-L3/I-L5/I-NG16
+│   ├── DecoupledAckRaft.lean                      # Quorum intersection, ADR-047 durability, I-L1/I-L2/I-L3/I-L5/I-NG16
 │   ├── ChunkRefcountConvergence.lean              # Out-of-order refcount parking & GC convergence (I-C1/I-C2/I-C2b)
 │   ├── HydratorCompactionGap.lean                 # Atomic hydrator progression & no-false-halt (I-CP1..6, ADR-040)
 │   ├── TopologyDrainAndMerge.lean                 # Voter drain RF floor, split partition, HLC merge, bus lag (I-N3/5, I-L14/15, I-PN5/9)

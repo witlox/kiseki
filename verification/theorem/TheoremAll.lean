@@ -40,6 +40,9 @@ import BridgeNativeGatewaySemantics
 #print axioms Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_L5
 #print axioms Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_CS1_ack
 #print axioms Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_V2_watermark
+#print axioms Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_L1
+#print axioms Kiseki.Theorem.BridgeDecoupledAckRaft.bridge_I_L2
+#print axioms Kiseki.Theorem.BridgeDecoupledAckRaft.witness_meets_bridge_hypotheses
 #print axioms Kiseki.Theorem.BridgeChunkRefcountConvergence.bridge_I_C2
 #print axioms Kiseki.Theorem.BridgeChunkRefcountConvergence.coupled_admits_deletion
 #print axioms Kiseki.Theorem.BridgeBootOrderAndPlacement.cp_move_supports_I_X3
