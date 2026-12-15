@@ -230,8 +230,8 @@ material. Two layers: system keys (cluster admin) and tenant key wrapping
 (tenant admin via tenant KMS). Orchestrate crypto-shred. Manage key
 epochs.
 
-**Key entities**: System DEK, System KEK, Tenant KEK, Key epoch,
-Envelope, System key manager, Tenant KMS.
+**Key entities**: System DEK, System master key, Tenant KEK, Object
+secret, Tenant root, Key epoch, Envelope, System key manager, Tenant KMS.
 
 **Owns**: Key lifecycle (create, rotate, escrow, destroy), wrapping
 operations, epoch tracking, crypto-shred orchestration, audit trail

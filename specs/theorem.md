@@ -52,12 +52,12 @@ advantage.
 | D5 | **Shard truth** `𝕋_s` | The triple `(κ_s,b , L_s[b..] , I_s)`. The **visible** shard state is `σ_s = fold(κ_s,b , L_s[b..])`; `I_s` is truth that is durable but not yet visible. A write through a POSIX surface is never in `I_s` when acknowledged, because those surfaces apply synchronously (ADR-047 Rev-2 F-3); `I_s` may still hold other surfaces' writes at that moment |
 | D5b | **Control-plane log** `L_cp` | The control plane's Raft log: the shard map `M`, tenants, namespaces, policies, placement, device and node lifecycle (ADR-049 §D2, ADR-050). It has its own base below its own compaction point, as D4. **System truth** `𝕋 = (⨆_s 𝕋_s , L_cp)`; (O) and (D) apply to `L_cp` as to every `L_s` |
 | D6 | Shard map `M(t)` | Partitions each namespace's `hashed_key` space among the shards live at `t` (`I-L15`); split and merge change it. System state `σ(t) = ⨆_{s ∈ M(t)} σ_s(t)`, a disjoint union. This is a **definition**, so (T) has to say more than it |
-| D7 | Chunk store `C` | `ChunkId ⇀ Envelope`, write-once (`I-C1`). `id = H(plaintext)` for default tenants, `HMAC_{k_t}(plaintext)` for opted-out ones (`I-K10`). `durable(C, t) ⊆ dom C` — chunks meeting the durability standard at `t` |
+| D7 | Chunk store `C` | `ChunkId ⇀ Envelope`, write-once (`I-C1`). `id = HMAC_{k_t}(plaintext)` by default, `H(plaintext)` for tenants that opt in to cross-tenant dedup (`I-K10`, §7 G37). `durable(C, t) ⊆ dom C` — chunks meeting the durability standard at `t` |
 | D8 | References `refs(σ)` | The chunk IDs referenced by the compositions in `σ` |
 | D9 | View | Descriptor `d` with projection `π_d : State → View_d`. A view at watermark `w` is `π_d(σ_s|≤w)`, where `σ_s|≤w = fold(σ⁰_s, L_s[..w])` is the fold of the truth up to sequence `w`. A **pin** keeps a prefix `w` readable until its TTL expires (`I-V4`). `Live(t)` — the prefixes readable at `t`: each shard's current state plus every unexpired pin |
 | D10 | Principals `P` | Tenant workloads, tenant admins, the cluster admin, Kiseki processes, and the adversaries of `A-E4` (malicious insider, physical thief, network observer). `keys(P)` — the key material `P` holds, **or may cause to be used on its behalf**: a workload authorized for `t` has `K_t ∈ keys(P)` in this sense, because the gateway decrypts for it (`I-T1`, `I-T4`; §7 G36b) |
 | D11 | Observation `obs_P(E)` | Everything `P` can observe in execution `E`: bytes on any device it can read, traffic on any link it can watch, logs, metrics, admin / advisory / telemetry responses, timing. A **random variable** over the system's coins (nonces, key generation). `obs_P^{≥τ}(E)` — the part observed at or after `τ`. `obs_P^{∖t}(E)` — the part outside `t`'s **client domain**: the processes of workloads authorized for `t` and the compute nodes they run on, including the client library's cache there (`I-CC2`, §7 G36b) |
-| D12 | Tenant-equivalence `E ≈_t E'` | `E` and `E'` differ only in tenant `t`'s plaintexts, and agree on (a) the length of every plaintext — of every chunk, which under content-defined chunking is a function of content, not only of total length, and of every delta payload (names, attributes, inline data; `I-L7`), which `I-T1` declassifies except where `I-K14` padding applies (§7 G36a); (b) for default-dedup tenants, the chunk ID `H(p)` of each chunk `p`, which lets anyone who sees chunk IDs confirm a candidate plaintext and subsumes equality with another tenant's; (c) for opted-out tenants, which of `t`'s own chunks are equal — the per-tenant keyed ID still deduplicates within the tenant. (a)–(c) are the **declared declassification**: `A-K4` accepts (b); `I-X2` and `I-K10` imply (c); (a) follows from the chunking rule in `ubiquitous-language.md` and **no assumption yet accepts it** (G27) |
+| D12 | Tenant-equivalence `E ≈_t E'` | `E` and `E'` differ only in tenant `t`'s plaintexts, and agree on (a) the length of every plaintext — of every chunk, which under content-defined chunking is a function of content, not only of total length, and of every delta payload (names, attributes, inline data; `I-L7`), which `I-T1` declassifies except where `I-K14` padding applies (§7 G36a); (b) for tenants that opt in to cross-tenant dedup, the chunk ID `H(p)` of each chunk `p`, which lets anyone who sees chunk IDs confirm a candidate plaintext and subsumes equality with another tenant's; (c) for every other tenant (the default, §7 G37), which of `t`'s own chunks are equal — the per-tenant keyed ID still deduplicates within the tenant. (a)–(c) are the **declared declassification**: `A-K4` accepts (b); `I-X2` and `I-K10` imply (c); (a) follows from the chunking rule in `ubiquitous-language.md` and **no assumption yet accepts it** (G27) |
 | D13 | Audit log `𝒜` | Append-only sequence of audit records. `π_t(𝒜)` — tenant `t`'s export; `π_adm(𝒜)` — the cluster-admin view |
 | D13b | Security-relevant events `E_sec` | The **closed** set of event classes clause (A) quantifies over — enumerated in §4 (A). An event outside it is not required to be audited. Adding a class is a spec change |
 | D14 | `ack(δ, t)` | The client receives success, at time `t`, for the write carrying `δ` |
@@ -658,6 +658,16 @@ Bridging also found Lean defects. They are recorded in
 | G36c | (N) line 2, `β` | `β` was the `I-K15` bound, whose minimum is 5 s. `I-CC12` wipes cached plaintext within `min(key_health_interval, max_disconnect_seconds)`, which is 30 s by default. With a 5 s TTL the shred line was false for the client cache | `β` is the larger of the two bounds |
 | G36d | Ax-C | `I-PN7` keeps a plaintext NFS fallback (two flags). Under it, tenant plaintext crosses a link in the clear and line 1 is false for a network observer | Ax-C: every link that carries tenant data is authenticated and encrypted. The fallback takes a deployment outside the theorem |
 
+### G37 — the default dedup policy, and the tenant KEK (2026-12-15)
+
+Found by resolving `escalations/2026-12-15-tenant-kek-wraps-no-secret.md`.
+Neither part changes a clause; both change what the lemmas and D12 say.
+
+| ID | Where | Defect | Resolution |
+|---|---|---|---|
+| G37a | `I-K10`, `I-X2`, `I-T1`, D7, D12 (b)–(c), `A-K3`, `A-K4` | The spec made global-hash dedup the default. ADR-044 required per-tenant dedup for all tenant data, because a visible `H(p)` is a confirmation oracle for any guessed plaintext. The two contradicted each other, and the choice is a policy trade-off between confidentiality and storage | Owner decision: per-tenant (HMAC) dedup is the default, and cross-tenant dedup is an opt-in. D12 (b) now applies to opted-in tenants only. The default tenant's declassification is (c), which is smaller |
+| G37b | `I-K3`, `I-K17`, `I-K20` | `I-K3` named a mechanism ("DEK wrapped with tenant KEK") that ADR-003 never built. `I-K17` and `I-K20` assumed the only wrapped thing is a chunk envelope | `I-K3` states the property: the DEK cannot be derived without the tenant KEK. `I-K17` binds the wrapped object's ID. `I-K20` re-wraps every tenant-wrapped secret, including the tenant root |
+
 ## 8. Mechanization
 
 **The theorem is mechanized (Phase 23, completed 2026-12-15) in three
@@ -758,8 +768,8 @@ What (N)'s derivation does and does not say:
   enforcement, and the ρ entries name the surface rules that are meant
   to.
 - `≈_t` is exactly D12, so (N) is as strong as D12's declassification
-  and no stronger. A default-dedup tenant's chunk contents are pinned by
-  their IDs. The proof therefore claims nothing about them, which is
+  and no stronger. A tenant opted in to cross-tenant dedup has its chunk
+  contents pinned by their IDs. The proof therefore claims nothing about them, which is
   D12 (b)'s "confirm a candidate plaintext".
 - In the reference model every principal observes every artifact, the
   strongest observer the model has.

@@ -8,7 +8,10 @@ analyst and implementer layers are owed.**
   - ADR-044 rev 3: the tenant root;
   - ADR-002 clarified;
   - ADR-007, ADR-028, ADR-040, ADR-042 and ADR-044 made consistent.
-- **Analyst (next):** I-K3, I-K10, D12 (b), A-K4, the glossary and F-K4.
+- **Analyst (done):** G37 in `theorem.md` §7. I-K3, I-K10, I-K17,
+  I-K20, I-X2, I-T1, D7, D12 (b)/(c), A-K3, A-K4, the glossary, the
+  domain model and F-K4 now agree with ADR-003 Rev 2.
+- **Lean (next):** the model and the bridge.
 - **Implementer:** the code change. It is a separate story and out of
   Phase 23d's scope.
 
@@ -136,3 +139,25 @@ A-K4 to match.
 - That question is open for the architect and the analyst. Rev 2 does
   not depend on its answer, because the wrapped secret is opaque wherever
   the reference sits.
+
+## Analyst step (2026-12-15)
+
+`theorem.md` §7 G37 records the change. No clause changed. No invariant
+was added, and the count stays 215.
+
+**Inferences, stated rather than asked:**
+- The tenant root needs no invariant of its own. The glossary defines it
+  as tenant key material, which puts it under `I-K15`'s crypto-shred
+  cache TTL. `I-K20` now names it among the secrets that migration
+  re-wraps.
+- `I-K3` states the property (the DEK cannot be derived without the
+  tenant KEK), not a mechanism. ADR-003 Rev 2 is one mechanism that meets
+  it.
+
+**Owed to the implementer.** These are Gherkin step texts whose bindings
+live in `crates/kiseki-acceptance`, so changing the text could unbind a
+step. They still state the old model:
+- `specs/features/chunk-storage.feature:12-13`: "cross-tenant dedup
+  enabled (default)" and "opted out (HMAC chunk IDs)";
+- `specs/features/external-kms.feature:79`: "unwrapped derivation
+  parameters".

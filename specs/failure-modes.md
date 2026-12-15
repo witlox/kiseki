@@ -153,15 +153,15 @@ Severity scale: **P0** (cluster-wide outage), **P1** (tenant-wide outage),
 | **Recovery** | Full re-encryption with new KEK. Incident response: audit log review, scope assessment. Crypto-shred old epoch keys after re-encryption completes. |
 | **Severity** | **P1** (security incident) |
 
-### F-K4: Key compromise — system KEK exposed
+### F-K4: Key compromise — system master key exposed
 
 | Field | Value |
 |---|---|
-| **Description** | Attacker obtains the system KEK |
-| **Blast radius** | All system DEKs can be unwrapped. Combined with tenant KEK: full data access. Without tenant KEK: attacker can decrypt system layer but not tenant layer. |
+| **Description** | Attacker obtains the system master key |
+| **Blast radius** | The system layer of every object (ADR-003 `sys_key`). No DEK without the object secret. Combined with a tenant KEK: that tenant's data. Without it: no data, except confirming candidate plaintexts of chunks opted in to cross-tenant dedup (already declassified, `theorem.md` D12 (b)). |
 | **Detection** | Out-of-band (security audit, intrusion detection) |
-| **Degradation** | System KEK rotation. Full re-encryption of all system DEK wrappings. |
-| **Recovery** | Rotate system KEK. Re-wrap all system DEKs with new system KEK. If attacker also has tenant KEK: full re-encryption of affected data. |
+| **Degradation** | Master-key epoch rotation. Re-encryption of existing objects needs each object's secret, so it runs acting for each tenant (`I-K6`, `I-T4`). |
+| **Recovery** | Rotate the master key; re-encrypt objects under the new epoch as tenants allow; retire the old epoch at explicit cutover. If the attacker also has a tenant KEK: rotate it and re-encrypt that tenant's data. |
 | **Severity** | **P0** (security incident) |
 
 ### F-K1a: Vault provider — sealed or token expired (ADR-028)
@@ -193,7 +193,7 @@ Severity scale: **P0** (cluster-wide outage), **P1** (tenant-wide outage),
 | **Description** | AWS KMS ThrottlingException, region unavailable, or IAM role expired |
 | **Blast radius** | One tenant using AWS KMS provider |
 | **Detection** | HTTP 429 (throttle) or 503 (region). IAM: 403. |
-| **Degradation** | Cached derivation params sustain reads within TTL. Rate limiting triggers backoff. |
+| **Degradation** | Cached object secrets sustain reads within TTL. Rate limiting triggers backoff. |
 | **Recovery** | Wait for rate limit reset, region recovery, or IAM role refresh. |
 | **Severity** | **P1** (tenant-scoped) |
 
@@ -204,7 +204,7 @@ Severity scale: **P0** (cluster-wide outage), **P1** (tenant-wide outage),
 | **Description** | HSM device disconnected, session expired, or PIN lockout after failed attempts |
 | **Blast radius** | One tenant using PKCS#11 provider |
 | **Detection** | C_WrapKey/C_UnwrapKey returns CKR_TOKEN_NOT_PRESENT or CKR_PIN_LOCKED |
-| **Degradation** | Cached derivation params sustain reads within TTL. No fallback for PIN lockout. |
+| **Degradation** | Cached object secrets sustain reads within TTL. No fallback for PIN lockout. |
 | **Recovery** | Reconnect HSM or reset PIN via HSM admin console (out-of-band). |
 | **Severity** | **P1** (tenant-scoped) |
 
@@ -728,7 +728,7 @@ These failure modes were promoted from `specs/implementation/libfuse-swap.md` pe
 
 | Severity | Count | Examples |
 |---|---|---|
-| P0 | 2 | System key manager loss, system KEK compromise (F-NG11 replay attack: P0 *if mTLS bypass exists*; design-resistant, see A-NG19) |
+| P0 | 2 | System key manager loss, system master key compromise (F-NG11 replay attack: P0 *if mTLS bypass exists*; design-resistant, see A-NG19) |
 | P1 | 7 | Tenant KMS loss, log corruption, key compromise, algo deprecation, control plane down, network partition (wide), crypto-shred with cached plaintext (F-CC3) |
 | P2 | 13 | Shard quorum loss, compaction storm, stale view, federation peer down, chunk loss, crypto-shred window, network partition (narrow), advisory outage, advisory audit storm, control plane quorum loss (F-O8), DEK fetch failure (F-NG5), native heartbeat starvation if observed (F-NG7), **RDMA QP-cleanup leak under churn (F-NG15)** |
 | P3 | 26 | Gateway crash, client crash, device failure, split latency, replay attack (S3 layer), bitmap corruption, extent leak, cache crash plaintext (F-CC1), L2 NVMe corruption (F-CC2), staging NVMe exhaustion (F-CC4), drain interrupted (F-O4), drain refused (F-O5), merge/split race (F-O6), node-add mid-operation (F-O7), merge convergence timeout (F-O9), native cert/payload mismatch (F-NG1), native stream interrupted (F-NG2), native leader-change mid-stream (F-NG3), native lease holder crash (F-NG4), native heartbeat starvation steady-state (F-NG7), native cert revocation mid-stream (F-NG8), native clock skew (F-NG9), native proxy mid-fail (F-NG10), native multi-chunk PUT partial failure (F-NG12), **native binding-probe failure (F-NG14)** |
