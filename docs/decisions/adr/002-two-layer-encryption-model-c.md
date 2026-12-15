@@ -1,6 +1,6 @@
 # ADR-002: Two-Layer Encryption Model (C)
 
-**Status**: Accepted
+**Status**: Accepted. Clarified 2026-12-15: "derivation material" must include a secret (ADR-003 Rev 2).
 **Date**: 2026-04-17
 **Context**: Q-K-arch1, I-K1 through I-K14
 
@@ -10,8 +10,11 @@ Single data encryption pass at the system layer. Tenant access via key wrapping.
 No double encryption.
 
 - System DEK encrypts chunk data (AES-256-GCM via FIPS module)
-- Tenant KEK wraps access to system DEK derivation material
-- System key manager derives per-chunk DEKs via HKDF (see ADR-003)
+- Tenant KEK wraps a **secret input** to the system DEK derivation: the
+  per-object secret of ADR-003 Rev 2. The system master key alone and the
+  tenant KEK alone each yield no DEK.
+- Storage nodes derive per-object DEKs locally via HKDF from both inputs
+  (see ADR-003)
 
 ## Rationale
 

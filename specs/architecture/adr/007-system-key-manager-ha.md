@@ -15,7 +15,9 @@ as `kiseki-keyserver` on dedicated nodes. It stores system master keys
 ```
 kiseki-keyserver (3-5 nodes, Raft)
   ├── Stores: system master keys (one per epoch, ~32 bytes each)
-  ├── Derives: system DEK = HKDF(master_key, chunk_id) — stateless
+  ├── Derives: nothing per chunk. Storage nodes derive sys_key and the
+  │            DEK locally (ADR-003 Rev 2); the DEK also needs the
+  │            tenant-wrapped object secret
   ├── Manages: epoch lifecycle (create, rotate, retain, destroy)
   └── Audits: all key events to audit log
 ```

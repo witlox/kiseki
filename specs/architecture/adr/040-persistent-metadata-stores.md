@@ -203,6 +203,9 @@ Each redb has two tables:
 // compositions.redb
 const COMPOSITIONS: TableDefinition<'_, &[u8;16], &[u8]>
     = TableDefinition::new("compositions");      // value = postcard(Composition)
+// Each chunk reference in a Composition carries its chunk secret only as
+// an opaque blob wrapped under the tenant KEK (ADR-003 Rev 2). The hydrator
+// copies the blob and never unwraps it; this store holds no unwrapped secret.
 const META: TableDefinition<'_, &str, &[u8]>
     = TableDefinition::new("meta");              // see D4
 

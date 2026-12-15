@@ -150,8 +150,7 @@ GCP Cloud KMS follow the same adapter pattern.
 | `rewrap` | `ReEncrypt` (server-side, no plaintext exposure) |
 
 **Key difference**: With cloud KMS, the KEK material **never leaves
-the cloud provider**. Kiseki sends the derivation parameters (epoch +
-chunk_id) to KMS for wrapping/unwrapping. This is strictly more secure
+the cloud provider**. Kiseki sends the object secret (ADR-003 Rev 2) to KMS for wrapping/unwrapping. This is strictly more secure
 than local caching but adds network latency per operation.
 
 **Caching strategy**: Kiseki caches the **unwrapped derivation
@@ -187,7 +186,7 @@ YubiHSM). PKCS#11 is the standard C API for cryptographic tokens.
 **Material model**: Remote only. HSM keys are `CKA_SENSITIVE` and
 `CKA_EXTRACTABLE=FALSE` by default — material never leaves the HSM.
 All wrap/unwrap operations execute on the HSM hardware. Kiseki caches
-unwrapped derivation parameters (same as cloud KMS model).
+unwrapped object secrets (same as cloud KMS model).
 
 **Transport**: Local — PKCS#11 is a C shared library (`.so`/`.dylib`)
 loaded via FFI. The HSM may be network-attached (e.g., Luna Network
@@ -211,10 +210,11 @@ HSM), but the PKCS#11 interface is local to the host.
 /// The caller's code path is identical in both cases.
 #[async_trait]
 pub trait TenantKmsProvider: Send + Sync {
-    /// Wrap DEK derivation parameters (epoch + chunk_id) with the
-    /// tenant KEK. The `aad` binds the wrapped ciphertext to its
-    /// envelope context (typically chunk_id), preventing splice attacks.
-    /// Returns opaque ciphertext stored in the envelope.
+    /// Wrap a secret input to DEK derivation with the tenant KEK: an
+    /// object secret, or the tenant root (ADR-003 Rev 2, ADR-044 rev 3).
+    /// The `aad` binds the wrapped ciphertext to its object (the
+    /// object_id), preventing splice attacks. Returns an opaque blob,
+    /// stored with the delta or the chunk reference.
     async fn wrap(
         &self,
         tenant: &OrgId,
@@ -222,7 +222,7 @@ pub trait TenantKmsProvider: Send + Sync {
         aad: &[u8],
     ) -> Result<Vec<u8>, KmsProviderError>;
 
-    /// Unwrap DEK derivation parameters from envelope ciphertext.
+    /// Unwrap a secret wrapped by `wrap`.
     /// The `aad` must match the value used during wrapping.
     async fn unwrap(
         &self,
@@ -372,15 +372,15 @@ impl fmt::Debug for KmsAuthConfig {
 
 The existing `KeyCache` (cache.rs) is reused for providers with local
 material. Remote-only providers (AWS KMS, PKCS#11) cache unwrapped
-derivation parameters instead.
+object secrets and the tenant root instead.
 
 | Provider | What is cached | Cache miss action |
 |----------|---------------|-------------------|
 | Internal | KEK material (32 bytes) | Fetch from tenant key Raft store |
 | Vault | KEK material or nothing (configurable) | `POST /transit/decrypt` |
 | KMIP | KEK material or nothing (depends on server) | `Encrypt`/`Decrypt` operation |
-| AWS KMS | Unwrapped derivation params | `Decrypt` API call |
-| PKCS#11 | Unwrapped derivation params | `C_UnwrapKey` |
+| AWS KMS | Unwrapped object secrets, tenant root | `Decrypt` API call |
+| PKCS#11 | Unwrapped object secrets, tenant root | `C_UnwrapKey` |
 
 **I-K15 applies**: Cache TTL bounded to [5s, 300s] regardless of
 provider. This ensures crypto-shred takes effect within the TTL
