@@ -2,6 +2,7 @@
 
 **Status**: Accepted (2026-12-15, rev 7 — see revision history). Gate-1
 PASS at rev 4, conditional on Q22–Q38 landing in code.
+**Note (Phase 23e):** redb, named below as the metadata store, was removed by ADR-022 rev-7; every structured store is fjall. Read redb tables and `.redb` paths here as the rev-1 layout. The decision does not depend on the engine.
 **Date**: 2026-06-02
 **Deciders**: Architect role; implementer + adversary review before code
 **Context**: #129 perf-unblock surfaced that small-object store on redb is

@@ -121,7 +121,7 @@ main design risk.
 
 For `DedupPolicy::TenantIsolated` namespaces the chunk ID is HMAC-keyed per
 tenant, so the set is a singleton and the check is cheap. The expensive case is
-exactly the cross-tenant dedup default.
+cross-tenant dedup, which a tenant must opt in to: per-tenant dedup is the default (`theorem.md` G37, I-K10).
 
 ## Alternatives considered
 

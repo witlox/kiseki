@@ -1,6 +1,7 @@
 # ADR-024: Device Management, Storage Tiers, and Capacity Thresholds
 
 **Status**: Accepted (19/19 device-management BDD scenarios pass).
+**Note (Phase 23e):** redb, named below as the metadata store, was removed by ADR-022 rev-7; every structured store is fjall. Read redb tables and `.redb` paths here as the rev-1 layout. The decision does not depend on the engine.
 **Date**: 2026-04-20.
 **Deciders**: Architect + domain expert.
 

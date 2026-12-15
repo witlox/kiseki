@@ -1,6 +1,7 @@
 # ADR-029: Raw Block Device Allocator
 
 **Status**: Accepted
+**Note (Phase 23e):** redb, named below as the metadata store, was removed by ADR-022 rev-7; every structured store is fjall. Read redb tables and `.redb` paths here as the rev-1 layout. The decision does not depend on the engine.
 **Adversarial review**: 2026-04-22 (8 findings: 2H 4M 2L, all resolved)
 **Date**: 2026-04-22
 **Context**: ADR-022, ADR-024, ADR-005, I-C1 through I-C6

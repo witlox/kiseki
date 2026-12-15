@@ -187,7 +187,11 @@ The cluster admin sees:
 
 - system-level events (node joins, pool changes, key rotations);
 - tenant-anonymous or aggregated metrics;
-- no tenant-attributable content.
+- no tenant content.
+
+The anonymity is presentation policy above (N), not confidentiality.
+Which tenant references which chunk is declassified ([theorem](../architecture/theorem.md) D12), so the view
+limits what it shows, not what the system can know.
 
 Clause (A) requires that this view reveal nothing clause (N) forbids.
 

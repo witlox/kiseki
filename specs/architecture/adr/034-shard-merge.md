@@ -1,6 +1,7 @@
 # ADR-034: Shard Merge Mechanism
 
 **Status**: Accepted
+**Note (Phase 23e):** redb, named below as the metadata store, was removed by ADR-022 rev-7; every structured store is fjall. Read redb tables and `.redb` paths here as the rev-1 layout. The decision does not depend on the engine.
 **Date**: 2026-04-25
 **Deciders**: Architect + domain expert
 **Adversarial review**: 2026-04-25 (10 findings across ADR-033/034/035: 3H 6M 1L, all resolved)
