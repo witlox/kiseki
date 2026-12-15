@@ -27,6 +27,7 @@ From `specs/architecture/enforcement-map.md` (rows naming #336):
 - `I-NG7` — clause (A), verdict UNBUILT
 - `I-NG23` — clause (A), verdict UNBUILT
 - `I-WA8` — clause (A), verdict UNBUILT
+- `I-A3` — clause (A), verdict UNBUILT (added 2026-12-15: holds by absence; the plaintext-confinement check is owed once data-path events are recorded)
 
 ## Which layer is wrong
 

@@ -4786,3 +4786,15 @@ built, since no shipped surface can present a second tenant.
 
 Gate tally: 1 UNCHECKED (I-A3), 31 UNBUILT, 0 PROVEN-ONLY, 12 WIRED,
 1 ENFORCED.
+
+### I-A3 read (2026-12-15)
+
+The last UNCHECKED row is UNBUILT against #336. Every shipped audit
+`description` is system-level; no emitter copies tenant data, because no
+data-path event is recorded. The lemma holds by absence and no check
+exists to mutate. Read, not run.
+
+Tally: 0 UNCHECKED, 32 UNBUILT, 0 PROVEN-ONLY, 12 WIRED, 1 ENFORCED.
+One row misses the amended exit: **I-L4 is WIRED with a surviving mutant.**
+Next: a scenario that requires a hydrator-paused replica to catch up after
+GC runs, which `gc_boundary` +3 should break; else I-L4 is demoted.
