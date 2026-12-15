@@ -65,6 +65,84 @@ Every invariant from specs/invariants.md mapped to WHERE in the
 architecture it is intended to be enforced. Invariant without enforcement =
 violation — so an unverified row is an open question, not a reassurance.
 
+## Safety lemma obligations (Phase 24, machine-checked)
+
+This section is the exception to the banner above. It is not design intent:
+each row records the **evidence** that the shipped code meets one of the 45
+safety lemmas `specs/theorem.md` derives (T)–(A) from.
+`verification/lemma-obligations.py` (part of `make verify`) checks that:
+
+- every lemma has exactly one row;
+- every cited file, symbol, unit, bridge and mutant exists;
+- no verdict is above the evidence on its line.
+
+Scenario tags are computed from `@lemma:<ID>` tags in `specs/features/`,
+not typed here.
+
+**Verdicts**, lowest first:
+
+- `UNCHECKED`: nothing examined yet.
+- `UNBUILT`: no enforcement point exists; the notes name an issue.
+- `PROVEN-ONLY`: a kernel is verified, but the decision on the shipped
+  path is not shown to be its.
+- `WIRED`: the enforcement point decides, with caller evidence cited.
+- `ENFORCED`: as WIRED, plus a runnable tagged scenario and a killed
+  mutant.
+
+An Anneal unit in the unit column is a *claim* the attribution gate checks.
+It is not a bridge from the unit's spec to the lemma (step 2), and it is not
+evidence that the kernel decides on the shipped path (step 3).
+
+<!-- lemma-obligations:begin -->
+| lemma | clause | enforcement point | Anneal unit | kernel ⇒ lemma bridge | caller evidence | mutant | verdict | notes |
+|---|---|---|---|---|---|---|---|---|
+| `I-X3` | T | — | — | — | — | — | UNCHECKED | |
+| `I-V1` | T | — | `inplace_view_pin_kernel` | — | — | — | UNCHECKED | |
+| `I-L14` | T | — | `inplace_split_merge_kernel` | — | — | — | UNCHECKED | |
+| `I-L17` | T | — | — | — | — | — | UNCHECKED | |
+| `I-L1` | O | — | — | — | — | — | UNCHECKED | |
+| `I-L3` | O | — | — | — | — | — | UNCHECKED | |
+| `I-L15` | O | — | `inplace_shard_topology_kernel` | — | — | — | UNCHECKED | |
+| `I-L16` | O | — | — | — | — | — | UNCHECKED | |
+| `I-L2` | D | — | — | — | — | — | UNCHECKED | |
+| `I-L5` | D | — | — | — | — | — | UNCHECKED | |
+| `I-CS1` | D | — | — | — | — | — | UNCHECKED | |
+| `I-K6` | D | — | `inplace_key_epoch_dedup_kernel` | — | — | — | UNCHECKED | |
+| `I-K21` | D | — | — | — | — | — | UNCHECKED | |
+| `I-N3` | D | — | `inplace_node_drain_kernel` | — | — | — | UNCHECKED | |
+| `I-V2` | R | — | `inplace_view_pin_kernel` | — | — | — | UNCHECKED | |
+| `I-V3` | R | — | `inplace_view_pin_kernel` | — | — | — | UNCHECKED | |
+| `I-V5` | R | — | — | — | — | — | UNCHECKED | |
+| `I-CS2` | R | — | `inplace_tenant_policy_kernel`, `inplace_view_pin_kernel` | — | — | — | UNCHECKED | |
+| `I-K9` | R | — | `inplace_tenant_policy_kernel`, `inplace_view_pin_kernel` | — | — | — | UNCHECKED | |
+| `I-L4` | I | — | `inplace_log_shard_kernel`, `inplace_view_pin_kernel` | — | — | — | UNCHECKED | |
+| `I-C2` | I | — | `inplace_tenant_policy_kernel` | — | — | — | UNCHECKED | |
+| `I-C2b` | I | — | `inplace_key_epoch_dedup_kernel`, `inplace_tenant_policy_kernel` | — | — | — | UNCHECKED | |
+| `I-V4` | I | — | `inplace_view_pin_kernel` | — | — | — | UNCHECKED | |
+| `I-T1` | N | — | `inplace_tenant_policy_kernel` | — | — | — | UNCHECKED | |
+| `I-T3` | N | — | — | — | — | — | UNCHECKED | |
+| `I-K1` | N | `crates/kiseki-crypto/src/envelope.rs::seal_envelope` | — | — | gateway seals before every chunk write: `crates/kiseki-gateway/src/mem_gateway.rs:2939` (write), `crates/kiseki-gateway/src/mem_gateway.rs:1245` (multipart part); every persistence path takes `Envelope` (`crates/kiseki-chunk/src/store.rs:111`) | killed (2026-12-15) | WIRED | ENFORCED waits on `Envelope` going private: its fields are `pub` (`crates/kiseki-crypto/src/envelope.rs:22`), so a path that builds one around plaintext is not excluded by type. The scenario covers the S3 write path. |
+| `I-K2` | N | — | — | — | — | — | UNCHECKED | |
+| `I-K4` | N | — | — | — | — | — | UNCHECKED | |
+| `I-K10` | N | — | `inplace_key_epoch_dedup_kernel` | — | — | — | UNCHECKED | |
+| `I-K15` | N | — | `inplace_key_epoch_dedup_kernel`, `inplace_tenant_policy_kernel` | — | — | — | UNCHECKED | |
+| `I-L7` | N | — | — | — | — | — | UNCHECKED | |
+| `I-Auth1` | N | — | `inplace_spiffe_san_kernel` | — | — | — | UNCHECKED | |
+| `I-WA5` | N | — | `inplace_advisory_telemetry_budget_kernel` | — | — | — | UNCHECKED | |
+| `I-CC12` | N | — | `inplace_client_cache_kernel` | — | — | — | UNCHECKED | |
+| `I-A1` | A | — | `inplace_audit_policy_kernel` | — | — | — | UNCHECKED | |
+| `I-A2` | A | — | `inplace_audit_policy_kernel` | — | — | — | UNCHECKED | |
+| `I-A3` | A | — | `inplace_audit_policy_kernel` | — | — | — | UNCHECKED | |
+| `I-A6` | A | — | — | — | — | — | UNCHECKED | |
+| `I-A7` | A | — | — | — | — | — | UNCHECKED | |
+| `I-T4c` | A | — | — | — | — | — | UNCHECKED | |
+| `I-D2` | A | — | `inplace_crush_placement_kernel` | — | — | — | UNCHECKED | |
+| `I-N6` | A | — | — | — | — | — | UNCHECKED | |
+| `I-NG7` | A | — | — | — | — | — | UNCHECKED | |
+| `I-NG23` | A | — | — | — | — | — | UNCHECKED | |
+| `I-WA8` | A | — | `inplace_advisory_telemetry_budget_kernel` | — | — | — | UNCHECKED | |
+<!-- lemma-obligations:end -->
+
 ## Known coverage gaps in *this document*
 
 **The native-gateway family (`I-NG*`, ADR-042) has no section at all.** There is

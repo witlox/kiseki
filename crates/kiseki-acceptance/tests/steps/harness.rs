@@ -155,7 +155,7 @@ pub struct ServerHarness {
     /// The child process.
     process: Child,
     /// Tempdir for KISEKI_DATA_DIR — dropped on harness drop.
-    _data_dir: tempfile::TempDir,
+    data_dir: tempfile::TempDir,
     /// Allocated ports.
     pub ports: ServerPorts,
     /// gRPC channel to the data-path port.
@@ -221,7 +221,7 @@ impl ServerHarness {
 
         let mut harness = Self {
             process: child,
-            _data_dir: data_dir,
+            data_dir,
             ports: ports.clone(),
             grpc: tonic::transport::Channel::from_static("http://[::]:1") // placeholder
                 .connect_lazy(),
@@ -286,6 +286,37 @@ impl ServerHarness {
     }
 
     /// Build an S3 URL for the given path.
+    /// The server's `KISEKI_DATA_DIR`. Steps that inspect what the server
+    /// persisted (`I-K1`: no plaintext on a device) read it after
+    /// [`Self::stop`]. The directory lives until the harness drops.
+    #[must_use]
+    pub fn data_dir(&self) -> &std::path::Path {
+        self.data_dir.path()
+    }
+
+    /// Stop the server gracefully: SIGTERM, then up to 5 s for it to exit
+    /// and flush its stores, then SIGKILL. Idempotent.
+    pub fn stop(&mut self) {
+        if matches!(self.process.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        // SAFETY: `kill(2)` on our own child's pid; no memory is touched.
+        unsafe {
+            if let Ok(pid) = i32::try_from(self.process.id()) {
+                libc::kill(pid, libc::SIGTERM);
+            }
+        }
+        for _ in 0..100 {
+            if matches!(self.process.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+
     pub fn s3_url(&self, path: &str) -> String {
         format!("{}/{}", self.s3_base, path.trim_start_matches('/'))
     }

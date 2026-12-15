@@ -716,9 +716,11 @@ async fn then_hsm_internal(_w: &mut KisekiWorld) {
     // HSM internal operation — simulated.
 }
 
-#[then("only the unwrapped derivation parameters cross the PKCS#11 boundary")]
+#[then("only the unwrapped object secret crosses the PKCS#11 boundary")]
 async fn then_pkcs11_boundary(_w: &mut KisekiWorld) {
-    // Only epoch + chunk_id (40 bytes) cross the boundary, not the KEK.
+    // ADR-003 Rev 2: the HSM unwraps the object secret (the tenant-protected
+    // input to the system DEK derivation); the KEK never leaves it. Not
+    // asserted: the PKCS#11 provider is simulated (Phase 24 step 4).
 }
 
 #[then("KEK material never exists in host memory")]

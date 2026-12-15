@@ -281,16 +281,18 @@ Diamond workflow via `.claude/CLAUDE.md`. Role definitions in `.claude/roles/`.
 ## Pre-commit
 
 Run `make` before committing. `make verify` is an alias for `check`
-and runs **eleven** targets, not four: `rust-fmt-check`, `rust-clippy`,
-`test-fast`, `arch-check`, plus **seven** Python gates —
+and runs **fourteen** targets, not four: `rust-fmt-check`, `rust-clippy`,
+`test-fast`, `arch-check`, plus **ten** Python gates —
 `kernel-coverage`, `invariant-attribution`, `unit-source-integrity`,
 `unbound-steps`, `self-witnessing-steps`, `adr-impl-refs` (ADRs must not
-cite implementation that does not exist) and `adr-mirror`
+cite implementation that does not exist), `adr-mirror`
 (`docs/decisions/adr/` must be a byte-exact copy of
-`specs/architecture/adr/`; fix with `make docs-sync`). Derive the list
+`specs/architecture/adr/`; fix with `make docs-sync`), `theorem-sync`,
+`lemma-index` and `lemma-obligations` (one evidence row per safety lemma,
+no verdict above its evidence; Phase 24). Derive the list
 from the `check:` line rather than trusting this count.
 
-Six of the seven are regex heuristics over source text — strictly weaker
+Nine of the ten are regex heuristics over source text — strictly weaker
 than the proofs they police, and the only thing connecting the proofs to
 shipped code. `adr-mirror` is the exception: it compares bytes, so it is
 exact. It exists because the two ADR trees are hand-maintained copies and

@@ -6,9 +6,21 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
 
   Background:
     Given a Kiseki cluster with a system key manager
-    And system KEK "sys-kek-001" wrapping system DEKs
+    And system master key "sys-mk-001" in epoch 1
     And tenant "org-pharma" with tenant KMS at "kms.pharma.internal"
     And tenant KEK "pharma-kek-001" in epoch 1
+
+  # --- At rest ---
+
+  # I-K1, falsified at the device. A marker is written through the S3
+  # gateway in an inline-size and a chunk-size object; after a graceful
+  # stop every byte under the server's data dir is scanned for it. The
+  # scan also requires the large object to have reached disk, so an empty
+  # data dir cannot pass. Mutant: verification/mutants/I-K1.patch.
+  @integration @lemma:I-K1
+  Scenario: No plaintext reaches a device (I-K1)
+    When a client S3 PUTs an inline-size and a chunk-size object carrying a plaintext marker
+    Then after the server stops, no file under its data dir contains the marker
 
   # --- Crypto-shred ---
 

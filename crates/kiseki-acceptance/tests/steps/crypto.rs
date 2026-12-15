@@ -19,9 +19,11 @@ async fn given_km(_w: &mut KisekiWorld) {
     // MemKeyStore is already initialised in LegacyState::new().
 }
 
-#[given(regex = r#"^system KEK "(\S+)" wrapping system DEKs$"#)]
-async fn given_kek(_w: &mut KisekiWorld, _k: String) {
-    // System KEK is pre-loaded via MemKeyStore — epoch 1 key exists.
+// ADR-003 Rev 2: the system master key is one of the two secret inputs to
+// a system DEK's derivation; there is no system KEK wrapping DEKs.
+#[given(regex = r#"^system master key "(\S+)" in epoch (\d+)$"#)]
+async fn given_kek(_w: &mut KisekiWorld, _k: String, _epoch: String) {
+    // Pre-loaded via MemKeyStore: the epoch-1 master key exists.
 }
 
 #[given(regex = r#"^tenant "(\S+)" with tenant KMS at "(\S+)"$"#)]
@@ -1168,4 +1170,115 @@ async fn then_unwrap_epoch(w: &mut KisekiWorld, epoch: u64) {
         .fetch_master_key(KeyEpoch(epoch))
         .await
         .is_ok());
+}
+
+// === I-K1: no plaintext reaches a device (Phase 24) ===
+//
+// Falsifies `I-K1` at the device, not at the API. A distinctive marker is
+// written through the S3 gateway in an inline-size and a chunk-size
+// object; after a graceful stop every byte under the server's data dir is
+// scanned for it. The scan also requires that the large object reached
+// disk at all, so an empty or redirected data dir cannot pass. Mutant:
+// `verification/mutants/I-K1.patch` (seal stores the plaintext).
+
+/// 32 bytes no other code path writes.
+const IK1_MARKER: &[u8; 32] = b"KISEKI-I-K1-PLAINTEXT-MARKER-v01";
+/// The chunk-size object. Each 64-byte block is the marker plus a block
+/// counter, so no two chunks are equal and dedup cannot shrink it.
+const IK1_LARGE_LEN: usize = 4 * 1024 * 1024;
+
+fn ik1_large_body() -> Vec<u8> {
+    let mut body = Vec::with_capacity(IK1_LARGE_LEN);
+    let mut block: u64 = 0;
+    while body.len() < IK1_LARGE_LEN {
+        body.extend_from_slice(IK1_MARKER);
+        body.extend_from_slice(&block.to_be_bytes());
+        body.extend_from_slice(&[0xA5; 24]);
+        block += 1;
+    }
+    body.truncate(IK1_LARGE_LEN);
+    body
+}
+
+#[when("a client S3 PUTs an inline-size and a chunk-size object carrying a plaintext marker")]
+async fn when_put_marker_objects(w: &mut KisekiWorld) {
+    w.ensure_server().await.expect("ensure_server");
+    for (key, body) in [
+        ("ik1-small.bin", IK1_MARKER.to_vec()),
+        ("ik1-large.bin", ik1_large_body()),
+    ] {
+        let url = w.server().s3_url(&format!("default/{key}"));
+        let resp = w
+            .server()
+            .http
+            .put(&url)
+            .body(body)
+            .send()
+            .await
+            .expect("HTTP PUT failed");
+        assert!(
+            resp.status().is_success(),
+            "S3 PUT {key} should succeed; got {}",
+            resp.status()
+        );
+    }
+}
+
+/// Bytes read and whether `marker` occurs, streaming so a large
+/// file-backed device does not have to fit in memory.
+fn ik1_scan_file(path: &std::path::Path, marker: &[u8]) -> (u64, bool) {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return (0, false);
+    };
+    let mut buf = vec![0u8; 1 << 20];
+    let mut carry: Vec<u8> = Vec::new();
+    let mut total = 0u64;
+    loop {
+        let n = f.read(&mut buf).expect("read data-dir file");
+        if n == 0 {
+            return (total, false);
+        }
+        total += n as u64;
+        carry.extend_from_slice(&buf[..n]);
+        if carry.windows(marker.len()).any(|win| win == marker) {
+            return (total, true);
+        }
+        let keep = marker.len() - 1;
+        if carry.len() > keep {
+            carry.drain(..carry.len() - keep);
+        }
+    }
+}
+
+#[then("after the server stops, no file under its data dir contains the marker")]
+async fn then_no_marker_on_device(w: &mut KisekiWorld) {
+    w.server_mut().stop();
+    let mut stack = vec![w.server().data_dir().to_path_buf()];
+    let mut total = 0u64;
+    let mut hits = Vec::new();
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read_dir") {
+            let entry = entry.expect("dir entry");
+            let kind = entry.file_type().expect("file type");
+            if kind.is_dir() {
+                stack.push(entry.path());
+            } else if kind.is_file() {
+                let (n, found) = ik1_scan_file(&entry.path(), IK1_MARKER);
+                total += n;
+                if found {
+                    hits.push(entry.path());
+                }
+            }
+        }
+    }
+    assert!(
+        total >= IK1_LARGE_LEN as u64,
+        "the data dir holds {total} bytes, less than the {IK1_LARGE_LEN}-byte object: it never \
+         reached disk, so the scan shows nothing"
+    );
+    assert!(
+        hits.is_empty(),
+        "I-K1: plaintext reached a device — the marker is in {hits:?}"
+    );
 }

@@ -3750,3 +3750,135 @@ steps 5 and 6 interleaved.
 - Tier 2 is green, and its gates run in CI.
 - `lemma-obligations` is in `make verify`.
 - The step 5 list is recorded.
+
+### Step 0 record
+
+- **GH #99, isolated (2026-12-15, branch `parity/phase-24`).** The
+  scenario (`multi-node-raft.feature:608`, filtered with
+  `KISEKI_SCENARIO_FILTER`) **passes 3 of 3 runs on its own**. On
+  2026-12-13 it failed 3 of 3 inside the full suite. Since then no line on
+  the initialization path has changed. `fcfe25a3` (#320) fixed a barging
+  lock in `raft_shard_store.rs`, which could plausibly change election
+  timing under load. So the isolated pass does not show that #99 is gone.
+  The three full `make test-slow` runs decide it.
+- **The code path, as read.** `ShardStoreApplyHook::spawn_initialize_as_leader`
+  (`cluster_control/store.rs`, GH #101) retries `initialize_shard_async`
+  for 15 s, but only while it *errors*. An `initialize` that succeeds
+  before the peers have registered their local group relies on openraft's
+  election retries to converge. That is a candidate mechanism under load,
+  not a finding.
+- **Tier 2 run 1 (2026-12-15, branch `parity/phase-24` at `721ea538` plus
+  the uncommitted Step 1 files; no product code changed).** The unit tiers
+  all passed: 2,736 + 119 fast, 16 + 3 slow. BDD: **370 passed, 2
+  failed** of 372.
+  - **GH #99 fails under load: 4 of 4 full-suite runs now, 0 of 3
+    isolated runs.** Again "2 of 6 shards never elected a raft leader".
+    With 3 nodes the 6 shards are assigned 2 per node, so this looks like
+    *one node* that never initializes either of its shards. The admin
+    create already waits 30 s for leaders and the step waits another 20
+    s, so the shards are leaderless for about 50 s; this is not a slow
+    election. Two leads remain open:
+    - (a) the node never ran, e.g. a port still held by an earlier
+      scenario's process;
+    - (b) its `initialize` errored for 15 s, which it would log at warn.
+
+    The next step is a diagnostic run with `KISEKI_HARNESS_LOG_DIR`.
+  - **Ruled out for #99, but real: control-plane snapshot install never
+    creates per-shard groups.** `ControlStateMachine::install_snapshot`
+    dispatches `on_namespace_applied` but deliberately skips
+    `on_create_namespace`, as its own comment says. So a node that catches
+    up through a snapshot has no local Raft group for any namespace
+    created before the snapshot, and as an assigned leader it never
+    initializes one. It cannot be #99 here: the threshold is 4,000 log
+    entries (`kiseki-raft/src/config.rs`) and the harness does not lower
+    it. Owed as its own issue.
+  - **"Split boundary is the 256-bit midpoint" (`multi-node-raft.feature:554`)
+    failed again: 2 of 4 full-suite runs.** The new right shard reported
+    the correct start; the source still reported its pre-split end. The
+    cause was read, not guessed:
+    - node-1 forwards SplitShard to the control-plane leader;
+    - the source's tightened range is a Raft write on the *source* shard's
+      group;
+    - `GetShard` returns node-1's local `shard_health`, with no
+      linearizable read.
+
+    A follower that has not yet applied the tightening returns the old
+    range. No spec requires an admin read on a follower to be fresh. I-L15
+    makes the control-plane map, which a split updates atomically, the
+    routing authority, not this per-shard copy. So the defect is in the
+    step, not the code. Fixed: the step now polls node-1 until the
+    source's end equals the new shard's start, for up to 10 s, then runs
+    the unchanged assertions on that read. Passes 3 of 3 in isolation,
+    which it did before too. Runs 2 and 3 decide it.
+
+### Step 1 record
+
+- **The table is in place.** `enforcement-map.md` has a
+  `lemma-obligations` section with one row per safety lemma, 45 in all.
+  The gate `verification/lemma-obligations.py` is in `make verify` and in
+  CI's "Proof Claims Match The Specs" job. Starting state: **45
+  UNCHECKED**.
+- **Negative tests, each reverted after it failed.** Each of these exits 1
+  with the expected message:
+  - deleting a row;
+  - an ENFORCED verdict with no evidence;
+  - an Anneal unit whose README row does not claim the lemma.
+- **Two amendments to the plan above.**
+  1. A fifth verdict, `UNCHECKED`, is the default. It sits below UNBUILT.
+     Rule 3 forbids starting a row at a verdict nobody has run.
+  2. Scenario tags are computed from `@lemma:<ID>` and not typed into the
+     table, and the ρ column is dropped, since section 5 is its source. A
+     typed copy of either would be a second source of truth.
+- **A correction to the phase's opening figure.** "18 of 45 claimed by an
+  Anneal unit" came from a line scan that missed range-expanded claims.
+  The gate reads rows with `invariant-attribution.py`'s own parser and
+  finds **24 of 45**. The figure of 20 with neither a unit nor a feature
+  mention is stale for the same reason. It is not re-derived here, because
+  the table now carries the per-lemma truth.
+
+### Steps 3–4 record: `I-K1` (first lemma, sets the pattern)
+
+- **Enforcement point, as read.** Every chunk persistence path takes an
+  `Envelope` (`ChunkOps::write_chunk`, `write_fragment`; the cluster
+  store). `Envelope`'s fields are all `pub`, though
+  (`crates/kiseki-crypto/src/envelope.rs:22`), so the type does not
+  enforce anything. There are about a dozen non-test literal
+  constructions. Most reassemble ciphertext that is already stored, and
+  nothing proves which ones do. The gateway seals at
+  `mem_gateway.rs:1245` (multipart part) and `:2939` (write) with
+  `seal_envelope`.
+- **The falsifier, added.**
+  - Scenario: `key-management.feature`, "No plaintext reaches a device
+    (I-K1)", tagged `@integration @lemma:I-K1`. Through S3 it PUTs a
+    32-byte inline object and a 4 MiB chunk object, each carrying a
+    marker; every 64-byte block differs, so dedup cannot shrink it. It
+    then stops the server gracefully and streams every file under its
+    data dir looking for the marker. It also requires the data dir to
+    hold at least 4 MiB, so an empty dir cannot pass.
+  - Harness: `ServerHarness::data_dir()` and `ServerHarness::stop()`
+    (SIGTERM, 5 s, then SIGKILL).
+- **The mutant.** `verification/mutants/I-K1.patch` makes `seal_envelope`
+  store the plaintext. Writes still succeed, so only the scan can catch
+  it.
+- **The runner.** `verification/run-mutant.sh <ID>` applies the patch,
+  rebuilds, and runs exactly the `@lemma:<ID>` scenarios, using the new
+  `KISEKI_TAG_FILTER` in `acceptance.rs`. It reports:
+  - KILLED only if a tagged scenario ran and failed;
+  - ERROR when the build failed or no scenario ran;
+  - SURVIVED otherwise.
+
+  It reverts the patch and rebuilds on every exit.
+- **Not yet run.** The scenario's green run and the mutant run wait for
+  Tier 2 run 1 to finish, because rebuilding the server would replace the
+  binary under the running suite. I-K1 stays UNCHECKED until both are
+  recorded.
+- **The structural fix, decided, not yet built.** Make `Envelope`'s fields
+  private, with two constructors: one that seals, and one that reassembles
+  from stored or wire parts. The latter is the only door for ciphertext
+  that already exists. That turns the enforcement point into one symbol
+  per door, and the dozen construction sites into reviewable calls.
+- **Found on the way** (owed Gherkin texts, to fix with this batch):
+  - `key-management.feature`'s Background still reads "system KEK …
+    wrapping system DEKs" (ADR-003 Rev 1).
+  - A `chunk-storage` Background reads "cross-tenant dedup enabled
+    (default)", where per-tenant dedup is the default since G37.

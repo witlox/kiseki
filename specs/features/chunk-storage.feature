@@ -9,8 +9,8 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
       | fast-nvme  | NVMe-U.2     | EC 4+2     | 24      |
       | bulk-nvme  | NVMe-QLC     | EC 8+3     | 48      |
       | meta-nvme  | NVMe-U.2     | replicate-3 | 12      |
-    And tenant "org-pharma" exists with cross-tenant dedup enabled (default)
-    And tenant "org-defense" exists with cross-tenant dedup opted out (HMAC chunk IDs)
+    And tenant "org-pharma" exists with cross-tenant dedup opted in (global-hash chunk IDs)
+    And tenant "org-defense" exists with the default per-tenant dedup (HMAC chunk IDs)
 
   # --- Happy path: chunk write ---
 

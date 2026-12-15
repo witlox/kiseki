@@ -170,8 +170,24 @@ async fn then_list_shards_reports_both_halves(w: &mut KisekiWorld) {
 async fn then_split_boundary_is_full_width_midpoint(w: &mut KisekiWorld) {
     let left_id = split_id(w, "split_left_shard_id");
     let right_id = split_id(w, "split_right_shard_id");
-    let left = get_shard_info(w, &left_id).await;
     let right = get_shard_info(w, &right_id).await;
+    // The source's tightened range is a Raft write on the *source* shard's
+    // group, committed by whichever node served SplitShard (node-1 forwards
+    // to the control-plane leader). node-1 reads its own state machine, so
+    // as a follower it may not have applied the tightening yet: Tier 2
+    // caught it reporting the pre-split end (2026-12-13, 2026-12-15). No
+    // spec requires an admin read on a follower to be fresh -- I-L15 makes
+    // the control-plane map, not this copy, the routing authority -- so
+    // wait for node-1 to converge, bounded, and assert on what it then
+    // reports. If it never converges the adjacency assertion below fires.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let left = loop {
+        let info = get_shard_info(w, &left_id).await;
+        if info.range_end == right.range_start || std::time::Instant::now() >= deadline {
+            break info;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
 
     let to32 = |v: &Vec<u8>, what: &str| -> [u8; 32] {
         <[u8; 32]>::try_from(v.as_slice())

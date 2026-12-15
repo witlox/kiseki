@@ -161,6 +161,8 @@ jobs:
         run: python3 verification/theorem-sync.py --final
       - name: Check the lemma index in specs/theorem.md section 5 matches the derivation's hypotheses
         run: python3 verification/lemma-index.py
+      - name: Check every safety lemma has an obligation row, and no verdict exceeds its evidence
+        run: python3 verification/lemma-obligations.py
 
   # Third toolchain-free gate, and the one that fails fastest on the most
   # common mistake in the enforcement-parity work: an Anneal unit compiles

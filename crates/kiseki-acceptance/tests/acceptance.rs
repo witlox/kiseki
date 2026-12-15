@@ -705,6 +705,10 @@ fn main() {
     // to "no extra restriction".
     let scenario_filter = std::env::var("KISEKI_SCENARIO_FILTER").ok();
     let feature_filter = std::env::var("KISEKI_FEATURE_FILTER").ok();
+    // KISEKI_TAG_FILTER=tag (without the `@`) restricts to scenarios carrying
+    // that tag, on the scenario or its feature. Phase 24's mutant runner
+    // uses it to run exactly the scenarios tagged `@lemma:<ID>`.
+    let tag_filter = std::env::var("KISEKI_TAG_FILTER").ok();
 
     // `@slow` scenarios were genuinely 1-2 s each on macOS (osxfs/virtiofs
     // fsync overhead + tokio timer coalescing pushing election windows
@@ -854,6 +858,11 @@ fn main() {
             }
             if let Some(ref name) = scenario_filter {
                 if !sc.name.contains(name) {
+                    return false;
+                }
+            }
+            if let Some(ref tag) = tag_filter {
+                if !sc.tags.iter().chain(feat.tags.iter()).any(|t| t == tag) {
                     return false;
                 }
             }
