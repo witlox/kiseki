@@ -5070,3 +5070,12 @@ node-10 of the 20-node cluster (383/384 again, same failure):
   It compiles against HEAD and touches the boot path, not these
   scenarios' steps, but no run measured HEAD alone. Owner asked
   (2026-12-16) whether to commit, stash or drop it.
+
+### Owner WIP committed (2026-12-16)
+
+- On the owner's instruction the uncommitted `runtime.rs` /
+  `cluster_control/store.rs` change was committed as `12d353b2` under a new
+  issue, GH #344 (#192 is closed). From here HEAD is the tree the tests
+  run on; the caveat above applies to runs 5–8 and the scenario and mutant
+  runs of 2026-12-15/16 only.
+- `runtime.rs` is no longer off-limits, which unblocks #109.
