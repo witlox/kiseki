@@ -34,6 +34,7 @@ pub mod nfs_integration;
 pub mod nfs_multi_node;
 pub mod operational;
 pub mod pnfs;
+pub mod ports;
 pub mod pq_tls;
 pub mod protocol;
 pub mod raft;

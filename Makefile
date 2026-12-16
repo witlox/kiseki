@@ -112,7 +112,7 @@ KISEKI_SERVER_BIN  ?= target/debug/kiseki-server
 # target/ so the full lane is bounded by disk, not RAM.
 BDD_TMPDIR         ?= $(abspath target/bdd-tmp)
 BDD_TMP_ENV        ?= TMPDIR=$(BDD_TMPDIR)
-NEXTEST_FAST_BDD   ?= $(BDD_TMP_ENV) KISEKI_BDD_FAST=1 KISEKI_SERVER_BIN=$(abspath $(KISEKI_SERVER_BIN)) $(CARGO) test --locked -p kiseki-acceptance --test acceptance
+NEXTEST_FAST_BDD   ?= $(BDD_TMP_ENV) KISEKI_BDD_FAST=1 KISEKI_SERVER_BIN=$(abspath $(KISEKI_SERVER_BIN)) $(CARGO) test --locked -p kiseki-acceptance --test acceptance --test ports
 # Tier 2 — only the slow-marked unit tests (Tier 1 already ran the
 # fast ones; this fills in the rest). Same TLS-peer split.
 # `--no-tests=warn` because nextest 0.9.x defaults to exit 4 when

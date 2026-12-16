@@ -222,7 +222,7 @@ jobs:
         # (`--list --format terse`) fails on cucumber-rs's clap
         # parser. cargo test invokes the binary directly with no
         # libtest pre-flight, which is what cucumber expects.
-        run: cargo test --locked -p kiseki-acceptance --test acceptance
+        run: cargo test --locked -p kiseki-acceptance --test acceptance --test ports
       - name: Upload harness server logs
         # `always()` -- the logs are only interesting when the step above
         # failed, and a failed `run` would otherwise skip this.

@@ -5352,6 +5352,61 @@ Not established: whether the multi-node path loses anything the same way.
 Its Raft log stores whole commands, so (3) should not apply there; that
 was not tested.
 
+### Step 0: #361's in-band port holder identified (2026-12-16)
+
+#361 left the in-band port holder unidentified. It is the server itself.
+`kiseki-server` binds its TCP-framed fabric listener on
+`0.0.0.0:(data_port + 50)` (`runtime.rs`, `fabric_tcp_port_offset`). That
+port lies in the harness's reservation band (20000–32700) but no
+reservation covered it. The monotonic cursor moves 7 ports per
+reservation, so it reaches a node's `data_port + 50` about seven
+reservations later:
+- if that node has already bound it, the probe skips it (#361's skipped
+  23141 and 23142);
+- if the node is still booting, the probe finds it free and hands it to
+  another node's listener, and whichever binds second exits with
+  `EADDRINUSE`.
+
+The issue's check "no derived listener port (`port() + n`)" missed this
+because the offset is added to a `u16`, not to `port()`. Run 12's failed
+NFS port 29005 fits as 28955 + 50, but the CI log shows output only for
+failing nodes, so no log confirms that a node held 28955.
+
+Fix (test-side; the server is unchanged):
+- `PortReservation` moved to `tests/steps/ports.rs` (dependency-free).
+- It now holds the data port's fabric port as an 8th listener, and never
+  hands out any port that is a node's fabric port.
+- New test target `tests/ports.rs`, run in Tier 1 (`make test-fast` and
+  `ci.yml`'s acceptance step). The first two tests were red against the
+  old allocator ("port 30118 is node 30068's fabric listener and was also
+  handed out"; the fabric port was not held), and pass now.
+
+The first version of the fix made things worse, and a second defect
+surfaced: two `make` runs each failed one smoke scenario, after 31 clean
+`make` logs. With harness logs on, 5 or 6 of 50 single-node servers died
+on their data-port bind (`server error error=transport error`); with the
+fix disabled, 0 of 50. The cause: each reservation started 7 ports past
+the previous one's *start* (`fetch_add(7)`), so a reservation that skipped
+a port spanned 8 and the next one began on its last port, which was
+released but not yet bound (single-node servers bind their data port about
+6 s after release). Skipping fabric ports made every reservation skip one.
+The old allocator had the same flaw whenever a probe hit a busy port. The
+cursor now resumes where the previous reservation ended, under a lock.
+`released_reservations_never_share_a_port` was red against the
+fixed-stride cursor ("port 24744 handed out to reservation 3 and again
+to 4") and passes now.
+
+Measured after both fixes:
+- Tier 1 BDD: 252/252, and 0 of 51 servers died or failed a bind.
+- `multi-node-raft.feature` with slow tests: 55/55. The only
+  `EADDRINUSE` lines are the fixed advisory-stream (9102) and native
+  TCP (9103) ports every node tries, which are outside the band and not
+  fatal (noted in #361).
+
+Not done: the issue's second owed item. A singleton cluster that fails to
+boot is still not retried, so one failure still fails every scenario on
+it. Tier 2 has not run on this fix.
+
 ### Step 6: #332 scoped; prerequisites unbuilt (2026-12-16)
 
 ADR-003 Rev 2, ADR-044 rev 3 and ADR-028 settle the design. Reading the
