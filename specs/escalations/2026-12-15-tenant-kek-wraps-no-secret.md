@@ -301,3 +301,25 @@ first missed. `wrap_object_secret` / `unwrap_object_secret`: AES-GCM under
 the tenant KEK, AAD = label + object id, blob = KEK epoch + nonce +
 ciphertext + tag (68 bytes). Test `object_secret_wrap_is_bound_to_the_kek_and_the_object_id`
 failed first; a mutant dropping the object id from the AAD is killed by it.
+
+## Phase 3 design (implementer, 2026-12-16)
+
+ADR-003 Rev 2 fixes the semantics: the writer attaches the wrapped secret
+to the chunk reference in its delta, and every copy carries it opaque.
+The representation:
+- **One type, `kiseki_common::ChunkRef { chunk_id, wrapped_secret }`**,
+  replacing bare `ChunkId` in `DeltaHeader.chunk_refs`,
+  `AppendDeltaRequest.chunk_refs`, the Raft `LogCommand` and intent items,
+  and `Composition.chunks`. A parallel vector of blobs would touch about
+  as many sites, and nothing would keep it aligned with the ids.
+- **Proto:** the spec already names this concept, `message ChunkRef` in
+  `composition.proto`. It moves to `common.proto` (same package, same
+  full name, no wire change for composition) and gains
+  `bytes wrapped_secret = 4`; `log.proto`'s `repeated ChunkId chunk_refs`
+  become `repeated ChunkRef`. No migration (owner decision).
+- **Refcounting, GC, placement and routing keep using the id only.** The
+  blob is copied, never read, by the log, hydrator, composition store,
+  views and chunk cluster.
+- **Until phase 5 the blob is empty**: no writer holds a tenant KEK yet.
+  Phase 5 makes a missing blob a refused read and a refused write.
+
