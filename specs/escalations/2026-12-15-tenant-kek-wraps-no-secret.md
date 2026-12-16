@@ -506,3 +506,58 @@ Inferences, stated rather than asked:
 - `make`: 2,785 + 120 tests, 252 smoke scenarios (servers seal against a
   real keyserver).
 
+### 5c and 5d done (2026-12-16): the phases 3 to 5 deferral ends
+
+- **5c, chunks under Rev 2** (`kiseki-gateway`): the write path derives
+  each chunk id with the tenant-root dedup key (#110), the chunk secret
+  under the tenant scope key, seals with `seal_object` and puts the
+  secret, wrapped under the current KEK, on the `ChunkRef`. This covers
+  inline content, the chunk tier and multipart parts, which now carry the
+  wrapped secret to completion (`upload_part` takes a `ChunkRef`; the
+  tenant comes from `multipart_namespace`). The read path unwraps by the
+  blob's KEK epoch and opens with `open_object`. The server wires the
+  keyserver-backed tenant key cache. `InMemoryGateway::new`, the
+  test and embedded constructor, uses `InProcessTenantKeys`: random,
+  never persisted, never shredded.
+- **5d, fail closed:** no production code creates
+  `ChunkRef::without_secret` (checked by a scan of non-test source; the
+  constructor remains for tests). The gateway refuses a reference with
+  no secret, a gateway with no tenant key source refuses every chunk
+  write and read, and hydrators refuse unsealed payloads (5b). Rev 1 data
+  is unreadable, per the no-migration decision.
+- **Tests:** `kiseki-gateway/tests/rev2_chunks.rs` (5): round trip with
+  68-byte wrapped secrets; the master key alone does not open a stored
+  envelope, and the KEK-unwrapped secret does; dedup confined to a
+  tenant; a shredded tenant's reads return `NotFound`; a stripped
+  reference is refused. Mutant killed: the write and read paths reverted
+  to Rev 1 (`seal_envelope`/`open_envelope`), caught by
+  `the_master_key_alone_opens_no_chunk`. The keyless-gateway unit test now
+  also asserts that a master key without tenant keys refuses writes.
+- `make`: 2,790 + 120 tests, 252 smoke scenarios; the smoke servers write
+  and read Rev 2 chunks against a real keyserver.
+
+Found and fixed on the way:
+- **Dedup was not confined per tenant.** The server derived one dedup key,
+  for `bootstrap_tenant`, from the master key and installed it for every
+  tenant. The master-derived key is removed (`with_dedup_policy` and
+  `install_master_key` no longer take one); chunk ids key on each
+  tenant's root. `kiseki_crypto::hkdf::derive_tenant_dedup_key` now has no
+  production caller.
+- **My own wiring gap:** the first 5c `make` failed 6 smoke scenarios
+  with "this gateway has no tenant key source": 5b gave the codec the
+  cache but not the gateway. No unit test could catch it; the real
+  servers did. Phase 6's `@lemma:I-K4` scenario should assert on a running
+  server, not on the gateway alone.
+
+Noted, not fixed:
+- **Plaintext decrypt cache** (`KISEKI_DECRYPT_CACHE_TTL_MS`, default 30 s,
+  F-CC3) is keyed by chunk id and outlives a shred by up to its TTL, on
+  top of the tenant key cache's TTL. At the I-K15 maximum (300 s) the
+  worst case is 330 s, over I-K15's bound. To settle in phase 6: cap the
+  sum, or flush the cache on a shred verdict.
+- **`kiseki_keymanager::rewrap_worker`** re-encrypts with Rev 1 calls and
+  cannot handle Rev 2 chunks, which need each reference's secret. It has
+  no production caller; master-key rotation is #358.
+- **Cross-tenant dedup opt-in** (ADR-003 Rev 2) still has no setting;
+  every tenant gets the per-tenant scope.
+

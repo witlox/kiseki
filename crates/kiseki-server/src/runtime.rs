@@ -2272,20 +2272,6 @@ pub async fn run_main(
     let native_signing_keys = std::sync::Arc::new(
         kiseki_gateway::native::signing_keys::SigningKeys::new(&master_key, native_grace_ms),
     );
-    // ADR-044: derive the tenant dedup HMAC key from the master key
-    // BEFORE it is moved into the gateway. Production stores tenant data,
-    // so it MUST use `DedupPolicy::TenantIsolated` —
-    // `chunk_id = HMAC(tenant_dedup_key, plaintext)` — not the
-    // `CrossTenant` SHA-256 default. The HMAC key is a secret function of
-    // the master key (closing the confirmation-of-content oracle for
-    // anyone without it) and is salted on the tenant id (confining dedup
-    // to a single tenant). The constructor default stays `CrossTenant`
-    // for system/non-tenant data; the production data plane opts in here.
-    let tenant_dedup_key: Option<Vec<u8>> = boot_key
-        .as_ref()
-        .map(|k| kiseki_crypto::hkdf::derive_tenant_dedup_key(k, bootstrap_tenant.0.as_bytes()))
-        .transpose()?
-        .map(|k| k.to_vec());
     // Phase 16b step 2: pass the cluster's node-id list as the
     // placement for every fresh chunk. In a 1-node cluster this is
     // empty (the gateway carries vec![] in NewChunkMeta), matching
@@ -2336,10 +2322,9 @@ pub async fn run_main(
             .with_node_id(cfg.node_id)
             .with_view_store(Arc::clone(&view_store))
             // ADR-044: tenant-isolated content-addressed dedup.
-            .with_dedup_policy(
-                kiseki_common::tenancy::DedupPolicy::TenantIsolated,
-                tenant_dedup_key,
-            )
+            // ADR-044 / #110: chunk ids key on each tenant's dedup key,
+            // derived from the tenant root (GH #332).
+            .with_dedup_policy(kiseki_common::tenancy::DedupPolicy::TenantIsolated)
             // #111: forward a remote-led shard's metadata mutation to the
             // leader's LogService (write/delete/multipart, every ingress).
             // GH #332: the forwarded request is the one the gateway built,
@@ -2355,6 +2340,8 @@ pub async fn run_main(
                 ),
             ))
             .with_master_key_slot(Arc::clone(&master_key_slot))
+            // GH #332: chunk keys (KEK, dedup and secret scope) per tenant.
+            .with_tenant_keys(Arc::clone(&tenant_key_cache))
             .with_cluster_placement(cluster_placement)
             // Phase 16c step 2: cap per-chunk placement at the
             // size-derived `copies` so a 6-node Replication-3 cluster
@@ -2382,7 +2369,7 @@ pub async fn run_main(
         );
     }
     if let Some(k) = boot_key {
-        gw_builder.install_master_key(k, None);
+        gw_builder.install_master_key(k);
     }
     let gw = Arc::new(gw_builder);
 
@@ -3003,16 +2990,6 @@ pub async fn run_main(
         crate::master_key::spawn_background_acquisition(
             key_source,
             Arc::new(move |k: kiseki_crypto::keys::SystemMasterKey| {
-                let dedup = match kiseki_crypto::hkdf::derive_tenant_dedup_key(
-                    &k,
-                    tenant.0.as_bytes(),
-                ) {
-                    Ok(d) => d.to_vec(),
-                    Err(e) => {
-                        tracing::error!(error = %e, "tenant dedup key derivation failed; staying not ready");
-                        return;
-                    }
-                };
                 signing.replace(&k);
                 if let Some(m) = &pnfs {
                     let now = kiseki_gateway::pnfs_ds_server::default_now_ms();
@@ -3025,7 +3002,7 @@ pub async fn run_main(
                         now,
                     );
                 }
-                gw.install_master_key(k, Some(dedup));
+                gw.install_master_key(k);
                 ready.store(true, std::sync::atomic::Ordering::Release);
             }),
         );

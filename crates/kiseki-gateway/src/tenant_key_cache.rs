@@ -103,6 +103,43 @@ pub trait TenantKeyFetcher: Send + Sync {
     async fn fetch(&self, tenant: OrgId) -> Result<TenantKeyMaterial, DeltaCodecError>;
 }
 
+type KekAndRoot = ([u8; 32], [u8; 32]);
+
+/// Tenant keys generated and held in this process: random per tenant,
+/// never persisted, never shredded. Lost with the process, so only for
+/// an in-memory gateway with no keyserver (tests, embedded use). The
+/// server uses its keyserver-backed fetcher.
+#[derive(Default)]
+pub struct InProcessTenantKeys {
+    /// Per tenant: (KEK, root).
+    keys: Mutex<HashMap<OrgId, KekAndRoot>>,
+}
+
+#[async_trait::async_trait]
+impl TenantKeyFetcher for InProcessTenantKeys {
+    async fn fetch(&self, tenant: OrgId) -> Result<TenantKeyMaterial, DeltaCodecError> {
+        let (kek, root) = {
+            let mut keys = self
+                .keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(k) = keys.get(&tenant) {
+                *k
+            } else {
+                let random = || {
+                    kiseki_crypto::object_key::ObjectSecret::random()
+                        .map(|s| *s.as_bytes())
+                        .map_err(|_| DeltaCodecError::KeyUnavailable)
+                };
+                let k = (random()?, random()?);
+                keys.insert(tenant, k);
+                k
+            }
+        };
+        TenantKeyMaterial::new(BTreeMap::from([(1, kek)]), root)
+    }
+}
+
 type MasterKeyFn = Arc<dyn Fn() -> Option<Arc<SystemMasterKey>> + Send + Sync>;
 type ClockFn = Arc<dyn Fn() -> Instant + Send + Sync>;
 

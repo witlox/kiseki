@@ -781,7 +781,7 @@ pub trait CompositionOps {
         &self,
         upload_id: &str,
         part_number: u32,
-        chunk_id: ChunkId,
+        chunk: ChunkRef,
         size: u64,
         was_new: bool,
     ) -> Result<(), CompositionError>;
@@ -1947,6 +1947,13 @@ impl CompositionStore {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// The namespace a multipart upload belongs to (its tenant scopes
+    /// the parts' keys, GH #332).
+    #[must_use]
+    pub fn multipart_namespace(&self, upload_id: &str) -> Option<NamespaceId> {
+        self.multiparts.lock().get(upload_id).map(|(_, ns)| *ns)
+    }
+
     /// Return a snapshot of the parts uploaded for a multipart
     /// upload. Returns an empty Vec if the upload doesn't exist.
     /// Used by `complete_multipart` to build the `new_chunks` list
@@ -2244,7 +2251,7 @@ impl CompositionOps for CompositionStore {
         &self,
         upload_id: &str,
         part_number: u32,
-        chunk_id: ChunkId,
+        chunk: ChunkRef,
         size: u64,
         was_new: bool,
     ) -> Result<(), CompositionError> {
@@ -2255,7 +2262,8 @@ impl CompositionOps for CompositionStore {
 
         if !upload.add_part(crate::multipart::MultipartPart {
             part_number,
-            chunk_id,
+            chunk_id: chunk.chunk_id,
+            wrapped_secret: chunk.wrapped_secret,
             size,
             was_new,
         }) {
@@ -2296,11 +2304,11 @@ impl CompositionOps for CompositionStore {
                 ));
             }
 
-            // GH #332 phase 5: parts carry no wrapped secret yet.
+            // GH #332: each part carries its chunk's wrapped secret.
             let chunks: Vec<ChunkRef> = upload
                 .parts
                 .iter()
-                .map(|p| ChunkRef::without_secret(p.chunk_id))
+                .map(|p| ChunkRef::new(p.chunk_id, p.wrapped_secret.clone()))
                 .collect();
             // Multipart parts have arbitrary sizes — capture each
             // part's plaintext length so the read path can compute
@@ -2524,12 +2532,14 @@ mod tests {
                 upload.add_part(crate::multipart::MultipartPart {
                     part_number: 1,
                     chunk_id: ChunkId([0x01; 32]),
+                    wrapped_secret: Vec::new(),
                     size: 512,
                     was_new: true,
                 });
                 upload.add_part(crate::multipart::MultipartPart {
                     part_number: 2,
                     chunk_id: ChunkId([0x02; 32]),
+                    wrapped_secret: Vec::new(),
                     size: 512,
                     was_new: true,
                 });
@@ -2842,13 +2852,31 @@ mod tests {
         let upload_id = store.start_multipart(test_ns()).unwrap();
 
         store
-            .upload_part(&upload_id, 1, ChunkId([0x10; 32]), 1024, true)
+            .upload_part(
+                &upload_id,
+                1,
+                ChunkRef::without_secret(ChunkId([0x10; 32])),
+                1024,
+                true,
+            )
             .unwrap();
         store
-            .upload_part(&upload_id, 2, ChunkId([0x11; 32]), 1024, true)
+            .upload_part(
+                &upload_id,
+                2,
+                ChunkRef::without_secret(ChunkId([0x11; 32])),
+                1024,
+                true,
+            )
             .unwrap();
         store
-            .upload_part(&upload_id, 3, ChunkId([0x12; 32]), 1024, true)
+            .upload_part(
+                &upload_id,
+                3,
+                ChunkRef::without_secret(ChunkId([0x12; 32])),
+                1024,
+                true,
+            )
             .unwrap();
 
         // Before finalize: no composition exists for these parts (I-L5).
@@ -2867,10 +2895,22 @@ mod tests {
         let upload_id = store.start_multipart(test_ns()).unwrap();
 
         store
-            .upload_part(&upload_id, 1, ChunkId([0x10; 32]), 1024, true)
+            .upload_part(
+                &upload_id,
+                1,
+                ChunkRef::without_secret(ChunkId([0x10; 32])),
+                1024,
+                true,
+            )
             .unwrap();
         store
-            .upload_part(&upload_id, 2, ChunkId([0x11; 32]), 1024, true)
+            .upload_part(
+                &upload_id,
+                2,
+                ChunkRef::without_secret(ChunkId([0x11; 32])),
+                1024,
+                true,
+            )
             .unwrap();
 
         store.abort_multipart(&upload_id).unwrap();
@@ -2889,7 +2929,13 @@ mod tests {
         let upload_id = store.start_multipart(test_ns()).unwrap();
         store.abort_multipart(&upload_id).unwrap();
 
-        let result = store.upload_part(&upload_id, 1, ChunkId([0x10; 32]), 512, true);
+        let result = store.upload_part(
+            &upload_id,
+            1,
+            ChunkRef::without_secret(ChunkId([0x10; 32])),
+            512,
+            true,
+        );
         assert!(result.is_err());
     }
 
@@ -3204,10 +3250,22 @@ mod tests {
         let upload_id = store.start_multipart(test_ns()).unwrap();
 
         store
-            .upload_part(&upload_id, 1, ChunkId([0xa0; 32]), 512, true)
+            .upload_part(
+                &upload_id,
+                1,
+                ChunkRef::without_secret(ChunkId([0xa0; 32])),
+                512,
+                true,
+            )
             .unwrap();
         store
-            .upload_part(&upload_id, 2, ChunkId([0xa1; 32]), 512, true)
+            .upload_part(
+                &upload_id,
+                2,
+                ChunkRef::without_secret(ChunkId([0xa1; 32])),
+                512,
+                true,
+            )
             .unwrap();
 
         let comp_id = store.finalize_multipart(&upload_id).unwrap();
@@ -3294,7 +3352,13 @@ mod tests {
         // Multipart.
         let upload_id = store.start_multipart(test_ns()).unwrap();
         store
-            .upload_part(&upload_id, 1, ChunkId([0x10; 32]), 512, true)
+            .upload_part(
+                &upload_id,
+                1,
+                ChunkRef::without_secret(ChunkId([0x10; 32])),
+                512,
+                true,
+            )
             .unwrap();
         let mp_id = store.finalize_multipart(&upload_id).unwrap();
         assert!(store.get(mp_id).is_ok());

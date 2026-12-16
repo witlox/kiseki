@@ -98,10 +98,10 @@ impl ChunkRef {
         }
     }
 
-    /// A reference with no wrapped secret, for writers that hold no
-    /// tenant KEK yet (GH #332 until phase 5) and for tests that exercise
-    /// only ids. Phase 5 refuses such a reference on read and write;
-    /// every caller is a site to revisit there.
+    /// A reference with no wrapped secret, for tests that exercise only
+    /// ids. No production writer creates one (GH #332), and the gateway
+    /// refuses to read through one: there is no way into a Rev 2 chunk
+    /// without its secret.
     #[must_use]
     pub fn without_secret(chunk_id: ChunkId) -> Self {
         Self::new(chunk_id, Vec::new())
