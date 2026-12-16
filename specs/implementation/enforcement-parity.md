@@ -5296,6 +5296,9 @@ node-10 of the 20-node cluster (383/384 again, same failure):
   not a flake: GH #375, recorded and left open. Step 0 asks for the Tier 3
   result recorded, not green, so it does not block the merge. Tier 2 run 16: green,
   394/394 at `41bb343d`. Run 17 is 49901933282 at `4359f078`.
+- **Run 17: green, 394/394** (`4359f078`, run 49901933282). **Step 0 exit
+  met:** runs 15, 16 and 17 are three consecutive green Tier 2 runs, and
+  the Tier 3 result is recorded (34 passed, 1 failed, #375).
 
 ### Step 6: #358 scoped (2026-12-16)
 
