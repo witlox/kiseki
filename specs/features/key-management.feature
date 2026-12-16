@@ -69,7 +69,9 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
   # I-K6, on a running node (GH #358). The node checks the keyserver's
   # epochs every second. The running node must take the new epoch without
   # a restart, and still read what it sealed under the old one; a node
-  # booting after the rotation must hold both epochs again. Reading the
+  # booting after the rotation must hold both epochs again, from its boot
+  # fetch alone (the restart turns the epoch checks off, so the watch
+  # cannot fill in what boot missed). Reading the
   # objects after the restart is not checked here: on a single node an S3
   # object is 404 after any restart, rotation or not (#366). Mutant:
   # verification/mutants/I-K6.patch (a booting node fetches only the
@@ -82,7 +84,7 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
     Then within 10 seconds the node seals under the new epoch and holds 2 epochs
     When a client S3 PUTs an object "after-rotation"
     Then both objects read back intact
-    When the storage node restarts
+    When the storage node restarts with its epoch checks turned off
     Then within 10 seconds the node seals under the new epoch and holds 2 epochs
 
   # --- Crypto-shred ---

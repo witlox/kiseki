@@ -1487,10 +1487,12 @@ async fn then_both_objects_intact(w: &mut KisekiWorld) {
     }
 }
 
-#[when("the storage node restarts")]
-async fn when_storage_node_restarts(w: &mut KisekiWorld) {
+#[when("the storage node restarts with its epoch checks turned off")]
+async fn when_storage_node_restarts_without_epoch_checks(w: &mut KisekiWorld) {
+    // A day between checks: what the node holds after the restart is what
+    // its boot fetch got (GH #358).
     w.server_mut()
-        .restart()
+        .restart_with_env(&[("KISEKI_MASTER_KEY_POLL_SECS", "86400")])
         .await
         .expect("restart kiseki-server");
 }

@@ -5249,6 +5249,34 @@ until explicit cutover". Checked against the code:
   epoch (`rewrap_worker`, Rev 1 only, no production caller). I-K6 needs
   access to be kept, not re-encryption. Filed as #365.
 
+### Step 6: #358 done locally; I-K6 UNBUILT → WIRED (2026-12-16)
+
+- Built as scoped above (`1afc7d31`).
+- **Checks:**
+  - `make` green: 2,801 + 120 tests, 252 smoke scenarios.
+  - The gateway rotation tests were red before the change. Their mutant
+    (open with the current key only) is killed.
+  - `@lemma:I-K6` passes. `verification/mutants/I-K6.patch` (boot
+    fetches only the current epoch) is killed by `run-mutant.sh`.
+  - A watch that never ticks is killed, run by hand.
+- **The first version of the scenario let the boot mutant survive.** After
+  a restart the watch fetched the missing epoch within a second, which
+  hid the boot regression. The restart now turns the epoch checks off, so
+  what the node holds is what boot fetched.
+- **Found: #366.** On a single node an S3 object is 404 after any clean
+  restart. The same happens on a server built before #332 (`a219c1dd`),
+  so #332 did not cause it. The I-K6 scenario therefore checks the restart
+  half through the `kiseki_master_key_*` gauges, not by reading old data.
+- **Found: no operator path to a real rotation.** `kiseki-admin keys
+  rotate` rotates the node's in-process key store, which seals nothing.
+  The keyserver's `RotateSystemKey` admits only the `keyserver` role.
+  Recorded in `docs/admin/key-management.md`; no issue filed yet.
+- **Still owed:**
+  - retiring an epoch (#365);
+  - the issue's multi-node test, node A reading a chunk node B sealed
+    after the rotation. The mechanism is the same as single-node, but it
+    is not run.
+
 ### Step 6: #332 scoped; prerequisites unbuilt (2026-12-16)
 
 ADR-003 Rev 2, ADR-044 rev 3 and ADR-028 settle the design. Reading the

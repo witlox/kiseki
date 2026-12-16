@@ -411,6 +411,19 @@ impl ServerHarness {
     /// # Errors
     /// The server did not come back.
     pub async fn restart(&mut self) -> Result<(), String> {
+        self.restart_with_env(&[]).await
+    }
+
+    /// [`Self::restart`] with `overrides` replacing or adding to the
+    /// extra environment, for this and later restarts.
+    ///
+    /// # Errors
+    /// The server did not come back.
+    pub async fn restart_with_env(&mut self, overrides: &[(&str, &str)]) -> Result<(), String> {
+        for (k, v) in overrides {
+            self.extra_env.retain(|(ek, _)| ek != k);
+            self.extra_env.push(((*k).to_owned(), (*v).to_owned()));
+        }
         self.stop();
         self.process = Self::spawn_process(
             &self.keyserver,
