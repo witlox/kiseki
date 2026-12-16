@@ -191,6 +191,85 @@ pub fn tenant_dedup_key(root: &TenantRoot) -> Zeroizing<[u8; 32]> {
     hkdf32(&*root.0, &[], TENANT_DEDUP_LABEL).unwrap_or_else(|_| Zeroizing::new([0u8; 32]))
 }
 
+/// AAD label for an object secret wrapped under a tenant KEK.
+const WRAP_AAD_LABEL: &[u8] = b"kiseki 2026-12-16 object-secret wrap v1/";
+/// Wrapped layout: KEK epoch (8, LE) ‖ nonce (12) ‖ ciphertext (32) ‖ tag (16).
+const WRAPPED_LEN: usize = 8 + crate::aead::GCM_NONCE_LEN + 32 + GCM_TAG_LEN;
+
+fn wrap_aad(object_id: &[u8]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(WRAP_AAD_LABEL.len() + object_id.len());
+    aad.extend_from_slice(WRAP_AAD_LABEL);
+    aad.extend_from_slice(object_id);
+    aad
+}
+
+/// Wrap an object secret under the tenant KEK, bound to `object_id` by
+/// AAD (ADR-003 Rev 2). The only form in which the secret is stored or
+/// sent. The blob names the KEK epoch that opens it.
+///
+/// # Errors
+/// The AEAD or the CSPRNG failed.
+pub fn wrap_object_secret(
+    aead: &Aead,
+    kek: &crate::keys::TenantKek,
+    object_id: &[u8],
+    secret: &ObjectSecret,
+) -> Result<Vec<u8>, CryptoError> {
+    let key = Zeroizing::new(*kek.material());
+    let (ct, nonce) = aead.seal(&key, &*secret.0, &wrap_aad(object_id))?;
+    let mut out = Vec::with_capacity(WRAPPED_LEN);
+    out.extend_from_slice(&kek.epoch.0.to_le_bytes());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// The tenant KEK epoch a wrapped secret needs.
+///
+/// # Errors
+/// The blob is not a wrapped object secret.
+pub fn wrapped_secret_epoch(
+    wrapped: &[u8],
+) -> Result<kiseki_common::tenancy::KeyEpoch, CryptoError> {
+    if wrapped.len() != WRAPPED_LEN {
+        return Err(CryptoError::InvalidEnvelope(format!(
+            "wrapped object secret is {} bytes, expected {WRAPPED_LEN}",
+            wrapped.len()
+        )));
+    }
+    let mut e = [0u8; 8];
+    e.copy_from_slice(&wrapped[..8]);
+    Ok(kiseki_common::tenancy::KeyEpoch(u64::from_le_bytes(e)))
+}
+
+/// Unwrap an object secret. Fails on a KEK of another epoch, a wrong KEK,
+/// another object's id, or any tampering.
+///
+/// # Errors
+/// Malformed blob, epoch mismatch, or AEAD verification failure.
+pub fn unwrap_object_secret(
+    aead: &Aead,
+    kek: &crate::keys::TenantKek,
+    object_id: &[u8],
+    wrapped: &[u8],
+) -> Result<ObjectSecret, CryptoError> {
+    if wrapped_secret_epoch(wrapped)? != kek.epoch {
+        return Err(CryptoError::TenantKeyFailed);
+    }
+    let mut nonce = [0u8; crate::aead::GCM_NONCE_LEN];
+    nonce.copy_from_slice(&wrapped[8..8 + crate::aead::GCM_NONCE_LEN]);
+    let key = Zeroizing::new(*kek.material());
+    let pt = Zeroizing::new(aead.open(
+        &key,
+        &nonce,
+        &wrapped[8 + crate::aead::GCM_NONCE_LEN..],
+        &wrap_aad(object_id),
+    )?);
+    let mut s = [0u8; 32];
+    s.copy_from_slice(&pt);
+    Ok(ObjectSecret::from_bytes(s))
+}
+
 /// Both stages: the object's DEK and its convergent GCM nonce.
 ///
 /// # Errors

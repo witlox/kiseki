@@ -295,3 +295,9 @@ of the plaintext. The I-K4 kernel and bridge stay a phase 6 option.
 
 No production caller yet: `seal_envelope` (Rev 1) still seals every
 chunk. Phases 3 to 5 switch it.
+
+Follow-up the same day: phase 2 had also listed the object-secret wrap,
+first missed. `wrap_object_secret` / `unwrap_object_secret`: AES-GCM under
+the tenant KEK, AAD = label + object id, blob = KEK epoch + nonce +
+ciphertext + tag (68 bytes). Test `object_secret_wrap_is_bound_to_the_kek_and_the_object_id`
+failed first; a mutant dropping the object id from the AAD is killed by it.

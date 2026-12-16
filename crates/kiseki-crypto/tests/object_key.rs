@@ -12,14 +12,48 @@ use kiseki_common::ids::ChunkId;
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_crypto::aead::Aead;
 use kiseki_crypto::envelope::seal_envelope;
-use kiseki_crypto::keys::SystemMasterKey;
+use kiseki_crypto::keys::{SystemMasterKey, TenantKek};
 use kiseki_crypto::object_key::{
     chunk_scope_key, chunk_secret_with, derive_object_dek_and_nonce, open_object, seal_object,
-    tenant_dedup_key, ChunkScope, HashProfile, ObjectSecret, TenantRoot,
+    tenant_dedup_key, unwrap_object_secret, wrap_object_secret, wrapped_secret_epoch, ChunkScope,
+    HashProfile, ObjectSecret, TenantRoot,
 };
 
 fn master(b: u8, e: u64) -> SystemMasterKey {
     SystemMasterKey::new([b; 32], KeyEpoch(e))
+}
+
+/// ADR-003 Rev 2: the secret is stored only wrapped under the tenant KEK,
+/// bound to its object id. The wrap names the KEK epoch it needs; a wrong
+/// KEK, a wrong object id, or a tampered blob gives no secret.
+#[test]
+fn object_secret_wrap_is_bound_to_the_kek_and_the_object_id() {
+    let aead = Aead::new();
+    let kek = TenantKek::new([5u8; 32], KeyEpoch(3));
+    let secret = ObjectSecret::from_bytes([1u8; 32]);
+    let wrapped = wrap_object_secret(&aead, &kek, &ID.0, &secret).unwrap();
+
+    assert!(
+        !wrapped.windows(32).any(|w| w == secret.as_bytes()),
+        "the wrapped blob contains the secret in the clear"
+    );
+    assert_eq!(wrapped_secret_epoch(&wrapped).unwrap(), KeyEpoch(3));
+    let back = unwrap_object_secret(&aead, &kek, &ID.0, &wrapped).unwrap();
+    assert_eq!(back.as_bytes(), secret.as_bytes());
+
+    let other_kek = TenantKek::new([6u8; 32], KeyEpoch(3));
+    assert!(unwrap_object_secret(&aead, &other_kek, &ID.0, &wrapped).is_err());
+    let other_epoch = TenantKek::new([5u8; 32], KeyEpoch(4));
+    assert!(unwrap_object_secret(&aead, &other_epoch, &ID.0, &wrapped).is_err());
+    assert!(
+        unwrap_object_secret(&aead, &kek, &[8u8; 32], &wrapped).is_err(),
+        "a wrapped secret moved to another object unwrapped"
+    );
+    let mut tampered = wrapped.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 1;
+    assert!(unwrap_object_secret(&aead, &kek, &ID.0, &tampered).is_err());
+    assert!(wrapped_secret_epoch(&wrapped[..4]).is_err());
 }
 
 const ID: ChunkId = ChunkId([7u8; 32]);
