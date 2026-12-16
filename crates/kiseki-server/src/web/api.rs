@@ -852,7 +852,7 @@ async fn admin_inspect_composition(
                 "size": comp.size,
                 "version": comp.version,
                 "has_inline_data": comp.has_inline_data,
-                "chunk_ids": comp.chunks.iter().map(hex_chunk_id).collect::<Vec<_>>(),
+                "chunk_ids": comp.chunks.iter().map(|r| hex_chunk_id(&r.chunk_id)).collect::<Vec<_>>(),
             })),
         ),
         Err(_) => (
@@ -1741,7 +1741,13 @@ mod admin_inspect_composition_tests {
         });
         // Volatile-at-ack row (P4): lands in the overlay, NOT storage.
         let comp_id = store
-            .create_volatile(ns_id, vec![ChunkId([7u8; 32])], 1024)
+            .create_volatile(
+                ns_id,
+                vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                    [7u8; 32],
+                ))],
+                1024,
+            )
             .expect("volatile create");
 
         // Pin the regression mechanism: the raw-storage read the

@@ -323,3 +323,46 @@ The representation:
 - **Until phase 5 the blob is empty**: no writer holds a tenant KEK yet.
   Phase 5 makes a missing blob a refused read and a refused write.
 
+## Phase 3 done: chunk references carry the wrapped secret (2026-12-16)
+
+`kiseki_common::ids::ChunkRef { chunk_id, wrapped_secret }` replaces bare
+ids in `DeltaHeader.chunk_refs`, `AppendDeltaRequest`, the Raft
+`LogCommand` variants and intent items, the gRPC log protocol
+(`common.proto` `ChunkRef` gains `wrapped_secret = 4`; `log.proto` carries
+`repeated ChunkRef`), and `Composition.chunks`. Refcounting, GC, the slab
+compactor, the gateway read plan and the admin API take `chunk_id` only.
+`Debug` prints the blob's length, never its bytes.
+
+Tests, failing first (the type did not exist):
+- `kiseki-log/tests/chunk_ref_secret.rs`: a Raft-committed, fjall-backed
+  delta returns each blob byte for byte; two tenants' references to one
+  chunk differ only in the blob.
+- `kiseki-composition/tests/chunk_ref_secret.rs`: the hydrator copies
+  create and update references, blobs included, and the fjall
+  composition store returns them after a reopen.
+- `kiseki-proto` round-trip and contract tests now carry a 68-byte blob.
+
+**Audit of copies.** No code rebuilds a `ChunkRef` from a bare id. Two
+production sites create references without a secret, both phase 5
+writers: the gateway write path (`mem_gateway.rs`, `new_chunk_refs`) and
+multipart completion (`composition.rs`, `complete_multipart`; parts hold
+ids only). `ChunkRef::without_secret` is the marker: phase 5 removes it
+from production code.
+
+The intent-sync transport (proto round trip) is exercised with
+non-empty blobs (`intent_sync.rs` round-trip test). Views hold no chunk
+references. The chunk cluster reads ids only.
+
+**Equality includes the blob.** The only production comparisons of whole
+references are the two "already at target state" idempotency checks
+(`CompositionStore::update`, the hydrator's update apply): a replayed
+update carries the same blob and is skipped; a new wrapping of the same
+chunk is written.
+
+**Decision (owner, 2026-12-16): phases 3 to 5 land as one unit.** From
+phase 3 until phase 5 the writers store references without a secret and
+nothing refuses them, against the fail-closed decision. Accepted as a
+deferral inside this set only: no merge of `parity/phase-24` to `main`,
+and no Tier 2 run counted as evidence for #332, until phase 5 makes a
+missing secret a refused write and a refused read.
+

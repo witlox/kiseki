@@ -60,7 +60,7 @@ message AppendDeltaRequest {
   OperationType operation  = 3;
   DeltaTimestamp timestamp = 4;
   bytes     hashed_key     = 5; // 32 bytes
-  repeated ChunkId chunk_refs = 6;
+  repeated ChunkRef chunk_refs = 6;
   bytes     payload        = 7; // encrypted payload
   bool      has_inline_data = 8;
 }
@@ -90,7 +90,7 @@ message AppendChunkAndDeltaRequest {
   OperationType operation   = 3;
   DeltaTimestamp timestamp  = 4;
   bytes     hashed_key      = 5; // 32 bytes
-  repeated ChunkId chunk_refs = 6;
+  repeated ChunkRef chunk_refs = 6;
   bytes     payload         = 7; // encrypted payload
   bool      has_inline_data = 8;
   repeated NewChunkMeta new_chunks = 9;
@@ -166,7 +166,7 @@ message DeltaHeader {
   bytes         hashed_key     = 6; // 32 bytes
   bool          tombstone      = 7;
   // ChunkIds referenced by this delta (already content hashes).
-  repeated ChunkId chunk_refs  = 8;
+  repeated ChunkRef chunk_refs  = 8;
   uint32        payload_size   = 9;
   bool          has_inline_data = 10; // true if payload contains inline data below threshold
 }

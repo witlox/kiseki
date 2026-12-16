@@ -2018,7 +2018,7 @@ impl GatewayOps for InMemoryGateway {
                             MAX_PLAINTEXT_PER_CHUNK,
                             comp_size.saturating_sub(chunk_start),
                         );
-                        (i, *c, chunk_start, chunk_plaintext_len)
+                        (i, c.chunk_id, chunk_start, chunk_plaintext_len)
                     })
                     .collect()
             } else {
@@ -2031,7 +2031,12 @@ impl GatewayOps for InMemoryGateway {
                         comp.chunk_plaintext_lens.get(i).copied().unwrap_or(0) as usize;
                     let chunk_end_in_file = chunk_start_in_file.saturating_add(chunk_plaintext_len);
                     if chunk_end_in_file > start && chunk_start_in_file < end {
-                        out.push((i, *chunk_id, chunk_start_in_file, chunk_plaintext_len));
+                        out.push((
+                            i,
+                            chunk_id.chunk_id,
+                            chunk_start_in_file,
+                            chunk_plaintext_len,
+                        ));
                     }
                     chunk_start_in_file = chunk_end_in_file;
                 }
@@ -3146,6 +3151,13 @@ impl InMemoryGateway {
         // single file via pNFS" workload exercises this path; S3 /
         // FUSE / NFSv3 callers pass `None` and take the
         // pre-existing legacy path.
+        // GH #332 phase 5: the writer will attach each chunk's secret,
+        // wrapped under the tenant KEK. Until then the references carry
+        // none.
+        let new_chunk_refs: Vec<kiseki_common::ids::ChunkRef> = new_chunk_ids
+            .iter()
+            .map(|c| kiseki_common::ids::ChunkRef::without_secret(*c))
+            .collect();
         let (chunk_ids, final_bytes_written) = if let Some(base_id) = req.base_composition_id {
             let base = self.compositions.as_ref().get(base_id).map_err(|e| {
                 tracing::warn!(
@@ -3156,7 +3168,7 @@ impl InMemoryGateway {
                 GatewayError::Upstream(format!("base composition lookup ({base_id:?}): {e}"))
             })?;
             let mut combined = base.chunks.clone();
-            combined.extend(new_chunk_ids.iter().copied());
+            combined.extend(new_chunk_refs.iter().cloned());
             let total = req.base_bytes.saturating_add(bytes_written);
             tracing::debug!(
                 base_composition_id = ?base_id,
@@ -3169,7 +3181,7 @@ impl InMemoryGateway {
             );
             (combined, total)
         } else {
-            (new_chunk_ids.clone(), bytes_written)
+            (new_chunk_refs, bytes_written)
         };
 
         // Create composition (sync, fast) — lock released before Raft.

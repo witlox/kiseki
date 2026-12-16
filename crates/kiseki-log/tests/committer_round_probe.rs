@@ -93,7 +93,9 @@ fn item(seq_ms: u64, payload_bytes: usize, inline_bytes: usize) -> IncorporateIt
         tenant_id_bytes: *test_tenant().0.as_bytes(),
         operation: 0, // Create
         hashed_key,
-        chunk_refs: vec![[0xcd; 32]],
+        chunk_refs: vec![kiseki_common::ids::ChunkRef::without_secret(
+            kiseki_common::ids::ChunkId([0xcd; 32]),
+        )],
         payload: vec![0xab; payload_bytes],
         has_inline_data: inline_bytes > 0,
         new_chunks: vec![],
@@ -292,7 +294,9 @@ fn measure_drain_path_before_vs_after() {
                         quality: ClockQuality::Ntp,
                     },
                     hashed_key,
-                    chunk_refs: vec![kiseki_common::ChunkId([0xcd; 32])],
+                    chunk_refs: vec![kiseki_common::ids::ChunkRef::without_secret(
+                        kiseki_common::ChunkId([0xcd; 32]),
+                    )],
                     payload: vec![0xab; 512],
                     has_inline_data: false,
                 },
@@ -491,7 +495,9 @@ fn profile_pipelined_drain_flamegraph() {
                         quality: ClockQuality::Ntp,
                     },
                     hashed_key,
-                    chunk_refs: vec![kiseki_common::ChunkId([0xcd; 32])],
+                    chunk_refs: vec![kiseki_common::ids::ChunkRef::without_secret(
+                        kiseki_common::ChunkId([0xcd; 32]),
+                    )],
                     payload: vec![0xab; 512],
                     has_inline_data: false,
                 },

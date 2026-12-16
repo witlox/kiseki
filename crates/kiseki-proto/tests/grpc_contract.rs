@@ -435,8 +435,13 @@ fn log_service_append_delta_request_round_trip() {
             quality: 0,
         }),
         hashed_key: vec![0xa5; 32],
-        chunk_refs: vec![ChunkId {
-            value: vec![0x11; 32],
+        chunk_refs: vec![kiseki_proto::v1::ChunkRef {
+            chunk_id: Some(ChunkId {
+                value: vec![0x11; 32],
+            }),
+            offset: 0,
+            length: 0,
+            wrapped_secret: vec![0x5a; 68],
         }],
         payload: vec![0xde, 0xad, 0xbe, 0xef],
         has_inline_data: true,

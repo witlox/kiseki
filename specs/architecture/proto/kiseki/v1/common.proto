@@ -11,6 +11,18 @@ message ProjectId { string value = 1; }
 message WorkloadId { string value = 1; }
 message ShardId { string value = 1; }
 message ChunkId { bytes value = 1; } // 32 bytes (sha256 or HMAC)
+
+// One chunk reference, in a delta or a composition. Ordered list in a
+// composition's `chunks` gives the logical layout.
+message ChunkRef {
+  ChunkId chunk_id = 1;
+  uint64  offset   = 2; // logical offset in the assembled composition
+  uint64  length   = 3; // length contributed by this chunk
+  // ADR-003 Rev 2: this tenant's wrapping of the chunk's object secret,
+  // wrap(tenant_KEK, secret) with the chunk id as AAD. Opaque to every
+  // component below the tenant boundary, which copies it unread.
+  bytes   wrapped_secret = 4;
+}
 message CompositionId { string value = 1; }
 message NamespaceId { string value = 1; }
 message ViewId { string value = 1; }

@@ -19,13 +19,7 @@ import "kiseki/v1/common.proto";
 // Core types
 // ============================================================================
 
-// One chunk reference within a composition. Ordered list in `chunks`
-// gives the logical layout.
-message ChunkRef {
-  ChunkId chunk_id = 1;
-  uint64  offset   = 2; // logical offset in the assembled composition
-  uint64  length   = 3; // length contributed by this chunk
-}
+// `ChunkRef` is defined in common.proto (deltas carry it too).
 
 message CompositionVersion {
   // UUID bytes of this version.

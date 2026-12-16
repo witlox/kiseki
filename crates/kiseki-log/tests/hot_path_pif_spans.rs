@@ -128,7 +128,9 @@ mod pif_spans {
                         quality: ClockQuality::Ptp,
                     },
                     hashed_key: [0x2bu8; 32],
-                    chunk_refs: vec![ChunkId([0x11u8; 32])],
+                    chunk_refs: vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                        [0x11u8; 32],
+                    ))],
                     payload: vec![0xde, 0xad, 0xbe, 0xef],
                     has_inline_data: true,
                 },

@@ -79,7 +79,13 @@ fn create_composition_stores_in_memory() {
 
     // Create a composition — sync, no log emission.
     let comp_id = comp
-        .create(test_namespace(), vec![ChunkId([0x01; 32])], 1024)
+        .create(
+            test_namespace(),
+            vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                [0x01; 32],
+            ))],
+            1024,
+        )
         .unwrap();
 
     // Composition is immediately readable.
@@ -96,7 +102,13 @@ async fn composition_does_not_emit_deltas_to_log() {
     let (log, comp, _views) = setup();
 
     let _comp_id = comp
-        .create(test_namespace(), vec![ChunkId([0x01; 32])], 1024)
+        .create(
+            test_namespace(),
+            vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                [0x01; 32],
+            ))],
+            1024,
+        )
         .unwrap();
 
     let deltas = log
@@ -117,11 +129,23 @@ fn update_and_delete_operate_on_in_memory_store() {
     let (_log, comp, _views) = setup();
 
     let comp_id = comp
-        .create(test_namespace(), vec![ChunkId([0x01; 32])], 100)
+        .create(
+            test_namespace(),
+            vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                [0x01; 32],
+            ))],
+            100,
+        )
         .unwrap();
 
     let v2 = comp
-        .update(comp_id, vec![ChunkId([0x02; 32])], 200)
+        .update(
+            comp_id,
+            vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                [0x02; 32],
+            ))],
+            200,
+        )
         .unwrap();
     assert_eq!(v2, 2);
 
@@ -137,8 +161,14 @@ async fn stream_processor_does_not_advance_without_gateway_deltas() {
     let (log, comp, mut views) = setup();
 
     for i in 0u8..3 {
-        comp.create(test_namespace(), vec![ChunkId([i; 32])], u64::from(i) * 100)
-            .unwrap();
+        comp.create(
+            test_namespace(),
+            vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                [i; 32],
+            ))],
+            u64::from(i) * 100,
+        )
+        .unwrap();
     }
 
     // View starts at watermark 0 in Building state.
@@ -163,8 +193,14 @@ async fn stream_processor_does_not_advance_without_gateway_deltas() {
 async fn stream_processor_is_idempotent_on_empty_log() {
     let (log, comp, mut views) = setup();
 
-    comp.create(test_namespace(), vec![ChunkId([0x01; 32])], 100)
-        .unwrap();
+    comp.create(
+        test_namespace(),
+        vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+            [0x01; 32],
+        ))],
+        100,
+    )
+    .unwrap();
 
     // Both polls return 0 — composition didn't write to the log.
     let mut sp = TrackedStreamProcessor::new(log.as_ref(), &mut views);
@@ -184,7 +220,10 @@ async fn composition_store_crud_independent_of_log() {
     let comp_id = comp
         .create(
             test_namespace(),
-            vec![ChunkId([0xAA; 32]), ChunkId([0xBB; 32])],
+            vec![
+                kiseki_common::ids::ChunkRef::without_secret(ChunkId([0xAA; 32])),
+                kiseki_common::ids::ChunkRef::without_secret(ChunkId([0xBB; 32])),
+            ],
             2048,
         )
         .unwrap();

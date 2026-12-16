@@ -5215,3 +5215,5 @@ Owner asked how tenant KEKs reach the data path and what #332 includes.
   `kiseki-keyserver` (ADR-028 §6 amended: not an independent compromise
   domain; external providers are), chunks and deltas in one programme, no
   migration. Six phases in the #332 escalation.
+- **#332 phases 1-3 implemented (2026-12-16):** tenant key group (`5b7ef939`), Rev 2 derivation and object-secret wrap (`6dafa138`, `ed27b8d6`), `ChunkRef` carrying the wrapped secret (phase 3). Records in the #332 escalation.
+- **Owner decision (2026-12-16): phases 3-5 land as one unit.** Until phase 5 the writers store chunk references without a secret and nothing refuses them. Deferred inside this set only: no merge to `main`, and no Tier 2 run counted as #332 evidence, until phase 5 refuses a missing secret on write and read.

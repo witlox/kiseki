@@ -21,11 +21,13 @@ async fn given_ns(w: &mut KisekiWorld, ns: String, shard: String, tenant: String
 #[when(regex = r#"^a composition is created in namespace "(\S+)"$"#)]
 async fn when_create(w: &mut KisekiWorld, ns: String) {
     let ns_id = *w.namespace_ids.get(&ns).unwrap();
-    match w
-        .legacy
-        .comp_store
-        .create(ns_id, vec![ChunkId([0x01; 32])], 1024)
-    {
+    match w.legacy.comp_store.create(
+        ns_id,
+        vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+            [0x01; 32],
+        ))],
+        1024,
+    ) {
         Ok(id) => {
             w.last_composition_id = Some(id);
             w.last_error = None;
@@ -209,11 +211,14 @@ async fn then_readonly(w: &mut KisekiWorld) {
 #[when("the composition is updated with new chunks")]
 async fn when_update(w: &mut KisekiWorld) {
     if let Some(id) = w.last_composition_id {
-        match w
-            .legacy
-            .comp_store
-            .update(id, vec![ChunkId([0x02; 32]), ChunkId([0x03; 32])], 2048)
-        {
+        match w.legacy.comp_store.update(
+            id,
+            vec![
+                kiseki_common::ids::ChunkRef::without_secret(ChunkId([0x02; 32])),
+                kiseki_common::ids::ChunkRef::without_secret(ChunkId([0x03; 32])),
+            ],
+            2048,
+        ) {
             Ok(v) => {
                 w.last_epoch = Some(v);
                 w.last_error = None;
@@ -255,11 +260,13 @@ async fn then_version(w: &mut KisekiWorld, expected: u64) {
 #[when("the Composition context processes the create:")]
 async fn when_comp_ctx_processes_create_table(w: &mut KisekiWorld) {
     let ns_id = w.ensure_namespace("trials", "shard-trials-1");
-    match w
-        .legacy
-        .comp_store
-        .create(ns_id, vec![ChunkId([0x01; 32])], 1024)
-    {
+    match w.legacy.comp_store.create(
+        ns_id,
+        vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+            [0x01; 32],
+        ))],
+        1024,
+    ) {
         Ok(id) => {
             w.last_composition_id = Some(id);
             w.last_error = None;
@@ -285,11 +292,14 @@ async fn when_comp_ctx_processes_create(w: &mut KisekiWorld) {
 async fn when_append_64mb(w: &mut KisekiWorld) {
     if let Some(id) = w.last_composition_id {
         let new_chunks = vec![ChunkId([0x03; 32]), ChunkId([0x04; 32])];
-        match w
-            .legacy
-            .comp_store
-            .update(id, new_chunks, 128 * 1024 * 1024)
-        {
+        match w.legacy.comp_store.update(
+            id,
+            new_chunks
+                .into_iter()
+                .map(kiseki_common::ids::ChunkRef::without_secret)
+                .collect(),
+            128 * 1024 * 1024,
+        ) {
             Ok(v) => {
                 w.last_epoch = Some(v);
                 w.last_error = None;
@@ -309,11 +319,14 @@ async fn when_write_modifies_byte_range(w: &mut KisekiWorld) {
     if let Some(id) = w.last_composition_id {
         // Overwrite produces a new chunk c2' replacing c2
         let new_chunks = vec![ChunkId([0x0a; 32])];
-        match w
-            .legacy
-            .comp_store
-            .update(id, new_chunks, 128 * 1024 * 1024)
-        {
+        match w.legacy.comp_store.update(
+            id,
+            new_chunks
+                .into_iter()
+                .map(kiseki_common::ids::ChunkRef::without_secret)
+                .collect(),
+            128 * 1024 * 1024,
+        ) {
             Ok(v) => {
                 w.last_epoch = Some(v);
                 w.last_error = None;
@@ -338,11 +351,14 @@ async fn when_complete_multipart_upload(w: &mut KisekiWorld) {
         ChunkId([0x11; 32]),
         ChunkId([0x12; 32]),
     ];
-    match w
-        .legacy
-        .comp_store
-        .create(ns_id, chunks, 3 * 64 * 1024 * 1024)
-    {
+    match w.legacy.comp_store.create(
+        ns_id,
+        chunks
+            .into_iter()
+            .map(kiseki_common::ids::ChunkRef::without_secret)
+            .collect(),
+        3 * 64 * 1024 * 1024,
+    ) {
         Ok(id) => {
             w.last_composition_id = Some(id);
             w.last_error = None;
@@ -383,11 +399,13 @@ async fn given_comp_versions(w: &mut KisekiWorld, _name: String, _versions: Stri
     // Versioning setup — ensure composition exists with version history.
     if w.last_composition_id.is_none() {
         let ns_id = w.ensure_namespace("trials", "shard-trials-1");
-        if let Ok(id) = w
-            .legacy
-            .comp_store
-            .create(ns_id, vec![ChunkId([0x20; 32])], 4096)
-        {
+        if let Ok(id) = w.legacy.comp_store.create(
+            ns_id,
+            vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                [0x20; 32],
+            ))],
+            4096,
+        ) {
             w.last_composition_id = Some(id);
         }
     }
@@ -406,11 +424,13 @@ async fn when_delete_issued(w: &mut KisekiWorld, _name: String) {
 #[given("later writes file B with the same plaintext P")]
 async fn given_later_writes_same_plaintext(w: &mut KisekiWorld) {
     let ns_id = w.ensure_namespace("trials", "shard-trials-1");
-    match w
-        .legacy
-        .comp_store
-        .create(ns_id, vec![ChunkId([0x01; 32])], 1024)
-    {
+    match w.legacy.comp_store.create(
+        ns_id,
+        vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+            [0x01; 32],
+        ))],
+        1024,
+    ) {
         Ok(id) => {
             w.last_composition_id = Some(id);
             w.last_error = None;
@@ -424,11 +444,13 @@ async fn when_later_writes_same_plaintext(w: &mut KisekiWorld) {
     // Dedup: second file referencing same chunk_id.
     // The chunk already exists; composition references it.
     let ns_id = w.ensure_namespace("trials", "shard-trials-1");
-    match w
-        .legacy
-        .comp_store
-        .create(ns_id, vec![ChunkId([0x01; 32])], 1024)
-    {
+    match w.legacy.comp_store.create(
+        ns_id,
+        vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+            [0x01; 32],
+        ))],
+        1024,
+    ) {
         Ok(id) => {
             w.last_composition_id = Some(id);
             w.last_error = None;
@@ -536,11 +558,13 @@ async fn when_create_unauthorized_ns(w: &mut KisekiWorld, ns: String) {
 #[when("the workload creates, updates, and finalizes compositions")]
 async fn when_workload_creates_updates_finalizes(w: &mut KisekiWorld) {
     let ns_id = w.ensure_namespace("trials", "shard-trials-1");
-    match w
-        .legacy
-        .comp_store
-        .create(ns_id, vec![ChunkId([0x30; 32])], 2048)
-    {
+    match w.legacy.comp_store.create(
+        ns_id,
+        vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+            [0x30; 32],
+        ))],
+        2048,
+    ) {
         Ok(id) => {
             w.last_composition_id = Some(id);
             w.last_error = None;
@@ -1048,7 +1072,14 @@ async fn given_comp_with_chunks(w: &mut KisekiWorld, name: String, chunks_str: S
         .map(|i| ChunkId([(i as u8) + 1; 32]))
         .collect();
     let size = chunk_count as u64 * 64 * 1024 * 1024;
-    match w.legacy.comp_store.create(ns_id, chunks, size) {
+    match w.legacy.comp_store.create(
+        ns_id,
+        chunks
+            .into_iter()
+            .map(kiseki_common::ids::ChunkRef::without_secret)
+            .collect(),
+        size,
+    ) {
         Ok(id) => {
             w.last_composition_id = Some(id);
             w.last_error = None;
@@ -1080,7 +1111,14 @@ async fn given_comp_refs_chunks(w: &mut KisekiWorld, _name: String, chunks_str: 
         .map(|i| ChunkId([(i as u8) + 5; 32]))
         .collect();
     let size = chunk_count as u64 * 64 * 1024 * 1024;
-    match w.legacy.comp_store.create(ns_id, chunks, size) {
+    match w.legacy.comp_store.create(
+        ns_id,
+        chunks
+            .into_iter()
+            .map(kiseki_common::ids::ChunkRef::without_secret)
+            .collect(),
+        size,
+    ) {
         Ok(id) => {
             w.last_composition_id = Some(id);
             w.last_error = None;
@@ -1162,7 +1200,14 @@ async fn given_chunk_written_with_refcount(w: &mut KisekiWorld, chunk_num: u64, 
 async fn given_comp_in_ns_shard(w: &mut KisekiWorld, _name: String, ns: String, shard: String) {
     let ns_id = w.ensure_namespace(&ns, &shard);
     let chunks = vec![ChunkId([0x10; 32])];
-    match w.legacy.comp_store.create(ns_id, chunks, 4096) {
+    match w.legacy.comp_store.create(
+        ns_id,
+        chunks
+            .into_iter()
+            .map(kiseki_common::ids::ChunkRef::without_secret)
+            .collect(),
+        4096,
+    ) {
         Ok(id) => {
             w.last_composition_id = Some(id);
             w.last_error = None;

@@ -350,7 +350,9 @@ mod tests {
                     quality: kiseki_common::time::ClockQuality::Ntp,
                 },
                 hashed_key: [0u8; 32],
-                chunk_refs: vec![ChunkId([0u8; 32])],
+                chunk_refs: vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                    [0u8; 32],
+                ))],
                 payload,
                 has_inline_data: false,
             })

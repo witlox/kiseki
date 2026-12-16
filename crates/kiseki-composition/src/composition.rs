@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use kiseki_common::ids::{ChunkId, CompositionId, NamespaceId, OrgId, ShardId};
+use kiseki_common::ids::{ChunkId, ChunkRef, CompositionId, NamespaceId, OrgId, ShardId};
 use kiseki_log::intent::PerspectiveSeq;
 use kiseki_log::traits::LogOps;
 use lru::LruCache;
@@ -627,7 +627,7 @@ pub struct Composition {
     /// Shard this composition's deltas live in.
     pub shard_id: ShardId,
     /// Ordered list of chunk references.
-    pub chunks: Vec<ChunkId>,
+    pub chunks: Vec<ChunkRef>,
     /// Current version number.
     pub version: u64,
     /// Total size in bytes.
@@ -739,7 +739,7 @@ pub trait CompositionOps {
     fn create(
         &self,
         namespace_id: NamespaceId,
-        chunks: Vec<ChunkId>,
+        chunks: Vec<ChunkRef>,
         size: u64,
     ) -> Result<CompositionId, CompositionError>;
 
@@ -764,7 +764,7 @@ pub trait CompositionOps {
     fn update(
         &self,
         id: CompositionId,
-        chunks: Vec<ChunkId>,
+        chunks: Vec<ChunkRef>,
         size: u64,
     ) -> Result<u64, CompositionError>;
 
@@ -1336,7 +1336,7 @@ impl CompositionStore {
     pub fn create_with_lens(
         &self,
         namespace_id: NamespaceId,
-        chunks: Vec<ChunkId>,
+        chunks: Vec<ChunkRef>,
         chunk_plaintext_lens: Vec<u32>,
         size: u64,
     ) -> Result<CompositionId, CompositionError> {
@@ -1395,7 +1395,7 @@ impl CompositionStore {
         &self,
         comp_id: CompositionId,
         namespace_id: NamespaceId,
-        chunks: Vec<ChunkId>,
+        chunks: Vec<ChunkRef>,
         size: u64,
     ) -> Result<(), CompositionError> {
         // Snapshot namespace metadata under the namespaces read lock
@@ -1530,7 +1530,7 @@ impl CompositionStore {
         namespace_id: NamespaceId,
         name: String,
         cond: Option<&dyn ConditionalCheck>,
-        chunks: Vec<ChunkId>,
+        chunks: Vec<ChunkRef>,
         size: u64,
     ) -> Result<CompositionId, CompositionError> {
         let ns_snap = {
@@ -1655,7 +1655,7 @@ impl CompositionStore {
     pub fn create_volatile(
         &self,
         namespace_id: NamespaceId,
-        chunks: Vec<ChunkId>,
+        chunks: Vec<ChunkRef>,
         size: u64,
     ) -> Result<CompositionId, CompositionError> {
         // Snapshot namespace metadata under the read lock without
@@ -1731,7 +1731,7 @@ impl CompositionStore {
         namespace_id: NamespaceId,
         name: String,
         cond: Option<&dyn ConditionalCheck>,
-        chunks: Vec<ChunkId>,
+        chunks: Vec<ChunkRef>,
         size: u64,
         perspective_seq: Option<PerspectiveSeq>,
     ) -> Result<CompositionId, CompositionError> {
@@ -1981,7 +1981,7 @@ impl CompositionStore {
     pub fn update_at(
         &self,
         comp_id: CompositionId,
-        chunks: Vec<ChunkId>,
+        chunks: Vec<ChunkRef>,
         size: u64,
     ) -> Result<(), CompositionError> {
         let _g = self.id_locks[id_shard(comp_id)].lock();
@@ -2033,7 +2033,7 @@ impl CompositionOps for CompositionStore {
     fn create(
         &self,
         namespace_id: NamespaceId,
-        chunks: Vec<ChunkId>,
+        chunks: Vec<ChunkRef>,
         size: u64,
     ) -> Result<CompositionId, CompositionError> {
         // Snapshot namespace metadata under the read lock without
@@ -2103,7 +2103,7 @@ impl CompositionOps for CompositionStore {
     fn update(
         &self,
         id: CompositionId,
-        chunks: Vec<ChunkId>,
+        chunks: Vec<ChunkRef>,
         size: u64,
     ) -> Result<u64, CompositionError> {
         let _g = self.id_locks[id_shard(id)].lock();
@@ -2158,7 +2158,7 @@ impl CompositionOps for CompositionStore {
             if let Some(comp) = pend.remove(&id) {
                 drop(pend);
                 self.pending_names.write().remove_by_id(id);
-                return Ok(DeleteResult::Removed(comp.chunks));
+                return Ok(DeleteResult::Removed(chunk_ids(&comp.chunks)));
             }
         }
         let mut comp = self
@@ -2176,7 +2176,7 @@ impl CompositionOps for CompositionStore {
         } else {
             self.storage.remove(id)?;
             self.read_cache.lock().pop(&id);
-            Ok(DeleteResult::Removed(comp.chunks))
+            Ok(DeleteResult::Removed(chunk_ids(&comp.chunks)))
         }
     }
 
@@ -2296,7 +2296,12 @@ impl CompositionOps for CompositionStore {
                 ));
             }
 
-            let chunks: Vec<ChunkId> = upload.parts.iter().map(|p| p.chunk_id).collect();
+            // GH #332 phase 5: parts carry no wrapped secret yet.
+            let chunks: Vec<ChunkRef> = upload
+                .parts
+                .iter()
+                .map(|p| ChunkRef::without_secret(p.chunk_id))
+                .collect();
             // Multipart parts have arbitrary sizes — capture each
             // part's plaintext length so the read path can compute
             // per-chunk file offsets without assuming the regular
@@ -2313,6 +2318,12 @@ impl CompositionOps for CompositionStore {
         // Create the composition now that it's visible (I-L5).
         self.create_with_lens(ns_id, chunks, chunk_plaintext_lens, size)
     }
+}
+
+/// The chunk ids of a composition's references: refcounting and GC key
+/// on the id alone (ADR-003 Rev 2).
+fn chunk_ids(refs: &[ChunkRef]) -> Vec<ChunkId> {
+    refs.iter().map(|r| r.chunk_id).collect()
 }
 
 /// Compute the hashed key for a composition — deterministic routing key.
@@ -2368,7 +2379,13 @@ mod tests {
     fn create_and_get() {
         let store = setup();
         let id = store
-            .create(test_ns(), vec![ChunkId([0x01; 32])], 1024)
+            .create(
+                test_ns(),
+                vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                    [0x01; 32],
+                ))],
+                1024,
+            )
             .unwrap();
 
         let comp = store.get(id).unwrap();
@@ -2532,13 +2549,26 @@ mod tests {
     fn versioning() {
         let store = setup();
         let id = store
-            .create(test_ns(), vec![ChunkId([0x01; 32])], 100)
+            .create(
+                test_ns(),
+                vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                    [0x01; 32],
+                ))],
+                100,
+            )
             .unwrap_or_else(|_| unreachable!());
 
         assert_eq!(store.get(id).unwrap_or_else(|_| unreachable!()).version, 1);
 
         let v2 = store
-            .update(id, vec![ChunkId([0x02; 32]), ChunkId([0x03; 32])], 200)
+            .update(
+                id,
+                vec![
+                    kiseki_common::ids::ChunkRef::without_secret(ChunkId([0x02; 32])),
+                    kiseki_common::ids::ChunkRef::without_secret(ChunkId([0x03; 32])),
+                ],
+                200,
+            )
             .unwrap_or_else(|_| unreachable!());
         assert_eq!(v2, 2);
 
@@ -2552,7 +2582,13 @@ mod tests {
     fn composition_belongs_to_one_tenant_ix1() {
         let store = setup();
         let id = store
-            .create(test_ns(), vec![ChunkId([0xaa; 32])], 512)
+            .create(
+                test_ns(),
+                vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                    [0xaa; 32],
+                ))],
+                512,
+            )
             .unwrap_or_else(|_| unreachable!());
 
         let comp = store.get(id).unwrap_or_else(|_| unreachable!());
@@ -2577,13 +2613,31 @@ mod tests {
         let store = setup();
 
         let id1 = store
-            .create(test_ns(), vec![ChunkId([0x01; 32])], 100)
+            .create(
+                test_ns(),
+                vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                    [0x01; 32],
+                ))],
+                100,
+            )
             .unwrap_or_else(|_| unreachable!());
         let id2 = store
-            .create(test_ns(), vec![ChunkId([0x02; 32])], 200)
+            .create(
+                test_ns(),
+                vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                    [0x02; 32],
+                ))],
+                200,
+            )
             .unwrap_or_else(|_| unreachable!());
         let id3 = store
-            .create(test_ns(), vec![ChunkId([0x03; 32])], 300)
+            .create(
+                test_ns(),
+                vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                    [0x03; 32],
+                ))],
+                300,
+            )
             .unwrap_or_else(|_| unreachable!());
 
         let listed = store.list_by_namespace(test_ns()).unwrap();
@@ -2624,12 +2678,27 @@ mod tests {
         let store = setup();
         let c1 = ChunkId([0x01; 32]);
         let c2 = ChunkId([0x02; 32]);
-        let id = store.create(test_ns(), vec![c1, c2], 2048).unwrap();
+        let id = store
+            .create(
+                test_ns(),
+                vec![
+                    kiseki_common::ids::ChunkRef::without_secret(c1),
+                    kiseki_common::ids::ChunkRef::without_secret(c2),
+                ],
+                2048,
+            )
+            .unwrap();
         let comp = store.get(id).unwrap();
 
         // Composition references chunks that the caller would pass to
         // ChunkStore for refcount tracking.
-        assert_eq!(comp.chunks, vec![c1, c2]);
+        assert_eq!(
+            comp.chunks,
+            vec![
+                kiseki_common::ids::ChunkRef::without_secret(c1),
+                kiseki_common::ids::ChunkRef::without_secret(c2)
+            ]
+        );
         assert_eq!(comp.shard_id, test_shard());
         assert_eq!(comp.version, 1);
         assert!(!comp.has_inline_data);
@@ -2644,7 +2713,7 @@ mod tests {
         let comp = store.get(id).unwrap();
 
         assert!(comp.has_inline_data);
-        assert_eq!(comp.chunks, [] as [kiseki_common::ChunkId; 0]);
+        assert_eq!(comp.chunks, [] as [ChunkRef; 0]);
         assert_eq!(comp.size, 512);
     }
 
@@ -2653,7 +2722,13 @@ mod tests {
         let store = setup();
         // 8192 bytes with a chunk ref — not inline.
         let id = store
-            .create(test_ns(), vec![ChunkId([0xaa; 32])], 8192)
+            .create(
+                test_ns(),
+                vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                    [0xaa; 32],
+                ))],
+                8192,
+            )
             .unwrap();
         let comp = store.get(id).unwrap();
         assert!(!comp.has_inline_data);
@@ -2675,18 +2750,42 @@ mod tests {
         let c1 = ChunkId([0x01; 32]);
         let c2 = ChunkId([0x02; 32]);
         let id = store
-            .create(test_ns(), vec![c1, c2], 128 * 1024 * 1024)
+            .create(
+                test_ns(),
+                vec![
+                    kiseki_common::ids::ChunkRef::without_secret(c1),
+                    kiseki_common::ids::ChunkRef::without_secret(c2),
+                ],
+                128 * 1024 * 1024,
+            )
             .unwrap();
 
         let c3 = ChunkId([0x03; 32]);
         let c4 = ChunkId([0x04; 32]);
         let v2 = store
-            .update(id, vec![c1, c2, c3, c4], 256 * 1024 * 1024)
+            .update(
+                id,
+                vec![
+                    kiseki_common::ids::ChunkRef::without_secret(c1),
+                    kiseki_common::ids::ChunkRef::without_secret(c2),
+                    kiseki_common::ids::ChunkRef::without_secret(c3),
+                    kiseki_common::ids::ChunkRef::without_secret(c4),
+                ],
+                256 * 1024 * 1024,
+            )
             .unwrap();
         assert_eq!(v2, 2);
 
         let comp = store.get(id).unwrap();
-        assert_eq!(comp.chunks, vec![c1, c2, c3, c4]);
+        assert_eq!(
+            comp.chunks,
+            vec![
+                kiseki_common::ids::ChunkRef::without_secret(c1),
+                kiseki_common::ids::ChunkRef::without_secret(c2),
+                kiseki_common::ids::ChunkRef::without_secret(c3),
+                kiseki_common::ids::ChunkRef::without_secret(c4)
+            ]
+        );
     }
 
     // --- Scenario: Overwrite a byte range in a composition ---
@@ -2697,20 +2796,43 @@ mod tests {
         let c2 = ChunkId([0x02; 32]);
         let c3 = ChunkId([0x03; 32]);
         let id = store
-            .create(test_ns(), vec![c1, c2, c3], 192 * 1024 * 1024)
+            .create(
+                test_ns(),
+                vec![
+                    kiseki_common::ids::ChunkRef::without_secret(c1),
+                    kiseki_common::ids::ChunkRef::without_secret(c2),
+                    kiseki_common::ids::ChunkRef::without_secret(c3),
+                ],
+                192 * 1024 * 1024,
+            )
             .unwrap();
 
         // Replace c2 with c2_prime (byte-range overwrite of second chunk).
         let c2_prime = ChunkId([0x22; 32]);
         let v2 = store
-            .update(id, vec![c1, c2_prime, c3], 192 * 1024 * 1024)
+            .update(
+                id,
+                vec![
+                    kiseki_common::ids::ChunkRef::without_secret(c1),
+                    kiseki_common::ids::ChunkRef::without_secret(c2_prime),
+                    kiseki_common::ids::ChunkRef::without_secret(c3),
+                ],
+                192 * 1024 * 1024,
+            )
             .unwrap();
         assert_eq!(v2, 2);
 
         let comp = store.get(id).unwrap();
-        assert_eq!(comp.chunks, vec![c1, c2_prime, c3]);
+        assert_eq!(
+            comp.chunks,
+            vec![
+                kiseki_common::ids::ChunkRef::without_secret(c1),
+                kiseki_common::ids::ChunkRef::without_secret(c2_prime),
+                kiseki_common::ids::ChunkRef::without_secret(c3)
+            ]
+        );
         // c2 is no longer referenced — caller decrements its refcount.
-        assert!(!comp.chunks.contains(&c2));
+        assert!(!comp.chunks.iter().any(|r| r.chunk_id == c2));
     }
 
     // --- Scenario: S3 multipart upload (I-L5) ---
@@ -2777,7 +2899,16 @@ mod tests {
         let store = setup();
         let c5 = ChunkId([0x05; 32]);
         let c6 = ChunkId([0x06; 32]);
-        let id = store.create(test_ns(), vec![c5, c6], 1024).unwrap();
+        let id = store
+            .create(
+                test_ns(),
+                vec![
+                    kiseki_common::ids::ChunkRef::without_secret(c5),
+                    kiseki_common::ids::ChunkRef::without_secret(c6),
+                ],
+                1024,
+            )
+            .unwrap();
 
         let result = store.delete(id).unwrap();
         // Caller uses the returned chunk IDs to decrement refcounts.
@@ -2794,12 +2925,34 @@ mod tests {
         store.add_namespace(ns);
 
         let c1 = ChunkId([0x01; 32]);
-        let id = store.create(test_ns(), vec![c1], 100).unwrap();
+        let id = store
+            .create(
+                test_ns(),
+                vec![kiseki_common::ids::ChunkRef::without_secret(c1)],
+                100,
+            )
+            .unwrap();
         assert_eq!(store.get(id).unwrap().version, 1);
 
         // Create versions v2, v3.
-        store.update(id, vec![ChunkId([0x02; 32])], 200).unwrap();
-        store.update(id, vec![ChunkId([0x03; 32])], 300).unwrap();
+        store
+            .update(
+                id,
+                vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                    [0x02; 32],
+                ))],
+                200,
+            )
+            .unwrap();
+        store
+            .update(
+                id,
+                vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                    [0x03; 32],
+                ))],
+                300,
+            )
+            .unwrap();
         assert_eq!(store.get(id).unwrap().version, 3);
 
         let result = store.delete(id).unwrap();
@@ -2818,15 +2971,33 @@ mod tests {
         let store = setup();
         let chunk_abc = ChunkId([0xab; 32]); // sha256(P) = "abc"
 
-        let id_a = store.create(test_ns(), vec![chunk_abc], 1024).unwrap();
-        let id_b = store.create(test_ns(), vec![chunk_abc], 1024).unwrap();
+        let id_a = store
+            .create(
+                test_ns(),
+                vec![kiseki_common::ids::ChunkRef::without_secret(chunk_abc)],
+                1024,
+            )
+            .unwrap();
+        let id_b = store
+            .create(
+                test_ns(),
+                vec![kiseki_common::ids::ChunkRef::without_secret(chunk_abc)],
+                1024,
+            )
+            .unwrap();
 
         let comp_a = store.get(id_a).unwrap();
         let comp_b = store.get(id_b).unwrap();
 
         // Both compositions reference the same chunk — refcount would be 2.
-        assert_eq!(comp_a.chunks, vec![chunk_abc]);
-        assert_eq!(comp_b.chunks, vec![chunk_abc]);
+        assert_eq!(
+            comp_a.chunks,
+            vec![kiseki_common::ids::ChunkRef::without_secret(chunk_abc)]
+        );
+        assert_eq!(
+            comp_b.chunks,
+            vec![kiseki_common::ids::ChunkRef::without_secret(chunk_abc)]
+        );
         // The ChunkStore (separate) handles the actual refcount.
     }
 
@@ -2843,12 +3014,30 @@ mod tests {
         let ns_pharma = NamespaceId(uuid::Uuid::from_u128(10));
         let ns_biotech = NamespaceId(uuid::Uuid::from_u128(20));
 
-        let id_p = store.create(ns_pharma, vec![chunk_abc], 1024).unwrap();
-        let id_b = store.create(ns_biotech, vec![chunk_abc], 1024).unwrap();
+        let id_p = store
+            .create(
+                ns_pharma,
+                vec![kiseki_common::ids::ChunkRef::without_secret(chunk_abc)],
+                1024,
+            )
+            .unwrap();
+        let id_b = store
+            .create(
+                ns_biotech,
+                vec![kiseki_common::ids::ChunkRef::without_secret(chunk_abc)],
+                1024,
+            )
+            .unwrap();
 
         // Both compositions reference the same chunk ID — dedup at ChunkStore.
-        assert_eq!(store.get(id_p).unwrap().chunks, vec![chunk_abc]);
-        assert_eq!(store.get(id_b).unwrap().chunks, vec![chunk_abc]);
+        assert_eq!(
+            store.get(id_p).unwrap().chunks,
+            vec![kiseki_common::ids::ChunkRef::without_secret(chunk_abc)]
+        );
+        assert_eq!(
+            store.get(id_b).unwrap().chunks,
+            vec![kiseki_common::ids::ChunkRef::without_secret(chunk_abc)]
+        );
         // Different tenants own the compositions.
         assert_eq!(store.get(id_p).unwrap().tenant_id, tenant_pharma);
         assert_eq!(store.get(id_b).unwrap().tenant_id, tenant_biotech);
@@ -2870,8 +3059,20 @@ mod tests {
         let ns_defense = NamespaceId(uuid::Uuid::from_u128(30));
         let ns_pharma = NamespaceId(uuid::Uuid::from_u128(10));
 
-        let id_d = store.create(ns_defense, vec![chunk_hmac], 1024).unwrap();
-        let id_p = store.create(ns_pharma, vec![chunk_sha], 1024).unwrap();
+        let id_d = store
+            .create(
+                ns_defense,
+                vec![kiseki_common::ids::ChunkRef::without_secret(chunk_hmac)],
+                1024,
+            )
+            .unwrap();
+        let id_p = store
+            .create(
+                ns_pharma,
+                vec![kiseki_common::ids::ChunkRef::without_secret(chunk_sha)],
+                1024,
+            )
+            .unwrap();
 
         // Different chunk IDs — no dedup match.
         assert_ne!(
@@ -2944,7 +3145,13 @@ mod tests {
 
         // Also: creating with valid chunks then deleting leaves no trace.
         let id = store
-            .create(test_ns(), vec![ChunkId([0xff; 32])], 100)
+            .create(
+                test_ns(),
+                vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                    [0xff; 32],
+                ))],
+                100,
+            )
             .unwrap();
         assert_eq!(store.count().unwrap(), initial_count + 1);
         let _ = store.delete(id).unwrap();
@@ -2956,7 +3163,13 @@ mod tests {
     fn delta_commit_failure_rollback_removes_composition() {
         let store = setup();
         let c20 = ChunkId([0x20; 32]);
-        let id = store.create(test_ns(), vec![c20], 4096).unwrap();
+        let id = store
+            .create(
+                test_ns(),
+                vec![kiseki_common::ids::ChunkRef::without_secret(c20)],
+                4096,
+            )
+            .unwrap();
 
         // Simulate delta commit failure: caller rolls back by deleting.
         let result = store.delete(id).unwrap();
@@ -2971,7 +3184,7 @@ mod tests {
         // Advisory hints are pass-through — composition operations succeed
         // identically with or without them (I-WA1).
         let store = setup();
-        let chunks = vec![ChunkId([0xcc; 32])];
+        let chunks = vec![ChunkRef::without_secret(ChunkId([0xcc; 32]))];
 
         // Create without any advisory context.
         let id = store.create(test_ns(), chunks.clone(), 4096).unwrap();
@@ -3015,7 +3228,13 @@ mod tests {
         let mut ids = Vec::new();
         for i in 0u8..10 {
             let id = store
-                .create(test_ns(), vec![ChunkId([i; 32])], 100)
+                .create(
+                    test_ns(),
+                    vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                        [i; 32],
+                    ))],
+                    100,
+                )
                 .unwrap();
             ids.push(id);
         }
@@ -3050,11 +3269,26 @@ mod tests {
 
         // Create.
         let c1 = ChunkId([0x01; 32]);
-        let id = store.create(test_ns(), vec![c1], 1024).unwrap();
+        let id = store
+            .create(
+                test_ns(),
+                vec![kiseki_common::ids::ChunkRef::without_secret(c1)],
+                1024,
+            )
+            .unwrap();
 
         // Update.
         let c2 = ChunkId([0x02; 32]);
-        let v2 = store.update(id, vec![c1, c2], 2048).unwrap();
+        let v2 = store
+            .update(
+                id,
+                vec![
+                    kiseki_common::ids::ChunkRef::without_secret(c1),
+                    kiseki_common::ids::ChunkRef::without_secret(c2),
+                ],
+                2048,
+            )
+            .unwrap();
         assert_eq!(v2, 2);
 
         // Multipart.
@@ -3117,7 +3351,13 @@ mod tests {
                         chunk_bytes[1] = i_bytes[0];
                         chunk_bytes[2] = i_bytes[1];
                         store
-                            .create(test_ns(), vec![ChunkId(chunk_bytes)], 1024)
+                            .create(
+                                test_ns(),
+                                vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                                    chunk_bytes,
+                                ))],
+                                1024,
+                            )
                             .expect("concurrent create");
                     }
                 })
@@ -3157,7 +3397,13 @@ mod tests {
     fn read_cache_hit_returns_value() {
         let store = setup();
         let id = store
-            .create(test_ns(), vec![ChunkId([0x01; 32])], 1024)
+            .create(
+                test_ns(),
+                vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                    [0x01; 32],
+                ))],
+                1024,
+            )
             .unwrap();
 
         // First get populates the cache; second hits the cache.
@@ -3172,14 +3418,28 @@ mod tests {
     fn read_cache_invalidates_on_update() {
         let store = setup();
         let id = store
-            .create(test_ns(), vec![ChunkId([0x01; 32])], 100)
+            .create(
+                test_ns(),
+                vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                    [0x01; 32],
+                ))],
+                100,
+            )
             .unwrap();
         // Prime the cache with v=1.
         let v1 = store.get(id).unwrap();
         assert_eq!(v1.version, 1);
 
         // Update bumps to v=2 and must drop the cache entry.
-        let v2 = store.update(id, vec![ChunkId([0x02; 32])], 200).unwrap();
+        let v2 = store
+            .update(
+                id,
+                vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                    [0x02; 32],
+                ))],
+                200,
+            )
+            .unwrap();
         assert_eq!(v2, 2);
 
         // Subsequent get must reflect the post-update version, not
@@ -3187,14 +3447,25 @@ mod tests {
         let after = store.get(id).unwrap();
         assert_eq!(after.version, 2);
         assert_eq!(after.size, 200);
-        assert_eq!(after.chunks, vec![ChunkId([0x02; 32])]);
+        assert_eq!(
+            after.chunks,
+            vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                [0x02; 32]
+            ))]
+        );
     }
 
     #[test]
     fn read_cache_invalidates_on_delete() {
         let store = setup();
         let id = store
-            .create(test_ns(), vec![ChunkId([0x01; 32])], 100)
+            .create(
+                test_ns(),
+                vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                    [0x01; 32],
+                ))],
+                100,
+            )
             .unwrap();
         // Prime cache.
         let _ = store.get(id).unwrap();
@@ -3213,7 +3484,13 @@ mod tests {
         let store = setup();
         store.add_namespace(make_ns(11, test_tenant(), test_shard()));
         let id = store
-            .create(test_ns(), vec![ChunkId([0x01; 32])], 100)
+            .create(
+                test_ns(),
+                vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                    [0x01; 32],
+                ))],
+                100,
+            )
             .unwrap();
         let _ = store.get(id).unwrap();
 
@@ -3229,7 +3506,13 @@ mod tests {
     fn read_cache_invalidates_on_set_content_type() {
         let store = setup();
         let id = store
-            .create(test_ns(), vec![ChunkId([0x01; 32])], 100)
+            .create(
+                test_ns(),
+                vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                    [0x01; 32],
+                ))],
+                100,
+            )
             .unwrap();
         let v1 = store.get(id).unwrap();
         assert_eq!(v1.content_type, None);
@@ -3246,7 +3529,13 @@ mod tests {
     fn invalidate_cache_drops_single_entry() {
         let store = setup();
         let id = store
-            .create(test_ns(), vec![ChunkId([0x01; 32])], 100)
+            .create(
+                test_ns(),
+                vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                    [0x01; 32],
+                ))],
+                100,
+            )
             .unwrap();
 
         // Prime, then bypass CompositionOps to mutate storage
@@ -3543,7 +3832,9 @@ mod tests {
                     test_ns(),
                     "k1".to_owned(),
                     None,
-                    vec![ChunkId([0x01; 32])],
+                    vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                        [0x01; 32],
+                    ))],
                     1024,
                     Some(pseq(1)),
                 )
@@ -3822,14 +4113,33 @@ mod tests {
         fn update_sees_pending_row() {
             let store = setup();
             let id = store
-                .create_volatile(test_ns(), vec![ChunkId([0x01; 32])], 64)
+                .create_volatile(
+                    test_ns(),
+                    vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                        [0x01; 32],
+                    ))],
+                    64,
+                )
                 .unwrap();
 
-            let v = store.update(id, vec![ChunkId([0x02; 32])], 128).unwrap();
+            let v = store
+                .update(
+                    id,
+                    vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                        [0x02; 32],
+                    ))],
+                    128,
+                )
+                .unwrap();
             assert_eq!(v, 2);
             let comp = store.get(id).unwrap();
             assert_eq!(comp.size, 128);
-            assert_eq!(comp.chunks, vec![ChunkId([0x02; 32])]);
+            assert_eq!(
+                comp.chunks,
+                vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                    [0x02; 32]
+                ))]
+            );
             // Still overlay-only — the RMW must not write through.
             assert!(store.with_storage_locked(|s| s.get(id).unwrap()).is_none());
         }
@@ -3857,7 +4167,9 @@ mod tests {
                     test_ns(),
                     "k".to_owned(),
                     None,
-                    vec![ChunkId([0x03; 32])],
+                    vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                        [0x03; 32],
+                    ))],
                     64,
                     Some(pseq(1)),
                 )

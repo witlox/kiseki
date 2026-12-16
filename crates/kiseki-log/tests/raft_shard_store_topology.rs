@@ -247,7 +247,9 @@ fn split_shard_redistributes_upper_half_deltas_to_new_shard() {
             quality: ClockQuality::Ntp,
         },
         hashed_key,
-        chunk_refs: vec![ChunkId([0xab; 32])],
+        chunk_refs: vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+            [0xab; 32],
+        ))],
         payload: vec![0xab; 64],
         has_inline_data: false,
     };
@@ -435,7 +437,9 @@ fn append_delta_outside_the_shard_range_is_refused() {
             quality: ClockQuality::Ntp,
         },
         hashed_key,
-        chunk_refs: vec![ChunkId([0xab; 32])],
+        chunk_refs: vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+            [0xab; 32],
+        ))],
         payload: vec![0xab; 64],
         has_inline_data: false,
     };

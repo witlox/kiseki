@@ -4,7 +4,7 @@
 //! ordering, and compaction). The payload is tenant-encrypted and
 //! opaque to the Log — compaction carries it without decryption.
 
-use kiseki_common::ids::{ChunkId, OrgId, SequenceNumber, ShardId};
+use kiseki_common::ids::{OrgId, SequenceNumber, ShardId};
 use kiseki_common::time::DeltaTimestamp;
 
 /// Operation type for a delta.
@@ -72,7 +72,7 @@ pub struct DeltaHeader {
     /// Whether this delta is a tombstone (delete marker).
     pub tombstone: bool,
     /// Chunk references (for non-inline data).
-    pub chunk_refs: Vec<ChunkId>,
+    pub chunk_refs: Vec<kiseki_common::ids::ChunkRef>,
     /// Size of the encrypted payload in bytes.
     pub payload_size: u32,
     /// Whether the payload includes inline data (below threshold).

@@ -978,7 +978,9 @@ mod tests {
             tenant_id: OrgId(uuid::Uuid::from_u128(1)),
             namespace_id: ns,
             shard_id: shard,
-            chunks: vec![kiseki_common::ids::ChunkId([7u8; 32])],
+            chunks: vec![kiseki_common::ids::ChunkRef::without_secret(
+                kiseki_common::ids::ChunkId([7u8; 32]),
+            )],
             version: 1,
             size: 65_536,
             has_inline_data: false,
@@ -1453,7 +1455,9 @@ mod tests {
             tenant_id: OrgId(uuid::Uuid::from_u128(1)),
             namespace_id: NamespaceId(uuid::Uuid::from_u128(2)),
             shard_id: ShardId(uuid::Uuid::from_u128(1)),
-            chunks: vec![ChunkId([idx; 32])],
+            chunks: vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                [idx; 32],
+            ))],
             version: 1,
             size: u64::from(idx) * 100,
             has_inline_data: false,

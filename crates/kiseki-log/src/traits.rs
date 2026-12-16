@@ -25,7 +25,7 @@ pub struct AppendDeltaRequest {
     /// Routing key — `sha256(parent_dir_id || name)`.
     pub hashed_key: [u8; 32],
     /// Chunk references (empty for inline data).
-    pub chunk_refs: Vec<kiseki_common::ids::ChunkId>,
+    pub chunk_refs: Vec<kiseki_common::ids::ChunkRef>,
     /// Encrypted payload (opaque to the Log).
     pub payload: Vec<u8>,
     /// Whether payload includes inline data.

@@ -874,7 +874,7 @@ fn stage_migrate_chunk_locations(
             offset_in_slab: *offset_in_slab,
             length: *length,
         };
-        if let Some(chunk_id) = comp.chunks.get(idx).copied() {
+        if let Some(chunk_id) = comp.chunks.get(idx).map(|r| r.chunk_id) {
             staging.migrated_chunk_evictions.push(chunk_id);
         }
     }
@@ -910,7 +910,9 @@ mod tests {
         encode_composition_create_payload(comp_id, ns_id, bytes_written, None, &[], None)
     }
     use crate::namespace::Namespace;
-    use kiseki_common::ids::{ChunkId, CompositionId, NamespaceId, NodeId, OrgId, ShardId};
+    use kiseki_common::ids::{
+        ChunkId, ChunkRef, CompositionId, NamespaceId, NodeId, OrgId, ShardId,
+    };
     use kiseki_log::delta::OperationType;
     use kiseki_log::shard::ShardConfig;
     use kiseki_log::traits::{AppendDeltaRequest, LogOps};
@@ -962,7 +964,7 @@ mod tests {
         shard_id: ShardId,
         op: OperationType,
         payload: Vec<u8>,
-        chunk_refs: Vec<ChunkId>,
+        chunk_refs: Vec<ChunkRef>,
     ) {
         log.append_delta(AppendDeltaRequest {
             shard_id,
@@ -982,7 +984,7 @@ mod tests {
         log: &MemShardStore,
         shard_id: ShardId,
         payload: Vec<u8>,
-        chunk_refs: Vec<ChunkId>,
+        chunk_refs: Vec<ChunkRef>,
     ) {
         append_delta_op(log, shard_id, OperationType::Create, payload, chunk_refs).await;
     }
@@ -1020,7 +1022,15 @@ mod tests {
         for i in 0..N {
             let comp_id = CompositionId(uuid::Uuid::from_u128(u128::from(i) + 1));
             let payload = enc_create(comp_id, ns_id, 64);
-            append_create(&log, shard_id, payload, vec![ChunkId([0u8; 32])]).await;
+            append_create(
+                &log,
+                shard_id,
+                payload,
+                vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                    [0u8; 32],
+                ))],
+            )
+            .await;
         }
 
         let mut hydrator = CompositionHydrator::new(Arc::clone(&store), shard_id);
@@ -1060,7 +1070,15 @@ mod tests {
         for i in 0..N {
             let comp_id = CompositionId(uuid::Uuid::from_u128(u128::from(i) + 1));
             let payload = enc_create(comp_id, ns_id, 64);
-            append_create(&log, shard_id, payload, vec![ChunkId([0u8; 32])]).await;
+            append_create(
+                &log,
+                shard_id,
+                payload,
+                vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                    [0u8; 32],
+                ))],
+            )
+            .await;
         }
         // Builder seams, NOT env vars (env mutation races sibling test
         // threads under plain `cargo test` — the Coverage llvm-cov
@@ -1139,7 +1157,15 @@ mod tests {
         for i in 0..N {
             let comp_id = CompositionId(uuid::Uuid::from_u128(u128::from(i) + 1));
             let payload = enc_create(comp_id, ns_id, 64);
-            append_create(&log, shard_id, payload, vec![ChunkId([0u8; 32])]).await;
+            append_create(
+                &log,
+                shard_id,
+                payload,
+                vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                    [0u8; 32],
+                ))],
+            )
+            .await;
         }
 
         // with_batch_window, NOT std::env::set_var: env mutation races
@@ -1228,7 +1254,15 @@ mod tests {
                     &[],
                     Some(seq),
                 );
-                append_create(&log, shard_id, payload, vec![ChunkId([7u8; 32])]).await;
+                append_create(
+                    &log,
+                    shard_id,
+                    payload,
+                    vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                        [7u8; 32],
+                    ))],
+                )
+                .await;
             }
 
             let mut hydrator = CompositionHydrator::new(Arc::clone(&store), shard_id);
@@ -1366,7 +1400,15 @@ mod tests {
                     &[],
                     Some(seq),
                 );
-                append_create(&log, shard_id, payload, vec![ChunkId([7u8; 32])]).await;
+                append_create(
+                    &log,
+                    shard_id,
+                    payload,
+                    vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                        [7u8; 32],
+                    ))],
+                )
+                .await;
             }
 
             let dir = probe_root.join(format!("n{n}"));
@@ -1410,7 +1452,13 @@ mod tests {
         let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
         let chunk_id = ChunkId([7u8; 32]);
         let payload = enc_create(comp_id, ns_id, 1024);
-        append_create(&log, shard_id, payload, vec![chunk_id]).await;
+        append_create(
+            &log,
+            shard_id,
+            payload,
+            vec![kiseki_common::ids::ChunkRef::without_secret(chunk_id)],
+        )
+        .await;
 
         let mut hydrator = CompositionHydrator::new(Arc::clone(&store), shard_id);
         assert_eq!(hydrator.poll(&log).await, 1);
@@ -1419,7 +1467,10 @@ mod tests {
         let got = s.get(comp_id).unwrap();
         assert_eq!(got.namespace_id, ns_id);
         assert_eq!(got.size, 1024);
-        assert_eq!(got.chunks, vec![chunk_id]);
+        assert_eq!(
+            got.chunks,
+            vec![kiseki_common::ids::ChunkRef::without_secret(chunk_id)]
+        );
     }
 
     #[tokio::test]
@@ -1466,7 +1517,7 @@ mod tests {
             &log,
             shard_id,
             enc_create(comp_id, ns_id, 100),
-            vec![chunk_a],
+            vec![kiseki_common::ids::ChunkRef::without_secret(chunk_a)],
         )
         .await;
 
@@ -1478,7 +1529,10 @@ mod tests {
             shard_id,
             OperationType::Update,
             encode_composition_update_payload(comp_id, 250),
-            vec![chunk_b, chunk_c],
+            vec![
+                kiseki_common::ids::ChunkRef::without_secret(chunk_b),
+                kiseki_common::ids::ChunkRef::without_secret(chunk_c),
+            ],
         )
         .await;
 
@@ -1487,7 +1541,13 @@ mod tests {
 
         let s = store.as_ref();
         let got = s.get(comp_id).unwrap();
-        assert_eq!(got.chunks, vec![chunk_b, chunk_c]);
+        assert_eq!(
+            got.chunks,
+            vec![
+                kiseki_common::ids::ChunkRef::without_secret(chunk_b),
+                kiseki_common::ids::ChunkRef::without_secret(chunk_c)
+            ]
+        );
         assert_eq!(got.size, 250);
         assert_eq!(got.version, 2, "Update should bump version once");
     }
@@ -2001,7 +2061,7 @@ mod tests {
             shard_id,
             OperationType::Update,
             encode_composition_update_payload(comp_id, 50),
-            vec![chunk],
+            vec![kiseki_common::ids::ChunkRef::without_secret(chunk)],
         )
         .await;
         // Redundant Update (same chunks, same size) — should no-op.
@@ -2010,7 +2070,7 @@ mod tests {
             shard_id,
             OperationType::Update,
             encode_composition_update_payload(comp_id, 50),
-            vec![chunk],
+            vec![kiseki_common::ids::ChunkRef::without_secret(chunk)],
         )
         .await;
 

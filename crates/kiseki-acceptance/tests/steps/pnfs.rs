@@ -1206,7 +1206,11 @@ async fn given_comp_exists(world: &mut KisekiWorld, _name: String) {
     let comp_id = world
         .legacy
         .comp_store
-        .create(world.legacy.nfs_ctx.namespace_id, vec![chunk], 64)
+        .create(
+            world.legacy.nfs_ctx.namespace_id,
+            vec![kiseki_common::ids::ChunkRef::without_secret(chunk)],
+            64,
+        )
         .expect("comp_store.create");
     world.last_composition_id = Some(comp_id);
 }

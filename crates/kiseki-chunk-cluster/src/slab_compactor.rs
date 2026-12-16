@@ -96,7 +96,7 @@ where
     for ns_id in &cfg.namespaces {
         let comps = compositions.list_namespace_compositions(*ns_id);
         for comp in comps {
-            for (idx, cid) in comp.chunks.iter().enumerate() {
+            for (idx, cid) in comp.chunks.iter().map(|r| &r.chunk_id).enumerate() {
                 let loc = comp.location_for(idx);
                 let is_hot_in_pool = matches!(
                     loc,

@@ -69,6 +69,57 @@ impl fmt::Debug for ChunkId {
     }
 }
 
+/// A reference to a chunk from one tenant's delta or composition
+/// (ADR-003 Rev 2): the chunk id plus that tenant's wrapping of the
+/// chunk's object secret, `wrap(tenant_KEK, secret)` with the chunk id as
+/// AAD.
+///
+/// Everything below the tenant boundary (log, Raft, hydrator,
+/// composition store, views, chunk cluster) copies `wrapped_secret`
+/// opaque and never interprets it. Refcounting, GC, placement and
+/// routing key on `chunk_id` alone: two tenants' references to one
+/// deduplicated chunk differ only in the blob.
+#[derive(Clone, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ChunkRef {
+    /// The chunk.
+    pub chunk_id: ChunkId,
+    /// This reference's tenant-wrapped object secret. Opaque.
+    #[serde(with = "serde_bytes")]
+    pub wrapped_secret: Vec<u8>,
+}
+
+impl ChunkRef {
+    /// A reference with its wrapped secret.
+    #[must_use]
+    pub fn new(chunk_id: ChunkId, wrapped_secret: Vec<u8>) -> Self {
+        Self {
+            chunk_id,
+            wrapped_secret,
+        }
+    }
+
+    /// A reference with no wrapped secret, for writers that hold no
+    /// tenant KEK yet (GH #332 until phase 5) and for tests that exercise
+    /// only ids. Phase 5 refuses such a reference on read and write;
+    /// every caller is a site to revisit there.
+    #[must_use]
+    pub fn without_secret(chunk_id: ChunkId) -> Self {
+        Self::new(chunk_id, Vec::new())
+    }
+}
+
+impl fmt::Debug for ChunkRef {
+    // The blob is key material under a wrap; print only its length.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "ChunkRef({:?}, wrapped {} B)",
+            self.chunk_id,
+            self.wrapped_secret.len()
+        )
+    }
+}
+
 impl fmt::Display for ChunkId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for byte in self.0 {

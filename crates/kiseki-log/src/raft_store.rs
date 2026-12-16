@@ -30,7 +30,7 @@ pub enum LogCommand {
         /// Hashed key.
         hashed_key: [u8; 32],
         /// Chunk reference IDs.
-        chunk_refs: Vec<[u8; 32]>,
+        chunk_refs: Vec<kiseki_common::ids::ChunkRef>,
         /// Encrypted payload. `serde_bytes` skips per-byte serde
         /// dispatch — see GH #194.
         #[serde(with = "serde_bytes")]
@@ -59,7 +59,7 @@ pub enum LogCommand {
         /// Hashed key (delta side).
         hashed_key: [u8; 32],
         /// Chunk reference IDs (delta side).
-        chunk_refs: Vec<[u8; 32]>,
+        chunk_refs: Vec<kiseki_common::ids::ChunkRef>,
         /// Encrypted payload (delta side). `serde_bytes` skips per-byte
         /// serde dispatch — see GH #194.
         #[serde(with = "serde_bytes")]
@@ -174,7 +174,7 @@ pub enum LogCommand {
         /// Hashed key (delta side).
         hashed_key: [u8; 32],
         /// Chunk reference IDs (delta side).
-        chunk_refs: Vec<[u8; 32]>,
+        chunk_refs: Vec<kiseki_common::ids::ChunkRef>,
         /// Encrypted payload (delta side). `serde_bytes` fast path
         /// — see GH #194.
         #[serde(with = "serde_bytes")]
@@ -225,7 +225,7 @@ pub struct IncorporateItem {
     /// Hashed key (delta side).
     pub hashed_key: [u8; 32],
     /// Chunk reference IDs (delta side).
-    pub chunk_refs: Vec<[u8; 32]>,
+    pub chunk_refs: Vec<kiseki_common::ids::ChunkRef>,
     /// Encrypted payload (delta side). `serde_bytes` fast path —
     /// see GH #194.
     #[serde(with = "serde_bytes")]
@@ -498,10 +498,7 @@ impl RaftLogStore {
                         timestamp,
                         hashed_key: *hashed_key,
                         tombstone: *operation == 2,
-                        chunk_refs: chunk_refs
-                            .iter()
-                            .map(|b| kiseki_common::ids::ChunkId(*b))
-                            .collect(),
+                        chunk_refs: chunk_refs.clone(),
                         payload_size,
                         has_inline_data: *has_inline_data,
                     },
@@ -591,10 +588,7 @@ impl RaftLogStore {
                         timestamp,
                         hashed_key: *hashed_key,
                         tombstone: *operation == 2,
-                        chunk_refs: chunk_refs
-                            .iter()
-                            .map(|b| kiseki_common::ids::ChunkId(*b))
-                            .collect(),
+                        chunk_refs: chunk_refs.clone(),
                         payload_size,
                         has_inline_data: *has_inline_data,
                     },
@@ -653,11 +647,7 @@ impl RaftLogStore {
                             timestamp,
                             hashed_key: item.hashed_key,
                             tombstone: item.operation == 2,
-                            chunk_refs: item
-                                .chunk_refs
-                                .iter()
-                                .map(|b| kiseki_common::ids::ChunkId(*b))
-                                .collect(),
+                            chunk_refs: item.chunk_refs.clone(),
                             payload_size,
                             has_inline_data: item.has_inline_data,
                         },
@@ -782,7 +772,7 @@ impl LogOps for RaftLogStore {
             tenant_id_bytes: *req.tenant_id.0.as_bytes(),
             operation: op_to_u8(req.operation),
             hashed_key: req.hashed_key,
-            chunk_refs: req.chunk_refs.iter().map(|c| c.0).collect(),
+            chunk_refs: req.chunk_refs.clone(),
             payload: req.payload,
             has_inline_data: req.has_inline_data,
         };
@@ -1033,7 +1023,9 @@ mod tests {
                     tenant_id_bytes: [0xAB; 16],
                     operation: 1,
                     hashed_key: [0xCD; 32],
-                    chunk_refs: vec![[0xEE; 32]],
+                    chunk_refs: vec![kiseki_common::ids::ChunkRef::without_secret(
+                        kiseki_common::ids::ChunkId([0xEE; 32]),
+                    )],
                     payload: vec![1, 2, 3],
                     has_inline_data: true,
                     new_chunks: vec![],
@@ -1078,7 +1070,9 @@ mod tests {
             tenant_id_bytes: [0xAB; 16],
             operation: 1,
             hashed_key: [0xCD; 32],
-            chunk_refs: vec![[0xEE; 32]],
+            chunk_refs: vec![kiseki_common::ids::ChunkRef::without_secret(
+                kiseki_common::ids::ChunkId([0xEE; 32]),
+            )],
             payload: vec![1, 2, 3],
             has_inline_data: true,
             new_chunks: vec![],

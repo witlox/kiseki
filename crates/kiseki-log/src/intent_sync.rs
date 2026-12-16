@@ -577,7 +577,13 @@ mod tests {
                         quality: ClockQuality::Ptp,
                     },
                     hashed_key: [0x2bu8; 32],
-                    chunk_refs: vec![ChunkId([0x11u8; 32]), ChunkId([0x22u8; 32])],
+                    chunk_refs: vec![
+                        kiseki_common::ids::ChunkRef::new(ChunkId([0x11u8; 32]), vec![0x5a; 68]),
+                        kiseki_common::ids::ChunkRef::new(
+                            ChunkId([0x22u8; 32]),
+                            (0u8..68).collect(),
+                        ),
+                    ],
                     payload: vec![0xde, 0xad, 0xbe, 0xef],
                     has_inline_data: true,
                 },
