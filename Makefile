@@ -386,11 +386,11 @@ e2e: ## Python e2e tests via docker compose (Tier 3 component)
 		docker compose ps; \
 		echo "--- container logs (tail 50) ---"; \
 		docker compose logs --tail=50; \
-		docker compose down; \
+		docker compose down -v; \
 		exit 1; \
 	}
-	.venv/bin/pytest tests/e2e/ -m e2e -v || { docker compose logs --tail=200; docker compose down; exit 1; }
-	docker compose down
+	.venv/bin/python3 -m pytest tests/e2e/ -m e2e -v || { docker compose logs --tail=200; docker compose down -v; exit 1; }
+	docker compose down -v
 
 clean: ## Remove build artefacts
 	$(CARGO) clean

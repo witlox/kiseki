@@ -5279,6 +5279,18 @@ node-10 of the 20-node cluster (383/384 again, same failure):
   volume's pre-per-shard Raft log is refused at start (correctly); the
   fixtures run their own `docker compose up` and `docker build`, which need
   the bridge network; `.venv/bin/pytest`'s interpreter path is stale.
+- **Tier 3 run (2026-12-16, `make e2e` at `1aee5b52` plus the Makefile
+  fix): red, 34 passed, 1 failed, 3 skipped, 1 xpassed** (79 collected, 40
+  deselected by `-m e2e`). The failure: `test_perf_nfs41_seq_write`, where
+  `mount.nfs4` answered "Protocol not supported" and the client then hung
+  past its 180 s budget. The same NFSv4.1 mount passed in three other tests
+  in the run (`nfs41_seq_read`, `nfs41_basic_mount_and_read`,
+  `pnfs_plaintext_fallback`). Not diagnosed; one run is not enough to
+  call it a flake. Host fix that made the run possible: the LAN resolver
+  answers `0.0.0.0` for some CDN A records, so Docker got IPv6
+  (`/etc/docker/daemon.json`, owner). Makefile: `down -v` (a kept
+  volume's old Raft layout is refused at start) and pytest via the venv's
+  Python.
 
 ### Step 6: #358 scoped (2026-12-16)
 
