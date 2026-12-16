@@ -398,7 +398,7 @@ async fn then_bootstrap_queryable_on_every_node(w: &mut KisekiWorld) {
     }
 }
 
-#[when("the admin calls MergeShards merging the right back into the left via node-1 admin gRPC")]
+#[when("the admin asks MergeShards to merge the right back into the left via node-1 admin gRPC")]
 async fn when_admin_merge_back(w: &mut KisekiWorld) {
     let left = w
         .cluster
@@ -420,24 +420,36 @@ async fn when_admin_merge_back(w: &mut KisekiWorld) {
             right_shard_id: right.clone(),
         })
         .await;
-    match resp {
+    // Record the outcome either way; the Then step judges it.
+    w.last_error = match resp {
         Ok(r) => {
-            let inner = r.into_inner();
-            w.cluster
-                .name_index_state
-                .insert("merged_shard_id".into(), inner.merged_shard_id.clone());
-            w.last_error = None;
-        }
-        Err(s) => {
-            let msg = format!(
-                "MergeShards via node-1 admin gRPC failed: {:?}: {}",
-                s.code(),
-                s.message()
+            w.cluster.name_index_state.insert(
+                "merged_shard_id".into(),
+                r.into_inner().merged_shard_id.clone(),
             );
-            w.last_error = Some(msg.clone());
-            panic!("{msg}");
+            None
         }
-    }
+        Err(s) => Some(format!("{:?}: {}", s.code(), s.message())),
+    };
+}
+
+#[then("MergeShards is refused with FAILED_PRECONDITION naming the unbuilt copy and retire phases")]
+async fn then_merge_refused(w: &mut KisekiWorld) {
+    let err = w.last_error.clone().unwrap_or_else(|| {
+        panic!(
+            "GH #338: MergeShards reported success (merged_shard_id {:?}) \
+             though its copy and retire phases are not wired",
+            w.cluster.name_index_state.get("merged_shard_id")
+        )
+    });
+    assert!(
+        err.starts_with("FailedPrecondition:"),
+        "MergeShards must refuse with FAILED_PRECONDITION, got {err}"
+    );
+    assert!(
+        err.contains("copy") && err.contains("retire"),
+        "the refusal must name the unbuilt copy and retire phases: {err}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1172,29 +1184,6 @@ async fn then_get_each_dedup_key(w: &mut KisekiWorld, node_id: u64) {
              (convergent encryption torn?)",
         );
     }
-}
-
-#[then("the MergeShards response merged_shard_id equals the left shard id")]
-async fn then_merge_response_id_matches_left(w: &mut KisekiWorld) {
-    let left = w
-        .cluster
-        .name_index_state
-        .get("split_left_shard_id")
-        .cloned()
-        .expect("SplitShard step must run first");
-    let merged = w
-        .cluster
-        .name_index_state
-        .get("merged_shard_id")
-        .cloned()
-        .expect("MergeShards step must run first");
-    // The proto convention `merge_shards.rs` documents: "merge right
-    // into left → left becomes the surviving target". So the merged
-    // id must equal the left input.
-    assert_eq!(
-        merged, left,
-        "MergeShards merged_shard_id should equal the left input shard",
-    );
 }
 
 // ---------------------------------------------------------------------

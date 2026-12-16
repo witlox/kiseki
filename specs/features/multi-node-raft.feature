@@ -618,12 +618,16 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     Then ListShards via node-1 admin gRPC reports both halves of the split
     And the split boundary GetShard reports is the full-width 256-bit midpoint, not the per-byte average
 
+  # GH #338 (owner, 2026-12-15): MergeShards reported success while
+  # copying no deltas. Until its copy and retire phases are wired it
+  # refuses, and the split it would have undone stays in place.
   @integration @multi-node @shard-mgmt
-  Scenario: Admin SplitShard followed by MergeShards round-trips via admin gRPC (ADR-033, ADR-034)
+  Scenario: MergeShards is refused until its copy and retire phases are wired (GH #338)
     Given a 3-node kiseki cluster
     When the admin calls SplitShard for the bootstrap shard via node-1 admin gRPC
-    And the admin calls MergeShards merging the right back into the left via node-1 admin gRPC
-    Then the MergeShards response merged_shard_id equals the left shard id
+    And the admin asks MergeShards to merge the right back into the left via node-1 admin gRPC
+    Then MergeShards is refused with FAILED_PRECONDITION naming the unbuilt copy and retire phases
+    And ListShards via node-1 admin gRPC reports both halves of the split
     And the bootstrap shard remains queryable on every node
 
   # ADR-033 §4 (Phase B): the control-plane Raft group's apply hook

@@ -4972,3 +4972,15 @@ node-10 of the 20-node cluster (383/384 again, same failure):
 - GH #343 is not closed: the fix is local and unpushed.
 - Also: `kiseki-transport` `reprobe_after_interval` flaked a second time
   in Tier 1 (10 ms margin); widened in `c968ac3b`.
+
+### Step 6, item 2: #338, merge refused (2026-12-16)
+
+- Owner decision implemented: `MergeShards` refuses with
+  `FAILED_PRECONDITION` (naming the copy and retire phases and #338) after
+  argument checks, before any forward, read or write.
+- Red first: unit `merge_shards_is_refused_until_copy_and_retire_are_wired`,
+  and the multi-node scenario "MergeShards is refused until its copy and
+  retire phases are wired (GH #338)", which replaced the round-trip
+  scenario that asserted success. Both green after; the scenario 8/8.
+- Rows naming #338 (`I-L17` and others) stay UNBUILT: a refusal enforces
+  no lemma. `docs/api/grpc.md` updated.

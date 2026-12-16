@@ -1454,6 +1454,30 @@ impl StorageAdminService for StorageAdminGrpc {
         req: Request<pb::MergeShardsRequest>,
     ) -> Result<Response<pb::MergeShardsResponse>, Status> {
         self.with_obs("StorageAdminService.MergeShards", || async move {
+            // GH #338 (owner, 2026-12-15): refuse until the copy and
+            // retire phases are wired. Before, a merge committed
+            // `RecordMerge` and reported success while copying no deltas.
+            // Malformed requests still get INVALID_ARGUMENT; nothing is
+            // forwarded, read or written.
+            {
+                let r = req.get_ref();
+                if r.left_shard_id.is_empty() || r.right_shard_id.is_empty() {
+                    return Err(Status::invalid_argument(
+                        "left_shard_id and right_shard_id are required",
+                    ));
+                }
+                if parse_shard_id(&r.left_shard_id)? == parse_shard_id(&r.right_shard_id)? {
+                    return Err(Status::invalid_argument(
+                        "left and right shards must differ",
+                    ));
+                }
+            }
+            if !MERGE_COPY_AND_RETIRE_WIRED {
+                return Err(Status::failed_precondition(
+                    "StorageAdminService.MergeShards: refused until merge's copy and \
+                     retire phases are wired; the shards are unchanged (GH #338)",
+                ));
+            }
             // Runs on the surviving (left) shard's leader, as split runs
             // on the source's; `RecordMerge` goes through `submit_control`.
             // The retired shard's state write is local only while the same
@@ -2020,6 +2044,12 @@ fn forwarded_admin_status(op: &str, leader_id: u64, leader_addr: &str, s: &Statu
 /// Set on an admin RPC forwarded to the node that leads the shard, so the
 /// receiver runs it locally instead of forwarding again.
 const ADMIN_FORWARDED_HEADER: &str = "x-kiseki-admin-forwarded";
+
+/// GH #338: `MergeShards` refuses while this is false. Set it only when
+/// merge's copy phase (the retiring shard's deltas into the survivor) and
+/// retire phase (the retired shard's state on its own leader) are wired,
+/// each with a failing test first.
+const MERGE_COPY_AND_RETIRE_WIRED: bool = false;
 
 /// Admission for node-to-node admin RPCs (`SubmitControlCommand`): under
 /// TLS the caller must present a fabric node certificate. A plaintext
@@ -3880,8 +3910,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn merge_shards_returns_left_as_merged_id() {
-        // Build a log with two shards.
+    async fn merge_shards_is_refused_until_copy_and_retire_are_wired() {
+        // GH #338 (owner, 2026-12-15): MergeShards used to report success
+        // while copying no deltas. Until the copy and retire phases are
+        // wired it refuses, names them, and leaves both shards in place.
         use kiseki_log::{shard::ShardConfig, MemShardStore};
         let log: Arc<dyn LogOps + Send + Sync> = Arc::new(MemShardStore::new());
         let left = ShardId(uuid::Uuid::from_u128(1));
@@ -3894,16 +3926,28 @@ mod tests {
                 ShardConfig::default(),
             );
         }
-        let grpc = StorageAdminGrpc::for_tests().with_log_store(log);
-        let r = grpc
+        let grpc = StorageAdminGrpc::for_tests().with_log_store(Arc::clone(&log));
+        let err = grpc
             .merge_shards(Request::new(pb::MergeShardsRequest {
                 left_shard_id: left.0.to_string(),
                 right_shard_id: right.0.to_string(),
             }))
             .await
-            .expect("ok")
-            .into_inner();
-        assert_eq!(r.merged_shard_id, left.0.to_string());
+            .expect_err("merge must be refused (#338)");
+        assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
+        let msg = err.message();
+        assert!(
+            msg.contains("copy") && msg.contains("retire") && msg.contains("#338"),
+            "the refusal must name the unbuilt phases and the issue: {msg}"
+        );
+        for s in [left, right] {
+            let h = log.shard_health(s).await.expect("shard still present");
+            assert_eq!(
+                h.state,
+                kiseki_log::shard::ShardState::Healthy,
+                "{s:?} must be untouched by a refused merge"
+            );
+        }
     }
 
     // -- W7 (Streaming) — landed --
