@@ -174,3 +174,37 @@ Attribution is declassified explicitly (`theorem.md` §7 G38):
 - D12 states that structure is common to `E` and `E'`;
 - ADR-017 Rev 2 promises that content stays hidden, while refcount and
   attribution are visible.
+
+## Owner decisions for the implementer (2026-12-16)
+
+Reading the code for #332 found its prerequisites unbuilt: no tenant KEK
+on the data path (`TenantKmsProvider` has no production caller, #346),
+no tenant root (#110), chunk references that carry no secret
+(`Composition.chunks: Vec<ChunkId>`), and delta payloads stored
+unencrypted (`DeltaPayload.ciphertext` holds plaintext encodings), so
+I-K3 is unbuilt too. Decided:
+
+- **Tenant KEKs (Internal mode)** live in a second Raft group inside
+  `kiseki-keyserver`, with its own log, sealing key and data directory.
+  External providers (ADR-028) remain the path for tenants that need an
+  independent key domain. ADR-028 §6 amended: one process is not an
+  independent compromise domain.
+- **Scope:** chunks and deltas together, one programme.
+- **No migration.** Pre-production; clusters are wiped at cutover. A Rev 1
+  envelope is refused with a typed error, never misread.
+
+Phases, each from a failing test:
+1. Tenant key group in `kiseki-keyserver`: per-tenant KEK and tenant
+   root (root stored only wrapped under the KEK), delivered over mTLS to
+   `fabric` certificates only.
+2. `kiseki-crypto`: Rev 2 two-stage derivation; chunk secret from the
+   tenant-root scope key; object-secret wrap with `object_id` as AAD;
+   dedup key from the tenant root (#110). Mutant: drop the object secret.
+3. Chunk references carry the wrapped secret through deltas, Raft, the
+   hydrator, the composition store, views and readers.
+4. Delta payloads sealed (I-K3): per-delta CSPRNG secret wrapped in the
+   delta's envelope.
+5. Gateway and server wiring: tenant KEKs fetched and cached under
+   I-K15's TTL; fail closed without them.
+6. Harness, compose, docs, the `@lemma:I-K4` scenario, obligation rows
+   (I-K4, I-K3, I-K10, I-T3), mutants, Tier 2.

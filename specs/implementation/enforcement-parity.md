@@ -5196,3 +5196,7 @@ code found that #332 rests on parts that do not exist:
   plaintext encodings (`encode_composition_create_payload`), so I-K3 is
   unbuilt as well.
 Owner asked how tenant KEKs reach the data path and what #332 includes.
+- **Owner decision (2026-12-16):** tenant KEKs in a second Raft group in
+  `kiseki-keyserver` (ADR-028 §6 amended: not an independent compromise
+  domain; external providers are), chunks and deltas in one programme, no
+  migration. Six phases in the #332 escalation.
