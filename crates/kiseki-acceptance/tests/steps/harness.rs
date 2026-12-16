@@ -183,18 +183,24 @@ impl Drop for ServerHarness {
     }
 }
 
-/// Where the server's stderr goes. With `KISEKI_HARNESS_LOG_DIR` set (the
-/// same knob `cluster_harness` reads) it goes to a file there, so a
-/// failed start leaves the server's own account behind. Otherwise it is
-/// piped, and read only if the server exits early.
-fn stderr_sink(s3_port: u16) -> Stdio {
+/// Where the server's stdout and stderr go, as `(stdout, stderr)`. With
+/// `KISEKI_HARNESS_LOG_DIR` set (the same knob `cluster_harness` reads)
+/// both go to one file there, so a failed start leaves the server's own
+/// account behind. Both are needed: the server logs through `tracing`,
+/// which writes to stdout, and an early exit after a logged error prints
+/// nothing to stderr (CI run 49795900420 left 208 empty stderr files).
+/// Without the knob, stdout is discarded and stderr is piped, read only if
+/// the server exits early.
+fn output_sinks(s3_port: u16) -> (Stdio, Stdio) {
     if let Some(dir) = std::env::var_os("KISEKI_HARNESS_LOG_DIR") {
         let path = std::path::Path::new(&dir).join(format!("single-s3-{s3_port}.log"));
         if let Ok(f) = std::fs::File::create(&path) {
-            return Stdio::from(f);
+            if let Ok(g) = f.try_clone() {
+                return (Stdio::from(g), Stdio::from(f));
+            }
         }
     }
-    Stdio::piped()
+    (Stdio::null(), Stdio::piped())
 }
 
 impl ServerHarness {
@@ -228,6 +234,7 @@ impl ServerHarness {
         let data_dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
         let binary = Self::find_binary()?;
 
+        let (out_sink, err_sink) = output_sinks(ports.s3_http);
         let mut cmd = Command::new(&binary);
         cmd.env_clear().envs(keyserver.node_env(1));
         if !await_s3 {
@@ -257,8 +264,8 @@ impl ServerHarness {
             .env("KISEKI_NODE_ID", "1")
             .env("RUST_LOG", "warn")
             .env("PATH", std::env::var("PATH").unwrap_or_default())
-            .stdout(Stdio::null())
-            .stderr(stderr_sink(ports.s3_http))
+            .stdout(out_sink)
+            .stderr(err_sink)
             .spawn()
             .map_err(|e| format!("spawn kiseki-server at {}: {e}", binary.display()))?;
 
@@ -305,8 +312,19 @@ impl ServerHarness {
                         } else {
                             &stderr_buf
                         };
+                        let log = std::env::var_os("KISEKI_HARNESS_LOG_DIR").map_or_else(
+                            String::new,
+                            |d| {
+                                format!(
+                                    "\nserver output: {}",
+                                    std::path::Path::new(&d)
+                                        .join(format!("single-s3-{}.log", harness.ports.s3_http))
+                                        .display()
+                                )
+                            },
+                        );
                         return Err(format!(
-                            "kiseki-server exited early: {status}\nstderr tail:\n{tail}"
+                            "kiseki-server exited early: {status}\nstderr tail:\n{tail}{log}"
                         ));
                     }
                     tokio::time::sleep(Duration::from_millis(200)).await;
