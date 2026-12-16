@@ -5175,3 +5175,24 @@ node-10 of the 20-node cluster (383/384 again, same failure):
   `workflow_dispatch`) or from this machine after a reboot. #361 stays
   open for the harness hardening (pre-bound listeners, no cascade
   through a cached cluster).
+- **Owner (2026-12-16):** push the branch and dispatch `bdd.yml` on it.
+  Pushed `parity/phase-24`; run 49795900420 (result recorded when it
+  lands).
+
+### Step 6: #332 scoped; prerequisites unbuilt (2026-12-16)
+
+ADR-003 Rev 2, ADR-044 rev 3 and ADR-028 settle the design. Reading the
+code found that #332 rests on parts that do not exist:
+- **No tenant KEK on the data path.** The gateway holds none;
+  `TenantKmsProvider` has no production caller (#346). ADR-028 §6 puts
+  Internal-mode tenant KEKs in a Raft group **separate** from the system
+  master keys, an independent compromise domain. No such store exists.
+- **No tenant root** (ADR-044 rev 3, #110): the dedup key still derives
+  from the system master key (`tenant_dedup_key` in `runtime.rs`).
+- **Chunk references carry no secret.** `Composition.chunks` is
+  `Vec<ChunkId>`; the wrapped secret must travel through deltas, Raft,
+  the hydrator, ADR-040's composition store, views and readers.
+- **Delta payloads are not encrypted.** `DeltaPayload.ciphertext` holds
+  plaintext encodings (`encode_composition_create_payload`), so I-K3 is
+  unbuilt as well.
+Owner asked how tenant KEKs reach the data path and what #332 includes.
