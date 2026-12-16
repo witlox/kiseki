@@ -366,3 +366,79 @@ deferral inside this set only: no merge of `parity/phase-24` to `main`,
 and no Tier 2 run counted as evidence for #332, until phase 5 makes a
 missing secret a refused write and a refused read.
 
+## Phase 4 design (implementer, 2026-12-16)
+
+Owner decision: every delta payload is sealed, system-authored ones
+included (I-K3 as written; recorded in `enforcement-parity.md`).
+- **Format** (`kiseki_crypto::delta_payload`, committed `d2752d74`): magic,
+  CSPRNG object id, system epoch, the wrapped secret, AEAD body; unsealed
+  bytes refused.
+- **Boundary in `kiseki-composition`, crypto-free** (`module-graph.md`:
+  composition depends on common, log and chunk only): a
+  `DeltaPayloadCodec` trait (seal and open by tenant), a `SealedLog`
+  decorator over `LogOps` that seals every append and intent with the
+  request's tenant and forwards every other method explicitly, and the
+  hydrator opening a payload before it decodes one. Only the five
+  decoded operations are opened; Rename, SetAttribute and Finalize are
+  not decoded and are not opened.
+- **The Rev 2 codec lives in `kiseki-gateway`**, which already depends on
+  `kiseki-crypto`, over a key-source trait phase 5 implements.
+- **Hydrator outcomes** (I-CP6): key unavailable is a transient skip
+  (stall, never advance; G35c fixed first, `a219c1dd`); a shredded
+  tenant is a permanent skip (its data is unreadable by design, (N)'s
+  shred line); an unsealed or undecryptable payload is a permanent skip
+  as a decode error (I-CP6 (b)).
+- **Write side:** a seal failure fails the append (fail closed), with
+  new typed `LogError` variants.
+- Server wiring (decorating the log handle the gateway, admin API and
+  compactor write through; the hydrators' codec; the view stream
+  processor's `decrypt` callback) is phase 5.
+
+## Phase 4 done: delta payloads sealed (2026-12-16)
+
+- **Format** (`kiseki_crypto::delta_payload`, `d2752d74`): 6 tests, failing
+  first. Mutant `verification/mutants/I-K3.patch` (DEK ignores the
+  wrapped secret) survived the five API-refusal tests: `open` fails at
+  the unwrap before the DEK matters. Killed only by
+  `the_master_key_holder_cannot_derive_the_dek`, which plays the
+  master-key holder and derives DEKs from guessed secrets.
+- **Boundary** (`kiseki_composition::sealing`): `DeltaPayloadCodec`,
+  `SealedLog` (seals plain, forwarding, chunk-and-delta and intent
+  appends with the request's tenant; forwards the other 20 methods
+  explicitly), and the hydrator's open step (`with_codec`). New typed
+  errors `LogError::TenantKeyUnavailable` (retriable, UNAVAILABLE) and
+  `LogError::TenantShredded` (permanent, FAILED_PRECONDITION); hydrator
+  skip reasons `tenant_key_unavailable`, `tenant_shredded`,
+  `unsealed_or_undecryptable`.
+- **Codec** (`kiseki_gateway::delta_codec::Rev2DeltaCodec` over
+  `DeltaKeySource`): keys chosen by the header's epochs, so payloads
+  sealed before a master-key or KEK rotation open.
+
+Tests, failing first: `kiseki-composition/tests/sealed_deltas.rs` (5:
+appends and intents reach the log sealed, without the file name, and
+hydrate; an append without the tenant key, or for a shredded tenant, is
+refused and nothing reaches the log; an unsealed payload is a permanent
+skip, not decoded; an unavailable key stalls and applies when the key
+returns; a shredded tenant's delta is a permanent skip);
+`kiseki-gateway/tests/delta_codec.rs` (3). Mutants killed and reverted:
+intents forwarded unsealed; an unavailable key mapped to a permanent
+skip.
+
+Prerequisite fixed first: G35c (`a219c1dd`), the hydrator no longer
+advances past a delta after its retry budget, so a keyserver outage
+stalls a follower instead of losing acknowledged writes.
+
+**Not wired (phase 5):** no production log handle is wrapped in
+`SealedLog`, no hydrator gets a codec, `DeltaKeySource` has no production
+implementation, and the view stream processor's `decrypt` callback is
+untouched. Production still writes and reads plaintext payloads, inside
+the phases 3 to 5 deferral.
+
+**Noted, not acted on:** an intent re-put after a retry is sealed
+again, so its payload bytes differ between attempts. Intent dedup keys on
+the perspective sequence (`state_machine.rs` `dedup_contains`); nothing
+compares payload bytes (checked by grep), so this changes nothing today.
+The idempotency-key index is unbuilt (ADR-047 MF-4,
+`intent_committer.rs:126`); if it is built to compare payloads, sealing
+breaks it.
+

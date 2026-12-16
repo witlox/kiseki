@@ -43,6 +43,12 @@ pub mod skip_reason {
     /// permanent. Operator action: investigate the upstream cause
     /// (commonly: namespace not yet replicated to this node).
     pub const EXHAUSTED_RETRIES: &str = "exhausted_retries";
+    /// The tenant key for a sealed payload is not available (transient).
+    pub const TENANT_KEY_UNAVAILABLE: &str = "tenant_key_unavailable";
+    /// The tenant was crypto-shredded; its payloads are unreadable.
+    pub const TENANT_SHREDDED: &str = "tenant_shredded";
+    /// The payload is not sealed, or did not authenticate (I-K3).
+    pub const UNSEALED_OR_UNDECRYPTABLE: &str = "unsealed_or_undecryptable";
 }
 
 /// Decode-error kinds for `kiseki_composition_decode_errors_total`.

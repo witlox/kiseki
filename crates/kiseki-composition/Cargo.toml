@@ -57,6 +57,9 @@ serde = { version = "1", features = ["derive"] }
 prometheus = { workspace = true }
 
 [dev-dependencies]
+# Test-only: sealed-delta tests drive the real Rev 2 format. Production
+# composition stays crypto-free (module-graph.md).
+kiseki-crypto = { workspace = true }
 kiseki-view = { workspace = true }
 proptest = { workspace = true }
 tempfile = "3"

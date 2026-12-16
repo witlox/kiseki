@@ -20,6 +20,7 @@
 #![deny(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod delta_codec;
 pub mod error;
 pub mod mem_gateway;
 pub mod metrics;

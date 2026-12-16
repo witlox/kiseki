@@ -1,0 +1,274 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! GH #332 phase 4 (I-K3): every delta payload is sealed before it
+//! reaches the log, and the hydrator opens it before decoding.
+//!
+//! The codec here is a test double over the real
+//! `kiseki_crypto::delta_payload` (a dev-dependency: composition's
+//! production graph has no crypto edge). It lets each test make a
+//! tenant's key unavailable or shredded.
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+
+use kiseki_common::ids::{CompositionId, NamespaceId, NodeId, OrgId, SequenceNumber, ShardId};
+use kiseki_common::tenancy::KeyEpoch;
+use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
+use kiseki_composition::composition::CompositionStore;
+use kiseki_composition::namespace::NamespaceSizeBandPools;
+use kiseki_composition::sealing::{DeltaCodecError, DeltaPayloadCodec, SealedLog};
+use kiseki_composition::{
+    encode_composition_create_payload, CompositionHydrator, CompositionOps, Namespace,
+};
+use kiseki_crypto::aead::Aead;
+use kiseki_crypto::delta_payload::{open_delta_payload, parse_sealed_delta, seal_delta_payload};
+use kiseki_crypto::keys::{SystemMasterKey, TenantKek};
+use kiseki_log::delta::OperationType;
+use kiseki_log::error::LogError;
+use kiseki_log::intent::WriteIntent;
+use kiseki_log::shard::ShardConfig;
+use kiseki_log::traits::{
+    AppendChunkAndDeltaRequest, AppendDeltaRequest, LogOps, ReadDeltasRequest,
+};
+use kiseki_log::MemShardStore;
+
+const TENANT: OrgId = OrgId(uuid::Uuid::from_u128(1));
+const NS: NamespaceId = NamespaceId(uuid::Uuid::from_u128(2));
+const SHARD: ShardId = ShardId(uuid::Uuid::from_u128(1));
+const NAME: &str = "board-minutes-confidential.pdf";
+
+#[derive(Default)]
+struct TestCodec {
+    unavailable: Mutex<HashSet<OrgId>>,
+    shredded: Mutex<HashSet<OrgId>>,
+}
+
+impl TestCodec {
+    fn keys(&self, tenant: OrgId) -> Result<(SystemMasterKey, TenantKek), DeltaCodecError> {
+        if self.shredded.lock().unwrap().contains(&tenant) {
+            return Err(DeltaCodecError::TenantShredded);
+        }
+        if self.unavailable.lock().unwrap().contains(&tenant) {
+            return Err(DeltaCodecError::KeyUnavailable);
+        }
+        let t = tenant.0.as_bytes()[15];
+        Ok((
+            SystemMasterKey::new([9; 32], KeyEpoch(1)),
+            TenantKek::new([t; 32], KeyEpoch(1)),
+        ))
+    }
+}
+
+#[async_trait::async_trait]
+impl DeltaPayloadCodec for TestCodec {
+    async fn seal(&self, tenant: OrgId, plaintext: &[u8]) -> Result<Vec<u8>, DeltaCodecError> {
+        let (m, k) = self.keys(tenant)?;
+        seal_delta_payload(&Aead::new(), &m, &k, plaintext)
+            .map_err(|_| DeltaCodecError::KeyUnavailable)
+    }
+
+    async fn open(&self, tenant: OrgId, sealed: &[u8]) -> Result<Vec<u8>, DeltaCodecError> {
+        parse_sealed_delta(sealed).map_err(|_| DeltaCodecError::NotSealed)?;
+        let (m, k) = self.keys(tenant)?;
+        open_delta_payload(&Aead::new(), &m, &k, sealed).map_err(|_| DeltaCodecError::Undecryptable)
+    }
+}
+
+fn setup() -> (
+    Arc<MemShardStore>,
+    Arc<TestCodec>,
+    SealedLog,
+    Arc<CompositionStore>,
+) {
+    let inner = Arc::new(MemShardStore::new());
+    inner.create_shard(SHARD, TENANT, NodeId(1), ShardConfig::default());
+    let codec = Arc::new(TestCodec::default());
+    let sealed = SealedLog::new(
+        Arc::clone(&inner) as Arc<dyn LogOps>,
+        Arc::clone(&codec) as Arc<dyn DeltaPayloadCodec>,
+    );
+    let store = CompositionStore::new();
+    store.add_namespace(Namespace {
+        id: NS,
+        tenant_id: TENANT,
+        shard_id: SHARD,
+        read_only: false,
+        versioning_enabled: false,
+        compliance_tags: Vec::new(),
+        tier_policy: Vec::new(),
+        size_band_pools: NamespaceSizeBandPools::default(),
+    });
+    (inner, codec, sealed, Arc::new(store))
+}
+
+fn create_req(comp: CompositionId) -> AppendDeltaRequest {
+    AppendDeltaRequest {
+        shard_id: SHARD,
+        tenant_id: TENANT,
+        operation: OperationType::Create,
+        timestamp: DeltaTimestamp {
+            hlc: HybridLogicalClock {
+                physical_ms: 1000,
+                logical: 0,
+                node_id: NodeId(1),
+            },
+            wall: WallTime {
+                millis_since_epoch: 1000,
+                timezone: "UTC".into(),
+            },
+            quality: ClockQuality::Ntp,
+        },
+        hashed_key: [3; 32],
+        chunk_refs: vec![],
+        payload: encode_composition_create_payload(comp, NS, 100, Some(NAME), &[], None),
+        has_inline_data: false,
+    }
+}
+
+async fn raw_payload(inner: &MemShardStore, seq: u64) -> Vec<u8> {
+    inner
+        .read_deltas(ReadDeltasRequest {
+            shard_id: SHARD,
+            from: SequenceNumber(seq),
+            to: SequenceNumber(seq),
+        })
+        .await
+        .unwrap()
+        .remove(0)
+        .payload
+        .ciphertext
+}
+
+fn hydrator(store: &Arc<CompositionStore>, codec: &Arc<TestCodec>) -> CompositionHydrator {
+    CompositionHydrator::new(Arc::clone(store), SHARD)
+        .with_codec(Arc::clone(codec) as Arc<dyn DeltaPayloadCodec>)
+}
+
+fn last_applied(store: &CompositionStore) -> u64 {
+    store.with_storage_locked(|s| s.last_applied_seq(SHARD).unwrap().0)
+}
+
+/// I-K3: the log holds only sealed bytes (the file name is not in them),
+/// and a hydrator holding the tenant's keys installs the composition.
+#[tokio::test]
+async fn appends_and_intents_are_sealed_and_hydrate() {
+    let (inner, codec, log, store) = setup();
+    let (a, b) = (
+        CompositionId(uuid::Uuid::new_v4()),
+        CompositionId(uuid::Uuid::new_v4()),
+    );
+    log.append_delta(create_req(a)).await.unwrap();
+    log.put_intent_and_fan(
+        SHARD,
+        WriteIntent {
+            perspective_seq: kiseki_log::intent::PerspectiveSeq(HybridLogicalClock {
+                physical_ms: 2000,
+                logical: 0,
+                node_id: NodeId(1),
+            }),
+            idempotency_key: None,
+            append: AppendChunkAndDeltaRequest {
+                delta: create_req(b),
+                new_chunks: vec![],
+                inline_payloads: vec![],
+            },
+        },
+    )
+    .await
+    .unwrap();
+
+    for seq in [1, 2] {
+        let raw = raw_payload(&inner, seq).await;
+        assert!(parse_sealed_delta(&raw).is_ok(), "delta {seq} not sealed");
+        assert!(
+            !raw.windows(NAME.len()).any(|w| w == NAME.as_bytes()),
+            "delta {seq} carries the file name in the clear"
+        );
+    }
+
+    let mut h = hydrator(&store, &codec);
+    assert_eq!(h.poll(inner.as_ref()).await, 2);
+    assert_eq!(store.get(a).unwrap().size, 100);
+    assert_eq!(store.get(b).unwrap().size, 100);
+}
+
+/// Fail closed on write: no tenant key, no append.
+#[tokio::test]
+async fn an_append_without_the_tenant_key_is_refused() {
+    let (inner, codec, log, _store) = setup();
+    codec.unavailable.lock().unwrap().insert(TENANT);
+    let err = log
+        .append_delta(create_req(CompositionId(uuid::Uuid::new_v4())))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, LogError::TenantKeyUnavailable(t) if t == TENANT),
+        "{err:?}"
+    );
+    codec.unavailable.lock().unwrap().clear();
+    codec.shredded.lock().unwrap().insert(TENANT);
+    let err = log
+        .append_delta(create_req(CompositionId(uuid::Uuid::new_v4())))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, LogError::TenantShredded(t) if t == TENANT),
+        "{err:?}"
+    );
+    assert_eq!(
+        inner.shard_health(SHARD).await.unwrap().tip.0,
+        0,
+        "something reached the log"
+    );
+}
+
+/// No migration: an unsealed payload (written past the decorator) is a
+/// permanent skip, never decoded as plaintext.
+#[tokio::test]
+async fn the_hydrator_refuses_an_unsealed_payload() {
+    let (inner, codec, _log, store) = setup();
+    let comp = CompositionId(uuid::Uuid::new_v4());
+    inner.append_delta(create_req(comp)).await.unwrap();
+
+    let mut h = hydrator(&store, &codec);
+    assert_eq!(h.poll(inner.as_ref()).await, 0);
+    assert_eq!(
+        last_applied(&store),
+        1,
+        "an undecodable delta is a permanent skip"
+    );
+    assert!(store.get(comp).is_err(), "an unsealed payload was decoded");
+}
+
+/// A tenant key the node cannot get is a stall, never a skip: the
+/// delta applies once the key is back (I-CP6, G35c).
+#[tokio::test]
+async fn an_unavailable_tenant_key_stalls_the_hydrator() {
+    let (inner, codec, log, store) = setup();
+    let comp = CompositionId(uuid::Uuid::new_v4());
+    log.append_delta(create_req(comp)).await.unwrap();
+
+    codec.unavailable.lock().unwrap().insert(TENANT);
+    let mut h = hydrator(&store, &codec);
+    for _ in 0..3 {
+        assert_eq!(h.poll(inner.as_ref()).await, 0);
+        assert_eq!(last_applied(&store), 0, "advanced without the key");
+    }
+    codec.unavailable.lock().unwrap().clear();
+    assert_eq!(h.poll(inner.as_ref()).await, 1);
+    assert!(store.get(comp).is_ok());
+}
+
+/// After crypto-shred the tenant's deltas are unreadable by design: a
+/// permanent skip, so the shard does not stall forever.
+#[tokio::test]
+async fn a_shredded_tenants_deltas_are_skipped() {
+    let (inner, codec, log, store) = setup();
+    let comp = CompositionId(uuid::Uuid::new_v4());
+    log.append_delta(create_req(comp)).await.unwrap();
+
+    codec.shredded.lock().unwrap().insert(TENANT);
+    let mut h = hydrator(&store, &codec);
+    assert_eq!(h.poll(inner.as_ref()).await, 0);
+    assert_eq!(last_applied(&store), 1);
+    assert!(store.get(comp).is_err());
+}

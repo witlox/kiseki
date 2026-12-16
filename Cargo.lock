@@ -2227,6 +2227,7 @@ dependencies = [
  "async-trait",
  "fjall",
  "kiseki-common",
+ "kiseki-crypto",
  "kiseki-log",
  "kiseki-tracing",
  "kiseki-view",

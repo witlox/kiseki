@@ -1,7 +1,8 @@
 //! Log-specific errors.
 
 use kiseki_common::error::{KisekiError, PermanentError, RetriableError};
-use kiseki_common::ids::{NodeId, ShardId};
+use kiseki_common::ids::{NodeId, OrgId, ShardId};
+use kiseki_common::tenancy::TenantScope;
 
 /// Errors from Log operations.
 #[derive(Debug, thiserror::Error)]
@@ -108,6 +109,17 @@ pub enum LogError {
     #[error("raft unavailable")]
     Unavailable,
 
+    /// The tenant KEK needed to seal this delta's payload is not
+    /// available on this node (I-K3; GH #332). Retriable: the key
+    /// source may come back. Nothing was appended.
+    #[error("tenant key unavailable for {0:?}; delta not appended")]
+    TenantKeyUnavailable(OrgId),
+
+    /// The tenant was crypto-shredded: its deltas can no longer be
+    /// sealed or read (I-K5). Nothing was appended.
+    #[error("tenant {0:?} was crypto-shredded; delta not appended")]
+    TenantShredded(OrgId),
+
     /// `OpenRaftLogStore::new` failed during construction — fjall open
     /// error, openraft initialization error, or transport setup
     /// failure. Carries the underlying cause as a string so operators
@@ -167,6 +179,12 @@ impl From<LogError> for KisekiError {
             } => KisekiError::Permanent(PermanentError::InvariantViolation(format!(
                 "delta log pruned for shard {shard_id:?} (gc boundary {gc_boundary})"
             ))),
+            LogError::TenantKeyUnavailable(t) => {
+                KisekiError::Retriable(RetriableError::TenantKmsUnavailable(TenantScope::Org(t)))
+            }
+            LogError::TenantShredded(t) => {
+                KisekiError::Permanent(PermanentError::TenantKmsLost(TenantScope::Org(t)))
+            }
             LogError::Unavailable => {
                 KisekiError::Retriable(RetriableError::ShardUnavailable(ShardId(uuid::Uuid::nil())))
             }

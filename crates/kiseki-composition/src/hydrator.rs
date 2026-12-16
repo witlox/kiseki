@@ -40,15 +40,16 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use kiseki_common::ids::{CompositionId, SequenceNumber, ShardId};
-use kiseki_log::delta::OperationType;
+use kiseki_log::delta::{Delta, OperationType};
 use kiseki_log::traits::{LogOps, ReadDeltasRequest};
 
 use crate::composition::{
     decode_composition_create_payload, decode_composition_delete_payload,
     decode_composition_update_payload, Composition, CompositionStore, INLINE_DATA_THRESHOLD,
 };
-use crate::metrics::CompositionMetrics;
+use crate::metrics::{skip_reason, CompositionMetrics};
 use crate::persistent::HydrationBatch;
+use crate::sealing::{DeltaCodecError, DeltaPayloadCodec};
 use kiseki_common::ids::NamespaceId;
 use kiseki_log::intent::PerspectiveSeq;
 
@@ -233,6 +234,11 @@ pub struct CompositionHydrator {
     batch_window: u64,
     /// §D10 metrics surface. Optional so unit tests get no-op behavior.
     metrics: Option<Arc<CompositionMetrics>>,
+    /// Opens sealed delta payloads before they are decoded (I-K3, GH
+    /// #332). `None` decodes payloads as stored: until phase 5 wires the
+    /// codec, production runs without one (owner decision 2026-12-16:
+    /// phases 3 to 5 land as one unit).
+    codec: Option<Arc<dyn DeltaPayloadCodec>>,
 }
 
 impl CompositionHydrator {
@@ -261,6 +267,7 @@ impl CompositionHydrator {
             transient_retry_threshold: read_transient_retry_threshold(),
             batch_window: read_hydrator_batch(),
             metrics: None,
+            codec: None,
         }
     }
 
@@ -273,6 +280,55 @@ impl CompositionHydrator {
     pub fn with_batch_window(mut self, window: u64) -> Self {
         self.batch_window = window.clamp(1, MAX_HYDRATOR_BATCH);
         self
+    }
+
+    /// Open every decoded payload with `codec` first (I-K3).
+    #[must_use]
+    pub fn with_codec(mut self, codec: Arc<dyn DeltaPayloadCodec>) -> Self {
+        self.codec = Some(codec);
+        self
+    }
+
+    /// Open `delta`'s payload when the hydrator will decode it. `Ok(None)`:
+    /// use `delta` as stored (no codec, or an operation the hydrator does
+    /// not decode). `Err`: the outcome for a payload that cannot be
+    /// opened (I-CP6): an unavailable key stalls, a shredded tenant or an
+    /// unsealed or unauthenticated payload is a permanent skip.
+    async fn open_payload(&self, delta: &Delta) -> Result<Option<Delta>, DeltaOutcome> {
+        let Some(codec) = self.codec.as_ref() else {
+            return Ok(None);
+        };
+        if !matches!(
+            delta.header.operation,
+            OperationType::Create
+                | OperationType::Update
+                | OperationType::Delete
+                | OperationType::NamespaceCreate
+                | OperationType::MigrateChunkLocations
+        ) {
+            return Ok(None);
+        }
+        match codec
+            .open(delta.header.tenant_id, &delta.payload.ciphertext)
+            .await
+        {
+            Ok(plaintext) => {
+                let mut opened = delta.clone();
+                opened.payload.ciphertext = plaintext;
+                Ok(Some(opened))
+            }
+            Err(DeltaCodecError::KeyUnavailable) => Err(DeltaOutcome::TransientSkip {
+                reason: skip_reason::TENANT_KEY_UNAVAILABLE,
+            }),
+            Err(DeltaCodecError::TenantShredded) => Err(DeltaOutcome::PermanentSkip {
+                reason: skip_reason::TENANT_SHREDDED,
+            }),
+            Err(DeltaCodecError::NotSealed | DeltaCodecError::Undecryptable) => {
+                Err(DeltaOutcome::PermanentSkip {
+                    reason: skip_reason::UNSEALED_OR_UNDECRYPTABLE,
+                })
+            }
+        }
     }
 
     /// Attach the §D10 metrics surface. Subsequent polls emit
@@ -407,18 +463,26 @@ impl CompositionHydrator {
             if stop_at_first_transient {
                 break;
             }
-            let outcome = match delta.header.operation {
-                OperationType::Create => stage_create(store, &mut staging, delta),
-                OperationType::Update => stage_update(store, &mut staging, delta),
-                OperationType::Delete => stage_delete(store, &mut staging, delta),
-                OperationType::NamespaceCreate => stage_namespace_create(&mut staging, delta),
-                OperationType::MigrateChunkLocations => {
-                    stage_migrate_chunk_locations(store, &mut staging, delta)
+            let outcome = match self.open_payload(delta).await {
+                Err(skip) => skip,
+                Ok(opened) => {
+                    let delta = opened.as_ref().unwrap_or(delta);
+                    match delta.header.operation {
+                        OperationType::Create => stage_create(store, &mut staging, delta),
+                        OperationType::Update => stage_update(store, &mut staging, delta),
+                        OperationType::Delete => stage_delete(store, &mut staging, delta),
+                        OperationType::NamespaceCreate => {
+                            stage_namespace_create(&mut staging, delta)
+                        }
+                        OperationType::MigrateChunkLocations => {
+                            stage_migrate_chunk_locations(store, &mut staging, delta)
+                        }
+                        // Rename, SetAttribute, Finalize aren't installed by
+                        // the hydrator. Treat as Applied so the seq advances
+                        // and we don't infinite-loop.
+                        _ => DeltaOutcome::Applied,
+                    }
                 }
-                // Rename, SetAttribute, Finalize aren't installed by
-                // the hydrator. Treat as Applied so the seq advances
-                // and we don't infinite-loop.
-                _ => DeltaOutcome::Applied,
             };
             match outcome {
                 DeltaOutcome::Applied => {

@@ -36,15 +36,18 @@ fn to_status(e: &LogError) -> Status {
         // pruned delta log. Not retriable: history doesn't come back.
         // ShardRangeIndivisible — a split was requested on a shard whose
         // range has no interior point. Not retriable: ranges don't widen.
+        // TenantShredded — crypto-shredded: gone for good, not a retry.
         LogError::MaintenanceMode(_)
         | LogError::DeltaLogPruned { .. }
-        | LogError::ShardRangeIndivisible(_) => Status::failed_precondition(e.to_string()),
+        | LogError::ShardRangeIndivisible(_)
+        | LogError::TenantShredded(_) => Status::failed_precondition(e.to_string()),
         LogError::ShardSplitting(_)
         | LogError::LeaderUnavailable(_)
         | LogError::ForwardToLeader { .. }
         | LogError::QuorumLost(_)
         | LogError::ShardBusy { .. }
-        | LogError::Unavailable => Status::unavailable(e.to_string()),
+        | LogError::Unavailable
+        | LogError::TenantKeyUnavailable(_) => Status::unavailable(e.to_string()),
         LogError::KeyOutOfRange(_) => Status::out_of_range(e.to_string()),
         LogError::InvalidRange(_) => Status::invalid_argument(e.to_string()),
         // ADR-026 — StoreConstruction is a boot-fatal error (fjall
