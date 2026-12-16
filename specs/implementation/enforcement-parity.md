@@ -5434,6 +5434,29 @@ I-Auth1 stays UNBUILT. Docs updated: `docs/admin/configuration.md`,
 `deployment.md`, `key-management.md`, `docs/operations/troubleshooting.md`,
 `docs/README.md`.
 
+### Step 6: the hydrator model follows I-CP6 and gains the base install (2026-12-16, Lean)
+
+`verification/protocols/HydratorCompactionGap.lean`:
+- `permanentSkips` is replaced by `stalled`. A transient error raises it
+  once the retry budget is spent and never moves the state
+  (`transient_error_alarms_and_never_advances`, replacing
+  `transient_retry_bounded_and_promotes`). A committed batch clears it.
+- New poll result `baseInstalled p base` (ADR-040 §D6.2, owner D1/D3): a
+  halted shard installs a base that does not regress it, which clears the
+  halt (`base_install_clears_halt`, C5 for this module); a base behind
+  the shard is ignored (`base_install_never_regresses`); an unhalted
+  shard ignores installs.
+- `BridgeHydratorCompactionGap`: `Honest` requires a pulled base to be
+  the replay of a log prefix, and `step_preserves_consistent` covers the
+  install. So `hydrator_store_I_X3` and `hydrator_views_I_V2` now hold
+  for traces that contain installs.
+
+Figures: `REPLAY_DECLS` 146 entries (81 protocol, 11 theorem, 54 bridge);
+claimed coverage 155 of 218 (`I-CP6` claimed again); attribution 169
+claims supported, 0 unsupported. The INDEX's `grep ^theorem` figure was
+515 and is 550; it had drifted before this change. Updated in `CLAUDE.md`,
+INDEX, `verification/README.md` and `formal-verification.md`.
+
 ### Step 6: #339, the gRPC listeners check the CRL (2026-12-16)
 
 tonic's `ServerTlsConfig` takes no CRL, so the data-path and advisory

@@ -69,7 +69,9 @@ theorem all_protocols_verified :
 #print axioms HydratorCompactionGap.positive_gap_evidence_halts
 #print axioms HydratorCompactionGap.batch_commit_preserves_replay_prefix
 #print axioms HydratorCompactionGap.halt_noninterference_across_shards
-#print axioms HydratorCompactionGap.transient_retry_bounded_and_promotes
+#print axioms HydratorCompactionGap.transient_error_alarms_and_never_advances
+#print axioms HydratorCompactionGap.base_install_clears_halt
+#print axioms HydratorCompactionGap.base_install_never_regresses
 
 #print axioms TopologyDrainAndMerge.stepMigration_preserves_rf_floor
 #print axioms TopologyDrainAndMerge.eviction_implies_all_shards_replaced_and_at_rf

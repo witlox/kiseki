@@ -1,12 +1,22 @@
 /-
   Mechanized Lean 4 distributed protocol proof for Kiseki's per-shard view /
   composition hydrator atomic batch progression, positive-evidence-only
-  compaction-gap halt, sibling-shard non-interference, and bounded
-  transient-retry counters (`I-CP1`, `I-CP5`, `I-CP5b`, `I-V2`, `I-X3`,
-  `ADR-040`). Relabelled 2026-12-15 (Phase 23b): the per-shard halt theorem
-  was tagged `I-CP4` (the LRU cache, not modelled) and the no-false-halt
-  theorem `I-CP5b`; the retry counters do not model `I-CP6`, which advances
-  nothing on promotion since G35c.
+  compaction-gap halt, sibling-shard non-interference, transient errors
+  that alarm and never advance, and the installation of a shard base that
+  clears a compaction-gap halt (`I-CP1`, `I-CP5`, `I-CP5b`, `I-CP6`, `I-V2`,
+  `I-X3`, `ADR-040`). Relabelled 2026-12-15 (Phase 23b): the per-shard halt
+  theorem was tagged `I-CP4` (the LRU cache, not modelled) and the
+  no-false-halt theorem `I-CP5b`.
+
+  Revised 2026-12-16 (Phase 24 step 6):
+  - `I-CP6` as amended by G35c. Past the retry budget a transient error
+    raises `stalled` and retries; it never moves `lastAppliedSeq`. The
+    earlier model promoted the error to a counted permanent skip (ADR-040
+    rev 2 to 4).
+  - ADR-040 §D6.2 as decided on 2026-12-16: a halted hydrator pulls its
+    shard's base `(κ_p, p)` and installs it atomically with
+    `lastAppliedSeq`, which clears the halt (`theorem.md` C5). A halted
+    shard no longer waits for an operator rebuild.
 
   Verified with Lean 4.35.0 (`0 sorry`, standard axioms only).
 -/
@@ -46,7 +56,8 @@ structure ShardHydratorState where
   lastAppliedSeq : SeqNo := 0
   haltedCompactionGap : Bool := false
   transientRetries : Nat := 0
-  permanentSkips : Nat := 0
+  /-- `kiseki_composition_hydrator_stalled`: the retry budget is spent. -/
+  stalled : Bool := false
   deriving DecidableEq, Repr
 
 /-- Poll response observed by a shard hydrator (`ADR-040`, `I-CP5`, `I-CP5b`). -/
@@ -57,9 +68,16 @@ inductive ReadDeltasResult where
   | deltas (shardTip : SeqNo) (batch : List DeltaRecord)
   /-- Transient RPC / decode failure on current batch (`I-CP6`). -/
   | transientError
+  /-- A shard base pulled from a caught-up voter (ADR-040 §D6.2): the state
+      `base` as of sequence `p`. -/
+  | baseInstalled (p : SeqNo) (base : List Nat)
 
 /-- `ADR-040` single-shard hydrator step (`maxRetries` threshold for `I-CP6`):
-    - Already halted shards remain halted until operator rebuild (`I-CP5b`).
+    - A halted shard ignores everything except a base install, which it
+      takes iff the base does not regress it (`p ≥ lastAppliedSeq`). The
+      install sets `(derivedState, lastAppliedSeq) := (base, p)` in one step
+      and clears the halt (ADR-040 §D6.2, `theorem.md` C5). An unhalted
+      shard ignores a base install: installs happen only on gap evidence.
     - `deltas _ []` NEVER halts (`I-CP5`: `shardTip > lastAppliedSeq` with empty
       `read_deltas` is NOT positive gap evidence!).
     - `deltas _ (first :: rest)`:
@@ -67,18 +85,32 @@ inductive ReadDeltasResult where
       - If `first.seq = lastAppliedSeq + 1` and contiguous, atomically commit
         `(derivedState', lastAppliedSeq + batch.length)` (`I-CP1`, `I-V2`).
     - `logPrunedError gcBound`: halts iff `lastAppliedSeq + 1 < gcBound` (`I-CP5`).
-    - `transientError`: increments `transientRetries`; promotes to permanent skip
-      and resets counter once `transientRetries + 1 ≥ maxRetries` (`I-CP6`). -/
+    - `transientError`: increments `transientRetries`, and raises `stalled`
+      once `transientRetries + 1 ≥ maxRetries`. It never moves
+      `lastAppliedSeq` (`I-CP6`). -/
 def isContiguousFrom : SeqNo → List DeltaRecord → Bool
   | _, [] => true
   | expected, d :: ds => decide (d.seq = expected) && isContiguousFrom (expected + 1) ds
+
+/-- The state after installing the base `(base, p)` (ADR-040 §D6.2). -/
+def installBase (st : ShardHydratorState) (p : SeqNo) (base : List Nat) :
+    ShardHydratorState :=
+  { st with
+    derivedState := base,
+    lastAppliedSeq := p,
+    haltedCompactionGap := false,
+    transientRetries := 0,
+    stalled := false }
 
 def stepShardHydrator
     (maxRetries : Nat)
     (st : ShardHydratorState)
     (res : ReadDeltasResult) : ShardHydratorState :=
   if st.haltedCompactionGap then
-    st
+    match res with
+    | .baseInstalled p base =>
+      if st.lastAppliedSeq ≤ p then installBase st p base else st
+    | _ => st
   else
     match res with
     | .logPrunedError gcPrunedBelow =>
@@ -98,16 +130,17 @@ def stepShardHydrator
         { st with
           derivedState := batch.foldl foldDelta st.derivedState,
           lastAppliedSeq := st.lastAppliedSeq + batch.length,
-          transientRetries := 0 }
+          transientRetries := 0,
+          stalled := false }
       else
         st
     | .transientError =>
-      if maxRetries ≤ st.transientRetries + 1 then
-        { st with
-          transientRetries := 0,
-          permanentSkips := st.permanentSkips + 1 }
-      else
-        { st with transientRetries := st.transientRetries + 1 }
+      { st with
+        transientRetries := st.transientRetries + 1,
+        stalled := st.stalled || decide (maxRetries ≤ st.transientRetries + 1) }
+    | .baseInstalled _ _ =>
+      -- Installs happen only on gap evidence (ADR-040 §D6.2, owner D3).
+      st
 
 /-- **`I-CP5` No-False-Halt Theorem**:
     An empty `read_deltas` response (`.deltas shardTip []`), EVEN when
@@ -203,20 +236,56 @@ theorem halt_noninterference_across_shards
   dsimp only [stepClusterShard]
   rw [ite_false hNe]
 
-/-- **`I-CP6` Bounded Transient-to-Permanent Promotion Theorem**:
-    For `maxRetries > 0`, `transientRetries` is bounded strictly below `maxRetries`
-    whenever `st.transientRetries < maxRetries` and `st.haltedCompactionGap = false`,
-    and hitting `st.transientRetries + 1 = maxRetries` promotes to `permanentSkips + 1`
-    and resets `transientRetries = 0`. -/
-theorem transient_retry_bounded_and_promotes
+/-- **`I-CP6` A transient error alarms and never advances** (as amended by
+    G35c, 2026-12-15): on an unhalted shard, a transient error leaves
+    `(derivedState, lastAppliedSeq)` unchanged, and once the retry budget is
+    spent it raises `stalled`. Retrying continues: nothing is skipped. -/
+theorem transient_error_alarms_and_never_advances
     (maxRetries : Nat) (st : ShardHydratorState)
-    (hNotHalted : st.haltedCompactionGap = false)
-    (hAtLimit : maxRetries ≤ st.transientRetries + 1) :
+    (hNotHalted : st.haltedCompactionGap = false) :
     let st' := stepShardHydrator maxRetries st .transientError
-    st'.transientRetries = 0 ∧
-    st'.permanentSkips = st.permanentSkips + 1 := by
+    st'.lastAppliedSeq = st.lastAppliedSeq ∧
+    st'.derivedState = st.derivedState ∧
+    st'.haltedCompactionGap = false ∧
+    (maxRetries ≤ st.transientRetries + 1 → st'.stalled = true) := by
   dsimp only [stepShardHydrator]
-  rw [hNotHalted, ite_false Bool.noConfusion, ite_true hAtLimit]
-  exact ⟨rfl, rfl⟩
+  rw [hNotHalted, ite_false Bool.noConfusion]
+  refine ⟨rfl, rfl, rfl, fun h => ?_⟩
+  show (st.stalled || decide (maxRetries ≤ st.transientRetries + 1)) = true
+  rw [decide_eq_true h, Bool.or_true]
+
+/-- **C5 for the hydrator: a compaction-gap halt clears by installing the
+    base** (ADR-040 §D6.2 as decided 2026-12-16). A halted shard that
+    installs the replay of the log up to `p`, with `p` not behind it, is
+    unhalted and holds exactly that replay at `p`. The halt is transient by
+    construction, as `theorem.md` C5 requires, with no operator step. -/
+theorem base_install_clears_halt
+    (maxRetries : Nat) (fullLog : List DeltaRecord) (st : ShardHydratorState)
+    (p : SeqNo)
+    (hHalted : st.haltedCompactionGap = true)
+    (hNoRegress : st.lastAppliedSeq ≤ p) :
+    let st' := stepShardHydrator maxRetries st (.baseInstalled p (replayPrefix fullLog p))
+    st'.haltedCompactionGap = false ∧
+    st'.lastAppliedSeq = p ∧
+    st'.derivedState = replayPrefix fullLog p := by
+  dsimp only [stepShardHydrator]
+  rw [hHalted, ite_true rfl]
+  rw [ite_true hNoRegress]
+  exact ⟨rfl, rfl, rfl⟩
+
+/-- A base install never moves a shard backwards: one that is behind the
+    shard's `lastAppliedSeq` is ignored, halted or not. -/
+theorem base_install_never_regresses
+    (maxRetries : Nat) (st : ShardHydratorState) (p : SeqNo) (base : List Nat)
+    (hBehind : p < st.lastAppliedSeq) :
+    stepShardHydrator maxRetries st (.baseInstalled p base) = st := by
+  unfold stepShardHydrator
+  cases hH : st.haltedCompactionGap with
+  | true =>
+    rw [ite_true rfl]
+    dsimp only
+    rw [ite_false (Nat.not_le_of_gt hBehind)]
+  | false =>
+    rw [ite_false Bool.noConfusion]
 
 end Kiseki.Protocols.HydratorCompactionGap

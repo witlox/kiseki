@@ -309,7 +309,9 @@ REPLAY_DECLS=(
   Kiseki.Protocols.HydratorCompactionGap.positive_gap_evidence_halts
   Kiseki.Protocols.HydratorCompactionGap.batch_commit_preserves_replay_prefix
   Kiseki.Protocols.HydratorCompactionGap.halt_noninterference_across_shards
-  Kiseki.Protocols.HydratorCompactionGap.transient_retry_bounded_and_promotes
+  Kiseki.Protocols.HydratorCompactionGap.transient_error_alarms_and_never_advances
+  Kiseki.Protocols.HydratorCompactionGap.base_install_clears_halt
+  Kiseki.Protocols.HydratorCompactionGap.base_install_never_regresses
   Kiseki.Protocols.TopologyDrainAndMerge.stepMigration_preserves_rf_floor
   Kiseki.Protocols.TopologyDrainAndMerge.eviction_implies_all_shards_replaced_and_at_rf
   Kiseki.Protocols.TopologyDrainAndMerge.split_range_exact_partition

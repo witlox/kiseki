@@ -10,7 +10,7 @@ Formal verification (`verification/`, `make verify-lean`) has three parts.
 - **24 in-place Anneal units** (`cargo-anneal v0.2.0-alpha.17`) verify 153
   live production Rust functions against MIR: `0` duplicated `.rs` files in
   `verification/`, `0 sorry`, `taint_reasons: []`.
-- **10 mechanized Lean 4.35.0 protocol modules** have **79** constructive
+- **10 mechanized Lean 4.35.0 protocol modules** have **81** constructive
   theorems replayed through `nanoda_bin`. Four more were retired on
   2026-12-15.
 - **The mechanized theorem** (`verification/theorem/`, 34 modules) has **11**
@@ -29,7 +29,7 @@ Formal verification (`verification/`, `make verify-lean`) has three parts.
     `specs/theorem.md` §8.
 
 `verification/verify.sh` `REPLAY_DECLS` is the single source of all these
-figures. It has 144 entries; the `Kiseki.Theorem.*` ones are the theorem's
+figures. It has 146 entries; the `Kiseki.Theorem.*` ones are the theorem's
 and the bridges'. Derive the figures from the array, not from this
 paragraph. See `docs/architecture/formal-verification.md`.
 
@@ -55,14 +55,14 @@ verification/invariant-attribution.py --coverage` computes both and
 excludes `verification/theorem/` by rule: a lemma hypothesis that names an
 ID assumes the invariant, it does not prove it.
 
-- **154 of 218 invariants are claimed** by a README row that the
+- **155 of 218 invariants are claimed** by a README row that the
   attribution gate checks.
 - **182 of 218 are named** by some `.lean` file. This includes docstring
   mentions whose claims the review dropped.
 
 Before the bridge review the figures were 201 claimed and 202 of 211 named.
 The drop is the review working: retired modules, plus claims no theorem
-supported. It is not lost proof. The 64 unclaimed IDs are:
+supported. It is not lost proof. The 63 unclaimed IDs are:
 
 - 9 deliberately not mechanized: `I-Auth2`, `I-FUSE-5`, `I-FUSE-6`,
   `I-K11`, `I-K13`, `I-NG27`, `I-O3`, `I-O4`, `I-O7`.
@@ -70,11 +70,12 @@ supported. It is not lost proof. The 64 unclaimed IDs are:
   the reason per ID.
 - The 4 G34 invariants, which are named only as lemma hypotheses.
 - `I-K21` (Phase 23e, G39a), named only as a lemma hypothesis.
-- 50 dropped by the review: 42 in Phase 23b, plus `I-X1`, `I-K3`,
+- 49 dropped by the review: 42 in Phase 23b, plus `I-X1`, `I-K3`,
   `I-WA4` and `I-CC2` in Phase 23c, less `I-L1` and `I-L2`, which
   `DecoupledAckRaft` now supports (Phase 23f), plus `I-V1`, `I-V3`,
   `I-A3`, `I-Auth1`, `I-L15` and `I-D2`, which their Anneal units do not
-  support (Phase 24 step 2). `I-TQ` and `I-DI` now have no claim
+  support (Phase 24 step 2), less `I-CP6`, which `HydratorCompactionGap`
+  supports again as amended by G35c (Phase 24 step 6). `I-TQ` and `I-DI` now have no claim
   at all.
 
 **Neither figure is proof depth or enforcement.**
