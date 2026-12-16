@@ -1,0 +1,88 @@
+# The system key manager for the compose stacks (GH #109, ADR-007).
+#
+# Included by docker-compose.yml, docker-compose.3node.yml and
+# docker-compose.3node-tls.yml (`include:`), not run on its own.
+#
+# A storage node has no system master key of its own: it fetches the key
+# from kiseki-keyserver over mTLS with a `fabric` certificate, and refuses
+# all data (/health 503) until it has one. This file runs a three-member
+# keyserver group plus a one-shot init container that writes test-only
+# PKI into the `keyserver-pki` volume:
+#   ca.pem                      CA for keyservers and their clients
+#   ks-N.pem / ks-N.key         keyserver N (spiffe://cluster/keyserver/ks-N)
+#   <node>.pem / <node>.key     storage node `<node>` (spiffe://cluster/fabric/<node>)
+#                               for kiseki-server, kiseki-node1..3
+#
+# Ports (container-internal): 9400 KeyManagerService gRPC, 9401 key-group
+# Raft. Neither is published to the host.
+#
+# Storage nodes set:
+#   KISEKI_KEYSERVER_ADDRS: kiseki-keyserver1:9400,kiseki-keyserver2:9400,kiseki-keyserver3:9400
+#   KISEKI_KEYSERVER_CA_PATH / _CERT_PATH / _KEY_PATH under /keyserver-pki
+# and depend on the three keyservers being healthy.
+
+x-keyserver: &keyserver
+  image: kiseki-server:local
+  entrypoint: ["kiseki-keyserver"]
+  depends_on:
+    keyserver-pki:
+      condition: service_completed_successfully
+  healthcheck:
+    test: ["CMD-SHELL", "timeout 1 bash -c 'echo > /dev/tcp/127.0.0.1/9400' 2>/dev/null"]
+    interval: 2s
+    timeout: 2s
+    retries: 30
+
+x-keyserver-env: &keyserver-env
+  KISEKI_KEYSERVER_PEERS: "1=kiseki-keyserver1:9401,2=kiseki-keyserver2:9401,3=kiseki-keyserver3:9401"
+  KISEKI_KEYSERVER_GRPC_ADDR: "0.0.0.0:9400"
+  KISEKI_DATA_DIR: "/data"
+  KISEKI_CA_PATH: "/keyserver-pki/ca.pem"
+  RUST_LOG: "warn"
+
+services:
+  keyserver-pki:
+    image: alpine:3.20
+    entrypoint: ["sh", "-c", "apk add --no-cache openssl >/dev/null && sh /scripts/gen-keyserver-pki.sh /keyserver-pki kiseki-server kiseki-node1 kiseki-node2 kiseki-node3"]
+    volumes:
+      - ./tests/e2e/gen-keyserver-pki.sh:/scripts/gen-keyserver-pki.sh:ro
+      - keyserver-pki:/keyserver-pki
+
+  kiseki-keyserver1:
+    <<: *keyserver
+    environment:
+      <<: *keyserver-env
+      KISEKI_KEYSERVER_NODE_ID: "1"
+      KISEKI_CERT_PATH: "/keyserver-pki/ks-1.pem"
+      KISEKI_KEY_PATH: "/keyserver-pki/ks-1.key"
+    volumes:
+      - keyserver-pki:/keyserver-pki:ro
+      - keyserver1-data:/data
+
+  kiseki-keyserver2:
+    <<: *keyserver
+    environment:
+      <<: *keyserver-env
+      KISEKI_KEYSERVER_NODE_ID: "2"
+      KISEKI_CERT_PATH: "/keyserver-pki/ks-2.pem"
+      KISEKI_KEY_PATH: "/keyserver-pki/ks-2.key"
+    volumes:
+      - keyserver-pki:/keyserver-pki:ro
+      - keyserver2-data:/data
+
+  kiseki-keyserver3:
+    <<: *keyserver
+    environment:
+      <<: *keyserver-env
+      KISEKI_KEYSERVER_NODE_ID: "3"
+      KISEKI_CERT_PATH: "/keyserver-pki/ks-3.pem"
+      KISEKI_KEY_PATH: "/keyserver-pki/ks-3.key"
+    volumes:
+      - keyserver-pki:/keyserver-pki:ro
+      - keyserver3-data:/data
+
+volumes:
+  keyserver-pki:
+  keyserver1-data:
+  keyserver2-data:
+  keyserver3-data:

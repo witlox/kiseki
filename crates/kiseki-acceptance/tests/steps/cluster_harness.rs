@@ -1037,7 +1037,7 @@ fn spawn_with_env(
 /// execve(); `setsid` and `prctl(PR_SET_PDEATHSIG, …)` are both
 /// async-signal-safe.
 #[cfg(target_os = "linux")]
-fn install_pdeathsig(cmd: &mut Command) {
+pub(crate) fn install_pdeathsig(cmd: &mut Command) {
     use std::os::unix::process::CommandExt;
     unsafe {
         cmd.pre_exec(|| {
@@ -1053,7 +1053,7 @@ fn install_pdeathsig(cmd: &mut Command) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn install_pdeathsig(_cmd: &mut Command) {
+pub(crate) fn install_pdeathsig(_cmd: &mut Command) {
     // No-op on non-Linux. macOS / *BSD have no PR_SET_PDEATHSIG
     // analogue; children may outlive the test binary on crash.
     // Acceptable because the BDD suite's `make test-fast` /
@@ -1071,7 +1071,7 @@ fn install_pdeathsig(_cmd: &mut Command) {
 /// PDEATHSIG fires on the spawning **thread**'s exit, not the
 /// process's. tokio workers come and go between batched scenarios;
 /// pinning to a long-lived OS thread is the only stable anchor.
-mod supervisor {
+pub(crate) mod supervisor {
     use std::process::{Child, Command};
     use std::sync::mpsc;
     use std::sync::OnceLock;

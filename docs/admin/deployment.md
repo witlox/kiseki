@@ -21,6 +21,8 @@ services for tracing, KMS, and identity.
 | Service | Image | Ports | Purpose |
 |---------|-------|-------|---------|
 | `kiseki-server` | `Dockerfile.server` (local build) | 2049, 9000, 9090, 9100, 9101 | Storage node |
+| `kiseki-keyserver1..3` | same image, `entrypoint: kiseki-keyserver` | 9400, 9401 (internal) | System key manager group (`docker-compose.keyserver.yml`) |
+| `keyserver-pki` | `alpine:3.20` (one-shot) | — | Writes test-only keyserver and node certificates (`tests/e2e/gen-keyserver-pki.sh`) |
 | `jaeger` | `jaegertracing/all-in-one:latest` | 4317, 16686 | Distributed tracing (OTLP) |
 | `vault` | `hashicorp/vault:1.19` | 8200 | Tenant KMS backend (Transit engine) |
 | `keycloak` | `quay.io/keycloak/keycloak:26.0` | 8080 | OIDC identity provider |
@@ -44,6 +46,8 @@ docker compose up --build -d && pytest tests/e2e/
 | 9090 | HTTP | Prometheus metrics + admin dashboard |
 | 9100 | gRPC | Data-path (log, chunk, composition, view) |
 | 9101 | gRPC | Workflow advisory |
+| 9400 | gRPC (mTLS) | `kiseki-keyserver` `KeyManagerService` (internal, not published) |
+| 9401 | Raft (mTLS) | Key-group Raft between keyservers (internal, not published) |
 | 4317 | gRPC | Jaeger OTLP receiver |
 | 16686 | HTTP | Jaeger UI |
 | 8200 | HTTP | Vault API |
@@ -160,7 +164,9 @@ cluster that variable is ignored
 ### Verifying cluster health
 
 ```bash
-# /health is a liveness probe: it returns "OK" whenever the HTTP server is up
+# /health is a readiness probe: "OK" (200) once the node holds its system
+# master key from the keyserver group, 503 until then (GH #109). The compose
+# healthchecks use it, so `docker compose up --wait` means "can serve data".
 for port in 9090 9091 9092; do
   curl -fs http://localhost:$port/health && echo " :$port OK" || echo " :$port DOWN"
 done

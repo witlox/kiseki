@@ -140,7 +140,8 @@ down at a time on a 3-node cluster. Wait for each node to rejoin before
 moving to the next.
 
 No shipped endpoint reports that a restarted node has rejoined its
-Raft groups and caught up: `/health` is liveness only, and
+Raft groups and caught up: `/health` reports only that the node holds
+its system master key (GH #109), and
 `/cluster/info` has no node-state field. The check below is the
 strongest available proxy — the node answers, and its view of the
 shard map has a leader for every shard — and it **fails closed**: a

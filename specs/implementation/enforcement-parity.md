@@ -5118,3 +5118,11 @@ node-10 of the 20-node cluster (383/384 again, same failure):
   mutant-killed. Harnesses run one keyserver per cluster. `make` green:
   Tier 1 2,745 + 120, smoke 252. Compose and operator docs are phase 5;
   key rotation after boot is not handled. Details in the #109 escalation.
+- **#109 phase 5 done (2026-12-16):** compose runs three keyservers
+  (`docker-compose.keyserver.yml`), node healthchecks use `/health`,
+  operator docs updated. Found and fixed: Raft over TLS refused hostname
+  peers, so `docker-compose.3node-tls.yml` could never form a group.
+  Validated by a local three-keyserver run plus a real node and by
+  `docker compose config`; the compose stacks were **not run** (Docker
+  build has no package mirror here). `make` green: Tier 1 2,746 + 120,
+  smoke 252.

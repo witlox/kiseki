@@ -7,6 +7,9 @@
 # The server creates a bootstrap shard for e2e testing by default.
 # Includes: Jaeger (tracing), Vault (KMS), Keycloak (OIDC).
 
+include:
+  - docker-compose.keyserver.yml
+
 services:
   kiseki-server:
     # Pin a stable tag so `docker compose up -d` reuses an image
@@ -24,6 +27,13 @@ services:
       - "9100:9100"  # data-path gRPC
       - "9101:9101"  # advisory gRPC
     environment:
+      # GH #109: the system master key comes from the keyserver group
+      # (docker-compose.keyserver.yml) over mTLS with this node's
+      # `fabric` certificate. Without it the node serves nothing.
+      KISEKI_KEYSERVER_ADDRS: "kiseki-keyserver1:9400,kiseki-keyserver2:9400,kiseki-keyserver3:9400"
+      KISEKI_KEYSERVER_CA_PATH: "/keyserver-pki/ca.pem"
+      KISEKI_KEYSERVER_CERT_PATH: "/keyserver-pki/kiseki-server.pem"
+      KISEKI_KEYSERVER_KEY_PATH: "/keyserver-pki/kiseki-server.key"
       KISEKI_DATA_ADDR: "0.0.0.0:9100"
       KISEKI_ADVISORY_ADDR: "0.0.0.0:9101"
       KISEKI_S3_ADDR: "0.0.0.0:9000"
@@ -61,13 +71,23 @@ services:
       OTEL_TRACES_SAMPLER_ARG: "1.0"
     volumes:
       - kiseki-data:/data
+      - keyserver-pki:/keyserver-pki:ro
     depends_on:
+      kiseki-keyserver1:
+        condition: service_healthy
+      kiseki-keyserver2:
+        condition: service_healthy
+      kiseki-keyserver3:
+        condition: service_healthy
       jaeger:
         condition: service_started
       vault:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "timeout 1 bash -c 'echo > /dev/tcp/127.0.0.1/9100' 2>/dev/null"]
+      # GH #109: /health is 200 only once the node holds its system
+      # master key from the keyserver (503 before), so `--wait` means
+      # "can serve data", not just "port bound".
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9090 && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && timeout 2 head -1 <&3 | grep -q ' 200'"]
       interval: 2s
       timeout: 2s
       retries: 10

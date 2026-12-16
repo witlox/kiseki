@@ -253,10 +253,42 @@ constant key (`/health` 200 without a key). Client impostor test killed
 by dropping the role check. `make` green: Tier 1 2,745 + 120, smoke 252.
 
 Still owed:
-- **Compose (Tier 3) is not updated**: `docker-compose*.yml` nodes have
-  no keyserver and will refuse data. Phase 5, with the operator docs.
 - A rotated key is not picked up after boot. A node holds one key; chunks
   sealed under a later epoch fail closed on it.
 - The key response buffer on the keyserver is not zeroized; follower
   write forwarding.
+
+## Phase 5: compose and operator docs (2026-12-16)
+
+- `docker-compose.keyserver.yml` (included by `docker-compose.yml`,
+  `docker-compose.3node.yml`, `docker-compose.3node-tls.yml`): three
+  keyservers on 9400 (gRPC) / 9401 (Raft), internal only, plus a one-shot
+  `keyserver-pki` container running `tests/e2e/gen-keyserver-pki.sh`
+  (CA, `ks-N` keyserver certificates, one `fabric` certificate per
+  node). Storage nodes depend on the keyservers being healthy, and their
+  healthcheck is now `/health` (200 only with a key), not a bound port.
+  `Dockerfile.server` ships both binaries.
+- **Found and fixed on the way:** Raft over TLS accepted only IP-literal
+  peer addresses (`kiseki-raft` `tcp_transport.rs`, four dial sites), so
+  any hostname peer list failed with "invalid Raft peer address": the
+  key group's in compose, and the existing `docker-compose.3node-tls.yml`
+  shard Raft (`kiseki-node1:9300`), which therefore cannot have formed a
+  group under TLS. IPv6 peers were broken the same way. Now
+  `tls_server_name`: IP literal → IP SAN, else DNS SAN; unit-tested.
+- Docs: `docs/api/environment.md` (node and keyserver variables, examples),
+  `docs/admin/deployment.md` (services, ports 9400/9401, `/health`),
+  `/health` meaning in `troubleshooting.md`, `dashboard.md`, the ADR-049
+  runbook.
+
+**Checks run:** a local three-member keyserver group with hostname peers
+(`localhost:1940N`), on certificates from `gen-keyserver-pki.sh`, plus a
+real `kiseki-server`: `/health` 200 after 2 s, S3 PUT/GET round trip.
+Before the transport fix the same run failed with "invalid Raft peer
+address" and the node stayed 503. `docker compose config` passes for all
+three files. `make` green: Tier 1 2,746 + 120, smoke 252.
+
+**Not run:** the compose stacks themselves. `docker compose build` fails
+in this environment before reaching Kiseki: `deb.debian.org` resolves to
+`0.0.0.0` inside the build (`apt-get` exit 100). Tier 3 stays unmeasured,
+as it has been since 2026-05-05.
 

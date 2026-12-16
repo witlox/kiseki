@@ -154,8 +154,8 @@ impl KeyserverFixture {
             .map_or_else(|_| Stdio::null(), Stdio::from),
             None => Stdio::null(),
         };
-        let mut child = Command::new(&binary)
-            .env_clear()
+        let mut cmd = Command::new(&binary);
+        cmd.env_clear()
             .env("KISEKI_KEYSERVER_NODE_ID", "1")
             .env("KISEKI_KEYSERVER_GRPC_ADDR", &self.addr)
             .env("KISEKI_DATA_DIR", d.join("data"))
@@ -164,8 +164,11 @@ impl KeyserverFixture {
             .env("KISEKI_KEY_PATH", d.join("keyserver.key"))
             .env("RUST_LOG", "warn")
             .stdout(Stdio::null())
-            .stderr(log)
-            .spawn()
+            .stderr(log);
+        // Tied to the test binary's lifetime like the server children
+        // (cucumber exits without running Drop on failure).
+        crate::steps::cluster_harness::install_pdeathsig(&mut cmd);
+        let mut child = crate::steps::cluster_harness::supervisor::spawn(cmd)
             .map_err(|e| format!("spawn {}: {e}", binary.display()))?;
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {

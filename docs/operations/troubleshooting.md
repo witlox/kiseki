@@ -29,8 +29,9 @@ and `/ui/*` routes instead (see
 ### Health endpoint
 
 ```bash
-# Liveness only: "OK" whenever the metrics HTTP server is up, or
-# connection refused. It does not check Raft, storage or keys.
+# "OK" (200) once the node holds its system master key from the
+# keyserver group; 503 "NOT READY" until then (GH #109: the node refuses
+# all data without it). It does not check Raft or storage.
 curl http://node1:9090/health
 ```
 
