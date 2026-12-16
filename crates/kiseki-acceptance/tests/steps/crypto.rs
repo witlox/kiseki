@@ -1535,6 +1535,175 @@ async fn when_storage_node_restarts_without_epoch_checks(w: &mut KisekiWorld) {
         .expect("restart kiseki-server");
 }
 
+// --- I-K6 across nodes (GH #358) ---
+//
+// A dedicated 3-node cluster (its keyserver is rotated, which no shared
+// cluster's scenarios expect). The node that accepted each PUT sealed it;
+// every other node must open it. State rides in
+// `w.cluster.name_index_state`: `ik6x-writer` is the writing node's id.
+
+fn ik6x_guard(w: &KisekiWorld) -> &crate::steps::cluster_harness::ClusterHarness {
+    w.cluster
+        .cluster_guard
+        .as_ref()
+        .expect("no cluster: the Given must run first")
+}
+
+async fn ik6x_gauge(node: &crate::steps::cluster_harness::NodeHandle, name: &str) -> Option<i64> {
+    let text = node
+        .http
+        .get(node.admin_url("metrics"))
+        .send()
+        .await
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+    text.lines()
+        .find(|l| l.starts_with(name) && l[name.len()..].starts_with(' '))
+        .and_then(|l| l.rsplit(' ').next())
+        .and_then(|v| v.parse::<f64>().ok())
+        .map(|v| v as i64)
+}
+
+#[given("a 3-node kiseki cluster whose nodes check their master key epochs every second")]
+async fn given_epoch_watch_cluster(w: &mut KisekiWorld) {
+    let arc = crate::steps::cluster_harness::acquire_cluster_3_epoch_watch()
+        .await
+        .expect("failed to start the 3-node epoch-watch cluster");
+    let guard = arc.lock_owned().await;
+    assert!(
+        guard.leader_id().await.is_some(),
+        "the epoch-watch cluster has no elected leader"
+    );
+    w.cluster.cluster_guard = Some(guard);
+}
+
+#[when(regex = r#"^the shard leader stores the object "([^"]+)"$"#)]
+async fn when_leader_stores_object(w: &mut KisekiWorld, name: String) {
+    let guard = ik6x_guard(w);
+    let body = ik6_body(&name);
+    // Leader-aware: a follower may answer "leader unavailable" rather
+    // than forward; retry on the leader it names.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut node_id = guard.leader_id().await.unwrap_or(1);
+    loop {
+        let node = guard.node(node_id);
+        let url = format!("{}/default/ik6-{name}.bin", node.s3_base);
+        let resp = node.http.put(&url).body(body.clone()).send().await;
+        if matches!(&resp, Ok(r) if r.status().is_success()) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "S3 PUT {name} did not succeed within 30s: {resp:?}"
+        );
+        node_id = guard.leader_id().await.unwrap_or(1);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let writer = node_id.to_string();
+    if let Some(prev) = w.cluster.name_index_state.get("ik6x-writer") {
+        assert_eq!(
+            prev, &writer,
+            "leadership moved between PUTs; the scenario needs one writer"
+        );
+    }
+    w.cluster
+        .name_index_state
+        .insert("ik6x-writer".into(), writer);
+}
+
+#[when("the system master key is rotated on the cluster's keyserver")]
+async fn when_rotate_cluster_system_key(w: &mut KisekiWorld) {
+    let new_epoch = ik6x_guard(w)
+        .keyserver()
+        .rotate_system_key()
+        .await
+        .expect("RotateSystemKey");
+    w.cluster
+        .name_index_state
+        .insert("ik6x-epoch".into(), new_epoch.to_string());
+}
+
+#[then(
+    regex = r"^within (\d+) seconds every node seals under the new epoch and holds (\d+) epochs$"
+)]
+async fn then_every_node_takes_epoch(w: &mut KisekiWorld, secs: u64, held: i64) {
+    let want: i64 = w
+        .cluster
+        .name_index_state
+        .get("ik6x-epoch")
+        .expect("no rotation recorded")
+        .parse()
+        .expect("epoch");
+    let guard = ik6x_guard(w);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    for node in guard.nodes() {
+        loop {
+            let epoch = ik6x_gauge(node, "kiseki_master_key_epoch").await;
+            let n = ik6x_gauge(node, "kiseki_master_key_epochs_held").await;
+            if epoch == Some(want) && n == Some(held) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "I-K6: node-{} has (epoch, held) = ({epoch:?}, {n:?}), want ({want}, {held})",
+                node.node_id
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+}
+
+#[then(regex = r"^within (\d+) seconds every other node reads all three objects intact$")]
+async fn then_other_nodes_read_objects(w: &mut KisekiWorld, secs: u64) {
+    let writer: u64 = w
+        .cluster
+        .name_index_state
+        .get("ik6x-writer")
+        .expect("no PUT recorded")
+        .parse()
+        .expect("node id");
+    let guard = ik6x_guard(w);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let mut readers = 0;
+    for node in guard.nodes().filter(|n| n.node_id != writer) {
+        readers += 1;
+        for name in ["cross-before", "cross-after", "inline-cross-after"] {
+            let url = format!("{}/default/ik6-{name}.bin", node.s3_base);
+            let want = ik6_body(name);
+            // The name arrives through this node's hydrator; give it time,
+            // bounded. A wrong body is never retried.
+            loop {
+                let resp = node.http.get(&url).send().await;
+                match resp {
+                    Ok(r) if r.status().is_success() => {
+                        let got = r.bytes().await.expect("GET body");
+                        assert!(
+                            got.as_ref() == want.as_slice(),
+                            "I-K6: node-{} read {name} back changed ({} bytes, want {})",
+                            node.node_id,
+                            got.len(),
+                            want.len()
+                        );
+                        break;
+                    }
+                    other => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "I-K6: node-{} cannot read {name} sealed by node-{writer}: {:?}",
+                            node.node_id,
+                            other.map(|r| r.status())
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    }
+                }
+            }
+        }
+    }
+    assert!(readers >= 2, "a 3-node cluster has two non-writing nodes");
+}
+
 // === I-K2: no plaintext crosses a component boundary (Phase 24) ===
 //
 // A dedicated 3-node cluster whose Raft and fabric hops all pass through a

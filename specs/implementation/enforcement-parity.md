@@ -5299,9 +5299,7 @@ until explicit cutover". Checked against the code:
   Recorded in `docs/admin/key-management.md`; filed as #367.
 - **Still owed:**
   - retiring an epoch (#365);
-  - the issue's multi-node test, node A reading a chunk node B sealed
-    after the rotation. The mechanism is the same as single-node, but it
-    is not run.
+  - ~~the issue's multi-node test~~, done 2026-12-16: see the next entry.
 
 ### Step 6: #366 fixed, three single-node durability defects (2026-12-16)
 
@@ -5351,6 +5349,32 @@ Checks run:
 Not established: whether the multi-node path loses anything the same way.
 Its Raft log stores whole commands, so (3) should not apply there; that
 was not tested.
+
+### Step 6: #358's cross-node test (2026-12-16)
+
+New scenario in `key-management.feature`, tagged `@lemma:I-K6`: "Every
+node takes a master-key rotation and opens what another node sealed". It
+runs on a dedicated 3-node cluster (`acquire_cluster_3_epoch_watch`,
+epoch checks every second), because it rotates the cluster's keyserver.
+- The shard leader stores one object, the keyserver rotates, and every
+  node must reach the new epoch holding 2 epochs within 10 s.
+- The leader then stores a chunk-size and an inline-size object.
+- Both other nodes must read all three objects intact within 20 s: the
+  chunk through the fabric, the inline envelope through the Raft apply,
+  and the names through each follower's hydrator.
+
+Checks run:
+- Green (11/11 steps), twice.
+- A mutant in which `master_key_for` ignores the envelope's epoch and
+  opens with the current key was killed: "node-2 cannot read
+  cross-before sealed by node-1: Ok(500)".
+- `verification/mutants/I-K6.patch` (boot keeps only the current epoch)
+  does not bear on this scenario, which has no restart; the single-node
+  scenario still kills it.
+
+Not run: a delta *authored* on a follower. Writes go through the shard
+leader, so "a delta written on B hydrates on A" is covered with B as the
+leader only.
 
 ### Step 0: #361's in-band port holder identified (2026-12-16)
 

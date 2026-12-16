@@ -483,6 +483,12 @@ impl ClusterHarness {
     }
 
     /// Borrow a node by id (panics if unknown — scenarios pass ids 1..=3).
+    /// The keyserver every node of this cluster fetches its system master
+    /// keys from (GH #109, #358).
+    pub fn keyserver(&self) -> &crate::steps::keyserver_fixture::KeyserverFixture {
+        &self.keyserver
+    }
+
     pub fn node(&self, id: u64) -> &NodeHandle {
         self.nodes
             .get(&id)
@@ -705,6 +711,22 @@ pub async fn acquire_cluster_3_audit_xread() -> Result<Arc<Mutex<ClusterHarness>
         ClusterHarness::start_with_env(
             NODE_COUNT_3,
             vec![("KISEKI_AUDIT_CROSS_TENANT_READ".to_owned(), "1".to_owned())],
+        )
+    })
+    .await
+}
+
+static CLUSTER_3_EPOCH_WATCH: ClusterCell = OnceCell::const_new();
+
+/// Acquire a 3-node cluster whose nodes check their master-key epochs
+/// every second (GH #358). Distinct singleton because its scenario
+/// rotates the keyserver's system master key, which no other scenario
+/// on a shared cluster expects.
+pub async fn acquire_cluster_3_epoch_watch() -> Result<Arc<Mutex<ClusterHarness>>, String> {
+    acquire_cached(&CLUSTER_3_EPOCH_WATCH, "3-node epoch watch", || {
+        ClusterHarness::start_with_env(
+            NODE_COUNT_3,
+            vec![("KISEKI_MASTER_KEY_POLL_SECS".to_owned(), "1".to_owned())],
         )
     })
     .await

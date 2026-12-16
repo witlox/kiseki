@@ -86,6 +86,23 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
     Then within 10 seconds the node seals under the new epoch and holds 2 epochs
     And both objects read back intact
 
+  # GH #358, the cross-node half. The shard leader seals; every other node
+  # must open what it sealed, under the old epoch and the new one. The
+  # chunk-size object reaches followers over the chunk fabric, the
+  # inline-size one inside the Create delta (its Raft apply writes the
+  # envelope), and both names arrive through the follower's hydrator. A
+  # follower that never takes the new epoch cannot open the objects
+  # sealed after the rotation.
+  @integration @lemma:I-K6
+  Scenario: Every node takes a master-key rotation and opens what another node sealed (I-K6)
+    Given a 3-node kiseki cluster whose nodes check their master key epochs every second
+    When the shard leader stores the object "cross-before"
+    And the system master key is rotated on the cluster's keyserver
+    Then within 10 seconds every node seals under the new epoch and holds 2 epochs
+    When the shard leader stores the object "cross-after"
+    And the shard leader stores the object "inline-cross-after"
+    Then within 20 seconds every other node reads all three objects intact
+
   # --- Crypto-shred ---
 
   @library
