@@ -20,61 +20,10 @@ use std::time::Duration;
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_keymanager::epoch::KeyManagerOps;
 use kiseki_keymanager::node_identity::TestIdentitySource;
-use kiseki_keymanager::{KeyGroupStorage, KeyGroupTls, KeyManagerError, OpenRaftKeyStore};
-use kiseki_transport::config::TlsConfig;
-use rcgen::{CertificateParams, Issuer, KeyPair};
+use kiseki_keymanager::{KeyGroupStorage, KeyManagerError, OpenRaftKeyStore};
 
-/// A test cluster CA: its PEM and the issuer that signs member certs.
-struct TestCa {
-    pem: String,
-    issuer: Issuer<'static, KeyPair>,
-}
-
-fn test_ca(name: &str) -> TestCa {
-    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
-    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    params
-        .distinguished_name
-        .push(rcgen::DnType::CommonName, name);
-    let key = KeyPair::generate().unwrap();
-    let cert = params.self_signed(&key).unwrap();
-    TestCa {
-        pem: cert.pem(),
-        issuer: Issuer::new(params, key),
-    }
-}
-
-/// mTLS for one member: a 127.0.0.1 certificate signed by `signer`,
-/// trusting `trust` as the cluster CA.
-fn member_tls(signer: &TestCa, trust: &TestCa, cn: &str) -> KeyGroupTls {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
-    params
-        .distinguished_name
-        .push(rcgen::DnType::CommonName, cn);
-    params
-        .subject_alt_names
-        .push(rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap()));
-    let key = KeyPair::generate().unwrap();
-    let cert = params.signed_by(&key, &signer.issuer).unwrap();
-    let (cert_pem, key_pem) = (cert.pem(), key.serialize_pem());
-    let (client, _) = TlsConfig::client_config(
-        trust.pem.as_bytes(),
-        cert_pem.as_bytes(),
-        key_pem.as_bytes(),
-    )
-    .unwrap();
-    let server = TlsConfig::server_config(
-        trust.pem.as_bytes(),
-        cert_pem.as_bytes(),
-        key_pem.as_bytes(),
-    )
-    .unwrap();
-    KeyGroupTls {
-        client: std::sync::Arc::new(client),
-        server: std::sync::Arc::new(server),
-    }
-}
+mod common;
+use common::{member_tls, test_ca};
 
 /// Every regular file under `dir`, recursively.
 fn files_under(dir: &Path) -> Vec<std::path::PathBuf> {

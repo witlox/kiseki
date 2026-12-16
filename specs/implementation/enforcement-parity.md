@@ -5099,3 +5099,6 @@ node-10 of the 20-node cluster (383/384 again, same failure):
   three members, and runs over mTLS only. Details and the two items owed
   (CA-only admission, leader-only writes) are in the #109 escalation.
   `make` green: Tier 1 2,735 + 120, smoke 251.
+- **#109 phase 2 done (2026-12-16):** `kiseki-keyserver` binary in
+  `kiseki-keymanager`, mTLS-only gRPC, tested as a process. `make` green:
+  Tier 1 2,739 + 120, smoke 251.

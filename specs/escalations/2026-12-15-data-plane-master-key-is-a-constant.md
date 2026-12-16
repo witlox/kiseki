@@ -149,3 +149,22 @@ Owed, found in phase 1:
   `Unavailable`; the keyserver's admin path must forward or redirect.
 - The storage nodes' own shard-log Raft is still plaintext; that is the
   transport escalation's, not this one's.
+
+## Phase 2: the `kiseki-keyserver` binary (2026-12-16)
+
+`crates/kiseki-keymanager/src/bin/kiseki-keyserver.rs` over
+`src/keyserver.rs`. Config from the environment (table in the module
+docs): node id, `id=host:port` peers, gRPC address (default 9400), data
+dir, cluster CA, certificate and key are all required except peers
+(single member) and the address. It joins the key group (sealed log,
+mTLS Raft), waits for the current epoch, then serves
+`KeyManagerService` over mTLS with a required client certificate. No
+plaintext or in-memory mode.
+
+Tested as a process (`tests/keyserver_binary.rs`): serves
+`CurrentEpoch` and `RotateSystemKey` over mTLS; refuses a client
+without a certificate and a plaintext client (falsified by dropping the
+client CA, which let the anonymous client through); exits non-zero
+without TLS material; restarted on the same data dir it still serves
+epoch 2. `FetchMasterKey` still returns no key material: delivery is
+phase 3. Operator docs and the port map are phase 5.
