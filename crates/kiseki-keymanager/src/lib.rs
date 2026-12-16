@@ -22,6 +22,7 @@ pub mod health;
 pub mod instrumented;
 pub mod internal_provider;
 pub mod keyserver;
+pub mod keyserver_client;
 pub mod metrics;
 pub mod node_identity;
 pub mod persistent_store;

@@ -27,6 +27,9 @@ zeroize = { workspace = true }
 aws-lc-rs = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
+tokio-rustls = { workspace = true }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower = { version = "0.5", features = ["util"] }
 futures = "0.3"
 kiseki-proto = { workspace = true }
 kiseki-raft = { workspace = true }

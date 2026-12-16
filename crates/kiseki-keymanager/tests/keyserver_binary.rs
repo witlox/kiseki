@@ -15,6 +15,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use kiseki_keymanager::keyserver_client::{fetch_current_master_key, KeyserverClientConfig};
 use kiseki_proto::v1::key_manager_service_client::KeyManagerServiceClient;
 use kiseki_proto::v1::{
     CurrentEpochRequest, FetchMasterKeyRequest, KeyEpoch, RotateSystemKeyRequest,
@@ -274,4 +275,77 @@ fn keyserver_refuses_a_certificate_without_the_keyserver_role() {
     let env = tls_env(dir.path(), &ca, &cert, &key);
     let ks = spawn(&dir.path().join("data"), free_port(), &env);
     exits_nonzero(ks, "with a storage-node certificate");
+}
+
+fn client_cfg(
+    dir: &Path,
+    ca: &TestCa,
+    port: u16,
+    id: &str,
+    role: Option<&str>,
+) -> KeyserverClientConfig {
+    let (cert, key) = role_cert(ca, id, role);
+    let (c, k) = (dir.join(format!("{id}.pem")), dir.join(format!("{id}.key")));
+    std::fs::write(&c, cert).unwrap();
+    std::fs::write(&k, key).unwrap();
+    std::fs::write(dir.join("client-ca.pem"), &ca.pem).unwrap();
+    KeyserverClientConfig {
+        addrs: vec![format!("127.0.0.1:{port}")],
+        ca_path: dir.join("client-ca.pem"),
+        cert_path: c,
+        key_path: k,
+    }
+}
+
+/// The storage-node client gets the key the keyserver delivers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_client_fetches_the_current_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = test_ca("kiseki test cluster CA");
+    let (cert, key) = member_cert(&ca, "ks-1");
+    let env = tls_env(dir.path(), &ca, &cert, &key);
+    let port = free_port();
+    let _ks = spawn(&dir.path().join("data"), port, &env);
+    let mut node = node_client(&ca, port).await;
+    let expected = node.fetch_master_key(fetch(1)).await.unwrap().into_inner();
+
+    let cfg = client_cfg(dir.path(), &ca, port, "node-9", Some(ROLE_FABRIC));
+    let got = fetch_current_master_key(&cfg).await.unwrap();
+    assert_eq!(got.epoch.0, 1);
+    assert_eq!(got.material().as_slice(), expected.key_material.as_slice());
+}
+
+/// A server whose certificate is a storage node's, not a keyserver's, is
+/// refused even though the cluster CA signed it and it serves keys.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_client_refuses_a_server_that_is_not_a_keyserver() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let ca = test_ca("kiseki test cluster CA");
+    let impostor = std::sync::Arc::new(
+        kiseki_keymanager::OpenRaftKeyStore::new(1, &std::collections::BTreeMap::new(), None, None)
+            .await
+            .unwrap(),
+    );
+    let (cert, key) = role_cert(&ca, "node-2", Some(ROLE_FABRIC));
+    let port = free_port();
+    let tls = tonic::transport::ServerTlsConfig::new()
+        .identity(Identity::from_pem(&cert, &key))
+        .client_ca_root(Certificate::from_pem(&ca.pem));
+    let server = tonic::transport::Server::builder()
+        .tls_config(tls)
+        .unwrap()
+        .add_service(
+            kiseki_proto::v1::key_manager_service_server::KeyManagerServiceServer::new(
+                kiseki_keymanager::grpc::KeyManagerGrpc::delivering(impostor),
+            ),
+        )
+        .serve(format!("127.0.0.1:{port}").parse().unwrap());
+    let handle = tokio::spawn(server);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let cfg = client_cfg(dir.path(), &ca, port, "node-9", Some(ROLE_FABRIC));
+    let r = fetch_current_master_key(&cfg).await;
+    handle.abort();
+    assert!(r.is_err(), "the client accepted a key from a non-keyserver");
 }

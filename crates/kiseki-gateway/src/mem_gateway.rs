@@ -291,12 +291,17 @@ pub struct InMemoryGateway {
     >,
     chunks: Arc<dyn AsyncChunkOps>,
     aead: Aead,
-    master_key: SystemMasterKey,
+    /// The system master key, installed when the node obtains it from
+    /// the keyserver (GH #109). Empty until then: every seal and open
+    /// refuses with [`GatewayError::ServiceUnavailable`] rather than
+    /// use a stand-in key.
+    master_key: arc_swap::ArcSwapOption<SystemMasterKey>,
     dedup_policy: DedupPolicy,
     // Secret per-tenant dedup HMAC key (ADR-044). Held in `Zeroizing`
     // so it is scrubbed from memory on drop — it derives from the system
     // master key and gates content-confirmation, so it is key material.
-    tenant_hmac_key: Option<zeroize::Zeroizing<Vec<u8>>>,
+    // Installed with the master key (GH #109).
+    tenant_hmac_key: arc_swap::ArcSwapOption<zeroize::Zeroizing<Vec<u8>>>,
     /// #111: re-issues a write to the shard leader when this node is a
     /// follower for the target shard (`ForwardToLeader`). When wired,
     /// distributed-multi-shard writes commit for every ingress (S3 / NFS
@@ -702,6 +707,16 @@ impl InMemoryGateway {
         chunks: Arc<dyn AsyncChunkOps>,
         master_key: SystemMasterKey,
     ) -> Self {
+        let gw = Self::new_keyless(compositions, chunks);
+        gw.master_key.store(Some(Arc::new(master_key)));
+        gw
+    }
+
+    /// A gateway with no system master key yet (GH #109). Reads and
+    /// writes refuse with [`GatewayError::ServiceUnavailable`] until
+    /// [`Self::install_master_key`] is called.
+    #[must_use]
+    pub fn new_keyless(compositions: CompositionStore, chunks: Arc<dyn AsyncChunkOps>) -> Self {
         // Prime the lock-free namespace_meta cache from whatever's
         // already in the store. add_namespace was historically the
         // only path that populated this cache, so a gateway built
@@ -729,9 +744,9 @@ impl InMemoryGateway {
             compositions,
             chunks,
             aead: Aead::new(),
-            master_key,
+            master_key: arc_swap::ArcSwapOption::empty(),
             dedup_policy: DedupPolicy::CrossTenant,
-            tenant_hmac_key: None,
+            tenant_hmac_key: arc_swap::ArcSwapOption::empty(),
             forwarder: None,
             view_store: None,
             requests_total: AtomicU64::new(0),
@@ -1235,14 +1250,16 @@ impl InMemoryGateway {
         part_number: u32,
         data: &[u8],
     ) -> Result<kiseki_common::ids::ChunkId, GatewayError> {
+        let master_key = self.master_key()?;
+        let hmac_key = self.tenant_hmac_key.load_full();
         let chunk_id = kiseki_crypto::chunk_id::derive_chunk_id(
             data,
             self.dedup_policy,
-            self.tenant_hmac_key.as_ref().map(|k| k.as_slice()),
+            hmac_key.as_ref().map(|k| k.as_slice()),
         )
         .map_err(|e| GatewayError::Upstream(e.to_string()))?;
 
-        let env = envelope::seal_envelope(&self.aead, &self.master_key, &chunk_id, data)
+        let env = envelope::seal_envelope(&self.aead, &master_key, &chunk_id, data)
             .map_err(|e| GatewayError::Upstream(e.to_string()))?;
 
         let size = data.len() as u64;
@@ -1495,12 +1512,46 @@ impl InMemoryGateway {
     ///
     /// `TenantIsolated` requires a tenant HMAC key for chunk ID derivation.
     #[must_use]
-    pub fn with_dedup_policy(mut self, policy: DedupPolicy, hmac_key: Option<Vec<u8>>) -> Self {
-        self.dedup_policy = policy;
+    pub fn with_dedup_policy(self, policy: DedupPolicy, hmac_key: Option<Vec<u8>>) -> Self {
+        let mut gw = self;
+        gw.dedup_policy = policy;
         // Wrap in Zeroizing: the buffer the caller passes becomes the
         // gateway-resident key and is scrubbed on drop.
-        self.tenant_hmac_key = hmac_key.map(zeroize::Zeroizing::new);
-        self
+        gw.tenant_hmac_key
+            .store(hmac_key.map(|k| Arc::new(zeroize::Zeroizing::new(k))));
+        gw
+    }
+
+    /// Install (or replace, on rotation) the system master key and, for
+    /// `TenantIsolated` dedup, the tenant HMAC key derived from it
+    /// (GH #109). Until the first call every seal and open refuses.
+    pub fn install_master_key(
+        &self,
+        master_key: SystemMasterKey,
+        tenant_hmac_key: Option<Vec<u8>>,
+    ) {
+        if let Some(k) = tenant_hmac_key {
+            self.tenant_hmac_key
+                .store(Some(Arc::new(zeroize::Zeroizing::new(k))));
+        }
+        self.master_key.store(Some(Arc::new(master_key)));
+    }
+
+    /// Whether the system master key is installed (GH #109 readiness).
+    #[must_use]
+    pub fn has_master_key(&self) -> bool {
+        self.master_key.load().is_some()
+    }
+
+    /// The installed master key, or the typed refusal.
+    fn master_key(&self) -> Result<Arc<SystemMasterKey>, GatewayError> {
+        self.master_key.load_full().ok_or_else(|| {
+            GatewayError::ServiceUnavailable(
+                "this node has not yet obtained the system master key from the keyserver \
+                 (GH #109); retry"
+                    .into(),
+            )
+        })
     }
 
     /// Configure cluster placement for fresh chunks (Phase 16b step 2).
@@ -2104,8 +2155,8 @@ impl GatewayOps for InMemoryGateway {
             self.observe_get_phase("chunk_fetch", chunk_fetch_started.elapsed());
 
             let decrypt_started = std::time::Instant::now();
-            let decrypted =
-                envelope::open_envelope(&self.aead, &self.master_key, &env).map_err(|e| {
+            let decrypted = envelope::open_envelope(&self.aead, &*self.master_key()?, &env)
+                .map_err(|e| {
                     tracing::warn!(?chunk_id, error = %e, "gateway read: open_envelope failed");
                     GatewayError::Upstream(e.to_string())
                 })?;
@@ -2863,6 +2914,9 @@ impl InMemoryGateway {
         // any replica resolves the bytes from its local small store.
         let mut inline_payloads_for_delta: Vec<(kiseki_common::ids::ChunkId, Vec<u8>)> = Vec::new();
 
+        // GH #109: no key, no write — inline pieces included.
+        let master_key = self.master_key()?;
+        let hmac_key = self.tenant_hmac_key.load_full();
         for piece in raw_pieces {
             // ADR-047 hot-path timer (per-piece chunk-id derivation —
             // HMAC-SHA256, ~100 µs/64 KiB localhost). Guard form emits
@@ -2875,7 +2929,7 @@ impl InMemoryGateway {
                 derive_chunk_id(
                     piece,
                     self.dedup_policy,
-                    self.tenant_hmac_key.as_ref().map(|k| k.as_slice()),
+                    hmac_key.as_ref().map(|k| k.as_slice()),
                 )
                 .map_err(|e| {
                     tracing::warn!(error = %e, "gateway write: derive_chunk_id failed");
@@ -2936,11 +2990,12 @@ impl InMemoryGateway {
             // seal + write_chunk path.
 
             let encrypt_started = std::time::Instant::now();
-            let env = envelope::seal_envelope(&self.aead, &self.master_key, &chunk_id, piece)
-                .map_err(|e| {
+            let env = envelope::seal_envelope(&self.aead, &master_key, &chunk_id, piece).map_err(
+                |e| {
                     tracing::warn!(?chunk_id, error = %e, "gateway write: seal_envelope failed");
                     GatewayError::Upstream(e.to_string())
-                })?;
+                },
+            )?;
             self.observe_put_phase("encrypt", encrypt_started.elapsed());
             let ciphertext_len = env.ciphertext.len() as u64;
 
@@ -4192,6 +4247,68 @@ mod chunking_tests {
              is on the gateway read path; if it passes the floor must \
              be upstream (chunk-cluster fabric or NFS dispatch).",
         );
+    }
+
+    fn put_req(tenant: OrgId, namespace: NamespaceId, data: Vec<u8>) -> WriteRequest {
+        WriteRequest {
+            tenant_id: tenant,
+            namespace_id: namespace,
+            data,
+            name: None,
+            conditional: None,
+            workflow_ref: None,
+            idempotency_key: None,
+            forwarded_from_node: None,
+            comp_id_override: None,
+            tier: None,
+            surface: WriteSurface::S3,
+            base_composition_id: None,
+            base_bytes: 0,
+        }
+    }
+
+    /// GH #109 — a gateway without the system master key refuses writes
+    /// (inline and chunked) with the typed `ServiceUnavailable`, and
+    /// serves once the key is installed. No stand-in key is ever used.
+    #[tokio::test]
+    async fn keyless_gateway_refuses_until_the_master_key_is_installed() {
+        let tenant = OrgId(uuid::Uuid::from_u128(920));
+        let namespace = NamespaceId(uuid::Uuid::from_u128(921));
+        let gw = InMemoryGateway::new_keyless(
+            CompositionStore::new(),
+            kiseki_chunk::arc_async(ChunkStore::new()),
+        );
+        gw.ensure_namespace_exists(tenant, namespace).await.unwrap();
+        assert!(!gw.has_master_key());
+        for size in [16usize, 2 * 1024 * 1024] {
+            let err = gw
+                .write(put_req(tenant, namespace, vec![7u8; size]))
+                .await
+                .expect_err("a keyless gateway accepted a write");
+            assert!(
+                matches!(err, GatewayError::ServiceUnavailable(_)),
+                "{size}-byte write: expected ServiceUnavailable, got {err:?}"
+            );
+        }
+
+        gw.install_master_key(SystemMasterKey::new([0xCD; 32], KeyEpoch(1)), None);
+        assert!(gw.has_master_key());
+        let data = vec![9u8; 2 * 1024 * 1024];
+        let resp = gw
+            .write(put_req(tenant, namespace, data.clone()))
+            .await
+            .unwrap();
+        let read = gw
+            .read(crate::ops::ReadRequest {
+                tenant_id: tenant,
+                namespace_id: namespace,
+                composition_id: resp.composition_id,
+                offset: 0,
+                length: data.len() as u64,
+            })
+            .await
+            .unwrap();
+        assert_eq!(read.data, data);
     }
 
     /// A multi-chunk composition must round-trip through `read` with
