@@ -194,7 +194,9 @@ pub fn tenant_dedup_key(root: &TenantRoot) -> Zeroizing<[u8; 32]> {
 /// AAD label for an object secret wrapped under a tenant KEK.
 const WRAP_AAD_LABEL: &[u8] = b"kiseki 2026-12-16 object-secret wrap v1/";
 /// Wrapped layout: KEK epoch (8, LE) ‖ nonce (12) ‖ ciphertext (32) ‖ tag (16).
-const WRAPPED_LEN: usize = 8 + crate::aead::GCM_NONCE_LEN + 32 + GCM_TAG_LEN;
+/// Length of a wrapped object secret.
+pub const WRAPPED_SECRET_LEN: usize = 8 + crate::aead::GCM_NONCE_LEN + 32 + GCM_TAG_LEN;
+const WRAPPED_LEN: usize = WRAPPED_SECRET_LEN;
 
 fn wrap_aad(object_id: &[u8]) -> Vec<u8> {
     let mut aad = Vec::with_capacity(WRAP_AAD_LABEL.len() + object_id.len());

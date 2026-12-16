@@ -24,6 +24,7 @@
 
 pub mod aead;
 pub mod chunk_id;
+pub mod delta_payload;
 pub mod envelope;
 pub mod error;
 pub mod hkdf;
