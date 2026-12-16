@@ -5043,3 +5043,30 @@ node-10 of the 20-node cluster (383/384 again, same failure):
 - #109 is not started: its key sourcing is in `runtime.rs` (`:2221`,
   `:2902`, `:2998` at HEAD), which holds the owner's uncommitted GH #192
   work. Needs the owner.
+
+### Step 0: Tier 2 run 8 (2026-12-16, `d8d01ee7` + owner WIP)
+
+- **Red, 385/386.** Tier 1 2,729 + 120, smoke 251/251, slow units 16/16,
+  TLS 3/3 passed. The 20-node start passed (third run in a row), and so did
+  D-6, throughput scaling and the new I-C2, merge and drain scenarios.
+- **The one failure: GH #99** ("every shard of that namespace elects a raft
+  leader … within 20s"): 2 of 6 shards had no leader in node-1's view at
+  the deadline. Passed in runs 5 and 7. Node logs (`run8/logs`) show:
+  - all six shards were registered on all three nodes, but one after
+    another over 11 s (07:15:54 to 07:16:05);
+  - **both shards were initialized by their assigned leader**, so the
+    step's panic text ("the assigned leader never called
+    initialize_membership") is wrong for this run: it asserts a cause the
+    step never checks;
+  - `655b4055` was initialized 10 s after it was registered, and its first
+    leader-side commit (`SetShardConfig`) came at 07:17:03; `a7bf3055`'s
+    at 07:16:14.
+  - **Not checked:** why the per-shard initialization lags registration
+    by up to 10 s, and whether node-1 lagged the leader in learning it.
+- **Evidence caveat, all runs 5–8 and every scenario and mutant run on
+  2026-12-15/16:** servers were built from the working tree, which holds
+  the owner's uncommitted `runtime.rs` / `cluster_control/store.rs`
+  change (a post-attach hydrator drain, GH #192, issue closed 2026-06-10).
+  It compiles against HEAD and touches the boot path, not these
+  scenarios' steps, but no run measured HEAD alone. Owner asked
+  (2026-12-16) whether to commit, stash or drop it.
