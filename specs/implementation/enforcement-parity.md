@@ -5107,3 +5107,7 @@ node-10 of the 20-node cluster (383/384 again, same failure):
   the group's Raft; log sealing and no-snapshot written down). Role
   checks in `kiseki-transport` `roles.rs`; two mutants killed. `make`
   green: Tier 1 2,742 + 120, smoke 251.
+- **Owner decision (2026-12-16), #109 phase 4:** storage nodes use a
+  separate keyserver-client certificate (`KISEKI_KEYSERVER_*`, falling
+  back to the node TLS files); test clusters get one per node plus a real
+  keyserver, data plane unchanged.

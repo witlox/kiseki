@@ -210,3 +210,10 @@ default compose run plaintext with no node certificate
 (`ClusterHarness::start_mtls` and `docker-compose.3node-tls.yml` are the
 exceptions). "One keyserver per BDD cluster" therefore also means a
 certificate for every test node. Put to the owner before phase 4.
+
+**Decided (owner, 2026-12-16): a separate keyserver-client certificate.**
+Storage nodes authenticate to the keyserver with
+`KISEKI_KEYSERVER_CA_PATH` / `_CERT_PATH` / `_KEY_PATH`, falling back to
+the node's own TLS files (production needs nothing extra). Test harnesses
+issue one `fabric` certificate per node and run one real keyserver per
+cluster; the data plane of plaintext test clusters stays plaintext.
