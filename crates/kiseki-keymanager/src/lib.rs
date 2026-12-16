@@ -48,6 +48,6 @@ pub use internal_provider::InternalProvider;
 pub use metrics::KeyManagerMetrics;
 pub use persistent_store::PersistentKeyStore;
 pub use provider::{KmsEpochId, KmsError, KmsHealth, TenantKmsProvider};
-pub use raft::OpenRaftKeyStore;
+pub use raft::{KeyGroupStorage, KeyGroupTls, OpenRaftKeyStore};
 pub use raft_store::RaftKeyStore;
 pub use store::MemKeyStore;

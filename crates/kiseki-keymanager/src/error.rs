@@ -21,6 +21,12 @@ pub enum KeyManagerError {
     /// Rotation in progress — only one rotation at a time.
     #[error("rotation already in progress")]
     RotationInProgress,
+
+    /// The key group was configured in a way it refuses to run, such
+    /// as a multi-member group without mTLS (GH #109). Retrying cannot
+    /// help; the configuration must change.
+    #[error("key manager misconfigured: {0}")]
+    Misconfigured(&'static str),
 }
 
 impl From<KeyManagerError> for KisekiError {
@@ -34,6 +40,9 @@ impl From<KeyManagerError> for KisekiError {
             ),
             KeyManagerError::KeyGenerationFailed => KisekiError::Permanent(
                 PermanentError::InvariantViolation("key generation failed".into()),
+            ),
+            KeyManagerError::Misconfigured(why) => KisekiError::Permanent(
+                PermanentError::InvariantViolation(format!("key manager misconfigured: {why}")),
             ),
         }
     }

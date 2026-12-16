@@ -5092,3 +5092,10 @@ node-10 of the 20-node cluster (383/384 again, same failure):
   ADR-007's `kiseki-keyserver`** (mTLS-only delivery to node
   certificates, a binary in `kiseki-keymanager`, no migration, one
   keyserver per test cluster). Phases in the #109 escalation.
+
+- **#109 phase 1 done (2026-12-16):** the key group's log is sealed at
+  rest per node, never snapshotted (an in-memory state machine plus log
+  purge would lose epochs, I-K21), forms and survives leader loss with
+  three members, and runs over mTLS only. Details and the two items owed
+  (CA-only admission, leader-only writes) are in the #109 escalation.
+  `make` green: Tier 1 2,735 + 120, smoke 251.

@@ -40,6 +40,7 @@ fn to_status(e: &KeyManagerError) -> Status {
         KeyManagerError::KeyGenerationFailed => Status::internal(e.to_string()),
         KeyManagerError::Unavailable => Status::unavailable(e.to_string()),
         KeyManagerError::RotationInProgress => Status::already_exists(e.to_string()),
+        KeyManagerError::Misconfigured(_) => Status::failed_precondition(e.to_string()),
     }
 }
 

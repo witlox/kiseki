@@ -83,6 +83,37 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
     postcard::from_bytes(payload).map_err(invalid_data)
 }
 
+/// First byte of a record written through a [`RecordSealer`]. Plain
+/// records start with [`RECORD_SCHEMA_VERSION`] (1), so the two shapes
+/// never collide.
+const SEALED_RECORD_TAG: u8 = 0xA5;
+
+/// Seals every record a [`FjallLogStore`] writes, log entries and meta
+/// alike, so nothing it persists is plaintext (GH #109: the system key
+/// manager's Raft log carries master keys; ADR-007 seals it at rest with
+/// a node-local key). `aad` binds a record to its keyspace and key, so a
+/// sealed record copied to another slot fails to open.
+pub trait RecordSealer: Send + Sync {
+    /// Seal `plaintext`; the output is opaque to the store.
+    ///
+    /// # Errors
+    /// Any failure to seal; the write is refused.
+    fn seal(&self, aad: &[u8], plaintext: &[u8]) -> io::Result<Vec<u8>>;
+    /// Reverse [`Self::seal`].
+    ///
+    /// # Errors
+    /// A record that fails authentication; the read is refused.
+    fn open(&self, aad: &[u8], sealed: &[u8]) -> io::Result<Vec<u8>>;
+}
+
+fn record_aad(keyspace: &str, key: &[u8]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(keyspace.len() + 1 + key.len());
+    aad.extend_from_slice(keyspace.as_bytes());
+    aad.push(0);
+    aad.extend_from_slice(key);
+    aad
+}
+
 /// Fjall-backed Raft log store.
 ///
 /// Thread-safe via fjall's internal locking — `Database` and
@@ -128,6 +159,10 @@ pub struct FjallLogStore {
     /// `None` is a no-op — tests and library users need not configure
     /// metrics. Set via [`Self::with_log_metrics`].
     log_metrics: Option<Arc<RaftLogMetrics>>,
+    /// When set, every record is sealed on write and must open on read;
+    /// a plain record is refused (fail closed). Set via
+    /// [`Self::with_sealer`].
+    sealer: Option<Arc<dyn RecordSealer>>,
 }
 
 fn io_err<E: std::fmt::Display>(e: E) -> io::Error {
@@ -159,7 +194,43 @@ impl FjallLogStore {
             coalescer: None,
             entries_since_barrier: Arc::new(AtomicU64::new(0)),
             log_metrics: None,
+            sealer: None,
         })
+    }
+
+    /// Seal every record this store writes (GH #109). A store opened
+    /// with a sealer refuses plain records, and one opened without a
+    /// sealer refuses sealed ones, so a key manager's log is never read
+    /// back unsealed by mistake.
+    #[must_use]
+    pub fn with_sealer(mut self, sealer: Arc<dyn RecordSealer>) -> Self {
+        self.sealer = Some(sealer);
+        self
+    }
+
+    fn encode_record<T: Serialize>(&self, aad: &[u8], value: &T) -> io::Result<Vec<u8>> {
+        let plain = encode(value)?;
+        let Some(sealer) = &self.sealer else {
+            return Ok(plain);
+        };
+        let ciphertext = sealer.seal(aad, &plain)?;
+        let mut out = Vec::with_capacity(1 + ciphertext.len());
+        out.push(SEALED_RECORD_TAG);
+        out.extend_from_slice(&ciphertext);
+        Ok(out)
+    }
+
+    fn decode_record<T: DeserializeOwned>(&self, aad: &[u8], bytes: &[u8]) -> io::Result<T> {
+        match (&self.sealer, bytes.split_first()) {
+            (Some(sealer), Some((&SEALED_RECORD_TAG, ciphertext))) => {
+                decode(&sealer.open(aad, ciphertext)?)
+            }
+            (Some(_), _) => Err(invalid_data("unsealed raft record in a sealed store")),
+            (None, Some((&SEALED_RECORD_TAG, _))) => Err(invalid_data(
+                "sealed raft record but the store has no sealer",
+            )),
+            (None, _) => decode(bytes),
+        }
     }
 
     /// Attach the #151/W6 barrier metrics. `None` (the default) keeps
@@ -289,7 +360,7 @@ impl FjallLogStore {
     /// `RaftLogStorage::append` is the production case) — that fold
     /// is one fsync per replication payload instead of N.
     pub fn append<T: Serialize>(&self, index: u64, entry: &T) -> io::Result<()> {
-        let bytes = encode(entry)?;
+        let bytes = self.encode_record(&record_aad(KS_LOG, &index.to_be_bytes()), entry)?;
         let mut batch = self.commit_batch();
         batch.insert(&self.log_ks, index.to_be_bytes().to_vec(), bytes);
         batch.commit().map_err(io_err)?;
@@ -322,7 +393,7 @@ impl FjallLogStore {
         let mut batch = self.commit_batch();
         let mut sizes = Vec::new();
         for (index, entry) in entries {
-            let bytes = encode(&entry)?;
+            let bytes = self.encode_record(&record_aad(KS_LOG, &index.to_be_bytes()), &entry)?;
             sizes.push((index, bytes.len()));
             batch.insert(&self.log_ks, index.to_be_bytes().to_vec(), bytes);
         }
@@ -341,7 +412,8 @@ impl FjallLogStore {
     pub fn get<T: DeserializeOwned>(&self, index: u64) -> io::Result<Option<T>> {
         match self.log_ks.get(index.to_be_bytes()).map_err(io_err)? {
             Some(slice) => {
-                let val: T = decode(slice.as_ref())?;
+                let val: T =
+                    self.decode_record(&record_aad(KS_LOG, &index.to_be_bytes()), slice.as_ref())?;
                 Ok(Some(val))
             }
             None => Ok(None),
@@ -362,7 +434,7 @@ impl FjallLogStore {
             let mut buf = [0u8; 8];
             buf.copy_from_slice(kbytes);
             let key = u64::from_be_bytes(buf);
-            let val: T = decode(v.as_ref())?;
+            let val: T = self.decode_record(&record_aad(KS_LOG, kbytes), v.as_ref())?;
             out.push((key, val));
         }
         Ok(out)
@@ -420,7 +492,7 @@ impl FjallLogStore {
                      frame cap (GH #255)",
                 );
             }
-            let val: T = decode(v.as_ref())?;
+            let val: T = self.decode_record(&record_aad(KS_LOG, kbytes), v.as_ref())?;
             used = used.saturating_add(size);
             out.push((key, val, size));
             if used > byte_budget {
@@ -481,7 +553,7 @@ impl FjallLogStore {
     /// — `save_vote` correctness depends on durability before the
     /// callback returns (Raft §5.4).
     pub fn set_meta<T: Serialize>(&self, key: &str, value: &T) -> io::Result<()> {
-        let bytes = encode(value)?;
+        let bytes = self.encode_record(&record_aad(KS_META, key.as_bytes()), value)?;
         let mut batch = self.commit_batch();
         batch.insert(&self.meta_ks, key.as_bytes().to_vec(), bytes);
         batch.commit().map_err(io_err)
@@ -491,7 +563,8 @@ impl FjallLogStore {
     pub fn get_meta<T: DeserializeOwned>(&self, key: &str) -> io::Result<Option<T>> {
         match self.meta_ks.get(key.as_bytes()).map_err(io_err)? {
             Some(slice) => {
-                let val: T = decode(slice.as_ref())?;
+                let val: T =
+                    self.decode_record(&record_aad(KS_META, key.as_bytes()), slice.as_ref())?;
                 Ok(Some(val))
             }
             None => Ok(None),
@@ -568,6 +641,84 @@ impl FjallLogStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Plumbing-only sealer: records its AAD and masks the payload, and
+    /// refuses to open under a different AAD. The real AEAD sealer
+    /// lives in `kiseki-keymanager` and is tested there.
+    struct MaskSealer;
+
+    impl RecordSealer for MaskSealer {
+        fn seal(&self, aad: &[u8], plaintext: &[u8]) -> io::Result<Vec<u8>> {
+            let mut out = u32::try_from(aad.len()).unwrap().to_be_bytes().to_vec();
+            out.extend_from_slice(aad);
+            out.extend(plaintext.iter().map(|b| b ^ 0x5A));
+            Ok(out)
+        }
+        fn open(&self, aad: &[u8], sealed: &[u8]) -> io::Result<Vec<u8>> {
+            let n = u32::from_be_bytes(sealed[..4].try_into().unwrap()) as usize;
+            if &sealed[4..4 + n] != aad {
+                return Err(invalid_data("aad mismatch"));
+            }
+            Ok(sealed[4 + n..].iter().map(|b| b ^ 0x5A).collect())
+        }
+    }
+
+    /// GH #109 — a sealed store round-trips log entries and meta, and
+    /// fails closed on every mismatch: a plain record in a sealed
+    /// store, a sealed record in a plain store, and a sealed record
+    /// moved to another index.
+    #[test]
+    fn sealed_store_round_trips_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        {
+            let store = FjallLogStore::open(&path)
+                .unwrap()
+                .with_sealer(Arc::new(MaskSealer));
+            store.append(1, &"secret-one").unwrap();
+            store
+                .append_batch([(2u64, "secret-two"), (3u64, "secret-three")])
+                .unwrap();
+            store.set_meta("vote", &7u64).unwrap();
+            assert_eq!(
+                store.get::<String>(1).unwrap().as_deref(),
+                Some("secret-one")
+            );
+            let all: Vec<(u64, String)> = store.range(1, 3).unwrap();
+            assert_eq!(all.len(), 3);
+            assert_eq!(
+                store.range_budgeted::<String>(1, 3, 1 << 20).unwrap().len(),
+                3
+            );
+            assert_eq!(store.get_meta::<u64>("vote").unwrap(), Some(7));
+
+            // Move record 1 into slot 4: the AAD names slot 1, so it
+            // must not open as entry 4.
+            let raw = store.log_ks.get(1u64.to_be_bytes()).unwrap().unwrap();
+            store
+                .log_ks
+                .insert(4u64.to_be_bytes(), raw.as_ref())
+                .unwrap();
+            assert!(store.get::<String>(4).is_err(), "a moved record opened");
+
+            // A plain record in a sealed store is refused.
+            store
+                .log_ks
+                .insert(5u64.to_be_bytes(), encode(&"plain").unwrap())
+                .unwrap();
+            assert!(
+                store.get::<String>(5).is_err(),
+                "a plain record was accepted"
+            );
+        }
+        // The same data dir opened without a sealer refuses sealed records.
+        let plain = FjallLogStore::open(&path).unwrap();
+        assert!(
+            plain.get::<String>(1).is_err(),
+            "a sealed record read as plain"
+        );
+        assert!(plain.get_meta::<u64>("vote").is_err());
+    }
 
     #[test]
     fn append_and_read() {

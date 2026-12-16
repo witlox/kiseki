@@ -94,6 +94,7 @@ No generic errors. No silent swallowing.
 | `KeyManagerUnavailable` | Retriable | Raft quorum lost | F-I1, I-K12 |
 | `EpochNotFound` | Permanent | Requested epoch doesn't exist | - |
 | `RotationInProgress` | Retriable | Key rotation not yet complete | I-K6 |
+| `Misconfigured` | Permanent | Key group refuses its configuration, e.g. multiple members without mTLS (GH #109) | ADR-007 |
 | `TenantKmsUnreachable` | Retriable | External KMS connectivity failure | F-K1 |
 | `TenantKmsLost` | Permanent | KMS permanently unavailable | F-K2, I-K11 |
 | `CryptoShredFailed` | Permanent | KEK destruction failed at KMS | - |

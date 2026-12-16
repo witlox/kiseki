@@ -105,3 +105,47 @@ with a failing test first.
 Deferred, filed 2026-12-16: external KMS/HSM-backed sealing for the
 keyserver (auto-unseal) is GH #347; ADR-003 Rev 2, which (N) needs as well,
 is GH #332 and follows the keyserver.
+
+## Phase 1: the key group hardened (2026-12-16)
+
+Done, each with a failing test first
+(`crates/kiseki-keymanager/tests/keyserver_group.rs`):
+
+- **Sealed at rest.** Red first: epoch 1's key was found in plaintext in
+  the fjall journal (`raft/keymanager/0.jnl`). The generic fjall log
+  store gained an optional `RecordSealer` (`kiseki-raft`
+  `fjall_log_store.rs`). The key group's store seals every record,
+  entries and meta alike, with AES-256-GCM under a key HKDF-derived from
+  the node identity and node id (`raft/at_rest.rs`). The AAD names the
+  keyspace and slot. A sealed store refuses a plain record and a plain
+  store a sealed one. Persistence without an identity no longer exists
+  (`KeyGroupStorage`). Shard logs are unchanged: they set no sealer.
+- **Restart keeps every epoch.** A member reopened on its sealed log
+  serves the same keys.
+- **The key group never snapshots** (`SnapshotPolicy::Never`). Its state
+  machine is in memory, so under the shared default (snapshot every
+  4,000 entries, then purge) a restart after a purge would have lost the
+  purged epochs, against I-K21. The log grows by one entry per rotation.
+- **Multi-member formation fixed.** Red first: `new()` never started the
+  member's Raft listener, and every member called `client_write`, which
+  only the leader may do. Now each member listens on its own address,
+  the lowest id initializes, and the leader creates epoch 1 only if the
+  group has none after a linearizable read. Three members agree on one
+  key; after the leader is stopped the two survivors elect, rotate, and
+  agree on epoch 2.
+- **mTLS only.** A multi-member group without `KeyGroupTls` is refused
+  (`KeyManagerError::Misconfigured`, added to `error-taxonomy.md`). A
+  member presenting a certificate from another CA never receives a key;
+  falsified by giving it a cluster-CA certificate, which then got the key
+  in 0.17 s.
+
+Owed, found in phase 1:
+
+- **Admission is CA-only.** The listener accepts any cluster-CA
+  certificate, so a storage node can send Raft RPCs to the key group.
+  Phase 3 must distinguish keyserver certificates from node ones, for
+  both the Raft listener and `FetchMasterKey`.
+- **Writes go to the leader only.** `rotate` on a follower returns
+  `Unavailable`; the keyserver's admin path must forward or redirect.
+- The storage nodes' own shard-log Raft is still plaintext; that is the
+  transport escalation's, not this one's.
