@@ -5079,3 +5079,11 @@ node-10 of the 20-node cluster (383/384 again, same failure):
   run on; the caveat above applies to runs 5–8 and the scenario and mutant
   runs of 2026-12-15/16 only.
 - `runtime.rs` is no longer off-limits, which unblocks #109.
+
+### Step 6: #109 blocked on a missing component (2026-12-16)
+
+- Starting the fix found its prerequisite unbuilt: no `kiseki-keyserver`
+  (ADR-007), a per-node in-process key store that cannot be shared, and
+  no key delivery channel (`FetchMasterKey` sends no key material). Recorded
+  in the #109 escalation; owner asked how storage nodes are to obtain one
+  shared key.

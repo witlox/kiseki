@@ -56,3 +56,28 @@ fail-closed:
 Failing test first: a node started with no reachable key manager is not
 ready and refuses a PUT; it serves after the key manager appears. Owed
 before it: the key-manager fetch path, which does not exist yet.
+
+## Prerequisite found missing (2026-12-16, starting the fix)
+
+The decision fetches the key from the system key manager (ADR-007). Read
+at HEAD, that has nothing to fetch from:
+
+- **No `kiseki-keyserver`.** ADR-007's dedicated Raft group on dedicated
+  nodes is not built: no binary, no deployment, no harness support.
+  `kiseki-keymanager` holds the parts (`RaftKeyStore`, the openraft
+  `KeyStateMachine`, `KeyManagerGrpc`), but nothing in production runs
+  `RaftKeyStore`.
+- **The in-process key store is per node.** `runtime.rs:621` opens a
+  `PersistentKeyStore` under each node's own data dir, and a fresh store
+  bootstraps its own random epoch 1. Each node would hold a different key,
+  so it cannot be the data-plane master key: chunks sealed on one node
+  would not open on another, and convergent chunk ids would differ.
+- **No delivery channel.** `KeyManagerService.FetchMasterKey`
+  (`kiseki-keymanager/src/grpc.rs:53`) deliberately returns empty
+  `key_material`; its comment says storage nodes receive the key "via a
+  secure bootstrap channel", which does not exist and which no ADR
+  specifies.
+
+So the fix needs a design decision first: how storage nodes obtain one
+shared key (build the keyserver plus a delivery channel, amending ADR-007
+for the channel; or an interim source). Asked of the owner, 2026-12-16.
