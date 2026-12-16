@@ -180,6 +180,20 @@ impl Drop for ServerHarness {
     }
 }
 
+/// Where the server's stderr goes. With `KISEKI_HARNESS_LOG_DIR` set (the
+/// same knob `cluster_harness` reads) it goes to a file there, so a
+/// failed start leaves the server's own account behind. Otherwise it is
+/// piped, and read only if the server exits early.
+fn stderr_sink(s3_port: u16) -> Stdio {
+    if let Some(dir) = std::env::var_os("KISEKI_HARNESS_LOG_DIR") {
+        let path = std::path::Path::new(&dir).join(format!("single-s3-{s3_port}.log"));
+        if let Ok(f) = std::fs::File::create(&path) {
+            return Stdio::from(f);
+        }
+    }
+    Stdio::piped()
+}
+
 impl ServerHarness {
     /// Spawn a kiseki-server and wait for readiness.
     pub async fn start() -> Result<Self, String> {
@@ -212,7 +226,7 @@ impl ServerHarness {
             .env("RUST_LOG", "warn")
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(stderr_sink(ports.s3_http))
             .spawn()
             .map_err(|e| format!("spawn kiseki-server at {}: {e}", binary.display()))?;
 
@@ -271,15 +285,36 @@ impl ServerHarness {
 
         // Wait for S3 bootstrap (30s).
         let probe_url = format!("{}/default/__probe__", harness.s3_base);
-        let deadline = Instant::now() + Duration::from_secs(30);
+        // Each probe is bounded, and one more always runs once the
+        // deadline has passed: a probe task woken late (the runner is
+        // shared by concurrent scenarios) must not give up without
+        // asking again. Same shape as `cluster_harness::wait_for_admin`.
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(30);
+        let mut probes = 0u32;
+        let mut last: String;
         loop {
-            match harness.http.put(&probe_url).body("probe").send().await {
+            probes += 1;
+            let past_deadline = Instant::now() >= deadline;
+            match harness
+                .http
+                .put(&probe_url)
+                .body("probe")
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await
+            {
                 Ok(resp) if resp.status().is_success() => break,
-                _ if Instant::now() < deadline => {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-                _ => return Err("S3 gateway not ready within 30s".into()),
+                Ok(resp) => last = format!("HTTP {}", resp.status()),
+                Err(e) => last = format!("request error: {e}"),
             }
+            if past_deadline {
+                return Err(format!(
+                    "S3 gateway not ready within 30s ({probes} probes over {:?}; last: {last})",
+                    started.elapsed()
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
 
         Ok(harness)

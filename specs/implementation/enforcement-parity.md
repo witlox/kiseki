@@ -4928,3 +4928,28 @@ node-10 of the 20-node cluster (383/384 again, same failure):
   example `NodeHandle`'s `Drop`, up to 1 s of `std::thread::sleep` per
   node) may block the runner. If so, other wall-clock deadlines in steps
   are exposed too.
+
+### Step 0: Tier 2 runs 6 and 7 (2026-12-16, `35f858c2` + owner WIP)
+
+- **Run 6 does not count.** The previous session ended mid-BDD and `make`
+  was terminated; its last ~400 log lines hold 9 failed steps that the
+  teardown may have caused. Before that, the 20-node start passed.
+- **Run 7: red, 382/384.** Tier 1 2,726 + 120, smoke 251/251, slow units
+  16/16, TLS 3/3 all passed. **The 20-node start passed** (second run in
+  a row with the probe fix). Two failures, both wall-clock bounds:
+  - "1-node cluster degenerates to local-only (D-6)": `harness.rs`'s S3
+    probe, "not ready within 30s". **Also failed in run 6.** The probe had
+    the defect `wait_for_admin` had (no per-request timeout, errors
+    discarded, no probe after a late wake), and the single server's
+    stderr went to a pipe read only on early exit, so no evidence exists
+    whether the server was ready. **Fixed:** same probe shape as
+    `wait_for_admin`; with `KISEKI_HARNESS_LOG_DIR` set, stderr goes to
+    `single-s3-<port>.log` there. Cause not yet known.
+  - "Throughput scales with shard count": "baseline write: Unavailable".
+    In-process `RaftTestCluster`; `write_delta` allows 5 s to find a
+    leader and 5 s to commit. First failure in the six logged runs. Run
+    6's "Write latency within SLO" (p99 6.6 s against a 5 s rig bound) is
+    from the same in-process group. **Not changed:** both fit the
+    unverified starvation hypothesis above; neither has evidence yet.
+- 13 GB of cluster data dirs leaked by killed runs (their `Drop` never
+  ran) were deleted from `target/bdd-tmp`.
