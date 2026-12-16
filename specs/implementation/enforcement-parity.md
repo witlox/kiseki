@@ -5235,6 +5235,19 @@ node-10 of the 20-node cluster (383/384 again, same failure):
   - **No #332 regression is visible, but this is not a green run.** #361
     is now the largest single obstacle to step 0: one bind race costs 29
     scenarios.
+- **Run 13: green** (2026-12-16, `9114d5f0`, run 49867114310), the first
+  green Tier 2 run of step 0. Dispatched with owner approval after the
+  #366 and #361 fixes.
+  - BDD: 390/390 scenarios, 3,007/3,007 steps. The log holds no failed
+    step at all, so no `@flaky` retry fired.
+  - Slow units: 16/16 (workspace) and 3/3 (`kiseki-chunk-cluster`); the
+    fsync probe is no longer in the lane.
+  - **Step 0 needs two more green Tier 2 runs and one Tier 3.** One green
+    run does not show the environment-flaky classes (the 20-node `/health`
+    timeout, "no control-plane leader") are gone; they did not occur here.
+  - Drift, not reconciled: `specs/fidelity/INDEX.md` and the root
+    `CLAUDE.md` say the runner executes 370 scenarios; this run executed
+    390 (run 12: 388). Scenarios were added since the 370 was derived.
 
 ### Step 6: #358 scoped (2026-12-16)
 
