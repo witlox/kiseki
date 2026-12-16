@@ -292,3 +292,8 @@ in this environment before reaching Kiseki: `deb.debian.org` resolves to
 `0.0.0.0` inside the build (`apt-get` exit 100). Tier 3 stays unmeasured,
 as it has been since 2026-05-05.
 
+## Owed items filed (2026-12-16)
+
+Not landed before phase 6 (decision in `enforcement-parity.md`):
+GH #358 rotation after boot, GH #359 keyserver zeroize and follower
+forwarding, GH #360 single-server harness PDEATHSIG.

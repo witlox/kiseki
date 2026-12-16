@@ -5126,3 +5126,10 @@ node-10 of the 20-node cluster (383/384 again, same failure):
   `docker compose config`; the compose stacks were **not run** (Docker
   build has no package mirror here). `make` green: Tier 1 2,746 + 120,
   smoke 252.
+- **Decision (2026-12-16): #109's owed items do not block phase 6.** The
+  constant is gone from production; what remains is availability after a
+  rotation and hygiene, filed as GH #358 (nodes do not pick up a rotated
+  key), #359 (keyserver response buffer not zeroized; followers do not
+  forward `RotateSystemKey`) and #360 (single-server BDD harness spawns
+  without PDEATHSIG). Shard-log Raft TLS stays with the transport
+  escalation; the Tier 3 compose run is step 0's.
