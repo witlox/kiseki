@@ -5447,6 +5447,25 @@ dependency that never arrives (architect) and whether that delta becomes
 D1's identity case (analyst). Until then such a delta stalls its shard's
 hydrator. #368 and the escalation stay open for these.
 
+### Step 6: #369, I-NG29 holds only vacuously (2026-12-16)
+
+Checked in code, nothing run. No RDMA native binding exists on either side:
+- the server logs "ibverbs native binding probed but listener not yet
+  implemented (ADR-042 phase 9)", and the same for libfabric (phase 10),
+  and spawns no listener (`runtime.rs`);
+- the client's connection pool returns `UnsupportedBinding` for both
+  (`kiseki-client/src/native/connection_pool.rs`), pinned by the unit test
+  `unsupported_binding_returns_error_without_caching`;
+- `kiseki_client::transport_select::TransportSelector` picks by latency
+  alone and has no production caller.
+
+So no RDMA binding carries tenant data, sealed or plaintext, and I-NG29
+holds because there is nothing for it to constrain. The owed work moves
+with ADR-042 phases 9 and 10: binding selection must take the crypto
+boundary as an input, and a ServerOnly namespace with RDMA available must
+read over an encrypted binding (or be refused), with a test and a mutant.
+#369 stays open as that gate.
+
 ### Step 0: #361's in-band port holder identified (2026-12-16)
 
 #361 left the in-band port holder unidentified. It is the server itself.
