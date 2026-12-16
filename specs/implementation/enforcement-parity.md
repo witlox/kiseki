@@ -5248,6 +5248,21 @@ node-10 of the 20-node cluster (383/384 again, same failure):
   - Drift, not reconciled: `specs/fidelity/INDEX.md` and the root
     `CLAUDE.md` say the runner executes 370 scenarios; this run executed
     390 (run 12: 388). Scenarios were added since the 370 was derived.
+- **Run 14: red, 392/393** (2026-12-16, `79e886a4`, run 49876829516).
+  Slow units green. The one failure: "SplitShard succeeds when the source
+  shard's leader does not lead the control plane", step "the bootstrap
+  shard's leadership is moved off the control-plane leader" panicked with
+  "no control-plane leader". Root cause: a harness race. The step read
+  node-1's control-plane leader once, right after acquiring the cluster,
+  and panicked if node-1 did not know it yet; the loop after it already
+  waited. Fixed by waiting up to 30 s for node-1 to report both leaders.
+  The scenario passes locally after the fix; the race cannot be forced on
+  demand, so run 14 is the red evidence. Run 12's "no control-plane
+  leader" was a different source (the server's control-plane submit,
+  `storage_admin.rs`, which retries to a deadline) and is not addressed
+  by this.
+  **Step 0 restarts its count: run 13 green, run 14 red.** Three consecutive
+  green runs are still owed, starting with run 15.
 
 ### Step 6: #358 scoped (2026-12-16)
 

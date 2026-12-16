@@ -94,16 +94,28 @@ async fn get_json(
 async fn given_bootstrap_leader_moved(w: &mut KisekiWorld) {
     let shard = bootstrap_shard_id_string();
     let guard = cluster(w);
-    let control = get_json(guard.node(1), "admin/test/control/leader")
-        .await
-        .get("leader_id")
-        .and_then(serde_json::Value::as_u64)
-        .expect("no control-plane leader");
     let shard_leader =
         |v: serde_json::Value| v.get("leader_id").and_then(serde_json::Value::as_u64);
-    let current =
-        shard_leader(get_json(guard.node(1), &format!("cluster/shards/{shard}/leader")).await)
-            .expect("bootstrap shard has no leader");
+    // Node-1 may not know either leader yet when the cluster was just
+    // acquired: wait for both instead of reading once. Tier 2 run 14
+    // (49876829516) failed on that single read ("no control-plane leader").
+    let known_by = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let (control, current) = loop {
+        let ctl = get_json(guard.node(1), "admin/test/control/leader")
+            .await
+            .get("leader_id")
+            .and_then(serde_json::Value::as_u64);
+        let shd =
+            shard_leader(get_json(guard.node(1), &format!("cluster/shards/{shard}/leader")).await);
+        if let (Some(c), Some(s)) = (ctl, shd) {
+            break (c, s);
+        }
+        assert!(
+            std::time::Instant::now() < known_by,
+            "node-1 reports no leader within 30s (control {ctl:?}, bootstrap shard {shd:?})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
     let target = (1..=3)
         .find(|id| *id != control)
         .expect("a non-control node");
