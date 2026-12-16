@@ -245,3 +245,169 @@ async fn member_with_a_storage_node_certificate_gets_no_key() {
     let rogue_tls = tls_from(&ca, &cert, &key);
     assert_member_3_excluded(&ca, rogue_tls, "a storage-node certificate").await;
 }
+
+/// I-K21: no epoch is lost to log compaction. The key group's state
+/// machine lives in memory and is rebuilt from the log on restart, so a
+/// snapshot followed by a purge would drop every purged epoch on the next
+/// restart. openraft keeps 1,000 entries behind a snapshot before it
+/// purges, so with snapshots forced every 3 entries (the shared Raft
+/// config's override) it takes more than 1,000 rotations to purge.
+/// `ROTATIONS` rotations and a restart must still serve every epoch,
+/// byte for byte.
+#[tokio::test]
+#[ignore = "slow: 1,100 fsynced Raft writes (~20 s) to get past openraft's 1,000-entry purge margin"]
+async fn compaction_never_loses_an_epoch() {
+    const ROTATIONS: u64 = 1_100;
+    // Process-wide, but nextest runs each test in its own process and
+    // every other test here uses the key group's config too.
+    std::env::set_var("KISEKI_RAFT_SNAPSHOT_LOGS", "3");
+    let dir = tempfile::tempdir().unwrap();
+    let identity = TestIdentitySource::new(vec![7u8; 32]);
+    let storage = || KeyGroupStorage {
+        data_dir: dir.path(),
+        identity: &identity,
+    };
+    let keys: Vec<[u8; 32]> = {
+        let store = OpenRaftKeyStore::new(1, &BTreeMap::new(), Some(storage()), None)
+            .await
+            .unwrap();
+        for _ in 0..ROTATIONS {
+            store.rotate().await.unwrap();
+        }
+        let mut keys = Vec::new();
+        for e in 1..=ROTATIONS + 1 {
+            keys.push(
+                *store
+                    .fetch_master_key(KeyEpoch(e))
+                    .await
+                    .unwrap()
+                    .material(),
+            );
+        }
+        store.shutdown().await;
+        keys
+    };
+    let store = tokio::time::timeout(
+        Duration::from_secs(20),
+        OpenRaftKeyStore::new(1, &BTreeMap::new(), Some(storage()), None),
+    )
+    .await
+    .expect("a restarted member did not recover within 20s")
+    .unwrap();
+    for (i, k) in keys.iter().enumerate() {
+        let e = KeyEpoch(i as u64 + 1);
+        let got = store
+            .fetch_master_key(e)
+            .await
+            .unwrap_or_else(|err| panic!("epoch {} lost on restart: {err:?}", e.0));
+        assert_eq!(got.material(), k, "epoch {} changed on restart", e.0);
+    }
+    store.shutdown().await;
+}
+
+/// Rotate on whichever live member leads; bounded at 20 s.
+async fn rotate_somewhere(stores: &[Option<OpenRaftKeyStore>]) -> KeyEpoch {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            for s in stores.iter().flatten() {
+                if let Ok(e) = s.rotate().await {
+                    return e;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("no member rotated within 20s")
+}
+
+/// Wait until `s` holds epoch `e` and return its key; bounded at 10 s.
+async fn wait_for(s: &OpenRaftKeyStore, e: KeyEpoch) -> [u8; 32] {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(k) = s.fetch_master_key(e).await {
+                return *k.material();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("epoch {} did not arrive within 10s", e.0))
+}
+
+/// I-K21 "restored to full redundancy": a member that loses its disk
+/// rejoins empty, recovers every epoch from the group, and is again a
+/// voting replica — with it and one survivor the group still commits a
+/// rotation. The wiped member is id 1, the one that initializes a fresh
+/// group, so this also checks that it does not start a second group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_that_lost_its_disk_is_restored() {
+    let ca = test_ca("kiseki test cluster CA");
+    let peers: BTreeMap<u64, String> = (1..=3).map(|id| (id, free_addr())).collect();
+    let dirs: Vec<tempfile::TempDir> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let ids: Vec<TestIdentitySource> = (1..=3u8)
+        .map(|i| TestIdentitySource::new(vec![i; 32]))
+        .collect();
+    let start = |id: u64| {
+        let peers = peers.clone();
+        let tls = member_tls(&ca, &ca, &format!("keyserver-{id}"));
+        let dir = dirs[usize::try_from(id).unwrap() - 1].path().to_path_buf();
+        let identity = &ids[usize::try_from(id).unwrap() - 1];
+        async move {
+            OpenRaftKeyStore::new(
+                id,
+                &peers,
+                Some(KeyGroupStorage {
+                    data_dir: &dir,
+                    identity,
+                }),
+                Some(tls),
+            )
+            .await
+        }
+    };
+    let formed = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(start(1), start(2), start(3))
+    })
+    .await
+    .expect("a 3-member key group did not form within 20s");
+    let mut stores = vec![
+        Some(formed.0.unwrap()),
+        Some(formed.1.unwrap()),
+        Some(formed.2.unwrap()),
+    ];
+    assert_eq!(rotate_somewhere(&stores).await, KeyEpoch(2));
+    let k1 = wait_for(stores[1].as_ref().unwrap(), KeyEpoch(1)).await;
+    let k2 = wait_for(stores[1].as_ref().unwrap(), KeyEpoch(2)).await;
+
+    // Member 1 loses its disk and comes back empty.
+    stores[0].take().unwrap().shutdown().await;
+    std::fs::remove_dir_all(dirs[0].path()).unwrap();
+    std::fs::create_dir_all(dirs[0].path()).unwrap();
+    let rejoined = tokio::time::timeout(Duration::from_secs(20), start(1))
+        .await
+        .expect("the wiped member did not rejoin within 20s")
+        .unwrap();
+    assert_eq!(
+        wait_for(&rejoined, KeyEpoch(1)).await,
+        k1,
+        "epoch 1 differs"
+    );
+    assert_eq!(
+        wait_for(&rejoined, KeyEpoch(2)).await,
+        k2,
+        "epoch 2 differs"
+    );
+    stores[0] = Some(rejoined);
+
+    // It votes again: with member 3 gone, {1, 2} must still commit.
+    stores[2].take().unwrap().shutdown().await;
+    let e3 = rotate_somewhere(&stores).await;
+    assert_eq!(e3, KeyEpoch(3));
+    let a = wait_for(stores[0].as_ref().unwrap(), e3).await;
+    let b = wait_for(stores[1].as_ref().unwrap(), e3).await;
+    assert_eq!(a, b, "members disagree on epoch 3");
+    for s in stores.into_iter().flatten() {
+        s.shutdown().await;
+    }
+}

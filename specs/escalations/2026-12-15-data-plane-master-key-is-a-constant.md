@@ -297,3 +297,23 @@ as it has been since 2026-05-05.
 Not landed before phase 6 (decision in `enforcement-parity.md`):
 GH #358 rotation after boot, GH #359 keyserver zeroize and follower
 forwarding, GH #360 single-server harness PDEATHSIG.
+
+## Phase 6: obligation rows (2026-12-16)
+
+- **I-K21 → WIRED.** Two new tests in `keyserver_group.rs`: a member
+  that lost its disk is restored and votes again;
+  `compaction_never_loses_an_epoch` (slow, ~20 s) restarts after 1,100
+  rotations with snapshots forced every 3 entries. Mutant
+  `verification/mutants/I-K21.patch` (drop `SnapshotPolicy::Never`):
+  killed, the restarted member refuses to start.
+- **I-K6 stays UNBUILT, now reachable** (#358, corrected there): a node
+  restarted after a rotation holds only the new epoch and
+  `open_envelope` does not select by `system_epoch`, so chunks sealed
+  under the earlier epoch fail closed on it.
+- **I-T3 stays UNBUILT** against #332 only: every node holds the system
+  master key and derives any tenant's DEK from it alone.
+- **I-K12 → PARTIAL** (not a safety lemma; family table). For the
+  analyst: I-K12's "unavailability blocks all chunk writes cluster-wide"
+  is contradicted by the owner's decision that a node keeps its key in
+  memory when the keyserver goes away after boot. Only booting nodes
+  block. The invariant text should say so; not amended here.

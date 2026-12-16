@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-keymanager/src/raft/openraft_store.rs b/crates/kiseki-keymanager/src/raft/openraft_store.rs
+index 9f8a0235..e7833dc9 100644
+--- a/crates/kiseki-keymanager/src/raft/openraft_store.rs
++++ b/crates/kiseki-keymanager/src/raft/openraft_store.rs
+@@ -105,7 +105,8 @@ fn tls_network(tls: Option<&KeyGroupTls>) -> Result<TcpNetworkFactory<C>, KeyMan
+ 
+ fn key_group_config() -> Arc<openraft::Config> {
+     let mut config = (*KisekiRaftConfig::default_config()).clone();
+-    config.snapshot_policy = openraft::SnapshotPolicy::Never;
++    // MUTANT (I-K21): the key group compacts like a shard log; purged epochs are lost on restart.
++    let _ = openraft::SnapshotPolicy::Never;
+     Arc::new(config)
+ }
+ 

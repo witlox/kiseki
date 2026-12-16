@@ -260,7 +260,7 @@ Diamond workflow via `.claude/CLAUDE.md`. Role definitions in `.claude/roles/`.
    100 have never been checked, and **no row has ever been marked
    ENFORCED**. The 11 rows that cited a Go tree that was never written are
    fixed (2026-12-12); **~15 still name symbols with zero repository
-   occurrences** (`rebuild_view`, `kiseki-keyserver`, `LayoutManagerOps`,
+   occurrences** (`rebuild_view`, `LayoutManagerOps`,
    `GetNamespaceShardMap`, …). Read its "Verified enforcement status"
    section for the rows actually checked, and keep Specified / Proven /
    Enforced distinct — a proof does not imply a caller.

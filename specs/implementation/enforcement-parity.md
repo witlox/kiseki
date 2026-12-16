@@ -5133,3 +5133,11 @@ node-10 of the 20-node cluster (383/384 again, same failure):
   forward `RotateSystemKey`) and #360 (single-server BDD harness spawns
   without PDEATHSIG). Shard-log Raft TLS stays with the transport
   escalation; the Tier 3 compose run is step 0's.
+- **#109 phase 6 (2026-12-16), obligation rows:** I-K21 UNBUILT → WIRED
+  (key group restart, disk-loss restore and compaction tests; mutant
+  dropping `SnapshotPolicy::Never` killed). I-K6 stays UNBUILT, now
+  reachable rather than vacuous, against #358. I-T3 stays UNBUILT against
+  #332. I-K12 (family table) → PARTIAL (#359; its "unavailability blocks
+  all chunk writes" text contradicts the owner's keep-in-memory decision,
+  flagged for the analyst in the #109 escalation). No row became
+  ENFORCED, so no Lean changed and `make verify-lean` was not needed.
