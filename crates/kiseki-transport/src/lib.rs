@@ -27,6 +27,7 @@ pub mod native;
 pub mod numa;
 pub mod pool;
 pub mod revocation;
+pub mod roles;
 pub mod selector;
 pub mod spiffe;
 pub mod tcp_tls;

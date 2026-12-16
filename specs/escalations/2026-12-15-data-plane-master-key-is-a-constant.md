@@ -168,3 +168,32 @@ client CA, which let the anonymous client through); exits non-zero
 without TLS material; restarted on the same data dir it still serves
 epoch 2. `FetchMasterKey` still returns no key material: delivery is
 phase 3. Operator docs and the port map are phase 5.
+
+## Phase 3: delivery and roles (2026-12-16)
+
+Settled in an amendment to ADR-007 (no new ADR; ADR-003 had already
+decided that the keyserver serves the master key to authenticated
+storage processes). The phase 1 item "admission is CA-only" is closed.
+
+- `kiseki-transport` `roles.rs`: `cluster_role_id` reads
+  `spiffe://cluster/<role>/<id>` through `SpiffeId`;
+  `RoleClientVerifier` and `RoleServerVerifier` wrap the WebPKI verifiers
+  and fail the handshake on a wrong role. `TlsConfig` gained
+  `server_config_requiring_client_role` and
+  `client_config_requiring_server_role`. Existing builders are unchanged.
+- Key-group Raft requires `keyserver` on both ends. A storage-node
+  certificate signed by the cluster CA cannot join (test; killed by a
+  mutant that skips the role in both verifiers).
+- `KeyManagerGrpc::delivering` (the keyserver only): `FetchMasterKey`
+  returns the 32-byte key to `fabric` certificates; `RotateSystemKey` is
+  `keyserver`-only; tenant and role-less certificates get
+  `PERMISSION_DENIED`. `KeyManagerGrpc::new` (the storage server's own
+  UI-facing instance) still returns no key material. Process test; killed
+  by a mutant that skips the per-RPC role check.
+- The keyserver refuses to start with a certificate lacking the
+  `keyserver` role.
+- Restart delivers byte-identical key material for epoch 1.
+
+Still owed: the response buffer carrying the key is not zeroized after
+tonic encodes it; follower write forwarding. Next: phase 4, the storage
+node fetching its key and failing closed.

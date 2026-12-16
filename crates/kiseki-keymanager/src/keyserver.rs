@@ -26,6 +26,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use kiseki_proto::v1::key_manager_service_server::KeyManagerServiceServer;
+use kiseki_transport::config::TlsConfig;
+use kiseki_transport::roles::{cluster_role_id, ROLE_KEYSERVER};
 use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 
 use crate::grpc::KeyManagerGrpc;
@@ -159,6 +161,16 @@ impl KeyserverConfig {
     }
 }
 
+/// The first certificate in a PEM chain, as DER.
+fn rustls_pemfile_first_der(pem: &[u8]) -> Result<Vec<u8>, KeyserverError> {
+    let mut reader = std::io::BufReader::new(pem);
+    let first = rustls_pemfile::certs(&mut reader)
+        .next()
+        .ok_or_else(|| KeyserverError::Tls("no certificate in KISEKI_CERT_PATH".into()))?
+        .map_err(|e| KeyserverError::Tls(format!("KISEKI_CERT_PATH: {e}")))?;
+    Ok(first.as_ref().to_vec())
+}
+
 fn read(path: &PathBuf) -> Result<Vec<u8>, KeyserverError> {
     std::fs::read(path).map_err(|e| KeyserverError::Tls(format!("read {}: {e}", path.display())))
 }
@@ -178,13 +190,23 @@ pub async fn run(
     let key = read(&config.key_path)?;
     let crl = config.crl_path.as_ref().map(read).transpose()?;
 
-    let (client, _) = kiseki_transport::config::TlsConfig::client_config(&ca, &cert, &key)
+    // Key-group Raft: keyserver certificates on both ends (ADR-007
+    // amendment). A storage node cannot speak the group's Raft, and a
+    // leader never replicates keys to a peer that is not a keyserver.
+    let own_cert = rustls_pemfile_first_der(&cert)?;
+    if cluster_role_id(&own_cert, ROLE_KEYSERVER).is_none() {
+        return Err(KeyserverError::Tls(
+            "this member's certificate does not carry spiffe://cluster/keyserver/<id>".into(),
+        ));
+    }
+    let client = TlsConfig::client_config_requiring_server_role(&ca, &cert, &key, ROLE_KEYSERVER)
         .map_err(|e| KeyserverError::Tls(e.to_string()))?;
-    let server = kiseki_transport::config::TlsConfig::server_config_with_crl(
+    let server = TlsConfig::server_config_requiring_client_role(
         &ca,
         &cert,
         &key,
         crl.as_deref(),
+        ROLE_KEYSERVER,
     )
     .map_err(|e| KeyserverError::Tls(e.to_string()))?;
     let tls = KeyGroupTls {
@@ -225,7 +247,7 @@ pub async fn run(
     let result = Server::builder()
         .tls_config(grpc_tls)
         .map_err(|e| KeyserverError::Tls(e.to_string()))?
-        .add_service(KeyManagerServiceServer::new(KeyManagerGrpc::new(
+        .add_service(KeyManagerServiceServer::new(KeyManagerGrpc::delivering(
             Arc::clone(&store),
         )))
         .serve_with_shutdown(config.grpc_addr, shutdown)

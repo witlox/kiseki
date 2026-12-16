@@ -20,10 +20,11 @@ use std::time::Duration;
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_keymanager::epoch::KeyManagerOps;
 use kiseki_keymanager::node_identity::TestIdentitySource;
-use kiseki_keymanager::{KeyGroupStorage, KeyManagerError, OpenRaftKeyStore};
+use kiseki_keymanager::{KeyGroupStorage, KeyGroupTls, KeyManagerError, OpenRaftKeyStore};
+use kiseki_transport::roles::ROLE_FABRIC;
 
 mod common;
-use common::{member_tls, test_ca};
+use common::{member_tls, role_cert, test_ca, tls_from, TestCa};
 
 /// Every regular file under `dir`, recursively.
 fn files_under(dir: &Path) -> Vec<std::path::PathBuf> {
@@ -195,20 +196,15 @@ async fn multi_member_group_without_mtls_is_refused() {
     );
 }
 
-/// A member whose certificate the cluster CA did not sign cannot join:
-/// the other two form the group, and it never receives a key.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn member_with_a_foreign_certificate_gets_no_key() {
-    let ca = test_ca("kiseki test cluster CA");
-    let rogue_ca = test_ca("some other CA");
+/// Members 1 and 2 are proper keyservers; member 3 uses `rogue_tls`.
+/// The two form the group, and member 3 never receives a key.
+async fn assert_member_3_excluded(ca: &TestCa, rogue_tls: KeyGroupTls, what: &str) {
     let peers: BTreeMap<u64, String> = (1..=3).map(|id| (id, free_addr())).collect();
     let good = |id: u64| {
         let peers = peers.clone();
-        let tls = member_tls(&ca, &ca, &format!("keyserver-{id}"));
+        let tls = member_tls(ca, ca, &format!("keyserver-{id}"));
         async move { OpenRaftKeyStore::new(id, &peers, None, Some(tls)).await }
     };
-    // Member 3 trusts the real CA but presents a certificate from another.
-    let rogue_tls = member_tls(&rogue_ca, &ca, "keyserver-3");
     let rogue_peers = peers.clone();
     let rogue = tokio::spawn(async move {
         tokio::time::timeout(
@@ -225,8 +221,27 @@ async fn member_with_a_foreign_certificate_gets_no_key() {
     let (a, b) = (a.unwrap(), b.unwrap());
     assert!(
         rogue.await.unwrap().is_err(),
-        "a member with a foreign certificate obtained the group's key"
+        "a member with {what} obtained the group's key"
     );
     a.shutdown().await;
     b.shutdown().await;
+}
+
+/// A certificate the cluster CA did not sign cannot join.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_with_a_foreign_certificate_gets_no_key() {
+    let ca = test_ca("kiseki test cluster CA");
+    let rogue_ca = test_ca("some other CA");
+    let rogue_tls = member_tls(&rogue_ca, &ca, "keyserver-3");
+    assert_member_3_excluded(&ca, rogue_tls, "a foreign certificate").await;
+}
+
+/// A cluster certificate of the wrong role (a storage node's) cannot
+/// join either: the CA signature alone does not admit a key-group member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_with_a_storage_node_certificate_gets_no_key() {
+    let ca = test_ca("kiseki test cluster CA");
+    let (cert, key) = role_cert(&ca, "node-3", Some(ROLE_FABRIC));
+    let rogue_tls = tls_from(&ca, &cert, &key);
+    assert_member_3_excluded(&ca, rogue_tls, "a storage-node certificate").await;
 }

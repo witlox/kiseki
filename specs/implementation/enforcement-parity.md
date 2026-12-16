@@ -5102,3 +5102,8 @@ node-10 of the 20-node cluster (383/384 again, same failure):
 - **#109 phase 2 done (2026-12-16):** `kiseki-keyserver` binary in
   `kiseki-keymanager`, mTLS-only gRPC, tested as a process. `make` green:
   Tier 1 2,739 + 120, smoke 251.
+- **#109 phase 3 done (2026-12-16):** ADR-007 amended (delivery over
+  mTLS to `fabric` certificates only; `keyserver` role on both ends of
+  the group's Raft; log sealing and no-snapshot written down). Role
+  checks in `kiseki-transport` `roles.rs`; two mutants killed. `make`
+  green: Tier 1 2,742 + 120, smoke 251.

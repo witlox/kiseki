@@ -1,0 +1,231 @@
+//! Cluster roles carried in certificates (GH #109).
+//!
+//! Intra-cluster certificates name their role in a SPIFFE URI SAN,
+//! `spiffe://cluster/<role>/<id>`: storage nodes are `fabric`
+//! (`kiseki-chunk-cluster::auth`), tenants `org` (I-Auth3), members of
+//! the system key manager's Raft group `keyserver` (ADR-007). A cluster CA
+//! signature says only that a certificate belongs to the cluster; the role
+//! says what it may do.
+//!
+//! [`RoleClientVerifier`] and [`RoleServerVerifier`] wrap rustls's
+//! `WebPKI` verifiers and additionally require a role, so a handshake with
+//! a certificate of the wrong role fails before any byte is exchanged.
+
+use std::sync::Arc;
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
+use x509_parser::extensions::{GeneralName, ParsedExtension};
+use x509_parser::prelude::FromDer;
+
+use crate::spiffe::SpiffeId;
+
+/// Storage nodes (`kiseki-server`).
+pub const ROLE_FABRIC: &str = "fabric";
+/// Members of the system key manager's Raft group (`kiseki-keyserver`).
+pub const ROLE_KEYSERVER: &str = "keyserver";
+
+/// The trust domain intra-cluster role URIs use.
+const CLUSTER_TRUST_DOMAIN: &str = "cluster";
+
+/// The id of `role` named in `cert_der`'s SAN (`spiffe://cluster/<role>/<id>`),
+/// or `None` if the certificate does not parse or carries no such URI.
+#[must_use]
+pub fn cluster_role_id(cert_der: &[u8], role: &str) -> Option<String> {
+    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der).ok()?;
+    let ext = cert
+        .extensions()
+        .iter()
+        .find(|e| e.oid == x509_parser::oid_registry::OID_X509_EXT_SUBJECT_ALT_NAME)?;
+    let ParsedExtension::SubjectAlternativeName(san) = ext.parsed_extension() else {
+        return None;
+    };
+    san.general_names.iter().find_map(|name| match name {
+        GeneralName::URI(uri) => {
+            let id = SpiffeId::parse(uri)?;
+            (id.trust_domain == CLUSTER_TRUST_DOMAIN && id.path.len() == 2 && id.path[0] == role)
+                .then(|| id.path[1].clone())
+        }
+        _ => None,
+    })
+}
+
+fn wrong_role(role: &str) -> rustls::Error {
+    rustls::Error::General(format!("peer certificate does not carry the {role} role"))
+}
+
+/// Server side: verifies a client certificate against the cluster CA,
+/// then requires `role`.
+#[derive(Debug)]
+pub struct RoleClientVerifier {
+    inner: Arc<dyn ClientCertVerifier>,
+    role: &'static str,
+}
+
+impl RoleClientVerifier {
+    /// Wrap `inner` (a `WebPKI` client verifier) to also require `role`.
+    #[must_use]
+    pub fn new(inner: Arc<dyn ClientCertVerifier>, role: &'static str) -> Self {
+        Self { inner, role }
+    }
+}
+
+impl ClientCertVerifier for RoleClientVerifier {
+    fn offer_client_auth(&self) -> bool {
+        true
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        true
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        self.inner.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        let ok = self
+            .inner
+            .verify_client_cert(end_entity, intermediates, now)?;
+        cluster_role_id(end_entity, self.role)
+            .map(|_| ok)
+            .ok_or_else(|| wrong_role(self.role))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+/// Client side: verifies the server certificate against the cluster CA,
+/// then requires `role`, so a client never talks to a peer of the wrong
+/// role that answers at an expected address.
+#[derive(Debug)]
+pub struct RoleServerVerifier {
+    inner: Arc<dyn ServerCertVerifier>,
+    role: &'static str,
+}
+
+impl RoleServerVerifier {
+    /// Wrap `inner` (a `WebPKI` server verifier) to also require `role`.
+    #[must_use]
+    pub fn new(inner: Arc<dyn ServerCertVerifier>, role: &'static str) -> Self {
+        Self { inner, role }
+    }
+}
+
+impl ServerCertVerifier for RoleServerVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let ok = self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        )?;
+        cluster_role_id(end_entity, self.role)
+            .map(|_| ok)
+            .ok_or_else(|| wrong_role(self.role))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cert_with_uris(uris: &[&str]) -> Vec<u8> {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        for u in uris {
+            params
+                .subject_alt_names
+                .push(rcgen::SanType::URI((*u).try_into().unwrap()));
+        }
+        let key = rcgen::KeyPair::generate().unwrap();
+        params.self_signed(&key).unwrap().der().to_vec()
+    }
+
+    #[test]
+    fn reads_only_the_named_cluster_role() {
+        let ks = cert_with_uris(&["spiffe://cluster/keyserver/ks-1"]);
+        assert_eq!(
+            cluster_role_id(&ks, ROLE_KEYSERVER).as_deref(),
+            Some("ks-1")
+        );
+        assert_eq!(cluster_role_id(&ks, ROLE_FABRIC), None);
+
+        let node = cert_with_uris(&[
+            "spiffe://cluster/org/00000000-0000-0000-0000-000000000001",
+            "spiffe://cluster/fabric/node-7",
+        ]);
+        assert_eq!(
+            cluster_role_id(&node, ROLE_FABRIC).as_deref(),
+            Some("node-7")
+        );
+        assert_eq!(cluster_role_id(&node, ROLE_KEYSERVER), None);
+
+        for bad in [
+            "spiffe://cluster/keyserver/",
+            "spiffe://cluster/keyserver",
+            "spiffe://other/keyserver/ks-1",
+            "spiffe://cluster/keyserver/ks-1/extra",
+        ] {
+            let c = cert_with_uris(&[bad]);
+            assert_eq!(cluster_role_id(&c, ROLE_KEYSERVER), None, "accepted {bad}");
+        }
+        assert_eq!(cluster_role_id(b"not a certificate", ROLE_FABRIC), None);
+    }
+}

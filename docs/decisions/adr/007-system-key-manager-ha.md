@@ -1,6 +1,6 @@
 # ADR-007: System Key Manager HA via Raft
 
-**Status**: Accepted
+**Status**: Accepted. Amended 2026-12-16 (key delivery, roles, log at rest).
 **Date**: 2026-04-17
 **Context**: I-K12, escalation point 7, B-ADV-3
 
@@ -47,3 +47,40 @@ kiseki-keyserver (3-5 nodes, Raft)
 - Key manager must be deployed and healthy before any data operations
 - Cross-site: each site has its own system key manager (federation doesn't
   share system keys — only tenant keys cross sites via tenant KMS)
+
+## Amendment (2026-12-16) — key delivery, roles, and the log at rest
+
+GH #109 builds this ADR. The original text left four things open; the
+owner decided them on 2026-12-16 and they are settled here.
+
+1. **Delivery channel.** ADR-003 already decides that the keyserver
+   "Serves: master_key to authenticated kiseki-server processes". The
+   channel is `KeyManagerService.FetchMasterKey` over **mTLS only**.
+   There is no plaintext listener, and no other bootstrap channel.
+2. **Roles, not just the CA.** A cluster CA signature says a certificate
+   belongs to the cluster, not what it may do. Intra-cluster certificates
+   name their role in a SPIFFE URI SAN, `spiffe://cluster/<role>/<id>`:
+   - `FetchMasterKey` returns key material only to `fabric` (storage
+     node) certificates;
+   - `RotateSystemKey` is `keyserver`-only, so a storage node can never
+     rotate;
+   - `CurrentEpoch` and `Health` admit either role;
+   - the group's Raft traffic requires `keyserver` on **both** ends of
+     the handshake. Inbound, a storage node cannot speak the group's
+     Raft. Outbound, a leader never replicates keys to a peer that is not
+     a keyserver, even one answering at a member's address.
+   Tenant (`org`) and role-less certificates get nothing.
+3. **The log at rest.** "Encrypted with node-local key" means every record
+   of the group's Raft log (entries, vote, commit markers) is sealed
+   with AES-256-GCM under a key derived (HKDF) from the node's identity
+   and member id, bound by AAD to its slot. A store refuses unsealed
+   records. The group **never snapshots**: its state machine is in
+   memory, and a snapshot followed by a log purge would lose epochs on
+   restart (I-K21). One entry per rotation keeps the log small.
+4. **No plaintext, no in-memory mode.** A multi-member group without mTLS,
+   a keyserver without a data directory or node identity, and a keyserver
+   whose own certificate lacks the `keyserver` role all refuse to start.
+
+Not decided here: KMS- or HSM-backed sealing instead of the node-local key
+(GH #347), and follower forwarding of writes (a follower returns
+`Unavailable` for `RotateSystemKey`).

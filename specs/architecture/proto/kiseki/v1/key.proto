@@ -9,15 +9,20 @@ option go_package = "github.com/witlox/kiseki/control/proto/kiseki/v1";
 // --- Key Manager Service (Rust keyserver, internal network) ---
 // The key manager stores master keys and serves them to authenticated
 // server processes. It NEVER sees individual chunk_ids (ADR-003/ADV-ARCH-01).
+// Served by kiseki-keyserver over mTLS only; every call needs a cluster
+// role certificate (spiffe://cluster/<role>/<id>, ADR-007 amendment
+// 2026-12-16).
 
 service KeyManagerService {
   // Fetch master key for an epoch. Called at server startup and on rotation.
+  // Returns key_material only to a storage node (fabric role); any other
+  // caller gets PERMISSION_DENIED.
   rpc FetchMasterKey(FetchMasterKeyRequest) returns (FetchMasterKeyResponse);
 
   // Get current epoch.
   rpc CurrentEpoch(CurrentEpochRequest) returns (CurrentEpochResponse);
 
-  // Rotate system key — creates new epoch.
+  // Rotate system key — creates new epoch. Keyserver role only.
   rpc RotateSystemKey(RotateSystemKeyRequest) returns (RotateSystemKeyResponse);
 
   // Health check.
