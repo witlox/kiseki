@@ -5176,8 +5176,23 @@ node-10 of the 20-node cluster (383/384 again, same failure):
   open for the harness hardening (pre-bound listeners, no cascade
   through a cached cluster).
 - **Owner (2026-12-16):** push the branch and dispatch `bdd.yml` on it.
-  Pushed `parity/phase-24`; run 49795900420 (result recorded when it
-  lands).
+  Pushed `parity/phase-24`; run 49795900420.
+
+### Step 0: Tier 2 run 11 on CI (2026-12-16, `fb2e78e6`, run 49795900420)
+
+- **Red, two failures, neither a test of the change:**
+  - BDD **386/387**. **GH #99 passed.** Failed: "No plaintext reaches a
+    device (I-K1)": the step's own server exited with status 1 before
+    ready, stderr tail empty, so no cause is recorded. It passed in local
+    runs 9 and 10. Status 1 is what a listener bind failure gives (#361),
+    but that is not shown.
+  - Slow units 16/17: `fsync_isolation::shared_database_amortisation_
+    under_concurrent_writers` refused to judge: "one durable append
+    measured 0.133 ms — below the 0.200 ms floor, so this host has no
+    real device barrier". A property of the CI runner, not of the code;
+    the probe fails rather than skips there.
+- Not a green run. The single-server harness keeps no stderr on CI, so a
+  repeat would again be undiagnosable.
 
 ### Step 6: #332 scoped; prerequisites unbuilt (2026-12-16)
 
