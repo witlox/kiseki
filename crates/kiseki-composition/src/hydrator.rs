@@ -18,8 +18,9 @@
 //!     expected to clear; do **not** advance, retry on the next poll.
 //!     After `KISEKI_HYDRATOR_TRANSIENT_RETRIES` consecutive transient
 //!     skips on the same delta (default 100, ≈10 s at 100 ms cadence),
-//!     promote to a permanent skip with `reason="exhausted_retries"`
-//!     and emit `kiseki_composition_hydrator_stalled = 1`.
+//!     emit `kiseki_composition_hydrator_stalled = 1` and keep retrying;
+//!     never advance (I-CP6 as amended 2026-12-15, G35c). The alarm
+//!     clears when the delta applies.
 //!
 //! The retry counter is durable — persisted alongside `last_applied_seq`
 //! in the same backend batch (I-1 / N-1 closure) — so a crash-loop
@@ -46,7 +47,7 @@ use crate::composition::{
     decode_composition_create_payload, decode_composition_delete_payload,
     decode_composition_update_payload, Composition, CompositionStore, INLINE_DATA_THRESHOLD,
 };
-use crate::metrics::{skip_reason, CompositionMetrics};
+use crate::metrics::CompositionMetrics;
 use crate::persistent::HydrationBatch;
 use kiseki_common::ids::NamespaceId;
 use kiseki_log::intent::PerspectiveSeq;
@@ -441,23 +442,23 @@ impl CompositionHydrator {
                         _ => (delta.header.sequence, 0),
                     };
                     let new_retries = current_retries.saturating_add(1);
+                    // I-CP6 (amended 2026-12-15, G35c): never advance
+                    // past a transient skip. Past the retry budget,
+                    // alarm (stalled gauge + error log, once at the
+                    // crossing) and keep retrying; advancing would lose
+                    // an acknowledged write once the log is pruned.
                     if new_retries >= self.transient_retry_threshold {
-                        tracing::error!(
-                            reason,
-                            seq = current_at.0,
-                            retries = new_retries,
-                            "composition hydrator: exhausted retries — promoting to permanent skip",
-                        );
-                        // Permanent skip path: advance past and clear
-                        // stuck state. Stalled flag stays — operator
-                        // intervention required to fully clear.
-                        if let Some(ref m) = self.metrics {
-                            m.hydrator_skip_total
-                                .with_label_values(&[skip_reason::EXHAUSTED_RETRIES])
-                                .inc();
+                        if new_retries == self.transient_retry_threshold {
+                            tracing::error!(
+                                reason,
+                                seq = current_at.0,
+                                retries = new_retries,
+                                "composition hydrator: retry budget spent — stalled, still retrying; NOT advancing (I-CP6)",
+                            );
                         }
-                        last_applied_in_batch = delta.header.sequence;
-                        new_stuck_state = None;
+                        if let Some(ref m) = self.metrics {
+                            m.hydrator_stalled.set(1);
+                        }
                     } else {
                         tracing::debug!(
                             reason,
@@ -465,9 +466,9 @@ impl CompositionHydrator {
                             retries = new_retries,
                             "composition hydrator: transient skip — will retry",
                         );
-                        new_stuck_state = Some((current_at, new_retries));
-                        stop_at_first_transient = true;
                     }
+                    new_stuck_state = Some((current_at, new_retries));
+                    stop_at_first_transient = true;
                 }
             }
         }
@@ -479,7 +480,13 @@ impl CompositionHydrator {
             Some(new_stuck_state)
         } else {
             // No transient skip blocked us → clear any prior stuck
-            // state. (If there was none, this is a no-op.)
+            // state. (If there was none, this is a no-op.) A stall
+            // alarm clears with it, unless the shard is halted.
+            if prior_stuck_state.is_some() && !self.halted_cache {
+                if let Some(ref m) = self.metrics {
+                    m.hydrator_stalled.set(0);
+                }
+            }
             Some(None)
         };
 
@@ -686,9 +693,9 @@ fn stage_create(
     // then in the durable in-memory store. If neither has it, fall
     // back to the transient skip — the producer side either hasn't
     // emitted the NamespaceCreate yet (rolling upgrade), or there's
-    // a delta-ordering bug. Either way the next poll will retry and
-    // the exhausted-retries promotion turns into a permanent skip
-    // if it never resolves.
+    // a delta-ordering bug. Either way the next poll will retry; past
+    // the retry budget the hydrator alarms as stalled and keeps
+    // retrying (I-CP6, G35c).
     let (tenant_id_for_comp, shard_id_for_comp) = if let Some(ns) = staging
         .namespace_inserts
         .iter()
@@ -1587,44 +1594,63 @@ mod tests {
 
     #[tokio::test]
     async fn hydrator_transient_skip_does_not_advance_until_threshold() {
-        // I-CP6 / N-1: a Create whose namespace isn't registered is
-        // a TransientSkip. The hydrator does NOT advance past it, and
-        // the per-delta retry counter accumulates across polls in the
-        // durable stuck_state. After the threshold is exceeded, the
-        // skip is promoted to permanent and the hydrator advances.
+        // I-CP6 as amended 2026-12-15 (G35c): a Create whose namespace
+        // isn't registered is a TransientSkip. The hydrator never
+        // advances past it: after the retry budget it alarms and keeps
+        // retrying. Advancing would lose the acknowledged write once the
+        // log is pruned past it. When the dependency arrives, the delta
+        // applies.
         std::env::set_var("KISEKI_HYDRATOR_TRANSIENT_RETRIES", "3");
 
         // Fresh store with NO namespace registered.
         let store = Arc::new(CompositionStore::new());
         let (log, shard_id) = fresh_log();
 
-        // Create against an unregistered namespace.
         let comp_id = CompositionId(uuid::Uuid::new_v4());
-        let unknown_ns = NamespaceId(uuid::Uuid::from_u128(999));
-        append_create(&log, shard_id, enc_create(comp_id, unknown_ns, 100), vec![]).await;
+        let late_ns = NamespaceId(uuid::Uuid::from_u128(999));
+        append_create(&log, shard_id, enc_create(comp_id, late_ns, 100), vec![]).await;
 
-        let mut hydrator = CompositionHydrator::new(Arc::clone(&store), shard_id);
-        // First two polls: transient — last_applied stays at 0, retry
-        // counter accumulates.
-        for expected in 1..=2 {
+        let metrics = Arc::new(
+            crate::metrics::CompositionMetrics::register(&prometheus::Registry::new()).unwrap(),
+        );
+        let mut hydrator = CompositionHydrator::new(Arc::clone(&store), shard_id)
+            .with_metrics(Arc::clone(&metrics));
+        // Past the budget (3) and beyond: never advances, keeps counting.
+        for expected in 1..=5 {
             assert_eq!(hydrator.poll(&log).await, 0);
             store.with_storage_locked(|s| {
-                assert_eq!(s.last_applied_seq(shard_id).unwrap().0, 0);
+                assert_eq!(
+                    s.last_applied_seq(shard_id).unwrap().0,
+                    0,
+                    "advanced past an un-applied delta after {expected} retries"
+                );
                 assert_eq!(
                     s.stuck_state(shard_id).unwrap(),
                     Some((SequenceNumber(1), expected))
                 );
             });
         }
-        // Third poll: hits threshold (3) → promote to permanent skip,
-        // advance past, clear stuck.
-        assert_eq!(hydrator.poll(&log).await, 0);
+        assert_eq!(metrics.hydrator_stalled.get(), 1, "no stall alarm");
+
+        // The dependency arrives: the delta applies, the stall clears.
+        store.add_namespace(Namespace {
+            id: late_ns,
+            tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+            shard_id,
+            read_only: false,
+            versioning_enabled: false,
+            compliance_tags: Vec::new(),
+            tier_policy: Vec::new(),
+            size_band_pools: crate::namespace::NamespaceSizeBandPools::default(),
+        });
+        assert_eq!(hydrator.poll(&log).await, 1);
         store.with_storage_locked(|s| {
             assert_eq!(s.last_applied_seq(shard_id).unwrap().0, 1);
             assert_eq!(s.stuck_state(shard_id).unwrap(), None);
         });
+        assert!(store.get(comp_id).is_ok());
+        assert_eq!(metrics.hydrator_stalled.get(), 0, "stall alarm not cleared");
 
-        // Cleanup the env var so other tests aren't affected.
         std::env::remove_var("KISEKI_HYDRATOR_TRANSIENT_RETRIES");
     }
 

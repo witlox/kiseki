@@ -55,3 +55,26 @@ clears the stall.
 - **Analyst:** decide whether a dependency that can never be met (a
   namespace that was never created) should become D1's identity case, so
   that the operator action above has a definition in the model.
+
+## Implementer step (2026-12-16)
+
+Checked: the build advanced. Past `KISEKI_HYDRATOR_TRANSIENT_RETRIES`
+the hydrator promoted the skip to permanent (`reason="exhausted_retries"`)
+and moved `last_applied_seq` past the delta, as ADR-040 says.
+
+Fixed to I-CP6 as amended: past the budget the hydrator sets
+`kiseki_composition_hydrator_stalled = 1`, logs one error at the crossing,
+keeps the durable stuck state counting, and does not advance. When the
+delta applies the stuck state and the alarm clear. Test
+`hydrator_transient_skip_does_not_advance_until_threshold` was rewritten to
+the amended rule first and failed against the old code (it asserted the
+promotion before).
+
+Prompted by GH #332 phase 4: with sealed delta payloads, a tenant KEK the
+node cannot fetch is a transient skip, so the old promotion would have
+turned a keyserver outage into lost acknowledged writes on followers.
+
+Still owed: the architect's ADR-040 amendment, including the audited
+operator action for a dependency that never arrives; the analyst's D1
+question. The `exhausted_retries` skip label is no longer emitted.
+
