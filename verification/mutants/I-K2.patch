@@ -1,15 +1,14 @@
-diff --git a/crates/kiseki-crypto/src/envelope.rs b/crates/kiseki-crypto/src/envelope.rs
-index 5ac7b66e..e6ba263f 100644
---- a/crates/kiseki-crypto/src/envelope.rs
-+++ b/crates/kiseki-crypto/src/envelope.rs
-@@ -83,7 +83,9 @@ pub fn seal_envelope(
+diff --git a/crates/kiseki-crypto/src/object_key.rs b/crates/kiseki-crypto/src/object_key.rs
+index 73c5db4f..12cd4702 100644
+--- a/crates/kiseki-crypto/src/object_key.rs
++++ b/crates/kiseki-crypto/src/object_key.rs
+@@ -316,6 +316,9 @@ pub fn seal_object(
      let mut auth_tag = [0u8; GCM_TAG_LEN];
-     auth_tag.copy_from_slice(&ciphertext_with_tag[tag_start..]);
-     ciphertext_with_tag.truncate(tag_start);
--    let ciphertext = ciphertext_with_tag;
-+    // MUTANT (I-K2): encryption bypassed; the plaintext is stored.
-+    let _ = ciphertext_with_tag;
-+    let ciphertext = plaintext.to_vec();
- 
+     auth_tag.copy_from_slice(&ct[tag_start..]);
+     ct.truncate(tag_start);
++    // MUTANT: encryption bypassed; the plaintext is stored.
++    let _ = ct;
++    let ct = plaintext.to_vec();
      Ok(Envelope {
-         ciphertext,
+         ciphertext: ct,
+         auth_tag,

@@ -5220,5 +5220,24 @@ Owner asked how tenant KEKs reach the data path and what #332 includes.
 - **#332 phases 1-3 implemented (2026-12-16):** tenant key group (`5b7ef939`), Rev 2 derivation and object-secret wrap (`6dafa138`, `ed27b8d6`), `ChunkRef` carrying the wrapped secret (phase 3). Records in the #332 escalation.
 - **Owner decision (2026-12-16): phases 3-5 land as one unit.** Until phase 5 the writers store chunk references without a secret and nothing refuses them. Deferred inside this set only: no merge to `main`, and no Tier 2 run counted as #332 evidence, until phase 5 refuses a missing secret on write and read.
 - **Phase 5 done (2026-12-16); the 3-5 deferral is closed.** Delta payloads are sealed by every server writer (`SealedLog`, plus `SealedForwarder` for follower-to-leader forwards) and opened by every hydrator. Chunks are sealed under Rev 2 with the wrapped secret on each `ChunkRef`. Tenant keys come from the keyserver through a cache bounded by I-K15. A missing secret, an unsealed payload or a missing key source is refused. Details, findings and the open items (decrypt-cache window, rewrap worker, cross-tenant opt-in) are in `specs/escalations/2026-12-15-tenant-kek-wraps-no-secret.md`. Phase 6 (harness, scenario, obligation rows, Tier 2) remains before merge.
+- **Phase 6 local work done (2026-12-16); Tier 2 not run.** Local checks:
+  - `make` green: 2,791 + 120 tests, 252 smoke scenarios.
+  - The new `@lemma:I-K4` scenario passed alone.
+  - `verification/run-mutant.sh` killed I-K1, I-K2 and I-K4, each by its lemma's own assertion.
+
+  What landed:
+  - **Decrypt cache.** Plaintext entries expire with their tenant key entry, closing the shred window.
+  - **`@lemma:I-K4` scenario.** A running node whose keyserver is gone keeps its master key, yet refuses a GET once its tenant keys expire.
+  - **Obligation rows.**
+    - I-K4 UNBUILT → WIRED.
+    - I-K1 and I-K2: their mutants had mutated `seal_envelope`, which the gateway no longer calls, so they would have survived nothing. Rewritten against `seal_object` and re-run.
+    - `I-K4.patch` is now the gateway Rev 1 revert, which the scenario kills; the derivation mutant moved to `I-K4-derivation.patch`.
+    - I-K10's single-tenant caveat is gone.
+    - I-K3's family row carries its evidence.
+    - I-T3 stays UNBUILT against **#364**: one process holds every tenant's KEK. That needs an architect decision.
+  - **New issue #363.** `kiseki-admin keys shred` never reaches `ShredTenantKeys`.
+  - **Docs.** `docs/admin/key-management.md` and `docs/api/environment.md` updated.
+
+  Before merge: a Tier 2 run (push plus `bdd.yml` dispatch, owner approval needed).
 - **Owner decision (2026-12-16): GH #358 is an explicit step 6 item**, scheduled after #332 phase 6. It does not block #332's merge: a missed rotation fails closed, as decided under #109. Under Rev 2 it grew: a node holds one master-key epoch and refuses payloads and chunks sealed under another, and re-encrypting a chunk now needs its secret from the reference, which `rewrap_worker` (no production caller) cannot supply. I-K6 stays UNBUILT until it lands.
 - **Owner decision (2026-12-16): #332 phase 4 seals every delta payload (I-K3 as written).** System-authored deltas (namespace-create from the gateway and admin API, migrate-chunk-locations from the slab compactor) are sealed under the tenant KEK like tenant-authored ones; no exemption, no I-K3 amendment. Accepted cost: on a cold KEK cache with the keyserver down, a follower stops hydrating all of that tenant's deltas, placement included. A shredded tenant's deltas are a permanent hydrator skip.

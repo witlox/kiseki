@@ -16,7 +16,7 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
   # gateway in an inline-size and a chunk-size object; after a graceful
   # stop every byte under the server's data dir is scanned for it. The
   # scan also requires the large object to have reached disk, so an empty
-  # data dir cannot pass. Mutant: verification/mutants/I-K1.patch.
+  # data dir cannot pass. Mutant: verification/mutants/I-K1.patch (the Rev 2 seal stores the plaintext).
   @integration @lemma:I-K1
   Scenario: No plaintext reaches a device (I-K1)
     When a client S3 PUTs an inline-size and a chunk-size object carrying a plaintext marker
@@ -26,7 +26,7 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
   # transport routes every Raft and fabric hop through a recording
   # forwarder; the same marker objects are written to node-1. The step
   # requires at least the large object's size to have crossed, so a tap
-  # that saw no replication cannot pass. Mutant: verification/mutants/I-K2.patch.
+  # that saw no replication cannot pass. Mutant: verification/mutants/I-K2.patch (the Rev 2 seal stores the plaintext).
   @integration @multi-node @lemma:I-K2
   Scenario: No plaintext crosses between nodes (I-K2)
     Given a 3-node kiseki cluster whose inter-node traffic is recorded
@@ -56,7 +56,8 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
   # its tenant keys expire a read of the same object must be refused:
   # holding the master key does not open a tenant's data. Under ADR-003
   # Rev 1 the master key alone opened every chunk, so the read would
-  # succeed. Mutant: the gateway sealing and opening with the Rev 1 calls.
+  # succeed. Mutant: verification/mutants/I-K4.patch (the gateway sealing
+  # and opening with the Rev 1 calls).
   @integration @lemma:I-K4
   Scenario: Holding the master key does not open a tenant's data (I-K4)
     Given a storage node that holds tenant keys for 5 seconds and caches no plaintext

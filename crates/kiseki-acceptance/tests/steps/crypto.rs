@@ -1179,7 +1179,7 @@ async fn then_unwrap_epoch(w: &mut KisekiWorld, epoch: u64) {
 // object; after a graceful stop every byte under the server's data dir is
 // scanned for it. The scan also requires that the large object reached
 // disk at all, so an empty or redirected data dir cannot pass. Mutant:
-// `verification/mutants/I-K1.patch` (seal stores the plaintext).
+// `verification/mutants/I-K1.patch` (the Rev 2 seal, `seal_object`, stores the plaintext).
 
 /// 32 bytes no other code path writes.
 const IK1_MARKER: &[u8; 32] = b"KISEKI-I-K1-PLAINTEXT-MARKER-v01";
@@ -1374,7 +1374,7 @@ async fn then_get_refused_after_ttl(w: &mut KisekiWorld) {
 // requires that at least the large object's size crossed, so a tap that
 // saw no replication cannot pass. In-process hops (gateway to log, gateway
 // to chunk on one node) have no wire and are not observed here. Mutant:
-// `verification/mutants/I-K2.patch` (seal stores the plaintext).
+// `verification/mutants/I-K2.patch` (the Rev 2 seal, `seal_object`, stores the plaintext).
 
 #[given("a 3-node kiseki cluster whose inter-node traffic is recorded")]
 async fn given_tapped_cluster(w: &mut KisekiWorld) {
