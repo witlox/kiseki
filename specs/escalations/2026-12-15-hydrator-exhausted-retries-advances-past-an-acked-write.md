@@ -78,3 +78,17 @@ Still owed: the architect's ADR-040 amendment, including the audited
 operator action for a dependency that never arrives; the analyst's D1
 question. The `exhausted_retries` skip label is no longer emitted.
 
+
+## Architect step (2026-12-16, GH #368)
+
+ADR-040 rev 5 amends §D5.1 and its I-CP6 restatement to the spec: past the
+retry budget the hydrator alarms and keeps retrying, and does not advance.
+The metric table no longer lists `exhausted_retries`, and the unused
+`skip_reason::EXHAUSTED_RETRIES` constant is removed from
+`kiseki-composition/src/metrics.rs`, so the label cannot come back.
+
+Still owed, and the reason this file stays open:
+- **Architect:** the explicit, audited operator action that clears a
+  dependency which can never arrive. Rev 5 states that it must exist and
+  must not be a timeout; it does not design it.
+- **Analyst:** whether such a delta becomes D1's identity case.

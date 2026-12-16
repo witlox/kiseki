@@ -19,6 +19,16 @@ ADR-036 (LogOps shard management)
 
 ## Revision history
 
+- **rev 5** (2026-12-16, GH #368): §D5.1 and the I-CP6 restatement
+  follow I-CP6 as amended on 2026-12-15 (`theorem.md` §7 G35c). Past the
+  transient-retry budget the hydrator alarms and keeps retrying; it no
+  longer promotes the skip to permanent or advances past the delta. The
+  earlier text accepted losing one acknowledged write to avoid a stall;
+  the spec does not (`specs/escalations/2026-12-15-hydrator-exhausted-retries-advances-past-an-acked-write.md`).
+  The code has stalled since 2026-12-16. **Not decided here:** the
+  audited operator action that clears a dependency which can never
+  arrive, and whether such a delta becomes D1's identity case (analyst).
+  Until both exist, such a delta stalls its shard's hydrator.
 - **rev 3** (Phase 23e): §D6.2 is decided, in engine-neutral terms. A
   shard snapshot carries the shard base and its boundary; the bundle's
   format and channel are implementation choices, not a sibling ADR
@@ -378,14 +388,22 @@ counter exceeds `KISEKI_HYDRATOR_TRANSIENT_RETRIES` (default
 
 - log at error with the delta's seq + tenant + comp_id;
 - emit `kiseki_composition_hydrator_stalled = 1`;
-- advance past the delta (refusing forever blocks worse failure
-  modes than losing one record);
-- increment `kiseki_composition_hydrator_skip_total{reason="exhausted_retries"}`.
+- keep retrying, and do **not** advance past the delta (rev 5,
+  I-CP6 as amended). Advancing would leave the store differing from
+  the log once the dependency arrives, and lose the acknowledged write
+  once the log is pruned past it.
 
-Operators alarming on the stalled gauge or the
-`exhausted_retries` counter can investigate. Common cause:
-namespace not yet replicated to this node (Phase 18 territory) —
-the alarm and the metric label make this diagnosable.
+Operators alarming on the stalled gauge can investigate. Common
+cause: namespace not yet replicated to this node (Phase 18
+territory); the stall clears when it arrives. A dependency that can
+never arrive (a namespace that was never created) stalls the shard's
+hydrator until an operator acts. That action must be explicit and
+audited, never a timeout; it is not yet designed (rev 5).
+
+Rev 2 to rev 4 said: past the budget, advance past the delta
+("refusing forever blocks worse failure modes than losing one
+record") and count `reason="exhausted_retries"`. That label is no
+longer emitted.
 
 This is the algorithmic shape; the implementer picks the exact
 typed-error mapping. The minimum surface:
@@ -691,7 +709,7 @@ implementer adds these counters / gauges / histograms to
 | `kiseki_composition_lru_evicted_total` | counter | — | thrashing detection |
 | `kiseki_composition_hydrator_apply_duration_seconds` | histogram | — | RYW retry budget rationale (F-4) |
 | `kiseki_composition_hydrator_last_applied_seq` | gauge | `shard_id` | replication lag |
-| `kiseki_composition_hydrator_skip_total` | counter | `reason` (∈{`bad_payload`,`unknown_op`,`exhausted_retries`,`schema_too_new`,`decode`}) | catches F-1 |
+| `kiseki_composition_hydrator_skip_total` | counter | `reason` (∈{`bad_payload`,`unknown_op`,`schema_too_new`,`decode`}; `exhausted_retries` was removed in rev 5) | catches F-1 |
 | `kiseki_composition_hydrator_stalled` | gauge | — | halt-mode signal (D5.1, D6.3) |
 | `kiseki_composition_redb_commit_errors_total` | counter | — | catches F-8 (disk full, I/O) |
 | `kiseki_composition_redb_read_txn_active` | gauge | — | reader contention (F-11) |
@@ -794,9 +812,9 @@ the implementation lands, then `Confirmed`):
   `NamespaceNotFound`) does **not** advance — the hydrator
   retries on the next poll. After
   `KISEKI_HYDRATOR_TRANSIENT_RETRIES` consecutive transient skips
-  (default 100, ≈ 10 s at 100 ms poll), the skip is promoted to
-  permanent (case b) with `reason="exhausted_retries"` and the
-  hydrator alarms via `kiseki_composition_hydrator_stalled`.
+  (default 100, ≈ 10 s at 100 ms poll), the hydrator alarms via
+  `kiseki_composition_hydrator_stalled` and keeps retrying; it does
+  not advance past `D` (rev 5; I-CP6 as amended 2026-12-15).
 
   This invariant addresses adversary F-1: under in-memory state
   the no-advance-on-error semantic was implicit and self-healing;

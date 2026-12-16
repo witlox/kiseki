@@ -5421,6 +5421,19 @@ I-Auth1 stays UNBUILT. Docs updated: `docs/admin/configuration.md`,
 `deployment.md`, `key-management.md`, `docs/operations/troubleshooting.md`,
 `docs/README.md`.
 
+### Step 6: #368, ADR-040 follows I-CP6 (2026-12-16)
+
+ADR-040 rev 5 amends §D5.1 and the I-CP6 restatement: past the transient
+retry budget the hydrator alarms and keeps retrying; it no longer advances
+past the delta. The metric table drops `exhausted_retries`, and the unused
+constant for that label is removed from `kiseki-composition`. Checks:
+`adr-mirror` and `adr-impl-refs` OK; `kiseki-composition` 133 tests pass.
+
+Owed, and not mine to settle: the audited operator action for a
+dependency that never arrives (architect) and whether that delta becomes
+D1's identity case (analyst). Until then such a delta stalls its shard's
+hydrator. #368 and the escalation stay open for these.
+
 ### Step 0: #361's in-band port holder identified (2026-12-16)
 
 #361 left the in-band port holder unidentified. It is the server itself.
