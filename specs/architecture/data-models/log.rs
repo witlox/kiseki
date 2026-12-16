@@ -69,17 +69,59 @@ pub struct ShardInfo {
     pub split_config: ShardSplitConfig,
 }
 
+/// Shard lifecycle (Phase 24 step 7). Writes are accepted only in
+/// `Healthy` and `Splitting` (I-O1); every other state refuses them with a
+/// retriable error.
+///
+/// | from | to | trigger | owner |
+/// |---|---|---|---|
+/// | (create) | Healthy | namespace creation or split child | I-L10, ADR-033 |
+/// | Healthy | Splitting | split (I-L6, I-L11); refused while Merging or Maintenance | ADR-034, I-O6 |
+/// | Splitting | Healthy | split committed; on failure the split is rolled back | I-L17 |
+/// | Healthy | Merging | merge of two adjacent shards; refused if either is busy | I-L13, ADR-034 F-O6 |
+/// | Merging | Healthy | merge aborted (MergeAborted) | ADR-034 ADV-034-2 |
+/// | Merging, Splitting | Retiring | the shard's range is now owned elsewhere | I-L16 |
+/// | Retiring | (removed) | intent set empty | I-L16 |
+/// | any but Retiring | Maintenance | admin | I-O6 |
+/// | Maintenance | prior state | admin | I-O6 |
+/// | any | Election / QuorumLost | Raft observation, not a command | I-L2 |
+///
+/// Disagreements with the code: escalation 2026-12-16-state-machines-spec-and-code-disagree.md.
 pub enum ShardState {
     Healthy,
     /// Leader election in progress
     Election,
     /// Quorum lost — writes unavailable
     QuorumLost,
-    /// Split in progress — writes buffered for new key range
+    /// Split in progress — writes continue for the existing range (I-O1)
     Splitting { boundary: [u8; 32], new_shard: ShardId },
+    /// Merge in progress (ADR-034)
+    Merging { partner: ShardId },
+    /// Range handed off; awaiting empty intent set (I-L16)
+    Retiring,
     /// Read-only maintenance mode (I-O6)
     Maintenance,
 }
+
+/// Replicated commands of the shard-log Raft group (Phase 24 step 7).
+/// Every command is applied deterministically: apply reads no clock and no
+/// node-local configuration (theorem (R); #373 records the code that does).
+///
+/// | command | effect | owner |
+/// |---|---|---|
+/// | AppendDelta | append one delta; key must be in range (checked at apply) | I-L1, ADR-033 §5a |
+/// | ChunkAndDelta | append a delta and create/increment its chunk rows | I-C2 |
+/// | IncorporateIntent(s) | incorporate an acked intent once (dedup on its sequence) | ADR-047, I-L16 |
+/// | Increment/DecrementChunkRefcount | refcount ±1; tombstone at zero | I-C2 |
+/// | SetMaintenance | enter/leave Maintenance | I-O6 |
+/// | AdvanceWatermark | consumer position, monotone; may move the GC boundary | I-L4 |
+/// | SetShardState | lifecycle transition per `ShardState` | ADR-034 |
+/// | UpdateShardRange | new range, `start < end` | I-L15, ADR-033 |
+/// | SetShardConfig | split thresholds | I-L6 |
+///
+/// A snapshot carries every replicated field (range, state, config, chunk
+/// rows, dedup window included) together with the shard base (I-V1, ADR-040).
+pub enum LogCommandSet {}
 
 /// Configurable split thresholds.
 /// Spec: I-L6 (hard ceiling, multi-dimension)

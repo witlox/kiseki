@@ -5265,6 +5265,11 @@ node-10 of the 20-node cluster (383/384 again, same failure):
   green runs are still owed, starting with run 15.
 - **Run 15: green, 393/393** (`c55e1baa`, run 49884213812). Run 16 is
   49889733949 at `41bb343d` (Raft mTLS).
+- **Tier 3 attempted, not run** (2026-12-16, `make e2e` at `7de5e575`): the
+  server image build failed at `apt-get update`, "Unable to connect to
+  deb.debian.org:80" from inside the build container. A network limit of
+  the session's environment, not a code result; no test ran. Owed: a run
+  from an environment with network access.
 
 ### Step 6: #358 scoped (2026-12-16)
 
@@ -5450,6 +5455,19 @@ Not covered:
 I-Auth1 stays UNBUILT. Docs updated: `docs/admin/configuration.md`,
 `deployment.md`, `key-management.md`, `docs/operations/troubleshooting.md`,
 `docs/README.md`.
+
+### Step 7: state machines captured (2026-12-16)
+
+Two read-only passes read every Raft apply function and every lifecycle
+transition site. Specs (`data-models/`): `ShardState` gains `Merging` and
+`Retiring` plus its transition table; new `LogCommandSet`, `NodeState`,
+`HydratorState`, `MultipartState`, `ViewState`; transitions on
+`DeviceState`, `AdvisoryState`, `AccessRequestStatus`,
+`FederationStatus`. `api-contracts.md` gains the key and control-plane
+command sets. Docs: `raft.md` "What ships", `cluster-management.md`
+merge, device and node notes. Disagreements:
+`specs/escalations/2026-12-16-state-machines-spec-and-code-disagree.md`;
+code defects #373, #374. Not checked: the docs pages beyond these two.
 
 ### Step 6 closed (2026-12-16, owner re-scope)
 

@@ -56,6 +56,15 @@ pub struct StreamProcessorState {
     pub has_cached_tenant_key: bool,
 }
 
+/// View lifecycle. Building → Active on the first watermark advance;
+/// Building, Active → Discarded (admin). Discarded is terminal and refuses
+/// reads and pins.
+pub enum ViewState {
+    Building,
+    Active,
+    Discarded,
+}
+
 pub enum StreamProcessorStatus {
     Running,
     /// Behind staleness bound — alerts raised

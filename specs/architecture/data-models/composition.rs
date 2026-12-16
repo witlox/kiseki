@@ -3,6 +3,33 @@
 
 use crate::common::*;
 use crate::log::*;
+
+/// Per-shard composition hydrator (I-CP2, I-CP5, I-CP5b, I-CP6, ADR-040).
+///
+/// | from | to | trigger |
+/// |---|---|---|
+/// | Running | Running, `last_applied` advanced | delta applied or permanently skipped, batch durably committed |
+/// | Running | Stalled (alarm) | transient failure past the retry budget; never advances past it (I-CP6) |
+/// | Stalled | Running | the delta applies |
+/// | Running, Stalled | Halted | positive evidence of a compaction gap (I-CP5) |
+/// | Halted | Running | a shard base at or after `last_applied` is installed (ADR-040 §D6.2), or the operator clears this shard's halt (I-CP5b) |
+///
+/// Halted is recorded durably before it takes effect, and per shard: one
+/// shard's stall or halt neither sets nor clears another's (I-CP5b).
+pub enum HydratorState {
+    Running { last_applied: SequenceNumber },
+    Stalled { last_applied: SequenceNumber, retries: u32 },
+    Halted { last_applied: SequenceNumber },
+}
+
+/// Multipart upload (S3 surface). InProgress → Finalized only once the
+/// composition is durably created; InProgress → Aborted. A failed finalize
+/// leaves the upload InProgress. Terminal uploads are pruned.
+pub enum MultipartState {
+    InProgress,
+    Finalized,
+    Aborted,
+}
 use crate::chunk::*;
 
 // --- Composition ---

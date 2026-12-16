@@ -215,7 +215,11 @@ kiseki-storage --endpoint http://node1:9100 shards merge <left> <right>
 ```
 
 Without `--pivot` the split point is the midpoint of the shard's key
-range. The gRPC handler forwards to the shard leader.
+range. The gRPC handler forwards to the shard leader. `--pivot` is
+forwarded but not yet used: the split point is always the midpoint.
+
+**`shards merge` is refused** (`FAILED_PRECONDITION`, GH #338). A
+failed split can leave the source shard in `Splitting` (#374).
 
 **Specified, not built — automatic split (I-L6):** a hard ceiling on
 delta count, byte size or write throughput forces a split, while
@@ -333,9 +337,12 @@ kiseki-storage --endpoint http://node1:9100 device-health [--device <id>]
 > `kiseki-storage … repairs list` and a scrub
 > (`kiseki-storage … scrub`) that its chunks have replicas elsewhere.
 
-Specified device lifecycle (I-D2, not verified as enforced here):
-`Healthy -> Degraded -> Evacuating -> Failed -> Removed`, with every
-transition audited.
+Specified device lifecycle: `DeviceState` in
+`specs/architecture/data-models/chunk.rs`. **No device state changes in
+production today**: every device stays `Healthy` (ADR-050 is unbuilt).
+Node states (`Active`, `Degraded`, `Failed`, `Draining`, `Evicted`)
+likewise never change: no component sets `Degraded` or `Failed`, and
+drain is refused.
 
 ### Pool capacity thresholds
 
