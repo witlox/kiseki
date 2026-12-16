@@ -197,3 +197,16 @@ storage processes). The phase 1 item "admission is CA-only" is closed.
 Still owed: the response buffer carrying the key is not zeroized after
 tonic encodes it; follower write forwarding. Next: phase 4, the storage
 node fetching its key and failing closed.
+
+## Phase 4: open question found (2026-12-16)
+
+The storage-node consumers of the key can all take it late (gateway
+seal/open at `mem_gateway.rs` 1245/2108/2939, the dedup HMAC key,
+`SigningKeys::rotate`, the pNFS MAC key behind an `RwLock`), so the
+decided behaviour (up, not ready, typed refusal, background retry) is a
+contained refactor. But a node fetches its key only with a `fabric`
+certificate, and the BDD clusters, the single-server harness and the
+default compose run plaintext with no node certificate
+(`ClusterHarness::start_mtls` and `docker-compose.3node-tls.yml` are the
+exceptions). "One keyserver per BDD cluster" therefore also means a
+certificate for every test node. Put to the owner before phase 4.
