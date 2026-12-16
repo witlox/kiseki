@@ -5270,6 +5270,15 @@ node-10 of the 20-node cluster (383/384 again, same failure):
   deb.debian.org:80" from inside the build container. A network limit of
   the session's environment, not a code result; no test ran. Owed: a run
   from an environment with network access.
+- **Tier 3, second attempt** (2026-12-16): still no test result. With the
+  image built on the host network (Docker's bridge has no outbound route
+  on this host), the single-node stack came up and served `/health` 200
+  with the keyserver's master key. Four harness defects stand between it
+  and a run: the `/dev/tcp` healthchecks ran under dash and could never
+  pass (fixed: `bash -c`); `make e2e` tears down without `-v`, so an old
+  volume's pre-per-shard Raft log is refused at start (correctly); the
+  fixtures run their own `docker compose up` and `docker build`, which need
+  the bridge network; `.venv/bin/pytest`'s interpreter path is stale.
 
 ### Step 6: #358 scoped (2026-12-16)
 

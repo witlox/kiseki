@@ -87,7 +87,7 @@ services:
       # GH #109: /health is 200 only once the node holds its system
       # master key from the keyserver (503 before), so `--wait` means
       # "can serve data", not just "port bound".
-      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9090 && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && timeout 2 head -1 <&3 | grep -q ' 200'"]
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9090 && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && timeout 2 head -1 <&3 | grep -q ' 200'"]
       interval: 2s
       timeout: 2s
       retries: 15
@@ -157,7 +157,7 @@ services:
       # GH #109: /health is 200 only once the node holds its system
       # master key from the keyserver (503 before), so `--wait` means
       # "can serve data", not just "port bound".
-      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9090 && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && timeout 2 head -1 <&3 | grep -q ' 200'"]
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9090 && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && timeout 2 head -1 <&3 | grep -q ' 200'"]
       interval: 2s
       timeout: 2s
       retries: 15
@@ -227,7 +227,7 @@ services:
       # GH #109: /health is 200 only once the node holds its system
       # master key from the keyserver (503 before), so `--wait` means
       # "can serve data", not just "port bound".
-      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9090 && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && timeout 2 head -1 <&3 | grep -q ' 200'"]
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9090 && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && timeout 2 head -1 <&3 | grep -q ' 200'"]
       interval: 2s
       timeout: 2s
       retries: 15
