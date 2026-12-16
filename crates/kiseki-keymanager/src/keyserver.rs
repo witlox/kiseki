@@ -1,5 +1,7 @@
 //! `kiseki-keyserver`: one member of the system key manager's Raft group
-//! (ADR-007, GH #109).
+//! (ADR-007, GH #109) and of the Internal-mode tenant key group (ADR-028
+//! §6, GH #332). Both groups share one Raft port, each under its own
+//! group id, log and at-rest key.
 //!
 //! Runs on dedicated nodes, separate from storage nodes. It holds the
 //! system master keys in memory, keeps its Raft log sealed at rest with a
@@ -26,13 +28,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use kiseki_proto::v1::key_manager_service_server::KeyManagerServiceServer;
+use kiseki_proto::v1::tenant_key_store_service_server::TenantKeyStoreServiceServer;
 use kiseki_transport::config::TlsConfig;
 use kiseki_transport::roles::{cluster_role_id, ROLE_KEYSERVER};
 use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 
 use crate::grpc::KeyManagerGrpc;
 use crate::node_identity::{select_node_identity, NodeIdentityInputs};
+use crate::raft::openraft_store::GroupKind;
 use crate::raft::{KeyGroupStorage, KeyGroupTls, OpenRaftKeyStore};
+use crate::tenant_grpc::TenantKeyStoreGrpc;
+use crate::tenant_keys::TenantKeyGroup;
 
 /// Default `KeyManagerService` listener.
 pub const DEFAULT_GRPC_ADDR: &str = "0.0.0.0:9400";
@@ -175,6 +181,59 @@ fn read(path: &PathBuf) -> Result<Vec<u8>, KeyserverError> {
     std::fs::read(path).map_err(|e| KeyserverError::Tls(format!("read {}: {e}", path.display())))
 }
 
+type ListenerTask = tokio::task::JoinHandle<std::io::Result<()>>;
+
+/// Start this member of both key groups on one Raft listener (ADR-041
+/// multiplexing): the system group and the tenant key group register
+/// under their own group ids. A single member has no network.
+async fn start_groups(
+    config: &KeyserverConfig,
+    identity: &dyn crate::node_identity::NodeIdentitySource,
+    tls: KeyGroupTls,
+) -> Result<(OpenRaftKeyStore, TenantKeyGroup, Option<ListenerTask>), KeyserverError> {
+    let multi = config.peers.len() > 1;
+    let (registry, raft_listener) = if multi {
+        let listener = kiseki_raft::RaftRpcListener::new(
+            config.peers[&config.node_id].clone(),
+            Some(Arc::clone(&tls.server)),
+        );
+        let registry = listener.registry();
+        (Some(registry), Some(tokio::spawn(listener.run())))
+    } else {
+        (None, None)
+    };
+    let storage = || KeyGroupStorage {
+        data_dir: &config.data_dir,
+        identity,
+    };
+    let started = tokio::try_join!(
+        OpenRaftKeyStore::start(
+            GroupKind::System,
+            config.node_id,
+            &config.peers,
+            Some(storage()),
+            Some(tls.clone()),
+            registry.clone(),
+        ),
+        TenantKeyGroup::start(
+            config.node_id,
+            &config.peers,
+            Some(storage()),
+            Some(tls),
+            registry,
+        ),
+    );
+    match started {
+        Ok((store, tenants)) => Ok((store, tenants, raft_listener)),
+        Err(e) => {
+            if let Some(h) = raft_listener {
+                h.abort();
+            }
+            Err(e.into())
+        }
+    }
+}
+
 /// Start this member, wait until it holds the group's current epoch,
 /// then serve `KeyManagerService` over mTLS until `shutdown` resolves.
 ///
@@ -228,17 +287,9 @@ pub async fn run(
         members = config.peers.len().max(1),
         "keyserver: joining the key group"
     );
-    let store = OpenRaftKeyStore::new(
-        config.node_id,
-        &config.peers,
-        Some(KeyGroupStorage {
-            data_dir: &config.data_dir,
-            identity: identity.as_ref(),
-        }),
-        Some(tls),
-    )
-    .await?;
+    let (store, tenants, raft_listener) = start_groups(&config, identity.as_ref(), tls).await?;
     let store = Arc::new(store);
+    let tenants = Arc::new(tenants);
     tracing::info!(grpc = %config.grpc_addr, "keyserver: holding the current epoch; serving");
 
     let grpc_tls = ServerTlsConfig::new()
@@ -250,12 +301,21 @@ pub async fn run(
         .add_service(KeyManagerServiceServer::new(KeyManagerGrpc::delivering(
             Arc::clone(&store),
         )))
+        .add_service(TenantKeyStoreServiceServer::new(TenantKeyStoreGrpc::new(
+            Arc::clone(&tenants),
+        )))
         .serve_with_shutdown(config.grpc_addr, shutdown)
         .await
         .map_err(|e| KeyserverError::Serve(e.to_string()));
 
+    if let Some(h) = raft_listener {
+        h.abort();
+    }
     if let Ok(store) = Arc::try_unwrap(store) {
         store.shutdown().await;
+    }
+    if let Ok(tenants) = Arc::try_unwrap(tenants) {
+        tenants.shutdown().await;
     }
     result
 }

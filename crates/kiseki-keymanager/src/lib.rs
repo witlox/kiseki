@@ -32,6 +32,8 @@ pub mod raft_store;
 pub mod rewrap_worker;
 pub mod rotation_monitor;
 pub mod store;
+pub mod tenant_grpc;
+pub mod tenant_keys;
 
 #[cfg(feature = "kms-aws")]
 pub mod aws_provider;

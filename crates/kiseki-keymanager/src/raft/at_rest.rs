@@ -21,7 +21,11 @@ use crate::node_identity::{derive_at_rest_key, NodeIdentityError, NodeIdentitySo
 
 /// Domain separator in the HKDF salt, so this key differs from every
 /// other key derived from the same node identity.
-const SALT_DOMAIN: &[u8] = b"kiseki-keyserver/raft-log/v1/";
+pub(crate) const SALT_DOMAIN: &[u8] = b"kiseki-keyserver/raft-log/v1/";
+
+/// The tenant key group's domain (GH #332): its own at-rest key, so a
+/// copy of one group's log does not open the other's.
+pub(crate) const TENANT_SALT_DOMAIN: &[u8] = b"kiseki-keyserver/tenant-raft-log/v1/";
 
 /// AES-256-GCM sealer keyed by a node-local key.
 pub struct KeyLogSealer {
@@ -38,7 +42,16 @@ impl KeyLogSealer {
         identity: &dyn NodeIdentitySource,
         node_id: u64,
     ) -> Result<Self, NodeIdentityError> {
-        let mut salt = SALT_DOMAIN.to_vec();
+        Self::for_node_in(identity, node_id, SALT_DOMAIN)
+    }
+
+    /// As [`Self::for_node`], under another group's salt domain.
+    pub(crate) fn for_node_in(
+        identity: &dyn NodeIdentitySource,
+        node_id: u64,
+        domain: &[u8],
+    ) -> Result<Self, NodeIdentityError> {
+        let mut salt = domain.to_vec();
         salt.extend_from_slice(&node_id.to_be_bytes());
         Ok(Self {
             key: derive_at_rest_key(identity, &salt)?,

@@ -27,6 +27,44 @@ pub const KEYMANAGER_RAFT_GROUP_ID: ShardId = ShardId(Uuid::from_u128(
     0x6b65_794d_676d_725f_5261_6674_4772_6f70_u128, // "keyMgmr_RaftGrop" ASCII
 ));
 
+/// `ShardId` of the tenant key group (GH #332, ADR-028 §6): a second
+/// group in the keyserver, multiplexed on the same Raft port.
+pub const TENANT_KEY_RAFT_GROUP_ID: ShardId = ShardId(Uuid::from_u128(
+    0x7465_6e61_6e74_4b65_7947_726f_7570_7631_u128, // "tenantKeyGroupv1" ASCII
+));
+
+/// Which of the keyserver's two Raft groups a store is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GroupKind {
+    /// System master keys (ADR-007).
+    System,
+    /// Internal-mode tenant KEKs and tenant roots (ADR-028 §6).
+    Tenant,
+}
+
+impl GroupKind {
+    fn group_id(self) -> ShardId {
+        match self {
+            Self::System => KEYMANAGER_RAFT_GROUP_ID,
+            Self::Tenant => TENANT_KEY_RAFT_GROUP_ID,
+        }
+    }
+
+    fn log_dir(self) -> &'static str {
+        match self {
+            Self::System => "keymanager",
+            Self::Tenant => "tenantkeys",
+        }
+    }
+
+    fn seal_domain(self) -> &'static [u8] {
+        match self {
+            Self::System => super::at_rest::SALT_DOMAIN,
+            Self::Tenant => super::at_rest::TENANT_SALT_DOMAIN,
+        }
+    }
+}
+
 use zeroize::Zeroizing;
 
 use super::at_rest::KeyLogSealer;
@@ -45,7 +83,8 @@ type C = KeyTypeConfig;
 /// without an identity: the log carries master keys and is never
 /// written unsealed (GH #109, ADR-007).
 pub struct KeyGroupStorage<'a> {
-    /// Data directory; the log lives under `raft/keymanager`.
+    /// Data directory; the log lives under `raft/keymanager` (system
+    /// group) or `raft/tenantkeys` (tenant group).
     pub data_dir: &'a std::path::Path,
     /// Node identity the sealing key is derived from.
     pub identity: &'a dyn NodeIdentitySource,
@@ -71,9 +110,9 @@ pub struct KeyGroupTls {
 /// Writes go through `client_write()` and so succeed on the leader
 /// only; reads come from the member's applied state.
 pub struct OpenRaftKeyStore {
-    node_id: u64,
-    raft: Raft<C, KeyStateMachine>,
-    state: Arc<tokio::sync::Mutex<StateMachineInner>>,
+    pub(crate) node_id: u64,
+    pub(crate) raft: Raft<C, KeyStateMachine>,
+    pub(crate) state: Arc<tokio::sync::Mutex<StateMachineInner>>,
     /// The member's Raft listener (multi-member groups only); aborted on
     /// drop so a stopped member stops answering its peers.
     listener: Option<tokio::task::JoinHandle<Result<(), std::io::Error>>>,
@@ -93,12 +132,15 @@ impl Drop for OpenRaftKeyStore {
 /// with no record of the purged epochs (I-K21: an epoch any object still
 /// needs must stay durable). The log grows by one entry per rotation, so
 /// keeping all of it costs nothing.
-fn tls_network(tls: Option<&KeyGroupTls>) -> Result<TcpNetworkFactory<C>, KeyManagerError> {
+fn tls_network(
+    tls: Option<&KeyGroupTls>,
+    group: ShardId,
+) -> Result<TcpNetworkFactory<C>, KeyManagerError> {
     let tls = tls.ok_or(KeyManagerError::Misconfigured(
         "a multi-member key group requires mTLS",
     ))?;
     Ok(TcpNetworkFactory::<C>::with_tls(
-        KEYMANAGER_RAFT_GROUP_ID,
+        group,
         Arc::clone(&tls.client),
     ))
 }
@@ -107,6 +149,31 @@ fn key_group_config() -> Arc<openraft::Config> {
     let mut config = (*KisekiRaftConfig::default_config()).clone();
     config.snapshot_policy = openraft::SnapshotPolicy::Never;
     Arc::new(config)
+}
+
+type ListenerTask = tokio::task::JoinHandle<Result<(), std::io::Error>>;
+
+/// Make a multi-member group reachable: register on the shared listener
+/// if there is one, else open this group's own. A single member (no TLS)
+/// has no network.
+fn listen(
+    raft: &Raft<C, KeyStateMachine>,
+    group: ShardId,
+    tls: Option<&KeyGroupTls>,
+    registry: Option<kiseki_raft::RegistryHandle>,
+    own_addr: Option<&String>,
+) -> Option<ListenerTask> {
+    let tls = tls?;
+    if let Some(registry) = registry {
+        registry.register_shard(group, Arc::new(raft.clone()));
+        return None;
+    }
+    let addr = own_addr?.clone();
+    let raft = Arc::new(raft.clone());
+    let server = Arc::clone(&tls.server);
+    Some(tokio::spawn(async move {
+        tcp_transport::run_single_raft_group_listener::<C>(&addr, group, raft, Some(server)).await
+    }))
 }
 
 impl OpenRaftKeyStore {
@@ -137,6 +204,21 @@ impl OpenRaftKeyStore {
         storage: Option<KeyGroupStorage<'_>>,
         tls: Option<KeyGroupTls>,
     ) -> Result<Self, KeyManagerError> {
+        Self::start(GroupKind::System, node_id, peers, storage, tls, None).await
+    }
+
+    /// Start a member of either group. With `registry`, a multi-member
+    /// group registers on that shared Raft listener (the keyserver runs
+    /// both groups on one port) instead of opening its own.
+    pub(crate) async fn start(
+        kind: GroupKind,
+        node_id: u64,
+        peers: &BTreeMap<u64, String>,
+        storage: Option<KeyGroupStorage<'_>>,
+        tls: Option<KeyGroupTls>,
+        registry: Option<kiseki_raft::RegistryHandle>,
+    ) -> Result<Self, KeyManagerError> {
+        let group = kind.group_id();
         let config = key_group_config();
         let state_inner = Arc::new(tokio::sync::Mutex::new(StateMachineInner::new()));
         let state_machine = KeyStateMachine::new(Arc::clone(&state_inner));
@@ -171,14 +253,16 @@ impl OpenRaftKeyStore {
         let (raft, already_initialized) = if let Some(storage) = storage {
             let raft_dir = storage.data_dir.join("raft");
             std::fs::create_dir_all(&raft_dir).map_err(|_| KeyManagerError::Unavailable)?;
-            let sealer = KeyLogSealer::for_node(storage.identity, node_id)
+            let sealer = KeyLogSealer::for_node_in(storage.identity, node_id, kind.seal_domain())
                 .map_err(|_| KeyManagerError::Unavailable)?;
-            let log_store =
-                FjallRaftLogStore::<C>::open_sealed(&raft_dir.join("keymanager"), Arc::new(sealer))
-                    .map_err(|_| KeyManagerError::Unavailable)?;
+            let log_store = FjallRaftLogStore::<C>::open_sealed(
+                &raft_dir.join(kind.log_dir()),
+                Arc::new(sealer),
+            )
+            .map_err(|_| KeyManagerError::Unavailable)?;
             let has_state = log_store.has_state();
             let raft = if multi {
-                let network = tls_network(tls.as_ref())?;
+                let network = tls_network(tls.as_ref(), group)?;
                 Raft::new(node_id, config, network, log_store, state_machine).await
             } else {
                 let network = StubNetworkFactory::<C>::new();
@@ -189,7 +273,7 @@ impl OpenRaftKeyStore {
         } else {
             let log_store = MemLogStore::<C>::new();
             let raft = if multi {
-                let network = tls_network(tls.as_ref())?;
+                let network = tls_network(tls.as_ref(), group)?;
                 Raft::new(node_id, config, network, log_store, state_machine).await
             } else {
                 let network = StubNetworkFactory::<C>::new();
@@ -199,23 +283,7 @@ impl OpenRaftKeyStore {
             (raft, false)
         };
 
-        let listener = match &tls {
-            Some(tls) => {
-                let addr = peers[&node_id].clone();
-                let raft = Arc::new(raft.clone());
-                let server = Arc::clone(&tls.server);
-                Some(tokio::spawn(async move {
-                    tcp_transport::run_single_raft_group_listener::<C>(
-                        &addr,
-                        KEYMANAGER_RAFT_GROUP_ID,
-                        raft,
-                        Some(server),
-                    )
-                    .await
-                }))
-            }
-            None => None,
-        };
+        let listener = listen(&raft, group, tls.as_ref(), registry, peers.get(&node_id));
 
         // One initializer: concurrent `initialize` calls with the same
         // membership are tolerated by openraft, but one is enough and
@@ -233,8 +301,19 @@ impl OpenRaftKeyStore {
             state: state_inner,
             listener,
         };
-        store.await_current_epoch().await?;
+        match kind {
+            GroupKind::System => store.await_current_epoch().await?,
+            GroupKind::Tenant => store.await_leader().await,
+        }
         Ok(store)
+    }
+
+    /// Wait until the group has elected a leader (the tenant group has
+    /// no epoch to bootstrap).
+    async fn await_leader(&self) {
+        while self.raft.current_leader().await.is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     }
 
     /// Wait until this member holds a current epoch. The leader creates

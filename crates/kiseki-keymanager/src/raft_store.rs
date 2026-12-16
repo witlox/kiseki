@@ -49,6 +49,37 @@ pub enum KeyCommand {
         /// The epoch to mark.
         epoch: u64,
     },
+    /// Tenant key group only (GH #332): create a tenant's KEK (epoch 1)
+    /// and its wrapped root. The first committed create wins; a later
+    /// one for the same tenant is a no-op, and one for a shredded
+    /// tenant is refused.
+    CreateTenant {
+        /// Tenant (organization) id.
+        tenant: uuid::Uuid,
+        /// 32-byte KEK.
+        kek: Vec<u8>,
+        /// Tenant root wrapped under `kek`.
+        wrapped_root: Vec<u8>,
+    },
+    /// Tenant key group only: a new current KEK for a tenant, and the
+    /// root re-wrapped under it. Earlier KEKs are kept.
+    RotateTenantKek {
+        /// Tenant id.
+        tenant: uuid::Uuid,
+        /// The new KEK's epoch.
+        epoch: u64,
+        /// 32-byte KEK.
+        kek: Vec<u8>,
+        /// Tenant root wrapped under `kek`.
+        wrapped_root: Vec<u8>,
+    },
+    /// Tenant key group only: crypto-shred a tenant. Its KEKs and root
+    /// leave the state machine; a tombstone keeps the id from being
+    /// re-created. Not erased from disk: GH #362.
+    ShredTenant {
+        /// Tenant id.
+        tenant: uuid::Uuid,
+    },
 }
 
 // I-K8: Display never prints key material.
@@ -60,6 +91,11 @@ impl std::fmt::Display for KeyCommand {
             Self::MarkMigrationComplete { epoch } => {
                 write!(f, "MarkMigrationComplete(epoch={epoch})")
             }
+            Self::CreateTenant { tenant, .. } => write!(f, "CreateTenant({tenant})"),
+            Self::RotateTenantKek { tenant, epoch, .. } => {
+                write!(f, "RotateTenantKek({tenant}, epoch={epoch})")
+            }
+            Self::ShredTenant { tenant } => write!(f, "ShredTenant({tenant})"),
         }
     }
 }
@@ -136,6 +172,10 @@ impl StateMachine {
                     entry.migration_complete = true;
                 }
             }
+            // Tenant keys live in the tenant key group, never here.
+            KeyCommand::CreateTenant { .. }
+            | KeyCommand::RotateTenantKek { .. }
+            | KeyCommand::ShredTenant { .. } => {}
         }
     }
 }

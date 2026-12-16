@@ -95,6 +95,8 @@ No generic errors. No silent swallowing.
 | `EpochNotFound` | Permanent | Requested epoch doesn't exist | - |
 | `RotationInProgress` | Retriable | Key rotation not yet complete | I-K6 |
 | `Misconfigured` | Permanent | Key group refuses its configuration, e.g. multiple members without mTLS (GH #109) | ADR-007 |
+| `TenantNotFound` | Permanent | The tenant key group holds no keys for the tenant (`FetchTenantKeys`: NOT_FOUND) (GH #332) | ADR-028 |
+| `TenantShredded` | Permanent | The tenant was crypto-shredded; its keys are gone and the id cannot be re-created (FAILED_PRECONDITION) | I-K5, ADR-028 |
 | `TenantKmsUnreachable` | Retriable | External KMS connectivity failure | F-K1 |
 | `TenantKmsLost` | Permanent | KMS permanently unavailable | F-K2, I-K11 |
 | `CryptoShredFailed` | Permanent | KEK destruction failed at KMS | - |

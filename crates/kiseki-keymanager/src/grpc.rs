@@ -83,11 +83,17 @@ impl<T: KeyManagerOps + ?Sized> KeyManagerGrpc<T> {
 
 fn to_status(e: &KeyManagerError) -> Status {
     match e {
-        KeyManagerError::EpochNotFound(_) => Status::not_found(e.to_string()),
+        KeyManagerError::EpochNotFound(_) | KeyManagerError::TenantNotFound => {
+            Status::not_found(e.to_string())
+        }
         KeyManagerError::KeyGenerationFailed => Status::internal(e.to_string()),
         KeyManagerError::Unavailable => Status::unavailable(e.to_string()),
         KeyManagerError::RotationInProgress => Status::already_exists(e.to_string()),
-        KeyManagerError::Misconfigured(_) => Status::failed_precondition(e.to_string()),
+        // A shredded tenant is gone for good: FAILED_PRECONDITION, not
+        // NOT_FOUND, so a caller cannot mistake it for one not yet created.
+        KeyManagerError::Misconfigured(_) | KeyManagerError::TenantShredded => {
+            Status::failed_precondition(e.to_string())
+        }
     }
 }
 

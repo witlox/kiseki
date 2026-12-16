@@ -21,7 +21,7 @@ services for tracing, KMS, and identity.
 | Service | Image | Ports | Purpose |
 |---------|-------|-------|---------|
 | `kiseki-server` | `Dockerfile.server` (local build) | 2049, 9000, 9090, 9100, 9101 | Storage node |
-| `kiseki-keyserver1..3` | same image, `entrypoint: kiseki-keyserver` | 9400, 9401 (internal) | System key manager group (`docker-compose.keyserver.yml`) |
+| `kiseki-keyserver1..3` | same image, `entrypoint: kiseki-keyserver` | 9400, 9401 (internal) | System key manager group and Internal-mode tenant key group (`docker-compose.keyserver.yml`) |
 | `keyserver-pki` | `alpine:3.20` (one-shot) | — | Writes test-only keyserver and node certificates (`tests/e2e/gen-keyserver-pki.sh`) |
 | `jaeger` | `jaegertracing/all-in-one:latest` | 4317, 16686 | Distributed tracing (OTLP) |
 | `vault` | `hashicorp/vault:1.19` | 8200 | Tenant KMS backend (Transit engine) |
@@ -46,8 +46,8 @@ docker compose up --build -d && pytest tests/e2e/
 | 9090 | HTTP | Prometheus metrics + admin dashboard |
 | 9100 | gRPC | Data-path (log, chunk, composition, view) |
 | 9101 | gRPC | Workflow advisory |
-| 9400 | gRPC (mTLS) | `kiseki-keyserver` `KeyManagerService` (internal, not published) |
-| 9401 | Raft (mTLS) | Key-group Raft between keyservers (internal, not published) |
+| 9400 | gRPC (mTLS) | `kiseki-keyserver` `KeyManagerService` and `TenantKeyStoreService` (internal, not published) |
+| 9401 | Raft (mTLS) | Both key groups' Raft between keyservers, multiplexed (internal, not published) |
 | 4317 | gRPC | Jaeger OTLP receiver |
 | 16686 | HTTP | Jaeger UI |
 | 8200 | HTTP | Vault API |

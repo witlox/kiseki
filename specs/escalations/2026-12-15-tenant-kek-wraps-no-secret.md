@@ -242,3 +242,30 @@ Within ADR-028 and ADR-044 rev 3; nothing here contradicts them.
   the derivation half. Attempted there; WIRED is #332's done-when.
 - The theorem's reference model already uses Rev 2's derivation;
   `rev1_breaks_N` is unaffected.
+
+## Phase 1 done: the tenant key group (2026-12-16)
+
+`crates/kiseki-keymanager/src/tenant_keys.rs` (`TenantKeyGroup`,
+`TenantKeys`), `tenant_grpc.rs` (`TenantKeyStoreService`, new in
+`key.proto`), and the keyserver running both groups on one multiplexed
+Raft listener. Each tenant: KEK epochs plus a CSPRNG root wrapped under
+the newest KEK with the tenant id as AAD. Node side:
+`keyserver_client::ensure_tenant_keys`.
+
+Tests, failing first (the API did not exist):
+- `tests/tenant_key_group.rs`: created once, survives restart, never on
+  disk in plaintext (KEK and root); KEK rotation keeps the root and the
+  old KEK; shred removes keys, refuses re-creation, spares other tenants;
+  three members agree.
+- `tests/keyserver_binary.rs`: delivered to `fabric` only (tenant,
+  keyserver and role-less certificates get PERMISSION_DENIED on all
+  three RPCs), same keys after restart; three keyserver processes share
+  one Raft port for both groups and serve identical tenant keys.
+
+Mutants, both killed and reverted: `require_fabric` admitting any
+certificate (the delivery test failed); shred without a tombstone (the
+shred test failed).
+
+Not done here: KEK rotation over gRPC (admin path), and shred erasure
+on disk (GH #362). Nothing calls `ensure_tenant_keys` yet; phase 5 wires
+it.

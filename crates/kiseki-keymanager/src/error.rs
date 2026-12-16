@@ -27,6 +27,15 @@ pub enum KeyManagerError {
     /// help; the configuration must change.
     #[error("key manager misconfigured: {0}")]
     Misconfigured(&'static str),
+
+    /// The tenant has no keys in the tenant key group (GH #332).
+    #[error("tenant has no keys")]
+    TenantNotFound,
+
+    /// The tenant was crypto-shredded; its keys are gone and the id
+    /// cannot be re-created (I-K5, ADR-028).
+    #[error("tenant keys were crypto-shredded")]
+    TenantShredded,
 }
 
 impl From<KeyManagerError> for KisekiError {
@@ -43,6 +52,12 @@ impl From<KeyManagerError> for KisekiError {
             ),
             KeyManagerError::Misconfigured(why) => KisekiError::Permanent(
                 PermanentError::InvariantViolation(format!("key manager misconfigured: {why}")),
+            ),
+            KeyManagerError::TenantNotFound => KisekiError::Permanent(
+                PermanentError::InvariantViolation("tenant has no keys".into()),
+            ),
+            KeyManagerError::TenantShredded => KisekiError::Permanent(
+                PermanentError::InvariantViolation("tenant keys were crypto-shredded".into()),
             ),
         }
     }

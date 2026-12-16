@@ -1,5 +1,6 @@
 //! openraft state machine for the key manager.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::io::Cursor;
 use std::sync::Arc;
@@ -11,6 +12,7 @@ use openraft::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf};
 use openraft::storage::{EntryResponder, RaftStateMachine};
 use openraft::{EntryPayload, OptionalSend, RaftSnapshotBuilder};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use super::types::{KeyResponse, KeyTypeConfig};
 use crate::raft_store::KeyCommand;
@@ -26,8 +28,19 @@ struct SnapshotEpoch {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+struct SnapshotTenant {
+    tenant: uuid::Uuid,
+    keks: Vec<(u64, Vec<u8>)>,
+    wrapped_root: Vec<u8>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct KeySnapshot {
     epochs: Vec<SnapshotEpoch>,
+    #[serde(default)]
+    tenants: Vec<SnapshotTenant>,
+    #[serde(default)]
+    shredded: Vec<uuid::Uuid>,
 }
 
 /// An epoch entry in the live state machine.
@@ -37,19 +50,64 @@ pub(crate) struct EpochEntry {
     pub migration_complete: bool,
 }
 
+/// A tenant's keys in the tenant key group (GH #332): every KEK epoch,
+/// newest last, and the root wrapped under the newest.
+pub(crate) struct TenantEntry {
+    pub keks: Vec<(u64, Zeroizing<[u8; 32]>)>,
+    pub wrapped_root: Vec<u8>,
+}
+
 /// Inner state shared with `RaftKeyStore` for reads.
 pub(crate) struct StateMachineInner {
     pub epochs: Vec<EpochEntry>,
+    /// Tenant key group only; empty in the system group.
+    pub tenants: BTreeMap<uuid::Uuid, TenantEntry>,
+    /// Crypto-shredded tenant ids; never re-created.
+    pub shredded: BTreeSet<uuid::Uuid>,
     pub last_applied_log: Option<LogIdOf<C>>,
     pub last_membership: StoredMembershipOf<C>,
+}
+
+fn key32(bytes: &[u8]) -> Zeroizing<[u8; 32]> {
+    let mut k = Zeroizing::new([0u8; 32]);
+    let len = bytes.len().min(32);
+    k[..len].copy_from_slice(&bytes[..len]);
+    k
 }
 
 impl StateMachineInner {
     pub(crate) fn new() -> Self {
         Self {
             epochs: Vec::new(),
+            tenants: BTreeMap::new(),
+            shredded: BTreeSet::new(),
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
+        }
+    }
+
+    fn snapshot(&self) -> KeySnapshot {
+        KeySnapshot {
+            epochs: self
+                .epochs
+                .iter()
+                .map(|e| SnapshotEpoch {
+                    epoch: e.key.epoch.0,
+                    key_material: e.key.material().to_vec(),
+                    is_current: e.is_current,
+                    migration_complete: e.migration_complete,
+                })
+                .collect(),
+            tenants: self
+                .tenants
+                .iter()
+                .map(|(t, e)| SnapshotTenant {
+                    tenant: *t,
+                    keks: e.keks.iter().map(|(n, k)| (*n, k.to_vec())).collect(),
+                    wrapped_root: e.wrapped_root.clone(),
+                })
+                .collect(),
+            shredded: self.shredded.iter().copied().collect(),
         }
     }
 
@@ -91,6 +149,42 @@ impl StateMachineInner {
                 }
                 KeyResponse::Ok
             }
+            KeyCommand::CreateTenant {
+                tenant,
+                kek,
+                wrapped_root,
+            } => {
+                if self.shredded.contains(tenant) {
+                    return KeyResponse::Shredded;
+                }
+                self.tenants.entry(*tenant).or_insert_with(|| TenantEntry {
+                    keks: vec![(1, key32(kek))],
+                    wrapped_root: wrapped_root.clone(),
+                });
+                KeyResponse::Epoch(1)
+            }
+            KeyCommand::RotateTenantKek {
+                tenant,
+                epoch,
+                kek,
+                wrapped_root,
+            } => {
+                if self.shredded.contains(tenant) {
+                    return KeyResponse::Shredded;
+                }
+                if let Some(entry) = self.tenants.get_mut(tenant) {
+                    if !entry.keks.iter().any(|(n, _)| n == epoch) {
+                        entry.keks.push((*epoch, key32(kek)));
+                        entry.wrapped_root.clone_from(wrapped_root);
+                    }
+                }
+                KeyResponse::Epoch(*epoch)
+            }
+            KeyCommand::ShredTenant { tenant } => {
+                self.tenants.remove(tenant);
+                self.shredded.insert(*tenant);
+                KeyResponse::Ok
+            }
         }
     }
 }
@@ -109,18 +203,7 @@ impl KeyStateMachine {
 impl RaftSnapshotBuilder<C> for KeyStateMachine {
     async fn build_snapshot(&mut self) -> Result<SnapshotOf<C>, io::Error> {
         let inner = self.inner.lock().await;
-        let snap = KeySnapshot {
-            epochs: inner
-                .epochs
-                .iter()
-                .map(|e| SnapshotEpoch {
-                    epoch: e.key.epoch.0,
-                    key_material: e.key.material().to_vec(),
-                    is_current: e.is_current,
-                    migration_complete: e.migration_complete,
-                })
-                .collect(),
-        };
+        let snap = inner.snapshot();
         let data = serde_json::to_vec(&snap).map_err(io::Error::other)?;
         let snapshot_id = format!(
             "snap-{}",
@@ -200,6 +283,20 @@ impl RaftStateMachine<C> for KeyStateMachine {
                 migration_complete: se.migration_complete,
             });
         }
+        inner.tenants = snap
+            .tenants
+            .iter()
+            .map(|t| {
+                (
+                    t.tenant,
+                    TenantEntry {
+                        keks: t.keks.iter().map(|(n, k)| (*n, key32(k))).collect(),
+                        wrapped_root: t.wrapped_root.clone(),
+                    },
+                )
+            })
+            .collect();
+        inner.shredded = snap.shredded.iter().copied().collect();
         inner.last_applied_log = meta.last_log_id;
         inner.last_membership = meta.last_membership.clone();
         Ok(())
@@ -210,18 +307,7 @@ impl RaftStateMachine<C> for KeyStateMachine {
         let Some(ref last) = inner.last_applied_log else {
             return Ok(None);
         };
-        let snap = KeySnapshot {
-            epochs: inner
-                .epochs
-                .iter()
-                .map(|e| SnapshotEpoch {
-                    epoch: e.key.epoch.0,
-                    key_material: e.key.material().to_vec(),
-                    is_current: e.is_current,
-                    migration_complete: e.migration_complete,
-                })
-                .collect(),
-        };
+        let snap = inner.snapshot();
         let data = serde_json::to_vec(&snap).map_err(io::Error::other)?;
         let meta = SnapshotMetaOf::<C> {
             last_log_id: Some(*last),

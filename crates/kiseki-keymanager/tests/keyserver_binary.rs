@@ -349,3 +349,160 @@ async fn node_client_refuses_a_server_that_is_not_a_keyserver() {
     handle.abort();
     assert!(r.is_err(), "the client accepted a key from a non-keyserver");
 }
+
+/// GH #332 phase 1: the keyserver delivers a tenant's Internal-mode keys
+/// to storage nodes only, creates them once, and keeps them across a
+/// restart; the node client assembles them and unwraps the root.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keyserver_delivers_tenant_keys_to_storage_nodes_only() {
+    use kiseki_keymanager::keyserver_client::ensure_tenant_keys;
+    use kiseki_proto::v1::tenant_key_store_service_client::TenantKeyStoreServiceClient;
+    use kiseki_proto::v1::{OrgId as ProtoOrgId, TenantKeysRequest};
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let ca = test_ca("kiseki test cluster CA");
+    let (cert, key) = member_cert(&ca, "ks-1");
+    let env = tls_env(dir.path(), &ca, &cert, &key);
+    let data = dir.path().join("data");
+    let port = free_port();
+    let tenant = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(0xabc));
+    let req = || TenantKeysRequest {
+        tenant_id: Some(ProtoOrgId {
+            value: tenant.0.to_string(),
+        }),
+    };
+    let cfg = client_cfg(dir.path(), &ca, port, "node-9", Some(ROLE_FABRIC));
+
+    let (kek, root) = {
+        let _ks = spawn(&data, port, &env);
+        let _ = node_client(&ca, port).await; // up and serving
+        let first = ensure_tenant_keys(&cfg, tenant).await.unwrap();
+        let again = ensure_tenant_keys(&cfg, tenant).await.unwrap();
+        assert_eq!(first.current_kek(), again.current_kek(), "ensure re-keyed");
+        let root = *first.unwrap_root().unwrap();
+
+        // Tenants, keyservers and role-less certificates get nothing.
+        for (id, role) in [
+            ("00000000-0000-0000-0000-000000000abc", Some("org")),
+            ("ks-2", Some(ROLE_KEYSERVER)),
+            ("anon-1", None),
+        ] {
+            let (c, k) = role_cert(&ca, id, role);
+            let tls = ClientTlsConfig::new()
+                .ca_certificate(Certificate::from_pem(&ca.pem))
+                .identity(Identity::from_pem(c, k))
+                .domain_name("localhost");
+            let ch = Channel::from_shared(format!("https://127.0.0.1:{port}"))
+                .unwrap()
+                .tls_config(tls)
+                .unwrap()
+                .connect()
+                .await
+                .unwrap();
+            let mut c = TenantKeyStoreServiceClient::new(ch);
+            for (rpc, err) in [
+                ("fetch", c.fetch_tenant_keys(req()).await.unwrap_err()),
+                ("ensure", c.ensure_tenant_keys(req()).await.unwrap_err()),
+                ("shred", c.shred_tenant_keys(req()).await.unwrap_err()),
+            ] {
+                assert_eq!(
+                    err.code(),
+                    Code::PermissionDenied,
+                    "a {role:?} certificate could {rpc} tenant keys"
+                );
+            }
+        }
+        (*first.current_kek(), root)
+    };
+
+    // Restart: the same KEK and root come back.
+    let _ks = spawn(&data, port, &env);
+    let _ = node_client(&ca, port).await;
+    let back = ensure_tenant_keys(&cfg, tenant).await.unwrap();
+    assert_eq!(*back.current_kek(), kek, "tenant KEK changed on restart");
+    assert_eq!(
+        *back.unwrap_root().unwrap(),
+        root,
+        "tenant root changed on restart"
+    );
+}
+
+/// Three keyserver processes run both groups on one Raft port each: they
+/// agree on the system key, and a tenant's keys created through one
+/// keyserver are served identically by every other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_keyservers_share_one_raft_port_for_both_groups() {
+    use kiseki_keymanager::keyserver_client::ensure_tenant_keys;
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let ca = test_ca("kiseki test cluster CA");
+    let raft: Vec<u16> = (0..3).map(|_| free_port()).collect();
+    let grpc: Vec<u16> = (0..3).map(|_| free_port()).collect();
+    let peers = (1..=3)
+        .map(|i| format!("{i}=127.0.0.1:{}", raft[i - 1]))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut procs = Vec::new();
+    for i in 1..=3usize {
+        let d = dir.path().join(format!("ks{i}"));
+        std::fs::create_dir_all(&d).unwrap();
+        let (cert, key) = member_cert(&ca, &format!("ks-{i}"));
+        let mut env = tls_env(&d, &ca, &cert, &key);
+        env.push(("KISEKI_KEYSERVER_PEERS".into(), peers.clone()));
+        env.push(("KISEKI_KEYSERVER_NODE_ID".into(), i.to_string()));
+        procs.push(spawn(&d.join("data"), grpc[i - 1], &env));
+    }
+
+    let mut system_keys = Vec::new();
+    for port in &grpc {
+        let mut node = node_client(&ca, *port).await;
+        let k = node.fetch_master_key(fetch(1)).await.unwrap().into_inner();
+        system_keys.push(k.key_material);
+    }
+    assert!(
+        system_keys.windows(2).all(|w| w[0] == w[1]),
+        "keyservers disagree on the system key"
+    );
+
+    let tenant = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(0xdef));
+    let all = KeyserverClientConfig {
+        addrs: grpc.iter().map(|p| format!("127.0.0.1:{p}")).collect(),
+        ..client_cfg(dir.path(), &ca, grpc[0], "node-9", Some(ROLE_FABRIC))
+    };
+    let created = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Ok(k) = ensure_tenant_keys(&all, tenant).await {
+                return k;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("no keyserver created the tenant within 20s");
+    for port in &grpc {
+        let one = KeyserverClientConfig {
+            addrs: vec![format!("127.0.0.1:{port}")],
+            ..all.clone()
+        };
+        // Followers answer reads of replicated keys; ensure() on a
+        // follower returns the existing keys without a write.
+        let got = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(k) = ensure_tenant_keys(&one, tenant).await {
+                    return k;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("tenant keys did not reach every keyserver within 10s");
+        assert_eq!(
+            got.current_kek(),
+            created.current_kek(),
+            "keyserver on {port} disagrees"
+        );
+    }
+    drop(procs);
+}

@@ -61,6 +61,10 @@ pub async fn connect(
     cfg: &KeyserverClientConfig,
     addr: &str,
 ) -> Result<KeyManagerServiceClient<Channel>, String> {
+    Ok(KeyManagerServiceClient::new(channel(cfg, addr).await?))
+}
+
+async fn channel(cfg: &KeyserverClientConfig, addr: &str) -> Result<Channel, String> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (ca, cert, key) = (
         read(&cfg.ca_path)?,
@@ -87,7 +91,7 @@ pub async fn connect(
         }))
         .await
         .map_err(|e| format!("keyserver {addr}: {e}"))?;
-    Ok(KeyManagerServiceClient::new(channel))
+    Ok(channel)
 }
 
 /// Fetch the group's current master key from the first keyserver in
@@ -136,4 +140,61 @@ async fn fetch_from(cfg: &KeyserverClientConfig, addr: &str) -> Result<SystemMas
         });
     resp.key_material.zeroize();
     result
+}
+
+/// A tenant's Internal-mode keys (GH #332), created on first use, from
+/// the first keyserver that answers. Writes go to the tenant key group's
+/// leader, so a follower's `UNAVAILABLE` moves on to the next address.
+///
+/// # Errors
+/// `TenantShredded` as soon as any keyserver says so (permanent);
+/// otherwise `Unavailable` once every keyserver failed. Each failure is
+/// logged.
+pub async fn ensure_tenant_keys(
+    cfg: &KeyserverClientConfig,
+    tenant: kiseki_common::ids::OrgId,
+) -> Result<crate::tenant_keys::TenantKeys, crate::KeyManagerError> {
+    use crate::KeyManagerError;
+    use kiseki_proto::v1::tenant_key_store_service_client::TenantKeyStoreServiceClient;
+    use kiseki_proto::v1::{OrgId as ProtoOrgId, TenantKeysRequest};
+
+    for addr in &cfg.addrs {
+        let ch = match channel(cfg, addr).await {
+            Ok(ch) => ch,
+            Err(e) => {
+                tracing::warn!(keyserver = %addr, error = %e, "tenant keys: connect failed");
+                continue;
+            }
+        };
+        let req = TenantKeysRequest {
+            tenant_id: Some(ProtoOrgId {
+                value: tenant.0.to_string(),
+            }),
+        };
+        match TenantKeyStoreServiceClient::new(ch)
+            .ensure_tenant_keys(req)
+            .await
+        {
+            Ok(resp) => {
+                let mut resp = resp.into_inner();
+                let keks: Vec<(u64, Vec<u8>)> = resp
+                    .keks
+                    .iter_mut()
+                    .map(|k| (k.epoch, std::mem::take(&mut k.key_material)))
+                    .collect();
+                return crate::tenant_keys::TenantKeys::from_parts(
+                    tenant,
+                    keks,
+                    std::mem::take(&mut resp.wrapped_root),
+                );
+            }
+            Err(s) if s.code() == tonic::Code::FailedPrecondition => {
+                return Err(KeyManagerError::TenantShredded);
+            }
+            Err(s) => {
+                tracing::warn!(keyserver = %addr, code = ?s.code(), error = %s.message(), "tenant keys: EnsureTenantKeys failed");
+            }
+        }
+    }
+    Err(KeyManagerError::Unavailable)
 }

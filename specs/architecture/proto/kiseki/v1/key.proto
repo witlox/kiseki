@@ -29,6 +29,26 @@ service KeyManagerService {
   rpc Health(KeyManagerHealthRequest) returns (KeyManagerHealthResponse);
 }
 
+// --- Internal-mode tenant key store (GH #332, ADR-028 §6) ---
+//
+// Served by kiseki-keyserver only, over mTLS, to storage-node (fabric)
+// certificates; any other caller gets PERMISSION_DENIED. Holds each
+// tenant's KEKs and its tenant root wrapped under the newest KEK
+// (ADR-044 rev 3). Writes go to the group leader; a follower answers
+// UNAVAILABLE and the caller tries the next keyserver.
+
+service TenantKeyStoreService {
+  // The tenant's keys, created on first use (fresh KEK and root).
+  rpc EnsureTenantKeys(TenantKeysRequest) returns (TenantKeysResponse);
+
+  // The tenant's keys; NOT_FOUND if it has none, FAILED_PRECONDITION if
+  // it was crypto-shredded.
+  rpc FetchTenantKeys(TenantKeysRequest) returns (TenantKeysResponse);
+
+  // Crypto-shred: remove the tenant's KEKs and root. Irreversible.
+  rpc ShredTenantKeys(TenantKeysRequest) returns (ShredTenantKeysResponse);
+}
+
 // --- Tenant KMS integration (called by server processes, not keyserver) ---
 
 service TenantKeyService {
@@ -121,3 +141,19 @@ message CheckKmsHealthResponse {
   bool reachable = 1;
   uint64 latency_ms = 2;
 }
+
+message TenantKeysRequest {
+  OrgId tenant_id = 1;
+}
+
+message TenantKek {
+  uint64 epoch = 1;
+  bytes key_material = 2; // 32 bytes
+}
+
+message TenantKeysResponse {
+  repeated TenantKek keks = 1; // ascending by epoch
+  bytes wrapped_root = 2;      // tenant root under the newest KEK
+}
+
+message ShredTenantKeysResponse {}
