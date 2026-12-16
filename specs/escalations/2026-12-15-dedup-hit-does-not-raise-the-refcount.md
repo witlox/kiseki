@@ -19,7 +19,7 @@ Two identical 1 MiB PUTs dedup to one chunk with cluster refcount 1, not 2; dele
 
 From `specs/architecture/enforcement-map.md` (rows naming #343):
 
-- `I-C2` — clause (I), verdict UNBUILT
+- `I-C2` — clause (I), verdict WIRED (2026-12-16; was UNBUILT), mutant killed
 
 ## Which layer is wrong
 

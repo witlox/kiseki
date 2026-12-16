@@ -4953,3 +4953,22 @@ node-10 of the 20-node cluster (383/384 again, same failure):
     unverified starvation hypothesis above; neither has evidence yet.
 - 13 GB of cluster data dirs leaked by killed runs (their `Drop` never
   ran) were deleted from `target/bdd-tmp`.
+
+### Step 6, item 1: #343 fixed; I-C2 UNBUILT → WIRED (2026-12-16)
+
+- Red first: two state-machine unit tests (a dedup hit left refcount 1
+  where 2 was owed; a doubled reference with a parked delete seeded 0
+  where 1 was owed), and the I-C2 scenario, recorded failing in step 4.
+- Fix `86b232a4`: `apply_chunk_refs` counts every reference a Create adds,
+  on all three apply paths. Unit tests green, `kiseki-log` 276/276, the
+  scenario 8/8 on a 3-node cluster, `make` green.
+- Mutant `verification/mutants/I-C2.patch` (tombstone on any decrement):
+  **killed** at the scenario's own assertion. Row now WIRED; gate 31
+  UNBUILT, 13 WIRED, 1 ENFORCED, 14 with a tagged scenario.
+- Left open, listed in the escalation: cross-tenant identical content and
+  multipart are untested end to end; a Create referencing a tombstoned
+  row revives it after `DeleteFragment` may have run; whether overwrite
+  releases the old references is unchecked.
+- GH #343 is not closed: the fix is local and unpushed.
+- Also: `kiseki-transport` `reprobe_after_interval` flaked a second time
+  in Tier 1 (10 ms margin); widened in `c968ac3b`.
