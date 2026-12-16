@@ -5141,3 +5141,15 @@ node-10 of the 20-node cluster (383/384 again, same failure):
   all chunk writes" text contradicts the owner's keep-in-memory decision,
   flagged for the analyst in the #109 escalation). No row became
   ENFORCED, so no Lean changed and `make verify-lean` was not needed.
+
+### Step 0: Tier 2 run 9 (2026-12-16, `10c43b83`)
+
+- **Red, 383/387.** Slow units 17/17 and 3/3, smoke 252/252. Failed:
+  GH #99 (known); "Write latency within SLO"; "Tenant cert presented to
+  fabric port is rejected (I-Auth4)" (node-1 of the 3-node mTLS cluster
+  exited with status 1 before ready); "1-node cluster degenerates to
+  local-only (D-6)" (S3 not ready within 30 s).
+- I-Auth4 and D-6 passed in run 8 and pass alone now (2/2 each). This is
+  the first Tier 2 run with a keyserver per cluster, so the change is a
+  suspect, not cleared. The run kept no server logs; **cause not
+  checked**. Run 10 captures them (`KISEKI_HARNESS_LOG_DIR`).
