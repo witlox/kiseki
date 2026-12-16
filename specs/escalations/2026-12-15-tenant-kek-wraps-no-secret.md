@@ -561,3 +561,38 @@ Noted, not fixed:
 - **Cross-tenant dedup opt-in** (ADR-003 Rev 2) still has no setting;
   every tenant gets the per-tenant scope.
 
+## Phase 6 (2026-12-16)
+
+- **Decrypt-cache window fixed** (noted under 5c). The theorem's shred
+  line holds after τ+β, β the larger of the I-K15 and I-CC12 bounds; a
+  plaintext entry filled through a still-cached key could outlive the
+  key entry by its own 30 s. Each plaintext entry now expires at the
+  earlier of its TTL and the expiry of the tenant key entry that opened
+  or sealed it (`TenantKeyCache::tenant_until` / `kek_until`). Failing
+  test first: `cached_plaintext_does_not_outlive_its_key_entry`
+  (served from the cache after a shred before the fix).
+- **`@lemma:I-K4` scenario** (`key-management.feature`, "Holding the
+  master key does not open a tenant's data"): a running node with a 5 s
+  tenant key TTL and no plaintext cache writes and reads back an object;
+  the keyserver stops; the node stays ready (master key held), and once
+  its tenant keys expire a GET returns 503. Mutant: the gateway sealing
+  and opening with the Rev 1 calls (master key only): the GET returned
+  200 and the scenario failed. A first, unfaithful version of that
+  mutant still unwrapped the secret through the KEK and so would have
+  survived; the recorded one skips tenant keys on read, as Rev 1 did.
+- **I-T3 is not met by #332 alone.** #332 closes the master-key half.
+  One server process holds every tenant's KEK it serves (Internal mode,
+  ADR-028's stated trade-off), against Ax-K and I-T3's "shared system
+  processes". Filed #364 for an architect decision; the row stays
+  UNBUILT against it.
+- **Shred has no operator path for Internal mode.** `kiseki-admin keys
+  shred` records an audit event only; nothing calls `ShredTenantKeys`.
+  Filed #363.
+- **I-K3 has no obligation row:** it is a refinement (ρ, I-K3→I-L7) in
+  the lemma index, not a safety lemma. Its evidence goes in the family
+  table.
+- Docs: `docs/admin/key-management.md` (key hierarchy and key-manager
+  sections re-checked against the code; it still claimed no keyserver
+  binary existed) and `docs/api/environment.md`
+  (`KISEKI_TENANT_KEY_TTL_SECS`).
+

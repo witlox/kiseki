@@ -201,7 +201,13 @@ impl ServerHarness {
     /// Spawn a kiseki-server with its keyserver and wait for readiness.
     pub async fn start() -> Result<Self, String> {
         let keyserver = crate::steps::keyserver_fixture::KeyserverFixture::start().await?;
-        Self::start_with(keyserver, true).await
+        Self::start_with(keyserver, true, &[]).await
+    }
+
+    /// [`Self::start`] with extra environment for the server.
+    pub async fn start_with_env(env: &[(&str, &str)]) -> Result<Self, String> {
+        let keyserver = crate::steps::keyserver_fixture::KeyserverFixture::start().await?;
+        Self::start_with(keyserver, true, env).await
     }
 
     /// GH #109: spawn a kiseki-server whose keyserver is **not running**.
@@ -210,12 +216,13 @@ impl ServerHarness {
     /// `self.keyserver.start_process()`.
     pub async fn start_with_keyserver_down() -> Result<Self, String> {
         let keyserver = crate::steps::keyserver_fixture::KeyserverFixture::prepare();
-        Self::start_with(keyserver, false).await
+        Self::start_with(keyserver, false, &[]).await
     }
 
     async fn start_with(
         keyserver: crate::steps::keyserver_fixture::KeyserverFixture,
         await_s3: bool,
+        extra_env: &[(&str, &str)],
     ) -> Result<Self, String> {
         let ports = ServerPorts::allocate();
         let data_dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
@@ -226,6 +233,7 @@ impl ServerHarness {
         if !await_s3 {
             cmd.env("KISEKI_MASTER_KEY_BOOT_WAIT_SECS", "1");
         }
+        cmd.envs(extra_env.iter().copied());
         let child = cmd
             .env("KISEKI_DATA_ADDR", format!("127.0.0.1:{}", ports.grpc_data))
             .env(

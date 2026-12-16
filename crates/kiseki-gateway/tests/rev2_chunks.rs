@@ -225,3 +225,51 @@ async fn a_reference_without_a_secret_is_refused() {
     let err = get(&f.gw, A, comp).await.unwrap_err();
     assert!(err.to_string().contains("no wrapped secret"), "{err:?}");
 }
+
+/// I-K15 / I-CC12 / theorem (N) shred line: cached plaintext must not
+/// outlive the tenant key cache entry that opened it. The keys here were
+/// fetched 59 s ago under a 60 s TTL; one read caches the plaintext
+/// (decrypt-cache TTL 30 s); the tenant is shredded; once the key entry
+/// has expired, a read must not be served from the plaintext cache.
+#[tokio::test(flavor = "multi_thread")]
+async fn cached_plaintext_does_not_outlive_its_key_entry() {
+    use std::time::Instant;
+    let f = fixture();
+    let comp = put(&f.gw, A, &body(6)).await;
+
+    let origin = Instant::now()
+        .checked_sub(Duration::from_secs(59))
+        .expect("monotonic clock has run for a minute");
+    let offset = Arc::new(Mutex::new(Duration::ZERO));
+    let clock = {
+        let offset = Arc::clone(&offset);
+        Arc::new(move || origin + *offset.lock().unwrap())
+    };
+    let cache = TenantKeyCache::new(
+        Arc::clone(&f.keys) as Arc<dyn TenantKeyFetcher>,
+        {
+            let slot = f.gw.master_key_slot();
+            Arc::new(move || slot.load_full())
+        },
+        Duration::from_secs(60),
+    )
+    .with_clock(clock);
+    let gw =
+        f.gw.with_tenant_keys(Arc::new(cache))
+            .with_decrypt_cache_ttl(Duration::from_secs(30));
+
+    // Fetch (at "59 s ago") and cache the plaintext.
+    get(&gw, A, comp).await.unwrap();
+    *f.keys.shredded.lock().unwrap() = true;
+    // The key entry expires one real second from now; let it.
+    *offset.lock().unwrap() = Duration::from_secs(61);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    let res = get(&gw, A, comp).await;
+    assert!(
+        matches!(res, Err(GatewayError::NotFound(_))),
+        "after the key entry expired: served from cache = {}, error = {:?}",
+        res.is_ok(),
+        res.err()
+    );
+}

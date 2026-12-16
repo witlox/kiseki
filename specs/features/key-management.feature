@@ -49,6 +49,22 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
     Then the node's health endpoint reports ready within 30 seconds
     And an S3 PUT to the node succeeds
 
+  # I-K4, falsified on a running node (GH #332, ADR-003 Rev 2). The node
+  # holds tenant keys for 5 s and caches no plaintext. A chunk-size object
+  # is written and read back, so the read path works; then the keyserver
+  # stops. The node keeps its master key (#109: it stays ready), but once
+  # its tenant keys expire a read of the same object must be refused:
+  # holding the master key does not open a tenant's data. Under ADR-003
+  # Rev 1 the master key alone opened every chunk, so the read would
+  # succeed. Mutant: the gateway sealing and opening with the Rev 1 calls.
+  @integration @lemma:I-K4
+  Scenario: Holding the master key does not open a tenant's data (I-K4)
+    Given a storage node that holds tenant keys for 5 seconds and caches no plaintext
+    When a client S3 PUTs a chunk-size object and reads it back
+    And the node's keyserver stops
+    Then the node's health endpoint still reports ready
+    And once the tenant keys have expired an S3 GET of the object is refused as unavailable
+
   # --- Crypto-shred ---
 
   @library

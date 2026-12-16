@@ -180,22 +180,64 @@ impl TenantKeyCache {
     /// The fetcher's verdict when a fetch is needed and fails. A shred
     /// verdict also evicts the entry.
     pub async fn tenant(&self, tenant: OrgId) -> Result<Arc<TenantKeyMaterial>, DeltaCodecError> {
+        self.tenant_until(tenant).await.map(|(keys, _)| keys)
+    }
+
+    /// [`Self::tenant`], plus the instant the entry expires. Anything
+    /// opened with these keys (cached plaintext) must not outlive it: a
+    /// crypto-shred then takes effect within the TTL (I-K15, I-CC12).
+    ///
+    /// # Errors
+    /// As [`Self::tenant`].
+    pub async fn tenant_until(
+        &self,
+        tenant: OrgId,
+    ) -> Result<(Arc<TenantKeyMaterial>, Instant), DeltaCodecError> {
         let now = (self.clock)();
         if let Some((at, keys)) = self.lock().get(&tenant) {
             if now.saturating_duration_since(*at) < self.ttl {
-                return Ok(Arc::clone(keys));
+                return Ok((Arc::clone(keys), *at + self.ttl));
             }
         }
         self.refetch(tenant).await
     }
 
-    async fn refetch(&self, tenant: OrgId) -> Result<Arc<TenantKeyMaterial>, DeltaCodecError> {
+    /// The KEK at `epoch` (or the current one) and the instant its entry
+    /// expires. An epoch newer than the cached entry refetches once.
+    ///
+    /// # Errors
+    /// The fetcher's verdict; `KeyUnavailable` if the tenant has no such
+    /// epoch.
+    pub async fn kek_until(
+        &self,
+        tenant: OrgId,
+        epoch: Option<KeyEpoch>,
+    ) -> Result<(TenantKek, Instant), DeltaCodecError> {
+        let (keys, until) = self.tenant_until(tenant).await?;
+        let Some(epoch) = epoch else {
+            return Ok((keys.current_kek(), until));
+        };
+        if let Some(k) = keys.kek(epoch) {
+            return Ok((k, until));
+        }
+        // Sealed under a KEK newer than the cached entry: the KEK rotated
+        // since this node fetched. One refetch.
+        let (keys, until) = self.refetch(tenant).await?;
+        keys.kek(epoch)
+            .map(|k| (k, until))
+            .ok_or(DeltaCodecError::KeyUnavailable)
+    }
+
+    async fn refetch(
+        &self,
+        tenant: OrgId,
+    ) -> Result<(Arc<TenantKeyMaterial>, Instant), DeltaCodecError> {
         match self.fetcher.fetch(tenant).await {
             Ok(keys) => {
                 let keys = Arc::new(keys);
-                self.lock()
-                    .insert(tenant, ((self.clock)(), Arc::clone(&keys)));
-                Ok(keys)
+                let at = (self.clock)();
+                self.lock().insert(tenant, (at, Arc::clone(&keys)));
+                Ok((keys, at + self.ttl))
             }
             Err(e) => {
                 // Past the TTL (or on a shred) the old entry must not
@@ -232,18 +274,6 @@ impl DeltaKeySource for TenantKeyCache {
         tenant: OrgId,
         epoch: Option<KeyEpoch>,
     ) -> Result<TenantKek, DeltaCodecError> {
-        let keys = self.tenant(tenant).await?;
-        let Some(epoch) = epoch else {
-            return Ok(keys.current_kek());
-        };
-        if let Some(k) = keys.kek(epoch) {
-            return Ok(k);
-        }
-        // Sealed under a KEK newer than the cached entry: the KEK rotated
-        // since this node fetched. One refetch.
-        self.refetch(tenant)
-            .await?
-            .kek(epoch)
-            .ok_or(DeltaCodecError::KeyUnavailable)
+        self.kek_until(tenant, epoch).await.map(|(k, _)| k)
     }
 }

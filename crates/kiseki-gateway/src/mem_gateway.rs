@@ -272,6 +272,8 @@ pub type SlabBacklogRegistry = Arc<
 /// What a chunk write needs from the tenant's keys (GH #332).
 struct ChunkKeys {
     kek: kiseki_crypto::keys::TenantKek,
+    /// When the tenant key entry these came from expires.
+    not_after: std::time::Instant,
     dedup_key: Option<zeroize::Zeroizing<[u8; 32]>>,
     scope_key: zeroize::Zeroizing<[u8; 32]>,
 }
@@ -610,7 +612,10 @@ struct DecryptCacheEntry {
     /// — exactly the GET-asymmetry shape from the 2026-05-07 GCP
     /// `compact` run.
     plaintext: Arc<zeroize::Zeroizing<Vec<u8>>>,
-    inserted_at: std::time::Instant,
+    /// The earlier of insert time + the cache TTL and the expiry of the
+    /// tenant key cache entry the plaintext was opened with (I-K15,
+    /// I-CC12: cached plaintext must not outlive its key, GH #332).
+    expires_at: std::time::Instant,
 }
 
 #[derive(Default)]
@@ -656,7 +661,7 @@ impl DecryptCache {
         id: &kiseki_common::ids::ChunkId,
     ) -> Option<Arc<zeroize::Zeroizing<Vec<u8>>>> {
         let entry = self.map.get(id)?;
-        if !self.ttl.is_zero() && entry.inserted_at.elapsed() > self.ttl {
+        if !self.ttl.is_zero() && std::time::Instant::now() > entry.expires_at {
             // TTL expired — evict on read so the residual-exposure
             // window is bounded by the TTL rather than the FIFO
             // eviction pressure. The Zeroizing drop clears the bytes
@@ -672,7 +677,15 @@ impl DecryptCache {
         Some(entry.plaintext.clone())
     }
 
-    fn insert(&mut self, id: kiseki_common::ids::ChunkId, plaintext: Vec<u8>) {
+    /// Cache `plaintext` until the TTL or `not_after`, whichever is
+    /// first. `not_after` is the expiry of the tenant key entry that
+    /// opened (or sealed) it.
+    fn insert(
+        &mut self,
+        id: kiseki_common::ids::ChunkId,
+        plaintext: Vec<u8>,
+        not_after: std::time::Instant,
+    ) {
         if self.ttl.is_zero() {
             return; // cache disabled
         }
@@ -683,7 +696,7 @@ impl DecryptCache {
         self.total_bytes += len;
         let entry = DecryptCacheEntry {
             plaintext: Arc::new(zeroize::Zeroizing::new(plaintext)),
-            inserted_at: std::time::Instant::now(),
+            expires_at: std::cmp::min(std::time::Instant::now() + self.ttl, not_after),
         };
         self.map.insert(id, entry);
         self.queue.push_back(id);
@@ -1619,7 +1632,7 @@ impl InMemoryGateway {
                 "this gateway has no tenant key source (GH #332)".into(),
             )
         })?;
-        let keys = cache.tenant(tenant).await.map_err(tenant_key_error)?;
+        let (keys, not_after) = cache.tenant_until(tenant).await.map_err(tenant_key_error)?;
         let root = TenantRoot::from_bytes(*keys.root());
         let (dedup_key, scope_key) = match self.dedup_policy {
             DedupPolicy::TenantIsolated => (
@@ -1633,6 +1646,7 @@ impl InMemoryGateway {
         };
         Ok(ChunkKeys {
             kek: keys.current_kek(),
+            not_after,
             dedup_key,
             scope_key,
         })
@@ -1678,8 +1692,7 @@ impl InMemoryGateway {
         tenant: kiseki_common::ids::OrgId,
         chunk: &kiseki_common::ids::ChunkRef,
         env: &envelope::Envelope,
-    ) -> Result<Vec<u8>, GatewayError> {
-        use crate::delta_codec::DeltaKeySource;
+    ) -> Result<(Vec<u8>, std::time::Instant), GatewayError> {
         use kiseki_crypto::object_key::{open_object, unwrap_object_secret, wrapped_secret_epoch};
         if chunk.wrapped_secret.is_empty() {
             return Err(GatewayError::Upstream(format!(
@@ -1694,15 +1707,16 @@ impl InMemoryGateway {
         })?;
         let epoch = wrapped_secret_epoch(&chunk.wrapped_secret)
             .map_err(|e| GatewayError::Upstream(e.to_string()))?;
-        let kek = cache
-            .tenant_kek(tenant, Some(epoch))
+        let (kek, not_after) = cache
+            .kek_until(tenant, Some(epoch))
             .await
             .map_err(tenant_key_error)?;
         let secret =
             unwrap_object_secret(&self.aead, &kek, &chunk.chunk_id.0, &chunk.wrapped_secret)
                 .map_err(|e| GatewayError::Upstream(e.to_string()))?;
-        open_object(&self.aead, &*self.master_key()?, &secret, env)
-            .map_err(|e| GatewayError::Upstream(e.to_string()))
+        let plaintext = open_object(&self.aead, &*self.master_key()?, &secret, env)
+            .map_err(|e| GatewayError::Upstream(e.to_string()))?;
+        Ok((plaintext, not_after))
     }
 
     /// Whether the system master key is installed (GH #109 readiness).
@@ -2328,7 +2342,7 @@ impl GatewayOps for InMemoryGateway {
             self.observe_get_phase("chunk_fetch", chunk_fetch_started.elapsed());
 
             let decrypt_started = std::time::Instant::now();
-            let decrypted = self
+            let (decrypted, key_not_after) = self
                 .open_chunk(req.tenant_id, &chunk_ref, &env)
                 .await
                 .inspect_err(|e| {
@@ -2342,7 +2356,9 @@ impl GatewayOps for InMemoryGateway {
             copy_chunk_range_into(&mut data, &decrypted, chunk_start_in_file, start, end);
 
             // Bounded eviction ensures cache stays under MAX_CACHE_BYTES.
-            self.decrypt_cache.lock().insert(*chunk_id, decrypted);
+            self.decrypt_cache
+                .lock()
+                .insert(*chunk_id, decrypted, key_not_after);
         }
 
         self.requests_total.fetch_add(1, Ordering::Relaxed);
@@ -3224,7 +3240,9 @@ impl InMemoryGateway {
                     // readers (same discipline as the GET miss path).
                     let plaintext = piece.to_vec();
                     let inline_cache_started = std::time::Instant::now();
-                    self.decrypt_cache.lock().insert(chunk_id, plaintext);
+                    self.decrypt_cache
+                        .lock()
+                        .insert(chunk_id, plaintext, chunk_keys.not_after);
                     self.observe_put_phase("inline_cache_insert", inline_cache_started.elapsed());
                     tracing::debug!(
                         ?chunk_id,

@@ -1283,6 +1283,89 @@ async fn then_no_marker_on_device(w: &mut KisekiWorld) {
     );
 }
 
+// === I-K4: the master key alone opens nothing (GH #332) ===
+
+const IK4_KEY: &str = "default/ik4-object.bin";
+
+#[given("a storage node that holds tenant keys for 5 seconds and caches no plaintext")]
+async fn given_node_short_tenant_key_ttl(w: &mut KisekiWorld) {
+    w.server = Some(
+        crate::steps::harness::ServerHarness::start_with_env(&[
+            ("KISEKI_TENANT_KEY_TTL_SECS", "5"),
+            ("KISEKI_DECRYPT_CACHE_TTL_MS", "0"),
+        ])
+        .await
+        .expect("start kiseki-server with a 5 s tenant key TTL"),
+    );
+}
+
+#[when("a client S3 PUTs a chunk-size object and reads it back")]
+async fn when_put_and_read_back(w: &mut KisekiWorld) {
+    let body = ik1_large_body();
+    let url = w.server().s3_url(IK4_KEY);
+    let put = w
+        .server()
+        .http
+        .put(&url)
+        .body(body.clone())
+        .send()
+        .await
+        .expect("HTTP PUT failed");
+    assert!(put.status().is_success(), "PUT: {}", put.status());
+    let get = w
+        .server()
+        .http
+        .get(&url)
+        .send()
+        .await
+        .expect("HTTP GET failed");
+    assert!(
+        get.status().is_success(),
+        "GET before the keyserver stops: {}",
+        get.status()
+    );
+    let got = get.bytes().await.expect("GET body");
+    assert!(
+        got.as_ref() == body.as_slice(),
+        "read-back differs from what was written"
+    );
+}
+
+#[when("the node's keyserver stops")]
+async fn when_keyserver_stops(w: &mut KisekiWorld) {
+    w.server().keyserver.stop_process();
+}
+
+#[then("the node's health endpoint still reports ready")]
+async fn then_health_still_ready(w: &mut KisekiWorld) {
+    assert_eq!(
+        ks_health(w).await,
+        200,
+        "the node must keep its master key (and stay ready) when the keyserver goes"
+    );
+}
+
+#[then("once the tenant keys have expired an S3 GET of the object is refused as unavailable")]
+async fn then_get_refused_after_ttl(w: &mut KisekiWorld) {
+    // 5 s TTL from the last fetch (the read-back above), plus margin.
+    tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+    let url = w.server().s3_url(IK4_KEY);
+    let resp = w
+        .server()
+        .http
+        .get(&url)
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .expect("HTTP GET failed");
+    assert_eq!(
+        resp.status().as_u16(),
+        503,
+        "I-K4: the node opened a tenant's data with the master key alone (status {})",
+        resp.status()
+    );
+}
+
 // === I-K2: no plaintext crosses a component boundary (Phase 24) ===
 //
 // A dedicated 3-node cluster whose Raft and fabric hops all pass through a

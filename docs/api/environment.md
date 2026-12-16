@@ -83,6 +83,7 @@ background and serves once the key arrives.
 | Variable | Type | Default | Description |
 |---|---|---|---|
 | `KISEKI_KEYSERVER_ADDRS` | `host:port,…` | (none) | The keyservers' `KeyManagerService` addresses (port 9400). Unset: the node never gets a key and refuses all data. |
+| `KISEKI_TENANT_KEY_TTL_SECS` | seconds | `60` | How long a node caches a tenant's KEK and root (I-K15, clamped to 5-300). A crypto-shred takes effect on the node within it; past it, no keyserver means no access to that tenant. |
 | `KISEKI_KEYSERVER_CA_PATH` | `PathBuf` | `KISEKI_CA_PATH` | CA for the keyserver connection |
 | `KISEKI_KEYSERVER_CERT_PATH` | `PathBuf` | `KISEKI_CERT_PATH` | Client certificate; must carry the `fabric` role. Set all three `KISEKI_KEYSERVER_*_PATH` or none. |
 | `KISEKI_KEYSERVER_KEY_PATH` | `PathBuf` | `KISEKI_KEY_PATH` | Client private key |
