@@ -79,7 +79,7 @@ the corresponding item below.
 >
 > **And the live cost in this area is a different one.** Journal-mutex
 > contention on a shared fjall `Database` is real — probe 4
-> (`fsync_isolation.rs::shared_database_amortisation_under_concurrent_writers`,
+> (`fsync_isolation.rs::measure_shared_database_amortisation_under_concurrent_writers`,
 > 2026-12-14) measures it linear in writer count (5.47 → 42.93 ms, 1 → 8
 > writers) — and the named lever is **KV separation / sharding the
 > small-object store into N Databases**, a storage-layout change, not a

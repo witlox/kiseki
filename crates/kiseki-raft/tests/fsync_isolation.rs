@@ -472,8 +472,8 @@ fn concurrent_shared_db_secs(threads: u64, rounds: u64, reps: usize) -> f64 {
 /// Asserts only that this host still has a real device barrier, so a
 /// green run on tmpfs cannot be mistaken for a result.
 #[test]
-#[ignore = "slow: perf instrument — concurrent journal contention vs fsync amortisation. Prints the pair; asserts no bound."]
-fn shared_database_amortisation_under_concurrent_writers() {
+#[ignore = "perf probe: concurrent journal contention vs fsync amortisation. Prints the pair; asserts no bound. Run by hand on a host with a real device barrier; never in a CI lane (GitHub runners measured 0.088 and 0.133 ms, below the floor)."]
+fn measure_shared_database_amortisation_under_concurrent_writers() {
     let durable = durable_append_secs(8, 3);
     assert!(
         durable > MEASURABLE_FSYNC_SECS,

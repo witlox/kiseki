@@ -127,7 +127,7 @@ wrong on that point.
 The same host that cannot resolve a 2.19× cluster effect resolves a
 store-level question cleanly, because a tight loop has no harness in it.
 
-Added `fsync_isolation.rs::shared_database_amortisation_under_concurrent_writers`
+Added `fsync_isolation.rs::measure_shared_database_amortisation_under_concurrent_writers`
 — probe 1's two layouts (N separate `Database`s vs 1 shared) driven by
 N writer **threads** instead of one writer loop. Probes 1-3 are
 single-threaded, so the journal mutex is never contended; that blind

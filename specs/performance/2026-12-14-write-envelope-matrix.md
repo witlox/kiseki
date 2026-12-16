@@ -54,7 +54,7 @@ Consequences:
 
 **What survives.** Journal-mutex contention on a shared `Database` is
 real — probe 4
-(`fsync_isolation.rs::shared_database_amortisation_under_concurrent_writers`)
+(`fsync_isolation.rs::measure_shared_database_amortisation_under_concurrent_writers`)
 measures a shared `Database` as linear in writer count (5.47 → 42.93 ms
 for 1 → 8) against near-flat separate ones. The KV-separation lever
 (#267 verdict, #226 lever 3) may well be right. It is not supported by
