@@ -39,3 +39,15 @@ A scenario that presents a revoked certificate and requires refusal; one that re
 ## Decision owed
 
 Whether the plaintext fallbacks stay as documented downgrades or are removed, and the CRL source of record.
+
+## Vault tenant-KMS provider speaks plaintext HTTP only (found 2026-12-16)
+
+`crates/kiseki-keymanager/src/vault_provider.rs` (ADR-028, feature
+`kms-vault`, off by default) accepts only `http://` endpoints
+(`parse_endpoint`: "Only HTTP is supported for the raw TCP path") and
+sends wrap/unwrap requests, tenant key material included, over a raw
+`TcpStream`. Its `tls_ca_pem` field is declared and never read. Not live
+today: no production code calls `TenantKmsProvider`. It must not be
+enabled before it speaks TLS. Found while checking that external KMS
+providers do not touch #109: ADR-028 externalizes only the tenant KEK
+layer and leaves the system key manager (ADR-007) unchanged.
