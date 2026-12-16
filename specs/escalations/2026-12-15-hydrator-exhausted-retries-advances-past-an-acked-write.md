@@ -92,3 +92,54 @@ Still owed, and the reason this file stays open:
   dependency which can never arrive. Rev 5 states that it must exist and
   must not be a timeout; it does not design it.
 - **Analyst:** whether such a delta becomes D1's identity case.
+
+## Can a dependency never arrive? (2026-12-16, delegated read, partly re-checked)
+
+The hydrator emits exactly three transient skips (`hydrator.rs`):
+`namespace_not_registered` (`stage_create`), `update_before_create`
+(`stage_update`) and `tenant_key_unavailable`.
+
+- **A namespace created through the control plane cannot stall a node
+  forever.** `L_cp` replay, the boot drain `rehydrate_gateway_namespaces`
+  and snapshot install all restore it, so the stall lasts only until
+  `L_cp` catches up. ADR-040 §D11's "tenant-created namespaces aren't
+  replicated yet" is stale for this path.
+- **A namespace created on the fallback path can.** When the control-plane
+  provisioner errors, `ensure_namespace_exists` logs "falling back to local
+  single-shard registration" and carries on (re-checked:
+  `mem_gateway.rs:1861-1873`). It emits one `NamespaceCreate` delta on
+  shard 1, and followers keep that namespace only in memory. A follower that
+  applies it, advances past it and then restarts never sees it again: the
+  hydrator resumes after it, and `L_cp` never had it. The next acked PUT into
+  that bucket stalls that follower for good. Both steps are in F (F5
+  control-plane outage, F1 crash-recover). This is an implementer defect,
+  not a model case. Traced, not reproduced.
+- **A namespace that was never created cannot be acknowledged.**
+  `comps.create` fails with `NamespaceNotFound` before the emit and the ack.
+  No namespace delete exists.
+- **`update_before_create` is unreachable today.** No production code emits
+  an `Update` delta.
+- **`tenant_key_unavailable` is permanent only through misconfiguration
+  (an unconfigured node or a corrupt root, both fixable so that the key
+  arrives) or permanent tenant-key loss under F7.** C3 already makes that
+  loss equivalent to crypto-shred.
+- **The model has no "never arrives".** `TheoremModel.lean`'s `apply` is a
+  context-free LWW on the key with no precondition. Every transient skip
+  comes from the implementation's `apply` being partial over auxiliary state,
+  and refinement (C1) requires that state to be rebuildable from the truth.
+  Fallback namespaces are not.
+
+Conclusion: **no new D1 identity case and no operator "skip" for missing
+namespaces.** Fix the fallback path, which is filed as GH #371. The operator
+action for the one in-F case (tenant key lost for good) is the existing
+audited crypto-shred.
+
+Two questions this raised, for the analyst:
+- `TenantShredded` is a permanent skip that advances past a delta `κ`
+  contains. D1/`α_cs` needs a stated treatment for a shredded tenant's
+  deltas (identity, or ⊥ under C2/C3). Without one, the shred skip is the
+  same refinement break as G35c.
+- `Undecryptable` also advances. A node holding wrong key material for an
+  epoch would then skip a live acked delta, which is the advance-without-apply
+  that `advance_without_apply_breaks_refinement` forbids. This is inferred,
+  not run.

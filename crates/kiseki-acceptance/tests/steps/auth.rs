@@ -764,24 +764,39 @@ async fn given_mtls_cluster_with_crl(w: &mut KisekiWorld, serial: u64) {
     w.cluster.cluster_guard = Some(arc.lock_owned().await);
 }
 
-/// One HTTP request to node-1's S3 port over TLS with the given client
-/// cert. `Ok(status line)` if the server answered, `Err` if the TLS
-/// session was refused at any point. Under TLS 1.3 the server rejects a
-/// client cert after the client's handshake completes, so the refusal
-/// surfaces on the first read, not at connect.
-async fn auth1_s3_over_tls(w: &KisekiWorld, which: &str) -> Result<String, String> {
+/// One request to a TLS listener of node-1 with the given client cert.
+/// `Ok(what answered)` if the server answered, `Err` if the TLS session
+/// was refused at any point. Under TLS 1.3 the server rejects a client
+/// cert after the client's handshake completes, so the refusal surfaces
+/// on the first read, not at connect.
+///
+/// For S3 the request is an HTTP/1.1 GET. For the gRPC listeners it is
+/// the HTTP/2 connection preface and an empty SETTINGS frame under ALPN
+/// `h2`; a server that accepted the session answers with its own SETTINGS
+/// frame. No RPC is needed: the question is only whether the TLS session
+/// survives.
+async fn auth1_probe(w: &KisekiWorld, listener: &str, which: &str) -> Result<String, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let certs = w.auth1_certs.as_ref().expect("no certs");
     let st = &w.cluster.name_index_state;
     let ca = std::fs::read(certs.ca_path()).map_err(|e| e.to_string())?;
-    let (config, _) = kiseki_transport::TlsConfig::client_config(
+    let (mut config, _) = kiseki_transport::TlsConfig::client_config(
         &ca,
         st[&format!("auth1-{which}-cert")].as_bytes(),
         st[&format!("auth1-{which}-key")].as_bytes(),
     )
     .map_err(|e| format!("client config: {e}"))?;
     let guard = w.cluster.cluster_guard.as_ref().expect("no cluster");
-    let port = guard.node(1).ports.s3_http;
+    let ports = &guard.node(1).ports;
+    let (port, http2) = match listener {
+        "S3" => (ports.s3_http, false),
+        "data-path gRPC" => (ports.grpc_data, true),
+        "advisory gRPC" => (ports.grpc_advisory, true),
+        other => panic!("unknown listener {other}"),
+    };
+    if http2 {
+        config.alpn_protocols = vec![b"h2".to_vec()];
+    }
     let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .map_err(|e| format!("connect: {e}"))?;
@@ -791,18 +806,33 @@ async fn auth1_s3_over_tls(w: &KisekiWorld, which: &str) -> Result<String, Strin
         .connect(name, tcp)
         .await
         .map_err(|e| format!("handshake: {e}"))?;
+    let timeout = std::time::Duration::from_secs(10);
+    if http2 {
+        let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        hello.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+        tls.write_all(&hello)
+            .await
+            .map_err(|e| format!("write: {e}"))?;
+        let mut frame = [0u8; 9];
+        tokio::time::timeout(timeout, tls.read_exact(&mut frame))
+            .await
+            .map_err(|_| "read timed out".to_owned())?
+            .map_err(|e| format!("read: {e}"))?;
+        return if frame[3] == 4 {
+            Ok("HTTP/2 SETTINGS".to_owned())
+        } else {
+            Err(format!("first frame is not SETTINGS: {frame:?}"))
+        };
+    }
     tls.write_all(
         b"GET /default/__probe__ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
     )
     .await
     .map_err(|e| format!("write: {e}"))?;
     let mut buf = Vec::new();
-    let read = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        tls.read_to_end(&mut buf),
-    )
-    .await
-    .map_err(|_| "read timed out".to_owned())?;
+    let read = tokio::time::timeout(timeout, tls.read_to_end(&mut buf))
+        .await
+        .map_err(|_| "read timed out".to_owned())?;
     if let Err(e) = read {
         if buf.is_empty() {
             return Err(format!("read: {e}"));
@@ -817,21 +847,26 @@ async fn auth1_s3_over_tls(w: &KisekiWorld, which: &str) -> Result<String, Strin
     }
 }
 
-#[then("an S3 request over TLS with the revoked certificate is refused")]
-async fn then_revoked_cert_refused(w: &mut KisekiWorld) {
-    let r = auth1_s3_over_tls(w, "revoked").await;
+#[then(
+    regex = r"^an? (S3|data-path gRPC|advisory gRPC) request over TLS with the revoked certificate is refused$"
+)]
+async fn then_revoked_cert_refused(w: &mut KisekiWorld, listener: String) {
+    let r = auth1_probe(w, &listener, "revoked").await;
     assert!(
         r.is_err(),
-        "I-Auth1: the S3 listener answered a client whose certificate the CRL revokes: {r:?}"
+        "I-Auth1: the {listener} listener answered a client whose certificate the CRL \
+         revokes: {r:?}"
     );
 }
 
-#[then("an S3 request over TLS with an unrevoked certificate is answered")]
-async fn then_valid_cert_answered(w: &mut KisekiWorld) {
-    let r = auth1_s3_over_tls(w, "valid").await;
+#[then(
+    regex = r"^an? (S3|data-path gRPC|advisory gRPC) request over TLS with an unrevoked certificate is answered$"
+)]
+async fn then_valid_cert_answered(w: &mut KisekiWorld, listener: String) {
+    let r = auth1_probe(w, &listener, "valid").await;
     assert!(
         r.is_ok(),
-        "the S3 listener refused an unrevoked client certificate, so the refusal above \
-         proves nothing about revocation: {r:?}"
+        "the {listener} listener refused an unrevoked client certificate, so the refusal \
+         above proves nothing about revocation: {r:?}"
     );
 }

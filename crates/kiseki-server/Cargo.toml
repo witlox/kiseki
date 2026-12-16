@@ -89,6 +89,7 @@ postcard = { workspace = true }
 # other persistent store in the workspace uses.
 fjall = "3.1"
 tokio = { workspace = true }
+tokio-rustls = { workspace = true }
 tokio-stream = { version = "0.1", features = ["sync"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
 tonic = { workspace = true }

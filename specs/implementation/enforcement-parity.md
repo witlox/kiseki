@@ -5434,6 +5434,30 @@ I-Auth1 stays UNBUILT. Docs updated: `docs/admin/configuration.md`,
 `deployment.md`, `key-management.md`, `docs/operations/troubleshooting.md`,
 `docs/README.md`.
 
+### Step 6: #339, the gRPC listeners check the CRL (2026-12-16)
+
+tonic's `ServerTlsConfig` takes no CRL, so the data-path and advisory
+gRPC listeners now accept TLS themselves: `kiseki-server/src/grpc_tls.rs`
+runs a `tokio_rustls` acceptor over the config `listener_tls` builds (with
+the CRL, ALPN `h2`, handshakes on their own tasks, a 10 s handshake
+timeout, `TCP_NODELAY`) and feeds `serve_with_incoming_shutdown`. tonic
+implements `Connected` for that stream, so handlers still get
+`TlsConnectInfo<TcpConnectInfo>` and the peer certificates.
+
+Checks run:
+- The revocation scenario now probes S3, data-path gRPC and advisory gRPC
+  (HTTP/2 preface plus SETTINGS under ALPN `h2`). Red before: the data-path
+  gRPC listener answered the revoked certificate. Green after, 17/17 steps.
+- The features that use the shared mTLS clusters, with slow scenarios:
+  authentication 3/3, native-gateway 29/29 (its SAN interceptor reads the
+  peer certificate), pnfs-rfc8435 32/32, multi-node-raft 55/55.
+- Mutant: the acceptor built from a config without the CRL. Killed (the
+  data-path gRPC step failed; S3 still refused).
+
+Still open in #339: TLS on the Raft listener and the advisory TCP stream,
+TLS on the native TCP-framed binding, and the CRL on the keyserver's gRPC
+listener. I-Auth1 stays UNBUILT.
+
 ### Step 6: #368, ADR-040 follows I-CP6 (2026-12-16)
 
 ADR-040 rev 5 amends §D5.1 and the I-CP6 restatement: past the transient
@@ -5465,6 +5489,112 @@ with ADR-042 phases 9 and 10: binding selection must take the crypto
 boundary as an input, and a ServerOnly namespace with RDMA available must
 read over an encrypted binding (or be refused), with a test and a mutant.
 #369 stays open as that gate.
+
+### Owner direction, 2026-12-16 (evening)
+
+- **The whole Phase 24 plan (steps 0-7) lands before the next release.**
+  Nothing in it is deferred past the release, including the §D6.2 base
+  transfer, #371 and the rest of #339.
+- **§D6.2 is built in this phase.** Step 6 already lists the ADR-040
+  §D6.2 base transfer (#370); the question put to the owner (stop pruning
+  or accept the violation) was only about the interim, and is withdrawn.
+  A read-only scoping of what exists and what is missing is delegated.
+- **The permanent hydrator stall is investigated before any operator
+  action is designed** (#368): can an acknowledged delta's dependency
+  never arrive, in the model or only through a defect? Delegated, read-only.
+- Tier 2 runs 14 and 15, status comments on the step 6 issues, and the
+  rest of #339 (gRPC CRL, Raft TLS) were approved.
+- `bdd.yml` has `concurrency: slow-<ref>` with `cancel-in-progress`, so
+  two dispatches on one ref cancel the first: 49876805575 was cancelled
+  that way. **Run 14 is 49876829516** (`79e886a4`); run 15 is dispatched
+  only after it finishes.
+- **Stall investigated (#368).** In the model no dependency fails to
+  arrive; `apply` has no precondition. In code, the permanent case is a
+  defect: a namespace registered on the gateway's fallback path (provisioner
+  failed) lives only in memory and is lost on a follower restart. Filed as
+  **#371** (step 6). So no D1 change and no operator skip for namespaces.
+  For permanent tenant-key loss (F7) the operator action is the existing
+  audited crypto-shred. Open for the analyst: D1's treatment of a shredded
+  tenant's deltas, and `Undecryptable` advancing (both recorded in the
+  escalation).
+
+### Step 6: §D6.2 scoped (2026-12-16, delegated read, partly re-checked)
+
+**Not built, and pruning runs.** The leader's watermark round prunes every
+5 s by default (`raft_shard_store.rs:1329`, re-checked). `ShardSnapshot`
+carries deltas and watermarks but no composition base (`state_machine.rs:157`,
+re-checked). `CompositionStorage` has no export or install of a per-shard
+base, and no way to select one shard's rows: `Composition.shard_id` is the
+namespace's shard, not the log shard that wrote the row.
+
+What actually breaks:
+- **A lagging voter is safe.** The boundary is the minimum over every
+  voter's reported position, and a round with a silent voter is skipped.
+- **A newly joined replica cannot happen in production.** `add_learner` and
+  `change_membership` have no production caller (re-checked: only the trait
+  and tests).
+- **The reachable failure is a node that lost its composition store**
+  (disk loss, the §D6.3 wipe SOP, CompositionMeta on its own tier). Its
+  hydrator starts at 0, sees a gap, and halts. Nothing clears the halt. The
+  node answers 503 and freezes pruning for the shard. No scenario covers it.
+- **Suspected, inferred only:** a node restarted after openraft purged its
+  Raft log may fail to start the shard, because the in-memory state machine
+  has no snapshot to offer (`get_current_snapshot` returns `None`; openraft
+  then refuses to re-apply). Filed as #372 with a red test owed.
+
+Build plan (about 1,900 lines, 8-9 commits):
+1. Red scenario: a replica whose composition store is wiped after pruning
+   rebuilds it. It must assert pruning happened (boundary > 1), or it
+   passes vacuously.
+2. Per-shard row attribution in the composition store.
+3. `export_shard_base` / `install_shard_base`, one atomic batch.
+4. Hydrator re-seed after an install.
+5. Transport (depends on decision D1 below).
+6. Gap evidence triggers the re-bootstrap; 503 meanwhile (I-CP5b).
+7. Green; add the Raft-purge restart case.
+8. `cluster_chunk_state` and `pending_chunk_decrements` in the snapshot
+   (#220/#241).
+9. Docs and records.
+
+**Owner decisions needed:**
+- **D1, trigger and channel.** ADR-040 §D6.2 ties the install to the Raft
+  snapshot commit. That never fires for the reachable failure (Raft intact,
+  composition store lost), while `theorem.md` C5 requires recovery for any
+  consumer behind `b`. So the ADR is narrower than the spec. Options:
+  in-snapshot (the ADR's letter, capped by the 128 MiB single frame, #220),
+  or a hydrator-triggered paged pull over the Raft aux channel (covers C5;
+  the ADR's atomicity sentence is amended to "atomic with the hydrator's
+  `last_applied`").
+- **D4, schema.** Per-shard attribution changes the store's layout. Under the
+  #332 no-migration rule, existing rows are wiped and refused?
+- **Decided (owner, 2026-12-16): D1 = hydrator pull.** A halted hydrator
+  that sees a gap pulls its shard's base, paged, from a caught-up voter
+  over the Raft aux channel. ADR-040 gets an amendment (the earlier ADR
+  is amended, not replaced): the install is atomic with the hydrator's
+  `last_applied`, not with the Raft snapshot commit, because C5 is the
+  spec and the snapshot path never fires for the reachable failure.
+  **D4 = wipe and refuse**, the #332 rule: a composition store in the old
+  layout is refused at open.
+- **Lean consequences (checked 2026-12-16, owner asked).** The theorem does
+  not change: `I_L4` requires only `transferable = true` of the base, so
+  the channel is invisible to it. The protocol module
+  `verification/protocols/HydratorCompactionGap.lean` does change:
+  - its `transientError` branch still follows the pre-G35c text
+    ("promotes to permanent skip and resets the counter"). It never moved
+    `lastAppliedSeq`, so no proof was wrong, but the model is not I-CP6 as
+    amended. It is updated to retry and alarm;
+  - it says a halted shard "remains halted until operator rebuild". D1 adds
+    a base-install transition. It is modelled and proven before the code
+    (installing an honest base `(κ_p, p)` keeps `Consistent` and clears
+    the halt, which is C5 for this module), and the
+    `BridgeHydratorCompactionGap` bridge is extended to it.
+  - If the analyst decides D1's treatment of a shredded tenant's deltas
+    (escalation, #368), `TheoremModel`'s `apply`/`α_cs` changes too.
+    Not decided.
+- Smaller, decided by the implementer unless the owner objects: ship
+  `(κ_p, p)` with `p ≥ b`, which equals `κ_b` under (T)'s compaction line;
+  install only on gap evidence and never regress; inline payloads below `b`
+  come from chunk repair (to be checked).
 
 ### Step 0: #361's in-band port holder identified (2026-12-16)
 

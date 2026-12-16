@@ -14,7 +14,7 @@ use kiseki_proto::v1::key_manager_service_server::KeyManagerServiceServer;
 use kiseki_proto::v1::log_service_server::LogServiceServer;
 use kiseki_proto::v1::workflow_advisory_service_server::WorkflowAdvisoryServiceServer;
 use kiseki_view::ViewOps;
-use tonic::transport::{Certificate, Identity, ServerTlsConfig};
+use tonic::transport::{Certificate, Identity};
 
 use crate::config::{ServerConfig, TlsFiles};
 
@@ -122,22 +122,6 @@ fn select_node_identity_or_die(
         data_dir: Some(data_dir),
     })
     .ok_or_else(|| "no node identity source available".into())
-}
-
-/// Build a tonic `ServerTlsConfig` from PEM files.
-fn build_tls(files: &TlsFiles) -> Result<ServerTlsConfig, Box<dyn std::error::Error>> {
-    let ca_pem = std::fs::read(&files.ca_path)
-        .map_err(|e| format!("read CA {}: {e}", files.ca_path.display()))?;
-    let cert_pem = std::fs::read(&files.cert_path)
-        .map_err(|e| format!("read cert {}: {e}", files.cert_path.display()))?;
-    let key_pem = std::fs::read(&files.key_path)
-        .map_err(|e| format!("read key {}: {e}", files.key_path.display()))?;
-
-    let tls = ServerTlsConfig::new()
-        .identity(Identity::from_pem(&cert_pem, &key_pem))
-        .client_ca_root(Certificate::from_pem(&ca_pem));
-
-    Ok(tls)
 }
 
 /// Build a per-peer fabric `Channel` to a peer's data-path gRPC. The
@@ -3590,12 +3574,11 @@ pub async fn run_main(
         .initial_stream_window_size(16 * 1024 * 1024)
         .initial_connection_window_size(32 * 1024 * 1024);
 
-    // Wire mTLS if configured.
-    if let Some(ref tls_files) = cfg.tls {
-        let tls = build_tls(tls_files)?;
-        builder = builder
-            .tls_config(tls)
-            .map_err(|e| format!("data-path TLS config: {e}"))?;
+    // mTLS if configured: rustls with the CRL, accepted outside tonic
+    // because tonic's own TLS config takes no CRL (GH #339).
+    let data_tls =
+        listener_tls(cfg.tls.as_ref()).map_err(|e| format!("data-path gRPC listener: {e}"))?;
+    if data_tls.is_some() {
         tracing::info!(addr = %cfg.data_addr, "data-path gRPC listening (mTLS)");
     } else {
         tracing::warn!(
@@ -3878,7 +3861,20 @@ pub async fn run_main(
         });
     }
 
-    router.serve_with_shutdown(cfg.data_addr, shutdown).await?;
+    match data_tls {
+        Some(sc) => {
+            let listener = tokio::net::TcpListener::bind(cfg.data_addr)
+                .await
+                .map_err(|e| format!("data-path gRPC bind {}: {e}", cfg.data_addr))?;
+            router
+                .serve_with_incoming_shutdown(
+                    crate::grpc_tls::incoming(listener, &sc, "data-path"),
+                    shutdown,
+                )
+                .await?;
+        }
+        None => router.serve_with_shutdown(cfg.data_addr, shutdown).await?,
+    }
 
     tracing::info!("data-path: shut down");
     Ok(())
@@ -3923,11 +3919,10 @@ pub async fn run_advisory(
 
     let mut builder = tonic::transport::Server::builder();
 
-    if let Some(files) = tls_files {
-        let tls = build_tls(files)?;
-        builder = builder
-            .tls_config(tls)
-            .map_err(|e| format!("advisory TLS config: {e}"))?;
+    // GH #339: rustls with the CRL, as on the data path.
+    let advisory_tls =
+        listener_tls(tls_files).map_err(|e| format!("advisory gRPC listener: {e}"))?;
+    if advisory_tls.is_some() {
         tracing::info!(%addr, "advisory gRPC listening (mTLS)");
     } else {
         tracing::warn!(%addr, "advisory gRPC listening (PLAINTEXT — development only)");
@@ -3955,10 +3950,21 @@ pub async fn run_advisory(
         }
     };
 
-    builder
-        .add_service(advisory_svc)
-        .serve_with_shutdown(addr, shutdown)
-        .await?;
+    let router = builder.add_service(advisory_svc);
+    match advisory_tls {
+        Some(sc) => {
+            let listener = tokio::net::TcpListener::bind(addr)
+                .await
+                .map_err(|e| format!("advisory gRPC bind {addr}: {e}"))?;
+            router
+                .serve_with_incoming_shutdown(
+                    crate::grpc_tls::incoming(listener, &sc, "advisory"),
+                    shutdown,
+                )
+                .await?;
+        }
+        None => router.serve_with_shutdown(addr, shutdown).await?,
+    }
 
     tracing::info!("advisory: shut down");
     Ok(())

@@ -139,14 +139,14 @@ openssl s_client -connect node1:9100 \
   not have `kiseki-admin` OU.
 
 > **Warning — revocation covers only some listeners.** With
-> `KISEKI_CRL_PATH` set, the S3, NFS, pNFS DS and fabric TCP-framed
-> listeners refuse a certificate the CRL revokes, and a node whose CRL
-> cannot be read does not start. The data-path gRPC listener (native
-> gRPC binding, gRPC fabric) and the advisory gRPC listener do **not**
-> check the CRL, so a revoked certificate keeps access there. The CRL is
-> read once at start-up: a changed CRL takes effect on restart. Do not
-> rely on revocation alone to cut off a compromised client; rotate the
-> Cluster CA. Tracked as GH #339.
+> `KISEKI_CRL_PATH` set, the storage node's TLS listeners (S3, NFS,
+> pNFS DS, fabric TCP-framed, data-path gRPC, advisory gRPC) refuse a
+> certificate the CRL revokes, and a node whose CRL cannot be read does
+> not start. The Raft listener and the advisory TCP stream do not use TLS
+> at all, and the keyserver's gRPC listener does not check the CRL. The
+> CRL is read once at start-up: a changed CRL takes effect on restart.
+> Do not rely on revocation alone to cut off a compromised client; rotate
+> the Cluster CA. Tracked as GH #339.
 
 ### Capacity full (ENOSPC)
 

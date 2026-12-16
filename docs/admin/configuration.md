@@ -122,14 +122,14 @@ This is acceptable for development but must not be used in production.
 > **Warning — certificate revocation is partial.** With TLS configured
 > and `KISEKI_CRL_PATH` set (re-checked 2026-12-16, GH #339):
 >
-> - The S3, NFS (TLS mode), pNFS DS and fabric TCP-framed listeners
+> - The S3, NFS (TLS mode), pNFS DS, fabric TCP-framed, data-path gRPC
+>   (native gRPC binding and gRPC fabric) and advisory gRPC listeners
 >   refuse a client certificate the CRL revokes.
 > - A node whose CA, certificate, key or CRL cannot be read or parsed
 >   refuses to start. These listeners no longer fall back to plaintext.
-> - The data-path gRPC listener (native gRPC binding and gRPC fabric) and
->   the advisory gRPC listener do **not** check the CRL. A revoked
->   certificate keeps access there.
 > - The Raft listener and the advisory TCP stream do not use TLS at all.
+> - The keyserver applies the CRL to inbound Raft connections but **not**
+>   to its gRPC listener.
 > - The CRL is read once, at start-up.
 >
 > To revoke a principal everywhere today, re-issue the Cluster CA.

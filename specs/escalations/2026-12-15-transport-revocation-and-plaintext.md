@@ -10,10 +10,12 @@ listeners. It reads `KISEKI_CRL_PATH` and returns an error instead of
 `None`, so these listeners check revocation and none falls back to
 plaintext; a node whose TLS material or CRL cannot be read does not start.
 Evidence: two `@lemma:I-Auth1` scenarios in `authentication.feature`, and
-a mutant that drops the CRL was killed. Still open: the CRL on the
-data-path and advisory gRPC listeners (tonic's `ServerTlsConfig` takes no
-CRL), TLS on the Raft listener and the advisory TCP stream, and TLS on the
-native TCP-framed binding.
+a mutant that drops the CRL was killed. The same day the data-path and
+advisory gRPC listeners moved off tonic's `ServerTlsConfig` (which takes
+no CRL) to a rustls acceptor built by the same helper
+(`kiseki-server/src/grpc_tls.rs`). Still open: TLS on the Raft listener
+and the advisory TCP stream, TLS on the native TCP-framed binding, and
+the CRL on the keyserver's gRPC listener.
 
 **Date**: 2026-12-15
 **From**: implementer (enforcement-parity Phase 24, steps 3–4)

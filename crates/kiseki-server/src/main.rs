@@ -22,6 +22,7 @@ pub(crate) mod cli;
 pub(crate) mod cluster_control;
 mod config;
 pub(crate) mod event_streams;
+mod grpc_tls;
 mod integrity;
 pub(crate) mod master_key;
 pub(crate) mod metrics;
