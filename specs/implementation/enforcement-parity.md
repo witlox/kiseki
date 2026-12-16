@@ -3732,6 +3732,48 @@ implementer items:
 
 Each fix moves its row's verdict up, and only on evidence that was run.
 
+### Step 7 — capture the final state machines in specs and docs
+
+**Decided (owner, 2026-12-16).** Once the plan has landed the state
+machines are final, and each must then be captured in `specs/` (soll)
+and represented in `docs/`. It runs last because steps 0–6 still change
+them: #338 and #342 refused merge and drain, and #109 adds key-manager
+readiness.
+
+Slots, so no new file is created where one exists:
+
+- **specs:** `specs/architecture/data-models/*.rs` already declares some
+  lifecycle enums (`ShardState` in `log.rs`, `DeviceState` in
+  `chunk.rs`, `AdvisoryState` in `advisory.rs`). Each machine gets its
+  states and its allowed transitions there, with the invariant or ADR
+  that owns each transition. The Raft groups' command sets go in
+  `api-contracts.md` next to their context's interface.
+- **docs:** `docs/architecture/raft.md` for the Raft groups and the
+  shard lifecycle, and the operator page for each lifecycle a user can
+  drive (`docs/admin/cluster-management.md` for nodes, devices,
+  shards).
+
+Inventory, from a name-only check on 2026-12-16 (states compared by
+name, transitions not yet read). Re-derive it when the step starts:
+
+- **Raft state machines (4 in code):** shard log (`LogCommand`, 11
+  commands; `IncorporateIntent(s)` named in no doc), key manager
+  (`KeyCommand`: 3, none named in a doc), audit (`AuditCommand`: 2,
+  none named), cluster control (`ControlCommand`: 7, named almost only
+  in ADR-049). `raft.md` lists a fifth group, the internal tenant KEK
+  store (ADR-028, I-K19), which has no Raft state machine in code.
+- **Lifecycle enums:** `NodeState` and `DeviceState` match ADR-035 and
+  ADR-050 state for state. `ShardState` (7 states) is complete in no
+  doc; `raft.md`'s lifecycle table lists events, not states.
+  `ViewState`, `CircuitState`, `OptOutState`/`AdvisoryState` are named
+  but their states are not. `NamespaceCreationState`, `MultipartState`,
+  `RepairState` and `KeyManagerStatus` are named in no doc.
+
+Done when every state machine in code has its states and transitions in
+`specs/`, each transition matched against the code by reading it (not by
+name), and a `docs/` page that represents it. A machine in specs with no
+code, or in code with no spec, is an escalation, never a silent edit.
+
 ### Order and exit
 
 **Order:** step 0, then step 1, then steps 2–4 in lemma batches, with
@@ -3775,6 +3817,8 @@ and escalation"):
 - Tier 2 is green, and its gates run in CI.
 - `lemma-obligations` is in `make verify`.
 - The step 5 list is recorded.
+- Step 7: every final state machine is captured in `specs/` and
+  represented in `docs/` (owner, 2026-12-16).
 
 ### Step 0 record
 
