@@ -5195,6 +5195,15 @@ node-10 of the 20-node cluster (383/384 again, same failure):
     the probe fails rather than skips there.
 - Not a green run. The single-server harness keeps no stderr on CI, so a
   repeat would again be undiagnosable.
+- **Why it was undiagnosable (2026-12-16).** The run's artifact holds 208
+  `single-s3-*.log` files, every one empty. The server logs through
+  `tracing` to stdout, which the harness sent to `/dev/null`; with
+  `KISEKI_HARNESS_LOG_DIR` set, stderr went to the file and the early-exit
+  tail read an empty pipe. Fixed in `83762984`: both streams go to the
+  file and the error names it. Verified locally: the file now holds the
+  server's log lines.
+- **Run 12 dispatched** (2026-12-16, `83762984`, run 49843634859), the
+  first Tier 2 run with #332 phases 4-6. Result not yet recorded.
 
 ### Step 6: #332 scoped; prerequisites unbuilt (2026-12-16)
 
