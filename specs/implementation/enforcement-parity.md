@@ -5087,3 +5087,8 @@ node-10 of the 20-node cluster (383/384 again, same failure):
   no key delivery channel (`FetchMasterKey` sends no key material). Recorded
   in the #109 escalation; owner asked how storage nodes are to obtain one
   shared key.
+
+- **Owner decision (2026-12-16): #109 goes by option 1, building
+  ADR-007's `kiseki-keyserver`** (mTLS-only delivery to node
+  certificates, a binary in `kiseki-keymanager`, no migration, one
+  keyserver per test cluster). Phases in the #109 escalation.

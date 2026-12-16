@@ -81,3 +81,23 @@ at HEAD, that has nothing to fetch from:
 So the fix needs a design decision first: how storage nodes obtain one
 shared key (build the keyserver plus a delivery channel, amending ADR-007
 for the channel; or an interim source). Asked of the owner, 2026-12-16.
+
+**Decided (owner, 2026-12-16): option 1, build ADR-007.**
+
+1. **Delivery:** `FetchMasterKey` returns the key over **mandatory mTLS**,
+   admitting only callers with a fabric node certificate (the
+   `SubmitControlCommand` check); a plaintext connection is refused.
+   Recorded as an ADR-007 amendment, not a new ADR.
+2. **Binary:** `kiseki-keyserver`, a new binary in the existing
+   `kiseki-keymanager` crate.
+3. **No migration** of data sealed under `[0x42; 32]` (pre-release); the
+   dev opt-in may keep reading it locally.
+4. **Test topology:** one keyserver per BDD cluster, three in the e2e
+   compose; three-member behaviour tested in `kiseki-keymanager`.
+
+Phases: (1) harden the key store: seal key material at rest per node,
+mTLS between keyservers with no plaintext fallback, multi-node tests;
+(2) the binary; (3) the delivery RPC and the ADR-007 amendment; (4) the
+storage-node client with the fail-closed behaviour decided 2026-12-15;
+(5) harness, compose, docs; (6) the obligation rows and Tier 2. Each
+with a failing test first.
