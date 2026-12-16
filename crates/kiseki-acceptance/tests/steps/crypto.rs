@@ -1368,11 +1368,66 @@ async fn then_get_refused_after_ttl(w: &mut KisekiWorld) {
 
 // === I-K6: a rotation loses no access (GH #358) ===
 
+/// The body written for object `name`: inline-size when the name says
+/// so, else chunk-size. Distinct per name so dedup cannot merge objects.
 fn ik6_body(name: &str) -> Vec<u8> {
-    // Chunk-size, distinct per object so dedup cannot merge them.
+    if name.starts_with("inline") {
+        let mut b = name.as_bytes().to_vec();
+        b.resize(64, 0x5A);
+        return b;
+    }
     let mut b = ik1_large_body();
     b[..name.len()].copy_from_slice(name.as_bytes());
     b
+}
+
+async fn ik6_read_intact(w: &KisekiWorld, name: &str) {
+    let url = w.server().s3_url(&format!("default/ik6-{name}.bin"));
+    let resp = w
+        .server()
+        .http
+        .get(&url)
+        .send()
+        .await
+        .expect("HTTP GET failed");
+    assert!(
+        resp.status().is_success(),
+        "{name} is unreadable ({})",
+        resp.status()
+    );
+    let got = resp.bytes().await.expect("GET body");
+    let want = ik6_body(name);
+    if got.as_ref() != want.as_slice() {
+        let first_diff = got.iter().zip(&want).position(|(g, w)| g != w);
+        panic!(
+            "{name} read back changed: got {} bytes, want {}; first differing byte at {first_diff:?}",
+            got.len(),
+            want.len()
+        );
+    }
+}
+
+#[given("a storage node with its data on disk")]
+async fn given_storage_node_on_disk(w: &mut KisekiWorld) {
+    w.server = Some(
+        crate::steps::harness::ServerHarness::start()
+            .await
+            .expect("start kiseki-server"),
+    );
+}
+
+#[when("the storage node restarts")]
+async fn when_storage_node_restarts(w: &mut KisekiWorld) {
+    w.server_mut()
+        .restart()
+        .await
+        .expect("restart kiseki-server");
+}
+
+#[then(regex = r#"^the objects "([^"]+)" and "([^"]+)" read back intact$"#)]
+async fn then_objects_intact(w: &mut KisekiWorld, a: String, b: String) {
+    ik6_read_intact(w, &a).await;
+    ik6_read_intact(w, &b).await;
 }
 
 async fn ik6_gauge(w: &KisekiWorld, name: &str) -> Option<i64> {
@@ -1466,24 +1521,7 @@ async fn then_node_took_new_epoch(w: &mut KisekiWorld, secs: u64, held: i64) {
 #[then("both objects read back intact")]
 async fn then_both_objects_intact(w: &mut KisekiWorld) {
     for name in ["before-rotation", "after-rotation"] {
-        let url = w.server().s3_url(&format!("default/ik6-{name}.bin"));
-        let resp = w
-            .server()
-            .http
-            .get(&url)
-            .send()
-            .await
-            .expect("HTTP GET failed");
-        assert!(
-            resp.status().is_success(),
-            "I-K6: {name} is unreadable ({})",
-            resp.status()
-        );
-        let got = resp.bytes().await.expect("GET body");
-        assert!(
-            got.as_ref() == ik6_body(name).as_slice(),
-            "I-K6: {name} read back changed"
-        );
+        ik6_read_intact(w, name).await;
     }
 }
 

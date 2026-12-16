@@ -71,9 +71,7 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
   # a restart, and still read what it sealed under the old one; a node
   # booting after the rotation must hold both epochs again, from its boot
   # fetch alone (the restart turns the epoch checks off, so the watch
-  # cannot fill in what boot missed). Reading the
-  # objects after the restart is not checked here: on a single node an S3
-  # object is 404 after any restart, rotation or not (#366). Mutant:
+  # cannot fill in what boot missed), and read both objects. Mutant:
   # verification/mutants/I-K6.patch (a booting node fetches only the
   # current epoch, as before #358).
   @integration @lemma:I-K6
@@ -86,6 +84,7 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
     Then both objects read back intact
     When the storage node restarts with its epoch checks turned off
     Then within 10 seconds the node seals under the new epoch and holds 2 epochs
+    And both objects read back intact
 
   # --- Crypto-shred ---
 

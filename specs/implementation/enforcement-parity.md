@@ -5303,6 +5303,55 @@ until explicit cutover". Checked against the code:
     after the rotation. The mechanism is the same as single-node, but it
     is not run.
 
+### Step 6: #366 fixed, three single-node durability defects (2026-12-16)
+
+#366 was a clause (D) failure: an acknowledged S3 object on a single node
+was lost across a clean restart. It was three defects on the single-node
+path, each hidden behind the one before it.
+
+1. **No hydrator on a single node.** The S3 gateway acks with the
+   composition row in the volatile overlay, and only the hydrator makes
+   it durable. `runtime.rs` spawned the hydrator registry and its boot
+   rebuild only when fabric peers were configured, so a single node never
+   materialised an acked object. Every object was 404 after a restart.
+   The registry now runs on every node.
+2. **Inline payloads dropped.** With the decrypt cache on, an inline-size
+   PUT's ciphertext lives only in the cache and in the append request's
+   `inline_payloads`. The Raft store writes those on apply.
+   `PersistentShardStore` used the trait default of
+   `append_chunk_and_delta`, which forwards only the delta, so a small
+   object had no durable copy at all. It now writes them to the small-object
+   store, keyed by chunk id, before the delta (`with_inline_payload_store`).
+3. **Chunk refs dropped.** `PersistedDelta` had no `chunk_refs` field;
+   reload rebuilt every delta with none. A Create the hydrator had not
+   applied before shutdown replayed as an object of the right size with
+   no chunks, and read back as 200 with an empty body. It was intermittent:
+   it depended on whether the hydrator's poll beat the SIGTERM. Since #332
+   each ref also carries the wrapped object secret, so a lost ref is an
+   unreadable object either way. The field changes the postcard layout; a
+   store written before it fails to open, which is #332's cutover rule.
+
+Checks run:
+- New scenario `persistence.feature`, "An acknowledged S3 object survives
+  a clean server restart": an inline-size and a 4 MiB object.
+  - Red before fix 1 (404).
+  - After fixes 1 and 2: red 4 of 6 runs (0-byte body).
+  - After fix 3: green 6 of 6.
+- I-K6's scenario reads both objects after its restart again. After fixes
+  1 and 2 it was red 1 of 7 runs (the same 0-byte read); after fix 3,
+  green 2 of 2.
+- Unit tests in `persistent_store.rs`:
+  - `chunk_refs_survive_restart` was red before fix 3 (`left: []`);
+  - `inline_payloads_are_written_before_the_delta` fails against a
+    mutant that skips the write.
+- `kiseki-log`: 280 tests pass.
+- `make` green: 2,803 + 120 tests, 252 smoke scenarios, every gate OK.
+- Tier 2 not run.
+
+Not established: whether the multi-node path loses anything the same way.
+Its Raft log stores whole commands, so (3) should not apply there; that
+was not tested.
+
 ### Step 6: #332 scoped; prerequisites unbuilt (2026-12-16)
 
 ADR-003 Rev 2, ADR-044 rev 3 and ADR-028 settle the design. Reading the

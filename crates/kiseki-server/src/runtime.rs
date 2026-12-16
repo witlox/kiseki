@@ -1127,6 +1127,13 @@ pub async fn run_main(
             kiseki_log::persistent_store::PersistentShardStore::open(&log_path).await
         }
         .map_err(|e| format!("persistent store: {e}"))?;
+        // GH #366: with no Raft state machine to apply them, this store
+        // writes each delta's inline payloads itself.
+        let store = match small_store {
+            Some(ref ss) => store.with_inline_payload_store(std::sync::Arc::clone(ss)
+                as std::sync::Arc<dyn kiseki_common::inline_store::InlineStore>),
+            None => store,
+        };
         if cfg.bootstrap {
             store.create_shard(
                 bootstrap_shard,
@@ -2365,7 +2372,6 @@ pub async fn run_main(
     // rev-5 fjall-backed, keyed by chunk_id per ADR-030 §2). Cross-node GETs
     // read the local SmallObjectStore by the same chunk_id that the
     // composition references — no fabric round-trip for small files.
-    let multi_node = !fabric_peers_for_scrub.is_empty();
     if let Some(ref ss) = small_store {
         gw_builder = gw_builder.with_inline_threshold(
             kiseki_log::ShardConfig::default().inline_threshold_bytes,
@@ -3191,7 +3197,14 @@ pub async fn run_main(
     // local Raft group. Sibling of the view stream processor above;
     // both consume the same delta stream with non-overlapping
     // responsibilities (views: watermarks, compositions: id→metadata).
-    if multi_node {
+    //
+    // GH #366: every node, not only multi-node ones. A single node's
+    // gateway acks async-eligible writes with the composition row in the
+    // volatile overlay, exactly as a multi-node leader does; only the
+    // hydrator materialises it durably. Gated on `multi_node` until
+    // 2026-12-16, so a single node lost every acknowledged object's
+    // composition on restart (its chunks and delta survived).
+    {
         let hyd_log = Arc::clone(&log_store);
         let hyd_compositions = gw.compositions_handle();
         let hyd_metrics = composition_metrics_for_hydrator;
