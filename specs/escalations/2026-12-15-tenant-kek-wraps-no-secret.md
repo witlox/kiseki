@@ -208,3 +208,37 @@ Phases, each from a failing test:
    I-K15's TTL; fail closed without them.
 6. Harness, compose, docs, the `@lemma:I-K4` scenario, obligation rows
    (I-K4, I-K3, I-K10, I-T3), mutants, Tier 2.
+
+## Phase 1 design (implementer, 2026-12-16)
+
+Within ADR-028 and ADR-044 rev 3; nothing here contradicts them.
+- **Delivery, not remote wrap.** ADR-028's cache table: Internal mode
+  caches the 32-byte KEK on the node and fetches it from the tenant key
+  Raft store on a miss. The keyserver delivers KEKs to `fabric`
+  certificates only, as it does master keys.
+- **The tenant root lives next to the KEK**, wrapped under the current
+  KEK with the tenant id as AAD (ADR-044 rev 3 says "stored only wrapped
+  under the tenant KEK" but not where). KEK rotation re-wraps it
+  (`I-K20`); the root itself never changes.
+- **One group per keyserver process, one Raft port.** The tenant group
+  registers on the same multiplexed Raft listener as the system group,
+  under its own group id, with its own log directory
+  (`raft/tenantkeys`) and its own at-rest sealing domain.
+- **Commands:** create a tenant (first committed create wins; later ones
+  are no-ops), rotate a tenant's KEK, shred a tenant. Shred removes the
+  KEKs and the wrapped root from the state machine and leaves a
+  tombstone, so a shredded tenant id cannot be re-created.
+- **Shred does not erase the KEK from disk** (old log entries, fjall
+  files): GH #362, owed under I-K5.
+
+**Lean (owner asked, 2026-12-16).** Phase 1 touches nothing Lean models.
+- Phase 2: if moving the dedup key to the tenant root (#110) or the
+  per-tenant default changes `key_epoch_dedup_kernel.rs`, the Anneal unit
+  `inplace_key_epoch_dedup_kernel` must be re-verified (`make
+  verify-lean`) and its `Spec.lean` updated with the code.
+- Phase 6: I-K4 ENFORCED needs the two-stage derivation as a pure kernel
+  under an Anneal unit plus a kernel ⇒ `I_K4` bridge in
+  `verification/theorem/`; today `BridgeKeyEnvelopeSeparation` assumes
+  the derivation half. Attempted there; WIRED is #332's done-when.
+- The theorem's reference model already uses Rev 2's derivation;
+  `rev1_breaks_N` is unaffected.
