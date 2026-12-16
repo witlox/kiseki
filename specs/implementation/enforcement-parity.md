@@ -5208,7 +5208,21 @@ node-10 of the 20-node cluster (383/384 again, same failure):
   refusal as run 11 (0.088 ms against the 0.200 ms floor). Two CI runs
   out of two: GitHub's runners have no device barrier, so this probe
   cannot pass there. Whether it should skip on such hosts or leave the CI
-  lane is an owner decision, open. BDD job result not yet recorded.
+  lane is an owner decision, open.
+- **Run 12 BDD: 357/388, red.**
+  - **29 of the 31 failures are one event.** The `1-node mTLS` cluster's
+    node lost a port race at boot (`NFS bind 127.0.0.1:29005: Address
+    already in use`, #361). The harness does not retry a singleton that
+    failed to boot, so all 28 later scenarios that use it failed.
+  - The other two:
+    - a 20-node cluster whose node-4 never answered `/health` within 60 s;
+    - "no control-plane leader" on the 6-node EC fan-out read.
+    Both are in the known environment-flaky classes.
+  - Passed: the `@lemma:I-K4`, I-K1 and I-K2 scenarios, the #109 keyless
+    scenario, and the GH #99 6-shard election. I-K1 had failed run 11.
+  - **No #332 regression is visible, but this is not a green run.** #361
+    is now the largest single obstacle to step 0: one bind race costs 29
+    scenarios.
 
 ### Step 6: #358 scoped (2026-12-16)
 
