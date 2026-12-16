@@ -15,7 +15,7 @@ use kiseki_common::tenancy::KeyEpoch;
 use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
 use kiseki_composition::composition::CompositionStore;
 use kiseki_composition::namespace::NamespaceSizeBandPools;
-use kiseki_composition::sealing::{DeltaCodecError, DeltaPayloadCodec, SealedLog};
+use kiseki_composition::sealing::{DeltaCodecError, DeltaPayloadCodec, SealedForwarder, SealedLog};
 use kiseki_composition::{
     encode_composition_create_payload, CompositionHydrator, CompositionOps, Namespace,
 };
@@ -27,7 +27,7 @@ use kiseki_log::error::LogError;
 use kiseki_log::intent::WriteIntent;
 use kiseki_log::shard::ShardConfig;
 use kiseki_log::traits::{
-    AppendChunkAndDeltaRequest, AppendDeltaRequest, LogOps, ReadDeltasRequest,
+    AppendChunkAndDeltaRequest, AppendDeltaRequest, AppendForwarder, LogOps, ReadDeltasRequest,
 };
 use kiseki_log::MemShardStore;
 
@@ -271,4 +271,80 @@ async fn a_shredded_tenants_deltas_are_skipped() {
     assert_eq!(h.poll(inner.as_ref()).await, 0);
     assert_eq!(last_applied(&store), 1);
     assert!(store.get(comp).is_err());
+}
+
+#[derive(Default)]
+struct RecordingForwarder {
+    forwarded: Mutex<Vec<AppendChunkAndDeltaRequest>>,
+}
+
+#[async_trait::async_trait]
+impl AppendForwarder for RecordingForwarder {
+    async fn forward_append(
+        &self,
+        _leader_node: NodeId,
+        req: AppendChunkAndDeltaRequest,
+    ) -> Result<SequenceNumber, LogError> {
+        self.forwarded.lock().unwrap().push(req);
+        Ok(SequenceNumber(1))
+    }
+
+    async fn forward_decrement_chunk_refcount(
+        &self,
+        _leader_node: NodeId,
+        _shard_id: ShardId,
+        _tenant_id: OrgId,
+        _chunk_id: kiseki_common::ids::ChunkId,
+    ) -> Result<bool, LogError> {
+        Ok(false)
+    }
+}
+
+/// A follower re-issues a write to the shard leader with the request it
+/// built, not the one `SealedLog` sealed; the leader's log service
+/// stores what it receives. The forwarder seals too, so a forwarded
+/// payload reaches the leader sealed.
+#[tokio::test]
+async fn a_forwarded_append_reaches_the_leader_sealed() {
+    let (_inner, codec, _sealed, _store) = setup();
+    let recorder = Arc::new(RecordingForwarder::default());
+    let fwd = SealedForwarder::new(
+        Arc::clone(&recorder) as Arc<dyn AppendForwarder>,
+        Arc::clone(&codec) as Arc<dyn DeltaPayloadCodec>,
+    );
+    let req = create_req(CompositionId(uuid::Uuid::from_u128(7)));
+    let plaintext = req.payload.clone();
+    fwd.forward_append(
+        NodeId(2),
+        AppendChunkAndDeltaRequest {
+            delta: req,
+            new_chunks: vec![],
+            inline_payloads: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    let sent = recorder.forwarded.lock().unwrap().remove(0).delta.payload;
+    assert!(
+        parse_sealed_delta(&sent).is_ok(),
+        "forwarded payload is sealed"
+    );
+    assert_eq!(codec.open(TENANT, &sent).await.unwrap(), plaintext);
+
+    codec.unavailable.lock().unwrap().insert(TENANT);
+    let refused = fwd
+        .forward_append(
+            NodeId(2),
+            AppendChunkAndDeltaRequest {
+                delta: create_req(CompositionId(uuid::Uuid::from_u128(8))),
+                new_chunks: vec![],
+                inline_payloads: vec![],
+            },
+        )
+        .await;
+    assert!(matches!(refused, Err(LogError::TenantKeyUnavailable(t)) if t == TENANT));
+    assert!(
+        recorder.forwarded.lock().unwrap().is_empty(),
+        "nothing forwarded unsealed"
+    );
 }

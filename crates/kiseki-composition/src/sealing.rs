@@ -18,7 +18,7 @@ use kiseki_log::intent::WriteIntent;
 use kiseki_log::raft::state_machine::ClusterChunkStateEntry;
 use kiseki_log::shard::{ShardConfig, ShardInfo, ShardState};
 use kiseki_log::traits::{
-    AppendChunkAndDeltaRequest, AppendDeltaRequest, LogOps, ReadDeltasRequest,
+    AppendChunkAndDeltaRequest, AppendDeltaRequest, AppendForwarder, LogOps, ReadDeltasRequest,
 };
 
 /// Why a payload could not be sealed or opened.
@@ -66,16 +66,8 @@ impl SealedLog {
         Self { inner, codec }
     }
 
-    async fn seal(&self, mut req: AppendDeltaRequest) -> Result<AppendDeltaRequest, LogError> {
-        req.payload = self
-            .codec
-            .seal(req.tenant_id, &req.payload)
-            .await
-            .map_err(|e| match e {
-                DeltaCodecError::TenantShredded => LogError::TenantShredded(req.tenant_id),
-                _ => LogError::TenantKeyUnavailable(req.tenant_id),
-            })?;
-        Ok(req)
+    async fn seal(&self, req: AppendDeltaRequest) -> Result<AppendDeltaRequest, LogError> {
+        seal_request(self.codec.as_ref(), req).await
     }
 
     async fn seal_chunk_and_delta(
@@ -84,6 +76,66 @@ impl SealedLog {
     ) -> Result<AppendChunkAndDeltaRequest, LogError> {
         req.delta = self.seal(req.delta).await?;
         Ok(req)
+    }
+}
+
+/// Seal `req`'s payload for its tenant. A seal failure becomes the
+/// typed log error and nothing is appended.
+async fn seal_request(
+    codec: &dyn DeltaPayloadCodec,
+    mut req: AppendDeltaRequest,
+) -> Result<AppendDeltaRequest, LogError> {
+    req.payload = codec
+        .seal(req.tenant_id, &req.payload)
+        .await
+        .map_err(|e| match e {
+            DeltaCodecError::TenantShredded => LogError::TenantShredded(req.tenant_id),
+            _ => LogError::TenantKeyUnavailable(req.tenant_id),
+        })?;
+    Ok(req)
+}
+
+/// An [`AppendForwarder`] that seals before forwarding.
+///
+/// A follower re-issues a write to the shard leader with the request it
+/// built (`log_bridge::emit_chunk_and_delta_forwarding_to` clones it
+/// before the local attempt), not the copy [`SealedLog`] sealed, and the
+/// leader's log service stores what it receives. Without this the
+/// forwarded payload would be committed unsealed.
+pub struct SealedForwarder {
+    inner: Arc<dyn AppendForwarder>,
+    codec: Arc<dyn DeltaPayloadCodec>,
+}
+
+impl SealedForwarder {
+    /// Seal appends forwarded through `inner` with `codec`.
+    #[must_use]
+    pub fn new(inner: Arc<dyn AppendForwarder>, codec: Arc<dyn DeltaPayloadCodec>) -> Self {
+        Self { inner, codec }
+    }
+}
+
+#[async_trait::async_trait]
+impl AppendForwarder for SealedForwarder {
+    async fn forward_append(
+        &self,
+        leader_node: NodeId,
+        mut req: AppendChunkAndDeltaRequest,
+    ) -> Result<SequenceNumber, LogError> {
+        req.delta = seal_request(self.codec.as_ref(), req.delta).await?;
+        self.inner.forward_append(leader_node, req).await
+    }
+
+    async fn forward_decrement_chunk_refcount(
+        &self,
+        leader_node: NodeId,
+        shard_id: ShardId,
+        tenant_id: OrgId,
+        chunk_id: ChunkId,
+    ) -> Result<bool, LogError> {
+        self.inner
+            .forward_decrement_chunk_refcount(leader_node, shard_id, tenant_id, chunk_id)
+            .await
     }
 }
 

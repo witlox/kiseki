@@ -45,6 +45,7 @@
 //! This store is the record that survives pruning, and it is what
 //! licenses pruning at all.
 
+use crate::sealing::DeltaPayloadCodec;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -80,6 +81,8 @@ pub struct HydratorRegistry {
     /// Test seam (`with_batch_window`); `None` = the spawned
     /// hydrators read `KISEKI_HYDRATOR_BATCH` themselves.
     batch_window: Option<u64>,
+    /// Opens sealed payloads in every hydrator (I-K3, GH #332).
+    codec: Option<Arc<dyn DeltaPayloadCodec>>,
 }
 
 impl HydratorRegistry {
@@ -106,6 +109,7 @@ impl HydratorRegistry {
             active: Mutex::new(HashSet::new()),
             poll_interval: std::time::Duration::from_millis(poll_ms),
             batch_window: None,
+            codec: None,
         }
     }
 
@@ -125,6 +129,13 @@ impl HydratorRegistry {
     #[must_use]
     pub fn with_batch_window(mut self, window: u64) -> Self {
         self.batch_window = Some(window);
+        self
+    }
+
+    /// Open every hydrated payload with `codec` (I-K3, GH #332).
+    #[must_use]
+    pub fn with_codec(mut self, codec: Arc<dyn DeltaPayloadCodec>) -> Self {
+        self.codec = Some(codec);
         self
     }
 
@@ -150,6 +161,7 @@ impl HydratorRegistry {
         let metrics = self.metrics.clone();
         let interval = self.poll_interval;
         let batch_window = self.batch_window;
+        let codec = self.codec.clone();
         tokio::spawn(async move {
             let mut hydrator = CompositionHydrator::new(compositions, shard_id);
             if let Some(m) = metrics {
@@ -157,6 +169,9 @@ impl HydratorRegistry {
             }
             if let Some(w) = batch_window {
                 hydrator = hydrator.with_batch_window(w);
+            }
+            if let Some(c) = codec {
+                hydrator = hydrator.with_codec(c);
             }
             tracing::info!(
                 shard_id = %shard_id.0,
@@ -239,6 +254,9 @@ impl HydratorRegistry {
             }
             if let Some(w) = self.batch_window {
                 hydrator = hydrator.with_batch_window(w);
+            }
+            if let Some(c) = self.codec.clone() {
+                hydrator = hydrator.with_codec(c);
             }
             loop {
                 let applied = hydrator.poll(self.log.as_ref()).await;

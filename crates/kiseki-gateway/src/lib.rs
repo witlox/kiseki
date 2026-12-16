@@ -26,6 +26,7 @@ pub mod mem_gateway;
 pub mod metrics;
 pub mod ops;
 pub mod pnfs_security_kernel;
+pub mod tenant_key_cache;
 
 #[cfg(feature = "nfs")]
 pub mod nfs_auth;

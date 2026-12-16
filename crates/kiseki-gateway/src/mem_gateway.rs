@@ -269,6 +269,11 @@ pub type SlabBacklogRegistry = Arc<
     >,
 >;
 
+/// Where the system master key is installed (GH #109), shareable with
+/// whatever else must see the same key (GH #332: the delta codec's key
+/// source). Empty while the node is keyless.
+pub type MasterKeySlot = Arc<arc_swap::ArcSwapOption<SystemMasterKey>>;
+
 /// In-memory gateway backed by composition store, chunk store, and crypto.
 ///
 /// Uses `tokio::sync::Mutex` for interior mutability so `GatewayOps` methods can
@@ -295,7 +300,7 @@ pub struct InMemoryGateway {
     /// the keyserver (GH #109). Empty until then: every seal and open
     /// refuses with [`GatewayError::ServiceUnavailable`] rather than
     /// use a stand-in key.
-    master_key: arc_swap::ArcSwapOption<SystemMasterKey>,
+    master_key: MasterKeySlot,
     dedup_policy: DedupPolicy,
     // Secret per-tenant dedup HMAC key (ADR-044). Held in `Zeroizing`
     // so it is scrubbed from memory on drop — it derives from the system
@@ -744,7 +749,7 @@ impl InMemoryGateway {
             compositions,
             chunks,
             aead: Aead::new(),
-            master_key: arc_swap::ArcSwapOption::empty(),
+            master_key: Arc::new(arc_swap::ArcSwapOption::empty()),
             dedup_policy: DedupPolicy::CrossTenant,
             tenant_hmac_key: arc_swap::ArcSwapOption::empty(),
             forwarder: None,
@@ -1535,6 +1540,29 @@ impl InMemoryGateway {
                 .store(Some(Arc::new(zeroize::Zeroizing::new(k))));
         }
         self.master_key.store(Some(Arc::new(master_key)));
+    }
+
+    /// The slot the master key is installed into, shared with whatever
+    /// else must see the same key (the delta codec's key source, GH #332).
+    #[must_use]
+    pub fn master_key_slot(&self) -> MasterKeySlot {
+        Arc::clone(&self.master_key)
+    }
+
+    /// Install into `slot` instead of a private one, keeping any key the
+    /// slot already holds.
+    #[must_use]
+    pub fn with_master_key_slot(
+        mut self,
+        slot: Arc<arc_swap::ArcSwapOption<SystemMasterKey>>,
+    ) -> Self {
+        if slot.load().is_none() {
+            if let Some(k) = self.master_key.load_full() {
+                slot.store(Some(k));
+            }
+        }
+        self.master_key = slot;
+        self
     }
 
     /// Whether the system master key is installed (GH #109 readiness).

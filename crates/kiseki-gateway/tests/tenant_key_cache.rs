@@ -1,0 +1,152 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! GH #332 phase 5a: the tenant key cache holds a tenant's keys for at
+//! most the I-K15 TTL. After that it fetches again, so a crypto-shred
+//! takes effect within the TTL, and a fetch that fails is not covered by
+//! the stale entry (fail closed). As the delta codec's key source it
+//! seals and opens payloads.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use kiseki_common::ids::OrgId;
+use kiseki_common::tenancy::KeyEpoch;
+use kiseki_composition::sealing::{DeltaCodecError, DeltaPayloadCodec};
+use kiseki_crypto::keys::SystemMasterKey;
+use kiseki_gateway::delta_codec::Rev2DeltaCodec;
+use kiseki_gateway::tenant_key_cache::{
+    clamp_ttl, TenantKeyCache, TenantKeyFetcher, TenantKeyMaterial,
+};
+
+const T: OrgId = OrgId(uuid::Uuid::from_u128(9));
+
+#[derive(Default)]
+struct Fetcher {
+    calls: AtomicUsize,
+    /// Newest KEK epoch the keyserver reports.
+    epoch: AtomicU64,
+    verdict: Mutex<Option<DeltaCodecError>>,
+}
+
+#[async_trait::async_trait]
+impl TenantKeyFetcher for Fetcher {
+    async fn fetch(&self, tenant: OrgId) -> Result<TenantKeyMaterial, DeltaCodecError> {
+        assert_eq!(tenant, T);
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(e) = *self.verdict.lock().unwrap() {
+            return Err(e);
+        }
+        let newest = self.epoch.load(Ordering::SeqCst).max(1);
+        let keks: BTreeMap<u64, [u8; 32]> = (1..=newest)
+            .map(|e| (e, [u8::try_from(e).unwrap(); 32]))
+            .collect();
+        Ok(TenantKeyMaterial::new(keks, [0x77; 32]).unwrap())
+    }
+}
+
+struct Clock(Mutex<Instant>);
+impl Clock {
+    fn advance(&self, d: Duration) {
+        *self.0.lock().unwrap() += d;
+    }
+}
+
+fn cache(ttl: Duration) -> (Arc<Fetcher>, Arc<Clock>, Arc<TenantKeyCache>) {
+    let fetcher = Arc::new(Fetcher::default());
+    let clock = Arc::new(Clock(Mutex::new(Instant::now())));
+    let c = Arc::clone(&clock);
+    let master: Arc<dyn Fn() -> Option<Arc<SystemMasterKey>> + Send + Sync> =
+        Arc::new(|| Some(Arc::new(SystemMasterKey::new([3; 32], KeyEpoch(1)))));
+    let cache = TenantKeyCache::new(
+        Arc::clone(&fetcher) as Arc<dyn TenantKeyFetcher>,
+        master,
+        ttl,
+    )
+    .with_clock(Arc::new(move || *c.0.lock().unwrap()));
+    (fetcher, clock, Arc::new(cache))
+}
+
+#[test]
+fn the_ttl_is_clamped_to_the_i_k15_range() {
+    assert_eq!(clamp_ttl(Duration::from_secs(1)), Duration::from_secs(5));
+    assert_eq!(clamp_ttl(Duration::from_secs(60)), Duration::from_secs(60));
+    assert_eq!(
+        clamp_ttl(Duration::from_secs(3600)),
+        Duration::from_secs(300)
+    );
+}
+
+#[tokio::test]
+async fn keys_are_held_for_the_ttl_and_no_longer() {
+    let (fetcher, clock, cache) = cache(Duration::from_secs(60));
+    cache.tenant(T).await.unwrap();
+    clock.advance(Duration::from_secs(59));
+    cache.tenant(T).await.unwrap();
+    assert_eq!(
+        fetcher.calls.load(Ordering::SeqCst),
+        1,
+        "fresh: served from cache"
+    );
+
+    clock.advance(Duration::from_secs(2));
+    cache.tenant(T).await.unwrap();
+    assert_eq!(
+        fetcher.calls.load(Ordering::SeqCst),
+        2,
+        "expired: fetched again"
+    );
+}
+
+#[tokio::test]
+async fn a_shred_takes_effect_within_the_ttl() {
+    let (fetcher, clock, cache) = cache(Duration::from_secs(30));
+    let codec = Rev2DeltaCodec::new(Arc::clone(&cache) as _);
+    let sealed = codec.seal(T, b"payload").await.unwrap();
+
+    *fetcher.verdict.lock().unwrap() = Some(DeltaCodecError::TenantShredded);
+    clock.advance(Duration::from_secs(31));
+    assert_eq!(
+        codec.open(T, &sealed).await,
+        Err(DeltaCodecError::TenantShredded)
+    );
+    assert_eq!(
+        codec.seal(T, b"x").await,
+        Err(DeltaCodecError::TenantShredded)
+    );
+}
+
+#[tokio::test]
+async fn an_expired_entry_does_not_cover_an_unavailable_keyserver() {
+    let (fetcher, clock, cache) = cache(Duration::from_secs(30));
+    cache.tenant(T).await.unwrap();
+    *fetcher.verdict.lock().unwrap() = Some(DeltaCodecError::KeyUnavailable);
+    clock.advance(Duration::from_secs(31));
+    assert_eq!(
+        cache.tenant(T).await.err(),
+        Some(DeltaCodecError::KeyUnavailable)
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_kek_epoch_refetches_once() {
+    let (fetcher, _clock, cache) = cache(Duration::from_secs(60));
+    let codec = Rev2DeltaCodec::new(Arc::clone(&cache) as _);
+    cache.tenant(T).await.unwrap();
+    // The KEK rotates on the keyserver; another node seals under epoch 2.
+    fetcher.epoch.store(2, Ordering::SeqCst);
+    let (other, _, _) = self::cache(Duration::from_secs(60));
+    other.epoch.store(2, Ordering::SeqCst);
+    let other_cache = TenantKeyCache::new(
+        Arc::clone(&other) as Arc<dyn TenantKeyFetcher>,
+        Arc::new(|| Some(Arc::new(SystemMasterKey::new([3; 32], KeyEpoch(1))))),
+        Duration::from_secs(60),
+    );
+    let sealed = Rev2DeltaCodec::new(Arc::new(other_cache))
+        .seal(T, b"rotated")
+        .await
+        .unwrap();
+    // This node's cached entry knows only epoch 1: it refetches, opens.
+    assert_eq!(codec.open(T, &sealed).await.unwrap(), b"rotated");
+    assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
+}

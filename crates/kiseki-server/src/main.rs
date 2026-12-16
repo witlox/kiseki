@@ -30,6 +30,7 @@ pub(crate) mod migration;
 pub(crate) mod pool_overrides;
 mod runtime;
 pub(crate) mod storage_admin;
+pub(crate) mod tenant_keys;
 // `storage_admin_cli` is consumed by the `kiseki-storage` binary
 // via `#[path]` (separate compilation unit), so the kiseki-server
 // binary sees its symbols only via the in-module test fns. Mark

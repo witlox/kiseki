@@ -1189,6 +1189,32 @@ pub async fn run_main(
         log_store
     };
 
+    // GH #332 / I-K3: every delta payload is sealed for its tenant before
+    // it reaches the log. `log_store` stays raw for the log service (a
+    // forwarded append arrives already sealed by the follower that built
+    // it), for reads and for shard admin; every writer gets `sealed_log`.
+    // Tenant keys come from the same source as the master key, held for
+    // the I-K15 TTL; the master key from the slot the gateway installs it
+    // into, so the codec and the gateway always see the same key.
+    let key_source = crate::master_key::MasterKeySource::from_env(cfg.tls.as_ref());
+    let master_key_slot = kiseki_gateway::mem_gateway::MasterKeySlot::default();
+    let tenant_key_cache = {
+        let slot = Arc::clone(&master_key_slot);
+        Arc::new(kiseki_gateway::tenant_key_cache::TenantKeyCache::new(
+            crate::tenant_keys::fetcher_for(&key_source),
+            Arc::new(move || slot.load_full()),
+            crate::tenant_keys::ttl_from_env(),
+        ))
+    };
+    let delta_codec: Arc<dyn kiseki_composition::sealing::DeltaPayloadCodec> = Arc::new(
+        kiseki_gateway::delta_codec::Rev2DeltaCodec::new(Arc::clone(&tenant_key_cache) as _),
+    );
+    let sealed_log: Arc<dyn kiseki_log::LogOps + Send + Sync> =
+        Arc::new(kiseki_composition::sealing::SealedLog::new(
+            Arc::clone(&log_store) as _,
+            Arc::clone(&delta_codec),
+        ));
+
     if cfg.bootstrap {
         tracing::info!(
             shard = %bootstrap_shard.0,
@@ -2141,7 +2167,7 @@ pub async fn run_main(
             Box::new(kiseki_composition::persistent::MemoryStorage::new())
         };
     let comp_store = kiseki_composition::composition::CompositionStore::with_storage(comp_storage)
-        .with_log(Arc::clone(&log_store) as Arc<dyn kiseki_log::LogOps + Send + Sync>);
+        .with_log(Arc::clone(&sealed_log));
 
     // View: shared between gateway (staleness check) and stream
     // processor. With KISEKI_DATA_DIR set, persist views via the
@@ -2226,7 +2252,6 @@ pub async fn run_main(
     // that must exist at boot (native signing keys, the pNFS layout MAC)
     // start from a random ephemeral key that never seals data and is
     // replaced when the real key arrives. See `master_key.rs`.
-    let key_source = crate::master_key::MasterKeySource::from_env(cfg.tls.as_ref());
     let boot_key =
         crate::master_key::acquire_at_boot(&key_source, crate::master_key::boot_wait_from_env())
             .await;
@@ -2317,11 +2342,19 @@ pub async fn run_main(
             )
             // #111: forward a remote-led shard's metadata mutation to the
             // leader's LogService (write/delete/multipart, every ingress).
+            // GH #332: the forwarded request is the one the gateway built,
+            // not the copy `sealed_log` sealed, so the forwarder seals too.
             .with_append_forwarder(std::sync::Arc::new(
-                kiseki_gateway::native::append_forwarder::ProxyAppendForwarder::new(
-                    std::sync::Arc::clone(&proxy_client_for_native),
+                kiseki_composition::sealing::SealedForwarder::new(
+                    std::sync::Arc::new(
+                        kiseki_gateway::native::append_forwarder::ProxyAppendForwarder::new(
+                            std::sync::Arc::clone(&proxy_client_for_native),
+                        ),
+                    ),
+                    Arc::clone(&delta_codec),
                 ),
             ))
+            .with_master_key_slot(Arc::clone(&master_key_slot))
             .with_cluster_placement(cluster_placement)
             // Phase 16c step 2: cap per-chunk placement at the
             // size-derived `copies` so a 6-node Replication-3 cluster
@@ -2509,7 +2542,7 @@ pub async fn run_main(
                 let slab_store_for_task: Arc<dyn kiseki_chunk::slab::SlabStore> =
                     Arc::clone(&slab_store) as _;
                 let log_for_task: Arc<dyn kiseki_log::traits::LogOps + Send + Sync> =
-                    Arc::clone(&log_store) as _;
+                    Arc::clone(&sealed_log);
                 let registry_for_task =
                     Arc::new(kiseki_chunk_cluster::slab_store::SlabBacklogRegistry::new());
                 // Seed the registry with the per-pool backlog so
@@ -3139,11 +3172,10 @@ pub async fn run_main(
         // leader's supervisor gathers all voters' reports and proposes
         // `min` as the replicated `hydrator` watermark, so delta-log
         // pruning can never outrun the slowest node.
-        let registry = Arc::new(kiseki_composition::HydratorRegistry::new(
-            hyd_compositions,
-            hyd_log,
-            Some(hyd_metrics),
-        ));
+        let registry = Arc::new(
+            kiseki_composition::HydratorRegistry::new(hyd_compositions, hyd_log, Some(hyd_metrics))
+                .with_codec(Arc::clone(&delta_codec)),
+        );
         // Collect the shard set FIRST, hydrate nothing yet. The boot
         // rebuild below must finish before any background poll loop
         // starts: two hydrators on one shard share the backend's
@@ -3349,7 +3381,7 @@ pub async fn run_main(
     // ADR-025 W5: pre-clone the log store handle for the admin
     // service (`SplitShard` / `MergeShards`) before LogGrpc takes
     // ownership.
-    let log_for_admin: Arc<dyn kiseki_log::traits::LogOps + Send + Sync> = Arc::clone(&log_store);
+    let log_for_admin: Arc<dyn kiseki_log::traits::LogOps + Send + Sync> = Arc::clone(&sealed_log);
     let log_svc = LogServiceServer::new(LogGrpc::new(log_store));
     let admin_svc = kiseki_proto::v1::admin_service_server::AdminServiceServer::new(
         crate::admin_grpc::AdminGrpc::from_runtime(),

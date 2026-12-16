@@ -442,3 +442,67 @@ The idempotency-key index is unbuilt (ADR-047 MF-4,
 `intent_committer.rs:126`); if it is built to compare payloads, sealing
 breaks it.
 
+## Phase 5 plan (implementer, 2026-12-16)
+
+Steps, each from a failing test and its own commit:
+- **5a. Tenant key cache** (`kiseki-gateway`): per tenant, the KEK epochs and
+  the unwrapped root, fetched on a miss through a fetcher trait and held
+  for I-K15's TTL. Implements `DeltaKeySource`. The server's fetcher calls
+  `keyserver_client::ensure_tenant_keys` (creates a tenant's keys on first
+  use).
+- **5b. Delta sealing wired:** the server wraps the log handle the gateway,
+  admin API and slab compactor write through in `SealedLog`; every
+  hydrator gets the codec; the view stream processor's `decrypt` opens.
+- **5c. Chunks under Rev 2:** the gateway derives the chunk id with the
+  tenant-root dedup key (#110), the chunk secret under the tenant-root
+  scope key, seals with `seal_object`, and attaches
+  `wrap_object_secret(KEK, chunk_id, secret)` to the `ChunkRef`; inline
+  content and multipart parts alike. Reads unwrap by the blob's KEK epoch
+  and open with `open_object`.
+- **5d. Fail closed:** production stops creating `ChunkRef::without_secret`;
+  a read of a reference with no secret, and an unsealed payload, are
+  refused. This ends the phases 3 to 5 deferral.
+
+Inferences, stated rather than asked:
+- **Dev mode.** Under `KISEKI_DEV_INSECURE_MASTER_KEY=1` (no keyserver)
+  tenant keys are derived from the dev constant and the tenant id: fixed,
+  public, development only, behind the same flag as the master key (#109
+  owner decision). With a keyserver configured the flag is ignored, as
+  today.
+- **TTL.** I-K15 makes the TTL per tenant within [5 s, 300 s]; no
+  per-tenant setting exists, so one `KISEKI_TENANT_KEY_TTL_SECS` (default
+  60, clamped) applies to all. Per-tenant configuration stays owed.
+- **Master key epochs.** The gateway holds one master key; rotation after
+  boot is #358. A payload or chunk naming another epoch is
+  `KeyUnavailable` until #358 lands.
+- **Cross-tenant dedup** (opt-in per ADR-003 Rev 2) has no namespace or
+  tenant setting today; every tenant gets the per-tenant scope. Opt-in
+  stays owed.
+- **ADR-042 `fetch_dek`** is unbuilt (returns `keymanager_not_wired_in_phase_2`),
+  so no DEK leaves the server; nothing to change there.
+
+### 5a and 5b done (2026-12-16)
+
+- **5a:** `kiseki_gateway::tenant_key_cache` (I-K15 TTL clamped to [5 s,
+  300 s], `KISEKI_TENANT_KEY_TTL_SECS`, default 60; an expired entry never
+  covers a failed fetch; a shred evicts; an unknown KEK epoch refetches
+  once). Server fetchers in `kiseki-server/src/tenant_keys.rs` (keyserver,
+  dev-insecure, unconfigured). 5 + 2 tests; mutants killed: entries never
+  expire; stale entry served when a refetch fails.
+- **5b:** the runtime wraps every writer in `SealedLog` (composition
+  store, so all gateway writes; admin API; slab compactor) and gives the
+  hydrator registry the codec. `LogGrpc` keeps the raw log, because
+  forwarded appends arrive sealed. The master key lives in a slot shared
+  by the gateway and the codec's key source.
+- **Found while wiring:** a follower forwards the request it built
+  (`log_bridge::emit_chunk_and_delta_forwarding_to` clones it before the
+  local attempt), not `SealedLog`'s sealed copy, so forwarded payloads
+  would have been committed unsealed. Fixed by `SealedForwarder`, which
+  wraps the gateway's `ProxyAppendForwarder`; failing test
+  `a_forwarded_append_reaches_the_leader_sealed`.
+- **Not a reader after all:** the view stream processor runs with
+  `NoopHandler` in production and never reads payloads;
+  `DecryptingHandler` has no production caller.
+- `make`: 2,785 + 120 tests, 252 smoke scenarios (servers seal against a
+  real keyserver).
+
