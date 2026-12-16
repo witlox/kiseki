@@ -50,4 +50,5 @@ sends wrap/unwrap requests, tenant key material included, over a raw
 today: no production code calls `TenantKmsProvider`. It must not be
 enabled before it speaks TLS. Found while checking that external KMS
 providers do not touch #109: ADR-028 externalizes only the tenant KEK
-layer and leaves the system key manager (ADR-007) unchanged.
+layer and leaves the system key manager (ADR-007) unchanged. GH #345;
+the providers having no production caller is GH #346.

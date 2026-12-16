@@ -101,3 +101,7 @@ mTLS between keyservers with no plaintext fallback, multi-node tests;
 storage-node client with the fail-closed behaviour decided 2026-12-15;
 (5) harness, compose, docs; (6) the obligation rows and Tier 2. Each
 with a failing test first.
+
+Deferred, filed 2026-12-16: external KMS/HSM-backed sealing for the
+keyserver (auto-unseal) is GH #347; ADR-003 Rev 2, which (N) needs as well,
+is GH #332 and follows the keyserver.
