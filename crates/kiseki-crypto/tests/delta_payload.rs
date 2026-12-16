@@ -103,13 +103,13 @@ fn the_master_key_holder_cannot_derive_the_dek() {
     let sealed = seal_delta_payload(&aead, &m, &kek(5, 1), NAME).unwrap();
     let header = parse_sealed_delta(&sealed).unwrap();
     // Prefix (28) and wrapped secret (68) are clear; the rest is AEAD.
-    let (aad, rest) = (&sealed[..28], &sealed[28 + 68..]);
+    let (prefix, rest) = (&sealed[..28], &sealed[28 + 68..]);
     for guess in [[0u8; 32], [0xff; 32], [5u8; 32]] {
         let (dek, nonce) =
             derive_object_dek_and_nonce(&m, &header.object_id, &ObjectSecret::from_bytes(guess))
                 .unwrap();
         assert!(
-            aead.open(&dek, &nonce, rest, aad).is_err(),
+            aead.open(&dek, &nonce, rest, prefix).is_err(),
             "a DEK derived without the tenant-wrapped secret opened the payload"
         );
     }
