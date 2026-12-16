@@ -3723,14 +3723,22 @@ proves for all inputs, is deleted or kept as a single smoke test.
 The work is done lemma by lemma, under rule 4. It includes the open
 implementer items:
 
-- ADR-003 Rev 2 key derivation (`I-K4`);
-- the ADR-040 §D6.2 base transfer;
-- `I-NG29` binding selection;
-- revocation on every mTLS listener (`I-Auth1`);
+- ADR-003 Rev 2 key derivation (`I-K4`): #332, **done** (2026-12-16);
+- the ADR-040 §D6.2 base transfer: #370 (with #223, #220), plus an
+  architect decision on pruning until it exists;
+- the ADR-040 transient-skip amendment (G35c, I-CP6): #368, architect;
+- `I-NG29` binding selection: #369;
+- revocation on every mTLS listener (`I-Auth1`): #339;
 - GH #358, nodes take a rotated system master key without a restart
-  (`I-K6`); after #332 phase 6. Added by owner decision 2026-12-16;
-- the three Gherkin step texts owed from Phase 23e;
+  (`I-K6`); after #332 phase 6. Added by owner decision 2026-12-16.
+  **Done except its multi-node tests** (2026-12-16);
+- the three Gherkin step texts owed from Phase 23e: **done** in
+  `1da5cf25` (re-checked 2026-12-16: the old texts occur nowhere in
+  `specs/features/`);
 - the code side of the open escalations.
+
+Each item now names its issue (2026-12-16, owner request). Found during
+step 6 and filed: #363, #364, #365, #366, #367.
 
 Each fix moves its row's verdict up, and only on evidence that was run.
 
