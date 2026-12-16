@@ -5153,3 +5153,18 @@ node-10 of the 20-node cluster (383/384 again, same failure):
   the first Tier 2 run with a keyserver per cluster, so the change is a
   suspect, not cleared. The run kept no server logs; **cause not
   checked**. Run 10 captures them (`KISEKI_HARNESS_LOG_DIR`).
+
+### Step 0: Tier 2 run 10 (2026-12-16, `741f630a`, logs in `target/test-tmp/run10/logs`)
+
+- **Red, 355/387.** Units, slow units and smoke all green. 31 of the 32
+  failures are two port collisions cascading through cached clusters:
+  `1-node mTLS` node-1 lost its reserved NFS port (`EADDRINUSE`) and
+  `3-node fast watermark` node-3 its S3 port; the 32nd is GH #99.
+- The reservation that handed out the NFS port skipped two ports already
+  bound, so something outside the reservation scheme binds in the
+  20000–32700 band. Holder **not identified**; filed as GH #361.
+- **The keyserver change is not implicated by the evidence**, though not
+  cleared: boot time to the NFS bind is unchanged from run 8 (median
+  5.3 s vs 5.2 s over 47 nodes, similar tail), and all 136 keyservers
+  listened on ephemeral ports outside the band. Run 9's I-Auth4 and D-6
+  failures had no logs; whether they were the same collision is unknown.
