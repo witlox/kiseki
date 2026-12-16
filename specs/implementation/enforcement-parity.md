@@ -5291,6 +5291,10 @@ node-10 of the 20-node cluster (383/384 again, same failure):
   (`/etc/docker/daemon.json`, owner). Makefile: `down -v` (a kept
   volume's old Raft layout is refused at start) and pytest via the venv's
   Python.
+- **Tier 3 re-run: same result, 34 passed, 1 failed.**
+  `test_perf_nfs41_seq_write` failed again, 2 of 2, so it is deterministic,
+  not a flake: GH #375. It blocks the merge. Tier 2 run 16: green,
+  394/394 at `41bb343d`. Run 17 is 49901933282 at `4359f078`.
 
 ### Step 6: #358 scoped (2026-12-16)
 
