@@ -140,7 +140,7 @@ impl TenantKeyFetcher for InProcessTenantKeys {
     }
 }
 
-type MasterKeyFn = Arc<dyn Fn() -> Option<Arc<SystemMasterKey>> + Send + Sync>;
+type MasterKeyFn = Arc<dyn Fn() -> Option<Arc<crate::master_keys::MasterKeyRing>> + Send + Sync>;
 type ClockFn = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 /// The cache.
@@ -262,11 +262,14 @@ impl DeltaKeySource for TenantKeyCache {
         &self,
         epoch: Option<KeyEpoch>,
     ) -> Result<SystemMasterKey, DeltaCodecError> {
-        let m = (self.master)().ok_or(DeltaCodecError::KeyUnavailable)?;
-        match epoch {
-            Some(e) if e != m.epoch => Err(DeltaCodecError::KeyUnavailable),
-            _ => Ok(SystemMasterKey::new(*m.material(), m.epoch)),
-        }
+        // GH #358: any epoch the node holds opens; an epoch it does not
+        // hold (not yet fetched, or cut over) is unavailable, not wrong.
+        let ring = (self.master)().ok_or(DeltaCodecError::KeyUnavailable)?;
+        let m = match epoch {
+            Some(e) => ring.get(e).ok_or(DeltaCodecError::KeyUnavailable)?,
+            None => ring.current(),
+        };
+        Ok(SystemMasterKey::new(*m.material(), m.epoch))
     }
 
     async fn tenant_kek(

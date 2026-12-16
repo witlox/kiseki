@@ -66,6 +66,25 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
     Then the node's health endpoint still reports ready
     And once the tenant keys have expired an S3 GET of the object is refused as unavailable
 
+  # I-K6, on a running node (GH #358). The node checks the keyserver's
+  # epochs every second. The running node must take the new epoch without
+  # a restart, and still read what it sealed under the old one; a node
+  # booting after the rotation must hold both epochs again. Reading the
+  # objects after the restart is not checked here: on a single node an S3
+  # object is 404 after any restart, rotation or not (#366). Mutant:
+  # verification/mutants/I-K6.patch (a booting node fetches only the
+  # current epoch, as before #358).
+  @integration @lemma:I-K6
+  Scenario: A master-key rotation loses no access, live or across a restart (I-K6)
+    Given a storage node that checks its master key epochs every second
+    When a client S3 PUTs an object "before-rotation"
+    And the system master key is rotated on the keyserver
+    Then within 10 seconds the node seals under the new epoch and holds 2 epochs
+    When a client S3 PUTs an object "after-rotation"
+    Then both objects read back intact
+    When the storage node restarts
+    Then within 10 seconds the node seals under the new epoch and holds 2 epochs
+
   # --- Crypto-shred ---
 
   @library

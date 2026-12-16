@@ -22,6 +22,7 @@ use kiseki_crypto::envelope::open_envelope;
 use kiseki_crypto::keys::{SystemMasterKey, TenantKek};
 use kiseki_crypto::object_key::{open_object, unwrap_object_secret, WRAPPED_SECRET_LEN};
 use kiseki_gateway::error::GatewayError;
+use kiseki_gateway::master_keys::MasterKeyRing;
 use kiseki_gateway::mem_gateway::InMemoryGateway;
 use kiseki_gateway::ops::GatewayOps;
 use kiseki_gateway::tenant_key_cache::{TenantKeyCache, TenantKeyFetcher, TenantKeyMaterial};
@@ -271,5 +272,76 @@ async fn cached_plaintext_does_not_outlive_its_key_entry() {
         "after the key entry expired: served from cache = {}, error = {:?}",
         res.is_ok(),
         res.err()
+    );
+}
+
+// === GH #358, I-K6: a master-key rotation keeps access to older data ===
+
+const MASTER_2: [u8; 32] = [0x43; 32];
+
+async fn epoch_of_first_chunk(f: &Fixture, comp: CompositionId) -> KeyEpoch {
+    let r = refs(&f.gw, comp).remove(0);
+    let env = f.chunks.read_chunk(&r.chunk_id, None).await.unwrap();
+    env.system_epoch
+}
+
+/// After a rotation to epoch 2 with epoch 1 retained, a chunk sealed
+/// under epoch 1 still opens, and new chunks are sealed under epoch 2.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chunk_sealed_under_a_retained_epoch_opens_after_rotation() {
+    let f = fixture();
+    let old = body(20);
+    let old_comp = put(&f.gw, A, &old).await;
+    assert_eq!(epoch_of_first_chunk(&f, old_comp).await, KeyEpoch(1));
+
+    f.gw.install_master_keys(
+        MasterKeyRing::single(SystemMasterKey::new(MASTER, KeyEpoch(1)))
+            .with(SystemMasterKey::new(MASTER_2, KeyEpoch(2))),
+    );
+
+    assert_eq!(get(&f.gw, A, old_comp).await.unwrap(), old);
+    let new = body(21);
+    let new_comp = put(&f.gw, A, &new).await;
+    assert_eq!(epoch_of_first_chunk(&f, new_comp).await, KeyEpoch(2));
+    assert_eq!(get(&f.gw, A, new_comp).await.unwrap(), new);
+}
+
+/// A chunk sealed under an epoch the node does not hold is refused as
+/// unavailable (retriable), never opened under the wrong key.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_epoch_the_node_does_not_hold_is_unavailable() {
+    let f = fixture();
+    let comp = put(&f.gw, A, &body(22)).await;
+    f.gw.install_master_keys(MasterKeyRing::single(SystemMasterKey::new(
+        MASTER_2,
+        KeyEpoch(2),
+    )));
+    let err = get(&f.gw, A, comp).await.unwrap_err();
+    assert!(
+        matches!(err, GatewayError::ServiceUnavailable(_)),
+        "a chunk under an epoch the node does not hold must be ServiceUnavailable, got {err:?}"
+    );
+}
+
+/// The delta codec's key source serves every epoch the ring holds, the
+/// current one when none is named, and refuses the rest as unavailable.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_codec_key_source_serves_every_retained_epoch() {
+    use kiseki_gateway::delta_codec::DeltaKeySource;
+    let ring = Arc::new(
+        MasterKeyRing::single(SystemMasterKey::new(MASTER, KeyEpoch(1)))
+            .with(SystemMasterKey::new(MASTER_2, KeyEpoch(2))),
+    );
+    let cache = TenantKeyCache::new(
+        Arc::new(Keys::default()) as Arc<dyn TenantKeyFetcher>,
+        Arc::new(move || Some(Arc::clone(&ring))),
+        Duration::from_secs(5),
+    );
+    assert_eq!(cache.master_key(None).await.unwrap().epoch, KeyEpoch(2));
+    let one = cache.master_key(Some(KeyEpoch(1))).await.unwrap();
+    assert_eq!((one.epoch, *one.material()), (KeyEpoch(1), MASTER));
+    assert_eq!(
+        cache.master_key(Some(KeyEpoch(3))).await.unwrap_err(),
+        DeltaCodecError::KeyUnavailable
     );
 }

@@ -20,6 +20,15 @@
 //! | `KISEKI_KEYSERVER_CA_PATH`, `_CERT_PATH`, `_KEY_PATH` | Client certificate for the keyserver (must carry `spiffe://cluster/fabric/<id>`); default: the node's `KISEKI_CA_PATH` / `KISEKI_CERT_PATH` / `KISEKI_KEY_PATH` |
 //! | `KISEKI_MASTER_KEY_BOOT_WAIT_SECS` | How long boot waits for the key (default 45) |
 //! | `KISEKI_DEV_INSECURE_MASTER_KEY` | `1` = development only: use a fixed, public key |
+//! | `KISEKI_MASTER_KEY_POLL_SECS` | How often a node asks the keyserver for its epochs (default 30, GH #358) |
+//!
+//! **Rotation (GH #358, I-K6).** A node holds every epoch the keyserver
+//! retains, not only the current one: the current epoch seals, every held
+//! epoch opens. At boot it fetches them all; afterwards a watch mirrors
+//! the keyserver's list every `KISEKI_MASTER_KEY_POLL_SECS`, adding new
+//! epochs, promoting the current one and dropping epochs the keyserver no
+//! longer retains (explicit cutover). If the keyserver cannot be reached
+//! the node keeps the keys it holds.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -27,7 +36,10 @@ use std::time::{Duration, Instant};
 
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_crypto::keys::SystemMasterKey;
-use kiseki_keymanager::keyserver_client::{fetch_current_master_key, KeyserverClientConfig};
+use kiseki_gateway::master_keys::{MasterKeyRing, MasterKeySlot};
+use kiseki_keymanager::keyserver_client::{
+    fetch_master_key_epochs, KeyserverClientConfig, MasterKeyEpochs,
+};
 
 use crate::config::TlsFiles;
 
@@ -37,6 +49,8 @@ const DEV_INSECURE_KEY: [u8; 32] = [0x42; 32];
 
 /// Default boot wait for the key.
 const DEFAULT_BOOT_WAIT: Duration = Duration::from_secs(45);
+/// Default interval between epoch checks (GH #358).
+const DEFAULT_POLL: Duration = Duration::from_secs(30);
 
 /// Where this node's master key comes from.
 #[derive(Debug, Clone)]
@@ -123,18 +137,113 @@ pub fn boot_wait_from_env() -> Duration {
 }
 
 /// One attempt. `Ok(None)` for an unconfigured source.
-async fn try_once(source: &MasterKeySource) -> Result<Option<SystemMasterKey>, String> {
+async fn try_once(source: &MasterKeySource) -> Result<Option<MasterKeyRing>, String> {
     match source {
-        MasterKeySource::Keyserver(cfg) => fetch_current_master_key(cfg).await.map(Some),
-        MasterKeySource::DevInsecure => {
-            Ok(Some(SystemMasterKey::new(DEV_INSECURE_KEY, KeyEpoch(1))))
+        MasterKeySource::Keyserver(cfg) => {
+            let update = fetch_master_key_epochs(cfg, &[]).await?;
+            advance(None, update).map(Some)
         }
+        MasterKeySource::DevInsecure => Ok(Some(MasterKeyRing::single(SystemMasterKey::new(
+            DEV_INSECURE_KEY,
+            KeyEpoch(1),
+        )))),
         MasterKeySource::Unconfigured(_) => Ok(None),
     }
 }
 
+/// The ring after the keyserver reported `update`: `held` plus the keys
+/// just fetched, sealing under the reported current epoch, without the
+/// epochs the keyserver no longer retains.
+///
+/// # Errors
+/// The keyserver's current epoch is neither held nor fetched.
+pub fn advance(
+    held: Option<&MasterKeyRing>,
+    update: MasterKeyEpochs,
+) -> Result<MasterKeyRing, String> {
+    let MasterKeyEpochs {
+        current,
+        retained,
+        fetched,
+    } = update;
+    let mut ring = held.cloned();
+    for k in fetched {
+        ring = Some(match ring {
+            Some(r) => r.with(k),
+            None => MasterKeyRing::single(k),
+        });
+    }
+    let ring = ring.ok_or("the keyserver returned no master key")?;
+    let ring = ring.promote(current).ok_or_else(|| {
+        format!(
+            "the keyserver's current epoch {} was not delivered",
+            current.0
+        )
+    })?;
+    Ok(ring.retain(&retained))
+}
+
+/// `KISEKI_MASTER_KEY_POLL_SECS`, default 30 s, at least 1 s.
+#[must_use]
+pub fn poll_interval_from_env() -> Duration {
+    std::env::var("KISEKI_MASTER_KEY_POLL_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(DEFAULT_POLL, |s| Duration::from_secs(s.max(1)))
+}
+
+/// After the node holds its keys: every `interval`, mirror the
+/// keyserver's epochs into `slot` (GH #358). `on_promote` runs with the
+/// new current key whenever the sealing epoch changes. Only for a
+/// keyserver source; an unreachable keyserver leaves the slot as it is.
+pub fn spawn_rotation_watch(
+    source: &MasterKeySource,
+    slot: MasterKeySlot,
+    interval: Duration,
+    on_promote: Arc<dyn Fn(&SystemMasterKey) + Send + Sync>,
+) {
+    let MasterKeySource::Keyserver(cfg) = source.clone() else {
+        return;
+    };
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(interval).await;
+            // Before the first key arrives the background acquisition
+            // owns the slot.
+            let Some(held) = slot.load_full() else {
+                continue;
+            };
+            let next = match fetch_master_key_epochs(&cfg, &held.epochs()).await {
+                Ok(update) => advance(Some(&held), update),
+                Err(e) => Err(e),
+            };
+            match next {
+                Ok(next)
+                    if next.epochs() == held.epochs()
+                        && next.current_epoch() == held.current_epoch() => {}
+                Ok(next) => {
+                    let promoted = next.current_epoch() != held.current_epoch();
+                    tracing::info!(
+                        current = next.current_epoch().0,
+                        epochs = ?next.epochs().iter().map(|e| e.0).collect::<Vec<_>>(),
+                        "system master key epochs changed (GH #358)"
+                    );
+                    let current = next.current();
+                    slot.store(Some(Arc::new(next)));
+                    if promoted {
+                        on_promote(&current);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "master key epoch check failed; keeping the keys held");
+                }
+            }
+        }
+    });
+}
+
 /// Boot: try for up to `wait`. `None` means the node comes up keyless.
-pub async fn acquire_at_boot(source: &MasterKeySource, wait: Duration) -> Option<SystemMasterKey> {
+pub async fn acquire_at_boot(source: &MasterKeySource, wait: Duration) -> Option<MasterKeyRing> {
     match source {
         MasterKeySource::DevInsecure => {
             tracing::error!(
@@ -158,7 +267,11 @@ pub async fn acquire_at_boot(source: &MasterKeySource, wait: Duration) -> Option
     loop {
         match try_once(source).await {
             Ok(Some(k)) => {
-                tracing::info!(epoch = k.epoch.0, "system master key obtained");
+                tracing::info!(
+                    epoch = k.current_epoch().0,
+                    held = k.epochs().len(),
+                    "system master key obtained"
+                );
                 return Some(k);
             }
             Ok(None) => return None,
@@ -184,7 +297,7 @@ pub async fn acquire_at_boot(source: &MasterKeySource, wait: Duration) -> Option
 /// key. Does nothing for an unconfigured source.
 pub fn spawn_background_acquisition(
     source: MasterKeySource,
-    install: Arc<dyn Fn(SystemMasterKey) + Send + Sync>,
+    install: Arc<dyn Fn(MasterKeyRing) + Send + Sync>,
 ) {
     if matches!(source, MasterKeySource::Unconfigured(_)) {
         return;
@@ -194,7 +307,10 @@ pub fn spawn_background_acquisition(
         loop {
             match try_once(&source).await {
                 Ok(Some(k)) => {
-                    tracing::info!(epoch = k.epoch.0, "system master key obtained; node ready");
+                    tracing::info!(
+                        epoch = k.current_epoch().0,
+                        "system master key obtained; node ready"
+                    );
                     install(k);
                     return;
                 }
@@ -222,4 +338,51 @@ pub fn ephemeral_boot_key() -> SystemMasterKey {
     let mut m = [0u8; 32];
     aws_lc_rs::rand::fill(&mut m).expect("CSPRNG");
     SystemMasterKey::new(m, KeyEpoch(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn k(e: u64) -> SystemMasterKey {
+        SystemMasterKey::new([u8::try_from(e).unwrap_or(0); 32], KeyEpoch(e))
+    }
+
+    fn update(current: u64, retained: &[u64], fetched: &[u64]) -> MasterKeyEpochs {
+        MasterKeyEpochs {
+            current: KeyEpoch(current),
+            retained: retained.iter().map(|e| KeyEpoch(*e)).collect(),
+            fetched: fetched.iter().map(|e| k(*e)).collect(),
+        }
+    }
+
+    fn epochs(r: &MasterKeyRing) -> Vec<u64> {
+        r.epochs().iter().map(|e| e.0).collect()
+    }
+
+    #[test]
+    fn boot_holds_every_retained_epoch_and_seals_under_the_current_one() {
+        let r = advance(None, update(2, &[1, 2], &[1, 2])).unwrap();
+        assert_eq!((r.current_epoch().0, epochs(&r)), (2, vec![1, 2]));
+    }
+
+    #[test]
+    fn a_rotation_adds_and_promotes_and_keeps_the_old_epoch() {
+        let held = advance(None, update(1, &[1], &[1])).unwrap();
+        let r = advance(Some(&held), update(2, &[1, 2], &[2])).unwrap();
+        assert_eq!((r.current_epoch().0, epochs(&r)), (2, vec![1, 2]));
+    }
+
+    #[test]
+    fn a_cut_over_epoch_is_dropped() {
+        let held = advance(None, update(2, &[1, 2], &[1, 2])).unwrap();
+        let r = advance(Some(&held), update(2, &[2], &[])).unwrap();
+        assert_eq!(epochs(&r), vec![2]);
+    }
+
+    #[test]
+    fn an_undelivered_current_epoch_is_an_error_not_a_silent_keep() {
+        let held = advance(None, update(1, &[1], &[1])).unwrap();
+        assert!(advance(Some(&held), update(2, &[1, 2], &[])).is_err());
+    }
 }

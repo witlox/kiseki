@@ -293,7 +293,7 @@ fn tenant_key_error(e: kiseki_composition::sealing::DeltaCodecError) -> GatewayE
 /// Where the system master key is installed (GH #109), shareable with
 /// whatever else must see the same key (GH #332: the delta codec's key
 /// source). Empty while the node is keyless.
-pub type MasterKeySlot = Arc<arc_swap::ArcSwapOption<SystemMasterKey>>;
+pub use crate::master_keys::MasterKeySlot;
 
 /// In-memory gateway backed by composition store, chunk store, and crypto.
 ///
@@ -744,7 +744,7 @@ impl InMemoryGateway {
         master_key: SystemMasterKey,
     ) -> Self {
         let gw = Self::new_keyless(compositions, chunks);
-        gw.master_key.store(Some(Arc::new(master_key)));
+        gw.install_master_key(master_key);
         // Tenant keys held in this process only: random per tenant, never
         // persisted, never shredded. For an in-memory gateway with no
         // keyserver (tests, embedded use); the server wires its
@@ -1578,7 +1578,13 @@ impl InMemoryGateway {
     /// Install (or replace, on rotation) the system master key (GH #109).
     /// Until the first call every seal and open refuses.
     pub fn install_master_key(&self, master_key: SystemMasterKey) {
-        self.master_key.store(Some(Arc::new(master_key)));
+        self.install_master_keys(crate::master_keys::MasterKeyRing::single(master_key));
+    }
+
+    /// Install a whole ring: its current epoch seals, every epoch in it
+    /// opens (GH #358, I-K6).
+    pub fn install_master_keys(&self, ring: crate::master_keys::MasterKeyRing) {
+        self.master_key.store(Some(Arc::new(ring)));
     }
 
     /// The slot the master key is installed into, shared with whatever
@@ -1591,10 +1597,7 @@ impl InMemoryGateway {
     /// Install into `slot` instead of a private one, keeping any key the
     /// slot already holds.
     #[must_use]
-    pub fn with_master_key_slot(
-        mut self,
-        slot: Arc<arc_swap::ArcSwapOption<SystemMasterKey>>,
-    ) -> Self {
+    pub fn with_master_key_slot(mut self, slot: MasterKeySlot) -> Self {
         if slot.load().is_none() {
             if let Some(k) = self.master_key.load_full() {
                 slot.store(Some(k));
@@ -1714,7 +1717,8 @@ impl InMemoryGateway {
         let secret =
             unwrap_object_secret(&self.aead, &kek, &chunk.chunk_id.0, &chunk.wrapped_secret)
                 .map_err(|e| GatewayError::Upstream(e.to_string()))?;
-        let plaintext = open_object(&self.aead, &*self.master_key()?, &secret, env)
+        let master = self.master_key_for(env.system_epoch)?;
+        let plaintext = open_object(&self.aead, &master, &secret, env)
             .map_err(|e| GatewayError::Upstream(e.to_string()))?;
         Ok((plaintext, not_after))
     }
@@ -1725,14 +1729,34 @@ impl InMemoryGateway {
         self.master_key.load().is_some()
     }
 
-    /// The installed master key, or the typed refusal.
-    fn master_key(&self) -> Result<Arc<SystemMasterKey>, GatewayError> {
+    /// The installed master keys, or the typed refusal.
+    fn master_keys(&self) -> Result<Arc<crate::master_keys::MasterKeyRing>, GatewayError> {
         self.master_key.load_full().ok_or_else(|| {
             GatewayError::ServiceUnavailable(
                 "this node has not yet obtained the system master key from the keyserver \
                  (GH #109); retry"
                     .into(),
             )
+        })
+    }
+
+    /// The master key new data is sealed under.
+    fn master_key(&self) -> Result<Arc<SystemMasterKey>, GatewayError> {
+        self.master_keys().map(|r| r.current())
+    }
+
+    /// The master key for data sealed under `epoch`. An epoch this node
+    /// does not hold is a retriable refusal, never an open under the
+    /// wrong key (GH #358, I-K6).
+    fn master_key_for(
+        &self,
+        epoch: kiseki_common::tenancy::KeyEpoch,
+    ) -> Result<Arc<SystemMasterKey>, GatewayError> {
+        self.master_keys()?.get(epoch).ok_or_else(|| {
+            GatewayError::ServiceUnavailable(format!(
+                "this node does not hold system master key epoch {} (GH #358); retry",
+                epoch.0
+            ))
         })
     }
 

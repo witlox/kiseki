@@ -115,6 +115,11 @@ pub struct KisekiMetrics {
     pub storage_physical_bytes: IntGauge,
     /// Unique chunk count held locally.
     pub storage_chunk_count: IntGauge,
+    /// The system master key epoch new data is sealed under; 0 while
+    /// the node holds no key (GH #109, #358).
+    pub master_key_epoch: IntGauge,
+    /// How many master key epochs the node holds (current + retained).
+    pub master_key_epochs_held: IntGauge,
     /// Metadata tier on-disk bytes (`KISEKI_DATA_DIR/metadata` —
     /// compositions/views; ADR-030 "meta" tier on the system disk).
     pub storage_meta_bytes: IntGauge,
@@ -510,6 +515,23 @@ impl KisekiMetrics {
             .register(Box::new(storage_chunk_count.clone()))
             .expect("register");
 
+        let master_key_epoch = IntGauge::new(
+            "kiseki_master_key_epoch",
+            "System master key epoch new data is sealed under (0 = no key)",
+        )
+        .expect("metric");
+        registry
+            .register(Box::new(master_key_epoch.clone()))
+            .expect("register");
+        let master_key_epochs_held = IntGauge::new(
+            "kiseki_master_key_epochs_held",
+            "System master key epochs this node holds (current + retained)",
+        )
+        .expect("metric");
+        registry
+            .register(Box::new(master_key_epochs_held.clone()))
+            .expect("register");
+
         let storage_meta_bytes = IntGauge::new(
             "kiseki_storage_meta_bytes",
             "Metadata tier on-disk bytes (system disk, ADR-030 last-resort tier)",
@@ -755,6 +777,8 @@ impl KisekiMetrics {
             storage_logical_bytes,
             storage_physical_bytes,
             storage_chunk_count,
+            master_key_epoch,
+            master_key_epochs_held,
             storage_meta_bytes,
             storage_small_bytes,
             node_metadata_capacity_bytes,

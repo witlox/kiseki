@@ -199,6 +199,34 @@ impl KeyserverFixture {
         }
     }
 
+    /// Rotate the system master key on this keyserver (GH #358), as the
+    /// keyserver itself: `RotateSystemKey` admits only the `keyserver`
+    /// role, so the call presents the keyserver's own certificate.
+    /// Returns the new epoch.
+    ///
+    /// # Errors
+    /// The keyserver did not answer or refused.
+    pub async fn rotate_system_key(&self) -> Result<u64, String> {
+        let d = self.dir.path();
+        let cfg = kiseki_keymanager::keyserver_client::KeyserverClientConfig {
+            addrs: vec![self.addr.clone()],
+            ca_path: d.join("ca.pem"),
+            cert_path: d.join("keyserver.pem"),
+            key_path: d.join("keyserver.key"),
+        };
+        let mut client = kiseki_keymanager::keyserver_client::connect(&cfg, &self.addr).await?;
+        let resp = client
+            .rotate_system_key(kiseki_proto::v1::RotateSystemKeyRequest {
+                triggered_by: "kiseki-acceptance (GH #358)".into(),
+            })
+            .await
+            .map_err(|s| format!("RotateSystemKey: {}", s.message()))?
+            .into_inner();
+        resp.new_epoch
+            .map(|e| e.value)
+            .ok_or_else(|| "RotateSystemKey returned no epoch".into())
+    }
+
     /// `host:port` the keyserver listens on.
     #[must_use]
     pub fn addr(&self) -> &str {

@@ -174,6 +174,9 @@ pub struct ServerHarness {
     /// The node's keyserver (GH #109). `Drop` kills the server first;
     /// the keyserver goes when this field drops.
     pub keyserver: crate::steps::keyserver_fixture::KeyserverFixture,
+    /// The extra environment the server was started with, reused by
+    /// [`Self::restart`].
+    extra_env: Vec<(String, String)>,
 }
 
 impl Drop for ServerHarness {
@@ -194,7 +197,13 @@ impl Drop for ServerHarness {
 fn output_sinks(s3_port: u16) -> (Stdio, Stdio) {
     if let Some(dir) = std::env::var_os("KISEKI_HARNESS_LOG_DIR") {
         let path = std::path::Path::new(&dir).join(format!("single-s3-{s3_port}.log"));
-        if let Ok(f) = std::fs::File::create(&path) {
+        // Append: a restart reuses the file and must not erase the run
+        // before it.
+        if let Ok(f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
             if let Ok(g) = f.try_clone() {
                 return (Stdio::from(g), Stdio::from(f));
             }
@@ -232,42 +241,11 @@ impl ServerHarness {
     ) -> Result<Self, String> {
         let ports = ServerPorts::allocate();
         let data_dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
-        let binary = Self::find_binary()?;
-
-        let (out_sink, err_sink) = output_sinks(ports.s3_http);
-        let mut cmd = Command::new(&binary);
-        cmd.env_clear().envs(keyserver.node_env(1));
-        if !await_s3 {
-            cmd.env("KISEKI_MASTER_KEY_BOOT_WAIT_SECS", "1");
-        }
-        cmd.envs(extra_env.iter().copied());
-        let child = cmd
-            .env("KISEKI_DATA_ADDR", format!("127.0.0.1:{}", ports.grpc_data))
-            .env(
-                "KISEKI_ADVISORY_ADDR",
-                format!("127.0.0.1:{}", ports.grpc_advisory),
-            )
-            .env("KISEKI_S3_ADDR", format!("127.0.0.1:{}", ports.s3_http))
-            .env("KISEKI_NFS_ADDR", format!("127.0.0.1:{}", ports.nfs_tcp))
-            // ADR-038 §D9: pNFS Data Server port. Default in
-            // production is 2052; here we use the harness-allocated
-            // ephemeral port so multiple servers don't collide.
-            .env("KISEKI_DS_ADDR", format!("127.0.0.1:{}", ports.ds_tcp))
-            .env(
-                "KISEKI_METRICS_ADDR",
-                format!("127.0.0.1:{}", ports.metrics),
-            )
-            .env("KISEKI_DATA_DIR", data_dir.path())
-            .env("KISEKI_BOOTSTRAP", "true")
-            .env("KISEKI_ALLOW_PLAINTEXT_NFS", "true")
-            .env("KISEKI_INSECURE_NFS", "true")
-            .env("KISEKI_NODE_ID", "1")
-            .env("RUST_LOG", "warn")
-            .env("PATH", std::env::var("PATH").unwrap_or_default())
-            .stdout(out_sink)
-            .stderr(err_sink)
-            .spawn()
-            .map_err(|e| format!("spawn kiseki-server at {}: {e}", binary.display()))?;
+        let extra_env: Vec<(String, String)> = extra_env
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let child = Self::spawn_process(&keyserver, &ports, data_dir.path(), await_s3, &extra_env)?;
 
         let s3_base = format!("http://127.0.0.1:{}", ports.s3_http);
         let http = reqwest::Client::new();
@@ -286,10 +264,62 @@ impl ServerHarness {
             last_grpc_error: None,
             response_state: HashMap::new(),
             keyserver,
+            extra_env,
         };
 
+        harness.wait_ready(await_s3).await?;
+        Ok(harness)
+    }
+
+    fn spawn_process(
+        keyserver: &crate::steps::keyserver_fixture::KeyserverFixture,
+        ports: &ServerPorts,
+        data_dir: &std::path::Path,
+        await_s3: bool,
+        extra_env: &[(String, String)],
+    ) -> Result<Child, String> {
+        let binary = Self::find_binary()?;
+
+        let (out_sink, err_sink) = output_sinks(ports.s3_http);
+        let mut cmd = Command::new(&binary);
+        cmd.env_clear().envs(keyserver.node_env(1));
+        if !await_s3 {
+            cmd.env("KISEKI_MASTER_KEY_BOOT_WAIT_SECS", "1");
+        }
+        cmd.envs(extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        cmd.env("KISEKI_DATA_ADDR", format!("127.0.0.1:{}", ports.grpc_data))
+            .env(
+                "KISEKI_ADVISORY_ADDR",
+                format!("127.0.0.1:{}", ports.grpc_advisory),
+            )
+            .env("KISEKI_S3_ADDR", format!("127.0.0.1:{}", ports.s3_http))
+            .env("KISEKI_NFS_ADDR", format!("127.0.0.1:{}", ports.nfs_tcp))
+            // ADR-038 §D9: pNFS Data Server port. Default in
+            // production is 2052; here we use the harness-allocated
+            // ephemeral port so multiple servers don't collide.
+            .env("KISEKI_DS_ADDR", format!("127.0.0.1:{}", ports.ds_tcp))
+            .env(
+                "KISEKI_METRICS_ADDR",
+                format!("127.0.0.1:{}", ports.metrics),
+            )
+            .env("KISEKI_DATA_DIR", data_dir)
+            .env("KISEKI_BOOTSTRAP", "true")
+            .env("KISEKI_ALLOW_PLAINTEXT_NFS", "true")
+            .env("KISEKI_INSECURE_NFS", "true")
+            .env("KISEKI_NODE_ID", "1")
+            .env("RUST_LOG", "warn")
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .stdout(out_sink)
+            .stderr(err_sink)
+            .spawn()
+            .map_err(|e| format!("spawn kiseki-server at {}: {e}", binary.display()))
+    }
+
+    /// Wait for the data port, then (with `await_s3`) for the S3 gateway
+    /// to accept a write.
+    async fn wait_ready(&mut self, await_s3: bool) -> Result<(), String> {
         // Wait for gRPC readiness (60s).
-        let grpc_addr = format!("http://127.0.0.1:{}", ports.grpc_data);
+        let grpc_addr = format!("http://127.0.0.1:{}", self.ports.grpc_data);
         let deadline = Instant::now() + Duration::from_secs(60);
         let channel = loop {
             match tonic::transport::Channel::from_shared(grpc_addr.clone())
@@ -299,11 +329,11 @@ impl ServerHarness {
             {
                 Ok(ch) => break ch,
                 Err(_) if Instant::now() < deadline => {
-                    if let Ok(Some(status)) = harness.process.try_wait() {
+                    if let Ok(Some(status)) = self.process.try_wait() {
                         // Drain stderr so CI failures point at the
                         // real reason instead of "exit status: 1".
                         let mut stderr_buf = String::new();
-                        if let Some(mut s) = harness.process.stderr.take() {
+                        if let Some(mut s) = self.process.stderr.take() {
                             use std::io::Read;
                             let _ = s.read_to_string(&mut stderr_buf);
                         }
@@ -318,7 +348,7 @@ impl ServerHarness {
                                 format!(
                                     "\nserver output: {}",
                                     std::path::Path::new(&d)
-                                        .join(format!("single-s3-{}.log", harness.ports.s3_http))
+                                        .join(format!("single-s3-{}.log", self.ports.s3_http))
                                         .display()
                                 )
                             },
@@ -332,13 +362,13 @@ impl ServerHarness {
                 Err(e) => return Err(format!("gRPC not ready within 60s: {e}")),
             }
         };
-        harness.grpc = channel;
+        self.grpc = channel;
         if !await_s3 {
-            return Ok(harness);
+            return Ok(());
         }
 
         // Wait for S3 bootstrap (30s).
-        let probe_url = format!("{}/default/__probe__", harness.s3_base);
+        let probe_url = format!("{}/default/__probe__", self.s3_base);
         // Each probe is bounded, and one more always runs once the
         // deadline has passed: a probe task woken late (the runner is
         // shared by concurrent scenarios) must not give up without
@@ -350,7 +380,7 @@ impl ServerHarness {
         loop {
             probes += 1;
             let past_deadline = Instant::now() >= deadline;
-            match harness
+            match self
                 .http
                 .put(&probe_url)
                 .body("probe")
@@ -371,7 +401,25 @@ impl ServerHarness {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
 
-        Ok(harness)
+        Ok(())
+    }
+
+    /// Stop the server gracefully and start it again on the same data
+    /// dir, ports, keyserver and environment; wait until S3 accepts a
+    /// write. For steps that check what survives a restart.
+    ///
+    /// # Errors
+    /// The server did not come back.
+    pub async fn restart(&mut self) -> Result<(), String> {
+        self.stop();
+        self.process = Self::spawn_process(
+            &self.keyserver,
+            &self.ports,
+            self.data_dir.path(),
+            true,
+            &self.extra_env,
+        )?;
+        self.wait_ready(true).await
     }
 
     /// Build an S3 URL for the given path.

@@ -142,6 +142,94 @@ async fn fetch_from(cfg: &KeyserverClientConfig, addr: &str) -> Result<SystemMas
     result
 }
 
+/// The key group's epochs and the master keys this node lacks (GH #358).
+#[derive(Debug)]
+pub struct MasterKeyEpochs {
+    /// The epoch new data is sealed under.
+    pub current: KeyEpoch,
+    /// Every epoch the group still retains, the current one included.
+    pub retained: Vec<KeyEpoch>,
+    /// The keys for retained epochs not in the caller's `have` list.
+    pub fetched: Vec<SystemMasterKey>,
+}
+
+/// Ask the first keyserver that answers for the current and retained
+/// epochs, and fetch every one of them not in `have`, all from that one
+/// keyserver so the answer is consistent.
+///
+/// # Errors
+/// No keyserver answered completely; the error names every attempt.
+pub async fn fetch_master_key_epochs(
+    cfg: &KeyserverClientConfig,
+    have: &[KeyEpoch],
+) -> Result<MasterKeyEpochs, String> {
+    let mut errors = Vec::new();
+    for addr in &cfg.addrs {
+        match epochs_from(cfg, addr, have).await {
+            Ok(k) => return Ok(k),
+            Err(e) => errors.push(e),
+        }
+    }
+    if errors.is_empty() {
+        errors.push("no keyserver address configured".into());
+    }
+    Err(errors.join("; "))
+}
+
+async fn epochs_from(
+    cfg: &KeyserverClientConfig,
+    addr: &str,
+    have: &[KeyEpoch],
+) -> Result<MasterKeyEpochs, String> {
+    let mut client = connect(cfg, addr).await?;
+    let resp = client
+        .current_epoch(CurrentEpochRequest {})
+        .await
+        .map_err(|s| format!("keyserver {addr}: CurrentEpoch: {}", s.message()))?
+        .into_inner();
+    let current = resp
+        .current
+        .ok_or_else(|| format!("keyserver {addr}: no current epoch"))?;
+    let mut retained: Vec<KeyEpoch> = resp.retained.iter().map(|e| KeyEpoch(e.value)).collect();
+    if !retained.iter().any(|e| e.0 == current.value) {
+        retained.push(KeyEpoch(current.value));
+    }
+    retained.sort_by_key(|e| e.0);
+    retained.dedup();
+    let mut fetched = Vec::new();
+    for epoch in retained.iter().filter(|e| !have.contains(e)) {
+        let mut resp = client
+            .fetch_master_key(FetchMasterKeyRequest {
+                epoch: Some(kiseki_proto::v1::KeyEpoch { value: epoch.0 }),
+            })
+            .await
+            .map_err(|s| {
+                format!(
+                    "keyserver {addr}: FetchMasterKey {}: {}",
+                    epoch.0,
+                    s.message()
+                )
+            })?
+            .into_inner();
+        let key = <[u8; 32]>::try_from(resp.key_material.as_slice())
+            .map(|m| SystemMasterKey::new(m, *epoch))
+            .map_err(|_| {
+                format!(
+                    "keyserver {addr}: epoch {} key material is {} bytes, not 32",
+                    epoch.0,
+                    resp.key_material.len()
+                )
+            });
+        resp.key_material.zeroize();
+        fetched.push(key?);
+    }
+    Ok(MasterKeyEpochs {
+        current: KeyEpoch(current.value),
+        retained,
+        fetched,
+    })
+}
+
 /// A tenant's Internal-mode keys (GH #332), created on first use, from
 /// the first keyserver that answers. Writes go to the tenant key group's
 /// leader, so a follower's `UNAVAILABLE` moves on to the next address.

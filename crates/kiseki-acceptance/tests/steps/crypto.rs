@@ -1366,6 +1366,135 @@ async fn then_get_refused_after_ttl(w: &mut KisekiWorld) {
     );
 }
 
+// === I-K6: a rotation loses no access (GH #358) ===
+
+fn ik6_body(name: &str) -> Vec<u8> {
+    // Chunk-size, distinct per object so dedup cannot merge them.
+    let mut b = ik1_large_body();
+    b[..name.len()].copy_from_slice(name.as_bytes());
+    b
+}
+
+async fn ik6_gauge(w: &KisekiWorld, name: &str) -> Option<i64> {
+    let url = format!("http://127.0.0.1:{}/metrics", w.server().ports.metrics);
+    let text = w
+        .server()
+        .http
+        .get(&url)
+        .send()
+        .await
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+    text.lines()
+        .find(|l| l.starts_with(name) && l[name.len()..].starts_with(' '))
+        .and_then(|l| l.rsplit(' ').next())
+        .and_then(|v| v.parse::<f64>().ok())
+        .map(|v| v as i64)
+}
+
+#[given("a storage node that checks its master key epochs every second")]
+async fn given_node_fast_epoch_poll(w: &mut KisekiWorld) {
+    w.server = Some(
+        crate::steps::harness::ServerHarness::start_with_env(&[(
+            "KISEKI_MASTER_KEY_POLL_SECS",
+            "1",
+        )])
+        .await
+        .expect("start kiseki-server with a 1 s epoch poll"),
+    );
+}
+
+#[when(regex = r#"^a client S3 PUTs an object "([^"]+)"$"#)]
+async fn when_put_named_object(w: &mut KisekiWorld, name: String) {
+    let url = w.server().s3_url(&format!("default/ik6-{name}.bin"));
+    let resp = w
+        .server()
+        .http
+        .put(&url)
+        .body(ik6_body(&name))
+        .send()
+        .await
+        .expect("HTTP PUT failed");
+    assert!(resp.status().is_success(), "PUT {name}: {}", resp.status());
+}
+
+#[when("the system master key is rotated on the keyserver")]
+async fn when_rotate_system_key(w: &mut KisekiWorld) {
+    let before = ik6_gauge(w, "kiseki_master_key_epoch").await;
+    let new_epoch = w
+        .server()
+        .keyserver
+        .rotate_system_key()
+        .await
+        .expect("RotateSystemKey");
+    assert!(
+        before.is_some_and(|b| u64::try_from(b).is_ok_and(|b| b < new_epoch)),
+        "the rotation must move past the node's epoch ({before:?} -> {new_epoch})"
+    );
+    w.server_mut()
+        .response_state
+        .insert("ik6-new-epoch".into(), new_epoch.to_string());
+}
+
+#[then(regex = r"^within (\d+) seconds the node seals under the new epoch and holds (\d+) epochs$")]
+async fn then_node_took_new_epoch(w: &mut KisekiWorld, secs: u64, held: i64) {
+    let want: i64 = w
+        .server()
+        .response_state
+        .get("ik6-new-epoch")
+        .and_then(|s| s.parse().ok())
+        .expect("the rotation step records the new epoch");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        let got = (
+            ik6_gauge(w, "kiseki_master_key_epoch").await,
+            ik6_gauge(w, "kiseki_master_key_epochs_held").await,
+        );
+        if got == (Some(want), Some(held)) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "I-K6: after {secs} s the node reports (epoch, held) = {got:?}, want ({want}, {held})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
+#[then("both objects read back intact")]
+async fn then_both_objects_intact(w: &mut KisekiWorld) {
+    for name in ["before-rotation", "after-rotation"] {
+        let url = w.server().s3_url(&format!("default/ik6-{name}.bin"));
+        let resp = w
+            .server()
+            .http
+            .get(&url)
+            .send()
+            .await
+            .expect("HTTP GET failed");
+        assert!(
+            resp.status().is_success(),
+            "I-K6: {name} is unreadable ({})",
+            resp.status()
+        );
+        let got = resp.bytes().await.expect("GET body");
+        assert!(
+            got.as_ref() == ik6_body(name).as_slice(),
+            "I-K6: {name} read back changed"
+        );
+    }
+}
+
+#[when("the storage node restarts")]
+async fn when_storage_node_restarts(w: &mut KisekiWorld) {
+    w.server_mut()
+        .restart()
+        .await
+        .expect("restart kiseki-server");
+}
+
 // === I-K2: no plaintext crosses a component boundary (Phase 24) ===
 //
 // A dedicated 3-node cluster whose Raft and fabric hops all pass through a

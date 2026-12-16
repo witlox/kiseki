@@ -56,9 +56,9 @@ Tenant KEK (wraps system DEK derivation parameters per tenant)
   sealed delta payload. A reference without one is refused.
 - **System master key**: Per-epoch master key, held by the
   `kiseki-keyserver` Raft group (see
-  [System key manager](#system-key-manager)). Each storage node fetches
-  the current epoch at boot and keeps it in memory; it does not pick up
-  a rotation after boot (#358).
+  [System key manager](#system-key-manager)). Each storage node holds
+  every epoch the keyserver retains, in memory: the current one seals,
+  every held one opens (#358, I-K6). See [System key rotation](#system-key-rotation).
 - **System KEK**: Wraps system master keys. **Ships:** each node's
   persisted key entries are AES-GCM-wrapped under a per-node identity
   key (SPIFFE, then mTLS, then a file fallback). A cluster-admin-managed
@@ -156,13 +156,27 @@ but the server does not use it.
 
 ### System key rotation
 
-**What ships:** `kiseki-admin keys rotate` (`POST /admin/keys/rotate`)
-cuts a new epoch in the addressed node's local key store and returns
-`new_epoch`. Other nodes are not told. The rotation monitor and rewrap
-worker (`kiseki-keymanager/src/rotation_monitor.rs`, `rewrap_worker.rs`)
-exist but are not started (`runtime.rs`: "TODO: Wire
-rotation_monitor::run_rotation_monitor() here"), so nothing re-encrypts
-or re-wraps old-epoch data.
+**What ships (re-checked 2026-12-16, #358):**
+
+- The keyserver's `RotateSystemKey` cuts a new epoch in its Raft group
+  and keeps the old ones. It admits only the `keyserver` role, and no
+  `kiseki-admin` command reaches it.
+- `kiseki-admin keys rotate` (`POST /admin/keys/rotate`) rotates the
+  addressed node's in-process key store, which seals and opens no data.
+  It does not rotate the key data is sealed under.
+- Each storage node asks the keyserver for its epochs every
+  `KISEKI_MASTER_KEY_POLL_SECS` (default 30). A new current epoch seals
+  from then on, and every retained epoch keeps opening, live and after
+  a restart. Native tokens rotate with a grace window
+  (`KISEKI_MASTER_KEY_ROTATION_GRACE_MS`), and pNFS layouts are recalled
+  and re-minted under the new MAC key. An epoch the keyserver no longer
+  retains is dropped (explicit cutover). If the keyserver is unreachable,
+  the node keeps the keys it holds.
+- The metrics `kiseki_master_key_epoch` and `kiseki_master_key_epochs_held`
+  show what a node holds.
+- Nothing re-encrypts old-epoch data: `rewrap_worker.rs` uses the
+  ADR-003 Rev 1 calls and is not started (#365). So an old epoch cannot
+  safely be retired yet.
 
 **Specified** — system key rotation creates a new epoch with a new
 master key:

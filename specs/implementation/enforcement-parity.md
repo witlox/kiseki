@@ -5203,7 +5203,51 @@ node-10 of the 20-node cluster (383/384 again, same failure):
   file and the error names it. Verified locally: the file now holds the
   server's log lines.
 - **Run 12 dispatched** (2026-12-16, `83762984`, run 49843634859), the
-  first Tier 2 run with #332 phases 4-6. Result not yet recorded.
+  first Tier 2 run with #332 phases 4-6. Slow units: 16/17, the same
+  `fsync_isolation::shared_database_amortisation_under_concurrent_writers`
+  refusal as run 11 (0.088 ms against the 0.200 ms floor). Two CI runs
+  out of two: GitHub's runners have no device barrier, so this probe
+  cannot pass there. Whether it should skip on such hosts or leave the CI
+  lane is an owner decision, open. BDD job result not yet recorded.
+
+### Step 6: #358 scoped (2026-12-16)
+
+I-K6: "rotation does not lose access to data encrypted under prior keys
+until explicit cutover". Checked against the code:
+
+- **What is wrong.**
+  - A node fetches only the current epoch, once.
+  - The gateway opens every chunk with that one key, whatever the
+    envelope's `system_epoch`.
+  - The delta codec refuses any other epoch.
+  - So a node that restarts after a rotation loses every older chunk and
+    payload. A node that does not restart never takes the new epoch.
+- **What already exists.**
+  - The keyserver's `CurrentEpoch` lists the retained epochs, and
+    `FetchMasterKey` takes an epoch.
+  - `SigningKeys::rotate` keeps a grace window; it has no caller.
+  - `PnfsLayoutManager::rotate_mac_key` recalls layouts, by design.
+- **The fix.**
+  - A master-key ring (current epoch plus every retained epoch) replaces
+    the gateway's single-key slot.
+  - Seal uses the current key. Open selects the key by the envelope's
+    epoch; an epoch the node does not hold is a retriable
+    `ServiceUnavailable`, never an AEAD failure.
+  - At boot the node fetches every retained epoch.
+  - A poller (`KISEKI_MASTER_KEY_POLL_SECS`, default 30) mirrors the
+    keyserver's list: it adds new epochs, promotes the current one, and
+    drops epochs the keyserver has dropped (explicit cutover).
+  - On promotion: the gateway and codec use the new key,
+    `SigningKeys::rotate` runs, and the pNFS MAC rotates.
+- **Tests first.**
+  - Gateway and codec units: a chunk or payload sealed under epoch 1 opens
+    after rotation to 2 while 1 is retained, and is refused as
+    unavailable when it is not.
+  - A BDD scenario on a running node: write, rotate on the keyserver,
+    write again, read both, restart, read both.
+- **Split off (implementer decision):** re-encrypting chunks under the new
+  epoch (`rewrap_worker`, Rev 1 only, no production caller). I-K6 needs
+  access to be kept, not re-encryption. Filed as #365.
 
 ### Step 6: #332 scoped; prerequisites unbuilt (2026-12-16)
 

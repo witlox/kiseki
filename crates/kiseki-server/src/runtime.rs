@@ -784,6 +784,10 @@ pub async fn run_main(
     // gateway, etc.) thread `Arc<...>` clones from this same struct
     // throughout setup.
     let metrics = crate::metrics::KisekiMetrics::new();
+    let master_key_gauges = (
+        metrics.master_key_epoch.clone(),
+        metrics.master_key_epochs_held.clone(),
+    );
 
     // ADR-030 amendment §"admin-driven metadata device role": seed
     // the per-node metadata-capacity gauges from the boot-time
@@ -2258,7 +2262,8 @@ pub async fn run_main(
     let master_key_ready = Arc::new(std::sync::atomic::AtomicBool::new(boot_key.is_some()));
     let master_key = boot_key
         .as_ref()
-        .map_or_else(crate::master_key::ephemeral_boot_key, |k| {
+        .map_or_else(crate::master_key::ephemeral_boot_key, |r| {
+            let k = r.current();
             kiseki_crypto::keys::SystemMasterKey::new(*k.material(), k.epoch)
         });
     // ADR-042 §9.1: derive the native-service signing keys (handle
@@ -2368,8 +2373,8 @@ pub async fn run_main(
                 as std::sync::Arc<dyn kiseki_common::inline_store::InlineStore>,
         );
     }
-    if let Some(k) = boot_key {
-        gw_builder.install_master_key(k);
+    if let Some(ring) = boot_key {
+        gw_builder.install_master_keys(ring);
     }
     let gw = Arc::new(gw_builder);
 
@@ -2988,8 +2993,9 @@ pub async fn run_main(
         );
         let tenant = bootstrap_tenant;
         crate::master_key::spawn_background_acquisition(
-            key_source,
-            Arc::new(move |k: kiseki_crypto::keys::SystemMasterKey| {
+            key_source.clone(),
+            Arc::new(move |ring: kiseki_gateway::master_keys::MasterKeyRing| {
+                let k = ring.current();
                 signing.replace(&k);
                 if let Some(m) = &pnfs {
                     let now = kiseki_gateway::pnfs_ds_server::default_now_ms();
@@ -3002,8 +3008,53 @@ pub async fn run_main(
                         now,
                     );
                 }
-                gw.install_master_key(k);
+                gw.install_master_keys(ring);
                 ready.store(true, std::sync::atomic::Ordering::Release);
+            }),
+        );
+    }
+    // GH #358: export the epochs held, once a second, from the slot itself.
+    {
+        let slot = gw.master_key_slot();
+        let (g_epoch, g_held) = master_key_gauges;
+        tokio::spawn(async move {
+            loop {
+                let (epoch, held) = slot.load_full().map_or((0, 0), |r| {
+                    (
+                        i64::try_from(r.current_epoch().0).unwrap_or(i64::MAX),
+                        i64::try_from(r.epochs().len()).unwrap_or(i64::MAX),
+                    )
+                });
+                g_epoch.set(epoch);
+                g_held.set(held);
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        });
+    }
+    // GH #358 (I-K6): follow the keyserver's epochs. A new current epoch
+    // seals from then on; every retained epoch keeps opening. Native
+    // tokens rotate with a grace window, and pNFS layouts are recalled
+    // and re-minted under the new MAC key.
+    {
+        let (signing, pnfs) = (Arc::clone(&native_signing_keys), pnfs_layout_mgr.clone());
+        let tenant = bootstrap_tenant;
+        crate::master_key::spawn_rotation_watch(
+            &key_source,
+            gw.master_key_slot(),
+            crate::master_key::poll_interval_from_env(),
+            Arc::new(move |k: &kiseki_crypto::keys::SystemMasterKey| {
+                let now = kiseki_gateway::pnfs_ds_server::default_now_ms();
+                signing.rotate(k, now);
+                if let Some(m) = &pnfs {
+                    m.rotate_mac_key(
+                        kiseki_gateway::pnfs::derive_pnfs_fh_mac_key(
+                            k.material(),
+                            &tenant.0.into_bytes(),
+                        ),
+                        now,
+                        now,
+                    );
+                }
             }),
         );
     }

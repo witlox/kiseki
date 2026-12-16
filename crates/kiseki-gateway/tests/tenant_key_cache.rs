@@ -15,6 +15,7 @@ use kiseki_common::tenancy::KeyEpoch;
 use kiseki_composition::sealing::{DeltaCodecError, DeltaPayloadCodec};
 use kiseki_crypto::keys::SystemMasterKey;
 use kiseki_gateway::delta_codec::Rev2DeltaCodec;
+use kiseki_gateway::master_keys::MasterKeyRing;
 use kiseki_gateway::tenant_key_cache::{
     clamp_ttl, TenantKeyCache, TenantKeyFetcher, TenantKeyMaterial,
 };
@@ -56,8 +57,12 @@ fn cache(ttl: Duration) -> (Arc<Fetcher>, Arc<Clock>, Arc<TenantKeyCache>) {
     let fetcher = Arc::new(Fetcher::default());
     let clock = Arc::new(Clock(Mutex::new(Instant::now())));
     let c = Arc::clone(&clock);
-    let master: Arc<dyn Fn() -> Option<Arc<SystemMasterKey>> + Send + Sync> =
-        Arc::new(|| Some(Arc::new(SystemMasterKey::new([3; 32], KeyEpoch(1)))));
+    let master: Arc<dyn Fn() -> Option<Arc<MasterKeyRing>> + Send + Sync> = Arc::new(|| {
+        Some(Arc::new(MasterKeyRing::single(SystemMasterKey::new(
+            [3; 32],
+            KeyEpoch(1),
+        ))))
+    });
     let cache = TenantKeyCache::new(
         Arc::clone(&fetcher) as Arc<dyn TenantKeyFetcher>,
         master,
@@ -139,7 +144,12 @@ async fn an_unknown_kek_epoch_refetches_once() {
     other.epoch.store(2, Ordering::SeqCst);
     let other_cache = TenantKeyCache::new(
         Arc::clone(&other) as Arc<dyn TenantKeyFetcher>,
-        Arc::new(|| Some(Arc::new(SystemMasterKey::new([3; 32], KeyEpoch(1))))),
+        Arc::new(|| {
+            Some(Arc::new(MasterKeyRing::single(SystemMasterKey::new(
+                [3; 32],
+                KeyEpoch(1),
+            ))))
+        }),
         Duration::from_secs(60),
     );
     let sealed = Rev2DeltaCodec::new(Arc::new(other_cache))

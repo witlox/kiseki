@@ -88,6 +88,7 @@ background and serves once the key arrives.
 | `KISEKI_KEYSERVER_CERT_PATH` | `PathBuf` | `KISEKI_CERT_PATH` | Client certificate; must carry the `fabric` role. Set all three `KISEKI_KEYSERVER_*_PATH` or none. |
 | `KISEKI_KEYSERVER_KEY_PATH` | `PathBuf` | `KISEKI_KEY_PATH` | Client private key |
 | `KISEKI_MASTER_KEY_BOOT_WAIT_SECS` | `u64` | `45` | How long boot waits for the key before coming up not ready |
+| `KISEKI_MASTER_KEY_POLL_SECS` | `u64` | `30` | How often a node asks the keyserver for its master key epochs (minimum 1). A rotation takes effect on the node within it (#358) |
 | `KISEKI_DEV_INSECURE_MASTER_KEY` | `1` | (unset) | **Development only.** With no keyserver configured, seal everything under a fixed, public key, logged at error level on every boot. Anyone can decrypt the data. |
 
 ### `kiseki-keyserver`
