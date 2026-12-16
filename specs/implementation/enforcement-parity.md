@@ -4984,3 +4984,18 @@ node-10 of the 20-node cluster (383/384 again, same failure):
   scenario that asserted success. Both green after; the scenario 8/8.
 - Rows naming #338 (`I-L17` and others) stay UNBUILT: a refusal enforces
   no lemma. `docs/api/grpc.md` updated.
+
+### Step 6, item 3: #342, drain refused (2026-12-16)
+
+- Owner decision implemented: `POST /admin/drains` answers `409` naming
+  `execute_drain` and #342, and records nothing.
+- Red first: a router-level unit test (202 and the node Draining) and a
+  real-cluster scenario. Both green after; the scenario 6/6.
+- **Found:** the shipped server registers no nodes with the drain
+  orchestrator, so every drain already failed as `unknown node`. The
+  escalation's "records the request" held only in tests, and the operator
+  docs (drain steers clients away; the rolling-upgrade steps) were wrong
+  for the shipped server. Docs corrected.
+- #109 is not started: its key sourcing is in `runtime.rs` (`:2221`,
+  `:2902`, `:2998` at HEAD), which holds the owner's uncommitted GH #192
+  work. Needs the owner.

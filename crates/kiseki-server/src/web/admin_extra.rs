@@ -3386,6 +3386,12 @@ async fn api_list_drains(State(state): State<UiState>) -> impl IntoResponse {
     axum::Json(serde_json::json!({"available": true, "drains": drains}))
 }
 
+/// GH #342: `POST /admin/drains` refuses while this is false. Set it only
+/// when `DrainOrchestrator::execute_drain` has a production caller with a
+/// real `RaftMembershipAdapter`, and production registers the cluster's
+/// nodes with the orchestrator, each with a failing test first.
+const DRAIN_EXECUTION_WIRED: bool = false;
+
 #[derive(serde::Deserialize)]
 struct DrainBody {
     node_id: u64,
@@ -3396,6 +3402,25 @@ async fn api_drain(
     State(state): State<UiState>,
     axum::Json(body): axum::Json<DrainBody>,
 ) -> impl IntoResponse {
+    // GH #342 (owner, 2026-12-15): refuse until drain execution is wired.
+    // Accepting marked the node Draining while nothing migrated a shard or
+    // replaced a voter, so an operator could decommission a node that still
+    // held replicas. (On the shipped server the orchestrator has no nodes
+    // registered, so the request already failed, as "unknown node": the
+    // right outcome for the wrong reason.)
+    if !DRAIN_EXECUTION_WIRED {
+        return (
+            axum::http::StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({
+                "error": format!(
+                    "drain of node {} refused: drain execution (`execute_drain`: shard \
+                     migration and Raft voter replacement) has no production caller yet, \
+                     so nothing would move; no drain was recorded (GH #342)",
+                    body.node_id
+                ),
+            })),
+        );
+    }
     let Some(orch) = state.drain.as_ref() else {
         return (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,

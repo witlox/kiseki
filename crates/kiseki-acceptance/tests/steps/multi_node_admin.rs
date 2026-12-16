@@ -452,6 +452,57 @@ async fn then_merge_refused(w: &mut KisekiWorld) {
     );
 }
 
+#[when(regex = r"^the operator requests a drain of node-(\d+) via node-1's admin HTTP API$")]
+async fn when_operator_requests_drain(w: &mut KisekiWorld, node_id: u64) {
+    let guard = cluster(w);
+    let node = guard.node(1);
+    let url = node.admin_url("admin/drains");
+    let resp = node
+        .http
+        .post(&url)
+        .json(&serde_json::json!({"node_id": node_id, "admin": "ops"}))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("POST {url}: {e}"));
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    // Record the outcome either way; the Then step judges it.
+    w.last_error = Some(format!("{status} {body}"));
+}
+
+#[then("the drain is refused naming its unbuilt execution")]
+async fn then_drain_refused(w: &mut KisekiWorld) {
+    let got = w
+        .last_error
+        .clone()
+        .expect("drain request step must run first");
+    assert!(
+        got.starts_with("409 "),
+        "GH #342: a drain must be refused with 409 while execution is unbuilt, got {got}"
+    );
+    assert!(
+        got.contains("execute_drain") && got.contains("#342"),
+        "the refusal must name the unbuilt drain execution and GH #342, got {got}"
+    );
+}
+
+#[then("node-1's admin HTTP API lists no drain in progress")]
+async fn then_no_drain_listed(w: &mut KisekiWorld) {
+    let guard = cluster(w);
+    let listed = get_json(guard.node(1), "admin/drains").await;
+    let draining: Vec<_> = listed
+        .get("drains")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|d| d.get("state").and_then(serde_json::Value::as_str) == Some("Draining"))
+        .collect();
+    assert!(
+        draining.is_empty(),
+        "a refused drain must record nothing: {listed}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // P3a DeltaLogPruned refusal contract (error-taxonomy 41b23b5, GH #223).
 //

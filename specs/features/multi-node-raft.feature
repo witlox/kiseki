@@ -630,6 +630,16 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And ListShards via node-1 admin gRPC reports both halves of the split
     And the bootstrap shard remains queryable on every node
 
+  # GH #342 (owner, 2026-12-15): nothing in production calls
+  # `execute_drain`, so a drain migrates no shard and replaces no voter.
+  # Until it does, a drain request is refused for that reason.
+  @integration @multi-node @shard-mgmt
+  Scenario: A node drain is refused until drain execution is wired (GH #342)
+    Given a 3-node kiseki cluster
+    When the operator requests a drain of node-3 via node-1's admin HTTP API
+    Then the drain is refused naming its unbuilt execution
+    And node-1's admin HTTP API lists no drain in progress
+
   # ADR-033 §4 (Phase B): the control-plane Raft group's apply hook
   # creates the new shard's per-shard Raft group locally on every
   # node — leader explicitly initializes membership after the
