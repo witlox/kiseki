@@ -127,6 +127,9 @@ pub struct ClusterHarness {
     /// Phase 24, `I-K2`: when `Some`, every inter-node hop (Raft and
     /// fabric/data) goes through this recording forwarder.
     wire_tap: Option<Arc<WireTap>>,
+    /// GH #109: the cluster's keyserver. Every node fetches the system
+    /// master key from it with its own `fabric` certificate.
+    keyserver: Arc<crate::steps::keyserver_fixture::KeyserverFixture>,
 }
 
 /// Phase 24, `I-K2`: a recording TCP forwarder on the inter-node hops.
@@ -293,6 +296,7 @@ impl ClusterHarness {
         extra_env: Vec<(String, String)>,
     ) -> Result<Self, String> {
         let binary = find_server_binary()?;
+        let keyserver = Arc::new(crate::steps::keyserver_fixture::KeyserverFixture::start().await?);
 
         // Reserve all ports up-front and HOLD the listeners for every
         // node. KISEKI_RAFT_PEERS / KISEKI_FABRIC_PEERS are the same
@@ -381,6 +385,7 @@ impl ClusterHarness {
             mtls_certs.as_deref(),
             chunk_device_bytes,
             &extra_env,
+            &keyserver,
         )?;
         wait_for_admin(&mut n1, admin_ready_timeout()).await?;
         nodes.insert(1, n1);
@@ -401,6 +406,7 @@ impl ClusterHarness {
                 mtls_certs.as_deref(),
                 chunk_device_bytes,
                 &extra_env,
+                &keyserver,
             )?;
             wait_for_admin(&mut node, admin_ready_timeout()).await?;
             nodes.insert(id, node);
@@ -416,6 +422,7 @@ impl ClusterHarness {
             chunk_device_bytes,
             extra_env,
             wire_tap,
+            keyserver,
         };
         cluster
             .wait_for_quorum(Duration::from_secs(30))
@@ -552,6 +559,7 @@ impl ClusterHarness {
             self.mtls_certs.as_deref(),
             self.chunk_device_bytes,
             &self.extra_env,
+            &self.keyserver,
         )?;
         // Replace in place — Drop on the old Child has already run via
         // `kill`+`wait` above; we just need to swap the field.
@@ -805,6 +813,7 @@ fn spawn_node(
     mtls_certs: Option<&crate::steps::mtls_certs::MtlsCerts>,
     chunk_device_bytes: Option<u64>,
     extra_env: &[(String, String)],
+    keyserver: &crate::steps::keyserver_fixture::KeyserverFixture,
 ) -> Result<NodeHandle, String> {
     let data_dir = tempfile::tempdir().map_err(|e| format!("tempdir for node-{node_id}: {e}"))?;
     let child = spawn_with_env(
@@ -819,6 +828,7 @@ fn spawn_node(
         mtls_certs,
         chunk_device_bytes,
         extra_env,
+        keyserver,
     )?;
     Ok(NodeHandle {
         node_id,
@@ -843,6 +853,7 @@ fn spawn_with_env(
     mtls_certs: Option<&crate::steps::mtls_certs::MtlsCerts>,
     chunk_device_bytes: Option<u64>,
     extra_env: &[(String, String)],
+    keyserver: &crate::steps::keyserver_fixture::KeyserverFixture,
 ) -> Result<Child, String> {
     let mut cmd = Command::new(binary);
     cmd.env_clear()
@@ -928,6 +939,7 @@ fn spawn_with_env(
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
+    cmd.envs(keyserver.node_env(node_id));
     if let Some(certs) = mtls_certs {
         let node = certs.node(node_id);
         cmd.env("KISEKI_CA_PATH", &node.ca)

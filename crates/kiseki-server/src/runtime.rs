@@ -2218,8 +2218,24 @@ pub async fn run_main(
     }
 
     // Shared gateway: wires composition + chunk + crypto. Used by S3 and NFS.
-    let master_key =
-        kiseki_crypto::keys::SystemMasterKey::new([0x42; 32], kiseki_common::tenancy::KeyEpoch(1));
+    // GH #109: the system master key comes from the key manager
+    // (`kiseki-keyserver`, ADR-007) over mTLS, never from a constant.
+    // Without it the node still comes up, but NOT READY: `/health` answers
+    // 503, the gateway refuses every read and write with a typed
+    // ServiceUnavailable, and a background task keeps trying. Derivations
+    // that must exist at boot (native signing keys, the pNFS layout MAC)
+    // start from a random ephemeral key that never seals data and is
+    // replaced when the real key arrives. See `master_key.rs`.
+    let key_source = crate::master_key::MasterKeySource::from_env(cfg.tls.as_ref());
+    let boot_key =
+        crate::master_key::acquire_at_boot(&key_source, crate::master_key::boot_wait_from_env())
+            .await;
+    let master_key_ready = Arc::new(std::sync::atomic::AtomicBool::new(boot_key.is_some()));
+    let master_key = boot_key
+        .as_ref()
+        .map_or_else(crate::master_key::ephemeral_boot_key, |k| {
+            kiseki_crypto::keys::SystemMasterKey::new(*k.material(), k.epoch)
+        });
     // ADR-042 §9.1: derive the native-service signing keys (handle
     // tokens, DEK fetch tickets, multipart upload IDs) from the master
     // key BEFORE moving it into the gateway. The grace window is
@@ -2240,9 +2256,11 @@ pub async fn run_main(
     // anyone without it) and is salted on the tenant id (confining dedup
     // to a single tenant). The constructor default stays `CrossTenant`
     // for system/non-tenant data; the production data plane opts in here.
-    let tenant_dedup_key =
-        kiseki_crypto::hkdf::derive_tenant_dedup_key(&master_key, bootstrap_tenant.0.as_bytes())?
-            .to_vec();
+    let tenant_dedup_key: Option<Vec<u8>> = boot_key
+        .as_ref()
+        .map(|k| kiseki_crypto::hkdf::derive_tenant_dedup_key(k, bootstrap_tenant.0.as_bytes()))
+        .transpose()?
+        .map(|k| k.to_vec());
     // Phase 16b step 2: pass the cluster's node-id list as the
     // placement for every fresh chunk. In a 1-node cluster this is
     // empty (the gateway carries vec![] in NewChunkMeta), matching
@@ -2286,7 +2304,7 @@ pub async fn run_main(
         }
     }
     let mut gw_builder =
-        kiseki_gateway::InMemoryGateway::new(comp_store, Arc::clone(&chunk_store), master_key)
+        kiseki_gateway::InMemoryGateway::new_keyless(comp_store, Arc::clone(&chunk_store))
             // ADR-047: this node's id seeds the per-node perspective clock
             // (the PerspectiveSeq tie-breaker). Decoupled-ack is THE path for
             // async-eligible surfaces (no capability gate).
@@ -2295,7 +2313,7 @@ pub async fn run_main(
             // ADR-044: tenant-isolated content-addressed dedup.
             .with_dedup_policy(
                 kiseki_common::tenancy::DedupPolicy::TenantIsolated,
-                Some(tenant_dedup_key),
+                tenant_dedup_key,
             )
             // #111: forward a remote-led shard's metadata mutation to the
             // leader's LogService (write/delete/multipart, every ingress).
@@ -2329,6 +2347,9 @@ pub async fn run_main(
             std::sync::Arc::clone(ss)
                 as std::sync::Arc<dyn kiseki_common::inline_store::InlineStore>,
         );
+    }
+    if let Some(k) = boot_key {
+        gw_builder.install_master_key(k, None);
     }
     let gw = Arc::new(gw_builder);
 
@@ -2790,6 +2811,7 @@ pub async fn run_main(
     let drain_for_spawn = Arc::clone(&drain_orchestrator);
     let audit_for_spawn = Arc::clone(&audit_for_ui);
     let key_store_for_spawn: Arc<dyn kiseki_keymanager::KeyManagerOps> = Arc::clone(&key_store);
+    let master_key_ready_for_health = Arc::clone(&master_key_ready);
     tokio::spawn(async move {
         if let Err(e) = crate::metrics::run_metrics_server(
             metrics_addr,
@@ -2806,6 +2828,7 @@ pub async fn run_main(
             Some(tenants_for_spawn),
             Some(namespaces_for_spawn),
             Some(drain_for_spawn),
+            master_key_ready_for_health,
         )
         .await
         {
@@ -2898,10 +2921,8 @@ pub async fn run_main(
     // client connects to after GETDEVICEINFO.
     let pnfs_layout_mgr: Option<Arc<kiseki_gateway::pnfs::MdsLayoutManager>> = if cfg.pnfs_enabled {
         let cluster_id_bytes: [u8; 16] = bootstrap_tenant.0.into_bytes();
-        let mac_key = kiseki_gateway::pnfs::derive_pnfs_fh_mac_key(
-            &[0x42; 32], // TODO Phase 15b: pull from kiseki_keymanager
-            &cluster_id_bytes,
-        );
+        let mac_key =
+            kiseki_gateway::pnfs::derive_pnfs_fh_mac_key(master_key.material(), &cluster_id_bytes);
         let storage_ds_addrs =
             compute_storage_ds_addrs(&cfg.ds_peers, &cfg.raft_peers, cfg.ds_addr);
         let mgr_cfg = kiseki_gateway::pnfs::MdsLayoutConfig {
@@ -2934,6 +2955,48 @@ pub async fn run_main(
         std::net::TcpListener::bind(nfs_addr).map_err(|e| format!("NFS bind {nfs_addr}: {e}"))?;
     let nfs_tls_for_thread = nfs_tls.clone();
     let pnfs_layout_mgr_for_nfs = pnfs_layout_mgr.clone();
+    // GH #109: a node that booted without its key installs it here when
+    // the key manager answers — gateway (with the tenant dedup key),
+    // native signing keys and pNFS layout MAC, all replaced outright so
+    // nothing minted under the ephemeral boot key survives.
+    if !master_key_ready.load(std::sync::atomic::Ordering::Acquire) {
+        let (gw, signing, pnfs, ready) = (
+            Arc::clone(&gw),
+            Arc::clone(&native_signing_keys),
+            pnfs_layout_mgr.clone(),
+            Arc::clone(&master_key_ready),
+        );
+        let tenant = bootstrap_tenant;
+        crate::master_key::spawn_background_acquisition(
+            key_source,
+            Arc::new(move |k: kiseki_crypto::keys::SystemMasterKey| {
+                let dedup = match kiseki_crypto::hkdf::derive_tenant_dedup_key(
+                    &k,
+                    tenant.0.as_bytes(),
+                ) {
+                    Ok(d) => d.to_vec(),
+                    Err(e) => {
+                        tracing::error!(error = %e, "tenant dedup key derivation failed; staying not ready");
+                        return;
+                    }
+                };
+                signing.replace(&k);
+                if let Some(m) = &pnfs {
+                    let now = kiseki_gateway::pnfs_ds_server::default_now_ms();
+                    m.rotate_mac_key(
+                        kiseki_gateway::pnfs::derive_pnfs_fh_mac_key(
+                            k.material(),
+                            &tenant.0.into_bytes(),
+                        ),
+                        now,
+                        now,
+                    );
+                }
+                gw.install_master_key(k, Some(dedup));
+                ready.store(true, std::sync::atomic::Ordering::Release);
+            }),
+        );
+    }
     // Spawn the NFS listener as a tokio task on the main runtime —
     // post-async-native conversion the listener uses tokio::net and
     // each connection becomes a tokio task. No more std::thread::spawn,
@@ -2995,7 +3058,10 @@ pub async fn run_main(
             let mac_key = pnfs_layout_mgr.as_ref().map_or_else(
                 || {
                     let cluster_id_bytes: [u8; 16] = bootstrap_tenant.0.into_bytes();
-                    kiseki_gateway::pnfs::derive_pnfs_fh_mac_key(&[0x42; 32], &cluster_id_bytes)
+                    kiseki_gateway::pnfs::derive_pnfs_fh_mac_key(
+                        master_key.material(),
+                        &cluster_id_bytes,
+                    )
                 },
                 |m| m.current_mac_key(),
             );

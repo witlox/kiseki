@@ -32,7 +32,7 @@
 #     branch in `crates/kiseki-acceptance/tests/acceptance.rs`. No
 #     new tags needed.
 
-.PHONY: all verify verify-full verify-lean \
+.PHONY: runtime-bins all verify verify-full verify-lean \
         test test-fast test-slow test-full e2e perf-gate \
         rust-fmt rust-fmt-check rust-clippy rust-deny rust-build \
         check fmt build clean help arch-check \
@@ -178,13 +178,19 @@ rust-build: ## cargo build (default-members — no acceptance)
 # Rust — test tiers
 # ---------------------------------------------------------------------
 
-$(KISEKI_SERVER_BIN): ## kiseki-server runtime binary (BDD harness spawns this)
+# Phony on purpose: a file target with no prerequisites ran only when
+# the binary was missing, so BDD could run a stale kiseki-server. cargo
+# is incremental, so rebuilding every time costs a no-op check.
+# kiseki-keyserver is spawned next to it (GH #109): every harnessed node
+# fetches its system master key from one.
+runtime-bins: ## kiseki-server + kiseki-keyserver (the BDD harness spawns both)
 	$(CARGO) build --locked -p kiseki-server
+	$(CARGO) build --locked -p kiseki-keymanager --bin kiseki-keyserver
 
 bdd-tmpdir: ## Create the disk-backed TMPDIR the BDD harness uses for node data dirs
 	@mkdir -p $(BDD_TMPDIR)
 
-test-fast: check-tools bdd-tmpdir $(KISEKI_SERVER_BIN) ## Tier 1: fast unit + BDD @smoke (the default)
+test-fast: check-tools bdd-tmpdir runtime-bins ## Tier 1: fast unit + BDD @smoke (the default)
 	$(NEXTEST_FAST_UNIT_MAIN)
 	$(NEXTEST_FAST_UNIT_TLS_PEER)
 	$(NEXTEST_FAST_BDD)

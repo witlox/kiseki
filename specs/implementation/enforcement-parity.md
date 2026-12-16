@@ -5111,3 +5111,10 @@ node-10 of the 20-node cluster (383/384 again, same failure):
   separate keyserver-client certificate (`KISEKI_KEYSERVER_*`, falling
   back to the node TLS files); test clusters get one per node plus a real
   keyserver, data plane unchanged.
+- **#109 phase 4 done (2026-12-16):** storage nodes fetch the master key
+  from the keyserver over mTLS and fail closed (not ready, 503 on data,
+  background retry); `[0x42; 32]` only behind
+  `KISEKI_DEV_INSECURE_MASTER_KEY=1`. New `@smoke` scenario, red first and
+  mutant-killed. Harnesses run one keyserver per cluster. `make` green:
+  Tier 1 2,745 + 120, smoke 252. Compose and operator docs are phase 5;
+  key rotation after boot is not handled. Details in the #109 escalation.

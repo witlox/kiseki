@@ -217,3 +217,46 @@ Storage nodes authenticate to the keyserver with
 the node's own TLS files (production needs nothing extra). Test harnesses
 issue one `fabric` certificate per node and run one real keyserver per
 cluster; the data plane of plaintext test clusters stays plaintext.
+
+## Phase 4: the storage node fetches its key and fails closed (2026-12-16)
+
+Done in code (commits `122eb3d3`, phase 4a, and the phase 4b commit):
+
+- `kiseki-server` has no production master-key constant any more. Boot
+  reads `KISEKI_KEYSERVER_ADDRS` and the client certificate
+  (`KISEKI_KEYSERVER_CA_PATH` / `_CERT_PATH` / `_KEY_PATH`, else the
+  node's TLS files) and fetches the current key over mTLS
+  (`master_key.rs`, `kiseki-keymanager` `keyserver_client.rs`). The
+  client refuses a server certificate without the `keyserver` role.
+- With no key after `KISEKI_MASTER_KEY_BOOT_WAIT_SECS` (default 45 s)
+  the node comes up not ready: `/health` answers 503, the gateway
+  refuses every read and write with `ServiceUnavailable` (S3: 503 +
+  `Retry-After` on every path, `gateway_error_fallback`), and a
+  background task keeps trying. When the key arrives it is installed in
+  the gateway (with the tenant dedup key), and replaces the native
+  signing keys and the pNFS layout MAC key outright. Those two start
+  from a random ephemeral key at boot because their consumers need one
+  to exist; it never seals data.
+- `[0x42; 32]` remains only behind `KISEKI_DEV_INSECURE_MASTER_KEY=1`
+  with no keyserver configured, logged at error level. Used by
+  `kiseki-profile` only.
+- Harnesses: one real keyserver per BDD cluster and per single-server
+  harness (`keyserver_fixture.rs`), a `fabric` certificate per node.
+  `make` builds `kiseki-keyserver` (target `runtime-bins`, now phony: the
+  old file target rebuilt `kiseki-server` only when it was missing), as
+  do `ci.yml`, `bdd.yml` and `release.yml`.
+
+Tests: scenario "A storage node without its master key is not ready and
+refuses data" (`key-management.feature`, `@smoke`), red first (PUT gave
+500, not 503), then green; killed by a mutant falling back to the
+constant key (`/health` 200 without a key). Client impostor test killed
+by dropping the role check. `make` green: Tier 1 2,745 + 120, smoke 252.
+
+Still owed:
+- **Compose (Tier 3) is not updated**: `docker-compose*.yml` nodes have
+  no keyserver and will refuse data. Phase 5, with the operator docs.
+- A rotated key is not picked up after boot. A node holds one key; chunks
+  sealed under a later epoch fail closed on it.
+- The key response buffer on the keyserver is not zeroized; follower
+  write forwarding.
+

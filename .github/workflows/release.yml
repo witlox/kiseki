@@ -60,7 +60,9 @@ jobs:
         run: cargo nextest run --profile slow --run-ignored=only -p kiseki-chunk-cluster --locked
       # Tier 2 BDD — full suite with @slow / @integration on.
       - name: Build kiseki-server (release — for full BDD @slow scenarios)
-        run: cargo build --locked --release -p kiseki-server
+        run: |
+          cargo build --locked --release -p kiseki-server
+          cargo build --locked --release -p kiseki-keymanager --bin kiseki-keyserver
       - name: Tier 2 — full BDD suite (slow-tests feature on)
         # `cargo test` not `nextest run` — kiseki-acceptance is
         # `harness = false` with a cucumber clap CLI that rejects
@@ -166,7 +168,7 @@ jobs:
       - name: Build kiseki-server and kiseki-admin (all features, non-FIPS)
         run: |
           sed -i 's/default = \["fips"\]/default = []/' crates/kiseki-crypto/Cargo.toml
-          cargo build --release --bin kiseki-server --bin kiseki-admin \
+          cargo build --release --bin kiseki-server --bin kiseki-admin --bin kiseki-keyserver \
             --features kiseki-keymanager/kms-vault,kiseki-keymanager/kms-aws,kiseki-keymanager/kms-azure,kiseki-keymanager/kms-gcp
 
       - name: Package

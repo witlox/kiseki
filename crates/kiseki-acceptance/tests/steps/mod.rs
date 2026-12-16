@@ -23,6 +23,7 @@ pub mod ec;
 pub mod gateway;
 pub mod harness;
 pub mod helpers;
+pub mod keyserver_fixture;
 pub mod kms;
 pub mod log;
 pub mod mtls_certs;

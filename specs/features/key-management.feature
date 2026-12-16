@@ -33,6 +33,22 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
     When a client S3 PUTs the plaintext-marker objects to node-1
     Then no byte that crossed between nodes contains the marker
 
+  # GH #109, fail closed. A storage node gets the system master key only
+  # from kiseki-keyserver, over mTLS with its fabric certificate; there is
+  # no built-in key. With the keyserver down at boot the node gives up
+  # waiting (1 s here, 45 s by default) and comes up NOT READY: /health
+  # answers 503 and data is refused with a retriable 503. When the
+  # keyserver starts, the node fetches the key in the background and
+  # serves. Mutant: hand the gateway a constant key at boot.
+  @integration @smoke
+  Scenario: A storage node without its master key is not ready and refuses data
+    Given a storage node whose keyserver is down at boot
+    Then the node's health endpoint reports not ready
+    And an S3 PUT to the node is refused as unavailable
+    When the node's keyserver starts
+    Then the node's health endpoint reports ready within 30 seconds
+    And an S3 PUT to the node succeeds
+
   # --- Crypto-shred ---
 
   @library

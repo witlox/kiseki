@@ -359,6 +359,34 @@ fn tenant_label_from_auth(resolved: Option<OrgId>) -> String {
     }
 }
 
+/// The response for a gateway error no handler arm claims.
+/// `ServiceUnavailable` is 503 + `Retry-After: 5` on every path: the
+/// hydrator's halt mode (ADR-040 §D6.3 + I-2) and a node that has not
+/// yet obtained its system master key (GH #109) are both transient and
+/// node-local, so load balancers route around the node and the client
+/// retries. Everything else is a 500.
+fn gateway_error_fallback(e: crate::error::GatewayError) -> axum::response::Response {
+    match e {
+        crate::error::GatewayError::ServiceUnavailable(msg) => {
+            let mut resp = s3_error_response(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "ServiceUnavailable",
+                &msg,
+            );
+            if let Ok(v) = axum::http::HeaderValue::try_from("5") {
+                resp.headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, v);
+            }
+            resp
+        }
+        other => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            other.to_string(),
+        )
+            .into_response(),
+    }
+}
+
 /// 503 + `Retry-After: 1` body for write-side fallback and
 /// read-side `LeaderUnavailable` responses. The header is
 /// integer-seconds per RFC 9110 §10.2.3.
@@ -449,7 +477,7 @@ async fn put_or_upload_part<G: GatewayOps + Send + Sync + 'static>(
                 state.stale_leader_redirects_total.as_deref(),
                 &tenant_label,
             ),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            Err(e) => gateway_error_fallback(e),
         };
     }
 
@@ -562,7 +590,7 @@ async fn put_or_upload_part<G: GatewayOps + Send + Sync + 'static>(
             state.stale_leader_redirects_total.as_deref(),
             &tenant_label,
         ),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => gateway_error_fallback(e),
     }
 }
 
@@ -632,7 +660,7 @@ async fn get_object<G: GatewayOps + Send + Sync + 'static>(
             Ok(u) => CompositionId(u),
             Err(_) => return (StatusCode::NOT_FOUND, "object not found").into_response(),
         },
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => return gateway_error_fallback(e),
     };
 
     let etag = format!("\"{}\"", comp_id.0);
@@ -738,19 +766,7 @@ async fn get_object<G: GatewayOps + Send + Sync + 'static>(
             // and routed through 4-5 fallible `try_from` parses.
             build_get_response_with_headers(body_bytes, resp.content_length, &etag, stored_ct)
         }
-        Err(crate::error::GatewayError::ServiceUnavailable(msg)) => {
-            // ADR-040 §D6.3 + I-2: hydrator halt mode → 503 with
-            // Retry-After. Load balancers route around this node;
-            // the next request lands on a sibling whose hydrator is
-            // still healthy.
-            let mut resp =
-                s3_error_response(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", &msg);
-            if let Ok(v) = axum::http::HeaderValue::try_from("5") {
-                resp.headers_mut()
-                    .insert(axum::http::header::RETRY_AFTER, v);
-            }
-            resp
-        }
+        Err(e @ crate::error::GatewayError::ServiceUnavailable(_)) => gateway_error_fallback(e),
         Err(e) => {
             if e.to_string().contains("not found") {
                 s3_error_response(
@@ -759,7 +775,7 @@ async fn get_object<G: GatewayOps + Send + Sync + 'static>(
                     "The specified key does not exist.",
                 )
             } else {
-                (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+                gateway_error_fallback(e)
             }
         }
     }
@@ -986,7 +1002,7 @@ async fn post_multipart<G: GatewayOps + Send + Sync + 'static>(
                 state.stale_leader_redirects_total.as_deref(),
                 &tenant_label,
             ),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            Err(e) => gateway_error_fallback(e),
         };
     }
 
@@ -1036,7 +1052,7 @@ async fn post_multipart<G: GatewayOps + Send + Sync + 'static>(
                 state.stale_leader_redirects_total.as_deref(),
                 &tenant_label,
             ),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            Err(e) => gateway_error_fallback(e),
         };
     }
 
@@ -1100,7 +1116,7 @@ async fn delete_or_abort<G: GatewayOps + Send + Sync + 'static>(
                 state.stale_leader_redirects_total.as_deref(),
                 &tenant_label,
             ),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            Err(e) => gateway_error_fallback(e),
         };
     }
 
@@ -1119,7 +1135,7 @@ async fn delete_or_abort<G: GatewayOps + Send + Sync + 'static>(
             Ok(u) => CompositionId(u),
             Err(_) => return StatusCode::NO_CONTENT.into_response(),
         },
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => return gateway_error_fallback(e),
     };
 
     match state
@@ -1244,7 +1260,7 @@ async fn create_bucket<G: GatewayOps + Send + Sync + 'static>(
                 state.stale_leader_redirects_total.as_deref(),
                 &tenant_label,
             ),
-            other => (StatusCode::INTERNAL_SERVER_ERROR, other.to_string()).into_response(),
+            other => gateway_error_fallback(other),
         };
     }
 
@@ -1354,7 +1370,7 @@ async fn list_objects<G: GatewayOps + Send + Sync + 'static>(
         .await
     {
         Ok(v) => v,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => return gateway_error_fallback(e),
     };
     let unnamed = match state
         .gateway
@@ -1362,7 +1378,7 @@ async fn list_objects<G: GatewayOps + Send + Sync + 'static>(
         .await
     {
         Ok(v) => v,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => return gateway_error_fallback(e),
     };
     // Index named compositions by id so we can drop them from the
     // unnamed list (they'd appear twice otherwise — once as

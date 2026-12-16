@@ -1365,3 +1365,106 @@ async fn then_no_marker_on_wire(w: &mut KisekiWorld) {
         "I-K2: plaintext crossed between Kiseki components — the marker was on the wire"
     );
 }
+
+// --- GH #109: fail closed without the system master key ---
+
+async fn ks_health(w: &KisekiWorld) -> u16 {
+    let url = format!("http://127.0.0.1:{}/health", w.server().ports.metrics);
+    w.server()
+        .http
+        .get(&url)
+        .timeout(std::time::Duration::from_secs(2))
+        .send()
+        .await
+        .map_or(0, |r| r.status().as_u16())
+}
+
+async fn ks_put(w: &KisekiWorld, key: &str) -> u16 {
+    let url = w.server().s3_url(&format!("default/{key}"));
+    w.server()
+        .http
+        .put(&url)
+        .body(b"gh109".to_vec())
+        .timeout(std::time::Duration::from_secs(5))
+        .send()
+        .await
+        .map_or(0, |r| r.status().as_u16())
+}
+
+#[given("a storage node whose keyserver is down at boot")]
+async fn given_node_keyserver_down(w: &mut KisekiWorld) {
+    w.server = Some(
+        crate::steps::harness::ServerHarness::start_with_keyserver_down()
+            .await
+            .expect("start kiseki-server with its keyserver down"),
+    );
+    // The node binds its listeners after the (1 s) boot wait.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while ks_health(w).await == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "metrics port never answered"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+#[then("the node's health endpoint reports not ready")]
+async fn then_health_not_ready(w: &mut KisekiWorld) {
+    assert_eq!(
+        ks_health(w).await,
+        503,
+        "/health must be 503 without the master key"
+    );
+}
+
+#[then("an S3 PUT to the node is refused as unavailable")]
+async fn then_put_refused(w: &mut KisekiWorld) {
+    assert_eq!(
+        ks_put(w, "gh109-before.bin").await,
+        503,
+        "a PUT must be refused (503) without the master key"
+    );
+}
+
+#[when("the node's keyserver starts")]
+async fn when_keyserver_starts(w: &mut KisekiWorld) {
+    w.server()
+        .keyserver
+        .start_process()
+        .await
+        .expect("start kiseki-keyserver");
+}
+
+#[then("the node's health endpoint reports ready within 30 seconds")]
+async fn then_health_ready(w: &mut KisekiWorld) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let code = ks_health(w).await;
+        if code == 200 {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "/health still {code} 30 s after the keyserver started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
+#[then("an S3 PUT to the node succeeds")]
+async fn then_put_succeeds(w: &mut KisekiWorld) {
+    // The S3 bootstrap may lag readiness slightly; retry briefly.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let code = ks_put(w, "gh109-after.bin").await;
+        if (200..300).contains(&code) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "PUT still {code} after the node became ready"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}

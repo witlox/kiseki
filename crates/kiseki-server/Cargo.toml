@@ -50,6 +50,7 @@ name = "kiseki-storage"
 path = "src/bin/kiseki_storage.rs"
 
 [dependencies]
+aws-lc-rs = { workspace = true }
 kiseki-common = { workspace = true }
 kiseki-crypto = { workspace = true }
 kiseki-transport = { workspace = true }

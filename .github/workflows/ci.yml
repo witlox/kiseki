@@ -202,7 +202,9 @@ jobs:
         uses: ./.github/actions/install-deps
       - uses: Swatinem/rust-cache@v2
       - name: Build kiseki-server (debug — saves ~3 min vs release)
-        run: cargo build --locked -p kiseki-server
+        run: |
+          cargo build --locked -p kiseki-server
+          cargo build --locked -p kiseki-keymanager --bin kiseki-keyserver
       - name: Run BDD @smoke
         env:
           # Cucumber runner branch in `acceptance.rs`: skip @slow,

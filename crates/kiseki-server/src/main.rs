@@ -23,6 +23,7 @@ pub(crate) mod cluster_control;
 mod config;
 pub(crate) mod event_streams;
 mod integrity;
+pub(crate) mod master_key;
 pub(crate) mod metrics;
 #[allow(dead_code)] // Wired at startup when data-dir migration is integrated.
 pub(crate) mod migration;

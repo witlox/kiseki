@@ -163,6 +163,18 @@ impl SigningKeys {
             .insert(retiring, now_ms.saturating_add(self.grace_ms));
     }
 
+    /// Replace every epoch with `master`'s, with no grace window (GH
+    /// #109): used when a node that booted without the system master key
+    /// finally obtains it, so nothing minted under the ephemeral boot key
+    /// stays valid.
+    pub fn replace(&self, master: &SystemMasterKey) {
+        let mut g = self.inner.write();
+        g.keys.clear();
+        g.retired_at.clear();
+        g.keys.insert(master.epoch, EpochKeys::derive(master));
+        g.current_epoch = master.epoch;
+    }
+
     /// Drop epochs whose grace window expired before `now_ms`.
     pub fn prune_expired(&self, now_ms: u64) {
         let mut g = self.inner.write();

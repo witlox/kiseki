@@ -171,6 +171,9 @@ pub struct ServerHarness {
     pub last_grpc_error: Option<String>,
     /// Name → value mappings for cross-step state (from responses only).
     pub response_state: HashMap<String, String>,
+    /// The node's keyserver (GH #109). `Drop` kills the server first;
+    /// the keyserver goes when this field drops.
+    pub keyserver: crate::steps::keyserver_fixture::KeyserverFixture,
 }
 
 impl Drop for ServerHarness {
@@ -195,14 +198,35 @@ fn stderr_sink(s3_port: u16) -> Stdio {
 }
 
 impl ServerHarness {
-    /// Spawn a kiseki-server and wait for readiness.
+    /// Spawn a kiseki-server with its keyserver and wait for readiness.
     pub async fn start() -> Result<Self, String> {
+        let keyserver = crate::steps::keyserver_fixture::KeyserverFixture::start().await?;
+        Self::start_with(keyserver, true).await
+    }
+
+    /// GH #109: spawn a kiseki-server whose keyserver is **not running**.
+    /// The node gives up waiting for its key after 1 s and comes up not
+    /// ready. Waits for the metrics port only; start the keyserver with
+    /// `self.keyserver.start_process()`.
+    pub async fn start_with_keyserver_down() -> Result<Self, String> {
+        let keyserver = crate::steps::keyserver_fixture::KeyserverFixture::prepare();
+        Self::start_with(keyserver, false).await
+    }
+
+    async fn start_with(
+        keyserver: crate::steps::keyserver_fixture::KeyserverFixture,
+        await_s3: bool,
+    ) -> Result<Self, String> {
         let ports = ServerPorts::allocate();
         let data_dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
         let binary = Self::find_binary()?;
 
-        let child = Command::new(&binary)
-            .env_clear()
+        let mut cmd = Command::new(&binary);
+        cmd.env_clear().envs(keyserver.node_env(1));
+        if !await_s3 {
+            cmd.env("KISEKI_MASTER_KEY_BOOT_WAIT_SECS", "1");
+        }
+        let child = cmd
             .env("KISEKI_DATA_ADDR", format!("127.0.0.1:{}", ports.grpc_data))
             .env(
                 "KISEKI_ADVISORY_ADDR",
@@ -246,6 +270,7 @@ impl ServerHarness {
             last_etag: None,
             last_grpc_error: None,
             response_state: HashMap::new(),
+            keyserver,
         };
 
         // Wait for gRPC readiness (60s).
@@ -282,6 +307,9 @@ impl ServerHarness {
             }
         };
         harness.grpc = channel;
+        if !await_s3 {
+            return Ok(harness);
+        }
 
         // Wait for S3 bootstrap (30s).
         let probe_url = format!("{}/default/__probe__", harness.s3_base);
