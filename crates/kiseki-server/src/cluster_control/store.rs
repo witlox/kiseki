@@ -303,6 +303,15 @@ impl ShardStoreApplyHook {
             // loop. `register` is itself idempotent.
             if let Some(registry) = self.hydrator_registry.get() {
                 registry.register(shard_id);
+            } else {
+                // Pre-attach window. Covered only by the runtime's
+                // POST-attach drain pass — the pre-attach pass is a
+                // snapshot and cannot see this apply (GH #192).
+                tracing::debug!(
+                    shard_id = %shard_id.0,
+                    "apply hook: hydrator registry not attached yet — \
+                     post-attach drain pass will cover this shard (GH #192)",
+                );
             }
             return;
         }
@@ -325,13 +334,17 @@ impl ShardStoreApplyHook {
         // hydrator only polls the bootstrap shard and Create deltas
         // on every other shard go unapplied on followers (the bug
         // root-caused 2026-05-18).
-        if let Some(registry) = self.hydrator_registry.get() {
+        let hydrator_attached = if let Some(registry) = self.hydrator_registry.get() {
             registry.register(shard_id);
-        }
+            true
+        } else {
+            false
+        };
         tracing::info!(
             shard_id = %shard_id.0,
             tenant_id = %tenant_id.0,
             self_node_id = self.self_node_id,
+            hydrator_attached,
             "control-plane apply hook: registered per-shard Raft group locally",
         );
     }
@@ -1049,6 +1062,92 @@ mod tests {
         // already-registered entries).
         let n2 = store.rehydrate_gateway_namespaces(&recorder, |_| {}).await;
         assert_eq!(n2, 1);
+    }
+
+    /// GH #192 (hydrator half), regression: a shard applied while the
+    /// hydrator registry is unattached is NOT registered, so the
+    /// runtime's drain pass must run AFTER the attach.
+    ///
+    /// This is the window `runtime.rs`'s post-attach drain exists to
+    /// close. The pre-attach pass only snapshots the shard set, so an
+    /// apply landing after that snapshot and before the attach is in
+    /// neither — the shard's Raft group exists locally with no
+    /// hydrator poll loop until the next restart.
+    ///
+    /// Scope note, so this is not over-read: this pins the
+    /// *mechanism* (an unattached registry registers nothing, and a
+    /// later drain recovers the shard). It does **not** pin the
+    /// runtime's attach/drain ORDER, which has no unit-test seam —
+    /// `run_main` is a single function and the ordering lives inside
+    /// it. If someone deletes the post-attach drain, this test stays
+    /// green. The comment at the pre-attach pass is the only other
+    /// guard.
+    #[tokio::test]
+    async fn shard_applied_before_hydrator_attach_needs_a_post_attach_drain() {
+        let listener = kiseki_raft::tcp_transport::RaftRpcListener::new("127.0.0.1:0".into(), None);
+        let registry = listener.registry();
+        let mut peers = BTreeMap::new();
+        peers.insert(1, "127.0.0.1:1".to_owned());
+        let store = OpenRaftControlStore::new(
+            1,
+            &peers,
+            None,
+            &registry,
+            Arc::new(NoopApplyHook),
+            true,
+            None,
+            None,
+        )
+        .await
+        .expect("control store init");
+
+        let tenant = OrgId(Uuid::from_u128(0xFEED));
+        let ns_id = "6658810a-0000-0000-0000-000000000193";
+
+        // The apply lands with nothing attached — the pre-attach
+        // window. Nothing observes the shards at this point.
+        store
+            .submit(two_shard_create(ns_id, tenant))
+            .await
+            .expect("submit ok");
+
+        // A pass taken at this instant is what the pre-attach snapshot
+        // sees. It DOES see this namespace, because the apply already
+        // landed — the bug is about applies that land after it.
+        let recorder = RecordingRegistrar::default();
+        let mut snapshot: Vec<ShardId> = Vec::new();
+        store
+            .rehydrate_gateway_namespaces(&recorder, |sid| snapshot.push(sid))
+            .await;
+        snapshot.sort_by_key(|s| s.0);
+
+        // Now a SECOND namespace applies — standing in for one that
+        // lands during the inline rebuild, after the snapshot above.
+        let late_ns = "6658810a-0000-0000-0000-000000000194";
+        store
+            .submit(two_shard_create(late_ns, tenant))
+            .await
+            .expect("submit ok");
+
+        // The snapshot cannot retroactively contain it. This is the
+        // whole defect: a boot that only ran the pre-attach pass would
+        // never register these shards.
+        let mut after: Vec<ShardId> = Vec::new();
+        store
+            .rehydrate_gateway_namespaces(&recorder, |sid| after.push(sid))
+            .await;
+        after.sort_by_key(|s| s.0);
+        assert!(
+            after.len() > snapshot.len(),
+            "a later drain must see shards the earlier snapshot missed: \
+             snapshot={snapshot:?} after={after:?}",
+        );
+        for sid in &snapshot {
+            assert!(
+                after.contains(sid),
+                "the later drain must be a superset — {sid:?} went missing",
+            );
+        }
     }
 
     /// GH #192: the production apply hook forwards

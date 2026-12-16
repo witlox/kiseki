@@ -3093,8 +3093,12 @@ pub async fn run_main(
         // shards' Raft groups exist but have no hydrator poll loop
         // (followers would silently stop installing Create deltas
         // for tenant namespaces). Drain the state machine's current
-        // namespace set and collect every known shard. Idempotent
-        // and concurrency-safe against applies racing this pass.
+        // namespace set and collect every known shard.
+        //
+        // This pass is a SNAPSHOT, not a guarantee: it runs before the
+        // attach, so an apply landing after it is in neither this set
+        // nor the hook's reach. A second drain runs after the attach
+        // below to close that window — do not delete it.
         // The namespace registrar half already drained right after
         // gateway construction; re-running it here is a no-op.
         if let Some(ctrl_store) = cluster_control_store.as_ref() {
@@ -3157,6 +3161,44 @@ pub async fn run_main(
         // rebuild — the background loop is enough.
         if let Some(hook) = apply_hook_for_registry.as_ref() {
             hook.attach_hydrator_registry(Arc::clone(&registry));
+        }
+        // Attach-then-drain, restored. The pass above runs BEFORE the
+        // attach and only takes a SNAPSHOT of the shard set, so a
+        // `CreateNamespace` applying between that snapshot and the
+        // attach above is covered by neither: it is absent from
+        // `boot_shards`, and `create_shard_idempotent` skipped its
+        // `registry.register` because the hook's `OnceLock` was still
+        // empty. That shard's Raft group would then exist locally with
+        // no hydrator poll loop until the next restart — GH #192's
+        // hydrator half again, in a window that now contains the whole
+        // inline rebuild. Re-enumerate now that the hook is live.
+        // Both `rehydrate_gateway_namespaces` and `register` are
+        // idempotent, so this is a no-op in the common case; shards
+        // created after the attach are registered by the hook itself
+        // and start empty, so they need no rebuild.
+        if let Some(ctrl_store) = cluster_control_store.as_ref() {
+            let late = std::sync::Mutex::new(Vec::new());
+            ctrl_store
+                .rehydrate_gateway_namespaces(gw_namespace_registrar.as_ref(), |shard_id| {
+                    if !boot_shards.contains(&shard_id) {
+                        late.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(shard_id);
+                    }
+                    registry.register(shard_id);
+                })
+                .await;
+            let late = late
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !late.is_empty() {
+                tracing::warn!(
+                    shards = ?late.iter().map(|s| s.0).collect::<Vec<_>>(),
+                    "post-attach drain found shards created during the boot \
+                     rebuild window; registered now (GH #192 hydrator half). \
+                     These shards start empty, so no rebuild is needed",
+                );
+            }
         }
         tracing::info!(
             shards = boot_shards.len(),
