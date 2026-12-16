@@ -3727,6 +3727,8 @@ implementer items:
 - the ADR-040 §D6.2 base transfer;
 - `I-NG29` binding selection;
 - revocation on every mTLS listener (`I-Auth1`);
+- GH #358, nodes take a rotated system master key without a restart
+  (`I-K6`); after #332 phase 6. Added by owner decision 2026-12-16;
 - the three Gherkin step texts owed from Phase 23e;
 - the code side of the open escalations.
 
@@ -5218,4 +5220,5 @@ Owner asked how tenant KEKs reach the data path and what #332 includes.
 - **#332 phases 1-3 implemented (2026-12-16):** tenant key group (`5b7ef939`), Rev 2 derivation and object-secret wrap (`6dafa138`, `ed27b8d6`), `ChunkRef` carrying the wrapped secret (phase 3). Records in the #332 escalation.
 - **Owner decision (2026-12-16): phases 3-5 land as one unit.** Until phase 5 the writers store chunk references without a secret and nothing refuses them. Deferred inside this set only: no merge to `main`, and no Tier 2 run counted as #332 evidence, until phase 5 refuses a missing secret on write and read.
 - **Phase 5 done (2026-12-16); the 3-5 deferral is closed.** Delta payloads are sealed by every server writer (`SealedLog`, plus `SealedForwarder` for follower-to-leader forwards) and opened by every hydrator. Chunks are sealed under Rev 2 with the wrapped secret on each `ChunkRef`. Tenant keys come from the keyserver through a cache bounded by I-K15. A missing secret, an unsealed payload or a missing key source is refused. Details, findings and the open items (decrypt-cache window, rewrap worker, cross-tenant opt-in) are in `specs/escalations/2026-12-15-tenant-kek-wraps-no-secret.md`. Phase 6 (harness, scenario, obligation rows, Tier 2) remains before merge.
+- **Owner decision (2026-12-16): GH #358 is an explicit step 6 item**, scheduled after #332 phase 6. It does not block #332's merge: a missed rotation fails closed, as decided under #109. Under Rev 2 it grew: a node holds one master-key epoch and refuses payloads and chunks sealed under another, and re-encrypting a chunk now needs its secret from the reference, which `rewrap_worker` (no production caller) cannot supply. I-K6 stays UNBUILT until it lands.
 - **Owner decision (2026-12-16): #332 phase 4 seals every delta payload (I-K3 as written).** System-authored deltas (namespace-create from the gateway and admin API, migrate-chunk-locations from the slab compactor) are sealed under the tenant KEK like tenant-authored ones; no exemption, no I-K3 amendment. Accepted cost: on a cold KEK cache with the keyserver down, a follower stops hydrating all of that tenant's deltas, placement included. A shredded tenant's deltas are a permanent hydrator skip.
