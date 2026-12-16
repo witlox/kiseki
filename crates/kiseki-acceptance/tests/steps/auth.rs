@@ -870,3 +870,80 @@ async fn then_valid_cert_answered(w: &mut KisekiWorld, listener: String) {
          above proves nothing about revocation: {r:?}"
     );
 }
+
+/// A fresh 3-node mTLS cluster. Forming it at all needs its nodes to
+/// speak Raft to each other, so with Raft over mTLS this is also the check
+/// that storage-node certificates pass the role verifier.
+#[given("a 3-node mTLS cluster started for this scenario")]
+async fn given_fresh_3_node_mtls(w: &mut KisekiWorld) {
+    let certs = std::sync::Arc::new(crate::steps::mtls_certs::MtlsCerts::generate(&[1, 2, 3]));
+    let cluster = crate::steps::cluster_harness::ClusterHarness::start_mtls_with(
+        3,
+        std::sync::Arc::clone(&certs),
+        Vec::new(),
+    )
+    .await
+    .expect("start the 3-node mTLS cluster");
+    w.auth1_certs = Some(certs);
+    let arc = std::sync::Arc::new(tokio::sync::Mutex::new(cluster));
+    w.cluster.cluster_guard = Some(arc.lock_owned().await);
+}
+
+/// Open a TLS session to node-1's Raft port with a freshly minted
+/// certificate whose SAN is `san`, then wait for the server's verdict.
+/// `Ok` if the session is still open after 2 s (the server accepted the
+/// client and waits for a frame), `Err` if the handshake or the first read
+/// failed. Under TLS 1.3 a refused client certificate surfaces on the
+/// first read.
+async fn raft_probe(w: &KisekiWorld, san: &str) -> Result<(), String> {
+    use tokio::io::AsyncReadExt;
+    let certs = w.auth1_certs.as_ref().expect("no certs");
+    let minted = certs.mint_cert_with_raw_san("raft-probe", san);
+    let ca = std::fs::read(certs.ca_path()).map_err(|e| e.to_string())?;
+    let (config, _) = kiseki_transport::TlsConfig::client_config(
+        &ca,
+        minted.cert_pem.as_bytes(),
+        minted.key_pem.as_bytes(),
+    )
+    .map_err(|e| format!("client config: {e}"))?;
+    let guard = w.cluster.cluster_guard.as_ref().expect("no cluster");
+    let port = guard.node(1).ports.raft;
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .map_err(|e| format!("connect: {e}"))?;
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    let name = rustls::pki_types::ServerName::try_from("localhost").expect("server name");
+    let mut tls = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        connector.connect(name, tcp),
+    )
+    .await
+    .map_err(|_| "handshake timed out".to_owned())?
+    .map_err(|e| format!("handshake: {e}"))?;
+    let mut byte = [0u8; 1];
+    match tokio::time::timeout(std::time::Duration::from_secs(2), tls.read(&mut byte)).await {
+        Err(_) => Ok(()),
+        Ok(Ok(0)) => Err("closed by the server".to_owned()),
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(format!("read: {e}")),
+    }
+}
+
+#[then("a Raft connection over TLS with a storage-node certificate is accepted")]
+async fn then_raft_accepts_node_cert(w: &mut KisekiWorld) {
+    let r = raft_probe(w, "spiffe://cluster/fabric/9").await;
+    assert!(
+        r.is_ok(),
+        "I-Auth1: the Raft port did not accept a storage-node certificate over TLS \
+         (plaintext Raft cannot): {r:?}"
+    );
+}
+
+#[then("a Raft connection over TLS with a tenant certificate is refused")]
+async fn then_raft_refuses_tenant_cert(w: &mut KisekiWorld) {
+    let r = raft_probe(w, "spiffe://cluster/org/raft-probe").await;
+    assert!(
+        r.is_err(),
+        "I-Auth1: the Raft port accepted a tenant certificate, so any tenant can speak Raft"
+    );
+}

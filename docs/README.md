@@ -17,7 +17,7 @@ soll, the gap is tracked in `specs/escalations/`, as summarised below.
 > below are specified but not enforced. Verified against source and
 > tracked in
 > [`specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md):
-> S3 authentication is not enforced; Raft runs over plaintext TCP; the
+> S3 authentication is not enforced; Raft is plaintext unless TLS is configured; the
 > audit log is in memory and lost on restart; the system key manager is
 > per node, not Raft-replicated, and is "bootstrapped with a fixed key"
 > per the code's own comment; crypto-shred has no production caller;
@@ -81,7 +81,7 @@ soll, the gap is tracked in `specs/escalations/`, as summarised below.
   authentication. Certificates work on the SAN with no control plane
   access needed on the hot path. TLS is enabled only when
   `KISEKI_CA_PATH`, `KISEKI_CERT_PATH` and `KISEKI_KEY_PATH` are all
-  set, and the Raft transport is plaintext regardless — see
+  set; with TLS configured, Raft requires mTLS with storage-node certificates — see
   [Security Model](security/model.md#encryption-in-transit).
 
 - **Post-quantum key exchange** -- TLS 1.3 handshakes negotiate the

@@ -202,6 +202,55 @@ fn fabric_addr_from_raft_peer(raft_peer: &str, data_port: u16) -> String {
     )
 }
 
+/// Install the node's Raft TLS (GH #339). Both halves require the peer
+/// to carry the storage-node role (`spiffe://cluster/fabric/<id>`), so a
+/// tenant certificate from the same cluster CA cannot speak Raft, and the
+/// server half applies the CRL. Without TLS configured, Raft stays
+/// plaintext (dev profile). Any read or build failure stops the node.
+fn install_raft_tls(files: Option<&TlsFiles>) -> Result<(), String> {
+    use kiseki_transport::roles::ROLE_FABRIC;
+    let Some(files) = files else {
+        tracing::warn!("Raft transport: PLAINTEXT (no TLS configured; development only)");
+        return Ok(());
+    };
+    let read = |path: &std::path::Path, what: &str| {
+        std::fs::read(path).map_err(|e| format!("Raft TLS: read {what} {}: {e}", path.display()))
+    };
+    let ca = read(&files.ca_path, "CA")?;
+    let cert = read(&files.cert_path, "cert")?;
+    let key = read(&files.key_path, "key")?;
+    let crl = files
+        .crl_path
+        .as_deref()
+        .map(|p| read(p, "CRL"))
+        .transpose()?;
+    let client = kiseki_transport::TlsConfig::client_config_requiring_server_role(
+        &ca,
+        &cert,
+        &key,
+        ROLE_FABRIC,
+    )
+    .map_err(|e| format!("Raft TLS client config: {e}"))?;
+    let server = kiseki_transport::TlsConfig::server_config_requiring_client_role(
+        &ca,
+        &cert,
+        &key,
+        crl.as_deref(),
+        ROLE_FABRIC,
+    )
+    .map_err(|e| format!("Raft TLS server config: {e}"))?;
+    kiseki_raft::tcp_transport::install_cluster_tls(Arc::new(client), Arc::new(server))?;
+    tracing::info!(
+        "Raft transport: mTLS (fabric role required, CRL {})",
+        if crl.is_some() {
+            "applied"
+        } else {
+            "not configured"
+        }
+    );
+    Ok(())
+}
+
 /// The rustls config for a listener that terminates TLS itself: S3, NFS
 /// and the fabric TCP-framed listener (GH #339).
 ///
@@ -586,6 +635,11 @@ pub async fn run_main(
     cfg: ServerConfig,
     workflow_table: std::sync::Arc<std::sync::Mutex<kiseki_advisory::WorkflowTable>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // GH #339: Raft (control plane, shard groups, aux channels) runs over
+    // mTLS whenever TLS is configured. Installed before any Raft group or
+    // listener exists, so every one of them picks it up.
+    install_raft_tls(cfg.tls.as_ref())?;
+
     // --- Context construction ---
 
     // System disk detection (ADR-030). Boot-time snapshot — metric

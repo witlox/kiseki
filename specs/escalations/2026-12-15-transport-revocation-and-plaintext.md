@@ -17,6 +17,16 @@ no CRL) to a rustls acceptor built by the same helper
 and the advisory TCP stream, TLS on the native TCP-framed binding, and
 the CRL on the keyserver's gRPC listener.
 
+**Update 2026-12-16 (later): Raft is mTLS.** With TLS configured, every
+Raft group and aux channel on a storage node uses mTLS that requires the
+storage-node role and applies the CRL (`kiseki-raft::install_cluster_tls`,
+installed by `runtime.rs::install_raft_tls`). Scenario "The Raft port
+speaks only mTLS with storage-node certificates" was red before (the
+plaintext port could not complete a handshake); a mutant that drops the
+role check was killed by its tenant-certificate step. Still open, and
+marked UNBUILT by owner decision: advisory-stream TLS, native TCP-framed
+TLS, the keyserver's gRPC CRL.
+
 **Date**: 2026-12-15
 **From**: implementer (enforcement-parity Phase 24, steps 3–4)
 **To**: architect (transport security, ADR-038)

@@ -426,7 +426,7 @@ testing.
 |----------|---------------------|-------------|
 | System master key | Quarterly | Manual, **per node** (`kiseki-admin --endpoint … keys rotate` on each node; no re-encryption of old data) |
 | Tenant KEK | Per tenant policy | At the tenant's own KMS; no Kiseki integration ships |
-| TLS certificates | Annual | Cluster CA renewal. Revocation via `KISEKI_CRL_PATH` is checked by the storage node's TLS listeners but **not** by the keyserver's gRPC listener, and Raft has no TLS (#339) — there a revoked certificate keeps access until it expires or the CA is rotated |
+| TLS certificates | Annual | Cluster CA renewal. Revocation via `KISEKI_CRL_PATH` is checked by the storage node's TLS listeners but **not** by the keyserver's gRPC listener (#339) — there a revoked certificate keeps access until it expires or the CA is rotated |
 
 ### Monitoring key health
 

@@ -46,6 +46,19 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     And an advisory gRPC request over TLS with the revoked certificate is refused
     And an advisory gRPC request over TLS with an unrevoked certificate is answered
 
+  # The Raft port carries the control plane, every shard group and the
+  # intent/watermark aux channels (ADR-041). Until GH #339 it was
+  # plaintext and unauthenticated: any host that reached it could speak
+  # Raft. It now requires mTLS with a storage-node certificate
+  # (spiffe://cluster/fabric/<id>); a tenant certificate signed by the same
+  # cluster CA is refused. The accepted case is the discriminating one: a
+  # plaintext listener cannot complete the handshake.
+  @integration @lemma:I-Auth1
+  Scenario: The Raft port speaks only mTLS with storage-node certificates (I-Auth1)
+    Given a 3-node mTLS cluster started for this scenario
+    Then a Raft connection over TLS with a storage-node certificate is accepted
+    And a Raft connection over TLS with a tenant certificate is refused
+
   # --- Post-quantum key exchange on the data fabric (A-R2, RFC 8446 §4.2.8) ---
   #
   # Assumption A-R2 defers post-quantum readiness as future work. That

@@ -5449,6 +5449,18 @@ I-Auth1 stays UNBUILT. Docs updated: `docs/admin/configuration.md`,
 `deployment.md`, `key-management.md`, `docs/operations/troubleshooting.md`,
 `docs/README.md`.
 
+### Step 6: Raft is mTLS (2026-12-16, #339)
+
+With TLS configured, the storage node installs one Raft TLS config at
+start (`runtime.rs::install_raft_tls` → `kiseki-raft::install_cluster_tls`).
+Every Raft client and the listener use it unless given their own (the
+keyserver keeps its role). Both halves require `spiffe://cluster/fabric/<id>`
+and the server applies the CRL. Checks: new scenario "The Raft port speaks
+only mTLS with storage-node certificates", red before (plaintext port: no
+handshake), green after; mutant without the role check killed;
+authentication 4/4, key-management 12/12, native-gateway 29/29,
+pnfs-rfc8435 32/32, multi-node-raft 55/55.
+
 ### Step 6: the hydrator model follows I-CP6 and gains the base install (2026-12-16, Lean)
 
 `verification/protocols/HydratorCompactionGap.lean`:
@@ -5530,6 +5542,15 @@ read over an encrypted binding (or be refused), with a test and a mutant.
 
 ### Owner direction, 2026-12-16 (evening)
 
+- **Re-scoped (owner, later the same evening).** Step 6 had grown into
+  open-ended feature work while the obligation table barely moved (45
+  lemmas: 28 UNBUILT, 16 WIRED, 1 ENFORCED). Decision: build Raft mTLS
+  (the Raft listener has no TLS, so revocation elsewhere protects doors
+  next to an open one), then stop building. Everything else left in step 6
+  (§D6.2, the keyserver CRL, advisory-stream and native TCP-framed TLS,
+  #371, #372) is marked UNBUILT with its issue, which the plan's own exit
+  allows. Then step 7 and the merge. The §D6.2 red-scenario scaffolding is
+  in `git stash`, never run.
 - **The whole Phase 24 plan (steps 0-7) lands before the next release.**
   Nothing in it is deferred past the release, including the §D6.2 base
   transfer, #371 and the rest of #339.

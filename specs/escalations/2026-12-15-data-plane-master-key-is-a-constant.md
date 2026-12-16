@@ -147,8 +147,8 @@ Owed, found in phase 1:
   both the Raft listener and `FetchMasterKey`.
 - **Writes go to the leader only.** `rotate` on a follower returns
   `Unavailable`; the keyserver's admin path must forward or redirect.
-- The storage nodes' own shard-log Raft is still plaintext; that is the
-  transport escalation's, not this one's.
+- The storage nodes' own shard-log Raft was plaintext; since 2026-12-16
+  it runs over mTLS when TLS is configured (GH #339).
 
 ## Phase 2: the `kiseki-keyserver` binary (2026-12-16)
 

@@ -292,6 +292,42 @@ pub fn classify_network_error(err: &io::Error) -> Option<NetworkErrorKind> {
 ///
 /// Carries the `shard_id` for this Raft group so every outbound RPC
 /// frame includes it; the peer's listener routes by it.
+/// The node's Raft TLS, installed once at start-up (GH #339).
+///
+/// A storage node runs every Raft group (control plane and shards) and
+/// the aux channels (intent gather, consumer positions) over one port
+/// (ADR-041). Rather than thread a config through each constructor, the
+/// server installs it here once, and every constructor that is given no
+/// config ([`TcpNetworkFactory::new`], [`RaftRpcListener::new`] with
+/// `None`, the aux calls with `None`) uses it. An explicit config still
+/// wins, which is how the keyserver's group keeps its own role.
+/// Without an installed config those constructors stay plaintext, for
+/// tests and the dev profile.
+static CLUSTER_TLS: std::sync::OnceLock<(Arc<rustls::ClientConfig>, Arc<rustls::ServerConfig>)> =
+    std::sync::OnceLock::new();
+
+/// Install the node's Raft TLS (client and server halves). Call once,
+/// before the first Raft group or listener is built.
+///
+/// # Errors
+/// If a config was already installed.
+pub fn install_cluster_tls(
+    client: Arc<rustls::ClientConfig>,
+    server: Arc<rustls::ServerConfig>,
+) -> Result<(), &'static str> {
+    CLUSTER_TLS
+        .set((client, server))
+        .map_err(|_| "Raft TLS is already installed")
+}
+
+fn cluster_client_tls() -> Option<Arc<rustls::ClientConfig>> {
+    CLUSTER_TLS.get().map(|(c, _)| Arc::clone(c))
+}
+
+fn cluster_server_tls() -> Option<Arc<rustls::ServerConfig>> {
+    CLUSTER_TLS.get().map(|(_, s)| Arc::clone(s))
+}
+
 pub struct TcpNetworkFactory<C: RaftTypeConfig> {
     _phantom: std::marker::PhantomData<C>,
     shard_id: ShardId,
@@ -299,14 +335,15 @@ pub struct TcpNetworkFactory<C: RaftTypeConfig> {
 }
 
 impl<C: RaftTypeConfig> TcpNetworkFactory<C> {
-    /// Create a plaintext (dev mode) transport factory bound to a
-    /// specific shard.
+    /// Create a transport factory bound to a specific shard, using the
+    /// installed cluster TLS ([`install_cluster_tls`]), or plaintext if
+    /// none was installed (tests, dev mode).
     #[must_use]
     pub fn new(shard_id: ShardId) -> Self {
         Self {
             _phantom: std::marker::PhantomData,
             shard_id,
-            tls_config: None,
+            tls_config: cluster_client_tls(),
         }
     }
 
@@ -1211,6 +1248,8 @@ fn get_or_create_aux_mux_pool(
     addr: &str,
     tls_config: Option<&Arc<rustls::ClientConfig>>,
 ) -> Arc<AuxMuxPool> {
+    let installed = tls_config.is_none().then(cluster_client_tls).flatten();
+    let tls_config = tls_config.or(installed.as_ref());
     let pools = AUX_MUX_POOLS.get_or_init(DashMap::new);
     let key = (addr.to_string(), tls_config.is_some());
     if let Some(p) = pools.get(&key) {
@@ -1597,7 +1636,10 @@ pub struct RaftRpcListener {
 impl RaftRpcListener {
     #[must_use]
     pub fn new(addr: String, tls_config: Option<Arc<rustls::ServerConfig>>) -> Self {
-        let acceptor = tls_config.map(TlsAcceptor::from);
+        // `None` means the installed cluster TLS, if any (GH #339).
+        let acceptor = tls_config
+            .or_else(cluster_server_tls)
+            .map(TlsAcceptor::from);
         Self {
             addr,
             tls_acceptor: ArcSwap::from_pointee(acceptor),

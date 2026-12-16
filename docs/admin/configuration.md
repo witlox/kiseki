@@ -127,7 +127,10 @@ This is acceptable for development but must not be used in production.
 >   refuse a client certificate the CRL revokes.
 > - A node whose CA, certificate, key or CRL cannot be read or parsed
 >   refuses to start. These listeners no longer fall back to plaintext.
-> - The Raft listener and the advisory TCP stream do not use TLS at all.
+> - The Raft listener (control plane, shard groups, intent and watermark
+>   channels) requires mTLS with a storage-node certificate
+>   (`spiffe://cluster/fabric/<id>`) and applies the CRL. Without TLS
+>   configured it stays plaintext. The advisory TCP stream does not use TLS.
 > - The keyserver applies the CRL to inbound Raft connections but **not**
 >   to its gRPC listener.
 > - The CRL is read once, at start-up.
