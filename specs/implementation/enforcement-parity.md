@@ -5263,6 +5263,8 @@ node-10 of the 20-node cluster (383/384 again, same failure):
   by this.
   **Step 0 restarts its count: run 13 green, run 14 red.** Three consecutive
   green runs are still owed, starting with run 15.
+- **Run 15: green, 393/393** (`c55e1baa`, run 49884213812). Run 16 is
+  49889733949 at `41bb343d` (Raft mTLS).
 
 ### Step 6: #358 scoped (2026-12-16)
 
@@ -5448,6 +5450,23 @@ Not covered:
 I-Auth1 stays UNBUILT. Docs updated: `docs/admin/configuration.md`,
 `deployment.md`, `key-management.md`, `docs/operations/troubleshooting.md`,
 `docs/README.md`.
+
+### Step 6 closed (2026-12-16, owner re-scope)
+
+Built in step 6: #332, #358, #366, #361 (harness), #339 in part (CRL on
+every storage-node TLS listener, fail-closed TLS, Raft mTLS), the I-CP6
+ADR and model amendments. Left UNBUILT, each with its issue:
+
+| Item | Issue |
+|---|---|
+| ADR-040 §D6.2 shard base transfer (design decided: hydrator pull, wipe-and-refuse; Lean model done; scaffolding in `git stash`) | #370 |
+| Advisory-stream TLS, native TCP-framed TLS, keyserver gRPC CRL | #339 |
+| Fallback-path namespace stall after a follower restart | #371 |
+| Shard restart after a Raft log purge (suspected) | #372 |
+| I-NG29 binding selection (no RDMA binding exists) | #369 |
+| D1 treatment of shredded tenants' deltas; `Undecryptable` advancing (analyst) | #368 |
+
+Next: step 0 (two more green Tier 2 runs, one Tier 3), then step 7.
 
 ### Step 6: Raft is mTLS (2026-12-16, #339)
 
