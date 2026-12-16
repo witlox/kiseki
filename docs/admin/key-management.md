@@ -163,7 +163,7 @@ but the server does not use it.
   `kiseki-admin` command reaches it.
 - `kiseki-admin keys rotate` (`POST /admin/keys/rotate`) rotates the
   addressed node's in-process key store, which seals and opens no data.
-  It does not rotate the key data is sealed under.
+  It does not rotate the key data is sealed under (#367).
 - Each storage node asks the keyserver for its epochs every
   `KISEKI_MASTER_KEY_POLL_SECS` (default 30). A new current epoch seals
   from then on, and every retained epoch keeps opening, live and after

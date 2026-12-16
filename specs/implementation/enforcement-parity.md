@@ -5284,7 +5284,7 @@ until explicit cutover". Checked against the code:
 - **Found: no operator path to a real rotation.** `kiseki-admin keys
   rotate` rotates the node's in-process key store, which seals nothing.
   The keyserver's `RotateSystemKey` admits only the `keyserver` role.
-  Recorded in `docs/admin/key-management.md`; no issue filed yet.
+  Recorded in `docs/admin/key-management.md`; filed as #367.
 - **Still owed:**
   - retiring an epoch (#365);
   - the issue's multi-node test, node A reading a chunk node B sealed
