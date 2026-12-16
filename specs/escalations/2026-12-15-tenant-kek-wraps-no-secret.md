@@ -269,3 +269,29 @@ shred test failed).
 Not done here: KEK rotation over gRPC (admin path), and shred erasure
 on disk (GH #362). Nothing calls `ensure_tenant_keys` yet; phase 5 wires
 it.
+
+## Phase 2 done: Rev 2 derivation in `kiseki-crypto` (2026-12-16)
+
+`crates/kiseki-crypto/src/object_key.rs`: the two-stage DEK and its
+convergent nonce (`derive_object_dek_and_nonce`), `seal_object` /
+`open_object`, the chunk secret under a scope key from the tenant root
+or the cross-tenant constant (BLAKE3 and FIPS profiles), the delta
+secret and object id from the CSPRNG, and `tenant_dedup_key` from the
+tenant root (#110's derivation; callers still pass the master-derived
+key until phase 5).
+
+Tests, failing first (`tests/object_key.rs`, 6): neither the master key
+nor the secret alone opens an object; the DEK and nonce depend on both;
+secrets converge within their scope only, in both profiles; the dedup
+key comes from the root and is separated from the scope key; a Rev 1
+envelope is refused; random secrets and ids do not repeat.
+
+Mutant `verification/mutants/I-K4.patch` (the secret dropped from the
+second stage) is killed by two of them.
+
+**Lean: nothing to re-verify.** `key_epoch_dedup_kernel.rs` and
+`derive_chunk_id` are unchanged; the chunk id is still `H` or keyed `H`
+of the plaintext. The I-K4 kernel and bridge stay a phase 6 option.
+
+No production caller yet: `seal_envelope` (Rev 1) still seals every
+chunk. Phases 3 to 5 switch it.

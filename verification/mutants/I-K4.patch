@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-crypto/src/object_key.rs b/crates/kiseki-crypto/src/object_key.rs
+index 51a3656c..3ed03ff5 100644
+--- a/crates/kiseki-crypto/src/object_key.rs
++++ b/crates/kiseki-crypto/src/object_key.rs
+@@ -202,7 +202,7 @@ pub fn derive_object_dek_and_nonce(
+     let sys_key = hkdf32(master.material(), object_id, SYS_INFO)?;
+     let mut ikm = Zeroizing::new([0u8; 64]);
+     ikm[..32].copy_from_slice(&*sys_key);
+-    ikm[32..].copy_from_slice(&*secret.0);
++    let _ = secret; // MUTANT: drop the object secret
+     let prk = Salt::new(HKDF_SHA256, object_id).extract(&*ikm);
+     let mut dek = Zeroizing::new([0u8; 32]);
+     prk.expand(&[DEK_INFO], Len32)
