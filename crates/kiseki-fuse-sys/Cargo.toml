@@ -25,5 +25,5 @@ workspace = true
 crate-type = ["lib"]
 
 [build-dependencies]
-bindgen = "0.72"
+bindgen = "0.73"
 pkg-config = "0.3"
