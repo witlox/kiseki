@@ -5207,8 +5207,12 @@ node-10 of the 20-node cluster (383/384 again, same failure):
   `fsync_isolation::shared_database_amortisation_under_concurrent_writers`
   refusal as run 11 (0.088 ms against the 0.200 ms floor). Two CI runs
   out of two: GitHub's runners have no device barrier, so this probe
-  cannot pass there. Whether it should skip on such hosts or leave the CI
-  lane is an owner decision, open.
+  cannot pass there. **Settled (2026-12-16, `702d3f68`):** it is a perf
+  probe that asserts no bound, so it now follows the existing `measure_`
+  convention (hand-run, excluded from every CI lane) as
+  `measure_shared_database_amortisation_under_concurrent_writers`. It
+  keeps its floor check, so a hand run on a host without a barrier still
+  refuses to judge.
 - **Run 12 BDD: 357/388, red.**
   - **29 of the 31 failures are one event.** The `1-node mTLS` cluster's
     node lost a port race at boot (`NFS bind 127.0.0.1:29005: Address
