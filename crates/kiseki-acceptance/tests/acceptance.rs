@@ -94,6 +94,8 @@ pub struct KisekiWorld {
     /// `/cluster/info exposes per-shard leader map` family of
     /// cluster-formation scenarios.
     pub cluster_info_rev2: steps::native_gateway::ClusterInfoRev2State,
+    /// GH #339: mTLS material for the I-Auth1 revocation scenarios.
+    pub auth1_certs: Option<std::sync::Arc<steps::mtls_certs::MtlsCerts>>,
 
     // --- Shared test state (used across step files) ---
     pub last_error: Option<String>,
@@ -174,6 +176,7 @@ impl KisekiWorld {
             cluster: world::cluster::ClusterState::default(),
             native: world::native::NativeWorld::default(),
             cluster_info_rev2: steps::native_gateway::ClusterInfoRev2State::default(),
+            auth1_certs: None,
             last_error: None,
             last_read_data: None,
             last_epoch: None,

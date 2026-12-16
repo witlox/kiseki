@@ -280,6 +280,17 @@ impl ClusterHarness {
         Self::start_inner(node_count, Some(certs), None, None, Vec::new()).await
     }
 
+    /// As [`Self::start_mtls`], with certificates the caller generated
+    /// (so it can mint client certs and a CRL before boot) and extra
+    /// environment for every node (GH #339).
+    pub async fn start_mtls_with(
+        node_count: u64,
+        certs: Arc<crate::steps::mtls_certs::MtlsCerts>,
+        extra_env: Vec<(String, String)>,
+    ) -> Result<Self, String> {
+        Self::start_inner(node_count, Some(certs), None, None, extra_env).await
+    }
+
     /// Borrow the harness's mTLS certs (if any). The negative
     /// "tenant cert rejected" step uses this to construct a tonic
     /// Channel signed with the TENANT cert.

@@ -667,3 +667,171 @@ async fn then_no_info_leaked(w: &mut KisekiWorld, _wl: String) {
         "no workflow state information should be leaked"
     );
 }
+
+// === I-Auth1: revocation and failing closed (GH #339) ===
+//
+// Certificates come from `MtlsCerts`, which keeps its CA issuer so a
+// client cert with a known serial and a CRL can be signed before boot.
+// State: `w.cluster.name_index_state` carries the CRL path and the two
+// client certs' PEMs; `w.cluster.cluster_guard` holds the cluster.
+
+const AUTH1_REVOKED_SERIAL: u64 = 4242;
+const AUTH1_VALID_SERIAL: u64 = 4243;
+
+#[given("cluster mTLS material whose revocation list path does not exist")]
+async fn given_mtls_missing_crl(w: &mut KisekiWorld) {
+    let certs = std::sync::Arc::new(crate::steps::mtls_certs::MtlsCerts::generate(&[1]));
+    let missing = certs
+        .ca_path()
+        .with_file_name("does-not-exist.crl.pem")
+        .display()
+        .to_string();
+    w.cluster
+        .name_index_state
+        .insert("auth1-crl".into(), missing);
+    w.auth1_certs = Some(certs);
+}
+
+#[when("a 1-node mTLS cluster starts with that revocation list")]
+async fn when_mtls_cluster_starts_with_crl(w: &mut KisekiWorld) {
+    let certs = w.auth1_certs.clone().expect("the Given must run first");
+    let crl = w.cluster.name_index_state["auth1-crl"].clone();
+    let started = crate::steps::cluster_harness::ClusterHarness::start_mtls_with(
+        1,
+        certs,
+        vec![("KISEKI_CRL_PATH".to_owned(), crl)],
+    )
+    .await;
+    match started {
+        Ok(cluster) => {
+            w.cluster
+                .name_index_state
+                .insert("auth1-start".into(), "started".into());
+            drop(cluster);
+        }
+        Err(e) => {
+            w.cluster.name_index_state.insert("auth1-start".into(), e);
+        }
+    }
+}
+
+#[then("the node refuses to start")]
+async fn then_node_refuses_without_crl(w: &mut KisekiWorld) {
+    let outcome = &w.cluster.name_index_state["auth1-start"];
+    assert!(
+        outcome != "started",
+        "I-Auth1: a node whose CRL cannot be read started anyway (revocation unchecked)"
+    );
+}
+
+/// The control: the same certificates without `KISEKI_CRL_PATH` boot, so
+/// the refusal above is the CRL's doing. (The harness's error text names
+/// the cause only when `KISEKI_HARNESS_LOG_DIR` is set, so it is not
+/// asserted on.)
+#[then("the same cluster starts once the revocation list setting is removed")]
+async fn then_cluster_starts_without_crl(w: &mut KisekiWorld) {
+    let certs = w.auth1_certs.clone().expect("the Given must run first");
+    let started =
+        crate::steps::cluster_harness::ClusterHarness::start_mtls_with(1, certs, Vec::new()).await;
+    assert!(
+        started.is_ok(),
+        "the control boot without a CRL failed too, so the refusal proves nothing: {:?}",
+        started.err()
+    );
+}
+
+#[given(regex = r"^a 1-node mTLS cluster whose CRL revokes client certificate serial (\d+)$")]
+async fn given_mtls_cluster_with_crl(w: &mut KisekiWorld, serial: u64) {
+    assert_eq!(serial, AUTH1_REVOKED_SERIAL, "the steps mint this serial");
+    let certs = std::sync::Arc::new(crate::steps::mtls_certs::MtlsCerts::generate(&[1]));
+    let revoked = certs.mint_client_cert_with_serial("auth1-revoked", AUTH1_REVOKED_SERIAL);
+    let valid = certs.mint_client_cert_with_serial("auth1-valid", AUTH1_VALID_SERIAL);
+    let crl = certs.write_crl(&[AUTH1_REVOKED_SERIAL]);
+    let cluster = crate::steps::cluster_harness::ClusterHarness::start_mtls_with(
+        1,
+        std::sync::Arc::clone(&certs),
+        vec![("KISEKI_CRL_PATH".to_owned(), crl.display().to_string())],
+    )
+    .await
+    .expect("start the 1-node mTLS cluster with a CRL");
+    let st = &mut w.cluster.name_index_state;
+    st.insert("auth1-revoked-cert".into(), revoked.cert_pem);
+    st.insert("auth1-revoked-key".into(), revoked.key_pem);
+    st.insert("auth1-valid-cert".into(), valid.cert_pem);
+    st.insert("auth1-valid-key".into(), valid.key_pem);
+    w.auth1_certs = Some(certs);
+    let arc = std::sync::Arc::new(tokio::sync::Mutex::new(cluster));
+    w.cluster.cluster_guard = Some(arc.lock_owned().await);
+}
+
+/// One HTTP request to node-1's S3 port over TLS with the given client
+/// cert. `Ok(status line)` if the server answered, `Err` if the TLS
+/// session was refused at any point. Under TLS 1.3 the server rejects a
+/// client cert after the client's handshake completes, so the refusal
+/// surfaces on the first read, not at connect.
+async fn auth1_s3_over_tls(w: &KisekiWorld, which: &str) -> Result<String, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let certs = w.auth1_certs.as_ref().expect("no certs");
+    let st = &w.cluster.name_index_state;
+    let ca = std::fs::read(certs.ca_path()).map_err(|e| e.to_string())?;
+    let (config, _) = kiseki_transport::TlsConfig::client_config(
+        &ca,
+        st[&format!("auth1-{which}-cert")].as_bytes(),
+        st[&format!("auth1-{which}-key")].as_bytes(),
+    )
+    .map_err(|e| format!("client config: {e}"))?;
+    let guard = w.cluster.cluster_guard.as_ref().expect("no cluster");
+    let port = guard.node(1).ports.s3_http;
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .map_err(|e| format!("connect: {e}"))?;
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    let name = rustls::pki_types::ServerName::try_from("localhost").expect("server name");
+    let mut tls = connector
+        .connect(name, tcp)
+        .await
+        .map_err(|e| format!("handshake: {e}"))?;
+    tls.write_all(
+        b"GET /default/__probe__ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .map_err(|e| format!("write: {e}"))?;
+    let mut buf = Vec::new();
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tls.read_to_end(&mut buf),
+    )
+    .await
+    .map_err(|_| "read timed out".to_owned())?;
+    if let Err(e) = read {
+        if buf.is_empty() {
+            return Err(format!("read: {e}"));
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let line = text.lines().next().unwrap_or("").to_owned();
+    if line.starts_with("HTTP/1.1") {
+        Ok(line)
+    } else {
+        Err(format!("no HTTP answer: {line:?}"))
+    }
+}
+
+#[then("an S3 request over TLS with the revoked certificate is refused")]
+async fn then_revoked_cert_refused(w: &mut KisekiWorld) {
+    let r = auth1_s3_over_tls(w, "revoked").await;
+    assert!(
+        r.is_err(),
+        "I-Auth1: the S3 listener answered a client whose certificate the CRL revokes: {r:?}"
+    );
+}
+
+#[then("an S3 request over TLS with an unrevoked certificate is answered")]
+async fn then_valid_cert_answered(w: &mut KisekiWorld) {
+    let r = auth1_s3_over_tls(w, "valid").await;
+    assert!(
+        r.is_ok(),
+        "the S3 listener refused an unrevoked client certificate, so the refusal above \
+         proves nothing about revocation: {r:?}"
+    );
+}

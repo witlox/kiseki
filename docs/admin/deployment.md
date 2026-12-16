@@ -285,7 +285,7 @@ Environment=KISEKI_NODE_ID=1
 Environment=KISEKI_RAFT_PEERS=1=node1.example.com:9300,2=node2.example.com:9300,3=node3.example.com:9300
 Environment=KISEKI_RAFT_ADDR=0.0.0.0:9300
 
-# TLS (CA, cert and key must all be set; KISEKI_CRL_PATH is not enforced)
+# TLS (CA, cert and key must all be set; KISEKI_CRL_PATH covers some listeners only)
 Environment=KISEKI_CA_PATH=/etc/kiseki/tls/ca.crt
 Environment=KISEKI_CERT_PATH=/etc/kiseki/tls/server.crt
 Environment=KISEKI_KEY_PATH=/etc/kiseki/tls/server.key
@@ -367,8 +367,8 @@ Before starting a production cluster, verify the following:
 - [ ] Cluster CA certificate generated and distributed to all nodes
 - [ ] Per-node server certificate signed by Cluster CA
 - [ ] Per-tenant client certificates signed by Cluster CA
-- [ ] Revocation plan that does not rely on `KISEKI_CRL_PATH` (it is
-      parsed but not enforced — see [Configuration](configuration.md#tls--mtls))
+- [ ] Revocation plan that does not rely on `KISEKI_CRL_PATH` alone (the
+      gRPC listeners do not check it — see [Configuration](configuration.md#tls--mtls))
 - [ ] Certificate SANs include all node hostnames and IP addresses
 - [ ] All certificates use ECDSA P-256 or RSA 2048+ keys
 

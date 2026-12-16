@@ -138,11 +138,15 @@ openssl s_client -connect node1:9100 \
 - Wrong OU: Tenant certificate has wrong OU, or admin certificate does
   not have `kiseki-admin` OU.
 
-> **Warning — CRL revocation is not the cause, and is not protecting
-> you.** `KISEKI_CRL_PATH` is parsed and ignored: a certificate listed
-> in the CRL is still accepted. Do not rely on revocation to cut off a
-> compromised client; rotate the Cluster CA instead. Recorded as #7 in
-> [`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
+> **Warning — revocation covers only some listeners.** With
+> `KISEKI_CRL_PATH` set, the S3, NFS, pNFS DS and fabric TCP-framed
+> listeners refuse a certificate the CRL revokes, and a node whose CRL
+> cannot be read does not start. The data-path gRPC listener (native
+> gRPC binding, gRPC fabric) and the advisory gRPC listener do **not**
+> check the CRL, so a revoked certificate keeps access there. The CRL is
+> read once at start-up: a changed CRL takes effect on restart. Do not
+> rely on revocation alone to cut off a compromised client; rotate the
+> Cluster CA. Tracked as GH #339.
 
 ### Capacity full (ENOSPC)
 

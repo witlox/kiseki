@@ -5376,6 +5376,51 @@ Not run: a delta *authored* on a follower. Writes go through the shard
 leader, so "a delta written on B hydrates on A" is covered with B as the
 leader only.
 
+### Step 6: #339, revocation and failing closed on the rustls listeners (2026-12-16)
+
+The issue's claims were re-checked against the code first: `KISEKI_CRL_PATH`
+was parsed and never read; S3 and NFS built their TLS config with
+`.ok()?`, so any failure meant plaintext; the fabric TCP-framed listener
+logged "TLS build failed, falling back to plaintext".
+
+Fix: one helper, `runtime.rs::listener_tls`, for the S3, NFS (and pNFS DS,
+which shares NFS's config) and fabric TCP-framed listeners. It reads the CA,
+certificate, key and CRL and builds the config with
+`server_config_with_crl`. Any failure is an error that stops the node; it
+returns `None` only when TLS is not configured.
+
+Checks run:
+- Two new `@lemma:I-Auth1` scenarios in `authentication.feature`:
+  - a node given an unreadable CRL path does not start, and the same
+    certificates without the path do (the control);
+  - the S3 listener refuses a client certificate the CRL revokes and
+    answers an unrevoked one (a raw TLS session, so the TLS 1.3
+    post-handshake refusal is seen).
+- Both were red before the fix ("started anyway"; the revoked client got
+  `HTTP/1.1 404`) and are green after, twice, with no harness log dir.
+- A mutant building the config without the CRL was killed by the second
+  scenario.
+- The first version of the first scenario asserted that the error named
+  the CRL. That text exists only when `KISEKI_HARNESS_LOG_DIR` is set, so
+  it would have failed under `make`; replaced by the control boot.
+
+Not covered:
+- Per-listener fallback mutants: S3 alone falling back to plaintext would
+  survive the start-up scenario, because the fabric listener still stops
+  the node.
+- NFS over TLS and the fabric TCP-framed listener have no revocation
+  scenario of their own.
+- Still open in #339: the CRL on the data-path and advisory gRPC listeners
+  (tonic's `ServerTlsConfig` takes no CRL); TLS on the Raft listener and
+  the advisory TCP stream; TLS on the native TCP-framed binding, which by
+  reading refuses plaintext when TLS is configured and has no TLS, so it
+  serves nothing.
+- The CRL is read once at start-up.
+
+I-Auth1 stays UNBUILT. Docs updated: `docs/admin/configuration.md`,
+`deployment.md`, `key-management.md`, `docs/operations/troubleshooting.md`,
+`docs/README.md`.
+
 ### Step 0: #361's in-band port holder identified (2026-12-16)
 
 #361 left the in-band port holder unidentified. It is the server itself.

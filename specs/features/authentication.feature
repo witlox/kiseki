@@ -19,6 +19,29 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
   #   - s3_auth.rs: s3_gateway_resolves_access_key_to_tenant
   #   - advisory.rs: workflow_ref_is_opaque_128_bit, workflow_ref_hashable_for_table_lookup
 
+  # --- Revocation and failing closed (I-Auth1, GH #339) ---
+  #
+  # A node configured with a CRL (KISEKI_CRL_PATH) consults it on its TLS
+  # listeners, and a TLS listener that cannot be built stops the node
+  # instead of serving plaintext. Until GH #339 the CRL path was parsed
+  # and never read, and the S3, NFS and fabric listeners each fell back
+  # to plaintext when their TLS config failed. Covered here: the S3
+  # listener and the start-up check. Not covered here: NFS over TLS, the
+  # fabric TCP-framed listener (it also checks the peer's SAN role), and
+  # the tonic gRPC listeners, which take no CRL yet.
+  @integration @lemma:I-Auth1
+  Scenario: A node told to check revocation does not start without its CRL (I-Auth1)
+    Given cluster mTLS material whose revocation list path does not exist
+    When a 1-node mTLS cluster starts with that revocation list
+    Then the node refuses to start
+    And the same cluster starts once the revocation list setting is removed
+
+  @integration @lemma:I-Auth1
+  Scenario: The S3 listener refuses a client certificate its CRL revokes (I-Auth1)
+    Given a 1-node mTLS cluster whose CRL revokes client certificate serial 4242
+    Then an S3 request over TLS with the revoked certificate is refused
+    And an S3 request over TLS with an unrevoked certificate is answered
+
   # --- Post-quantum key exchange on the data fabric (A-R2, RFC 8446 §4.2.8) ---
   #
   # Assumption A-R2 defers post-quantum readiness as future work. That

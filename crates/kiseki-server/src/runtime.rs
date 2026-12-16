@@ -218,22 +218,44 @@ fn fabric_addr_from_raft_peer(raft_peer: &str, data_port: u16) -> String {
     )
 }
 
-/// 2026-06-01: read the cluster CA + node cert + key off disk and
-/// build a `rustls::ServerConfig` for the fabric TCP-framed listener.
-/// Delegates to `kiseki_transport::TlsConfig::server_config` so the
-/// rustls posture matches the cluster's mTLS chain (same root the
-/// gRPC fabric service trusts). Returns the rustls error verbatim
-/// so an operator sees the same diagnostic regardless of which
-/// transport asked.
-fn build_fabric_tls_server_config(tls_files: &TlsFiles) -> Result<rustls::ServerConfig, String> {
-    let ca_pem = std::fs::read(&tls_files.ca_path)
-        .map_err(|e| format!("read CA {}: {e}", tls_files.ca_path.display()))?;
-    let cert_pem = std::fs::read(&tls_files.cert_path)
-        .map_err(|e| format!("read cert {}: {e}", tls_files.cert_path.display()))?;
-    let key_pem = std::fs::read(&tls_files.key_path)
-        .map_err(|e| format!("read key {}: {e}", tls_files.key_path.display()))?;
-    kiseki_transport::TlsConfig::server_config(&ca_pem, &cert_pem, &key_pem)
-        .map_err(|e| format!("rustls server_config: {e}"))
+/// The rustls config for a listener that terminates TLS itself: S3, NFS
+/// and the fabric TCP-framed listener (GH #339).
+///
+/// `Ok(None)` only when TLS is not configured. Any failure (reading the
+/// CA, certificate, key or CRL, or building the config) is an error, and
+/// the node refuses to start rather than serve that listener in plaintext
+/// or without revocation checks. Until #339 each of the three listeners
+/// fell back to plaintext on a build failure, and `KISEKI_CRL_PATH` was
+/// parsed but never read.
+fn listener_tls(files: Option<&TlsFiles>) -> Result<Option<Arc<rustls::ServerConfig>>, String> {
+    let Some(files) = files else {
+        return Ok(None);
+    };
+    let read = |path: &std::path::Path, what: &str| {
+        std::fs::read(path).map_err(|e| format!("read {what} {}: {e}", path.display()))
+    };
+    let ca_pem = read(&files.ca_path, "CA")?;
+    let cert_pem = read(&files.cert_path, "cert")?;
+    let key_pem = read(&files.key_path, "key")?;
+    let crl_pem = files
+        .crl_path
+        .as_deref()
+        .map(|p| read(p, "CRL"))
+        .transpose()?;
+    kiseki_transport::TlsConfig::server_config_with_crl(
+        &ca_pem,
+        &cert_pem,
+        &key_pem,
+        crl_pem.as_deref(),
+    )
+    .map(Arc::new)
+    .map(Some)
+    .map_err(|e| {
+        format!(
+            "TLS server config (CRL {}): {e}",
+            if crl_pem.is_some() { "set" } else { "unset" }
+        )
+    })
 }
 
 /// 2026-06-01: derive the TCP-framed-postcard fabric address from the
@@ -2766,14 +2788,7 @@ pub async fn run_main(
         Some(Arc::new(metrics.stale_leader_redirects_total.clone())),
     );
     let s3_addr = cfg.s3_addr;
-    let s3_tls = cfg.tls.as_ref().and_then(|files| {
-        let ca = std::fs::read(&files.ca_path).ok()?;
-        let cert = std::fs::read(&files.cert_path).ok()?;
-        let key = std::fs::read(&files.key_path).ok()?;
-        kiseki_transport::TlsConfig::server_config(&ca, &cert, &key)
-            .map(Arc::new)
-            .ok()
-    });
+    let s3_tls = listener_tls(cfg.tls.as_ref()).map_err(|e| format!("S3 listener: {e}"))?;
     tokio::spawn(async move {
         kiseki_gateway::s3_server::run_s3_server(s3_addr, s3_router, s3_tls).await;
     });
@@ -2924,14 +2939,9 @@ pub async fn run_main(
     );
 
     let nfs_tls = match security.mode {
-        kiseki_gateway::nfs_security::NfsTransport::Tls => cfg.tls.as_ref().and_then(|files| {
-            let ca = std::fs::read(&files.ca_path).ok()?;
-            let cert = std::fs::read(&files.cert_path).ok()?;
-            let key = std::fs::read(&files.key_path).ok()?;
-            kiseki_transport::TlsConfig::server_config(&ca, &cert, &key)
-                .map(Arc::new)
-                .ok()
-        }),
+        kiseki_gateway::nfs_security::NfsTransport::Tls => {
+            listener_tls(cfg.tls.as_ref()).map_err(|e| format!("NFS listener: {e}"))?
+        }
         kiseki_gateway::nfs_security::NfsTransport::Plaintext => None,
     };
 
@@ -3643,28 +3653,22 @@ pub async fn run_main(
         // builds a rustls::ServerConfig from cfg.tls only when set.
         // Plaintext development mode otherwise — same posture the
         // gRPC fabric service takes when cfg.tls is None.
-        let listener = match cfg.tls.as_ref() {
-            Some(tls_files) => match build_fabric_tls_server_config(tls_files) {
-                Ok(sc) => {
-                    tracing::info!(
-                        addr = %fabric_tcp_addr,
-                        "fabric TCP-framed: mTLS enabled (cluster CA chain)",
-                    );
-                    kiseki_chunk_cluster::TcpFramedFabricListener::with_tls(
-                        fabric_tcp_addr,
-                        handler,
-                        std::sync::Arc::new(sc),
-                    )
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        addr = %fabric_tcp_addr,
-                        error = %e,
-                        "fabric TCP-framed: TLS build failed, falling back to plaintext",
-                    );
-                    kiseki_chunk_cluster::TcpFramedFabricListener::new(fabric_tcp_addr, handler)
-                }
-            },
+        // GH #339: a TLS build failure stops the node; it no longer
+        // falls back to plaintext on an mTLS-configured cluster.
+        let listener = match listener_tls(cfg.tls.as_ref())
+            .map_err(|e| format!("fabric TCP-framed listener: {e}"))?
+        {
+            Some(sc) => {
+                tracing::info!(
+                    addr = %fabric_tcp_addr,
+                    "fabric TCP-framed: mTLS enabled (cluster CA chain)",
+                );
+                kiseki_chunk_cluster::TcpFramedFabricListener::with_tls(
+                    fabric_tcp_addr,
+                    handler,
+                    sc,
+                )
+            }
             None => kiseki_chunk_cluster::TcpFramedFabricListener::new(fabric_tcp_addr, handler),
         };
         tokio::spawn(async move {
