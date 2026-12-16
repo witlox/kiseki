@@ -200,11 +200,10 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
   # I-C2 falsifier: the scenario above would pass if every decrement
   # tombstoned. Here a second key still references the chunk, so no
   # node may tombstone it.
-  # @deferred-feature: fails today (GH #343). A dedup hit never raises the
-  # cluster refcount (`increment_chunk_refcount` has no production caller),
-  # so the shared chunk sits at refcount 1 and one delete tombstones it.
-  # This is the failing test for Phase 24 step 6; it goes green with #343.
-  @integration @multi-node @cross-node @lemma:I-C2 @deferred-feature
+  # GH #343: failed until the state machine counted a Create's references
+  # (a dedup hit left the shared chunk at refcount 1, so one delete
+  # tombstoned it). The failing test for Phase 24 step 6.
+  @integration @multi-node @cross-node @lemma:I-C2
   Scenario: A chunk still referenced by another key is not tombstoned (I-C2)
     Given a 3-node kiseki cluster
     When a client writes the same 1MB under two keys
