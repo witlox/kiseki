@@ -5168,3 +5168,10 @@ node-10 of the 20-node cluster (383/384 again, same failure):
   5.3 s vs 5.2 s over 47 nodes, similar tail), and all 136 keyservers
   listened on ephemeral ports outside the band. Run 9's I-Auth4 and D-6
   failures had no logs; whether they were the same collision is unknown.
+- **Owner (2026-12-16):** the in-band holder is most likely a
+  kernel-locked zombie process on this machine from an earlier run,
+  unkillable without a reboot. Runs 9 and 10 are therefore not evidence
+  against the tree. Next Tier 2 evidence comes from CI (`bdd.yml`,
+  `workflow_dispatch`) or from this machine after a reboot. #361 stays
+  open for the harness hardening (pre-bound listeners, no cascade
+  through a cached cluster).
