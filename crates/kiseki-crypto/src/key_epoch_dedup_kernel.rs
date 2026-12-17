@@ -114,3 +114,11 @@ pub const fn circuit_breaker_allows_request(
         false
     }
 }
+
+/// `I-K10`: Chunk ID form. `true` = keyed by the tenant key, `false` =
+/// global content hash. Keyed exactly for `TenantIsolated (1)`; the
+/// caller refuses an inadmissible mode first ([`dedup_mode_admissible`]).
+#[must_use]
+pub const fn chunk_id_keyed(policy_code: u8) -> bool {
+    policy_code == 1
+}
