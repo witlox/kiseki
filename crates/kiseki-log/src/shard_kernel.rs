@@ -46,3 +46,18 @@ pub const fn is_consumer_stalled(consumer_pos: u64, max_pos: u64, threshold_behi
         (max_pos - consumer_pos) > threshold_behind
     }
 }
+
+/// `I-CS1` / `I-L2`: Intent-ack quorum. `durable` copies (the local one
+/// included) suffice iff they reach the configured `min_acks` AND a strict
+/// majority of the shard's `voters`, so a `min_acks` below a majority
+/// never acks on a minority. Exact unsigned arithmetic, no overflow.
+#[must_use]
+pub const fn intent_quorum_met(durable: u64, min_acks: u64, voters: u64) -> bool {
+    if durable < min_acks {
+        false
+    } else if voters <= durable {
+        true
+    } else {
+        (voters - durable) < durable
+    }
+}

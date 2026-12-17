@@ -5955,3 +5955,17 @@ Order: `I-L4` regrade and the gate fix; then `I-K10`, `I-K6` (smallest,
 existing unit); `I-CS1` with the `min_acks` fix; `I-L5`; `I-X3`;
 `I-C2`; `I-A2` with the lemma strengthening. One commit per lemma;
 `make` and `make verify-lean` each time.
+
+### Step 3: landed so far (2026-12-17)
+
+- `I-K10`, `I-K6`: ENFORCED (kernels `chunk_id_keyed`, `master_epoch_kept`;
+  mutants killed, 1 and 2 scenarios).
+- `I-CS1`: kernel `intent_quorum_met(durable, min_acks, voters)` decides all
+  four ack sites in `flush_batch`. It needs `min_acks` **and** a strict
+  majority of the voters, so the `KISEKI_MIN_ACKS` defect is fixed by the
+  kernel (red test `minority_min_acks_still_needs_a_voter_majority`), not by
+  refusing the setting; the default of 2 acks at 3 on a 5-voter shard.
+  **Decision:** the bridge concludes `I_CS1` with its POSIX read-after-sync
+  conjunct as a named hypothesis (no kernel decides it), as `I-K6`'s bridge
+  takes the cutover rule. The ack conjunct comes from the kernel's majority
+  composed with `bridge_I_CS1_ack`. Counts toward the 8.

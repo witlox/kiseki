@@ -30,6 +30,7 @@ lists them all.
 | `KISEKI_PORTMAP_ADDR` | `SocketAddr` | `0.0.0.0:111` | Minimal portmapper for NFSv3 mounts; `disabled` turns it off. A failed bind is logged, not fatal. |
 | `KISEKI_DS_ADDR` | `SocketAddr` | `0.0.0.0:2052` | pNFS data-server listener address |
 | `KISEKI_PNFS_ENABLED` | `bool` | `true` | pNFS layouts on/off |
+| `KISEKI_MIN_ACKS` | `usize` | `2` | Durable intent copies (local included) before an S3/native write is acked (ADR-047). A floor, not the quorum: the ack also needs a strict majority of the shard's voters (I-CS1), so a value below a majority raises to it. On a 5-voter shard the default acks at 3. |
 
 ---
 
