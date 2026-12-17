@@ -177,8 +177,12 @@ impl ServerHarness {
             .env("RUST_LOG", "warn")
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .stdout(out_sink)
-            .stderr(err_sink)
-            .spawn()
+            .stderr(err_sink);
+        // #360: tied to the test binary's lifetime like the cluster nodes
+        // and the keyserver (cucumber exits without running Drop on a
+        // failure, which used to leave this server running).
+        crate::steps::cluster_harness::install_pdeathsig(&mut cmd);
+        crate::steps::cluster_harness::supervisor::spawn(cmd)
             .map_err(|e| format!("spawn kiseki-server at {}: {e}", binary.display()))
     }
 
