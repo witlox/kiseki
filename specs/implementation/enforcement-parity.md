@@ -6193,7 +6193,7 @@ Exit: I-Auth1 and the (A) rows at least WIRED, each with a
 
 26 (steps 1–5 first) → 28a → 29 step 1 → 27 → 29 step 2 → 28b. The owed
 decisions are collected here so the owner can answer them together:
-D26a–e, D27a–d, D28a–c, D29a–d.
+D26a–f, D27a–d, D28a–c, D29a–d.
 
 ### Phase 26 step 1: shred-compliance kernel fixed (2026-12-17)
 
@@ -6241,3 +6241,34 @@ D26a–e, D27a–d, D28a–c, D29a–d.
   stays UNBUILT.
 - Also recorded there: the log gRPC `AppendDelta` stores unchecked
   payloads.
+
+### Phase 26 step 4: #359 folded into step 6 (2026-12-17)
+
+- **Forwarding.** The keyserver's pattern for leader-only writes is
+  client-side: `ensure_tenant_keys` tries each address until the leader
+  answers. `RotateSystemKey`'s only operator caller is the path #367
+  builds, which is blocked on D26a. It gets the same client loop there.
+- **Zeroizing.** The response `Vec` passes to tonic. Zeroizing it needs
+  a custom codec on `KeyManagerService`, and tonic's encode buffer would
+  still hold the bytes, so this removes one copy, not all. It is M for a
+  partial result, and I-K8 is a refinement, so it moves to step 6 too.
+
+### Phase 26 step 5: #365 needs D26f; Phase 26 paused (2026-12-17)
+
+- No command retires a system epoch (`KeyCommand` has no delete; I-K21's
+  row), so I-K6's cutover hypothesis is never exercised on the shipped
+  path. Nothing is broken today.
+- #365 is the feature that would retire one: re-seal every chunk under
+  the old epoch, which changes its ciphertext and so every EC fragment;
+  handle delta payloads; then cut over.
+- **D26f** (architect) is owed:
+  - how the pass runs cluster-wide (leader-driven per shard, or per node
+    over its fragments);
+  - for delta payloads, re-seal them, or require log retention to outlive
+    the epoch;
+  - where the "nothing left under epoch e" check reads from.
+  The verified `rewrap_ready_for_atomic_switch` is the gate once that is
+  decided.
+- Phase 26 stops here, with steps 6–8 waiting on D26a–f. Steps 1–2 landed
+  (escalation kernel fixed, I-K15 ENFORCED), and steps 3–4 were recorded.
+  Next is Phase 28a.
