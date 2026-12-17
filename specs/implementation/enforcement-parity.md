@@ -5821,3 +5821,63 @@ Owner asked how tenant KEKs reach the data path and what #332 includes.
   Before merge: a Tier 2 run (push plus `bdd.yml` dispatch, owner approval needed).
 - **Owner decision (2026-12-16): GH #358 is an explicit step 6 item**, scheduled after #332 phase 6. It does not block #332's merge: a missed rotation fails closed, as decided under #109. Under Rev 2 it grew: a node holds one master-key epoch and refuses payloads and chunks sealed under another, and re-encrypting a chunk now needs its secret from the reference, which `rewrap_worker` (no production caller) cannot supply. I-K6 stays UNBUILT until it lands.
 - **Owner decision (2026-12-16): #332 phase 4 seals every delta payload (I-K3 as written).** System-authored deltas (namespace-create from the gateway and admin API, migrate-chunk-locations from the slab compactor) are sealed under the tenant KEK like tenant-authored ones; no exemption, no I-K3 amendment. Accepted cost: on a cold KEK cache with the keyserver down, a follower stops hydrating all of that tenant's deltas, placement included. A shredded tenant's deltas are a permanent hydrator skip.
+
+### Phase 24 closed (2026-12-17)
+
+PR #376 merged as `3e1798a0`. Measured on the merge:
+
+- `lemma-obligations`: 45 safety lemmas; 0 UNCHECKED, 28 UNBUILT,
+  0 PROVEN-ONLY, 16 WIRED, 1 ENFORCED (`I-A1`); 17 with a tagged scenario.
+- Attribution: 155 of 218 claimed, 182 named. Kernel coverage: 119/145.
+- #332, #358, #361 and #366 closed, each with its commits and the test
+  that falsifies it.
+- **`I-L7`'s row is stale.** Its note says delta payloads are stored
+  unsealed. Since #332 phase 4 every payload is sealed, and the header's
+  routing key is `composition_hash_key(namespace, composition)`, not the
+  name. #340 needs a re-check (a scenario and a mutant) before the row
+  moves; it stays UNBUILT until then.
+
+## Phase 25 — MVP: the 16 WIRED lemmas ENFORCED (opened 2026-12-17)
+
+**Owner decision (2026-12-17).** The MVP is every lemma that ships today,
+proven and tied: the 16 WIRED rows reach ENFORCED. `I-C2` is included,
+which reverses its "stops at WIRED". `I-A2` is included: tenant isolation
+moves into a verified kernel at the store, so the mutant that bypasses the
+kernel is killed. The 28 UNBUILT rows are out of scope and stay with their
+issues.
+
+Gaps, measured from the gate on 2026-12-17:
+
+| Missing | Lemmas |
+|---|---|
+| Anneal unit and bridge | `I-X3`, `I-L1`, `I-L2`, `I-L3`, `I-L5`, `I-L15`, `I-CS1`, `I-K1`, `I-K2`, `I-K4`, `I-K10` |
+| unit, bridge and scenario | `I-K21` |
+| bridge | `I-K6` |
+| nothing in the columns; held back | `I-L4` (note predates its scenario), `I-C2` (owner stop), `I-A2` (bypass mutant survived) |
+
+### Rules
+
+Phase 24's rules 2–8 apply. In addition:
+
+1. **The unit verifies the decision at the enforcement point.** If the
+   point is not Anneal-checkable (I/O, async, Raft), extract the pure
+   decision into a `*_kernel.rs` function, verify that, and make the point
+   call it with its result used. Red test first (rule 4). A kernel the
+   point does not call is not progress.
+2. **A bridge proves the unit's spec implies the lemma.** A spec weaker
+   than the lemma is a finding: strengthen the spec and re-prove, or record
+   it. Never weaken the lemma.
+3. **When no pure decision exists** (the lemma is a property of a protocol,
+   not of one function), record it in the row and escalate; do not claim a
+   unit that decides something else.
+4. Every promotion re-runs its mutant against the new kernel call.
+
+### Order
+
+1. `I-L4`: check whether its row already meets ENFORCED.
+2. Crypto: `I-K10`, `I-K1`, `I-K2`, `I-K4`, then `I-K6`, `I-K21`.
+3. Log: `I-L3`, `I-L1`, `I-X3`, `I-L2`, `I-L5`, `I-CS1`, `I-L15`.
+4. `I-C2`, `I-A2`.
+
+**Exit:** `lemma-obligations` reports 17 ENFORCED; `make verify-lean`
+green; a green Tier 2 run on the branch before merge.
