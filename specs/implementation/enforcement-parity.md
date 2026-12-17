@@ -6208,3 +6208,20 @@ D26a–d, D27a–d, D28a–c, D29a–d.
 - Still test-only. The production caller waits for the shred operator
   path (step 6, D26a). The escalation stays open on that item only, and
   I-C2b's row still does not cite this unit.
+
+### Phase 26 step 2: I-K15 ENFORCED (2026-12-17)
+
+- Re-checked the survey: the gateway's `TenantKeyCache` bounded its TTL
+  with its own clamp, and dropped an expired entry only on the tenant's
+  next access. Red test: `an_idle_entry_leaves_memory_at_its_ttl`.
+- Fix: `admitted_ttl` uses the configured TTL only when
+  `cache_ttl_valid_secs` admits it. Each entry expires on a timer at its
+  TTL.
+- Scenario `@lemma:I-K15`: shred the bootstrap tenant at a running
+  keyserver. Reads are refused within 10 s at a 5 s TTL. The mutant
+  (a day-long TTL, no kernel) is killed.
+- The bridge is unchanged; its `hexp` stays a named hypothesis, recorded
+  in the row.
+- Added a keyserver client `shred_tenant_keys`, used by the scenario. The
+  operator path (#363) is not wired to it.
+- Gate: 28 UNBUILT, 8 WIRED, 9 ENFORCED.
