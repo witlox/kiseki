@@ -688,11 +688,12 @@ private theorem rewrap_done_proof :
 
 /-! ## 4. `can_shred_with_compliance` (`body_4`) -/
 
-private noncomputable def twoBoolArgs : List SymVal := [.bool (.var 0), .bool (.var 1)]
+private noncomputable def threeBoolArgs : List SymVal :=
+  [.bool (.var 0), .bool (.var 1), .bool (.var 2)]
 
 private noncomputable def treeCanShred : SymPathTree :=
-  match symProgExecTree (entryProgForBody Captured.program 4) [] 32
-      (symProgEntry 4 Captured.body_4 twoBoolArgs) with
+  match symProgExecTree (entryProgForBody Captured.program 4) [] 48
+      (symProgEntry 4 Captured.body_4 threeBoolArgs) with
   | some t => t
   | none => .ret (.conc .unit) []
 
@@ -703,54 +704,75 @@ private theorem can_shred_proof :
   have hCore : ∀ (args : List Val),
       ValidEntryArgs Captured.body_4 args →
       match args with
-      | [.bool hasHipaa, .bool holdRel] =>
+      | [.bool retention, .bool holdActive, .bool override] =>
         let q : Query := { args := args }
         let ep := entryProgForBody Captured.program 4
         WellFormed ep q ∧ (¬ Diverges ep q) ∧
         ∃ ok : Bool,
-          Spec.SatisfiesIK5ShredCompliance hasHipaa holdRel ok ∧
+          Spec.SatisfiesIK5ShredCompliance retention holdActive override ok ∧
           Behavior ep q (.returned ⟨.bool ok, ⟨[]⟩⟩) ∧
           SatisfiesPost ep q (fun out => out = .returned ⟨.bool ok, ⟨[]⟩⟩)
       | _ => False := by
     intro args hMatch
     let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hMatch
     let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
-    have hr2 : r1 = [] := checkArgsMatch_nil_iff.mp hm1
+    let ⟨v2, r2, hr2, hc2, hm2⟩ := checkArgsMatch_cons_iff.mp hm1
+    have hr3 : r2 = [] := checkArgsMatch_nil_iff.mp hm2
     let ⟨b0, hv0⟩ := checkVal_bool_iff.mp hc0
     let ⟨b1, hv1⟩ := checkVal_bool_iff.mp hc1
-    have hArgsEq : args = [.bool b0, .bool b1] := by rw [hr0, hr1, hr2, hv0, hv1]
+    let ⟨b2, hv2⟩ := checkVal_bool_iff.mp hc2
+    have hArgsEq : args = [.bool b0, .bool b1, .bool b2] := by
+      rw [hr0, hr1, hr2, hr3, hv0, hv1, hv2]
     rw [hArgsEq] at hMatch ⊢
     dsimp only
-    let env : SymEnv := fun n => match n with | 0 => .bool b0 | _ => .bool b1
+    let env : SymEnv := fun n =>
+      match n with
+      | 0 => .bool b0
+      | 1 => .bool b1
+      | _ => .bool b2
     have e0 := symBool_var_eval env 0 b0 rfl
-    have e1 := symVal_bool_var_eval env 1 b1 rfl
-    have hMap : twoBoolArgs.map (SymVal.eval env) = [.bool b0, .bool b1] := by
-      dsimp only [twoBoolArgs, List.map]
-      rw [symVal_bool_var_eval env 0 b0 rfl, e1]
-    have hVE : ValidEntryArgs Captured.body_4 (twoBoolArgs.map (SymVal.eval env)) := by
+    have e1 := symBool_var_eval env 1 b1 rfl
+    have e2v := symVal_bool_var_eval env 2 b2 rfl
+    have hMap : threeBoolArgs.map (SymVal.eval env) = [.bool b0, .bool b1, .bool b2] := by
+      dsimp only [threeBoolArgs, List.map]
+      rw [symVal_bool_var_eval env 0 b0 rfl, symVal_bool_var_eval env 1 b1 rfl, e2v]
+    have hVE : ValidEntryArgs Captured.body_4 (threeBoolArgs.map (SymVal.eval env)) := by
       rw [hMap]; exact hMatch
-    let ok : Bool := (!b0) || b1
+    let ok : Bool := (!b0) || b1 || b2
     have hHolds : SymTreeHolds (entryProgForBody Captured.program 4) env
         (fun v => v = .bool ok) treeCanShred := by
       dsimp only [treeCanShred, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
-      refine ⟨fun hF => ⟨rfl, by rw [e0] at hF; dsimp only [SymVal.eval, SymBool.eval, ok]; rw [hF]; rfl⟩,
-              fun hT => ⟨rfl, by rw [e0] at hT; rw [e1]; dsimp only [ok]; rw [hT]; rfl⟩⟩
+      refine ⟨fun hF0 => ?_, fun hT0 => ?_⟩
+      · rw [e0] at hF0
+        refine ⟨rfl, ?_⟩
+        dsimp only [SymVal.eval, SymBool.eval, ok]; rw [hF0]; rfl
+      · rw [e0] at hT0
+        refine ⟨fun hF1 => ?_, fun hT1 => ?_⟩
+        · rw [e1] at hF1
+          refine ⟨rfl, ?_⟩
+          rw [e2v]; dsimp only [ok]; rw [hT0, hF1]; rfl
+        · rw [e1] at hT1
+          refine ⟨rfl, ?_⟩
+          dsimp only [SymVal.eval, SymBool.eval, ok]; rw [hT0, hT1]; rfl
     have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 4)
-      (cuts := []) (fuel := 32) rfl rfl env hVE (t := treeCanShred) rfl hHolds
+      (cuts := []) (fuel := 48) rfl rfl env hVE (t := treeCanShred) rfl hHolds
     dsimp only at hRes
     rw [hMap] at hRes
-    have hSat : Spec.SatisfiesIK5ShredCompliance b0 b1 ok := by
+    have hSat : Spec.SatisfiesIK5ShredCompliance b0 b1 b2 ok := by
       dsimp only [Spec.SatisfiesIK5ShredCompliance, ok]
-      cases b0 <;> cases b1 <;> decide
+      cases b0 <;> cases b1 <;> cases b2 <;> decide
     exact ⟨hRes.1, hRes.2.2.1, ok, hSat, hRes.2.1, hRes.2.2.2 _ rfl⟩
   refine ⟨?_, ⟨4, Captured.body_4, rfl, by decide, hCore⟩⟩
   intro args hV
   let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
   let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
-  have hr2 : r1 = [] := checkArgsMatch_nil_iff.mp hm1
+  let ⟨v2, r2, hr2, hc2, hm2⟩ := checkArgsMatch_cons_iff.mp hm1
+  have hr3 : r2 = [] := checkArgsMatch_nil_iff.mp hm2
   let ⟨b0, hv0⟩ := checkVal_bool_iff.mp hc0
   let ⟨b1, hv1⟩ := checkVal_bool_iff.mp hc1
-  have hEq : args = [.bool b0, .bool b1] := by rw [hr0, hr1, hr2, hv0, hv1]
+  let ⟨b2, hv2⟩ := checkVal_bool_iff.mp hc2
+  have hEq : args = [.bool b0, .bool b1, .bool b2] := by
+    rw [hr0, hr1, hr2, hr3, hv0, hv1, hv2]
   have hC := hCore args hV
   rw [hEq] at hC ⊢
   exact hC.1

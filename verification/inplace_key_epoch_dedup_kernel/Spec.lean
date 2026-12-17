@@ -8,7 +8,8 @@
   3. `rewrap_ready_for_atomic_switch` (`I-K6`, `I-K20`): atomic cutover iff
      `¬cancelled ∧ failed = 0 ∧ total ≤ completed`.
   4. `rewrap_progress_is_done` (`I-K6`): exact unbounded `cancelled ∨ total ≤ completed + failed`.
-  5. `can_shred_with_compliance` (`I-K5`, `I-C2b`): HIPAA blocks shred until hold released.
+  5. `can_shred_with_compliance` (`I-K5`, ADR-010 §3–4): shred admitted iff no tag implies
+     retention, or a hold is active, or the audited override is given.
   6. `dedup_mode_admissible` (`I-K10`, `I-X2`): `TenantIsolated (1)` strictly requires tenant HMAC key.
   7. `circuit_breaker_allows_request` (`I-K16`, `ADR-028`): exact unbounded probe interval
      `last_failure + probe_interval ≤ now` in `Open (1)`, single-probe lock in `HalfOpen (2)`.
@@ -52,8 +53,8 @@ def SatisfiesIK20AtomicSwitch (completed failed total : Nat) (cancelled ok : Boo
 def SatisfiesIK6RewrapDone (completed failed total : Nat) (cancelled done : Bool) : Prop :=
   done = true ↔ (cancelled = true ∨ total ≤ completed + failed)
 
-def SatisfiesIK5ShredCompliance (hasHipaa holdReleased ok : Bool) : Prop :=
-  ok = true ↔ (hasHipaa = false ∨ holdReleased = true)
+def SatisfiesIK5ShredCompliance (retention holdActive override ok : Bool) : Prop :=
+  ok = true ↔ (retention = false ∨ holdActive = true ∨ override = true)
 
 def SatisfiesIK10DedupMode (policyCode : Nat) (hasKey ok : Bool) : Prop :=
   (policyCode = 1 → hasKey = false → ok = false) ∧
@@ -77,7 +78,8 @@ theorem key_epoch_dedup_nonvacuous :
     SatisfiesIK20AtomicSwitch 100 0 100 false true ∧
     SatisfiesIK20AtomicSwitch 100 1 100 false false ∧
     SatisfiesIK6RewrapDone 60 40 100 false true ∧
-    SatisfiesIK5ShredCompliance true false false ∧
+    SatisfiesIK5ShredCompliance true false false false ∧
+    SatisfiesIK5ShredCompliance true true false true ∧
     SatisfiesIK10DedupMode 1 false false ∧
     SatisfiesIK10DedupMode 1 true true ∧
     SatisfiesIK16CircuitAllow 1 150 100 30 true ∧
@@ -91,7 +93,7 @@ theorem key_epoch_dedup_nonvacuous :
     SatisfiesIK16CircuitAllow, SatisfiesIK10ChunkIdKeyed, SatisfiesIK6EpochKept, u64Max]
   refine ⟨by decide, by decide, by decide, by decide, by decide,
           by decide, by decide, by decide, by decide, by decide, by decide,
-          by decide, by decide, by decide, by decide⟩
+          by decide, by decide, by decide, by decide, by decide⟩
 
 noncomputable def EpochWindowContract (p : Program) : Prop :=
   ∃ (defId : DefId) (body : Body),
@@ -172,12 +174,12 @@ noncomputable def CanShredContract (p : Program) : Prop :=
     ∀ (args : List Val),
       ValidEntryArgs body args →
       match args with
-      | [.bool hasHipaa, .bool holdRel] =>
+      | [.bool retention, .bool holdActive, .bool override] =>
         let q : Query := { args := args }
         let ep := entryProgForBody p defId
         WellFormed ep q ∧ (¬ Diverges ep q) ∧
         ∃ ok : Bool,
-          SatisfiesIK5ShredCompliance hasHipaa holdRel ok ∧
+          SatisfiesIK5ShredCompliance retention holdActive override ok ∧
           Behavior ep q (.returned ⟨.bool ok, ⟨[]⟩⟩) ∧
           SatisfiesPost ep q (fun out => out = .returned ⟨.bool ok, ⟨[]⟩⟩)
       | _ => False
