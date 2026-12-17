@@ -5982,3 +5982,44 @@ existing unit); `I-CS1` with the `min_acks` fix; `I-L5`; `I-X3`;
   kernel fact, recorded in the row as the plan said. The mutant now prunes
   to the most advanced voter **and** drops the kernel check; with the check
   in place, a too-high boundary is refused.
+- `I-C2`: ENFORCED. Kernel `chunk_tombstones(refcount)` in the log unit
+  decides both tombstone sites in the state machine (decrement, and a row
+  created with parked decrements). The row moved from the tenant-policy
+  GC kernel, which production never calls, to this unit and
+  `bridge_I_C2_kernel`. **Hypothesis recorded:** the orphan scrub deletes
+  rowless chunks past its TTL; the proof needs that TTL to outlast the
+  window in which a chunk is referenced only by a pending intent. `I-C2b`
+  (retention holds) is not decided by this kernel.
+- `I-A2`: ENFORCED. `kiseki_audit::in_query_scope` applies the unit's
+  kernels to every event on all three local query paths and the peer
+  merge (`admin_extra.rs::peer_event_in_scope`), so isolation no longer
+  rests on which shard is read. The mutant reads every shard **and** drops
+  the filter. The bridge's `hX` covers the unrestricted export (no start
+  offset, type filter or limit). **Owed:** a completeness mutant (drop the
+  tenant's own events).
+
+### Phase 25 closed (2026-12-17)
+
+Exit met. `lemma-obligations`: 45 safety lemmas, 29 UNBUILT, 8 WIRED,
+**8 ENFORCED** (`I-K10`, `I-K6`, `I-CS1`, `I-L5`, `I-X3`, `I-C2`,
+`I-A2`, `I-A1`), 17 with a tagged scenario. Each ENFORCED row has a
+kernel, a production caller, a bridge restating the unit predicate
+(`kernel-bridge-sync`: 21 predicates) and a killed mutant.
+
+Re-derived counts: `REPLAY_DECLS` 152 (81 protocol, 11 theorem, 60
+bridge; 17 of the bridges in seven `Bridge*Kernel.lean` files); 159
+verified production functions (sum of receipt `selected[]`); kernel
+coverage 125/151. Claimed / named coverage unchanged at 155 / 182 of 218.
+
+Stay WIRED, no extractable decision: `I-K1`, `I-K2`, `I-K4`, `I-K21`,
+`I-L1`, `I-L2`, `I-L3`, `I-L15`. `I-L4` is UNBUILT against #370.
+
+Carried forward, not done here:
+- `I-A2` completeness mutant.
+- The bridges are conditional; their caller hypotheses (`I-CS1` POSIX
+  conjunct, `I-X3` storage map, `I-C2` scrub TTL, `I-K6` cutover
+  rule) are recorded in the row notes and are not proved.
+- Stale TODO at `crates/kiseki-server/src/runtime.rs:3422` ("bootstrapped
+  with a fixed key"): the data path has fetched its master key from the
+  keyserver group since #109; the rotation-monitor wiring it asks for is
+  still absent.

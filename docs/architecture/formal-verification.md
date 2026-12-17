@@ -1,6 +1,6 @@
 # Formal Verification (Lean 4)
 
-Kiseki uses [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`) and the **Lean 4** (`v4.35.0`) theorem prover at two layers: **24 Anneal units** prove per-function contracts of **153 production Rust functions** against their compiled MIR, **10 Lean 4 protocol modules** prove **81 replayed theorems** about abstract models of distributed protocols. The **mechanized theorem** (`verification/theorem/`, 34 modules) **derives all seven safety clauses**, (N) included, **from 45 lemma hypotheses** and proves them satisfiable and non-vacuous (**11 replayed theorems**, including a proof that ADR-003 Rev 1's key derivation falsifies (N)). (N) is proven symbolically. Progress (P) is stated and not proved. Its **40 replayed bridge theorems** connect all ten protocol modules to those lemmas. **155 of the 218 invariants** in `specs/invariants.md` are claimed by a gated row, and 180 are named by some `.lean` file.
+Kiseki uses [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`) and the **Lean 4** (`v4.35.0`) theorem prover at two layers: **24 Anneal units** prove per-function contracts of **159 production Rust functions** against their compiled MIR, **10 Lean 4 protocol modules** prove **81 replayed theorems** about abstract models of distributed protocols. The **mechanized theorem** (`verification/theorem/`, 36 modules) **derives all seven safety clauses**, (N) included, **from 45 lemma hypotheses** and proves them satisfiable and non-vacuous (**11 replayed theorems**, including a proof that ADR-003 Rev 1's key derivation falsifies (N)). (N) is proven symbolically. Progress (P) is stated and not proved. Its **60 replayed bridge theorems** connect all ten protocol modules to those lemmas. **155 of the 218 invariants** in `specs/invariants.md` are claimed by a gated row, and 182 are named by some `.lean` file.
 
 Where [ADR-037](../decisions/adr/037-test-infrastructure.md) (unit tests, property-based tests, Cucumber BDD scenarios, and multi-node fault injection) exercises runtime behavior across sampled executions, an Anneal proof covers **every** legal input and caller-memory layout of the function it targets — with **zero code duplication** (`0` `.rs` files in `verification/`). A protocol module covers every interleaving **of its model**, and nothing connects the model to the shipped code.
 
@@ -36,7 +36,7 @@ Read every "proves" below as Specified-and-Proven. Whether a rule is **Enforced*
                     │   (verification/protocols/*.lean)      │  recovery; bridged to the lemmas
                     ├────────────────────────────────────────┤
                     │   Lean 4 + Anneal In-Place MIR Proofs  │  Exhaustive total correctness &
-                    │   (24 units, 153 live Rust functions)  │  memory frame laws over 2^64+ inputs
+                    │   (24 units, 159 live Rust functions)  │  memory frame laws over 2^64+ inputs
                     ├────────────────────────────────────────┤
                     │   BDD & Multi-Node Integration         │  End-to-end Raft, gRPC, S3, NFS &
                     │   (kiseki-acceptance, Docker Compose)  │  FUSE cluster workflows (ADR-037)
@@ -48,7 +48,7 @@ Read every "proves" below as Specified-and-Proven. Whether a rule is **Enforced*
 
 Kiseki's formal verification suite operates at three layers:
 
-1. **In-place compiled Rust MIR proofs (`verification/inplace_*/`)**: 24 Anneal units verifying **153 live production Rust functions** across 13 workspace crates (`kiseki-common`, `kiseki-block`, `kiseki-chunk`, `kiseki-log`, `kiseki-control`, `kiseki-crypto`, `kiseki-view`, `kiseki-audit`, `kiseki-advisory`, `kiseki-proto`, `kiseki-gateway`, `kiseki-fuse`, and `kiseki-client`), proving:
+1. **In-place compiled Rust MIR proofs (`verification/inplace_*/`)**: 24 Anneal units verifying **159 live production Rust functions** across 13 workspace crates (`kiseki-common`, `kiseki-block`, `kiseki-chunk`, `kiseki-log`, `kiseki-control`, `kiseki-crypto`, `kiseki-view`, `kiseki-audit`, `kiseki-advisory`, `kiseki-proto`, `kiseki-gateway`, `kiseki-fuse`, and `kiseki-client`), proving:
    - **Total termination (`¬ Diverges`)**: Every verified function terminates in a finite number of MIR steps.
    - **Absence of panics, arithmetic traps, and UB (`WellFormed`)**: No integer overflow traps, division-by-zero faults, out-of-bounds accesses, misaligned pointer dereferences, or uninitialized reads occur for any valid input.
    - **Exact relational postconditions (`Behavior` & `SatisfiesPost`)**: Return values and mutated `CallerMemory` allocations satisfy declarative specifications authored directly from `specs/invariants.md` and Kiseki's ADRs.
@@ -94,7 +94,7 @@ Each Anneal unit executes six fail-closed phases inside a `bubblewrap` (`linux_b
 5. **Proof elaboration**: Elaborates `Proof.lean` against `Expected.claim`, discharging `Trusted.MirSemantics.CrateTheorem` (Profile v1 `lean-miri`) or `Trusted.MirSemantics.UnitTheoremV2` (Profile v2 `CallerMemory`).
 6. **Standalone kernel replay & receipt emission**: Replays all compiled `.olean` declarations from scratch in an independent kernel checker (`leanexport` + `nanoda_bin`), verifying **`0 sorry`**, **`[propext]`**-only axioms, and **`taint_reasons: []`**, then emits a cryptographic Receipt v3 JSON artifact under `verification/receipts/`.
 
-In parallel, `./verification/verify.sh` compiles the 10 protocol modules and the `AllProtocols` aggregator in `verification/protocols/` with `-DwarningAsError=true`, audits `#print axioms` across the 146 theorems listed in `REPLAY_DECLS` (81 protocol, 11 theorem, 54 bridge) (`0 sorryAx`, constructive axioms `⊆ {propext, Quot.sound}`), and replays their transitive declaration cone through `nanoda_bin`. The 34 theorem modules in `verification/theorem/` go through the same compile, axiom audit and replay; their 65 theorems are the `Kiseki.Theorem.*` entries of `REPLAY_DECLS`. The five `Bridge*Kernel.lean` modules restate Anneal unit predicates, because no one Lean environment can import two units' `Spec` modules. `verify.sh` therefore compiles each unit's `Spec.lean` on its own and has Lean prove every restatement equal to the unit's definition by `rfl`, one environment per (unit, bridge) pair. That makes the link from an Anneal unit to a kernel bridge a Lean check, not a text comparison.
+In parallel, `./verification/verify.sh` compiles the 10 protocol modules and the `AllProtocols` aggregator in `verification/protocols/` with `-DwarningAsError=true`, audits `#print axioms` across the 152 theorems listed in `REPLAY_DECLS` (81 protocol, 11 theorem, 60 bridge) (`0 sorryAx`, constructive axioms `⊆ {propext, Quot.sound}`), and replays their transitive declaration cone through `nanoda_bin`. The 36 theorem modules in `verification/theorem/` go through the same compile, axiom audit and replay; their 71 theorems are the `Kiseki.Theorem.*` entries of `REPLAY_DECLS`. The seven `Bridge*Kernel.lean` modules restate Anneal unit predicates, because no one Lean environment can import two units' `Spec` modules. `verify.sh` therefore compiles each unit's `Spec.lean` on its own and has Lean prove every restatement equal to the unit's definition by `rfl`, one environment per (unit, bridge) pair. That makes the link from an Anneal unit to a kernel bridge a Lean check, not a text comparison.
 
 ---
 
@@ -172,7 +172,7 @@ Lemma hypotheses are excluded by rule, because naming an ID as a hypothesis assu
 
 **Neither figure measures proof depth, and the per-family figure is the least stable of all.** **No protocol module is bound to production Rust.** Each one's share is Specified-and-Proven, never Enforced.
 
-### Layer 1: 24 In-Place Anneal MIR Units (`153` live production functions)
+### Layer 1: 24 In-Place Anneal MIR Units (`159` live production functions)
 
 Each unit proves functions that live in production crates. Whether the
 shipped path **calls** them is a separate question, answered by
@@ -283,7 +283,7 @@ cargo anneal setup
 # Full gate: zero-duplication check + 24 Anneal MIR units + Receipt v3 taint audit + 10 Lean 4 protocol modules + the theorem and its bridges
 make verify-lean
 
-# Protocol-only gate: compile the 10 protocol modules + aggregator and the 34 theorem modules, axiom audit, nanoda_bin replay of the 146 theorems
+# Protocol-only gate: compile the 10 protocol modules + aggregator and the 36 theorem modules, axiom audit, nanoda_bin replay of the 152 theorems
 ./verification/verify.sh --protocols-only
 
 # Single Anneal MIR unit

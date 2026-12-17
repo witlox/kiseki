@@ -7,14 +7,14 @@ invariants across 22 families (four added by `theorem.md` G34 and three by G39, 
 
 Formal verification (`verification/`, `make verify-lean`) has three parts.
 
-- **24 in-place Anneal units** (`cargo-anneal v0.2.0-alpha.17`) verify 153
+- **24 in-place Anneal units** (`cargo-anneal v0.2.0-alpha.17`) verify 159
   live production Rust functions against MIR: `0` duplicated `.rs` files in
   `verification/`, `0 sorry`, `taint_reasons: []`.
 - **10 mechanized Lean 4.35.0 protocol modules** have **81** constructive
   theorems replayed through `nanoda_bin`. Four more were retired on
   2026-12-15.
-- **The mechanized theorem** (`verification/theorem/`, 34 modules) has **11**
-  replayed theorems plus **54** replayed bridge theorems:
+- **The mechanized theorem** (`verification/theorem/`, 36 modules) has **11**
+  replayed theorems plus **60** replayed bridge theorems:
   - `kiseki_safety` proves T∧O∧D∧R∧I∧N∧A, plus (A)'s `π_adm` line, from 45
     lemma hypotheses: 33 for (T)–(A) and 12 for (N) and `π_adm`. (N) is
     proven symbolically, under symbolic Ax-C as a hypothesis.
@@ -29,7 +29,7 @@ Formal verification (`verification/`, `make verify-lean`) has three parts.
     `specs/theorem.md` §8.
 
 `verification/verify.sh` `REPLAY_DECLS` is the single source of all these
-figures. It has 146 entries; the `Kiseki.Theorem.*` ones are the theorem's
+figures. It has 152 entries; the `Kiseki.Theorem.*` ones are the theorem's
 and the bridges'. Derive the figures from the array, not from this
 paragraph. See `docs/architecture/formal-verification.md`.
 
@@ -113,7 +113,7 @@ The lesson generalises past this one family: **a gate that cannot parse
 an id reports neither pass nor fail for it.** Zero unsupported claims is
 not evidence that every claim was examined.
 
-Kernel coverage is **119/145** referenced from production (26 orphaned,
+Kernel coverage is **125/151** referenced from production (26 orphaned,
 26 allowlisted, 8 wrapper-only, 29 test-only) — not an enforcement
 figure. A proof does not imply a caller.
 
@@ -195,7 +195,8 @@ Re-run on real hardware still pending. See
 **Current programme: `specs/implementation/enforcement-parity.md`**
 (opened 2026-12-12, continues the `build-phases.md` spine at Phase 18;
 work recorded through Phase 23f; Phase 24, pulling code and tests to
-the theorem lemma by lemma, opened 2026-12-15). Its target — not a description of
+the theorem lemma by lemma, opened 2026-12-15 and closed 2026-12-17;
+Phase 25, the MVP, brought 8 safety lemmas to ENFORCED, closed 2026-12-17). Its target — not a description of
 today — is parity between Specified, Proven and Enforced: every proven
 rule with a live production caller and a falsifiable test, every
 specified invariant either enforced or explicitly marked unbuilt, and
