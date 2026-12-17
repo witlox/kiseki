@@ -172,12 +172,21 @@ impl StateMachineInner {
                 if self.shredded.contains(tenant) {
                     return KeyResponse::Shredded;
                 }
-                if let Some(entry) = self.tenants.get_mut(tenant) {
-                    if !entry.keks.iter().any(|(n, _)| n == epoch) {
-                        entry.keks.push((*epoch, key32(kek)));
-                        entry.wrapped_root.clone_from(wrapped_root);
-                    }
+                // #373 item 4: admit only the next epoch of a known tenant,
+                // by the verified `next_rotated_epoch` (I-K6). Before, a
+                // non-increasing epoch overwrote `wrapped_root`, an unknown
+                // tenant was answered `Epoch`, and a rotation that lost a
+                // race was answered `Epoch` although its KEK was discarded.
+                let Some(entry) = self.tenants.get_mut(tenant) else {
+                    return KeyResponse::RotationRefused { current: 0 };
+                };
+                let current = entry.keks.iter().map(|(n, _)| *n).max().unwrap_or(0);
+                let next = kiseki_crypto::key_epoch_dedup_kernel::next_rotated_epoch(current);
+                if next <= current || *epoch != next {
+                    return KeyResponse::RotationRefused { current };
                 }
+                entry.keks.push((*epoch, key32(kek)));
+                entry.wrapped_root.clone_from(wrapped_root);
                 KeyResponse::Epoch(*epoch)
             }
             KeyCommand::ShredTenant { tenant } => {
@@ -322,5 +331,72 @@ impl RaftStateMachine<C> for KeyStateMachine {
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
         self.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tenant() -> uuid::Uuid {
+        uuid::Uuid::from_u128(7)
+    }
+
+    fn rotate(epoch: u64, kek: u8) -> KeyCommand {
+        KeyCommand::RotateTenantKek {
+            tenant: tenant(),
+            epoch,
+            kek: vec![kek; 32],
+            wrapped_root: vec![kek; 8],
+        }
+    }
+
+    fn sm_with_tenant() -> StateMachineInner {
+        let mut sm = StateMachineInner::new();
+        let _ = sm.apply_command(&KeyCommand::CreateTenant {
+            tenant: tenant(),
+            kek: vec![1; 32],
+            wrapped_root: vec![1; 8],
+        });
+        sm
+    }
+
+    /// #373 item 4: only the next epoch rotates; a stale, repeated or
+    /// skipping epoch, and an unknown tenant, are refused and change
+    /// nothing.
+    #[test]
+    fn kek_rotation_admits_only_the_next_epoch_of_a_known_tenant() {
+        let mut sm = sm_with_tenant();
+        assert!(matches!(
+            sm.apply_command(&rotate(2, 2)),
+            KeyResponse::Epoch(2)
+        ));
+
+        // The loser of a race to epoch 2 must not be told it won.
+        assert!(matches!(
+            sm.apply_command(&rotate(2, 9)),
+            KeyResponse::RotationRefused { current: 2 }
+        ));
+        assert!(matches!(
+            sm.apply_command(&rotate(1, 9)),
+            KeyResponse::RotationRefused { current: 2 }
+        ));
+        assert!(matches!(
+            sm.apply_command(&rotate(4, 9)),
+            KeyResponse::RotationRefused { current: 2 }
+        ));
+        let entry = sm.tenants.get(&tenant()).unwrap();
+        assert_eq!(
+            entry.wrapped_root,
+            vec![2; 8],
+            "a refused rotation changes nothing"
+        );
+        assert_eq!(entry.keks.len(), 2);
+
+        let mut empty = StateMachineInner::new();
+        assert!(matches!(
+            empty.apply_command(&rotate(2, 2)),
+            KeyResponse::RotationRefused { .. }
+        ));
     }
 }

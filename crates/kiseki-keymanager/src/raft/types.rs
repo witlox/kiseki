@@ -17,6 +17,12 @@ pub enum KeyResponse {
     /// Tenant key group: the tenant was crypto-shredded, so the command
     /// was refused.
     Shredded,
+    /// A KEK rotation not admitted: the tenant is unknown, or the epoch is
+    /// not the one after `current` (#373 item 4).
+    RotationRefused {
+        /// The tenant's current epoch (0 when unknown).
+        current: u64,
+    },
 }
 
 impl std::fmt::Display for KeyResponse {
@@ -25,6 +31,7 @@ impl std::fmt::Display for KeyResponse {
             Self::Epoch(e) => write!(f, "Epoch({e})"),
             Self::Ok => write!(f, "Ok"),
             Self::Shredded => write!(f, "Shredded"),
+            Self::RotationRefused { current } => write!(f, "RotationRefused(current={current})"),
         }
     }
 }

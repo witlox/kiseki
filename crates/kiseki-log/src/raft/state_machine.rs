@@ -86,25 +86,17 @@ fn snapshot_size_cap() -> usize {
     kiseki_raft::max_raft_rpc_size().saturating_sub(kiseki_raft::WIRE_FRAME_OVERHEAD_RESERVED)
 }
 
-/// Read the entry-cap from `KISEKI_DEDUP_WINDOW_ENTRIES`, defaulting to
-/// [`DEFAULT_DEDUP_WINDOW_ENTRIES`]. Used by `ShardSmInner::new` so every fresh
-/// shard picks up the operator override; tests can flip the env var.
-fn dedup_window_entries() -> usize {
-    std::env::var("KISEKI_DEDUP_WINDOW_ENTRIES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|n: &usize| *n > 0)
-        .unwrap_or(DEFAULT_DEDUP_WINDOW_ENTRIES)
+/// The dedup window's caps. Fixed, not read from the environment: the window
+/// decides whether an `IncorporateIntent` applies or is refused, so every
+/// replica must use the same caps (#373 item 1; per-node env overrides made
+/// the decision differ between replicas).
+const fn dedup_window_entries() -> usize {
+    DEFAULT_DEDUP_WINDOW_ENTRIES
 }
 
-/// Read the time-cap from `KISEKI_DEDUP_WINDOW_MS`, defaulting to
-/// [`DEFAULT_DEDUP_WINDOW_MS`].
-fn dedup_window_ms() -> u64 {
-    std::env::var("KISEKI_DEDUP_WINDOW_MS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|n: &u64| *n > 0)
-        .unwrap_or(DEFAULT_DEDUP_WINDOW_MS)
+/// See [`dedup_window_entries`].
+const fn dedup_window_ms() -> u64 {
+    DEFAULT_DEDUP_WINDOW_MS
 }
 
 /// `cluster_chunk_state` row — Raft-replicated chunk metadata
@@ -183,6 +175,41 @@ struct ShardSnapshot {
     /// authoritative gate against duplicate apply for the recent window
     /// (multi-writer late-arrival / re-fan / replay).
     recent_incorporated: Vec<RecentIncorporatedEntry>,
+}
+
+/// The shard's consensus topology fields, written as a section appended
+/// after the postcard-encoded [`ShardSnapshot`] (#373 item 2: the snapshot
+/// carried none of them, so a follower installed from it kept defaults).
+/// Appended rather than a new field so an image from before #373 still
+/// decodes (no section: keep the follower's values), and a node not yet
+/// upgraded still reads a new image (postcard ignores trailing bytes).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SnapshotTopology {
+    range_start: [u8; 32],
+    range_end: [u8; 32],
+    /// [`crate::shard::ShardState::as_u8`].
+    state: u8,
+    max_delta_count: u64,
+    max_byte_size: u64,
+    inline_threshold_bytes: u64,
+    inline_floor_bytes: u64,
+    inline_ceiling_bytes: u64,
+}
+
+/// Decode a snapshot image: the [`ShardSnapshot`], then the topology
+/// section if the image has one.
+fn decode_snapshot(data: &[u8]) -> io::Result<(ShardSnapshot, Option<SnapshotTopology>)> {
+    let (snap, rest): (ShardSnapshot, &[u8]) = postcard::take_from_bytes(data)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let topology = if rest.is_empty() {
+        None
+    } else {
+        Some(
+            postcard::from_bytes(rest)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+        )
+    };
+    Ok((snap, topology))
 }
 
 /// One entry in the recent-incorporated window. Serializable so it survives
@@ -271,17 +298,6 @@ impl SerializableDelta {
             },
         }
     }
-}
-
-/// Apply-time wall-clock in ms since the Unix epoch. Used for the dedup window
-/// time-bound. Read on every IncorporateIntent / IncorporateIntents apply so a
-/// follower's eviction tracks its own apply clock (replication lag does NOT
-/// shrink the window from the leader's perspective). Returns 0 if the system
-/// clock pre-dates the Unix epoch (impossible in practice; defensive).
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 fn op_to_u8(op: OperationType) -> u8 {
@@ -529,6 +545,14 @@ impl ShardSmInner {
         now_ms: u64,
         inline_batch: &mut Vec<([u8; 32], &'a [u8])>,
     ) -> u64 {
+        // #373 item 1: the window's clock is derived from replicated state
+        // only — the committer-assigned HLC of this intent, never earlier
+        // than the newest entry already in the window — so every replica
+        // evicts identically. `now_ms` is 0 in production; tests may pass a
+        // larger value to drive time eviction.
+        let window_now = now_ms
+            .max(item.perspective_seq.physical_ms)
+            .max(self.recent_incorporated.back().map_or(0, |e| e.apply_ms));
         // (1) Duplicate gate — seq already in the recent window. No-op,
         // return the unchanged tip (matches the pre-PART-8 `Appended(tip)`
         // contract for replay/duplicate).
@@ -611,7 +635,7 @@ impl ShardSmInner {
         // ADR-047 hot-path timer (sm.push_recent) — recent set push
         // + cutoff advance + evict. Dedup-window-size dependent.
         kiseki_tracing::hot_span!("sm.push_recent", {
-            self.push_recent_and_evict(log_index, item.perspective_seq, now_ms);
+            self.push_recent_and_evict(log_index, item.perspective_seq, window_now);
         });
         tip
     }
@@ -923,7 +947,18 @@ impl ShardSmInner {
             ancient_cutoff_log_index: self.ancient_cutoff_log_index,
             recent_incorporated: self.recent_incorporated.iter().copied().collect(),
         };
-        let data = postcard::to_stdvec(&snap).map_err(io::Error::other)?;
+        let topology = SnapshotTopology {
+            range_start: self.range_start,
+            range_end: self.range_end,
+            state: self.state.as_u8(),
+            max_delta_count: self.config.max_delta_count,
+            max_byte_size: self.config.max_byte_size,
+            inline_threshold_bytes: self.config.inline_threshold_bytes,
+            inline_floor_bytes: self.config.inline_floor_bytes,
+            inline_ceiling_bytes: self.config.inline_ceiling_bytes,
+        };
+        let mut data = postcard::to_stdvec(&snap).map_err(io::Error::other)?;
+        data.extend(postcard::to_stdvec(&topology).map_err(io::Error::other)?);
         if data.len() > snapshot_size_cap() {
             snapshot_over_cap_counter()
                 .with_label_values(&[&self.shard_id.0.to_string()])
@@ -941,7 +976,9 @@ impl ShardSmInner {
 
     #[allow(clippy::too_many_lines)] // Big match per LogCommand variant
     pub(crate) fn apply_command(&mut self, cmd: &LogCommand, log_index: u64) -> LogResponse {
-        self.apply_command_at(cmd, log_index, now_ms())
+        // #373 item 1: no wall clock in apply. The window's clock is the
+        // replicated intents' own HLC time (see `apply_one_incorporate`).
+        self.apply_command_at(cmd, log_index, 0)
     }
 
     /// Same as [`Self::apply_command`] but with an explicit `now_ms` (the
@@ -1310,9 +1347,22 @@ impl RaftStateMachine<C> for ShardStateMachine {
         snapshot: <C as openraft::RaftTypeConfig>::SnapshotData,
     ) -> Result<(), io::Error> {
         let data = snapshot.into_inner();
-        let snap: ShardSnapshot = postcard::from_bytes(&data)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let (snap, topology) = decode_snapshot(&data)?;
         let mut inner = self.inner.lock().await;
+        if let Some(t) = topology {
+            inner.range_start = t.range_start;
+            inner.range_end = t.range_end;
+            if let Some(state) = crate::shard::ShardState::from_u8(t.state) {
+                inner.state = state;
+            }
+            inner.config = crate::shard::ShardConfig {
+                max_delta_count: t.max_delta_count,
+                max_byte_size: t.max_byte_size,
+                inline_threshold_bytes: t.inline_threshold_bytes,
+                inline_floor_bytes: t.inline_floor_bytes,
+                inline_ceiling_bytes: t.inline_ceiling_bytes,
+            };
+        }
         inner.delta_count = snap.delta_count;
         inner.tip = snap.tip;
         inner.maintenance = snap.maintenance;
@@ -1327,8 +1377,8 @@ impl RaftStateMachine<C> for ShardStateMachine {
             .iter()
             .map(|e| e.perspective_seq)
             .collect();
-        // The dedup-window caps are local-policy knobs not in consensus state
-        // — re-read from env so a deploy-time change takes effect on restart.
+        // The dedup-window caps are fixed (#373 item 1), the same on every
+        // replica.
         inner.dedup_window_entries = dedup_window_entries();
         inner.dedup_window_ms = dedup_window_ms();
         // Restore deltas, offloading inline content to the store if available.
@@ -2188,6 +2238,49 @@ mod tests {
     /// an alarm (counter increment), NOT silently dropped. With a tiny
     /// window-entries cap of 3, four ascending seqs evict the oldest; a fifth
     /// intent issued at the just-evicted log-index is refused.
+    /// #373 item 1: two replicas applying the same entries must reach the
+    /// same dedup window, whatever their wall clocks read. Before, the
+    /// time cap ran on each replica's apply-time clock, so a replica that
+    /// applied later evicted more and refused intents the other applied.
+    #[test]
+    fn the_dedup_window_does_not_depend_on_the_apply_clock() {
+        let mk = |n: u128| {
+            ShardSmInner::new_with_bounds(
+                ShardId(uuid::Uuid::from_u128(0xD373_0000 + n)),
+                OrgId(uuid::Uuid::from_u128(0xdef)),
+                1_000,
+                50,
+            )
+        };
+        let (mut fast, mut slow) = (mk(1), mk(2));
+        let tenant = org(1);
+        let cmds: Vec<LogCommand> = (1..=2u64)
+            .map(|i| {
+                let mut cmd = mk_incorporate(tenant, hlc(1_000 + i, 0, 1));
+                if let LogCommand::IncorporateIntent {
+                    ref mut hashed_key, ..
+                } = cmd
+                {
+                    hashed_key[0] = u8::try_from(i).unwrap_or(0xff);
+                }
+                cmd
+            })
+            .collect();
+        let _ = fast.apply_command(&cmds[0], 1);
+        let _ = fast.apply_command(&cmds[1], 2);
+        let _ = slow.apply_command(&cmds[0], 1);
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let _ = slow.apply_command(&cmds[1], 2);
+        assert_eq!(
+            fast.ancient_cutoff_log_index, slow.ancient_cutoff_log_index,
+            "replicas diverged on the ancient cutoff"
+        );
+        assert_eq!(
+            fast.recent_incorporated.len(),
+            slow.recent_incorporated.len()
+        );
+    }
+
     #[test]
     fn ancient_cutoff_refuses() {
         // Unique shard id so the per-shard Prometheus counter doesn't
@@ -2667,6 +2760,64 @@ mod tests {
     /// CANONICAL `derive_inline_key(hashed_key, sequence)` key — the
     /// #213 fix (it previously wrote at the plain hashed_key, which no
     /// reader ever derives).
+    /// #373 item 2: a follower installed from a snapshot must hold the
+    /// shard's range, lifecycle state and config. Before, the snapshot
+    /// carried none of them and the follower kept its defaults.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn snapshot_install_carries_range_state_and_config() {
+        let mut a = fresh_inner();
+        let range_start = [0x10u8; 32];
+        let range_end = [0x80u8; 32];
+        let _ = a.apply_command(
+            &LogCommand::UpdateShardRange {
+                range_start,
+                range_end,
+            },
+            1,
+        );
+        let _ = a.apply_command(
+            &LogCommand::SetShardState {
+                state: crate::shard::ShardState::Splitting.as_u8(),
+            },
+            2,
+        );
+        let _ = a.apply_command(
+            &LogCommand::SetShardConfig {
+                max_delta_count: 7,
+                max_byte_size: 8,
+                inline_threshold_bytes: 9,
+                inline_floor_bytes: 10,
+                inline_ceiling_bytes: 11,
+            },
+            3,
+        );
+        let expected_config = a.config.clone();
+        let mut sm_a = ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(a)));
+        let snapshot = sm_a.build_snapshot().await.expect("build_snapshot");
+
+        let mut sm_b = ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(fresh_inner())));
+        sm_b.install_snapshot(&snapshot.meta, snapshot.snapshot)
+            .await
+            .expect("install_snapshot");
+        let b = sm_b.inner.lock().await;
+        assert_eq!((b.range_start, b.range_end), (range_start, range_end));
+        assert_eq!(b.state, crate::shard::ShardState::Splitting);
+        assert_eq!(b.config, expected_config);
+    }
+
+    /// An image written before #373 (no topology section) still installs.
+    #[test]
+    fn a_snapshot_without_a_topology_section_still_decodes() {
+        let snap = ShardSnapshot {
+            tip: 5,
+            ..ShardSnapshot::default()
+        };
+        let bytes = postcard::to_stdvec(&snap).unwrap();
+        let (decoded, topo) = decode_snapshot(&bytes).unwrap();
+        assert_eq!(decoded.tip, 5);
+        assert!(topo.is_none());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn snapshot_postcard_round_trip_installs_inline_at_derived_key() {
         let (mut inner_a, store_a) = inner_with_store();
