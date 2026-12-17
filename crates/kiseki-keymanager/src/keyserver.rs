@@ -31,7 +31,7 @@ use kiseki_proto::v1::key_manager_service_server::KeyManagerServiceServer;
 use kiseki_proto::v1::tenant_key_store_service_server::TenantKeyStoreServiceServer;
 use kiseki_transport::config::TlsConfig;
 use kiseki_transport::roles::{cluster_role_id, ROLE_KEYSERVER};
-use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
+use tonic::transport::Server;
 
 use crate::grpc::KeyManagerGrpc;
 use crate::node_identity::{select_node_identity, NodeIdentityInputs};
@@ -268,6 +268,12 @@ pub async fn run(
         ROLE_KEYSERVER,
     )
     .map_err(|e| KeyserverError::Tls(e.to_string()))?;
+    // The gRPC listener checks the same CRL (I-Auth1, GH #339). tonic's
+    // `ServerTlsConfig` takes no CRL, so until now `KISEKI_CRL_PATH`
+    // reached the key-group Raft listener but not this one, which hands
+    // out tenant KEKs.
+    let grpc_server = TlsConfig::server_config_with_crl(&ca, &cert, &key, crl.as_deref())
+        .map_err(|e| KeyserverError::Tls(e.to_string()))?;
     let tls = KeyGroupTls {
         client: Arc::new(client),
         server: Arc::new(server),
@@ -292,19 +298,24 @@ pub async fn run(
     let tenants = Arc::new(tenants);
     tracing::info!(grpc = %config.grpc_addr, "keyserver: holding the current epoch; serving");
 
-    let grpc_tls = ServerTlsConfig::new()
-        .identity(Identity::from_pem(&cert, &key))
-        .client_ca_root(Certificate::from_pem(&ca));
+    let grpc_listener = tokio::net::TcpListener::bind(config.grpc_addr)
+        .await
+        .map_err(|e| KeyserverError::Serve(format!("bind {}: {e}", config.grpc_addr)))?;
     let result = Server::builder()
-        .tls_config(grpc_tls)
-        .map_err(|e| KeyserverError::Tls(e.to_string()))?
         .add_service(KeyManagerServiceServer::new(KeyManagerGrpc::delivering(
             Arc::clone(&store),
         )))
         .add_service(TenantKeyStoreServiceServer::new(TenantKeyStoreGrpc::new(
             Arc::clone(&tenants),
         )))
-        .serve_with_shutdown(config.grpc_addr, shutdown)
+        .serve_with_incoming_shutdown(
+            kiseki_transport::grpc_tls::incoming(
+                grpc_listener,
+                &Arc::new(grpc_server),
+                "keyserver",
+            ),
+            shutdown,
+        )
         .await
         .map_err(|e| KeyserverError::Serve(e.to_string()));
 

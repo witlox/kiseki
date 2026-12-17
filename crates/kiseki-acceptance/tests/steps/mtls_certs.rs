@@ -257,6 +257,14 @@ impl MtlsCerts {
         params
             .subject_alt_names
             .push(rcgen::SanType::URI(san_uri.clone().try_into().unwrap()));
+        // A tenant SAN too, so the native TCP-framed listener, which
+        // closes a session whose certificate names no tenant, reaches the
+        // revocation question rather than refusing both certificates.
+        params.subject_alt_names.push(rcgen::SanType::URI(
+            "spiffe://kiseki/tenant/00000000-0000-0000-0000-000000000001"
+                .try_into()
+                .unwrap(),
+        ));
         let key = KeyPair::generate().unwrap();
         let cert = params
             .signed_by(&key, &*self.ca_issuer.lock().unwrap())

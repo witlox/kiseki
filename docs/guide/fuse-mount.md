@@ -194,7 +194,9 @@ Writable shared `mmap` and POSIX ACLs are out of scope by design
 
 Specified: the client would pick the fastest transport automatically
 (libfabric/CXI, then RDMA verbs, then TCP+TLS). Today `kiseki-client
-mount` always uses the native TCP-framed binding over plaintext TCP. The
+mount` always uses the native TCP-framed binding over plaintext TCP, so it
+cannot mount a cluster that has TLS configured (that listener requires
+mTLS). The
 server side has a binding selector (`KISEKI_NATIVE_TRANSPORT={grpc|tcp|ibverbs|libfabric|auto}`)
 that decides which native listeners the server spawns. It does not
 change what the mount dials.

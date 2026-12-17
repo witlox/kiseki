@@ -1,10 +1,11 @@
 //! TLS for the tonic gRPC listeners, terminated by rustls (GH #339).
 //!
 //! tonic's `ServerTlsConfig` takes a CA, a certificate and a key, but no
-//! CRL, so the data-path and advisory gRPC listeners could not check
-//! revocation. Here the TLS session is accepted by a `tokio_rustls`
+//! CRL, so the data-path and advisory gRPC listeners, and the keyserver's,
+//! could not check revocation. Here the TLS session is accepted by a `tokio_rustls`
 //! acceptor built from the same `rustls::ServerConfig` as the other
-//! listeners (`runtime.rs::listener_tls`, which loads the CRL), and the
+//! listeners (`kiseki-server`'s `runtime.rs::listener_tls`, or the
+//! keyserver's role-checking config, each of which loads the CRL), and the
 //! accepted streams are handed to `serve_with_incoming_shutdown`.
 //!
 //! tonic implements `Connected` for `tokio_rustls::server::TlsStream<TcpStream>`,
@@ -24,7 +25,7 @@ use tokio_stream::wrappers::ReceiverStream;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The stream of accepted TLS sessions for `serve_with_incoming_shutdown`.
-pub(crate) type TlsIncoming = ReceiverStream<Result<TlsStream<TcpStream>, std::io::Error>>;
+pub type TlsIncoming = ReceiverStream<Result<TlsStream<TcpStream>, std::io::Error>>;
 
 /// Accept TCP connections on `listener` and yield the ones whose TLS
 /// handshake succeeds under `config`. ALPN is set to `h2`. Handshakes run
@@ -33,7 +34,7 @@ pub(crate) type TlsIncoming = ReceiverStream<Result<TlsStream<TcpStream>, std::i
 /// the CRL revokes) is logged and dropped; it is never yielded, so it
 /// never reaches a handler. The loop ends when the server drops the
 /// stream.
-pub(crate) fn incoming(
+pub fn incoming(
     listener: TcpListener,
     config: &Arc<rustls::ServerConfig>,
     what: &'static str,
