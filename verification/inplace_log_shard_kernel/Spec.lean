@@ -1,6 +1,6 @@
 /-
   Declarative whole-crate Profile v1 specification (`lean-miri`-bridged `CrateTheorem`)
-  for `crates/kiseki-log/src/shard_kernel.rs` (4/4 bodies):
+  for `crates/kiseki-log/src/shard_kernel.rs` (5/5 bodies):
   1. `shard_code_accepts_writes` (`I-O6` / `F-O6` / `ADR-033` / `ADR-034`):
      Maintenance (`6`), Election (`1`), QuorumLost (`2`), and Retiring (`5`) reject writes;
      writes accepted iff state code ∈ `{0 (Healthy), 3 (Splitting), 4 (Merging)}`.
@@ -11,6 +11,8 @@
   4. `is_consumer_stalled` (`I-L4`):
      Consumer at `consumer_pos` is stalled iff `consumer_pos + threshold_behind < max_pos`
      in exact unbounded natural-number arithmetic (no underflow when `consumer_pos >= max_pos`).
+  5. `intent_quorum_met` (`I-CS1`, `I-L2`): `durable` copies ack iff they reach
+     `min_acks` and a strict majority of the shard's `voters`.
 -/
 module
 prelude
@@ -27,6 +29,7 @@ def idAcceptsWrites : String := "rust-path-v1::shard_code_accepts_writes"
 def idIsBusy : String := "rust-path-v1::shard_code_is_busy"
 def idGcEligible : String := "rust-path-v1::is_delta_gc_eligible"
 def idStalled : String := "rust-path-v1::is_consumer_stalled"
+def idIntentQuorum : String := "rust-path-v1::intent_quorum_met"
 
 def SatisfiesIO6 (code : Nat) (accepts : Bool) : Prop :=
   (code = 6 → accepts = false) ∧
@@ -42,6 +45,15 @@ def SatisfiesIL4AndIA4 (seq wmNfs wmS3 wmAudit : Nat) (eligible : Bool) : Prop :
 
 def SatisfiesIL4Stalled (consumerPos maxPos thresholdBehind : Nat) (stalled : Bool) : Prop :=
   stalled = true ↔ consumerPos + thresholdBehind < maxPos
+
+def SatisfiesICS1IntentQuorum (durable minAcks voters : Nat) (met : Bool) : Prop :=
+  met = true ↔ (minAcks ≤ durable ∧ (voters ≤ durable ∨ voters - durable < durable))
+
+/-- Non-vacuity: 2 of 3 voters ack, 1 of 3 does not even with `min_acks = 1`. -/
+theorem intent_quorum_nonvacuous :
+    SatisfiesICS1IntentQuorum 2 2 3 true ∧ SatisfiesICS1IntentQuorum 1 1 3 false := by
+  dsimp only [SatisfiesICS1IntentQuorum]
+  exact ⟨by decide, by decide⟩
 
 /-- Non-vacuity witness across all 4 shard/watermark predicates. -/
 theorem shard_kernel_nonvacuous :
@@ -143,11 +155,29 @@ noncomputable def ConsumerStalledContract (p : Program) : Prop :=
           SatisfiesPost ep q (fun out => out = .returned ⟨.bool stalled, ⟨[]⟩⟩)
       | _ => False
 
+noncomputable def IntentQuorumContract (p : Program) : Prop :=
+  ∃ (defId : DefId) (body : Body),
+    Trusted.MirSemantics.getElem? p.bodies defId = some body ∧
+    body.identity = idIntentQuorum ∧
+    ∀ (args : List Val),
+      ValidEntryArgs body args →
+      match args with
+      | [.scalar sD, .scalar sM, .scalar sV] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody p defId
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ met : Bool,
+          SatisfiesICS1IntentQuorum sD.bits.toNat sM.bits.toNat sV.bits.toNat met ∧
+          Behavior ep q (.returned ⟨.bool met, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.bool met, ⟨[]⟩⟩)
+      | _ => False
+
 noncomputable def property (p : Program) : Prop :=
   ShardAcceptsWritesContract p ∧
   ShardIsBusyContract p ∧
   WatermarkGcContract p ∧
-  ConsumerStalledContract p
+  ConsumerStalledContract p ∧
+  IntentQuorumContract p
 
 noncomputable def specs : Specs := ⟨fun _ _ => True, property⟩
 

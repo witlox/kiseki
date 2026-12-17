@@ -424,6 +424,7 @@ REPLAY_DECLS=(
   Kiseki.Theorem.BridgeClientCacheKernel.bridge_I_CC12
   Kiseki.Theorem.BridgeKeyEpochDedupKernel.bridge_I_K10
   Kiseki.Theorem.BridgeKeyEpochDedupKernel.bridge_I_K6
+  Kiseki.Theorem.BridgeLogShardKernel.bridge_I_CS1_kernel
   Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_K1
   Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_L7
   Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_K2
