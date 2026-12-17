@@ -2,7 +2,7 @@
 
 This directory contains Kiseki's machine-checked formal verification suite combining:
 
-1. **24 In-Place Rust MIR Verification Units** built with Google's [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`), capturing compiled MIR directly from **153 live production functions** under `crates/` and replaying total-correctness proofs inside a standalone, sandboxed Lean 4.35.0 kernel (`linux_bwrap`, ExecSeal Tier 1) with **zero duplicated `.rs` files** in `verification/`.
+1. **24 In-Place Rust MIR Verification Units** built with Google's [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`), capturing compiled MIR directly from **159 live production functions** under `crates/` and replaying total-correctness proofs inside a standalone, sandboxed Lean 4.35.0 kernel (`linux_bwrap`, ExecSeal Tier 1) with **zero duplicated `.rs` files** in `verification/`.
 2. **10 Mechanized Lean 4 Protocol Modules** (`verification/protocols/`) proving **81 replayed theorems**: decoupled ack and durability, chunk refcount convergence, hydrator compaction-gap safety, shard drain, slab tiering, key/envelope separation, native-gateway semantics, advisory isolation, boot order and the composition overlay. All are independently replayed through `leanexport` + `nanoda_bin`. Four modules were retired on 2026-12-15 by the Phase 23b bridge review: `BlockJournalCrash`, `TierQuotaAccounting`, `DeviceInventoryBudgets` and `AuditOrderingAndAvailability`.
 3. **The mechanized theorem** (`verification/theorem/`, Phase 23 of `specs/implementation/enforcement-parity.md`). It contains:
    - `specs/theorem.md`'s abstract model and failure model;
@@ -21,7 +21,7 @@ This directory contains Kiseki's machine-checked formal verification suite combi
 
    `lemma-index.py` checks `theorem.md` §5 against the derivation's signatures.
 
-   **54 bridge theorems** are replayed too (`Bridge*.lean`). Forty-three map one protocol module each into the abstract model and prove an abstract lemma from that module's own theorems. Eleven, in five `Bridge*Kernel.lean` files (Phase 24 step 2), do the same for Anneal units. They restate a unit's predicates, and `verify.sh` has Lean check each restatement equal by `rfl` to the definition in the unit's own `Spec.lean`, compiled from the file Anneal proves the Rust against (`kernel-bridge-sync.py`'s byte comparison is only `make`'s fast pre-check). From those predicates they prove, conditionally: `I_V4`, `I_CS2`, `I_A2`, `I_K9`, `I_C2`, `I_C2b`, `I_T1`, `I_K15` and `I_CC12` whole, plus `I_A1`'s append-only conjunct and three of `I_L4`'s five. `specs/architecture/enforcement-map.md`'s lemma-obligations table records the hypotheses each bridge takes. All ten protocol modules are bridged, and four more were retired. (N) is derived from its lemmas symbolically. (P) is stated and not proved. See `specs/theorem.md` §8.
+   **60 bridge theorems** are replayed too (`Bridge*.lean`). Forty-three map one protocol module each into the abstract model and prove an abstract lemma from that module's own theorems. Seventeen, in seven `Bridge*Kernel.lean` files (Phase 24 step 2 and Phase 25), do the same for Anneal units. They restate a unit's predicates, and `verify.sh` has Lean check each restatement equal by `rfl` to the definition in the unit's own `Spec.lean`, compiled from the file Anneal proves the Rust against (`kernel-bridge-sync.py`'s byte comparison is only `make`'s fast pre-check). From those predicates they prove, conditionally: `I_V4`, `I_CS2`, `I_A2`, `I_K9`, `I_C2`, `I_C2b`, `I_T1`, `I_K15`, `I_CC12`, `I_K10`, `I_K6`, `I_L5` and `I_X3` whole, `I_C2` a second time from the log unit, `I_CS1` given its POSIX conjunct, plus `I_A1`'s append-only conjunct and three of `I_L4`'s five. `specs/architecture/enforcement-map.md`'s lemma-obligations table records the hypotheses each bridge takes. All ten protocol modules are bridged, and four more were retired. (N) is derived from its lemmas symbolically. (P) is stated and not proved. See `specs/theorem.md` §8.
 
 **Coverage, re-measured 2026-12-15 after Phase 23c.** `python3 verification/invariant-attribution.py --coverage` gives two figures:
 
@@ -43,11 +43,11 @@ Read that number for exactly what it measures: an invariant is "named" when a `.
 
 ## 1. In-Place Rust MIR Units (`verification/inplace_*/`)
 
-All 24 in-place Anneal units (153 live production callable functions) pass standalone Lean 4 kernel replay (`[6/6]`) with **`0 sorry`**, **`taint_reasons: []`**, and only Lean's standard propositional extensionality axiom (`[propext]`).
+All 24 in-place Anneal units (159 live production callable functions) pass standalone Lean 4 kernel replay (`[6/6]`) with **`0 sorry`**, **`taint_reasons: []`**, and only Lean's standard propositional extensionality axiom (`[propext]`).
 
 > **Reachability caveat.** A receipt proves a theorem about a captured function
 > body. It says nothing about whether production code ever *calls* that body, so
-> the 153 figure is the size of the proven set, **not of the protected surface**.
+> the 159 figure is the size of the proven set, **not of the protected surface**.
 >
 > Of the 145 `pub fn` items across the 21 `*_kernel.rs` modules, **119 are
 > referenced from workspace `src/`** and 26 have no caller anywhere
@@ -71,7 +71,7 @@ All 24 in-place Anneal units (153 live production callable functions) pass stand
 > collapses by name, binaries are not modelled), so the list contains false
 > positives and must be read by hand.
 >
-> Treat "153 verified functions" as a statement about proofs, and this section
+> Treat "159 verified functions" as a statement about proofs, and this section
 > as the statement about coverage.
 
 > **What the invariant column is, and is not.** The **Invariants & ADRs
@@ -105,7 +105,7 @@ All 24 in-place Anneal units (153 live production callable functions) pass stand
 | 12 | `inplace_shard_topology_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-control/src/shard_topology_kernel.rs` (6 fns) | **`I-L10`**, **`I-L11`**, **`I-L12`**, **`I-SF4`**, **`ADR-030`**, **`ADR-033`**: Initial shard formula `max(min(multiplier × N, shard_cap), shard_floor)` (ADR-033 §1; defaults `multiplier = 3`, `shard_cap = 64`, `shard_floor = 3` — `shard_topology.rs:38-42`), integer ratio floor, fewest-leaders / lowest-`NodeId` tie-break, `[start, end)` key routing with closed tail, `[2h, 24h]` default backoff clamp | `crate_verified` |
 | 13 | `inplace_split_merge_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-log/src/split_merge_kernel.rs` (7 fns) | **`I-L6`**, **`I-L8`**, **`I-L11`**, **`I-L13`**, **`I-L14`**, **`I-O2`**, **`I-O5`**, **`I-SF6`**, **`ADR-033`**, **`ADR-034`**: 3D shard ceiling split trigger, unpruned replay gate, cross-shard `EXDEV`, `< 25%`-on-every-dimension merge admission with post-merge ratio floor, HLC tie-break order. ADR-034's 24 h `merge_interval` is **not** a term in `can_merge_adjacent_shards` — the dwell is a caller obligation | `crate_verified` |
 | 14 | `inplace_tenant_policy_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-control/src/tenant_policy_kernel.rs` (9 fns) | **`I-T1`**, **`I-T2`**, **`I-T4`**, **`I-Auth4`**, **`I-K5`**, **`I-K9`**, **`I-K14`**, **`I-K15`**, **`I-C2`**, **`I-C2b`**, **`I-CS2`**: 128-bit tenant isolation, `AccessRequest` lifecycle & expiry, hierarchical quota, compliance staleness floor & compression veto, `[5, 300]`s crypto-shred cache TTL window, retention-hold GC veto | `crate_verified` |
-| 15 | `inplace_key_epoch_dedup_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-crypto/src/key_epoch_dedup_kernel.rs` (7 fns) | **`I-K5`**, **`I-K6`**, **`I-K10`**, **`I-K16`**, **`I-K17`**, **`I-K20`**, **`I-X2`**, **`ADR-011`**, **`ADR-028`**: Rotation epoch window, strictly monotonic rotation, atomic DEK re-wrap switch, crypto-shred compliance gate, dedup policy admission, circuit breaker | `crate_verified` |
+| 15 | `inplace_key_epoch_dedup_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-crypto/src/key_epoch_dedup_kernel.rs` (9 fns) | **`I-K5`**, **`I-K6`**, **`I-K10`**, **`I-K16`**, **`I-K17`**, **`I-K20`**, **`I-X2`**, **`ADR-011`**, **`ADR-028`**: Rotation epoch window, strictly monotonic rotation, atomic DEK re-wrap switch, crypto-shred compliance gate, dedup policy admission, circuit breaker | `crate_verified` |
 | 16 | `inplace_view_pin_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-view/src/view_pin_kernel.rs` (6 fns) | **`I-V4`**, **`I-CS2`**, **`I-K9`**, **`I-L4`**, **`ADR-040`** (Phase 24 step 2 dropped the three earlier view claims, which the kernel does not support; see `theorem/BridgeViewPinKernel.lean`): Positive MVCC pin TTL clamp, expiry & sequence protection, bounded-staleness read window, monotonic view watermark & `Building -> Ready` transition | `crate_verified` |
 | 17 | `inplace_audit_policy_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-audit/src/audit_policy_kernel.rs` (6 fns) | **`I-A1`**, **`I-A2`**, **`I-A4`**, **`I-A5`**, **`ADR-009`**, **`ADR-015`** (Phase 24 step 2 dropped the cluster-admin view claim, which the kernel does not support; see `theorem/BridgeAuditPolicyKernel.lean`): Strictly monotonic audit sequence, coherent tenant export filter, cluster-admin tenant anonymization, audit GC consumer watermark & safety-valve gap marker | `crate_verified` |
 | 18 | `inplace_advisory_telemetry_budget_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-advisory/src/telemetry_budget_kernel.rs` (8 fns) | **`I-WA5`**, **`I-WA7`**, **`I-WA8`**, **`I-WA15`**, **`I-WA16`**, **`I-WA17`**, **`ADR-020/021`**: `k >= 5` anonymity floor (`MIN_K_ANONYMITY_FLOOR = 5`), covert-channel payload/delay bucketing, batched audit flush, hint payload & token-bucket rate caps | `crate_verified` |
