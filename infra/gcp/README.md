@@ -9,13 +9,23 @@ controller at the right benchmark suite.
 
 | Profile     | Purpose                            | Storage                                        | Clients                                         | Tier_1 | Suite                       | ~$/hr   |
 |-------------|-------------------------------------|------------------------------------------------|-------------------------------------------------|--------|-----------------------------|---------|
-| `default`   | Broad coverage (release regression) | 6 × c3-standard-22, 4 × local NVMe (1.5 TB)    | 3 × c3-standard-22, 200 GB PD-SSD cache         | 50 Gbps  | `perf-suite.sh`             | ~$13–18 |
-| `transport` | NIC + protocol ceiling              | 3 × c3-standard-88, 8 × local NVMe (3 TB)      | 3 × c3-standard-44                              | 100 Gbps | `perf-suite-transport.sh`   | ~$22–30 |
-| `gpu`       | ML training scenario                | 3 × c3-standard-44, 4 × local NVMe (1.5 TB)    | 2 × a2-highgpu-1g (1 × A100), 1 TB PD-SSD cache | mixed¹   | `perf-suite-gpu.sh`         | ~$15–22 |
+| `default`   | Broad coverage (release regression) | 6 × c3-standard-22, 4 × local NVMe (1.5 TB)    | 3 × c3-standard-22, 200 GB PD-SSD cache         | no²      | `perf-suite.sh`             | ~$13–18 |
+| `transport` | Protocol overhead; bulk writes are disk-bound | 3 × c3-standard-88, 16 × local NVMe (6 TB) | 3 × c3-standard-44                         | 100 Gbps | `perf-suite-transport.sh`   | ~$22–30 |
+| `gpu`       | ML training scenario                | 3 × c3-standard-44, 8 × local NVMe (3 TB)      | 2 × a2-highgpu-1g (1 × A100), 1 TB PD-SSD cache | mixed¹   | `perf-suite-gpu.sh`         | ~$15–22 |
 
 ¹ Storage is Tier_1 50 Gbps; a2-highgpu-1g (12 vCPU) is below the Tier_1
 floor and gets standard ~24 Gbps egress, which is fine for A100 single-GPU
 clients.
+
+² `perf-cluster.tf` sets `storage_tier_1 = false` and `client_tier_1 =
+false` for `default` (c3-standard-22 is below the Tier_1 floor); its
+comment gives 23 Gbps per node. This row said 50 Gbps Tier_1 until
+2026-12-17.
+
+On every profile the Raft log and `KISEKI_DATA_DIR` live on the storage
+VM's 50 GB `pd-ssd` boot disk (`/var/lib/kiseki`, `scripts/setup-raw-storage.sh`),
+not on Local SSD — Google's formula gives that disk 7,500 IOPS and
+264 MiB/s.
 
 All profiles use `nvidia` device class on raw local NVMe (no PD-Standard /
 HDD), so per-tier replication is consistent. EC-4+2 is only reachable on
@@ -74,10 +84,20 @@ Tests in order:
 
 `perf-suite-transport.sh` is single-axis: take `iperf3 -P 4` between each
 pair of hosts as the wire ceiling, then run kiseki's S3 + pNFS paths over
-the same wire and report the percentage we keep. Disks are deliberately
-faster than the NIC (8 × local NVMe per c3-standard-88 ≈ 32 GB/s aggregate
-read vs the 12.5 GB/s 100 Gbps Tier_1 ceiling), so anything we cap below
-iperf3 is gateway/grpc overhead, not I/O.
+the same wire and report the percentage we keep.
+
+**The disks are slower than the NIC, so bulk writes measure the disks,
+not the protocol.** Until 2026-12-17 this section said the opposite (8 ×
+local NVMe at ≈ 32 GB/s). The terraform gives each c3-standard-88-lssd
+16 Local SSD partitions (`perf-cluster.tf:127`: 10 chunk, 4 small, 2
+meta). Google's generic Local SSD table puts 16 disks at **6,240 MiB/s
+read and 3,120 MiB/s write per VM** (fetched 2026-12-17; not a
+C3-specific figure), against the 12.5 GB/s Tier_1 NIC. With R3 on three
+nodes every byte is written on every node, so aggregate bulk PUT is
+bounded near one VM's write budget, ~2–3.3 GB/s (derived, not measured).
+A PUT result below iperf3 is therefore not evidence of gateway/gRPC
+overhead. GET can still approach the wire: each node reads its own copy.
+See `docs/performance/theoretical-ceiling.md` §3.1.
 
 Tests:
 1. iperf3 baseline (30 s, 4 streams) — every "% of wire" later refers here

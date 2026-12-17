@@ -10,6 +10,17 @@ being answered from two numbers — `intent_fan_inner` 12.0 ms and
 `composition_record` 13.5 ms — that do not mean what the escalation
 says they mean.
 
+> **Correction, 2026-12-17.** The 6-node "11.5 GB/s" ceiling used in
+> §5–6 and §9 is `23 Gbps × 6 / 1.5` — the NIC alone. The `default`
+> chunk pool is 2 of the 4 Local SSDs per VM (`perf-cluster.tf:105-112`);
+> at Google's generic 4-disk write figure (1,400 MiB/s per VM), EC 4+2
+> bounds aggregate bulk PUT near **2.9 GB/s**, at most 5.9 GB/s with the
+> whole VM budget (DERIVED). The tables below are left as recorded; read
+> their 6-node columns as an upper bound the disks do not reach. See
+> [`docs/performance/theoretical-ceiling.md`](../../docs/performance/theoretical-ceiling.md)
+> §3.2 and
+> [`specs/escalations/2026-12-17-throughput-ceiling-deliberate-costs.md`](../escalations/2026-12-17-throughput-ceiling-deliberate-costs.md) §2.
+
 ## 1. The correction: the two binders are one binder
 
 [`2026-08-27-write-path-to-half-read.md`](../escalations/2026-08-27-write-path-to-half-read.md)
