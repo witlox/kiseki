@@ -1,14 +1,21 @@
 diff --git a/crates/kiseki-log/src/intent_fan_coalescer.rs b/crates/kiseki-log/src/intent_fan_coalescer.rs
-index 7356d251..a20ef745 100644
+index 1b20097..ba7a703 100644
 --- a/crates/kiseki-log/src/intent_fan_coalescer.rs
 +++ b/crates/kiseki-log/src/intent_fan_coalescer.rs
-@@ -511,7 +511,8 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
-         "intent fan coalescer: quorum shortfall — refusing to ack",
-     );
-     for ack in acks {
--        let _ = ack.send(Err(LogError::QuorumLost(cfg.shard_id)));
-+        // MUTANT (I-CS1): the intent quorum shortfall acks anyway.
-+        let _ = ack.send(Ok(()));
-     }
- }
- 
+@@ -323,13 +323,9 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
+     let (peers, leader_id) = (cfg.resolver)();
+     let voters = peers.len() + 1;
+     let as_u64 = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+-    let quorum_met = |durable: usize| {
+-        crate::shard_kernel::intent_quorum_met(
+-            as_u64(durable),
+-            as_u64(cfg.min_acks),
+-            as_u64(voters),
+-        )
+-    };
++    // MUTANT (I-CS1): the kernel's decision is ignored; every flush acks.
++    let _ = (as_u64, crate::shard_kernel::intent_quorum_met);
++    let quorum_met = |_durable: usize| true;
+     // The count the kernel accepts, for sizing the fan only; every ack
+     // decision below is `quorum_met`.
+     let required = cfg.min_acks.max(voters / 2 + 1);
