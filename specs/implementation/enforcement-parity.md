@@ -6289,3 +6289,32 @@ D26a–f, D27a–d, D28a–c, D29a–d.
 - Not done in step 2: item 4 (split rollback and admission) is next;
   items 5 and 7 are not in the 28a plan and stay open on #374.
 - Checks: `make` passed (2813 + 122). No BDD or Tier 2 run.
+
+### Phase 28a step 2 (item 4) and step 3: split admission; #373 items 1, 2, 4 (2026-12-17)
+
+- #374 item 4, `c84d313a` and `18507de6`:
+  - new kernel `split_admits` (body 8 of `inplace_log_shard_kernel`;
+    `[propext]`, 0 sorry): a split starts only on a Healthy shard;
+  - both stores call it through `ShardState::admit_split`;
+  - a failed Raft-path split restores the source's state and range.
+    The rollback has no fault-injection test.
+  - I-L17 stays UNBUILT: the map change is still not atomic (#338).
+- #373, `ded2fda7`, each with a test that is red without the fix:
+  - item 1: the log SM's dedup window uses the intents' committer HLC
+    and fixed caps, not the apply-time wall clock or per-node env;
+  - item 2: log snapshots carry range, state and config, appended
+    after the postcard image so old and new images both decode;
+  - item 4: `RotateTenantKek` admits only the next epoch of a known
+    tenant, by the verified `next_rotated_epoch`. A refused rotation
+    answers `RotationRefused`.
+- Not done:
+  - #373 item 3 (the control SM writes wall-clock times in apply):
+    the two fields have no production reader, and the fix needs a
+    leader-proposed time in the command, a wire change. Item 5 is
+    latent. Both stay open on #373.
+  - #374 items 5 and 7 stay open.
+- Figures: 160 live verified functions (one added), kernel coverage
+  126/152.
+- Checks: `make verify-lean` passed (152 declarations, 0 sorryAx,
+  24/24 receipts); `make` passed (2819 + 122). No BDD or Tier 2 run.
+
