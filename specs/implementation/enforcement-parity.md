@@ -6272,3 +6272,20 @@ D26a–f, D27a–d, D28a–c, D29a–d.
 - Phase 26 stops here, with steps 6–8 waiting on D26a–f. Steps 1–2 landed
   (escalation kernel fixed, I-K15 ENFORCED), and steps 3–4 were recorded.
   Next is Phase 28a.
+
+### Phase 28a steps 1–2: #344 closed; #374 items 1, 2, 3, 6 fixed (2026-12-17)
+
+- Step 1: #344 closed. Its fix, `12d353b2`, is on `main`. Known limit:
+  no test pins the order.
+- Step 2, `a88f4db3`. Each item has a unit test that was red before:
+  - item 2: the hydrator counts as halted only once the durable halt
+    write succeeds, and retries on the next poll otherwise;
+  - item 3: `hydrator_stalled` is 1 while any shard is stalled or
+    halted (`CompositionMetrics::set_shard_stalled`);
+  - item 1: a failed multipart create reopens the upload; the gateway
+    retires a completed upload (`retire_multipart`);
+  - item 6: `repair_one_chunk` errors on a chunk it did not restore;
+    TriggerScrub records a panicked scrub as Failed.
+- Not done in step 2: item 4 (split rollback and admission) is next;
+  items 5 and 7 are not in the 28a plan and stay open on #374.
+- Checks: `make` passed (2813 + 122). No BDD or Tier 2 run.
