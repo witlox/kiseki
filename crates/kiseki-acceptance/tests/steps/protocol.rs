@@ -2227,7 +2227,7 @@ async fn given_view_watermark(w: &mut KisekiWorld, view_name: String, watermark:
     let vid = w.ensure_view(&view_name);
     w.legacy
         .view_store
-        .advance_watermark(vid, SequenceNumber(watermark), 1000)
+        .advance_watermark(vid, SequenceNumber(watermark), Some(1000))
         .unwrap();
 }
 

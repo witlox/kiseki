@@ -142,7 +142,20 @@ impl<'a, L: LogOps + ?Sized, V: ViewOps, H: DeltaHandler> TrackedStreamProcessor
             let watermark = view.watermark;
 
             // Track the minimum max_seq across shards for consistent prefix.
+            // Each shard's position folds in with `min`. Before, both match
+            // arms kept the running value, so the view advanced to the
+            // first shard's position even when a later shard was behind,
+            // and a shard whose read failed was skipped rather than
+            // holding the view back (I-V2).
             let mut min_max_seq: Option<SequenceNumber> = None;
+            let mut fold = |seq: SequenceNumber| {
+                min_max_seq = Some(min_max_seq.map_or(seq, |m| m.min(seq)));
+            };
+            // Whether every source shard was read to its tip, and the
+            // highest position any of them reached. The view is caught up
+            // only if both hold and the minimum equals that highest.
+            let mut all_at_tip = true;
+            let mut highest = watermark;
 
             for shard_id in source_shards {
                 let from = SequenceNumber(watermark.0 + 1);
@@ -153,12 +166,15 @@ impl<'a, L: LogOps + ?Sized, V: ViewOps, H: DeltaHandler> TrackedStreamProcessor
                     .read_deltas(ReadDeltasRequest { shard_id, from, to })
                     .await
                 else {
+                    // An unreadable shard holds the view where it is.
+                    fold(watermark);
+                    all_at_tip = false;
                     continue;
                 };
 
                 if deltas.is_empty() {
                     // No new deltas on this shard — don't advance past watermark.
-                    min_max_seq = Some(watermark);
+                    fold(watermark);
                     continue;
                 }
 
@@ -172,20 +188,161 @@ impl<'a, L: LogOps + ?Sized, V: ViewOps, H: DeltaHandler> TrackedStreamProcessor
                     .unwrap_or(watermark);
 
                 total += deltas.len() as u64;
+                // A full window may stop short of the tip.
+                if max_seq >= to {
+                    all_at_tip = false;
+                }
+                highest = highest.max(max_seq);
 
                 // For multi-shard: advance to the minimum across shards.
-                min_max_seq = Some(match min_max_seq {
-                    Some(current) if current < max_seq => current,
-                    Some(current) => current,
-                    None => max_seq,
-                });
+                fold(max_seq);
             }
 
             if let Some(advance_to) = min_max_seq {
-                let _ = self.views.advance_watermark(view_id, advance_to, now_ms);
+                let caught_up = all_at_tip && advance_to >= highest;
+                let _ =
+                    self.views
+                        .advance_watermark(view_id, advance_to, caught_up.then_some(now_ms));
             }
         }
 
         total
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::descriptor::{ConsistencyModel, ProtocolSemantics, ViewDescriptor};
+    use crate::view::ViewStore;
+    use kiseki_common::ids::{NodeId, OrgId, ShardId, ViewId};
+    use kiseki_log::shard::ShardConfig;
+    use kiseki_log::store::MemShardStore;
+    use kiseki_log::traits::AppendDeltaRequest;
+
+    fn append(log: &MemShardStore, shard: ShardId, tenant: OrgId, key: u8) {
+        let req = AppendDeltaRequest {
+            shard_id: shard,
+            tenant_id: tenant,
+            operation: kiseki_log::OperationType::Create,
+            timestamp: kiseki_common::time::DeltaTimestamp {
+                hlc: kiseki_common::time::HybridLogicalClock {
+                    physical_ms: 1000,
+                    logical: 0,
+                    node_id: NodeId(1),
+                },
+                wall: kiseki_common::time::WallTime {
+                    millis_since_epoch: 1000,
+                    timezone: "UTC".into(),
+                },
+                quality: kiseki_common::time::ClockQuality::Ntp,
+            },
+            hashed_key: [key; 32],
+            chunk_refs: vec![],
+            payload: vec![0xab; 16],
+            has_inline_data: false,
+        };
+        futures_lite_block_on(log.append_delta(req)).unwrap();
+    }
+
+    fn futures_lite_block_on<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    fn one_shard_view(log: &MemShardStore, n: u8) -> (ViewStore, ViewId) {
+        let tenant = OrgId(uuid::Uuid::from_u128(100));
+        let a = ShardId(uuid::Uuid::from_u128(1));
+        log.create_shard(a, tenant, NodeId(1), ShardConfig::default());
+        for k in 0..n {
+            append(log, a, tenant, k);
+        }
+        let view_id = ViewId(uuid::Uuid::from_u128(301));
+        let mut views = ViewStore::new();
+        views
+            .create_view(ViewDescriptor {
+                view_id,
+                tenant_id: tenant,
+                source_shards: vec![a],
+                protocol: ProtocolSemantics::Posix,
+                consistency: ConsistencyModel::ReadYourWrites,
+                discardable: true,
+                version: 1,
+            })
+            .unwrap();
+        (views, view_id)
+    }
+
+    /// I-CS2 (`bridge_I_CS2`'s `hserve`): the freshness stamp is a time at
+    /// which the view had consumed its shard to the tip. With 1,200 deltas
+    /// the first poll reads a full window of 1,000 and is still behind, so
+    /// the stamp must not move; the second poll reaches the tip and
+    /// stamps. Before, the first poll stamped too.
+    #[test]
+    fn a_view_behind_its_shard_is_not_stamped_fresh() {
+        let log = MemShardStore::new();
+        let (mut views, view_id) = one_shard_view(&log, 0);
+        let tenant = OrgId(uuid::Uuid::from_u128(100));
+        let a = ShardId(uuid::Uuid::from_u128(1));
+        for k in 0..1200u32 {
+            append(&log, a, tenant, u8::try_from(k % 251).unwrap());
+        }
+        let mut sp = TrackedStreamProcessor::new(&log, &mut views);
+        sp.track(view_id);
+        futures_lite_block_on(sp.poll(5_000));
+        let v = views.get_view(view_id).unwrap();
+        assert_eq!(v.watermark, SequenceNumber(1000), "first window");
+        assert_eq!(
+            v.last_advanced_ms, 0,
+            "stamped fresh while 200 deltas behind"
+        );
+
+        let mut sp = TrackedStreamProcessor::new(&log, &mut views);
+        sp.track(view_id);
+        futures_lite_block_on(sp.poll(9_000));
+        let v = views.get_view(view_id).unwrap();
+        assert_eq!(v.watermark, SequenceNumber(1200));
+        assert_eq!(v.last_advanced_ms, 9_000, "caught up, so stamped");
+    }
+
+    /// I-V2: a view over two shards advances only as far as the shard
+    /// that is behind. Shard A holds 3 deltas and shard B 1, so the view
+    /// stops at 1. Before, it took the first shard's position, 3.
+    #[test]
+    fn a_multi_shard_view_advances_to_the_slowest_shard() {
+        let tenant = OrgId(uuid::Uuid::from_u128(100));
+        let a = ShardId(uuid::Uuid::from_u128(1));
+        let b = ShardId(uuid::Uuid::from_u128(2));
+        let log = MemShardStore::new();
+        for shard in [a, b] {
+            log.create_shard(shard, tenant, NodeId(1), ShardConfig::default());
+        }
+        for k in 0..3 {
+            append(&log, a, tenant, k);
+        }
+        append(&log, b, tenant, 9);
+
+        let view_id = ViewId(uuid::Uuid::from_u128(300));
+        let mut views = ViewStore::new();
+        views
+            .create_view(ViewDescriptor {
+                view_id,
+                tenant_id: tenant,
+                source_shards: vec![a, b],
+                protocol: ProtocolSemantics::Posix,
+                consistency: ConsistencyModel::ReadYourWrites,
+                discardable: true,
+                version: 1,
+            })
+            .unwrap();
+        let mut sp = TrackedStreamProcessor::new(&log, &mut views);
+        sp.track(view_id);
+        futures_lite_block_on(sp.poll(1000));
+        assert_eq!(
+            views.get_view(view_id).unwrap().watermark,
+            SequenceNumber(1)
+        );
     }
 }
