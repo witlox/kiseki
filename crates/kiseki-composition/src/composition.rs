@@ -1954,6 +1954,19 @@ impl CompositionStore {
         self.multiparts.lock().get(upload_id).map(|(_, ns)| *ns)
     }
 
+    /// Drop a finalized upload once its completion has gone through
+    /// (#374 item 1: the multipart map was never pruned). An upload in
+    /// any other state is left alone.
+    pub fn retire_multipart(&self, upload_id: &str) {
+        let mut multiparts = self.multiparts.lock();
+        if multiparts
+            .get(upload_id)
+            .is_some_and(|(u, _)| u.state == crate::multipart::MultipartState::Finalized)
+        {
+            multiparts.remove(upload_id);
+        }
+    }
+
     /// Return a snapshot of the parts uploaded for a multipart
     /// upload. Returns an empty Vec if the upload doesn't exist.
     /// Used by `complete_multipart` to build the `new_chunks` list
@@ -2323,8 +2336,18 @@ impl CompositionOps for CompositionStore {
             (chunks, lens, size, *ns_id)
         };
 
-        // Create the composition now that it's visible (I-L5).
-        self.create_with_lens(ns_id, chunks, chunk_plaintext_lens, size)
+        // Create the composition now that it's visible (I-L5). The upload
+        // was claimed (Finalized) above so a concurrent abort or complete
+        // cannot race the create; if the create fails it reopens (#374
+        // item 1). On success it stays until the caller, which still
+        // reads its parts, retires it (`retire_multipart`).
+        let created = self.create_with_lens(ns_id, chunks, chunk_plaintext_lens, size);
+        if created.is_err() {
+            if let Some((upload, _)) = self.multiparts.lock().get_mut(upload_id) {
+                upload.reopen();
+            }
+        }
+        created
     }
 }
 
@@ -2553,6 +2576,65 @@ mod tests {
         let comp = store.get(comp_id).unwrap_or_else(|_| unreachable!());
         assert_eq!(comp.chunks.len(), 2);
         assert_eq!(comp.size, 1024);
+    }
+
+    /// #374 item 1: a finalize whose create fails must not leave the
+    /// upload stuck `Finalized` with no composition. It returns to
+    /// `InProgress` (retry or abort both work), and a successful
+    /// completion retires the upload id.
+    #[test]
+    fn a_failed_finalize_reopens_the_upload_and_success_retires_it() {
+        let store = setup();
+        let upload_id = store
+            .start_multipart(test_ns())
+            .unwrap_or_else(|_| unreachable!());
+        {
+            let mut multiparts = store.multiparts.lock();
+            if let Some((upload, _)) = multiparts.get_mut(&upload_id) {
+                upload.add_part(crate::multipart::MultipartPart {
+                    part_number: 1,
+                    chunk_id: ChunkId([0x03; 32]),
+                    wrapped_secret: Vec::new(),
+                    size: 512,
+                    was_new: true,
+                });
+            }
+        }
+
+        let mut ro = store.namespace(test_ns()).unwrap_or_else(|| unreachable!());
+        ro.read_only = true;
+        store.add_namespace(ro.clone());
+        assert!(
+            store.finalize_multipart(&upload_id).is_err(),
+            "create into a read-only namespace fails"
+        );
+        let state = store
+            .multiparts
+            .lock()
+            .get(&upload_id)
+            .map(|(u, _)| u.state);
+        assert_eq!(
+            state,
+            Some(crate::multipart::MultipartState::InProgress),
+            "a failed finalize must reopen the upload"
+        );
+
+        ro.read_only = false;
+        store.add_namespace(ro);
+        let comp_id = store
+            .finalize_multipart(&upload_id)
+            .unwrap_or_else(|_| unreachable!());
+        assert!(store.get(comp_id).is_ok());
+        assert_eq!(
+            store.multipart_parts(&upload_id).len(),
+            1,
+            "the caller still reads the parts after finalize"
+        );
+        store.retire_multipart(&upload_id);
+        assert!(
+            store.multipart_namespace(&upload_id).is_none(),
+            "a completed upload id is retired"
+        );
     }
 
     #[test]

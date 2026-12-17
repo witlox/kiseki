@@ -1659,15 +1659,27 @@ impl StorageAdminService for StorageAdminGrpc {
                 let t_clone = Arc::clone(t);
                 let scrub_handle = Arc::clone(scrub).trigger_now();
                 tokio::spawn(async move {
-                    let report = scrub_handle.await.unwrap_or_default();
-                    let detail = format!(
-                        "orphan_deleted={} repaired={} critical={} lost={}",
-                        report.orphan.deleted,
-                        report.under_replication.repaired,
-                        report.under_replication.critical,
-                        report.under_replication.lost,
-                    );
-                    t_clone.update_state(&id, RepairState::Succeeded, Some(detail));
+                    // #374 item 6: a panicked or cancelled scrub is a
+                    // failure, not a pass with zero counts.
+                    match scrub_handle.await {
+                        Ok(report) => {
+                            let detail = format!(
+                                "orphan_deleted={} repaired={} critical={} lost={}",
+                                report.orphan.deleted,
+                                report.under_replication.repaired,
+                                report.under_replication.critical,
+                                report.under_replication.lost,
+                            );
+                            t_clone.update_state(&id, RepairState::Succeeded, Some(detail));
+                        }
+                        Err(e) => {
+                            t_clone.update_state(
+                                &id,
+                                RepairState::Failed,
+                                Some(format!("scrub task did not complete: {e}")),
+                            );
+                        }
+                    }
                 });
             } else {
                 // No tracker — fire-and-forget the scrub. The
@@ -1726,7 +1738,7 @@ impl StorageAdminService for StorageAdminGrpc {
             let outcome = if already_healthy {
                 "already healthy — no fragments missing"
             } else {
-                "repair triggered — see scrub scheduler logs"
+                "repaired"
             };
             if let Some(t) = self.repair_tracker.as_ref() {
                 t.update_state(&repair_id, RepairState::Succeeded, Some(outcome.to_owned()));

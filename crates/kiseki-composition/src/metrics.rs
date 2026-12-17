@@ -87,6 +87,10 @@ pub struct CompositionMetrics {
     /// Latches on alarm — operator must wipe the metadata directory
     /// + restart to clear.
     pub hydrator_stalled: IntGauge,
+    /// Shards currently stalled or halted. `hydrator_stalled` is 1 while
+    /// this is non-empty (#374 item 3: one shard clearing must not mask
+    /// another's stall).
+    stalled_shards: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<uuid::Uuid>>>,
     /// Backend `commit()` / `persist()` failures (out-of-space,
     /// fsync error, etc.).
     pub store_commit_errors_total: IntCounter,
@@ -149,7 +153,7 @@ impl CompositionMetrics {
 
         let hydrator_stalled = IntGauge::new(
             "kiseki_composition_hydrator_stalled",
-            "1 when the hydrator is halted; 0 otherwise. Latches; operator clears.",
+            "1 while any shard's hydrator is stalled or halted; 0 otherwise.",
         )?;
         registry.register(Box::new(hydrator_stalled.clone()))?;
 
@@ -181,6 +185,7 @@ impl CompositionMetrics {
             hydrator_last_applied_seq,
             hydrator_skip_total,
             hydrator_stalled,
+            stalled_shards: std::sync::Arc::default(),
             store_commit_errors_total,
             store_commits_total,
             decode_errors_total,
@@ -188,8 +193,38 @@ impl CompositionMetrics {
     }
 }
 
+impl CompositionMetrics {
+    /// Record whether `shard` is stalled or halted. The node-level
+    /// `kiseki_composition_hydrator_stalled` gauge is 1 while any shard is.
+    pub fn set_shard_stalled(&self, shard: kiseki_common::ids::ShardId, stalled: bool) {
+        let mut set = self
+            .stalled_shards
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if stalled {
+            set.insert(shard.0);
+        } else {
+            set.remove(&shard.0);
+        }
+        self.hydrator_stalled.set(i64::from(!set.is_empty()));
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_shard_clearing_does_not_mask_another_stall() {
+        let m = CompositionMetrics::register(&prometheus::Registry::new()).unwrap();
+        let a = kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1));
+        let b = kiseki_common::ids::ShardId(uuid::Uuid::from_u128(2));
+        m.set_shard_stalled(a, true);
+        m.set_shard_stalled(b, true);
+        m.set_shard_stalled(a, false);
+        assert_eq!(m.hydrator_stalled.get(), 1, "shard b is still stalled");
+        m.set_shard_stalled(b, false);
+        assert_eq!(m.hydrator_stalled.get(), 0);
+    }
+
     use super::*;
 
     #[test]
