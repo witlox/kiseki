@@ -25,7 +25,7 @@ use tonic::transport::{Certificate, Channel, ClientTlsConfig, Identity};
 use tonic::Code;
 
 mod common;
-use common::{member_cert, role_cert, test_ca, TestCa};
+use common::{crl_pem, member_cert, role_cert, role_cert_with_serial, test_ca, TestCa};
 
 const BIN: &str = env!("CARGO_BIN_EXE_kiseki-keyserver");
 
@@ -246,6 +246,55 @@ async fn keyserver_delivers_keys_to_storage_nodes_only_over_mtls() {
     assert_eq!(current_epoch(&mut node).await, 2, "epochs lost on restart");
     let again = node.fetch_master_key(fetch(1)).await.unwrap().into_inner();
     assert_eq!(again.key_material, key1, "epoch 1's key changed on restart");
+}
+
+/// I-Auth1 (GH #339): the keyserver's gRPC listener, which delivers the
+/// master key, checks `KISEKI_CRL_PATH`. Before, tonic's own TLS config
+/// took no CRL, so the CRL reached the key-group Raft listener only and a
+/// revoked storage-node certificate could still fetch the key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keyserver_grpc_refuses_a_storage_node_certificate_its_crl_revokes() {
+    const REVOKED: u64 = 4242;
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let ca = test_ca("kiseki test cluster CA");
+    let (cert, key) = member_cert(&ca, "ks-1");
+    let mut env = tls_env(dir.path(), &ca, &cert, &key);
+    let crl = dir.path().join("revoked.crl.pem");
+    std::fs::write(&crl, crl_pem(&ca, &[REVOKED])).unwrap();
+    env.push(("KISEKI_CRL_PATH".into(), crl.display().to_string()));
+    let port = free_port();
+    let _ks = spawn(&dir.path().join("data"), port, &env);
+
+    // The unrevoked storage node is served, so the listener is up and
+    // the refusal below is about revocation.
+    let mut node = node_client(&ca, port).await;
+    let k = node.fetch_master_key(fetch(1)).await.unwrap().into_inner();
+    assert_eq!(k.key_material.len(), 32, "no key material delivered");
+
+    let (rcert, rkey) = role_cert_with_serial(&ca, "node-2", ROLE_FABRIC, REVOKED);
+    let tls = ClientTlsConfig::new()
+        .ca_certificate(Certificate::from_pem(&ca.pem))
+        .identity(Identity::from_pem(rcert, rkey))
+        .domain_name("localhost");
+    let endpoint = Channel::from_shared(format!("https://127.0.0.1:{port}"))
+        .unwrap()
+        .tls_config(tls)
+        .unwrap()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(5));
+    for attempt in 0..3 {
+        if let Ok(ch) = endpoint.connect().await {
+            let r = KeyManagerServiceClient::new(ch)
+                .fetch_master_key(fetch(1))
+                .await;
+            assert!(
+                r.is_err(),
+                "I-Auth1: attempt {attempt}: the keyserver delivered the master key to a \
+                 certificate its CRL revokes"
+            );
+        }
+    }
 }
 
 fn exits_nonzero(mut ks: Keyserver, why: &str) {

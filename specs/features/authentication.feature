@@ -26,9 +26,10 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
   # instead of serving plaintext. Until GH #339 the CRL path was parsed
   # and never read, and the S3, NFS and fabric listeners each fell back
   # to plaintext when their TLS config failed. Covered here: the start-up
-  # check, the S3 listener and the two gRPC listeners (data path and
-  # advisory). Not covered here: NFS over TLS and the fabric TCP-framed
-  # listener (it also checks the peer's SAN role).
+  # check, the S3 listener, the two gRPC listeners (data path and
+  # advisory), the advisory TCP stream and the native TCP-framed binding.
+  # Not covered here: NFS over TLS and the fabric TCP-framed listener (it
+  # also checks the peer's SAN role).
   @integration @lemma:I-Auth1
   Scenario: A node told to check revocation does not start without its CRL (I-Auth1)
     Given cluster mTLS material whose revocation list path does not exist
@@ -45,6 +46,10 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     And a data-path gRPC request over TLS with an unrevoked certificate is answered
     And an advisory gRPC request over TLS with the revoked certificate is refused
     And an advisory gRPC request over TLS with an unrevoked certificate is answered
+    And an advisory stream request over TLS with the revoked certificate is refused
+    And an advisory stream request over TLS with an unrevoked certificate is answered
+    And a native TCP-framed request over TLS with the revoked certificate is refused
+    And a native TCP-framed request over TLS with an unrevoked certificate is answered
 
   # The Raft port carries the control plane, every shard group and the
   # intent/watermark aux channels (ADR-041). Until GH #339 it was
