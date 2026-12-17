@@ -22,6 +22,19 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
     When a client S3 PUTs an inline-size and a chunk-size object carrying a plaintext marker
     Then after the server stops, no file under its data dir contains the marker
 
+  # I-L7, falsified at the device (#340). Delta payloads carry object
+  # names; an object is written under a name carrying a marker, and after
+  # a graceful stop no byte under the data dir may contain it. The scan
+  # requires the object to have reached disk. FAILS today (2026-12-17): the
+  # name is in plaintext in the composition store's journal
+  # (`composition-meta/*.jnl`), not in the delta log, which is sealed. Kept
+  # as the failing test until D26e is decided (escalation
+  # 2026-12-17-composition-store-holds-names-in-plaintext).
+  @integration @lemma:I-L7 @deferred-feature
+  Scenario: No object name reaches a device unsealed (I-L7)
+    When a client S3 PUTs an object whose name carries a marker
+    Then after the server stops, no file under its data dir contains the object name
+
   # I-K2, falsified on the wire. A dedicated 3-node cluster with plaintext
   # transport routes every Raft and fabric hop through a recording
   # forwarder; the same marker objects are written to node-1. The step

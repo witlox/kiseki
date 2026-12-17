@@ -1283,6 +1283,58 @@ async fn then_no_marker_on_device(w: &mut KisekiWorld) {
     );
 }
 
+// === I-L7: delta payloads on a device are sealed (#340) ===
+
+/// An object name no other byte on disk carries by chance. Delta payloads
+/// hold object names, so a payload persisted unsealed carries it.
+const IL7_NAME_MARKER: &str = "kiseki-il7-object-name-marker-5e0c1d7a";
+
+#[when("a client S3 PUTs an object whose name carries a marker")]
+async fn when_put_named_marker(w: &mut KisekiWorld) {
+    w.ensure_server().await.expect("ensure_server");
+    let url = w.server().s3_url(&format!("default/{IL7_NAME_MARKER}.bin"));
+    let resp = w
+        .server()
+        .http
+        .put(&url)
+        .body(ik1_large_body())
+        .send()
+        .await
+        .expect("HTTP PUT failed");
+    assert!(resp.status().is_success(), "S3 PUT: {}", resp.status());
+}
+
+#[then("after the server stops, no file under its data dir contains the object name")]
+async fn then_no_name_on_device(w: &mut KisekiWorld) {
+    w.server_mut().stop();
+    let mut stack = vec![w.server().data_dir().to_path_buf()];
+    let mut total = 0u64;
+    let mut hits = Vec::new();
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read_dir") {
+            let entry = entry.expect("dir entry");
+            let kind = entry.file_type().expect("file type");
+            if kind.is_dir() {
+                stack.push(entry.path());
+            } else if kind.is_file() {
+                let (n, found) = ik1_scan_file(&entry.path(), IL7_NAME_MARKER.as_bytes());
+                total += n;
+                if found {
+                    hits.push(entry.path());
+                }
+            }
+        }
+    }
+    assert!(
+        total >= IK1_LARGE_LEN as u64,
+        "the data dir holds {total} bytes, less than the object: nothing reached disk"
+    );
+    assert!(
+        hits.is_empty(),
+        "I-L7: an object name reached a device unsealed, in {hits:?}"
+    );
+}
+
 // === I-K4: the master key alone opens nothing (GH #332) ===
 
 const IK4_KEY: &str = "default/ik4-object.bin";

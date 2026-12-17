@@ -6193,7 +6193,7 @@ Exit: I-Auth1 and the (A) rows at least WIRED, each with a
 
 26 (steps 1–5 first) → 28a → 29 step 1 → 27 → 29 step 2 → 28b. The owed
 decisions are collected here so the owner can answer them together:
-D26a–d, D27a–d, D28a–c, D29a–d.
+D26a–e, D27a–d, D28a–c, D29a–d.
 
 ### Phase 26 step 1: shred-compliance kernel fixed (2026-12-17)
 
@@ -6225,3 +6225,19 @@ D26a–d, D27a–d, D28a–c, D29a–d.
 - Added a keyserver client `shred_tenant_keys`, used by the scenario. The
   operator path (#363) is not wired to it.
 - Gate: 28 UNBUILT, 8 WIRED, 9 ENFORCED.
+
+### Phase 26 step 3: I-L7 found broken elsewhere; D26e owed (2026-12-17)
+
+- #340's premise is stale: delta payloads are sealed. The new scenario
+  shows the object name in plaintext in `composition-meta/0.jnl`. The
+  hydrator opens each payload and the composition store persists names
+  in the clear. D12 declassifies only their length, so this falsifies
+  I-L7.
+- **D26e** (architect) is owed: seal composition-store values per tenant;
+  key lookups by a keyed hash and seal names; or amend I-L7's scope (needs
+  an analyst G-entry). See escalation
+  `2026-12-17-composition-store-holds-names-in-plaintext.md`.
+- The scenario is kept as the failing test (`@deferred-feature`). I-L7
+  stays UNBUILT.
+- Also recorded there: the log gRPC `AppendDelta` stores unchecked
+  payloads.
