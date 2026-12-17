@@ -100,7 +100,7 @@ jobs:
         # `always()` -- the logs are only interesting when the step above
         # failed, and a failed `run` would otherwise skip this.
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: slow-bdd-server-logs
           path: ${{ runner.temp }}/kiseki-harness-logs
