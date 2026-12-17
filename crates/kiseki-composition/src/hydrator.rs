@@ -1893,6 +1893,101 @@ mod tests {
         }
     }
 
+    /// #371, reproduced at unit level. A namespace that reached a follower
+    /// only through its `NamespaceCreate` delta is gone after a restart
+    /// (ADR-040 §D11 keeps namespaces in memory), while `last_applied`
+    /// persisted past that delta. The next `Create` into the namespace is
+    /// then a transient skip forever: the hydrator stalls.
+    ///
+    /// **Pins the defect** so the suite stays green while the fix waits on
+    /// D28b (persist namespaces in the hydration batch; drop the lookup
+    /// from `stage_create`; or refuse `CreateBucket` when provisioning
+    /// fails). The fix makes this test fail: invert it then.
+    #[tokio::test]
+    async fn a_delta_only_namespace_is_lost_on_restart_and_stalls_the_hydrator_371() {
+        let base = std::env::var_os("TMPDIR").map_or_else(std::env::temp_dir, Into::into);
+        let dir = tempfile::tempdir_in(base).unwrap();
+        let shard = ShardId(uuid::Uuid::from_u128(1));
+        let tenant = OrgId(uuid::Uuid::from_u128(1));
+        let ns_fallback = NamespaceId(uuid::Uuid::from_u128(0x371));
+        let defaults = fresh_store_with_default_ns().list_namespaces();
+        let open = |path: &std::path::Path| {
+            let store = CompositionStore::with_storage(Box::new(
+                crate::persistent::FjallStorage::open(path).unwrap(),
+            ));
+            for ns in &defaults {
+                store.add_namespace(ns.clone());
+            }
+            Arc::new(store)
+        };
+
+        let mut ns_delta = build_delta_at_seq(
+            1,
+            crate::composition::encode_namespace_create_payload(&Namespace {
+                id: ns_fallback,
+                ..defaults[0].clone()
+            }),
+        );
+        ns_delta.header.operation = OperationType::NamespaceCreate;
+        let log = |deltas: Vec<Delta>, tip: u64| GapInjectingLog {
+            deltas: std::sync::Mutex::new(deltas),
+            tip: kiseki_common::ids::SequenceNumber(tip),
+            earliest_visible: kiseki_common::ids::SequenceNumber(0),
+            shard_id: shard,
+            tenant_id: tenant,
+        };
+
+        {
+            let store = open(dir.path());
+            let mut h = CompositionHydrator::new(Arc::clone(&store), shard);
+            let first = vec![
+                ns_delta.clone(),
+                build_delta_at_seq(
+                    2,
+                    enc_create(CompositionId(uuid::Uuid::from_u128(21)), ns_fallback, 1),
+                ),
+            ];
+            assert_eq!(
+                h.poll(&log(first, 2)).await,
+                2,
+                "before the restart both apply"
+            );
+        }
+
+        // Restart: same storage, namespaces rebuilt from the defaults only.
+        let store = open(dir.path());
+        let mut h = CompositionHydrator::new(Arc::clone(&store), shard);
+        let after = vec![
+            ns_delta,
+            build_delta_at_seq(
+                2,
+                enc_create(CompositionId(uuid::Uuid::from_u128(21)), ns_fallback, 1),
+            ),
+            build_delta_at_seq(
+                3,
+                enc_create(CompositionId(uuid::Uuid::from_u128(31)), ns_fallback, 1),
+            ),
+        ];
+        let l = log(after, 3);
+        for _ in 0..3 {
+            let _ = h.poll(&l).await;
+        }
+        let last = store.with_storage_locked(|s| s.last_applied_seq(shard).unwrap());
+        assert_eq!(
+            last.0, 2,
+            "#371 pinned: the hydrator must be stuck before seq 3 (if it advanced, #371 is fixed: invert this test)"
+        );
+        assert!(
+            store.namespace(ns_fallback).is_none(),
+            "#371 pinned: the namespace was lost"
+        );
+        let stuck = store.with_storage_locked(|s| s.stuck_state(shard).unwrap());
+        assert!(
+            matches!(stuck, Some((seq, retries)) if seq.0 == 3 && retries >= 1),
+            "#371 pinned: stuck retrying seq 3, got {stuck:?}"
+        );
+    }
+
     /// Storage whose durable halt write fails while `fail_halt` is set.
     struct HaltWriteFails {
         inner: crate::persistent::MemoryStorage,

@@ -1075,6 +1075,12 @@ impl OpenRaftLogStore {
             .map_or(0, openraft::LogId::index)
     }
 
+    /// Stop this member's Raft group, releasing its log store. Used to
+    /// restart a shard in-process (#372's restart test).
+    pub async fn shutdown(self) {
+        let _ = self.raft.shutdown().await;
+    }
+
     /// Check whether the shard is in maintenance mode.
     pub async fn is_maintenance(&self) -> bool {
         let inner = self.state.lock().await;

@@ -221,14 +221,26 @@ async fn follower_joins_late_and_catches_up() {
 
     node1.initialize_membership(&peers).await.unwrap();
 
-    // Wait for leader election with 2 nodes.
-    tokio::time::sleep(Duration::from_secs(4)).await;
-
-    // Write data before node 3 joins.
-    for i in 0u8..3 {
-        node1.append_delta(make_append_req(i)).await.unwrap();
+    // Write data before node 3 joins, through whichever node leads. A
+    // fixed 4 s wait and writes through node 1 failed in CI (PR #382:
+    // `Unavailable`) when the election had not settled on node 1.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let leader = loop {
+        if node1.append_delta(make_append_req(0)).await.is_ok() {
+            break &node1;
+        }
+        if node2.append_delta(make_append_req(0)).await.is_ok() {
+            break &node2;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no leader accepted a write within 20 s"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    for i in 1u8..3 {
+        leader.append_delta(make_append_req(i)).await.unwrap();
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
 
     // Now node 3 joins late.
     let node3 = OpenRaftLogStore::new(3, test_shard(), test_tenant(), &peers, None, None)
@@ -236,11 +248,13 @@ async fn follower_joins_late_and_catches_up() {
         .unwrap();
     let _rpc3 = spawn_listener_with_shard(format!("127.0.0.1:{}", ports[2]), &node3);
 
-    // Wait for node 3 to catch up.
-    tokio::time::sleep(Duration::from_secs(3)).await;
-
-    // Node 3 should have all 3 deltas.
-    let tip3 = node3.current_tip().await;
+    // Node 3 should catch up to all 3 deltas.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut tip3 = node3.current_tip().await;
+    while tip3 != SequenceNumber(3) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tip3 = node3.current_tip().await;
+    }
     assert_eq!(
         tip3,
         SequenceNumber(3),
