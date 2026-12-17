@@ -6357,3 +6357,8 @@ D26a–f, D27a–d, D28a–e, D29a–f.
   - **I-NG23.** The native server has no audit handle.
   - **I-NG7, partly.** The native SAN interceptor's boundary refusals go
     to `NullAuditSink`.
+  - **I-WA8.** The advisory service never identifies the calling tenant
+    (I-WA3 unbuilt), so lifecycle events have no tenant shard to go to.
+  - **I-NG23.** The lease events' shape waits on I-NG7's, and so on D29b.
+  - Step 2 stops here. The remaining (A) classes each need something
+    built first, or an owed decision (D29a, D29b).
