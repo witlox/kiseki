@@ -70,6 +70,56 @@ pub struct TuningParams {
     pub raft_snapshot_interval: u32,
 }
 
+impl TuningParams {
+    /// The parameters that differ between `self` (old) and `new`, as
+    /// `(name, old, new)`, in declaration order. Names are the proto
+    /// field names.
+    #[must_use]
+    pub fn changes_to(&self, new: &Self) -> Vec<(&'static str, u32, u32)> {
+        [
+            (
+                "compaction_rate_mb_s",
+                self.compaction_rate_mb_s,
+                new.compaction_rate_mb_s,
+            ),
+            ("gc_interval_s", self.gc_interval_s, new.gc_interval_s),
+            (
+                "rebalance_rate_mb_s",
+                self.rebalance_rate_mb_s,
+                new.rebalance_rate_mb_s,
+            ),
+            (
+                "scrub_interval_h",
+                self.scrub_interval_h,
+                new.scrub_interval_h,
+            ),
+            (
+                "max_concurrent_repairs",
+                self.max_concurrent_repairs,
+                new.max_concurrent_repairs,
+            ),
+            (
+                "stream_proc_poll_ms",
+                self.stream_proc_poll_ms,
+                new.stream_proc_poll_ms,
+            ),
+            (
+                "inline_threshold_bytes",
+                self.inline_threshold_bytes,
+                new.inline_threshold_bytes,
+            ),
+            (
+                "raft_snapshot_interval",
+                self.raft_snapshot_interval,
+                new.raft_snapshot_interval,
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, old, new)| old != new)
+        .collect()
+    }
+}
+
 impl Default for TuningParams {
     /// ADR-025 §"Cluster-wide tuning" defaults — matched 1:1 with
     /// the proto comments so a fresh cluster boots into the
@@ -276,18 +326,22 @@ impl TuningStore {
     /// `Status::invalid_argument` from [`TuningParams::validate`]
     /// without touching backing state — partial updates can't
     /// happen because [`TuningParams`] is replaced atomically.
-    pub async fn set(&self, params: TuningParams) -> Result<(), Status> {
+    ///
+    /// Returns the params it replaced, read under the same write lock, so
+    /// an audit record of the change names the value actually overwritten
+    /// (I-A6).
+    pub async fn set(&self, params: TuningParams) -> Result<TuningParams, Status> {
         params.validate()?;
         self.persistence
             .persist(&params)
             .map_err(|e| Status::internal(format!("tuning: persist failed: {e}")))?;
         let mut g = self.inner.write().await;
-        *g = params;
+        let old = std::mem::replace(&mut *g, params);
         // Broadcast best-effort — receivers can lag without
         // blocking the writer (watch::Sender::send only errors when
         // there are no receivers, which is fine for tuning).
         let _ = self.tx.send(params);
-        Ok(())
+        Ok(old)
     }
 
     /// Hand a subscriber a fresh `watch::Receiver`. Subsystems use

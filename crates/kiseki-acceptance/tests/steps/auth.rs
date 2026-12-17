@@ -947,3 +947,107 @@ async fn then_raft_refuses_tenant_cert(w: &mut KisekiWorld) {
         "I-Auth1: the Raft port accepted a tenant certificate, so any tenant can speak Raft"
     );
 }
+
+// --- ADR-025 authorization and I-A6 tuning audit --------------------------
+
+/// A `StorageAdminService` client on node-1's data-path port over mTLS,
+/// presenting `cert`/`key`.
+async fn storage_admin_tls(
+    w: &KisekiWorld,
+    cert: &str,
+    key: &str,
+) -> kiseki_proto::v1::storage_admin_service_client::StorageAdminServiceClient<
+    tonic::transport::Channel,
+> {
+    use tonic::transport::{Certificate, Channel, ClientTlsConfig, Identity};
+    let certs = w.auth1_certs.as_ref().expect("no certs");
+    let guard = w.cluster.cluster_guard.as_ref().expect("no cluster");
+    let port = guard.node(1).ports.grpc_data;
+    let tls = ClientTlsConfig::new()
+        .ca_certificate(Certificate::from_pem(certs.ca_pem_text()))
+        .identity(Identity::from_pem(cert, key))
+        .domain_name("localhost");
+    let ch = Channel::from_shared(format!("https://127.0.0.1:{port}"))
+        .unwrap()
+        .tls_config(tls)
+        .unwrap()
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .connect()
+        .await
+        .expect("mTLS connect to the data-path port");
+    kiseki_proto::v1::storage_admin_service_client::StorageAdminServiceClient::new(ch)
+}
+
+#[given("a 1-node mTLS cluster started for this scenario")]
+async fn given_fresh_1_node_mtls(w: &mut KisekiWorld) {
+    let certs = std::sync::Arc::new(crate::steps::mtls_certs::MtlsCerts::generate(&[1]));
+    let cluster = crate::steps::cluster_harness::ClusterHarness::start_mtls_with(
+        1,
+        std::sync::Arc::clone(&certs),
+        Vec::new(),
+    )
+    .await
+    .expect("start the 1-node mTLS cluster");
+    w.auth1_certs = Some(certs);
+    let arc = std::sync::Arc::new(tokio::sync::Mutex::new(cluster));
+    w.cluster.cluster_guard = Some(arc.lock_owned().await);
+}
+
+#[then("SetTuningParams with a tenant certificate is refused as PERMISSION_DENIED")]
+async fn then_tenant_cannot_tune(w: &mut KisekiWorld) {
+    let tenant = w
+        .auth1_certs
+        .as_ref()
+        .expect("no certs")
+        .mint_kiseki_tenant_cert("00000000-0000-0000-0000-000000000001");
+    let mut c = storage_admin_tls(w, &tenant.cert_pem, &tenant.key_pem).await;
+    let mut p = kiseki_proto::v1::TuningParams::default();
+    p.gc_interval_s = 900;
+    let r = c
+        .set_tuning_params(kiseki_proto::v1::SetTuningParamsRequest { params: Some(p) })
+        .await;
+    assert_eq!(
+        r.as_ref().map_err(tonic::Status::code).err(),
+        Some(tonic::Code::PermissionDenied),
+        "ADR-025 / I-T4: a tenant certificate reached StorageAdminService: {r:?}"
+    );
+}
+
+#[when(regex = r#"^cluster admin "([^"]+)" raises gc_interval_s by (\d+) over mTLS$"#)]
+async fn when_admin_tunes(w: &mut KisekiWorld, cn: String, by: u32) {
+    let admin = w
+        .auth1_certs
+        .as_ref()
+        .expect("no certs")
+        .mint_admin_cert(&cn);
+    let mut c = storage_admin_tls(w, &admin.cert_pem, &admin.key_pem).await;
+    let mut p = c
+        .get_tuning_params(kiseki_proto::v1::GetTuningParamsRequest {})
+        .await
+        .expect("an admin certificate reads tuning")
+        .into_inner();
+    let old = p.gc_interval_s;
+    p.gc_interval_s = old + by;
+    c.set_tuning_params(kiseki_proto::v1::SetTuningParamsRequest { params: Some(p) })
+        .await
+        .expect("an admin certificate sets tuning");
+    w.cluster.name_index_state.insert(
+        "ia6-expected".into(),
+        format!("SetTuningParams gc_interval_s: {old} -> {}", old + by),
+    );
+}
+
+#[then(regex = r#"^node-1's audit log records that change by "([^"]+)"$"#)]
+async fn then_tuning_audited(w: &mut KisekiWorld, actor: String) {
+    let expected = w.cluster.name_index_state["ia6-expected"].clone();
+    let guard = w.cluster.cluster_guard.as_ref().expect("no cluster");
+    let events = crate::steps::multi_node_admin::audit_events_on_node(guard.node(1)).await;
+    let hit = events.iter().any(|e| {
+        e.get("description").and_then(serde_json::Value::as_str) == Some(expected.as_str())
+            && e.get("actor").and_then(serde_json::Value::as_str) == Some(actor.as_str())
+    });
+    assert!(
+        hit,
+        "I-A6: no audit event `{expected}` by `{actor}` on node-1. Events: {events:?}"
+    );
+}

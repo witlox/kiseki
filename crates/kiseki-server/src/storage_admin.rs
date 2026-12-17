@@ -246,6 +246,34 @@ impl StorageAdminGrpc {
         self
     }
 
+    /// Record a change to one tuning parameter (I-A6): name, old value,
+    /// new value and admin identity. The timestamp is filled by
+    /// `AuditOps::append` (ADR-057 §4).
+    fn audit_tuning_change(&self, admin: &str, name: &str, old: u32, new: u32) {
+        let Some(audit) = self.audit.as_ref() else {
+            return;
+        };
+        audit.append(kiseki_audit::event::AuditEvent {
+            sequence: kiseki_common::ids::SequenceNumber(0),
+            timestamp: kiseki_common::time::DeltaTimestamp {
+                hlc: kiseki_common::time::HybridLogicalClock {
+                    physical_ms: 0,
+                    logical: 0,
+                    node_id: kiseki_common::ids::NodeId(self.self_node_id),
+                },
+                wall: kiseki_common::time::WallTime {
+                    millis_since_epoch: 0,
+                    timezone: "UTC".into(),
+                },
+                quality: kiseki_common::time::ClockQuality::Ntp,
+            },
+            event_type: kiseki_audit::event::AuditEventType::AdminAction,
+            tenant_id: None,
+            actor: admin.to_owned(),
+            description: format!("SetTuningParams {name}: {old} -> {new}"),
+        });
+    }
+
     /// Record an administrator-initiated action in the cluster audit log.
     ///
     /// System-scoped (`tenant_id: None`): a chunk is not attributable to a
@@ -1004,6 +1032,7 @@ impl StorageAdminService for StorageAdminGrpc {
                     "StorageAdminService.SetTuningParams: tuning store dep not wired",
                 )
             })?;
+            let admin = caller_identity(&req);
             let pb_params = req
                 .into_inner()
                 .params
@@ -1011,7 +1040,12 @@ impl StorageAdminService for StorageAdminGrpc {
             let params = crate::tuning::TuningParams::from_proto(&pb_params);
             // `set` runs validate() first; bounds errors map to
             // InvalidArgument naming the offending field.
-            tuning.set(params).await?;
+            let old = tuning.set(params).await?;
+            // I-A6: one audit record per changed parameter, in the arm
+            // where the change took effect (ADR-057 §2).
+            for (name, before, after) in old.changes_to(&params) {
+                self.audit_tuning_change(&admin, name, before, after);
+            }
             // Raft replication lands in W5 — until then the
             // committed_at_log_index is best-effort 0 (single-node
             // local apply). Documented in ADR-025 W3 plan.
@@ -2264,6 +2298,47 @@ fn now_ms() -> u64 {
 // guards at the end keep the proto / impl / test counts in lockstep.
 // ===========================================================================
 
+/// The cluster admin's identity, put in the request extensions by
+/// [`admin_interceptor`].
+#[derive(Clone, Debug)]
+pub struct AdminIdentity(pub String);
+
+/// Who called: the [`AdminIdentity`] the interceptor found, or, on a node
+/// without TLS (no interceptor, no certificate), a marker saying so.
+fn caller_identity<T>(req: &Request<T>) -> String {
+    req.extensions()
+        .get::<AdminIdentity>()
+        .map_or_else(|| "unauthenticated (no TLS)".to_owned(), |a| a.0.clone())
+}
+
+/// ADR-025 §"Authorization model": `StorageAdminService` is for cluster
+/// admins only, authenticated by an mTLS certificate with the admin OU;
+/// tenant admins cannot reach it (I-T4). Installed whenever TLS is
+/// configured. Before, the service had no check at all, so any
+/// certificate the cluster CA signed, a tenant's included, could drain
+/// nodes or change tuning.
+///
+/// # Errors
+/// `PermissionDenied` without a client certificate or without the admin
+/// OU.
+pub fn admin_interceptor(mut req: Request<()>) -> Result<Request<()>, Status> {
+    let leaf = req
+        .extensions()
+        .get::<tonic::transport::server::TlsConnectInfo<tonic::transport::server::TcpConnectInfo>>()
+        .and_then(tonic::transport::server::TlsConnectInfo::peer_certs)
+        .and_then(|certs| certs.first().map(|c| c.as_ref().to_vec()))
+        .ok_or_else(|| {
+            Status::permission_denied("StorageAdminService: client certificate required")
+        })?;
+    let id = kiseki_transport::roles::admin_identity(&leaf).ok_or_else(|| {
+        Status::permission_denied(
+            "StorageAdminService: cluster admin certificate (OU=admin) required",
+        )
+    })?;
+    req.extensions_mut().insert(AdminIdentity(id));
+    Ok(req)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2793,6 +2868,60 @@ mod tests {
             .await;
         let err = r.expect_err("must error");
         assert_eq!(err.code(), Code::FailedPrecondition);
+    }
+
+    #[tokio::test]
+    async fn set_tuning_params_audits_each_changed_parameter() {
+        use kiseki_audit::store::{AuditLog, AuditOps, AuditQuery};
+        let audit = Arc::new(AuditLog::new());
+        let grpc =
+            fixture_with_tuning().with_audit(Arc::clone(&audit) as Arc<dyn AuditOps + Send + Sync>);
+        let mut p = crate::tuning::TuningParams::default().to_proto();
+        p.gc_interval_s += 60;
+        p.scrub_interval_h += 24;
+        let mut req = Request::new(pb::SetTuningParamsRequest { params: Some(p) });
+        req.extensions_mut()
+            .insert(AdminIdentity("CN=ops-alice".into()));
+        grpc.set_tuning_params(req).await.expect("ok");
+        let events = audit.query(&AuditQuery {
+            tenant_id: None,
+            from: kiseki_common::ids::SequenceNumber(0),
+            limit: 100,
+            event_type: None,
+        });
+        let lines: Vec<(String, String)> = events
+            .iter()
+            .map(|e| (e.actor.clone(), e.description.clone()))
+            .collect();
+        let d = crate::tuning::TuningParams::default();
+        assert_eq!(
+            lines,
+            vec![
+                (
+                    "CN=ops-alice".to_owned(),
+                    format!(
+                        "SetTuningParams gc_interval_s: {} -> {}",
+                        d.gc_interval_s,
+                        d.gc_interval_s + 60
+                    )
+                ),
+                (
+                    "CN=ops-alice".to_owned(),
+                    format!(
+                        "SetTuningParams scrub_interval_h: {} -> {}",
+                        d.scrub_interval_h,
+                        d.scrub_interval_h + 24
+                    )
+                ),
+            ],
+            "I-A6: each changed parameter, with old and new value and the admin"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|e| e.timestamp.wall.millis_since_epoch > 0),
+            "no timestamp"
+        );
     }
 
     #[tokio::test]
