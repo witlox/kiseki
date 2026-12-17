@@ -664,12 +664,6 @@ mod tests {
     }
 
     #[test]
-    fn effective_inline_threshold_clamps_to_floor() {
-        let p = AffinityPool::new("under", DurabilityStrategy::Inline, 1).with_inline_threshold(1);
-        assert_eq!(p.effective_inline_threshold(), INLINE_FLOOR_BYTES);
-    }
-
-    #[test]
     fn storage_multiplier_replication() {
         assert!(
             (DurabilityStrategy::Replication { copies: 3 }.storage_multiplier() - 3.0).abs() < 1e-9

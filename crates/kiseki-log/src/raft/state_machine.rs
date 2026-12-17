@@ -211,7 +211,7 @@ struct SerializableDelta {
     operation: u8,
     hashed_key: [u8; 32],
     tombstone: bool,
-    chunk_refs: Vec<[u8; 32]>,
+    chunk_refs: Vec<kiseki_common::ids::ChunkRef>,
     payload_size: u32,
     has_inline_data: bool,
     /// `serde_bytes` gives postcard the length-prefix + memcpy fast
@@ -229,7 +229,7 @@ impl SerializableDelta {
             operation: op_to_u8(d.header.operation),
             hashed_key: d.header.hashed_key,
             tombstone: d.header.tombstone,
-            chunk_refs: d.header.chunk_refs.iter().map(|c| c.0).collect(),
+            chunk_refs: d.header.chunk_refs.clone(),
             payload_size: d.header.payload_size,
             has_inline_data: d.header.has_inline_data,
             ciphertext: d.payload.ciphertext.clone(),
@@ -257,11 +257,7 @@ impl SerializableDelta {
                 },
                 hashed_key: self.hashed_key,
                 tombstone: self.tombstone,
-                chunk_refs: self
-                    .chunk_refs
-                    .iter()
-                    .map(|b| kiseki_common::ids::ChunkId(*b))
-                    .collect(),
+                chunk_refs: self.chunk_refs.clone(),
                 payload_size: self.payload_size,
                 has_inline_data: self.has_inline_data,
             },
@@ -384,7 +380,7 @@ pub struct ShardSmInner {
     /// so the chunk never tombstoned and GC never fired
     /// (chunk-storage.feature:141, bdd run 27316155103).
     ///
-    /// Parked decrements drain inside `apply_new_chunks` when the row is
+    /// Parked decrements drain inside `apply_chunk_refs` when the row is
     /// created, in the same apply step — every replica applies the same
     /// command sequence, so the map (and the drain) is deterministic
     /// replicated state. Bounded by [`PENDING_CHUNK_DECREMENTS_CAP`]; at
@@ -571,7 +567,13 @@ impl ShardSmInner {
         // ADR-047 hot-path timer (sm.apply_new_chunks) — chunk_meta
         // table updates (one row per new chunk).
         kiseki_tracing::hot_span!("sm.apply_new_chunks", {
-            self.apply_new_chunks(&item.tenant_id_bytes, &item.new_chunks, log_index);
+            self.apply_chunk_refs(
+                &item.tenant_id_bytes,
+                item.operation,
+                &item.chunk_refs,
+                &item.new_chunks,
+                log_index,
+            );
         });
         // #129: inline small-file payloads write to the local
         // InlineStore keyed by chunk_id (ADR-030 §2 canonical key).
@@ -630,7 +632,7 @@ impl ShardSmInner {
         tenant_id_bytes: &[u8; 16],
         operation: u8,
         hashed_key: &[u8; 32],
-        chunk_refs: &[[u8; 32]],
+        chunk_refs: &[kiseki_common::ids::ChunkRef],
         payload: &'a [u8],
         has_inline_data: bool,
         log_index: u64,
@@ -682,7 +684,7 @@ impl ShardSmInner {
                 timestamp,
                 hashed_key: *hashed_key,
                 tombstone: operation == 2,
-                chunk_refs: chunk_refs.iter().map(|b| ChunkId(*b)).collect(),
+                chunk_refs: chunk_refs.to_vec(),
                 payload_size,
                 has_inline_data,
             },
@@ -700,36 +702,58 @@ impl ShardSmInner {
         self.tip
     }
 
-    /// Apply Phase 16a `cluster_chunk_state` mutations: create new
-    /// entries for each `NewChunkMeta`. Idempotent on re-apply
-    /// (existing key keeps its current refcount + placement).
+    /// Apply one delta's `cluster_chunk_state` mutations, before the
+    /// delta itself is appended (D-4 atomicity).
+    ///
+    /// I-C2 (GH #343): a Create delta adds one reference per entry in
+    /// its `chunk_refs`, duplicates included — the delete side
+    /// decrements once per entry of the composition's chunk list, so
+    /// the two must count alike. A row this delta seeds (via
+    /// `new_chunks`) starts at its occurrence count; a row that already
+    /// exists gains it. Whether the gateway put a chunk in `new_chunks`
+    /// is its node-local `was_new` bit, so a dedup hit (no `new_chunks`,
+    /// plain `AppendDelta`) and a concurrent first write on another
+    /// node (`new_chunks` for a row that now exists) are both just
+    /// references here. Only `Create` counts: no other operation is
+    /// emitted with new references. A chunk with no row that this
+    /// delta does not seed (an inline payload) has nothing to count.
     ///
     /// GH #241: a freshly-created row immediately absorbs any parked
     /// decrements (a DELETE whose `DecrementChunkRefcount` applied
     /// before this create — the common ordering under ADR-047
-    /// async-ack). Parked count >= 1 drives the row straight to
-    /// refcount 0 + tombstoned, in this same apply step, so every
-    /// replica converges identically and the GC scrub gets its
-    /// signal.
-    fn apply_new_chunks(
+    /// async-ack). Parked decrements covering every reference drive
+    /// the row straight to refcount 0 + tombstoned, in this same apply
+    /// step, so every replica converges identically and the GC scrub
+    /// gets its signal.
+    fn apply_chunk_refs(
         &mut self,
         tenant_id_bytes: &[u8; 16],
+        operation: u8,
+        chunk_refs: &[kiseki_common::ids::ChunkRef],
         new_chunks: &[NewChunkMeta],
         log_index: u64,
     ) {
         let tenant = OrgId(uuid::Uuid::from_bytes(*tenant_id_bytes));
+        let mut references: std::collections::BTreeMap<[u8; 32], u64> =
+            std::collections::BTreeMap::new();
+        if u8_to_op(operation) == crate::delta::OperationType::Create {
+            for c in chunk_refs {
+                *references.entry(c.chunk_id.0).or_insert(0) += 1;
+            }
+        }
         for nc in new_chunks {
             let key = (tenant, ChunkId(nc.chunk_id));
             if self.cluster_chunk_state.contains_key(&key) {
-                // Idempotent re-apply — keep current refcount +
-                // placement. No parked decrement can exist for a
-                // present key (parks only accumulate while the key
-                // is absent and drain the moment it is created).
+                // Existing row: keep its placement; its references are
+                // added below. No parked decrement can exist for a
+                // present key (parks only accumulate while the key is
+                // absent and drain the moment it is created).
                 continue;
             }
+            let seeded = references.remove(&nc.chunk_id).unwrap_or(1).max(1);
             let parked = self.pending_chunk_decrements.remove(&key).unwrap_or(0);
-            let refcount = 1u64.saturating_sub(parked);
-            let tombstoned = parked > 0;
+            let refcount = seeded.saturating_sub(parked);
+            let tombstoned = refcount == 0;
             if tombstoned {
                 tracing::info!(
                     shard = %self.shard_id.0,
@@ -750,6 +774,26 @@ impl ShardSmInner {
                     original_len: nc.original_len,
                 },
             );
+        }
+        for (chunk_id, n) in references {
+            let key = (tenant, ChunkId(chunk_id));
+            if let Some(entry) = self.cluster_chunk_state.get_mut(&key) {
+                entry.refcount = entry.refcount.saturating_add(n);
+                if entry.tombstoned {
+                    // Same revival `IncrementChunkRefcount` performs. The
+                    // tombstone may already have fanned out
+                    // `DeleteFragment`, so this reference can be to
+                    // reclaimed bytes: a race GH #343 does not close.
+                    tracing::warn!(
+                        shard = %self.shard_id.0,
+                        tenant = %tenant.0,
+                        chunk_id = ?chunk_id,
+                        "Create references a tombstoned chunk — row revived; \
+                         its fragments may already be reclaimed (I-C2)",
+                    );
+                    entry.tombstoned = false;
+                }
+            }
         }
     }
 
@@ -920,6 +964,9 @@ impl ShardSmInner {
                 payload,
                 has_inline_data,
             } => {
+                // A dedup-hit write lands here (its chunk was not new on
+                // the gateway's node): its references still count (#343).
+                self.apply_chunk_refs(tenant_id_bytes, *operation, chunk_refs, &[], log_index);
                 let mut inline_batch = Vec::new();
                 let tip = self.append_delta_inner(
                     tenant_id_bytes,
@@ -948,7 +995,13 @@ impl ShardSmInner {
                 // created BEFORE the delta is appended so a reader
                 // observing the delta after this apply step always
                 // finds the corresponding cluster_chunk_state.
-                self.apply_new_chunks(tenant_id_bytes, new_chunks, log_index);
+                self.apply_chunk_refs(
+                    tenant_id_bytes,
+                    *operation,
+                    chunk_refs,
+                    new_chunks,
+                    log_index,
+                );
                 // #129: inline small-file payloads land in the local
                 // inline store keyed by chunk_id (ADR-030 §2 canonical
                 // key) on every replica, so the gateway read path on
@@ -1085,7 +1138,7 @@ impl ShardSmInner {
                     // GH #241: the row does not exist yet — the Create
                     // intent that materializes it is still in the
                     // committer's drain window (ADR-047 async-ack).
-                    // Park the decrement; `apply_new_chunks` drains it
+                    // Park the decrement; `apply_chunk_refs` drains it
                     // when the row is created, in the same apply lock.
                     // The caller sees `false` (not tombstoned YET);
                     // the eventual tombstone is observed by the
@@ -1097,7 +1150,7 @@ impl ShardSmInner {
                         tenant = %tenant.0,
                         chunk_id = ?chunk_id,
                         "DecrementChunkRefcount precedes the chunk's create \
-                         incorporation — parked until apply_new_chunks (GH #241)",
+                         incorporation — parked until apply_chunk_refs (GH #241)",
                     );
                 }
                 LogResponse::DecrementOutcome(tombstoned_now)
@@ -1395,6 +1448,12 @@ mod tests {
     // -----------------------------------------------------------
 
     use super::*;
+
+    /// A chunk reference with no wrapped secret: these tests exercise
+    /// refcounting, which keys on the id alone.
+    fn cref(id: [u8; 32]) -> kiseki_common::ids::ChunkRef {
+        kiseki_common::ids::ChunkRef::without_secret(ChunkId(id))
+    }
     use crate::raft_store::{LogCommand, NewChunkMeta};
     use kiseki_common::ids::{ChunkId, OrgId, ShardId};
 
@@ -1452,7 +1511,7 @@ mod tests {
             tenant_id_bytes: tenant,
             operation: 0,
             hashed_key: [0x11; 32],
-            chunk_refs: vec![chunk_a, chunk_b],
+            chunk_refs: vec![cref(chunk_a), cref(chunk_b)],
             payload: vec![],
             // false so the legacy `derive_inline_key`-keyed offload
             // (pre-#129, hashed_key XOR seq) does NOT fire — this
@@ -1490,7 +1549,7 @@ mod tests {
             tenant_id_bytes: tenant,
             operation: 0, // Create
             hashed_key: [0x55; 32],
-            chunk_refs: vec![chunk_id],
+            chunk_refs: vec![cref(chunk_id)],
             payload: vec![0xAA; 16],
             has_inline_data: false,
             new_chunks: vec![NewChunkMeta {
@@ -1524,6 +1583,156 @@ mod tests {
         );
     }
 
+    /// I-C2 (GH #343): every chunk reference a Create delta adds is
+    /// counted, on every apply path. The delete side decrements once per
+    /// entry in the composition's chunk list, so the increment must count
+    /// the same way, or deleting one of two identical objects tombstones
+    /// the chunk the other still references.
+    #[test]
+    fn create_counts_every_chunk_reference_on_every_apply_path() {
+        let mut inner = fresh_inner();
+        let tenant = org(1);
+        let c = chunk(0xC2);
+        let key = (OrgId(uuid::Uuid::from_bytes(tenant)), ChunkId(c));
+        let meta = || NewChunkMeta {
+            chunk_id: c,
+            placement: vec![1, 2, 3],
+            original_len: 1024,
+        };
+        let rc = |inner: &ShardSmInner| inner.cluster_chunk_state[&key].refcount;
+
+        // First writer seeds the row.
+        let _ = inner.apply_command(
+            &LogCommand::ChunkAndDelta {
+                tenant_id_bytes: tenant,
+                operation: 0,
+                hashed_key: [1; 32],
+                chunk_refs: vec![cref(c)],
+                payload: vec![],
+                has_inline_data: false,
+                new_chunks: vec![meta()],
+                inline_payloads: vec![],
+            },
+            1,
+        );
+        assert_eq!(rc(&inner), 1, "first reference");
+
+        // A dedup hit: the gateway's local store already holds the chunk,
+        // so it sends no new_chunks and takes the plain AppendDelta path.
+        let _ = inner.apply_command(
+            &LogCommand::AppendDelta {
+                tenant_id_bytes: tenant,
+                operation: 0,
+                hashed_key: [2; 32],
+                chunk_refs: vec![cref(c)],
+                payload: vec![],
+                has_inline_data: false,
+            },
+            2,
+        );
+        assert_eq!(rc(&inner), 2, "a dedup hit is a second reference");
+
+        // Another node's concurrent first write also carried new_chunks.
+        let _ = inner.apply_command(
+            &LogCommand::ChunkAndDelta {
+                tenant_id_bytes: tenant,
+                operation: 0,
+                hashed_key: [3; 32],
+                chunk_refs: vec![cref(c)],
+                payload: vec![],
+                has_inline_data: false,
+                new_chunks: vec![meta()],
+                inline_payloads: vec![],
+            },
+            3,
+        );
+        assert_eq!(rc(&inner), 3, "a seed for an existing row is a reference");
+
+        // The async-ack path, with the chunk twice in one composition.
+        let _ = inner.apply_command(
+            &LogCommand::IncorporateIntent {
+                tenant_id_bytes: tenant,
+                operation: 0,
+                hashed_key: [4; 32],
+                chunk_refs: vec![cref(c), cref(c)],
+                payload: vec![],
+                has_inline_data: false,
+                new_chunks: vec![],
+                perspective_seq: hlc(10, 0, 1),
+                inline_payloads: vec![],
+            },
+            4,
+        );
+        assert_eq!(rc(&inner), 5, "each occurrence is a reference");
+
+        // A Delete delta names no new reference.
+        let _ = inner.apply_command(
+            &LogCommand::AppendDelta {
+                tenant_id_bytes: tenant,
+                operation: 2,
+                hashed_key: [4; 32],
+                chunk_refs: vec![cref(c)],
+                payload: vec![],
+                has_inline_data: false,
+            },
+            5,
+        );
+        assert_eq!(rc(&inner), 5, "only Create adds references");
+
+        // Five per-occurrence decrements: only the last tombstones.
+        for i in 0..5u64 {
+            let r = inner.apply_command(
+                &LogCommand::DecrementChunkRefcount {
+                    tenant_id_bytes: tenant,
+                    chunk_id: c,
+                },
+                6 + i,
+            );
+            let last = i == 4;
+            assert!(
+                matches!(r, LogResponse::DecrementOutcome(t) if t == last),
+                "decrement {i}: tombstone only on the last reference"
+            );
+        }
+    }
+
+    /// I-C2 (GH #343): a row seeded by a Create that names its chunk twice
+    /// starts at two, less any decrements parked before it (GH #241).
+    #[test]
+    fn seeded_row_counts_occurrences_less_parked_decrements() {
+        let mut inner = fresh_inner();
+        let tenant = org(2);
+        let c = chunk(0xD3);
+        let key = (OrgId(uuid::Uuid::from_bytes(tenant)), ChunkId(c));
+        let _ = inner.apply_command(
+            &LogCommand::DecrementChunkRefcount {
+                tenant_id_bytes: tenant,
+                chunk_id: c,
+            },
+            1,
+        );
+        let _ = inner.apply_command(
+            &LogCommand::ChunkAndDelta {
+                tenant_id_bytes: tenant,
+                operation: 0,
+                hashed_key: [9; 32],
+                chunk_refs: vec![cref(c), cref(c)],
+                payload: vec![],
+                has_inline_data: false,
+                new_chunks: vec![NewChunkMeta {
+                    chunk_id: c,
+                    placement: vec![1],
+                    original_len: 8,
+                }],
+                inline_payloads: vec![],
+            },
+            2,
+        );
+        let entry = &inner.cluster_chunk_state[&key];
+        assert_eq!(entry.refcount, 1, "two references less one parked delete");
+        assert!(!entry.tombstoned, "one reference remains");
+    }
+
     /// Separate tenants writing the same `chunk_id` end up with
     /// independent `cluster_chunk_state` entries. Q1.C round-2 fix:
     /// `(tenant_id, chunk_id)` keying prevents the cross-tenant
@@ -1540,7 +1749,7 @@ mod tests {
                 tenant_id_bytes: tenant,
                 operation: 0,
                 hashed_key: [0x33; 32],
-                chunk_refs: vec![chunk_id],
+                chunk_refs: vec![cref(chunk_id)],
                 payload: vec![],
                 has_inline_data: false,
                 new_chunks: vec![NewChunkMeta {
@@ -1582,7 +1791,7 @@ mod tests {
                 tenant_id_bytes: tenant,
                 operation: 0,
                 hashed_key: [0; 32],
-                chunk_refs: vec![chunk_id],
+                chunk_refs: vec![cref(chunk_id)],
                 payload: vec![],
                 has_inline_data: false,
                 new_chunks: vec![NewChunkMeta {
@@ -1622,7 +1831,7 @@ mod tests {
                 tenant_id_bytes: tenant,
                 operation: 0,
                 hashed_key: [0; 32],
-                chunk_refs: vec![chunk_id],
+                chunk_refs: vec![cref(chunk_id)],
                 payload: vec![],
                 has_inline_data: false,
                 new_chunks: vec![NewChunkMeta {
@@ -1740,7 +1949,7 @@ mod tests {
                 tenant_id_bytes: tenant,
                 operation: 0,
                 hashed_key: [0; 32],
-                chunk_refs: vec![chunk_id],
+                chunk_refs: vec![cref(chunk_id)],
                 payload: vec![],
                 has_inline_data: false,
                 new_chunks: vec![NewChunkMeta {
@@ -1782,7 +1991,7 @@ mod tests {
                 tenant_id_bytes: tenant,
                 operation: 0,
                 hashed_key: [0; 32],
-                chunk_refs: vec![chunk_b],
+                chunk_refs: vec![cref(chunk_b)],
                 payload: vec![],
                 has_inline_data: false,
                 new_chunks: vec![NewChunkMeta {

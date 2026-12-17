@@ -202,6 +202,9 @@ pub struct AdvisoryPolicy {
     pub k_anonymity_minimum: u32,
 }
 
+/// I-WA12. Enabled → Draining → Disabled; Disabled → Enabled is an admin
+/// reversal. A cluster admin's direct Enabled → Disabled is escalation
+/// 2026-12-16-state-machines-spec-and-code-disagree.md, item 4.
 pub enum AdvisoryState {
     Enabled,
     Draining,

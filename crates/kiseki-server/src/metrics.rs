@@ -115,6 +115,11 @@ pub struct KisekiMetrics {
     pub storage_physical_bytes: IntGauge,
     /// Unique chunk count held locally.
     pub storage_chunk_count: IntGauge,
+    /// The system master key epoch new data is sealed under; 0 while
+    /// the node holds no key (GH #109, #358).
+    pub master_key_epoch: IntGauge,
+    /// How many master key epochs the node holds (current + retained).
+    pub master_key_epochs_held: IntGauge,
     /// Metadata tier on-disk bytes (`KISEKI_DATA_DIR/metadata` —
     /// compositions/views; ADR-030 "meta" tier on the system disk).
     pub storage_meta_bytes: IntGauge,
@@ -510,6 +515,23 @@ impl KisekiMetrics {
             .register(Box::new(storage_chunk_count.clone()))
             .expect("register");
 
+        let master_key_epoch = IntGauge::new(
+            "kiseki_master_key_epoch",
+            "System master key epoch new data is sealed under (0 = no key)",
+        )
+        .expect("metric");
+        registry
+            .register(Box::new(master_key_epoch.clone()))
+            .expect("register");
+        let master_key_epochs_held = IntGauge::new(
+            "kiseki_master_key_epochs_held",
+            "System master key epochs this node holds (current + retained)",
+        )
+        .expect("metric");
+        registry
+            .register(Box::new(master_key_epochs_held.clone()))
+            .expect("register");
+
         let storage_meta_bytes = IntGauge::new(
             "kiseki_storage_meta_bytes",
             "Metadata tier on-disk bytes (system disk, ADR-030 last-resort tier)",
@@ -755,6 +777,8 @@ impl KisekiMetrics {
             storage_logical_bytes,
             storage_physical_bytes,
             storage_chunk_count,
+            master_key_epoch,
+            master_key_epochs_held,
             storage_meta_bytes,
             storage_small_bytes,
             node_metadata_capacity_bytes,
@@ -896,6 +920,7 @@ pub async fn run_metrics_server(
     tenants: Option<crate::web::admin_extra::TenantHandle>,
     namespaces: Option<crate::web::admin_extra::NamespaceHandle>,
     drain: Option<crate::web::admin_extra::DrainHandle>,
+    master_key_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> std::io::Result<()> {
     use crate::web;
 
@@ -949,7 +974,13 @@ pub async fn run_metrics_server(
     // Build combined router: metrics + health + admin UI.
     let app = Router::new()
         .route("/metrics", get(metrics_handler))
-        .route("/health", get(health_handler))
+        .route(
+            "/health",
+            get(move || {
+                let ready = std::sync::Arc::clone(&master_key_ready);
+                async move { health_status(&ready) }
+            }),
+        )
         .route("/ui/logo", get(logo_handler))
         .with_state(metrics)
         .merge(web::api::ui_router(ui_state, auth));
@@ -1002,8 +1033,19 @@ async fn metrics_handler(
     metrics.encode()
 }
 
-async fn health_handler() -> &'static str {
-    "OK"
+/// `/health`: 200 only once this node holds the system master key
+/// (GH #109). Without it the node refuses all data, so it is not ready.
+fn health_status(
+    master_key_ready: &std::sync::atomic::AtomicBool,
+) -> (axum::http::StatusCode, &'static str) {
+    if master_key_ready.load(std::sync::atomic::Ordering::Acquire) {
+        (axum::http::StatusCode::OK, "OK")
+    } else {
+        (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "NOT READY: no system master key from the keyserver yet (GH #109)",
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1108,9 +1150,16 @@ mod tests {
         assert_eq!(m.transport_connections_active.get(), 42);
     }
 
-    #[tokio::test]
-    async fn health_endpoint_returns_ok() {
-        let resp = health_handler().await;
-        assert_eq!(resp, "OK");
+    /// GH #109: `/health` is 503 until the node holds the system master
+    /// key, then 200.
+    #[test]
+    fn health_is_not_ready_without_the_master_key() {
+        let ready = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(
+            health_status(&ready).0,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        ready.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(health_status(&ready), (axum::http::StatusCode::OK, "OK"));
     }
 }

@@ -25,7 +25,7 @@ pub struct AppendDeltaRequest {
     /// Routing key — `sha256(parent_dir_id || name)`.
     pub hashed_key: [u8; 32],
     /// Chunk references (empty for inline data).
-    pub chunk_refs: Vec<kiseki_common::ids::ChunkId>,
+    pub chunk_refs: Vec<kiseki_common::ids::ChunkRef>,
     /// Encrypted payload (opaque to the Log).
     pub payload: Vec<u8>,
     /// Whether payload includes inline data.
@@ -263,6 +263,16 @@ pub trait LogOps: Send + Sync {
     /// log backends override.
     async fn earliest_visible_seq(&self, _shard_id: ShardId) -> Result<SequenceNumber, LogError> {
         Ok(SequenceNumber(0))
+    }
+
+    /// Ask `shard_id`'s leader — which must be this node — to hand Raft
+    /// leadership to node `to`. Test seam behind the server's test knobs:
+    /// it lets a scenario separate a shard's leader from the control-plane
+    /// leader (Phase 24 step 0, split routing). Backends without per-shard
+    /// Raft return [`LogError::Unavailable`].
+    async fn transfer_shard_leader(&self, shard_id: ShardId, to: u64) -> Result<(), LogError> {
+        let _ = (shard_id, to);
+        Err(LogError::Unavailable)
     }
 
     /// The shard's consumer GC boundary (I-L4): deltas with

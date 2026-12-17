@@ -133,10 +133,8 @@ deriving DecidableEq
 /-- D13b. The event classes of `E_sec`, as enumerated in §4 (A). -/
 inductive Cls where
   | dataPlane
-  /-- Lease acquire and release. -/
+  /-- Lease acquire and release. Renewals are outside E_sec (G40d). -/
   | lease
-  /-- Lease renewal: route (a) or (b), per the E_sec table and `I-NG23`. -/
-  | leaseRenewal
   | keyLifecycle
   | tuning
   | adminPoolModification
@@ -146,7 +144,16 @@ inductive Cls where
   | policy
   | adminAccess
   | topology
+  /-- Blocked federation replication (`ReplicationBlocked`, ADR-057 R2): the
+      one windowed class, recorded by route (a) or by (b) within `δ_A`. -/
+  | replicationBlocked
 deriving DecidableEq
+
+/-- §4 (A), G40b: the classes the E_sec table marks windowed, which alone
+    may use route (b) and are owed only from `δ_A` after the event. -/
+def Cls.windowed : Cls → Bool
+  | .replicationBlocked => true
+  | _ => false
 
 /-- An occurrence of a security-relevant event. `anchor` names the shard whose
     truth holds the event as an entry, when there is one (route (c)). -/
@@ -157,16 +164,20 @@ structure Event where
   time : Nat
   anchor : Option ShardId
 
-/-- D13. Audit records: (a) single, (b) aggregate, (d) gap. -/
+/-- D13. Audit records: (a) single, (b) aggregate, (d) gap: a log gap left
+    by `I-A5`'s safety valve, or a windowed class's window lost to a crash
+    (`windowGap`, G40b). -/
 inductive Record where
   | single (id : Nat) (tenant : TenantId) (cls : Cls)
   | aggregate (cls : Cls) (tenant : TenantId) (fromT toT : Nat) (count : Nat)
   | gap (s : ShardId) (lo hi : Nat)
+  | windowGap (cls : Cls) (tenant : TenantId) (fromT toT : Nat)
 
 def Record.tenant : Record → TenantId
   | .single _ t _ => t
   | .aggregate _ t _ _ _ => t
   | .gap s _ _ => s.1
+  | .windowGap _ t _ _ => t
 
 /-- D5b. A control-plane log entry (shard map updates and the rest). -/
 structure CpEntry where
@@ -301,6 +312,8 @@ structure Cfg where
   rf_pos : ∀ g, 1 ≤ rf g
   backpressure : TenantId → Bool
   tenantExport : TenantId → List Record → List Record
+  /-- `δ_A`, the aggregation window of §4 (A) route (b) (G40b). -/
+  aggWindow : Nat := 0
 
 /-- A majority of a group's voters. -/
 def Cfg.maj (cfg : Cfg) (g : Group) : Nat := cfg.rf g / 2 + 1

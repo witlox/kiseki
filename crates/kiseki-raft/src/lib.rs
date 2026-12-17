@@ -64,7 +64,7 @@ pub use fjall_raft_log_store::FjallRaftLogStore;
 pub mod tcp_transport;
 pub mod transport_metrics;
 
-pub use fjall_log_store::FjallLogStore;
+pub use fjall_log_store::{FjallLogStore, RecordSealer};
 pub use network::{StubNetwork, StubNetworkFactory};
 pub use node::{KisekiNode, Topology};
 pub use tcp_transport::{

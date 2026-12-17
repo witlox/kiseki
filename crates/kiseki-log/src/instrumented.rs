@@ -207,6 +207,10 @@ impl LogOps for InstrumentedLogOps {
         self.inner.gc_boundary(shard_id).await
     }
 
+    async fn transfer_shard_leader(&self, shard_id: ShardId, to: u64) -> Result<(), LogError> {
+        self.inner.transfer_shard_leader(shard_id, to).await
+    }
+
     /// Delegate to the inner store (ADR-040 §D6.3). Not metered, same as
     /// `gc_boundary`: a per-poll read is too cheap for a histogram slot.
     ///

@@ -962,7 +962,7 @@ right end of the axis after all — for a reason neither it nor W5 stated.
 
 > **Measured 2026-12-14 — the reason, with numbers.** The above was
 > reached by reasoning from the `composition_record` binder. Probe 4
-> (`fsync_isolation.rs::shared_database_amortisation_under_concurrent_writers`)
+> (`fsync_isolation.rs::measure_shared_database_amortisation_under_concurrent_writers`)
 > now measures it directly, by running probe 1's two layouts with N
 > writer *threads* instead of one writer loop. The sign inverts:
 >

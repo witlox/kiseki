@@ -1,0 +1,34 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+index 172cfc0a..a085d559 100644
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1694,6 +1694,12 @@ impl InMemoryGateway {
+         env: &envelope::Envelope,
+     ) -> Result<(Vec<u8>, std::time::Instant), GatewayError> {
+         use kiseki_crypto::object_key::{open_object, unwrap_object_secret, wrapped_secret_epoch};
++        // MUTANT (I-K4): ADR-003 Rev 1 read, the master key alone opens the chunk.
++        if true {
++            let p = envelope::open_envelope(&self.aead, &*self.master_key()?, env)
++                .map_err(|e| GatewayError::Upstream(e.to_string()))?;
++            return Ok((p, std::time::Instant::now() + std::time::Duration::from_secs(30)));
++        }
+         if chunk.wrapped_secret.is_empty() {
+             return Err(GatewayError::Upstream(format!(
+                 "chunk {:?} has no wrapped secret; only ADR-003 Rev 2 data is readable (GH #332)",
+@@ -3177,13 +3183,9 @@ impl InMemoryGateway {
+             // seal + write_chunk path.
+ 
+             let encrypt_started = std::time::Instant::now();
+-            let env = kiseki_crypto::object_key::seal_object(
+-                &self.aead,
+-                &master_key,
+-                &chunk_id,
+-                &secret,
+-                piece,
+-            )
++            // MUTANT (I-K4): ADR-003 Rev 1 write, sealed under the master key alone.
++            let _ = &secret;
++            let env = envelope::seal_envelope(&self.aead, &master_key, &chunk_id, piece)
+             .map_err(|e| {
+                 tracing::warn!(?chunk_id, error = %e, "gateway write: seal_object failed");
+                 GatewayError::Upstream(e.to_string())

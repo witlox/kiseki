@@ -187,6 +187,9 @@ impl ProfileServer {
             .env("KISEKI_BOOTSTRAP", "true")
             .env("KISEKI_ALLOW_PLAINTEXT_NFS", "true")
             .env("KISEKI_INSECURE_NFS", "true")
+            // GH #109: profiling runs without a keyserver, on the fixed,
+            // public development key. Never a production setting.
+            .env("KISEKI_DEV_INSECURE_MASTER_KEY", "1")
             .env(
                 "RUST_LOG",
                 std::env::var("KISEKI_PROFILE_RUST_LOG").unwrap_or_else(|_| "warn".into()),

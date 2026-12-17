@@ -44,6 +44,19 @@ Feature: Log — Delta ordering, replication, and shard lifecycle
     And the total order is [1000, 1001, 1002, 1003, 1004]
     And no gaps exist in the sequence
 
+  # I-L3, over the real wire on the Raft path: every committed delta of the
+  # bootstrap shard is recorded through LogService.ReadDeltas on node-1,
+  # more writes follow (a new object and an overwrite of the first), and
+  # each recorded sequence still present must read back byte-identical.
+  # The single-node PersistentShardStore path is not covered here.
+  # Mutant: verification/mutants/I-L3.patch.
+  @integration @multi-node @lemma:I-L3
+  Scenario: A committed delta never changes (I-L3)
+    Given a 3-node kiseki cluster
+    When a client S3 PUTs an object and every committed delta is recorded
+    And the client writes a new object and overwrites the first
+    Then every recorded delta still present reads back byte-identical
+
   # --- Failure: Raft leader loss ---
 
   @library @slow @slow

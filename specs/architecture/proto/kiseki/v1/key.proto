@@ -9,19 +9,44 @@ option go_package = "github.com/witlox/kiseki/control/proto/kiseki/v1";
 // --- Key Manager Service (Rust keyserver, internal network) ---
 // The key manager stores master keys and serves them to authenticated
 // server processes. It NEVER sees individual chunk_ids (ADR-003/ADV-ARCH-01).
+// Served by kiseki-keyserver over mTLS only; every call needs a cluster
+// role certificate (spiffe://cluster/<role>/<id>, ADR-007 amendment
+// 2026-12-16).
 
 service KeyManagerService {
   // Fetch master key for an epoch. Called at server startup and on rotation.
+  // Returns key_material only to a storage node (fabric role); any other
+  // caller gets PERMISSION_DENIED.
   rpc FetchMasterKey(FetchMasterKeyRequest) returns (FetchMasterKeyResponse);
 
   // Get current epoch.
   rpc CurrentEpoch(CurrentEpochRequest) returns (CurrentEpochResponse);
 
-  // Rotate system key — creates new epoch.
+  // Rotate system key — creates new epoch. Keyserver role only.
   rpc RotateSystemKey(RotateSystemKeyRequest) returns (RotateSystemKeyResponse);
 
   // Health check.
   rpc Health(KeyManagerHealthRequest) returns (KeyManagerHealthResponse);
+}
+
+// --- Internal-mode tenant key store (GH #332, ADR-028 §6) ---
+//
+// Served by kiseki-keyserver only, over mTLS, to storage-node (fabric)
+// certificates; any other caller gets PERMISSION_DENIED. Holds each
+// tenant's KEKs and its tenant root wrapped under the newest KEK
+// (ADR-044 rev 3). Writes go to the group leader; a follower answers
+// UNAVAILABLE and the caller tries the next keyserver.
+
+service TenantKeyStoreService {
+  // The tenant's keys, created on first use (fresh KEK and root).
+  rpc EnsureTenantKeys(TenantKeysRequest) returns (TenantKeysResponse);
+
+  // The tenant's keys; NOT_FOUND if it has none, FAILED_PRECONDITION if
+  // it was crypto-shredded.
+  rpc FetchTenantKeys(TenantKeysRequest) returns (TenantKeysResponse);
+
+  // Crypto-shred: remove the tenant's KEKs and root. Irreversible.
+  rpc ShredTenantKeys(TenantKeysRequest) returns (ShredTenantKeysResponse);
 }
 
 // --- Tenant KMS integration (called by server processes, not keyserver) ---
@@ -116,3 +141,19 @@ message CheckKmsHealthResponse {
   bool reachable = 1;
   uint64 latency_ms = 2;
 }
+
+message TenantKeysRequest {
+  OrgId tenant_id = 1;
+}
+
+message TenantKek {
+  uint64 epoch = 1;
+  bytes key_material = 2; // 32 bytes
+}
+
+message TenantKeysResponse {
+  repeated TenantKek keks = 1; // ascending by epoch
+  bytes wrapped_root = 2;      // tenant root under the newest KEK
+}
+
+message ShredTenantKeysResponse {}

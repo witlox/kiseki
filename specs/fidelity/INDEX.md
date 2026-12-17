@@ -18,7 +18,7 @@
 > | Invariants | **218** across **22** families (+4 from `theorem.md` G34, +3 from G39, 2026-12-15) | `grep -cE '^\| *I-[A-Za-z]' specs/invariants.md`; families = distinct `I-<prefix>` |
 > | Invariant roles under the theorem | **45** safety lemmas, all derived (33 for (T)–(A), 11 + `I-A3` for (N) and `π_adm`) · **23** progress · **9** corollaries · **75** refinements (ρ) · **66** policy obligations = 218 (2026-12-15, derived from the proofs) | `specs/theorem.md` §5 lemma index; `make lemma-index` checks it against the derivation's signatures |
 > | Verified production fns | **153** across the 24 units | sum of `selected[]` over `verification/receipts/*.json` |
-> | Lean theorems replayed | **79** protocol + **11** theorem + **43** bridge (2026-12-15) | `verify.sh` `REPLAY_DECLS`, 133 entries; `Kiseki.Theorem.*` are the theorem's and the bridges' (not `grep '^theorem'`) |
+> | Lean theorems replayed | **81** protocol + **11** theorem + **54** bridge (2026-12-16) | `verify.sh` `REPLAY_DECLS`, 146 entries; `Kiseki.Theorem.*` are the theorem's and the bridges' (not `grep '^theorem'`) |
 > | BDD `Scenario:` headers | **402** (36 `@deferred-feature`, 62 `@slow`, 64 `@integration`, 4 `@flaky`) | `specs/features/*.feature` tag census |
 > | …scenarios the runner executes | **370** | 402 − 1 outline + 6 `Examples` − 36 deferred − 1 `@e2e-deferred` = 370; matches the Tier 2 run exactly |
 > | Workspace tests | **2,854** Tier 1 (2,735 + 119 across CI's two invocations) + **31** slow-marked in Tier 2 — re-measured 2026-12-14 | `cargo nextest list --profile fast --workspace --exclude kiseki-acceptance \| wc -l` |
@@ -101,17 +101,20 @@
 >
 > - `verify.sh` says "11 modules", while root `CLAUDE.md` says 10. There
 >   are 10 real protocol modules plus an `AllProtocols` aggregator.
-> - The 29 theorem modules are:
+> - The 34 theorem modules are:
 >   - 17 for the theorem itself (`Theorem*.lean`);
 >   - `TheoremBridge`;
->   - 10 bridges;
+>   - 15 bridges: 10 for protocol modules, and 5 for Anneal kernels
+>     (`BridgeViewPinKernel`, `BridgeAuditPolicyKernel`,
+>     `BridgeLogShardKernel`, `BridgeTenantPolicyKernel`,
+>     `BridgeClientCacheKernel`; Phase 24 step 2);
 >   - the `TheoremAll` umbrella.
 > - `find verification -name '*.lean' | xargs grep -h '^theorem' | wc -l`
->   returns **515**. The replayed set is the **133** named in `verify.sh`'s
+>   returns **550** (2026-12-16). The replayed set is the **146** named in `verify.sh`'s
 >   `REPLAY_DECLS`:
->   - 79 protocol theorems;
+>   - 81 protocol theorems;
 >   - 11 for the theorem;
->   - 43 bridge theorems.
+>   - 54 bridge theorems.
 >
 >   `REPLAY_DECLS` is the single source for both the `#print axioms` audit
 >   and the kernel replay. The other declarations are helper lemmas,
@@ -123,7 +126,7 @@
 > and excludes `verification/theorem/` by rule, because a lemma hypothesis
 > naming an ID assumes it.
 >
-> - **Claimed:** 160 of 218 invariants appear in a README claims cell,
+> - **Claimed:** 155 of 218 invariants appear in a README claims cell,
 >   which the attribution gate checks.
 >   - 0 families are fully claimed and 20 partly. Phase 23c's trims took
 >     X, WA and CC from full to partial.
@@ -142,13 +145,15 @@
 >   surviving rows.
 >
 > Per-module verdicts are in `enforcement-parity.md` Phases 23b and 23c.
-> The 58 unclaimed IDs break down as:
+> The 64 unclaimed IDs break down as:
 > - 9 deliberately not mechanized (`verification/README.md`);
 > - 4 G34 invariants, named only as lemma hypotheses;
 > - `I-K21` (Phase 23e), named only as a lemma hypothesis;
-> - 44 dropped by the review: 42 in Phase 23b, plus `I-X1`, `I-K3`,
+> - 50 dropped by the review: 42 in Phase 23b, plus `I-X1`, `I-K3`,
 >   `I-WA4` and `I-CC2` in Phase 23c, less `I-L1` and `I-L2`, which
->   `DecoupledAckRaft` now supports (Phase 23f).
+>   `DecoupledAckRaft` now supports (Phase 23f), plus `I-V1`, `I-V3`,
+>   `I-A3`, `I-Auth1`, `I-L15` and `I-D2`, which their Anneal units were
+>   shown not to support (Phase 24 step 2).
 >
 > The family figure is still the wrong headline. It went complete →
 > incomplete → complete inside 2026-12-14 without the evidence underneath
@@ -251,7 +256,7 @@
 >
 > **Current sources of truth**: root `CLAUDE.md` (counts and phase),
 > `specs/implementation/enforcement-parity.md` (the programme, its
-> decisions and progress), `specs/escalations/` (**27 files, 15 open** as of
+> decisions and progress), `specs/escalations/` (**31 files, 23 open** as of
 > 2026-12-15; `ls specs/escalations/*.md | wc -l`; open = no closed or superseded status line).
 
 **Checkpoint**: 2026-04-26 (post-Phase 14 — backup/restore, security

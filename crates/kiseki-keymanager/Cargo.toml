@@ -25,10 +25,17 @@ kiseki-crypto = { workspace = true }
 thiserror = { workspace = true }
 zeroize = { workspace = true }
 aws-lc-rs = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+tokio-rustls = { workspace = true }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower = { version = "0.5", features = ["util"] }
 futures = "0.3"
 kiseki-proto = { workspace = true }
 kiseki-raft = { workspace = true }
 kiseki-tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+kiseki-transport = { workspace = true }
 openraft = { workspace = true }
 prometheus = { workspace = true }
 serde = { version = "1", features = ["derive"] }
@@ -42,3 +49,4 @@ uuid = { workspace = true }
 proptest = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tempfile = "3"
+rcgen = "0.14"

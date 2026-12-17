@@ -34,6 +34,9 @@ pub struct MultipartPart {
     pub part_number: u32,
     /// Chunk ID for this part's data.
     pub chunk_id: ChunkId,
+    /// The chunk's secret wrapped under the tenant KEK (ADR-003 Rev 2,
+    /// GH #332); carried into the completed composition's reference.
+    pub wrapped_secret: Vec<u8>,
     /// Size in bytes.
     pub size: u64,
     /// Whether this part's chunk was a new write (not a dedup hit).

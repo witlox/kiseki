@@ -14,7 +14,7 @@
 //! are left over from the superseded Composition → Log design and have no
 //! callers.
 
-use kiseki_common::ids::{ChunkId, NodeId, OrgId, SequenceNumber, ShardId};
+use kiseki_common::ids::{ChunkId, ChunkRef, NodeId, OrgId, SequenceNumber, ShardId};
 use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
 use kiseki_log::delta::OperationType;
 use kiseki_log::error::LogError;
@@ -36,7 +36,7 @@ pub async fn emit_delta<L: LogOps + ?Sized>(
     tenant_id: OrgId,
     operation: OperationType,
     hashed_key: [u8; 32],
-    chunk_refs: Vec<ChunkId>,
+    chunk_refs: Vec<ChunkRef>,
     payload: Vec<u8>,
 ) -> Result<SequenceNumber, LogError> {
     let timestamp = now_timestamp();
@@ -130,7 +130,7 @@ pub async fn emit_chunk_and_delta<L: LogOps + ?Sized>(
     tenant_id: OrgId,
     operation: OperationType,
     hashed_key: [u8; 32],
-    chunk_refs: Vec<ChunkId>,
+    chunk_refs: Vec<ChunkRef>,
     payload: Vec<u8>,
     new_chunks: Vec<NewChunkMeta>,
 ) -> Result<SequenceNumber, LogError> {
@@ -170,7 +170,7 @@ pub async fn emit_chunk_and_delta_with_forwarding<L: LogOps + ?Sized>(
     tenant_id: OrgId,
     operation: OperationType,
     hashed_key: [u8; 32],
-    chunk_refs: Vec<ChunkId>,
+    chunk_refs: Vec<ChunkRef>,
     payload: Vec<u8>,
     new_chunks: Vec<NewChunkMeta>,
 ) -> Result<SequenceNumber, LogError> {
@@ -216,7 +216,7 @@ pub fn build_chunk_and_delta_request(
     tenant_id: OrgId,
     operation: OperationType,
     hashed_key: [u8; 32],
-    chunk_refs: Vec<ChunkId>,
+    chunk_refs: Vec<ChunkRef>,
     payload: Vec<u8>,
     new_chunks: Vec<NewChunkMeta>,
 ) -> AppendChunkAndDeltaRequest {
@@ -256,7 +256,7 @@ pub async fn emit_chunk_and_delta_forwarding_to<L: LogOps + ?Sized>(
     tenant_id: OrgId,
     operation: OperationType,
     hashed_key: [u8; 32],
-    chunk_refs: Vec<ChunkId>,
+    chunk_refs: Vec<ChunkRef>,
     payload: Vec<u8>,
     new_chunks: Vec<NewChunkMeta>,
     inline_payloads: Vec<(ChunkId, Vec<u8>)>,
@@ -511,7 +511,10 @@ mod tests {
             tenant(),
             OperationType::Create,
             [0x77; 32],
-            vec![chunk_a, chunk_b],
+            vec![
+                kiseki_common::ids::ChunkRef::without_secret(chunk_a),
+                kiseki_common::ids::ChunkRef::without_secret(chunk_b),
+            ],
             b"payload".to_vec(),
             new_chunks.clone(),
         )
@@ -525,7 +528,13 @@ mod tests {
         let calls = log.chunk_and_delta_calls.lock().unwrap();
         assert_eq!(calls.len(), 1, "exactly one ChunkAndDelta proposal");
         let got = &calls[0];
-        assert_eq!(got.delta.chunk_refs, vec![chunk_a, chunk_b]);
+        assert_eq!(
+            got.delta.chunk_refs,
+            vec![
+                kiseki_common::ids::ChunkRef::without_secret(chunk_a),
+                kiseki_common::ids::ChunkRef::without_secret(chunk_b)
+            ]
+        );
         assert_eq!(got.new_chunks.len(), 2);
         assert_eq!(got.new_chunks[0].chunk_id, chunk_a.0);
         assert_eq!(got.new_chunks[1].chunk_id, chunk_b.0);

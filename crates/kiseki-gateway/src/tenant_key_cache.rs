@@ -1,0 +1,282 @@
+//! Per-tenant key cache under the I-K15 crypto-shred TTL (GH #332
+//! phase 5a).
+//!
+//! Holds each tenant's KEK epochs and unwrapped tenant root for at most
+//! the TTL, then fetches again. A crypto-shred therefore takes effect on
+//! this node within the TTL, and an expired entry never stands in for a
+//! failed fetch: past the TTL, no keyserver means no tenant keys (fail
+//! closed). Where keys come from is the [`TenantKeyFetcher`]'s business;
+//! the server's fetcher asks the keyserver's tenant key group.
+//!
+//! Also the [`DeltaKeySource`] for the Rev 2 delta codec. The master key
+//! comes from the gateway's installed key; only its current epoch is
+//! held (master-key rotation after boot is GH #358).
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use kiseki_common::ids::OrgId;
+use kiseki_common::tenancy::KeyEpoch;
+use kiseki_composition::sealing::DeltaCodecError;
+use kiseki_crypto::keys::{SystemMasterKey, TenantKek};
+use zeroize::Zeroizing;
+
+use crate::delta_codec::DeltaKeySource;
+
+/// I-K15: the crypto-shred cache TTL lies in [5 s, 300 s].
+pub const MIN_TTL: Duration = Duration::from_secs(5);
+/// I-K15 upper bound.
+pub const MAX_TTL: Duration = Duration::from_secs(300);
+/// I-K15 default.
+pub const DEFAULT_TTL: Duration = Duration::from_secs(60);
+
+/// Clamp `ttl` into I-K15's range.
+#[must_use]
+pub fn clamp_ttl(ttl: Duration) -> Duration {
+    ttl.clamp(MIN_TTL, MAX_TTL)
+}
+
+/// One tenant's keys: every KEK epoch and the unwrapped tenant root.
+pub struct TenantKeyMaterial {
+    /// Never empty.
+    keks: BTreeMap<u64, Zeroizing<[u8; 32]>>,
+    root: Zeroizing<[u8; 32]>,
+}
+
+impl std::fmt::Debug for TenantKeyMaterial {
+    // I-K8: never print key material.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TenantKeyMaterial")
+            .field("kek_epochs", &self.keks.keys().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
+}
+
+impl TenantKeyMaterial {
+    /// Keys from their parts.
+    ///
+    /// # Errors
+    /// `KeyUnavailable` if `keks` is empty.
+    pub fn new(keks: BTreeMap<u64, [u8; 32]>, root: [u8; 32]) -> Result<Self, DeltaCodecError> {
+        if keks.is_empty() {
+            return Err(DeltaCodecError::KeyUnavailable);
+        }
+        Ok(Self {
+            keks: keks
+                .into_iter()
+                .map(|(e, k)| (e, Zeroizing::new(k)))
+                .collect(),
+            root: Zeroizing::new(root),
+        })
+    }
+
+    /// The newest KEK.
+    #[must_use]
+    pub fn current_kek(&self) -> TenantKek {
+        let (e, k) = self
+            .keks
+            .last_key_value()
+            .expect("TenantKeyMaterial::keks is never empty");
+        TenantKek::new(**k, KeyEpoch(*e))
+    }
+
+    /// The KEK at `epoch`, if this tenant has one.
+    #[must_use]
+    pub fn kek(&self, epoch: KeyEpoch) -> Option<TenantKek> {
+        self.keks.get(&epoch.0).map(|k| TenantKek::new(**k, epoch))
+    }
+
+    /// The tenant root (ADR-003 Rev 2): the secret behind the tenant's
+    /// dedup and chunk-secret scope keys.
+    #[must_use]
+    pub fn root(&self) -> &[u8; 32] {
+        &self.root
+    }
+}
+
+/// Fetches a tenant's keys, creating them on first use.
+#[async_trait::async_trait]
+pub trait TenantKeyFetcher: Send + Sync {
+    /// `TenantShredded` once crypto-shredded; `KeyUnavailable` when no
+    /// key source answers.
+    async fn fetch(&self, tenant: OrgId) -> Result<TenantKeyMaterial, DeltaCodecError>;
+}
+
+type KekAndRoot = ([u8; 32], [u8; 32]);
+
+/// Tenant keys generated and held in this process: random per tenant,
+/// never persisted, never shredded. Lost with the process, so only for
+/// an in-memory gateway with no keyserver (tests, embedded use). The
+/// server uses its keyserver-backed fetcher.
+#[derive(Default)]
+pub struct InProcessTenantKeys {
+    /// Per tenant: (KEK, root).
+    keys: Mutex<HashMap<OrgId, KekAndRoot>>,
+}
+
+#[async_trait::async_trait]
+impl TenantKeyFetcher for InProcessTenantKeys {
+    async fn fetch(&self, tenant: OrgId) -> Result<TenantKeyMaterial, DeltaCodecError> {
+        let (kek, root) = {
+            let mut keys = self
+                .keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(k) = keys.get(&tenant) {
+                *k
+            } else {
+                let random = || {
+                    kiseki_crypto::object_key::ObjectSecret::random()
+                        .map(|s| *s.as_bytes())
+                        .map_err(|_| DeltaCodecError::KeyUnavailable)
+                };
+                let k = (random()?, random()?);
+                keys.insert(tenant, k);
+                k
+            }
+        };
+        TenantKeyMaterial::new(BTreeMap::from([(1, kek)]), root)
+    }
+}
+
+type MasterKeyFn = Arc<dyn Fn() -> Option<Arc<crate::master_keys::MasterKeyRing>> + Send + Sync>;
+type ClockFn = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+/// The cache.
+pub struct TenantKeyCache {
+    fetcher: Arc<dyn TenantKeyFetcher>,
+    master: MasterKeyFn,
+    ttl: Duration,
+    clock: ClockFn,
+    entries: Mutex<HashMap<OrgId, (Instant, Arc<TenantKeyMaterial>)>>,
+}
+
+impl TenantKeyCache {
+    /// A cache over `fetcher`, holding entries for `ttl` (clamped to
+    /// I-K15's range). `master` returns the gateway's installed master
+    /// key, `None` while the node is keyless.
+    #[must_use]
+    pub fn new(fetcher: Arc<dyn TenantKeyFetcher>, master: MasterKeyFn, ttl: Duration) -> Self {
+        Self {
+            fetcher,
+            master,
+            ttl: clamp_ttl(ttl),
+            clock: Arc::new(Instant::now),
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Replace the clock (tests).
+    #[must_use]
+    pub fn with_clock(mut self, clock: ClockFn) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// `tenant`'s keys: cached if fetched within the TTL, else fetched.
+    ///
+    /// # Errors
+    /// The fetcher's verdict when a fetch is needed and fails. A shred
+    /// verdict also evicts the entry.
+    pub async fn tenant(&self, tenant: OrgId) -> Result<Arc<TenantKeyMaterial>, DeltaCodecError> {
+        self.tenant_until(tenant).await.map(|(keys, _)| keys)
+    }
+
+    /// [`Self::tenant`], plus the instant the entry expires. Anything
+    /// opened with these keys (cached plaintext) must not outlive it: a
+    /// crypto-shred then takes effect within the TTL (I-K15, I-CC12).
+    ///
+    /// # Errors
+    /// As [`Self::tenant`].
+    pub async fn tenant_until(
+        &self,
+        tenant: OrgId,
+    ) -> Result<(Arc<TenantKeyMaterial>, Instant), DeltaCodecError> {
+        let now = (self.clock)();
+        if let Some((at, keys)) = self.lock().get(&tenant) {
+            if now.saturating_duration_since(*at) < self.ttl {
+                return Ok((Arc::clone(keys), *at + self.ttl));
+            }
+        }
+        self.refetch(tenant).await
+    }
+
+    /// The KEK at `epoch` (or the current one) and the instant its entry
+    /// expires. An epoch newer than the cached entry refetches once.
+    ///
+    /// # Errors
+    /// The fetcher's verdict; `KeyUnavailable` if the tenant has no such
+    /// epoch.
+    pub async fn kek_until(
+        &self,
+        tenant: OrgId,
+        epoch: Option<KeyEpoch>,
+    ) -> Result<(TenantKek, Instant), DeltaCodecError> {
+        let (keys, until) = self.tenant_until(tenant).await?;
+        let Some(epoch) = epoch else {
+            return Ok((keys.current_kek(), until));
+        };
+        if let Some(k) = keys.kek(epoch) {
+            return Ok((k, until));
+        }
+        // Sealed under a KEK newer than the cached entry: the KEK rotated
+        // since this node fetched. One refetch.
+        let (keys, until) = self.refetch(tenant).await?;
+        keys.kek(epoch)
+            .map(|k| (k, until))
+            .ok_or(DeltaCodecError::KeyUnavailable)
+    }
+
+    async fn refetch(
+        &self,
+        tenant: OrgId,
+    ) -> Result<(Arc<TenantKeyMaterial>, Instant), DeltaCodecError> {
+        match self.fetcher.fetch(tenant).await {
+            Ok(keys) => {
+                let keys = Arc::new(keys);
+                let at = (self.clock)();
+                self.lock().insert(tenant, (at, Arc::clone(&keys)));
+                Ok((keys, at + self.ttl))
+            }
+            Err(e) => {
+                // Past the TTL (or on a shred) the old entry must not
+                // serve again.
+                self.lock().remove(&tenant);
+                Err(e)
+            }
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<OrgId, (Instant, Arc<TenantKeyMaterial>)>> {
+        // A poisoned map only ever holds whole entries: keep using it.
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl DeltaKeySource for TenantKeyCache {
+    async fn master_key(
+        &self,
+        epoch: Option<KeyEpoch>,
+    ) -> Result<SystemMasterKey, DeltaCodecError> {
+        // GH #358: any epoch the node holds opens; an epoch it does not
+        // hold (not yet fetched, or cut over) is unavailable, not wrong.
+        let ring = (self.master)().ok_or(DeltaCodecError::KeyUnavailable)?;
+        let m = match epoch {
+            Some(e) => ring.get(e).ok_or(DeltaCodecError::KeyUnavailable)?,
+            None => ring.current(),
+        };
+        Ok(SystemMasterKey::new(*m.material(), m.epoch))
+    }
+
+    async fn tenant_kek(
+        &self,
+        tenant: OrgId,
+        epoch: Option<KeyEpoch>,
+    ) -> Result<TenantKek, DeltaCodecError> {
+        self.kek_until(tenant, epoch).await.map(|(k, _)| k)
+    }
+}

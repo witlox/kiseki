@@ -1,0 +1,17 @@
+diff --git a/crates/kiseki-server/src/master_key.rs b/crates/kiseki-server/src/master_key.rs
+index be562d41..3b3146f0 100644
+--- a/crates/kiseki-server/src/master_key.rs
++++ b/crates/kiseki-server/src/master_key.rs
+@@ -140,7 +140,11 @@ pub fn boot_wait_from_env() -> Duration {
+ async fn try_once(source: &MasterKeySource) -> Result<Option<MasterKeyRing>, String> {
+     match source {
+         MasterKeySource::Keyserver(cfg) => {
+-            let update = fetch_master_key_epochs(cfg, &[]).await?;
++            let mut update = fetch_master_key_epochs(cfg, &[]).await?;
++            // MUTANT (I-K6): boot keeps only the current epoch, as before #358.
++            let current = update.current;
++            update.fetched.retain(|k| k.epoch == current);
++            update.retained = vec![current];
+             advance(None, update).map(Some)
+         }
+         MasterKeySource::DevInsecure => Ok(Some(MasterKeyRing::single(SystemMasterKey::new(

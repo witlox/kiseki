@@ -21,6 +21,8 @@ services for tracing, KMS, and identity.
 | Service | Image | Ports | Purpose |
 |---------|-------|-------|---------|
 | `kiseki-server` | `Dockerfile.server` (local build) | 2049, 9000, 9090, 9100, 9101 | Storage node |
+| `kiseki-keyserver1..3` | same image, `entrypoint: kiseki-keyserver` | 9400, 9401 (internal) | System key manager group and Internal-mode tenant key group (`docker-compose.keyserver.yml`) |
+| `keyserver-pki` | `alpine:3.20` (one-shot) | — | Writes test-only keyserver and node certificates (`tests/e2e/gen-keyserver-pki.sh`) |
 | `jaeger` | `jaegertracing/all-in-one:latest` | 4317, 16686 | Distributed tracing (OTLP) |
 | `vault` | `hashicorp/vault:1.19` | 8200 | Tenant KMS backend (Transit engine) |
 | `keycloak` | `quay.io/keycloak/keycloak:26.0` | 8080 | OIDC identity provider |
@@ -44,6 +46,8 @@ docker compose up --build -d && pytest tests/e2e/
 | 9090 | HTTP | Prometheus metrics + admin dashboard |
 | 9100 | gRPC | Data-path (log, chunk, composition, view) |
 | 9101 | gRPC | Workflow advisory |
+| 9400 | gRPC (mTLS) | `kiseki-keyserver` `KeyManagerService` and `TenantKeyStoreService` (internal, not published) |
+| 9401 | Raft (mTLS) | Both key groups' Raft between keyservers, multiplexed (internal, not published) |
 | 4317 | gRPC | Jaeger OTLP receiver |
 | 16686 | HTTP | Jaeger UI |
 | 8200 | HTTP | Vault API |
@@ -160,7 +164,9 @@ cluster that variable is ignored
 ### Verifying cluster health
 
 ```bash
-# /health is a liveness probe: it returns "OK" whenever the HTTP server is up
+# /health is a readiness probe: "OK" (200) once the node holds its system
+# master key from the keyserver group, 503 until then (GH #109). The compose
+# healthchecks use it, so `docker compose up --wait` means "can serve data".
 for port in 9090 9091 9092; do
   curl -fs http://localhost:$port/health && echo " :$port OK" || echo " :$port DOWN"
 done
@@ -279,7 +285,7 @@ Environment=KISEKI_NODE_ID=1
 Environment=KISEKI_RAFT_PEERS=1=node1.example.com:9300,2=node2.example.com:9300,3=node3.example.com:9300
 Environment=KISEKI_RAFT_ADDR=0.0.0.0:9300
 
-# TLS (CA, cert and key must all be set; KISEKI_CRL_PATH is not enforced)
+# TLS (CA, cert and key must all be set; KISEKI_CRL_PATH covers some listeners only)
 Environment=KISEKI_CA_PATH=/etc/kiseki/tls/ca.crt
 Environment=KISEKI_CERT_PATH=/etc/kiseki/tls/server.crt
 Environment=KISEKI_KEY_PATH=/etc/kiseki/tls/server.key
@@ -361,8 +367,9 @@ Before starting a production cluster, verify the following:
 - [ ] Cluster CA certificate generated and distributed to all nodes
 - [ ] Per-node server certificate signed by Cluster CA
 - [ ] Per-tenant client certificates signed by Cluster CA
-- [ ] Revocation plan that does not rely on `KISEKI_CRL_PATH` (it is
-      parsed but not enforced — see [Configuration](configuration.md#tls--mtls))
+- [ ] Revocation plan that does not rely on `KISEKI_CRL_PATH` alone (the
+      advisory stream has no TLS, and the keyserver's gRPC listener does
+      not check it — see [Configuration](configuration.md#tls--mtls))
 - [ ] Certificate SANs include all node hostnames and IP addresses
 - [ ] All certificates use ECDSA P-256 or RSA 2048+ keys
 

@@ -128,6 +128,56 @@ impl TlsConfig {
         key_pem: &[u8],
         crl_pem: Option<&[u8]>,
     ) -> Result<rustls::ServerConfig, TransportError> {
+        Self::server_config_for(ca_pem, cert_pem, key_pem, crl_pem, None)
+    }
+
+    /// As [`Self::server_config_with_crl`], and the client certificate
+    /// must also carry `role` (`spiffe://cluster/<role>/<id>`, see
+    /// [`crate::roles`]). A certificate of another role fails the
+    /// handshake (GH #109: only keyservers may speak the key group's Raft).
+    pub fn server_config_requiring_client_role(
+        ca_pem: &[u8],
+        cert_pem: &[u8],
+        key_pem: &[u8],
+        crl_pem: Option<&[u8]>,
+        role: &'static str,
+    ) -> Result<rustls::ServerConfig, TransportError> {
+        Self::server_config_for(ca_pem, cert_pem, key_pem, crl_pem, Some(role))
+    }
+
+    /// As [`Self::client_config`], and the server certificate must also
+    /// carry `role`, so this client never talks to a peer of another
+    /// role that answers at the address it dialled (GH #109: a key
+    /// group leader replicates master keys only to keyservers).
+    pub fn client_config_requiring_server_role(
+        ca_pem: &[u8],
+        cert_pem: &[u8],
+        key_pem: &[u8],
+        role: &'static str,
+    ) -> Result<rustls::ClientConfig, TransportError> {
+        let (mut config, ca_certs) = Self::client_config(ca_pem, cert_pem, key_pem)?;
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in ca_certs {
+            roots
+                .add(cert)
+                .map_err(|e| TransportError::ConfigError(format!("CA add: {e}")))?;
+        }
+        let inner = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
+            .build()
+            .map_err(|e| TransportError::ConfigError(format!("server verifier: {e}")))?;
+        config
+            .dangerous()
+            .set_certificate_verifier(Arc::new(crate::roles::RoleServerVerifier::new(inner, role)));
+        Ok(config)
+    }
+
+    fn server_config_for(
+        ca_pem: &[u8],
+        cert_pem: &[u8],
+        key_pem: &[u8],
+        crl_pem: Option<&[u8]>,
+        role: Option<&'static str>,
+    ) -> Result<rustls::ServerConfig, TransportError> {
         use rustls::pki_types::CertificateRevocationListDer;
 
         // Parse CA for client cert verification.
@@ -164,6 +214,10 @@ impl TlsConfig {
         let client_verifier = verifier_builder
             .build()
             .map_err(|e| TransportError::ConfigError(format!("client verifier: {e}")))?;
+        let client_verifier: Arc<dyn rustls::server::danger::ClientCertVerifier> = match role {
+            Some(role) => Arc::new(crate::roles::RoleClientVerifier::new(client_verifier, role)),
+            None => client_verifier,
+        };
 
         // Parse server cert chain and key.
         let server_certs: Vec<CertificateDer<'static>> =

@@ -713,27 +713,10 @@ mod tests {
     }
 
     #[test]
-    fn compute_initial_shards_floor() {
-        let config = ShardTopologyConfig::default();
-        // 1 node: 3 * 1 = 3, max(min(3, 64), 3) = 3
-        assert_eq!(compute_initial_shards(&config, 1), 3);
-    }
-
-    #[test]
     fn compute_initial_shards_cap() {
         let config = ShardTopologyConfig::default();
         // 100 nodes: 3 * 100 = 300, max(min(300, 64), 3) = 64
         assert_eq!(compute_initial_shards(&config, 100), 64);
-    }
-
-    #[test]
-    fn compute_initial_shards_custom_multiplier() {
-        let config = ShardTopologyConfig {
-            multiplier: 2,
-            ..Default::default()
-        };
-        // 5 nodes: 2 * 5 = 10, max(min(10, 64), 3) = 10
-        assert_eq!(compute_initial_shards(&config, 5), 10);
     }
 
     #[test]

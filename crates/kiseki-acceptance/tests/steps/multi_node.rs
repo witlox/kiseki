@@ -891,6 +891,447 @@ async fn then_every_chunk_tombstoned(w: &mut KisekiWorld) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// I-C2: a chunk is tombstoned only when no composition references it.
+//
+// Identical content under two keys dedups to one chunk (content-addressed
+// ids, `megabyte_payload`), refcount 2. Deleting one key must leave the
+// chunk live — refcount 1, tombstoned on no node — since the other key
+// still references it. The decision is the state machine's
+// `DecrementChunkRefcount` arm (tombstone on refcount 0).
+// ---------------------------------------------------------------------------
+
+async fn put_body_to_leader(w: &KisekiWorld, key: &str, body: &[u8]) -> String {
+    let guard = cluster(w);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let leader_id = guard.leader_id().await.expect("no leader");
+        let leader = guard.node(leader_id);
+        let url = format!("{}/default/{key}", leader.s3_base);
+        if let Ok(resp) = leader.http.put(&url).body(body.to_vec()).send().await {
+            if resp.status().is_success() {
+                return resp
+                    .headers()
+                    .get("etag")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.trim_matches('"').to_owned())
+                    .expect("S3 PUT response must carry ETag");
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "S3 PUT of {key} did not succeed within 30s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+async fn chunks_of(w: &KisekiWorld, etag: &str) -> Vec<String> {
+    let guard = cluster(w);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let mut chunks = composition_chunks_any_node(&guard, etag).await;
+        if !chunks.is_empty() {
+            chunks.sort();
+            return chunks;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "composition {etag} named no chunks on any node within 15s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
+async fn leader_refcount(w: &KisekiWorld, chunk_id_hex: &str) -> u64 {
+    let guard = cluster(w);
+    let leader_id = guard.leader_id().await.expect("no leader");
+    inspect_chunk(guard.node(leader_id), chunk_id_hex)
+        .await
+        .get("cluster_state")
+        .and_then(|v| v.get("refcount"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(u64::MAX)
+}
+
+#[when("a client writes the same 1MB under two keys")]
+async fn when_same_body_two_keys(w: &mut KisekiWorld) {
+    let body = megabyte_payload();
+    let stamp = unique_key();
+    let (k1, k2) = (format!("c2-{stamp}-a"), format!("c2-{stamp}-b"));
+    let e1 = put_body_to_leader(w, &k1, &body).await;
+    let e2 = put_body_to_leader(w, &k2, &body).await;
+    let s = &mut w.cluster.name_index_state;
+    s.insert("c2_key1".to_owned(), k1);
+    s.insert("c2_etag1".to_owned(), e1);
+    s.insert("c2_etag2".to_owned(), e2);
+}
+
+#[then("both keys share one chunk with refcount 2 on the leader")]
+async fn then_shared_refcount_two(w: &mut KisekiWorld) {
+    let e1 = w.cluster.name_index_state["c2_etag1"].clone();
+    let e2 = w.cluster.name_index_state["c2_etag2"].clone();
+    let c1 = chunks_of(w, &e1).await;
+    let c2 = chunks_of(w, &e2).await;
+    assert_eq!(c1, c2, "identical bodies must dedup to the same chunks");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    for c in &c1 {
+        loop {
+            let rc = leader_refcount(w, c).await;
+            if rc == 2 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "shared chunk {c} has refcount {rc} on the leader, want 2 — no dedup, \
+                 so the scenario would be vacuous",
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+    w.cluster
+        .name_index_state
+        .insert("c2_chunks".to_owned(), c1.join(","));
+}
+
+#[when("the first key is deleted via S3 DELETE")]
+async fn when_first_key_deleted(w: &mut KisekiWorld) {
+    let k1 = w.cluster.name_index_state["c2_key1"].clone();
+    let guard = cluster(w);
+    let leader_id = guard.leader_id().await.expect("no leader");
+    let leader = guard.node(leader_id);
+    let url = format!("{}/default/{k1}", leader.s3_base);
+    let resp = leader
+        .http
+        .delete(&url)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("DELETE {url}: {e}"));
+    assert!(
+        resp.status().is_success(),
+        "S3 DELETE {url} returned {}",
+        resp.status()
+    );
+}
+
+#[then(
+    "within 30 seconds the shared chunk's refcount on the leader drops to 1 and no node tombstones it"
+)]
+async fn then_refcount_one_not_tombstoned(w: &mut KisekiWorld) {
+    let chunks: Vec<String> = w.cluster.name_index_state["c2_chunks"]
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    for c in &chunks {
+        loop {
+            let rc = leader_refcount(w, c).await;
+            if rc == 1 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "shared chunk {c}: leader refcount {rc}, want 1 after one of two deletes",
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+    // The decrement has applied on the leader; give followers a moment
+    // to apply it too, then no node may hold a tombstone.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let guard = cluster(w);
+    for c in &chunks {
+        for n in guard.nodes() {
+            let state = inspect_chunk(n, c).await;
+            let tomb = state
+                .get("cluster_state")
+                .and_then(|v| v.get("tombstoned"))
+                .and_then(serde_json::Value::as_bool);
+            assert_eq!(
+                tomb,
+                Some(false),
+                "node-{} tombstoned chunk {c} while a live key still references it (I-C2): {state}",
+                n.node_id,
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// I-K10: a chunk id is keyed by default — never the plain content hash.
+//
+// The shipped server derives every chunk id `TenantIsolated` (keyed
+// BLAKE3 / HMAC-SHA256 under the tenant's dedup key). A chunk id equal to
+// the unkeyed hash of its plaintext piece is the opt-in cross-tenant form,
+// which no shipped tenant has chosen, and would make co-occurrence across
+// tenants observable (A-K4).
+// ---------------------------------------------------------------------------
+
+#[then("every chunk id of the written object is keyed, not the hash of its plaintext")]
+async fn then_chunk_ids_keyed(w: &mut KisekiWorld) {
+    let etag = w.cluster.last_etag.clone().expect("etag missing");
+    let body = w
+        .cluster
+        .expected_body
+        .clone()
+        .expect("expected_body missing");
+    let mut chunks = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while chunks.is_empty() {
+        let guard = cluster(w);
+        chunks = composition_chunks_any_node(&guard, &etag).await;
+        assert!(
+            !chunks.is_empty() || std::time::Instant::now() < deadline,
+            "composition {etag} named no chunks on any node within 15s"
+        );
+        if chunks.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+    let unkeyed: Vec<String> = body
+        .chunks(kiseki_gateway::mem_gateway::MAX_PLAINTEXT_PER_CHUNK)
+        .map(|piece| {
+            let id = kiseki_crypto::chunk_id::derive_chunk_id(
+                piece,
+                kiseki_common::tenancy::DedupPolicy::CrossTenant,
+                None,
+            )
+            .expect("unkeyed derivation");
+            id.0.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        })
+        .collect();
+    assert_eq!(
+        chunks.len(),
+        unkeyed.len(),
+        "one chunk per {}-byte piece expected: chunks={chunks:?}",
+        kiseki_gateway::mem_gateway::MAX_PLAINTEXT_PER_CHUNK,
+    );
+    for c in &chunks {
+        assert!(
+            !unkeyed.contains(&c.to_ascii_lowercase()),
+            "chunk id {c} is the unkeyed hash of its plaintext — the opt-in \
+             cross-tenant form, which no shipped tenant chose (I-K10)",
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// I-L1: every replica holds the same committed log.
+//
+// Each node's `LogService.ReadDeltas` answers from its own replica's state
+// machine. After writes, once every node has applied up to the same tip,
+// the three logs must be byte-identical (wire encoding, header included).
+// A replica that applies a committed entry differently — local clock,
+// local state — diverges here.
+// ---------------------------------------------------------------------------
+
+async fn node_log(node: &NodeHandle) -> std::collections::BTreeMap<u64, Vec<u8>> {
+    use prost::Message;
+    let port = node.ports.grpc_data;
+    let channel = tonic::transport::Channel::from_shared(format!("http://127.0.0.1:{port}"))
+        .expect("data URI")
+        .connect()
+        .await
+        .unwrap_or_else(|e| panic!("connect to node-{}'s data port: {e}", node.node_id));
+    let mut client = kiseki_proto::v1::log_service_client::LogServiceClient::new(channel);
+    let mut out = std::collections::BTreeMap::new();
+    let mut from = 1u64;
+    loop {
+        let page = client
+            .read_deltas(kiseki_proto::v1::ReadDeltasRequest {
+                shard_id: Some(kiseki_proto::v1::ShardId {
+                    value: uuid::Uuid::from_u128(1).to_string(),
+                }),
+                from,
+                to: u64::MAX,
+            })
+            .await
+            .unwrap_or_else(|e| panic!("ReadDeltas on node-{}: {e}", node.node_id))
+            .into_inner()
+            .deltas;
+        let Some(last) = page
+            .last()
+            .and_then(|d| d.header.as_ref())
+            .map(|h| h.sequence)
+        else {
+            return out;
+        };
+        for d in page {
+            let seq = d.header.as_ref().map_or(0, |h| h.sequence);
+            out.insert(seq, d.encode_to_vec());
+        }
+        from = last + 1;
+    }
+}
+
+#[when(regex = r"^a client writes (\d+) objects via the leader$")]
+async fn when_writes_n_via_leader(w: &mut KisekiWorld, n: usize) {
+    let stamp = unique_key();
+    for i in 0..n {
+        let leader = cluster(w).leader_id().await.expect("no leader");
+        let k = format!("l1-{stamp}-{i}");
+        when_s3_put_keyed_to_node(w, format!("body-{k}"), k, leader).await;
+    }
+}
+
+#[then("every node holds the same committed log for the shard")]
+async fn then_logs_identical(w: &mut KisekiWorld) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let guard = cluster(w);
+        let mut logs = Vec::new();
+        for n in guard.nodes() {
+            logs.push((n.node_id, node_log(n).await));
+        }
+        let tips: Vec<u64> = logs
+            .iter()
+            .map(|(_, l)| l.keys().next_back().copied().unwrap_or(0))
+            .collect();
+        if tips.iter().all(|t| *t == tips[0]) && tips[0] > 0 {
+            let (id0, base) = &logs[0];
+            for (id, l) in &logs[1..] {
+                let differing: Vec<u64> = base
+                    .iter()
+                    .filter(|(s, b)| l.get(*s) != Some(*b))
+                    .map(|(s, _)| *s)
+                    .take(5)
+                    .collect();
+                assert!(
+                    differing.is_empty() && l.len() == base.len(),
+                    "node-{id} and node-{id0} hold different committed logs at tip {} \
+                     (I-L1); first differing sequences: {differing:?}",
+                    tips[0],
+                );
+            }
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "replica tips did not converge within 20s: {tips:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// I-L2: an acknowledged write is never lost between ack and incorporation.
+//
+// The leader acknowledges on the intent quorum and incorporates later. With
+// its committer held, a write is acknowledged but not in the log; killing
+// the leader then leaves the write only in the replicas' intent stores, and
+// the new leader's recovery must incorporate it. An intent removed before
+// its delta is incorporated is an acknowledged write lost for good.
+// ---------------------------------------------------------------------------
+
+#[given("the leader's incorporation is paused")]
+async fn given_leader_incorporation_paused(w: &mut KisekiWorld) {
+    let guard = cluster(w);
+    let leader = guard.leader_id().await.expect("no leader");
+    let node = guard.node(leader);
+    let url = node.admin_url("admin/test/incorporate/pause/1");
+    let resp = node
+        .http
+        .post(&url)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("POST {url}: {e}"));
+    assert!(
+        resp.status().is_success(),
+        "incorporate pause knob {url}: {}",
+        resp.status()
+    );
+}
+
+#[when("a client S3 PUTs an object to the leader and it is acknowledged")]
+async fn when_put_acked_on_leader(w: &mut KisekiWorld) {
+    let key = format!("l2-{}", unique_key());
+    let body = format!("body-{key}");
+    {
+        let guard = cluster(w);
+        let leader = guard.leader_id().await.expect("no leader");
+        let node = guard.node(leader);
+        let url = s3_node_url(node, &key);
+        let resp = node
+            .http
+            .put(&url)
+            .body(body.clone().into_bytes())
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("PUT {url}: {e}"));
+        let status = resp.status();
+        assert!(
+            status.is_success(),
+            "the leader must acknowledge on the intent quorum even while \
+             incorporation is held; got {status}: {}",
+            resp.text().await.unwrap_or_default(),
+        );
+    }
+    let s = &mut w.cluster.name_index_state;
+    s.insert("l2_key".to_owned(), key);
+    s.insert("l2_body".to_owned(), body);
+}
+
+#[then("no follower can read the acknowledged object yet")]
+async fn then_followers_cannot_read_yet(w: &mut KisekiWorld) {
+    // The discriminator: if incorporation were not actually held, the
+    // write would reach the log, the kill below would lose nothing, and
+    // the scenario could not fail.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let key = w.cluster.name_index_state["l2_key"].clone();
+    let guard = cluster(w);
+    let leader = guard.leader_id().await.expect("no leader");
+    for n in guard.nodes().filter(|n| n.node_id != leader) {
+        let url = s3_node_url(n, &key);
+        let status = n.http.get(&url).send().await.map(|r| r.status());
+        assert!(
+            matches!(status, Ok(s) if s == reqwest::StatusCode::NOT_FOUND),
+            "node-{} can read {key} already ({status:?}) — incorporation was not held",
+            n.node_id,
+        );
+    }
+}
+
+#[then(regex = r"^within (\d+) seconds the acknowledged object is readable from the new leader$")]
+async fn then_acked_object_readable(w: &mut KisekiWorld, secs: u64) {
+    let key = w.cluster.name_index_state["l2_key"].clone();
+    let body = w.cluster.name_index_state["l2_body"].clone();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let mut last: String;
+    loop {
+        {
+            // `ClusterHarness::leader_id` asks node-1, which may be the
+            // killed leader; ask a surviving node instead.
+            let guard = cluster(w);
+            let killed = w.cluster.killed_leader;
+            let alive = guard
+                .nodes()
+                .find(|n| Some(n.node_id) != killed)
+                .expect("at least one alive node");
+            if let Some(leader) = leader_id_via(alive).await.filter(|l| Some(*l) != killed) {
+                let node = guard.node(leader);
+                let url = s3_node_url(node, &key);
+                match node.http.get(&url).send().await {
+                    Ok(r) if r.status().is_success() => {
+                        let got = r.text().await.unwrap_or_default();
+                        assert_eq!(got, body, "the recovered object has the wrong body");
+                        return;
+                    }
+                    Ok(r) => last = format!("node-{leader}: {}", r.status()),
+                    Err(e) => last = format!("node-{leader}: {e}"),
+                }
+            } else {
+                last = "no leader reported by a surviving node".to_owned();
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "acknowledged write {key} is not readable from the new leader within {secs}s \
+             (last {last}) — it was lost between ack and incorporation (I-L2)",
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
 #[then("every chunk of the composition has refcount 1 on the new leader")]
 async fn then_refcount_one_on_new_leader(w: &mut KisekiWorld) {
     let etag = w.cluster.last_etag.clone().expect("etag missing");
@@ -1634,6 +2075,79 @@ async fn then_all_fabric_allowed(w: &mut KisekiWorld) {
     }
 }
 
+/// I-CS1: deny incoming `intent_put` on the two non-leader nodes, the
+/// intent-path twin of D-5's fabric deny. The chunk fabric stays open, so
+/// the chunk quorum (I-L5) is met and only the intent quorum can refuse.
+#[given("the two non-leader nodes have their incoming intents denied")]
+async fn given_non_leader_intents_denied(w: &mut KisekiWorld) {
+    let followers: Vec<u64> = {
+        let guard = cluster(w);
+        let any = guard.nodes().next().expect("at least one node");
+        let leader = leader_id_via(any)
+            .await
+            .expect("leader_id from /admin/cluster/info");
+        guard
+            .nodes()
+            .map(|n| n.node_id)
+            .filter(|id| *id != leader)
+            .collect()
+    };
+    for id in &followers {
+        set_node_intent_deny(w, *id, true).await;
+    }
+}
+
+/// I-CS1 cleanup: re-allow every node's incoming `intent_put`.
+#[then("all nodes' incoming intents are allowed")]
+async fn then_all_intents_allowed(w: &mut KisekiWorld) {
+    let ids: Vec<u64> = {
+        let guard = cluster(w);
+        guard.nodes().map(|n| n.node_id).collect()
+    };
+    for id in ids {
+        set_node_intent_deny(w, id, false).await;
+    }
+}
+
+/// I-CS1: the PUT must be refused by the INTENT quorum, not the chunk
+/// quorum. The gateway reports an intent shortfall as `intent quorum: …`
+/// (`mem_gateway.rs`, decoupled-ack path), so a chunk-side `quorum lost`
+/// cannot satisfy this step.
+#[then(regex = r"^a (\d+)MB S3 PUT to the leader fails with intent quorum lost$")]
+async fn then_put_to_leader_fails_intent_quorum_lost(w: &mut KisekiWorld, mb: usize) {
+    let body = vec![0u8; mb * ONE_MEBIBYTE];
+    let bucket = w
+        .cluster
+        .bucket
+        .clone()
+        .unwrap_or_else(|| "default".to_owned());
+    let key = format!("bdd-intent-quorum-lost-{}", uuid::Uuid::new_v4().simple());
+    let guard = cluster(w);
+    let any = guard.nodes().next().expect("at least one node");
+    let lid = leader_id_via(any)
+        .await
+        .expect("leader_id from /admin/cluster/info");
+    let leader = guard.node(lid);
+    let url = format!("{}/{bucket}/{key}", leader.s3_base);
+    let resp = leader
+        .http
+        .put(&url)
+        .body(body)
+        .send()
+        .await
+        .expect("HTTP PUT to leader failed at transport layer");
+    let status = resp.status();
+    let body_txt = resp.text().await.unwrap_or_default();
+    assert!(
+        !status.is_success()
+            && body_txt.contains("intent quorum")
+            && body_txt.contains("quorum lost"),
+        "direct S3 PUT to the leader (node-{lid}) returned {status} body={body_txt:?}; \
+         wanted 5xx with `intent quorum` and `quorum lost` — the write must not be \
+         acknowledged when neither peer accepts the intent (I-CS1)",
+    );
+}
+
 /// Drops every local fragment of the most-recently-written chunk
 /// on `node_id` via the test-only `DELETE
 /// /admin/test/chunk/{id}/fragment/{idx}` endpoint. Discovers the
@@ -1781,6 +2295,25 @@ async fn set_node_fabric_deny(w: &mut KisekiWorld, node_id: u64, deny: bool) {
     );
 }
 
+/// Toggle the test-only `intent_put` deny knob on `node_id`.
+async fn set_node_intent_deny(w: &mut KisekiWorld, node_id: u64, deny: bool) {
+    let guard = cluster(w);
+    let node = guard.node(node_id);
+    let flag = if deny { "1" } else { "0" };
+    let url = node.admin_url(&format!("admin/test/intent/deny-incoming/{flag}"));
+    let resp = node
+        .http
+        .post(&url)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("POST {url}: {e}"));
+    assert!(
+        resp.status().is_success(),
+        "set intent deny={deny} on node-{node_id}: {}",
+        resp.status(),
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Baseline-snapshot helpers (singleton-aware metric assertions)
 // ---------------------------------------------------------------------------
@@ -1872,6 +2405,206 @@ fn parse_counter(text: &str, name: &str) -> u64 {
 fn s3_node_url(node: &NodeHandle, key: &str) -> String {
     let flat = key.replace('/', "-");
     format!("{}/default/{flat}", node.s3_base)
+}
+
+// ---------------------------------------------------------------------------
+// I-X3: pruning never outruns a replica's composition store.
+//
+// The watermark round proposes the minimum hydrator position over every
+// voter (`watermark_advance_decision`). A follower whose hydrator is held
+// keeps reporting its lagging position; pruning must stop there, so when
+// the follower resumes it rebuilds its composition store from the retained
+// deltas. If pruning passed it, its hydrator halts (I-CP5b) and the objects
+// written meanwhile never reach its store.
+// ---------------------------------------------------------------------------
+
+#[given("a 3-node kiseki cluster with a fast watermark round")]
+async fn given_3_node_fast_watermark(w: &mut KisekiWorld) {
+    let cluster_arc = crate::steps::cluster_harness::acquire_cluster_3_fast_watermark()
+        .await
+        .expect("failed to start the fast-watermark 3-node cluster");
+    let guard = cluster_arc.lock_owned().await;
+    let leader = guard.leader_id().await;
+    assert!(
+        leader.is_some(),
+        "fast-watermark cluster has no elected leader"
+    );
+    w.cluster.cluster_guard = Some(guard);
+    w.cluster.bucket = Some("default".to_owned());
+}
+
+async fn set_hydrator_paused(node: &NodeHandle, paused: bool) {
+    let url = node.admin_url(&format!("admin/test/hydrator/pause/{}", u8::from(paused)));
+    let resp = node
+        .http
+        .post(&url)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("POST {url}: {e}"));
+    assert!(
+        resp.status().is_success(),
+        "hydrator pause knob {url}: {}",
+        resp.status()
+    );
+}
+
+#[given("one follower's hydrator is paused")]
+async fn given_follower_hydrator_paused(w: &mut KisekiWorld) {
+    let follower = {
+        let guard = cluster(w);
+        let leader = guard.leader_id().await.expect("no leader");
+        let follower = (1..=3).find(|id| *id != leader).expect("no follower");
+        set_hydrator_paused(guard.node(follower), true).await;
+        follower
+    };
+    w.cluster
+        .name_index_state
+        .insert("paused_follower".to_owned(), follower.to_string());
+}
+
+fn paused_follower(w: &KisekiWorld) -> u64 {
+    w.cluster
+        .name_index_state
+        .get("paused_follower")
+        .and_then(|s| s.parse().ok())
+        .expect("paused_follower missing — the pause step must run first")
+}
+
+#[when(regex = r"^a client writes (\d+) objects via the leader while it is paused$")]
+async fn when_writes_while_paused(w: &mut KisekiWorld, n: usize) {
+    let stamp = unique_key();
+    let keys: Vec<String> = (0..n).map(|i| format!("x3-{stamp}-{i}")).collect();
+    for k in &keys {
+        let leader = cluster(w).leader_id().await.expect("no leader");
+        when_s3_put_keyed_to_node(w, format!("body-{k}"), k.clone(), leader).await;
+    }
+    w.cluster
+        .name_index_state
+        .insert("x3_keys".to_owned(), keys.join(","));
+    // Several 500 ms watermark rounds run while the follower lags.
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+}
+
+#[when("the follower's hydrator is resumed")]
+async fn when_follower_resumed(w: &mut KisekiWorld) {
+    let id = paused_follower(w);
+    let guard = cluster(w);
+    set_hydrator_paused(guard.node(id), false).await;
+}
+
+#[then("the follower serves every object written while it was paused, without a stalled hydrator")]
+async fn then_follower_caught_up(w: &mut KisekiWorld) {
+    let id = paused_follower(w);
+    assert_caught_up(w, id, "x3_keys", "I-X3").await;
+}
+
+/// Node `id` serves every object listed under `keys_name`, and its
+/// composition hydrator is not halted on a gap.
+async fn assert_caught_up(w: &mut KisekiWorld, id: u64, keys_name: &str, lemma: &str) {
+    let keys: Vec<String> = w
+        .cluster
+        .name_index_state
+        .get(keys_name)
+        .unwrap_or_else(|| panic!("{keys_name} missing"))
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    for k in &keys {
+        then_s3_get_keyed_on_node(w, k.clone(), id, format!("body-{k}")).await;
+    }
+    let guard = cluster(w);
+    let node = guard.node(id);
+    let url = format!("http://127.0.0.1:{}/metrics", node.ports.metrics);
+    let body = node
+        .http
+        .get(&url)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("GET {url}: {e}"))
+        .text()
+        .await
+        .unwrap_or_default();
+    let stalled: Vec<&str> = body
+        .lines()
+        .filter(|l| l.starts_with("kiseki_composition_hydrator_stalled"))
+        .collect();
+    assert!(
+        !stalled.is_empty(),
+        "node-{id} exposes no hydrator_stalled gauge: {url}"
+    );
+    assert!(
+        stalled.iter().all(|l| l.trim_end().ends_with(" 0")),
+        "node-{id}'s hydrator halted: pruning passed its lagging position ({lemma}): {stalled:?}",
+    );
+}
+
+// I-L4: two followers paused at different positions. When the first
+// resumes, the slowest consumer becomes the second, and the watermark
+// advances to its position while the tip is already well past it. A GC
+// boundary beyond the slowest consumer prunes deltas the second still
+// needs; its hydrator then halts on the gap when it resumes.
+
+#[when("the second follower's hydrator is paused")]
+async fn given_second_follower_paused(w: &mut KisekiWorld) {
+    let first = paused_follower(w);
+    let second = {
+        let guard = cluster(w);
+        let leader = guard.leader_id().await.expect("no leader");
+        let second = (1..=3)
+            .find(|id| *id != leader && *id != first)
+            .expect("no second follower");
+        set_hydrator_paused(guard.node(second), true).await;
+        second
+    };
+    w.cluster
+        .name_index_state
+        .insert("second_paused_follower".to_owned(), second.to_string());
+}
+
+fn second_paused_follower(w: &KisekiWorld) -> u64 {
+    w.cluster
+        .name_index_state
+        .get("second_paused_follower")
+        .and_then(|s| s.parse().ok())
+        .expect("second_paused_follower missing — its pause step must run first")
+}
+
+#[when(regex = r"^a client writes (\d+) more objects via the leader$")]
+async fn when_writes_more(w: &mut KisekiWorld, n: usize) {
+    let stamp = unique_key();
+    let keys: Vec<String> = (0..n).map(|i| format!("l4-{stamp}-{i}")).collect();
+    for k in &keys {
+        let leader = cluster(w).leader_id().await.expect("no leader");
+        when_s3_put_keyed_to_node(w, format!("body-{k}"), k.clone(), leader).await;
+    }
+    w.cluster
+        .name_index_state
+        .insert("l4_keys".to_owned(), keys.join(","));
+}
+
+#[when("the first follower's hydrator is resumed and the watermark advances")]
+async fn when_first_resumed_and_advances(w: &mut KisekiWorld) {
+    let id = paused_follower(w);
+    {
+        let guard = cluster(w);
+        set_hydrator_paused(guard.node(id), false).await;
+    }
+    // The first follower catches up; several 500 ms rounds then advance
+    // the watermark to the second follower's (paused) position.
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+}
+
+#[when("the second follower's hydrator is resumed")]
+async fn when_second_resumed(w: &mut KisekiWorld) {
+    let id = second_paused_follower(w);
+    let guard = cluster(w);
+    set_hydrator_paused(guard.node(id), false).await;
+}
+
+#[then("the second follower serves every object written while it was paused, without a stalled hydrator")]
+async fn then_second_caught_up(w: &mut KisekiWorld) {
+    let id = second_paused_follower(w);
+    assert_caught_up(w, id, "l4_keys", "I-L4").await;
 }
 
 #[when(regex = r#"^a client S3 PUTs "([^"]*)" to key "([^"]*)" on node-(\d+)$"#)]

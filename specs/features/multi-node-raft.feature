@@ -423,13 +423,78 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   # election. Distinct failure mode from the EC 4+2 6-node D-5 promotion
   # (which conflates fabric and Raft loss because killing 3 of 6 also
   # breaks Raft majority).
-  @integration @multi-node @cross-node
+  @integration @multi-node @cross-node @lemma:I-L5
   Scenario: Write requires 2-of-3 quorum (D-5)
     Given a 3-node kiseki cluster
     And the two non-leader nodes have their incoming fabric denied
     Then a 1MB S3 PUT to the leader fails with quorum lost
     And the leader's fabric_quorum_lost_total ticked at least 1
     And all nodes' incoming fabric is allowed
+
+  # I-CS1 falsifier: the intent-path twin of D-5. The chunk fabric stays
+  # open, so the chunk quorum (I-L5) is met; only the intent quorum can
+  # refuse. Uses the test-only `POST /admin/test/intent/deny-incoming/{0|1}`.
+  @integration @multi-node @cross-node @lemma:I-CS1
+  Scenario: Write is not acknowledged without a 2-of-3 intent quorum (I-CS1)
+    Given a 3-node kiseki cluster
+    And the two non-leader nodes have their incoming intents denied
+    Then a 1MB S3 PUT to the leader fails with intent quorum lost
+    And all nodes' incoming intents are allowed
+
+  # I-L1 falsifier: replicas agree on the committed log. Each node's
+  # ReadDeltas answers from its own replica; once their tips meet, the
+  # logs must be byte-identical.
+  @integration @multi-node @cross-node @lemma:I-L1
+  Scenario: Every replica holds the same committed log (I-L1)
+    Given a 3-node kiseki cluster
+    When a client writes 5 objects via the leader
+    Then every node holds the same committed log for the shard
+
+  # I-L2 falsifier: an intent leaves the intent set only into the log.
+  # The leader's committer is held (test-only
+  # `POST /admin/test/incorporate/pause/{0|1}`), so a write is acknowledged
+  # on the intent quorum but not incorporated; the leader is then killed,
+  # and the new leader must recover the write from the replicas' intents.
+  @integration @multi-node @cross-node @lemma:I-L2
+  Scenario: An acknowledged write survives losing the leader before incorporation (I-L2)
+    Given a 3-node kiseki cluster
+    And the leader's incorporation is paused
+    When a client S3 PUTs an object to the leader and it is acknowledged
+    Then no follower can read the acknowledged object yet
+    When the current leader is killed
+    Then a new leader is elected within 15 seconds
+    And within 30 seconds the acknowledged object is readable from the new leader
+    And the killed node is restarted and rejoins the cluster
+
+  # I-X3 falsifier: a replica's composition store stays reconstructible
+  # from its shard's retained deltas. The watermark round prunes only to
+  # the minimum hydrator position over every voter; a follower held behind
+  # (test-only `POST /admin/test/hydrator/pause/{0|1}`) must find its
+  # deltas still there when it resumes. Own cluster: the round runs every
+  # 500 ms instead of the harness's 24 h pin.
+  @integration @multi-node @cross-node @lemma:I-X3
+  Scenario: Pruning never passes a lagging replica's composition store (I-X3)
+    Given a 3-node kiseki cluster with a fast watermark round
+    And one follower's hydrator is paused
+    When a client writes 5 objects via the leader while it is paused
+    And the follower's hydrator is resumed
+    Then the follower serves every object written while it was paused, without a stalled hydrator
+
+  # I-L4 falsifier: the GC boundary never passes the slowest consumer. Two
+  # followers are paused at different positions; resuming the first makes
+  # the second the slowest while the tip is already past it, so the
+  # watermark advances to a position with live deltas above it. A boundary
+  # beyond the slowest consumer prunes deltas the second still needs.
+  @integration @multi-node @cross-node @lemma:I-L4
+  Scenario: Pruning never passes the slowest consumer while another catches up (I-L4)
+    Given a 3-node kiseki cluster with a fast watermark round
+    And one follower's hydrator is paused
+    When a client writes 5 objects via the leader while it is paused
+    And the second follower's hydrator is paused
+    And a client writes 5 more objects via the leader
+    And the first follower's hydrator is resumed and the watermark advances
+    And the second follower's hydrator is resumed
+    Then the second follower serves every object written while it was paused, without a stalled hydrator
 
   # Promoted to @integration. Now reproducible: `write_chunk`
   # early-exits on `min_acks` (the slow peer's PutFragment is
@@ -553,24 +618,54 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     Then ListShards via node-1 admin gRPC reports both halves of the split
     And the split boundary GetShard reports is the full-width 256-bit midpoint, not the per-byte average
 
+  # GH #338 (owner, 2026-12-15): MergeShards reported success while
+  # copying no deltas. Until its copy and retire phases are wired it
+  # refuses, and the split it would have undone stays in place.
   @integration @multi-node @shard-mgmt
-  Scenario: Admin SplitShard followed by MergeShards round-trips via admin gRPC (ADR-033, ADR-034)
+  Scenario: MergeShards is refused until its copy and retire phases are wired (GH #338)
     Given a 3-node kiseki cluster
     When the admin calls SplitShard for the bootstrap shard via node-1 admin gRPC
-    And the admin calls MergeShards merging the right back into the left via node-1 admin gRPC
-    Then the MergeShards response merged_shard_id equals the left shard id
+    And the admin asks MergeShards to merge the right back into the left via node-1 admin gRPC
+    Then MergeShards is refused with FAILED_PRECONDITION naming the unbuilt copy and retire phases
+    And ListShards via node-1 admin gRPC reports both halves of the split
     And the bootstrap shard remains queryable on every node
+
+  # GH #342 (owner, 2026-12-15): nothing in production calls
+  # `execute_drain`, so a drain migrates no shard and replaces no voter.
+  # Until it does, a drain request is refused for that reason.
+  @integration @multi-node @shard-mgmt
+  Scenario: A node drain is refused until drain execution is wired (GH #342)
+    Given a 3-node kiseki cluster
+    When the operator requests a drain of node-3 via node-1's admin HTTP API
+    Then the drain is refused naming its unbuilt execution
+    And node-1's admin HTTP API lists no drain in progress
 
   # ADR-033 §4 (Phase B): the control-plane Raft group's apply hook
   # creates the new shard's per-shard Raft group locally on every
   # node — leader explicitly initializes membership after the
   # control-plane RecordSplit commits. Pins that gap closure: pre-#4
   # the new shard existed only on the calling node.
+  # Split escalation (2026-12-15, option 1): a split writes the source
+  # shard's group and the new shard's, so it must run where the source is
+  # led, not wherever the control-plane leader happens to be. Before the
+  # fix this failed whenever the two leaders differed; the scenario forces
+  # them apart (test-only transfer-leader knob) on a cluster of its own.
   @integration @multi-node @shard-mgmt @cross-node
+  Scenario: SplitShard succeeds when the source shard's leader does not lead the control plane (ADR-033 §4)
+    Given a 3-node kiseki cluster of its own for split routing
+    And the bootstrap shard's leadership is moved off the control-plane leader
+    When the admin calls SplitShard for the bootstrap shard via node-1 admin gRPC
+    Then ListShards via node-1 admin gRPC reports both halves of the split
+    And the split boundary GetShard reports is the full-width 256-bit midpoint, not the per-byte average
+
+  # Also the I-L15 falsifier: the split reaches every node only through
+  # the control-plane log, so each node must know the new shard by id.
+  @integration @multi-node @shard-mgmt @cross-node @lemma:I-L15
   Scenario: SplitShard creates the new shard's per-shard Raft group on every node (ADR-033 §4)
     Given a 3-node kiseki cluster
     When the admin calls SplitShard for the bootstrap shard via node-1 admin gRPC
     Then every node logged the apply hook registering the new shard locally
+    And every node knows the split's new shard locally
 
   # P3a refusal contract (error-taxonomy 41b23b5, GH #223): a shard
   # whose delta log has been pruned (gc boundary > 1) REFUSES

@@ -1162,7 +1162,7 @@ cost zero fsyncs.
 
 **The separate-`Database` precondition is load-bearing, not
 incidental.** Probe 4 (2026-12-14,
-`fsync_isolation.rs::shared_database_amortisation_under_concurrent_writers`)
+`fsync_isolation.rs::measure_shared_database_amortisation_under_concurrent_writers`)
 measures concurrent writers against one shared `Database` as **linear
 in `n`** (5.47 → 42.93 ms for 1 → 8 writers) versus **near-flat**
 across separate ones (5.69 → 8.75 ms, 1.54×) — a serialising journal

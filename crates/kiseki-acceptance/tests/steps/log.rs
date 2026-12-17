@@ -2158,3 +2158,173 @@ async fn then_no_key_out_of_range(w: &mut KisekiWorld) {
         "write to new shard in-range should succeed"
     );
 }
+
+// === I-L3: a committed delta is immutable (Phase 24) ===
+//
+// Over the real wire on the shared 3-node cluster, the Raft path
+// (`RaftShardStore` / `ShardSmInner`). Record every committed delta of the
+// bootstrap shard as node-1 reports it, write more (a new object and an
+// overwrite of the first), read again, and require every sequence still
+// present to be byte-identical. A delta may disappear (GC, compaction:
+// other invariants), never change. The step also requires that a recorded
+// delta survived and that new deltas were committed, so the comparison
+// cannot be vacuous. Not covered: the single-node `PersistentShardStore`
+// path. Mutant: `verification/mutants/I-L3.patch` (Raft apply rewrites the
+// previous delta).
+
+fn il3_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+fn il3_body(tag: u8) -> Vec<u8> {
+    (0..256 * 1024u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8 ^ tag)
+        .collect()
+}
+
+fn il3_cluster(w: &KisekiWorld) -> &crate::steps::cluster_harness::ClusterHarness {
+    w.cluster
+        .cluster_guard
+        .as_ref()
+        .expect("no cluster: `Given a 3-node kiseki cluster` must run first")
+}
+
+/// PUT through node-1, retrying on the leader a follower names.
+async fn il3_put(w: &KisekiWorld, key: &str, body: Vec<u8>) {
+    let cluster = il3_cluster(w);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut node_id = 1;
+    loop {
+        let node = cluster.node(node_id);
+        let url = format!("{}/default/{key}", node.s3_base);
+        let resp = node.http.put(&url).body(body.clone()).send().await;
+        if matches!(&resp, Ok(r) if r.status().is_success()) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "S3 PUT {key} did not succeed within 30s: {resp:?}"
+        );
+        node_id = cluster.leader_id().await.unwrap_or(1);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+/// Every committed delta of the bootstrap shard on node-1, keyed by
+/// sequence, as the server's wire encoding. Paged: `ReadDeltas` returns at
+/// most 1,000 deltas per call.
+async fn il3_read_all(w: &KisekiWorld) -> std::collections::BTreeMap<u64, Vec<u8>> {
+    use prost::Message;
+    let port = il3_cluster(w).node(1).ports.grpc_data;
+    let channel = tonic::transport::Channel::from_shared(format!("http://127.0.0.1:{port}"))
+        .expect("node-1 data URI")
+        .connect()
+        .await
+        .expect("connect to node-1's data port");
+    let mut client = kiseki_proto::v1::log_service_client::LogServiceClient::new(channel);
+    let mut out = std::collections::BTreeMap::new();
+    let mut from = 1u64;
+    loop {
+        let page = client
+            .read_deltas(kiseki_proto::v1::ReadDeltasRequest {
+                shard_id: Some(kiseki_proto::v1::ShardId {
+                    value: uuid::Uuid::from_u128(1).to_string(),
+                }),
+                from,
+                to: u64::MAX,
+            })
+            .await
+            .expect("LogService.ReadDeltas on node-1")
+            .into_inner()
+            .deltas;
+        let Some(last) = page
+            .last()
+            .and_then(|d| d.header.as_ref())
+            .map(|h| h.sequence)
+        else {
+            return out;
+        };
+        for d in page {
+            let seq = d.header.as_ref().map_or(0, |h| h.sequence);
+            out.insert(seq, d.encode_to_vec());
+        }
+        from = last + 1;
+    }
+}
+
+#[when("a client S3 PUTs an object and every committed delta is recorded")]
+async fn when_il3_put_and_record(w: &mut KisekiWorld) {
+    il3_put(w, "il3-a.bin", il3_body(0x11)).await;
+    // ADR-047: an S3 PUT is acked on the intent; the delta is committed
+    // when the committer incorporates it. Wait for it, bounded.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let recorded = loop {
+        let r = il3_read_all(w).await;
+        if !r.is_empty() || std::time::Instant::now() >= deadline {
+            break r;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
+    assert!(
+        !recorded.is_empty(),
+        "no committed delta to record after a successful PUT"
+    );
+    w.cluster
+        .name_index_state
+        .retain(|k, _| !k.starts_with("il3:"));
+    for (seq, bytes) in recorded {
+        w.cluster
+            .name_index_state
+            .insert(format!("il3:{seq}"), il3_hex(&bytes));
+    }
+}
+
+#[when("the client writes a new object and overwrites the first")]
+async fn when_il3_more_writes(w: &mut KisekiWorld) {
+    il3_put(w, "il3-b.bin", il3_body(0x22)).await;
+    il3_put(w, "il3-a.bin", il3_body(0x33)).await;
+}
+
+#[then("every recorded delta still present reads back byte-identical")]
+async fn then_il3_unchanged(w: &mut KisekiWorld) {
+    let recorded: Vec<(u64, String)> = w
+        .cluster
+        .name_index_state
+        .iter()
+        .filter_map(|(k, v)| Some((k.strip_prefix("il3:")?.parse().ok()?, v.clone())))
+        .collect();
+    let max_recorded = recorded.iter().map(|(s, _)| *s).max().unwrap_or(0);
+    // node-1 may be a follower; give it a moment to apply the new writes.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let now = loop {
+        let now = il3_read_all(w).await;
+        if now.keys().any(|s| *s > max_recorded) || std::time::Instant::now() >= deadline {
+            break now;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
+    assert!(
+        now.keys().any(|s| *s > max_recorded),
+        "no delta was committed after the recording; the comparison would be vacuous"
+    );
+    let mut compared = 0;
+    for (seq, before) in &recorded {
+        if let Some(after) = now.get(seq) {
+            compared += 1;
+            assert_eq!(
+                &il3_hex(after),
+                before,
+                "I-L3: committed delta {seq} changed after later writes"
+            );
+        }
+    }
+    assert!(
+        compared > 0,
+        "none of the {} recorded deltas is still readable; nothing was compared",
+        recorded.len()
+    );
+}

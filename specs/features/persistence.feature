@@ -9,6 +9,21 @@ Feature: Persistence and crash recovery (ADR-022)
     And persistent log store at $DATA_DIR/raft/log/
     And pool files at $DATA_DIR/pools/
 
+  # === Acknowledged objects on a running server (GH #366) ===
+
+  # Clause (D) on a running single node. An S3 PUT is acknowledged before
+  # its composition row is durable: the row sits in the in-memory overlay
+  # until the hydrator materialises it from the delta log. A single node
+  # ran no hydrator, so every acknowledged object was 404 after a clean
+  # restart. Both an inline-size and a chunk-size object must read back.
+  @integration
+  Scenario: An acknowledged S3 object survives a clean server restart
+    Given a storage node with its data on disk
+    When a client S3 PUTs an object "inline-acked"
+    And a client S3 PUTs an object "chunked-acked"
+    And the storage node restarts
+    Then the objects "inline-acked" and "chunked-acked" read back intact
+
   # === Raft log persistence ===
 
   @library @slow

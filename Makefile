@@ -32,7 +32,7 @@
 #     branch in `crates/kiseki-acceptance/tests/acceptance.rs`. No
 #     new tags needed.
 
-.PHONY: all verify verify-full verify-lean \
+.PHONY: runtime-bins all verify verify-full verify-lean \
         test test-fast test-slow test-full e2e perf-gate \
         rust-fmt rust-fmt-check rust-clippy rust-deny rust-build \
         check fmt build clean help arch-check \
@@ -112,7 +112,7 @@ KISEKI_SERVER_BIN  ?= target/debug/kiseki-server
 # target/ so the full lane is bounded by disk, not RAM.
 BDD_TMPDIR         ?= $(abspath target/bdd-tmp)
 BDD_TMP_ENV        ?= TMPDIR=$(BDD_TMPDIR)
-NEXTEST_FAST_BDD   ?= $(BDD_TMP_ENV) KISEKI_BDD_FAST=1 KISEKI_SERVER_BIN=$(abspath $(KISEKI_SERVER_BIN)) $(CARGO) test --locked -p kiseki-acceptance --test acceptance
+NEXTEST_FAST_BDD   ?= $(BDD_TMP_ENV) KISEKI_BDD_FAST=1 KISEKI_SERVER_BIN=$(abspath $(KISEKI_SERVER_BIN)) $(CARGO) test --locked -p kiseki-acceptance --test acceptance --test ports
 # Tier 2 — only the slow-marked unit tests (Tier 1 already ran the
 # fast ones; this fills in the rest). Same TLS-peer split.
 # `--no-tests=warn` because nextest 0.9.x defaults to exit 4 when
@@ -178,13 +178,19 @@ rust-build: ## cargo build (default-members — no acceptance)
 # Rust — test tiers
 # ---------------------------------------------------------------------
 
-$(KISEKI_SERVER_BIN): ## kiseki-server runtime binary (BDD harness spawns this)
+# Phony on purpose: a file target with no prerequisites ran only when
+# the binary was missing, so BDD could run a stale kiseki-server. cargo
+# is incremental, so rebuilding every time costs a no-op check.
+# kiseki-keyserver is spawned next to it (GH #109): every harnessed node
+# fetches its system master key from one.
+runtime-bins: ## kiseki-server + kiseki-keyserver (the BDD harness spawns both)
 	$(CARGO) build --locked -p kiseki-server
+	$(CARGO) build --locked -p kiseki-keymanager --bin kiseki-keyserver
 
 bdd-tmpdir: ## Create the disk-backed TMPDIR the BDD harness uses for node data dirs
 	@mkdir -p $(BDD_TMPDIR)
 
-test-fast: check-tools bdd-tmpdir $(KISEKI_SERVER_BIN) ## Tier 1: fast unit + BDD @smoke (the default)
+test-fast: check-tools bdd-tmpdir runtime-bins ## Tier 1: fast unit + BDD @smoke (the default)
 	$(NEXTEST_FAST_UNIT_MAIN)
 	$(NEXTEST_FAST_UNIT_TLS_PEER)
 	$(NEXTEST_FAST_BDD)
@@ -336,6 +342,19 @@ lemma-index: ## Gate: specs/theorem.md section 5 says what the derivation's sign
 	@# lemma's docstring still quotes its invariants.md row.
 	python3 verification/lemma-index.py
 
+.PHONY: kernel-bridge-sync
+kernel-bridge-sync: ## Restated kernel predicates in verification/theorem/ match their Anneal unit specs (Phase 24)
+	python3 verification/kernel-bridge-sync.py
+
+.PHONY: lemma-obligations
+lemma-obligations: ## Gate: one evidence row per safety lemma, no verdict above its evidence (Phase 24)
+	@# specs/architecture/enforcement-map.md's lemma-obligations section
+	@# records, per safety lemma, the evidence that the shipped code meets
+	@# it. Every cited file, symbol, unit, bridge and mutant must exist,
+	@# and a verdict needs the evidence its level names. A row whose
+	@# evidence cannot be located fails; it does not pass.
+	python3 verification/lemma-obligations.py
+
 .PHONY: adr-impl-refs
 adr-impl-refs: ## Gate: ADRs must not cite implementation that does not exist
 	@# ADRs name files, lines and symbols; code moves and the references
@@ -345,7 +364,7 @@ adr-impl-refs: ## Gate: ADRs must not cite implementation that does not exist
 	@# baselined entry that no longer misses also fails.
 	python3 verification/adr-impl-refs.py
 
-check: rust-fmt-check rust-clippy test-fast arch-check kernel-coverage invariant-attribution unit-source-integrity unbound-steps self-witnessing-steps adr-impl-refs adr-mirror theorem-sync lemma-index ## Pre-commit (Tier 1 + lint + arch + kernel reachability + proof-claim honesty + proof-source integrity + BDD step reachability)
+check: rust-fmt-check rust-clippy test-fast arch-check kernel-coverage invariant-attribution unit-source-integrity unbound-steps self-witnessing-steps adr-impl-refs adr-mirror theorem-sync lemma-index lemma-obligations kernel-bridge-sync ## Pre-commit (Tier 1 + lint + arch + kernel reachability + proof-claim honesty + proof-source integrity + BDD step reachability)
 
 verify: check ## Alias for `check` — the pre-commit standard
 
@@ -367,11 +386,11 @@ e2e: ## Python e2e tests via docker compose (Tier 3 component)
 		docker compose ps; \
 		echo "--- container logs (tail 50) ---"; \
 		docker compose logs --tail=50; \
-		docker compose down; \
+		docker compose down -v; \
 		exit 1; \
 	}
-	.venv/bin/pytest tests/e2e/ -m e2e -v || { docker compose logs --tail=200; docker compose down; exit 1; }
-	docker compose down
+	.venv/bin/python3 -m pytest tests/e2e/ -m e2e -v || { docker compose logs --tail=200; docker compose down -v; exit 1; }
+	docker compose down -v
 
 clean: ## Remove build artefacts
 	$(CARGO) clean

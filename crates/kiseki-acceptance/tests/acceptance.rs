@@ -94,6 +94,8 @@ pub struct KisekiWorld {
     /// `/cluster/info exposes per-shard leader map` family of
     /// cluster-formation scenarios.
     pub cluster_info_rev2: steps::native_gateway::ClusterInfoRev2State,
+    /// GH #339: mTLS material for the I-Auth1 revocation scenarios.
+    pub auth1_certs: Option<std::sync::Arc<steps::mtls_certs::MtlsCerts>>,
 
     // --- Shared test state (used across step files) ---
     pub last_error: Option<String>,
@@ -174,6 +176,7 @@ impl KisekiWorld {
             cluster: world::cluster::ClusterState::default(),
             native: world::native::NativeWorld::default(),
             cluster_info_rev2: steps::native_gateway::ClusterInfoRev2State::default(),
+            auth1_certs: None,
             last_error: None,
             last_read_data: None,
             last_epoch: None,
@@ -705,6 +708,10 @@ fn main() {
     // to "no extra restriction".
     let scenario_filter = std::env::var("KISEKI_SCENARIO_FILTER").ok();
     let feature_filter = std::env::var("KISEKI_FEATURE_FILTER").ok();
+    // KISEKI_TAG_FILTER=tag (without the `@`) restricts to scenarios carrying
+    // that tag, on the scenario or its feature. Phase 24's mutant runner
+    // uses it to run exactly the scenarios tagged `@lemma:<ID>`.
+    let tag_filter = std::env::var("KISEKI_TAG_FILTER").ok();
 
     // `@slow` scenarios were genuinely 1-2 s each on macOS (osxfs/virtiofs
     // fsync overhead + tokio timer coalescing pushing election windows
@@ -854,6 +861,11 @@ fn main() {
             }
             if let Some(ref name) = scenario_filter {
                 if !sc.name.contains(name) {
+                    return false;
+                }
+            }
+            if let Some(ref tag) = tag_filter {
+                if !sc.tags.iter().chain(feat.tags.iter()).any(|t| t == tag) {
                     return false;
                 }
             }

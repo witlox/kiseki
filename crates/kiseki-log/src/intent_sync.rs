@@ -69,6 +69,20 @@ pub const INTENT_GATHER_PENDING_TAG: &str = "intent_gather_pending";
 /// MUST equal this string verbatim (the asserts in the tests below catch drift).
 pub const INTENT_PUT_TAG: &str = "intent_put";
 
+/// Test-only fault injection: when set, this node refuses every incoming
+/// `intent_put` batch (one `false` per intent), so the producer counts no
+/// ack from it. Process-wide, mirroring the fabric's
+/// `set_fabric_deny_incoming`; the server exposes it only behind its test
+/// knobs (`POST /admin/test/intent/deny-incoming/{0|1}`). Lets a scenario
+/// starve the intent quorum (I-CS1) while the chunk fabric stays open.
+static INTENT_PUT_DENY_INCOMING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Set or clear [`INTENT_PUT_DENY_INCOMING`].
+pub fn set_intent_put_deny_incoming(deny: bool) {
+    INTENT_PUT_DENY_INCOMING.store(deny, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Aux tag: "your node-local reported consumer positions for this shard"
 /// (P3 delta pruning, I-L4). The shard leader's watermark-advance round
 /// gathers these from every voter and proposes `min` over the `hydrator`
@@ -248,6 +262,10 @@ pub fn build_intent_dispatcher(store: Arc<dyn IntentStore>) -> ShardDispatch {
                             }
                         }
                         let n = intents.len();
+                        if INTENT_PUT_DENY_INCOMING.load(std::sync::atomic::Ordering::Relaxed) {
+                            tracing::warn!(n, "IntentSync intent_put refused: test deny knob set");
+                            return encode_ok(&vec![false; n]);
+                        }
                         // ADR-047 hot-path timer (aux.store_put) — local
                         // IntentStore write on the peer, submit-to-complete.
                         // GH #228: routed through `submit_batch` so the fjall
@@ -559,7 +577,13 @@ mod tests {
                         quality: ClockQuality::Ptp,
                     },
                     hashed_key: [0x2bu8; 32],
-                    chunk_refs: vec![ChunkId([0x11u8; 32]), ChunkId([0x22u8; 32])],
+                    chunk_refs: vec![
+                        kiseki_common::ids::ChunkRef::new(ChunkId([0x11u8; 32]), vec![0x5a; 68]),
+                        kiseki_common::ids::ChunkRef::new(
+                            ChunkId([0x22u8; 32]),
+                            (0u8..68).collect(),
+                        ),
+                    ],
                     payload: vec![0xde, 0xad, 0xbe, 0xef],
                     has_inline_data: true,
                 },

@@ -29,10 +29,13 @@ def InAudit (recs : List Record) (e : Event) : Prop :=
   ∃ fr to n, Record.aggregate e.cls e.tenant fr to n ∈ recs ∧
     fr ≤ e.time ∧ e.time < to ∧ 0 < n
 
-/-- Every event of class `c` is recorded by route (a) or (b) by the step
-    that produces it. -/
-def RecordedOrAggregated (E : Exec) (c : Cls) : Prop :=
-  ∀ t, ∀ e ∈ E.eventsAt t, e.cls = c → InAudit (E.sys (t + 1)).audit e
+/-- G40b: every event of the windowed class `c` is recorded by route (a)
+    or (b) from `δ_A` after it, or its window, lost to a crash, is named by a
+    gap record — never for a tenant in backpressure mode. -/
+def WindowedRecorded (E : Exec) (c : Cls) : Prop :=
+  ∀ t₀ t, t₀ < t → ∀ e ∈ E.eventsAt t₀, e.cls = c →
+    e.time + E.cfg.aggWindow ≤ (E.sys t).now →
+    InAudit (E.sys t).audit e ∨ E.windowLost (E.sys t).audit t₀ t e
 
 /-- **I-X3**: A composition's current state is fully reconstructible from its shard's truth — the shard base plus the retained deltas (`theorem.md` D4–D5). Its mutation *history* is reconstructible from deltas only above the GC boundary. Amended 2026-12-15 (`theorem.md` §7 G1): the previous text — "mutation history is fully reconstructible from its shard's deltas" — could not hold alongside I-L4's pruning. -/
 def I_X3 (E : Exec) : Prop :=
@@ -184,9 +187,9 @@ def I_A2 (E : Exec) : Prop :=
 def I_NG7 (E : Exec) : Prop :=
   Recorded E .dataPlane
 
-/-- **I-NG23**: `AcquireLease` and `ReleaseLease` produce audit events as gateway-dispatched ops do (per I-NG7). `RenewLease` does NOT emit per-event audit; instead the metric `kiseki_native_lease_renewals_total{tenant, namespace}` increments on each successful renewal. Renewals at default 1/3-TTL cadence on 10 000 active leases would otherwise produce 3.6 M audit events / hour; the counter conveys the same SLO signal at fixed cost. (Resolves gate-1 F-M2.) -/
+/-- **I-NG23**: `AcquireLease` and `ReleaseLease` produce audit events as gateway-dispatched ops do (per I-NG7). `RenewLease` does NOT emit per-event audit; instead the metric `kiseki_native_lease_renewals_total{tenant, namespace}` increments on each successful renewal. Renewals at default 1/3-TTL cadence on 10 000 active leases would otherwise produce 3.6 M audit events / hour; the counter conveys the same SLO signal at fixed cost. (Resolves gate-1 F-M2.) Renewals are therefore outside `theorem.md` §4 (A)'s E_sec, and acquire and release are recorded by route (a) (G40d). -/
 def I_NG23 (E : Exec) : Prop :=
-  Recorded E .lease ∧ RecordedOrAggregated E .leaseRenewal
+  Recorded E .lease
 
 /-- **I-A6**: All tuning parameter changes via `SetTuningParams` are recorded in the cluster audit shard with parameter name, old value, new value, timestamp, and admin identity. -/
 def I_A6 (E : Exec) : Prop :=
@@ -204,13 +207,13 @@ def I_D2 (E : Exec) : Prop :=
 def I_N6 (E : Exec) : Prop :=
   Recorded E .node
 
-/-- **I-WA8**: Advisory operations are audited. Lifecycle events (`declare-workflow`, `end-workflow`, `phase-advance`, `telemetry-subscribed`, `budget-exceeded`, policy-violation rejections such as `profile_not_allowed` / `priority_not_allowed` / `retention_policy_conflict`, and `scope_violation`) produce one audit event per occurrence on the tenant's audit shard (ADR-009) with the same durability and retention as all other tenant audit events. High-volume events (`hint-accepted`, `hint-throttled`) MAY be batched or sampled, provided that: at least one event per unique `(workflow_id, rejection_reason)` tuple is written per second when any such event occurs, and exact counts of accepted and throttled hints per second per workflow are preserved. Semantic phase tags and workflow IDs are tenant-scoped; cluster-admin views see opaque hashes only (consistent with I-A3, ADR-015). -/
+/-- **I-WA8**: Advisory operations are audited. Lifecycle events (`declare-workflow`, `end-workflow`, `phase-advance`, `telemetry-subscribed`, `budget-exceeded`, policy-violation rejections such as `profile_not_allowed` / `priority_not_allowed` / `retention_policy_conflict`, and `scope_violation`) produce one audit event per occurrence on the tenant's audit shard (ADR-009) with the same durability and retention as all other tenant audit events. High-volume events (`hint-accepted`, `hint-throttled`) MAY be batched or sampled, provided that: at least one event per unique `(workflow_id, rejection_reason)` tuple is written per second when any such event occurs, and exact counts of accepted and throttled hints per second per workflow are preserved. Hint events are outside `theorem.md` §4 (A)'s E_sec (G40a). Their batching rule is an observability obligation, and the lifecycle events above are recorded by route (a). Semantic phase tags and workflow IDs are tenant-scoped; cluster-admin views see opaque hashes only (consistent with I-A3, ADR-015). -/
 def I_WA8 (E : Exec) : Prop :=
   Recorded E .advisory
 
-/-- **I-A7**: Each occurrence of these security-relevant event classes is recorded in the audit log: key lifecycle (rotation, destruction or crypto-shred, post-shred cache wipe, provider configuration and migration); policy changes and policy-enforcement denials; cluster-admin access to tenant config, logs or data, with the tenant-admin approval that permits it; and shard topology changes (split, merge, map update), whose record must exist before the entry carrying the change is pruned or its shard retired. Added 2026-12-15 (`theorem.md` §7 G34): `theorem.md` §4 pinned these classes to I-K5, I-K20, I-T4 and ADR-057, and of those only I-K20 requires an audit record, for migration only. Enforcement UNVERIFIED. -/
+/-- **I-A7**: Each occurrence of these security-relevant event classes is recorded in the audit log: key lifecycle (rotation, destruction or crypto-shred, post-shred cache wipe, provider configuration and migration); policy changes and policy-enforcement denials; cluster-admin access to tenant config, logs or data, with the tenant-admin approval that permits it; and shard topology changes (split, merge, map update), whose record must exist before the entry carrying the change is pruned or its shard retired. A blocked federation replication (`ReplicationBlocked`) may instead be recorded by a windowed aggregate that preserves the fact and the count, owed within the aggregation window `δ_A` (ADR-057 R2; `theorem.md` §4 (A) route (b), G40e). A window lost to a crash is answered by a gap record, never for a tenant in backpressure mode. Added 2026-12-15 (`theorem.md` §7 G34): `theorem.md` §4 pinned these classes to I-K5, I-K20, I-T4 and ADR-057, and of those only I-K20 requires an audit record, for migration only. Enforcement UNVERIFIED. -/
 def I_A7 (E : Exec) : Prop :=
   Recorded E .keyLifecycle ∧ Recorded E .policy ∧ Recorded E .adminAccess ∧
-  Recorded E .topology
+  Recorded E .topology ∧ WindowedRecorded E .replicationBlocked
 
 end Kiseki.Theorem

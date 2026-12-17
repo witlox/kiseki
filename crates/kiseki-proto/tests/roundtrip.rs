@@ -100,8 +100,13 @@ fn log_delta_envelope_constructs() {
             timestamp: Some(sample_timestamp()),
             hashed_key: vec![0xa5; 32],
             tombstone: false,
-            chunk_refs: vec![ChunkId {
-                value: vec![0x11; 32],
+            chunk_refs: vec![kiseki_proto::v1::ChunkRef {
+                chunk_id: Some(ChunkId {
+                    value: vec![0x11; 32],
+                }),
+                offset: 0,
+                length: 0,
+                wrapped_secret: vec![0x5a; 68],
             }],
             payload_size: 4,
             has_inline_data: true,

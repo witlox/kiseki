@@ -135,7 +135,7 @@ Requires `KISEKI_BACKUP_BACKEND=fs|s3` on the node.
 ### drain
 
 ```
-kiseki-admin drain <node-id>              # request drain
+kiseki-admin drain <node-id>              # refused today (GH #342): drain execution is unbuilt
 kiseki-admin drain status                 # list active drains
 kiseki-admin drain cancel <node-id>
 ```

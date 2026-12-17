@@ -1,0 +1,15 @@
+diff --git a/crates/kiseki-chunk-cluster/src/lib.rs b/crates/kiseki-chunk-cluster/src/lib.rs
+index f5556bf3..409ca129 100644
+--- a/crates/kiseki-chunk-cluster/src/lib.rs
++++ b/crates/kiseki-chunk-cluster/src/lib.rs
+@@ -277,7 +277,9 @@ impl ClusteredChunkStore {
+         // `min_acks = 1` from `defaults_for(1)` (D-6), so it never needs
+         // the cap; with peers missing the write fails `QuorumLost`, which
+         // (P) permits when the quorum is unreachable.
+-        self.cfg.min_acks
++        // MUTANT (I-L5): the chunk quorum gate is disabled; the local copy alone acks.
++        let _ = self.cfg.min_acks;
++        1
+     }
+ 
+     /// Phase 16c step 7: write a chunk via Reed-Solomon EC. Encodes

@@ -270,10 +270,14 @@ impl ClusteredChunkStore {
     }
 
     fn quorum_required(&self) -> usize {
-        // Cap min_acks at the actual replication factor — a 1-node
-        // cluster with min_acks=2 should not deadlock; degenerate to
-        // local-only success per D-6.
-        self.cfg.min_acks.min(self.replication_factor())
+        // I-CS1: a write is acknowledged only on `min_acks` replicas. The
+        // quorum is NOT capped at the peers present: the server skips a
+        // fabric peer whose channel fails to build, and a cap turned that
+        // into a silent local-only ack. A single-node deployment gets
+        // `min_acks = 1` from `defaults_for(1)` (D-6), so it never needs
+        // the cap; with peers missing the write fails `QuorumLost`, which
+        // (P) permits when the quorum is unreachable.
+        self.cfg.min_acks
     }
 
     /// Phase 16c step 7: write a chunk via Reed-Solomon EC. Encodes
@@ -1262,15 +1266,18 @@ mod tests {
         }
     }
 
-    /// D-6: 1-node cluster (no peers) write succeeds locally and the
-    /// quorum gate degenerates to "local is the whole cluster".
+    /// D-6: 1-node cluster (no peers) write succeeds locally. The server
+    /// configures a single node with `min_acks = 1` (`defaults_for(1)`);
+    /// the store no longer caps a larger `min_acks` at the peers present
+    /// (I-CS1, `write_returns_quorum_lost_when_peers_are_missing`).
     #[tokio::test]
     async fn single_node_write_succeeds_with_no_peers() {
         let local = local_bridge("p");
         let store = ClusteredChunkStore::new(
             Arc::clone(&local),
             vec![],
-            ClusterCfg::new(OrgId(uuid::Uuid::nil()), "p"),
+            ClusterCfg::new(OrgId(uuid::Uuid::nil()), "p")
+                .with_min_acks(crate::defaults_for(1).min_acks),
         );
         let env = make_envelope(0x11);
         let stored = store.write_chunk(env, "p").await.expect("write succeeds");
@@ -1342,6 +1349,36 @@ mod tests {
             .write_chunk(env, "p")
             .await
             .expect_err("must fail with quorum lost");
+        assert!(
+            matches!(
+                err,
+                ChunkError::QuorumLost {
+                    acks: 1,
+                    required: 2
+                }
+            ),
+            "got {err:?}"
+        );
+    }
+
+    /// I-CS1: a store configured for `min_acks = 2` whose peer list is
+    /// short — the server skips a fabric peer whose channel fails to build
+    /// (`runtime.rs`, "peer skipped (cluster may run degraded)") — must not
+    /// acknowledge on fewer replicas. Capping the quorum at the peers that
+    /// happen to be present turned this into a local-only ack.
+    #[tokio::test]
+    async fn write_returns_quorum_lost_when_peers_are_missing() {
+        let local = local_bridge("p");
+        let store = ClusteredChunkStore::new(
+            local,
+            Vec::new(),
+            ClusterCfg::new(OrgId(uuid::Uuid::nil()), "p"),
+        );
+        let env = make_envelope(0x46);
+        let err = store
+            .write_chunk(env, "p")
+            .await
+            .expect_err("min_acks = 2 with no peers must fail, not ack on one copy");
         assert!(
             matches!(
                 err,

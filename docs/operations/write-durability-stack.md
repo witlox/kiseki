@@ -308,7 +308,7 @@ one `SmallObjectStore`. `runtime.rs:720` states the consequence:
 > journal whose per-write `SyncAll` serialized the node."*
 
 **Measured penalty (2026-12-14, probe 4,
-`fsync_isolation.rs::shared_database_amortisation_under_concurrent_writers`).**
+`fsync_isolation.rs::measure_shared_database_amortisation_under_concurrent_writers`).**
 Probe 1 drives both layouts from a single thread and concludes a shared
 `Database` amortises fsync. Re-running with N writer *threads* inverts
 the sign:

@@ -76,7 +76,7 @@ Feature: External Tenant KMS Providers (ADR-028)
     When a chunk is read
     Then C_UnwrapKey is called on the HSM
     And the HSM performs the unwrap internally
-    And only the unwrapped derivation parameters cross the PKCS#11 boundary
+    And only the unwrapped object secret crosses the PKCS#11 boundary
     And KEK material never exists in host memory
 
   # === Internal provider ===

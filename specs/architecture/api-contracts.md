@@ -70,6 +70,9 @@ service backed by the same trait implementation.
 | Event | `MergeAborted(input_ids, reason)` | → Control | ADR-034 (ADV-034-2) |
 | Event | `MaintenanceEntered(shard)` | → Gateway, Client | log.feature#MaintenanceMode |
 
+The operations above are the context's API; the replicated command set
+that carries them is `LogCommandSet` in `data-models/log.rs`.
+
 ### Chunk Storage context
 
 | Type | Operation | Caller | Spec reference |
@@ -100,6 +103,12 @@ service backed by the same trait implementation.
 | Event | `KeyRotated(scope, old, new)` | → Audit | key-management.feature#AllEventsAudited |
 | Event | `CryptoShredComplete(tenant, result)` | → Audit, Chunk, View | key-management.feature#CryptoShred |
 | Event | `InvalidateTenantKey(tenant)` | → Gateway, Client, View | ADR-011 |
+
+**Replicated commands.** The system key group accepts only epoch
+commands: `CreateEpoch`, `MarkMigrationComplete` (ADR-007). The tenant KEK
+group (ADR-028 §6) accepts only `CreateTenant`, `RotateTenantKek` (epoch
+strictly greater than the current one; unknown tenant refused) and
+`ShredTenant` (I-K5). Each group refuses the other's commands at apply.
 
 ### Composition context
 
@@ -177,6 +186,12 @@ hooks, and key rotation.
 | Command | `SetAdvisoryPolicy(scope, profiles, budgets, state)` | Cluster/Tenant Admin | control-plane.feature#AdvisoryPolicy, ADR-021 §6 |
 | Command | `TransitionAdvisoryState(scope, state)` | Cluster/Tenant Admin | control-plane.feature#AdvisoryOptOut, I-WA12 |
 | Query | `GetEffectiveAdvisoryPolicy(workload) → policy` | kiseki-advisory | ADR-021 §6 (computed as min across cluster/org/project/workload) |
+
+**Replicated commands (cluster control Raft group, ADR-049).**
+`CreateNamespace`, `RecordSplit` (midpoint inside the source range),
+`RecordMerge` (adjacent survivor and retiree), `RetireShard`,
+`UpsertNodeInventory`, `SetPlacementPolicy`, `SetWorkloadParams`. Apply
+reads no clock: any timestamp is carried in the command.
 
 ### Storage Admin context (Rust server, gRPC — ADR-025)
 

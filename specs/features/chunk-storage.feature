@@ -9,8 +9,8 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
       | fast-nvme  | NVMe-U.2     | EC 4+2     | 24      |
       | bulk-nvme  | NVMe-QLC     | EC 8+3     | 48      |
       | meta-nvme  | NVMe-U.2     | replicate-3 | 12      |
-    And tenant "org-pharma" exists with cross-tenant dedup enabled (default)
-    And tenant "org-defense" exists with cross-tenant dedup opted out (HMAC chunk IDs)
+    And tenant "org-pharma" exists with cross-tenant dedup opted in (global-hash chunk IDs)
+    And tenant "org-defense" exists with the default per-tenant dedup (HMAC chunk IDs)
 
   # --- Happy path: chunk write ---
 
@@ -91,7 +91,26 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
     When the cluster admin triggers RepairChunk on node-1 for an unknown chunk
     Then node-1 records that repair in its audit log as refused, not accepted
 
+  # I-A1 falsifier: the shipped audit log is append-only with strictly
+  # increasing sequences. Two refused repairs give two admin-action events
+  # on node-1; both must remain, in strictly increasing sequence order.
+  @integration @multi-node @lemma:I-A1
+  Scenario: The audit log keeps every event in strictly increasing sequence order (I-A1)
+    Given a 3-node kiseki cluster
+    When the cluster admin triggers RepairChunk on node-1 for an unknown chunk
+    And the cluster admin triggers RepairChunk on node-1 for an unknown chunk
+    Then node-1's audit log holds both refused repairs in strictly increasing sequence order
+
   # --- Encryption invariant enforcement ---
+
+  # I-K10 falsifier: by default a chunk id is keyed by the tenant's dedup
+  # key; the unkeyed content hash is only for tenants that opt in to
+  # cross-tenant dedup, which no shipped path offers.
+  @integration @multi-node @cross-node @lemma:I-K10
+  Scenario: A chunk id is keyed, never the plain hash of its content (I-K10)
+    Given a 3-node kiseki cluster
+    When a client writes 1MB via S3 PUT to node-1
+    Then every chunk id of the written object is keyed, not the hash of its plaintext
 
   # --- Edge cases ---
 
@@ -177,6 +196,20 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
     # invariant is what guarantees the scrub will eventually clean
     # up; the periodic e2e perf cluster catches any stuck-fragment
     # regressions in real time.
+
+  # I-C2 falsifier: the scenario above would pass if every decrement
+  # tombstoned. Here a second key still references the chunk, so no
+  # node may tombstone it.
+  # GH #343: failed until the state machine counted a Create's references
+  # (a dedup hit left the shared chunk at refcount 1, so one delete
+  # tombstoned it). The failing test for Phase 24 step 6.
+  @integration @multi-node @cross-node @lemma:I-C2
+  Scenario: A chunk still referenced by another key is not tombstoned (I-C2)
+    Given a 3-node kiseki cluster
+    When a client writes the same 1MB under two keys
+    Then both keys share one chunk with refcount 2 on the leader
+    When the first key is deleted via S3 DELETE
+    Then within 30 seconds the shared chunk's refcount on the leader drops to 1 and no node tombstones it
 
   # --- Multi-node integration (requires multi-server harness) ---
 

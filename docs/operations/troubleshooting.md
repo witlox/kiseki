@@ -29,8 +29,9 @@ and `/ui/*` routes instead (see
 ### Health endpoint
 
 ```bash
-# Liveness only: "OK" whenever the metrics HTTP server is up, or
-# connection refused. It does not check Raft, storage or keys.
+# "OK" (200) once the node holds its system master key from the
+# keyserver group; 503 "NOT READY" until then (GH #109: the node refuses
+# all data without it). It does not check Raft or storage.
 curl http://node1:9090/health
 ```
 
@@ -137,11 +138,16 @@ openssl s_client -connect node1:9100 \
 - Wrong OU: Tenant certificate has wrong OU, or admin certificate does
   not have `kiseki-admin` OU.
 
-> **Warning — CRL revocation is not the cause, and is not protecting
-> you.** `KISEKI_CRL_PATH` is parsed and ignored: a certificate listed
-> in the CRL is still accepted. Do not rely on revocation to cut off a
-> compromised client; rotate the Cluster CA instead. Recorded as #7 in
-> [`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
+> **Warning — revocation covers only some listeners.** With
+> `KISEKI_CRL_PATH` set, the storage node's TLS listeners (S3, NFS,
+> pNFS DS, fabric TCP-framed, data-path gRPC, advisory gRPC) refuse a
+> certificate the CRL revokes, and a node whose CRL cannot be read does
+> not start. The Raft listener requires mTLS with a storage-node
+> certificate and applies the CRL. The advisory TCP stream does not use
+> TLS, and the keyserver's gRPC listener does not check the CRL. The
+> CRL is read once at start-up: a changed CRL takes effect on restart.
+> Do not rely on revocation alone to cut off a compromised client; rotate
+> the Cluster CA. Tracked as GH #339.
 
 ### Capacity full (ENOSPC)
 

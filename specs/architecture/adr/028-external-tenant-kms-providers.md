@@ -473,12 +473,20 @@ verify crypto-shred SLA compliance at configuration time.
    layer — the system encryption layer is always FIPS.
 
 6. **Internal provider isolation**: Tenant KEKs in Internal mode are
-   stored in a **separate Raft group** from system master keys. This
-   provides an independent compromise domain — system key manager
-   compromise alone does not yield tenant KEKs, and vice versa.
-   However, an operator with access to both stores has full access.
-   Compliance-sensitive tenants should use an external provider where
-   the KEK is under their own operational control.
+   stored in a **separate Raft group** from system master keys.
+   - **Amended 2026-12-16 (owner decision, #332):** both groups run
+     inside `kiseki-keyserver` (ADR-007). Each has its own log, its own
+     at-rest sealing key (a distinct derivation label) and its own data
+     directory, so a stolen copy of one group's storage does not yield
+     the other's keys.
+   - **What this does not give:** a compromise of the keyserver process,
+     or of an operator with access to it, yields both system master keys
+     and Internal-mode tenant KEKs. The earlier text called the two
+     groups "an independent compromise domain"; in one process they are
+     not.
+   - Compliance-sensitive tenants should use an external provider where
+     the KEK is under their own operational control; that is the
+     independent domain (#345, #346).
 
 ## Implementation Phases
 

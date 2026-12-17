@@ -6,10 +6,11 @@
 > guarantee is stated in `specs/` and the [architecture](../architecture/overview.md) pages;
 > where this page disagrees with them, they win.
 
-> **Key hierarchy.** The derivation this page describes is ADR-003 Rev 1. The required one is
-> Rev 2, in [Encryption](../architecture/encryption.md): a system DEK derives from the system
-> master key *and* an object secret held only wrapped under the tenant KEK, and per-tenant
-> dedup is the default. The operational steps below have not been re-checked against it.
+> **Key hierarchy.** Chunks and delta payloads are sealed under ADR-003 Rev 2 (GH #332,
+> 2026-12-16; [Encryption](../architecture/encryption.md)): a DEK derives from the system
+> master key *and* an object secret stored only wrapped under the tenant KEK, and dedup is per
+> tenant. The key-hierarchy and key-manager sections below were re-checked against the code on
+> 2026-12-16; the rotation and re-encryption sections were not.
 
 Kiseki uses a two-layer encryption model where system-level encryption
 protects data at rest and tenant-level key wrapping controls access.
@@ -42,15 +43,22 @@ Tenant KEK (wraps system DEK derivation parameters per tenant)
 
 ### System keys
 
-- **System DEK**: Per-chunk symmetric key derived locally on each
-  storage node via HKDF-SHA256 (ADR-003). Never stored, never
-  transmitted. Derivation: `HKDF(master_key[epoch], chunk_id,
-  "kiseki-chunk-dek-v1")`.
-- **System master key**: Per-epoch master key. **Ships:** held by the
-  in-process key manager of each `kiseki-server` (see
-  [System key manager](#system-key-manager)). **Specified:** held by a
-  dedicated, Raft-replicated system key manager that storage nodes fetch
-  from at startup and on rotation, never seeing individual chunk IDs.
+- **System DEK**: Per-object symmetric key derived locally on each
+  storage node via HKDF-SHA256 (ADR-003 Rev 2). Never stored, never
+  transmitted. Two stages:
+  `sys_key = HKDF(master_key[epoch], object_id, "kiseki-object-sys-v2")`,
+  then `DEK = HKDF(sys_key ‖ object_secret, object_id,
+  "kiseki-object-dek-v2")`. A chunk's object id is its chunk id and its
+  secret a keyed hash of its plaintext; a delta payload's are random.
+  The master key alone derives no DEK.
+- **Object secret**: Stored only wrapped under the tenant KEK: on each
+  chunk reference (`ChunkRef.wrapped_secret`, 68 bytes) and in each
+  sealed delta payload. A reference without one is refused.
+- **System master key**: Per-epoch master key, held by the
+  `kiseki-keyserver` Raft group (see
+  [System key manager](#system-key-manager)). Each storage node holds
+  every epoch the keyserver retains, in memory: the current one seals,
+  every held one opens (#358, I-K6). See [System key rotation](#system-key-rotation).
 - **System KEK**: Wraps system master keys. **Ships:** each node's
   persisted key entries are AES-GCM-wrapped under a per-node identity
   key (SPIFFE, then mTLS, then a file fallback). A cluster-admin-managed
@@ -59,9 +67,20 @@ Tenant KEK (wraps system DEK derivation parameters per tenant)
 ### Tenant keys
 
 - **Tenant KEK**: Key wrapping key managed by the tenant's chosen KMS
-  backend. Wraps access to system DEK derivation parameters (epoch +
-  chunk_id). Destroying the tenant KEK = crypto-shred (data becomes
-  unreadable).
+  backend. Wraps every object secret and the tenant root. Destroying the
+  tenant KEK = crypto-shred (data becomes unreadable). **Ships:** the
+  Internal mode (ADR-028) only. Each tenant's KEK epochs and its root,
+  wrapped under the newest KEK, live in the keyserver's tenant key group
+  and are created on a tenant's first write (`EnsureTenantKeys`). They
+  are delivered to storage-node (`fabric`) certificates only. A storage
+  node caches them for `KISEKI_TENANT_KEY_TTL_SECS` (default 60, clamped
+  to 5-300 s, I-K15), and cached plaintext never outlives that entry.
+  Without tenant keys a node refuses the tenant's reads and writes. One
+  server process holds every tenant's keys it serves: the shared-process
+  half of I-T3 is not met (#364).
+- **Tenant root**: Per tenant, never leaves the keyserver unwrapped
+  except into a storage node's cache. The tenant's dedup key and chunk
+  secret scope derive from it, so chunk ids are tenant-scoped.
 - **No Tenant DEK**: Model (C) does not double-encrypt. The tenant
   layer is key-wrapping, not data-encryption.
 
@@ -79,8 +98,17 @@ Tenant KEK (wraps system DEK derivation parameters per tenant)
 
 ### What ships
 
-There is no `kiseki-keyserver` binary. Every `kiseki-server` runs its
-own key manager in-process (`runtime.rs`):
+`kiseki-keyserver` runs two Raft groups on one multiplexed Raft port:
+the system key group (master key epochs) and the tenant key group
+(Internal-mode KEKs and roots). Storage nodes reach it over mTLS with
+their `fabric` certificate (`KISEKI_KEYSERVER_ADDRS`, see
+[Environment](../api/environment.md)). A node without its master key
+is not ready and refuses data; one that loses the keyserver later keeps
+its master key in memory, but loses each tenant once that tenant's
+keys expire from its cache.
+
+Separately, every `kiseki-server` still runs a key manager in-process
+(`runtime.rs`). It does not seal or open data:
 
 - With `KISEKI_DATA_DIR` set: a fjall store at
   `$KISEKI_DATA_DIR/keys/epochs/`, entries wrapped under the node's
@@ -113,7 +141,7 @@ system key manager:
 
 kiseki-server:
   Caches: master_key (mlock'd, MADV_DONTDUMP)
-  Derives: per-chunk DEK = HKDF(master_key, chunk_id) -- locally
+  Derives: DEK = HKDF(HKDF(master_key, id) ‖ object_secret, id) -- locally
   Never sends: chunk_ids to the key manager
 ```
 
@@ -128,13 +156,27 @@ but the server does not use it.
 
 ### System key rotation
 
-**What ships:** `kiseki-admin keys rotate` (`POST /admin/keys/rotate`)
-cuts a new epoch in the addressed node's local key store and returns
-`new_epoch`. Other nodes are not told. The rotation monitor and rewrap
-worker (`kiseki-keymanager/src/rotation_monitor.rs`, `rewrap_worker.rs`)
-exist but are not started (`runtime.rs`: "TODO: Wire
-rotation_monitor::run_rotation_monitor() here"), so nothing re-encrypts
-or re-wraps old-epoch data.
+**What ships (re-checked 2026-12-16, #358):**
+
+- The keyserver's `RotateSystemKey` cuts a new epoch in its Raft group
+  and keeps the old ones. It admits only the `keyserver` role, and no
+  `kiseki-admin` command reaches it.
+- `kiseki-admin keys rotate` (`POST /admin/keys/rotate`) rotates the
+  addressed node's in-process key store, which seals and opens no data.
+  It does not rotate the key data is sealed under (#367).
+- Each storage node asks the keyserver for its epochs every
+  `KISEKI_MASTER_KEY_POLL_SECS` (default 30). A new current epoch seals
+  from then on, and every retained epoch keeps opening, live and after
+  a restart. Native tokens rotate with a grace window
+  (`KISEKI_MASTER_KEY_ROTATION_GRACE_MS`), and pNFS layouts are recalled
+  and re-minted under the new MAC key. An epoch the keyserver no longer
+  retains is dropped (explicit cutover). If the keyserver is unreachable,
+  the node keeps the keys it holds.
+- The metrics `kiseki_master_key_epoch` and `kiseki_master_key_epochs_held`
+  show what a node holds.
+- Nothing re-encrypts old-epoch data: `rewrap_worker.rs` uses the
+  ADR-003 Rev 1 calls and is not started (#365). So an old epoch cannot
+  safely be retired yet.
 
 **Specified** — system key rotation creates a new epoch with a new
 master key:
@@ -190,7 +232,9 @@ Kiseki: destroying the tenant KEK renders all tenant data unreadable.
 > [`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md)).
 > `kiseki-admin keys shred` records an audit event and destroys
 > nothing; the audit event lives in an in-memory log that is lost on
-> restart (#4). Data you shred through Kiseki today remains readable.
+> restart (#4). For an Internal-mode tenant the keyserver is the KMS,
+> and no operator path reaches its `ShredTenantKeys` (#363). Data you
+> shred through Kiseki today remains readable.
 > Destroy the key at the tenant's own KMS, and treat cache wipe and
 > gateway decrypt-cache invalidation as unverified
 > ([`2026-12-13-comments-that-claim-wiring-that-does-not-exist.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-13-comments-that-claim-wiring-that-does-not-exist.md) §1).
@@ -382,7 +426,7 @@ testing.
 |----------|---------------------|-------------|
 | System master key | Quarterly | Manual, **per node** (`kiseki-admin --endpoint … keys rotate` on each node; no re-encryption of old data) |
 | Tenant KEK | Per tenant policy | At the tenant's own KMS; no Kiseki integration ships |
-| TLS certificates | Annual | Cluster CA renewal. Revocation via `KISEKI_CRL_PATH` is **not enforced** (#7 in the 2026-12-15 escalation) — a revoked certificate keeps access until it expires or the CA is rotated |
+| TLS certificates | Annual | Cluster CA renewal. Revocation via `KISEKI_CRL_PATH` is checked by the storage node's TLS listeners but **not** by the keyserver's gRPC listener (#339) — there a revoked certificate keeps access until it expires or the CA is rotated |
 
 ### Monitoring key health
 

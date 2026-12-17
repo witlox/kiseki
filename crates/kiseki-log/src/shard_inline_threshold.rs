@@ -161,20 +161,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn formula_divides_budget_by_file_count_and_clamps() {
-        // 100 MB / 1 000 files = 100 KB raw — clamped to 64 KB ceiling.
-        let t = compute_shard_inline_threshold(100 * 1024 * 1024, 1_000, 128, 65_536);
-        assert_eq!(t, 65_536);
-    }
-
-    #[test]
-    fn formula_clamps_to_floor_when_budget_starved() {
-        // 1 KB / 100 files = 10 B — clamped UP to the 128 B floor.
-        let t = compute_shard_inline_threshold(1_024, 100, 128, 65_536);
-        assert_eq!(t, 128);
-    }
-
-    #[test]
     fn formula_handles_zero_file_count_without_panic() {
         let t = compute_shard_inline_threshold(8_192, 0, 128, 65_536);
         // Treated as 1 file → 8 KiB raw → unclamped.

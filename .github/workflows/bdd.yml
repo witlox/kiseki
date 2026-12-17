@@ -76,7 +76,9 @@ jobs:
         uses: ./.github/actions/install-deps
       - uses: Swatinem/rust-cache@v2
       - name: Build kiseki-server (release — needed for @slow Raft scenarios)
-        run: cargo build --locked --release -p kiseki-server
+        run: |
+          cargo build --locked --release -p kiseki-server
+          cargo build --locked --release -p kiseki-keymanager --bin kiseki-keyserver
       - name: Run full BDD suite (slow-tests feature on)
         # No `KISEKI_BDD_FAST` env var → cucumber runner picks up
         # @slow + @integration scenarios. `--features slow-tests`

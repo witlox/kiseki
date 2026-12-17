@@ -113,19 +113,29 @@ resolution.
 | `KISEKI_CA_PATH` | (none) | Path to the Cluster CA certificate (PEM). Required for production. When set, all gRPC connections require mTLS. |
 | `KISEKI_CERT_PATH` | (none) | Path to this node's TLS certificate (PEM), signed by the Cluster CA. |
 | `KISEKI_KEY_PATH` | (none) | Path to this node's TLS private key (PEM). Never logged, printed, or transmitted. |
-| `KISEKI_CRL_PATH` | (none) | Path to a CRL file (PEM). **Parsed but not applied** — see the warning below. |
+| `KISEKI_CRL_PATH` | (none) | Path to a CRL file (PEM). Checked by some listeners only — see the warning below. |
 
 TLS is enabled only when `KISEKI_CA_PATH`, `KISEKI_CERT_PATH` and
 `KISEKI_KEY_PATH` are all set; otherwise the server runs without TLS.
 This is acceptable for development but must not be used in production.
 
-> **Warning — certificate revocation is not enforced.** `KISEKI_CRL_PATH`
-> is read into the config but the server's TLS setup loads only the CA,
-> certificate and key; the CRL-aware constructor
-> (`kiseki_transport::TlsConfig::server_config_with_crl`) has no caller.
-> A revoked certificate keeps access. To revoke a principal today,
-> re-issue the Cluster CA. Recorded as #7 in
-> [`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
+> **Warning — certificate revocation is partial.** With TLS configured
+> and `KISEKI_CRL_PATH` set (re-checked 2026-12-16, GH #339):
+>
+> - The S3, NFS (TLS mode), pNFS DS, fabric TCP-framed, data-path gRPC
+>   (native gRPC binding and gRPC fabric) and advisory gRPC listeners
+>   refuse a client certificate the CRL revokes.
+> - A node whose CA, certificate, key or CRL cannot be read or parsed
+>   refuses to start. These listeners no longer fall back to plaintext.
+> - The Raft listener (control plane, shard groups, intent and watermark
+>   channels) requires mTLS with a storage-node certificate
+>   (`spiffe://cluster/fabric/<id>`) and applies the CRL. Without TLS
+>   configured it stays plaintext. The advisory TCP stream does not use TLS.
+> - The keyserver applies the CRL to inbound Raft connections but **not**
+>   to its gRPC listener.
+> - The CRL is read once, at start-up.
+>
+> To revoke a principal everywhere today, re-issue the Cluster CA.
 
 ---
 
@@ -294,7 +304,7 @@ KISEKI_DATA_DIR=/var/lib/kiseki
 KISEKI_CA_PATH=/etc/kiseki/tls/ca.crt
 KISEKI_CERT_PATH=/etc/kiseki/tls/server.crt
 KISEKI_KEY_PATH=/etc/kiseki/tls/server.key
-# KISEKI_CRL_PATH is parsed but not enforced (see TLS section)
+# KISEKI_CRL_PATH is checked by some listeners only (see TLS section)
 
 # Cache (client only)
 KISEKI_CACHE_MODE=organic

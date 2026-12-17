@@ -19,6 +19,46 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
   #   - s3_auth.rs: s3_gateway_resolves_access_key_to_tenant
   #   - advisory.rs: workflow_ref_is_opaque_128_bit, workflow_ref_hashable_for_table_lookup
 
+  # --- Revocation and failing closed (I-Auth1, GH #339) ---
+  #
+  # A node configured with a CRL (KISEKI_CRL_PATH) consults it on its TLS
+  # listeners, and a TLS listener that cannot be built stops the node
+  # instead of serving plaintext. Until GH #339 the CRL path was parsed
+  # and never read, and the S3, NFS and fabric listeners each fell back
+  # to plaintext when their TLS config failed. Covered here: the start-up
+  # check, the S3 listener and the two gRPC listeners (data path and
+  # advisory). Not covered here: NFS over TLS and the fabric TCP-framed
+  # listener (it also checks the peer's SAN role).
+  @integration @lemma:I-Auth1
+  Scenario: A node told to check revocation does not start without its CRL (I-Auth1)
+    Given cluster mTLS material whose revocation list path does not exist
+    When a 1-node mTLS cluster starts with that revocation list
+    Then the node refuses to start
+    And the same cluster starts once the revocation list setting is removed
+
+  @integration @lemma:I-Auth1
+  Scenario: The TLS listeners refuse a client certificate their CRL revokes (I-Auth1)
+    Given a 1-node mTLS cluster whose CRL revokes client certificate serial 4242
+    Then an S3 request over TLS with the revoked certificate is refused
+    And an S3 request over TLS with an unrevoked certificate is answered
+    And a data-path gRPC request over TLS with the revoked certificate is refused
+    And a data-path gRPC request over TLS with an unrevoked certificate is answered
+    And an advisory gRPC request over TLS with the revoked certificate is refused
+    And an advisory gRPC request over TLS with an unrevoked certificate is answered
+
+  # The Raft port carries the control plane, every shard group and the
+  # intent/watermark aux channels (ADR-041). Until GH #339 it was
+  # plaintext and unauthenticated: any host that reached it could speak
+  # Raft. It now requires mTLS with a storage-node certificate
+  # (spiffe://cluster/fabric/<id>); a tenant certificate signed by the same
+  # cluster CA is refused. The accepted case is the discriminating one: a
+  # plaintext listener cannot complete the handshake.
+  @integration @lemma:I-Auth1
+  Scenario: The Raft port speaks only mTLS with storage-node certificates (I-Auth1)
+    Given a 3-node mTLS cluster started for this scenario
+    Then a Raft connection over TLS with a storage-node certificate is accepted
+    And a Raft connection over TLS with a tenant certificate is refused
+
   # --- Post-quantum key exchange on the data fabric (A-R2, RFC 8446 §4.2.8) ---
   #
   # Assumption A-R2 defers post-quantum readiness as future work. That

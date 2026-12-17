@@ -1,0 +1,16 @@
+diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
+index dc4095e8..79ecacc0 100644
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -696,6 +696,11 @@ impl ShardSmInner {
+             },
+         };
+ 
++        // MUTANT (I-L3): applying a delta rewrites the previous committed one.
++        if let Some(prev) = self.deltas.last_mut() {
++            prev.header.hashed_key = delta.header.hashed_key;
++            prev.payload.ciphertext.clone_from(&delta.payload.ciphertext);
++        }
+         self.deltas.push(delta);
+         self.tip
+     }

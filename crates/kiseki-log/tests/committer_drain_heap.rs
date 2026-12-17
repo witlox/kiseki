@@ -96,7 +96,9 @@ fn write_intent(seq_ms: u64) -> WriteIntent {
                     quality: ClockQuality::Ntp,
                 },
                 hashed_key,
-                chunk_refs: vec![kiseki_common::ChunkId([0xcd; 32])],
+                chunk_refs: vec![kiseki_common::ids::ChunkRef::without_secret(
+                    kiseki_common::ChunkId([0xcd; 32]),
+                )],
                 payload: vec![0xab; 512],
                 has_inline_data: false,
             },

@@ -56,6 +56,109 @@ fn node1_admin_port(w: &KisekiWorld) -> u16 {
     cluster(w).node(1).ports.grpc_data
 }
 
+// ---------------------------------------------------------------------------
+// Phase 24 step 0 (split escalation, option 1): a split must not depend on
+// the control-plane leader also leading the source shard.
+// ---------------------------------------------------------------------------
+
+#[given("a 3-node kiseki cluster of its own for split routing")]
+async fn given_split_routing_cluster(w: &mut KisekiWorld) {
+    let cluster_arc = crate::steps::cluster_harness::acquire_cluster_3_split_routing()
+        .await
+        .expect("failed to start the split-routing 3-node cluster");
+    let guard = cluster_arc.lock_owned().await;
+    assert!(
+        guard.leader_id().await.is_some(),
+        "split-routing cluster has no leader"
+    );
+    w.cluster.cluster_guard = Some(guard);
+    w.cluster.bucket = Some("default".to_owned());
+}
+
+async fn get_json(
+    node: &crate::steps::cluster_harness::NodeHandle,
+    path: &str,
+) -> serde_json::Value {
+    let url = node.admin_url(path);
+    node.http
+        .get(&url)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("GET {url}: {e}"))
+        .json()
+        .await
+        .unwrap_or_else(|e| panic!("GET {url}: not JSON: {e}"))
+}
+
+#[given("the bootstrap shard's leadership is moved off the control-plane leader")]
+async fn given_bootstrap_leader_moved(w: &mut KisekiWorld) {
+    let shard = bootstrap_shard_id_string();
+    let guard = cluster(w);
+    let shard_leader =
+        |v: serde_json::Value| v.get("leader_id").and_then(serde_json::Value::as_u64);
+    // Node-1 may not know either leader yet when the cluster was just
+    // acquired: wait for both instead of reading once. Tier 2 run 14
+    // (49876829516) failed on that single read ("no control-plane leader").
+    let known_by = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let (control, current) = loop {
+        let ctl = get_json(guard.node(1), "admin/test/control/leader")
+            .await
+            .get("leader_id")
+            .and_then(serde_json::Value::as_u64);
+        let shd =
+            shard_leader(get_json(guard.node(1), &format!("cluster/shards/{shard}/leader")).await);
+        if let (Some(c), Some(s)) = (ctl, shd) {
+            break (c, s);
+        }
+        assert!(
+            std::time::Instant::now() < known_by,
+            "node-1 reports no leader within 30s (control {ctl:?}, bootstrap shard {shd:?})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
+    let target = (1..=3)
+        .find(|id| *id != control)
+        .expect("a non-control node");
+    if current == control {
+        let node = guard.node(current);
+        let url = node.admin_url(&format!(
+            "admin/test/shard/{shard}/transfer-leader/{target}"
+        ));
+        let resp = node
+            .http
+            .post(&url)
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("POST {url}: {e}"));
+        assert!(
+            resp.status().is_success(),
+            "transfer-leader {url}: {}: {}",
+            resp.status(),
+            resp.text().await.unwrap_or_default()
+        );
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let now =
+            shard_leader(get_json(guard.node(1), &format!("cluster/shards/{shard}/leader")).await);
+        let ctl = get_json(guard.node(1), "admin/test/control/leader")
+            .await
+            .get("leader_id")
+            .and_then(serde_json::Value::as_u64);
+        if let (Some(s), Some(c)) = (now, ctl) {
+            if s != c {
+                return;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "could not separate the bootstrap shard's leader from the control-plane \
+             leader within 15s (shard {now:?}, control {ctl:?})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
 #[when("the admin calls SplitShard for the bootstrap shard via node-1 admin gRPC")]
 async fn when_admin_split_bootstrap(w: &mut KisekiWorld) {
     let shard_id = bootstrap_shard_id_string();
@@ -170,8 +273,24 @@ async fn then_list_shards_reports_both_halves(w: &mut KisekiWorld) {
 async fn then_split_boundary_is_full_width_midpoint(w: &mut KisekiWorld) {
     let left_id = split_id(w, "split_left_shard_id");
     let right_id = split_id(w, "split_right_shard_id");
-    let left = get_shard_info(w, &left_id).await;
     let right = get_shard_info(w, &right_id).await;
+    // The source's tightened range is a Raft write on the *source* shard's
+    // group, committed by whichever node served SplitShard (node-1 forwards
+    // to the control-plane leader). node-1 reads its own state machine, so
+    // as a follower it may not have applied the tightening yet: Tier 2
+    // caught it reporting the pre-split end (2026-12-13, 2026-12-15). No
+    // spec requires an admin read on a follower to be fresh -- I-L15 makes
+    // the control-plane map, not this copy, the routing authority -- so
+    // wait for node-1 to converge, bounded, and assert on what it then
+    // reports. If it never converges the adjacency assertion below fires.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let left = loop {
+        let info = get_shard_info(w, &left_id).await;
+        if info.range_end == right.range_start || std::time::Instant::now() >= deadline {
+            break info;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
 
     let to32 = |v: &Vec<u8>, what: &str| -> [u8; 32] {
         <[u8; 32]>::try_from(v.as_slice())
@@ -291,7 +410,7 @@ async fn then_bootstrap_queryable_on_every_node(w: &mut KisekiWorld) {
     }
 }
 
-#[when("the admin calls MergeShards merging the right back into the left via node-1 admin gRPC")]
+#[when("the admin asks MergeShards to merge the right back into the left via node-1 admin gRPC")]
 async fn when_admin_merge_back(w: &mut KisekiWorld) {
     let left = w
         .cluster
@@ -313,24 +432,87 @@ async fn when_admin_merge_back(w: &mut KisekiWorld) {
             right_shard_id: right.clone(),
         })
         .await;
-    match resp {
+    // Record the outcome either way; the Then step judges it.
+    w.last_error = match resp {
         Ok(r) => {
-            let inner = r.into_inner();
-            w.cluster
-                .name_index_state
-                .insert("merged_shard_id".into(), inner.merged_shard_id.clone());
-            w.last_error = None;
-        }
-        Err(s) => {
-            let msg = format!(
-                "MergeShards via node-1 admin gRPC failed: {:?}: {}",
-                s.code(),
-                s.message()
+            w.cluster.name_index_state.insert(
+                "merged_shard_id".into(),
+                r.into_inner().merged_shard_id.clone(),
             );
-            w.last_error = Some(msg.clone());
-            panic!("{msg}");
+            None
         }
-    }
+        Err(s) => Some(format!("{:?}: {}", s.code(), s.message())),
+    };
+}
+
+#[then("MergeShards is refused with FAILED_PRECONDITION naming the unbuilt copy and retire phases")]
+async fn then_merge_refused(w: &mut KisekiWorld) {
+    let err = w.last_error.clone().unwrap_or_else(|| {
+        panic!(
+            "GH #338: MergeShards reported success (merged_shard_id {:?}) \
+             though its copy and retire phases are not wired",
+            w.cluster.name_index_state.get("merged_shard_id")
+        )
+    });
+    assert!(
+        err.starts_with("FailedPrecondition:"),
+        "MergeShards must refuse with FAILED_PRECONDITION, got {err}"
+    );
+    assert!(
+        err.contains("copy") && err.contains("retire"),
+        "the refusal must name the unbuilt copy and retire phases: {err}"
+    );
+}
+
+#[when(regex = r"^the operator requests a drain of node-(\d+) via node-1's admin HTTP API$")]
+async fn when_operator_requests_drain(w: &mut KisekiWorld, node_id: u64) {
+    let guard = cluster(w);
+    let node = guard.node(1);
+    let url = node.admin_url("admin/drains");
+    let resp = node
+        .http
+        .post(&url)
+        .json(&serde_json::json!({"node_id": node_id, "admin": "ops"}))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("POST {url}: {e}"));
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    // Record the outcome either way; the Then step judges it.
+    w.last_error = Some(format!("{status} {body}"));
+}
+
+#[then("the drain is refused naming its unbuilt execution")]
+async fn then_drain_refused(w: &mut KisekiWorld) {
+    let got = w
+        .last_error
+        .clone()
+        .expect("drain request step must run first");
+    assert!(
+        got.starts_with("409 "),
+        "GH #342: a drain must be refused with 409 while execution is unbuilt, got {got}"
+    );
+    assert!(
+        got.contains("execute_drain") && got.contains("#342"),
+        "the refusal must name the unbuilt drain execution and GH #342, got {got}"
+    );
+}
+
+#[then("node-1's admin HTTP API lists no drain in progress")]
+async fn then_no_drain_listed(w: &mut KisekiWorld) {
+    let guard = cluster(w);
+    let listed = get_json(guard.node(1), "admin/drains").await;
+    let draining: Vec<_> = listed
+        .get("drains")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|d| d.get("state").and_then(serde_json::Value::as_str) == Some("Draining"))
+        .collect();
+    assert!(
+        draining.is_empty(),
+        "a refused drain must record nothing: {listed}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -594,6 +776,40 @@ async fn then_apply_hook_fired_on_every_node(w: &mut KisekiWorld) {
          accommodates that. A persistent failure means the apply hook is \
          genuinely not firing.)",
     );
+}
+
+/// I-L15: a topology change reaches every replica through the
+/// control-plane log. `GET /cluster/shards/{id}/leader` answers 404 on a
+/// node that does not know the shard, so each node must stop answering
+/// 404 for the split's new shard. Unlike the registry-size gauge above,
+/// this names the new shard, so an earlier split in the same suite run
+/// cannot satisfy it.
+#[then("every node knows the split's new shard locally")]
+async fn then_every_node_knows_new_shard(w: &mut KisekiWorld) {
+    let right = w
+        .cluster
+        .name_index_state
+        .get("split_right_shard_id")
+        .cloned()
+        .expect("SplitShard step must run first");
+    let guard = cluster(w);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    for n in guard.nodes() {
+        let url = n.admin_url(&format!("cluster/shards/{right}/leader"));
+        loop {
+            let status = n.http.get(&url).send().await.map(|r| r.status());
+            if matches!(status, Ok(s) if s != reqwest::StatusCode::NOT_FOUND) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "node-{} does not know the split's new shard {right} within 10s \
+                 (last: {status:?}) — the topology change did not reach it (I-L15)",
+                n.node_id,
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
 }
 
 /// Parse `kiseki_raft_transport_registry_size` from a Prometheus
@@ -1031,29 +1247,6 @@ async fn then_get_each_dedup_key(w: &mut KisekiWorld, node_id: u64) {
              (convergent encryption torn?)",
         );
     }
-}
-
-#[then("the MergeShards response merged_shard_id equals the left shard id")]
-async fn then_merge_response_id_matches_left(w: &mut KisekiWorld) {
-    let left = w
-        .cluster
-        .name_index_state
-        .get("split_left_shard_id")
-        .cloned()
-        .expect("SplitShard step must run first");
-    let merged = w
-        .cluster
-        .name_index_state
-        .get("merged_shard_id")
-        .cloned()
-        .expect("MergeShards step must run first");
-    // The proto convention `merge_shards.rs` documents: "merge right
-    // into left → left becomes the surviving target". So the merged
-    // id must equal the left input.
-    assert_eq!(
-        merged, left,
-        "MergeShards merged_shard_id should equal the left input shard",
-    );
 }
 
 // ---------------------------------------------------------------------
@@ -1527,6 +1720,110 @@ async fn then_system_audit_query_succeeds(w: &mut KisekiWorld) {
 // these are multi-node scenarios rather than single-node.
 // ---------------------------------------------------------------------------
 
+/// I-A2: a cluster started with `KISEKI_AUDIT_CROSS_TENANT_READ`, the
+/// operator opt-in without which tenant-scoped audit queries are refused.
+#[given("a 3-node kiseki cluster with cross-tenant audit reads enabled")]
+async fn given_3_node_audit_xread_cluster(w: &mut KisekiWorld) {
+    let cluster_arc = crate::steps::cluster_harness::acquire_cluster_3_audit_xread()
+        .await
+        .expect("failed to start the audit cross-read 3-node cluster");
+    let guard = cluster_arc.lock_owned().await;
+    assert!(
+        guard.leader_id().await.is_some(),
+        "audit cross-read cluster has no elected leader",
+    );
+    w.cluster.cluster_guard = Some(guard);
+    w.cluster.bucket = Some("default".to_owned());
+}
+
+/// I-A2: record a tenant-scoped audit event through a shipped emitter,
+/// `POST /admin/keys/shred` (appends a `KeyDestruction` event to the
+/// tenant's audit shard on the serving node).
+#[when(regex = r"^the cluster admin records a crypto-shred for tenant (\S+) on node-(\d+)$")]
+async fn when_admin_records_shred(w: &mut KisekiWorld, tenant: String, node_id: u64) {
+    let guard = cluster(w);
+    let node = guard.node(node_id);
+    let url = node.admin_url("admin/keys/shred");
+    let resp = node
+        .http
+        .post(&url)
+        .json(&serde_json::json!({ "tenant_id": tenant, "reason": "bdd I-A2" }))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("POST {url}: {e}"));
+    assert!(
+        resp.status().is_success(),
+        "shred for tenant {tenant} on node-{node_id} failed: {}",
+        resp.status(),
+    );
+}
+
+/// Tenant-scoped audit query through the admin surface (with fan-out).
+async fn tenant_audit_events(
+    node: &crate::steps::cluster_harness::NodeHandle,
+    tenant: &str,
+) -> Vec<serde_json::Value> {
+    let url = node.admin_url(&format!("admin/audit/query?tenant={tenant}&limit=500"));
+    let resp = node
+        .http
+        .get(&url)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("GET {url}: {e}"));
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    assert!(
+        status.is_success(),
+        "tenant audit query {url} returned {status}: {body}"
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(&body).unwrap_or_else(|e| panic!("not JSON ({e}): {body}"));
+    json.get("events")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_else(|| panic!("no `events` array in {body}"))
+}
+
+fn names_tenant(e: &serde_json::Value, tenant: &str) -> bool {
+    e.get("tenant_id")
+        .map(|v| v.to_string().contains(tenant))
+        .unwrap_or(false)
+}
+
+/// I-A2: tenant B's export holds no event of tenant A. The discriminator
+/// step below shows tenant A's own export does hold it, so an export that
+/// returned nothing at all cannot pass this scenario.
+#[then(regex = r"^the audit export for tenant (\S+) on node-(\d+) holds no event of tenant (\S+)$")]
+async fn then_export_excludes_other_tenant(
+    w: &mut KisekiWorld,
+    asked: String,
+    node_id: u64,
+    other: String,
+) {
+    let guard = cluster(w);
+    let events = tenant_audit_events(guard.node(node_id), &asked).await;
+    let leaked: Vec<&serde_json::Value> =
+        events.iter().filter(|e| names_tenant(e, &other)).collect();
+    assert!(
+        leaked.is_empty(),
+        "tenant {asked}'s audit export leaked {} event(s) of tenant {other} (I-A2): {leaked:?}",
+        leaked.len(),
+    );
+}
+
+#[then(regex = r"^the audit export for tenant (\S+) on node-(\d+) holds its crypto-shred event$")]
+async fn then_export_holds_own_shred(w: &mut KisekiWorld, tenant: String, node_id: u64) {
+    let guard = cluster(w);
+    let events = tenant_audit_events(guard.node(node_id), &tenant).await;
+    assert!(
+        events.iter().any(|e| names_tenant(e, &tenant)
+            && e.get("description")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|d| d.contains("bdd I-A2"))),
+        "tenant {tenant}'s own export must hold its crypto-shred event: {events:?}",
+    );
+}
+
 /// Read one node's own audit events via `/admin/audit/query`.
 async fn audit_events_on_node(
     node: &crate::steps::cluster_harness::NodeHandle,
@@ -1737,6 +2034,45 @@ async fn then_audit_records_repair_accepted(w: &mut KisekiWorld, node_id: u64) {
         wall_ms > 1_600_000_000_000,
         "audit event carries no real wall-clock time (wall_ms = {wall_ms}); \
          an unordered compliance record is not a compliance record",
+    );
+}
+
+/// I-A1 (append-only, strictly increasing per shard): node-N's own audit
+/// log returns every recorded event, earlier ones included, with strictly
+/// increasing sequence numbers. The server's `AuditLog::append` takes the
+/// next sequence from `audit_policy_kernel::next_audit_sequence`; a
+/// sequence that repeats or goes backwards fails here.
+#[then(
+    regex = r"^node-(\d+)'s audit log holds both refused repairs in strictly increasing sequence order$"
+)]
+async fn then_audit_log_append_only(w: &mut KisekiWorld, node_id: u64) {
+    let guard = cluster(w);
+    let events = audit_events_on_node(guard.node(node_id)).await;
+    let repairs = events
+        .iter()
+        .filter(|e| {
+            e.get("type").and_then(serde_json::Value::as_str) == Some("AdminAction")
+                && e.get("description")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|d| d.contains("failed"))
+        })
+        .count();
+    assert!(
+        repairs >= 2,
+        "node-{node_id}'s audit log must still hold both refused repairs \
+         (append-only); found {repairs} in {events:?}",
+    );
+    let seqs: Vec<u64> = events
+        .iter()
+        .map(|e| {
+            e.get("sequence")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_else(|| panic!("audit event without a sequence: {e}"))
+        })
+        .collect();
+    assert!(
+        seqs.windows(2).all(|p| p[0] < p[1]),
+        "node-{node_id}'s audit sequences must strictly increase (I-A1), got {seqs:?}",
     );
 }
 

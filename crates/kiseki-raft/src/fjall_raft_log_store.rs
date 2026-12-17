@@ -97,6 +97,16 @@ impl<C: RaftTypeConfig> FjallRaftLogStore<C> {
         Ok(Self::with_inner(Arc::new(inner)))
     }
 
+    /// GH #109 — open with every record sealed by `sealer` (the system
+    /// key manager's log carries master keys; ADR-007 seals it at rest).
+    pub fn open_sealed(
+        path: &Path,
+        sealer: Arc<dyn crate::fjall_log_store::RecordSealer>,
+    ) -> io::Result<Self> {
+        let inner = FjallLogStore::open(path)?.with_sealer(sealer);
+        Ok(Self::with_inner(Arc::new(inner)))
+    }
+
     fn with_inner(inner: Arc<FjallLogStore>) -> Self {
         let cap = NonZeroUsize::new(DEFAULT_ENTRY_CACHE_CAP)
             .unwrap_or_else(|| NonZeroUsize::new(1).expect("1 is non-zero"));

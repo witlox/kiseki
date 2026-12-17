@@ -269,6 +269,32 @@ pub type SlabBacklogRegistry = Arc<
     >,
 >;
 
+/// What a chunk write needs from the tenant's keys (GH #332).
+struct ChunkKeys {
+    kek: kiseki_crypto::keys::TenantKek,
+    /// When the tenant key entry these came from expires.
+    not_after: std::time::Instant,
+    dedup_key: Option<zeroize::Zeroizing<[u8; 32]>>,
+    scope_key: zeroize::Zeroizing<[u8; 32]>,
+}
+
+fn tenant_key_error(e: kiseki_composition::sealing::DeltaCodecError) -> GatewayError {
+    use kiseki_composition::sealing::DeltaCodecError;
+    match e {
+        DeltaCodecError::TenantShredded => {
+            GatewayError::NotFound("the tenant was crypto-shredded; its data is gone".into())
+        }
+        _ => GatewayError::ServiceUnavailable(
+            "tenant keys are unavailable on this node (GH #332); retry".into(),
+        ),
+    }
+}
+
+/// Where the system master key is installed (GH #109), shareable with
+/// whatever else must see the same key (GH #332: the delta codec's key
+/// source). Empty while the node is keyless.
+pub use crate::master_keys::MasterKeySlot;
+
 /// In-memory gateway backed by composition store, chunk store, and crypto.
 ///
 /// Uses `tokio::sync::Mutex` for interior mutability so `GatewayOps` methods can
@@ -291,12 +317,16 @@ pub struct InMemoryGateway {
     >,
     chunks: Arc<dyn AsyncChunkOps>,
     aead: Aead,
-    master_key: SystemMasterKey,
+    /// The system master key, installed when the node obtains it from
+    /// the keyserver (GH #109). Empty until then: every seal and open
+    /// refuses with [`GatewayError::ServiceUnavailable`] rather than
+    /// use a stand-in key.
+    master_key: MasterKeySlot,
     dedup_policy: DedupPolicy,
-    // Secret per-tenant dedup HMAC key (ADR-044). Held in `Zeroizing`
-    // so it is scrubbed from memory on drop — it derives from the system
-    // master key and gates content-confirmation, so it is key material.
-    tenant_hmac_key: Option<zeroize::Zeroizing<Vec<u8>>>,
+    /// Per-tenant keys (ADR-003 Rev 2, GH #332): the KEK that wraps each
+    /// chunk's secret and the root its dedup and secret keys derive
+    /// from. `None`: every chunk seal and open refuses (fail closed).
+    tenant_keys: Option<Arc<crate::tenant_key_cache::TenantKeyCache>>,
     /// #111: re-issues a write to the shard leader when this node is a
     /// follower for the target shard (`ForwardToLeader`). When wired,
     /// distributed-multi-shard writes commit for every ingress (S3 / NFS
@@ -582,7 +612,10 @@ struct DecryptCacheEntry {
     /// — exactly the GET-asymmetry shape from the 2026-05-07 GCP
     /// `compact` run.
     plaintext: Arc<zeroize::Zeroizing<Vec<u8>>>,
-    inserted_at: std::time::Instant,
+    /// The earlier of insert time + the cache TTL and the expiry of the
+    /// tenant key cache entry the plaintext was opened with (I-K15,
+    /// I-CC12: cached plaintext must not outlive its key, GH #332).
+    expires_at: std::time::Instant,
 }
 
 #[derive(Default)]
@@ -628,7 +661,7 @@ impl DecryptCache {
         id: &kiseki_common::ids::ChunkId,
     ) -> Option<Arc<zeroize::Zeroizing<Vec<u8>>>> {
         let entry = self.map.get(id)?;
-        if !self.ttl.is_zero() && entry.inserted_at.elapsed() > self.ttl {
+        if !self.ttl.is_zero() && std::time::Instant::now() > entry.expires_at {
             // TTL expired — evict on read so the residual-exposure
             // window is bounded by the TTL rather than the FIFO
             // eviction pressure. The Zeroizing drop clears the bytes
@@ -644,7 +677,15 @@ impl DecryptCache {
         Some(entry.plaintext.clone())
     }
 
-    fn insert(&mut self, id: kiseki_common::ids::ChunkId, plaintext: Vec<u8>) {
+    /// Cache `plaintext` until the TTL or `not_after`, whichever is
+    /// first. `not_after` is the expiry of the tenant key entry that
+    /// opened (or sealed) it.
+    fn insert(
+        &mut self,
+        id: kiseki_common::ids::ChunkId,
+        plaintext: Vec<u8>,
+        not_after: std::time::Instant,
+    ) {
         if self.ttl.is_zero() {
             return; // cache disabled
         }
@@ -655,7 +696,7 @@ impl DecryptCache {
         self.total_bytes += len;
         let entry = DecryptCacheEntry {
             plaintext: Arc::new(zeroize::Zeroizing::new(plaintext)),
-            inserted_at: std::time::Instant::now(),
+            expires_at: std::cmp::min(std::time::Instant::now() + self.ttl, not_after),
         };
         self.map.insert(id, entry);
         self.queue.push_back(id);
@@ -702,6 +743,25 @@ impl InMemoryGateway {
         chunks: Arc<dyn AsyncChunkOps>,
         master_key: SystemMasterKey,
     ) -> Self {
+        let gw = Self::new_keyless(compositions, chunks);
+        gw.install_master_key(master_key);
+        // Tenant keys held in this process only: random per tenant, never
+        // persisted, never shredded. For an in-memory gateway with no
+        // keyserver (tests, embedded use); the server wires its
+        // keyserver-backed cache with `with_tenant_keys`.
+        let slot = Arc::clone(&gw.master_key);
+        gw.with_tenant_keys(Arc::new(crate::tenant_key_cache::TenantKeyCache::new(
+            Arc::new(crate::tenant_key_cache::InProcessTenantKeys::default()),
+            Arc::new(move || slot.load_full()),
+            crate::tenant_key_cache::MAX_TTL,
+        )))
+    }
+
+    /// A gateway with no system master key yet (GH #109). Reads and
+    /// writes refuse with [`GatewayError::ServiceUnavailable`] until
+    /// [`Self::install_master_key`] is called.
+    #[must_use]
+    pub fn new_keyless(compositions: CompositionStore, chunks: Arc<dyn AsyncChunkOps>) -> Self {
         // Prime the lock-free namespace_meta cache from whatever's
         // already in the store. add_namespace was historically the
         // only path that populated this cache, so a gateway built
@@ -729,9 +789,9 @@ impl InMemoryGateway {
             compositions,
             chunks,
             aead: Aead::new(),
-            master_key,
+            master_key: Arc::new(arc_swap::ArcSwapOption::empty()),
             dedup_policy: DedupPolicy::CrossTenant,
-            tenant_hmac_key: None,
+            tenant_keys: None,
             forwarder: None,
             view_store: None,
             requests_total: AtomicU64::new(0),
@@ -1235,15 +1295,24 @@ impl InMemoryGateway {
         part_number: u32,
         data: &[u8],
     ) -> Result<kiseki_common::ids::ChunkId, GatewayError> {
-        let chunk_id = kiseki_crypto::chunk_id::derive_chunk_id(
+        let master_key = self.master_key()?;
+        let tenant = self
+            .compositions
+            .multipart_namespace(upload_id)
+            .and_then(|ns| self.compositions.namespace(ns))
+            .map(|ns| ns.tenant_id)
+            .ok_or_else(|| GatewayError::NotFound(format!("multipart upload {upload_id}")))?;
+        let keys = self.chunk_keys(tenant).await?;
+        let (chunk_id, secret, wrapped) = self.chunk_identity(&keys, data)?;
+
+        let env = kiseki_crypto::object_key::seal_object(
+            &self.aead,
+            &master_key,
+            &chunk_id,
+            &secret,
             data,
-            self.dedup_policy,
-            self.tenant_hmac_key.as_ref().map(|k| k.as_slice()),
         )
         .map_err(|e| GatewayError::Upstream(e.to_string()))?;
-
-        let env = envelope::seal_envelope(&self.aead, &self.master_key, &chunk_id, data)
-            .map_err(|e| GatewayError::Upstream(e.to_string()))?;
 
         let size = data.len() as u64;
 
@@ -1265,7 +1334,13 @@ impl InMemoryGateway {
         }
 
         self.compositions
-            .upload_part(upload_id, part_number, chunk_id, size, was_new)
+            .upload_part(
+                upload_id,
+                part_number,
+                kiseki_common::ids::ChunkRef::new(chunk_id, wrapped),
+                size,
+                was_new,
+            )
             .map_err(|e| GatewayError::Upstream(e.to_string()))?;
 
         Ok(chunk_id)
@@ -1491,16 +1566,198 @@ impl InMemoryGateway {
         Arc::clone(&self.compositions)
     }
 
-    /// Configure the dedup policy (I-X2).
-    ///
-    /// `TenantIsolated` requires a tenant HMAC key for chunk ID derivation.
+    /// Configure the dedup policy (I-X2). `TenantIsolated` keys chunk ids
+    /// on each tenant's dedup key, derived from the tenant root (#110,
+    /// GH #332), so it needs the gateway's tenant key source.
     #[must_use]
-    pub fn with_dedup_policy(mut self, policy: DedupPolicy, hmac_key: Option<Vec<u8>>) -> Self {
+    pub fn with_dedup_policy(mut self, policy: DedupPolicy) -> Self {
         self.dedup_policy = policy;
-        // Wrap in Zeroizing: the buffer the caller passes becomes the
-        // gateway-resident key and is scrubbed on drop.
-        self.tenant_hmac_key = hmac_key.map(zeroize::Zeroizing::new);
         self
+    }
+
+    /// Install (or replace, on rotation) the system master key (GH #109).
+    /// Until the first call every seal and open refuses.
+    pub fn install_master_key(&self, master_key: SystemMasterKey) {
+        self.install_master_keys(crate::master_keys::MasterKeyRing::single(master_key));
+    }
+
+    /// Install a whole ring: its current epoch seals, every epoch in it
+    /// opens (GH #358, I-K6).
+    pub fn install_master_keys(&self, ring: crate::master_keys::MasterKeyRing) {
+        self.master_key.store(Some(Arc::new(ring)));
+    }
+
+    /// The slot the master key is installed into, shared with whatever
+    /// else must see the same key (the delta codec's key source, GH #332).
+    #[must_use]
+    pub fn master_key_slot(&self) -> MasterKeySlot {
+        Arc::clone(&self.master_key)
+    }
+
+    /// Install into `slot` instead of a private one, keeping any key the
+    /// slot already holds.
+    #[must_use]
+    pub fn with_master_key_slot(mut self, slot: MasterKeySlot) -> Self {
+        if slot.load().is_none() {
+            if let Some(k) = self.master_key.load_full() {
+                slot.store(Some(k));
+            }
+        }
+        self.master_key = slot;
+        self
+    }
+
+    /// Draw tenant keys from `keys` (GH #332).
+    #[must_use]
+    pub fn with_tenant_keys(mut self, keys: Arc<crate::tenant_key_cache::TenantKeyCache>) -> Self {
+        self.tenant_keys = Some(keys);
+        self
+    }
+
+    /// Pin the plaintext decrypt cache's TTL (`ZERO` disables it),
+    /// bypassing `KISEKI_DECRYPT_CACHE_TTL_MS`.
+    #[must_use]
+    pub fn with_decrypt_cache_ttl(self, ttl: std::time::Duration) -> Self {
+        *self.decrypt_cache.lock() = DecryptCache::new(ttl);
+        self
+    }
+
+    /// The keys a chunk write or read for `tenant` needs (GH #332).
+    async fn chunk_keys(
+        &self,
+        tenant: kiseki_common::ids::OrgId,
+    ) -> Result<ChunkKeys, GatewayError> {
+        use kiseki_crypto::object_key::{
+            chunk_scope_key, tenant_dedup_key, ChunkScope, HashProfile, TenantRoot,
+        };
+        let cache = self.tenant_keys.as_ref().ok_or_else(|| {
+            GatewayError::ServiceUnavailable(
+                "this gateway has no tenant key source (GH #332)".into(),
+            )
+        })?;
+        let (keys, not_after) = cache.tenant_until(tenant).await.map_err(tenant_key_error)?;
+        let root = TenantRoot::from_bytes(*keys.root());
+        let (dedup_key, scope_key) = match self.dedup_policy {
+            DedupPolicy::TenantIsolated => (
+                Some(tenant_dedup_key(&root)),
+                chunk_scope_key(HashProfile::selected(), ChunkScope::Tenant(&root)),
+            ),
+            DedupPolicy::CrossTenant => (
+                None,
+                chunk_scope_key(HashProfile::selected(), ChunkScope::CrossTenant),
+            ),
+        };
+        Ok(ChunkKeys {
+            kek: keys.current_kek(),
+            not_after,
+            dedup_key,
+            scope_key,
+        })
+    }
+
+    /// Derive `piece`'s chunk id, secret and wrapped secret (ADR-003 Rev 2).
+    fn chunk_identity(
+        &self,
+        keys: &ChunkKeys,
+        piece: &[u8],
+    ) -> Result<
+        (
+            kiseki_common::ids::ChunkId,
+            kiseki_crypto::object_key::ObjectSecret,
+            Vec<u8>,
+        ),
+        GatewayError,
+    > {
+        let chunk_id = derive_chunk_id(
+            piece,
+            self.dedup_policy,
+            keys.dedup_key.as_ref().map(|k| k.as_slice()),
+        )
+        .map_err(|e| {
+            tracing::warn!(error = %e, "gateway write: derive_chunk_id failed");
+            GatewayError::Upstream(e.to_string())
+        })?;
+        let secret = kiseki_crypto::object_key::chunk_secret(&keys.scope_key, piece);
+        let wrapped = kiseki_crypto::object_key::wrap_object_secret(
+            &self.aead,
+            &keys.kek,
+            &chunk_id.0,
+            &secret,
+        )
+        .map_err(|e| GatewayError::Upstream(e.to_string()))?;
+        Ok((chunk_id, secret, wrapped))
+    }
+
+    /// Open a chunk envelope with the secret on its reference (I-K4). A
+    /// reference with no secret is refused: there is no other way in.
+    async fn open_chunk(
+        &self,
+        tenant: kiseki_common::ids::OrgId,
+        chunk: &kiseki_common::ids::ChunkRef,
+        env: &envelope::Envelope,
+    ) -> Result<(Vec<u8>, std::time::Instant), GatewayError> {
+        use kiseki_crypto::object_key::{open_object, unwrap_object_secret, wrapped_secret_epoch};
+        if chunk.wrapped_secret.is_empty() {
+            return Err(GatewayError::Upstream(format!(
+                "chunk {:?} has no wrapped secret; only ADR-003 Rev 2 data is readable (GH #332)",
+                chunk.chunk_id
+            )));
+        }
+        let cache = self.tenant_keys.as_ref().ok_or_else(|| {
+            GatewayError::ServiceUnavailable(
+                "this gateway has no tenant key source (GH #332)".into(),
+            )
+        })?;
+        let epoch = wrapped_secret_epoch(&chunk.wrapped_secret)
+            .map_err(|e| GatewayError::Upstream(e.to_string()))?;
+        let (kek, not_after) = cache
+            .kek_until(tenant, Some(epoch))
+            .await
+            .map_err(tenant_key_error)?;
+        let secret =
+            unwrap_object_secret(&self.aead, &kek, &chunk.chunk_id.0, &chunk.wrapped_secret)
+                .map_err(|e| GatewayError::Upstream(e.to_string()))?;
+        let master = self.master_key_for(env.system_epoch)?;
+        let plaintext = open_object(&self.aead, &master, &secret, env)
+            .map_err(|e| GatewayError::Upstream(e.to_string()))?;
+        Ok((plaintext, not_after))
+    }
+
+    /// Whether the system master key is installed (GH #109 readiness).
+    #[must_use]
+    pub fn has_master_key(&self) -> bool {
+        self.master_key.load().is_some()
+    }
+
+    /// The installed master keys, or the typed refusal.
+    fn master_keys(&self) -> Result<Arc<crate::master_keys::MasterKeyRing>, GatewayError> {
+        self.master_key.load_full().ok_or_else(|| {
+            GatewayError::ServiceUnavailable(
+                "this node has not yet obtained the system master key from the keyserver \
+                 (GH #109); retry"
+                    .into(),
+            )
+        })
+    }
+
+    /// The master key new data is sealed under.
+    fn master_key(&self) -> Result<Arc<SystemMasterKey>, GatewayError> {
+        self.master_keys().map(|r| r.current())
+    }
+
+    /// The master key for data sealed under `epoch`. An epoch this node
+    /// does not hold is a retriable refusal, never an open under the
+    /// wrong key (GH #358, I-K6).
+    fn master_key_for(
+        &self,
+        epoch: kiseki_common::tenancy::KeyEpoch,
+    ) -> Result<Arc<SystemMasterKey>, GatewayError> {
+        self.master_keys()?.get(epoch).ok_or_else(|| {
+            GatewayError::ServiceUnavailable(format!(
+                "this node does not hold system master key epoch {} (GH #358); retry",
+                epoch.0
+            ))
+        })
     }
 
     /// Configure cluster placement for fresh chunks (Phase 16b step 2).
@@ -1946,7 +2203,7 @@ impl GatewayOps for InMemoryGateway {
         // to trim the reassembled stripe (GH #107). The composition is
         // Raft-replicated, so this is known on every reader node, not just
         // the fragment holders — correct at 100-node scale.
-        let chunks_to_read: Vec<(usize, kiseki_common::ids::ChunkId, usize, usize)> =
+        let chunks_to_read: Vec<(usize, kiseki_common::ids::ChunkRef, usize, usize)> =
             if comp.chunk_plaintext_lens.is_empty() {
                 // Regular grid.
                 let first_chunk = start / MAX_PLAINTEXT_PER_CHUNK;
@@ -1967,7 +2224,7 @@ impl GatewayOps for InMemoryGateway {
                             MAX_PLAINTEXT_PER_CHUNK,
                             comp_size.saturating_sub(chunk_start),
                         );
-                        (i, *c, chunk_start, chunk_plaintext_len)
+                        (i, c.clone(), chunk_start, chunk_plaintext_len)
                     })
                     .collect()
             } else {
@@ -1980,7 +2237,12 @@ impl GatewayOps for InMemoryGateway {
                         comp.chunk_plaintext_lens.get(i).copied().unwrap_or(0) as usize;
                     let chunk_end_in_file = chunk_start_in_file.saturating_add(chunk_plaintext_len);
                     if chunk_end_in_file > start && chunk_start_in_file < end {
-                        out.push((i, *chunk_id, chunk_start_in_file, chunk_plaintext_len));
+                        out.push((
+                            i,
+                            chunk_id.clone(),
+                            chunk_start_in_file,
+                            chunk_plaintext_len,
+                        ));
                     }
                     chunk_start_in_file = chunk_end_in_file;
                 }
@@ -1989,8 +2251,8 @@ impl GatewayOps for InMemoryGateway {
 
         let mut data = Vec::with_capacity(end - start);
 
-        for (chunk_idx, chunk_id, chunk_start_in_file, chunk_plaintext_len) in chunks_to_read {
-            let chunk_id = &chunk_id;
+        for (chunk_idx, chunk_ref, chunk_start_in_file, chunk_plaintext_len) in chunks_to_read {
+            let chunk_id = &chunk_ref.chunk_id;
             // ADR-048 §"Read path" — per-chunk Hot/Cold branch. When
             // the composition's `chunk_locations[i]` says Cold, we
             // ignore the chunk fabric and reconstruct via the slab
@@ -2104,10 +2366,11 @@ impl GatewayOps for InMemoryGateway {
             self.observe_get_phase("chunk_fetch", chunk_fetch_started.elapsed());
 
             let decrypt_started = std::time::Instant::now();
-            let decrypted =
-                envelope::open_envelope(&self.aead, &self.master_key, &env).map_err(|e| {
-                    tracing::warn!(?chunk_id, error = %e, "gateway read: open_envelope failed");
-                    GatewayError::Upstream(e.to_string())
+            let (decrypted, key_not_after) = self
+                .open_chunk(req.tenant_id, &chunk_ref, &env)
+                .await
+                .inspect_err(|e| {
+                    tracing::warn!(?chunk_id, error = %e, "gateway read: open_chunk failed");
                 })?;
             self.observe_get_phase("decrypt", decrypt_started.elapsed());
 
@@ -2117,7 +2380,9 @@ impl GatewayOps for InMemoryGateway {
             copy_chunk_range_into(&mut data, &decrypted, chunk_start_in_file, start, end);
 
             // Bounded eviction ensures cache stays under MAX_CACHE_BYTES.
-            self.decrypt_cache.lock().insert(*chunk_id, decrypted);
+            self.decrypt_cache
+                .lock()
+                .insert(*chunk_id, decrypted, key_not_after);
         }
 
         self.requests_total.fetch_add(1, Ordering::Relaxed);
@@ -2863,6 +3128,13 @@ impl InMemoryGateway {
         // any replica resolves the bytes from its local small store.
         let mut inline_payloads_for_delta: Vec<(kiseki_common::ids::ChunkId, Vec<u8>)> = Vec::new();
 
+        // GH #109: no key, no write — inline pieces included. GH #332: no
+        // tenant keys, no write either.
+        let master_key = self.master_key()?;
+        let chunk_keys = self.chunk_keys(req.tenant_id).await?;
+        // Each piece's secret wrapped under the tenant KEK, parallel to
+        // `landed`; it rides on the chunk reference (ADR-003 Rev 2).
+        let mut wrapped_secrets: Vec<Vec<u8>> = Vec::with_capacity(pieces_len);
         for piece in raw_pieces {
             // ADR-047 hot-path timer (per-piece chunk-id derivation —
             // HMAC-SHA256, ~100 µs/64 KiB localhost). Guard form emits
@@ -2870,18 +3142,11 @@ impl InMemoryGateway {
             // says this should cover only the `derive_chunk_id` call;
             // since the guard lives until end-of-iter, we narrow the
             // measured region with an explicit inner scope.
-            let chunk_id = {
+            let (chunk_id, secret, wrapped) = {
                 kiseki_tracing::hot_timer_guard!(_ht_derive = "gw.derive_chunk_id");
-                derive_chunk_id(
-                    piece,
-                    self.dedup_policy,
-                    self.tenant_hmac_key.as_ref().map(|k| k.as_slice()),
-                )
-                .map_err(|e| {
-                    tracing::warn!(error = %e, "gateway write: derive_chunk_id failed");
-                    GatewayError::Upstream(e.to_string())
-                })?
+                self.chunk_identity(&chunk_keys, piece)?
             };
+            wrapped_secrets.push(wrapped);
 
             // Inline-eligibility is decided up front (hoisted from
             // the inline branch below; routing-neutral — all pool
@@ -2936,11 +3201,17 @@ impl InMemoryGateway {
             // seal + write_chunk path.
 
             let encrypt_started = std::time::Instant::now();
-            let env = envelope::seal_envelope(&self.aead, &self.master_key, &chunk_id, piece)
-                .map_err(|e| {
-                    tracing::warn!(?chunk_id, error = %e, "gateway write: seal_envelope failed");
-                    GatewayError::Upstream(e.to_string())
-                })?;
+            let env = kiseki_crypto::object_key::seal_object(
+                &self.aead,
+                &master_key,
+                &chunk_id,
+                &secret,
+                piece,
+            )
+            .map_err(|e| {
+                tracing::warn!(?chunk_id, error = %e, "gateway write: seal_object failed");
+                GatewayError::Upstream(e.to_string())
+            })?;
             self.observe_put_phase("encrypt", encrypt_started.elapsed());
             let ciphertext_len = env.ciphertext.len() as u64;
 
@@ -2993,7 +3264,9 @@ impl InMemoryGateway {
                     // readers (same discipline as the GET miss path).
                     let plaintext = piece.to_vec();
                     let inline_cache_started = std::time::Instant::now();
-                    self.decrypt_cache.lock().insert(chunk_id, plaintext);
+                    self.decrypt_cache
+                        .lock()
+                        .insert(chunk_id, plaintext, chunk_keys.not_after);
                     self.observe_put_phase("inline_cache_insert", inline_cache_started.elapsed());
                     tracing::debug!(
                         ?chunk_id,
@@ -3091,6 +3364,12 @@ impl InMemoryGateway {
         // single file via pNFS" workload exercises this path; S3 /
         // FUSE / NFSv3 callers pass `None` and take the
         // pre-existing legacy path.
+        // GH #332: each reference carries its chunk's wrapped secret.
+        let new_chunk_refs: Vec<kiseki_common::ids::ChunkRef> = new_chunk_ids
+            .iter()
+            .zip(wrapped_secrets)
+            .map(|(c, w)| kiseki_common::ids::ChunkRef::new(*c, w))
+            .collect();
         let (chunk_ids, final_bytes_written) = if let Some(base_id) = req.base_composition_id {
             let base = self.compositions.as_ref().get(base_id).map_err(|e| {
                 tracing::warn!(
@@ -3101,7 +3380,7 @@ impl InMemoryGateway {
                 GatewayError::Upstream(format!("base composition lookup ({base_id:?}): {e}"))
             })?;
             let mut combined = base.chunks.clone();
-            combined.extend(new_chunk_ids.iter().copied());
+            combined.extend(new_chunk_refs.iter().cloned());
             let total = req.base_bytes.saturating_add(bytes_written);
             tracing::debug!(
                 base_composition_id = ?base_id,
@@ -3114,7 +3393,7 @@ impl InMemoryGateway {
             );
             (combined, total)
         } else {
-            (new_chunk_ids.clone(), bytes_written)
+            (new_chunk_refs, bytes_written)
         };
 
         // Create composition (sync, fast) — lock released before Raft.
@@ -4192,6 +4471,84 @@ mod chunking_tests {
              is on the gateway read path; if it passes the floor must \
              be upstream (chunk-cluster fabric or NFS dispatch).",
         );
+    }
+
+    fn put_req(tenant: OrgId, namespace: NamespaceId, data: Vec<u8>) -> WriteRequest {
+        WriteRequest {
+            tenant_id: tenant,
+            namespace_id: namespace,
+            data,
+            name: None,
+            conditional: None,
+            workflow_ref: None,
+            idempotency_key: None,
+            forwarded_from_node: None,
+            comp_id_override: None,
+            tier: None,
+            surface: WriteSurface::S3,
+            base_composition_id: None,
+            base_bytes: 0,
+        }
+    }
+
+    /// GH #109 — a gateway without the system master key refuses writes
+    /// (inline and chunked) with the typed `ServiceUnavailable`, and
+    /// serves once the key is installed. No stand-in key is ever used.
+    #[tokio::test]
+    async fn keyless_gateway_refuses_until_the_master_key_is_installed() {
+        let tenant = OrgId(uuid::Uuid::from_u128(920));
+        let namespace = NamespaceId(uuid::Uuid::from_u128(921));
+        let gw = InMemoryGateway::new_keyless(
+            CompositionStore::new(),
+            kiseki_chunk::arc_async(ChunkStore::new()),
+        );
+        gw.ensure_namespace_exists(tenant, namespace).await.unwrap();
+        assert!(!gw.has_master_key());
+        for size in [16usize, 2 * 1024 * 1024] {
+            let err = gw
+                .write(put_req(tenant, namespace, vec![7u8; size]))
+                .await
+                .expect_err("a keyless gateway accepted a write");
+            assert!(
+                matches!(err, GatewayError::ServiceUnavailable(_)),
+                "{size}-byte write: expected ServiceUnavailable, got {err:?}"
+            );
+        }
+
+        gw.install_master_key(SystemMasterKey::new([0xCD; 32], KeyEpoch(1)));
+        assert!(gw.has_master_key());
+        // GH #332: the master key alone is not enough; no tenant keys, no
+        // write.
+        let err = gw
+            .write(put_req(tenant, namespace, vec![7u8; 16]))
+            .await
+            .expect_err("a gateway without tenant keys accepted a write");
+        assert!(
+            matches!(err, GatewayError::ServiceUnavailable(_)),
+            "{err:?}"
+        );
+        let slot = gw.master_key_slot();
+        let gw = gw.with_tenant_keys(Arc::new(crate::tenant_key_cache::TenantKeyCache::new(
+            Arc::new(crate::tenant_key_cache::InProcessTenantKeys::default()),
+            Arc::new(move || slot.load_full()),
+            crate::tenant_key_cache::DEFAULT_TTL,
+        )));
+        let data = vec![9u8; 2 * 1024 * 1024];
+        let resp = gw
+            .write(put_req(tenant, namespace, data.clone()))
+            .await
+            .unwrap();
+        let read = gw
+            .read(crate::ops::ReadRequest {
+                tenant_id: tenant,
+                namespace_id: namespace,
+                composition_id: resp.composition_id,
+                offset: 0,
+                length: data.len() as u64,
+            })
+            .await
+            .unwrap();
+        assert_eq!(read.data, data);
     }
 
     /// A multi-chunk composition must round-trip through `read` with

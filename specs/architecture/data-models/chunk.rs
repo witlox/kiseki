@@ -57,7 +57,13 @@ pub enum DeviceClass {
     Custom(String),
 }
 
-/// Spec: ADR-024
+/// Spec: ADR-024, ADR-050, I-D2. Transitions (soll): Healthy ↔ Degraded;
+/// {Healthy, Degraded} → Evacuating (admin or failure); Evacuating →
+/// Healthy (cancel) | Removed (evacuation complete, I-D3); any → Failed;
+/// Failed → Evacuating. Removed is terminal. Every transition is audited
+/// (I-D2). I-D2's arrow chain (… → Failed → Removed) and the code's
+/// `Warning` state disagree with this: escalation
+/// 2026-12-16-state-machines-spec-and-code-disagree.md, item 2.
 pub enum DeviceState {
     Healthy,
     Degraded { reason: String },

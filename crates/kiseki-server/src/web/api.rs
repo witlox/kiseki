@@ -206,6 +206,12 @@ pub fn ui_router(state: UiState, auth: AuthConfig) -> Router {
         // deterministic fault injection without iptables/netfilter:
         //   POST /admin/test/fabric/slow-ms/{ms}     — set per-RPC sleep on incoming PutFragment
         //   POST /admin/test/fabric/deny-incoming/{0|1}  — refuse all incoming PutFragment
+        //   POST /admin/test/intent/deny-incoming/{0|1}  — refuse all incoming intent_put
+        //   POST /admin/test/hydrator/pause/{0|1}        — hold this node's hydrators
+        //   POST /admin/test/incorporate/pause/{0|1}     — hold this node's committer
+        //   POST /admin/test/shard/{id}/transfer-leader/{node} — move a shard's
+        //                                                  Raft leadership (run on its leader)
+        //   GET  /admin/test/control/leader              — the control-plane leader
         //   DELETE /admin/test/chunk/{id}/fragment/{idx} — drop a single
         //                                                  local fragment file
         //   POST /admin/test/shard/{id}/advance-watermark/{pos} — drive the
@@ -218,6 +224,23 @@ pub fn ui_router(state: UiState, auth: AuthConfig) -> Router {
             "/admin/test/fabric/deny-incoming/{enabled}",
             post(admin_test_fabric_deny),
         )
+        .route(
+            "/admin/test/intent/deny-incoming/{enabled}",
+            post(admin_test_intent_deny),
+        )
+        .route(
+            "/admin/test/hydrator/pause/{enabled}",
+            post(admin_test_hydrator_pause),
+        )
+        .route(
+            "/admin/test/incorporate/pause/{enabled}",
+            post(admin_test_incorporate_pause),
+        )
+        .route(
+            "/admin/test/shard/{shard_id}/transfer-leader/{node}",
+            post(admin_test_transfer_leader),
+        )
+        .route("/admin/test/control/leader", get(admin_test_control_leader))
         .route(
             "/admin/test/chunk/{chunk_id}/fragment/{fragment_index}",
             axum::routing::delete(admin_test_drop_fragment),
@@ -829,7 +852,7 @@ async fn admin_inspect_composition(
                 "size": comp.size,
                 "version": comp.version,
                 "has_inline_data": comp.has_inline_data,
-                "chunk_ids": comp.chunks.iter().map(hex_chunk_id).collect::<Vec<_>>(),
+                "chunk_ids": comp.chunks.iter().map(|r| hex_chunk_id(&r.chunk_id)).collect::<Vec<_>>(),
             })),
         ),
         Err(_) => (
@@ -955,6 +978,96 @@ async fn admin_test_fabric_deny(
     (
         axum::http::StatusCode::OK,
         axum::Json(serde_json::json!({ "fabric_deny_incoming": deny })),
+    )
+}
+
+async fn admin_test_intent_deny(
+    axum::extract::Path(enabled): axum::extract::Path<u8>,
+) -> impl IntoResponse {
+    if !test_knobs_enabled() {
+        return test_knobs_disabled_response();
+    }
+    let deny = enabled != 0;
+    kiseki_log::intent_sync::set_intent_put_deny_incoming(deny);
+    (
+        axum::http::StatusCode::OK,
+        axum::Json(serde_json::json!({ "intent_deny_incoming": deny })),
+    )
+}
+
+async fn admin_test_hydrator_pause(
+    axum::extract::Path(enabled): axum::extract::Path<u8>,
+) -> impl IntoResponse {
+    if !test_knobs_enabled() {
+        return test_knobs_disabled_response();
+    }
+    let paused = enabled != 0;
+    kiseki_composition::hydrator_registry::set_hydrator_paused(paused);
+    (
+        axum::http::StatusCode::OK,
+        axum::Json(serde_json::json!({ "hydrator_paused": paused })),
+    )
+}
+
+async fn admin_test_incorporate_pause(
+    axum::extract::Path(enabled): axum::extract::Path<u8>,
+) -> impl IntoResponse {
+    if !test_knobs_enabled() {
+        return test_knobs_disabled_response();
+    }
+    let paused = enabled != 0;
+    kiseki_log::committer_pipeline::set_incorporate_paused(paused);
+    (
+        axum::http::StatusCode::OK,
+        axum::Json(serde_json::json!({ "incorporate_paused": paused })),
+    )
+}
+
+async fn admin_test_transfer_leader(
+    State(state): State<UiState>,
+    axum::extract::Path((shard_id_str, node)): axum::extract::Path<(String, u64)>,
+) -> impl IntoResponse {
+    if !test_knobs_enabled() {
+        return test_knobs_disabled_response();
+    }
+    let Ok(uuid) = uuid::Uuid::parse_str(&shard_id_str) else {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({"error": "shard_id must be a UUID"})),
+        );
+    };
+    let Some(ref log) = state.log_store else {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(serde_json::json!({"error": "log store not initialized"})),
+        );
+    };
+    match log
+        .transfer_shard_leader(kiseki_common::ids::ShardId(uuid), node)
+        .await
+    {
+        Ok(()) => (
+            axum::http::StatusCode::OK,
+            axum::Json(serde_json::json!({ "shard_id": shard_id_str, "to": node })),
+        ),
+        Err(e) => (
+            axum::http::StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({"error": e.to_string()})),
+        ),
+    }
+}
+
+async fn admin_test_control_leader(State(state): State<UiState>) -> impl IntoResponse {
+    if !test_knobs_enabled() {
+        return test_knobs_disabled_response();
+    }
+    let leader = match state.cluster_control_store {
+        Some(ref ctrl) => ctrl.raft().current_leader().await,
+        None => None,
+    };
+    (
+        axum::http::StatusCode::OK,
+        axum::Json(serde_json::json!({ "leader_id": leader })),
     )
 }
 
@@ -1351,6 +1464,44 @@ mod ui_router_auth_tests {
         }
     }
 
+    /// GH #342 (owner, 2026-12-15): `POST /admin/drains` used to mark the
+    /// node Draining and answer 202 while `execute_drain` has no production
+    /// caller, so no shard moved and no voter was replaced. It refuses
+    /// until that is wired, naming the unbuilt execution, and records no
+    /// drain.
+    #[tokio::test]
+    async fn drain_is_refused_until_execution_is_wired() {
+        let orch = StdArc::new(kiseki_control::node_lifecycle::DrainOrchestrator::new());
+        for i in 1..=5u64 {
+            orch.register_node(kiseki_common::ids::NodeId(i), vec![i]);
+        }
+        let mut st = minimal_ui_state();
+        st.drain = Some(StdArc::clone(&orch));
+        let router = ui_router(st, auth_tier_open());
+        let req = Request::builder()
+            .method("POST")
+            .uri("/admin/drains")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"node_id":5,"admin":"ops"}"#))
+            .unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(
+            body.contains("execute_drain") && body.contains("#342"),
+            "the refusal must name the unbuilt execution and the issue: {body}"
+        );
+        assert_eq!(
+            orch.state(kiseki_common::ids::NodeId(5)),
+            Some(kiseki_control::node_lifecycle::NodeState::Active),
+            "a refused drain must leave the node Active"
+        );
+    }
+
     #[tokio::test]
     async fn scenario_audit_query_refuses_tenant_scope_by_default() {
         let router = ui_router(ui_state_with_audit(false), auth_tier_open());
@@ -1590,7 +1741,13 @@ mod admin_inspect_composition_tests {
         });
         // Volatile-at-ack row (P4): lands in the overlay, NOT storage.
         let comp_id = store
-            .create_volatile(ns_id, vec![ChunkId([7u8; 32])], 1024)
+            .create_volatile(
+                ns_id,
+                vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                    [7u8; 32],
+                ))],
+                1024,
+            )
             .expect("volatile create");
 
         // Pin the regression mechanism: the raw-storage read the

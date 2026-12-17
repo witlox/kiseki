@@ -39,10 +39,12 @@ pub mod skip_reason {
     pub const DELETE_PAYLOAD_DECODE: &str = "delete_payload_decode";
     /// Storage backend returned an error during the staging read.
     pub const STORAGE_READ_FAILED: &str = "storage_read_failed";
-    /// Transient skip exhausted its retry budget and was promoted to
-    /// permanent. Operator action: investigate the upstream cause
-    /// (commonly: namespace not yet replicated to this node).
-    pub const EXHAUSTED_RETRIES: &str = "exhausted_retries";
+    /// The tenant key for a sealed payload is not available (transient).
+    pub const TENANT_KEY_UNAVAILABLE: &str = "tenant_key_unavailable";
+    /// The tenant was crypto-shredded; its payloads are unreadable.
+    pub const TENANT_SHREDDED: &str = "tenant_shredded";
+    /// The payload is not sealed, or did not authenticate (I-K3).
+    pub const UNSEALED_OR_UNDECRYPTABLE: &str = "unsealed_or_undecryptable";
 }
 
 /// Decode-error kinds for `kiseki_composition_decode_errors_total`.
@@ -197,7 +199,7 @@ mod tests {
         m.store_commits_total.inc();
         m.store_commit_errors_total.inc_by(3);
         m.hydrator_skip_total
-            .with_label_values(&[skip_reason::EXHAUSTED_RETRIES])
+            .with_label_values(&[skip_reason::DELETE_PAYLOAD_DECODE])
             .inc();
         m.decode_errors_total
             .with_label_values(&[decode_kind::SCHEMA_TOO_NEW])

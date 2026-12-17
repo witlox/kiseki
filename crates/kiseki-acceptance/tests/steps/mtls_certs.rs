@@ -243,6 +243,58 @@ impl MtlsCerts {
         entry
     }
 
+    /// Mint a client certificate with a fixed serial number, signed by
+    /// this CA, for revocation scenarios (GH #339). Written to disk only
+    /// through the returned PEM strings.
+    pub fn mint_client_cert_with_serial(&self, common_name: &str, serial: u64) -> TenantClientCert {
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::NoCa;
+        params.serial_number = Some(rcgen::SerialNumber::from(serial));
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, common_name);
+        let san_uri = format!("spiffe://cluster/client/{common_name}");
+        params
+            .subject_alt_names
+            .push(rcgen::SanType::URI(san_uri.clone().try_into().unwrap()));
+        let key = KeyPair::generate().unwrap();
+        let cert = params
+            .signed_by(&key, &*self.ca_issuer.lock().unwrap())
+            .unwrap();
+        TenantClientCert {
+            san_uri,
+            cert_pem: cert.pem(),
+            key_pem: key.serialize_pem(),
+        }
+    }
+
+    /// Write a CRL, signed by this CA, that revokes `serials`, and return
+    /// its path (GH #339). Valid from 2026-01-01 to 2099-01-01.
+    pub fn write_crl(&self, serials: &[u64]) -> PathBuf {
+        let params = rcgen::CertificateRevocationListParams {
+            this_update: rcgen::date_time_ymd(2026, 1, 1),
+            next_update: rcgen::date_time_ymd(2099, 1, 1),
+            crl_number: rcgen::SerialNumber::from(1u64),
+            issuing_distribution_point: None,
+            revoked_certs: serials
+                .iter()
+                .map(|s| rcgen::RevokedCertParams {
+                    serial_number: rcgen::SerialNumber::from(*s),
+                    revocation_time: rcgen::date_time_ymd(2026, 1, 2),
+                    reason_code: Some(rcgen::RevocationReason::KeyCompromise),
+                    invalidity_date: None,
+                })
+                .collect(),
+            key_identifier_method: rcgen::KeyIdMethod::Sha256,
+        };
+        let crl = params
+            .signed_by(&*self.ca_issuer.lock().unwrap())
+            .expect("sign CRL");
+        let path = self._dir.path().join("revoked.crl.pem");
+        std::fs::write(&path, crl.pem().expect("CRL PEM")).unwrap();
+        path
+    }
+
     /// Mint a cert with an arbitrary SAN URI string. Used for the
     /// canonicalization near-miss outline (trailing slash, mixed case,
     /// percent-encoded, IDN homograph) — those URIs would fail the

@@ -103,7 +103,7 @@ theorem bridge_I_C2b {E : Exec} {K : ChunkRows} (hC : Coupled E K) : I_C2b E := 
 A relation no execution with a deletion satisfies would make both bridges
 vacuous. One that does: chunk 0 is created, released, and deleted at 0 → 1. -/
 
-def witCfg : Cfg := ⟨fun _ => 1, fun _ => Nat.le_refl 1, fun _ => false, fun _ r => r⟩
+def witCfg : Cfg := ⟨fun _ => 1, fun _ => Nat.le_refl 1, fun _ => false, fun _ r => r, 0⟩
 
 def witSys (t : Nat) : Sys :=
   { now := t, shards := fun _ => {}, map := fun _ => (0, 0),

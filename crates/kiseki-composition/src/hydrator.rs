@@ -18,8 +18,9 @@
 //!     expected to clear; do **not** advance, retry on the next poll.
 //!     After `KISEKI_HYDRATOR_TRANSIENT_RETRIES` consecutive transient
 //!     skips on the same delta (default 100, ≈10 s at 100 ms cadence),
-//!     promote to a permanent skip with `reason="exhausted_retries"`
-//!     and emit `kiseki_composition_hydrator_stalled = 1`.
+//!     emit `kiseki_composition_hydrator_stalled = 1` and keep retrying;
+//!     never advance (I-CP6 as amended 2026-12-15, G35c). The alarm
+//!     clears when the delta applies.
 //!
 //! The retry counter is durable — persisted alongside `last_applied_seq`
 //! in the same backend batch (I-1 / N-1 closure) — so a crash-loop
@@ -39,7 +40,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use kiseki_common::ids::{CompositionId, SequenceNumber, ShardId};
-use kiseki_log::delta::OperationType;
+use kiseki_log::delta::{Delta, OperationType};
 use kiseki_log::traits::{LogOps, ReadDeltasRequest};
 
 use crate::composition::{
@@ -48,6 +49,7 @@ use crate::composition::{
 };
 use crate::metrics::{skip_reason, CompositionMetrics};
 use crate::persistent::HydrationBatch;
+use crate::sealing::{DeltaCodecError, DeltaPayloadCodec};
 use kiseki_common::ids::NamespaceId;
 use kiseki_log::intent::PerspectiveSeq;
 
@@ -232,6 +234,11 @@ pub struct CompositionHydrator {
     batch_window: u64,
     /// §D10 metrics surface. Optional so unit tests get no-op behavior.
     metrics: Option<Arc<CompositionMetrics>>,
+    /// Opens sealed delta payloads before they are decoded (I-K3, GH
+    /// #332). `None` decodes payloads as stored: until phase 5 wires the
+    /// codec, production runs without one (owner decision 2026-12-16:
+    /// phases 3 to 5 land as one unit).
+    codec: Option<Arc<dyn DeltaPayloadCodec>>,
 }
 
 impl CompositionHydrator {
@@ -260,6 +267,7 @@ impl CompositionHydrator {
             transient_retry_threshold: read_transient_retry_threshold(),
             batch_window: read_hydrator_batch(),
             metrics: None,
+            codec: None,
         }
     }
 
@@ -272,6 +280,55 @@ impl CompositionHydrator {
     pub fn with_batch_window(mut self, window: u64) -> Self {
         self.batch_window = window.clamp(1, MAX_HYDRATOR_BATCH);
         self
+    }
+
+    /// Open every decoded payload with `codec` first (I-K3).
+    #[must_use]
+    pub fn with_codec(mut self, codec: Arc<dyn DeltaPayloadCodec>) -> Self {
+        self.codec = Some(codec);
+        self
+    }
+
+    /// Open `delta`'s payload when the hydrator will decode it. `Ok(None)`:
+    /// use `delta` as stored (no codec, or an operation the hydrator does
+    /// not decode). `Err`: the outcome for a payload that cannot be
+    /// opened (I-CP6): an unavailable key stalls, a shredded tenant or an
+    /// unsealed or unauthenticated payload is a permanent skip.
+    async fn open_payload(&self, delta: &Delta) -> Result<Option<Delta>, DeltaOutcome> {
+        let Some(codec) = self.codec.as_ref() else {
+            return Ok(None);
+        };
+        if !matches!(
+            delta.header.operation,
+            OperationType::Create
+                | OperationType::Update
+                | OperationType::Delete
+                | OperationType::NamespaceCreate
+                | OperationType::MigrateChunkLocations
+        ) {
+            return Ok(None);
+        }
+        match codec
+            .open(delta.header.tenant_id, &delta.payload.ciphertext)
+            .await
+        {
+            Ok(plaintext) => {
+                let mut opened = delta.clone();
+                opened.payload.ciphertext = plaintext;
+                Ok(Some(opened))
+            }
+            Err(DeltaCodecError::KeyUnavailable) => Err(DeltaOutcome::TransientSkip {
+                reason: skip_reason::TENANT_KEY_UNAVAILABLE,
+            }),
+            Err(DeltaCodecError::TenantShredded) => Err(DeltaOutcome::PermanentSkip {
+                reason: skip_reason::TENANT_SHREDDED,
+            }),
+            Err(DeltaCodecError::NotSealed | DeltaCodecError::Undecryptable) => {
+                Err(DeltaOutcome::PermanentSkip {
+                    reason: skip_reason::UNSEALED_OR_UNDECRYPTABLE,
+                })
+            }
+        }
     }
 
     /// Attach the §D10 metrics surface. Subsequent polls emit
@@ -406,18 +463,26 @@ impl CompositionHydrator {
             if stop_at_first_transient {
                 break;
             }
-            let outcome = match delta.header.operation {
-                OperationType::Create => stage_create(store, &mut staging, delta),
-                OperationType::Update => stage_update(store, &mut staging, delta),
-                OperationType::Delete => stage_delete(store, &mut staging, delta),
-                OperationType::NamespaceCreate => stage_namespace_create(&mut staging, delta),
-                OperationType::MigrateChunkLocations => {
-                    stage_migrate_chunk_locations(store, &mut staging, delta)
+            let outcome = match self.open_payload(delta).await {
+                Err(skip) => skip,
+                Ok(opened) => {
+                    let delta = opened.as_ref().unwrap_or(delta);
+                    match delta.header.operation {
+                        OperationType::Create => stage_create(store, &mut staging, delta),
+                        OperationType::Update => stage_update(store, &mut staging, delta),
+                        OperationType::Delete => stage_delete(store, &mut staging, delta),
+                        OperationType::NamespaceCreate => {
+                            stage_namespace_create(&mut staging, delta)
+                        }
+                        OperationType::MigrateChunkLocations => {
+                            stage_migrate_chunk_locations(store, &mut staging, delta)
+                        }
+                        // Rename, SetAttribute, Finalize aren't installed by
+                        // the hydrator. Treat as Applied so the seq advances
+                        // and we don't infinite-loop.
+                        _ => DeltaOutcome::Applied,
+                    }
                 }
-                // Rename, SetAttribute, Finalize aren't installed by
-                // the hydrator. Treat as Applied so the seq advances
-                // and we don't infinite-loop.
-                _ => DeltaOutcome::Applied,
             };
             match outcome {
                 DeltaOutcome::Applied => {
@@ -441,23 +506,23 @@ impl CompositionHydrator {
                         _ => (delta.header.sequence, 0),
                     };
                     let new_retries = current_retries.saturating_add(1);
+                    // I-CP6 (amended 2026-12-15, G35c): never advance
+                    // past a transient skip. Past the retry budget,
+                    // alarm (stalled gauge + error log, once at the
+                    // crossing) and keep retrying; advancing would lose
+                    // an acknowledged write once the log is pruned.
                     if new_retries >= self.transient_retry_threshold {
-                        tracing::error!(
-                            reason,
-                            seq = current_at.0,
-                            retries = new_retries,
-                            "composition hydrator: exhausted retries — promoting to permanent skip",
-                        );
-                        // Permanent skip path: advance past and clear
-                        // stuck state. Stalled flag stays — operator
-                        // intervention required to fully clear.
-                        if let Some(ref m) = self.metrics {
-                            m.hydrator_skip_total
-                                .with_label_values(&[skip_reason::EXHAUSTED_RETRIES])
-                                .inc();
+                        if new_retries == self.transient_retry_threshold {
+                            tracing::error!(
+                                reason,
+                                seq = current_at.0,
+                                retries = new_retries,
+                                "composition hydrator: retry budget spent — stalled, still retrying; NOT advancing (I-CP6)",
+                            );
                         }
-                        last_applied_in_batch = delta.header.sequence;
-                        new_stuck_state = None;
+                        if let Some(ref m) = self.metrics {
+                            m.hydrator_stalled.set(1);
+                        }
                     } else {
                         tracing::debug!(
                             reason,
@@ -465,9 +530,9 @@ impl CompositionHydrator {
                             retries = new_retries,
                             "composition hydrator: transient skip — will retry",
                         );
-                        new_stuck_state = Some((current_at, new_retries));
-                        stop_at_first_transient = true;
                     }
+                    new_stuck_state = Some((current_at, new_retries));
+                    stop_at_first_transient = true;
                 }
             }
         }
@@ -479,7 +544,13 @@ impl CompositionHydrator {
             Some(new_stuck_state)
         } else {
             // No transient skip blocked us → clear any prior stuck
-            // state. (If there was none, this is a no-op.)
+            // state. (If there was none, this is a no-op.) A stall
+            // alarm clears with it, unless the shard is halted.
+            if prior_stuck_state.is_some() && !self.halted_cache {
+                if let Some(ref m) = self.metrics {
+                    m.hydrator_stalled.set(0);
+                }
+            }
             Some(None)
         };
 
@@ -686,9 +757,9 @@ fn stage_create(
     // then in the durable in-memory store. If neither has it, fall
     // back to the transient skip — the producer side either hasn't
     // emitted the NamespaceCreate yet (rolling upgrade), or there's
-    // a delta-ordering bug. Either way the next poll will retry and
-    // the exhausted-retries promotion turns into a permanent skip
-    // if it never resolves.
+    // a delta-ordering bug. Either way the next poll will retry; past
+    // the retry budget the hydrator alarms as stalled and keeps
+    // retrying (I-CP6, G35c).
     let (tenant_id_for_comp, shard_id_for_comp) = if let Some(ns) = staging
         .namespace_inserts
         .iter()
@@ -874,7 +945,7 @@ fn stage_migrate_chunk_locations(
             offset_in_slab: *offset_in_slab,
             length: *length,
         };
-        if let Some(chunk_id) = comp.chunks.get(idx).copied() {
+        if let Some(chunk_id) = comp.chunks.get(idx).map(|r| r.chunk_id) {
             staging.migrated_chunk_evictions.push(chunk_id);
         }
     }
@@ -910,7 +981,9 @@ mod tests {
         encode_composition_create_payload(comp_id, ns_id, bytes_written, None, &[], None)
     }
     use crate::namespace::Namespace;
-    use kiseki_common::ids::{ChunkId, CompositionId, NamespaceId, NodeId, OrgId, ShardId};
+    use kiseki_common::ids::{
+        ChunkId, ChunkRef, CompositionId, NamespaceId, NodeId, OrgId, ShardId,
+    };
     use kiseki_log::delta::OperationType;
     use kiseki_log::shard::ShardConfig;
     use kiseki_log::traits::{AppendDeltaRequest, LogOps};
@@ -962,7 +1035,7 @@ mod tests {
         shard_id: ShardId,
         op: OperationType,
         payload: Vec<u8>,
-        chunk_refs: Vec<ChunkId>,
+        chunk_refs: Vec<ChunkRef>,
     ) {
         log.append_delta(AppendDeltaRequest {
             shard_id,
@@ -982,7 +1055,7 @@ mod tests {
         log: &MemShardStore,
         shard_id: ShardId,
         payload: Vec<u8>,
-        chunk_refs: Vec<ChunkId>,
+        chunk_refs: Vec<ChunkRef>,
     ) {
         append_delta_op(log, shard_id, OperationType::Create, payload, chunk_refs).await;
     }
@@ -1020,7 +1093,15 @@ mod tests {
         for i in 0..N {
             let comp_id = CompositionId(uuid::Uuid::from_u128(u128::from(i) + 1));
             let payload = enc_create(comp_id, ns_id, 64);
-            append_create(&log, shard_id, payload, vec![ChunkId([0u8; 32])]).await;
+            append_create(
+                &log,
+                shard_id,
+                payload,
+                vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                    [0u8; 32],
+                ))],
+            )
+            .await;
         }
 
         let mut hydrator = CompositionHydrator::new(Arc::clone(&store), shard_id);
@@ -1060,7 +1141,15 @@ mod tests {
         for i in 0..N {
             let comp_id = CompositionId(uuid::Uuid::from_u128(u128::from(i) + 1));
             let payload = enc_create(comp_id, ns_id, 64);
-            append_create(&log, shard_id, payload, vec![ChunkId([0u8; 32])]).await;
+            append_create(
+                &log,
+                shard_id,
+                payload,
+                vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                    [0u8; 32],
+                ))],
+            )
+            .await;
         }
         // Builder seams, NOT env vars (env mutation races sibling test
         // threads under plain `cargo test` — the Coverage llvm-cov
@@ -1139,7 +1228,15 @@ mod tests {
         for i in 0..N {
             let comp_id = CompositionId(uuid::Uuid::from_u128(u128::from(i) + 1));
             let payload = enc_create(comp_id, ns_id, 64);
-            append_create(&log, shard_id, payload, vec![ChunkId([0u8; 32])]).await;
+            append_create(
+                &log,
+                shard_id,
+                payload,
+                vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                    [0u8; 32],
+                ))],
+            )
+            .await;
         }
 
         // with_batch_window, NOT std::env::set_var: env mutation races
@@ -1228,7 +1325,15 @@ mod tests {
                     &[],
                     Some(seq),
                 );
-                append_create(&log, shard_id, payload, vec![ChunkId([7u8; 32])]).await;
+                append_create(
+                    &log,
+                    shard_id,
+                    payload,
+                    vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                        [7u8; 32],
+                    ))],
+                )
+                .await;
             }
 
             let mut hydrator = CompositionHydrator::new(Arc::clone(&store), shard_id);
@@ -1366,7 +1471,15 @@ mod tests {
                     &[],
                     Some(seq),
                 );
-                append_create(&log, shard_id, payload, vec![ChunkId([7u8; 32])]).await;
+                append_create(
+                    &log,
+                    shard_id,
+                    payload,
+                    vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                        [7u8; 32],
+                    ))],
+                )
+                .await;
             }
 
             let dir = probe_root.join(format!("n{n}"));
@@ -1410,7 +1523,13 @@ mod tests {
         let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
         let chunk_id = ChunkId([7u8; 32]);
         let payload = enc_create(comp_id, ns_id, 1024);
-        append_create(&log, shard_id, payload, vec![chunk_id]).await;
+        append_create(
+            &log,
+            shard_id,
+            payload,
+            vec![kiseki_common::ids::ChunkRef::without_secret(chunk_id)],
+        )
+        .await;
 
         let mut hydrator = CompositionHydrator::new(Arc::clone(&store), shard_id);
         assert_eq!(hydrator.poll(&log).await, 1);
@@ -1419,7 +1538,10 @@ mod tests {
         let got = s.get(comp_id).unwrap();
         assert_eq!(got.namespace_id, ns_id);
         assert_eq!(got.size, 1024);
-        assert_eq!(got.chunks, vec![chunk_id]);
+        assert_eq!(
+            got.chunks,
+            vec![kiseki_common::ids::ChunkRef::without_secret(chunk_id)]
+        );
     }
 
     #[tokio::test]
@@ -1466,7 +1588,7 @@ mod tests {
             &log,
             shard_id,
             enc_create(comp_id, ns_id, 100),
-            vec![chunk_a],
+            vec![kiseki_common::ids::ChunkRef::without_secret(chunk_a)],
         )
         .await;
 
@@ -1478,7 +1600,10 @@ mod tests {
             shard_id,
             OperationType::Update,
             encode_composition_update_payload(comp_id, 250),
-            vec![chunk_b, chunk_c],
+            vec![
+                kiseki_common::ids::ChunkRef::without_secret(chunk_b),
+                kiseki_common::ids::ChunkRef::without_secret(chunk_c),
+            ],
         )
         .await;
 
@@ -1487,7 +1612,13 @@ mod tests {
 
         let s = store.as_ref();
         let got = s.get(comp_id).unwrap();
-        assert_eq!(got.chunks, vec![chunk_b, chunk_c]);
+        assert_eq!(
+            got.chunks,
+            vec![
+                kiseki_common::ids::ChunkRef::without_secret(chunk_b),
+                kiseki_common::ids::ChunkRef::without_secret(chunk_c)
+            ]
+        );
         assert_eq!(got.size, 250);
         assert_eq!(got.version, 2, "Update should bump version once");
     }
@@ -1527,44 +1658,63 @@ mod tests {
 
     #[tokio::test]
     async fn hydrator_transient_skip_does_not_advance_until_threshold() {
-        // I-CP6 / N-1: a Create whose namespace isn't registered is
-        // a TransientSkip. The hydrator does NOT advance past it, and
-        // the per-delta retry counter accumulates across polls in the
-        // durable stuck_state. After the threshold is exceeded, the
-        // skip is promoted to permanent and the hydrator advances.
+        // I-CP6 as amended 2026-12-15 (G35c): a Create whose namespace
+        // isn't registered is a TransientSkip. The hydrator never
+        // advances past it: after the retry budget it alarms and keeps
+        // retrying. Advancing would lose the acknowledged write once the
+        // log is pruned past it. When the dependency arrives, the delta
+        // applies.
         std::env::set_var("KISEKI_HYDRATOR_TRANSIENT_RETRIES", "3");
 
         // Fresh store with NO namespace registered.
         let store = Arc::new(CompositionStore::new());
         let (log, shard_id) = fresh_log();
 
-        // Create against an unregistered namespace.
         let comp_id = CompositionId(uuid::Uuid::new_v4());
-        let unknown_ns = NamespaceId(uuid::Uuid::from_u128(999));
-        append_create(&log, shard_id, enc_create(comp_id, unknown_ns, 100), vec![]).await;
+        let late_ns = NamespaceId(uuid::Uuid::from_u128(999));
+        append_create(&log, shard_id, enc_create(comp_id, late_ns, 100), vec![]).await;
 
-        let mut hydrator = CompositionHydrator::new(Arc::clone(&store), shard_id);
-        // First two polls: transient — last_applied stays at 0, retry
-        // counter accumulates.
-        for expected in 1..=2 {
+        let metrics = Arc::new(
+            crate::metrics::CompositionMetrics::register(&prometheus::Registry::new()).unwrap(),
+        );
+        let mut hydrator = CompositionHydrator::new(Arc::clone(&store), shard_id)
+            .with_metrics(Arc::clone(&metrics));
+        // Past the budget (3) and beyond: never advances, keeps counting.
+        for expected in 1..=5 {
             assert_eq!(hydrator.poll(&log).await, 0);
             store.with_storage_locked(|s| {
-                assert_eq!(s.last_applied_seq(shard_id).unwrap().0, 0);
+                assert_eq!(
+                    s.last_applied_seq(shard_id).unwrap().0,
+                    0,
+                    "advanced past an un-applied delta after {expected} retries"
+                );
                 assert_eq!(
                     s.stuck_state(shard_id).unwrap(),
                     Some((SequenceNumber(1), expected))
                 );
             });
         }
-        // Third poll: hits threshold (3) → promote to permanent skip,
-        // advance past, clear stuck.
-        assert_eq!(hydrator.poll(&log).await, 0);
+        assert_eq!(metrics.hydrator_stalled.get(), 1, "no stall alarm");
+
+        // The dependency arrives: the delta applies, the stall clears.
+        store.add_namespace(Namespace {
+            id: late_ns,
+            tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+            shard_id,
+            read_only: false,
+            versioning_enabled: false,
+            compliance_tags: Vec::new(),
+            tier_policy: Vec::new(),
+            size_band_pools: crate::namespace::NamespaceSizeBandPools::default(),
+        });
+        assert_eq!(hydrator.poll(&log).await, 1);
         store.with_storage_locked(|s| {
             assert_eq!(s.last_applied_seq(shard_id).unwrap().0, 1);
             assert_eq!(s.stuck_state(shard_id).unwrap(), None);
         });
+        assert!(store.get(comp_id).is_ok());
+        assert_eq!(metrics.hydrator_stalled.get(), 0, "stall alarm not cleared");
 
-        // Cleanup the env var so other tests aren't affected.
         std::env::remove_var("KISEKI_HYDRATOR_TRANSIENT_RETRIES");
     }
 
@@ -2001,7 +2151,7 @@ mod tests {
             shard_id,
             OperationType::Update,
             encode_composition_update_payload(comp_id, 50),
-            vec![chunk],
+            vec![kiseki_common::ids::ChunkRef::without_secret(chunk)],
         )
         .await;
         // Redundant Update (same chunks, same size) — should no-op.
@@ -2010,7 +2160,7 @@ mod tests {
             shard_id,
             OperationType::Update,
             encode_composition_update_payload(comp_id, 50),
-            vec![chunk],
+            vec![kiseki_common::ids::ChunkRef::without_secret(chunk)],
         )
         .await;
 

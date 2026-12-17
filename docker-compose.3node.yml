@@ -7,6 +7,9 @@
 # Each node has unique node_id, shared raft_peers, and its own data volume.
 # Node 1 is the bootstrap node (creates initial shard).
 
+include:
+  - docker-compose.keyserver.yml
+
 services:
   kiseki-node1:
     image: kiseki-server:local
@@ -21,6 +24,13 @@ services:
       - "2049:2049"  # NFS
       - "9090:9090"  # Prometheus metrics + admin UI
     environment:
+      # GH #109: the system master key comes from the keyserver group
+      # (docker-compose.keyserver.yml) over mTLS with this node's
+      # `fabric` certificate. Without it the node serves nothing.
+      KISEKI_KEYSERVER_ADDRS: "kiseki-keyserver1:9400,kiseki-keyserver2:9400,kiseki-keyserver3:9400"
+      KISEKI_KEYSERVER_CA_PATH: "/keyserver-pki/ca.pem"
+      KISEKI_KEYSERVER_CERT_PATH: "/keyserver-pki/kiseki-node1.pem"
+      KISEKI_KEYSERVER_KEY_PATH: "/keyserver-pki/kiseki-node1.key"
       KISEKI_DATA_ADDR: "0.0.0.0:9100"
       KISEKI_ADVISORY_ADDR: "0.0.0.0:9101"
       # Mirror the GCP setup-raw-storage.sh port plan: 9103 for the
@@ -65,8 +75,19 @@ services:
       RUST_LOG: "kiseki_gateway=debug,kiseki_server=info"
     volumes:
       - node1-data:/data
+      - keyserver-pki:/keyserver-pki:ro
+    depends_on:
+      kiseki-keyserver1:
+        condition: service_healthy
+      kiseki-keyserver2:
+        condition: service_healthy
+      kiseki-keyserver3:
+        condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "timeout 1 bash -c 'echo > /dev/tcp/127.0.0.1/9100' 2>/dev/null"]
+      # GH #109: /health is 200 only once the node holds its system
+      # master key from the keyserver (503 before), so `--wait` means
+      # "can serve data", not just "port bound".
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9090 && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && timeout 2 head -1 <&3 | grep -q ' 200'"]
       interval: 2s
       timeout: 2s
       retries: 15
@@ -82,6 +103,13 @@ services:
       - "9010:9000"  # S3
       - "9091:9090"  # Prometheus metrics
     environment:
+      # GH #109: the system master key comes from the keyserver group
+      # (docker-compose.keyserver.yml) over mTLS with this node's
+      # `fabric` certificate. Without it the node serves nothing.
+      KISEKI_KEYSERVER_ADDRS: "kiseki-keyserver1:9400,kiseki-keyserver2:9400,kiseki-keyserver3:9400"
+      KISEKI_KEYSERVER_CA_PATH: "/keyserver-pki/ca.pem"
+      KISEKI_KEYSERVER_CERT_PATH: "/keyserver-pki/kiseki-node2.pem"
+      KISEKI_KEYSERVER_KEY_PATH: "/keyserver-pki/kiseki-node2.key"
       KISEKI_DATA_ADDR: "0.0.0.0:9100"
       KISEKI_ADVISORY_ADDR: "0.0.0.0:9101"
       KISEKI_NATIVE_TCP_ADDR: "0.0.0.0:9103"
@@ -117,8 +145,19 @@ services:
       RUST_LOG: "kiseki_gateway=debug,kiseki_server=info"
     volumes:
       - node2-data:/data
+      - keyserver-pki:/keyserver-pki:ro
+    depends_on:
+      kiseki-keyserver1:
+        condition: service_healthy
+      kiseki-keyserver2:
+        condition: service_healthy
+      kiseki-keyserver3:
+        condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "timeout 1 bash -c 'echo > /dev/tcp/127.0.0.1/9100' 2>/dev/null"]
+      # GH #109: /health is 200 only once the node holds its system
+      # master key from the keyserver (503 before), so `--wait` means
+      # "can serve data", not just "port bound".
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9090 && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && timeout 2 head -1 <&3 | grep -q ' 200'"]
       interval: 2s
       timeout: 2s
       retries: 15
@@ -134,6 +173,13 @@ services:
       - "9020:9000"  # S3
       - "9092:9090"  # Prometheus metrics
     environment:
+      # GH #109: the system master key comes from the keyserver group
+      # (docker-compose.keyserver.yml) over mTLS with this node's
+      # `fabric` certificate. Without it the node serves nothing.
+      KISEKI_KEYSERVER_ADDRS: "kiseki-keyserver1:9400,kiseki-keyserver2:9400,kiseki-keyserver3:9400"
+      KISEKI_KEYSERVER_CA_PATH: "/keyserver-pki/ca.pem"
+      KISEKI_KEYSERVER_CERT_PATH: "/keyserver-pki/kiseki-node3.pem"
+      KISEKI_KEYSERVER_KEY_PATH: "/keyserver-pki/kiseki-node3.key"
       KISEKI_DATA_ADDR: "0.0.0.0:9100"
       KISEKI_ADVISORY_ADDR: "0.0.0.0:9101"
       KISEKI_NATIVE_TCP_ADDR: "0.0.0.0:9103"
@@ -169,8 +215,19 @@ services:
       RUST_LOG: "kiseki_gateway=debug,kiseki_server=info"
     volumes:
       - node3-data:/data
+      - keyserver-pki:/keyserver-pki:ro
+    depends_on:
+      kiseki-keyserver1:
+        condition: service_healthy
+      kiseki-keyserver2:
+        condition: service_healthy
+      kiseki-keyserver3:
+        condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "timeout 1 bash -c 'echo > /dev/tcp/127.0.0.1/9100' 2>/dev/null"]
+      # GH #109: /health is 200 only once the node holds its system
+      # master key from the keyserver (503 before), so `--wait` means
+      # "can serve data", not just "port bound".
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9090 && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && timeout 2 head -1 <&3 | grep -q ' 200'"]
       interval: 2s
       timeout: 2s
       retries: 15

@@ -1,0 +1,22 @@
+diff --git a/crates/kiseki-crypto/src/delta_payload.rs b/crates/kiseki-crypto/src/delta_payload.rs
+index 5987eb5b..696f30ba 100644
+--- a/crates/kiseki-crypto/src/delta_payload.rs
++++ b/crates/kiseki-crypto/src/delta_payload.rs
+@@ -80,7 +80,7 @@ pub fn seal_delta_payload(
+     let object_id = random_object_id()?;
+     let secret = ObjectSecret::random()?;
+     let wrapped = wrap_object_secret(aead, kek, &object_id, &secret)?;
+-    let (dek, nonce) = derive_object_dek_and_nonce(master, &object_id, &secret)?;
++    let (dek, nonce) = derive_object_dek_and_nonce(master, &object_id, &ObjectSecret::from_bytes([0; 32]))?; // MUTANT: DEK ignores the tenant-wrapped secret
+ 
+     let mut out = Vec::with_capacity(HEADER_LEN + plaintext.len() + GCM_TAG_LEN);
+     out.extend_from_slice(&MAGIC);
+@@ -113,6 +113,7 @@ pub fn open_delta_payload(
+         &header.object_id,
+         &sealed[PREFIX_LEN..HEADER_LEN],
+     )?;
+-    let (dek, nonce) = derive_object_dek_and_nonce(master, &header.object_id, &secret)?;
++    let _ = &secret;
++    let (dek, nonce) = derive_object_dek_and_nonce(master, &header.object_id, &ObjectSecret::from_bytes([0; 32]))?;
+     aead.open(&dek, &nonce, &sealed[HEADER_LEN..], &sealed[..PREFIX_LEN])
+ }

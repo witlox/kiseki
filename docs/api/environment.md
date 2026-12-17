@@ -66,6 +66,44 @@ start** unless both `KISEKI_ALLOW_PLAINTEXT_NFS=true` and
 
 ---
 
+## System master key (GH #109, ADR-007)
+
+A storage node has no master key of its own. It fetches the current
+system master key from the `kiseki-keyserver` group over mTLS,
+presenting a certificate with the `spiffe://cluster/fabric/<id>` URI SAN,
+and accepts it only from a server whose certificate carries
+`spiffe://cluster/keyserver/<id>`. The key is held in memory only.
+
+Without a key the node **fails closed**: it keeps waiting for
+`KISEKI_MASTER_KEY_BOOT_WAIT_SECS`, then comes up **not ready**:
+`/health` answers 503, and every read and write is refused with a
+retriable error (S3: 503 + `Retry-After`). It keeps trying in the
+background and serves once the key arrives.
+
+| Variable | Type | Default | Description |
+|---|---|---|---|
+| `KISEKI_KEYSERVER_ADDRS` | `host:port,…` | (none) | The keyservers' `KeyManagerService` addresses (port 9400). Unset: the node never gets a key and refuses all data. |
+| `KISEKI_TENANT_KEY_TTL_SECS` | seconds | `60` | How long a node caches a tenant's KEK and root (I-K15, clamped to 5-300). A crypto-shred takes effect on the node within it; past it, no keyserver means no access to that tenant. |
+| `KISEKI_KEYSERVER_CA_PATH` | `PathBuf` | `KISEKI_CA_PATH` | CA for the keyserver connection |
+| `KISEKI_KEYSERVER_CERT_PATH` | `PathBuf` | `KISEKI_CERT_PATH` | Client certificate; must carry the `fabric` role. Set all three `KISEKI_KEYSERVER_*_PATH` or none. |
+| `KISEKI_KEYSERVER_KEY_PATH` | `PathBuf` | `KISEKI_KEY_PATH` | Client private key |
+| `KISEKI_MASTER_KEY_BOOT_WAIT_SECS` | `u64` | `45` | How long boot waits for the key before coming up not ready |
+| `KISEKI_MASTER_KEY_POLL_SECS` | `u64` | `30` | How often a node asks the keyserver for its master key epochs (minimum 1). A rotation takes effect on the node within it (#358) |
+| `KISEKI_DEV_INSECURE_MASTER_KEY` | `1` | (unset) | **Development only.** With no keyserver configured, seal everything under a fixed, public key, logged at error level on every boot. Anyone can decrypt the data. |
+
+### `kiseki-keyserver`
+
+| Variable | Type | Default | Description |
+|---|---|---|---|
+| `KISEKI_KEYSERVER_NODE_ID` | `u64` | (required) | Non-zero member id |
+| `KISEKI_KEYSERVER_PEERS` | `id=host:port,…` | (none = single member) | Key-group Raft addresses (port 9401), this member included |
+| `KISEKI_KEYSERVER_GRPC_ADDR` | `SocketAddr` | `0.0.0.0:9400` | `KeyManagerService` listener |
+| `KISEKI_DATA_DIR` | `PathBuf` | (required) | Key-group Raft log (sealed at rest) |
+| `KISEKI_CA_PATH`, `KISEKI_CERT_PATH`, `KISEKI_KEY_PATH` | `PathBuf` | (required) | The keyserver's own certificate must carry the `keyserver` role |
+| `KISEKI_CRL_PATH` | `PathBuf` | (none) | Optional CRL |
+
+---
+
 ## Raft configuration
 
 | Variable | Type | Default | Description |
@@ -160,6 +198,8 @@ export KISEKI_ALLOW_PLAINTEXT_NFS=true
 export KISEKI_INSECURE_NFS=true
 # Admin tier: set a token, or opt out for local development.
 export KISEKI_ADMIN_AUTH_DISABLED=true
+# No keyserver: development-only fixed key (see "System master key").
+export KISEKI_DEV_INSECURE_MASTER_KEY=1
 kiseki-server
 ```
 
@@ -174,6 +214,9 @@ export KISEKI_RAFT_PEERS=1=10.0.0.1:9200,2=10.0.0.2:9200,3=10.0.0.3:9200
 export KISEKI_CA_PATH=/etc/kiseki/ca.pem
 export KISEKI_CERT_PATH=/etc/kiseki/node1.pem
 export KISEKI_KEY_PATH=/etc/kiseki/node1-key.pem
+# node1.pem carries spiffe://cluster/fabric/1, so it also authenticates
+# to the keyservers.
+export KISEKI_KEYSERVER_ADDRS=10.0.0.11:9400,10.0.0.12:9400,10.0.0.13:9400
 export KISEKI_BOOTSTRAP=true
 kiseki-server
 ```

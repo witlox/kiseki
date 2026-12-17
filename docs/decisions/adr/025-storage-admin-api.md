@@ -336,3 +336,16 @@ rpc DrainNode(DrainNodeRequest) returns (stream DrainNodeProgress);
 
 Internally evacuates all devices on the node, then removes them.
 Idempotent, safe to retry.
+
+### Amendment (2026-12-15): internal `SubmitControlCommand`
+
+Split escalation `2026-12-15-split-writes-two-raft-groups-from-one-leader.md`,
+option 1 (owner's decision): `SplitShard` and `MergeShards` run on the
+leader of the shard they rewrite, and their one control-plane write is
+forwarded to the control-plane leader. The service therefore gains one
+internal, node-to-node RPC, `SubmitControlCommand`. It is not an operator
+API: under TLS it admits only fabric node certificates
+(`spiffe://cluster/fabric/node-*`); a plaintext server has the posture of
+every other RPC here. It lives on this service, not on `ControlService`,
+because `ControlService` is implemented in `kiseki-control`, which cannot
+reach the server's control-plane Raft group. The surface is 27 RPCs.

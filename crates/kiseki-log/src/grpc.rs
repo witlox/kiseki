@@ -36,15 +36,18 @@ fn to_status(e: &LogError) -> Status {
         // pruned delta log. Not retriable: history doesn't come back.
         // ShardRangeIndivisible — a split was requested on a shard whose
         // range has no interior point. Not retriable: ranges don't widen.
+        // TenantShredded — crypto-shredded: gone for good, not a retry.
         LogError::MaintenanceMode(_)
         | LogError::DeltaLogPruned { .. }
-        | LogError::ShardRangeIndivisible(_) => Status::failed_precondition(e.to_string()),
+        | LogError::ShardRangeIndivisible(_)
+        | LogError::TenantShredded(_) => Status::failed_precondition(e.to_string()),
         LogError::ShardSplitting(_)
         | LogError::LeaderUnavailable(_)
         | LogError::ForwardToLeader { .. }
         | LogError::QuorumLost(_)
         | LogError::ShardBusy { .. }
-        | LogError::Unavailable => Status::unavailable(e.to_string()),
+        | LogError::Unavailable
+        | LogError::TenantKeyUnavailable(_) => Status::unavailable(e.to_string()),
         LogError::KeyOutOfRange(_) => Status::out_of_range(e.to_string()),
         LogError::InvalidRange(_) => Status::invalid_argument(e.to_string()),
         // ADR-026 — StoreConstruction is a boot-fatal error (fjall
@@ -91,13 +94,7 @@ pub fn append_chunk_and_delta_request_to_proto(
         operation: domain_op_to_proto(d.operation),
         timestamp: Some(to_proto_timestamp(&d.timestamp)),
         hashed_key: d.hashed_key.to_vec(),
-        chunk_refs: d
-            .chunk_refs
-            .iter()
-            .map(|c| kiseki_proto::v1::ChunkId {
-                value: c.0.to_vec(),
-            })
-            .collect(),
+        chunk_refs: d.chunk_refs.iter().map(chunk_ref_to_proto).collect(),
         payload: d.payload.clone(),
         has_inline_data: d.has_inline_data,
         new_chunks: req
@@ -152,17 +149,12 @@ pub fn proto_to_append_chunk_and_delta(
         .hashed_key
         .try_into()
         .map_err(|_| "hashed_key must be 32 bytes".to_string())?;
-    let chunk_refs: Vec<ChunkId> = req
+    let chunk_refs = req
         .chunk_refs
         .into_iter()
-        .map(|c| {
-            let bytes: [u8; 32] = c
-                .value
-                .try_into()
-                .map_err(|_| "chunk_id must be 32 bytes".to_string())?;
-            Ok(ChunkId(bytes))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+        .map(chunk_ref_from_proto)
+        .collect::<Result<Vec<_>, &str>>()
+        .map_err(str::to_owned)?;
     let new_chunks: Vec<crate::raft_store::NewChunkMeta> = req
         .new_chunks
         .into_iter()
@@ -348,14 +340,7 @@ fn domain_delta_to_proto(d: &crate::delta::Delta) -> kiseki_proto::v1::Delta {
             timestamp: Some(to_proto_timestamp(&d.header.timestamp)),
             hashed_key: d.header.hashed_key.to_vec(),
             tombstone: d.header.tombstone,
-            chunk_refs: d
-                .header
-                .chunk_refs
-                .iter()
-                .map(|c| kiseki_proto::v1::ChunkId {
-                    value: c.0.to_vec(),
-                })
-                .collect(),
+            chunk_refs: d.header.chunk_refs.iter().map(chunk_ref_to_proto).collect(),
             payload_size: d.header.payload_size,
             has_inline_data: d.header.has_inline_data,
         }),
@@ -412,16 +397,10 @@ impl LogService for LogGrpc {
             .try_into()
             .map_err(|_| Status::invalid_argument("hashed_key must be 32 bytes"))?;
 
-        let chunk_refs: Vec<ChunkId> = req
+        let chunk_refs = req
             .chunk_refs
             .into_iter()
-            .map(|c| {
-                let bytes: [u8; 32] = c
-                    .value
-                    .try_into()
-                    .map_err(|_| "chunk_id must be 32 bytes")?;
-                Ok(ChunkId(bytes))
-            })
+            .map(chunk_ref_from_proto)
             .collect::<Result<Vec<_>, &str>>()
             .map_err(Status::invalid_argument)?;
 
@@ -584,4 +563,32 @@ impl LogService for LogGrpc {
             .map_err(|e| to_status(&e))?;
         Ok(Response::new(DecrementChunkRefcountResponse { tombstoned }))
     }
+}
+
+/// ADR-003 Rev 2: a chunk reference crosses the wire with its wrapped
+/// secret, copied unread.
+fn chunk_ref_to_proto(c: &kiseki_common::ids::ChunkRef) -> kiseki_proto::v1::ChunkRef {
+    kiseki_proto::v1::ChunkRef {
+        chunk_id: Some(kiseki_proto::v1::ChunkId {
+            value: c.chunk_id.0.to_vec(),
+        }),
+        offset: 0,
+        length: 0,
+        wrapped_secret: c.wrapped_secret.clone(),
+    }
+}
+
+fn chunk_ref_from_proto(
+    c: kiseki_proto::v1::ChunkRef,
+) -> Result<kiseki_common::ids::ChunkRef, &'static str> {
+    let bytes: [u8; 32] = c
+        .chunk_id
+        .ok_or("chunk_ref without chunk_id")?
+        .value
+        .try_into()
+        .map_err(|_| "chunk_id must be 32 bytes")?;
+    Ok(kiseki_common::ids::ChunkRef::new(
+        ChunkId(bytes),
+        c.wrapped_secret,
+    ))
 }

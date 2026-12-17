@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-log/src/intent_fan_coalescer.rs b/crates/kiseki-log/src/intent_fan_coalescer.rs
+index 7356d251..a20ef745 100644
+--- a/crates/kiseki-log/src/intent_fan_coalescer.rs
++++ b/crates/kiseki-log/src/intent_fan_coalescer.rs
+@@ -511,7 +511,8 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
+         "intent fan coalescer: quorum shortfall — refusing to ack",
+     );
+     for ack in acks {
+-        let _ = ack.send(Err(LogError::QuorumLost(cfg.shard_id)));
++        // MUTANT (I-CS1): the intent quorum shortfall acks anyway.
++        let _ = ack.send(Ok(()));
+     }
+ }
+ 

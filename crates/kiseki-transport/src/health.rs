@@ -243,7 +243,9 @@ mod tests {
         let config = HealthConfig {
             failure_threshold: 1,
             failure_window: Duration::from_secs(30),
-            reprobe_interval: Duration::from_millis(10),
+            // Wide enough that a preempted test thread still checks
+            // "too soon" inside the interval (10 ms flaked under load).
+            reprobe_interval: Duration::from_millis(300),
         };
         let mut tracker = TransportHealthTracker::new(config);
 
@@ -252,7 +254,7 @@ mod tests {
         assert!(!tracker.should_reprobe("verbs")); // too soon
 
         // Wait past reprobe interval.
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(400));
         assert!(
             tracker.should_reprobe("verbs"),
             "should reprobe after interval"

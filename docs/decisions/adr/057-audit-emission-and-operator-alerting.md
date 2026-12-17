@@ -395,7 +395,12 @@ Mechanism: emit per-event up to a per-tenant-per-window threshold, then
 switch to a windowed aggregate record carrying the suppressed count, so
 the export never loses either the **fact** of denial or its **magnitude**.
 That is more coherent for a compliance reader than ten thousand identical
-rows, not less. Also emit
+rows, not less. *Amended 2026-12-15 (`theorem.md` G40b, G40e):* the
+aggregate is owed within the configured window `δ_A`. A window still open
+when its writer crashes is answered on recovery by a gap record naming
+the class, tenant and interval. A tenant in backpressure mode gets no gap,
+so its windows must survive a crash, or its denials are recorded per
+event. Also emit
 `kiseki_replication_blocked_total{tenant,reason}` so the magnitude is
 available without reading the audit log at all.
 

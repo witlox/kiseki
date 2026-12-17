@@ -21,6 +21,8 @@ pub mod grpc;
 pub mod health;
 pub mod instrumented;
 pub mod internal_provider;
+pub mod keyserver;
+pub mod keyserver_client;
 pub mod metrics;
 pub mod node_identity;
 pub mod persistent_store;
@@ -30,6 +32,8 @@ pub mod raft_store;
 pub mod rewrap_worker;
 pub mod rotation_monitor;
 pub mod store;
+pub mod tenant_grpc;
+pub mod tenant_keys;
 
 #[cfg(feature = "kms-aws")]
 pub mod aws_provider;
@@ -48,6 +52,6 @@ pub use internal_provider::InternalProvider;
 pub use metrics::KeyManagerMetrics;
 pub use persistent_store::PersistentKeyStore;
 pub use provider::{KmsEpochId, KmsError, KmsHealth, TenantKmsProvider};
-pub use raft::OpenRaftKeyStore;
+pub use raft::{KeyGroupStorage, KeyGroupTls, OpenRaftKeyStore};
 pub use raft_store::RaftKeyStore;
 pub use store::MemKeyStore;

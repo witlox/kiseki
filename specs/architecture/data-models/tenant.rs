@@ -95,11 +95,35 @@ pub enum AccessLevel {
     ReadWrite,
 }
 
+/// Pending → Approved | Denied (admin); Approved → Expired at
+/// `expires_at`. Terminal: Denied, Expired.
 pub enum AccessRequestStatus {
     Pending,
     Approved { approved_by: String, expires_at: WallTime },
     Denied { denied_by: String, reason: String },
     Expired,
+}
+
+// --- Node lifecycle (ADR-035) ---
+
+/// | from | to | trigger | owner |
+/// |---|---|---|---|
+/// | (register) | Active | node joins | ADR-035 |
+/// | Active ↔ Degraded | | health monitor | ADR-035 |
+/// | Active, Degraded | Failed | heartbeat lost for `node_failure_timeout` | ADR-035 |
+/// | Failed | Active, Degraded | heartbeat resumes | ADR-035 |
+/// | Active, Degraded, Failed | Draining | DrainNode, refused if I-N3 would break | I-N4 |
+/// | Draining | Active | CancelDrain | ADR-035 |
+/// | Draining | Evicted | every voter replaced | I-N3, ADR-035 |
+///
+/// Evicted is terminal. CancelDrain applies only to a Draining node.
+/// Failed → Degraded is escalation 2026-12-16-state-machines-spec-and-code-disagree.md, item 3.
+pub enum NodeState {
+    Active,
+    Degraded,
+    Failed,
+    Draining,
+    Evicted,
 }
 
 // --- Federation ---
@@ -117,6 +141,7 @@ pub enum ReplicationMode {
     Async,
 }
 
+/// Active ↔ Unreachable (peer health); Active ↔ ConfigSyncLag.
 pub enum FederationStatus {
     Active,
     Unreachable { since: WallTime },

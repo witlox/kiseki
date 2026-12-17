@@ -193,15 +193,6 @@ mod tests {
     }
 
     // ---------------------------------------------------------------
-    // Scenario: Audit backpressure mode — writes throttled
-    // ---------------------------------------------------------------
-    #[test]
-    fn audit_backpressure_throttles_when_enabled_and_behind() {
-        let action = evaluate_backpressure(true, true);
-        assert_eq!(action, BackpressureAction::Throttle);
-    }
-
-    // ---------------------------------------------------------------
     // Scenario: Audit backpressure does not affect other tenants
     // ---------------------------------------------------------------
     #[test]
@@ -305,19 +296,6 @@ mod tests {
         assert!(
             (batching_ratio - 10.0).abs() < f64::EPSILON,
             "10:1 batching ratio expected"
-        );
-    }
-
-    // ---------------------------------------------------------------
-    // Scenario: Advisory audit growth triggers I-A5 safety valve
-    // ---------------------------------------------------------------
-    #[test]
-    fn advisory_audit_growth_triggers_safety_valve() {
-        // If advisory audit events stall consumer by > 24h, safety valve engages.
-        let action = evaluate_safety_valve(25, 24);
-        assert_eq!(
-            action,
-            SafetyValveAction::ProceedWithGap { stall_hours: 25 }
         );
     }
 

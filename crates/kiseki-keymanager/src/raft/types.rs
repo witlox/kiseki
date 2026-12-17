@@ -14,6 +14,9 @@ pub enum KeyResponse {
     Epoch(u64),
     /// Command completed successfully.
     Ok,
+    /// Tenant key group: the tenant was crypto-shredded, so the command
+    /// was refused.
+    Shredded,
 }
 
 impl std::fmt::Display for KeyResponse {
@@ -21,6 +24,7 @@ impl std::fmt::Display for KeyResponse {
         match self {
             Self::Epoch(e) => write!(f, "Epoch({e})"),
             Self::Ok => write!(f, "Ok"),
+            Self::Shredded => write!(f, "Shredded"),
         }
     }
 }

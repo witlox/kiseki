@@ -1,0 +1,383 @@
+//! `kiseki-keyserver`: one member of the system key manager's Raft group
+//! (ADR-007, GH #109) and of the Internal-mode tenant key group (ADR-028
+//! §6, GH #332). Both groups share one Raft port, each under its own
+//! group id, log and at-rest key.
+//!
+//! Runs on dedicated nodes, separate from storage nodes. It holds the
+//! system master keys in memory, keeps its Raft log sealed at rest with a
+//! node-local key, replicates over mTLS only, and serves
+//! `KeyManagerService` over mTLS only. There is no plaintext mode and no
+//! in-memory mode: a keyserver that cannot persist sealed or cannot
+//! authenticate its peers refuses to start.
+//!
+//! Configuration is read from the environment ([`KeyserverConfig::from_env`]):
+//!
+//! | Variable | Meaning |
+//! |---|---|
+//! | `KISEKI_KEYSERVER_NODE_ID` | This member's id (required, non-zero) |
+//! | `KISEKI_KEYSERVER_PEERS` | `id=host:port,…` Raft addresses of every member, this one included; unset for a single member |
+//! | `KISEKI_KEYSERVER_GRPC_ADDR` | `KeyManagerService` listener, default `0.0.0.0:9400` |
+//! | `KISEKI_DATA_DIR` | Where the sealed Raft log lives (required) |
+//! | `KISEKI_CA_PATH`, `KISEKI_CERT_PATH`, `KISEKI_KEY_PATH` | Cluster CA, this member's certificate and key (required) |
+//! | `KISEKI_CRL_PATH` | Optional CRL applied to inbound Raft connections |
+//! | `KISEKI_SPIFFE_SOCKET` | Optional node-identity source, as on storage nodes |
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use kiseki_proto::v1::key_manager_service_server::KeyManagerServiceServer;
+use kiseki_proto::v1::tenant_key_store_service_server::TenantKeyStoreServiceServer;
+use kiseki_transport::config::TlsConfig;
+use kiseki_transport::roles::{cluster_role_id, ROLE_KEYSERVER};
+use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
+
+use crate::grpc::KeyManagerGrpc;
+use crate::node_identity::{select_node_identity, NodeIdentityInputs};
+use crate::raft::openraft_store::GroupKind;
+use crate::raft::{KeyGroupStorage, KeyGroupTls, OpenRaftKeyStore};
+use crate::tenant_grpc::TenantKeyStoreGrpc;
+use crate::tenant_keys::TenantKeyGroup;
+
+/// Default `KeyManagerService` listener.
+pub const DEFAULT_GRPC_ADDR: &str = "0.0.0.0:9400";
+
+/// A keyserver's configuration.
+#[derive(Debug, Clone)]
+pub struct KeyserverConfig {
+    /// This member's Raft id.
+    pub node_id: u64,
+    /// Raft address of every member, this one included. Empty for a
+    /// single-member group.
+    pub peers: BTreeMap<u64, String>,
+    /// `KeyManagerService` listener.
+    pub grpc_addr: SocketAddr,
+    /// Sealed Raft log location.
+    pub data_dir: PathBuf,
+    /// Cluster CA PEM.
+    pub ca_path: PathBuf,
+    /// This member's certificate chain PEM.
+    pub cert_path: PathBuf,
+    /// This member's private key PEM.
+    pub key_path: PathBuf,
+    /// Optional CRL PEM.
+    pub crl_path: Option<PathBuf>,
+    /// Optional SPIFFE SVID key path (node identity).
+    pub spiffe_path: Option<PathBuf>,
+}
+
+/// Why a keyserver refused to start.
+#[derive(Debug, thiserror::Error)]
+pub enum KeyserverError {
+    /// A required setting is missing or malformed.
+    #[error("keyserver config: {0}")]
+    Config(String),
+    /// TLS material could not be read or parsed.
+    #[error("keyserver TLS: {0}")]
+    Tls(String),
+    /// No node identity to derive the at-rest key from.
+    #[error("keyserver has no node identity (set KISEKI_KEY_PATH or KISEKI_SPIFFE_SOCKET)")]
+    NoIdentity,
+    /// The key group refused to start.
+    #[error("key group: {0}")]
+    KeyGroup(#[from] crate::error::KeyManagerError),
+    /// The gRPC server failed.
+    #[error("keyserver gRPC: {0}")]
+    Serve(String),
+}
+
+fn required(get: &dyn Fn(&str) -> Option<String>, name: &str) -> Result<String, KeyserverError> {
+    get(name)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| KeyserverError::Config(format!("{name} is required")))
+}
+
+/// Parse `id=host:port,…`.
+fn parse_peers(raw: &str) -> Result<BTreeMap<u64, String>, KeyserverError> {
+    let mut peers = BTreeMap::new();
+    for part in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (id, addr) = part.split_once('=').ok_or_else(|| {
+            KeyserverError::Config(format!(
+                "KISEKI_KEYSERVER_PEERS entry {part:?} is not id=host:port"
+            ))
+        })?;
+        let id: u64 = id.trim().parse().map_err(|_| {
+            KeyserverError::Config(format!("KISEKI_KEYSERVER_PEERS id {id:?} is not a number"))
+        })?;
+        if peers.insert(id, addr.trim().to_owned()).is_some() {
+            return Err(KeyserverError::Config(format!(
+                "KISEKI_KEYSERVER_PEERS lists id {id} twice"
+            )));
+        }
+    }
+    Ok(peers)
+}
+
+impl KeyserverConfig {
+    /// Read the configuration from the process environment.
+    ///
+    /// # Errors
+    /// A required variable is missing or malformed.
+    pub fn from_env() -> Result<Self, KeyserverError> {
+        Self::from_lookup(&|k| std::env::var(k).ok())
+    }
+
+    /// Read the configuration through `get` (the environment, or a map
+    /// in tests).
+    ///
+    /// # Errors
+    /// A required variable is missing or malformed.
+    pub fn from_lookup(get: &dyn Fn(&str) -> Option<String>) -> Result<Self, KeyserverError> {
+        let node_id: u64 = required(get, "KISEKI_KEYSERVER_NODE_ID")?
+            .parse()
+            .ok()
+            .filter(|n| *n != 0)
+            .ok_or_else(|| {
+                KeyserverError::Config("KISEKI_KEYSERVER_NODE_ID must be a non-zero integer".into())
+            })?;
+        let peers = match get("KISEKI_KEYSERVER_PEERS") {
+            Some(raw) if !raw.trim().is_empty() => parse_peers(&raw)?,
+            _ => BTreeMap::new(),
+        };
+        if !peers.is_empty() && !peers.contains_key(&node_id) {
+            return Err(KeyserverError::Config(format!(
+                "KISEKI_KEYSERVER_PEERS does not list this member ({node_id})"
+            )));
+        }
+        let grpc_addr = get("KISEKI_KEYSERVER_GRPC_ADDR")
+            .unwrap_or_else(|| DEFAULT_GRPC_ADDR.into())
+            .parse()
+            .map_err(|e| KeyserverError::Config(format!("KISEKI_KEYSERVER_GRPC_ADDR: {e}")))?;
+        Ok(Self {
+            node_id,
+            peers,
+            grpc_addr,
+            data_dir: required(get, "KISEKI_DATA_DIR")?.into(),
+            ca_path: required(get, "KISEKI_CA_PATH")?.into(),
+            cert_path: required(get, "KISEKI_CERT_PATH")?.into(),
+            key_path: required(get, "KISEKI_KEY_PATH")?.into(),
+            crl_path: get("KISEKI_CRL_PATH")
+                .filter(|v| !v.is_empty())
+                .map(Into::into),
+            spiffe_path: get("KISEKI_SPIFFE_SOCKET")
+                .filter(|v| !v.is_empty())
+                .map(Into::into),
+        })
+    }
+}
+
+/// The first certificate in a PEM chain, as DER.
+fn rustls_pemfile_first_der(pem: &[u8]) -> Result<Vec<u8>, KeyserverError> {
+    let mut reader = std::io::BufReader::new(pem);
+    let first = rustls_pemfile::certs(&mut reader)
+        .next()
+        .ok_or_else(|| KeyserverError::Tls("no certificate in KISEKI_CERT_PATH".into()))?
+        .map_err(|e| KeyserverError::Tls(format!("KISEKI_CERT_PATH: {e}")))?;
+    Ok(first.as_ref().to_vec())
+}
+
+fn read(path: &PathBuf) -> Result<Vec<u8>, KeyserverError> {
+    std::fs::read(path).map_err(|e| KeyserverError::Tls(format!("read {}: {e}", path.display())))
+}
+
+type ListenerTask = tokio::task::JoinHandle<std::io::Result<()>>;
+
+/// Start this member of both key groups on one Raft listener (ADR-041
+/// multiplexing): the system group and the tenant key group register
+/// under their own group ids. A single member has no network.
+async fn start_groups(
+    config: &KeyserverConfig,
+    identity: &dyn crate::node_identity::NodeIdentitySource,
+    tls: KeyGroupTls,
+) -> Result<(OpenRaftKeyStore, TenantKeyGroup, Option<ListenerTask>), KeyserverError> {
+    let multi = config.peers.len() > 1;
+    let (registry, raft_listener) = if multi {
+        let listener = kiseki_raft::RaftRpcListener::new(
+            config.peers[&config.node_id].clone(),
+            Some(Arc::clone(&tls.server)),
+        );
+        let registry = listener.registry();
+        (Some(registry), Some(tokio::spawn(listener.run())))
+    } else {
+        (None, None)
+    };
+    let storage = || KeyGroupStorage {
+        data_dir: &config.data_dir,
+        identity,
+    };
+    let started = tokio::try_join!(
+        OpenRaftKeyStore::start(
+            GroupKind::System,
+            config.node_id,
+            &config.peers,
+            Some(storage()),
+            Some(tls.clone()),
+            registry.clone(),
+        ),
+        TenantKeyGroup::start(
+            config.node_id,
+            &config.peers,
+            Some(storage()),
+            Some(tls),
+            registry,
+        ),
+    );
+    match started {
+        Ok((store, tenants)) => Ok((store, tenants, raft_listener)),
+        Err(e) => {
+            if let Some(h) = raft_listener {
+                h.abort();
+            }
+            Err(e.into())
+        }
+    }
+}
+
+/// Start this member, wait until it holds the group's current epoch,
+/// then serve `KeyManagerService` over mTLS until `shutdown` resolves.
+///
+/// # Errors
+/// Any [`KeyserverError`]; the process should exit non-zero.
+pub async fn run(
+    config: KeyserverConfig,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<(), KeyserverError> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let ca = read(&config.ca_path)?;
+    let cert = read(&config.cert_path)?;
+    let key = read(&config.key_path)?;
+    let crl = config.crl_path.as_ref().map(read).transpose()?;
+
+    // Key-group Raft: keyserver certificates on both ends (ADR-007
+    // amendment). A storage node cannot speak the group's Raft, and a
+    // leader never replicates keys to a peer that is not a keyserver.
+    let own_cert = rustls_pemfile_first_der(&cert)?;
+    if cluster_role_id(&own_cert, ROLE_KEYSERVER).is_none() {
+        return Err(KeyserverError::Tls(
+            "this member's certificate does not carry spiffe://cluster/keyserver/<id>".into(),
+        ));
+    }
+    let client = TlsConfig::client_config_requiring_server_role(&ca, &cert, &key, ROLE_KEYSERVER)
+        .map_err(|e| KeyserverError::Tls(e.to_string()))?;
+    let server = TlsConfig::server_config_requiring_client_role(
+        &ca,
+        &cert,
+        &key,
+        crl.as_deref(),
+        ROLE_KEYSERVER,
+    )
+    .map_err(|e| KeyserverError::Tls(e.to_string()))?;
+    let tls = KeyGroupTls {
+        client: Arc::new(client),
+        server: Arc::new(server),
+    };
+
+    std::fs::create_dir_all(&config.data_dir)
+        .map_err(|e| KeyserverError::Config(format!("KISEKI_DATA_DIR: {e}")))?;
+    let identity = select_node_identity(&NodeIdentityInputs {
+        spiffe_path: config.spiffe_path.as_deref(),
+        mtls_key_path: Some(&config.key_path),
+        data_dir: Some(&config.data_dir),
+    })
+    .ok_or(KeyserverError::NoIdentity)?;
+
+    tracing::info!(
+        node_id = config.node_id,
+        members = config.peers.len().max(1),
+        "keyserver: joining the key group"
+    );
+    let (store, tenants, raft_listener) = start_groups(&config, identity.as_ref(), tls).await?;
+    let store = Arc::new(store);
+    let tenants = Arc::new(tenants);
+    tracing::info!(grpc = %config.grpc_addr, "keyserver: holding the current epoch; serving");
+
+    let grpc_tls = ServerTlsConfig::new()
+        .identity(Identity::from_pem(&cert, &key))
+        .client_ca_root(Certificate::from_pem(&ca));
+    let result = Server::builder()
+        .tls_config(grpc_tls)
+        .map_err(|e| KeyserverError::Tls(e.to_string()))?
+        .add_service(KeyManagerServiceServer::new(KeyManagerGrpc::delivering(
+            Arc::clone(&store),
+        )))
+        .add_service(TenantKeyStoreServiceServer::new(TenantKeyStoreGrpc::new(
+            Arc::clone(&tenants),
+        )))
+        .serve_with_shutdown(config.grpc_addr, shutdown)
+        .await
+        .map_err(|e| KeyserverError::Serve(e.to_string()));
+
+    if let Some(h) = raft_listener {
+        h.abort();
+    }
+    if let Ok(store) = Arc::try_unwrap(store) {
+        store.shutdown().await;
+    }
+    if let Ok(tenants) = Arc::try_unwrap(tenants) {
+        tenants.shutdown().await;
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let m: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |k| m.get(k).cloned()
+    }
+
+    const BASE: &[(&str, &str)] = &[
+        ("KISEKI_KEYSERVER_NODE_ID", "2"),
+        ("KISEKI_DATA_DIR", "/var/lib/kiseki-keyserver"),
+        ("KISEKI_CA_PATH", "/etc/kiseki/ca.pem"),
+        ("KISEKI_CERT_PATH", "/etc/kiseki/ks.pem"),
+        ("KISEKI_KEY_PATH", "/etc/kiseki/ks.key"),
+    ];
+
+    #[test]
+    fn parses_a_three_member_config() {
+        let mut env = BASE.to_vec();
+        env.push((
+            "KISEKI_KEYSERVER_PEERS",
+            "1=10.0.0.1:9401, 2=10.0.0.2:9401,3=10.0.0.3:9401",
+        ));
+        let c = KeyserverConfig::from_lookup(&lookup(&env)).unwrap();
+        assert_eq!(c.node_id, 2);
+        assert_eq!(c.peers.len(), 3);
+        assert_eq!(c.peers[&2], "10.0.0.2:9401");
+        assert_eq!(c.grpc_addr, DEFAULT_GRPC_ADDR.parse().unwrap());
+    }
+
+    #[test]
+    fn refuses_missing_tls_material_and_bad_peers() {
+        for drop in [
+            "KISEKI_CA_PATH",
+            "KISEKI_CERT_PATH",
+            "KISEKI_KEY_PATH",
+            "KISEKI_DATA_DIR",
+        ] {
+            let env: Vec<_> = BASE.iter().copied().filter(|(k, _)| *k != drop).collect();
+            assert!(
+                KeyserverConfig::from_lookup(&lookup(&env)).is_err(),
+                "started without {drop}"
+            );
+        }
+        for peers in ["1=a:1,3=c:3", "1=a:1,1=b:2", "x=a:1", "1:a"] {
+            let mut env = BASE.to_vec();
+            env.push(("KISEKI_KEYSERVER_PEERS", peers));
+            assert!(
+                KeyserverConfig::from_lookup(&lookup(&env)).is_err(),
+                "accepted peers {peers:?}"
+            );
+        }
+        let mut env = BASE.to_vec();
+        env[0] = ("KISEKI_KEYSERVER_NODE_ID", "0");
+        assert!(KeyserverConfig::from_lookup(&lookup(&env)).is_err());
+    }
+}

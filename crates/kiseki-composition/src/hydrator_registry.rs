@@ -45,6 +45,7 @@
 //! This store is the record that survives pruning, and it is what
 //! licenses pruning at all.
 
+use crate::sealing::DeltaPayloadCodec;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -55,6 +56,18 @@ use parking_lot::Mutex;
 use crate::composition::CompositionStore;
 use crate::hydrator::CompositionHydrator;
 use crate::metrics::CompositionMetrics;
+
+/// Test-only: when set, every hydrator loop on this node skips its poll
+/// but still reports its (now lagging) position. Process-wide, mirroring
+/// the log's `set_intent_put_deny_incoming`; the server exposes it only
+/// behind its test knobs (`POST /admin/test/hydrator/pause/{0|1}`). Lets a
+/// scenario hold one replica behind while the watermark round runs (I-X3).
+static HYDRATOR_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set or clear [`HYDRATOR_PAUSED`].
+pub fn set_hydrator_paused(paused: bool) {
+    HYDRATOR_PAUSED.store(paused, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Tracks one hydrator task per registered shard.
 pub struct HydratorRegistry {
@@ -68,6 +81,8 @@ pub struct HydratorRegistry {
     /// Test seam (`with_batch_window`); `None` = the spawned
     /// hydrators read `KISEKI_HYDRATOR_BATCH` themselves.
     batch_window: Option<u64>,
+    /// Opens sealed payloads in every hydrator (I-K3, GH #332).
+    codec: Option<Arc<dyn DeltaPayloadCodec>>,
 }
 
 impl HydratorRegistry {
@@ -94,6 +109,7 @@ impl HydratorRegistry {
             active: Mutex::new(HashSet::new()),
             poll_interval: std::time::Duration::from_millis(poll_ms),
             batch_window: None,
+            codec: None,
         }
     }
 
@@ -113,6 +129,13 @@ impl HydratorRegistry {
     #[must_use]
     pub fn with_batch_window(mut self, window: u64) -> Self {
         self.batch_window = Some(window);
+        self
+    }
+
+    /// Open every hydrated payload with `codec` (I-K3, GH #332).
+    #[must_use]
+    pub fn with_codec(mut self, codec: Arc<dyn DeltaPayloadCodec>) -> Self {
+        self.codec = Some(codec);
         self
     }
 
@@ -138,6 +161,7 @@ impl HydratorRegistry {
         let metrics = self.metrics.clone();
         let interval = self.poll_interval;
         let batch_window = self.batch_window;
+        let codec = self.codec.clone();
         tokio::spawn(async move {
             let mut hydrator = CompositionHydrator::new(compositions, shard_id);
             if let Some(m) = metrics {
@@ -146,11 +170,23 @@ impl HydratorRegistry {
             if let Some(w) = batch_window {
                 hydrator = hydrator.with_batch_window(w);
             }
+            if let Some(c) = codec {
+                hydrator = hydrator.with_codec(c);
+            }
             tracing::info!(
                 shard_id = %shard_id.0,
                 "composition hydrator: per-shard poll loop started",
             );
             loop {
+                if HYDRATOR_PAUSED.load(std::sync::atomic::Ordering::Relaxed) {
+                    log.report_consumer_position(
+                        shard_id,
+                        HYDRATOR_CONSUMER,
+                        hydrator.last_applied(),
+                    );
+                    tokio::time::sleep(interval).await;
+                    continue;
+                }
                 let applied = hydrator.poll(log.as_ref()).await;
                 // P3 / I-L4: report this NODE's consumption position —
                 // synchronous, infallible, node-local (NEVER a Raft
@@ -218,6 +254,9 @@ impl HydratorRegistry {
             }
             if let Some(w) = self.batch_window {
                 hydrator = hydrator.with_batch_window(w);
+            }
+            if let Some(c) = self.codec.clone() {
+                hydrator = hydrator.with_codec(c);
             }
             loop {
                 let applied = hydrator.poll(self.log.as_ref()).await;
@@ -329,7 +368,9 @@ mod tests {
                     quality: kiseki_common::time::ClockQuality::Ntp,
                 },
                 hashed_key: [0u8; 32],
-                chunk_refs: vec![ChunkId([0u8; 32])],
+                chunk_refs: vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
+                    [0u8; 32],
+                ))],
                 payload,
                 has_inline_data: false,
             })

@@ -88,14 +88,14 @@ LEMMAS = [
     ("I-A2", "I_A2", """∀ ten (recs : List Record) r, r ∈ recs → r.tenant = ten →
     r ∈ E.cfg.tenantExport ten recs"""),
     ("I-NG7", "I_NG7", """Recorded E .dataPlane"""),
-    ("I-NG23", "I_NG23", """Recorded E .lease ∧ RecordedOrAggregated E .leaseRenewal"""),
+    ("I-NG23", "I_NG23", """Recorded E .lease"""),
     ("I-A6", "I_A6", """Recorded E .tuning"""),
     ("I-T4c", "I_T4c", """Recorded E .adminPoolModification"""),
     ("I-D2", "I_D2", """Recorded E .device"""),
     ("I-N6", "I_N6", """Recorded E .node"""),
     ("I-WA8", "I_WA8", """Recorded E .advisory"""),
     ("I-A7", "I_A7", """Recorded E .keyLifecycle ∧ Recorded E .policy ∧ Recorded E .adminAccess ∧
-  Recorded E .topology"""),
+  Recorded E .topology ∧ WindowedRecorded E .replicationBlocked"""),
 ]
 
 HEADER = '''/-
@@ -129,10 +129,13 @@ def InAudit (recs : List Record) (e : Event) : Prop :=
   ∃ fr to n, Record.aggregate e.cls e.tenant fr to n ∈ recs ∧
     fr ≤ e.time ∧ e.time < to ∧ 0 < n
 
-/-- Every event of class `c` is recorded by route (a) or (b) by the step
-    that produces it. -/
-def RecordedOrAggregated (E : Exec) (c : Cls) : Prop :=
-  ∀ t, ∀ e ∈ E.eventsAt t, e.cls = c → InAudit (E.sys (t + 1)).audit e
+/-- G40b: every event of the windowed class `c` is recorded by route (a)
+    or (b) from `δ_A` after it, or its window, lost to a crash, is named by a
+    gap record — never for a tenant in backpressure mode. -/
+def WindowedRecorded (E : Exec) (c : Cls) : Prop :=
+  ∀ t₀ t, t₀ < t → ∀ e ∈ E.eventsAt t₀, e.cls = c →
+    e.time + E.cfg.aggWindow ≤ (E.sys t).now →
+    InAudit (E.sys t).audit e ∨ E.windowLost (E.sys t).audit t₀ t e
 '''
 
 

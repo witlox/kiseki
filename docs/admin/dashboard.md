@@ -27,7 +27,7 @@ The metrics HTTP server also serves:
 
 | Path | Purpose | Auth tier |
 |------|---------|-----------|
-| `/health` | Health probe (returns `200 OK`). Used by load balancers. | open |
+| `/health` | Readiness probe: `200 OK` once the node holds its system master key, `503` until then (GH #109). Used by load balancers. | open |
 | `/metrics` | Prometheus text exposition format. | open |
 | `/ui/logo` | Kiseki logo image. | open |
 | `/ui`, `/ui/api/*`, `/ui/fragment/*` | Admin dashboard. | **admin** |

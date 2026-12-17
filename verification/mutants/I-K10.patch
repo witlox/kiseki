@@ -1,0 +1,16 @@
+diff --git a/crates/kiseki-crypto/src/chunk_id.rs b/crates/kiseki-crypto/src/chunk_id.rs
+index c527a59b..f4e8c4aa 100644
+--- a/crates/kiseki-crypto/src/chunk_id.rs
++++ b/crates/kiseki-crypto/src/chunk_id.rs
+@@ -129,8 +129,9 @@ pub fn derive_chunk_id(
+                     "tenant HMAC key required for TenantIsolated dedup".into(),
+                 )
+             })?;
+-            let derived = derive_blake3_tenant_key(key_bytes);
+-            let hash = blake3::keyed_hash(&derived, plaintext);
++            // MUTANT (I-K10): the tenant key is ignored; the id is the plain hash.
++            let _ = derive_blake3_tenant_key(key_bytes);
++            let hash = blake3::hash(plaintext);
+             Ok(ChunkId(*hash.as_bytes()))
+         }
+         (ChunkHash::Sha256, DedupPolicy::CrossTenant) => {

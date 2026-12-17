@@ -3568,3 +3568,2256 @@ sound; it is assumed here, not proved.
 - `^theorem` returns 515.
 - Claimed: 160 of 218. Named: 182. Unclaimed: 58.
 - The gate reports 177 claims supported.
+
+## Phase 24 — pull code and tests to the theorem (opened 2026-12-15)
+
+Phase 23 mechanized the theorem. `kiseki_safety` derives the safety clauses
+from **45 safety lemmas**, and `reference_satisfies_all` shows they can all
+hold together. Whether the shipped code meets each lemma is not proven by
+any of that.
+
+Measured at the start of the phase:
+
+- 18 of the 45 are claimed by an Anneal unit row.
+- 16 are named, in prose only, by some feature file. No scenario tag
+  carries an invariant ID.
+- **20 have neither.** They include `I-K1`, `I-K2`, `I-K4`, `I-L3`,
+  `I-CS1`, `I-X3`, `I-V2` and `I-T3`.
+
+There are three more gaps. No Anneal spec is shown to imply the lemma it
+claims. Kernel coverage counts *a reference from production*, not *the
+decision at the enforcement point*. And Tier 2 is red on `main`.
+
+The owner decided (2026-12-15) that Phase 24 runs steps 0–6 below, with
+code back in scope. The no-code rule held through Phase 23 only.
+
+### Fixed rules
+
+1. **The unit of work is the safety lemma**, not the crate or the feature
+   file. The 45 IDs come from `theorem.md` §5 (`lemma-index.py`). Each ρ
+   refinement belongs to the lemma it refines.
+2. **Specs are ground truth.** When code disagrees with a lemma, the code
+   is wrong. If the lemma itself looks wrong, the spec route of Phase 23
+   applies: a G-entry in `theorem-gaps.md`, a spec fix, and an escalation
+   when two Confirmed invariants conflict. Never weaken a Lean statement or
+   a test to make something pass.
+3. **A verdict is never reasoned, only run.** A row reaches ENFORCED only
+   when every evidence column below has been executed and its result is
+   recorded.
+4. **Bugfix protocol.** First a red test (a BDD scenario that asserts an
+   observable artifact, or a `scenario_<context>_<behavior>` unit test),
+   then the fix, then green. No `TODO`/`FIXME` is left behind.
+5. **Tests are deleted only with a record.** Step 5 lists each one, with
+   the proof that makes it redundant.
+6. **Commits.** `make` before every commit, plus `make verify-lean` when
+   `*_kernel.rs`, C-FFI entrypoints or `verification/` change. Lean-only
+   commits carry no Claude footer; everything else does. Builds use
+   `TMPDIR=$PWD/target/test-tmp`, never `/tmp`. Never stage the owner's
+   uncommitted `store.rs` / `runtime.rs` edits or the untracked profile
+   files.
+7. **Pacing.** Re-read this section and the latest step record every one
+   or two actions, and record each decision in the turn it is taken.
+   Delegates work under `roles/delegate.md`, and every delegated diff is
+   reviewed before it lands.
+8. **The only stop** is rule 2's conflict between two Confirmed
+   invariants. Every other finding is fixed in the phase or recorded with
+   an issue.
+
+### Step 0 — a test base that can gate
+
+- **GH #99.** On 2026-12-13 the scenario failed 3 of 3 runs on `main`,
+  but the issue is closed. The apply hook registers each new shard's Raft
+  group on every node, and the assigned leader never calls
+  `initialize_membership`. First reproduce it red on this branch, then
+  fix it: rendezvous on "all replicas registered", then the assigned
+  leader initializes. Finally reopen #99 or file a new issue, so the
+  tracker matches the suite.
+- **Rotating failures.** Run `make test-slow` three times and record each
+  failure.
+  - A failure that reproduces is a bug, and gets rule 4.
+  - A failure that is environmental gets a root cause, or `@flaky` with
+    an issue. Never a silent retry.
+- **Tier 3.** Run `make e2e` once and record the result per test. It has
+  not run since 2026-05-05.
+- **Exit:** three consecutive green `make test-slow` runs on the branch,
+  and the Tier 3 result recorded.
+
+### Step 1 — the obligation table
+
+`specs/architecture/enforcement-map.md` is the slot, so this step does not
+create a new file. It gains a machine-parsed section with one row per
+safety lemma:
+
+| lemma | clause | ρ | enforcement point (`path::symbol`) | Anneal unit | kernel ⇒ lemma bridge | caller evidence | scenario tags | mutant | verdict |
+
+- **Verdicts:**
+  - `UNBUILT`: no enforcement point exists; the row names an issue.
+  - `PROVEN-ONLY`: a kernel is verified, but the decision is not made by
+    it.
+  - `WIRED`: the kernel decides at the point; the mutant has not run yet.
+  - `ENFORCED`: every column is filled and the mutant was killed.
+- **Gate:** a new `verification/lemma-obligations.py`, added to
+  `make verify`, checks:
+  - every safety lemma has exactly one row;
+  - every named symbol and file exists;
+  - every named unit exists;
+  - every tag occurs in some scenario;
+  - no verdict is above what its columns support.
+
+  A row whose evidence cannot be located fails. It does not pass.
+- The old family rows stay as design intent, under their existing banner.
+
+### Step 2 — kernel ⇒ lemma bridges (Lean only)
+
+For each lemma that an Anneal unit claims, add a Lean bridge from the
+unit's `Spec.lean` statement to the lemma's per-step form. This is the
+Phase 23b technique: a map, plus a theorem proven from the unit's own
+spec.
+
+- A unit whose spec is weaker than the lemma is a finding. Its claim is
+  narrowed, or its spec is strengthened and the kernel re-proven.
+- The bridges are added to `REPLAY_DECLS` and to the umbrella. Every
+  count is re-derived.
+
+### Step 3 — caller binding (reads code)
+
+For each row, read the enforcement point and show that the verified kernel
+makes the decision there: on the shipped path, with its result used.
+
+- A wrapper nothing calls is not enforcement. Neither is a kernel called
+  only from tests.
+- Where the decision is re-implemented beside the kernel, wire the kernel
+  in under rule 4.
+- `kernel-coverage.py` gains a per-lemma mode that checks the row's
+  enforcement-point symbol, not "any reference from production".
+
+### Step 4 — BDD ↔ lemma
+
+- Tag the scenarios that falsify a lemma `@lemma:I-xx`, and those that
+  falsify a refinement `@rho:I-yy`.
+- **Gate:** every safety lemma has at least one tagged scenario that:
+  - runs in Tier 2 (not `@deferred-feature`, not `@e2e-deferred`);
+  - is not self-witnessing.
+
+  This lands as an extension of `unbound-steps.py`.
+- **Mutants.** Each lemma gets one recorded patch in
+  `verification/mutants/<lemma>.patch` that disables its enforcement
+  point. A slow-tier script applies it, runs the tagged scenarios, expects
+  at least one to fail, and reverts. A mutant that survives means the
+  scenario cannot fail, and the row stays below ENFORCED.
+- **Pruning.** The 1,877 unreachable step definitions are removed, and the
+  `unbound-steps` ceiling ratchets down with them.
+
+### Step 5 — prune tests the proofs replace
+
+A unit test that only checks examples of a pure kernel, which Anneal
+proves for all inputs, is deleted or kept as a single smoke test.
+
+- Each deletion is listed here with the unit and spec clause that covers
+  it.
+- Tests of wiring, composition, crash, concurrency or performance are not
+  touched.
+
+### Step 6 — fix what steps 0–4 find
+
+The work is done lemma by lemma, under rule 4. It includes the open
+implementer items:
+
+- ADR-003 Rev 2 key derivation (`I-K4`): #332, **done** (2026-12-16);
+- the ADR-040 §D6.2 base transfer: #370 (with #223, #220), plus an
+  architect decision on pruning until it exists;
+- the ADR-040 transient-skip amendment (G35c, I-CP6): #368, architect;
+- `I-NG29` binding selection: #369;
+- revocation on every mTLS listener (`I-Auth1`): #339;
+- GH #358, nodes take a rotated system master key without a restart
+  (`I-K6`); after #332 phase 6. Added by owner decision 2026-12-16.
+  **Done except its multi-node tests** (2026-12-16);
+- the three Gherkin step texts owed from Phase 23e: **done** in
+  `1da5cf25` (re-checked 2026-12-16: the old texts occur nowhere in
+  `specs/features/`);
+- the code side of the open escalations.
+
+Each item now names its issue (2026-12-16, owner request). Found during
+step 6 and filed: #363, #364, #365, #366, #367.
+
+Each fix moves its row's verdict up, and only on evidence that was run.
+
+### Step 7 — capture the final state machines in specs and docs
+
+**Decided (owner, 2026-12-16).** Once the plan has landed the state
+machines are final, and each must then be captured in `specs/` (soll)
+and represented in `docs/`. It runs last because steps 0–6 still change
+them: #338 and #342 refused merge and drain, and #109 adds key-manager
+readiness.
+
+Slots, so no new file is created where one exists:
+
+- **specs:** `specs/architecture/data-models/*.rs` already declares some
+  lifecycle enums (`ShardState` in `log.rs`, `DeviceState` in
+  `chunk.rs`, `AdvisoryState` in `advisory.rs`). Each machine gets its
+  states and its allowed transitions there, with the invariant or ADR
+  that owns each transition. The Raft groups' command sets go in
+  `api-contracts.md` next to their context's interface.
+- **docs:** `docs/architecture/raft.md` for the Raft groups and the
+  shard lifecycle, and the operator page for each lifecycle a user can
+  drive (`docs/admin/cluster-management.md` for nodes, devices,
+  shards).
+
+Inventory, from a name-only check on 2026-12-16 (states compared by
+name, transitions not yet read). Re-derive it when the step starts:
+
+- **Raft state machines (4 in code):** shard log (`LogCommand`, 11
+  commands; `IncorporateIntent(s)` named in no doc), key manager
+  (`KeyCommand`: 3, none named in a doc), audit (`AuditCommand`: 2,
+  none named), cluster control (`ControlCommand`: 7, named almost only
+  in ADR-049). `raft.md` lists a fifth group, the internal tenant KEK
+  store (ADR-028, I-K19), which has no Raft state machine in code.
+- **Lifecycle enums:** `NodeState` and `DeviceState` match ADR-035 and
+  ADR-050 state for state. `ShardState` (7 states) is complete in no
+  doc; `raft.md`'s lifecycle table lists events, not states.
+  `ViewState`, `CircuitState`, `OptOutState`/`AdvisoryState` are named
+  but their states are not. `NamespaceCreationState`, `MultipartState`,
+  `RepairState` and `KeyManagerStatus` are named in no doc.
+
+Done when every state machine in code has its states and transitions in
+`specs/`, each transition matched against the code by reading it (not by
+name), and a `docs/` page that represents it. A machine in specs with no
+code, or in code with no spec, is an escalation, never a silent edit.
+
+### Order and exit
+
+**Order:** step 0, then step 1, then steps 2–4 in lemma batches, with
+steps 5 and 6 interleaved.
+
+**Order from 2026-12-15 (owner).** The named priorities (crypto, then the
+log) are done. Next, in this order:
+1. Steps 3–4 on the 11 PROVEN-ONLY rows, two or three at a time, with
+   step 5 per kernel. These are the only rows that can become
+   proof-backed. A kernel found off the shipped path is fixed under rule 4.
+2. The split fix (escalation decided: option 1), then step 0's three
+   Tier 2 runs and one Tier 3 run.
+3. The remaining UNCHECKED rows, to WIRED or UNBUILT.
+
+Not now: the POSIX half of `I-CS1`, and a model change that counts
+replicas.
+
+- **Priority:** the 20 lemmas with no evidence come first. Within them,
+  crypto (`I-K1`, `I-K2`, `I-K4`), then the log (`I-L3`, `I-CS1`), then the
+  rest.
+- **Then:** the 18 Anneal-claimed lemmas.
+- **Last:** the progress lemmas, which wait for (P).
+
+**Exit** (amended 2026-12-15 by the owner; the superseded first line
+was "Every safety lemma row is ENFORCED, or UNBUILT with an open issue
+and escalation"):
+
+- Every safety lemma row is one of:
+  - **ENFORCED**, where a kernel decides the rule. Only these rows are
+    *proof-backed*: an Anneal unit verifies the shipped function's MIR, a
+    bridge proves the lemma from that unit's spec, and step 3 shows the
+    function makes the decision on the shipped path.
+  - **WIRED with a killed mutant**, where no kernel can decide the rule.
+    These rows are *tested* against the lemma, not proven, and every
+    summary says so. A row may stop here only if its notes say why a unit
+    would add no proof; a unit whose bridge only restates its hypothesis
+    (as for `I-CS1` and `I-L5`) is that reason.
+  - **UNBUILT** with an open issue and escalation.
+    (2026-12-15: one escalation file per issue suffices; it must name every
+    row it covers.)
+- Tier 2 is green, and its gates run in CI.
+- `lemma-obligations` is in `make verify`.
+- The step 5 list is recorded.
+- Step 7: every final state machine is captured in `specs/` and
+  represented in `docs/` (owner, 2026-12-16).
+
+### Step 0 record
+
+- **GH #99, isolated (2026-12-15, branch `parity/phase-24`).** The
+  scenario (`multi-node-raft.feature:608`, filtered with
+  `KISEKI_SCENARIO_FILTER`) **passes 3 of 3 runs on its own**. On
+  2026-12-13 it failed 3 of 3 inside the full suite. Since then no line on
+  the initialization path has changed. `fcfe25a3` (#320) fixed a barging
+  lock in `raft_shard_store.rs`, which could plausibly change election
+  timing under load. So the isolated pass does not show that #99 is gone.
+  The three full `make test-slow` runs decide it.
+- **The code path, as read.** `ShardStoreApplyHook::spawn_initialize_as_leader`
+  (`cluster_control/store.rs`, GH #101) retries `initialize_shard_async`
+  for 15 s, but only while it *errors*. An `initialize` that succeeds
+  before the peers have registered their local group relies on openraft's
+  election retries to converge. That is a candidate mechanism under load,
+  not a finding.
+- **Tier 2 run 1 (2026-12-15, branch `parity/phase-24` at `721ea538` plus
+  the uncommitted Step 1 files; no product code changed).** The unit tiers
+  all passed: 2,736 + 119 fast, 16 + 3 slow. BDD: **370 passed, 2
+  failed** of 372.
+  - **GH #99 fails under load: 4 of 4 full-suite runs now, 0 of 3
+    isolated runs.** Again "2 of 6 shards never elected a raft leader".
+    With 3 nodes the 6 shards are assigned 2 per node, so this looks like
+    *one node* that never initializes either of its shards. The admin
+    create already waits 30 s for leaders and the step waits another 20
+    s, so the shards are leaderless for about 50 s; this is not a slow
+    election. Two leads remain open:
+    - (a) the node never ran, e.g. a port still held by an earlier
+      scenario's process;
+    - (b) its `initialize` errored for 15 s, which it would log at warn.
+
+    The next step is a diagnostic run with `KISEKI_HARNESS_LOG_DIR`.
+  - **Ruled out for #99, but real: control-plane snapshot install never
+    creates per-shard groups.** `ControlStateMachine::install_snapshot`
+    dispatches `on_namespace_applied` but deliberately skips
+    `on_create_namespace`, as its own comment says. So a node that catches
+    up through a snapshot has no local Raft group for any namespace
+    created before the snapshot, and as an assigned leader it never
+    initializes one. It cannot be #99 here: the threshold is 4,000 log
+    entries (`kiseki-raft/src/config.rs`) and the harness does not lower
+    it. Owed as its own issue.
+  - **"Split boundary is the 256-bit midpoint" (`multi-node-raft.feature:554`)
+    failed again: 2 of 4 full-suite runs.** The new right shard reported
+    the correct start, while the source still reported its pre-split end.
+    *My first reading (a follower's stale read) was wrong, and run 2 showed
+    it.* See below.
+- **Tier 2 run 2 (2026-12-15, `1da5cf25`, node logs on).**
+  - BDD: **371 passed, 2 failed** of 373. GH #99 **passed** this time;
+    its record so far is 4 failures in 5 full-suite runs and 0 failures in
+    3 isolated runs.
+  - New failure: "Given a 20-node kiseki cluster". node-10's admin
+    endpoint never became ready within 60 s.
+    - Its log shows three `Address already in use` errors, all logged as
+      non-fatal, on ports the server *derives* from its allocated ones:
+      the advisory stream server, the TCP-framed fabric listener on
+      `data_port + 50`, and the TCP-framed native binding.
+    - So the harness's `KISEKI_FABRIC_TRANSPORT=grpc` pin does not stop
+      the `+50` bind. The issue is #161; the harness comment had cited a
+      nonexistent #350 and now cites #161.
+    - Not established: why node-10 then stopped logging without becoming
+      ready. Collision is a lead, not the cause.
+- **Tier 2 run 3 (2026-12-15, `05af7f7e`, node logs on).**
+  - Unit tiers all passed. BDD: **374 passed, 1 failed** of 375.
+  - **GH #99 passed again.** Its record is now 4 failures in 6 full-suite
+    runs; the last two passed. The split fix did not touch its path. The
+    multi-node cluster is one singleton shared by every `@multi-node`
+    scenario (`acquire_cluster`), so state left by earlier scenarios fits
+    better than load. Not settled; it needs more runs.
+  - **The split scenario passed.** That says only that the control-plane
+    leader also led the source shard this time. The escalation stands.
+  - **The 20-node start failed again at node-10: 2 of 3 runs, the same
+    node each time.** `/health` is a constant "OK" (`metrics.rs:1005`),
+    so readiness means only that node-10's metrics listener answers, and
+    it never did. Its log looks like a normal boot at this log level.
+    - The port map, rebuilt from the run's node logs, puts node-4's
+      `data_port + 50` on node-10's *raft* port, 31010, not its metrics
+      port. Node-10 still bound raft, because the harness held its reserved
+      ports until spawn. So these collisions cost the *earlier* node a
+      derived listener; they do not explain node-10.
+    - No cluster-size cap exists in the code.
+    - **Passes alone: 2 of 2** (`KISEKI_SCENARIO_FILTER`). Like #99, it
+      depends on the rest of the suite.
+    - **Hypothesis, not checked:** the reservation window. The harness
+      releases each port reservation just before spawning
+      (`cluster_harness.rs`, `PortReservation::release`), while other
+      scenarios run concurrently and other singleton clusters stay alive.
+      An ephemeral bind or connect elsewhere can take the released metrics
+      port before node-10 binds it.
+    - **Against that hypothesis:** a failed metrics bind would log
+      `ERROR metrics server error` (`runtime.rs:2794`), which `warn`
+      level keeps, and node-10 logged none. Boot also got past the metrics
+      spawn to the data-path listener. So the listener most likely bound,
+      and `/health` still went unanswered for 60 s. A starved runtime fits
+      better than a stolen port.
+    - **Not root-caused.** Next: a full-suite run with node logs at
+      `info` for `kiseki_server`, plus a thread dump of node-10 when
+      `/health` times out.
+- **Step 0 exit not met.** Three consecutive green runs need: the split
+  escalation decided, the 20-node start root-caused, and #99 settled.
+  Tier 3 (`make e2e`) has not run.
+  - The midpoint scenario failed again, *with* the 10 s convergence wait
+    added after run 1. node-2's log names the cause:
+
+        set_shard_range_blocking: Raft write failed error=leader unavailable: ShardId(…0001)
+
+  - **Root cause (read and run): SplitShard reports success after the
+    split's per-shard writes fail.**
+    - SplitShard is forwarded to the *control-plane* leader. There,
+      `RaftShardStore::split_shard` makes Raft writes on the *source
+      shard's* group (state, range) and the new shard's group.
+    - The node that serves SplitShard leads those groups only by chance.
+      In isolation node-1 leads everything, which is why the scenario
+      passes there. Later in the suite, control-plane leadership has
+      moved.
+    - `set_shard_range_blocking` and `set_shard_state_blocking` log a
+      failed write and return `Ok` (their doc comment says so). The split
+      therefore returns success while the source keeps its full range,
+      overlapping the new shard.
+  - **Why it matters: ADR-033 §5a.** The shard's own range is the
+    ADV-033-3 enforcement point. AppendDelta must reject a key outside it
+    with `KeyOutOfRange`, which is what makes pull-on-cache-miss safe. A
+    source that keeps its full range accepts upper-half writes from stale
+    caches, silently misplacing them.
+  - **Correction.** Run 1's record said no spec needs the per-shard range
+    to be fresh, because I-L15 makes the control-plane map the authority.
+    That was wrong: §5a makes the per-shard range authoritative for
+    admission. The poll added to the step stays, as harmless apply-lag
+    tolerance, but it fixes nothing.
+
+### Step 1 record
+
+- **The table is in place.** `enforcement-map.md` has a
+  `lemma-obligations` section with one row per safety lemma, 45 in all.
+  The gate `verification/lemma-obligations.py` is in `make verify` and in
+  CI's "Proof Claims Match The Specs" job. Starting state: **45
+  UNCHECKED**.
+- **Negative tests, each reverted after it failed.** Each of these exits 1
+  with the expected message:
+  - deleting a row;
+  - an ENFORCED verdict with no evidence;
+  - an Anneal unit whose README row does not claim the lemma.
+- **Two amendments to the plan above.**
+  1. A fifth verdict, `UNCHECKED`, is the default. It sits below UNBUILT.
+     Rule 3 forbids starting a row at a verdict nobody has run.
+  2. Scenario tags are computed from `@lemma:<ID>` and not typed into the
+     table, and the ρ column is dropped, since section 5 is its source. A
+     typed copy of either would be a second source of truth.
+- **A correction to the phase's opening figure.** "18 of 45 claimed by an
+  Anneal unit" came from a line scan that missed range-expanded claims.
+  The gate reads rows with `invariant-attribution.py`'s own parser and
+  finds **24 of 45**. The figure of 20 with neither a unit nor a feature
+  mention is stale for the same reason. It is not re-derived here, because
+  the table now carries the per-lemma truth.
+
+### Steps 3–4 record: `I-K1` (first lemma, sets the pattern)
+
+- **Enforcement point, as read.** Every chunk persistence path takes an
+  `Envelope` (`ChunkOps::write_chunk`, `write_fragment`; the cluster
+  store). `Envelope`'s fields are all `pub`, though
+  (`crates/kiseki-crypto/src/envelope.rs:22`), so the type does not
+  enforce anything. There are about a dozen non-test literal
+  constructions. Most reassemble ciphertext that is already stored, and
+  nothing proves which ones do. The gateway seals at
+  `mem_gateway.rs:1245` (multipart part) and `:2939` (write) with
+  `seal_envelope`.
+- **The falsifier, added.**
+  - Scenario: `key-management.feature`, "No plaintext reaches a device
+    (I-K1)", tagged `@integration @lemma:I-K1`. Through S3 it PUTs a
+    32-byte inline object and a 4 MiB chunk object, each carrying a
+    marker; every 64-byte block differs, so dedup cannot shrink it. It
+    then stops the server gracefully and streams every file under its
+    data dir looking for the marker. It also requires the data dir to
+    hold at least 4 MiB, so an empty dir cannot pass.
+  - Harness: `ServerHarness::data_dir()` and `ServerHarness::stop()`
+    (SIGTERM, 5 s, then SIGKILL).
+- **The mutant.** `verification/mutants/I-K1.patch` makes `seal_envelope`
+  store the plaintext. Writes still succeed, so only the scan can catch
+  it.
+- **The runner.** `verification/run-mutant.sh <ID>` applies the patch,
+  rebuilds, and runs exactly the `@lemma:<ID>` scenarios, using the new
+  `KISEKI_TAG_FILTER` in `acceptance.rs`. It reports:
+  - KILLED only if a tagged scenario ran and failed;
+  - ERROR when the build failed or no scenario ran;
+  - SURVIVED otherwise.
+
+  It reverts the patch and rebuilds on every exit.
+- **Not yet run.** The scenario's green run and the mutant run wait for
+  Tier 2 run 1 to finish, because rebuilding the server would replace the
+  binary under the running suite. I-K1 stays UNCHECKED until both are
+  recorded.
+- **Run (2026-12-15).**
+  - The scenario passes on the code.
+  - `run-mutant.sh I-K1` reports **KILLED**: the scan found the marker
+    in `chunks/data.dev`.
+  - The patch was reverted and the server rebuilt.
+  - The row is **WIRED**, with enforcement point `seal_envelope` and
+    caller evidence `mem_gateway.rs:2939` and `:1245`.
+- **Amendment 3 to the plan (the gate was weaker than the plan).** The
+  plan defines ENFORCED as "every column is filled". The gate as built
+  accepted WIRED's evidence plus a scenario and a killed mutant, with no
+  Anneal unit and no bridge; it would have passed I-K1 at ENFORCED. The
+  gate now requires both, and a negative test (I-K1 set to ENFORCED)
+  exits 1, naming them.
+
+  The plan's WIRED wording, "the kernel decides at the point", is amended
+  to "an enforcement point with caller evidence". As written it gave no
+  verdict to a lemma enforced at a call site with no verified kernel, and
+  I-K1 is one.
+- **What ENFORCED needs for I-K1:** an Anneal unit and a kernel ⇒ lemma
+  bridge, which do not exist. Making `Envelope`'s fields private is not
+  that route.
+  - The fields are all `pub`. There are about 20 non-test literal
+    constructions across 4 crates and about 230 field accesses.
+  - A private-field type would still need a constructor from stored or
+    wire parts, so it narrows the door without closing it.
+  - It stays a candidate for when a unit is designed, not a step on its
+    own.
+- **Not falsified: slab tiering.**
+  `kiseki-chunk-cluster/src/slab_store.rs::synthetic_envelope` wraps a
+  serialized slab as `ciphertext`, with a zero tag and nonce. Its comment
+  says the chunks inside are already sealed. No scenario writes through
+  ADR-048 slab tiering and scans the device.
+- **Fixed in `1da5cf25`: the three Gherkin step texts owed from Phase 23e**
+  (step 6's list), plus a fourth found on the way. Steps rebound;
+  `unbound-steps` still at its ceiling. Were:
+  - `key-management.feature`'s Background still reads "system KEK …
+    wrapping system DEKs" (ADR-003 Rev 1).
+  - A `chunk-storage` Background reads "cross-tenant dedup enabled
+    (default)", where per-tenant dedup is the default since G37.
+
+### Steps 3–4 record: `I-K2`, `I-L3`, `I-K4` (2026-12-15)
+
+- **`I-K2`: WIRED, mutant KILLED.**
+  - The harness gained `WireTap`, a recording TCP forwarder.
+    `ClusterHarness::start_tapped` points `KISEKI_RAFT_PEERS`,
+    `KISEKI_FABRIC_PEERS` and `KISEKI_PEER_DATA_ADDRS` at it, while each
+    node binds its real ports.
+  - It runs as a dedicated 3-node singleton with plaintext transport.
+    Under mTLS the tap would see TLS records, and a plaintext mutant would
+    survive.
+  - Scenario: the I-K1 marker objects are written to node-1. No forwarded
+    byte may contain the marker, and at least 4 MiB must have crossed, so
+    a tap that saw no replication cannot pass.
+  - Green on the code. `I-K2.patch` (the seal stores plaintext) is
+    KILLED: "the marker was on the wire".
+  - Not observed: in-process hops, which have no wire.
+- **`I-L3`: WIRED, mutant KILLED, after two failed attempts.** Both
+  failures are recorded because each one taught something.
+  1. *First attempt, single-node:* the mutant **survived**. The cause was
+     read, not guessed: with no Raft peers the server uses
+     `PersistentShardStore`, and the mutant patched the Raft
+     `state_machine.rs`. The scenario and the mutant were on different
+     stores, so the survival said nothing about either.
+  2. *Moved to the shared 3-node cluster:* the recording step then found
+     **no** delta. ADR-047's decoupled ack had acknowledged the S3 PUT on
+     the intent, and the delta landed only when the committer incorporated
+     it. A bounded wait for incorporation fixed that.
+
+  The scenario then passed on the code, and the strengthened mutant (the
+  Raft apply rewrites the previous delta's `hashed_key` and ciphertext)
+  is KILLED: "committed delta 1 changed after later writes". The first
+  mutant, which rewrote `chunk_refs` and `payload_size`, was dropped; it
+  was not shown to bite on any store. The single-node
+  `PersistentShardStore` path stays uncovered.
+- **`I-K4`: UNBUILT, #332.** ADR-003 Rev 2's derivation is not built. The
+  escalation's status now cites #332, and its stale "analyst owed" line is
+  corrected.
+- **Lead, read and not run: LogService has no per-tenant admission.**
+  - `LogServiceServer` is mounted on the data port with no interceptor
+    (`runtime.rs:3287`, `:3487`). `kiseki_log::grpc::auth_interceptor` is
+    a pass-through TODO.
+  - ClusterChunkService gets the SAN-role interceptor under mTLS; LogService
+    does not.
+  - As read, any certificate the cluster CA signed, a tenant's included,
+    could call `AppendDelta` or `ReadDeltas` on any shard.
+  - Owed: falsify it on the mTLS cluster before calling it a finding
+    (I-T1, I-Auth4).
+
+### Step 2 record: `inplace_view_pin_kernel` (first kernel bridge, 2026-12-15)
+
+**Mechanism, decided here.** A theorem module cannot import an Anneal
+unit's `Spec.lean`: Anneal builds it in its own environment (`prelude`,
+`Trusted.MirSemantics`). The bridge therefore restates the unit's
+`Satisfies*` predicates, each under a `-- kernel-bridge-sync: <unit>
+<Name>` marker.
+- The new gate `verification/kernel-bridge-sync.py` (Makefile `check:`,
+  CI "Proof Claims" job) fails on any copy that differs from its source,
+  and on a marker whose unit or definition it cannot find.
+- Negative test: changing one `<` to `≤` in the copy failed the gate. The
+  copy was then restored.
+- What this chain shows: Anneal proves the Rust body meets the predicate;
+  the bridge proves the predicate supports the lemma. It does not show a
+  caller. That is step 3.
+
+**`theorem/BridgeViewPinKernel.lean`.** The unit's README row claimed
+`I-V1`–`I-V4`, `I-CS2`, `I-K9` and `I-L4`. Each claim was checked against
+the lemma's statement in `TheoremLemmas.lean`:
+
+| Lemma | Outcome | Why |
+|---|---|---|
+| `I-V4` | **Bridged, conditional** (`bridge_I_V4`) | `is_pin_expired` is exactly the model's pin liveness under `expiry = acquired + ttl + 1`, with no off-by-one (`unexpired_iff_live`). A `≤` kernel would disagree at the boundary (`off_by_one_kernel_disagrees`). Hypothesis: GC drops a chunk only when no current prefix references it and the kernel calls every referencing pin expired. |
+| `I-CS2` | **Bridged, conditional** (`bridge_I_CS2`) | From `I_L3` (log length monotone, `log_length_mono`) and the hypothesis that an object read is served by a view caught up to its log at an instant the staleness kernel accepts. Steps stand for the kernel's clock. That is an assumption of the abstraction. |
+| `I-V2` | **Narrowed, claim dropped** | `next_view_watermark` keeps `w` monotone and within the log (`watermark_within_log`). `I_V2`'s content half is not the kernel's. `I-V2` stays claimed by `HydratorCompactionGap`. |
+| `I-V1` | **Dropped** | `I_V1` is "watermark ≥ the shard's GC boundary". The view state machine never mentions the boundary. |
+| `I-V3` | **Dropped** | `I_V3` is POSIX read-your-writes. The function the claim cited is the staleness bound, which is `I-CS2`'s. |
+| `I-K9`, `I-L4` | Not examined | Not safety lemmas of (T)–(A) in this batch; left for a later pass. |
+
+- Strict compile passed (`-DwarningAsError=true`). `#print axioms`: all 9
+  declarations ⊆ {`propext`, `Quot.sound`}.
+- `bridge_I_V4` and `bridge_I_CS2` were added to `REPLAY_DECLS` and the
+  umbrella.
+- Obligation rows: `I-V4` and `I-CS2` went to PROVEN-ONLY. `I-V1`,
+  `I-V2` and `I-V3` lost the unit from their Anneal column, and each row
+  says why.
+- The first run of `lemma-obligations.py` after the README trim failed
+  on exactly those three rows. The gate bit as designed.
+
+**Figures after the view-pin bridge alone** (superseded below):
+`REPLAY_DECLS` 135; 30 theorem modules; 158 claimed; gate 174.
+
+**`theorem/BridgeAuditPolicyKernel.lean` (second unit).** The unit
+claimed `I-A1`..`I-A5`. `I-A4` and `I-A5` are not safety lemmas.
+
+| Lemma | Outcome | Why |
+|---|---|---|
+| `I-A1` | **One conjunct bridged** (`bridge_I_A1_append_only`) | `I_A1` is append-only ∧ quorum-durable. Through a sequence-keyed store, a write at the kernel's `next_audit_sequence` appends (`write_at_next_appends`), but only below `u64::MAX`. At the maximum the kernel returns the tip itself (`saturation_reuses_tip`), so a write keyed by it would replace the last record. Durability is not the kernel's. |
+| `I-A2` | **Bridged, conditional** (`bridge_I_A2`) | Given the export is the filter the kernel decides, with every record carrying a tenant. An injective tenant encoding also gives no cross-tenant record (`export_no_cross_tenant`), which `I_A2` does not state. |
+| `I-A3` | **Dropped** | `I_A3` is plaintext confinement of audit artifacts (`TheoremNLemmas.lean`). The kernel decides which events the admin view shows, by tenancy, not by content. |
+
+- **Finding, G40c.** `I-A2`'s row says the export carries the tenant's
+  events "+ relevant system events". The kernel drops every tenantless
+  event (`hasTenant = false → inc = false`). `I_A2` states only
+  completeness for the tenant's own records, so neither Lean nor the kernel
+  covers the row's second half, and "relevant" is defined nowhere.
+  Recorded in `specs/theorem-gaps.md` as open, for the analyst.
+- **A gate trap, caught.** The first README edit named the dropped ID
+  inside the claims cell's note. The attribution gate reads every ID in
+  that cell, so the claim was still counted. The note now names no ID.
+- `lemma-obligations` failed on `I-A1` and `I-A2` until the two bridges
+  were in `REPLAY_DECLS`. It checks that, as designed.
+
+**`inplace_spiffe_san_kernel` → `I-Auth1`: dropped, no bridge file.**
+`I_Auth1` (`TheoremNLemmas.lean`) is confinement of edge artifacts, what
+crosses the wire. The kernel's `spiffe_domain_and_path_nonempty` checks
+that a SAN's trust domain and path are non-empty. It constrains no term,
+so there is nothing for it to support. The unit keeps its `I-Auth3` and
+`I-NG*` claims, which are not safety lemmas.
+
+**`inplace_advisory_telemetry_budget_kernel` → `I-WA5`, `I-WA8`.**
+- `I-WA5`: the unit is removed from the row's Anneal column, and its README
+  claim stays. The k-anonymity floor and fixed response sizes serve the
+  row's anti-inference sentences. The symbolic `I_WA5` (plaintext
+  confinement) does not model them: D12 declassifies lengths.
+  - This sets the rule for the table: the README claim speaks for the row
+    text, and the obligation table's Anneal column for the Lean lemma.
+  - `BridgeAdvisoryIsolation.bridge_WA5` is a protocol-module bridge. The
+    column is defined as kernel ⇒ lemma, so that bridge does not fill it.
+- `I-WA8`: **blocked, G40a and G40b** (`specs/theorem-gaps.md`).
+  - The kernel implements the row's per-second hint batching (route (b)).
+  - Lean's `I_WA8 := Recorded E .advisory` admits route (a) only, and the
+    model has no hint class.
+  - Lean's `A_recoverable` requires recoverability by the step after the
+    event, which no windowed aggregate can meet. The prose of (A) has no
+    such bound, and route (b)'s own citation (ADR-057 R2 sampling) needs
+    one.
+  - Both changes alter a lemma or a clause, so they are the analyst's. No
+    bridge is written before them.
+
+**Remaining for step 2 after the first batch:** 14 lemmas across 10 units.
+
+### Step 2 record, second batch (2026-12-15)
+
+**Rule, applied throughout.** The README claims cell speaks for the
+invariant's *row text*. The obligation table's Anneal column speaks for the
+*Lean lemma*. A unit stays in the column only if a bridge uses its
+predicate in a way that removing the predicate breaks. Where a unit serves
+the row and not the lemma, the README claim stays and the column entry
+goes, with the reason in the row's notes.
+
+| Lemma | Unit | Outcome |
+|---|---|---|
+| `I-L4` | `log_shard`, `view_pin` | **Bridged, three of five conjuncts** (`BridgeLogShardKernel.bridge_I_L4_retention`): views, live pins and audit. Quorum and a transferable base are not the kernels'. |
+| `I-K9` | `tenant_policy` | **Bridged** (`bridge_I_K9`), given a HIPAA read's floor ≥ 2000 ms. `view_pin` leaves the column, keeps the README claim. |
+| `I-C2`, `I-C2b` | `tenant_policy` | **Bridged** (`bridge_I_C2`, `bridge_I_C2b`) from the chunk-GC predicate, under `GcByKernel`. |
+| `I-T1` | `tenant_policy` | **Bridged** (`bridge_I_T1`): plaintexts admitted by the same-tenant check under an injective id encoding are confined for every other tenant (`allPt_owner_confined`). |
+| `I-K15` | `tenant_policy` | **Bridged** (`bridge_I_K15`), given a cached KEK is gone once its TTL has passed since the destroy, and `β ≥ 300` s. |
+| `I-C2b` | `key_epoch_dedup` | **Dropped, README too: contradicted.** See below. |
+| `I-K15` | `key_epoch_dedup` | **Dropped, README too:** none of its seven functions touches a cache TTL. |
+| `I-K10` | `key_epoch_dedup` | **Column only.** `dedup_mode_admissible` serves the row; `IdsOk` is about which ID form a chunk carries. |
+| `I-K6` | `key_epoch_dedup` | **Deferred.** `I_K6` is preserved over time. Its content is the cutover rule, which needs a re-wrap progress model before a bridge is more than its hypothesis. |
+| `I-L14` | `split_merge` | **Column only.** The tie-break is a strict total order, which serves the row; σ-preservation holds for any order-keeping interleaving of disjoint ranges. |
+| `I-L15` | `shard_topology` | **Dropped, README too:** persistence and atomicity, which the kernel never touches. |
+| `I-D2` | `crush_placement` | **Dropped, README too:** the row is auditing transitions; the kernel validates them. |
+
+**Findings.**
+- **The verified shred-compliance kernel encodes the inverse of ADR-010
+  §3.**
+  - ADR-010: with a hold, shred proceeds; without one, a compliance
+    tenant's shred is blocked unless overridden.
+  - `can_shred_with_compliance` blocks a HIPAA shred *while* the hold is in
+    place. It has no production caller.
+  - The production admin endpoint checks no hold and logs every shred as a
+    forced override.
+  - New escalation:
+    `specs/escalations/2026-12-15-shred-compliance-kernel-inverts-adr-010.md`.
+- **The pin rule freezes GC.** `pin_protects_sequence` protects
+  `cand ≤ pin_pos`. That is stricter than `I_L4`'s `b' ≤ p.w`, so any live
+  pin at or above the base blocks every advance
+  (`gc_frozen_by_live_pin`). It is safe for (I). Under a steady stream of
+  pins it is a progress concern for (P), not yet escalated.
+- **Three bridges first came back non-constructive.** `omega` over `Nat`
+  subtraction, and `by_cases` on the undecidable `NoKek`, pulled in
+  `Classical.choice`. The per-file `#print axioms` caught them before
+  `verify.sh` did. They were rewritten with `Nat` lemmas and a positive
+  hypothesis form.
+- **A per-module build hides import order.** Each bridge was compiled
+  alone into a persistent build directory, where every `.olean` already
+  existed. `verify.sh` builds fresh, in `THEOREM_MODULES` order, and
+  `BridgeTenantPolicyKernel` sat ahead of `TheoremNLemmas`, which it
+  imports. The fresh build failed, and **failed silently**: `lean`'s
+  output goes to `axioms.log` in a temporary directory that the exit trap
+  deletes, so the run printed nothing but its step header. The module was
+  moved after the N-layer bridges. `verify.sh` now prints the log when a
+  module fails to compile.
+
+- `I-CC12` (`client_cache`): **bridged** (`BridgeClientCacheKernel.bridge_I_CC12`).
+  It uses both the detection bound (≤ the health interval) and the wipe
+  decision (wipe iff status destroyed).
+- `I-N3` (`node_drain`): **column only.** The caught-up promotion and
+  evict checks serve the row's ordering. `I_N3` needs the drain protocol's
+  model to carry them, and that model belongs to a protocol bridge
+  (`BridgeTopologyDrainAndMerge`, Phase 23b).
+
+**Step 2 stands at:**
+- **11 lemmas PROVEN-ONLY on a kernel bridge:** `I-V4`, `I-CS2`, `I-A1`
+  (one conjunct), `I-A2`, `I-L4` (three conjuncts), `I-K9`, `I-C2`,
+  `I-C2b`, `I-T1`, `I-K15`, `I-CC12`.
+- **1 lemma left with a unit and no bridge:** `I-K6` (deferred, needs a
+  re-wrap model). `I-WA8` was recorded here as "blocked on G40". G40's
+  second pass (`specs/theorem-gaps.md`) showed its kernel decides only
+  hint batching, outside the closed E_sec table, so it serves no (A) class.
+  The unit was removed from the column, which makes 15 pairs below.
+- **14 unit–lemma pairs removed** from the column (15 with `I-WA8`). That count was
+  computed from the table's notes; a first draft of this line said 12.
+  - Nine of them also lost the README claim: `I-V1`, `I-V2`, `I-V3`,
+    `I-A3`, `I-Auth1`, `I-L15`, `I-D2`, plus `key_epoch_dedup`'s
+    `I-C2b` and `I-K15`.
+  - Six of those invariants are now claimed by no row: `I-V1`, `I-V3`,
+    `I-A3`, `I-Auth1`, `I-L15`, `I-D2`.
+- **The figures** were re-derived after each batch. The bridge count is in
+  `verify.sh`'s `REPLAY_DECLS`.
+
+### Step 2 record: the Anneal → bridge link made a Lean check (2026-12-15)
+
+**The question.** The owner asked whether the Anneal MIR layer was still
+right. It was: the full `make verify-lean` passed, with 24/24 units, 144
+declarations and the replay. But the link from a unit to a kernel bridge
+was weaker than it read.
+- A bridge restated the unit's predicate as text.
+- Only `kernel-bridge-sync.py`'s byte comparison tied the copy to the
+  predicate Anneal proved.
+
+**Decided.**
+- `verify.sh` now compiles each unit's `Spec.lean` outside Anneal, against
+  Anneal's prebuilt `Trusted` library. This is the same file Anneal proves
+  the Rust against in step [2/5].
+- It then compiles one generated file per (unit, bridge) pair.
+  `kernel-bridge-sync.py --emit-links` writes them, and each states
+  `@Spec.<Name> = @<bridge>.<Name> := rfl` for every restated predicate.
+- Pairs are separate environments because every unit's module is `Spec`
+  and declares `Spec.specs`, so two cannot be imported together.
+- The byte comparison stays as `make`'s fast pre-check. Lean's check is the
+  binding one.
+
+**Checks.**
+- Positive: 15 predicates linked across 5 pairs. `verify.sh
+  --protocols-only` passed with 144 audited and the replay passing.
+- Negative: in `BridgeClientCacheKernel`'s copy, a conjunct the bridge
+  proof does not use was changed from `* 1000` to `* 1001`.
+  - The bridge module still compiled.
+  - The link step failed and named the pair.
+  - The file was restored.
+  - Lean reported the failure as a recursion-depth limit while comparing
+    the numerals, not a clean mismatch. It is still a failure.
+- A same-type, wrong-body definition was also rejected (`Type mismatch`
+  on `rfl`) in a hand test.
+
+**What is still not checked by Lean.**
+- That a unit's spec is the right rule. The shred-compliance unit is
+  verified and inverts ADR-010 §3; see that escalation.
+- The bridges' hypotheses about how production calls a kernel. That is
+  step 3.
+- The receipt binds a spec-manifest digest, not `Spec.lean`'s file hash. The
+  link is to the file in the tree, which the same `make verify-lean` run
+  re-proves.
+
+**Also corrected:** `formal-verification.md` said the theorem modules have
+"51 theorems". `REPLAY_DECLS` has 65 `Kiseki.Theorem.*` entries.
+
+### G40 amendments: route (b) windowed, renewals and hints outside E_sec (2026-12-15)
+
+**Decided on the owner's go-ahead.** The text is in `specs/theorem.md` §4
+(A) and `specs/theorem-gaps.md` G40.
+- **G40a.** Advisory hint events stay outside E_sec. The advisory row is
+  route (a) only.
+- **G40d.** Lease renewals leave E_sec. `I_NG23 := Recorded E .lease`,
+  and `Cls.leaseRenewal` is removed.
+- **G40e**, found while drafting. `I-A7` said "each occurrence", while
+  ADR-057 R2 samples `ReplicationBlocked`. The earlier ADR's decision
+  stands: `ReplicationBlocked` becomes the one windowed class, and
+  `I_A7` gains `WindowedRecorded E .replicationBlocked`.
+- **G40b.** Route (b) is owed from `δ_A` after the event, and only for
+  windowed classes. A window lost to a crash yields a gap record (route
+  (d)'s shape), never for a tenant in backpressure mode.
+  - Lean adds `Cls.windowed`, `Cfg.aggWindow` (default 0),
+    `Record.windowGap`, `Exec.windowLost` (a window gap counts only
+    with a crash step between the event and the check), and an `Exec.due` guard on `A_recoverable` and `A_export`.
+  - ADR-057 R2 carries an amendment note, mirrored by `make docs-sync`.
+- **G40c** stays open for the analyst.
+
+**What it bought.** `BridgeNativeGatewaySemantics.bridge_I_NG23` held only
+for traces with no `RenewLease`. It now holds for every native trace,
+because a renewal is no longer an E_sec event.
+
+**What it costs.**
+- (A) is weaker for one class. A `ReplicationBlocked` event is owed only
+  from `δ_A` after it. Its window can be lost to a crash, provided a gap
+  record names the class, tenant and interval, and the tenant is not in
+  backpressure mode.
+- Every other class is owed at once, as before.
+- No witness execution exercises route (b) or the window gap yet. Only
+  the derivation carries them.
+
+**Owed to the code (step 3).** ADR-057 R2's aggregator must do two
+things: write a gap record for a window open at a crash, and keep
+backpressure tenants' windows durable, or record their denials per event.
+Neither was checked.
+
+**Checks run for this batch (commit `416c21c1`).**
+- `make verify-lean` passed with `BridgeViewPinKernel` registered: 24/24 units, 135 declarations, 0 `sorryAx`, nanoda replay passed.
+- `verify.sh --protocols-only` passed with both bridges: 31 theorem modules, 137 declarations, replay passed. Units and Rust were unchanged between the two runs.
+- `make` passed: Tier 1 2,737 + 119, 251 smoke scenarios, every gate.
+- **Not run:** `mdbook build`, because `mdbook` is not installed here. `theorem.md` changed by one table cell.
+
+
+### Step 3 record: `I-CS1` (2026-12-15)
+
+**Enforcement point.** `ClusteredChunkStore::quorum_required`, used by the
+replication write's gate (`lib.rs:896`). The runtime sets `min_acks` from
+`defaults_for(cluster_size)`. The EC path computes its own quorum,
+`max(min_acks, fragments needed to read)`, without a cap.
+
+**Defect found and fixed** (`baf8f10a`, red first).
+- The replication quorum was `min(min_acks, 1 + peers.len())`.
+- The server skips a fabric peer whose channel fails to build, with a
+  warning only.
+- In a 3-node cluster with both peers skipped, a write was therefore
+  acknowledged on one copy.
+- The cap was active only in that case. `defaults_for` never sets
+  `min_acks` above the copy count, and one node gets `min_acks = 1`.
+- A 6-node cluster takes the EC path and was not affected. A claim made
+  in conversation that it was is withdrawn.
+- One unit test leaned on the cap: `single_node_write_succeeds_with_no_peers`,
+  with default `min_acks` 2 and no peers. It now configures
+  `defaults_for(1).min_acks`, as the server does.
+
+**Step 4.**
+- D-5 is tagged `@lemma:I-CS1`. Baseline: it passes on the real code.
+- `verification/mutants/I-CS1.patch` makes the quorum 1.
+  `run-mutant.sh I-CS1` reports KILLED: the PUT to the leader returned
+  200 where D-5 requires `quorum lost`.
+- D-5 denies fabric on configured peers, so it would not have caught the
+  cap. The unit test does.
+
+**Verdict: WIRED, data half only.** The metadata half has an enforcement
+point but no tagged scenario: the intent quorum in `put_intent_and_fan`
+for S3 and native writes, and the synchronous emit for POSIX.
+
+**Corrected the same day: this was `I-L5`'s evidence, not `I-CS1`'s.**
+- Lean's `I_CS1` states the metadata half: an acknowledged delta is in
+  the log or the intents, plus POSIX read-after-sync.
+- The chunk quorum is `I_L5`: a referenced chunk is durable. The `I-L5`
+  row names "`min_acks` peers" outright. Under step 2's rule, the row
+  speaks for the Lean lemma.
+- The point, the caller, D-5's tag and the mutant (now `I-L5.patch`)
+  moved to `I-L5`. The mutant was re-run under that name.
+- `I-CS1` is back to UNCHECKED. Its point is the intent quorum gate in
+  `intent_fan_coalescer.rs::flush_batch`. It has no scenario, because
+  the fabric deny knob blocks only `PutFragment`.
+
+**No Anneal unit for the quorum decision.** No lemma counts a write's
+replicas. Chunks are `durable`, a Bool, and an acknowledged delta is "in
+the intents". So a bridge from `acks >= min_acks` would only restate its
+own hypothesis, the reason `I-K6` was deferred. Making the count a
+theorem-level fact is a model change, and was not taken.
+
+**`I-CS1` on its own point (same day).**
+- New test knob: `POST /admin/test/intent/deny-incoming/{0|1}`, behind
+  the server's existing test-knob gate. A node with it set answers every
+  incoming `intent_put` batch with `false` per intent.
+- New scenario: "Write is not acknowledged without a 2-of-3 intent
+  quorum", tagged `@lemma:I-CS1`. It denies intents on both followers
+  and leaves the chunk fabric open. Its PUT step requires `intent quorum`
+  in the error, so a chunk-side refusal cannot pass it.
+- Baseline on the real code: 1 scenario, 6 steps passed.
+- `verification/mutants/I-CS1.patch` makes the coalescer's shortfall
+  branch ack. `run-mutant.sh I-CS1`: KILLED (the PUT returned 200).
+- **Verdict: WIRED, decoupled-ack half.** The POSIX synchronous emit and
+  POSIX read-after-sync, the lemma's second conjunct, have no tagged
+  scenario.
+
+### Steps 3–4 on PROVEN-ONLY rows, batch 1: view pin kernel (2026-12-15)
+
+The kernel is called from shipped code in both rows, but the feature it
+guards is not built, so it never decides. Verdicts stay PROVEN-ONLY.
+
+- **`I-V4`.** No production path acquires a read pin.
+  - `view.proto` has the messages but no RPC.
+  - Only acceptance steps call `acquire_pin`.
+  - `protects_sequence` has no production caller.
+  - Log GC uses the consumer-watermark floor, which ignores pins.
+  - The lemma's pin half holds vacuously.
+- **`I-CS2`.** The read path calls the staleness kernel only for a
+  `BoundedStaleness` view. The server creates a single `ReadYourWrites`
+  view, and nothing else creates views.
+- **Decided (owner): UNBUILT, not built now.** `I-V4` against #333 and
+  `I-CS2` against #334. Their units and bridges stand, so building the
+  feature takes either row straight to steps 3–4.
+
+### Steps 3–4, batch 2: tenant policy kernel (2026-12-15, step 3 reading)
+
+Every kernel call in this batch goes through a `kiseki-control` wrapper,
+and none of the four wrappers has a production caller: `can_gc_chunk`,
+`effective_staleness`, `validate_cache_ttl` and `check_org_id_isolation`.
+For each lemma, here is what decides on the shipped path:
+
+- **`I-C2`, `I-C2b`: re-implemented.** Chunk GC filters
+  `refcount == 0 && retention_holds.is_empty()` in `kiseki-chunk`
+  (`store.rs:704`, `persistent_store.rs:962`), beside
+  `can_gc_chunk_with_hold`. `kiseki-chunk` cannot call the kernel: the
+  module graph allows it `common`, `crypto` and `block` only, and
+  `kiseki-control`'s ADV-3 firewall keeps the control plane off the data
+  path.
+- **`I-K15`: re-implemented, if at all.** `kiseki-keymanager`'s `KeyCache`
+  takes a TTL without calling `cache_ttl_valid_secs`. The keymanager does
+  not depend on `kiseki-control`.
+- **`I-K9`: not built.** No shipped read applies a compliance staleness
+  floor; nothing on the read path names HIPAA. This is the same missing
+  feature as #334.
+- **`I-T1`: callable.** The gateway depends on `kiseki-control` and
+  compares tenants inline (`mem_gateway.rs:1819`). Mapping the bridge's
+  cache-fill hypothesis to that check is still to be read.
+
+**The structural point:** a kernel that a data-path crate must call cannot
+live in `kiseki-control`. Wiring the GC and TTL kernels needs the pure
+functions moved below the firewall, and their Anneal unit retargeted.
+
+**Decided (owner, same day): no move.**
+- The two kernels are one-liners: `refcount == 0 && !held` and
+  `5 <= secs <= 300`. Moving them would make the rows ENFORCED while the
+  proof only restates the one-liner.
+- `I-C2`'s substance is the bridge's assumption (`GcByKernel`): the
+  refcount is positive while anything references the chunk. No unit proves
+  that.
+- So `I-C2`, `I-C2b` and `I-K15` stop at WIRED, with a scenario and a
+  mutant on the shipped decision. Their notes say the unit adds no proof
+  beyond the one-liner.
+- `I-K9` is UNBUILT against #334.
+- **Rule for the remaining PROVEN-ONLY rows:** before wiring, check whether
+  the kernel encodes a non-trivial rule. A proof counts only where it does.
+
+**`I-K15`: UNBUILT against #332.** No shipped path obtains or caches a
+tenant KEK. `KeyCache` is built only in its own tests, so there is no TTL
+to bound. The cache arrives with ADR-003 Rev 2.
+
+**`I-C2`, `I-C2b`: the shipped deletion is the orphan scrub, not `gc()`.**
+- Nothing in production calls `ChunkOps::gc` (the `refcount == 0 &&
+  holds.is_empty()` filter).
+- Chunks are physically deleted by
+  `kiseki-chunk-cluster/src/scrub.rs::OrphanScrubPolicy::evaluate`, which
+  deletes a chunk when it has no live `cluster_chunk_state` row and is
+  older than `DEFAULT_ORPHAN_TTL` (24 h).
+- `LogChunkOracle` counts a tombstoned row as no row.
+
+**`I-C2b` looks violated, by reading; not yet reproduced.**
+1. `SetRetentionHold` is served by the shipped `ControlService` and
+   returns OK.
+2. It records the hold only in `kiseki-control`'s in-memory
+   `RetentionStore`.
+3. `cluster_chunk_state` has no hold field, and nothing passes the hold to
+   the chunk stores or to the scrub.
+4. So a chunk under an accepted hold is tombstoned when its refcount
+   reaches 0, then deleted by the scrub after 24 h.
+
+Owed, under rule 4:
+- a failing test that reproduces this;
+- a design choice of where a hold must live for the scrub to see it.
+  That choice is the architect's.
+
+`I-C2`'s refcount half has an enforcement point (the tombstone on
+refcount 0, and the oracle) but no falsifying scenario yet:
+`chunk-storage.feature:168` would not fail if a still-referenced chunk
+were tombstoned.
+
+**Owner, same day: land the sweep.** Classify every row against the code,
+record what is broken with an issue, and leave fixes to step 6.
+`I-C2b` is UNBUILT against #335.
+
+### Step 3 sweep: the PROVEN-ONLY rows (2026-12-15)
+
+| Lemma | Kernel on the shipped path? | Verdict |
+|---|---|---|
+| `I-A1` | yes: `AuditLog::append` takes `next_audit_sequence` | WIRED; ENFORCED candidate |
+| `I-A2` | yes: `/admin/audit/query` filters through `include_in_tenant_export` | WIRED; ENFORCED candidate |
+| `I-L4` | no: `gc_boundary` re-implements the minimum over consumers | WIRED (stops there) |
+| `I-C2` | no: tombstone on refcount 0, plus the orphan scrub | WIRED (stops there) |
+| `I-T1` | no: the read path compares tenants inline | PROVEN-ONLY; bridge mapping not read |
+| `I-CC12` | no: nothing calls the wipe, nothing marks a key destroyed | UNBUILT (issue to file) |
+| `I-V4`, `I-CS2`, `I-K9`, `I-K15`, `I-C2b` | see above | UNBUILT |
+
+Of the 11 PROVEN-ONLY rows, two have a kernel that decides on the shipped
+path: `I-A1` and `I-A2`. Only they can become proof-backed without new
+code. The other WIRED rows need a scenario and a mutant (step 4).
+
+### Step 3 sweep: clause (A), UNCHECKED rows (2026-12-15)
+
+Read by a delegated agent; the load-bearing claims were re-checked.
+
+- The shipped audit log is one in-memory `AuditLog`.
+- Only `repair_chunk`, cross-tenant audit reads, `/admin/keys/shred` and
+  security-downgrade banners append to it.
+- **UNBUILT against #336:** `I-A6`, `I-A7` (partly recorded), `I-D2`,
+  `I-N6`, `I-NG7`, `I-NG23`, `I-T4c`, `I-WA8`.
+- **`I-A3` stays UNCHECKED.** Its Lean statement (plaintext confinement)
+  has no decision point to bind.
+- Not checked: route (c) for topology, and `I-A4`'s audit-before-prune.
+
+### Step 3 sweep: clauses (R) and (T), UNCHECKED rows (2026-12-15)
+
+Read by a delegated agent; the load-bearing claims were re-checked.
+
+- **Shipped reads do not go through views.** Every surface reads
+  `CompositionStore::get`, including the volatile overlay. The one view
+  holds a watermark and gates nothing that fires.
+- **UNBUILT against #337:** `I-V1`, `I-V2`, `I-V3`, `I-V5`.
+  - `I-V1`: views are not GC consumers.
+  - `I-V2`: reads come from the composition store, not log-prefix views.
+  - `I-V3`: the read-your-writes gate is inert; `last_written_seq` is
+    never written.
+  - `I-V5`: perspective sequences are not built.
+- **`I-V2` is owed a decision before any code.** Either the Lean read
+  model must include the intent set, which ADR-047 serves from (analyst),
+  or the code contradicts the lemma.
+- **UNBUILT against #338:** `I-L14` and `I-L17`.
+  - The shipped merge copies no deltas.
+  - The shipped split commits the map change before the redistribution.
+- **WIRED:** `I-X3`. Prunes are gated on every voter's hydrator position.
+
+### Step 3 sweep: clauses (N), (D) and (O), UNCHECKED rows (2026-12-15)
+
+Read by delegated agents; the load-bearing claims were re-checked.
+
+| Lemma | Finding | Verdict |
+|---|---|---|
+| `I-Auth1` | no listener checks revocation; Raft is plaintext; S3/NFS fall back to plaintext | UNBUILT, #339 |
+| `I-L7` | delta payloads, object names included, are persisted unsealed | UNBUILT, #340 |
+| `I-T3` | the data-plane master key is the constant `[0x42; 32]`; no tenant KEK | UNBUILT, #109 |
+| `I-WA5`, `I-CC12` | telemetry is a stub; the client never detects a shred | UNBUILT, #341 |
+| `I-K21`, `I-K6` | no Raft key-manager group; the data path ignores the key manager | UNBUILT, #109 |
+| `I-N3` | a drain migrates no shards | UNBUILT, #342 |
+| `I-L16` | merge retires without checking intents; nothing proposes `RetireShard` | UNBUILT, #338 |
+| `I-K10` | the dedup kernel decides chunk ids, for the bootstrap tenant only | WIRED |
+| `I-L1` | openraft log matching, multi-node only | WIRED |
+| `I-L2` | the supervisor prunes only incorporated intents | WIRED |
+| `I-L15` | single-shard retopo through control-plane Raft; gateway routing goes stale after split or merge | WIRED |
+
+### Step 3 result (2026-12-15)
+
+`lemma-obligations`: 14 WIRED, 29 UNBUILT, 1 PROVEN-ONLY (`I-T1`, fetch
+path not traced), 1 UNCHECKED (`I-A3`, no shipped decision to bind),
+0 ENFORCED.
+
+**What it shows.** The theorem's lemmas mostly describe a system the
+shipped server does not yet build. The largest gaps:
+- the constant master key (#109), which makes every tenant's data keys
+  derivable;
+- plaintext transport and no revocation (#339);
+- unsealed metadata (#340);
+- an audit log that is in memory and records few classes (#336);
+- reads that bypass views (#337);
+- retopology that copies or checks nothing (#338).
+
+**Scope of the evidence.** All findings come from reading the code. None
+was reproduced. Each issue names the failing test owed first, under
+rule 4.
+
+**Not done.** The amended exit asks for "an open issue and escalation"
+per UNBUILT row. The issues exist; per-row escalation files were not
+written.
+
+**Owed before any code:**
+- `I-V2`: whether the read model includes the intent set (analyst).
+- `I-L2`: whether the intent set is per-shard or per-replica (analyst).
+- `I-L7`: whether the Lean payload kind covers metadata (analyst).
+
+**Next: step 4** for the 14 WIRED rows, as a scenario plus a mutant each.
+`I-A1` and `I-A2` can also become ENFORCED.
+
+**Owner, same day: two obligations added to the exit, and the order fixed.**
+- **Escalations before the plan closes.** Each UNBUILT row needs an issue
+  and an escalation. Write one escalation file per issue, naming its rows:
+  #109, #332, #333, #334 and #335–#342. Each file gives the failing test
+  owed and the layer that owns the fix. Until they exist, step 3 is not
+  closed against the exit.
+- **Analyst questions run beside step 4, not before it.** `I-V2` and
+  `I-L7` gate step 6 code, not scenarios. `I-L2` is a WIRED row, and its
+  scenario depends on the answer, so it goes last in step 4.
+- **Step 4 order:** `I-A1`, `I-A2` (ENFORCED candidates), then `I-X3`,
+  `I-L4`, `I-C2`, `I-K10`, `I-L1`, `I-L15`, and `I-L2` last.
+
+### Step 4 progress
+
+- **`I-A1`: ENFORCED (2026-12-15), the first row to reach it.**
+  - Scenario: two refused repairs on a real cluster; both events remain,
+    with strictly increasing sequences.
+  - Mutant: the kernel call is replaced by one that stops advancing.
+    Killed on the ordering assertion.
+  - A first mutant (every sequence 0) was killed only because `query`
+    hides sequence 0. It was replaced: **a kill must land on the
+    assertion that states the lemma.**
+- **`I-A2`: stays WIRED.**
+  - The step 3 claim that its kernel decides was wrong. A probe mutant
+    that makes `include_in_tenant_export` always admit SURVIVED the
+    scenario.
+  - Isolation on the shipped path is decided by `AuditLog::query`'s
+    per-tenant shard, which no unit verifies. The kernel only filters
+    peer replies.
+  - The point moved to `store.rs::query`. The store mutant is killed.
+  - Lesson for the remaining rows: step 3's "the kernel decides" is a
+    reading. Step 4 checks it with a kernel-only probe mutant before any
+    ENFORCED.
+- **`I-X3`: WIRED with a killed mutant (2026-12-15).**
+  - A follower's hydrator is held behind while the watermark round runs
+    every 500 ms. On resume the follower must serve every object.
+  - Mutant: prune to the most advanced voter, not the least. Killed: the
+    follower answered 404.
+  - No kernel decides the rule, so the row is tested, not proven.
+  - New test knob: `POST /admin/test/hydrator/pause/{0|1}`.
+- **`I-L4`: WIRED; its mutant SURVIVED (2026-12-15).**
+  - The hydrator is the only consumer a shipped shard registers, so the
+    minimum over consumers is degenerate.
+  - A mutant that prunes 3 past the slowest consumer survives: the prune
+    fires only on a watermark advance, and the scenario creates no
+    advance during a catch-up.
+  - The deciding rule is `I-X3`'s (killed). The view and audit
+    conjuncts have no consumer (#337; `I-A4` not checked).
+  - Not tagged: a scenario that does not kill the row's mutant is not
+    its falsifier.
+- **`I-C2`: WIRED → UNBUILT against #343 (2026-12-15).**
+  - The falsifier's precondition failed on a real cluster: two identical
+    objects share one chunk at cluster refcount 1. Deleting one
+    tombstones the chunk, and the scrub will then delete the survivor's
+    data.
+  - A dedup hit never calls `increment_chunk_refcount`, which has no
+    production caller.
+  - The scenario is parked `@deferred-feature` as step 6's failing test.
+  - Escalation owed with the others.
+- **`I-K10`: WIRED with a killed mutant (2026-12-15).**
+  - The scenario requires that no chunk id equals the unkeyed hash of its
+    plaintext piece.
+  - Mutant: drop the tenant key from keyed BLAKE3. Killed.
+  - Tested, not proven: no kernel decides the id form.
+- **`I-L1`: WIRED with a killed mutant (2026-12-15).**
+  - Every node's own `ReadDeltas` must be byte-identical once the tips
+    meet.
+  - Mutant: apply stamps the replica's local wall clock. Killed.
+- **`I-L15`: WIRED (2026-12-15).**
+  - The split scenario now requires every node to know the new shard by
+    id.
+  - Mutant: skip the control-plane `RecordSplit` proposal. Killed at the
+    `SplitShard` RPC, not at that assertion: no node, the serving one
+    included, can create the shard without the log.
+  - A per-node divergence mutant would need the apply hook, which is in
+    the owner's WIP file. Not written.
+- **`I-L2`: WIRED with a killed mutant (2026-12-15).**
+  - The leader's committer is held, a write is acknowledged, the leader
+    is killed, and the new leader must serve the write.
+  - Mutant: prune every local intent. Killed (404).
+  - The first baseline failed on a harness slip, not a defect:
+    `ClusterHarness::leader_id` asks node-1, which was the killed leader.
+    The step now asks a surviving node.
+  - New test knob: `POST /admin/test/incorporate/pause/1` (and `/0`).
+- **Step 4 is complete for every WIRED row.**
+  - `I-A1` is ENFORCED.
+  - `I-A2`, `I-X3`, `I-K10`, `I-L1`, `I-L15` and `I-L2` are WIRED with
+    killed mutants, alongside the earlier `I-K1`, `I-K2`, `I-L3`,
+    `I-CS1` and `I-L5`.
+  - `I-L4` is WIRED with a surviving mutant, explained in its row.
+  - `I-C2` moved to UNBUILT (#343).
+  - No further ENFORCED candidates. `I-A2` and `I-L4` are the only
+    WIRED rows with both a unit and a bridge, and step 4 showed that
+    neither kernel decides on the shipped path. Every other WIRED row
+    lacks a unit or a bridge.
+- **Escalations written (2026-12-15).** One file per open issue, each
+  naming its obligation rows (generated from the table), the layer at
+  fault, the failing test owed and the decision owed:
+  `specs/escalations/2026-12-15-{data-plane-master-key-is-a-constant,
+  read-pins-are-not-built, bounded-staleness-views-are-not-configurable,
+  retention-hold-does-not-reach-chunk-deletion,
+  most-audit-event-classes-are-never-recorded, shipped-reads-bypass-views,
+  merge-copies-no-deltas-and-split-is-not-atomic,
+  transport-revocation-and-plaintext, delta-payloads-are-unsealed,
+  telemetry-and-client-shred-detection-not-built, drain-migrates-no-shards,
+  dedup-hit-does-not-raise-the-refcount}.md`. #332 was already covered by
+  `2026-12-15-tenant-kek-wraps-no-secret.md` and
+  `2026-12-15-shred-compliance-kernel-inverts-adr-010.md`.
+- **Build caveat, all step 4 runs.**
+  - Servers were built from the working tree, so they carry the owner's
+    uncommitted GH #192 WIP (`runtime.rs`, `cluster_control/store.rs`:
+    an apply-hook flag and debug log for a late hydrator attach, plus a
+    unit test).
+  - By reading, it changes nothing these scenarios exercise. Not
+    re-run at HEAD.
+- Harness: `ClusterHarness::start_with_env` adds per-cluster server
+  environment. I-A2 runs on its own 3-node cluster with
+  `KISEKI_AUDIT_CROSS_TENANT_READ`, because the default cluster must
+  keep refusing (the I-A3 scenario).
+
+### Analyst answers to the three step 3 questions (2026-12-15, recommendations)
+
+Read by a delegated analyst; the claims that change the picture were
+re-checked. These are recommendations. The owner decides.
+
+- **`I-V2`: the spec is right and the code contradicts it.**
+  - D5 says intents are "durable but not yet visible". (R) reads log
+    prefixes, and the Lean matches that.
+  - ADR-047 §6 says an S3 GET before apply "may 404".
+  - The read-your-intent behaviour comes from #226 P4's volatile overlay,
+    not from ADR-047. The overlay row is created **before** the intent
+    quorum (`mem_gateway.rs:3208`, then the fan at `:3523`), so a reader
+    can see a write that is never acknowledged.
+  - Recommended: gate overlay visibility on incorporation, and serve
+    object read-your-writes through `I-V5`. No spec change.
+  - ADR-047 Follow-up 4 ("pending-intent resolve") contradicts its own §6
+    and should be struck.
+- **`I-L2`: the intent set is per shard, abstracted over replicas.**
+  - Evidence: D2b; `TheoremModel.lean`'s `intents` versus `replicas`;
+    `BridgeDecoupledAckRaft`'s `heldB` filter.
+  - The recovery filter drops only the leader's gathered copy, so `I-L2`
+    holds. The filter is a progress (P) defect, and it exposes `I-L16`.
+  - Not checked: whether any path deletes a peer's copy without
+    incorporating it. Only that would make it a (D) violation.
+  - `I-L2`'s scenario therefore targets the per-shard reading.
+- **`I-L7`: object names are confidential, so the shipped payload breaks
+  `I-L7`.**
+  - D12 and I-K3 put names in the encrypted payload.
+  - Size, composition id, namespace and perspective sequence could become
+    header fields, but only after I-K3's header list is amended (an I-K14
+    carve-out is needed for size).
+  - Seen in passing, by reading: `DeltaHeader.hashed_key` is documented as
+    `sha256(parent_dir_id || name)`, an unkeyed hash of a confidential
+    name in a cleartext header. Recorded on #340; nothing chased.
+
+### Step 0: split-execution trade-off (2026-12-15)
+
+The evaluation is in the escalation
+(`2026-12-15-split-writes-two-raft-groups-from-one-leader.md`). It
+recommends option 1: run the split on the source shard's leader, and
+forward only the control-plane write through one node-certificate-only
+RPC. The same RPC would fix the second failure the evaluation found:
+**25 of 28 node boots** in Tier 2 run 3 failed ADR-049 phase 5a's
+`UpsertNodeInventory` with "has to forward request to: None".
+
+The decision is the owner's. Ordering and rollback stay open under every
+option.
+
+### Step 0: split routing built (2026-12-15)
+
+Option 1 is in code; the escalation's "Built in Phase 24 step 0" section
+lists what changed, the checks run and what stays owed.
+
+- Failing test first: "SplitShard succeeds when the source shard's leader
+  does not lead the control plane" separates the two leaders with a
+  test-only transfer-leader knob. It failed at SplitShard ("leader
+  unavailable") before the change and passes 7/7 after it.
+- Regressions run: the five `SplitShard` scenarios, "A split's new shard
+  is enumerable…", all 20 `storage-admin.feature` scenarios, `make`.
+- The I-L15 mutant patch named the removed `submit_with_leader_retry` call
+  and no longer applied; it is regenerated against `submit_control` and
+  re-run in the next commit.
+- **Step 0 exit is still not met.** Of its three blockers only the split
+  is addressed. The 20-node start is not root-caused and #99 is not
+  settled, so three green Tier 2 runs are not yet expected. Tier 3 has
+  not run.
+- Tier 1 flake seen once in `make`: `kiseki-transport`
+  `health::tests::reprobe_after_interval` (asserts "too soon" against a
+  10 ms interval). It passed 3/3 alone; not filed.
+
+### I-T1 traced (2026-12-15)
+
+The last PROVEN-ONLY row is now UNBUILT. No shipped client fills a library
+plaintext cache, so the bridge's hypothesis has nothing to bind to; the
+only plaintext a client keeps is the FUSE page cache, filled through the
+gateway's inline tenant compare, and that compare cannot fire because S3
+serves every request as the bootstrap tenant (#117; shipped-surfaces
+escalation row 1). Evidence in the `I-T1` row. Read, not run: no mutant was
+built, since no shipped surface can present a second tenant.
+
+Gate tally: 1 UNCHECKED (I-A3), 31 UNBUILT, 0 PROVEN-ONLY, 12 WIRED,
+1 ENFORCED.
+
+### I-A3 read (2026-12-15)
+
+The last UNCHECKED row is UNBUILT against #336. Every shipped audit
+`description` is system-level; no emitter copies tenant data, because no
+data-path event is recorded. The lemma holds by absence and no check
+exists to mutate. Read, not run.
+
+Tally: 0 UNCHECKED, 32 UNBUILT, 0 PROVEN-ONLY, 12 WIRED, 1 ENFORCED.
+One row misses the amended exit: **I-L4 is WIRED with a surviving mutant.**
+Next: a scenario that requires a hydrator-paused replica to catch up after
+GC runs, which `gc_boundary` +3 should break; else I-L4 is demoted.
+
+### Step 0: Tier 2 run 4 (2026-12-15, `43a9cb60` + working tree)
+
+- Tier 1: 2,738 + 120 passed; 251 smoke scenarios passed.
+- Slow units: 15 of 16 passed. `kiseki-composition`
+  `gateway_put_serializes_on_the_journal_mutex` failed at 1.73x under
+  concurrent load and passed 3/3 alone. `make test-slow` stops at the
+  first failing stage, so **the full BDD suite did not run**.
+- Fix: the `slow` nextest profile now runs each test alone
+  (`threads-required = "num-cpus"`); its tests are timing probes that
+  measured each other. 16/16 passed serially in 258 s (was 73 s).
+
+### I-L4 killed (2026-12-15)
+
+New scenario "Pruning never passes the slowest consumer while another
+catches up (I-L4)": two followers paused at different positions, so the
+watermark advances to the slower one's position with live deltas above
+it. The `gc_boundary` +3 patch that survived I-X3's scenario is KILLED
+here, at the lemma's assertion (404 on the second follower). Baseline
+10/10; I-X3's baseline re-run 7/7 after its check moved into a shared
+helper; `make` green.
+
+**Every row now meets the amended exit:** 1 ENFORCED (I-A1), 12 WIRED, each
+with a killed mutant, and 32 UNBUILT, each naming an open issue.
+
+### Owner decisions on the analyst answers (2026-12-15)
+
+The owner accepted the three recommendations ("yes"):
+
+- **`I-V2`:** the spec stands; the code is wrong. Step 6 gates the #226
+  P4 overlay on incorporation and serves object read-your-writes through
+  `I-V5` (#337). ADR-047 Follow-up 4's "pending-intent resolve" is struck
+  in this turn.
+- **`I-L2`:** per-shard reading confirmed; no change.
+- **`I-L7`:** object names are confidential; the shipped cleartext payload
+  breaks `I-L7` (#340). Moving any field into the header needs an `I-K3`
+  amendment first, which is not made here. The unkeyed `hashed_key`
+  observation stays on #340.
+
+### Step 5: inventory (2026-12-15, delegated read, partly re-checked)
+
+- No test calls a `*_kernel.rs` function directly; every candidate reaches
+  the kernel through a production wrapper. Of 24 units, 13 have candidates.
+- **Rule applied (decided here):** a test stays if it checks anything the
+  unit's `Proof.verify` does not prove: an enum or code mapping, a tag
+  scan, error wording, a config default. That keeps all 21 tests the
+  inventory marked UNCERTAIN. Only example-only tests of a pure
+  pass-through are deleted; one smoke test per function stays.
+- The inventory proposed 14 deletions. Each is re-read before it goes.
+  **First correction:** `compute_initial_shards_cap` stays, as the only
+  test pinning the default cap 64; the report wrongly said the 3-node
+  test pins the defaults.
+- Deletions wait until Tier 2 run 5 finishes, so the run tests one tree.
+
+### Owner decisions on #109, #338, #342 (2026-12-15)
+
+- **#109:** fail-closed. Key from the system key manager (ADR-007); short
+  boot retry, then up but not ready and refusing data, retrying in the
+  background; keep serving on the in-memory key if the key manager is lost
+  later. `/health` must reflect key presence. Details in the escalation.
+- **#338:** `MergeShards` is refused until copy and retire are wired.
+- **#342:** drain is refused until execution is wired.
+
+All three are step 6 work, each from a failing test, after Tier 2 run 5
+and the step 5 deletions. #109 first needs the key-manager fetch path.
+
+### Step 0: Tier 2 run 5 (2026-12-15, `35feaf22` + owner WIP)
+
+- Tier 1 2,738 + 120, 251 smoke; slow units 16/16 (serial, 256 s) plus
+  3/3 TLS-peer; full BDD **383 of 384**.
+- The split scenarios, including the new leader-separation one, the I-L4
+  scenario and the #99 scenario all passed.
+- **The one failure is the 20-node start, at node-10 again** (`/health` on
+  its metrics port unanswered for 60 s): 3 of 4 full runs, always node-10.
+  Nodes spawn one at a time and the first nine come up. It is now the only
+  step 0 blocker seen in a run.
+- Live load sampled mid-BDD: 16 `kiseki-server` processes, 1.4 GB RSS in
+  total, ~70 threads each. Memory is not the limit.
+- The `data_port + 50` clash costs the *earlier* node its fabric TCP
+  listener, not node-10 (the later reservation holds the port). Not the
+  cause; still a defect (#161). Also seen while reading: a fabric TLS build
+  failure falls back to plaintext (`runtime.rs:3482`, HEAD), fail-open.
+
+### Step 5: deletions (2026-12-15)
+
+Twelve tests deleted; each re-read against its wrapper before removal.
+Covering unit in brackets; each is proven by that unit's `Proof.verify`.
+
+| Deleted test | Covered by | Kept smoke test |
+|---|---|---|
+| `versioning.rs` `forward_compatible`, `incompatible_old_reader` | `inplace_format_versioning` (ADR-004) | `compatible_same_version` |
+| `shard_inline_threshold.rs` `formula_divides_budget_…`, `formula_clamps_to_floor_…` | `inplace_shard_inline_threshold` (I-SF1) | `formula_handles_zero_file_count…`; the floor > ceiling test stays (outside the proof's precondition) |
+| `event.rs` `advisory_audit_growth_triggers_safety_valve` (exact duplicate) | `inplace_audit_policy_kernel` (I-A5) | `audit_gc_safety_valve_triggers` |
+| `event.rs` `audit_backpressure_throttles_when_enabled_and_behind` (subsumed) | `inplace_audit_policy_kernel` (I-A5) | `audit_backpressure_tenant_scoped` |
+| `pool.rs` `effective_inline_threshold_clamps_to_floor` | `inplace_crush_placement_kernel` | `…_clamps_to_ceiling` |
+| `shard_topology.rs` `compute_initial_shards_floor`, `…_custom_multiplier` | `inplace_shard_topology_kernel` (I-L10) | `…_default_3_nodes`, `…_cap` |
+| `tests/raft_shard_store_topology.rs` `adr_033_default_for_3_node_…` (duplicate) | same | `…_default_3_nodes` |
+| `split.rs` `should_split_detects_delta_…`, `…_byte_ceiling_breach` | `inplace_split_merge_kernel` (I-L6) | `should_split_returns_false_below_thresholds` |
+
+- Kept against the inventory: `audit_gc_safety_valve_defers_within_threshold`
+  (the only test of the `Defer` branch of an unproven bool→enum mapping)
+  and `compute_initial_shards_cap` (the only pin on the default cap 64).
+- `kiseki-log` lost its now-unused `kiseki-control` dev-dependency.
+- `operational.feature` comments that pointed at two deleted tests now
+  point at the kept ones.
+
+### Step 0: node-10 is ready; the harness does not see it (2026-12-15)
+
+A BDD-only run with node logs at `info` and an external watcher on
+node-10 of the 20-node cluster (383/384 again, same failure):
+
+- node-10 spawned at 20:36:19, logged "metrics + admin UI server
+  listening" on `127.0.0.1:29047` at 20:36:24.7, and the **watcher got
+  HTTP 200 from `/health` at 20:36:26**.
+- The harness reported that URL "never reached ready within 60s" and sent
+  SIGTERM at 20:37:55: 96 s after spawn, **36 s past its own deadline**.
+  The probe task was not polled on time.
+- `wait_for_admin` gave up on waking past the deadline without probing
+  again, used no per-request timeout and discarded every error.
+- Refuted on the way: no node's `data_port + 50` listener held 29047.
+  (One did take `0.0.0.0:29048` while node-10's Raft listener held
+  `127.0.0.1:29048`; both bound.)
+- **Fixed:** the probe now times out each request at 2 s, always probes
+  once more at the deadline, and reports its probe count, elapsed time and
+  last outcome.
+- **Not checked (hypothesis):** why the harness task starves. cucumber
+  runs four scenarios concurrently, and synchronous work in steps (for
+  example `NodeHandle`'s `Drop`, up to 1 s of `std::thread::sleep` per
+  node) may block the runner. If so, other wall-clock deadlines in steps
+  are exposed too.
+
+### Step 0: Tier 2 runs 6 and 7 (2026-12-16, `35f858c2` + owner WIP)
+
+- **Run 6 does not count.** The previous session ended mid-BDD and `make`
+  was terminated; its last ~400 log lines hold 9 failed steps that the
+  teardown may have caused. Before that, the 20-node start passed.
+- **Run 7: red, 382/384.** Tier 1 2,726 + 120, smoke 251/251, slow units
+  16/16, TLS 3/3 all passed. **The 20-node start passed** (second run in
+  a row with the probe fix). Two failures, both wall-clock bounds:
+  - "1-node cluster degenerates to local-only (D-6)": `harness.rs`'s S3
+    probe, "not ready within 30s". **Also failed in run 6.** The probe had
+    the defect `wait_for_admin` had (no per-request timeout, errors
+    discarded, no probe after a late wake), and the single server's
+    stderr went to a pipe read only on early exit, so no evidence exists
+    whether the server was ready. **Fixed:** same probe shape as
+    `wait_for_admin`; with `KISEKI_HARNESS_LOG_DIR` set, stderr goes to
+    `single-s3-<port>.log` there. Cause not yet known.
+  - "Throughput scales with shard count": "baseline write: Unavailable".
+    In-process `RaftTestCluster`; `write_delta` allows 5 s to find a
+    leader and 5 s to commit. First failure in the six logged runs. Run
+    6's "Write latency within SLO" (p99 6.6 s against a 5 s rig bound) is
+    from the same in-process group. **Not changed:** both fit the
+    unverified starvation hypothesis above; neither has evidence yet.
+- 13 GB of cluster data dirs leaked by killed runs (their `Drop` never
+  ran) were deleted from `target/bdd-tmp`.
+
+### Step 6, item 1: #343 fixed; I-C2 UNBUILT → WIRED (2026-12-16)
+
+- Red first: two state-machine unit tests (a dedup hit left refcount 1
+  where 2 was owed; a doubled reference with a parked delete seeded 0
+  where 1 was owed), and the I-C2 scenario, recorded failing in step 4.
+- Fix `86b232a4`: `apply_chunk_refs` counts every reference a Create adds,
+  on all three apply paths. Unit tests green, `kiseki-log` 276/276, the
+  scenario 8/8 on a 3-node cluster, `make` green.
+- Mutant `verification/mutants/I-C2.patch` (tombstone on any decrement):
+  **killed** at the scenario's own assertion. Row now WIRED; gate 31
+  UNBUILT, 13 WIRED, 1 ENFORCED, 14 with a tagged scenario.
+- Left open, listed in the escalation: cross-tenant identical content and
+  multipart are untested end to end; a Create referencing a tombstoned
+  row revives it after `DeleteFragment` may have run; whether overwrite
+  releases the old references is unchecked.
+- GH #343 is not closed: the fix is local and unpushed.
+- Also: `kiseki-transport` `reprobe_after_interval` flaked a second time
+  in Tier 1 (10 ms margin); widened in `c968ac3b`.
+
+### Step 6, item 2: #338, merge refused (2026-12-16)
+
+- Owner decision implemented: `MergeShards` refuses with
+  `FAILED_PRECONDITION` (naming the copy and retire phases and #338) after
+  argument checks, before any forward, read or write.
+- Red first: unit `merge_shards_is_refused_until_copy_and_retire_are_wired`,
+  and the multi-node scenario "MergeShards is refused until its copy and
+  retire phases are wired (GH #338)", which replaced the round-trip
+  scenario that asserted success. Both green after; the scenario 8/8.
+- Rows naming #338 (`I-L17` and others) stay UNBUILT: a refusal enforces
+  no lemma. `docs/api/grpc.md` updated.
+
+### Step 6, item 3: #342, drain refused (2026-12-16)
+
+- Owner decision implemented: `POST /admin/drains` answers `409` naming
+  `execute_drain` and #342, and records nothing.
+- Red first: a router-level unit test (202 and the node Draining) and a
+  real-cluster scenario. Both green after; the scenario 6/6.
+- **Found:** the shipped server registers no nodes with the drain
+  orchestrator, so every drain already failed as `unknown node`. The
+  escalation's "records the request" held only in tests, and the operator
+  docs (drain steers clients away; the rolling-upgrade steps) were wrong
+  for the shipped server. Docs corrected.
+- #109 is not started: its key sourcing is in `runtime.rs` (`:2221`,
+  `:2902`, `:2998` at HEAD), which holds the owner's uncommitted GH #192
+  work. Needs the owner.
+
+### Step 0: Tier 2 run 8 (2026-12-16, `d8d01ee7` + owner WIP)
+
+- **Red, 385/386.** Tier 1 2,729 + 120, smoke 251/251, slow units 16/16,
+  TLS 3/3 passed. The 20-node start passed (third run in a row), and so did
+  D-6, throughput scaling and the new I-C2, merge and drain scenarios.
+- **The one failure: GH #99** ("every shard of that namespace elects a raft
+  leader … within 20s"): 2 of 6 shards had no leader in node-1's view at
+  the deadline. Passed in runs 5 and 7. Node logs (`run8/logs`) show:
+  - all six shards were registered on all three nodes, but one after
+    another over 11 s (07:15:54 to 07:16:05);
+  - **both shards were initialized by their assigned leader**, so the
+    step's panic text ("the assigned leader never called
+    initialize_membership") is wrong for this run: it asserts a cause the
+    step never checks;
+  - `655b4055` was initialized 10 s after it was registered, and its first
+    leader-side commit (`SetShardConfig`) came at 07:17:03; `a7bf3055`'s
+    at 07:16:14.
+  - **Not checked:** why the per-shard initialization lags registration
+    by up to 10 s, and whether node-1 lagged the leader in learning it.
+- **Evidence caveat, all runs 5–8 and every scenario and mutant run on
+  2026-12-15/16:** servers were built from the working tree, which holds
+  the owner's uncommitted `runtime.rs` / `cluster_control/store.rs`
+  change (a post-attach hydrator drain, GH #192, issue closed 2026-06-10).
+  It compiles against HEAD and touches the boot path, not these
+  scenarios' steps, but no run measured HEAD alone. Owner asked
+  (2026-12-16) whether to commit, stash or drop it.
+
+### Owner WIP committed (2026-12-16)
+
+- On the owner's instruction the uncommitted `runtime.rs` /
+  `cluster_control/store.rs` change was committed as `12d353b2` under a new
+  issue, GH #344 (#192 is closed). From here HEAD is the tree the tests
+  run on; the caveat above applies to runs 5–8 and the scenario and mutant
+  runs of 2026-12-15/16 only.
+- `runtime.rs` is no longer off-limits, which unblocks #109.
+
+### Step 6: #109 blocked on a missing component (2026-12-16)
+
+- Starting the fix found its prerequisite unbuilt: no `kiseki-keyserver`
+  (ADR-007), a per-node in-process key store that cannot be shared, and
+  no key delivery channel (`FetchMasterKey` sends no key material). Recorded
+  in the #109 escalation; owner asked how storage nodes are to obtain one
+  shared key.
+
+- **Owner decision (2026-12-16): #109 goes by option 1, building
+  ADR-007's `kiseki-keyserver`** (mTLS-only delivery to node
+  certificates, a binary in `kiseki-keymanager`, no migration, one
+  keyserver per test cluster). Phases in the #109 escalation.
+
+- **#109 phase 1 done (2026-12-16):** the key group's log is sealed at
+  rest per node, never snapshotted (an in-memory state machine plus log
+  purge would lose epochs, I-K21), forms and survives leader loss with
+  three members, and runs over mTLS only. Details and the two items owed
+  (CA-only admission, leader-only writes) are in the #109 escalation.
+  `make` green: Tier 1 2,735 + 120, smoke 251.
+- **#109 phase 2 done (2026-12-16):** `kiseki-keyserver` binary in
+  `kiseki-keymanager`, mTLS-only gRPC, tested as a process. `make` green:
+  Tier 1 2,739 + 120, smoke 251.
+- **#109 phase 3 done (2026-12-16):** ADR-007 amended (delivery over
+  mTLS to `fabric` certificates only; `keyserver` role on both ends of
+  the group's Raft; log sealing and no-snapshot written down). Role
+  checks in `kiseki-transport` `roles.rs`; two mutants killed. `make`
+  green: Tier 1 2,742 + 120, smoke 251.
+- **Owner decision (2026-12-16), #109 phase 4:** storage nodes use a
+  separate keyserver-client certificate (`KISEKI_KEYSERVER_*`, falling
+  back to the node TLS files); test clusters get one per node plus a real
+  keyserver, data plane unchanged.
+- **#109 phase 4 done (2026-12-16):** storage nodes fetch the master key
+  from the keyserver over mTLS and fail closed (not ready, 503 on data,
+  background retry); `[0x42; 32]` only behind
+  `KISEKI_DEV_INSECURE_MASTER_KEY=1`. New `@smoke` scenario, red first and
+  mutant-killed. Harnesses run one keyserver per cluster. `make` green:
+  Tier 1 2,745 + 120, smoke 252. Compose and operator docs are phase 5;
+  key rotation after boot is not handled. Details in the #109 escalation.
+- **#109 phase 5 done (2026-12-16):** compose runs three keyservers
+  (`docker-compose.keyserver.yml`), node healthchecks use `/health`,
+  operator docs updated. Found and fixed: Raft over TLS refused hostname
+  peers, so `docker-compose.3node-tls.yml` could never form a group.
+  Validated by a local three-keyserver run plus a real node and by
+  `docker compose config`; the compose stacks were **not run** (Docker
+  build has no package mirror here). `make` green: Tier 1 2,746 + 120,
+  smoke 252.
+- **Decision (2026-12-16): #109's owed items do not block phase 6.** The
+  constant is gone from production; what remains is availability after a
+  rotation and hygiene, filed as GH #358 (nodes do not pick up a rotated
+  key), #359 (keyserver response buffer not zeroized; followers do not
+  forward `RotateSystemKey`) and #360 (single-server BDD harness spawns
+  without PDEATHSIG). Shard-log Raft TLS stays with the transport
+  escalation; the Tier 3 compose run is step 0's.
+- **#109 phase 6 (2026-12-16), obligation rows:** I-K21 UNBUILT → WIRED
+  (key group restart, disk-loss restore and compaction tests; mutant
+  dropping `SnapshotPolicy::Never` killed). I-K6 stays UNBUILT, now
+  reachable rather than vacuous, against #358. I-T3 stays UNBUILT against
+  #332. I-K12 (family table) → PARTIAL (#359; its "unavailability blocks
+  all chunk writes" text contradicts the owner's keep-in-memory decision,
+  flagged for the analyst in the #109 escalation). No row became
+  ENFORCED, so no Lean changed and `make verify-lean` was not needed.
+
+### Step 0: Tier 2 run 9 (2026-12-16, `10c43b83`)
+
+- **Red, 383/387.** Slow units 17/17 and 3/3, smoke 252/252. Failed:
+  GH #99 (known); "Write latency within SLO"; "Tenant cert presented to
+  fabric port is rejected (I-Auth4)" (node-1 of the 3-node mTLS cluster
+  exited with status 1 before ready); "1-node cluster degenerates to
+  local-only (D-6)" (S3 not ready within 30 s).
+- I-Auth4 and D-6 passed in run 8 and pass alone now (2/2 each). This is
+  the first Tier 2 run with a keyserver per cluster, so the change is a
+  suspect, not cleared. The run kept no server logs; **cause not
+  checked**. Run 10 captures them (`KISEKI_HARNESS_LOG_DIR`).
+
+### Step 0: Tier 2 run 10 (2026-12-16, `741f630a`, logs in `target/test-tmp/run10/logs`)
+
+- **Red, 355/387.** Units, slow units and smoke all green. 31 of the 32
+  failures are two port collisions cascading through cached clusters:
+  `1-node mTLS` node-1 lost its reserved NFS port (`EADDRINUSE`) and
+  `3-node fast watermark` node-3 its S3 port; the 32nd is GH #99.
+- The reservation that handed out the NFS port skipped two ports already
+  bound, so something outside the reservation scheme binds in the
+  20000–32700 band. Holder **not identified**; filed as GH #361.
+- **The keyserver change is not implicated by the evidence**, though not
+  cleared: boot time to the NFS bind is unchanged from run 8 (median
+  5.3 s vs 5.2 s over 47 nodes, similar tail), and all 136 keyservers
+  listened on ephemeral ports outside the band. Run 9's I-Auth4 and D-6
+  failures had no logs; whether they were the same collision is unknown.
+- **Owner (2026-12-16):** the in-band holder is most likely a
+  kernel-locked zombie process on this machine from an earlier run,
+  unkillable without a reboot. Runs 9 and 10 are therefore not evidence
+  against the tree. Next Tier 2 evidence comes from CI (`bdd.yml`,
+  `workflow_dispatch`) or from this machine after a reboot. #361 stays
+  open for the harness hardening (pre-bound listeners, no cascade
+  through a cached cluster).
+- **Owner (2026-12-16):** push the branch and dispatch `bdd.yml` on it.
+  Pushed `parity/phase-24`; run 49795900420.
+
+### Step 0: Tier 2 run 11 on CI (2026-12-16, `fb2e78e6`, run 49795900420)
+
+- **Red, two failures, neither a test of the change:**
+  - BDD **386/387**. **GH #99 passed.** Failed: "No plaintext reaches a
+    device (I-K1)": the step's own server exited with status 1 before
+    ready, stderr tail empty, so no cause is recorded. It passed in local
+    runs 9 and 10. Status 1 is what a listener bind failure gives (#361),
+    but that is not shown.
+  - Slow units 16/17: `fsync_isolation::shared_database_amortisation_
+    under_concurrent_writers` refused to judge: "one durable append
+    measured 0.133 ms — below the 0.200 ms floor, so this host has no
+    real device barrier". A property of the CI runner, not of the code;
+    the probe fails rather than skips there.
+- Not a green run. The single-server harness keeps no stderr on CI, so a
+  repeat would again be undiagnosable.
+- **Why it was undiagnosable (2026-12-16).** The run's artifact holds 208
+  `single-s3-*.log` files, every one empty. The server logs through
+  `tracing` to stdout, which the harness sent to `/dev/null`; with
+  `KISEKI_HARNESS_LOG_DIR` set, stderr went to the file and the early-exit
+  tail read an empty pipe. Fixed in `83762984`: both streams go to the
+  file and the error names it. Verified locally: the file now holds the
+  server's log lines.
+- **Run 12 dispatched** (2026-12-16, `83762984`, run 49843634859), the
+  first Tier 2 run with #332 phases 4-6. Slow units: 16/17, the same
+  `fsync_isolation::shared_database_amortisation_under_concurrent_writers`
+  refusal as run 11 (0.088 ms against the 0.200 ms floor). Two CI runs
+  out of two: GitHub's runners have no device barrier, so this probe
+  cannot pass there. **Settled (2026-12-16, `702d3f68`):** it is a perf
+  probe that asserts no bound, so it now follows the existing `measure_`
+  convention (hand-run, excluded from every CI lane) as
+  `measure_shared_database_amortisation_under_concurrent_writers`. It
+  keeps its floor check, so a hand run on a host without a barrier still
+  refuses to judge.
+- **Run 12 BDD: 357/388, red.**
+  - **29 of the 31 failures are one event.** The `1-node mTLS` cluster's
+    node lost a port race at boot (`NFS bind 127.0.0.1:29005: Address
+    already in use`, #361). The harness does not retry a singleton that
+    failed to boot, so all 28 later scenarios that use it failed.
+  - The other two:
+    - a 20-node cluster whose node-4 never answered `/health` within 60 s;
+    - "no control-plane leader" on the 6-node EC fan-out read.
+    Both are in the known environment-flaky classes.
+  - Passed: the `@lemma:I-K4`, I-K1 and I-K2 scenarios, the #109 keyless
+    scenario, and the GH #99 6-shard election. I-K1 had failed run 11.
+  - **No #332 regression is visible, but this is not a green run.** #361
+    is now the largest single obstacle to step 0: one bind race costs 29
+    scenarios.
+- **Run 13: green** (2026-12-16, `9114d5f0`, run 49867114310), the first
+  green Tier 2 run of step 0. Dispatched with owner approval after the
+  #366 and #361 fixes.
+  - BDD: 390/390 scenarios, 3,007/3,007 steps. The log holds no failed
+    step at all, so no `@flaky` retry fired.
+  - Slow units: 16/16 (workspace) and 3/3 (`kiseki-chunk-cluster`); the
+    fsync probe is no longer in the lane.
+  - **Step 0 needs two more green Tier 2 runs and one Tier 3.** One green
+    run does not show the environment-flaky classes (the 20-node `/health`
+    timeout, "no control-plane leader") are gone; they did not occur here.
+  - Drift, not reconciled: `specs/fidelity/INDEX.md` and the root
+    `CLAUDE.md` say the runner executes 370 scenarios; this run executed
+    390 (run 12: 388). Scenarios were added since the 370 was derived.
+- **Run 14: red, 392/393** (2026-12-16, `79e886a4`, run 49876829516).
+  Slow units green. The one failure: "SplitShard succeeds when the source
+  shard's leader does not lead the control plane", step "the bootstrap
+  shard's leadership is moved off the control-plane leader" panicked with
+  "no control-plane leader". Root cause: a harness race. The step read
+  node-1's control-plane leader once, right after acquiring the cluster,
+  and panicked if node-1 did not know it yet; the loop after it already
+  waited. Fixed by waiting up to 30 s for node-1 to report both leaders.
+  The scenario passes locally after the fix; the race cannot be forced on
+  demand, so run 14 is the red evidence. Run 12's "no control-plane
+  leader" was a different source (the server's control-plane submit,
+  `storage_admin.rs`, which retries to a deadline) and is not addressed
+  by this.
+  **Step 0 restarts its count: run 13 green, run 14 red.** Three consecutive
+  green runs are still owed, starting with run 15.
+- **Run 15: green, 393/393** (`c55e1baa`, run 49884213812). Run 16 is
+  49889733949 at `41bb343d` (Raft mTLS).
+- **Tier 3 attempted, not run** (2026-12-16, `make e2e` at `7de5e575`): the
+  server image build failed at `apt-get update`, "Unable to connect to
+  deb.debian.org:80" from inside the build container. A network limit of
+  the session's environment, not a code result; no test ran. Owed: a run
+  from an environment with network access.
+- **Tier 3, second attempt** (2026-12-16): still no test result. With the
+  image built on the host network (Docker's bridge has no outbound route
+  on this host), the single-node stack came up and served `/health` 200
+  with the keyserver's master key. Four harness defects stand between it
+  and a run: the `/dev/tcp` healthchecks ran under dash and could never
+  pass (fixed: `bash -c`); `make e2e` tears down without `-v`, so an old
+  volume's pre-per-shard Raft log is refused at start (correctly); the
+  fixtures run their own `docker compose up` and `docker build`, which need
+  the bridge network; `.venv/bin/pytest`'s interpreter path is stale.
+- **Tier 3 run (2026-12-16, `make e2e` at `1aee5b52` plus the Makefile
+  fix): red, 34 passed, 1 failed, 3 skipped, 1 xpassed** (79 collected, 40
+  deselected by `-m e2e`). The failure: `test_perf_nfs41_seq_write`, where
+  `mount.nfs4` answered "Protocol not supported" and the client then hung
+  past its 180 s budget. The same NFSv4.1 mount passed in three other tests
+  in the run (`nfs41_seq_read`, `nfs41_basic_mount_and_read`,
+  `pnfs_plaintext_fallback`). Not diagnosed; one run is not enough to
+  call it a flake. Host fix that made the run possible: the LAN resolver
+  answers `0.0.0.0` for some CDN A records, so Docker got IPv6
+  (`/etc/docker/daemon.json`, owner). Makefile: `down -v` (a kept
+  volume's old Raft layout is refused at start) and pytest via the venv's
+  Python.
+- **Tier 3 re-run: same result, 34 passed, 1 failed.**
+  `test_perf_nfs41_seq_write` failed again, 2 of 2, so it is deterministic,
+  not a flake: GH #375, recorded and left open. Step 0 asks for the Tier 3
+  result recorded, not green, so it does not block the merge. Tier 2 run 16: green,
+  394/394 at `41bb343d`. Run 17 is 49901933282 at `4359f078`.
+- **Run 17: green, 394/394** (`4359f078`, run 49901933282). **Step 0 exit
+  met:** runs 15, 16 and 17 are three consecutive green Tier 2 runs, and
+  the Tier 3 result is recorded (34 passed, 1 failed, #375).
+
+### Step 6: #358 scoped (2026-12-16)
+
+I-K6: "rotation does not lose access to data encrypted under prior keys
+until explicit cutover". Checked against the code:
+
+- **What is wrong.**
+  - A node fetches only the current epoch, once.
+  - The gateway opens every chunk with that one key, whatever the
+    envelope's `system_epoch`.
+  - The delta codec refuses any other epoch.
+  - So a node that restarts after a rotation loses every older chunk and
+    payload. A node that does not restart never takes the new epoch.
+- **What already exists.**
+  - The keyserver's `CurrentEpoch` lists the retained epochs, and
+    `FetchMasterKey` takes an epoch.
+  - `SigningKeys::rotate` keeps a grace window; it has no caller.
+  - `PnfsLayoutManager::rotate_mac_key` recalls layouts, by design.
+- **The fix.**
+  - A master-key ring (current epoch plus every retained epoch) replaces
+    the gateway's single-key slot.
+  - Seal uses the current key. Open selects the key by the envelope's
+    epoch; an epoch the node does not hold is a retriable
+    `ServiceUnavailable`, never an AEAD failure.
+  - At boot the node fetches every retained epoch.
+  - A poller (`KISEKI_MASTER_KEY_POLL_SECS`, default 30) mirrors the
+    keyserver's list: it adds new epochs, promotes the current one, and
+    drops epochs the keyserver has dropped (explicit cutover).
+  - On promotion: the gateway and codec use the new key,
+    `SigningKeys::rotate` runs, and the pNFS MAC rotates.
+- **Tests first.**
+  - Gateway and codec units: a chunk or payload sealed under epoch 1 opens
+    after rotation to 2 while 1 is retained, and is refused as
+    unavailable when it is not.
+  - A BDD scenario on a running node: write, rotate on the keyserver,
+    write again, read both, restart, read both.
+- **Split off (implementer decision):** re-encrypting chunks under the new
+  epoch (`rewrap_worker`, Rev 1 only, no production caller). I-K6 needs
+  access to be kept, not re-encryption. Filed as #365.
+
+### Step 6: #358 done locally; I-K6 UNBUILT → WIRED (2026-12-16)
+
+- Built as scoped above (`1afc7d31`).
+- **Checks:**
+  - `make` green: 2,801 + 120 tests, 252 smoke scenarios.
+  - The gateway rotation tests were red before the change. Their mutant
+    (open with the current key only) is killed.
+  - `@lemma:I-K6` passes. `verification/mutants/I-K6.patch` (boot
+    fetches only the current epoch) is killed by `run-mutant.sh`.
+  - A watch that never ticks is killed, run by hand.
+- **The first version of the scenario let the boot mutant survive.** After
+  a restart the watch fetched the missing epoch within a second, which
+  hid the boot regression. The restart now turns the epoch checks off, so
+  what the node holds is what boot fetched.
+- **Found: #366.** On a single node an S3 object is 404 after any clean
+  restart. The same happens on a server built before #332 (`a219c1dd`),
+  so #332 did not cause it. The I-K6 scenario therefore checks the restart
+  half through the `kiseki_master_key_*` gauges, not by reading old data.
+- **Found: no operator path to a real rotation.** `kiseki-admin keys
+  rotate` rotates the node's in-process key store, which seals nothing.
+  The keyserver's `RotateSystemKey` admits only the `keyserver` role.
+  Recorded in `docs/admin/key-management.md`; filed as #367.
+- **Still owed:**
+  - retiring an epoch (#365);
+  - ~~the issue's multi-node test~~, done 2026-12-16: see the next entry.
+
+### Step 6: #366 fixed, three single-node durability defects (2026-12-16)
+
+#366 was a clause (D) failure: an acknowledged S3 object on a single node
+was lost across a clean restart. It was three defects on the single-node
+path, each hidden behind the one before it.
+
+1. **No hydrator on a single node.** The S3 gateway acks with the
+   composition row in the volatile overlay, and only the hydrator makes
+   it durable. `runtime.rs` spawned the hydrator registry and its boot
+   rebuild only when fabric peers were configured, so a single node never
+   materialised an acked object. Every object was 404 after a restart.
+   The registry now runs on every node.
+2. **Inline payloads dropped.** With the decrypt cache on, an inline-size
+   PUT's ciphertext lives only in the cache and in the append request's
+   `inline_payloads`. The Raft store writes those on apply.
+   `PersistentShardStore` used the trait default of
+   `append_chunk_and_delta`, which forwards only the delta, so a small
+   object had no durable copy at all. It now writes them to the small-object
+   store, keyed by chunk id, before the delta (`with_inline_payload_store`).
+3. **Chunk refs dropped.** `PersistedDelta` had no `chunk_refs` field;
+   reload rebuilt every delta with none. A Create the hydrator had not
+   applied before shutdown replayed as an object of the right size with
+   no chunks, and read back as 200 with an empty body. It was intermittent:
+   it depended on whether the hydrator's poll beat the SIGTERM. Since #332
+   each ref also carries the wrapped object secret, so a lost ref is an
+   unreadable object either way. The field changes the postcard layout; a
+   store written before it fails to open, which is #332's cutover rule.
+
+Checks run:
+- New scenario `persistence.feature`, "An acknowledged S3 object survives
+  a clean server restart": an inline-size and a 4 MiB object.
+  - Red before fix 1 (404).
+  - After fixes 1 and 2: red 4 of 6 runs (0-byte body).
+  - After fix 3: green 6 of 6.
+- I-K6's scenario reads both objects after its restart again. After fixes
+  1 and 2 it was red 1 of 7 runs (the same 0-byte read); after fix 3,
+  green 2 of 2.
+- Unit tests in `persistent_store.rs`:
+  - `chunk_refs_survive_restart` was red before fix 3 (`left: []`);
+  - `inline_payloads_are_written_before_the_delta` fails against a
+    mutant that skips the write.
+- `kiseki-log`: 280 tests pass.
+- `make` green: 2,803 + 120 tests, 252 smoke scenarios, every gate OK.
+- Tier 2 not run.
+
+Not established: whether the multi-node path loses anything the same way.
+Its Raft log stores whole commands, so (3) should not apply there; that
+was not tested.
+
+### Step 6: #358's cross-node test (2026-12-16)
+
+New scenario in `key-management.feature`, tagged `@lemma:I-K6`: "Every
+node takes a master-key rotation and opens what another node sealed". It
+runs on a dedicated 3-node cluster (`acquire_cluster_3_epoch_watch`,
+epoch checks every second), because it rotates the cluster's keyserver.
+- The shard leader stores one object, the keyserver rotates, and every
+  node must reach the new epoch holding 2 epochs within 10 s.
+- The leader then stores a chunk-size and an inline-size object.
+- Both other nodes must read all three objects intact within 20 s: the
+  chunk through the fabric, the inline envelope through the Raft apply,
+  and the names through each follower's hydrator.
+
+Checks run:
+- Green (11/11 steps), twice.
+- A mutant in which `master_key_for` ignores the envelope's epoch and
+  opens with the current key was killed: "node-2 cannot read
+  cross-before sealed by node-1: Ok(500)".
+- `verification/mutants/I-K6.patch` (boot keeps only the current epoch)
+  does not bear on this scenario, which has no restart; the single-node
+  scenario still kills it.
+
+Not run: a delta *authored* on a follower. Writes go through the shard
+leader, so "a delta written on B hydrates on A" is covered with B as the
+leader only.
+
+### Step 6: #339, revocation and failing closed on the rustls listeners (2026-12-16)
+
+The issue's claims were re-checked against the code first: `KISEKI_CRL_PATH`
+was parsed and never read; S3 and NFS built their TLS config with
+`.ok()?`, so any failure meant plaintext; the fabric TCP-framed listener
+logged "TLS build failed, falling back to plaintext".
+
+Fix: one helper, `runtime.rs::listener_tls`, for the S3, NFS (and pNFS DS,
+which shares NFS's config) and fabric TCP-framed listeners. It reads the CA,
+certificate, key and CRL and builds the config with
+`server_config_with_crl`. Any failure is an error that stops the node; it
+returns `None` only when TLS is not configured.
+
+Checks run:
+- Two new `@lemma:I-Auth1` scenarios in `authentication.feature`:
+  - a node given an unreadable CRL path does not start, and the same
+    certificates without the path do (the control);
+  - the S3 listener refuses a client certificate the CRL revokes and
+    answers an unrevoked one (a raw TLS session, so the TLS 1.3
+    post-handshake refusal is seen).
+- Both were red before the fix ("started anyway"; the revoked client got
+  `HTTP/1.1 404`) and are green after, twice, with no harness log dir.
+- A mutant building the config without the CRL was killed by the second
+  scenario.
+- The first version of the first scenario asserted that the error named
+  the CRL. That text exists only when `KISEKI_HARNESS_LOG_DIR` is set, so
+  it would have failed under `make`; replaced by the control boot.
+
+Not covered:
+- Per-listener fallback mutants: S3 alone falling back to plaintext would
+  survive the start-up scenario, because the fabric listener still stops
+  the node.
+- NFS over TLS and the fabric TCP-framed listener have no revocation
+  scenario of their own.
+- Still open in #339: the CRL on the data-path and advisory gRPC listeners
+  (tonic's `ServerTlsConfig` takes no CRL); TLS on the Raft listener and
+  the advisory TCP stream; TLS on the native TCP-framed binding, which by
+  reading refuses plaintext when TLS is configured and has no TLS, so it
+  serves nothing.
+- The CRL is read once at start-up.
+
+I-Auth1 stays UNBUILT. Docs updated: `docs/admin/configuration.md`,
+`deployment.md`, `key-management.md`, `docs/operations/troubleshooting.md`,
+`docs/README.md`.
+
+### Step 7: state machines captured (2026-12-16)
+
+Two read-only passes read every Raft apply function and every lifecycle
+transition site. Specs (`data-models/`): `ShardState` gains `Merging` and
+`Retiring` plus its transition table; new `LogCommandSet`, `NodeState`,
+`HydratorState`, `MultipartState`, `ViewState`; transitions on
+`DeviceState`, `AdvisoryState`, `AccessRequestStatus`,
+`FederationStatus`. `api-contracts.md` gains the key and control-plane
+command sets. Docs: `raft.md` "What ships", `cluster-management.md`
+merge, device and node notes. Disagreements:
+`specs/escalations/2026-12-16-state-machines-spec-and-code-disagree.md`;
+code defects #373, #374. Not checked: the docs pages beyond these two.
+
+### Step 6 closed (2026-12-16, owner re-scope)
+
+Built in step 6: #332, #358, #366, #361 (harness), #339 in part (CRL on
+every storage-node TLS listener, fail-closed TLS, Raft mTLS), the I-CP6
+ADR and model amendments. Left UNBUILT, each with its issue:
+
+| Item | Issue |
+|---|---|
+| ADR-040 §D6.2 shard base transfer (design decided: hydrator pull, wipe-and-refuse; Lean model done; scaffolding in `git stash`) | #370 |
+| Advisory-stream TLS, native TCP-framed TLS, keyserver gRPC CRL | #339 |
+| Fallback-path namespace stall after a follower restart | #371 |
+| Shard restart after a Raft log purge (suspected) | #372 |
+| I-NG29 binding selection (no RDMA binding exists) | #369 |
+| D1 treatment of shredded tenants' deltas; `Undecryptable` advancing (analyst) | #368 |
+
+Next: step 0 (two more green Tier 2 runs, one Tier 3), then step 7.
+
+### Step 6: Raft is mTLS (2026-12-16, #339)
+
+With TLS configured, the storage node installs one Raft TLS config at
+start (`runtime.rs::install_raft_tls` → `kiseki-raft::install_cluster_tls`).
+Every Raft client and the listener use it unless given their own (the
+keyserver keeps its role). Both halves require `spiffe://cluster/fabric/<id>`
+and the server applies the CRL. Checks: new scenario "The Raft port speaks
+only mTLS with storage-node certificates", red before (plaintext port: no
+handshake), green after; mutant without the role check killed;
+authentication 4/4, key-management 12/12, native-gateway 29/29,
+pnfs-rfc8435 32/32, multi-node-raft 55/55.
+
+### Step 6: the hydrator model follows I-CP6 and gains the base install (2026-12-16, Lean)
+
+`verification/protocols/HydratorCompactionGap.lean`:
+- `permanentSkips` is replaced by `stalled`. A transient error raises it
+  once the retry budget is spent and never moves the state
+  (`transient_error_alarms_and_never_advances`, replacing
+  `transient_retry_bounded_and_promotes`). A committed batch clears it.
+- New poll result `baseInstalled p base` (ADR-040 §D6.2, owner D1/D3): a
+  halted shard installs a base that does not regress it, which clears the
+  halt (`base_install_clears_halt`, C5 for this module); a base behind
+  the shard is ignored (`base_install_never_regresses`); an unhalted
+  shard ignores installs.
+- `BridgeHydratorCompactionGap`: `Honest` requires a pulled base to be
+  the replay of a log prefix, and `step_preserves_consistent` covers the
+  install. So `hydrator_store_I_X3` and `hydrator_views_I_V2` now hold
+  for traces that contain installs.
+
+Figures: `REPLAY_DECLS` 146 entries (81 protocol, 11 theorem, 54 bridge);
+claimed coverage 155 of 218 (`I-CP6` claimed again); attribution 169
+claims supported, 0 unsupported. The INDEX's `grep ^theorem` figure was
+515 and is 550; it had drifted before this change. Updated in `CLAUDE.md`,
+INDEX, `verification/README.md` and `formal-verification.md`.
+
+### Step 6: #339, the gRPC listeners check the CRL (2026-12-16)
+
+tonic's `ServerTlsConfig` takes no CRL, so the data-path and advisory
+gRPC listeners now accept TLS themselves: `kiseki-server/src/grpc_tls.rs`
+runs a `tokio_rustls` acceptor over the config `listener_tls` builds (with
+the CRL, ALPN `h2`, handshakes on their own tasks, a 10 s handshake
+timeout, `TCP_NODELAY`) and feeds `serve_with_incoming_shutdown`. tonic
+implements `Connected` for that stream, so handlers still get
+`TlsConnectInfo<TcpConnectInfo>` and the peer certificates.
+
+Checks run:
+- The revocation scenario now probes S3, data-path gRPC and advisory gRPC
+  (HTTP/2 preface plus SETTINGS under ALPN `h2`). Red before: the data-path
+  gRPC listener answered the revoked certificate. Green after, 17/17 steps.
+- The features that use the shared mTLS clusters, with slow scenarios:
+  authentication 3/3, native-gateway 29/29 (its SAN interceptor reads the
+  peer certificate), pnfs-rfc8435 32/32, multi-node-raft 55/55.
+- Mutant: the acceptor built from a config without the CRL. Killed (the
+  data-path gRPC step failed; S3 still refused).
+
+Still open in #339: TLS on the Raft listener and the advisory TCP stream,
+TLS on the native TCP-framed binding, and the CRL on the keyserver's gRPC
+listener. I-Auth1 stays UNBUILT.
+
+### Step 6: #368, ADR-040 follows I-CP6 (2026-12-16)
+
+ADR-040 rev 5 amends §D5.1 and the I-CP6 restatement: past the transient
+retry budget the hydrator alarms and keeps retrying; it no longer advances
+past the delta. The metric table drops `exhausted_retries`, and the unused
+constant for that label is removed from `kiseki-composition`. Checks:
+`adr-mirror` and `adr-impl-refs` OK; `kiseki-composition` 133 tests pass.
+
+Owed, and not mine to settle: the audited operator action for a
+dependency that never arrives (architect) and whether that delta becomes
+D1's identity case (analyst). Until then such a delta stalls its shard's
+hydrator. #368 and the escalation stay open for these.
+
+### Step 6: #369, I-NG29 holds only vacuously (2026-12-16)
+
+Checked in code, nothing run. No RDMA native binding exists on either side:
+- the server logs "ibverbs native binding probed but listener not yet
+  implemented (ADR-042 phase 9)", and the same for libfabric (phase 10),
+  and spawns no listener (`runtime.rs`);
+- the client's connection pool returns `UnsupportedBinding` for both
+  (`kiseki-client/src/native/connection_pool.rs`), pinned by the unit test
+  `unsupported_binding_returns_error_without_caching`;
+- `kiseki_client::transport_select::TransportSelector` picks by latency
+  alone and has no production caller.
+
+So no RDMA binding carries tenant data, sealed or plaintext, and I-NG29
+holds because there is nothing for it to constrain. The owed work moves
+with ADR-042 phases 9 and 10: binding selection must take the crypto
+boundary as an input, and a ServerOnly namespace with RDMA available must
+read over an encrypted binding (or be refused), with a test and a mutant.
+#369 stays open as that gate.
+
+### Owner direction, 2026-12-16 (evening)
+
+- **Re-scoped (owner, later the same evening).** Step 6 had grown into
+  open-ended feature work while the obligation table barely moved (45
+  lemmas: 28 UNBUILT, 16 WIRED, 1 ENFORCED). Decision: build Raft mTLS
+  (the Raft listener has no TLS, so revocation elsewhere protects doors
+  next to an open one), then stop building. Everything else left in step 6
+  (§D6.2, the keyserver CRL, advisory-stream and native TCP-framed TLS,
+  #371, #372) is marked UNBUILT with its issue, which the plan's own exit
+  allows. Then step 7 and the merge. The §D6.2 red-scenario scaffolding is
+  in `git stash`, never run.
+- **The whole Phase 24 plan (steps 0-7) lands before the next release.**
+  Nothing in it is deferred past the release, including the §D6.2 base
+  transfer, #371 and the rest of #339.
+- **§D6.2 is built in this phase.** Step 6 already lists the ADR-040
+  §D6.2 base transfer (#370); the question put to the owner (stop pruning
+  or accept the violation) was only about the interim, and is withdrawn.
+  A read-only scoping of what exists and what is missing is delegated.
+- **The permanent hydrator stall is investigated before any operator
+  action is designed** (#368): can an acknowledged delta's dependency
+  never arrive, in the model or only through a defect? Delegated, read-only.
+- Tier 2 runs 14 and 15, status comments on the step 6 issues, and the
+  rest of #339 (gRPC CRL, Raft TLS) were approved.
+- `bdd.yml` has `concurrency: slow-<ref>` with `cancel-in-progress`, so
+  two dispatches on one ref cancel the first: 49876805575 was cancelled
+  that way. **Run 14 is 49876829516** (`79e886a4`); run 15 is dispatched
+  only after it finishes.
+- **Stall investigated (#368).** In the model no dependency fails to
+  arrive; `apply` has no precondition. In code, the permanent case is a
+  defect: a namespace registered on the gateway's fallback path (provisioner
+  failed) lives only in memory and is lost on a follower restart. Filed as
+  **#371** (step 6). So no D1 change and no operator skip for namespaces.
+  For permanent tenant-key loss (F7) the operator action is the existing
+  audited crypto-shred. Open for the analyst: D1's treatment of a shredded
+  tenant's deltas, and `Undecryptable` advancing (both recorded in the
+  escalation).
+
+### Step 6: §D6.2 scoped (2026-12-16, delegated read, partly re-checked)
+
+**Not built, and pruning runs.** The leader's watermark round prunes every
+5 s by default (`raft_shard_store.rs:1329`, re-checked). `ShardSnapshot`
+carries deltas and watermarks but no composition base (`state_machine.rs:157`,
+re-checked). `CompositionStorage` has no export or install of a per-shard
+base, and no way to select one shard's rows: `Composition.shard_id` is the
+namespace's shard, not the log shard that wrote the row.
+
+What actually breaks:
+- **A lagging voter is safe.** The boundary is the minimum over every
+  voter's reported position, and a round with a silent voter is skipped.
+- **A newly joined replica cannot happen in production.** `add_learner` and
+  `change_membership` have no production caller (re-checked: only the trait
+  and tests).
+- **The reachable failure is a node that lost its composition store**
+  (disk loss, the §D6.3 wipe SOP, CompositionMeta on its own tier). Its
+  hydrator starts at 0, sees a gap, and halts. Nothing clears the halt. The
+  node answers 503 and freezes pruning for the shard. No scenario covers it.
+- **Suspected, inferred only:** a node restarted after openraft purged its
+  Raft log may fail to start the shard, because the in-memory state machine
+  has no snapshot to offer (`get_current_snapshot` returns `None`; openraft
+  then refuses to re-apply). Filed as #372 with a red test owed.
+
+Build plan (about 1,900 lines, 8-9 commits):
+1. Red scenario: a replica whose composition store is wiped after pruning
+   rebuilds it. It must assert pruning happened (boundary > 1), or it
+   passes vacuously.
+2. Per-shard row attribution in the composition store.
+3. `export_shard_base` / `install_shard_base`, one atomic batch.
+4. Hydrator re-seed after an install.
+5. Transport (depends on decision D1 below).
+6. Gap evidence triggers the re-bootstrap; 503 meanwhile (I-CP5b).
+7. Green; add the Raft-purge restart case.
+8. `cluster_chunk_state` and `pending_chunk_decrements` in the snapshot
+   (#220/#241).
+9. Docs and records.
+
+**Owner decisions needed:**
+- **D1, trigger and channel.** ADR-040 §D6.2 ties the install to the Raft
+  snapshot commit. That never fires for the reachable failure (Raft intact,
+  composition store lost), while `theorem.md` C5 requires recovery for any
+  consumer behind `b`. So the ADR is narrower than the spec. Options:
+  in-snapshot (the ADR's letter, capped by the 128 MiB single frame, #220),
+  or a hydrator-triggered paged pull over the Raft aux channel (covers C5;
+  the ADR's atomicity sentence is amended to "atomic with the hydrator's
+  `last_applied`").
+- **D4, schema.** Per-shard attribution changes the store's layout. Under the
+  #332 no-migration rule, existing rows are wiped and refused?
+- **Decided (owner, 2026-12-16): D1 = hydrator pull.** A halted hydrator
+  that sees a gap pulls its shard's base, paged, from a caught-up voter
+  over the Raft aux channel. ADR-040 gets an amendment (the earlier ADR
+  is amended, not replaced): the install is atomic with the hydrator's
+  `last_applied`, not with the Raft snapshot commit, because C5 is the
+  spec and the snapshot path never fires for the reachable failure.
+  **D4 = wipe and refuse**, the #332 rule: a composition store in the old
+  layout is refused at open.
+- **Lean consequences (checked 2026-12-16, owner asked).** The theorem does
+  not change: `I_L4` requires only `transferable = true` of the base, so
+  the channel is invisible to it. The protocol module
+  `verification/protocols/HydratorCompactionGap.lean` does change:
+  - its `transientError` branch still follows the pre-G35c text
+    ("promotes to permanent skip and resets the counter"). It never moved
+    `lastAppliedSeq`, so no proof was wrong, but the model is not I-CP6 as
+    amended. It is updated to retry and alarm;
+  - it says a halted shard "remains halted until operator rebuild". D1 adds
+    a base-install transition. It is modelled and proven before the code
+    (installing an honest base `(κ_p, p)` keeps `Consistent` and clears
+    the halt, which is C5 for this module), and the
+    `BridgeHydratorCompactionGap` bridge is extended to it.
+  - If the analyst decides D1's treatment of a shredded tenant's deltas
+    (escalation, #368), `TheoremModel`'s `apply`/`α_cs` changes too.
+    Not decided.
+- Smaller, decided by the implementer unless the owner objects: ship
+  `(κ_p, p)` with `p ≥ b`, which equals `κ_b` under (T)'s compaction line;
+  install only on gap evidence and never regress; inline payloads below `b`
+  come from chunk repair (to be checked).
+
+### Step 0: #361's in-band port holder identified (2026-12-16)
+
+#361 left the in-band port holder unidentified. It is the server itself.
+`kiseki-server` binds its TCP-framed fabric listener on
+`0.0.0.0:(data_port + 50)` (`runtime.rs`, `fabric_tcp_port_offset`). That
+port lies in the harness's reservation band (20000–32700) but no
+reservation covered it. The monotonic cursor moves 7 ports per
+reservation, so it reaches a node's `data_port + 50` about seven
+reservations later:
+- if that node has already bound it, the probe skips it (#361's skipped
+  23141 and 23142);
+- if the node is still booting, the probe finds it free and hands it to
+  another node's listener, and whichever binds second exits with
+  `EADDRINUSE`.
+
+The issue's check "no derived listener port (`port() + n`)" missed this
+because the offset is added to a `u16`, not to `port()`. Run 12's failed
+NFS port 29005 fits as 28955 + 50, but the CI log shows output only for
+failing nodes, so no log confirms that a node held 28955.
+
+Fix (test-side; the server is unchanged):
+- `PortReservation` moved to `tests/steps/ports.rs` (dependency-free).
+- It now holds the data port's fabric port as an 8th listener, and never
+  hands out any port that is a node's fabric port.
+- New test target `tests/ports.rs`, run in Tier 1 (`make test-fast` and
+  `ci.yml`'s acceptance step). The first two tests were red against the
+  old allocator ("port 30118 is node 30068's fabric listener and was also
+  handed out"; the fabric port was not held), and pass now.
+
+The first version of the fix made things worse, and a second defect
+surfaced: two `make` runs each failed one smoke scenario, after 31 clean
+`make` logs. With harness logs on, 5 or 6 of 50 single-node servers died
+on their data-port bind (`server error error=transport error`); with the
+fix disabled, 0 of 50. The cause: each reservation started 7 ports past
+the previous one's *start* (`fetch_add(7)`), so a reservation that skipped
+a port spanned 8 and the next one began on its last port, which was
+released but not yet bound (single-node servers bind their data port about
+6 s after release). Skipping fabric ports made every reservation skip one.
+The old allocator had the same flaw whenever a probe hit a busy port. The
+cursor now resumes where the previous reservation ended, under a lock.
+`released_reservations_never_share_a_port` was red against the
+fixed-stride cursor ("port 24744 handed out to reservation 3 and again
+to 4") and passes now.
+
+Measured after both fixes:
+- Tier 1 BDD: 252/252, and 0 of 51 servers died or failed a bind.
+- `multi-node-raft.feature` with slow tests: 55/55. The only
+  `EADDRINUSE` lines are the fixed advisory-stream (9102) and native
+  TCP (9103) ports every node tries, which are outside the band and not
+  fatal (noted in #361).
+
+Not done: the issue's second owed item. A singleton cluster that fails to
+boot is still not retried, so one failure still fails every scenario on
+it. Tier 2 has not run on this fix.
+
+### Step 6: #332 scoped; prerequisites unbuilt (2026-12-16)
+
+ADR-003 Rev 2, ADR-044 rev 3 and ADR-028 settle the design. Reading the
+code found that #332 rests on parts that do not exist:
+- **No tenant KEK on the data path.** The gateway holds none;
+  `TenantKmsProvider` has no production caller (#346). ADR-028 §6 puts
+  Internal-mode tenant KEKs in a Raft group **separate** from the system
+  master keys, an independent compromise domain. No such store exists.
+- **No tenant root** (ADR-044 rev 3, #110): the dedup key still derives
+  from the system master key (`tenant_dedup_key` in `runtime.rs`).
+- **Chunk references carry no secret.** `Composition.chunks` is
+  `Vec<ChunkId>`; the wrapped secret must travel through deltas, Raft,
+  the hydrator, ADR-040's composition store, views and readers.
+- **Delta payloads are not encrypted.** `DeltaPayload.ciphertext` holds
+  plaintext encodings (`encode_composition_create_payload`), so I-K3 is
+  unbuilt as well.
+Owner asked how tenant KEKs reach the data path and what #332 includes.
+- **Owner decision (2026-12-16):** tenant KEKs in a second Raft group in
+  `kiseki-keyserver` (ADR-028 §6 amended: not an independent compromise
+  domain; external providers are), chunks and deltas in one programme, no
+  migration. Six phases in the #332 escalation.
+- **#332 phases 1-3 implemented (2026-12-16):** tenant key group (`5b7ef939`), Rev 2 derivation and object-secret wrap (`6dafa138`, `ed27b8d6`), `ChunkRef` carrying the wrapped secret (phase 3). Records in the #332 escalation.
+- **Owner decision (2026-12-16): phases 3-5 land as one unit.** Until phase 5 the writers store chunk references without a secret and nothing refuses them. Deferred inside this set only: no merge to `main`, and no Tier 2 run counted as #332 evidence, until phase 5 refuses a missing secret on write and read.
+- **Phase 5 done (2026-12-16); the 3-5 deferral is closed.** Delta payloads are sealed by every server writer (`SealedLog`, plus `SealedForwarder` for follower-to-leader forwards) and opened by every hydrator. Chunks are sealed under Rev 2 with the wrapped secret on each `ChunkRef`. Tenant keys come from the keyserver through a cache bounded by I-K15. A missing secret, an unsealed payload or a missing key source is refused. Details, findings and the open items (decrypt-cache window, rewrap worker, cross-tenant opt-in) are in `specs/escalations/2026-12-15-tenant-kek-wraps-no-secret.md`. Phase 6 (harness, scenario, obligation rows, Tier 2) remains before merge.
+- **Phase 6 local work done (2026-12-16); Tier 2 not run.** Local checks:
+  - `make` green: 2,791 + 120 tests, 252 smoke scenarios.
+  - The new `@lemma:I-K4` scenario passed alone.
+  - `verification/run-mutant.sh` killed I-K1, I-K2 and I-K4, each by its lemma's own assertion.
+
+  What landed:
+  - **Decrypt cache.** Plaintext entries expire with their tenant key entry, closing the shred window.
+  - **`@lemma:I-K4` scenario.** A running node whose keyserver is gone keeps its master key, yet refuses a GET once its tenant keys expire.
+  - **Obligation rows.**
+    - I-K4 UNBUILT → WIRED.
+    - I-K1 and I-K2: their mutants had mutated `seal_envelope`, which the gateway no longer calls, so they would have survived nothing. Rewritten against `seal_object` and re-run.
+    - `I-K4.patch` is now the gateway Rev 1 revert, which the scenario kills; the derivation mutant moved to `I-K4-derivation.patch`.
+    - I-K10's single-tenant caveat is gone.
+    - I-K3's family row carries its evidence.
+    - I-T3 stays UNBUILT against **#364**: one process holds every tenant's KEK. That needs an architect decision.
+  - **New issue #363.** `kiseki-admin keys shred` never reaches `ShredTenantKeys`.
+  - **Docs.** `docs/admin/key-management.md` and `docs/api/environment.md` updated.
+
+  Before merge: a Tier 2 run (push plus `bdd.yml` dispatch, owner approval needed).
+- **Owner decision (2026-12-16): GH #358 is an explicit step 6 item**, scheduled after #332 phase 6. It does not block #332's merge: a missed rotation fails closed, as decided under #109. Under Rev 2 it grew: a node holds one master-key epoch and refuses payloads and chunks sealed under another, and re-encrypting a chunk now needs its secret from the reference, which `rewrap_worker` (no production caller) cannot supply. I-K6 stays UNBUILT until it lands.
+- **Owner decision (2026-12-16): #332 phase 4 seals every delta payload (I-K3 as written).** System-authored deltas (namespace-create from the gateway and admin API, migrate-chunk-locations from the slab compactor) are sealed under the tenant KEK like tenant-authored ones; no exemption, no I-K3 amendment. Accepted cost: on a cold KEK cache with the keyserver down, a follower stops hydrating all of that tenant's deltas, placement included. A shredded tenant's deltas are a permanent hydrator skip.

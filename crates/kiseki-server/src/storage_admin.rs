@@ -1256,12 +1256,12 @@ impl StorageAdminService for StorageAdminGrpc {
         req: Request<pb::SplitShardRequest>,
     ) -> Result<Response<pb::SplitShardResponse>, Status> {
         self.with_obs("StorageAdminService.SplitShard", || async move {
-            // ADR-033 §4: SplitShard mutates topology via the
-            // control-plane Raft group. Only the leader of that
-            // group can `client_write`, so non-leader admin calls
-            // forward the entire RPC to the leader's data port
-            // (which hosts the same StorageAdminService).
-            if let Some(forwarded) = self.forward_split_to_leader(&req).await? {
+            // ADR-033 §4 + split escalation (2026-12-15, option 1): a
+            // split writes the source shard's Raft group and the new
+            // shard's, so it runs on the source shard's leader. The one
+            // control-plane write (`RecordSplit`) is forwarded to the
+            // control-plane leader by `submit_control`.
+            if let Some(forwarded) = self.forward_split_to_source_leader(&req).await? {
                 return Ok(forwarded);
             }
             let log = self.log_store.as_ref().ok_or_else(|| {
@@ -1338,7 +1338,7 @@ impl StorageAdminService for StorageAdminGrpc {
                 ));
             }
 
-            if let Some(ctrl) = self.cluster_control.as_ref() {
+            if self.cluster_control.is_some() {
                 // 1. Replicate the topology mutation. Apply hook on
                 //    every node registers the new shard's per-shard
                 //    Raft group with its multiplexed listener.
@@ -1349,7 +1349,7 @@ impl StorageAdminService for StorageAdminGrpc {
                     midpoint,
                     new_leader: kiseki_common::ids::NodeId(self.self_node_id.max(1)),
                 };
-                submit_with_leader_retry(ctrl.as_ref(), cmd, "split").await?;
+                self.submit_control(cmd, "split").await?;
 
                 // 2. Initialize membership on the new shard's Raft
                 //    group (this node is the new leader). Retry
@@ -1396,7 +1396,7 @@ impl StorageAdminService for StorageAdminGrpc {
             //    against the control-plane Raft group; the *source*
             //    shard's own per-shard Raft group can be mid-election
             //    or mid-handoff at this point. The 15 s budget mirrors
-            //    `submit_with_leader_retry` above.
+            //    `submit_control`.
             let split_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
             let mut split_attempt = 0u32;
             loop {
@@ -1454,7 +1454,36 @@ impl StorageAdminService for StorageAdminGrpc {
         req: Request<pb::MergeShardsRequest>,
     ) -> Result<Response<pb::MergeShardsResponse>, Status> {
         self.with_obs("StorageAdminService.MergeShards", || async move {
-            if let Some(forwarded) = self.forward_merge_to_leader(&req).await? {
+            // GH #338 (owner, 2026-12-15): refuse until the copy and
+            // retire phases are wired. Before, a merge committed
+            // `RecordMerge` and reported success while copying no deltas.
+            // Malformed requests still get INVALID_ARGUMENT; nothing is
+            // forwarded, read or written.
+            {
+                let r = req.get_ref();
+                if r.left_shard_id.is_empty() || r.right_shard_id.is_empty() {
+                    return Err(Status::invalid_argument(
+                        "left_shard_id and right_shard_id are required",
+                    ));
+                }
+                if parse_shard_id(&r.left_shard_id)? == parse_shard_id(&r.right_shard_id)? {
+                    return Err(Status::invalid_argument(
+                        "left and right shards must differ",
+                    ));
+                }
+            }
+            if !MERGE_COPY_AND_RETIRE_WIRED {
+                return Err(Status::failed_precondition(
+                    "StorageAdminService.MergeShards: refused until merge's copy and \
+                     retire phases are wired; the shards are unchanged (GH #338)",
+                ));
+            }
+            // Runs on the surviving (left) shard's leader, as split runs
+            // on the source's; `RecordMerge` goes through `submit_control`.
+            // The retired shard's state write is local only while the same
+            // node leads both halves (a split initializes the new shard on
+            // the source's leader); otherwise it is still remote (owed).
+            if let Some(forwarded) = self.forward_merge_to_survivor_leader(&req).await? {
                 return Ok(forwarded);
             }
             let log = self.log_store.as_ref().ok_or_else(|| {
@@ -1482,7 +1511,7 @@ impl StorageAdminService for StorageAdminGrpc {
             // bumps cluster-wide. The source-side bookkeeping
             // (range expansion + retirement marker) still flows
             // through the source's per-shard Raft below.
-            if let Some(ctrl) = self.cluster_control.as_ref() {
+            if self.cluster_control.is_some() {
                 let l_info = log
                     .shard_health(left)
                     .await
@@ -1519,7 +1548,7 @@ impl StorageAdminService for StorageAdminGrpc {
                     new_range_start,
                     new_range_end,
                 };
-                submit_with_leader_retry(ctrl.as_ref(), cmd, "merge").await?;
+                self.submit_control(cmd, "merge").await?;
             }
             log.merge_shards(left, right).map_err(|e| match e {
                 kiseki_log::error::LogError::ShardNotFound(_) => {
@@ -1538,6 +1567,32 @@ impl StorageAdminService for StorageAdminGrpc {
                 merged_shard_id: left.0.to_string(),
                 committed_at_log_index: 0,
             }))
+        })
+        .await
+    }
+
+    async fn submit_control_command(
+        &self,
+        req: Request<pb::SubmitControlCommandRequest>,
+    ) -> Result<Response<pb::SubmitControlCommandResponse>, Status> {
+        self.with_obs("StorageAdminService.SubmitControlCommand", || async move {
+            admit_fabric_caller(&req)?;
+            let ctrl = self.cluster_control.as_ref().ok_or_else(|| {
+                Status::failed_precondition("SubmitControlCommand: no control plane on this node")
+            })?;
+            if ctrl.raft().current_leader().await != Some(self.self_node_id) {
+                return Err(Status::unavailable(
+                    "SubmitControlCommand: this node is not the control-plane leader",
+                ));
+            }
+            let cmd: crate::cluster_control::ControlCommand =
+                serde_json::from_slice(&req.get_ref().command_json).map_err(|e| {
+                    Status::invalid_argument(format!("SubmitControlCommand: bad command: {e}"))
+                })?;
+            ctrl.submit(cmd)
+                .await
+                .map_err(|e| Status::unavailable(format!("SubmitControlCommand: {e}")))?;
+            Ok(Response::new(pb::SubmitControlCommandResponse {}))
         })
         .await
     }
@@ -1734,93 +1789,160 @@ impl StorageAdminGrpc {
         uuid::Uuid::from_u128(1).to_string()
     }
 
-    /// If a control-plane Raft group is wired and a different node
-    /// holds leadership, forward the `SplitShard` RPC to that node's
-    /// `StorageAdminService` and return its response. Returns
-    /// `Ok(None)` when the local node is the leader (or there's no
-    /// control-plane wiring) — caller proceeds with local handling.
-    ///
-    /// Times out after ~3 s if `current_leader()` never returns Some
-    /// (cluster mid-election); the local handler then runs anyway,
-    /// hits `submit_with_leader_retry`, and either succeeds when
-    /// election converges or surfaces the timeout error.
-    #[tracing::instrument(skip(self, req), fields(self_node_id = self.self_node_id))]
-    async fn forward_split_to_leader(
-        &self,
-        req: &Request<pb::SplitShardRequest>,
-    ) -> Result<Option<Response<pb::SplitShardResponse>>, Status> {
-        let Some((leader_id, leader_addr)) = self.control_leader_address().await else {
-            return Ok(None);
-        };
-        tracing::debug!(
-            leader_id,
-            self_node_id = self.self_node_id,
-            "SplitShard: forwarding to control-plane leader",
-        );
-        if let Some(m) = self.cluster_control_metrics.as_ref() {
-            m.record_forwarded(crate::cluster_control::metrics::op::RECORD_SPLIT);
-        }
-        let mut client = open_admin_channel(&leader_addr).await?;
-        let resp = client
-            .split_shard(req.get_ref().clone())
-            .await
-            .map_err(|s| forwarded_admin_status("SplitShard", leader_id, &leader_addr, &s))?;
-        Ok(Some(resp))
+    /// Data-port address of node `id`, from the admin peer map.
+    fn admin_addr_of(&self, id: u64) -> Option<String> {
+        self.admin_peers
+            .iter()
+            .find(|(pid, _)| *pid == id)
+            .map(|(_, addr)| addr.clone())
     }
 
-    /// Same shape as `forward_split_to_leader` for `MergeShards`.
-    #[tracing::instrument(skip(self, req), fields(self_node_id = self.self_node_id))]
-    async fn forward_merge_to_leader(
+    /// The node that should run a topology operation on `shard`: its Raft
+    /// leader. `None` means run here — this node leads it, the request was
+    /// already forwarded once (no second hop), there is no cluster wiring,
+    /// or no leader appeared within ~3 s (the local path then retries and
+    /// surfaces the error).
+    async fn shard_leader_elsewhere(
         &self,
-        req: &Request<pb::MergeShardsRequest>,
-    ) -> Result<Option<Response<pb::MergeShardsResponse>>, Status> {
-        let Some((leader_id, leader_addr)) = self.control_leader_address().await else {
-            return Ok(None);
-        };
-        tracing::debug!(
-            leader_id,
-            self_node_id = self.self_node_id,
-            "MergeShards: forwarding to control-plane leader",
-        );
-        if let Some(m) = self.cluster_control_metrics.as_ref() {
-            m.record_forwarded(crate::cluster_control::metrics::op::RECORD_MERGE);
-        }
-        let mut client = open_admin_channel(&leader_addr).await?;
-        let resp = client
-            .merge_shards(req.get_ref().clone())
-            .await
-            .map_err(|s| forwarded_admin_status("MergeShards", leader_id, &leader_addr, &s))?;
-        Ok(Some(resp))
-    }
-
-    /// Resolve the control-plane Raft leader's data-port address.
-    /// Returns `None` when this node is the leader (caller handles
-    /// locally) or there is no control-plane wiring (single-node).
-    /// Polls `current_leader()` for up to 3 s to absorb election
-    /// transients — gives up rather than blocking the RPC longer.
-    async fn control_leader_address(&self) -> Option<(u64, String)> {
-        let ctrl = self.cluster_control.as_ref()?;
-        if self.admin_peers.is_empty() {
+        meta: &tonic::metadata::MetadataMap,
+        shard: ShardId,
+    ) -> Option<(u64, String)> {
+        if meta.contains_key(ADMIN_FORWARDED_HEADER)
+            || self.cluster_control.is_none()
+            || self.admin_peers.is_empty()
+        {
             return None;
         }
+        let log = self.log_store.as_ref()?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
-            if let Some(leader_id) = ctrl.raft().current_leader().await {
-                if leader_id == self.self_node_id {
-                    return None;
+            if let Ok(info) = log.shard_health(shard).await {
+                if let Some(leader) = info.leader {
+                    if leader.0 == self.self_node_id {
+                        return None;
+                    }
+                    return self.admin_addr_of(leader.0).map(|a| (leader.0, a));
                 }
-                if let Some((_, addr)) = self.admin_peers.iter().find(|(id, _)| *id == leader_id) {
-                    return Some((leader_id, addr.clone()));
-                }
-                // Leader id present but not in our admin_peers map —
-                // misconfiguration; fall through to local handling
-                // (will surface as `submit_with_leader_retry` timeout).
-                return None;
             }
             if std::time::Instant::now() >= deadline {
                 return None;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Forward `SplitShard` to the source shard's leader, once.
+    #[tracing::instrument(skip(self, req), fields(self_node_id = self.self_node_id))]
+    async fn forward_split_to_source_leader(
+        &self,
+        req: &Request<pb::SplitShardRequest>,
+    ) -> Result<Option<Response<pb::SplitShardResponse>>, Status> {
+        let Ok(shard) = parse_shard_id(&req.get_ref().shard_id) else {
+            return Ok(None);
+        };
+        let Some((leader_id, addr)) = self.shard_leader_elsewhere(req.metadata(), shard).await
+        else {
+            return Ok(None);
+        };
+        tracing::debug!(
+            leader_id,
+            "SplitShard: forwarding to the source shard's leader"
+        );
+        if let Some(m) = self.cluster_control_metrics.as_ref() {
+            m.record_forwarded(crate::cluster_control::metrics::op::RECORD_SPLIT);
+        }
+        let mut fwd = Request::new(req.get_ref().clone());
+        fwd.metadata_mut().insert(
+            ADMIN_FORWARDED_HEADER,
+            tonic::metadata::MetadataValue::from_static("1"),
+        );
+        let mut client = open_admin_channel(&addr).await?;
+        let resp = client
+            .split_shard(fwd)
+            .await
+            .map_err(|s| forwarded_admin_status("SplitShard", leader_id, &addr, &s))?;
+        Ok(Some(resp))
+    }
+
+    /// Forward `MergeShards` to the surviving (left) shard's leader, once.
+    #[tracing::instrument(skip(self, req), fields(self_node_id = self.self_node_id))]
+    async fn forward_merge_to_survivor_leader(
+        &self,
+        req: &Request<pb::MergeShardsRequest>,
+    ) -> Result<Option<Response<pb::MergeShardsResponse>>, Status> {
+        let Ok(left) = parse_shard_id(&req.get_ref().left_shard_id) else {
+            return Ok(None);
+        };
+        let Some((leader_id, addr)) = self.shard_leader_elsewhere(req.metadata(), left).await
+        else {
+            return Ok(None);
+        };
+        tracing::debug!(
+            leader_id,
+            "MergeShards: forwarding to the surviving shard's leader"
+        );
+        if let Some(m) = self.cluster_control_metrics.as_ref() {
+            m.record_forwarded(crate::cluster_control::metrics::op::RECORD_MERGE);
+        }
+        let mut fwd = Request::new(req.get_ref().clone());
+        fwd.metadata_mut().insert(
+            ADMIN_FORWARDED_HEADER,
+            tonic::metadata::MetadataValue::from_static("1"),
+        );
+        let mut client = open_admin_channel(&addr).await?;
+        let resp = client
+            .merge_shards(fwd)
+            .await
+            .map_err(|s| forwarded_admin_status("MergeShards", leader_id, &addr, &s))?;
+        Ok(Some(resp))
+    }
+
+    /// Commit `cmd` through the control-plane Raft group from any node:
+    /// locally when this node leads it, otherwise through the leader's
+    /// `SubmitControlCommand`. Retries leader changes for 15 s, then
+    /// answers `Unavailable` naming the last error.
+    async fn submit_control(
+        &self,
+        cmd: crate::cluster_control::ControlCommand,
+        op: &'static str,
+    ) -> Result<(), Status> {
+        let ctrl = self.cluster_control.as_ref().ok_or_else(|| {
+            Status::failed_precondition(format!("{op}: no control plane on this node"))
+        })?;
+        let json = serde_json::to_vec(&cmd)
+            .map_err(|e| Status::internal(format!("{op}: encode control command: {e}")))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut last: String;
+        loop {
+            match ctrl.raft().current_leader().await {
+                Some(leader) if leader == self.self_node_id => match ctrl.submit(cmd.clone()).await
+                {
+                    Ok(_) => return Ok(()),
+                    Err(e) => last = e.to_string(),
+                },
+                Some(leader) => match self.admin_addr_of(leader) {
+                    Some(addr) => match open_admin_channel(&addr).await {
+                        Ok(mut client) => match client
+                            .submit_control_command(pb::SubmitControlCommandRequest {
+                                command_json: json.clone(),
+                            })
+                            .await
+                        {
+                            Ok(_) => return Ok(()),
+                            Err(s) => last = format!("node-{leader}: {}", s.message()),
+                        },
+                        Err(s) => last = s.message().to_owned(),
+                    },
+                    None => last = format!("control-plane leader {leader} is not an admin peer"),
+                },
+                None => last = "no control-plane leader".to_owned(),
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(Status::unavailable(format!(
+                    "{op}: control-plane submit failed: {last}"
+                )));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
     }
 
@@ -1919,6 +2041,38 @@ fn forwarded_admin_status(op: &str, leader_id: u64, leader_addr: &str, s: &Statu
 /// Plaintext today because the BDD harness boots without mTLS and
 /// production mTLS is wired separately on the data port; the same
 /// helper would gain a TLS branch when admin-cluster mTLS lands.
+/// Set on an admin RPC forwarded to the node that leads the shard, so the
+/// receiver runs it locally instead of forwarding again.
+const ADMIN_FORWARDED_HEADER: &str = "x-kiseki-admin-forwarded";
+
+/// GH #338: `MergeShards` refuses while this is false. Set it only when
+/// merge's copy phase (the retiring shard's deltas into the survivor) and
+/// retire phase (the retired shard's state on its own leader) are wired,
+/// each with a failing test first.
+const MERGE_COPY_AND_RETIRE_WIRED: bool = false;
+
+/// Admission for node-to-node admin RPCs (`SubmitControlCommand`): under
+/// TLS the caller must present a fabric node certificate. A plaintext
+/// server (no TLS connect info) has the posture of every other admin RPC.
+fn admit_fabric_caller<T>(req: &Request<T>) -> Result<(), Status> {
+    let Some(info) = req
+        .extensions()
+        .get::<tonic::transport::server::TlsConnectInfo<tonic::transport::server::TcpConnectInfo>>(
+        )
+    else {
+        return Ok(());
+    };
+    let certs = info
+        .peer_certs()
+        .ok_or_else(|| Status::permission_denied("client certificate required"))?;
+    let leaf = certs
+        .first()
+        .ok_or_else(|| Status::permission_denied("client cert chain empty"))?;
+    kiseki_chunk_cluster::verify_fabric_san(leaf.as_ref())
+        .map(|_| ())
+        .map_err(|_| Status::permission_denied("not a fabric-role certificate"))
+}
+
 async fn open_admin_channel(
     addr: &str,
 ) -> Result<
@@ -1937,46 +2091,6 @@ async fn open_admin_channel(
         .await
         .map_err(|e| Status::unavailable(format!("admin connect {url}: {e}")))?;
     Ok(kiseki_proto::v1::storage_admin_service_client::StorageAdminServiceClient::new(channel))
-}
-
-/// Submit a `ControlCommand` through the control-plane Raft group
-/// with bounded retry to absorb the leader-election race window
-/// that surfaces when an admin RPC arrives before the
-/// control-plane group has a leader (boot, leader change, etc).
-///
-/// The retry catches both "no leader yet" (`forward to: None`) and
-/// "this node is a follower" (`forward to: Some(X)`) — in either
-/// case the next iteration may land on or get forwarded to the
-/// current leader. After the deadline elapses the most recent
-/// error propagates as `Status::Unavailable` so callers see a
-/// retry-friendly status code rather than `Internal`.
-async fn submit_with_leader_retry(
-    ctrl: &crate::cluster_control::OpenRaftControlStore,
-    cmd: crate::cluster_control::ControlCommand,
-    op: &'static str,
-) -> Result<(), Status> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    let mut attempt = 0u32;
-    loop {
-        match ctrl.submit(cmd.clone()).await {
-            Ok(_) => return Ok(()),
-            Err(e) if std::time::Instant::now() < deadline => {
-                attempt += 1;
-                tracing::debug!(
-                    op,
-                    attempt,
-                    error = %e,
-                    "control-plane submit retry",
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            }
-            Err(e) => {
-                return Err(Status::unavailable(format!(
-                    "{op}: control-plane submit failed after {attempt} retries: {e}"
-                )));
-            }
-        }
-    }
 }
 
 fn hex_encode_chunk(bytes: [u8; 32]) -> String {
@@ -3779,8 +3893,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn merge_shards_returns_left_as_merged_id() {
-        // Build a log with two shards.
+    async fn submit_control_command_without_control_plane_is_refused() {
+        // A node with no control-plane Raft group cannot commit a control
+        // command, and must say so rather than report success. (The
+        // forwarding path is exercised end to end by the multi-node
+        // scenario "SplitShard succeeds when the source shard's leader
+        // does not lead the control plane".)
+        let (grpc, _shard) = fixture_with_log();
+        let err = grpc
+            .submit_control_command(Request::new(pb::SubmitControlCommandRequest {
+                command_json: b"{}".to_vec(),
+            }))
+            .await
+            .expect_err("no control plane: must be refused");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn merge_shards_is_refused_until_copy_and_retire_are_wired() {
+        // GH #338 (owner, 2026-12-15): MergeShards used to report success
+        // while copying no deltas. Until the copy and retire phases are
+        // wired it refuses, names them, and leaves both shards in place.
         use kiseki_log::{shard::ShardConfig, MemShardStore};
         let log: Arc<dyn LogOps + Send + Sync> = Arc::new(MemShardStore::new());
         let left = ShardId(uuid::Uuid::from_u128(1));
@@ -3793,16 +3926,28 @@ mod tests {
                 ShardConfig::default(),
             );
         }
-        let grpc = StorageAdminGrpc::for_tests().with_log_store(log);
-        let r = grpc
+        let grpc = StorageAdminGrpc::for_tests().with_log_store(Arc::clone(&log));
+        let err = grpc
             .merge_shards(Request::new(pb::MergeShardsRequest {
                 left_shard_id: left.0.to_string(),
                 right_shard_id: right.0.to_string(),
             }))
             .await
-            .expect("ok")
-            .into_inner();
-        assert_eq!(r.merged_shard_id, left.0.to_string());
+            .expect_err("merge must be refused (#338)");
+        assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
+        let msg = err.message();
+        assert!(
+            msg.contains("copy") && msg.contains("retire") && msg.contains("#338"),
+            "the refusal must name the unbuilt phases and the issue: {msg}"
+        );
+        for s in [left, right] {
+            let h = log.shard_health(s).await.expect("shard still present");
+            assert_eq!(
+                h.state,
+                kiseki_log::shard::ShardState::Healthy,
+                "{s:?} must be untouched by a refused merge"
+            );
+        }
     }
 
     // -- W7 (Streaming) — landed --
@@ -3936,10 +4081,11 @@ mod tests {
     // -- Cardinality cross-checks --
 
     /// Mechanical guard: `storage_admin.proto` must declare exactly
-    /// 26 rpcs. ADR-025 §"Admin API surface" lists 25; ADR-034
-    /// adds `MergeShards`.
+    /// 27 rpcs. ADR-025 §"Admin API surface" lists 25; ADR-034
+    /// adds `MergeShards`; the split escalation (2026-12-15, option 1)
+    /// adds the internal, node-to-node `SubmitControlCommand`.
     #[test]
-    fn proto_declares_exactly_26_rpcs() {
+    fn proto_declares_exactly_27_rpcs() {
         let proto_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent() // crates/
             .unwrap()
@@ -3953,13 +4099,13 @@ mod tests {
             .filter(|line| line.starts_with("rpc "))
             .count();
         assert_eq!(
-            rpc_count, 26,
-            "storage_admin.proto must declare exactly 26 rpcs; found {rpc_count}",
+            rpc_count, 27,
+            "storage_admin.proto must declare exactly 27 rpcs; found {rpc_count}",
         );
     }
 
     /// Mechanical guard: total RPC test coverage in this module
-    /// must equal 26 (one test per RPC, regardless of whether the
+    /// must equal 27 (one test per RPC, regardless of whether the
     /// test asserts a real impl or `_unimplemented_until_w*`).
     /// Catches the case where a workstream lands an impl but its
     /// scaffolding test is removed without a real-impl test
@@ -3999,11 +4145,12 @@ mod tests {
             "trigger_scrub",
             "repair_chunk",
             "list_repairs",
+            "submit_control_command",
         ];
         assert_eq!(
             rpc_name_substrings.len(),
-            26,
-            "RPC name list must enumerate exactly 26",
+            27,
+            "RPC name list must enumerate exactly 27",
         );
         for rpc in rpc_name_substrings {
             let covered = this_file

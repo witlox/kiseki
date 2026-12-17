@@ -10,11 +10,11 @@ Formal verification (`verification/`, `make verify-lean`) has three parts.
 - **24 in-place Anneal units** (`cargo-anneal v0.2.0-alpha.17`) verify 153
   live production Rust functions against MIR: `0` duplicated `.rs` files in
   `verification/`, `0 sorry`, `taint_reasons: []`.
-- **10 mechanized Lean 4.35.0 protocol modules** have **79** constructive
+- **10 mechanized Lean 4.35.0 protocol modules** have **81** constructive
   theorems replayed through `nanoda_bin`. Four more were retired on
   2026-12-15.
-- **The mechanized theorem** (`verification/theorem/`, 29 modules) has **11**
-  replayed theorems plus **43** replayed bridge theorems:
+- **The mechanized theorem** (`verification/theorem/`, 34 modules) has **11**
+  replayed theorems plus **54** replayed bridge theorems:
   - `kiseki_safety` proves T∧O∧D∧R∧I∧N∧A, plus (A)'s `π_adm` line, from 45
     lemma hypotheses: 33 for (T)–(A) and 12 for (N) and `π_adm`. (N) is
     proven symbolically, under symbolic Ax-C as a hypothesis.
@@ -29,7 +29,7 @@ Formal verification (`verification/`, `make verify-lean`) has three parts.
     `specs/theorem.md` §8.
 
 `verification/verify.sh` `REPLAY_DECLS` is the single source of all these
-figures. It has 133 entries; the `Kiseki.Theorem.*` ones are the theorem's
+figures. It has 146 entries; the `Kiseki.Theorem.*` ones are the theorem's
 and the bridges'. Derive the figures from the array, not from this
 paragraph. See `docs/architecture/formal-verification.md`.
 
@@ -55,14 +55,14 @@ verification/invariant-attribution.py --coverage` computes both and
 excludes `verification/theorem/` by rule: a lemma hypothesis that names an
 ID assumes the invariant, it does not prove it.
 
-- **160 of 218 invariants are claimed** by a README row that the
+- **155 of 218 invariants are claimed** by a README row that the
   attribution gate checks.
 - **182 of 218 are named** by some `.lean` file. This includes docstring
   mentions whose claims the review dropped.
 
 Before the bridge review the figures were 201 claimed and 202 of 211 named.
 The drop is the review working: retired modules, plus claims no theorem
-supported. It is not lost proof. The 58 unclaimed IDs are:
+supported. It is not lost proof. The 63 unclaimed IDs are:
 
 - 9 deliberately not mechanized: `I-Auth2`, `I-FUSE-5`, `I-FUSE-6`,
   `I-K11`, `I-K13`, `I-NG27`, `I-O3`, `I-O4`, `I-O7`.
@@ -70,9 +70,12 @@ supported. It is not lost proof. The 58 unclaimed IDs are:
   the reason per ID.
 - The 4 G34 invariants, which are named only as lemma hypotheses.
 - `I-K21` (Phase 23e, G39a), named only as a lemma hypothesis.
-- 44 dropped by the review: 42 in Phase 23b, plus `I-X1`, `I-K3`,
+- 49 dropped by the review: 42 in Phase 23b, plus `I-X1`, `I-K3`,
   `I-WA4` and `I-CC2` in Phase 23c, less `I-L1` and `I-L2`, which
-  `DecoupledAckRaft` now supports (Phase 23f). `I-TQ` and `I-DI` now have no claim
+  `DecoupledAckRaft` now supports (Phase 23f), plus `I-V1`, `I-V3`,
+  `I-A3`, `I-Auth1`, `I-L15` and `I-D2`, which their Anneal units do not
+  support (Phase 24 step 2), less `I-CP6`, which `HydratorCompactionGap`
+  supports again as amended by G35c (Phase 24 step 6). `I-TQ` and `I-DI` now have no claim
   at all.
 
 **Neither figure is proof depth or enforcement.**
@@ -82,7 +85,7 @@ complete inside 2026-12-14 without the proofs underneath changing. Today 0
 of 22 families are fully claimed and 20 partly. Phase 23c's trims took X,
 WA and CC from full to partial.
 
-The gate, `verification/invariant-attribution.py`, reports **177 claims
+The gate, `verification/invariant-attribution.py`, reports **168 claims
 supported, 0 unsupported, 0 allowlisted** across 34 rows. It was 228
 across 38 rows before the review.
 
@@ -191,12 +194,13 @@ Re-run on real hardware still pending. See
 
 **Current programme: `specs/implementation/enforcement-parity.md`**
 (opened 2026-12-12, continues the `build-phases.md` spine at Phase 18;
-work recorded through Phase 22c). Its target — not a description of
+work recorded through Phase 23f; Phase 24, pulling code and tests to
+the theorem lemma by lemma, opened 2026-12-15). Its target — not a description of
 today — is parity between Specified, Proven and Enforced: every proven
 rule with a live production caller and a falsifiable test, every
 specified invariant either enforced or explicitly marked unbuilt, and
 gates that cannot go green without having run. Read it for what was
-decided and what is in flight; read `specs/escalations/` (29 files as of 2026-12-15; read each Status line, the formats vary) for
+decided and what is in flight; read `specs/escalations/` (43 files as of 2026-12-15, counted by `ls specs/escalations | wc -l`; read each Status line, the formats vary) for
 what is known broken. `specs/architecture/build-phases.md` itself stops
 at Phase 16.
 
@@ -257,7 +261,7 @@ Diamond workflow via `.claude/CLAUDE.md`. Role definitions in `.claude/roles/`.
    100 have never been checked, and **no row has ever been marked
    ENFORCED**. The 11 rows that cited a Go tree that was never written are
    fixed (2026-12-12); **~15 still name symbols with zero repository
-   occurrences** (`rebuild_view`, `kiseki-keyserver`, `LayoutManagerOps`,
+   occurrences** (`rebuild_view`, `LayoutManagerOps`,
    `GetNamespaceShardMap`, …). Read its "Verified enforcement status"
    section for the rows actually checked, and keep Specified / Proven /
    Enforced distinct — a proof does not imply a caller.
@@ -280,19 +284,25 @@ Diamond workflow via `.claude/CLAUDE.md`. Role definitions in `.claude/roles/`.
 ## Pre-commit
 
 Run `make` before committing. `make verify` is an alias for `check`
-and runs **eleven** targets, not four: `rust-fmt-check`, `rust-clippy`,
-`test-fast`, `arch-check`, plus **seven** Python gates —
+and runs **fifteen** targets, not four: `rust-fmt-check`, `rust-clippy`,
+`test-fast`, `arch-check`, plus **eleven** Python gates —
 `kernel-coverage`, `invariant-attribution`, `unit-source-integrity`,
 `unbound-steps`, `self-witnessing-steps`, `adr-impl-refs` (ADRs must not
-cite implementation that does not exist) and `adr-mirror`
+cite implementation that does not exist), `adr-mirror`
 (`docs/decisions/adr/` must be a byte-exact copy of
-`specs/architecture/adr/`; fix with `make docs-sync`). Derive the list
+`specs/architecture/adr/`; fix with `make docs-sync`), `theorem-sync`,
+`lemma-index`, `lemma-obligations` (one evidence row per safety lemma,
+no verdict above its evidence; Phase 24) and `kernel-bridge-sync` (a
+kernel predicate restated in a bridge is byte-identical to its Anneal
+unit's `Spec.lean`; Phase 24 — the fast pre-check; the binding check is
+`verify.sh`'s Lean link step, which proves each restatement equal to the
+unit's own definition by `rfl`). Derive the list
 from the `check:` line rather than trusting this count.
 
-Six of the seven are regex heuristics over source text — strictly weaker
+Nine of the eleven are regex heuristics over source text — strictly weaker
 than the proofs they police, and the only thing connecting the proofs to
-shipped code. `adr-mirror` is the exception: it compares bytes, so it is
-exact. It exists because the two ADR trees are hand-maintained copies and
+shipped code. `adr-mirror` and `kernel-bridge-sync` are the exceptions:
+they compare bytes, so they are exact. It exists because the two ADR trees are hand-maintained copies and
 13 of 52 had drifted — mostly harmlessly, but **ADR-008's accepted Rev 2
 existed only in the `docs/` copy**, making the mirror authoritative for
 one decision while nothing reported it.

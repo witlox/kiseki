@@ -122,7 +122,7 @@ proto/
 - `kiseki-transport` depends on `kiseki-common` + tokio + libfabric-sys (optional)
 - `kiseki-log` depends on `kiseki-common` + `kiseki-crypto` + openraft
 - `kiseki-audit` depends on `kiseki-common` + `kiseki-crypto`
-- `kiseki-keymanager` depends on `kiseki-common` + `kiseki-crypto` + openraft
+- `kiseki-keymanager` depends on `kiseki-common` + `kiseki-crypto` + `kiseki-raft` + `kiseki-transport` (mTLS for the key group and its gRPC) + `kiseki-audit` + `kiseki-proto` + `kiseki-tracing` + openraft. It builds the `kiseki-keyserver` binary (`src/bin/kiseki-keyserver.rs`, GH #109) and never depends on a data-path crate
 - `kiseki-block` depends on `kiseki-common` (raw device I/O, bitmap allocator, write-ahead intent journal — a JSON WAL file, `journal.rs`)
 - `kiseki-chunk` depends on `kiseki-common` + `kiseki-crypto` + `kiseki-block`
 - `kiseki-composition` depends on `kiseki-common` + `kiseki-log` + `kiseki-chunk`

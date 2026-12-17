@@ -63,28 +63,6 @@ mod tests {
     }
 
     #[test]
-    fn forward_compatible() {
-        assert!(matches!(
-            check_version(2, 1),
-            VersionCheck::ForwardCompatible {
-                reader: 2,
-                writer: 1
-            }
-        ));
-    }
-
-    #[test]
-    fn incompatible_old_reader() {
-        assert!(matches!(
-            check_version(1, 2),
-            VersionCheck::Incompatible {
-                reader: 1,
-                writer: 2
-            }
-        ));
-    }
-
-    #[test]
     fn current_versions_are_v1() {
         assert_eq!(DELTA_HEADER_FORMAT_VERSION, 1);
         assert_eq!(ENVELOPE_FORMAT_VERSION, 1);

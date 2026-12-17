@@ -174,7 +174,7 @@ pub fn intent_to_item(intent: &WriteIntent) -> IncorporateItem {
         tenant_id_bytes: *intent.append.delta.tenant_id.0.as_bytes(),
         operation: crate::raft::openraft_store::op_to_u8_pub(intent.append.delta.operation),
         hashed_key: intent.append.delta.hashed_key,
-        chunk_refs: intent.append.delta.chunk_refs.iter().map(|c| c.0).collect(),
+        chunk_refs: intent.append.delta.chunk_refs.clone(),
         payload: intent.append.delta.payload.clone(),
         has_inline_data: intent.append.delta.has_inline_data,
         new_chunks: intent.append.new_chunks.clone(),
@@ -219,11 +219,28 @@ pub trait PipelinedIntentAppender: Send + Sync {
     ) -> Result<BoxFuture<'static, Result<(), LogError>>, LogError>;
 }
 
+/// Test-only: when set, this node's committer cannot incorporate (every
+/// `submit_intents` round is refused as if the shard were unavailable), so
+/// writes it acknowledges on the intent quorum stay pending as intents.
+/// Process-wide; the server exposes it only behind its test knobs
+/// (`POST /admin/test/incorporate/pause/{0|1}`). Lets a scenario lose the
+/// leader between ack and incorporation (I-L2).
+static INCORPORATE_PAUSED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Set or clear [`INCORPORATE_PAUSED`].
+pub fn set_incorporate_paused(paused: bool) {
+    INCORPORATE_PAUSED.store(paused, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl PipelinedIntentAppender for Arc<crate::raft::openraft_store::OpenRaftLogStore> {
     async fn submit_intents(
         &self,
         items: Vec<IncorporateItem>,
     ) -> Result<BoxFuture<'static, Result<(), LogError>>, LogError> {
+        if INCORPORATE_PAUSED.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(LogError::LeaderUnavailable(self.shard_id()));
+        }
         let rx = crate::raft::openraft_store::OpenRaftLogStore::submit_intents(self, items).await?;
         Ok(rx.boxed())
     }

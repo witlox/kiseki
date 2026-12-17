@@ -12,6 +12,7 @@ use kiseki_proto::v1::{
     KeyManagerHealthRequest, KeyManagerHealthResponse, RotateSystemKeyRequest,
     RotateSystemKeyResponse,
 };
+use kiseki_transport::roles::{ROLE_FABRIC, ROLE_KEYSERVER};
 use tonic::{Request, Response, Status};
 
 use crate::epoch::KeyManagerOps;
@@ -24,22 +25,75 @@ use crate::error::KeyManagerError;
 /// the bare `PersistentKeyStore` based on `KISEKI_OBSERVABILITY`).
 pub struct KeyManagerGrpc<T: KeyManagerOps + ?Sized> {
     ops: Arc<T>,
+    /// `true` only in `kiseki-keyserver` (ADR-007 amendment, GH #109):
+    /// `FetchMasterKey` returns the key to storage-node (`fabric`)
+    /// certificates, `RotateSystemKey` is keyserver-only, and every RPC
+    /// requires a cluster role. `false` everywhere else (the storage
+    /// server's own UI-facing instance): no key material leaves.
+    delivering: bool,
 }
 
 impl<T: KeyManagerOps + ?Sized> KeyManagerGrpc<T> {
-    /// Create a new gRPC handler.
+    /// A handler that never returns key material.
     #[must_use]
     pub fn new(ops: Arc<T>) -> Self {
-        Self { ops }
+        Self {
+            ops,
+            delivering: false,
+        }
+    }
+
+    /// The keyserver's handler: delivers master keys to storage nodes
+    /// over the mTLS connection it is served on. Must only be served
+    /// with TLS that requires a client certificate; a request with no
+    /// peer certificate is refused.
+    #[must_use]
+    pub fn delivering(ops: Arc<T>) -> Self {
+        Self {
+            ops,
+            delivering: true,
+        }
+    }
+
+    /// In delivering mode, require the caller's certificate to carry one
+    /// of `roles`; otherwise allow.
+    fn require_role<R>(&self, request: &Request<R>, roles: &[&str]) -> Result<(), Status> {
+        if !self.delivering {
+            return Ok(());
+        }
+        let certs = request
+            .peer_certs()
+            .ok_or_else(|| Status::unauthenticated("a client certificate is required"))?;
+        let leaf = certs
+            .first()
+            .ok_or_else(|| Status::unauthenticated("a client certificate is required"))?;
+        if roles
+            .iter()
+            .any(|r| kiseki_transport::roles::cluster_role_id(leaf.as_ref(), r).is_some())
+        {
+            Ok(())
+        } else {
+            Err(Status::permission_denied(format!(
+                "this call requires a {} certificate",
+                roles.join(" or ")
+            )))
+        }
     }
 }
 
 fn to_status(e: &KeyManagerError) -> Status {
     match e {
-        KeyManagerError::EpochNotFound(_) => Status::not_found(e.to_string()),
+        KeyManagerError::EpochNotFound(_) | KeyManagerError::TenantNotFound => {
+            Status::not_found(e.to_string())
+        }
         KeyManagerError::KeyGenerationFailed => Status::internal(e.to_string()),
         KeyManagerError::Unavailable => Status::unavailable(e.to_string()),
         KeyManagerError::RotationInProgress => Status::already_exists(e.to_string()),
+        // A shredded tenant is gone for good: FAILED_PRECONDITION, not
+        // NOT_FOUND, so a caller cannot mistake it for one not yet created.
+        KeyManagerError::Misconfigured(_) | KeyManagerError::TenantShredded => {
+            Status::failed_precondition(e.to_string())
+        }
     }
 }
 
@@ -55,23 +109,30 @@ impl<T: KeyManagerOps + Send + Sync + ?Sized + 'static> KeyManagerService for Ke
         request: Request<FetchMasterKeyRequest>,
     ) -> Result<Response<FetchMasterKeyResponse>, Status> {
         let _s = kiseki_tracing::span("KeyManagerService.FetchMasterKey");
+        // Delivery (ADR-003 "Serves: master_key to authenticated
+        // kiseki-server processes"; ADR-007 amendment 2026-12-16): only a
+        // storage node's certificate receives key material, and only
+        // from the keyserver's delivering handler.
+        self.require_role(&request, &[ROLE_FABRIC])?;
         let req = request.into_inner();
         let epoch_val = req
             .epoch
             .ok_or_else(|| Status::invalid_argument("epoch required"))?;
         let epoch = DomainKeyEpoch(epoch_val.value);
 
-        // Verify the epoch exists — key material is NOT sent over gRPC.
-        // Storage nodes receive the master key via a secure bootstrap
-        // channel, not this RPC.
-        let _key = self
+        let key = self
             .ops
             .fetch_master_key(epoch)
             .await
             .map_err(|e| to_status(&e))?;
+        let key_material = if self.delivering {
+            key.material().to_vec()
+        } else {
+            Vec::new()
+        };
 
         Ok(Response::new(FetchMasterKeyResponse {
-            key_material: Vec::new(), // never sent over gRPC
+            key_material,
             epoch: Some(to_proto_epoch(epoch)),
             algorithm: "AES-256-GCM".into(),
             created_at: None,
@@ -80,9 +141,10 @@ impl<T: KeyManagerOps + Send + Sync + ?Sized + 'static> KeyManagerService for Ke
 
     async fn current_epoch(
         &self,
-        _request: Request<CurrentEpochRequest>,
+        request: Request<CurrentEpochRequest>,
     ) -> Result<Response<CurrentEpochResponse>, Status> {
         let _s = kiseki_tracing::span("KeyManagerService.CurrentEpoch");
+        self.require_role(&request, &[ROLE_FABRIC, ROLE_KEYSERVER])?;
         let epoch = self.ops.current_epoch().await.map_err(|e| to_status(&e))?;
         let retained: Vec<kiseki_proto::v1::KeyEpoch> = self
             .ops
@@ -101,9 +163,11 @@ impl<T: KeyManagerOps + Send + Sync + ?Sized + 'static> KeyManagerService for Ke
 
     async fn rotate_system_key(
         &self,
-        _request: Request<RotateSystemKeyRequest>,
+        request: Request<RotateSystemKeyRequest>,
     ) -> Result<Response<RotateSystemKeyResponse>, Status> {
         let _s = kiseki_tracing::span("KeyManagerService.RotateSystemKey");
+        // Storage nodes never rotate the system key.
+        self.require_role(&request, &[ROLE_KEYSERVER])?;
         let new_epoch = self.ops.rotate().await.map_err(|e| to_status(&e))?;
         Ok(Response::new(RotateSystemKeyResponse {
             new_epoch: Some(to_proto_epoch(new_epoch)),
@@ -112,9 +176,10 @@ impl<T: KeyManagerOps + Send + Sync + ?Sized + 'static> KeyManagerService for Ke
 
     async fn health(
         &self,
-        _request: Request<KeyManagerHealthRequest>,
+        request: Request<KeyManagerHealthRequest>,
     ) -> Result<Response<KeyManagerHealthResponse>, Status> {
         let _s = kiseki_tracing::span("KeyManagerService.Health");
+        self.require_role(&request, &[ROLE_FABRIC, ROLE_KEYSERVER])?;
         let epoch = self.ops.current_epoch().await.map_err(|e| to_status(&e))?;
         Ok(Response::new(KeyManagerHealthResponse {
             current_epoch: Some(to_proto_epoch(epoch)),

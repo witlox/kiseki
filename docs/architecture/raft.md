@@ -185,6 +185,34 @@ A split or merge changes no state: every key reads the same before and
 after (theorem (T), topology line). A split does not block writes to the
 existing shard (I-O1).
 
+### What ships (read from the code, 2026-12-16)
+
+The specified machines are in `specs/architecture/data-models/`
+(`ShardState`, `LogCommandSet`, `NodeState`, `HydratorState`). The code
+differs; see `specs/escalations/2026-12-16-state-machines-spec-and-code-disagree.md`,
+#373 and #374.
+
+| Shard state | Entered in production by |
+|---|---|
+| Healthy | creation; end of a split |
+| Splitting | `split_shard`, with no busy or Maintenance check and no rollback on failure |
+| Maintenance | `SetMaintenance` (an overlay flag on Raft shards) |
+| Retiring | merge only, and merge is refused (GH #338) |
+| Merging, Election, QuorumLost | never |
+
+Replicated command sets:
+
+| Group | Commands |
+|---|---|
+| Shard log | `AppendDelta`, `ChunkAndDelta`, `IncorporateIntent(s)`, `Increment/DecrementChunkRefcount`, `SetMaintenance`, `AdvanceWatermark`, `SetShardState`, `UpdateShardRange`, `SetShardConfig` |
+| Control plane | `CreateNamespace`, `RecordSplit`, `RecordMerge`, `RetireShard`, `UpsertNodeInventory`, `SetPlacementPolicy`, `SetWorkloadParams` — no tenant or node-lifecycle commands |
+| System keys and tenant KEKs | one `KeyCommand` type for both groups: `CreateEpoch`, `RotateToEpoch` (no writer), `MarkMigrationComplete`, `CreateTenant`, `RotateTenantKek`, `ShredTenant` |
+| Audit | `AppendEvent`, `AppendEventAt` — the state machine exists but the server does not run it; the audit log is in memory |
+
+A shard-log snapshot does not carry the shard's range, state or config,
+nor its chunk rows (#373). The hydrator's halt clears only by wiping
+the node's composition store; there is no per-shard clear.
+
 ---
 
 ## Consistency guarantees

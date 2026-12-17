@@ -101,17 +101,19 @@ kiseki-admin drain status                  # show all active drains
 kiseki-admin drain cancel 3
 ```
 
-A drain request runs the I-N4 replication-floor precheck, marks the node
-`Draining`, writes an audit event, steers native clients away and
-recalls pNFS layouts. It returns `202 Accepted` with
-`"not_performed": ["shard_migration", "raft_voter_replacement"]`.
+**A drain request is refused today** (`409`, GH #342). Shard migration
+and Raft voter replacement have no production caller (`execute_drain` /
+`drive_voter_replacements`; no production `RaftMembershipAdapter`), so
+a drain would move nothing, and the server says so rather than mark the
+node `Draining`. No drain is recorded, no traffic is steered and no
+pNFS layout is recalled. `drain status` lists nothing.
 
-> **Warning — a drain moves no data.** Shard migration and Raft voter
-> replacement have no production caller (`execute_drain` /
-> `drive_voter_replacements`; no production `RaftMembershipAdapter`).
-> A drained node still holds its replicas and still counts toward
-> quorum. **Do not decommission hardware on the strength of a drain.**
-> See [`2026-12-11-proven-rules-not-enforced.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-11-proven-rules-not-enforced.md).
+The refusal replaces two older behaviours. Where nodes were registered
+with the drain orchestrator (tests only), a drain returned `202
+Accepted` with `"not_performed": ["shard_migration",
+"raft_voter_replacement"]`. On the shipped server, which registers no
+nodes with it, every drain already failed with `unknown node`. See
+[`2026-12-15-drain-migrates-no-shards.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-drain-migrates-no-shards.md).
 
 ## Key rotation (ADR-007)
 
@@ -165,8 +167,8 @@ reports a leader before adding the next.
 
 ### Removing a node
 
-**What ships:** `kiseki-admin drain <node-id>` steers traffic away (see
-[Drain](#drain-adr-035-5)). Nothing migrates the node's shards or
+**What ships:** nothing. `kiseki-admin drain <node-id>` is refused (see
+[Drain](#drain-adr-035-5)), nothing migrates the node's shards or
 replaces its Raft voter slots, and there is no `node remove` command.
 
 **Specified, not built:** an orderly removal that adds a learner on a
@@ -213,7 +215,11 @@ kiseki-storage --endpoint http://node1:9100 shards merge <left> <right>
 ```
 
 Without `--pivot` the split point is the midpoint of the shard's key
-range. The gRPC handler forwards to the shard leader.
+range. The gRPC handler forwards to the shard leader. `--pivot` is
+forwarded but not yet used: the split point is always the midpoint.
+
+**`shards merge` is refused** (`FAILED_PRECONDITION`, GH #338). A
+failed split can leave the source shard in `Splitting` (#374).
 
 **Specified, not built — automatic split (I-L6):** a hard ceiling on
 delta count, byte size or write throughput forces a split, while
@@ -331,9 +337,12 @@ kiseki-storage --endpoint http://node1:9100 device-health [--device <id>]
 > `kiseki-storage … repairs list` and a scrub
 > (`kiseki-storage … scrub`) that its chunks have replicas elsewhere.
 
-Specified device lifecycle (I-D2, not verified as enforced here):
-`Healthy -> Degraded -> Evacuating -> Failed -> Removed`, with every
-transition audited.
+Specified device lifecycle: `DeviceState` in
+`specs/architecture/data-models/chunk.rs`. **No device state changes in
+production today**: every device stays `Healthy` (ADR-050 is unbuilt).
+Node states (`Active`, `Degraded`, `Failed`, `Draining`, `Evicted`)
+likewise never change: no component sets `Degraded` or `Failed`, and
+drain is refused.
 
 ### Pool capacity thresholds
 
@@ -422,14 +431,15 @@ upgrade must be done with **all nodes stopped**:
 
 For releases that do not change the on-disk format:
 
-1. `kiseki-admin drain <node-id>` to steer clients away (it does not
-   migrate data — see [Drain](#drain-adr-035-5)).
+1. Drain is refused today (see [Drain](#drain-adr-035-5)), so clients
+   are not steered away first: expect their requests to that node to
+   fail over while it is down.
 2. Stop the node.
 3. Upgrade the binary.
 4. Start the node.
 5. Wait until `kiseki-admin shards` shows a leader for every shard and
    the node's log shows it serving.
-6. `kiseki-admin drain cancel <node-id>`, then repeat for the next node.
+6. Repeat for the next node.
 
 Only one node may be down at a time on a 3-node cluster, or quorum is
 lost.

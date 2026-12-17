@@ -170,6 +170,13 @@ pub struct PersistentShardStore {
     shards: Arc<Mutex<HashMap<ShardId, FjallLogStore>>>,
     db_config: ShardDbConfig,
     sequence_precheck: bool,
+    /// Where an appended delta's inline payloads (small-object
+    /// ciphertext, keyed by chunk id, ADR-030 §2) are written. The Raft
+    /// store writes them in its state-machine apply; this store has no
+    /// state machine, so [`LogOps::append_chunk_and_delta`] writes them
+    /// here before the delta. `None` keeps the trait default, which
+    /// drops them (GH #366).
+    inline_payloads: Option<Arc<dyn kiseki_common::inline_store::InlineStore>>,
 }
 
 impl PersistentShardStore {
@@ -242,6 +249,7 @@ impl PersistentShardStore {
             shards: Arc::new(Mutex::new(HashMap::new())),
             db_config,
             sequence_precheck: sequence_precheck_from_env(),
+            inline_payloads: None,
         };
         s.reload().await?;
         Ok(s)
@@ -254,6 +262,44 @@ impl PersistentShardStore {
     pub fn with_sequence_precheck(mut self, enabled: bool) -> Self {
         self.sequence_precheck = enabled;
         self
+    }
+
+    /// Write each appended delta's inline payloads to `store`, keyed by
+    /// chunk id, before the delta is appended (GH #366).
+    ///
+    /// The gateway acks an inline-size S3 PUT with the ciphertext held
+    /// only in its decrypt cache and in the append request; the durable
+    /// copy is whatever the log store does with `inline_payloads`. The
+    /// Raft store writes them on apply. Without this, a single node
+    /// dropped them and every acknowledged small object was unreadable
+    /// after a restart or once its cache entry expired.
+    #[must_use]
+    pub fn with_inline_payload_store(
+        mut self,
+        store: Arc<dyn kiseki_common::inline_store::InlineStore>,
+    ) -> Self {
+        self.inline_payloads = Some(store);
+        self
+    }
+
+    /// Write `payloads` before the delta that references them, so an
+    /// appended (and acknowledged) delta never names a payload that is
+    /// not on disk. A crash between the two leaves an unreferenced
+    /// payload, which is harmless; the reverse order would lose data.
+    fn put_inline_payloads(
+        &self,
+        payloads: &[(kiseki_common::ids::ChunkId, Vec<u8>)],
+    ) -> Result<(), LogError> {
+        if payloads.is_empty() {
+            return Ok(());
+        }
+        let Some(store) = self.inline_payloads.as_ref() else {
+            return Ok(());
+        };
+        let items: Vec<(&[u8; 32], &[u8])> =
+            payloads.iter().map(|(c, b)| (&c.0, b.as_slice())).collect();
+        store.put_many(&items).map_err(LogError::Io)?;
+        Ok(())
     }
 
     /// Path of the layout marker inside a log root.
@@ -608,7 +654,7 @@ impl PersistentShardStore {
                     operation,
                     timestamp,
                     hashed_key: delta.hashed_key,
-                    chunk_refs: vec![],
+                    chunk_refs: delta.chunk_refs,
                     payload: delta.payload,
                     has_inline_data: delta.has_inline_data,
                 })
@@ -705,6 +751,14 @@ struct PersistedDelta {
     wall_millis: u64,
     wall_timezone: String,
     clock_quality: u8,
+    /// The delta's chunk references, each with its wrapped object
+    /// secret (ADR-003 Rev 2). Missing until GH #366: every reloaded
+    /// delta came back with none, so the hydrator installed a replayed
+    /// Create as an object with no chunks. Adding the field changes
+    /// the postcard layout; a record written before it no longer
+    /// decodes and the store refuses to open, which is the #332
+    /// cutover rule (pre-cutover data is wiped and refused).
+    chunk_refs: Vec<kiseki_common::ids::ChunkRef>,
 }
 
 #[async_trait::async_trait]
@@ -719,6 +773,22 @@ impl LogOps for PersistentShardStore {
         intent: crate::intent::WriteIntent,
     ) -> Result<(), LogError> {
         self.append_chunk_and_delta(intent.append).await.map(|_| ())
+    }
+
+    async fn append_chunk_and_delta(
+        &self,
+        req: crate::traits::AppendChunkAndDeltaRequest,
+    ) -> Result<SequenceNumber, LogError> {
+        self.put_inline_payloads(&req.inline_payloads)?;
+        self.append_delta(req.delta).await
+    }
+
+    async fn append_chunk_and_delta_with_forwarding(
+        &self,
+        req: crate::traits::AppendChunkAndDeltaRequest,
+    ) -> Result<SequenceNumber, LogError> {
+        self.put_inline_payloads(&req.inline_payloads)?;
+        self.append_delta_with_forwarding(req.delta).await
     }
 
     async fn append_delta(&self, req: AppendDeltaRequest) -> Result<SequenceNumber, LogError> {
@@ -753,6 +823,7 @@ impl LogOps for PersistentShardStore {
                 kiseki_common::time::ClockQuality::Gps => 2,
                 kiseki_common::time::ClockQuality::Unsync => 3,
             },
+            chunk_refs: req.chunk_refs,
         };
         // I-L2 (durable before ack): this was `let _ = …`, so a backing-store
         // write that failed was still acked as a durable success. Nothing
@@ -1072,6 +1143,116 @@ mod tests {
             assert_eq!(d.header.timestamp.wall.timezone, "Europe/Zurich");
             assert_eq!(d.header.timestamp.quality, ClockQuality::Ptp);
         }
+    }
+
+    /// GH #366: a delta's chunk references survive a restart. The
+    /// composition hydrator builds a composition's chunk list from
+    /// `header.chunk_refs`, and each ref carries the wrapped object
+    /// secret the read needs (ADR-003 Rev 2). Reloaded with empty refs,
+    /// a Create the hydrator had not applied before shutdown installs
+    /// an object of the right size with no chunks: an acknowledged
+    /// object that reads back as zero bytes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn chunk_refs_survive_restart() {
+        use kiseki_common::ids::{ChunkId, ChunkRef};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refs");
+        let refs = vec![
+            ChunkRef::new(ChunkId([0x11; 32]), vec![1, 2, 3]),
+            ChunkRef::new(ChunkId([0x22; 32]), vec![4, 5]),
+        ];
+        {
+            let store = PersistentShardStore::open(&path).await.unwrap();
+            store.create_shard(
+                test_shard(),
+                test_tenant(),
+                NodeId(1),
+                ShardConfig::default(),
+            );
+            store
+                .append_delta(AppendDeltaRequest {
+                    shard_id: test_shard(),
+                    tenant_id: test_tenant(),
+                    operation: OperationType::Create,
+                    timestamp: test_timestamp(),
+                    hashed_key: [0xAB; 32],
+                    chunk_refs: refs.clone(),
+                    payload: b"create".to_vec(),
+                    has_inline_data: false,
+                })
+                .await
+                .unwrap();
+        }
+        let store = PersistentShardStore::open(&path).await.unwrap();
+        let deltas = store
+            .read_deltas(ReadDeltasRequest {
+                shard_id: test_shard(),
+                from: SequenceNumber(1),
+                to: SequenceNumber(1),
+            })
+            .await
+            .unwrap();
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].header.chunk_refs, refs);
+    }
+
+    /// GH #366: with no Raft state machine to apply them, this store
+    /// writes a delta's inline payloads itself, before the delta.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn inline_payloads_are_written_before_the_delta() {
+        use kiseki_common::ids::ChunkId;
+        use kiseki_common::inline_store::InlineStore;
+
+        #[derive(Default)]
+        struct Recording(std::sync::Mutex<HashMap<[u8; 32], Vec<u8>>>);
+        impl InlineStore for Recording {
+            fn put(&self, key: &[u8; 32], data: &[u8]) -> std::io::Result<bool> {
+                self.0.lock().unwrap().insert(*key, data.to_vec());
+                Ok(true)
+            }
+            fn get(&self, key: &[u8; 32]) -> std::io::Result<Option<Vec<u8>>> {
+                Ok(self.0.lock().unwrap().get(key).cloned())
+            }
+            fn delete(&self, key: &[u8; 32]) -> std::io::Result<bool> {
+                Ok(self.0.lock().unwrap().remove(key).is_some())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let inline = Arc::new(Recording::default());
+        let store = PersistentShardStore::open(&dir.path().join("inline"))
+            .await
+            .unwrap()
+            .with_inline_payload_store(Arc::clone(&inline) as Arc<dyn InlineStore>);
+        store.create_shard(
+            test_shard(),
+            test_tenant(),
+            NodeId(1),
+            ShardConfig::default(),
+        );
+        let chunk = ChunkId([0x33; 32]);
+        store
+            .append_chunk_and_delta(crate::traits::AppendChunkAndDeltaRequest {
+                delta: AppendDeltaRequest {
+                    shard_id: test_shard(),
+                    tenant_id: test_tenant(),
+                    operation: OperationType::Create,
+                    timestamp: test_timestamp(),
+                    hashed_key: [0xCD; 32],
+                    chunk_refs: vec![],
+                    payload: b"create".to_vec(),
+                    has_inline_data: true,
+                },
+                new_chunks: vec![],
+                inline_payloads: vec![(chunk, b"sealed-envelope".to_vec())],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            inline.get(&chunk.0).unwrap().as_deref(),
+            Some(&b"sealed-envelope"[..]),
+            "the inline payload must be on the inline store once the append returns",
+        );
     }
 
     /// Step 2 — the whole shard record survives, not just its id.
@@ -1395,6 +1576,7 @@ mod tests {
             wall_millis: 1,
             wall_timezone: "UTC".into(),
             clock_quality: 0,
+            chunk_refs: vec![],
         };
         store
             .shard_log(test_shard())

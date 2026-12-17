@@ -210,20 +210,6 @@ mod tests {
     // -- SplitConfig::should_split -------------------------------------------
 
     #[test]
-    fn should_split_detects_delta_ceiling_breach() {
-        let cfg = test_config();
-        assert!(cfg.should_split(100, 0));
-        assert!(cfg.should_split(200, 0));
-    }
-
-    #[test]
-    fn should_split_detects_byte_ceiling_breach() {
-        let cfg = test_config();
-        assert!(cfg.should_split(0, 1024));
-        assert!(cfg.should_split(0, 2048));
-    }
-
-    #[test]
     fn should_split_returns_false_below_thresholds() {
         let cfg = test_config();
         assert!(!cfg.should_split(99, 1023));

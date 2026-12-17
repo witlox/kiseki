@@ -55,12 +55,14 @@ async fn given_pools(w: &mut KisekiWorld) {
     );
 }
 
-#[given(regex = r#"^tenant "(\S+)" exists with cross-tenant dedup enabled.*$"#)]
+// I-K10 (G37): per-tenant (HMAC) dedup is the default; cross-tenant
+// global-hash dedup is opt-in.
+#[given(regex = r#"^tenant "(\S+)" exists with cross-tenant dedup opted in.*$"#)]
 async fn given_dedup_tenant(w: &mut KisekiWorld, t: String) {
     w.ensure_tenant(&t);
 }
 
-#[given(regex = r#"^tenant "(\S+)" exists with cross-tenant dedup opted out.*$"#)]
+#[given(regex = r#"^tenant "(\S+)" exists with the default per-tenant dedup.*$"#)]
 async fn given_isolated_tenant(w: &mut KisekiWorld, t: String) {
     w.ensure_tenant(&t);
 }

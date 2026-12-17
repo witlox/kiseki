@@ -6,9 +6,102 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
 
   Background:
     Given a Kiseki cluster with a system key manager
-    And system KEK "sys-kek-001" wrapping system DEKs
+    And system master key "sys-mk-001" in epoch 1
     And tenant "org-pharma" with tenant KMS at "kms.pharma.internal"
     And tenant KEK "pharma-kek-001" in epoch 1
+
+  # --- At rest ---
+
+  # I-K1, falsified at the device. A marker is written through the S3
+  # gateway in an inline-size and a chunk-size object; after a graceful
+  # stop every byte under the server's data dir is scanned for it. The
+  # scan also requires the large object to have reached disk, so an empty
+  # data dir cannot pass. Mutant: verification/mutants/I-K1.patch (the Rev 2 seal stores the plaintext).
+  @integration @lemma:I-K1
+  Scenario: No plaintext reaches a device (I-K1)
+    When a client S3 PUTs an inline-size and a chunk-size object carrying a plaintext marker
+    Then after the server stops, no file under its data dir contains the marker
+
+  # I-K2, falsified on the wire. A dedicated 3-node cluster with plaintext
+  # transport routes every Raft and fabric hop through a recording
+  # forwarder; the same marker objects are written to node-1. The step
+  # requires at least the large object's size to have crossed, so a tap
+  # that saw no replication cannot pass. Mutant: verification/mutants/I-K2.patch (the Rev 2 seal stores the plaintext).
+  @integration @multi-node @lemma:I-K2
+  Scenario: No plaintext crosses between nodes (I-K2)
+    Given a 3-node kiseki cluster whose inter-node traffic is recorded
+    When a client S3 PUTs the plaintext-marker objects to node-1
+    Then no byte that crossed between nodes contains the marker
+
+  # GH #109, fail closed. A storage node gets the system master key only
+  # from kiseki-keyserver, over mTLS with its fabric certificate; there is
+  # no built-in key. With the keyserver down at boot the node gives up
+  # waiting (1 s here, 45 s by default) and comes up NOT READY: /health
+  # answers 503 and data is refused with a retriable 503. When the
+  # keyserver starts, the node fetches the key in the background and
+  # serves. Mutant: hand the gateway a constant key at boot.
+  @integration @smoke
+  Scenario: A storage node without its master key is not ready and refuses data
+    Given a storage node whose keyserver is down at boot
+    Then the node's health endpoint reports not ready
+    And an S3 PUT to the node is refused as unavailable
+    When the node's keyserver starts
+    Then the node's health endpoint reports ready within 30 seconds
+    And an S3 PUT to the node succeeds
+
+  # I-K4, falsified on a running node (GH #332, ADR-003 Rev 2). The node
+  # holds tenant keys for 5 s and caches no plaintext. A chunk-size object
+  # is written and read back, so the read path works; then the keyserver
+  # stops. The node keeps its master key (#109: it stays ready), but once
+  # its tenant keys expire a read of the same object must be refused:
+  # holding the master key does not open a tenant's data. Under ADR-003
+  # Rev 1 the master key alone opened every chunk, so the read would
+  # succeed. Mutant: verification/mutants/I-K4.patch (the gateway sealing
+  # and opening with the Rev 1 calls).
+  @integration @lemma:I-K4
+  Scenario: Holding the master key does not open a tenant's data (I-K4)
+    Given a storage node that holds tenant keys for 5 seconds and caches no plaintext
+    When a client S3 PUTs a chunk-size object and reads it back
+    And the node's keyserver stops
+    Then the node's health endpoint still reports ready
+    And once the tenant keys have expired an S3 GET of the object is refused as unavailable
+
+  # I-K6, on a running node (GH #358). The node checks the keyserver's
+  # epochs every second. The running node must take the new epoch without
+  # a restart, and still read what it sealed under the old one; a node
+  # booting after the rotation must hold both epochs again, from its boot
+  # fetch alone (the restart turns the epoch checks off, so the watch
+  # cannot fill in what boot missed), and read both objects. Mutant:
+  # verification/mutants/I-K6.patch (a booting node fetches only the
+  # current epoch, as before #358).
+  @integration @lemma:I-K6
+  Scenario: A master-key rotation loses no access, live or across a restart (I-K6)
+    Given a storage node that checks its master key epochs every second
+    When a client S3 PUTs an object "before-rotation"
+    And the system master key is rotated on the keyserver
+    Then within 10 seconds the node seals under the new epoch and holds 2 epochs
+    When a client S3 PUTs an object "after-rotation"
+    Then both objects read back intact
+    When the storage node restarts with its epoch checks turned off
+    Then within 10 seconds the node seals under the new epoch and holds 2 epochs
+    And both objects read back intact
+
+  # GH #358, the cross-node half. The shard leader seals; every other node
+  # must open what it sealed, under the old epoch and the new one. The
+  # chunk-size object reaches followers over the chunk fabric, the
+  # inline-size one inside the Create delta (its Raft apply writes the
+  # envelope), and both names arrive through the follower's hydrator. A
+  # follower that never takes the new epoch cannot open the objects
+  # sealed after the rotation.
+  @integration @lemma:I-K6
+  Scenario: Every node takes a master-key rotation and opens what another node sealed (I-K6)
+    Given a 3-node kiseki cluster whose nodes check their master key epochs every second
+    When the shard leader stores the object "cross-before"
+    And the system master key is rotated on the cluster's keyserver
+    Then within 10 seconds every node seals under the new epoch and holds 2 epochs
+    When the shard leader stores the object "cross-after"
+    And the shard leader stores the object "inline-cross-after"
+    Then within 20 seconds every other node reads all three objects intact
 
   # --- Crypto-shred ---
 

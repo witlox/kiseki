@@ -1,0 +1,288 @@
+//! Storage-node client for `kiseki-keyserver` (GH #109, ADR-007
+//! amendment 2026-12-16).
+//!
+//! A storage node presents its `fabric` certificate and fetches the
+//! current system master key. The connection is mTLS, and the client
+//! requires the **server** certificate to carry the `keyserver` role, so
+//! a node never accepts a key from anything else that answers at a
+//! keyserver's address (a key it did not get from the key group would
+//! seal data no other node can open).
+//!
+//! TLS is done in a custom connector (tonic's own `ClientTlsConfig`
+//! cannot add a role check), the same shape as `kiseki-client`'s native
+//! transport: tonic dials `http://`, the connector does the handshake.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use kiseki_common::tenancy::KeyEpoch;
+use kiseki_crypto::keys::SystemMasterKey;
+use kiseki_proto::v1::key_manager_service_client::KeyManagerServiceClient;
+use kiseki_proto::v1::{CurrentEpochRequest, FetchMasterKeyRequest};
+use kiseki_transport::config::TlsConfig;
+use kiseki_transport::roles::ROLE_KEYSERVER;
+use rustls::pki_types::ServerName;
+use tonic::transport::{Channel, Endpoint};
+use zeroize::Zeroize;
+
+/// Where the keyservers are and how this node authenticates to them.
+#[derive(Debug, Clone)]
+pub struct KeyserverClientConfig {
+    /// `host:port` of each keyserver's `KeyManagerService`.
+    pub addrs: Vec<String>,
+    /// Cluster CA PEM.
+    pub ca_path: PathBuf,
+    /// This node's certificate PEM (must carry the `fabric` role).
+    pub cert_path: PathBuf,
+    /// This node's private key PEM.
+    pub key_path: PathBuf,
+}
+
+fn read(path: &Path) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))
+}
+
+fn server_name(addr: &str) -> Result<ServerName<'static>, String> {
+    let host = addr
+        .rsplit_once(':')
+        .map_or(addr, |(h, _)| h)
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    ServerName::try_from(host.to_owned()).map_err(|e| format!("keyserver address {addr}: {e}"))
+}
+
+/// An mTLS channel to one keyserver that refuses any server certificate
+/// without the `keyserver` role.
+///
+/// # Errors
+/// TLS material unreadable, or the connection or handshake failed.
+pub async fn connect(
+    cfg: &KeyserverClientConfig,
+    addr: &str,
+) -> Result<KeyManagerServiceClient<Channel>, String> {
+    Ok(KeyManagerServiceClient::new(channel(cfg, addr).await?))
+}
+
+async fn channel(cfg: &KeyserverClientConfig, addr: &str) -> Result<Channel, String> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let (ca, cert, key) = (
+        read(&cfg.ca_path)?,
+        read(&cfg.cert_path)?,
+        read(&cfg.key_path)?,
+    );
+    let mut tls = TlsConfig::client_config_requiring_server_role(&ca, &cert, &key, ROLE_KEYSERVER)
+        .map_err(|e| e.to_string())?;
+    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
+    let name = server_name(addr)?;
+    let target = addr.to_owned();
+    let channel = Endpoint::from_shared(format!("http://{addr}"))
+        .map_err(|e| e.to_string())?
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(10))
+        .connect_with_connector(tower::service_fn(move |_uri| {
+            let (connector, name, target) = (connector.clone(), name.clone(), target.clone());
+            async move {
+                let tcp = tokio::net::TcpStream::connect(&target).await?;
+                let tls = connector.connect(name, tcp).await?;
+                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(tls))
+            }
+        }))
+        .await
+        .map_err(|e| format!("keyserver {addr}: {e}"))?;
+    Ok(channel)
+}
+
+/// Fetch the group's current master key from the first keyserver in
+/// `cfg.addrs` that answers.
+///
+/// # Errors
+/// No keyserver answered, or one answered without usable key material;
+/// the error names every attempt.
+pub async fn fetch_current_master_key(
+    cfg: &KeyserverClientConfig,
+) -> Result<SystemMasterKey, String> {
+    let mut errors = Vec::new();
+    for addr in &cfg.addrs {
+        match fetch_from(cfg, addr).await {
+            Ok(k) => return Ok(k),
+            Err(e) => errors.push(e),
+        }
+    }
+    if errors.is_empty() {
+        errors.push("no keyserver address configured".into());
+    }
+    Err(errors.join("; "))
+}
+
+async fn fetch_from(cfg: &KeyserverClientConfig, addr: &str) -> Result<SystemMasterKey, String> {
+    let mut client = connect(cfg, addr).await?;
+    let epoch = client
+        .current_epoch(CurrentEpochRequest {})
+        .await
+        .map_err(|s| format!("keyserver {addr}: CurrentEpoch: {}", s.message()))?
+        .into_inner()
+        .current
+        .ok_or_else(|| format!("keyserver {addr}: no current epoch"))?;
+    let mut resp = client
+        .fetch_master_key(FetchMasterKeyRequest { epoch: Some(epoch) })
+        .await
+        .map_err(|s| format!("keyserver {addr}: FetchMasterKey: {}", s.message()))?
+        .into_inner();
+    let result = <[u8; 32]>::try_from(resp.key_material.as_slice())
+        .map(|m| SystemMasterKey::new(m, KeyEpoch(epoch.value)))
+        .map_err(|_| {
+            format!(
+                "keyserver {addr}: key material is {} bytes, not 32",
+                resp.key_material.len()
+            )
+        });
+    resp.key_material.zeroize();
+    result
+}
+
+/// The key group's epochs and the master keys this node lacks (GH #358).
+#[derive(Debug)]
+pub struct MasterKeyEpochs {
+    /// The epoch new data is sealed under.
+    pub current: KeyEpoch,
+    /// Every epoch the group still retains, the current one included.
+    pub retained: Vec<KeyEpoch>,
+    /// The keys for retained epochs not in the caller's `have` list.
+    pub fetched: Vec<SystemMasterKey>,
+}
+
+/// Ask the first keyserver that answers for the current and retained
+/// epochs, and fetch every one of them not in `have`, all from that one
+/// keyserver so the answer is consistent.
+///
+/// # Errors
+/// No keyserver answered completely; the error names every attempt.
+pub async fn fetch_master_key_epochs(
+    cfg: &KeyserverClientConfig,
+    have: &[KeyEpoch],
+) -> Result<MasterKeyEpochs, String> {
+    let mut errors = Vec::new();
+    for addr in &cfg.addrs {
+        match epochs_from(cfg, addr, have).await {
+            Ok(k) => return Ok(k),
+            Err(e) => errors.push(e),
+        }
+    }
+    if errors.is_empty() {
+        errors.push("no keyserver address configured".into());
+    }
+    Err(errors.join("; "))
+}
+
+async fn epochs_from(
+    cfg: &KeyserverClientConfig,
+    addr: &str,
+    have: &[KeyEpoch],
+) -> Result<MasterKeyEpochs, String> {
+    let mut client = connect(cfg, addr).await?;
+    let resp = client
+        .current_epoch(CurrentEpochRequest {})
+        .await
+        .map_err(|s| format!("keyserver {addr}: CurrentEpoch: {}", s.message()))?
+        .into_inner();
+    let current = resp
+        .current
+        .ok_or_else(|| format!("keyserver {addr}: no current epoch"))?;
+    let mut retained: Vec<KeyEpoch> = resp.retained.iter().map(|e| KeyEpoch(e.value)).collect();
+    if !retained.iter().any(|e| e.0 == current.value) {
+        retained.push(KeyEpoch(current.value));
+    }
+    retained.sort_by_key(|e| e.0);
+    retained.dedup();
+    let mut fetched = Vec::new();
+    for epoch in retained.iter().filter(|e| !have.contains(e)) {
+        let mut resp = client
+            .fetch_master_key(FetchMasterKeyRequest {
+                epoch: Some(kiseki_proto::v1::KeyEpoch { value: epoch.0 }),
+            })
+            .await
+            .map_err(|s| {
+                format!(
+                    "keyserver {addr}: FetchMasterKey {}: {}",
+                    epoch.0,
+                    s.message()
+                )
+            })?
+            .into_inner();
+        let key = <[u8; 32]>::try_from(resp.key_material.as_slice())
+            .map(|m| SystemMasterKey::new(m, *epoch))
+            .map_err(|_| {
+                format!(
+                    "keyserver {addr}: epoch {} key material is {} bytes, not 32",
+                    epoch.0,
+                    resp.key_material.len()
+                )
+            });
+        resp.key_material.zeroize();
+        fetched.push(key?);
+    }
+    Ok(MasterKeyEpochs {
+        current: KeyEpoch(current.value),
+        retained,
+        fetched,
+    })
+}
+
+/// A tenant's Internal-mode keys (GH #332), created on first use, from
+/// the first keyserver that answers. Writes go to the tenant key group's
+/// leader, so a follower's `UNAVAILABLE` moves on to the next address.
+///
+/// # Errors
+/// `TenantShredded` as soon as any keyserver says so (permanent);
+/// otherwise `Unavailable` once every keyserver failed. Each failure is
+/// logged.
+pub async fn ensure_tenant_keys(
+    cfg: &KeyserverClientConfig,
+    tenant: kiseki_common::ids::OrgId,
+) -> Result<crate::tenant_keys::TenantKeys, crate::KeyManagerError> {
+    use crate::KeyManagerError;
+    use kiseki_proto::v1::tenant_key_store_service_client::TenantKeyStoreServiceClient;
+    use kiseki_proto::v1::{OrgId as ProtoOrgId, TenantKeysRequest};
+
+    for addr in &cfg.addrs {
+        let ch = match channel(cfg, addr).await {
+            Ok(ch) => ch,
+            Err(e) => {
+                tracing::warn!(keyserver = %addr, error = %e, "tenant keys: connect failed");
+                continue;
+            }
+        };
+        let req = TenantKeysRequest {
+            tenant_id: Some(ProtoOrgId {
+                value: tenant.0.to_string(),
+            }),
+        };
+        match TenantKeyStoreServiceClient::new(ch)
+            .ensure_tenant_keys(req)
+            .await
+        {
+            Ok(resp) => {
+                let mut resp = resp.into_inner();
+                let keks: Vec<(u64, Vec<u8>)> = resp
+                    .keks
+                    .iter_mut()
+                    .map(|k| (k.epoch, std::mem::take(&mut k.key_material)))
+                    .collect();
+                return crate::tenant_keys::TenantKeys::from_parts(
+                    tenant,
+                    keks,
+                    std::mem::take(&mut resp.wrapped_root),
+                );
+            }
+            Err(s) if s.code() == tonic::Code::FailedPrecondition => {
+                return Err(KeyManagerError::TenantShredded);
+            }
+            Err(s) => {
+                tracing::warn!(keyserver = %addr, code = ?s.code(), error = %s.message(), "tenant keys: EnsureTenantKeys failed");
+            }
+        }
+    }
+    Err(KeyManagerError::Unavailable)
+}

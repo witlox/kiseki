@@ -298,7 +298,7 @@ async fn fresh_chunk_write_emits_chunk_and_delta_proposal() {
         "delta must reference the new chunk"
     );
     assert_eq!(
-        proposal.delta.chunk_refs[0].0, proposal.new_chunks[0].chunk_id,
+        proposal.delta.chunk_refs[0].chunk_id.0, proposal.new_chunks[0].chunk_id,
         "chunk_refs and new_chunks must agree on the chunk id"
     );
 }

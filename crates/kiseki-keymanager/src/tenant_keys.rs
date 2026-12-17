@@ -1,0 +1,287 @@
+//! Internal-mode tenant keys (GH #332).
+//!
+//! ADR-028 §6 (amended 2026-12-16) keeps Internal-mode tenant KEKs in a
+//! Raft group of their own inside `kiseki-keyserver`, separate from the
+//! system master keys: its own group id, log directory and at-rest
+//! sealing key. ADR-044 rev 3 gives each tenant a **tenant root**, 32
+//! CSPRNG bytes stored only wrapped under the tenant's KEK; the dedup key
+//! and ADR-003 Rev 2's chunk-secret scope key derive from it.
+//!
+//! The root is generated once and never changes. KEK rotation adds a KEK
+//! epoch and re-wraps the root (`I-K20`); earlier KEKs stay for objects
+//! wrapped under them. Crypto-shred removes a tenant's KEKs and root and
+//! leaves a tombstone, so the id cannot be re-created (`I-K5`). Shred
+//! does not yet erase the KEK from disk: GH #362.
+
+use std::collections::BTreeMap;
+
+use kiseki_common::ids::OrgId;
+use zeroize::Zeroizing;
+
+use crate::error::KeyManagerError;
+use crate::internal_provider::InternalProvider;
+use crate::provider::TenantKmsProvider;
+use crate::raft::openraft_store::GroupKind;
+use crate::raft::types::KeyResponse;
+use crate::raft::{KeyGroupStorage, KeyGroupTls, OpenRaftKeyStore};
+use crate::raft_store::KeyCommand;
+
+/// AAD binding a wrapped root to its tenant (`I-K17`).
+#[must_use]
+pub fn root_aad(tenant: OrgId) -> Vec<u8> {
+    let mut aad = b"kiseki 2026-12-16 tenant-root v1/".to_vec();
+    aad.extend_from_slice(tenant.0.as_bytes());
+    aad
+}
+
+fn wrap_root(kek: &[u8; 32], tenant: OrgId, root: &[u8; 32]) -> Result<Vec<u8>, KeyManagerError> {
+    InternalProvider::new(kek.to_vec())
+        .wrap(root, &root_aad(tenant))
+        .map_err(|_| KeyManagerError::KeyGenerationFailed)
+}
+
+fn random32() -> Result<Zeroizing<[u8; 32]>, KeyManagerError> {
+    let mut k = Zeroizing::new([0u8; 32]);
+    aws_lc_rs::rand::fill(&mut *k).map_err(|_| KeyManagerError::KeyGenerationFailed)?;
+    Ok(k)
+}
+
+/// One tenant's key material: every KEK epoch and the root wrapped under
+/// the newest. Tenant key material (`I-K15`): hold it only under the
+/// crypto-shred cache TTL.
+pub struct TenantKeys {
+    tenant: OrgId,
+    /// Ascending by epoch; never empty.
+    keks: Vec<(u64, Zeroizing<[u8; 32]>)>,
+    wrapped_root: Vec<u8>,
+}
+
+impl std::fmt::Debug for TenantKeys {
+    // I-K8: never print key material.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TenantKeys")
+            .field("tenant", &self.tenant)
+            .field("current_epoch", &self.current_epoch())
+            .finish_non_exhaustive()
+    }
+}
+
+impl TenantKeys {
+    /// Assemble from delivered parts (the storage node's client).
+    ///
+    /// # Errors
+    /// `TenantNotFound` if `keks` is empty or a KEK is not 32 bytes.
+    pub fn from_parts(
+        tenant: OrgId,
+        keks: impl IntoIterator<Item = (u64, Vec<u8>)>,
+        wrapped_root: Vec<u8>,
+    ) -> Result<Self, KeyManagerError> {
+        let mut out = Vec::new();
+        for (epoch, k) in keks {
+            let k = Zeroizing::new(k);
+            let arr: [u8; 32] = k
+                .as_slice()
+                .try_into()
+                .map_err(|_| KeyManagerError::TenantNotFound)?;
+            out.push((epoch, Zeroizing::new(arr)));
+        }
+        if out.is_empty() {
+            return Err(KeyManagerError::TenantNotFound);
+        }
+        out.sort_by_key(|(e, _)| *e);
+        Ok(Self {
+            tenant,
+            keks: out,
+            wrapped_root,
+        })
+    }
+
+    /// The tenant.
+    #[must_use]
+    pub fn tenant(&self) -> OrgId {
+        self.tenant
+    }
+
+    /// The newest KEK epoch.
+    #[must_use]
+    pub fn current_epoch(&self) -> u64 {
+        self.keks.last().map_or(0, |(e, _)| *e)
+    }
+
+    /// The newest KEK.
+    #[must_use]
+    pub fn current_kek(&self) -> &[u8; 32] {
+        // `keks` is never empty (constructors guarantee it).
+        &self.keks[self.keks.len() - 1].1
+    }
+
+    /// The KEK of `epoch`, if retained.
+    #[must_use]
+    pub fn kek(&self, epoch: u64) -> Option<&[u8; 32]> {
+        self.keks
+            .iter()
+            .find(|(e, _)| *e == epoch)
+            .map(|(_, k)| &**k)
+    }
+
+    /// Every retained KEK epoch, ascending.
+    pub fn keks(&self) -> impl Iterator<Item = (u64, &[u8; 32])> {
+        self.keks.iter().map(|(e, k)| (*e, &**k))
+    }
+
+    /// The root, wrapped under the newest KEK.
+    #[must_use]
+    pub fn wrapped_root(&self) -> &[u8] {
+        &self.wrapped_root
+    }
+
+    /// Unwrap the tenant root.
+    ///
+    /// # Errors
+    /// `TenantNotFound` if the wrapped root does not open under the
+    /// newest KEK for this tenant.
+    pub fn unwrap_root(&self) -> Result<Zeroizing<[u8; 32]>, KeyManagerError> {
+        let plain = Zeroizing::new(
+            InternalProvider::new(self.current_kek().to_vec())
+                .unwrap(&self.wrapped_root, &root_aad(self.tenant))
+                .map_err(|_| KeyManagerError::TenantNotFound)?,
+        );
+        let arr: [u8; 32] = plain
+            .as_slice()
+            .try_into()
+            .map_err(|_| KeyManagerError::TenantNotFound)?;
+        Ok(Zeroizing::new(arr))
+    }
+}
+
+/// One member of the tenant key group.
+pub struct TenantKeyGroup {
+    store: OpenRaftKeyStore,
+}
+
+impl TenantKeyGroup {
+    /// Start this member. Arguments as [`OpenRaftKeyStore::new`]; with
+    /// `registry`, a multi-member group registers on that shared Raft
+    /// listener (the keyserver's, alongside the system group). Returns
+    /// once the group has a leader.
+    ///
+    /// # Errors
+    /// As [`OpenRaftKeyStore::new`].
+    pub async fn start(
+        node_id: u64,
+        peers: &BTreeMap<u64, String>,
+        storage: Option<KeyGroupStorage<'_>>,
+        tls: Option<KeyGroupTls>,
+        registry: Option<kiseki_raft::RegistryHandle>,
+    ) -> Result<Self, KeyManagerError> {
+        let store =
+            OpenRaftKeyStore::start(GroupKind::Tenant, node_id, peers, storage, tls, registry)
+                .await?;
+        Ok(Self { store })
+    }
+
+    /// This member's view of a tenant's keys.
+    ///
+    /// # Errors
+    /// `TenantShredded` or `TenantNotFound`.
+    pub async fn fetch(&self, tenant: OrgId) -> Result<TenantKeys, KeyManagerError> {
+        let inner = self.store.state.lock().await;
+        if inner.shredded.contains(&tenant.0) {
+            return Err(KeyManagerError::TenantShredded);
+        }
+        let entry = inner
+            .tenants
+            .get(&tenant.0)
+            .ok_or(KeyManagerError::TenantNotFound)?;
+        Ok(TenantKeys {
+            tenant,
+            keks: entry
+                .keks
+                .iter()
+                .map(|(e, k)| (*e, Zeroizing::new(**k)))
+                .collect(),
+            wrapped_root: entry.wrapped_root.clone(),
+        })
+    }
+
+    /// The tenant's keys, creating them if it has none: a fresh KEK
+    /// (epoch 1) and a fresh root wrapped under it. Idempotent: the first
+    /// committed create wins. Writes succeed on the leader only.
+    ///
+    /// # Errors
+    /// `TenantShredded`; `Unavailable` off the leader or without quorum.
+    pub async fn ensure(&self, tenant: OrgId) -> Result<TenantKeys, KeyManagerError> {
+        match self.fetch(tenant).await {
+            Err(KeyManagerError::TenantNotFound) => {}
+            other => return other,
+        }
+        let kek = random32()?;
+        let root = random32()?;
+        let wrapped_root = wrap_root(&kek, tenant, &root)?;
+        let resp = self
+            .store
+            .raft
+            .client_write(KeyCommand::CreateTenant {
+                tenant: tenant.0,
+                kek: kek.to_vec(),
+                wrapped_root,
+            })
+            .await
+            .map_err(|_| KeyManagerError::Unavailable)?;
+        if matches!(resp.data, KeyResponse::Shredded) {
+            return Err(KeyManagerError::TenantShredded);
+        }
+        self.fetch(tenant).await
+    }
+
+    /// Rotate the tenant's KEK: a new current KEK, the root re-wrapped
+    /// under it, earlier KEKs kept. Returns the new epoch.
+    ///
+    /// # Errors
+    /// `TenantShredded`, `TenantNotFound`; `Unavailable` off the leader.
+    pub async fn rotate_kek(&self, tenant: OrgId) -> Result<u64, KeyManagerError> {
+        let current = self.fetch(tenant).await?;
+        let root = current.unwrap_root()?;
+        let epoch = current.current_epoch() + 1;
+        let kek = random32()?;
+        let wrapped_root = wrap_root(&kek, tenant, &root)?;
+        let resp = self
+            .store
+            .raft
+            .client_write(KeyCommand::RotateTenantKek {
+                tenant: tenant.0,
+                epoch,
+                kek: kek.to_vec(),
+                wrapped_root,
+            })
+            .await
+            .map_err(|_| KeyManagerError::Unavailable)?;
+        if matches!(resp.data, KeyResponse::Shredded) {
+            return Err(KeyManagerError::TenantShredded);
+        }
+        Ok(epoch)
+    }
+
+    /// Crypto-shred the tenant (`I-K5`). Irreversible.
+    ///
+    /// # Errors
+    /// `Unavailable` off the leader or without quorum.
+    pub async fn shred(&self, tenant: OrgId) -> Result<(), KeyManagerError> {
+        self.store
+            .raft
+            .client_write(KeyCommand::ShredTenant { tenant: tenant.0 })
+            .await
+            .map_err(|_| KeyManagerError::Unavailable)?;
+        Ok(())
+    }
+
+    /// Whether this member currently leads the group.
+    pub async fn is_leader(&self) -> bool {
+        self.store.is_leader().await
+    }
+
+    /// Stop this member.
+    pub async fn shutdown(self) {
+        self.store.shutdown().await;
+    }
+}

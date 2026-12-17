@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-crypto/src/object_key.rs b/crates/kiseki-crypto/src/object_key.rs
+index 73c5db4f..12cd4702 100644
+--- a/crates/kiseki-crypto/src/object_key.rs
++++ b/crates/kiseki-crypto/src/object_key.rs
+@@ -316,6 +316,9 @@ pub fn seal_object(
+     let mut auth_tag = [0u8; GCM_TAG_LEN];
+     auth_tag.copy_from_slice(&ct[tag_start..]);
+     ct.truncate(tag_start);
++    // MUTANT: encryption bypassed; the plaintext is stored.
++    let _ = ct;
++    let ct = plaintext.to_vec();
+     Ok(Envelope {
+         ciphertext: ct,
+         auth_tag,

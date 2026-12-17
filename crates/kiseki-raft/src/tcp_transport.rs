@@ -292,6 +292,42 @@ pub fn classify_network_error(err: &io::Error) -> Option<NetworkErrorKind> {
 ///
 /// Carries the `shard_id` for this Raft group so every outbound RPC
 /// frame includes it; the peer's listener routes by it.
+/// The node's Raft TLS, installed once at start-up (GH #339).
+///
+/// A storage node runs every Raft group (control plane and shards) and
+/// the aux channels (intent gather, consumer positions) over one port
+/// (ADR-041). Rather than thread a config through each constructor, the
+/// server installs it here once, and every constructor that is given no
+/// config ([`TcpNetworkFactory::new`], [`RaftRpcListener::new`] with
+/// `None`, the aux calls with `None`) uses it. An explicit config still
+/// wins, which is how the keyserver's group keeps its own role.
+/// Without an installed config those constructors stay plaintext, for
+/// tests and the dev profile.
+static CLUSTER_TLS: std::sync::OnceLock<(Arc<rustls::ClientConfig>, Arc<rustls::ServerConfig>)> =
+    std::sync::OnceLock::new();
+
+/// Install the node's Raft TLS (client and server halves). Call once,
+/// before the first Raft group or listener is built.
+///
+/// # Errors
+/// If a config was already installed.
+pub fn install_cluster_tls(
+    client: Arc<rustls::ClientConfig>,
+    server: Arc<rustls::ServerConfig>,
+) -> Result<(), &'static str> {
+    CLUSTER_TLS
+        .set((client, server))
+        .map_err(|_| "Raft TLS is already installed")
+}
+
+fn cluster_client_tls() -> Option<Arc<rustls::ClientConfig>> {
+    CLUSTER_TLS.get().map(|(c, _)| Arc::clone(c))
+}
+
+fn cluster_server_tls() -> Option<Arc<rustls::ServerConfig>> {
+    CLUSTER_TLS.get().map(|(_, s)| Arc::clone(s))
+}
+
 pub struct TcpNetworkFactory<C: RaftTypeConfig> {
     _phantom: std::marker::PhantomData<C>,
     shard_id: ShardId,
@@ -299,14 +335,15 @@ pub struct TcpNetworkFactory<C: RaftTypeConfig> {
 }
 
 impl<C: RaftTypeConfig> TcpNetworkFactory<C> {
-    /// Create a plaintext (dev mode) transport factory bound to a
-    /// specific shard.
+    /// Create a transport factory bound to a specific shard, using the
+    /// installed cluster TLS ([`install_cluster_tls`]), or plaintext if
+    /// none was installed (tests, dev mode).
     #[must_use]
     pub fn new(shard_id: ShardId) -> Self {
         Self {
             _phantom: std::marker::PhantomData,
             shard_id,
-            tls_config: None,
+            tls_config: cluster_client_tls(),
         }
     }
 
@@ -592,6 +629,25 @@ async fn rpc_call_plain<Req: Serialize, Resp: DeserializeOwned>(
 /// outbound-latency sleep BEFORE writing the request (post-handshake
 /// — TLS connect is itself >1 RTT and the goal is to model app-level
 /// RTT on top of an already-warm connection).
+/// The TLS server name for a Raft peer address `host:port`: an IP
+/// literal (IPv6 in brackets) verifies against an IP SAN, anything else
+/// against a DNS SAN. Peers used to be IP-only, which made every
+/// hostname peer list (compose files: `kiseki-node1:9300`) fail with
+/// "invalid Raft peer address" under TLS, and broke IPv6 peers.
+fn tls_server_name(addr: &str) -> io::Result<ServerName<'static>> {
+    let host = addr
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| network_error(NetworkErrorKind::Transport, "invalid Raft peer address"))?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(ServerName::IpAddress(ip.into()));
+    }
+    ServerName::try_from(host.to_owned())
+        .map_err(|_| network_error(NetworkErrorKind::Transport, "invalid Raft peer address"))
+}
+
 async fn rpc_call_tls<Req: Serialize, Resp: DeserializeOwned>(
     addr: &str,
     shard_id: ShardId,
@@ -602,12 +658,7 @@ async fn rpc_call_tls<Req: Serialize, Resp: DeserializeOwned>(
     let tcp = TcpStream::connect(addr).await?;
     let connector = tokio_rustls::TlsConnector::from(Arc::clone(tls_config));
 
-    let ip: std::net::IpAddr = addr
-        .split(':')
-        .next()
-        .and_then(|h| h.parse().ok())
-        .ok_or_else(|| network_error(NetworkErrorKind::Transport, "invalid Raft peer address"))?;
-    let server_name = ServerName::IpAddress(ip.into());
+    let server_name = tls_server_name(addr)?;
 
     let mut tls_stream = connector
         .connect(server_name, tcp)
@@ -701,15 +752,7 @@ impl PeerConnPool {
             None => Ok(PooledStream::Plain(tcp)),
             Some(cfg) => {
                 let connector = tokio_rustls::TlsConnector::from(Arc::clone(cfg));
-                let ip: std::net::IpAddr = self
-                    .addr
-                    .split(':')
-                    .next()
-                    .and_then(|h| h.parse().ok())
-                    .ok_or_else(|| {
-                        network_error(NetworkErrorKind::Transport, "invalid Raft peer address")
-                    })?;
-                let server_name = ServerName::IpAddress(ip.into());
+                let server_name = tls_server_name(&self.addr)?;
                 let tls = connector
                     .connect(server_name, tcp)
                     .await
@@ -999,15 +1042,7 @@ impl AuxMuxPool {
                 }
                 Some(cfg) => {
                     let connector = tokio_rustls::TlsConnector::from(Arc::clone(cfg));
-                    let ip: std::net::IpAddr = self
-                        .addr
-                        .split(':')
-                        .next()
-                        .and_then(|h| h.parse().ok())
-                        .ok_or_else(|| {
-                            network_error(NetworkErrorKind::Transport, "invalid Raft peer address")
-                        })?;
-                    let server_name = ServerName::IpAddress(ip.into());
+                    let server_name = tls_server_name(&self.addr)?;
                     let tls = connector
                         .connect(server_name, tcp)
                         .await
@@ -1213,6 +1248,8 @@ fn get_or_create_aux_mux_pool(
     addr: &str,
     tls_config: Option<&Arc<rustls::ClientConfig>>,
 ) -> Arc<AuxMuxPool> {
+    let installed = tls_config.is_none().then(cluster_client_tls).flatten();
+    let tls_config = tls_config.or(installed.as_ref());
     let pools = AUX_MUX_POOLS.get_or_init(DashMap::new);
     let key = (addr.to_string(), tls_config.is_some());
     if let Some(p) = pools.get(&key) {
@@ -1297,15 +1334,7 @@ impl TcpNetwork {
             None => Ok(RaftConn::Plain(tcp)),
             Some(tls_config) => {
                 let connector = tokio_rustls::TlsConnector::from(Arc::clone(tls_config));
-                let ip: std::net::IpAddr = self
-                    .addr
-                    .split(':')
-                    .next()
-                    .and_then(|h| h.parse().ok())
-                    .ok_or_else(|| {
-                        network_error(NetworkErrorKind::Transport, "invalid Raft peer address")
-                    })?;
-                let server_name = ServerName::IpAddress(ip.into());
+                let server_name = tls_server_name(&self.addr)?;
                 let tls_stream = connector
                     .connect(server_name, tcp)
                     .await
@@ -1607,7 +1636,10 @@ pub struct RaftRpcListener {
 impl RaftRpcListener {
     #[must_use]
     pub fn new(addr: String, tls_config: Option<Arc<rustls::ServerConfig>>) -> Self {
-        let acceptor = tls_config.map(TlsAcceptor::from);
+        // `None` means the installed cluster TLS, if any (GH #339).
+        let acceptor = tls_config
+            .or_else(cluster_server_tls)
+            .map(TlsAcceptor::from);
         Self {
             addr,
             tls_acceptor: ArcSwap::from_pointee(acceptor),
@@ -2249,6 +2281,24 @@ mod tests {
 
     /// ADV-S1: oversized length prefix is rejected without allocating
     /// a buffer of that size.
+    #[test]
+    fn tls_server_name_accepts_ip_ipv6_and_hostname_peers() {
+        assert!(matches!(
+            tls_server_name("10.0.0.1:9300").unwrap(),
+            ServerName::IpAddress(_)
+        ));
+        assert!(matches!(
+            tls_server_name("[::1]:9300").unwrap(),
+            ServerName::IpAddress(_)
+        ));
+        match tls_server_name("kiseki-node1:9300").unwrap() {
+            ServerName::DnsName(n) => assert_eq!(n.as_ref(), "kiseki-node1"),
+            other => panic!("expected a DNS name, got {other:?}"),
+        }
+        assert!(tls_server_name("no-port").is_err());
+        assert!(tls_server_name(":9300").is_err());
+    }
+
     #[tokio::test]
     async fn server_drops_oversized_rpc_request() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

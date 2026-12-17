@@ -51,7 +51,6 @@ uuid = { workspace = true }
 tempfile = "3"
 
 [dev-dependencies]
-kiseki-control = { workspace = true }
 # Manual CPU profiling of the 3-node committer probe
 # (tests/committer_round_probe.rs::profile_pipelined_drain_flamegraph).
 # pprof samples via `setitimer`, not `perf_event_open`, so it needs

@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Phase 24 step 1: one obligation row per safety lemma, and no verdict
+above the evidence its row records.
+
+The theorem (`specs/theorem.md`) derives the safety clauses from 45 safety
+lemmas. Whether the shipped code meets each lemma is a separate question.
+This gate keeps the answer in one machine-checked table: the
+`lemma-obligations` section of `specs/architecture/enforcement-map.md`.
+
+Columns:
+
+    | lemma | clause | enforcement point | Anneal unit | kernel ⇒ lemma bridge |
+    | caller evidence | mutant | verdict | notes |
+
+Each column is `—` (nothing yet) or evidence the gate can locate:
+
+* enforcement point: `path::symbol` entries separated by `; `. The file
+  exists and the symbol occurs in it.
+* Anneal unit: `inplace_*` names separated by `, `. The unit directory
+  exists and its README row claims the lemma.
+* kernel ⇒ lemma bridge: Lean declaration names. Each is in `verify.sh`'s
+  `REPLAY_DECLS`.
+* caller evidence: free text citing `path:line`. Every cited path exists.
+* mutant: `killed (YYYY-MM-DD)` or `survived (YYYY-MM-DD)`, and
+  `verification/mutants/<lemma>.patch` exists.
+
+Scenario tags are computed, not typed: a scenario tagged `@lemma:<ID>` that
+is not `@deferred-feature` or `@e2e-deferred` counts.
+
+Verdicts, lowest first. A verdict needs the evidence on its line:
+
+    UNCHECKED    nothing
+    UNBUILT      notes name an issue (`#123`)
+    PROVEN-ONLY  an Anneal unit, or a kernel ⇒ lemma bridge
+    WIRED        an enforcement point and caller evidence
+    ENFORCED     every column: WIRED's, an Anneal unit and a kernel => lemma
+                 bridge, at least one tagged scenario, and a killed mutant
+
+A row whose evidence cannot be located fails; it does not pass.
+"""
+from __future__ import annotations
+
+import importlib.util
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+MAP = ROOT / "specs" / "architecture" / "enforcement-map.md"
+FEATURES = ROOT / "specs" / "features"
+VERIFY_SH = ROOT / "verification" / "verify.sh"
+MUTANTS = ROOT / "verification" / "mutants"
+BEGIN, END = "<!-- lemma-obligations:begin -->", "<!-- lemma-obligations:end -->"
+VERDICTS = ["UNCHECKED", "UNBUILT", "PROVEN-ONLY", "WIRED", "ENFORCED"]
+SAFETY = ["T", "O", "D", "R", "I", "N", "A"]
+NONE = "—"
+
+
+def load(name: str, file: str):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "verification" / file)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def safety_lemmas() -> dict[str, str]:
+    """lemma ID -> its clause, from the theorem's section-5 table."""
+    _, rows = load("lemma_index", "lemma-index.py").table()
+    return {iid: c for c in SAFETY for iid in rows.get(c, ([], 0))[0]}
+
+
+def unit_claims() -> dict[str, set[str]]:
+    """Anneal unit directory -> IDs its README row claims."""
+    ia = load("invariant_attribution", "invariant-attribution.py")
+    out: dict[str, set[str]] = {}
+    for raw in ia.README.read_text(errors="replace").splitlines():
+        m = ia.ROW.match(raw)
+        if not m:
+            continue
+        cells = [c.strip() for c in m.group(2).split("|")]
+        if len(cells) >= 6:
+            unit = re.search(r"(inplace_[a-z0-9_]+)", cells[0])
+            if unit:
+                out.setdefault(unit.group(1), set()).update(ia.expand_ranges(cells[3])[0])
+    return out
+
+
+def replay_decls() -> set[str]:
+    text = VERIFY_SH.read_text()
+    block = text.split("REPLAY_DECLS=(", 1)[1].split("\n)", 1)[0]
+    return {line.strip() for line in block.splitlines() if line.strip().startswith("Kiseki.")}
+
+
+def tagged_scenarios() -> dict[str, list[str]]:
+    """lemma ID -> runnable scenarios tagged `@lemma:<ID>`."""
+    out: dict[str, list[str]] = {}
+    for f in sorted(FEATURES.glob("*.feature")):
+        feature_tags: set[str] = set()
+        pending: set[str] = set()
+        seen_feature = False
+        for n, line in enumerate(f.read_text().splitlines(), 1):
+            s = line.strip()
+            if s.startswith("@"):
+                pending |= set(s.split())
+            elif s.startswith("Feature:"):
+                feature_tags, pending, seen_feature = pending, set(), True
+            elif seen_feature and re.match(r"(Scenario|Scenario Outline|Example):", s):
+                tags = feature_tags | pending
+                pending = set()
+                if tags & {"@deferred-feature", "@e2e-deferred"}:
+                    continue
+                for t in tags:
+                    if t.startswith("@lemma:"):
+                        out.setdefault(t[len("@lemma:"):], []).append(f"{f.name}:{n}")
+            elif s and not s.startswith("#"):
+                pending = set() if not s.startswith("@") else pending
+    return out
+
+
+def parse_table() -> list[list[str]]:
+    text = MAP.read_text()
+    if BEGIN not in text or END not in text:
+        raise SystemExit(f"lemma-obligations: markers not found in {MAP.relative_to(ROOT)}")
+    body = text.split(BEGIN, 1)[1].split(END, 1)[0]
+    rows = []
+    for line in body.splitlines():
+        if not line.startswith("| ") or set(line.replace("|", "").strip()) <= {"-", " "}:
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if cells[0] == "lemma":
+            continue
+        rows.append(cells)
+    return rows
+
+
+def main() -> int:
+    lemmas = safety_lemmas()
+    claims = unit_claims()
+    decls = replay_decls()
+    tags = tagged_scenarios()
+    errors: list[str] = []
+    seen: set[str] = set()
+    tally = {v: 0 for v in VERDICTS}
+
+    for cells in parse_table():
+        if len(cells) != 9:
+            errors.append(f"row `{cells[0]}`: {len(cells)} cells, want 9")
+            continue
+        lemma, clause, point, unit, bridge, caller, mutant, verdict, notes = cells
+        lemma = lemma.strip("`")
+        if lemma in seen:
+            errors.append(f"{lemma}: two rows")
+        seen.add(lemma)
+        if lemma not in lemmas:
+            errors.append(f"{lemma}: not a safety lemma in theorem.md section 5")
+            continue
+        if clause != lemmas[lemma]:
+            errors.append(f"{lemma}: clause column says {clause}, section 5 says {lemmas[lemma]}")
+
+        if point != NONE:
+            for entry in point.split("; "):
+                m = re.fullmatch(r"`([^`]+)::([A-Za-z_][A-Za-z0-9_]*)`", entry.strip())
+                if not m:
+                    errors.append(f"{lemma}: enforcement point `{entry}` is not `path::symbol`")
+                    continue
+                path = ROOT / m.group(1)
+                if not path.is_file():
+                    errors.append(f"{lemma}: enforcement point file {m.group(1)} does not exist")
+                elif not re.search(rf"\b{re.escape(m.group(2))}\b", path.read_text(errors="replace")):
+                    errors.append(f"{lemma}: symbol {m.group(2)} does not occur in {m.group(1)}")
+        if unit != NONE:
+            for u in (x.strip().strip("`") for x in unit.split(",")):
+                if not (ROOT / "verification" / u).is_dir():
+                    errors.append(f"{lemma}: Anneal unit {u} does not exist")
+                elif lemma not in claims.get(u, set()):
+                    errors.append(f"{lemma}: Anneal unit {u}'s README row does not claim it")
+        if bridge != NONE:
+            for b in (x.strip().strip("`") for x in bridge.split(",")):
+                if not any(d == b or d.endswith("." + b) for d in decls):
+                    errors.append(f"{lemma}: bridge {b} is not in REPLAY_DECLS")
+        if caller != NONE:
+            cited = re.findall(r"`?((?:crates|verification|specs)/[^\s`:]+):\d+", caller)
+            if not cited:
+                errors.append(f"{lemma}: caller evidence cites no `path:line`")
+            for c in cited:
+                if not (ROOT / c).is_file():
+                    errors.append(f"{lemma}: caller evidence cites {c}, which does not exist")
+        if mutant != NONE:
+            if not re.fullmatch(r"(killed|survived) \(\d{4}-\d{2}-\d{2}\)", mutant):
+                errors.append(f"{lemma}: mutant `{mutant}` is not `killed|survived (YYYY-MM-DD)`")
+            if not (MUTANTS / f"{lemma}.patch").is_file():
+                errors.append(f"{lemma}: mutant recorded but verification/mutants/{lemma}.patch is missing")
+
+        if verdict not in VERDICTS:
+            errors.append(f"{lemma}: verdict `{verdict}` is not one of {VERDICTS}")
+            continue
+        tally[verdict] += 1
+        need = []
+        if verdict == "UNBUILT" and not re.search(r"#\d+", notes):
+            need.append("an issue in notes")
+        if verdict == "PROVEN-ONLY" and unit == NONE and bridge == NONE:
+            need.append("an Anneal unit or a bridge")
+        if verdict in ("WIRED", "ENFORCED"):
+            if point == NONE:
+                need.append("an enforcement point")
+            if caller == NONE:
+                need.append("caller evidence")
+        if verdict == "ENFORCED":
+            if unit == NONE:
+                need.append("an Anneal unit")
+            if bridge == NONE:
+                need.append("a kernel => lemma bridge")
+            if not tags.get(lemma):
+                need.append("a runnable scenario tagged @lemma:" + lemma)
+            if not mutant.startswith("killed"):
+                need.append("a killed mutant")
+        if need:
+            errors.append(f"{lemma}: verdict {verdict} lacks " + ", ".join(need))
+
+    for lemma in sorted(set(lemmas) - seen):
+        errors.append(f"{lemma}: safety lemma with no obligation row")
+    for t in sorted(set(tags) - set(lemmas)):
+        errors.append(f"@lemma:{t} tags a scenario, but {t} is not a safety lemma")
+
+    if errors:
+        print("lemma-obligations: FAIL", file=sys.stderr)
+        for e in errors:
+            print(f"  - {e}", file=sys.stderr)
+        return 1
+    summary = ", ".join(f"{tally[v]} {v}" for v in VERDICTS)
+    print(f"lemma-obligations: OK — {len(seen)} safety lemmas; {summary}; "
+          f"{sum(1 for l in lemmas if tags.get(l))} with a tagged scenario")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

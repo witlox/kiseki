@@ -62,10 +62,13 @@ open Kiseki.Protocols.HydratorCompactionGap (DeltaRecord foldDelta replayPrefix
 def SeqNumbered (log : List DeltaRecord) : Prop :=
   ∀ i d r, log.drop i = d :: r → d.seq = i + 1
 
-/-- A `read_deltas` reply is a contiguous run of the log. `logPrunedError`
-    and `transientError` carry no deltas, so nothing is required of them. -/
+/-- A `read_deltas` reply is a contiguous run of the log. A pulled shard
+    base is the replay of a prefix of the log (ADR-040 §D6.2: the voter that
+    serves it is caught up to `p`). `logPrunedError` and `transientError`
+    carry no deltas, so nothing is required of them. -/
 def Honest (log : List DeltaRecord) : ReadDeltasResult → Prop
   | .deltas _ batch => ∃ j k, batch = (log.drop j).take k
+  | .baseInstalled p base => base = replayPrefix log p ∧ p ≤ log.length
   | _ => True
 
 /-- The module invariant the bridge carries: the derived state is the replay
@@ -140,9 +143,27 @@ theorem step_preserves_consistent (maxRetries : Nat) (log : List DeltaRecord)
     Consistent log (stepShardHydrator maxRetries st res) := by
   cases hH : st.haltedCompactionGap with
   | true =>
-    have : stepShardHydrator maxRetries st res = st := by
-      unfold stepShardHydrator; rw [hH, ite_eq_left rfl]
-    rw [this]; exact hC
+    cases res with
+    | baseInstalled p base =>
+      -- ADR-040 §D6.2: the install is the replay up to `p`, inside the log.
+      unfold stepShardHydrator
+      rw [hH, ite_eq_left rfl]
+      dsimp only
+      cases Nat.decLe st.lastAppliedSeq p with
+      | isTrue h => rw [ite_eq_left h]; exact ⟨hRes.1, hRes.2⟩
+      | isFalse h => rw [ite_eq_right h]; exact hC
+    | logPrunedError g =>
+      have : stepShardHydrator maxRetries st (.logPrunedError g) = st := by
+        unfold stepShardHydrator; rw [hH, ite_eq_left rfl]
+      rw [this]; exact hC
+    | deltas tip batch =>
+      have : stepShardHydrator maxRetries st (.deltas tip batch) = st := by
+        unfold stepShardHydrator; rw [hH, ite_eq_left rfl]
+      rw [this]; exact hC
+    | transientError =>
+      have : stepShardHydrator maxRetries st .transientError = st := by
+        unfold stepShardHydrator; rw [hH, ite_eq_left rfl]
+      rw [this]; exact hC
   | false =>
     cases res with
     | logPrunedError g =>
@@ -153,12 +174,14 @@ theorem step_preserves_consistent (maxRetries : Nat) (log : List DeltaRecord)
       | isTrue h => rw [ite_eq_left h]; exact hC
       | isFalse h => rw [ite_eq_right h]; exact hC
     | transientError =>
-      unfold stepShardHydrator
-      rw [hH, ite_eq_right Bool.false_ne_true]
-      dsimp only
-      cases Nat.decLe maxRetries (st.transientRetries + 1) with
-      | isTrue h => rw [ite_eq_left h]; exact hC
-      | isFalse h => rw [ite_eq_right h]; exact hC
+      -- `I-CP6`: a transient error never moves the state or `last_applied`.
+      have h := Kiseki.Protocols.HydratorCompactionGap.transient_error_alarms_and_never_advances
+        maxRetries st hH
+      exact ⟨by rw [h.2.1, h.1]; exact hC.1, by rw [h.1]; exact hC.2⟩
+    | baseInstalled p base =>
+      have : stepShardHydrator maxRetries st (.baseInstalled p base) = st := by
+        unfold stepShardHydrator; rw [hH, ite_eq_right Bool.false_ne_true]
+      rw [this]; exact hC
     | deltas tip batch =>
       cases batch with
       | nil =>
@@ -193,7 +216,8 @@ theorem step_preserves_consistent (maxRetries : Nat) (log : List DeltaRecord)
                 { st with
                   derivedState := (first :: rest).foldl foldDelta st.derivedState,
                   lastAppliedSeq := st.lastAppliedSeq + (first :: rest).length,
-                  transientRetries := 0 } := by
+                  transientRetries := 0,
+                  stalled := false } := by
               unfold stepShardHydrator
               rw [hH, ite_eq_right Bool.false_ne_true]
               dsimp only

@@ -14,7 +14,7 @@ use kiseki_proto::v1::key_manager_service_server::KeyManagerServiceServer;
 use kiseki_proto::v1::log_service_server::LogServiceServer;
 use kiseki_proto::v1::workflow_advisory_service_server::WorkflowAdvisoryServiceServer;
 use kiseki_view::ViewOps;
-use tonic::transport::{Certificate, Identity, ServerTlsConfig};
+use tonic::transport::{Certificate, Identity};
 
 use crate::config::{ServerConfig, TlsFiles};
 
@@ -124,22 +124,6 @@ fn select_node_identity_or_die(
     .ok_or_else(|| "no node identity source available".into())
 }
 
-/// Build a tonic `ServerTlsConfig` from PEM files.
-fn build_tls(files: &TlsFiles) -> Result<ServerTlsConfig, Box<dyn std::error::Error>> {
-    let ca_pem = std::fs::read(&files.ca_path)
-        .map_err(|e| format!("read CA {}: {e}", files.ca_path.display()))?;
-    let cert_pem = std::fs::read(&files.cert_path)
-        .map_err(|e| format!("read cert {}: {e}", files.cert_path.display()))?;
-    let key_pem = std::fs::read(&files.key_path)
-        .map_err(|e| format!("read key {}: {e}", files.key_path.display()))?;
-
-    let tls = ServerTlsConfig::new()
-        .identity(Identity::from_pem(&cert_pem, &key_pem))
-        .client_ca_root(Certificate::from_pem(&ca_pem));
-
-    Ok(tls)
-}
-
 /// Build a per-peer fabric `Channel` to a peer's data-path gRPC. The
 /// peer endpoint is host:port; this function strips the colon-port,
 /// rewrites the URI scheme to `https://` (or `http://` for plaintext),
@@ -218,22 +202,93 @@ fn fabric_addr_from_raft_peer(raft_peer: &str, data_port: u16) -> String {
     )
 }
 
-/// 2026-06-01: read the cluster CA + node cert + key off disk and
-/// build a `rustls::ServerConfig` for the fabric TCP-framed listener.
-/// Delegates to `kiseki_transport::TlsConfig::server_config` so the
-/// rustls posture matches the cluster's mTLS chain (same root the
-/// gRPC fabric service trusts). Returns the rustls error verbatim
-/// so an operator sees the same diagnostic regardless of which
-/// transport asked.
-fn build_fabric_tls_server_config(tls_files: &TlsFiles) -> Result<rustls::ServerConfig, String> {
-    let ca_pem = std::fs::read(&tls_files.ca_path)
-        .map_err(|e| format!("read CA {}: {e}", tls_files.ca_path.display()))?;
-    let cert_pem = std::fs::read(&tls_files.cert_path)
-        .map_err(|e| format!("read cert {}: {e}", tls_files.cert_path.display()))?;
-    let key_pem = std::fs::read(&tls_files.key_path)
-        .map_err(|e| format!("read key {}: {e}", tls_files.key_path.display()))?;
-    kiseki_transport::TlsConfig::server_config(&ca_pem, &cert_pem, &key_pem)
-        .map_err(|e| format!("rustls server_config: {e}"))
+/// Install the node's Raft TLS (GH #339). Both halves require the peer
+/// to carry the storage-node role (`spiffe://cluster/fabric/<id>`), so a
+/// tenant certificate from the same cluster CA cannot speak Raft, and the
+/// server half applies the CRL. Without TLS configured, Raft stays
+/// plaintext (dev profile). Any read or build failure stops the node.
+fn install_raft_tls(files: Option<&TlsFiles>) -> Result<(), String> {
+    use kiseki_transport::roles::ROLE_FABRIC;
+    let Some(files) = files else {
+        tracing::warn!("Raft transport: PLAINTEXT (no TLS configured; development only)");
+        return Ok(());
+    };
+    let read = |path: &std::path::Path, what: &str| {
+        std::fs::read(path).map_err(|e| format!("Raft TLS: read {what} {}: {e}", path.display()))
+    };
+    let ca = read(&files.ca_path, "CA")?;
+    let cert = read(&files.cert_path, "cert")?;
+    let key = read(&files.key_path, "key")?;
+    let crl = files
+        .crl_path
+        .as_deref()
+        .map(|p| read(p, "CRL"))
+        .transpose()?;
+    let client = kiseki_transport::TlsConfig::client_config_requiring_server_role(
+        &ca,
+        &cert,
+        &key,
+        ROLE_FABRIC,
+    )
+    .map_err(|e| format!("Raft TLS client config: {e}"))?;
+    let server = kiseki_transport::TlsConfig::server_config_requiring_client_role(
+        &ca,
+        &cert,
+        &key,
+        crl.as_deref(),
+        ROLE_FABRIC,
+    )
+    .map_err(|e| format!("Raft TLS server config: {e}"))?;
+    kiseki_raft::tcp_transport::install_cluster_tls(Arc::new(client), Arc::new(server))?;
+    tracing::info!(
+        "Raft transport: mTLS (fabric role required, CRL {})",
+        if crl.is_some() {
+            "applied"
+        } else {
+            "not configured"
+        }
+    );
+    Ok(())
+}
+
+/// The rustls config for a listener that terminates TLS itself: S3, NFS
+/// and the fabric TCP-framed listener (GH #339).
+///
+/// `Ok(None)` only when TLS is not configured. Any failure (reading the
+/// CA, certificate, key or CRL, or building the config) is an error, and
+/// the node refuses to start rather than serve that listener in plaintext
+/// or without revocation checks. Until #339 each of the three listeners
+/// fell back to plaintext on a build failure, and `KISEKI_CRL_PATH` was
+/// parsed but never read.
+fn listener_tls(files: Option<&TlsFiles>) -> Result<Option<Arc<rustls::ServerConfig>>, String> {
+    let Some(files) = files else {
+        return Ok(None);
+    };
+    let read = |path: &std::path::Path, what: &str| {
+        std::fs::read(path).map_err(|e| format!("read {what} {}: {e}", path.display()))
+    };
+    let ca_pem = read(&files.ca_path, "CA")?;
+    let cert_pem = read(&files.cert_path, "cert")?;
+    let key_pem = read(&files.key_path, "key")?;
+    let crl_pem = files
+        .crl_path
+        .as_deref()
+        .map(|p| read(p, "CRL"))
+        .transpose()?;
+    kiseki_transport::TlsConfig::server_config_with_crl(
+        &ca_pem,
+        &cert_pem,
+        &key_pem,
+        crl_pem.as_deref(),
+    )
+    .map(Arc::new)
+    .map(Some)
+    .map_err(|e| {
+        format!(
+            "TLS server config (CRL {}): {e}",
+            if crl_pem.is_some() { "set" } else { "unset" }
+        )
+    })
 }
 
 /// 2026-06-01: derive the TCP-framed-postcard fabric address from the
@@ -580,6 +635,11 @@ pub async fn run_main(
     cfg: ServerConfig,
     workflow_table: std::sync::Arc<std::sync::Mutex<kiseki_advisory::WorkflowTable>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // GH #339: Raft (control plane, shard groups, aux channels) runs over
+    // mTLS whenever TLS is configured. Installed before any Raft group or
+    // listener exists, so every one of them picks it up.
+    install_raft_tls(cfg.tls.as_ref())?;
+
     // --- Context construction ---
 
     // System disk detection (ADR-030). Boot-time snapshot — metric
@@ -784,6 +844,10 @@ pub async fn run_main(
     // gateway, etc.) thread `Arc<...>` clones from this same struct
     // throughout setup.
     let metrics = crate::metrics::KisekiMetrics::new();
+    let master_key_gauges = (
+        metrics.master_key_epoch.clone(),
+        metrics.master_key_epochs_held.clone(),
+    );
 
     // ADR-030 amendment §"admin-driven metadata device role": seed
     // the per-node metadata-capacity gauges from the boot-time
@@ -1123,6 +1187,13 @@ pub async fn run_main(
             kiseki_log::persistent_store::PersistentShardStore::open(&log_path).await
         }
         .map_err(|e| format!("persistent store: {e}"))?;
+        // GH #366: with no Raft state machine to apply them, this store
+        // writes each delta's inline payloads itself.
+        let store = match small_store {
+            Some(ref ss) => store.with_inline_payload_store(std::sync::Arc::clone(ss)
+                as std::sync::Arc<dyn kiseki_common::inline_store::InlineStore>),
+            None => store,
+        };
         if cfg.bootstrap {
             store.create_shard(
                 bootstrap_shard,
@@ -1188,6 +1259,32 @@ pub async fn run_main(
     } else {
         log_store
     };
+
+    // GH #332 / I-K3: every delta payload is sealed for its tenant before
+    // it reaches the log. `log_store` stays raw for the log service (a
+    // forwarded append arrives already sealed by the follower that built
+    // it), for reads and for shard admin; every writer gets `sealed_log`.
+    // Tenant keys come from the same source as the master key, held for
+    // the I-K15 TTL; the master key from the slot the gateway installs it
+    // into, so the codec and the gateway always see the same key.
+    let key_source = crate::master_key::MasterKeySource::from_env(cfg.tls.as_ref());
+    let master_key_slot = kiseki_gateway::mem_gateway::MasterKeySlot::default();
+    let tenant_key_cache = {
+        let slot = Arc::clone(&master_key_slot);
+        Arc::new(kiseki_gateway::tenant_key_cache::TenantKeyCache::new(
+            crate::tenant_keys::fetcher_for(&key_source),
+            Arc::new(move || slot.load_full()),
+            crate::tenant_keys::ttl_from_env(),
+        ))
+    };
+    let delta_codec: Arc<dyn kiseki_composition::sealing::DeltaPayloadCodec> = Arc::new(
+        kiseki_gateway::delta_codec::Rev2DeltaCodec::new(Arc::clone(&tenant_key_cache) as _),
+    );
+    let sealed_log: Arc<dyn kiseki_log::LogOps + Send + Sync> =
+        Arc::new(kiseki_composition::sealing::SealedLog::new(
+            Arc::clone(&log_store) as _,
+            Arc::clone(&delta_codec),
+        ));
 
     if cfg.bootstrap {
         tracing::info!(
@@ -2141,7 +2238,7 @@ pub async fn run_main(
             Box::new(kiseki_composition::persistent::MemoryStorage::new())
         };
     let comp_store = kiseki_composition::composition::CompositionStore::with_storage(comp_storage)
-        .with_log(Arc::clone(&log_store) as Arc<dyn kiseki_log::LogOps + Send + Sync>);
+        .with_log(Arc::clone(&sealed_log));
 
     // View: shared between gateway (staleness check) and stream
     // processor. With KISEKI_DATA_DIR set, persist views via the
@@ -2218,8 +2315,24 @@ pub async fn run_main(
     }
 
     // Shared gateway: wires composition + chunk + crypto. Used by S3 and NFS.
-    let master_key =
-        kiseki_crypto::keys::SystemMasterKey::new([0x42; 32], kiseki_common::tenancy::KeyEpoch(1));
+    // GH #109: the system master key comes from the key manager
+    // (`kiseki-keyserver`, ADR-007) over mTLS, never from a constant.
+    // Without it the node still comes up, but NOT READY: `/health` answers
+    // 503, the gateway refuses every read and write with a typed
+    // ServiceUnavailable, and a background task keeps trying. Derivations
+    // that must exist at boot (native signing keys, the pNFS layout MAC)
+    // start from a random ephemeral key that never seals data and is
+    // replaced when the real key arrives. See `master_key.rs`.
+    let boot_key =
+        crate::master_key::acquire_at_boot(&key_source, crate::master_key::boot_wait_from_env())
+            .await;
+    let master_key_ready = Arc::new(std::sync::atomic::AtomicBool::new(boot_key.is_some()));
+    let master_key = boot_key
+        .as_ref()
+        .map_or_else(crate::master_key::ephemeral_boot_key, |r| {
+            let k = r.current();
+            kiseki_crypto::keys::SystemMasterKey::new(*k.material(), k.epoch)
+        });
     // ADR-042 §9.1: derive the native-service signing keys (handle
     // tokens, DEK fetch tickets, multipart upload IDs) from the master
     // key BEFORE moving it into the gateway. The grace window is
@@ -2231,18 +2344,6 @@ pub async fn run_main(
     let native_signing_keys = std::sync::Arc::new(
         kiseki_gateway::native::signing_keys::SigningKeys::new(&master_key, native_grace_ms),
     );
-    // ADR-044: derive the tenant dedup HMAC key from the master key
-    // BEFORE it is moved into the gateway. Production stores tenant data,
-    // so it MUST use `DedupPolicy::TenantIsolated` —
-    // `chunk_id = HMAC(tenant_dedup_key, plaintext)` — not the
-    // `CrossTenant` SHA-256 default. The HMAC key is a secret function of
-    // the master key (closing the confirmation-of-content oracle for
-    // anyone without it) and is salted on the tenant id (confining dedup
-    // to a single tenant). The constructor default stays `CrossTenant`
-    // for system/non-tenant data; the production data plane opts in here.
-    let tenant_dedup_key =
-        kiseki_crypto::hkdf::derive_tenant_dedup_key(&master_key, bootstrap_tenant.0.as_bytes())?
-            .to_vec();
     // Phase 16b step 2: pass the cluster's node-id list as the
     // placement for every fresh chunk. In a 1-node cluster this is
     // empty (the gateway carries vec![] in NewChunkMeta), matching
@@ -2286,24 +2387,33 @@ pub async fn run_main(
         }
     }
     let mut gw_builder =
-        kiseki_gateway::InMemoryGateway::new(comp_store, Arc::clone(&chunk_store), master_key)
+        kiseki_gateway::InMemoryGateway::new_keyless(comp_store, Arc::clone(&chunk_store))
             // ADR-047: this node's id seeds the per-node perspective clock
             // (the PerspectiveSeq tie-breaker). Decoupled-ack is THE path for
             // async-eligible surfaces (no capability gate).
             .with_node_id(cfg.node_id)
             .with_view_store(Arc::clone(&view_store))
             // ADR-044: tenant-isolated content-addressed dedup.
-            .with_dedup_policy(
-                kiseki_common::tenancy::DedupPolicy::TenantIsolated,
-                Some(tenant_dedup_key),
-            )
+            // ADR-044 / #110: chunk ids key on each tenant's dedup key,
+            // derived from the tenant root (GH #332).
+            .with_dedup_policy(kiseki_common::tenancy::DedupPolicy::TenantIsolated)
             // #111: forward a remote-led shard's metadata mutation to the
             // leader's LogService (write/delete/multipart, every ingress).
+            // GH #332: the forwarded request is the one the gateway built,
+            // not the copy `sealed_log` sealed, so the forwarder seals too.
             .with_append_forwarder(std::sync::Arc::new(
-                kiseki_gateway::native::append_forwarder::ProxyAppendForwarder::new(
-                    std::sync::Arc::clone(&proxy_client_for_native),
+                kiseki_composition::sealing::SealedForwarder::new(
+                    std::sync::Arc::new(
+                        kiseki_gateway::native::append_forwarder::ProxyAppendForwarder::new(
+                            std::sync::Arc::clone(&proxy_client_for_native),
+                        ),
+                    ),
+                    Arc::clone(&delta_codec),
                 ),
             ))
+            .with_master_key_slot(Arc::clone(&master_key_slot))
+            // GH #332: chunk keys (KEK, dedup and secret scope) per tenant.
+            .with_tenant_keys(Arc::clone(&tenant_key_cache))
             .with_cluster_placement(cluster_placement)
             // Phase 16c step 2: cap per-chunk placement at the
             // size-derived `copies` so a 6-node Replication-3 cluster
@@ -2322,13 +2432,15 @@ pub async fn run_main(
     // rev-5 fjall-backed, keyed by chunk_id per ADR-030 §2). Cross-node GETs
     // read the local SmallObjectStore by the same chunk_id that the
     // composition references — no fabric round-trip for small files.
-    let multi_node = !fabric_peers_for_scrub.is_empty();
     if let Some(ref ss) = small_store {
         gw_builder = gw_builder.with_inline_threshold(
             kiseki_log::ShardConfig::default().inline_threshold_bytes,
             std::sync::Arc::clone(ss)
                 as std::sync::Arc<dyn kiseki_common::inline_store::InlineStore>,
         );
+    }
+    if let Some(ring) = boot_key {
+        gw_builder.install_master_keys(ring);
     }
     let gw = Arc::new(gw_builder);
 
@@ -2488,7 +2600,7 @@ pub async fn run_main(
                 let slab_store_for_task: Arc<dyn kiseki_chunk::slab::SlabStore> =
                     Arc::clone(&slab_store) as _;
                 let log_for_task: Arc<dyn kiseki_log::traits::LogOps + Send + Sync> =
-                    Arc::clone(&log_store) as _;
+                    Arc::clone(&sealed_log);
                 let registry_for_task =
                     Arc::new(kiseki_chunk_cluster::slab_store::SlabBacklogRegistry::new());
                 // Seed the registry with the per-pool backlog so
@@ -2714,14 +2826,7 @@ pub async fn run_main(
         Some(Arc::new(metrics.stale_leader_redirects_total.clone())),
     );
     let s3_addr = cfg.s3_addr;
-    let s3_tls = cfg.tls.as_ref().and_then(|files| {
-        let ca = std::fs::read(&files.ca_path).ok()?;
-        let cert = std::fs::read(&files.cert_path).ok()?;
-        let key = std::fs::read(&files.key_path).ok()?;
-        kiseki_transport::TlsConfig::server_config(&ca, &cert, &key)
-            .map(Arc::new)
-            .ok()
-    });
+    let s3_tls = listener_tls(cfg.tls.as_ref()).map_err(|e| format!("S3 listener: {e}"))?;
     tokio::spawn(async move {
         kiseki_gateway::s3_server::run_s3_server(s3_addr, s3_router, s3_tls).await;
     });
@@ -2790,6 +2895,7 @@ pub async fn run_main(
     let drain_for_spawn = Arc::clone(&drain_orchestrator);
     let audit_for_spawn = Arc::clone(&audit_for_ui);
     let key_store_for_spawn: Arc<dyn kiseki_keymanager::KeyManagerOps> = Arc::clone(&key_store);
+    let master_key_ready_for_health = Arc::clone(&master_key_ready);
     tokio::spawn(async move {
         if let Err(e) = crate::metrics::run_metrics_server(
             metrics_addr,
@@ -2806,6 +2912,7 @@ pub async fn run_main(
             Some(tenants_for_spawn),
             Some(namespaces_for_spawn),
             Some(drain_for_spawn),
+            master_key_ready_for_health,
         )
         .await
         {
@@ -2870,14 +2977,9 @@ pub async fn run_main(
     );
 
     let nfs_tls = match security.mode {
-        kiseki_gateway::nfs_security::NfsTransport::Tls => cfg.tls.as_ref().and_then(|files| {
-            let ca = std::fs::read(&files.ca_path).ok()?;
-            let cert = std::fs::read(&files.cert_path).ok()?;
-            let key = std::fs::read(&files.key_path).ok()?;
-            kiseki_transport::TlsConfig::server_config(&ca, &cert, &key)
-                .map(Arc::new)
-                .ok()
-        }),
+        kiseki_gateway::nfs_security::NfsTransport::Tls => {
+            listener_tls(cfg.tls.as_ref()).map_err(|e| format!("NFS listener: {e}"))?
+        }
         kiseki_gateway::nfs_security::NfsTransport::Plaintext => None,
     };
 
@@ -2898,10 +3000,8 @@ pub async fn run_main(
     // client connects to after GETDEVICEINFO.
     let pnfs_layout_mgr: Option<Arc<kiseki_gateway::pnfs::MdsLayoutManager>> = if cfg.pnfs_enabled {
         let cluster_id_bytes: [u8; 16] = bootstrap_tenant.0.into_bytes();
-        let mac_key = kiseki_gateway::pnfs::derive_pnfs_fh_mac_key(
-            &[0x42; 32], // TODO Phase 15b: pull from kiseki_keymanager
-            &cluster_id_bytes,
-        );
+        let mac_key =
+            kiseki_gateway::pnfs::derive_pnfs_fh_mac_key(master_key.material(), &cluster_id_bytes);
         let storage_ds_addrs =
             compute_storage_ds_addrs(&cfg.ds_peers, &cfg.raft_peers, cfg.ds_addr);
         let mgr_cfg = kiseki_gateway::pnfs::MdsLayoutConfig {
@@ -2934,6 +3034,84 @@ pub async fn run_main(
         std::net::TcpListener::bind(nfs_addr).map_err(|e| format!("NFS bind {nfs_addr}: {e}"))?;
     let nfs_tls_for_thread = nfs_tls.clone();
     let pnfs_layout_mgr_for_nfs = pnfs_layout_mgr.clone();
+    // GH #109: a node that booted without its key installs it here when
+    // the key manager answers — gateway (with the tenant dedup key),
+    // native signing keys and pNFS layout MAC, all replaced outright so
+    // nothing minted under the ephemeral boot key survives.
+    if !master_key_ready.load(std::sync::atomic::Ordering::Acquire) {
+        let (gw, signing, pnfs, ready) = (
+            Arc::clone(&gw),
+            Arc::clone(&native_signing_keys),
+            pnfs_layout_mgr.clone(),
+            Arc::clone(&master_key_ready),
+        );
+        let tenant = bootstrap_tenant;
+        crate::master_key::spawn_background_acquisition(
+            key_source.clone(),
+            Arc::new(move |ring: kiseki_gateway::master_keys::MasterKeyRing| {
+                let k = ring.current();
+                signing.replace(&k);
+                if let Some(m) = &pnfs {
+                    let now = kiseki_gateway::pnfs_ds_server::default_now_ms();
+                    m.rotate_mac_key(
+                        kiseki_gateway::pnfs::derive_pnfs_fh_mac_key(
+                            k.material(),
+                            &tenant.0.into_bytes(),
+                        ),
+                        now,
+                        now,
+                    );
+                }
+                gw.install_master_keys(ring);
+                ready.store(true, std::sync::atomic::Ordering::Release);
+            }),
+        );
+    }
+    // GH #358: export the epochs held, once a second, from the slot itself.
+    {
+        let slot = gw.master_key_slot();
+        let (g_epoch, g_held) = master_key_gauges;
+        tokio::spawn(async move {
+            loop {
+                let (epoch, held) = slot.load_full().map_or((0, 0), |r| {
+                    (
+                        i64::try_from(r.current_epoch().0).unwrap_or(i64::MAX),
+                        i64::try_from(r.epochs().len()).unwrap_or(i64::MAX),
+                    )
+                });
+                g_epoch.set(epoch);
+                g_held.set(held);
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        });
+    }
+    // GH #358 (I-K6): follow the keyserver's epochs. A new current epoch
+    // seals from then on; every retained epoch keeps opening. Native
+    // tokens rotate with a grace window, and pNFS layouts are recalled
+    // and re-minted under the new MAC key.
+    {
+        let (signing, pnfs) = (Arc::clone(&native_signing_keys), pnfs_layout_mgr.clone());
+        let tenant = bootstrap_tenant;
+        crate::master_key::spawn_rotation_watch(
+            &key_source,
+            gw.master_key_slot(),
+            crate::master_key::poll_interval_from_env(),
+            Arc::new(move |k: &kiseki_crypto::keys::SystemMasterKey| {
+                let now = kiseki_gateway::pnfs_ds_server::default_now_ms();
+                signing.rotate(k, now);
+                if let Some(m) = &pnfs {
+                    m.rotate_mac_key(
+                        kiseki_gateway::pnfs::derive_pnfs_fh_mac_key(
+                            k.material(),
+                            &tenant.0.into_bytes(),
+                        ),
+                        now,
+                        now,
+                    );
+                }
+            }),
+        );
+    }
     // Spawn the NFS listener as a tokio task on the main runtime —
     // post-async-native conversion the listener uses tokio::net and
     // each connection becomes a tokio task. No more std::thread::spawn,
@@ -2995,7 +3173,10 @@ pub async fn run_main(
             let mac_key = pnfs_layout_mgr.as_ref().map_or_else(
                 || {
                     let cluster_id_bytes: [u8; 16] = bootstrap_tenant.0.into_bytes();
-                    kiseki_gateway::pnfs::derive_pnfs_fh_mac_key(&[0x42; 32], &cluster_id_bytes)
+                    kiseki_gateway::pnfs::derive_pnfs_fh_mac_key(
+                        master_key.material(),
+                        &cluster_id_bytes,
+                    )
                 },
                 |m| m.current_mac_key(),
             );
@@ -3064,7 +3245,14 @@ pub async fn run_main(
     // local Raft group. Sibling of the view stream processor above;
     // both consume the same delta stream with non-overlapping
     // responsibilities (views: watermarks, compositions: id→metadata).
-    if multi_node {
+    //
+    // GH #366: every node, not only multi-node ones. A single node's
+    // gateway acks async-eligible writes with the composition row in the
+    // volatile overlay, exactly as a multi-node leader does; only the
+    // hydrator materialises it durably. Gated on `multi_node` until
+    // 2026-12-16, so a single node lost every acknowledged object's
+    // composition on restart (its chunks and delta survived).
+    {
         let hyd_log = Arc::clone(&log_store);
         let hyd_compositions = gw.compositions_handle();
         let hyd_metrics = composition_metrics_for_hydrator;
@@ -3073,11 +3261,10 @@ pub async fn run_main(
         // leader's supervisor gathers all voters' reports and proposes
         // `min` as the replicated `hydrator` watermark, so delta-log
         // pruning can never outrun the slowest node.
-        let registry = Arc::new(kiseki_composition::HydratorRegistry::new(
-            hyd_compositions,
-            hyd_log,
-            Some(hyd_metrics),
-        ));
+        let registry = Arc::new(
+            kiseki_composition::HydratorRegistry::new(hyd_compositions, hyd_log, Some(hyd_metrics))
+                .with_codec(Arc::clone(&delta_codec)),
+        );
         // Collect the shard set FIRST, hydrate nothing yet. The boot
         // rebuild below must finish before any background poll loop
         // starts: two hydrators on one shard share the backend's
@@ -3093,8 +3280,12 @@ pub async fn run_main(
         // shards' Raft groups exist but have no hydrator poll loop
         // (followers would silently stop installing Create deltas
         // for tenant namespaces). Drain the state machine's current
-        // namespace set and collect every known shard. Idempotent
-        // and concurrency-safe against applies racing this pass.
+        // namespace set and collect every known shard.
+        //
+        // This pass is a SNAPSHOT, not a guarantee: it runs before the
+        // attach, so an apply landing after it is in neither this set
+        // nor the hook's reach. A second drain runs after the attach
+        // below to close that window — do not delete it.
         // The namespace registrar half already drained right after
         // gateway construction; re-running it here is a no-op.
         if let Some(ctrl_store) = cluster_control_store.as_ref() {
@@ -3157,6 +3348,44 @@ pub async fn run_main(
         // rebuild — the background loop is enough.
         if let Some(hook) = apply_hook_for_registry.as_ref() {
             hook.attach_hydrator_registry(Arc::clone(&registry));
+        }
+        // Attach-then-drain, restored. The pass above runs BEFORE the
+        // attach and only takes a SNAPSHOT of the shard set, so a
+        // `CreateNamespace` applying between that snapshot and the
+        // attach above is covered by neither: it is absent from
+        // `boot_shards`, and `create_shard_idempotent` skipped its
+        // `registry.register` because the hook's `OnceLock` was still
+        // empty. That shard's Raft group would then exist locally with
+        // no hydrator poll loop until the next restart — GH #192's
+        // hydrator half again, in a window that now contains the whole
+        // inline rebuild. Re-enumerate now that the hook is live.
+        // Both `rehydrate_gateway_namespaces` and `register` are
+        // idempotent, so this is a no-op in the common case; shards
+        // created after the attach are registered by the hook itself
+        // and start empty, so they need no rebuild.
+        if let Some(ctrl_store) = cluster_control_store.as_ref() {
+            let late = std::sync::Mutex::new(Vec::new());
+            ctrl_store
+                .rehydrate_gateway_namespaces(gw_namespace_registrar.as_ref(), |shard_id| {
+                    if !boot_shards.contains(&shard_id) {
+                        late.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(shard_id);
+                    }
+                    registry.register(shard_id);
+                })
+                .await;
+            let late = late
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !late.is_empty() {
+                tracing::warn!(
+                    shards = ?late.iter().map(|s| s.0).collect::<Vec<_>>(),
+                    "post-attach drain found shards created during the boot \
+                     rebuild window; registered now (GH #192 hydrator half). \
+                     These shards start empty, so no rebuild is needed",
+                );
+            }
         }
         tracing::info!(
             shards = boot_shards.len(),
@@ -3241,7 +3470,7 @@ pub async fn run_main(
     // ADR-025 W5: pre-clone the log store handle for the admin
     // service (`SplitShard` / `MergeShards`) before LogGrpc takes
     // ownership.
-    let log_for_admin: Arc<dyn kiseki_log::traits::LogOps + Send + Sync> = Arc::clone(&log_store);
+    let log_for_admin: Arc<dyn kiseki_log::traits::LogOps + Send + Sync> = Arc::clone(&sealed_log);
     let log_svc = LogServiceServer::new(LogGrpc::new(log_store));
     let admin_svc = kiseki_proto::v1::admin_service_server::AdminServiceServer::new(
         crate::admin_grpc::AdminGrpc::from_runtime(),
@@ -3399,12 +3628,11 @@ pub async fn run_main(
         .initial_stream_window_size(16 * 1024 * 1024)
         .initial_connection_window_size(32 * 1024 * 1024);
 
-    // Wire mTLS if configured.
-    if let Some(ref tls_files) = cfg.tls {
-        let tls = build_tls(tls_files)?;
-        builder = builder
-            .tls_config(tls)
-            .map_err(|e| format!("data-path TLS config: {e}"))?;
+    // mTLS if configured: rustls with the CRL, accepted outside tonic
+    // because tonic's own TLS config takes no CRL (GH #339).
+    let data_tls =
+        listener_tls(cfg.tls.as_ref()).map_err(|e| format!("data-path gRPC listener: {e}"))?;
+    if data_tls.is_some() {
         tracing::info!(addr = %cfg.data_addr, "data-path gRPC listening (mTLS)");
     } else {
         tracing::warn!(
@@ -3462,28 +3690,22 @@ pub async fn run_main(
         // builds a rustls::ServerConfig from cfg.tls only when set.
         // Plaintext development mode otherwise — same posture the
         // gRPC fabric service takes when cfg.tls is None.
-        let listener = match cfg.tls.as_ref() {
-            Some(tls_files) => match build_fabric_tls_server_config(tls_files) {
-                Ok(sc) => {
-                    tracing::info!(
-                        addr = %fabric_tcp_addr,
-                        "fabric TCP-framed: mTLS enabled (cluster CA chain)",
-                    );
-                    kiseki_chunk_cluster::TcpFramedFabricListener::with_tls(
-                        fabric_tcp_addr,
-                        handler,
-                        std::sync::Arc::new(sc),
-                    )
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        addr = %fabric_tcp_addr,
-                        error = %e,
-                        "fabric TCP-framed: TLS build failed, falling back to plaintext",
-                    );
-                    kiseki_chunk_cluster::TcpFramedFabricListener::new(fabric_tcp_addr, handler)
-                }
-            },
+        // GH #339: a TLS build failure stops the node; it no longer
+        // falls back to plaintext on an mTLS-configured cluster.
+        let listener = match listener_tls(cfg.tls.as_ref())
+            .map_err(|e| format!("fabric TCP-framed listener: {e}"))?
+        {
+            Some(sc) => {
+                tracing::info!(
+                    addr = %fabric_tcp_addr,
+                    "fabric TCP-framed: mTLS enabled (cluster CA chain)",
+                );
+                kiseki_chunk_cluster::TcpFramedFabricListener::with_tls(
+                    fabric_tcp_addr,
+                    handler,
+                    sc,
+                )
+            }
             None => kiseki_chunk_cluster::TcpFramedFabricListener::new(fabric_tcp_addr, handler),
         };
         tokio::spawn(async move {
@@ -3693,7 +3915,20 @@ pub async fn run_main(
         });
     }
 
-    router.serve_with_shutdown(cfg.data_addr, shutdown).await?;
+    match data_tls {
+        Some(sc) => {
+            let listener = tokio::net::TcpListener::bind(cfg.data_addr)
+                .await
+                .map_err(|e| format!("data-path gRPC bind {}: {e}", cfg.data_addr))?;
+            router
+                .serve_with_incoming_shutdown(
+                    crate::grpc_tls::incoming(listener, &sc, "data-path"),
+                    shutdown,
+                )
+                .await?;
+        }
+        None => router.serve_with_shutdown(cfg.data_addr, shutdown).await?,
+    }
 
     tracing::info!("data-path: shut down");
     Ok(())
@@ -3738,11 +3973,10 @@ pub async fn run_advisory(
 
     let mut builder = tonic::transport::Server::builder();
 
-    if let Some(files) = tls_files {
-        let tls = build_tls(files)?;
-        builder = builder
-            .tls_config(tls)
-            .map_err(|e| format!("advisory TLS config: {e}"))?;
+    // GH #339: rustls with the CRL, as on the data path.
+    let advisory_tls =
+        listener_tls(tls_files).map_err(|e| format!("advisory gRPC listener: {e}"))?;
+    if advisory_tls.is_some() {
         tracing::info!(%addr, "advisory gRPC listening (mTLS)");
     } else {
         tracing::warn!(%addr, "advisory gRPC listening (PLAINTEXT — development only)");
@@ -3770,10 +4004,21 @@ pub async fn run_advisory(
         }
     };
 
-    builder
-        .add_service(advisory_svc)
-        .serve_with_shutdown(addr, shutdown)
-        .await?;
+    let router = builder.add_service(advisory_svc);
+    match advisory_tls {
+        Some(sc) => {
+            let listener = tokio::net::TcpListener::bind(addr)
+                .await
+                .map_err(|e| format!("advisory gRPC bind {addr}: {e}"))?;
+            router
+                .serve_with_incoming_shutdown(
+                    crate::grpc_tls::incoming(listener, &sc, "advisory"),
+                    shutdown,
+                )
+                .await?;
+        }
+        None => router.serve_with_shutdown(addr, shutdown).await?,
+    }
 
     tracing::info!("advisory: shut down");
     Ok(())

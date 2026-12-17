@@ -202,7 +202,9 @@ jobs:
         uses: ./.github/actions/install-deps
       - uses: Swatinem/rust-cache@v2
       - name: Build kiseki-server (debug — saves ~3 min vs release)
-        run: cargo build --locked -p kiseki-server
+        run: |
+          cargo build --locked -p kiseki-server
+          cargo build --locked -p kiseki-keymanager --bin kiseki-keyserver
       - name: Run BDD @smoke
         env:
           # Cucumber runner branch in `acceptance.rs`: skip @slow,
@@ -220,7 +222,7 @@ jobs:
         # (`--list --format terse`) fails on cucumber-rs's clap
         # parser. cargo test invokes the binary directly with no
         # libtest pre-flight, which is what cucumber expects.
-        run: cargo test --locked -p kiseki-acceptance --test acceptance
+        run: cargo test --locked -p kiseki-acceptance --test acceptance --test ports
       - name: Upload harness server logs
         # `always()` -- the logs are only interesting when the step above
         # failed, and a failed `run` would otherwise skip this.
