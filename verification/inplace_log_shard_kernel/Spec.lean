@@ -1,6 +1,6 @@
 /-
   Declarative whole-crate Profile v1 specification (`lean-miri`-bridged `CrateTheorem`)
-  for `crates/kiseki-log/src/shard_kernel.rs` (7/7 bodies):
+  for `crates/kiseki-log/src/shard_kernel.rs` (8/8 bodies):
   1. `shard_code_accepts_writes` (`I-O6` / `F-O6` / `ADR-033` / `ADR-034`):
      Maintenance (`6`), Election (`1`), QuorumLost (`2`), and Retiring (`5`) reject writes;
      writes accepted iff state code ∈ `{0 (Healthy), 3 (Splitting), 4 (Merging)}`.
@@ -18,6 +18,8 @@
      applied position (`candidate ≤ voter_pos`).
   7. `chunk_tombstones` (`I-C2`): a chunk's cluster row is tombstoned (released for
      reclaim) iff its refcount is `0`.
+  8. `split_admits` (`I-O6`, `ADR-034` §5, serving `I-L17`): a split may start iff the
+     shard is `Healthy` (code `0`); Maintenance (`6`) and a busy shard (`3`, `4`) refuse it.
 -/
 module
 prelude
@@ -37,6 +39,7 @@ def idStalled : String := "rust-path-v1::is_consumer_stalled"
 def idIntentQuorum : String := "rust-path-v1::intent_quorum_met"
 def idWatermarkAdmits : String := "rust-path-v1::watermark_admits"
 def idChunkTombstones : String := "rust-path-v1::chunk_tombstones"
+def idSplitAdmits : String := "rust-path-v1::split_admits"
 
 def SatisfiesIO6 (code : Nat) (accepts : Bool) : Prop :=
   (code = 6 → accepts = false) ∧
@@ -74,6 +77,18 @@ theorem watermark_admits_nonvacuous :
 
 def SatisfiesIC2Tombstone (refcount : Nat) (tomb : Bool) : Prop :=
   tomb = true ↔ refcount = 0
+
+def SatisfiesSplitAdmits (code : Nat) (admits : Bool) : Prop :=
+  (code = 6 → admits = false) ∧
+  ((code = 3 ∨ code = 4) → admits = false) ∧
+  (admits = true ↔ code = 0)
+
+/-- Non-vacuity: a Healthy shard admits a split; Maintenance and Merging do not. -/
+theorem split_admits_nonvacuous :
+    SatisfiesSplitAdmits 0 true ∧ SatisfiesSplitAdmits 6 false ∧
+    SatisfiesSplitAdmits 4 false := by
+  dsimp only [SatisfiesSplitAdmits]
+  exact ⟨by decide, by decide, by decide⟩
 
 /-- Non-vacuity: refcount 0 tombstones, 1 does not. -/
 theorem chunk_tombstones_nonvacuous :
@@ -232,6 +247,23 @@ noncomputable def ChunkTombstoneContract (p : Program) : Prop :=
           SatisfiesPost ep q (fun out => out = .returned ⟨.bool tomb, ⟨[]⟩⟩)
       | _ => False
 
+noncomputable def SplitAdmitsContract (p : Program) : Prop :=
+  ∃ (defId : DefId) (body : Body),
+    Trusted.MirSemantics.getElem? p.bodies defId = some body ∧
+    body.identity = idSplitAdmits ∧
+    ∀ (args : List Val),
+      ValidEntryArgs body args →
+      match args with
+      | [.scalar sCode] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody p defId
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ admits : Bool,
+          SatisfiesSplitAdmits sCode.bits.toNat admits ∧
+          Behavior ep q (.returned ⟨.bool admits, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.bool admits, ⟨[]⟩⟩)
+      | _ => False
+
 noncomputable def property (p : Program) : Prop :=
   ShardAcceptsWritesContract p ∧
   ShardIsBusyContract p ∧
@@ -239,7 +271,8 @@ noncomputable def property (p : Program) : Prop :=
   ConsumerStalledContract p ∧
   IntentQuorumContract p ∧
   WatermarkAdmitsContract p ∧
-  ChunkTombstoneContract p
+  ChunkTombstoneContract p ∧
+  SplitAdmitsContract p
 
 noncomputable def specs : Specs := ⟨fun _ _ => True, property⟩
 
