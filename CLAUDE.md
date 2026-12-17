@@ -85,7 +85,7 @@ complete inside 2026-12-14 without the proofs underneath changing. Today 0
 of 22 families are fully claimed and 20 partly. Phase 23c's trims took X,
 WA and CC from full to partial.
 
-The gate, `verification/invariant-attribution.py`, reports **168 claims
+The gate, `verification/invariant-attribution.py`, reports **173 claims
 supported, 0 unsupported, 0 allowlisted** across 34 rows. It was 228
 across 38 rows before the review.
 
