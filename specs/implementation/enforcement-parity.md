@@ -6349,3 +6349,11 @@ D26a–f, D27a–d, D28a–e, D29a–f.
   - `make` passed (2821 + 124);
   - the scenario passed locally.
   - Tier 2 has not run yet.
+- Also checked in step 2:
+  - **I-D2 and I-N6 have no live transitions to audit.**
+    - No production code moves a device's state.
+    - Every drain is refused (#342).
+    - Both rows now say what has to exist first.
+  - **I-NG23.** The native server has no audit handle.
+  - **I-NG7, partly.** The native SAN interceptor's boundary refusals go
+    to `NullAuditSink`.
