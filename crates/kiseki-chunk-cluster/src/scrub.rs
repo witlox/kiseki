@@ -589,7 +589,7 @@ mod tests {
     }
 
     /// A replicated chunk under a `Replication` strategy is checked as
-    /// replicas, not EC fragments (Tier 2, PR #381: the 3-node RepairChunk
+    /// replicas, not EC fragments (Tier 2, PR #381: the 3-node `RepairChunk`
     /// scenario read a healthy chunk as one copy).
     #[tokio::test]
     async fn run_ec_with_a_replication_strategy_checks_replicas() {

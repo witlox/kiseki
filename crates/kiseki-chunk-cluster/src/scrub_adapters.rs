@@ -460,7 +460,7 @@ mod tests {
     /// reads as present on all three. Before, the local copy was never
     /// probed and the peers in slots 1 and 2 were asked for indexes 1
     /// and 2, so a healthy chunk read as one copy and the scrub tried,
-    /// and failed, to repair it (Tier 2, PR #381, RepairChunk scenario).
+    /// and failed, to repair it (Tier 2, PR #381, `RepairChunk` scenario).
     #[tokio::test]
     async fn replicas_on_the_local_node_and_peers_all_read_present() {
         let c = cid(0xB7);
