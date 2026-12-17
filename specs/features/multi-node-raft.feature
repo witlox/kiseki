@@ -420,9 +420,8 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   # write correctly succeeds (the old fixed-pair phrasing flaked on exactly
   # this). Isolating the actual leader leaves it with only its own ack
   # (1 < min_acks=2) → genuine quorum loss, regardless of who won the
-  # election. Distinct failure mode from the EC 4+2 6-node D-5 promotion
-  # (which conflates fabric and Raft loss because killing 3 of 6 also
-  # breaks Raft majority).
+  # election. The EC 4+2 6-node D-5 in chunk-storage.feature uses the
+  # same deny, on three of its five non-leaders.
   @integration @multi-node @cross-node @lemma:I-L5
   Scenario: Write requires 2-of-3 quorum (D-5)
     Given a 3-node kiseki cluster

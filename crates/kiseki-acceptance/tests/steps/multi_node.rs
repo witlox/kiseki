@@ -1572,80 +1572,6 @@ async fn when_kill_n_followers(w: &mut KisekiWorld, n: u64) {
     w.cluster.killed_nodes = victims;
 }
 
-#[then(regex = r"^a (\d+)MB S3 PUT to node-(\d+) fails with quorum lost$")]
-async fn then_put_fails_quorum_lost(w: &mut KisekiWorld, mb: usize, target: u64) {
-    let body = vec![0u8; mb * ONE_MEBIBYTE];
-    let bucket = w
-        .cluster
-        .bucket
-        .clone()
-        .unwrap_or_else(|| "default".to_owned());
-    let key = format!("bdd-quorum-lost-{}", uuid::Uuid::new_v4().simple());
-    let killed: std::collections::HashSet<u64> = w.cluster.killed_nodes.iter().copied().collect();
-    let guard = cluster(w);
-    // The PUT may bounce off node-{target} with "leader unavailable"
-    // (gateway has no internal forwarding). Try once on the named node;
-    // if it returns leader-unavailable, follow the redirect to the
-    // current leader and require *that* attempt to surface "quorum
-    // lost" — that is the failure the scenario is asserting on.
-    let primary = guard.node(target);
-    let url1 = format!("{}/{bucket}/{key}", primary.s3_base);
-    let resp1 = primary
-        .http
-        .put(&url1)
-        .body(body.clone())
-        .send()
-        .await
-        .expect("HTTP PUT failed at transport layer");
-    let status1 = resp1.status();
-    let body1 = resp1.text().await.unwrap_or_default();
-    if !status1.is_success() && body1.contains("quorum lost") {
-        return;
-    }
-    if status1.is_success() {
-        panic!(
-            "S3 PUT to node-{target} succeeded ({status1}) but the scenario \
-             killed {} followers and required the write to fail with \
-             quorum lost — fabric quorum may be too lenient",
-            killed.len(),
-        );
-    }
-    // Discover the live leader from a known-alive non-killed node and
-    // retry there; the gateway may have masked the underlying error
-    // behind LeaderUnavailable when the request lacked a local leader.
-    let alive = guard
-        .nodes()
-        .find(|n| !killed.contains(&n.node_id))
-        .expect("at least one alive node");
-    let leader_id = leader_id_via(alive).await;
-    if let Some(lid) = leader_id {
-        if !killed.contains(&lid) && lid != target {
-            let leader = guard.node(lid);
-            let url2 = format!("{}/{bucket}/{key}", leader.s3_base);
-            let resp2 = leader
-                .http
-                .put(&url2)
-                .body(body)
-                .send()
-                .await
-                .expect("HTTP PUT to leader failed at transport layer");
-            let status2 = resp2.status();
-            let body2 = resp2.text().await.unwrap_or_default();
-            if !status2.is_success() && body2.contains("quorum lost") {
-                return;
-            }
-            panic!(
-                "follow-up PUT to leader (node-{lid}) returned {status2} body={body2:?}; \
-                 wanted 5xx with `quorum lost`",
-            );
-        }
-    }
-    panic!(
-        "PUT to node-{target} returned {status1} body={body1:?}; \
-         wanted 5xx with `quorum lost`",
-    );
-}
-
 /// D-5: PUT *directly to the Raft leader* so it takes the leader's own
 /// fabric write path (PutFragment to its peers, gated on min_acks). A PUT
 /// to a non-leader instead forwards the ChunkAndDelta to the leader over
@@ -2040,8 +1966,14 @@ async fn then_node_fabric_allow(w: &mut KisekiWorld, node_id: u64) {
 /// self-acked + node-1 acked = 2 = a real 2-of-3 quorum and the write
 /// correctly succeeded. Isolating the actual leader leaves it with only
 /// its own ack (1 < min_acks=2) → genuine quorum loss every run.
-#[given("the two non-leader nodes have their incoming fabric denied")]
-async fn given_non_leader_fabric_denied(w: &mut KisekiWorld) {
+///
+/// The EC 4+2 form denies THREE of the five non-leaders: the writer then
+/// holds 3 of the 4 fragments EC needs, while all six voters stay up, so
+/// the intent keeps its strict majority (I-CS1) and only the chunk quorum
+/// (I-L5) can refuse.
+#[given(regex = r"^(the two|three) non-leader nodes have their incoming fabric denied$")]
+async fn given_non_leader_fabric_denied(w: &mut KisekiWorld, which: String) {
+    let count = if which == "three" { 3 } else { 2 };
     let followers: Vec<u64> = {
         let guard = cluster(w);
         let any = guard.nodes().next().expect("at least one node");
@@ -2052,8 +1984,10 @@ async fn given_non_leader_fabric_denied(w: &mut KisekiWorld) {
             .nodes()
             .map(|n| n.node_id)
             .filter(|id| *id != leader)
+            .take(count)
             .collect()
     };
+    assert_eq!(followers.len(), count, "need {count} non-leader nodes");
     for id in &followers {
         set_node_fabric_deny(w, *id, true).await;
     }

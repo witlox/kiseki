@@ -6023,3 +6023,18 @@ Carried forward, not done here:
   with a fixed key"): the data path has fetched its master key from the
   keyserver group since #109; the rotation-monitor wiring it asks for is
   still absent.
+
+**Tier 2 on the PR (2026-12-17, run 50038098565): 379 of 394, 15 failed.**
+One cause. The EC 4+2 D-5 in `chunk-storage.feature` killed 3 of 6
+nodes and asserted the chunk fabric's `quorum_lost` counter. Its comment
+said 3 of 6 "still has quorum"; it does not. Under the `I-CS1` kernel the
+intent fan now refuses at 3 of 6 voters (server log: `durable=3 voters=6`),
+and the gateway's `try_join!` drops the chunk fan before it counts the loss.
+The PUT still failed correctly. The failed step skipped the node restart,
+and the 14 other failures were 6-node scenarios that inherited the dead
+nodes (`connection refused`). **Decision:** the scenario contradicted
+`I-CS1`, so the scenario changes, not the code. It now denies the
+incoming chunk fabric on three non-leaders (the 3-node D-5's mechanism)
+instead of killing nodes. That leaves the writer 3 of the 4 fragments it
+needs while all six voters ack the intent. At 6 voters EC 4+2's fragment
+floor equals the voter majority, so killing nodes cannot separate the two.
