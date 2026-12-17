@@ -6318,3 +6318,17 @@ D26a–f, D27a–d, D28a–c, D29a–d.
 - Checks: `make verify-lean` passed (152 declarations, 0 sorryAx,
   24/24 receipts); `make` passed (2819 + 122). No BDD or Tier 2 run.
 
+
+### Phase 28a step 4: #372 reproduced; D28a owed, now urgent (2026-12-17)
+
+- `57932692`: a single-node shard with `KISEKI_RAFT_SNAPSHOT_LOGS=10`,
+  2,000 appends and a restart over the same data dir fails to start
+  ("Cannot re-apply logs: need logs from index 0, but purged up to
+  T1-N1.999"). Under the default cadence (4,000, with openraft keeping
+  1,000 behind the snapshot) a shard reaches this after ~5,000 entries.
+- `tests/restart_after_purge.rs` pins the refusal (slow tier), so Tier 2
+  stays green; the fix makes it fail and it is then inverted.
+- **D28a** (architect) is owed: persist the shard snapshot, or
+  `SnapshotPolicy::Never` as the keymanager does. No ADR settles it:
+  ADR-030 assumes restarted nodes recover by snapshot transfer, and
+  ADR-040 §D6 is 28b's snapshot work. Reported for the owner as urgent.
