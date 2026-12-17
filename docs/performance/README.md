@@ -6,17 +6,49 @@
 > guarantee is stated in `specs/` and the [architecture](../architecture/overview.md) pages;
 > where this page disagrees with them, they win.
 
-Live view of where the numbers stand and how to reproduce them.
-Time-series record of every matrix run lives in
-[`specs/performance/`](https://github.com/witlox/kiseki/blob/main/specs/performance/INDEX.md) — those
-files are immutable snapshots, this file moves with HEAD.
+Where the numbers stand, what bounds them, and how to reproduce them.
+The time-series record of every run is
+[`specs/performance/`](https://github.com/witlox/kiseki/blob/main/specs/performance/INDEX.md);
+those files are dated snapshots, this page moves with `main`.
 
-> ## ⚠ This file's snapshots stop at 2026-05-28. They are not the latest.
->
+## Pages in this section
+
+Read in this order.
+
+| Page | What it is | Kind |
+|---|---|---|
+| [Theoretical ceiling](theoretical-ceiling.md) | Big-O cost model of the write and read paths, and the ceiling each GCP profile allows. Names the binding resource per regime and the costs the theorem does not require. | analysis, 2026-12-17 |
+| [Current measurements](#current-measurements) (below) | Last measured numbers, and why they are not HEAD. | measured |
+| [Targets](targets.md) | What "good" is on a given hardware shape. | derived |
+| [Capacity planning](capacity-planning.md) | Metadata and small-tier sizing budget. | derived |
+| [Roadmap](roadmap.md) | Gap analysis and the write/read work ledger. Read its banner; the body is history. | plan + history |
+| [Competitive targets](competitive-targets.md) | Back-of-envelope comparison with Lustre, Ceph, VAST and others on the same GCP hardware. | derived |
+| [Optimization backlog](optimization-backlog.md) | Parked micro-optimisations from the 2026-05-05 in-process spike. | parked |
+| [Manual perf-phase runbook](manual-phase-runbook.md) | Running the GCP suite one phase at a time. | procedure |
+| [`perf-gate-baseline.toml`](https://github.com/witlox/kiseki/blob/main/docs/performance/perf-gate-baseline.toml) | Baseline read by `scripts/perf-gate.sh`. | config |
+
+Operators tuning for throughput should also read
+[`docs/operations/durability.md`](../operations/durability.md): the
+group-commit flags trade durability for throughput, and its matrix gives
+the loss window under each failure mode.
+
+## The ceiling, in one paragraph
+
+From [theoretical-ceiling.md](theoretical-ceiling.md) (arithmetic, not a
+run): small-object writes are bound by the per-shard committer round
+today and, because every node votes in every shard (RF = N), every other
+small-object bound is flat in node count. Large-object writes on the GCP
+profiles are **bound by Local SSD write bandwidth, not the NIC**: ~2–3.3
+GB/s on `transport`, ~3–6 GB/s on `default` (derived from Google's
+generic Local SSD table). A single stream is capped near ~1.2 GB/s
+because no stage processes two chunks of one object at once.
+
+## Current measurements
+
 > Re-checked 2026-12-15. The newest *GCP* run in
 > [`specs/performance/`](https://github.com/witlox/kiseki/blob/main/specs/performance/INDEX.md) is
 > **2026-06-10**; the newest records of any kind are local probes and an
-> envelope analysis dated 2026-12-13/14 (see the snapshot index below).
+> envelope analysis dated 2026-12-13/14 (see History below).
 > Last measured state on GCP, `default` profile (6 × `c3-standard-22-lssd`
 > + 3 × `c3-standard-22`, europe-west1-b). **These are the last measured
 > binaries, not HEAD:** at least 14 commits have touched the write-path
@@ -35,7 +67,8 @@ files are immutable snapshots, this file moves with HEAD.
 > **Bulk bandwidth (S3 / NFS / pNFS / FUSE) has not been re-measured
 > since May 2026** — the newest bulk cell is NFSv4.2 write **11.7 MiB/s**
 > on 2026-05-29 ([`2026-05-29-gcp-137-matrix.md`](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-05-29-gcp-137-matrix.md)),
-> and everything below about bulk is May-era.
+> 6-node bulk aggregate has never been measured; the largest aggregate in
+> the record is 1.71 GB/s on 3 nodes (envelope matrix §3).
 >
 > **Write-path binder (2026-06-10 binary `41b23b5`):** one, not two. The
 > intent fan (`intent_fan_inner` ≡ `pif.total`, **12.0 ms**) is nested
@@ -52,38 +85,6 @@ files are immutable snapshots, this file moves with HEAD.
 > throughput is modelled as constant in node count — see
 > [`specs/escalations/2026-12-13-cluster-idle-under-full-load-rf-n.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-13-cluster-idle-under-full-load-rf-n.md).
 > Whether RF = N is deliberate is an open architect question.
-
-> **Gap + plan:** [`roadmap.md`](roadmap.md) is the gap-analysis layer —
-> where each protocol sits vs [`targets.md`](targets.md) on the 6-node
-> `default` profile and the prioritised work to close it.
-> ~~TL;DR: writes are commit-bound (~250 op/s, one Raft round per write
-> — #126); batched commit (W1) is the one lever that matters.~~
-> **STALE:** W1 (batched commit) was built and **rejected** 2026-05-29 —
-> openraft already batches and the round is ~1 ms, not 35 ms. Writes
-> reached 22 275 op/s *without* it. Read `roadmap.md`'s banner, not its
-> TL;DR. Reads scale (296 808 op/s measured).
->
-> **Competitive baseline:**
-> [`competitive-targets.md`](competitive-targets.md) — back-of-napkin
-> comparison vs Lustre / Ceph / VAST on the same GCP hardware. Use it
-> when re-measuring on a 6-node cluster: if kiseki is below a
-> competitor's well-hardened number, the gap is still in our
-> implementation; if at-or-above, the next bottleneck is somewhere
-> else.
->
-> **Post-#116 correction:** the 2026-05-28 snapshot below predates the
-> #116 merge. #127 (FUSE/NFS/pNFS read-by-name) and #130 (NFSv3 write)
-> are now **fixed + verified live** — both CLOSED 2026-05-28.
-> ~~#128 (NFSv3 mount) fixed.~~ **Not confirmed:** `gh issue view 128`
-> returns **OPEN** as of 2026-12-13. Either the fix landed and the issue
-> was never closed, or this claim was never verified. Do not repeat it
-> without a live mount.
-
-> Operators tuning a deployment for throughput should also read
-> [`docs/operations/durability.md`](../operations/durability.md) —
-> the group-commit flags described there trade durability for
-> throughput, and the matrix in that doc spells out the loss
-> windows under each failure mode.
 
 > ### The newest run predates a default-on fix to the biggest write-path arm
 >
@@ -130,110 +131,18 @@ files are immutable snapshots, this file moves with HEAD.
 > `default` profile) settles it. Until then treat every write-path binder
 > here as **pre-fix and unverified**, not as current state.
 
-
-## ~~Latest~~ Earlier snapshot — 2026-05-28 (GCP `default`, full protocol matrix / PR #116)
-
-6 × `c3-standard-22-lssd` (1.5 TB NVMe each) + 3 × `c3-standard-22` clients, `europe-west1-b`, EC-4+2, rocky9 bins from `feat/115-capacity-tiering` (includes the #124 FUSE fix). Full breakdown in [`specs/performance/2026-05-28-gcp-matrix.md`](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-05-28-gcp-matrix.md).
-
-| Check / protocol | Number | Status |
-|---|---:|---|
-| **#124 FUSE connect-timeout fix** | mount **attaches** | ✓ verified live (was a silent hang) |
-| native get-heavy (parallel × 3, 64 KB) | **22,668 op/s · 1,417 MiB/s** | ✓ 0 err — 2× the 2026-05-27 run |
-| native put / mixed | 261 / 319 op/s | ✓ 0 err, commit-bound (#126) |
-| S3 PUT + cross-node GET (curl -T) | 8/8 byte-verified | ✓ 0 err, 0 mismatch |
-| dedup ratio | **6.03×** (387 MB → 64 MB) | ✓ |
-| **FUSE + NFSv4 + pNFS read-by-name** | **0 bytes** | ✗ **#127** — POSIX name→composition resolution broken on multi-node (data persists, name index doesn't) |
-| **NFSv3 mount** | fails (`showmount` RPC) | ✗ **#128** |
-
-Findings → #127 is the headline: POSIX name-based reads (FUSE/NFS) return empty after cache-drop even same-node, while native (by composition_id) and S3 (by key) work perfectly — the gateway core is healthy, the POSIX filesystem name/directory layer is broken on multi-node. The #124 fix is what let FUSE mount and expose it. NFS throughput not reported (won't quote numbers while the path is functionally broken).
-
-## Earlier snapshot — 2026-05-27 (GCP `default`, capacity-management / PR #116)
-
-6 × `c3-standard-22-lssd` (1.5 TB NVMe each) + 3 × `c3-standard-22` clients, `europe-west1-b`, EC-4+2, Rocky9 bins from `feat/115-capacity-tiering`. Full breakdown in [`specs/performance/2026-05-27-gcp-capacity.md`](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-05-27-gcp-capacity.md).
-
-| Check / protocol | Number | Status |
-|---|---:|---|
-| **GH #115 — chunk device per node** | **1500 GiB** | ✓ full NVMe wired (was the silent 4 GiB file cap) |
-| capacity + dedup observability | dedup **1.54×**, per-class fast | ✓ once-dead gauges live |
-| multi-shard S3 (6 distributed-leader shards) | 60 PUT / 40 cross-node GET | ✓ 0 err, 0 mismatch |
-| native get-heavy (parallel × 3, 64 KB) | **10,598 op/s · 662 MiB/s** | ✓ reads scale |
-| native put-heavy / mixed | 253 / 305 op/s | **commit-bound** (forward+composition+Raft per write) |
-| S3 PUT / GET (curl, parallel × 3) | 368 / 2,286 op/s | PUT commit-bound; curl per-op overhead |
-| NFSv4.2 write (fio bs=1m, direct=1) | **6.9 MB/s** | commit-bound (per-COMMIT wall) |
-| FUSE mount | **hang** | ✗ `kiseki-client mount` never attaches (client-side) — finding |
-| NFSv4 read / pNFS | not measured | read inconclusive on fast pass; pNFS skipped |
-
-Findings → write throughput is commit-bound (per-write forward-to-leader + composition + Raft; the forward is logged at WARN — 22 k lines, should be DEBUG); FUSE mount hang; tiered placement-on-class needs a mixed-media profile (default is all-NVMe).
-
-## 2026-05-15 evening (PARTIAL — phase 4 wedged)
-
-3 × `c3-standard-44-lssd` storage + 2 × `c3-standard-44` clients in `europe-west1-b`, binaries built from main `defd8c3` (post all 9 PRs in the sweep). Full breakdown in [`specs/performance/2026-05-15-gcp-compact-evening-partial.md`](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-05-15-gcp-compact-evening-partial.md).
-
-| Protocol | Number | Status |
-|---|---:|---|
-| iperf3 client → leader | **46.3 Gbps** | ✓ Tier_1 line confirmed |
-| S3 PUT 1 KB latency | **p50 2.5 ms** · p99 93.8 ms | p50 ✓; p99 hit by hydrator backlog |
-| S3 PUT 1 MB serial single-client | **103.7 MB/s** | low — Raft-commit bound serial |
-| S3 PUT 1 MB × 200 × 16-way single-client | **726 MB/s** | under hydrator-backlog load |
-| FUSE mount (RW) | works | mount itself functional |
-| FUSE create (any size / any flags) | **EIO** | ✗ — F-1 in the snapshot |
-| FUSE metadata (mkdir+create) | **31 ops/s** | ✗ — vs prior 2125, same Raft-commit saturation |
-| NFSv4.2 write (aggregate) | **wedged** | phase 4 stalled at +205s; hydrator backlog saturating writes |
-| NFSv4.1 pNFS, pNFS LAYOUTGET delegation, multi-shard fan-out, #36 200 GB cumulative, #38 EC-4+2 cap, #39 io_uring runtime toggle, β #48 multi-protocol 307, γ #46 RBAC, δ surfaces | not measured | downstream of the wedge; need a per-protocol isolated run |
-
-### Earlier 2026-05-15 morning snapshot (pre-sweep release `v2026.43.759`)
-
-| Protocol | Throughput | Notes |
-|---|---:|---|
-| NFSv4.2 write (aggregate) | **1.71 GB/s** | 2 clients × fio bs=1M, direct=1 |
-| NFSv4.1 write (no layout — MDS fallback) | 2.92 GB/s | env-var fix in `07e8a96`, awaiting clean re-measure |
-| S3 PUT (1MB → 64MB objects) | 673 → 1094 MB/s | single client, 8∥ |
-| S3 GET (1 MB × 200) | 1170 MB/s | single client, 8∥ |
-| S3 parallel write (2 clients) | 528 MB/s aggregate | |
-| S3 PUT latency (1 KB) | p50 7.0 ms · p99 7.5 ms | |
-| FUSE mount + metadata | 2125 ops/s | 1000 × mkdir+create — pre-α |
-| FUSE I/O throughput | (unmeasurable) | GH #37 — fixed in PR #41 (released, not validated on GCP yet) |
-
-### ~~Issues now open (post-evening run)~~ — all four CLOSED 2026-05-15
-
-Re-checked 2026-12-13 with `gh issue view`. **None of these is an open
-blocker.** Kept as the record of what the 2026-05-15 run surfaced:
-
-- **GH [#36](https://github.com/witlox/kiseki/issues/36)** — chunk-store fills after ~200 GB cumulative writes. **CLOSED 2026-05-15** (PR #45).
-- **GH [#37](https://github.com/witlox/kiseki/issues/37)** — `kiseki-client mount` direct_io. **CLOSED 2026-05-15** (PR #41, `FOPEN_DIRECT_IO`).
-- **GH [#38](https://github.com/witlox/kiseki/issues/38)** — EC-4+2 fragment cap. **CLOSED 2026-05-15** (PR #43). The `default` profile has been measured repeatedly since (2026-05-27 → 2026-06-11); it is no longer blocked.
-- **GH [#39](https://github.com/witlox/kiseki/issues/39)** — io_uring backend. **CLOSED 2026-05-15** (PR #42).
-- **F-1** — composition hydrator backlog saturates the write path. **Wedge fixed** (PR #146/#147 era; `competitive-targets.md` fn. 7). The surviving relative is **#261** (GET availability under deep hydration backlog), which is a different failure mode and is OPEN.
-- **F-2** — FUSE `create()` defaults to RO. Disposition not re-checked.
-
-### ~~Verification gaps (need a clean re-run)~~ — 2026-05-15 list, mostly closed
-
-- ~~#37 end-to-end FUSE `O_DIRECT`~~ · ~~#36 200 GB chunk-fill~~ ·
-  ~~#38 EC-4+2 cap on 6-node default~~ — all four issues closed; the
-  `default` profile ran clean from 2026-05-27 onward.
-- ~~Multi-shard write fan-out (Step B)~~ — landed as W2 (#99/#111/#114,
-  all closed 2026-05-27); 6 leaders, one per node, verified live.
-- pNFS LAYOUTGET delegation post-`07e8a96` boot fix — **still not
-  re-verified.**
-- β #48 307 routing to follower · γ #46 admin-tier Bearer-token
-  enforcement — dispositions not re-checked for this audit.
-- **The real current gap is bulk bandwidth**: S3 / NFSv4 / pNFS / FUSE
-  throughput has no measurement newer than May 2026 (newest cell:
-  NFSv4.2 write 11.7 MiB/s, 2026-05-29). Per
-  [`2026-12-14-write-envelope-matrix.md`](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-12-14-write-envelope-matrix.md),
-  6-node bulk aggregate has never been measured; the largest aggregate in
-  the record is 1.71 GB/s on 3 nodes.
-
-## Snapshot index
+## History
 
 The chronological record lives in
 [`specs/performance/INDEX.md`](https://github.com/witlox/kiseki/blob/main/specs/performance/INDEX.md).
-Latest few:
 
-> This table was five months out of date until 2026-12-13 — it ended at
-> 2026-05-15 while seventeen newer snapshots existed. The authoritative
-> list is [`specs/performance/INDEX.md`](https://github.com/witlox/kiseki/blob/main/specs/performance/INDEX.md);
-> the rows below are the latest few as of 2026-12-15.
+> Until 2026-12-17 this page also carried the May 2026 snapshot tables
+> (2026-05-15 morning and evening, 2026-05-27, 2026-05-28), their
+> closed-issue lists (#36–#39, all closed 2026-05-15), a post-#116
+> correction note and a superseded W1 "batched commit" summary. Each table is in the dated snapshot linked
+> below; the removed text is in git history.
+
+Latest few, as of 2026-12-15:
 
 | Date | Snapshot | One-liner |
 |---|---|---|
@@ -246,6 +155,8 @@ Latest few:
 | 2026-06-02 | [GCP W12 intent-fan coalescing](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-06-02-gcp-w12-intent-fan-coalescing.md) | +9 % PUT against a predicted 2–3×. |
 | 2026-06-01 | [GCP W6 rejected](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-06-01-gcp-w6-rejected.md) | Log fsync coalescing measured and REJECTED: floor 8.1 → 8.2 ms. The fsync wait is parallel to the chunk fan and the AE RTT. |
 | 2026-05-29 | [GCP post-#137 matrix](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-05-29-gcp-137-matrix.md) | #137 chunk-store write parallelism VALIDATED: native put-heavy 6.3× (253 → 1 595 op/s), mixed 7.0×. |
+| 2026-05-28 | [GCP full protocol matrix (#116)](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-05-28-gcp-matrix.md) | native get-heavy 22,668 op/s; surfaced #127 (POSIX read-by-name, closed 2026-05-28) and #128 (NFSv3 mount — **OPEN** per `gh issue view`, 2026-12-13). |
+| 2026-05-27 | [GCP capacity management (#116)](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-05-27-gcp-capacity.md) | #115 full NVMe wired as chunk device; writes commit-bound (253 op/s); FUSE mount hang (later fixed, #124). |
 | 2026-05-15 evening | [GCP compact PARTIAL](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-05-15-gcp-compact-evening-partial.md) | Phase 4 wedged on hydrator backlog; NFS/FUSE/pNFS not measured. F-1/F-2 to file. |
 | 2026-05-15 morning | [GCP compact](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-05-15-gcp-compact.md) | First post-libfuse-swap GCP run; 3 product bugs surfaced (#36/#37/#38). |
 | 2026-05-09 | [libfuse-swap](https://github.com/witlox/kiseki/blob/main/specs/performance/2026-05-09-libfuse-swap.md) | FUSE GET +25% on multi-thread libfuse session loop. NFSv4.1 read 0.5 → 923 MB/s. |
