@@ -1067,7 +1067,77 @@ private theorem circuit_allow_proof :
   rw [hEq] at hC ⊢
   exact hC.1
 
-/-! ## Top-Level CrateTheorem (`7/7` bodies) -/
+/-! ## 8. `chunk_id_keyed` (`body_7`) -/
+
+private noncomputable def keyedArgs : List SymVal := [.scalar (.var 0 .i8 false)]
+
+private noncomputable def treeKeyed : SymPathTree :=
+  match symProgExecTree (entryProgForBody Captured.program 7) [] 32
+      (symProgEntry 7 Captured.body_7 keyedArgs) with
+  | some t => t
+  | none => .ret (.conc .unit) []
+
+private theorem chunk_id_keyed_proof :
+    (∀ args : List Val, ValidEntryArgs Captured.body_7 args →
+      WellFormed (entryProgForBody Captured.program 7) { args := args }) ∧
+    Spec.ChunkIdKeyedContract Captured.program := by
+  have hCore : ∀ (args : List Val),
+      ValidEntryArgs Captured.body_7 args →
+      match args with
+      | [.scalar sPol] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody Captured.program 7
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ keyed : Bool,
+          Spec.SatisfiesIK10ChunkIdKeyed sPol.bits.toNat keyed ∧
+          Behavior ep q (.returned ⟨.bool keyed, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.bool keyed, ⟨[]⟩⟩)
+      | _ => False := by
+    intro args hMatch
+    let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hMatch
+    have hr1 : r0 = [] := checkArgsMatch_nil_iff.mp hm0
+    let ⟨b0, hv0, hTr0⟩ := checkVal_int_iff.mp hc0
+    have hArgsEq : args = [.scalar ⟨.i8, false, b0⟩] := by rw [hr0, hr1, hv0]
+    rw [hArgsEq] at hMatch ⊢
+    dsimp only
+    have hM0 := toNat_lt_modulus_of_trunc hTr0
+    let env : SymEnv := fun _ => .scalar ⟨.i8, false, b0⟩
+    have hEv0 := symScalar_var_eval env 0 .i8 b0 rfl hTr0
+    have hMap : keyedArgs.map (SymVal.eval env) = [.scalar ⟨.i8, false, b0⟩] := by
+      dsimp only [keyedArgs, List.map]
+      rw [symVal_var_eval env 0 .i8 b0 rfl hTr0]
+    have hVE : ValidEntryArgs Captured.body_7 (keyedArgs.map (SymVal.eval env)) := by
+      rw [hMap]; exact hMatch
+    let keyed : Bool := decide (b0.toNat = 1)
+    have hHolds : SymTreeHolds (entryProgForBody Captured.program 7) env
+        (fun v => v = .bool keyed) treeKeyed := by
+      dsimp only [treeKeyed, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
+      have hL1 : (BitVec.ofNat 128 1).toNat < intWidthModulus .i8 := by decide
+      have hBv1 : (BitVec.ofNat 128 1).toNat = 1 := rfl
+      have hTr1_8 : truncateBitsComp .i8 (BitVec.ofNat 128 1) = BitVec.ofNat 128 1 := rfl
+      have hEq1 := symBool_cmp_eq_uint hEv0 (symScalar_lit_eval_uint env .i8 _ hL1) hM0 hL1
+      refine ⟨rfl, ?_⟩
+      dsimp only [SymVal.eval]
+      rw [hTr1_8, hEq1, hBv1]
+    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 7)
+      (cuts := []) (fuel := 32) rfl rfl env hVE (t := treeKeyed) rfl hHolds
+    dsimp only at hRes
+    rw [hMap] at hRes
+    have hSat : Spec.SatisfiesIK10ChunkIdKeyed b0.toNat keyed := by
+      dsimp only [Spec.SatisfiesIK10ChunkIdKeyed, keyed]
+      exact ⟨of_decide_eq_true, decide_eq_true⟩
+    exact ⟨hRes.1, hRes.2.2.1, keyed, hSat, hRes.2.1, hRes.2.2.2 _ rfl⟩
+  refine ⟨?_, ⟨7, Captured.body_7, rfl, by decide, hCore⟩⟩
+  intro args hV
+  let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
+  have hr1 : r0 = [] := checkArgsMatch_nil_iff.mp hm0
+  let ⟨b0, hv0, _⟩ := checkVal_int_iff.mp hc0
+  have hEq : args = [.scalar ⟨.i8, false, b0⟩] := by rw [hr0, hr1, hv0]
+  have hC := hCore args hV
+  rw [hEq] at hC ⊢
+  exact hC.1
+
+/-! ## Top-Level CrateTheorem (`8/8` bodies) -/
 
 public theorem verify : Expected.claim := by
   have h0 := epoch_window_proof
@@ -1077,8 +1147,9 @@ public theorem verify : Expected.claim := by
   have h4 := can_shred_proof
   have h5 := dedup_mode_proof
   have h6 := circuit_allow_proof
+  have h7 := chunk_id_keyed_proof
   refine ⟨rfl, rfl, rfl, rfl, rfl, by decide, ?_,
-          ⟨h0.2, h1.2, h2.2, h3.2, h4.2, h5.2, h6.2⟩⟩
+          ⟨h0.2, h1.2, h2.2, h3.2, h4.2, h5.2, h6.2, h7.2⟩⟩
   intro defId body hFound
   cases defId with
   | zero =>
@@ -1114,6 +1185,11 @@ public theorem verify : Expected.claim := by
               | zero =>
                 have hEq : Captured.body_6 = body := Option.some.inj hFound
                 subst hEq; exact ⟨hFound, by decide, fun args hV _ => h6.1 args hV⟩
-              | succ _ => cases hFound
+              | succ d7 =>
+                cases d7 with
+                | zero =>
+                  have hEq : Captured.body_7 = body := Option.some.inj hFound
+                  subst hEq; exact ⟨hFound, by decide, fun args hV _ => h7.1 args hV⟩
+                | succ _ => cases hFound
 
 end Proof

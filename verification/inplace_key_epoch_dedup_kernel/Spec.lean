@@ -1,6 +1,6 @@
 /-
   Declarative whole-crate Profile v1 specification (`lean-miri`-bridged `CrateTheorem`)
-  for `crates/kiseki-crypto/src/key_epoch_dedup_kernel.rs` (7/7 bodies, `I-K5`, `I-K6`,
+  for `crates/kiseki-crypto/src/key_epoch_dedup_kernel.rs` (8/8 bodies, `I-K5`, `I-K6`,
   `I-K10`, `I-K16`, `I-K20`, `I-X2`, `I-C2b`, `ADR-011`, `ADR-028`):
   1. `epoch_admissible_in_window` (`I-K5`, `I-K6`): dual-epoch rotation window
      `[min_retained, current]` with `0 < epoch` and crypto-shred fence `shredded_before ≤ epoch`.
@@ -12,6 +12,7 @@
   6. `dedup_mode_admissible` (`I-K10`, `I-X2`): `TenantIsolated (1)` strictly requires tenant HMAC key.
   7. `circuit_breaker_allows_request` (`I-K16`, `ADR-028`): exact unbounded probe interval
      `last_failure + probe_interval ≤ now` in `Open (1)`, single-probe lock in `HalfOpen (2)`.
+  8. `chunk_id_keyed` (`I-K10`): the chunk ID is keyed exactly for `TenantIsolated (1)`.
 -/
 module
 prelude
@@ -33,6 +34,7 @@ def idRewrapDone : String := "rust-path-v1::rewrap_progress_is_done"
 def idCanShred : String := "rust-path-v1::can_shred_with_compliance"
 def idDedupMode : String := "rust-path-v1::dedup_mode_admissible"
 def idCircuitAllow : String := "rust-path-v1::circuit_breaker_allows_request"
+def idChunkIdKeyed : String := "rust-path-v1::chunk_id_keyed"
 
 def SatisfiesIK6EpochWindow (ep curr minRet shredBefore : Nat) (ok : Bool) : Prop :=
   (ep < shredBefore → ok = false) ∧
@@ -55,6 +57,9 @@ def SatisfiesIK10DedupMode (policyCode : Nat) (hasKey ok : Bool) : Prop :=
   (policyCode = 1 → hasKey = false → ok = false) ∧
   (ok = true ↔ (policyCode = 0 ∨ (policyCode = 1 ∧ hasKey = true)))
 
+def SatisfiesIK10ChunkIdKeyed (policyCode : Nat) (keyed : Bool) : Prop :=
+  keyed = true ↔ policyCode = 1
+
 def SatisfiesIK16CircuitAllow (state now lastFail probe : Nat) (ok : Bool) : Prop :=
   (state = 0 → ok = true) ∧
   (state = 2 → ok = false) ∧
@@ -71,12 +76,15 @@ theorem key_epoch_dedup_nonvacuous :
     SatisfiesIK10DedupMode 1 false false ∧
     SatisfiesIK10DedupMode 1 true true ∧
     SatisfiesIK16CircuitAllow 1 150 100 30 true ∧
-    SatisfiesIK16CircuitAllow 2 150 100 30 false := by
+    SatisfiesIK16CircuitAllow 2 150 100 30 false ∧
+    SatisfiesIK10ChunkIdKeyed 1 true ∧
+    SatisfiesIK10ChunkIdKeyed 0 false := by
   dsimp only [SatisfiesIK6EpochWindow, SatisfiesIK6NextEpoch, SatisfiesIK20AtomicSwitch,
     SatisfiesIK6RewrapDone, SatisfiesIK5ShredCompliance, SatisfiesIK10DedupMode,
-    SatisfiesIK16CircuitAllow, u64Max]
+    SatisfiesIK16CircuitAllow, SatisfiesIK10ChunkIdKeyed, u64Max]
   refine ⟨by decide, by decide, by decide, by decide, by decide,
-          by decide, by decide, by decide, by decide, by decide, by decide⟩
+          by decide, by decide, by decide, by decide, by decide, by decide,
+          by decide, by decide⟩
 
 noncomputable def EpochWindowContract (p : Program) : Prop :=
   ∃ (defId : DefId) (body : Body),
@@ -202,6 +210,23 @@ noncomputable def CircuitAllowContract (p : Program) : Prop :=
           SatisfiesPost ep q (fun out => out = .returned ⟨.bool ok, ⟨[]⟩⟩)
       | _ => False
 
+noncomputable def ChunkIdKeyedContract (p : Program) : Prop :=
+  ∃ (defId : DefId) (body : Body),
+    Trusted.MirSemantics.getElem? p.bodies defId = some body ∧
+    body.identity = idChunkIdKeyed ∧
+    ∀ (args : List Val),
+      ValidEntryArgs body args →
+      match args with
+      | [.scalar sPol] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody p defId
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ keyed : Bool,
+          SatisfiesIK10ChunkIdKeyed sPol.bits.toNat keyed ∧
+          Behavior ep q (.returned ⟨.bool keyed, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.bool keyed, ⟨[]⟩⟩)
+      | _ => False
+
 noncomputable def property (p : Program) : Prop :=
   EpochWindowContract p ∧
   NextEpochContract p ∧
@@ -209,7 +234,8 @@ noncomputable def property (p : Program) : Prop :=
   RewrapDoneContract p ∧
   CanShredContract p ∧
   DedupModeContract p ∧
-  CircuitAllowContract p
+  CircuitAllowContract p ∧
+  ChunkIdKeyedContract p
 
 noncomputable def specs : Specs := ⟨fun _ _ => True, property⟩
 
