@@ -6340,3 +6340,29 @@ D26a–f, D27a–d, D28a–c, D29a–d.
   over the same `FjallStorage`, and the hydrator is stuck retrying the
   next `Create` into it. The test pins the defect.
 - **D28b** (architect, ADR-040 §D11) is still owed. The fix waits on it.
+
+### Phase 28a step 6: the I-C2 edges from #343 (2026-12-17)
+
+- **Cross-tenant: a latent defect, pinned.**
+  - Under opt-in global-hash dedup, tenant B's dedup hit on tenant A's
+    chunk is a reference to a row B lacks, and is not counted. Deleting
+    A's object then tombstones a chunk B reads.
+  - A log-SM unit test pins this.
+  - Production pins `TenantIsolated` (`runtime.rs:2399`) and ships no
+    way to opt in, so the defect cannot be reached today.
+  - The fix needs a seeded row for B and a reclaim that checks every
+    tenant's row. It must land before any opt-in ships.
+  - Found on the way: `InMemoryGateway::new` defaults to `CrossTenant`,
+    against I-X2 as amended by G37. Only tests rely on it.
+- **Overwrite leak: from a code read, not run.** Rebinding a name
+  (`name_insert`) releases nothing, so an overwritten object's chunks
+  keep their references and are never reclaimed. This is a resource
+  leak and does not break a safety clause. A test is still owed.
+- **Revive after `DeleteFragment`: owed as D28d** (architect). A Create
+  that references a tombstoned row revives it, but the row's fragments
+  may already be reclaimed. Two options: refuse the reference (the
+  gateway must then rewrite the chunk), or fence the reclaim on a
+  revival check. No ADR settles it.
+- **Multipart:** it goes through the same Create delta as a single-part
+  object, so the #343 count covers it. #374 item 1's tests cover
+  finalize. No end-to-end refcount test.
