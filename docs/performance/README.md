@@ -40,7 +40,8 @@ today and, because every node votes in every shard (RF = N), every other
 small-object bound is flat in node count. Large-object writes on the GCP
 profiles are **bound by Local SSD write bandwidth, not the NIC**: ~2–3.3
 GB/s on `transport`, ~3–6 GB/s on `default` (derived from Google's
-generic Local SSD table). A single stream is capped near ~1.2 GB/s
+generic Local SSD table). A single stream is capped near ~1.2 GB/s (on
+assumed per-core crypto rates)
 because no stage processes two chunks of one object at once.
 
 ## Current measurements
