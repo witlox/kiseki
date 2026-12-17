@@ -1,6 +1,13 @@
 # The verified shred-compliance kernel encodes the inverse of ADR-010 §3
 
-**Status** (2026-12-15): **open (implementer).** Nothing in production
+**Status** (2026-12-17): **kernel fixed; wiring owed.** Phase 26 step 1:
+`can_shred_with_compliance(retention_implied, hold_active, force_override)`
+now encodes ADR-010 §3–4, re-proved; `check_shred_allowed` maps HIPAA, GDPR
+and revFADP to "implies retention" (ADR-010's table) and takes the
+override. Owed item 3 (a production caller, with the override audited)
+waits for the shred operator path (Phase 26 step 6, #363, decision D26a).
+
+Previous status (2026-12-15): **open (implementer).** Nothing in production
 calls the kernel, so no shipped behaviour is wrong today. But the Anneal
 proof certifies a rule the specs forbid, and the first caller wired to it
 would block exactly the crypto-shreds ADR-010 permits, and permit exactly

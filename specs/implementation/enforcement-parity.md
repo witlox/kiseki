@@ -6194,3 +6194,17 @@ Exit: I-Auth1 and the (A) rows at least WIRED, each with a
 26 (steps 1–5 first) → 28a → 29 step 1 → 27 → 29 step 2 → 28b. The owed
 decisions are collected here so the owner can answer them together:
 D26a–d, D27a–d, D28a–c, D29a–d.
+
+### Phase 26 step 1: shred-compliance kernel fixed (2026-12-17)
+
+- Red first: `retention_tag_without_hold_shreds_with_override` failed on
+  the old two-argument kernel.
+- `can_shred_with_compliance(retention_implied, hold_active,
+  force_override)` now encodes ADR-010 §3–4. `SatisfiesIK5ShredCompliance`
+  is restated to match, and the key-epoch unit is re-proved (`propext`
+  only, 0 sorry).
+- **Decision:** HIPAA, GDPR and revFADP imply retention (ADR-010's
+  mapping table). Residency and tenant-defined tags do not.
+- Still test-only. The production caller waits for the shred operator
+  path (step 6, D26a). The escalation stays open on that item only, and
+  I-C2b's row still does not cite this unit.
