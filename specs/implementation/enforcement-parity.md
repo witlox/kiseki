@@ -6422,3 +6422,17 @@ I re-checked findings 1 and 2 myself.
 - Owed decisions from 28a: D28a (urgent: a shard cannot restart after
   ~5,000 entries), D28b, D28d, D28e.
 - Next by the plan order: 29 step 1 (#339 remainder).
+
+### Tier 2 on #381 found a scrub defect hidden since Phase 16e (2026-12-17)
+
+- Tier 2 failed 1 of 395 scenarios: a 3-node `RepairChunk` returned
+  `repair_errors=1` for a chunk every node held. #374 item 6 surfaced
+  it by ending the "repaired == 0 means healthy" misreport.
+- Two causes, both fixed in `8ac63379`, each with a test red first:
+  - `UnderReplicationScrub::run_ec` treated a `Replication` strategy
+    as EC. The runtime always sets a strategy, so below the EC
+    threshold every scrub probed replicas as EC fragments. Healthy
+    chunks read as one copy, and the periodic scrub's "repairs" failed.
+  - `FabricAvailabilityOracle` never probed the local node.
+- Locally after the fix: the repair, scrub and `RepairChunk`
+  scenarios pass (6, 2, 4); `make` passes.
