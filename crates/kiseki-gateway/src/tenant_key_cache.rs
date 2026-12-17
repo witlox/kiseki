@@ -37,6 +37,19 @@ pub fn clamp_ttl(ttl: Duration) -> Duration {
     ttl.clamp(MIN_TTL, MAX_TTL)
 }
 
+/// The TTL the cache runs with: `ttl` itself when the verified
+/// `cache_ttl_valid_secs` admits it (I-K15: 5 s to 300 s, a fraction of a
+/// second counting as a whole one), else clamped into range.
+#[must_use]
+pub fn admitted_ttl(ttl: Duration) -> Duration {
+    let secs = ttl.as_secs() + u64::from(ttl.subsec_nanos() > 0);
+    if kiseki_control::tenant_policy_kernel::cache_ttl_valid_secs(secs) {
+        ttl
+    } else {
+        clamp_ttl(ttl)
+    }
+}
+
 /// One tenant's keys: every KEK epoch and the unwrapped tenant root.
 pub struct TenantKeyMaterial {
     /// Never empty.
@@ -149,8 +162,10 @@ pub struct TenantKeyCache {
     master: MasterKeyFn,
     ttl: Duration,
     clock: ClockFn,
-    entries: Mutex<HashMap<OrgId, (Instant, Arc<TenantKeyMaterial>)>>,
+    entries: Arc<Mutex<Entries>>,
 }
+
+type Entries = HashMap<OrgId, (Instant, Arc<TenantKeyMaterial>)>;
 
 impl TenantKeyCache {
     /// A cache over `fetcher`, holding entries for `ttl` (clamped to
@@ -161,9 +176,9 @@ impl TenantKeyCache {
         Self {
             fetcher,
             master,
-            ttl: clamp_ttl(ttl),
+            ttl: admitted_ttl(ttl),
             clock: Arc::new(Instant::now),
-            entries: Mutex::new(HashMap::new()),
+            entries: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -237,6 +252,7 @@ impl TenantKeyCache {
                 let keys = Arc::new(keys);
                 let at = (self.clock)();
                 self.lock().insert(tenant, (at, Arc::clone(&keys)));
+                self.expire_at_ttl(tenant, at);
                 Ok((keys, at + self.ttl))
             }
             Err(e) => {
@@ -248,12 +264,43 @@ impl TenantKeyCache {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<OrgId, (Instant, Arc<TenantKeyMaterial>)>> {
-        // A poisoned map only ever holds whole entries: keep using it.
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// Whether `tenant`'s keys are in memory (tests, I-K15).
+    #[must_use]
+    pub fn is_resident(&self, tenant: OrgId) -> bool {
+        self.lock().contains_key(&tenant)
     }
+
+    /// I-K15: drop the entry fetched at `at` once the TTL has passed,
+    /// whether or not the tenant is read again, so a shredded tenant's KEK
+    /// does not stay in memory. A newer entry (a refetch) is left alone.
+    /// Outside a Tokio runtime the entry expires on its next access only.
+    fn expire_at_ttl(&self, tenant: OrgId, at: Instant) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let entries = Arc::downgrade(&self.entries);
+        let ttl = self.ttl;
+        rt.spawn(async move {
+            tokio::time::sleep(ttl).await;
+            if let Some(entries) = entries.upgrade() {
+                let mut map = lock_entries(&entries);
+                if map.get(&tenant).is_some_and(|(t, _)| *t == at) {
+                    map.remove(&tenant);
+                }
+            }
+        });
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Entries> {
+        lock_entries(&self.entries)
+    }
+}
+
+fn lock_entries(entries: &Mutex<Entries>) -> std::sync::MutexGuard<'_, Entries> {
+    // A poisoned map only ever holds whole entries: keep using it.
+    entries
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[async_trait::async_trait]

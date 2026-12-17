@@ -84,6 +84,7 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 axum = { version = "0.8", features = ["tokio"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 http-body-util = "0.1"
 proptest = { workspace = true }
 rcgen = "0.14"

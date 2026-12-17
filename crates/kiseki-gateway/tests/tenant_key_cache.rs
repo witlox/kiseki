@@ -160,3 +160,42 @@ async fn an_unknown_kek_epoch_refetches_once() {
     assert_eq!(codec.open(T, &sealed).await.unwrap(), b"rotated");
     assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
 }
+
+/// I-K15 (`bridge_I_K15`'s `hexp`): after the TTL no principal holds the
+/// KEK. An entry must leave memory at its TTL even if the tenant is never
+/// read again; expiring only on the next access leaves an idle tenant's
+/// KEK resident after a shred.
+#[tokio::test(start_paused = true)]
+async fn an_idle_entry_leaves_memory_at_its_ttl() {
+    let (_fetcher, _clock, cache) = cache(Duration::from_secs(5));
+    cache.tenant(T).await.unwrap();
+    assert!(cache.is_resident(T), "fetched: resident");
+    tokio::time::sleep(Duration::from_millis(4_900)).await;
+    assert!(cache.is_resident(T), "within the TTL: still resident");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !cache.is_resident(T),
+        "past the TTL with no access: the KEK must not stay in memory"
+    );
+}
+
+/// The configured TTL is admitted only when the verified
+/// `cache_ttl_valid_secs` says so; otherwise it is clamped.
+#[test]
+fn the_configured_ttl_is_admitted_by_the_kernel() {
+    use kiseki_gateway::tenant_key_cache::admitted_ttl;
+    assert_eq!(
+        admitted_ttl(Duration::from_secs(60)),
+        Duration::from_secs(60)
+    );
+    assert_eq!(
+        admitted_ttl(Duration::from_secs(3600)),
+        Duration::from_secs(300)
+    );
+    assert_eq!(admitted_ttl(Duration::from_secs(1)), Duration::from_secs(5));
+    assert_eq!(
+        admitted_ttl(Duration::from_millis(300_500)),
+        Duration::from_secs(300),
+        "a fraction over 300 s is out of range"
+    );
+}

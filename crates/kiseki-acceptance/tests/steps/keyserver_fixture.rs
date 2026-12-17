@@ -227,6 +227,25 @@ impl KeyserverFixture {
             .ok_or_else(|| "RotateSystemKey returned no epoch".into())
     }
 
+    /// Crypto-shred `tenant` on this keyserver (I-K15), as storage node 1:
+    /// `ShredTenantKeys` admits a `fabric` certificate.
+    ///
+    /// # Errors
+    /// The keyserver did not answer or refused.
+    pub async fn shred_tenant_keys(&self, tenant: kiseki_common::ids::OrgId) -> Result<(), String> {
+        let env: std::collections::HashMap<String, String> = self.node_env(1).into_iter().collect();
+        let path = |k: &str| std::path::PathBuf::from(&env[k]);
+        let cfg = kiseki_keymanager::keyserver_client::KeyserverClientConfig {
+            addrs: vec![self.addr.clone()],
+            ca_path: path("KISEKI_KEYSERVER_CA_PATH"),
+            cert_path: path("KISEKI_KEYSERVER_CERT_PATH"),
+            key_path: path("KISEKI_KEYSERVER_KEY_PATH"),
+        };
+        kiseki_keymanager::keyserver_client::shred_tenant_keys(&cfg, tenant)
+            .await
+            .map_err(|e| format!("ShredTenantKeys: {e}"))
+    }
+
     /// `host:port` the keyserver listens on.
     #[must_use]
     pub fn addr(&self) -> &str {

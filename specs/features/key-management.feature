@@ -66,6 +66,20 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
     Then the node's health endpoint still reports ready
     And once the tenant keys have expired an S3 GET of the object is refused as unavailable
 
+  # I-K15, on a running node. The node holds tenant keys for 5 s (the
+  # TTL the verified `cache_ttl_valid_secs` admits) and caches no
+  # plaintext. The tenant is crypto-shredded at the keyserver, which stays
+  # up; once the cached KEK expires, the refetch is refused and so is the
+  # read. A cache that held the KEK past its TTL would keep serving.
+  # Mutant: verification/mutants/I-K15.patch (the cache admits a day-long
+  # TTL without the kernel).
+  @integration @lemma:I-K15
+  Scenario: A crypto-shred takes effect within the tenant key TTL (I-K15)
+    Given a storage node that holds tenant keys for 5 seconds and caches no plaintext
+    When a client S3 PUTs a chunk-size object and reads it back
+    And the tenant's keys are shredded at the node's keyserver
+    Then within 10 seconds an S3 GET of the object is refused
+
   # I-K6, on a running node (GH #358). The node checks the keyserver's
   # epochs every second. The running node must take the new epoch without
   # a restart, and still read what it sealed under the old one; a node

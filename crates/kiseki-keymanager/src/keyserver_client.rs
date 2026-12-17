@@ -286,3 +286,44 @@ pub async fn ensure_tenant_keys(
     }
     Err(KeyManagerError::Unavailable)
 }
+
+/// Crypto-shred `tenant` at the keyserver group (`ShredTenantKeys`):
+/// its KEKs and root are removed and every later fetch answers
+/// `FAILED_PRECONDITION`. Writes go to the tenant key group's leader, so
+/// a follower's `UNAVAILABLE` moves on to the next address. The operator
+/// path (#363, ADR-010 §3–4 admission) is not wired to this yet.
+///
+/// # Errors
+/// `Unavailable` once every keyserver failed. Each failure is logged.
+pub async fn shred_tenant_keys(
+    cfg: &KeyserverClientConfig,
+    tenant: kiseki_common::ids::OrgId,
+) -> Result<(), crate::KeyManagerError> {
+    use kiseki_proto::v1::tenant_key_store_service_client::TenantKeyStoreServiceClient;
+    use kiseki_proto::v1::{OrgId as ProtoOrgId, TenantKeysRequest};
+
+    for addr in &cfg.addrs {
+        let ch = match channel(cfg, addr).await {
+            Ok(ch) => ch,
+            Err(e) => {
+                tracing::warn!(keyserver = %addr, error = %e, "tenant shred: connect failed");
+                continue;
+            }
+        };
+        let req = TenantKeysRequest {
+            tenant_id: Some(ProtoOrgId {
+                value: tenant.0.to_string(),
+            }),
+        };
+        match TenantKeyStoreServiceClient::new(ch)
+            .shred_tenant_keys(req)
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(s) => {
+                tracing::warn!(keyserver = %addr, code = ?s.code(), error = %s.message(), "tenant shred: ShredTenantKeys failed");
+            }
+        }
+    }
+    Err(crate::KeyManagerError::Unavailable)
+}

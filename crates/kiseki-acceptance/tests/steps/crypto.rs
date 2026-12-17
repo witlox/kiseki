@@ -1366,6 +1366,44 @@ async fn then_get_refused_after_ttl(w: &mut KisekiWorld) {
     );
 }
 
+// === I-K15: a shred takes effect within the tenant key TTL ===
+
+#[when("the tenant's keys are shredded at the node's keyserver")]
+async fn when_tenant_shredded(w: &mut KisekiWorld) {
+    // S3 writes land under the bootstrap tenant, `OrgId(1)` (`runtime.rs`).
+    let tenant = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1));
+    w.server()
+        .keyserver
+        .shred_tenant_keys(tenant)
+        .await
+        .expect("ShredTenantKeys");
+}
+
+#[then(regex = r"^within (\d+) seconds an S3 GET of the object is refused$")]
+async fn then_get_refused_within(w: &mut KisekiWorld, secs: u64) {
+    let url = w.server().s3_url(IK4_KEY);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        let resp = w
+            .server()
+            .http
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await
+            .expect("HTTP GET failed");
+        if !resp.status().is_success() {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "I-K15: {secs} s after the shred the node still opens the tenant's data (status {})",
+            resp.status()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
 // === I-K6: a rotation loses no access (GH #358) ===
 
 /// The body written for object `name`: inline-size when the name says
