@@ -283,6 +283,14 @@ pub trait FragmentAvailabilityOracle: Send + Sync {
     /// covers both "peer reachable + reports absent" and "peer
     /// unreachable" — both are signals the chunk needs repair.
     async fn check(&self, chunk_id: ChunkId, peer_ids: &[u64]) -> Vec<bool>;
+
+    /// Presence of whole-envelope replicas: every placement entry holds
+    /// the chunk at `fragment_index = 0` (Replication-N), unlike `check`,
+    /// which probes slot `i` for fragment `i` (EC). Defaults to `check`
+    /// for oracles that do not distinguish the two.
+    async fn check_replicas(&self, chunk_id: ChunkId, peer_ids: &[u64]) -> Vec<bool> {
+        self.check(chunk_id, peer_ids).await
+    }
 }
 
 /// Trait for re-replicating a chunk from a known-good peer onto a
@@ -411,7 +419,7 @@ impl UnderReplicationScrub {
         let mut report = UnderReplicationReport::default();
         for cp in candidates {
             report.scanned += 1;
-            let presence = oracle.check(cp.chunk_id, &cp.placement).await;
+            let presence = oracle.check_replicas(cp.chunk_id, &cp.placement).await;
             match self.policy.evaluate(&presence) {
                 ReplicationDecision::Healthy => report.healthy += 1,
                 ReplicationDecision::Lost => report.lost += 1,
@@ -472,7 +480,11 @@ impl UnderReplicationScrub {
         O: FragmentAvailabilityOracle + ?Sized,
         R: Repairer + ?Sized,
     {
-        let Some(strategy) = self.strategy else {
+        // A `Replication` strategy is not EC: its copies all sit at
+        // `fragment_index = 0`. Before, any `Some(strategy)` took the EC
+        // path, so every replicated chunk read as one copy and its
+        // "repair" failed — on every cluster below the EC threshold.
+        let Some(strategy @ crate::ec::EcStrategy::Ec { .. }) = self.strategy else {
             // No EC strategy: forward to the Replication-N path.
             let simple: Vec<ChunkPlacement> = candidates
                 .iter()
@@ -548,6 +560,56 @@ mod tests {
     use super::*;
 
     // --- pure-policy tests ---------------------------------------------------
+
+    /// An oracle whose EC-slot answer and replica answer differ, as for a
+    /// whole-envelope replica held by every node.
+    struct ReplicaOnlyOracle;
+
+    #[async_trait]
+    impl FragmentAvailabilityOracle for ReplicaOnlyOracle {
+        async fn check(&self, _chunk_id: ChunkId, peer_ids: &[u64]) -> Vec<bool> {
+            let mut v = vec![false; peer_ids.len()];
+            if let Some(first) = v.first_mut() {
+                *first = true;
+            }
+            v
+        }
+        async fn check_replicas(&self, _chunk_id: ChunkId, peer_ids: &[u64]) -> Vec<bool> {
+            vec![true; peer_ids.len()]
+        }
+    }
+
+    struct NoRepair;
+
+    #[async_trait]
+    impl Repairer for NoRepair {
+        async fn repair(&self, _c: ChunkId, _from: u64, _to: u64) -> Result<(), String> {
+            Err("unexpected repair".into())
+        }
+    }
+
+    /// A replicated chunk under a `Replication` strategy is checked as
+    /// replicas, not EC fragments (Tier 2, PR #381: the 3-node RepairChunk
+    /// scenario read a healthy chunk as one copy).
+    #[tokio::test]
+    async fn run_ec_with_a_replication_strategy_checks_replicas() {
+        let report = UnderReplicationScrub::new(UnderReplicationPolicy {
+            target_copies: 3,
+            min_acks: 2,
+        })
+        .with_strategy(crate::ec::EcStrategy::Replication { copies: 3 })
+        .run_ec(
+            &[ChunkPlacementWithLen {
+                chunk_id: ChunkId([0xE1; 32]),
+                placement: vec![1, 2, 3],
+                original_len: 10,
+            }],
+            &ReplicaOnlyOracle,
+            &NoRepair,
+        )
+        .await;
+        assert_eq!((report.healthy, report.repair_errors), (1, 0), "{report:?}");
+    }
 
     #[test]
     fn metadata_present_always_keeps() {

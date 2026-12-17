@@ -2061,7 +2061,8 @@ pub async fn run_main(
             let scrub_log = Arc::clone(&log_store) as Arc<dyn kiseki_log::traits::LogOps>;
             let scrub_local = Arc::clone(&local_chunk_store);
             let scrub_oracle: Arc<dyn kiseki_chunk_cluster::FragmentAvailabilityOracle> = Arc::new(
-                kiseki_chunk_cluster::FabricAvailabilityOracle::new(&fabric_peers_for_scrub),
+                kiseki_chunk_cluster::FabricAvailabilityOracle::new(&fabric_peers_for_scrub)
+                    .with_local(cfg.node_id, Arc::clone(&local_chunk_store)),
             );
             let scrub_deleter: Arc<dyn kiseki_chunk_cluster::OrphanDeleter> = Arc::new(
                 kiseki_chunk_cluster::LocalChunkDeleter::new(Arc::clone(&local_chunk_store)),
