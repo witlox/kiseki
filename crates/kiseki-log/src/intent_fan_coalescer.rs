@@ -316,9 +316,26 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
     // postcard encode per flush, shared read-only across attempts.
     let (intents, acks): (Vec<WriteIntent>, Vec<_>) =
         batch.into_iter().map(|r| (r.intent, r.ack)).unzip();
+    // Resolve the shard's voters first: the quorum is the verified
+    // kernel's decision over the configured `min_acks` AND a strict
+    // majority of the voters (I-CS1, Phase 25), so a `min_acks` below a
+    // majority never acks on a minority.
+    let (peers, leader_id) = (cfg.resolver)();
+    let voters = peers.len() + 1;
+    let as_u64 = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    let quorum_met = |durable: usize| {
+        crate::shard_kernel::intent_quorum_met(
+            as_u64(durable),
+            as_u64(cfg.min_acks),
+            as_u64(voters),
+        )
+    };
+    // The count the kernel accepts, for sizing the fan only; every ack
+    // decision below is `quorum_met`.
+    let required = cfg.min_acks.max(voters / 2 + 1);
     // The wire form must be built BEFORE the store consumes the
-    // intents — but only multi-node configs (min_acks > 1) ever fan.
-    let outer_bytes: Option<Vec<u8>> = if cfg.min_acks > 1 {
+    // intents — but only a quorum above one copy ever fans.
+    let outer_bytes: Option<Vec<u8>> = if required > 1 {
         let wire_batch: Vec<WireIntent> = intents.iter().map(WireIntent::from).collect();
         match kiseki_raft::tcp_transport::encode_aux_outer_tuple(
             cfg.shard_id,
@@ -357,17 +374,16 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
     let local_acks: usize = 1;
 
     // 2. Fast path — single-copy quorum.
-    if local_acks >= cfg.min_acks {
+    if quorum_met(local_acks) {
         for ack in acks {
             let _ = ack.send(Ok(()));
         }
         return;
     }
 
-    // 3. Resolve peers + leader.
-    let (peers, leader_id) = (cfg.resolver)();
+    // 3. Peers + leader (resolved above).
     let leader_is_local = leader_id == Some(cfg.local_node.0);
-    let outer_bytes = outer_bytes.expect("encoded above: min_acks > 1");
+    let outer_bytes = outer_bytes.expect("encoded above: required > 1");
 
     // 4. Leader-first (MF-3 no-orphan).
     let mut peer_acks: usize = 0;
@@ -392,7 +408,7 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
                 });
                 if acked {
                     peer_acks += 1;
-                    if local_acks + peer_acks >= cfg.min_acks {
+                    if quorum_met(local_acks + peer_acks) {
                         for ack in acks {
                             let _ = ack.send(Ok(()));
                         }
@@ -451,7 +467,7 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
             .await;
             if acked {
                 peer_acks += 1;
-                if local_acks + peer_acks >= cfg.min_acks {
+                if quorum_met(local_acks + peer_acks) {
                     for ack in acks {
                         let _ = ack.send(Ok(()));
                     }
@@ -484,8 +500,8 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
     // re-sent batch is idempotent on the receiver (per-seq store dedup)
     // and a timed-out probe's late server-side apply was already
     // possible pre-#253 (documented above).
-    if local_acks + peer_acks < cfg.min_acks && !rescue_pool.is_empty() {
-        let needed = cfg.min_acks - (local_acks + peer_acks);
+    if !quorum_met(local_acks + peer_acks) && !rescue_pool.is_empty() {
+        let needed = required.saturating_sub(local_acks + peer_acks);
         peer_acks += rescue_fan_until(
             rescue_pool,
             cfg.shard_id,
@@ -494,7 +510,7 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
             needed,
         )
         .await;
-        if local_acks + peer_acks >= cfg.min_acks {
+        if quorum_met(local_acks + peer_acks) {
             intent_metrics::inc_topup_rescue_saved();
             for ack in acks {
                 let _ = ack.send(Ok(()));
@@ -508,6 +524,7 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
         shard_id = %cfg.shard_id.0,
         durable = local_acks + peer_acks,
         min_acks = cfg.min_acks,
+        voters,
         "intent fan coalescer: quorum shortfall — refusing to ack",
     );
     for ack in acks {
@@ -714,6 +731,42 @@ mod tests {
             assert!(h.await.unwrap().is_ok(), "every submitter must see Ok");
         }
         assert_eq!(store.pending_len().unwrap(), 8);
+    }
+
+    /// I-CS1 (Phase 25): a configured `min_acks` below a majority of the
+    /// shard's voters does not lower the quorum. Three voters, `min_acks=1`,
+    /// both peers unreachable: the write is refused, never acked on one copy.
+    #[tokio::test(flavor = "current_thread")]
+    async fn minority_min_acks_still_needs_a_voter_majority() {
+        let store: Arc<dyn IntentStore> = Arc::new(InMemIntentStore::new());
+        let resolver: PeerLeaderResolver = Arc::new(|| {
+            (
+                vec![
+                    (NodeId(2), "127.0.0.1:1".to_string()),
+                    (NodeId(3), "127.0.0.1:1".to_string()),
+                ],
+                Some(1),
+            )
+        });
+        let coalescer = spawn(
+            &tokio::runtime::Handle::current(),
+            CoalescerConfig {
+                shard_id: ShardId(uuid::Uuid::from_u128(9)),
+                local_node: NodeId(1),
+                store,
+                resolver,
+                min_acks: 1,
+                cap_max: 1,
+                cap_timeout: Duration::from_micros(100),
+                peer_rpc_timeout: Duration::from_millis(200),
+                topup_rpc_timeout: Duration::from_millis(50),
+            },
+        );
+        let r = coalescer.submit(intent(seq(1, 0, 1))).await;
+        assert!(
+            matches!(r, Err(LogError::QuorumLost(_))),
+            "one copy of three voters must not ack: {r:?}"
+        );
     }
 
     /// Cap-reached short-circuits the timeout: 4 concurrent submitters

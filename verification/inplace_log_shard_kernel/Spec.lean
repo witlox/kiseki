@@ -1,6 +1,6 @@
 /-
   Declarative whole-crate Profile v1 specification (`lean-miri`-bridged `CrateTheorem`)
-  for `crates/kiseki-log/src/shard_kernel.rs` (4/4 bodies):
+  for `crates/kiseki-log/src/shard_kernel.rs` (7/7 bodies):
   1. `shard_code_accepts_writes` (`I-O6` / `F-O6` / `ADR-033` / `ADR-034`):
      Maintenance (`6`), Election (`1`), QuorumLost (`2`), and Retiring (`5`) reject writes;
      writes accepted iff state code ∈ `{0 (Healthy), 3 (Splitting), 4 (Merging)}`.
@@ -11,6 +11,13 @@
   4. `is_consumer_stalled` (`I-L4`):
      Consumer at `consumer_pos` is stalled iff `consumer_pos + threshold_behind < max_pos`
      in exact unbounded natural-number arithmetic (no underflow when `consumer_pos >= max_pos`).
+  5. `intent_quorum_met` (`I-CS1`, `I-L2`): `durable` copies ack iff they reach
+     `min_acks` and a strict majority of the shard's `voters`.
+  6. `watermark_admits` (`I-X3`): a prune boundary `candidate` is admitted against one
+     voter iff it moves forward (`current < candidate`) and does not pass that voter's
+     applied position (`candidate ≤ voter_pos`).
+  7. `chunk_tombstones` (`I-C2`): a chunk's cluster row is tombstoned (released for
+     reclaim) iff its refcount is `0`.
 -/
 module
 prelude
@@ -27,6 +34,9 @@ def idAcceptsWrites : String := "rust-path-v1::shard_code_accepts_writes"
 def idIsBusy : String := "rust-path-v1::shard_code_is_busy"
 def idGcEligible : String := "rust-path-v1::is_delta_gc_eligible"
 def idStalled : String := "rust-path-v1::is_consumer_stalled"
+def idIntentQuorum : String := "rust-path-v1::intent_quorum_met"
+def idWatermarkAdmits : String := "rust-path-v1::watermark_admits"
+def idChunkTombstones : String := "rust-path-v1::chunk_tombstones"
 
 def SatisfiesIO6 (code : Nat) (accepts : Bool) : Prop :=
   (code = 6 → accepts = false) ∧
@@ -42,6 +52,34 @@ def SatisfiesIL4AndIA4 (seq wmNfs wmS3 wmAudit : Nat) (eligible : Bool) : Prop :
 
 def SatisfiesIL4Stalled (consumerPos maxPos thresholdBehind : Nat) (stalled : Bool) : Prop :=
   stalled = true ↔ consumerPos + thresholdBehind < maxPos
+
+def SatisfiesICS1IntentQuorum (durable minAcks voters : Nat) (met : Bool) : Prop :=
+  met = true ↔ (minAcks ≤ durable ∧ (voters ≤ durable ∨ voters - durable < durable))
+
+/-- Non-vacuity: 2 of 3 voters ack, 1 of 3 does not even with `min_acks = 1`. -/
+theorem intent_quorum_nonvacuous :
+    SatisfiesICS1IntentQuorum 2 2 3 true ∧ SatisfiesICS1IntentQuorum 1 1 3 false := by
+  dsimp only [SatisfiesICS1IntentQuorum]
+  exact ⟨by decide, by decide⟩
+
+def SatisfiesIX3Admits (candidate current voterPos : Nat) (admits : Bool) : Prop :=
+  admits = true ↔ (current < candidate ∧ candidate ≤ voterPos)
+
+/-- Non-vacuity: 5 over 3 is admitted by a voter at 7, not by one at 4, nor at 3 over 5. -/
+theorem watermark_admits_nonvacuous :
+    SatisfiesIX3Admits 5 3 7 true ∧ SatisfiesIX3Admits 5 3 4 false ∧
+    SatisfiesIX3Admits 3 5 7 false := by
+  dsimp only [SatisfiesIX3Admits]
+  exact ⟨by decide, by decide, by decide⟩
+
+def SatisfiesIC2Tombstone (refcount : Nat) (tomb : Bool) : Prop :=
+  tomb = true ↔ refcount = 0
+
+/-- Non-vacuity: refcount 0 tombstones, 1 does not. -/
+theorem chunk_tombstones_nonvacuous :
+    SatisfiesIC2Tombstone 0 true ∧ SatisfiesIC2Tombstone 1 false := by
+  dsimp only [SatisfiesIC2Tombstone]
+  exact ⟨by decide, by decide⟩
 
 /-- Non-vacuity witness across all 4 shard/watermark predicates. -/
 theorem shard_kernel_nonvacuous :
@@ -143,11 +181,65 @@ noncomputable def ConsumerStalledContract (p : Program) : Prop :=
           SatisfiesPost ep q (fun out => out = .returned ⟨.bool stalled, ⟨[]⟩⟩)
       | _ => False
 
+noncomputable def IntentQuorumContract (p : Program) : Prop :=
+  ∃ (defId : DefId) (body : Body),
+    Trusted.MirSemantics.getElem? p.bodies defId = some body ∧
+    body.identity = idIntentQuorum ∧
+    ∀ (args : List Val),
+      ValidEntryArgs body args →
+      match args with
+      | [.scalar sD, .scalar sM, .scalar sV] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody p defId
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ met : Bool,
+          SatisfiesICS1IntentQuorum sD.bits.toNat sM.bits.toNat sV.bits.toNat met ∧
+          Behavior ep q (.returned ⟨.bool met, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.bool met, ⟨[]⟩⟩)
+      | _ => False
+
+noncomputable def WatermarkAdmitsContract (p : Program) : Prop :=
+  ∃ (defId : DefId) (body : Body),
+    Trusted.MirSemantics.getElem? p.bodies defId = some body ∧
+    body.identity = idWatermarkAdmits ∧
+    ∀ (args : List Val),
+      ValidEntryArgs body args →
+      match args with
+      | [.scalar sC, .scalar sCur, .scalar sV] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody p defId
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ admits : Bool,
+          SatisfiesIX3Admits sC.bits.toNat sCur.bits.toNat sV.bits.toNat admits ∧
+          Behavior ep q (.returned ⟨.bool admits, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.bool admits, ⟨[]⟩⟩)
+      | _ => False
+
+noncomputable def ChunkTombstoneContract (p : Program) : Prop :=
+  ∃ (defId : DefId) (body : Body),
+    Trusted.MirSemantics.getElem? p.bodies defId = some body ∧
+    body.identity = idChunkTombstones ∧
+    ∀ (args : List Val),
+      ValidEntryArgs body args →
+      match args with
+      | [.scalar sRc] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody p defId
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ tomb : Bool,
+          SatisfiesIC2Tombstone sRc.bits.toNat tomb ∧
+          Behavior ep q (.returned ⟨.bool tomb, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.bool tomb, ⟨[]⟩⟩)
+      | _ => False
+
 noncomputable def property (p : Program) : Prop :=
   ShardAcceptsWritesContract p ∧
   ShardIsBusyContract p ∧
   WatermarkGcContract p ∧
-  ConsumerStalledContract p
+  ConsumerStalledContract p ∧
+  IntentQuorumContract p ∧
+  WatermarkAdmitsContract p ∧
+  ChunkTombstoneContract p
 
 noncomputable def specs : Specs := ⟨fun _ _ => True, property⟩
 

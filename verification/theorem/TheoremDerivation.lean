@@ -185,9 +185,9 @@ theorem clause_A (hA1 : I_A1 E) (hA2 : I_A2 E) (hNG7 : I_NG7 E) (hNG23 : I_NG23 
     · exact Or.inr h1
   · rcases hrec t₀ t h e he hd with (h1 | ⟨fr, to, n, hm, h2⟩) |
         ⟨hw, hcr, fr, to, hm, h2⟩
-    · exact Or.inl (Or.inl (hA2 _ _ _ h1 rfl))
-    · exact Or.inl (Or.inr (Or.inl ⟨fr, to, n, hA2 _ _ _ hm rfl, h2⟩))
-    · exact Or.inr ⟨hw, hcr, fr, to, hA2 _ _ _ hm rfl, h2⟩
+    · exact Or.inl (Or.inl (hA2.1 _ _ _ h1 rfl))
+    · exact Or.inl (Or.inr (Or.inl ⟨fr, to, n, hA2.1 _ _ _ hm rfl, h2⟩))
+    · exact Or.inr ⟨hw, hcr, fr, to, hA2.1 _ _ _ hm rfl, h2⟩
 
 /-! ## The six together -/
 

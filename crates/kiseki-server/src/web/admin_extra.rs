@@ -2845,24 +2845,8 @@ fn peer_event_in_scope(
         .get("tenant_id")
         .and_then(serde_json::Value::as_str)
         .and_then(|s| uuid::Uuid::parse_str(s).ok());
-    let has_event_tenant = event_tenant.is_some();
-    match req_tenant {
-        // I-A2: tenant-scoped export -- the event must carry exactly the
-        // requested tenant scope.
-        Some(req) => {
-            let (req_hi, req_lo) = req.0.as_u64_pair();
-            let (event_hi, event_lo) = event_tenant.map_or((0, 0), |u| u.as_u64_pair());
-            kiseki_audit::audit_policy_kernel::include_in_tenant_export(
-                has_event_tenant,
-                event_hi,
-                event_lo,
-                req_hi,
-                req_lo,
-            )
-        }
-        // I-A3: cluster-admin view -- system-level events only.
-        None => kiseki_audit::audit_policy_kernel::visible_in_cluster_admin_view(has_event_tenant),
-    }
+    // I-A2 / I-A3: the same kernel-decided scope every local query applies.
+    kiseki_audit::in_query_scope(event_tenant.map(kiseki_common::ids::OrgId), req_tenant)
 }
 
 fn audit_event_to_json(e: &kiseki_audit::AuditEvent, node_id: u64) -> serde_json::Value {

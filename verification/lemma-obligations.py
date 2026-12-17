@@ -20,6 +20,9 @@ Each column is `—` (nothing yet) or evidence the gate can locate:
   exists and its README row claims the lemma.
 * kernel ⇒ lemma bridge: Lean declaration names. Each is in `verify.sh`'s
   `REPLAY_DECLS`.
+  When the row names a unit, the bridge's module must restate a predicate
+  of one of the row's units (a `-- kernel-bridge-sync: <unit>` marker), so a
+  protocol bridge cannot stand in for a kernel => lemma bridge (Phase 25).
 * caller evidence: free text citing `path:line`. Every cited path exists.
 * mutant: `killed (YYYY-MM-DD)` or `survived (YYYY-MM-DD)`, and
   `verification/mutants/<lemma>.patch` exists.
@@ -117,6 +120,18 @@ def tagged_scenarios() -> dict[str, list[str]]:
     return out
 
 
+def bridge_units(decl: str) -> set[str]:
+    """Units whose predicates the bridge's module restates
+    (`-- kernel-bridge-sync: <unit> <Name>` markers)."""
+    parts = decl.split(".")
+    if len(parts) < 2:
+        return set()
+    f = ROOT / "verification" / "theorem" / f"{parts[-2]}.lean"
+    if not f.is_file():
+        return set()
+    return set(re.findall(r"^-- kernel-bridge-sync: (\S+) ", f.read_text(), re.M))
+
+
 def parse_table() -> list[list[str]]:
     text = MAP.read_text()
     if BEGIN not in text or END not in text:
@@ -175,9 +190,15 @@ def main() -> int:
                 elif lemma not in claims.get(u, set()):
                     errors.append(f"{lemma}: Anneal unit {u}'s README row does not claim it")
         if bridge != NONE:
+            units = {x.strip().strip("`") for x in unit.split(",")} if unit != NONE else set()
             for b in (x.strip().strip("`") for x in bridge.split(",")):
                 if not any(d == b or d.endswith("." + b) for d in decls):
                     errors.append(f"{lemma}: bridge {b} is not in REPLAY_DECLS")
+                # A bridge is evidence for this row only if it is about this
+                # row's kernel: its module restates a predicate of one of the
+                # row's units (the marker kernel-bridge-sync binds in Lean).
+                elif units and not (bridge_units(b) & units):
+                    errors.append(f"{lemma}: bridge {b} restates no predicate of {sorted(units)}")
         if caller != NONE:
             cited = re.findall(r"`?((?:crates|verification|specs)/[^\s`:]+):\d+", caller)
             if not cited:

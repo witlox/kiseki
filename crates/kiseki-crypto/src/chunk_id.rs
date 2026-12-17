@@ -118,12 +118,14 @@ pub fn derive_chunk_id(
             "tenant HMAC key required for TenantIsolated dedup".into(),
         ));
     }
-    match (chunk_hash_algorithm(), policy) {
-        (ChunkHash::Blake3, DedupPolicy::CrossTenant) => {
+    // The ID form is the verified kernel's decision (I-K10, Phase 25).
+    let keyed = crate::key_epoch_dedup_kernel::chunk_id_keyed(policy_code);
+    match (chunk_hash_algorithm(), keyed) {
+        (ChunkHash::Blake3, false) => {
             let hash = blake3::hash(plaintext);
             Ok(ChunkId(*hash.as_bytes()))
         }
-        (ChunkHash::Blake3, DedupPolicy::TenantIsolated) => {
+        (ChunkHash::Blake3, true) => {
             let key_bytes = tenant_hmac_key.ok_or_else(|| {
                 CryptoError::InvalidEnvelope(
                     "tenant HMAC key required for TenantIsolated dedup".into(),
@@ -133,13 +135,13 @@ pub fn derive_chunk_id(
             let hash = blake3::keyed_hash(&derived, plaintext);
             Ok(ChunkId(*hash.as_bytes()))
         }
-        (ChunkHash::Sha256, DedupPolicy::CrossTenant) => {
+        (ChunkHash::Sha256, false) => {
             let hash = digest::digest(&digest::SHA256, plaintext);
             let mut id = [0u8; 32];
             id.copy_from_slice(hash.as_ref());
             Ok(ChunkId(id))
         }
-        (ChunkHash::Sha256, DedupPolicy::TenantIsolated) => {
+        (ChunkHash::Sha256, true) => {
             let key_bytes = tenant_hmac_key.ok_or_else(|| {
                 CryptoError::InvalidEnvelope(
                     "tenant HMAC key required for TenantIsolated dedup".into(),
@@ -244,6 +246,18 @@ mod tests {
             id_cross, id_defense,
             "tenant-keyed ID must differ from cross-tenant ID"
         );
+    }
+
+    /// I-K10 (Phase 25): the ID form is the verified kernel's decision,
+    /// keyed exactly for `TenantIsolated` (code 1).
+    #[test]
+    fn chunk_id_form_is_the_kernel_decision() {
+        use crate::key_epoch_dedup_kernel::{
+            chunk_id_keyed, DEDUP_CROSS_TENANT, DEDUP_TENANT_ISOLATED,
+        };
+        assert!(!chunk_id_keyed(DEDUP_CROSS_TENANT));
+        assert!(chunk_id_keyed(DEDUP_TENANT_ISOLATED));
+        assert!(!chunk_id_keyed(2));
     }
 
     #[test]

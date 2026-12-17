@@ -132,11 +132,16 @@ theorem reference_lemmas (hX : E.cfg.tenantExport = exportFor) : SafetyLemmas E 
     ref_read_covers hR hF hl ha h₀ hack hk
   L4 := (ref_I hR hF).2.2
   A1 := (ref_A hR hF hX).2.1
-  A2 := fun ten recs r hr ht => by
-    rw [hX]
-    unfold exportFor
-    rw [List.mem_filter]
-    exact ⟨hr, ht ▸ Nat.beq_refl ten⟩
+  A2 := ⟨fun ten recs r hr ht => by
+      rw [hX]
+      unfold exportFor
+      rw [List.mem_filter]
+      exact ⟨hr, ht ▸ Nat.beq_refl ten⟩,
+    fun ten recs r hr => by
+      rw [hX] at hr
+      unfold exportFor at hr
+      rw [List.mem_filter] at hr
+      exact beq_iff_eq.mp hr.2⟩
   NG7 := ref_recorded hR _
   NG23 := ref_recorded hR _
   A6 := ref_recorded hR _

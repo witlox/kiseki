@@ -46,3 +46,40 @@ pub const fn is_consumer_stalled(consumer_pos: u64, max_pos: u64, threshold_behi
         (max_pos - consumer_pos) > threshold_behind
     }
 }
+
+/// `I-CS1` / `I-L2`: Intent-ack quorum. `durable` copies (the local one
+/// included) suffice iff they reach the configured `min_acks` AND a strict
+/// majority of the shard's `voters`, so a `min_acks` below a majority
+/// never acks on a minority. Exact unsigned arithmetic, no overflow.
+#[must_use]
+pub const fn intent_quorum_met(durable: u64, min_acks: u64, voters: u64) -> bool {
+    if durable < min_acks {
+        false
+    } else if voters <= durable {
+        true
+    } else {
+        (voters - durable) < durable
+    }
+}
+
+/// `I-X3`: Whether a prune boundary `candidate` is admitted against one
+/// voter: it moves the boundary forward (`current < candidate`) and does not
+/// pass that voter's applied position, so pruning never discards a delta a
+/// voter's composition store has not applied.
+#[must_use]
+pub const fn watermark_admits(candidate: u64, current: u64, voter_pos: u64) -> bool {
+    if candidate <= current {
+        false
+    } else {
+        candidate <= voter_pos
+    }
+}
+
+/// `I-C2`: Whether a chunk's cluster row is tombstoned (released for
+/// reclaim): exactly when its refcount is `0`. A chunk any composition or
+/// pending intent references has a positive refcount, so it is never
+/// released.
+#[must_use]
+pub const fn chunk_tombstones(refcount: u64) -> bool {
+    refcount == 0
+}

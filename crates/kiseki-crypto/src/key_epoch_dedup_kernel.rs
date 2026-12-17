@@ -114,3 +114,19 @@ pub const fn circuit_breaker_allows_request(
         false
     }
 }
+
+/// `I-K10`: Chunk ID form. `true` = keyed by the tenant key, `false` =
+/// global content hash. Keyed exactly for `TenantIsolated (1)`; the
+/// caller refuses an inadmissible mode first ([`dedup_mode_admissible`]).
+#[must_use]
+pub const fn chunk_id_keyed(policy_code: u8) -> bool {
+    policy_code == 1
+}
+
+/// `I-K6`: Master-key epoch retention on a node. An epoch is kept iff it
+/// is the current (sealing) epoch or the keyserver still retains it, so a
+/// rotation never drops an epoch that data sealed under it still needs.
+#[must_use]
+pub const fn master_epoch_kept(epoch: u64, current: u64, retained_by_keyserver: bool) -> bool {
+    epoch == current || retained_by_keyserver
+}

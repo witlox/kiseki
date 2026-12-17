@@ -1,6 +1,6 @@
 /-
   Declarative whole-crate Profile v1 specification (`lean-miri`-bridged `CrateTheorem`)
-  for `crates/kiseki-chunk/src/crush_placement_kernel.rs` (7/7 bodies):
+  for `crates/kiseki-chunk/src/crush_placement_kernel.rs` (8/8 bodies):
   1. `can_place_fragments` (`I-D4`): admissible iff `0 < n_fragments ∧ n_fragments ≤ online_devices`.
   2. `lift_removed_device_slot` (`I-D4` sampling-without-replacement distinctness):
      for every pool size `online` and valid draw `removed < online`, `next + 1 < online`,
@@ -13,6 +13,8 @@
   6. `device_transition_valid` (`I-D2`, `I-D5`): 6-state `DeviceState` lifecycle with
      terminal `Removed (4)` absorbency and mandatory `Evacuating (3) -> Removed (4)` gate.
   7. `can_remove_device_state` (`I-D5`): `RemoveDevice` allowed iff `state = Removed (4) ∧ chunk_count = 0`.
+  8. `chunk_write_durable` (`I-L5`): a chunk write is durable iff its acks reach both
+     `min_acks` and `min_fragments` (the EC read minimum; 0 for replication).
 -/
 module
 prelude
@@ -32,6 +34,7 @@ def idEffInline : String := "rust-path-v1::effective_pool_inline_threshold"
 def idChangeDur : String := "rust-path-v1::can_change_pool_durability"
 def idDevTrans : String := "rust-path-v1::device_transition_valid"
 def idCanRemove : String := "rust-path-v1::can_remove_device_state"
+def idChunkDurable : String := "rust-path-v1::chunk_write_durable"
 
 def u64Max : Nat := 18446744073709551615
 
@@ -79,6 +82,16 @@ def SatisfiesID5CanRemove (stateCode chunkCount : Nat) (ok : Bool) : Prop :=
   ok = true ↔ (stateCode = 4 ∧ chunkCount = 0)
 
 /-- Constructive non-vacuity witness for EC-4+2 (`6` fragments), 3-tier bands, and `I-D2`/`I-D5`. -/
+def SatisfiesIL5ChunkDurable (acks minAcks minFragments : Nat) (met : Bool) : Prop :=
+  met = true ↔ (minAcks ≤ acks ∧ minFragments ≤ acks)
+
+/-- Non-vacuity: 2 acks meet `min_acks = 2`; 1 does not; 4 miss an EC minimum of 5. -/
+theorem chunk_durable_nonvacuous :
+    SatisfiesIL5ChunkDurable 2 2 0 true ∧ SatisfiesIL5ChunkDurable 1 2 0 false ∧
+    SatisfiesIL5ChunkDurable 4 2 5 false := by
+  dsimp only [SatisfiesIL5ChunkDurable]
+  exact ⟨by decide, by decide, by decide⟩
+
 theorem crush_placement_kernel_nonvacuous :
     SatisfiesID4CanPlace 6 6 true ∧
     SatisfiesID4CanPlace 6 5 false ∧
@@ -244,6 +257,23 @@ noncomputable def CanRemoveDeviceContract (p : Program) : Prop :=
           SatisfiesPost ep q (fun out => out = .returned ⟨.bool ok, ⟨[]⟩⟩)
       | _ => False
 
+noncomputable def ChunkDurableContract (p : Program) : Prop :=
+  ∃ (defId : DefId) (body : Body),
+    Trusted.MirSemantics.getElem? p.bodies defId = some body ∧
+    body.identity = idChunkDurable ∧
+    ∀ (args : List Val),
+      ValidEntryArgs body args →
+      match args with
+      | [.scalar sA, .scalar sM, .scalar sF] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody p defId
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ met : Bool,
+          SatisfiesIL5ChunkDurable sA.bits.toNat sM.bits.toNat sF.bits.toNat met ∧
+          Behavior ep q (.returned ⟨.bool met, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.bool met, ⟨[]⟩⟩)
+      | _ => False
+
 noncomputable def property (p : Program) : Prop :=
   CanPlaceContract p ∧
   LiftSlotContract p ∧
@@ -251,7 +281,8 @@ noncomputable def property (p : Program) : Prop :=
   EffectiveInlineContract p ∧
   ChangeDurabilityContract p ∧
   DeviceTransitionContract p ∧
-  CanRemoveDeviceContract p
+  CanRemoveDeviceContract p ∧
+  ChunkDurableContract p
 
 noncomputable def specs : Specs := ⟨fun _ _ => True, property⟩
 

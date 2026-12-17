@@ -1418,7 +1418,12 @@ fn watermark_advance_decision(positions: &[Option<u64>], current: u64) -> Option
     for p in positions {
         min = min.min((*p)?);
     }
-    (min > current).then_some(min)
+    // I-X3: the verified kernel admits the boundary against every voter
+    // (forward only, never past a voter's applied position).
+    positions
+        .iter()
+        .all(|p| p.is_some_and(|p| crate::shard_kernel::watermark_admits(min, current, p)))
+        .then_some(min)
 }
 
 /// Record a node-local consumer position report (P3 / I-L4):

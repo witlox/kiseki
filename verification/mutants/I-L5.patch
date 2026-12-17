@@ -1,15 +1,20 @@
 diff --git a/crates/kiseki-chunk-cluster/src/lib.rs b/crates/kiseki-chunk-cluster/src/lib.rs
-index f5556bf3..409ca129 100644
+index 881a948..06e4c14 100644
 --- a/crates/kiseki-chunk-cluster/src/lib.rs
 +++ b/crates/kiseki-chunk-cluster/src/lib.rs
-@@ -277,7 +277,9 @@ impl ClusteredChunkStore {
-         // `min_acks = 1` from `defaults_for(1)` (D-6), so it never needs
-         // the cap; with peers missing the write fails `QuorumLost`, which
-         // (P) permits when the quorum is unreachable.
--        self.cfg.min_acks
-+        // MUTANT (I-L5): the chunk quorum gate is disabled; the local copy alone acks.
-+        let _ = self.cfg.min_acks;
-+        1
+@@ -273,12 +273,9 @@ impl ClusteredChunkStore {
+     /// kernel's decision over `min_acks` and the EC read minimum
+     /// (`0` for replication). Every ack gate below calls this.
+     fn write_durable(&self, acks: usize, min_fragments: usize) -> bool {
+-        let n = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
+-        kiseki_chunk::crush_placement_kernel::chunk_write_durable(
+-            n(acks),
+-            n(self.quorum_required()),
+-            n(min_fragments),
+-        )
++        // MUTANT (I-L5): the kernel's decision is ignored; every write is durable.
++        let _ = (acks, min_fragments, kiseki_chunk::crush_placement_kernel::chunk_write_durable);
++        true
      }
  
-     /// Phase 16c step 7: write a chunk via Reed-Solomon EC. Encodes
+     fn quorum_required(&self) -> usize {

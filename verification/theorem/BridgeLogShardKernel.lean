@@ -21,10 +21,44 @@
   (`gc_frozen_by_live_pin`). That is safe for (I). Under a steady stream of
   pins it is a progress concern for GC, recorded and not settled here.
 
+  **`I-CS1`, ack conjunct (Phase 25), `bridge_I_CS1_ack_kernel`.** The
+  intent coalescer acks iff `intent_quorum_met(durable, min_acks, voters)`.
+  `DecoupledAckRaft`'s quorum invariant needs `|U| < 2 · minAcks`, which
+  no code guaranteed: `KISEKI_MIN_ACKS` admitted a minority. If the
+  module's ack threshold is a count the kernel accepts for the shard's
+  voters, the kernel gives that conjunct, and the module's
+  `bridge_I_CS1_ack` gives the ack conjunct of `I_CS1`. The rest of the
+  quorum invariant (replica sets, live replicas, prefix logs) stays a
+  hypothesis about the protocol. `I_CS1`'s POSIX read-after-sync conjunct
+  has no kernel: `bridge_I_CS1_kernel` takes it as a named hypothesis.
+
+  **`I-X3` (Phase 25), `bridge_I_X3`.** The watermark round proposes a
+  prune boundary only if every voter's report admits it:
+  `watermark_admits(candidate, current, voter_pos)`. So the boundary `b` only
+  moves forward and never passes a voter's applied position; with positions
+  monotone, `b ≤ pos v` holds for every voter at every step (induction).
+  `I_X3`'s `cstore = κ_b` then follows from the storage abstraction
+  `hstore`: a shard whose voters have all applied through `b` has
+  composition store `κ_b`. That hypothesis is the map, not a kernel fact,
+  and is recorded in the obligation row. Replace the kernel predicate by
+  `True` and the induction fails.
+
+  **`I-C2` (Phase 25), `bridge_I_C2_kernel`.** A chunk is reclaimed only
+  after its cluster row is tombstoned or absent: the gateway deletes on the
+  decrement's tombstone signal, the orphan scrub only rows that are absent
+  or tombstoned and older than its TTL. Tombstoning is
+  `chunk_tombstones(refcount)` at both state-machine sites (decrement and
+  birth with parked decrements). `DropByTombstone` states the caller: every
+  drop follows a kernel tombstone over a refcount that is positive while a
+  current state or pending intent references the chunk. Its refcount half
+  is #343's fix plus, for the scrub's absent-row case, the TTL covering
+  the intent window (timing, recorded in the row, not a kernel fact).
+
   The predicates are restated byte-identical under `kernel-bridge-sync`
   markers. The view-pin ones are imported from `BridgeViewPinKernel`.
 -/
 import BridgeViewPinKernel
+import BridgeDecoupledAckRaft
 
 namespace Kiseki.Theorem.BridgeLogShardKernel
 
@@ -32,6 +66,18 @@ open Kiseki.Theorem
 open Kiseki.Theorem.BridgeViewPinKernel
 
 /-! ## The kernel's predicate (copied from `inplace_log_shard_kernel/Spec.lean`) -/
+
+-- kernel-bridge-sync: inplace_log_shard_kernel SatisfiesICS1IntentQuorum
+def SatisfiesICS1IntentQuorum (durable minAcks voters : Nat) (met : Bool) : Prop :=
+  met = true ↔ (minAcks ≤ durable ∧ (voters ≤ durable ∨ voters - durable < durable))
+
+-- kernel-bridge-sync: inplace_log_shard_kernel SatisfiesIX3Admits
+def SatisfiesIX3Admits (candidate current voterPos : Nat) (admits : Bool) : Prop :=
+  admits = true ↔ (current < candidate ∧ candidate ≤ voterPos)
+
+-- kernel-bridge-sync: inplace_log_shard_kernel SatisfiesIC2Tombstone
+def SatisfiesIC2Tombstone (refcount : Nat) (tomb : Bool) : Prop :=
+  tomb = true ↔ refcount = 0
 
 -- kernel-bridge-sync: inplace_log_shard_kernel SatisfiesIL4AndIA4
 def SatisfiesIL4AndIA4 (seq wmNfs wmS3 wmAudit : Nat) (eligible : Bool) : Prop :=
@@ -125,5 +171,118 @@ theorem witness_frozen :
   · simp [SatisfiesIV4Expired]
   · intro h; cases h
   · simp
+
+/-! ## `I-CS1`: the intent quorum is a voter majority -/
+
+/-- A count the kernel accepts for `v > 0` voters is a strict majority. -/
+theorem intent_quorum_majority (k m v : Nat) (hv : 0 < v)
+    (hk : SatisfiesICS1IntentQuorum k m v true) : v < k + k := by
+  have h := (hk.mp rfl).2
+  cases Nat.le_total v k with
+  | inl hvk =>
+    exact Nat.lt_of_le_of_lt hvk (Nat.lt_add_of_pos_right (Nat.lt_of_lt_of_le hv hvk))
+  | inr hkv =>
+    cases h with
+    | inl hvk =>
+      exact Nat.lt_of_le_of_lt hvk (Nat.lt_add_of_pos_right (Nat.lt_of_lt_of_le hv hvk))
+    | inr hs =>
+      rw [← Nat.sub_add_cancel hkv]
+      exact Nat.add_lt_add_right hs k
+
+open Kiseki.Protocols.DecoupledAckRaft (ShardProtocolState NoDup QuorumInv)
+
+/-- `QuorumInv` without its majority conjunct: the protocol's part. -/
+def QuorumRest (st : ShardProtocolState) : Prop :=
+  NoDup st.universeReplicas ∧
+  NoDup st.live ∧ (∀ r, r ∈ st.live → r ∈ st.universeReplicas) ∧
+  st.minAcks ≤ st.live.length ∧
+  (∀ p, p ∈ st.intents → NoDup p.2 ∧ (∀ r, r ∈ p.2 → r ∈ st.universeReplicas) ∧
+      st.minAcks ≤ p.2.length ∧ p.1.chunks.all st.chunkDurable = true) ∧
+  (∀ r, st.replicaLog r <+: st.committedLog)
+
+/-- **`I-CS1`, ack conjunct**, with the majority from the kernel: the
+    module's ack threshold is a count `intent_quorum_met` accepts for the
+    shard's voters (`m` is the configured `min_acks`). -/
+theorem bridge_I_CS1_ack_kernel (cfg : Cfg) (s0 : ShardId)
+    (R : BridgeDecoupledAckRaft.Run) (m : Nat)
+    (hv : 0 < R.st0.universeReplicas.length)
+    (hk : SatisfiesICS1IntentQuorum R.st0.minAcks m R.st0.universeReplicas.length true)
+    (hrest : QuorumRest R.st0) :
+    ∀ t s d, (BridgeDecoupledAckRaft.toExec cfg s0 R).ack t s d → ∃ s',
+      d.idem ∈ ((((BridgeDecoupledAckRaft.toExec cfg s0 R).sys (t + 1)).shards s').log ++
+        (((BridgeDecoupledAckRaft.toExec cfg s0 R).sys (t + 1)).shards s').intents).map
+          Delta.idem := by
+  have hmaj := intent_quorum_majority _ _ _ hv hk
+  obtain ⟨h1, h3, h4, h5, h6, h7⟩ := hrest
+  exact BridgeDecoupledAckRaft.bridge_I_CS1_ack cfg s0 R ⟨h1, hmaj, h3, h4, h5, h6, h7⟩
+
+/-- **`I-CS1`** from the kernel: the ack conjunct as above; the POSIX
+    read-after-sync conjunct (`hposix`) is not a kernel decision. -/
+theorem bridge_I_CS1_kernel (cfg : Cfg) (s0 : ShardId)
+    (R : BridgeDecoupledAckRaft.Run) (m : Nat)
+    (hv : 0 < R.st0.universeReplicas.length)
+    (hk : SatisfiesICS1IntentQuorum R.st0.minAcks m R.st0.universeReplicas.length true)
+    (hrest : QuorumRest R.st0)
+    (hposix : ∀ t r w v, (BridgeDecoupledAckRaft.toExec cfg s0 R).label t = .read r →
+      r.answer = .ok w v → r.surface = .posix →
+      ∀ t₀, t₀ < t → ∀ s₀ d, (BridgeDecoupledAckRaft.toExec cfg s0 R).label t₀ = .ackSync s₀ d →
+        ((BridgeDecoupledAckRaft.toExec cfg s0 R).sys t).map d.key =
+            ((BridgeDecoupledAckRaft.toExec cfg s0 R).sys t).map r.key →
+          ((BridgeDecoupledAckRaft.toExec cfg s0 R).sys t).covers
+            (((BridgeDecoupledAckRaft.toExec cfg s0 R).sys t).map r.key) w d.idem) :
+    I_CS1 (BridgeDecoupledAckRaft.toExec cfg s0 R) :=
+  ⟨bridge_I_CS1_ack_kernel cfg s0 R m hv hk hrest, hposix⟩
+
+/-! ## `I-X3`: the prune boundary never passes a voter -/
+
+/-- The boundary stays at or below every voter's applied position. -/
+theorem boundary_below_voters (E : Exec) (voters : ShardId → List Nat)
+    (pos : Nat → ShardId → Nat → Nat)
+    (h0 : ∀ s v, v ∈ voters s → ((E.sys 0).shards s).b ≤ pos 0 s v)
+    (hmono : ∀ t s v, pos t s v ≤ pos (t + 1) s v)
+    (hstep : ∀ t s, ((E.sys (t + 1)).shards s).b = ((E.sys t).shards s).b ∨
+      ∀ v, v ∈ voters s → SatisfiesIX3Admits ((E.sys (t + 1)).shards s).b
+        ((E.sys t).shards s).b (pos t s v) true) :
+    ∀ t s v, v ∈ voters s → ((E.sys t).shards s).b ≤ pos t s v := by
+  intro t
+  induction t with
+  | zero => exact h0
+  | succ n ih =>
+    intro s v hv
+    cases hstep n s with
+    | inl hs => rw [hs]; exact Nat.le_trans (ih s v hv) (hmono n s v)
+    | inr ha => exact Nat.le_trans (((ha v hv).mp rfl).2) (hmono n s v)
+
+/-- **`I-X3`** from the kernel, with the store abstraction `hstore`. -/
+theorem bridge_I_X3 (E : Exec) (voters : ShardId → List Nat)
+    (pos : Nat → ShardId → Nat → Nat)
+    (h0 : ∀ s v, v ∈ voters s → ((E.sys 0).shards s).b ≤ pos 0 s v)
+    (hmono : ∀ t s v, pos t s v ≤ pos (t + 1) s v)
+    (hstep : ∀ t s, ((E.sys (t + 1)).shards s).b = ((E.sys t).shards s).b ∨
+      ∀ v, v ∈ voters s → SatisfiesIX3Admits ((E.sys (t + 1)).shards s).b
+        ((E.sys t).shards s).b (pos t s v) true)
+    (hstore : ∀ t s, ((E.sys t).shards s).used = true →
+      (∀ v, v ∈ voters s → ((E.sys t).shards s).b ≤ pos t s v) →
+        ((E.sys t).shards s).cstore = ((E.sys t).shards s).kappa) :
+    I_X3 E :=
+  fun t s hu => hstore t s hu (boundary_below_voters E voters pos h0 hmono hstep t s)
+
+/-! ## `I-C2`: a referenced chunk is never released -/
+
+/-- How production drops a chunk: only after the kernel tombstoned its row,
+    over a refcount that is positive while the chunk is referenced. -/
+def DropByTombstone (E : Exec) : Prop :=
+  ∀ t c, (E.sys t).durable c = true → (E.sys (t + 1)).durable c = false →
+    ∃ rc, SatisfiesIC2Tombstone rc true ∧
+      (((E.sys t).refsCurrent c ∨ (E.sys t).refsIntent c) → 0 < rc)
+
+/-- **`I-C2`** from the tombstone kernel. -/
+theorem bridge_I_C2_kernel (E : Exec) (h : DropByTombstone E) : I_C2 E := by
+  intro t c hd hd'
+  obtain ⟨rc, hk, hrc⟩ := h t c hd hd'
+  have h0 : rc = 0 := hk.mp rfl
+  refine ⟨fun hr => ?_, fun hi => ?_⟩
+  · have := hrc (Or.inl hr); rw [h0] at this; exact Nat.lt_irrefl 0 this
+  · have := hrc (Or.inr hi); rw [h0] at this; exact Nat.lt_irrefl 0 this
 
 end Kiseki.Theorem.BridgeLogShardKernel

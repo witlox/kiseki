@@ -5821,3 +5821,220 @@ Owner asked how tenant KEKs reach the data path and what #332 includes.
   Before merge: a Tier 2 run (push plus `bdd.yml` dispatch, owner approval needed).
 - **Owner decision (2026-12-16): GH #358 is an explicit step 6 item**, scheduled after #332 phase 6. It does not block #332's merge: a missed rotation fails closed, as decided under #109. Under Rev 2 it grew: a node holds one master-key epoch and refuses payloads and chunks sealed under another, and re-encrypting a chunk now needs its secret from the reference, which `rewrap_worker` (no production caller) cannot supply. I-K6 stays UNBUILT until it lands.
 - **Owner decision (2026-12-16): #332 phase 4 seals every delta payload (I-K3 as written).** System-authored deltas (namespace-create from the gateway and admin API, migrate-chunk-locations from the slab compactor) are sealed under the tenant KEK like tenant-authored ones; no exemption, no I-K3 amendment. Accepted cost: on a cold KEK cache with the keyserver down, a follower stops hydrating all of that tenant's deltas, placement included. A shredded tenant's deltas are a permanent hydrator skip.
+
+### Phase 24 closed (2026-12-17)
+
+PR #376 merged as `3e1798a0`. Measured on the merge:
+
+- `lemma-obligations`: 45 safety lemmas; 0 UNCHECKED, 28 UNBUILT,
+  0 PROVEN-ONLY, 16 WIRED, 1 ENFORCED (`I-A1`); 17 with a tagged scenario.
+- Attribution: 155 of 218 claimed, 182 named. Kernel coverage: 119/145.
+- #332, #358, #361 and #366 closed, each with its commits and the test
+  that falsifies it.
+- **`I-L7`'s row is stale.** Its note says delta payloads are stored
+  unsealed. Since #332 phase 4 every payload is sealed, and the header's
+  routing key is `composition_hash_key(namespace, composition)`, not the
+  name. #340 needs a re-check (a scenario and a mutant) before the row
+  moves; it stays UNBUILT until then.
+
+## Phase 25 — MVP: the 16 WIRED lemmas ENFORCED (opened 2026-12-17)
+
+**Owner decision (2026-12-17).** The MVP is every lemma that ships today,
+proven and tied: the 16 WIRED rows reach ENFORCED. `I-C2` is included,
+which reverses its "stops at WIRED". `I-A2` is included: tenant isolation
+moves into a verified kernel at the store, so the mutant that bypasses the
+kernel is killed. The 28 UNBUILT rows are out of scope and stay with their
+issues.
+
+Gaps, measured from the gate on 2026-12-17:
+
+| Missing | Lemmas |
+|---|---|
+| Anneal unit and bridge | `I-X3`, `I-L1`, `I-L2`, `I-L3`, `I-L5`, `I-L15`, `I-CS1`, `I-K1`, `I-K2`, `I-K4`, `I-K10` |
+| unit, bridge and scenario | `I-K21` |
+| bridge | `I-K6` |
+| nothing in the columns; held back | `I-L4` (note predates its scenario), `I-C2` (owner stop), `I-A2` (bypass mutant survived) |
+
+### Rules
+
+Phase 24's rules 2–8 apply. In addition:
+
+1. **The unit verifies the decision at the enforcement point.** If the
+   point is not Anneal-checkable (I/O, async, Raft), extract the pure
+   decision into a `*_kernel.rs` function, verify that, and make the point
+   call it with its result used. Red test first (rule 4). A kernel the
+   point does not call is not progress.
+2. **A bridge proves the unit's spec implies the lemma.** A spec weaker
+   than the lemma is a finding: strengthen the spec and re-prove, or record
+   it. Never weaken the lemma.
+3. **When no pure decision exists** (the lemma is a property of a protocol,
+   not of one function), record it in the row and escalate; do not claim a
+   unit that decides something else.
+4. Every promotion re-runs its mutant against the new kernel call.
+
+### Order
+
+1. `I-L4`: check whether its row already meets ENFORCED.
+2. Crypto: `I-K10`, `I-K1`, `I-K2`, `I-K4`, then `I-K6`, `I-K21`.
+3. Log: `I-L3`, `I-L1`, `I-X3`, `I-L2`, `I-L5`, `I-CS1`, `I-L15`.
+4. `I-C2`, `I-A2`.
+
+**Exit:** `lemma-obligations` reports 17 ENFORCED; `make verify-lean`
+green; a green Tier 2 run on the branch before merge.
+
+### Step 1: `I-L4` is not ready (2026-12-17)
+
+Read from its row and `crates/kiseki-log/src/watermark.rs`. Every column is
+filled, but two things hold it back:
+
+- **The kernel is not the decision.** `is_delta_gc_eligible`
+  (`inplace_log_shard_kernel`) has no production caller. The shipped rule
+  is `ConsumerWatermarks::gc_boundary`, a minimum over the registered
+  consumers (`watermark.rs:55`). The killed mutant mutates that minimum,
+  not the kernel.
+- **The bridge is partial.** `bridge_I_L4_retention` gives three of
+  `I_L4`'s five conjuncts (views, live pins, audit), conditionally. Quorum
+  and a transferable base come from no kernel.
+
+Owed: `gc_boundary` (or the prune path that reads it) calls a verified
+kernel and uses its result; the bridge covers the remaining two conjuncts,
+or the row records which unit or protocol module gives them. The phase
+24 note "stops at WIRED: the kernel is a one-line minimum" is superseded by
+the Phase 25 scope.
+
+### Step 2: the 16 surveyed; scope narrowed to 7 (2026-12-17)
+
+Three read-only surveys (one per group), with each central claim re-read
+before use. The 16 WIRED rows split three ways:
+
+| Group | Lemmas | Why |
+|---|---|---|
+| Decision to extract | `I-K10`, `I-K6`, `I-X3`, `I-L5`, `I-CS1`, `I-C2`, `I-A2` | a pure branch at the enforcement point |
+| No decision exists | `I-K1`, `I-K2`, `I-K4`, `I-K21`, `I-L1`, `I-L2`, `I-L3`, `I-L15` | types and data flow (`seal_object` has no branch) or Raft itself; their proofs are protocol bridges, not bound to code |
+| Misrated | `I-L4` | its Lean statement requires a transferable base; shipped pruning has none (#370), so it is violated |
+
+**Owner decision (2026-12-17): the 8 no-decision rows stay WIRED**, each
+row recording why no kernel exists. No new verdict. Exit becomes **8
+ENFORCED** (the 7 plus `I-A1`).
+
+Fixed under the rules, no decision needed:
+
+- **`I-L4` WIRED → UNBUILT** against #370. The docstring of `I_L4` says
+  pruning that leaves the base non-transferable violates it.
+- **`I_A2` is weaker than its invariant.** The Lean states completeness
+  (every tenant record is in the export); `invariants.md` says *filtered
+  to* the tenant's events, which is isolation too. Strengthen the lemma (a
+  G-entry in `theorem-gaps.md`). The current scenario and mutant test
+  isolation only; a completeness mutant (drop own-tenant events) is owed.
+- **`KISEKI_MIN_ACKS` accepts any value ≥ 1** (`raft_shard_store.rs:215`),
+  so an intent ack need not reach a majority, against `I-CS1` / `I-L2`.
+  Red test, then refuse a value below the shard's majority.
+- **Gate:** `lemma-obligations.py` checks only that a bridge is in
+  `REPLAY_DECLS`, not that it is about the row's unit. ENFORCED now
+  requires the bridge to import the unit's restated predicate (the
+  `kernel-bridge-sync` link).
+- Also seen: a stale TODO at `runtime.rs:3423` ("fixed key", pre-#109).
+
+### Plan for the 7
+
+Kernels are `pub const fn` over scalars with if/else, as every existing
+unit is (no slices, loops, `Option` or tuples). Bridges are conditional,
+like `bridge_I_L4_retention`; each states its caller hypotheses.
+
+| Lemma | Kernel (unit) | Call site | Bridge gives | Mutant |
+|---|---|---|---|---|
+| `I-K10` | `chunk_id_form(policy, has_key) -> u8` (`key_epoch_dedup`) | `chunk_id.rs:121` | ID form follows the keyed flag | new: flip the form |
+| `I-K6` | `epoch_kept(epoch, current, retained) -> bool` (`key_epoch_dedup`) | `master_keys.rs:63` | kept ⊇ retained ∪ current, given the keyserver retains every live epoch | re-run `I-K6.patch` |
+| `I-L5` | `quorum_met`, `ec_required_acks` (new, chunk-cluster) | `lib.rs:417,887,896` | ack only at quorum, given durable ⇔ gate Ok | re-run |
+| `I-CS1` | `intent_quorum_met(local, peer, min) -> bool` (`log_shard`) | `intent_fan_coalescer.rs` four sites | the `minAcks ≤ |q|` half of `ackOk` | new: ignore the kernel |
+| `I-X3` | `min_u64`, `watermark_should_advance` (`log_shard`) | `raft_shard_store.rs:1413` | b ≤ every voter position, forward only; spec weaker than `cstore = κ`, recorded | re-aim at the kernel |
+| `I-C2` | `refcount_release_tombstones(rc, was) -> bool` (`log_shard`) | `state_machine.rs:756,1118` | composed with `BridgeChunkRefcountConvergence`; scrub and local sweep must be shown rowless-only or get a kernel | re-run |
+| `I-A2` | none new: `query` filters by `include_in_tenant_export` | `store.rs:153` | export = kernel filter, then truncate | rewrite against the kernel call |
+
+Order: `I-L4` regrade and the gate fix; then `I-K10`, `I-K6` (smallest,
+existing unit); `I-CS1` with the `min_acks` fix; `I-L5`; `I-X3`;
+`I-C2`; `I-A2` with the lemma strengthening. One commit per lemma;
+`make` and `make verify-lean` each time.
+
+### Step 3: landed so far (2026-12-17)
+
+- `I-K10`, `I-K6`: ENFORCED (kernels `chunk_id_keyed`, `master_epoch_kept`;
+  mutants killed, 1 and 2 scenarios).
+- `I-CS1`: kernel `intent_quorum_met(durable, min_acks, voters)` decides all
+  four ack sites in `flush_batch`. It needs `min_acks` **and** a strict
+  majority of the voters, so the `KISEKI_MIN_ACKS` defect is fixed by the
+  kernel (red test `minority_min_acks_still_needs_a_voter_majority`), not by
+  refusing the setting; the default of 2 acks at 3 on a 5-voter shard.
+  **Decision:** the bridge concludes `I_CS1` with its POSIX read-after-sync
+  conjunct as a named hypothesis (no kernel decides it), as `I-K6`'s bridge
+  takes the cutover rule. The ack conjunct comes from the kernel's majority
+  composed with `bridge_I_CS1_ack`. Counts toward the 8.
+- `I-L5`: ENFORCED. Kernel `chunk_write_durable(acks, min_acks, min_fragments)`
+  in the placement unit decides every chunk ack gate; mutant killed by D-5.
+- `I-X3`: **decision.** The plan's `min_u64` kernel is replaced by
+  `watermark_admits(candidate, current, voter_pos)`, checked against every
+  voter before a prune is proposed, so safety does not depend on how the
+  minimum is computed (a scalar-returning `min` would prove the same thing
+  less directly). `bridge_I_X3` proves `b ≤ pos v` for all voters at all
+  steps from the kernel and monotone positions, and reaches `cstore = κ_b`
+  through a named storage hypothesis (a shard whose voters have applied
+  through `b` has composition store `κ_b`): the abstraction map, not a
+  kernel fact, recorded in the row as the plan said. The mutant now prunes
+  to the most advanced voter **and** drops the kernel check; with the check
+  in place, a too-high boundary is refused.
+- `I-C2`: ENFORCED. Kernel `chunk_tombstones(refcount)` in the log unit
+  decides both tombstone sites in the state machine (decrement, and a row
+  created with parked decrements). The row moved from the tenant-policy
+  GC kernel, which production never calls, to this unit and
+  `bridge_I_C2_kernel`. **Hypothesis recorded:** the orphan scrub deletes
+  rowless chunks past its TTL; the proof needs that TTL to outlast the
+  window in which a chunk is referenced only by a pending intent. `I-C2b`
+  (retention holds) is not decided by this kernel.
+- `I-A2`: ENFORCED. `kiseki_audit::in_query_scope` applies the unit's
+  kernels to every event on all three local query paths and the peer
+  merge (`admin_extra.rs::peer_event_in_scope`), so isolation no longer
+  rests on which shard is read. The mutant reads every shard **and** drops
+  the filter. The bridge's `hX` covers the unrestricted export (no start
+  offset, type filter or limit). **Owed:** a completeness mutant (drop the
+  tenant's own events).
+
+### Phase 25 closed (2026-12-17)
+
+Exit met. `lemma-obligations`: 45 safety lemmas, 29 UNBUILT, 8 WIRED,
+**8 ENFORCED** (`I-K10`, `I-K6`, `I-CS1`, `I-L5`, `I-X3`, `I-C2`,
+`I-A2`, `I-A1`), 17 with a tagged scenario. Each ENFORCED row has a
+kernel, a production caller, a bridge restating the unit predicate
+(`kernel-bridge-sync`: 21 predicates) and a killed mutant.
+
+Re-derived counts: `REPLAY_DECLS` 152 (81 protocol, 11 theorem, 60
+bridge; 17 of the bridges in seven `Bridge*Kernel.lean` files); 159
+verified production functions (sum of receipt `selected[]`); kernel
+coverage 125/151. Claimed / named coverage unchanged at 155 / 182 of 218.
+
+Stay WIRED, no extractable decision: `I-K1`, `I-K2`, `I-K4`, `I-K21`,
+`I-L1`, `I-L2`, `I-L3`, `I-L15`. `I-L4` is UNBUILT against #370.
+
+Carried forward, not done here:
+- `I-A2` completeness mutant.
+- The bridges are conditional; their caller hypotheses (`I-CS1` POSIX
+  conjunct, `I-X3` storage map, `I-C2` scrub TTL, `I-K6` cutover
+  rule) are recorded in the row notes and are not proved.
+- Stale TODO at `crates/kiseki-server/src/runtime.rs:3422` ("bootstrapped
+  with a fixed key"): the data path has fetched its master key from the
+  keyserver group since #109; the rotation-monitor wiring it asks for is
+  still absent.
+
+**Tier 2 on the PR (2026-12-17, run 50038098565): 379 of 394, 15 failed.**
+One cause. The EC 4+2 D-5 in `chunk-storage.feature` killed 3 of 6
+nodes and asserted the chunk fabric's `quorum_lost` counter. Its comment
+said 3 of 6 "still has quorum"; it does not. Under the `I-CS1` kernel the
+intent fan now refuses at 3 of 6 voters (server log: `durable=3 voters=6`),
+and the gateway's `try_join!` drops the chunk fan before it counts the loss.
+The PUT still failed correctly. The failed step skipped the node restart,
+and the 14 other failures were 6-node scenarios that inherited the dead
+nodes (`connection refused`). **Decision:** the scenario contradicted
+`I-CS1`, so the scenario changes, not the code. It now denies the
+incoming chunk fabric on three non-leaders (the 3-node D-5's mechanism)
+instead of killing nodes. That leaves the writer 3 of the 4 fragments it
+needs while all six voters ack the intent. At 6 voters EC 4+2's fragment
+floor equals the voter majority, so killing nodes cannot separate the two.

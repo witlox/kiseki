@@ -281,6 +281,8 @@ THEOREM_MODULES=(
   BridgeAdvisoryIsolation
   BridgeTenantPolicyKernel
   BridgeClientCacheKernel
+  BridgeKeyEpochDedupKernel
+  BridgeCrushPlacementKernel
   TheoremAll
 )
 
@@ -421,6 +423,12 @@ REPLAY_DECLS=(
   Kiseki.Theorem.BridgeTenantPolicyKernel.bridge_I_T1
   Kiseki.Theorem.BridgeTenantPolicyKernel.bridge_I_K15
   Kiseki.Theorem.BridgeClientCacheKernel.bridge_I_CC12
+  Kiseki.Theorem.BridgeKeyEpochDedupKernel.bridge_I_K10
+  Kiseki.Theorem.BridgeKeyEpochDedupKernel.bridge_I_K6
+  Kiseki.Theorem.BridgeLogShardKernel.bridge_I_CS1_kernel
+  Kiseki.Theorem.BridgeCrushPlacementKernel.bridge_I_L5
+  Kiseki.Theorem.BridgeLogShardKernel.bridge_I_X3
+  Kiseki.Theorem.BridgeLogShardKernel.bridge_I_C2_kernel
   Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_K1
   Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_L7
   Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_K2

@@ -22,16 +22,16 @@
 //! store-applies per peer — the wire-level truth of how many
 //! `intent_put` RPCs landed:
 //!
-//! - **one extra RPC** — leader-is-local + 3 healthy peers + min_acks=2
-//!   stores the intent on EXACTLY one peer (2.0 applies/write); the old
-//!   broadcast landed it on all three.
+//! - **only the RPCs the quorum needs** — leader-is-local + 3 healthy
+//!   peers (4 voters) stores the intent on EXACTLY the two peers the
+//!   voter majority needs (I-CS1); the old broadcast landed it on all three.
 //! - **leader-first fast path preserved** — a remote leader satisfies
 //!   quorum on the leader-first hop alone; zero top-up RPCs.
 //! - **fallback on dead peer / on timeout** — the first candidate
 //!   failing (connection refused, or accepted-but-never-answered) falls
 //!   back to the next candidate and min_acks is still met.
 //! - **rotation spreads load** — sequential flushes walk the candidate
-//!   ring deterministically, one peer per flush.
+//!   ring deterministically, the needed peers per flush.
 //! - **total failure refuses** — all candidates dead → `QuorumLost`,
 //!   never a false ack.
 //!
@@ -175,7 +175,8 @@ fn spawn_hanging_acceptor() -> String {
 }
 
 /// Build a coalescer over an in-memory local store with a fixed peer
-/// set + leader. `min_acks = 2` throughout: local + exactly one peer.
+/// set + leader. `min_acks = 2` throughout; the ack also needs a strict
+/// majority of the voters (I-CS1), so on 4 voters it is local + two peers.
 fn coalescer_config(
     local_store: &Arc<dyn IntentStore>,
     peers: Vec<(NodeId, String)>,
@@ -202,12 +203,13 @@ fn peer_pending(node: &RaftShardStore) -> usize {
         .unwrap()
 }
 
-/// Leader-is-local + 3 healthy peers + min_acks=2: the top-up stores
-/// the intent on EXACTLY one peer — 2.0 store-applies/write. The
-/// pre-#228 broadcast landed it on all three (cancel-on-first-ack
-/// notwithstanding, every launched RPC that completed applied).
+/// Leader-is-local + 3 healthy peers (4 voters): the top-up stores the
+/// intent on EXACTLY the two peers the voter majority needs — 3.0
+/// store-applies/write, not 4. The pre-#228 broadcast landed it on all
+/// three (cancel-on-first-ack notwithstanding, every launched RPC that
+/// completed applied).
 #[test]
-fn targeted_topup_contacts_exactly_one_peer() {
+fn targeted_topup_contacts_exactly_the_majority() {
     let ports = find_ports(3);
     let addrs: Vec<String> = ports.iter().map(|p| format!("127.0.0.1:{p}")).collect();
     let n2 = spawn_peer(2, &addrs[0]);
@@ -227,41 +229,37 @@ fn targeted_topup_contacts_exactly_one_peer() {
     let coalescer = spawn_coalescer(
         rt.handle(),
         // leader_id = Some(1) → leader IS local → no leader-first hop;
-        // quorum needs exactly one top-up ack.
+        // the 4-voter majority needs exactly two top-up acks.
         coalescer_config(&local, peers, Some(1), Duration::from_millis(500)),
     );
     rt.block_on(coalescer.submit(rich_intent(seq(1, 0, 1))))
-        .expect("local + one targeted peer reaches min_acks=2");
+        .expect("local + two targeted peers reach the 4-voter majority");
 
     assert_eq!(local.pending_len().unwrap(), 1, "local durable copy");
     let per_peer = [peer_pending(&n2), peer_pending(&n3), peer_pending(&n4)];
     assert_eq!(
         per_peer.iter().sum::<usize>(),
-        1,
-        "targeted top-up applies on EXACTLY one peer (got {per_peer:?}); \
-         the pre-#228 broadcast applied on all 3",
+        2,
+        "targeted top-up applies on EXACTLY the two peers the majority needs \
+         (got {per_peer:?}); the pre-#228 broadcast applied on all 3",
     );
 }
 
-/// A remote leader satisfies quorum on the leader-first hop alone —
-/// the top-up never fires and the non-leader peers see ZERO RPCs.
+/// On 3 voters a remote leader satisfies quorum on the leader-first hop
+/// alone (local + leader is a majority) — the top-up never fires and the
+/// non-leader peer sees ZERO RPCs.
 #[test]
 fn leader_first_quorum_skips_topup_entirely() {
-    let ports = find_ports(3);
+    let ports = find_ports(2);
     let addrs: Vec<String> = ports.iter().map(|p| format!("127.0.0.1:{p}")).collect();
     let n2 = spawn_peer(2, &addrs[0]);
     let n3 = spawn_peer(3, &addrs[1]);
-    let n4 = spawn_peer(4, &addrs[2]);
     for a in &addrs {
         wait_listening(a);
     }
 
     let local: Arc<dyn IntentStore> = Arc::new(InMemIntentStore::new());
-    let peers = vec![
-        (NodeId(2), addrs[0].clone()),
-        (NodeId(3), addrs[1].clone()),
-        (NodeId(4), addrs[2].clone()),
-    ];
+    let peers = vec![(NodeId(2), addrs[0].clone()), (NodeId(3), addrs[1].clone())];
     let rt = make_runtime();
     let coalescer = spawn_coalescer(
         rt.handle(),
@@ -275,7 +273,6 @@ fn leader_first_quorum_skips_topup_entirely() {
     assert_eq!(local.pending_len().unwrap(), 1, "local durable copy");
     assert_eq!(peer_pending(&n2), 1, "leader got the leader-first hop");
     assert_eq!(peer_pending(&n3), 0, "no top-up RPC");
-    assert_eq!(peer_pending(&n4), 0, "no top-up RPC");
 }
 
 /// First candidate dead (connection refused): the walk falls back to
@@ -362,18 +359,19 @@ fn rotation_spreads_topup_load_across_peers() {
         coalescer_config(&local, peers, Some(1), Duration::from_millis(500)),
     );
     // Sequential submits → one flush each → rotation start walks
-    // 0,1,2,0,1,2 across the candidate ring.
+    // 0,1,2,0,1,2 across the candidate ring; each flush takes two
+    // consecutive candidates (the 4-voter majority).
     for i in 0..6u32 {
         rt.block_on(coalescer.submit(rich_intent(seq(5, i, 1))))
-            .expect("healthy ring always reaches min_acks=2");
+            .expect("healthy ring always reaches the voter majority");
     }
 
     assert_eq!(local.pending_len().unwrap(), 6);
     let per_peer = [peer_pending(&n2), peer_pending(&n3), peer_pending(&n4)];
     assert_eq!(
         per_peer,
-        [2, 2, 2],
-        "deterministic rotation spreads 6 flushes as 2 per peer",
+        [4, 4, 4],
+        "deterministic rotation spreads 6 flushes x 2 peers as 4 per peer",
     );
 }
 

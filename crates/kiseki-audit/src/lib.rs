@@ -28,4 +28,4 @@ pub use error::AuditError;
 pub use event::{AuditEvent, AuditEventType};
 pub use health::{AuditHealth, AuditStatus};
 pub use raft_store::RaftAuditStore;
-pub use store::{AuditLog, AuditOps, AuditQuery};
+pub use store::{in_query_scope, AuditLog, AuditOps, AuditQuery};

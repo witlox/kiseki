@@ -63,8 +63,14 @@ impl MasterKeyRing {
     #[must_use]
     pub fn retain(mut self, keep: &[KeyEpoch]) -> Self {
         let current = self.current.0;
-        self.keys
-            .retain(|e, _| *e == current || keep.iter().any(|k| k.0 == *e));
+        // Which epochs survive is the verified kernel's decision (I-K6).
+        self.keys.retain(|e, _| {
+            kiseki_crypto::key_epoch_dedup_kernel::master_epoch_kept(
+                *e,
+                current,
+                keep.iter().any(|k| k.0 == *e),
+            )
+        });
         self
     }
 
@@ -126,6 +132,16 @@ mod tests {
         assert_eq!(r.epochs(), vec![KeyEpoch(2), KeyEpoch(3)]);
         let r = r.retain(&[]);
         assert_eq!(r.epochs(), vec![KeyEpoch(3)]);
+    }
+
+    /// I-K6 (Phase 25): which epochs survive is the verified kernel's
+    /// decision: the current epoch, and every epoch the keyserver retains.
+    #[test]
+    fn epoch_retention_is_the_kernel_decision() {
+        use kiseki_crypto::key_epoch_dedup_kernel::master_epoch_kept;
+        assert!(master_epoch_kept(3, 3, false));
+        assert!(master_epoch_kept(2, 3, true));
+        assert!(!master_epoch_kept(2, 3, false));
     }
 
     #[test]

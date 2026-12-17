@@ -67,6 +67,7 @@ impl AuditSmInner {
         shard
             .events
             .iter()
+            .filter(|e| crate::store::in_query_scope(e.tenant_id, q.tenant_id))
             .filter(|e| e.sequence >= q.from)
             .filter(|e| q.event_type.as_ref().is_none_or(|t| &e.event_type == t))
             .take(q.limit)

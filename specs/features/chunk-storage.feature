@@ -281,18 +281,19 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
     And node-2 issued at least 4 fabric GetFragment calls for the read
 
   # Promotion of the @library "Write requires 2-of-3 quorum (D-5)"
-  # scenario, reframed for EC 4+2: at 6 nodes, killing 3 followers
-  # leaves Raft with 3-of-6 (still has quorum) but only 1 leader-local
-  # + 2 remote peers can ack a fabric write, short of min_acks=4. The
-  # 3-node Replication-3 case couldn't disentangle Raft loss from
-  # fabric-quorum loss — EC 4+2 separates them cleanly.
+  # scenario, reframed for EC 4+2. Killing 3 of 6 nodes cannot isolate
+  # the chunk quorum: 3 of 6 is not a voter majority, so the intent
+  # quorum (I-CS1) refuses the write too, and whichever fan fails first
+  # decides the error. Denying the chunk fabric on three non-leaders
+  # instead leaves the writer 1 local + 2 remote fragment acks, short of
+  # the 4 EC 4+2 needs, while all six voters still ack the intent.
   @integration @multi-node @ec
-  Scenario: 6-node EC write fails when 3 of 5 followers are down (D-5)
+  Scenario: 6-node EC write fails when 3 of 5 followers cannot ack fragments (D-5)
     Given a 6-node kiseki cluster
-    When 3 follower nodes are killed
-    Then a 1MB S3 PUT to node-1 fails with quorum lost
+    And three non-leader nodes have their incoming fabric denied
+    Then a 1MB S3 PUT to the leader fails with quorum lost
     And the leader's fabric_quorum_lost_total ticked at least 1
-    And the killed nodes are restarted and rejoin the cluster
+    And all nodes' incoming fabric is allowed
 
   # Promotion of the @library "Chunk unrecoverable - insufficient EC
   # parity" scenario. EC 4+2 tolerates loss of 2 fragments; 3 lost is
