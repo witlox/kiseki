@@ -464,3 +464,30 @@ fn append_delta_outside_the_shard_range_is_refused() {
             .expect("an in-range key must still commit");
     });
 }
+
+/// #374 item 4: the multi-node split path admits only a Healthy shard
+/// (I-O6, ADR-034 §5), and a refused split leaves the source as it was.
+#[test]
+fn split_is_refused_in_maintenance_and_mid_merge() {
+    let rt = make_runtime();
+    let (store, shard_id) = single_node_store_with_shard(&rt);
+
+    rt.block_on(store.set_maintenance(shard_id, true)).unwrap();
+    let r = LogOps::split_shard(&store, shard_id, make_shard_id(40), NodeId(1));
+    assert!(matches!(r, Err(LogError::MaintenanceMode(_))), "{r:?}");
+    rt.block_on(store.set_maintenance(shard_id, false)).unwrap();
+
+    LogOps::set_shard_state(&store, shard_id, ShardState::Merging);
+    let r = LogOps::split_shard(&store, shard_id, make_shard_id(41), NodeId(1));
+    assert!(matches!(r, Err(LogError::ShardBusy { .. })), "{r:?}");
+    let info = rt.block_on(store.shard_health(shard_id)).unwrap();
+    assert_eq!(
+        info.state,
+        ShardState::Merging,
+        "a refused split changes nothing"
+    );
+    assert!(
+        !store.has_shard(make_shard_id(41)),
+        "no target shard was created"
+    );
+}

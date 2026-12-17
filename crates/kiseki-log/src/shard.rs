@@ -63,6 +63,34 @@ impl ShardState {
         }
     }
 
+    /// Admit a split of `shard_id` in this state (#374 item 4): only a
+    /// `Healthy` shard may split, by the verified `split_admits` kernel.
+    /// Maintenance refuses with the retriable `MaintenanceMode` (I-O6);
+    /// any other state with `ShardBusy` (ADR-034 §5).
+    ///
+    /// # Errors
+    /// `MaintenanceMode` or `ShardBusy` when the split is refused.
+    pub fn admit_split(self, shard_id: ShardId) -> Result<(), crate::error::LogError> {
+        if crate::shard_kernel::split_admits(self.as_u8()) {
+            return Ok(());
+        }
+        Err(match self {
+            Self::Maintenance => crate::error::LogError::MaintenanceMode(shard_id),
+            Self::Splitting => crate::error::LogError::ShardBusy {
+                shard_id,
+                reason: "split in progress",
+            },
+            Self::Merging => crate::error::LogError::ShardBusy {
+                shard_id,
+                reason: "merge in progress",
+            },
+            _ => crate::error::LogError::ShardBusy {
+                shard_id,
+                reason: "shard not healthy",
+            },
+        })
+    }
+
     /// Decode from the stable byte values produced by [`as_u8`].
     /// Returns `None` if the byte does not match a known variant —
     /// callers map this to a typed error rather than crashing on an
