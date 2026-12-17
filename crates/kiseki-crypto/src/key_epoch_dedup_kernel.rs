@@ -75,11 +75,16 @@ pub const fn rewrap_progress_is_done(
     failed >= total - completed
 }
 
-/// `I-K5`, `I-C2b`: HIPAA-tagged namespaces block crypto-shred unless the
-/// retention hold has been explicitly released.
+/// `I-K5`, `I-C2b`, ADR-010 §3–4: crypto-shred is admitted when no
+/// compliance tag implies retention, or a retention hold is active (GC
+/// stays blocked by the hold), or the audited override is given.
 #[must_use]
-pub const fn can_shred_with_compliance(has_hipaa: bool, has_hold_released: bool) -> bool {
-    !has_hipaa || has_hold_released
+pub const fn can_shred_with_compliance(
+    retention_implied: bool,
+    hold_active: bool,
+    force_override: bool,
+) -> bool {
+    !retention_implied || hold_active || force_override
 }
 
 /// `I-K10`, `I-X2`: Dedup mode admissibility (`0 = CrossTenant`, `1 = TenantIsolated`).

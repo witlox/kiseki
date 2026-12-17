@@ -1283,6 +1283,58 @@ async fn then_no_marker_on_device(w: &mut KisekiWorld) {
     );
 }
 
+// === I-L7: delta payloads on a device are sealed (#340) ===
+
+/// An object name no other byte on disk carries by chance. Delta payloads
+/// hold object names, so a payload persisted unsealed carries it.
+const IL7_NAME_MARKER: &str = "kiseki-il7-object-name-marker-5e0c1d7a";
+
+#[when("a client S3 PUTs an object whose name carries a marker")]
+async fn when_put_named_marker(w: &mut KisekiWorld) {
+    w.ensure_server().await.expect("ensure_server");
+    let url = w.server().s3_url(&format!("default/{IL7_NAME_MARKER}.bin"));
+    let resp = w
+        .server()
+        .http
+        .put(&url)
+        .body(ik1_large_body())
+        .send()
+        .await
+        .expect("HTTP PUT failed");
+    assert!(resp.status().is_success(), "S3 PUT: {}", resp.status());
+}
+
+#[then("after the server stops, no file under its data dir contains the object name")]
+async fn then_no_name_on_device(w: &mut KisekiWorld) {
+    w.server_mut().stop();
+    let mut stack = vec![w.server().data_dir().to_path_buf()];
+    let mut total = 0u64;
+    let mut hits = Vec::new();
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read_dir") {
+            let entry = entry.expect("dir entry");
+            let kind = entry.file_type().expect("file type");
+            if kind.is_dir() {
+                stack.push(entry.path());
+            } else if kind.is_file() {
+                let (n, found) = ik1_scan_file(&entry.path(), IL7_NAME_MARKER.as_bytes());
+                total += n;
+                if found {
+                    hits.push(entry.path());
+                }
+            }
+        }
+    }
+    assert!(
+        total >= IK1_LARGE_LEN as u64,
+        "the data dir holds {total} bytes, less than the object: nothing reached disk"
+    );
+    assert!(
+        hits.is_empty(),
+        "I-L7: an object name reached a device unsealed, in {hits:?}"
+    );
+}
+
 // === I-K4: the master key alone opens nothing (GH #332) ===
 
 const IK4_KEY: &str = "default/ik4-object.bin";
@@ -1364,6 +1416,44 @@ async fn then_get_refused_after_ttl(w: &mut KisekiWorld) {
         "I-K4: the node opened a tenant's data with the master key alone (status {})",
         resp.status()
     );
+}
+
+// === I-K15: a shred takes effect within the tenant key TTL ===
+
+#[when("the tenant's keys are shredded at the node's keyserver")]
+async fn when_tenant_shredded(w: &mut KisekiWorld) {
+    // S3 writes land under the bootstrap tenant, `OrgId(1)` (`runtime.rs`).
+    let tenant = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1));
+    w.server()
+        .keyserver
+        .shred_tenant_keys(tenant)
+        .await
+        .expect("ShredTenantKeys");
+}
+
+#[then(regex = r"^within (\d+) seconds an S3 GET of the object is refused$")]
+async fn then_get_refused_within(w: &mut KisekiWorld, secs: u64) {
+    let url = w.server().s3_url(IK4_KEY);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        let resp = w
+            .server()
+            .http
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await
+            .expect("HTTP GET failed");
+        if !resp.status().is_success() {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "I-K15: {secs} s after the shred the node still opens the tenant's data (status {})",
+            resp.status()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
 }
 
 // === I-K6: a rotation loses no access (GH #358) ===

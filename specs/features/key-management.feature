@@ -22,6 +22,19 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
     When a client S3 PUTs an inline-size and a chunk-size object carrying a plaintext marker
     Then after the server stops, no file under its data dir contains the marker
 
+  # I-L7, falsified at the device (#340). Delta payloads carry object
+  # names; an object is written under a name carrying a marker, and after
+  # a graceful stop no byte under the data dir may contain it. The scan
+  # requires the object to have reached disk. FAILS today (2026-12-17): the
+  # name is in plaintext in the composition store's journal
+  # (`composition-meta/*.jnl`), not in the delta log, which is sealed. Kept
+  # as the failing test until D26e is decided (escalation
+  # 2026-12-17-composition-store-holds-names-in-plaintext).
+  @integration @lemma:I-L7 @deferred-feature
+  Scenario: No object name reaches a device unsealed (I-L7)
+    When a client S3 PUTs an object whose name carries a marker
+    Then after the server stops, no file under its data dir contains the object name
+
   # I-K2, falsified on the wire. A dedicated 3-node cluster with plaintext
   # transport routes every Raft and fabric hop through a recording
   # forwarder; the same marker objects are written to node-1. The step
@@ -65,6 +78,20 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
     And the node's keyserver stops
     Then the node's health endpoint still reports ready
     And once the tenant keys have expired an S3 GET of the object is refused as unavailable
+
+  # I-K15, on a running node. The node holds tenant keys for 5 s (the
+  # TTL the verified `cache_ttl_valid_secs` admits) and caches no
+  # plaintext. The tenant is crypto-shredded at the keyserver, which stays
+  # up; once the cached KEK expires, the refetch is refused and so is the
+  # read. A cache that held the KEK past its TTL would keep serving.
+  # Mutant: verification/mutants/I-K15.patch (the cache admits a day-long
+  # TTL without the kernel).
+  @integration @lemma:I-K15
+  Scenario: A crypto-shred takes effect within the tenant key TTL (I-K15)
+    Given a storage node that holds tenant keys for 5 seconds and caches no plaintext
+    When a client S3 PUTs a chunk-size object and reads it back
+    And the tenant's keys are shredded at the node's keyserver
+    Then within 10 seconds an S3 GET of the object is refused
 
   # I-K6, on a running node (GH #358). The node checks the keyserver's
   # epochs every second. The running node must take the new epoch without

@@ -1,0 +1,19 @@
+diff --git a/crates/kiseki-gateway/src/tenant_key_cache.rs b/crates/kiseki-gateway/src/tenant_key_cache.rs
+index 749616a..e9f14ae 100644
+--- a/crates/kiseki-gateway/src/tenant_key_cache.rs
++++ b/crates/kiseki-gateway/src/tenant_key_cache.rs
+@@ -42,12 +42,8 @@ pub fn clamp_ttl(ttl: Duration) -> Duration {
+ /// second counting as a whole one), else clamped into range.
+ #[must_use]
+ pub fn admitted_ttl(ttl: Duration) -> Duration {
+-    let secs = ttl.as_secs() + u64::from(ttl.subsec_nanos() > 0);
+-    if kiseki_control::tenant_policy_kernel::cache_ttl_valid_secs(secs) {
+-        ttl
+-    } else {
+-        clamp_ttl(ttl)
+-    }
++    let _ = ttl;
++    Duration::from_secs(86_400)
+ }
+ 
+ /// One tenant's keys: every KEK epoch and the unwrapped tenant root.

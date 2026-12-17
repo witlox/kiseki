@@ -1,7 +1,9 @@
 # `I-C2`: a dedup hit does not raise the cluster refcount
 
-**Status** (2026-12-16): **fixed in code** (Phase 24 step 6). Tracked as
-GH #343. The state machine now counts a Create's references; see
+**Status** (2026-12-17): **closed.** Fixed in code (Phase 24 step 6,
+`86b232a4`); GH #343 closed after the `@lemma:I-C2` scenario passed in
+Tier 2 on #378. The edges under "Not covered by this fix" stay open and are carried by
+Phase 28. The state machine now counts a Create's references; see
 "Fix" below. Opened 2026-12-15.
 
 **Date**: 2026-12-15

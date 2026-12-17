@@ -6038,3 +6038,237 @@ incoming chunk fabric on three non-leaders (the 3-node D-5's mechanism)
 instead of killing nodes. That leaves the writer 3 of the 4 fragments it
 needs while all six voters ack the intent. At 6 voters EC 4+2's fragment
 floor equals the voter majority, so killing nodes cannot separate the two.
+
+## Phases 26–29 — the 29 UNBUILT lemmas, by cluster (planned 2026-12-17)
+
+**Owner direction (2026-12-17).** Plan the four clusters of open lemma
+issues, close #343 first (done: fixed in `86b232a4`, its scenario green in
+Tier 2 on #378, issue closed), then execute from Phase 26 without
+supervision. The stop rule is Phase 24 rule 8. A design choice no ADR
+settles is not a stop. It is recorded under the phase as **owed**, and
+work continues on the steps that do not need it.
+
+Surveys were delegated, read-only, on `af45331d` (2026-12-17), one per
+cluster. Their findings are leads, not checks. Each step re-checks its
+premise before its red test. Phase 25's rules 1–4 apply to every phase.
+
+Re-homed by the surveys:
+- `#340` (I-L7) moves to keys: its premise is stale, because payloads are
+  sealed (`SealedLog`, `Rev2DeltaCodec`).
+- `I-CC12` (#341) moves to keys.
+- `#335` (I-C2b) and `#360` (harness PDEATHSIG) move to lifecycle.
+- `#344` is fixed on main (`12d353b2`); close it with its known limit.
+
+### Phase 26 — keys and crypto-shred
+
+Rows: I-K15, I-K6 (cutover hypothesis), I-L7, I-CC12, I-T3; corollary
+I-K5 (C2, no row) gets a running shred scenario.
+
+1. **Shred-compliance kernel.** `can_shred_with_compliance` encodes the
+   inverse of ADR-010 §3 (escalation 2026-12-15, open). Red test, fix the
+   kernel to ADR-010, re-verify, then bridge. Size S–M.
+2. **I-K15 → ENFORCED.** `TenantKeyCache` bounds its TTL with its own
+   `clamp_ttl` instead of the verified `cache_ttl_valid_secs`, and keeps
+   an expired entry resident until the tenant's next access, which breaks
+   `bridge_I_K15`'s `hexp`. Red test (an expired entry stays resident),
+   route the TTL through the kernel, add an expiry sweep, a mutant, and a
+   `@lemma:I-K15` scenario. Size M.
+3. **#340, I-L7 → WIRED.** Check that every persisted append is sealed
+   (`merge.rs`, bootstrap and namespace deltas). Scenario reads a
+   persisted delta and asserts sealed bytes; mutant drops `SealedLog`.
+   No decision kernel. Size S–M.
+4. **#359.** A follower forwards `RotateSystemKey`; zeroize the
+   `FetchMasterKey` buffer. Size S.
+5. **#365 → discharges I-K6's cutover hypothesis.** Rev 2 re-seal pass;
+   `rewrap_ready_for_atomic_switch` gates epoch retirement; strengthen
+   `bridge_I_K6`; mutant cuts over early. Size L.
+6. **#363, #367** (shred and rotate operator paths, both audited). Owed:
+   **D26a**, who may shred or rotate at the keyserver: a new operator
+   certificate role; a storage-node relay behind the admin token; or a
+   dedicated shred role.
+7. **I-CC12.** Needs a key-health channel to clients (none in the proto).
+   Kernel exists. Size L. After step 6.
+8. **#362, #364, #345 → #346.** Owed:
+   - **D26b**, #362 erasure: tenant-group sealed snapshots plus log purge;
+     overwrite-in-place key slots; or HSM (#347, which stays out of scope).
+   - **D26c**, #364 tenant isolation in the gateway: per-tenant processes;
+     unwrap-only external KMS; or an amendment.
+   - **D26d**, whether external KMS (#345/#346) is in this phase.
+
+Exit: I-K15 ENFORCED; the I-K6 hypothesis discharged; the escalation
+closed; I-L7 WIRED; shred scenario running; I-T3 and I-CC12 UNBUILT
+against their issues unless D26a–c land.
+
+### Phase 27 — read path and views
+
+Rows: I-V1 (T); I-V2, I-V3, I-V5, I-CS2, I-K9 (R); I-V4 (I). All UNBUILT.
+
+Survey findings to re-check first:
+- `MemGateway::read` gates on every view, not the namespace's.
+- `last_advanced_ms` moves only with the watermark, and a partial batch
+  stamps now while behind. That breaks `bridge_I_CS2`'s `hserve`, so it
+  is a safety defect.
+- The only view tracks the bootstrap shard.
+- `last_written_seq` is never written.
+- The multi-shard minimum keeps the first shard's value.
+
+Owed:
+- **D27a** (architect), what the view is on the shipped read path:
+  - (a) the composition store plus per-shard hydrator, with the
+    hydrator's applied position as watermark (recommended; the architect
+    must state the store is `viewAt w` for I-V2);
+  - (b) reads through `kiseki-view` (XL, perf risk).
+- **D27b** (owner), how BoundedStaleness is configured.
+- **D27c**, I-V3's cross-node scope.
+- **D27d**, where pins live relative to deterministic prune and GC.
+
+Sub-phases, assuming D27a(a):
+- 27b: the multi-shard minimum, then the I-V2 overlay gate (kernel
+  `overlay_row_visible`). Lands with 27c, or accepts ADR-047 §6's
+  window.
+- 27c: I-V5 perspective sequence (proto change). L.
+- 27a: I-CS2 and I-K9, needing D27b. M.
+- 27d: I-V3. M.
+- I-V1 and I-V4 go to a later phase. XL.
+
+Exit: I-V2, I-V5, I-CS2, I-K9 ENFORCED; I-V3 ENFORCED or WIRED; I-V4
+UNBUILT with D27d recorded.
+
+### Phase 28 — lifecycle and Raft robustness
+
+**28a, robustness** (no decision needed unless marked):
+1. Close #344.
+2. #374 items 2, 3, 1, 6, then 4, with `split_admits` as an I-L17
+   kernel.
+3. #373: deterministic apply (leader-proposed time, no env in apply),
+   complete snapshots, then item 4 (KEK rotation admission kernel).
+4. #372 red test (small snapshot interval plus restart). Owed **D28a**:
+   persist the shard snapshot, or `SnapshotPolicy::Never`.
+5. #371. Owed **D28b** (ADR-040 §D11): persist namespaces in the
+   hydration batch; drop the lookup; or refuse CreateBucket. #371
+   falsifies I-X3's storage hypothesis on followers, so the I-X3 row
+   records it until fixed.
+6. I-C2 edges from the #343 escalation: cross-tenant, multipart, revive
+   after `DeleteFragment` (a safety race), overwrite leak.
+7. #335, I-C2b (kernel exists; ADR-051 rev 2 decides placement; adversary
+   gate 1 owed).
+8. #360.
+
+**28b, base and topology** (XL):
+1. **D28c**, the #370 interim: disable GC until §D6.2; record acceptance
+   of the I-L4 violation; or build first.
+2. The ADR-040 D1 amendment (ADR-040 §D6.3 also misstates that compaction
+   is off).
+3. §D6.2 build.
+4. #338 split atomicity.
+5. #342 (production membership adapter).
+6. #338 merge.
+
+Exit: 28a red tests green; I-C2's edges closed or recorded; I-C2b
+ENFORCED; I-L4 ENFORCED at the end of 28b; I-L17 and I-N3 at least WIRED.
+
+### Phase 29 — audit and transport
+
+1. **#339 remainder, I-Auth1 → WIRED.** TLS on the advisory stream and
+   on `TcpFramedListener`; a CRL on the keyserver's gRPC listener (shared
+   acceptor; `arch-check` must allow it); per-listener fallback mutants;
+   CRL reload. Size M.
+2. **#336, clause (A).** No decision kernel: `Recorded` is data flow, so
+   rows reach WIRED, except I-A7's windowed aggregate. Owed:
+   - **D29a**, durable sink: the ADR-009 Raft audit group (XL); or the
+     node-local `PersistentAuditStore` as an interim, recorded against
+     I-A1's quorum conjunct.
+   - **D29b**, I-NG7 per-op data-plane audit cost.
+   - **D29c**, adversary gate 1 for ADR-057.
+
+   Then one class at a time: I-A6, I-D2, I-T4c, I-A7 rotation, I-N6,
+   I-NG23, I-WA8, I-NG7.
+3. #369 stays UNBUILT until an RDMA listener exists (ADR-042 phases
+   9/10). #341's I-WA5 stays UNBUILT unless **D29d** builds telemetry.
+
+Exit: I-Auth1 and the (A) rows at least WIRED, each with a
+`@lemma` scenario and a killed mutant.
+
+### Order across phases
+
+26 (steps 1–5 first) → 28a → 29 step 1 → 27 → 29 step 2 → 28b. The owed
+decisions are collected here so the owner can answer them together:
+D26a–f, D27a–d, D28a–c, D29a–d.
+
+### Phase 26 step 1: shred-compliance kernel fixed (2026-12-17)
+
+- Red first: `retention_tag_without_hold_shreds_with_override` failed on
+  the old two-argument kernel.
+- `can_shred_with_compliance(retention_implied, hold_active,
+  force_override)` now encodes ADR-010 §3–4. `SatisfiesIK5ShredCompliance`
+  is restated to match, and the key-epoch unit is re-proved (`propext`
+  only, 0 sorry).
+- **Decision:** HIPAA, GDPR and revFADP imply retention (ADR-010's
+  mapping table). Residency and tenant-defined tags do not.
+- Still test-only. The production caller waits for the shred operator
+  path (step 6, D26a). The escalation stays open on that item only, and
+  I-C2b's row still does not cite this unit.
+
+### Phase 26 step 2: I-K15 ENFORCED (2026-12-17)
+
+- Re-checked the survey: the gateway's `TenantKeyCache` bounded its TTL
+  with its own clamp, and dropped an expired entry only on the tenant's
+  next access. Red test: `an_idle_entry_leaves_memory_at_its_ttl`.
+- Fix: `admitted_ttl` uses the configured TTL only when
+  `cache_ttl_valid_secs` admits it. Each entry expires on a timer at its
+  TTL.
+- Scenario `@lemma:I-K15`: shred the bootstrap tenant at a running
+  keyserver. Reads are refused within 10 s at a 5 s TTL. The mutant
+  (a day-long TTL, no kernel) is killed.
+- The bridge is unchanged; its `hexp` stays a named hypothesis, recorded
+  in the row.
+- Added a keyserver client `shred_tenant_keys`, used by the scenario. The
+  operator path (#363) is not wired to it.
+- Gate: 28 UNBUILT, 8 WIRED, 9 ENFORCED.
+
+### Phase 26 step 3: I-L7 found broken elsewhere; D26e owed (2026-12-17)
+
+- #340's premise is stale: delta payloads are sealed. The new scenario
+  shows the object name in plaintext in `composition-meta/0.jnl`. The
+  hydrator opens each payload and the composition store persists names
+  in the clear. D12 declassifies only their length, so this falsifies
+  I-L7.
+- **D26e** (architect) is owed: seal composition-store values per tenant;
+  key lookups by a keyed hash and seal names; or amend I-L7's scope (needs
+  an analyst G-entry). See escalation
+  `2026-12-17-composition-store-holds-names-in-plaintext.md`.
+- The scenario is kept as the failing test (`@deferred-feature`). I-L7
+  stays UNBUILT.
+- Also recorded there: the log gRPC `AppendDelta` stores unchecked
+  payloads.
+
+### Phase 26 step 4: #359 folded into step 6 (2026-12-17)
+
+- **Forwarding.** The keyserver's pattern for leader-only writes is
+  client-side: `ensure_tenant_keys` tries each address until the leader
+  answers. `RotateSystemKey`'s only operator caller is the path #367
+  builds, which is blocked on D26a. It gets the same client loop there.
+- **Zeroizing.** The response `Vec` passes to tonic. Zeroizing it needs
+  a custom codec on `KeyManagerService`, and tonic's encode buffer would
+  still hold the bytes, so this removes one copy, not all. It is M for a
+  partial result, and I-K8 is a refinement, so it moves to step 6 too.
+
+### Phase 26 step 5: #365 needs D26f; Phase 26 paused (2026-12-17)
+
+- No command retires a system epoch (`KeyCommand` has no delete; I-K21's
+  row), so I-K6's cutover hypothesis is never exercised on the shipped
+  path. Nothing is broken today.
+- #365 is the feature that would retire one: re-seal every chunk under
+  the old epoch, which changes its ciphertext and so every EC fragment;
+  handle delta payloads; then cut over.
+- **D26f** (architect) is owed:
+  - how the pass runs cluster-wide (leader-driven per shard, or per node
+    over its fragments);
+  - for delta payloads, re-seal them, or require log retention to outlive
+    the epoch;
+  - where the "nothing left under epoch e" check reads from.
+  The verified `rewrap_ready_for_atomic_switch` is the gate once that is
+  decided.
+- Phase 26 stops here, with steps 6–8 waiting on D26a–f. Steps 1–2 landed
+  (escalation kernel fixed, I-K15 ENFORCED), and steps 3–4 were recorded.
+  Next is Phase 28a.
