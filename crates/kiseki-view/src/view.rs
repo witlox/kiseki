@@ -75,11 +75,19 @@ pub trait ViewOps {
     fn discard_view(&mut self, view_id: ViewId) -> Result<(), ViewError>;
 
     /// Advance the view's watermark (stream processor consumed up to here).
+    ///
+    /// `caught_up_at_ms` is `Some(now)` only when the view, at `position`,
+    /// has consumed every source shard to its tip; only then does
+    /// `last_advanced_ms` move. A partial batch advances the watermark and
+    /// leaves the freshness stamp where it was. Before, every advance
+    /// stamped `now`, so a view still behind read as fresh, which breaks
+    /// `bridge_I_CS2`'s `hserve` (the stamp is a step at which the view
+    /// had caught up).
     fn advance_watermark(
         &mut self,
         view_id: ViewId,
         position: SequenceNumber,
-        now_ms: u64,
+        caught_up_at_ms: Option<u64>,
     ) -> Result<(), ViewError>;
 
     /// Acquire an MVCC read pin at the current watermark.
@@ -241,12 +249,12 @@ impl ViewOps for ViewStore {
         Ok(())
     }
 
-    #[tracing::instrument(skip(self), fields(view_id = %view_id.0, position = position.0, now_ms))]
+    #[tracing::instrument(skip(self), fields(view_id = %view_id.0, position = position.0))]
     fn advance_watermark(
         &mut self,
         view_id: ViewId,
         position: SequenceNumber,
-        now_ms: u64,
+        caught_up_at_ms: Option<u64>,
     ) -> Result<(), ViewError> {
         let view = self.views.get_mut(&view_id).ok_or_else(|| {
             tracing::warn!("view: advance_watermark — view not found");
@@ -262,7 +270,9 @@ impl ViewOps for ViewStore {
         let next_wm = crate::view_pin_kernel::next_view_watermark(view.watermark.0, position.0);
         if next_wm > view.watermark.0 {
             view.watermark = SequenceNumber(next_wm);
-            view.last_advanced_ms = now_ms;
+            if let Some(now_ms) = caught_up_at_ms {
+                view.last_advanced_ms = now_ms;
+            }
             changed = true;
         }
 
@@ -371,7 +381,7 @@ mod tests {
         let view_id = store.create_view(desc).unwrap_or_else(|_| unreachable!());
 
         store
-            .advance_watermark(view_id, SequenceNumber(100), 1000)
+            .advance_watermark(view_id, SequenceNumber(100), Some(1000))
             .unwrap_or_else(|_| unreachable!());
 
         let view = store.get_view(view_id).unwrap_or_else(|_| unreachable!());
@@ -393,7 +403,7 @@ mod tests {
         assert_eq!(view.state, ViewState::Discarded);
 
         // Advance on discarded view fails.
-        let result = store.advance_watermark(view_id, SequenceNumber(50), 1000);
+        let result = store.advance_watermark(view_id, SequenceNumber(50), Some(1000));
         assert!(result.is_err());
     }
 
@@ -403,7 +413,7 @@ mod tests {
         let desc = test_descriptor();
         let view_id = store.create_view(desc).unwrap_or_else(|_| unreachable!());
         store
-            .advance_watermark(view_id, SequenceNumber(100), 1000)
+            .advance_watermark(view_id, SequenceNumber(100), Some(1000))
             .unwrap_or_else(|_| unreachable!());
 
         let pin_id = store
@@ -518,7 +528,7 @@ mod tests {
         };
         let view_id = store.create_view(desc).unwrap_or_else(|_| unreachable!());
         store
-            .advance_watermark(view_id, SequenceNumber(100), 1000)
+            .advance_watermark(view_id, SequenceNumber(100), Some(1000))
             .unwrap_or_else(|_| unreachable!());
 
         let view = store.get_view(view_id).unwrap_or_else(|_| unreachable!());
@@ -540,7 +550,7 @@ mod tests {
         let desc = test_descriptor();
         let view_id = store.create_view(desc).unwrap_or_else(|_| unreachable!());
         store
-            .advance_watermark(view_id, SequenceNumber(500), 1000)
+            .advance_watermark(view_id, SequenceNumber(500), Some(1000))
             .unwrap_or_else(|_| unreachable!());
 
         let view = store.get_view(view_id).unwrap_or_else(|_| unreachable!());
@@ -627,7 +637,7 @@ mod tests {
         };
         let v1 = store.create_view(desc1).unwrap_or_else(|_| unreachable!());
         store
-            .advance_watermark(v1, SequenceNumber(100), 1000)
+            .advance_watermark(v1, SequenceNumber(100), Some(1000))
             .unwrap_or_else(|_| unreachable!());
 
         // Neighbour owns view 2.
@@ -695,7 +705,7 @@ mod tests {
         let desc = test_descriptor();
         let view_id = store.create_view(desc).unwrap_or_else(|_| unreachable!());
         store
-            .advance_watermark(view_id, SequenceNumber(100), 1000)
+            .advance_watermark(view_id, SequenceNumber(100), Some(1000))
             .unwrap_or_else(|_| unreachable!());
 
         // Advisory disabled: no hints are processed.

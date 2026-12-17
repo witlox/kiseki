@@ -130,7 +130,7 @@ async fn when_advance(w: &mut KisekiWorld, pos: u64) {
     let id = w.last_view_id.unwrap();
     w.legacy
         .view_store
-        .advance_watermark(id, SequenceNumber(pos), 1000)
+        .advance_watermark(id, SequenceNumber(pos), Some(1000))
         .unwrap();
 }
 
@@ -245,7 +245,7 @@ async fn given_nfs_view_at_watermark(w: &mut KisekiWorld, wm: u64) {
     if let Some(vid) = w.last_view_id {
         w.legacy
             .view_store
-            .advance_watermark(vid, SequenceNumber(wm), 1000)
+            .advance_watermark(vid, SequenceNumber(wm), Some(1000))
             .unwrap();
     }
 }
@@ -939,7 +939,7 @@ async fn then_view_stale(_w: &mut KisekiWorld) {
     };
     let vid = store.create_view(desc).unwrap();
     store
-        .advance_watermark(vid, SequenceNumber(10), 1000)
+        .advance_watermark(vid, SequenceNumber(10), Some(1000))
         .unwrap();
     let view = store.get_view(vid).unwrap();
     assert!(
@@ -964,7 +964,7 @@ async fn then_alerts_raised_view_stalled(_w: &mut KisekiWorld) {
     };
     let vid = store.create_view(desc).unwrap();
     store
-        .advance_watermark(vid, SequenceNumber(10), 1000)
+        .advance_watermark(vid, SequenceNumber(10), Some(1000))
         .unwrap();
     let view = store.get_view(vid).unwrap();
     let err = view.check_staleness(100_000).unwrap_err();
@@ -993,7 +993,7 @@ async fn given_sp_at_wm(w: &mut KisekiWorld, _sp: String, wm: u64) {
     if let Some(vid) = w.last_view_id {
         w.legacy
             .view_store
-            .advance_watermark(vid, SequenceNumber(wm), 1000)
+            .advance_watermark(vid, SequenceNumber(wm), Some(1000))
             .unwrap();
     }
 }
@@ -1024,7 +1024,7 @@ async fn then_staleness_violated(_w: &mut KisekiWorld) {
     };
     let vid = store.create_view(desc).unwrap();
     store
-        .advance_watermark(vid, SequenceNumber(10), 1000)
+        .advance_watermark(vid, SequenceNumber(10), Some(1000))
         .unwrap();
     let view = store.get_view(vid).unwrap();
     assert!(
@@ -1049,7 +1049,7 @@ async fn then_alerts_both_admins(_w: &mut KisekiWorld) {
     };
     let vid = store.create_view(desc).unwrap();
     store
-        .advance_watermark(vid, SequenceNumber(10), 1000)
+        .advance_watermark(vid, SequenceNumber(10), Some(1000))
         .unwrap();
     let view = store.get_view(vid).unwrap();
     let err = view.check_staleness(100_000);
@@ -1076,7 +1076,7 @@ async fn then_stale_warning_header(_w: &mut KisekiWorld) {
     };
     let vid = store.create_view(desc).unwrap();
     store
-        .advance_watermark(vid, SequenceNumber(10), 1000)
+        .advance_watermark(vid, SequenceNumber(10), Some(1000))
         .unwrap();
     let view = store.get_view(vid).unwrap();
     if let Err(kiseki_view::ViewError::StalenessViolation(_, lag)) = view.check_staleness(100_000) {
@@ -1137,7 +1137,7 @@ async fn then_reads_potentially_stale(_w: &mut KisekiWorld) {
     };
     let vid = store.create_view(desc).unwrap();
     store
-        .advance_watermark(vid, SequenceNumber(10), 1000)
+        .advance_watermark(vid, SequenceNumber(10), Some(1000))
         .unwrap();
     let view = store.get_view(vid).unwrap();
     let result = view.check_staleness(view.last_advanced_ms + 6000);
@@ -1436,7 +1436,7 @@ async fn then_effective_staleness(_w: &mut KisekiWorld, bound: String) {
     };
     let vid = store.create_view(desc).unwrap();
     store
-        .advance_watermark(vid, SequenceNumber(10), 1000)
+        .advance_watermark(vid, SequenceNumber(10), Some(1000))
         .unwrap();
     let view = store.get_view(vid).unwrap();
     assert!(view.check_staleness(1000 + bound_ms - 100).is_ok());
@@ -1460,7 +1460,7 @@ async fn then_hints_cannot_lower(_w: &mut KisekiWorld) {
     };
     let vid = store.create_view(desc).unwrap();
     store
-        .advance_watermark(vid, SequenceNumber(10), 1000)
+        .advance_watermark(vid, SequenceNumber(10), Some(1000))
         .unwrap();
     let view = store.get_view(vid).unwrap();
     assert!(view

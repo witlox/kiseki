@@ -30,5 +30,6 @@ postcard = { workspace = true }
 prometheus = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["rt"] }
 proptest = { workspace = true }
 tempfile = "3"
