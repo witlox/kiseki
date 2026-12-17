@@ -79,6 +79,17 @@ impl MultipartUpload {
         true
     }
 
+    /// Undo [`Self::finalize`] after the composition's create failed
+    /// (#374 item 1): the upload is open again, so the client can retry
+    /// the completion or abort it.
+    pub fn reopen(&mut self) -> bool {
+        if self.state != MultipartState::Finalized {
+            return false;
+        }
+        self.state = MultipartState::InProgress;
+        true
+    }
+
     /// Abort the upload.
     pub fn abort(&mut self) -> bool {
         if self.state != MultipartState::InProgress {

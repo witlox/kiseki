@@ -83,3 +83,14 @@ pub const fn watermark_admits(candidate: u64, current: u64, voter_pos: u64) -> b
 pub const fn chunk_tombstones(refcount: u64) -> bool {
     refcount == 0
 }
+
+/// Whether a shard encoded as [`crate::shard::ShardState::as_u8`] (`0..=6`)
+/// may start a split (`I-O6`, `ADR-034` §5, serving `I-L17`): only a
+/// `Healthy` shard (code `0`) enters `Splitting`. Maintenance (`6`) admits
+/// no new trigger (`I-O6`); a shard already splitting or merging is busy
+/// (`ADR-034` §5); `Election`, `QuorumLost` and `Retiring` cannot take the
+/// split's Raft writes.
+#[must_use]
+pub const fn split_admits(state_code: u8) -> bool {
+    state_code == 0
+}

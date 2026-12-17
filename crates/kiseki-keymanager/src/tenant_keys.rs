@@ -238,7 +238,8 @@ impl TenantKeyGroup {
     /// under it, earlier KEKs kept. Returns the new epoch.
     ///
     /// # Errors
-    /// `TenantShredded`, `TenantNotFound`; `Unavailable` off the leader.
+    /// `TenantShredded`, `TenantNotFound`; `RotationInProgress` when a
+    /// concurrent rotation took the epoch; `Unavailable` off the leader.
     pub async fn rotate_kek(&self, tenant: OrgId) -> Result<u64, KeyManagerError> {
         let current = self.fetch(tenant).await?;
         let root = current.unwrap_root()?;
@@ -256,10 +257,14 @@ impl TenantKeyGroup {
             })
             .await
             .map_err(|_| KeyManagerError::Unavailable)?;
-        if matches!(resp.data, KeyResponse::Shredded) {
-            return Err(KeyManagerError::TenantShredded);
+        match resp.data {
+            KeyResponse::Shredded => Err(KeyManagerError::TenantShredded),
+            // Lost a race to the same epoch, or the tenant went away:
+            // the KEK proposed here was not installed (#373 item 4).
+            KeyResponse::RotationRefused { current: 0 } => Err(KeyManagerError::TenantNotFound),
+            KeyResponse::RotationRefused { .. } => Err(KeyManagerError::RotationInProgress),
+            _ => Ok(epoch),
         }
-        Ok(epoch)
     }
 
     /// Crypto-shred the tenant (`I-K5`). Irreversible.

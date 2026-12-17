@@ -246,6 +246,7 @@ impl MemShardStore {
         let shard = shards
             .get_mut(&shard_id)
             .ok_or(LogError::ShardNotFound(shard_id))?;
+        shard.info.state.admit_split(shard_id)?;
 
         // I-L6 split point. Previously computed per byte
         // (`start[i]/2 + end[i]/2`), which drops the carry between bytes:
@@ -707,6 +708,33 @@ mod tests {
             },
             quality: ClockQuality::Ntp,
         }
+    }
+
+    /// #374 item 4: a split is admitted only on a Healthy shard (I-O6,
+    /// ADR-034 §5). Before, a shard in maintenance or mid-merge split.
+    #[tokio::test]
+    async fn split_is_refused_unless_the_shard_is_healthy() {
+        let store = MemShardStore::new();
+        let shard_id = ShardId(uuid::Uuid::from_u128(1));
+        store.create_shard(
+            shard_id,
+            OrgId(uuid::Uuid::from_u128(100)),
+            NodeId(1),
+            ShardConfig::default(),
+        );
+
+        store.set_maintenance(shard_id, true).await.unwrap();
+        let r = store.split_shard(shard_id, ShardId(uuid::Uuid::from_u128(2)), NodeId(1));
+        assert!(matches!(r, Err(LogError::MaintenanceMode(_))), "{r:?}");
+        store.set_maintenance(shard_id, false).await.unwrap();
+
+        store.set_shard_state(shard_id, ShardState::Merging);
+        let r = store.split_shard(shard_id, ShardId(uuid::Uuid::from_u128(3)), NodeId(1));
+        assert!(matches!(r, Err(LogError::ShardBusy { .. })), "{r:?}");
+
+        store.set_shard_state(shard_id, ShardState::Healthy);
+        let r = store.split_shard(shard_id, ShardId(uuid::Uuid::from_u128(4)), NodeId(1));
+        assert!(r.is_ok(), "a Healthy shard splits: {r:?}");
     }
 
     // --- log.feature @unit: "Maintenance mode rejects writes" ---

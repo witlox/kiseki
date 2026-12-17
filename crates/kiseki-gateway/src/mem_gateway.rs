@@ -1535,6 +1535,9 @@ impl InMemoryGateway {
                 "complete_multipart: decoupled fast-ack (intent durable)",
             );
         }
+        // #374 item 1: the upload id is retired once the completion has
+        // gone through; before, the multipart map was never pruned.
+        self.compositions.as_ref().retire_multipart(upload_id);
         Ok(comp_id)
     }
 

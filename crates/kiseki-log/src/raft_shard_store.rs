@@ -2163,9 +2163,17 @@ impl LogOps for RaftShardStore {
         new_shard_id: ShardId,
         node_id: NodeId,
     ) -> Result<ShardId, LogError> {
-        // Verify source exists.
+        // Verify source exists, and admit the split (#374 item 4): only a
+        // Healthy shard splits; Maintenance and a busy shard refuse.
         let source = self.get_shard(shard_id)?;
         let info = self.shard_health_blocking(&source)?;
+        info.state.admit_split(shard_id)?;
+        if new_shard_id == shard_id {
+            return Err(LogError::ShardBusy {
+                shard_id,
+                reason: "split target is the source shard",
+            });
+        }
 
         // I-L6 split point. This is the multi-node path — the one a real
         // cluster takes — and it carried the same per-byte defect as the
@@ -2191,82 +2199,97 @@ impl LogOps for RaftShardStore {
         // contract that they're being redistributed.
         self.set_shard_state_blocking(&source, ShardState::Splitting)?;
 
-        // Create the new shard's Raft group (upper half). With
-        // ADR-033 §4 wired, the per-shard groups for splits are
-        // created cluster-wide via the control-plane apply hook
-        // BEFORE `LogOps::split_shard` runs — but for single-node
-        // setups (and as a fallback when `has_shard` is false) we
-        // create + initialize locally here so this method stays
-        // self-contained.
-        if !self.has_shard(new_shard_id) {
-            Self::create_shard(
-                self,
-                new_shard_id,
-                info.tenant_id,
-                node_id,
-                info.config.clone(),
-                None,
-            );
-            // Single-node / fallback: initialize membership now so
-            // the per-shard Raft has a leader that can accept
-            // writes during redistribution. Multi-node clusters
-            // initialize the new shard via the admin RPC handler
-            // *before* calling `LogOps::split_shard`.
-            self.initialize_shard(new_shard_id)?;
+        // #374 item 4: a failure past this point used to leave the source
+        // `Splitting` for good. Roll the source back to `Healthy` with its
+        // original range. A new shard already created stays, holding no
+        // routed keys: the shard map has not changed (atomicity is #338).
+        let result = (|| -> Result<ShardId, LogError> {
+            // Create the new shard's Raft group (upper half). With
+            // ADR-033 §4 wired, the per-shard groups for splits are
+            // created cluster-wide via the control-plane apply hook
+            // BEFORE `LogOps::split_shard` runs — but for single-node
+            // setups (and as a fallback when `has_shard` is false) we
+            // create + initialize locally here so this method stays
+            // self-contained.
+            if !self.has_shard(new_shard_id) {
+                Self::create_shard(
+                    self,
+                    new_shard_id,
+                    info.tenant_id,
+                    node_id,
+                    info.config.clone(),
+                    None,
+                );
+                // Single-node / fallback: initialize membership now so
+                // the per-shard Raft has a leader that can accept
+                // writes during redistribution. Multi-node clusters
+                // initialize the new shard via the admin RPC handler
+                // *before* calling `LogOps::split_shard`.
+                self.initialize_shard(new_shard_id)?;
+            }
+
+            // Set the new shard's range = [midpoint, upper_end).
+            let new_store = self.get_shard(new_shard_id)?;
+            self.set_shard_range_blocking(&new_store, midpoint, info.range_end)?;
+
+            // ADR-033 §3 step 3 — redistribute upper-half deltas from
+            // the source to the new shard. Eager replay (option b in the
+            // ADR-041 escalation discussion): read source's full delta
+            // stream, filter for `hashed_key >= midpoint`, append each to
+            // the new shard via Raft consensus. After this returns, the
+            // new shard's log holds every upper-range delta the source
+            // had at split time. Sequence numbers DO NOT match across
+            // shards — each shard's tip is independent — but the
+            // composition-level identity of every delta (chunk_refs,
+            // payload, hashed_key) is preserved.
+            //
+            // Concurrent writes during redistribution: writes for keys
+            // in [midpoint, upper_end) routed to source by stale shard
+            // map caches will be rejected with `KeyOutOfRange` once
+            // source's range was tightened below — but we tighten the
+            // source's range AFTER redistribution to avoid the in-flight
+            // race where source rejects a write whose redistribution
+            // pass already completed. Result: writes for upper-half
+            // keys during redistribution land on source's tail (lower
+            // range still includes upper-half until cutover); the
+            // sweep at the end picks them up via a final delta-tip
+            // recheck.
+            let upper_end = info.range_end;
+            let upper_start = midpoint;
+            let source_for_replay = Arc::clone(&source);
+            let new_for_replay = Arc::clone(&new_store);
+            self.run_blocking::<_, Result<u64, LogError>>(
+                &source_for_replay,
+                move |source_ref| {
+                    let new_store = Arc::clone(&new_for_replay);
+                    Box::pin(async move {
+                        redistribute_upper_half(&source_ref, &new_store, upper_start, upper_end)
+                            .await
+                    })
+                },
+            )??;
+
+            // Shrink the source's range to [old_start, midpoint) NOW
+            // that all upper-half deltas have been replayed. Subsequent
+            // writes for upper-half keys arriving at source will be
+            // rejected with `KeyOutOfRange` so the gateway can refresh
+            // its shard-map cache and retry to the new shard.
+            self.set_shard_range_blocking(&source, info.range_start, midpoint)?;
+
+            // Cutover complete: source is back to `Healthy`. The
+            // upper-half deltas physically remain in source's log
+            // (immutable per I-L3); they're outside source's current
+            // range so they're inert as far as routing is concerned.
+            // GC at compaction time can prune them based on the range
+            // membership check.
+            self.set_shard_state_blocking(&source, ShardState::Healthy)?;
+            Ok(new_shard_id)
+        })();
+        if result.is_err() {
+            let _ = self.set_shard_range_blocking(&source, info.range_start, info.range_end);
+            let _ = self.set_shard_state_blocking(&source, ShardState::Healthy);
         }
-
-        // Set the new shard's range = [midpoint, upper_end).
-        let new_store = self.get_shard(new_shard_id)?;
-        self.set_shard_range_blocking(&new_store, midpoint, info.range_end)?;
-
-        // ADR-033 §3 step 3 — redistribute upper-half deltas from
-        // the source to the new shard. Eager replay (option b in the
-        // ADR-041 escalation discussion): read source's full delta
-        // stream, filter for `hashed_key >= midpoint`, append each to
-        // the new shard via Raft consensus. After this returns, the
-        // new shard's log holds every upper-range delta the source
-        // had at split time. Sequence numbers DO NOT match across
-        // shards — each shard's tip is independent — but the
-        // composition-level identity of every delta (chunk_refs,
-        // payload, hashed_key) is preserved.
-        //
-        // Concurrent writes during redistribution: writes for keys
-        // in [midpoint, upper_end) routed to source by stale shard
-        // map caches will be rejected with `KeyOutOfRange` once
-        // source's range was tightened below — but we tighten the
-        // source's range AFTER redistribution to avoid the in-flight
-        // race where source rejects a write whose redistribution
-        // pass already completed. Result: writes for upper-half
-        // keys during redistribution land on source's tail (lower
-        // range still includes upper-half until cutover); the
-        // sweep at the end picks them up via a final delta-tip
-        // recheck.
-        let upper_end = info.range_end;
-        let upper_start = midpoint;
-        let source_for_replay = Arc::clone(&source);
-        let new_for_replay = Arc::clone(&new_store);
-        self.run_blocking::<_, Result<u64, LogError>>(&source_for_replay, move |source_ref| {
-            let new_store = Arc::clone(&new_for_replay);
-            Box::pin(async move {
-                redistribute_upper_half(&source_ref, &new_store, upper_start, upper_end).await
-            })
-        })??;
-
-        // Shrink the source's range to [old_start, midpoint) NOW
-        // that all upper-half deltas have been replayed. Subsequent
-        // writes for upper-half keys arriving at source will be
-        // rejected with `KeyOutOfRange` so the gateway can refresh
-        // its shard-map cache and retry to the new shard.
-        self.set_shard_range_blocking(&source, info.range_start, midpoint)?;
-
-        // Cutover complete: source is back to `Healthy`. The
-        // upper-half deltas physically remain in source's log
-        // (immutable per I-L3); they're outside source's current
-        // range so they're inert as far as routing is concerned.
-        // GC at compaction time can prune them based on the range
-        // membership check.
-        self.set_shard_state_blocking(&source, ShardState::Healthy)?;
-        Ok(new_shard_id)
+        result
     }
 
     fn merge_shards(

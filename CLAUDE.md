@@ -7,7 +7,7 @@ invariants across 22 families (four added by `theorem.md` G34 and three by G39, 
 
 Formal verification (`verification/`, `make verify-lean`) has three parts.
 
-- **24 in-place Anneal units** (`cargo-anneal v0.2.0-alpha.17`) verify 159
+- **24 in-place Anneal units** (`cargo-anneal v0.2.0-alpha.17`) verify 160
   live production Rust functions against MIR: `0` duplicated `.rs` files in
   `verification/`, `0 sorry`, `taint_reasons: []`.
 - **10 mechanized Lean 4.35.0 protocol modules** have **81** constructive
@@ -113,8 +113,8 @@ The lesson generalises past this one family: **a gate that cannot parse
 an id reports neither pass nor fail for it.** Zero unsupported claims is
 not evidence that every claim was examined.
 
-Kernel coverage is **125/151** referenced from production (26 orphaned,
-26 allowlisted, 8 wrapper-only, 29 test-only) — not an enforcement
+Kernel coverage is **126/152** referenced from production (26 orphaned,
+26 allowlisted, 8 wrapper-only, 28 test-only) — not an enforcement
 figure. A proof does not imply a caller.
 
 BDD acceptance: 370 scenarios. **Tier 2 is RED on `main`** (measured

@@ -67,6 +67,9 @@ pub struct FabricAvailabilityOracle {
     /// Map of `node_id` → peer handle. Built once at construction
     /// time so per-call lookup is O(1).
     by_id: HashMap<u64, Arc<dyn FabricPeer>>,
+    /// This node's id and chunk store. The peer list holds only the
+    /// other nodes, so without this the local copy read as missing.
+    local: Option<(u64, Arc<dyn AsyncChunkOps>)>,
 }
 
 impl FabricAvailabilityOracle {
@@ -87,7 +90,40 @@ impl FabricAvailabilityOracle {
                 by_id.insert(id, Arc::clone(peer));
             }
         }
-        Self { by_id }
+        Self { by_id, local: None }
+    }
+
+    /// Answer for this node (`node_id`) from its own chunk store.
+    #[must_use]
+    pub fn with_local(mut self, node_id: u64, store: Arc<dyn AsyncChunkOps>) -> Self {
+        self.local = Some((node_id, store));
+        self
+    }
+
+    /// The same presence rule the `HasFragment` handler applies
+    /// (`server.rs::handle_has_fragment`).
+    async fn probe(&self, peer_id: u64, chunk_id: ChunkId, fragment_index: u32) -> bool {
+        if let Some((id, store)) = &self.local {
+            if *id == peer_id {
+                return if fragment_index == 0 {
+                    store.refcount(&chunk_id).await.is_ok_and(|rc| rc > 0)
+                } else {
+                    store
+                        .list_fragments(&chunk_id)
+                        .await
+                        .contains(&fragment_index)
+                };
+            }
+        }
+        if let Some(peer) = self.by_id.get(&peer_id) {
+            peer.has_fragment(chunk_id, fragment_index)
+                .await
+                .unwrap_or(false)
+        } else {
+            // Unknown peer id — treat as missing so the
+            // under-replication scrub can repair it.
+            false
+        }
     }
 }
 
@@ -97,16 +133,18 @@ impl FragmentAvailabilityOracle for FabricAvailabilityOracle {
         let mut out = Vec::with_capacity(peer_ids.len());
         for (i, peer_id) in peer_ids.iter().enumerate() {
             let fragment_index = u32::try_from(i).unwrap_or(u32::MAX);
-            let present = if let Some(peer) = self.by_id.get(peer_id) {
-                peer.has_fragment(chunk_id, fragment_index)
-                    .await
-                    .unwrap_or(false)
-            } else {
-                // Unknown peer id — treat as missing so the
-                // under-replication scrub can repair it.
-                false
-            };
-            out.push(present);
+            out.push(self.probe(*peer_id, chunk_id, fragment_index).await);
+        }
+        out
+    }
+
+    /// Replicas sit at `fragment_index = 0` on every node. Probing slot
+    /// `i` for index `i`, as `check` does for EC, read every replica
+    /// past the first as missing.
+    async fn check_replicas(&self, chunk_id: ChunkId, peer_ids: &[u64]) -> Vec<bool> {
+        let mut out = Vec::with_capacity(peer_ids.len());
+        for peer_id in peer_ids {
+            out.push(self.probe(*peer_id, chunk_id, 0).await);
         }
         out
     }
@@ -418,6 +456,42 @@ mod tests {
     /// Phase 16d step 4: oracle reports `[true, false, true]` when
     /// the corresponding peers report present / absent / present.
     /// Uses `MockPeer`'s "p{N}" naming so the `by_id` parser hits.
+    /// A replicated chunk held whole (index 0) by this node and two peers
+    /// reads as present on all three. Before, the local copy was never
+    /// probed and the peers in slots 1 and 2 were asked for indexes 1
+    /// and 2, so a healthy chunk read as one copy and the scrub tried,
+    /// and failed, to repair it (Tier 2, PR #381, `RepairChunk` scenario).
+    #[tokio::test]
+    async fn replicas_on_the_local_node_and_peers_all_read_present() {
+        let c = cid(0xB7);
+        let store = local();
+        store
+            .write_chunk(
+                kiseki_crypto::envelope::Envelope {
+                    chunk_id: c,
+                    ciphertext: b"whole".to_vec(),
+                    auth_tag: [0u8; 16],
+                    nonce: [0u8; 12],
+                    system_epoch: kiseki_common::tenancy::KeyEpoch(1),
+                    tenant_epoch: None,
+                    tenant_wrapped_material: None,
+                },
+                "p",
+            )
+            .await
+            .unwrap();
+        let p2 = EcTestPeer::new("node-2");
+        let p3 = EcTestPeer::new("node-3");
+        p2.preload(c, 0, b"whole".to_vec());
+        p3.preload(c, 0, b"whole".to_vec());
+        let peers: Vec<Arc<dyn FabricPeer>> = vec![p2 as _, p3 as _];
+        let oracle = FabricAvailabilityOracle::new(&peers).with_local(1, store);
+        assert_eq!(
+            oracle.check_replicas(c, &[1, 2, 3]).await,
+            vec![true, true, true]
+        );
+    }
+
     #[tokio::test]
     async fn fabric_availability_oracle_aggregates_per_peer_presence() {
         let p1 = TestPeer::new("p1", true);

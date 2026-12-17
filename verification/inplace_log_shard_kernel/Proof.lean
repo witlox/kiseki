@@ -937,6 +937,81 @@ private theorem chunk_tombstones_proof :
   rw [hEq] at hC ⊢
   exact hC.1
 
+/-! ## 8. `split_admits` (`I-O6`, `ADR-034` §5, `body_7`) -/
+
+private noncomputable def splitArgs : List SymVal := [.scalar (.var 0 .i8 false)]
+
+private noncomputable def treeSplit : SymPathTree :=
+  match symProgExecTree (entryProgForBody Captured.program 7) [] 32
+      (symProgEntry 7 Captured.body_7 splitArgs) with
+  | some t => t
+  | none => .ret (.conc .unit) []
+
+private theorem split_admits_proof :
+    (∀ args : List Val, ValidEntryArgs Captured.body_7 args →
+      WellFormed (entryProgForBody Captured.program 7) { args := args }) ∧
+    Spec.SplitAdmitsContract Captured.program := by
+  have hCore : ∀ (args : List Val),
+      ValidEntryArgs Captured.body_7 args →
+      match args with
+      | [.scalar sCode] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody Captured.program 7
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ adm : Bool,
+          Spec.SatisfiesSplitAdmits sCode.bits.toNat adm ∧
+          Behavior ep q (.returned ⟨.bool adm, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.bool adm, ⟨[]⟩⟩)
+      | _ => False := by
+    intro args hMatch
+    let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hMatch
+    have hr1 : r0 = [] := checkArgsMatch_nil_iff.mp hm0
+    let ⟨b0, hv0, hTr0⟩ := checkVal_int_iff.mp hc0
+    have hArgsEq : args = [.scalar ⟨.i8, false, b0⟩] := by rw [hr0, hr1, hv0]
+    rw [hArgsEq] at hMatch ⊢
+    dsimp only
+    have hM0 := toNat_lt_modulus_of_trunc hTr0
+    let env : SymEnv := fun _ => .scalar ⟨.i8, false, b0⟩
+    have hEv0 := symScalar_var_eval env 0 .i8 b0 rfl hTr0
+    have hMap : splitArgs.map (SymVal.eval env) = [.scalar ⟨.i8, false, b0⟩] := by
+      dsimp only [splitArgs, List.map]
+      rw [symVal_var_eval env 0 .i8 b0 rfl hTr0]
+    have hVE : ValidEntryArgs Captured.body_7 (splitArgs.map (SymVal.eval env)) := by
+      rw [hMap]; exact hMatch
+    let adm : Bool := decide (b0.toNat = 0)
+    have hHolds : SymTreeHolds (entryProgForBody Captured.program 7) env
+        (fun v => v = .bool adm) treeSplit := by
+      dsimp only [treeSplit, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
+      have hL1 : (BitVec.ofNat 128 0).toNat < intWidthModulus .i8 := by decide
+      have hBv1 : (BitVec.ofNat 128 0).toNat = 0 := rfl
+      have hTr1_8 : truncateBitsComp .i8 (BitVec.ofNat 128 0) = BitVec.ofNat 128 0 := rfl
+      have hEq1 := symBool_cmp_eq_uint hEv0 (symScalar_lit_eval_uint env .i8 _ hL1) hM0 hL1
+      refine ⟨rfl, ?_⟩
+      dsimp only [SymVal.eval]
+      rw [hTr1_8, hEq1, hBv1]
+    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 7)
+      (cuts := []) (fuel := 32) rfl rfl env hVE (t := treeSplit) rfl hHolds
+    dsimp only at hRes
+    rw [hMap] at hRes
+    have hSat : Spec.SatisfiesSplitAdmits b0.toNat adm := by
+      dsimp only [Spec.SatisfiesSplitAdmits, adm]
+      refine ⟨fun h6 => decide_eq_false (fun h0 => ?_),
+        fun h34 => decide_eq_false (fun h0 => ?_), of_decide_eq_true, decide_eq_true⟩
+      · rw [h6] at h0; cases h0
+      · cases h34 with
+        | inl h3 => rw [h3] at h0; cases h0
+        | inr h4 => rw [h4] at h0; cases h0
+    exact ⟨hRes.1, hRes.2.2.1, adm, hSat, hRes.2.1, hRes.2.2.2 _ rfl⟩
+  refine ⟨?_, ⟨7, Captured.body_7, rfl, by decide, hCore⟩⟩
+  intro args hV
+  let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
+  have hr1 : r0 = [] := checkArgsMatch_nil_iff.mp hm0
+  let ⟨b0, hv0, _⟩ := checkVal_int_iff.mp hc0
+  have hEq : args = [.scalar ⟨.i8, false, b0⟩] := by rw [hr0, hr1, hv0]
+  have hC := hCore args hV
+  rw [hEq] at hC ⊢
+  exact hC.1
+
 public theorem verify : Expected.claim := by
   have hA := shard_accepts_proof
   have hB := shard_busy_proof
@@ -945,7 +1020,8 @@ public theorem verify : Expected.claim := by
   have hQ := intent_quorum_proof
   have hW := watermark_admits_proof
   have hT := chunk_tombstones_proof
-  refine ⟨rfl, rfl, rfl, rfl, rfl, by decide, ?_, ⟨hA.2, hB.2, hG.2, hS.2, hQ.2, hW.2, hT.2⟩⟩
+  have hSp := split_admits_proof
+  refine ⟨rfl, rfl, rfl, rfl, rfl, by decide, ?_, ⟨hA.2, hB.2, hG.2, hS.2, hQ.2, hW.2, hT.2, hSp.2⟩⟩
   intro defId body hFound
   cases defId with
   | zero =>
@@ -981,6 +1057,11 @@ public theorem verify : Expected.claim := by
               | zero =>
                 have hEq : Captured.body_6 = body := Option.some.inj hFound
                 subst hEq; exact ⟨hFound, by decide, fun args hV _ => hT.1 args hV⟩
-              | succ _ => cases hFound
+              | succ d7 =>
+                cases d7 with
+                | zero =>
+                  have hEq : Captured.body_7 = body := Option.some.inj hFound
+                  subst hEq; exact ⟨hFound, by decide, fun args hV _ => hSp.1 args hV⟩
+                | succ _ => cases hFound
 
 end Proof

@@ -2,7 +2,7 @@
 
 This directory contains Kiseki's machine-checked formal verification suite combining:
 
-1. **24 In-Place Rust MIR Verification Units** built with Google's [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`), capturing compiled MIR directly from **159 live production functions** under `crates/` and replaying total-correctness proofs inside a standalone, sandboxed Lean 4.35.0 kernel (`linux_bwrap`, ExecSeal Tier 1) with **zero duplicated `.rs` files** in `verification/`.
+1. **24 In-Place Rust MIR Verification Units** built with Google's [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`), capturing compiled MIR directly from **160 live production functions** under `crates/` and replaying total-correctness proofs inside a standalone, sandboxed Lean 4.35.0 kernel (`linux_bwrap`, ExecSeal Tier 1) with **zero duplicated `.rs` files** in `verification/`.
 2. **10 Mechanized Lean 4 Protocol Modules** (`verification/protocols/`) proving **81 replayed theorems**: decoupled ack and durability, chunk refcount convergence, hydrator compaction-gap safety, shard drain, slab tiering, key/envelope separation, native-gateway semantics, advisory isolation, boot order and the composition overlay. All are independently replayed through `leanexport` + `nanoda_bin`. Four modules were retired on 2026-12-15 by the Phase 23b bridge review: `BlockJournalCrash`, `TierQuotaAccounting`, `DeviceInventoryBudgets` and `AuditOrderingAndAvailability`.
 3. **The mechanized theorem** (`verification/theorem/`, Phase 23 of `specs/implementation/enforcement-parity.md`). It contains:
    - `specs/theorem.md`'s abstract model and failure model;
@@ -43,11 +43,11 @@ Read that number for exactly what it measures: an invariant is "named" when a `.
 
 ## 1. In-Place Rust MIR Units (`verification/inplace_*/`)
 
-All 24 in-place Anneal units (159 live production callable functions) pass standalone Lean 4 kernel replay (`[6/6]`) with **`0 sorry`**, **`taint_reasons: []`**, and only Lean's standard propositional extensionality axiom (`[propext]`).
+All 24 in-place Anneal units (160 live production callable functions) pass standalone Lean 4 kernel replay (`[6/6]`) with **`0 sorry`**, **`taint_reasons: []`**, and only Lean's standard propositional extensionality axiom (`[propext]`).
 
 > **Reachability caveat.** A receipt proves a theorem about a captured function
 > body. It says nothing about whether production code ever *calls* that body, so
-> the 159 figure is the size of the proven set, **not of the protected surface**.
+> the 160 figure is the size of the proven set, **not of the protected surface**.
 >
 > Of the 145 `pub fn` items across the 21 `*_kernel.rs` modules, **119 are
 > referenced from workspace `src/`** and 26 have no caller anywhere
@@ -71,7 +71,7 @@ All 24 in-place Anneal units (159 live production callable functions) pass stand
 > collapses by name, binaries are not modelled), so the list contains false
 > positives and must be read by hand.
 >
-> Treat "159 verified functions" as a statement about proofs, and this section
+> Treat "160 verified functions" as a statement about proofs, and this section
 > as the statement about coverage.
 
 > **What the invariant column is, and is not.** The **Invariants & ADRs
@@ -96,7 +96,7 @@ All 24 in-place Anneal units (159 live production callable functions) pass stand
 | 3 | `inplace_format_versioning/` | `selected_unit` (`UnitTheoremV2`) | `crates/kiseki-common/src/versioning.rs` (1 fn) | **`I-CP3`**, **`ADR-004`**: Rolling-upgrade wire-format compatibility (`Compatible`, `ForwardCompatible`, fail-closed `Incompatible`) | `selected_unit_verified` |
 | 4 | `inplace_time_and_skew_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-common/src/time_kernel.rs` (6 fns) | **`I-T5`**, **`I-T6`**: Joint HLC strict lexicographic monotonicity & ceiling detection; overflow-free clock-skew classification & write refusal | `crate_verified` |
 | 5 | `inplace_block_extent_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-block/src/extent_kernel.rs` (5 fns) | **`I-C7`**, **`ADR-029`**: Overflow-immune `Extent` bounds, saturating end, bidirectional adjacency, and interval-union merge | `crate_verified` |
-| 6 | `inplace_log_shard_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-log/src/shard_kernel.rs` (7 fns) | **`I-O6`**, **`F-O6`**, **`I-L4`**, **`I-A4`**, **`I-CS1`**, **`I-X3`**, **`I-C2`**, **`ADR-033/034`**: 7-state `ShardState` write gate, busy mutex, multi-consumer + audit GC watermark floor, intent ack quorum (`min_acks` and a voter majority), prune boundary admitted per voter, chunk tombstone at refcount 0 | `crate_verified` |
+| 6 | `inplace_log_shard_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-log/src/shard_kernel.rs` (8 fns) | **`I-O6`**, **`F-O6`**, **`I-L4`**, **`I-A4`**, **`I-CS1`**, **`I-X3`**, **`I-C2`**, **`ADR-033/034`**: 7-state `ShardState` write gate, busy mutex, multi-consumer + audit GC watermark floor, intent ack quorum (`min_acks` and a voter majority), prune boundary admitted per voter, chunk tombstone at refcount 0, split admitted only on a Healthy shard | `crate_verified` |
 | 7 | `inplace_node_drain_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-control/src/node_drain_kernel.rs` (7 fns) | **`I-N1`..`I-N5`**, **`I-N7`**, **`I-L12`**, **`I-SF3`**, **`I-SF4`**, **`ADR-035`**: 5-state node lifecycle matrix, RF-floor drain gate, caught-up learner promotion, migration concurrency cap | `crate_verified` |
 | 8 | `inplace_client_ffi_kernel/` | `selected_unit` (`UnitTheoremV2` FFI) | `crates/kiseki-client/src/ffi_kernel.rs` (3 `extern "C"` fns) | **`ADR-043`**: C-ABI non-null handle/pointer check, `(ptr, len)` slice guard, `u64` out-pointer read-after-write & universal `CallerMemory` disjointness frame law. The theorems cover the **three** kernel guards; all 8 `libkiseki_client` exports call them (`client/src/ffi.rs:152-153,199,228-231,276-279,312-314,338-339,368-369,400-401`), which is enforcement, not proof | `selected_unit_verified` |
 | 9 | `inplace_block_alloc_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-block/src/block_alloc_kernel.rs` (6 fns) | **`I-C7`**, **`I-C8`**, **`ADR-029`**: Power-of-two block alignment, free-range bounds, split-remainder conservation, dual-superblock magic/version/generation check | `crate_verified` |

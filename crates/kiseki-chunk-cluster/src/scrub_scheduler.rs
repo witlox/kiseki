@@ -198,9 +198,10 @@ impl ScrubScheduler {
     ///
     /// Returns `Ok(true)` if the chunk was already healthy at the
     /// time of the call (caller's `RepairChunkResponse.already_healthy`),
-    /// `Ok(false)` if a repair was attempted (caller can poll
-    /// `ListRepairs` for outcome), or `Err(...)` on a hard failure
-    /// (chunk not in `cluster_chunk_state`, log read error).
+    /// `Ok(false)` if it was repaired (the repair is awaited), or
+    /// `Err(...)` on a hard failure (chunk not in `cluster_chunk_state`,
+    /// log read error) or when the repair did not restore it: lost,
+    /// still critical, or a repair error (#374 item 6).
     pub async fn repair_one_chunk(&self, chunk_id: ChunkId) -> Result<bool, String> {
         let rows = self
             .log
@@ -224,7 +225,7 @@ impl ScrubScheduler {
         // one place.
         let chunk_id_local = chunk_id;
         let placement = entry.placement.clone();
-        let outcome_pre_repaired = if let Some(strategy) = self.strategy {
+        let report = if let Some(strategy) = self.strategy {
             let candidates = vec![ChunkPlacementWithLen {
                 chunk_id: chunk_id_local,
                 placement,
@@ -238,7 +239,6 @@ impl ScrubScheduler {
                     self.repairer.as_ref(),
                 )
                 .await
-                .repaired
         } else {
             let candidates = vec![ChunkPlacement {
                 chunk_id: chunk_id_local,
@@ -251,11 +251,19 @@ impl ScrubScheduler {
                     self.repairer.as_ref(),
                 )
                 .await
-                .repaired
         };
-        // `repaired == 0` means the under-replication scrub didn't
-        // need to do anything → already healthy.
-        Ok(outcome_pre_repaired == 0)
+        // Read the whole report: `repaired == 0` alone also holds for a
+        // chunk the scrub could not repair (lost or still critical).
+        if report.healthy > 0 {
+            Ok(true)
+        } else if report.repaired > 0 && report.lost == 0 && report.repair_errors == 0 {
+            Ok(false)
+        } else {
+            Err(format!(
+                "chunk {chunk_id:?} not repaired: lost={} critical={} repair_errors={}",
+                report.lost, report.critical, report.repair_errors,
+            ))
+        }
     }
 
     /// Spawn a tokio task that calls [`run_once`] every `interval`.
@@ -522,6 +530,82 @@ mod tests {
             *self.repairs.lock().unwrap() += 1;
             Ok(())
         }
+    }
+
+    struct DeadPeerOracle;
+
+    #[async_trait]
+    impl FragmentAvailabilityOracle for DeadPeerOracle {
+        async fn check(&self, _chunk_id: ChunkId, peer_ids: &[u64]) -> Vec<bool> {
+            vec![false; peer_ids.len()]
+        }
+    }
+
+    /// #374 item 6: a manual repair of a chunk no peer holds must not be
+    /// reported as "already healthy" (`repaired == 0` was read as
+    /// healthy, so a lost chunk was recorded as Succeeded).
+    #[tokio::test]
+    async fn repair_of_a_lost_chunk_is_an_error_not_already_healthy() {
+        let id = cid(0xC7);
+        let entry = ClusterChunkStateEntry {
+            refcount: 1,
+            placement: vec![1, 2, 3],
+            tombstoned: false,
+            created_ms: 0,
+            original_len: 0,
+        };
+        let log: Arc<dyn LogOps> = Arc::new(FakeLog {
+            single: HashMap::from([(id, entry.clone())]),
+            iter: vec![(tenant(), id, entry)],
+        });
+        let scheduler = ScrubScheduler::new(
+            log,
+            Arc::new(FakeLocalChunks { chunk_ids: vec![] }),
+            Arc::new(DeadPeerOracle),
+            Arc::new(FakeDeleter::default()),
+            Arc::new(FakeRepairer::default()),
+            shard(),
+            tenant(),
+            OrphanScrubPolicy::default(),
+            UnderReplicationPolicy {
+                target_copies: 3,
+                min_acks: 2,
+            },
+        );
+        let r = scheduler.repair_one_chunk(id).await;
+        assert!(r.is_err(), "a lost chunk was reported as {r:?}");
+    }
+
+    /// A healthy chunk is still reported as already healthy.
+    #[tokio::test]
+    async fn repair_of_a_healthy_chunk_is_already_healthy() {
+        let id = cid(0xC8);
+        let entry = ClusterChunkStateEntry {
+            refcount: 1,
+            placement: vec![1, 2, 3],
+            tombstoned: false,
+            created_ms: 0,
+            original_len: 0,
+        };
+        let log: Arc<dyn LogOps> = Arc::new(FakeLog {
+            single: HashMap::from([(id, entry.clone())]),
+            iter: vec![(tenant(), id, entry)],
+        });
+        let scheduler = ScrubScheduler::new(
+            log,
+            Arc::new(FakeLocalChunks { chunk_ids: vec![] }),
+            Arc::new(FakePeerOracle),
+            Arc::new(FakeDeleter::default()),
+            Arc::new(FakeRepairer::default()),
+            shard(),
+            tenant(),
+            OrphanScrubPolicy::default(),
+            UnderReplicationPolicy {
+                target_copies: 3,
+                min_acks: 2,
+            },
+        );
+        assert_eq!(scheduler.repair_one_chunk(id).await, Ok(true));
     }
 
     /// Phase 16c step 5: a fully-healthy 3-node cluster scrub pass

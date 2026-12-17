@@ -342,7 +342,7 @@ impl CompositionHydrator {
         // immediately — the alarm should fire on a halted-at-startup
         // process before any poll runs.
         if self.halted_cache {
-            metrics.hydrator_stalled.set(1);
+            metrics.set_shard_stalled(self.shard_id, true);
         }
         // Same for last_applied: surface the durable seq right away
         // so dashboards don't show 0 between boot and first apply.
@@ -521,7 +521,7 @@ impl CompositionHydrator {
                             );
                         }
                         if let Some(ref m) = self.metrics {
-                            m.hydrator_stalled.set(1);
+                            m.set_shard_stalled(self.shard_id, true);
                         }
                     } else {
                         tracing::debug!(
@@ -548,7 +548,7 @@ impl CompositionHydrator {
             // alarm clears with it, unless the shard is halted.
             if prior_stuck_state.is_some() && !self.halted_cache {
                 if let Some(ref m) = self.metrics {
-                    m.hydrator_stalled.set(0);
+                    m.set_shard_stalled(self.shard_id, false);
                 }
             }
             Some(None)
@@ -700,12 +700,23 @@ impl CompositionHydrator {
             halted: Some(true),
             migrated_chunk_evictions: Vec::new(),
         };
-        let _ = self
+        // #374 item 2: halted only once the flag is durable. If the write
+        // fails the hydrator stays un-halted in memory; the gap is still
+        // there, so the next poll applies nothing and retries the write.
+        if let Err(e) = self
             .compositions
-            .with_storage_locked(|s| s.apply_hydration_batch(batch));
-        self.halted_cache = true;
+            .with_storage_locked(|s| s.apply_hydration_batch(batch))
+        {
+            tracing::error!(
+                shard = %shard_id.0,
+                error = %e,
+                "composition hydrator: could not persist halt mode; will retry next poll",
+            );
+        } else {
+            self.halted_cache = true;
+        }
         if let Some(ref m) = self.metrics {
-            m.hydrator_stalled.set(1);
+            m.set_shard_stalled(shard_id, true);
         }
         0
     }
@@ -1880,6 +1891,170 @@ mod tests {
                 tenant_wrapped_material: Vec::new(),
             },
         }
+    }
+
+    /// Storage whose durable halt write fails while `fail_halt` is set.
+    struct HaltWriteFails {
+        inner: crate::persistent::MemoryStorage,
+        fail_halt: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl crate::persistent::CompositionStorage for HaltWriteFails {
+        fn get(
+            &self,
+            id: CompositionId,
+        ) -> Result<Option<Composition>, crate::persistent::PersistentStoreError> {
+            self.inner.get(id)
+        }
+        fn count(&self) -> Result<u64, crate::persistent::PersistentStoreError> {
+            self.inner.count()
+        }
+        fn list_in_namespace(
+            &self,
+            ns: NamespaceId,
+        ) -> Result<Vec<Composition>, crate::persistent::PersistentStoreError> {
+            self.inner.list_in_namespace(ns)
+        }
+        fn put(&self, comp: Composition) -> Result<(), crate::persistent::PersistentStoreError> {
+            self.inner.put(comp)
+        }
+        fn remove(
+            &self,
+            id: CompositionId,
+        ) -> Result<bool, crate::persistent::PersistentStoreError> {
+            self.inner.remove(id)
+        }
+        fn name_lookup(
+            &self,
+            ns: NamespaceId,
+            name: &str,
+        ) -> Result<Option<CompositionId>, crate::persistent::PersistentStoreError> {
+            self.inner.name_lookup(ns, name)
+        }
+        fn name_for(
+            &self,
+            id: CompositionId,
+        ) -> Result<Option<(NamespaceId, String)>, crate::persistent::PersistentStoreError>
+        {
+            self.inner.name_for(id)
+        }
+        fn name_insert(
+            &self,
+            ns: NamespaceId,
+            name: String,
+            id: CompositionId,
+        ) -> Result<(), crate::persistent::PersistentStoreError> {
+            self.inner.name_insert(ns, name, id)
+        }
+        fn name_seq_lookup(
+            &self,
+            ns: NamespaceId,
+            name: &str,
+        ) -> Result<Option<PerspectiveSeq>, crate::persistent::PersistentStoreError> {
+            self.inner.name_seq_lookup(ns, name)
+        }
+        fn name_seq_record(
+            &self,
+            ns: NamespaceId,
+            name: String,
+            seq: Option<PerspectiveSeq>,
+        ) -> Result<(), crate::persistent::PersistentStoreError> {
+            self.inner.name_seq_record(ns, name, seq)
+        }
+        fn name_remove(
+            &self,
+            ns: NamespaceId,
+            name: &str,
+        ) -> Result<bool, crate::persistent::PersistentStoreError> {
+            self.inner.name_remove(ns, name)
+        }
+        fn name_list(
+            &self,
+            ns: NamespaceId,
+            prefix: Option<&str>,
+        ) -> Result<Vec<(String, CompositionId)>, crate::persistent::PersistentStoreError> {
+            self.inner.name_list(ns, prefix)
+        }
+        fn last_applied_seq(
+            &self,
+            shard_id: ShardId,
+        ) -> Result<kiseki_common::ids::SequenceNumber, crate::persistent::PersistentStoreError>
+        {
+            self.inner.last_applied_seq(shard_id)
+        }
+        fn stuck_state(
+            &self,
+            shard_id: ShardId,
+        ) -> Result<
+            Option<(kiseki_common::ids::SequenceNumber, u32)>,
+            crate::persistent::PersistentStoreError,
+        > {
+            self.inner.stuck_state(shard_id)
+        }
+        fn halted(
+            &self,
+            shard_id: ShardId,
+        ) -> Result<bool, crate::persistent::PersistentStoreError> {
+            self.inner.halted(shard_id)
+        }
+        fn halted_any(&self) -> Result<bool, crate::persistent::PersistentStoreError> {
+            self.inner.halted_any()
+        }
+        fn apply_hydration_batch(
+            &self,
+            batch: crate::persistent::HydrationBatch,
+        ) -> Result<(), crate::persistent::PersistentStoreError> {
+            if batch.halted == Some(true)
+                && self.fail_halt.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(std::io::Error::other("injected: halt write fails").into());
+            }
+            self.inner.apply_hydration_batch(batch)
+        }
+    }
+
+    /// #374 item 2: a halt that did not reach storage must not be taken
+    /// as halted. Before, `enter_halt_mode` discarded the write's result
+    /// and set `halted_cache` anyway, so a restart came back un-halted.
+    /// Now the next poll sees the gap again and retries the write.
+    #[tokio::test]
+    async fn a_halt_that_failed_to_persist_is_retried() {
+        let fail_halt = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let store = CompositionStore::with_storage(Box::new(HaltWriteFails {
+            inner: crate::persistent::MemoryStorage::new(),
+            fail_halt: Arc::clone(&fail_halt),
+        }));
+        let base = fresh_store_with_default_ns();
+        for ns in base.list_namespaces() {
+            store.add_namespace(ns);
+        }
+        let store = Arc::new(store);
+        let shard = ShardId(uuid::Uuid::from_u128(1));
+        let comp_id = CompositionId(uuid::Uuid::new_v4());
+        let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
+        let log = GapInjectingLog {
+            deltas: std::sync::Mutex::new(vec![build_delta_at_seq(
+                10,
+                enc_create(comp_id, ns_id, 1024),
+            )]),
+            tip: kiseki_common::ids::SequenceNumber(10),
+            earliest_visible: kiseki_common::ids::SequenceNumber(10),
+            shard_id: shard,
+            tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+        };
+        let mut hydrator = CompositionHydrator::new(Arc::clone(&store), shard);
+
+        assert_eq!(hydrator.poll(&log).await, 0, "a gap applies nothing");
+        assert!(
+            !hydrator.halted(),
+            "the halt never reached storage: the hydrator must not report halted"
+        );
+        assert!(!store.with_storage_locked(|s| s.halted(shard).unwrap()));
+
+        fail_halt.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(hydrator.poll(&log).await, 0, "still a gap: nothing applied");
+        assert!(hydrator.halted(), "the retried halt is durable");
+        assert!(store.with_storage_locked(|s| s.halted(shard).unwrap()));
     }
 
     #[tokio::test]
