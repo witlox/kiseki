@@ -1633,6 +1633,59 @@ mod tests {
         );
     }
 
+    /// I-C2 edge from #343: identical content written by two tenants under
+    /// opt-in global-hash dedup (I-X2). Rows are keyed by (tenant, chunk).
+    /// Tenant B's write of a chunk tenant A already stored is a dedup hit
+    /// on the gateway's node (no `new_chunks`), so it reaches the SM as a
+    /// plain reference to a row B does not have, and is not counted.
+    /// Deleting A's object would then tombstone the chunk B still reads.
+    ///
+    /// **Pins a latent defect.** Production pins `TenantIsolated`
+    /// (`runtime.rs`), where chunk ids cannot collide across tenants, and
+    /// ships no way to opt in. The fix needs a seeded row for B *and* a
+    /// reclaim that checks every tenant's row for a shared chunk; it makes
+    /// this test fail, and it is then inverted.
+    #[test]
+    fn a_second_tenants_dedup_hit_on_another_tenants_chunk_is_not_counted_today() {
+        let mut inner = fresh_inner();
+        let (a, b) = (org(1), org(2));
+        let c = chunk(0xC7);
+        let _ = inner.apply_command(
+            &LogCommand::ChunkAndDelta {
+                tenant_id_bytes: a,
+                operation: 0,
+                hashed_key: [1; 32],
+                chunk_refs: vec![cref(c)],
+                payload: vec![],
+                has_inline_data: false,
+                new_chunks: vec![NewChunkMeta {
+                    chunk_id: c,
+                    placement: vec![1, 2, 3],
+                    original_len: 1024,
+                }],
+                inline_payloads: vec![],
+            },
+            1,
+        );
+        let _ = inner.apply_command(
+            &LogCommand::AppendDelta {
+                tenant_id_bytes: b,
+                operation: 0,
+                hashed_key: [2; 32],
+                chunk_refs: vec![cref(c)],
+                payload: vec![],
+                has_inline_data: false,
+            },
+            2,
+        );
+        let key_b = (OrgId(uuid::Uuid::from_bytes(b)), ChunkId(c));
+        assert_eq!(
+            inner.cluster_chunk_state.get(&key_b).map(|e| e.refcount),
+            None,
+            "pinned: if tenant B now has a row, the cross-tenant edge is fixed: invert this test"
+        );
+    }
+
     /// I-C2 (GH #343): every chunk reference a Create delta adds is
     /// counted, on every apply path. The delete side decrements once per
     /// entry in the composition's chunk list, so the increment must count

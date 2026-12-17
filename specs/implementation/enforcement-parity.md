@@ -6318,3 +6318,121 @@ D26a–f, D27a–d, D28a–c, D29a–d.
 - Checks: `make verify-lean` passed (152 declarations, 0 sorryAx,
   24/24 receipts); `make` passed (2819 + 122). No BDD or Tier 2 run.
 
+
+### Phase 28a step 4: #372 reproduced; D28a owed, now urgent (2026-12-17)
+
+- `57932692`: a single-node shard with `KISEKI_RAFT_SNAPSHOT_LOGS=10`,
+  2,000 appends and a restart over the same data dir fails to start
+  ("Cannot re-apply logs: need logs from index 0, but purged up to
+  T1-N1.999"). Under the default cadence (4,000, with openraft keeping
+  1,000 behind the snapshot) a shard reaches this after ~5,000 entries.
+- `tests/restart_after_purge.rs` pins the refusal (slow tier), so Tier 2
+  stays green; the fix makes it fail and it is then inverted.
+- **D28a** (architect) is owed: persist the shard snapshot, or
+  `SnapshotPolicy::Never` as the keymanager does. No ADR settles it:
+  ADR-030 assumes restarted nodes recover by snapshot transfer, and
+  ADR-040 §D6 is 28b's snapshot work. Reported for the owner as urgent.
+
+### Phase 28a step 5: #371 reproduced; D28b owed (2026-12-17)
+
+- A hydrator unit test reproduces #371 without a cluster. A namespace
+  known only through its `NamespaceCreate` delta is gone after a restart
+  over the same `FjallStorage`, and the hydrator is stuck retrying the
+  next `Create` into it. The test pins the defect.
+- **D28b** (architect, ADR-040 §D11) is still owed. The fix waits on it.
+
+### Phase 28a step 6: the I-C2 edges from #343 (2026-12-17)
+
+- **Cross-tenant: a latent defect, pinned.**
+  - Under opt-in global-hash dedup, tenant B's dedup hit on tenant A's
+    chunk is a reference to a row B lacks, and is not counted. Deleting
+    A's object then tombstones a chunk B reads.
+  - A log-SM unit test pins this.
+  - Production pins `TenantIsolated` (`runtime.rs:2399`) and ships no
+    way to opt in, so the defect cannot be reached today.
+  - The fix needs a seeded row for B and a reclaim that checks every
+    tenant's row. It must land before any opt-in ships.
+  - Found on the way: `InMemoryGateway::new` defaults to `CrossTenant`,
+    against I-X2 as amended by G37. Only tests rely on it.
+- **Overwrite leak: from a code read, not run.** Rebinding a name
+  (`name_insert`) releases nothing, so an overwritten object's chunks
+  keep their references and are never reclaimed. This is a resource
+  leak and does not break a safety clause. A test is still owed.
+- **Revive after `DeleteFragment`: owed as D28d** (architect). A Create
+  that references a tombstoned row revives it, but the row's fragments
+  may already be reclaimed. Two options: refuse the reference (the
+  gateway must then rewrite the chunk), or fence the reclaim on a
+  revival check. No ADR settles it.
+- **Multipart:** it goes through the same Create delta as a single-part
+  object, so the #343 count covers it. #374 item 1's tests cover
+  finalize. No end-to-end refcount test.
+
+### Phase 28a step 7: #335 gate 1 on ADR-051 rev 2 is BLOCK; D28e owed (2026-12-17)
+
+An adversary review read the code against rev 2 and returned **BLOCK**.
+I re-checked findings 1 and 2 myself.
+
+1. Interim Alternative C ("reclaim nothing while any hold exists
+   anywhere") cannot be seen.
+   - Holds live in a per-process `HashMap` (`kiseki-control/src/retention.rs`).
+     They are not replicated and not persisted, so one node's scrub
+     never sees a hold set on another node.
+   - A restart drops them. `SetRetentionHold` acks before any durable
+     commit.
+   - So C fails open, and §4's "its success is true" is false.
+2. `DecrementChunkRefcount` carries only `(tenant, chunk)`
+   (`raft_store.rs:101`), and parked decrements are a bare count. So
+   rev 2 §1's `released_by` needs a command and proto change, and
+   namespace sets in parked entries. The ADR does not say so.
+3. `released_by` would vanish with its row: rows are not in the snapshot
+   (#220), and the scrub reads an absent or unreadable row as orphaned.
+   While any hold is active, absent must mean keep.
+4. Must address in implementation:
+   - The scrub oracle is hard-wired to shard 1 and tenant 1
+     (`runtime.rs`).
+   - An org-scoped hold is stored in the namespace field, so
+     `held(ns)` never matches it.
+   - Hold → shred order is unenforced: `ShredTenantKeys` consults no
+     hold.
+   - A scrub pass checks the hold, then deletes, with no re-check in
+     between (a race).
+5. Note: the scrub's chunk age is process uptime (`scrub.rs`), an I-C2
+   fail-open after 24 h when combined with #220. Not yet reproduced.
+
+**D28e** (architect) is owed:
+- where holds become durable and replicated (a log command, or an
+  ADR-040 store);
+- amendments to ADR-051 §1, §2 and §4 as above.
+
+#335 is not built until then. I-C2b stays UNBUILT.
+
+### Phase 28a step 8, and where 28a stands (2026-12-17)
+
+- Step 8, #360, `063d33c4`: the single-server BDD harness spawns through
+  `install_pdeathsig` + `supervisor::spawn`. I SIGKILLed a running
+  single-node scenario's test process, and its server exited with it.
+- 28a's exit is **not met**:
+  - fixed: #344, #374 items 1–4 and 6, #373 items 1, 2 and 4, #360;
+  - reproduced and pinned, fix owed on a decision: #372 (D28a),
+    #371 (D28b);
+  - I-C2 edges recorded: cross-tenant latent and pinned, overwrite leak
+    from a code read, revive owing D28d;
+  - I-C2b blocked on D28e (gate 1 BLOCK).
+- Still open: #373 items 3 and 5; #374 items 5 and 7.
+- Owed decisions from 28a: D28a (urgent: a shard cannot restart after
+  ~5,000 entries), D28b, D28d, D28e.
+- Next by the plan order: 29 step 1 (#339 remainder).
+
+### Tier 2 on #381 found a scrub defect hidden since Phase 16e (2026-12-17)
+
+- Tier 2 failed 1 of 395 scenarios: a 3-node `RepairChunk` returned
+  `repair_errors=1` for a chunk every node held. #374 item 6 surfaced
+  it by ending the "repaired == 0 means healthy" misreport.
+- Two causes, both fixed in `8ac63379`, each with a test red first:
+  - `UnderReplicationScrub::run_ec` treated a `Replication` strategy
+    as EC. The runtime always sets a strategy, so below the EC
+    threshold every scrub probed replicas as EC fragments. Healthy
+    chunks read as one copy, and the periodic scrub's "repairs" failed.
+  - `FabricAvailabilityOracle` never probed the local node.
+- Locally after the fix: the repair, scrub and `RepairChunk`
+  scenarios pass (6, 2, 4); `make` passes.
