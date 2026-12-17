@@ -867,6 +867,76 @@ private theorem watermark_admits_proof :
   rw [hEq] at hC ⊢
   exact hC.1
 
+/-! ## 7. `chunk_tombstones` (`I-C2`, `body_6`) -/
+
+private noncomputable def tombArgs : List SymVal := [.scalar (.var 0 .i64 false)]
+
+private noncomputable def treeTomb : SymPathTree :=
+  match symProgExecTree (entryProgForBody Captured.program 6) [] 32
+      (symProgEntry 6 Captured.body_6 tombArgs) with
+  | some t => t
+  | none => .ret (.conc .unit) []
+
+private theorem chunk_tombstones_proof :
+    (∀ args : List Val, ValidEntryArgs Captured.body_6 args →
+      WellFormed (entryProgForBody Captured.program 6) { args := args }) ∧
+    Spec.ChunkTombstoneContract Captured.program := by
+  have hCore : ∀ (args : List Val),
+      ValidEntryArgs Captured.body_6 args →
+      match args with
+      | [.scalar sRc] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody Captured.program 6
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ tomb : Bool,
+          Spec.SatisfiesIC2Tombstone sRc.bits.toNat tomb ∧
+          Behavior ep q (.returned ⟨.bool tomb, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.bool tomb, ⟨[]⟩⟩)
+      | _ => False := by
+    intro args hMatch
+    let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hMatch
+    have hr1 : r0 = [] := checkArgsMatch_nil_iff.mp hm0
+    let ⟨b0, hv0, hTr0⟩ := checkVal_int_iff.mp hc0
+    have hArgsEq : args = [.scalar ⟨.i64, false, b0⟩] := by rw [hr0, hr1, hv0]
+    rw [hArgsEq] at hMatch ⊢
+    dsimp only
+    have hM0 := toNat_lt_modulus_of_trunc hTr0
+    let env : SymEnv := fun _ => .scalar ⟨.i64, false, b0⟩
+    have hEv0 := symScalar_var_eval env 0 .i64 b0 rfl hTr0
+    have hMap : tombArgs.map (SymVal.eval env) = [.scalar ⟨.i64, false, b0⟩] := by
+      dsimp only [tombArgs, List.map]
+      rw [symVal_var_eval env 0 .i64 b0 rfl hTr0]
+    have hVE : ValidEntryArgs Captured.body_6 (tombArgs.map (SymVal.eval env)) := by
+      rw [hMap]; exact hMatch
+    let tomb : Bool := decide (b0.toNat = 0)
+    have hHolds : SymTreeHolds (entryProgForBody Captured.program 6) env
+        (fun v => v = .bool tomb) treeTomb := by
+      dsimp only [treeTomb, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
+      have hL1 : (BitVec.ofNat 128 0).toNat < intWidthModulus .i64 := by decide
+      have hBv1 : (BitVec.ofNat 128 0).toNat = 0 := rfl
+      have hTr1_8 : truncateBitsComp .i64 (BitVec.ofNat 128 0) = BitVec.ofNat 128 0 := rfl
+      have hEq1 := symBool_cmp_eq_uint hEv0 (symScalar_lit_eval_uint env .i64 _ hL1) hM0 hL1
+      refine ⟨rfl, ?_⟩
+      dsimp only [SymVal.eval]
+      rw [hTr1_8, hEq1, hBv1]
+    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 6)
+      (cuts := []) (fuel := 32) rfl rfl env hVE (t := treeTomb) rfl hHolds
+    dsimp only at hRes
+    rw [hMap] at hRes
+    have hSat : Spec.SatisfiesIC2Tombstone b0.toNat tomb := by
+      dsimp only [Spec.SatisfiesIC2Tombstone, tomb]
+      exact ⟨of_decide_eq_true, decide_eq_true⟩
+    exact ⟨hRes.1, hRes.2.2.1, tomb, hSat, hRes.2.1, hRes.2.2.2 _ rfl⟩
+  refine ⟨?_, ⟨6, Captured.body_6, rfl, by decide, hCore⟩⟩
+  intro args hV
+  let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
+  have hr1 : r0 = [] := checkArgsMatch_nil_iff.mp hm0
+  let ⟨b0, hv0, _⟩ := checkVal_int_iff.mp hc0
+  have hEq : args = [.scalar ⟨.i64, false, b0⟩] := by rw [hr0, hr1, hv0]
+  have hC := hCore args hV
+  rw [hEq] at hC ⊢
+  exact hC.1
+
 public theorem verify : Expected.claim := by
   have hA := shard_accepts_proof
   have hB := shard_busy_proof
@@ -874,7 +944,8 @@ public theorem verify : Expected.claim := by
   have hS := consumer_stalled_proof
   have hQ := intent_quorum_proof
   have hW := watermark_admits_proof
-  refine ⟨rfl, rfl, rfl, rfl, rfl, by decide, ?_, ⟨hA.2, hB.2, hG.2, hS.2, hQ.2, hW.2⟩⟩
+  have hT := chunk_tombstones_proof
+  refine ⟨rfl, rfl, rfl, rfl, rfl, by decide, ?_, ⟨hA.2, hB.2, hG.2, hS.2, hQ.2, hW.2, hT.2⟩⟩
   intro defId body hFound
   cases defId with
   | zero =>
@@ -905,6 +976,11 @@ public theorem verify : Expected.claim := by
             | zero =>
               have hEq : Captured.body_5 = body := Option.some.inj hFound
               subst hEq; exact ⟨hFound, by decide, fun args hV _ => hW.1 args hV⟩
-            | succ _ => cases hFound
+            | succ d6 =>
+              cases d6 with
+              | zero =>
+                have hEq : Captured.body_6 = body := Option.some.inj hFound
+                subst hEq; exact ⟨hFound, by decide, fun args hV _ => hT.1 args hV⟩
+              | succ _ => cases hFound
 
 end Proof

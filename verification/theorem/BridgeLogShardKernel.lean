@@ -43,6 +43,17 @@
   and is recorded in the obligation row. Replace the kernel predicate by
   `True` and the induction fails.
 
+  **`I-C2` (Phase 25), `bridge_I_C2_kernel`.** A chunk is reclaimed only
+  after its cluster row is tombstoned or absent: the gateway deletes on the
+  decrement's tombstone signal, the orphan scrub only rows that are absent
+  or tombstoned and older than its TTL. Tombstoning is
+  `chunk_tombstones(refcount)` at both state-machine sites (decrement and
+  birth with parked decrements). `DropByTombstone` states the caller: every
+  drop follows a kernel tombstone over a refcount that is positive while a
+  current state or pending intent references the chunk. Its refcount half
+  is #343's fix plus, for the scrub's absent-row case, the TTL covering
+  the intent window (timing, recorded in the row, not a kernel fact).
+
   The predicates are restated byte-identical under `kernel-bridge-sync`
   markers. The view-pin ones are imported from `BridgeViewPinKernel`.
 -/
@@ -63,6 +74,10 @@ def SatisfiesICS1IntentQuorum (durable minAcks voters : Nat) (met : Bool) : Prop
 -- kernel-bridge-sync: inplace_log_shard_kernel SatisfiesIX3Admits
 def SatisfiesIX3Admits (candidate current voterPos : Nat) (admits : Bool) : Prop :=
   admits = true ↔ (current < candidate ∧ candidate ≤ voterPos)
+
+-- kernel-bridge-sync: inplace_log_shard_kernel SatisfiesIC2Tombstone
+def SatisfiesIC2Tombstone (refcount : Nat) (tomb : Bool) : Prop :=
+  tomb = true ↔ refcount = 0
 
 -- kernel-bridge-sync: inplace_log_shard_kernel SatisfiesIL4AndIA4
 def SatisfiesIL4AndIA4 (seq wmNfs wmS3 wmAudit : Nat) (eligible : Bool) : Prop :=
@@ -251,5 +266,23 @@ theorem bridge_I_X3 (E : Exec) (voters : ShardId → List Nat)
         ((E.sys t).shards s).cstore = ((E.sys t).shards s).kappa) :
     I_X3 E :=
   fun t s hu => hstore t s hu (boundary_below_voters E voters pos h0 hmono hstep t s)
+
+/-! ## `I-C2`: a referenced chunk is never released -/
+
+/-- How production drops a chunk: only after the kernel tombstoned its row,
+    over a refcount that is positive while the chunk is referenced. -/
+def DropByTombstone (E : Exec) : Prop :=
+  ∀ t c, (E.sys t).durable c = true → (E.sys (t + 1)).durable c = false →
+    ∃ rc, SatisfiesIC2Tombstone rc true ∧
+      (((E.sys t).refsCurrent c ∨ (E.sys t).refsIntent c) → 0 < rc)
+
+/-- **`I-C2`** from the tombstone kernel. -/
+theorem bridge_I_C2_kernel (E : Exec) (h : DropByTombstone E) : I_C2 E := by
+  intro t c hd hd'
+  obtain ⟨rc, hk, hrc⟩ := h t c hd hd'
+  have h0 : rc = 0 := hk.mp rfl
+  refine ⟨fun hr => ?_, fun hi => ?_⟩
+  · have := hrc (Or.inl hr); rw [h0] at this; exact Nat.lt_irrefl 0 this
+  · have := hrc (Or.inr hi); rw [h0] at this; exact Nat.lt_irrefl 0 this
 
 end Kiseki.Theorem.BridgeLogShardKernel

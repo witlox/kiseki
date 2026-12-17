@@ -86,6 +86,7 @@ import BridgeCrushPlacementKernel
 #print axioms Kiseki.Theorem.BridgeLogShardKernel.bridge_I_CS1_kernel
 #print axioms Kiseki.Theorem.BridgeCrushPlacementKernel.bridge_I_L5
 #print axioms Kiseki.Theorem.BridgeLogShardKernel.bridge_I_X3
+#print axioms Kiseki.Theorem.BridgeLogShardKernel.bridge_I_C2_kernel
 
 -- Phase 23c bridges: the two modules Phase 23b left waiting for (N).
 #print axioms Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_K1
