@@ -74,3 +74,12 @@ pub const fn watermark_admits(candidate: u64, current: u64, voter_pos: u64) -> b
         candidate <= voter_pos
     }
 }
+
+/// `I-C2`: Whether a chunk's cluster row is tombstoned (released for
+/// reclaim): exactly when its refcount is `0`. A chunk any composition or
+/// pending intent references has a positive refcount, so it is never
+/// released.
+#[must_use]
+pub const fn chunk_tombstones(refcount: u64) -> bool {
+    refcount == 0
+}

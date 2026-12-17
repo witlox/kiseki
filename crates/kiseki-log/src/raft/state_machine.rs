@@ -753,7 +753,7 @@ impl ShardSmInner {
             let seeded = references.remove(&nc.chunk_id).unwrap_or(1).max(1);
             let parked = self.pending_chunk_decrements.remove(&key).unwrap_or(0);
             let refcount = seeded.saturating_sub(parked);
-            let tombstoned = refcount == 0;
+            let tombstoned = crate::shard_kernel::chunk_tombstones(refcount);
             if tombstoned {
                 tracing::info!(
                     shard = %self.shard_id.0,
@@ -1115,7 +1115,7 @@ impl ShardSmInner {
                 if let Some(entry) = self.cluster_chunk_state.get_mut(&key) {
                     let was_tombstoned = entry.tombstoned;
                     entry.refcount = entry.refcount.saturating_sub(1);
-                    if entry.refcount == 0 && !was_tombstoned {
+                    if !was_tombstoned && crate::shard_kernel::chunk_tombstones(entry.refcount) {
                         entry.tombstoned = true;
                         tombstoned_now = true;
                     }
