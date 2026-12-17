@@ -180,8 +180,9 @@ def I_A1 (E : Exec) : Prop :=
 
 /-- **I-A2**: Tenant audit export: filtered to tenant's events + relevant system events. Delivered on tenant VLAN. Coherent enough for independent compliance demonstration. -/
 def I_A2 (E : Exec) : Prop :=
-  ∀ ten (recs : List Record) r, r ∈ recs → r.tenant = ten →
-    r ∈ E.cfg.tenantExport ten recs
+  (∀ ten (recs : List Record) r, r ∈ recs → r.tenant = ten →
+    r ∈ E.cfg.tenantExport ten recs) ∧
+  (∀ ten (recs : List Record) r, r ∈ E.cfg.tenantExport ten recs → r.tenant = ten)
 
 /-- **I-NG7**: Every native data-plane operation produces an audit event identical in shape to the existing S3 / NFS / FUSE audit events when it reaches the gateway dispatch path (auto-fires through `GatewayOps`); operations rejected at the proto-handler boundary (e.g., I-NG1 SAN/payload mismatch, I-NG6c missing dual-flag, I-NG11 stream cap exceeded, I-NG12 fenced write, I-NG14 lease-against-draining-node, etc.) emit a *security-failure* audit event via an explicit emit hook at the proto-handler boundary so no native op — accepted or rejected — escapes the audit pipeline. The `principal` field carries the cert SAN URI in canonical form; the `tenant_id`, `namespace_id`, and `workflow_ref` fields carry the validated request payload values (workflow_ref defaults to the literal `unattributed` when absent and tenant policy permits). -/
 def I_NG7 (E : Exec) : Prop :=

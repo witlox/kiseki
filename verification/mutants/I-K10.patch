@@ -1,16 +1,15 @@
 diff --git a/crates/kiseki-crypto/src/chunk_id.rs b/crates/kiseki-crypto/src/chunk_id.rs
-index c527a59b..f4e8c4aa 100644
+index e7f7589..3ef6ab8 100644
 --- a/crates/kiseki-crypto/src/chunk_id.rs
 +++ b/crates/kiseki-crypto/src/chunk_id.rs
-@@ -129,8 +129,9 @@ pub fn derive_chunk_id(
-                     "tenant HMAC key required for TenantIsolated dedup".into(),
-                 )
-             })?;
--            let derived = derive_blake3_tenant_key(key_bytes);
--            let hash = blake3::keyed_hash(&derived, plaintext);
-+            // MUTANT (I-K10): the tenant key is ignored; the id is the plain hash.
-+            let _ = derive_blake3_tenant_key(key_bytes);
-+            let hash = blake3::hash(plaintext);
-             Ok(ChunkId(*hash.as_bytes()))
-         }
-         (ChunkHash::Sha256, DedupPolicy::CrossTenant) => {
+@@ -119,7 +119,9 @@ pub fn derive_chunk_id(
+         ));
+     }
+     // The ID form is the verified kernel's decision (I-K10, Phase 25).
+-    let keyed = crate::key_epoch_dedup_kernel::chunk_id_keyed(policy_code);
++    // MUTANT (I-K10): the kernel's decision is ignored; every id is the plain hash.
++    let _ = crate::key_epoch_dedup_kernel::chunk_id_keyed(policy_code);
++    let keyed = false;
+     match (chunk_hash_algorithm(), keyed) {
+         (ChunkHash::Blake3, false) => {
+             let hash = blake3::hash(plaintext);

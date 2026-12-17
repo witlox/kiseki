@@ -5,10 +5,11 @@
   The unit's README row claimed `I-A1`..`I-A5`. `I-A4` and `I-A5` are not
   safety lemmas of the theorem. The three that are:
   - `I-A2`: **bridged, conditionally** (`bridge_I_A2`). If the tenant
-    export is the filter the kernel decides, and every record reaching it
-    carries a tenant, the export is complete. Injectivity of the tenant
-    encoding also gives the converse, no cross-tenant record
-    (`export_no_cross_tenant`), which `I_A2` does not state.
+    export is the filter the kernel decides, every record reaching it
+    carries a tenant, and the tenant encoding is injective, the export is
+    complete and holds no other tenant's record. `I_A2` states both
+    halves since Phase 25 (G40c); `export_no_cross_tenant` is the second
+    half on its own.
   - `I-A1`: **one conjunct bridged** (`bridge_I_A1_append_only`). `I_A1`
     is "append-only" ∧ "quorum-durable". The kernel's `next_audit_sequence`
     supports the first, through a sequence-keyed store, and only below
@@ -20,11 +21,12 @@
     admin view shows, by tenancy. A tenantless event can still carry a
     plaintext, and a tenant event need not.
 
-  **Finding, not settled here.** `I-A2`'s row says the export holds the
-  tenant's events "+ relevant system events". The kernel excludes every
-  tenantless event (`hasTenant = false → inc = false`). `I_A2` states only
-  completeness for the tenant's own records, so the bridge holds, but the
-  row's second half is neither stated in Lean nor done by the kernel.
+  **G40c, resolved in Phase 25.** `I-A2`'s row says the export holds the
+  tenant's events "+ relevant system events"; `invariants.md` defines the
+  relevant ones as E_sec (2026-12-15). Every model record carries the
+  tenant it concerns, so `I_A2` now states completeness and isolation.
+  The kernel excludes every tenantless event (`hasTenant = false → inc =
+  false`); production's tenantless system events are outside this map.
 
   The kernel predicates are restated, byte-identical, under
   `kernel-bridge-sync` markers (see `BridgeViewPinKernel.lean`).
@@ -115,16 +117,20 @@ theorem bridge_I_A1_append_only (E : Exec)
       model gives every record a tenant; production's tenantless system
       events are outside this map. -/
 theorem bridge_I_A2 (E : Exec) (enc : TenantId → Nat × Nat)
+    (henc : ∀ a b, enc a = enc b → a = b)
     (inc : Record → TenantId → Bool)
     (hk : ∀ r ten, SatisfiesIA2Export true (enc r.tenant).1 (enc r.tenant).2
       (enc ten).1 (enc ten).2 (inc r ten))
     (hX : ∀ ten recs, E.cfg.tenantExport ten recs = recs.filter (fun r => inc r ten)) :
     I_A2 E := by
-  intro ten recs r hr ht
-  rw [hX, List.mem_filter]
-  refine ⟨hr, ?_⟩
-  subst ht
-  exact (hk r r.tenant).2.mpr ⟨rfl, rfl, rfl⟩
+  refine ⟨fun ten recs r hr ht => ?_, fun ten recs r hr => ?_⟩
+  · rw [hX, List.mem_filter]
+    refine ⟨hr, ?_⟩
+    subst ht
+    exact (hk r r.tenant).2.mpr ⟨rfl, rfl, rfl⟩
+  · rw [hX, List.mem_filter] at hr
+    obtain ⟨_, hhi, hlo⟩ := (hk r ten).2.mp hr.2
+    exact henc _ _ (Prod.ext hhi hlo)
 
 /-- The converse, which `I_A2` does not state: with an injective encoding,
     the export holds no other tenant's record. -/

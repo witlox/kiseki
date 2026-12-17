@@ -85,8 +85,9 @@ LEMMAS = [
     ((E.sys (t + 1)).shards s).transferable = true"""),
     ("I-A1", "I_A1", """∀ t, (E.sys t).audit <+: (E.sys (t + 1)).audit ∧
     E.cfg.maj .audit ≤ (E.sys t).copies .audit"""),
-    ("I-A2", "I_A2", """∀ ten (recs : List Record) r, r ∈ recs → r.tenant = ten →
-    r ∈ E.cfg.tenantExport ten recs"""),
+    ("I-A2", "I_A2", """(∀ ten (recs : List Record) r, r ∈ recs → r.tenant = ten →
+    r ∈ E.cfg.tenantExport ten recs) ∧
+  (∀ ten (recs : List Record) r, r ∈ E.cfg.tenantExport ten recs → r.tenant = ten)"""),
     ("I-NG7", "I_NG7", """Recorded E .dataPlane"""),
     ("I-NG23", "I_NG23", """Recorded E .lease"""),
     ("I-A6", "I_A6", """Recorded E .tuning"""),
