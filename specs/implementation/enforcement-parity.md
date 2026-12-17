@@ -6366,3 +6366,42 @@ D26a–f, D27a–d, D28a–c, D29a–d.
 - **Multipart:** it goes through the same Create delta as a single-part
   object, so the #343 count covers it. #374 item 1's tests cover
   finalize. No end-to-end refcount test.
+
+### Phase 28a step 7: #335 gate 1 on ADR-051 rev 2 is BLOCK; D28e owed (2026-12-17)
+
+An adversary review read the code against rev 2 and returned **BLOCK**.
+I re-checked findings 1 and 2 myself.
+
+1. Interim Alternative C ("reclaim nothing while any hold exists
+   anywhere") cannot be seen.
+   - Holds live in a per-process `HashMap` (`kiseki-control/src/retention.rs`).
+     They are not replicated and not persisted, so one node's scrub
+     never sees a hold set on another node.
+   - A restart drops them. `SetRetentionHold` acks before any durable
+     commit.
+   - So C fails open, and §4's "its success is true" is false.
+2. `DecrementChunkRefcount` carries only `(tenant, chunk)`
+   (`raft_store.rs:101`), and parked decrements are a bare count. So
+   rev 2 §1's `released_by` needs a command and proto change, and
+   namespace sets in parked entries. The ADR does not say so.
+3. `released_by` would vanish with its row: rows are not in the snapshot
+   (#220), and the scrub reads an absent or unreadable row as orphaned.
+   While any hold is active, absent must mean keep.
+4. Must address in implementation:
+   - The scrub oracle is hard-wired to shard 1 and tenant 1
+     (`runtime.rs`).
+   - An org-scoped hold is stored in the namespace field, so
+     `held(ns)` never matches it.
+   - Hold → shred order is unenforced: `ShredTenantKeys` consults no
+     hold.
+   - A scrub pass checks the hold, then deletes, with no re-check in
+     between (a race).
+5. Note: the scrub's chunk age is process uptime (`scrub.rs`), an I-C2
+   fail-open after 24 h when combined with #220. Not yet reproduced.
+
+**D28e** (architect) is owed:
+- where holds become durable and replicated (a log command, or an
+  ADR-040 store);
+- amendments to ADR-051 §1, §2 and §4 as above.
+
+#335 is not built until then. I-C2b stays UNBUILT.
