@@ -49,6 +49,50 @@ pub fn role_cert(signer: &TestCa, id: &str, role: Option<&str>) -> (String, Stri
     (cert.pem(), key.serialize_pem())
 }
 
+/// As [`role_cert`], with a fixed serial number, for revocation tests.
+pub fn role_cert_with_serial(
+    signer: &TestCa,
+    id: &str,
+    role: &str,
+    serial: u64,
+) -> (String, String) {
+    let mut params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+    params.serial_number = Some(rcgen::SerialNumber::from(serial));
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, id);
+    params
+        .subject_alt_names
+        .push(rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap()));
+    params.subject_alt_names.push(rcgen::SanType::URI(
+        format!("spiffe://cluster/{role}/{id}").try_into().unwrap(),
+    ));
+    let key = KeyPair::generate().unwrap();
+    let cert = params.signed_by(&key, &signer.issuer).unwrap();
+    (cert.pem(), key.serialize_pem())
+}
+
+/// A CRL signed by `signer` revoking `serials`, as PEM.
+pub fn crl_pem(signer: &TestCa, serials: &[u64]) -> String {
+    let params = rcgen::CertificateRevocationListParams {
+        this_update: rcgen::date_time_ymd(2026, 1, 1),
+        next_update: rcgen::date_time_ymd(2099, 1, 1),
+        crl_number: rcgen::SerialNumber::from(1u64),
+        issuing_distribution_point: None,
+        revoked_certs: serials
+            .iter()
+            .map(|s| rcgen::RevokedCertParams {
+                serial_number: rcgen::SerialNumber::from(*s),
+                revocation_time: rcgen::date_time_ymd(2026, 1, 2),
+                reason_code: Some(rcgen::RevocationReason::KeyCompromise),
+                invalidity_date: None,
+            })
+            .collect(),
+        key_identifier_method: rcgen::KeyIdMethod::Sha256,
+    };
+    params.signed_by(&signer.issuer).unwrap().pem().unwrap()
+}
+
 /// A keyserver member's certificate.
 pub fn member_cert(signer: &TestCa, id: &str) -> (String, String) {
     role_cert(signer, id, Some(ROLE_KEYSERVER))

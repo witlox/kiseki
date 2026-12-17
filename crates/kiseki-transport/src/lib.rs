@@ -18,6 +18,7 @@
 
 pub mod config;
 pub mod error;
+pub mod grpc_tls;
 pub mod health;
 pub mod metrics;
 /// ADR-042 native gateway data-service binding selector +

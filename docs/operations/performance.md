@@ -46,7 +46,8 @@ cargo build --release --features kiseki-transport/verbs
 
 **What the FUSE client does today:** `kiseki-client mount` with a
 `kiseki://host:9103` endpoint (or `--seeds`) dials the native
-TCP-framed protocol in plaintext; an `http(s)://host:9000` endpoint
+TCP-framed protocol in plaintext, so it reaches only a cluster without
+TLS (with TLS configured the listener requires mTLS); an `http(s)://host:9000` endpoint
 uses the S3 listener. Automatic selection of CXI or verbs by the client
 was not verified for this page. There is no transport override
 variable — `KISEKI_TRANSPORT` is not read.

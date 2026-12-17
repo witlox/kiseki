@@ -367,9 +367,9 @@ Before starting a production cluster, verify the following:
 - [ ] Cluster CA certificate generated and distributed to all nodes
 - [ ] Per-node server certificate signed by Cluster CA
 - [ ] Per-tenant client certificates signed by Cluster CA
-- [ ] Revocation plan that does not rely on `KISEKI_CRL_PATH` alone (the
-      advisory stream has no TLS, and the keyserver's gRPC listener does
-      not check it — see [Configuration](configuration.md#tls--mtls))
+- [ ] Revocation plan: `KISEKI_CRL_PATH` set on every node and keyserver,
+      and a restart after each CRL update (the CRL is read at start-up only
+      — see [Configuration](configuration.md#tls--mtls))
 - [ ] Certificate SANs include all node hostnames and IP addresses
 - [ ] All certificates use ECDSA P-256 or RSA 2048+ keys
 

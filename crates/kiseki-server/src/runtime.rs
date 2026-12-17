@@ -3880,11 +3880,12 @@ pub async fn run_main(
                     Some(kiseki_gateway::native::tcp_framed::TcpFramedListener::new(
                         addr_str.clone(),
                         std::sync::Arc::clone(&native_server),
-                        // TLS wiring deferred to a follow-up slice —
-                        // listener accepts the same
-                        // `Arc<rustls::ServerConfig>` shape the gRPC
-                        // binding uses; for now plaintext in dev mode.
-                        None,
+                        // Same verifier (CA + CRL) as every other
+                        // listener (I-Auth1, GH #339). Before, this was
+                        // `None`, so with TLS configured the listener
+                        // refused to start at all.
+                        listener_tls(cfg.tls.as_ref())
+                            .map_err(|e| format!("native TCP-framed listener: {e}"))?,
                         /* allow_plaintext = */ cfg.tls.is_none(),
                     ));
                 tracing::info!(
@@ -3923,7 +3924,7 @@ pub async fn run_main(
                 .map_err(|e| format!("data-path gRPC bind {}: {e}", cfg.data_addr))?;
             router
                 .serve_with_incoming_shutdown(
-                    crate::grpc_tls::incoming(listener, &sc, "data-path"),
+                    kiseki_transport::grpc_tls::incoming(listener, &sc, "data-path"),
                     shutdown,
                 )
                 .await?;
@@ -3963,10 +3964,18 @@ pub async fn run_advisory(
         budget,
     )));
 
-    // Start TCP advisory stream server alongside gRPC.
+    // Start TCP advisory stream server alongside gRPC. It terminates TLS
+    // with the same verifier (CA + CRL) as every other listener; a
+    // config that cannot be built stops the node (I-Auth1, GH #339).
+    let stream_tls =
+        listener_tls(tls_files).map_err(|e| format!("advisory TCP stream listener: {e}"))?;
     tokio::spawn(async move {
-        if let Err(e) =
-            kiseki_advisory::stream::run_advisory_stream_server(stream_addr, stream_budget).await
+        if let Err(e) = kiseki_advisory::stream::run_advisory_stream_server(
+            stream_addr,
+            stream_budget,
+            stream_tls,
+        )
+        .await
         {
             tracing::error!(error = %e, "advisory TCP stream server error");
         }
@@ -4013,7 +4022,7 @@ pub async fn run_advisory(
                 .map_err(|e| format!("advisory gRPC bind {addr}: {e}"))?;
             router
                 .serve_with_incoming_shutdown(
-                    crate::grpc_tls::incoming(listener, &sc, "advisory"),
+                    kiseki_transport::grpc_tls::incoming(listener, &sc, "advisory"),
                     shutdown,
                 )
                 .await?;

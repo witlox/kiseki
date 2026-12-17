@@ -792,6 +792,14 @@ async fn auth1_probe(w: &KisekiWorld, listener: &str, which: &str) -> Result<Str
         "S3" => (ports.s3_http, false),
         "data-path gRPC" => (ports.grpc_data, true),
         "advisory gRPC" => (ports.grpc_advisory, true),
+        "advisory stream" | "native TCP-framed" => {
+            let port = if listener == "advisory stream" {
+                ports.advisory_stream
+            } else {
+                ports.native_tcp
+            };
+            return framed_probe(&config, port, listener == "advisory stream").await;
+        }
         other => panic!("unknown listener {other}"),
     };
     if http2 {
@@ -847,8 +855,60 @@ async fn auth1_probe(w: &KisekiWorld, listener: &str, which: &str) -> Result<Str
     }
 }
 
+/// The two length-framed listeners. The advisory stream answers a
+/// heartbeat with an ack frame, so an answer is the accepted case. The
+/// native TCP-framed listener waits for the client's first frame, so an
+/// open session after 2 s is the accepted case; a refused certificate
+/// surfaces on the first read under TLS 1.3.
+async fn framed_probe(
+    config: &rustls::ClientConfig,
+    port: u16,
+    heartbeat: bool,
+) -> Result<String, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .map_err(|e| format!("connect: {e}"))?;
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config.clone()));
+    let name = rustls::pki_types::ServerName::try_from("localhost").expect("server name");
+    let mut tls = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        connector.connect(name, tcp),
+    )
+    .await
+    .map_err(|_| "handshake timed out".to_owned())?
+    .map_err(|e| format!("handshake: {e}"))?;
+    if heartbeat {
+        let hint = br#"{"type":"heartbeat"}"#;
+        let len = u32::try_from(hint.len()).expect("small").to_be_bytes();
+        tls.write_all(&len)
+            .await
+            .map_err(|e| format!("write: {e}"))?;
+        tls.write_all(hint)
+            .await
+            .map_err(|e| format!("write: {e}"))?;
+        let mut len = [0u8; 4];
+        tokio::time::timeout(std::time::Duration::from_secs(5), tls.read_exact(&mut len))
+            .await
+            .map_err(|_| "read timed out".to_owned())?
+            .map_err(|e| format!("read: {e}"))?;
+        let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+        tls.read_exact(&mut body)
+            .await
+            .map_err(|e| format!("read: {e}"))?;
+        return Ok(String::from_utf8_lossy(&body).into_owned());
+    }
+    let mut byte = [0u8; 1];
+    match tokio::time::timeout(std::time::Duration::from_secs(2), tls.read(&mut byte)).await {
+        Err(_) => Ok("session open".to_owned()),
+        Ok(Ok(0)) => Err("closed by the server".to_owned()),
+        Ok(Ok(_)) => Ok("server sent a frame".to_owned()),
+        Ok(Err(e)) => Err(format!("read: {e}")),
+    }
+}
+
 #[then(
-    regex = r"^an? (S3|data-path gRPC|advisory gRPC) request over TLS with the revoked certificate is refused$"
+    regex = r"^an? (S3|data-path gRPC|advisory gRPC|advisory stream|native TCP-framed) request over TLS with the revoked certificate is refused$"
 )]
 async fn then_revoked_cert_refused(w: &mut KisekiWorld, listener: String) {
     let r = auth1_probe(w, &listener, "revoked").await;
@@ -860,7 +920,7 @@ async fn then_revoked_cert_refused(w: &mut KisekiWorld, listener: String) {
 }
 
 #[then(
-    regex = r"^an? (S3|data-path gRPC|advisory gRPC) request over TLS with an unrevoked certificate is answered$"
+    regex = r"^an? (S3|data-path gRPC|advisory gRPC|advisory stream|native TCP-framed) request over TLS with an unrevoked certificate is answered$"
 )]
 async fn then_valid_cert_answered(w: &mut KisekiWorld, listener: String) {
     let r = auth1_probe(w, &listener, "valid").await;
