@@ -47,7 +47,7 @@ fn views_and_watermarks_survive_reopen() {
         let mut store = ViewStore::with_storage(Box::new(storage));
         store.create_view(descriptor.clone()).expect("create_view");
         store
-            .advance_watermark(view_id, SequenceNumber(42), 1_700_000_000_000)
+            .advance_watermark(view_id, SequenceNumber(42), Some(1_700_000_000_000))
             .expect("advance_watermark");
         // Confirm in-process state is what we expect before the drop.
         let view = store.get_view(view_id).expect("get_view pre-drop");

@@ -6474,6 +6474,36 @@ I re-checked findings 1 and 2 myself.
     binary tests (8).
   - Tier 2 has not run yet.
 
+### Phase 27 prep: two survey findings fixed (2026-12-17)
+
+Re-checked before anything that waits on D27a. Both are defects under
+either D27a option.
+
+- **I-V2.** The stream processor's multi-shard minimum kept the first
+  shard's position, and an unreadable shard was skipped. A view could
+  advance past the slower shard.
+  - Fixed: positions now fold with `min`, and a failed read holds the
+    view where it is.
+  - Latent in production, where the one view has one source shard.
+- **I-CS2.** Every watermark advance stamped `last_advanced_ms = now`,
+  even a 1,000-delta window that stopped short of the tip.
+  `bridge_I_CS2`'s `hserve` assumes the stamp marks a moment when the
+  view had caught up.
+  - Fixed: `ViewOps::advance_watermark` takes
+    `caught_up_at_ms: Option<u64>`, and the processor stamps only when
+    every source shard was read to its tip.
+  - Unchanged: an idle view that has caught up is not re-stamped, so a
+    BoundedStaleness view on a quiet shard goes stale. Left to D27b.
+- Each fix has a test that failed against the old behaviour.
+- Rows stay UNBUILT pending D27a and D27b.
+- Checks:
+  - `make` passed (2821 + 124);
+  - the view and staleness scenarios passed locally (6 and 2).
+  - Tier 2 has not run yet.
+- Not re-checked yet, from the survey: `MemGateway::read` gating on every
+  view, the only view tracking the bootstrap shard, and
+  `last_written_seq`. All three depend on what D27a decides the view is.
+
 ### Phase 29 step 2: I-A6 WIRED; StorageAdmin authorization (2026-12-17)
 
 - I-A6 needs the admin's identity. ADR-025 is where that identity comes
