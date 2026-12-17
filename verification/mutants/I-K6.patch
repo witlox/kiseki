@@ -1,17 +1,14 @@
-diff --git a/crates/kiseki-server/src/master_key.rs b/crates/kiseki-server/src/master_key.rs
-index be562d41..3b3146f0 100644
---- a/crates/kiseki-server/src/master_key.rs
-+++ b/crates/kiseki-server/src/master_key.rs
-@@ -140,7 +140,11 @@ pub fn boot_wait_from_env() -> Duration {
- async fn try_once(source: &MasterKeySource) -> Result<Option<MasterKeyRing>, String> {
-     match source {
-         MasterKeySource::Keyserver(cfg) => {
--            let update = fetch_master_key_epochs(cfg, &[]).await?;
-+            let mut update = fetch_master_key_epochs(cfg, &[]).await?;
-+            // MUTANT (I-K6): boot keeps only the current epoch, as before #358.
-+            let current = update.current;
-+            update.fetched.retain(|k| k.epoch == current);
-+            update.retained = vec![current];
-             advance(None, update).map(Some)
-         }
-         MasterKeySource::DevInsecure => Ok(Some(MasterKeyRing::single(SystemMasterKey::new(
+diff --git a/crates/kiseki-gateway/src/master_keys.rs b/crates/kiseki-gateway/src/master_keys.rs
+index 5bf4ba7..dae7cfd 100644
+--- a/crates/kiseki-gateway/src/master_keys.rs
++++ b/crates/kiseki-gateway/src/master_keys.rs
+@@ -68,7 +68,8 @@ impl MasterKeyRing {
+             kiseki_crypto::key_epoch_dedup_kernel::master_epoch_kept(
+                 *e,
+                 current,
+-                keep.iter().any(|k| k.0 == *e),
++                // MUTANT (I-K6): the keyserver's retained set is ignored; only the current epoch survives.
++                false && keep.iter().any(|k| k.0 == *e),
+             )
+         });
+         self
