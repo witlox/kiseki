@@ -5969,3 +5969,16 @@ existing unit); `I-CS1` with the `min_acks` fix; `I-L5`; `I-X3`;
   conjunct as a named hypothesis (no kernel decides it), as `I-K6`'s bridge
   takes the cutover rule. The ack conjunct comes from the kernel's majority
   composed with `bridge_I_CS1_ack`. Counts toward the 8.
+- `I-L5`: ENFORCED. Kernel `chunk_write_durable(acks, min_acks, min_fragments)`
+  in the placement unit decides every chunk ack gate; mutant killed by D-5.
+- `I-X3`: **decision.** The plan's `min_u64` kernel is replaced by
+  `watermark_admits(candidate, current, voter_pos)`, checked against every
+  voter before a prune is proposed, so safety does not depend on how the
+  minimum is computed (a scalar-returning `min` would prove the same thing
+  less directly). `bridge_I_X3` proves `b ≤ pos v` for all voters at all
+  steps from the kernel and monotone positions, and reaches `cstore = κ_b`
+  through a named storage hypothesis (a shard whose voters have applied
+  through `b` has composition store `κ_b`): the abstraction map, not a
+  kernel fact, recorded in the row as the plan said. The mutant now prunes
+  to the most advanced voter **and** drops the kernel check; with the check
+  in place, a too-high boundary is refused.

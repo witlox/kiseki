@@ -61,3 +61,16 @@ pub const fn intent_quorum_met(durable: u64, min_acks: u64, voters: u64) -> bool
         (voters - durable) < durable
     }
 }
+
+/// `I-X3`: Whether a prune boundary `candidate` is admitted against one
+/// voter: it moves the boundary forward (`current < candidate`) and does not
+/// pass that voter's applied position, so pruning never discards a delta a
+/// voter's composition store has not applied.
+#[must_use]
+pub const fn watermark_admits(candidate: u64, current: u64, voter_pos: u64) -> bool {
+    if candidate <= current {
+        false
+    } else {
+        candidate <= voter_pos
+    }
+}
