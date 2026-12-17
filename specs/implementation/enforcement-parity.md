@@ -6332,3 +6332,11 @@ D26a–f, D27a–d, D28a–c, D29a–d.
   `SnapshotPolicy::Never` as the keymanager does. No ADR settles it:
   ADR-030 assumes restarted nodes recover by snapshot transfer, and
   ADR-040 §D6 is 28b's snapshot work. Reported for the owner as urgent.
+
+### Phase 28a step 5: #371 reproduced; D28b owed (2026-12-17)
+
+- A hydrator unit test reproduces #371 without a cluster. A namespace
+  known only through its `NamespaceCreate` delta is gone after a restart
+  over the same `FjallStorage`, and the hydrator is stuck retrying the
+  next `Create` into it. The test pins the defect.
+- **D28b** (architect, ADR-040 §D11) is still owed. The fix waits on it.
