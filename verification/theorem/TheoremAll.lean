@@ -81,6 +81,7 @@ import BridgeKeyEpochDedupKernel
 #print axioms Kiseki.Theorem.BridgeTenantPolicyKernel.bridge_I_K15
 #print axioms Kiseki.Theorem.BridgeClientCacheKernel.bridge_I_CC12
 #print axioms Kiseki.Theorem.BridgeKeyEpochDedupKernel.bridge_I_K10
+#print axioms Kiseki.Theorem.BridgeKeyEpochDedupKernel.bridge_I_K6
 
 -- Phase 23c bridges: the two modules Phase 23b left waiting for (N).
 #print axioms Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_K1

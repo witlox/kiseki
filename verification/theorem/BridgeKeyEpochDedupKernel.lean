@@ -10,7 +10,17 @@
     when the model's dedup flag `S.keyed` is set for the chunk's owner,
     then every artifact meets `IdsOk`.
 
-  The bridge uses the kernel's equivalence in both directions: a global
+  - `I-K6`: **bridged, conditional** (`bridge_I_K6`). `MasterKeyRing::retain`
+    (`crates/kiseki-gateway/src/master_keys.rs`) keeps an epoch iff
+    `master_epoch_kept(epoch, current, retained)`. If the node holds every
+    fetched epoch that decision keeps, fetches the current epoch and every
+    retained one, and every epoch a live delta was sealed under is current
+    or retained by the keyserver, every such epoch is held. The last
+    hypothesis is the cutover rule: no shipped command deletes an epoch
+    (`KeyCommand` has no delete; I-K21's row), so as shipped the keyserver
+    retains all of them. Re-encryption and cutover are #365.
+
+  Each bridge uses the kernel's equivalence: a global
   hash comes only from a non-keyed code, a keyed ID only from code `1`.
   Replace the predicate by `True` and the proof fails.
 
@@ -23,6 +33,7 @@
   The predicate is restated byte-identical under a `kernel-bridge-sync`
   marker.
 -/
+import TheoremLemmas
 import TheoremNLemmas
 
 namespace Kiseki.Theorem.BridgeKeyEpochDedupKernel
@@ -30,6 +41,10 @@ namespace Kiseki.Theorem.BridgeKeyEpochDedupKernel
 open Kiseki.Theorem
 
 /-! ## The kernel's predicate (copied from `inplace_key_epoch_dedup_kernel/Spec.lean`) -/
+
+-- kernel-bridge-sync: inplace_key_epoch_dedup_kernel SatisfiesIK6EpochKept
+def SatisfiesIK6EpochKept (epoch current : Nat) (retained kept : Bool) : Prop :=
+  kept = true ↔ (epoch = current ∨ retained = true)
 
 -- kernel-bridge-sync: inplace_key_epoch_dedup_kernel SatisfiesIK10ChunkIdKeyed
 def SatisfiesIK10ChunkIdKeyed (policyCode : Nat) (keyed : Bool) : Prop :=
@@ -77,5 +92,23 @@ theorem kernel_ids_ok (S : SecExec) : ∀ m, IdsFromKernel S m → IdsOk S m
 theorem bridge_I_K10 (S : SecExec)
     (hgen : ∀ τ P, ∀ a ∈ S.arts τ P, IdsFromKernel S a.2) : I_K10 S :=
   fun τ P a ha => kernel_ids_ok S a.2 (hgen τ P a ha)
+
+/-! ## `I-K6`: a node keeps every epoch live data needs -/
+
+/-- **I-K6** for an execution whose held epochs are the node ring's.
+    `cur t` is the sealing epoch, `ret t e` whether the keyserver retains
+    `e`, `fetched t` the epochs the node has fetched, and `keep t e` the
+    decision `retain` takes, which meets the kernel's predicate. -/
+theorem bridge_I_K6 (E : Exec) (cur : Nat → Nat) (ret : Nat → Nat → Bool)
+    (fetched : Nat → List Nat) (keep : Nat → Nat → Bool)
+    (hk : ∀ t e, SatisfiesIK6EpochKept e (cur t) (ret t e) (keep t e))
+    (hheld : ∀ t e, e ∈ fetched t → keep t e = true → e ∈ (E.sys t).sysKeys)
+    (hfetch : ∀ t e, (e = cur t ∨ ret t e = true) → e ∈ fetched t)
+    (hneed : ∀ t s, ∀ d ∈ ((E.sys t).shards s).log ++ ((E.sys t).shards s).intents,
+      (E.sys t).tenantKey d.key.1 = .live → d.epoch = cur t ∨ ret t d.epoch = true) :
+    I_K6 E := by
+  intro t s d hd hlive
+  have hn := hneed t s d hd hlive
+  exact hheld t d.epoch (hfetch t d.epoch hn) ((hk t d.epoch).mpr hn)
 
 end Kiseki.Theorem.BridgeKeyEpochDedupKernel
