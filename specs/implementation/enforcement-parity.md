@@ -5881,3 +5881,23 @@ Phase 24's rules 2–8 apply. In addition:
 
 **Exit:** `lemma-obligations` reports 17 ENFORCED; `make verify-lean`
 green; a green Tier 2 run on the branch before merge.
+
+### Step 1: `I-L4` is not ready (2026-12-17)
+
+Read from its row and `crates/kiseki-log/src/watermark.rs`. Every column is
+filled, but two things hold it back:
+
+- **The kernel is not the decision.** `is_delta_gc_eligible`
+  (`inplace_log_shard_kernel`) has no production caller. The shipped rule
+  is `ConsumerWatermarks::gc_boundary`, a minimum over the registered
+  consumers (`watermark.rs:55`). The killed mutant mutates that minimum,
+  not the kernel.
+- **The bridge is partial.** `bridge_I_L4_retention` gives three of
+  `I_L4`'s five conjuncts (views, live pins, audit), conditionally. Quorum
+  and a transferable base come from no kernel.
+
+Owed: `gc_boundary` (or the prune path that reads it) calls a verified
+kernel and uses its result; the bridge covers the remaining two conjuncts,
+or the row records which unit or protocol module gives them. The phase
+24 note "stops at WIRED: the kernel is a one-line minimum" is superseded by
+the Phase 25 scope.
