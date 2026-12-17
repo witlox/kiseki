@@ -6193,7 +6193,7 @@ Exit: I-Auth1 and the (A) rows at least WIRED, each with a
 
 26 (steps 1–5 first) → 28a → 29 step 1 → 27 → 29 step 2 → 28b. The owed
 decisions are collected here so the owner can answer them together:
-D26a–f, D27a–d, D28a–c, D29a–e.
+D26a–f, D27a–d, D28a–e, D29a–e.
 
 ### Phase 26 step 1: shred-compliance kernel fixed (2026-12-17)
 
@@ -6436,6 +6436,7 @@ I re-checked findings 1 and 2 myself.
   - `FabricAvailabilityOracle` never probed the local node.
 - Locally after the fix: the repair, scrub and `RepairChunk`
   scenarios pass (6, 2, 4); `make` passes.
+
 ### Phase 29 step 1: I-Auth1 WIRED (2026-12-17)
 
 - The three listeners #339 left open now terminate TLS with the CA
