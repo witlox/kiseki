@@ -1,17 +1,26 @@
 diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
-index caa85361..35936847 100644
+index 7eb29de..51b7f5d 100644
 --- a/crates/kiseki-log/src/raft_shard_store.rs
 +++ b/crates/kiseki-log/src/raft_shard_store.rs
-@@ -1414,9 +1414,10 @@ fn watermark_advance_decision(positions: &[Option<u64>], current: u64) -> Option
+@@ -1414,16 +1414,13 @@ fn watermark_advance_decision(positions: &[Option<u64>], current: u64) -> Option
      if positions.is_empty() {
          return None;
      }
 -    let mut min = u64::MAX;
-+    // MUTANT (I-X3): prune to the most advanced voter, not the least.
-+    let mut min = 0;
++    // MUTANT (I-X3): prune to the most advanced voter, kernel check dropped.
++    let mut min = 0u64;
      for p in positions {
 -        min = min.min((*p)?);
 +        min = min.max((*p)?);
      }
-     (min > current).then_some(min)
+-    // I-X3: the verified kernel admits the boundary against every voter
+-    // (forward only, never past a voter's applied position).
+-    positions
+-        .iter()
+-        .all(|p| p.is_some_and(|p| crate::shard_kernel::watermark_admits(min, current, p)))
+-        .then_some(min)
++    let _ = crate::shard_kernel::watermark_admits;
++    (min > current).then_some(min)
  }
+ 
+ /// Record a node-local consumer position report (P3 / I-L4):
