@@ -269,6 +269,18 @@ impl ClusteredChunkStore {
         1 + self.peers.len()
     }
 
+    /// I-L5: whether `acks` make a chunk write durable — the verified
+    /// kernel's decision over `min_acks` and the EC read minimum
+    /// (`0` for replication). Every ack gate below calls this.
+    fn write_durable(&self, acks: usize, min_fragments: usize) -> bool {
+        let n = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
+        kiseki_chunk::crush_placement_kernel::chunk_write_durable(
+            n(acks),
+            n(self.quorum_required()),
+            n(min_fragments),
+        )
+    }
+
     fn quorum_required(&self) -> usize {
         // I-CS1: a write is acknowledged only on `min_acks` replicas. The
         // quorum is NOT capped at the peers present: the server skips a
@@ -414,7 +426,7 @@ impl ClusteredChunkStore {
                 result
             }));
         }
-        let required = self.cfg.min_acks.max(strategy.min_fragments_for_read());
+        let min_fragments = strategy.min_fragments_for_read();
         // Drain completions in arrival order. Return success the
         // moment we've collected `required` acks — remaining tasks
         // continue running on the runtime (tokio::spawn detaches
@@ -428,13 +440,13 @@ impl ClusteredChunkStore {
         while let Some(joined) = futs.next().await {
             if matches!(joined, Ok(Ok(Ok(_)))) {
                 acks += 1;
-                if acks >= required {
+                if self.write_durable(acks, min_fragments) {
                     drop(futs);
                     return Ok(());
                 }
             }
         }
-        if acks >= required {
+        if self.write_durable(acks, min_fragments) {
             Ok(())
         } else {
             if let Some(m) = self.metrics.as_ref() {
@@ -442,7 +454,7 @@ impl ClusteredChunkStore {
             }
             Err(ChunkError::QuorumLost {
                 acks,
-                required: self.cfg.min_acks,
+                required: self.cfg.min_acks.max(min_fragments),
             })
         }
     }
@@ -880,11 +892,10 @@ impl AsyncChunkOps for ClusteredChunkStore {
             }
             // Early-exit on `quorum_required`. See `write_chunk_ec`
             // for the full rationale; same pattern.
-            let required = self.quorum_required();
             while let Some(joined) = futs.next().await {
                 if matches!(joined, Ok(Ok(Ok(_)))) {
                     acks += 1;
-                    if acks >= required {
+                    if self.write_durable(acks, 0) {
                         drop(futs);
                         return Ok(stored);
                     }
@@ -893,7 +904,7 @@ impl AsyncChunkOps for ClusteredChunkStore {
         }
 
         // 3. Quorum gate.
-        if acks >= self.quorum_required() {
+        if self.write_durable(acks, 0) {
             Ok(stored)
         } else {
             if let Some(m) = self.metrics.as_ref() {

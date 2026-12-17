@@ -124,3 +124,16 @@ pub const fn device_transition_valid(from_code: u8, to_code: u8) -> bool {
 pub const fn can_remove_device_state(state_code: u8, chunk_count: u64) -> bool {
     state_code == 4 && chunk_count == 0
 }
+
+/// `I-L5`: Whether a chunk write is durable: its acks reach both the
+/// configured `min_acks` and `min_fragments` (the EC read minimum, so the
+/// chunk is reconstructible; `0` for replication). The ack-before-ref
+/// ordering in the gateway turns this into "a referenced chunk is durable".
+#[must_use]
+pub const fn chunk_write_durable(acks: u64, min_acks: u64, min_fragments: u64) -> bool {
+    if acks < min_acks {
+        false
+    } else {
+        acks >= min_fragments
+    }
+}
