@@ -6405,3 +6405,20 @@ I re-checked findings 1 and 2 myself.
 - amendments to ADR-051 §1, §2 and §4 as above.
 
 #335 is not built until then. I-C2b stays UNBUILT.
+
+### Phase 28a step 8, and where 28a stands (2026-12-17)
+
+- Step 8, #360, `063d33c4`: the single-server BDD harness spawns through
+  `install_pdeathsig` + `supervisor::spawn`. I SIGKILLed a running
+  single-node scenario's test process, and its server exited with it.
+- 28a's exit is **not met**:
+  - fixed: #344, #374 items 1–4 and 6, #373 items 1, 2 and 4, #360;
+  - reproduced and pinned, fix owed on a decision: #372 (D28a),
+    #371 (D28b);
+  - I-C2 edges recorded: cross-tenant latent and pinned, overwrite leak
+    from a code read, revive owing D28d;
+  - I-C2b blocked on D28e (gate 1 BLOCK).
+- Still open: #373 items 3 and 5; #374 items 5 and 7.
+- Owed decisions from 28a: D28a (urgent: a shard cannot restart after
+  ~5,000 entries), D28b, D28d, D28e.
+- Next by the plan order: 29 step 1 (#339 remainder).
