@@ -14,6 +14,31 @@ use kiseki_common::ids::{OrgId, SequenceNumber};
 use crate::event::{AuditEvent, AuditEventType};
 use kiseki_common::locks::LockOrDie;
 
+/// Whether an event with tenant scope `event_tenant` is in a query for
+/// `req_tenant`: the verified kernels decide. A tenant query (`I-A2`)
+/// admits only events carrying exactly that tenant; the cluster-admin
+/// query (`None`, `I-A3`) admits only system events. Every local
+/// `query` and the peer merge apply this, so isolation does not rest on
+/// which shard was read.
+#[must_use]
+pub fn in_query_scope(event_tenant: Option<OrgId>, req_tenant: Option<OrgId>) -> bool {
+    let has_event_tenant = event_tenant.is_some();
+    match req_tenant {
+        Some(req) => {
+            let (req_hi, req_lo) = req.0.as_u64_pair();
+            let (event_hi, event_lo) = event_tenant.map_or((0, 0), |t| t.0.as_u64_pair());
+            crate::audit_policy_kernel::include_in_tenant_export(
+                has_event_tenant,
+                event_hi,
+                event_lo,
+                req_hi,
+                req_lo,
+            )
+        }
+        None => crate::audit_policy_kernel::visible_in_cluster_admin_view(has_event_tenant),
+    }
+}
+
 /// Query parameters for reading audit events.
 #[derive(Clone, Debug)]
 pub struct AuditQuery {
@@ -158,6 +183,7 @@ impl AuditOps for AuditLog {
         shard
             .events
             .iter()
+            .filter(|e| in_query_scope(e.tenant_id, q.tenant_id))
             .filter(|e| e.sequence >= q.from)
             .filter(|e| q.event_type.as_ref().is_none_or(|t| &e.event_type == t))
             .take(q.limit)
@@ -192,6 +218,20 @@ impl AuditOps for AuditLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// I-A2 / I-A3: the query scope is the kernels' decision — a tenant
+    /// query admits only that tenant's events, never another tenant's or a
+    /// system event; the cluster-admin query admits only system events.
+    #[test]
+    fn query_scope_is_the_kernel_decision() {
+        let a = OrgId(uuid::Uuid::from_u128(1));
+        let b = OrgId(uuid::Uuid::from_u128(2));
+        assert!(in_query_scope(Some(a), Some(a)));
+        assert!(!in_query_scope(Some(b), Some(a)));
+        assert!(!in_query_scope(None, Some(a)));
+        assert!(in_query_scope(None, None));
+        assert!(!in_query_scope(Some(a), None));
+    }
     use kiseki_common::ids::NodeId;
     use kiseki_common::time::*;
 
