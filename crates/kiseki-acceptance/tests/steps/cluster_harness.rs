@@ -899,6 +899,14 @@ fn spawn_with_env(
         .env("KISEKI_NFS_ADDR", format!("127.0.0.1:{}", ports.nfs_tcp))
         .env("KISEKI_DS_ADDR", format!("127.0.0.1:{}", ports.ds_tcp))
         .env(
+            "KISEKI_ADVISORY_STREAM_ADDR",
+            format!("127.0.0.1:{}", ports.advisory_stream),
+        )
+        .env(
+            "KISEKI_NATIVE_TCP_ADDR",
+            format!("127.0.0.1:{}", ports.native_tcp),
+        )
+        .env(
             "KISEKI_METRICS_ADDR",
             format!("127.0.0.1:{}", ports.metrics),
         )

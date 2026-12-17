@@ -19,6 +19,12 @@ pub struct ServerPorts {
     /// so multiple servers in a multi-node cluster can each bind
     /// their own DS listener without colliding on 2052.
     pub ds_tcp: u16,
+    /// Advisory TCP stream (`KISEKI_ADVISORY_STREAM_ADDR`, default
+    /// `:9102`). Unset, every node raced for 9102.
+    pub advisory_stream: u16,
+    /// Native TCP-framed binding (`KISEKI_NATIVE_TCP_ADDR`, ADR-042 §2.2,
+    /// default `:9103`). Unset, every node raced for 9103.
+    pub native_tcp: u16,
 }
 
 impl ServerPorts {
@@ -41,8 +47,8 @@ impl ServerPorts {
 /// `fabric_tcp_port_offset`). Keep in step with the server.
 pub const FABRIC_TCP_OFFSET: u16 = 50;
 
-/// Holds 7 bound `TcpListener`s for the lifetime of the reservation,
-/// plus an 8th on the node's fabric port (`grpc_data +
+/// Holds 9 bound `TcpListener`s for the lifetime of the reservation,
+/// plus a 10th on the node's fabric port (`grpc_data +
 /// FABRIC_TCP_OFFSET`), which the server binds but `ServerPorts` does
 /// not name. `release()` drops the listeners and hands back the port
 /// numbers for immediate child-process binding. Concurrent reservations
@@ -78,10 +84,10 @@ impl PortReservation {
     /// Exclusive upper bound, kept clear of the 32768 ephemeral floor.
     const BAND_HI: u16 = 32_700;
 
-    /// Bind 7 TCP sockets from the non-ephemeral band and hold them open.
+    /// Bind 9 TCP sockets from the non-ephemeral band and hold them open.
     pub fn allocate() -> Self {
-        let mut listeners = Vec::with_capacity(8);
-        let mut ports = Vec::with_capacity(7);
+        let mut listeners = Vec::with_capacity(10);
+        let mut ports = Vec::with_capacity(9);
         // The cursor is process-global and only moves forward. It must NOT
         // be re-seeded per call: a reservation hands its ports to a child
         // that binds them progressively over ~1 s, so a second reservation
@@ -106,7 +112,7 @@ impl PortReservation {
         let mut candidate =
             cursor.unwrap_or_else(|| u32::from(Self::BAND_LO) + (std::process::id() * 7) % span);
         let mut attempts = 0u32;
-        while ports.len() < 7 {
+        while ports.len() < 9 {
             attempts += 1;
             assert!(
                 attempts < 4 * span,
@@ -161,6 +167,8 @@ impl PortReservation {
                 metrics: ports[4],
                 raft: ports[5],
                 ds_tcp: ports[6],
+                advisory_stream: ports[7],
+                native_tcp: ports[8],
             },
         }
     }

@@ -44,20 +44,37 @@ const MAX_MSG_SIZE: usize = 65_536;
 /// # Errors
 ///
 /// Returns an I/O error if the listener cannot bind to `addr`.
-#[tracing::instrument(skip(budget), fields(%addr))]
+///
+/// With `tls` set, every connection must complete the TLS handshake
+/// first, so the server's client-certificate verifier (CA and CRL)
+/// decides who may connect (I-Auth1, GH #339). `None` is plaintext and
+/// is only for a node with no TLS configured.
+#[tracing::instrument(skip(budget, tls), fields(%addr))]
 pub async fn run_advisory_stream_server(
     addr: std::net::SocketAddr,
     budget: std::sync::Arc<Mutex<BudgetEnforcer>>,
+    tls: Option<std::sync::Arc<rustls::ServerConfig>>,
 ) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!(%addr, "advisory TCP stream server listening");
+    let acceptor = tls.map(tokio_rustls::TlsAcceptor::from);
+    tracing::info!(%addr, tls = acceptor.is_some(), "advisory TCP stream server listening");
 
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
                 let budget = std::sync::Arc::clone(&budget);
+                let acceptor = acceptor.clone();
                 tokio::spawn(async move {
-                    handle_advisory_connection(stream, budget, peer).await;
+                    if let Some(acceptor) = acceptor {
+                        match acceptor.accept(stream).await {
+                            Ok(tls) => handle_advisory_connection(tls, budget, peer).await,
+                            Err(e) => {
+                                tracing::debug!(%peer, error = %e, "advisory TCP TLS handshake refused");
+                            }
+                        }
+                    } else {
+                        handle_advisory_connection(stream, budget, peer).await;
+                    }
                 });
             }
             Err(e) => {
@@ -67,11 +84,13 @@ pub async fn run_advisory_stream_server(
     }
 }
 
-async fn handle_advisory_connection(
-    mut stream: tokio::net::TcpStream,
+async fn handle_advisory_connection<S>(
+    mut stream: S,
     budget: std::sync::Arc<Mutex<BudgetEnforcer>>,
     peer: std::net::SocketAddr,
-) {
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     tracing::debug!(%peer, "advisory TCP client connected");
 
     loop {

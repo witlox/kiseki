@@ -130,12 +130,15 @@ This is acceptable for development but must not be used in production.
 > - The Raft listener (control plane, shard groups, intent and watermark
 >   channels) requires mTLS with a storage-node certificate
 >   (`spiffe://cluster/fabric/<id>`) and applies the CRL. Without TLS
->   configured it stays plaintext. The advisory TCP stream does not use TLS.
-> - The keyserver applies the CRL to inbound Raft connections but **not**
->   to its gRPC listener.
-> - The CRL is read once, at start-up.
->
-> To revoke a principal everywhere today, re-issue the Cluster CA.
+>   configured it stays plaintext.
+> - The advisory TCP stream (`KISEKI_ADVISORY_STREAM_ADDR`) and the native
+>   TCP-framed binding (`KISEKI_NATIVE_TCP_ADDR`) terminate TLS with the
+>   same CA and CRL. Before 2026-12-17 the advisory stream was plaintext
+>   and the TCP-framed binding did not start when TLS was configured.
+> - The keyserver applies the CRL to inbound Raft connections and to its
+>   gRPC listener (since 2026-12-17; before, its gRPC listener did not).
+> - The CRL is read once, at start-up. A revocation published later takes
+>   effect when each node and keyserver restarts.
 
 ---
 
