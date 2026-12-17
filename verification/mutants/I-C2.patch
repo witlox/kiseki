@@ -1,13 +1,14 @@
 diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
-index 9851a35b..40c5b359 100644
+index 77ff91c..2137a44 100644
 --- a/crates/kiseki-log/src/raft/state_machine.rs
 +++ b/crates/kiseki-log/src/raft/state_machine.rs
-@@ -1119,7 +1119,8 @@ impl ShardSmInner {
+@@ -1115,7 +1115,9 @@ impl ShardSmInner {
                  if let Some(entry) = self.cluster_chunk_state.get_mut(&key) {
                      let was_tombstoned = entry.tombstoned;
                      entry.refcount = entry.refcount.saturating_sub(1);
--                    if entry.refcount == 0 && !was_tombstoned {
-+                    // MUTANT (I-C2): tombstone on any decrement, still referenced or not.
+-                    if !was_tombstoned && crate::shard_kernel::chunk_tombstones(entry.refcount) {
++                    // MUTANT (I-C2): tombstone on any decrement; the kernel is ignored.
++                    let _ = crate::shard_kernel::chunk_tombstones;
 +                    if !was_tombstoned {
                          entry.tombstoned = true;
                          tombstoned_now = true;
