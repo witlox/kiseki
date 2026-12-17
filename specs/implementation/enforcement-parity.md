@@ -5901,3 +5901,57 @@ kernel and uses its result; the bridge covers the remaining two conjuncts,
 or the row records which unit or protocol module gives them. The phase
 24 note "stops at WIRED: the kernel is a one-line minimum" is superseded by
 the Phase 25 scope.
+
+### Step 2: the 16 surveyed; scope narrowed to 7 (2026-12-17)
+
+Three read-only surveys (one per group), with each central claim re-read
+before use. The 16 WIRED rows split three ways:
+
+| Group | Lemmas | Why |
+|---|---|---|
+| Decision to extract | `I-K10`, `I-K6`, `I-X3`, `I-L5`, `I-CS1`, `I-C2`, `I-A2` | a pure branch at the enforcement point |
+| No decision exists | `I-K1`, `I-K2`, `I-K4`, `I-K21`, `I-L1`, `I-L2`, `I-L3`, `I-L15` | types and data flow (`seal_object` has no branch) or Raft itself; their proofs are protocol bridges, not bound to code |
+| Misrated | `I-L4` | its Lean statement requires a transferable base; shipped pruning has none (#370), so it is violated |
+
+**Owner decision (2026-12-17): the 8 no-decision rows stay WIRED**, each
+row recording why no kernel exists. No new verdict. Exit becomes **8
+ENFORCED** (the 7 plus `I-A1`).
+
+Fixed under the rules, no decision needed:
+
+- **`I-L4` WIRED → UNBUILT** against #370. The docstring of `I_L4` says
+  pruning that leaves the base non-transferable violates it.
+- **`I_A2` is weaker than its invariant.** The Lean states completeness
+  (every tenant record is in the export); `invariants.md` says *filtered
+  to* the tenant's events, which is isolation too. Strengthen the lemma (a
+  G-entry in `theorem-gaps.md`). The current scenario and mutant test
+  isolation only; a completeness mutant (drop own-tenant events) is owed.
+- **`KISEKI_MIN_ACKS` accepts any value ≥ 1** (`raft_shard_store.rs:215`),
+  so an intent ack need not reach a majority, against `I-CS1` / `I-L2`.
+  Red test, then refuse a value below the shard's majority.
+- **Gate:** `lemma-obligations.py` checks only that a bridge is in
+  `REPLAY_DECLS`, not that it is about the row's unit. ENFORCED now
+  requires the bridge to import the unit's restated predicate (the
+  `kernel-bridge-sync` link).
+- Also seen: a stale TODO at `runtime.rs:3423` ("fixed key", pre-#109).
+
+### Plan for the 7
+
+Kernels are `pub const fn` over scalars with if/else, as every existing
+unit is (no slices, loops, `Option` or tuples). Bridges are conditional,
+like `bridge_I_L4_retention`; each states its caller hypotheses.
+
+| Lemma | Kernel (unit) | Call site | Bridge gives | Mutant |
+|---|---|---|---|---|
+| `I-K10` | `chunk_id_form(policy, has_key) -> u8` (`key_epoch_dedup`) | `chunk_id.rs:121` | ID form follows the keyed flag | new: flip the form |
+| `I-K6` | `epoch_kept(epoch, current, retained) -> bool` (`key_epoch_dedup`) | `master_keys.rs:63` | kept ⊇ retained ∪ current, given the keyserver retains every live epoch | re-run `I-K6.patch` |
+| `I-L5` | `quorum_met`, `ec_required_acks` (new, chunk-cluster) | `lib.rs:417,887,896` | ack only at quorum, given durable ⇔ gate Ok | re-run |
+| `I-CS1` | `intent_quorum_met(local, peer, min) -> bool` (`log_shard`) | `intent_fan_coalescer.rs` four sites | the `minAcks ≤ |q|` half of `ackOk` | new: ignore the kernel |
+| `I-X3` | `min_u64`, `watermark_should_advance` (`log_shard`) | `raft_shard_store.rs:1413` | b ≤ every voter position, forward only; spec weaker than `cstore = κ`, recorded | re-aim at the kernel |
+| `I-C2` | `refcount_release_tombstones(rc, was) -> bool` (`log_shard`) | `state_machine.rs:756,1118` | composed with `BridgeChunkRefcountConvergence`; scrub and local sweep must be shown rowless-only or get a kernel | re-run |
+| `I-A2` | none new: `query` filters by `include_in_tenant_export` | `store.rs:153` | export = kernel filter, then truncate | rewrite against the kernel call |
+
+Order: `I-L4` regrade and the gate fix; then `I-K10`, `I-K6` (smallest,
+existing unit); `I-CS1` with the `min_acks` fix; `I-L5`; `I-X3`;
+`I-C2`; `I-A2` with the lemma strengthening. One commit per lemma;
+`make` and `make verify-lean` each time.
