@@ -6547,3 +6547,33 @@ either D27a option.
   - **I-NG23.** The lease events' shape waits on I-NG7's, and so on D29b.
   - Step 2 stops here. The remaining (A) classes each need something
     built first, or an owed decision (D29a, D29b).
+
+### Phase 28b: §D6.2 base transfer, build opened (2026-12-18)
+
+The owner asked to land §D6.2 and continue; that also settles D28c (build
+it, no interim). D1 (hydrator pull) and D4 (wipe and refuse) were decided
+2026-12-16. Construction, decided by the implementer:
+
+- **Attribution.** A new keyspace records which log shard's hydrator last
+  wrote each composition row and each name binding, written inside
+  `apply_hydration_batch` from `batch.shard_id`. `Composition.shard_id` is
+  the namespace's shard, so it cannot serve.
+- **Layout (D4).** A store with a schema stamp but no layout stamp is the
+  old layout and is refused at open; a fresh store is stamped.
+- **Export.** The donor serves `(κ_p, p)` from one fjall snapshot across
+  every page: rows attributed to the shard plus `p` = its
+  `last_applied_seq`, read from the same snapshot. Records travel as the
+  store's own encoded bytes, so wrapped secrets stay opaque. A donor whose
+  hydrator for the shard is halted refuses.
+- **Install.** The receiver collects every page, then one atomic batch
+  replaces the shard's rows, sets `last_applied_seq = p`, and clears halt
+  and stuck state. It installs only if `p + 1 >= earliest_visible_seq`
+  (the bundle closes the gap) and `p` exceeds its own position (never
+  regress). Rows attributed to another shard are not overwritten.
+- **Channel.** A new aux tag on the Raft transport carries opaque bytes;
+  `kiseki-log` routes it to a source the runtime registers, since it
+  cannot name composition types.
+- **Trigger.** A halted hydrator with a fetcher tries each peer voter,
+  throttled; it stays halted (and the node answers 503, I-CP5b) until an
+  install succeeds.
+- Known limit: the receiver holds the bundle in memory until the install.
