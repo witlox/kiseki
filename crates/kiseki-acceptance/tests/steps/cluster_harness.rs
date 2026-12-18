@@ -542,6 +542,34 @@ impl ClusterHarness {
         self.wait_for_data_path(Duration::from_secs(30)).await
     }
 
+    /// Kill node `id`, delete its composition store
+    /// (`<data_dir>/metadata/compositions`, the default `CompositionMeta`
+    /// tier; the harness sets no tier pointer) and restart it. Everything
+    /// else in the data dir, the Raft state included, survives: this is
+    /// the composition-store loss ADR-040 §D6.2 must repair.
+    pub async fn wipe_composition_store(&mut self, id: u64) -> Result<(), String> {
+        self.kill_node(id).await?;
+        let root = self
+            .nodes
+            .get(&id)
+            .ok_or_else(|| format!("unknown node {id}"))?
+            .data_dir
+            .path()
+            .to_path_buf();
+        // The store sits wherever the boot pointer resolves the
+        // `CompositionMeta` tier; find it rather than assume the default.
+        let dir = find_dir_named(&root, "composition-meta")
+            .or_else(|| find_dir_named(&root, "compositions"))
+            .ok_or_else(|| {
+                format!(
+                    "node-{id} has no composition store under {}",
+                    root.display()
+                )
+            })?;
+        std::fs::remove_dir_all(&dir).map_err(|e| format!("remove {}: {e}", dir.display()))?;
+        self.restart_node(id).await
+    }
+
     /// Restart a batch of previously-killed nodes. Spawns each child
     /// sequentially, waits for admin readiness on each, then performs
     /// a single `wait_for_quorum`. Calling `restart_node` per id would
@@ -750,6 +778,24 @@ static CLUSTER_3_FAST_WATERMARK: ClusterCell = OnceCell::const_new();
 /// cluster's lifecycle scenarios need an unpruned shard. Used by I-X3.
 pub async fn acquire_cluster_3_fast_watermark() -> Result<Arc<Mutex<ClusterHarness>>, String> {
     acquire_cached(&CLUSTER_3_FAST_WATERMARK, "3-node fast watermark", || {
+        ClusterHarness::start_with_env(
+            NODE_COUNT_3,
+            vec![(
+                "KISEKI_WATERMARK_ADVANCE_INTERVAL_MS".to_owned(),
+                "500".to_owned(),
+            )],
+        )
+    })
+    .await
+}
+
+static CLUSTER_3_BASE_TRANSFER: ClusterCell = OnceCell::const_new();
+
+/// Acquire a 3-node cluster for the shard-base-transfer scenario (ADR-040
+/// §D6.2): a 500 ms watermark round, as for I-X3, in a singleton of its
+/// own because the scenario destroys a node's composition store.
+pub async fn acquire_cluster_3_base_transfer() -> Result<Arc<Mutex<ClusterHarness>>, String> {
+    acquire_cached(&CLUSTER_3_BASE_TRANSFER, "3-node base transfer", || {
         ClusterHarness::start_with_env(
             NODE_COUNT_3,
             vec![(
@@ -1307,4 +1353,21 @@ fn find_server_binary() -> Result<PathBuf, String> {
     Err("kiseki-server binary not found. Build first: \
          `cargo build -p kiseki-server` or set KISEKI_SERVER_BIN"
         .into())
+}
+
+/// Depth-first search for a directory called `name` under `root`.
+fn find_dir_named(root: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    let entries = std::fs::read_dir(root).ok()?;
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if p.file_name().is_some_and(|n| n == name) {
+                return Some(p);
+            }
+            if let Some(found) = find_dir_named(&p, name) {
+                return Some(found);
+            }
+        }
+    }
+    None
 }

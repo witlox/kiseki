@@ -239,7 +239,17 @@ pub struct CompositionHydrator {
     /// codec, production runs without one (owner decision 2026-12-16:
     /// phases 3 to 5 land as one unit).
     codec: Option<Arc<dyn DeltaPayloadCodec>>,
+    /// ADR-040 §D6.2: pulls the shard base when the hydrator halts on a
+    /// pruned log. `None` keeps the pre-§D6.2 behaviour (halt until an
+    /// operator rebuilds).
+    base_fetch: Option<crate::base_transfer::BaseFetchFn>,
+    /// When the last pull was attempted, for [`BASE_PULL_INTERVAL`].
+    last_base_pull: Option<std::time::Instant>,
 }
+
+/// ADR-040 §D6.2: minimum time between two base pulls by one halted
+/// hydrator.
+pub const BASE_PULL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl CompositionHydrator {
     /// Create a new hydrator bound to one shard.
@@ -268,7 +278,81 @@ impl CompositionHydrator {
             batch_window: read_hydrator_batch(),
             metrics: None,
             codec: None,
+            base_fetch: None,
+            last_base_pull: None,
         }
+    }
+
+    /// ADR-040 §D6.2: when halted on a pruned log, pull the shard base
+    /// with `fetch` and install it.
+    #[must_use]
+    pub fn with_base_fetch(mut self, fetch: crate::base_transfer::BaseFetchFn) -> Self {
+        self.base_fetch = Some(fetch);
+        self
+    }
+
+    /// ADR-040 §D6.2: pull the shard base and install it if it closes the
+    /// gap. Returns the number of rows installed (0 if nothing was).
+    ///
+    /// The base `(κ_p, p)` is accepted only if
+    /// - `p` is past this hydrator's position, so an install never
+    ///   regresses it, and
+    /// - `p + 1 >= earliest_visible_seq`, so the retained log continues
+    ///   exactly where the base ends and nothing is missing.
+    ///
+    /// The install is one atomic batch with `last_applied_seq = p` and the
+    /// halt cleared (`install_shard_base`).
+    async fn try_install_base<L: LogOps + ?Sized>(&mut self, log: &L) -> u64 {
+        let Some(fetch) = self.base_fetch.clone() else {
+            return 0;
+        };
+        if self
+            .last_base_pull
+            .is_some_and(|t| t.elapsed() < BASE_PULL_INTERVAL)
+        {
+            return 0;
+        }
+        self.last_base_pull = Some(std::time::Instant::now());
+        let shard_id = self.shard_id;
+        let base = match fetch(shard_id).await {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!(shard = %shard_id.0, error = %e, "composition hydrator: shard base pull failed; still halted");
+                return 0;
+            }
+        };
+        let p = base.last_applied;
+        if p.0 <= self.last_applied_cache.0 {
+            tracing::warn!(shard = %shard_id.0, base = p.0, at = self.last_applied_cache.0, "composition hydrator: pulled base is not ahead of us; not installed");
+            return 0;
+        }
+        let earliest = match log.earliest_visible_seq(shard_id).await {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::warn!(shard = %shard_id.0, error = %e, "composition hydrator: earliest_visible_seq failed; base not installed");
+                return 0;
+            }
+        };
+        if earliest.0 > p.0.saturating_add(1) {
+            tracing::warn!(shard = %shard_id.0, base = p.0, earliest = earliest.0, "composition hydrator: pulled base ends before the retained log starts; not installed");
+            return 0;
+        }
+        let rows = base.compositions.len() as u64;
+        let installed = self
+            .compositions
+            .with_storage_locked(|s| s.install_shard_base(base));
+        if let Err(e) = installed {
+            tracing::error!(shard = %shard_id.0, error = %e, "composition hydrator: shard base install failed; still halted");
+            return 0;
+        }
+        self.last_applied_cache = p;
+        self.halted_cache = false;
+        if let Some(m) = self.metrics.as_ref() {
+            m.hydrator_base_installs_total.inc();
+            m.set_shard_stalled(shard_id, false);
+        }
+        tracing::warn!(shard = %shard_id.0, base = p.0, rows, "composition hydrator: installed a shard base after a halt on a pruned log; resuming at base + 1 (ADR-040 §D6.2)");
+        rows.max(1)
     }
 
     /// Test seam: pin the poll-window size directly, bypassing the
@@ -380,6 +464,11 @@ impl CompositionHydrator {
         // Cheap cache check; the durable flag was read into halted_cache
         // either at boot or by the prior poll's commit.
         if self.halted_cache {
+            // ADR-040 §D6.2: a halted hydrator with a fetcher pulls the
+            // shard base instead of waiting for an operator.
+            if self.base_fetch.is_some() {
+                return self.try_install_base(log).await;
+            }
             // Throttled error log every ~60 s — implementer can refine
             // with a proper rate limiter; for now we'll let runtime-
             // owned tracing handle suppression.
@@ -1995,6 +2084,18 @@ mod tests {
     }
 
     impl crate::persistent::CompositionStorage for HaltWriteFails {
+        fn export_shard_base(
+            &self,
+            shard_id: kiseki_common::ids::ShardId,
+        ) -> Result<crate::persistent::ShardBase, crate::persistent::PersistentStoreError> {
+            self.inner.export_shard_base(shard_id)
+        }
+        fn install_shard_base(
+            &self,
+            base: crate::persistent::ShardBase,
+        ) -> Result<(), crate::persistent::PersistentStoreError> {
+            self.inner.install_shard_base(base)
+        }
         fn get(
             &self,
             id: CompositionId,
@@ -2608,6 +2709,156 @@ mod tests {
         assert_eq!(
             store.get(comp_id).unwrap().content_type.as_deref(),
             Some("application/json"),
+        );
+    }
+
+    // ADR-040 §D6.2 (#370): a hydrator halted on a pruned log pulls the
+    // shard base from a peer and resumes.
+
+    fn shard_log(deltas: Vec<Delta>, earliest: u64, tip: u64) -> GapInjectingLog {
+        GapInjectingLog {
+            deltas: std::sync::Mutex::new(deltas),
+            tip: kiseki_common::ids::SequenceNumber(tip),
+            earliest_visible: kiseki_common::ids::SequenceNumber(earliest),
+            shard_id: ShardId(uuid::Uuid::from_u128(1)),
+            tenant_id: OrgId(uuid::Uuid::from_u128(1)),
+        }
+    }
+
+    /// A donor that hydrated deltas 1..=9 of shard 1, one composition each.
+    async fn donor_at_9() -> (Arc<CompositionStore>, Vec<CompositionId>) {
+        let ns = NamespaceId(uuid::Uuid::from_u128(2));
+        let ids: Vec<CompositionId> = (0..9)
+            .map(|_| CompositionId(uuid::Uuid::new_v4()))
+            .collect();
+        let deltas = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| build_delta_at_seq(i as u64 + 1, enc_create(*id, ns, 100)))
+            .collect();
+        let donor = fresh_store_with_default_ns();
+        let log = shard_log(deltas, 1, 9);
+        let mut h = CompositionHydrator::new(Arc::clone(&donor), ShardId(uuid::Uuid::from_u128(1)));
+        while h.poll(&log).await > 0 {}
+        assert_eq!(h.last_applied(), kiseki_common::ids::SequenceNumber(9));
+        (donor, ids)
+    }
+
+    fn in_process_fetch(donor: Arc<CompositionStore>) -> crate::base_transfer::BaseFetchFn {
+        let svc = Arc::new(crate::base_transfer::BaseExportService::new(donor));
+        let call: crate::base_transfer::PageCallFn = Arc::new(move |_peer, shard, req| {
+            let svc = Arc::clone(&svc);
+            Box::pin(async move {
+                svc.serve(shard, &req)
+                    .ok_or_else(|| std::io::Error::other("undecodable request"))
+            })
+        });
+        Arc::new(move |shard| {
+            let call = Arc::clone(&call);
+            Box::pin(async move {
+                crate::base_transfer::pull_shard_base(shard, &["donor".to_owned()], &call).await
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn a_halted_hydrator_installs_the_pulled_base_and_resumes_after_it() {
+        let (donor, ids) = donor_at_9().await;
+        // The receiver lost its store; the log kept only delta 10.
+        let store = fresh_store_with_default_ns();
+        let ns = NamespaceId(uuid::Uuid::from_u128(2));
+        let tenth = CompositionId(uuid::Uuid::new_v4());
+        let log = shard_log(
+            vec![build_delta_at_seq(10, enc_create(tenth, ns, 100))],
+            10,
+            10,
+        );
+        let mut h = CompositionHydrator::new(Arc::clone(&store), ShardId(uuid::Uuid::from_u128(1)))
+            .with_base_fetch(in_process_fetch(donor));
+
+        assert_eq!(h.poll(&log).await, 0);
+        assert!(h.halted(), "deltas 1-9 are gone: a gap");
+        assert!(
+            h.poll(&log).await > 0,
+            "the halted hydrator pulls and installs"
+        );
+        assert!(!h.halted());
+        assert_eq!(h.last_applied(), kiseki_common::ids::SequenceNumber(9));
+        h.poll(&log).await;
+        assert_eq!(h.last_applied(), kiseki_common::ids::SequenceNumber(10));
+        for id in ids.iter().chain(std::iter::once(&tenth)) {
+            assert!(store.get(*id).is_ok(), "composition {} missing", id.0);
+        }
+        assert!(
+            !store.with_storage_locked(|s| s.halted(ShardId(uuid::Uuid::from_u128(1))).unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_base_that_ends_before_the_retained_log_is_not_installed() {
+        let (donor, _) = donor_at_9().await;
+        let store = fresh_store_with_default_ns();
+        let ns = NamespaceId(uuid::Uuid::from_u128(2));
+        // The log starts at 12, so a base at 9 leaves 10 and 11 missing.
+        let log = shard_log(
+            vec![build_delta_at_seq(
+                12,
+                enc_create(CompositionId(uuid::Uuid::new_v4()), ns, 1),
+            )],
+            12,
+            12,
+        );
+        let mut h = CompositionHydrator::new(Arc::clone(&store), ShardId(uuid::Uuid::from_u128(1)))
+            .with_base_fetch(in_process_fetch(donor));
+        h.poll(&log).await;
+        assert!(h.halted());
+        assert_eq!(h.poll(&log).await, 0);
+        assert!(
+            h.halted(),
+            "a base that leaves a gap must not clear the halt"
+        );
+        assert_eq!(h.last_applied(), kiseki_common::ids::SequenceNumber(0));
+        assert_eq!(store.count().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_donor_whose_own_hydrator_is_halted_refuses_to_serve() {
+        let (donor, _) = donor_at_9().await;
+        let shard = ShardId(uuid::Uuid::from_u128(1));
+        let mut halt = crate::persistent::HydrationBatch::advance(
+            shard,
+            kiseki_common::ids::SequenceNumber(9),
+        );
+        halt.halted = Some(true);
+        donor
+            .with_storage_locked(|s| s.apply_hydration_batch(halt))
+            .unwrap();
+        let err = (in_process_fetch(donor))(shard).await.unwrap_err();
+        assert!(err.contains("halted"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_base_larger_than_a_page_arrives_whole() {
+        let n = crate::base_transfer::PAGE_ROWS * 2 + 88;
+        let ns = NamespaceId(uuid::Uuid::from_u128(2));
+        let ids: Vec<CompositionId> = (0..n)
+            .map(|_| CompositionId(uuid::Uuid::new_v4()))
+            .collect();
+        let deltas = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| build_delta_at_seq(i as u64 + 1, enc_create(*id, ns, 1)))
+            .collect();
+        let donor = fresh_store_with_default_ns();
+        let shard = ShardId(uuid::Uuid::from_u128(1));
+        let mut h = CompositionHydrator::new(Arc::clone(&donor), shard);
+        let log = shard_log(deltas, 1, n as u64);
+        while h.poll(&log).await > 0 {}
+        let base = (in_process_fetch(donor))(shard).await.unwrap();
+        assert_eq!(base.compositions.len(), n);
+        assert_eq!(
+            base.last_applied,
+            kiseki_common::ids::SequenceNumber(n as u64)
         );
     }
 }

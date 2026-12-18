@@ -54,6 +54,10 @@ pub mod op {
     /// string defined in
     /// `kiseki_log::intent_sync::CONSUMER_POSITIONS_TAG`.
     pub const CONSUMER_POSITIONS: &str = "consumer_positions";
+    /// ADR-040 §D6.2 aux tag `shard_base_page`: one page of a shard base
+    /// pulled by a replica whose hydrator halted on a pruned log. MUST
+    /// equal `kiseki_log::intent_sync::SHARD_BASE_PAGE_TAG`.
+    pub const SHARD_BASE_PAGE: &str = "shard_base_page";
     /// Unknown / unrecognized tag.
     pub const UNKNOWN: &str = "unknown";
 }

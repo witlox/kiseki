@@ -2472,6 +2472,99 @@ async fn assert_caught_up(w: &mut KisekiWorld, id: u64, keys_name: &str, lemma: 
     );
 }
 
+// ADR-040 §D6.2 (GH #370): a node that lost its composition store after
+// pruning rebuilds it from a pulled shard base.
+
+#[given("a 3-node kiseki cluster of its own for shard base transfer")]
+async fn given_3_node_base_transfer(w: &mut KisekiWorld) {
+    let cluster_arc = crate::steps::cluster_harness::acquire_cluster_3_base_transfer()
+        .await
+        .expect("failed to start the base-transfer 3-node cluster");
+    let guard = cluster_arc.lock_owned().await;
+    assert!(
+        guard.leader_id().await.is_some(),
+        "base-transfer cluster has no elected leader"
+    );
+    w.cluster.cluster_guard = Some(guard);
+    w.cluster.bucket = Some("default".to_owned());
+}
+
+#[when(regex = r"^a client writes (\d+) objects via the leader and the watermark rounds run$")]
+async fn when_writes_then_rounds(w: &mut KisekiWorld, n: usize) {
+    let stamp = unique_key();
+    let keys: Vec<String> = (0..n).map(|i| format!("d62-{stamp}-{i}")).collect();
+    for k in &keys {
+        let leader = cluster(w).leader_id().await.expect("no leader");
+        when_s3_put_keyed_to_node(w, format!("body-{k}"), k.clone(), leader).await;
+    }
+    w.cluster
+        .name_index_state
+        .insert("d62_keys".to_owned(), keys.join(","));
+    // Every voter hydrates, so several 500 ms rounds prune behind them.
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+}
+
+#[when("one follower loses its composition store and restarts")]
+async fn when_follower_loses_store(w: &mut KisekiWorld) {
+    let follower = {
+        let guard = cluster(w);
+        let leader = guard.leader_id().await.expect("no leader");
+        (1..=3).find(|id| *id != leader).expect("no follower")
+    };
+    w.cluster
+        .cluster_guard
+        .as_mut()
+        .expect("no cluster")
+        .wipe_composition_store(follower)
+        .await
+        .unwrap_or_else(|e| panic!("wipe node-{follower}'s composition store: {e}"));
+    w.cluster
+        .name_index_state
+        .insert("d62_follower".to_owned(), follower.to_string());
+}
+
+fn d62_follower(w: &KisekiWorld) -> u64 {
+    w.cluster
+        .name_index_state
+        .get("d62_follower")
+        .and_then(|s| s.parse().ok())
+        .expect("d62_follower missing")
+}
+
+#[then("that follower serves every object, without a stalled hydrator")]
+async fn then_wiped_follower_caught_up(w: &mut KisekiWorld) {
+    let id = d62_follower(w);
+    assert_caught_up(w, id, "d62_keys", "I-L4, ADR-040 §D6.2").await;
+}
+
+#[then("that follower installed a shard base")]
+async fn then_wiped_follower_installed_base(w: &mut KisekiWorld) {
+    let id = d62_follower(w);
+    let guard = cluster(w);
+    let node = guard.node(id);
+    let url = format!("http://127.0.0.1:{}/metrics", node.ports.metrics);
+    let body = node
+        .http
+        .get(&url)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("GET {url}: {e}"))
+        .text()
+        .await
+        .unwrap_or_default();
+    let installs: u64 = body
+        .lines()
+        .filter(|l| l.starts_with("kiseki_composition_hydrator_base_installs_total"))
+        .filter_map(|l| l.split_whitespace().last()?.parse::<f64>().ok())
+        .map(|v| v as u64)
+        .sum();
+    assert!(
+        installs >= 1,
+        "node-{id} installed no shard base, so nothing was pruned past it and the \
+         scenario proves nothing about the base transfer"
+    );
+}
+
 // I-L4: two followers paused at different positions. When the first
 // resumes, the slowest consumer becomes the second, and the watermark
 // advances to its position while the tip is already well past it. A GC

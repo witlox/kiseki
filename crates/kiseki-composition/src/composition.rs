@@ -4468,6 +4468,19 @@ mod tests {
         }
 
         impl crate::persistent::CompositionStorage for CountingStorage {
+            fn export_shard_base(
+                &self,
+                shard_id: kiseki_common::ids::ShardId,
+            ) -> Result<crate::persistent::ShardBase, crate::persistent::PersistentStoreError>
+            {
+                self.inner.export_shard_base(shard_id)
+            }
+            fn install_shard_base(
+                &self,
+                base: crate::persistent::ShardBase,
+            ) -> Result<(), crate::persistent::PersistentStoreError> {
+                self.inner.install_shard_base(base)
+            }
             fn get(
                 &self,
                 id: CompositionId,

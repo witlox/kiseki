@@ -95,6 +95,21 @@ pub fn set_intent_put_deny_incoming(deny: bool) {
 /// MUST equal this string verbatim (the asserts in the tests below catch drift).
 pub const CONSUMER_POSITIONS_TAG: &str = "consumer_positions";
 
+/// ADR-040 §D6.2 aux tag: one page of a shard base. The bytes are opaque
+/// here; `kiseki-composition` defines them, since this crate cannot name
+/// composition types. A node with no source registered answers
+/// `ParseError`, which the caller treats as "this peer cannot serve".
+pub const SHARD_BASE_PAGE_TAG: &str = "shard_base_page";
+
+/// Serves one [`SHARD_BASE_PAGE_TAG`] request for a shard: request bytes
+/// in, response bytes out (`None` = cannot serve).
+pub type ShardBaseSourceFn =
+    Arc<dyn Fn(ShardId, Vec<u8>) -> BoxFuture<'static, Option<Vec<u8>>> + Send + Sync>;
+
+/// Late-bound [`ShardBaseSourceFn`]: the composition store is built after
+/// the log, so the runtime sets it once both exist.
+pub type SharedShardBaseSource = Arc<std::sync::OnceLock<ShardBaseSourceFn>>;
+
 /// Source of this node's locally-reported consumer positions for ONE
 /// shard, as `(consumer, position)` pairs — what the
 /// [`CONSUMER_POSITIONS_TAG`] arm serves. A closure (not a map handle)
@@ -320,6 +335,8 @@ pub fn build_intent_dispatcher(store: Arc<dyn IntentStore>) -> ShardDispatch {
 pub fn build_shard_aux_dispatcher(
     store: Arc<dyn IntentStore>,
     positions: ConsumerPositionsFn,
+    shard_id: ShardId,
+    base_source: SharedShardBaseSource,
 ) -> ShardDispatch {
     let intents = build_intent_dispatcher(store);
     Arc::new(
@@ -328,9 +345,45 @@ pub fn build_shard_aux_dispatcher(
                 let positions = Arc::clone(&positions);
                 return Box::pin(async move { encode_ok(&positions()) });
             }
+            if tag == SHARD_BASE_PAGE_TAG {
+                let source = base_source.get().cloned();
+                let request: Option<serde_bytes::ByteBuf> = postcard::from_bytes(payload).ok();
+                return Box::pin(async move {
+                    let (Some(source), Some(request)) = (source, request) else {
+                        return DispatchOutcome::ParseError;
+                    };
+                    match source(shard_id, request.into_vec()).await {
+                        Some(bytes) => encode_ok(&serde_bytes::ByteBuf::from(bytes)),
+                        None => DispatchOutcome::ParseError,
+                    }
+                });
+            }
             intents(tag, payload)
         },
     )
+}
+
+/// Client half of [`SHARD_BASE_PAGE_TAG`] (ADR-040 §D6.2): send one page
+/// request to a peer and return its response bytes.
+///
+/// # Errors
+/// Transport/connect failure, a non-`Ok` wire status (including a peer
+/// that cannot serve), or a decode fault.
+pub async fn fetch_shard_base_page(
+    addr: &str,
+    shard_id: ShardId,
+    tls_config: Option<&Arc<rustls::ClientConfig>>,
+    request: Vec<u8>,
+) -> std::io::Result<Vec<u8>> {
+    let resp: serde_bytes::ByteBuf = rpc_call_aux(
+        addr,
+        shard_id,
+        SHARD_BASE_PAGE_TAG,
+        tls_config,
+        &serde_bytes::ByteBuf::from(request),
+    )
+    .await?;
+    Ok(resp.into_vec())
 }
 
 /// Client half of [`CONSUMER_POSITIONS_TAG`]: fetch one peer's
@@ -555,6 +608,11 @@ mod tests {
             kiseki_raft::transport_metrics::op::CONSUMER_POSITIONS,
             "consumer_positions tag drift — metric label out of sync"
         );
+        assert_eq!(
+            SHARD_BASE_PAGE_TAG,
+            kiseki_raft::transport_metrics::op::SHARD_BASE_PAGE,
+            "shard_base_page tag drift — metric label out of sync"
+        );
     }
 
     /// A non-trivial append: real `chunk_refs`, payload, operation, and a
@@ -754,6 +812,39 @@ mod tests {
         }
     }
 
+    /// ADR-040 §D6.2 — `shard_base_page` is refused until a source is
+    /// registered, then routed to it with the dispatcher's shard and the
+    /// request bytes intact.
+    #[tokio::test]
+    async fn shard_aux_dispatcher_routes_shard_base_pages_to_the_registered_source() {
+        let store: Arc<dyn IntentStore> = Arc::new(InMemIntentStore::new());
+        let shard = ShardId(uuid::Uuid::from_u128(7));
+        let base: SharedShardBaseSource = Arc::new(std::sync::OnceLock::new());
+        let dispatch =
+            build_shard_aux_dispatcher(store, Arc::new(Vec::new), shard, Arc::clone(&base));
+        let req = postcard::to_stdvec(&serde_bytes::ByteBuf::from(vec![1u8, 2, 3])).unwrap();
+        assert!(matches!(
+            dispatch(SHARD_BASE_PAGE_TAG, &req).await,
+            DispatchOutcome::ParseError
+        ));
+        let _ = base.set(Arc::new(
+            |s: ShardId, r: Vec<u8>| -> BoxFuture<'static, Option<Vec<u8>>> {
+                Box::pin(async move {
+                    let mut out = s.0.as_bytes().to_vec();
+                    out.extend(r);
+                    Some(out)
+                })
+            },
+        ));
+        let DispatchOutcome::Ok(bytes) = dispatch(SHARD_BASE_PAGE_TAG, &req).await else {
+            panic!("expected Ok once a source is registered");
+        };
+        let resp: serde_bytes::ByteBuf = postcard::from_bytes(&bytes).unwrap();
+        let mut want = shard.0.as_bytes().to_vec();
+        want.extend([1u8, 2, 3]);
+        assert_eq!(resp.into_vec(), want);
+    }
+
     /// P3 — the composed shard aux dispatcher serves `consumer_positions`
     /// (postcard round-trip of `Vec<(String, u64)>`, re-invoking the
     /// source per request) AND still falls through to the intent arms /
@@ -766,6 +857,8 @@ mod tests {
         let dispatch = build_shard_aux_dispatcher(
             Arc::clone(&store),
             Arc::new(move || source.lock().unwrap().clone()),
+            ShardId(uuid::Uuid::from_u128(1)),
+            Arc::new(std::sync::OnceLock::new()),
         );
 
         // Round-trip: request body is `()` (empty postcard), response

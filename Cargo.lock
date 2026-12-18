@@ -2214,6 +2214,7 @@ version = "2026.43.0"
 dependencies = [
  "async-trait",
  "fjall",
+ "futures",
  "kiseki-common",
  "kiseki-crypto",
  "kiseki-log",
@@ -2225,6 +2226,7 @@ dependencies = [
  "prometheus",
  "proptest",
  "serde",
+ "serde_bytes",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",

@@ -336,3 +336,37 @@ async fn guard_replica_add_refuses_once_history_pruned() {
         other => panic!("expected DeltaLogPruned refusal, got {other:?}"),
     }
 }
+
+/// ADR-040 §D6.2 / §D6.3 (#370): once pruning has removed every delta, the
+/// log still reports where its visible history starts. Before, an empty
+/// delta list answered 0 ("no compaction"), so a replica that lost its
+/// composition store saw a steady state at position 0 and served 404s
+/// instead of halting and pulling the shard base.
+#[tokio::test]
+async fn a_fully_pruned_log_reports_where_its_history_starts() {
+    let store = bootstrap_single(None).await;
+    // Nothing pruned yet: no consumer, no boundary.
+    assert_eq!(store.earliest_visible_seq().await, SequenceNumber(0));
+    for i in 0u8..5 {
+        store.append_delta(make_append_req(i)).await.unwrap();
+    }
+    // Boundary past the tip: deltas 1-5 all pruned, the next is 6.
+    store
+        .advance_watermark("hydrator", SequenceNumber(9))
+        .await
+        .unwrap();
+    let left = store
+        .read_deltas(ReadDeltasRequest {
+            shard_id: test_shard(),
+            from: SequenceNumber(1),
+            to: SequenceNumber(5),
+        })
+        .await
+        .unwrap();
+    assert!(left.is_empty(), "every delta is pruned");
+    assert_eq!(
+        store.earliest_visible_seq().await,
+        SequenceNumber(6),
+        "a reader at 1 must see that 1-5 are gone"
+    );
+}

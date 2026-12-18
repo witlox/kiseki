@@ -360,6 +360,39 @@ pub trait CompositionStorage: Send + Sync {
     /// atomic batch (I-CP1). `batch.shard_id` scopes the
     /// `last_applied_seq` / `stuck_state` meta updates.
     fn apply_hydration_batch(&self, batch: HydrationBatch) -> Result<(), PersistentStoreError>;
+
+    /// ADR-040 §D6.2: the shard base `(κ_p, p)` for `shard_id`, read
+    /// consistently: every composition row whose last hydrated write came
+    /// from `shard_id`'s log, the name binding of each, and `p`, the
+    /// shard's `last_applied_seq`, all as of one instant.
+    fn export_shard_base(&self, shard_id: ShardId) -> Result<ShardBase, PersistentStoreError>;
+
+    /// ADR-040 §D6.2: install a shard base atomically. In one batch: drop
+    /// every row attributed to `base.shard_id`, insert the base's rows
+    /// (skipping any row attributed to another shard), set
+    /// `last_applied_seq = base.last_applied`, and clear the shard's
+    /// stuck state and halt flag. The caller decides whether the base
+    /// may be installed (it closes the gap and does not regress).
+    fn install_shard_base(&self, base: ShardBase) -> Result<(), PersistentStoreError>;
+}
+
+/// One name binding carried by a [`ShardBase`]:
+/// `(namespace, name, composition, perspective seq stamp)`.
+pub type BaseName = (NamespaceId, String, CompositionId, Option<PerspectiveSeq>);
+
+/// A shard base `(κ_p, p)` (ADR-040 §D6.2, `theorem.md` D4): the
+/// composition rows a shard's log produced up to `last_applied`, which is
+/// what a replica needs once the log below it is pruned.
+#[derive(Debug, Clone)]
+pub struct ShardBase {
+    /// The log shard this base belongs to.
+    pub shard_id: ShardId,
+    /// `p`: the position the rows reflect. The receiver resumes at `p + 1`.
+    pub last_applied: SequenceNumber,
+    /// The composition rows attributed to the shard.
+    pub compositions: Vec<Composition>,
+    /// The name binding of each row that has one.
+    pub names: Vec<BaseName>,
 }
 
 /// One hydrator-poll's worth of state changes. Applied atomically by
@@ -483,6 +516,8 @@ pub struct MemoryStorage {
     /// Halt flag is **per-shard** (I-CP5b, issue #87 PR-2). A shard
     /// not present in the map is treated as not-halted.
     halted: parking_lot::Mutex<HashMap<ShardId, bool>>,
+    /// ADR-040 §D6.2: the log shard whose hydrator last wrote each row.
+    owner: parking_lot::Mutex<HashMap<CompositionId, ShardId>>,
 }
 
 impl std::fmt::Debug for MemoryStorage {
@@ -506,6 +541,7 @@ impl MemoryStorage {
             last_applied_seq: parking_lot::Mutex::new(HashMap::new()),
             stuck_state: parking_lot::Mutex::new(HashMap::new()),
             halted: parking_lot::Mutex::new(HashMap::new()),
+            owner: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 }
@@ -697,10 +733,13 @@ impl CompositionStorage for MemoryStorage {
         let mut names = self.names.lock();
         let mut names_reverse = self.names_reverse.lock();
         let mut name_seqs = self.name_seqs.lock();
+        let mut owner = self.owner.lock();
         for comp in batch.puts {
+            owner.insert(comp.id, batch.shard_id);
             compositions.insert(comp.id, comp);
         }
         for id in batch.removes {
+            owner.remove(&id);
             // Drop any name binding for the removed composition first
             // so the forward index can't outlive the data row.
             if let Some((ns, name)) = names_reverse.remove(&id) {
@@ -778,6 +817,89 @@ impl CompositionStorage for MemoryStorage {
         if let Some(halted) = batch.halted {
             self.halted.lock().insert(batch.shard_id, halted);
         }
+        Ok(())
+    }
+
+    fn export_shard_base(&self, shard_id: ShardId) -> Result<ShardBase, PersistentStoreError> {
+        // Hold every lock the hydrator's apply takes, so the read is one
+        // instant.
+        let compositions = self.compositions.lock();
+        let names_reverse = self.names_reverse.lock();
+        let name_seqs = self.name_seqs.lock();
+        let owner = self.owner.lock();
+        let last_applied = self.last_applied_seq.lock().get(&shard_id).copied();
+        let mut comps: Vec<Composition> = owner
+            .iter()
+            .filter(|(_, s)| **s == shard_id)
+            .filter_map(|(id, _)| compositions.get(id).cloned())
+            .collect();
+        comps.sort_by_key(|c| c.id.0);
+        let names = comps
+            .iter()
+            .filter_map(|c| {
+                let (ns, name) = names_reverse.get(&c.id)?.clone();
+                let seq = name_seqs.get(&(ns, name.clone())).copied();
+                Some((ns, name, c.id, seq))
+            })
+            .collect();
+        Ok(ShardBase {
+            shard_id,
+            last_applied: last_applied.unwrap_or(SequenceNumber(0)),
+            compositions: comps,
+            names,
+        })
+    }
+
+    fn install_shard_base(&self, base: ShardBase) -> Result<(), PersistentStoreError> {
+        let mut compositions = self.compositions.lock();
+        let mut names = self.names.lock();
+        let mut names_reverse = self.names_reverse.lock();
+        let mut name_seqs = self.name_seqs.lock();
+        let mut owner = self.owner.lock();
+        let shard = base.shard_id;
+        let shard_rows: Vec<CompositionId> = owner
+            .iter()
+            .filter(|(_, s)| **s == shard)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in shard_rows {
+            owner.remove(&id);
+            compositions.remove(&id);
+            if let Some((ns, name)) = names_reverse.remove(&id) {
+                names.remove(&(ns, name.clone()));
+                name_seqs.remove(&(ns, name));
+            }
+        }
+        let mut installed = std::collections::HashSet::new();
+        for comp in base.compositions {
+            if owner.get(&comp.id).is_some_and(|s| *s != shard) {
+                continue;
+            }
+            owner.insert(comp.id, shard);
+            installed.insert(comp.id);
+            compositions.insert(comp.id, comp);
+        }
+        for (ns, name, id, seq) in base.names {
+            if !installed.contains(&id) {
+                continue;
+            }
+            let key = (ns, name.clone());
+            if let Some(prev) = names.insert(key.clone(), id) {
+                if prev != id {
+                    names_reverse.remove(&prev);
+                }
+            }
+            names_reverse.insert(id, (ns, name));
+            match seq {
+                Some(s) => name_seqs.insert(key, s),
+                None => name_seqs.remove(&key),
+            };
+        }
+        self.last_applied_seq
+            .lock()
+            .insert(shard, base.last_applied);
+        self.stuck_state.lock().insert(shard, None);
+        self.halted.lock().insert(shard, false);
         Ok(())
     }
 }
