@@ -6193,7 +6193,7 @@ Exit: I-Auth1 and the (A) rows at least WIRED, each with a
 
 26 (steps 1–5 first) → 28a → 29 step 1 → 27 → 29 step 2 → 28b. The owed
 decisions are collected here so the owner can answer them together:
-D26a–f, D27a–d, D28a–f, D29a–f.
+D26a–f, D27a–d, D28a–g, D29a–f. Decided so far: D28a, D28c and D28g (2026-12-16 to 2026-12-18).
 
 ### Phase 26 step 1: shred-compliance kernel fixed (2026-12-17)
 
@@ -6611,7 +6611,11 @@ it, no interim). D1 (hydrator pull) and D4 (wipe and refuse) were decided
   - Also found: two old kiseki store trees under `~/.config/gh/kiseki`
     and `~/.config/gcloud/kiseki` (2026-06-03, 574 MB). The tier
     resolver can place stores on any mount in the device inventory.
-    Reported to the owner, not deleted.
+    Reported to the owner, not deleted. On 2026-12-18 they turned out
+    to be fjall stores, not gh or gcloud data, and neither path is a
+    mount. With the owner's leave they were deleted. The owner confirms
+    there is no production install and this is the only dev box doing
+    work, so membership work (#342) carries no live-cluster risk.
 - **Owed: D28f, split ordering and rollback (28b step 4, #338).** I-L17
   needs the map change and the new shard's creation to be one atomic
   update. They live in two Raft groups: the control plane and the shard
@@ -6622,3 +6626,42 @@ it, no interim). D1 (hydrator pull) and D4 (wipe and refuse) were decided
   add a replica once history is pruned, because the joiner could not
   obtain the base. A joiner's hydrator now halts on the gap and pulls the
   base. Lifting the guard is part of #342's membership-adapter build.
+- **Lean after §D6.2 (checked 2026-12-18): no change needed.**
+  - #387 touched no `*_kernel.rs` and nothing under `verification/`.
+  - `HydratorCompactionGap` installs `(base, p)` on a halted shard iff
+    `lastAppliedSeq ≤ p`, in one step with `lastAppliedSeq`. This is
+    rev 6's atomicity.
+  - The code installs only if `p > last_applied` and the retained log
+    starts at or before `p + 1`. That guard is stricter, so every install
+    the code makes is one the model allows.
+  - The `earliest_visible_seq` fix is below the model, which takes gap
+    detection as an event. Its unit test covers it.
+- **28b step 5 (#342) started 2026-12-18**, branch
+  `parity/342-membership`.
+- **#342 needs a node outside each shard's voter set, and none can
+  exist (found 2026-12-18, by reading).**
+  - I-N3 requires a replacement voter on a surviving node that is not
+    already in the shard's voter set. I-N4 requires the operator to add
+    that node first.
+  - ADR-026 §"Raft group configuration" says a log shard group has 3
+    members spread across the storage nodes.
+  - The code makes every node a voter of every shard:
+    `RaftShardStore::initialize_shard` passes `self.peers`, the whole
+    static peer map, to `initialize_membership`. The control-plane group
+    is the same.
+  - No path adds a node to a running cluster.
+  - So on any cluster a drain either has no replacement host or, if it
+    only removed the target, would break I-N3's wording. This layer is
+    wrong: the code does not build ADR-026. The spec is not in question.
+  - Building ADR-026's 3-of-N placement changes every cluster with
+    more than 3 nodes. A non-member node must route through the shard
+    map's leader endpoint. Scope and order: **D28g, owed (owner)**.
+- **D28g decided 2026-12-18 (owner): build ADR-026's 3-of-N placement
+  first.** Each shard gets 3 voters chosen by placement. A node that is
+  not a member routes through the shard map's leader endpoint. #342's
+  drain is then built against a 4-node cluster. This takes several PRs.
+- **D28a decided 2026-12-18 (owner): persist the shard snapshot**
+  (ADR-040 §D6). Purging stays on, and a restart loads the snapshot.
+  `SnapshotPolicy::Never` was rejected.
+- **Order from here:** D28a (#372, urgent), then D28g placement, then
+  #342's drain. Step 4 (#338) still waits on D28f.
