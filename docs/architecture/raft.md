@@ -210,7 +210,7 @@ Replicated command sets:
 | Group | Commands |
 |---|---|
 | Shard log | `AppendDelta`, `ChunkAndDelta`, `IncorporateIntent(s)`, `Increment/DecrementChunkRefcount`, `SetMaintenance`, `AdvanceWatermark`, `SetShardState`, `UpdateShardRange`, `SetShardConfig` |
-| Control plane | `CreateNamespace`, `RecordSplit`, `RecordMerge`, `RetireShard`, `UpsertNodeInventory`, `SetPlacementPolicy`, `SetWorkloadParams` — no tenant or node-lifecycle commands |
+| Control plane | `CreateNamespace`, `RecordSplit`, `RecordMerge`, `RetireShard`, `UpsertNodeInventory`, `SetPlacementPolicy`, `SetWorkloadParams`, `SetNodeDraining` (ADR-035 §2, #342) — no tenant commands |
 | System keys and tenant KEKs | one `KeyCommand` type for both groups: `CreateEpoch`, `RotateToEpoch` (no writer), `MarkMigrationComplete`, `CreateTenant`, `RotateTenantKek`, `ShredTenant` |
 | Audit | `AppendEvent`, `AppendEventAt` — the state machine exists but the server does not run it; the audit log is in memory |
 

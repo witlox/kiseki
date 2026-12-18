@@ -6783,3 +6783,88 @@ through the shard map):
   - A node removed from a shard entirely would be re-added as a learner
     by `ensure_learners`. #342's drain needs an exclusion set for
     evicted nodes.
+
+### Phase 28b step 5: #342 drain, design (2026-12-18)
+
+Settled by ADR-035 and D28g stage 1; nothing owed.
+
+- **Node state in the control plane (ADR-035 §2).** A new
+  `ControlCommand::SetNodeDraining { node_id, draining }` is replicated.
+  The apply hook hands the draining set to `RaftShardStore` on every
+  node.
+- **Leaders act locally.** Each shard leader, on its ~500 ms tick:
+  - skips draining nodes when it adds learners;
+  - for each draining voter, if a learner that is not draining has
+    caught up (`can_promote_caught_up_learner`), adds it as a voter,
+    then removes the target entirely. This is promote-before-remove, so
+    the shard never drops below RF (I-N3).
+  - A leader that is itself draining first hands leadership to another
+    voter (I-N2).
+  - A shard whose voters are every node (the bootstrap shard) has no
+    learner to promote. It drops the target only while at least RF
+    voters remain.
+- **Admission (I-N4).** `POST /admin/drains` refuses unless enough
+  non-draining nodes remain to hold RF voters. Otherwise it submits the
+  command. Cancellation (I-N7) submits `draining: false`. Replacements
+  already made stay.
+- **Done-when (#342):** a 6-node scenario tagged `@lemma:I-N3`, with a
+  killed mutant.
+
+### Phase 28b step 5: #342 built, I-N3 WIRED (2026-12-18)
+
+- **Built** to the design above.
+  - `ControlCommand::SetNodeDraining` keeps the draining set in the
+    control-plane state and its snapshot. The apply hook copies it to
+    each node's `RaftShardStore`.
+  - `drain_driver` runs on every node. For each shard the node leads it
+    plans one step per tick: hand off leadership (I-N2), promote a
+    caught-up learner (I-N3), remove the target, or remove a draining
+    learner.
+  - `POST /admin/drains` checks I-N4 with `can_drain_node`. Cancel
+    replicates `draining: false`.
+  - New placements skip draining nodes, at namespace create and at
+    split. `ensure_learners` skips them too.
+  - The old refusal (`DRAIN_EXECUTION_WIRED`) and its test are gone.
+- **Checks run.**
+  - New `@lemma:I-N3` scenario on 6 nodes passes: every shard ends with
+    3 voters, node-2 holds no slot, and the data reads back from node-3.
+  - `verification/mutants/I-N3.patch` stops spawning the driver. Killed:
+    node-2 stayed a voter.
+  - The 3-node refusal scenario is now I-N4's "insufficient capacity to
+    maintain RF=3", and it passes. The other "(I-N" scenarios pass
+    (7 in total).
+  - `plan` unit tests cover promote-before-remove, the leader handoff,
+    all-voter shards, learners, and followers.
+- **Gate:** 24 UNBUILT, 12 WIRED, 9 ENFORCED.
+- **Not done.**
+  - ENFORCED needs a kernel ⇒ lemma bridge for I-N3.
+  - I-N5's concurrency cap (I-SF4).
+  - I-N6 drain audit events, and the `Draining → Evicted` state (the
+    in-memory `DrainOrchestrator` is still test-only).
+  - Native-client steering and pNFS layout recall on drain. These went
+    through the orchestrator's event bus, which production never fed.
+  - The scenario checks the end state, not every intermediate step.
+- **Tier 2 on #391 (2026-12-18):** the job was cancelled at its
+  45-minute limit. GH #255's write step hung in its first 12,000-object
+  phase, which runs before any drain. Each PUT used a client with no
+  timeout, so one unanswered request blocked the step forever. Each PUT
+  now times out after 30 s and retries until its 60 s deadline, so a
+  repeat fails with a message instead of a cancel. Why the server left a
+  PUT unanswered on CI is not known. The scenario passed twice locally on
+  this branch.
+- **Tier 2 on #391, second cancel (2026-12-18): root cause.** The I-N3
+  scenario used the shared 6-node singleton and left node-2 drained.
+  GH #255 runs next on that cluster, writes round-robin through every
+  node (node-2 included), and its write phase stalled until the job
+  limit. Reproduced locally: running the `multi-node-raft` feature in CI
+  order stalled #255 at the same step; #255 alone passes. The drain
+  scenario now uses its own 6-node cluster (`acquire_cluster_6_drain`).
+  The 30 s PUT bound from the first cancel stays.
+- **Product gap this exposed (recorded, not fixed).** ADR-035's table:
+  a Draining node serves "existing shards only", and an Evicted node
+  serves nothing. Without the Evicted state, a fully drained node stays
+  Draining and keeps accepting S3 requests for namespaces it holds no
+  slot in, and those PUTs stalled instead of being refused. The harness
+  wrote no node logs (`KISEKI_HARNESS_LOG_DIR` unset), so where they
+  stall is not known. This waits on building Eviction (I-N1, ADR-035
+  phase 3).

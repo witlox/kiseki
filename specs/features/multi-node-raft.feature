@@ -654,15 +654,29 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And ListShards via node-1 admin gRPC reports both halves of the split
     And the bootstrap shard remains queryable on every node
 
-  # GH #342 (owner, 2026-12-15): nothing in production calls
-  # `execute_drain`, so a drain migrates no shard and replaces no voter.
-  # Until it does, a drain request is refused for that reason.
+  # I-N4 (ADR-035 §3): a 3-node cluster cannot drain a node without first
+  # adding one, since the other two cannot hold RF=3 voters.
   @integration @multi-node @shard-mgmt
-  Scenario: A node drain is refused until drain execution is wired (GH #342)
+  Scenario: A drain that would leave fewer than RF voters is refused (I-N4)
     Given a 3-node kiseki cluster
     When the operator requests a drain of node-3 via node-1's admin HTTP API
-    Then the drain is refused naming its unbuilt execution
+    Then the drain is refused for insufficient capacity to maintain RF
     And node-1's admin HTTP API lists no drain in progress
+
+  # GH #342 (ADR-035 §3, I-N2/I-N3): the drain is replicated through the
+  # control plane. Each shard leader promotes a caught-up learner and only
+  # then removes the drained node, so no shard drops below 3 voters, and
+  # the node ends with no slot at all. Data written before the drain still
+  # reads back.
+  @integration @multi-node @cross-node @lemma:I-N3
+  Scenario: A drained node's voter slots move to caught-up learners (I-N3, GH #342)
+    Given a 6-node kiseki cluster of its own for draining
+    And a 6-shard namespace "drn" with leaders distributed across the cluster
+    And every shard of the namespace has 3 voters and the other nodes as learners
+    When 30 distinct 64KB objects are written via S3 to node-1
+    And the operator drains node-2
+    Then node-2 holds no slot in any shard of the namespace, which keep 3 voters each, seen from node-1
+    And each object reads back identically from node-3
 
   # ADR-033 §4 (Phase B): the control-plane Raft group's apply hook
   # creates the new shard's per-shard Raft group locally on every

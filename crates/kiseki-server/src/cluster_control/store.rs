@@ -59,6 +59,17 @@ pub trait ApplyHook: Send + Sync + 'static {
         let _ = (shard_id, members);
     }
 
+    /// #342 / ADR-035 §2: the full set of draining nodes, after every
+    /// `SetNodeDraining` apply and on snapshot install. Default no-op.
+    fn on_draining_nodes(&self, draining: &std::collections::BTreeSet<NodeId>) {
+        let _ = draining;
+    }
+
+    /// #342: one `SetNodeDraining` applied. Default no-op.
+    fn on_node_draining(&self, node_id: NodeId, draining: bool) {
+        let _ = (node_id, draining);
+    }
+
     /// Called once per shard listed in `CreateNamespace`. Each node
     /// locally creates the shard's Raft group; node 1 (bootstrap)
     /// initializes it.
@@ -358,6 +369,15 @@ impl ShardStoreApplyHook {
 }
 
 impl ApplyHook for ShardStoreApplyHook {
+    fn on_draining_nodes(&self, draining: &std::collections::BTreeSet<NodeId>) {
+        self.raft_store
+            .set_draining_nodes(draining.iter().map(|n| n.0).collect());
+    }
+
+    fn on_node_draining(&self, node_id: NodeId, draining: bool) {
+        self.raft_store.set_node_draining(node_id.0, draining);
+    }
+
     fn on_shard_members(&self, shard_id: ShardId, members: &[NodeId]) {
         self.raft_store
             .set_shard_voters(shard_id, members.iter().map(|n| n.0).collect());
@@ -846,6 +866,9 @@ impl OpenRaftControlStore {
             ControlCommand::UpsertNodeInventory { .. }
             | ControlCommand::SetPlacementPolicy { .. }
             | ControlCommand::SetWorkloadParams { .. } => {}
+            ControlCommand::SetNodeDraining { node_id, draining } => {
+                hook.on_node_draining(*node_id, *draining);
+            }
         }
     }
 }

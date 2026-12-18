@@ -135,6 +135,9 @@ pub struct ControlSnapshot {
     /// pre-upgrade snapshots decodable.
     #[serde(default)]
     pub catalog: ClusterDeviceCatalog,
+    /// ADR-035 §2 / #342: nodes being drained.
+    #[serde(default)]
+    pub draining_nodes: std::collections::BTreeSet<NodeId>,
 }
 
 /// Inner state shared between the `RaftStateMachine` impl and
@@ -158,6 +161,8 @@ pub(crate) struct StateMachineInner {
     /// `SetWorkloadParams` applies. Read by every node's
     /// `await_catalog_ready` + resolver at boot.
     pub(crate) catalog: ClusterDeviceCatalog,
+    /// ADR-035 §2 / #342: nodes being drained.
+    pub(crate) draining_nodes: std::collections::BTreeSet<NodeId>,
     pub(crate) last_applied_log: Option<LogIdOf<C>>,
     pub(crate) last_membership: StoredMembershipOf<C>,
 }
@@ -167,6 +172,7 @@ impl StateMachineInner {
         Self {
             namespaces: HashMap::new(),
             catalog: ClusterDeviceCatalog::default(),
+            draining_nodes: std::collections::BTreeSet::new(),
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
         }
@@ -359,6 +365,14 @@ impl StateMachineInner {
                         }
                     }
                 }
+            }
+            ControlCommand::SetNodeDraining { node_id, draining } => {
+                if *draining {
+                    self.draining_nodes.insert(*node_id);
+                } else {
+                    self.draining_nodes.remove(node_id);
+                }
+                ControlResponse::Applied
             }
             ControlCommand::SetWorkloadParams { params } => {
                 // I-DI9 also fires for workload-param changes:
@@ -569,8 +583,14 @@ impl ControlStateMachine {
             | ControlCommand::RetireShard { .. }
             | ControlCommand::UpsertNodeInventory { .. }
             | ControlCommand::SetPlacementPolicy { .. }
-            | ControlCommand::SetWorkloadParams { .. } => {}
+            | ControlCommand::SetWorkloadParams { .. }
+            | ControlCommand::SetNodeDraining { .. } => {}
         }
+    }
+
+    /// ADR-035 §2 / #342: the nodes currently draining.
+    pub async fn draining_nodes(&self) -> std::collections::BTreeSet<NodeId> {
+        self.inner.lock().await.draining_nodes.clone()
     }
 
     /// Snapshot of the full state — for tests and read-side admin RPCs.
@@ -580,6 +600,7 @@ impl ControlStateMachine {
         ControlSnapshot {
             namespaces: inner.namespaces.clone(),
             catalog: inner.catalog.clone(),
+            draining_nodes: inner.draining_nodes.clone(),
         }
     }
 
@@ -613,6 +634,7 @@ impl RaftSnapshotBuilder<C> for ControlStateMachine {
         let snap = ControlSnapshot {
             namespaces: inner.namespaces.clone(),
             catalog: inner.catalog.clone(),
+            draining_nodes: inner.draining_nodes.clone(),
         };
         let data = serde_json::to_vec(&snap).map_err(io::Error::other)?;
         let snapshot_id = format!(
@@ -787,10 +809,13 @@ impl RaftStateMachine<C> for ControlStateMachine {
             for (ns_id, ns_snap) in &snap.namespaces {
                 hook.on_namespace_applied(ns_id, ns_snap.tenant_id, &ns_snap.fidelity);
             }
+            // #342: a node catching up by snapshot learns the draining set.
+            hook.on_draining_nodes(&snap.draining_nodes);
         }
         let mut inner = self.inner.lock().await;
         inner.namespaces = snap.namespaces;
         inner.catalog = snap.catalog;
+        inner.draining_nodes = snap.draining_nodes;
         inner.last_applied_log = meta.last_log_id;
         inner.last_membership = meta.last_membership.clone();
         Ok(())
@@ -804,6 +829,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
         let snap = ControlSnapshot {
             namespaces: inner.namespaces.clone(),
             catalog: inner.catalog.clone(),
+            draining_nodes: inner.draining_nodes.clone(),
         };
         let data = serde_json::to_vec(&snap).map_err(io::Error::other)?;
         let meta = SnapshotMetaOf::<C> {
@@ -921,6 +947,7 @@ mod tests {
         let snap = ControlSnapshot {
             namespaces,
             catalog: ClusterDeviceCatalog::default(),
+            draining_nodes: std::collections::BTreeSet::new(),
         };
         let data = serde_json::to_vec(&snap).unwrap();
         let meta = SnapshotMetaOf::<C> {
@@ -1134,6 +1161,7 @@ mod tests {
         let snap = ControlSnapshot {
             namespaces: sm.namespaces.clone(),
             catalog: sm.catalog.clone(),
+            draining_nodes: std::collections::BTreeSet::new(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -1316,6 +1344,7 @@ mod tests {
         let snap = ControlSnapshot {
             namespaces: sm.namespaces.clone(),
             catalog: sm.catalog.clone(),
+            draining_nodes: std::collections::BTreeSet::new(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");

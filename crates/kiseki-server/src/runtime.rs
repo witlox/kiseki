@@ -3271,6 +3271,9 @@ pub async fn run_main(
         // shard's other voters over the Raft aux channel, as the watermark
         // gather does (plaintext, like that gather).
         if let Some(ref shard_store) = raft_shard_store_for_admin {
+            // #342 (ADR-035 §3): every node drives the drain steps for the
+            // shards it leads, from the control plane's draining set.
+            crate::drain_driver::spawn(Arc::clone(shard_store));
             let export = Arc::new(kiseki_composition::base_transfer::BaseExportService::new(
                 gw.compositions_handle(),
             ));

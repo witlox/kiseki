@@ -127,6 +127,15 @@ pub enum ControlCommand {
         /// The new workload params to install.
         params: WorkloadParams,
     },
+    /// ADR-035 §2 / #342: mark a node draining (`DrainNode`) or not
+    /// (`CancelDrain`, I-N7). Every shard leader then moves its voter slot
+    /// to a caught-up learner and removes it (I-N3). Idempotent.
+    SetNodeDraining {
+        /// The node being drained.
+        node_id: NodeId,
+        /// `true` to drain, `false` to cancel.
+        draining: bool,
+    },
 }
 
 // I-K8-style courtesy: Display omits payload bytes (key ranges) so
@@ -181,6 +190,13 @@ impl std::fmt::Display for ControlCommand {
                 "SetWorkloadParams(avg_file_bytes={}, R={}, headroom_pct={})",
                 params.avg_file_bytes, params.metadata_replication, params.fast_headroom_pct,
             ),
+            Self::SetNodeDraining { node_id, draining } => {
+                write!(
+                    f,
+                    "SetNodeDraining(node={}, draining={draining})",
+                    node_id.0
+                )
+            }
         }
     }
 }

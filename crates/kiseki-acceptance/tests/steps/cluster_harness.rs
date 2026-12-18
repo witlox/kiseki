@@ -819,6 +819,19 @@ pub async fn acquire_cluster_3_split_routing() -> Result<Arc<Mutex<ClusterHarnes
     .await
 }
 
+static CLUSTER_6_DRAIN: ClusterCell = OnceCell::const_new();
+
+/// A 6-node cluster for the #342 drain scenario. A drain leaves the node
+/// without a slot, so sharing the 6-node singleton left the next scenario
+/// on it (GH #255) writing through a drained node: Tier 2 on #391 timed
+/// out twice that way.
+pub async fn acquire_cluster_6_drain() -> Result<Arc<Mutex<ClusterHarness>>, String> {
+    acquire_cached(&CLUSTER_6_DRAIN, "6-node drain", || {
+        ClusterHarness::start(NODE_COUNT_6)
+    })
+    .await
+}
+
 static CLUSTER_1_MTLS: ClusterCell = OnceCell::const_new();
 
 /// Acquire the shared single-node cluster handle in mTLS mode. Used

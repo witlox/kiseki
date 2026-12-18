@@ -16,7 +16,7 @@
 # rules reachable ONLY through a wrapper nothing calls, and rules
 # reachable ONLY from test code.
 #
-# 30 entries.
+# 25 entries.
 
 advisory_policy_kernel::uniform_scope_error_code
 audit_policy_kernel::audit_consumer_allows_delta_gc
@@ -32,7 +32,6 @@ native_gateway_kernel::next_monotonic_inode
 native_gateway_kernel::stream_open_admitted
 native_gateway_kernel::trusted_compute_config_admissible
 native_gateway_kernel::workflow_ref_write_policy_outcome
-node_drain_kernel::can_promote_caught_up_learner
 node_drain_kernel::migration_within_concurrency_cap
 pnfs_security_kernel::node_eligible_for_new_layout
 pnfs_security_kernel::pnfs_fh_valid_on_ds
