@@ -7393,3 +7393,87 @@ Confirmed by the owner the same day ("yes" to all four proposals):
   - The plaintext profile still grants admin. It is the development
     profile, and TLS is not yet mandatory in production (an open
     question from the D29 review).
+
+### D28e build: durable holds, design (2026-12-18)
+
+- **Settled by ADR-051 rev 2 interim Alternative C and the owner's D28e
+  answer.** While any hold is active anywhere, no chunk data is
+  reclaimed on either path. No new decision is needed.
+- **Why not per-tenant:** the orphan scrub cannot tell a fragment's
+  tenant. Its oracle is fixed to one shard and tenant (gate-1 finding),
+  so a tenant-scoped check cannot be enforced there.
+- **Build:**
+  - `cluster_control` commands `SetRetentionHold { hold_id, scope,
+    at_ms }` and `ReleaseRetentionHold { hold_id }`. The holds are kept in
+    the control-plane state and snapshot. The scope is stored as
+    org or namespace, which fixes the org-in-namespace-field bug.
+  - The apply hook keeps a per-node active-hold count, so the reclaim
+    check is a cheap, synchronous read of replicated state.
+  - A `ReclaimFence` is consulted by the gateway's delete-path
+    `delete_distributed` and by the orphan scrub. While a hold is
+    active, the fragment is kept.
+  - `ControlService.SetRetentionHold` submits through an injected hold
+    registry. Where none is wired (single node, no control-plane Raft)
+    it keeps refusing (the D28e interim).
+- **Out of scope:** namespace-precise reclaim (ADR-051 §1 `released_by`)
+  and the hold-before-shred order (D26a).
+- **Refined after reading the code (same day):**
+  - **Five reclaim paths, one choke point.** Chunk data is physically
+    removed by: the gateway delete-path `delete_distributed` (and
+    `slab_store.rs`), the peers' `DeleteFragment` handler, the orphan
+    scrub's `LocalChunkDeleter`, the periodic local `gc()` sweep, and the
+    test-knob HTTP delete. All of them end in the node's local store
+    (`SyncBridge`) through `delete_fragment` or `gc`. The fence sits
+    there, so no path can bypass it. `delete_chunk_force` (the
+    `KISEKI_ENABLE_TEST_KNOBS` fault injector, which simulates disk loss)
+    is not fenced.
+  - **Consistency.** A hold is acked only after every voter has matched
+    it (`submit_and_wait_for_voters`, as `CreateNamespace` does). Each
+    node's fence is closed at boot. It is open only while the node knows
+    the current leader, its `committed` log id is from the current term,
+    and it has applied through `committed`. Every hold committed before
+    that point is then applied locally. A restart, an election or a lag
+    closes the fence. A partitioned node whose metrics look current can
+    still miss a hold, but that hold's RPC timed out and was not acked.
+    "Acked ⇒ honoured" holds.
+  - **TTL.** `ttl_seconds` is recorded, but a hold stays active until
+    released. Over-enforcing is permitted (ADR-051 rev 2 decision 4).
+    Automatic expiry is owed.
+  - **Single node, no control-plane Raft:** the fence stays open and
+    `SetRetentionHold` keeps refusing.
+- **Built (same day):**
+  - `kiseki-chunk::ReclaimFence`, consulted by `SyncBridge::gc` (frees
+    nothing) and `SyncBridge::delete_fragment` (`RetentionHoldActive`).
+  - Control-plane commands `SetRetentionHold` and
+    `ReleaseRetentionHold`; `retention_holds` in the state and the
+    snapshot (`serde(default)`, so older snapshots decode with none).
+    The state machine sets the fence's hold count after every apply
+    batch and every snapshot install.
+  - `OpenRaftControlStore::spawn_reclaim_fence_watch` sets the catch-up
+    flag from the Raft metrics.
+  - `kiseki-control::RetentionHoldRegistry`, implemented by
+    `ControlRaftHoldRegistry`. It submits on the control leader with
+    `submit_and_wait_for_voters`. A follower answers `Unavailable` and
+    names the leader. Forwarding to the leader is owed.
+  - ControlService records holds through the registry and refuses
+    without one.
+- **Tests:**
+  - Unit tests: the fence's states; a fenced `SyncBridge`; holds as
+    replicated state (idempotent apply, snapshot round trip, a pre-hold
+    snapshot decodes, the fence follows an install); the catch-up
+    truth table; the RPC routed to the registry and refused without one.
+  - Scenario "No node reclaims a deleted chunk while a retention hold is
+    in force (I-C2b)" (`chunk-storage.feature`, 3 nodes, GC every
+    second). It passes. Two mutants were run by hand, both killed at
+    "every node still holds the chunk":
+    - `SyncBridge` ignores the fence: every node reclaimed, so the
+      delete fan-out does remove peer copies and the fence stops it;
+    - apply does not tell the fence.
+  - The scenario's last step is its control: after release, node-1's GC
+    reclaims the chunk.
+- **Not exercised by the scenario:**
+  - The orphan scrub path. It reaches the same `delete_fragment`, so the
+    fence covers it structurally, but no test runs the scrub under a
+    hold.
+  - A restart under a hold (the catch-up gate).
+  - A partitioned node.

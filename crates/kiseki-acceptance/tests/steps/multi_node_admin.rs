@@ -2482,3 +2482,154 @@ async fn then_every_shard_has_placed_voters(w: &mut KisekiWorld, want_voters: us
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
 }
+
+// ---------------------------------------------------------------------------
+// D28e: durable retention holds (ADR-051 rev 2, Alternative C). A hold is
+// placed through ControlService on the control-plane leader; while it is in
+// force no node reclaims a deleted chunk, and once released the chunk goes.
+// ---------------------------------------------------------------------------
+
+#[given("a 3-node kiseki cluster whose chunk GC runs every second")]
+async fn given_3_node_fast_gc(w: &mut KisekiWorld) {
+    let cluster_arc = crate::steps::cluster_harness::acquire_cluster_3_fast_gc()
+        .await
+        .expect("failed to start 3-node fast-GC cluster");
+    let guard = cluster_arc.lock_owned().await;
+    assert!(guard.leader_id().await.is_some(), "no elected leader");
+    w.cluster.cluster_guard = Some(guard);
+    w.cluster.bucket = Some("default".to_owned());
+    w.cluster.key = Some(crate::steps::multi_node::unique_key());
+}
+
+/// The control-plane leader, as node-1 sees it, once one is known.
+async fn control_leader(guard: &crate::steps::cluster_harness::ClusterHarness) -> u64 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if let Some(l) = get_json(guard.node(1), "admin/test/control/leader")
+            .await
+            .get("leader_id")
+            .and_then(serde_json::Value::as_u64)
+        {
+            return l;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no control-plane leader within 30s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+async fn control_client(
+    node: &crate::steps::cluster_harness::NodeHandle,
+) -> kiseki_proto::v1::control_service_client::ControlServiceClient<Channel> {
+    let url = format!("http://127.0.0.1:{}", node.ports.grpc_data);
+    let channel = Endpoint::from_shared(url)
+        .expect("control gRPC endpoint")
+        .connect()
+        .await
+        .expect("connect ControlService");
+    kiseki_proto::v1::control_service_client::ControlServiceClient::new(channel)
+}
+
+#[when(
+    regex = r#"^retention hold "([^"]+)" is placed on namespace "([^"]+)" through the control-plane leader$"#
+)]
+async fn when_hold_placed(w: &mut KisekiWorld, hold_id: String, ns: String) {
+    let guard = cluster(w);
+    let leader = control_leader(guard).await;
+    control_client(guard.node(leader))
+        .await
+        .set_retention_hold(pb::SetRetentionHoldRequest {
+            hold_id,
+            scope: Some(pb::set_retention_hold_request::Scope::NamespaceId(
+                pb::NamespaceId { value: ns },
+            )),
+            ttl_seconds: 0,
+            reason: "bdd".to_owned(),
+        })
+        .await
+        .expect("SetRetentionHold on the control-plane leader must be accepted");
+}
+
+#[when(regex = r#"^retention hold "([^"]+)" is released through the control-plane leader$"#)]
+async fn when_hold_released(w: &mut KisekiWorld, hold_id: String) {
+    let guard = cluster(w);
+    let leader = control_leader(guard).await;
+    control_client(guard.node(leader))
+        .await
+        .release_retention_hold(pb::ReleaseRetentionHoldRequest { hold_id })
+        .await
+        .expect("ReleaseRetentionHold must be accepted");
+}
+
+#[when("the composition's chunks are recorded")]
+async fn when_chunks_recorded(w: &mut KisekiWorld) {
+    let etag = w.cluster.last_etag.clone().expect("etag missing");
+    let chunks = crate::steps::multi_node::composition_chunks_any_node(cluster(w), &etag).await;
+    assert!(!chunks.is_empty(), "no chunks for composition {etag}");
+    w.cluster.recorded_chunks = chunks;
+    let (chunks, holders) = nodes_holding_chunks_by_id(w).await;
+    assert_eq!(
+        holders,
+        vec![1, 2, 3],
+        "before the delete every node must hold the chunk ({chunks:?})"
+    );
+}
+
+#[then(regex = r"^after (\d+) seconds every node still holds the chunk$")]
+async fn then_every_node_still_holds(w: &mut KisekiWorld, secs: u64) {
+    tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+    let (chunks, holders) = nodes_holding_chunks_by_id(w).await;
+    assert_eq!(
+        holders,
+        vec![1, 2, 3],
+        "a retention hold is in force, yet a node reclaimed the deleted chunk \
+         {chunks:?} (ADR-051 rev 2 Alternative C)"
+    );
+}
+
+#[then(regex = r"^within (\d+) seconds node-1 no longer holds the chunk$")]
+async fn then_node1_reclaims(w: &mut KisekiWorld, secs: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        let (chunks, holders) = nodes_holding_chunks_by_id(w).await;
+        if !holders.contains(&1) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the hold is released, yet node-1 still holds the deleted chunk \
+             {chunks:?} after {secs}s (holders {holders:?})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+/// As [`nodes_holding_chunks`], over the chunk ids recorded before the
+/// delete (the composition is gone after it).
+async fn nodes_holding_chunks_by_id(w: &KisekiWorld) -> (Vec<String>, Vec<u64>) {
+    let chunks = w.cluster.recorded_chunks.clone();
+    assert!(!chunks.is_empty(), "record the chunks before the delete");
+    let guard = cluster(w);
+    let mut holders = Vec::new();
+    for node in guard.nodes() {
+        let mut has = false;
+        for c in &chunks {
+            let v = get_json(node, &format!("admin/chunk/{c}")).await;
+            let local = v
+                .get("has_chunk_local")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
+            let frags = v
+                .get("fragments_local")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            has |= local || frags;
+        }
+        if has {
+            holders.push(node.node_id);
+        }
+    }
+    (chunks, holders)
+}

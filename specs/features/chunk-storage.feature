@@ -211,6 +211,25 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
     When the first key is deleted via S3 DELETE
     Then within 30 seconds the shared chunk's refcount on the leader drops to 1 and no node tombstones it
 
+  # I-C2b, ADR-051 rev 2 Alternative C (D28e): while any retention hold
+  # is in force no node reclaims chunk data, on any path. The hold is
+  # placed through ControlService on the control-plane leader and is
+  # acknowledged only once every node has it. The last step is the
+  # falsifier's control: once the hold is released the same delete does
+  # reclaim, so the chunk surviving above is the hold's doing.
+  # Escalation 2026-12-15-retention-hold-does-not-reach-chunk-deletion.
+  @integration @multi-node @cross-node @lemma:I-C2b
+  Scenario: No node reclaims a deleted chunk while a retention hold is in force (I-C2b)
+    Given a 3-node kiseki cluster whose chunk GC runs every second
+    When a client writes 1MB via S3 PUT to node-1
+    And every follower has received the fragment
+    And the composition's chunks are recorded
+    And retention hold "litigation-1" is placed on namespace "default" through the control-plane leader
+    And the composition is deleted via S3 DELETE on node-1
+    Then after 5 seconds every node still holds the chunk
+    When retention hold "litigation-1" is released through the control-plane leader
+    Then within 30 seconds node-1 no longer holds the chunk
+
   # --- Multi-node integration (requires multi-server harness) ---
 
   @integration

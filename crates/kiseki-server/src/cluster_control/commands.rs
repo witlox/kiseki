@@ -153,6 +153,45 @@ pub enum ControlCommand {
         /// `true` to drain, `false` to cancel.
         draining: bool,
     },
+    /// ADR-051 rev 2 / D28e: place a retention hold. While any hold is
+    /// in the replicated state, no node reclaims chunk data (Alternative
+    /// C). Idempotent: a hold id already present keeps its first record.
+    SetRetentionHold {
+        /// Caller-chosen hold id.
+        hold_id: String,
+        /// The record kept for the hold.
+        record: RetentionHoldRecord,
+    },
+    /// Release a retention hold. Idempotent.
+    ReleaseRetentionHold {
+        /// The hold to release.
+        hold_id: String,
+    },
+}
+
+/// What a retention hold covers. Recorded for the namespace-precise
+/// enforcement ADR-051 §1 owes; Alternative C does not read it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum RetentionHoldScope {
+    /// Every namespace of a tenant.
+    Org(kiseki_common::ids::OrgId),
+    /// One namespace.
+    Namespace(String),
+}
+
+/// One retention hold in the control-plane state.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RetentionHoldRecord {
+    /// What the hold covers.
+    pub scope: RetentionHoldScope,
+    /// The proposer's wall clock when the hold was placed.
+    pub at_ms: u64,
+    /// Requested lifetime; 0 means until released. Recorded only: a hold
+    /// stays active until released (over-enforcing is permitted, ADR-051
+    /// rev 2 decision 4; automatic expiry is owed).
+    pub ttl_seconds: u64,
+    /// Operator-supplied reason.
+    pub reason: String,
 }
 
 // I-K8-style courtesy: Display omits payload bytes (key ranges) so
@@ -208,6 +247,10 @@ impl std::fmt::Display for ControlCommand {
                 params.avg_file_bytes, params.metadata_replication, params.fast_headroom_pct,
             ),
             Self::SetNodeEvicted { node_id } => write!(f, "SetNodeEvicted(node={})", node_id.0),
+            Self::SetRetentionHold { hold_id, .. } => write!(f, "SetRetentionHold(id={hold_id})"),
+            Self::ReleaseRetentionHold { hold_id } => {
+                write!(f, "ReleaseRetentionHold(id={hold_id})")
+            }
             Self::SetNodeDraining { node_id, draining } => {
                 write!(
                     f,

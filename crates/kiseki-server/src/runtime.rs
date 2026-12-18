@@ -943,6 +943,16 @@ pub async fn run_main(
     // persistent / in-memory paths where there's no control plane.
     let mut apply_hook_for_registry: Option<Arc<crate::cluster_control::ShardStoreApplyHook>> =
         None;
+    // ADR-051 rev 2 Alternative C (D28e): no chunk data is reclaimed on
+    // this node while any retention hold exists. With a control-plane
+    // Raft the fence starts closed and the control state opens it; a
+    // node without one can hold no replicated hold, and `SetRetentionHold`
+    // refuses there.
+    let reclaim_fence = Arc::new(if cfg.node_id > 0 && cfg.raft_peers.len() > 1 {
+        kiseki_chunk::ReclaimFence::new()
+    } else {
+        kiseki_chunk::ReclaimFence::open_without_holds()
+    });
     let log_store: Arc<dyn kiseki_log::LogOps + Send + Sync> = if cfg.node_id > 0
         && cfg.raft_peers.len() > 1
     {
@@ -1048,6 +1058,7 @@ pub async fn run_main(
         // RaftShardStore uses for create_shard).
         let registry_for_ctrl = registry.clone();
         let ctrl_metrics = Arc::clone(&metrics.cluster_control);
+        let fence_for_ctrl = Arc::clone(&reclaim_fence);
         let ctrl_store_res: Result<
             Arc<crate::cluster_control::OpenRaftControlStore>,
             std::io::Error,
@@ -1062,6 +1073,7 @@ pub async fn run_main(
                     bootstrap_flag,
                     Some(ctrl_metrics),
                     Some(shard_map_for_ctrl),
+                    Some(fence_for_ctrl),
                 )
                 .await
                 .map(Arc::new)
@@ -1071,6 +1083,9 @@ pub async fn run_main(
         .map_err(|_| "control-plane raft thread panicked".to_owned())?;
 
         let ctrl_store = ctrl_store_res.map_err(|e| format!("control-plane raft init: {e}"))?;
+        // D28e: the fence opens only once this node has applied everything
+        // the current leader committed, and closes when it stops being so.
+        ctrl_store.spawn_reclaim_fence_watch(Arc::clone(&reclaim_fence));
         tracing::info!(
             node_id = cfg.node_id,
             peers = cfg.raft_peers.len(),
@@ -1472,12 +1487,15 @@ pub async fn run_main(
             flush_interval_ms,
             "chunk store: persistent (raw block, group commit)",
         );
-        Arc::new(kiseki_chunk::SyncBridge::new(store))
+        Arc::new(
+            kiseki_chunk::SyncBridge::new(store).with_reclaim_fence(Arc::clone(&reclaim_fence)),
+        )
     } else {
         tracing::info!("chunk store: in-memory (no persistence)");
-        Arc::new(kiseki_chunk::SyncBridge::new(
-            kiseki_chunk::ChunkStore::new(),
-        ))
+        Arc::new(
+            kiseki_chunk::SyncBridge::new(kiseki_chunk::ChunkStore::new())
+                .with_reclaim_fence(Arc::clone(&reclaim_fence)),
+        )
     };
 
     // GH #36 — periodic chunk GC. `decrement_refcount` (called by the
@@ -3529,10 +3547,22 @@ pub async fn run_main(
     // Control plane (ADR-027: Rust-only).
     // The tenant + namespace stores are pre-built above so the admin
     // UI shares the same in-memory state as this gRPC service.
-    let control_svc = ControlServiceServer::new(ControlGrpc::with_namespaces(
+    let mut control_grpc = ControlGrpc::with_namespaces(
         Arc::clone(&control_tenants_for_ui),
         Arc::clone(&control_namespaces_for_ui),
-    ));
+    );
+    // D28e: with a control-plane Raft, retention holds are recorded there
+    // and every node's reclaim fence honours them; without one,
+    // `SetRetentionHold` refuses.
+    if let Some(ctrl) = cluster_control_store.as_ref() {
+        control_grpc = control_grpc.with_hold_registry(Arc::new(
+            crate::cluster_control::hold_registry::ControlRaftHoldRegistry::new(
+                Arc::clone(ctrl),
+                cfg.node_id,
+            ),
+        ));
+    }
+    let control_svc = ControlServiceServer::new(control_grpc);
     tracing::info!("control plane: in-process (ControlService on data-path gRPC)");
 
     let key_svc = KeyManagerServiceServer::new(KeyManagerGrpc::new(key_store));

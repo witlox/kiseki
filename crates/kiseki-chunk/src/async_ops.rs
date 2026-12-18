@@ -292,6 +292,11 @@ pub trait AsyncChunkOps: Send + Sync {
 /// `gc`) that still take `&mut self` on the inner store.
 pub struct SyncBridge<T: ChunkOps + Send + Sync + 'static> {
     inner: Arc<parking_lot::RwLock<T>>,
+    /// ADR-051 rev 2 Alternative C (D28e): every physical reclaim on this
+    /// node passes through `gc` or `delete_fragment` here, so this is
+    /// where a retention hold stops it. `None` (tests, single-purpose
+    /// stores) never refuses.
+    fence: Option<Arc<crate::ReclaimFence>>,
 }
 
 impl<T: ChunkOps + Send + Sync + 'static> SyncBridge<T> {
@@ -300,7 +305,20 @@ impl<T: ChunkOps + Send + Sync + 'static> SyncBridge<T> {
     pub fn new(inner: T) -> Self {
         Self {
             inner: Arc::new(parking_lot::RwLock::new(inner)),
+            fence: None,
         }
+    }
+
+    /// Refuse physical reclaim (`gc`, `delete_fragment`) while `fence`
+    /// is closed.
+    #[must_use]
+    pub fn with_reclaim_fence(mut self, fence: Arc<crate::ReclaimFence>) -> Self {
+        self.fence = Some(fence);
+        self
+    }
+
+    fn reclaim_allowed(&self) -> bool {
+        self.fence.as_ref().is_none_or(|f| f.reclaim_allowed())
     }
 
     /// Borrow the inner lock (test helper / integration glue).
@@ -382,6 +400,9 @@ impl<T: ChunkOps + Send + Sync + 'static> AsyncChunkOps for SyncBridge<T> {
     }
 
     async fn gc(&self) -> u64 {
+        if !self.reclaim_allowed() {
+            return 0;
+        }
         self.inner.write().gc()
     }
 
@@ -435,6 +456,9 @@ impl<T: ChunkOps + Send + Sync + 'static> AsyncChunkOps for SyncBridge<T> {
         chunk_id: &ChunkId,
         fragment_index: u32,
     ) -> Result<bool, ChunkError> {
+        if !self.reclaim_allowed() {
+            return Err(ChunkError::RetentionHoldActive(*chunk_id));
+        }
         self.inner.write().delete_fragment(chunk_id, fragment_index)
     }
 
@@ -514,6 +538,49 @@ mod tests {
             ..Default::default()
         });
         store
+    }
+
+    /// ADR-051 rev 2 Alternative C (D28e): while the fence is closed,
+    /// neither reclaim primitive removes data, and once it opens they do.
+    #[tokio::test]
+    async fn a_closed_reclaim_fence_stops_gc_and_fragment_delete() {
+        let fence = std::sync::Arc::new(crate::ReclaimFence::new());
+        fence.set_caught_up(true);
+        fence.set_held(1);
+        let bridge =
+            SyncBridge::new(store_with_pool("p")).with_reclaim_fence(std::sync::Arc::clone(&fence));
+        let env = make_envelope(0xB1);
+        let chunk_id = env.chunk_id;
+        bridge.write_chunk(env, "p").await.expect("write");
+        bridge
+            .decrement_refcount(&chunk_id)
+            .await
+            .expect("decrement");
+        let frag = ChunkId([0xB2; 32]);
+        bridge
+            .write_fragment(&frag, 0, vec![7; 16])
+            .await
+            .expect("write fragment");
+
+        assert_eq!(bridge.gc().await, 0, "gc reclaimed under a hold");
+        assert!(bridge.read_chunk(&chunk_id, None).await.is_ok());
+        assert!(matches!(
+            bridge.delete_fragment(&frag, 0).await,
+            Err(crate::ChunkError::RetentionHoldActive(_))
+        ));
+        assert_eq!(
+            bridge.read_fragment(&frag, 0).await.expect("kept"),
+            vec![7; 16]
+        );
+
+        // Caught up but lagging again: still closed.
+        fence.set_held(0);
+        fence.set_caught_up(false);
+        assert_eq!(bridge.gc().await, 0, "gc reclaimed before catch-up");
+
+        fence.set_caught_up(true);
+        assert_eq!(bridge.gc().await, 1, "an open fence must let gc reclaim");
+        assert!(bridge.delete_fragment(&frag, 0).await.expect("delete"));
     }
 
     /// `SyncBridge` is a real bridge: writing through the async API

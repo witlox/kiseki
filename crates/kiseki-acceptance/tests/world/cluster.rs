@@ -50,4 +50,7 @@ pub struct ClusterState {
     /// (post-restart-if-any) cluster.
     pub cluster_guard:
         Option<tokio::sync::OwnedMutexGuard<crate::steps::cluster_harness::ClusterHarness>>,
+    /// D28e: the chunk ids of a composition, recorded before it is
+    /// deleted so later steps can look for them on every node.
+    pub recorded_chunks: Vec<String>,
 }
