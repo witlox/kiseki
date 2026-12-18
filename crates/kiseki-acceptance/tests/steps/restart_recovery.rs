@@ -142,10 +142,15 @@ async fn when_volume_writes(w: &mut KisekiWorld, n: u64) {
                 let body = inline_payload(seed, key_idx);
                 let deadline = Instant::now() + PER_OBJECT_DEADLINE;
                 loop {
-                    let last = match http.put(&url).body(body.clone()).send().await {
-                        Ok(r) if r.status().is_success() => return Ok(()),
-                        Ok(r) => format!("HTTP {}", r.status()),
-                        Err(e) => format!("{e}"),
+                    // Bound each request: the client has no timeout, so
+                    // a PUT the server never answers blocked this step
+                    // until the CI job was cancelled (Tier 2 on #391).
+                    let put = http.put(&url).body(body.clone()).send();
+                    let last = match tokio::time::timeout(Duration::from_secs(30), put).await {
+                        Ok(Ok(r)) if r.status().is_success() => return Ok(()),
+                        Ok(Ok(r)) => format!("HTTP {}", r.status()),
+                        Ok(Err(e)) => format!("{e}"),
+                        Err(_) => "no response within 30s".to_string(),
                     };
                     if Instant::now() >= deadline {
                         return Err(format!("PUT v255-{key_idx} kept failing: {last}"));

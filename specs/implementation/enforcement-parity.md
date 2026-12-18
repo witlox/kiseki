@@ -6844,3 +6844,11 @@ Settled by ADR-035 and D28g stage 1; nothing owed.
   - Native-client steering and pNFS layout recall on drain. These went
     through the orchestrator's event bus, which production never fed.
   - The scenario checks the end state, not every intermediate step.
+- **Tier 2 on #391 (2026-12-18):** the job was cancelled at its
+  45-minute limit. GH #255's write step hung in its first 12,000-object
+  phase, which runs before any drain. Each PUT used a client with no
+  timeout, so one unanswered request blocked the step forever. Each PUT
+  now times out after 30 s and retries until its 60 s deadline, so a
+  repeat fails with a message instead of a cancel. Why the server left a
+  PUT unanswered on CI is not known. The scenario passed twice locally on
+  this branch.
