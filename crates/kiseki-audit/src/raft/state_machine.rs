@@ -36,7 +36,31 @@ pub(crate) struct SmShard {
 #[derive(Clone, Serialize, Deserialize)]
 struct AuditSnapshot {
     event_count: u64,
+    /// As `(key, shard)` pairs: `serde_json` refuses `ShardKey::Tenant`, a
+    /// newtype variant, as a map key, so any snapshot holding a tenant
+    /// shard failed to build (#373 item 5).
+    #[serde(with = "shard_pairs")]
     shards: HashMap<ShardKey, SmShard>,
+}
+
+mod shard_pairs {
+    use super::{HashMap, ShardKey, SmShard};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        m: &HashMap<ShardKey, SmShard>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        m.iter().collect::<Vec<_>>().serialize(s)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<HashMap<ShardKey, SmShard>, D::Error> {
+        Ok(Vec::<(ShardKey, SmShard)>::deserialize(d)?
+            .into_iter()
+            .collect())
+    }
 }
 
 pub struct AuditSmInner {
@@ -304,5 +328,33 @@ impl RaftStateMachine<C> for AuditStateMachine {
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
         self.clone()
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    /// #373 item 5: a snapshot holding a tenant shard serializes and
+    /// round-trips. `ShardKey::Tenant` is a newtype variant, which
+    /// `serde_json` refuses as a map key.
+    #[test]
+    fn a_snapshot_with_a_tenant_shard_round_trips_373() {
+        let mut inner = AuditSmInner::new();
+        for tenant_id in [Some([1u8; 16]), None] {
+            inner.apply_command(&AuditCommand::AppendEvent {
+                tenant_id,
+                event_type: "t".into(),
+                actor: "a".into(),
+                description: "d".into(),
+            });
+        }
+        let snap = AuditSnapshot {
+            event_count: inner.event_count,
+            shards: inner.shards.clone(),
+        };
+        let bytes = serde_json::to_vec(&snap).expect("snapshot serializes");
+        let back: AuditSnapshot = serde_json::from_slice(&bytes).expect("snapshot parses");
+        assert_eq!(back.shards.len(), 2);
     }
 }

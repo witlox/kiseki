@@ -6932,3 +6932,22 @@ Settled by ADR-035 and D28g stage 1; nothing owed.
   re-registering may be intended. D28h: is `Deregistered` terminal (as
   I-N1 makes `Evicted` for nodes), or may a peer re-register?
 - #374 is open only for D28h.
+
+### Phase 28a: #373 item 5 (2026-12-18)
+
+- **`RotateToEpoch` to an unknown epoch** cleared `is_current` on every
+  epoch, leaving none current. Both apply sites (`raft/state_machine.rs`
+  and `raft_store.rs`) now change nothing for an unknown epoch. The state
+  machine answers `RotationRefused { current }`.
+  - Test: `rotate_to_an_unknown_epoch_keeps_the_current_one`. Red with
+    the guard disabled.
+- **The audit state machine's snapshot** failed to build whenever it held
+  a tenant shard. The issue guessed this; the run confirmed it:
+  serde_json refused `ShardKey::Tenant` as a map key ("key must be a
+  string"). The shards are now serialized as `(key, shard)` pairs.
+  - Test: `a_snapshot_with_a_tenant_shard_round_trips_373`. It failed
+    with that error before the change.
+  - A snapshot in the old map form would no longer parse. None can exist
+    with a tenant shard, and the audit state machine has no production
+    caller (the server's audit log is in memory, D29a).
+- #373 is now fully fixed and can close once this merges.
