@@ -3275,7 +3275,11 @@ pub async fn run_main(
             // shards it leads, from the control plane's draining set.
             crate::drain_driver::spawn(Arc::clone(shard_store));
             if let Some(ctrl) = cluster_control_store.as_ref() {
-                crate::drain_driver::spawn_evictor(Arc::clone(shard_store), Arc::clone(ctrl));
+                crate::drain_driver::spawn_evictor(
+                    Arc::clone(shard_store),
+                    Arc::clone(ctrl),
+                    Arc::clone(&audit_for_ui),
+                );
             }
             let export = Arc::new(kiseki_composition::base_transfer::BaseExportService::new(
                 gw.compositions_handle(),

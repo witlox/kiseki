@@ -7085,3 +7085,56 @@ Settled by ADR-035 and D28g stage 1; nothing owed.
   - D28k: how an evicted node stops serving traffic.
   - The catch-up timeout that aborts a drain.
   - I-N6 audit events (`NodeEvicted` among them).
+
+### Phase 28b: drain timeout built (2026-12-18)
+
+- This implements ADR-035's 2026-12-13 amendment: a drain that has not
+  completed within its bound is aborted, not pushed through.
+- **How it works:**
+  - The evictor (`drain_driver::evictor_action`) proposes
+    `SetNodeDraining{draining:false}`, the same command `CancelDrain`
+    submits, once a drain has been visible to the control-plane leader
+    for `KISEKI_DRAIN_TIMEOUT_SECS`. The default is 30 minutes, a policy
+    tunable.
+  - The clock is the leader's own and is not replicated. A new control
+    leader restarts it, which only lengthens the bound.
+  - Replacements already made stay, as §4 requires on cancel.
+- **What it found:** an aborted drain can leave a shard with 4 voters, a
+  promotion done but no removal yet. §4 allows that, since RF is a floor.
+  The new scenario asserts "at least 3", not the stage-1 shape of exactly
+  3.
+- **Checks:**
+  - `the_evictor_evicts_aborts_or_waits` (unit test).
+  - Scenario "A drain past its bound is aborted, not completed" (bound
+    0). It passes. With abort disabled the drain completes and node-2
+    ends Evicted, so the scenario fails: killed.
+- **Not built:** a drain cancelled this way is not told apart from an
+  operator cancel. I-N6's audit event would carry that difference, and
+  I-N6 is still unbuilt.
+
+### Phase 28b: I-N6 node lifecycle audit built (2026-12-18)
+
+- **Events written.** Each is a system-scoped `AdminAction` event built
+  by `drain_driver::node_lifecycle_event`:
+  - Recorded by the node that took the request, with the operator's
+    `admin` as actor:
+    - `node N: DrainRefused (…)` on an I-N4 refusal;
+    - `node N: Active -> Draining` on an accepted drain;
+    - `node N: drain cancelled (I-N7)` on a cancel.
+  - Recorded by the control-plane leader as actor `control-plane`, and
+    only after the proposal commits:
+    - `node N: Draining -> Evicted`;
+    - `node N: Draining -> Active (drain aborted …)`.
+- **Bug fixed on the way:** the evictor logged "drained node evicted"
+  after an abort as well.
+- **Checks:** each of the three drain scenarios now ends with an audit
+  step that reads every node's audit log, joined, since no single node
+  writes them all. All pass. With the evictor not appending, the I-N3
+  scenario fails on the missing `Draining -> Evicted` event: killed.
+- **Recorded, not changed:**
+  - The audit store each node writes is the runtime's `AuditLog`. Whether
+    that is I-N6's "cluster audit shard", replicated across nodes, is the
+    same open question every ADR-057 admin action has. I-N6 is met here
+    only as far as ADR-057's admin actions meet it.
+  - The timestamp is filled by `append`. The reason is in the
+    description.
