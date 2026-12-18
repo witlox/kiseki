@@ -6193,7 +6193,7 @@ Exit: I-Auth1 and the (A) rows at least WIRED, each with a
 
 26 (steps 1–5 first) → 28a → 29 step 1 → 27 → 29 step 2 → 28b. The owed
 decisions are collected here so the owner can answer them together:
-D26a–f, D27a–d, D28a–h, D29a–f. Decided so far: D28a, D28c and D28g (2026-12-16 to 2026-12-18).
+D26a–f, D27a–d, D28a–i, D29a–f. Decided so far: D28a, D28c and D28g (2026-12-16 to 2026-12-18).
 
 ### Phase 26 step 1: shred-compliance kernel fixed (2026-12-17)
 
@@ -6951,3 +6951,64 @@ Settled by ADR-035 and D28g stage 1; nothing owed.
     with a tenant shard, and the audit state machine has no production
     caller (the server's audit log is in memory, D29a).
 - #373 is now fully fixed and can close once this merges.
+
+### #220's frame-cap half: D28i owed (2026-12-18)
+
+- **What holds today (read from the code).** `build_snapshot` returns a
+  snapshot over the frame cap. It increments
+  `kiseki_log_snapshot_over_rpc_cap_total`, and the peer's transport then
+  rejects the frame. Any shard whose image exceeds ~128 MiB (for example
+  ~30,000 inline 4 KiB objects) cannot reach a learner or a restarted
+  follower by snapshot.
+- **Two layers together leave no admissible behaviour.**
+  - ADR-041 F-M3 says the builder caps its output at
+    `MAX_RAFT_RPC_SIZE - WIRE_FRAME_OVERHEAD_RESERVED`. The code returns
+    the snapshot anyway, which is a recorded ist deviation.
+  - ADR-030 / I-SF5 say snapshots include inline content.
+  - Neither says what happens when the content exceeds the cap.
+- **D28i (architect), owed:**
+  - (a) stream the snapshot in chunks over the multiplexed transport
+    (an ADR-041 amendment); or
+  - (b) leave inline payloads out of the image, so a follower fetches
+    them from peers, as §D6.2 does for bases (an ADR-030 / I-SF5
+    amendment); or
+  - (c) raise the cap per deployment (`KISEKI_RAFT_MAX_RPC_BYTES`
+    exists) as a recorded stopgap only.
+  - D28g's learners make this more pressing: every new learner of an
+    inline-heavy shard needs a snapshot.
+- #220 stays open on D28i. Its chunk-state half was fixed by #389.
+
+### Correction: the §D6.2 base pull is not plaintext (2026-12-18)
+
+- The Phase 28b §D6.2 record says the pull "uses plaintext transport…
+  and does not follow Raft mTLS". **That was wrong when written.**
+  Since `41bb343d` (#339, 2026-12-16) the server installs one Raft TLS
+  config (`install_cluster_tls`), and every Raft client, listener and aux
+  call given `None` uses it. `fetch_shard_base_page` goes through
+  `rpc_call_aux` → `get_or_create_aux_mux_pool`, which applies that
+  fallback (`kiseki-raft/src/tcp_transport.rs:1251`). The watermark
+  gather and the intent fan take the same path.
+- **Evidence:** a code read, plus #339's scenario that the Raft listener
+  refuses a non-fabric certificate and a plaintext peer. No test drives
+  an aux call against a TLS listener specifically.
+- The stale comment at `raft_shard_store.rs` (`intent_gatherer`) that
+  said the opposite is corrected. The "plaintext base pull" item is
+  removed from the open list.
+
+### #274, the intent-sync transport test race (2026-12-18)
+
+- **Mechanism, as the issue gives it.** `find_ports` frees a port before
+  the node binds it. A parallel test binary can take the port, and the
+  connect probe accepted the stranger. Every kiseki-log test binary used
+  the same shard id, so the stranger answered an empty, successful
+  gather.
+- **Fix (tests only):**
+  - `test_shard()` is random per test process.
+  - `spawn_node` picks its own port and keeps it only if the listener
+    answers a gather for this process's shard. Otherwise it drops the
+    node and tries a new port, up to 5 times.
+  - A stranger on the "dead" address is skipped the same way.
+- **Checks:** `a_foreign_listener_is_not_taken_for_ours_274` puts a node
+  hosting a different shard on a port. A plain connect succeeds there,
+  which is what the old probe accepted; the new probe refuses it. All 4
+  tests in the file pass.

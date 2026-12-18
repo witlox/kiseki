@@ -493,9 +493,9 @@ impl RaftShardStore {
     #[must_use]
     pub fn intent_gatherer(&self, shard_id: ShardId) -> Option<TransportIntentGatherer> {
         let peers = self.resolve_voter_peers(shard_id)?;
-        // TLS is not plumbed into kiseki-log's transport yet (the Raft network
-        // uses plaintext `TcpNetworkFactory::new`); pass `None`. The field is
-        // here for the mTLS seam when TLS lands.
+        // `None` uses the node's installed Raft TLS
+        // (`kiseki_raft::tcp_transport::install_cluster_tls`, #339), or
+        // plaintext when none is installed (tests, dev profile).
         Some(TransportIntentGatherer::new(shard_id, peers, None))
     }
 
