@@ -110,3 +110,5 @@ tempfile = "3"
 # binding a real TCP socket. Axum re-exports tower internally; the
 # explicit dev-dep is just so `use tower::ServiceExt` resolves.
 tower = { version = "0.5", features = ["util"] }
+# Builds client certificates for the ControlService role test (ADR-025).
+rcgen = "0.14"

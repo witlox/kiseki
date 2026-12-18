@@ -2355,9 +2355,97 @@ pub fn admin_interceptor(mut req: Request<()>) -> Result<Request<()>, Status> {
     Ok(req)
 }
 
+/// `ControlService`'s role, from the client certificate (ADR-025
+/// §"Authorization model"): the admin OU is a cluster admin; any other
+/// certificate the cluster CA signed is tenant-level; none is unknown.
+#[must_use]
+pub fn control_role_for(leaf: Option<&[u8]>) -> kiseki_control::grpc::authz::CallerRole {
+    use kiseki_control::grpc::authz::CallerRole;
+    match leaf {
+        None => CallerRole::Unknown,
+        Some(cert) if kiseki_transport::roles::admin_identity(cert).is_some() => {
+            CallerRole::ClusterAdmin
+        }
+        Some(_) => CallerRole::TenantAdmin,
+    }
+}
+
+/// With TLS: put the certificate's role into the request for
+/// `ControlService`'s per-method checks. Replaces a client-set
+/// `x-kiseki-role` header that nothing set, whose absence meant admin.
+///
+/// # Errors
+/// Never; a request without a certificate is marked `Unknown` and the
+/// admin-only methods refuse it.
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "tonic's interceptor signature returns Result"
+)]
+pub fn control_tls_interceptor(mut req: Request<()>) -> Result<Request<()>, Status> {
+    let leaf = req
+        .extensions()
+        .get::<tonic::transport::server::TlsConnectInfo<tonic::transport::server::TcpConnectInfo>>()
+        .and_then(tonic::transport::server::TlsConnectInfo::peer_certs)
+        .and_then(|certs| certs.first().map(|c| c.as_ref().to_vec()));
+    let role = control_role_for(leaf.as_deref());
+    req.extensions_mut()
+        .insert(kiseki_control::grpc::authz::AuthenticatedRole(role));
+    Ok(req)
+}
+
+/// Without TLS (the development profile) there is no certificate to read,
+/// so the server marks every caller a cluster admin explicitly, as
+/// `StorageAdminService` runs unchecked there. This is the server's
+/// choice, not a default a client can trigger on a TLS node.
+///
+/// # Errors
+/// Never.
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "tonic's interceptor signature returns Result"
+)]
+pub fn control_plaintext_interceptor(mut req: Request<()>) -> Result<Request<()>, Status> {
+    req.extensions_mut()
+        .insert(kiseki_control::grpc::authz::AuthenticatedRole(
+            kiseki_control::grpc::authz::CallerRole::ClusterAdmin,
+        ));
+    Ok(req)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ADR-025: only a certificate with the admin OU makes a
+    /// `ControlService` cluster admin; another certificate is tenant-level,
+    /// none is unknown.
+    #[test]
+    fn control_role_comes_from_the_certificate() {
+        use kiseki_control::grpc::authz::CallerRole;
+        let cert = |ou: Option<&str>| {
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, "caller");
+            if let Some(ou) = ou {
+                params
+                    .distinguished_name
+                    .push(rcgen::DnType::OrganizationalUnitName, ou);
+            }
+            let key = rcgen::KeyPair::generate().unwrap();
+            params.self_signed(&key).unwrap().der().to_vec()
+        };
+        assert_eq!(
+            control_role_for(Some(&cert(Some("admin")))),
+            CallerRole::ClusterAdmin
+        );
+        assert_eq!(
+            control_role_for(Some(&cert(Some("tenant-x")))),
+            CallerRole::TenantAdmin
+        );
+        assert_eq!(control_role_for(Some(&cert(None))), CallerRole::TenantAdmin);
+        assert_eq!(control_role_for(None), CallerRole::Unknown);
+    }
     use kiseki_chunk::pool::{AffinityPool, DeviceClass, DurabilityStrategy, PoolDevice};
     use kiseki_chunk::store::ChunkStore;
     use kiseki_chunk::SyncBridge;
