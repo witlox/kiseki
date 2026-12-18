@@ -27,6 +27,8 @@ pub struct ControlGrpc {
     federation: FederationRegistry,
     maintenance: MaintenanceState,
     access_requests: std::sync::Mutex<std::collections::HashMap<String, iam::AccessRequest>>,
+    /// D28e: where holds are recorded durably. `None` refuses holds.
+    hold_registry: Option<Arc<dyn crate::retention::RetentionHoldRegistry>>,
 }
 
 impl ControlGrpc {
@@ -50,7 +52,18 @@ impl ControlGrpc {
             federation: FederationRegistry::new(),
             maintenance: MaintenanceState::new(),
             access_requests: std::sync::Mutex::new(std::collections::HashMap::new()),
+            hold_registry: None,
         }
+    }
+
+    /// D28e: record retention holds in `registry` (the control-plane Raft).
+    #[must_use]
+    pub fn with_hold_registry(
+        mut self,
+        registry: Arc<dyn crate::retention::RetentionHoldRegistry>,
+    ) -> Self {
+        self.hold_registry = Some(registry);
+        self
     }
 }
 
@@ -370,19 +383,43 @@ impl ControlService for ControlGrpc {
         let _s = kiseki_tracing::span("ControlService.SetRetentionHold");
         super::authz::require_admin(&request)?;
         let req = request.into_inner();
-        if req.scope.is_none() {
-            return Err(Status::invalid_argument("scope required"));
+        if req.hold_id.is_empty() {
+            return Err(Status::invalid_argument("hold_id required"));
         }
-        // D28e (owner, 2026-12-18): refused until holds are durable and
-        // replicated. `RetentionStore` is this process's memory only: a
-        // restart drops a hold, other nodes never see it, and neither
-        // reclaim path (scrub, delete-path fan-out) consults it. Accepting
-        // the hold would claim a protection the cluster cannot give.
-        Err(Status::failed_precondition(format!(
-            "retention hold {:?} refused: holds are not yet durable or replicated, \
-             so the cluster cannot honour one (D28e). Durable holds are the next build.",
-            req.hold_id
-        )))
+        let scope = match req.scope {
+            None => return Err(Status::invalid_argument("scope required")),
+            Some(pb::set_retention_hold_request::Scope::OrgId(o)) => {
+                let id = uuid::Uuid::parse_str(&o.value)
+                    .map_err(|e| Status::invalid_argument(format!("org_id: {e}")))?;
+                crate::retention::DurableHoldScope::Org(kiseki_common::ids::OrgId(id))
+            }
+            Some(pb::set_retention_hold_request::Scope::NamespaceId(n)) => {
+                if n.value.is_empty() {
+                    return Err(Status::invalid_argument("namespace_id required"));
+                }
+                crate::retention::DurableHoldScope::Namespace(n.value)
+            }
+        };
+        // D28e: a hold is accepted only where the cluster can honour it:
+        // recorded in the control-plane Raft, which every node's reclaim
+        // fence reads (ADR-051 rev 2 Alternative C). Without that, the
+        // hold would live in this process's memory only, so it is refused.
+        let Some(registry) = self.hold_registry.as_ref() else {
+            return Err(Status::failed_precondition(format!(
+                "retention hold {:?} refused: this node has no control-plane Raft \
+                 to record it durably, so the cluster cannot honour it (D28e)",
+                req.hold_id
+            )));
+        };
+        registry
+            .set_hold(crate::retention::DurableHold {
+                hold_id: req.hold_id,
+                scope,
+                ttl_seconds: req.ttl_seconds,
+                reason: req.reason,
+            })
+            .await?;
+        Ok(Response::new(pb::SetRetentionHoldResponse {}))
     }
 
     async fn release_retention_hold(
@@ -392,9 +429,13 @@ impl ControlService for ControlGrpc {
         let _s = kiseki_tracing::span("ControlService.ReleaseRetentionHold");
         super::authz::require_admin(&request)?;
         let req = request.into_inner();
-        self.retention
-            .release_hold(&req.hold_id)
-            .map_err(|e| to_status(&e))?;
+        if let Some(registry) = self.hold_registry.as_ref() {
+            registry.release_hold(&req.hold_id).await?;
+        } else {
+            self.retention
+                .release_hold(&req.hold_id)
+                .map_err(|e| to_status(&e))?;
+        }
         Ok(Response::new(pb::ReleaseRetentionHoldResponse {}))
     }
 
@@ -522,9 +563,75 @@ impl ControlService for ControlGrpc {
 mod retention_hold_tests {
     use super::*;
 
+    fn admin<T>(mut req: Request<T>) -> Request<T> {
+        req.extensions_mut()
+            .insert(super::super::authz::AuthenticatedRole(
+                super::super::authz::CallerRole::ClusterAdmin,
+            ));
+        req
+    }
+
+    #[derive(Default)]
+    struct Recorder {
+        set: std::sync::Mutex<Vec<crate::retention::DurableHold>>,
+        released: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[tonic::async_trait]
+    impl crate::retention::RetentionHoldRegistry for Recorder {
+        async fn set_hold(&self, hold: crate::retention::DurableHold) -> Result<(), Status> {
+            self.set.lock().unwrap().push(hold);
+            Ok(())
+        }
+        async fn release_hold(&self, hold_id: &str) -> Result<(), Status> {
+            self.released.lock().unwrap().push(hold_id.to_owned());
+            Ok(())
+        }
+    }
+
+    /// D28e: with a durable registry the hold is recorded there, with its
+    /// scope, and a release goes there too.
+    #[tokio::test]
+    async fn a_retention_hold_is_recorded_in_the_durable_registry() {
+        let rec = Arc::new(Recorder::default());
+        let svc = ControlGrpc::new(Arc::new(TenantStore::new())).with_hold_registry(
+            Arc::clone(&rec) as Arc<dyn crate::retention::RetentionHoldRegistry>,
+        );
+        svc.set_retention_hold(admin(Request::new(pb::SetRetentionHoldRequest {
+            hold_id: "litigation-1".to_owned(),
+            scope: Some(pb::set_retention_hold_request::Scope::NamespaceId(
+                pb::NamespaceId {
+                    value: "trials".to_owned(),
+                },
+            )),
+            ttl_seconds: 30,
+            reason: "case 7".to_owned(),
+        })))
+        .await
+        .expect("accepted");
+        assert_eq!(
+            *rec.set.lock().unwrap(),
+            vec![crate::retention::DurableHold {
+                hold_id: "litigation-1".to_owned(),
+                scope: crate::retention::DurableHoldScope::Namespace("trials".to_owned()),
+                ttl_seconds: 30,
+                reason: "case 7".to_owned(),
+            }]
+        );
+        svc.release_retention_hold(admin(Request::new(pb::ReleaseRetentionHoldRequest {
+            hold_id: "litigation-1".to_owned(),
+        })))
+        .await
+        .expect("released");
+        assert_eq!(
+            *rec.released.lock().unwrap(),
+            vec!["litigation-1".to_owned()]
+        );
+    }
+
     /// D28e: a hold the cluster cannot honour is refused, not accepted.
     #[tokio::test]
-    async fn a_retention_hold_is_refused_until_holds_are_durable() {
+    async fn a_retention_hold_is_refused_without_a_durable_registry() {
         let svc = ControlGrpc::new(Arc::new(TenantStore::new()));
         let mut req = Request::new(pb::SetRetentionHoldRequest {
             hold_id: "litigation-1".to_owned(),

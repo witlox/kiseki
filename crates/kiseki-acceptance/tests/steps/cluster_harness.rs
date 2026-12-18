@@ -846,6 +846,21 @@ pub async fn acquire_cluster_6_drain_abort() -> Result<Arc<Mutex<ClusterHarness>
     .await
 }
 
+static CLUSTER_3_FAST_GC: ClusterCell = OnceCell::const_new();
+
+/// A 3-node cluster whose periodic chunk GC runs every second
+/// (`KISEKI_CHUNK_GC_INTERVAL_S=1`), so a reclaim is seen within a
+/// scenario. For the D28e retention-hold scenario.
+pub async fn acquire_cluster_3_fast_gc() -> Result<Arc<Mutex<ClusterHarness>>, String> {
+    acquire_cached(&CLUSTER_3_FAST_GC, "3-node fast GC", || {
+        ClusterHarness::start_with_env(
+            NODE_COUNT_3,
+            vec![("KISEKI_CHUNK_GC_INTERVAL_S".to_owned(), "1".to_owned())],
+        )
+    })
+    .await
+}
+
 static CLUSTER_1_MTLS: ClusterCell = OnceCell::const_new();
 
 /// Acquire the shared single-node cluster handle in mTLS mode. Used

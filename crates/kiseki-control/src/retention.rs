@@ -11,6 +11,49 @@ use std::sync::RwLock;
 use crate::error::ControlError;
 use kiseki_common::locks::LockOrDie;
 
+/// What a durable retention hold covers (D28e).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DurableHoldScope {
+    /// Every namespace of a tenant.
+    Org(kiseki_common::ids::OrgId),
+    /// One namespace.
+    Namespace(String),
+}
+
+/// A retention hold to record durably (D28e).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DurableHold {
+    /// Caller-chosen hold id.
+    pub hold_id: String,
+    /// What the hold covers.
+    pub scope: DurableHoldScope,
+    /// Requested lifetime; 0 means until released.
+    pub ttl_seconds: u64,
+    /// Operator-supplied reason.
+    pub reason: String,
+}
+
+/// D28e: where `ControlService` records retention holds so the whole
+/// cluster honours them. The server implements it over the control-plane
+/// Raft; a hold is acknowledged only once every node has it. With no
+/// registry wired (a node without a control-plane Raft) `SetRetentionHold`
+/// refuses, because nothing could honour the hold.
+#[tonic::async_trait]
+pub trait RetentionHoldRegistry: Send + Sync {
+    /// Record `hold`.
+    ///
+    /// # Errors
+    /// A `Status` the RPC returns as is (for example `Unavailable` off
+    /// the control-plane leader).
+    async fn set_hold(&self, hold: DurableHold) -> Result<(), tonic::Status>;
+
+    /// Release `hold_id`. Idempotent.
+    ///
+    /// # Errors
+    /// As [`Self::set_hold`].
+    async fn release_hold(&self, hold_id: &str) -> Result<(), tonic::Status>;
+}
+
 /// A retention hold on a namespace.
 #[derive(Clone, Debug)]
 pub struct Hold {

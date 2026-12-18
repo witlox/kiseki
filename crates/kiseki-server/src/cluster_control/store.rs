@@ -582,6 +582,7 @@ impl OpenRaftControlStore {
         bootstrap: bool,
         metrics: Option<Arc<super::ClusterControlMetrics>>,
         shard_map: Option<Arc<kiseki_control::shard_topology::NamespaceShardMapStore>>,
+        reclaim_fence: Option<Arc<kiseki_chunk::ReclaimFence>>,
     ) -> Result<Self, std::io::Error> {
         let config = KisekiRaftConfig::default_config();
         // State machine owns the apply hook — fires from inside
@@ -601,6 +602,11 @@ impl OpenRaftControlStore {
         // and multi-shard fanout is dead code.
         if let Some(sm) = shard_map.as_ref() {
             state_machine = state_machine.with_shard_map(Arc::clone(sm));
+        }
+        // ADR-051 rev 2 / D28e: the local chunk store's reclaim fence
+        // reads the replicated hold count.
+        if let Some(f) = reclaim_fence {
+            state_machine = state_machine.with_reclaim_fence(f);
         }
 
         let members: BTreeMap<u64, KisekiNode> = peers
@@ -775,6 +781,53 @@ impl OpenRaftControlStore {
         Ok(resp.response().clone())
     }
 
+    /// D28e: whether this node has applied everything the current leader
+    /// committed, so its hold set is complete. True only when a leader is
+    /// known, this node's `committed` log id is from the current term
+    /// (every leader commits a blank entry of its term first, after every
+    /// entry committed before it), and `last_applied` has reached it.
+    #[must_use]
+    pub(crate) fn caught_up_with_leader(
+        has_leader: bool,
+        current_term: u64,
+        committed: Option<(u64, u64)>,
+        last_applied_index: Option<u64>,
+    ) -> bool {
+        let Some((committed_term, committed_index)) = committed else {
+            return false;
+        };
+        has_leader
+            && committed_term == current_term
+            && last_applied_index.is_some_and(|a| a >= committed_index)
+    }
+
+    /// D28e: keep `fence`'s catch-up flag equal to
+    /// [`Self::caught_up_with_leader`] for this node's Raft metrics,
+    /// re-evaluated on every metrics change. Runs until the Raft stops.
+    pub fn spawn_reclaim_fence_watch(&self, fence: Arc<kiseki_chunk::ReclaimFence>) {
+        let mut rx = self.raft.metrics();
+        tokio::spawn(async move {
+            loop {
+                let caught_up = {
+                    let m = rx.borrow_watched();
+                    Self::caught_up_with_leader(
+                        m.current_leader.is_some(),
+                        m.current_term,
+                        m.committed
+                            .as_ref()
+                            .map(|c| (c.committed_leader_id().term, RaftLogId::index(c))),
+                        m.last_applied.as_ref().map(RaftLogId::index),
+                    )
+                };
+                fence.set_caught_up(caught_up);
+                if rx.changed().await.is_err() {
+                    fence.set_caught_up(false);
+                    return;
+                }
+            }
+        });
+    }
+
     /// Poll openraft metrics until every replication peer's `matched`
     /// log index reaches `target_index`. Returns Ok on success or a
     /// timeout error after `deadline`.
@@ -927,7 +980,10 @@ impl OpenRaftControlStore {
             ControlCommand::UpsertNodeInventory { .. }
             | ControlCommand::SetPlacementPolicy { .. }
             | ControlCommand::SetWorkloadParams { .. }
-            | ControlCommand::SetNodeEvicted { .. } => {}
+            | ControlCommand::SetNodeEvicted { .. }
+            // D28e: the state machine itself tells the reclaim fence.
+            | ControlCommand::SetRetentionHold { .. }
+            | ControlCommand::ReleaseRetentionHold { .. } => {}
             ControlCommand::SetNodeDraining { node_id, draining } => {
                 hook.on_node_draining(*node_id, *draining);
             }
@@ -938,11 +994,29 @@ impl OpenRaftControlStore {
 #[cfg(test)]
 mod tests {
 
+    /// D28e: the fence opens only when this node has applied through a
+    /// commit point of the current leader's term.
+    #[test]
+    fn caught_up_needs_a_leader_a_current_term_commit_and_its_apply() {
+        let f = OpenRaftControlStore::caught_up_with_leader;
+        assert!(f(true, 5, Some((5, 10)), Some(10)));
+        assert!(f(true, 5, Some((5, 10)), Some(12)));
+        assert!(!f(true, 5, Some((5, 10)), Some(9)), "behind commit");
+        assert!(
+            !f(true, 5, Some((4, 10)), Some(10)),
+            "commit from an old term"
+        );
+        assert!(!f(false, 5, Some((5, 10)), Some(10)), "no leader");
+        assert!(!f(true, 5, None, Some(10)), "nothing committed");
+        assert!(!f(true, 5, Some((5, 10)), None), "nothing applied");
+    }
+
     /// ADR-038 / D28l: a drain recalls exactly the layouts naming the
     /// draining node's DS, and an unknown node recalls nothing.
     #[test]
     fn a_drain_recalls_the_layouts_naming_the_node() {
         use kiseki_gateway::pnfs::{LayoutIoMode, MdsLayoutConfig, MdsLayoutManager, PnfsFhMacKey};
+
         let addrs = ["10.0.0.1:2052", "10.0.0.2:2052", "10.0.0.3:2052"];
         let mgr = Arc::new(MdsLayoutManager::new(
             PnfsFhMacKey::from_bytes([7; 32]),
@@ -1008,6 +1082,7 @@ mod tests {
             &registry,
             Arc::new(NoopApplyHook),
             true,
+            None,
             None,
             None,
         )
@@ -1174,6 +1249,7 @@ mod tests {
             true,
             None,
             None,
+            None,
         )
         .await
         .expect("control store init");
@@ -1250,6 +1326,7 @@ mod tests {
             &registry,
             Arc::new(NoopApplyHook),
             true,
+            None,
             None,
             None,
         )

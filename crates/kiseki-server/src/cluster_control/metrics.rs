@@ -47,6 +47,10 @@ pub mod op {
     pub const SET_NODE_DRAINING: &str = "set_node_draining";
     /// ADR-035 phase 3 `ControlCommand::SetNodeEvicted`.
     pub const SET_NODE_EVICTED: &str = "set_node_evicted";
+    /// `SetRetentionHold` (D28e).
+    pub const SET_RETENTION_HOLD: &str = "set_retention_hold";
+    /// `ReleaseRetentionHold` (D28e).
+    pub const RELEASE_RETENTION_HOLD: &str = "release_retention_hold";
 }
 
 /// Outcome label values for `kiseki_cluster_control_submit_total`.
@@ -199,6 +203,8 @@ impl ClusterControlMetrics {
             super::ControlCommand::SetWorkloadParams { .. } => op::SET_WORKLOAD_PARAMS,
             super::ControlCommand::SetNodeDraining { .. } => op::SET_NODE_DRAINING,
             super::ControlCommand::SetNodeEvicted { .. } => op::SET_NODE_EVICTED,
+            super::ControlCommand::SetRetentionHold { .. } => op::SET_RETENTION_HOLD,
+            super::ControlCommand::ReleaseRetentionHold { .. } => op::RELEASE_RETENTION_HOLD,
         }
     }
 }

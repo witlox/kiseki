@@ -143,6 +143,9 @@ pub struct ControlSnapshot {
     /// set drives keeps applying.
     #[serde(default)]
     pub evicted_nodes: std::collections::BTreeSet<NodeId>,
+    /// ADR-051 rev 2 / D28e: active retention holds by id.
+    #[serde(default)]
+    pub retention_holds: std::collections::BTreeMap<String, super::commands::RetentionHoldRecord>,
 }
 
 /// Inner state shared between the `RaftStateMachine` impl and
@@ -169,6 +172,8 @@ pub(crate) struct StateMachineInner {
     /// ADR-035 §2 / #342: nodes being drained.
     pub(crate) draining_nodes: std::collections::BTreeSet<NodeId>,
     pub(crate) evicted_nodes: std::collections::BTreeSet<NodeId>,
+    pub(crate) retention_holds:
+        std::collections::BTreeMap<String, super::commands::RetentionHoldRecord>,
     pub(crate) last_applied_log: Option<LogIdOf<C>>,
     pub(crate) last_membership: StoredMembershipOf<C>,
 }
@@ -180,6 +185,7 @@ impl StateMachineInner {
             catalog: ClusterDeviceCatalog::default(),
             draining_nodes: std::collections::BTreeSet::new(),
             evicted_nodes: std::collections::BTreeSet::new(),
+            retention_holds: std::collections::BTreeMap::new(),
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
         }
@@ -399,6 +405,16 @@ impl StateMachineInner {
                 }
                 ControlResponse::Applied
             }
+            ControlCommand::SetRetentionHold { hold_id, record } => {
+                self.retention_holds
+                    .entry(hold_id.clone())
+                    .or_insert_with(|| record.clone());
+                ControlResponse::Applied
+            }
+            ControlCommand::ReleaseRetentionHold { hold_id } => {
+                self.retention_holds.remove(hold_id);
+                ControlResponse::Applied
+            }
             ControlCommand::SetWorkloadParams { params, at_ms } => {
                 // I-DI9 also fires for workload-param changes:
                 // tweaking `avg_file_bytes` or `growth_headroom` can
@@ -475,6 +491,10 @@ pub struct ControlStateMachine {
     /// `None` for unit tests and single-node setups that don't
     /// engage the control plane.
     shard_map: Option<Arc<NamespaceShardMapStore>>,
+    /// ADR-051 rev 2 / D28e: told the hold count after every apply batch
+    /// and snapshot install, so the local chunk store's reclaim fence
+    /// reads the replicated state. `None` for unit tests.
+    reclaim_fence: Option<Arc<kiseki_chunk::ReclaimFence>>,
 }
 
 impl ControlStateMachine {
@@ -486,6 +506,7 @@ impl ControlStateMachine {
             apply_hook: None,
             metrics: None,
             shard_map: None,
+            reclaim_fence: None,
         }
     }
 
@@ -499,6 +520,7 @@ impl ControlStateMachine {
             apply_hook: Some(hook),
             metrics: None,
             shard_map: None,
+            reclaim_fence: None,
         }
     }
 
@@ -520,6 +542,23 @@ impl ControlStateMachine {
     pub fn with_shard_map(mut self, shard_map: Arc<NamespaceShardMapStore>) -> Self {
         self.shard_map = Some(shard_map);
         self
+    }
+
+    /// Builder: tell `fence` the hold count after every apply batch and
+    /// snapshot install (ADR-051 rev 2 Alternative C, D28e). Attach
+    /// before `Raft::new`: openraft applies on its own clone.
+    #[must_use]
+    pub fn with_reclaim_fence(mut self, fence: Arc<kiseki_chunk::ReclaimFence>) -> Self {
+        self.reclaim_fence = Some(fence);
+        self
+    }
+
+    /// ADR-051 rev 2 / D28e: the active retention holds.
+    #[cfg(test)]
+    pub async fn retention_holds(
+        &self,
+    ) -> std::collections::BTreeMap<String, super::commands::RetentionHoldRecord> {
+        self.inner.lock().await.retention_holds.clone()
     }
 
     /// Mirror one `ControlCommand` into the gateway-readable
@@ -603,7 +642,9 @@ impl ControlStateMachine {
             | ControlCommand::SetPlacementPolicy { .. }
             | ControlCommand::SetWorkloadParams { .. }
             | ControlCommand::SetNodeDraining { .. }
-            | ControlCommand::SetNodeEvicted { .. } => {}
+            | ControlCommand::SetNodeEvicted { .. }
+            | ControlCommand::SetRetentionHold { .. }
+            | ControlCommand::ReleaseRetentionHold { .. } => {}
         }
     }
 
@@ -627,6 +668,7 @@ impl ControlStateMachine {
             catalog: inner.catalog.clone(),
             draining_nodes: inner.draining_nodes.clone(),
             evicted_nodes: inner.evicted_nodes.clone(),
+            retention_holds: inner.retention_holds.clone(),
         }
     }
 
@@ -662,6 +704,7 @@ impl RaftSnapshotBuilder<C> for ControlStateMachine {
             catalog: inner.catalog.clone(),
             draining_nodes: inner.draining_nodes.clone(),
             evicted_nodes: inner.evicted_nodes.clone(),
+            retention_holds: inner.retention_holds.clone(),
         };
         let data = serde_json::to_vec(&snap).map_err(io::Error::other)?;
         let snapshot_id = format!(
@@ -743,6 +786,9 @@ impl RaftStateMachine<C> for ControlStateMachine {
                 }
             }
             namespaces_after = inner.namespaces.len();
+            if let Some(fence) = self.reclaim_fence.as_ref() {
+                fence.set_held(inner.retention_holds.len());
+            }
         }
         // Update the namespace gauge once per apply batch; the
         // value is replicated to every node so the gauge is
@@ -854,6 +900,10 @@ impl RaftStateMachine<C> for ControlStateMachine {
         inner.catalog = snap.catalog;
         inner.draining_nodes = snap.draining_nodes;
         inner.evicted_nodes = snap.evicted_nodes;
+        inner.retention_holds = snap.retention_holds;
+        if let Some(fence) = self.reclaim_fence.as_ref() {
+            fence.set_held(inner.retention_holds.len());
+        }
         inner.last_applied_log = meta.last_log_id;
         inner.last_membership = meta.last_membership.clone();
         Ok(())
@@ -869,6 +919,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
             catalog: inner.catalog.clone(),
             draining_nodes: inner.draining_nodes.clone(),
             evicted_nodes: inner.evicted_nodes.clone(),
+            retention_holds: inner.retention_holds.clone(),
         };
         let data = serde_json::to_vec(&snap).map_err(io::Error::other)?;
         let meta = SnapshotMetaOf::<C> {
@@ -936,6 +987,82 @@ mod tests {
     /// snapshot has a populated shard map but an empty gateway
     /// namespace registry. PR #232: the dispatched fidelity must be
     /// the snapshot record's creation-time fidelity, not defaults.
+    /// D28e: holds are replicated state. Apply records and releases them
+    /// idempotently, they survive a snapshot round trip, and the reclaim
+    /// fence always reads the state machine's hold count: after apply and
+    /// after a snapshot install that replaces the state.
+    #[tokio::test]
+    async fn retention_holds_are_replicated_state_and_drive_the_fence() {
+        use super::super::commands::{RetentionHoldRecord, RetentionHoldScope};
+        let rec = |ns: &str| RetentionHoldRecord {
+            scope: RetentionHoldScope::Namespace(ns.to_owned()),
+            at_ms: 7,
+            ttl_seconds: 0,
+            reason: "litigation".to_owned(),
+        };
+        let mut inner = StateMachineInner::new();
+        inner.apply_command(&ControlCommand::SetRetentionHold {
+            hold_id: "h1".into(),
+            record: rec("a"),
+        });
+        // Idempotent: a replayed set keeps the first record.
+        inner.apply_command(&ControlCommand::SetRetentionHold {
+            hold_id: "h1".into(),
+            record: rec("b"),
+        });
+        assert_eq!(inner.retention_holds.len(), 1);
+        assert_eq!(inner.retention_holds["h1"], rec("a"));
+        inner.apply_command(&ControlCommand::ReleaseRetentionHold {
+            hold_id: "h1".into(),
+        });
+        inner.apply_command(&ControlCommand::ReleaseRetentionHold {
+            hold_id: "h1".into(),
+        });
+        assert!(inner.retention_holds.is_empty());
+
+        // Snapshot install replaces the state and tells the fence.
+        let fence = Arc::new(kiseki_chunk::ReclaimFence::new());
+        fence.set_caught_up(true);
+        let mut sm = ControlStateMachine::new().with_reclaim_fence(Arc::clone(&fence));
+        let mut holds = std::collections::BTreeMap::new();
+        holds.insert("h2".to_owned(), rec("c"));
+        let snap = ControlSnapshot {
+            retention_holds: holds.clone(),
+            ..ControlSnapshot::default()
+        };
+        let decoded: ControlSnapshot =
+            serde_json::from_slice(&serde_json::to_vec(&snap).unwrap()).unwrap();
+        assert_eq!(
+            decoded.retention_holds, holds,
+            "holds must survive a snapshot"
+        );
+        let meta = SnapshotMetaOf::<C> {
+            last_log_id: None,
+            last_membership: StoredMembershipOf::<C>::default(),
+            snapshot_id: "snap-holds".to_owned(),
+        };
+        sm.install_snapshot(&meta, Cursor::new(serde_json::to_vec(&snap).unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(sm.retention_holds().await, holds);
+        assert!(
+            !fence.reclaim_allowed(),
+            "an installed hold must close the fence"
+        );
+
+        // A snapshot from before holds existed decodes with none.
+        let old = br#"{"namespaces":{}}"#;
+        let empty: ControlSnapshot = serde_json::from_slice(old).unwrap();
+        assert!(empty.retention_holds.is_empty());
+        sm.install_snapshot(&meta, Cursor::new(old.to_vec()))
+            .await
+            .unwrap();
+        assert!(
+            fence.reclaim_allowed(),
+            "a hold-free state must reopen the fence"
+        );
+    }
+
     #[tokio::test]
     async fn install_snapshot_fires_namespace_applied_for_each_namespace() {
         #[derive(Default)]
@@ -988,6 +1115,7 @@ mod tests {
             catalog: ClusterDeviceCatalog::default(),
             draining_nodes: std::collections::BTreeSet::new(),
             evicted_nodes: std::collections::BTreeSet::new(),
+            retention_holds: std::collections::BTreeMap::new(),
         };
         let data = serde_json::to_vec(&snap).unwrap();
         let meta = SnapshotMetaOf::<C> {
@@ -1203,6 +1331,7 @@ mod tests {
             catalog: sm.catalog.clone(),
             draining_nodes: std::collections::BTreeSet::new(),
             evicted_nodes: std::collections::BTreeSet::new(),
+            retention_holds: std::collections::BTreeMap::new(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -1451,6 +1580,7 @@ mod tests {
             catalog: sm.catalog.clone(),
             draining_nodes: std::collections::BTreeSet::new(),
             evicted_nodes: std::collections::BTreeSet::new(),
+            retention_holds: std::collections::BTreeMap::new(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");

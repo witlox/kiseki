@@ -40,7 +40,7 @@ fn megabyte_payload() -> Vec<u8> {
     buf
 }
 
-fn unique_key() -> String {
+pub(crate) fn unique_key() -> String {
     format!("bdd-{}", uuid::Uuid::new_v4().simple())
 }
 

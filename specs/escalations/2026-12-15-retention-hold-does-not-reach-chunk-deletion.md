@@ -1,8 +1,15 @@
 # An accepted retention hold does not reach chunk deletion
 
-**Status** (2026-12-15): **open, owed to code** (Phase 24 step 6). Tracked
-as GH #335; the issue holds the evidence. This file records the
-rows, the layer at fault and the decision owed.
+**Status** (2026-12-18): **resolved for the interim rule** (D28e, ADR-051
+rev 2 Alternative C). An accepted hold is now recorded in the
+control-plane Raft, and every node's reclaim fence refuses physical
+reclaim while any hold exists. The owed real-cluster scenario exists and
+its mutant is killed (`I-C2b` row: WIRED). Still open: namespace-precise
+reclaim (ADR-051 §1 `released_by`), which binding the proven kernel
+needs, and a scenario that runs the orphan scrub under a hold. GH #335.
+
+Earlier status (2026-12-15): open, owed to code (Phase 24 step 6). This
+file records the rows, the layer at fault and the decision owed.
 
 **Date**: 2026-12-15
 **From**: implementer (enforcement-parity Phase 24, steps 3–4)
