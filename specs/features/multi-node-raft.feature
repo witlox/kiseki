@@ -358,6 +358,16 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     When 4 clients concurrently PUT identical 1MB content to distinct keys
     Then S3 GET of each key from node-2 returns the identical 1MB
 
+  # D28g stage 1 (ADR-026 "Raft group configuration"): a log shard group has
+  # 3 voters on distinct nodes. Every other node is a learner: it holds the
+  # log, so it can read, hydrate and forward, and a drain can promote it
+  # (I-N3). The bootstrap shard keeps every node as a voter.
+  @integration @multi-node @cross-node
+  Scenario: A namespace's shards have 3 voters and every other node as a learner (ADR-026)
+    Given a 6-node kiseki cluster
+    And a 6-shard namespace "placed" with leaders distributed across the cluster
+    Then every shard of the namespace has 3 voters and the other nodes as learners
+
   # GH #111: distributed multi-shard writes. A `--shards N` namespace
   # spreads shard leaders across nodes; an S3 PUT landing on a node that
   # does NOT lead the target shard must forward the built append to the

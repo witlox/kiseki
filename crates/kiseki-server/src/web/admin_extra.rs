@@ -577,6 +577,7 @@ async fn api_create_sharded_namespace(
             range_start: r.range_start,
             range_end: r.range_end,
             leader_node: r.leader_node,
+            members: r.members.clone(),
         })
         .collect();
 

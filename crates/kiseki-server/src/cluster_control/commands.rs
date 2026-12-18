@@ -65,6 +65,9 @@ pub enum ControlCommand {
         /// Best-effort leader placement for the new shard
         /// (round-robin across nodes per ADR-033 §3).
         new_leader: NodeId,
+        /// The new shard's Raft voters (D28g). Empty means every node.
+        #[serde(default)]
+        new_members: Vec<NodeId>,
     },
     /// Record that two adjacent shards have been merged. Extends
     /// `surviving_shard_id`'s range to the union of the two and
@@ -250,4 +253,8 @@ pub struct ShardRecord {
     pub range_end: [u8; 32],
     /// Best-effort leader placement.
     pub leader_node: NodeId,
+    /// The shard's Raft voters (D28g, ADR-026). Empty means every node: the
+    /// bootstrap shard, and records written before members were placed.
+    #[serde(default)]
+    pub members: Vec<NodeId>,
 }

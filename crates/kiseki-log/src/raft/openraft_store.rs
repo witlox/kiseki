@@ -416,6 +416,43 @@ impl OpenRaftLogStore {
             .collect()
     }
 
+    /// D28g stage 1: on the leader, add every configured peer that is in
+    /// neither the voter nor the learner set as a learner (non-blocking).
+    /// Shards have 3 placed voters (ADR-026); learners keep the full log on
+    /// every other node so local reads, hydration and forwarding still work.
+    /// Idempotent; a no-op on a follower. Returns how many were added.
+    pub async fn ensure_learners(&self, peers: &BTreeMap<u64, String>) -> usize {
+        if !self.is_leader() {
+            return 0;
+        }
+        let known: std::collections::BTreeSet<u64> = self
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .membership()
+            .nodes()
+            .map(|(id, _)| *id)
+            .collect();
+        let mut added = 0;
+        for (id, addr) in peers {
+            if known.contains(id) {
+                continue;
+            }
+            match self
+                .raft
+                .add_learner(*id, KisekiNode::new(addr), false)
+                .await
+            {
+                Ok(_) => added += 1,
+                Err(e) => {
+                    tracing::warn!(shard_id = %self.shard_id.0, node = id, error = %e, "add_learner failed");
+                }
+            }
+        }
+        added
+    }
+
     /// Is this node the **established leader** of this shard's Raft group right
     /// now (ADR-047 `LeaderSink` leadership detection)? Reads
     /// `ServerState::Leader` from the live metrics watch — a cheap, lock-free
@@ -1206,11 +1243,18 @@ impl OpenRaftLogStore {
             .nodes()
             .map(|(id, _)| kiseki_common::ids::NodeId(*id))
             .collect();
+        let voters: Vec<kiseki_common::ids::NodeId> = metrics
+            .membership_config
+            .membership()
+            .voter_ids()
+            .map(kiseki_common::ids::NodeId)
+            .collect();
 
         ShardInfo {
             shard_id: self.shard_id,
             tenant_id: self.tenant_id,
             raft_members,
+            voters,
             leader,
             tip: SequenceNumber(inner.tip),
             delta_count: inner.delta_count,

@@ -144,6 +144,9 @@ struct CoalescerInner {
 /// membership change or leadership move is honoured without restart.
 pub type PeerLeaderResolver = Arc<dyn Fn() -> (Vec<(NodeId, String)>, Option<u64>) + Send + Sync>;
 
+/// Whether the local node is currently a voter of the shard (D28g stage 1).
+pub type LocalVoterFn = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Configuration for the coalescer — same fields as the W12 version
 /// so wiring sites in `RaftShardStore` don't change.
 pub struct CoalescerConfig {
@@ -155,6 +158,11 @@ pub struct CoalescerConfig {
     pub store: Arc<dyn IntentStore>,
     /// Live resolver for the voter peer set + current leader.
     pub resolver: PeerLeaderResolver,
+    /// Whether the local node is a voter (D28g stage 1). A learner keeps a
+    /// local copy, but it is not a voter's copy: recovery gathers only from
+    /// voters, so it counts toward neither the quorum nor the voter total.
+    /// `None` means the local node is always a voter.
+    pub local_is_voter: Option<LocalVoterFn>,
     /// Quorum threshold — `Ok` only when durable copies (local + peer
     /// acks) reach this.
     pub min_acks: usize,
@@ -321,7 +329,9 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
     // majority of the voters (I-CS1, Phase 25), so a `min_acks` below a
     // majority never acks on a minority.
     let (peers, leader_id) = (cfg.resolver)();
-    let voters = peers.len() + 1;
+    let local_voter = cfg.local_is_voter.as_ref().is_none_or(|f| f());
+    let local_acks = usize::from(local_voter);
+    let voters = peers.len() + local_acks;
     let as_u64 = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
     let quorum_met = |durable: usize| {
         crate::shard_kernel::intent_quorum_met(
@@ -335,7 +345,7 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
     let required = cfg.min_acks.max(voters / 2 + 1);
     // The wire form must be built BEFORE the store consumes the
     // intents — but only a quorum above one copy ever fans.
-    let outer_bytes: Option<Vec<u8>> = if required > 1 {
+    let outer_bytes: Option<Vec<u8>> = if required > local_acks {
         let wire_batch: Vec<WireIntent> = intents.iter().map(WireIntent::from).collect();
         match kiseki_raft::tcp_transport::encode_aux_outer_tuple(
             cfg.shard_id,
@@ -371,7 +381,6 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
         }
         return;
     }
-    let local_acks: usize = 1;
 
     // 2. Fast path — single-copy quorum.
     if quorum_met(local_acks) {
@@ -383,7 +392,14 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
 
     // 3. Peers + leader (resolved above).
     let leader_is_local = leader_id == Some(cfg.local_node.0);
-    let outer_bytes = outer_bytes.expect("encoded above: required > 1");
+    let Some(outer_bytes) = outer_bytes else {
+        // A local copy that alone misses quorum always needs a fan, so this
+        // is unreachable; refuse rather than ack on it.
+        for ack in acks {
+            let _ = ack.send(Err(LogError::QuorumLost(cfg.shard_id)));
+        }
+        return;
+    };
 
     // 4. Leader-first (MF-3 no-orphan).
     let mut peer_acks: usize = 0;
@@ -700,6 +716,33 @@ mod tests {
         }
     }
 
+    /// D28g stage 1: on a learner the local copy is not a voter's copy, so
+    /// with no voter reachable nothing is acked, even at `min_acks=1`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_learners_local_copy_does_not_count_toward_quorum() {
+        let store: Arc<dyn IntentStore> = Arc::new(InMemIntentStore::new());
+        let resolver: PeerLeaderResolver = Arc::new(|| (Vec::new(), None));
+        let coalescer = spawn(
+            &tokio::runtime::Handle::current(),
+            CoalescerConfig {
+                shard_id: ShardId(uuid::Uuid::from_u128(1)),
+                local_node: NodeId(4),
+                store: Arc::clone(&store),
+                resolver,
+                local_is_voter: Some(Arc::new(|| false)),
+                min_acks: 1,
+                cap_max: 16,
+                cap_timeout: Duration::from_micros(100),
+                peer_rpc_timeout: Duration::from_secs(1),
+                topup_rpc_timeout: Duration::from_millis(100),
+            },
+        );
+        assert!(
+            coalescer.submit(intent(seq(1, 0, 1))).await.is_err(),
+            "a learner alone must not ack"
+        );
+    }
+
     /// `min_acks=1` → local put alone satisfies quorum; every submitter
     /// sees Ok.
     #[tokio::test(flavor = "current_thread")]
@@ -713,6 +756,7 @@ mod tests {
                 local_node: NodeId(1),
                 store: Arc::clone(&store),
                 resolver,
+                local_is_voter: None,
                 min_acks: 1,
                 cap_max: 16,
                 cap_timeout: Duration::from_micros(100),
@@ -755,6 +799,7 @@ mod tests {
                 local_node: NodeId(1),
                 store,
                 resolver,
+                local_is_voter: None,
                 min_acks: 1,
                 cap_max: 1,
                 cap_timeout: Duration::from_micros(100),
@@ -782,6 +827,7 @@ mod tests {
                 local_node: NodeId(1),
                 store: Arc::clone(&store),
                 resolver,
+                local_is_voter: None,
                 min_acks: 1,
                 cap_max: 4,
                 cap_timeout: Duration::from_secs(10),
@@ -820,6 +866,7 @@ mod tests {
                 local_node: NodeId(1),
                 store: Arc::clone(&store),
                 resolver,
+                local_is_voter: None,
                 min_acks: 1,
                 cap_max: 16,
                 cap_timeout: Duration::from_micros(50),
@@ -850,6 +897,7 @@ mod tests {
                 local_node: NodeId(1),
                 store: Arc::clone(&store),
                 resolver,
+                local_is_voter: None,
                 min_acks: 1,
                 cap_max: 3,
                 cap_timeout: Duration::from_micros(100),

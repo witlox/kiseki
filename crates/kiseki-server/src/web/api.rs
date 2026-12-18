@@ -723,6 +723,7 @@ async fn shard_leader(
                 "shard_id": info.shard_id.0.to_string(),
                 "leader_id": info.leader.map(|n| n.0),
                 "raft_members": info.raft_members.iter().map(|n| n.0).collect::<Vec<_>>(),
+                "voters": info.voters.iter().map(|n| n.0).collect::<Vec<_>>(),
                 "last_committed_seq": info.tip.0,
                 "state": format!("{:?}", info.state),
                 "composition_hydrator_halted": composition_halted,
@@ -1203,6 +1204,7 @@ mod cluster_info_rev2_tests {
                             range_start: rs,
                             range_end: re,
                             leader_node: NodeId(leader_node),
+                            members: vec![],
                             is_retiring: false,
                         }
                     })

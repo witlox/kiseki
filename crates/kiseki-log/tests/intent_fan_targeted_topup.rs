@@ -188,6 +188,7 @@ fn coalescer_config(
         local_node: NodeId(1),
         store: Arc::clone(local_store),
         resolver: Arc::new(move || (peers.clone(), leader_id)),
+        local_is_voter: None,
         min_acks: 2,
         cap_max: 16,
         cap_timeout: Duration::from_micros(100),

@@ -376,6 +376,7 @@ impl RaftLogStore {
             shard_id,
             tenant_id,
             raft_members: vec![node_id],
+            voters: vec![node_id],
             leader: Some(node_id),
             tip: SequenceNumber(0),
             delta_count: 0,

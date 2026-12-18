@@ -2118,3 +2118,54 @@ async fn then_audit_records_repair_refused(w: &mut KisekiWorld, node_id: u64) {
          claims a repair happened that did not: {desc}",
     );
 }
+
+/// D28g stage 1 (ADR-026): every shard of the namespace has 3 voters, and
+/// every other node of the cluster is a learner. Read from each shard's
+/// leader view on every node, until it converges.
+#[then(regex = r"^every shard of the namespace has (\d+) voters and the other nodes as learners$")]
+async fn then_every_shard_has_placed_voters(w: &mut KisekiWorld, want_voters: usize) {
+    let ids: Vec<String> = w
+        .cluster
+        .name_index_state
+        .get("fwd_shard_ids")
+        .expect("the namespace step must run first")
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    assert!(!ids.is_empty(), "the namespace step recorded no shard ids");
+    let ports: Vec<(u64, u16)> = {
+        let g = cluster(w);
+        g.nodes().map(|n| (n.node_id, n.ports.metrics)).collect()
+    };
+    let nodes = ports.len();
+    let http = reqwest::Client::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let mut last = String::new();
+        let mut ok = true;
+        'check: for sid in &ids {
+            for (nid, port) in &ports {
+                let url = format!("http://127.0.0.1:{port}/cluster/shards/{sid}/leader");
+                let json: serde_json::Value = match http.get(&url).send().await {
+                    Ok(r) => r.json().await.unwrap_or_default(),
+                    Err(e) => serde_json::json!({ "error": e.to_string() }),
+                };
+                let count = |k: &str| json.get(k).and_then(|v| v.as_array()).map_or(0, Vec::len);
+                if count("voters") != want_voters || count("raft_members") != nodes {
+                    last = format!("shard {sid} on node-{nid}: {json}");
+                    ok = false;
+                    break 'check;
+                }
+            }
+        }
+        if ok {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "shards did not converge to {want_voters} voters + learners on {nodes} nodes: {last}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
