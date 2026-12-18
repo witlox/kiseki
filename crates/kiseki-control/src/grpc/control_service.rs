@@ -370,15 +370,19 @@ impl ControlService for ControlGrpc {
         let _s = kiseki_tracing::span("ControlService.SetRetentionHold");
         super::authz::require_admin(&request)?;
         let req = request.into_inner();
-        let ns_id = match req.scope {
-            Some(pb::set_retention_hold_request::Scope::NamespaceId(ref ns)) => ns.value.clone(),
-            Some(pb::set_retention_hold_request::Scope::OrgId(ref org)) => org.value.clone(),
-            None => return Err(Status::invalid_argument("scope required")),
-        };
-        self.retention
-            .set_hold(&req.hold_id, &ns_id)
-            .map_err(|e| to_status(&e))?;
-        Ok(Response::new(pb::SetRetentionHoldResponse {}))
+        if req.scope.is_none() {
+            return Err(Status::invalid_argument("scope required"));
+        }
+        // D28e (owner, 2026-12-18): refused until holds are durable and
+        // replicated. `RetentionStore` is this process's memory only: a
+        // restart drops a hold, other nodes never see it, and neither
+        // reclaim path (scrub, delete-path fan-out) consults it. Accepting
+        // the hold would claim a protection the cluster cannot give.
+        Err(Status::failed_precondition(format!(
+            "retention hold {:?} refused: holds are not yet durable or replicated, \
+             so the cluster cannot honour one (D28e). Durable holds are the next build.",
+            req.hold_id
+        )))
     }
 
     async fn release_retention_hold(
@@ -511,5 +515,29 @@ impl ControlService for ControlGrpc {
             self.namespaces.set_read_only(false);
         }
         Ok(Response::new(pb::SetMaintenanceModeResponse {}))
+    }
+}
+
+#[cfg(test)]
+mod retention_hold_tests {
+    use super::*;
+
+    /// D28e: a hold the cluster cannot honour is refused, not accepted.
+    #[tokio::test]
+    async fn a_retention_hold_is_refused_until_holds_are_durable() {
+        let svc = ControlGrpc::new(Arc::new(TenantStore::new()));
+        let req = Request::new(pb::SetRetentionHoldRequest {
+            hold_id: "litigation-1".to_owned(),
+            scope: Some(pb::set_retention_hold_request::Scope::NamespaceId(
+                pb::NamespaceId {
+                    value: "trials".to_owned(),
+                },
+            )),
+            ttl_seconds: 0,
+            reason: String::new(),
+        });
+        let err = svc.set_retention_hold(req).await.expect_err("must refuse");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+        assert!(err.message().contains("D28e"), "{err}");
     }
 }

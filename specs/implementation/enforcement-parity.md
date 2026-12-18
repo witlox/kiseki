@@ -7339,3 +7339,25 @@ Confirmed by the owner the same day ("yes" to all four proposals):
   store has no caller outside its own file, so a fix would change
   nothing that ships. The fix belongs to D29a: a fallible `AuditOps` and
   ADR-009's Raft audit store.
+
+### D28e interim built: retention holds refused (2026-12-18)
+
+- Per the owner's D28e decision, `ControlService.SetRetentionHold`, the
+  only production entry that sets a hold, now answers
+  `FAILED_PRECONDITION` naming D28e. A hold is no longer accepted that
+  the cluster cannot honour: `RetentionStore` is per-process memory, and
+  neither reclaim path consults it.
+- Test: `a_retention_hold_is_refused_until_holds_are_durable`. It fails
+  if the accept path is restored.
+- Unchanged: the chunk store's per-chunk `set_retention_hold`, driven by
+  `@library` BDD steps only, and `ReleaseRetentionHold`, which has
+  nothing to release.
+- Next by the owner's decision: durable holds, a `cluster_control`
+  command checked on both reclaim paths.
+- **New security finding, recorded, not changed.**
+  `kiseki-control::grpc::authz::require_admin` takes the caller's role
+  from the `x-kiseki-role` request header, and a request with no header
+  is treated as cluster admin ("dev mode"). Any client that reaches
+  `ControlService` can claim cluster admin. This sits under ADR-025's
+  authorization model and I-Auth4. It is an escalation candidate
+  alongside the shred finding.
