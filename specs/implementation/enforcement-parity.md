@@ -6734,3 +6734,52 @@ through the shard map):
 4. Forward writes, and name reads, from a non-member to a member.
 5. Update the BDD steps.
 6. Then #342's drain.
+- **D28g staging decided 2026-12-18 (owner): learners first.**
+  - Stage 1: each shard has 3 placed voters, and every other node is a
+    Raft learner. Learners hold the full log, so local reads, hydration
+    and forwarding keep working. The #342 drain then promotes a
+    caught-up learner and removes the target.
+  - Stage 2, later: replace the learners with forwarding through the
+    shard map. This is ADR-026's goal of a constant number of groups
+    per node.
+  - This replaces the survey's build order above for stage 1.
+
+### Phase 28b: D28g stage 1, 3 placed voters and learners (2026-12-18)
+
+- **Build.**
+  - The shard map (`ShardRange`, `ShardRecord`, the control-plane
+    `ShardSnapshot`, `RecordSplit.new_members`) carries each shard's
+    voters. `place_members` takes the leader, then the next nodes in
+    order, all distinct, up to `SHARD_REPLICATION_FACTOR = 3`. Namespace
+    create and split place them. An empty list means every node votes:
+    the bootstrap shard, and older records.
+  - The apply hook hands members to `RaftShardStore::set_shard_voters`
+    (`ApplyHook::on_shard_members`) before it creates the shard.
+    `initialize_shard*` makes only those nodes voters. The committer's
+    recovery threshold (`cluster_size`) counts voters, not nodes.
+  - On the leader, every ~500 ms, `ensure_learners` adds each configured
+    peer that is not yet a member as a non-blocking learner.
+  - **Quorum fix found on the way.** The intent-fan coalescer counted the
+    local copy as a voter's in every case (`voters = peers + 1`). On a
+    learner, an acknowledged write could then sit on a single voter,
+    while recovery gathers only from voters. The local copy now counts
+    only when the local node is a voter. Before membership exists the
+    old reading is kept.
+  - `ShardInfo.voters` and the `voters` field of
+    `/cluster/shards/{id}/leader` expose the voter set.
+- **Checks run.**
+  - New scenario "A namespace's shards have 3 voters and every other node
+    as a learner (ADR-026)" on 6 nodes passes. With the placement
+    discarded it fails. Killed.
+  - GH #111's 6-node multi-shard forwarding scenario passes. It writes to
+    node-1, which is now a learner on most shards, and reads back from
+    node-2.
+  - Unit tests: `a_learners_local_copy_does_not_count_toward_quorum`.
+    With the voter check forced true it fails. Killed.
+    `shard_members_are_three_distinct_nodes_from_the_leader` also runs.
+- **Known limits.**
+  - The watermark gather reads only voters. A learner whose hydrator
+    falls behind a prune halts and pulls the base (§D6.2).
+  - A node removed from a shard entirely would be re-added as a learner
+    by `ensure_learners`. #342's drain needs an exclusion set for
+    evicted nodes.
