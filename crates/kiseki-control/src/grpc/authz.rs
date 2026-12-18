@@ -36,22 +36,25 @@ pub fn is_admin_only(method: &str) -> bool {
     ADMIN_ONLY_METHODS.contains(&method)
 }
 
-/// Extract caller role from gRPC request metadata.
+/// The caller's role as the *server* established it, put in the request
+/// extensions by the server's interceptor (`kiseki-server`
+/// `control_tls_interceptor`: from the mTLS certificate, ADR-025's admin
+/// OU; `control_plaintext_interceptor`: the development profile without
+/// TLS). A client cannot set request extensions, only metadata.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AuthenticatedRole(pub CallerRole);
+
+/// The caller's role, read only from [`AuthenticatedRole`].
 ///
-/// In production, the server's tonic interceptor sets the `x-kiseki-role`
-/// metadata key from the mTLS certificate's OU field. In dev mode
-/// (plaintext), the role defaults to `ClusterAdmin` for convenience.
+/// Before 2026-12-18 this read a client-supplied `x-kiseki-role` header,
+/// which nothing in the server set, and treated a missing header as
+/// cluster admin, so every caller was a cluster admin. A request without
+/// a server-established role is now `Unknown`, which admin-only methods
+/// refuse.
 pub fn extract_role<T>(req: &Request<T>) -> CallerRole {
-    if let Some(role_val) = req.metadata().get("x-kiseki-role") {
-        match role_val.to_str().unwrap_or("") {
-            "cluster-admin" => CallerRole::ClusterAdmin,
-            "tenant-admin" => CallerRole::TenantAdmin,
-            _ => CallerRole::Unknown,
-        }
-    } else {
-        // No role metadata — dev mode, assume admin.
-        CallerRole::ClusterAdmin
-    }
+    req.extensions()
+        .get::<AuthenticatedRole>()
+        .map_or(CallerRole::Unknown, |r| r.0)
 }
 
 /// Require admin role or return `PERMISSION_DENIED`.
@@ -79,26 +82,34 @@ mod tests {
         assert!(!is_admin_only("create_project"));
     }
 
+    fn with_role(role: CallerRole) -> Request<()> {
+        let mut req = Request::new(());
+        req.extensions_mut().insert(AuthenticatedRole(role));
+        req
+    }
+
     #[test]
     fn require_admin_rejects_tenant() {
-        let mut req = Request::new(());
-        req.metadata_mut()
-            .insert("x-kiseki-role", MetadataValue::from_static("tenant-admin"));
-        assert!(require_admin(&req).is_err());
+        assert!(require_admin(&with_role(CallerRole::TenantAdmin)).is_err());
     }
 
     #[test]
     fn require_admin_accepts_cluster_admin() {
+        assert!(require_admin(&with_role(CallerRole::ClusterAdmin)).is_ok());
+    }
+
+    /// The client-set header no longer grants anything, and a request
+    /// with no server-established role is not an admin.
+    #[test]
+    fn a_role_header_or_no_role_is_not_an_admin() {
         let mut req = Request::new(());
         req.metadata_mut()
             .insert("x-kiseki-role", MetadataValue::from_static("cluster-admin"));
-        assert!(require_admin(&req).is_ok());
-    }
-
-    #[test]
-    fn no_role_defaults_to_admin_in_dev() {
-        let req = Request::new(());
-        // No metadata — dev mode, should pass.
-        assert!(require_admin(&req).is_ok());
+        assert_eq!(extract_role(&req), CallerRole::Unknown);
+        assert!(require_admin(&req).is_err(), "a header claim made an admin");
+        assert!(
+            require_admin(&Request::new(())).is_err(),
+            "no role made an admin"
+        );
     }
 }

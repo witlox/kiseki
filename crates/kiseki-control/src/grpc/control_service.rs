@@ -526,7 +526,7 @@ mod retention_hold_tests {
     #[tokio::test]
     async fn a_retention_hold_is_refused_until_holds_are_durable() {
         let svc = ControlGrpc::new(Arc::new(TenantStore::new()));
-        let req = Request::new(pb::SetRetentionHoldRequest {
+        let mut req = Request::new(pb::SetRetentionHoldRequest {
             hold_id: "litigation-1".to_owned(),
             scope: Some(pb::set_retention_hold_request::Scope::NamespaceId(
                 pb::NamespaceId {
@@ -536,6 +536,10 @@ mod retention_hold_tests {
             ttl_seconds: 0,
             reason: String::new(),
         });
+        req.extensions_mut()
+            .insert(super::super::authz::AuthenticatedRole(
+                super::super::authz::CallerRole::ClusterAdmin,
+            ));
         let err = svc.set_retention_hold(req).await.expect_err("must refuse");
         assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
         assert!(err.message().contains("D28e"), "{err}");

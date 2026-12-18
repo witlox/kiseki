@@ -3736,6 +3736,16 @@ pub async fn run_main(
         }
     };
 
+    // ADR-025: ControlService's admin-only methods check the role the
+    // server takes from the client certificate, never a client header.
+    let control_interceptor: fn(tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status> =
+        if cfg.tls.is_some() {
+            crate::storage_admin::control_tls_interceptor
+        } else {
+            crate::storage_admin::control_plaintext_interceptor
+        };
+    let control_svc =
+        tonic::service::interceptor::InterceptedService::new(control_svc, control_interceptor);
     let router = builder
         .add_service(control_svc)
         .add_service(key_svc)

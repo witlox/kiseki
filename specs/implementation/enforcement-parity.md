@@ -7361,3 +7361,35 @@ Confirmed by the owner the same day ("yes" to all four proposals):
   `ControlService` can claim cluster admin. This sits under ADR-025's
   authorization model and I-Auth4. It is an escalation candidate
   alongside the shred finding.
+
+### ControlService authorization from the certificate (2026-12-18)
+
+- **Defect** (found while building D28e): `kiseki-control`'s
+  `require_admin` read the caller's role from an `x-kiseki-role`
+  request header, and a missing header meant cluster admin. Nothing in
+  the server set the header, so every `ControlService` caller was a
+  cluster admin. That covered holds, quotas, compliance tags, federation
+  peers and maintenance mode.
+- **Fix, per ADR-025 §"Authorization model"** (admin authority is an
+  mTLS certificate with the admin OU; no new decision needed):
+  - `extract_role` reads only `AuthenticatedRole` from the request
+    extensions, which a client cannot set. A request without one is
+    `Unknown` and admin-only methods refuse it.
+  - The server wraps `ControlService` in an interceptor:
+    - with TLS, `control_tls_interceptor` takes the role from the client
+      certificate (`control_role_for`: admin OU → cluster admin, any
+      other certificate → tenant-level, none → unknown);
+    - without TLS, the development profile,
+      `control_plaintext_interceptor` marks callers cluster admin
+      explicitly, as `StorageAdminService` runs unchecked there.
+- **Tests:**
+  - `a_role_header_or_no_role_is_not_an_admin` fails against the old
+    header logic.
+  - `control_role_comes_from_the_certificate` uses real certificates.
+    With every certificate made an admin it fails: killed.
+- **Not changed:**
+  - Tenant-scoped methods still accept any certificate; checking that a
+    tenant acts only on its own org is separate (I-T4).
+  - The plaintext profile still grants admin. It is the development
+    profile, and TLS is not yet mandatory in production (an open
+    question from the D29 review).
