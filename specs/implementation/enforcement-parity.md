@@ -6193,7 +6193,7 @@ Exit: I-Auth1 and the (A) rows at least WIRED, each with a
 
 26 (steps 1–5 first) → 28a → 29 step 1 → 27 → 29 step 2 → 28b. The owed
 decisions are collected here so the owner can answer them together:
-D26a–f, D27a–d, D28a–e, D29a–f.
+D26a–f, D27a–d, D28a–f, D29a–f.
 
 ### Phase 26 step 1: shred-compliance kernel fixed (2026-12-17)
 
@@ -6612,3 +6612,13 @@ it, no interim). D1 (hydrator pull) and D4 (wipe and refuse) were decided
     and `~/.config/gcloud/kiseki` (2026-06-03, 574 MB). The tier
     resolver can place stores on any mount in the device inventory.
     Reported to the owner, not deleted.
+- **Owed: D28f, split ordering and rollback (28b step 4, #338).** I-L17
+  needs the map change and the new shard's creation to be one atomic
+  update. They live in two Raft groups: the control plane and the shard
+  log. The split escalation records ordering and rollback as "still
+  undecided under any option", and no ADR settles them. Step 4 waits on
+  D28f.
+- **#342 (step 5) is unblocked by §D6.2.** `guard_replica_add` refuses to
+  add a replica once history is pruned, because the joiner could not
+  obtain the base. A joiner's hydrator now halts on the gap and pulls the
+  base. Lifting the guard is part of #342's membership-adapter build.
