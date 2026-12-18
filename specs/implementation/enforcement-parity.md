@@ -7039,3 +7039,49 @@ Settled by ADR-035 and D28g stage 1; nothing owed.
     so it is counted again when the data dir sits on a discovered mount.
     That is the ADR's own shape (the code notes an earlier dedup attempt
     broke CI), and it goes with D28j.
+
+### Phase 28b: ADR-035 phase 3, eviction, design (2026-12-18)
+
+- **Built here:**
+  - `ControlCommand::SetNodeEvicted { node_id }` moves a draining node
+    to `evicted_nodes` in the control-plane state and snapshot.
+  - Evicted is terminal (I-N1): a later `SetNodeDraining` for that node
+    changes nothing, so cancel (I-N7) cannot revive it.
+  - The control-plane leader proposes it. Under D28g stage 1 every node
+    hosts every shard as voter or learner, so the leader's local
+    membership views cover every shard. It proposes once no shard lists
+    the draining node as voter or learner.
+  - `GET /admin/drains` reports Evicted.
+- **Owed, D28k (architect):** how an Evicted node "serves no traffic"
+  (ADR-035 table). Either the process exits once it sees its own
+  eviction, or every client front door (S3, NFS, pNFS, native, FUSE)
+  refuses with a typed error. ADR-035 says only "No". Until decided, an
+  evicted node keeps answering, as a drained one does today.
+- **Also recorded, not built:**
+  - ADR-035's 2026-12-13 amendment says a catch-up timeout aborts the
+    drain. The driver has no timeout: a learner that never catches up
+    leaves the drain waiting forever.
+  - I-N6 audit events.
+
+### Phase 28b: eviction built (2026-12-18)
+
+- Built to the design above:
+  - `SetNodeEvicted`, with `evicted_nodes` in the control-plane state and
+    snapshot.
+  - Eviction is terminal: a later drain or cancel for an evicted node is
+    a no-op in apply, and is not passed to the apply hook, so the shard
+    store keeps excluding the node.
+  - `drain_driver::spawn_evictor` runs on the control-plane leader and
+    proposes eviction once `evictable` holds: no shard lists the node as
+    voter or learner, and the views are not empty.
+  - `GET /admin/drains` reports Evicted.
+- **Checks:**
+  - `eviction_is_terminal_and_only_follows_a_drain` and
+    `a_node_is_evictable_only_when_no_shard_holds_it` (unit tests).
+  - The I-N3 scenario now ends with "node-1's admin HTTP API reports
+    node-2 Evicted". It passes. With the evictor not spawned it fails
+    ("node-2 not Evicted within 30s"): killed.
+- **Still owed or unbuilt:**
+  - D28k: how an evicted node stops serving traffic.
+  - The catch-up timeout that aborts a drain.
+  - I-N6 audit events (`NodeEvicted` among them).

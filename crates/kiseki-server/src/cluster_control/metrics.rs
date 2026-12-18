@@ -45,6 +45,8 @@ pub mod op {
     pub const SET_WORKLOAD_PARAMS: &str = "set_workload_params";
     /// ADR-035 `ControlCommand::SetNodeDraining`.
     pub const SET_NODE_DRAINING: &str = "set_node_draining";
+    /// ADR-035 phase 3 `ControlCommand::SetNodeEvicted`.
+    pub const SET_NODE_EVICTED: &str = "set_node_evicted";
 }
 
 /// Outcome label values for `kiseki_cluster_control_submit_total`.
@@ -196,6 +198,7 @@ impl ClusterControlMetrics {
             super::ControlCommand::SetPlacementPolicy { .. } => op::SET_PLACEMENT_POLICY,
             super::ControlCommand::SetWorkloadParams { .. } => op::SET_WORKLOAD_PARAMS,
             super::ControlCommand::SetNodeDraining { .. } => op::SET_NODE_DRAINING,
+            super::ControlCommand::SetNodeEvicted { .. } => op::SET_NODE_EVICTED,
         }
     }
 }

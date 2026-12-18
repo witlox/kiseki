@@ -607,6 +607,36 @@ async fn then_drained_node_holds_no_slot(
     }
 }
 
+/// ADR-035 phase 3: once no shard holds the drained node, the control
+/// plane marks it Evicted.
+#[then(regex = r"^node-1's admin HTTP API reports node-(\d+) Evicted$")]
+async fn then_node_evicted(w: &mut KisekiWorld, node_id: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let listed = {
+            let guard = cluster(w);
+            get_json(guard.node(1), "admin/drains").await
+        };
+        let evicted = listed
+            .get("drains")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|d| {
+                d.get("node_id").and_then(serde_json::Value::as_u64) == Some(node_id)
+                    && d.get("state").and_then(serde_json::Value::as_str) == Some("Evicted")
+            });
+        if evicted {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "node-{node_id} not Evicted within 30s: {listed}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
 #[then("node-1's admin HTTP API lists no drain in progress")]
 async fn then_no_drain_listed(w: &mut KisekiWorld) {
     let guard = cluster(w);
