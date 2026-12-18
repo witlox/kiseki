@@ -7085,3 +7085,29 @@ Settled by ADR-035 and D28g stage 1; nothing owed.
   - D28k: how an evicted node stops serving traffic.
   - The catch-up timeout that aborts a drain.
   - I-N6 audit events (`NodeEvicted` among them).
+
+### Phase 28b: drain timeout built (2026-12-18)
+
+- This implements ADR-035's 2026-12-13 amendment: a drain that has not
+  completed within its bound is aborted, not pushed through.
+- **How it works:**
+  - The evictor (`drain_driver::evictor_action`) proposes
+    `SetNodeDraining{draining:false}`, the same command `CancelDrain`
+    submits, once a drain has been visible to the control-plane leader
+    for `KISEKI_DRAIN_TIMEOUT_SECS`. The default is 30 minutes, a policy
+    tunable.
+  - The clock is the leader's own and is not replicated. A new control
+    leader restarts it, which only lengthens the bound.
+  - Replacements already made stay, as §4 requires on cancel.
+- **What it found:** an aborted drain can leave a shard with 4 voters, a
+  promotion done but no removal yet. §4 allows that, since RF is a floor.
+  The new scenario asserts "at least 3", not the stage-1 shape of exactly
+  3.
+- **Checks:**
+  - `the_evictor_evicts_aborts_or_waits` (unit test).
+  - Scenario "A drain past its bound is aborted, not completed" (bound
+    0). It passes. With abort disabled the drain completes and node-2
+    ends Evicted, so the scenario fails: killed.
+- **Not built:** a drain cancelled this way is not told apart from an
+  operator cancel. I-N6's audit event would carry that difference, and
+  I-N6 is still unbuilt.

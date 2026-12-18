@@ -133,6 +133,43 @@ pub(crate) fn evictable(target: u64, views: &[MembershipView]) -> bool {
             .all(|v| !v.voters.contains(&target) && !v.learners.contains(&target))
 }
 
+/// What the evictor does for one draining node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EvictorAction {
+    /// No shard holds the node: evict it (ADR-035 phase 3).
+    Evict,
+    /// The drain has not completed within the bound: abort it (ADR-035
+    /// 2026-12-13 amendment). Replacements already made stay (I-N7).
+    Abort,
+    /// Keep waiting.
+    Wait,
+}
+
+/// Decide for one draining node (pure).
+pub(crate) fn evictor_action(
+    evictable: bool,
+    waited: Duration,
+    timeout: Duration,
+) -> EvictorAction {
+    if evictable {
+        EvictorAction::Evict
+    } else if waited >= timeout {
+        EvictorAction::Abort
+    } else {
+        EvictorAction::Wait
+    }
+}
+
+/// The drain bound: `KISEKI_DRAIN_TIMEOUT_SECS`, default 30 minutes. A
+/// tunable (policy), not a safety rule: the safety rule is that a learner
+/// that has not caught up is never promoted.
+fn drain_timeout() -> Duration {
+    std::env::var("KISEKI_DRAIN_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(Duration::from_secs(30 * 60), Duration::from_secs)
+}
+
 /// Run the evictor: on the control-plane leader, propose `SetNodeEvicted`
 /// for each draining node no shard holds any more. Every node hosts every
 /// shard (D28g stage 1), so the leader's local views cover them all.
@@ -141,7 +178,13 @@ pub(crate) fn spawn_evictor(
     control: Arc<crate::cluster_control::OpenRaftControlStore>,
 ) {
     let handle = store.raft_runtime_handle();
+    let timeout = drain_timeout();
     handle.spawn(async move {
+        // When this leader first saw each drain. Local, not replicated: a
+        // new control leader restarts the clock, which only lengthens the
+        // bound.
+        let mut first_seen: std::collections::HashMap<u64, std::time::Instant> =
+            std::collections::HashMap::new();
         loop {
             tokio::time::sleep(DRAIN_TICK).await;
             let m = {
@@ -149,6 +192,7 @@ pub(crate) fn spawn_evictor(
                 control.raft().metrics().borrow_watched().clone()
             };
             if m.current_leader != Some(m.id) {
+                first_seen.clear();
                 continue;
             }
             let state = control.state();
@@ -158,11 +202,33 @@ pub(crate) fn spawn_evictor(
                 .into_iter()
                 .filter_map(|s| store.membership_view(s))
                 .collect();
-            for node in state.draining_nodes().await {
-                if evicted.contains(&node) || !evictable(node.0, &views) {
+            let draining = state.draining_nodes().await;
+            first_seen.retain(|n, _| draining.contains(&kiseki_common::ids::NodeId(*n)));
+            for node in draining {
+                if evicted.contains(&node) {
                     continue;
                 }
-                let cmd = crate::cluster_control::ControlCommand::SetNodeEvicted { node_id: node };
+                let since = *first_seen
+                    .entry(node.0)
+                    .or_insert_with(std::time::Instant::now);
+                let cmd = match evictor_action(evictable(node.0, &views), since.elapsed(), timeout)
+                {
+                    EvictorAction::Wait => continue,
+                    EvictorAction::Evict => {
+                        crate::cluster_control::ControlCommand::SetNodeEvicted { node_id: node }
+                    }
+                    EvictorAction::Abort => {
+                        tracing::warn!(
+                            node = node.0,
+                            timeout_secs = timeout.as_secs(),
+                            "drain not complete within the bound: aborting (ADR-035)"
+                        );
+                        crate::cluster_control::ControlCommand::SetNodeDraining {
+                            node_id: node,
+                            draining: false,
+                        }
+                    }
+                };
                 match control.submit(cmd).await {
                     Ok(_) => {
                         tracing::info!(node = node.0, "drained node evicted (ADR-035 phase 3)");
@@ -229,6 +295,24 @@ mod tests {
         assert!(evictable(2, std::slice::from_ref(&a)));
         assert!(!evictable(2, &[a.clone(), b]));
         assert!(!evictable(2, &[]));
+    }
+
+    /// ADR-035 amendment: evict when done, abort past the bound, else wait.
+    #[test]
+    fn the_evictor_evicts_aborts_or_waits() {
+        let t = Duration::from_secs(60);
+        assert_eq!(
+            evictor_action(true, Duration::from_secs(90), t),
+            EvictorAction::Evict
+        );
+        assert_eq!(
+            evictor_action(false, Duration::from_secs(60), t),
+            EvictorAction::Abort
+        );
+        assert_eq!(
+            evictor_action(false, Duration::from_secs(59), t),
+            EvictorAction::Wait
+        );
     }
 
     /// A shard with every node voting drops the target once RF remain; a

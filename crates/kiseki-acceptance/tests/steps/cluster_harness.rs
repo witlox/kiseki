@@ -832,6 +832,20 @@ pub async fn acquire_cluster_6_drain() -> Result<Arc<Mutex<ClusterHarness>>, Str
     .await
 }
 
+static CLUSTER_6_DRAIN_ABORT: ClusterCell = OnceCell::const_new();
+
+/// A 6-node cluster whose drains time out at once
+/// (`KISEKI_DRAIN_TIMEOUT_SECS=0`), for the ADR-035 abort scenario.
+pub async fn acquire_cluster_6_drain_abort() -> Result<Arc<Mutex<ClusterHarness>>, String> {
+    acquire_cached(&CLUSTER_6_DRAIN_ABORT, "6-node drain abort", || {
+        ClusterHarness::start_with_env(
+            NODE_COUNT_6,
+            vec![("KISEKI_DRAIN_TIMEOUT_SECS".to_owned(), "0".to_owned())],
+        )
+    })
+    .await
+}
+
 static CLUSTER_1_MTLS: ClusterCell = OnceCell::const_new();
 
 /// Acquire the shared single-node cluster handle in mTLS mode. Used

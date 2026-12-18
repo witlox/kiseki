@@ -679,6 +679,20 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And each object reads back identically from node-3
     And node-1's admin HTTP API reports node-2 Evicted
 
+  # ADR-035 (2026-12-13 amendment): a drain that does not complete within
+  # its bound is aborted, never pushed through. With the bound at zero the
+  # control-plane leader aborts before the multi-step drain can finish, so
+  # node-2 is never evicted. Replacements already made are kept, not
+  # rolled back (§4), so a shard may hold 4 voters but never fewer than 3.
+  @integration @multi-node @shard-mgmt
+  Scenario: A drain past its bound is aborted, not completed (ADR-035)
+    Given a 6-node kiseki cluster of its own whose drains time out at once
+    And a 6-shard namespace "drt" with leaders distributed across the cluster
+    And every shard of the namespace has 3 voters and the other nodes as learners
+    When the operator drains node-2
+    Then the drain of node-2 is aborted without eviction
+    And every shard of the namespace keeps at least 3 voters, seen from node-1
+
   # ADR-033 §4 (Phase B): the control-plane Raft group's apply hook
   # creates the new shard's per-shard Raft group locally on every
   # node — leader explicitly initializes membership after the

@@ -75,6 +75,53 @@ async fn given_drain_cluster(w: &mut KisekiWorld) {
     w.cluster.bucket = Some("default".to_owned());
 }
 
+#[given("a 6-node kiseki cluster of its own whose drains time out at once")]
+async fn given_drain_abort_cluster(w: &mut KisekiWorld) {
+    let cluster_arc = crate::steps::cluster_harness::acquire_cluster_6_drain_abort()
+        .await
+        .expect("failed to start the drain-abort 6-node cluster");
+    let guard = cluster_arc.lock_owned().await;
+    assert!(
+        guard.leader_id().await.is_some(),
+        "drain-abort cluster has no leader"
+    );
+    w.cluster.cluster_guard = Some(guard);
+    w.cluster.bucket = Some("default".to_owned());
+}
+
+/// ADR-035 amendment: a drain past its bound is aborted, not completed:
+/// the node leaves the drain list without having been evicted.
+#[then(regex = r"^the drain of node-(\d+) is aborted without eviction$")]
+async fn then_drain_aborted(w: &mut KisekiWorld, node_id: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let listed = {
+            let guard = cluster(w);
+            get_json(guard.node(1), "admin/drains").await
+        };
+        let entry = listed
+            .get("drains")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|d| d.get("node_id").and_then(serde_json::Value::as_u64) == Some(node_id))
+            .cloned();
+        match entry {
+            None => return,
+            Some(d) => assert_ne!(
+                d.get("state").and_then(serde_json::Value::as_str),
+                Some("Evicted"),
+                "the drain completed instead of being aborted: {listed}"
+            ),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "drain of node-{node_id} not aborted within 30s: {listed}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
 #[given("a 3-node kiseki cluster of its own for split routing")]
 async fn given_split_routing_cluster(w: &mut KisekiWorld) {
     let cluster_arc = crate::steps::cluster_harness::acquire_cluster_3_split_routing()
@@ -2256,6 +2303,44 @@ async fn then_audit_records_repair_refused(w: &mut KisekiWorld, node_id: u64) {
         "a refused repair was recorded as ACCEPTED — the audit trail now \
          claims a repair happened that did not: {desc}",
     );
+}
+
+/// ADR-035 §4: an aborted drain keeps the replacements it completed and
+/// rolls none back, so a shard may hold more than RF voters; it never
+/// holds fewer. Read from node-1's view of each shard.
+#[then(regex = r"^every shard of the namespace keeps at least (\d+) voters, seen from node-1$")]
+async fn then_every_shard_keeps_rf(w: &mut KisekiWorld, min_voters: usize) {
+    let ids: Vec<String> = w
+        .cluster
+        .name_index_state
+        .get("fwd_shard_ids")
+        .expect("the namespace step must run first")
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    assert!(!ids.is_empty(), "the namespace step recorded no shard ids");
+    let port = cluster(w).node(1).ports.metrics;
+    let http = reqwest::Client::new();
+    for sid in &ids {
+        let url = format!("http://127.0.0.1:{port}/cluster/shards/{sid}/leader");
+        let json: serde_json::Value = http
+            .get(&url)
+            .send()
+            .await
+            .expect("node-1 shard view")
+            .json()
+            .await
+            .unwrap_or_default();
+        let voters = json
+            .get("voters")
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len);
+        assert!(
+            voters >= min_voters,
+            "shard {sid} fell below {min_voters} voters after the abort: {json}"
+        );
+    }
 }
 
 /// D28g stage 1 (ADR-026): every shard of the namespace has 3 voters, and
