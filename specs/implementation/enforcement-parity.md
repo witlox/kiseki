@@ -6193,7 +6193,7 @@ Exit: I-Auth1 and the (A) rows at least WIRED, each with a
 
 26 (steps 1–5 first) → 28a → 29 step 1 → 27 → 29 step 2 → 28b. The owed
 decisions are collected here so the owner can answer them together:
-D26a–f, D27a–d, D28a–l, D29a–f. Decided so far: D28a, D28c and D28g (2026-12-16 to 2026-12-18).
+D26a–f, D27a–d, D28a–l, D29a–f. Decided so far: D26a, D26b, D26c, D28a, D28c, D28e (interim), D28g, D28k (drain evacuates chunks), D29b and D29f; D28h deferred as future work (2026-12-16 to 2026-12-18).
 
 ### Phase 26 step 1: shred-compliance kernel fixed (2026-12-17)
 
@@ -7264,3 +7264,45 @@ whether the record must be durable before the ack).
 - `ShredTenantKeys` admits any storage-node (`fabric`) certificate, so a
   compromised node can shred any tenant.
 - The HTTP admin shred records every shred as a force override.
+
+### Owner decisions on the reviewed items (2026-12-18)
+
+- **D26a decided (owner):** the tenant admin shreds; a cluster admin may
+  shred as break-glass, ideally with the tenant admin's acknowledgement.
+  The break-glass rule when no ack comes is still to confirm (proposal
+  below). Rotation stays with ADR-025's admin role.
+- **D26b/D26c (owner):** the system is self-contained; no external
+  crypto-shred. Scope of erasure proposed below for confirmation.
+- **D28k decided (owner):** drain must move a node's chunk data off it
+  before the node is evicted (a new I-N5 clause, analyst).
+- **D29b decided (owner):** an audit record need not be durable before
+  the client is acknowledged. Theorem (A)'s E_sec table marks data-plane
+  operations as owed at once (route a), so this needs an analyst
+  amendment moving that class to a bounded window (route c) before code
+  relies on it.
+- **D28h deferred (owner):** the federation peer lifecycle is future
+  work.
+- **D28e, D29f:** owner asked for trade-offs and a recommendation; open.
+
+Confirmed by the owner the same day ("yes" to all four proposals):
+- **D26a decided:** with the tenant admin's acknowledgement a
+  break-glass shred runs at once. Without it, a cluster-admin shred
+  needs a mandatory reason, approval by a second cluster admin, and a
+  24 h window in which the tenant admin can object; it is audited as a
+  force override. `ShredTenantKeys` must stop admitting plain `fabric`
+  certificates.
+- **D26b decided:** erasure is guaranteed for key material on live nodes
+  and on a node that rejoins after the shred. Physical media remanence
+  and backups are out of scope, recorded by an analyst G-entry (only an
+  HSM closes them). Per-tenant erasable record keys, not snapshot plus
+  purge.
+- **D26c decided:** the node gateway is inside each served tenant's
+  trust domain (analyst G-entry mirroring I-O3), on condition that the
+  key cache is mlocked and excluded from core dumps.
+- **D28e decided:** until holds are durable, `SetRetentionHold` refuses.
+  Durable holds are built next: a `cluster_control` command, checked on
+  both reclaim paths (scrub and the delete-path `delete_distributed`).
+- **D29f decided:** the OU strings are the ADR-025 role names,
+  `sre-on-call` and `sre-incident-response` (a one-line ADR-025
+  clarification), each with an explicit closed RPC table, no prefix
+  matching.
