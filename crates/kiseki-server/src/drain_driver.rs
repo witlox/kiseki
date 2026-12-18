@@ -133,6 +133,36 @@ pub(crate) fn evictable(target: u64, views: &[MembershipView]) -> bool {
             .all(|v| !v.voters.contains(&target) && !v.learners.contains(&target))
 }
 
+/// I-N6: a node lifecycle transition (or a refused one) as a system-scoped
+/// audit event. `recorder` is the node writing it; the timestamp is left
+/// at zero because `AuditOps::append` fills it (ADR-057 §4).
+pub(crate) fn node_lifecycle_event(
+    recorder: u64,
+    actor: &str,
+    description: String,
+) -> kiseki_audit::event::AuditEvent {
+    use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
+    kiseki_audit::event::AuditEvent {
+        sequence: kiseki_common::ids::SequenceNumber(0),
+        timestamp: DeltaTimestamp {
+            hlc: HybridLogicalClock {
+                physical_ms: 0,
+                logical: 0,
+                node_id: kiseki_common::ids::NodeId(recorder),
+            },
+            wall: WallTime {
+                millis_since_epoch: 0,
+                timezone: "UTC".into(),
+            },
+            quality: ClockQuality::Ntp,
+        },
+        event_type: kiseki_audit::event::AuditEventType::AdminAction,
+        tenant_id: None,
+        actor: actor.to_owned(),
+        description,
+    }
+}
+
 /// What the evictor does for one draining node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EvictorAction {
@@ -176,6 +206,7 @@ fn drain_timeout() -> Duration {
 pub(crate) fn spawn_evictor(
     store: Arc<RaftShardStore>,
     control: Arc<crate::cluster_control::OpenRaftControlStore>,
+    audit: Arc<dyn kiseki_audit::AuditOps + Send + Sync>,
 ) {
     let handle = store.raft_runtime_handle();
     let timeout = drain_timeout();
@@ -211,8 +242,8 @@ pub(crate) fn spawn_evictor(
                 let since = *first_seen
                     .entry(node.0)
                     .or_insert_with(std::time::Instant::now);
-                let cmd = match evictor_action(evictable(node.0, &views), since.elapsed(), timeout)
-                {
+                let action = evictor_action(evictable(node.0, &views), since.elapsed(), timeout);
+                let cmd = match action {
                     EvictorAction::Wait => continue,
                     EvictorAction::Evict => {
                         crate::cluster_control::ControlCommand::SetNodeEvicted { node_id: node }
@@ -229,12 +260,23 @@ pub(crate) fn spawn_evictor(
                         }
                     }
                 };
-                match control.submit(cmd).await {
-                    Ok(_) => {
-                        tracing::info!(node = node.0, "drained node evicted (ADR-035 phase 3)");
-                    }
-                    Err(e) => tracing::warn!(node = node.0, error = %e, "eviction proposal failed"),
+                if let Err(e) = control.submit(cmd).await {
+                    tracing::warn!(node = node.0, error = %e, "drain lifecycle proposal failed");
+                    continue;
                 }
+                // I-N6: only a committed transition is recorded.
+                let description = match action {
+                    EvictorAction::Evict => {
+                        tracing::info!(node = node.0, "drained node evicted (ADR-035 phase 3)");
+                        format!("node {}: Draining -> Evicted (no shard holds it)", node.0)
+                    }
+                    _ => format!(
+                        "node {}: Draining -> Active (drain aborted: not complete within {}s)",
+                        node.0,
+                        timeout.as_secs()
+                    ),
+                };
+                audit.append(node_lifecycle_event(m.id, "control-plane", description));
             }
         }
     });

@@ -3426,6 +3426,16 @@ async fn api_drain(
         1,
         u32::try_from(rf).unwrap_or(u32::MAX),
     ) {
+        if let Some(audit) = state.audit.as_ref() {
+            audit.append(crate::drain_driver::node_lifecycle_event(
+                state.node_info.node_id,
+                body.admin.as_deref().unwrap_or("admin-cli"),
+                format!(
+                    "node {target}: DrainRefused (I-N4: {candidates} other nodes \
+                     not draining, RF={rf})"
+                ),
+            ));
+        }
         return (
             StatusCode::CONFLICT,
             axum::Json(serde_json::json!({
@@ -3448,6 +3458,13 @@ async fn api_drain(
                 admin,
                 "drain accepted (I-N3 replacement runs on each shard leader)"
             );
+            if let Some(audit) = state.audit.as_ref() {
+                audit.append(crate::drain_driver::node_lifecycle_event(
+                    state.node_info.node_id,
+                    &admin,
+                    format!("node {target}: Active -> Draining"),
+                ));
+            }
             (
                 StatusCode::ACCEPTED,
                 axum::Json(serde_json::json!({
@@ -3482,13 +3499,22 @@ async fn api_drain_cancel(
         draining: false,
     };
     match store.submit(cmd).await {
-        Ok(_) => (
-            axum::http::StatusCode::OK,
-            axum::Json(serde_json::json!({
-                "status": "ok",
-                "message": format!("drain cancelled for node {}", body.node_id),
-            })),
-        ),
+        Ok(_) => {
+            if let Some(audit) = state.audit.as_ref() {
+                audit.append(crate::drain_driver::node_lifecycle_event(
+                    state.node_info.node_id,
+                    body.admin.as_deref().unwrap_or("admin-cli"),
+                    format!("node {}: drain cancelled (I-N7)", body.node_id),
+                ));
+            }
+            (
+                axum::http::StatusCode::OK,
+                axum::Json(serde_json::json!({
+                    "status": "ok",
+                    "message": format!("drain cancelled for node {}", body.node_id),
+                })),
+            )
+        }
         Err(e) => (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             axum::Json(serde_json::json!({"error": e.to_string()})),

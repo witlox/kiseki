@@ -7111,3 +7111,30 @@ Settled by ADR-035 and D28g stage 1; nothing owed.
 - **Not built:** a drain cancelled this way is not told apart from an
   operator cancel. I-N6's audit event would carry that difference, and
   I-N6 is still unbuilt.
+
+### Phase 28b: I-N6 node lifecycle audit built (2026-12-18)
+
+- **Events written.** Each is a system-scoped `AdminAction` event built
+  by `drain_driver::node_lifecycle_event`:
+  - Recorded by the node that took the request, with the operator's
+    `admin` as actor:
+    - `node N: DrainRefused (…)` on an I-N4 refusal;
+    - `node N: Active -> Draining` on an accepted drain;
+    - `node N: drain cancelled (I-N7)` on a cancel.
+  - Recorded by the control-plane leader as actor `control-plane`, and
+    only after the proposal commits:
+    - `node N: Draining -> Evicted`;
+    - `node N: Draining -> Active (drain aborted …)`.
+- **Bug fixed on the way:** the evictor logged "drained node evicted"
+  after an abort as well.
+- **Checks:** each of the three drain scenarios now ends with an audit
+  step that reads every node's audit log, joined, since no single node
+  writes them all. All pass. With the evictor not appending, the I-N3
+  scenario fails on the missing `Draining -> Evicted` event: killed.
+- **Recorded, not changed:**
+  - The audit store each node writes is the runtime's `AuditLog`. Whether
+    that is I-N6's "cluster audit shard", replicated across nodes, is the
+    same open question every ADR-057 admin action has. I-N6 is met here
+    only as far as ADR-057's admin actions meet it.
+  - The timestamp is filled by `append`. The reason is in the
+    description.

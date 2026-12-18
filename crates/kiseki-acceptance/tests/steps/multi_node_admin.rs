@@ -555,6 +555,72 @@ async fn then_drain_refused_capacity(w: &mut KisekiWorld) {
     );
 }
 
+/// I-N6: every node's audit log, joined, records each of `want` (a
+/// description fragment) for this node. Lifecycle events are written by
+/// the node that took the request or, for eviction and abort, by the
+/// control-plane leader, so no single node holds them all.
+async fn assert_lifecycle_audited(w: &KisekiWorld, want: &[String]) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let mut descs: Vec<String> = Vec::new();
+        {
+            let guard = cluster(w);
+            for n in guard.nodes() {
+                for e in audit_events_on_node(n).await {
+                    if let Some(d) = e.get("description").and_then(serde_json::Value::as_str) {
+                        descs.push(d.to_owned());
+                    }
+                }
+            }
+        }
+        let missing: Vec<&String> = want
+            .iter()
+            .filter(|f| !descs.iter().any(|d| d.contains(f.as_str())))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "I-N6: no audit event records {missing:?}; node lifecycle events seen: {:?}",
+            descs
+                .iter()
+                .filter(|d| d.starts_with("node "))
+                .collect::<Vec<_>>()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+#[then(regex = r"^the audit log records node-(\d+)'s refused drain \(I-N6\)$")]
+async fn then_refusal_audited(w: &mut KisekiWorld, node_id: u64) {
+    assert_lifecycle_audited(w, &[format!("node {node_id}: DrainRefused")]).await;
+}
+
+#[then(regex = r"^the audit log records node-(\d+) going Active to Draining to Evicted \(I-N6\)$")]
+async fn then_eviction_audited(w: &mut KisekiWorld, node_id: u64) {
+    assert_lifecycle_audited(
+        w,
+        &[
+            format!("node {node_id}: Active -> Draining"),
+            format!("node {node_id}: Draining -> Evicted"),
+        ],
+    )
+    .await;
+}
+
+#[then(regex = r"^the audit log records node-(\d+)'s drain as aborted \(I-N6\)$")]
+async fn then_abort_audited(w: &mut KisekiWorld, node_id: u64) {
+    assert_lifecycle_audited(
+        w,
+        &[
+            format!("node {node_id}: Active -> Draining"),
+            format!("node {node_id}: Draining -> Active (drain aborted"),
+        ],
+    )
+    .await;
+}
+
 /// #342: drain `node_id` through whichever node leads the control plane
 /// (the submit is leader-only, as namespace-create is).
 #[when(regex = r"^the operator drains node-(\d+)$")]
