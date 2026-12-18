@@ -136,9 +136,17 @@ pub enum ControlCommand {
         #[serde(default)]
         at_ms: u64,
     },
+    /// ADR-035 phase 3: a draining node that holds no slot in any shard
+    /// becomes Evicted. Terminal (I-N1). Proposed by the control-plane
+    /// leader; a node that is not draining is left unchanged.
+    SetNodeEvicted {
+        /// The drained node, which now holds no slot in any shard.
+        node_id: NodeId,
+    },
     /// ADR-035 §2 / #342: mark a node draining (`DrainNode`) or not
     /// (`CancelDrain`, I-N7). Every shard leader then moves its voter slot
-    /// to a caught-up learner and removes it (I-N3). Idempotent.
+    /// to a caught-up learner and removes it (I-N3). Idempotent; an
+    /// evicted node is not changed.
     SetNodeDraining {
         /// The node being drained.
         node_id: NodeId,
@@ -199,6 +207,7 @@ impl std::fmt::Display for ControlCommand {
                 "SetWorkloadParams(avg_file_bytes={}, R={}, headroom_pct={})",
                 params.avg_file_bytes, params.metadata_replication, params.fast_headroom_pct,
             ),
+            Self::SetNodeEvicted { node_id } => write!(f, "SetNodeEvicted(node={})", node_id.0),
             Self::SetNodeDraining { node_id, draining } => {
                 write!(
                     f,

@@ -138,6 +138,11 @@ pub struct ControlSnapshot {
     /// ADR-035 §2 / #342: nodes being drained.
     #[serde(default)]
     pub draining_nodes: std::collections::BTreeSet<NodeId>,
+    /// ADR-035 phase 3: drained nodes now holding no slot. Terminal
+    /// (I-N1). Each is also in `draining_nodes`, so every exclusion that
+    /// set drives keeps applying.
+    #[serde(default)]
+    pub evicted_nodes: std::collections::BTreeSet<NodeId>,
 }
 
 /// Inner state shared between the `RaftStateMachine` impl and
@@ -163,6 +168,7 @@ pub(crate) struct StateMachineInner {
     pub(crate) catalog: ClusterDeviceCatalog,
     /// ADR-035 §2 / #342: nodes being drained.
     pub(crate) draining_nodes: std::collections::BTreeSet<NodeId>,
+    pub(crate) evicted_nodes: std::collections::BTreeSet<NodeId>,
     pub(crate) last_applied_log: Option<LogIdOf<C>>,
     pub(crate) last_membership: StoredMembershipOf<C>,
 }
@@ -173,6 +179,7 @@ impl StateMachineInner {
             namespaces: HashMap::new(),
             catalog: ClusterDeviceCatalog::default(),
             draining_nodes: std::collections::BTreeSet::new(),
+            evicted_nodes: std::collections::BTreeSet::new(),
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
         }
@@ -373,10 +380,22 @@ impl StateMachineInner {
                 }
             }
             ControlCommand::SetNodeDraining { node_id, draining } => {
+                // I-N1: Evicted is terminal; neither a new drain nor a
+                // cancel (I-N7) changes an evicted node.
+                if self.evicted_nodes.contains(node_id) {
+                    return ControlResponse::Applied;
+                }
                 if *draining {
                     self.draining_nodes.insert(*node_id);
                 } else {
                     self.draining_nodes.remove(node_id);
+                }
+                ControlResponse::Applied
+            }
+            ControlCommand::SetNodeEvicted { node_id } => {
+                // ADR-035 phase 3: only a draining node is evicted.
+                if self.draining_nodes.contains(node_id) {
+                    self.evicted_nodes.insert(*node_id);
                 }
                 ControlResponse::Applied
             }
@@ -583,13 +602,20 @@ impl ControlStateMachine {
             | ControlCommand::UpsertNodeInventory { .. }
             | ControlCommand::SetPlacementPolicy { .. }
             | ControlCommand::SetWorkloadParams { .. }
-            | ControlCommand::SetNodeDraining { .. } => {}
+            | ControlCommand::SetNodeDraining { .. }
+            | ControlCommand::SetNodeEvicted { .. } => {}
         }
     }
 
-    /// ADR-035 §2 / #342: the nodes currently draining.
+    /// ADR-035 §2 / #342: the nodes currently draining (evicted ones
+    /// included).
     pub async fn draining_nodes(&self) -> std::collections::BTreeSet<NodeId> {
         self.inner.lock().await.draining_nodes.clone()
+    }
+
+    /// ADR-035 phase 3: the evicted nodes.
+    pub async fn evicted_nodes(&self) -> std::collections::BTreeSet<NodeId> {
+        self.inner.lock().await.evicted_nodes.clone()
     }
 
     /// Snapshot of the full state — for tests and read-side admin RPCs.
@@ -600,6 +626,7 @@ impl ControlStateMachine {
             namespaces: inner.namespaces.clone(),
             catalog: inner.catalog.clone(),
             draining_nodes: inner.draining_nodes.clone(),
+            evicted_nodes: inner.evicted_nodes.clone(),
         }
     }
 
@@ -634,6 +661,7 @@ impl RaftSnapshotBuilder<C> for ControlStateMachine {
             namespaces: inner.namespaces.clone(),
             catalog: inner.catalog.clone(),
             draining_nodes: inner.draining_nodes.clone(),
+            evicted_nodes: inner.evicted_nodes.clone(),
         };
         let data = serde_json::to_vec(&snap).map_err(io::Error::other)?;
         let snapshot_id = format!(
@@ -691,7 +719,17 @@ impl RaftStateMachine<C> for ControlStateMachine {
                         if let Some(m) = self.metrics.as_ref() {
                             m.record_apply(super::ClusterControlMetrics::op_label(cmd));
                         }
-                        hook_dispatch.push(cmd.clone());
+                        // I-N1: a drain change for an evicted node was a
+                        // no-op above; the hook must not act on it either
+                        // (a cancel would un-exclude the node).
+                        let evicted_noop = matches!(
+                            cmd,
+                            ControlCommand::SetNodeDraining { node_id, .. }
+                                if inner.evicted_nodes.contains(node_id)
+                        );
+                        if !evicted_noop {
+                            hook_dispatch.push(cmd.clone());
+                        }
                         r
                     }
                     EntryPayload::Membership(mem) => {
@@ -815,6 +853,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
         inner.namespaces = snap.namespaces;
         inner.catalog = snap.catalog;
         inner.draining_nodes = snap.draining_nodes;
+        inner.evicted_nodes = snap.evicted_nodes;
         inner.last_applied_log = meta.last_log_id;
         inner.last_membership = meta.last_membership.clone();
         Ok(())
@@ -829,6 +868,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
             namespaces: inner.namespaces.clone(),
             catalog: inner.catalog.clone(),
             draining_nodes: inner.draining_nodes.clone(),
+            evicted_nodes: inner.evicted_nodes.clone(),
         };
         let data = serde_json::to_vec(&snap).map_err(io::Error::other)?;
         let meta = SnapshotMetaOf::<C> {
@@ -947,6 +987,7 @@ mod tests {
             namespaces,
             catalog: ClusterDeviceCatalog::default(),
             draining_nodes: std::collections::BTreeSet::new(),
+            evicted_nodes: std::collections::BTreeSet::new(),
         };
         let data = serde_json::to_vec(&snap).unwrap();
         let meta = SnapshotMetaOf::<C> {
@@ -1161,6 +1202,7 @@ mod tests {
             namespaces: sm.namespaces.clone(),
             catalog: sm.catalog.clone(),
             draining_nodes: std::collections::BTreeSet::new(),
+            evicted_nodes: std::collections::BTreeSet::new(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -1288,6 +1330,32 @@ mod tests {
         assert!(sm.catalog.policy_change_ms > 0);
     }
 
+    /// ADR-035 phase 3 / I-N1: only a draining node is evicted, and an
+    /// evicted node stays evicted and excluded, a cancel included (I-N7).
+    #[test]
+    fn eviction_is_terminal_and_only_follows_a_drain() {
+        let mut sm = StateMachineInner::new();
+        sm.apply_command(&ControlCommand::SetNodeEvicted { node_id: NodeId(3) });
+        assert!(
+            sm.evicted_nodes.is_empty(),
+            "a node that is not draining is not evicted"
+        );
+        sm.apply_command(&ControlCommand::SetNodeDraining {
+            node_id: NodeId(2),
+            draining: true,
+        });
+        sm.apply_command(&ControlCommand::SetNodeEvicted { node_id: NodeId(2) });
+        sm.apply_command(&ControlCommand::SetNodeDraining {
+            node_id: NodeId(2),
+            draining: false,
+        });
+        assert!(sm.evicted_nodes.contains(&NodeId(2)));
+        assert!(
+            sm.draining_nodes.contains(&NodeId(2)),
+            "an evicted node stays excluded from placement"
+        );
+    }
+
     /// #373 item 3: two replicas applying the same entries at different
     /// times hold the same catalog. Before the fix apply read the wall
     /// clock, so the change clocks differed per replica.
@@ -1382,6 +1450,7 @@ mod tests {
             namespaces: sm.namespaces.clone(),
             catalog: sm.catalog.clone(),
             draining_nodes: std::collections::BTreeSet::new(),
+            evicted_nodes: std::collections::BTreeSet::new(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");

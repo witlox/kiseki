@@ -677,6 +677,7 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And the operator drains node-2
     Then node-2 holds no slot in any shard of the namespace, which keep 3 voters each, seen from node-1
     And each object reads back identically from node-3
+    And node-1's admin HTTP API reports node-2 Evicted
 
   # ADR-033 §4 (Phase B): the control-plane Raft group's apply hook
   # creates the new shard's per-shard Raft group locally on every

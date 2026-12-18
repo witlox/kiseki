@@ -863,9 +863,13 @@ impl OpenRaftControlStore {
             // effects via the apply hook. The catalog read side
             // (`ControlStateMachine::catalog()`) is consumed
             // directly by the resolver + admin RPC at boot.
+            //
+            // An evicted node stays in the draining set, so the shard
+            // store's exclusions are already in place.
             ControlCommand::UpsertNodeInventory { .. }
             | ControlCommand::SetPlacementPolicy { .. }
-            | ControlCommand::SetWorkloadParams { .. } => {}
+            | ControlCommand::SetWorkloadParams { .. }
+            | ControlCommand::SetNodeEvicted { .. } => {}
             ControlCommand::SetNodeDraining { node_id, draining } => {
                 hook.on_node_draining(*node_id, *draining);
             }

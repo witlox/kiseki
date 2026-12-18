@@ -3358,9 +3358,17 @@ async fn api_list_drains(State(state): State<UiState>) -> impl IntoResponse {
         return axum::Json(serde_json::json!({"available": false, "drains": []}));
     };
     let draining = ctl.draining_nodes().await;
+    let evicted = ctl.evicted_nodes().await;
     let drains: Vec<_> = draining
         .iter()
-        .map(|n| serde_json::json!({"node_id": n.0, "state": "Draining"}))
+        .map(|n| {
+            let state = if evicted.contains(n) {
+                "Evicted"
+            } else {
+                "Draining"
+            };
+            serde_json::json!({"node_id": n.0, "state": state})
+        })
         .collect();
     axum::Json(serde_json::json!({"available": true, "drains": drains}))
 }

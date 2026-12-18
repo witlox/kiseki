@@ -123,6 +123,57 @@ pub(crate) fn spawn(store: Arc<RaftShardStore>) {
     });
 }
 
+/// ADR-035 phase 3: a draining node is evictable once no shard lists it
+/// as voter or learner. `views` must cover every shard (pure). An empty
+/// `views` proves nothing, so it is not evictable.
+pub(crate) fn evictable(target: u64, views: &[MembershipView]) -> bool {
+    !views.is_empty()
+        && views
+            .iter()
+            .all(|v| !v.voters.contains(&target) && !v.learners.contains(&target))
+}
+
+/// Run the evictor: on the control-plane leader, propose `SetNodeEvicted`
+/// for each draining node no shard holds any more. Every node hosts every
+/// shard (D28g stage 1), so the leader's local views cover them all.
+pub(crate) fn spawn_evictor(
+    store: Arc<RaftShardStore>,
+    control: Arc<crate::cluster_control::OpenRaftControlStore>,
+) {
+    let handle = store.raft_runtime_handle();
+    handle.spawn(async move {
+        loop {
+            tokio::time::sleep(DRAIN_TICK).await;
+            let m = {
+                use openraft::type_config::async_runtime::WatchReceiver;
+                control.raft().metrics().borrow_watched().clone()
+            };
+            if m.current_leader != Some(m.id) {
+                continue;
+            }
+            let state = control.state();
+            let evicted = state.evicted_nodes().await;
+            let views: Vec<MembershipView> = store
+                .shard_ids()
+                .into_iter()
+                .filter_map(|s| store.membership_view(s))
+                .collect();
+            for node in state.draining_nodes().await {
+                if evicted.contains(&node) || !evictable(node.0, &views) {
+                    continue;
+                }
+                let cmd = crate::cluster_control::ControlCommand::SetNodeEvicted { node_id: node };
+                match control.submit(cmd).await {
+                    Ok(_) => {
+                        tracing::info!(node = node.0, "drained node evicted (ADR-035 phase 3)");
+                    }
+                    Err(e) => tracing::warn!(node = node.0, error = %e, "eviction proposal failed"),
+                }
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,6 +218,17 @@ mod tests {
     fn a_draining_leader_hands_off_first() {
         let v = view(2, &[1, 2, 3], &[4], &[(4, 10)]);
         assert_eq!(plan(&v, &set(&[2]), 3), DrainStep::TransferLeader(1));
+    }
+
+    /// ADR-035 phase 3: evictable only once no shard holds the node at
+    /// all, and never from an empty view.
+    #[test]
+    fn a_node_is_evictable_only_when_no_shard_holds_it() {
+        let a = view(1, &[1, 3, 4], &[5, 6], &[]);
+        let b = view(1, &[1, 3, 4], &[2], &[]);
+        assert!(evictable(2, std::slice::from_ref(&a)));
+        assert!(!evictable(2, &[a.clone(), b]));
+        assert!(!evictable(2, &[]));
     }
 
     /// A shard with every node voting drops the target once RF remain; a
