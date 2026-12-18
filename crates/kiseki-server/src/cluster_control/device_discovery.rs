@@ -256,6 +256,40 @@ fn filter_real_storage(mounts: Vec<ParsedMount>, tags: &DeviceTagMap) -> Vec<Par
         .collect()
 }
 
+/// #216: keep one mount per filesystem. A bind mount of a directory shows
+/// up as a second mount of the same filesystem (same `st_dev`); listing
+/// both counted the device's bytes twice in the ADR-049 §D4.5 capacity
+/// formula. Kept: an operator-tagged mount if any, else the shortest path
+/// (nearest the filesystem's root). Order of first appearance is kept.
+fn dedup_by_filesystem(mounts: Vec<ParsedMount>, tags: &DeviceTagMap) -> Vec<ParsedMount> {
+    use std::os::unix::fs::MetadataExt;
+    let fs_id = |m: &ParsedMount| std::fs::metadata(&m.mount_point).ok().map(|md| md.dev());
+    let better = |a: &ParsedMount, b: &ParsedMount| {
+        let (ta, tb) = (
+            tags.tag_for(&a.mount_point).is_some(),
+            tags.tag_for(&b.mount_point).is_some(),
+        );
+        ta && !tb || ta == tb && a.mount_point.as_os_str().len() < b.mount_point.as_os_str().len()
+    };
+    let mut out: Vec<ParsedMount> = Vec::with_capacity(mounts.len());
+    let mut slot: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    for m in mounts {
+        let Some(dev) = fs_id(&m) else {
+            out.push(m);
+            continue;
+        };
+        if let Some(&i) = slot.get(&dev) {
+            if better(&m, &out[i]) {
+                out[i] = m;
+            }
+        } else {
+            slot.insert(dev, out.len());
+            out.push(m);
+        }
+    }
+    out
+}
+
 /// Discover the local node's device inventory by reading
 /// `/proc/mounts` (Linux only — returns an empty inventory on other
 /// platforms; ADR-049 is Linux-only per the project memory).
@@ -295,7 +329,10 @@ pub fn discover_with_proc_mounts(
     refreshed_ms: u64,
     proc_mounts_content: &str,
 ) -> NodeDeviceInventory {
-    let real_mounts = filter_real_storage(parse_mounts(proc_mounts_content), tags);
+    let real_mounts = dedup_by_filesystem(
+        filter_real_storage(parse_mounts(proc_mounts_content), tags),
+        tags,
+    );
     let mut devices: Vec<DeviceEntry> = Vec::with_capacity(real_mounts.len() + 1);
 
     for m in real_mounts {
@@ -652,6 +689,35 @@ tmpfs {} tmpfs rw 0 0
         let real = filter_real_storage(mounts, &DeviceTagMap::parse(""));
         assert_eq!(real.len(), 1);
         assert_eq!(real[0].mount_point, real_dir);
+    }
+
+    /// #216 (to confirm): one block device seen under two mount points
+    /// (a bind mount of a directory) is one device. If the inventory
+    /// lists it twice, the capacity formula counts its bytes twice.
+    #[test]
+    fn one_device_under_two_mount_points_is_counted_once_216() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let proc_content = format!(
+            "/dev/nvme0n1p2 {} ext4 rw 0 0\n/dev/nvme0n1p2 {} ext4 rw 0 0\n",
+            a.display(),
+            b.display(),
+        );
+        let inv =
+            discover_with_proc_mounts(NodeId(1), None, &DeviceTagMap::parse(""), 1, &proc_content);
+        let one = inv.devices.iter().map(|d| d.total_bytes).max().unwrap_or(0);
+        assert_eq!(
+            inv.fast_capacity() + inv.slow_capacity(),
+            one,
+            "capacity counted per mount, not per device: {:?}",
+            inv.devices
+                .iter()
+                .map(|d| &d.mount_path)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

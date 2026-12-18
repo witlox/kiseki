@@ -6193,7 +6193,7 @@ Exit: I-Auth1 and the (A) rows at least WIRED, each with a
 
 26 (steps 1–5 first) → 28a → 29 step 1 → 27 → 29 step 2 → 28b. The owed
 decisions are collected here so the owner can answer them together:
-D26a–f, D27a–d, D28a–i, D29a–f. Decided so far: D28a, D28c and D28g (2026-12-16 to 2026-12-18).
+D26a–f, D27a–d, D28a–j, D29a–f. Decided so far: D28a, D28c and D28g (2026-12-16 to 2026-12-18).
 
 ### Phase 26 step 1: shred-compliance kernel fixed (2026-12-17)
 
@@ -7012,3 +7012,30 @@ Settled by ADR-035 and D28g stage 1; nothing owed.
   hosting a different shard on a port. A plain connect succeeds there,
   which is what the old probe accepted; the new probe refuses it. All 4
   tests in the file pass.
+
+### #216 re-read: D28j owed, one bug to confirm (2026-12-18)
+
+- **This is how the stray `~/.config/gh/kiseki` and
+  `~/.config/gcloud/kiseki` stores (deleted 2026-12-18) got there.** In a
+  sandbox the only writable mounts are binds of directories such as
+  `~/.config/gcloud`. Discovery keeps them: it drops read-only mounts,
+  non-`/dev` sources and bind-mounted *files*, but not bind-mounted
+  *directories*. ADR-049 D1 step 2 includes untagged mounts "so
+  auto-policies can use them", so the default policy chose them. That is
+  ADR-049 as written, not a code defect.
+- **Co-hosted nodes collide:** every node resolves
+  `<mount>/kiseki/<tier>`, which is ADR-049's own layout (line 1306).
+  Making the path node-unique, or preferring the data dir when a mount
+  is shared, amends ADR-049. **D28j (architect), owed.** It affects
+  dev and test only: one node per host in deployment.
+- **Capacity double count: confirmed and fixed.** The capacity sums add
+  every inventory entry, and a filesystem seen under two mount points
+  was listed twice. `one_device_under_two_mount_points_is_counted_once_216`
+  failed: one 947 GB filesystem counted as 1.9 TB, inflating the budgets
+  I-DI8 and I-DI9 check. Discovery now keeps one mount per filesystem
+  (`st_dev`): an operator-tagged mount if any, else the shortest path.
+  ADR-049 D1 inventories devices, so no amendment is needed.
+  - Not changed: ADR-049 D1 step 3's data-dir fallback is always added,
+    so it is counted again when the data dir sits on a discovered mount.
+    That is the ADR's own shape (the code notes an earlier dedup attempt
+    broke CI), and it goes with D28j.
