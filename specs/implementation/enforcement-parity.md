@@ -6665,3 +6665,72 @@ it, no interim). D1 (hydrator pull) and D4 (wipe and refuse) were decided
   `SnapshotPolicy::Never` was rejected.
 - **Order from here:** D28a (#372, urgent), then D28g placement, then
   #342's drain. Step 4 (#338) still waits on D28f.
+
+### Phase 28b: #372, the shard snapshot persisted (D28a; 2026-12-18)
+
+- **Decision applied:** D28a, persist the shard snapshot (owner,
+  2026-12-18).
+- **Build.**
+  - `ShardStateMachine` writes each snapshot it builds or installs to
+    `<data_dir>/raft/shard-<id>.snapshot`. The write is a temporary file,
+    `fsync`, rename and a directory `fsync`. It happens before the
+    builder returns, so before openraft may purge behind the snapshot. A
+    failed write fails the snapshot, and the log stays.
+  - An empty machine (a restart) offers the file as its current
+    snapshot. openraft's startup installs it, then re-applies the
+    retained log.
+  - The snapshot image gains a third section, after the topology: the
+    shard's `cluster_chunk_state` rows and its parked decrements. Before
+    this, a restore lost them (#220's restart gap). Once every restart
+    goes through a snapshot, that loss would have hit every restart.
+- **Checks run.**
+  - `tests/restart_after_purge.rs` is inverted. It now requires the
+    restart to succeed with all 2,000 deltas and the tip back, and it
+    passes (36 s, slow tier).
+  - Mutant: with the snapshot path not wired, the test fails with #372's
+    own "Cannot re-apply logs ... purged up to T1-N1.999". Killed.
+  - New unit tests:
+    - `chunk_accounting_survives_a_snapshot_install`. A mutant that skips
+      the chunk restore fails it. Killed.
+    - `a_built_snapshot_is_persisted_and_offered_after_a_restart`.
+  - The state machine's 29 tests pass.
+- **Not done.** #220's other half: an image with inline payloads can
+  exceed the Raft frame cap on transfer. No multi-node restart scenario
+  was added; the single-node test is the reproduction #372 recorded.
+
+### D28g scope: what 3-of-N placement breaks (survey, 2026-12-18)
+
+A delegated survey read the code (claims marked inferred were not
+checked; nothing was run). Every node runs every shard locally today,
+and the read path depends on it:
+
+- **Reads (the biggest risk).** A node builds its name index only from
+  its own copy of each shard log. On a non-member the hydrator gets
+  `ShardNotFound`, logs it at debug, and moves on (`hydrator.rs`
+  ~:492). GETs and LISTs there would return 404 for objects that
+  exist, and nothing would report it.
+- **Intent recovery.** `cluster_size = self.peers.len()`
+  (`raft_shard_store.rs` ~:1092) feeds the committer's recovery
+  threshold, `N − min_acks + 1`. With 6 nodes and 3 voters, a new leader
+  would never drain.
+- **Writes.** `put_intent_and_fan` and the `*_with_forwarding` paths
+  fail with `ShardNotFound` on a non-member before any forward.
+- **Shard map.** It stores only `leader_node`, which is set at create and
+  split time and never updated. It has no member list. `leader_data_addr`
+  ignores `KISEKI_PEER_DATA_ADDRS`.
+- **Apply hook.** It creates every shard on every node. `on_split`
+  reads the tenant from the local source shard.
+- **BDD.** The 3-node harness is unaffected. Scenarios on the 6- and
+  20-node clusters assume every node knows every shard.
+
+Order of the build, under the owner's D28g wording (a non-member routes
+through the shard map):
+
+1. Add a member list to the shard map, chosen per I-L12 at create and
+   at split.
+2. Create and initialize a shard only on its members. The bootstrap
+   shard stays on every node.
+3. Set `cluster_size` from the member count.
+4. Forward writes, and name reads, from a non-member to a member.
+5. Update the BDD steps.
+6. Then #342's drain.

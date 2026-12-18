@@ -7,12 +7,10 @@
 //! enough appends past a small snapshot threshold for a purge, then
 //! restarts the shard over the same data dir.
 //!
-//! **This test pins the defect, it does not pass it.** Reproduced
-//! 2026-12-17: the restart is refused with openraft's "Cannot re-apply
-//! logs ... purged up to ...". The test asserts that refusal so Tier 2
-//! stays green while the fix waits on D28a (persist the shard snapshot,
-//! or `SnapshotPolicy::Never`). The fix makes this test fail: invert it
-//! then to require every delta back after the restart.
+//! Reproduced 2026-12-17: the restart was refused with openraft's
+//! "Cannot re-apply logs ... purged up to ...". Fixed by D28a (owner,
+//! 2026-12-18): the shard snapshot is persisted before openraft may purge
+//! behind it, and a restart restores from it.
 //!
 //! Its own binary: it sets `KISEKI_RAFT_SNAPSHOT_LOGS`.
 
@@ -75,7 +73,7 @@ async fn open(dir: &std::path::Path, init: bool) -> Result<OpenRaftLogStore, Str
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "slow: #372 (2,000 Raft appends with fsync, then a restart)"]
-async fn a_restart_over_a_purged_log_is_refused_today_372() {
+async fn a_shard_restarts_over_a_purged_log_with_every_delta_372() {
     // This binary holds one test, and the variable is set before any thread
     // reads it.
     std::env::set_var("KISEKI_RAFT_SNAPSHOT_LOGS", "10");
@@ -94,15 +92,21 @@ async fn a_restart_over_a_purged_log_is_refused_today_372() {
 
     let restarted = tokio::time::timeout(Duration::from_secs(20), open(dir.path(), false))
         .await
-        .expect("restart hung");
-    match restarted {
-        Err(e) => assert!(
-            e.contains("Cannot re-apply logs"),
-            "#372 pinned: expected openraft's purged-log refusal, got {e}"
-        ),
-        Ok(_) => panic!(
-            "#372 appears fixed: the shard restarted over a purged log. \
-             Invert this test to require all {n} deltas back."
-        ),
-    }
+        .expect("restart hung")
+        .unwrap_or_else(|e| panic!("#372: the shard did not restart over a purged log: {e}"));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let deltas = restarted
+        .read_deltas(kiseki_log::traits::ReadDeltasRequest {
+            shard_id: shard(),
+            from: kiseki_common::ids::SequenceNumber(1),
+            to: kiseki_common::ids::SequenceNumber(u64::from(n)),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        deltas.len(),
+        n as usize,
+        "every delta back after the restart"
+    );
+    assert_eq!(restarted.current_tip().await.0, u64::from(n));
 }
