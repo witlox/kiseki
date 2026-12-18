@@ -322,11 +322,15 @@ impl StateMachineInner {
                     // `inventory_change_ms` is for D10 observability
                     // only and explicitly NOT the quiescence clock
                     // (rev-4 N-5 fix). `policy_change_ms` stays put.
-                    self.catalog.inventory_change_ms = now_ms();
+                    // #373 item 3: the proposer's refresh stamp, never the
+                    // apply-time clock, so every replica stores the same
+                    // value. Monotone.
+                    self.catalog.inventory_change_ms =
+                        self.catalog.inventory_change_ms.max(inventory.refreshed_ms);
                 }
                 ControlResponse::Applied
             }
-            ControlCommand::SetPlacementPolicy { policy } => {
+            ControlCommand::SetPlacementPolicy { policy, at_ms } => {
                 // ADR-049 I-DI9 (apply-time gate): re-resolve budgets
                 // against current inventories under the new policy;
                 // reject the LogCommand at apply if the cluster-
@@ -351,7 +355,9 @@ impl StateMachineInner {
                             self.catalog.policy = policy.clone();
                             self.catalog.policy_revision =
                                 self.catalog.policy_revision.saturating_add(1);
-                            self.catalog.policy_change_ms = now_ms();
+                            // #373 item 3: the proposer's stamp (monotone).
+                            self.catalog.policy_change_ms =
+                                self.catalog.policy_change_ms.max(*at_ms);
                             ControlResponse::Applied
                         }
                         Err(err) => {
@@ -374,7 +380,7 @@ impl StateMachineInner {
                 }
                 ControlResponse::Applied
             }
-            ControlCommand::SetWorkloadParams { params } => {
+            ControlCommand::SetWorkloadParams { params, at_ms } => {
                 // I-DI9 also fires for workload-param changes:
                 // tweaking `avg_file_bytes` or `growth_headroom` can
                 // shift `metadata_budget` past the ceiling and
@@ -390,7 +396,9 @@ impl StateMachineInner {
                             self.catalog.workload = *params;
                             self.catalog.policy_revision =
                                 self.catalog.policy_revision.saturating_add(1);
-                            self.catalog.policy_change_ms = now_ms();
+                            // #373 item 3: the proposer's stamp (monotone).
+                            self.catalog.policy_change_ms =
+                                self.catalog.policy_change_ms.max(*at_ms);
                             ControlResponse::Applied
                         }
                         Err(err) => {
@@ -407,15 +415,6 @@ impl StateMachineInner {
             }
         }
     }
-}
-
-/// Wall-clock helper used by ADR-049 apply paths.
-/// Returns 0 if `SystemTime::now()` is before the epoch (impossible
-/// on a sane host, but the apply path must not panic).
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 fn shard_record_to_snapshot(r: &ShardRecord) -> ShardSnapshot {
@@ -1267,6 +1266,7 @@ mod tests {
         };
         let resp = sm.apply_command(&ControlCommand::SetPlacementPolicy {
             policy: custom_policy,
+            at_ms: 1,
         });
         assert_eq!(resp, ControlResponse::Applied);
         assert_eq!(sm.catalog.policy_revision, before_rev + 1);
@@ -1281,11 +1281,45 @@ mod tests {
             avg_file_bytes: 64 * 1024,
             ..kiseki_common::WorkloadParams::default()
         };
-        let resp = sm.apply_command(&ControlCommand::SetWorkloadParams { params });
+        let resp = sm.apply_command(&ControlCommand::SetWorkloadParams { params, at_ms: 1 });
         assert_eq!(resp, ControlResponse::Applied);
         assert_eq!(sm.catalog.policy_revision, before_rev + 1);
         assert_eq!(sm.catalog.workload.avg_file_bytes, 64 * 1024);
         assert!(sm.catalog.policy_change_ms > 0);
+    }
+
+    /// #373 item 3: two replicas applying the same entries at different
+    /// times hold the same catalog. Before the fix apply read the wall
+    /// clock, so the change clocks differed per replica.
+    #[test]
+    fn replicas_applying_the_same_entries_later_agree_373() {
+        let cmds = [
+            ControlCommand::UpsertNodeInventory {
+                node_id: NodeId(7),
+                inventory: inventory(7, 1500, 8000),
+            },
+            ControlCommand::SetWorkloadParams {
+                params: kiseki_common::WorkloadParams {
+                    avg_file_bytes: 64 * 1024,
+                    ..kiseki_common::WorkloadParams::default()
+                },
+                at_ms: 1_700_000_000_123,
+            },
+        ];
+        let mut a = StateMachineInner::new();
+        for c in &cmds {
+            a.apply_command(c);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let mut b = StateMachineInner::new();
+        for c in &cmds {
+            b.apply_command(c);
+        }
+        assert_eq!(
+            a.catalog, b.catalog,
+            "replicas diverged on apply-time state"
+        );
+        assert_eq!(a.catalog.policy_change_ms, 1_700_000_000_123);
     }
 
     #[test]
@@ -1296,10 +1330,12 @@ mod tests {
         let mut sm = StateMachineInner::new();
         sm.apply_command(&ControlCommand::SetPlacementPolicy {
             policy: kiseki_common::PlacementPolicy::built_in_default(),
+            at_ms: 1,
         });
         let after_first = sm.catalog.policy_revision;
         sm.apply_command(&ControlCommand::SetPlacementPolicy {
             policy: kiseki_common::PlacementPolicy::built_in_default(),
+            at_ms: 1,
         });
         assert_eq!(sm.catalog.policy_revision, after_first);
     }
@@ -1340,6 +1376,7 @@ mod tests {
         };
         sm.apply_command(&ControlCommand::SetPlacementPolicy {
             policy: custom_policy,
+            at_ms: 1,
         });
         let snap = ControlSnapshot {
             namespaces: sm.namespaces.clone(),
@@ -1384,7 +1421,7 @@ mod tests {
                 },
             }],
         };
-        let resp = sm.apply_command(&ControlCommand::SetPlacementPolicy { policy });
+        let resp = sm.apply_command(&ControlCommand::SetPlacementPolicy { policy, at_ms: 1 });
         match resp {
             ControlResponse::PolicyRejected { reason } => {
                 // The reason should mention I-DI8 violation and the

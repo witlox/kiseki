@@ -6868,3 +6868,46 @@ Settled by ADR-035 and D28g stage 1; nothing owed.
   wrote no node logs (`KISEKI_HARNESS_LOG_DIR` unset), so where they
   stall is not known. This waits on building Eviction (I-N1, ADR-035
   phase 3).
+
+### Phase 28a: #373 item 3, control-plane apply is deterministic (2026-12-18)
+
+- **Was:** the control state machine set `inventory_change_ms` and
+  `policy_change_ms` from the apply-time wall clock, so replicas held
+  different catalogs.
+- **Now:** the clocks come from the replicated entry, as item 1 did for
+  the log.
+  - `inventory_change_ms` is the max of its current value and the
+    inventory's `refreshed_ms`, which the proposer stamps.
+  - `SetPlacementPolicy` and `SetWorkloadParams` gain `at_ms`
+    (`#[serde(default)]`, so old entries read as 0), and apply takes the
+    max of the current value and `at_ms`.
+  - No production code proposes either command today, so no caller
+    stamps `at_ms` yet; the next one must.
+- **Checks:** `replicas_applying_the_same_entries_later_agree_373`
+  applies the same entries to two replicas 5 ms apart and requires equal
+  catalogs. With the apply-time clock put back it fails.
+- **Seen, not fixed:** I-DI6's idempotency check compares the whole
+  inventory, `refreshed_ms` included, so a periodic refresh of an
+  unchanged inventory counts as a change.
+- #373 items 1–4 are now fixed. Item 5 (latent) is still open.
+
+### Phase 28a: #374 item 5, one Maintenance semantics (2026-12-18)
+
+- **Was:** the Raft store kept maintenance as a flag over the lifecycle
+  state. The mem and persistent stores overwrote the state, so
+  `set_maintenance(false)` forced Healthy and clobbered Splitting,
+  Merging or Retiring.
+- **Now:** the mem store (the persistent store delegates to it) keeps the
+  same flag. Health, the append check and the split admission read
+  Maintenance over the lifecycle state, and clearing the flag restores
+  that state.
+- **Found by the change:** `merge::prepare_merge` called
+  `set_maintenance(true)` to stand in for "mark Merging", relying on the
+  overwrite. But maintenance refuses writes, and a merge must not
+  (I-O1, ADR-034). Its only caller is a BDD step that sets Merging itself
+  right after. The call is removed. Production merges are still refused
+  (#338).
+- **Checks:** `clearing_maintenance_keeps_the_lifecycle_state_374`.
+  The `log.feature` merge scenario failed with the overlay alone
+  (Maintenance where Retiring was expected), which is how
+  `prepare_merge` was found.

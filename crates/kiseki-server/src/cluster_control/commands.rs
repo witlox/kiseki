@@ -118,6 +118,11 @@ pub enum ControlCommand {
     SetPlacementPolicy {
         /// The new policy to install.
         policy: PlacementPolicy,
+        /// #373 item 3: the proposer's wall clock (epoch ms). Apply sets
+        /// `policy_change_ms` from it, never from its own clock, so
+        /// replicas agree. 0 in entries written before the field.
+        #[serde(default)]
+        at_ms: u64,
     },
     /// ADR-049 — replace the cluster workload parameters
     /// (capacity-formula inputs). Apply runs the I-DI9 gate.
@@ -126,6 +131,10 @@ pub enum ControlCommand {
     SetWorkloadParams {
         /// The new workload params to install.
         params: WorkloadParams,
+        /// #373 item 3: the proposer's wall clock, as for
+        /// `SetPlacementPolicy`.
+        #[serde(default)]
+        at_ms: u64,
     },
     /// ADR-035 §2 / #342: mark a node draining (`DrainNode`) or not
     /// (`CancelDrain`, I-N7). Every shard leader then moves its voter slot
@@ -182,10 +191,10 @@ impl std::fmt::Display for ControlCommand {
                 node_id.0,
                 inventory.devices.len()
             ),
-            Self::SetPlacementPolicy { policy } => {
+            Self::SetPlacementPolicy { policy, .. } => {
                 write!(f, "SetPlacementPolicy(tiers={})", policy.tiers.len())
             }
-            Self::SetWorkloadParams { params } => write!(
+            Self::SetWorkloadParams { params, .. } => write!(
                 f,
                 "SetWorkloadParams(avg_file_bytes={}, R={}, headroom_pct={})",
                 params.avg_file_bytes, params.metadata_replication, params.fast_headroom_pct,
