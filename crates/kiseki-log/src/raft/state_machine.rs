@@ -139,10 +139,9 @@ type C = LogTypeConfig;
 /// Encoded with **postcard** (node-internal format; pre-prod, no
 /// compat shim — serde_json was 2-4× the bytes and the encode cost).
 ///
-/// PR-NOTE (#220 review): `cluster_chunk_state` is ABSENT from this
-/// snapshot — a follower installed from snapshot (or a restarted
-/// node recovering through one) loses chunk refcounts + placement
-/// until re-replicated. Restart-correctness gap, tracked separately.
+/// `cluster_chunk_state` and the parked decrements are not in this struct.
+/// They travel in the [`SnapshotChunks`] section after the topology (#372),
+/// which closes #220's restart gap.
 /// PR-NOTE: `recent_incorporated` rides every snapshot — up to
 /// `dedup_window_entries` (default 100k) entries of dedup state.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -198,18 +197,96 @@ struct SnapshotTopology {
 
 /// Decode a snapshot image: the [`ShardSnapshot`], then the topology
 /// section if the image has one.
-fn decode_snapshot(data: &[u8]) -> io::Result<(ShardSnapshot, Option<SnapshotTopology>)> {
-    let (snap, rest): (ShardSnapshot, &[u8]) = postcard::take_from_bytes(data)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let topology = if rest.is_empty() {
+/// `(tenant, chunk)` as raw bytes, the key of the snapshot's chunk section.
+type ChunkKeyBytes = ([u8; 16], [u8; 32]);
+
+/// The shard's chunk accounting, a third section after [`SnapshotTopology`]
+/// (#372). It was absent (the #220 restart gap): a follower installed from a
+/// snapshot, or a node restarted from one, lost every refcount, placement and
+/// parked decrement at or below the snapshot. Once snapshots persist (#372) a
+/// restart always goes through one, so the gap would be hit on every restart.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct SnapshotChunks {
+    rows: Vec<(ChunkKeyBytes, ClusterChunkStateEntry)>,
+    pending_decrements: Vec<(ChunkKeyBytes, u64)>,
+}
+
+fn decode_snapshot(
+    data: &[u8],
+) -> io::Result<(
+    ShardSnapshot,
+    Option<SnapshotTopology>,
+    Option<SnapshotChunks>,
+)> {
+    let bad = |e| io::Error::new(io::ErrorKind::InvalidData, e);
+    let (snap, rest): (ShardSnapshot, &[u8]) = postcard::take_from_bytes(data).map_err(bad)?;
+    if rest.is_empty() {
+        return Ok((snap, None, None));
+    }
+    let (topology, rest): (SnapshotTopology, &[u8]) =
+        postcard::take_from_bytes(rest).map_err(bad)?;
+    let chunks = if rest.is_empty() {
         None
     } else {
-        Some(
-            postcard::from_bytes(rest)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+        Some(postcard::from_bytes(rest).map_err(bad)?)
+    };
+    Ok((snap, Some(topology), chunks))
+}
+
+/// Magic at the head of a persisted shard snapshot file (#372).
+const SNAPSHOT_FILE_MAGIC: &[u8; 8] = b"KSKSNAP1";
+
+/// Write `(meta, data)` to `path` durably: a temporary file, `fsync`, rename
+/// over `path`, `fsync` of the directory. openraft purges the log behind a
+/// snapshot once the builder returns it, so the image must be on disk first
+/// (#372). Layout: magic, meta length (u32 LE), meta as JSON, image.
+fn persist_snapshot(
+    path: &std::path::Path,
+    meta: &SnapshotMetaOf<C>,
+    data: &[u8],
+) -> io::Result<()> {
+    use std::io::Write as _;
+    let meta_json = serde_json::to_vec(meta).map_err(io::Error::other)?;
+    let meta_len = u32::try_from(meta_json.len()).map_err(io::Error::other)?;
+    let tmp = path.with_extension("snapshot.tmp");
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(SNAPSHOT_FILE_MAGIC)?;
+        f.write_all(&meta_len.to_le_bytes())?;
+        f.write_all(&meta_json)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Read a snapshot written by [`persist_snapshot`]. `Ok(None)` when none.
+fn load_snapshot(path: &std::path::Path) -> io::Result<Option<(SnapshotMetaOf<C>, Vec<u8>)>> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let bad = |m: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: {m}", path.display()),
         )
     };
-    Ok((snap, topology))
+    if bytes.len() < 12 || &bytes[..8] != SNAPSHOT_FILE_MAGIC {
+        return Err(bad("not a shard snapshot"));
+    }
+    let meta_len = u32::from_le_bytes(bytes[8..12].try_into().map_err(|_| bad("short header"))?);
+    let meta_end = 12usize
+        .checked_add(usize::try_from(meta_len).map_err(|_| bad("meta length"))?)
+        .filter(|e| *e <= bytes.len())
+        .ok_or_else(|| bad("truncated meta"))?;
+    let meta = serde_json::from_slice(&bytes[12..meta_end]).map_err(|e| bad(&e.to_string()))?;
+    Ok(Some((meta, bytes[meta_end..].to_vec())))
 }
 
 /// One entry in the recent-incorporated window. Serializable so it survives
@@ -401,9 +478,8 @@ pub struct ShardSmInner {
     /// command sequence, so the map (and the drain) is deterministic
     /// replicated state. Bounded by [`PENDING_CHUNK_DECREMENTS_CAP`]; at
     /// the cap a new park degrades to the historical drop-with-ERROR.
-    /// Like `cluster_chunk_state` itself, this map is absent from
-    /// `ShardSnapshot` (the #220 restart-correctness gap — same fate,
-    /// tracked together).
+    /// Carried, with `cluster_chunk_state`, in the snapshot's
+    /// [`SnapshotChunks`] section (#372).
     pub(crate) pending_chunk_decrements: HashMap<(OrgId, ChunkId), u64>,
 }
 
@@ -957,8 +1033,26 @@ impl ShardSmInner {
             inline_floor_bytes: self.config.inline_floor_bytes,
             inline_ceiling_bytes: self.config.inline_ceiling_bytes,
         };
+        let key = |(t, c): &(OrgId, ChunkId)| (*t.0.as_bytes(), c.0);
+        let mut rows: Vec<_> = self
+            .cluster_chunk_state
+            .iter()
+            .map(|(k, v)| (key(k), v.clone()))
+            .collect();
+        rows.sort_by_key(|r| r.0);
+        let mut pending_decrements: Vec<_> = self
+            .pending_chunk_decrements
+            .iter()
+            .map(|(k, n)| (key(k), *n))
+            .collect();
+        pending_decrements.sort_by_key(|r| r.0);
+        let chunks = SnapshotChunks {
+            rows,
+            pending_decrements,
+        };
         let mut data = postcard::to_stdvec(&snap).map_err(io::Error::other)?;
         data.extend(postcard::to_stdvec(&topology).map_err(io::Error::other)?);
+        data.extend(postcard::to_stdvec(&chunks).map_err(io::Error::other)?);
         if data.len() > snapshot_size_cap() {
             snapshot_over_cap_counter()
                 .with_label_values(&[&self.shard_id.0.to_string()])
@@ -1249,11 +1343,25 @@ impl ShardSmInner {
 #[derive(Clone)]
 pub struct ShardStateMachine {
     inner: Arc<tokio::sync::Mutex<ShardSmInner>>,
+    /// Where the latest snapshot is persisted (#372). `None` for an
+    /// in-memory shard, whose log does not outlive the process either.
+    snapshot_path: Option<Arc<std::path::PathBuf>>,
 }
 
 impl ShardStateMachine {
     pub(crate) fn new(inner: Arc<tokio::sync::Mutex<ShardSmInner>>) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            snapshot_path: None,
+        }
+    }
+
+    /// Persist every snapshot this machine builds or installs at `path`, and
+    /// restore from it after a restart (#372, D28a).
+    #[must_use]
+    pub(crate) fn with_snapshot_path(mut self, path: std::path::PathBuf) -> Self {
+        self.snapshot_path = Some(Arc::new(path));
+        self
     }
 }
 
@@ -1295,6 +1403,11 @@ impl RaftSnapshotBuilder<C> for ShardStateMachine {
             last_membership: inner.last_membership.clone(),
             snapshot_id,
         };
+        // #372: on disk before openraft may purge the log behind it. A failed
+        // write fails the snapshot, so the log stays.
+        if let Some(ref path) = self.snapshot_path {
+            persist_snapshot(path, &meta, &data)?;
+        }
         Ok(Snapshot {
             meta,
             snapshot: Cursor::new(data),
@@ -1347,8 +1460,22 @@ impl RaftStateMachine<C> for ShardStateMachine {
         snapshot: <C as openraft::RaftTypeConfig>::SnapshotData,
     ) -> Result<(), io::Error> {
         let data = snapshot.into_inner();
-        let (snap, topology) = decode_snapshot(&data)?;
+        let (snap, topology, chunks) = decode_snapshot(&data)?;
+        // #372: openraft purges the log up to an installed snapshot, so it
+        // must survive a restart as a built one does.
+        if let Some(ref path) = self.snapshot_path {
+            persist_snapshot(path, meta, &data)?;
+        }
         let mut inner = self.inner.lock().await;
+        if let Some(c) = chunks {
+            let key = |(t, c): ChunkKeyBytes| (OrgId(uuid::Uuid::from_bytes(t)), ChunkId(c));
+            inner.cluster_chunk_state = c.rows.into_iter().map(|(k, v)| (key(k), v)).collect();
+            inner.pending_chunk_decrements = c
+                .pending_decrements
+                .into_iter()
+                .map(|(k, n)| (key(k), n))
+                .collect();
+        }
         if let Some(t) = topology {
             inner.range_start = t.range_start;
             inner.range_end = t.range_end;
@@ -1429,7 +1556,16 @@ impl RaftStateMachine<C> for ShardStateMachine {
     async fn get_current_snapshot(&mut self) -> Result<Option<SnapshotOf<C>>, io::Error> {
         let inner = self.inner.lock().await;
         let Some(ref last) = inner.last_applied_log else {
-            return Ok(None);
+            // #372: an empty machine is a restart. openraft's startup asks for
+            // the current snapshot to restore from before re-applying the
+            // retained log; without the persisted one a purged prefix is lost.
+            let Some(ref path) = self.snapshot_path else {
+                return Ok(None);
+            };
+            return Ok(load_snapshot(path)?.map(|(meta, data)| Snapshot {
+                meta,
+                snapshot: Cursor::new(data),
+            }));
         };
         // Same image builder as `build_snapshot` — INCLUDING the
         // inline readback. The pre-unification version skipped it, so
@@ -2858,6 +2994,73 @@ mod tests {
         assert_eq!(b.config, expected_config);
     }
 
+    /// #372 (#220's gap): chunk refcounts, placement and parked decrements
+    /// ride the snapshot, so a node restored from one keeps them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn chunk_accounting_survives_a_snapshot_install() {
+        let mut a = fresh_inner();
+        let key = (OrgId(uuid::Uuid::from_u128(7)), ChunkId([3u8; 32]));
+        let parked = (OrgId(uuid::Uuid::from_u128(7)), ChunkId([4u8; 32]));
+        a.cluster_chunk_state.insert(
+            key,
+            ClusterChunkStateEntry {
+                refcount: 2,
+                placement: vec![1, 2, 3],
+                tombstoned: false,
+                created_ms: 11,
+                original_len: 99,
+            },
+        );
+        a.pending_chunk_decrements.insert(parked, 1);
+        let mut sm_a = ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(a)));
+        let snapshot = sm_a.build_snapshot().await.expect("build_snapshot");
+
+        let mut sm_b = ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(fresh_inner())));
+        sm_b.install_snapshot(&snapshot.meta, snapshot.snapshot)
+            .await
+            .expect("install_snapshot");
+        let b = sm_b.inner.lock().await;
+        let row = b.cluster_chunk_state.get(&key).expect("row restored");
+        assert_eq!((row.refcount, row.placement.clone()), (2, vec![1, 2, 3]));
+        assert_eq!((row.created_ms, row.original_len), (11, 99));
+        assert_eq!(b.pending_chunk_decrements.get(&parked), Some(&1));
+    }
+
+    /// #372: a snapshot is on disk once built, and an empty machine (a
+    /// restart) offers it back as the current snapshot.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_built_snapshot_is_persisted_and_offered_after_a_restart() {
+        let base = std::env::var_os("TMPDIR").map_or_else(std::env::temp_dir, Into::into);
+        let dir = tempfile::tempdir_in(base).unwrap();
+        let path = dir.path().join("shard.snapshot");
+        let mut a = fresh_inner();
+        let _ = a.apply_command(
+            &LogCommand::SetShardState {
+                state: crate::shard::ShardState::Splitting.as_u8(),
+            },
+            1,
+        );
+        a.last_applied_log = Some(openraft::LogId::new(
+            <openraft::alias::CommittedLeaderIdOf<C> as openraft::vote::RaftLeaderId>::new(1, 1),
+            1,
+        ));
+        let mut sm_a = ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(a)))
+            .with_snapshot_path(path.clone());
+        let built = sm_a.build_snapshot().await.expect("build_snapshot");
+        assert!(path.exists(), "persisted before the builder returns");
+
+        let mut restarted =
+            ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(fresh_inner())))
+                .with_snapshot_path(path);
+        let offered = restarted
+            .get_current_snapshot()
+            .await
+            .unwrap()
+            .expect("the persisted snapshot");
+        assert_eq!(offered.meta.last_log_id, built.meta.last_log_id);
+        assert_eq!(offered.snapshot.get_ref(), built.snapshot.get_ref());
+    }
+
     /// An image written before #373 (no topology section) still installs.
     #[test]
     fn a_snapshot_without_a_topology_section_still_decodes() {
@@ -2866,7 +3069,7 @@ mod tests {
             ..ShardSnapshot::default()
         };
         let bytes = postcard::to_stdvec(&snap).unwrap();
-        let (decoded, topo) = decode_snapshot(&bytes).unwrap();
+        let (decoded, topo, _chunks) = decode_snapshot(&bytes).unwrap();
         assert_eq!(decoded.tip, 5);
         assert!(topo.is_none());
     }

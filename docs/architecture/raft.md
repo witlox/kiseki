@@ -96,6 +96,11 @@ durability follows the same per-tier flush-window rule as every other
 store: no store may hold acknowledged but unflushed data older than its
 tier's declared window (theorem Ax-F F4; I-L5).
 
+The shard-log state machine is in memory. Each snapshot openraft builds
+or installs is written to `raft/shard-<id>.snapshot` before openraft may
+purge the log behind it, and a restart restores from that file before
+it replays the retained log (#372).
+
 Inline content is offloaded on apply to the per-node small-object store;
 the in-memory state machine keeps no inline content after apply
 (I-SF5).
@@ -209,8 +214,8 @@ Replicated command sets:
 | System keys and tenant KEKs | one `KeyCommand` type for both groups: `CreateEpoch`, `RotateToEpoch` (no writer), `MarkMigrationComplete`, `CreateTenant`, `RotateTenantKek`, `ShredTenant` |
 | Audit | `AppendEvent`, `AppendEventAt` — the state machine exists but the server does not run it; the audit log is in memory |
 
-A shard-log snapshot does not carry the shard's range, state or config,
-nor its chunk rows (#373). A hydrator that halts on a pruned log pulls
+A shard-log snapshot carries the shard's range, state and config (#373)
+and its chunk rows and parked refcount decrements (#372). A hydrator that halts on a pruned log pulls
 the shard base from another voter over the Raft aux channel and clears
 its halt with the install (ADR-040 §D6.2, rev 6). A halt for any other
 reason still clears only by wiping the node's composition store; there

@@ -214,7 +214,14 @@ impl OpenRaftLogStore {
             sm_inner = sm_inner.with_inline_store(store);
         }
         let state_inner = Arc::new(tokio::sync::Mutex::new(sm_inner));
-        let state_machine = ShardStateMachine::new(Arc::clone(&state_inner));
+        let mut state_machine = ShardStateMachine::new(Arc::clone(&state_inner));
+        if let Some(dir) = data_dir {
+            // #372 (D28a): beside the shard's Raft log, which it lets openraft purge.
+            state_machine = state_machine.with_snapshot_path(
+                dir.join("raft")
+                    .join(format!("shard-{}.snapshot", shard_id.0)),
+            );
+        }
 
         // Select log store backend: persistent (fjall) or in-memory.
         // Errors are surfaced as `LogError::StoreConstruction(<source>)`
