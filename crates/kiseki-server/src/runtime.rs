@@ -3668,12 +3668,24 @@ pub async fn run_main(
         }
     };
 
-    let mut router = builder
+    let router = builder
         .add_service(control_svc)
         .add_service(key_svc)
         .add_service(log_svc)
-        .add_service(admin_svc)
-        .add_service(storage_admin_svc);
+        .add_service(admin_svc);
+    // ADR-025: StorageAdminService is for cluster admins only (a
+    // certificate with the admin OU). With TLS configured the interceptor
+    // refuses every other certificate and records the admin's identity for
+    // the audit log (I-A6). Without TLS there is no certificate to check
+    // (development profile).
+    let mut router = if cfg.tls.is_some() {
+        router.add_service(tonic::service::interceptor::InterceptedService::new(
+            storage_admin_svc,
+            crate::storage_admin::admin_interceptor,
+        ))
+    } else {
+        router.add_service(storage_admin_svc)
+    };
     // 2026-06-01: spawn the TCP-framed fabric listener BEFORE moving
     // `cluster_chunk_server` into the tonic Router. Both listeners
     // share the same handler via Arc — a fragment arriving on either

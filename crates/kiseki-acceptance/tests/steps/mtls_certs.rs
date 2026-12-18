@@ -276,6 +276,28 @@ impl MtlsCerts {
         }
     }
 
+    /// Mint a cluster admin's client certificate: subject `CN=<cn>,
+    /// OU=admin` (ADR-025 §"Authorization model").
+    pub fn mint_admin_cert(&self, common_name: &str) -> TenantClientCert {
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::NoCa;
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, common_name);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::OrganizationalUnitName, "admin");
+        let key = KeyPair::generate().unwrap();
+        let cert = params
+            .signed_by(&key, &*self.ca_issuer.lock().unwrap())
+            .unwrap();
+        TenantClientCert {
+            san_uri: String::new(),
+            cert_pem: cert.pem(),
+            key_pem: key.serialize_pem(),
+        }
+    }
+
     /// Write a CRL, signed by this CA, that revokes `serials`, and return
     /// its path (GH #339). Valid from 2026-01-01 to 2099-01-01.
     pub fn write_crl(&self, serials: &[u64]) -> PathBuf {

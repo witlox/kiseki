@@ -6193,7 +6193,7 @@ Exit: I-Auth1 and the (A) rows at least WIRED, each with a
 
 26 (steps 1–5 first) → 28a → 29 step 1 → 27 → 29 step 2 → 28b. The owed
 decisions are collected here so the owner can answer them together:
-D26a–f, D27a–d, D28a–e, D29a–e.
+D26a–f, D27a–d, D28a–e, D29a–f.
 
 ### Phase 26 step 1: shred-compliance kernel fixed (2026-12-17)
 
@@ -6503,3 +6503,47 @@ either D27a option.
 - Not re-checked yet, from the survey: `MemGateway::read` gating on every
   view, the only view tracking the bootstrap shard, and
   `last_written_seq`. All three depend on what D27a decides the view is.
+
+### Phase 29 step 2: I-A6 WIRED; StorageAdmin authorization (2026-12-17)
+
+- I-A6 needs the admin's identity. ADR-025 is where that identity comes
+  from (an admin-OU certificate), and its authorization was unbuilt:
+  `StorageAdminService` checked nothing. Any CA-signed certificate,
+  including a tenant's, could call every RPC.
+  - Recorded as item 12 of the shipped-surfaces escalation.
+  - Fixed when TLS is configured: `admin_interceptor` requires
+    `OU=admin` and passes `CN=<cn>` on to the handler.
+- `SetTuningParams` records one audit event per changed parameter:
+  name, old value, new value and admin.
+  - `TuningStore::set` now returns the value it replaced, so the old
+    value is the one actually overwritten.
+- Tests:
+  - scenario `@lemma:I-A6` on a 1-node mTLS cluster;
+  - a unit test of the audit events;
+  - a unit test of `admin_identity`.
+- Mutants killed:
+  - the emission removed (`verification/mutants/I-A6.patch`);
+  - the interceptor not installed.
+- **Row: UNBUILT → WIRED.** Gate: 27 UNBUILT, 9 WIRED, 9 ENFORCED.
+- **Owed: D29f.** The SRE roles (on-call read-only, incident response
+  with scrub and repair) appear in `storage-admin.feature` and
+  `docs/security/authentication.md`. No spec names their OU values or
+  the RPC table, so an SRE certificate is refused for now.
+- The audit sink is still the node's in-memory log (D29a).
+- Checks:
+  - `make` passed (2821 + 124);
+  - the scenario passed locally.
+  - Tier 2 has not run yet.
+- Also checked in step 2:
+  - **I-D2 and I-N6 have no live transitions to audit.**
+    - No production code moves a device's state.
+    - Every drain is refused (#342).
+    - Both rows now say what has to exist first.
+  - **I-NG23.** The native server has no audit handle.
+  - **I-NG7, partly.** The native SAN interceptor's boundary refusals go
+    to `NullAuditSink`.
+  - **I-WA8.** The advisory service never identifies the calling tenant
+    (I-WA3 unbuilt), so lifecycle events have no tenant shard to go to.
+  - **I-NG23.** The lease events' shape waits on I-NG7's, and so on D29b.
+  - Step 2 stops here. The remaining (A) classes each need something
+    built first, or an owed decision (D29a, D29b).

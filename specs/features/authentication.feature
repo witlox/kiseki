@@ -64,6 +64,19 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     Then a Raft connection over TLS with a storage-node certificate is accepted
     And a Raft connection over TLS with a tenant certificate is refused
 
+  # ADR-025: StorageAdminService is for cluster admins only, authenticated
+  # by a certificate with the admin OU; tenant admins cannot reach it
+  # (I-T4). I-A6: every tuning change is audited with parameter name, old
+  # value, new value, timestamp and admin identity. Until 2026-12-17 the
+  # service had no authorization check and SetTuningParams wrote only a
+  # tracing line.
+  @integration @lemma:I-A6
+  Scenario: Tuning is for cluster admins, and each change is audited with the admin's identity (I-A6)
+    Given a 1-node mTLS cluster started for this scenario
+    Then SetTuningParams with a tenant certificate is refused as PERMISSION_DENIED
+    When cluster admin "ops-alice" raises gc_interval_s by 60 over mTLS
+    Then node-1's audit log records that change by "CN=ops-alice"
+
   # --- Post-quantum key exchange on the data fabric (A-R2, RFC 8446 §4.2.8) ---
   #
   # Assumption A-R2 defers post-quantum readiness as future work. That

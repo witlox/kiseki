@@ -1825,7 +1825,7 @@ async fn then_export_holds_own_shred(w: &mut KisekiWorld, tenant: String, node_i
 }
 
 /// Read one node's own audit events via `/admin/audit/query`.
-async fn audit_events_on_node(
+pub(crate) async fn audit_events_on_node(
     node: &crate::steps::cluster_harness::NodeHandle,
 ) -> Vec<serde_json::Value> {
     let url = node.admin_url("admin/audit/query?local_only=true&limit=500");

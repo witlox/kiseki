@@ -27,6 +27,33 @@ pub const ROLE_FABRIC: &str = "fabric";
 /// Members of the system key manager's Raft group (`kiseki-keyserver`).
 pub const ROLE_KEYSERVER: &str = "keyserver";
 
+/// The subject OU that makes a certificate a cluster admin's (ADR-025
+/// §"Authorization model": `StorageAdminService` is "cluster admin only",
+/// authenticated by an "mTLS cert with admin OU").
+pub const OU_ADMIN: &str = "admin";
+
+/// The cluster-admin identity a certificate carries: `Some("CN=<cn>")` if
+/// its subject has the [`OU_ADMIN`] organizational unit, else `None`
+/// (including when the certificate does not parse). The identity is what
+/// admin actions are attributed to in the audit log (I-A6).
+#[must_use]
+pub fn admin_identity(cert_der: &[u8]) -> Option<String> {
+    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der).ok()?;
+    let subject = cert.subject();
+    if !subject
+        .iter_organizational_unit()
+        .any(|ou| ou.as_str().is_ok_and(|v| v == OU_ADMIN))
+    {
+        return None;
+    }
+    let cn = subject
+        .iter_common_name()
+        .next()
+        .and_then(|cn| cn.as_str().ok())
+        .unwrap_or("");
+    Some(format!("CN={cn}"))
+}
+
 /// The trust domain intra-cluster role URIs use.
 const CLUSTER_TRUST_DOMAIN: &str = "cluster";
 
@@ -186,6 +213,44 @@ impl ServerCertVerifier for RoleServerVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cert_with_subject(cn: &str, ous: &[&str]) -> Vec<u8> {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, cn);
+        for ou in ous {
+            params
+                .distinguished_name
+                .push(rcgen::DnType::OrganizationalUnitName, *ou);
+        }
+        let key = rcgen::KeyPair::generate().unwrap();
+        params.self_signed(&key).unwrap().der().to_vec()
+    }
+
+    /// ADR-025: only a certificate whose subject carries OU=admin is a
+    /// cluster admin's. A tenant's OU (its id) and a role-less cert are not.
+    #[test]
+    fn only_the_admin_ou_names_a_cluster_admin() {
+        assert_eq!(
+            admin_identity(&cert_with_subject("ops-alice", &["admin"])).as_deref(),
+            Some("CN=ops-alice")
+        );
+        assert_eq!(
+            admin_identity(&cert_with_subject(
+                "t",
+                &["00000000-0000-0000-0000-000000000001"]
+            )),
+            None
+        );
+        assert_eq!(admin_identity(&cert_with_subject("x", &[])), None);
+        assert_eq!(
+            admin_identity(&cert_with_subject("x", &["Admin"])),
+            None,
+            "exact match"
+        );
+        assert_eq!(admin_identity(b"not a certificate"), None);
+    }
 
     fn cert_with_uris(uris: &[&str]) -> Vec<u8> {
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
