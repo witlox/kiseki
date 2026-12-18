@@ -3427,12 +3427,13 @@ async fn api_drain(
         u32::try_from(rf).unwrap_or(u32::MAX),
     ) {
         if let Some(audit) = state.audit.as_ref() {
+            let (actor, claimed) = http_admin_actor(&state.auth, body.admin.as_deref());
             audit.append(crate::drain_driver::node_lifecycle_event(
                 state.node_info.node_id,
-                body.admin.as_deref().unwrap_or("admin-cli"),
+                actor,
                 format!(
                     "node {target}: DrainRefused (I-N4: {candidates} other nodes \
-                     not draining, RF={rf})"
+                     not draining, RF={rf}){claimed}"
                 ),
             ));
         }
@@ -3459,10 +3460,11 @@ async fn api_drain(
                 "drain accepted (I-N3 replacement runs on each shard leader)"
             );
             if let Some(audit) = state.audit.as_ref() {
+                let (actor, claimed) = http_admin_actor(&state.auth, Some(admin.as_str()));
                 audit.append(crate::drain_driver::node_lifecycle_event(
                     state.node_info.node_id,
-                    &admin,
-                    format!("node {target}: Active -> Draining"),
+                    actor,
+                    format!("node {target}: Active -> Draining{claimed}"),
                 ));
             }
             (
@@ -3483,6 +3485,26 @@ async fn api_drain(
     }
 }
 
+/// ADR-057 gate 1, finding 3: the HTTP admin surface authenticates one
+/// shared bearer token, not a person, so an audit record's actor is the
+/// token holder (or `unauthenticated` when admin auth is off). A name the
+/// request body supplies is only a claim: it goes into the description,
+/// marked unverified, never into `actor`.
+pub(crate) fn http_admin_actor(
+    auth: &super::auth::AuthConfig,
+    claimed: Option<&str>,
+) -> (&'static str, String) {
+    let actor = if auth.admin_auth_disabled || auth.admin_token.is_none() {
+        "unauthenticated"
+    } else {
+        "http-admin-token"
+    };
+    let claimed = claimed.map_or_else(String::new, |c| {
+        format!(" (operator claimed: {c:?}, unverified)")
+    });
+    (actor, claimed)
+}
+
 /// `POST /admin/drains/cancel` (I-N7): replacements already made stay.
 async fn api_drain_cancel(
     State(state): State<UiState>,
@@ -3501,10 +3523,11 @@ async fn api_drain_cancel(
     match store.submit(cmd).await {
         Ok(_) => {
             if let Some(audit) = state.audit.as_ref() {
+                let (actor, claimed) = http_admin_actor(&state.auth, body.admin.as_deref());
                 audit.append(crate::drain_driver::node_lifecycle_event(
                     state.node_info.node_id,
-                    body.admin.as_deref().unwrap_or("admin-cli"),
-                    format!("node {}: drain cancelled (I-N7)", body.node_id),
+                    actor,
+                    format!("node {}: drain cancelled (I-N7){claimed}", body.node_id),
                 ));
             }
             (
@@ -3698,6 +3721,22 @@ fn parse_event_type(s: Option<&str>) -> Option<kiseki_audit::AuditEventType> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ADR-057 gate 1, finding 3: a name in the request body never becomes
+    /// the audit actor.
+    #[test]
+    fn a_claimed_operator_name_is_not_the_audit_actor() {
+        let mut auth = crate::web::auth::AuthConfig {
+            admin_token: Some(std::sync::Arc::new("t".to_owned())),
+            ..Default::default()
+        };
+        let (actor, claimed) = http_admin_actor(&auth, Some("mallory"));
+        assert_eq!(actor, "http-admin-token");
+        assert!(claimed.contains("\"mallory\"") && claimed.contains("unverified"));
+        auth.admin_auth_disabled = true;
+        assert_eq!(http_admin_actor(&auth, None).0, "unauthenticated");
+        assert_eq!(http_admin_actor(&auth, None).1, "");
+    }
 
     // --- I-A2 / I-A3: peer audit fan-out scope enforcement ---------------
     //

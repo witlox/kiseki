@@ -18,6 +18,26 @@ use tonic::transport::{Certificate, Identity};
 
 use crate::config::{ServerConfig, TlsFiles};
 
+/// ADR-038: each node's pNFS DS address, keyed by node id. Same rules as
+/// `compute_storage_ds_addrs`, which lists the same addresses unkeyed.
+fn compute_storage_ds_by_node(
+    ds_peers: &[(u64, String)],
+    raft_peers: &[(u64, String)],
+    ds_addr: Option<SocketAddr>,
+) -> std::collections::BTreeMap<u64, String> {
+    if !ds_peers.is_empty() {
+        return ds_peers.iter().cloned().collect();
+    }
+    let ds_port = ds_addr.map_or(2052, |a| a.port());
+    raft_peers
+        .iter()
+        .map(|(id, addr)| {
+            let host = addr.split(':').next().unwrap_or(addr);
+            (*id, format!("{host}:{ds_port}"))
+        })
+        .collect()
+}
+
 /// Pick the DS uaddrs the MDS will advertise via GETDEVICEINFO.
 ///
 /// Precedence:
@@ -3389,6 +3409,14 @@ pub async fn run_main(
         // rebuild — the background loop is enough.
         if let Some(hook) = apply_hook_for_registry.as_ref() {
             hook.attach_hydrator_registry(Arc::clone(&registry));
+            // ADR-038: a drain applied on this node recalls its pNFS
+            // layouts naming the draining node's DS.
+            if let Some(mgr) = pnfs_layout_mgr.as_ref() {
+                hook.attach_pnfs_recall(crate::cluster_control::store::PnfsDrainRecall::new(
+                    Arc::clone(mgr),
+                    compute_storage_ds_by_node(&cfg.ds_peers, &cfg.raft_peers, cfg.ds_addr),
+                ));
+            }
         }
         // Attach-then-drain, restored. The pass above runs BEFORE the
         // attach and only takes a SNAPSHOT of the shard set, so a

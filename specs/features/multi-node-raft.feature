@@ -680,6 +680,7 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And each object reads back identically from node-3
     And node-1's admin HTTP API reports node-2 Evicted
     And the audit log records node-2 going Active to Draining to Evicted (I-N6)
+    And no lifecycle audit record names the claimed operator "ops" as its actor
 
   # ADR-035 (2026-12-13 amendment): a drain that does not complete within
   # its bound is aborted, never pushed through. With the bound at zero the

@@ -592,6 +592,28 @@ async fn assert_lifecycle_audited(w: &KisekiWorld, want: &[String]) {
     }
 }
 
+/// ADR-057 gate 1, finding 3: the drain steps claim `"admin": "ops"` in
+/// the request body; that claim must never become a record's actor.
+#[then(regex = r#"^no lifecycle audit record names the claimed operator "([^"]+)" as its actor$"#)]
+async fn then_claimed_operator_not_actor(w: &mut KisekiWorld, claimed: String) {
+    let guard = cluster(w);
+    for n in guard.nodes() {
+        for e in audit_events_on_node(n).await {
+            let desc = e
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if desc.starts_with("node ") {
+                assert_ne!(
+                    e.get("actor").and_then(serde_json::Value::as_str),
+                    Some(claimed.as_str()),
+                    "a request-body name became the audit actor: {e}"
+                );
+            }
+        }
+    }
+}
+
 #[then(regex = r"^the audit log records node-(\d+)'s refused drain \(I-N6\)$")]
 async fn then_refusal_audited(w: &mut KisekiWorld, node_id: u64) {
     assert_lifecycle_audited(w, &[format!("node {node_id}: DrainRefused")]).await;
