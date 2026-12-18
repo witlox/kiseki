@@ -6193,7 +6193,7 @@ Exit: I-Auth1 and the (A) rows at least WIRED, each with a
 
 26 (steps 1–5 first) → 28a → 29 step 1 → 27 → 29 step 2 → 28b. The owed
 decisions are collected here so the owner can answer them together:
-D26a–f, D27a–d, D28a–g, D29a–f. Decided so far: D28a, D28c and D28g (2026-12-16 to 2026-12-18).
+D26a–f, D27a–d, D28a–h, D29a–f. Decided so far: D28a, D28c and D28g (2026-12-16 to 2026-12-18).
 
 ### Phase 26 step 1: shred-compliance kernel fixed (2026-12-17)
 
@@ -6911,3 +6911,24 @@ Settled by ADR-035 and D28g stage 1; nothing owed.
   The `log.feature` merge scenario failed with the overlay alone
   (Maintenance where Retiring was expected), which is how
   `prepare_merge` was found.
+
+### Phase 28a: #374 item 7; D28h owed (2026-12-18)
+
+- **`cancel_drain`, fixed.** I-N7 allows cancellation only "while the
+  node is in `Draining`". The orchestrator accepted any state that may
+  move to Active, so cancelling a Degraded or Failed node made it Active.
+  It now refuses with `InvalidTransition` unless the node is Draining.
+  - Test: `cancel_drain_refuses_a_node_that_is_not_draining`. Red with
+    the old check.
+  - The orchestrator is still not on the production drain path, which
+    goes through `SetNodeDraining` (#342). That path's cancel replicates
+    `draining = false` and has no node-state machine yet (I-N1 Evicted is
+    unbuilt), so the same rule has nothing to apply to there.
+- **Federation `register`, not changed. Owed D28h.** `register` upserts a
+  peer as Active, so it brings back a `Deregistered` one. No spec line
+  says deregistration is terminal: no invariant, ADR or feature mentions
+  it. `register` also has a production caller
+  (`kiseki-control/src/grpc/control_service.rs:472`), where
+  re-registering may be intended. D28h: is `Deregistered` terminal (as
+  I-N1 makes `Evicted` for nodes), or may a peer re-register?
+- #374 is open only for D28h.

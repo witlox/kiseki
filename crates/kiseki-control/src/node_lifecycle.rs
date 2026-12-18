@@ -367,7 +367,10 @@ impl DrainOrchestrator {
             .nodes
             .get_mut(&target)
             .ok_or(DrainError::UnknownNode(target))?;
-        if !rec.state.can_transition_to(NodeState::Active) {
+        // I-N7: only a Draining node may be cancelled. Before (#374 item 7)
+        // any state that may move to Active passed, so cancelling a
+        // Degraded or Failed node made it Active.
+        if rec.state != NodeState::Draining {
             return Err(DrainError::InvalidTransition {
                 from: rec.state,
                 to: NodeState::Active,
@@ -619,6 +622,26 @@ mod tests {
             orch.audit().last(),
             Some(NodeAuditEvent::DrainCancelled { .. })
         ));
+    }
+
+    /// #374 item 7 (I-N7): cancel applies only to a Draining node.
+    #[test]
+    fn cancel_drain_refuses_a_node_that_is_not_draining() {
+        let orch = DrainOrchestrator::new();
+        for i in 1..=5u128 {
+            orch.register_node(n(i), vec![u64::try_from(i).expect("fits")]);
+        }
+        for s in [NodeState::Degraded, NodeState::Failed, NodeState::Active] {
+            orch.set_state(n(2), s);
+            assert!(
+                matches!(
+                    orch.cancel_drain(n(2), "alice"),
+                    Err(DrainError::InvalidTransition { .. })
+                ),
+                "{s:?}"
+            );
+            assert_eq!(orch.state(n(2)), Some(s));
+        }
     }
 
     #[test]
