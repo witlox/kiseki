@@ -7162,3 +7162,105 @@ Settled by ADR-035 and D28g stage 1; nothing owed.
   is a scope decision, so neither is done here.
 - The enforcement-map I-N1/I-N5 row is rewritten to the live path and
   names the dead one.
+
+### Architect and adversary pass on the owed decisions (2026-12-18)
+
+Four read-only delegates, one per decision family. Each formed its own
+recommendation before seeing mine, then attacked both. I re-read the
+strongest claims myself; those are marked *checked*. Nothing here is
+decided: every item still waits on the owner or architect as marked.
+
+**My proposals the review overturned**
+- **D29f:** ADR-025 §H5 already names the roles, `sre-on-call` and
+  `sre-incident-response` (*checked*). My names were rivals. Only the
+  OU string is open (`sre` vs the role name).
+- **D28b:** boot rehydration from the control-plane state machine exists
+  (GH #192, *checked*). Persisting namespaces in the hydration batch
+  would make a second truth. Instead, the CreateBucket fallback goes
+  through control-plane `CreateNamespace` or refuses (I-L15).
+- **D27c:** per-node scope contradicts theorem (R) and ADR-013 ("open()
+  on any node"). Decided by the specs; per-node would need an escalation.
+- **D28d:** "refuse the reference" fails on async surfaces, which ack
+  before apply. Instead, a replicated `ReclaimChunk` command whose apply
+  re-checks refcount, hold and pin; `DeleteFragment` only after it.
+- **D26a:** shred is the tenant admin's power (glossary, *checked*), not
+  an operator role. Rotation reuses ADR-025's admin OU.
+
+**Amended**
+- **D28f:** model split on ADR-034's copy-then-cutover (*checked*):
+  `PrepareSplit` (unrouted, state Splitting), copy, fence the source,
+  `CommitSplit` as the linearization point, `AbortSplit` ordered in the
+  control log. Caller-side "discard if the commit fails" is unsafe: a
+  timed-out commit may have landed.
+- **D28i:** chunked streaming *and* a file-backed snapshot source (D28a's
+  persisted file); chunking alone moves the bound into RAM.
+- **D28k:** exit only after a durable eviction tombstone, with boot
+  checking it; drain moves no chunk data, so whether drain must evacuate
+  chunks first is an owner question.
+- **D28l:** retiring the orchestrator removes the only
+  `TopologyEvent::NodeDraining` producer (*checked*), so ADR-038's pNFS
+  drain recall is unbuilt in production. Move the emit into the
+  `SetNodeDraining` hook; mark the `@library` scenarios UNBUILT or
+  retarget them.
+- **D28h:** `deregister_peer` has no production caller (*checked*), so
+  the case cannot occur today. Real defects: the returned peer id is a
+  random UUID not stored; re-register silently replaces an endpoint.
+- **D28j:** per-node path plus a lock file per tier directory.
+- **D27a:** (a), but the store is per-shard `π(σ_s|≤last_applied)` plus
+  the overlay, and "caught up" must be measured against a
+  leader-confirmed index: a partitioned follower otherwise serves stale
+  data as fresh.
+- **D27b:** store the bound replicated (a `cluster_control` command), not
+  in the in-process `ControlService`. Possible spec defect for the
+  analyst: max(view, floor) lets a compliance floor loosen a stricter
+  view.
+- **D27d:** pins must block chunk reclaim too (clause (I) line 2), not
+  only prune. Pins as named consumers in the shard state machine; release
+  needs a new command; expiry on leader-proposed time.
+- **D28e:** the delete path's `delete_distributed` fan-out
+  (`mem_gateway.rs:2685`, *checked*) is a second reclaim path with no
+  hold check; Alternative C must cover it. Holds go in the existing
+  `cluster_control` Raft group. A delegate claimed the control plane is
+  in-process only; that is true of `kiseki-control`'s `ControlService`,
+  not of `cluster_control`, which already replicates namespaces, splits
+  and node state (*checked*).
+- **D26b:** per-tenant erasable record keys instead of snapshot plus
+  purge (a purge crash loses every tenant's KEK); media remanence and
+  backups need an analyst G-entry.
+- **D26c:** this weakens I-T3 and Ax-K, so it is an analyst G-entry, not
+  an ADR amendment; ADR-019 already fixes the in-process gateway. Require
+  mlock and MADV_DONTDUMP on the key cache as a condition.
+- **D26e:** key lookups by a keyed hash, sealing names and values, the
+  key derived from the tenant root (not the epoch). The spec already
+  decides this; architect can proceed.
+- **D26f:** ADR-003 Rev 2 decides most of it. The verified
+  `rewrap_ready_for_atomic_switch` compares counters only, so the
+  cutover must read a per-epoch census; re-seal as a new envelope plus a
+  swap (needs reconciling with I-C1 write-once).
+- **D29a:** ADR-009 already decides a Raft audit shard. A single-group
+  `OpenRaftAuditStore` exists with no production caller; the cost is
+  making `AuditOps::append` fallible. `PersistentAuditStore` discards
+  write errors (*checked*) and has an index race, so as an interim it is
+  a recorded I-A1 violation, not an option.
+- **D29e:** ADR-042 §5.5 already fixes a 60 s re-validation interval and
+  session teardown. Reload by polling, reject a CRL that goes backwards,
+  keep the last good one.
+
+**Agreed:** D26d (no external KMS this phase), D29d (not now; I-WA3 is a
+prerequisite), D29b (measure, against the decided sink; first decide
+whether the record must be durable before the ack).
+
+**D29c, ADR-057 gate 1: PASS-WITH-FINDINGS.**
+- `api_drain` and its cancel take the actor from the request body, so the
+  I-N6 records' admin identity can be forged by any token holder
+  (*checked*; introduced today in Phase 28b).
+- `audit_admin_action` hardcodes `storage-admin-rpc` (*checked*).
+- `AuditOps::append` cannot fail, so §3's "fail closed" cannot be built;
+  the transition commits before its record, so a crash between leaves an
+  unrecorded transition.
+- The keymanager audit sink is never set in production.
+
+**Security findings outside the decisions (*checked*)**
+- `ShredTenantKeys` admits any storage-node (`fabric`) certificate, so a
+  compromised node can shred any tenant.
+- The HTTP admin shred records every shred as a force override.
