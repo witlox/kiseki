@@ -160,7 +160,7 @@ lru = "0.16"
 # Non-poisoning RwLock for the composition write-behind overlay
 # (ADR-040 rev 3). std::sync::RwLock would force unwrap on every
 # acquisition site, which the workspace clippy config denies.
-parking_lot = "0.12"
+parking_lot = "0.13"
 
 # --- Async / time ---
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "io-util", "signal"] }
