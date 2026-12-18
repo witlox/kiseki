@@ -189,6 +189,36 @@ impl ApplyHook for NoopApplyHook {
 /// guarantees commit on a majority). Decoupling the two phases
 /// is what avoids the deadlock observed when leader
 /// `Raft::initialize()` was inline with `create_shard`.
+/// ADR-038 drain-time LAYOUTRECALL: this node's MDS layout manager and
+/// the data-server address of every node. Every node applies
+/// `SetNodeDraining`, so every node's MDS recalls its own layouts.
+pub struct PnfsDrainRecall {
+    mgr: Arc<kiseki_gateway::pnfs::MdsLayoutManager>,
+    ds_by_node: std::collections::BTreeMap<u64, String>,
+}
+
+impl PnfsDrainRecall {
+    /// Build from the manager and each node's DS address.
+    pub fn new(
+        mgr: Arc<kiseki_gateway::pnfs::MdsLayoutManager>,
+        ds_by_node: std::collections::BTreeMap<u64, String>,
+    ) -> Self {
+        Self { mgr, ds_by_node }
+    }
+
+    /// Recall every layout naming `node`'s DS. Returns how many.
+    pub fn on_drain(&self, node: u64, now_ms: u64) -> usize {
+        let Some(addr) = self.ds_by_node.get(&node) else {
+            tracing::warn!(
+                node,
+                "drain: no pNFS DS address known for node; nothing recalled"
+            );
+            return 0;
+        };
+        self.mgr.recall_for_node(NodeId(node), addr, now_ms, now_ms)
+    }
+}
+
 pub struct ShardStoreApplyHook {
     raft_store: Arc<kiseki_log::RaftShardStore>,
     /// This node's id — recorded for tracing only; the apply hook
@@ -213,6 +243,10 @@ pub struct ShardStoreApplyHook {
     /// registry step (no shards are committed before boot reaches
     /// the attach point in any normal flow).
     hydrator_registry: std::sync::OnceLock<Arc<kiseki_composition::HydratorRegistry>>,
+    /// ADR-038: recall pNFS layouts naming a node when it starts
+    /// draining. Attached late, like the hydrator registry, because the
+    /// MDS layout manager is built after the control-plane Raft.
+    pnfs_recall: std::sync::OnceLock<PnfsDrainRecall>,
     /// GH #192: gateway namespace registrar. Same late-attachment
     /// shape as `hydrator_registry` (the gateway is constructed
     /// after the control-plane Raft). Pre-attach applies (restart
@@ -247,6 +281,7 @@ impl ShardStoreApplyHook {
             self_node_id,
             config: kiseki_log::ShardConfig::default(),
             hydrator_registry: std::sync::OnceLock::new(),
+            pnfs_recall: std::sync::OnceLock::new(),
             namespace_registrar: std::sync::OnceLock::new(),
             raft_runtime,
         }
@@ -297,6 +332,13 @@ impl ShardStoreApplyHook {
     /// registry.
     pub fn attach_hydrator_registry(&self, registry: Arc<kiseki_composition::HydratorRegistry>) {
         let _ = self.hydrator_registry.set(registry);
+    }
+
+    /// ADR-038: attach this node's pNFS MDS layout manager, so a drain
+    /// applied here recalls the layouts that name the draining node's
+    /// data server. Idempotent.
+    pub fn attach_pnfs_recall(&self, recall: PnfsDrainRecall) {
+        let _ = self.pnfs_recall.set(recall);
     }
 
     /// GH #192: attach the gateway namespace registrar. Once
@@ -376,6 +418,22 @@ impl ApplyHook for ShardStoreApplyHook {
 
     fn on_node_draining(&self, node_id: NodeId, draining: bool) {
         self.raft_store.set_node_draining(node_id.0, draining);
+        if draining {
+            if let Some(recall) = self.pnfs_recall.get() {
+                // A local side effect (cache invalidation), not replicated
+                // state, so the wall clock is fine here (#373 is about
+                // state the apply computes).
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                let recalled = recall.on_drain(node_id.0, now_ms);
+                tracing::info!(
+                    node = node_id.0,
+                    recalled,
+                    "pNFS layouts recalled for drain (ADR-038)"
+                );
+            }
+        }
     }
 
     fn on_shard_members(&self, shard_id: ShardId, members: &[NodeId]) {
@@ -879,6 +937,58 @@ impl OpenRaftControlStore {
 
 #[cfg(test)]
 mod tests {
+
+    /// ADR-038 / D28l: a drain recalls exactly the layouts naming the
+    /// draining node's DS, and an unknown node recalls nothing.
+    #[test]
+    fn a_drain_recalls_the_layouts_naming_the_node() {
+        use kiseki_gateway::pnfs::{LayoutIoMode, MdsLayoutConfig, MdsLayoutManager, PnfsFhMacKey};
+        let addrs = ["10.0.0.1:2052", "10.0.0.2:2052", "10.0.0.3:2052"];
+        let mgr = Arc::new(MdsLayoutManager::new(
+            PnfsFhMacKey::from_bytes([7; 32]),
+            MdsLayoutConfig {
+                storage_ds_addrs: addrs.iter().map(|a| (*a).to_owned()).collect(),
+                ..Default::default()
+            },
+        ));
+        let comp = kiseki_common::ids::CompositionId(Uuid::from_u128(9));
+        let _ = mgr.layout_get(
+            OrgId(Uuid::from_u128(1)),
+            kiseki_common::ids::NamespaceId(Uuid::from_u128(2)),
+            comp,
+            0,
+            3 * 1_048_576,
+            LayoutIoMode::Read,
+            1_000,
+        );
+        let recall = PnfsDrainRecall::new(
+            Arc::clone(&mgr),
+            (1u64..=3)
+                .zip(addrs.iter().map(|a| (*a).to_owned()))
+                .collect(),
+        );
+        assert_eq!(recall.on_drain(9, 2_000), 0, "unknown node recalls nothing");
+        // Through the production apply hook: a replicated drain of node 2
+        // recalls the layout striped over it; a cancel recalls nothing more.
+        let mut peers = BTreeMap::new();
+        peers.insert(1u64, "127.0.0.1:1".to_owned());
+        let raft_store = Arc::new(kiseki_log::RaftShardStore::new(1, peers, None));
+        let hook =
+            ShardStoreApplyHook::new(Arc::clone(&raft_store), 1, raft_store.raft_runtime_handle());
+        hook.attach_pnfs_recall(recall);
+        let drain = |draining| ControlCommand::SetNodeDraining {
+            node_id: NodeId(2),
+            draining,
+        };
+        OpenRaftControlStore::dispatch_hook(&hook, &drain(true));
+        assert_eq!(
+            mgr.recall_log().len(),
+            1,
+            "the drain recalled the layout over node 2"
+        );
+        OpenRaftControlStore::dispatch_hook(&hook, &drain(false));
+        assert_eq!(mgr.recall_log().len(), 1, "a cancel recalls nothing");
+    }
     use super::*;
     use kiseki_common::ids::OrgId;
     use uuid::Uuid;

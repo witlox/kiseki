@@ -7306,3 +7306,36 @@ Confirmed by the owner the same day ("yes" to all four proposals):
   `sre-on-call` and `sre-incident-response` (a one-line ADR-025
   clarification), each with an explicit closed RPC table, no prefix
   matching.
+
+### Review defects fixed: forged audit actor, drain pNFS recall (2026-12-18)
+
+- **Forged actor (ADR-057 gate 1, finding 3).** The I-N6 drain, refusal
+  and cancel records took their actor from the request body.
+  - `http_admin_actor` now sets the actor from the authenticated
+    credential: `http-admin-token` (the HTTP admin surface authenticates
+    one shared token), or `unauthenticated` when admin auth is off.
+  - A name in the body is kept in the description as
+    `operator claimed: "…", unverified`.
+  - Tests: unit test `a_claimed_operator_name_is_not_the_audit_actor`.
+    The I-N3 scenario gains "no lifecycle audit record names the claimed
+    operator "ops" as its actor". It passes; with the body name restored
+    as the actor it fails. Killed.
+  - Not changed: `storage_admin.rs`'s hardcoded `storage-admin-rpc`
+    actor (finding 4).
+- **Drain-time pNFS recall (ADR-038; the D28l finding).** The only
+  producer of the drain event was the dead orchestrator.
+  - Now the `SetNodeDraining` apply hook, which runs on every node, calls
+    `PnfsDrainRecall::on_drain`. That recalls this node's MDS layouts
+    naming the draining node's DS, using a node-id → DS-address map built
+    like `compute_storage_ds_addrs`.
+  - Test: `a_drain_recalls_the_layouts_naming_the_node` drives the real
+    apply hook. A replicated drain of node 2 recalls the layout striped
+    over it, and a cancel recalls nothing. With the hook skipping the
+    recall it fails. Killed.
+  - Not covered by a test: the runtime attach (pNFS-enabled multi-node
+    clusters only). The `@library` pNFS drain scenario still calls
+    `recall_for_node` directly (D28l).
+- **Not fixed: `PersistentAuditStore`'s discarded write errors.** The
+  store has no caller outside its own file, so a fix would change
+  nothing that ships. The fix belongs to D29a: a fallible `AuditOps` and
+  ADR-009's Raft audit store.
