@@ -6193,7 +6193,7 @@ Exit: I-Auth1 and the (A) rows at least WIRED, each with a
 
 26 (steps 1–5 first) → 28a → 29 step 1 → 27 → 29 step 2 → 28b. The owed
 decisions are collected here so the owner can answer them together:
-D26a–f, D27a–d, D28a–j, D29a–f. Decided so far: D28a, D28c and D28g (2026-12-16 to 2026-12-18).
+D26a–f, D27a–d, D28a–k, D29a–f. Decided so far: D28a, D28c and D28g (2026-12-16 to 2026-12-18).
 
 ### Phase 26 step 1: shred-compliance kernel fixed (2026-12-17)
 
