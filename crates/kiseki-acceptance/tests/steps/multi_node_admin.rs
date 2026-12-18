@@ -61,6 +61,20 @@ fn node1_admin_port(w: &KisekiWorld) -> u16 {
 // the control-plane leader also leading the source shard.
 // ---------------------------------------------------------------------------
 
+#[given("a 6-node kiseki cluster of its own for draining")]
+async fn given_drain_cluster(w: &mut KisekiWorld) {
+    let cluster_arc = crate::steps::cluster_harness::acquire_cluster_6_drain()
+        .await
+        .expect("failed to start the drain 6-node cluster");
+    let guard = cluster_arc.lock_owned().await;
+    assert!(
+        guard.leader_id().await.is_some(),
+        "drain cluster has no leader"
+    );
+    w.cluster.cluster_guard = Some(guard);
+    w.cluster.bucket = Some("default".to_owned());
+}
+
 #[given("a 3-node kiseki cluster of its own for split routing")]
 async fn given_split_routing_cluster(w: &mut KisekiWorld) {
     let cluster_arc = crate::steps::cluster_harness::acquire_cluster_3_split_routing()

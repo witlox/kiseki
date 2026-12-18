@@ -670,7 +670,7 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   # reads back.
   @integration @multi-node @cross-node @lemma:I-N3
   Scenario: A drained node's voter slots move to caught-up learners (I-N3, GH #342)
-    Given a 6-node kiseki cluster
+    Given a 6-node kiseki cluster of its own for draining
     And a 6-shard namespace "drn" with leaders distributed across the cluster
     And every shard of the namespace has 3 voters and the other nodes as learners
     When 30 distinct 64KB objects are written via S3 to node-1

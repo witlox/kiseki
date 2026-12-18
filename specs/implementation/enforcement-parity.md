@@ -6852,3 +6852,19 @@ Settled by ADR-035 and D28g stage 1; nothing owed.
   repeat fails with a message instead of a cancel. Why the server left a
   PUT unanswered on CI is not known. The scenario passed twice locally on
   this branch.
+- **Tier 2 on #391, second cancel (2026-12-18): root cause.** The I-N3
+  scenario used the shared 6-node singleton and left node-2 drained.
+  GH #255 runs next on that cluster, writes round-robin through every
+  node (node-2 included), and its write phase stalled until the job
+  limit. Reproduced locally: running the `multi-node-raft` feature in CI
+  order stalled #255 at the same step; #255 alone passes. The drain
+  scenario now uses its own 6-node cluster (`acquire_cluster_6_drain`).
+  The 30 s PUT bound from the first cancel stays.
+- **Product gap this exposed (recorded, not fixed).** ADR-035's table:
+  a Draining node serves "existing shards only", and an Evicted node
+  serves nothing. Without the Evicted state, a fully drained node stays
+  Draining and keeps accepting S3 requests for namespaces it holds no
+  slot in, and those PUTs stalled instead of being refused. The harness
+  wrote no node logs (`KISEKI_HARNESS_LOG_DIR` unset), so where they
+  stall is not known. This waits on building Eviction (I-N1, ADR-035
+  phase 3).
