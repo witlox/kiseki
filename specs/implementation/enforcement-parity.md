@@ -7477,3 +7477,14 @@ Confirmed by the owner the same day ("yes" to all four proposals):
     hold.
   - A restart under a hold (the catch-up gate).
   - A partitioned node.
+- **I-C2b: UNBUILT → WIRED (2026-12-18).** `verification/run-mutant.sh
+  I-C2b` reports KILLED (the store ignores the fence). The gate now reads
+  23 UNBUILT, 13 WIRED, 9 ENFORCED, with 21 lemmas carrying a tagged
+  scenario. The 2026-12-15 retention-hold escalation is resolved for the
+  interim rule.
+- **Flake seen (2026-12-18):** `kiseki-log`
+  `raft::test_cluster::tests::membership_add_refused_once_delta_log_pruned`
+  failed once under a full `make` with `ForwardToLeader`: leadership
+  moved during the test (8 s under load, 0.7 s alone). It passed 5/5
+  alone, and kiseki-log is untouched on this branch. The test assumes
+  a stable leader; making it follow the leader is owed.
