@@ -57,7 +57,7 @@ ID assumes the invariant, it does not prove it.
 
 - **155 of 218 invariants are claimed** by a README row that the
   attribution gate checks.
-- **182 of 218 are named** by some `.lean` file. This includes docstring
+- **183 of 218 are named** by some `.lean` file (2026-12-18). This includes docstring
   mentions whose claims the review dropped.
 
 Before the bridge review the figures were 201 claimed and 202 of 211 named.
@@ -113,16 +113,18 @@ The lesson generalises past this one family: **a gate that cannot parse
 an id reports neither pass nor fail for it.** Zero unsupported claims is
 not evidence that every claim was examined.
 
-Kernel coverage is **126/152** referenced from production (26 orphaned,
-26 allowlisted, 8 wrapper-only, 28 test-only) — not an enforcement
+Kernel coverage is **127/152** referenced from production (25 orphaned,
+25 allowlisted, 8 wrapper-only, 28 test-only; 2026-12-18) — not an enforcement
 figure. A proof does not imply a caller.
 
-BDD acceptance: 370 scenarios. **Tier 2 is RED on `main`** (measured
-2026-12-13, `62e1f71`: 368 pass + 2 fail). GH #99 (6-shard leader
-election) fails deterministically; the rest of the suite is
-environment-flaky at ~2-3 rotating failures per run. See
-`specs/implementation/enforcement-parity.md` §"Tier 2 is not green on
-`main`".
+BDD acceptance: **399 scenarios executed by Tier 2**, all passing (run
+50348177112, 2026-12-18; the figure is the run log's, not a header
+count). **Tier 2 was green on `main`** on 2026-12-18 (push run
+50348130651, `a42451d4`) and on three branch runs that day, each at the
+first attempt. On 2026-12-13 it was RED (`62e1f71`: 368 pass + 2 fail;
+GH #99, since closed). The throughput scenario
+(`multi-node-raft.feature:279`) is a known flake that has needed
+`gh run rerun --failed` before.
 
 Four scenarios carry `@flaky` and so get `acceptance.rs:779`'s two
 retries — D-10 cross-stream (`multi-node-raft.feature:472`), 6-node EC
@@ -131,18 +133,17 @@ PUT (`chunk-storage.feature:192`), NFSv4 10KB write/read-back
 never runs (`device-inventory.feature:102`). The rotating failures are
 not among them, so they retry zero times.
 
-**The 370 reconciles exactly**, so neither number needs re-deriving: 402
-`Scenario:` headers in `specs/features/`, minus the one `Scenario
-Outline` plus its 6 `Examples` rows (`native-gateway.feature:281`) = 407,
-minus **36 `@deferred-feature`** (23 in `native-gateway.feature`, 8 in
-`device-inventory.feature`, 1 each in `cluster-formation`,
-`pnfs-rfc8435`, `small-file-placement` and 2 in `multi-node-raft`), minus
-1 `@e2e-deferred` = **370**.
+**The count reconciles exactly** (2026-12-18, tags read per scenario,
+feature-level tags included): 433 scenario headers, minus the one
+`Scenario Outline` plus its 6 `Examples` rows = 438, minus **37
+`@deferred-feature`**, minus 1 `@e2e-deferred` = **400**. Run 50348177112
+executed 399 because its tree predates the drain-abort scenario.
 
-Only **64 of the 402 carry `@integration`** — the tag the 2026-04 depth
+Only **95 of the 433 carry `@integration`** (2026-12-18; 64 of 402 on
+2026-12-13) — the tag the 2026-04 depth
 sweep was built around no longer describes most of the suite, so every
 per-tier figure in `specs/fidelity/INDEX.md` rates a sixth of it. And
-**1,877 of 3,533 step definitions are unreachable from any scenario**
+**1,877 of 3,639 step definitions are unreachable from any scenario**
 (`python3 verification/unbound-steps.py`): a step existing says nothing
 about a scenario exercising it. Cross-node steps do drive
 real multi-node clusters via `ClusterHarness`
@@ -150,7 +151,9 @@ real multi-node clusters via `ClusterHarness`
 binaries; in-memory stores remain in the single-node and domain step
 files, and Phase 18f found fabricated depth witnesses among them.
 
-Workspace tests: **2,854** in Tier 1, plus **31** `#[ignore = "slow:…"]`
+Workspace tests: **2,976** in Tier 1, plus **33** `#[ignore = "slow:…"]`
+(both re-measured 2026-12-18 by the commands below; the history that
+follows is of the 2026-12-14 figures, 2,854 and 31)
 added in Tier 2 (was 23 until 2026-12-13: `47d21d7` added the CPU and heap
 drain probes and demoted the load-sensitive journal-mutex contention gate
 out of Tier 1; then the shard-count scaling sweep and the demoted fsync
@@ -165,9 +168,9 @@ bound; then the 2026-12-14 boot-rebuild probe). Both tiers re-measured
 `kiseki-client` 257, `kiseki-chunk` 152, `kiseki-control` 149,
 `kiseki-composition` 126, `kiseki-chunk-cluster` 119.
 
-CI splits those 2,854 across two invocations (`ci.yml:184-185`): workspace
-minus `kiseki-chunk-cluster` (2,735), then `kiseki-chunk-cluster` alone
-(119). The split dodges a process-wide rustls CryptoProvider clash in the
+CI splits the Tier 1 tests across two invocations (`ci.yml:184-185`):
+workspace minus `kiseki-chunk-cluster` (2,852 on 2026-12-18), then
+`kiseki-chunk-cluster` alone (124). The split dodges a process-wide rustls CryptoProvider clash in the
 gRPC TLS round-trip tests; `.config/nextest.toml` additionally pins
 `grpc_tls_san_round_trip` and `grpc_peer_round_trip` to a serial
 `tls-server` test-group with `max-threads = 1`.
@@ -196,12 +199,12 @@ Re-run on real hardware still pending. See
 (opened 2026-12-12, continues the `build-phases.md` spine at Phase 18;
 work recorded through Phase 23f; Phase 24, pulling code and tests to
 the theorem lemma by lemma, opened 2026-12-15 and closed 2026-12-17;
-Phase 25, the MVP, brought 8 safety lemmas to ENFORCED, closed 2026-12-17). Its target — not a description of
+Phase 25, the MVP, brought 8 safety lemmas to ENFORCED, closed 2026-12-17; the lemma gate reads 9 ENFORCED, 12 WIRED, 24 UNBUILT of 45 on 2026-12-18; Phase 28, node drain and eviction, in progress). Its target — not a description of
 today — is parity between Specified, Proven and Enforced: every proven
 rule with a live production caller and a falsifiable test, every
 specified invariant either enforced or explicitly marked unbuilt, and
 gates that cannot go green without having run. Read it for what was
-decided and what is in flight; read `specs/escalations/` (43 files as of 2026-12-15, counted by `ls specs/escalations | wc -l`; read each Status line, the formats vary) for
+decided and what is in flight; read `specs/escalations/` (46 files as of 2026-12-18, counted by `ls specs/escalations | wc -l`; read each Status line, the formats vary) for
 what is known broken. `specs/architecture/build-phases.md` itself stops
 at Phase 16.
 
