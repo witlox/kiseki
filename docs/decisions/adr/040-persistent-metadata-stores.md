@@ -19,6 +19,18 @@ ADR-036 (LogOps shard management)
 
 ## Revision history
 
+- **rev 6** (2026-12-18, GH #370, owner decisions D1 and D4 of
+  2026-12-16): §D6.2 is built, and its install is amended. The base is
+  installed **atomically with the hydrator's `last_applied_seq`**, not
+  with the Raft snapshot commit. The reachable failure is a node that
+  lost its composition store while its Raft state survived, and no
+  snapshot install fires for it. `theorem.md` C5 requires recovery for any
+  consumer behind the boundary, so the ADR's letter was narrower than the
+  spec. The channel is a hydrator pull over the Raft aux transport. Stores
+  of the old layout are refused at open (D4). §D6.3's
+  `earliest_visible_seq` no longer answers 0 for a fully pruned log, and
+  its "compaction is not enabled" premise is marked as superseded:
+  watermark pruning has shipped since P3.
 - **rev 5** (2026-12-16, GH #368): §D5.1 and the I-CP6 restatement
   follow I-CP6 as amended on 2026-12-15 (`theorem.md` §7 G35c). Past the
   transient-retry budget the hydrator alarms and keeps retrying; it no
@@ -450,10 +462,33 @@ boundary `b` therefore carries:
    whose abstraction is `κ_s,b` (`I-X3`); and
 2. `b`, recorded as the store's `last_applied_seq`.
 
-On install, the receiver stages the bundle and makes it current
-**atomically with the Raft state machine's snapshot commit**: both take
-effect or neither does. The hydrator then resumes from `b + 1`, so the
-receiver's truth is `(κ_s,b, L_s[b..], I_s)` with nothing missing.
+On install, the receiver makes the base current **atomically with its
+hydrator's `last_applied_seq`** (rev 6; rev 3 said "with the Raft state
+machine's snapshot commit"): one batch replaces the shard's rows, sets
+`last_applied_seq = p` and clears the shard's halt, or none of it happens.
+The hydrator then resumes from `p + 1`, so the receiver's truth is
+`(κ_s,p, L_s[p..], I_s)` with nothing missing. A base `(κ_p, p)` with
+`p ≥ b` serves, since under (T)'s compaction line it equals `κ_b` advanced
+by the retained deltas up to `p`.
+
+Rev 6 records the construction:
+
+- **Trigger and channel (D1).** A hydrator halted on positive gap
+  evidence pulls the base from one of the shard's other voters over the
+  Raft aux transport, paged. A donor whose own hydrator for the shard is
+  halted refuses. The donor serves every page from one consistent read.
+- **Acceptance.** The receiver installs only a base that is ahead of its
+  own position (never regress) and whose `p + 1` reaches the log's
+  `earliest_visible_seq` (the retained log continues where the base
+  ends). Otherwise it stays halted and retries.
+- **Attribution.** The store records which log shard's hydrator last
+  wrote each row, because `Composition.shard_id` is the namespace's shard,
+  not the log's. Name bindings travel with their composition.
+- **Layout (D4).** A store written before attribution is refused at
+  open; the operator wipes it and the node pulls its bases.
+- **Limits.** Donor and receiver each hold one base in memory during a
+  pull. The pull uses the same transport security as the watermark
+  gather.
 
 Views are not part of the truth. They are rebuilt from the base and the
 retained suffix (`I-V1`); a bundle may carry them only as an
@@ -501,8 +536,13 @@ For an `OpenRaftLogStore`-backed shard this is
 `inner.deltas.first().map(|d| d.header.sequence).unwrap_or(SequenceNumber(0))`
 — i.e., the actual lowest sequence still in the state-machine
 view, after any truncate/compact. `SequenceNumber(0)` means
-"no deltas have been seen (or all GC'd)" and is treated as
-"no compaction yet."
+"no deltas have been seen" and is treated as "no compaction yet."
+
+> **Amended rev 6 (#370).** When every delta has been pruned, the answer
+> is `min(B, tip + 1)` for the GC boundary `B`, not 0. A reader below
+> that wants a delta that existed (at most the tip) and was pruned (below
+> `B`), which is positive evidence. Answering 0 hid a fully pruned log
+> from a replica that lost its composition store.
 
 After `read_deltas(from = last_applied + 1, to = last_applied + 1000)`:
 
@@ -532,7 +572,13 @@ compaction continue to work, reads of compositions created after
 the compaction return 404 (the hydrator can't catch up without
 operator intervention).
 
-**Operator recovery procedure** (until D6.2 lands):
+> **Superseded by rev 6.** §D6.2 is built: a halted hydrator pulls the
+> shard base from a peer voter and resumes without an operator. The
+> procedure below still works, since a wiped store pulls its bases, but
+> it is no longer the only recovery. The premise "log compaction is not
+> enabled" below has been false since P3's watermark pruning shipped.
+
+**Operator recovery procedure** (historical, before D6.2):
 
 1. Stop the kiseki-server process on this node.
 2. Delete `KISEKI_DATA_DIR/metadata/compositions.redb` and

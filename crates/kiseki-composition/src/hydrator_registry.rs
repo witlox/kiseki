@@ -83,6 +83,9 @@ pub struct HydratorRegistry {
     batch_window: Option<u64>,
     /// Opens sealed payloads in every hydrator (I-K3, GH #332).
     codec: Option<Arc<dyn DeltaPayloadCodec>>,
+    /// ADR-040 §D6.2 base pull, given to every per-shard poll loop (not
+    /// to the boot rebuild, which must not wait on peers).
+    base_fetch: Option<crate::base_transfer::BaseFetchFn>,
 }
 
 impl HydratorRegistry {
@@ -110,7 +113,16 @@ impl HydratorRegistry {
             poll_interval: std::time::Duration::from_millis(poll_ms),
             batch_window: None,
             codec: None,
+            base_fetch: None,
         }
+    }
+
+    /// ADR-040 §D6.2: a hydrator that halts on a pruned log pulls the
+    /// shard base with `fetch`.
+    #[must_use]
+    pub fn with_base_fetch(mut self, fetch: crate::base_transfer::BaseFetchFn) -> Self {
+        self.base_fetch = Some(fetch);
+        self
     }
 
     /// Test seam: pin the poll interval directly, bypassing the
@@ -162,8 +174,12 @@ impl HydratorRegistry {
         let interval = self.poll_interval;
         let batch_window = self.batch_window;
         let codec = self.codec.clone();
+        let base_fetch = self.base_fetch.clone();
         tokio::spawn(async move {
             let mut hydrator = CompositionHydrator::new(compositions, shard_id);
+            if let Some(f) = base_fetch {
+                hydrator = hydrator.with_base_fetch(f);
+            }
             if let Some(m) = metrics {
                 hydrator = hydrator.with_metrics(m);
             }

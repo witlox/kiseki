@@ -49,7 +49,7 @@ use kiseki_common::time::HybridLogicalClock;
 use kiseki_log::intent::PerspectiveSeq;
 
 use super::error::PersistentStoreError;
-use super::storage::{lww_accepts_bind, CompositionStorage, HydrationBatch};
+use super::storage::{lww_accepts_bind, CompositionStorage, HydrationBatch, ShardBase};
 use crate::composition::Composition;
 
 use super::encoding::{
@@ -67,6 +67,22 @@ const KS_NAMES: &str = "names";
 const KS_NAMES_REV: &str = "names_rev";
 const KS_NAME_SEQS: &str = "name_seqs";
 const KS_META: &str = "meta";
+/// ADR-040 §D6.2 row attribution, forward: `shard(16) || comp(16)` → empty.
+/// Prefix-scanned by shard to export or replace a shard base.
+const KS_OWNER: &str = "owner";
+/// Row attribution, reverse: `comp(16)` → `shard(16)`.
+const KS_OWNER_REV: &str = "owner_rev";
+
+/// Store layout this binary writes and requires. 2 = per-shard row
+/// attribution (ADR-040 §D6.2). A store without the stamp is layout 1.
+pub const STORE_LAYOUT: u8 = 2;
+
+fn owner_key(shard: ShardId, id: CompositionId) -> Vec<u8> {
+    let mut k = Vec::with_capacity(32);
+    k.extend_from_slice(shard.0.as_bytes());
+    k.extend_from_slice(id.0.as_bytes());
+    k
+}
 
 /// Wire size of a stored `PerspectiveSeq` value: `[physical_ms:8 LE]
 /// [logical:4 LE][node_id:8 LE]` = 20 bytes. Mirrors the on-the-wire
@@ -106,6 +122,9 @@ mod meta_keys {
     use kiseki_common::ids::ShardId;
 
     pub const SCHEMA_VERSION: &[u8] = b"schema_version";
+
+    /// Store layout stamp (ADR-040 §D6.2); see `STORE_LAYOUT`.
+    pub const LAYOUT: &[u8] = b"layout";
 
     /// Per-shard `last_applied_seq` key: `b"last_applied_seq:" || shard_uuid_bytes`.
     pub fn last_applied_seq(shard_id: ShardId) -> Vec<u8> {
@@ -214,6 +233,8 @@ pub struct FjallStorage {
     /// memtable's hot path.
     name_seqs: Keyspace,
     meta: Keyspace,
+    owner: Keyspace,
+    owner_rev: Keyspace,
     /// When set, every write commits with `PersistMode::SyncAll`
     /// inline — POSIX-fsync semantics, slow. When unset, writes
     /// commit with `PersistMode::Buffer` (queued, no fsync); the
@@ -237,6 +258,36 @@ pub struct FjallStorage {
 }
 
 impl FjallStorage {
+    /// Record (or, with `None`, clear) which log shard last wrote `id`,
+    /// inside the caller's batch (ADR-040 §D6.2).
+    fn attribute(
+        &self,
+        wb: &mut fjall::OwnedWriteBatch,
+        id: CompositionId,
+        shard: Option<ShardId>,
+    ) -> Result<(), PersistentStoreError> {
+        let prev = self.owner_rev.get(id.0.as_bytes())?;
+        if let Some(prev) = prev {
+            let prev = shard_from_bytes(&prev)?;
+            if Some(prev) == shard {
+                return Ok(());
+            }
+            wb.remove(&self.owner, owner_key(prev, id));
+        }
+        match shard {
+            Some(s) => {
+                wb.insert(&self.owner, owner_key(s, id), Vec::new());
+                wb.insert(
+                    &self.owner_rev,
+                    id.0.as_bytes().to_vec(),
+                    s.0.as_bytes().to_vec(),
+                );
+            }
+            None => wb.remove(&self.owner_rev, id.0.as_bytes().to_vec()),
+        }
+        Ok(())
+    }
+
     /// Open or create a fjall database at `path`.
     pub fn open(path: &Path) -> Result<Self, PersistentStoreError> {
         let db = Database::builder(path).open()?;
@@ -245,6 +296,8 @@ impl FjallStorage {
         let names_rev = db.keyspace(KS_NAMES_REV, KeyspaceCreateOptions::default)?;
         let name_seqs = db.keyspace(KS_NAME_SEQS, KeyspaceCreateOptions::default)?;
         let meta = db.keyspace(KS_META, KeyspaceCreateOptions::default)?;
+        let owner = db.keyspace(KS_OWNER, KeyspaceCreateOptions::default)?;
+        let owner_rev = db.keyspace(KS_OWNER_REV, KeyspaceCreateOptions::default)?;
 
         // First-open: stamp the schema version. Subsequent opens
         // verify it matches what this binary supports — a future
@@ -261,11 +314,25 @@ impl FjallStorage {
                     supported: COMPOSITION_RECORD_SCHEMA_VERSION,
                 });
             }
+            // An existing store must carry the attribution layout: rows
+            // written before it have no owner, so a shard base exported
+            // from them would be silently incomplete. Refuse (D4).
+            let layout = meta
+                .get(meta_keys::LAYOUT)?
+                .and_then(|l| l.first().copied())
+                .unwrap_or(1);
+            if layout < STORE_LAYOUT {
+                return Err(PersistentStoreError::LayoutTooOld {
+                    found: layout,
+                    required: STORE_LAYOUT,
+                });
+            }
         } else {
             meta.insert(
                 meta_keys::SCHEMA_VERSION,
                 [COMPOSITION_RECORD_SCHEMA_VERSION].as_slice(),
             )?;
+            meta.insert(meta_keys::LAYOUT, [STORE_LAYOUT].as_slice())?;
             db.persist(PersistMode::SyncAll)?;
         }
 
@@ -276,6 +343,8 @@ impl FjallStorage {
             names_rev,
             name_seqs,
             meta,
+            owner,
+            owner_rev,
             sync_per_write: true,
             #[cfg(test)]
             write_ops: std::sync::atomic::AtomicU64::new(0),
@@ -653,8 +722,10 @@ impl CompositionStorage for FjallStorage {
         for comp in batch.puts {
             let bytes = encode_composition(&comp)?;
             wb.insert(&self.comps, comp.id.0.as_bytes().to_vec(), bytes);
+            self.attribute(&mut wb, comp.id, Some(batch.shard_id))?;
         }
         for id in batch.removes {
+            self.attribute(&mut wb, id, None)?;
             // Cascade-drop name binding (same as `remove`).
             let prior_name = self.names_rev.get(id.0.as_bytes())?.map(|s| s.to_vec());
             wb.remove(&self.comps, id.0.as_bytes().to_vec());
@@ -777,6 +848,115 @@ impl CompositionStorage for FjallStorage {
         Ok(())
     }
 
+    fn export_shard_base(&self, shard_id: ShardId) -> Result<ShardBase, PersistentStoreError> {
+        use fjall::Readable as _;
+        // One snapshot for every read: the rows and `p` are one instant.
+        let snap = self.db.snapshot();
+        let last_applied = match snap.get(&self.meta, meta_keys::last_applied_seq(shard_id))? {
+            Some(v) => {
+                let arr: [u8; 8] = v.as_ref().try_into().map_err(|_| {
+                    PersistentStoreError::Decode("last_applied_seq has wrong length".into())
+                })?;
+                SequenceNumber(u64::from_le_bytes(arr))
+            }
+            None => SequenceNumber(0),
+        };
+        let mut compositions = Vec::new();
+        let mut names = Vec::new();
+        for entry in snap.prefix(&self.owner, shard_id.0.as_bytes()) {
+            let key = entry.key()?;
+            let id = comp_from_bytes(&key[16..])?;
+            let Some(bytes) = snap.get(&self.comps, id.0.as_bytes())? else {
+                continue;
+            };
+            compositions.push(decode_composition(&bytes)?);
+            if let Some(nk) = snap.get(&self.names_rev, id.0.as_bytes())? {
+                let (ns, name) =
+                    super::encoding::decode_name_key(&nk).map_err(PersistentStoreError::Decode)?;
+                let seq = match snap.get(&self.name_seqs, nk.as_ref())? {
+                    Some(v) => Some(decode_name_seq(v.as_ref())?),
+                    None => None,
+                };
+                names.push((ns, name, id, seq));
+            }
+        }
+        Ok(ShardBase {
+            shard_id,
+            last_applied,
+            compositions,
+            names,
+        })
+    }
+
+    fn install_shard_base(&self, base: ShardBase) -> Result<(), PersistentStoreError> {
+        let shard = base.shard_id;
+        let mut wb = self.db.batch();
+        // Drop the shard's current rows and their name bindings.
+        for entry in self.owner.prefix(shard.0.as_bytes()) {
+            let key = entry.key()?;
+            let id = comp_from_bytes(&key[16..])?;
+            wb.remove(&self.owner, key.to_vec());
+            wb.remove(&self.owner_rev, id.0.as_bytes().to_vec());
+            wb.remove(&self.comps, id.0.as_bytes().to_vec());
+            if let Some(nk) = self.names_rev.get(id.0.as_bytes())? {
+                wb.remove(&self.names, nk.to_vec());
+                wb.remove(&self.name_seqs, nk.to_vec());
+                wb.remove(&self.names_rev, id.0.as_bytes().to_vec());
+            }
+        }
+        let mut installed = std::collections::HashSet::new();
+        for comp in &base.compositions {
+            if let Some(prev) = self.owner_rev.get(comp.id.0.as_bytes())? {
+                if shard_from_bytes(&prev)? != shard {
+                    continue;
+                }
+            }
+            wb.insert(
+                &self.comps,
+                comp.id.0.as_bytes().to_vec(),
+                encode_composition(comp)?,
+            );
+            wb.insert(&self.owner, owner_key(shard, comp.id), Vec::new());
+            wb.insert(
+                &self.owner_rev,
+                comp.id.0.as_bytes().to_vec(),
+                shard.0.as_bytes().to_vec(),
+            );
+            installed.insert(comp.id);
+        }
+        for (ns, name, id, seq) in &base.names {
+            if !installed.contains(id) {
+                continue;
+            }
+            let nk = name_key(*ns, name);
+            if let Some(prev) = self.names.get(&nk)? {
+                if prev.as_ref() != id.0.as_bytes().as_slice() {
+                    wb.remove(&self.names_rev, prev.to_vec());
+                }
+            }
+            wb.insert(&self.names, nk.clone(), id.0.as_bytes().to_vec());
+            wb.insert(&self.names_rev, id.0.as_bytes().to_vec(), nk.clone());
+            match seq {
+                Some(s) => wb.insert(&self.name_seqs, nk, encode_name_seq(*s).to_vec()),
+                None => wb.remove(&self.name_seqs, nk),
+            }
+        }
+        wb.insert(
+            &self.meta,
+            meta_keys::last_applied_seq(shard),
+            base.last_applied.0.to_le_bytes().to_vec(),
+        );
+        wb.insert(
+            &self.meta,
+            meta_keys::stuck_state(shard),
+            encode_stuck_state(None),
+        );
+        wb.insert(&self.meta, meta_keys::halted(shard), vec![0u8]);
+        wb.commit()?;
+        self.db.persist(PersistMode::SyncAll)?;
+        Ok(())
+    }
+
     fn put_with_name(
         &self,
         comp: Composition,
@@ -827,6 +1007,20 @@ impl CompositionStorage for FjallStorage {
         batch.commit()?;
         self.persist_after_write()
     }
+}
+
+fn shard_from_bytes(b: &[u8]) -> Result<ShardId, PersistentStoreError> {
+    let arr: [u8; 16] = b
+        .try_into()
+        .map_err(|_| PersistentStoreError::Decode(format!("owner value has length {}", b.len())))?;
+    Ok(ShardId(uuid::Uuid::from_bytes(arr)))
+}
+
+fn comp_from_bytes(b: &[u8]) -> Result<CompositionId, PersistentStoreError> {
+    let arr: [u8; 16] = b.try_into().map_err(|_| {
+        PersistentStoreError::Decode(format!("composition id has length {}", b.len()))
+    })?;
+    Ok(CompositionId(uuid::Uuid::from_bytes(arr)))
 }
 
 #[cfg(test)]
@@ -1602,5 +1796,138 @@ mod tests {
         store.name_insert(ns, "k".into(), id2).unwrap();
         assert_eq!(store.name_lookup(ns, "k").unwrap(), Some(id2));
         assert_eq!(store.name_seq_lookup(ns, "k").unwrap(), None);
+    }
+
+    // ADR-040 §D6.2: per-shard attribution, export and atomic install.
+
+    fn hyd_batch(
+        shard: ShardId,
+        puts: Vec<Composition>,
+        names: Vec<(NamespaceId, String, CompositionId, Option<PerspectiveSeq>)>,
+        to: u64,
+    ) -> HydrationBatch {
+        let mut b = HydrationBatch::advance(shard, SequenceNumber(to));
+        b.puts = puts;
+        b.name_inserts = names;
+        b
+    }
+
+    #[test]
+    fn a_shard_base_holds_only_the_rows_that_shards_log_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FjallStorage::open(dir.path()).unwrap();
+        let (a, b) = (
+            ShardId(uuid::Uuid::from_u128(10)),
+            ShardId(uuid::Uuid::from_u128(11)),
+        );
+        let ns = NamespaceId(uuid::Uuid::from_u128(2));
+        let (c1, c2, c3) = (make_comp(1), make_comp(2), make_comp(3));
+        store
+            .apply_hydration_batch(hyd_batch(
+                a,
+                vec![c1.clone(), c2.clone()],
+                vec![(ns, "one".into(), c1.id, None)],
+                7,
+            ))
+            .unwrap();
+        store
+            .apply_hydration_batch(hyd_batch(b, vec![c3.clone()], Vec::new(), 4))
+            .unwrap();
+        // A row written directly (not by a hydrator) belongs to no shard.
+        store.put(make_comp(4)).unwrap();
+
+        let base = store.export_shard_base(a).unwrap();
+        assert_eq!(base.last_applied, SequenceNumber(7));
+        let mut ids: Vec<_> = base.compositions.iter().map(|c| c.id).collect();
+        ids.sort_by_key(|i| i.0);
+        assert_eq!(ids, vec![c1.id, c2.id]);
+        assert_eq!(base.names, vec![(ns, "one".to_string(), c1.id, None)]);
+
+        // A remove drops the attribution with the row.
+        let mut rm = HydrationBatch::advance(a, SequenceNumber(8));
+        rm.removes = vec![c2.id];
+        store.apply_hydration_batch(rm).unwrap();
+        let base = store.export_shard_base(a).unwrap();
+        assert_eq!(base.compositions.len(), 1);
+        assert_eq!(base.last_applied, SequenceNumber(8));
+    }
+
+    #[test]
+    fn installing_a_shard_base_replaces_that_shard_and_clears_its_halt() {
+        let donor_dir = tempfile::tempdir().unwrap();
+        let donor = FjallStorage::open(donor_dir.path()).unwrap();
+        let (a, b) = (
+            ShardId(uuid::Uuid::from_u128(10)),
+            ShardId(uuid::Uuid::from_u128(11)),
+        );
+        let ns = NamespaceId(uuid::Uuid::from_u128(2));
+        let (c1, c2) = (make_comp(1), make_comp(2));
+        donor
+            .apply_hydration_batch(hyd_batch(
+                a,
+                vec![c1.clone(), c2.clone()],
+                vec![(ns, "one".into(), c1.id, None)],
+                40,
+            ))
+            .unwrap();
+        let base = donor.export_shard_base(a).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = FjallStorage::open(dir.path()).unwrap();
+        // The receiver has a stale row of shard a, a row of shard b, and a
+        // halted shard a.
+        let stale = make_comp(9);
+        let other = make_comp(5);
+        store
+            .apply_hydration_batch(hyd_batch(a, vec![stale.clone()], Vec::new(), 3))
+            .unwrap();
+        store
+            .apply_hydration_batch(hyd_batch(b, vec![other.clone()], Vec::new(), 6))
+            .unwrap();
+        let mut halt = HydrationBatch::advance(a, SequenceNumber(3));
+        halt.halted = Some(true);
+        store.apply_hydration_batch(halt).unwrap();
+
+        store.install_shard_base(base).unwrap();
+        assert_eq!(store.last_applied_seq(a).unwrap(), SequenceNumber(40));
+        assert!(!store.halted(a).unwrap());
+        assert_eq!(store.get(c1.id).unwrap(), Some(c1.clone()));
+        assert_eq!(store.get(c2.id).unwrap(), Some(c2));
+        assert_eq!(store.name_lookup(ns, "one").unwrap(), Some(c1.id));
+        assert_eq!(
+            store.get(stale.id).unwrap(),
+            None,
+            "the shard's old rows are replaced"
+        );
+        assert_eq!(
+            store.get(other.id).unwrap(),
+            Some(other),
+            "another shard is untouched"
+        );
+        assert_eq!(store.last_applied_seq(b).unwrap(), SequenceNumber(6));
+
+        // It survives a reopen.
+        drop(store);
+        let store = FjallStorage::open(dir.path()).unwrap();
+        assert_eq!(store.last_applied_seq(a).unwrap(), SequenceNumber(40));
+        assert_eq!(store.export_shard_base(a).unwrap().compositions.len(), 2);
+    }
+
+    #[test]
+    fn a_store_without_the_attribution_layout_is_refused_at_open() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = FjallStorage::open(dir.path()).unwrap();
+            store.meta.remove(meta_keys::LAYOUT).unwrap();
+            store.db.persist(PersistMode::SyncAll).unwrap();
+        }
+        match FjallStorage::open(dir.path()) {
+            Err(PersistentStoreError::LayoutTooOld {
+                found: 1,
+                required: STORE_LAYOUT,
+            }) => {}
+            Err(e) => panic!("wrong error: {e}"),
+            Ok(_) => panic!("a layout-1 store was opened"),
+        }
     }
 }

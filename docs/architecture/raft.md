@@ -210,8 +210,11 @@ Replicated command sets:
 | Audit | `AppendEvent`, `AppendEventAt` — the state machine exists but the server does not run it; the audit log is in memory |
 
 A shard-log snapshot does not carry the shard's range, state or config,
-nor its chunk rows (#373). The hydrator's halt clears only by wiping
-the node's composition store; there is no per-shard clear.
+nor its chunk rows (#373). A hydrator that halts on a pruned log pulls
+the shard base from another voter over the Raft aux channel and clears
+its halt with the install (ADR-040 §D6.2, rev 6). A halt for any other
+reason still clears only by wiping the node's composition store; there
+is no per-shard operator clear.
 
 ---
 

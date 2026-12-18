@@ -1,6 +1,15 @@
 # A node joining a shard whose deltas have been pruned halts permanently — the composition store is the post-prune record, and there is no way to obtain one
 
-**Status** (triaged 2026-12-15 against `specs/theorem.md`, from this file's own text; not re-verified against code): **open** — §5 records the spec-level resolution (`theorem.md` §7 G1, G2); the construction is now decided (ADR-040 rev 3 §D6.2, Phase 23e, `theorem.md` G39e), and nothing is owed on the spec side. It is unbuilt, and shipped pruning violates `I-L4` as amended. What remains is implementer work. Clauses: (T), (D), (R).
+**Status** (2026-12-18): **resolved in code for the reachable case.**
+ADR-040 §D6.2 is built (rev 6; Phase 28b). A node that lost its
+composition store after pruning pulls the shard base from another voter
+and resumes. This is witnessed by the scenario "A node that lost its
+composition store after pruning rebuilds it from the shard base" in
+`multi-node-raft.feature`, tagged `@lemma:I-L4`. A node *joining* a
+pruned shard is still refused at membership (`guard_replica_add`), and no
+production path adds one.
+
+Earlier status, 2026-12-15: **open** — §5 records the spec-level resolution (`theorem.md` §7 G1, G2); the construction is now decided (ADR-040 rev 3 §D6.2, Phase 23e, `theorem.md` G39e), and nothing is owed on the spec side. It is unbuilt, and shipped pruning violates `I-L4` as amended. What remains is implementer work. Clauses: (T), (D), (R).
 
 **Date:** 2026-12-14
 **HEAD:** `5ee3a0b3` (`docs/write-envelope-and-fs-escalation`)

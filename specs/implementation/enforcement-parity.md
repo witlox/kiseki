@@ -6193,7 +6193,7 @@ Exit: I-Auth1 and the (A) rows at least WIRED, each with a
 
 26 (steps 1–5 first) → 28a → 29 step 1 → 27 → 29 step 2 → 28b. The owed
 decisions are collected here so the owner can answer them together:
-D26a–f, D27a–d, D28a–e, D29a–f.
+D26a–f, D27a–d, D28a–f, D29a–f.
 
 ### Phase 26 step 1: shred-compliance kernel fixed (2026-12-17)
 
@@ -6547,3 +6547,78 @@ either D27a option.
   - **I-NG23.** The lease events' shape waits on I-NG7's, and so on D29b.
   - Step 2 stops here. The remaining (A) classes each need something
     built first, or an owed decision (D29a, D29b).
+
+### Phase 28b: §D6.2 base transfer, build opened (2026-12-18)
+
+The owner asked to land §D6.2 and continue; that also settles D28c (build
+it, no interim). D1 (hydrator pull) and D4 (wipe and refuse) were decided
+2026-12-16. Construction, decided by the implementer:
+
+- **Attribution.** A new keyspace records which log shard's hydrator last
+  wrote each composition row and each name binding, written inside
+  `apply_hydration_batch` from `batch.shard_id`. `Composition.shard_id` is
+  the namespace's shard, so it cannot serve.
+- **Layout (D4).** A store with a schema stamp but no layout stamp is the
+  old layout and is refused at open; a fresh store is stamped.
+- **Export.** The donor serves `(κ_p, p)` from one fjall snapshot across
+  every page: rows attributed to the shard plus `p` = its
+  `last_applied_seq`, read from the same snapshot. Records travel as the
+  store's own encoded bytes, so wrapped secrets stay opaque. A donor whose
+  hydrator for the shard is halted refuses.
+- **Install.** The receiver collects every page, then one atomic batch
+  replaces the shard's rows, sets `last_applied_seq = p`, and clears halt
+  and stuck state. It installs only if `p + 1 >= earliest_visible_seq`
+  (the bundle closes the gap) and `p` exceeds its own position (never
+  regress). Rows attributed to another shard are not overwritten.
+- **Channel.** A new aux tag on the Raft transport carries opaque bytes;
+  `kiseki-log` routes it to a source the runtime registers, since it
+  cannot name composition types.
+- **Trigger.** A halted hydrator with a fetcher tries each peer voter,
+  throttled; it stays halted (and the node answers 503, I-CP5b) until an
+  install succeeds.
+- Known limit: the receiver holds the bundle in memory until the install.
+- **Landed on the branch (2026-12-18).**
+  - **Steps 1–3 of 28b.**
+    - D28c is settled by building §D6.2: no interim.
+    - ADR-040 is amended as rev 6. The install is atomic with the
+      hydrator's `last_applied_seq`, D1's pull is recorded, and §D6.3's
+      "compaction is off" premise is marked superseded.
+    - §D6.2 is built as recorded above.
+  - **Found during the build.** `earliest_visible_seq` answered 0 for a
+    fully pruned log ("no compaction"). A wiped node at position 0 would
+    therefore never have halted, so it would never have pulled. It now
+    answers `min(B, tip + 1)`.
+  - **I-L4: UNBUILT → WIRED.** Gate: 25 UNBUILT, 11 WIRED, 9 ENFORCED.
+  - **Escalation.** The 2026-12-14 pruned-shard escalation is resolved
+    for the reachable case.
+  - **Checks.**
+    - The scenario was red before the build and is green after it.
+    - Unit tests cover attribution, install, refusal, paging and
+      routing.
+    - A mutant reverting the `earliest_visible_seq` fix **survived** the
+      scenario, whose prune keeps one delta. That case has a unit test
+      only.
+    - `make` passed (2835 + 124).
+    - Tier 2 has not run yet.
+  - **Not done in this step.**
+    - The pull uses plaintext transport, as the watermark gather does,
+      and does not follow Raft mTLS. Under Raft TLS both would fail
+      closed: no prune, so no pull is needed.
+    - #372: a shard that cannot restart after an openraft purge.
+    - #220 and #241: the snapshot does not carry chunk state.
+    - The 28b remainder: #338 split atomicity, #342 the membership
+      adapter, and #338 merge.
+  - Also found: two old kiseki store trees under `~/.config/gh/kiseki`
+    and `~/.config/gcloud/kiseki` (2026-06-03, 574 MB). The tier
+    resolver can place stores on any mount in the device inventory.
+    Reported to the owner, not deleted.
+- **Owed: D28f, split ordering and rollback (28b step 4, #338).** I-L17
+  needs the map change and the new shard's creation to be one atomic
+  update. They live in two Raft groups: the control plane and the shard
+  log. The split escalation records ordering and rollback as "still
+  undecided under any option", and no ADR settles them. Step 4 waits on
+  D28f.
+- **#342 (step 5) is unblocked by §D6.2.** `guard_replica_add` refuses to
+  add a replica once history is pruned, because the joiner could not
+  obtain the base. A joiner's hydrator now halts on the gap and pulls the
+  base. Lifting the guard is part of #342's membership-adapter build.

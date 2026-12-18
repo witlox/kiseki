@@ -3262,10 +3262,39 @@ pub async fn run_main(
         // leader's supervisor gathers all voters' reports and proposes
         // `min` as the replicated `hydrator` watermark, so delta-log
         // pruning can never outrun the slowest node.
-        let registry = Arc::new(
+        let mut registry =
             kiseki_composition::HydratorRegistry::new(hyd_compositions, hyd_log, Some(hyd_metrics))
-                .with_codec(Arc::clone(&delta_codec)),
-        );
+                .with_codec(Arc::clone(&delta_codec));
+        // ADR-040 §D6.2 (#370): this node serves its shard bases to peers,
+        // and a hydrator that halts on a pruned log pulls one from the
+        // shard's other voters over the Raft aux channel, as the watermark
+        // gather does (plaintext, like that gather).
+        if let Some(ref shard_store) = raft_shard_store_for_admin {
+            let export = Arc::new(kiseki_composition::base_transfer::BaseExportService::new(
+                gw.compositions_handle(),
+            ));
+            shard_store.set_shard_base_source(Arc::new(move |shard, req| {
+                let export = Arc::clone(&export);
+                Box::pin(async move { export.serve(shard, &req) })
+            }));
+            let call: kiseki_composition::base_transfer::PageCallFn =
+                Arc::new(|addr: String, shard, req| {
+                    Box::pin(async move {
+                        kiseki_log::intent_sync::fetch_shard_base_page(&addr, shard, None, req)
+                            .await
+                    })
+                });
+            let peers_of = Arc::clone(shard_store);
+            registry = registry.with_base_fetch(Arc::new(move |shard| {
+                let call = Arc::clone(&call);
+                let peers = peers_of.shard_peer_addrs(shard);
+                Box::pin(async move {
+                    let peers = peers.map_err(|e| e.to_string())?;
+                    kiseki_composition::base_transfer::pull_shard_base(shard, &peers, &call).await
+                })
+            }));
+        }
+        let registry = Arc::new(registry);
         // Collect the shard set FIRST, hydrate nothing yet. The boot
         // rebuild below must finish before any background poll loop
         // starts: two hydrators on one shard share the backend's

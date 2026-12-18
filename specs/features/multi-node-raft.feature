@@ -495,6 +495,21 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And the second follower's hydrator is resumed
     Then the second follower serves every object written while it was paused, without a stalled hydrator
 
+  # I-L4's last conjunct and theorem.md C5 (ADR-040 §D6.2, GH #370): the
+  # boundary may advance only while the shard base is obtainable by any
+  # replica, so a node that loses its composition store after the log was
+  # pruned past what it held rebuilds it from a pulled shard base; replay
+  # cannot, because the deltas are gone. The last step makes the scenario
+  # non-vacuous: if nothing was pruned, the node would rebuild by replay
+  # and install no base. Own cluster: it destroys a node's store.
+  @integration @multi-node @cross-node @lemma:I-L4
+  Scenario: A node that lost its composition store after pruning rebuilds it from the shard base (I-L4, ADR-040 §D6.2)
+    Given a 3-node kiseki cluster of its own for shard base transfer
+    When a client writes 5 objects via the leader and the watermark rounds run
+    And one follower loses its composition store and restarts
+    Then that follower serves every object, without a stalled hydrator
+    And that follower installed a shard base
+
   # Promoted to @integration. Now reproducible: `write_chunk`
   # early-exits on `min_acks` (the slow peer's PutFragment is
   # still in flight when PUT returns success), so a follower can

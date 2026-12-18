@@ -24,6 +24,20 @@ pub enum PersistentStoreError {
         supported: u8,
     },
 
+    /// The store predates per-shard row attribution (ADR-040 §D6.2,
+    /// layout 2), so it cannot export or install a shard base. Refused at
+    /// open: the operator wipes it and the node rebuilds (D4, the #332
+    /// no-migration rule).
+    #[error(
+        "persistent store layout {found} is older than {required}; wipe the composition store"
+    )]
+    LayoutTooOld {
+        /// The layout stamp read from disk (1 when absent).
+        found: u8,
+        /// The layout this binary requires.
+        required: u8,
+    },
+
     /// Postcard decode failure — payload bytes don't match the
     /// declared schema's struct shape.
     #[error("persistent store decode: {0}")]
@@ -62,6 +76,7 @@ impl PersistentStoreError {
         match self {
             Self::Io(_) => "io",
             Self::SchemaTooNew { .. } => "schema_too_new",
+            Self::LayoutTooOld { .. } => "layout_too_old",
             Self::Decode(_) => "decode",
             Self::Composition(_) => "composition",
             Self::Commit(_) => "commit",

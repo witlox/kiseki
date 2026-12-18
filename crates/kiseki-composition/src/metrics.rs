@@ -94,6 +94,8 @@ pub struct CompositionMetrics {
     /// Backend `commit()` / `persist()` failures (out-of-space,
     /// fsync error, etc.).
     pub store_commit_errors_total: IntCounter,
+    /// ADR-040 §D6.2: shard bases installed after a halt on a pruned log.
+    pub hydrator_base_installs_total: IntCounter,
     /// Total successful backend commits driven by the runtime's
     /// periodic flusher and hydrator. Useful as a denominator for
     /// commit-error rate alarms.
@@ -163,6 +165,12 @@ impl CompositionMetrics {
         )?;
         registry.register(Box::new(store_commit_errors_total.clone()))?;
 
+        let hydrator_base_installs_total = IntCounter::new(
+            "kiseki_composition_hydrator_base_installs_total",
+            "Shard bases installed by a hydrator that halted on a pruned log (ADR-040 §D6.2).",
+        )?;
+        registry.register(Box::new(hydrator_base_installs_total.clone()))?;
+
         let store_commits_total = IntCounter::new(
             "kiseki_composition_store_commits_total",
             "Total successful composition-store commits (periodic flusher + hydrator).",
@@ -187,6 +195,7 @@ impl CompositionMetrics {
             hydrator_stalled,
             stalled_shards: std::sync::Arc::default(),
             store_commit_errors_total,
+            hydrator_base_installs_total,
             store_commits_total,
             decode_errors_total,
         })

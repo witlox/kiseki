@@ -1097,10 +1097,21 @@ impl OpenRaftLogStore {
     /// has GC'd entries below the returned value.
     pub async fn earliest_visible_seq(&self) -> SequenceNumber {
         let inner = self.state.lock().await;
-        inner
-            .deltas
-            .first()
-            .map_or(SequenceNumber(0), |d| d.header.sequence)
+        if let Some(d) = inner.deltas.first() {
+            return d.header.sequence;
+        }
+        // No delta left. If pruning ran, every sequence below the GC
+        // boundary `B` is gone, and nothing above the tip exists yet, so
+        // the lowest sequence that can still appear is `min(B, tip + 1)`.
+        // A reader at `from` below that wants a delta that existed (it is
+        // at most the tip) and was pruned (it is below `B`): positive
+        // evidence of a gap (ADR-040 §D6.3), not the tip proxy #87
+        // retired. Returning 0 here instead hid a fully pruned log from a
+        // replica that lost its composition store (§D6.2, #370).
+        match inner.watermarks.gc_boundary() {
+            Some(b) if b.0 > 1 => SequenceNumber(b.0.min(inner.tip.saturating_add(1))),
+            _ => SequenceNumber(0),
+        }
     }
 
     /// The shard's consumer GC boundary (I-L4): deltas with

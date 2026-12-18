@@ -164,6 +164,9 @@ pub struct RaftShardStore {
     /// Shared (`Arc`) so `create_shard` can hand a clone to the
     /// per-shard dispatcher closure and supervisor task.
     consumer_positions: SharedConsumerPositions,
+    /// ADR-040 §D6.2: serves shard-base pages to peers. Set by the runtime
+    /// once the composition store exists; until then the tag is refused.
+    shard_base_source: crate::intent_sync::SharedShardBaseSource,
 }
 
 /// P3 / I-L4: the node-local `(shard, consumer) → position` report map.
@@ -257,6 +260,7 @@ impl RaftShardStore {
             transport_metrics: Mutex::new(None),
             intent_fan_coalescers: Mutex::new(HashMap::new()),
             consumer_positions: Arc::new(Mutex::new(HashMap::new())),
+            shard_base_source: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -400,6 +404,27 @@ impl RaftShardStore {
         read_local_positions(&self.consumer_positions, shard_id)
     }
 
+    /// ADR-040 §D6.2: register the source that serves this node's shard
+    /// bases to peers. First call wins; later calls are ignored.
+    pub fn set_shard_base_source(&self, source: crate::intent_sync::ShardBaseSourceFn) {
+        let _ = self.shard_base_source.set(source);
+    }
+
+    /// ADR-040 §D6.2: transport addresses of `shard_id`'s other voters,
+    /// the peers a replica may pull the shard base from.
+    ///
+    /// # Errors
+    /// The shard is not hosted here.
+    pub fn shard_peer_addrs(&self, shard_id: ShardId) -> Result<Vec<String>, LogError> {
+        let store = self.get_shard(shard_id)?;
+        Ok(store
+            .voter_ids()
+            .into_iter()
+            .filter(|v| *v != self.node_id)
+            .filter_map(|v| self.peers.get(&v).cloned())
+            .collect())
+    }
+
     /// The `consumer_positions` aux-dispatcher source for `shard_id`
     /// (P3): a closure over the shared node-local report map, re-read
     /// per request.
@@ -429,7 +454,12 @@ impl RaftShardStore {
         reg.register_shard(shard_id, store.raft_handle());
         reg.register_aux(
             shard_id,
-            build_shard_aux_dispatcher(Arc::clone(intent_store), self.positions_fn_for(shard_id)),
+            build_shard_aux_dispatcher(
+                Arc::clone(intent_store),
+                self.positions_fn_for(shard_id),
+                shard_id,
+                Arc::clone(&self.shard_base_source),
+            ),
         );
         tracing::info!(shard_id = %shard_id.0, "shard registered with Raft RPC listener");
     }
