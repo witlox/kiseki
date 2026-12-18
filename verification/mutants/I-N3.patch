@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -3273,7 +3273,7 @@ pub async fn run_main(
+         if let Some(ref shard_store) = raft_shard_store_for_admin {
+             // #342 (ADR-035 §3): every node drives the drain steps for the
+             // shards it leads, from the control plane's draining set.
+-            crate::drain_driver::spawn(Arc::clone(shard_store));
++            let _ = Arc::clone(shard_store);
+             let export = Arc::new(kiseki_composition::base_transfer::BaseExportService::new(
+                 gw.compositions_handle(),
+             ));
