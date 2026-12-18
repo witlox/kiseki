@@ -138,9 +138,11 @@ pub async fn prepare_merge<L: LogOps + ?Sized>(
         });
     }
 
-    // Mark both as Merging.
-    log.set_maintenance(shard_a, true).await?; // Will be overridden by set_shard_state
-    log.set_maintenance(shard_b, true).await?;
+    // The caller marks both Merging; `LogOps` has no state setter. This
+    // used `set_maintenance(true)`, relying on a later state write to
+    // overwrite it, but maintenance blocks writes and a merge must not
+    // (I-O1, ADR-034). With maintenance an overlay (#374 item 5) the
+    // overwrite no longer happens, so the call is gone.
 
     // Create merged shard with combined range.
     let merged_id = ShardId(uuid::Uuid::new_v4());

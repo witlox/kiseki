@@ -27,6 +27,21 @@ struct MemShard {
     watermarks: ConsumerWatermarks,
     /// Lowest sequence still stored (deltas below this were GC'd).
     gc_floor: SequenceNumber,
+    /// W4 maintenance, an overlay on the lifecycle state as in the Raft
+    /// store (#374 item 5): clearing it restores the lifecycle state
+    /// rather than forcing Healthy.
+    maintenance: bool,
+}
+
+impl MemShard {
+    /// The state a caller sees: Maintenance over the lifecycle state.
+    fn reported_state(&self) -> ShardState {
+        if self.maintenance {
+            ShardState::Maintenance
+        } else {
+            self.info.state
+        }
+    }
 }
 
 /// In-memory store managing multiple shards.
@@ -145,6 +160,7 @@ impl MemShardStore {
             deltas: Vec::new(),
             watermarks: ConsumerWatermarks::new(),
             gc_floor: SequenceNumber(0),
+            maintenance: false,
         });
     }
 
@@ -247,7 +263,7 @@ impl MemShardStore {
         let shard = shards
             .get_mut(&shard_id)
             .ok_or(LogError::ShardNotFound(shard_id))?;
-        shard.info.state.admit_split(shard_id)?;
+        shard.reported_state().admit_split(shard_id)?;
 
         // I-L6 split point. Previously computed per byte
         // (`start[i]/2 + end[i]/2`), which drops the carry between bytes:
@@ -331,6 +347,7 @@ impl MemShardStore {
                 deltas: new_deltas,
                 watermarks: ConsumerWatermarks::new(),
                 gc_floor: SequenceNumber(0),
+                maintenance: false,
             },
         );
 
@@ -364,7 +381,7 @@ impl LogOps for MemShardStore {
             .get_mut(&req.shard_id)
             .ok_or(LogError::ShardNotFound(req.shard_id))?;
 
-        match shard.info.state {
+        match shard.reported_state() {
             ShardState::Maintenance | ShardState::Retiring => {
                 return Err(LogError::MaintenanceMode(req.shard_id));
             }
@@ -478,7 +495,10 @@ impl LogOps for MemShardStore {
         let shards = self.shards.lock().lock_or_die("store.shards");
         shards
             .get(&shard_id)
-            .map(|s| s.info.clone())
+            .map(|s| ShardInfo {
+                state: s.reported_state(),
+                ..s.info.clone()
+            })
             .ok_or(LogError::ShardNotFound(shard_id))
     }
 
@@ -487,11 +507,7 @@ impl LogOps for MemShardStore {
         let shard = shards
             .get_mut(&shard_id)
             .ok_or(LogError::ShardNotFound(shard_id))?;
-        shard.info.state = if enabled {
-            ShardState::Maintenance
-        } else {
-            ShardState::Healthy
-        };
+        shard.maintenance = enabled;
         Ok(())
     }
 
@@ -737,6 +753,39 @@ mod tests {
         store.set_shard_state(shard_id, ShardState::Healthy);
         let r = store.split_shard(shard_id, ShardId(uuid::Uuid::from_u128(4)), NodeId(1));
         assert!(r.is_ok(), "a Healthy shard splits: {r:?}");
+    }
+
+    /// #374 item 5: clearing maintenance restores the lifecycle state.
+    /// Before, `set_maintenance(false)` forced Healthy, so a Retiring
+    /// shard accepted writes again.
+    #[tokio::test]
+    async fn clearing_maintenance_keeps_the_lifecycle_state_374() {
+        let store = MemShardStore::new();
+        let id = ShardId(uuid::Uuid::from_u128(1));
+        store.create_shard(
+            id,
+            OrgId(uuid::Uuid::from_u128(100)),
+            NodeId(1),
+            ShardConfig::default(),
+        );
+        store
+            .shards
+            .lock()
+            .lock_or_die("test")
+            .get_mut(&id)
+            .unwrap()
+            .info
+            .state = ShardState::Retiring;
+        store.set_maintenance(id, true).await.unwrap();
+        assert_eq!(
+            store.shard_health(id).await.unwrap().state,
+            ShardState::Maintenance
+        );
+        store.set_maintenance(id, false).await.unwrap();
+        assert_eq!(
+            store.shard_health(id).await.unwrap().state,
+            ShardState::Retiring
+        );
     }
 
     // --- log.feature @unit: "Maintenance mode rejects writes" ---

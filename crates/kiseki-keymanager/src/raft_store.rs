@@ -159,8 +159,11 @@ impl StateMachine {
                 });
             }
             KeyCommand::RotateToEpoch { epoch } => {
-                for entry in &mut self.epochs {
-                    entry.is_current = entry.key.epoch == KeyEpoch(*epoch);
+                // #373 item 5: an unknown epoch changes nothing.
+                if self.epochs.iter().any(|e| e.key.epoch == KeyEpoch(*epoch)) {
+                    for entry in &mut self.epochs {
+                        entry.is_current = entry.key.epoch == KeyEpoch(*epoch);
+                    }
                 }
             }
             KeyCommand::MarkMigrationComplete { epoch } => {

@@ -6193,7 +6193,7 @@ Exit: I-Auth1 and the (A) rows at least WIRED, each with a
 
 26 (steps 1–5 first) → 28a → 29 step 1 → 27 → 29 step 2 → 28b. The owed
 decisions are collected here so the owner can answer them together:
-D26a–f, D27a–d, D28a–g, D29a–f. Decided so far: D28a, D28c and D28g (2026-12-16 to 2026-12-18).
+D26a–f, D27a–d, D28a–j, D29a–f. Decided so far: D28a, D28c and D28g (2026-12-16 to 2026-12-18).
 
 ### Phase 26 step 1: shred-compliance kernel fixed (2026-12-17)
 
@@ -6868,3 +6868,174 @@ Settled by ADR-035 and D28g stage 1; nothing owed.
   wrote no node logs (`KISEKI_HARNESS_LOG_DIR` unset), so where they
   stall is not known. This waits on building Eviction (I-N1, ADR-035
   phase 3).
+
+### Phase 28a: #373 item 3, control-plane apply is deterministic (2026-12-18)
+
+- **Was:** the control state machine set `inventory_change_ms` and
+  `policy_change_ms` from the apply-time wall clock, so replicas held
+  different catalogs.
+- **Now:** the clocks come from the replicated entry, as item 1 did for
+  the log.
+  - `inventory_change_ms` is the max of its current value and the
+    inventory's `refreshed_ms`, which the proposer stamps.
+  - `SetPlacementPolicy` and `SetWorkloadParams` gain `at_ms`
+    (`#[serde(default)]`, so old entries read as 0), and apply takes the
+    max of the current value and `at_ms`.
+  - No production code proposes either command today, so no caller
+    stamps `at_ms` yet; the next one must.
+- **Checks:** `replicas_applying_the_same_entries_later_agree_373`
+  applies the same entries to two replicas 5 ms apart and requires equal
+  catalogs. With the apply-time clock put back it fails.
+- **Seen, not fixed:** I-DI6's idempotency check compares the whole
+  inventory, `refreshed_ms` included, so a periodic refresh of an
+  unchanged inventory counts as a change.
+- #373 items 1–4 are now fixed. Item 5 (latent) is still open.
+
+### Phase 28a: #374 item 5, one Maintenance semantics (2026-12-18)
+
+- **Was:** the Raft store kept maintenance as a flag over the lifecycle
+  state. The mem and persistent stores overwrote the state, so
+  `set_maintenance(false)` forced Healthy and clobbered Splitting,
+  Merging or Retiring.
+- **Now:** the mem store (the persistent store delegates to it) keeps the
+  same flag. Health, the append check and the split admission read
+  Maintenance over the lifecycle state, and clearing the flag restores
+  that state.
+- **Found by the change:** `merge::prepare_merge` called
+  `set_maintenance(true)` to stand in for "mark Merging", relying on the
+  overwrite. But maintenance refuses writes, and a merge must not
+  (I-O1, ADR-034). Its only caller is a BDD step that sets Merging itself
+  right after. The call is removed. Production merges are still refused
+  (#338).
+- **Checks:** `clearing_maintenance_keeps_the_lifecycle_state_374`.
+  The `log.feature` merge scenario failed with the overlay alone
+  (Maintenance where Retiring was expected), which is how
+  `prepare_merge` was found.
+
+### Phase 28a: #374 item 7; D28h owed (2026-12-18)
+
+- **`cancel_drain`, fixed.** I-N7 allows cancellation only "while the
+  node is in `Draining`". The orchestrator accepted any state that may
+  move to Active, so cancelling a Degraded or Failed node made it Active.
+  It now refuses with `InvalidTransition` unless the node is Draining.
+  - Test: `cancel_drain_refuses_a_node_that_is_not_draining`. Red with
+    the old check.
+  - The orchestrator is still not on the production drain path, which
+    goes through `SetNodeDraining` (#342). That path's cancel replicates
+    `draining = false` and has no node-state machine yet (I-N1 Evicted is
+    unbuilt), so the same rule has nothing to apply to there.
+- **Federation `register`, not changed. Owed D28h.** `register` upserts a
+  peer as Active, so it brings back a `Deregistered` one. No spec line
+  says deregistration is terminal: no invariant, ADR or feature mentions
+  it. `register` also has a production caller
+  (`kiseki-control/src/grpc/control_service.rs:472`), where
+  re-registering may be intended. D28h: is `Deregistered` terminal (as
+  I-N1 makes `Evicted` for nodes), or may a peer re-register?
+- #374 is open only for D28h.
+
+### Phase 28a: #373 item 5 (2026-12-18)
+
+- **`RotateToEpoch` to an unknown epoch** cleared `is_current` on every
+  epoch, leaving none current. Both apply sites (`raft/state_machine.rs`
+  and `raft_store.rs`) now change nothing for an unknown epoch. The state
+  machine answers `RotationRefused { current }`.
+  - Test: `rotate_to_an_unknown_epoch_keeps_the_current_one`. Red with
+    the guard disabled.
+- **The audit state machine's snapshot** failed to build whenever it held
+  a tenant shard. The issue guessed this; the run confirmed it:
+  serde_json refused `ShardKey::Tenant` as a map key ("key must be a
+  string"). The shards are now serialized as `(key, shard)` pairs.
+  - Test: `a_snapshot_with_a_tenant_shard_round_trips_373`. It failed
+    with that error before the change.
+  - A snapshot in the old map form would no longer parse. None can exist
+    with a tenant shard, and the audit state machine has no production
+    caller (the server's audit log is in memory, D29a).
+- #373 is now fully fixed and can close once this merges.
+
+### #220's frame-cap half: D28i owed (2026-12-18)
+
+- **What holds today (read from the code).** `build_snapshot` returns a
+  snapshot over the frame cap. It increments
+  `kiseki_log_snapshot_over_rpc_cap_total`, and the peer's transport then
+  rejects the frame. Any shard whose image exceeds ~128 MiB (for example
+  ~30,000 inline 4 KiB objects) cannot reach a learner or a restarted
+  follower by snapshot.
+- **Two layers together leave no admissible behaviour.**
+  - ADR-041 F-M3 says the builder caps its output at
+    `MAX_RAFT_RPC_SIZE - WIRE_FRAME_OVERHEAD_RESERVED`. The code returns
+    the snapshot anyway, which is a recorded ist deviation.
+  - ADR-030 / I-SF5 say snapshots include inline content.
+  - Neither says what happens when the content exceeds the cap.
+- **D28i (architect), owed:**
+  - (a) stream the snapshot in chunks over the multiplexed transport
+    (an ADR-041 amendment); or
+  - (b) leave inline payloads out of the image, so a follower fetches
+    them from peers, as §D6.2 does for bases (an ADR-030 / I-SF5
+    amendment); or
+  - (c) raise the cap per deployment (`KISEKI_RAFT_MAX_RPC_BYTES`
+    exists) as a recorded stopgap only.
+  - D28g's learners make this more pressing: every new learner of an
+    inline-heavy shard needs a snapshot.
+- #220 stays open on D28i. Its chunk-state half was fixed by #389.
+
+### Correction: the §D6.2 base pull is not plaintext (2026-12-18)
+
+- The Phase 28b §D6.2 record says the pull "uses plaintext transport…
+  and does not follow Raft mTLS". **That was wrong when written.**
+  Since `41bb343d` (#339, 2026-12-16) the server installs one Raft TLS
+  config (`install_cluster_tls`), and every Raft client, listener and aux
+  call given `None` uses it. `fetch_shard_base_page` goes through
+  `rpc_call_aux` → `get_or_create_aux_mux_pool`, which applies that
+  fallback (`kiseki-raft/src/tcp_transport.rs:1251`). The watermark
+  gather and the intent fan take the same path.
+- **Evidence:** a code read, plus #339's scenario that the Raft listener
+  refuses a non-fabric certificate and a plaintext peer. No test drives
+  an aux call against a TLS listener specifically.
+- The stale comment at `raft_shard_store.rs` (`intent_gatherer`) that
+  said the opposite is corrected. The "plaintext base pull" item is
+  removed from the open list.
+
+### #274, the intent-sync transport test race (2026-12-18)
+
+- **Mechanism, as the issue gives it.** `find_ports` frees a port before
+  the node binds it. A parallel test binary can take the port, and the
+  connect probe accepted the stranger. Every kiseki-log test binary used
+  the same shard id, so the stranger answered an empty, successful
+  gather.
+- **Fix (tests only):**
+  - `test_shard()` is random per test process.
+  - `spawn_node` picks its own port and keeps it only if the listener
+    answers a gather for this process's shard. Otherwise it drops the
+    node and tries a new port, up to 5 times.
+  - A stranger on the "dead" address is skipped the same way.
+- **Checks:** `a_foreign_listener_is_not_taken_for_ours_274` puts a node
+  hosting a different shard on a port. A plain connect succeeds there,
+  which is what the old probe accepted; the new probe refuses it. All 4
+  tests in the file pass.
+
+### #216 re-read: D28j owed, one bug to confirm (2026-12-18)
+
+- **This is how the stray `~/.config/gh/kiseki` and
+  `~/.config/gcloud/kiseki` stores (deleted 2026-12-18) got there.** In a
+  sandbox the only writable mounts are binds of directories such as
+  `~/.config/gcloud`. Discovery keeps them: it drops read-only mounts,
+  non-`/dev` sources and bind-mounted *files*, but not bind-mounted
+  *directories*. ADR-049 D1 step 2 includes untagged mounts "so
+  auto-policies can use them", so the default policy chose them. That is
+  ADR-049 as written, not a code defect.
+- **Co-hosted nodes collide:** every node resolves
+  `<mount>/kiseki/<tier>`, which is ADR-049's own layout (line 1306).
+  Making the path node-unique, or preferring the data dir when a mount
+  is shared, amends ADR-049. **D28j (architect), owed.** It affects
+  dev and test only: one node per host in deployment.
+- **Capacity double count: confirmed and fixed.** The capacity sums add
+  every inventory entry, and a filesystem seen under two mount points
+  was listed twice. `one_device_under_two_mount_points_is_counted_once_216`
+  failed: one 947 GB filesystem counted as 1.9 TB, inflating the budgets
+  I-DI8 and I-DI9 check. Discovery now keeps one mount per filesystem
+  (`st_dev`): an operator-tagged mount if any, else the shortest path.
+  ADR-049 D1 inventories devices, so no amendment is needed.
+  - Not changed: ADR-049 D1 step 3's data-dir fallback is always added,
+    so it is counted again when the data dir sits on a discovered mount.
+    That is the ADR's own shape (the code notes an earlier dedup attempt
+    broke CI), and it goes with D28j.

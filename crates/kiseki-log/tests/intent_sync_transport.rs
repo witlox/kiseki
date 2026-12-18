@@ -43,8 +43,12 @@ use kiseki_log::shard_committer::PeerIntentGatherer;
 use kiseki_log::traits::{AppendChunkAndDeltaRequest, AppendDeltaRequest};
 use kiseki_log::RaftShardStore;
 
+/// A shard id unique to this test process (#274). A node started by another
+/// test binary never hosts it, so a listener that took one of our ports
+/// answers "unknown shard" instead of an empty, successful gather.
 fn test_shard() -> ShardId {
-    ShardId(uuid::Uuid::from_u128(0x0475_b001_u128))
+    static ID: std::sync::OnceLock<ShardId> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| ShardId(uuid::Uuid::new_v4()))
 }
 
 fn test_tenant() -> OrgId {
@@ -148,41 +152,54 @@ fn assert_append_eq(a: &AppendChunkAndDeltaRequest, b: &AppendChunkAndDeltaReque
 /// so membership initializes immediately (no election wait); the cross-node
 /// wire path under test is the listener + aux dispatcher, exercised by driving
 /// the gatherer from a SEPARATE node A.
-fn spawn_node(node_id: u64, addr: &str) -> RaftShardStore {
-    let mut peers = BTreeMap::new();
-    peers.insert(node_id, addr.to_string());
-    let store = RaftShardStore::new(node_id, peers, None);
-    store.create_shard(
-        test_shard(),
-        test_tenant(),
-        NodeId(node_id),
-        ShardConfig::default(),
-        Some(addr),
-    );
-    // The Raft RPC listener lazy-inits on the store's Raft runtime —
-    // under parallel suite load that spawn can lag past the test's
-    // first gather, which then sees connection-refused and returns a
-    // PARTIAL result (the `two_peers_keyed_distinctly` flake: local
-    // 2026-06-10 + CI main-push post-#233). Block until the listener
-    // actually accepts before handing the node to the test.
-    wait_listening(addr);
-    store
-}
-
-/// Probe-connect until `addr` accepts (10 ms backoff, 5 s cap). A
-/// successful connect is dropped immediately — the listener treats a
-/// zero-byte connection as a benign disconnect.
-fn wait_listening(addr: &str) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        match std::net::TcpStream::connect(addr) {
-            Ok(_) => return,
-            Err(_) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(e) => panic!("listener at {addr} never came up: {e}"),
+/// Start a node on a free port and return it with its address.
+///
+/// `find_ports` frees the port before the node binds it, so a parallel test
+/// binary can take it first (#274). A plain connect probe cannot tell the
+/// two apart. This probe asks the listener for our own shard's intents,
+/// which only our node can answer; on a stolen port the node is dropped
+/// and a new port tried.
+fn spawn_node(node_id: u64) -> (RaftShardStore, String) {
+    for _ in 0..5 {
+        let addr = format!("127.0.0.1:{}", find_ports(1)[0]);
+        let mut peers = BTreeMap::new();
+        peers.insert(node_id, addr.clone());
+        let store = RaftShardStore::new(node_id, peers, None);
+        store.create_shard(
+            test_shard(),
+            test_tenant(),
+            NodeId(node_id),
+            ShardConfig::default(),
+            Some(&addr),
+        );
+        if answers_as_us(node_id, &addr) {
+            return (store, addr);
         }
     }
+    panic!("node {node_id}: no port answered for this test's shard in 5 tries");
+}
+
+/// Whether the listener at `addr` serves this process's shard: a gather
+/// against it returns one entry. Retried for 5 s, since the listener starts
+/// lazily on the store's runtime.
+fn answers_as_us(node_id: u64, addr: &str) -> bool {
+    let gatherer = TransportIntentGatherer::new(
+        test_shard(),
+        vec![(NodeId(node_id), addr.to_string())],
+        None,
+    );
+    let rt = make_runtime();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if rt
+            .block_on(gatherer.gather_pending())
+            .is_ok_and(|p| p.len() == 1)
+        {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    false
 }
 
 /// gather_pending round-trip: node B holds rich intents; node A's gatherer
@@ -190,14 +207,10 @@ fn wait_listening(addr: &str) {
 /// decoded append equals the original through the proto round-trip.
 #[test]
 fn gather_pending_preserves_appends_over_the_wire() {
-    let ports = find_ports(2);
-    let addr_a = format!("127.0.0.1:{}", ports[0]);
-    let addr_b = format!("127.0.0.1:{}", ports[1]);
-
     // Node A only needs its listener up to host the shard locally; the gatherer
     // is constructed directly with B as the peer.
-    let _node_a = spawn_node(1, &addr_a);
-    let node_b = spawn_node(2, &addr_b);
+    let (_node_a, _addr_a) = spawn_node(1);
+    let (node_b, addr_b) = spawn_node(2);
 
     // Populate node B's per-shard IntentStore (the aux dispatcher serves it).
     let b_store = node_b.intent_store(test_shard()).expect("B hosts shard");
@@ -232,12 +245,11 @@ fn gather_pending_preserves_appends_over_the_wire() {
 /// gather — not an error, not a fabricated entry. The reachable peer answers.
 #[test]
 fn unreachable_peer_is_skipped() {
-    let ports = find_ports(3); // a:0, b:1, dead:2 (never bound to a listener)
-    let addr_a = format!("127.0.0.1:{}", ports[0]);
-    let addr_b = format!("127.0.0.1:{}", ports[1]);
-    let addr_dead = format!("127.0.0.1:{}", ports[2]);
-    let _node_a = spawn_node(1, &addr_a);
-    let node_b = spawn_node(2, &addr_b);
+    let (_node_a, _addr_a) = spawn_node(1);
+    let (node_b, addr_b) = spawn_node(2);
+    // Never bound by us. A stranger that takes it does not host this
+    // process's shard, so it is skipped like a dead peer.
+    let addr_dead = format!("127.0.0.1:{}", find_ports(1)[0]);
 
     let b_store = node_b.intent_store(test_shard()).unwrap();
     b_store.put(rich_intent(seq(1, 0, 2), None)).unwrap();
@@ -263,13 +275,9 @@ fn unreachable_peer_is_skipped() {
 /// Two reachable peers B and C → one entry each, correctly keyed by NodeId.
 #[test]
 fn two_peers_keyed_distinctly() {
-    let ports = find_ports(3);
-    let addr_a = format!("127.0.0.1:{}", ports[0]);
-    let addr_b = format!("127.0.0.1:{}", ports[1]);
-    let addr_c = format!("127.0.0.1:{}", ports[2]);
-    let _node_a = spawn_node(1, &addr_a);
-    let node_b = spawn_node(2, &addr_b);
-    let node_c = spawn_node(3, &addr_c);
+    let (_node_a, _addr_a) = spawn_node(1);
+    let (node_b, addr_b) = spawn_node(2);
+    let (node_c, addr_c) = spawn_node(3);
 
     // B holds one intent, C holds two — so the entries are distinguishable.
     node_b
@@ -298,4 +306,34 @@ fn two_peers_keyed_distinctly() {
         .collect();
     assert_eq!(by_node.get(&2), Some(&1), "B keyed with its 1 intent");
     assert_eq!(by_node.get(&3), Some(&2), "C keyed with its 2 intents");
+}
+
+/// #274: a listener started by another test binary (here, a node hosting a
+/// different shard) accepts connections, which the old connect probe took
+/// as ours. The identity probe refuses it.
+#[test]
+fn a_foreign_listener_is_not_taken_for_ours_274() {
+    let addr = format!("127.0.0.1:{}", find_ports(1)[0]);
+    let mut peers = BTreeMap::new();
+    peers.insert(7, addr.clone());
+    let foreign = RaftShardStore::new(7, peers, None);
+    foreign.create_shard(
+        ShardId(uuid::Uuid::from_u128(0x0475_b001_u128)),
+        test_tenant(),
+        NodeId(7),
+        ShardConfig::default(),
+        Some(&addr),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::net::TcpStream::connect(&addr).is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "foreign listener never came up"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        !answers_as_us(7, &addr),
+        "a foreign node must not pass the identity probe"
+    );
 }

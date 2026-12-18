@@ -134,6 +134,16 @@ impl StateMachineInner {
                 KeyResponse::Epoch(*epoch)
             }
             KeyCommand::RotateToEpoch { epoch } => {
+                // #373 item 5: an unknown epoch changes nothing. Before,
+                // every entry lost `is_current`, leaving no current epoch.
+                if !self.epochs.iter().any(|e| e.key.epoch == KeyEpoch(*epoch)) {
+                    let current = self
+                        .epochs
+                        .iter()
+                        .find(|e| e.is_current)
+                        .map_or(0, |e| e.key.epoch.0);
+                    return KeyResponse::RotationRefused { current };
+                }
                 for entry in &mut self.epochs {
                     entry.is_current = entry.key.epoch == KeyEpoch(*epoch);
                 }
@@ -359,6 +369,28 @@ mod tests {
             wrapped_root: vec![1; 8],
         });
         sm
+    }
+
+    /// #373 item 5: rotating to an epoch that does not exist is refused
+    /// and leaves the current epoch current.
+    #[test]
+    fn rotate_to_an_unknown_epoch_keeps_the_current_one() {
+        let mut sm = StateMachineInner::new();
+        let _ = sm.apply_command(&KeyCommand::CreateEpoch {
+            epoch: 1,
+            key_material: vec![7; 32],
+        });
+        assert!(matches!(
+            sm.apply_command(&KeyCommand::RotateToEpoch { epoch: 9 }),
+            KeyResponse::RotationRefused { current: 1 }
+        ));
+        let current: Vec<u64> = sm
+            .epochs
+            .iter()
+            .filter(|e| e.is_current)
+            .map(|e| e.key.epoch.0)
+            .collect();
+        assert_eq!(current, vec![1]);
     }
 
     /// #373 item 4: only the next epoch rotates; a stale, repeated or
