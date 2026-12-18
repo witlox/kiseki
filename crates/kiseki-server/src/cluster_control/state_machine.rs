@@ -77,6 +77,9 @@ pub struct ShardSnapshot {
     pub range_end: [u8; 32],
     /// Best-effort leader placement.
     pub leader_node: NodeId,
+    /// The shard's Raft voters (D28g). Empty means every node.
+    #[serde(default)]
+    pub members: Vec<NodeId>,
     /// Set on `RecordMerge` for the retired side. Cleared by
     /// `RetireShard` (which removes the shard entirely).
     pub is_retiring: bool,
@@ -103,6 +106,7 @@ impl NamespaceShardMapSnapshot {
                     range_start: s.range_start,
                     range_end: s.range_end,
                     leader_node: s.leader_node,
+                    members: s.members.clone(),
                 })
                 .collect(),
             // Once the namespace exists in the control-plane Raft
@@ -209,6 +213,7 @@ impl StateMachineInner {
                 new_shard_id,
                 midpoint,
                 new_leader,
+                new_members,
             } => {
                 let Some(map) = self.namespaces.get_mut(namespace_id) else {
                     // Idempotent: unknown namespace is a no-op (it
@@ -244,6 +249,7 @@ impl StateMachineInner {
                     range_start: *midpoint,
                     range_end: upper_end,
                     leader_node: *new_leader,
+                    members: new_members.clone(),
                     is_retiring: false,
                 };
                 map.shards.push(new_shard);
@@ -404,6 +410,7 @@ fn shard_record_to_snapshot(r: &ShardRecord) -> ShardSnapshot {
         range_start: r.range_start,
         range_end: r.range_end,
         leader_node: r.leader_node,
+        members: r.members.clone(),
         is_retiring: false,
     }
 }
@@ -520,6 +527,7 @@ impl ControlStateMachine {
                         range_start: s.range_start,
                         range_end: s.range_end,
                         leader_node: s.leader_node,
+                        members: s.members.clone(),
                     })
                     .collect();
                 match shard_map.register_namespace_with_shards(namespace_id, *tenant_id, ranges) {
@@ -747,6 +755,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
                         range_start: s.range_start,
                         range_end: s.range_end,
                         leader_node: s.leader_node,
+                        members: s.members.clone(),
                     })
                     .collect();
                 Self::hydrate_shard_map(
@@ -837,6 +846,7 @@ mod tests {
             range_start: [0u8; 32],
             range_end: [0xFFu8; 32],
             leader_node: NodeId(1),
+            members: vec![],
         }
     }
 
@@ -902,6 +912,7 @@ mod tests {
                     range_start: [0u8; 32],
                     range_end: [0xFFu8; 32],
                     leader_node: NodeId(1),
+                    members: vec![],
                     is_retiring: false,
                 }],
                 fidelity: gold_tier_fidelity(),
@@ -989,6 +1000,7 @@ mod tests {
             new_shard_id: shard(2),
             midpoint,
             new_leader: NodeId(2),
+            new_members: vec![],
         });
         assert_eq!(
             resp,
@@ -1023,6 +1035,7 @@ mod tests {
             new_shard_id: shard(2),
             midpoint,
             new_leader: NodeId(2),
+            new_members: vec![],
         };
         sm.apply_command(&cmd);
         let v_after_first = sm.namespaces[&ns()].version;
@@ -1046,12 +1059,14 @@ mod tests {
             range_start: [0u8; 32],
             range_end: mid,
             leader_node: NodeId(1),
+            members: vec![],
         };
         let s2 = ShardRecord {
             shard_id: shard(2),
             range_start: mid,
             range_end: [0xFFu8; 32],
             leader_node: NodeId(2),
+            members: vec![],
         };
         sm.apply_command(&ControlCommand::CreateNamespace {
             namespace_id: ns(),

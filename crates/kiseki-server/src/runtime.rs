@@ -412,6 +412,7 @@ impl kiseki_gateway::mem_gateway::NamespaceProvisioner for ControlPlaneProvision
                     range_start: r.range_start,
                     range_end: r.range_end,
                     leader_node: r.leader_node,
+                    members: r.members.clone(),
                 })
                 .collect();
         let shard_ids: Vec<kiseki_common::ids::ShardId> =

@@ -52,6 +52,13 @@ type C = ControlTypeConfig;
 /// every method observes a deterministic, replicated view of the
 /// shard map.
 pub trait ApplyHook: Send + Sync + 'static {
+    /// D28g: a shard's placed voters, delivered just before the
+    /// `on_create_namespace` or `on_split` that creates it. Empty means
+    /// every node votes. Default no-op.
+    fn on_shard_members(&self, shard_id: ShardId, members: &[NodeId]) {
+        let _ = (shard_id, members);
+    }
+
     /// Called once per shard listed in `CreateNamespace`. Each node
     /// locally creates the shard's Raft group; node 1 (bootstrap)
     /// initializes it.
@@ -351,6 +358,11 @@ impl ShardStoreApplyHook {
 }
 
 impl ApplyHook for ShardStoreApplyHook {
+    fn on_shard_members(&self, shard_id: ShardId, members: &[NodeId]) {
+        self.raft_store
+            .set_shard_voters(shard_id, members.iter().map(|n| n.0).collect());
+    }
+
     fn on_create_namespace(
         &self,
         _namespace_id: &str,
@@ -789,6 +801,7 @@ impl OpenRaftControlStore {
                 fidelity,
             } => {
                 for s in shards {
+                    hook.on_shard_members(s.shard_id, &s.members);
                     hook.on_create_namespace(namespace_id, *tenant_id, s.shard_id, s.leader_node);
                 }
                 // GH #192: gateway-side namespace registration —
@@ -806,8 +819,10 @@ impl OpenRaftControlStore {
                 source_shard_id,
                 new_shard_id,
                 new_leader,
+                new_members,
                 ..
             } => {
+                hook.on_shard_members(*new_shard_id, new_members);
                 hook.on_split(namespace_id, *source_shard_id, *new_shard_id, *new_leader);
             }
             ControlCommand::RecordMerge {
@@ -870,6 +885,7 @@ mod tests {
                 range_start: [0u8; 32],
                 range_end: [0xFFu8; 32],
                 leader_node: NodeId(1),
+                members: vec![],
             }],
             fidelity: NamespaceFidelity::default(),
         };
@@ -957,12 +973,14 @@ mod tests {
                     range_start: [0u8; 32],
                     range_end: [0x7Fu8; 32],
                     leader_node: NodeId(1),
+                    members: vec![],
                 },
                 super::super::commands::ShardRecord {
                     shard_id: ShardId(Uuid::from_u128(0x11)),
                     range_start: [0x80u8; 32],
                     range_end: [0xFFu8; 32],
                     leader_node: NodeId(2),
+                    members: vec![],
                 },
             ],
             fidelity: gold_tier_fidelity(),

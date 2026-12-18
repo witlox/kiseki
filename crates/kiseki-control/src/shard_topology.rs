@@ -78,6 +78,33 @@ pub struct ShardRange {
     pub range_end: [u8; 32],
     /// Best-effort leader placement (may be stale).
     pub leader_node: NodeId,
+    /// The shard's Raft voters (ADR-026: 3, on distinct nodes), chosen by
+    /// [`place_members`]. D28g.
+    pub members: Vec<NodeId>,
+}
+
+/// Voters per log shard (ADR-026 §"Raft group configuration", I-N3's RF=3).
+pub const SHARD_REPLICATION_FACTOR: usize = 3;
+
+/// The voters of a shard whose leader is `leader` (D28g, ADR-026).
+///
+/// The leader, then the next nodes after it in `nodes`' order, wrapping, all
+/// distinct, up to `rf`. With fewer than `rf` distinct nodes every node is a
+/// member. Deterministic, so every replica computes the same set.
+#[must_use]
+pub fn place_members(leader: NodeId, nodes: &[NodeId], rf: usize) -> Vec<NodeId> {
+    let mut members = vec![leader];
+    let start = nodes.iter().position(|n| *n == leader).map_or(0, |i| i + 1);
+    for k in 0..nodes.len() {
+        if members.len() >= rf {
+            break;
+        }
+        let n = nodes[(start + k) % nodes.len()];
+        if !members.contains(&n) {
+            members.push(n);
+        }
+    }
+    members
 }
 
 /// Persistent namespace-to-shard mapping (ADR-033 §4).
@@ -166,6 +193,7 @@ pub fn compute_shard_ranges(shard_count: u32, nodes: &[NodeId]) -> Vec<ShardRang
             range_start,
             range_end,
             leader_node: leader,
+            members: place_members(leader, nodes, SHARD_REPLICATION_FACTOR),
         });
     }
 
@@ -508,12 +536,14 @@ impl NamespaceShardMapStore {
                 range_start: old.range_start,
                 range_end: midpoint,
                 leader_node: old.leader_node,
+                members: old.members.clone(),
             };
             let right = ShardRange {
                 shard_id: ShardId(uuid::Uuid::new_v4()),
                 range_start: midpoint,
                 range_end: old.range_end,
                 leader_node: new_leader,
+                members: place_members(new_leader, active_nodes, SHARD_REPLICATION_FACTOR),
             };
 
             map.shards.push(left);
@@ -630,6 +660,30 @@ impl Default for NamespaceShardMapStore {
 
 #[cfg(test)]
 mod tests {
+
+    /// D28g: 3 distinct voters starting at the leader, wrapping; fewer
+    /// nodes than RF means every node; leaders spread across nodes.
+    #[test]
+    fn shard_members_are_three_distinct_nodes_from_the_leader() {
+        let nodes: Vec<NodeId> = (1..=6).map(NodeId).collect();
+        assert_eq!(
+            place_members(NodeId(5), &nodes, 3),
+            vec![NodeId(5), NodeId(6), NodeId(1)]
+        );
+        assert_eq!(
+            place_members(NodeId(1), &nodes[..2], 3),
+            vec![NodeId(1), NodeId(2)]
+        );
+        let ranges = compute_shard_ranges(6, &nodes);
+        for r in &ranges {
+            assert_eq!(r.members.len(), SHARD_REPLICATION_FACTOR);
+            assert_eq!(r.members[0], r.leader_node);
+            let mut m = r.members.clone();
+            m.dedup();
+            assert_eq!(m.len(), 3, "distinct");
+        }
+    }
+
     use super::*;
 
     /// `route_to_shard` (map-level, positional "last") and

@@ -1382,6 +1382,19 @@ impl StorageAdminService for StorageAdminGrpc {
                     new_shard_id: new_shard,
                     midpoint,
                     new_leader: kiseki_common::ids::NodeId(self.self_node_id.max(1)),
+                    // D28g: 3 placed voters starting at the new leader.
+                    new_members: self.raft_store.as_ref().map_or_else(Vec::new, |rs| {
+                        let nodes: Vec<kiseki_common::ids::NodeId> = rs
+                            .peer_ids()
+                            .into_iter()
+                            .map(kiseki_common::ids::NodeId)
+                            .collect();
+                        kiseki_control::shard_topology::place_members(
+                            kiseki_common::ids::NodeId(self.self_node_id.max(1)),
+                            &nodes,
+                            kiseki_control::shard_topology::SHARD_REPLICATION_FACTOR,
+                        )
+                    }),
                 };
                 self.submit_control(cmd, "split").await?;
 

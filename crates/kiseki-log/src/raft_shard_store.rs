@@ -167,6 +167,10 @@ pub struct RaftShardStore {
     /// ADR-040 §D6.2: serves shard-base pages to peers. Set by the runtime
     /// once the composition store exists; until then the tag is refused.
     shard_base_source: crate::intent_sync::SharedShardBaseSource,
+    /// D28g: each shard's placed voters (ADR-026). A shard absent here, or
+    /// with an empty list, has every configured peer as a voter (the bootstrap
+    /// shard, and shards created before placement).
+    shard_voters: Mutex<HashMap<ShardId, Vec<u64>>>,
 }
 
 /// P3 / I-L4: the node-local `(shard, consumer) → position` report map.
@@ -261,6 +265,7 @@ impl RaftShardStore {
             intent_fan_coalescers: Mutex::new(HashMap::new()),
             consumer_positions: Arc::new(Mutex::new(HashMap::new())),
             shard_base_source: Arc::new(std::sync::OnceLock::new()),
+            shard_voters: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1030,6 +1035,13 @@ impl RaftShardStore {
             let leader_id = resolver_store.current_leader_id();
             (peers, leader_id)
         });
+        let voter_store = Arc::clone(store);
+        let local_is_voter: crate::intent_fan_coalescer::LocalVoterFn = Arc::new(move || {
+            // Before membership is initialized there are no voters yet;
+            // keep the pre-D28g reading (local counts) rather than refuse.
+            let voters = voter_store.voter_ids();
+            voters.is_empty() || voters.contains(&local)
+        });
         let coalescer = crate::intent_fan_coalescer::spawn(
             self.rt.handle(),
             crate::intent_fan_coalescer::CoalescerConfig {
@@ -1037,6 +1049,7 @@ impl RaftShardStore {
                 local_node: NodeId(self.node_id),
                 store: intent_store,
                 resolver,
+                local_is_voter: Some(local_is_voter),
                 min_acks: self.min_acks,
                 cap_max: crate::intent_fan_coalescer::batch_max_from_env(),
                 cap_timeout: crate::intent_fan_coalescer::batch_timeout_from_env(),
@@ -1089,7 +1102,9 @@ impl RaftShardStore {
         store: &Arc<OpenRaftLogStore>,
         intent_store: Arc<dyn IntentStore>,
     ) -> Arc<std::sync::atomic::AtomicU64> {
-        let cluster_size = self.peers.len().max(1);
+        // D28g: the shard's voters, not every node (a learner holds no
+        // intents the recovery gather counts).
+        let cluster_size = self.voter_peers(shard_id).len().max(1);
         let min_acks = self.min_acks;
         // The supervisor spawns at create_shard time — BEFORE membership is
         // initialized — so a static peer snapshot would be empty forever. Build
@@ -1203,6 +1218,47 @@ impl RaftShardStore {
         backlog_signal
     }
 
+    /// Every configured peer id, ascending (D28g placement input).
+    #[must_use]
+    pub fn peer_ids(&self) -> Vec<u64> {
+        self.peers.keys().copied().collect()
+    }
+
+    /// D28g: record `shard_id`'s placed voters. Call before
+    /// [`Self::create_shard`] (the committer's recovery threshold is sized from
+    /// it) and before [`Self::initialize_shard`]. Ids not in the peer map are
+    /// dropped; an empty result means every peer votes.
+    pub fn set_shard_voters(&self, shard_id: ShardId, voters: Vec<u64>) {
+        let voters: Vec<u64> = voters
+            .into_iter()
+            .filter(|id| self.peers.contains_key(id))
+            .collect();
+        self.shard_voters
+            .lock()
+            .lock_or_die("raft_shard_store.shard_voters")
+            .insert(shard_id, voters);
+    }
+
+    /// The `id → addr` map of `shard_id`'s voters (D28g): its placed voters,
+    /// or every peer when none are placed.
+    fn voter_peers(&self, shard_id: ShardId) -> BTreeMap<u64, String> {
+        let placed = self
+            .shard_voters
+            .lock()
+            .lock_or_die("raft_shard_store.shard_voters")
+            .get(&shard_id)
+            .cloned()
+            .unwrap_or_default();
+        if placed.is_empty() {
+            return self.peers.clone();
+        }
+        self.peers
+            .iter()
+            .filter(|(id, _)| placed.contains(id))
+            .map(|(id, a)| (*id, a.clone()))
+            .collect()
+    }
+
     /// Initialize the Raft membership for a shard's group. Must be
     /// called only on the seed node, only after every replica has
     /// registered the shard via `create_shard` (otherwise the seed's
@@ -1210,10 +1266,11 @@ impl RaftShardStore {
     ///
     /// Idempotent: openraft returns `NotAllowed` once a group is
     /// initialized, which we map to `Ok(())` in
-    /// `OpenRaftLogStore::initialize_membership`.
+    /// `OpenRaftLogStore::initialize_membership`. Voters are the shard's
+    /// placed voters (D28g), every peer when none are placed.
     pub fn initialize_shard(&self, shard_id: ShardId) -> Result<(), LogError> {
         let store = self.get_shard(shard_id)?;
-        let peers = self.peers.clone();
+        let peers = self.voter_peers(shard_id);
         let handle = self.rt.handle().clone();
         let res = std::thread::spawn(move || {
             handle.block_on(async move { store.initialize_membership(&peers).await })
@@ -1234,7 +1291,9 @@ impl RaftShardStore {
     /// `thread::spawn + join` blocking dance.
     pub async fn initialize_shard_async(&self, shard_id: ShardId) -> Result<(), LogError> {
         let store = self.get_shard(shard_id)?;
-        store.initialize_membership(&self.peers).await
+        store
+            .initialize_membership(&self.voter_peers(shard_id))
+            .await
     }
 
     /// Snapshot the current set of shard ids the store knows about.
@@ -1885,6 +1944,14 @@ async fn run_supervisor_loop<S, G, A>(
                     &mut watermark_skip_warned_at,
                 )
                 .await;
+            }
+
+            // (6) D28g stage 1: on the leader, every configured node that is
+            // not a voter becomes a learner, so it can read, hydrate and
+            // forward. Every 10 ticks (~500 ms): a new namespace's
+            // non-members must learn the leader quickly.
+            if tick % 10 == 0 {
+                leadership_store.ensure_learners(&watermark.peers).await;
             }
         }
 

@@ -1881,6 +1881,7 @@ mod tests {
                 shard_id: self.shard_id,
                 tenant_id: self.tenant_id,
                 raft_members: vec![NodeId(1)],
+                voters: vec![NodeId(1)],
                 leader: Some(NodeId(1)),
                 tip: self.tip,
                 delta_count: self.deltas.lock().unwrap().len() as u64,

@@ -191,6 +191,7 @@ mod tests {
             shard_id: ShardId(uuid::Uuid::from_u128(1)),
             tenant_id: OrgId(uuid::Uuid::from_u128(100)),
             raft_members: vec![NodeId(1)],
+            voters: vec![NodeId(1)],
             leader: Some(NodeId(1)),
             tip: kiseki_common::ids::SequenceNumber(delta_count),
             delta_count,

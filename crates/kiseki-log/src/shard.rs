@@ -172,6 +172,8 @@ pub struct ShardInfo {
     pub tenant_id: OrgId,
     /// Current Raft members.
     pub raft_members: Vec<NodeId>,
+    /// The Raft voters among `raft_members`; the rest are learners (D28g).
+    pub voters: Vec<NodeId>,
     /// Current leader (if elected).
     pub leader: Option<NodeId>,
     /// Highest committed sequence number.
