@@ -277,12 +277,19 @@ the unbounded materialised set.
 Node-local durability is **not** enough to license pruning. Amended
 I-L4 lets the GC boundary advance only when the base is durable to the
 quorum standard **and obtainable by any replica that joins the shard**.
-Each node's composition store is derived independently and cannot be
-transferred, so a node that joins after pruning cannot obtain it at all,
-and its hydrator halts. Shipped pruning therefore violates I-L4 today;
-the construction that would satisfy it (ADR-040 §D6.2) is not built. See
-[`2026-12-14-a-node-joining-a-pruned-shard-halts-permanently.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-14-a-node-joining-a-pruned-shard-halts-permanently.md)
-(open).
+Until 2026-12-18 each node's composition store could not be
+transferred, so a node that lost it after pruning could not rebuild it,
+and its hydrator halted. ADR-040 §D6.2 (rev 6) is now built:
+- A halted hydrator pulls its shard's base, `(κ_p, p)`, from another
+  voter over the Raft aux channel.
+- It installs the base in one batch with its `last_applied_seq`.
+- It then resumes at `p + 1`.
+
+It accepts a base only if the base is ahead of it and the retained log
+continues where the base ends. Adding a replica to a pruned shard is
+still refused (`guard_replica_add`), and `add_learner` has no production
+caller. See
+[`2026-12-14-a-node-joining-a-pruned-shard-halts-permanently.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-14-a-node-joining-a-pruned-shard-halts-permanently.md).
 
 ---
 

@@ -6577,3 +6577,38 @@ it, no interim). D1 (hydrator pull) and D4 (wipe and refuse) were decided
   throttled; it stays halted (and the node answers 503, I-CP5b) until an
   install succeeds.
 - Known limit: the receiver holds the bundle in memory until the install.
+- **Landed on the branch (2026-12-18).**
+  - **Steps 1–3 of 28b.**
+    - D28c is settled by building §D6.2: no interim.
+    - ADR-040 is amended as rev 6. The install is atomic with the
+      hydrator's `last_applied_seq`, D1's pull is recorded, and §D6.3's
+      "compaction is off" premise is marked superseded.
+    - §D6.2 is built as recorded above.
+  - **Found during the build.** `earliest_visible_seq` answered 0 for a
+    fully pruned log ("no compaction"). A wiped node at position 0 would
+    therefore never have halted, so it would never have pulled. It now
+    answers `min(B, tip + 1)`.
+  - **I-L4: UNBUILT → WIRED.** Gate: 25 UNBUILT, 11 WIRED, 9 ENFORCED.
+  - **Escalation.** The 2026-12-14 pruned-shard escalation is resolved
+    for the reachable case.
+  - **Checks.**
+    - The scenario was red before the build and is green after it.
+    - Unit tests cover attribution, install, refusal, paging and
+      routing.
+    - A mutant reverting the `earliest_visible_seq` fix **survived** the
+      scenario, whose prune keeps one delta. That case has a unit test
+      only.
+    - `make` passed (2835 + 124).
+    - Tier 2 has not run yet.
+  - **Not done in this step.**
+    - The pull uses plaintext transport, as the watermark gather does,
+      and does not follow Raft mTLS. Under Raft TLS both would fail
+      closed: no prune, so no pull is needed.
+    - #372: a shard that cannot restart after an openraft purge.
+    - #220 and #241: the snapshot does not carry chunk state.
+    - The 28b remainder: #338 split atomicity, #342 the membership
+      adapter, and #338 merge.
+  - Also found: two old kiseki store trees under `~/.config/gh/kiseki`
+    and `~/.config/gcloud/kiseki` (2026-06-03, 574 MB). The tier
+    resolver can place stores on any mount in the device inventory.
+    Reported to the owner, not deleted.
