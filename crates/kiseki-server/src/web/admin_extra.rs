@@ -538,6 +538,9 @@ async fn api_create_sharded_namespace(
         .iter()
         .map(|(id, _)| NodeId(*id))
         .collect();
+    // #342 (I-N1/I-N2): a draining node takes no new shard placements.
+    let draining = cluster_control.draining_nodes().await;
+    active_nodes.retain(|n| !draining.contains(n));
     if active_nodes.is_empty() {
         active_nodes.push(NodeId(state.node_info.node_id));
     }
@@ -3350,32 +3353,17 @@ async fn api_restore_snapshot(
 // ---------------------------------------------------------------------------
 
 async fn api_list_drains(State(state): State<UiState>) -> impl IntoResponse {
-    let Some(orch) = state.drain.as_ref() else {
+    // #342: the draining set is the control plane's (ADR-035 §2).
+    let Some(ctl) = state.cluster_control.as_ref() else {
         return axum::Json(serde_json::json!({"available": false, "drains": []}));
     };
-    let snap = orch.snapshot();
-    let drains: Vec<_> = snap
-        .into_iter()
-        .map(|(id, rec)| {
-            serde_json::json!({
-                "node_id": id.0,
-                "state": format!("{:?}", rec.state),
-                "voter_in_shards": rec.voter_in_shards.len(),
-                "drain_progress": rec.drain_progress.as_ref().map(|p| serde_json::json!({
-                    "total_shards": p.total_shards,
-                    "completed_shards": p.completed_shards,
-                })),
-            })
-        })
+    let draining = ctl.draining_nodes().await;
+    let drains: Vec<_> = draining
+        .iter()
+        .map(|n| serde_json::json!({"node_id": n.0, "state": "Draining"}))
         .collect();
     axum::Json(serde_json::json!({"available": true, "drains": drains}))
 }
-
-/// GH #342: `POST /admin/drains` refuses while this is false. Set it only
-/// when `DrainOrchestrator::execute_drain` has a production caller with a
-/// real `RaftMembershipAdapter`, and production registers the cluster's
-/// nodes with the orchestrator, each with a failing test first.
-const DRAIN_EXECUTION_WIRED: bool = false;
 
 #[derive(serde::Deserialize)]
 struct DrainBody {
@@ -3383,84 +3371,110 @@ struct DrainBody {
     admin: Option<String>,
 }
 
+/// `POST /admin/drains` (ADR-035 §3, #342).
+///
+/// I-N4 first: refused unless the nodes that are neither the target nor
+/// already draining can hold RF voters (`can_drain_node`). Then the drain is
+/// replicated through the control plane (`SetNodeDraining`), and each shard
+/// leader moves the node's voter slot to a caught-up learner before removing
+/// it (`drain_driver`, I-N2/I-N3).
 async fn api_drain(
     State(state): State<UiState>,
     axum::Json(body): axum::Json<DrainBody>,
 ) -> impl IntoResponse {
-    // GH #342 (owner, 2026-12-15): refuse until drain execution is wired.
-    // Accepting marked the node Draining while nothing migrated a shard or
-    // replaced a voter, so an operator could decommission a node that still
-    // held replicas. (On the shipped server the orchestrator has no nodes
-    // registered, so the request already failed, as "unknown node": the
-    // right outcome for the wrong reason.)
-    if !DRAIN_EXECUTION_WIRED {
+    use axum::http::StatusCode;
+    let (Some(ctl), Some(store)) = (
+        state.cluster_control.as_ref(),
+        state.cluster_control_store.as_ref(),
+    ) else {
         return (
-            axum::http::StatusCode::CONFLICT,
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(
+                serde_json::json!({"error": "cluster control not wired (single-node deploy?)"}),
+            ),
+        );
+    };
+    let target = body.node_id;
+    let nodes: Vec<u64> = state
+        .node_info
+        .raft_peers
+        .iter()
+        .map(|(id, _)| *id)
+        .collect();
+    if !nodes.contains(&target) {
+        return (
+            StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({"error": format!("unknown node {target}")})),
+        );
+    }
+    let draining = ctl.draining_nodes().await;
+    let candidates = nodes
+        .iter()
+        .filter(|n| **n != target && !draining.contains(&kiseki_common::ids::NodeId(**n)))
+        .count();
+    let rf = crate::drain_driver::DRAIN_RF;
+    if !kiseki_control::node_drain_kernel::can_drain_node(
+        u32::try_from(candidates).unwrap_or(u32::MAX),
+        1,
+        u32::try_from(rf).unwrap_or(u32::MAX),
+    ) {
+        return (
+            StatusCode::CONFLICT,
             axum::Json(serde_json::json!({
                 "error": format!(
-                    "drain of node {} refused: drain execution (`execute_drain`: shard \
-                     migration and Raft voter replacement) has no production caller yet, \
-                     so nothing would move; no drain was recorded (GH #342)",
-                    body.node_id
+                    "DrainRefused: insufficient capacity to maintain RF={rf} \
+                     ({candidates} other nodes are not draining); add a node first (I-N4)"
                 ),
             })),
         );
     }
-    let Some(orch) = state.drain.as_ref() else {
-        return (
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            axum::Json(serde_json::json!({"error": "drain orchestrator not wired"})),
-        );
-    };
     let admin = body.admin.unwrap_or_else(|| "admin-cli".to_string());
-    match orch.request_drain(kiseki_common::ids::NodeId(body.node_id), &admin) {
-        // Report the ACTUAL scope of a drain request. `request_drain` performs
-        // the I-N4 RF-floor precheck, flips the node to `Draining`, audits the
-        // request, and emits `TopologyEvent::NodeDraining` — which steers
-        // native clients away (`edge_selector`) and recalls pNFS layouts
-        // (`RecallReason::NodeDraining`).
-        //
-        // It does NOT migrate shards or replace Raft voter slots: the
-        // orchestrator's `execute_drain` / `drive_voter_replacements` path has
-        // no production caller and `RaftMembershipAdapter` has no production
-        // implementation. A bare `{"status":"ok"}` previously implied a
-        // completed drain, so an operator could decommission hardware that
-        // still holds the only copy of its replicas and still counts toward
-        // quorum. See `specs/escalations/2026-12-11-proven-rules-not-enforced.md`.
-        Ok(()) => (
-            axum::http::StatusCode::ACCEPTED,
-            axum::Json(serde_json::json!({
-                "status": "accepted",
-                "message": format!(
-                    "node {} marked Draining: traffic steered away and pNFS layouts recalled",
-                    body.node_id
-                ),
-                "performed": ["rf_floor_precheck", "state_transition", "client_steering", "pnfs_layout_recall"],
-                "not_performed": ["shard_migration", "raft_voter_replacement"],
-                "warning": "data has NOT been migrated and Raft voter slots are unchanged — \
-                            do NOT decommission this node based on this response",
-            })),
-        ),
+    let cmd = crate::cluster_control::ControlCommand::SetNodeDraining {
+        node_id: kiseki_common::ids::NodeId(target),
+        draining: true,
+    };
+    match store.submit(cmd).await {
+        Ok(_) => {
+            tracing::info!(
+                node = target,
+                admin,
+                "drain accepted (I-N3 replacement runs on each shard leader)"
+            );
+            (
+                StatusCode::ACCEPTED,
+                axum::Json(serde_json::json!({
+                    "status": "accepted",
+                    "message": format!(
+                        "node {target} draining: each shard leader promotes a caught-up \
+                         learner, then removes node {target}"
+                    ),
+                })),
+            )
+        }
         Err(e) => (
-            axum::http::StatusCode::CONFLICT,
+            StatusCode::SERVICE_UNAVAILABLE,
             axum::Json(serde_json::json!({"error": e.to_string()})),
         ),
     }
 }
 
+/// `POST /admin/drains/cancel` (I-N7): replacements already made stay.
 async fn api_drain_cancel(
     State(state): State<UiState>,
     axum::Json(body): axum::Json<DrainBody>,
 ) -> impl IntoResponse {
-    let Some(orch) = state.drain.as_ref() else {
+    let Some(store) = state.cluster_control_store.as_ref() else {
         return (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            axum::Json(serde_json::json!({"error": "drain orchestrator not wired"})),
+            axum::Json(serde_json::json!({"error": "cluster control not wired"})),
         );
     };
-    let admin = body.admin.unwrap_or_else(|| "admin-cli".to_string());
-    match orch.cancel_drain(kiseki_common::ids::NodeId(body.node_id), &admin) {
-        Ok(()) => (
+    let cmd = crate::cluster_control::ControlCommand::SetNodeDraining {
+        node_id: kiseki_common::ids::NodeId(body.node_id),
+        draining: false,
+    };
+    match store.submit(cmd).await {
+        Ok(_) => (
             axum::http::StatusCode::OK,
             axum::Json(serde_json::json!({
                 "status": "ok",
@@ -3468,7 +3482,7 @@ async fn api_drain_cancel(
             })),
         ),
         Err(e) => (
-            axum::http::StatusCode::CONFLICT,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
             axum::Json(serde_json::json!({"error": e.to_string()})),
         ),
     }

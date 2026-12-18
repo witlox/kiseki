@@ -171,7 +171,13 @@ pub struct RaftShardStore {
     /// with an empty list, has every configured peer as a voter (the bootstrap
     /// shard, and shards created before placement).
     shard_voters: Mutex<HashMap<ShardId, Vec<u64>>>,
+    /// #342 / ADR-035 §2: nodes being drained, from the control plane.
+    /// Never added as learners; the drain driver moves their voter slots.
+    draining: SharedDraining,
 }
+
+/// The node-local copy of the control plane's draining set (#342).
+pub type SharedDraining = Arc<std::sync::RwLock<std::collections::BTreeSet<u64>>>;
 
 /// P3 / I-L4: the node-local `(shard, consumer) → position` report map.
 /// See [`RaftShardStore::consumer_positions`].
@@ -266,6 +272,7 @@ impl RaftShardStore {
             consumer_positions: Arc::new(Mutex::new(HashMap::new())),
             shard_base_source: Arc::new(std::sync::OnceLock::new()),
             shard_voters: Mutex::new(HashMap::new()),
+            draining: Arc::new(std::sync::RwLock::new(std::collections::BTreeSet::new())),
         }
     }
 
@@ -1153,6 +1160,7 @@ impl RaftShardStore {
             peers: self.peers.clone(),
             local_node: self.node_id,
             every_ticks: watermark_advance_every_ticks(COMMITTER_INTERVAL),
+            draining: Arc::clone(&self.draining),
         };
         // GH #230 — pipelined drain depth. Default 2 rounds in flight
         // per shard; `KISEKI_COMMITTER_PIPELINE_DEPTH=0` opts back into
@@ -1216,6 +1224,66 @@ impl RaftShardStore {
             );
         tracing::info!(shard_id = %shard_id.0, cluster_size, min_acks, "LeaderSink committer supervisor spawned (ADR-047)");
         backlog_signal
+    }
+
+    /// #342: `shard_id`'s membership view, if hosted here.
+    #[must_use]
+    pub fn membership_view(&self, shard_id: ShardId) -> Option<crate::raft::MembershipView> {
+        self.get_shard(shard_id).ok().map(|s| s.membership_view())
+    }
+
+    /// #342: promote a caught-up learner of `shard_id` (leader only).
+    ///
+    /// # Errors
+    /// [`LogError`] when the shard is unknown or the change is refused.
+    pub async fn promote_learner(&self, shard_id: ShardId, node: u64) -> Result<(), LogError> {
+        self.get_shard(shard_id)?.promote_learner(node).await
+    }
+
+    /// #342: remove `node` from `shard_id` entirely (leader only).
+    ///
+    /// # Errors
+    /// [`LogError`] when the shard is unknown or the change is refused.
+    pub async fn remove_member(&self, shard_id: ShardId, node: u64) -> Result<(), LogError> {
+        self.get_shard(shard_id)?.remove_member(node).await
+    }
+
+    /// #342 (I-N2): hand `shard_id`'s leadership to `to`.
+    ///
+    /// # Errors
+    /// [`LogError`] when the shard is unknown or openraft refuses.
+    pub async fn transfer_leader(&self, shard_id: ShardId, to: u64) -> Result<(), LogError> {
+        self.get_shard(shard_id)?.transfer_leader(to).await
+    }
+
+    /// #342: replace the draining set (control-plane snapshot install).
+    pub fn set_draining_nodes(&self, nodes: std::collections::BTreeSet<u64>) {
+        *self
+            .draining
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = nodes;
+    }
+
+    /// #342: one node's drain started (`true`) or was cancelled.
+    pub fn set_node_draining(&self, node: u64, draining: bool) {
+        let mut set = self
+            .draining
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if draining {
+            set.insert(node);
+        } else {
+            set.remove(&node);
+        }
+    }
+
+    /// #342: the nodes currently draining.
+    #[must_use]
+    pub fn draining_nodes(&self) -> std::collections::BTreeSet<u64> {
+        self.draining
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Every configured peer id, ascending (D28g placement input).
@@ -1482,6 +1550,8 @@ struct WatermarkAdvanceCtx {
     local_node: u64,
     /// Ticks between rounds (see [`watermark_advance_every_ticks`]).
     every_ticks: u64,
+    /// #342: draining nodes are never (re-)added as learners.
+    draining: SharedDraining,
 }
 
 /// P3 / I-L4 — the leader's watermark-advance decision, pure for
@@ -1951,7 +2021,18 @@ async fn run_supervisor_loop<S, G, A>(
             // forward. Every 10 ticks (~500 ms): a new namespace's
             // non-members must learn the leader quickly.
             if tick % 10 == 0 {
-                leadership_store.ensure_learners(&watermark.peers).await;
+                let draining = watermark
+                    .draining
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let learners: BTreeMap<u64, String> = watermark
+                    .peers
+                    .iter()
+                    .filter(|(id, _)| !draining.contains(id))
+                    .map(|(id, a)| (*id, a.clone()))
+                    .collect();
+                leadership_store.ensure_learners(&learners).await;
             }
         }
 

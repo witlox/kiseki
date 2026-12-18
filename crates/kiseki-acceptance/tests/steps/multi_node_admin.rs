@@ -482,20 +482,115 @@ async fn when_operator_requests_drain(w: &mut KisekiWorld, node_id: u64) {
     w.last_error = Some(format!("{status} {body}"));
 }
 
-#[then("the drain is refused naming its unbuilt execution")]
-async fn then_drain_refused(w: &mut KisekiWorld) {
+#[then("the drain is refused for insufficient capacity to maintain RF")]
+async fn then_drain_refused_capacity(w: &mut KisekiWorld) {
     let got = w
         .last_error
         .clone()
         .expect("drain request step must run first");
     assert!(
-        got.starts_with("409 "),
-        "GH #342: a drain must be refused with 409 while execution is unbuilt, got {got}"
+        got.starts_with("409 ") && got.contains("insufficient capacity to maintain RF=3"),
+        "I-N4: a 3-node cluster cannot drain a node, got {got}"
     );
-    assert!(
-        got.contains("execute_drain") && got.contains("#342"),
-        "the refusal must name the unbuilt drain execution and GH #342, got {got}"
-    );
+}
+
+/// #342: drain `node_id` through whichever node leads the control plane
+/// (the submit is leader-only, as namespace-create is).
+#[when(regex = r"^the operator drains node-(\d+)$")]
+async fn when_operator_drains(w: &mut KisekiWorld, node_id: u64) {
+    let ports: Vec<(u64, u16)> = {
+        let g = cluster(w);
+        g.nodes().map(|n| (n.node_id, n.ports.metrics)).collect()
+    };
+    let http = reqwest::Client::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut last = String::new();
+    loop {
+        for (nid, port) in &ports {
+            let url = format!("http://127.0.0.1:{port}/admin/drains");
+            match http
+                .post(&url)
+                .json(&serde_json::json!({"node_id": node_id, "admin": "ops"}))
+                .send()
+                .await
+            {
+                Ok(r) if r.status().as_u16() == 202 => return,
+                Ok(r) => {
+                    last = format!(
+                        "node-{nid} HTTP {} {}",
+                        r.status(),
+                        r.text().await.unwrap_or_default()
+                    )
+                }
+                Err(e) => last = format!("node-{nid} {e}"),
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "drain of node-{node_id} not accepted within 30s (last: {last})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
+/// I-N3: every shard of the namespace ends with 3 voters, none of them the
+/// drained node, which holds no slot at all. Read from node `from`.
+#[then(
+    regex = r"^node-(\d+) holds no slot in any shard of the namespace, which keep (\d+) voters each, seen from node-(\d+)$"
+)]
+async fn then_drained_node_holds_no_slot(
+    w: &mut KisekiWorld,
+    drained: u64,
+    want: usize,
+    from: u64,
+) {
+    let ids: Vec<String> = w
+        .cluster
+        .name_index_state
+        .get("fwd_shard_ids")
+        .expect("the namespace step must run first")
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    let port = {
+        let g = cluster(w);
+        g.node(from).ports.metrics
+    };
+    let http = reqwest::Client::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let mut last = String::new();
+        let mut ok = true;
+        for sid in &ids {
+            let url = format!("http://127.0.0.1:{port}/cluster/shards/{sid}/leader");
+            let json: serde_json::Value = match http.get(&url).send().await {
+                Ok(r) => r.json().await.unwrap_or_default(),
+                Err(e) => serde_json::json!({ "error": e.to_string() }),
+            };
+            let ids_of = |k: &str| -> Vec<u64> {
+                json.get(k)
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(serde_json::Value::as_u64).collect())
+                    .unwrap_or_default()
+            };
+            let voters = ids_of("voters");
+            let members = ids_of("raft_members");
+            if voters.len() != want || members.contains(&drained) || members.is_empty() {
+                last = format!("shard {sid}: {json}");
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "drain of node-{drained} did not converge (I-N3): {last}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
 }
 
 #[then("node-1's admin HTTP API lists no drain in progress")]
@@ -2122,6 +2217,7 @@ async fn then_audit_records_repair_refused(w: &mut KisekiWorld, node_id: u64) {
 /// D28g stage 1 (ADR-026): every shard of the namespace has 3 voters, and
 /// every other node of the cluster is a learner. Read from each shard's
 /// leader view on every node, until it converges.
+#[given(regex = r"^every shard of the namespace has (\d+) voters and the other nodes as learners$")]
 #[then(regex = r"^every shard of the namespace has (\d+) voters and the other nodes as learners$")]
 async fn then_every_shard_has_placed_voters(w: &mut KisekiWorld, want_voters: usize) {
     let ids: Vec<String> = w

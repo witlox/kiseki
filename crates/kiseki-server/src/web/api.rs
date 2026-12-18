@@ -1466,20 +1466,11 @@ mod ui_router_auth_tests {
         }
     }
 
-    /// GH #342 (owner, 2026-12-15): `POST /admin/drains` used to mark the
-    /// node Draining and answer 202 while `execute_drain` has no production
-    /// caller, so no shard moved and no voter was replaced. It refuses
-    /// until that is wired, naming the unbuilt execution, and records no
-    /// drain.
+    /// #342: a drain is replicated through the control plane. Without one
+    /// (a single-node deploy) it is refused and nothing is recorded.
     #[tokio::test]
-    async fn drain_is_refused_until_execution_is_wired() {
-        let orch = StdArc::new(kiseki_control::node_lifecycle::DrainOrchestrator::new());
-        for i in 1..=5u64 {
-            orch.register_node(kiseki_common::ids::NodeId(i), vec![i]);
-        }
-        let mut st = minimal_ui_state();
-        st.drain = Some(StdArc::clone(&orch));
-        let router = ui_router(st, auth_tier_open());
+    async fn drain_without_a_control_plane_is_refused() {
+        let router = ui_router(minimal_ui_state(), auth_tier_open());
         let req = Request::builder()
             .method("POST")
             .uri("/admin/drains")
@@ -1487,21 +1478,7 @@ mod ui_router_auth_tests {
             .body(Body::from(r#"{"node_id":5,"admin":"ops"}"#))
             .unwrap();
         let resp = router.oneshot(req).await.unwrap();
-        let status = resp.status();
-        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
-            .await
-            .unwrap();
-        let body = String::from_utf8_lossy(&body);
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert!(
-            body.contains("execute_drain") && body.contains("#342"),
-            "the refusal must name the unbuilt execution and the issue: {body}"
-        );
-        assert_eq!(
-            orch.state(kiseki_common::ids::NodeId(5)),
-            Some(kiseki_control::node_lifecycle::NodeState::Active),
-            "a refused drain must leave the node Active"
-        );
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]

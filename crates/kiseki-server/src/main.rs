@@ -21,6 +21,7 @@ pub(crate) mod backup;
 pub(crate) mod cli;
 pub(crate) mod cluster_control;
 mod config;
+pub(crate) mod drain_driver;
 pub(crate) mod event_streams;
 mod integrity;
 pub(crate) mod master_key;

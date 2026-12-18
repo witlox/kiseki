@@ -453,6 +453,89 @@ impl OpenRaftLogStore {
         added
     }
 
+    /// #342: this shard's membership as the local node sees it. `matched`
+    /// (each follower's or learner's replicated log index) is known only on
+    /// the leader.
+    #[must_use]
+    pub fn membership_view(&self) -> crate::raft::MembershipView {
+        let m = self.raft.metrics().borrow_watched().clone();
+        let membership = m.membership_config.membership();
+        let voters: std::collections::BTreeSet<u64> = membership.voter_ids().collect();
+        let learners: std::collections::BTreeSet<u64> = membership
+            .nodes()
+            .map(|(id, _)| *id)
+            .filter(|id| !voters.contains(id))
+            .collect();
+        let matched = m
+            .replication
+            .as_ref()
+            .map(|r| {
+                r.iter()
+                    .map(|(id, l)| (*id, l.as_ref().map_or(0, openraft::LogId::index)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        crate::raft::MembershipView {
+            local: self.local_node_id,
+            leader: m.current_leader,
+            voters,
+            learners,
+            matched,
+            committed: m.last_applied.as_ref().map_or(0, openraft::LogId::index),
+        }
+    }
+
+    /// #342 (I-N3 step 4): promote a caught-up learner to voter.
+    ///
+    /// # Errors
+    /// [`LogError::Unavailable`] when the change is refused.
+    pub async fn promote_learner(&self, node: u64) -> Result<(), LogError> {
+        let ids = std::collections::BTreeSet::from([node]);
+        self.raft
+            .change_membership(openraft::ChangeMembers::AddVoterIds(ids), true)
+            .await
+            .map(|_| ())
+            .map_err(|e| {
+                tracing::warn!(shard_id = %self.shard_id.0, node, error = %e, "promote_learner");
+                LogError::Unavailable
+            })
+    }
+
+    /// #342 (I-N3 step 5): remove `node` from the shard entirely, voter or
+    /// learner. Only called once the remaining voters hold RF.
+    ///
+    /// # Errors
+    /// [`LogError::Unavailable`] when the change is refused.
+    pub async fn remove_member(&self, node: u64) -> Result<(), LogError> {
+        let ids = std::collections::BTreeSet::from([node]);
+        let is_voter = self.voter_ids().contains(&node);
+        let change = if is_voter {
+            openraft::ChangeMembers::RemoveVoters(ids)
+        } else {
+            openraft::ChangeMembers::RemoveNodes(ids)
+        };
+        self.raft
+            .change_membership(change, false)
+            .await
+            .map(|_| ())
+            .map_err(|e| {
+                tracing::warn!(shard_id = %self.shard_id.0, node, error = %e, "remove_member");
+                LogError::Unavailable
+            })
+    }
+
+    /// #342 (I-N2): hand leadership to `to` before this node leaves.
+    ///
+    /// # Errors
+    /// [`LogError::Unavailable`] when openraft refuses.
+    pub async fn transfer_leader(&self, to: u64) -> Result<(), LogError> {
+        self.raft
+            .trigger()
+            .transfer_leader(to)
+            .await
+            .map_err(|_| LogError::Unavailable)
+    }
+
     /// Is this node the **established leader** of this shard's Raft group right
     /// now (ADR-047 `LeaderSink` leadership detection)? Reads
     /// `ServerState::Leader` from the live metrics watch — a cheap, lock-free

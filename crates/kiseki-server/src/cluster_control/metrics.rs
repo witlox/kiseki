@@ -43,6 +43,8 @@ pub mod op {
     pub const SET_PLACEMENT_POLICY: &str = "set_placement_policy";
     /// ADR-049 `ControlCommand::SetWorkloadParams`.
     pub const SET_WORKLOAD_PARAMS: &str = "set_workload_params";
+    /// ADR-035 `ControlCommand::SetNodeDraining`.
+    pub const SET_NODE_DRAINING: &str = "set_node_draining";
 }
 
 /// Outcome label values for `kiseki_cluster_control_submit_total`.
@@ -193,6 +195,7 @@ impl ClusterControlMetrics {
             super::ControlCommand::UpsertNodeInventory { .. } => op::UPSERT_NODE_INVENTORY,
             super::ControlCommand::SetPlacementPolicy { .. } => op::SET_PLACEMENT_POLICY,
             super::ControlCommand::SetWorkloadParams { .. } => op::SET_WORKLOAD_PARAMS,
+            super::ControlCommand::SetNodeDraining { .. } => op::SET_NODE_DRAINING,
         }
     }
 }
