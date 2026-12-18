@@ -6193,7 +6193,7 @@ Exit: I-Auth1 and the (A) rows at least WIRED, each with a
 
 26 (steps 1–5 first) → 28a → 29 step 1 → 27 → 29 step 2 → 28b. The owed
 decisions are collected here so the owner can answer them together:
-D26a–f, D27a–d, D28a–k, D29a–f. Decided so far: D28a, D28c and D28g (2026-12-16 to 2026-12-18).
+D26a–f, D27a–d, D28a–l, D29a–f. Decided so far: D28a, D28c and D28g (2026-12-16 to 2026-12-18).
 
 ### Phase 26 step 1: shred-compliance kernel fixed (2026-12-17)
 
@@ -7138,3 +7138,27 @@ Settled by ADR-035 and D28g stage 1; nothing owed.
     only as far as ADR-057's admin actions meet it.
   - The timestamp is filled by `append`. The reason is in the
     description.
+
+### Phase 28b: the library drain orchestrator is dead (2026-12-18)
+
+- **Found while re-checking the I-N1/I-N5 row.**
+  `kiseki-control::node_lifecycle::DrainOrchestrator` is constructed in
+  `runtime.rs` and stored in `UiState.drain`, but no request, gRPC
+  service or task reads that field. Since #391 the HTTP drain goes
+  through the control plane instead.
+- **What follows:**
+  - The #374 item 7 fix (`cancel_drain` only on Draining) and its unit
+    test sit in code that no production path calls.
+  - The `@library` drain scenarios in `multi-node-raft.feature` drive
+    that orchestrator, so they witness nothing that ships. Two of them are
+    "Drain refused at RF floor (I-N4)" and "Evicted state is terminal
+    (I-N1)".
+  - The live path's equivalents are the `@integration` I-N4 refusal
+    scenario, `eviction_is_terminal_and_only_follows_a_drain`, and the
+    I-N3/abort scenarios.
+- **Owed, D28l (architect):** retire the library orchestrator and either
+  retarget or delete its scenarios, or make it the control plane's apply
+  side. Deleting tests and choosing a single home for node lifecycle
+  is a scope decision, so neither is done here.
+- The enforcement-map I-N1/I-N5 row is rewritten to the live path and
+  names the dead one.

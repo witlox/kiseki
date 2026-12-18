@@ -8,7 +8,7 @@
 > and 52. A session starting from it starts from a false baseline and then
 > rebuilds state by grepping, which is how the programme loses its thread.
 >
-> **Headline counts, re-measured 2026-12-13** (the only figures in this
+> **Headline counts, re-measured 2026-12-13; a row carrying a later date was re-measured then** (the only figures in this
 > file verified at that date):
 >
 > | | Value | Source |
@@ -19,14 +19,15 @@
 > | Invariant roles under the theorem | **45** safety lemmas, all derived (33 for (T)–(A), 11 + `I-A3` for (N) and `π_adm`) · **23** progress · **9** corollaries · **75** refinements (ρ) · **66** policy obligations = 218 (2026-12-15, derived from the proofs) | `specs/theorem.md` §5 lemma index; `make lemma-index` checks it against the derivation's signatures |
 > | Verified production fns | **159** across the 24 units | sum of `selected[]` over `verification/receipts/*.json` |
 > | Lean theorems replayed | **81** protocol + **11** theorem + **60** bridge (2026-12-17) | `verify.sh` `REPLAY_DECLS`, 152 entries; `Kiseki.Theorem.*` are the theorem's and the bridges' (not `grep '^theorem'`) |
-> | BDD `Scenario:` headers | **402** (36 `@deferred-feature`, 62 `@slow`, 64 `@integration`, 4 `@flaky`) | `specs/features/*.feature` tag census |
-> | …scenarios the runner executes | **370** | 402 − 1 outline + 6 `Examples` − 36 deferred − 1 `@e2e-deferred` = 370; matches the Tier 2 run exactly |
-> | Workspace tests | **2,854** Tier 1 (2,735 + 119 across CI's two invocations) + **31** slow-marked in Tier 2 — re-measured 2026-12-14 | `cargo nextest list --profile fast --workspace --exclude kiseki-acceptance \| wc -l` |
+> | BDD scenario headers | **433** (37 `@deferred-feature`, 62 `@slow`, 95 `@integration`, 4 `@flaky`), re-measured 2026-12-18 | per-scenario tag census, feature-level tags included |
+> | …scenarios the runner executes | **400** | 433 − 1 outline + 6 `Examples` − 37 deferred − 1 `@e2e-deferred` = 400. Tier 2 run 50348177112 (2026-12-18) executed 399, all passing; its tree predates the drain-abort scenario. Tier 2 was green on `main` the same day (push run 50348130651) |
+> | Workspace tests | **2,976** Tier 1 (2,852 + 124 across CI's two invocations) + **33** slow-marked in Tier 2 — re-measured 2026-12-18 | `cargo nextest list --profile fast --workspace --exclude kiseki-acceptance \| wc -l` |
 > | E2e tests | **79** across 18 files | `cd tests/e2e && pytest --collect-only -q` |
 > | Anneal MIR units | **24**, `EXPECTED_UNITS=24` | `verification/verify.sh:17`, 24 `verification/inplace_*` |
 > | Lean protocol modules | **10** + an `AllProtocols` aggregator. 4 were retired 2026-12-15, and all 10 are bridged to the theorem, most conditionally | `verification/protocols/`; verdicts in `enforcement-parity.md` Phases 23b and 23c |
 > | Mechanized theorem | `kiseki_safety`: T∧O∧D∧R∧I∧N∧A and `π_adm` **derived from 45 lemmas**, satisfiable and non-vacuous. (N) is symbolic, with computational soundness assumed. (P) is stated and **not proved** (2026-12-15) | `verification/theorem/` (29 modules incl. 11 bridge); `specs/theorem.md` §8 |
-> | Kernel coverage | **119 / 145** referenced from production — 26 orphaned, 26 allowlisted, **8 wrapper-only, 29 test-only** | `make kernel-coverage` |
+> | Kernel coverage | **127 / 152** referenced from production — 25 orphaned, 25 allowlisted, **8 wrapper-only, 28 test-only** (2026-12-18) | `make kernel-coverage` |
+> | Safety lemma obligations | **9** ENFORCED, **12** WIRED, **24** UNBUILT of 45 (2026-12-18) | `make lemma-obligations` |
 >
 > **The formal-verification lane is the project's correctness mechanism, and
 > its design does not let a proof claim be asserted** — `make verify-lean`
@@ -133,7 +134,7 @@
 >     X, WA and CC from full to partial.
 >   - `I-TQ` and `I-DI` have no claim. Both lost their only module when it
 >     was retired.
-> - **Named:** 182 of 218 are named by some `.lean` file. This figure
+> - **Named:** 183 of 218 (2026-12-18) are named by some `.lean` file. This figure
 >   counts docstring mentions, including IDs whose claims the bridge review
 >   dropped.
 >
@@ -257,8 +258,8 @@
 >
 > **Current sources of truth**: root `CLAUDE.md` (counts and phase),
 > `specs/implementation/enforcement-parity.md` (the programme, its
-> decisions and progress), `specs/escalations/` (**31 files, 23 open** as of
-> 2026-12-15; `ls specs/escalations/*.md | wc -l`; open = no closed or superseded status line).
+> decisions and progress), `specs/escalations/` (**46 files** on 2026-12-18, open count not
+> re-derived; **31 files, 23 open** as of 2026-12-15; `ls specs/escalations/*.md | wc -l`; open = no closed or superseded status line).
 
 **Checkpoint**: 2026-04-26 (post-Phase 14 — backup/restore, security
 hardening, slow-suite Raft, end-to-end tracing). **Everything below this
