@@ -134,7 +134,7 @@
 >     X, WA and CC from full to partial.
 >   - `I-TQ` and `I-DI` have no claim. Both lost their only module when it
 >     was retired.
-> - **Named:** 182 of 218 are named by some `.lean` file. This figure
+> - **Named:** 183 of 218 (2026-12-18) are named by some `.lean` file. This figure
 >   counts docstring mentions, including IDs whose claims the bridge review
 >   dropped.
 >

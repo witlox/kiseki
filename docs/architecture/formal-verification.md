@@ -19,7 +19,7 @@ Where [ADR-037](../decisions/adr/037-test-infrastructure.md) (unit tests, proper
   - All ten modules are connected to the theorem: a bridge in `verification/theorem/` maps each module's model into the abstract one and proves an abstract lemma from the module's own theorems. Most bridges are conditional on hypotheses they state.
   - A module claims only the invariants its theorems support.
   - A bridge that contradicts the spec produces a spec finding (`specs/theorem-gaps.md`), never a weaker proof.
-- **"155 of 218"** counts invariants whose ID a gated README row claims. 182 of 218 are named by some `.lean` file, and that count includes docstring mentions. Both are attribution figures, not proof depth and not enforcement. For protocol rows the attribution gate checks the module's own file, and the bridges are what check support.
+- **"155 of 218"** counts invariants whose ID a gated README row claims. 183 of 218 (2026-12-18) are named by some `.lean` file, and that count includes docstring mentions. Both are attribution figures, not proof depth and not enforcement. For protocol rows the attribution gate checks the module's own file, and the bridges are what check support.
 
 Read every "proves" below as Specified-and-Proven. Whether a rule is **Enforced** is recorded in `specs/escalations/` and `specs/architecture/enforcement-map.md`, not here.
 
@@ -159,7 +159,7 @@ Where pure decision logic lives alongside `serde`-, `tokio`-, or `libc`-dependen
 `python3 verification/invariant-attribution.py --coverage` computes two figures:
 
 - **155 of 218 invariants are claimed** by a README row, and the attribution gate checks every such claim.
-- **182 of 218 are named** by some `.lean` file outside `verification/theorem/`.
+- **183 of 218 are named** (2026-12-18) by some `.lean` file outside `verification/theorem/`.
 
 Lemma hypotheses are excluded by rule, because naming an ID as a hypothesis assumes the invariant rather than proving it.
 
