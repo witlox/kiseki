@@ -251,9 +251,6 @@ impl StorageAdminGrpc {
         self
     }
 
-    /// Record a change to one tuning parameter (I-A6): name, old value,
-    /// new value and admin identity. The timestamp is filled by
-    /// `AuditOps::append` (ADR-057 §4).
     /// I-T4c: run a cluster admin's pool modification under audit, with
     /// the admin's identity. System-scoped for now: routing it to each
     /// affected tenant's shard needs a pool -> tenant map that does not
