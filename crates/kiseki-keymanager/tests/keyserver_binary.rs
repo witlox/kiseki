@@ -108,14 +108,16 @@ async fn client(
         .tls_config(tls)
         .unwrap()
         .connect_timeout(Duration::from_secs(2));
-    let deadline = Instant::now() + Duration::from_secs(20);
+    // 60 s: a three-keyserver start under the full Tier 1 load once took
+    // over 20 s; alone it takes under 1 s (2026-12-19).
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Ok(ch) = endpoint.connect().await {
             return KeyManagerServiceClient::new(ch);
         }
         assert!(
             Instant::now() < deadline,
-            "keyserver did not accept an mTLS connection within 20s"
+            "keyserver did not accept an mTLS connection within 60s"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
