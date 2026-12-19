@@ -7808,3 +7808,32 @@ untouched by the PR) and passed on `gh run rerun --failed`.
 - **Found, not fixed:** `control_role_for` (ControlService) treats every
   non-admin certificate as a tenant admin, SRE certificates included.
   This is part of D26a-ii.
+
+**Merged (2026-12-19):** PR #403, `66285da6`. Every required check
+passed. Tier 2 run 50483822213 ran 404 scenarios, all passing, at the
+first attempt.
+
+### D26b, D26c, D29b: analyst entries (2026-12-19)
+
+- **G41a (D26b):** the (N) shred line covers live nodes and rejoining
+  nodes. Physical media remanence and pre-shred backups are outside the
+  theorem. Added to the prose under (N) and to §8 *Assumed*; the formula
+  is unchanged. Enforcement (per-tenant erasable record keys, #362) is
+  still Phase 26 step 8.
+- **G41b (D26c):** I-O3 is amended. The node gateway is inside the trust
+  domain of each tenant it serves, on condition that its tenant key cache
+  is locked in memory and excluded from core dumps. Checked today:
+  - `kiseki-crypto`'s `SystemMasterKey` mlocks its page (best-effort).
+  - The tenant keys the gateway caches (`TenantKeys`, `Zeroizing` only)
+    are not mlocked.
+  - `kiseki-server`'s `integrity::disable_core_dumps` and
+    `lock_memory_pages` have no caller.
+  - **Owed (D26c build):** mlock and `MADV_DONTDUMP` the tenant key
+    cache, and disable core dumps at boot. Also owed: what a node does
+    when mlock fails.
+- **G41c (D29b):** recorded as decided and not yet amended. The Lean
+  change (a *deferred* data-plane class: route (a) owed from `δ_A`, a
+  crash gap allowed except for backpressure tenants, no aggregate) is the
+  next spec PR. Until it lands, data-plane audit must stay synchronous.
+- **Gates run:** `theorem-sync`, `lemma-index` and
+  `invariant-attribution` all pass.

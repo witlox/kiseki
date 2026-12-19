@@ -326,3 +326,17 @@ after the second pass below. G40c was resolved in Phase 25 (2026-12-17).
     answered on recovery by a gap record naming the class, the tenant
     and the interval, in route (d)'s shape. Otherwise (A) weakens without
     saying so.
+
+### G41 — the owner's 2026-12-18 decisions on key custody and audit timing
+
+Three decisions from the architect and adversary pass on Phase 26–29's
+owed items (`implementation/enforcement-parity.md`, "Owner decisions on
+the reviewed items (2026-12-18)") change what the theorem promises. They
+are recorded here so the statement and its scope say the same thing.
+
+| ID | Where | Defect | Resolution |
+|---|---|---|---|
+| G41a | §4 (N) shred line, §8 *Assumed* | The shred line quantifies over every principal, "Kiseki included", after `τ+β`. A principal that reads raw media, or a backup taken before `τ`, can still hold the wrapped tenant root and the KEK that wrapped it: a self-contained system cannot erase physical media remanence or copies outside itself (GH #362; only an HSM closes it, #347, out of scope). As written, the line promised that too | **Resolved 2026-12-19 (D26b, owner, 2026-12-18).** Erasure is guaranteed for key material on live nodes and on a node that rejoins after the shred. Physical media remanence and backups are outside the theorem, stated in §8 *Assumed* and in the prose under (N). Mechanism decided: per-tenant erasable record keys, not snapshot plus log purge. The formula is unchanged; its scope is now stated. Enforcement owed (Phase 26 step 8, #362) |
+| G41b | `I-O3`, Ax-K | The node gateway serves many tenants in one process and holds each served tenant's key material while it encrypts or decrypts (`docs/security/model.md`, "Gateway memory"). Ax-K admits `K_t` only in processes inside `t`'s trust domain, and `I-O3` placed only stream processors there, so the gateway, which every protocol read and write passes through, sat outside Ax-K (GH #364) | **Resolved 2026-12-19 (D26c, owner, 2026-12-18).** The node gateway is inside the trust domain of each tenant it serves, as stream processors are, on condition that its key cache is locked in memory and excluded from core dumps. `I-O3` is amended to say so. Enforcement owed: `kiseki-server`'s `integrity::lock_memory_pages` and `disable_core_dumps` exist and nothing calls them (*checked* 2026-12-19) |
+| G41c | §4 (A) E_sec table, `Cls`, `I_NG7` | The table records tenant data-plane operations by route (a), owed at once: the record must be in `𝒜` the step after the event. Recording each operation durably before its acknowledgement costs one audit write per data-plane request on the hot path (D29b) | **Decided 2026-12-18 (D29b, owner): an audit record need not be durable before the client is acknowledged.** Owed: an amendment making the data-plane class *deferred*, meaning its record is owed from `δ_A` after the event by route (a), and a window lost to a crash is answered by a gap record, never for a tenant in backpressure mode. Unlike a windowed class, it gets no aggregate. Lean: `Cls`, `Exec.due`, `Exec.windowLost`, `I_NG7`. Until it lands, code must keep recording data-plane events at once |
+
