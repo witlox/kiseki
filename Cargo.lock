@@ -2143,6 +2143,7 @@ dependencies = [
  "kiseki-log",
  "kiseki-proto",
  "kiseki-tracing",
+ "kiseki-transport",
  "parking_lot 0.12.5",
  "postcard",
  "prometheus",

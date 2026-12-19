@@ -100,18 +100,27 @@ impl OpenRaftAuditStore {
             std::fs::create_dir_all(&raft_dir).ok();
             let log_path = raft_dir.join("audit");
             let log_store =
-                FjallRaftLogStore::<C>::open(&log_path).map_err(|_| AuditError::Unavailable)?;
+                FjallRaftLogStore::<C>::open(&log_path).map_err(|e| {
+                    tracing::warn!(error = %e, path = %log_path.display(), "audit raft log store: open failed");
+                    AuditError::Unavailable
+                })?;
             let has_state = log_store.has_state();
             let raft = if peers.len() > 1 {
                 let network = TcpNetworkFactory::<C>::new(AUDIT_RAFT_GROUP_ID);
                 Raft::new(node_id, config, network, log_store, state_machine)
                     .await
-                    .map_err(|_e| AuditError::Unavailable)?
+                    .map_err(|e| {
+                        tracing::warn!(error = %e, "audit raft: start failed");
+                        AuditError::Unavailable
+                    })?
             } else {
                 let network = StubNetworkFactory::<C>::new();
                 Raft::new(node_id, config, network, log_store, state_machine)
                     .await
-                    .map_err(|_e| AuditError::Unavailable)?
+                    .map_err(|e| {
+                        tracing::warn!(error = %e, "audit raft: start failed");
+                        AuditError::Unavailable
+                    })?
             };
             (raft, has_state)
         } else {
@@ -120,12 +129,18 @@ impl OpenRaftAuditStore {
                 let network = TcpNetworkFactory::<C>::new(AUDIT_RAFT_GROUP_ID);
                 Raft::new(node_id, config, network, log_store, state_machine)
                     .await
-                    .map_err(|_e| AuditError::Unavailable)?
+                    .map_err(|e| {
+                        tracing::warn!(error = %e, "audit raft: start failed");
+                        AuditError::Unavailable
+                    })?
             } else {
                 let network = StubNetworkFactory::<C>::new();
                 Raft::new(node_id, config, network, log_store, state_machine)
                     .await
-                    .map_err(|_e| AuditError::Unavailable)?
+                    .map_err(|e| {
+                        tracing::warn!(error = %e, "audit raft: start failed");
+                        AuditError::Unavailable
+                    })?
             };
             (raft, false)
         };
@@ -322,9 +337,19 @@ mod restart_tests {
         store.raft.shutdown().await.expect("shutdown");
         drop(store);
 
-        let reopened = OpenRaftAuditStore::new(1, &peers, Some(dir.path()))
-            .await
-            .expect("reopen");
+        // A real restart is a new process. Here the first store's log may
+        // still be releasing its files when the second opens them, which
+        // under a loaded `make` took long enough to fail a single attempt.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let reopened = loop {
+            match OpenRaftAuditStore::new(1, &peers, Some(dir.path())).await {
+                Ok(s) => break s,
+                Err(e) => {
+                    assert!(tokio::time::Instant::now() < deadline, "reopen: {e:?}");
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+            }
+        };
         reopened
             .raft
             .wait(Some(std::time::Duration::from_secs(10)))

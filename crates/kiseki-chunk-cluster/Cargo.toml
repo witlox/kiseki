@@ -24,6 +24,7 @@ fjall = "3.1"
 futures = "0.3"
 kiseki-chunk = { workspace = true }
 kiseki-common = { workspace = true }
+kiseki-transport = { workspace = true }
 kiseki-composition = { workspace = true }
 kiseki-crypto = { workspace = true }
 kiseki-log = { workspace = true }

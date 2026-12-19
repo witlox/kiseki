@@ -55,17 +55,22 @@ pub fn verify_fabric_san(cert_der: &[u8]) -> Result<String, FabricAuthError> {
         return Err(FabricAuthError::MissingSan);
     };
 
-    for name in &san.general_names {
-        if let GeneralName::URI(uri) = name {
-            if let Some(node_id) = uri.strip_prefix(FABRIC_SAN_PREFIX) {
-                if node_id.is_empty() {
-                    return Err(FabricAuthError::EmptyNodeId);
-                }
-                return Ok(node_id.to_owned());
-            }
-        }
+    // The exact rule the Raft listener applies (`roles::cluster_role_id`):
+    // trust domain `cluster`, path exactly `fabric/<id>`. A prefix match
+    // accepted `spiffe://cluster/fabric/a/b`, which Raft refuses
+    // (2026-12-19), so the two gates disagreed about who is a node.
+    if let Some(node_id) =
+        kiseki_transport::roles::cluster_role_id(cert_der, kiseki_transport::roles::ROLE_FABRIC)
+    {
+        return Ok(node_id);
     }
-
+    let empty_id = san
+        .general_names
+        .iter()
+        .any(|name| matches!(name, GeneralName::URI(uri) if *uri == FABRIC_SAN_PREFIX));
+    if empty_id {
+        return Err(FabricAuthError::EmptyNodeId);
+    }
     Err(FabricAuthError::NotFabricRole)
 }
 
@@ -92,6 +97,26 @@ mod tests {
         )]);
         let node_id = verify_fabric_san(&der).expect("fabric SAN accepted");
         assert_eq!(node_id, "node-1");
+    }
+
+    /// The fabric check and the Raft listener's role check agree: a URI
+    /// with a path below the node id, or a tenant URI, is not a fabric
+    /// identity. The prefix match accepted `spiffe://cluster/fabric/a/b`,
+    /// which the Raft listener refuses (found 2026-12-19).
+    #[test]
+    fn only_an_exact_fabric_uri_is_a_fabric_identity() {
+        for uri in [
+            "spiffe://cluster/fabric/node-1/extra",
+            "spiffe://cluster/fabric/",
+            "spiffe://kiseki/tenant/00000000-0000-0000-0000-000000000001",
+            "spiffe://other/fabric/node-1",
+        ] {
+            let der = cert_with_sans(vec![SanType::URI(uri.try_into().unwrap())]);
+            assert!(
+                verify_fabric_san(&der).is_err(),
+                "{uri} is not a fabric identity"
+            );
+        }
     }
 
     #[test]

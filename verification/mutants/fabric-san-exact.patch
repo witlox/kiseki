@@ -1,0 +1,23 @@
+diff --git a/crates/kiseki-chunk-cluster/src/auth.rs b/crates/kiseki-chunk-cluster/src/auth.rs
+--- a/crates/kiseki-chunk-cluster/src/auth.rs
++++ b/crates/kiseki-chunk-cluster/src/auth.rs
+@@ -59,10 +59,15 @@
+     // trust domain `cluster`, path exactly `fabric/<id>`. A prefix match
+     // accepted `spiffe://cluster/fabric/a/b`, which Raft refuses
+     // (2026-12-19), so the two gates disagreed about who is a node.
+-    if let Some(node_id) =
+-        kiseki_transport::roles::cluster_role_id(cert_der, kiseki_transport::roles::ROLE_FABRIC)
+-    {
+-        return Ok(node_id);
++    // MUTANT: the pre-2026-12-19 prefix match.
++    for name in &san.general_names {
++        if let GeneralName::URI(uri) = name {
++            if let Some(node_id) = uri.strip_prefix(FABRIC_SAN_PREFIX) {
++                if !node_id.is_empty() {
++                    return Ok(node_id.to_owned());
++                }
++            }
++        }
+     }
+     let empty_id = san
+         .general_names
