@@ -3529,11 +3529,18 @@ pub(crate) fn http_admin_actor(
     } else {
         "http-admin-token"
     };
+    // The claim is untrusted input copied into every lifecycle record, so
+    // it is capped (adversary 2026-12-19: unbounded up to the JSON body
+    // limit).
     let claimed = claimed.map_or_else(String::new, |c| {
+        let c: String = c.chars().take(MAX_CLAIMED_OPERATOR_CHARS).collect();
         format!(" (operator claimed: {c:?}, unverified)")
     });
     (actor, claimed)
 }
+
+/// The longest operator name a drain request may claim into the audit log.
+const MAX_CLAIMED_OPERATOR_CHARS: usize = 64;
 
 /// `POST /admin/drains/cancel` (I-N7): replacements already made stay.
 async fn api_drain_cancel(
@@ -3546,6 +3553,19 @@ async fn api_drain_cancel(
             axum::Json(serde_json::json!({"error": "cluster control not wired"})),
         );
     };
+    // As `api_drain` does: an unknown node is refused before anything is
+    // recorded or proposed (adversary 2026-12-19).
+    if !state
+        .node_info
+        .raft_peers
+        .iter()
+        .any(|(id, _)| *id == body.node_id)
+    {
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({"error": format!("unknown node {}", body.node_id)})),
+        );
+    }
     let cmd = crate::cluster_control::ControlCommand::SetNodeDraining {
         node_id: kiseki_common::ids::NodeId(body.node_id),
         draining: false,
@@ -4328,6 +4348,38 @@ mod tests {
         .await
         .into_response()
         .status()
+    }
+
+    /// Adversary 2026-12-19: cancelling a drain on a node the cluster does
+    /// not have is refused, and records nothing.
+    #[tokio::test]
+    async fn cancelling_a_drain_on_an_unknown_node_is_refused() {
+        let log = Arc::new(kiseki_audit::store::AuditLog::new());
+        let state = drain_state(Arc::clone(&log) as AuditHandle).await;
+        let status = api_drain_cancel(
+            State(state),
+            axum::Json(DrainBody {
+                node_id: 99,
+                admin: None,
+            }),
+        )
+        .await
+        .into_response()
+        .status();
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(log.total_events(), 0);
+    }
+
+    /// The claimed operator name is capped before it reaches a record.
+    #[test]
+    fn a_claimed_operator_name_is_capped() {
+        let long = "m".repeat(10_000);
+        let (_, claimed) = http_admin_actor(&crate::web::auth::AuthConfig::default(), Some(&long));
+        assert!(
+            claimed.len() < 2 * MAX_CLAIMED_OPERATOR_CHARS,
+            "{}",
+            claimed.len()
+        );
     }
 
     /// D29d(d), route (a), for I-N6: a drain the audit log cannot record

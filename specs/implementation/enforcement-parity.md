@@ -9007,3 +9007,22 @@ check passed.
     tenant data reaches the system shard.
   - `D29a-ii-lease.patch` was regenerated after this edit shifted its
     context, and re-run (killed).
+- **Adversary LOW findings fixed (2026-12-19, stacked on #434):**
+  - **Unknown node:** `api_drain_cancel` now refuses a node the cluster
+    does not have with 404, before recording or proposing anything, as
+    `api_drain` does. Test:
+    `cancelling_a_drain_on_an_unknown_node_is_refused`. Mutant:
+    `drain-cancel-unknown-node.patch`.
+  - **Claim length:** `http_admin_actor` caps the claimed operator name at
+    64 characters before it reaches any lifecycle record. Test:
+    `a_claimed_operator_name_is_capped`. Mutant:
+    `claimed-operator-cap.patch`.
+  - **Nit:** the orphan I-A6 doc line above `audit_pool_modification`
+    was removed.
+  - **Still open:**
+    - `drain_capacity_refusal`'s fire-and-forget append. It is a
+      refusal with no effect, so the change would be consistency only;
+    - evictor noise under a persistent proposal failure;
+    - lease record volume;
+    - the TCP-framed SAN refusal audits nothing;
+    - `peer_principal` is `None` in the interceptor.
