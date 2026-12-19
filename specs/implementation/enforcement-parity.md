@@ -9044,3 +9044,20 @@ check passed.
   lease and cross-tenant read are moved. Remaining:
   - the security-downgrade record (`metrics.rs`, `runtime.rs`);
   - AuthFailure, reclassified as outside E_sec (D13b).
+- **D29a-ii, the I-A3 downgrade (2026-12-19):**
+  - `emit_cross_tenant_audit_posture` commits the
+    `SecurityDowngradeEnabled` record at boot. The downgrade takes effect
+    only once that record is committed.
+  - If the log refuses it, `audit_cross_tenant_read` is switched off for
+    the process, an error is logged, and cross-tenant reads stay refused.
+  - Test: `the_audit_downgrade_applies_only_once_recorded`. Mutant:
+    `D29a-ii-downgrade.patch` (the flag is left on), which fails it.
+  - **D29a-ii is now complete for every production emitter in E_sec.**
+    AuthFailure goes by D13b; key rotation by D29c.
+  - **Nit owed:** `RefusingAudit` is now duplicated in five test modules.
+    A shared test double in `kiseki-audit` behind a `testing` feature
+    would remove the copies.
+  - **Next in D29a:** the origin idempotency key `(origin_node,
+    origin_seq)`, then 2c (forwarding, with the adversary's changes),
+    then 2d (`ReplicatedAudit` overriding `append_committed` with the
+    quorum commit, which is where every slice above starts to bite).

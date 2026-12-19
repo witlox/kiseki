@@ -848,8 +848,12 @@ impl Default for KisekiMetrics {
 /// boot while it is active, following the ADR-038 §D4.2 precedent used for
 /// the plaintext-NFS fallback. Written to the system shard — it is a
 /// cluster posture, not any one tenant's event.
-fn emit_cross_tenant_audit_posture(
-    auth: &crate::web::auth::AuthConfig,
+///
+/// Route (a) (D29d(d), 2026-12-19): the downgrade takes effect only once
+/// its record is committed. If the audit log refuses it, the opt-in is
+/// switched off for this process and cross-tenant reads stay refused.
+async fn emit_cross_tenant_audit_posture(
+    auth: &mut crate::web::auth::AuthConfig,
     audit: Option<&crate::web::admin_extra::AuditHandle>,
     node_id: u64,
 ) {
@@ -864,7 +868,7 @@ fn emit_cross_tenant_audit_posture(
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
-        store.append(AuditEvent {
+        let committed = store.append_committed(AuditEvent {
             sequence: kiseki_common::ids::SequenceNumber(0),
             timestamp: DeltaTimestamp {
                 hlc: HybridLogicalClock {
@@ -885,6 +889,16 @@ fn emit_cross_tenant_audit_posture(
 (I-A3 downgrade) — operator opted in via KISEKI_AUDIT_CROSS_TENANT_READ=true"
                 .to_string(),
         });
+        if let Err(e) = committed.await {
+            auth.audit_cross_tenant_read = false;
+            tracing::error!(
+                target: "kiseki::audit::security",
+                error = %e,
+                "KISEKI_AUDIT_CROSS_TENANT_READ=true not applied: the audit log \
+            refused the downgrade record, so cross-tenant audit reads stay refused (I-A3)"
+            );
+            return;
+        }
     }
     tracing::warn!(
         target: "kiseki::audit::security",
@@ -935,9 +949,9 @@ pub async fn run_metrics_server(
     let metrics_for_ui = metrics.clone();
     // Built before `UiState` so the state can carry it: the D5 audit
     // fan-out needs the admin token to query a peer's `/admin/audit/query`.
-    let auth = web::auth::AuthConfig::from_env();
+    let mut auth = web::auth::AuthConfig::from_env();
 
-    emit_cross_tenant_audit_posture(&auth, audit.as_ref(), node_info.node_id);
+    emit_cross_tenant_audit_posture(&mut auth, audit.as_ref(), node_info.node_id).await;
 
     let ui_state = web::api::UiState {
         aggregator: std::sync::Arc::clone(&aggregator),
@@ -1161,5 +1175,67 @@ mod tests {
         );
         ready.store(true, std::sync::atomic::Ordering::Release);
         assert_eq!(health_status(&ready), (axum::http::StatusCode::OK, "OK"));
+    }
+
+    /// An audit store that refuses every committed append.
+    struct RefusingAudit;
+    impl kiseki_audit::AuditOps for RefusingAudit {
+        fn append(&self, _e: kiseki_audit::event::AuditEvent) {}
+        fn query(
+            &self,
+            _q: &kiseki_audit::store::AuditQuery,
+        ) -> Vec<kiseki_audit::event::AuditEvent> {
+            Vec::new()
+        }
+        fn tip(&self, _t: Option<kiseki_common::ids::OrgId>) -> kiseki_common::ids::SequenceNumber {
+            kiseki_common::ids::SequenceNumber(0)
+        }
+        fn total_events(&self) -> usize {
+            0
+        }
+        fn tenant_export(
+            &self,
+            _t: kiseki_common::ids::OrgId,
+        ) -> Vec<kiseki_audit::event::AuditEvent> {
+            Vec::new()
+        }
+        fn append_committed<'a>(
+            &'a self,
+            _e: kiseki_audit::event::AuditEvent,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), kiseki_audit::error::AuditError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(std::future::ready(Err(
+                kiseki_audit::error::AuditError::Unavailable,
+            )))
+        }
+    }
+
+    /// D29d(d), route (a): the I-A3 downgrade applies only once its
+    /// record is committed.
+    #[tokio::test]
+    async fn the_audit_downgrade_applies_only_once_recorded() {
+        let opted_in = || crate::web::auth::AuthConfig {
+            audit_cross_tenant_read: true,
+            ..Default::default()
+        };
+        let refusing: crate::web::admin_extra::AuditHandle = std::sync::Arc::new(RefusingAudit);
+        let mut auth = opted_in();
+        emit_cross_tenant_audit_posture(&mut auth, Some(&refusing), 1).await;
+        assert!(
+            !auth.audit_cross_tenant_read,
+            "the downgrade applied without its record"
+        );
+
+        let log = std::sync::Arc::new(kiseki_audit::store::AuditLog::new());
+        let handle: crate::web::admin_extra::AuditHandle = log.clone();
+        let mut auth = opted_in();
+        emit_cross_tenant_audit_posture(&mut auth, Some(&handle), 1).await;
+        assert!(auth.audit_cross_tenant_read);
+        assert_eq!(kiseki_audit::AuditOps::total_events(log.as_ref()), 1);
     }
 }
