@@ -360,6 +360,51 @@ impl OpenRaftKeyStore {
         }
     }
 
+    /// D26c-ii: agree the key group's deployment profile. The leader
+    /// records `own` if, after a linearizable read, none is recorded;
+    /// every member then compares. A member whose profile differs from
+    /// the group's is refused (the profile is per cluster, owner decision
+    /// 2026-12-19).
+    ///
+    /// # Errors
+    /// The recorded profile is not `own`.
+    pub async fn agree_group_profile(
+        &self,
+        own: kiseki_common::profile::Profile,
+    ) -> Result<(), String> {
+        loop {
+            let recorded = self.state.lock().await.profile.clone();
+            match recorded {
+                Some(p) if p == own.name() => return Ok(()),
+                Some(p) => {
+                    return Err(format!(
+                        "this keyserver runs KISEKI_PROFILE={} but its key group's profile is \
+                         {p}; a member may not run a different profile from its group (D26c-ii)",
+                        own.name()
+                    ))
+                }
+                None => {}
+            }
+            if self.raft.current_leader().await == Some(self.node_id)
+                && self
+                    .raft
+                    .ensure_linearizable(openraft::ReadPolicy::ReadIndex)
+                    .await
+                    .is_ok()
+                && self.state.lock().await.profile.is_none()
+            {
+                let _ = self
+                    .raft
+                    .client_write(KeyCommand::SetGroupProfile {
+                        profile: own.name().to_owned(),
+                    })
+                    .await;
+                continue;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
     /// Whether this member currently believes it leads the group.
     /// Writes (`rotate`, `mark_migration_complete`) succeed only there.
     pub async fn is_leader(&self) -> bool {

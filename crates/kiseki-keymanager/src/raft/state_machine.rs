@@ -45,6 +45,9 @@ struct KeySnapshot {
     /// D26a break-glass requests.
     #[serde(default)]
     shred_requests: Vec<crate::break_glass::BreakGlassShred>,
+    /// D26c-ii: the group's recorded deployment profile.
+    #[serde(default)]
+    profile: Option<String>,
 }
 
 /// An epoch entry in the live state machine.
@@ -71,6 +74,8 @@ pub(crate) struct StateMachineInner {
     /// D26a break-glass shred requests, by id; ids are assigned in apply
     /// order, one past the largest so far.
     pub shred_requests: BTreeMap<u64, crate::break_glass::BreakGlassShred>,
+    /// D26c-ii: the group's deployment profile, once recorded.
+    pub profile: Option<String>,
     pub last_applied_log: Option<LogIdOf<C>>,
     pub last_membership: StoredMembershipOf<C>,
 }
@@ -89,6 +94,7 @@ impl StateMachineInner {
             tenants: BTreeMap::new(),
             shredded: BTreeSet::new(),
             shred_requests: BTreeMap::new(),
+            profile: None,
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
         }
@@ -117,6 +123,7 @@ impl StateMachineInner {
                 .collect(),
             shredded: self.shredded.iter().copied().collect(),
             shred_requests: self.shred_requests.values().cloned().collect(),
+            profile: self.profile.clone(),
         }
     }
 
@@ -217,6 +224,13 @@ impl StateMachineInner {
             | KeyCommand::ApproveTenantShred { .. }
             | KeyCommand::RespondTenantShred { .. }
             | KeyCommand::ExecuteTenantShred { .. } => self.apply_break_glass(cmd),
+            KeyCommand::SetGroupProfile { profile } => {
+                // The first record stands.
+                if self.profile.is_none() {
+                    self.profile = Some(profile.clone());
+                }
+                KeyResponse::Ok
+            }
         }
     }
 
@@ -436,6 +450,7 @@ impl RaftStateMachine<C> for KeyStateMachine {
             .iter()
             .map(|r| (r.id, r.clone()))
             .collect();
+        inner.profile.clone_from(&snap.profile);
         inner.last_applied_log = meta.last_log_id;
         inner.last_membership = meta.last_membership.clone();
         Ok(())

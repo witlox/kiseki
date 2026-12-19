@@ -103,7 +103,7 @@ background and serves once the key arrives.
 | `KISEKI_DATA_DIR` | `PathBuf` | (required) | Key-group Raft log (sealed at rest) |
 | `KISEKI_CA_PATH`, `KISEKI_CERT_PATH`, `KISEKI_KEY_PATH` | `PathBuf` | (required) | The keyserver's own certificate must carry the `keyserver` role |
 | `KISEKI_CRL_PATH` | `PathBuf` | (none) | Optional CRL |
-| `KISEKI_PROFILE` | `production`\|`test`\|`dev` | `production` | Under `production` the keyserver does not start if key memory cannot be locked (D26c-i) or if `KISEKI_KEYSERVER_SHRED_WINDOW_SECS` is below 24 h (D26a-iv). The key group does not yet record a cluster profile; the storage cluster does. |
+| `KISEKI_PROFILE` | `production`\|`test`\|`dev` | `production` | Under `production` the keyserver does not start if key memory cannot be locked (D26c-i) or if `KISEKI_KEYSERVER_SHRED_WINDOW_SECS` is below 24 h (D26a-iv). The key group records its first leader's profile; a member whose own differs does not start, and `CurrentEpoch` reports the group's profile so a storage node of another profile exits (D26c-ii). |
 | `KISEKI_KEYSERVER_SHRED_WINDOW_SECS` | seconds | `86400` | The break-glass shred objection window (D26a). Below 24 h only under `test` or `dev`. |
 
 ---

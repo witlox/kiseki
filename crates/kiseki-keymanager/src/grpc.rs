@@ -31,6 +31,9 @@ pub struct KeyManagerGrpc<T: KeyManagerOps + ?Sized> {
     /// requires a cluster role. `false` everywhere else (the storage
     /// server's own UI-facing instance): no key material leaves.
     delivering: bool,
+    /// D26c-ii: the key group's profile, reported in `CurrentEpoch`.
+    /// Empty when not set.
+    profile: String,
 }
 
 impl<T: KeyManagerOps + ?Sized> KeyManagerGrpc<T> {
@@ -40,6 +43,7 @@ impl<T: KeyManagerOps + ?Sized> KeyManagerGrpc<T> {
         Self {
             ops,
             delivering: false,
+            profile: String::new(),
         }
     }
 
@@ -52,7 +56,16 @@ impl<T: KeyManagerOps + ?Sized> KeyManagerGrpc<T> {
         Self {
             ops,
             delivering: true,
+            profile: String::new(),
         }
+    }
+
+    /// Report `profile` as the key group's deployment profile (D26c-ii).
+    /// The keyserver passes its own, which it has agreed with the group.
+    #[must_use]
+    pub fn with_profile(mut self, profile: &str) -> Self {
+        profile.clone_into(&mut self.profile);
+        self
     }
 
     /// In delivering mode, require the caller's certificate to carry one
@@ -158,6 +171,7 @@ impl<T: KeyManagerOps + Send + Sync + ?Sized + 'static> KeyManagerService for Ke
         Ok(Response::new(CurrentEpochResponse {
             current: Some(to_proto_epoch(epoch)),
             retained,
+            profile: self.profile.clone(),
         }))
     }
 

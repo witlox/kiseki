@@ -151,6 +151,9 @@ pub struct MasterKeyEpochs {
     pub retained: Vec<KeyEpoch>,
     /// The keys for retained epochs not in the caller's `have` list.
     pub fetched: Vec<SystemMasterKey>,
+    /// D26c-ii: the key group's deployment profile; empty if the
+    /// keyserver did not report one.
+    pub profile: String,
 }
 
 /// Ask the first keyserver that answers for the current and retained
@@ -187,6 +190,7 @@ async fn epochs_from(
         .await
         .map_err(|s| format!("keyserver {addr}: CurrentEpoch: {}", s.message()))?
         .into_inner();
+    let profile = resp.profile.clone();
     let current = resp
         .current
         .ok_or_else(|| format!("keyserver {addr}: no current epoch"))?;
@@ -227,6 +231,7 @@ async fn epochs_from(
         current: KeyEpoch(current.value),
         retained,
         fetched,
+        profile,
     })
 }
 
