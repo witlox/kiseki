@@ -2463,12 +2463,17 @@ where
 #[must_use]
 pub fn control_role_for(leaf: Option<&[u8]>) -> kiseki_control::grpc::authz::CallerRole {
     use kiseki_control::grpc::authz::CallerRole;
-    match leaf {
-        None => CallerRole::Unknown,
-        Some(cert) if kiseki_transport::roles::admin_identity(cert).is_some() => {
-            CallerRole::ClusterAdmin
-        }
-        Some(_) => CallerRole::TenantAdmin,
+    use kiseki_transport::roles::{admin_role, tenant_identity, AdminRole};
+    let Some(cert) = leaf else {
+        return CallerRole::Unknown;
+    };
+    match admin_role(cert) {
+        Some((AdminRole::ClusterAdmin, _)) => CallerRole::ClusterAdmin,
+        Some((AdminRole::SreOnCall | AdminRole::SreIncidentResponse, _)) => CallerRole::Sre,
+        // Before 2026-12-19 every other certificate (an SRE's, a node's,
+        // any workload's) was `TenantAdmin` of nothing in particular, and
+        // the tenant methods checked no role at all (D26a-ii).
+        None => tenant_identity(cert).map_or(CallerRole::Unknown, CallerRole::Tenant),
     }
 }
 
@@ -2621,12 +2626,13 @@ mod tests {
     }
 
     /// ADR-025: only a certificate with the admin OU makes a
-    /// `ControlService` cluster admin; another certificate is tenant-level,
-    /// none is unknown.
+    /// `ControlService` cluster admin. An SRE OU makes an SRE. A canonical
+    /// tenant SAN makes that tenant. Anything else, a bare OU included, is
+    /// unknown: before D26a-ii it was "tenant admin" of no tenant.
     #[test]
     fn control_role_comes_from_the_certificate() {
         use kiseki_control::grpc::authz::CallerRole;
-        let cert = |ou: Option<&str>| {
+        let cert = |ou: Option<&str>, san: Option<&str>| {
             let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
             params
                 .distinguished_name
@@ -2636,18 +2642,38 @@ mod tests {
                     .distinguished_name
                     .push(rcgen::DnType::OrganizationalUnitName, ou);
             }
+            if let Some(san) = san {
+                params.subject_alt_names = vec![rcgen::SanType::URI(
+                    rcgen::string::Ia5String::try_from(san).unwrap(),
+                )];
+            }
             let key = rcgen::KeyPair::generate().unwrap();
             params.self_signed(&key).unwrap().der().to_vec()
         };
+        let org = uuid::Uuid::from_u128(42);
         assert_eq!(
-            control_role_for(Some(&cert(Some("admin")))),
+            control_role_for(Some(&cert(Some("admin"), None))),
             CallerRole::ClusterAdmin
         );
         assert_eq!(
-            control_role_for(Some(&cert(Some("tenant-x")))),
-            CallerRole::TenantAdmin
+            control_role_for(Some(&cert(Some("sre-on-call"), None))),
+            CallerRole::Sre
         );
-        assert_eq!(control_role_for(Some(&cert(None))), CallerRole::TenantAdmin);
+        assert_eq!(
+            control_role_for(Some(&cert(
+                None,
+                Some(&format!("spiffe://kiseki/tenant/{org}"))
+            ))),
+            CallerRole::Tenant(kiseki_common::ids::OrgId(org))
+        );
+        assert_eq!(
+            control_role_for(Some(&cert(Some("tenant-x"), None))),
+            CallerRole::Unknown
+        );
+        assert_eq!(
+            control_role_for(Some(&cert(None, None))),
+            CallerRole::Unknown
+        );
         assert_eq!(control_role_for(None), CallerRole::Unknown);
     }
     use kiseki_chunk::pool::{AffinityPool, DeviceClass, DurabilityStrategy, PoolDevice};

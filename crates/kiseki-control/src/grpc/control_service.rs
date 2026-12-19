@@ -112,6 +112,7 @@ impl ControlService for ControlGrpc {
         request: Request<pb::CreateOrganizationRequest>,
     ) -> Result<Response<pb::CreateOrganizationResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.CreateOrganization");
+        super::authz::require_admin(&request)?;
         let req = request.into_inner();
         let id = uuid::Uuid::new_v4().to_string();
         let org = Organization {
@@ -133,6 +134,12 @@ impl ControlService for ControlGrpc {
         request: Request<pb::CreateProjectRequest>,
     ) -> Result<Response<pb::CreateProjectResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.CreateProject");
+        let org = request
+            .get_ref()
+            .org_id
+            .as_ref()
+            .map_or("", |o| o.value.as_str());
+        super::authz::require_admin_or_tenant(&request, org)?;
         let req = request.into_inner();
         let org_id = req
             .org_id
@@ -160,6 +167,12 @@ impl ControlService for ControlGrpc {
         request: Request<pb::CreateWorkloadRequest>,
     ) -> Result<Response<pb::CreateWorkloadResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.CreateWorkload");
+        let org = request
+            .get_ref()
+            .org_id
+            .as_ref()
+            .map_or("", |o| o.value.as_str());
+        super::authz::require_admin_or_tenant(&request, org)?;
         let req = request.into_inner();
         let org_id = req
             .org_id
@@ -192,6 +205,12 @@ impl ControlService for ControlGrpc {
         request: Request<pb::GetOrganizationRequest>,
     ) -> Result<Response<pb::Organization>, Status> {
         let _s = kiseki_tracing::span("ControlService.GetOrganization");
+        let org = request
+            .get_ref()
+            .org_id
+            .as_ref()
+            .map_or("", |o| o.value.as_str());
+        super::authz::require_admin_or_tenant(&request, org)?;
         let req = request.into_inner();
         let org_id = req.org_id.as_ref().map_or("", |o| o.value.as_str());
         let org = self.tenants.get_org(org_id).map_err(|e| to_status(&e))?;
@@ -211,6 +230,7 @@ impl ControlService for ControlGrpc {
         _request: Request<pb::ListOrganizationsRequest>,
     ) -> Result<Response<pb::ListOrganizationsResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.ListOrganizations");
+        super::authz::require_admin(&_request)?;
         let orgs = self.tenants.list_orgs();
         let proto_orgs: Vec<pb::Organization> = orgs
             .into_iter()
@@ -234,6 +254,12 @@ impl ControlService for ControlGrpc {
         request: Request<pb::CreateNamespaceRequest>,
     ) -> Result<Response<pb::CreateNamespaceResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.CreateNamespace");
+        let org = request
+            .get_ref()
+            .org_id
+            .as_ref()
+            .map_or("", |o| o.value.as_str());
+        super::authz::require_admin_or_tenant(&request, org)?;
         let req = request.into_inner();
         let org_id = req
             .org_id
@@ -265,6 +291,7 @@ impl ControlService for ControlGrpc {
         request: Request<pb::AccessRequest>,
     ) -> Result<Response<pb::AccessRequestResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.RequestAccess");
+        super::authz::require_admin(&request)?;
         let req = request.into_inner();
         let id = uuid::Uuid::new_v4().to_string();
         let tenant_id = req
@@ -300,6 +327,7 @@ impl ControlService for ControlGrpc {
         request: Request<pb::ApproveAccessRequest>,
     ) -> Result<Response<pb::ApproveAccessResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.ApproveAccess");
+        let role = super::authz::extract_role(&request);
         let req = request.into_inner();
         let mut requests = self
             .access_requests
@@ -308,6 +336,8 @@ impl ControlService for ControlGrpc {
         let ar = requests
             .get_mut(&req.request_id)
             .ok_or_else(|| Status::not_found("access request not found"))?;
+        // I-T4: only the target tenant answers; never the cluster admin.
+        super::authz::check_tenant(role, &ar.tenant_id)?;
         ar.approve().map_err(|e| to_status(&e))?;
         Ok(Response::new(pb::ApproveAccessResponse {}))
     }
@@ -317,6 +347,7 @@ impl ControlService for ControlGrpc {
         request: Request<pb::DenyAccessRequest>,
     ) -> Result<Response<pb::DenyAccessResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.DenyAccess");
+        let role = super::authz::extract_role(&request);
         let req = request.into_inner();
         let mut requests = self
             .access_requests
@@ -325,6 +356,8 @@ impl ControlService for ControlGrpc {
         let ar = requests
             .get_mut(&req.request_id)
             .ok_or_else(|| Status::not_found("access request not found"))?;
+        // I-T4: only the target tenant answers; never the cluster admin.
+        super::authz::check_tenant(role, &ar.tenant_id)?;
         ar.deny().map_err(|e| to_status(&e))?;
         Ok(Response::new(pb::DenyAccessResponse {}))
     }
@@ -650,5 +683,117 @@ mod retention_hold_tests {
         let err = svc.set_retention_hold(req).await.expect_err("must refuse");
         assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
         assert!(err.message().contains("D28e"), "{err}");
+    }
+}
+
+/// D26a-ii: every `ControlService` method checks who calls it.
+#[cfg(test)]
+mod role_tests {
+    use super::super::authz::{AuthenticatedRole, CallerRole};
+    use super::*;
+    use kiseki_common::ids::OrgId;
+    use tonic::Code;
+
+    fn as_role<T>(role: CallerRole, body: T) -> Request<T> {
+        let mut req = Request::new(body);
+        req.extensions_mut().insert(AuthenticatedRole(role));
+        req
+    }
+
+    fn denied<T: std::fmt::Debug>(r: Result<T, Status>) -> bool {
+        matches!(r, Err(ref s) if s.code() == Code::PermissionDenied)
+    }
+
+    /// Only the cluster admin creates a tenant or asks for access to one.
+    /// Each tenant provisions inside its own org only. Only the target
+    /// tenant answers an access request, never the cluster admin (I-T4).
+    /// An SRE does none of these.
+    #[tokio::test]
+    async fn each_control_method_admits_only_its_callers() {
+        let svc = ControlGrpc::new(Arc::new(TenantStore::new()));
+        let admin = CallerRole::ClusterAdmin;
+        let org_req = || pb::CreateOrganizationRequest {
+            name: "acme".to_owned(),
+            ..Default::default()
+        };
+
+        // Creating a tenant: the cluster admin only.
+        let stranger = CallerRole::Tenant(OrgId(uuid::Uuid::from_u128(9)));
+        assert!(denied(
+            svc.create_organization(as_role(stranger, org_req())).await
+        ));
+        assert!(denied(
+            svc.create_organization(as_role(CallerRole::Sre, org_req()))
+                .await
+        ));
+        let org = svc
+            .create_organization(as_role(admin, org_req()))
+            .await
+            .expect("admin creates an org")
+            .into_inner()
+            .org_id
+            .unwrap()
+            .value;
+        let tenant = CallerRole::Tenant(OrgId(uuid::Uuid::parse_str(&org).unwrap()));
+        assert!(denied(
+            svc.list_organizations(as_role(tenant, pb::ListOrganizationsRequest::default()))
+                .await
+        ));
+
+        // Provisioning inside the org: that tenant or the admin, nobody else.
+        let proj = || pb::CreateProjectRequest {
+            org_id: Some(pb::OrgId { value: org.clone() }),
+            name: "p".to_owned(),
+            ..Default::default()
+        };
+        assert!(svc.create_project(as_role(tenant, proj())).await.is_ok());
+        assert!(svc.create_project(as_role(admin, proj())).await.is_ok());
+        assert!(denied(svc.create_project(as_role(stranger, proj())).await));
+        assert!(denied(
+            svc.create_project(as_role(CallerRole::Sre, proj())).await
+        ));
+        let get = || pb::GetOrganizationRequest {
+            org_id: Some(pb::OrgId { value: org.clone() }),
+        };
+        assert!(svc.get_organization(as_role(tenant, get())).await.is_ok());
+        assert!(denied(svc.get_organization(as_role(stranger, get())).await));
+
+        // Access: the admin asks, only the tenant answers.
+        let ask = || pb::AccessRequest {
+            requester: "ops".to_owned(),
+            tenant_id: Some(pb::OrgId { value: org.clone() }),
+            ..Default::default()
+        };
+        assert!(denied(svc.request_access(as_role(tenant, ask())).await));
+        let id = svc
+            .request_access(as_role(admin, ask()))
+            .await
+            .expect("admin asks")
+            .into_inner()
+            .request_id;
+        let approve = || pb::ApproveAccessRequest {
+            request_id: id.clone(),
+            ..Default::default()
+        };
+        assert!(
+            denied(svc.approve_access(as_role(admin, approve())).await),
+            "the cluster admin approved its own access"
+        );
+        assert!(denied(
+            svc.approve_access(as_role(stranger, approve())).await
+        ));
+        assert!(denied(
+            svc.deny_access(as_role(
+                stranger,
+                pb::DenyAccessRequest {
+                    request_id: id.clone(),
+                    ..Default::default()
+                }
+            ))
+            .await
+        ));
+        svc.approve_access(as_role(tenant, approve()))
+            .await
+            .expect("the tenant approves");
     }
 }

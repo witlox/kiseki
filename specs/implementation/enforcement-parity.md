@@ -7913,3 +7913,51 @@ check passed.
 - **Unreachable steps:** `operational.rs`'s "no core dump is generated"
   and "key material in mlock'd pages…" steps check nothing about a server.
   No scenario uses them. Left as they are.
+
+**Merged (2026-12-19):** PR #406, `69b1cca2` (D26c). Every required
+check passed.
+
+### D26a-ii: ControlService checks every caller (2026-12-19)
+
+- **Found.** Nine `ControlService` methods checked no role, so any
+  certificate the cluster CA signed could call them: a tenant workload's,
+  an SRE's, a node's. The nine are `create_organization`,
+  `list_organizations`, `create_project`, `create_workload`,
+  `get_organization`, `create_namespace`, `request_access`,
+  `approve_access` and `deny_access`.
+  - Anyone could therefore approve a cluster admin's access to any
+    tenant, the cluster admin included (I-T4).
+  - `control_role_for` also mapped every non-admin certificate, SRE
+    included, to `TenantAdmin` of no particular tenant.
+- **Roles.** `CallerRole::TenantAdmin` is replaced by `Tenant(OrgId)`,
+  read from the single canonical tenant SAN (`roles::tenant_identity`,
+  I-NG21), and by `Sre`. Any other certificate is `Unknown`.
+- **Rules**, from `api-contracts.md`'s Control Plane table and I-T4:
+  - Cluster admin only: create and list organizations, `RequestAccess`.
+  - Cluster admin or the org's own tenant: create project, workload and
+    namespace, `GetOrganization`.
+  - The target tenant only: `ApproveAccess` and `DenyAccess`. The cluster
+    admin is refused.
+  - The helpers are `authz::require_admin_or_tenant`, `require_tenant`
+    and `check_tenant`.
+- **Tests:**
+  - `authz::tenant_methods_admit_only_their_tenant`.
+  - `control_service::role_tests::each_control_method_admits_only_its_callers`,
+    which drives the handlers.
+  - `control_role_comes_from_the_certificate`, updated.
+  - Mutant: `approve_access` without its check fails with "the cluster
+    admin approved its own access". Killed.
+  - No BDD scenario. No acceptance step drives `ControlService` over
+    gRPC; those steps run against in-memory stores.
+- **Still owed:**
+  - **D26a-ii proper:** how a tenant-admin certificate differs from a
+    workload certificate. ADR-025 §"Authorization" says "mTLS OU = tenant
+    ID", but I-NG21 and I-Auth3 make the SAN the tenant identity, and
+    specs win. The ADR line is stale and needs an architect
+    clarification.
+  - `request_access` stores the client-supplied `requester` field, not
+    the admin identity from the certificate.
+  - `ListFlavors` and `MatchFlavor` are cluster-admin-only in code, but
+    `api-contracts.md` lists the caller as Tenant Admin.
+  - `GetOrganization` by the cluster admin may be tenant config under
+    I-T4. Left allowed, as provisioning reads it.

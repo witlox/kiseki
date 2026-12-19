@@ -4,6 +4,7 @@
 //! Admin-only methods require the caller to have cluster admin role
 //! (extracted from mTLS cert OU or SPIFFE SAN by the server runtime).
 
+use kiseki_common::ids::OrgId;
 use tonic::{Request, Status};
 
 /// Caller role extracted from mTLS certificate.
@@ -11,8 +12,15 @@ use tonic::{Request, Status};
 pub enum CallerRole {
     /// Cluster administrator — can call all methods.
     ClusterAdmin,
-    /// Tenant administrator — can call tenant-scoped methods only.
-    TenantAdmin,
+    /// A tenant's certificate: exactly one canonical
+    /// `spiffe://kiseki/tenant/<uuid>` SAN (I-NG21). It may act on its own
+    /// tenant only. Tenant admin and workload certificates are not yet
+    /// told apart (D26a-ii), so either counts as the tenant here.
+    Tenant(OrgId),
+    /// An SRE certificate (ADR-025 §H5, D29f). It reaches only
+    /// `StorageAdminService`'s read RPCs, so every `ControlService`
+    /// method refuses it.
+    Sre,
     /// Unknown / unauthenticated (plaintext dev mode).
     Unknown,
 }
@@ -69,6 +77,40 @@ pub fn require_admin<T>(req: &Request<T>) -> Result<(), Status> {
     }
 }
 
+/// Require the cluster admin, or the tenant `org` names, or return
+/// `PERMISSION_DENIED`. `org` is the request's org id as text; one that is
+/// not a UUID names no tenant.
+pub fn require_admin_or_tenant<T>(req: &Request<T>, org: &str) -> Result<(), Status> {
+    match extract_role(req) {
+        CallerRole::ClusterAdmin => Ok(()),
+        CallerRole::Tenant(t) if names_tenant(org, t) => Ok(()),
+        _ => Err(Status::permission_denied(
+            "this operation requires cluster admin or the tenant's own certificate",
+        )),
+    }
+}
+
+/// Require the tenant `org` names, and not the cluster admin: I-T4, the
+/// cluster admin's access to a tenant needs that tenant's approval, so
+/// the cluster admin cannot grant it to itself.
+pub fn require_tenant<T>(req: &Request<T>, org: &str) -> Result<(), Status> {
+    check_tenant(extract_role(req), org)
+}
+
+/// [`require_tenant`] for a role already read from the request.
+pub fn check_tenant(role: CallerRole, org: &str) -> Result<(), Status> {
+    match role {
+        CallerRole::Tenant(t) if names_tenant(org, t) => Ok(()),
+        _ => Err(Status::permission_denied(
+            "this operation requires the tenant's own certificate (I-T4)",
+        )),
+    }
+}
+
+fn names_tenant(org: &str, tenant: OrgId) -> bool {
+    uuid::Uuid::parse_str(org).is_ok_and(|u| u == tenant.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,7 +132,39 @@ mod tests {
 
     #[test]
     fn require_admin_rejects_tenant() {
-        assert!(require_admin(&with_role(CallerRole::TenantAdmin)).is_err());
+        let t = OrgId(uuid::Uuid::from_u128(7));
+        assert!(require_admin(&with_role(CallerRole::Tenant(t))).is_err());
+        assert!(require_admin(&with_role(CallerRole::Sre)).is_err());
+    }
+
+    /// A tenant acts on its own org only. The cluster admin may provision,
+    /// but cannot approve its own access (I-T4). An SRE or an
+    /// unauthenticated caller does neither.
+    #[test]
+    fn tenant_methods_admit_only_their_tenant() {
+        let a = OrgId(uuid::Uuid::from_u128(1));
+        let b = OrgId(uuid::Uuid::from_u128(2));
+        let a_text = a.0.to_string();
+        let tenant_a = with_role(CallerRole::Tenant(a));
+        let tenant_b = with_role(CallerRole::Tenant(b));
+        let admin = with_role(CallerRole::ClusterAdmin);
+        let sre = with_role(CallerRole::Sre);
+        let nobody = with_role(CallerRole::Unknown);
+
+        assert!(require_admin_or_tenant(&tenant_a, &a_text).is_ok());
+        assert!(require_admin_or_tenant(&admin, &a_text).is_ok());
+        assert!(require_admin_or_tenant(&tenant_b, &a_text).is_err());
+        assert!(require_admin_or_tenant(&sre, &a_text).is_err());
+        assert!(require_admin_or_tenant(&nobody, &a_text).is_err());
+        assert!(require_admin_or_tenant(&tenant_a, "not-a-uuid").is_err());
+
+        assert!(require_tenant(&tenant_a, &a_text).is_ok());
+        assert!(
+            require_tenant(&admin, &a_text).is_err(),
+            "admin approved itself"
+        );
+        assert!(require_tenant(&tenant_b, &a_text).is_err());
+        assert!(require_tenant(&sre, &a_text).is_err());
     }
 
     #[test]

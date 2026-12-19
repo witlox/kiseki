@@ -234,9 +234,20 @@ The role is taken from the caller's certificate (ADR-025).
   certificate with more than one role OU is refused.
   Before 2026-12-17 the service checked nothing, so any certificate the
   cluster CA signed could call it. Without TLS there is no check.
-- **ControlService.** Cluster admin for system operations. Tenant admin
-  for tenant-scoped operations, including per-tenant resource usage
-  (ADR-025).
+- **ControlService.** Every method checks its caller's role (since
+  2026-12-19, D26a-ii):
+  - **Cluster admin only:** creating and listing organizations, asking
+    for access to a tenant, quotas, compliance tags, retention holds,
+    peers, maintenance mode and flavors.
+  - **Cluster admin, or the tenant itself:** creating projects,
+    workloads and namespaces, and reading the organization. "The tenant
+    itself" means a certificate whose single canonical
+    `spiffe://kiseki/tenant/<uuid>` SAN names that org.
+  - **The target tenant only:** approving or denying an access request.
+    The cluster admin cannot approve its own access (I-T4).
+  - An SRE certificate, or any other certificate, reaches none of them.
+  - Tenant admin and workload certificates are not yet told apart:
+    either counts as the tenant (D26a-ii, owed).
 - **Data-path services.** Any authenticated workload of the tenant,
   scoped to the tenant's own data.
 - **WorkflowAdvisoryService.** Any authenticated workload. Authorization
