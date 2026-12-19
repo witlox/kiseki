@@ -59,6 +59,28 @@ pub enum AuditCommand {
         /// filled centrally by `append`.
         timestamp: DeltaTimestamp,
     },
+    /// Append an event, carrying its origin as an idempotency key
+    /// (D29a, adversary review of D29a-iii, 2026-12-19). A record
+    /// forwarded from a follower may be proposed twice, for example after
+    /// a timeout whose first attempt did commit; the state machine applies
+    /// one `(origin_node, origin_seq)` once. After `AppendEventAt` for the
+    /// same postcard reason.
+    AppendEventFrom {
+        /// The node that first emitted the record.
+        origin_node: u64,
+        /// That node's sequence number for the record, unique per origin.
+        origin_seq: u64,
+        /// Tenant ID (None = system shard).
+        tenant_id: Option<[u8; 16]>,
+        /// Event type name.
+        event_type: String,
+        /// Actor.
+        actor: String,
+        /// Description.
+        description: String,
+        /// When the event happened.
+        timestamp: DeltaTimestamp,
+    },
 }
 
 impl std::fmt::Display for AuditCommand {
@@ -66,6 +88,15 @@ impl std::fmt::Display for AuditCommand {
         match self {
             Self::AppendEvent { event_type, .. } => write!(f, "AppendEvent({event_type})"),
             Self::AppendEventAt { event_type, .. } => write!(f, "AppendEventAt({event_type})"),
+            Self::AppendEventFrom {
+                event_type,
+                origin_node,
+                origin_seq,
+                ..
+            } => write!(
+                f,
+                "AppendEventFrom({event_type}, {origin_node}/{origin_seq})"
+            ),
         }
     }
 }
@@ -171,12 +202,22 @@ impl RaftAuditStore {
                     actor,
                     description,
                 } => (tenant_id, event_type, actor, description, None),
+                // The single-node command-log store has no forwarding, so
+                // it never sees a duplicate origin; the key is ignored.
                 AuditCommand::AppendEventAt {
                     tenant_id,
                     event_type,
                     actor,
                     description,
                     timestamp,
+                }
+                | AuditCommand::AppendEventFrom {
+                    tenant_id,
+                    event_type,
+                    actor,
+                    description,
+                    timestamp,
+                    ..
                 } => (
                     tenant_id,
                     event_type,
@@ -459,7 +500,7 @@ mod tests {
         let decoded: AuditCommand = postcard::from_bytes(&bytes).expect("decode");
         match decoded {
             AuditCommand::AppendEvent { actor, .. } => assert_eq!(actor, "legacy"),
-            AuditCommand::AppendEventAt { .. } => {
+            AuditCommand::AppendEventAt { .. } | AuditCommand::AppendEventFrom { .. } => {
                 panic!("a legacy record decoded as the new variant — discriminants shifted")
             }
         }
