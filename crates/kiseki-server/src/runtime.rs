@@ -296,6 +296,79 @@ fn install_raft_tls(files: Option<&TlsFiles>) -> Result<(), String> {
 /// fell back to plaintext on a build failure, and `KISEKI_CRL_PATH` was
 /// parsed but never read.
 fn listener_tls(files: Option<&TlsFiles>) -> Result<Option<Arc<rustls::ServerConfig>>, String> {
+    listener_tls_for(files, None)
+}
+
+/// The fabric TCP-framed listener's TLS: as [`listener_tls`], and the
+/// client certificate must carry the fabric role
+/// (`spiffe://cluster/fabric/<id>`), as the Raft listener already
+/// requires. Until 2026-12-19 this listener used [`listener_tls`], which
+/// accepts any certificate from the cluster CA, tenant certificates
+/// included, and checked no role after the handshake. So a tenant could
+/// call `PutFragment`, `GetFragment` and `DeleteFragment` on the default
+/// fabric path.
+fn fabric_listener_tls(
+    files: Option<&TlsFiles>,
+) -> Result<Option<Arc<rustls::ServerConfig>>, String> {
+    listener_tls_for(files, Some(kiseki_transport::roles::ROLE_FABRIC))
+}
+
+/// The TCP-framed fabric client's TLS: the cluster CA and this node's
+/// fabric certificate, and the server must carry the fabric role too.
+/// `Ok(None)` without TLS (dev profile). Until 2026-12-19 the runtime
+/// built every TCP-framed peer in plaintext, even on an mTLS cluster, so
+/// the default fabric could not reach a TLS listener.
+fn fabric_peer_tls(files: Option<&TlsFiles>) -> Result<Option<Arc<rustls::ClientConfig>>, String> {
+    let Some(files) = files else {
+        return Ok(None);
+    };
+    let read = |path: &std::path::Path, what: &str| {
+        std::fs::read(path)
+            .map_err(|e| format!("fabric peer TLS: read {what} {}: {e}", path.display()))
+    };
+    kiseki_transport::TlsConfig::client_config_requiring_server_role(
+        &read(&files.ca_path, "CA")?,
+        &read(&files.cert_path, "cert")?,
+        &read(&files.key_path, "key")?,
+        kiseki_transport::roles::ROLE_FABRIC,
+    )
+    .map(|c| Some(Arc::new(c)))
+    .map_err(|e| format!("fabric peer TLS config: {e}"))
+}
+
+/// A lazily connecting TCP-framed fabric peer: TLS when `tls` is set,
+/// with the SNI taken from the host part of `addr` (the cluster
+/// certificate lists every node's DNS name, as for the gRPC fabric).
+fn tcp_fabric_peer(
+    name: String,
+    addr: String,
+    tls: Option<&Arc<rustls::ClientConfig>>,
+) -> Result<Arc<kiseki_chunk_cluster::TcpFramedFabricPeer>, String> {
+    let Some(tls) = tls else {
+        return Ok(kiseki_chunk_cluster::TcpFramedFabricPeer::new_lazy(
+            name, addr,
+        ));
+    };
+    let host = addr
+        .rsplit_once(':')
+        .map_or(addr.as_str(), |(h, _)| h)
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
+    let server_name = rustls::pki_types::ServerName::try_from(host)
+        .map_err(|e| format!("fabric peer {name} at {addr}: server name: {e}"))?;
+    Ok(kiseki_chunk_cluster::TcpFramedFabricPeer::new_lazy_tls(
+        name,
+        addr,
+        Arc::clone(tls),
+        server_name,
+    ))
+}
+
+fn listener_tls_for(
+    files: Option<&TlsFiles>,
+    client_role: Option<&'static str>,
+) -> Result<Option<Arc<rustls::ServerConfig>>, String> {
     let Some(files) = files else {
         return Ok(None);
     };
@@ -310,12 +383,21 @@ fn listener_tls(files: Option<&TlsFiles>) -> Result<Option<Arc<rustls::ServerCon
         .as_deref()
         .map(|p| read(p, "CRL"))
         .transpose()?;
-    kiseki_transport::TlsConfig::server_config_with_crl(
-        &ca_pem,
-        &cert_pem,
-        &key_pem,
-        crl_pem.as_deref(),
-    )
+    match client_role {
+        Some(role) => kiseki_transport::TlsConfig::server_config_requiring_client_role(
+            &ca_pem,
+            &cert_pem,
+            &key_pem,
+            crl_pem.as_deref(),
+            role,
+        ),
+        None => kiseki_transport::TlsConfig::server_config_with_crl(
+            &ca_pem,
+            &cert_pem,
+            &key_pem,
+            crl_pem.as_deref(),
+        ),
+    }
     .map(Arc::new)
     .map(Some)
     .map_err(|e| {
@@ -1986,6 +2068,9 @@ pub async fn run_main(
         .iter()
         .map(|(id, addr)| (*id, addr.as_str()))
         .collect();
+    // The TCP-framed fabric's client TLS, built once (2026-12-19). A build
+    // failure stops the node rather than dial peers in plaintext.
+    let fabric_tls = fabric_peer_tls(cfg.tls.as_ref())?;
     for (peer_id, raft_peer_addr) in &cfg.raft_peers {
         if *peer_id == cfg.node_id {
             continue; // skip ourselves
@@ -2003,8 +2088,7 @@ pub async fn run_main(
             // matching tonic Channel semantics. The runtime can come
             // up regardless of peer reachability at startup.
             let tcp_addr = derive_tcp_fabric_addr(&fabric_addr, fabric_tcp_port_offset);
-            let peer =
-                kiseki_chunk_cluster::TcpFramedFabricPeer::new_lazy(name.clone(), tcp_addr.clone());
+            let peer = tcp_fabric_peer(name.clone(), tcp_addr.clone(), fabric_tls.as_ref())?;
             fabric_peers.push(peer);
             tracing::info!(
                 peer_id,
@@ -2093,9 +2177,9 @@ pub async fn run_main(
             let own: Option<Arc<dyn kiseki_chunk_cluster::FabricPeer>> = if fabric_transport_is_tcp
             {
                 let tcp_addr = derive_tcp_fabric_addr(&fabric_addr, fabric_tcp_port_offset);
-                Some(kiseki_chunk_cluster::TcpFramedFabricPeer::new_lazy(
-                    name, tcp_addr,
-                ))
+                tcp_fabric_peer(name, tcp_addr, fabric_tls.as_ref())
+                    .ok()
+                    .map(|p| p as Arc<dyn kiseki_chunk_cluster::FabricPeer>)
             } else {
                 build_fabric_channel(&fabric_addr, cfg.tls.as_ref())
                     .ok()
@@ -3914,7 +3998,7 @@ pub async fn run_main(
         // gRPC fabric service takes when cfg.tls is None.
         // GH #339: a TLS build failure stops the node; it no longer
         // falls back to plaintext on an mTLS-configured cluster.
-        let listener = match listener_tls(cfg.tls.as_ref())
+        let listener = match fabric_listener_tls(cfg.tls.as_ref())
             .map_err(|e| format!("fabric TCP-framed listener: {e}"))?
         {
             Some(sc) => {
@@ -4264,6 +4348,180 @@ pub async fn run_advisory(
 mod tests {
     use std::collections::HashSet;
     use std::path::PathBuf;
+
+    /// Mint a CA, a node certificate (fabric role, `localhost`), and a
+    /// client certificate carrying `client_uri`; write the node's files.
+    fn fabric_test_pki(
+        dir: &std::path::Path,
+        client_uri: &str,
+    ) -> (super::TlsFiles, String, String) {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, KeyUsagePurpose, SanType};
+        let ca_key = KeyPair::generate().expect("ca key");
+        let mut ca = CertificateParams::new(vec![]).expect("ca params");
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let ca_pem = ca.self_signed(&ca_key).expect("ca").pem();
+        let issuer = rcgen::Issuer::new(ca, ca_key);
+        let mint = |uri: &str, dns: bool| {
+            let key = KeyPair::generate().expect("key");
+            let mut p = CertificateParams::new(if dns {
+                vec!["localhost".to_owned()]
+            } else {
+                vec![]
+            })
+            .expect("params");
+            let mut sans = vec![SanType::URI(uri.try_into().expect("uri"))];
+            if dns {
+                sans.push(SanType::DnsName("localhost".try_into().expect("dns")));
+            }
+            p.subject_alt_names = sans;
+            (
+                p.signed_by(&key, &issuer).expect("signed").pem(),
+                key.serialize_pem(),
+            )
+        };
+        let (node_cert, node_key) = mint("spiffe://cluster/fabric/node-1", true);
+        let (client_cert, client_key) = mint(client_uri, false);
+        let write = |name: &str, body: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, body).expect("write pem");
+            path
+        };
+        let files = super::TlsFiles {
+            ca_path: write("ca.pem", &ca_pem),
+            cert_path: write("node.pem", &node_cert),
+            key_path: write("node.key", &node_key),
+            crl_path: None,
+        };
+        (files, format!("{ca_pem}{client_cert}"), client_key)
+    }
+
+    /// Complete a TLS handshake in memory against `server`, presenting
+    /// the client certificate in `ca_and_cert` (CA first) and `key`.
+    async fn handshake(
+        server: std::sync::Arc<rustls::ServerConfig>,
+        ca_and_cert: &str,
+        key: &str,
+    ) -> bool {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+        let mut certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(ca_and_cert.as_bytes())
+                .collect::<Result<_, _>>()
+                .expect("certs");
+        let ca = certs.remove(0);
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca).expect("root");
+        let client = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(
+                certs,
+                PrivateKeyDer::from_pem_slice(key.as_bytes()).expect("key"),
+            )
+            .expect("client config");
+        let (c, s) = tokio::io::duplex(64 * 1024);
+        let acceptor = tokio_rustls::TlsAcceptor::from(server);
+        let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(client));
+        let name = ServerName::try_from("localhost").expect("name");
+        let srv = tokio::spawn(async move { acceptor.accept(s).await.is_ok() });
+        let cli = connector.connect(name, c).await;
+        // TLS 1.3 reports a refused client certificate to the client only
+        // on its first read, so the server's verdict is the one to trust.
+        let server_ok = srv.await.expect("server task");
+        drop(cli);
+        server_ok
+    }
+
+    /// The fabric TCP-framed listener accepts a fabric-role client and
+    /// refuses a tenant certificate from the same CA. Before 2026-12-19 it
+    /// used the generic listener config and accepted both.
+    #[tokio::test]
+    async fn the_fabric_tcp_listener_refuses_a_tenant_certificate() {
+        // nextest runs each test in its own process; nothing else installs
+        // the provider here (production does in `main`).
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let base = std::env::var_os("TMPDIR").map_or_else(std::env::temp_dir, Into::into);
+        for (uri, expect) in [
+            ("spiffe://cluster/fabric/node-2", true),
+            (
+                "spiffe://cluster/org/00000000-0000-0000-0000-000000000001",
+                false,
+            ),
+            // The shape real tenant certificates carry (`roles.rs`).
+            (
+                "spiffe://kiseki/tenant/00000000-0000-0000-0000-000000000001",
+                false,
+            ),
+        ] {
+            let dir = tempfile::tempdir_in(&base).expect("tempdir");
+            let (files, client, key) = fabric_test_pki(dir.path(), uri);
+            let server = super::fabric_listener_tls(Some(&files))
+                .expect("config")
+                .expect("tls");
+            assert_eq!(handshake(server, &client, &key).await, expect, "{uri}");
+        }
+    }
+
+    /// A TCP-framed fabric peer built the way the runtime builds it
+    /// reaches a TLS fabric listener and gets an answer. Before
+    /// 2026-12-19 the runtime built every such peer in plaintext, so on an
+    /// mTLS cluster the default fabric reached no peer.
+    #[tokio::test]
+    async fn a_runtime_built_tls_fabric_peer_reaches_a_tls_listener() {
+        use kiseki_chunk_cluster::FabricPeer as _;
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let base = std::env::var_os("TMPDIR").map_or_else(std::env::temp_dir, Into::into);
+        let dir = tempfile::tempdir_in(&base).expect("tempdir");
+        // The node's own certificate is the client certificate too, as in
+        // production: one fabric identity per node.
+        let (files, _, _) = fabric_test_pki(dir.path(), "spiffe://cluster/fabric/unused");
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .map(|a| a.port())
+            .expect("free port");
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().expect("addr");
+        let store = kiseki_chunk::store::ChunkStore::new();
+        let local: std::sync::Arc<dyn kiseki_chunk::AsyncChunkOps> =
+            std::sync::Arc::new(kiseki_chunk::SyncBridge::new(store));
+        let handler = std::sync::Arc::new(kiseki_chunk_cluster::ClusterChunkServer::new(
+            local, "default",
+        ));
+        let listener = kiseki_chunk_cluster::TcpFramedFabricListener::with_tls(
+            addr,
+            handler,
+            super::fabric_listener_tls(Some(&files))
+                .expect("config")
+                .expect("tls"),
+        );
+        tokio::spawn(async move {
+            let _ = listener.run().await;
+        });
+        let tls = super::fabric_peer_tls(Some(&files)).expect("client config");
+        let peer = super::tcp_fabric_peer(
+            "node-1".to_owned(),
+            format!("localhost:{port}"),
+            tls.as_ref(),
+        )
+        .expect("peer");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        // Each call is bounded: a peer dialling plaintext into the TLS
+        // listener hangs rather than failing, because the client sets no
+        // per-call timeout.
+        let answer = loop {
+            let call = peer.has_fragment(kiseki_common::ids::ChunkId([9; 32]), 0);
+            match tokio::time::timeout(std::time::Duration::from_secs(2), call).await {
+                Ok(Ok(present)) => break present,
+                outcome => {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "no answer over TLS: {outcome:?}"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        };
+        assert!(!answer, "an empty store holds no fragment");
+    }
 
     /// GH #192 / PR #232: the gateway namespace registrar (a)
     /// registers a control-plane namespace into the gateway's
