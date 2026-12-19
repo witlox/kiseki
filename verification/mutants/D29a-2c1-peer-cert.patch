@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-raft/src/tcp_transport.rs b/crates/kiseki-raft/src/tcp_transport.rs
+--- a/crates/kiseki-raft/src/tcp_transport.rs
++++ b/crates/kiseki-raft/src/tcp_transport.rs
+@@ -2187,7 +2187,8 @@
+                     .unwrap_or(DispatchOutcome::Panicked);
+             }
+             if let (DispatchOutcome::UnknownTag, Some(aux)) = (&outcome, authenticated) {
+-                let cert = peer.as_deref().map(Vec::as_slice);
++                let cert: Option<&[u8]> = None; // MUTANT (D29a 2c-1): identity dropped.
++                let _ = &peer;
+                 let fut = std::panic::AssertUnwindSafe(aux(cert, &tag, &payload));
+                 outcome = futures::FutureExt::catch_unwind(fut)
+                     .await

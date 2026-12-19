@@ -130,6 +130,35 @@ pub fn cluster_role_id(cert_der: &[u8], role: &str) -> Option<String> {
     })
 }
 
+/// The id of `role` in `cert_der`'s SAN, but only when the certificate
+/// carries **exactly one** `spiffe://cluster/<role>/<id>` URI.
+///
+/// [`cluster_role_id`] returns the first match, so a certificate naming
+/// two fabric ids would be read as whichever is listed first. A caller
+/// that binds an identity to an authority (D29a step 2c: a forwarded audit
+/// record's origin node) must refuse that certificate instead.
+#[must_use]
+pub fn unique_cluster_role_id(cert_der: &[u8], role: &str) -> Option<String> {
+    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der).ok()?;
+    let ext = cert
+        .extensions()
+        .iter()
+        .find(|e| e.oid == x509_parser::oid_registry::OID_X509_EXT_SUBJECT_ALT_NAME)?;
+    let ParsedExtension::SubjectAlternativeName(san) = ext.parsed_extension() else {
+        return None;
+    };
+    let mut ids = san.general_names.iter().filter_map(|name| match name {
+        GeneralName::URI(uri) => {
+            let id = SpiffeId::parse(uri)?;
+            (id.trust_domain == CLUSTER_TRUST_DOMAIN && id.path.len() == 2 && id.path[0] == role)
+                .then(|| id.path[1].clone())
+        }
+        _ => None,
+    });
+    let first = ids.next()?;
+    ids.next().is_none().then_some(first)
+}
+
 /// The tenant a certificate speaks for (I-Auth3, I-NG21): the org id of
 /// its one `spiffe://kiseki/tenant/<uuid>` URI SAN, or `None`.
 ///
@@ -397,6 +426,41 @@ mod tests {
         }
         let key = rcgen::KeyPair::generate().unwrap();
         params.self_signed(&key).unwrap().der().to_vec()
+    }
+
+    /// D29a step 2c: an identity bound to an authority must be unique. A
+    /// certificate naming two fabric ids is refused, though the first-match
+    /// reader would accept it.
+    #[test]
+    fn a_certificate_naming_two_fabric_ids_has_no_unique_one() {
+        let one = cert_with_uris(&["spiffe://cluster/fabric/node-1"]);
+        assert_eq!(
+            unique_cluster_role_id(&one, ROLE_FABRIC).as_deref(),
+            Some("node-1")
+        );
+        let two = cert_with_uris(&[
+            "spiffe://cluster/fabric/node-1",
+            "spiffe://cluster/fabric/node-2",
+        ]);
+        assert_eq!(
+            cluster_role_id(&two, ROLE_FABRIC).as_deref(),
+            Some("node-1"),
+            "the first-match reader takes either"
+        );
+        assert_eq!(unique_cluster_role_id(&two, ROLE_FABRIC), None);
+        // Another role alongside does not make the fabric id ambiguous.
+        let mixed = cert_with_uris(&[
+            "spiffe://cluster/fabric/node-3",
+            "spiffe://cluster/admin/ops",
+        ]);
+        assert_eq!(
+            unique_cluster_role_id(&mixed, ROLE_FABRIC).as_deref(),
+            Some("node-3")
+        );
+        assert_eq!(
+            unique_cluster_role_id(&cert_with_uris(&[]), ROLE_FABRIC),
+            None
+        );
     }
 
     /// D26a-ii: a tenant certificate is its admin's only with

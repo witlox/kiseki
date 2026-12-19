@@ -9141,3 +9141,29 @@ check passed.
     - **D32c:** whether `origin_node` must appear in query results.
       `AuditEvent` has no field for it.
   - 2c-1 depends on none of these, so it proceeds.
+- **D29a step 2c-1 built (2026-12-19): the Raft listener tells an aux
+  handler who called.**
+  - `RaftRpcListener` captures the TLS peer's leaf certificate once per
+    connection at the handshake (`PeerCert`).
+  - `RegistryHandle::register_aux_authenticated` registers an
+    `AuthenticatedDispatch`, called as `(Option<&[u8]> cert, tag,
+    payload)`. It runs on the multiplexed (V3) path, the one
+    `rpc_call_aux` uses, after the plain `aux` dispatcher declines a tag.
+    The V2 fallthrough does not serve it.
+  - A plaintext listener passes `None`, which the 2c-2 handler will
+    refuse.
+  - `roles::unique_cluster_role_id` returns a role id only when the
+    certificate carries exactly one URI for that role.
+    `cluster_role_id` takes the first match.
+  - **Tests:**
+    - `an_authenticated_aux_handler_sees_the_callers_certificate`, over
+      a real mTLS listener: the client leaf arrives byte for byte, and a
+      plaintext caller arrives as `None`;
+    - `the_plain_aux_dispatcher_is_consulted_first`;
+    - `a_certificate_naming_two_fabric_ids_has_no_unique_one`.
+  - **Mutants:**
+    - `D29a-2c1-peer-cert.patch`: the identity is dropped;
+    - `D29a-2c1-unique-role.patch`: first match is accepted.
+    Both fail their tests.
+  - Nothing registers an authenticated dispatcher yet. The audit forward
+    handler (2c-2) is its first caller, and waits on D32a–c.

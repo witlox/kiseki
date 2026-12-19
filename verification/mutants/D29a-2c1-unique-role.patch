@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-transport/src/roles.rs b/crates/kiseki-transport/src/roles.rs
+--- a/crates/kiseki-transport/src/roles.rs
++++ b/crates/kiseki-transport/src/roles.rs
+@@ -156,7 +156,7 @@
+         _ => None,
+     });
+     let first = ids.next()?;
+-    ids.next().is_none().then_some(first)
++    Some(first) // MUTANT (D29a 2c-1): first match, ambiguity accepted.
+ }
+ 
+ /// The tenant a certificate speaks for (I-Auth3, I-NG21): the org id of
