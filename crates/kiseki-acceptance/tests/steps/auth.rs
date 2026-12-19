@@ -1073,6 +1073,74 @@ async fn then_tenant_cannot_tune(w: &mut KisekiWorld) {
     );
 }
 
+/// A `StorageAdminService` client presenting a fresh certificate with
+/// subject OU `ou` (D29f).
+async fn storage_admin_as(
+    w: &KisekiWorld,
+    ou: &str,
+) -> kiseki_proto::v1::storage_admin_service_client::StorageAdminServiceClient<
+    tonic::transport::Channel,
+> {
+    let cert = w
+        .auth1_certs
+        .as_ref()
+        .expect("no certs")
+        .mint_role_cert(&format!("{ou}-1"), ou);
+    storage_admin_tls(w, &cert.cert_pem, &cert.key_pem).await
+}
+
+fn tune_request() -> kiseki_proto::v1::SetTuningParamsRequest {
+    let mut p = kiseki_proto::v1::TuningParams::default();
+    p.gc_interval_s = 900;
+    kiseki_proto::v1::SetTuningParamsRequest { params: Some(p) }
+}
+
+fn scrub_request() -> kiseki_proto::v1::TriggerScrubRequest {
+    kiseki_proto::v1::TriggerScrubRequest {
+        pool_name: String::new(),
+    }
+}
+
+fn denied<T: std::fmt::Debug>(r: &Result<tonic::Response<T>, tonic::Status>) -> bool {
+    r.as_ref().err().map(tonic::Status::code) == Some(tonic::Code::PermissionDenied)
+}
+
+#[then("an sre-on-call certificate reads ClusterStatus")]
+async fn then_on_call_reads_status(w: &mut KisekiWorld) {
+    let mut c = storage_admin_as(w, "sre-on-call").await;
+    c.cluster_status(kiseki_proto::v1::ClusterStatusRequest {})
+        .await
+        .expect("ADR-025 §H5: sre-on-call reads ClusterStatus");
+}
+
+#[then(
+    "an sre-on-call certificate is refused SetTuningParams and TriggerScrub as PERMISSION_DENIED"
+)]
+async fn then_on_call_cannot_write(w: &mut KisekiWorld) {
+    let mut c = storage_admin_as(w, "sre-on-call").await;
+    let tune = c.set_tuning_params(tune_request()).await;
+    assert!(denied(&tune), "sre-on-call set tuning: {tune:?}");
+    let scrub = c.trigger_scrub(scrub_request()).await;
+    assert!(denied(&scrub), "sre-on-call triggered a scrub: {scrub:?}");
+}
+
+#[then("an sre-incident-response certificate is not refused TriggerScrub")]
+async fn then_incident_may_scrub(w: &mut KisekiWorld) {
+    let mut c = storage_admin_as(w, "sre-incident-response").await;
+    let scrub = c.trigger_scrub(scrub_request()).await;
+    assert!(
+        !denied(&scrub),
+        "ADR-025 §H5: sre-incident-response was refused TriggerScrub: {scrub:?}"
+    );
+}
+
+#[then("an sre-incident-response certificate is refused SetTuningParams as PERMISSION_DENIED")]
+async fn then_incident_cannot_tune(w: &mut KisekiWorld) {
+    let mut c = storage_admin_as(w, "sre-incident-response").await;
+    let tune = c.set_tuning_params(tune_request()).await;
+    assert!(denied(&tune), "sre-incident-response set tuning: {tune:?}");
+}
+
 #[when(regex = r#"^cluster admin "([^"]+)" raises gc_interval_s by (\d+) over mTLS$"#)]
 async fn when_admin_tunes(w: &mut KisekiWorld, cn: String, by: u32) {
     let admin = w

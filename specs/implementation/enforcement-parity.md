@@ -7724,3 +7724,87 @@ first attempt.
     nothing, so it is not access, and I-T4 is not amended. D26a still
     needs its own invariant and lemma-index role.
   - `kiseki-admin` has no break-glass commands; the steps are RPCs only.
+
+**Merged (2026-12-19):** PR #402, `90fea8e8`. Every required check
+passed. Tier 2 run 50479766435: the full BDD suite ran 403 scenarios,
+all passing. The slow unit job failed once on the known
+`gateway_put_serializes_on_the_journal_mutex` flake (kiseki-composition,
+untouched by the PR) and passed on `gh run rerun --failed`.
+
+### D29f build: SRE roles on StorageAdminService, design (2026-12-19)
+
+- **Decided by the owner (D29f, 2026-12-18):** the OU strings are
+  ADR-025 §H5's role names, `sre-on-call` and `sre-incident-response`.
+  Each role gets an explicit, closed RPC table with no prefix matching.
+  ADR-025 gains a one-line clarification.
+- **What the code does today (*checked*):**
+  - `admin_interceptor` (`kiseki-server/src/storage_admin.rs`) admits
+    only an OU=admin certificate, so an SRE certificate is refused.
+  - A tonic interceptor never sees the method being called, so a
+    per-RPC table cannot be checked there.
+  - `kiseki-control`'s `AdminRole::Sre` belongs to the in-memory library
+    model behind the `@library` scenarios. No production path uses it.
+- **Spec (ADR-025 §H5):**
+  - `sre-on-call`: read-only, meaning List*, Get*, Status and Health
+    streams.
+  - `sre-incident-response`: the on-call table plus TriggerScrub and
+    RepairChunk.
+  - `cluster-admin`: everything.
+- **Build:**
+  1. `roles::admin_role(cert)` (`kiseki-transport`) returns `(role,
+     "CN=…")`. The certificate must carry exactly one of the three role
+     OUs; one carrying two is refused, so no certificate holds two roles.
+     `admin_identity` becomes `admin_role == ClusterAdmin`.
+  2. The closed tables, written out by RPC name:
+     - **On-call:** ListDevices, GetDevice, ListPools, GetPool,
+       GetTuningParams, ClusterStatus, PoolStatus, DeviceHealth, IOStats,
+       ListShards, GetShard, ListRepairs.
+     - **Incident response:** the on-call table plus TriggerScrub and
+       RepairChunk.
+     - Every other RPC is cluster-admin only, including any RPC added
+       later.
+     - A unit test parses `storage_admin.proto`. It fails if a table
+       names an RPC the service lacks, so a table cannot drift from the
+       proto.
+  3. A tower wrapper around the service replaces the interceptor. It
+     reads the method from the request path, checks the certificate's
+     role against the table, and records the caller's identity, role
+     included, for the I-A6 audit.
+  4. A BDD scenario on the existing 1-node mTLS cluster covers both
+     roles:
+     - an on-call certificate reads ClusterStatus;
+     - its SetTuningParams and TriggerScrub get PERMISSION_DENIED;
+     - an incident-response certificate gets past authorization on
+       TriggerScrub.
+- **Out of scope:** the HTTP admin surface (`web/`) authenticates with a
+  token, not a certificate, so the SRE roles do not apply to it.
+
+### D29f build: SRE roles on StorageAdminService, built (2026-12-19)
+
+- **Built:**
+  - `roles::admin_role` and `AdminRole` (`kiseki-transport`): exactly one
+    of `admin`, `sre-on-call`, `sre-incident-response` (exact match).
+    `admin_identity` now means `ClusterAdmin` only.
+  - `SRE_ON_CALL_RPCS` and `SRE_INCIDENT_RESPONSE_EXTRA_RPCS`,
+    `role_may_call`, and `authorize` (`kiseki-server/src/storage_admin.rs`).
+  - `StorageAdminAuthz` replaces `admin_interceptor`. It reads the RPC
+    from the path and records `CN=<cn>` for an admin, `CN=<cn> (<role>)`
+    for an SRE.
+  - ADR-025 §H5 gained the clarifying sentence; the `docs/` mirror was
+    synced.
+- **Tests:**
+  - `sre_tables_name_only_rpcs_the_service_has` parses
+    `storage_admin.proto` and checks every RPC against §H5's wording.
+  - `authorize_admits_each_role_on_its_table_only`.
+  - `exactly_one_role_ou_names_an_admin_role` (transport). rcgen keeps
+    one OU per subject, so the two-OU refusal is not exercised by a test.
+  - BDD "SRE certificates reach only their role's StorageAdminService
+    RPCs (D29f)" (`authentication.feature`, 8 steps pass). The existing
+    I-A6 tuning scenario still passes.
+- **Mutants, both KILLED:**
+  - TriggerScrub added to the on-call table: both unit tests fail.
+  - The guard not installed under TLS: the BDD scenario fails at the
+    on-call refusal step.
+- **Found, not fixed:** `control_role_for` (ControlService) treats every
+  non-admin certificate as a tenant admin, SRE certificates included.
+  This is part of D26a-ii.

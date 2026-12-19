@@ -32,18 +32,52 @@ pub const ROLE_KEYSERVER: &str = "keyserver";
 /// authenticated by an "mTLS cert with admin OU").
 pub const OU_ADMIN: &str = "admin";
 
-/// The cluster-admin identity a certificate carries: `Some("CN=<cn>")` if
-/// its subject has the [`OU_ADMIN`] organizational unit, else `None`
-/// (including when the certificate does not parse). The identity is what
-/// admin actions are attributed to in the audit log (I-A6).
+/// ADR-025 §H5's read-only SRE role (D29f: the OU is the role name).
+pub const OU_SRE_ON_CALL: &str = "sre-on-call";
+/// ADR-025 §H5's incident-response SRE role: on-call plus scrub and repair.
+pub const OU_SRE_INCIDENT_RESPONSE: &str = "sre-incident-response";
+
+/// An administrative role a certificate's subject OU names (ADR-025 §H5).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AdminRole {
+    /// OU=admin: the whole `StorageAdminService`.
+    ClusterAdmin,
+    /// OU=sre-on-call: read-only.
+    SreOnCall,
+    /// OU=sre-incident-response: read-only plus scrub and repair.
+    SreIncidentResponse,
+}
+
+impl AdminRole {
+    /// The OU string that names the role.
+    #[must_use]
+    pub fn ou(self) -> &'static str {
+        match self {
+            Self::ClusterAdmin => OU_ADMIN,
+            Self::SreOnCall => OU_SRE_ON_CALL,
+            Self::SreIncidentResponse => OU_SRE_INCIDENT_RESPONSE,
+        }
+    }
+}
+
+/// The administrative role and identity (`"CN=<cn>"`) a certificate
+/// carries, or `None`: when it names none of the three role OUs, names
+/// more than one (no certificate holds two roles), or does not parse.
+/// Matching is exact; there is no prefix matching (D29f).
 #[must_use]
-pub fn admin_identity(cert_der: &[u8]) -> Option<String> {
+pub fn admin_role(cert_der: &[u8]) -> Option<(AdminRole, String)> {
     let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der).ok()?;
     let subject = cert.subject();
-    if !subject
+    let mut roles = subject
         .iter_organizational_unit()
-        .any(|ou| ou.as_str().is_ok_and(|v| v == OU_ADMIN))
-    {
+        .filter_map(|ou| match ou.as_str().ok()? {
+            OU_ADMIN => Some(AdminRole::ClusterAdmin),
+            OU_SRE_ON_CALL => Some(AdminRole::SreOnCall),
+            OU_SRE_INCIDENT_RESPONSE => Some(AdminRole::SreIncidentResponse),
+            _ => None,
+        });
+    let role = roles.next()?;
+    if roles.next().is_some() {
         return None;
     }
     let cn = subject
@@ -51,7 +85,19 @@ pub fn admin_identity(cert_der: &[u8]) -> Option<String> {
         .next()
         .and_then(|cn| cn.as_str().ok())
         .unwrap_or("");
-    Some(format!("CN={cn}"))
+    Some((role, format!("CN={cn}")))
+}
+
+/// The cluster-admin identity a certificate carries: `Some("CN=<cn>")` if
+/// [`admin_role`] names it a cluster admin, else `None` (including when
+/// it also names an SRE role, or does not parse). The identity is what
+/// admin actions are attributed to in the audit log (I-A6).
+#[must_use]
+pub fn admin_identity(cert_der: &[u8]) -> Option<String> {
+    match admin_role(cert_der)? {
+        (AdminRole::ClusterAdmin, id) => Some(id),
+        _ => None,
+    }
 }
 
 /// The trust domain intra-cluster role URIs use.
@@ -297,6 +343,30 @@ mod tests {
             "exact match"
         );
         assert_eq!(admin_identity(b"not a certificate"), None);
+    }
+
+    /// D29f: an SRE role OU names that role, exactly; an SRE is not a
+    /// cluster admin.
+    #[test]
+    fn exactly_one_role_ou_names_an_admin_role() {
+        assert_eq!(
+            admin_role(&cert_with_subject("sam", &["sre-on-call"])),
+            Some((AdminRole::SreOnCall, "CN=sam".to_owned()))
+        );
+        assert_eq!(
+            admin_role(&cert_with_subject("ira", &["sre-incident-response"])),
+            Some((AdminRole::SreIncidentResponse, "CN=ira".to_owned()))
+        );
+        assert_eq!(
+            admin_identity(&cert_with_subject("sam", &["sre-on-call"])),
+            None
+        );
+        // Exact match only. (rcgen keeps one OU per subject, so a
+        // certificate naming two roles cannot be minted here; admin_role
+        // refuses one by construction.)
+        for ou in ["sre", "sre-on-call-x", "SRE-ON-CALL", "sre-incident"] {
+            assert_eq!(admin_role(&cert_with_subject("x", &[ou])), None, "{ou}");
+        }
     }
 
     fn cert_with_uris(uris: &[&str]) -> Vec<u8> {

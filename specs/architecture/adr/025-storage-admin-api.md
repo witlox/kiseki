@@ -326,7 +326,10 @@ new value, timestamp, and admin identity.
 | `sre-on-call` | Read-only: List*, Get*, Status, Health streams |
 | `sre-incident-response` | SRE + TriggerScrub, RepairChunk |
 
-Enforced via mTLS certificate OU field.
+Enforced via mTLS certificate OU field. Clarified 2026-12-19 (D29f):
+the OU string is the role name (`admin` for `cluster-admin`); a
+certificate carries exactly one role OU, and each role's RPCs are an
+explicit closed list of names, never a prefix match.
 
 ### M4: DrainNode added
 

@@ -226,8 +226,12 @@ The role is taken from the caller's certificate (ADR-025).
   device state (ADR-025, I-T4).
   As built (2026-12-17): with TLS configured, the service accepts only a
   client certificate whose subject has `OU=admin`, and records `CN=<cn>`
-  as the admin identity in the audit log (I-A6). The SRE roles above are
-  not built: an SRE certificate is refused like any other (owed, D29f).
+  as the admin identity in the audit log (I-A6). Since 2026-12-19 (D29f)
+  the SRE roles above are built: `OU=sre-on-call` and
+  `OU=sre-incident-response` reach only their closed RPC tables
+  (`SRE_ON_CALL_RPCS`, `SRE_INCIDENT_RESPONSE_EXTRA_RPCS` in
+  `kiseki-server/src/storage_admin.rs`), recorded as `CN=<cn> (<role>)`. A
+  certificate with more than one role OU is refused.
   Before 2026-12-17 the service checked nothing, so any certificate the
   cluster CA signed could call it. Without TLS there is no check.
 - **ControlService.** Cluster admin for system operations. Tenant admin
