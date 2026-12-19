@@ -139,6 +139,15 @@ fn main() {
         }
     }
 
+    // I-O3 as amended by D26c: the node gateway holds tenant keys, so a
+    // crash must not write them to a core file. The keys themselves are
+    // also `MADV_DONTDUMP` (`kiseki_crypto::LockedSecret32`); this covers
+    // every other copy (request buffers, plaintext in flight).
+    match integrity::disable_core_dumps() {
+        Ok(()) => tracing::info!("core dumps disabled (RLIMIT_CORE=0)"),
+        Err(e) => tracing::warn!(error = %e, "could not disable core dumps (I-O3, D26c)"),
+    }
+
     // Build the isolated advisory runtime (ADR-021 §1).
     let advisory_rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

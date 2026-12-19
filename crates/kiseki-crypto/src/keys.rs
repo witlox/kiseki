@@ -6,18 +6,92 @@
 //! `Debug` impls never print key bytes.
 
 use kiseki_common::tenancy::KeyEpoch;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::mem_protect;
+
+/// 32 bytes of key material on the heap, `mlock`ed and marked
+/// `MADV_DONTDUMP` where it lives (I-K8, I-O3 as amended by D26c).
+///
+/// The bytes are boxed so their address never changes: the lock and the
+/// dump exclusion apply to the memory that actually holds the key, however
+/// often the owner moves. (Before 2026-12-19 `SystemMasterKey` and
+/// `TenantKek` locked their inline field, then returned the struct by
+/// value, so the locked page was a stale stack slot and the key itself was
+/// neither locked nor excluded from dumps.)
+///
+/// Locking is best-effort (`RLIMIT_MEMLOCK`, `CAP_IPC_LOCK`);
+/// [`Self::mlocked`] says whether it took. `mlock` works on whole pages and
+/// is not reference-counted, so dropping one secret unlocks the page for
+/// any other secret sharing it; the dump exclusion is not undone.
+pub struct LockedSecret32 {
+    material: Box<Zeroizing<[u8; 32]>>,
+    mlocked: bool,
+}
+
+impl LockedSecret32 {
+    /// Box, lock and dump-exclude `material`.
+    #[must_use]
+    pub fn new(material: [u8; 32]) -> Self {
+        let material = Box::new(Zeroizing::new(material));
+        // SAFETY: the box holds 32 valid bytes at a stable address until
+        // Drop, which unlocks the same range.
+        let mlocked = unsafe { mem_protect::mlock(material.as_ptr(), 32) };
+        if !mlocked {
+            warn_mlock_failed();
+        }
+        Self { material, mlocked }
+    }
+
+    /// The key bytes. Caller must not log, persist, or transmit them (I-K8).
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.material
+    }
+
+    /// Whether `mlock` succeeded for the page holding the bytes.
+    #[must_use]
+    pub fn mlocked(&self) -> bool {
+        self.mlocked
+    }
+}
+
+impl Drop for LockedSecret32 {
+    fn drop(&mut self) {
+        // Zero while still locked, then unlock.
+        self.material.zeroize();
+        if self.mlocked {
+            // SAFETY: same pointer and length as the mlock call in new().
+            unsafe { mem_protect::munlock(self.material.as_ptr(), 32) };
+        }
+    }
+}
+
+impl core::fmt::Debug for LockedSecret32 {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("LockedSecret32([REDACTED])")
+    }
+}
+
+/// Warn once per process that key material could not be locked: the D26c
+/// condition (the gateway's key cache locked in memory) then does not hold
+/// until the operator raises `RLIMIT_MEMLOCK` or grants `CAP_IPC_LOCK`.
+fn warn_mlock_failed() {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        tracing::warn!(
+            "mlock of key material failed: keys may be swapped to disk. Raise \
+             RLIMIT_MEMLOCK or grant CAP_IPC_LOCK (I-O3, D26c)"
+        );
+    });
+}
 
 /// System master key — one per epoch. Cached locally on storage nodes
 /// for HKDF derivation (ADR-003). The key manager distributes these;
 /// the storage node never sends chunk IDs back.
 pub struct SystemMasterKey {
-    /// Key material — 32 bytes for AES-256.
-    material: Zeroizing<[u8; 32]>,
-    /// Whether mlock succeeded for this key's memory page.
-    mlocked: bool,
+    /// Key material — 32 bytes for AES-256, locked where it lives.
+    material: LockedSecret32,
     /// Epoch this key belongs to.
     pub epoch: KeyEpoch,
 }
@@ -29,32 +103,17 @@ impl SystemMasterKey {
     /// non-fatal (`RLIMIT_MEMLOCK` may be insufficient).
     #[must_use]
     pub fn new(material: [u8; 32], epoch: KeyEpoch) -> Self {
-        let mut key = Self {
-            material: Zeroizing::new(material),
-            mlocked: false,
+        Self {
+            material: LockedSecret32::new(material),
             epoch,
-        };
-        // SAFETY: material field is a valid [u8; 32] within the struct,
-        // and will remain valid until Drop.
-        key.mlocked = unsafe { mem_protect::mlock(key.material.as_ptr(), 32) };
-        key
+        }
     }
 
     /// Access the raw key bytes. Caller must not log, persist, or
     /// transmit this value (I-K8).
     #[must_use]
     pub fn material(&self) -> &[u8; 32] {
-        &self.material
-    }
-}
-
-impl Drop for SystemMasterKey {
-    fn drop(&mut self) {
-        if self.mlocked {
-            // SAFETY: same pointer and length as the mlock call in new().
-            unsafe { mem_protect::munlock(self.material.as_ptr(), 32) };
-        }
-        // Zeroizing handles zeroing the material on drop.
+        self.material.as_bytes()
     }
 }
 
@@ -71,10 +130,8 @@ impl core::fmt::Debug for SystemMasterKey {
 /// Tenant KEK material — obtained from the tenant KMS, cached with
 /// bounded TTL per ADR-011. Destruction = crypto-shred (I-K5).
 pub struct TenantKek {
-    /// Wrapping key material — 32 bytes.
-    material: Zeroizing<[u8; 32]>,
-    /// Whether mlock succeeded.
-    mlocked: bool,
+    /// Wrapping key material — 32 bytes, locked where it lives.
+    material: LockedSecret32,
     /// Epoch of this tenant KEK.
     pub epoch: KeyEpoch,
 }
@@ -83,30 +140,17 @@ impl TenantKek {
     /// Create from raw material obtained from tenant KMS.
     #[must_use]
     pub fn new(material: [u8; 32], epoch: KeyEpoch) -> Self {
-        let mut key = Self {
-            material: Zeroizing::new(material),
-            mlocked: false,
+        Self {
+            material: LockedSecret32::new(material),
             epoch,
-        };
-        // SAFETY: material field is a valid [u8; 32] within the struct.
-        key.mlocked = unsafe { mem_protect::mlock(key.material.as_ptr(), 32) };
-        key
+        }
     }
 
     /// Access the raw key bytes. Caller must not log, persist, or
     /// transmit this value (I-K8).
     #[must_use]
     pub fn material(&self) -> &[u8; 32] {
-        &self.material
-    }
-}
-
-impl Drop for TenantKek {
-    fn drop(&mut self) {
-        if self.mlocked {
-            // SAFETY: same pointer and length as the mlock call in new().
-            unsafe { mem_protect::munlock(self.material.as_ptr(), 32) };
-        }
+        self.material.as_bytes()
     }
 }
 
@@ -165,5 +209,48 @@ impl core::fmt::Debug for MasterKeyCache {
         f.debug_struct("MasterKeyCache")
             .field("epoch_count", &self.keys.len())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod locked_secret_tests {
+    use super::*;
+
+    /// The locked range is the one holding the key, however often the
+    /// owner moves. Before D26c the struct locked its inline field and was
+    /// then returned by value, so the lock covered a dead stack slot.
+    #[test]
+    fn the_key_stays_where_it_was_locked_when_its_owner_moves() {
+        let key = SystemMasterKey::new([7u8; 32], KeyEpoch(1));
+        let at = key.material().as_ptr();
+        let moved = vec![key];
+        let boxed = Box::new(moved);
+        assert_eq!(boxed[0].material().as_ptr(), at);
+        assert_eq!(boxed[0].material(), &[7u8; 32]);
+    }
+
+    /// Where the kernel reports locked memory, a successful lock shows up
+    /// in it (Linux `VmLck`), so `mlocked()` is not a flag set regardless.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reported_lock_is_visible_to_the_kernel() {
+        fn vm_lck_kb() -> Option<u64> {
+            std::fs::read_to_string("/proc/self/status")
+                .ok()?
+                .lines()
+                .find(|l| l.starts_with("VmLck:"))?
+                .split_whitespace()
+                .nth(1)?
+                .parse()
+                .ok()
+        }
+        let secret = LockedSecret32::new([1u8; 32]);
+        if secret.mlocked() {
+            assert!(
+                vm_lck_kb().is_some_and(|kb| kb > 0),
+                "mlock reported but VmLck is 0"
+            );
+        }
+        assert_eq!(format!("{secret:?}"), "LockedSecret32([REDACTED])");
     }
 }

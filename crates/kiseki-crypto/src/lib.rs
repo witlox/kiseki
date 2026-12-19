@@ -42,4 +42,4 @@ pub use chunk_id::derive_chunk_id;
 pub use envelope::{open_envelope, seal_envelope, unwrap_tenant, wrap_for_tenant};
 pub use error::CryptoError;
 pub use hkdf::derive_system_dek;
-pub use keys::{MasterKeyCache, SystemMasterKey};
+pub use keys::{LockedSecret32, MasterKeyCache, SystemMasterKey};

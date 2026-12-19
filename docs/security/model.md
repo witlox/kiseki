@@ -238,8 +238,13 @@ Plaintext exists only in:
 - **Gateway memory**: transiently, while the gateway encrypts or
   decrypts for a protocol client. The node gateway is in the trust domain
   of each tenant it serves, on condition that its key cache is locked in
-  memory and excluded from core dumps (I-O3, D26c). That condition is not
-  enforced yet: the hardening calls exist and nothing invokes them.
+  memory and excluded from core dumps (I-O3, D26c). Since 2026-12-19 the
+  cached KEKs and tenant root live in `kiseki_crypto::LockedSecret32`
+  (heap-pinned, `mlock`ed, `MADV_DONTDUMP`), and the server sets
+  `RLIMIT_CORE` to 0 at boot. Locking is best-effort: when
+  `RLIMIT_MEMLOCK` or `CAP_IPC_LOCK` forbids it, the server logs one
+  warning and carries on, and the condition does not hold on that node
+  (D26c-i).
 - **Stream processor memory**: stream processors cache tenant key
   material and are in the tenant's trust domain (I-O3).
 

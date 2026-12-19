@@ -7876,3 +7876,40 @@ check passed.
   its audit record is durable, provided the record lands within `δ_A`.
   The exception is a tenant in backpressure mode, whose records must
   survive a crash. No code relies on this yet.
+
+**Merged (2026-12-19):** PR #405, `f3472e33` (D29b). Every required
+check passed.
+
+### D26c build: the gateway's key cache is locked and dump-excluded (2026-12-19)
+
+- **`kiseki_crypto::LockedSecret32`** (new, `keys.rs`): 32 bytes on the
+  heap, `mlock`ed and `MADV_DONTDUMP` at their own address, zeroed then
+  unlocked on drop.
+  - If `mlock` fails, the process logs one warning
+    (`warn_mlock_failed`).
+  - `SystemMasterKey` and `TenantKek` now hold one.
+- **Bug fixed on the way.** Both types used to lock their inline field and
+  were then returned by value. The locked range was a dead stack slot, so
+  no master key or KEK was ever locked or excluded from dumps.
+  - The test `the_key_stays_where_it_was_locked_when_its_owner_moves`
+    pins the address.
+  - That this test fails on the old layout is argued, not run.
+- **Gateway:** `TenantKeyMaterial` holds its KEKs and root as
+  `LockedSecret32`. `mlocked()` reports whether all of them took.
+- **Boot:** `kiseki-server` `main` calls `integrity::disable_core_dumps`
+  after tracing starts, and warns on failure.
+  - `lock_memory_pages` (`mlockall`) is still not called. Locking every
+    page of a storage server is not what D26c asked for.
+- **Test:** the scenario "The running server writes no core dump (I-O3,
+  D26c)" in `server-harness-smoke.feature` reads the spawned server's
+  `/proc/<pid>/limits`.
+  - Mutant, with the boot call replaced by `Ok(())`: the scenario fails
+    with `unlimited unlimited`. Killed.
+  - `a_reported_lock_is_visible_to_the_kernel` checks that `mlocked()`
+    matches `VmLck`.
+- **Owed — D26c-i:** what to do when `mlock` fails. Today the server
+  warns and still caches. The alternative is to refuse to cache, which
+  means refusing to serve. Not decided.
+- **Unreachable steps:** `operational.rs`'s "no core dump is generated"
+  and "key material in mlock'd pages…" steps check nothing about a server.
+  No scenario uses them. Left as they are.

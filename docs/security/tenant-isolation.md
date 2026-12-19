@@ -90,7 +90,7 @@ secret (ADR-003 Rev 2, ADR-044 rev 3):
   and the tenant root. Stream processors that cache tenant key material
   are in the tenant's trust domain (I-O3), and so is the node gateway for
   each tenant it serves, on condition that its key cache is locked in
-  memory and excluded from core dumps (D26c; not yet enforced).
+  memory and excluded from core dumps (D26c; enforced best-effort since 2026-12-19 — see `model.md`, "Gateway memory").
 
 ### Key storage isolation
 

@@ -319,6 +319,11 @@ impl ServerHarness {
     /// persisted (`I-K1`: no plaintext on a device) read it after
     /// [`Self::stop`]. The directory lives until the harness drops.
     #[must_use]
+    /// The server process's pid, for `/proc` checks.
+    pub fn pid(&self) -> u32 {
+        self.process.id()
+    }
+
     pub fn data_dir(&self) -> &std::path::Path {
         self.data_dir.path()
     }
