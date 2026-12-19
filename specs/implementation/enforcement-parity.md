@@ -8178,9 +8178,14 @@ check passed.
     refused there, and a fabric certificate opens no other RPC.
   - Test `submit_control_command_admits_fabric_nodes_only`. Mutant: drop
     the branch and the test fails. Killed.
-  - The TLS dial itself is *not* exercised end to end: no multi-node mTLS
-    scenario forwards. Owed: one that forwards a hold, or a split,
-    through a follower on `ClusterHarness::start_mtls`.
+  - End to end, scenario "On an mTLS cluster a follower forwards
+    retention holds to the control-plane leader"
+    (`multi-node-raft.feature`): a cluster admin places and releases a
+    hold through a follower over mTLS, and both are acknowledged. It
+    passes (6 steps). Mutant: the forward dials plaintext, as before.
+    The hold fails `Unavailable` and the scenario fails. Killed. Split
+    and merge forwarding share the channel but have no mTLS scenario of
+    their own.
 
 ### D28e: a follower forwards retention holds to the control-plane leader (2026-12-19)
 
