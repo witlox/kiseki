@@ -8536,3 +8536,18 @@ check passed.
 - **Next (loop):** the remaining A-row audit lemmas: I-T4c (pool RPCs),
   I-D2 (device transitions), then I-NG7. Each is "UNBUILT against #336"
   and may be stale like I-N6. Re-check first.
+- **I-T4c, UNBUILT → WIRED (2026-12-19):**
+  - The row's finding was still true: the pool RPCs emitted nothing.
+  - `audit_pool_modification` now records `CreatePool`,
+    `SetPoolDurability`, `SetPoolThresholds` and `RebalancePool` with the
+    caller's identity, after the change took effect.
+  - Unit test `pool_modifications_are_audited_with_the_admin` records the
+    applied change and not the refused one. Mutant `I-T4c.patch` is killed
+    by that test.
+  - **Partial:** records are system-scoped. Routing them to each affected
+    tenant's shard needs a pool → tenant map that does not exist.
+    **D30a, architect, owed:** derive the map from namespace placement
+    (`size_band_pools`, tier policy, default chain), or wait for
+    ADR-051's reverse index.
+  - Gate: 9 ENFORCED, 15 WIRED, 21 UNBUILT.
+- **Next (loop):** I-D2, the device transitions.

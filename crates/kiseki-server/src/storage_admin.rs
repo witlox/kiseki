@@ -279,6 +279,35 @@ impl StorageAdminGrpc {
         });
     }
 
+    /// I-T4c: record a cluster admin's pool modification, with the admin's
+    /// identity, after it took effect. System-scoped for now: routing it to
+    /// each affected tenant's shard needs a pool -> tenant map that does not
+    /// exist (owed, D30a). The Lean lemma `I_T4c` requires the record.
+    fn audit_pool_modification(&self, admin: &str, description: String) {
+        let Some(audit) = self.audit.as_ref() else {
+            return;
+        };
+        audit.append(kiseki_audit::event::AuditEvent {
+            sequence: kiseki_common::ids::SequenceNumber(0),
+            timestamp: kiseki_common::time::DeltaTimestamp {
+                hlc: kiseki_common::time::HybridLogicalClock {
+                    physical_ms: 0,
+                    logical: 0,
+                    node_id: kiseki_common::ids::NodeId(self.self_node_id),
+                },
+                wall: kiseki_common::time::WallTime {
+                    millis_since_epoch: 0,
+                    timezone: "UTC".into(),
+                },
+                quality: kiseki_common::time::ClockQuality::Ntp,
+            },
+            event_type: kiseki_audit::event::AuditEventType::AdminAction,
+            tenant_id: None,
+            actor: admin.to_owned(),
+            description,
+        });
+    }
+
     /// Record an administrator-initiated action in the cluster audit log.
     ///
     /// System-scoped (`tenant_id: None`): a chunk is not attributable to a
@@ -848,7 +877,9 @@ impl StorageAdminService for StorageAdminGrpc {
                     "StorageAdminService.CreatePool: chunk_store dep not wired",
                 )
             })?;
+            let admin = caller_identity(&req);
             let r = req.into_inner();
+            let pool_name = r.pool_name.clone();
             if r.pool_name.is_empty() {
                 return Err(Status::invalid_argument("pool_name is required"));
             }
@@ -891,6 +922,7 @@ impl StorageAdminService for StorageAdminGrpc {
                     Status::internal(e)
                 }
             })?;
+            self.audit_pool_modification(&admin, format!("CreatePool {pool_name}"));
             Ok(Response::new(pb::CreatePoolResponse {
                 committed_at_log_index: 0,
             }))
@@ -908,6 +940,7 @@ impl StorageAdminService for StorageAdminGrpc {
                     "StorageAdminService.SetPoolDurability: chunk_store dep not wired",
                 )
             })?;
+            let admin = caller_identity(&req);
             let r = req.into_inner();
             if r.pool_name.is_empty() {
                 return Err(Status::invalid_argument("pool_name is required"));
@@ -930,6 +963,10 @@ impl StorageAdminService for StorageAdminGrpc {
                         Status::internal(e)
                     }
                 })?;
+            self.audit_pool_modification(
+                &admin,
+                format!("SetPoolDurability {}: {strategy:?}", r.pool_name),
+            );
             Ok(Response::new(pb::SetPoolDurabilityResponse {
                 committed_at_log_index: 0,
             }))
@@ -952,6 +989,7 @@ impl StorageAdminService for StorageAdminGrpc {
                     "StorageAdminService.SetPoolThresholds: chunk_store dep not wired",
                 )
             })?;
+            let admin = caller_identity(&req);
             let r = req.into_inner();
             if r.pool_name.is_empty() {
                 return Err(Status::invalid_argument("pool_name is required"));
@@ -976,6 +1014,17 @@ impl StorageAdminService for StorageAdminGrpc {
             deps.thresholds
                 .set(&r.pool_name, thresholds)
                 .map_err(Status::invalid_argument)?;
+            self.audit_pool_modification(
+                &admin,
+                format!(
+                    "SetPoolThresholds {}: warning {}% critical {}% readonly {}% target {}%",
+                    r.pool_name,
+                    r.warning_threshold_pct,
+                    r.critical_threshold_pct,
+                    r.readonly_threshold_pct,
+                    r.target_fill_pct
+                ),
+            );
             Ok(Response::new(pb::SetPoolThresholdsResponse {
                 committed_at_log_index: 0,
             }))
@@ -998,6 +1047,7 @@ impl StorageAdminService for StorageAdminGrpc {
                     "StorageAdminService.RebalancePool: chunk_store dep not wired",
                 )
             })?;
+            let admin = caller_identity(&req);
             let r = req.into_inner();
             if r.pool_name.is_empty() {
                 return Err(Status::invalid_argument("pool_name is required"));
@@ -1014,7 +1064,12 @@ impl StorageAdminService for StorageAdminGrpc {
             // crate; the tracker hands back a stable id so
             // operators can correlate logs and a future
             // ListRebalances RPC has a backing store.
+            let description = format!(
+                "RebalancePool {} at {} MB/s",
+                r.pool_name, r.throughput_mb_s
+            );
             let rebalance_id = deps.rebalance.record(r.pool_name, r.throughput_mb_s);
+            self.audit_pool_modification(&admin, format!("{description} (id {rebalance_id})"));
             Ok(Response::new(pb::RebalancePoolResponse { rebalance_id }))
         })
         .await
@@ -3305,6 +3360,49 @@ mod tests {
             .await;
         let err = r.expect_err("must error");
         assert_eq!(err.code(), Code::FailedPrecondition);
+    }
+
+    /// I-T4c: a cluster admin's pool modification is recorded with the
+    /// admin's identity once it took effect; a refused one is not.
+    #[tokio::test]
+    async fn pool_modifications_are_audited_with_the_admin() {
+        use kiseki_audit::store::{AuditLog, AuditOps, AuditQuery};
+        let audit = Arc::new(AuditLog::new());
+        let (grpc, _, _) = fixture_for_w5();
+        let grpc = grpc.with_audit(Arc::clone(&audit) as Arc<dyn AuditOps + Send + Sync>);
+        let thresholds = |warning| {
+            let mut req = Request::new(pb::SetPoolThresholdsRequest {
+                pool_name: "primary".into(),
+                warning_threshold_pct: warning,
+                critical_threshold_pct: 80,
+                readonly_threshold_pct: 90,
+                target_fill_pct: 75,
+            });
+            req.extensions_mut()
+                .insert(AdminIdentity("CN=ops-alice".into()));
+            req
+        };
+        grpc.set_pool_thresholds(thresholds(60)).await.expect("ok");
+        assert!(grpc.set_pool_thresholds(thresholds(95)).await.is_err());
+        let events = audit.query(&AuditQuery {
+            tenant_id: None,
+            from: kiseki_common::ids::SequenceNumber(0),
+            limit: 100,
+            event_type: None,
+        });
+        let lines: Vec<(String, String)> = events
+            .iter()
+            .map(|e| (e.actor.clone(), e.description.clone()))
+            .collect();
+        assert_eq!(
+            lines,
+            vec![(
+                "CN=ops-alice".to_owned(),
+                "SetPoolThresholds primary: warning 60% critical 80% readonly 90% target 75%"
+                    .to_owned()
+            )],
+            "I-T4c: the applied modification, with its admin; not the refused one"
+        );
     }
 
     #[tokio::test]

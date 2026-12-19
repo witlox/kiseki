@@ -1,0 +1,16 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -287,6 +287,12 @@
+         let Some(audit) = self.audit.as_ref() else {
+             return;
+         };
++        // MUTANT (I-T4c): the modification is not recorded.
++        #[allow(unreachable_code)]
++        if true {
++            let _ = (admin, &description, audit);
++            return;
++        }
+         audit.append(kiseki_audit::event::AuditEvent {
+             sequence: kiseki_common::ids::SequenceNumber(0),
+             timestamp: kiseki_common::time::DeltaTimestamp {
