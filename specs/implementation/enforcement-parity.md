@@ -8319,3 +8319,34 @@ check passed.
     execute is refused ("the tenant admin objected"), and the scenario
     fails. Killed.
 - Still owed: the keyserver audit sink (D29c).
+
+### Owner decisions, 2026-12-19 (D26c-i, D26a-ii, D26a-i)
+
+- **D26c-i (mlock failure):** in dev and test a node that cannot mlock its
+  key cache warns and runs; in production it **refuses to start**.
+- **D26a-ii (tenant credentials):** a tenant-admin certificate and a
+  tenant workload certificate **differ**. The admin acts for the tenant
+  (break-glass response, `ShredTenantKeys`, control-plane tenant calls); a
+  workload only accesses data. The credential shape is analyst work, below.
+- **D26a-i (hold before shred):** the keyserver checks retention holds
+  before any shred; "a logical feature for the keyserver".
+- **Confirmed:** break-glass is the dual-admin override: a proposer, a
+  second admin, and the objection window, unless the tenant acknowledges.
+- **Follow-up answers (same day):**
+  - **Profile switch:** a new setting `KISEKI_PROFILE=production|test|dev`.
+    **Unset means production**, so a forgotten setting fails safe. Dev
+    boxes and CI set `dev` or `test` explicitly. D26c-i reads it: an mlock
+    failure stops the node under `production`.
+  - **D26a-ii credential shape:** a tenant-admin certificate carries the
+    canonical tenant SAN plus `OU=tenant-admin`, mirroring cluster admins'
+    `OU=admin`. A certificate with the tenant SAN and no such OU is a
+    workload, with data access only.
+  - **D26a-i mechanism:** when a shred is about to run, the keyserver asks
+    the control plane whether the tenant has a retention hold. It refuses
+    if one exists or if no answer can be obtained (fail closed).
+  - **D26a-iv:** under `production` a break-glass window below 24 h stops
+    the keyserver from starting. `dev` and `test` may shorten it.
+- **Still open:** D26a-v (an invariant for who may shred), D29c (the
+  keyserver audit sink), and hold TTL expiry semantics.
+- **Build order:** profile switch with D26c-i and D26a-iv, then D26a-ii,
+  then D26a-i.
