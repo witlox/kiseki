@@ -342,6 +342,10 @@ message MergeShardsResponse {
 // JSON-encoded). Internal: not a client API.
 message SubmitControlCommandRequest {
   bytes command_json = 1;
+  // Answer only once every voter has matched the entry, not when the
+  // leader commits it (D28e: a retention hold is acknowledged only when
+  // every node has it, ADR-051 rev 2).
+  bool wait_for_voters = 2;
 }
 
 message SubmitControlCommandResponse {}

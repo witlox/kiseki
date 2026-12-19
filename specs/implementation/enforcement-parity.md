@@ -8152,3 +8152,51 @@ check passed.
   - an empty chunk reads present.
   - Mutant, back to the live-record answer: the test fails ("a dataless
     EC record was reported as holding fragment 0"). Killed.
+
+### Node-to-node `SubmitControlCommand` fails under TLS (found 2026-12-19)
+
+- **Found while building D28e hold forwarding.** ADR-025's 2026-12-15
+  amendment says this RPC, under TLS, "admits only fabric node
+  certificates". Under TLS it admits none. Two defects:
+  - `open_admin_channel` always dials `http://` to the peer's data port.
+    `StorageAdminService` shares that port, which runs mTLS whenever TLS
+    is configured.
+  - `StorageAdminAuthz` sits in front of the service under TLS. It wants
+    a certificate with an admin OU and refuses a fabric node certificate
+    before `admit_fabric_caller` runs.
+- **Consequence (*reasoned from the code*, not run):** on a TLS cluster,
+  forwarding a split or merge control write from a non-leader fails.
+  The same goes for `forward_split_to_source_leader`. The multi-node BDD
+  clusters run plaintext, so nothing exercised this.
+- Fixing it is the first step of hold forwarding.
+- **Fixed (same day):**
+  - `open_admin_channel` dials `https://` with the node's fabric client
+    identity and the cluster CA (`peer_client_tls`) when TLS is
+    configured; the SNI is the peer's host.
+  - `authorize` admits a fabric node certificate for
+    `SubmitControlCommand`, and nothing else for it. An admin OU is
+    refused there, and a fabric certificate opens no other RPC.
+  - Test `submit_control_command_admits_fabric_nodes_only`. Mutant: drop
+    the branch and the test fails. Killed.
+  - The TLS dial itself is *not* exercised end to end: no multi-node mTLS
+    scenario forwards. Owed: one that forwards a hold, or a split,
+    through a follower on `ClusterHarness::start_mtls`.
+
+### D28e: a follower forwards retention holds to the control-plane leader (2026-12-19)
+
+- **Decision (taken here, from the earlier ADR):** forwarding uses
+  ADR-025's internal `SubmitControlCommand` (2026-12-15 amendment). It
+  does not add a new path. The request gains `wait_for_voters`. When it
+  is set, the leader answers only after `submit_and_wait_for_voters`, so
+  "acked ⇒ honoured" (ADR-051 rev 2) holds for a hold acked by a follower.
+  Split and merge forwarding keep `wait_for_voters: false`.
+- **Built:** `ControlRaftHoldRegistry::with_forwarding(peers, tls)`. On a
+  follower the registry forwards to the leader instead of refusing. With
+  no address for the leader it still refuses and names it. A forwarded
+  command that fails or times out is reported as "not confirmed on every
+  node", as on the leader.
+- **Test:** the I-C2b scenario now places its hold through a follower. It
+  passes (12 steps). Mutant: the follower refuses, as before. The
+  scenario fails at the placing step (`Unavailable`). Killed.
+- **Still owed:** TTL expiry (holds stay active until released, which
+  ADR-051 rev 2 decision 4 permits).

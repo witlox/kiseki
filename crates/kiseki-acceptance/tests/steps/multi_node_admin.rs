@@ -2610,13 +2610,21 @@ async fn control_client(
     kiseki_proto::v1::control_service_client::ControlServiceClient::new(channel)
 }
 
+/// D28e: a follower forwards the hold to the control-plane leader and
+/// acknowledges it only once every voter has it. Before 2026-12-19 a
+/// follower refused with `Unavailable`.
 #[when(
-    regex = r#"^retention hold "([^"]+)" is placed on namespace "([^"]+)" through the control-plane leader$"#
+    regex = r#"^retention hold "([^"]+)" is placed on namespace "([^"]+)" through a control-plane follower$"#
 )]
 async fn when_hold_placed(w: &mut KisekiWorld, hold_id: String, ns: String) {
     let guard = cluster(w);
     let leader = control_leader(guard).await;
-    control_client(guard.node(leader))
+    let follower = guard
+        .running_nodes()
+        .map(|n| n.node_id)
+        .find(|&n| n != leader)
+        .expect("a node other than the control-plane leader");
+    control_client(guard.node(follower))
         .await
         .set_retention_hold(pb::SetRetentionHoldRequest {
             hold_id,
@@ -2627,7 +2635,7 @@ async fn when_hold_placed(w: &mut KisekiWorld, hold_id: String, ns: String) {
             reason: "bdd".to_owned(),
         })
         .await
-        .expect("SetRetentionHold on the control-plane leader must be accepted");
+        .expect("SetRetentionHold on a follower must be forwarded and accepted");
 }
 
 #[when(regex = r#"^retention hold "([^"]+)" is released through the control-plane leader$"#)]
