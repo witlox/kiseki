@@ -180,6 +180,11 @@ pub trait AsyncChunkOps: Send + Sync {
         Vec::new()
     }
 
+    /// See `ChunkOps::holds_chunk_bytes`.
+    async fn holds_chunk_bytes(&self, chunk_id: &ChunkId) -> bool {
+        self.refcount(chunk_id).await.is_ok_and(|rc| rc > 0)
+    }
+
     /// Test-only: hard-remove a chunk from local storage regardless
     /// of refcount and irrespective of which write path
     /// (`write_chunk` whole-envelope or `write_fragment` shard) was
@@ -468,6 +473,10 @@ impl<T: ChunkOps + Send + Sync + 'static> AsyncChunkOps for SyncBridge<T> {
 
     async fn list_fragments(&self, chunk_id: &ChunkId) -> Vec<u32> {
         self.inner.read().list_fragments(chunk_id)
+    }
+
+    async fn holds_chunk_bytes(&self, chunk_id: &ChunkId) -> bool {
+        self.inner.read().holds_chunk_bytes(chunk_id)
     }
 
     async fn snapshot_pools(&self) -> Vec<crate::pool::AffinityPool> {
