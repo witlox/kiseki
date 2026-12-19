@@ -15,12 +15,15 @@ use super::commands::{RetentionHoldRecord, RetentionHoldScope};
 use super::{ControlCommand, OpenRaftControlStore};
 
 /// How long a hold waits for every voter to match it.
-const VOTER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const VOTER_WAIT: std::time::Duration = crate::storage_admin::CONTROL_VOTER_WAIT;
 
 /// [`RetentionHoldRegistry`] over this node's control-plane Raft.
 pub struct ControlRaftHoldRegistry {
     store: Arc<OpenRaftControlStore>,
     self_node_id: u64,
+    /// Every node's data-port address, to forward to the leader.
+    peers: Vec<(u64, String)>,
+    peer_tls: Option<tonic::transport::ClientTlsConfig>,
 }
 
 impl ControlRaftHoldRegistry {
@@ -30,17 +33,56 @@ impl ControlRaftHoldRegistry {
         Self {
             store,
             self_node_id,
+            peers: Vec::new(),
+            peer_tls: None,
         }
+    }
+
+    /// Forward from a follower to the control-plane leader through its
+    /// `SubmitControlCommand` (ADR-025, 2026-12-15 amendment), asking it
+    /// to answer only once every voter has the hold. Without this a
+    /// follower refuses and names the leader.
+    #[must_use]
+    pub fn with_forwarding(
+        mut self,
+        peers: Vec<(u64, String)>,
+        peer_tls: Option<tonic::transport::ClientTlsConfig>,
+    ) -> Self {
+        self.peers = peers;
+        self.peer_tls = peer_tls;
+        self
+    }
+
+    async fn forward(&self, op: &str, leader: u64, cmd: &ControlCommand) -> Result<(), Status> {
+        let Some((_, addr)) = self.peers.iter().find(|(id, _)| *id == leader) else {
+            return Err(Status::unavailable(format!(
+                "{op}: this node is not the control-plane leader; retry on node-{leader}"
+            )));
+        };
+        let command_json = serde_json::to_vec(cmd)
+            .map_err(|e| Status::internal(format!("{op}: encode control command: {e}")))?;
+        let mut client =
+            crate::storage_admin::open_admin_channel(addr, self.peer_tls.as_ref()).await?;
+        client
+            .submit_control_command(kiseki_proto::v1::SubmitControlCommandRequest {
+                command_json,
+                wait_for_voters: true,
+            })
+            .await
+            .map(|_| ())
+            .map_err(|s| {
+                Status::unavailable(format!(
+                    "{op}: forwarded to node-{leader}, not confirmed on every node ({}); it \
+                     may already be in force where applied. Retry: the command is idempotent",
+                    s.message()
+                ))
+            })
     }
 
     async fn submit(&self, op: &str, cmd: ControlCommand) -> Result<(), Status> {
         match self.store.raft().current_leader().await {
             Some(l) if l == self.self_node_id => {}
-            Some(l) => {
-                return Err(Status::unavailable(format!(
-                    "{op}: this node is not the control-plane leader; retry on node-{l}"
-                )))
-            }
+            Some(l) => return self.forward(op, l, &cmd).await,
             None => {
                 return Err(Status::unavailable(format!(
                     "{op}: no control-plane leader; retry"

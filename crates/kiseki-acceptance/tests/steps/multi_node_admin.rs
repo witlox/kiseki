@@ -2610,13 +2610,21 @@ async fn control_client(
     kiseki_proto::v1::control_service_client::ControlServiceClient::new(channel)
 }
 
+/// D28e: a follower forwards the hold to the control-plane leader and
+/// acknowledges it only once every voter has it. Before 2026-12-19 a
+/// follower refused with `Unavailable`.
 #[when(
-    regex = r#"^retention hold "([^"]+)" is placed on namespace "([^"]+)" through the control-plane leader$"#
+    regex = r#"^retention hold "([^"]+)" is placed on namespace "([^"]+)" through a control-plane follower$"#
 )]
 async fn when_hold_placed(w: &mut KisekiWorld, hold_id: String, ns: String) {
     let guard = cluster(w);
     let leader = control_leader(guard).await;
-    control_client(guard.node(leader))
+    let follower = guard
+        .running_nodes()
+        .map(|n| n.node_id)
+        .find(|&n| n != leader)
+        .expect("a node other than the control-plane leader");
+    control_client(guard.node(follower))
         .await
         .set_retention_hold(pb::SetRetentionHoldRequest {
             hold_id,
@@ -2627,7 +2635,85 @@ async fn when_hold_placed(w: &mut KisekiWorld, hold_id: String, ns: String) {
             reason: "bdd".to_owned(),
         })
         .await
-        .expect("SetRetentionHold on the control-plane leader must be accepted");
+        .expect("SetRetentionHold on a follower must be forwarded and accepted");
+}
+
+/// `ControlService` on a control-plane follower, over mTLS with a cluster
+/// admin certificate.
+async fn mtls_follower_control_client(
+    guard: &crate::steps::cluster_harness::ClusterHarness,
+) -> kiseki_proto::v1::control_service_client::ControlServiceClient<Channel> {
+    use tonic::transport::{Certificate, ClientTlsConfig, Identity};
+    let leader = control_leader(guard).await;
+    let follower = guard
+        .running_nodes()
+        .map(|n| n.node_id)
+        .find(|&n| n != leader)
+        .expect("a node other than the control-plane leader");
+    let certs = guard.mtls_certs().expect("an mTLS cluster");
+    let admin = certs.mint_admin_cert("ops-hold");
+    let tls = ClientTlsConfig::new()
+        .ca_certificate(Certificate::from_pem(certs.ca_pem_text()))
+        .identity(Identity::from_pem(&admin.cert_pem, &admin.key_pem))
+        .domain_name("localhost");
+    let url = format!("https://localhost:{}", guard.node(follower).ports.grpc_data);
+    let channel = Endpoint::from_shared(url)
+        .expect("control gRPC endpoint")
+        .tls_config(tls)
+        .expect("tls config")
+        .connect()
+        .await
+        .expect("mTLS connect to ControlService on a follower");
+    kiseki_proto::v1::control_service_client::ControlServiceClient::new(channel)
+}
+
+fn note_failure(w: &mut KisekiWorld, what: &str, r: Result<(), tonic::Status>) {
+    if let Err(s) = r {
+        let prior = w.cluster.last_error.take().unwrap_or_default();
+        w.cluster.last_error = Some(format!("{prior}{what}: {s:?}\n"));
+    }
+}
+
+#[when(
+    regex = r#"^a cluster admin places retention hold "([^"]+)" on namespace "([^"]+)" through a control-plane follower over mTLS$"#
+)]
+async fn when_mtls_hold_placed(w: &mut KisekiWorld, hold_id: String, ns: String) {
+    w.cluster.last_error = None;
+    let r = mtls_follower_control_client(cluster(w))
+        .await
+        .set_retention_hold(pb::SetRetentionHoldRequest {
+            hold_id,
+            scope: Some(pb::set_retention_hold_request::Scope::NamespaceId(
+                pb::NamespaceId { value: ns },
+            )),
+            ttl_seconds: 0,
+            reason: "bdd mTLS forwarding".to_owned(),
+        })
+        .await
+        .map(|_| ());
+    note_failure(w, "SetRetentionHold", r);
+}
+
+#[when(
+    regex = r#"^the cluster admin releases retention hold "([^"]+)" through a control-plane follower over mTLS$"#
+)]
+async fn when_mtls_hold_released(w: &mut KisekiWorld, hold_id: String) {
+    let r = mtls_follower_control_client(cluster(w))
+        .await
+        .release_retention_hold(pb::ReleaseRetentionHoldRequest { hold_id })
+        .await
+        .map(|_| ());
+    note_failure(w, "ReleaseRetentionHold", r);
+}
+
+#[then("both forwarded hold commands were acknowledged")]
+async fn then_both_forwarded_acked(w: &mut KisekiWorld) {
+    assert!(
+        w.cluster.last_error.is_none(),
+        "a follower must forward each hold command to the control-plane leader \
+         over mTLS and acknowledge it:\n{}",
+        w.cluster.last_error.as_deref().unwrap_or_default()
+    );
 }
 
 #[when(regex = r#"^retention hold "([^"]+)" is released through the control-plane leader$"#)]

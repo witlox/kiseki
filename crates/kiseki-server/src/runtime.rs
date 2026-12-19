@@ -203,6 +203,21 @@ fn build_fabric_channel(
     Ok(channel)
 }
 
+/// The TLS client config for node-to-node calls to a peer's data port:
+/// the cluster CA and this node's fabric certificate. The caller sets the
+/// SNI per peer. A read failure stops the node.
+fn peer_client_tls(files: &TlsFiles) -> Result<tonic::transport::ClientTlsConfig, String> {
+    let read = |path: &std::path::Path, what: &str| {
+        std::fs::read(path).map_err(|e| format!("peer TLS: read {what} {}: {e}", path.display()))
+    };
+    Ok(tonic::transport::ClientTlsConfig::new()
+        .ca_certificate(Certificate::from_pem(read(&files.ca_path, "CA")?))
+        .identity(Identity::from_pem(
+            read(&files.cert_path, "cert")?,
+            read(&files.key_path, "key")?,
+        )))
+}
+
 /// Map a Raft peer address to the fabric endpoint on the same node.
 ///
 /// `cfg.raft_peers` carries `host:RAFT_PORT` entries (the addresses
@@ -3629,6 +3644,10 @@ pub async fn run_main(
             crate::cluster_control::hold_registry::ControlRaftHoldRegistry::new(
                 Arc::clone(ctrl),
                 cfg.node_id,
+            )
+            .with_forwarding(
+                cfg.fabric_peers.clone(),
+                cfg.tls.as_ref().map(peer_client_tls).transpose()?,
             ),
         ));
     }
@@ -3752,6 +3771,9 @@ pub async fn run_main(
             cfg.fabric_peers.clone(),
             Arc::clone(&cluster_control_metrics_for_admin),
         );
+    }
+    if let Some(files) = cfg.tls.as_ref() {
+        storage_admin_handler = storage_admin_handler.with_peer_tls(peer_client_tls(files)?);
     }
     if let Some(ref s) = scrub_scheduler_handle {
         storage_admin_handler = storage_admin_handler.with_scrub(Arc::clone(s));

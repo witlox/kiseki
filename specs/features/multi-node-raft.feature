@@ -592,6 +592,19 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     When a tenant cert calls PutFragment against node-1's data-path port
     Then the call is rejected with PermissionDenied
 
+  # ADR-025 (2026-12-15 amendment), D28e: under mTLS a follower forwards a
+  # control-plane write to the leader's SubmitControlCommand with its fabric
+  # certificate. Before 2026-12-19 the forward dialled plaintext and the
+  # admin guard refused fabric certificates, so it could not succeed. Each
+  # command here is accepted by a follower only once the leader confirmed
+  # every voter has it.
+  @integration @multi-node @cross-node
+  Scenario: On an mTLS cluster a follower forwards retention holds to the control-plane leader
+    Given a 3-node mTLS kiseki cluster
+    When a cluster admin places retention hold "mtls-fwd-1" on namespace "default" through a control-plane follower over mTLS
+    And the cluster admin releases retention hold "mtls-fwd-1" through a control-plane follower over mTLS
+    Then both forwarded hold commands were acknowledged
+
   @integration @degenerate
   Scenario: 1-node cluster degenerates to local-only (D-6)
     Given a running kiseki-server

@@ -118,6 +118,10 @@ pub struct StorageAdminGrpc {
     /// `kiseki_cluster_control_leader_forwarded_total` counter ticks
     /// on every non-leader admin RPC.
     cluster_control_metrics: Option<Arc<crate::cluster_control::ClusterControlMetrics>>,
+    /// This node's fabric client identity and the cluster CA, for
+    /// node-to-node admin calls when the data port runs mTLS. `None` on a
+    /// plaintext cluster.
+    peer_tls: Option<tonic::transport::ClientTlsConfig>,
     /// Event broker channels for `DeviceHealth` / `IOStats`
     /// (ADR-025 W7). `None` = both streaming RPCs return
     /// `FailedPrecondition`.
@@ -168,6 +172,7 @@ impl StorageAdminGrpc {
             bootstrap_namespace: uuid::Uuid::nil().to_string(),
             admin_peers: Vec::new(),
             cluster_control_metrics: None,
+            peer_tls: None,
             event_streams: None,
             calls_total: None,
         }
@@ -343,6 +348,16 @@ impl StorageAdminGrpc {
     /// `bootstrap_namespace` parameter selects which namespace
     /// the bootstrap shard sits in (`Uuid::from_u128(1)` matches
     /// what `runtime::run_main` seeds).
+    /// Node-to-node admin calls (forwarding to a shard or control-plane
+    /// leader) dial the peer's data port with this TLS client config: the
+    /// cluster CA and this node's fabric certificate (ADR-025, 2026-12-15
+    /// amendment). Without it they dial plaintext.
+    #[must_use]
+    pub fn with_peer_tls(mut self, tls: tonic::transport::ClientTlsConfig) -> Self {
+        self.peer_tls = Some(tls);
+        self
+    }
+
     #[must_use]
     pub fn with_cluster_control(
         mut self,
@@ -1639,9 +1654,14 @@ impl StorageAdminService for StorageAdminGrpc {
                 serde_json::from_slice(&req.get_ref().command_json).map_err(|e| {
                     Status::invalid_argument(format!("SubmitControlCommand: bad command: {e}"))
                 })?;
-            ctrl.submit(cmd)
-                .await
-                .map_err(|e| Status::unavailable(format!("SubmitControlCommand: {e}")))?;
+            let submitted = if req.get_ref().wait_for_voters {
+                ctrl.submit_and_wait_for_voters(cmd, CONTROL_VOTER_WAIT)
+                    .await
+                    .map(|_| ())
+            } else {
+                ctrl.submit(cmd).await.map(|_| ())
+            };
+            submitted.map_err(|e| Status::unavailable(format!("SubmitControlCommand: {e}")))?;
             Ok(Response::new(pb::SubmitControlCommandResponse {}))
         })
         .await
@@ -1918,7 +1938,7 @@ impl StorageAdminGrpc {
             ADMIN_FORWARDED_HEADER,
             tonic::metadata::MetadataValue::from_static("1"),
         );
-        let mut client = open_admin_channel(&addr).await?;
+        let mut client = open_admin_channel(&addr, self.peer_tls.as_ref()).await?;
         let resp = client
             .split_shard(fwd)
             .await
@@ -1951,7 +1971,7 @@ impl StorageAdminGrpc {
             ADMIN_FORWARDED_HEADER,
             tonic::metadata::MetadataValue::from_static("1"),
         );
-        let mut client = open_admin_channel(&addr).await?;
+        let mut client = open_admin_channel(&addr, self.peer_tls.as_ref()).await?;
         let resp = client
             .merge_shards(fwd)
             .await
@@ -1983,10 +2003,11 @@ impl StorageAdminGrpc {
                     Err(e) => last = e.to_string(),
                 },
                 Some(leader) => match self.admin_addr_of(leader) {
-                    Some(addr) => match open_admin_channel(&addr).await {
+                    Some(addr) => match open_admin_channel(&addr, self.peer_tls.as_ref()).await {
                         Ok(mut client) => match client
                             .submit_control_command(pb::SubmitControlCommandRequest {
                                 command_json: json.clone(),
+                                wait_for_voters: false,
                             })
                             .await
                         {
@@ -2107,6 +2128,9 @@ fn forwarded_admin_status(op: &str, leader_id: u64, leader_addr: &str, s: &Statu
 /// receiver runs it locally instead of forwarding again.
 const ADMIN_FORWARDED_HEADER: &str = "x-kiseki-admin-forwarded";
 
+/// How long a forwarded `wait_for_voters` command waits for every voter.
+pub(crate) const CONTROL_VOTER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// GH #338: `MergeShards` refuses while this is false. Set it only when
 /// merge's copy phase (the retiring shard's deltas into the survivor) and
 /// retire phase (the retired shard's state on its own leader) are wired,
@@ -2135,19 +2159,29 @@ fn admit_fabric_caller<T>(req: &Request<T>) -> Result<(), Status> {
         .map_err(|_| Status::permission_denied("not a fabric-role certificate"))
 }
 
-async fn open_admin_channel(
+pub(crate) async fn open_admin_channel(
     addr: &str,
+    tls: Option<&tonic::transport::ClientTlsConfig>,
 ) -> Result<
     kiseki_proto::v1::storage_admin_service_client::StorageAdminServiceClient<
         tonic::transport::Channel,
     >,
     Status,
 > {
-    let url = format!("http://{addr}");
-    let endpoint = tonic::transport::Endpoint::from_shared(url.clone())
+    // Before 2026-12-19 this always dialled `http://`, so on a TLS
+    // cluster every forward failed at the handshake.
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    let url = format!("{scheme}://{addr}");
+    let mut endpoint = tonic::transport::Endpoint::from_shared(url.clone())
         .map_err(|e| Status::internal(format!("admin endpoint parse {url}: {e}")))?
         .connect_timeout(std::time::Duration::from_secs(2))
         .timeout(std::time::Duration::from_secs(20));
+    if let Some(tls) = tls {
+        let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
+        endpoint = endpoint
+            .tls_config(tls.clone().domain_name(host.trim_matches(['[', ']'])))
+            .map_err(|e| Status::internal(format!("admin TLS config {url}: {e}")))?;
+    }
     let channel = endpoint
         .connect()
         .await
@@ -2363,6 +2397,9 @@ pub fn role_may_call(role: kiseki_transport::roles::AdminRole, rpc: &str) -> boo
     }
 }
 
+/// The internal node-to-node RPC (ADR-025, 2026-12-15 amendment).
+pub const SUBMIT_CONTROL_COMMAND: &str = "SubmitControlCommand";
+
 /// ADR-025 §"Authorization model" and §H5 (D29f): who may call `rpc`.
 /// Returns the identity to record.
 ///
@@ -2374,6 +2411,20 @@ pub fn authorize(leaf: Option<&[u8]>, rpc: &str) -> Result<String, Status> {
     let leaf = leaf.ok_or_else(|| {
         Status::permission_denied("StorageAdminService: client certificate required")
     })?;
+    // ADR-025, 2026-12-15 amendment: the internal node-to-node RPC admits
+    // fabric node certificates only, and no operator role. Before
+    // 2026-12-19 this guard admitted admin OUs for it and refused nodes,
+    // so forwarding to a leader could not work under TLS.
+    if rpc == SUBMIT_CONTROL_COMMAND {
+        return kiseki_chunk_cluster::verify_fabric_san(leaf)
+            .map(|node| format!("fabric node {node}"))
+            .map_err(|_| {
+                Status::permission_denied(
+                    "StorageAdminService: SubmitControlCommand admits fabric node \
+                     certificates only",
+                )
+            });
+    }
     let (role, id) = kiseki_transport::roles::admin_role(leaf).ok_or_else(|| {
         Status::permission_denied(
             "StorageAdminService: a certificate with exactly one of the OUs admin, \
@@ -2632,6 +2683,39 @@ mod tests {
             authorize(None, "ClusterStatus").unwrap_err().code(),
             Code::PermissionDenied
         );
+    }
+
+    /// ADR-025, 2026-12-15 amendment: `SubmitControlCommand` admits a
+    /// fabric node certificate and nothing else, and a fabric certificate
+    /// opens no other RPC. Before 2026-12-19 the guard required an admin
+    /// OU, so a node forwarding to the control-plane leader under TLS was
+    /// refused.
+    #[test]
+    fn submit_control_command_admits_fabric_nodes_only() {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.subject_alt_names = vec![rcgen::SanType::URI(
+            rcgen::string::Ia5String::try_from("spiffe://cluster/fabric/node-2").unwrap(),
+        )];
+        let key = rcgen::KeyPair::generate().unwrap();
+        let node = params.self_signed(&key).unwrap().der().to_vec();
+        let admin = role_cert("ops-alice", "admin");
+
+        assert_eq!(
+            authorize(Some(&node), SUBMIT_CONTROL_COMMAND).unwrap(),
+            "fabric node node-2"
+        );
+        for (cert, rpc) in [
+            (&admin, SUBMIT_CONTROL_COMMAND),
+            (&node, "DrainNode"),
+            (&node, "ClusterStatus"),
+        ] {
+            assert_eq!(
+                authorize(Some(cert), rpc).unwrap_err().code(),
+                Code::PermissionDenied,
+                "{rpc}"
+            );
+        }
+        assert!(proto_rpcs().iter().any(|r| r == SUBMIT_CONTROL_COMMAND));
     }
 
     /// ADR-025: only a certificate with the admin OU makes a
@@ -4387,6 +4471,7 @@ mod tests {
         let err = grpc
             .submit_control_command(Request::new(pb::SubmitControlCommandRequest {
                 command_json: b"{}".to_vec(),
+                wait_for_voters: false,
             }))
             .await
             .expect_err("no control plane: must be refused");
