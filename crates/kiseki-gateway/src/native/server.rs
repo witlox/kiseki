@@ -182,6 +182,35 @@ impl ServerImpl {
             .map_err(|e| Status::unavailable(format!("audit log: {e}; lease not changed")))
     }
 
+    /// I-NG7 / I-T1: a certificate whose tenant differs from the payload's
+    /// is refused, and the refusal is recorded (adversary 2026-12-19: it
+    /// was refused silently, so a cross-tenant probe left no trace). The
+    /// record is system-scoped: the probed tenant's own trail is owed
+    /// (D31b). A refusal has no effect to withhold, so a failed append is
+    /// logged and the request is refused either way.
+    async fn enforce_tenant(
+        &self,
+        principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
+        payload_tenant: &OrgId,
+    ) -> Result<(), Status> {
+        let Err(refusal) = enforce_san_payload_tenant_match(principal, payload_tenant) else {
+            return Ok(());
+        };
+        if let Some(audit) = self.audit.as_ref() {
+            let mut event = Self::lease_event(
+                *payload_tenant,
+                principal.cert_san_canonical(),
+                format!("native request refused: {}", refusal.message()),
+            );
+            event.event_type = kiseki_audit::event::AuditEventType::AuthFailure;
+            event.tenant_id = None;
+            if let Err(e) = audit.append_committed(event).await {
+                tracing::warn!(error = %e, "audit: cross-tenant refusal record failed");
+            }
+        }
+        Err(refusal)
+    }
+
     /// The outcome record after the lease table changed. A failure is
     /// logged, not returned: the change has happened.
     async fn audit_lease_outcome(&self, tenant: OrgId, principal: &str, description: String) {
@@ -545,7 +574,7 @@ impl ServerImpl {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        enforce_san_payload_tenant_match(principal, &tenant)?;
+        self.enforce_tenant(principal, &tenant).await?;
         let ns = ns_from_proto(req.namespace_id.as_ref())?;
         let conditional = write_conditional_from(cf)?;
         let workflow_ref = workflow_ref_bytes(&cf.workflow_ref)?;
@@ -700,7 +729,7 @@ impl ServerImpl {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        enforce_san_payload_tenant_match(principal, &tenant)?;
+        self.enforce_tenant(principal, &tenant).await?;
         let ns = ns_from_proto(req.namespace_id.as_ref())?;
         let comp = match req.key {
             Some(np::get_object_request::Key::CompositionId(id)) => comp_from_proto(Some(&id))?,
@@ -758,7 +787,7 @@ impl ServerImpl {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        enforce_san_payload_tenant_match(principal, &tenant)?;
+        self.enforce_tenant(principal, &tenant).await?;
         let ns = ns_from_proto(req.namespace_id.as_ref())?;
         let comp = comp_from_proto(req.composition_id.as_ref())?;
         match self.ops.delete(tenant, ns, comp).await {
@@ -786,7 +815,7 @@ impl ServerImpl {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        enforce_san_payload_tenant_match(principal, &tenant)?;
+        self.enforce_tenant(principal, &tenant).await?;
         let ns = ns_from_proto(req.namespace_id.as_ref())?;
         let comp = match req.key {
             Some(np::head_object_request::Key::CompositionId(id)) => comp_from_proto(Some(&id))?,
@@ -836,7 +865,7 @@ impl ServerImpl {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        enforce_san_payload_tenant_match(principal, &tenant)?;
+        self.enforce_tenant(principal, &tenant).await?;
         let ns = ns_from_proto(req.namespace_id.as_ref())?;
         let prefix = if req.prefix.is_empty() {
             None
@@ -885,7 +914,7 @@ impl ServerImpl {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        enforce_san_payload_tenant_match(principal, &tenant)?;
+        self.enforce_tenant(principal, &tenant).await?;
         let ns = ns_from_proto(req.namespace_id.as_ref())?;
         if req.name.is_empty() {
             return Err(Status::invalid_argument("name required"));
@@ -920,7 +949,7 @@ impl ServerImpl {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        enforce_san_payload_tenant_match(principal, &tenant)?;
+        self.enforce_tenant(principal, &tenant).await?;
         let _ = tenant; // multipart impls don't need the tenant directly
         let ns = ns_from_proto(req.namespace_id.as_ref())?;
         let upload_id = self
@@ -981,7 +1010,7 @@ impl ServerImpl {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        enforce_san_payload_tenant_match(principal, &tenant)?;
+        self.enforce_tenant(principal, &tenant).await?;
         let _ = tenant;
         let comp = self
             .ops
@@ -1010,7 +1039,7 @@ impl ServerImpl {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        enforce_san_payload_tenant_match(principal, &tenant)?;
+        self.enforce_tenant(principal, &tenant).await?;
         let _ = tenant;
         self.ops
             .abort_multipart(&req.upload_id)
@@ -1053,7 +1082,7 @@ impl ServerImpl {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        enforce_san_payload_tenant_match(principal, &tenant)?;
+        self.enforce_tenant(principal, &tenant).await?;
         let ns = ns_from_proto(req.namespace_id.as_ref())?;
         // Cap TTL at 5 min (300_000 ms) per ADR-042 §7.
         let ttl_ms = req.requested_ttl_ms.min(300_000);
@@ -1160,7 +1189,7 @@ impl ServerImpl {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        enforce_san_payload_tenant_match(principal, &tenant)?;
+        self.enforce_tenant(principal, &tenant).await?;
         let lease_holder_principal = lease_holder_principal_for(principal, &tenant);
         if req.lease_id.len() != 16 {
             return Err(Status::invalid_argument("lease_id must be 16 bytes"));
@@ -1214,7 +1243,7 @@ impl ServerImpl {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        enforce_san_payload_tenant_match(principal, &tenant)?;
+        self.enforce_tenant(principal, &tenant).await?;
         let lease_holder_principal = lease_holder_principal_for(principal, &tenant);
         if req.lease_id.len() != 16 {
             return Err(Status::invalid_argument("lease_id must be 16 bytes"));
@@ -1273,7 +1302,7 @@ impl ServerImpl {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        enforce_san_payload_tenant_match(principal, &tenant)?;
+        self.enforce_tenant(principal, &tenant).await?;
         let outcome = match super::dek_fetch_ticket::verify_and_decode(
             &self.signing_keys,
             &req.dek_fetch_ticket,
@@ -1314,7 +1343,7 @@ impl ServerImpl {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
-        enforce_san_payload_tenant_match(principal, &tenant)?;
+        self.enforce_tenant(principal, &tenant).await?;
         if req.dek_fetch_tickets.len() > MAX_BATCH_DEK_TICKETS {
             return Err(Status::invalid_argument(format!(
                 "batch_too_large: max {MAX_BATCH_DEK_TICKETS} tickets per request"
@@ -1363,7 +1392,7 @@ impl ServerImpl {
         req: np::GetTopologyRequest,
     ) -> Result<np::TopologyInfo, Status> {
         let tenant = org_from_proto(req.tenant_id.as_ref())?;
-        enforce_san_payload_tenant_match(principal, &tenant)?;
+        self.enforce_tenant(principal, &tenant).await?;
         let current = self.topology.version.load(Ordering::SeqCst);
         if req.known_topology_version > 0 && req.known_topology_version == current {
             // 304-equivalent — empty payload, just the version stamp.
@@ -1590,6 +1619,41 @@ mod tests {
             .expect_err("mismatch");
         assert_eq!(err.code(), tonic::Code::PermissionDenied);
         assert!(err.message().contains("san_payload_tenant_mismatch"));
+    }
+
+    /// I-NG7: a cross-tenant request is refused *and recorded*, on the
+    /// system shard, naming the certificate. It was refused silently.
+    #[tokio::test]
+    async fn a_cross_tenant_request_is_recorded() {
+        use kiseki_audit::event::AuditEventType;
+        use kiseki_audit::store::{AuditLog, AuditOps, AuditQuery};
+        let audit = Arc::new(AuditLog::new());
+        let (gw, server) = make_server();
+        let server = server.with_audit(Arc::clone(&audit) as Arc<dyn AuditOps + Send + Sync>);
+        register_namespace(&gw).await;
+        let san = "spiffe://kiseki/tenant/00000000-0000-0000-0000-000000000999";
+        let req = np::PutObjectRequest {
+            control: Some(ctrl()),
+            namespace_id: Some(ns_to_proto(ns())),
+            name: "x".into(),
+            data: b"y".to_vec(),
+        };
+        let err = server
+            .put_object(&principal_with_san(san), req)
+            .await
+            .expect_err("mismatch");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        let events = audit.query(&AuditQuery {
+            tenant_id: None,
+            from: kiseki_common::ids::SequenceNumber(0),
+            limit: 10,
+            event_type: Some(AuditEventType::AuthFailure),
+        });
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].actor, san);
+        assert!(events[0]
+            .description
+            .contains("san_payload_tenant_mismatch"));
     }
 
     #[tokio::test]

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -196,7 +196,8 @@
+         let Err(refusal) = enforce_san_payload_tenant_match(principal, payload_tenant) else {
+             return Ok(());
+         };
+-        if let Some(audit) = self.audit.as_ref() {
++        // MUTANT (I-NG7): the cross-tenant refusal is not recorded.
++        if let Some(audit) = self.audit.as_ref().filter(|_| false) {
+             let mut event = Self::lease_event(
+                 *payload_tenant,
+                 principal.cert_san_canonical(),
