@@ -86,3 +86,20 @@ async fn then_grpc_health(w: &mut KisekiWorld) {
         epoch.value
     );
 }
+
+/// I-O3 as amended by D26c: the running server, not this test process,
+/// refuses to write a core file — its `RLIMIT_CORE` is 0, soft and hard.
+#[then("the server process writes no core dump")]
+async fn then_server_no_core_dump(w: &mut KisekiWorld) {
+    let pid = w.server().pid();
+    let limits = std::fs::read_to_string(format!("/proc/{pid}/limits"))
+        .expect("read the server's /proc/<pid>/limits");
+    let line = limits
+        .lines()
+        .find(|l| l.starts_with("Max core file size"))
+        .expect("limits lists the core file size");
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    // "Max core file size  <soft>  <hard>  bytes"
+    let (soft, hard) = (fields[4], fields[5]);
+    assert_eq!((soft, hard), ("0", "0"), "server core limit: {line}");
+}

@@ -20,7 +20,7 @@ use kiseki_common::ids::OrgId;
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_composition::sealing::DeltaCodecError;
 use kiseki_crypto::keys::{SystemMasterKey, TenantKek};
-use zeroize::Zeroizing;
+use kiseki_crypto::LockedSecret32;
 
 use crate::delta_codec::DeltaKeySource;
 
@@ -53,8 +53,9 @@ pub fn admitted_ttl(ttl: Duration) -> Duration {
 /// One tenant's keys: every KEK epoch and the unwrapped tenant root.
 pub struct TenantKeyMaterial {
     /// Never empty.
-    keks: BTreeMap<u64, Zeroizing<[u8; 32]>>,
-    root: Zeroizing<[u8; 32]>,
+    /// Each locked in memory and excluded from core dumps (I-O3, D26c).
+    keks: BTreeMap<u64, LockedSecret32>,
+    root: LockedSecret32,
 }
 
 impl std::fmt::Debug for TenantKeyMaterial {
@@ -78,9 +79,9 @@ impl TenantKeyMaterial {
         Ok(Self {
             keks: keks
                 .into_iter()
-                .map(|(e, k)| (e, Zeroizing::new(k)))
+                .map(|(e, k)| (e, LockedSecret32::new(k)))
                 .collect(),
-            root: Zeroizing::new(root),
+            root: LockedSecret32::new(root),
         })
     }
 
@@ -91,20 +92,28 @@ impl TenantKeyMaterial {
             .keks
             .last_key_value()
             .expect("TenantKeyMaterial::keks is never empty");
-        TenantKek::new(**k, KeyEpoch(*e))
+        TenantKek::new(*k.as_bytes(), KeyEpoch(*e))
     }
 
     /// The KEK at `epoch`, if this tenant has one.
     #[must_use]
     pub fn kek(&self, epoch: KeyEpoch) -> Option<TenantKek> {
-        self.keks.get(&epoch.0).map(|k| TenantKek::new(**k, epoch))
+        self.keks
+            .get(&epoch.0)
+            .map(|k| TenantKek::new(*k.as_bytes(), epoch))
     }
 
     /// The tenant root (ADR-003 Rev 2): the secret behind the tenant's
     /// dedup and chunk-secret scope keys.
     #[must_use]
     pub fn root(&self) -> &[u8; 32] {
-        &self.root
+        self.root.as_bytes()
+    }
+
+    /// Whether every key here was locked in memory (D26c's condition).
+    #[must_use]
+    pub fn mlocked(&self) -> bool {
+        self.root.mlocked() && self.keks.values().all(LockedSecret32::mlocked)
     }
 }
 

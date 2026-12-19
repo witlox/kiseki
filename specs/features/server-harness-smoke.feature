@@ -14,3 +14,9 @@ Feature: Server Harness Smoke Test
   Scenario: gRPC health check against running server
     Given a running kiseki-server
     Then the gRPC health endpoint reports the server is ready
+
+  # I-O3 as amended by D26c: the node gateway holds tenant keys, so the
+  # server must not write a core file that could carry them.
+  Scenario: The running server writes no core dump (I-O3, D26c)
+    Given a running kiseki-server
+    Then the server process writes no core dump
