@@ -2497,6 +2497,15 @@ pub fn control_tls_interceptor(mut req: Request<()>) -> Result<Request<()>, Stat
     let role = control_role_for(leaf.as_deref());
     req.extensions_mut()
         .insert(kiseki_control::grpc::authz::AuthenticatedRole(role));
+    if role == kiseki_control::grpc::authz::CallerRole::ClusterAdmin {
+        if let Some(id) = leaf
+            .as_deref()
+            .and_then(kiseki_transport::roles::admin_identity)
+        {
+            req.extensions_mut()
+                .insert(kiseki_control::grpc::authz::AuthenticatedIdentity(id));
+        }
+    }
     Ok(req)
 }
 
