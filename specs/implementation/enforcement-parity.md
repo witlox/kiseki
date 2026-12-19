@@ -8461,3 +8461,28 @@ check passed.
   - **Still owed (D26a-v):** an invariant line stating who may shred.
     `invariants.md` carries none yet. Adding one changes the 218 count
     and needs a §5 role, so it is analyst work for its own commit.
+- **D26a-i blocked on a prerequisite (checked 2026-12-19):**
+  - The verified kernel `can_shred_with_compliance` and its wrapper
+    `kiseki_crypto::shred::check_shred_allowed` exist, but have no
+    production caller. The 2026-12-15 shred-compliance escalation is
+    still open on exactly that.
+  - Wiring the keyserver to them now would enforce nothing, because the
+    compliance tags have no replicated source:
+    - every `NamespaceFidelity` that production builds has empty
+      `compliance_tags` (`web/admin_extra.rs:591`);
+    - org-level tags live in `kiseki-control`'s `TenantStore`, which is
+      in memory on each node and lost on restart.
+  - The kernel would only ever see "no retention tags", so a caller
+    built today would be a wrapper, not enforcement.
+  - **Prerequisite, owed (D26a-vi):** compliance tags in replicated
+    control-plane state (ADR-010 Mechanism 1), and the automatic holds
+    of Mechanism 2. D26a-i follows them.
+- **Course check (2026-12-19):**
+  - The lemma gate is unchanged by #418–#420: 9 ENFORCED, 13 WIRED,
+    23 UNBUILT. They carried out owner decisions; they did not move
+    lemmas.
+  - None of their rules has an invariant: the per-cluster profile, the
+    tenant-admin credential, the key-group profile. The code is ahead of
+    the specs there, and the invariant lines are owed (D26a-v, plus a
+    profile line) as one analyst commit.
+  - Next: that analyst commit, then back to the UNBUILT lemmas.
