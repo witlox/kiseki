@@ -8081,3 +8081,47 @@ Two of the D26a-ii follow-ups.
 - **Removed:** `authz::ADMIN_ONLY_METHODS` and `is_admin_only`. No
   production code read them, and since #407 the list misdescribed the
   rules: it still marked `create_organization` as not admin-only.
+
+**Merged (2026-12-19):** PR #411 (ControlService follow-ups). Every required
+check passed.
+
+### The scrub reads every shard (2026-12-19)
+
+- **Found** (recorded at D28k as "the scrub reads shard 1 only").
+  `runtime.rs` built the `ScrubScheduler` over `ShardId(1)` and the
+  bootstrap tenant. Chunk rows live in the shard their delta routes to
+  (`ChunkAndDelta`), and a tenant namespace has at least 3 shards with
+  random ids (I-L10). So:
+  - **Live:** the under-replication scrub never scanned a chunk outside
+    shard 1. No such chunk was ever repaired.
+  - **Latent:** the orphan scrub's oracle looked a chunk up in shard 1
+    under the bootstrap tenant only, so every other chunk read as
+    unreferenced. It deleted none, only because a second defect holds it
+    back. `LogChunkOracle` is rebuilt every pass and measures age from
+    its own creation, so no chunk ever reaches the 24 h orphan TTL. As a
+    result, the orphan scrub deletes nothing in production and reclaims
+    no real orphan either.
+  - Fixing the age before the shard coverage would have deleted every
+    tenant fragment on every node.
+- **Fix:**
+  - `ScrubScheduler::new` takes a `ShardSource` (this node's shard ids,
+    `RaftShardStore::shard_ids`) in place of one shard and one tenant.
+  - `run_once` reads every shard's rows. The orphan scrub checks a chunk
+    against the live (non-tombstoned) rows of all shards, any tenant.
+  - With no shard to read, it deletes nothing (fail closed).
+  - `repair_one_chunk` searches every shard.
+  - The repairer keeps the bootstrap tenant, which `PutFragment`
+    ignores; it uses only the pool.
+- **Tests:**
+  - `a_chunk_recorded_in_another_shard_is_not_an_orphan`, TTL zero,
+    which bypasses the age defect. It **failed before the fix** ("a live
+    chunk recorded in shard 7 was deleted as an orphan") and passes
+    after.
+  - `no_shard_to_read_deletes_nothing`.
+  - `a_chunk_in_another_shard_is_scanned_for_repair`.
+  - The five scrub BDD scenarios pass (26 steps).
+- **Owed:** a real orphan age. The fix is per-chunk first-seen-unreferenced
+  tracking. It is safe only while every node hosts every shard (D28g
+  stage 1). Under a future 3-of-N placement, a node would see only its
+  own shards' rows, and other shards' chunks would look orphaned again.
+  The scrub's live set would have to come from every shard's leader.

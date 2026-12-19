@@ -2154,6 +2154,16 @@ pub async fn run_main(
             None
         } else {
             let scrub_log = Arc::clone(&log_store) as Arc<dyn kiseki_log::traits::LogOps>;
+            // Every shard this node hosts (all of them under D28g stage
+            // 1). Before 2026-12-19 the scrub read shard 1 only.
+            let scrub_shards: kiseki_chunk_cluster::ShardSource =
+                match raft_shard_store_for_admin.as_ref() {
+                    Some(store) => {
+                        let store = Arc::clone(store);
+                        Arc::new(move || store.shard_ids())
+                    }
+                    None => Arc::new(Vec::new),
+                };
             let scrub_local = Arc::clone(&local_chunk_store);
             let scrub_oracle: Arc<dyn kiseki_chunk_cluster::FragmentAvailabilityOracle> = Arc::new(
                 kiseki_chunk_cluster::FabricAvailabilityOracle::new(&fabric_peers_for_scrub)
@@ -2175,8 +2185,7 @@ pub async fn run_main(
                     scrub_oracle,
                     scrub_deleter,
                     scrub_repairer,
-                    kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1)),
-                    bootstrap_tenant_for_cluster,
+                    scrub_shards,
                     kiseki_chunk_cluster::OrphanScrubPolicy::default(),
                     kiseki_chunk_cluster::UnderReplicationPolicy {
                         target_copies: durability.copies,
