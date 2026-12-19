@@ -8205,3 +8205,23 @@ check passed.
   scenario fails at the placing step (`Unavailable`). Killed.
 - **Still owed:** TTL expiry (holds stay active until released, which
   ADR-051 rev 2 decision 4 permits).
+
+### D28k: the evictor's chunk check has a test (2026-12-19)
+
+- **Gap:** at D28k, the mutant that dropped the evictor's chunk check
+  survived. The scenario's evacuation always finished before the voter
+  removals, so nothing saw the order, and only `chunks_name`'s unit test
+  held the clause.
+- **Change:** the condition is now one pure function, `drain_complete`.
+  A node may be evicted only if both hold:
+  - no shard keeps it in its membership (`evictable`);
+  - every shard's rows were read, and no live row places a slot on it.
+  The evictor calls `drain_complete`. An unreadable shard still counts as
+  naming the node, as before.
+- **Test:** `eviction_waits_for_the_chunks_as_well_as_the_slots`. With
+  no slot left, each of these still holds eviction: a live chunk slot on
+  the node, or an unreadable shard. Mutant: the chunk clause ignored, and
+  the test fails ("a live chunk slot on the node must hold its
+  eviction"). Killed.
+- This is unit level. A mutant at the call site, one that skips
+  `drain_complete`, is still not seen by any scenario.
