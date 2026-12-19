@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-audit/src/raft/openraft_store.rs b/crates/kiseki-audit/src/raft/openraft_store.rs
+--- a/crates/kiseki-audit/src/raft/openraft_store.rs
++++ b/crates/kiseki-audit/src/raft/openraft_store.rs
+@@ -130,7 +130,8 @@
+             (raft, false)
+         };
+ 
+-        if let Some(registry) = registry {
++        // MUTANT (D29a-i): the group is not registered on the listener.
++        if let Some(registry) = registry.filter(|_| false) {
+             registry.register_shard::<C, AuditStateMachine>(
+                 AUDIT_RAFT_GROUP_ID,
+                 Arc::new(raft.clone()),
