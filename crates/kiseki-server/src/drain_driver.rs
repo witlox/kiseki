@@ -320,17 +320,36 @@ pub(crate) fn spawn_chunk_evacuator(store: Arc<RaftShardStore>, ev: ChunkEvacuat
     });
 }
 
-/// Whether any shard's live chunk rows name `target`, read from this
-/// node's applied state. A shard that cannot be read counts as naming it.
-async fn any_chunk_names(store: &RaftShardStore, target: u64) -> bool {
+/// Every shard's chunk rows, read from this node's applied state: `None`
+/// for a shard that cannot be read.
+async fn chunk_rows_by_shard(store: &RaftShardStore) -> Vec<Option<ChunkRows>> {
     use kiseki_log::traits::LogOps;
+    let mut out = Vec::new();
     for shard in store.shard_ids() {
-        match store.cluster_chunk_state_iter(shard).await {
-            Ok(rows) if !chunks_name(target, &rows) => {}
-            _ => return true,
-        }
+        out.push(store.cluster_chunk_state_iter(shard).await.ok());
     }
-    false
+    out
+}
+
+/// One shard's `cluster_chunk_state` rows.
+type ChunkRows = Vec<(
+    kiseki_common::ids::OrgId,
+    kiseki_common::ids::ChunkId,
+    kiseki_log::raft::state_machine::ClusterChunkStateEntry,
+)>;
+
+/// D28k (`I-N5`), pure: a draining node may be evicted only when no shard
+/// keeps it in its Raft membership and no live chunk row places a slot on
+/// it. A shard whose rows could not be read counts as naming it.
+pub(crate) fn drain_complete(
+    target: u64,
+    views: &[MembershipView],
+    rows_by_shard: &[Option<ChunkRows>],
+) -> bool {
+    evictable(target, views)
+        && rows_by_shard
+            .iter()
+            .all(|rows| rows.as_ref().is_some_and(|r| !chunks_name(target, r)))
 }
 
 /// I-N6: a node lifecycle transition (or a refused one) as a system-scoped
@@ -445,7 +464,7 @@ pub(crate) fn spawn_evictor(
                     .entry(node.0)
                     .or_insert_with(std::time::Instant::now);
                 // D28k (`I-N5`): no slot and no live chunk placement.
-                let done = evictable(node.0, &views) && !any_chunk_names(&store, node.0).await;
+                let done = drain_complete(node.0, &views, &chunk_rows_by_shard(&store).await);
                 let action = evictor_action(done, since.elapsed(), timeout);
                 let cmd = match action {
                     EvictorAction::Wait => continue,
@@ -623,6 +642,44 @@ mod tests {
         assert!(!chunks_name(2, &[row(vec![1, 2, 3], true)]));
         assert!(!chunks_name(2, &[row(vec![1, 4, 3], false)]));
         assert!(!chunks_name(2, &[]));
+    }
+
+    /// D28k (`I-N5`): the evictor's condition. With no Raft slot left, a
+    /// live chunk row on the node, or a shard that cannot be read, still
+    /// holds it. Before 2026-12-19 dropping the chunk clause from the
+    /// evictor survived every test: the scenario's evacuation always
+    /// finished before the voter removals.
+    #[test]
+    fn eviction_waits_for_the_chunks_as_well_as_the_slots() {
+        use kiseki_log::raft::state_machine::ClusterChunkStateEntry;
+        let row = |placement: Vec<u64>| {
+            (
+                kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1)),
+                kiseki_common::ids::ChunkId([1; 32]),
+                ClusterChunkStateEntry {
+                    refcount: 1,
+                    placement,
+                    ..ClusterChunkStateEntry::default()
+                },
+            )
+        };
+        let no_slot = [view(1, &[1, 3, 4], &[], &[])];
+        assert!(evictable(2, &no_slot), "fixture: node 2 holds no slot");
+        assert!(drain_complete(
+            2,
+            &no_slot,
+            &[Some(vec![row(vec![1, 3, 4])])]
+        ));
+        assert!(
+            !drain_complete(2, &no_slot, &[Some(vec![row(vec![1, 2, 4])])]),
+            "a live chunk slot on the node must hold its eviction"
+        );
+        assert!(
+            !drain_complete(2, &no_slot, &[Some(Vec::new()), None]),
+            "an unreadable shard must hold its eviction"
+        );
+        let slot = [view(1, &[1, 2, 3], &[], &[])];
+        assert!(!drain_complete(2, &slot, &[Some(Vec::new())]));
     }
 
     /// ADR-035 amendment: evict when done, abort past the bound, else wait.

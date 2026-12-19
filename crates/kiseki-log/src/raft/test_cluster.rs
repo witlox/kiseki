@@ -719,19 +719,37 @@ mod tests {
 
     /// Drive the replicated `AdvanceWatermark` through the leader so
     /// the SM prunes (P3a) — the precondition for the membership gate.
+    ///
+    /// Leadership can move between finding the leader and the write (seen
+    /// 2026-12-18 under a loaded `make`: `ForwardToLeader`). The write is
+    /// idempotent, since a watermark only advances, so it follows the
+    /// leader until it commits.
     async fn advance_hydrator(cluster: &RaftTestCluster, position: u64) {
-        let leader_id = cluster
-            .wait_for_leader(Duration::from_secs(10))
-            .await
-            .expect("leader");
-        cluster.nodes[&leader_id]
-            .raft
-            .client_write(LogCommand::AdvanceWatermark {
-                consumer: "hydrator".to_owned(),
-                position,
-            })
-            .await
-            .expect("watermark advance commits");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let leader_id = cluster
+                .wait_for_leader(Duration::from_secs(10))
+                .await
+                .expect("leader");
+            match cluster.nodes[&leader_id]
+                .raft
+                .client_write(LogCommand::AdvanceWatermark {
+                    consumer: "hydrator".to_owned(),
+                    position,
+                })
+                .await
+            {
+                Ok(_) => return,
+                Err(e) if e.forward_to_leader().is_some() => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "watermark advance never reached a stable leader: {e}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(e) => panic!("watermark advance commits: {e}"),
+            }
+        }
     }
 
     /// P3 adversary BLOCKER — once the consumer GC boundary passes 1,
