@@ -4275,44 +4275,7 @@ mod tests {
 
     // --- D29a-ii: node lifecycle records are owed before the effect ------
 
-    /// An audit store that refuses every committed append, as a replicated
-    /// log does without a quorum.
-    struct RefusingAudit;
-    impl AuditOps for RefusingAudit {
-        fn append(&self, _e: kiseki_audit::event::AuditEvent) {}
-        fn query(
-            &self,
-            _q: &kiseki_audit::store::AuditQuery,
-        ) -> Vec<kiseki_audit::event::AuditEvent> {
-            Vec::new()
-        }
-        fn tip(&self, _t: Option<kiseki_common::ids::OrgId>) -> kiseki_common::ids::SequenceNumber {
-            kiseki_common::ids::SequenceNumber(0)
-        }
-        fn total_events(&self) -> usize {
-            0
-        }
-        fn tenant_export(
-            &self,
-            _t: kiseki_common::ids::OrgId,
-        ) -> Vec<kiseki_audit::event::AuditEvent> {
-            Vec::new()
-        }
-        fn append_committed<'a>(
-            &'a self,
-            _e: kiseki_audit::event::AuditEvent,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<Output = Result<(), kiseki_audit::error::AuditError>>
-                    + Send
-                    + 'a,
-            >,
-        > {
-            Box::pin(std::future::ready(Err(
-                kiseki_audit::error::AuditError::Unavailable,
-            )))
-        }
-    }
+    use kiseki_audit::testing::RefusingAudit;
 
     /// A five-node view over a real single-node control-plane store.
     async fn drain_state(audit: AuditHandle) -> UiState {

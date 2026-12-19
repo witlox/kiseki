@@ -1838,40 +1838,7 @@ mod tests {
         );
     }
 
-    /// An audit store that refuses every committed append.
-    struct RefusingAudit;
-    impl kiseki_audit::store::AuditOps for RefusingAudit {
-        fn append(&self, _e: kiseki_audit::event::AuditEvent) {}
-        fn query(
-            &self,
-            _q: &kiseki_audit::store::AuditQuery,
-        ) -> Vec<kiseki_audit::event::AuditEvent> {
-            Vec::new()
-        }
-        fn tip(&self, _t: Option<OrgId>) -> kiseki_common::ids::SequenceNumber {
-            kiseki_common::ids::SequenceNumber(0)
-        }
-        fn total_events(&self) -> usize {
-            0
-        }
-        fn tenant_export(&self, _t: OrgId) -> Vec<kiseki_audit::event::AuditEvent> {
-            Vec::new()
-        }
-        fn append_committed<'a>(
-            &'a self,
-            _e: kiseki_audit::event::AuditEvent,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<Output = Result<(), kiseki_audit::error::AuditError>>
-                    + Send
-                    + 'a,
-            >,
-        > {
-            Box::pin(std::future::ready(Err(
-                kiseki_audit::error::AuditError::Unavailable,
-            )))
-        }
-    }
+    use kiseki_audit::testing::RefusingAudit;
 
     /// D29d(d), route (a), for I-NG23: a lease the audit log cannot record
     /// is not granted, so the inode stays free for the next caller.

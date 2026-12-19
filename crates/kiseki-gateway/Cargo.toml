@@ -83,6 +83,7 @@ uuid = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+kiseki-audit = { workspace = true, features = ["testing"] }
 axum = { version = "0.8", features = ["tokio"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 http-body-util = "0.1"

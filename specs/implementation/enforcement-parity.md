@@ -9089,3 +9089,55 @@ check passed.
       it.
   - Nothing emits `AppendEventFrom` yet. Forwarding (2c) is its first
     writer.
+- **Shared audit test double (2026-12-19):** `kiseki-audit` gains a
+  `testing` feature exporting `testing::RefusingAudit`. The five
+  hand-copied refusing stores in `storage_admin`, `admin_extra`,
+  `drain_driver`, `metrics` and the native server now use it.
+  - The first, block-matching removal also deleted the test that
+    followed each copy in three files. That was caught by comparing
+    per-file `#[test]` counts against HEAD; the files were restored and
+    redone. All five counts now equal HEAD's, and every mutant patch
+    still applies.
+- **D29a step 2c, architect design (2026-12-19), recorded before building:**
+  - **Transport: an authenticated aux RPC on the ADR-041 Raft listener,
+    not the gRPC data port.** This amends D29a-iii's "fabric port".
+    - The listener and its client both require the fabric role at the
+      handshake (`runtime.rs:262,269`).
+    - The gRPC data port admits tenant certificates. `peer_client_tls`
+      does not require the server's fabric role.
+    - `ShardDispatch` passes no peer identity. 2c-1 adds
+      `register_aux_authenticated`, fed from the leaf certificate
+      extracted once per connection.
+  - **Wire:**
+    - A closed `WireEventType` with exhaustive mappings; an unknown value
+      is refused, never decoded as `AdminAction`.
+    - No `origin_node` on the wire: the leader sets it from the
+      authenticated SAN. That is the `forwarded_by` stamp.
+  - **SAN → voter:** exactly one `spiffe://cluster/fabric/node-<u64>`,
+    and the u64 must be a current voter. Needs a
+    `unique_cluster_role_id`.
+  - **Retry:**
+    - The follower retries with the same origin key until 15 s, then
+      `Unavailable`.
+    - The leader also writes `AppendEventFrom`, with itself as origin.
+  - **Defect designed out before it ships:** `origin_seq` must be unique
+    across restarts, or a restarted node's new records would be dropped
+    as duplicates. Use a persisted boot epoch (high 24 bits) plus a
+    counter (low 40 bits).
+  - Production refuses a multi-node audit group without TLS
+    (`audit_group_verdict`, modelled on `dev_key_verdict`).
+  - **Slices:**
+    - 2c-1: authenticated aux dispatch plus `unique_cluster_role_id`.
+    - 2c-2: handler, client, binding, rate limit, epoch, and a 3-node
+      mTLS test.
+    - 2c-3: the profile verdict and per-node e2e PKI, then the adversary
+      review.
+  - **Owed owner decisions, before 2c-2 merges:**
+    - **D32a:** `node-<raft_id>` as the fabric SAN issuance rule. The e2e
+      rig shares one certificate carrying `kiseki-node1..3`, which
+      defeats any binding.
+    - **D32b:** the rate-limit default. 1000/s with a burst of 2000 is
+      suggested, not measured.
+    - **D32c:** whether `origin_node` must appear in query results.
+      `AuditEvent` has no field for it.
+  - 2c-1 depends on none of these, so it proceeds.

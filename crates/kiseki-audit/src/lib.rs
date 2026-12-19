@@ -23,6 +23,8 @@ pub mod health;
 pub mod raft;
 pub mod raft_store;
 pub mod store;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 pub use error::AuditError;
 pub use event::{AuditEvent, AuditEventType};
