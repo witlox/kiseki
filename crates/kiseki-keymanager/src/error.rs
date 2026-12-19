@@ -36,6 +36,10 @@ pub enum KeyManagerError {
     /// cannot be re-created (I-K5, ADR-028).
     #[error("tenant keys were crypto-shredded")]
     TenantShredded,
+
+    /// A break-glass shred step was refused (D26a); the text says why.
+    #[error("break-glass shred refused: {0}")]
+    ShredRefused(String),
 }
 
 impl From<KeyManagerError> for KisekiError {
@@ -58,6 +62,9 @@ impl From<KeyManagerError> for KisekiError {
             ),
             KeyManagerError::TenantShredded => KisekiError::Permanent(
                 PermanentError::InvariantViolation("tenant keys were crypto-shredded".into()),
+            ),
+            KeyManagerError::ShredRefused(why) => KisekiError::Permanent(
+                PermanentError::InvariantViolation(format!("break-glass shred refused: {why}")),
             ),
         }
     }

@@ -80,6 +80,47 @@ pub enum KeyCommand {
         /// Tenant id.
         tenant: uuid::Uuid,
     },
+    /// Tenant key group only (D26a): a cluster admin proposes a
+    /// break-glass shred. Refused for an empty reason or a shredded tenant.
+    ProposeTenantShred {
+        /// Tenant id.
+        tenant: uuid::Uuid,
+        /// Mandatory reason.
+        reason: String,
+        /// Proposer's admin identity.
+        proposer: String,
+        /// Leader's clock at proposal, ms since the epoch.
+        at_ms: u64,
+        /// Objection window, fixed at proposal, ms.
+        window_ms: u64,
+    },
+    /// D26a: a second cluster admin approves a request. Refused for the
+    /// proposer, and once the request is executed or objected to.
+    ApproveTenantShred {
+        /// Request id.
+        id: u64,
+        /// Approver's admin identity.
+        approver: String,
+    },
+    /// D26a: the tenant admin acknowledges or objects. The first answer
+    /// stands; refused if `tenant` is not the request's tenant.
+    RespondTenantShred {
+        /// Request id.
+        id: u64,
+        /// The answering certificate's tenant.
+        tenant: uuid::Uuid,
+        /// The answer.
+        response: crate::break_glass::TenantResponse,
+    },
+    /// D26a: run a request if `break_glass_shred_ready` says it may, at
+    /// the leader's `at_ms`. Re-checked at apply, so a stale leader cannot
+    /// run a request that became ineligible.
+    ExecuteTenantShred {
+        /// Request id.
+        id: u64,
+        /// Leader's clock, ms since the epoch.
+        at_ms: u64,
+    },
 }
 
 // I-K8: Display never prints key material.
@@ -96,6 +137,16 @@ impl std::fmt::Display for KeyCommand {
                 write!(f, "RotateTenantKek({tenant}, epoch={epoch})")
             }
             Self::ShredTenant { tenant } => write!(f, "ShredTenant({tenant})"),
+            Self::ProposeTenantShred {
+                tenant, proposer, ..
+            } => write!(f, "ProposeTenantShred({tenant}, by {proposer})"),
+            Self::ApproveTenantShred { id, approver } => {
+                write!(f, "ApproveTenantShred({id}, by {approver})")
+            }
+            Self::RespondTenantShred { id, response, .. } => {
+                write!(f, "RespondTenantShred({id}, {response:?})")
+            }
+            Self::ExecuteTenantShred { id, .. } => write!(f, "ExecuteTenantShred({id})"),
         }
     }
 }
@@ -178,7 +229,11 @@ impl StateMachine {
             // Tenant keys live in the tenant key group, never here.
             KeyCommand::CreateTenant { .. }
             | KeyCommand::RotateTenantKek { .. }
-            | KeyCommand::ShredTenant { .. } => {}
+            | KeyCommand::ShredTenant { .. }
+            | KeyCommand::ProposeTenantShred { .. }
+            | KeyCommand::ApproveTenantShred { .. }
+            | KeyCommand::RespondTenantShred { .. }
+            | KeyCommand::ExecuteTenantShred { .. } => {}
         }
     }
 }

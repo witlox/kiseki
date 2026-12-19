@@ -79,6 +79,53 @@ pub fn cluster_role_id(cert_der: &[u8], role: &str) -> Option<String> {
     })
 }
 
+/// The tenant a certificate speaks for (I-Auth3, I-NG21): the org id of
+/// its one `spiffe://kiseki/tenant/<uuid>` URI SAN, or `None`.
+///
+/// `None` also when the certificate carries more than one such URI (the
+/// verified `tenant_san_count_unique`), a path below the tenant (I-Auth3:
+/// workloads are not encoded in it), an id that is not a UUID, the admin
+/// OU, or a `spiffe://cluster/<role>/…` role URI: an admin or a cluster
+/// member never speaks for a tenant.
+#[must_use]
+pub fn tenant_identity(cert_der: &[u8]) -> Option<kiseki_common::ids::OrgId> {
+    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der).ok()?;
+    if cert
+        .subject()
+        .iter_organizational_unit()
+        .any(|ou| ou.as_str().is_ok_and(|v| v == OU_ADMIN))
+    {
+        return None;
+    }
+    let ext = cert
+        .extensions()
+        .iter()
+        .find(|e| e.oid == x509_parser::oid_registry::OID_X509_EXT_SUBJECT_ALT_NAME)?;
+    let ParsedExtension::SubjectAlternativeName(san) = ext.parsed_extension() else {
+        return None;
+    };
+    let mut tenants = Vec::new();
+    for name in &san.general_names {
+        let GeneralName::URI(uri) = name else {
+            continue;
+        };
+        if uri.starts_with("spiffe://cluster/") {
+            return None;
+        }
+        if let Some(rest) = uri.strip_prefix(TENANT_SAN_PREFIX) {
+            tenants.push(uuid::Uuid::parse_str(rest).ok());
+        }
+    }
+    let count = u32::try_from(tenants.len()).unwrap_or(u32::MAX);
+    if !kiseki_common::spiffe_san_kernel::tenant_san_count_unique(count) {
+        return None;
+    }
+    tenants.pop().flatten().map(kiseki_common::ids::OrgId)
+}
+
+/// I-NG21's canonical tenant SAN prefix.
+const TENANT_SAN_PREFIX: &str = "spiffe://kiseki/tenant/";
+
 fn wrong_role(role: &str) -> rustls::Error {
     rustls::Error::General(format!("peer certificate does not carry the {role} role"))
 }
@@ -261,6 +308,43 @@ mod tests {
         }
         let key = rcgen::KeyPair::generate().unwrap();
         params.self_signed(&key).unwrap().der().to_vec()
+    }
+
+    /// D26a: only a single canonical tenant SAN names a tenant; an admin,
+    /// a cluster member, two tenants or a workload path name none.
+    #[test]
+    fn only_one_canonical_tenant_san_names_a_tenant() {
+        let id = "00000000-0000-0000-0000-0000000000a1";
+        let want = Some(kiseki_common::ids::OrgId(
+            uuid::Uuid::parse_str(id).unwrap(),
+        ));
+        assert_eq!(
+            tenant_identity(&cert_with_uris(&[&format!("spiffe://kiseki/tenant/{id}")])),
+            want
+        );
+        for uris in [
+            vec![
+                format!("spiffe://kiseki/tenant/{id}"),
+                format!("spiffe://kiseki/tenant/{id}"),
+            ],
+            vec![format!("spiffe://kiseki/tenant/{id}/workload/w")],
+            vec!["spiffe://kiseki/tenant/org-pharma".to_owned()],
+            vec![format!("spiffe://cluster/org/{id}")],
+            vec![
+                format!("spiffe://kiseki/tenant/{id}"),
+                "spiffe://cluster/fabric/node-1".to_owned(),
+            ],
+            vec![],
+        ] {
+            let refs: Vec<&str> = uris.iter().map(String::as_str).collect();
+            assert_eq!(
+                tenant_identity(&cert_with_uris(&refs)),
+                None,
+                "accepted {uris:?}"
+            );
+        }
+        assert_eq!(tenant_identity(&cert_with_subject("ops", &["admin"])), None);
+        assert_eq!(tenant_identity(b"not a certificate"), None);
     }
 
     #[test]

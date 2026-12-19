@@ -125,3 +125,32 @@ pub fn member_tls(signer: &TestCa, trust: &TestCa, id: &str) -> KeyGroupTls {
     let (cert, key) = member_cert(signer, id);
     tls_from(trust, &cert, &key)
 }
+
+/// D26a: a cluster admin's certificate (subject OU=admin, CN=`cn`).
+pub fn admin_cert(signer: &TestCa, cn: &str) -> (String, String) {
+    let mut params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, cn);
+    params
+        .distinguished_name
+        .push(rcgen::DnType::OrganizationalUnitName, "admin");
+    let key = KeyPair::generate().unwrap();
+    let cert = params.signed_by(&key, &signer.issuer).unwrap();
+    (cert.pem(), key.serialize_pem())
+}
+
+/// D26a: a tenant's certificate, naming it by I-NG21's canonical SAN
+/// `spiffe://kiseki/tenant/<org>`.
+pub fn tenant_cert(signer: &TestCa, org: uuid::Uuid) -> (String, String) {
+    let mut params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, format!("tenant-{org}"));
+    params.subject_alt_names.push(rcgen::SanType::URI(
+        format!("spiffe://kiseki/tenant/{org}").try_into().unwrap(),
+    ));
+    let key = KeyPair::generate().unwrap();
+    let cert = params.signed_by(&key, &signer.issuer).unwrap();
+    (cert.pem(), key.serialize_pem())
+}

@@ -10,6 +10,7 @@ pub mod advisory;
 pub mod auth;
 pub mod backup;
 pub mod block;
+pub mod break_glass;
 pub mod chunk;
 pub mod client;
 pub mod cluster;

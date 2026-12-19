@@ -14,6 +14,7 @@
 #![deny(unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod break_glass;
 pub mod cache;
 pub mod epoch;
 pub mod error;
