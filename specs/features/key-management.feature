@@ -123,6 +123,26 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
     Then the break-glass shred runs acknowledged
     And tenant bg-c's keys are gone
 
+  # D26a through the operator CLI: `kiseki-admin keys break-glass` drives
+  # the same RPCs, each party with its own certificate. Before 2026-12-19
+  # the CLI had no keyserver client, and its `keys shred` recorded a shred
+  # that destroyed nothing (D26a-iii).
+  @integration
+  Scenario: An operator runs a break-glass shred with kiseki-admin (D26a)
+    Given a keyserver with a 2 second break-glass window holding keys for tenants cli-a, cli-b and cli-c
+    When cluster admin "alice" proposes a break-glass shred of tenant cli-a because "offboarding" with kiseki-admin
+    And tenant cli-a acknowledges the break-glass shred with kiseki-admin
+    And cluster admin "bob" executes the break-glass shred with kiseki-admin
+    Then kiseki-admin reports the break-glass shred ran acknowledged
+    And tenant cli-a's keys are gone
+    When cluster admin "alice" proposes a break-glass shred of tenant cli-b because "court order 18" with kiseki-admin
+    And cluster admin "bob" approves the break-glass shred with kiseki-admin
+    And the break-glass window has passed
+    And cluster admin "bob" executes the break-glass shred with kiseki-admin
+    Then kiseki-admin reports the break-glass shred ran as a force override
+    And tenant cli-b's keys are gone
+    And tenant cli-c still has its keys
+
   # I-K6, on a running node (GH #358). The node checks the keyserver's
   # epochs every second. The running node must take the new epoch without
   # a restart, and still read what it sealed under the old one; a node
