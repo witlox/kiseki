@@ -279,6 +279,15 @@ impl MtlsCerts {
     /// Mint a cluster admin's client certificate: subject `CN=<cn>,
     /// OU=admin` (ADR-025 §"Authorization model").
     pub fn mint_admin_cert(&self, common_name: &str) -> TenantClientCert {
+        self.mint_role_cert(common_name, "admin")
+    }
+
+    /// As [`Self::mint_admin_cert`], with subject OU `ou` (ADR-025 §H5:
+    /// `admin`, `sre-on-call` or `sre-incident-response`).
+    ///
+    /// # Panics
+    /// On certificate generation failure (test fixture).
+    pub fn mint_role_cert(&self, common_name: &str, ou: &str) -> TenantClientCert {
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
         params.is_ca = rcgen::IsCa::NoCa;
         params
@@ -286,7 +295,7 @@ impl MtlsCerts {
             .push(rcgen::DnType::CommonName, common_name);
         params
             .distinguished_name
-            .push(rcgen::DnType::OrganizationalUnitName, "admin");
+            .push(rcgen::DnType::OrganizationalUnitName, ou);
         let key = KeyPair::generate().unwrap();
         let cert = params
             .signed_by(&key, &*self.ca_issuer.lock().unwrap())

@@ -77,6 +77,18 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     When cluster admin "ops-alice" raises gc_interval_s by 60 over mTLS
     Then node-1's audit log records that change by "CN=ops-alice"
 
+  # ADR-025 §H5, D29f (owner, 2026-12-18): the SRE roles' OU strings are
+  # the role names, each with a closed table of RPCs. `sre-on-call` is
+  # read-only; `sre-incident-response` adds TriggerScrub and RepairChunk;
+  # every other RPC is for cluster admins only.
+  @integration
+  Scenario: SRE certificates reach only their role's StorageAdminService RPCs (D29f)
+    Given a 1-node mTLS cluster started for this scenario
+    Then an sre-on-call certificate reads ClusterStatus
+    And an sre-on-call certificate is refused SetTuningParams and TriggerScrub as PERMISSION_DENIED
+    And an sre-incident-response certificate is not refused TriggerScrub
+    And an sre-incident-response certificate is refused SetTuningParams as PERMISSION_DENIED
+
   # --- Post-quantum key exchange on the data fabric (A-R2, RFC 8446 §4.2.8) ---
   #
   # Assumption A-R2 defers post-quantum readiness as future work. That

@@ -2314,8 +2314,9 @@ fn now_ms() -> u64 {
 // guards at the end keep the proto / impl / test counts in lockstep.
 // ===========================================================================
 
-/// The cluster admin's identity, put in the request extensions by
-/// [`admin_interceptor`].
+/// The caller's identity, put in the request extensions by
+/// [`StorageAdminAuthz`]: `CN=<cn>` for a cluster admin, `CN=<cn>
+/// (<role>)` for an SRE (I-A6 attributes admin actions to it).
 #[derive(Clone, Debug)]
 pub struct AdminIdentity(pub String);
 
@@ -2327,32 +2328,133 @@ fn caller_identity<T>(req: &Request<T>) -> String {
         .map_or_else(|| "unauthenticated (no TLS)".to_owned(), |a| a.0.clone())
 }
 
-/// ADR-025 §"Authorization model": `StorageAdminService` is for cluster
-/// admins only, authenticated by an mTLS certificate with the admin OU;
-/// tenant admins cannot reach it (I-T4). Installed whenever TLS is
-/// configured. Before, the service had no check at all, so any
-/// certificate the cluster CA signed, a tenant's included, could drain
-/// nodes or change tuning.
+/// D29f, ADR-025 §H5 `sre-on-call`: read-only (List*, Get*, Status,
+/// Health streams). A closed table of exact RPC names.
+pub const SRE_ON_CALL_RPCS: &[&str] = &[
+    "ListDevices",
+    "GetDevice",
+    "ListPools",
+    "GetPool",
+    "GetTuningParams",
+    "ClusterStatus",
+    "PoolStatus",
+    "DeviceHealth",
+    "IOStats",
+    "ListShards",
+    "GetShard",
+    "ListRepairs",
+];
+
+/// D29f, ADR-025 §H5 `sre-incident-response`: on-call plus these.
+pub const SRE_INCIDENT_RESPONSE_EXTRA_RPCS: &[&str] = &["TriggerScrub", "RepairChunk"];
+
+/// Whether `role` may call the `StorageAdminService` RPC named `rpc`.
+/// A cluster admin may call every RPC; an SRE only those its table names,
+/// so an RPC no table names (one added later included) is admin-only.
+#[must_use]
+pub fn role_may_call(role: kiseki_transport::roles::AdminRole, rpc: &str) -> bool {
+    use kiseki_transport::roles::AdminRole;
+    match role {
+        AdminRole::ClusterAdmin => true,
+        AdminRole::SreOnCall => SRE_ON_CALL_RPCS.contains(&rpc),
+        AdminRole::SreIncidentResponse => {
+            SRE_ON_CALL_RPCS.contains(&rpc) || SRE_INCIDENT_RESPONSE_EXTRA_RPCS.contains(&rpc)
+        }
+    }
+}
+
+/// ADR-025 §"Authorization model" and §H5 (D29f): who may call `rpc`.
+/// Returns the identity to record.
 ///
 /// # Errors
-/// `PermissionDenied` without a client certificate or without the admin
-/// OU.
-pub fn admin_interceptor(mut req: Request<()>) -> Result<Request<()>, Status> {
-    let leaf = req
-        .extensions()
-        .get::<tonic::transport::server::TlsConnectInfo<tonic::transport::server::TcpConnectInfo>>()
-        .and_then(tonic::transport::server::TlsConnectInfo::peer_certs)
-        .and_then(|certs| certs.first().map(|c| c.as_ref().to_vec()))
-        .ok_or_else(|| {
-            Status::permission_denied("StorageAdminService: client certificate required")
-        })?;
-    let id = kiseki_transport::roles::admin_identity(&leaf).ok_or_else(|| {
+/// `PermissionDenied` without a client certificate, without exactly one
+/// role OU, or for an RPC outside the role's table.
+pub fn authorize(leaf: Option<&[u8]>, rpc: &str) -> Result<String, Status> {
+    use kiseki_transport::roles::AdminRole;
+    let leaf = leaf.ok_or_else(|| {
+        Status::permission_denied("StorageAdminService: client certificate required")
+    })?;
+    let (role, id) = kiseki_transport::roles::admin_role(leaf).ok_or_else(|| {
         Status::permission_denied(
-            "StorageAdminService: cluster admin certificate (OU=admin) required",
+            "StorageAdminService: a certificate with exactly one of the OUs admin, \
+             sre-on-call, sre-incident-response is required",
         )
     })?;
-    req.extensions_mut().insert(AdminIdentity(id));
-    Ok(req)
+    if !role_may_call(role, rpc) {
+        return Err(Status::permission_denied(format!(
+            "StorageAdminService: role {} may not call {rpc}",
+            role.ou()
+        )));
+    }
+    Ok(match role {
+        AdminRole::ClusterAdmin => id,
+        _ => format!("{id} ({})", role.ou()),
+    })
+}
+
+/// [`authorize`] in front of `StorageAdminService`, installed whenever
+/// TLS is configured. It reads the RPC from the request path, which a
+/// tonic interceptor never sees, so one closed table decides per RPC.
+/// Before D29f the check was an interceptor admitting OU=admin only, and
+/// before 2026-12-17 there was none: any certificate the cluster CA
+/// signed, a tenant's included, could drain nodes or change tuning.
+#[derive(Clone)]
+pub struct StorageAdminAuthz<S> {
+    inner: S,
+}
+
+impl<S> StorageAdminAuthz<S> {
+    /// Guard `inner`.
+    pub fn new(inner: S) -> Self {
+        Self { inner }
+    }
+}
+
+impl<S: tonic::server::NamedService> tonic::server::NamedService for StorageAdminAuthz<S> {
+    const NAME: &'static str = S::NAME;
+}
+
+impl<S, B> tonic::codegen::Service<tonic::codegen::http::Request<B>> for StorageAdminAuthz<S>
+where
+    S: tonic::codegen::Service<
+            tonic::codegen::http::Request<B>,
+            Response = tonic::codegen::http::Response<tonic::body::Body>,
+            Error = std::convert::Infallible,
+        > + Send
+        + 'static,
+    S::Future: Send + 'static,
+    B: Send + 'static,
+{
+    type Response = tonic::codegen::http::Response<tonic::body::Body>;
+    type Error = std::convert::Infallible;
+    type Future =
+        Pin<Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), std::convert::Infallible>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(
+        &mut self,
+        mut req: tonic::codegen::http::Request<B>,
+    ) -> <Self as tonic::codegen::Service<tonic::codegen::http::Request<B>>>::Future {
+        let rpc = req.uri().path().rsplit('/').next().unwrap_or("").to_owned();
+        let leaf = req
+            .extensions()
+            .get::<tonic::transport::server::TlsConnectInfo<tonic::transport::server::TcpConnectInfo>>()
+            .and_then(tonic::transport::server::TlsConnectInfo::peer_certs)
+            .and_then(|certs| certs.first().map(|c| c.as_ref().to_vec()));
+        match authorize(leaf.as_deref(), &rpc) {
+            Ok(id) => {
+                req.extensions_mut().insert(AdminIdentity(id));
+                Box::pin(self.inner.call(req))
+            }
+            Err(status) => Box::pin(async move { Ok(status.into_http()) }),
+        }
+    }
 }
 
 /// `ControlService`'s role, from the client certificate (ADR-025
@@ -2415,6 +2517,108 @@ pub fn control_plaintext_interceptor(mut req: Request<()>) -> Result<Request<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn role_cert(cn: &str, ou: &str) -> Vec<u8> {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, cn);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::OrganizationalUnitName, ou);
+        let key = rcgen::KeyPair::generate().unwrap();
+        params.self_signed(&key).unwrap().der().to_vec()
+    }
+
+    /// Every RPC `storage_admin.proto` declares for `StorageAdminService`.
+    fn proto_rpcs() -> Vec<String> {
+        let proto = include_str!("../../../specs/architecture/proto/kiseki/v1/storage_admin.proto");
+        let service = proto
+            .split("service StorageAdminService")
+            .nth(1)
+            .expect("StorageAdminService in storage_admin.proto");
+        let body = &service[..service.find("\n}").expect("end of service")];
+        body.split("rpc ")
+            .skip(1)
+            .map(|r| r.split('(').next().unwrap().trim().to_owned())
+            .collect()
+    }
+
+    /// D29f: the SRE tables name only RPCs the service has, and match
+    /// ADR-025 §H5 exactly; every other RPC is admin-only.
+    #[test]
+    fn sre_tables_name_only_rpcs_the_service_has() {
+        use kiseki_transport::roles::AdminRole;
+        let rpcs = proto_rpcs();
+        assert!(rpcs.len() >= 27, "parsed {rpcs:?}");
+        for r in SRE_ON_CALL_RPCS
+            .iter()
+            .chain(SRE_INCIDENT_RESPONSE_EXTRA_RPCS)
+        {
+            assert!(
+                rpcs.iter().any(|p| p == r),
+                "{r} is not a StorageAdminService RPC"
+            );
+        }
+        for r in &rpcs {
+            assert!(role_may_call(AdminRole::ClusterAdmin, r));
+            let read_only = r.starts_with("List")
+                || r.starts_with("Get")
+                || r.ends_with("Status")
+                || r == "DeviceHealth"
+                || r == "IOStats";
+            assert_eq!(
+                role_may_call(AdminRole::SreOnCall, r),
+                read_only,
+                "ADR-025 §H5 on-call: {r}"
+            );
+            assert_eq!(
+                role_may_call(AdminRole::SreIncidentResponse, r),
+                read_only || r == "TriggerScrub" || r == "RepairChunk",
+                "ADR-025 §H5 incident response: {r}"
+            );
+        }
+        assert!(!role_may_call(AdminRole::SreIncidentResponse, "AddedLater"));
+    }
+
+    /// D29f: `authorize` admits each role on its table only, records the
+    /// role in an SRE's identity, and refuses tenants and no certificate.
+    #[test]
+    fn authorize_admits_each_role_on_its_table_only() {
+        let admin = role_cert("ops-alice", "admin");
+        let on_call = role_cert("sam", "sre-on-call");
+        let incident = role_cert("ira", "sre-incident-response");
+        let tenant = role_cert("t", "00000000-0000-0000-0000-000000000001");
+        assert_eq!(
+            authorize(Some(&admin), "SetTuningParams").unwrap(),
+            "CN=ops-alice"
+        );
+        assert_eq!(
+            authorize(Some(&on_call), "ClusterStatus").unwrap(),
+            "CN=sam (sre-on-call)"
+        );
+        assert_eq!(
+            authorize(Some(&incident), "TriggerScrub").unwrap(),
+            "CN=ira (sre-incident-response)"
+        );
+        for (cert, rpc) in [
+            (&on_call, "TriggerScrub"),
+            (&on_call, "SetTuningParams"),
+            (&incident, "SetTuningParams"),
+            (&incident, "SplitShard"),
+            (&tenant, "ClusterStatus"),
+        ] {
+            assert_eq!(
+                authorize(Some(cert), rpc).unwrap_err().code(),
+                Code::PermissionDenied,
+                "{rpc}"
+            );
+        }
+        assert_eq!(
+            authorize(None, "ClusterStatus").unwrap_err().code(),
+            Code::PermissionDenied
+        );
+    }
 
     /// ADR-025: only a certificate with the admin OU makes a
     /// `ControlService` cluster admin; another certificate is tenant-level,

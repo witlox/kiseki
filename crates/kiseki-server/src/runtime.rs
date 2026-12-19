@@ -3836,15 +3836,14 @@ pub async fn run_main(
         .add_service(key_svc)
         .add_service(log_svc)
         .add_service(admin_svc);
-    // ADR-025: StorageAdminService is for cluster admins only (a
-    // certificate with the admin OU). With TLS configured the interceptor
-    // refuses every other certificate and records the admin's identity for
-    // the audit log (I-A6). Without TLS there is no certificate to check
-    // (development profile).
+    // ADR-025: StorageAdminService is for cluster admins, and for SREs on
+    // the closed per-RPC tables of §H5 (D29f). With TLS configured the
+    // guard refuses every other certificate or RPC and records the
+    // caller's identity for the audit log (I-A6). Without TLS there is no
+    // certificate to check (development profile).
     let mut router = if cfg.tls.is_some() {
-        router.add_service(tonic::service::interceptor::InterceptedService::new(
+        router.add_service(crate::storage_admin::StorageAdminAuthz::new(
             storage_admin_svc,
-            crate::storage_admin::admin_interceptor,
         ))
     } else {
         router.add_service(storage_admin_svc)
