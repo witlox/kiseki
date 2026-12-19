@@ -88,7 +88,9 @@ secret (ADR-003 Rev 2, ADR-044 rev 3):
   unwrapped in a shared process is cached only under the crypto-shred
   cache TTL (I-K15). That covers object secrets, DEKs derived from them,
   and the tenant root. Stream processors that cache tenant key material
-  are in the tenant's trust domain (I-O3).
+  are in the tenant's trust domain (I-O3), and so is the node gateway for
+  each tenant it serves, on condition that its key cache is locked in
+  memory and excluded from core dumps (D26c; not yet enforced).
 
 ### Key storage isolation
 

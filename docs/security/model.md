@@ -236,7 +236,10 @@ Plaintext exists only in:
   to the tenant. Its shred line still covers the cache, because I-CC12
   wipes it within a bound.
 - **Gateway memory**: transiently, while the gateway encrypts or
-  decrypts for a protocol client.
+  decrypts for a protocol client. The node gateway is in the trust domain
+  of each tenant it serves, on condition that its key cache is locked in
+  memory and excluded from core dumps (I-O3, D26c). That condition is not
+  enforced yet: the hardening calls exist and nothing invokes them.
 - **Stream processor memory**: stream processors cache tenant key
   material and are in the tenant's trust domain (I-O3).
 
