@@ -68,6 +68,8 @@ pub struct KeyserverConfig {
     /// D26a objection window for a break-glass shred
     /// (`KISEKI_KEYSERVER_SHRED_WINDOW_SECS`, default 24 h).
     pub shred_window: std::time::Duration,
+    /// The deployment profile (`KISEKI_PROFILE`, unset = production).
+    pub profile: kiseki_common::profile::Profile,
 }
 
 /// Why a keyserver refused to start.
@@ -148,6 +150,30 @@ impl KeyserverConfig {
                 "KISEKI_KEYSERVER_PEERS does not list this member ({node_id})"
             )));
         }
+        let profile = kiseki_common::profile::Profile::parse(
+            get(kiseki_common::profile::Profile::ENV).as_deref(),
+        )
+        .map_err(KeyserverError::Config)?;
+        let shred_window = match get("KISEKI_KEYSERVER_SHRED_WINDOW_SECS") {
+            Some(raw) if !raw.trim().is_empty() => {
+                std::time::Duration::from_secs(raw.trim().parse().map_err(|_| {
+                    KeyserverError::Config(
+                        "KISEKI_KEYSERVER_SHRED_WINDOW_SECS must be a whole number of seconds"
+                            .into(),
+                    )
+                })?)
+            }
+            _ => crate::tenant_grpc::DEFAULT_SHRED_WINDOW,
+        };
+        // D26a-iv (owner decision, 2026-12-19): under production a window
+        // below 24 h stops the keyserver; test and dev may shorten it.
+        if profile.is_production() && shred_window < crate::tenant_grpc::DEFAULT_SHRED_WINDOW {
+            return Err(KeyserverError::Config(format!(
+                "KISEKI_KEYSERVER_SHRED_WINDOW_SECS={} is below D26a's 24 h; refused under \
+                 the production profile (set KISEKI_PROFILE=test|dev to shorten it)",
+                shred_window.as_secs()
+            )));
+        }
         let grpc_addr = get("KISEKI_KEYSERVER_GRPC_ADDR")
             .unwrap_or_else(|| DEFAULT_GRPC_ADDR.into())
             .parse()
@@ -166,17 +192,8 @@ impl KeyserverConfig {
             spiffe_path: get("KISEKI_SPIFFE_SOCKET")
                 .filter(|v| !v.is_empty())
                 .map(Into::into),
-            shred_window: match get("KISEKI_KEYSERVER_SHRED_WINDOW_SECS") {
-                Some(raw) if !raw.trim().is_empty() => {
-                    std::time::Duration::from_secs(raw.trim().parse().map_err(|_| {
-                        KeyserverError::Config(
-                            "KISEKI_KEYSERVER_SHRED_WINDOW_SECS must be a whole number of seconds"
-                                .into(),
-                        )
-                    })?)
-                }
-                _ => crate::tenant_grpc::DEFAULT_SHRED_WINDOW,
-            },
+            shred_window,
+            profile,
         })
     }
 }
@@ -302,9 +319,17 @@ pub async fn run(
     })
     .ok_or(KeyserverError::NoIdentity)?;
 
+    // D26c-i: the keyserver holds every master key; under production it
+    // does not run with key memory it cannot lock.
+    kiseki_common::profile::key_memory_lock_verdict(
+        config.profile,
+        kiseki_crypto::keys::key_memory_lockable(),
+    )
+    .map_err(KeyserverError::Config)?;
     tracing::info!(
         node_id = config.node_id,
         members = config.peers.len().max(1),
+        profile = config.profile.name(),
         "keyserver: joining the key group"
     );
     if config.shred_window < crate::tenant_grpc::DEFAULT_SHRED_WINDOW {

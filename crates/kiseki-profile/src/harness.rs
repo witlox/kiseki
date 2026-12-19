@@ -184,6 +184,7 @@ impl ProfileServer {
             )
             .env("KISEKI_DATA_DIR", data_dir.path())
             .env("KISEKI_NODE_ID", "1")
+            .env("KISEKI_PROFILE", "test")
             .env("KISEKI_BOOTSTRAP", "true")
             .env("KISEKI_ALLOW_PLAINTEXT_NFS", "true")
             .env("KISEKI_INSECURE_NFS", "true")
@@ -932,6 +933,7 @@ fn spawn_cluster_node(
         )
         .env("KISEKI_DATA_DIR", data_dir.path())
         .env("KISEKI_NODE_ID", node_id.to_string())
+        .env("KISEKI_PROFILE", "test")
         .env("KISEKI_RAFT_PEERS", raft_peers_env)
         .env("KISEKI_FABRIC_PEERS", fabric_peers_env)
         // #103: explicit per-node native-data endpoints so the ADR-042

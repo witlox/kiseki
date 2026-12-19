@@ -60,6 +60,9 @@ pub mod storage_location;
 // read by the chunk store (see module docs).
 pub mod placement_overrides;
 
+// The deployment profile, `KISEKI_PROFILE` (D26c-i, D26a-iv).
+pub mod profile;
+
 /// Replica-local shard key-range membership (`I-L10`, `I-L15`). Shared by the
 /// control plane's router and the log layer's append pre-check so the two
 /// cannot drift.

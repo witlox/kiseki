@@ -8350,3 +8350,49 @@ check passed.
   keyserver audit sink), and hold TTL expiry semantics.
 - **Build order:** profile switch with D26c-i and D26a-iv, then D26a-ii,
   then D26a-i.
+- **Clarification (owner, same day): the profile is per cluster, not per
+  node.** No node may run a weaker profile than its cluster. Design, taken
+  here:
+  - The bootstrap node records the profile in the control-plane Raft
+    state when the cluster is created. The keyserver group records its own
+    in the key-group Raft at bootstrap.
+  - Every node and keyserver compares its `KISEKI_PROFILE` (unset =
+    production) with the recorded value, and refuses to start or join on
+    a mismatch.
+  - Boot-time rules (mlock, the shred window) read the node's own value.
+    That value must equal the cluster's, so production rules hold on
+    every node of a production cluster.
+  - The first step built below (per-process checks) is a prerequisite.
+    It does not meet the cluster rule on its own.
+- **Built (2026-12-19), profile switch + D26c-i + D26a-iv:**
+  - `kiseki_common::profile`: unset or blank means production; an
+    unknown value refuses to start.
+  - `key_memory_lock_verdict` and `kiseki_crypto::keys::key_memory_lockable`
+    are called by both `kiseki-server` main and the keyserver's `run`.
+  - The keyserver config refuses a shred window under 24 h when the
+    profile is production.
+  - Control plane: `ControlCommand::SetClusterProfile`, where the first
+    record stands and is carried in snapshots.
+    `cluster_control/profile_watch.rs` has the leader record its own
+    profile, and any node whose profile differs exits with status 1.
+  - The harnesses and test keyservers set `test`; the dev compose files
+    set `dev`.
+  - Tests:
+    - `unset_is_production_and_typos_refuse`;
+    - `only_production_refuses_unlocked_key_memory`;
+    - `a_node_stops_unless_its_profile_is_the_clusters`;
+    - `keyserver_refuses_a_short_shred_window_under_production` (binary);
+    - scenario "A node whose deployment profile differs from its
+      cluster's stops".
+  - Mutants, both killed: the window check disabled; the watcher returns
+    instead of exiting on a mismatch.
+  - **Not covered by a test:** the production mlock refusal itself. This
+    box and CI lock 32 bytes without trouble, so only the pure verdict
+    is tested.
+- **Owed, D26c-ii:**
+  - The key group does not record a profile, so one keyserver could run
+    `dev` in a production key group. It needs a key-group Raft record
+    and a startup comparison, mirroring the control plane.
+  - Whether a storage cluster may use a key group whose profile differs
+    is not yet decided. Recommended: no; nodes compare at their first
+    key fetch.

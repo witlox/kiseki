@@ -710,6 +710,17 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And the audit log records node-2 going Active to Draining to Evicted (I-N6)
     And no lifecycle audit record names the claimed operator "ops" as its actor
 
+  # The deployment profile is per cluster (owner decision, 2026-12-19). The
+  # control plane records the profile once; a node whose KISEKI_PROFILE
+  # differs stops rather than run a profile other than its cluster's. The
+  # harness clusters run the test profile.
+  @integration @multi-node
+  Scenario: A node whose deployment profile differs from its cluster's stops
+    Given a 3-node kiseki cluster
+    When node-3 is restarted with KISEKI_PROFILE=production
+    Then node-3's server process exits with a failure
+    And node-3 restarted with the cluster's profile rejoins the cluster
+
   # ADR-035 (2026-12-13 amendment): a drain that does not complete within
   # its bound is aborted, never pushed through. With the bound at zero the
   # control-plane leader aborts before the multi-step drain can finish, so

@@ -139,6 +139,24 @@ fn main() {
         }
     }
 
+    // D26c-i: under the production profile a node whose key memory cannot
+    // be locked does not start; under test or dev it warns.
+    let profile = match kiseki_common::profile::Profile::from_env() {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::error!(error = %e, "kiseki-server: refusing to start");
+            std::process::exit(1);
+        }
+    };
+    if let Err(e) = kiseki_common::profile::key_memory_lock_verdict(
+        profile,
+        kiseki_crypto::keys::key_memory_lockable(),
+    ) {
+        tracing::error!(error = %e, "kiseki-server: refusing to start");
+        std::process::exit(1);
+    }
+    tracing::info!(profile = profile.name(), "deployment profile");
+
     // I-O3 as amended by D26c: the node gateway holds tenant keys, so a
     // crash must not write them to a core file. The keys themselves are
     // also `MADV_DONTDUMP` (`kiseki_crypto::LockedSecret32`); this covers

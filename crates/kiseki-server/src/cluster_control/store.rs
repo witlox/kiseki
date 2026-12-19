@@ -983,7 +983,8 @@ impl OpenRaftControlStore {
             | ControlCommand::SetNodeEvicted { .. }
             // D28e: the state machine itself tells the reclaim fence.
             | ControlCommand::SetRetentionHold { .. }
-            | ControlCommand::ReleaseRetentionHold { .. } => {}
+            | ControlCommand::ReleaseRetentionHold { .. }
+            | ControlCommand::SetClusterProfile { .. } => {}
             ControlCommand::SetNodeDraining { node_id, draining } => {
                 hook.on_node_draining(*node_id, *draining);
             }

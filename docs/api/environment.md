@@ -25,6 +25,7 @@ lists them all.
 | `KISEKI_METRICS_ADDR` | `SocketAddr` | `0.0.0.0:9090` | Prometheus metrics and admin UI listener address |
 | `KISEKI_DATA_DIR` | `PathBuf` | (none) | Persistent storage directory. Every store under it is a fjall database, and a fjall database is a **directory**, not a single file (ADR-022 rev-7 removed the last `.redb` path). If unset, runs in-memory only. See [`admin/configuration.md`](../admin/configuration.md) for the layout. |
 | `KISEKI_NODE_ID` | `u64` | `0` | Raft node ID. 0 = single-node mode. |
+| `KISEKI_PROFILE` | `production`\|`test`\|`dev` | `production` | Deployment profile. **It is per cluster**: the control plane records the first leader's profile, and a node whose own differs exits. Under `production` a node whose key memory cannot be locked (`mlock`, D26c-i) does not start; under `test` or `dev` it warns. Any other value refuses to start, so a typo cannot select a weaker profile. |
 | `KISEKI_BOOTSTRAP` | `bool` | `false` | Create a well-known bootstrap shard on startup. Set to `true` or `1` for development/testing. |
 | `KISEKI_ADVISORY_STREAM_ADDR` | `SocketAddr` | `0.0.0.0:9102` | Advisory stream listener address |
 | `KISEKI_PORTMAP_ADDR` | `SocketAddr` | `0.0.0.0:111` | Minimal portmapper for NFSv3 mounts; `disabled` turns it off. A failed bind is logged, not fatal. |
@@ -102,6 +103,8 @@ background and serves once the key arrives.
 | `KISEKI_DATA_DIR` | `PathBuf` | (required) | Key-group Raft log (sealed at rest) |
 | `KISEKI_CA_PATH`, `KISEKI_CERT_PATH`, `KISEKI_KEY_PATH` | `PathBuf` | (required) | The keyserver's own certificate must carry the `keyserver` role |
 | `KISEKI_CRL_PATH` | `PathBuf` | (none) | Optional CRL |
+| `KISEKI_PROFILE` | `production`\|`test`\|`dev` | `production` | Under `production` the keyserver does not start if key memory cannot be locked (D26c-i) or if `KISEKI_KEYSERVER_SHRED_WINDOW_SECS` is below 24 h (D26a-iv). The key group does not yet record a cluster profile; the storage cluster does. |
+| `KISEKI_KEYSERVER_SHRED_WINDOW_SECS` | seconds | `86400` | The break-glass shred objection window (D26a). Below 24 h only under `test` or `dev`. |
 
 ---
 

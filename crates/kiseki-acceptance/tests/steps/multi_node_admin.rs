@@ -2809,3 +2809,54 @@ async fn then_evicted_node_exits(w: &mut KisekiWorld, node_id: u64) {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
 }
+
+// ---------------------------------------------------------------------------
+// The deployment profile is per cluster (owner decision, 2026-12-19).
+// ---------------------------------------------------------------------------
+
+#[when(regex = r"^node-(\d+) is restarted with KISEKI_PROFILE=(\w+)$")]
+async fn when_node_restarted_with_profile(w: &mut KisekiWorld, node_id: u64, profile: String) {
+    crate::steps::multi_node::cluster_mut(w)
+        .restart_node_with_profile(node_id, &profile)
+        .unwrap_or_else(|e| panic!("restart node-{node_id} with profile {profile}: {e}"));
+}
+
+#[then(regex = r"^node-(\d+)'s server process exits with a failure$")]
+async fn then_node_exits_with_failure(w: &mut KisekiWorld, node_id: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let status = {
+            let guard = crate::steps::multi_node::cluster_mut(w);
+            guard.node_mut(node_id).process.try_wait()
+        };
+        match status {
+            Ok(Some(st)) => {
+                assert!(
+                    !st.success(),
+                    "node-{node_id} exited cleanly ({st}), not with a failure"
+                );
+                return;
+            }
+            Ok(None) => {}
+            Err(e) => panic!("node-{node_id} liveness probe failed: {e}"),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "node-{node_id} is still running 60 s after starting with another profile"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
+#[then(regex = r"^node-(\d+) restarted with the cluster's profile rejoins the cluster$")]
+async fn then_node_rejoins_with_cluster_profile(w: &mut KisekiWorld, node_id: u64) {
+    let guard = crate::steps::multi_node::cluster_mut(w);
+    guard
+        .restart_node(node_id)
+        .await
+        .unwrap_or_else(|e| panic!("restart node-{node_id}: {e}"));
+    assert!(
+        guard.leader_id().await.is_some(),
+        "no leader after node-{node_id} rejoined"
+    );
+}

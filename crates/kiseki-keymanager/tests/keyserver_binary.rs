@@ -83,6 +83,9 @@ fn spawn(data_dir: &Path, grpc_port: u16, extra: &[(String, String)]) -> Keyserv
         )
         .env("KISEKI_DATA_DIR", data_dir)
         .env("RUST_LOG", "warn")
+        // Test keyservers run the test profile; a test that needs
+        // production passes `KISEKI_PROFILE` in `extra`, which wins.
+        .env("KISEKI_PROFILE", "test")
         .stdout(Stdio::null());
     // stderr goes to a file beside the data dir, so a keyserver that dies
     // before it listens can say why (see `diagnose`).
@@ -346,6 +349,21 @@ fn keyserver_refuses_to_start_without_tls_material() {
     let dir = tempfile::tempdir().unwrap();
     let ks = spawn(&dir.path().join("data"), free_port(), &[]);
     exits_nonzero(ks, "without TLS material");
+}
+
+/// D26a-iv (owner decision, 2026-12-19): under the production profile a
+/// break-glass window below 24 h stops the keyserver; the same window runs
+/// under the test profile (every other test here).
+#[test]
+fn keyserver_refuses_a_short_shred_window_under_production() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = test_ca("kiseki test cluster CA");
+    let (cert, key) = member_cert(&ca, "ks-1");
+    let mut env = tls_env(dir.path(), &ca, &cert, &key);
+    env.push(("KISEKI_KEYSERVER_SHRED_WINDOW_SECS".into(), "3".into()));
+    env.push(("KISEKI_PROFILE".into(), "production".into()));
+    let ks = spawn(&dir.path().join("data"), free_port(), &env);
+    exits_nonzero(ks, "with a 3 s window under the production profile");
 }
 
 #[test]
