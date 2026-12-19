@@ -84,6 +84,9 @@ pub struct ServerImpl {
     /// off or hasn't been wired; the per-verb proxy paths fall back
     /// to surfacing the original `ForwardToLeader` error in that case.
     proxy_client: Option<Arc<ProxyClient>>,
+    /// I-NG23: lease grants and releases are recorded here. `None` in
+    /// tests that do not care; the runtime always wires the cluster log.
+    audit: Option<Arc<dyn kiseki_audit::AuditOps + Send + Sync>>,
 }
 
 /// Topology snapshot (server side). The data-path runtime updates this
@@ -141,7 +144,43 @@ impl ServerImpl {
             max_streams_per_tenant: 256,
             proxy_fallback_enabled: AtomicBool::new(true),
             proxy_client: None,
+            audit: None,
         }
+    }
+
+    /// I-NG23: record lease grants and releases in `audit`.
+    #[must_use]
+    pub fn with_audit(mut self, audit: Arc<dyn kiseki_audit::AuditOps + Send + Sync>) -> Self {
+        self.audit = Some(audit);
+        self
+    }
+
+    /// I-NG23: one `NativeLease` record on the tenant's shard, attributed
+    /// to the canonical SAN principal. The timestamp is filled by
+    /// `AuditOps::append`.
+    fn audit_lease(&self, tenant: OrgId, principal: &str, description: String) {
+        let Some(audit) = self.audit.as_ref() else {
+            return;
+        };
+        audit.append(kiseki_audit::event::AuditEvent {
+            sequence: kiseki_common::ids::SequenceNumber(0),
+            timestamp: kiseki_common::time::DeltaTimestamp {
+                hlc: kiseki_common::time::HybridLogicalClock {
+                    physical_ms: 0,
+                    logical: 0,
+                    node_id: kiseki_common::ids::NodeId(0),
+                },
+                wall: kiseki_common::time::WallTime {
+                    millis_since_epoch: 0,
+                    timezone: "UTC".into(),
+                },
+                quality: kiseki_common::time::ClockQuality::Ntp,
+            },
+            event_type: kiseki_audit::event::AuditEventType::NativeLease,
+            tenant_id: Some(tenant),
+            actor: principal.to_owned(),
+            description,
+        });
     }
 
     /// ADR-042 §4 — flip the proxy fallback on/off. Runtime calls this
@@ -987,6 +1026,7 @@ impl ServerImpl {
         let ttl_ms = req.requested_ttl_ms.min(300_000);
         let lease_id_seed: [u8; 16] = uuid::Uuid::new_v4().into_bytes();
         let lease_holder_principal = lease_holder_principal_for(principal, &tenant);
+        let actor = lease_holder_principal.clone();
         let outcome = self.lease_store.acquire(
             tenant,
             ns,
@@ -997,14 +1037,28 @@ impl ServerImpl {
             now_ms(),
         );
         let resp = match outcome {
-            AcquireOutcome::Granted(g) => np::AcquireLeaseResponse {
-                outcome: Some(np::acquire_lease_response::Outcome::Grant(np::LeaseGrant {
-                    lease_id: g.lease_id.to_vec(),
-                    fencing_token: g.fencing_token,
-                    ttl_ms: g.ttl_ms,
-                    expires_at_millis_since_epoch: g.expires_at_millis_since_epoch,
-                })),
-            },
+            AcquireOutcome::Granted(g) => {
+                self.audit_lease(
+                    tenant,
+                    &actor,
+                    format!(
+                        "AcquireLease granted: namespace {} inode {} lease {} fencing {} ttl {} ms",
+                        ns.0,
+                        req.inode,
+                        uuid::Uuid::from_bytes(g.lease_id),
+                        g.fencing_token,
+                        g.ttl_ms
+                    ),
+                );
+                np::AcquireLeaseResponse {
+                    outcome: Some(np::acquire_lease_response::Outcome::Grant(np::LeaseGrant {
+                        lease_id: g.lease_id.to_vec(),
+                        fencing_token: g.fencing_token,
+                        ttl_ms: g.ttl_ms,
+                        expires_at_millis_since_epoch: g.expires_at_millis_since_epoch,
+                    })),
+                }
+            }
             AcquireOutcome::Held {
                 holder_principal,
                 ttl_remaining_ms,
@@ -1106,7 +1160,17 @@ impl ServerImpl {
         let mut lid = [0u8; 16];
         lid.copy_from_slice(&req.lease_id);
         match self.lease_store.release(lid, &lease_holder_principal) {
-            ReleaseOutcome::Released => Ok(np::ReleaseLeaseResponse {}),
+            ReleaseOutcome::Released => {
+                self.audit_lease(
+                    tenant,
+                    &lease_holder_principal,
+                    format!(
+                        "ReleaseLease released: lease {}",
+                        uuid::Uuid::from_bytes(lid)
+                    ),
+                );
+                Ok(np::ReleaseLeaseResponse {})
+            }
             ReleaseOutcome::NotFound => Err(Status::not_found("lease_id not found")),
             ReleaseOutcome::NotHolder => {
                 Err(Status::permission_denied("release_lease: not the holder"))
@@ -1547,6 +1611,85 @@ mod tests {
             resp.shards,
             [] as [kiseki_proto::v1::native::ShardLeadership; 0]
         );
+    }
+
+    /// I-NG23: a granted acquire and a release each leave one
+    /// `NativeLease` record on the tenant's shard; an acquire answered
+    /// `Held` and a failed release leave none. Renewals are not audited.
+    #[tokio::test]
+    async fn lease_grant_and_release_are_audited() {
+        use kiseki_audit::event::AuditEventType;
+        use kiseki_audit::store::{AuditLog, AuditOps, AuditQuery};
+        let audit = Arc::new(AuditLog::new());
+        let (_gw, server) = make_server();
+        let server = server.with_audit(Arc::clone(&audit) as Arc<dyn AuditOps + Send + Sync>);
+        let acquire = || np::AcquireLeaseRequest {
+            control: Some(ctrl()),
+            namespace_id: Some(ns_to_proto(ns())),
+            inode: 7,
+            mode: np::LeaseMode::Write as i32,
+            requested_ttl_ms: 30_000,
+        };
+        let granted = server
+            .acquire_lease(&anon_principal(), acquire())
+            .await
+            .unwrap();
+        let Some(np::acquire_lease_response::Outcome::Grant(g)) = granted.outcome else {
+            panic!("first acquire is granted");
+        };
+        let held = server
+            .acquire_lease(&anon_principal(), acquire())
+            .await
+            .unwrap();
+        assert!(matches!(
+            held.outcome,
+            Some(np::acquire_lease_response::Outcome::Held(_))
+        ));
+        server
+            .renew_lease(
+                &anon_principal(),
+                np::RenewLeaseRequest {
+                    control: Some(ctrl()),
+                    lease_id: g.lease_id.clone(),
+                    ttl_ms: 30_000,
+                },
+            )
+            .await
+            .unwrap();
+        server
+            .release_lease(
+                &anon_principal(),
+                np::ReleaseLeaseRequest {
+                    control: Some(ctrl()),
+                    lease_id: g.lease_id.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(server
+            .release_lease(
+                &anon_principal(),
+                np::ReleaseLeaseRequest {
+                    control: Some(ctrl()),
+                    lease_id: g.lease_id.clone(),
+                },
+            )
+            .await
+            .is_err());
+        let tenant = org_from_proto(ctrl().tenant_id.as_ref()).unwrap();
+        let events = audit.query(&AuditQuery {
+            tenant_id: Some(tenant),
+            from: kiseki_common::ids::SequenceNumber(0),
+            limit: 100,
+            event_type: Some(AuditEventType::NativeLease),
+        });
+        let lease = uuid::Uuid::from_slice(&g.lease_id).unwrap();
+        let lines: Vec<&str> = events.iter().map(|e| e.description.as_str()).collect();
+        assert_eq!(lines.len(), 2, "one grant, one release: {lines:?}");
+        assert!(
+            lines[0].starts_with("AcquireLease granted") && lines[0].contains(&lease.to_string())
+        );
+        assert_eq!(lines[1], format!("ReleaseLease released: lease {lease}"));
     }
 
     #[tokio::test]

@@ -188,26 +188,11 @@ impl AuditSmInner {
     }
 }
 
+/// The one decoder, shared with `RaftAuditStore`. A second copy here
+/// lacked `SecurityDowngradeEnabled`, so a replicated record of that type
+/// came back as `AdminAction` (found 2026-12-19).
 fn event_type_from_str(s: &str) -> AuditEventType {
-    match s {
-        "KeyGeneration" => AuditEventType::KeyGeneration,
-        "KeyRotation" => AuditEventType::KeyRotation,
-        "KeyDestruction" => AuditEventType::KeyDestruction,
-        "KeyAccess" => AuditEventType::KeyAccess,
-        "ReEncryption" => AuditEventType::ReEncryption,
-        "DataRead" => AuditEventType::DataRead,
-        "DataWrite" => AuditEventType::DataWrite,
-        "DataDelete" => AuditEventType::DataDelete,
-        "AuthSuccess" => AuditEventType::AuthSuccess,
-        "AuthFailure" => AuditEventType::AuthFailure,
-        "TenantLifecycle" => AuditEventType::TenantLifecycle,
-        "PolicyChange" => AuditEventType::PolicyChange,
-        "MaintenanceMode" => AuditEventType::MaintenanceMode,
-        "AdvisoryWorkflow" => AuditEventType::AdvisoryWorkflow,
-        "AdvisoryHint" => AuditEventType::AdvisoryHint,
-        "AdvisoryBudgetExceeded" => AuditEventType::AdvisoryBudgetExceeded,
-        _ => AuditEventType::AdminAction,
-    }
+    crate::raft_store::RaftAuditStore::event_type_from_str(s)
 }
 
 #[derive(Clone)]
@@ -356,5 +341,62 @@ mod snapshot_tests {
         let bytes = serde_json::to_vec(&snap).expect("snapshot serializes");
         let back: AuditSnapshot = serde_json::from_slice(&bytes).expect("snapshot parses");
         assert_eq!(back.shards.len(), 2);
+    }
+
+    /// Every event type survives the replicated path: encoded by the
+    /// store, decoded by the state machine. The match is exhaustive, so a
+    /// new variant cannot be added without listing it here.
+    #[test]
+    fn every_event_type_survives_replication() {
+        use crate::raft_store::RaftAuditStore;
+        fn listed(t: &AuditEventType) -> bool {
+            match t {
+                AuditEventType::KeyGeneration
+                | AuditEventType::KeyRotation
+                | AuditEventType::KeyDestruction
+                | AuditEventType::KeyAccess
+                | AuditEventType::ReEncryption
+                | AuditEventType::DataRead
+                | AuditEventType::DataWrite
+                | AuditEventType::DataDelete
+                | AuditEventType::AuthSuccess
+                | AuditEventType::AuthFailure
+                | AuditEventType::TenantLifecycle
+                | AuditEventType::AdminAction
+                | AuditEventType::PolicyChange
+                | AuditEventType::MaintenanceMode
+                | AuditEventType::AdvisoryWorkflow
+                | AuditEventType::AdvisoryHint
+                | AuditEventType::AdvisoryBudgetExceeded
+                | AuditEventType::SecurityDowngradeEnabled
+                | AuditEventType::NativeLease => true,
+            }
+        }
+        let all = [
+            AuditEventType::KeyGeneration,
+            AuditEventType::KeyRotation,
+            AuditEventType::KeyDestruction,
+            AuditEventType::KeyAccess,
+            AuditEventType::ReEncryption,
+            AuditEventType::DataRead,
+            AuditEventType::DataWrite,
+            AuditEventType::DataDelete,
+            AuditEventType::AuthSuccess,
+            AuditEventType::AuthFailure,
+            AuditEventType::TenantLifecycle,
+            AuditEventType::AdminAction,
+            AuditEventType::PolicyChange,
+            AuditEventType::MaintenanceMode,
+            AuditEventType::AdvisoryWorkflow,
+            AuditEventType::AdvisoryHint,
+            AuditEventType::AdvisoryBudgetExceeded,
+            AuditEventType::SecurityDowngradeEnabled,
+            AuditEventType::NativeLease,
+        ];
+        for t in &all {
+            assert!(listed(t));
+            let s = RaftAuditStore::event_type_to_str_pub(t);
+            assert_eq!(&event_type_from_str(s), t, "{s} decodes to another type");
+        }
     }
 }

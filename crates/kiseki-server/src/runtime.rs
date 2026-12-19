@@ -3981,7 +3981,9 @@ pub async fn run_main(
             std::sync::Arc::clone(&gw) as std::sync::Arc<dyn kiseki_gateway::ops::GatewayOps>,
             native_signing_keys,
         )
-        .with_proxy_client(std::sync::Arc::clone(&proxy_client_for_native)),
+        .with_proxy_client(std::sync::Arc::clone(&proxy_client_for_native))
+        // I-NG23: lease grants and releases are recorded.
+        .with_audit(Arc::clone(&audit_for_ui)),
     );
     native_server.set_proxy_fallback_enabled(proxy_fallback_enabled);
     tracing::info!(

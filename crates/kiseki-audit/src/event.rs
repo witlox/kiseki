@@ -59,6 +59,11 @@ pub enum AuditEventType {
     /// (e.g. plaintext NFS fallback for older kernels). Emitted on
     /// every server boot while the downgrade is active.
     SecurityDowngradeEnabled,
+
+    // --- Native data path (I-NG23) ---
+    /// A native `AcquireLease` granted or `ReleaseLease` released.
+    /// Renewals are counted by a metric, not audited.
+    NativeLease,
 }
 
 /// A single audit event.
