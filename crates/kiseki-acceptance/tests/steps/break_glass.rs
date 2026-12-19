@@ -230,3 +230,97 @@ async fn then_keys_gone(w: &mut KisekiWorld, name: String) {
 async fn then_keys_kept(w: &mut KisekiWorld, name: String) {
     assert!(!shredded(w, &name).await, "tenant {name} was shredded");
 }
+
+// --- D26a through the operator CLI (`kiseki-admin keys break-glass`) ---
+
+/// Run `kiseki-admin --json keys break-glass <args>` as `cn` (an admin when
+/// `spiffe` is `None`, else the tenant that SAN names) and keep its JSON.
+fn run_cli(w: &mut KisekiWorld, cn: &str, spiffe: Option<&str>, args: &[String]) {
+    let ks = keyserver(w);
+    let (ca, cert, key) = ks.write_client_cert(cn, spiffe.is_none(), spiffe);
+    let bin = crate::steps::keyserver_fixture::find_admin_binary().expect("kiseki-admin");
+    let out = std::process::Command::new(&bin)
+        .env_clear()
+        .arg("--json")
+        .args(["keys", "break-glass"])
+        .args(args)
+        .args(["--keyserver", ks.addr()])
+        .arg("--ca")
+        .arg(&ca)
+        .arg("--cert")
+        .arg(&cert)
+        .arg("--key")
+        .arg(&key)
+        .output()
+        .expect("run kiseki-admin");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "kiseki-admin keys break-glass {args:?} failed ({}): {stdout}{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|e| panic!("kiseki-admin printed no JSON ({e}): {stdout}"));
+    w.kms.break_glass_cli_output = Some(json);
+}
+
+fn request_arg(w: &KisekiWorld) -> String {
+    request(w).request_id.to_string()
+}
+
+#[when(
+    regex = r#"^cluster admin "([^"]+)" proposes a break-glass shred of tenant (\S+) because "([^"]+)" with kiseki-admin$"#
+)]
+async fn when_admin_proposes_cli(w: &mut KisekiWorld, cn: String, name: String, reason: String) {
+    let args = [
+        "propose".to_owned(),
+        tenant_id(&name).to_string(),
+        "--reason".to_owned(),
+        reason,
+    ];
+    run_cli(w, &cn, None, &args);
+    let out = w.kms.break_glass_cli_output.clone().unwrap();
+    assert_eq!(
+        out["window_seconds"].as_u64(),
+        Some(w.kms.break_glass_window_secs),
+        "{out}"
+    );
+    w.kms.break_glass_request = out["request_id"].as_u64();
+}
+
+#[when(regex = r#"^cluster admin "([^"]+)" approves the break-glass shred with kiseki-admin$"#)]
+async fn when_admin_approves_cli(w: &mut KisekiWorld, cn: String) {
+    let args = ["approve".to_owned(), request_arg(w)];
+    run_cli(w, &cn, None, &args);
+}
+
+#[when(regex = r"^tenant (\S+) (acknowledges|objects to) the break-glass shred with kiseki-admin$")]
+async fn when_tenant_responds_cli(w: &mut KisekiWorld, name: String, answer: String) {
+    let flag = if answer == "acknowledges" {
+        "--acknowledge"
+    } else {
+        "--object"
+    };
+    let args = ["respond".to_owned(), request_arg(w), flag.to_owned()];
+    let uri = format!("spiffe://kiseki/tenant/{}", tenant_id(&name));
+    run_cli(w, &format!("tenant-{name}"), Some(&uri), &args);
+}
+
+#[when(regex = r#"^cluster admin "([^"]+)" executes the break-glass shred with kiseki-admin$"#)]
+async fn when_admin_executes_cli(w: &mut KisekiWorld, cn: String) {
+    let args = ["execute".to_owned(), request_arg(w), "--yes".to_owned()];
+    run_cli(w, &cn, None, &args);
+}
+
+#[then(
+    regex = r"^kiseki-admin reports the break-glass shred ran (as a force override|acknowledged)$"
+)]
+async fn then_cli_reports_ran(w: &mut KisekiWorld, how: String) {
+    let out = w.kms.break_glass_cli_output.clone().expect("no CLI output");
+    assert_eq!(
+        out["acknowledged"].as_bool(),
+        Some(how == "acknowledged"),
+        "{out}"
+    );
+}

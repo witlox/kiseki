@@ -852,6 +852,14 @@ enum Command {
         #[allow(dead_code)]
         yes: bool,
     },
+    /// `keys break-glass <propose|approve|respond|execute> ...` (D26a): the
+    /// keyserver's break-glass shred RPCs, over mTLS with the operator's
+    /// own certificate.
+    KeysBreakGlass {
+        step: BreakGlassStep,
+        keyserver: KeyserverTarget,
+        yes: bool,
+    },
     /// `config show [--node N | --all]`
     ConfigShow {
         node: Option<String>,
@@ -879,6 +887,30 @@ fn parse_size(s: &str) -> Result<u64, String> {
         .map_err(|e| format!("invalid size '{s}': {e}"))?;
     base.checked_mul(mult)
         .ok_or_else(|| format!("size '{s}' overflows u64"))
+}
+
+/// One step of the D26a break-glass shred.
+#[derive(Debug, PartialEq, Eq)]
+enum BreakGlassStep {
+    /// A cluster admin proposes shredding `tenant_id`, with a reason.
+    Propose { tenant_id: String, reason: String },
+    /// A second cluster admin approves.
+    Approve { request_id: u64 },
+    /// The tenant acknowledges (`true`) or objects (`false`).
+    Respond { request_id: u64, acknowledge: bool },
+    /// A cluster admin runs the request.
+    Execute { request_id: u64 },
+}
+
+/// The keyserver and the operator's mTLS material. Flags win over
+/// `KISEKI_KEYSERVER`, `KISEKI_ADMIN_CA`, `KISEKI_ADMIN_CERT` and
+/// `KISEKI_ADMIN_KEY`.
+#[derive(Debug, PartialEq, Eq)]
+struct KeyserverTarget {
+    addr: String,
+    ca: String,
+    cert: String,
+    key: String,
 }
 
 fn print_usage() {
@@ -927,7 +959,13 @@ fn print_usage() {
          \x20 drain cancel <node-id>         Cancel a drain\n\
          \x20 keys status                    Show key-manager epochs\n\
          \x20 keys rotate                    Rotate the system master key\n\
-         \x20 keys shred <tenant-id> [--yes] Crypto-shred a tenant (IRREVERSIBLE)\n\
+         \x20 keys shred <tenant-id>         Refused: crypto-shred runs on the keyserver\n\
+         \x20 keys break-glass propose <tenant-id> --reason TEXT\n\
+         \x20 keys break-glass approve <request-id>\n\
+         \x20 keys break-glass respond <request-id> --acknowledge|--object\n\
+         \x20 keys break-glass execute <request-id> [--yes]   (IRREVERSIBLE)\n\
+         \x20     each with --keyserver HOST:PORT --ca PEM --cert PEM --key PEM\n\
+         \x20     (or KISEKI_KEYSERVER, KISEKI_ADMIN_CA/_CERT/_KEY)\n\
          \x20 config show [--node N | --all] Show runtime knobs\n\
          \x20 --version                      Print version\n\
          \x20 help                           Show this message\n\
@@ -1695,6 +1733,7 @@ fn parse_keys(rest: &[String]) -> Result<Command, String> {
     match sub.as_str() {
         "status" => Ok(Command::KeysStatus),
         "rotate" => Ok(Command::KeysRotate),
+        "break-glass" => parse_break_glass(&rest[1..]),
         "shred" => {
             let tenant_id = rest
                 .get(1)
@@ -1713,6 +1752,200 @@ fn parse_keys(rest: &[String]) -> Result<Command, String> {
         }
         other => Err(format!("unknown keys subcommand: {other}")),
     }
+}
+
+/// The value after the flag at `rest[*i]`; advances `i` past it.
+fn flag_value(rest: &[String], i: &mut usize) -> Result<String, String> {
+    *i += 1;
+    rest.get(*i)
+        .cloned()
+        .ok_or_else(|| format!("{} requires a value", rest[*i - 1]))
+}
+
+fn parse_break_glass(rest: &[String]) -> Result<Command, String> {
+    let sub = rest
+        .first()
+        .ok_or("keys break-glass requires propose, approve, respond or execute")?;
+    let arg = rest
+        .get(1)
+        .ok_or_else(|| format!("keys break-glass {sub} requires an argument"))?
+        .clone();
+    let env = |k: &str| std::env::var(k).ok();
+    let (mut addr, mut ca, mut cert, mut key) = (
+        env("KISEKI_KEYSERVER"),
+        env("KISEKI_ADMIN_CA"),
+        env("KISEKI_ADMIN_CERT"),
+        env("KISEKI_ADMIN_KEY"),
+    );
+    let (mut reason, mut answer, mut yes) = (None, None, false);
+    let mut i = 2;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--keyserver" => addr = Some(flag_value(rest, &mut i)?),
+            "--ca" => ca = Some(flag_value(rest, &mut i)?),
+            "--cert" => cert = Some(flag_value(rest, &mut i)?),
+            "--key" => key = Some(flag_value(rest, &mut i)?),
+            "--reason" => reason = Some(flag_value(rest, &mut i)?),
+            "--acknowledge" => answer = Some(true),
+            "--object" => answer = Some(false),
+            "--yes" => yes = true,
+            other => return Err(format!("unknown keys break-glass option: {other}")),
+        }
+        i += 1;
+    }
+    let request_id = || {
+        arg.parse::<u64>()
+            .map_err(|_| format!("request id `{arg}` is not a number"))
+    };
+    let step = match sub.as_str() {
+        "propose" => BreakGlassStep::Propose {
+            tenant_id: arg.clone(),
+            reason: reason
+                .filter(|r| !r.trim().is_empty())
+                .ok_or("keys break-glass propose requires --reason TEXT")?,
+        },
+        "approve" => BreakGlassStep::Approve {
+            request_id: request_id()?,
+        },
+        "respond" => BreakGlassStep::Respond {
+            request_id: request_id()?,
+            acknowledge: answer
+                .ok_or("keys break-glass respond requires --acknowledge or --object")?,
+        },
+        "execute" => BreakGlassStep::Execute {
+            request_id: request_id()?,
+        },
+        other => return Err(format!("unknown keys break-glass step: {other}")),
+    };
+    let need = |v: Option<String>, what: &str| {
+        v.ok_or_else(|| format!("keys break-glass requires {what}"))
+    };
+    Ok(Command::KeysBreakGlass {
+        step,
+        keyserver: KeyserverTarget {
+            addr: need(addr, "--keyserver HOST:PORT (or KISEKI_KEYSERVER)")?,
+            ca: need(ca, "--ca PEM (or KISEKI_ADMIN_CA)")?,
+            cert: need(cert, "--cert PEM (or KISEKI_ADMIN_CERT)")?,
+            key: need(key, "--key PEM (or KISEKI_ADMIN_KEY)")?,
+        },
+        yes,
+    })
+}
+
+/// Run one break-glass step against the keyserver over mTLS.
+fn run_break_glass(
+    step: &BreakGlassStep,
+    ks: &KeyserverTarget,
+    json: bool,
+) -> Result<String, String> {
+    use kiseki_proto::v1 as pb;
+    let read = |path: &str| std::fs::read(path).map_err(|e| format!("read {path}: {e}"));
+    let (ca, cert, key) = (read(&ks.ca)?, read(&ks.cert)?, read(&ks.key)?);
+    let host = ks
+        .addr
+        .rsplit_once(':')
+        .map_or(ks.addr.as_str(), |(h, _)| h)
+        .trim_matches(['[', ']'])
+        .to_owned();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("runtime: {e}"))?;
+    rt.block_on(async {
+        let tls = tonic::transport::ClientTlsConfig::new()
+            .ca_certificate(tonic::transport::Certificate::from_pem(ca))
+            .identity(tonic::transport::Identity::from_pem(cert, key))
+            .domain_name(host);
+        let channel = tonic::transport::Channel::from_shared(format!("https://{}", ks.addr))
+            .map_err(|e| format!("keyserver address {}: {e}", ks.addr))?
+            .tls_config(tls)
+            .map_err(|e| format!("keyserver TLS: {e}"))?
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(30))
+            .connect()
+            .await
+            .map_err(|e| format!("connect keyserver {}: {e}", ks.addr))?;
+        let mut client =
+            pb::tenant_key_store_service_client::TenantKeyStoreServiceClient::new(channel);
+        let status = |s: tonic::Status| format!("{:?}: {}", s.code(), s.message());
+        let r = |request_id| pb::TenantShredRequestRef { request_id };
+        let (text, js) = match step {
+            BreakGlassStep::Propose { tenant_id, reason } => {
+                let resp = client
+                    .propose_tenant_shred(pb::ProposeTenantShredRequest {
+                        tenant_id: Some(pb::OrgId {
+                            value: tenant_id.clone(),
+                        }),
+                        reason: reason.clone(),
+                    })
+                    .await
+                    .map_err(status)?
+                    .into_inner();
+                (
+                    format!(
+                        "proposed break-glass shred request {} for tenant {tenant_id}; \
+                         objection window {}s\n",
+                        resp.request_id, resp.window_seconds
+                    ),
+                    format!(
+                        r#"{{"request_id":{},"window_seconds":{}}}"#,
+                        resp.request_id, resp.window_seconds
+                    ),
+                )
+            }
+            BreakGlassStep::Approve { request_id } => {
+                client
+                    .approve_tenant_shred(r(*request_id))
+                    .await
+                    .map_err(status)?;
+                (
+                    format!("approved break-glass shred request {request_id}\n"),
+                    format!(r#"{{"request_id":{request_id},"approved":true}}"#),
+                )
+            }
+            BreakGlassStep::Respond {
+                request_id,
+                acknowledge,
+            } => {
+                client
+                    .respond_tenant_shred(pb::RespondTenantShredRequest {
+                        request_id: *request_id,
+                        acknowledge: *acknowledge,
+                    })
+                    .await
+                    .map_err(status)?;
+                let word = if *acknowledge {
+                    "acknowledged"
+                } else {
+                    "objected to"
+                };
+                (
+                    format!("{word} break-glass shred request {request_id}\n"),
+                    format!(r#"{{"request_id":{request_id},"acknowledge":{acknowledge}}}"#),
+                )
+            }
+            BreakGlassStep::Execute { request_id } => {
+                let resp = client
+                    .execute_tenant_shred(r(*request_id))
+                    .await
+                    .map_err(status)?
+                    .into_inner();
+                let how = if resp.acknowledged {
+                    "acknowledged by the tenant"
+                } else {
+                    "a force override"
+                };
+                (
+                    format!("executed break-glass shred request {request_id} ({how})\n"),
+                    format!(
+                        r#"{{"request_id":{request_id},"acknowledged":{}}}"#,
+                        resp.acknowledged
+                    ),
+                )
+            }
+        };
+        Ok(if json { js } else { text })
+    })
 }
 
 fn parse_config(rest: &[String]) -> Result<Command, String> {
@@ -2265,13 +2498,37 @@ fn main() {
         }),
         // D26a-iii: the HTTP endpoint never destroyed a key; it only
         // recorded a shred that did not happen. Crypto-shred runs on the
-        // keyserver, and this CLI has no keyserver client yet (owed).
+        // keyserver; `keys break-glass` reaches it.
         Command::KeysShred { tenant_id, yes: _ } => Err(format!(
             "keys shred: not available from kiseki-admin. Tenant `{tenant_id}`'s keys are \
              destroyed on the keyserver: the tenant's own ShredTenantKeys, or the \
              break-glass ProposeTenantShred / ApproveTenantShred / ExecuteTenantShred \
-             RPCs on TenantKeyStoreService"
+             RPCs on TenantKeyStoreService; run those with `kiseki-admin keys break-glass`"
         )),
+        Command::KeysBreakGlass {
+            step,
+            keyserver,
+            yes,
+        } => {
+            let cancelled = match &step {
+                BreakGlassStep::Execute { request_id } if !yes => {
+                    let id = request_id.to_string();
+                    !confirm_destructive(
+                        &format!(
+                            "{RED}IRREVERSIBLE:{RESET} executing break-glass request {id} \
+                             destroys the tenant's keys (D26a)."
+                        ),
+                        &id,
+                    )
+                }
+                _ => false,
+            };
+            if cancelled {
+                Ok(format!("{YELLOW}cancelled{RESET}\n"))
+            } else {
+                run_break_glass(&step, &keyserver, json)
+            }
+        }
         Command::ConfigShow { node, all } => {
             // The HTTP endpoint always reports the local node's config.
             // --all = scrape /admin/config on every peer (discovered via /cluster/info).
@@ -3116,6 +3373,95 @@ mod tests {
             _ => panic!("expected KeysShred with --yes"),
         }
         assert!(parse(&["keys", "shred"]).is_err());
+    }
+
+    /// D26a: each break-glass step parses with the keyserver flags; the
+    /// required pieces (reason, answer, numeric id, mTLS material) refuse
+    /// when missing. The environment fallbacks are not set in this test.
+    #[test]
+    fn keys_break_glass_parses_each_step() {
+        let tls = [
+            "--keyserver",
+            "127.0.0.1:7443",
+            "--ca",
+            "ca.pem",
+            "--cert",
+            "c.pem",
+            "--key",
+            "k.pem",
+        ];
+        let with = |head: &[&str]| {
+            let mut v = head.to_vec();
+            v.extend_from_slice(&tls);
+            parse(&v)
+        };
+        let target = KeyserverTarget {
+            addr: "127.0.0.1:7443".into(),
+            ca: "ca.pem".into(),
+            cert: "c.pem".into(),
+            key: "k.pem".into(),
+        };
+        let step_of = |c: Command| match c {
+            Command::KeysBreakGlass {
+                step,
+                keyserver,
+                yes,
+            } => {
+                assert_eq!(keyserver, target);
+                (step, yes)
+            }
+            _ => panic!("expected KeysBreakGlass"),
+        };
+        assert_eq!(
+            step_of(
+                with(&[
+                    "keys",
+                    "break-glass",
+                    "propose",
+                    "T",
+                    "--reason",
+                    "court order"
+                ])
+                .unwrap()
+            ),
+            (
+                BreakGlassStep::Propose {
+                    tenant_id: "T".into(),
+                    reason: "court order".into()
+                },
+                false
+            )
+        );
+        assert_eq!(
+            step_of(with(&["keys", "break-glass", "approve", "7"]).unwrap()).0,
+            BreakGlassStep::Approve { request_id: 7 }
+        );
+        assert_eq!(
+            step_of(with(&["keys", "break-glass", "respond", "7", "--object"]).unwrap()).0,
+            BreakGlassStep::Respond {
+                request_id: 7,
+                acknowledge: false
+            }
+        );
+        assert_eq!(
+            step_of(with(&["keys", "break-glass", "execute", "7", "--yes"]).unwrap()),
+            (BreakGlassStep::Execute { request_id: 7 }, true)
+        );
+        for bad in [
+            &["keys", "break-glass", "propose", "T"][..],
+            &["keys", "break-glass", "propose", "T", "--reason", " "],
+            &["keys", "break-glass", "respond", "7"],
+            &["keys", "break-glass", "approve", "seven"],
+            &["keys", "break-glass", "destroy", "7"],
+        ] {
+            assert!(with(bad).is_err(), "{bad:?} must refuse");
+        }
+        if std::env::var_os("KISEKI_KEYSERVER").is_none() {
+            assert!(
+                parse(&["keys", "break-glass", "approve", "7"]).is_err(),
+                "no keyserver named: must refuse"
+            );
+        }
     }
 
     // --- D5: audit query supports --local-only -------------------------

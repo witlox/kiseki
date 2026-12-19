@@ -151,7 +151,23 @@ kiseki-admin keys shred <tenant-id> [--yes]   # refused: see below
 `keys shred` is refused without contacting a server, and `POST
 /admin/keys/shred` answers 501 (D26a-iii, 2026-12-19). Both used to
 record a crypto-shred that destroyed nothing. Crypto-shred runs on the
-keyserver: the tenant's own `ShredTenantKeys`, or the break-glass `ProposeTenantShred` / `ApproveTenantShred` / `ExecuteTenantShred` RPCs on `TenantKeyStoreService` (D26a). `kiseki-admin` has no keyserver client yet.
+keyserver: the tenant's own `ShredTenantKeys`, or the break-glass `ProposeTenantShred` / `ApproveTenantShred` / `ExecuteTenantShred` RPCs on `TenantKeyStoreService` (D26a).
+
+The break-glass RPCs are reachable through `keys break-glass`, which
+talks to the keyserver over mTLS with the caller's own certificate:
+
+```
+kiseki-admin keys break-glass propose <tenant-id> --reason TEXT   # cluster admin
+kiseki-admin keys break-glass approve <request-id>                # a second admin
+kiseki-admin keys break-glass respond <request-id> --acknowledge|--object   # the tenant
+kiseki-admin keys break-glass execute <request-id> [--yes]        # IRREVERSIBLE
+```
+
+Each takes `--keyserver HOST:PORT --ca PEM --cert PEM --key PEM`, or
+`KISEKI_KEYSERVER`, `KISEKI_ADMIN_CA`, `KISEKI_ADMIN_CERT` and
+`KISEKI_ADMIN_KEY`. `execute` asks the operator to retype the request id
+unless `--yes`. The keyserver decides who may call each step; the CLI
+only carries the certificate.
 
 ### tenant
 

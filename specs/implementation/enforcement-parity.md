@@ -8299,3 +8299,23 @@ check passed.
   inventory (both copies).
 - **Still owed:** a keyserver client in `kiseki-admin` for the break-glass
   RPCs (mTLS), and the keyserver's audit sink (D29c).
+- **Built (same day): `kiseki-admin keys break-glass`.**
+  - Steps: `propose <tenant> --reason`, `approve <id>`,
+    `respond <id> --acknowledge|--object` and `execute <id> [--yes]`.
+  - Each calls the keyserver's D26a RPC over mTLS with the caller's own
+    certificate: `--keyserver`, `--ca`, `--cert`, `--key`, or
+    `KISEKI_KEYSERVER` / `KISEKI_ADMIN_*`.
+  - `execute` asks for the request id to be retyped unless `--yes`.
+  - The keyserver decides who may call each step.
+  - `keys shred` now points to it.
+- **Tests:**
+  - `keys_break_glass_parses_each_step` (every step, plus five
+    refusals).
+  - Scenario "An operator runs a break-glass shred with kiseki-admin
+    (D26a)" (`key-management.feature`). It drives the real binary
+    against a real keyserver. One run is acknowledged; the other is a
+    second-admin approval, then a force override after the window. It
+    passes (17 steps). Mutant: the CLI inverts the tenant's answer, the
+    execute is refused ("the tenant admin objected"), and the scenario
+    fails. Killed.
+- Still owed: the keyserver audit sink (D29c).

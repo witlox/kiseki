@@ -65,7 +65,29 @@ fn free_port() -> u16 {
 
 /// `kiseki-keyserver`: `KISEKI_KEYSERVER_BIN`, else `target/{release,debug}`.
 fn find_keyserver_binary() -> Result<PathBuf, String> {
-    if let Ok(p) = std::env::var("KISEKI_KEYSERVER_BIN") {
+    find_binary("kiseki-keyserver", "KISEKI_KEYSERVER_BIN").map_err(|()| {
+        "kiseki-keyserver binary not found. Build first: \
+         `cargo build -p kiseki-keymanager --bin kiseki-keyserver` or set KISEKI_KEYSERVER_BIN"
+            .into()
+    })
+}
+
+/// `kiseki-admin`, found as `kiseki-keyserver` is (`KISEKI_ADMIN_BIN`).
+///
+/// # Errors
+/// The binary is not built.
+pub fn find_admin_binary() -> Result<PathBuf, String> {
+    find_binary("kiseki-admin", "KISEKI_ADMIN_BIN").map_err(|()| {
+        "kiseki-admin binary not found. Build first: `cargo build -p kiseki-server` \
+         or set KISEKI_ADMIN_BIN"
+            .into()
+    })
+}
+
+/// `name`: the path in `env_var`, else next to `KISEKI_SERVER_BIN`, else
+/// `target/{release,debug}`.
+fn find_binary(name: &str, env_var: &str) -> Result<PathBuf, ()> {
+    if let Ok(p) = std::env::var(env_var) {
         let path = PathBuf::from(p);
         if path.exists() {
             return Ok(path);
@@ -74,7 +96,7 @@ fn find_keyserver_binary() -> Result<PathBuf, String> {
     // Next to the server binary the harness uses, if that is pinned.
     if let Ok(p) = std::env::var("KISEKI_SERVER_BIN") {
         if let Some(dir) = Path::new(&p).parent() {
-            let candidate = dir.join("kiseki-keyserver");
+            let candidate = dir.join(name);
             if candidate.exists() {
                 return Ok(candidate);
             }
@@ -86,17 +108,12 @@ fn find_keyserver_binary() -> Result<PathBuf, String> {
         .find(|p| p.join("Cargo.lock").exists())
         .unwrap_or(manifest.as_path());
     for profile in ["release", "debug"] {
-        let candidate = workspace
-            .join("target")
-            .join(profile)
-            .join("kiseki-keyserver");
+        let candidate = workspace.join("target").join(profile).join(name);
         if candidate.exists() {
             return Ok(candidate);
         }
     }
-    Err("kiseki-keyserver binary not found. Build first: \
-         `cargo build -p kiseki-keymanager --bin kiseki-keyserver` or set KISEKI_KEYSERVER_BIN"
-        .into())
+    Err(())
 }
 
 impl KeyserverFixture {
@@ -166,6 +183,26 @@ impl KeyserverFixture {
         >,
         String,
     > {
+        let (cert_pem, key_pem) = self.mint_client(cn, admin, spiffe);
+        let ca = std::fs::read_to_string(self.dir.path().join("ca.pem"))
+            .map_err(|e| format!("read CA: {e}"))?;
+        let tls = tonic::transport::ClientTlsConfig::new()
+            .ca_certificate(tonic::transport::Certificate::from_pem(ca))
+            .identity(tonic::transport::Identity::from_pem(cert_pem, key_pem))
+            .domain_name("localhost");
+        let ch = tonic::transport::Channel::from_shared(format!("https://{}", self.addr))
+            .map_err(|e| e.to_string())?
+            .tls_config(tls)
+            .map_err(|e| e.to_string())?
+            .connect()
+            .await
+            .map_err(|e| format!("connect {}: {e}", self.addr))?;
+        Ok(kiseki_proto::v1::tenant_key_store_service_client::TenantKeyStoreServiceClient::new(ch))
+    }
+
+    /// A client certificate signed by this keyserver's CA: CN `cn`, the
+    /// admin OU when `admin`, and the SAN URI `spiffe` if given.
+    fn mint_client(&self, cn: &str, admin: bool, spiffe: Option<&str>) -> (String, String) {
         let mut p = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
         p.distinguished_name.push(rcgen::DnType::CommonName, cn);
         if admin {
@@ -178,23 +215,27 @@ impl KeyserverFixture {
         }
         let key = KeyPair::generate().unwrap();
         let cert = p.signed_by(&key, &self.issuer).unwrap();
-        let ca = std::fs::read_to_string(self.dir.path().join("ca.pem"))
-            .map_err(|e| format!("read CA: {e}"))?;
-        let tls = tonic::transport::ClientTlsConfig::new()
-            .ca_certificate(tonic::transport::Certificate::from_pem(ca))
-            .identity(tonic::transport::Identity::from_pem(
-                cert.pem(),
-                key.serialize_pem(),
-            ))
-            .domain_name("localhost");
-        let ch = tonic::transport::Channel::from_shared(format!("https://{}", self.addr))
-            .map_err(|e| e.to_string())?
-            .tls_config(tls)
-            .map_err(|e| e.to_string())?
-            .connect()
-            .await
-            .map_err(|e| format!("connect {}: {e}", self.addr))?;
-        Ok(kiseki_proto::v1::tenant_key_store_service_client::TenantKeyStoreServiceClient::new(ch))
+        (cert.pem(), key.serialize_pem())
+    }
+
+    /// As [`Self::mint_client`], written to files for a CLI: the CA, the
+    /// certificate and the key paths, in that order.
+    ///
+    /// # Panics
+    /// On certificate generation or write failure (test fixture).
+    #[must_use]
+    pub fn write_client_cert(
+        &self,
+        cn: &str,
+        admin: bool,
+        spiffe: Option<&str>,
+    ) -> (PathBuf, PathBuf, PathBuf) {
+        let (cert, key) = self.mint_client(cn, admin, spiffe);
+        let cert_path = self.dir.path().join(format!("client-{cn}.pem"));
+        let key_path = self.dir.path().join(format!("client-{cn}.key"));
+        std::fs::write(&cert_path, cert).unwrap();
+        std::fs::write(&key_path, key).unwrap();
+        (self.dir.path().join("ca.pem"), cert_path, key_path)
     }
 
     /// Prepare and start; wait until the keyserver accepts connections.
