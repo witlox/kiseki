@@ -7607,3 +7607,120 @@ Confirmed by the owner the same day ("yes" to all four proposals):
     (`fsync_isolation.rs:340`) failed #400's CI Tier 1 at 7.4x against its
     > 10x bound and passed on rerun. Both are host-timing tests in Tier 1;
     owed: demote to the slow tier or widen their bounds.
+
+**Merged (2026-12-19):** PR #401, `282dd001`. Every required check
+passed; Tier 2 run 50466239194 ran 402 scenarios, all passing, at the
+first attempt.
+
+### D26a build: break-glass shred, design (2026-12-19)
+
+- **Decided by the owner (D26a, 2026-12-18):** the tenant admin shreds.
+  A cluster admin may shred as break-glass. With the tenant admin's
+  acknowledgement it runs at once. Without it, it needs a mandatory
+  reason, a second cluster admin's approval and a 24 h window in which the
+  tenant admin can object, and it is audited as a force override.
+  `ShredTenantKeys` stops admitting plain `fabric` certificates.
+- **What the code does today (*checked*):**
+  - The keyserver's `TenantKeyStoreService.ShredTenantKeys` admits any
+    `fabric` certificate (`require_fabric`, `tenant_grpc.rs`). Its only
+    callers are tests (the I-K15 BDD fixture shreds as storage node 1).
+  - The HTTP `POST /admin/keys/shred` on a storage node destroys nothing.
+    It appends a `crypto_shred_force_override_event` and says the
+    tenant-side KMS is authoritative. An I-A2 scenario uses it as an
+    audit emitter.
+  - The tenant key group is its own Raft group inside `kiseki-keyserver`
+    (`TenantKeyGroup`, `KeyCommand`), the only place tenant KEKs live.
+  - A tenant certificate names its tenant: OU, or the I-NG21 SPIFFE SAN
+    `spiffe://kiseki/tenant/<org_id>` (`tcp_tls.rs` extractors). An admin
+    certificate has OU=admin, identity `CN=…` (`roles::admin_identity`).
+- **Where the pending shred lives (decided, architect):** in the tenant
+  key group's Raft state, beside the keys. The control-plane Raft was the
+  alternative (D28e holds live there), but then the keyserver would have
+  to trust whoever relays "approved" to it, and one compromised node or
+  admin could skip the second approval. Kept with the keys, no caller but
+  the keyserver's own state machine decides that a break-glass shred may
+  run.
+- **Build:**
+  1. `ShredTenantKeys` admits only a tenant certificate whose tenant is
+     the request's tenant. `fabric`, admin and other tenants' certificates
+     get `PERMISSION_DENIED`. This is the tenant admin's own shred.
+  2. Break-glass RPCs on `TenantKeyStoreService`, each a `KeyCommand`
+     (appended after the existing variants):
+     - `ProposeTenantShred(tenant, reason)`: admin certificate; a
+       non-empty reason is required. Records proposer and time; returns an
+       id.
+     - `ApproveTenantShred(id)`: admin certificate other than the
+       proposer's.
+     - `RespondTenantShred(id, ack | object, note)`: tenant certificate of
+       that tenant.
+     - `ExecuteTenantShred(id)`: admin certificate. Shreds only if the
+       request is acknowledged, or approved by a second admin with the
+       window elapsed and no objection. An objection is terminal.
+  3. The decision is one pure function, `break_glass_shred_ready(state,
+     now_ms, window_ms)`, unit-tested on every branch. The apply arm
+     re-checks it, so a stale leader cannot run a shred that became
+     ineligible.
+  4. The window is a keyserver setting, default 24 h. A shorter value is
+     accepted and logged at warn on boot; tests use seconds.
+  5. Audit: proposal, approval, response, refusal and execution are
+     audit events; an unacknowledged execution is a force override.
+- **Owed, out of scope here:**
+  - **D26a-i:** ADR-010's hold-before-shred check needs the tenant's
+    compliance tags and hold status, which live in the control-plane
+    Raft, not the keyserver.
+  - **D26a-ii:** `ControlService` treats every non-admin certificate as a
+    tenant admin, so a tenant workload certificate can also acknowledge
+    or shred. The specs have no separate tenant-admin credential (I-Auth4
+    covers cluster admins only); analyst owed.
+  - **D26a-iii:** the HTTP admin shred records a force-override shred
+    that destroys nothing. It should stop calling itself a shred; the I-A2
+    scenario needs another emitter first.
+  - **D26a-iv:** whether a window below 24 h should be refused outright.
+
+### D26a build: break-glass shred, built (2026-12-19)
+
+- **Built:**
+  - `roles::tenant_identity` (`kiseki-transport`) reads a tenant from a
+    certificate's single `spiffe://kiseki/tenant/<uuid>` SAN, using the
+    verified `tenant_san_count_unique`. It returns `None` for the admin
+    OU, any `spiffe://cluster/…` role URI, two tenant SANs, a workload
+    path or a non-UUID id.
+  - `ShredTenantKeys` admits only the tenant's own certificate. `fabric`
+    no longer passes.
+  - `break_glass.rs` holds `BreakGlassShred` and `break_glass_shred_ready`,
+    the one place the rule is decided.
+  - Four `KeyCommand`s were appended after `ShredTenant`: `Propose`,
+    `Approve`, `Respond`, `ExecuteTenantShred`. Execute re-checks
+    readiness in apply, at the time the leader stamped. Requests are kept
+    in the snapshot (`serde(default)`).
+  - Four RPCs on `TenantKeyStoreService`.
+  - `KISEKI_KEYSERVER_SHRED_WINDOW_SECS` (default 24 h). A value under
+    24 h is logged at warn on boot.
+  - Audit records use the `kiseki_audit` tracing target. The keyserver has
+    no audit-log sink (D29c), so they are not in the audit log; owed with
+    D29c.
+- **Tests:**
+  - Unit tests on every readiness branch, plus `tenant_identity`'s
+    accept and refuse cases.
+  - `keyserver_binary.rs`
+    `break_glass_shred_needs_the_tenant_or_a_second_admin_and_the_window`
+    runs against the binary.
+  - BDD scenario "Only the tenant shreds itself; a break-glass shred
+    needs the tenant or a second admin and the window (D26a)"
+    (`key-management.feature`, `@integration`, 24 steps pass).
+  - The I-K15 fixture now shreds with the tenant's own certificate.
+- **Mutants, each KILLED by the binary test:**
+  - the proposer may approve;
+  - a tenant may shred another tenant;
+  - the window is ignored (the unit tests fail too).
+- **Found, not fixed:**
+  - `kiseki-transport`'s `tcp_tls` extracts a tenant from
+    `spiffe://cluster/org/<id>` and from any OU (v5-hashing a non-UUID
+    OU). That contradicts I-Auth3 and I-NG21 (`spiffe://kiseki/tenant/
+    <org_id>`). The code is wrong. It predates this work.
+- **Owed, beyond D26a-i to -iv above:**
+  - **D26a-v (analyst):** no invariant states who may shred. I-T4 bars
+    cluster-admin *access* without tenant approval; a shred reveals
+    nothing, so it is not access, and I-T4 is not amended. D26a still
+    needs its own invariant and lemma-index role.
+  - `kiseki-admin` has no break-glass commands; the steps are RPCs only.
