@@ -1,13 +1,21 @@
 diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
-index 3fe80e83..1adc01d6 100644
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -1044,7 +1044,7 @@ impl StorageAdminService for StorageAdminGrpc {
-             // I-A6: one audit record per changed parameter, in the arm
-             // where the change took effect (ADR-057 §2).
-             for (name, before, after) in old.changes_to(&params) {
--                self.audit_tuning_change(&admin, name, before, after);
-+                let _ = (&admin, name, before, after);
+@@ -1206,7 +1206,7 @@
+                 .into_iter()
+                 .map(|(name, before, after)| format!("SetTuningParams {name}: {before} -> {after}"))
+                 .collect();
+-            if let Some(audit) = self.audit.as_ref() {
++            if let Some(audit) = self.audit.as_ref().filter(|_| false) { // MUTANT (I-A6): no tuning records
+                 for line in &planned {
+                     audit
+                         .append_committed(self.admin_record(&admin, format!("{line}: requested")))
+@@ -1219,7 +1219,7 @@
+                 }
              }
-             // Raft replication lands in W5 — until then the
-             // committed_at_log_index is best-effort 0 (single-node
+             let result = tuning.set(params).await;
+-            if let Some(audit) = self.audit.as_ref() {
++            if let Some(audit) = self.audit.as_ref().filter(|_| false) { // MUTANT (I-A6): no tuning records
+                 // The applied lines come from the value `set` replaced, so a
+                 // concurrent change between `get` and `set` shows here.
+                 let outcomes: Vec<String> = match &result {

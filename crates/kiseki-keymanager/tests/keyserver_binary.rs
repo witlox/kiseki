@@ -85,13 +85,17 @@ fn spawn(data_dir: &Path, grpc_port: u16, extra: &[(String, String)]) -> Keyserv
         .env("RUST_LOG", "warn")
         // Test keyservers run the test profile; a test that needs
         // production passes `KISEKI_PROFILE` in `extra`, which wins.
-        .env("KISEKI_PROFILE", "test")
-        .stdout(Stdio::null());
-    // stderr goes to a file beside the data dir, so a keyserver that dies
-    // before it listens can say why (see `diagnose`).
+        .env("KISEKI_PROFILE", "test");
+    // stdout and stderr go to one file beside the data dir, so a
+    // keyserver that dies before it listens can say why (see `diagnose`).
+    // Both: `tracing_subscriber::fmt()` writes to stdout, so the binary's
+    // "refusing to start" / "stopped" errors never reached stderr. The
+    // 2026-12-19 occurrence found the process gone with stderr empty.
     std::fs::create_dir_all(data_dir).unwrap();
     let stderr_path = data_dir.with_extension("stderr");
-    cmd.stderr(std::fs::File::create(&stderr_path).unwrap());
+    let out = std::fs::File::create(&stderr_path).unwrap();
+    cmd.stdout(Stdio::from(out.try_clone().unwrap()));
+    cmd.stderr(out);
     for (k, v) in extra {
         cmd.env(k, v);
     }
@@ -114,13 +118,26 @@ fn diagnose(port: u16) -> String {
     let Some((pid, path)) = SPAWNED.lock().unwrap().get(&port).cloned() else {
         return format!("no keyserver was spawned on port {port}");
     };
-    let alive = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .is_ok_and(|st| !st.contains(") Z ") && !st.contains(") X "));
-    let stderr = std::fs::read_to_string(&path).unwrap_or_default();
-    format!(
-        "keyserver pid {pid} on port {port} is {}; stderr:\n{stderr}",
-        if alive { "running" } else { "gone" }
-    )
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    let alive = !stat.is_empty() && !stat.contains(") Z ") && !stat.contains(") X ");
+    // An unreaped child stays a zombie until `Keyserver` drops; field 52
+    // of its stat is the wait status (proc(5)): exit code << 8, or the
+    // signal in the low bits.
+    let wait_status = stat
+        .rsplit(") ")
+        .next()
+        .and_then(|rest| rest.split_whitespace().nth(49))
+        .and_then(|f| f.parse::<i32>().ok());
+    let how = match (alive, wait_status) {
+        (true, _) => "running".to_owned(),
+        (false, Some(w)) if w.trailing_zeros() >= 7 => {
+            format!("gone, exit code {}", (w >> 8) & 0xff)
+        }
+        (false, Some(w)) => format!("gone, killed by signal {}", w & 0x7f),
+        (false, None) => "gone".to_owned(),
+    };
+    let output = std::fs::read_to_string(&path).unwrap_or_default();
+    format!("keyserver pid {pid} on port {port} is {how}; output:\n{output}")
 }
 
 /// An mTLS client presenting a certificate with `role` (or none).

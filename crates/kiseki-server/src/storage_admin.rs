@@ -254,31 +254,6 @@ impl StorageAdminGrpc {
     /// Record a change to one tuning parameter (I-A6): name, old value,
     /// new value and admin identity. The timestamp is filled by
     /// `AuditOps::append` (ADR-057 §4).
-    fn audit_tuning_change(&self, admin: &str, name: &str, old: u32, new: u32) {
-        let Some(audit) = self.audit.as_ref() else {
-            return;
-        };
-        audit.append(kiseki_audit::event::AuditEvent {
-            sequence: kiseki_common::ids::SequenceNumber(0),
-            timestamp: kiseki_common::time::DeltaTimestamp {
-                hlc: kiseki_common::time::HybridLogicalClock {
-                    physical_ms: 0,
-                    logical: 0,
-                    node_id: kiseki_common::ids::NodeId(self.self_node_id),
-                },
-                wall: kiseki_common::time::WallTime {
-                    millis_since_epoch: 0,
-                    timezone: "UTC".into(),
-                },
-                quality: kiseki_common::time::ClockQuality::Ntp,
-            },
-            event_type: kiseki_audit::event::AuditEventType::AdminAction,
-            tenant_id: None,
-            actor: admin.to_owned(),
-            description: format!("SetTuningParams {name}: {old} -> {new}"),
-        });
-    }
-
     /// I-T4c: run a cluster admin's pool modification under audit, with
     /// the admin's identity. System-scoped for now: routing it to each
     /// affected tenant's shard needs a pool -> tenant map that does not
@@ -1221,12 +1196,55 @@ impl StorageAdminService for StorageAdminGrpc {
             let params = crate::tuning::TuningParams::from_proto(&pb_params);
             // `set` runs validate() first; bounds errors map to
             // InvalidArgument naming the offending field.
-            let old = tuning.set(params).await?;
-            // I-A6: one audit record per changed parameter, in the arm
-            // where the change took effect (ADR-057 §2).
-            for (name, before, after) in old.changes_to(&params) {
-                self.audit_tuning_change(&admin, name, before, after);
+            params.validate()?;
+            // I-A6: one audit record per changed parameter (ADR-057 §2),
+            // committed before the change (route (a), D29d(d)).
+            let planned: Vec<String> = tuning
+                .get()
+                .await
+                .changes_to(&params)
+                .into_iter()
+                .map(|(name, before, after)| format!("SetTuningParams {name}: {before} -> {after}"))
+                .collect();
+            if let Some(audit) = self.audit.as_ref() {
+                for line in &planned {
+                    audit
+                        .append_committed(self.admin_record(&admin, format!("{line}: requested")))
+                        .await
+                        .map_err(|e| {
+                            Status::unavailable(format!(
+                                "audit log: {e}; SetTuningParams not attempted"
+                            ))
+                        })?;
+                }
             }
+            let result = tuning.set(params).await;
+            if let Some(audit) = self.audit.as_ref() {
+                // The applied lines come from the value `set` replaced, so a
+                // concurrent change between `get` and `set` shows here.
+                let outcomes: Vec<String> = match &result {
+                    Ok(old) => old
+                        .changes_to(&params)
+                        .into_iter()
+                        .map(|(name, before, after)| {
+                            format!("SetTuningParams {name}: {before} -> {after}: applied")
+                        })
+                        .collect(),
+                    Err(status) => planned
+                        .iter()
+                        .map(|line| format!("{line}: refused: {}", status.message()))
+                        .collect(),
+                };
+                for line in outcomes {
+                    if let Err(e) = audit
+                        .append_committed(self.admin_record(&admin, line))
+                        .await
+                    {
+                        tracing::warn!(error = %e, "audit: tuning outcome record failed");
+                    }
+                }
+            }
+            result?;
             // Raft replication lands in W5 — until then the
             // committed_at_log_index is best-effort 0 (single-node
             // local apply). Documented in ADR-025 W3 plan.
@@ -3598,6 +3616,32 @@ mod tests {
         }
     }
 
+    /// D29d(d), route (a), for I-A6: a tuning change the audit log cannot
+    /// record is not made.
+    #[tokio::test]
+    async fn a_tuning_change_the_audit_log_cannot_record_is_not_made() {
+        use kiseki_audit::store::AuditOps;
+        let grpc = fixture_with_tuning()
+            .with_audit(Arc::new(RefusingAudit) as Arc<dyn AuditOps + Send + Sync>);
+        let mut p = crate::tuning::TuningParams::default().to_proto();
+        p.gc_interval_s += 60;
+        let mut req = Request::new(pb::SetTuningParamsRequest { params: Some(p) });
+        req.extensions_mut()
+            .insert(AdminIdentity("CN=ops-alice".into()));
+        let err = grpc.set_tuning_params(req).await.expect_err("refused");
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        let now = grpc
+            .get_tuning_params(Request::new(pb::GetTuningParamsRequest {}))
+            .await
+            .expect("get")
+            .into_inner();
+        assert_eq!(
+            now.gc_interval_s,
+            crate::tuning::TuningParams::default().gc_interval_s,
+            "the unrecorded change took effect"
+        );
+    }
+
     /// D29d(d), route (a): the record is owed before the effect. When the
     /// audit log cannot take it, the pool change is not made.
     #[tokio::test]
@@ -3654,7 +3698,7 @@ mod tests {
                 (
                     "CN=ops-alice".to_owned(),
                     format!(
-                        "SetTuningParams gc_interval_s: {} -> {}",
+                        "SetTuningParams gc_interval_s: {} -> {}: requested",
                         d.gc_interval_s,
                         d.gc_interval_s + 60
                     )
@@ -3662,7 +3706,23 @@ mod tests {
                 (
                     "CN=ops-alice".to_owned(),
                     format!(
-                        "SetTuningParams scrub_interval_h: {} -> {}",
+                        "SetTuningParams scrub_interval_h: {} -> {}: requested",
+                        d.scrub_interval_h,
+                        d.scrub_interval_h + 24
+                    )
+                ),
+                (
+                    "CN=ops-alice".to_owned(),
+                    format!(
+                        "SetTuningParams gc_interval_s: {} -> {}: applied",
+                        d.gc_interval_s,
+                        d.gc_interval_s + 60
+                    )
+                ),
+                (
+                    "CN=ops-alice".to_owned(),
+                    format!(
+                        "SetTuningParams scrub_interval_h: {} -> {}: applied",
                         d.scrub_interval_h,
                         d.scrub_interval_h + 24
                     )

@@ -8850,3 +8850,50 @@ check passed.
   and on a full `make` re-run. Not seen before in `specs/`. An openraft
   internal assertion is not a test-timing bug, so record a second
   occurrence before adding a retry.
+- **D29a-ii, tuning (2026-12-19, stacked on #429):**
+  - `SetTuningParams` validates first. It then commits one
+    `"SetTuningParams <name>: <old> -> <new>: requested"` per planned
+    change before `set`, and `"…: applied"` lines from the value `set`
+    replaced. A concurrent change shows there.
+  - A refused record fails the RPC with `UNAVAILABLE` and leaves the
+    parameters unchanged. Test:
+    `a_tuning_change_the_audit_log_cannot_record_is_not_made`. Mutant:
+    `D29a-ii-tuning.patch` (refusal ignored), which fails it.
+  - `I-A6.patch` had stopped applying. It was regenerated: all tuning
+    records are suppressed, and `set_tuning_params_audits_each_changed_parameter`
+    fails.
+- **Stale mutant found by sweeping every `storage_admin.rs` patch:**
+  `I-L15.patch` no longer applied on main; its context drifted. It was
+  regenerated with the same mutation (skip the control-plane
+  `RecordSplit` proposal), and it compiles. **Not re-run:** its killer is
+  the multi-node BDD scenario, and Tier 2 will exercise it.
+  The lemma gate checked only that a patch existed, not that it applied.
+- **D31a built (2026-12-19):** `lemma-obligations.py` now runs `git apply
+  --check` on each recorded `<lemma>.patch`. Negative test: main's stale
+  `I-N3.patch` fails the gate with "no longer applies"; the regenerated
+  one passes.
+  - The full sweep found four stale patches: I-L15, I-A6, I-CS1, I-N3.
+    All four were regenerated with the same mutation.
+  - **Re-run:**
+    - I-A6, killed by `set_tuning_params_audits_each_changed_parameter`;
+    - I-CS1, killed by `minority_min_acks_still_needs_a_voter_majority`.
+  - **Not re-run:** I-L15 and I-N3, whose killers are multi-node BDD
+    scenarios. Their recorded `killed` dates predate the regeneration.
+  - Gate result: 9 ENFORCED, 17 WIRED, 19 UNBUILT, unchanged.
+- **Keyserver flake, second occurrence (2026-12-19), partly diagnosed:**
+  - `node_client_fetches_the_current_key` timed out under `make`. The
+    harness added last time reported "pid … is gone; stderr:" with
+    nothing after it. The keyserver died; it was not slow.
+  - **Why stderr was empty (checked):** `kiseki-keyserver` logs through
+    `tracing_subscriber::fmt()`, which writes to **stdout**. The harness
+    sent stdout to `/dev/null`, so the binary's own "refusing to start" /
+    "stopped" error was discarded.
+  - **Change:** stdout and stderr now go to one file. `diagnose` also
+    reports the zombie's wait status (exit code or signal), from
+    `/proc/<pid>/stat` field 52.
+  - **Probe:** run with an invalid `KISEKI_PROFILE`, it reported "gone,
+    exit code 1" plus the keyserver's error line. The change was
+    reverted after the probe. The suite passes, 11/11.
+  - **Cause still unknown:** the leading guess is a `free_port` race (the
+    port is taken between `free_port` and the keyserver's bind). The next
+    occurrence will show it.
