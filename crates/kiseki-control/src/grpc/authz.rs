@@ -25,25 +25,6 @@ pub enum CallerRole {
     Unknown,
 }
 
-/// Methods that require cluster admin role.
-const ADMIN_ONLY_METHODS: &[&str] = &[
-    "set_maintenance_mode",
-    "register_peer",
-    "list_peers",
-    "set_retention_hold",
-    "release_retention_hold",
-    "set_compliance_tags",
-    "set_quota",
-    "list_flavors",
-    "match_flavor",
-];
-
-/// Check if a method name requires admin authorization.
-#[must_use]
-pub fn is_admin_only(method: &str) -> bool {
-    ADMIN_ONLY_METHODS.contains(&method)
-}
-
 /// The caller's role as the *server* established it, put in the request
 /// extensions by the server's interceptor (`kiseki-server`
 /// `control_tls_interceptor`: from the mTLS certificate, ADR-025's admin
@@ -51,6 +32,12 @@ pub fn is_admin_only(method: &str) -> bool {
 /// TLS). A client cannot set request extensions, only metadata.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AuthenticatedRole(pub CallerRole);
+
+/// The cluster admin's identity (`CN=<cn>`) as the server read it from the
+/// certificate, put in the request extensions beside [`AuthenticatedRole`].
+/// Absent without TLS, where there is no certificate to read.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AuthenticatedIdentity(pub String);
 
 /// The caller's role, read only from [`AuthenticatedRole`].
 ///
@@ -74,6 +61,18 @@ pub fn require_admin<T>(req: &Request<T>) -> Result<(), Status> {
         Err(Status::permission_denied(
             "this operation requires cluster admin role",
         ))
+    }
+}
+
+/// Require the cluster admin or any tenant, or return `PERMISSION_DENIED`:
+/// for tenant-admin reads that name no org (the flavor catalog,
+/// `api-contracts.md`).
+pub fn require_admin_or_any_tenant<T>(req: &Request<T>) -> Result<(), Status> {
+    match extract_role(req) {
+        CallerRole::ClusterAdmin | CallerRole::Tenant(_) => Ok(()),
+        _ => Err(Status::permission_denied(
+            "this operation requires cluster admin or a tenant certificate",
+        )),
     }
 }
 
@@ -115,14 +114,6 @@ fn names_tenant(org: &str, tenant: OrgId) -> bool {
 mod tests {
     use super::*;
     use tonic::metadata::MetadataValue;
-
-    #[test]
-    fn admin_only_methods_classified() {
-        assert!(is_admin_only("set_maintenance_mode"));
-        assert!(is_admin_only("register_peer"));
-        assert!(!is_admin_only("create_organization"));
-        assert!(!is_admin_only("create_project"));
-    }
 
     fn with_role(role: CallerRole) -> Request<()> {
         let mut req = Request::new(());

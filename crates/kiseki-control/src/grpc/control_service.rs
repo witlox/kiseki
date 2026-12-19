@@ -292,7 +292,15 @@ impl ControlService for ControlGrpc {
     ) -> Result<Response<pb::AccessRequestResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.RequestAccess");
         super::authz::require_admin(&request)?;
+        // The requester is the admin the certificate names, not what the
+        // client wrote. Without TLS (the development profile) there is no
+        // certificate, and the client's field is all there is.
+        let authenticated = request
+            .extensions()
+            .get::<super::authz::AuthenticatedIdentity>()
+            .map(|i| i.0.clone());
         let req = request.into_inner();
+        let requester = authenticated.unwrap_or_else(|| req.requester.clone());
         let id = uuid::Uuid::new_v4().to_string();
         let tenant_id = req
             .tenant_id
@@ -308,7 +316,7 @@ impl ControlService for ControlGrpc {
         };
         let access_req = iam::AccessRequest::new(
             &id,
-            &req.requester,
+            &requester,
             &tenant_id,
             scope,
             &scope_target,
@@ -477,7 +485,8 @@ impl ControlService for ControlGrpc {
         _request: Request<pb::ListFlavorsRequest>,
     ) -> Result<Response<pb::ListFlavorsResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.ListFlavors");
-        super::authz::require_admin(&_request)?;
+        // `api-contracts.md`: ListFlavors / MatchFlavor, Tenant Admin.
+        super::authz::require_admin_or_any_tenant(&_request)?;
         let flavors = flavor::default_flavors();
         let proto_flavors: Vec<pb::Flavor> = flavors
             .iter()
@@ -499,7 +508,7 @@ impl ControlService for ControlGrpc {
         request: Request<pb::MatchFlavorRequest>,
     ) -> Result<Response<pb::MatchFlavorResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.MatchFlavor");
-        super::authz::require_admin(&request)?;
+        super::authz::require_admin_or_any_tenant(&request)?;
         let req = request.into_inner();
         let available = flavor::default_flavors();
         let requested_proto = req.requested.unwrap_or_default();
@@ -795,5 +804,63 @@ mod role_tests {
         svc.approve_access(as_role(tenant, approve()))
             .await
             .expect("the tenant approves");
+    }
+
+    /// `api-contracts.md`: the flavor catalog is a Tenant Admin read. The
+    /// cluster admin may read it too. An SRE or unauthenticated caller may
+    /// not.
+    #[tokio::test]
+    async fn the_flavor_catalog_is_readable_by_tenants() {
+        let svc = ControlGrpc::new(Arc::new(TenantStore::new()));
+        let tenant = CallerRole::Tenant(OrgId(uuid::Uuid::from_u128(3)));
+        for (role, ok) in [
+            (tenant, true),
+            (CallerRole::ClusterAdmin, true),
+            (CallerRole::Sre, false),
+            (CallerRole::Unknown, false),
+        ] {
+            let r = svc
+                .list_flavors(as_role(role, pb::ListFlavorsRequest::default()))
+                .await;
+            assert_eq!(r.is_ok(), ok, "list_flavors as {role:?}");
+            let r = svc
+                .match_flavor(as_role(role, pb::MatchFlavorRequest::default()))
+                .await;
+            assert_eq!(!denied(r), ok, "match_flavor as {role:?}");
+        }
+    }
+
+    /// The access request's requester is the admin the certificate names;
+    /// a different name in the request body is ignored.
+    #[tokio::test]
+    async fn the_requester_is_the_certificate_identity() {
+        let svc = ControlGrpc::new(Arc::new(TenantStore::new()));
+        let mut req = as_role(
+            CallerRole::ClusterAdmin,
+            pb::AccessRequest {
+                requester: "someone-else".to_owned(),
+                tenant_id: Some(pb::OrgId {
+                    value: uuid::Uuid::from_u128(4).to_string(),
+                }),
+                ..Default::default()
+            },
+        );
+        req.extensions_mut()
+            .insert(super::super::authz::AuthenticatedIdentity(
+                "CN=alice".to_owned(),
+            ));
+        let id = svc
+            .request_access(req)
+            .await
+            .expect("admin asks")
+            .into_inner()
+            .request_id;
+        let recorded = svc
+            .access_requests
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|r| r.requester_id.clone());
+        assert_eq!(recorded.as_deref(), Some("CN=alice"));
     }
 }

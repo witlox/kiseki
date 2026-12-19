@@ -8060,3 +8060,24 @@ passed.
   `gateway_put_serializes_on_the_journal_mutex` (already in the slow
   tier, failed #402's Tier 2 once) and kiseki-log's
   `membership_add_refused_once_delta_log_pruned`.
+
+**Merged (2026-12-19):** PR #410 (timing flakes). Every required check
+passed.
+
+### ControlService: requester from the certificate; flavors for tenants (2026-12-19)
+
+Two of the D26a-ii follow-ups.
+- **`request_access` requester.** It is now the admin identity
+  (`CN=<cn>`) that the server read from the certificate, carried in a new
+  `authz::AuthenticatedIdentity` request extension. Before, it was the
+  client's `requester` field.
+  - Without TLS there is no certificate, so the client's field is kept.
+  - Test: `the_requester_is_the_certificate_identity`. Mutant, recording
+    the client's field: the test fails. Killed.
+- **`ListFlavors` and `MatchFlavor`** were cluster-admin-only. Now the
+  cluster admin or any tenant may call them, as `api-contracts.md` lists
+  Tenant Admin, and specs win. An SRE or an unknown caller is refused.
+  Test: `the_flavor_catalog_is_readable_by_tenants`.
+- **Removed:** `authz::ADMIN_ONLY_METHODS` and `is_admin_only`. No
+  production code read them, and since #407 the list misdescribed the
+  rules: it still marked `create_organization` as not admin-only.
