@@ -8937,3 +8937,23 @@ check passed.
     - admin audit-query access records;
     - AuthFailure (the adversary's DoS question is open);
     - the security-downgrade record.
+- **D29a-ii, native leases (2026-12-19):**
+  - `acquire_lease` and `release_lease` commit `"AcquireLease requested…"`
+    or `"ReleaseLease requested: lease X"` before touching the lease
+    table, and fail `UNAVAILABLE` if the log refuses.
+  - They then record every outcome:
+    - granted;
+    - refused: held;
+    - refused: node draining;
+    - released;
+    - refused: not found;
+    - refused: not held by the caller.
+    Before this, only grants and releases were recorded, after the fact.
+  - The record volume per lease call is now 2, up from 0–1. The audit
+    group's capacity for that is part of D29a-iv / D30c.
+  - Test: `a_lease_the_audit_log_cannot_record_is_not_granted`. The inode
+    stays free: a later unaudited acquire is granted. Mutant:
+    `D29a-ii-lease.patch` (refusal ignored), which fails it.
+  - `I-NG23.patch` was regenerated (record dropped) and re-run. It is
+    killed by `lease_grant_and_release_are_audited`, whose expected trail
+    is now 8 lines.

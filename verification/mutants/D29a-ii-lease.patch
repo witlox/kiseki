@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -179,7 +179,7 @@
+         audit
+             .append_committed(Self::lease_event(tenant, principal, description))
+             .await
+-            .map_err(|e| Status::unavailable(format!("audit log: {e}; lease not changed")))
++            .or_else(|_| Ok::<(), Status>(())) // MUTANT (D29a-ii): a refused lease record is ignored.
+     }
+ 
+     /// The outcome record after the lease table changed. A failure is

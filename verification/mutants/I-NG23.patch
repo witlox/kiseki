@@ -1,16 +1,16 @@
 diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
 --- a/crates/kiseki-gateway/src/native/server.rs
 +++ b/crates/kiseki-gateway/src/native/server.rs
-@@ -162,6 +162,12 @@
+@@ -176,6 +176,12 @@
          let Some(audit) = self.audit.as_ref() else {
-             return;
+             return Ok(());
          };
 +        // MUTANT (I-NG23): the record is dropped.
 +        #[allow(unreachable_code)]
 +        if true {
 +            let _ = (tenant, principal, &description, audit);
-+            return;
++            return Ok(());
 +        }
-         audit.append(kiseki_audit::event::AuditEvent {
-             sequence: kiseki_common::ids::SequenceNumber(0),
-             timestamp: kiseki_common::time::DeltaTimestamp {
+         audit
+             .append_committed(Self::lease_event(tenant, principal, description))
+             .await
