@@ -1091,6 +1091,12 @@ pub async fn run_main(
         // D28e: the fence opens only once this node has applied everything
         // the current leader committed, and closes when it stops being so.
         ctrl_store.spawn_reclaim_fence_watch(Arc::clone(&reclaim_fence));
+        // ADR-035, D28k exit: an Evicted node serves no traffic.
+        crate::drain_driver::spawn_self_eviction_watch(
+            cfg.node_id,
+            Arc::clone(&ctrl_store),
+            &store_arc.raft_runtime_handle(),
+        );
         tracing::info!(
             node_id = cfg.node_id,
             peers = cfg.raft_peers.len(),

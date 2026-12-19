@@ -489,6 +489,37 @@ pub(crate) fn spawn_evictor(
     });
 }
 
+/// ADR-035: an Evicted node serves no traffic. Every node watches the
+/// replicated control state for its own id among the evicted nodes and, on
+/// seeing it, exits the process with status 0. The eviction is a committed
+/// control-plane entry, durable on this node's own log, so a restarted
+/// evicted node replays it and exits again before its front doors serve
+/// for long (D28k exit, as the 2026-12-18 architect pass recommended).
+/// Status 0: eviction is the intended end of a node, so a supervisor set
+/// to restart on failure leaves it down.
+pub(crate) fn spawn_self_eviction_watch(
+    node_id: u64,
+    control: Arc<crate::cluster_control::OpenRaftControlStore>,
+    handle: &tokio::runtime::Handle,
+) {
+    let me = kiseki_common::ids::NodeId(node_id);
+    handle.spawn(async move {
+        loop {
+            if control.state().evicted_nodes().await.contains(&me) {
+                tracing::warn!(
+                    node = node_id,
+                    "this node is Evicted (ADR-035): it serves no traffic; exiting"
+                );
+                std::process::exit(0);
+            }
+            tokio::time::sleep(SELF_EVICTION_TICK).await;
+        }
+    });
+}
+
+/// How often a node checks whether it has been evicted.
+const SELF_EVICTION_TICK: std::time::Duration = std::time::Duration::from_millis(500);
+
 #[cfg(test)]
 mod tests {
     use super::*;

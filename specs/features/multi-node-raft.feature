@@ -692,6 +692,7 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     Then node-2 holds no slot in any shard of the namespace, which keep 3 voters each, seen from node-1
     And each object reads back identically from node-3
     And node-1's admin HTTP API reports node-2 Evicted
+    And node-2's server process exits on its own
     And every chunk of the objects has all 6 fragments on nodes other than node-2
     And the audit log records node-2 going Active to Draining to Evicted (I-N6)
     And no lifecycle audit record names the claimed operator "ops" as its actor

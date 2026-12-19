@@ -72,8 +72,28 @@ impl NodeHandle {
     }
 }
 
+impl NodeHandle {
+    /// Whether the process has exited, without reaping it: its `/proc`
+    /// entry is gone or a zombie.
+    pub fn has_exited(&self) -> bool {
+        match std::fs::read_to_string(format!("/proc/{}/stat", self.process.id())) {
+            Err(_) => true,
+            // "pid (comm) S ..." — the state follows the last ')'.
+            Ok(stat) => stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .is_some_and(|state| state == "Z" || state == "X"),
+        }
+    }
+}
+
 impl Drop for NodeHandle {
     fn drop(&mut self) {
+        // A node that already exited (an evicted one, ADR-035) is reaped;
+        // signalling its pid could reach an unrelated process.
+        if matches!(self.process.try_wait(), Ok(Some(_))) {
+            return;
+        }
         // SIGTERM first so libc flushes stdio buffers — without this,
         // any tracing/log output buffered in the child is lost on
         // SIGKILL, which makes post-mortem debugging impossible when
@@ -509,6 +529,20 @@ impl ClusterHarness {
         self.nodes
             .get(&id)
             .unwrap_or_else(|| panic!("unknown node {id} (have {:?})", self.nodes.keys()))
+    }
+
+    /// Nodes whose process is still running. An evicted node exits
+    /// (ADR-035), so cluster-wide reads skip it.
+    pub fn running_nodes(&self) -> impl Iterator<Item = &NodeHandle> {
+        self.nodes.values().filter(|n| !n.has_exited())
+    }
+
+    /// Borrow a node mutably, to check whether its process has exited.
+    pub fn node_mut(&mut self, id: u64) -> &mut NodeHandle {
+        let known: Vec<u64> = self.nodes.keys().copied().collect();
+        self.nodes
+            .get_mut(&id)
+            .unwrap_or_else(|| panic!("unknown node {id} (have {known:?})"))
     }
 
     pub fn nodes(&self) -> impl Iterator<Item = &NodeHandle> {
