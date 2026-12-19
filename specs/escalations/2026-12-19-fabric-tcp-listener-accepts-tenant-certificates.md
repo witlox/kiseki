@@ -63,10 +63,10 @@ spec gap open (analyst).
   accepts only fabric-role peers. I-Auth1 and I-K13 describe tenant
   mTLS on the data fabric; the node-to-node rule exists only in the
   chunk-cluster design (D-1). A falsifiable invariant is owed.
-- **The fabric checks disagree:** `verify_fabric_san` matches by prefix
-  and accepts `spiffe://cluster/fabric/a/b`, while
-  `roles::cluster_role_id` requires exactly two segments. The
-  interceptor should use `cluster_role_id`.
+- ~~**The fabric checks disagree.**~~ Fixed (branch
+  `fix/fabric-san-exact`, 2026-12-19). `verify_fabric_san` now delegates
+  to `roles::cluster_role_id`. Test: `only_an_exact_fabric_uri_is_a_fabric_identity`.
+  Mutant: `fabric-san-exact.patch`, which restores the prefix match.
 - **Node identity is not bound to cert identity:** neither the Raft
   listener nor the fabric checks tie the certificate's node id to the
   Raft member id. A drained or evicted node whose certificate is not

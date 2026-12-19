@@ -8744,3 +8744,18 @@ check passed.
     server. Test and mutant are recorded there. Still owed: a call
     timeout in the TCP-framed client, and the TLS compose cluster, which
     was not run.
+- **Fabric SAN check made exact (2026-12-19):** `verify_fabric_san`, used
+  by the gRPC fabric interceptor and the storage-admin node checks, now
+  delegates to `roles::cluster_role_id`, the Raft listener's rule. The
+  prefix match accepted `spiffe://cluster/fabric/a/b`. Its test and
+  mutant are recorded in the fabric escalation.
+- **Flake fixed in `events_behind_a_purged_snapshot_survive_a_restart`
+  (#425's test, 2026-12-19):**
+  - Under a loaded `make`, the in-process reopen returned `Unavailable`.
+    The first store's log was still releasing its files. It passed 5/5
+    in isolation. The test now retries the reopen for up to 30 s.
+  - `OpenRaftAuditStore::open` logs the underlying error instead of
+    discarding it.
+  - The D29a-i mutant still fails, through the reopen: with the log
+    purged and no snapshot on disk, openraft cannot start. Its patch was
+    regenerated.
