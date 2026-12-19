@@ -483,29 +483,71 @@ pub(crate) fn spawn_evictor(
                         }
                     }
                 };
-                if let Err(e) = control.submit(cmd).await {
-                    tracing::warn!(node = node.0, error = %e, "drain lifecycle proposal failed");
-                    continue;
-                }
-                // I-N6: only a committed transition is recorded.
                 let description = match action {
-                    EvictorAction::Evict => {
-                        tracing::info!(node = node.0, "drained node evicted (ADR-035 phase 3)");
-                        format!(
-                            "node {}: Draining -> Evicted (no shard or chunk holds it)",
-                            node.0
-                        )
-                    }
+                    EvictorAction::Evict => format!(
+                        "node {}: Draining -> Evicted (no shard or chunk holds it)",
+                        node.0
+                    ),
                     _ => format!(
                         "node {}: Draining -> Active (drain aborted: not complete within {}s)",
                         node.0,
                         timeout.as_secs()
                     ),
                 };
-                audit.append(node_lifecycle_event(m.id, "control-plane", description));
+                let applied = recorded_transition(audit.as_ref(), m.id, &description, async {
+                    control
+                        .submit(cmd)
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+                if applied && matches!(action, EvictorAction::Evict) {
+                    tracing::info!(node = node.0, "drained node evicted (ADR-035 phase 3)");
+                }
             }
         }
     });
+}
+
+/// I-N6 under route (a) (`theorem.md` §4 (A); D29d(d), 2026-12-19): commit
+/// `"<description>: requested"`, then propose, then record the outcome.
+/// If the request record is refused, nothing is proposed and the next tick
+/// tries again. Returns whether the proposal committed.
+async fn recorded_transition<Fut>(
+    audit: &(dyn kiseki_audit::AuditOps + Send + Sync),
+    recorder: u64,
+    description: &str,
+    propose: Fut,
+) -> bool
+where
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    if let Err(e) = audit
+        .append_committed(node_lifecycle_event(
+            recorder,
+            "control-plane",
+            format!("{description}: requested"),
+        ))
+        .await
+    {
+        tracing::warn!(error = %e, "{description}: audit log refused the record; not proposed");
+        return false;
+    }
+    let (applied, outcome) = match propose.await {
+        Ok(()) => (true, format!("{description}: applied")),
+        Err(e) => {
+            tracing::warn!(error = %e, "drain lifecycle proposal failed");
+            (false, format!("{description}: refused: {e}"))
+        }
+    };
+    if let Err(e) = audit
+        .append_committed(node_lifecycle_event(recorder, "control-plane", outcome))
+        .await
+    {
+        tracing::warn!(error = %e, "audit: lifecycle outcome record failed");
+    }
+    applied
 }
 
 /// ADR-035: an Evicted node serves no traffic. Every node watches the
@@ -711,5 +753,87 @@ mod tests {
         let mut v = view(1, &[1, 2, 3], &[4], &[(4, 10)]);
         v.leader = Some(3);
         assert_eq!(plan(&v, &set(&[2]), 3), DrainStep::Idle);
+    }
+
+    /// An audit store that refuses every committed append.
+    struct RefusingAudit;
+    impl kiseki_audit::AuditOps for RefusingAudit {
+        fn append(&self, _e: kiseki_audit::event::AuditEvent) {}
+        fn query(
+            &self,
+            _q: &kiseki_audit::store::AuditQuery,
+        ) -> Vec<kiseki_audit::event::AuditEvent> {
+            Vec::new()
+        }
+        fn tip(&self, _t: Option<kiseki_common::ids::OrgId>) -> kiseki_common::ids::SequenceNumber {
+            kiseki_common::ids::SequenceNumber(0)
+        }
+        fn total_events(&self) -> usize {
+            0
+        }
+        fn tenant_export(
+            &self,
+            _t: kiseki_common::ids::OrgId,
+        ) -> Vec<kiseki_audit::event::AuditEvent> {
+            Vec::new()
+        }
+        fn append_committed<'a>(
+            &'a self,
+            _e: kiseki_audit::event::AuditEvent,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), kiseki_audit::error::AuditError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(std::future::ready(Err(
+                kiseki_audit::error::AuditError::Unavailable,
+            )))
+        }
+    }
+
+    /// D29d(d), route (a), for I-N6: an eviction or abort the audit log
+    /// cannot record is not proposed; with a working log it is recorded
+    /// before and after.
+    #[tokio::test]
+    async fn a_lifecycle_transition_the_audit_log_cannot_record_is_not_proposed() {
+        let proposed = std::sync::atomic::AtomicBool::new(false);
+        let propose = || async {
+            proposed.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        };
+        let desc = "node 5: Draining -> Evicted (no shard or chunk holds it)";
+        assert!(!recorded_transition(&RefusingAudit, 1, desc, propose()).await);
+        assert!(
+            !proposed.load(std::sync::atomic::Ordering::SeqCst),
+            "an unrecorded eviction was proposed"
+        );
+
+        let log = kiseki_audit::store::AuditLog::new();
+        assert!(recorded_transition(&log, 1, desc, propose()).await);
+        assert!(proposed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!recorded_transition(&log, 1, desc, async { Err("not leader".to_owned()) }).await);
+        let descs: Vec<String> = kiseki_audit::AuditOps::query(
+            &log,
+            &kiseki_audit::store::AuditQuery {
+                tenant_id: None,
+                from: kiseki_common::ids::SequenceNumber(0),
+                limit: 10,
+                event_type: None,
+            },
+        )
+        .into_iter()
+        .map(|e| e.description)
+        .collect();
+        assert_eq!(
+            descs,
+            vec![
+                format!("{desc}: requested"),
+                format!("{desc}: applied"),
+                format!("{desc}: requested"),
+                format!("{desc}: refused: not leader"),
+            ]
+        );
     }
 }

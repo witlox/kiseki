@@ -8914,3 +8914,26 @@ check passed.
     `"Draining -> Evicted"` and the abort records in `drain_driver.rs`
     are emitted by a background task after the effect. Their route (a)
     form (record, then propose the eviction) is the next slice.
+- **D29a-ii, evictor (2026-12-19):**
+  - `spawn_evictor` runs each eviction or abort through
+    `recorded_transition`:
+    1. `"<transition>: requested"` is committed first. If the audit log
+       refuses it, nothing is proposed and the next tick retries.
+    2. The control-plane proposal runs.
+    3. `"…: applied"` or `"…: refused: <err>"` is appended.
+  - Before this, only committed transitions were recorded, and only
+    after the effect. Failed proposals are now recorded as refused
+    attempts. Under a persistent failure, the leader writes a pair every
+    `DRAIN_TICK`; the audit noise is accepted for now.
+  - Test: `a_lifecycle_transition_the_audit_log_cannot_record_is_not_proposed`,
+    on the helper. Mutant: `D29a-ii-evict.patch` (refusal ignored), which
+    fails it.
+  - `I-N6.patch` no longer applied and was regenerated with the same
+    meaning: the transition is proposed and recorded nowhere. **Not
+    re-run:** its killer is the I-N6 BDD scenario.
+  - **Left in D29a-ii:**
+    - native lease grant and release;
+    - key rotation;
+    - admin audit-query access records;
+    - AuthFailure (the adversary's DoS question is open);
+    - the security-downgrade record.
