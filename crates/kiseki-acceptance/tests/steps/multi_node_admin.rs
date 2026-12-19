@@ -568,7 +568,7 @@ async fn assert_lifecycle_audited(w: &KisekiWorld, want: &[String]) {
         let mut descs: Vec<String> = Vec::new();
         {
             let guard = cluster(w);
-            for n in guard.nodes() {
+            for n in guard.running_nodes() {
                 for e in audit_events_on_node(n).await {
                     if let Some(d) = e.get("description").and_then(serde_json::Value::as_str) {
                         descs.push(d.to_owned());
@@ -600,7 +600,7 @@ async fn assert_lifecycle_audited(w: &KisekiWorld, want: &[String]) {
 #[then(regex = r#"^no lifecycle audit record names the claimed operator "([^"]+)" as its actor$"#)]
 async fn then_claimed_operator_not_actor(w: &mut KisekiWorld, claimed: String) {
     let guard = cluster(w);
-    for n in guard.nodes() {
+    for n in guard.running_nodes() {
         for e in audit_events_on_node(n).await {
             let desc = e
                 .get("description")
@@ -2710,4 +2710,30 @@ async fn nodes_holding_chunks_by_id(w: &KisekiWorld) -> (Vec<String>, Vec<u64>) 
         }
     }
     (chunks, holders)
+}
+
+/// ADR-035: an Evicted node serves no traffic. The node sees its own
+/// eviction in the replicated control state and its process exits.
+#[then(regex = r"^node-(\d+)'s server process exits on its own$")]
+async fn then_evicted_node_exits(w: &mut KisekiWorld, node_id: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let status = {
+            let guard = crate::steps::multi_node::cluster_mut(w);
+            guard.node_mut(node_id).process.try_wait()
+        };
+        match status {
+            Ok(Some(st)) => {
+                assert!(st.success(), "node-{node_id} exited with {st}, not cleanly");
+                return;
+            }
+            Ok(None) => {}
+            Err(e) => panic!("node-{node_id} liveness probe failed: {e}"),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "node-{node_id} still running 30s after its eviction"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
 }

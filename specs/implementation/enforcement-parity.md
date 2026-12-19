@@ -7995,3 +7995,44 @@ check passed.
   - the canonical SAN gives that tenant.
 - `kiseki-transport` tests pass. `cargo check --features cxi,verbs`
   passes.
+
+**Merged (2026-12-19):** PR #408, `cda0d25b`. Every required check
+passed.
+
+### D28k exit: an evicted node exits (2026-12-19)
+
+- **Rule:** ADR-035's table says an Evicted node serves no traffic. The
+  2026-12-18 architect pass recommended that the node exit once its
+  eviction is durable, and that boot check for it. The owner accepted the
+  reviewed drain items.
+- **Built:** `drain_driver::spawn_self_eviction_watch`, started in
+  `runtime.rs` right after the control-plane store comes up.
+  - Every 500 ms it checks whether this node's id is in the replicated
+    `evicted_nodes`. If so, it logs at warn and calls
+    `std::process::exit(0)`.
+  - The eviction is a committed control-plane entry in the node's own
+    log. A restarted evicted node replays it and exits again, so the same
+    watch is the boot check.
+  - Status 0 because eviction is the intended end of a node: a supervisor
+    set to restart on failure leaves it down.
+- **Test:** the #342 drain scenario gains "node-2's server process exits
+  on its own".
+  - It passed 2 of 2 runs. All 19 drain-related scenarios pass
+    (167 steps).
+  - Mutant, watcher not spawned: the scenario fails with "node-2 still
+    running 30s after its eviction". Killed.
+- **Harness changes:**
+  - `NodeHandle::has_exited` reads `/proc/<pid>/stat` and does not reap.
+  - `ClusterHarness::running_nodes` and `node_mut` are new.
+  - `Drop` no longer signals a pid it has already reaped.
+  - The audit-reading steps skip exited nodes.
+- **Not covered:**
+  - The restart path, where a restarted evicted node exits at boot. It is
+    argued from log replay, not run.
+  - Front doors may answer in the window between boot and replay. A
+    restarted evicted node is an operator error, so this window is
+    accepted, not closed.
+  - If the drained node leads the control plane when it is evicted, it
+    records the I-N6 Evicted event itself and then exits. Whether that
+    record survives depends on audit replication, which is not checked
+    here.
