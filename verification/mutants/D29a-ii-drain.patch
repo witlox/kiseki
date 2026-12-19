@@ -1,0 +1,21 @@
+diff --git a/crates/kiseki-server/src/web/admin_extra.rs b/crates/kiseki-server/src/web/admin_extra.rs
+--- a/crates/kiseki-server/src/web/admin_extra.rs
++++ b/crates/kiseki-server/src/web/admin_extra.rs
+@@ -3469,13 +3469,15 @@
+     let Some(audit) = state.audit.as_ref() else {
+         return Ok(());
+     };
+-    audit
++    // MUTANT (D29a-ii): a refused lifecycle record is ignored.
++    let _ = audit
+         .append_committed(crate::drain_driver::node_lifecycle_event(
+             state.node_info.node_id,
+             actor,
+             description.to_owned(),
+         ))
+-        .await
++        .await;
++    Ok(())
+ }
+ 
+ /// The outcome record after the effect. Its failure is logged, not
