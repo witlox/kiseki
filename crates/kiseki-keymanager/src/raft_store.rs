@@ -121,6 +121,13 @@ pub enum KeyCommand {
         /// Leader's clock, ms since the epoch.
         at_ms: u64,
     },
+    /// System key group: the key group's deployment profile (owner
+    /// decision 2026-12-19: the profile is per cluster; D26c-ii). The
+    /// first record stands.
+    SetGroupProfile {
+        /// `production`, `test` or `dev`.
+        profile: String,
+    },
 }
 
 // I-K8: Display never prints key material.
@@ -147,6 +154,7 @@ impl std::fmt::Display for KeyCommand {
                 write!(f, "RespondTenantShred({id}, {response:?})")
             }
             Self::ExecuteTenantShred { id, .. } => write!(f, "ExecuteTenantShred({id})"),
+            Self::SetGroupProfile { profile } => write!(f, "SetGroupProfile({profile})"),
         }
     }
 }
@@ -233,7 +241,8 @@ impl StateMachine {
             | KeyCommand::ProposeTenantShred { .. }
             | KeyCommand::ApproveTenantShred { .. }
             | KeyCommand::RespondTenantShred { .. }
-            | KeyCommand::ExecuteTenantShred { .. } => {}
+            | KeyCommand::ExecuteTenantShred { .. }
+            | KeyCommand::SetGroupProfile { .. } => {}
         }
     }
 }

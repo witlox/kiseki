@@ -8396,3 +8396,21 @@ check passed.
   - Whether a storage cluster may use a key group whose profile differs
     is not yet decided. Recommended: no; nodes compare at their first
     key fetch.
+- **Built (2026-12-19), D26c-ii:**
+  - The system key group records its first leader's profile
+    (`KeyCommand::SetGroupProfile`, first record stands, carried in
+    snapshots). `OpenRaftKeyStore::agree_group_profile` runs before the
+    keyserver serves; a member whose own profile differs refuses to start.
+  - The second half was decided here under the owner's "the profile is
+    for the whole cluster": keyservers count as part of the cluster.
+    `CurrentEpochResponse.profile` (proto field 3) reports the group's
+    profile. A storage node whose profile differs exits at key
+    acquisition (`master_key::keygroup_profile_verdict`). An empty report,
+    from an older keyserver, is accepted.
+  - Tests: `keyserver_refuses_to_serve_a_key_group_of_another_profile`
+    (binary; it also asserts the reported profile) and
+    `a_node_refuses_a_key_group_of_another_profile` (unit).
+  - Mutants, both killed: a mismatch accepted; the profile not reported.
+  - **Not covered end to end:** a storage node actually exiting against a
+    key group of another profile. Only the verdict is tested, and the
+    call site is one line.

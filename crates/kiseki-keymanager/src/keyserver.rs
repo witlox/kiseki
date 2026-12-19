@@ -339,6 +339,14 @@ pub async fn run(
         );
     }
     let (store, tenants, raft_listener) = start_groups(&config, identity.as_ref(), tls).await?;
+    // D26c-ii: the profile is per key group; a member whose own differs
+    // from the recorded one does not serve.
+    if let Err(e) = store.agree_group_profile(config.profile).await {
+        if let Some(h) = raft_listener {
+            h.abort();
+        }
+        return Err(KeyserverError::Config(e));
+    }
     let store = Arc::new(store);
     let tenants = Arc::new(tenants);
     tracing::info!(grpc = %config.grpc_addr, "keyserver: holding the current epoch; serving");
@@ -347,9 +355,9 @@ pub async fn run(
         .await
         .map_err(|e| KeyserverError::Serve(format!("bind {}: {e}", config.grpc_addr)))?;
     let result = Server::builder()
-        .add_service(KeyManagerServiceServer::new(KeyManagerGrpc::delivering(
-            Arc::clone(&store),
-        )))
+        .add_service(KeyManagerServiceServer::new(
+            KeyManagerGrpc::delivering(Arc::clone(&store)).with_profile(config.profile.name()),
+        ))
         .add_service(TenantKeyStoreServiceServer::new(
             TenantKeyStoreGrpc::new(Arc::clone(&tenants)).with_shred_window(config.shred_window),
         ))

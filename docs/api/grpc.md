@@ -62,7 +62,7 @@ Split and merge are exposed through `StorageAdminService`
 | RPC | Description (from `key.proto`) |
 |---|---|
 | `FetchMasterKey` | Fetch the master key for an epoch. Called at server startup and on rotation. |
-| `CurrentEpoch` | Current epoch. |
+| `CurrentEpoch` | Current epoch, retained epochs, and the key group's deployment profile (D26c-ii; empty if not reported). |
 | `RotateSystemKey` | Rotate the system key; creates a new epoch. |
 | `Health` | Health check. |
 

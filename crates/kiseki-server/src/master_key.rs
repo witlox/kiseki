@@ -141,6 +141,14 @@ async fn try_once(source: &MasterKeySource) -> Result<Option<MasterKeyRing>, Str
     match source {
         MasterKeySource::Keyserver(cfg) => {
             let update = fetch_master_key_epochs(cfg, &[]).await?;
+            // D26c-ii: the profile is per cluster, keyservers included. A
+            // node does not run against a key group of another profile.
+            let own = kiseki_common::profile::Profile::from_env()
+                .unwrap_or(kiseki_common::profile::Profile::Production);
+            if let Err(why) = keygroup_profile_verdict(&update.profile, own) {
+                tracing::error!("{why}; exiting");
+                std::process::exit(1);
+            }
             advance(None, update).map(Some)
         }
         MasterKeySource::DevInsecure => Ok(Some(MasterKeyRing::single(SystemMasterKey::new(
@@ -149,6 +157,26 @@ async fn try_once(source: &MasterKeySource) -> Result<Option<MasterKeyRing>, Str
         )))),
         MasterKeySource::Unconfigured(_) => Ok(None),
     }
+}
+
+/// D26c-ii: whether a node of profile `own` may use a key group that
+/// reported `reported`. An empty report (a keyserver that predates the
+/// field) is accepted.
+///
+/// # Errors
+/// The key group reported another profile.
+pub fn keygroup_profile_verdict(
+    reported: &str,
+    own: kiseki_common::profile::Profile,
+) -> Result<(), String> {
+    if reported.is_empty() || reported == own.name() {
+        return Ok(());
+    }
+    Err(format!(
+        "this node runs KISEKI_PROFILE={} but its key group's profile is {reported}; the \
+         profile is per cluster, keyservers included (D26c-ii)",
+        own.name()
+    ))
 }
 
 /// The ring after the keyserver reported `update`: `held` plus the keys
@@ -165,6 +193,7 @@ pub fn advance(
         current,
         retained,
         fetched,
+        ..
     } = update;
     let mut ring = held.cloned();
     for k in fetched {
@@ -344,12 +373,24 @@ pub fn ephemeral_boot_key() -> SystemMasterKey {
 mod tests {
     use super::*;
 
+    /// D26c-ii: a node runs only against a key group of its own profile;
+    /// a keyserver that reports none is accepted.
+    #[test]
+    fn a_node_refuses_a_key_group_of_another_profile() {
+        use kiseki_common::profile::Profile;
+        assert!(keygroup_profile_verdict("test", Profile::Test).is_ok());
+        assert!(keygroup_profile_verdict("", Profile::Production).is_ok());
+        assert!(keygroup_profile_verdict("dev", Profile::Production).is_err());
+        assert!(keygroup_profile_verdict("production", Profile::Test).is_err());
+    }
+
     fn k(e: u64) -> SystemMasterKey {
         SystemMasterKey::new([u8::try_from(e).unwrap_or(0); 32], KeyEpoch(e))
     }
 
     fn update(current: u64, retained: &[u64], fetched: &[u64]) -> MasterKeyEpochs {
         MasterKeyEpochs {
+            profile: String::new(),
             current: KeyEpoch(current),
             retained: retained.iter().map(|e| KeyEpoch(*e)).collect(),
             fetched: fetched.iter().map(|e| k(*e)).collect(),

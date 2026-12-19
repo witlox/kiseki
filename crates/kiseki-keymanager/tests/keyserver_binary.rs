@@ -366,6 +366,45 @@ fn keyserver_refuses_a_short_shred_window_under_production() {
     exits_nonzero(ks, "with a 3 s window under the production profile");
 }
 
+/// D26c-ii (owner decision, 2026-12-19: the profile is per cluster): a key
+/// group records its first leader's profile, and a member restarted under
+/// another profile does not serve.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keyserver_refuses_to_serve_a_key_group_of_another_profile() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let ca = test_ca("kiseki test cluster CA");
+    let (cert, key) = member_cert(&ca, "ks-1");
+    let env = tls_env(dir.path(), &ca, &cert, &key);
+    let data = dir.path().join("data");
+    {
+        let port = free_port();
+        let _ks = spawn(&data, port, &env);
+        let _ = node_client(&ca, port).await;
+    }
+    // The same member, its group recorded as `test`, restarted as
+    // production (default 24 h window, so only the profile differs).
+    let mut prod = env.clone();
+    prod.push(("KISEKI_PROFILE".into(), "production".into()));
+    let ks = spawn(&data, free_port(), &prod);
+    exits_nonzero(ks, "under production in a key group recorded as test");
+    // Under its group's profile it serves again, and tells storage nodes
+    // the group's profile so they can refuse a key group of another.
+    let port = free_port();
+    let _ks = spawn(&data, port, &env);
+    let mut node = node_client(&ca, port).await;
+    let reported = node
+        .current_epoch(CurrentEpochRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .profile;
+    assert_eq!(
+        reported, "test",
+        "CurrentEpoch does not report the key group's profile"
+    );
+}
+
 #[test]
 fn keyserver_refuses_a_certificate_without_the_keyserver_role() {
     let dir = tempfile::tempdir().unwrap();

@@ -101,6 +101,9 @@ message CurrentEpochRequest {}
 message CurrentEpochResponse {
   KeyEpoch current = 1;
   repeated KeyEpoch retained = 2; // old epochs still valid during rotation
+  // D26c-ii: the key group's deployment profile (production, test, dev).
+  // Empty from a keyserver that does not report one.
+  string profile = 3;
 }
 
 message RotateSystemKeyRequest {
