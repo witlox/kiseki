@@ -8957,3 +8957,53 @@ check passed.
   - `I-NG23.patch` was regenerated (record dropped) and re-run. It is
     killed by `lease_grant_and_release_are_audited`, whose expected trail
     is now 8 lines.
+- **Adversary review of AuthFailure and the D29a-ii slices
+  (2026-12-19):**
+  - **The SAN-interceptor AuthFailure is not immediate class; D29d's
+    verdict on it is withdrawn.**
+    - The closed E_sec table (`theorem.md:337-350`) has no
+      authentication-failure row. The refusal happens before any tenant
+      is known, so it is no `Event` in the model.
+    - The connection is already refused, so there is no effect to
+      withhold.
+    - The sink is synchronous inside a synchronous tonic interceptor, so
+      it cannot await `append_committed`.
+    - Only a valid Cluster-CA certificate without a tenant SAN reaches
+      it. A certificate-less attacker fails the handshake first.
+    - Owed **D13b** (analyst): list SAN-interceptor refusals under
+      "Outside E_sec". Implement them as a rate-limited metric plus
+      sampled, best-effort records.
+  - **HIGH-MEDIUM, fixed here:** a tenant-A certificate sending a
+    tenant-B payload was refused by `enforce_san_payload_tenant_match`
+    with **no record**. That is the tenant-bearing `.policy` event the
+    `bridge_I_A7_policy` bridge models, so cross-tenant probes were
+    invisible.
+    - All 15 call sites now go through `ServerImpl::enforce_tenant`,
+      which commits an `AuthFailure` naming the certificate's SAN on the
+      system shard. A failed append is logged, and the request is refused
+      either way.
+    - Test: `a_cross_tenant_request_is_recorded`. Mutant:
+      `I-NG7-cross-tenant.patch` (no record), which fails it.
+    - Owed **D31b**: the probed tenant's own trail.
+    - I-NG7 stays UNBUILT (D30c).
+  - **Open findings:**
+    - **MEDIUM:** an authenticated tenant can force two awaited records
+      per lease call, refusals included, with no rate limit. Once the
+      store is replicated, that is a cross-tenant latency lever on the
+      one shared group (D29d-c, D29a-iv).
+    - **LOW-MEDIUM:** `api_drain_cancel` does not check that `node_id`
+      exists, and the body's `admin` claim has no length limit.
+    - **LOW:** `drain_capacity_refusal` uses fire-and-forget `append`.
+    - **LOW:** the evictor writes a requested/refused pair every tick
+      while its proposal fails.
+    - **LOW:** `peer_principal` is always `None` in the interceptor's
+      AuthFailure.
+    - **CHECKED:** the TCP-framed listener's SAN refusal audits nothing,
+      so the two bindings disagree on I-NG7.
+    - **Nit:** an orphan I-A6 doc line sits above
+      `audit_pool_modification`.
+  - **Confirmed sound:** no refusal path in `audited`, `record_before`,
+    `recorded_transition` or `audit_lease` performs the effect, and no
+    tenant data reaches the system shard.
+  - `D29a-ii-lease.patch` was regenerated after this edit shifted its
+    context, and re-run (killed).

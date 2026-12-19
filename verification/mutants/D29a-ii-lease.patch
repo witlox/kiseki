@@ -9,4 +9,4 @@ diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/
 +            .or_else(|_| Ok::<(), Status>(())) // MUTANT (D29a-ii): a refused lease record is ignored.
      }
  
-     /// The outcome record after the lease table changed. A failure is
+     /// I-NG7 / I-T1: a certificate whose tenant differs from the payload's
