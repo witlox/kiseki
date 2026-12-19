@@ -105,14 +105,7 @@ impl FabricAvailabilityOracle {
     async fn probe(&self, peer_id: u64, chunk_id: ChunkId, fragment_index: u32) -> bool {
         if let Some((id, store)) = &self.local {
             if *id == peer_id {
-                return if fragment_index == 0 {
-                    store.refcount(&chunk_id).await.is_ok_and(|rc| rc > 0)
-                } else {
-                    store
-                        .list_fragments(&chunk_id)
-                        .await
-                        .contains(&fragment_index)
-                };
+                return holds_fragment(store.as_ref(), &chunk_id, fragment_index).await;
             }
         }
         if let Some(peer) = self.by_id.get(&peer_id) {
@@ -331,6 +324,22 @@ impl Repairer for FabricRepairer {
         .map_err(|e| format!("ec repair put_fragment: {e}"))?;
         Ok(())
     }
+}
+
+/// Whether `store` holds fragment `index` of `chunk_id`. Fragment 0 is held
+/// as an EC fragment or as the whole envelope; an EC writer's dataless
+/// dedup record holds neither (D28k: before 2026-12-19 a live record was
+/// enough, so `HasFragment(0)` and the scrub's local probe answered
+/// "present" for that record).
+pub(crate) async fn holds_fragment(
+    store: &dyn AsyncChunkOps,
+    chunk_id: &ChunkId,
+    index: u32,
+) -> bool {
+    if store.list_fragments(chunk_id).await.contains(&index) {
+        return true;
+    }
+    index == 0 && store.holds_chunk_bytes(chunk_id).await
 }
 
 #[cfg(test)]

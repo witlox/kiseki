@@ -8125,3 +8125,30 @@ check passed.
   stage 1). Under a future 3-of-N placement, a node would see only its
   own shards' rows, and other shards' chunks would look orphaned again.
   The scrub's live set would have to come from every shard's leader.
+
+### `HasFragment(0)` is false for an EC writer's dataless record (2026-12-19)
+
+- **Found at D28k** (*checked*, not fixed until now). The node that writes
+  an EC chunk keeps a dataless dedup record (`register_ec_chunk`).
+  `HasFragment(0)` and the scrub oracle's local probe answered fragment 0
+  from "a live record exists", so both reported "present" for that
+  record. The scrub and the evacuator's post-copy check could be told
+  fragment 0 was there when it was not.
+- **Fix:**
+  - `ChunkOps` and `AsyncChunkOps` gain `holds_chunk_bytes`. The
+    persistent store answers exactly: a live record with extents, or a
+    genuinely empty chunk (`data_bytes == 0`, an empty file). The EC
+    record has `data_bytes > 0`, since production pads the envelope to
+    its pre-EC length, and no extents.
+  - Other stores keep the old answer, "a live record exists". Production
+    uses the persistent store.
+  - One helper, `scrub_adapters::holds_fragment`, now serves both the
+    `HasFragment` handler and the oracle's local probe: fragment `i` is
+    listed, or `i == 0` and the chunk's bytes are held.
+- **Test:** `has_fragment_zero_is_false_for_a_dataless_ec_record`, on the
+  persistent store:
+  - the dataless record reads absent;
+  - after fragment 0 is put there, it reads present;
+  - an empty chunk reads present.
+  - Mutant, back to the live-record answer: the test fails ("a dataless
+    EC record was reported as holding fragment 0"). Killed.

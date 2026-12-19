@@ -260,6 +260,15 @@ pub trait ChunkOps {
         Vec::new()
     }
 
+    /// Whether this node holds the chunk's whole envelope as data: a live
+    /// record that is not the dataless dedup record the EC write path
+    /// registers on the writing node (`register_ec_chunk`). The default
+    /// cannot tell the two apart and answers "a live record exists"; the
+    /// persistent store, which production uses, answers exactly.
+    fn holds_chunk_bytes(&self, chunk_id: &ChunkId) -> bool {
+        self.refcount(chunk_id).is_ok_and(|rc| rc > 0)
+    }
+
     /// Snapshot every affinity pool with its current device list.
     /// Drives the storage-admin RPCs (ADR-025 W2). Default impl is
     /// empty — pool-aware stores (`ChunkStore`, `PersistentChunkStore`)

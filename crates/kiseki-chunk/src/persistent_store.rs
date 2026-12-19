@@ -1151,6 +1151,16 @@ impl ChunkOps for PersistentChunkStore {
         Ok(anything_removed)
     }
 
+    /// A live record with extents, or a genuinely empty chunk (an empty
+    /// file: `data_bytes == 0`). An EC writer's dedup record has
+    /// `data_bytes > 0` and no extents: it holds no bytes.
+    fn holds_chunk_bytes(&self, chunk_id: &ChunkId) -> bool {
+        let chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
+        chunks.get(chunk_id).is_some_and(|e| {
+            e.record.refcount > 0 && (!e.extents.is_empty() || e.record.data_bytes == 0)
+        })
+    }
+
     fn list_fragments(&self, chunk_id: &ChunkId) -> Vec<u32> {
         let target = *chunk_id;
         let fragments = self

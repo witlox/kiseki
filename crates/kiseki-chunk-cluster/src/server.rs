@@ -594,20 +594,10 @@ impl ClusterChunkServer {
         chunk_id: RustChunkId,
         fragment_index: u32,
     ) -> Result<bool, ChunkError> {
-        if fragment_index == 0 {
-            // NotFound is not a probe error — it's the "absent" answer.
-            match self.local.refcount(&chunk_id).await {
-                Ok(rc) => Ok(rc > 0),
-                Err(ChunkError::NotFound(_)) => Ok(false),
-                Err(e) => Err(e),
-            }
-        } else {
-            Ok(self
-                .local
-                .list_fragments(&chunk_id)
-                .await
-                .contains(&fragment_index))
-        }
+        Ok(
+            crate::scrub_adapters::holds_fragment(self.local.as_ref(), &chunk_id, fragment_index)
+                .await,
+        )
     }
 
     /// Deposit chunk-level crypto fields for a chunk this node is
@@ -1149,6 +1139,58 @@ mod tests {
         assert_eq!(
             got.ciphertext, env.ciphertext,
             "fragment 0 must be served from the put, not the empty dedup record"
+        );
+    }
+
+    /// D28k: `HasFragment(0)` on the EC writer's dataless dedup record is
+    /// "absent"; after fragment 0 is put there it is "present"; a
+    /// genuinely empty chunk (an empty file) holds its fragment 0.
+    #[tokio::test]
+    async fn has_fragment_zero_is_false_for_a_dataless_ec_record() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = kiseki_chunk::persistent_store::PersistentChunkStore::init(
+            &dir.path().join("chunks.dev"),
+            &dir.path().join("chunks.meta"),
+            64 * 1024 * 1024,
+        )
+        .expect("init");
+        let local: Arc<dyn AsyncChunkOps> = Arc::new(kiseki_chunk::SyncBridge::new(store));
+        let server = ClusterChunkServer::new(Arc::clone(&local), "p");
+
+        let env = make_envelope(0xC4);
+        let marker = Envelope {
+            ciphertext: Vec::new(),
+            ..env.clone()
+        };
+        // `register_ec_chunk` records the pre-EC length, as the EC write
+        // path does, so the record is not mistaken for an empty chunk.
+        let marker = Envelope {
+            ciphertext: vec![0u8; env.ciphertext.len()],
+            ..marker
+        };
+        local
+            .register_ec_chunk(&marker, "p")
+            .await
+            .expect("EC writer's dedup record");
+        assert!(
+            !server.handle_has_fragment(env.chunk_id, 0).await.unwrap(),
+            "a dataless EC record was reported as holding fragment 0"
+        );
+        server
+            .put_fragment(Request::new(put_req(&env, "p")))
+            .await
+            .expect("put");
+        assert!(server.handle_has_fragment(env.chunk_id, 0).await.unwrap());
+
+        let empty = Envelope {
+            ciphertext: Vec::new(),
+            ..make_envelope(0xC5)
+        };
+        let empty_id = empty.chunk_id;
+        local.write_chunk(empty, "p").await.expect("empty chunk");
+        assert!(
+            server.handle_has_fragment(empty_id, 0).await.unwrap(),
+            "an empty file's chunk holds its fragment 0"
         );
     }
 
