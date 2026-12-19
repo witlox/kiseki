@@ -9026,3 +9026,21 @@ check passed.
     - lease record volume;
     - the TCP-framed SAN refusal audits nothing;
     - `peer_principal` is `None` in the interceptor.
+- **D29a-ii, cross-tenant audit reads (2026-12-19):**
+  - `record_cross_tenant_audit_read` already ran before the query. It
+    now commits through `append_committed`.
+  - If the log refuses the record, `/admin/audit/query` returns 503 with
+    no events, and the dashboard fragment shows a refusal. The tenant's
+    trail cannot miss a read it was promised (I-A3 opt-in).
+  - Test: `a_cross_tenant_audit_read_the_log_cannot_record_is_refused`.
+    Its positive half finds the record in the tenant's shard. Mutant:
+    `D29a-ii-audit-read.patch` (refusal ignored), which fails it.
+- **Key rotation is not moved, deliberately.** `MemKeyStore::rotate`'s
+  `KeyRotation` record has no production caller: `set_audit_log` is
+  called only by the acceptance world and a unit test. The production
+  keyserver writes no 𝒜 record at all (D29c, owed). Converting it would
+  prove nothing; D29c owns it.
+- **D29a-ii status:** pool, device, tuning, drain, cancel, evictor,
+  lease and cross-tenant read are moved. Remaining:
+  - the security-downgrade record (`metrics.rs`, `runtime.rs`);
+  - AuthFailure, reclassified as outside E_sec (D13b).
