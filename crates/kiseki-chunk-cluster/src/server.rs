@@ -482,7 +482,20 @@ impl ClusterChunkServer {
 
         let write_started = std::time::Instant::now();
         let stored = if fragment_index == 0 {
-            self.local.write_chunk(envelope, &pool).await?
+            if !envelope.ciphertext.is_empty() && self.holds_dataless_ec_record(&chunk_id).await {
+                // The node that wrote an EC chunk keeps a dataless dedup
+                // record for it (`register_ec_chunk`). `write_chunk` would
+                // only bump that record's refcount and drop these bytes, and
+                // `GetFragment(0)` would then serve an empty envelope. A
+                // drain relocation or repair that targets such a node must
+                // store fragment 0 for real (D28k found this).
+                self.local
+                    .write_fragment_in_pool(&chunk_id, 0, envelope.ciphertext, &pool)
+                    .await?;
+                true
+            } else {
+                self.local.write_chunk(envelope, &pool).await?
+            }
         } else {
             self.local
                 .write_fragment_in_pool(&chunk_id, fragment_index, envelope.ciphertext, &pool)
@@ -495,6 +508,20 @@ impl ClusterChunkServer {
             m.observe_put_recv("write_chunk", write_started.elapsed());
         }
         Ok(stored)
+    }
+
+    /// Whether this node holds a chunk record without data and no fragment 0:
+    /// the dedup record the EC write path registers on the writing node.
+    async fn holds_dataless_ec_record(&self, chunk_id: &RustChunkId) -> bool {
+        if self.local.refcount(chunk_id).await.is_err()
+            || self.local.read_fragment(chunk_id, 0).await.is_ok()
+        {
+            return false;
+        }
+        self.local
+            .read_chunk(chunk_id, None)
+            .await
+            .is_ok_and(|env| env.ciphertext.is_empty())
     }
 
     /// Shared handler for `GetFragment`. Reads a fragment (EC index
@@ -1077,6 +1104,52 @@ mod tests {
             .expect("put ok")
             .into_inner();
         assert!(!resp2.stored, "dedup put returns stored=false");
+    }
+
+    /// D28k: the node that wrote an EC chunk holds only a dataless dedup
+    /// record for it. When a drain relocation (or repair) later puts
+    /// fragment 0 there, the bytes must be stored and served back, not
+    /// absorbed as a refcount bump with an empty envelope left to read.
+    #[tokio::test]
+    async fn fragment_zero_put_onto_an_ec_writer_record_is_served_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = kiseki_chunk::persistent_store::PersistentChunkStore::init(
+            &dir.path().join("chunks.dev"),
+            &dir.path().join("chunks.meta"),
+            64 * 1024 * 1024,
+        )
+        .expect("init");
+        let local: Arc<dyn AsyncChunkOps> = Arc::new(kiseki_chunk::SyncBridge::new(store));
+        let env = make_envelope(0xC3);
+        let marker = Envelope {
+            ciphertext: Vec::new(),
+            ..env.clone()
+        };
+        local
+            .register_ec_chunk(&marker, "p")
+            .await
+            .expect("EC writer's dedup record");
+        let server = ClusterChunkServer::new(Arc::clone(&local), "p");
+        server
+            .put_fragment(Request::new(put_req(&env, "p")))
+            .await
+            .expect("put");
+        let got = server
+            .get_fragment(Request::new(pb::GetFragmentRequest {
+                chunk_id: Some(pb::ChunkId {
+                    value: env.chunk_id.0.to_vec(),
+                }),
+                fragment_index: 0,
+            }))
+            .await
+            .expect("get ok")
+            .into_inner()
+            .envelope
+            .expect("envelope present");
+        assert_eq!(
+            got.ciphertext, env.ciphertext,
+            "fragment 0 must be served from the put, not the empty dedup record"
+        );
     }
 
     #[tokio::test]

@@ -201,12 +201,31 @@ pub enum LogCommand {
     /// larger per-entry payload — the SM apply still runs O(items) work
     /// inside the same lock-held block, so atomicity (§P) is preserved.
     ///
-    /// **Keep this variant LAST** — `postcard` keys variants by declaration
-    /// order. A future variant appends after this one; never insert before.
+    /// `postcard` keys variants by declaration order: a new variant is
+    /// appended at the end of the enum, never inserted before this one.
     IncorporateIntents {
         /// The batch — every item carries the same shape as a single
         /// [`Self::IncorporateIntent`].
         items: Vec<IncorporateItem>,
+    },
+    /// Variant 11, appended after `IncorporateIntents` (postcard keys
+    /// variants by declaration order).
+    ///
+    /// D28k (`I-N5`): move one placement slot of a chunk off a draining
+    /// node. A compare-and-set: it applies only if the row exists, is not
+    /// tombstoned and `placement[slot] == from`. The caller has already
+    /// copied the slot's fragment to `to`.
+    RelocateChunkFragment {
+        /// Tenant scope (chunk-meta key).
+        tenant_id_bytes: [u8; 16],
+        /// Chunk identifier.
+        chunk_id: [u8; 32],
+        /// Index into the row's placement (the EC fragment index).
+        slot: u32,
+        /// The node expected at `slot` (the draining node).
+        from: u64,
+        /// The node that now holds the slot's fragment.
+        to: u64,
     },
 }
 
@@ -319,6 +338,9 @@ impl std::fmt::Display for LogCommand {
             }
             Self::IncrementChunkRefcount { .. } => write!(f, "IncrementChunkRefcount"),
             Self::DecrementChunkRefcount { .. } => write!(f, "DecrementChunkRefcount"),
+            Self::RelocateChunkFragment { slot, from, to, .. } => {
+                write!(f, "RelocateChunkFragment(slot={slot}, {from}->{to})")
+            }
             Self::SetMaintenance { enabled } => write!(f, "SetMaintenance({enabled})"),
             Self::AdvanceWatermark { consumer, position } => {
                 write!(f, "AdvanceWatermark({consumer}={position})")
@@ -668,7 +690,8 @@ impl RaftLogStore {
                 }
             }
             LogCommand::IncrementChunkRefcount { .. }
-            | LogCommand::DecrementChunkRefcount { .. } => {
+            | LogCommand::DecrementChunkRefcount { .. }
+            | LogCommand::RelocateChunkFragment { .. } => {
                 // The simple in-memory RaftLogStore doesn't track
                 // cluster_chunk_state. No-op here; production path
                 // is the openraft-backed RaftShardStore.
@@ -1000,6 +1023,18 @@ mod tests {
             disc(&LogCommand::IncorporateIntents { items: vec![] }),
             10,
             "IncorporateIntents (PART 8) is variant 10 — append-only beyond it"
+        );
+        // D28k: RelocateChunkFragment appended after it.
+        assert_eq!(
+            disc(&LogCommand::RelocateChunkFragment {
+                tenant_id_bytes: [0; 16],
+                chunk_id: [0; 32],
+                slot: 0,
+                from: 0,
+                to: 0,
+            }),
+            11,
+            "RelocateChunkFragment (D28k) is variant 11 — append-only beyond it"
         );
     }
 

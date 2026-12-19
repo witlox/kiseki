@@ -553,6 +553,7 @@ mod tests {
             tombstoned: false,
             created_ms: 0,
             original_len: 0,
+            relocated: false,
         };
         let log: Arc<dyn LogOps> = Arc::new(FakeLog {
             single: HashMap::from([(id, entry.clone())]),
@@ -586,6 +587,7 @@ mod tests {
             tombstoned: false,
             created_ms: 0,
             original_len: 0,
+            relocated: false,
         };
         let log: Arc<dyn LogOps> = Arc::new(FakeLog {
             single: HashMap::from([(id, entry.clone())]),
@@ -620,6 +622,7 @@ mod tests {
             tombstoned: false,
             created_ms: 0,
             original_len: 0,
+            relocated: false,
         };
         let single: HashMap<_, _> = chunk_ids.iter().map(|id| (*id, entry.clone())).collect();
         let iter = chunk_ids

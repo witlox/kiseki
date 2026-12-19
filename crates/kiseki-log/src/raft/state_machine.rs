@@ -130,6 +130,12 @@ pub struct ClusterChunkStateEntry {
     /// safe via serde's default).
     #[serde(default)]
     pub original_len: u64,
+    /// D28k: true once a drain has moved a slot of this placement
+    /// (`RelocateChunkFragment`). Such rows feed the per-node
+    /// `PlacementOverrides` index, since the placement no longer equals
+    /// the computed one.
+    #[serde(default)]
+    pub relocated: bool,
 }
 
 type C = LogTypeConfig;
@@ -418,6 +424,9 @@ pub struct ShardSmInner {
     /// When set, inline payloads are offloaded to this store on apply
     /// and cleared from in-memory deltas.
     pub(crate) inline_store: Option<Arc<dyn kiseki_common::inline_store::InlineStore>>,
+    /// D28k: the node's relocated-placement index, fed on apply.
+    pub(crate) placement_overrides:
+        Option<Arc<kiseki_common::placement_overrides::PlacementOverrides>>,
     /// `cluster_chunk_state` table (Phase 16a, D-4).
     /// Raft-replicated chunk metadata keyed by `(tenant, chunk_id)`.
     /// See `ClusterChunkStateEntry` doc for the contract.
@@ -504,6 +513,7 @@ impl ShardSmInner {
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
             inline_store: None,
+            placement_overrides: None,
             cluster_chunk_state: HashMap::new(),
             // Default range covers the full 256-bit key space — a
             // single-shard cluster owns everything until split.
@@ -716,6 +726,51 @@ impl ShardSmInner {
         tip
     }
 
+    /// D28k: apply `RelocateChunkFragment`. Returns whether the slot moved.
+    /// Refused (no change) when the row is missing or tombstoned, the slot
+    /// is out of range, `from` is not at `slot`, or `to` already holds
+    /// another slot.
+    fn relocate_chunk_fragment(
+        &mut self,
+        key: (OrgId, ChunkId),
+        slot: u32,
+        from: u64,
+        to: u64,
+    ) -> bool {
+        let Some(entry) = self.cluster_chunk_state.get_mut(&key) else {
+            return false;
+        };
+        let Ok(i) = usize::try_from(slot) else {
+            return false;
+        };
+        if entry.tombstoned
+            || entry.placement.get(i) != Some(&from)
+            || entry.placement.contains(&to)
+        {
+            return false;
+        }
+        entry.placement[i] = to;
+        entry.relocated = true;
+        if let Some(o) = &self.placement_overrides {
+            o.set(key.1, entry.placement.clone());
+        }
+        true
+    }
+
+    /// D28k: attach the node's relocated-placement index and backfill it
+    /// from rows relocated before it was attached (log replay at boot).
+    pub(crate) fn attach_placement_overrides(
+        &mut self,
+        overrides: Arc<kiseki_common::placement_overrides::PlacementOverrides>,
+    ) {
+        for ((_, chunk), e) in &self.cluster_chunk_state {
+            if e.relocated {
+                overrides.set(*chunk, e.placement.clone());
+            }
+        }
+        self.placement_overrides = Some(overrides);
+    }
+
     /// Set the inline store for small-file content offload.
     #[allow(dead_code)]
     pub(crate) fn with_inline_store(
@@ -872,6 +927,7 @@ impl ShardSmInner {
                     tombstoned,
                     created_ms: log_index,
                     original_len: nc.original_len,
+                    relocated: false,
                 },
             );
         }
@@ -1236,6 +1292,17 @@ impl ShardSmInner {
                 }
                 LogResponse::Ok
             }
+            LogCommand::RelocateChunkFragment {
+                tenant_id_bytes,
+                chunk_id,
+                slot,
+                from,
+                to,
+            } => {
+                let tenant = OrgId(uuid::Uuid::from_bytes(*tenant_id_bytes));
+                let key = (tenant, ChunkId(*chunk_id));
+                LogResponse::DecrementOutcome(self.relocate_chunk_fragment(key, *slot, *from, *to))
+            }
             LogCommand::DecrementChunkRefcount {
                 tenant_id_bytes,
                 chunk_id,
@@ -1470,6 +1537,9 @@ impl RaftStateMachine<C> for ShardStateMachine {
         if let Some(c) = chunks {
             let key = |(t, c): ChunkKeyBytes| (OrgId(uuid::Uuid::from_bytes(t)), ChunkId(c));
             inner.cluster_chunk_state = c.rows.into_iter().map(|(k, v)| (key(k), v)).collect();
+            if let Some(o) = inner.placement_overrides.clone() {
+                inner.attach_placement_overrides(o);
+            }
             inner.pending_chunk_decrements = c
                 .pending_decrements
                 .into_iter()
@@ -1970,6 +2040,81 @@ mod tests {
         let entry = &inner.cluster_chunk_state[&key];
         assert_eq!(entry.refcount, 1, "two references less one parked delete");
         assert!(!entry.tombstoned, "one reference remains");
+    }
+
+    /// D28k (`I-N5`): a relocation is a compare-and-set on one slot, feeds
+    /// the node's placement index, survives a snapshot, and is refused for
+    /// a stale `from`, a tombstoned row, or a target already in the set.
+    #[tokio::test]
+    async fn relocation_moves_one_slot_and_feeds_the_placement_index() {
+        use kiseki_common::placement_overrides::PlacementOverrides;
+        let mut inner = fresh_inner();
+        let overrides = Arc::new(PlacementOverrides::new());
+        inner.attach_placement_overrides(Arc::clone(&overrides));
+        let c = chunk(9);
+        let t = org(1);
+        inner.apply_command(
+            &LogCommand::ChunkAndDelta {
+                tenant_id_bytes: t,
+                operation: 0,
+                hashed_key: [0x44; 32],
+                chunk_refs: vec![cref(c)],
+                payload: vec![],
+                has_inline_data: false,
+                new_chunks: vec![NewChunkMeta {
+                    chunk_id: c,
+                    placement: vec![1, 2, 3],
+                    original_len: 8,
+                }],
+                inline_payloads: vec![],
+            },
+            1,
+        );
+        let relocate = |slot, from, to| LogCommand::RelocateChunkFragment {
+            tenant_id_bytes: t,
+            chunk_id: c,
+            slot,
+            from,
+            to,
+        };
+        let moved = |r: LogResponse| matches!(r, LogResponse::DecrementOutcome(true));
+        let key = (OrgId(uuid::Uuid::from_bytes(t)), ChunkId(c));
+        // Stale `from`, a target already holding a slot, a slot out of range.
+        assert!(!moved(inner.apply_command(&relocate(1, 3, 4), 2)));
+        assert!(!moved(inner.apply_command(&relocate(1, 2, 3), 3)));
+        assert!(!moved(inner.apply_command(&relocate(7, 2, 4), 4)));
+        assert_eq!(overrides.get(&ChunkId(c)), None);
+        // The real move: only slot 1 changes.
+        assert!(moved(inner.apply_command(&relocate(1, 2, 4), 5)));
+        assert_eq!(inner.cluster_chunk_state[&key].placement, vec![1, 4, 3]);
+        assert!(inner.cluster_chunk_state[&key].relocated);
+        assert_eq!(overrides.get(&ChunkId(c)), Some(vec![1, 4, 3]));
+        // Replayed: `from` is no longer there, so it is a no-op.
+        assert!(!moved(inner.apply_command(&relocate(1, 2, 4), 6)));
+
+        // A snapshot carries the relocation to a fresh node's index.
+        let mut sm_a = ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(inner)));
+        let snap = sm_a.build_snapshot().await.expect("build_snapshot");
+        let mut b = fresh_inner();
+        let b_index = Arc::new(PlacementOverrides::new());
+        b.attach_placement_overrides(Arc::clone(&b_index));
+        let b = Arc::new(tokio::sync::Mutex::new(b));
+        let mut sm_b = ShardStateMachine::new(Arc::clone(&b));
+        sm_b.install_snapshot(&snap.meta, snap.snapshot)
+            .await
+            .expect("install_snapshot");
+        assert_eq!(b_index.get(&ChunkId(c)), Some(vec![1, 4, 3]));
+
+        // A tombstoned row is never moved.
+        let mut b = b.lock().await;
+        b.apply_command(
+            &LogCommand::DecrementChunkRefcount {
+                tenant_id_bytes: t,
+                chunk_id: c,
+            },
+            9,
+        );
+        assert!(!moved(b.apply_command(&relocate(0, 1, 5), 10)));
     }
 
     /// Separate tenants writing the same `chunk_id` end up with
@@ -3009,6 +3154,7 @@ mod tests {
                 tombstoned: false,
                 created_ms: 11,
                 original_len: 99,
+                relocated: false,
             },
         );
         a.pending_chunk_decrements.insert(parked, 1);

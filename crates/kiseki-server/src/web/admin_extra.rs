@@ -3382,7 +3382,8 @@ struct DrainBody {
 /// `POST /admin/drains` (ADR-035 §3, #342).
 ///
 /// I-N4 first: refused unless the nodes that are neither the target nor
-/// already draining can hold RF voters (`can_drain_node`). Then the drain is
+/// already draining can hold RF voters and every chunk's placement width
+/// (`can_drain_node`, D28k). Then the drain is
 /// replicated through the control plane (`SetNodeDraining`), and each shard
 /// leader moves the node's voter slot to a caught-up learner before removing
 /// it (`drain_driver`, I-N2/I-N3).
@@ -3420,7 +3421,12 @@ async fn api_drain(
         .iter()
         .filter(|n| **n != target && !draining.contains(&kiseki_common::ids::NodeId(**n)))
         .count();
-    let rf = crate::drain_driver::DRAIN_RF;
+    // I-N4 covers chunk placements as well as voters (D28k): every chunk
+    // slot on the target must move to a node that is not draining, so the
+    // rest must hold `copies` nodes (6 under EC 4+2).
+    let rf = crate::drain_driver::DRAIN_RF.max(usize::from(
+        kiseki_chunk_cluster::defaults_for(nodes.len()).copies,
+    ));
     if !kiseki_control::node_drain_kernel::can_drain_node(
         u32::try_from(candidates).unwrap_or(u32::MAX),
         1,
