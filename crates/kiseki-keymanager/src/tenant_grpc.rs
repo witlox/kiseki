@@ -69,12 +69,14 @@ fn require_admin<R>(request: &Request<R>) -> Result<String, Status> {
     })
 }
 
-/// D26a: the tenant the caller's certificate speaks for, else
-/// `PERMISSION_DENIED`.
-fn require_tenant<R>(request: &Request<R>) -> Result<OrgId, Status> {
-    kiseki_transport::roles::tenant_identity(&leaf_cert(request)?).ok_or_else(|| {
+/// D26a-ii: the tenant whose admin the caller's certificate is, else
+/// `PERMISSION_DENIED`. A workload certificate of the tenant (its SAN
+/// without `OU=tenant-admin`) does not qualify.
+fn require_tenant_admin<R>(request: &Request<R>) -> Result<OrgId, Status> {
+    kiseki_transport::roles::tenant_admin_identity(&leaf_cert(request)?).ok_or_else(|| {
         Status::permission_denied(
-            "this step needs the tenant's own certificate (one spiffe://kiseki/tenant/<uuid> SAN)",
+            "this step needs the tenant admin's certificate (one spiffe://kiseki/tenant/<uuid> \
+             SAN and OU=tenant-admin); a workload certificate may not",
         )
     })
 }
@@ -174,9 +176,10 @@ impl TenantKeyStoreService for TenantKeyStoreGrpc {
         &self,
         request: Request<TenantKeysRequest>,
     ) -> Result<Response<ShredTenantKeysResponse>, Status> {
-        // D26a: the tenant shreds itself. A storage node, an admin or
-        // another tenant may not; an admin uses the break-glass RPCs.
-        let caller = require_tenant(&request)?;
+        // D26a: the tenant shreds itself, through its admin (D26a-ii). A
+        // storage node, a cluster admin, another tenant or the tenant's own
+        // workload may not; a cluster admin uses the break-glass RPCs.
+        let caller = require_tenant_admin(&request)?;
         let tenant = tenant_of(request.get_ref())?;
         if caller != tenant {
             return Err(Status::permission_denied(
@@ -255,7 +258,7 @@ impl TenantKeyStoreService for TenantKeyStoreGrpc {
         &self,
         request: Request<RespondTenantShredRequest>,
     ) -> Result<Response<TenantShredStepResponse>, Status> {
-        let tenant = require_tenant(&request)?;
+        let tenant = require_tenant_admin(&request)?;
         let req = request.get_ref();
         let (response, event) = if req.acknowledge {
             (TenantResponse::Acknowledged, "crypto_shred_acknowledged")

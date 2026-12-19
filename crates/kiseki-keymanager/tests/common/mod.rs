@@ -140,13 +140,28 @@ pub fn admin_cert(signer: &TestCa, cn: &str) -> (String, String) {
     (cert.pem(), key.serialize_pem())
 }
 
-/// D26a: a tenant's certificate, naming it by I-NG21's canonical SAN
-/// `spiffe://kiseki/tenant/<org>`.
+/// D26a: a tenant admin's certificate, naming the tenant by I-NG21's
+/// canonical SAN `spiffe://kiseki/tenant/<org>`, with `OU=tenant-admin`
+/// (D26a-ii).
 pub fn tenant_cert(signer: &TestCa, org: uuid::Uuid) -> (String, String) {
+    tenant_cert_with(signer, org, Some("tenant-admin"))
+}
+
+/// D26a-ii: a workload certificate of the tenant: its SAN, no OU.
+pub fn workload_cert(signer: &TestCa, org: uuid::Uuid) -> (String, String) {
+    tenant_cert_with(signer, org, None)
+}
+
+fn tenant_cert_with(signer: &TestCa, org: uuid::Uuid, ou: Option<&str>) -> (String, String) {
     let mut params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
     params
         .distinguished_name
         .push(rcgen::DnType::CommonName, format!("tenant-{org}"));
+    if let Some(ou) = ou {
+        params
+            .distinguished_name
+            .push(rcgen::DnType::OrganizationalUnitName, ou);
+    }
     params.subject_alt_names.push(rcgen::SanType::URI(
         format!("spiffe://kiseki/tenant/{org}").try_into().unwrap(),
     ));

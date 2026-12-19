@@ -49,6 +49,15 @@ that the gRPC authorization model checks (ADR-025). A tenant certificate
 identifies its tenant; on the native path that identity is carried in a
 SAN URI (see [SPIFFE SVID](#spiffe-svid-i-auth3)).
 
+A tenant has two kinds of certificate (D26a-ii, 2026-12-19):
+
+- **Tenant admin:** the tenant SAN plus `OU=tenant-admin`. It makes
+  `ControlService` tenant calls, shreds the tenant's keys
+  (`ShredTenantKeys`), and answers a break-glass shred
+  (`RespondTenantShred`).
+- **Workload:** the tenant SAN and no role OU. It has data access only,
+  and `ControlService` treats it as an unknown caller.
+
 ### Properties
 
 - **No real-time auth server on the data path** (I-Auth1, I-K13).

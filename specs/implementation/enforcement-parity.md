@@ -8414,3 +8414,50 @@ check passed.
   - **Not covered end to end:** a storage node actually exiting against a
     key group of another profile. Only the verdict is tested, and the
     call site is one line.
+- **Correction (2026-12-19), D26a-i condition, my error:**
+  - The question I put to the owner said the keyserver "refuses if a
+    hold exists". That is the reverse of ADR-010 §Mechanism 3 and I-C2b
+    (Confirmed: "set hold → crypto-shred → hold expires → GC eligible").
+  - Under those, an active hold lets the shred **proceed**; physical GC
+    stays blocked. A shred is **blocked** when **no** hold exists and
+    the tenant's compliance tags imply retention, unless an explicit
+    override (`force_without_hold_check`) is given and audited.
+  - The specs and the earlier ADR decide this, so it is not a rule-8
+    conflict. The owner's decision stands as "the keyserver checks
+    holds", with ADR-010's condition.
+  - The owner's mechanism answer stands: ask the control plane when the
+    shred is about to run, and fail closed if it gives no answer.
+  - A break-glass execution is itself the dual-admin override, so whether
+    it counts as `force_without_hold_check` is a question for D26a-i's
+    design. Default taken: **no**. Break-glass overrides the tenant's
+    consent, not the retention check. A hold-less, retention-tagged
+    tenant needs an explicit override flag on the request, audited.
+- **Built (2026-12-19), D26a-ii:**
+  - `kiseki_transport::roles::OU_TENANT_ADMIN` (`tenant-admin`) and
+    `tenant_admin_identity`: a tenant admin is `tenant_identity` plus an
+    exact `OU=tenant-admin`. `tenant_identity` itself is unchanged and
+    still names the tenant on the data path, for workloads too.
+  - Keyserver: `ShredTenantKeys` and `RespondTenantShred` call
+    `require_tenant_admin`. A workload certificate gets
+    `PERMISSION_DENIED`.
+  - `ControlService`: `control_role_for` maps only a tenant admin's
+    certificate to `CallerRole::Tenant`. A workload's maps to `Unknown`.
+  - ADR-025 gains a marked clarification: the tenant is named by the SAN,
+    the role by the OU. The ADR already gave ControlService tenant ops to
+    the tenant admin; only its "OU = tenant ID" encoding was out of line
+    with I-NG21 and I-Auth3.
+  - Fixtures: `mint_client`/`tenant_store_client`/`write_client_cert`
+    take an OU. The tenant helpers mint `tenant-admin`, and new
+    `workload` helpers mint none.
+  - Tests:
+    - `only_the_tenant_admin_ou_names_a_tenant_admin` (unit);
+    - `control_role_for` maps a workload to `Unknown`;
+    - the keyserver binary break-glass test refuses the workload's respond
+      and shred;
+    - the D26a scenario's caller list includes "the tenant's own
+      workload". All 13 shred scenarios pass.
+  - Mutant: `tenant_admin_identity` ignoring the OU. Killed by the binary
+    test and the role-mapping unit test.
+  - **Still owed (D26a-v):** an invariant line stating who may shred.
+    `invariants.md` carries none yet. Adding one changes the 218 count
+    and needs a §5 role, so it is analyst work for its own commit.

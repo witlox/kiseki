@@ -2509,12 +2509,13 @@ where
 }
 
 /// `ControlService`'s role, from the client certificate (ADR-025
-/// §"Authorization model"): the admin OU is a cluster admin; any other
-/// certificate the cluster CA signed is tenant-level; none is unknown.
+/// §"Authorization model"): the admin OU is a cluster admin; a tenant
+/// admin's certificate (the tenant SAN plus `OU=tenant-admin`, D26a-ii) is
+/// tenant-level; anything else, a tenant workload's included, is unknown.
 #[must_use]
 pub fn control_role_for(leaf: Option<&[u8]>) -> kiseki_control::grpc::authz::CallerRole {
     use kiseki_control::grpc::authz::CallerRole;
-    use kiseki_transport::roles::{admin_role, tenant_identity, AdminRole};
+    use kiseki_transport::roles::{admin_role, tenant_admin_identity, AdminRole};
     let Some(cert) = leaf else {
         return CallerRole::Unknown;
     };
@@ -2523,8 +2524,9 @@ pub fn control_role_for(leaf: Option<&[u8]>) -> kiseki_control::grpc::authz::Cal
         Some((AdminRole::SreOnCall | AdminRole::SreIncidentResponse, _)) => CallerRole::Sre,
         // Before 2026-12-19 every other certificate (an SRE's, a node's,
         // any workload's) was `TenantAdmin` of nothing in particular, and
-        // the tenant methods checked no role at all (D26a-ii).
-        None => tenant_identity(cert).map_or(CallerRole::Unknown, CallerRole::Tenant),
+        // the tenant methods checked no role at all. Since D26a-ii only a
+        // tenant admin's certificate is; a workload's is not.
+        None => tenant_admin_identity(cert).map_or(CallerRole::Unknown, CallerRole::Tenant),
     }
 }
 
@@ -2754,10 +2756,18 @@ mod tests {
         );
         assert_eq!(
             control_role_for(Some(&cert(
-                None,
+                Some("tenant-admin"),
                 Some(&format!("spiffe://kiseki/tenant/{org}"))
             ))),
             CallerRole::Tenant(kiseki_common::ids::OrgId(org))
+        );
+        // D26a-ii: the same tenant SAN without the OU is a workload's.
+        assert_eq!(
+            control_role_for(Some(&cert(
+                None,
+                Some(&format!("spiffe://kiseki/tenant/{org}"))
+            ))),
+            CallerRole::Unknown
         );
         assert_eq!(
             control_role_for(Some(&cert(Some("tenant-x"), None))),
