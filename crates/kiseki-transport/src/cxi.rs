@@ -32,7 +32,6 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::error::TransportError;
 use crate::traits::{Connection, PeerIdentity, Transport};
-use kiseki_common::ids::OrgId;
 
 // ---------------------------------------------------------------------------
 // libfabric FFI declarations (subset for CXI RDM transport)
@@ -384,7 +383,7 @@ impl Transport for CxiTransport {
             .map_err(|e| TransportError::ConnectionFailed(format!("parse remote EP info: {e}")))?;
 
         let identity = PeerIdentity {
-            org_id: OrgId(uuid::Uuid::nil()),
+            org_id: None,
             common_name: format!("cxi-peer-{addr}"),
             cert_fingerprint: [0u8; 32],
         };
@@ -466,7 +465,7 @@ pub async fn accept_cxi_connection(
     stream.flush().await?;
 
     let identity = PeerIdentity {
-        org_id: OrgId(uuid::Uuid::nil()),
+        org_id: None,
         common_name: format!("cxi-peer-{remote}"),
         cert_fingerprint: [0u8; 32],
     };

@@ -14,8 +14,6 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 
-use kiseki_common::ids::OrgId;
-
 use crate::config::TlsConfig;
 use crate::error::TransportError;
 use crate::traits::{Connection, PeerIdentity, Transport};
@@ -162,13 +160,18 @@ impl std::fmt::Debug for TcpTlsConnection {
     }
 }
 
-/// Extract tenant identity from the peer's TLS certificate.
+/// Extract the peer's identity from its TLS certificate.
 ///
-/// Parses the X.509 leaf certificate using `x509-parser`:
-/// 1. OU (Organizational Unit) from the subject → `OrgId`
-/// 2. Fallback: SPIFFE URI from SANs (`spiffe://cluster/org/<id>`) → `OrgId` (I-Auth3)
-/// 3. CN (Common Name) from the subject → `common_name`
-/// 4. SHA-256 fingerprint of the DER-encoded leaf cert
+/// - `org_id`: the tenant named by the certificate's single canonical
+///   `spiffe://kiseki/tenant/<uuid>` SAN (I-Auth3, I-NG21), via
+///   [`crate::roles::tenant_identity`], or `None`.
+/// - `common_name`: the subject CN.
+/// - `cert_fingerprint`: the SHA-256 of the DER leaf.
+///
+/// Before 2026-12-19 the tenant came from the first OU (a non-UUID OU was
+/// v5-hashed into a tenant id), then from `spiffe://cluster/org/<id>`,
+/// then, failing both, from a v5 hash of the fingerprint. So every
+/// certificate, a node's or an admin's included, named some tenant.
 fn extract_peer_identity(tls: &TlsStream<TcpStream>) -> Result<PeerIdentity, TransportError> {
     let (_, conn) = tls.get_ref();
     let certs = conn
@@ -195,106 +198,11 @@ fn extract_peer_identity(tls: &TlsStream<TcpStream>) -> Result<PeerIdentity, Tra
         .unwrap_or("unknown")
         .to_owned();
 
-    // Extract OrgId: try OU first, then SPIFFE SAN.
-    let org_id = extract_org_from_ou(&cert)
-        .or_else(|| extract_org_from_spiffe_san(&cert))
-        .unwrap_or_else(|| {
-            // Final fallback: derive from fingerprint (for certs without OU/SPIFFE).
-            OrgId(uuid::Uuid::new_v5(
-                &uuid::Uuid::NAMESPACE_X500,
-                &cert_fingerprint,
-            ))
-        });
-
     Ok(PeerIdentity {
-        org_id,
+        org_id: crate::roles::tenant_identity(leaf_der.as_ref()),
         common_name: cn,
         cert_fingerprint,
     })
-}
-
-/// Extract `OrgId` from the OU (Organizational Unit) field.
-fn extract_org_from_ou(cert: &x509_parser::certificate::X509Certificate<'_>) -> Option<OrgId> {
-    let ou_str = cert
-        .subject()
-        .iter_organizational_unit()
-        .next()?
-        .as_str()
-        .ok()?;
-
-    // Try parsing as UUID first; fall back to UUID v5 derivation.
-    if let Ok(uuid) = uuid::Uuid::parse_str(ou_str) {
-        Some(OrgId(uuid))
-    } else {
-        Some(OrgId(uuid::Uuid::new_v5(
-            &uuid::Uuid::NAMESPACE_X500,
-            ou_str.as_bytes(),
-        )))
-    }
-}
-
-/// Extract `OrgId` from a SPIFFE SAN URI: `spiffe://cluster/org/<id>` (I-Auth3).
-fn extract_org_from_spiffe_san(
-    cert: &x509_parser::certificate::X509Certificate<'_>,
-) -> Option<OrgId> {
-    use x509_parser::extensions::GeneralName;
-
-    let san_ext = cert
-        .extensions()
-        .iter()
-        .find(|ext| ext.oid == x509_parser::oid_registry::OID_X509_EXT_SUBJECT_ALT_NAME)?;
-
-    let parsed = san_ext.parsed_extension();
-    if let x509_parser::extensions::ParsedExtension::SubjectAlternativeName(san) = parsed {
-        for name in &san.general_names {
-            if let GeneralName::URI(uri) = name {
-                if let Some(org_str) = uri.strip_prefix("spiffe://cluster/org/") {
-                    if let Ok(uuid) = uuid::Uuid::parse_str(org_str) {
-                        return Some(OrgId(uuid));
-                    }
-                    return Some(OrgId(uuid::Uuid::new_v5(
-                        &uuid::Uuid::NAMESPACE_X500,
-                        org_str.as_bytes(),
-                    )));
-                }
-            }
-        }
-    }
-
-    None
-}
-
-/// Validate that a certificate's OU-derived tenant matches the expected tenant.
-///
-/// Returns `Ok(org_id)` if the certificate OU matches, or `Err` with a
-/// `TransportError::CertNotTrusted` describing the mismatch. This enforces
-/// tenant isolation on the data fabric (I-Auth1, I-T1).
-pub fn validate_tenant_cert(cert_ou: &str, expected_tenant: &str) -> Result<OrgId, TransportError> {
-    let cert_org = if let Ok(uuid) = uuid::Uuid::parse_str(cert_ou) {
-        OrgId(uuid)
-    } else {
-        OrgId(uuid::Uuid::new_v5(
-            &uuid::Uuid::NAMESPACE_X500,
-            cert_ou.as_bytes(),
-        ))
-    };
-
-    let expected_org = if let Ok(uuid) = uuid::Uuid::parse_str(expected_tenant) {
-        OrgId(uuid)
-    } else {
-        OrgId(uuid::Uuid::new_v5(
-            &uuid::Uuid::NAMESPACE_X500,
-            expected_tenant.as_bytes(),
-        ))
-    };
-
-    if cert_org == expected_org {
-        Ok(cert_org)
-    } else {
-        Err(TransportError::CertNotTrusted(format!(
-            "tenant mismatch: cert OU={cert_ou}, expected={expected_tenant}"
-        )))
-    }
 }
 
 /// Credential type presented during authentication.
@@ -322,18 +230,6 @@ pub fn validate_data_fabric_credential(kind: CredentialKind) -> Result<(), Trans
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // ---------------------------------------------------------------
-    // Scenario: Valid tenant certificate — connection accepted
-    // ---------------------------------------------------------------
-    #[test]
-    fn valid_tenant_cert_accepted() {
-        let result = validate_tenant_cert("org-pharma", "org-pharma");
-        assert!(result.is_ok());
-        let org = result.unwrap();
-        // OrgId is derived deterministically from the OU string.
-        assert_ne!(org.0, uuid::Uuid::nil());
-    }
 
     // ---------------------------------------------------------------
     // Scenario: Invalid certificate — connection rejected
@@ -365,23 +261,6 @@ mod tests {
                 assert!(msg.contains("certificate expired"));
             }
             _ => panic!("expected TlsHandshakeFailed"),
-        }
-    }
-
-    // ---------------------------------------------------------------
-    // Scenario: Certificate tenant mismatch — data access denied
-    // ---------------------------------------------------------------
-    #[test]
-    fn tenant_mismatch_denied() {
-        let result = validate_tenant_cert("org-pharma", "org-biotech");
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            TransportError::CertNotTrusted(msg) => {
-                assert!(msg.contains("tenant mismatch"));
-                assert!(msg.contains("org-pharma"));
-                assert!(msg.contains("org-biotech"));
-            }
-            _ => panic!("expected CertNotTrusted"),
         }
     }
 
@@ -418,16 +297,5 @@ mod tests {
     fn tenant_cert_data_fabric_accepted() {
         let result = validate_data_fabric_credential(CredentialKind::TenantCert);
         assert!(result.is_ok());
-    }
-
-    // ---------------------------------------------------------------
-    // UUID OU is parsed directly
-    // ---------------------------------------------------------------
-    #[test]
-    fn validate_tenant_cert_uuid_ou() {
-        let uuid_str = "550e8400-e29b-41d4-a716-446655440000";
-        let result = validate_tenant_cert(uuid_str, uuid_str);
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap().0, uuid::Uuid::parse_str(uuid_str).unwrap());
     }
 }

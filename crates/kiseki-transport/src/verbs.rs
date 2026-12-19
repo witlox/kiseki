@@ -27,7 +27,6 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::error::TransportError;
 use crate::traits::{Connection, PeerIdentity, Transport};
-use kiseki_common::ids::OrgId;
 
 // ---------------------------------------------------------------------------
 // ibverbs FFI declarations (subset needed for RC QP transport)
@@ -543,7 +542,7 @@ impl Transport for VerbsTransport {
         // Build peer identity from the connection context.
         // In production, identity comes from mTLS on the sideband channel.
         let identity = PeerIdentity {
-            org_id: OrgId(uuid::Uuid::nil()),
+            org_id: None,
             common_name: format!("verbs-peer-{addr}"),
             cert_fingerprint: [0u8; 32],
         };
@@ -649,7 +648,7 @@ pub async fn accept_verbs_connection(
     stream.flush().await?;
 
     let identity = PeerIdentity {
-        org_id: OrgId(uuid::Uuid::nil()),
+        org_id: None,
         common_name: format!("verbs-peer-{remote}"),
         cert_fingerprint: [0u8; 32],
     };

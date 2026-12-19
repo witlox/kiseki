@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use crate::health::{HealthConfig, TransportHealthTracker};
 use crate::traits::PeerIdentity;
-use kiseki_common::ids::OrgId;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// Available fabric transport types, ordered by preference (fastest first).
@@ -267,7 +266,7 @@ impl DynConnection {
     #[must_use]
     pub fn anonymous_identity(addr: SocketAddr) -> PeerIdentity {
         PeerIdentity {
-            org_id: OrgId(uuid::Uuid::nil()),
+            org_id: None,
             common_name: format!("anon-{addr}"),
             cert_fingerprint: [0u8; 32],
         }
