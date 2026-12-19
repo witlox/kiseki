@@ -2665,43 +2665,48 @@ async fn fan_out_audit(
 /// `KISEKI_AUDIT_CROSS_TENANT_READ`. Writing it to the *tenant's* shard
 /// rather than the system shard is deliberate: the party with an interest
 /// in knowing their audit trail was read is the tenant.
-fn record_cross_tenant_audit_read(
+///
+/// Committed before the read (route (a), D29d(d), 2026-12-19): `Err`
+/// means the read must be refused, or the tenant's trail would miss it.
+async fn record_cross_tenant_audit_read(
     state: &UiState,
     tenant: kiseki_common::ids::OrgId,
     endpoint: &str,
-) {
+) -> Result<(), kiseki_audit::error::AuditError> {
     use kiseki_audit::event::{AuditEvent, AuditEventType};
     use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let Some(audit) = state.audit.as_ref() else {
-        return;
+        return Ok(());
     };
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
-    audit.append(AuditEvent {
-        sequence: kiseki_common::ids::SequenceNumber(0),
-        timestamp: DeltaTimestamp {
-            hlc: HybridLogicalClock {
-                physical_ms: now_ms,
-                logical: 0,
-                node_id: kiseki_common::ids::NodeId(state.node_info.node_id),
+    audit
+        .append_committed(AuditEvent {
+            sequence: kiseki_common::ids::SequenceNumber(0),
+            timestamp: DeltaTimestamp {
+                hlc: HybridLogicalClock {
+                    physical_ms: now_ms,
+                    logical: 0,
+                    node_id: kiseki_common::ids::NodeId(state.node_info.node_id),
+                },
+                wall: WallTime {
+                    millis_since_epoch: now_ms,
+                    timezone: "UTC".into(),
+                },
+                quality: ClockQuality::Ntp,
             },
-            wall: WallTime {
-                millis_since_epoch: now_ms,
-                timezone: "UTC".into(),
-            },
-            quality: ClockQuality::Ntp,
-        },
-        event_type: AuditEventType::AdminAction,
-        tenant_id: Some(tenant),
-        actor: "cluster-admin".to_string(),
-        description: format!(
-            "cluster-admin read this tenant's audit events via {endpoint} \
+            event_type: AuditEventType::AdminAction,
+            tenant_id: Some(tenant),
+            actor: "cluster-admin".to_string(),
+            description: format!(
+                "cluster-admin read this tenant's audit events via {endpoint} \
 (permitted by KISEKI_AUDIT_CROSS_TENANT_READ)"
-        ),
-    });
+            ),
+        })
+        .await
 }
 
 /// The refusal body for a tenant-scoped audit query the operator has not
@@ -2741,7 +2746,18 @@ async fn api_audit_query(
         // coordinator already recorded it; recording again on every node
         // would multiply one operator action into N events.
         if !params.no_fanout {
-            record_cross_tenant_audit_read(&state, tenant, "/admin/audit/query");
+            if let Err(e) =
+                record_cross_tenant_audit_read(&state, tenant, "/admin/audit/query").await
+            {
+                return (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(serde_json::json!({
+                        "error": format!("audit log: {e}; the read could not be recorded"),
+                        "events": [],
+                    })),
+                )
+                    .into_response();
+            }
         }
     }
     let event_type = parse_event_type(params.event_type.as_deref());
@@ -3018,7 +3034,15 @@ KISEKI_AUDIT_CROSS_TENANT_READ=true to opt in.</span></div>",
         ));
     }
     if let Some(tenant) = tenant_id {
-        record_cross_tenant_audit_read(&state, tenant, "/ui/fragment/audit-table");
+        if record_cross_tenant_audit_read(&state, tenant, "/ui/fragment/audit-table")
+            .await
+            .is_err()
+        {
+            return Html(String::from(
+                "<div class=\"alert-row\"><span class=\"dot red\"></span><span class=\"msg\">\
+The audit log could not record this read, so it is not shown.</span></div>",
+            ));
+        }
     }
     let event_type = parse_event_type(params.event_type.as_deref());
     let query = AuditQuery {
@@ -4348,6 +4372,38 @@ mod tests {
         .await
         .into_response()
         .status()
+    }
+
+    async fn tenant_audit_query(state: UiState) -> axum::http::StatusCode {
+        let params: AuditQueryParams = serde_json::from_value(serde_json::json!({
+            "tenant": uuid::Uuid::from_u128(7).to_string(),
+            "local_only": true,
+        }))
+        .expect("params");
+        api_audit_query(State(state), Query(params))
+            .await
+            .into_response()
+            .status()
+    }
+
+    /// D29d(d), route (a): an opted-in cross-tenant audit read whose record
+    /// the log refuses is not served; with a working log it is recorded in
+    /// the tenant's shard.
+    #[tokio::test]
+    async fn a_cross_tenant_audit_read_the_log_cannot_record_is_refused() {
+        let mut refused = drain_state(Arc::new(RefusingAudit)).await;
+        refused.auth.audit_cross_tenant_read = true;
+        assert_eq!(
+            tenant_audit_query(refused).await,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        let log = Arc::new(kiseki_audit::store::AuditLog::new());
+        let mut ok = drain_state(Arc::clone(&log) as AuditHandle).await;
+        ok.auth.audit_cross_tenant_read = true;
+        assert_eq!(tenant_audit_query(ok).await, axum::http::StatusCode::OK);
+        let tenant = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(7));
+        assert_eq!(log.tenant_export(tenant).len(), 1);
     }
 
     /// Adversary 2026-12-19: cancelling a drain on a node the cluster does
