@@ -8565,3 +8565,46 @@ check passed.
   - Gate: 9 ENFORCED, 16 WIRED, 20 UNBUILT.
 - **Next (loop):** I-NG7, the data-plane audit (the native SAN interceptor
   uses `NullAuditSink`).
+- **I-NG7, still UNBUILT, first slice (2026-12-19):**
+  - `native_audit::AuditLogSink` replaces `NullAuditSink`: the gRPC SAN
+    interceptor's refusals become `AuthFailure` records. Unit test
+    `a_refused_native_connection_is_recorded`.
+  - The wiring is not tested end to end. The native-gateway scenarios
+    drive the interceptor in process.
+  - **Found:** no protocol records an accepted data-plane operation, so
+    `I_NG7 := DeferredRecorded E .dataPlane` is unmet everywhere, not
+    only on the native path. The TCP-framed listener and the other
+    boundary rejections record nothing either.
+  - **D30c:** the data-plane audit design (emission layer, δ_A window,
+    gap records, backpressure exception, hot-path cost). An architect
+    pass was requested; its answer is recorded when it lands.
+- **D30c, architect verdict (2026-12-19, read-only pass):**
+  - **Emission point:** the `Ok` arms of `InMemoryGateway`'s `read`,
+    `write_impl`, `complete_multipart`, `delete` and `delete_by_name`.
+    That covers every accepted op exactly once, because a forwarded write
+    is `Err(ForwardToLeader)` at its origin.
+  - **Bypasses:** NFS `nfs_ops.rs:464-470` and the fully buffered branch
+    of pNFS `op_read_ds` serve reads from write buffers without calling
+    the gateway. `TheoremModel.lean:310` counts reads as `.dataPlane`, so
+    these branches need their own emit.
+  - **Record shape:** `AuditEvent` has no namespace or workflow_ref field,
+    and `ReadRequest` carries no principal. Add an `OpContext` to the
+    requests and a trailing `detail` field. The latter needs a new Raft
+    command variant, because postcard is positional.
+  - **Mechanics:** a bounded channel feeds one writer per node, which
+    flushes at most every δ_A/2. Overload makes the sender await; it
+    never drops a record. Each flush writes a checkpoint, and boot appends
+    a gap record per served tenant. Backpressure tenants append
+    synchronously. kiseki-audit has nothing to reuse here.
+  - **Blocked on D29a (decided here, not a rule-8 conflict):** the
+    `AuditLog` is in memory and never evicts. At the measured NFS GET rate
+    it would grow by about 18 GB an hour. Data-plane emission waits for
+    the durable sink. Emitting into the in-memory log would trade a
+    missing record for an OOM.
+  - **Analyst, owed (D30d):** I-NG7's text is wrong in two places. It
+    says records are "identical in shape to the existing S3 / NFS / FUSE
+    events", but none exist. It says emission "auto-fires through
+    `GatewayOps`", but the buffered reads bypass the gateway. FUSE
+    client-cache hits never reach the server, yet E_sec names FUSE. The
+    D29b entry above still says "route (c)"; the amendment chose deferred
+    route (a).

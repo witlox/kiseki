@@ -3956,10 +3956,13 @@ pub async fn run_main(
     // the other data-path services. The interceptor wraps the same
     // tower stack; in plaintext development mode it falls through to a
     // synthetic dev principal (the runtime is single-tenant in that
-    // posture). Audit emission uses NullAuditSink today; Phase 4
-    // follow-up replaces it with the real `kiseki-audit` adapter.
+    // posture). A refusal is recorded in the cluster audit log (I-NG7's
+    // rejection half, I-A7); before 2026-12-19 this was `NullAuditSink`.
     let native_audit: std::sync::Arc<dyn kiseki_gateway::native::san_interceptor::AuditSink> =
-        std::sync::Arc::new(kiseki_gateway::native::san_interceptor::NullAuditSink);
+        std::sync::Arc::new(crate::native_audit::AuditLogSink::new(
+            Arc::clone(&audit_for_ui),
+            cfg.node_id,
+        ));
     let native_intercept = std::sync::Arc::new(
         kiseki_gateway::native::san_interceptor::SanInterceptor::new(
             native_audit,
