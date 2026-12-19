@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -291,7 +291,8 @@
+     /// the admin's identity, after it took effect. Only the transitions the
+     /// shipped code makes are recorded: joining a pool and removal.
+     fn audit_device_transition(&self, admin: &str, description: String) {
+-        self.append_admin_record(admin, description);
++        // MUTANT (I-D2): the record is dropped.
++        let _ = (self, admin, description);
+     }
+ 
+     /// An `AdminAction` record in the cluster audit log, attributed to

@@ -8536,3 +8536,32 @@ check passed.
 - **Next (loop):** the remaining A-row audit lemmas: I-T4c (pool RPCs),
   I-D2 (device transitions), then I-NG7. Each is "UNBUILT against #336"
   and may be stale like I-N6. Re-check first.
+- **I-T4c, UNBUILT → WIRED (2026-12-19):**
+  - The row's finding was still true: the pool RPCs emitted nothing.
+  - `audit_pool_modification` now records `CreatePool`,
+    `SetPoolDurability`, `SetPoolThresholds` and `RebalancePool` with the
+    caller's identity, after the change took effect.
+  - Unit test `pool_modifications_are_audited_with_the_admin` records the
+    applied change and not the refused one. Mutant `I-T4c.patch` is killed
+    by that test.
+  - **Partial:** records are system-scoped. Routing them to each affected
+    tenant's shard needs a pool → tenant map that does not exist.
+    **D30a, architect, owed:** derive the map from namespace placement
+    (`size_band_pools`, tier policy, default chain), or wait for
+    ADR-051's reverse index.
+  - Gate: 9 ENFORCED, 15 WIRED, 21 UNBUILT.
+- **Next (loop):** I-D2, the device transitions.
+- **I-D2, UNBUILT → WIRED (2026-12-19):**
+  - Production makes two device transitions: a device joining a pool
+    (`AddDevice`) and its removal (`RemoveDevice`). Both are now recorded
+    with the admin's identity, after the change took effect.
+  - `EvacuateDevice` changes no state, so it records nothing.
+  - Health-driven Degraded and Failed transitions have no producer.
+    **D30b, owed:** when the device state machine is built, every
+    transition records.
+  - Pool and device records now share `append_admin_record`. The I-T4c
+    patch was regenerated against it; both mutants are killed by their
+    unit tests.
+  - Gate: 9 ENFORCED, 16 WIRED, 20 UNBUILT.
+- **Next (loop):** I-NG7, the data-plane audit (the native SAN interceptor
+  uses `NullAuditSink`).

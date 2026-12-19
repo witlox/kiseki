@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -284,7 +284,8 @@
+     /// each affected tenant's shard needs a pool -> tenant map that does not
+     /// exist (owed, D30a). The Lean lemma `I_T4c` requires the record.
+     fn audit_pool_modification(&self, admin: &str, description: String) {
+-        self.append_admin_record(admin, description);
++        // MUTANT (I-T4c): the record is dropped.
++        let _ = (self, admin, description);
+     }
+ 
+     /// I-D2: record a device state transition a cluster admin caused, with
