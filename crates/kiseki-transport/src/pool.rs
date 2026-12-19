@@ -164,7 +164,6 @@ impl<T: Transport> ConnectionPool<T> {
 mod tests {
     use super::*;
     use crate::traits::{Connection, PeerIdentity, Transport};
-    use kiseki_common::ids::OrgId;
     use std::pin::Pin;
     use std::task::{Context, Poll};
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -180,7 +179,7 @@ mod tests {
             Self {
                 remote: addr,
                 identity: PeerIdentity {
-                    org_id: OrgId(uuid::Uuid::nil()),
+                    org_id: None,
                     common_name: "test".into(),
                     cert_fingerprint: [0u8; 32],
                 },

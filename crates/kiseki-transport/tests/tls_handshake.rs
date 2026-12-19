@@ -68,6 +68,16 @@ fn generate_node_cert(
     cn: &str,
     ip: std::net::IpAddr,
 ) -> (String, String) {
+    generate_cert_with_uri(ca, cn, ip, None)
+}
+
+/// [`generate_node_cert`], plus a URI SAN if given.
+fn generate_cert_with_uri(
+    ca: &Issuer<'_, KeyPair>,
+    cn: &str,
+    ip: std::net::IpAddr,
+    uri: Option<&str>,
+) -> (String, String) {
     let mut params =
         CertificateParams::new(Vec::<String>::new()).unwrap_or_else(|_| unreachable!());
     params.is_ca = rcgen::IsCa::NoCa;
@@ -78,6 +88,11 @@ fn generate_node_cert(
         .distinguished_name
         .push(rcgen::DnType::OrganizationalUnitName, "test-tenant");
     params.subject_alt_names.push(rcgen::SanType::IpAddress(ip));
+    if let Some(uri) = uri {
+        params.subject_alt_names.push(rcgen::SanType::URI(
+            rcgen::string::Ia5String::try_from(uri).unwrap_or_else(|_| unreachable!()),
+        ));
+    }
 
     let key_pair = KeyPair::generate().unwrap_or_else(|_| unreachable!());
     let cert = params
@@ -268,50 +283,61 @@ async fn connect_timeout_fires() {
     );
 }
 
+/// I-Auth3, I-NG21: the peer's tenant is read from its single canonical
+/// `spiffe://kiseki/tenant/<uuid>` SAN, and nowhere else. An OU names no
+/// tenant. Before 2026-12-19 the OU "test-tenant" was v5-hashed into one.
 #[tokio::test]
-async fn ou_extracted_as_org_id() {
+async fn only_the_canonical_tenant_san_names_the_peer_tenant() {
     ensure_crypto_provider();
     let ca = generate_ca();
-    let (server_cert, server_key) = generate_node_cert(
-        &ca.issuer,
-        "server",
-        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-    );
-    let (client_cert, client_key) = generate_node_cert(
-        &ca.issuer,
-        "client",
-        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-    );
+    let lo = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    let org = uuid::Uuid::from_u128(0x5eed);
+    let (client_cert, client_key) = generate_node_cert(&ca.issuer, "client", lo);
+    let config = || {
+        TlsConfig::from_pem(
+            ca.ca_pem.as_bytes(),
+            client_cert.as_bytes(),
+            client_key.as_bytes(),
+        )
+        .unwrap_or_else(|_| unreachable!())
+    };
 
-    let addr = start_echo_server(&ca.ca_pem, &server_cert, &server_key).await;
-
-    let config = TlsConfig::from_pem(
-        ca.ca_pem.as_bytes(),
-        client_cert.as_bytes(),
-        client_key.as_bytes(),
-    )
-    .unwrap_or_else(|_| unreachable!());
-    let transport = TcpTlsTransport::new(config);
-
-    let conn = transport
+    // OU "test-tenant", no tenant SAN: no tenant.
+    let (ou_cert, ou_key) = generate_node_cert(&ca.issuer, "server", lo);
+    let addr = start_echo_server(&ca.ca_pem, &ou_cert, &ou_key).await;
+    let conn = TcpTlsTransport::new(config())
         .connect(addr)
         .await
         .unwrap_or_else(|e| panic!("connect: {e}"));
+    assert_eq!(conn.peer_identity().org_id, None, "an OU named a tenant");
+    assert_eq!(conn.peer_identity().common_name, "server");
 
-    let identity = conn.peer_identity();
+    // The legacy `spiffe://cluster/org/<id>` form: no tenant.
+    let legacy = format!("spiffe://cluster/org/{org}");
+    let (l_cert, l_key) = generate_cert_with_uri(&ca.issuer, "server", lo, Some(&legacy));
+    let addr = start_echo_server(&ca.ca_pem, &l_cert, &l_key).await;
+    let conn = TcpTlsTransport::new(config())
+        .connect(addr)
+        .await
+        .unwrap_or_else(|e| panic!("connect: {e}"));
+    assert_eq!(
+        conn.peer_identity().org_id,
+        None,
+        "the legacy SAN named a tenant"
+    );
 
-    // Server cert has OU="test-tenant" → OrgId via UUID v5.
-    let expected_org = kiseki_common::ids::OrgId(uuid::Uuid::new_v5(
-        &uuid::Uuid::NAMESPACE_X500,
-        b"test-tenant",
-    ));
-    assert_eq!(identity.org_id, expected_org);
-
-    // CN should be "server".
-    assert_eq!(identity.common_name, "server");
-
-    // Fingerprint non-zero.
-    assert_ne!(identity.cert_fingerprint, [0u8; 32]);
+    // The canonical SAN: that tenant.
+    let canonical = format!("spiffe://kiseki/tenant/{org}");
+    let (t_cert, t_key) = generate_cert_with_uri(&ca.issuer, "server", lo, Some(&canonical));
+    let addr = start_echo_server(&ca.ca_pem, &t_cert, &t_key).await;
+    let conn = TcpTlsTransport::new(config())
+        .connect(addr)
+        .await
+        .unwrap_or_else(|e| panic!("connect: {e}"));
+    assert_eq!(
+        conn.peer_identity().org_id,
+        Some(kiseki_common::ids::OrgId(org))
+    );
 }
 
 #[tokio::test]

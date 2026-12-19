@@ -7961,3 +7961,37 @@ check passed.
     `api-contracts.md` lists the caller as Tenant Admin.
   - `GetOrganization` by the cluster admin may be tenant config under
     I-T4. Left allowed, as provisioning reads it.
+
+**Merged (2026-12-19):** PR #407, `91bfa13a` (D26a-ii). Every required
+check passed.
+
+### `tcp_tls` reads the tenant from the canonical SAN only (2026-12-19)
+
+- **Found** (recorded at D26a, fixed here). `extract_peer_identity` took
+  a peer's tenant from:
+  1. the first OU, v5-hashing a non-UUID OU;
+  2. then `spiffe://cluster/org/<id>`;
+  3. then a v5 hash of the certificate fingerprint.
+
+  So every certificate named some tenant, a node's or an admin's
+  included. That contradicts I-Auth3 and I-NG21. `validate_tenant_cert`
+  matched tenants by OU.
+- **Exposure:** latent. `TcpTlsTransport` has no production caller; only
+  `kiseki-transport`'s own tests use it, and nothing reads
+  `PeerIdentity.org_id` outside them.
+- **Fix:**
+  - `PeerIdentity.org_id` is now `Option<OrgId>`, filled by
+    `roles::tenant_identity`: exactly one canonical
+    `spiffe://kiseki/tenant/<uuid>` SAN.
+  - The verbs, CXI, selector and pool code invented a nil tenant; it now
+    reports `None`.
+  - `validate_tenant_cert`, which had no caller, is deleted along with
+    its three unit tests.
+- **Test:** `tls_handshake.rs`
+  `only_the_canonical_tenant_san_names_the_peer_tenant`, over real mTLS
+  handshakes:
+  - an OU-only certificate gives `None`;
+  - the legacy `cluster/org` SAN gives `None`;
+  - the canonical SAN gives that tenant.
+- `kiseki-transport` tests pass. `cargo check --features cxi,verbs`
+  passes.

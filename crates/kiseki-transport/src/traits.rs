@@ -19,9 +19,11 @@ use crate::error::TransportError;
 /// downstream code uses for tenant-scoping (I-T1) and audit (I-A1).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PeerIdentity {
-    /// Tenant organization extracted from the certificate's OU or
-    /// SPIFFE URI (`spiffe://cluster/org/<org_id>`).
-    pub org_id: OrgId,
+    /// The tenant named by the certificate's single canonical
+    /// `spiffe://kiseki/tenant/<uuid>` SAN (I-NG21), or `None` for any
+    /// other certificate (a node's, an admin's, a malformed one) and for
+    /// a transport that authenticates no certificate.
+    pub org_id: Option<OrgId>,
     /// The certificate's Subject Common Name (or SPIFFE URI).
     pub common_name: String,
     /// SHA-256 fingerprint of the peer's leaf certificate.
