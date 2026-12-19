@@ -755,43 +755,7 @@ mod tests {
         assert_eq!(plan(&v, &set(&[2]), 3), DrainStep::Idle);
     }
 
-    /// An audit store that refuses every committed append.
-    struct RefusingAudit;
-    impl kiseki_audit::AuditOps for RefusingAudit {
-        fn append(&self, _e: kiseki_audit::event::AuditEvent) {}
-        fn query(
-            &self,
-            _q: &kiseki_audit::store::AuditQuery,
-        ) -> Vec<kiseki_audit::event::AuditEvent> {
-            Vec::new()
-        }
-        fn tip(&self, _t: Option<kiseki_common::ids::OrgId>) -> kiseki_common::ids::SequenceNumber {
-            kiseki_common::ids::SequenceNumber(0)
-        }
-        fn total_events(&self) -> usize {
-            0
-        }
-        fn tenant_export(
-            &self,
-            _t: kiseki_common::ids::OrgId,
-        ) -> Vec<kiseki_audit::event::AuditEvent> {
-            Vec::new()
-        }
-        fn append_committed<'a>(
-            &'a self,
-            _e: kiseki_audit::event::AuditEvent,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<Output = Result<(), kiseki_audit::error::AuditError>>
-                    + Send
-                    + 'a,
-            >,
-        > {
-            Box::pin(std::future::ready(Err(
-                kiseki_audit::error::AuditError::Unavailable,
-            )))
-        }
-    }
+    use kiseki_audit::testing::RefusingAudit;
 
     /// D29d(d), route (a), for I-N6: an eviction or abort the audit log
     /// cannot record is not proposed; with a working log it is recorded

@@ -105,6 +105,7 @@ pprof = { version = "0.15", features = ["flamegraph"], optional = true }
 dhat = { version = "0.3", optional = true }
 
 [dev-dependencies]
+kiseki-audit = { workspace = true, features = ["testing"] }
 tempfile = "3"
 # Drives axum routers through `oneshot` in middleware tests without
 # binding a real TCP socket. Axum re-exports tower internally; the

@@ -23,6 +23,10 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 
+[features]
+# Test doubles for crates that test their audit-failure paths.
+testing = []
+
 [dev-dependencies]
 tempfile = "3"
 # postcard: the on-disk encoding for AuditCommand (via FjallLogStore), so
