@@ -121,6 +121,27 @@ pub trait AuditOps {
 
     /// Tenant-scoped export (I-A2).
     fn tenant_export(&self, tenant_id: OrgId) -> Vec<AuditEvent>;
+
+    /// Append `event` and resolve once it is durable in 𝒜, or fail.
+    ///
+    /// The path for immediate-class records (`theorem.md` §4 (A) route
+    /// (a)). The caller appends *before* the effect and aborts the
+    /// operation on `Err`, then appends an outcome record after it
+    /// (D29d(d), 2026-12-19): a record written after the effect is lost
+    /// by a crash between the two.
+    ///
+    /// The default is for stores whose `append` cannot fail (the
+    /// in-memory and single-node logs): it appends and succeeds. A
+    /// replicated store overrides it to await its quorum commit.
+    fn append_committed<'a>(
+        &'a self,
+        event: AuditEvent,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), crate::error::AuditError>> + Send + 'a>,
+    > {
+        self.append(event);
+        Box::pin(std::future::ready(Ok(())))
+    }
 }
 
 /// Shard key: either a tenant or the system shard.

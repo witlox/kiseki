@@ -279,28 +279,93 @@ impl StorageAdminGrpc {
         });
     }
 
-    /// I-T4c: record a cluster admin's pool modification, with the admin's
-    /// identity, after it took effect. System-scoped for now: routing it to
-    /// each affected tenant's shard needs a pool -> tenant map that does not
+    /// I-T4c: run a cluster admin's pool modification under audit, with
+    /// the admin's identity. System-scoped for now: routing it to each
+    /// affected tenant's shard needs a pool -> tenant map that does not
     /// exist (owed, D30a). The Lean lemma `I_T4c` requires the record.
-    fn audit_pool_modification(&self, admin: &str, description: String) {
-        self.append_admin_record(admin, description);
+    async fn audit_pool_modification<T, Fut>(
+        &self,
+        admin: &str,
+        action: String,
+        effect: Fut,
+        detail: impl FnOnce(&T) -> String,
+    ) -> Result<T, Status>
+    where
+        Fut: std::future::Future<Output = Result<T, Status>>,
+    {
+        self.audited(admin, action, effect, detail).await
     }
 
-    /// I-D2: record a device state transition a cluster admin caused, with
-    /// the admin's identity, after it took effect. Only the transitions the
-    /// shipped code makes are recorded: joining a pool and removal.
-    fn audit_device_transition(&self, admin: &str, description: String) {
-        self.append_admin_record(admin, description);
+    /// I-D2: run a device state transition a cluster admin caused under
+    /// audit, with the admin's identity. Only the transitions the shipped
+    /// code makes are recorded: joining a pool and removal.
+    async fn audit_device_transition<T, Fut>(
+        &self,
+        admin: &str,
+        action: String,
+        effect: Fut,
+    ) -> Result<T, Status>
+    where
+        Fut: std::future::Future<Output = Result<T, Status>>,
+    {
+        self.audited(admin, action, effect, |_| String::new()).await
     }
 
-    /// An `AdminAction` record in the cluster audit log, attributed to
-    /// `actor`. The timestamp is filled by `AuditOps::append` (ADR-057 §4).
-    fn append_admin_record(&self, actor: &str, description: String) {
+    /// An immediate-class admin action under audit (`theorem.md` §4 (A)
+    /// route (a); D29d(d), 2026-12-19):
+    ///
+    /// 1. `"<action>: requested"` is appended and awaited *before* the
+    ///    effect. If the audit log cannot take it, the effect is not
+    ///    attempted and the caller gets `UNAVAILABLE`.
+    /// 2. The effect runs.
+    /// 3. `"<action>: applied"` or `"<action>: refused: <reason>"` is
+    ///    appended. A failure here is logged, not returned: the effect has
+    ///    already happened, and the trail shows the request with no
+    ///    outcome.
+    ///
+    /// Without an audit store wired (tests, tools) the effect just runs.
+    async fn audited<T, Fut>(
+        &self,
+        admin: &str,
+        action: String,
+        effect: Fut,
+        detail: impl FnOnce(&T) -> String,
+    ) -> Result<T, Status>
+    where
+        Fut: std::future::Future<Output = Result<T, Status>>,
+    {
         let Some(audit) = self.audit.as_ref() else {
-            return;
+            return effect.await;
         };
-        audit.append(kiseki_audit::event::AuditEvent {
+        audit
+            .append_committed(self.admin_record(admin, format!("{action}: requested")))
+            .await
+            .map_err(|e| Status::unavailable(format!("audit log: {e}; {action} not attempted")))?;
+        let result = effect.await;
+        let outcome = match &result {
+            Ok(t) => match detail(t) {
+                d if d.is_empty() => format!("{action}: applied"),
+                d => format!("{action}: applied ({d})"),
+            },
+            Err(status) => format!("{action}: refused: {}", status.message()),
+        };
+        if let Err(e) = audit
+            .append_committed(self.admin_record(admin, outcome))
+            .await
+        {
+            tracing::warn!(
+                error = %e,
+                action = %action,
+                "audit: outcome record failed; the trail shows the request with no outcome",
+            );
+        }
+        result
+    }
+
+    /// An `AdminAction` event for `actor`, system-scoped, timestamp left
+    /// for the store to fill.
+    fn admin_record(&self, actor: &str, description: String) -> kiseki_audit::event::AuditEvent {
+        kiseki_audit::event::AuditEvent {
             sequence: kiseki_common::ids::SequenceNumber(0),
             timestamp: kiseki_common::time::DeltaTimestamp {
                 hlc: kiseki_common::time::HybridLogicalClock {
@@ -318,7 +383,7 @@ impl StorageAdminGrpc {
             tenant_id: None,
             actor: actor.to_owned(),
             description,
-        });
+        }
     }
 
     /// Record an administrator-initiated action in the cluster audit log.
@@ -708,19 +773,21 @@ impl StorageAdminService for StorageAdminGrpc {
                 id: r.device_id,
                 online: true,
             };
-            store
-                .add_device_to_pool(&r.pool_name, device)
-                .await
-                .map_err(|e| {
-                    if e.contains("not found") {
-                        Status::not_found(e)
-                    } else if e.contains("already") {
-                        Status::already_exists(e)
-                    } else {
-                        Status::internal(e)
-                    }
-                })?;
-            self.audit_device_transition(&admin, description);
+            self.audit_device_transition(&admin, description, async {
+                store
+                    .add_device_to_pool(&r.pool_name, device)
+                    .await
+                    .map_err(|e| {
+                        if e.contains("not found") {
+                            Status::not_found(e)
+                        } else if e.contains("already") {
+                            Status::already_exists(e)
+                        } else {
+                            Status::internal(e)
+                        }
+                    })
+            })
+            .await?;
             Ok(Response::new(pb::AddDeviceResponse {
                 committed_at_log_index: 0,
             }))
@@ -743,14 +810,16 @@ impl StorageAdminService for StorageAdminGrpc {
             if id.is_empty() {
                 return Err(Status::invalid_argument("device_id is required"));
             }
-            store.remove_device(&id).await.map_err(|e| {
-                if e.contains("not found") {
-                    Status::not_found(e)
-                } else {
-                    Status::internal(e)
-                }
-            })?;
-            self.audit_device_transition(&admin, format!("device {id}: -> Removed"));
+            self.audit_device_transition(&admin, format!("device {id}: -> Removed"), async {
+                store.remove_device(&id).await.map_err(|e| {
+                    if e.contains("not found") {
+                        Status::not_found(e)
+                    } else {
+                        Status::internal(e)
+                    }
+                })
+            })
+            .await?;
             Ok(Response::new(pb::RemoveDeviceResponse {
                 committed_at_log_index: 0,
             }))
@@ -936,14 +1005,21 @@ impl StorageAdminService for StorageAdminGrpc {
                 replication_ceiling_bytes,
                 requires_migration: r.requires_migration,
             };
-            store.add_pool(pool).await.map_err(|e| {
-                if e.contains("already exists") {
-                    Status::already_exists(e)
-                } else {
-                    Status::internal(e)
-                }
-            })?;
-            self.audit_pool_modification(&admin, format!("CreatePool {pool_name}"));
+            self.audit_pool_modification(
+                &admin,
+                format!("CreatePool {pool_name}"),
+                async {
+                    store.add_pool(pool).await.map_err(|e| {
+                        if e.contains("already exists") {
+                            Status::already_exists(e)
+                        } else {
+                            Status::internal(e)
+                        }
+                    })
+                },
+                |()| String::new(),
+            )
+            .await?;
             Ok(Response::new(pb::CreatePoolResponse {
                 committed_at_log_index: 0,
             }))
@@ -972,22 +1048,26 @@ impl StorageAdminService for StorageAdminGrpc {
                 r.ec_data_shards,
                 r.ec_parity_shards,
             )?;
-            store
-                .set_pool_durability(&r.pool_name, strategy)
-                .await
-                .map_err(|e| {
-                    if e.contains("not found") {
-                        Status::not_found(e)
-                    } else if e.contains("non-empty") {
-                        Status::failed_precondition(e)
-                    } else {
-                        Status::internal(e)
-                    }
-                })?;
             self.audit_pool_modification(
                 &admin,
                 format!("SetPoolDurability {}: {strategy:?}", r.pool_name),
-            );
+                async {
+                    store
+                        .set_pool_durability(&r.pool_name, strategy)
+                        .await
+                        .map_err(|e| {
+                            if e.contains("not found") {
+                                Status::not_found(e)
+                            } else if e.contains("non-empty") {
+                                Status::failed_precondition(e)
+                            } else {
+                                Status::internal(e)
+                            }
+                        })
+                },
+                |()| String::new(),
+            )
+            .await?;
             Ok(Response::new(pb::SetPoolDurabilityResponse {
                 committed_at_log_index: 0,
             }))
@@ -1032,9 +1112,6 @@ impl StorageAdminService for StorageAdminGrpc {
                 readonly_pct: Some(r.readonly_threshold_pct),
                 target_fill_pct: Some(r.target_fill_pct),
             };
-            deps.thresholds
-                .set(&r.pool_name, thresholds)
-                .map_err(Status::invalid_argument)?;
             self.audit_pool_modification(
                 &admin,
                 format!(
@@ -1045,7 +1122,14 @@ impl StorageAdminService for StorageAdminGrpc {
                     r.readonly_threshold_pct,
                     r.target_fill_pct
                 ),
-            );
+                async {
+                    deps.thresholds
+                        .set(&r.pool_name, thresholds)
+                        .map_err(Status::invalid_argument)
+                },
+                |()| String::new(),
+            )
+            .await?;
             Ok(Response::new(pb::SetPoolThresholdsResponse {
                 committed_at_log_index: 0,
             }))
@@ -1089,8 +1173,14 @@ impl StorageAdminService for StorageAdminGrpc {
                 "RebalancePool {} at {} MB/s",
                 r.pool_name, r.throughput_mb_s
             );
-            let rebalance_id = deps.rebalance.record(r.pool_name, r.throughput_mb_s);
-            self.audit_pool_modification(&admin, format!("{description} (id {rebalance_id})"));
+            let rebalance_id = self
+                .audit_pool_modification(
+                    &admin,
+                    description,
+                    async { Ok(deps.rebalance.record(r.pool_name, r.throughput_mb_s)) },
+                    |id| format!("id {id}"),
+                )
+                .await?;
             Ok(Response::new(pb::RebalancePoolResponse { rebalance_id }))
         })
         .await
@@ -3411,18 +3501,21 @@ mod tests {
             .iter()
             .map(|e| (e.actor.clone(), e.description.clone()))
             .collect();
-        assert_eq!(
-            lines,
-            vec![(
-                "CN=ops-alice".to_owned(),
-                "device dev-1: -> Removed".to_owned()
-            )],
-            "I-D2: the applied transition, with its admin; not the refused one"
+        let alice = |d: &str| ("CN=ops-alice".to_owned(), d.to_owned());
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert_eq!(lines[0], alice("device dev-1: -> Removed: requested"));
+        assert_eq!(lines[1], alice("device dev-1: -> Removed: applied"));
+        assert_eq!(lines[2], alice("device dev-404: -> Removed: requested"));
+        assert!(
+            lines[3]
+                .1
+                .starts_with("device dev-404: -> Removed: refused: "),
+            "I-D2: each attempted transition, with its admin and outcome: {lines:?}"
         );
     }
 
     /// I-T4c: a cluster admin's pool modification is recorded with the
-    /// admin's identity once it took effect; a refused one is not.
+    /// admin's identity before it is attempted, then with its outcome.
     #[tokio::test]
     async fn pool_modifications_are_audited_with_the_admin() {
         use kiseki_audit::store::{AuditLog, AuditOps, AuditQuery};
@@ -3453,14 +3546,81 @@ mod tests {
             .iter()
             .map(|e| (e.actor.clone(), e.description.clone()))
             .collect();
-        assert_eq!(
-            lines,
-            vec![(
-                "CN=ops-alice".to_owned(),
-                "SetPoolThresholds primary: warning 60% critical 80% readonly 90% target 75%"
-                    .to_owned()
-            )],
-            "I-T4c: the applied modification, with its admin; not the refused one"
+        let ok = "SetPoolThresholds primary: warning 60% critical 80% readonly 90% target 75%";
+        let refused = "SetPoolThresholds primary: warning 95% critical 80% readonly 90% target 75%";
+        let alice = |d: String| ("CN=ops-alice".to_owned(), d);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert_eq!(lines[0], alice(format!("{ok}: requested")));
+        assert_eq!(lines[1], alice(format!("{ok}: applied")));
+        assert_eq!(lines[2], alice(format!("{refused}: requested")));
+        assert!(
+            lines[3].1.starts_with(&format!("{refused}: refused: ")),
+            "I-T4c: each attempt, with its admin and its outcome: {lines:?}"
+        );
+    }
+
+    /// An audit store that refuses every committed append, as a
+    /// replicated log does without a quorum.
+    struct RefusingAudit;
+    impl kiseki_audit::store::AuditOps for RefusingAudit {
+        fn append(&self, _event: kiseki_audit::event::AuditEvent) {}
+        fn query(
+            &self,
+            _q: &kiseki_audit::store::AuditQuery,
+        ) -> Vec<kiseki_audit::event::AuditEvent> {
+            Vec::new()
+        }
+        fn tip(&self, _t: Option<kiseki_common::ids::OrgId>) -> kiseki_common::ids::SequenceNumber {
+            kiseki_common::ids::SequenceNumber(0)
+        }
+        fn total_events(&self) -> usize {
+            0
+        }
+        fn tenant_export(
+            &self,
+            _t: kiseki_common::ids::OrgId,
+        ) -> Vec<kiseki_audit::event::AuditEvent> {
+            Vec::new()
+        }
+        fn append_committed<'a>(
+            &'a self,
+            _event: kiseki_audit::event::AuditEvent,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), kiseki_audit::error::AuditError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(std::future::ready(Err(
+                kiseki_audit::error::AuditError::Unavailable,
+            )))
+        }
+    }
+
+    /// D29d(d), route (a): the record is owed before the effect. When the
+    /// audit log cannot take it, the pool change is not made.
+    #[tokio::test]
+    async fn a_pool_change_the_audit_log_cannot_record_is_not_made() {
+        use kiseki_audit::store::AuditOps;
+        let (grpc, _, _) = fixture_for_w5();
+        let grpc = grpc.with_audit(Arc::new(RefusingAudit) as Arc<dyn AuditOps + Send + Sync>);
+        let mut req = Request::new(pb::SetPoolThresholdsRequest {
+            pool_name: "primary".into(),
+            warning_threshold_pct: 61,
+            critical_threshold_pct: 80,
+            readonly_threshold_pct: 90,
+            target_fill_pct: 75,
+        });
+        req.extensions_mut()
+            .insert(AdminIdentity("CN=ops-alice".into()));
+        let err = grpc.set_pool_thresholds(req).await.expect_err("refused");
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        let deps = grpc.pool_mutations.as_ref().expect("deps");
+        assert_ne!(
+            deps.thresholds.get("primary").and_then(|t| t.warning_pct),
+            Some(61),
+            "the unrecorded change took effect"
         );
     }
 

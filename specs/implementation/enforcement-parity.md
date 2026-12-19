@@ -8759,3 +8759,94 @@ check passed.
   - The D29a-i mutant still fails, through the reopen: with the log
     purged and no snapshot on disk, openraft cannot start. Its patch was
     regenerated.
+- **Course check (2026-12-19, after #421–#428):**
+  - Gate on main: 9 ENFORCED, 17 WIRED, 19 UNBUILT (I-T4c, I-D2, I-N6
+    and I-NG23 to WIRED). Two security defects in the default fabric
+    transport were found and fixed (#427), plus an exact SAN check
+    (#428).
+  - The A row is blocked behind D29a. D29a-ii's failure semantics depend
+    on D29d(d), which records "owed at once" against a non-atomic commit
+    across two groups. An analyst pass on D29d was requested so the
+    building does not run ahead of the spec.
+  - Back to the non-audit UNBUILT lemmas: **I-V1** next. The view stream
+    processor is not a log consumer, and the leader's watermark
+    supervisor gathers only the hydrator. An architect pass on the design
+    was requested, because it touches the I-L4 GC boundary.
+- **D29d analyst verdicts (2026-12-19):** none is a rule-8 stop, and no
+  Lean statement changes.
+  - **(a) ADR-009 is wrong.** `theorem.md:283`, I-A1 and `A_appendOnly`
+    forbid expiry. Fix: a marked note in ADR-009 saying archival moves
+    tiers and deletes nothing. Consequence: D29a-iv, snapshots of an
+    unbounded history, is mandatory.
+  - **(b) The wording of I-A5, I-L4 and `theorem.md:320` is wrong.** The
+    formal content (`I_prune`: `b ≤ auditW`) ties GC to *capture*, not
+    export. The reword of two Confirmed invariants is owed as **G43a**,
+    owner approval needed. Until approved, code binds GC to capture,
+    which is what the Lean says.
+  - **(c) Per-tenant groups (ADR-009) vs one group (code):** the theorem
+    is neutral. Owner decision owed as **D29d-c**: build per-tenant
+    groups, or amend ADR-009 (one group, per-tenant shards and
+    watermarks; per-tenant groups on a scale trigger). Building
+    continues on one group, since either option refines 𝒜.
+  - **(d) Record before the effect, then an outcome record, meets route
+    (a).** Effect-then-record does not: a crash loses the record. A
+    failed record append fails the operation. Every one of the 11
+    production emitter functions is immediate class. No deferred
+    emitter exists, so D29a-ii is an awaited, fallible
+    `append_committed`; the queued path has no caller yet. Proposed
+    `theorem.md` sentence after :300 is owed with G43a.
+  - Corrections: there are 14 production `append` sites, not ~60. The
+    rest are tests.
+  - Not checked (adversary): AuthFailure write-ahead as a DoS lever on
+    the audit group; Lean `I_A7` is stronger than the `theorem.md:350`
+    table.
+- **I-V1 architect verdict (2026-12-19): blocked on D27a, an owner
+  decision.**
+  - The shipped `ViewId(1)` loop runs with `NoopHandler`. It materialises
+    nothing and serves no read. Registering it as a log consumer would
+    let a view that serves nothing block GC.
+  - Under D27a(a), the composition store plus hydrator is the view, and
+    the hydrator is already a gathered consumer. I-V1 then needs only:
+    - a creation rule: refuse a view once `gc_boundary > 1`, as
+      `guard_replica_add` does;
+    - a view gap check (ADR-040 §D6.3). `read_deltas` below the boundary
+      silently returns later deltas, `openraft_store.rs:1054`;
+    - the `kiseki-view` loop retired or registered.
+  - If views must be consumers anyway, the design is a per-consumer
+    supervisor plan: stall the consumer, not the round, using the
+    unchanged verified `watermark_admits`. No kernel change is needed
+    for WIRED. `RemoveConsumer` on discard is owed for (P).
+  - The brief was wrong: ADR-014 is S3 scope, not views.
+  - Owed: **D27a**, owner. I-V1 stays UNBUILT.
+- **D29a-ii slice built (2026-12-19), per D29d(d):**
+  - `AuditOps::append_committed` is a fallible, awaited append. The
+    default for infallible stores appends and succeeds. The replicated
+    adapter (2d) will override it to await the quorum commit.
+  - `storage_admin`'s pool (I-T4c) and device (I-D2) actions now run
+    through `audited`:
+    1. `"<action>: requested"` is committed before the effect. A refused
+       append fails the RPC with `UNAVAILABLE`, and the effect is not
+       attempted.
+    2. The effect runs.
+    3. `"…: applied"` or `"…: refused: <reason>"` is appended. A failure
+       here is logged, because the effect has already happened.
+  - Refused attempts are now recorded too, which the old tests asserted
+    against. Their expectations were updated.
+  - Test `a_pool_change_the_audit_log_cannot_record_is_not_made` uses a
+    store that refuses every commit. Mutant `D29a-ii.patch` (effect
+    first, error ignored) fails it. `I-T4c.patch` and `I-D2.patch` were
+    regenerated against the new helpers, and both still fail their
+    tests.
+  - Verdicts unchanged (WIRED). The shipped store is still the in-memory
+    log, so nothing in production can refuse yet.
+  - Remaining emitters to move, all immediate class: tuning, drain and
+    eviction, lease, key rotation, admin audit queries, AuthFailure (DoS
+    question open), security downgrade.
+  - The ADR-009 note (D29d-a) landed in the same branch.
+- **Flake, diagnosis only (2026-12-19):** under a loaded `make`,
+  `kiseki-keymanager::keyserver_group member_that_lost_its_disk_is_restored`
+  panicked inside openraft 0.10.0-alpha.21 (`engine_impl.rs:813`,
+  `assertion failed: self.leader.is_none()`). It passed 3/3 in isolation
+  and on a full `make` re-run. Not seen before in `specs/`. An openraft
+  internal assertion is not a test-timing bug, so record a second
+  occurrence before adding a retry.
