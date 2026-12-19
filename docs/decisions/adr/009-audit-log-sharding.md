@@ -107,3 +107,15 @@ Granularity is unchanged — per-shard, as §29 already specifies.
 not already decide. ADR-052 restated §§29-33 without citing them and was
 deleted; see `specs/escalations/2026-12-13-adr-frugality-review.md`.
 Implementation remains Phase 20c.*
+
+## Note (D29d-a, 2026-12-19)
+
+The "GC" lines in the layout above conflict with `specs/theorem.md` §4
+(A) ("𝒜 is append-only") and I-A1, which govern. Read them as follows:
+archival moves an audit record to another storage tier and deletes
+nothing. An archived record stays in 𝒜, stays under (D), and stays in
+the tenant export. No audit record is deleted at any age. "Retention"
+here means how long a record stays in the active tier. The watermark
+that gates data-shard GC (§"watermark") is the *capture* watermark
+(I-A4), not export progress; see `specs/implementation/enforcement-parity.md`
+D29d.
