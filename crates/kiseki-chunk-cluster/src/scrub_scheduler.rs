@@ -25,9 +25,9 @@ use kiseki_common::ids::{ChunkId, OrgId, ShardId};
 use kiseki_log::traits::LogOps;
 
 use crate::scrub::{
-    ChunkPlacement, ChunkPlacementWithLen, FragmentAvailabilityOracle, LogChunkOracle,
-    OrphanDeleter, OrphanScrub, OrphanScrubPolicy, OrphanScrubReport, Repairer,
-    UnderReplicationPolicy, UnderReplicationReport, UnderReplicationScrub,
+    ChunkPlacement, ChunkPlacementWithLen, ChunkScrubInfo, ClusterChunkOracle,
+    FragmentAvailabilityOracle, OrphanDeleter, OrphanScrub, OrphanScrubPolicy, OrphanScrubReport,
+    Repairer, UnderReplicationPolicy, UnderReplicationReport, UnderReplicationScrub,
 };
 
 /// Result of one scrub pass — orphan + under-replication combined.
@@ -37,6 +37,39 @@ pub struct ScrubReport {
     pub orphan: OrphanScrubReport,
     /// Under-replication scrub outcomes.
     pub under_replication: UnderReplicationReport,
+}
+
+/// The shards whose `cluster_chunk_state` the scrub reads: every shard
+/// this node hosts. Under D28g stage 1 that is every shard of the cluster.
+pub type ShardSource = Arc<dyn Fn() -> Vec<ShardId> + Send + Sync>;
+
+/// Every `cluster_chunk_state` row: (tenant, chunk, entry).
+type ChunkRows = Vec<(
+    OrgId,
+    ChunkId,
+    kiseki_log::raft::state_machine::ClusterChunkStateEntry,
+)>;
+
+/// Answers the orphan scrub from the live rows of every shard: a chunk has
+/// cluster metadata if any shard, under any tenant, holds a non-tombstoned
+/// row for it.
+struct LiveSetOracle {
+    live: std::collections::HashSet<ChunkId>,
+    started_at: std::time::Instant,
+}
+
+#[async_trait::async_trait]
+impl ClusterChunkOracle for LiveSetOracle {
+    async fn check(&self, chunk_id: ChunkId) -> ChunkScrubInfo {
+        // Age as `LogChunkOracle` measures it: time since this oracle was
+        // built, i.e. since the pass began (see the 2026-12-19 note in
+        // `enforcement-parity.md`: this keeps the orphan scrub from ever
+        // reaching the 24 h TTL).
+        ChunkScrubInfo {
+            age: self.started_at.elapsed(),
+            has_cluster_metadata: self.live.contains(&chunk_id),
+        }
+    }
 }
 
 /// Scheduler holding every dependency needed for a scrub pass.
@@ -55,8 +88,7 @@ pub struct ScrubScheduler {
     /// `repair_ec` method (decode + re-encode). When `None` the
     /// legacy Replication-N path runs.
     strategy: Option<crate::ec::EcStrategy>,
-    shard_id: ShardId,
-    tenant_id: OrgId,
+    shards: ShardSource,
 }
 
 impl ScrubScheduler {
@@ -69,8 +101,7 @@ impl ScrubScheduler {
         peer_oracle: Arc<dyn FragmentAvailabilityOracle>,
         deleter: Arc<dyn OrphanDeleter>,
         repairer: Arc<dyn Repairer>,
-        shard_id: ShardId,
-        tenant_id: OrgId,
+        shards: ShardSource,
         orphan_policy: OrphanScrubPolicy,
         under_replication_policy: UnderReplicationPolicy,
     ) -> Self {
@@ -83,8 +114,7 @@ impl ScrubScheduler {
             orphan_policy,
             under_replication_policy,
             strategy: None,
-            shard_id,
-            tenant_id,
+            shards,
         }
     }
 
@@ -107,19 +137,40 @@ impl ScrubScheduler {
     /// `cluster_chunk_state_iter` call — every other dep absorbs
     /// errors into the per-scrub report.
     pub async fn run_once(&self) -> Result<ScrubReport, kiseki_log::error::LogError> {
-        // Orphan scrub: walk the local store, ask the LogChunkOracle
-        // about each id.
-        let local_ids = self.local.list_chunk_ids().await;
-        let oracle = LogChunkOracle::new(Arc::clone(&self.log), self.shard_id, self.tenant_id);
-        let orphan = OrphanScrub::new(self.orphan_policy)
-            .run(&local_ids, &oracle, self.deleter.as_ref())
-            .await;
+        // Every shard's rows. Before 2026-12-19 only shard 1's were read,
+        // so chunks recorded in any other shard were never repaired, and
+        // the orphan scrub judged them unreferenced.
+        let shards = (self.shards)();
+        let mut rows: ChunkRows = Vec::new();
+        for shard in &shards {
+            rows.extend(self.log.cluster_chunk_state_iter(*shard).await?);
+        }
 
-        // Under-replication scrub: walk cluster_chunk_state, ask the
-        // peer oracle about each row's placement. Phase 16e step 3:
-        // dispatch on configured strategy — EC mode uses run_ec
-        // with original_len from each row, Replication-N uses run.
-        let rows = self.log.cluster_chunk_state_iter(self.shard_id).await?;
+        // Orphan scrub: walk the local store against the live rows of
+        // every shard. With no shard to read, every chunk would look
+        // unreferenced, so the pass deletes nothing (fail closed).
+        let orphan = if shards.is_empty() {
+            tracing::warn!("scrub: no shard to read; orphan scrub skipped");
+            crate::scrub::OrphanScrubReport::default()
+        } else {
+            let local_ids = self.local.list_chunk_ids().await;
+            let oracle = LiveSetOracle {
+                live: rows
+                    .iter()
+                    .filter(|(_, _, e)| !e.tombstoned)
+                    .map(|(_, c, _)| *c)
+                    .collect(),
+                started_at: std::time::Instant::now(),
+            };
+            OrphanScrub::new(self.orphan_policy)
+                .run(&local_ids, &oracle, self.deleter.as_ref())
+                .await
+        };
+
+        // Under-replication scrub: ask the peer oracle about each row's
+        // placement. Phase 16e step 3: dispatch on configured strategy —
+        // EC mode uses run_ec with original_len from each row,
+        // Replication-N uses run.
         let under_replication = if let Some(strategy) = self.strategy {
             let candidates: Vec<ChunkPlacementWithLen> = rows
                 .into_iter()
@@ -203,12 +254,21 @@ impl ScrubScheduler {
     /// log read error) or when the repair did not restore it: lost,
     /// still critical, or a repair error (#374 item 6).
     pub async fn repair_one_chunk(&self, chunk_id: ChunkId) -> Result<bool, String> {
-        let rows = self
-            .log
-            .cluster_chunk_state_iter(self.shard_id)
-            .await
-            .map_err(|e| format!("cluster_chunk_state read: {e}"))?;
-        let row = rows.into_iter().find(|(_, cid, _)| *cid == chunk_id);
+        let mut row = None;
+        for shard in (self.shards)() {
+            let rows = self
+                .log
+                .cluster_chunk_state_iter(shard)
+                .await
+                .map_err(|e| format!("cluster_chunk_state read: {e}"))?;
+            if let Some(r) = rows
+                .into_iter()
+                .find(|(_, cid, e)| *cid == chunk_id && !e.tombstoned)
+            {
+                row = Some(r);
+                break;
+            }
+        }
         let Some((_, _, entry)) = row else {
             return Err(format!(
                 "chunk {chunk_id:?} not found in cluster_chunk_state",
@@ -340,6 +400,10 @@ mod tests {
         ShardId(uuid::Uuid::from_u128(1))
     }
 
+    fn one_shard() -> ShardSource {
+        Arc::new(|| vec![shard()])
+    }
+
     fn tenant() -> OrgId {
         OrgId(uuid::Uuid::from_u128(2))
     }
@@ -396,6 +460,9 @@ mod tests {
     struct FakeLog {
         single: HashMap<ChunkId, ClusterChunkStateEntry>,
         iter: Vec<(OrgId, ChunkId, ClusterChunkStateEntry)>,
+        /// When non-empty, rows per shard: `get` and `iter` answer from
+        /// the shard asked, as the real log does.
+        by_shard: HashMap<ShardId, Vec<(OrgId, ChunkId, ClusterChunkStateEntry)>>,
     }
 
     #[async_trait]
@@ -480,17 +547,27 @@ mod tests {
 
         async fn cluster_chunk_state_get(
             &self,
-            _shard_id: ShardId,
-            _tenant_id: OrgId,
+            shard_id: ShardId,
+            tenant_id: OrgId,
             chunk_id: ChunkId,
         ) -> Result<Option<ClusterChunkStateEntry>, kiseki_log::error::LogError> {
+            if !self.by_shard.is_empty() {
+                return Ok(self.by_shard.get(&shard_id).and_then(|rows| {
+                    rows.iter()
+                        .find(|(t, c, _)| *t == tenant_id && *c == chunk_id)
+                        .map(|(_, _, e)| e.clone())
+                }));
+            }
             Ok(self.single.get(&chunk_id).cloned())
         }
         async fn cluster_chunk_state_iter(
             &self,
-            _shard_id: ShardId,
+            shard_id: ShardId,
         ) -> Result<Vec<(OrgId, ChunkId, ClusterChunkStateEntry)>, kiseki_log::error::LogError>
         {
+            if !self.by_shard.is_empty() {
+                return Ok(self.by_shard.get(&shard_id).cloned().unwrap_or_default());
+            }
             Ok(self.iter.clone())
         }
     }
@@ -558,6 +635,7 @@ mod tests {
         let log: Arc<dyn LogOps> = Arc::new(FakeLog {
             single: HashMap::from([(id, entry.clone())]),
             iter: vec![(tenant(), id, entry)],
+            by_shard: HashMap::new(),
         });
         let scheduler = ScrubScheduler::new(
             log,
@@ -565,8 +643,7 @@ mod tests {
             Arc::new(DeadPeerOracle),
             Arc::new(FakeDeleter::default()),
             Arc::new(FakeRepairer::default()),
-            shard(),
-            tenant(),
+            one_shard(),
             OrphanScrubPolicy::default(),
             UnderReplicationPolicy {
                 target_copies: 3,
@@ -592,6 +669,7 @@ mod tests {
         let log: Arc<dyn LogOps> = Arc::new(FakeLog {
             single: HashMap::from([(id, entry.clone())]),
             iter: vec![(tenant(), id, entry)],
+            by_shard: HashMap::new(),
         });
         let scheduler = ScrubScheduler::new(
             log,
@@ -599,8 +677,7 @@ mod tests {
             Arc::new(FakePeerOracle),
             Arc::new(FakeDeleter::default()),
             Arc::new(FakeRepairer::default()),
-            shard(),
-            tenant(),
+            one_shard(),
             OrphanScrubPolicy::default(),
             UnderReplicationPolicy {
                 target_copies: 3,
@@ -630,7 +707,11 @@ mod tests {
             .map(|id| (tenant(), *id, entry.clone()))
             .collect();
 
-        let log: Arc<dyn LogOps> = Arc::new(FakeLog { single, iter });
+        let log: Arc<dyn LogOps> = Arc::new(FakeLog {
+            single,
+            iter,
+            by_shard: HashMap::new(),
+        });
         let local: Arc<dyn AsyncChunkOps> = Arc::new(FakeLocalChunks { chunk_ids });
         let peer_oracle: Arc<dyn FragmentAvailabilityOracle> = Arc::new(FakePeerOracle);
         let deleter: Arc<dyn OrphanDeleter> = Arc::new(FakeDeleter::default());
@@ -642,8 +723,7 @@ mod tests {
             peer_oracle,
             Arc::clone(&deleter),
             Arc::clone(&repairer),
-            shard(),
-            tenant(),
+            one_shard(),
             OrphanScrubPolicy::default(),
             UnderReplicationPolicy {
                 target_copies: 3,
@@ -671,6 +751,7 @@ mod tests {
         let log: Arc<dyn LogOps> = Arc::new(FakeLog {
             single: HashMap::new(), // no metadata for the orphan
             iter: Vec::new(),
+            by_shard: HashMap::new(),
         });
         let peer_oracle: Arc<dyn FragmentAvailabilityOracle> = Arc::new(FakePeerOracle);
         // Hold the concrete deleter so the test can read its log
@@ -685,8 +766,7 @@ mod tests {
             peer_oracle,
             deleter,
             repairer,
-            shard(),
-            tenant(),
+            one_shard(),
             OrphanScrubPolicy {
                 ttl: Duration::ZERO, // force the Delete branch
             },
@@ -713,6 +793,7 @@ mod tests {
         let log: Arc<dyn LogOps> = Arc::new(FakeLog {
             single: HashMap::new(),
             iter: Vec::new(),
+            by_shard: HashMap::new(),
         });
         let local: Arc<dyn AsyncChunkOps> = Arc::new(FakeLocalChunks { chunk_ids });
         let peer_oracle: Arc<dyn FragmentAvailabilityOracle> = Arc::new(FakePeerOracle);
@@ -725,8 +806,7 @@ mod tests {
             peer_oracle,
             deleter,
             repairer,
-            shard(),
-            tenant(),
+            one_shard(),
             OrphanScrubPolicy::default(),
             UnderReplicationPolicy {
                 target_copies: 3,
@@ -748,5 +828,125 @@ mod tests {
             .await
             .expect("scrub task did not exit within 500ms of shutdown signal");
         join_result.expect("scrub task panicked instead of clean join");
+    }
+
+    /// A chunk whose row lives in a shard other than shard 1, under a
+    /// tenant other than the bootstrap one, is live: the orphan scrub must
+    /// keep it. Before 2026-12-19 the scheduler read shard 1 and the
+    /// bootstrap tenant only, so once the node had been up for the orphan
+    /// TTL (24 h) every such fragment was deleted on each pass.
+    #[tokio::test]
+    async fn a_chunk_recorded_in_another_shard_is_not_an_orphan() {
+        let id = cid(0xD1);
+        let other_shard = ShardId(uuid::Uuid::from_u128(7));
+        let other_tenant = OrgId(uuid::Uuid::from_u128(9));
+        let entry = ClusterChunkStateEntry {
+            refcount: 1,
+            placement: vec![1, 2, 3],
+            tombstoned: false,
+            created_ms: 0,
+            original_len: 0,
+            relocated: false,
+        };
+        let log: Arc<dyn LogOps> = Arc::new(FakeLog {
+            single: HashMap::new(),
+            iter: Vec::new(),
+            by_shard: HashMap::from([
+                (shard(), Vec::new()),
+                (other_shard, vec![(other_tenant, id, entry)]),
+            ]),
+        });
+        let deleter = Arc::new(FakeDeleter::default());
+        let scheduler = ScrubScheduler::new(
+            log,
+            Arc::new(FakeLocalChunks {
+                chunk_ids: vec![id],
+            }),
+            Arc::new(FakePeerOracle),
+            Arc::clone(&deleter) as Arc<dyn OrphanDeleter>,
+            Arc::new(FakeRepairer::default()),
+            Arc::new(move || vec![shard(), other_shard]),
+            OrphanScrubPolicy {
+                ttl: std::time::Duration::ZERO,
+            },
+            UnderReplicationPolicy {
+                target_copies: 3,
+                min_acks: 2,
+            },
+        );
+        scheduler.run_once().await.expect("scrub pass");
+        assert!(
+            deleter.deleted.lock().unwrap().is_empty(),
+            "a live chunk recorded in shard 7 was deleted as an orphan"
+        );
+    }
+
+    /// With no shard to read, every local chunk would look unreferenced;
+    /// the pass deletes nothing instead.
+    #[tokio::test]
+    async fn no_shard_to_read_deletes_nothing() {
+        let deleter = Arc::new(FakeDeleter::default());
+        let scheduler = ScrubScheduler::new(
+            Arc::new(FakeLog {
+                single: HashMap::new(),
+                iter: Vec::new(),
+                by_shard: HashMap::new(),
+            }),
+            Arc::new(FakeLocalChunks {
+                chunk_ids: vec![cid(0xE1)],
+            }),
+            Arc::new(FakePeerOracle),
+            Arc::clone(&deleter) as Arc<dyn OrphanDeleter>,
+            Arc::new(FakeRepairer::default()),
+            Arc::new(Vec::new),
+            OrphanScrubPolicy {
+                ttl: std::time::Duration::ZERO,
+            },
+            UnderReplicationPolicy {
+                target_copies: 3,
+                min_acks: 2,
+            },
+        );
+        scheduler.run_once().await.expect("scrub pass");
+        assert!(deleter.deleted.lock().unwrap().is_empty());
+    }
+
+    /// The under-replication scrub sees a chunk recorded in shard 7: its
+    /// missing copy is reported, where shard 1 alone would scan nothing.
+    #[tokio::test]
+    async fn a_chunk_in_another_shard_is_scanned_for_repair() {
+        let id = cid(0xE2);
+        let other_shard = ShardId(uuid::Uuid::from_u128(7));
+        let entry = ClusterChunkStateEntry {
+            refcount: 1,
+            placement: vec![1, 2, 3],
+            tombstoned: false,
+            created_ms: 0,
+            original_len: 0,
+            relocated: false,
+        };
+        let scheduler = ScrubScheduler::new(
+            Arc::new(FakeLog {
+                single: HashMap::new(),
+                iter: Vec::new(),
+                by_shard: HashMap::from([
+                    (shard(), Vec::new()),
+                    (other_shard, vec![(tenant(), id, entry)]),
+                ]),
+            }),
+            Arc::new(FakeLocalChunks { chunk_ids: vec![] }),
+            Arc::new(DeadPeerOracle),
+            Arc::new(FakeDeleter::default()),
+            Arc::new(FakeRepairer::default()),
+            Arc::new(move || vec![shard(), other_shard]),
+            OrphanScrubPolicy::default(),
+            UnderReplicationPolicy {
+                target_copies: 3,
+                min_acks: 2,
+            },
+        );
+        let r = scheduler.run_once().await.expect("scrub pass");
+        assert_eq!(r.under_replication.scanned, 1, "{r:?}");
+        assert_eq!(r.under_replication.lost, 1, "{r:?}");
     }
 }
