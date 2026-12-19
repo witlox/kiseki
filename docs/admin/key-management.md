@@ -230,9 +230,8 @@ Kiseki: destroying the tenant KEK renders all tenant data unreadable.
 > (`shred_tenant`, `check_shred_allowed` in
 > `kiseki-crypto/src/shred.rs`) has no production caller (#6 in
 > [`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md)).
-> `kiseki-admin keys shred` records an audit event and destroys
-> nothing; the audit event lives in an in-memory log that is lost on
-> restart (#4). For an Internal-mode tenant the keyserver is the KMS,
+> `kiseki-admin keys shred` is refused (D26a-iii, 2026-12-19). Before
+> that it recorded a crypto-shred audit event and destroyed nothing. For an Internal-mode tenant the keyserver is the KMS,
 > and no operator path reaches its `ShredTenantKeys` (#363). Data you
 > shred through Kiseki today remains readable.
 > Destroy the key at the tenant's own KMS, and treat cache wipe and
@@ -291,29 +290,16 @@ within [5s, 300s], default 60s (I-K15).
 kiseki-admin keys shred <tenant-id> [--yes]
 ```
 
-`shred` posts to `/admin/keys/shred`, which records a
-`KeyDestruction` audit event via
-`kiseki_audit::event::crypto_shred_force_override_event` — and does
-nothing else. It is an audit-trail surface only, and that trail is in
-memory. The tenant-side KMS destruction is the only step that destroys
-anything — Kiseki cannot delete material it does not hold. Pair this
-CLI call with the provider-specific destroy verb (e.g.
+The command is refused without contacting a server, and `POST
+/admin/keys/shred` answers 501 (D26a-iii, 2026-12-19). Until then the
+endpoint appended a `KeyDestruction` force-override audit event and did
+nothing else, so the audit log recorded a shred that never happened.
+
+A tenant's keys are destroyed on the keyserver: the tenant's own `ShredTenantKeys`, or the break-glass `ProposeTenantShred` / `ApproveTenantShred` / `ExecuteTenantShred` RPCs on `TenantKeyStoreService` (D26a). `kiseki-admin`
+has no keyserver client yet, so those RPCs need a gRPC client with an
+mTLS certificate. For keys held in the tenant's own KMS, Kiseki cannot
+delete material it does not hold: use the provider's destroy verb (e.g.
 `vault delete transit/keys/<name>`, `aws kms schedule-key-deletion`).
-
-Confirmation: without `--yes`, the CLI prompts the operator to retype
-the tenant id. A mismatch cancels the call before any HTTP request is
-sent. Use `--yes` only in automation (e.g. break-glass runbooks).
-
-After the audit event is recorded, the next step in the runbook is:
-
-1. Verify the audit row landed:
-   `kiseki-admin audit query --type key-destruction --limit 5`
-2. Trigger the tenant KMS destruction (provider-specific).
-3. Check the cluster-wide audit aggregator (`kiseki-admin audit query`,
-   no `--local-only`). `kiseki_crypto_shred_total` is registered but
-   never incremented, so it stays at 0.
-4. Record the destruction outside Kiseki as well — the in-memory audit
-   log will not survive a restart.
 
 ---
 

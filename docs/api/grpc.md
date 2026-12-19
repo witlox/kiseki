@@ -73,8 +73,8 @@ derivation is local (HKDF, no RPC).
 
 Defined in `key.proto`, not registered by `kiseki-server`:
 `RotateTenantKey`, `CryptoShred`, `FullReEncrypt`, `CheckKmsHealth`.
-The `kiseki-admin keys rotate` / `keys shred` commands go through the
-HTTP admin API instead (see [CLI](cli.md)).
+`kiseki-admin keys rotate` goes through the HTTP admin API instead (see
+[CLI](cli.md)). `keys shred` is refused (D26a-iii).
 
 ---
 
