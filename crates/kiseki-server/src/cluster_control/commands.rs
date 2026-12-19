@@ -167,6 +167,13 @@ pub enum ControlCommand {
         /// The hold to release.
         hold_id: String,
     },
+    /// The cluster's deployment profile (owner decision, 2026-12-19: the
+    /// profile is per cluster). Applied only while none is recorded: the
+    /// first record stands for the cluster's lifetime.
+    SetClusterProfile {
+        /// `production`, `test` or `dev`.
+        profile: String,
+    },
 }
 
 /// What a retention hold covers. Recorded for the namespace-precise
@@ -251,6 +258,7 @@ impl std::fmt::Display for ControlCommand {
             Self::ReleaseRetentionHold { hold_id } => {
                 write!(f, "ReleaseRetentionHold(id={hold_id})")
             }
+            Self::SetClusterProfile { profile } => write!(f, "SetClusterProfile({profile})"),
             Self::SetNodeDraining { node_id, draining } => {
                 write!(
                     f,

@@ -73,6 +73,13 @@ impl core::fmt::Debug for LockedSecret32 {
     }
 }
 
+/// Whether this process can lock key material in memory: a throwaway
+/// [`LockedSecret32`] reports whether its `mlock` succeeded (D26c-i).
+#[must_use]
+pub fn key_memory_lockable() -> bool {
+    LockedSecret32::new([0u8; 32]).mlocked()
+}
+
 /// Warn once per process that key material could not be locked: the D26c
 /// condition (the gateway's key cache locked in memory) then does not hold
 /// until the operator raises `RLIMIT_MEMLOCK` or grants `CAP_IPC_LOCK`.

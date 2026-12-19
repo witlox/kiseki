@@ -42,6 +42,7 @@ services:
       KISEKI_NFS_ADDR: "0.0.0.0:2049"
       KISEKI_METRICS_ADDR: "0.0.0.0:9090"
       KISEKI_DATA_DIR: "/data"
+      KISEKI_PROFILE: "dev"  # dev compose; unset = production
       KISEKI_BOOTSTRAP: "true"
       KISEKI_NODE_ID: "1"
       KISEKI_RAFT_PEERS: "1=kiseki-node1:9300,2=kiseki-node2:9300,3=kiseki-node3:9300"
@@ -117,6 +118,7 @@ services:
       KISEKI_NFS_ADDR: "0.0.0.0:2049"
       KISEKI_METRICS_ADDR: "0.0.0.0:9090"
       KISEKI_DATA_DIR: "/data"
+      KISEKI_PROFILE: "dev"  # dev compose; unset = production
       KISEKI_BOOTSTRAP: "false"
       KISEKI_NODE_ID: "2"
       KISEKI_RAFT_PEERS: "1=kiseki-node1:9300,2=kiseki-node2:9300,3=kiseki-node3:9300"
@@ -187,6 +189,7 @@ services:
       KISEKI_NFS_ADDR: "0.0.0.0:2049"
       KISEKI_METRICS_ADDR: "0.0.0.0:9090"
       KISEKI_DATA_DIR: "/data"
+      KISEKI_PROFILE: "dev"  # dev compose; unset = production
       KISEKI_BOOTSTRAP: "false"
       KISEKI_NODE_ID: "3"
       KISEKI_RAFT_PEERS: "1=kiseki-node1:9300,2=kiseki-node2:9300,3=kiseki-node3:9300"

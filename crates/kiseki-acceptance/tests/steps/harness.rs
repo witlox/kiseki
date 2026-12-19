@@ -182,6 +182,7 @@ impl ServerHarness {
             .env("KISEKI_ALLOW_PLAINTEXT_NFS", "true")
             .env("KISEKI_INSECURE_NFS", "true")
             .env("KISEKI_NODE_ID", "1")
+            .env("KISEKI_PROFILE", "test")
             .env("RUST_LOG", "warn")
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .stdout(out_sink)

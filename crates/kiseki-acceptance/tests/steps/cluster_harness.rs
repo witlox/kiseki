@@ -623,6 +623,35 @@ impl ClusterHarness {
         self.wait_for_data_path(Duration::from_secs(30)).await
     }
 
+    /// Restart node `id` with `KISEKI_PROFILE` set to `profile` instead of
+    /// the cluster's, without waiting for it to become ready: the cluster
+    /// profile rule (owner decision, 2026-12-19) should stop it.
+    pub fn restart_node_with_profile(&mut self, id: u64, profile: &str) -> Result<(), String> {
+        let mut env = self.extra_env.clone();
+        env.push(("KISEKI_PROFILE".into(), profile.into()));
+        let node = self
+            .nodes
+            .get_mut(&id)
+            .ok_or_else(|| format!("unknown node {id}"))?;
+        let _ = node.process.kill();
+        let _ = node.process.wait();
+        node.process = spawn_with_env(
+            &self.binary,
+            node.node_id,
+            &node.ports,
+            &self.raft_peers_env,
+            &self.fabric_peers_env,
+            &self.ds_peers_env,
+            false,
+            node.data_dir.path(),
+            self.mtls_certs.as_deref(),
+            self.chunk_device_bytes,
+            &env,
+            &self.keyserver,
+        )?;
+        Ok(())
+    }
+
     async fn restart_node_inner(&mut self, id: u64) -> Result<(), String> {
         let node = self
             .nodes
@@ -1041,6 +1070,7 @@ fn spawn_with_env(
         .env("KISEKI_RAFT_ADDR", format!("127.0.0.1:{}", ports.raft))
         .env("KISEKI_DATA_DIR", data_dir)
         .env("KISEKI_NODE_ID", node_id.to_string())
+        .env("KISEKI_PROFILE", "test")
         .env("KISEKI_RAFT_PEERS", raft_peers_env)
         .env("KISEKI_FABRIC_PEERS", fabric_peers_env)
         // #103: explicit per-node native-data endpoints so the ADR-042 §4

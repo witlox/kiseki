@@ -37,6 +37,7 @@ x-keyserver-env: &keyserver-env
   KISEKI_KEYSERVER_PEERS: "1=kiseki-keyserver1:9401,2=kiseki-keyserver2:9401,3=kiseki-keyserver3:9401"
   KISEKI_KEYSERVER_GRPC_ADDR: "0.0.0.0:9400"
   KISEKI_DATA_DIR: "/data"
+  KISEKI_PROFILE: "dev"  # dev compose; unset = production
   KISEKI_CA_PATH: "/keyserver-pki/ca.pem"
   RUST_LOG: "warn"
 

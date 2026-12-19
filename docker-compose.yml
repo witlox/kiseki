@@ -40,6 +40,7 @@ services:
       KISEKI_NFS_ADDR: "0.0.0.0:2049"
       KISEKI_METRICS_ADDR: "0.0.0.0:9090"
       KISEKI_DATA_DIR: "/data"
+      KISEKI_PROFILE: "dev"  # dev compose; unset = production
       KISEKI_BOOTSTRAP: "true"
       # Dev/test compose has no Cluster CA bundle. ADR-038 §D4.2
       # plaintext-NFS fallback is the documented dev path: emits a

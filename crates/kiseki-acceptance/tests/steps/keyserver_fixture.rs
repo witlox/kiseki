@@ -273,6 +273,9 @@ impl KeyserverFixture {
             .env("RUST_LOG", "warn")
             .stdout(Stdio::null())
             .stderr(log);
+        // A test keyserver: the production profile would refuse the short
+        // break-glass windows these scenarios use (D26a-iv).
+        cmd.env("KISEKI_PROFILE", "test");
         if let Some(secs) = self.shred_window_secs {
             cmd.env("KISEKI_KEYSERVER_SHRED_WINDOW_SECS", secs.to_string());
         }

@@ -29,6 +29,7 @@
 pub mod commands;
 pub mod hold_registry;
 pub mod metrics;
+pub mod profile_watch;
 #[allow(missing_docs)]
 pub mod state_machine;
 #[allow(missing_docs)]

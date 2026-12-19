@@ -1106,6 +1106,14 @@ pub async fn run_main(
         // D28e: the fence opens only once this node has applied everything
         // the current leader committed, and closes when it stops being so.
         ctrl_store.spawn_reclaim_fence_watch(Arc::clone(&reclaim_fence));
+        // The profile is per cluster (owner decision, 2026-12-19): record
+        // it once, and stop this node if its own differs.
+        crate::cluster_control::profile_watch::spawn_cluster_profile_watch(
+            cfg.node_id,
+            kiseki_common::profile::Profile::from_env()?,
+            Arc::clone(&ctrl_store),
+            &store_arc.raft_runtime_handle(),
+        );
         // ADR-035, D28k exit: an Evicted node serves no traffic.
         crate::drain_driver::spawn_self_eviction_watch(
             cfg.node_id,

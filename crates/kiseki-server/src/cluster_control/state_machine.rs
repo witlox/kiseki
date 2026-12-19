@@ -146,6 +146,10 @@ pub struct ControlSnapshot {
     /// ADR-051 rev 2 / D28e: active retention holds by id.
     #[serde(default)]
     pub retention_holds: std::collections::BTreeMap<String, super::commands::RetentionHoldRecord>,
+    /// The cluster's deployment profile, once recorded (per cluster,
+    /// owner decision 2026-12-19). `None` in snapshots from before it.
+    #[serde(default)]
+    pub cluster_profile: Option<String>,
 }
 
 /// Inner state shared between the `RaftStateMachine` impl and
@@ -174,6 +178,7 @@ pub(crate) struct StateMachineInner {
     pub(crate) evicted_nodes: std::collections::BTreeSet<NodeId>,
     pub(crate) retention_holds:
         std::collections::BTreeMap<String, super::commands::RetentionHoldRecord>,
+    pub(crate) cluster_profile: Option<String>,
     pub(crate) last_applied_log: Option<LogIdOf<C>>,
     pub(crate) last_membership: StoredMembershipOf<C>,
 }
@@ -186,6 +191,7 @@ impl StateMachineInner {
             draining_nodes: std::collections::BTreeSet::new(),
             evicted_nodes: std::collections::BTreeSet::new(),
             retention_holds: std::collections::BTreeMap::new(),
+            cluster_profile: None,
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
         }
@@ -413,6 +419,13 @@ impl StateMachineInner {
             }
             ControlCommand::ReleaseRetentionHold { hold_id } => {
                 self.retention_holds.remove(hold_id);
+                ControlResponse::Applied
+            }
+            ControlCommand::SetClusterProfile { profile } => {
+                // The first record stands; a later one changes nothing.
+                if self.cluster_profile.is_none() {
+                    self.cluster_profile = Some(profile.clone());
+                }
                 ControlResponse::Applied
             }
             ControlCommand::SetWorkloadParams { params, at_ms } => {
@@ -644,7 +657,8 @@ impl ControlStateMachine {
             | ControlCommand::SetNodeDraining { .. }
             | ControlCommand::SetNodeEvicted { .. }
             | ControlCommand::SetRetentionHold { .. }
-            | ControlCommand::ReleaseRetentionHold { .. } => {}
+            | ControlCommand::ReleaseRetentionHold { .. }
+            | ControlCommand::SetClusterProfile { .. } => {}
         }
     }
 
@@ -652,6 +666,11 @@ impl ControlStateMachine {
     /// included).
     pub async fn draining_nodes(&self) -> std::collections::BTreeSet<NodeId> {
         self.inner.lock().await.draining_nodes.clone()
+    }
+
+    /// The cluster's recorded deployment profile, if any.
+    pub async fn cluster_profile(&self) -> Option<String> {
+        self.inner.lock().await.cluster_profile.clone()
     }
 
     /// ADR-035 phase 3: the evicted nodes.
@@ -669,6 +688,7 @@ impl ControlStateMachine {
             draining_nodes: inner.draining_nodes.clone(),
             evicted_nodes: inner.evicted_nodes.clone(),
             retention_holds: inner.retention_holds.clone(),
+            cluster_profile: inner.cluster_profile.clone(),
         }
     }
 
@@ -705,6 +725,7 @@ impl RaftSnapshotBuilder<C> for ControlStateMachine {
             draining_nodes: inner.draining_nodes.clone(),
             evicted_nodes: inner.evicted_nodes.clone(),
             retention_holds: inner.retention_holds.clone(),
+            cluster_profile: inner.cluster_profile.clone(),
         };
         let data = serde_json::to_vec(&snap).map_err(io::Error::other)?;
         let snapshot_id = format!(
@@ -901,6 +922,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
         inner.draining_nodes = snap.draining_nodes;
         inner.evicted_nodes = snap.evicted_nodes;
         inner.retention_holds = snap.retention_holds;
+        inner.cluster_profile = snap.cluster_profile;
         if let Some(fence) = self.reclaim_fence.as_ref() {
             fence.set_held(inner.retention_holds.len());
         }
@@ -920,6 +942,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
             draining_nodes: inner.draining_nodes.clone(),
             evicted_nodes: inner.evicted_nodes.clone(),
             retention_holds: inner.retention_holds.clone(),
+            cluster_profile: inner.cluster_profile.clone(),
         };
         let data = serde_json::to_vec(&snap).map_err(io::Error::other)?;
         let meta = SnapshotMetaOf::<C> {
@@ -1116,6 +1139,7 @@ mod tests {
             draining_nodes: std::collections::BTreeSet::new(),
             evicted_nodes: std::collections::BTreeSet::new(),
             retention_holds: std::collections::BTreeMap::new(),
+            cluster_profile: None,
         };
         let data = serde_json::to_vec(&snap).unwrap();
         let meta = SnapshotMetaOf::<C> {
@@ -1332,6 +1356,7 @@ mod tests {
             draining_nodes: std::collections::BTreeSet::new(),
             evicted_nodes: std::collections::BTreeSet::new(),
             retention_holds: std::collections::BTreeMap::new(),
+            cluster_profile: None,
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -1581,6 +1606,7 @@ mod tests {
             draining_nodes: std::collections::BTreeSet::new(),
             evicted_nodes: std::collections::BTreeSet::new(),
             retention_holds: std::collections::BTreeMap::new(),
+            cluster_profile: None,
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
