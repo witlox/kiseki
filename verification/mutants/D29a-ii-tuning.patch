@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -1215,7 +1215,8 @@
+                             Status::unavailable(format!(
+                                 "audit log: {e}; SetTuningParams not attempted"
+                             ))
+-                        })?;
++                        })
++                        .ok(); // MUTANT (I-A6): a refused record is ignored.
+                 }
+             }
+             let result = tuning.set(params).await;

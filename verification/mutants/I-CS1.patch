@@ -1,10 +1,9 @@
 diff --git a/crates/kiseki-log/src/intent_fan_coalescer.rs b/crates/kiseki-log/src/intent_fan_coalescer.rs
-index 1b20097..ba7a703 100644
 --- a/crates/kiseki-log/src/intent_fan_coalescer.rs
 +++ b/crates/kiseki-log/src/intent_fan_coalescer.rs
-@@ -323,13 +323,9 @@ async fn flush_batch(inner: &CoalescerInner, batch: Vec<CoalesceReq>) {
-     let (peers, leader_id) = (cfg.resolver)();
-     let voters = peers.len() + 1;
+@@ -333,13 +333,9 @@
+     let local_acks = usize::from(local_voter);
+     let voters = peers.len() + local_acks;
      let as_u64 = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
 -    let quorum_met = |durable: usize| {
 -        crate::shard_kernel::intent_quorum_met(

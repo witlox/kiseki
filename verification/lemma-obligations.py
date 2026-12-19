@@ -25,7 +25,10 @@ Each column is `—` (nothing yet) or evidence the gate can locate:
   protocol bridge cannot stand in for a kernel => lemma bridge (Phase 25).
 * caller evidence: free text citing `path:line`. Every cited path exists.
 * mutant: `killed (YYYY-MM-DD)` or `survived (YYYY-MM-DD)`, and
-  `verification/mutants/<lemma>.patch` exists.
+  `verification/mutants/<lemma>.patch` exists and still applies to the
+  tree (`git apply --check`). A patch whose context drifted cannot be the
+  mutant the verdict cites: I-CS1, I-N3, I-L15 and I-A6 had all stopped
+  applying unnoticed by 2026-12-19 (D31a).
 
 Scenario tags are computed, not typed: a scenario tagged `@lemma:<ID>` that
 is not `@deferred-feature` or `@e2e-deferred` counts.
@@ -46,6 +49,7 @@ from __future__ import annotations
 import importlib.util
 import pathlib
 import re
+import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -209,8 +213,18 @@ def main() -> int:
         if mutant != NONE:
             if not re.fullmatch(r"(killed|survived) \(\d{4}-\d{2}-\d{2}\)", mutant):
                 errors.append(f"{lemma}: mutant `{mutant}` is not `killed|survived (YYYY-MM-DD)`")
-            if not (MUTANTS / f"{lemma}.patch").is_file():
+            patch = MUTANTS / f"{lemma}.patch"
+            if not patch.is_file():
                 errors.append(f"{lemma}: mutant recorded but verification/mutants/{lemma}.patch is missing")
+            elif subprocess.run(
+                ["git", "apply", "--check", str(patch)],
+                cwd=ROOT,
+                capture_output=True,
+            ).returncode != 0:
+                errors.append(
+                    f"{lemma}: verification/mutants/{lemma}.patch no longer applies; "
+                    "regenerate it and re-run its killer"
+                )
 
         if verdict not in VERDICTS:
             errors.append(f"{lemma}: verdict `{verdict}` is not one of {VERDICTS}")
