@@ -83,12 +83,41 @@ fn spawn(data_dir: &Path, grpc_port: u16, extra: &[(String, String)]) -> Keyserv
         )
         .env("KISEKI_DATA_DIR", data_dir)
         .env("RUST_LOG", "warn")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(Stdio::null());
+    // stderr goes to a file beside the data dir, so a keyserver that dies
+    // before it listens can say why (see `diagnose`).
+    std::fs::create_dir_all(data_dir).unwrap();
+    let stderr_path = data_dir.with_extension("stderr");
+    cmd.stderr(std::fs::File::create(&stderr_path).unwrap());
     for (k, v) in extra {
         cmd.env(k, v);
     }
-    Keyserver(cmd.spawn().unwrap())
+    let child = cmd.spawn().unwrap();
+    SPAWNED
+        .lock()
+        .unwrap()
+        .insert(grpc_port, (child.id(), stderr_path));
+    Keyserver(child)
+}
+
+/// Port → (pid, stderr file) of every keyserver this binary spawned.
+static SPAWNED: std::sync::Mutex<std::collections::BTreeMap<u16, (u32, std::path::PathBuf)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Whether the keyserver on `port` is still running, and what it wrote
+/// to stderr. Before 2026-12-19 a keyserver that never listened left only
+/// "did not accept an mTLS connection within 60s".
+fn diagnose(port: u16) -> String {
+    let Some((pid, path)) = SPAWNED.lock().unwrap().get(&port).cloned() else {
+        return format!("no keyserver was spawned on port {port}");
+    };
+    let alive = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .is_ok_and(|st| !st.contains(") Z ") && !st.contains(") X "));
+    let stderr = std::fs::read_to_string(&path).unwrap_or_default();
+    format!(
+        "keyserver pid {pid} on port {port} is {}; stderr:\n{stderr}",
+        if alive { "running" } else { "gone" }
+    )
 }
 
 /// An mTLS client presenting a certificate with `role` (or none).
@@ -117,7 +146,8 @@ async fn client(
         }
         assert!(
             Instant::now() < deadline,
-            "keyserver did not accept an mTLS connection within 60s"
+            "keyserver did not accept an mTLS connection within 60s: {}",
+            diagnose(port)
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }

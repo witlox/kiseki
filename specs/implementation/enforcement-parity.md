@@ -8225,3 +8225,49 @@ check passed.
   eviction"). Killed.
 - This is unit level. A mutant at the call site, one that skips
   `drain_complete`, is still not seen by any scenario.
+- **Checked, still owed (D28k-i): new placements skip draining nodes.**
+  The read path recomputes a chunk's placement from `cluster_nodes`
+  (`placement_for`). Only a relocation feeds the overrides index that
+  reads consult (`RelocateChunkFragment` apply, and
+  `attach_placement_overrides` at boot). So a write that skipped a
+  draining node would be unreadable wherever the computed placement
+  differs. A correct build needs four parts:
+  1. the draining set as a live source on the write path;
+  2. EC placement and replication peers computed without it;
+  3. the gateway's row recording the placement actually used (today it
+     records the static `cluster_placement`);
+  4. a row flag that feeds the overrides index on apply, as `relocated`
+     does.
+  This is not built. Convergence does not depend on it: the evacuator
+  moves new chunks too, and the drain timeout bounds the drain.
+
+### Flake: `membership_add_refused_once_delta_log_pruned` follows the leader (2026-12-19)
+
+- **Cause (from the 2026-12-18 failure, `ForwardToLeader`):** the test
+  helper `advance_hydrator` found the leader once, then `.expect`ed its
+  `AdvanceWatermark` write. Under load, leadership moved in between.
+- **Fix:** the helper re-resolves the leader and retries on
+  `ForwardToLeader` within 30 s. Other errors still panic. The write is
+  idempotent (a watermark only advances), and the test's assertions are
+  unchanged.
+- **Checked:** both `membership_add_*` tests pass, 5 of 5 runs alone. The
+  failure was never reproduced on demand, so this removes the race seen
+  in the log; it is not shown to have caused every failure.
+- The journal-mutex flake no longer affects Tier 1:
+  `gateway_put_serializes_on_the_journal_mutex` is `#[ignore = "slow:
+  …"]`.
+
+### Flake: a keyserver that never listened (2026-12-19, diagnosis only)
+
+- **Seen:** `keyserver_grpc_refuses_a_storage_node_certificate_its_crl_revokes`
+  failed once under `make`: "keyserver did not accept an mTLS connection
+  within 60s". It was the last test of the run, when load is lowest. It
+  passed 3 of 3 alone, in under 1.3 s.
+- **Not known:** why. The likely cause is the keyserver process dying, for
+  example a `free_port` race, rather than slowness, because 60 s is
+  roughly 50× its loaded start time. That is *not checked*, since the
+  harness sent stderr to `/dev/null`.
+- **Change:** `spawn` writes stderr to `<data>.stderr` and records the
+  pid per port. The timeout message now says whether the keyserver is
+  running or gone and includes its stderr. The suite passes (9 of 9). The
+  next occurrence will name the cause; no fix is claimed.
