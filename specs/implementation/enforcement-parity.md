@@ -8897,3 +8897,20 @@ check passed.
   - **Cause still unknown:** the leading guess is a `free_port` race (the
     port is taken between `free_port` and the keyserver's bind). The next
     occurrence will show it.
+- **D29a-ii, drain and cancel (2026-12-19):**
+  - `POST /admin/drains` and `/admin/drains/cancel` commit
+    `"node N: Active -> Draining: requested"` (or `"…drain cancelled
+    (I-N7): requested"`) before submitting `SetNodeDraining`. They then
+    append `"…: applied"` or `"…: refused: <err>"`.
+  - A refused record returns 503, and nothing is submitted.
+  - The BDD step matches by substring, so the I-N6 scenarios still
+    match.
+  - Test: `a_drain_the_audit_log_cannot_record_is_not_started`, against a
+    real single-node control store over a five-node view. Its positive
+    half shows the drain accepted with both records. Mutant:
+    `D29a-ii-drain.patch` (refusal ignored), which fails it.
+    `I-N6.patch` still applies.
+  - **Not moved yet:** the evictor's
+    `"Draining -> Evicted"` and the abort records in `drain_driver.rs`
+    are emitted by a background task after the effect. Their route (a)
+    form (record, then propose the eviction) is the next slice.

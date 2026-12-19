@@ -3377,48 +3377,30 @@ async fn api_drain(
             axum::Json(serde_json::json!({"error": format!("unknown node {target}")})),
         );
     }
-    let draining = ctl.draining_nodes().await;
-    let candidates = nodes
-        .iter()
-        .filter(|n| **n != target && !draining.contains(&kiseki_common::ids::NodeId(**n)))
-        .count();
-    // I-N4 covers chunk placements as well as voters (D28k): every chunk
-    // slot on the target must move to a node that is not draining, so the
-    // rest must hold `copies` nodes (6 under EC 4+2).
-    let rf = crate::drain_driver::DRAIN_RF.max(usize::from(
-        kiseki_chunk_cluster::defaults_for(nodes.len()).copies,
-    ));
-    if !kiseki_control::node_drain_kernel::can_drain_node(
-        u32::try_from(candidates).unwrap_or(u32::MAX),
-        1,
-        u32::try_from(rf).unwrap_or(u32::MAX),
+    if let Some(refused) = drain_capacity_refusal(
+        &state,
+        &nodes,
+        &ctl.draining_nodes().await,
+        target,
+        body.admin.as_deref(),
     ) {
-        if let Some(audit) = state.audit.as_ref() {
-            let (actor, claimed) = http_admin_actor(&state.auth, body.admin.as_deref());
-            audit.append(crate::drain_driver::node_lifecycle_event(
-                state.node_info.node_id,
-                actor,
-                format!(
-                    "node {target}: DrainRefused (I-N4: {candidates} other nodes \
-                     not draining, RF={rf}){claimed}"
-                ),
-            ));
-        }
-        return (
-            StatusCode::CONFLICT,
-            axum::Json(serde_json::json!({
-                "error": format!(
-                    "DrainRefused: insufficient capacity to maintain RF={rf} \
-                     ({candidates} other nodes are not draining); add a node first (I-N4)"
-                ),
-            })),
-        );
+        return refused;
     }
     let admin = body.admin.unwrap_or_else(|| "admin-cli".to_string());
     let cmd = crate::cluster_control::ControlCommand::SetNodeDraining {
         node_id: kiseki_common::ids::NodeId(target),
         draining: true,
     };
+    let (actor, claimed) = http_admin_actor(&state.auth, Some(admin.as_str()));
+    let line = format!("node {target}: Active -> Draining");
+    if let Err(e) = record_before(&state, actor, &format!("{line}: requested{claimed}")).await {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(
+                serde_json::json!({"error": format!("audit log: {e}; drain not attempted")}),
+            ),
+        );
+    }
     match store.submit(cmd).await {
         Ok(_) => {
             tracing::info!(
@@ -3426,14 +3408,7 @@ async fn api_drain(
                 admin,
                 "drain accepted (I-N3 replacement runs on each shard leader)"
             );
-            if let Some(audit) = state.audit.as_ref() {
-                let (actor, claimed) = http_admin_actor(&state.auth, Some(admin.as_str()));
-                audit.append(crate::drain_driver::node_lifecycle_event(
-                    state.node_info.node_id,
-                    actor,
-                    format!("node {target}: Active -> Draining{claimed}"),
-                ));
-            }
+            record_outcome(&state, actor, format!("{line}: applied{claimed}")).await;
             (
                 StatusCode::ACCEPTED,
                 axum::Json(serde_json::json!({
@@ -3445,10 +3420,98 @@ async fn api_drain(
                 })),
             )
         }
-        Err(e) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            axum::Json(serde_json::json!({"error": e.to_string()})),
-        ),
+        Err(e) => {
+            record_outcome(&state, actor, format!("{line}: refused: {e}{claimed}")).await;
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(serde_json::json!({"error": e.to_string()})),
+            )
+        }
+    }
+}
+
+/// I-N4: the refusal for a drain the remaining nodes cannot absorb, with
+/// its audit record, or `None` when the drain may proceed. Covers chunk
+/// placements as well as voters (D28k): every chunk slot on the target
+/// must move to a node that is not draining, so the rest must hold
+/// `copies` nodes (6 under EC 4+2).
+fn drain_capacity_refusal(
+    state: &UiState,
+    nodes: &[u64],
+    draining: &std::collections::BTreeSet<kiseki_common::ids::NodeId>,
+    target: u64,
+    claimed_admin: Option<&str>,
+) -> Option<(axum::http::StatusCode, axum::Json<serde_json::Value>)> {
+    let candidates = nodes
+        .iter()
+        .filter(|n| **n != target && !draining.contains(&kiseki_common::ids::NodeId(**n)))
+        .count();
+    let rf = crate::drain_driver::DRAIN_RF.max(usize::from(
+        kiseki_chunk_cluster::defaults_for(nodes.len()).copies,
+    ));
+    if kiseki_control::node_drain_kernel::can_drain_node(
+        u32::try_from(candidates).unwrap_or(u32::MAX),
+        1,
+        u32::try_from(rf).unwrap_or(u32::MAX),
+    ) {
+        return None;
+    }
+    if let Some(audit) = state.audit.as_ref() {
+        let (actor, claimed) = http_admin_actor(&state.auth, claimed_admin);
+        audit.append(crate::drain_driver::node_lifecycle_event(
+            state.node_info.node_id,
+            actor,
+            format!(
+                "node {target}: DrainRefused (I-N4: {candidates} other nodes \
+                 not draining, RF={rf}){claimed}"
+            ),
+        ));
+    }
+    Some((
+        axum::http::StatusCode::CONFLICT,
+        axum::Json(serde_json::json!({
+            "error": format!(
+                "DrainRefused: insufficient capacity to maintain RF={rf} \
+                 ({candidates} other nodes are not draining); add a node first (I-N4)"
+            ),
+        })),
+    ))
+}
+
+/// Route (a) for an immediate-class node lifecycle record (`theorem.md`
+/// §4 (A); D29d(d), 2026-12-19): commit the request record before the
+/// effect. `Err` means the effect must not be attempted.
+async fn record_before(
+    state: &UiState,
+    actor: &str,
+    description: &str,
+) -> Result<(), kiseki_audit::error::AuditError> {
+    let Some(audit) = state.audit.as_ref() else {
+        return Ok(());
+    };
+    audit
+        .append_committed(crate::drain_driver::node_lifecycle_event(
+            state.node_info.node_id,
+            actor,
+            description.to_owned(),
+        ))
+        .await
+}
+
+/// The outcome record after the effect. Its failure is logged, not
+/// returned: the effect has happened, and the trail shows the request.
+async fn record_outcome(state: &UiState, actor: &str, description: String) {
+    if let Some(audit) = state.audit.as_ref() {
+        if let Err(e) = audit
+            .append_committed(crate::drain_driver::node_lifecycle_event(
+                state.node_info.node_id,
+                actor,
+                description,
+            ))
+            .await
+        {
+            tracing::warn!(error = %e, "audit: lifecycle outcome record failed");
+        }
     }
 }
 
@@ -3487,16 +3550,19 @@ async fn api_drain_cancel(
         node_id: kiseki_common::ids::NodeId(body.node_id),
         draining: false,
     };
+    let (actor, claimed) = http_admin_actor(&state.auth, body.admin.as_deref());
+    let line = format!("node {}: drain cancelled (I-N7)", body.node_id);
+    if let Err(e) = record_before(&state, actor, &format!("{line}: requested{claimed}")).await {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(
+                serde_json::json!({"error": format!("audit log: {e}; cancel not attempted")}),
+            ),
+        );
+    }
     match store.submit(cmd).await {
         Ok(_) => {
-            if let Some(audit) = state.audit.as_ref() {
-                let (actor, claimed) = http_admin_actor(&state.auth, body.admin.as_deref());
-                audit.append(crate::drain_driver::node_lifecycle_event(
-                    state.node_info.node_id,
-                    actor,
-                    format!("node {}: drain cancelled (I-N7){claimed}", body.node_id),
-                ));
-            }
+            record_outcome(&state, actor, format!("{line}: applied{claimed}")).await;
             (
                 axum::http::StatusCode::OK,
                 axum::Json(serde_json::json!({
@@ -3505,10 +3571,13 @@ async fn api_drain_cancel(
                 })),
             )
         }
-        Err(e) => (
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            axum::Json(serde_json::json!({"error": e.to_string()})),
-        ),
+        Err(e) => {
+            record_outcome(&state, actor, format!("{line}: refused: {e}{claimed}")).await;
+            (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(serde_json::json!({"error": e.to_string()})),
+            )
+        }
     }
 }
 
@@ -4158,5 +4227,149 @@ mod tests {
             .namespace(ns_id)
             .expect("registration survives delta-emit failure");
         assert_eq!(got.tier_policy, ns.tier_policy);
+    }
+
+    // --- D29a-ii: node lifecycle records are owed before the effect ------
+
+    /// An audit store that refuses every committed append, as a replicated
+    /// log does without a quorum.
+    struct RefusingAudit;
+    impl AuditOps for RefusingAudit {
+        fn append(&self, _e: kiseki_audit::event::AuditEvent) {}
+        fn query(
+            &self,
+            _q: &kiseki_audit::store::AuditQuery,
+        ) -> Vec<kiseki_audit::event::AuditEvent> {
+            Vec::new()
+        }
+        fn tip(&self, _t: Option<kiseki_common::ids::OrgId>) -> kiseki_common::ids::SequenceNumber {
+            kiseki_common::ids::SequenceNumber(0)
+        }
+        fn total_events(&self) -> usize {
+            0
+        }
+        fn tenant_export(
+            &self,
+            _t: kiseki_common::ids::OrgId,
+        ) -> Vec<kiseki_audit::event::AuditEvent> {
+            Vec::new()
+        }
+        fn append_committed<'a>(
+            &'a self,
+            _e: kiseki_audit::event::AuditEvent,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), kiseki_audit::error::AuditError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(std::future::ready(Err(
+                kiseki_audit::error::AuditError::Unavailable,
+            )))
+        }
+    }
+
+    /// A five-node view over a real single-node control-plane store.
+    async fn drain_state(audit: AuditHandle) -> UiState {
+        let listener = kiseki_raft::tcp_transport::RaftRpcListener::new("127.0.0.1:0".into(), None);
+        let registry = listener.registry();
+        let mut peers = std::collections::BTreeMap::new();
+        peers.insert(1, "127.0.0.1:1".to_owned());
+        let store = crate::cluster_control::OpenRaftControlStore::new(
+            1,
+            &peers,
+            None,
+            &registry,
+            Arc::new(crate::cluster_control::NoopApplyHook),
+            true,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("control store");
+        UiState {
+            aggregator: Arc::new(crate::web::aggregator::MetricsAggregator::new(
+                "127.0.0.1:9090".to_owned(),
+                10,
+            )),
+            metrics_encode: Arc::new(String::new),
+            diagnostics: crate::web::events::new_shared(),
+            log_store: None,
+            node_info: crate::web::api::NodeInfo {
+                node_id: 1,
+                s3_addr: String::new(),
+                nfs_addr: String::new(),
+                metrics_addr: String::new(),
+                raft_peers: (1..=5).map(|n| (n, format!("127.0.0.1:{n}"))).collect(),
+            },
+            compositions: None,
+            local_chunk_store: None,
+            cluster_control: Some(Arc::new(store.state())),
+            cluster_control_store: Some(Arc::new(store)),
+            audit: Some(audit),
+            key_manager: None,
+            tenants: None,
+            namespaces: None,
+            drain: None,
+            auth: crate::web::auth::AuthConfig::default(),
+        }
+    }
+
+    async fn drain(state: &UiState) -> axum::http::StatusCode {
+        api_drain(
+            State(state.clone()),
+            axum::Json(DrainBody {
+                node_id: 5,
+                admin: None,
+            }),
+        )
+        .await
+        .into_response()
+        .status()
+    }
+
+    /// D29d(d), route (a), for I-N6: a drain the audit log cannot record
+    /// is not started; with a working log it is recorded before and after.
+    #[tokio::test]
+    async fn a_drain_the_audit_log_cannot_record_is_not_started() {
+        let refused = drain_state(Arc::new(RefusingAudit)).await;
+        assert_eq!(
+            drain(&refused).await,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        let ctl = refused.cluster_control.as_ref().expect("ctl");
+        assert!(
+            ctl.draining_nodes().await.is_empty(),
+            "the unrecorded drain took effect"
+        );
+
+        let log = Arc::new(kiseki_audit::store::AuditLog::new());
+        let ok = drain_state(Arc::clone(&log) as AuditHandle).await;
+        assert_eq!(drain(&ok).await, axum::http::StatusCode::ACCEPTED);
+        let ctl = ok.cluster_control.as_ref().expect("ctl");
+        assert!(ctl
+            .draining_nodes()
+            .await
+            .contains(&kiseki_common::ids::NodeId(5)));
+        let descs: Vec<String> = log
+            .query(&kiseki_audit::store::AuditQuery {
+                tenant_id: None,
+                from: kiseki_common::ids::SequenceNumber(0),
+                limit: 10,
+                event_type: None,
+            })
+            .into_iter()
+            .map(|e| e.description)
+            .collect();
+        assert!(
+            descs[0].starts_with("node 5: Active -> Draining: requested"),
+            "{descs:?}"
+        );
+        assert!(
+            descs[1].starts_with("node 5: Active -> Draining: applied"),
+            "{descs:?}"
+        );
     }
 }
