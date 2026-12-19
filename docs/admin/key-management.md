@@ -295,7 +295,7 @@ The command is refused without contacting a server, and `POST
 endpoint appended a `KeyDestruction` force-override audit event and did
 nothing else, so the audit log recorded a shred that never happened.
 
-A tenant's keys are destroyed on the keyserver: the tenant's own `ShredTenantKeys`, or the break-glass `ProposeTenantShred` / `ApproveTenantShred` / `ExecuteTenantShred` RPCs on `TenantKeyStoreService` (D26a). The break-glass RPCs are reachable
+A tenant's keys are destroyed on the keyserver: the tenant admin's `ShredTenantKeys` (the tenant SAN plus `OU=tenant-admin`; a workload certificate of the tenant is refused, D26a-ii), or the break-glass `ProposeTenantShred` / `ApproveTenantShred` / `ExecuteTenantShred` RPCs on `TenantKeyStoreService` (D26a). The break-glass RPCs are reachable
 through `kiseki-admin keys break-glass propose|approve|respond|execute`,
 each run with the caller's own mTLS certificate (see
 [CLI](../api/cli.md)). For keys held in the tenant's own KMS, Kiseki cannot

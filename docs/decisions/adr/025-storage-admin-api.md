@@ -251,6 +251,14 @@ rpc GetTenantUsage(GetTenantUsageRequest) returns (TenantUsage);
 // Requires tenant admin cert (mTLS OU = tenant ID)
 ```
 
+Clarified 2026-12-19 (D26a-ii, owner decision): the tenant is named by
+the certificate's one canonical SAN `spiffe://kiseki/tenant/<org_id>`
+(I-NG21, I-Auth3), not by an OU. The OU carries the role: a tenant admin's
+certificate has the tenant SAN plus `OU=tenant-admin`. A certificate with
+the tenant SAN and no role OU is a workload's, with data access only: it
+is not a tenant admin for `ControlService`, and it may not acknowledge or
+run a crypto-shred.
+
 ### C2: Per-device I/O stats added
 
 ```protobuf

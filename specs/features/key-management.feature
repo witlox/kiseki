@@ -103,7 +103,7 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
   @integration
   Scenario: Only the tenant shreds itself; a break-glass shred needs the tenant or a second admin and the window (D26a)
     Given a keyserver with a 2 second break-glass window holding keys for tenants bg-a, bg-b and bg-c
-    Then no storage node, cluster admin or other tenant can shred tenant bg-a
+    Then no storage node, cluster admin, other tenant or workload of the tenant can shred tenant bg-a
     When cluster admin "alice" proposes a break-glass shred of tenant bg-a because "court order 17"
     Then the break-glass shred cannot run
     And its proposer "alice" cannot approve the break-glass shred

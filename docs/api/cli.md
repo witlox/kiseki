@@ -159,7 +159,7 @@ talks to the keyserver over mTLS with the caller's own certificate:
 ```
 kiseki-admin keys break-glass propose <tenant-id> --reason TEXT   # cluster admin
 kiseki-admin keys break-glass approve <request-id>                # a second admin
-kiseki-admin keys break-glass respond <request-id> --acknowledge|--object   # the tenant
+kiseki-admin keys break-glass respond <request-id> --acknowledge|--object   # the tenant admin
 kiseki-admin keys break-glass execute <request-id> [--yes]        # IRREVERSIBLE
 ```
 
@@ -167,7 +167,9 @@ Each takes `--keyserver HOST:PORT --ca PEM --cert PEM --key PEM`, or
 `KISEKI_KEYSERVER`, `KISEKI_ADMIN_CA`, `KISEKI_ADMIN_CERT` and
 `KISEKI_ADMIN_KEY`. `execute` asks the operator to retype the request id
 unless `--yes`. The keyserver decides who may call each step; the CLI
-only carries the certificate.
+only carries the certificate. `respond` needs the tenant admin's
+certificate: the tenant's canonical SAN plus `OU=tenant-admin`. A
+workload certificate of the tenant is refused (D26a-ii).
 
 ### tenant
 

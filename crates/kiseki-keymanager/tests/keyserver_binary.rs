@@ -685,7 +685,7 @@ fn refused<T>(r: Result<tonic::Response<T>, tonic::Status>, why: &str) {
     reason = "one end-to-end walk through every D26a path on one keyserver process"
 )]
 async fn break_glass_shred_needs_the_tenant_or_a_second_admin_and_the_window() {
-    use common::{admin_cert, tenant_cert};
+    use common::{admin_cert, tenant_cert, workload_cert};
     use kiseki_keymanager::keyserver_client::ensure_tenant_keys;
     use kiseki_proto::v1::{
         OrgId as ProtoOrgId, ProposeTenantShredRequest, RespondTenantShredRequest,
@@ -744,6 +744,8 @@ async fn break_glass_shred_needs_the_tenant_or_a_second_admin_and_the_window() {
     let mut ten_b = tenant_store_client(&ca, port, tenant_cert(&ca, t_b)).await;
     let mut ten_c = tenant_store_client(&ca, port, tenant_cert(&ca, t_c)).await;
     let mut ten_d = tenant_store_client(&ca, port, tenant_cert(&ca, t_d)).await;
+    // D26a-ii: tenant A's workload, not its admin.
+    let mut work_a = tenant_store_client(&ca, port, workload_cert(&ca, t_a)).await;
     let mut fabric =
         tenant_store_client(&ca, port, role_cert(&ca, "node-1", Some(ROLE_FABRIC))).await;
 
@@ -802,6 +804,14 @@ async fn break_glass_shred_needs_the_tenant_or_a_second_admin_and_the_window() {
         ten_b.respond_tenant_shred(respond(id, true)).await,
         "another tenant acknowledged",
     );
+    // D26a-ii: the tenant's workload may neither answer nor shred.
+    let err = work_a
+        .respond_tenant_shred(respond(id, true))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied, "workload acknowledged");
+    let err = work_a.shred_tenant_keys(keys_req(t_a)).await.unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied, "workload shredded");
     let err = fabric.approve_tenant_shred(rf(id)).await.unwrap_err();
     assert_eq!(err.code(), Code::PermissionDenied);
     bob.approve_tenant_shred(rf(id)).await.unwrap();

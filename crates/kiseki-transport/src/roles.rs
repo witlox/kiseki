@@ -37,6 +37,11 @@ pub const OU_SRE_ON_CALL: &str = "sre-on-call";
 /// ADR-025 §H5's incident-response SRE role: on-call plus scrub and repair.
 pub const OU_SRE_INCIDENT_RESPONSE: &str = "sre-incident-response";
 
+/// D26a-ii (owner decision, 2026-12-19): the subject OU that makes a
+/// tenant certificate its tenant admin's. A certificate with the tenant's
+/// canonical SAN and no such OU is a workload's, with data access only.
+pub const OU_TENANT_ADMIN: &str = "tenant-admin";
+
 /// An administrative role a certificate's subject OU names (ADR-025 §H5).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AdminRole {
@@ -167,6 +172,20 @@ pub fn tenant_identity(cert_der: &[u8]) -> Option<kiseki_common::ids::OrgId> {
         return None;
     }
     tenants.pop().flatten().map(kiseki_common::ids::OrgId)
+}
+
+/// The tenant whose admin a certificate is (D26a-ii): [`tenant_identity`]
+/// names a tenant and the subject carries `OU=tenant-admin` (exact
+/// match). `None` for a workload certificate of the same tenant.
+#[must_use]
+pub fn tenant_admin_identity(cert_der: &[u8]) -> Option<kiseki_common::ids::OrgId> {
+    let tenant = tenant_identity(cert_der)?;
+    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der).ok()?;
+    let admin = cert
+        .subject()
+        .iter_organizational_unit()
+        .any(|ou| ou.as_str().is_ok_and(|v| v == OU_TENANT_ADMIN));
+    admin.then_some(tenant)
 }
 
 /// I-NG21's canonical tenant SAN prefix.
@@ -378,6 +397,46 @@ mod tests {
         }
         let key = rcgen::KeyPair::generate().unwrap();
         params.self_signed(&key).unwrap().der().to_vec()
+    }
+
+    /// D26a-ii: a tenant certificate is its admin's only with
+    /// `OU=tenant-admin`; without it, the same tenant SAN is a workload.
+    #[test]
+    fn only_the_tenant_admin_ou_names_a_tenant_admin() {
+        let id = "00000000-0000-0000-0000-0000000000a1";
+        let uri = format!("spiffe://kiseki/tenant/{id}");
+        let cert = |ous: &[&str]| {
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            for ou in ous {
+                params
+                    .distinguished_name
+                    .push(rcgen::DnType::OrganizationalUnitName, *ou);
+            }
+            params
+                .subject_alt_names
+                .push(rcgen::SanType::URI(uri.as_str().try_into().unwrap()));
+            let key = rcgen::KeyPair::generate().unwrap();
+            params.self_signed(&key).unwrap().der().to_vec()
+        };
+        let org = kiseki_common::ids::OrgId(uuid::Uuid::parse_str(id).unwrap());
+        assert_eq!(tenant_admin_identity(&cert(&["tenant-admin"])), Some(org));
+        assert_eq!(
+            tenant_identity(&cert(&[])),
+            Some(org),
+            "a workload is the tenant's"
+        );
+        assert_eq!(tenant_admin_identity(&cert(&[])), None, "but not its admin");
+        assert_eq!(
+            tenant_admin_identity(&cert(&["Tenant-Admin"])),
+            None,
+            "exact match"
+        );
+        assert_eq!(tenant_admin_identity(&cert(&["admin"])), None);
+        assert_eq!(
+            tenant_admin_identity(&cert_with_subject("x", &["tenant-admin"])),
+            None,
+            "the OU without a tenant SAN names no tenant"
+        );
     }
 
     /// D26a: only a single canonical tenant SAN names a tenant; an admin,

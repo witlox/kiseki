@@ -31,17 +31,27 @@ fn keyserver(w: &KisekiWorld) -> Arc<KeyserverFixture> {
 
 async fn admin(w: &KisekiWorld, cn: &str) -> TenantKeyStoreServiceClient<Channel> {
     keyserver(w)
-        .tenant_store_client(cn, true, None)
+        .tenant_store_client(cn, Some("admin"), None)
         .await
         .expect("admin client")
 }
 
+/// The tenant's admin (D26a-ii: the tenant SAN plus `OU=tenant-admin`).
 async fn tenant(w: &KisekiWorld, name: &str) -> TenantKeyStoreServiceClient<Channel> {
     let uri = format!("spiffe://kiseki/tenant/{}", tenant_id(name));
     keyserver(w)
-        .tenant_store_client(&format!("tenant-{name}"), false, Some(&uri))
+        .tenant_store_client(&format!("tenant-{name}"), Some("tenant-admin"), Some(&uri))
         .await
         .expect("tenant client")
+}
+
+/// One of the tenant's workloads: its SAN, no `OU=tenant-admin`.
+async fn workload(w: &KisekiWorld, name: &str) -> TenantKeyStoreServiceClient<Channel> {
+    let uri = format!("spiffe://kiseki/tenant/{}", tenant_id(name));
+    keyserver(w)
+        .tenant_store_client(&format!("workload-{name}"), None, Some(&uri))
+        .await
+        .expect("workload client")
 }
 
 fn request(w: &KisekiWorld) -> TenantShredRequestRef {
@@ -68,7 +78,7 @@ async fn shredded(w: &KisekiWorld, name: &str) -> bool {
     let mut node = ks
         .tenant_store_client(
             "kiseki-node-1",
-            false,
+            None,
             Some("spiffe://cluster/fabric/node-1"),
         )
         .await
@@ -99,7 +109,7 @@ async fn given_break_glass_keyserver(
     let mut node = ks
         .tenant_store_client(
             "kiseki-node-1",
-            false,
+            None,
             Some("spiffe://cluster/fabric/node-1"),
         )
         .await
@@ -111,7 +121,9 @@ async fn given_break_glass_keyserver(
     }
 }
 
-#[then(regex = r"^no storage node, cluster admin or other tenant can shred tenant (\S+)$")]
+#[then(
+    regex = r"^no storage node, cluster admin, other tenant or workload of the tenant can shred tenant (\S+)$"
+)]
 async fn then_only_the_tenant_shreds(w: &mut KisekiWorld, name: String) {
     let ks = keyserver(w);
     let callers = [
@@ -119,7 +131,7 @@ async fn then_only_the_tenant_shreds(w: &mut KisekiWorld, name: String) {
             "a storage node",
             ks.tenant_store_client(
                 "kiseki-node-1",
-                false,
+                None,
                 Some("spiffe://cluster/fabric/node-1"),
             )
             .await
@@ -127,6 +139,7 @@ async fn then_only_the_tenant_shreds(w: &mut KisekiWorld, name: String) {
         ),
         ("a cluster admin", admin(w, "alice").await),
         ("another tenant", tenant(w, &format!("{name}-other")).await),
+        ("the tenant's own workload", workload(w, &name).await),
     ];
     for (who, mut c) in callers {
         let err = c
@@ -237,7 +250,13 @@ async fn then_keys_kept(w: &mut KisekiWorld, name: String) {
 /// `spiffe` is `None`, else the tenant that SAN names) and keep its JSON.
 fn run_cli(w: &mut KisekiWorld, cn: &str, spiffe: Option<&str>, args: &[String]) {
     let ks = keyserver(w);
-    let (ca, cert, key) = ks.write_client_cert(cn, spiffe.is_none(), spiffe);
+    // An admin when `spiffe` is `None`, else the tenant's admin (D26a-ii).
+    let ou = if spiffe.is_none() {
+        "admin"
+    } else {
+        "tenant-admin"
+    };
+    let (ca, cert, key) = ks.write_client_cert(cn, Some(ou), spiffe);
     let bin = crate::steps::keyserver_fixture::find_admin_binary().expect("kiseki-admin");
     let out = std::process::Command::new(&bin)
         .env_clear()

@@ -175,7 +175,7 @@ impl KeyserverFixture {
     pub async fn tenant_store_client(
         &self,
         cn: &str,
-        admin: bool,
+        ou: Option<&str>,
         spiffe: Option<&str>,
     ) -> Result<
         kiseki_proto::v1::tenant_key_store_service_client::TenantKeyStoreServiceClient<
@@ -183,7 +183,7 @@ impl KeyserverFixture {
         >,
         String,
     > {
-        let (cert_pem, key_pem) = self.mint_client(cn, admin, spiffe);
+        let (cert_pem, key_pem) = self.mint_client(cn, ou, spiffe);
         let ca = std::fs::read_to_string(self.dir.path().join("ca.pem"))
             .map_err(|e| format!("read CA: {e}"))?;
         let tls = tonic::transport::ClientTlsConfig::new()
@@ -201,13 +201,15 @@ impl KeyserverFixture {
     }
 
     /// A client certificate signed by this keyserver's CA: CN `cn`, the
-    /// admin OU when `admin`, and the SAN URI `spiffe` if given.
-    fn mint_client(&self, cn: &str, admin: bool, spiffe: Option<&str>) -> (String, String) {
+    /// subject OU `ou` if given (`admin` for a cluster admin,
+    /// `tenant-admin` for a tenant admin, D26a-ii), and the SAN URI
+    /// `spiffe` if given.
+    fn mint_client(&self, cn: &str, ou: Option<&str>, spiffe: Option<&str>) -> (String, String) {
         let mut p = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
         p.distinguished_name.push(rcgen::DnType::CommonName, cn);
-        if admin {
+        if let Some(ou) = ou {
             p.distinguished_name
-                .push(rcgen::DnType::OrganizationalUnitName, "admin");
+                .push(rcgen::DnType::OrganizationalUnitName, ou);
         }
         if let Some(uri) = spiffe {
             p.subject_alt_names
@@ -227,10 +229,10 @@ impl KeyserverFixture {
     pub fn write_client_cert(
         &self,
         cn: &str,
-        admin: bool,
+        ou: Option<&str>,
         spiffe: Option<&str>,
     ) -> (PathBuf, PathBuf, PathBuf) {
-        let (cert, key) = self.mint_client(cn, admin, spiffe);
+        let (cert, key) = self.mint_client(cn, ou, spiffe);
         let cert_path = self.dir.path().join(format!("client-{cn}.pem"));
         let key_path = self.dir.path().join(format!("client-{cn}.key"));
         std::fs::write(&cert_path, cert).unwrap();
@@ -343,7 +345,8 @@ impl KeyserverFixture {
 
     /// Crypto-shred `tenant` on this keyserver (I-K15), as the tenant
     /// itself: since D26a `ShredTenantKeys` admits only a certificate
-    /// whose one `spiffe://kiseki/tenant/<uuid>` SAN names the tenant.
+    /// whose one `spiffe://kiseki/tenant/<uuid>` SAN names the tenant,
+    /// and since D26a-ii only its admin's (`OU=tenant-admin`).
     ///
     /// # Errors
     /// The keyserver did not answer or refused.
@@ -357,10 +360,11 @@ impl KeyserverFixture {
             d.join(format!("tenant-{}.pem", tenant.0)),
             d.join(format!("tenant-{}.key", tenant.0)),
         );
-        let (c, k) = leaf(
-            &self.issuer,
+        // D26a-ii: the tenant's admin shreds, not a workload.
+        let (c, k) = self.mint_client(
             &format!("tenant-{}", tenant.0),
-            &format!("spiffe://kiseki/tenant/{}", tenant.0),
+            Some("tenant-admin"),
+            Some(&format!("spiffe://kiseki/tenant/{}", tenant.0)),
         );
         std::fs::write(&cert_path, c).unwrap();
         std::fs::write(&key_path, k).unwrap();
