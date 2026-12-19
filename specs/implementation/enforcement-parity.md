@@ -8486,3 +8486,53 @@ check passed.
     the specs there, and the invariant lines are owed (D26a-v, plus a
     profile line) as one analyst commit.
   - Next: that analyst commit, then back to the UNBUILT lemmas.
+
+### Plan loop restarted; D26 invariants and I-N6 (2026-12-19)
+
+- **Method:** rule 8 in `.claude/CLAUDE.md` (the per-step loop) and a
+  feedback memory now carry "continue unprompted, check the Lean side, use
+  the roles". Per the owner, 2026-12-19.
+- **Analyst:** I-O10, I-Auth6 and I-K22 were added as Π (now 221
+  invariants, 69 obligations). `lemma-index` and `theorem-sync` pass, the
+  safety rows are unchanged, and no Lean moved.
+- **Adversary review of the rows (independent read):** nine findings.
+  The rows were rewritten to say what the code does:
+  - the break-glass condition is ack OR (approval AND the window since
+    the proposal);
+  - audit is via `kiseki_audit` tracing only, 𝒜 owed (D29c);
+  - ADR-010's precondition is named;
+  - I-Auth3 is cited, not the Proposed I-NG21;
+  - the I-O10 cases are named, not a general rule.
+  `theorem-gaps.md` G42a–c records the role questions: "sanctioned
+  destroy" is undefined in (D), and I-Auth6 depends on D10's
+  one-principal tenant.
+- **Fixed from the review, D26c-iii:** `KISEKI_DEV_INSECURE_MASTER_KEY=1`
+  ran under production. `master_key::dev_key_verdict` now refuses it, and
+  `runtime.rs` calls it at boot. Unit test
+  `production_refuses_the_development_key`. The wiring is not tested
+  end to end.
+- **Owed from the review:**
+  - **D26a-vii:** a tenant cannot learn of a pending break-glass request.
+    No list RPC and no notification exist, so the objection right is
+    nominal.
+  - **D26c-iv:** whichever node first leads records the cluster profile,
+    so a dev node can win at bootstrap. A node also serves before its
+    watcher sees the record, and an empty key-group report is accepted.
+  - **D26a-viii:** `tenant_identity` rejects only `OU=admin`, so a tenant
+    SAN plus `OU=sre-on-call` passes both as a workload and as an SRE.
+  - Whether the break-glass window should run from the approval rather
+    than the proposal: undecided, recorded under I-K22.
+- **I-N6, UNBUILT → WIRED:**
+  - The row's "drains are not executed, events never reach `AuditLog`"
+    was stale. Both emitters append to `AuditLog`
+    (`web/admin_extra.rs:3398,3431`, `drain_driver.rs:505`), only after
+    the commit.
+  - The drain-abort scenario is tagged `@lemma:I-N6`. Mutant
+    `verification/mutants/I-N6.patch` was killed.
+  - It is not ENFORCED: no Anneal unit or bridge exists for lifecycle
+    recording.
+- **Gate:** 9 ENFORCED, 14 WIRED, 22 UNBUILT (was 13 and 23), 22 with a
+  tagged scenario.
+- **Next (loop):** the remaining A-row audit lemmas: I-T4c (pool RPCs),
+  I-D2 (device transitions), then I-NG7. Each is "UNBUILT against #336"
+  and may be stale like I-N6. Re-check first.

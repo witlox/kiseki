@@ -15,8 +15,8 @@
 > |---|---|---|
 > | Production crates | **22** (+2 test-only: `kiseki-acceptance`, `kiseki-profile`) | 24 `crates/*/Cargo.toml` |
 > | ADRs | **52** — 51 Accepted, 0 Proposed, 1 Rejected (ADR-046) — re-measured 2026-12-15 after every Proposed ADR was settled | `specs/architecture/adr/` |
-> | Invariants | **218** across **22** families (+4 from `theorem.md` G34, +3 from G39, 2026-12-15) | `grep -cE '^\| *I-[A-Za-z]' specs/invariants.md`; families = distinct `I-<prefix>` |
-> | Invariant roles under the theorem | **45** safety lemmas, all derived (33 for (T)–(A), 11 + `I-A3` for (N) and `π_adm`) · **23** progress · **9** corollaries · **75** refinements (ρ) · **66** policy obligations = 218 (2026-12-15, derived from the proofs) | `specs/theorem.md` §5 lemma index; `make lemma-index` checks it against the derivation's signatures |
+> | Invariants | **221** across **22** families (+4 from `theorem.md` G34, +3 from G39, 2026-12-15; +3 Π from the D26 owner decisions, 2026-12-19) | `grep -cE '^\| *I-[A-Za-z]' specs/invariants.md`; families = distinct `I-<prefix>` |
+> | Invariant roles under the theorem | **45** safety lemmas, all derived (33 for (T)–(A), 11 + `I-A3` for (N) and `π_adm`) · **23** progress · **9** corollaries · **75** refinements (ρ) · **69** policy obligations = 221 (2026-12-19, derived from the proofs) | `specs/theorem.md` §5 lemma index; `make lemma-index` checks it against the derivation's signatures |
 > | Verified production fns | **159** across the 24 units | sum of `selected[]` over `verification/receipts/*.json` |
 > | Lean theorems replayed | **81** protocol + **11** theorem + **60** bridge (2026-12-17) | `verify.sh` `REPLAY_DECLS`, 152 entries; `Kiseki.Theorem.*` are the theorem's and the bridges' (not `grep '^theorem'`) |
 > | BDD scenario headers | **433** (37 `@deferred-feature`, 62 `@slow`, 95 `@integration`, 4 `@flaky`), re-measured 2026-12-18 | per-scenario tag census, feature-level tags included |
@@ -128,13 +128,13 @@
 > and excludes `verification/theorem/` by rule, because a lemma hypothesis
 > naming an ID assumes it.
 >
-> - **Claimed:** 155 of 218 invariants appear in a README claims cell,
+> - **Claimed:** 155 of 221 invariants appear in a README claims cell,
 >   which the attribution gate checks.
 >   - 0 families are fully claimed and 20 partly. Phase 23c's trims took
 >     X, WA and CC from full to partial.
 >   - `I-TQ` and `I-DI` have no claim. Both lost their only module when it
 >     was retired.
-> - **Named:** 183 of 218 (2026-12-18) are named by some `.lean` file. This figure
+> - **Named:** 183 of 221 (2026-12-18) are named by some `.lean` file. This figure
 >   counts docstring mentions, including IDs whose claims the bridge review
 >   dropped.
 >

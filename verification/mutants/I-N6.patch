@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-server/src/drain_driver.rs b/crates/kiseki-server/src/drain_driver.rs
+index 403fb24a..97e5d812 100644
+--- a/crates/kiseki-server/src/drain_driver.rs
++++ b/crates/kiseki-server/src/drain_driver.rs
+@@ -502,7 +502,8 @@ pub(crate) fn spawn_evictor(
+                         timeout.as_secs()
+                     ),
+                 };
+-                audit.append(node_lifecycle_event(m.id, "control-plane", description));
++                // MUTANT (I-N6): the committed transition is not recorded.
++                let _ = (&audit, &m, description);
+             }
+         }
+     });

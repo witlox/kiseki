@@ -1338,6 +1338,8 @@ pub async fn run_main(
     // the I-K15 TTL; the master key from the slot the gateway installs it
     // into, so the codec and the gateway always see the same key.
     let key_source = crate::master_key::MasterKeySource::from_env(cfg.tls.as_ref());
+    // D26c-iii: the fixed, public development key never runs in production.
+    crate::master_key::dev_key_verdict(&key_source, kiseki_common::profile::Profile::from_env()?)?;
     let master_key_slot = kiseki_gateway::mem_gateway::MasterKeySlot::default();
     let tenant_key_cache = {
         let slot = Arc::clone(&master_key_slot);

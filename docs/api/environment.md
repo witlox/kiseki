@@ -91,7 +91,7 @@ background and serves once the key arrives.
 | `KISEKI_KEYSERVER_KEY_PATH` | `PathBuf` | `KISEKI_KEY_PATH` | Client private key |
 | `KISEKI_MASTER_KEY_BOOT_WAIT_SECS` | `u64` | `45` | How long boot waits for the key before coming up not ready |
 | `KISEKI_MASTER_KEY_POLL_SECS` | `u64` | `30` | How often a node asks the keyserver for its master key epochs (minimum 1). A rotation takes effect on the node within it (#358) |
-| `KISEKI_DEV_INSECURE_MASTER_KEY` | `1` | (unset) | **Development only.** With no keyserver configured, seal everything under a fixed, public key, logged at error level on every boot. Anyone can decrypt the data. |
+| `KISEKI_DEV_INSECURE_MASTER_KEY` | `1` | (unset) | **Development only.** With no keyserver configured, seal everything under a fixed, public key, logged at error level on every boot. Anyone can decrypt the data. Refused under `KISEKI_PROFILE=production`, which is the default (D26c-iii). |
 
 ### `kiseki-keyserver`
 
@@ -204,6 +204,7 @@ export KISEKI_INSECURE_NFS=true
 export KISEKI_ADMIN_AUTH_DISABLED=true
 # No keyserver: development-only fixed key (see "System master key").
 export KISEKI_DEV_INSECURE_MASTER_KEY=1
+export KISEKI_PROFILE=dev   # the dev key is refused under production (the default)
 kiseki-server
 ```
 
