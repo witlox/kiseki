@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/drain_driver.rs b/crates/kiseki-server/src/drain_driver.rs
+--- a/crates/kiseki-server/src/drain_driver.rs
++++ b/crates/kiseki-server/src/drain_driver.rs
+@@ -531,8 +531,8 @@
+         ))
+         .await
+     {
++        // MUTANT (D29a-ii): a refused lifecycle record is ignored.
+         tracing::warn!(error = %e, "{description}: audit log refused the record; not proposed");
+-        return false;
+     }
+     let (applied, outcome) = match propose.await {
+         Ok(()) => (true, format!("{description}: applied")),

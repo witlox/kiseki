@@ -1,14 +1,21 @@
 diff --git a/crates/kiseki-server/src/drain_driver.rs b/crates/kiseki-server/src/drain_driver.rs
-index 403fb24a..97e5d812 100644
 --- a/crates/kiseki-server/src/drain_driver.rs
 +++ b/crates/kiseki-server/src/drain_driver.rs
-@@ -502,7 +502,8 @@ pub(crate) fn spawn_evictor(
+@@ -494,14 +494,9 @@
                          timeout.as_secs()
                      ),
                  };
--                audit.append(node_lifecycle_event(m.id, "control-plane", description));
-+                // MUTANT (I-N6): the committed transition is not recorded.
-+                let _ = (&audit, &m, description);
-             }
-         }
-     });
+-                let applied = recorded_transition(audit.as_ref(), m.id, &description, async {
+-                    control
+-                        .submit(cmd)
+-                        .await
+-                        .map(|_| ())
+-                        .map_err(|e| e.to_string())
+-                })
+-                .await;
++                // MUTANT (I-N6): the transition is proposed but not recorded.
++                let _ = (&audit, &description);
++                let applied = control.submit(cmd).await.is_ok();
+                 if applied && matches!(action, EvictorAction::Evict) {
+                     tracing::info!(node = node.0, "drained node evicted (ADR-035 phase 3)");
+                 }
