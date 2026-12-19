@@ -164,7 +164,7 @@ fn frame_length_prefix_round_trip_empty() {
     let bytes = frame(b"");
     assert_eq!(bytes, vec![0, 0, 0, 0], "empty body → length=0 prefix only");
     let body = unframe(&bytes).expect("unframe empty");
-    assert_eq!(body, []);
+    assert_eq!(body, [] as [u8; 0]);
 }
 
 #[test]

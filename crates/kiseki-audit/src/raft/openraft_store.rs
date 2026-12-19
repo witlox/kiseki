@@ -56,7 +56,14 @@ impl OpenRaftAuditStore {
     ) -> Result<Self, AuditError> {
         let config = KisekiRaftConfig::default_config();
         let state_inner = Arc::new(tokio::sync::Mutex::new(AuditSmInner::new()));
-        let state_machine = AuditStateMachine::new(Arc::clone(&state_inner));
+        let mut state_machine = AuditStateMachine::new(Arc::clone(&state_inner));
+        // D29a-i: a durable group persists its snapshots next to its log, so
+        // a restart after openraft's purge does not lose events.
+        if let Some(dir) = data_dir {
+            let raft_dir = dir.join("raft");
+            std::fs::create_dir_all(&raft_dir).map_err(|_| AuditError::Unavailable)?;
+            state_machine = state_machine.with_snapshot_path(raft_dir.join("audit.snapshot"));
+        }
 
         let members: BTreeMap<u64, KisekiNode> = if peers.len() > 1 {
             peers
@@ -235,5 +242,74 @@ impl OpenRaftAuditStore {
     pub async fn tenant_export(&self, tenant_id: OrgId) -> Vec<AuditEvent> {
         let inner = self.state.lock().await;
         inner.tenant_export(tenant_id)
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+
+    /// D29a-i: events behind a snapshot survive a restart. Append, build
+    /// a snapshot, purge the log behind it, shut down, reopen the same
+    /// directory: the events are back. Before the snapshot was persisted,
+    /// the purged prefix was gone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn events_behind_a_purged_snapshot_survive_a_restart() {
+        let base = std::env::var_os("TMPDIR").map_or_else(std::env::temp_dir, Into::into);
+        let dir = tempfile::tempdir_in(base).unwrap();
+        let peers = BTreeMap::new();
+        let store = OpenRaftAuditStore::new(1, &peers, Some(dir.path()))
+            .await
+            .expect("open");
+        store
+            .raft
+            .wait(Some(std::time::Duration::from_secs(10)))
+            .current_leader(1, "elected")
+            .await
+            .expect("elected");
+        for i in 0..5 {
+            store
+                .append_event("AdminAction", "CN=ops", None, &format!("event {i}"))
+                .await
+                .expect("append");
+        }
+        store.raft.trigger().snapshot().await.expect("snapshot");
+        let applied = store
+            .raft
+            .wait(Some(std::time::Duration::from_secs(10)))
+            .metrics(|m| m.snapshot.is_some(), "snapshot built")
+            .await
+            .expect("snapshot built");
+        let last = applied.snapshot.expect("snapshot log id");
+        store
+            .raft
+            .trigger()
+            .purge_log(last.index())
+            .await
+            .expect("purge");
+        store
+            .raft
+            .wait(Some(std::time::Duration::from_secs(10)))
+            .purged(Some(last), "log purged")
+            .await
+            .expect("purged");
+        assert_eq!(store.event_count().await, 5);
+        store.raft.shutdown().await.expect("shutdown");
+        drop(store);
+
+        let reopened = OpenRaftAuditStore::new(1, &peers, Some(dir.path()))
+            .await
+            .expect("reopen");
+        reopened
+            .raft
+            .wait(Some(std::time::Duration::from_secs(10)))
+            .applied_index_at_least(Some(last.index()), "restored")
+            .await
+            .expect("restored");
+        assert_eq!(
+            reopened.event_count().await,
+            5,
+            "I-A1: the purged events come back from the persisted snapshot"
+        );
     }
 }
