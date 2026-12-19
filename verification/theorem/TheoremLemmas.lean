@@ -37,6 +37,32 @@ def WindowedRecorded (E : Exec) (c : Cls) : Prop :=
     e.time + E.cfg.aggWindow ≤ (E.sys t).now →
     InAudit (E.sys t).audit e ∨ E.windowLost (E.sys t).audit t₀ t e
 
+/-- G41c (D29b): every event of the deferred class `c` has its own record
+    (route (a)) from `δ_A` after it, or its window, lost to a crash, is
+    named by a gap record — never for a tenant in backpressure mode. No
+    aggregate. -/
+def DeferredRecorded (E : Exec) (c : Cls) : Prop :=
+  ∀ t₀ t, t₀ < t → ∀ e ∈ E.eventsAt t₀, e.cls = c →
+    e.time + E.cfg.aggWindow ≤ (E.sys t).now →
+    Record.single e.id e.tenant e.cls ∈ (E.sys t).audit ∨ E.windowLost (E.sys t).audit t₀ t e
+
+/-- G41c: route (a) by the step after the event, over an audit log that
+    only grows, meets the deferred form: recording at once is always
+    allowed. -/
+theorem deferred_of_recorded {E : Exec} {c : Cls}
+    (hmono : ∀ u, (E.sys u).audit <+: (E.sys (u + 1)).audit) (h : Recorded E c) :
+    DeferredRecorded E c := by
+  intro t₀ t ht e he hc _
+  refine Or.inl ?_
+  have key : ∀ n, (E.sys (t₀ + 1)).audit <+: (E.sys (t₀ + 1 + n)).audit := by
+    intro n
+    induction n with
+    | zero => exact List.prefix_refl _
+    | succ n ih => exact ih.trans (hmono _)
+  obtain ⟨n, hn⟩ : ∃ n, t = t₀ + 1 + n := ⟨t - (t₀ + 1), by omega⟩
+  subst hn
+  exact (key n).subset (h t₀ e he hc)
+
 /-- **I-X3**: A composition's current state is fully reconstructible from its shard's truth — the shard base plus the retained deltas (`theorem.md` D4–D5). Its mutation *history* is reconstructible from deltas only above the GC boundary. Amended 2026-12-15 (`theorem.md` §7 G1): the previous text — "mutation history is fully reconstructible from its shard's deltas" — could not hold alongside I-L4's pruning. -/
 def I_X3 (E : Exec) : Prop :=
   ∀ t s, ((E.sys t).shards s).used = true →
@@ -184,9 +210,9 @@ def I_A2 (E : Exec) : Prop :=
     r ∈ E.cfg.tenantExport ten recs) ∧
   (∀ ten (recs : List Record) r, r ∈ E.cfg.tenantExport ten recs → r.tenant = ten)
 
-/-- **I-NG7**: Every native data-plane operation produces an audit event identical in shape to the existing S3 / NFS / FUSE audit events when it reaches the gateway dispatch path (auto-fires through `GatewayOps`); operations rejected at the proto-handler boundary (e.g., I-NG1 SAN/payload mismatch, I-NG6c missing dual-flag, I-NG11 stream cap exceeded, I-NG12 fenced write, I-NG14 lease-against-draining-node, etc.) emit a *security-failure* audit event via an explicit emit hook at the proto-handler boundary so no native op — accepted or rejected — escapes the audit pipeline. The `principal` field carries the cert SAN URI in canonical form; the `tenant_id`, `namespace_id`, and `workflow_ref` fields carry the validated request payload values (workflow_ref defaults to the literal `unattributed` when absent and tenant policy permits). -/
+/-- **I-NG7**: Every native data-plane operation produces an audit event identical in shape to the existing S3 / NFS / FUSE audit events when it reaches the gateway dispatch path (auto-fires through `GatewayOps`); operations rejected at the proto-handler boundary (e.g., I-NG1 SAN/payload mismatch, I-NG6c missing dual-flag, I-NG11 stream cap exceeded, I-NG12 fenced write, I-NG14 lease-against-draining-node, etc.) emit a *security-failure* audit event via an explicit emit hook at the proto-handler boundary so no native op — accepted or rejected — escapes the audit pipeline. The `principal` field carries the cert SAN URI in canonical form; the `tenant_id`, `namespace_id`, and `workflow_ref` fields carry the validated request payload values (workflow_ref defaults to the literal `unattributed` when absent and tenant policy permits). The record need not be durable before the operation is acknowledged: it is owed within the audit window `δ_A`, and a window lost to a crash is answered by a gap record, never for a tenant in backpressure mode (amended 2026-12-19, `theorem.md` §4 (A) deferred classes, §7 G41c, D29b). -/
 def I_NG7 (E : Exec) : Prop :=
-  Recorded E .dataPlane
+  DeferredRecorded E .dataPlane
 
 /-- **I-NG23**: `AcquireLease` and `ReleaseLease` produce audit events as gateway-dispatched ops do (per I-NG7). `RenewLease` does NOT emit per-event audit; instead the metric `kiseki_native_lease_renewals_total{tenant, namespace}` increments on each successful renewal. Renewals at default 1/3-TTL cadence on 10 000 active leases would otherwise produce 3.6 M audit events / hour; the counter conveys the same SLO signal at fixed cost. (Resolves gate-1 F-M2.) Renewals are therefore outside `theorem.md` §4 (A)'s E_sec, and acquire and release are recorded by route (a) (G40d). -/
 def I_NG23 (E : Exec) : Prop :=

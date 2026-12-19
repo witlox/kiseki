@@ -129,15 +129,15 @@ theorem clause_I (hL5 : I_L5 E) (hC2 : I_C2 E) (hC2b : I_C2b E) (hV4 : I_V4 E)
 
 /-! ## (A) -/
 
-/-- Every security-relevant event of a class that is not windowed is
-    recorded by the step that produces it: one lemma per class of `E_sec`
-    (`theorem.md` §4 (A)). -/
-theorem recorded_all (hNG7 : I_NG7 E) (hNG23 : I_NG23 E) (hA6 : I_A6 E) (hT4c : I_T4c E)
+/-- Every security-relevant event of a class that is neither windowed nor
+    deferred is recorded by the step that produces it: one lemma per class
+    of `E_sec` (`theorem.md` §4 (A)). -/
+theorem recorded_all (hNG23 : I_NG23 E) (hA6 : I_A6 E) (hT4c : I_T4c E)
     (hD2 : I_D2 E) (hN6 : I_N6 E) (hWA8 : I_WA8 E) (hA7 : I_A7 E) :
-    ∀ t, ∀ e ∈ E.eventsAt t, e.cls.windowed = false → InAudit (E.sys (t + 1)).audit e := by
+    ∀ t, ∀ e ∈ E.eventsAt t, e.cls.late = false → InAudit (E.sys (t + 1)).audit e := by
   intro t e he hw
   cases hc : e.cls with
-  | dataPlane => exact Or.inl (hNG7 t e he hc)
+  | dataPlane => exact absurd hw (by rw [hc]; decide)
   | lease => exact Or.inl (hNG23 t e he hc)
   | keyLifecycle => exact Or.inl (hA7.1 t e he hc)
   | tuning => exact Or.inl (hA6 t e he hc)
@@ -164,20 +164,33 @@ theorem clause_A (hA1 : I_A1 E) (hA2 : I_A2 E) (hNG7 : I_NG7 E) (hNG23 : I_NG23 
   have hrec : ∀ t₀ t, t₀ < t → ∀ e ∈ E.eventsAt t₀, E.due e t →
       InAudit (E.sys t).audit e ∨ E.windowLost (E.sys t).audit t₀ t e := by
     intro t₀ t h e he hdue
-    cases hw : e.cls.windowed with
+    cases hw : e.cls.late with
     | false =>
       have hs := (mono_prefix (fun u => (E.sys u).audit) (fun u => (hA1 u).1) (t₀ + 1) t h).subset
-      exact Or.inl (match recorded_all hNG7 hNG23 hA6 hT4c hD2 hN6 hWA8 hA7 t₀ e he hw with
+      exact Or.inl (match recorded_all hNG23 hA6 hT4c hD2 hN6 hWA8 hA7 t₀ e he hw with
         | .inl h1 => .inl (hs h1)
         | .inr ⟨fr, to, n, hm, h2⟩ => .inr ⟨fr, to, n, hs hm, h2⟩)
     | true =>
-      have hc : e.cls = .replicationBlocked := by
-        cases hc' : e.cls <;> rw [hc'] at hw <;> first | rfl | exact absurd hw (by decide)
       have hb : e.time + E.cfg.aggWindow ≤ (E.sys t).now := by
         rcases hdue with h0 | h0
         · exact absurd (hw.symm.trans h0) (by decide)
         · exact h0
-      exact hA7.2.2.2.2 t₀ t h e he hc hb
+      cases hc : e.cls with
+      | dataPlane =>
+        rcases hNG7 t₀ t h e he hc hb with h1 | h1
+        · exact Or.inl (Or.inl h1)
+        · exact Or.inr h1
+      | replicationBlocked => exact hA7.2.2.2.2 t₀ t h e he hc hb
+      | lease => exact absurd hw (by rw [hc]; decide)
+      | keyLifecycle => exact absurd hw (by rw [hc]; decide)
+      | tuning => exact absurd hw (by rw [hc]; decide)
+      | adminPoolModification => exact absurd hw (by rw [hc]; decide)
+      | device => exact absurd hw (by rw [hc]; decide)
+      | node => exact absurd hw (by rw [hc]; decide)
+      | advisory => exact absurd hw (by rw [hc]; decide)
+      | policy => exact absurd hw (by rw [hc]; decide)
+      | adminAccess => exact absurd hw (by rw [hc]; decide)
+      | topology => exact absurd hw (by rw [hc]; decide)
   refine ⟨fun t₀ t h e he hd => ?_, hA1, fun t₀ t h e he hd => ?_⟩
   · rcases hrec t₀ t h e he hd with (h1 | h1) | h1
     · exact Or.inl (Or.inl h1)
