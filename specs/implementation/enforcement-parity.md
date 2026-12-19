@@ -9061,3 +9061,31 @@ check passed.
     origin_seq)`, then 2c (forwarding, with the adversary's changes),
     then 2d (`ReplicatedAudit` overriding `append_committed` with the
     quorum commit, which is where every slice above starts to bite).
+- **D29a origin idempotency key built (2026-12-19):**
+  - `AuditCommand::AppendEventFrom { origin_node, origin_seq, … }`. It
+    is the third variant, postcard discriminant 2, so persisted logs of
+    the first two still decode.
+  - The audit state machine applies one `(origin_node, origin_seq)` once,
+    and answers `Ok` instead of `Appended` for a repeat. The window is
+    kept per origin and travels in the snapshot (`#[serde(default)]`, so
+    old snapshots parse).
+  - **D31c, decided by default:** the window holds the last 4096
+    `origin_seq`s per origin. A retry older than that many later records
+    from the same node would apply twice. A forwarder retries within
+    seconds.
+  - The single-node `RaftAuditStore` ignores the key: it has no
+    forwarding.
+  - **Tests:**
+    - `a_record_proposed_twice_is_applied_once`;
+    - `an_installed_snapshot_keeps_the_idempotency_window`, through the
+      real build/install path;
+    - `the_origin_window_is_bounded_and_old_snapshots_parse`;
+    - `the_origin_variant_is_discriminant_two`.
+  - **Mutants:**
+    - `D29a-origin-dedupe.patch`: a repeat applied again;
+    - `D29a-origin-snapshot.patch`: install forgets the window. Its first
+      test **survived** it, because that test rebuilt state by hand
+      instead of installing. The install-path test was added and kills
+      it.
+  - Nothing emits `AppendEventFrom` yet. Forwarding (2c) is its first
+    writer.

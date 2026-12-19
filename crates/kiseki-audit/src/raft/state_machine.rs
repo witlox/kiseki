@@ -12,6 +12,8 @@ use openraft::storage::{EntryResponder, RaftStateMachine, Snapshot};
 use openraft::{EntryPayload, OptionalSend, RaftSnapshotBuilder, StoredMembership};
 use serde::{Deserialize, Serialize};
 
+use std::collections::BTreeSet;
+
 use super::types::{AuditResponse, AuditTypeConfig};
 use crate::event::{AuditEvent, AuditEventType};
 use crate::raft_store::AuditCommand;
@@ -41,7 +43,17 @@ struct AuditSnapshot {
     /// shard failed to build (#373 item 5).
     #[serde(with = "shard_pairs")]
     shards: HashMap<ShardKey, SmShard>,
+    /// The idempotency window per origin node (`AppendEventFrom`).
+    /// Defaulted so snapshots written before it still parse.
+    #[serde(default)]
+    origins: HashMap<u64, BTreeSet<u64>>,
 }
+
+/// How many recent `origin_seq`s the state machine remembers per origin
+/// node (D31c, 2026-12-19). A retry of a record older than this many later
+/// records from the same node would be applied twice; a forwarder retries
+/// within seconds, so the window is far wider than any retry.
+pub(crate) const ORIGIN_WINDOW: usize = 4096;
 
 mod shard_pairs {
     use super::{HashMap, ShardKey, SmShard};
@@ -66,6 +78,8 @@ mod shard_pairs {
 pub struct AuditSmInner {
     pub(crate) event_count: u64,
     pub(crate) shards: HashMap<ShardKey, SmShard>,
+    /// Recently applied `origin_seq`s per origin node (`ORIGIN_WINDOW`).
+    pub(crate) origins: HashMap<u64, BTreeSet<u64>>,
     last_applied_log: Option<LogIdOf<C>>,
     last_membership: StoredMembershipOf<C>,
 }
@@ -75,6 +89,7 @@ impl AuditSmInner {
         Self {
             event_count: 0,
             shards: HashMap::new(),
+            origins: HashMap::new(),
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
         }
@@ -122,7 +137,24 @@ impl AuditSmInner {
     }
 
     /// Apply a command to the state machine, constructing and storing the event.
-    fn apply_command(&mut self, cmd: &AuditCommand) {
+    ///
+    /// Returns `false` for an `AppendEventFrom` whose origin key was
+    /// already applied: the record is not appended a second time.
+    fn apply_command(&mut self, cmd: &AuditCommand) -> bool {
+        if let AuditCommand::AppendEventFrom {
+            origin_node,
+            origin_seq,
+            ..
+        } = cmd
+        {
+            let seen = self.origins.entry(*origin_node).or_default();
+            if !seen.insert(*origin_seq) {
+                return false;
+            }
+            while seen.len() > ORIGIN_WINDOW {
+                seen.pop_first();
+            }
+        }
         // ADR-057 §4: `AppendEventAt` carries the time the event
         // happened. The legacy `AppendEvent` does not, so for those the
         // log index stands in as a monotonic ordering key exactly as
@@ -141,6 +173,14 @@ impl AuditSmInner {
                 actor,
                 description,
                 timestamp,
+            }
+            | AuditCommand::AppendEventFrom {
+                tenant_id,
+                event_type,
+                actor,
+                description,
+                timestamp,
+                ..
             } => (
                 tenant_id,
                 event_type,
@@ -185,6 +225,7 @@ impl AuditSmInner {
         });
         shard.tip = next_seq;
         self.event_count += 1;
+        true
     }
 }
 
@@ -226,6 +267,7 @@ impl RaftSnapshotBuilder<C> for AuditStateMachine {
         let snap = AuditSnapshot {
             event_count: inner.event_count,
             shards: inner.shards.clone(),
+            origins: inner.origins.clone(),
         };
         let data = serde_json::to_vec(&snap).map_err(io::Error::other)?;
         let snapshot_id = format!(
@@ -272,8 +314,11 @@ impl RaftStateMachine<C> for AuditStateMachine {
             let response = match &entry.payload {
                 EntryPayload::Blank => AuditResponse::Ok,
                 EntryPayload::Normal(cmd) => {
-                    inner.apply_command(cmd);
-                    AuditResponse::Appended
+                    if inner.apply_command(cmd) {
+                        AuditResponse::Appended
+                    } else {
+                        AuditResponse::Ok
+                    }
                 }
                 EntryPayload::Membership(mem) => {
                     inner.last_membership = StoredMembership::new(Some(entry.log_id), mem.clone());
@@ -309,6 +354,7 @@ impl RaftStateMachine<C> for AuditStateMachine {
         let mut inner = self.inner.lock().await;
         inner.event_count = snap.event_count;
         inner.shards = snap.shards;
+        inner.origins = snap.origins;
         inner.last_applied_log = meta.last_log_id;
         inner.last_membership = meta.last_membership.clone();
         Ok(())
@@ -332,6 +378,7 @@ impl RaftStateMachine<C> for AuditStateMachine {
         let snap = AuditSnapshot {
             event_count: inner.event_count,
             shards: inner.shards.clone(),
+            origins: inner.origins.clone(),
         };
         let data = serde_json::to_vec(&snap).map_err(io::Error::other)?;
         let meta = SnapshotMetaOf::<C> {
@@ -371,10 +418,88 @@ mod snapshot_tests {
         let snap = AuditSnapshot {
             event_count: inner.event_count,
             shards: inner.shards.clone(),
+            origins: inner.origins.clone(),
         };
         let bytes = serde_json::to_vec(&snap).expect("snapshot serializes");
         let back: AuditSnapshot = serde_json::from_slice(&bytes).expect("snapshot parses");
         assert_eq!(back.shards.len(), 2);
+    }
+
+    pub(super) fn from_origin(node: u64, seq: u64) -> AuditCommand {
+        AuditCommand::AppendEventFrom {
+            origin_node: node,
+            origin_seq: seq,
+            tenant_id: None,
+            event_type: "AdminAction".into(),
+            actor: "a".into(),
+            description: format!("{node}/{seq}"),
+            timestamp: kiseki_common::time::DeltaTimestamp {
+                hlc: kiseki_common::time::HybridLogicalClock {
+                    physical_ms: 1,
+                    logical: 0,
+                    node_id: kiseki_common::ids::NodeId(node),
+                },
+                wall: kiseki_common::time::WallTime {
+                    millis_since_epoch: 1,
+                    timezone: "UTC".into(),
+                },
+                quality: kiseki_common::time::ClockQuality::Ntp,
+            },
+        }
+    }
+
+    /// D29a (adversary review of D29a-iii): a forwarded record proposed
+    /// twice is applied once, also after a snapshot round trip, while the
+    /// same `origin_seq` from another node is a different record.
+    #[test]
+    fn a_record_proposed_twice_is_applied_once() {
+        let mut inner = AuditSmInner::new();
+        assert!(inner.apply_command(&from_origin(2, 7)));
+        assert!(
+            !inner.apply_command(&from_origin(2, 7)),
+            "duplicate applied"
+        );
+        assert!(inner.apply_command(&from_origin(3, 7)));
+        assert_eq!(inner.event_count, 2);
+
+        let snap = AuditSnapshot {
+            event_count: inner.event_count,
+            shards: inner.shards.clone(),
+            origins: inner.origins.clone(),
+        };
+        let bytes = serde_json::to_vec(&snap).expect("serializes");
+        let back: AuditSnapshot = serde_json::from_slice(&bytes).expect("parses");
+        let mut restored = AuditSmInner::new();
+        restored.event_count = back.event_count;
+        restored.shards = back.shards;
+        restored.origins = back.origins;
+        assert!(
+            !restored.apply_command(&from_origin(2, 7)),
+            "a snapshot forgot the idempotency window"
+        );
+        assert_eq!(restored.event_count, 2);
+    }
+
+    /// The window is bounded per origin, and a snapshot written before it
+    /// existed still parses.
+    #[test]
+    fn the_origin_window_is_bounded_and_old_snapshots_parse() {
+        let mut inner = AuditSmInner::new();
+        for seq in 0..(ORIGIN_WINDOW as u64 + 10) {
+            inner.apply_command(&from_origin(2, seq));
+        }
+        assert_eq!(inner.origins[&2].len(), ORIGIN_WINDOW);
+        let old = br#"{"event_count":0,"shards":[]}"#;
+        let back: AuditSnapshot = serde_json::from_slice(old).expect("old snapshot parses");
+        assert!(back.origins.is_empty());
+    }
+
+    /// The new variant keeps postcard discriminant 2, so persisted logs of
+    /// the first two still decode.
+    #[test]
+    fn the_origin_variant_is_discriminant_two() {
+        let bytes = postcard::to_stdvec(&from_origin(2, 7)).expect("encode");
+        assert_eq!(bytes[0], 2);
     }
 
     /// Every event type survives the replicated path: encoded by the
@@ -472,5 +597,32 @@ mod snapshot_tests {
             .await
             .expect("install");
         assert_eq!(restarted_inner.lock().await.event_count, 1);
+    }
+
+    /// D29a: a member restored from a built snapshot still refuses a
+    /// duplicate origin key, through the real build/install path.
+    #[tokio::test]
+    async fn an_installed_snapshot_keeps_the_idempotency_window() {
+        let mut a = AuditSmInner::new();
+        assert!(a.apply_command(&super::snapshot_tests::from_origin(2, 7)));
+        a.last_applied_log = Some(openraft::LogId::new(
+            <openraft::alias::CommittedLeaderIdOf<C> as openraft::vote::RaftLeaderId>::new(1, 1),
+            1,
+        ));
+        let mut sm_a = AuditStateMachine::new(Arc::new(tokio::sync::Mutex::new(a)));
+        let built = sm_a.build_snapshot().await.expect("build_snapshot");
+
+        let restored_inner = Arc::new(tokio::sync::Mutex::new(AuditSmInner::new()));
+        let mut restored = AuditStateMachine::new(Arc::clone(&restored_inner));
+        restored
+            .install_snapshot(&built.meta, built.snapshot)
+            .await
+            .expect("install");
+        let mut inner = restored_inner.lock().await;
+        assert!(
+            !inner.apply_command(&super::snapshot_tests::from_origin(2, 7)),
+            "the installed snapshot forgot the idempotency window"
+        );
+        assert_eq!(inner.event_count, 1);
     }
 }

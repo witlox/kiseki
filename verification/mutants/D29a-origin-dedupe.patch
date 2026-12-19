@@ -1,0 +1,15 @@
+diff --git a/crates/kiseki-audit/src/raft/state_machine.rs b/crates/kiseki-audit/src/raft/state_machine.rs
+--- a/crates/kiseki-audit/src/raft/state_machine.rs
++++ b/crates/kiseki-audit/src/raft/state_machine.rs
+@@ -148,9 +148,8 @@
+         } = cmd
+         {
+             let seen = self.origins.entry(*origin_node).or_default();
+-            if !seen.insert(*origin_seq) {
+-                return false;
+-            }
++            // MUTANT (D29a): a repeated origin key is applied again.
++            seen.insert(*origin_seq);
+             while seen.len() > ORIGIN_WINDOW {
+                 seen.pop_first();
+             }
