@@ -8696,3 +8696,20 @@ check passed.
     reviews it before merge.
   - The alternative, a follower retrying its own `client_write`, never
     succeeds on a follower.
+- **D29a-i, step 2a — the audit group joins the multiplexed listener
+  (2026-12-19):**
+  - `OpenRaftAuditStore::open(node, peers, data_dir, registry)` registers
+    the group on the node's ADR-041 listener before initializing.
+  - Only the lowest-id member initializes a fresh group, as the key groups
+    do. Before this, every member called `initialize`, which is unsafe
+    for a multi-member group. `new` keeps its signature for the
+    single-node callers.
+  - Test `an_audit_record_reaches_every_member_over_the_shared_listener`
+    runs three real listeners: an append via the leader reaches all
+    three members. Mutant `D29a-i-registry.patch` (no registration)
+    makes the test fail.
+  - The runtime does not build the group yet. It is built at the swap
+    (step 2d), after follower forwarding (2c), so no follower append is
+    refused in between.
+  - The standalone `spawn_rpc_server` listener still exists with no
+    production caller; it is retired at 2d.

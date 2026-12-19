@@ -54,6 +54,24 @@ impl OpenRaftAuditStore {
         peers: &BTreeMap<u64, String>,
         data_dir: Option<&std::path::Path>,
     ) -> Result<Self, AuditError> {
+        Self::open(node_id, peers, data_dir, None).await
+    }
+
+    /// Create the audit group, registering it on the node's multiplexed
+    /// Raft listener (ADR-041) when `registry` is given (D29a-i). Every
+    /// member registers before any initializes, so the first
+    /// `AppendEntries` finds the group. Only the lowest-id member
+    /// initializes a fresh group, as for the key groups: concurrent
+    /// `initialize` calls are not safe.
+    ///
+    /// # Errors
+    /// `AuditError::Unavailable` when the log store or Raft cannot start.
+    pub async fn open(
+        node_id: u64,
+        peers: &BTreeMap<u64, String>,
+        data_dir: Option<&std::path::Path>,
+        registry: Option<&kiseki_raft::RegistryHandle>,
+    ) -> Result<Self, AuditError> {
         let config = KisekiRaftConfig::default_config();
         let state_inner = Arc::new(tokio::sync::Mutex::new(AuditSmInner::new()));
         let mut state_machine = AuditStateMachine::new(Arc::clone(&state_inner));
@@ -112,7 +130,14 @@ impl OpenRaftAuditStore {
             (raft, false)
         };
 
-        if !already_initialized {
+        if let Some(registry) = registry {
+            registry.register_shard::<C, AuditStateMachine>(
+                AUDIT_RAFT_GROUP_ID,
+                Arc::new(raft.clone()),
+            );
+        }
+        let initializer = members.keys().next() == Some(&node_id);
+        if !already_initialized && initializer {
             raft.initialize(members)
                 .await
                 .map_err(|_| AuditError::Unavailable)?;
