@@ -8551,3 +8551,17 @@ check passed.
     ADR-051's reverse index.
   - Gate: 9 ENFORCED, 15 WIRED, 21 UNBUILT.
 - **Next (loop):** I-D2, the device transitions.
+- **I-D2, UNBUILT → WIRED (2026-12-19):**
+  - Production makes two device transitions: a device joining a pool
+    (`AddDevice`) and its removal (`RemoveDevice`). Both are now recorded
+    with the admin's identity, after the change took effect.
+  - `EvacuateDevice` changes no state, so it records nothing.
+  - Health-driven Degraded and Failed transitions have no producer.
+    **D30b, owed:** when the device state machine is built, every
+    transition records.
+  - Pool and device records now share `append_admin_record`. The I-T4c
+    patch was regenerated against it; both mutants are killed by their
+    unit tests.
+  - Gate: 9 ENFORCED, 16 WIRED, 20 UNBUILT.
+- **Next (loop):** I-NG7, the data-plane audit (the native SAN interceptor
+  uses `NullAuditSink`).

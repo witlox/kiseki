@@ -284,6 +284,19 @@ impl StorageAdminGrpc {
     /// each affected tenant's shard needs a pool -> tenant map that does not
     /// exist (owed, D30a). The Lean lemma `I_T4c` requires the record.
     fn audit_pool_modification(&self, admin: &str, description: String) {
+        self.append_admin_record(admin, description);
+    }
+
+    /// I-D2: record a device state transition a cluster admin caused, with
+    /// the admin's identity, after it took effect. Only the transitions the
+    /// shipped code makes are recorded: joining a pool and removal.
+    fn audit_device_transition(&self, admin: &str, description: String) {
+        self.append_admin_record(admin, description);
+    }
+
+    /// An `AdminAction` record in the cluster audit log, attributed to
+    /// `actor`. The timestamp is filled by `AuditOps::append` (ADR-057 §4).
+    fn append_admin_record(&self, actor: &str, description: String) {
         let Some(audit) = self.audit.as_ref() else {
             return;
         };
@@ -303,7 +316,7 @@ impl StorageAdminGrpc {
             },
             event_type: kiseki_audit::event::AuditEventType::AdminAction,
             tenant_id: None,
-            actor: admin.to_owned(),
+            actor: actor.to_owned(),
             description,
         });
     }
@@ -679,6 +692,7 @@ impl StorageAdminService for StorageAdminGrpc {
                     "StorageAdminService.AddDevice: chunk_store dep not wired",
                 )
             })?;
+            let admin = caller_identity(&req);
             let r = req.into_inner();
             if r.pool_name.is_empty() {
                 return Err(Status::invalid_argument("pool_name is required"));
@@ -686,6 +700,10 @@ impl StorageAdminService for StorageAdminGrpc {
             if r.device_id.is_empty() {
                 return Err(Status::invalid_argument("device_id is required"));
             }
+            let description = format!(
+                "device {}: -> Healthy (added to pool {})",
+                r.device_id, r.pool_name
+            );
             let device = PoolDevice {
                 id: r.device_id,
                 online: true,
@@ -702,6 +720,7 @@ impl StorageAdminService for StorageAdminGrpc {
                         Status::internal(e)
                     }
                 })?;
+            self.audit_device_transition(&admin, description);
             Ok(Response::new(pb::AddDeviceResponse {
                 committed_at_log_index: 0,
             }))
@@ -719,6 +738,7 @@ impl StorageAdminService for StorageAdminGrpc {
                     "StorageAdminService.RemoveDevice: chunk_store dep not wired",
                 )
             })?;
+            let admin = caller_identity(&req);
             let id = req.into_inner().device_id;
             if id.is_empty() {
                 return Err(Status::invalid_argument("device_id is required"));
@@ -730,6 +750,7 @@ impl StorageAdminService for StorageAdminGrpc {
                     Status::internal(e)
                 }
             })?;
+            self.audit_device_transition(&admin, format!("device {id}: -> Removed"));
             Ok(Response::new(pb::RemoveDeviceResponse {
                 committed_at_log_index: 0,
             }))
@@ -3360,6 +3381,44 @@ mod tests {
             .await;
         let err = r.expect_err("must error");
         assert_eq!(err.code(), Code::FailedPrecondition);
+    }
+
+    /// I-D2: a device's removal is recorded with the admin once it took
+    /// effect; removing an unknown device records nothing.
+    #[tokio::test]
+    async fn device_removal_is_audited_with_the_admin() {
+        use kiseki_audit::store::{AuditLog, AuditOps, AuditQuery};
+        let audit = Arc::new(AuditLog::new());
+        let (grpc, _, _) = fixture_for_w5();
+        let grpc = grpc.with_audit(Arc::clone(&audit) as Arc<dyn AuditOps + Send + Sync>);
+        let remove = |id: &str| {
+            let mut req = Request::new(pb::RemoveDeviceRequest {
+                device_id: id.into(),
+            });
+            req.extensions_mut()
+                .insert(AdminIdentity("CN=ops-alice".into()));
+            req
+        };
+        grpc.remove_device(remove("dev-1")).await.expect("ok");
+        assert!(grpc.remove_device(remove("dev-404")).await.is_err());
+        let lines: Vec<(String, String)> = audit
+            .query(&AuditQuery {
+                tenant_id: None,
+                from: kiseki_common::ids::SequenceNumber(0),
+                limit: 100,
+                event_type: None,
+            })
+            .iter()
+            .map(|e| (e.actor.clone(), e.description.clone()))
+            .collect();
+        assert_eq!(
+            lines,
+            vec![(
+                "CN=ops-alice".to_owned(),
+                "device dev-1: -> Removed".to_owned()
+            )],
+            "I-D2: the applied transition, with its admin; not the refused one"
+        );
     }
 
     /// I-T4c: a cluster admin's pool modification is recorded with the
