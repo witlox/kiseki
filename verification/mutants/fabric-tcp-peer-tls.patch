@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -344,7 +344,8 @@
+     addr: String,
+     tls: Option<&Arc<rustls::ClientConfig>>,
+ ) -> Result<Arc<kiseki_chunk_cluster::TcpFramedFabricPeer>, String> {
+-    let Some(tls) = tls else {
++    // MUTANT: the pre-2026-12-19 plaintext peer.
++    let Some(tls) = tls.filter(|_| false) else {
+         return Ok(kiseki_chunk_cluster::TcpFramedFabricPeer::new_lazy(
+             name, addr,
+         ));

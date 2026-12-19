@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -310,7 +310,8 @@
+ fn fabric_listener_tls(
+     files: Option<&TlsFiles>,
+ ) -> Result<Option<Arc<rustls::ServerConfig>>, String> {
+-    listener_tls_for(files, Some(kiseki_transport::roles::ROLE_FABRIC))
++    // MUTANT: the pre-2026-12-19 config, no client role required.
++    listener_tls_for(files, None)
+ }
+ 
+ /// The TCP-framed fabric client's TLS: the cluster CA and this node's

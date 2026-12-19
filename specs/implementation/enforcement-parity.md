@@ -8713,3 +8713,34 @@ check passed.
     refused in between.
   - The standalone `spawn_rpc_server` listener still exists with no
     production caller; it is retired at 2d.
+- **Security fix, ahead of D29a-iii (2026-12-19):** the default fabric
+  transport (TCP-framed) accepted any Cluster-CA certificate, tenant
+  certificates included, and checked no role. It now requires the fabric
+  role at the handshake. See
+  `specs/escalations/2026-12-19-fabric-tcp-listener-accepts-tenant-certificates.md`
+  for the test, the mutant, and the three items still open.
+- **D29a-iii adversary review (2026-12-19), verdict "proceed with
+  changes":** the forwarding RPC waits for these.
+  - **Idempotency:** each event needs an origin key
+    `(origin_node, origin_seq)`, deduplicated in the state machine. F5
+    duplicates plus lost replies would otherwise break I-WA8's "one
+    event per occurrence".
+  - **The trust claim was false:** being a voter is not the same as
+    holding a fabric cert. Gate ForwardAppend with `cluster_role_id`,
+    and refuse a SAN that does not map to a current voter. That needs a
+    SAN→node map, which does not exist yet.
+  - **Clients:** dial with a client config that requires the fabric role
+    on the server.
+  - **Provenance:** the leader stamps `forwarded_by`.
+  - **Event types:** a closed wire enum; unknown values get
+    INVALID_ARGUMENT.
+  - Before merge: a rate limit per SAN; production refuses multi-node
+    without TLS; and D29a-ii (fallible append) lands first, so a failed
+    forward is not silently dropped.
+  - **Reordered:** D29a-ii and the origin key come before 2c.
+  - **Second defect, same escalation:** on mTLS clusters the runtime
+    built TCP-framed fabric peers in plaintext, so the default fabric was
+    partitioned. Peers now use TLS that requires the fabric role on the
+    server. Test and mutant are recorded there. Still owed: a call
+    timeout in the TCP-framed client, and the TLS compose cluster, which
+    was not run.
