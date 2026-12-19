@@ -88,7 +88,7 @@ LEMMAS = [
     ("I-A2", "I_A2", """(∀ ten (recs : List Record) r, r ∈ recs → r.tenant = ten →
     r ∈ E.cfg.tenantExport ten recs) ∧
   (∀ ten (recs : List Record) r, r ∈ E.cfg.tenantExport ten recs → r.tenant = ten)"""),
-    ("I-NG7", "I_NG7", """Recorded E .dataPlane"""),
+    ("I-NG7", "I_NG7", """DeferredRecorded E .dataPlane"""),
     ("I-NG23", "I_NG23", """Recorded E .lease"""),
     ("I-A6", "I_A6", """Recorded E .tuning"""),
     ("I-T4c", "I_T4c", """Recorded E .adminPoolModification"""),
@@ -137,6 +137,32 @@ def WindowedRecorded (E : Exec) (c : Cls) : Prop :=
   ∀ t₀ t, t₀ < t → ∀ e ∈ E.eventsAt t₀, e.cls = c →
     e.time + E.cfg.aggWindow ≤ (E.sys t).now →
     InAudit (E.sys t).audit e ∨ E.windowLost (E.sys t).audit t₀ t e
+
+/-- G41c (D29b): every event of the deferred class `c` has its own record
+    (route (a)) from `δ_A` after it, or its window, lost to a crash, is
+    named by a gap record — never for a tenant in backpressure mode. No
+    aggregate. -/
+def DeferredRecorded (E : Exec) (c : Cls) : Prop :=
+  ∀ t₀ t, t₀ < t → ∀ e ∈ E.eventsAt t₀, e.cls = c →
+    e.time + E.cfg.aggWindow ≤ (E.sys t).now →
+    Record.single e.id e.tenant e.cls ∈ (E.sys t).audit ∨ E.windowLost (E.sys t).audit t₀ t e
+
+/-- G41c: route (a) by the step after the event, over an audit log that
+    only grows, meets the deferred form: recording at once is always
+    allowed. -/
+theorem deferred_of_recorded {E : Exec} {c : Cls}
+    (hmono : ∀ u, (E.sys u).audit <+: (E.sys (u + 1)).audit) (h : Recorded E c) :
+    DeferredRecorded E c := by
+  intro t₀ t ht e he hc _
+  refine Or.inl ?_
+  have key : ∀ n, (E.sys (t₀ + 1)).audit <+: (E.sys (t₀ + 1 + n)).audit := by
+    intro n
+    induction n with
+    | zero => exact List.prefix_refl _
+    | succ n ih => exact ih.trans (hmono _)
+  obtain ⟨n, hn⟩ : ∃ n, t = t₀ + 1 + n := ⟨t - (t₀ + 1), by omega⟩
+  subst hn
+  exact (key n).subset (h t₀ e he hc)
 '''
 
 

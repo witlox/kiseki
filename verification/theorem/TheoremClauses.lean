@@ -164,11 +164,11 @@ def I (E : Exec) : Prop := I_live E ∧ I_gc E ∧ I_prune E
 def Exec.eventsAt (E : Exec) (t₀ : Nat) : List Event :=
   (E.label t₀).events (E.sys t₀).now
 
--- spec: e ∈ E_sec ⇒ e is recoverable from 𝒜 ∪ 𝕋, in at least one of four ways: (a) a record of e in 𝒜 (b) an aggregate record in 𝒜 preserving the fact of e and the count of its class — only for a windowed class, and owed only from δ_A after e (c) e is itself an entry of 𝕋 — a log entry or an intent — while that entry is retained (d) a gap record in 𝒜 naming the class, tenant and interval lost — only under I-A5's safety valve or for a windowed class's window lost to a crash, and never for a tenant in backpressure mode
-/-- §4 (A), G40b: `e` is owed at step `t` — at once, or for a windowed
-    class from `δ_A` after it. -/
+-- spec: e ∈ E_sec ⇒ e is recoverable from 𝒜 ∪ 𝕋, in at least one of four ways: (a) a record of e in 𝒜 — for a deferred class, owed only from δ_A after e (b) an aggregate record in 𝒜 preserving the fact of e and the count of its class — only for a windowed class, and owed only from δ_A after e (c) e is itself an entry of 𝕋 — a log entry or an intent — while that entry is retained (d) a gap record in 𝒜 naming the class, tenant and interval lost — only under I-A5's safety valve or for a windowed or deferred class's window lost to a crash, and never for a tenant in backpressure mode
+/-- §4 (A), G40b, G41c: `e` is owed at step `t` — at once, or for a windowed
+    or deferred class from `δ_A` after it. -/
 def Exec.due (E : Exec) (e : Event) (t : Nat) : Prop :=
-  e.cls.windowed = false ∨ e.time + E.cfg.aggWindow ≤ (E.sys t).now
+  e.cls.late = false ∨ e.time + E.cfg.aggWindow ≤ (E.sys t).now
 
 /-- §4 (A) route (d), G40b: a windowed event's window was lost to a crash.
     Some crash step lies between the event and `t` (the model does not say
@@ -176,7 +176,7 @@ def Exec.due (E : Exec) (e : Event) (t : Nat) : Prop :=
     the class, the tenant and an interval containing the event. Never for a
     tenant in backpressure mode. -/
 def Exec.windowLost (E : Exec) (recs : List Record) (t₀ t : Nat) (e : Event) : Prop :=
-  e.cls.windowed = true ∧
+  e.cls.late = true ∧
   (∃ t', t₀ ≤ t' ∧ t' < t ∧ ∃ g, E.label t' = .crash g) ∧
   ∃ fr to, Record.windowGap e.cls e.tenant fr to ∈ recs ∧ fr ≤ e.time ∧ e.time < to ∧
     E.cfg.backpressure e.tenant = false

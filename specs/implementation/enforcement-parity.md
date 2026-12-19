@@ -7837,3 +7837,42 @@ first attempt.
   next spec PR. Until it lands, data-plane audit must stay synchronous.
 - **Gates run:** `theorem-sync`, `lemma-index` and
   `invariant-attribution` all pass.
+
+**Merged (2026-12-19):** PR #404, `507a7afc` (G41a–c). Every required
+check passed.
+
+### D29b amendment: the data-plane audit class is deferred (2026-12-19)
+
+- **Spec (G41c resolved):**
+  - §4 (A) route (a) now reads "for a deferred class, owed only from δ_A
+    after e", and route (d)'s crash gap covers "a windowed or deferred
+    class".
+  - A new paragraph, "Deferred classes", gives the rule: route (a) only,
+    owed from `δ_A`, no aggregate, a crash gap never for a tenant in
+    backpressure mode.
+  - The E_sec data-plane row is marked **deferred**, "(a) within `δ_A`".
+  - The I-NG7 row gains a sentence saying so.
+- **Lean:**
+  - `Cls.deferred` (data-plane only) and `Cls.late` (windowed or deferred).
+  - `Exec.due` and `Exec.windowLost` key on `late`.
+  - `DeferredRecorded` and `deferred_of_recorded`, which turns route (a)
+    by the next step plus an audit log that only grows into the deferred
+    form. Both live in the generator's preamble (`gen_lemmas.py`).
+  - `I_NG7 := DeferredRecorded E .dataPlane`.
+  - `recorded_all` drops `hNG7`. `clause_A` handles the data-plane case
+    from `hNG7`.
+  - The reference meets I-NG7 through `deferred_of_recorded`.
+  - `bridge_I_NG7` now proves the deferred form from
+    `recorded_dataPlane` (the old proof) plus the map's growing audit log.
+- **Checks:**
+  - `make verify-lean` rc=0: 24/24 Anneal units; 152 declarations
+    audited, 0 sorryAx, axioms ⊆ {propext, Quot.sound}; nanoda replay
+    passed.
+  - Receipt churn discarded after confirming no `sha256`, `selected` or
+    taint field moved.
+  - `theorem-sync`, `lemma-index`, `kernel-bridge-sync` and
+    `invariant-attribution` pass.
+- **What this permits:** data-plane code may acknowledge a request before
+  its audit record is durable, provided the record lands within `δ_A`.
+  The exception is a tenant in backpressure mode, whose records must
+  survive a crash. No code relies on this yet.

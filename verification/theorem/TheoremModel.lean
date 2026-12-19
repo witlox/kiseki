@@ -155,6 +155,15 @@ def Cls.windowed : Cls → Bool
   | .replicationBlocked => true
   | _ => false
 
+/-- §4 (A), G41c (D29b): the classes the E_sec table marks deferred, recorded
+    by route (a) only but owed only from `δ_A` after the event. -/
+def Cls.deferred : Cls → Bool
+  | .dataPlane => true
+  | _ => false
+
+/-- A class owed only from `δ_A` after its event: windowed or deferred. -/
+def Cls.late (c : Cls) : Bool := c.windowed || c.deferred
+
 /-- An occurrence of a security-relevant event. `anchor` names the shard whose
     truth holds the event as an entry, when there is one (route (c)). -/
 structure Event where

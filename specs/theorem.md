@@ -273,12 +273,12 @@ storage layer or backups taken before `τ`; those are outside the theorem
 
 ```
 e ∈ E_sec  ⇒  e is recoverable from 𝒜 ∪ 𝕋, in at least one of four ways:
-               (a) a record of e in 𝒜
+               (a) a record of e in 𝒜 — for a deferred class, owed only from δ_A after e
                (b) an aggregate record in 𝒜 preserving the fact of e and the count of its class
                    — only for a windowed class, and owed only from δ_A after e
                (c) e is itself an entry of 𝕋 — a log entry or an intent — while that entry is retained
                (d) a gap record in 𝒜 naming the class, tenant and interval lost — only under
-                   I-A5's safety valve or for a windowed class's window lost to a crash,
+                   I-A5's safety valve or for a windowed or deferred class's window lost to a crash,
                    and never for a tenant in backpressure mode
 𝒜 is append-only and satisfies (D)
 π_t(𝒜) is complete for t
@@ -305,6 +305,15 @@ at once, which is route (a). Three rules follow.
 - A tenant in backpressure mode gets no such gap. Its open windows must
   survive a crash; recording its events by (a) meets that trivially.
 
+**Deferred classes (G41c, D29b).** A deferred class is recorded by
+route (a) only, but its record need not be in `𝒜` before the operation
+is acknowledged: it is owed from `δ_A` after the event. That lets the
+data-plane hot path acknowledge a request before its audit record is
+durable (owner, 2026-12-18). A deferred class gets no aggregate: each
+event still has its own record. A window lost to a crash is answered as
+for a windowed class, by a gap record in route (d)'s shape, never for a
+tenant in backpressure mode, whose records must survive a crash.
+
 Route (d)'s safety valve is the one place the specification
 deliberately trades a safety clause for progress. The crash-window gap
 above trades it, for one windowed class only, for audit volume. `I-A5` (Confirmed) and ADR-009 let data GC
@@ -327,7 +336,7 @@ requires it; the set is closed (D13b).
 
 | Class | Required by | Recorded as |
 |---|---|---|
-| Tenant data-plane operations (S3, NFS, FUSE, native) | `I-NG7` | (a) |
+| Tenant data-plane operations (S3, NFS, FUSE, native) — **deferred** | `I-NG7`; D29b | (a) within `δ_A` |
 | Lease acquire / release | `I-NG23` | (a) |
 | Key lifecycle — rotation, destruction / crypto-shred, post-shred cache wipe, provider configuration and migration | `I-A7` (G34); ADR-057 §1 | (a) |
 | Tuning-parameter changes | `I-A6` | (a) |

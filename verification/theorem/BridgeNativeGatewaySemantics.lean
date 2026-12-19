@@ -311,10 +311,10 @@ theorem lease_event {e : Event} {id ten : Nat} {l : LeaseOp} {now : Nat}
   | acquire => exact event_of_emit h
   | release => exact event_of_emit h
 
-/-- **Bridge: `I-NG7`** for every native trace, from the module's
-    `dispatched_op_audits_exactly_once`. Weak: the map does the appending;
-    the module supplies only the count. -/
-theorem bridge_I_NG7 (ops : Nat → NOp) : I_NG7 (execA ops) := by
+/-- Route (a) by the next step for every data-plane event of a native
+    trace, from the module's `dispatched_op_audits_exactly_once`. Weak: the
+    map does the appending; the module supplies only the count. -/
+theorem recorded_dataPlane (ops : Nat → NOp) : Recorded (execA ops) .dataPlane := by
   intro t e he hc
   have he' : e ∈ (nlabel (ops t)).events t := he
   show Record.single e.id e.tenant e.cls ∈ naudit ops t ++ nrecs (ops t)
@@ -337,6 +337,13 @@ theorem bridge_I_NG7 (ops : Nat → NOp) : I_NG7 (execA ops) := by
     subst hev
     exact nomatch hc
   | idle => intro he'; exact nomatch he'
+
+/-- **Bridge: `I-NG7`** for every native trace. The map records each
+    data-plane event by the next step, which the deferred form (G41c, D29b)
+    admits, because the map's audit log only grows. -/
+theorem bridge_I_NG7 (ops : Nat → NOp) : I_NG7 (execA ops) :=
+  deferred_of_recorded (fun u => List.prefix_append (naudit ops u) (nrecs (ops u)))
+    (recorded_dataPlane ops)
 
 /-- **Bridge: the `.policy` conjunct of `I-A7`** (`(I_A7 E).2.1`) for every
     native trace: each proto-boundary rejection — a policy-enforcement
