@@ -147,7 +147,7 @@ found when the theorem was stated are recorded in its §7.
 |---|---|---|
 | I-O1 | Shard split does not block writes to the existing shard during split. | Needs architect confirmation |
 | I-O2 | Compaction operates on delta headers only; never decrypts tenant-encrypted payloads. | Confirmed |
-| I-O3 | Stream processors cache tenant key material; are in the tenant trust domain. | Confirmed |
+| I-O3 | Stream processors cache tenant key material; are in the tenant trust domain. So is the node gateway, for each tenant it serves, on condition that its tenant key cache is locked in memory and excluded from core dumps (amended 2026-12-19, `theorem.md` §7 G41b, D26c). | Confirmed |
 | I-O4 | Native client discovery must work without direct control plane access. Bootstrap via data fabric. | Confirmed (mechanism deferred to architect) |
 
 ---

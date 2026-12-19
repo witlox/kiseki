@@ -264,6 +264,11 @@ plaintext (`I-CC2`). Line 2 still covers that cache, because `I-CC12`
 wipes it within `β` (§7 G36b, G36c). `≈_t` carries the declared declassification of D12 — the
 property is exactly as strong as that relation, and no stronger.
 
+The shred line's principals observe Kiseki's live nodes, including a node
+that rejoins after `τ`. They do not read physical media below the
+storage layer or backups taken before `τ`; those are outside the theorem
+(§7 G41a, §8 *Assumed*).
+
 ### (A) Accountability — every security-relevant act is recorded
 
 ```
@@ -514,6 +519,10 @@ modelling choice stated here.
   observed, not when.
 - **Plaintext links are out of scope** (G36d). Under `I-PN7`'s two-flag
   plaintext NFS fallback, a deployment is outside the theorem.
+- **Media remanence and backups are out of scope** (G41a). After a shred,
+  (N) covers what live nodes and rejoining nodes hold. Data recovered from
+  physical media, or from a backup taken before the shred, is not
+  covered; only an HSM would close that, and none is in scope.
 
 ### Stated, not proved
 
