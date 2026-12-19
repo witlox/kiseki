@@ -8608,3 +8608,63 @@ check passed.
     client-cache hits never reach the server, yet E_sec names FUSE. The
     D29b entry above still says "route (c)"; the amendment chose deferred
     route (a).
+- **I-NG23, UNBUILT → WIRED (2026-12-19):**
+  - Native lease grants and releases are recorded on the tenant's shard
+    with the SAN principal, as the new `NativeLease` event type. `Held`
+    answers, failed releases and renewals record nothing.
+  - Unit test `lease_grant_and_release_are_audited` kills the mutant
+    `I-NG23.patch`.
+  - Namespace and inode go into the description, because I-NG7's record
+    shape does not exist yet (D30c).
+  - **Found and fixed:** the audit Raft state machine had its own copy of
+    the event-type decoder. It lacked `SecurityDowngradeEnabled`, so a
+    replicated record of that type came back as `AdminAction`. It now
+    calls the store's one decoder. `every_event_type_survives_replication`
+    matches exhaustively, so a new variant must be listed. A mutant that
+    deletes a decoder arm fails that test.
+- **Next (loop):** the A row's remainder is blocked. I-A3 is presentation
+  policy with nothing to bind. I-A7 needs the D29a sink. I-NG7 is D30c,
+  waiting on D29a. I-WA8 waits on I-WA3's caller identity. **D29a is the
+  common blocker, so it is the next item:** an architect pass on the
+  durable, GC-consuming audit sink.
+- **D29a, architect verdict (2026-12-19, read-only pass):**
+  - **Sink:** the audit Raft group, committed on a quorum. A per-node
+    durable log does not count. 𝒜 "satisfies (D)" (`theorem.md` §4 (A)),
+    and I-A1 requires "same durability guarantees as the Log".
+  - **Why the existing store cannot be wired as it is:**
+    - nothing in production constructs `OpenRaftAuditStore`;
+    - it runs its own listener, not the ADR-041 multiplexed transport;
+    - its state machine never persists a snapshot, so a restart after
+      openraft's post-snapshot purge loses events;
+    - followers have no write forwarding.
+  - **First slice (D29a-i):**
+    - persist snapshots, modelled on `kiseki-log`'s `persist_snapshot`;
+    - register on the multiplexed registry, as the control store does;
+    - forward follower writes;
+    - put a `ReplicatedAudit` adapter behind the existing
+      `Arc<dyn AuditOps>`.
+    - Then move I-T4c and I-D2 to committed appends.
+    - Falsifier: on a 3-node cluster, modify a pool via node 1, kill
+      node 1, then read the record from node 2. It fails today.
+  - **Owed design choices (no ADR settles them):**
+    - D29a-ii: a fallible `append` and an async `append_committed`, with
+      the queue size and overflow rule.
+    - D29a-iii: follower forwarding versus retry.
+    - D29a-iv: snapshot format and joiner transfer for an unbounded
+      history.
+    - D29a-v: recording before the effect, for immediate classes.
+    - D29a-vi: the boot checkpoint and per-tenant gap set.
+    - D29a-vii: follower-read consistency for `/api/audit`, and retiring
+      the peer fan-out.
+  - **Analyst conflicts (D29d):**
+    - (a) ADR-009's retention expiry has no support in `theorem.md`,
+      which says 𝒜 is append-only. ADR-009 is the wrong layer unless a
+      retention clause is added.
+    - (b) I-A4 gates GC on capture and I-A5 on export. Reconcile them.
+    - (c) ADR-009 says per-tenant Raft groups; the code has one group.
+      The code is wrong against the ADR; build to it or amend.
+    - (d) The theorem says immediate classes are "owed at once", which
+      is not atomic across two Raft groups. Does a record before the
+      effect, followed by an outcome record, meet route (a)?
+    - None of these is a rule-8 conflict: each has a precedence answer or
+      is a spec gap.

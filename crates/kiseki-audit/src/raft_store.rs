@@ -221,7 +221,7 @@ impl RaftAuditStore {
         }
     }
 
-    fn event_type_from_str(s: &str) -> AuditEventType {
+    pub(crate) fn event_type_from_str(s: &str) -> AuditEventType {
         match s {
             "KeyGeneration" => AuditEventType::KeyGeneration,
             "KeyRotation" => AuditEventType::KeyRotation,
@@ -240,6 +240,7 @@ impl RaftAuditStore {
             "AdvisoryHint" => AuditEventType::AdvisoryHint,
             "AdvisoryBudgetExceeded" => AuditEventType::AdvisoryBudgetExceeded,
             "SecurityDowngradeEnabled" => AuditEventType::SecurityDowngradeEnabled,
+            "NativeLease" => AuditEventType::NativeLease,
             _ => AuditEventType::AdminAction,
         }
     }
@@ -270,6 +271,7 @@ impl RaftAuditStore {
             AuditEventType::AdvisoryHint => "AdvisoryHint",
             AuditEventType::AdvisoryBudgetExceeded => "AdvisoryBudgetExceeded",
             AuditEventType::SecurityDowngradeEnabled => "SecurityDowngradeEnabled",
+            AuditEventType::NativeLease => "NativeLease",
         }
     }
 }

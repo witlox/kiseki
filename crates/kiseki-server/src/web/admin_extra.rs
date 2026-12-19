@@ -3677,6 +3677,7 @@ fn parse_event_type(s: Option<&str>) -> Option<kiseki_audit::AuditEventType> {
         "advisoryhint" => T::AdvisoryHint,
         "advisorybudgetexceeded" => T::AdvisoryBudgetExceeded,
         "securitydowngradeenabled" => T::SecurityDowngradeEnabled,
+        "nativelease" => T::NativeLease,
         _ => return None,
     })
 }
