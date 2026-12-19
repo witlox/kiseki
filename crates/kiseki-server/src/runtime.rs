@@ -953,6 +953,10 @@ pub async fn run_main(
     } else {
         kiseki_chunk::ReclaimFence::open_without_holds()
     });
+    // D28k (`I-N5`): chunk placements a drain relocated. The log state
+    // machine of every shard writes it on apply; the chunk store reads it.
+    let placement_overrides =
+        Arc::new(kiseki_common::placement_overrides::PlacementOverrides::new());
     let log_store: Arc<dyn kiseki_log::LogOps + Send + Sync> = if cfg.node_id > 0
         && cfg.raft_peers.len() > 1
     {
@@ -967,7 +971,8 @@ pub async fn run_main(
         // (NFS, FUSE) keep the synchronous semantic via
         // `WriteSurface::is_async_ack_eligible` (ADR-013/014).
         let mut store =
-            kiseki_log::RaftShardStore::new(cfg.node_id, peers.clone(), cfg.data_dir.clone());
+            kiseki_log::RaftShardStore::new(cfg.node_id, peers.clone(), cfg.data_dir.clone())
+                .with_placement_overrides(Arc::clone(&placement_overrides));
         if let Some(ref ss) = small_store {
             store = store.with_inline_store(std::sync::Arc::clone(ss)
                 as std::sync::Arc<dyn kiseki_common::inline_store::InlineStore>);
@@ -2040,6 +2045,50 @@ pub async fn run_main(
     // a parallel by-id index for HasFragment + repair calls.
     let fabric_peers_for_scrub: Vec<Arc<dyn kiseki_chunk_cluster::FabricPeer>> =
         fabric_peers.iter().map(Arc::clone).collect();
+    // D28k (`I-N5`): the chunk evacuator copies slots to and from any
+    // node, this one included, so it also gets a loopback peer to the
+    // local fabric listener: the same handler every remote copy reaches.
+    let chunk_evacuation: Option<crate::drain_driver::ChunkEvacuation> = cfg
+        .raft_peers
+        .iter()
+        .find(|(id, _)| *id == cfg.node_id)
+        .filter(|_| !fabric_peers.is_empty())
+        .map(|(id, raft_addr)| {
+            let fabric_addr = fabric_override.get(id).map_or_else(
+                || fabric_addr_from_raft_peer(raft_addr, data_port),
+                |s| (*s).to_owned(),
+            );
+            let name = format!("node-{id}");
+            let own: Option<Arc<dyn kiseki_chunk_cluster::FabricPeer>> = if fabric_transport_is_tcp
+            {
+                let tcp_addr = derive_tcp_fabric_addr(&fabric_addr, fabric_tcp_port_offset);
+                Some(kiseki_chunk_cluster::TcpFramedFabricPeer::new_lazy(
+                    name, tcp_addr,
+                ))
+            } else {
+                build_fabric_channel(&fabric_addr, cfg.tls.as_ref())
+                    .ok()
+                    .map(|channel| {
+                        Arc::new(kiseki_chunk_cluster::GrpcFabricPeer::new(name, channel))
+                            as Arc<dyn kiseki_chunk_cluster::FabricPeer>
+                    })
+            };
+            let mut all = fabric_peers_for_scrub.clone();
+            all.extend(own);
+            crate::drain_driver::ChunkEvacuation {
+                nodes: cfg.raft_peers.iter().map(|(n, _)| *n).collect(),
+                strategy: durability.strategy,
+                oracle: Arc::new(
+                    kiseki_chunk_cluster::FabricAvailabilityOracle::new(&fabric_peers_for_scrub)
+                        .with_local(cfg.node_id, Arc::clone(&local_chunk_store)),
+                ),
+                repairer: Arc::new(kiseki_chunk_cluster::FabricRepairer::new(
+                    &all,
+                    bootstrap_tenant_for_cluster,
+                    "default".into(),
+                )),
+            }
+        });
     // GCP 2026-05-02 fix: share one envelope registry between the
     // local-node ClusterChunkServer (populated by incoming
     // PutFragment RPCs) and the local-node ClusteredChunkStore
@@ -2082,7 +2131,8 @@ pub async fn run_main(
             cluster_cfg,
         )
         .with_metrics(Arc::clone(&metrics.fabric))
-        .with_envelope_registry(envelope_registry.clone()),
+        .with_envelope_registry(envelope_registry.clone())
+        .with_placement_overrides(Arc::clone(&placement_overrides)),
     );
     let chunk_store: Arc<dyn kiseki_chunk::AsyncChunkOps> =
         Arc::clone(&clustered_chunk_store) as Arc<dyn kiseki_chunk::AsyncChunkOps>;
@@ -3312,6 +3362,11 @@ pub async fn run_main(
             // #342 (ADR-035 §3): every node drives the drain steps for the
             // shards it leads, from the control plane's draining set.
             crate::drain_driver::spawn(Arc::clone(shard_store));
+            // D28k (`I-N5`): and moves the chunk slots its rows place on a
+            // draining node.
+            if let Some(ev) = chunk_evacuation {
+                crate::drain_driver::spawn_chunk_evacuator(Arc::clone(shard_store), ev);
+            }
             if let Some(ctrl) = cluster_control_store.as_ref() {
                 crate::drain_driver::spawn_evictor(
                     Arc::clone(shard_store),

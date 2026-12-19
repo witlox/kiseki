@@ -911,6 +911,49 @@ impl OpenRaftLogStore {
         }
     }
 
+    /// D28k (`I-N5`): propose moving `slot` of a chunk's placement from
+    /// `from` to `to`. Returns whether the compare-and-set applied.
+    ///
+    /// # Errors
+    /// `ForwardToLeader` on a follower; `Unavailable` otherwise.
+    pub async fn relocate_chunk_fragment(
+        &self,
+        tenant_id: kiseki_common::ids::OrgId,
+        chunk_id: kiseki_common::ids::ChunkId,
+        slot: u32,
+        from: u64,
+        to: u64,
+    ) -> Result<bool, LogError> {
+        let cmd = LogCommand::RelocateChunkFragment {
+            tenant_id_bytes: *tenant_id.0.as_bytes(),
+            chunk_id: chunk_id.0,
+            slot,
+            from,
+            to,
+        };
+        let resp = self
+            .raft
+            .client_write(cmd)
+            .await
+            .map_err(|e| map_raft_error_with_forwarding(e, self.shard_id))?;
+        Ok(matches!(
+            resp.response(),
+            LogResponse::DecrementOutcome(true)
+        ))
+    }
+
+    /// D28k: attach the node's relocated-placement index to this shard's
+    /// state machine, backfilling relocations already applied.
+    pub async fn attach_placement_overrides(
+        &self,
+        overrides: Arc<kiseki_common::placement_overrides::PlacementOverrides>,
+    ) {
+        self.state
+            .lock()
+            .await
+            .attach_placement_overrides(overrides);
+    }
+
     /// Bump a chunk's `cluster_chunk_state` refcount (Phase 16b).
     pub async fn increment_chunk_refcount(
         &self,

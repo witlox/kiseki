@@ -56,6 +56,10 @@ pub mod locks;
 // kiseki-chunk.
 pub mod storage_location;
 
+// D28k: relocated chunk placements, written by the log state machine and
+// read by the chunk store (see module docs).
+pub mod placement_overrides;
+
 /// Replica-local shard key-range membership (`I-L10`, `I-L15`). Shared by the
 /// control plane's router and the log layer's append pre-check so the two
 /// cannot drift.

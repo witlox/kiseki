@@ -241,15 +241,42 @@ impl Repairer for FabricRepairer {
         // GET each healthy fragment.
         let mut responses: Vec<crate::ec::FragmentResponse> =
             Vec::with_capacity(healthy_peers.len());
+        // The chunk-level crypto fields every fragment carries (auth tag,
+        // nonce, epochs, wrapped material). The repaired fragment must carry
+        // them too: the EC read takes them from the first peer to answer,
+        // so zeroed ones fail AES-GCM (D28k found this).
+        let mut crypto: Option<kiseki_crypto::envelope::Envelope> = None;
         for (peer_id, fragment_index) in healthy_peers {
             let Some(peer) = self.by_id.get(peer_id) else {
                 continue;
             };
             match peer.get_fragment(chunk_id, *fragment_index).await {
-                Ok(env) => responses.push(crate::ec::FragmentResponse {
-                    fragment_index: *fragment_index,
-                    bytes: env.ciphertext,
-                }),
+                Ok(env) => {
+                    let kiseki_crypto::envelope::Envelope {
+                        ciphertext,
+                        auth_tag,
+                        nonce,
+                        system_epoch,
+                        tenant_epoch,
+                        tenant_wrapped_material,
+                        ..
+                    } = env;
+                    if crypto.is_none() && (auth_tag != [0u8; 16] || nonce != [0u8; 12]) {
+                        crypto = Some(kiseki_crypto::envelope::Envelope {
+                            chunk_id,
+                            ciphertext: Vec::new(),
+                            auth_tag,
+                            nonce,
+                            system_epoch,
+                            tenant_epoch,
+                            tenant_wrapped_material,
+                        });
+                    }
+                    responses.push(crate::ec::FragmentResponse {
+                        fragment_index: *fragment_index,
+                        bytes: ciphertext,
+                    });
+                }
                 Err(e) => {
                     tracing::warn!(error=%e, peer_id, "ec repair: source get_fragment failed; trying next");
                 }
@@ -289,15 +316,10 @@ impl Repairer for FabricRepairer {
             .by_id
             .get(&missing.0)
             .ok_or_else(|| format!("ec repair: destination peer {} unknown", missing.0))?;
-        let envelope = kiseki_crypto::envelope::Envelope {
-            chunk_id,
-            ciphertext: route.bytes,
-            auth_tag: [0u8; 16],
-            nonce: [0u8; 12],
-            system_epoch: kiseki_common::tenancy::KeyEpoch(1),
-            tenant_epoch: None,
-            tenant_wrapped_material: None,
+        let Some(mut envelope) = crypto else {
+            return Err("ec repair: no source fragment carried the chunk's crypto fields".into());
         };
+        envelope.ciphertext = route.bytes;
         dst.put_fragment(
             chunk_id,
             missing.1,
@@ -551,13 +573,19 @@ mod tests {
         // (chunk_id, fragment_index) -> bytes
         store: Mutex<std::collections::HashMap<(ChunkId, u32), Vec<u8>>>,
         last_put: Mutex<Option<(ChunkId, u32)>>,
+        /// Crypto fields of the last fragment put here.
+        last_crypto: Mutex<Option<([u8; 16], [u8; 12])>>,
     }
+    /// The chunk-level crypto fields every test fragment carries.
+    const TEST_TAG: [u8; 16] = [0xA7; 16];
+    const TEST_NONCE: [u8; 12] = [0x5E; 12];
     impl EcTestPeer {
         fn new(name: &'static str) -> Arc<Self> {
             Arc::new(Self {
                 name,
                 store: Mutex::new(std::collections::HashMap::new()),
                 last_put: Mutex::new(None),
+                last_crypto: Mutex::new(None),
             })
         }
         fn preload(&self, chunk_id: ChunkId, index: u32, bytes: Vec<u8>) {
@@ -579,6 +607,7 @@ mod tests {
             envelope: Envelope,
         ) -> Result<bool, FabricPeerError> {
             *self.last_put.lock().unwrap() = Some((chunk_id, fragment_index));
+            *self.last_crypto.lock().unwrap() = Some((envelope.auth_tag, envelope.nonce));
             self.store
                 .lock()
                 .unwrap()
@@ -600,8 +629,8 @@ mod tests {
             Ok(Envelope {
                 chunk_id,
                 ciphertext: bytes,
-                auth_tag: [0u8; 16],
-                nonce: [0u8; 12],
+                auth_tag: TEST_TAG,
+                nonce: TEST_NONCE,
                 system_epoch: kiseki_common::tenancy::KeyEpoch(1),
                 tenant_epoch: None,
                 tenant_wrapped_material: None,
@@ -690,6 +719,13 @@ mod tests {
             last,
             Some((chunk_id, 3)),
             "peer 4 should have received a put for (chunk, index=3)"
+        );
+        // D28k: the repaired fragment carries the chunk's crypto fields, not
+        // zeros (the EC read takes them from whichever fragment answers).
+        assert_eq!(
+            *p4.last_crypto.lock().unwrap(),
+            Some((TEST_TAG, TEST_NONCE)),
+            "a repaired fragment must carry the source's auth tag and nonce"
         );
         let stored = p4
             .store

@@ -785,7 +785,7 @@ async fn admin_inspect_chunk(
         None
     };
 
-    let (has_chunk, fragments_local) = match state.local_chunk_store.as_ref() {
+    let (has_chunk, fragments_local, fragment0_bytes) = match state.local_chunk_store.as_ref() {
         Some(store) => {
             let has = store.list_chunk_ids().await.contains(&chunk_id);
             // EC mode tracks fragment indices separately; Replication
@@ -793,9 +793,20 @@ async fn admin_inspect_chunk(
             // empty even when has_chunk == true). Both are useful for
             // operators — emit both.
             let frags = store.list_fragments(&chunk_id).await;
-            (has, frags)
+            // What a peer's `GetFragment(0)` is served (fragment form
+            // first, then the whole chunk). `has_chunk_local` alone is
+            // also true for the EC writer's dataless dedup record (D28k).
+            let f0 = match store.read_fragment(&chunk_id, 0).await {
+                Ok(b) => Some(b.len()),
+                Err(_) => store
+                    .read_chunk(&chunk_id, None)
+                    .await
+                    .ok()
+                    .map(|e| e.ciphertext.len()),
+            };
+            (has, frags, f0)
         }
-        None => (false, Vec::new()),
+        None => (false, Vec::new(), None),
     };
 
     (
@@ -806,6 +817,7 @@ async fn admin_inspect_chunk(
             "cluster_state": cluster_state,
             "has_chunk_local": has_chunk,
             "fragments_local": fragments_local,
+            "fragment0_bytes": fragment0_bytes,
         })),
     )
 }

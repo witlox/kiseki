@@ -7488,3 +7488,122 @@ Confirmed by the owner the same day ("yes" to all four proposals):
   moved during the test (8 s under load, 0.7 s alone). It passed 5/5
   alone, and kiseki-log is untouched on this branch. The test assumes
   a stable leader; making it follow the leader is owed.
+
+### D28k build: drain evacuates chunks, design (2026-12-19)
+
+- **Decided by the owner (D28k, 2026-12-18):** drain moves a node's chunk
+  data off it before the node is evicted. Read today (*checked*): drain
+  moves only Raft slots. The evictor evicts once no shard lists the node
+  as voter or learner. `EvacuateDevice` registers a progress handle and
+  copies nothing.
+- **What the code does today (*checked*):**
+  - Every chunk's placement is `pick_placement(chunk, all raft peers,
+    copies)`, recorded in `cluster_chunk_state` of the shard its delta
+    routes to.
+  - No log command ever rewrites a recorded placement.
+  - EC reads and writes recompute placement from the static
+    `cluster_nodes` list. Replication reads try every peer.
+  - The scrub reads shard 1 only (an existing gap, not widened here).
+- **Spec (analyst, same turn):**
+  - I-N5 gains a chunk clause: no live chunk's recorded placement names
+    the node.
+  - I-N4's refusal extends to chunk width: a drain is refused when fewer
+    than `copies` nodes would remain neither draining nor evicted. This
+    follows from D28k plus I-N4's fail-at-submission rule, so it needs no
+    new decision. On 6 nodes, EC 4+2 needs all six, so draining one is
+    refused. The #342 scenario moves to 7 nodes.
+- **Build:**
+  1. Log command `RelocateChunkFragment { tenant, chunk, slot, from, to
+     }`. It is a compare-and-set: it applies only if `placement[slot] ==
+     from` and the row is not tombstoned. The row is marked `relocated`
+     (`serde(default)`).
+  2. A per-node `PlacementOverrides` index (chunk → placement). The log
+     state machine fills it when it applies a relocation, and rebuilds it
+     from `relocated` rows on a snapshot install. `ClusteredChunkStore`'s
+     EC read and write paths consult it before `pick_placement`.
+  3. A chunk evacuation driver on each shard leader. Each tick it takes a
+     bounded batch of rows whose placement names a draining node. For
+     each: pick the replacement, the highest-ranked node that is neither
+     draining, evicted, nor already in the placement. Copy slot i
+     (`Repairer::repair`, or `repair_ec` with missing `(to, i)`), confirm
+     `to` holds it, then propose the relocation.
+  4. The evictor also requires that no non-tombstoned row in any shard
+     names the node.
+  5. Drain admission refuses below chunk width (the I-N4 extension).
+- **Not covered by this design:**
+  - New writes during a drain still place on the draining node. The
+    driver then moves those chunks too, so the drain converges unless
+    writes outpace it, in which case the drain timeout aborts it.
+    Excluding draining nodes from new placements needs a dynamic node
+    set shared by gateway and chunk store; owed.
+  - Tombstoned rows are not moved. A tombstoned chunk kept by a
+    retention hold loses its evicted copy.
+  - Two tenants' rows for one chunk id are moved independently. They
+    agree on the target unless the draining set changes between the two
+    moves.
+- **Built (2026-12-19):**
+  - `LogCommand::RelocateChunkFragment`, a compare-and-set on one slot;
+    `ClusterChunkStateEntry.relocated` (`serde(default)`).
+  - `kiseki_common::placement_overrides::PlacementOverrides`. The shard
+    state machine fills it on apply and on snapshot install. It is
+    attached to every shard group (`RaftShardStore::with_placement_overrides`),
+    with a backfill for log replay at boot. `ClusteredChunkStore` EC read
+    and write consult it.
+  - `drain_driver::spawn_chunk_evacuator`. On each shard it leads, and
+    only if it is not draining itself, a node moves up to 16 slots per
+    tick: it picks the target (`plan_relocation`), copies the slot (30 s
+    timeout), confirms the target holds it, then commits the relocation.
+    The repairer has a loopback peer to the local fabric listener, so the
+    local node can be a source or target.
+  - The evictor also requires `!any_chunk_names` over every shard.
+  - `api_drain` refuses below `max(RF, copies)`.
+  - `admin/chunk/{id}` reports `fragment0_bytes`: what `GetFragment(0)`
+    serves.
+- **Two existing bugs found by the scenario and fixed:**
+  - `FabricRepairer::repair_ec` wrote the rebuilt fragment with a zeroed
+    auth tag and nonce. The EC read takes crypto fields from the first
+    peer to answer, so reads after an EC repair could fail AES-GCM. The
+    scrub's EC repair had the same defect. The repaired fragment now
+    carries the source's crypto fields; the unit test asserts it.
+  - The node that writes an EC chunk keeps a dataless dedup record
+    (`register_ec_chunk`). A `PutFragment(0)` to that node was absorbed as
+    a refcount bump, and `GetFragment(0)` then served an empty envelope.
+    Reads failed `EmptyShard` when a relocation sent slot 0 to the
+    writer. The fabric server now stores fragment 0 as a fragment in that
+    case; a unit test fails without the fix.
+  - Still open (*checked*, not fixed): `HasFragment(0)` and the oracle's
+    local probe answer "present" for that dataless record, so the scrub
+    and the evacuator's post-copy check can be told a fragment is there
+    when it is not. The relocation path no longer depends on that answer
+    being true for the writer, since the copy now stores the bytes.
+- **Tests:**
+  - Unit tests: relocation CAS, index and snapshot
+    (`relocation_moves_one_slot_and_feeds_the_placement_index`);
+    `plan_relocation`; `chunks_name`; the overrides index; the repair
+    crypto fields; fragment 0 onto an EC writer record.
+  - `multi-node-raft.feature` #342 moves to 7 nodes and adds "every chunk
+    of the objects has all 6 fragments on nodes other than node-2". It
+    passed 4 of 4 runs (24–26 relocations each). The abort scenario moves
+    to 7 nodes. A new scenario refuses a 6-node EC 4+2 drain (RF=6).
+  - Mutants, by hand: no evacuator, **killed** (node-2 never evicted). No
+    chunk check in the evictor, **survived**: evacuation finishes before
+    the voter removals, so the scenario cannot see the order. Only
+    `chunks_name`'s unit test holds it.
+- **Not covered:** new writes during a drain still place on the draining
+  node (see design); tombstoned rows are not moved; `HasFragment(0)` as
+  above; an evicted node still serves (D28k exit, owed); the scrub still
+  reads shard 1 only.
+- **Wire format:** `RelocateChunkFragment` is `LogCommand` variant 11,
+  appended after `IncorporateIntents`. The first build inserted it
+  mid-enum; `logcommand_postcard_discriminants_are_stable` failed under
+  `make`, so it was moved and its index pinned.
+- **Checks run (2026-12-19):** `make` rc=0 (2865 + 125 tests, 252 smoke
+  scenarios, every gate). All 12 drain scenarios pass on the final binary.
+  Tier 2 not yet run.
+- **Flakes seen, not on this branch's crates:**
+  - `kiseki-raft` `fsync_coalescer::tests::batch_cap_triggers_immediate_drain`
+    failed once under `make` and passed alone.
+  - `kiseki-raft` `durability_barrier_dominates_the_cost_of_an_append`
+    (`fsync_isolation.rs:340`) failed #400's CI Tier 1 at 7.4x against its
+    > 10x bound and passed on rerun. Both are host-timing tests in Tier 1;
+    owed: demote to the slow tier or widen their bounds.

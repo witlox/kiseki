@@ -133,6 +133,206 @@ pub(crate) fn evictable(target: u64, views: &[MembershipView]) -> bool {
             .all(|v| !v.voters.contains(&target) && !v.learners.contains(&target))
 }
 
+/// D28k (`I-N5`): the next slot move for one chunk row, as `(slot, from,
+/// to)` (pure). `from` is the first draining node in the placement; `to`
+/// is the highest-ranked node (rendezvous order over `nodes`) that is not
+/// draining (evicted nodes stay in the draining set) and holds no slot of
+/// this chunk. `None` when nothing in the placement drains, or no node can
+/// take the slot.
+pub(crate) fn plan_relocation(
+    chunk_id: &kiseki_common::ids::ChunkId,
+    placement: &[u64],
+    nodes: &[u64],
+    draining: &BTreeSet<u64>,
+) -> Option<(u32, u64, u64)> {
+    let (slot, from) = placement
+        .iter()
+        .enumerate()
+        .find(|(_, n)| draining.contains(n))?;
+    let to = kiseki_chunk_cluster::pick_placement(chunk_id, nodes, nodes.len())
+        .into_iter()
+        .find(|n| !draining.contains(n) && !placement.contains(n))?;
+    Some((u32::try_from(slot).ok()?, *from, to))
+}
+
+/// D28k (`I-N5`): whether any live chunk row still names `target` in its
+/// placement (pure). Tombstoned rows are not counted: their fragments are
+/// reclaimable, so a drain does not move them.
+pub(crate) fn chunks_name(
+    target: u64,
+    rows: &[(
+        kiseki_common::ids::OrgId,
+        kiseki_common::ids::ChunkId,
+        kiseki_log::raft::state_machine::ClusterChunkStateEntry,
+    )],
+) -> bool {
+    rows.iter()
+        .any(|(_, _, e)| !e.tombstoned && e.placement.contains(&target))
+}
+
+/// Chunk moves one node starts per tick, across the shards it leads.
+const RELOCATIONS_PER_TICK: usize = 16;
+
+/// Bound on one slot copy, so a hung peer cannot stall the evacuator.
+const COPY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What the chunk evacuator needs besides the shard store.
+pub(crate) struct ChunkEvacuation {
+    /// Every node id in the cluster (the rendezvous universe).
+    pub nodes: Vec<u64>,
+    /// The cluster's durability strategy (Replication-N or EC).
+    pub strategy: kiseki_chunk_cluster::EcStrategy,
+    /// Presence probe, with the local node included.
+    pub oracle: Arc<dyn kiseki_chunk_cluster::FragmentAvailabilityOracle>,
+    /// Copies a fragment between nodes, the local node included.
+    pub repairer: Arc<dyn kiseki_chunk_cluster::Repairer>,
+}
+
+/// Copy slot `slot` of a chunk to `to`, then confirm `to` holds it.
+async fn copy_slot(
+    ev: &ChunkEvacuation,
+    chunk_id: kiseki_common::ids::ChunkId,
+    entry: &kiseki_log::raft::state_machine::ClusterChunkStateEntry,
+    slot: u32,
+    to: u64,
+) -> Result<(), String> {
+    let i = usize::try_from(slot).map_err(|e| e.to_string())?;
+    if let kiseki_chunk_cluster::EcStrategy::Ec { .. } = ev.strategy {
+        let healthy: Vec<(u64, u32)> = entry
+            .placement
+            .iter()
+            .enumerate()
+            .filter_map(|(j, n)| Some((*n, u32::try_from(j).ok()?)))
+            .collect();
+        let len = usize::try_from(entry.original_len).unwrap_or(0);
+        ev.repairer
+            .repair_ec(chunk_id, &healthy, (to, slot), ev.strategy, len)
+            .await?;
+        // `check` probes position j for fragment j: put `to` at `slot`.
+        let mut probe = entry.placement.clone();
+        probe[i] = to;
+        let present = ev.oracle.check(chunk_id, &probe).await;
+        return if present.get(i).copied().unwrap_or(false) {
+            Ok(())
+        } else {
+            Err(format!("fragment {slot} not found on node {to} after copy"))
+        };
+    }
+    // Replication: any holder is a source; the draining node first.
+    let mut sources = vec![entry.placement[i]];
+    sources.extend(entry.placement.iter().filter(|n| **n != entry.placement[i]));
+    let mut last = String::from("no source");
+    for src in sources {
+        match ev.repairer.repair(chunk_id, src, to).await {
+            Ok(()) => {
+                last.clear();
+                break;
+            }
+            Err(e) => last = e,
+        }
+    }
+    if !last.is_empty() {
+        return Err(last);
+    }
+    if ev.oracle.check_replicas(chunk_id, &[to]).await.first() == Some(&true) {
+        Ok(())
+    } else {
+        Err(format!("replica not found on node {to} after copy"))
+    }
+}
+
+/// One evacuation pass over the shards this node leads: up to
+/// [`RELOCATIONS_PER_TICK`] chunk slots copied off draining nodes and
+/// relocated (D28k, `I-N5`).
+async fn evacuate_once(store: &RaftShardStore, ev: &ChunkEvacuation, draining: &BTreeSet<u64>) {
+    use kiseki_log::traits::LogOps;
+    let mut budget = RELOCATIONS_PER_TICK;
+    for shard in store.shard_ids() {
+        if budget == 0 {
+            return;
+        }
+        let Some(view) = store.membership_view(shard) else {
+            continue;
+        };
+        // A draining node hands its leadership off (I-N2); a shard it still
+        // appears to lead is a stale view (it was removed), so it moves
+        // nothing.
+        if view.leader != Some(view.local) || draining.contains(&view.local) {
+            continue;
+        }
+        let Ok(rows) = store.cluster_chunk_state_iter(shard).await else {
+            continue;
+        };
+        for (tenant, chunk_id, entry) in rows {
+            if budget == 0 {
+                return;
+            }
+            if entry.tombstoned {
+                continue;
+            }
+            let Some((slot, from, to)) =
+                plan_relocation(&chunk_id, &entry.placement, &ev.nodes, draining)
+            else {
+                continue;
+            };
+            budget -= 1;
+            tracing::debug!(shard_id = %shard.0, ?chunk_id, slot, from, to,
+                placement = ?entry.placement, "chunk evacuation: copying slot");
+            let copied =
+                tokio::time::timeout(COPY_TIMEOUT, copy_slot(ev, chunk_id, &entry, slot, to))
+                    .await
+                    .unwrap_or_else(|_| Err(format!("copy timed out after {COPY_TIMEOUT:?}")));
+            if let Err(e) = copied {
+                tracing::warn!(shard_id = %shard.0, ?chunk_id, slot, from, to, error = %e,
+                    "chunk evacuation: copy failed; retried next tick");
+                continue;
+            }
+            match store
+                .relocate_chunk_fragment(shard, tenant, chunk_id, slot, from, to)
+                .await
+            {
+                Ok(true) => tracing::info!(shard_id = %shard.0, ?chunk_id, slot, from, to,
+                    "chunk slot relocated off draining node (I-N5)"),
+                Ok(false) => tracing::debug!(shard_id = %shard.0, ?chunk_id, slot,
+                    "chunk relocation no-op: the row changed meanwhile"),
+                Err(e) => tracing::warn!(shard_id = %shard.0, ?chunk_id, slot, error = %e,
+                    "chunk relocation proposal failed; retried next tick"),
+            }
+        }
+    }
+}
+
+/// Run the chunk evacuator (D28k, `I-N5`): while any node drains, each
+/// shard leader copies the chunk slots its rows place on a draining node
+/// to a node that is not draining, then relocates the slot.
+pub(crate) fn spawn_chunk_evacuator(store: Arc<RaftShardStore>, ev: ChunkEvacuation) {
+    let handle = store.raft_runtime_handle();
+    handle.spawn(async move {
+        loop {
+            tokio::time::sleep(DRAIN_TICK).await;
+            let draining = store.draining_nodes();
+            if draining.is_empty() {
+                continue;
+            }
+            tracing::debug!(?draining, "chunk evacuation: tick");
+            evacuate_once(&store, &ev, &draining).await;
+        }
+    });
+}
+
+/// Whether any shard's live chunk rows name `target`, read from this
+/// node's applied state. A shard that cannot be read counts as naming it.
+async fn any_chunk_names(store: &RaftShardStore, target: u64) -> bool {
+    use kiseki_log::traits::LogOps;
+    for shard in store.shard_ids() {
+        match store.cluster_chunk_state_iter(shard).await {
+            Ok(rows) if !chunks_name(target, &rows) => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
 /// I-N6: a node lifecycle transition (or a refused one) as a system-scoped
 /// audit event. `recorder` is the node writing it; the timestamp is left
 /// at zero because `AuditOps::append` fills it (ADR-057 §4).
@@ -166,7 +366,8 @@ pub(crate) fn node_lifecycle_event(
 /// What the evictor does for one draining node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EvictorAction {
-    /// No shard holds the node: evict it (ADR-035 phase 3).
+    /// No shard holds the node and no live chunk is placed on it: evict
+    /// it (ADR-035 phase 3, `I-N5`).
     Evict,
     /// The drain has not completed within the bound: abort it (ADR-035
     /// 2026-12-13 amendment). Replacements already made stay (I-N7).
@@ -175,7 +376,8 @@ pub(crate) enum EvictorAction {
     Wait,
 }
 
-/// Decide for one draining node (pure).
+/// Decide for one draining node (pure). `evictable` covers both the Raft
+/// slots and the chunk placements (D28k).
 pub(crate) fn evictor_action(
     evictable: bool,
     waited: Duration,
@@ -242,7 +444,9 @@ pub(crate) fn spawn_evictor(
                 let since = *first_seen
                     .entry(node.0)
                     .or_insert_with(std::time::Instant::now);
-                let action = evictor_action(evictable(node.0, &views), since.elapsed(), timeout);
+                // D28k (`I-N5`): no slot and no live chunk placement.
+                let done = evictable(node.0, &views) && !any_chunk_names(&store, node.0).await;
+                let action = evictor_action(done, since.elapsed(), timeout);
                 let cmd = match action {
                     EvictorAction::Wait => continue,
                     EvictorAction::Evict => {
@@ -268,7 +472,10 @@ pub(crate) fn spawn_evictor(
                 let description = match action {
                     EvictorAction::Evict => {
                         tracing::info!(node = node.0, "drained node evicted (ADR-035 phase 3)");
-                        format!("node {}: Draining -> Evicted (no shard holds it)", node.0)
+                        format!(
+                            "node {}: Draining -> Evicted (no shard or chunk holds it)",
+                            node.0
+                        )
                     }
                     _ => format!(
                         "node {}: Draining -> Active (drain aborted: not complete within {}s)",
@@ -337,6 +544,54 @@ mod tests {
         assert!(evictable(2, std::slice::from_ref(&a)));
         assert!(!evictable(2, &[a.clone(), b]));
         assert!(!evictable(2, &[]));
+    }
+
+    /// D28k (`I-N5`): the first draining slot moves to the best-ranked node
+    /// that neither drains nor already holds a slot; nothing moves when no
+    /// slot drains or no node can take it.
+    #[test]
+    fn a_draining_slot_moves_to_a_free_node_that_is_not_draining() {
+        let c = kiseki_common::ids::ChunkId([3; 32]);
+        let nodes = [1, 2, 3, 4, 5, 6, 7];
+        let placement = [1, 2, 3, 4, 5, 6];
+        // Only node 7 is free: slot 1 (node 2) goes there.
+        assert_eq!(
+            plan_relocation(&c, &placement, &nodes, &set(&[2])),
+            Some((1, 2, 7))
+        );
+        // No draining node in the placement.
+        assert_eq!(plan_relocation(&c, &placement, &nodes, &set(&[7])), None);
+        // The only free node also drains: nowhere to go.
+        assert_eq!(plan_relocation(&c, &placement, &nodes, &set(&[2, 7])), None);
+        // The target follows rendezvous order over the free nodes.
+        let nodes = [1, 2, 3, 4, 5];
+        let to = plan_relocation(&c, &[1, 2, 3], &nodes, &set(&[2])).map(|m| m.2);
+        let ranked = kiseki_chunk_cluster::pick_placement(&c, &nodes, nodes.len());
+        let best = ranked.into_iter().find(|n| *n == 4 || *n == 5);
+        assert_eq!(to, best);
+    }
+
+    /// D28k (`I-N5`): a live row naming the node blocks eviction; a
+    /// tombstoned one does not.
+    #[test]
+    fn only_live_chunk_rows_hold_a_node() {
+        use kiseki_log::raft::state_machine::ClusterChunkStateEntry;
+        let row = |placement: Vec<u64>, tombstoned| {
+            (
+                kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1)),
+                kiseki_common::ids::ChunkId([1; 32]),
+                ClusterChunkStateEntry {
+                    refcount: 1,
+                    placement,
+                    tombstoned,
+                    ..ClusterChunkStateEntry::default()
+                },
+            )
+        };
+        assert!(chunks_name(2, &[row(vec![1, 2, 3], false)]));
+        assert!(!chunks_name(2, &[row(vec![1, 2, 3], true)]));
+        assert!(!chunks_name(2, &[row(vec![1, 4, 3], false)]));
+        assert!(!chunks_name(2, &[]));
     }
 
     /// ADR-035 amendment: evict when done, abort past the bound, else wait.

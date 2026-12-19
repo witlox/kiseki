@@ -140,6 +140,8 @@ pub struct RaftShardStore {
     /// keep working without operator setup.
     intent_store_base: Option<PathBuf>,
     inline_store: Option<Arc<dyn kiseki_common::inline_store::InlineStore>>,
+    /// D28k: the node's relocated-placement index, attached to every shard.
+    placement_overrides: Option<Arc<kiseki_common::placement_overrides::PlacementOverrides>>,
     /// Per-node Raft RPC listener registry handle. `None` until the
     /// first `create_shard` with `Some(raft_addr)` lazily binds the
     /// listener; from then on all shards on this node register here.
@@ -266,6 +268,7 @@ impl RaftShardStore {
             data_dir,
             intent_store_base: None,
             inline_store: None,
+            placement_overrides: None,
             listener_registry: Mutex::new(None),
             transport_metrics: Mutex::new(None),
             intent_fan_coalescers: Mutex::new(HashMap::new()),
@@ -289,6 +292,37 @@ impl RaftShardStore {
             .lock()
             .lock_or_die("raft_shard_store.transport_metrics");
         *guard = Some(metrics);
+    }
+
+    /// D28k: attach the node's relocated-placement index. Every shard group
+    /// created after this feeds it on apply.
+    #[must_use]
+    pub fn with_placement_overrides(
+        mut self,
+        overrides: Arc<kiseki_common::placement_overrides::PlacementOverrides>,
+    ) -> Self {
+        self.placement_overrides = Some(overrides);
+        self
+    }
+
+    /// D28k (`I-N5`): propose moving one placement slot of a chunk row in
+    /// `shard_id`. Returns whether the compare-and-set applied.
+    ///
+    /// # Errors
+    /// Unknown shard, `ForwardToLeader` on a follower, or `Unavailable`.
+    pub async fn relocate_chunk_fragment(
+        &self,
+        shard_id: ShardId,
+        tenant_id: OrgId,
+        chunk_id: ChunkId,
+        slot: u32,
+        from: u64,
+        to: u64,
+    ) -> Result<bool, LogError> {
+        let store = self.get_shard(shard_id)?;
+        store
+            .relocate_chunk_fragment(tenant_id, chunk_id, slot, from, to)
+            .await
     }
 
     /// Set the inline store for small-file content (ADR-030).
@@ -747,6 +781,10 @@ impl RaftShardStore {
     ///
     /// Panics if the Raft instance fails to construct (out of memory
     /// or unrecoverable openraft config error — both fatal at boot).
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the bounded construction retry and the D28k overrides attach share one blocking thread"
+    )]
     pub fn create_shard(
         &self,
         shard_id: ShardId,
@@ -759,6 +797,7 @@ impl RaftShardStore {
         let node_id = self.node_id;
         let data_dir = self.data_dir.clone();
         let inline_store = self.inline_store.clone();
+        let placement_overrides = self.placement_overrides.clone();
 
         // Lazy-init the per-node Raft RPC listener on the first call
         // with `raft_addr=Some(...)`. Subsequent shards register
@@ -807,7 +846,12 @@ impl RaftShardStore {
                     )
                     .await
                     {
-                        Ok(s) => return Arc::new(s),
+                        Ok(s) => {
+                            if let Some(o) = placement_overrides.clone() {
+                                s.attach_placement_overrides(o).await;
+                            }
+                            return Arc::new(s);
+                        }
                         Err(e) => {
                             tracing::warn!(
                                 shard_id = %shard_id.0,

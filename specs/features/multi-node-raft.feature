@@ -660,18 +660,31 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   Scenario: A drain that would leave fewer than RF voters is refused (I-N4)
     Given a 3-node kiseki cluster
     When the operator requests a drain of node-3 via node-1's admin HTTP API
-    Then the drain is refused for insufficient capacity to maintain RF
+    Then the drain is refused for insufficient capacity to maintain RF=3
     And node-1's admin HTTP API lists no drain in progress
     And the audit log records node-3's refused drain (I-N6)
+
+  # D28k (I-N4 over chunk width): a drain must move every chunk fragment on
+  # the node to a node that is not draining. Under EC 4+2 a 6-node cluster
+  # places every chunk on all six nodes, so the other five cannot take the
+  # drained node's fragments, and the drain is refused at submission.
+  @integration @multi-node @shard-mgmt
+  Scenario: A drain that would leave fewer nodes than a chunk's fragments is refused (I-N4, D28k)
+    Given a 6-node kiseki cluster
+    When the operator requests a drain of node-3 via node-1's admin HTTP API
+    Then the drain is refused for insufficient capacity to maintain RF=6
+    And node-1's admin HTTP API lists no drain in progress
 
   # GH #342 (ADR-035 §3, I-N2/I-N3): the drain is replicated through the
   # control plane. Each shard leader promotes a caught-up learner and only
   # then removes the drained node, so no shard drops below 3 voters, and
   # the node ends with no slot at all. Data written before the drain still
-  # reads back.
+  # reads back. D28k (I-N5): the drained node's chunk fragments are copied
+  # to the node each chunk left free before it is evicted. Seven nodes,
+  # since EC 4+2 on six leaves no free node and I-N4 refuses that drain.
   @integration @multi-node @cross-node @lemma:I-N3
   Scenario: A drained node's voter slots move to caught-up learners (I-N3, GH #342)
-    Given a 6-node kiseki cluster of its own for draining
+    Given a 7-node kiseki cluster of its own for draining
     And a 6-shard namespace "drn" with leaders distributed across the cluster
     And every shard of the namespace has 3 voters and the other nodes as learners
     When 30 distinct 64KB objects are written via S3 to node-1
@@ -679,6 +692,7 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     Then node-2 holds no slot in any shard of the namespace, which keep 3 voters each, seen from node-1
     And each object reads back identically from node-3
     And node-1's admin HTTP API reports node-2 Evicted
+    And every chunk of the objects has all 6 fragments on nodes other than node-2
     And the audit log records node-2 going Active to Draining to Evicted (I-N6)
     And no lifecycle audit record names the claimed operator "ops" as its actor
 
@@ -689,7 +703,7 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   # rolled back (§4), so a shard may hold 4 voters but never fewer than 3.
   @integration @multi-node @shard-mgmt
   Scenario: A drain past its bound is aborted, not completed (ADR-035)
-    Given a 6-node kiseki cluster of its own whose drains time out at once
+    Given a 7-node kiseki cluster of its own whose drains time out at once
     And a 6-shard namespace "drt" with leaders distributed across the cluster
     And every shard of the namespace has 3 voters and the other nodes as learners
     When the operator drains node-2

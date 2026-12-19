@@ -61,11 +61,11 @@ fn node1_admin_port(w: &KisekiWorld) -> u16 {
 // the control-plane leader also leading the source shard.
 // ---------------------------------------------------------------------------
 
-#[given("a 6-node kiseki cluster of its own for draining")]
+#[given("a 7-node kiseki cluster of its own for draining")]
 async fn given_drain_cluster(w: &mut KisekiWorld) {
     let cluster_arc = crate::steps::cluster_harness::acquire_cluster_6_drain()
         .await
-        .expect("failed to start the drain 6-node cluster");
+        .expect("failed to start the drain 7-node cluster");
     let guard = cluster_arc.lock_owned().await;
     assert!(
         guard.leader_id().await.is_some(),
@@ -75,11 +75,11 @@ async fn given_drain_cluster(w: &mut KisekiWorld) {
     w.cluster.bucket = Some("default".to_owned());
 }
 
-#[given("a 6-node kiseki cluster of its own whose drains time out at once")]
+#[given("a 7-node kiseki cluster of its own whose drains time out at once")]
 async fn given_drain_abort_cluster(w: &mut KisekiWorld) {
     let cluster_arc = crate::steps::cluster_harness::acquire_cluster_6_drain_abort()
         .await
-        .expect("failed to start the drain-abort 6-node cluster");
+        .expect("failed to start the drain-abort 7-node cluster");
     let guard = cluster_arc.lock_owned().await;
     assert!(
         guard.leader_id().await.is_some(),
@@ -543,15 +543,18 @@ async fn when_operator_requests_drain(w: &mut KisekiWorld, node_id: u64) {
     w.last_error = Some(format!("{status} {body}"));
 }
 
-#[then("the drain is refused for insufficient capacity to maintain RF")]
-async fn then_drain_refused_capacity(w: &mut KisekiWorld) {
+/// I-N4: the drain is refused at submission. `RF` is the larger of the
+/// voter count and the chunk placement width (6 under EC 4+2, D28k).
+#[then(regex = r"^the drain is refused for insufficient capacity to maintain RF=(\d+)$")]
+async fn then_drain_refused_capacity(w: &mut KisekiWorld, rf: u32) {
     let got = w
         .last_error
         .clone()
         .expect("drain request step must run first");
     assert!(
-        got.starts_with("409 ") && got.contains("insufficient capacity to maintain RF=3"),
-        "I-N4: a 3-node cluster cannot drain a node, got {got}"
+        got.starts_with("409 ")
+            && got.contains(&format!("insufficient capacity to maintain RF={rf}")),
+        "I-N4: the drain must be refused below RF={rf}, got {got}"
     );
 }
 
@@ -1630,10 +1633,15 @@ async fn when_distinct_s3_writes_to_node(w: &mut KisekiWorld, n: usize, kb: usiz
         (nd.s3_base.clone(), nd.http.clone())
     };
     let mut fail = 0usize;
+    let mut etags = Vec::with_capacity(n);
     for i in 0..n {
         let url = format!("{s3_base}/{bucket}/o-{i}");
         match http.put(&url).body(ms_payload(i, kb)).send().await {
-            Ok(r) if r.status().is_success() => {}
+            Ok(r) if r.status().is_success() => {
+                if let Some(e) = r.headers().get("etag").and_then(|v| v.to_str().ok()) {
+                    etags.push(e.trim_matches('"').to_owned());
+                }
+            }
             Ok(r) => {
                 fail += 1;
                 eprintln!("#111 PUT o-{i} -> {}", r.status());
@@ -1653,6 +1661,76 @@ async fn when_distinct_s3_writes_to_node(w: &mut KisekiWorld, n: usize, kb: usiz
     w.cluster
         .name_index_state
         .insert("fwd_writefail".into(), fail.to_string());
+    w.cluster
+        .name_index_state
+        .insert("fwd_etags".into(), etags.join(","));
+}
+
+/// D28k (`I-N5`): after the drain, every fragment of every object's chunks
+/// is held by some node other than the drained one. Under EC 4+2 that is
+/// all six fragment indices; without evacuation the drained node's index
+/// is missing from the rest.
+#[then(
+    regex = r"^every chunk of the objects has all (\d+) fragments on nodes other than node-(\d+)$"
+)]
+async fn then_chunks_evacuated(w: &mut KisekiWorld, width: u32, drained: u64) {
+    let etags: Vec<String> = w
+        .cluster
+        .name_index_state
+        .get("fwd_etags")
+        .expect("write step")
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    assert!(!etags.is_empty(), "the write step recorded no ETags");
+    let guard = cluster(w);
+    let mut chunks = std::collections::BTreeSet::new();
+    for etag in &etags {
+        chunks.extend(crate::steps::multi_node::composition_chunks_any_node(guard, etag).await);
+    }
+    assert!(
+        !chunks.is_empty(),
+        "no chunks found for {} objects",
+        etags.len()
+    );
+    let mut short = Vec::new();
+    for c in &chunks {
+        let mut held = std::collections::BTreeSet::new();
+        for node in guard.nodes().filter(|n| n.node_id != drained) {
+            let v = get_json(node, &format!("admin/chunk/{c}")).await;
+            // Fragment 0 may be stored as the whole chunk (PutFragment
+            // writes index 0 through `write_chunk`), so it is read from
+            // `fragment0_bytes`: what `GetFragment(0)` serves. Not
+            // `has_chunk_local`, which the EC writer's dataless dedup
+            // record also sets.
+            if v.get("fragment0_bytes")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+                > 0
+            {
+                held.insert(0);
+            }
+            for f in v
+                .get("fragments_local")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_u64)
+            {
+                held.insert(f);
+            }
+        }
+        if held.len() < width as usize {
+            short.push(format!("{c}: {held:?}"));
+        }
+    }
+    assert!(
+        short.is_empty(),
+        "{} of {} chunks lack a fragment off node-{drained}: {short:?}",
+        short.len(),
+        chunks.len()
+    );
 }
 
 #[then("every S3 write committed with no errors")]

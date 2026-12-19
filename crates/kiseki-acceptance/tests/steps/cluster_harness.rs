@@ -40,6 +40,11 @@ const NODE_COUNT_6: u64 = 6;
 /// code path. Catches scaling bugs the 6-node test can't.
 const NODE_COUNT_20: u64 = 20;
 
+/// 7-node cluster — EC 4+2 over 7 nodes, so each chunk leaves one node
+/// free. A drain needs that free node: I-N4 refuses draining a 6-node
+/// EC 4+2 cluster, since the 5 left cannot hold 6 fragments (D28k).
+const NODE_COUNT_7: u64 = 7;
+
 /// One running `kiseki-server` instance plus its S3 client.
 pub struct NodeHandle {
     pub node_id: u64,
@@ -821,25 +826,26 @@ pub async fn acquire_cluster_3_split_routing() -> Result<Arc<Mutex<ClusterHarnes
 
 static CLUSTER_6_DRAIN: ClusterCell = OnceCell::const_new();
 
-/// A 6-node cluster for the #342 drain scenario. A drain leaves the node
+/// A 7-node cluster (D28k: a 6-node drain is refused) for the #342 drain
+/// scenario. A drain leaves the node
 /// without a slot, so sharing the 6-node singleton left the next scenario
 /// on it (GH #255) writing through a drained node: Tier 2 on #391 timed
 /// out twice that way.
 pub async fn acquire_cluster_6_drain() -> Result<Arc<Mutex<ClusterHarness>>, String> {
-    acquire_cached(&CLUSTER_6_DRAIN, "6-node drain", || {
-        ClusterHarness::start(NODE_COUNT_6)
+    acquire_cached(&CLUSTER_6_DRAIN, "7-node drain", || {
+        ClusterHarness::start(NODE_COUNT_7)
     })
     .await
 }
 
 static CLUSTER_6_DRAIN_ABORT: ClusterCell = OnceCell::const_new();
 
-/// A 6-node cluster whose drains time out at once
+/// A 7-node cluster whose drains time out at once
 /// (`KISEKI_DRAIN_TIMEOUT_SECS=0`), for the ADR-035 abort scenario.
 pub async fn acquire_cluster_6_drain_abort() -> Result<Arc<Mutex<ClusterHarness>>, String> {
-    acquire_cached(&CLUSTER_6_DRAIN_ABORT, "6-node drain abort", || {
+    acquire_cached(&CLUSTER_6_DRAIN_ABORT, "7-node drain abort", || {
         ClusterHarness::start_with_env(
-            NODE_COUNT_6,
+            NODE_COUNT_7,
             vec![("KISEKI_DRAIN_TIMEOUT_SECS".to_owned(), "0".to_owned())],
         )
     })

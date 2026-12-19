@@ -224,6 +224,10 @@ pub struct ClusteredChunkStore {
     /// first peer fetch lands on the leader. See
     /// `crate::server::ChunkEnvelopeRegistry`.
     envelope_registry: Option<crate::server::ChunkEnvelopeRegistry>,
+    /// D28k: placements a drain has relocated. Consulted before the
+    /// computed placement, so reads follow a fragment moved off a
+    /// drained node.
+    placement_overrides: Option<Arc<kiseki_common::placement_overrides::PlacementOverrides>>,
 }
 
 impl ClusteredChunkStore {
@@ -240,7 +244,30 @@ impl ClusteredChunkStore {
             cfg,
             metrics: None,
             envelope_registry: None,
+            placement_overrides: None,
         }
+    }
+
+    /// D28k: attach the node's relocated-placement index (the one the log
+    /// state machine feeds).
+    #[must_use]
+    pub fn with_placement_overrides(
+        mut self,
+        overrides: Arc<kiseki_common::placement_overrides::PlacementOverrides>,
+    ) -> Self {
+        self.placement_overrides = Some(overrides);
+        self
+    }
+
+    /// The chunk's placement over `cluster_nodes`: the relocated one if a
+    /// drain moved it (D28k), else the computed one.
+    fn placement_for(&self, chunk_id: &ChunkId, total: usize) -> Vec<u64> {
+        self.placement_overrides
+            .as_ref()
+            .and_then(|o| o.get(chunk_id))
+            .unwrap_or_else(|| {
+                crate::placement::pick_placement(chunk_id, &self.cfg.cluster_nodes, total)
+            })
     }
 
     /// Attach a [`FabricMetrics`] — fabric ops will be recorded.
@@ -591,7 +618,12 @@ impl ClusteredChunkStore {
         });
         let plaintext = crate::ec::decode_from_responses(strategy, &responses, decode_len)
             .map_err(|e| {
-                tracing::warn!(error = %e, decode_len, "read_chunk_ec: decode failed");
+                let got: Vec<(u32, usize)> = responses
+                    .iter()
+                    .map(|r| (r.fragment_index, r.bytes.len()))
+                    .collect();
+                tracing::warn!(error = %e, decode_len, ?placement, fragments = ?got,
+                    "read_chunk_ec: decode failed");
                 ChunkError::Io(e.to_string())
             })?;
         let bytes = if original_len.is_some() {
@@ -767,7 +799,7 @@ impl AsyncChunkOps for ClusteredChunkStore {
                     .take(total)
                     .collect::<Vec<_>>()
             } else {
-                crate::placement::pick_placement(&envelope.chunk_id, &self.cfg.cluster_nodes, total)
+                self.placement_for(&envelope.chunk_id, total)
             };
             // Snapshot the crypto metadata + ciphertext length BEFORE
             // moving `envelope` into the EC fan. We don't need to
@@ -962,7 +994,7 @@ impl AsyncChunkOps for ClusteredChunkStore {
                     .take(total)
                     .collect::<Vec<_>>()
             } else {
-                crate::placement::pick_placement(chunk_id, &self.cfg.cluster_nodes, total)
+                self.placement_for(chunk_id, total)
             };
             // GH #107: `original_len` is the chunk's exact ciphertext
             // length, threaded from the gateway (which reads it from the

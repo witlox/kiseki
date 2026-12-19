@@ -1130,6 +1130,7 @@ mod tests {
             tombstoned: false,
             created_ms: 0,
             original_len: 0,
+            relocated: false,
         };
         let log: Arc<dyn kiseki_log::traits::LogOps> = Arc::new(FakeLog {
             responses: [(cid(0xC1), entry)].into_iter().collect(),
@@ -1150,6 +1151,7 @@ mod tests {
             tombstoned: true,
             created_ms: 0,
             original_len: 0,
+            relocated: false,
         };
         let log: Arc<dyn kiseki_log::traits::LogOps> = Arc::new(FakeLog {
             responses: [(cid(0xC2), entry)].into_iter().collect(),
