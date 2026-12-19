@@ -290,8 +290,10 @@ pub async fn ensure_tenant_keys(
 /// Crypto-shred `tenant` at the keyserver group (`ShredTenantKeys`):
 /// its KEKs and root are removed and every later fetch answers
 /// `FAILED_PRECONDITION`. Writes go to the tenant key group's leader, so
-/// a follower's `UNAVAILABLE` moves on to the next address. The operator
-/// path (#363, ADR-010 §3–4 admission) is not wired to this yet.
+/// a follower's `UNAVAILABLE` moves on to the next address. `cfg` must
+/// present the tenant's own certificate (D26a): the keyserver refuses a
+/// storage node, an admin or another tenant. ADR-010 §3–4's hold check is
+/// not applied here yet (D26a-i).
 ///
 /// # Errors
 /// `Unavailable` once every keyserver failed. Each failure is logged.

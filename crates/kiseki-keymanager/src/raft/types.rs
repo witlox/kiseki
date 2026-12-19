@@ -23,6 +23,16 @@ pub enum KeyResponse {
         /// The tenant's current epoch (0 when unknown).
         current: u64,
     },
+    /// D26a: a break-glass shred request was recorded under this id.
+    ShredProposed(u64),
+    /// D26a: a break-glass step was refused, and why.
+    ShredRefused(String),
+    /// D26a: the break-glass shred ran; `acknowledged` is false for a
+    /// force override.
+    ShredExecuted {
+        /// The tenant admin acknowledged it.
+        acknowledged: bool,
+    },
 }
 
 impl std::fmt::Display for KeyResponse {
@@ -32,6 +42,11 @@ impl std::fmt::Display for KeyResponse {
             Self::Ok => write!(f, "Ok"),
             Self::Shredded => write!(f, "Shredded"),
             Self::RotationRefused { current } => write!(f, "RotationRefused(current={current})"),
+            Self::ShredProposed(id) => write!(f, "ShredProposed({id})"),
+            Self::ShredRefused(why) => write!(f, "ShredRefused({why})"),
+            Self::ShredExecuted { acknowledged } => {
+                write!(f, "ShredExecuted(acknowledged={acknowledged})")
+            }
         }
     }
 }

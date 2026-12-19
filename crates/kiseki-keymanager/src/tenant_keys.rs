@@ -280,6 +280,110 @@ impl TenantKeyGroup {
         Ok(())
     }
 
+    async fn break_glass(&self, cmd: KeyCommand) -> Result<KeyResponse, KeyManagerError> {
+        let resp = self
+            .store
+            .raft
+            .client_write(cmd)
+            .await
+            .map_err(|_| KeyManagerError::Unavailable)?;
+        match resp.data {
+            KeyResponse::Shredded => Err(KeyManagerError::TenantShredded),
+            KeyResponse::ShredRefused(why) => Err(KeyManagerError::ShredRefused(why)),
+            other => Ok(other),
+        }
+    }
+
+    /// D26a: record a cluster admin's break-glass shred proposal; returns
+    /// its id. `at_ms` is this leader's clock; `window_ms` is fixed for
+    /// the request here.
+    ///
+    /// # Errors
+    /// `ShredRefused` for a blank reason, `TenantShredded`, `Unavailable`.
+    pub async fn propose_shred(
+        &self,
+        tenant: OrgId,
+        reason: String,
+        proposer: String,
+        at_ms: u64,
+        window_ms: u64,
+    ) -> Result<u64, KeyManagerError> {
+        match self
+            .break_glass(KeyCommand::ProposeTenantShred {
+                tenant: tenant.0,
+                reason,
+                proposer,
+                at_ms,
+                window_ms,
+            })
+            .await?
+        {
+            KeyResponse::ShredProposed(id) => Ok(id),
+            other => Err(KeyManagerError::ShredRefused(format!(
+                "unexpected response {other}"
+            ))),
+        }
+    }
+
+    /// D26a: a second cluster admin approves request `id`.
+    ///
+    /// # Errors
+    /// `ShredRefused` (unknown, closed, the proposer, already approved by
+    /// another admin), `Unavailable`.
+    pub async fn approve_shred(&self, id: u64, approver: String) -> Result<(), KeyManagerError> {
+        self.break_glass(KeyCommand::ApproveTenantShred { id, approver })
+            .await
+            .map(|_| ())
+    }
+
+    /// D26a: the tenant `tenant` answers request `id`.
+    ///
+    /// # Errors
+    /// `ShredRefused` (unknown, another tenant's, closed, answered
+    /// otherwise), `Unavailable`.
+    pub async fn respond_shred(
+        &self,
+        id: u64,
+        tenant: OrgId,
+        response: crate::break_glass::TenantResponse,
+    ) -> Result<(), KeyManagerError> {
+        self.break_glass(KeyCommand::RespondTenantShred {
+            id,
+            tenant: tenant.0,
+            response,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// D26a: run request `id` if it may run at `at_ms`; returns whether the
+    /// tenant acknowledged it (false: a force override).
+    ///
+    /// # Errors
+    /// `ShredRefused` with the reason it may not run, `Unavailable`.
+    pub async fn execute_shred(&self, id: u64, at_ms: u64) -> Result<bool, KeyManagerError> {
+        match self
+            .break_glass(KeyCommand::ExecuteTenantShred { id, at_ms })
+            .await?
+        {
+            KeyResponse::ShredExecuted { acknowledged } => Ok(acknowledged),
+            other => Err(KeyManagerError::ShredRefused(format!(
+                "unexpected response {other}"
+            ))),
+        }
+    }
+
+    /// A break-glass request as this member has applied it.
+    pub async fn shred_request(&self, id: u64) -> Option<crate::break_glass::BreakGlassShred> {
+        self.store
+            .state
+            .lock()
+            .await
+            .shred_requests
+            .get(&id)
+            .cloned()
+    }
+
     /// Whether this member currently leads the group.
     pub async fn is_leader(&self) -> bool {
         self.store.is_leader().await

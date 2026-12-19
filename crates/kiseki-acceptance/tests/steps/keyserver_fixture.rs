@@ -27,6 +27,9 @@ pub struct KeyserverFixture {
     addr: String,
     issuer: Issuer<'static, KeyPair>,
     process: Mutex<Option<Child>>,
+    /// D26a objection window passed to the keyserver; `None` keeps its
+    /// 24 h default.
+    shred_window_secs: Option<u64>,
 }
 
 impl Drop for KeyserverFixture {
@@ -127,7 +130,71 @@ impl KeyserverFixture {
             addr,
             issuer,
             process: Mutex::new(None),
+            shred_window_secs: None,
         }
+    }
+
+    /// As [`Self::start`], with a D26a break-glass objection window of
+    /// `secs` instead of 24 h.
+    ///
+    /// # Errors
+    /// As [`Self::start`].
+    pub async fn start_with_shred_window(secs: u64) -> Result<Self, String> {
+        let mut f = Self::prepare();
+        f.shred_window_secs = Some(secs);
+        f.start_process().await?;
+        Ok(f)
+    }
+
+    /// A `TenantKeyStoreService` client presenting a certificate this
+    /// fixture's CA signs: `cn` as its subject, `admin` adding OU=admin,
+    /// and `spiffe` as its one URI SAN.
+    ///
+    /// # Errors
+    /// The keyserver did not accept the connection.
+    ///
+    /// # Panics
+    /// On certificate generation failure (test fixture).
+    pub async fn tenant_store_client(
+        &self,
+        cn: &str,
+        admin: bool,
+        spiffe: Option<&str>,
+    ) -> Result<
+        kiseki_proto::v1::tenant_key_store_service_client::TenantKeyStoreServiceClient<
+            tonic::transport::Channel,
+        >,
+        String,
+    > {
+        let mut p = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        p.distinguished_name.push(rcgen::DnType::CommonName, cn);
+        if admin {
+            p.distinguished_name
+                .push(rcgen::DnType::OrganizationalUnitName, "admin");
+        }
+        if let Some(uri) = spiffe {
+            p.subject_alt_names
+                .push(SanType::URI(uri.try_into().unwrap()));
+        }
+        let key = KeyPair::generate().unwrap();
+        let cert = p.signed_by(&key, &self.issuer).unwrap();
+        let ca = std::fs::read_to_string(self.dir.path().join("ca.pem"))
+            .map_err(|e| format!("read CA: {e}"))?;
+        let tls = tonic::transport::ClientTlsConfig::new()
+            .ca_certificate(tonic::transport::Certificate::from_pem(ca))
+            .identity(tonic::transport::Identity::from_pem(
+                cert.pem(),
+                key.serialize_pem(),
+            ))
+            .domain_name("localhost");
+        let ch = tonic::transport::Channel::from_shared(format!("https://{}", self.addr))
+            .map_err(|e| e.to_string())?
+            .tls_config(tls)
+            .map_err(|e| e.to_string())?
+            .connect()
+            .await
+            .map_err(|e| format!("connect {}: {e}", self.addr))?;
+        Ok(kiseki_proto::v1::tenant_key_store_service_client::TenantKeyStoreServiceClient::new(ch))
     }
 
     /// Prepare and start; wait until the keyserver accepts connections.
@@ -165,6 +232,9 @@ impl KeyserverFixture {
             .env("RUST_LOG", "warn")
             .stdout(Stdio::null())
             .stderr(log);
+        if let Some(secs) = self.shred_window_secs {
+            cmd.env("KISEKI_KEYSERVER_SHRED_WINDOW_SECS", secs.to_string());
+        }
         // Tied to the test binary's lifetime like the server children
         // (cucumber exits without running Drop on failure).
         crate::steps::cluster_harness::install_pdeathsig(&mut cmd);
@@ -227,19 +297,34 @@ impl KeyserverFixture {
             .ok_or_else(|| "RotateSystemKey returned no epoch".into())
     }
 
-    /// Crypto-shred `tenant` on this keyserver (I-K15), as storage node 1:
-    /// `ShredTenantKeys` admits a `fabric` certificate.
+    /// Crypto-shred `tenant` on this keyserver (I-K15), as the tenant
+    /// itself: since D26a `ShredTenantKeys` admits only a certificate
+    /// whose one `spiffe://kiseki/tenant/<uuid>` SAN names the tenant.
     ///
     /// # Errors
     /// The keyserver did not answer or refused.
+    ///
+    /// # Panics
+    /// On certificate generation or write failure (test fixture).
     pub async fn shred_tenant_keys(&self, tenant: kiseki_common::ids::OrgId) -> Result<(), String> {
         let env: std::collections::HashMap<String, String> = self.node_env(1).into_iter().collect();
-        let path = |k: &str| std::path::PathBuf::from(&env[k]);
+        let d = self.dir.path();
+        let (cert_path, key_path) = (
+            d.join(format!("tenant-{}.pem", tenant.0)),
+            d.join(format!("tenant-{}.key", tenant.0)),
+        );
+        let (c, k) = leaf(
+            &self.issuer,
+            &format!("tenant-{}", tenant.0),
+            &format!("spiffe://kiseki/tenant/{}", tenant.0),
+        );
+        std::fs::write(&cert_path, c).unwrap();
+        std::fs::write(&key_path, k).unwrap();
         let cfg = kiseki_keymanager::keyserver_client::KeyserverClientConfig {
             addrs: vec![self.addr.clone()],
-            ca_path: path("KISEKI_KEYSERVER_CA_PATH"),
-            cert_path: path("KISEKI_KEYSERVER_CERT_PATH"),
-            key_path: path("KISEKI_KEYSERVER_KEY_PATH"),
+            ca_path: std::path::PathBuf::from(&env["KISEKI_KEYSERVER_CA_PATH"]),
+            cert_path,
+            key_path,
         };
         kiseki_keymanager::keyserver_client::shred_tenant_keys(&cfg, tenant)
             .await

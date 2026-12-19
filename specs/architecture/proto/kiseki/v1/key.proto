@@ -46,7 +46,25 @@ service TenantKeyStoreService {
   rpc FetchTenantKeys(TenantKeysRequest) returns (TenantKeysResponse);
 
   // Crypto-shred: remove the tenant's KEKs and root. Irreversible.
+  // Only the tenant itself: a certificate whose one
+  // spiffe://kiseki/tenant/<uuid> SAN names the request's tenant (D26a).
   rpc ShredTenantKeys(TenantKeysRequest) returns (ShredTenantKeysResponse);
+
+  // D26a break-glass: a cluster admin (OU=admin) proposes shredding a
+  // tenant, with a mandatory reason.
+  rpc ProposeTenantShred(ProposeTenantShredRequest) returns (ProposeTenantShredResponse);
+
+  // D26a: a second cluster admin, not the proposer, approves.
+  rpc ApproveTenantShred(TenantShredRequestRef) returns (TenantShredStepResponse);
+
+  // D26a: the tenant (its own certificate) acknowledges or objects. The
+  // first answer stands; an objection ends the request.
+  rpc RespondTenantShred(RespondTenantShredRequest) returns (TenantShredStepResponse);
+
+  // D26a: a cluster admin runs a request. Runs if the tenant acknowledged
+  // it, or if a second admin approved it and the objection window passed
+  // without an answer (a force override); FAILED_PRECONDITION otherwise.
+  rpc ExecuteTenantShred(TenantShredRequestRef) returns (ExecuteTenantShredResponse);
 }
 
 // --- Tenant KMS integration (called by server processes, not keyserver) ---
@@ -157,3 +175,28 @@ message TenantKeysResponse {
 }
 
 message ShredTenantKeysResponse {}
+
+message ProposeTenantShredRequest {
+  OrgId tenant_id = 1;
+  string reason = 2; // required, non-blank
+}
+
+message ProposeTenantShredResponse {
+  uint64 request_id = 1;
+  uint64 window_seconds = 2; // the objection window fixed for this request
+}
+
+message TenantShredRequestRef {
+  uint64 request_id = 1;
+}
+
+message RespondTenantShredRequest {
+  uint64 request_id = 1;
+  bool acknowledge = 2; // true: acknowledge; false: object
+}
+
+message TenantShredStepResponse {}
+
+message ExecuteTenantShredResponse {
+  bool acknowledged = 1; // false: a force override
+}

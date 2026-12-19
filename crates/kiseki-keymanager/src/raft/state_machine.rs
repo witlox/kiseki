@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use super::types::{KeyResponse, KeyTypeConfig};
+use crate::break_glass::{break_glass_shred_ready, BreakGlassShred, Readiness, TenantResponse};
 use crate::raft_store::KeyCommand;
 
 type C = KeyTypeConfig;
@@ -41,6 +42,9 @@ struct KeySnapshot {
     tenants: Vec<SnapshotTenant>,
     #[serde(default)]
     shredded: Vec<uuid::Uuid>,
+    /// D26a break-glass requests.
+    #[serde(default)]
+    shred_requests: Vec<crate::break_glass::BreakGlassShred>,
 }
 
 /// An epoch entry in the live state machine.
@@ -64,6 +68,9 @@ pub(crate) struct StateMachineInner {
     pub tenants: BTreeMap<uuid::Uuid, TenantEntry>,
     /// Crypto-shredded tenant ids; never re-created.
     pub shredded: BTreeSet<uuid::Uuid>,
+    /// D26a break-glass shred requests, by id; ids are assigned in apply
+    /// order, one past the largest so far.
+    pub shred_requests: BTreeMap<u64, crate::break_glass::BreakGlassShred>,
     pub last_applied_log: Option<LogIdOf<C>>,
     pub last_membership: StoredMembershipOf<C>,
 }
@@ -81,6 +88,7 @@ impl StateMachineInner {
             epochs: Vec::new(),
             tenants: BTreeMap::new(),
             shredded: BTreeSet::new(),
+            shred_requests: BTreeMap::new(),
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
         }
@@ -108,6 +116,7 @@ impl StateMachineInner {
                 })
                 .collect(),
             shredded: self.shredded.iter().copied().collect(),
+            shred_requests: self.shred_requests.values().cloned().collect(),
         }
     }
 
@@ -204,6 +213,112 @@ impl StateMachineInner {
                 self.shredded.insert(*tenant);
                 KeyResponse::Ok
             }
+            KeyCommand::ProposeTenantShred { .. }
+            | KeyCommand::ApproveTenantShred { .. }
+            | KeyCommand::RespondTenantShred { .. }
+            | KeyCommand::ExecuteTenantShred { .. } => self.apply_break_glass(cmd),
+        }
+    }
+
+    /// D26a: the break-glass shred commands.
+    fn apply_break_glass(&mut self, cmd: &KeyCommand) -> KeyResponse {
+        match cmd {
+            KeyCommand::ProposeTenantShred {
+                tenant,
+                reason,
+                proposer,
+                at_ms,
+                window_ms,
+            } => {
+                if self.shredded.contains(tenant) {
+                    return KeyResponse::Shredded;
+                }
+                if reason.trim().is_empty() {
+                    return KeyResponse::ShredRefused("a reason is required".into());
+                }
+                let id = self.shred_requests.keys().next_back().map_or(1, |k| k + 1);
+                self.shred_requests.insert(
+                    id,
+                    BreakGlassShred {
+                        id,
+                        tenant: *tenant,
+                        reason: reason.clone(),
+                        proposer: proposer.clone(),
+                        proposed_at_ms: *at_ms,
+                        window_ms: *window_ms,
+                        approver: None,
+                        response: None,
+                        executed: false,
+                    },
+                );
+                KeyResponse::ShredProposed(id)
+            }
+            KeyCommand::ApproveTenantShred { id, approver } => {
+                let Some(req) = self.shred_requests.get_mut(id) else {
+                    return KeyResponse::ShredRefused(format!("no shred request {id}"));
+                };
+                if req.executed || req.response == Some(TenantResponse::Objected) {
+                    return KeyResponse::ShredRefused(format!("shred request {id} is closed"));
+                }
+                if *approver == req.proposer {
+                    return KeyResponse::ShredRefused(
+                        "the approver must be a cluster admin other than the proposer".into(),
+                    );
+                }
+                match &req.approver {
+                    Some(a) if a != approver => KeyResponse::ShredRefused(format!(
+                        "shred request {id} is already approved by {a}"
+                    )),
+                    _ => {
+                        req.approver = Some(approver.clone());
+                        KeyResponse::Ok
+                    }
+                }
+            }
+            KeyCommand::RespondTenantShred {
+                id,
+                tenant,
+                response,
+            } => {
+                let Some(req) = self.shred_requests.get_mut(id) else {
+                    return KeyResponse::ShredRefused(format!("no shred request {id}"));
+                };
+                if req.tenant != *tenant {
+                    return KeyResponse::ShredRefused(format!(
+                        "shred request {id} is not for this tenant"
+                    ));
+                }
+                if req.executed {
+                    return KeyResponse::ShredRefused(format!("shred request {id} is closed"));
+                }
+                match req.response {
+                    Some(r) if r != *response => KeyResponse::ShredRefused(format!(
+                        "shred request {id} is already answered: {r:?}"
+                    )),
+                    _ => {
+                        req.response = Some(*response);
+                        KeyResponse::Ok
+                    }
+                }
+            }
+            KeyCommand::ExecuteTenantShred { id, at_ms } => {
+                let Some(req) = self.shred_requests.get(id) else {
+                    return KeyResponse::ShredRefused(format!("no shred request {id}"));
+                };
+                match break_glass_shred_ready(req, *at_ms) {
+                    Readiness::Ready { acknowledged } => {
+                        let tenant = req.tenant;
+                        if let Some(req) = self.shred_requests.get_mut(id) {
+                            req.executed = true;
+                        }
+                        self.tenants.remove(&tenant);
+                        self.shredded.insert(tenant);
+                        KeyResponse::ShredExecuted { acknowledged }
+                    }
+                    other => KeyResponse::ShredRefused(other.to_string()),
+                }
+            }
+            _ => KeyResponse::ShredRefused("not a break-glass command".into()),
         }
     }
 }
@@ -316,6 +431,11 @@ impl RaftStateMachine<C> for KeyStateMachine {
             })
             .collect();
         inner.shredded = snap.shredded.iter().copied().collect();
+        inner.shred_requests = snap
+            .shred_requests
+            .iter()
+            .map(|r| (r.id, r.clone()))
+            .collect();
         inner.last_applied_log = meta.last_log_id;
         inner.last_membership = meta.last_membership.clone();
         Ok(())

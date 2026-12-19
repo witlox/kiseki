@@ -65,6 +65,9 @@ pub struct KeyserverConfig {
     pub crl_path: Option<PathBuf>,
     /// Optional SPIFFE SVID key path (node identity).
     pub spiffe_path: Option<PathBuf>,
+    /// D26a objection window for a break-glass shred
+    /// (`KISEKI_KEYSERVER_SHRED_WINDOW_SECS`, default 24 h).
+    pub shred_window: std::time::Duration,
 }
 
 /// Why a keyserver refused to start.
@@ -163,6 +166,17 @@ impl KeyserverConfig {
             spiffe_path: get("KISEKI_SPIFFE_SOCKET")
                 .filter(|v| !v.is_empty())
                 .map(Into::into),
+            shred_window: match get("KISEKI_KEYSERVER_SHRED_WINDOW_SECS") {
+                Some(raw) if !raw.trim().is_empty() => {
+                    std::time::Duration::from_secs(raw.trim().parse().map_err(|_| {
+                        KeyserverError::Config(
+                            "KISEKI_KEYSERVER_SHRED_WINDOW_SECS must be a whole number of seconds"
+                                .into(),
+                        )
+                    })?)
+                }
+                _ => crate::tenant_grpc::DEFAULT_SHRED_WINDOW,
+            },
         })
     }
 }
@@ -293,6 +307,12 @@ pub async fn run(
         members = config.peers.len().max(1),
         "keyserver: joining the key group"
     );
+    if config.shred_window < crate::tenant_grpc::DEFAULT_SHRED_WINDOW {
+        tracing::warn!(
+            window_secs = config.shred_window.as_secs(),
+            "keyserver: the break-glass shred objection window is shorter than D26a's 24 h"
+        );
+    }
     let (store, tenants, raft_listener) = start_groups(&config, identity.as_ref(), tls).await?;
     let store = Arc::new(store);
     let tenants = Arc::new(tenants);
@@ -305,9 +325,9 @@ pub async fn run(
         .add_service(KeyManagerServiceServer::new(KeyManagerGrpc::delivering(
             Arc::clone(&store),
         )))
-        .add_service(TenantKeyStoreServiceServer::new(TenantKeyStoreGrpc::new(
-            Arc::clone(&tenants),
-        )))
+        .add_service(TenantKeyStoreServiceServer::new(
+            TenantKeyStoreGrpc::new(Arc::clone(&tenants)).with_shred_window(config.shred_window),
+        ))
         .serve_with_incoming_shutdown(
             kiseki_transport::grpc_tls::incoming(
                 grpc_listener,

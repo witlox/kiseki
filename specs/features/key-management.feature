@@ -93,6 +93,36 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
     And the tenant's keys are shredded at the node's keyserver
     Then within 10 seconds an S3 GET of the object is refused
 
+  # D26a (owner, 2026-12-18): the tenant admin shreds its own tenant. A
+  # cluster admin may shred one only as break-glass: at once if the tenant
+  # acknowledges, otherwise after a second admin's approval and a window
+  # (24 h; 2 s here) in which the tenant may object. The request lives in
+  # the keyserver's tenant key group, so nothing outside it can skip a step.
+  # Mutants: the proposer approving, a cross-tenant shred, and ignoring the
+  # window each fail `keyserver_binary.rs`'s end-to-end test.
+  @integration
+  Scenario: Only the tenant shreds itself; a break-glass shred needs the tenant or a second admin and the window (D26a)
+    Given a keyserver with a 2 second break-glass window holding keys for tenants bg-a, bg-b and bg-c
+    Then no storage node, cluster admin or other tenant can shred tenant bg-a
+    When cluster admin "alice" proposes a break-glass shred of tenant bg-a because "court order 17"
+    Then the break-glass shred cannot run
+    And its proposer "alice" cannot approve the break-glass shred
+    When cluster admin "bob" approves the break-glass shred
+    Then the break-glass shred cannot run
+    When the break-glass window has passed
+    Then the break-glass shred runs as a force override
+    And tenant bg-a's keys are gone
+    When cluster admin "alice" proposes a break-glass shred of tenant bg-b because "suspected compromise"
+    And tenant bg-b objects to the break-glass shred
+    Then cluster admin "bob" cannot approve the break-glass shred
+    When the break-glass window has passed
+    Then the break-glass shred cannot run
+    And tenant bg-b still has its keys
+    When cluster admin "alice" proposes a break-glass shred of tenant bg-c because "offboarding"
+    And tenant bg-c acknowledges the break-glass shred
+    Then the break-glass shred runs acknowledged
+    And tenant bg-c's keys are gone
+
   # I-K6, on a running node (GH #358). The node checks the keyserver's
   # epochs every second. The running node must take the new epoch without
   # a restart, and still read what it sealed under the old one; a node

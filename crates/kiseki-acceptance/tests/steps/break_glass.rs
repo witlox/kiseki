@@ -1,0 +1,232 @@
+//! D26a: who may crypto-shred a tenant at the keyserver, against a real
+//! `kiseki-keyserver` process and certificates of each kind.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use cucumber::{given, then, when};
+use kiseki_proto::v1::tenant_key_store_service_client::TenantKeyStoreServiceClient;
+use kiseki_proto::v1::{
+    OrgId as ProtoOrgId, ProposeTenantShredRequest, RespondTenantShredRequest, TenantKeysRequest,
+    TenantShredRequestRef,
+};
+use tonic::transport::Channel;
+
+use crate::steps::keyserver_fixture::KeyserverFixture;
+use crate::KisekiWorld;
+
+/// The tenant id a scenario name stands for.
+fn tenant_id(name: &str) -> uuid::Uuid {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes())
+}
+
+fn keyserver(w: &KisekiWorld) -> Arc<KeyserverFixture> {
+    Arc::clone(
+        w.kms
+            .break_glass_keyserver
+            .as_ref()
+            .expect("no break-glass keyserver in this scenario"),
+    )
+}
+
+async fn admin(w: &KisekiWorld, cn: &str) -> TenantKeyStoreServiceClient<Channel> {
+    keyserver(w)
+        .tenant_store_client(cn, true, None)
+        .await
+        .expect("admin client")
+}
+
+async fn tenant(w: &KisekiWorld, name: &str) -> TenantKeyStoreServiceClient<Channel> {
+    let uri = format!("spiffe://kiseki/tenant/{}", tenant_id(name));
+    keyserver(w)
+        .tenant_store_client(&format!("tenant-{name}"), false, Some(&uri))
+        .await
+        .expect("tenant client")
+}
+
+fn request(w: &KisekiWorld) -> TenantShredRequestRef {
+    TenantShredRequestRef {
+        request_id: w
+            .kms
+            .break_glass_request
+            .expect("no break-glass request proposed"),
+    }
+}
+
+fn keys_req(name: &str) -> TenantKeysRequest {
+    TenantKeysRequest {
+        tenant_id: Some(ProtoOrgId {
+            value: tenant_id(name).to_string(),
+        }),
+    }
+}
+
+/// Whether the keyserver reports `name`'s keys shredded (a storage node's
+/// fetch answers `FAILED_PRECONDITION`).
+async fn shredded(w: &KisekiWorld, name: &str) -> bool {
+    let ks = keyserver(w);
+    let mut node = ks
+        .tenant_store_client(
+            "kiseki-node-1",
+            false,
+            Some("spiffe://cluster/fabric/node-1"),
+        )
+        .await
+        .expect("node client");
+    match node.fetch_tenant_keys(keys_req(name)).await {
+        Ok(_) => false,
+        Err(s) if s.code() == tonic::Code::FailedPrecondition => true,
+        Err(s) => panic!("FetchTenantKeys for {name}: {s:?}"),
+    }
+}
+
+#[given(
+    regex = r"^a keyserver with a (\d+) second break-glass window holding keys for tenants (\S+), (\S+) and (\S+)$"
+)]
+async fn given_break_glass_keyserver(
+    w: &mut KisekiWorld,
+    secs: u64,
+    a: String,
+    b: String,
+    c: String,
+) {
+    let ks = KeyserverFixture::start_with_shred_window(secs)
+        .await
+        .expect("start keyserver");
+    let ks = Arc::new(ks);
+    w.kms.break_glass_keyserver = Some(Arc::clone(&ks));
+    w.kms.break_glass_window_secs = secs;
+    let mut node = ks
+        .tenant_store_client(
+            "kiseki-node-1",
+            false,
+            Some("spiffe://cluster/fabric/node-1"),
+        )
+        .await
+        .expect("node client");
+    for name in [a, b, c] {
+        node.ensure_tenant_keys(keys_req(&name))
+            .await
+            .unwrap_or_else(|e| panic!("EnsureTenantKeys for {name}: {e:?}"));
+    }
+}
+
+#[then(regex = r"^no storage node, cluster admin or other tenant can shred tenant (\S+)$")]
+async fn then_only_the_tenant_shreds(w: &mut KisekiWorld, name: String) {
+    let ks = keyserver(w);
+    let callers = [
+        (
+            "a storage node",
+            ks.tenant_store_client(
+                "kiseki-node-1",
+                false,
+                Some("spiffe://cluster/fabric/node-1"),
+            )
+            .await
+            .expect("node client"),
+        ),
+        ("a cluster admin", admin(w, "alice").await),
+        ("another tenant", tenant(w, &format!("{name}-other")).await),
+    ];
+    for (who, mut c) in callers {
+        let err = c
+            .shred_tenant_keys(keys_req(&name))
+            .await
+            .expect_err("shred admitted");
+        assert_eq!(
+            err.code(),
+            tonic::Code::PermissionDenied,
+            "{who} could shred tenant {name}: {err:?}"
+        );
+    }
+    assert!(!shredded(w, &name).await, "tenant {name} was shredded");
+}
+
+#[when(
+    regex = r#"^cluster admin "([^"]+)" proposes a break-glass shred of tenant (\S+) because "([^"]+)"$"#
+)]
+async fn when_admin_proposes(w: &mut KisekiWorld, cn: String, name: String, reason: String) {
+    let resp = admin(w, &cn)
+        .await
+        .propose_tenant_shred(ProposeTenantShredRequest {
+            tenant_id: keys_req(&name).tenant_id,
+            reason,
+        })
+        .await
+        .expect("ProposeTenantShred")
+        .into_inner();
+    assert_eq!(resp.window_seconds, w.kms.break_glass_window_secs);
+    w.kms.break_glass_request = Some(resp.request_id);
+}
+
+#[when(regex = r#"^cluster admin "([^"]+)" approves the break-glass shred$"#)]
+async fn when_admin_approves(w: &mut KisekiWorld, cn: String) {
+    admin(w, &cn)
+        .await
+        .approve_tenant_shred(request(w))
+        .await
+        .expect("ApproveTenantShred");
+}
+
+#[then(
+    regex = r#"^(?:its proposer|cluster admin) "([^"]+)" cannot approve the break-glass shred$"#
+)]
+async fn then_admin_cannot_approve(w: &mut KisekiWorld, cn: String) {
+    let err = admin(w, &cn)
+        .await
+        .approve_tenant_shred(request(w))
+        .await
+        .expect_err("approval admitted");
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+}
+
+#[when(regex = r"^tenant (\S+) (acknowledges|objects to) the break-glass shred$")]
+async fn when_tenant_responds(w: &mut KisekiWorld, name: String, answer: String) {
+    tenant(w, &name)
+        .await
+        .respond_tenant_shred(RespondTenantShredRequest {
+            request_id: request(w).request_id,
+            acknowledge: answer == "acknowledges",
+        })
+        .await
+        .expect("RespondTenantShred");
+}
+
+#[when("the break-glass window has passed")]
+async fn when_window_passed(w: &mut KisekiWorld) {
+    tokio::time::sleep(Duration::from_millis(
+        w.kms.break_glass_window_secs * 1000 + 300,
+    ))
+    .await;
+}
+
+#[then("the break-glass shred cannot run")]
+async fn then_cannot_run(w: &mut KisekiWorld) {
+    let err = admin(w, "alice")
+        .await
+        .execute_tenant_shred(request(w))
+        .await
+        .expect_err("break-glass shred ran");
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+}
+
+#[then(regex = r"^the break-glass shred runs (as a force override|acknowledged)$")]
+async fn then_runs(w: &mut KisekiWorld, how: String) {
+    let ran = admin(w, "alice")
+        .await
+        .execute_tenant_shred(request(w))
+        .await
+        .expect("ExecuteTenantShred")
+        .into_inner();
+    assert_eq!(ran.acknowledged, how == "acknowledged", "ran {how}?");
+}
+
+#[then(regex = r"^tenant (\S+)'s keys are gone$")]
+async fn then_keys_gone(w: &mut KisekiWorld, name: String) {
+    assert!(shredded(w, &name).await, "tenant {name} still has keys");
+}
+
+#[then(regex = r"^tenant (\S+) still has its keys$")]
+async fn then_keys_kept(w: &mut KisekiWorld, name: String) {
+    assert!(!shredded(w, &name).await, "tenant {name} was shredded");
+}

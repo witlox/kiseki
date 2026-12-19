@@ -555,3 +555,216 @@ async fn three_keyservers_share_one_raft_port_for_both_groups() {
     }
     drop(procs);
 }
+
+/// A `TenantKeyStoreService` client presenting `(cert, key)`.
+async fn tenant_store_client(
+    ca: &TestCa,
+    port: u16,
+    (cert, key): (String, String),
+) -> kiseki_proto::v1::tenant_key_store_service_client::TenantKeyStoreServiceClient<Channel> {
+    let tls = ClientTlsConfig::new()
+        .ca_certificate(Certificate::from_pem(&ca.pem))
+        .identity(Identity::from_pem(cert, key))
+        .domain_name("localhost");
+    let ch = Channel::from_shared(format!("https://127.0.0.1:{port}"))
+        .unwrap()
+        .tls_config(tls)
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    kiseki_proto::v1::tenant_key_store_service_client::TenantKeyStoreServiceClient::new(ch)
+}
+
+/// Expect a D26a step refused with `FAILED_PRECONDITION`.
+fn refused<T>(r: Result<tonic::Response<T>, tonic::Status>, why: &str) {
+    let err = r.map(|_| ()).unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition, "{why}: {err:?}");
+}
+
+/// D26a, end to end against the binary:
+/// - no storage node, admin or other tenant may `ShredTenantKeys`; the
+///   tenant may shred itself;
+/// - a cluster admin's break-glass shred runs at once when the tenant
+///   acknowledges it;
+/// - without an answer it needs a second admin (not the proposer) and the
+///   objection window, and is then a force override;
+/// - an objection stops it for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one end-to-end walk through every D26a path on one keyserver process"
+)]
+async fn break_glass_shred_needs_the_tenant_or_a_second_admin_and_the_window() {
+    use common::{admin_cert, tenant_cert};
+    use kiseki_keymanager::keyserver_client::ensure_tenant_keys;
+    use kiseki_proto::v1::{
+        OrgId as ProtoOrgId, ProposeTenantShredRequest, RespondTenantShredRequest,
+        TenantKeysRequest, TenantShredRequestRef,
+    };
+
+    const WINDOW_SECS: u64 = 3;
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let ca = test_ca("kiseki test cluster CA");
+    let (cert, key) = member_cert(&ca, "ks-1");
+    let mut env = tls_env(dir.path(), &ca, &cert, &key);
+    env.push((
+        "KISEKI_KEYSERVER_SHRED_WINDOW_SECS".into(),
+        WINDOW_SECS.to_string(),
+    ));
+    let port = free_port();
+    let _ks = spawn(&dir.path().join("data"), port, &env);
+    let _ = node_client(&ca, port).await;
+    let node = client_cfg(dir.path(), &ca, port, "node-9", Some(ROLE_FABRIC));
+
+    let [t_a, t_b, t_c, t_d] = [0xa1_u128, 0xb2, 0xc3, 0xd4].map(uuid::Uuid::from_u128);
+    for t in [t_a, t_b, t_c, t_d] {
+        ensure_tenant_keys(&node, kiseki_common::ids::OrgId(t))
+            .await
+            .unwrap();
+    }
+    let org = |t: uuid::Uuid| {
+        Some(ProtoOrgId {
+            value: t.to_string(),
+        })
+    };
+    let keys_req = |t| TenantKeysRequest { tenant_id: org(t) };
+    let propose = |t, reason: &str| ProposeTenantShredRequest {
+        tenant_id: org(t),
+        reason: reason.into(),
+    };
+    let rf = |id| TenantShredRequestRef { request_id: id };
+    let respond = |id, acknowledge| RespondTenantShredRequest {
+        request_id: id,
+        acknowledge,
+    };
+    let gone = |t: uuid::Uuid| {
+        let node = node.clone();
+        async move {
+            matches!(
+                ensure_tenant_keys(&node, kiseki_common::ids::OrgId(t)).await,
+                Err(kiseki_keymanager::error::KeyManagerError::TenantShredded)
+            )
+        }
+    };
+
+    let mut alice = tenant_store_client(&ca, port, admin_cert(&ca, "alice")).await;
+    let mut bob = tenant_store_client(&ca, port, admin_cert(&ca, "bob")).await;
+    let mut ten_a = tenant_store_client(&ca, port, tenant_cert(&ca, t_a)).await;
+    let mut ten_b = tenant_store_client(&ca, port, tenant_cert(&ca, t_b)).await;
+    let mut ten_c = tenant_store_client(&ca, port, tenant_cert(&ca, t_c)).await;
+    let mut ten_d = tenant_store_client(&ca, port, tenant_cert(&ca, t_d)).await;
+    let mut fabric =
+        tenant_store_client(&ca, port, role_cert(&ca, "node-1", Some(ROLE_FABRIC))).await;
+
+    // ShredTenantKeys: only the tenant itself.
+    for (who, cl) in [
+        ("a storage node", &mut fabric),
+        ("a cluster admin", &mut alice),
+        ("another tenant", &mut ten_b),
+    ] {
+        let err = cl.shred_tenant_keys(keys_req(t_a)).await.unwrap_err();
+        assert_eq!(
+            err.code(),
+            Code::PermissionDenied,
+            "{who} shredded tenant a"
+        );
+    }
+    assert!(!gone(t_a).await);
+    ten_d.shred_tenant_keys(keys_req(t_d)).await.unwrap();
+    assert!(gone(t_d).await, "the tenant could not shred itself");
+
+    // Break-glass steps refuse the wrong certificates and a blank reason.
+    for cl in [&mut fabric, &mut ten_a] {
+        let err = cl
+            .propose_tenant_shred(propose(t_a, "x"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+    }
+    let err = alice
+        .propose_tenant_shred(propose(t_a, "  "))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.code(),
+        Code::InvalidArgument,
+        "a blank reason was accepted"
+    );
+
+    // Unanswered: a second admin and the window, then a force override.
+    let proposal = alice
+        .propose_tenant_shred(propose(t_a, "court order 17"))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(proposal.window_seconds, WINDOW_SECS);
+    let id = proposal.request_id;
+    refused(
+        alice.execute_tenant_shred(rf(id)).await,
+        "ran without approval",
+    );
+    refused(
+        alice.approve_tenant_shred(rf(id)).await,
+        "the proposer approved",
+    );
+    refused(
+        ten_b.respond_tenant_shred(respond(id, true)).await,
+        "another tenant acknowledged",
+    );
+    let err = fabric.approve_tenant_shred(rf(id)).await.unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied);
+    bob.approve_tenant_shred(rf(id)).await.unwrap();
+    refused(
+        bob.execute_tenant_shred(rf(id)).await,
+        "ran inside the window",
+    );
+    assert!(!gone(t_a).await);
+    tokio::time::sleep(Duration::from_millis(WINDOW_SECS * 1000 + 300)).await;
+    let ran = bob.execute_tenant_shred(rf(id)).await.unwrap().into_inner();
+    assert!(!ran.acknowledged, "an unanswered shred is a force override");
+    assert!(gone(t_a).await, "tenant a was not shredded");
+
+    // An objection is final, even approved and past the window.
+    let id = alice
+        .propose_tenant_shred(propose(t_b, "suspected compromise"))
+        .await
+        .unwrap()
+        .into_inner()
+        .request_id;
+    ten_b
+        .respond_tenant_shred(respond(id, false))
+        .await
+        .unwrap();
+    refused(
+        ten_b.respond_tenant_shred(respond(id, true)).await,
+        "an objection was turned into an acknowledgement",
+    );
+    bob.approve_tenant_shred(rf(id))
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    tokio::time::sleep(Duration::from_millis(WINDOW_SECS * 1000 + 300)).await;
+    refused(
+        alice.execute_tenant_shred(rf(id)).await,
+        "ran over an objection",
+    );
+    assert!(!gone(t_b).await, "tenant b was shredded over its objection");
+
+    // Acknowledged: runs at once, no second admin.
+    let id = alice
+        .propose_tenant_shred(propose(t_c, "offboarding"))
+        .await
+        .unwrap()
+        .into_inner()
+        .request_id;
+    ten_c.respond_tenant_shred(respond(id, true)).await.unwrap();
+    let ran = alice
+        .execute_tenant_shred(rf(id))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(ran.acknowledged);
+    assert!(gone(t_c).await, "tenant c was not shredded");
+}

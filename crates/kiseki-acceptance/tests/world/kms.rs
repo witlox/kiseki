@@ -9,6 +9,10 @@ pub struct KmsState {
     pub circuit_open: bool,
     pub concurrent_count: u32,
     pub providers: HashMap<String, Arc<dyn kiseki_keymanager::TenantKmsProvider>>,
+    /// D26a: the scenario's own keyserver and its break-glass request.
+    pub break_glass_keyserver: Option<Arc<crate::steps::keyserver_fixture::KeyserverFixture>>,
+    pub break_glass_window_secs: u64,
+    pub break_glass_request: Option<u64>,
 }
 
 impl KmsState {
@@ -31,6 +35,9 @@ impl KmsState {
             circuit_open: false,
             concurrent_count: 0,
             providers,
+            break_glass_keyserver: None,
+            break_glass_window_secs: 0,
+            break_glass_request: None,
         }
     }
 }

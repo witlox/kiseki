@@ -91,9 +91,9 @@ fn to_status(e: &KeyManagerError) -> Status {
         KeyManagerError::RotationInProgress => Status::already_exists(e.to_string()),
         // A shredded tenant is gone for good: FAILED_PRECONDITION, not
         // NOT_FOUND, so a caller cannot mistake it for one not yet created.
-        KeyManagerError::Misconfigured(_) | KeyManagerError::TenantShredded => {
-            Status::failed_precondition(e.to_string())
-        }
+        KeyManagerError::Misconfigured(_)
+        | KeyManagerError::TenantShredded
+        | KeyManagerError::ShredRefused(_) => Status::failed_precondition(e.to_string()),
     }
 }
 
