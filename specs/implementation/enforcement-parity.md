@@ -8668,3 +8668,31 @@ check passed.
       effect, followed by an outcome record, meet route (a)?
     - None of these is a rule-8 conflict: each has a precedence answer or
       is a spec gap.
+- **D29a-i, step 1 — audit snapshots are persisted (2026-12-19):**
+  - #372's snapshot-file helpers moved from a private copy in
+    `kiseki-log` into `kiseki_raft::snapshot_file`. The log shards and
+    the audit group now share one implementation, and the file layout is
+    unchanged.
+  - `AuditStateMachine::with_snapshot_path` persists every built or
+    installed snapshot before returning. An empty machine (a restart)
+    offers the persisted snapshot back. `OpenRaftAuditStore` sets the
+    path whenever it has a data dir.
+  - Tests:
+    - `a_built_audit_snapshot_survives_a_restart` (state machine);
+    - `events_behind_a_purged_snapshot_survive_a_restart` (a real
+      single-node Raft: append, snapshot, purge, shut down, reopen,
+      expect the events).
+  - Mutant `D29a-i.patch` (path not set) is killed by the second test.
+  - **Not yet:** nothing in production builds the audit group. Still to
+    do in D29a-i: multiplexed registration, follower forwarding, the
+    `ReplicatedAudit` adapter, the runtime swap, and the 3-node
+    kill-and-read scenario. No lemma verdict moves at this step.
+- **D29a-iii, decided by default (2026-12-19; no ADR settles it):**
+  - A follower forwards an audit append to the leader through a new
+    `Append` RPC on the fabric port.
+  - Only callers with fabric-role certificates are accepted, the same
+    gate as `ClusterChunkService`. Only the leader serves it.
+  - Any caller of this RPC can write audit records, so the adversary
+    reviews it before merge.
+  - The alternative, a follower retrying its own `client_write`, never
+    succeeds on a follower.

@@ -34,6 +34,7 @@ prometheus = { workspace = true }
 fjall = "3.1"
 parking_lot = { workspace = true }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = { workspace = true }
 postcard = { workspace = true }
 tokio = { workspace = true }

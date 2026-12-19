@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-audit/src/raft/openraft_store.rs b/crates/kiseki-audit/src/raft/openraft_store.rs
+--- a/crates/kiseki-audit/src/raft/openraft_store.rs
++++ b/crates/kiseki-audit/src/raft/openraft_store.rs
+@@ -62,7 +62,8 @@
+         if let Some(dir) = data_dir {
+             let raft_dir = dir.join("raft");
+             std::fs::create_dir_all(&raft_dir).map_err(|_| AuditError::Unavailable)?;
+-            state_machine = state_machine.with_snapshot_path(raft_dir.join("audit.snapshot"));
++            // MUTANT (D29a-i): snapshots are not persisted.
++            let _ = raft_dir;
+         }
+ 
+         let members: BTreeMap<u64, KisekiNode> = if peers.len() > 1 {

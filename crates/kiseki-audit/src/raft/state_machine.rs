@@ -198,11 +198,25 @@ fn event_type_from_str(s: &str) -> AuditEventType {
 #[derive(Clone)]
 pub struct AuditStateMachine {
     inner: Arc<tokio::sync::Mutex<AuditSmInner>>,
+    /// Where the latest snapshot is persisted (D29a-i, as #372 for the log
+    /// shards). `None` for an in-memory group.
+    snapshot_path: Option<Arc<std::path::PathBuf>>,
 }
 
 impl AuditStateMachine {
     pub(crate) fn new(inner: Arc<tokio::sync::Mutex<AuditSmInner>>) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            snapshot_path: None,
+        }
+    }
+
+    /// Persist every built or installed snapshot at `path`, and offer it
+    /// back after a restart. Without this, openraft's purge behind a
+    /// snapshot drops audit events on restart, which breaks I-A1.
+    pub(crate) fn with_snapshot_path(mut self, path: std::path::PathBuf) -> Self {
+        self.snapshot_path = Some(Arc::new(path));
+        self
     }
 }
 
@@ -226,6 +240,11 @@ impl RaftSnapshotBuilder<C> for AuditStateMachine {
             last_membership: inner.last_membership.clone(),
             snapshot_id,
         };
+        // On disk before openraft may purge the log behind it. A failed
+        // write fails the build, so nothing is purged.
+        if let Some(ref path) = self.snapshot_path {
+            kiseki_raft::snapshot_file::persist_snapshot::<C>(path, &meta, &data)?;
+        }
         Ok(Snapshot {
             meta,
             snapshot: Cursor::new(data),
@@ -282,6 +301,11 @@ impl RaftStateMachine<C> for AuditStateMachine {
         let data = snapshot.into_inner();
         let snap: AuditSnapshot = serde_json::from_slice(&data)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        // openraft purges the log up to an installed snapshot, so it must be
+        // durable before the install is acknowledged.
+        if let Some(ref path) = self.snapshot_path {
+            kiseki_raft::snapshot_file::persist_snapshot::<C>(path, meta, &data)?;
+        }
         let mut inner = self.inner.lock().await;
         inner.event_count = snap.event_count;
         inner.shards = snap.shards;
@@ -293,7 +317,17 @@ impl RaftStateMachine<C> for AuditStateMachine {
     async fn get_current_snapshot(&mut self) -> Result<Option<SnapshotOf<C>>, io::Error> {
         let inner = self.inner.lock().await;
         let Some(ref last) = inner.last_applied_log else {
-            return Ok(None);
+            // An empty machine is a restart. openraft asks for the current
+            // snapshot to restore from before re-applying the retained log.
+            let Some(ref path) = self.snapshot_path else {
+                return Ok(None);
+            };
+            return Ok(kiseki_raft::snapshot_file::load_snapshot::<C>(path)?.map(
+                |(meta, data)| Snapshot {
+                    meta,
+                    snapshot: Cursor::new(data),
+                },
+            ));
         };
         let snap = AuditSnapshot {
             event_count: inner.event_count,
@@ -398,5 +432,45 @@ mod snapshot_tests {
             let s = RaftAuditStore::event_type_to_str_pub(t);
             assert_eq!(&event_type_from_str(s), t, "{s} decodes to another type");
         }
+    }
+
+    /// D29a-i: a built snapshot is on disk before the builder returns, and
+    /// an empty machine (a restart) offers it back, so the events behind a
+    /// purge survive (I-A1).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_built_audit_snapshot_survives_a_restart() {
+        let base = std::env::var_os("TMPDIR").map_or_else(std::env::temp_dir, Into::into);
+        let dir = tempfile::tempdir_in(base).unwrap();
+        let path = dir.path().join("audit.snapshot");
+        let mut a = AuditSmInner::new();
+        a.apply_command(&AuditCommand::AppendEvent {
+            tenant_id: Some([7u8; 16]),
+            event_type: "NativeLease".into(),
+            actor: "spiffe://kiseki/tenant/t".into(),
+            description: "AcquireLease granted".into(),
+        });
+        a.last_applied_log = Some(openraft::LogId::new(
+            <openraft::alias::CommittedLeaderIdOf<C> as openraft::vote::RaftLeaderId>::new(1, 1),
+            1,
+        ));
+        let mut sm_a = AuditStateMachine::new(Arc::new(tokio::sync::Mutex::new(a)))
+            .with_snapshot_path(path.clone());
+        let built = sm_a.build_snapshot().await.expect("build_snapshot");
+        assert!(path.exists(), "persisted before the builder returns");
+
+        let restarted_inner = Arc::new(tokio::sync::Mutex::new(AuditSmInner::new()));
+        let mut restarted =
+            AuditStateMachine::new(Arc::clone(&restarted_inner)).with_snapshot_path(path);
+        let offered = restarted
+            .get_current_snapshot()
+            .await
+            .unwrap()
+            .expect("the persisted snapshot");
+        assert_eq!(offered.meta.last_log_id, built.meta.last_log_id);
+        restarted
+            .install_snapshot(&offered.meta, offered.snapshot)
+            .await
+            .expect("install");
+        assert_eq!(restarted_inner.lock().await.event_count, 1);
     }
 }

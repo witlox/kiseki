@@ -239,60 +239,18 @@ fn decode_snapshot(
     Ok((snap, Some(topology), chunks))
 }
 
-/// Magic at the head of a persisted shard snapshot file (#372).
-const SNAPSHOT_FILE_MAGIC: &[u8; 8] = b"KSKSNAP1";
-
-/// Write `(meta, data)` to `path` durably: a temporary file, `fsync`, rename
-/// over `path`, `fsync` of the directory. openraft purges the log behind a
-/// snapshot once the builder returns it, so the image must be on disk first
-/// (#372). Layout: magic, meta length (u32 LE), meta as JSON, image.
+/// #372's durable snapshot file, shared with the audit group (D29a-i).
 fn persist_snapshot(
     path: &std::path::Path,
     meta: &SnapshotMetaOf<C>,
     data: &[u8],
 ) -> io::Result<()> {
-    use std::io::Write as _;
-    let meta_json = serde_json::to_vec(meta).map_err(io::Error::other)?;
-    let meta_len = u32::try_from(meta_json.len()).map_err(io::Error::other)?;
-    let tmp = path.with_extension("snapshot.tmp");
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(SNAPSHOT_FILE_MAGIC)?;
-        f.write_all(&meta_len.to_le_bytes())?;
-        f.write_all(&meta_json)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)?;
-    if let Some(dir) = path.parent() {
-        std::fs::File::open(dir)?.sync_all()?;
-    }
-    Ok(())
+    kiseki_raft::snapshot_file::persist_snapshot::<C>(path, meta, data)
 }
 
 /// Read a snapshot written by [`persist_snapshot`]. `Ok(None)` when none.
 fn load_snapshot(path: &std::path::Path) -> io::Result<Option<(SnapshotMetaOf<C>, Vec<u8>)>> {
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let bad = |m: &str| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{}: {m}", path.display()),
-        )
-    };
-    if bytes.len() < 12 || &bytes[..8] != SNAPSHOT_FILE_MAGIC {
-        return Err(bad("not a shard snapshot"));
-    }
-    let meta_len = u32::from_le_bytes(bytes[8..12].try_into().map_err(|_| bad("short header"))?);
-    let meta_end = 12usize
-        .checked_add(usize::try_from(meta_len).map_err(|_| bad("meta length"))?)
-        .filter(|e| *e <= bytes.len())
-        .ok_or_else(|| bad("truncated meta"))?;
-    let meta = serde_json::from_slice(&bytes[12..meta_end]).map_err(|e| bad(&e.to_string()))?;
-    Ok(Some((meta, bytes[meta_end..].to_vec())))
+    kiseki_raft::snapshot_file::load_snapshot::<C>(path)
 }
 
 /// One entry in the recent-incorporated window. Serializable so it survives

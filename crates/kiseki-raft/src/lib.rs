@@ -31,6 +31,7 @@ pub mod mem_transport;
 pub mod membership;
 pub mod network;
 pub mod node;
+pub mod snapshot_file;
 
 pub use config::KisekiRaftConfig;
 pub use log_store::MemLogStore;
