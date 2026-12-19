@@ -285,9 +285,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = open_db(&dir.path().join("db"));
         let max_batch = 4;
-        // 100 ms window — long enough that ANY measured run must be
-        // driven by the batch cap, not the timer.
-        let c = FsyncCoalescer::new(db, 100_000, max_batch);
+        // A 10 s window: a drain well inside it can only have been the
+        // batch cap's. Until 2026-12-19 the window was 100 ms and the bound
+        // 50 ms, so a loaded host's fsync alone could fail it.
+        let c = FsyncCoalescer::new(db, 10_000_000, max_batch);
         let start = std::time::Instant::now();
         let mut joinset = Vec::new();
         for _ in 0..max_batch {
@@ -297,13 +298,12 @@ mod tests {
         for h in joinset {
             h.await.expect("join").expect("fsync");
         }
-        // The timer would have been 100 ms; the batch cap should
-        // have driven the drain within ~5 ms tops (fsync time +
-        // task scheduling).
+        // The timer would fire at 10 s; half that leaves room for any
+        // fsync and scheduling, and still tells the two paths apart.
         let elapsed = start.elapsed();
         assert!(
-            elapsed < Duration::from_millis(50),
-            "batch-cap drain too slow: {elapsed:?} (expected < 50 ms)"
+            elapsed < Duration::from_secs(5),
+            "batch-cap drain took {elapsed:?}: the timer, not the cap, drained it"
         );
     }
 

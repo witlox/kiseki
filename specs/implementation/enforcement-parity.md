@@ -8036,3 +8036,27 @@ passed.
     records the I-N6 Evicted event itself and then exits. Whether that
     record survives depends on audit replication, which is not checked
     here.
+
+**Merged (2026-12-19):** PR #409 (D28k exit). Every required check
+passed.
+
+### Tier 1 timing flakes (2026-12-19)
+
+- **`kiseki-raft` `batch_cap_triggers_immediate_drain`, fixed.**
+  - Before: a 100 ms timer window and a 50 ms bound, so a slow fsync
+    alone could fail the test.
+  - Now: the window is 10 s and the bound 5 s. Only the batch cap can
+    drain inside that.
+  - Mutant: a cap of 400 lets the timer drain at 10.03 s, and the test
+    fails. Still killed.
+- **`kiseki-raft` `durability_barrier_dominates_the_cost_of_an_append`,
+  moved to the slow tier** (`#[ignore = "slow: …"]`). It measures an
+  fsync-to-buffered ratio on the host, and failed #400's Tier 1 at 7.4x
+  against its 10x bound. Tier 2 still runs it.
+- **`kiseki-keymanager` `keyserver_binary` mTLS wait, widened** from 20 s
+  to 60 s. `three_keyservers_share_one_raft_port_for_both_groups` timed
+  out once under the full `make` load and passes alone in 0.9 s.
+- Still open: kiseki-composition's
+  `gateway_put_serializes_on_the_journal_mutex` (already in the slow
+  tier, failed #402's Tier 2 once) and kiseki-log's
+  `membership_add_refused_once_delta_log_pruned`.
