@@ -159,6 +159,27 @@ async fn try_once(source: &MasterKeySource) -> Result<Option<MasterKeyRing>, Str
     }
 }
 
+/// D26c-iii (I-O10): the fixed, public development master key
+/// (`KISEKI_DEV_INSECURE_MASTER_KEY=1`) is refused under the production
+/// profile. Every tenant's data sealed under it is readable by anyone.
+///
+/// # Errors
+/// `DevInsecure` under production.
+pub fn dev_key_verdict(
+    source: &MasterKeySource,
+    profile: kiseki_common::profile::Profile,
+) -> Result<(), String> {
+    if matches!(source, MasterKeySource::DevInsecure) && profile.is_production() {
+        return Err(
+            "KISEKI_DEV_INSECURE_MASTER_KEY=1 selects a fixed, public key: refused \
+                    under the production profile (set KISEKI_PROFILE=dev|test, or configure \
+                    KISEKI_KEYSERVER_ADDRS) (D26c-iii)"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// D26c-ii: whether a node of profile `own` may use a key group that
 /// reported `reported`. An empty report (a keyserver that predates the
 /// field) is accepted.
@@ -372,6 +393,18 @@ pub fn ephemeral_boot_key() -> SystemMasterKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D26c-iii: production refuses the development key; dev and test run it.
+    #[test]
+    fn production_refuses_the_development_key() {
+        use kiseki_common::profile::Profile;
+        let dev = MasterKeySource::DevInsecure;
+        assert!(dev_key_verdict(&dev, Profile::Production).is_err());
+        assert!(dev_key_verdict(&dev, Profile::Test).is_ok());
+        assert!(dev_key_verdict(&dev, Profile::Dev).is_ok());
+        let none = MasterKeySource::Unconfigured("x".into());
+        assert!(dev_key_verdict(&none, Profile::Production).is_ok());
+    }
 
     /// D26c-ii: a node runs only against a key group of its own profile;
     /// a keyserver that reports none is accepted.

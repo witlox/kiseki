@@ -33,6 +33,18 @@ prune it.
    reconstruct it.
 7. **Report what happened, not what should have.** Name the checks that ran,
    the ones that did not, and the work left undone.
+8. **Every programme step runs the same loop, unprompted.**
+   - Pick the next item from `enforcement-parity.md`.
+   - Ask which lemma and which Lean unit or bridge it touches.
+   - Use the role the item needs:
+     - analyst for a spec gap;
+     - architect for an interface or layer question;
+     - adversary review before merge on anything security- or
+       proof-adjacent.
+   - Build with a failing test first and a mutant.
+   - Run `make`, plus `make verify-lean` if a kernel or bridge moved.
+   - Re-run `lemma-obligations`, and record the result in the same turn.
+   - Then take the next item. A finished PR is not a stopping point.
 
 Role definitions in `.claude/roles/`. Read the relevant role file when
 activating a mode. These are behavioral constraints.

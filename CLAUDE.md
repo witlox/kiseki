@@ -2,7 +2,7 @@
 
 Distributed storage system for HPC/AI workloads. 22 production Rust
 crates (+ 2 test-only crates: `kiseki-acceptance`, `kiseki-profile`),
-52 ADRs (51 Accepted, 0 Proposed, 1 Rejected — ADR-046; the last eight Proposed ADRs were settled against `specs/theorem.md` 2026-12-15, all accepted, five after amendment), 218
+52 ADRs (51 Accepted, 0 Proposed, 1 Rejected — ADR-046; the last eight Proposed ADRs were settled against `specs/theorem.md` 2026-12-15, all accepted, five after amendment), 221
 invariants across 22 families (four added by `theorem.md` G34 and three by G39, Phase 23e, 2026-12-15; other counts 2026-12-13).
 
 Formal verification (`verification/`, `make verify-lean`) has three parts.
@@ -55,14 +55,14 @@ verification/invariant-attribution.py --coverage` computes both and
 excludes `verification/theorem/` by rule: a lemma hypothesis that names an
 ID assumes the invariant, it does not prove it.
 
-- **155 of 218 invariants are claimed** by a README row that the
+- **155 of 221 invariants are claimed** by a README row that the
   attribution gate checks.
-- **183 of 218 are named** by some `.lean` file (2026-12-18). This includes docstring
+- **183 of 221 are named** by some `.lean` file (2026-12-18). This includes docstring
   mentions whose claims the review dropped.
 
 Before the bridge review the figures were 201 claimed and 202 of 211 named.
 The drop is the review working: retired modules, plus claims no theorem
-supported. It is not lost proof. The 63 unclaimed IDs are:
+supported. It is not lost proof. The 66 unclaimed IDs are:
 
 - 9 deliberately not mechanized: `I-Auth2`, `I-FUSE-5`, `I-FUSE-6`,
   `I-K11`, `I-K13`, `I-NG27`, `I-O3`, `I-O4`, `I-O7`.
@@ -70,6 +70,9 @@ supported. It is not lost proof. The 63 unclaimed IDs are:
   the reason per ID.
 - The 4 G34 invariants, which are named only as lemma hypotheses.
 - `I-K21` (Phase 23e, G39a), named only as a lemma hypothesis.
+- `I-O10`, `I-Auth6` and `I-K22`, added 2026-12-19 for the owner's D26
+  decisions. They are Π obligations with no Lean model yet; their code
+  landed first, in PRs #418–#420.
 - 49 dropped by the review: 42 in Phase 23b, plus `I-X1`, `I-K3`,
   `I-WA4` and `I-CC2` in Phase 23c, less `I-L1` and `I-L2`, which
   `DecoupledAckRaft` now supports (Phase 23f), plus `I-V1`, `I-V3`,
@@ -253,10 +256,10 @@ Diamond workflow via `.claude/CLAUDE.md`. Role definitions in `.claude/roles/`.
 3. `specs/theorem.md` — the one theorem everything else serves:
    definitions, axioms (the failure model), seven safety clauses plus
    progress, and a lemma index giving every invariant exactly one role
-   (45 safety lemmas, 23 progress, 9 corollaries, 75 refinements, 66 policy
+   (45 safety lemmas, 23 progress, 9 corollaries, 75 refinements, 69 policy
    obligations). Read it before the invariants; an invariant that
    contradicts a clause is wrong. The safety clauses (T)–(A), (N) included, are mechanized and derived from the lemmas; (P) is stated, not proved.
-4. `specs/invariants.md` — 218 invariants across 22 families (the lemmas)
+4. `specs/invariants.md` — 221 invariants across 22 families (the lemmas)
 5. `specs/architecture/module-graph.md` — crate/package structure
 6. `specs/architecture/api-contracts.md` — per-context interfaces
 7. `specs/architecture/enforcement-map.md` — invariant → *intended* code

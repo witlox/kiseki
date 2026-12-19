@@ -25,8 +25,8 @@ This directory contains Kiseki's machine-checked formal verification suite combi
 
 **Coverage, re-measured 2026-12-15 after Phase 23c.** `python3 verification/invariant-attribution.py --coverage` gives two figures:
 
-- **155 of the 218 invariants are claimed** by a row of the tables below, and the attribution gate checks each claim.
-- **183 of 218 are named** (2026-12-18) by some `.lean` file outside `verification/theorem/`. This figure counts docstring mentions too.
+- **155 of the 221 invariants are claimed** by a row of the tables below, and the attribution gate checks each claim.
+- **183 of 221 are named** (2026-12-18) by some `.lean` file outside `verification/theorem/`. This figure counts docstring mentions too.
 
 Lemma hypotheses in `verification/theorem/` are excluded by rule, because naming an ID there assumes the invariant.
 

@@ -726,7 +726,7 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   # control-plane leader aborts before the multi-step drain can finish, so
   # node-2 is never evicted. Replacements already made are kept, not
   # rolled back (§4), so a shard may hold 4 voters but never fewer than 3.
-  @integration @multi-node @shard-mgmt
+  @integration @multi-node @shard-mgmt @lemma:I-N6
   Scenario: A drain past its bound is aborted, not completed (ADR-035)
     Given a 7-node kiseki cluster of its own whose drains time out at once
     And a 6-shard namespace "drt" with leaders distributed across the cluster

@@ -115,6 +115,7 @@ found when the theorem was stated are recorded in its §7.
 | I-K9 | Staleness bounds: compliance tags set a non-overridable floor (minimum strictness). View descriptors set preference within that floor. Effective bound = max(view_preference, compliance_floor). | Confirmed |
 | I-K10 | Chunk ID derivation: HMAC(plaintext, tenant_key) by default (cross-tenant dedup impossible, zero co-occurrence leak). hash(plaintext) only for tenants that opt in to cross-tenant dedup (cross-tenant dedup active, co-occurrence observable per `A-K4`). Amended 2026-12-15 (`theorem.md` §7 G37): the default was hash(plaintext); owner decision. | Confirmed |
 | I-K21 | System key material is held to the quorum standard of the truth: every system master key epoch that any retained object still needs (I-K6) is durable on a quorum of the system key manager's Raft group (I-K12), and after any failure the failure model permits it can be restored to full redundancy. Losing an epoch loses every object sealed under it, so this is a durability rule, not an availability one (`theorem.md` (D), G16). | Confirmed |
+| I-K22 | A tenant's keys are destroyed through one of two paths only. (a) The tenant's own admin (I-Auth6) shreds them. (b) Break-glass (D26a): a cluster admin proposes with a non-blank reason, and the shred runs once the tenant admin acknowledges, or once a second, different cluster admin has approved and the objection window has passed since the proposal (24 h under the production profile, I-O10). A tenant objection ends the request; a tenant workload, a storage node or another tenant can neither shred nor answer. Before either path destroys a key, ADR-010 §3 applies: with no active hold and a retention-implying compliance tag, the shred needs an explicit, audited override (not built: D26a-i, D26a-vi). Steps are recorded as `kiseki_audit` events; their entry into the audit log 𝒜 is owed (D29c). Owner decisions 2026-12-19; role Π, see `theorem-gaps.md` G42a. | Confirmed |
 
 ---
 
@@ -195,6 +196,7 @@ found when the theorem was stated are recorded in its §7.
 | I-Auth3 | SPIFFE/SPIRE available as alternative to raw mTLS. A SPIFFE ID identifies the tenant by the canonical pattern of I-NG21 (`spiffe://kiseki/tenant/<org_id>`); projects and workloads below the tenant are not encoded in it. | Confirmed |
 | I-Auth4 | Cluster admin authenticates via IAM in Control Plane on management/control network (separate from data fabric). | Confirmed |
 | I-Auth5 | Every client-edge request is attributed to exactly one tenant, from its authenticated credential: the canonical SAN of the client's mTLS certificate (native gateway, I-NG21; NFS-over-TLS with `xprtsec=mtls`, I-PN7) or the SigV4 access key (S3, ADR-023), each of which maps to exactly one tenant. A request whose credential maps to no tenant, or to more than one, is rejected. Kerberos is not a credential of the specification. | Confirmed |
+| I-Auth6 | A tenant has two kinds of credential. Both carry the tenant's one canonical SAN (I-Auth3). A **tenant admin** credential also carries `OU=tenant-admin`. It makes the tenant's control-plane calls, including I-T4's access approvals, and may shred or answer a break-glass shred (I-K22). A **workload** credential lacks that OU and has data access only. The theorem treats a tenant as one principal (D10), so the distinction is policy inside it; see `theorem-gaps.md` G42b. Owner decision 2026-12-19 (D26a-ii). | Confirmed |
 
 ---
 
@@ -229,6 +231,7 @@ found when the theorem was stated are recorded in its §7.
 | I-K15 | Crypto-shred cache TTL configurable per tenant within [5s, 300s], default 60s. Minimum 5s is hard engineering limit. | Confirmed |
 | I-O8 | Writable shared mmap returns ENOTSUP with clear error message. Read-only mmap supported. | Confirmed |
 | I-O9 | Client resilience via multi-endpoint resolution (DNS round-robin, seed list, multiple A records). Node failure → client reconnects to another node. | Confirmed |
+| I-O10 | A cluster runs one deployment profile: `production`, `test` or `dev`. An unset profile is `production`. The control plane and the key group each record a profile once; a storage node or keyserver stops when it sees a recorded profile other than its own. Under `production`, key memory that cannot be locked stops the process (D26c-i), a break-glass window under 24 h stops the keyserver (D26a-iv), and the fixed development master key is refused (D26c-iii). Owner decisions 2026-12-19; see `theorem-gaps.md` G42c for what this does not yet guarantee. | Confirmed |
 
 ---
 
