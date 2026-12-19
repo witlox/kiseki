@@ -155,14 +155,47 @@ impl ServerImpl {
         self
     }
 
-    /// I-NG23: one `NativeLease` record on the tenant's shard, attributed
-    /// to the canonical SAN principal. The timestamp is filled by
-    /// `AuditOps::append`.
-    fn audit_lease(&self, tenant: OrgId, principal: &str, description: String) {
+    /// The same server with no audit store, sharing its lease table.
+    #[cfg(test)]
+    fn with_audit_cleared(mut self) -> Self {
+        self.audit = None;
+        self
+    }
+
+    /// I-NG23: commit a `NativeLease` record on the tenant's shard,
+    /// attributed to the canonical SAN principal; the store fills the
+    /// timestamp. Route (a) (`theorem.md` §4 (A); D29d(d)):
+    /// The request record goes through here *before* the lease table
+    /// changes, and the handler fails `UNAVAILABLE` on `Err`.
+    async fn audit_lease(
+        &self,
+        tenant: OrgId,
+        principal: &str,
+        description: String,
+    ) -> Result<(), Status> {
         let Some(audit) = self.audit.as_ref() else {
-            return;
+            return Ok(());
         };
-        audit.append(kiseki_audit::event::AuditEvent {
+        audit
+            .append_committed(Self::lease_event(tenant, principal, description))
+            .await
+            .map_err(|e| Status::unavailable(format!("audit log: {e}; lease not changed")))
+    }
+
+    /// The outcome record after the lease table changed. A failure is
+    /// logged, not returned: the change has happened.
+    async fn audit_lease_outcome(&self, tenant: OrgId, principal: &str, description: String) {
+        if let Err(e) = self.audit_lease(tenant, principal, description).await {
+            tracing::warn!(error = %e, "audit: lease outcome record failed");
+        }
+    }
+
+    fn lease_event(
+        tenant: OrgId,
+        principal: &str,
+        description: String,
+    ) -> kiseki_audit::event::AuditEvent {
+        kiseki_audit::event::AuditEvent {
             sequence: kiseki_common::ids::SequenceNumber(0),
             timestamp: kiseki_common::time::DeltaTimestamp {
                 hlc: kiseki_common::time::HybridLogicalClock {
@@ -180,7 +213,7 @@ impl ServerImpl {
             tenant_id: Some(tenant),
             actor: principal.to_owned(),
             description,
-        });
+        }
     }
 
     /// ADR-042 §4 — flip the proxy fallback on/off. Runtime calls this
@@ -1027,6 +1060,15 @@ impl ServerImpl {
         let lease_id_seed: [u8; 16] = uuid::Uuid::new_v4().into_bytes();
         let lease_holder_principal = lease_holder_principal_for(principal, &tenant);
         let actor = lease_holder_principal.clone();
+        self.audit_lease(
+            tenant,
+            &actor,
+            format!(
+                "AcquireLease requested: namespace {} inode {} ttl {ttl_ms} ms",
+                ns.0, req.inode
+            ),
+        )
+        .await?;
         let outcome = self.lease_store.acquire(
             tenant,
             ns,
@@ -1038,7 +1080,7 @@ impl ServerImpl {
         );
         let resp = match outcome {
             AcquireOutcome::Granted(g) => {
-                self.audit_lease(
+                self.audit_lease_outcome(
                     tenant,
                     &actor,
                     format!(
@@ -1049,7 +1091,8 @@ impl ServerImpl {
                         g.fencing_token,
                         g.ttl_ms
                     ),
-                );
+                )
+                .await;
                 np::AcquireLeaseResponse {
                     outcome: Some(np::acquire_lease_response::Outcome::Grant(np::LeaseGrant {
                         lease_id: g.lease_id.to_vec(),
@@ -1062,21 +1105,40 @@ impl ServerImpl {
             AcquireOutcome::Held {
                 holder_principal,
                 ttl_remaining_ms,
-            } => np::AcquireLeaseResponse {
-                outcome: Some(np::acquire_lease_response::Outcome::Held(np::LeaseHeld {
-                    holder_principal,
-                    ttl_remaining_ms,
-                })),
-            },
+            } => {
+                self.audit_lease_outcome(
+                    tenant,
+                    &actor,
+                    format!(
+                        "AcquireLease refused: inode {} held, {ttl_remaining_ms} ms remaining",
+                        req.inode
+                    ),
+                )
+                .await;
+                np::AcquireLeaseResponse {
+                    outcome: Some(np::acquire_lease_response::Outcome::Held(np::LeaseHeld {
+                        holder_principal,
+                        ttl_remaining_ms,
+                    })),
+                }
+            }
             AcquireOutcome::Draining {
                 quiesce_window_remaining_ms,
-            } => np::AcquireLeaseResponse {
-                outcome: Some(np::acquire_lease_response::Outcome::Draining(
-                    np::NodeDraining {
-                        quiesce_window_remaining_ms,
-                    },
-                )),
-            },
+            } => {
+                self.audit_lease_outcome(
+                    tenant,
+                    &actor,
+                    format!("AcquireLease refused: inode {} node draining", req.inode),
+                )
+                .await;
+                np::AcquireLeaseResponse {
+                    outcome: Some(np::acquire_lease_response::Outcome::Draining(
+                        np::NodeDraining {
+                            quiesce_window_remaining_ms,
+                        },
+                    )),
+                }
+            }
         };
         Ok(resp)
     }
@@ -1159,23 +1221,30 @@ impl ServerImpl {
         }
         let mut lid = [0u8; 16];
         lid.copy_from_slice(&req.lease_id);
-        match self.lease_store.release(lid, &lease_holder_principal) {
-            ReleaseOutcome::Released => {
-                self.audit_lease(
-                    tenant,
-                    &lease_holder_principal,
-                    format!(
-                        "ReleaseLease released: lease {}",
-                        uuid::Uuid::from_bytes(lid)
-                    ),
-                );
-                Ok(np::ReleaseLeaseResponse {})
-            }
-            ReleaseOutcome::NotFound => Err(Status::not_found("lease_id not found")),
-            ReleaseOutcome::NotHolder => {
-                Err(Status::permission_denied("release_lease: not the holder"))
-            }
-        }
+        let lease = uuid::Uuid::from_bytes(lid);
+        self.audit_lease(
+            tenant,
+            &lease_holder_principal,
+            format!("ReleaseLease requested: lease {lease}"),
+        )
+        .await?;
+        let (outcome, result) = match self.lease_store.release(lid, &lease_holder_principal) {
+            ReleaseOutcome::Released => (
+                format!("ReleaseLease released: lease {lease}"),
+                Ok(np::ReleaseLeaseResponse {}),
+            ),
+            ReleaseOutcome::NotFound => (
+                format!("ReleaseLease refused: lease {lease} not found"),
+                Err(Status::not_found("lease_id not found")),
+            ),
+            ReleaseOutcome::NotHolder => (
+                format!("ReleaseLease refused: lease {lease} not held by the caller"),
+                Err(Status::permission_denied("release_lease: not the holder")),
+            ),
+        };
+        self.audit_lease_outcome(tenant, &lease_holder_principal, outcome)
+            .await;
+        result
     }
 
     // ----- DEK fetch -----
@@ -1685,11 +1754,93 @@ mod tests {
         });
         let lease = uuid::Uuid::from_slice(&g.lease_id).unwrap();
         let lines: Vec<&str> = events.iter().map(|e| e.description.as_str()).collect();
-        assert_eq!(lines.len(), 2, "one grant, one release: {lines:?}");
-        assert!(
-            lines[0].starts_with("AcquireLease granted") && lines[0].contains(&lease.to_string())
+        assert_eq!(
+            lines.len(),
+            8,
+            "a request and an outcome per call: {lines:?}"
         );
-        assert_eq!(lines[1], format!("ReleaseLease released: lease {lease}"));
+        assert!(lines[0].starts_with("AcquireLease requested") && lines[0].contains("inode 7"));
+        assert!(
+            lines[1].starts_with("AcquireLease granted") && lines[1].contains(&lease.to_string())
+        );
+        assert!(lines[2].starts_with("AcquireLease requested"));
+        assert!(lines[3].starts_with("AcquireLease refused: inode 7 held"));
+        assert_eq!(lines[4], format!("ReleaseLease requested: lease {lease}"));
+        assert_eq!(lines[5], format!("ReleaseLease released: lease {lease}"));
+        assert_eq!(lines[6], format!("ReleaseLease requested: lease {lease}"));
+        assert_eq!(
+            lines[7],
+            format!("ReleaseLease refused: lease {lease} not found")
+        );
+    }
+
+    /// An audit store that refuses every committed append.
+    struct RefusingAudit;
+    impl kiseki_audit::store::AuditOps for RefusingAudit {
+        fn append(&self, _e: kiseki_audit::event::AuditEvent) {}
+        fn query(
+            &self,
+            _q: &kiseki_audit::store::AuditQuery,
+        ) -> Vec<kiseki_audit::event::AuditEvent> {
+            Vec::new()
+        }
+        fn tip(&self, _t: Option<OrgId>) -> kiseki_common::ids::SequenceNumber {
+            kiseki_common::ids::SequenceNumber(0)
+        }
+        fn total_events(&self) -> usize {
+            0
+        }
+        fn tenant_export(&self, _t: OrgId) -> Vec<kiseki_audit::event::AuditEvent> {
+            Vec::new()
+        }
+        fn append_committed<'a>(
+            &'a self,
+            _e: kiseki_audit::event::AuditEvent,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), kiseki_audit::error::AuditError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(std::future::ready(Err(
+                kiseki_audit::error::AuditError::Unavailable,
+            )))
+        }
+    }
+
+    /// D29d(d), route (a), for I-NG23: a lease the audit log cannot record
+    /// is not granted, so the inode stays free for the next caller.
+    #[tokio::test]
+    async fn a_lease_the_audit_log_cannot_record_is_not_granted() {
+        use kiseki_audit::store::AuditOps;
+        let (_gw, server) = make_server();
+        let refusing =
+            server.with_audit(Arc::new(RefusingAudit) as Arc<dyn AuditOps + Send + Sync>);
+        let acquire = || np::AcquireLeaseRequest {
+            control: Some(ctrl()),
+            namespace_id: Some(ns_to_proto(ns())),
+            inode: 9,
+            mode: np::LeaseMode::Write as i32,
+            requested_ttl_ms: 30_000,
+        };
+        let err = refusing
+            .acquire_lease(&anon_principal(), acquire())
+            .await
+            .expect_err("refused");
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        let unaudited = refusing.with_audit_cleared();
+        let again = unaudited
+            .acquire_lease(&anon_principal(), acquire())
+            .await
+            .expect("acquire");
+        assert!(
+            matches!(
+                again.outcome,
+                Some(np::acquire_lease_response::Outcome::Grant(_))
+            ),
+            "the unrecorded lease was granted: {again:?}"
+        );
     }
 
     #[tokio::test]
