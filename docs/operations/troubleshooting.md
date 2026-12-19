@@ -392,8 +392,9 @@ check command. See
 
 Crypto-shred has no production caller (#6 in
 [`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md)).
-`kiseki-admin keys shred` records an in-memory audit event only, so
-there is nothing on the Kiseki side to verify beyond that event:
+`kiseki-admin keys shred` is refused (D26a-iii, 2026-12-19). It used to
+record an audit event and destroy nothing. Events recorded by
+earlier builds can still be listed:
 
 ```bash
 kiseki-admin audit query --type key-destruction --limit 5

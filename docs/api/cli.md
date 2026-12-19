@@ -145,10 +145,13 @@ kiseki-admin drain cancel <node-id>
 ```
 kiseki-admin keys status                  # current epoch + per-epoch history
 kiseki-admin keys rotate                  # cut a new system master-key epoch
-kiseki-admin keys shred <tenant-id> [--yes]   # crypto-shred a tenant (IRREVERSIBLE)
+kiseki-admin keys shred <tenant-id> [--yes]   # refused: see below
 ```
 
-`keys shred` POSTs to `/admin/keys/shred`.
+`keys shred` is refused without contacting a server, and `POST
+/admin/keys/shred` answers 501 (D26a-iii, 2026-12-19). Both used to
+record a crypto-shred that destroyed nothing. Crypto-shred runs on the
+keyserver: the tenant's own `ShredTenantKeys`, or the break-glass `ProposeTenantShred` / `ApproveTenantShred` / `ExecuteTenantShred` RPCs on `TenantKeyStoreService` (D26a). `kiseki-admin` has no keyserver client yet.
 
 ### tenant
 

@@ -115,13 +115,16 @@ Feature: Control Plane - Tenancy, IAM, policy, placement, federation
   # tenant's events. Tenant exports exist on the shipped server only
   # under the KISEKI_AUDIT_CROSS_TENANT_READ opt-in, so this runs on a
   # dedicated cluster started with it. The isolating decision is the
-  # per-tenant shard selection in `AuditLog::query`.
+  # per-tenant shard selection in `AuditLog::query`. The tenant-scoped event
+  # is the record a cross-tenant read writes into the read tenant's shard.
+  # Before 2026-12-19 it was the record of `POST /admin/keys/shred`, which
+  # claimed a crypto-shred that destroyed nothing (D26a-iii).
   @integration @multi-node @lemma:I-A2
   Scenario: A tenant's audit export holds no other tenant's events (I-A2)
     Given a 3-node kiseki cluster with cross-tenant audit reads enabled
-    When the cluster admin records a crypto-shred for tenant 00000000-0000-0000-0000-0000000000a1 on node-1
+    When the cluster admin reads the audit export for tenant 00000000-0000-0000-0000-0000000000a1 on node-1
     Then the audit export for tenant 00000000-0000-0000-0000-0000000000b2 on node-1 holds no event of tenant 00000000-0000-0000-0000-0000000000a1
-    And the audit export for tenant 00000000-0000-0000-0000-0000000000a1 on node-1 holds its crypto-shred event
+    And the audit export for tenant 00000000-0000-0000-0000-0000000000a1 on node-1 holds the record of that read
 
   # --- Cluster-admin break-glass access grants (I-T1) ---
   # A full set of step definitions for these three scenarios has existed in

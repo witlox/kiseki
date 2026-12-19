@@ -844,9 +844,12 @@ enum Command {
     /// `keys {status|rotate|shred}`
     KeysStatus,
     KeysRotate,
-    /// `keys shred <tenant-id> [--yes]` — IRREVERSIBLE crypto-shred.
+    /// `keys shred <tenant-id> [--yes]`: refused, naming the keyserver RPCs
+    /// that shred (D26a-iii). Still parsed, so scripts get that message.
     KeysShred {
         tenant_id: String,
+        /// Parsed for compatibility; nothing is confirmed any more.
+        #[allow(dead_code)]
         yes: bool,
     },
     /// `config show [--node N | --all]`
@@ -2260,31 +2263,15 @@ fn main() {
                 format_ops_response(&b)
             }
         }),
-        Command::KeysShred { tenant_id, yes } => {
-            if !yes
-                && !confirm_destructive(
-                    &format!(
-                        "{RED}IRREVERSIBLE:{RESET} crypto-shred permanently destroys all data \
-                         for tenant `{tenant_id}` (ADR-014 §K11)."
-                    ),
-                    &tenant_id,
-                )
-            {
-                Ok(format!("{YELLOW}cancelled{RESET}\n"))
-            } else {
-                let body = format!(
-                    r#"{{"tenant_id":"{}","reason":"kiseki-admin keys shred"}}"#,
-                    json_escape(&tenant_id),
-                );
-                http_post(&args.endpoint, "/admin/keys/shred", &body).map(|b| {
-                    if json {
-                        b
-                    } else {
-                        format_ops_response(&b)
-                    }
-                })
-            }
-        }
+        // D26a-iii: the HTTP endpoint never destroyed a key; it only
+        // recorded a shred that did not happen. Crypto-shred runs on the
+        // keyserver, and this CLI has no keyserver client yet (owed).
+        Command::KeysShred { tenant_id, yes: _ } => Err(format!(
+            "keys shred: not available from kiseki-admin. Tenant `{tenant_id}`'s keys are \
+             destroyed on the keyserver: the tenant's own ShredTenantKeys, or the \
+             break-glass ProposeTenantShred / ApproveTenantShred / ExecuteTenantShred \
+             RPCs on TenantKeyStoreService"
+        )),
         Command::ConfigShow { node, all } => {
             // The HTTP endpoint always reports the local node's config.
             // --all = scrape /admin/config on every peer (discovered via /cluster/info).

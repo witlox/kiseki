@@ -123,12 +123,10 @@ kiseki-admin keys rotate                   # cut a new epoch
 kiseki-admin keys shred <tenant-id> [--yes]
 ```
 
-`keys shred` posts to `/admin/keys/shred`, which records a
-`KeyDestruction` audit event and nothing else: it does not destroy a
-key, and the audit log it writes to is in memory (lost on restart). See
-[Key Management](key-management.md#crypto-shred) for what crypto-shred
-does and does not do today. Without `--yes`, the CLI prompts the
-operator to retype the tenant id before any HTTP call goes out.
+`keys shred` is refused without contacting a server (D26a-iii,
+2026-12-19). It used to record a `KeyDestruction` audit event and
+destroy nothing. See [Key Management](key-management.md#crypto-shred)
+for where crypto-shred actually runs.
 
 ## Config show
 

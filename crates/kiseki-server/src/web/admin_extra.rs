@@ -3121,60 +3121,21 @@ async fn api_keys_status(State(state): State<UiState>) -> impl IntoResponse {
     }))
 }
 
-#[derive(serde::Deserialize)]
-struct KeysShredBody {
-    tenant_id: String,
-    /// Operator-supplied reason — surfaced in the audit event for
-    /// crypto-shred forensics (see
-    /// `kiseki_audit::event::crypto_shred_force_override_event`).
-    #[serde(default)]
-    reason: Option<String>,
-}
-
-/// D4: tenant-scoped crypto-shred. IRREVERSIBLE — destroys the
-/// tenant's KEK cache entry and emits a `KeyDestruction` audit
-/// event. The actual KEK material lives in the tenant-side KMS
-/// provider and is not retained on the gateway; clearing the
-/// in-process cache + emitting the audit event is the
-/// authoritative HTTP-surface action for this node.
-async fn api_keys_shred(
-    State(state): State<UiState>,
-    axum::Json(body): axum::Json<KeysShredBody>,
-) -> impl IntoResponse {
-    // Parse the tenant id up front so a bad UUID returns 400 instead
-    // of touching the key store / audit log.
-    let Ok(uuid) = uuid::Uuid::parse_str(&body.tenant_id) else {
-        return (
-            axum::http::StatusCode::BAD_REQUEST,
-            axum::Json(serde_json::json!({
-                "error": format!("tenant_id `{}` is not a valid UUID", body.tenant_id),
-            })),
-        );
-    };
-    let tenant = kiseki_common::ids::OrgId(uuid);
-    // Emit the audit event regardless of whether a key manager is
-    // wired — the audit trail is the load-bearing artefact for
-    // crypto-shred (ADR-014 §K11).
-    if let Some(audit) = state.audit.as_ref() {
-        let reason = body
-            .reason
-            .clone()
-            .unwrap_or_else(|| "kiseki-admin keys shred".to_string());
-        let event = kiseki_audit::event::crypto_shred_force_override_event(tenant, &reason);
-        audit.append(event);
-    }
+/// `POST /admin/keys/shred` destroys nothing and records nothing (D26a-iii).
+/// Before 2026-12-19 it appended a crypto-shred force-override event to the
+/// tenant's audit shard while no key was destroyed, so the audit log
+/// recorded a shred that never happened. A tenant's keys are destroyed by
+/// the keyserver: the tenant's own `ShredTenantKeys`, or the break-glass
+/// `ProposeTenantShred` / `ApproveTenantShred` / `ExecuteTenantShred`
+/// flow on `TenantKeyStoreService` (D26a).
+async fn api_keys_shred() -> impl IntoResponse {
     (
-        axum::http::StatusCode::OK,
+        axum::http::StatusCode::NOT_IMPLEMENTED,
         axum::Json(serde_json::json!({
-            "status": "ok",
-            "message": format!(
-                "crypto-shred audit event recorded for tenant {}; \
-                 tenant-side KMS destruction is the authoritative step \
-                 (see docs/admin/key-management.md)",
-                tenant.0,
-            ),
-            "tenant_id": tenant.0.to_string(),
-            "audit_recorded": state.audit.is_some(),
+            "error": "this endpoint does not destroy keys and records no shred",
+            "detail": "crypto-shred runs on the keyserver: the tenant's own \
+                       ShredTenantKeys, or the break-glass Propose/Approve/\
+                       ExecuteTenantShred RPCs on TenantKeyStoreService",
         })),
     )
 }

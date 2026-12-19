@@ -8271,3 +8271,31 @@ check passed.
   pid per port. The timeout message now says whether the keyserver is
   running or gone and includes its stderr. The suite passes (9 of 9). The
   next occurrence will name the cause; no fix is claimed.
+
+### D26a-iii: `/admin/keys/shred` no longer records a shred that did not happen (2026-12-19)
+
+- **Was:** `POST /admin/keys/shred` appended a `KeyDestruction`
+  force-override event to the tenant's audit shard and destroyed no key.
+  The audit log therefore recorded a crypto-shred that never happened.
+  `kiseki-admin keys shred` called it after an "IRREVERSIBLE" prompt.
+- **Change:**
+  - The endpoint answers 501 and records nothing. Its message names
+    where crypto-shred runs: the keyserver's `ShredTenantKeys`, or the
+    break-glass `Propose`/`Approve`/`ExecuteTenantShred` RPCs.
+  - `kiseki-admin keys shred` is still parsed, but refused without
+    contacting a server.
+  - `crypto_shred_force_override_event` now has no caller.
+- **I-A2 needed another emitter** (noted at D26a). Its scenario now uses
+  the record a cross-tenant read writes into the read tenant's shard
+  (`record_cross_tenant_audit_read`): reading tenant A's export on
+  node-1 must leave a record of that read in A's export and nothing of
+  A's in B's.
+  - The scenario passes (6 steps).
+  - `verification/run-mutant.sh I-A2` reports **KILLED** (1 scenario, 1
+    failed) with the new emitter. The lemma stays WIRED.
+- **Docs:** `cli.md`, `key-management.md`, `cluster-management.md`,
+  `grpc.md`, `rest.md` and `troubleshooting.md`; the I-A7 row of
+  `enforcement-map.md`; a marked ist note under ADR-057's emitter
+  inventory (both copies).
+- **Still owed:** a keyserver client in `kiseki-admin` for the break-glass
+  RPCs (mTLS), and the keyserver's audit sink (D29c).

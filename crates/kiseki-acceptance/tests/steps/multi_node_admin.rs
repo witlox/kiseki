@@ -2088,26 +2088,12 @@ async fn given_3_node_audit_xread_cluster(w: &mut KisekiWorld) {
     w.cluster.bucket = Some("default".to_owned());
 }
 
-/// I-A2: record a tenant-scoped audit event through a shipped emitter,
-/// `POST /admin/keys/shred` (appends a `KeyDestruction` event to the
-/// tenant's audit shard on the serving node).
-#[when(regex = r"^the cluster admin records a crypto-shred for tenant (\S+) on node-(\d+)$")]
-async fn when_admin_records_shred(w: &mut KisekiWorld, tenant: String, node_id: u64) {
+/// I-A2: a cross-tenant read writes a tenant-scoped record of itself into
+/// the read tenant's audit shard on the serving node.
+#[when(regex = r"^the cluster admin reads the audit export for tenant (\S+) on node-(\d+)$")]
+async fn when_admin_reads_tenant_export(w: &mut KisekiWorld, tenant: String, node_id: u64) {
     let guard = cluster(w);
-    let node = guard.node(node_id);
-    let url = node.admin_url("admin/keys/shred");
-    let resp = node
-        .http
-        .post(&url)
-        .json(&serde_json::json!({ "tenant_id": tenant, "reason": "bdd I-A2" }))
-        .send()
-        .await
-        .unwrap_or_else(|e| panic!("POST {url}: {e}"));
-    assert!(
-        resp.status().is_success(),
-        "shred for tenant {tenant} on node-{node_id} failed: {}",
-        resp.status(),
-    );
+    let _ = tenant_audit_events(guard.node(node_id), &tenant).await;
 }
 
 /// Tenant-scoped audit query through the admin surface (with fan-out).
@@ -2163,16 +2149,16 @@ async fn then_export_excludes_other_tenant(
     );
 }
 
-#[then(regex = r"^the audit export for tenant (\S+) on node-(\d+) holds its crypto-shred event$")]
-async fn then_export_holds_own_shred(w: &mut KisekiWorld, tenant: String, node_id: u64) {
+#[then(regex = r"^the audit export for tenant (\S+) on node-(\d+) holds the record of that read$")]
+async fn then_export_holds_own_read(w: &mut KisekiWorld, tenant: String, node_id: u64) {
     let guard = cluster(w);
     let events = tenant_audit_events(guard.node(node_id), &tenant).await;
     assert!(
         events.iter().any(|e| names_tenant(e, &tenant)
             && e.get("description")
                 .and_then(serde_json::Value::as_str)
-                .is_some_and(|d| d.contains("bdd I-A2"))),
-        "tenant {tenant}'s own export must hold its crypto-shred event: {events:?}",
+                .is_some_and(|d| d.contains("read this tenant's audit events"))),
+        "tenant {tenant}'s own export must hold the record of the earlier read: {events:?}",
     );
 }
 

@@ -40,6 +40,12 @@ below supersedes the one in
 | `kiseki-server/src/web/admin_extra.rs:3176`, via `event.rs:154` `crypto_shred_force_override_event` | `KeyDestruction` | `Some(tenant)` | **zeroed** |
 | `kiseki-server/src/metrics.rs:826` | `SecurityDowngradeEnabled` | `None` | `now_ms` |
 
+> **Implementation note (2026-12-19, ist, not a decision).** The
+> `admin_extra.rs:3176` row is gone. `POST /admin/keys/shred` destroyed
+> no key while it recorded a `KeyDestruction` force-override, so it now
+> answers 501 and records nothing (D26a-iii, `enforcement-parity.md`).
+> `crypto_shred_force_override_event` has no caller.
+
 `kiseki-audit`'s own `raft_store.rs:159` and `raft/state_machine.rs:133`
 also construct events, but those are the store replicating what it was
 given, not an enforcement point emitting.

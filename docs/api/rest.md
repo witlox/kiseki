@@ -142,6 +142,7 @@ are not documented here.
   - `/admin/chunk/{chunk_id}`, `/admin/composition/{composition_id}`
   - `/admin/drains`, `/admin/drains/cancel`
   - `/admin/keys/status`, `/admin/keys/rotate`, `/admin/keys/shred`
+    (the last answers 501 and records nothing; D26a-iii)
   - `/admin/pools`, `/admin/probe`
   - `/admin/snapshots`, `/admin/snapshots/restore`
   - `/admin/storage/compactor`, `/admin/storage/devices[/add|/remove|/evacuate]`,
