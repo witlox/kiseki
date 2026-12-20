@@ -19,6 +19,33 @@ pub enum LogResponse {
     /// and the leader should fan `DeleteFragment` out to the placement
     /// list. `false` = decremented but refcount > 0.
     DecrementOutcome(bool),
+    /// I-O6 at apply time: a write command reached the log after the shard
+    /// stopped admitting writes, and was refused before mutating anything.
+    /// Carries the effective state's code (`ShardState::as_u8`).
+    Refused(u8),
+}
+
+impl LogResponse {
+    /// The error a write command's caller gets for this response: `Ok` for
+    /// `Appended`, the state's admission error for `Refused`, else
+    /// `Unavailable`.
+    ///
+    /// # Errors
+    /// As described.
+    pub fn appended(
+        &self,
+        shard_id: kiseki_common::ids::ShardId,
+    ) -> Result<u64, crate::error::LogError> {
+        match self {
+            Self::Appended(seq) => Ok(*seq),
+            Self::Refused(code) => Err(crate::shard::ShardState::from_u8(*code)
+                .unwrap_or(crate::shard::ShardState::Maintenance)
+                .admit_write(shard_id)
+                .err()
+                .unwrap_or(crate::error::LogError::MaintenanceMode(shard_id))),
+            Self::Ok | Self::DecrementOutcome(_) => Err(crate::error::LogError::Unavailable),
+        }
+    }
 }
 
 impl std::fmt::Display for LogResponse {
@@ -27,6 +54,7 @@ impl std::fmt::Display for LogResponse {
             Self::Appended(seq) => write!(f, "Appended({seq})"),
             Self::Ok => write!(f, "Ok"),
             Self::DecrementOutcome(tomb) => write!(f, "DecrementOutcome({tomb})"),
+            Self::Refused(code) => write!(f, "Refused({code})"),
         }
     }
 }

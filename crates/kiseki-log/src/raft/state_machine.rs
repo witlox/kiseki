@@ -470,6 +470,16 @@ impl ShardSmInner {
         }
     }
 
+    /// `Some(Refused)` when the shard does not admit writes (I-O6, through
+    /// the proven kernel). Checked at the top of every write arm, before any
+    /// mutation, so the leader's advisory precheck is backed by a
+    /// deterministic refusal on every replica (adversary review of #470,
+    /// F2b).
+    fn write_refusal(&self) -> Option<LogResponse> {
+        let state = self.effective_state();
+        (!state.accepts_writes()).then(|| LogResponse::Refused(state.as_u8()))
+    }
+
     pub(crate) fn new(shard_id: ShardId, tenant_id: OrgId) -> Self {
         Self {
             delta_count: 0,
@@ -1120,6 +1130,9 @@ impl ShardSmInner {
                 payload,
                 has_inline_data,
             } => {
+                if let Some(refused) = self.write_refusal() {
+                    return refused;
+                }
                 // A dedup-hit write lands here (its chunk was not new on
                 // the gateway's node): its references still count (#343).
                 self.apply_chunk_refs(tenant_id_bytes, *operation, chunk_refs, &[], log_index);
@@ -1147,6 +1160,9 @@ impl ShardSmInner {
                 new_chunks,
                 inline_payloads,
             } => {
+                if let Some(refused) = self.write_refusal() {
+                    return refused;
+                }
                 // Atomic per D-4 round 2: chunk_meta entries are
                 // created BEFORE the delta is appended so a reader
                 // observing the delta after this apply step always
@@ -1233,6 +1249,9 @@ impl ShardSmInner {
             // Raft round absorbs at most 1 000 intents. Returns the final tip
             // (post-batch), matching the single-variant shape.
             LogCommand::IncorporateIntents { items } => {
+                if let Some(refused) = self.write_refusal() {
+                    return refused;
+                }
                 let mut last_tip = self.tip;
                 // ONE inline-store commit for the whole entry (#212):
                 // each item accumulates its payloads (borrowed from
@@ -2885,6 +2904,78 @@ mod tests {
         let mut inner = fresh_inner();
         inner.inline_store = Some(Arc::clone(&store) as Arc<dyn InlineStore>);
         (inner, store)
+    }
+
+    /// I-O6 at apply time (adversary review of #470, F2b): a write command
+    /// that reaches the log after the shard stopped admitting writes is
+    /// refused deterministically on every replica, before it mutates
+    /// anything. Before 2026-12-20 only the leader's precheck refused, so a
+    /// write prechecked before `SetMaintenance` or `SetShardState(Retiring)`
+    /// committed after it.
+    #[test]
+    fn write_commands_are_refused_at_apply_when_the_shard_does_not_admit() {
+        type Set = fn(&mut ShardSmInner);
+        let tenant = org(1);
+        let append = LogCommand::AppendDelta {
+            tenant_id_bytes: tenant,
+            operation: 0,
+            hashed_key: [1; 32],
+            chunk_refs: vec![],
+            payload: vec![1; 4],
+            has_inline_data: false,
+        };
+        let chunk_and_delta = LogCommand::ChunkAndDelta {
+            tenant_id_bytes: tenant,
+            operation: 0,
+            hashed_key: [2; 32],
+            chunk_refs: vec![],
+            payload: vec![2; 4],
+            has_inline_data: false,
+            new_chunks: vec![],
+            inline_payloads: vec![],
+        };
+        let incorporate = LogCommand::IncorporateIntents {
+            items: vec![IncorporateItem {
+                tenant_id_bytes: tenant,
+                operation: 0,
+                hashed_key: [3; 32],
+                chunk_refs: vec![],
+                payload: vec![3; 4],
+                has_inline_data: false,
+                new_chunks: vec![],
+                perspective_seq: hlc(3, 0, 1),
+                inline_payloads: vec![],
+            }],
+        };
+        let refusing: [(&str, Set); 2] = [
+            ("maintenance", |i| i.maintenance = true),
+            ("retiring", |i| i.state = crate::shard::ShardState::Retiring),
+        ];
+        for (name, set) in refusing {
+            let mut inner = fresh_inner();
+            set(&mut inner);
+            for (idx, cmd) in [&append, &chunk_and_delta, &incorporate]
+                .into_iter()
+                .enumerate()
+            {
+                let r = inner.apply_command_at(cmd, 1 + idx as u64, 1_000);
+                assert!(matches!(r, LogResponse::Refused(_)), "{name}: {r}");
+            }
+            assert_eq!(inner.tip, 0, "{name}: nothing appended");
+            assert!(inner.deltas.is_empty(), "{name}: nothing appended");
+        }
+        // The caller sees the state's admission error, not `Unavailable`.
+        let sid = kiseki_common::ids::ShardId(uuid::Uuid::from_u128(9));
+        assert!(matches!(
+            LogResponse::Refused(crate::shard::ShardState::Retiring.as_u8()).appended(sid),
+            Err(crate::error::LogError::MaintenanceMode(_))
+        ));
+        assert!(matches!(LogResponse::Appended(4).appended(sid), Ok(4)));
+        // Splitting still admits (the cutover writes through it).
+        let mut inner = fresh_inner();
+        inner.state = crate::shard::ShardState::Splitting;
+        let r = inner.apply_command_at(&append, 1, 1_000);
+        assert!(matches!(r, LogResponse::Appended(1)), "{r}");
     }
 
     /// #212 — ONE `put_many` commit per applied Raft entry, regardless

@@ -10871,3 +10871,34 @@ check passed.
   - Kernel coverage: test-only went from 30 to **29**; depth 1 is
     unchanged at 136/155.
   - Lemma gate: I-O6 is Π, so no safety-lemma verdict moves.
+- **#470 merged (2026-12-20).**
+- **I-O6 at apply time (2026-12-20, branch `parity/io6-apply-time`):**
+  closes #470's review F2b for the production store.
+  - `ShardSmInner::write_refusal` is checked at the top of the
+    `AppendDelta`, `ChunkAndDelta` and `IncorporateIntents` apply arms,
+    before any mutation, including chunk refcounts. When the effective
+    state (maintenance over lifecycle) does not admit writes, through the
+    kernel, it returns the new `LogResponse::Refused(state_code)`.
+  - The state is replicated, so the refusal is deterministic on every
+    replica. A write prechecked before `SetMaintenance` or
+    `SetShardState(Retiring)` that commits after it is refused, not
+    appended. It still consumes a log index.
+  - `LogResponse::appended(shard_id)` maps `Refused` to the state's
+    admission error, so callers see `MaintenanceMode` rather than
+    `Unavailable`. The six append-result matches in
+    `OpenRaftLogStore` and `submit_intents` use it.
+  - Test: `write_commands_are_refused_at_apply_when_the_shard_does_not_admit`.
+    It covers maintenance and Retiring for all three commands, nothing
+    appended, Splitting admitted, and the error mapping. It failed first
+    (no variant).
+  - Mutants `IO6-apply-append`, `-apply-chunk-and-delta`,
+    `-apply-incorporate` and `-refused-maps-to-unavailable`: all killed.
+  - **Not covered:**
+    - the legacy `raft_store.rs` state machine, which is not the
+      production store;
+    - a multi-node race test: the unit test drives apply directly;
+    - `LogResponse` gains a variant, so a rolling upgrade across this
+      change would fail to decode it. There are no production installs.
+  - Precondition (i) for enabling merge (#338) is met. Preconditions (ii)
+    (stranded acknowledged intents) and (iii) (a re-route error for
+    Retiring) remain.
