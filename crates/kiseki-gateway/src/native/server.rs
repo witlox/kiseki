@@ -412,6 +412,73 @@ impl ServerImpl {
         }
     }
 
+    /// ADR-042 §11.1 / gate-1 N4: wrap the gateway's upload id in the
+    /// HMAC-signed, tenant-bound envelope (`multipart_upload_id`),
+    /// base64url without padding on the wire.
+    fn sign_upload_id(
+        &self,
+        tenant: OrgId,
+        namespace: NamespaceId,
+        raw: &str,
+    ) -> Result<String, Status> {
+        use base64::Engine as _;
+        let handle = uuid::Uuid::parse_str(raw)
+            .map_err(|e| Status::internal(format!("gateway upload id is not a UUID: {e}")))?;
+        let inner = super::multipart_upload_id::MultipartUploadIdInner {
+            schema_version: 1,
+            tenant_id: tenant,
+            namespace_id: namespace,
+            internal_handle: *handle.as_bytes(),
+            issued_at_millis_since_epoch: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            master_key_epoch: self.signing_keys.current_epoch(),
+        };
+        let bytes = super::multipart_upload_id::serialize_signed(&self.signing_keys, &inner)
+            .map_err(|e| Status::internal(format!("upload_id signing: {e}")))?;
+        Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+    }
+
+    /// Verify a wire `upload_id` against the caller's (already
+    /// SAN-checked) tenant and return the gateway's id. A forged,
+    /// unsigned or other-tenant id is `PermissionDenied` with one opaque
+    /// message (the reason goes to the log, not the caller), and the
+    /// refusal is recorded (I-NG7: proto-boundary rejections emit a
+    /// security-failure event).
+    async fn open_upload_id(
+        &self,
+        principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
+        wire: &str,
+        tenant: &OrgId,
+    ) -> Result<String, Status> {
+        use base64::Engine as _;
+        let verified = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(wire)
+            .map_err(|_| "not a signed upload id".to_owned())
+            .and_then(|bytes| {
+                super::multipart_upload_id::verify_and_decode(&self.signing_keys, &bytes, tenant)
+                    .map_err(|e| e.to_string())
+            });
+        match verified {
+            Ok(inner) => Ok(uuid::Uuid::from_bytes(inner.internal_handle).to_string()),
+            Err(why) => {
+                tracing::warn!(reason = %why, "native multipart: upload_id refused");
+                if let Some(audit) = self.audit.as_ref() {
+                    let mut event = Self::lease_event(
+                        *tenant,
+                        principal.cert_san_canonical(),
+                        "native multipart refused: upload_id not issued to this tenant".into(),
+                    );
+                    event.event_type = kiseki_audit::event::AuditEventType::AuthFailure;
+                    if let Err(e) = audit.append_committed(event).await {
+                        tracing::warn!(error = %e, "audit: upload_id refusal record failed");
+                    }
+                }
+                Err(Status::permission_denied("upload_id refused"))
+            }
+        }
+    }
+
     /// Count streams refused at the cap
     /// (`kiseki_native_stream_cap_rejected_total`).
     #[must_use]
@@ -1119,12 +1186,14 @@ impl ServerImpl {
         )
         .await?;
         let ns = ns_from_proto(req.namespace_id.as_ref())?;
-        let upload_id = self
+        let raw = self
             .ops
             .start_multipart(ns)
             .await
             .map_err(map_gateway_error)?;
-        Ok(np::InitMultipartResponse { upload_id })
+        Ok(np::InitMultipartResponse {
+            upload_id: self.sign_upload_id(tenant, ns, &raw)?,
+        })
     }
 
     /// Buffer-then-call entry point for multipart `PutPart` —
@@ -1142,13 +1211,21 @@ impl ServerImpl {
     /// `Status::Unavailable` on backing-store write failure.
     pub async fn put_part_buffered(
         &self,
-        _principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
+        principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
         header: np::PutPartHeader,
         data: Vec<u8>,
     ) -> Result<np::PutPartResponse, Status> {
+        // The part names its tenant; the certificate must match it and the
+        // signed upload_id must belong to it (it checked neither before).
+        let cf = require_control(&header.control)?;
+        let tenant = org_from_proto(cf.tenant_id.as_ref())?;
+        self.enforce_tenant(principal, &tenant).await?;
+        let upload_id = self
+            .open_upload_id(principal, &header.upload_id, &tenant)
+            .await?;
         let etag = self
             .ops
-            .upload_part(&header.upload_id, header.part_number, &data)
+            .upload_part(&upload_id, header.part_number, &data)
             .await
             .map_err(map_gateway_error)?;
         Ok(np::PutPartResponse {
@@ -1187,9 +1264,12 @@ impl ServerImpl {
                 workflow_ref_bytes(&cf.workflow_ref)?.is_some(),
             )
             .await?;
+        let upload_id = self
+            .open_upload_id(principal, &req.upload_id, &tenant)
+            .await?;
         let comp = self
             .ops
-            .complete_multipart(&req.upload_id, None)
+            .complete_multipart(&upload_id, None)
             .await
             .map_err(map_gateway_error)?;
         self.count_unattributed(unattributed, cf, tenant);
@@ -1202,7 +1282,10 @@ impl ServerImpl {
 
     /// Native `AbortMultipart` handler — drops the buffered parts
     /// for an in-flight upload and releases the `upload_id`.
-    /// Idempotent: aborting an unknown id returns success.
+    /// A forged, unsigned or other-tenant id is `PermissionDenied`
+    /// (ADR-042 §11.1). Not idempotent: a second abort of the same upload
+    /// fails `Internal` from the composition store (adversary F5,
+    /// 2026-12-20; the earlier doc's idempotency claim was false).
     ///
     /// # Errors
     /// `Status::InvalidArgument` for malformed control / `upload_id`;
@@ -1216,9 +1299,11 @@ impl ServerImpl {
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
         self.enforce_tenant(principal, &tenant).await?;
-        let _ = tenant;
+        let upload_id = self
+            .open_upload_id(principal, &req.upload_id, &tenant)
+            .await?;
         self.ops
-            .abort_multipart(&req.upload_id)
+            .abort_multipart(&upload_id)
             .await
             .map_err(map_gateway_error)?;
         Ok(np::AbortMultipartResponse {})
@@ -1998,6 +2083,116 @@ mod tests {
             .complete_multipart(&anon_principal(), complete(tagged))
             .await
             .expect("completion with workflow_ref");
+    }
+
+    /// ADR-042 §11.1 (`multipart_upload_signing_key`, gate-1 N4): the
+    /// `upload_id` is HMAC-signed and bound to its tenant. An id issued to
+    /// tenant A is refused on tenant B's part, completion and abort, and a
+    /// raw gateway id (unsigned) is refused outright; the issuing tenant's
+    /// own upload completes.
+    #[tokio::test]
+    async fn an_upload_id_is_bound_to_its_tenant() {
+        use kiseki_audit::event::AuditEventType;
+        use kiseki_audit::store::{AuditLog, AuditOps, AuditQuery};
+        let audit = Arc::new(AuditLog::new());
+        let (gw, server) = make_server();
+        let server = server.with_audit(Arc::clone(&audit) as Arc<dyn AuditOps + Send + Sync>);
+        register_namespace(&gw).await;
+        let tenant_b = OrgId(uuid::Uuid::from_bytes([2; 16]));
+        let a = principal_with_san(&format!("spiffe://kiseki/tenant/{}", org().0));
+        let b = principal_with_san(&format!("spiffe://kiseki/tenant/{}", tenant_b.0));
+        let cf_b = Some(np::ControlFields {
+            tenant_id: Some(org_to_proto(tenant_b)),
+            ..ctrl()
+        });
+        let upload_id = server
+            .init_multipart(
+                &a,
+                np::InitMultipartRequest {
+                    control: Some(ctrl()),
+                    namespace_id: Some(ns_to_proto(ns())),
+                    name: "mp".into(),
+                },
+            )
+            .await
+            .expect("init")
+            .upload_id;
+        assert!(
+            uuid::Uuid::parse_str(&upload_id).is_err(),
+            "the wire upload_id is the raw gateway id"
+        );
+
+        let part = |cf: Option<np::ControlFields>, id: &str| np::PutPartHeader {
+            control: cf,
+            upload_id: id.to_owned(),
+            part_number: 1,
+        };
+        let err = server
+            .put_part_buffered(&b, part(cf_b.clone(), &upload_id), b"x".to_vec())
+            .await
+            .expect_err("tenant B added a part to tenant A's upload");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+        assert_eq!(err.message(), "upload_id refused", "the refusal is opaque");
+        let refused = audit.query(&AuditQuery {
+            tenant_id: Some(tenant_b),
+            from: kiseki_common::ids::SequenceNumber(0),
+            limit: 10,
+            event_type: Some(AuditEventType::AuthFailure),
+        });
+        assert_eq!(
+            refused.len(),
+            1,
+            "the refused id left no record: {refused:?}"
+        );
+        let complete = |cf: Option<np::ControlFields>| np::CompleteMultipartRequest {
+            control: cf,
+            upload_id: upload_id.clone(),
+            parts: vec![],
+        };
+        let err = server
+            .complete_multipart(&b, complete(cf_b.clone()))
+            .await
+            .expect_err("tenant B completed tenant A's upload");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+        let err = server
+            .abort_multipart(
+                &b,
+                np::AbortMultipartRequest {
+                    control: cf_b.clone(),
+                    upload_id: upload_id.clone(),
+                },
+            )
+            .await
+            .expect_err("tenant B aborted tenant A's upload");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+
+        // Tenant B's certificate claiming tenant A, with A's valid id: the
+        // part is refused on the certificate, before the id is consulted.
+        let err = server
+            .put_part_buffered(&b, part(Some(ctrl()), &upload_id), b"x".to_vec())
+            .await
+            .expect_err("tenant B's certificate wrote a part as tenant A");
+        assert!(
+            err.message().contains("san_payload_tenant_mismatch"),
+            "{err:?}"
+        );
+
+        // An unsigned gateway id is not accepted, even from its tenant.
+        let raw = gw.start_multipart(ns()).await.expect("raw upload");
+        let err = server
+            .put_part_buffered(&a, part(Some(ctrl()), &raw), b"x".to_vec())
+            .await
+            .expect_err("an unsigned upload_id was accepted");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+
+        server
+            .put_part_buffered(&a, part(Some(ctrl()), &upload_id), b"x".to_vec())
+            .await
+            .expect("the issuing tenant's part");
+        server
+            .complete_multipart(&a, complete(Some(ctrl())))
+            .await
+            .expect("the issuing tenant completes");
     }
 
     /// I-NG19 counting (adversary F2, F3): a write that fails is not

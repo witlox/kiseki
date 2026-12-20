@@ -9572,3 +9572,69 @@ check passed.
     - namespace-to-tenant ownership in `ops.write`;
     - CI does not re-run `verification/mutants/`, so they are evidence
       at commit time only.
+- **Native multipart `upload_id` signed and tenant-bound (2026-12-20;
+  ADR-042 §11.1, gate-1 N4, I-NG1).** The section was first cited as
+  §12, which is Audit. This is the pre-existing gap the
+  I-NG19 fix uncovered.
+  - **The gap:** native multipart handed out the gateway's raw UUID.
+    `put_part_buffered` did not check the certificate at all. So anyone
+    holding an id could add parts to, complete, or abort another
+    tenant's upload.
+  - The HMAC envelope ADR-042 specifies already existed in
+    `native/multipart_upload_id.rs`, and its key in `SigningKeys`, with
+    no caller.
+  - **The fix:**
+    - `init_multipart` signs the id (base64url, no padding), binding the
+      tenant, the namespace and the gateway's UUID as `internal_handle`.
+    - Part, completion and abort verify it against the SAN-checked
+      tenant. A forged, unsigned or other-tenant id is
+      `PermissionDenied`.
+    - `put_part_buffered` now runs `enforce_tenant`.
+  - **Test:** `an_upload_id_is_bound_to_its_tenant` covers:
+    - another tenant's part, completion and abort;
+    - a cross-tenant certificate claim;
+    - a raw gateway id;
+    - the owner's round trip.
+  - **Mutants:**
+    - `ADR042-upload-id-signed.patch`;
+    - `ADR042-part-tenant-checked.patch`;
+    - `ADR042-upload-id-tenant-bound.patch`;
+    - `ADR042-complete-verified.patch`.
+    All four are killed. The two I-NG19 multipart patches went stale
+    after the edit and were regenerated; both are still killed.
+  - **Behaviour change:** abort of an unsigned id is now refused. (This
+    first said "where before it succeeded idempotently". Abort was never
+    idempotent: a second abort fails `Internal`.) The only callers are the gRPC and
+    TCP-framed adapters, which pass the id through, and the native
+    client treats it as opaque.
+  - **Limits:**
+    - Under an empty or dev SAN the tenant is caller-chosen, so the
+      binding holds only under mTLS.
+    - The envelope is signed, not encrypted.
+    - *Corrected by the review:* this first said "an id outlives a key
+      epoch only within `SigningKeys`' grace". That is false:
+      `prune_expired` has no production caller, so grace is never
+      enforced and old-epoch ids verify until restart.
+- **Adversary review of the signed `upload_id` (2026-12-20). The
+  verdict was merge with follow-ups.**
+  - **F1, High, escalated, not fixed here.** The S3 multipart verbs
+    reach the same upload state with the raw id, and the plaintext
+    envelope reveals it. The binding holds on the native handlers only,
+    and the map row now says so.
+  - **F2, Medium, escalated.** Key-epoch grace is never enforced
+    (`prune_expired` has no production caller). The false limit
+    sentence is corrected.
+  - **F3, Medium, escalated.** Init does not check namespace ownership.
+  - **F4, Low, fixed.** A refused id is recorded (`AuthFailure`, I-NG7).
+    Mutant `ADR042-upload-id-refusal-audited`.
+  - **F5, Low, fixed.** The false abort-idempotency doc is corrected.
+  - **F6, Low, fixed.** The section references are fixed: §11.1, not
+    §12. The HKDF salt mismatch against the ADR is escalated.
+  - **F7, Low, fixed.** There is one opaque refusal message, and the
+    reason goes to the log.
+  - The four ADR042 / I-NG19 patches that went stale from the
+    signature change were regenerated, and all are killed.
+  - **Escalation:**
+    `specs/escalations/2026-12-20-multipart-upload-ownership-is-not-enforced-across-surfaces.md`,
+    with **D35 (architect) owed**: where upload ownership is enforced,
+    whether the envelope is encrypted, and who prunes epochs.

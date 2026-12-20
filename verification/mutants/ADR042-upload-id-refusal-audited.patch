@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -470,9 +470,7 @@
+                         "native multipart refused: upload_id not issued to this tenant".into(),
+                     );
+                     event.event_type = kiseki_audit::event::AuditEventType::AuthFailure;
+-                    if let Err(e) = audit.append_committed(event).await {
+-                        tracing::warn!(error = %e, "audit: upload_id refusal record failed");
+-                    }
++                    let _ = event; // MUTANT (I-NG7): a refused upload_id leaves no record.
+                 }
+                 Err(Status::permission_denied("upload_id refused"))
+             }

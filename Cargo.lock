@@ -2306,6 +2306,7 @@ dependencies = [
  "async-trait",
  "aws-lc-rs",
  "axum",
+ "base64 0.23.1",
  "dashmap",
  "http-body-util",
  "httpdate",
