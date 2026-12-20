@@ -46,14 +46,17 @@ struct AuditSnapshot {
     /// The idempotency window per origin node (`AppendEventFrom`).
     /// Defaulted so snapshots written before it still parse.
     #[serde(default)]
-    origins: HashMap<u64, BTreeSet<u64>>,
+    origins: HashMap<String, BTreeSet<u64>>,
 }
 
 /// How many recent `origin_seq`s the state machine remembers per origin
 /// node (D31c, 2026-12-19). A retry of a record older than this many later
-/// records from the same node would be applied twice; a forwarder retries
-/// within seconds, so the window is far wider than any retry.
-pub(crate) const ORIGIN_WINDOW: usize = 4096;
+/// records from the same node would be applied twice. Sized to outlast one
+/// origin's output over the forwarder's 15 s retry horizon under D32b
+/// (1000/s plus a 2000 burst = 17 000); 4096 did not (S3 design).
+pub const ORIGIN_WINDOW: usize = 32_768;
+
+const _: () = assert!(ORIGIN_WINDOW >= 1000 * 15 + 2000);
 
 mod shard_pairs {
     use super::{HashMap, ShardKey, SmShard};
@@ -79,7 +82,7 @@ pub struct AuditSmInner {
     pub(crate) event_count: u64,
     pub(crate) shards: HashMap<ShardKey, SmShard>,
     /// Recently applied `origin_seq`s per origin node (`ORIGIN_WINDOW`).
-    pub(crate) origins: HashMap<u64, BTreeSet<u64>>,
+    pub(crate) origins: HashMap<String, BTreeSet<u64>>,
     last_applied_log: Option<LogIdOf<C>>,
     last_membership: StoredMembershipOf<C>,
 }
@@ -133,6 +136,11 @@ impl AuditSmInner {
         };
         let mut events = shard.events.clone();
         events.sort_by_key(|e| e.sequence);
+        // D39d: which node forwarded a record is cluster topology, not the
+        // tenant's to see.
+        for e in &mut events {
+            e.origin_node = None;
+        }
         events
     }
 
@@ -147,7 +155,7 @@ impl AuditSmInner {
             ..
         } = cmd
         {
-            let seen = self.origins.entry(*origin_node).or_default();
+            let seen = self.origins.entry(origin_node.clone()).or_default();
             if !seen.insert(*origin_seq) {
                 return false;
             }
@@ -160,6 +168,10 @@ impl AuditSmInner {
         // log index stands in as a monotonic ordering key exactly as
         // before — applying an old log reproduces its previous
         // timestamps rather than inventing new wall-clock ones.
+        let origin_node = match cmd {
+            AuditCommand::AppendEventFrom { origin_node, .. } => Some(origin_node.clone()),
+            _ => None,
+        };
         let (tenant_id, event_type, actor, description, persisted_ts) = match cmd {
             AuditCommand::AppendEvent {
                 tenant_id,
@@ -222,6 +234,7 @@ impl AuditSmInner {
             tenant_id: org_id,
             actor: actor.clone(),
             description: description.clone(),
+            origin_node,
         });
         shard.tip = next_seq;
         self.event_count += 1;
@@ -317,7 +330,9 @@ impl RaftStateMachine<C> for AuditStateMachine {
                     if inner.apply_command(cmd) {
                         AuditResponse::Appended
                     } else {
-                        AuditResponse::Ok
+                        // An `AppendEventFrom` whose origin key was already
+                        // applied: a retry, not a new record.
+                        AuditResponse::Duplicate
                     }
                 }
                 EntryPayload::Membership(mem) => {
@@ -426,8 +441,13 @@ mod snapshot_tests {
     }
 
     pub(super) fn from_origin(node: u64, seq: u64) -> AuditCommand {
+        from_fqdn(&format!("node-{node}.example"), seq)
+    }
+
+    pub(super) fn from_fqdn(fqdn: &str, seq: u64) -> AuditCommand {
+        let node = 0;
         AuditCommand::AppendEventFrom {
-            origin_node: node,
+            origin_node: fqdn.to_owned(),
             origin_seq: seq,
             tenant_id: None,
             event_type: "AdminAction".into(),
@@ -480,6 +500,59 @@ mod snapshot_tests {
         assert_eq!(restored.event_count, 2);
     }
 
+    /// D39e: the origin is the authenticated FQDN, as key and as record. It
+    /// is set only at apply, shown in a query (D32c) and left out of a
+    /// tenant export (D39d).
+    #[test]
+    fn the_origin_fqdn_keys_the_window_and_is_recorded_but_not_exported() {
+        let tenant = [7u8; 16];
+        let mut inner = AuditSmInner::new();
+        let mut cmd = from_fqdn("storage-1.example", 1);
+        if let AuditCommand::AppendEventFrom { tenant_id, .. } = &mut cmd {
+            *tenant_id = Some(tenant);
+        }
+        assert!(inner.apply_command(&cmd));
+        assert!(
+            !inner.apply_command(&cmd),
+            "the same FQDN and seq is a retry"
+        );
+        assert!(
+            inner.apply_command(&from_fqdn("storage-2.example", 1)),
+            "another FQDN with the same seq is another record"
+        );
+        let org = OrgId(uuid::Uuid::from_bytes(tenant));
+        let seen = inner.query(&AuditQuery {
+            tenant_id: Some(org),
+            from: SequenceNumber(0),
+            limit: 10,
+            event_type: None,
+        });
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].origin_node.as_deref(), Some("storage-1.example"));
+        let exported = inner.tenant_export(org);
+        assert_eq!(exported.len(), 1);
+        assert_eq!(
+            exported[0].origin_node, None,
+            "a tenant export omits origin_node"
+        );
+        // A local append carries no origin.
+        assert!(inner.apply_command(&AuditCommand::AppendEvent {
+            tenant_id: None,
+            event_type: "AdminAction".into(),
+            actor: "a".into(),
+            description: "local".into(),
+        }));
+        let system = inner.query(&AuditQuery {
+            tenant_id: None,
+            from: SequenceNumber(0),
+            limit: 10,
+            event_type: None,
+        });
+        assert!(system
+            .iter()
+            .any(|e| e.description == "local" && e.origin_node.is_none()));
+    }
+
     /// The window is bounded per origin, and a snapshot written before it
     /// existed still parses.
     #[test]
@@ -488,7 +561,7 @@ mod snapshot_tests {
         for seq in 0..(ORIGIN_WINDOW as u64 + 10) {
             inner.apply_command(&from_origin(2, seq));
         }
-        assert_eq!(inner.origins[&2].len(), ORIGIN_WINDOW);
+        assert_eq!(inner.origins["node-2.example"].len(), ORIGIN_WINDOW);
         let old = br#"{"event_count":0,"shards":[]}"#;
         let back: AuditSnapshot = serde_json::from_slice(old).expect("old snapshot parses");
         assert!(back.origins.is_empty());

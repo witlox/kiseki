@@ -12,6 +12,9 @@ pub enum AuditResponse {
     Appended,
     /// Command completed.
     Ok,
+    /// An `AppendEventFrom` whose `(origin_node, origin_seq)` was already
+    /// applied: nothing appended. Last, so postcard indices stay put.
+    Duplicate,
 }
 
 impl std::fmt::Display for AuditResponse {
@@ -19,6 +22,7 @@ impl std::fmt::Display for AuditResponse {
         match self {
             Self::Appended => write!(f, "Appended"),
             Self::Ok => write!(f, "Ok"),
+            Self::Duplicate => write!(f, "Duplicate"),
         }
     }
 }

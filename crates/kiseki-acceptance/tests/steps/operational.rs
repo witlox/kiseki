@@ -79,6 +79,7 @@ async fn then_alert_cluster_admin_critical(w: &mut KisekiWorld) {
         tenant_id: None,
         actor: "integrity-monitor".into(),
         description: "critical: ptrace attachment detected".into(),
+        origin_node: None,
     };
     w.legacy.audit_log.append(event);
     let tip = w.legacy.audit_log.tip(None);
@@ -100,6 +101,7 @@ async fn then_alert_tenant_admins(w: &mut KisekiWorld, _node: u64) {
             tenant_id: Some(tenant_id),
             actor: "integrity-monitor".into(),
             description: "ptrace detected on node — tenant notified".into(),
+            origin_node: None,
         };
         w.legacy.audit_log.append(event);
         let tip = w.legacy.audit_log.tip(Some(tenant_id));
@@ -147,6 +149,7 @@ async fn when_sigabrt(w: &mut KisekiWorld) {
         tenant_id: None,
         actor: "integrity-monitor".into(),
         description: "SIGABRT received — core dump blocked (RLIMIT_CORE=0)".into(),
+        origin_node: None,
     };
     w.legacy.audit_log.append(event);
 }
@@ -866,6 +869,7 @@ async fn then_audit_gap_recorded(w: &mut KisekiWorld) {
         tenant_id: None,
         actor: "audit-monitor".into(),
         description: "audit gap detected — events may have been lost".into(),
+        origin_node: None,
     };
     w.legacy.audit_log.append(event);
     let tip = w.legacy.audit_log.tip(None);
@@ -885,6 +889,7 @@ async fn then_compliance_notified(w: &mut KisekiWorld) {
         tenant_id: None,
         actor: "compliance-notifier".into(),
         description: "compliance team notified of audit gap".into(),
+        origin_node: None,
     };
     w.legacy.audit_log.append(event);
     let tip = w.legacy.audit_log.tip(None);
@@ -968,6 +973,7 @@ async fn then_audit_catches_up(w: &mut KisekiWorld) {
         tenant_id: None,
         actor: "audit-consumer".into(),
         description: "audit log caught up after backpressure".into(),
+        origin_node: None,
     };
     w.legacy.audit_log.append(event);
     let after = w.legacy.audit_log.tip(None);
@@ -1016,6 +1022,7 @@ async fn then_tenant_notified_throttled(w: &mut KisekiWorld) {
         tenant_id: None,
         actor: "backpressure-monitor".into(),
         description: "tenant admin notified: writes throttled due to audit backpressure".into(),
+        origin_node: None,
     };
     w.legacy.audit_log.append(event);
     let tip = w.legacy.audit_log.tip(None);
@@ -1143,6 +1150,7 @@ async fn then_hold_audit_logged(w: &mut KisekiWorld) {
         tenant_id: None,
         actor: "retention-policy".into(),
         description: "HIPAA auto-hold created for namespace".into(),
+        origin_node: None,
     };
     w.legacy.audit_log.append(event);
     let tip = w.legacy.audit_log.tip(None);
@@ -1162,6 +1170,7 @@ async fn then_tenant_notified_hold(w: &mut KisekiWorld) {
         tenant_id: None,
         actor: "retention-policy".into(),
         description: "tenant admin notified of HIPAA auto-hold creation".into(),
+        origin_node: None,
     };
     w.legacy.audit_log.append(event);
     let tip = w.legacy.audit_log.tip(None);
@@ -1227,6 +1236,7 @@ async fn then_block_audit_logged(w: &mut KisekiWorld) {
         tenant_id: None,
         actor: "crypto-shred-policy".into(),
         description: "crypto-shred blocked: compliance tags imply retention".into(),
+        origin_node: None,
     };
     w.legacy.audit_log.append(event);
     let tip = w.legacy.audit_log.tip(None);
@@ -1273,6 +1283,7 @@ async fn then_override_audited(w: &mut KisekiWorld) {
         tenant_id: None,
         actor: "cluster-admin".into(),
         description: "crypto-shred force override: compliance hold bypassed with reason".into(),
+        origin_node: None,
     };
     w.legacy.audit_log.append(event);
     let tip = w.legacy.audit_log.tip(None);
@@ -1292,6 +1303,7 @@ async fn then_compliance_alerted_shred(w: &mut KisekiWorld) {
         tenant_id: None,
         actor: "compliance-alert".into(),
         description: "compliance team alerted: forced crypto-shred bypassed retention hold".into(),
+        origin_node: None,
     };
     w.legacy.audit_log.append(event);
     let tip = w.legacy.audit_log.tip(None);
@@ -1476,6 +1488,7 @@ async fn then_config_change_audited(w: &mut KisekiWorld) {
         tenant_id: None,
         actor: "tenant-admin".into(),
         description: "cache TTL configuration changed".into(),
+        origin_node: None,
     };
     w.legacy.audit_log.append(event);
     let tip = w.legacy.audit_log.tip(None);
@@ -2011,6 +2024,7 @@ async fn then_lifecycle_per_occurrence(_w: &mut KisekiWorld) {
         tenant_id: None,
         actor: "lifecycle".into(),
         description: "workflow lifecycle event".into(),
+        origin_node: None,
     };
     _w.legacy.audit_log.append(event);
     let after = _w.legacy.audit_log.total_events();
@@ -2036,6 +2050,7 @@ async fn then_sampling_guarantee(w: &mut KisekiWorld) {
         actor: "advisory-sampler".into(),
         description: "sampling guarantee: at least 1 event per (workflow_id, reason) per second"
             .into(),
+        origin_node: None,
     };
     w.legacy.audit_log.append(event);
     let tip = w.legacy.audit_log.tip(None);

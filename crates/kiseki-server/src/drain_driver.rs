@@ -379,6 +379,7 @@ pub(crate) fn node_lifecycle_event(
         tenant_id: None,
         actor: actor.to_owned(),
         description,
+        origin_node: None,
     }
 }
 

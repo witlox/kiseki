@@ -1,0 +1,11 @@
+diff --git a/crates/kiseki-audit/src/store.rs b/crates/kiseki-audit/src/store.rs
+--- a/crates/kiseki-audit/src/store.rs
++++ b/crates/kiseki-audit/src/store.rs
+@@ -183,7 +183,6 @@
+         stamp_if_zero(&mut event);
+         // Only the audit Raft group's apply may name an origin (D39e); a
+         // caller's value is not authenticated (S3c review F2).
+-        event.origin_node = None;
+         let mut shards = self.shards.lock().lock_or_die("store.shards");
+         let key = event.tenant_id.map_or(ShardKey::System, ShardKey::Tenant);
+         let shard = shards.entry(key).or_insert_with(|| AuditShard {

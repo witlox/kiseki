@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-audit/src/raft/openraft_store.rs b/crates/kiseki-audit/src/raft/openraft_store.rs
+--- a/crates/kiseki-audit/src/raft/openraft_store.rs
++++ b/crates/kiseki-audit/src/raft/openraft_store.rs
+@@ -64,7 +64,8 @@
+     use openraft::errors::RaftError;
+     match e {
+         RaftError::APIError(ClientWriteError::ForwardToLeader(hint)) => {
+-            AppendFromError::NotLeader(hint.leader_id)
++            let _ = hint;
++            AppendFromError::Unavailable
+         }
+         _ => AppendFromError::Unavailable,
+     }

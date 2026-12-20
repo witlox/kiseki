@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
 --- a/crates/kiseki-server/src/audit_forward.rs
 +++ b/crates/kiseki-server/src/audit_forward.rs
-@@ -344,7 +344,7 @@
+@@ -346,7 +346,7 @@
              event_type,
              tenant_id,
              actor: req.actor,
 -            description: req.description,
 +            description: String::new(), // MUTANT
+             origin_node: None,
          };
          let origin = ForwardOrigin { raft_id, fabric_id };
-         match self.sink.append_from(origin, req.origin_seq, event).await {

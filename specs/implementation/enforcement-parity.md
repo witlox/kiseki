@@ -10556,7 +10556,8 @@ check passed.
       node id is overwritten with the bound origin.
   - The store is behind the `AuditForwardSink` trait. Its replicated
     implementation is S3c. `ForwardOrigin` carries both the Raft id and
-    the fabric id, so D39e stays open.
+    the fabric id, so D39e stays open. (D39e was decided later the same day:
+    the FQDN. S3c keys on `fabric_id`.)
   - The service method refuses with FAILED_PRECONDITION when no handler is
     mounted. Otherwise it passes the TLS leaf, or `None` on plaintext,
     which the handler refuses.
@@ -11108,3 +11109,90 @@ check passed.
   - **Process note:** #474's branch was created from a stale local
     `origin/main` (no `git fetch`) and conflicted with #473 in this file.
     It was merged and re-verified (`make` rc=0). Fetch before branching.
+- **D38b S3c built (2026-12-20, branch `parity/audit-forward-s3c`):** the
+  store side of audit forwarding, under the owner's D39d and D39e. Nothing
+  in production builds `OpenRaftAuditStore` until step 2d, so none of this
+  runs in a deployed node yet.
+  - **Lemma and units:** I-A1 (each forwarded record committed once) and
+    I-A2/I-A3 (what a tenant sees). No kernel or bridge moved, so `make
+    verify-lean` was not run.
+  - **`AuditCommand::AppendEventFrom.origin_node` is the FQDN (D39e).** It
+    was a `u64` Raft id. It changed in place, not as a new variant: no audit
+    Raft group has run in production, so no persisted log holds the old
+    form. The idempotency window keys on the FQDN, so two nodes that share
+    a Raft id but not a name are different origins.
+  - **`AuditEvent.origin_node: Option<String>`**, `#[serde(default,
+    skip_serializing_if)]`.
+    - Only the state machine sets it, from the command. `append_from`
+      ignores any value on the caller's event (test and mutant
+      `S3c-store-origin-from-caller`).
+    - `tenant_export` clears it (D39d).
+    - The cluster-admin JSON and the CLI table show it (D32c), with `-`
+      for a local record. That endpoint is cluster-admin only (I-A3).
+    - 32 existing struct literals gained `origin_node: None`.
+  - **`ORIGIN_WINDOW` is 32 768**, `pub`, with a `const` assertion that it
+    covers 1000/s × 15 s + 2000 = 17 000 (the S3 design's defect). The
+    assertion is the test: a smaller window does not compile. A runtime
+    test of the same constant fails clippy's `assertions_on_constants`.
+  - **`AuditResponse::Duplicate`**, appended last, so postcard indices are
+    unchanged. A retry now reports `Duplicate` rather than `Ok`.
+  - **`OpenRaftAuditStore`** gains `current_leader`, `voters` (learners
+    excluded) and `append_from`. `append_from` returns `AppendedFrom`
+    (`Applied`/`Duplicate`) or `AppendFromError` (`NotLeader(hint)`/
+    `Unavailable`).
+  - **`impl AuditForwardSink for OpenRaftAuditStore`** in
+    `kiseki-server/src/audit_forward.rs`, keyed on `ForwardOrigin.fabric_id`.
+  - **Tests, each failing first:**
+    - `the_origin_fqdn_keys_the_window_and_is_recorded_but_not_exported`;
+    - `append_from_commits_once_per_origin_and_records_the_fqdn` (a real
+      single-node group, with a learner);
+    - `the_raft_sink_keys_on_the_fqdn`;
+    - `the_admin_audit_json_shows_the_origin_node`;
+    - `the_audit_table_shows_the_origin_node`.
+  - **Mutants, all killed:** `S3c-apply-records-origin`,
+    `-export-omits-origin`, `-duplicate-response`, `-window-keyed-on-fqdn`,
+    `-voters-exclude-learners` (survived until the learner was added),
+    `-store-origin-from-caller`, `-sink-keys-on-fqdn`, `-admin-json-origin`,
+    `-cli-origin-column`. Four older patches went stale on the inserted
+    field and were regenerated: `D29a-ii-downgrade`, `D29a-origin-dedupe`,
+    `D38b-S3d-description-kept`, `D38b-S3d-origin-from-san`.
+  - **Adversary review: merge with follow-ups.** It found no path by which
+    a caller-supplied value reaches `origin_node` or the idempotency key on
+    the Raft path, and no live route by which a tenant sees the field.
+    - **F1, resolved by merging `main`:** the branch predated #476, which
+      records D39.
+    - **F2, fixed:** the non-Raft stores (`AuditLog`, the one production
+      uses, and `RaftAuditStore`, which `PersistentAuditStore` wraps) kept a
+      caller's `origin_node`, and their tenant exports returned it. Both
+      `append`s now clear it. Test
+      `a_non_raft_store_drops_a_callers_origin_node`; mutants
+      `S3c-auditlog-drops-origin`, `S3c-raftstore-drops-origin`.
+    - **F8, fixed:** the store's error mapping was untested. It is now
+      `map_append_error`, tested on constructed openraft errors
+      (`append_errors_map_to_not_leader_only_on_forward_to_leader`; mutant
+      `S3c-not-leader-mapping`). Still untested: a snapshot install that
+      carries `origin_node`, and `stamp_if_zero` inside `append_from`.
+    - **F3, owed to the S3e/2d design (architect):** a node re-imaged under
+      the same FQDN restarts its `origin_seq` at epoch 1, counter 0. The
+      leader's window still holds the old incarnation's values, so new
+      records answer `Duplicate`, which the forwarder takes as done: lost
+      records (I-A1). Keying on the Raft id had the same hazard on id reuse.
+      The key needs a per-incarnation part, or the window must reset on a
+      membership change. Moving a peer from IP to FQDN (D39c) likewise
+      changes the key while retries are in flight.
+    - **F4, recorded:** per-origin windows are never pruned. At 32 768
+      13-digit values, a JSON snapshot carries about 460 KB per origin
+      ever bound. Only bound voters create keys.
+    - **F5, recorded:** the key is canonical only because the handler's
+      `is_node_name` refuses upper case and a trailing dot.
+      `OpenRaftAuditStore::append_from` is `pub` and does not check.
+      `is_node_name` also accepts a single-label name, so "FQDN" is not
+      enforced as fully qualified.
+    - **F6, pre-existing:** the admin fan-out merges peers' JSON
+      (`fetch_peer_audit`, plain HTTP with a bearer token) after only the
+      tenant-scope check. A peer's `origin_node` is as trustworthy as its
+      other fields, which is to say not authenticated at the receiver.
+    - **F7, owed:** the dashboard's audit table (`fragment_audit_table`)
+      has no origin column. D32c is met in the JSON and the CLI only.
+  - **Not done here:** S3b (startup verdicts, with the GCP FQDN move under
+    D39c), S3e's forwarder against the real store, and 2d.

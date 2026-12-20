@@ -81,6 +81,12 @@ pub struct AuditEvent {
     pub actor: String,
     /// Human-readable description of what happened.
     pub description: String,
+    /// The node whose forward committed this record: its authenticated
+    /// FQDN (D32c, D39e). Set only when an `AppendEventFrom` is applied,
+    /// never by the caller. Shown to cluster admins; a tenant export omits
+    /// it (D39d). Defaulted, so records and snapshots without it still parse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_node: Option<String>,
 }
 
 /// Audit GC safety valve result (I-A5).
@@ -171,6 +177,7 @@ pub fn crypto_shred_force_override_event(tenant_id: OrgId, reason: &str) -> Audi
         tenant_id: Some(tenant_id),
         actor: "system".into(),
         description: format!("crypto-shred force override: {reason}"),
+        origin_node: None,
     }
 }
 

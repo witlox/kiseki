@@ -2721,6 +2721,7 @@ async fn record_cross_tenant_audit_read(
                 "cluster-admin read this tenant's audit events via {endpoint} \
 (permitted by KISEKI_AUDIT_CROSS_TENANT_READ)"
             ),
+            origin_node: None,
         })
         .await
 }
@@ -2894,6 +2895,10 @@ fn audit_event_to_json(e: &kiseki_audit::AuditEvent, node_id: u64) -> serde_json
         "description": e.description,
         "wall_ms": e.timestamp.wall.millis_since_epoch,
         "node_id": node_id,
+        // D32c, D39e: the FQDN of the node whose forward committed the
+        // record; null for a record this node's group committed locally.
+        // Cluster-admin surface only; a tenant export omits it (D39d).
+        "origin_node": e.origin_node,
     })
 }
 
@@ -3817,6 +3822,37 @@ fn parse_event_type(s: Option<&str>) -> Option<kiseki_audit::AuditEventType> {
 
 #[cfg(test)]
 mod tests {
+    /// D32c: the cluster-admin audit JSON names the node whose forward
+    /// committed a record (its FQDN, D39e), and null for a local record.
+    #[test]
+    fn the_admin_audit_json_shows_the_origin_node() {
+        let mut e = kiseki_audit::AuditEvent {
+            sequence: kiseki_common::ids::SequenceNumber(1),
+            timestamp: kiseki_common::time::DeltaTimestamp {
+                hlc: kiseki_common::time::HybridLogicalClock {
+                    physical_ms: 1,
+                    logical: 0,
+                    node_id: kiseki_common::ids::NodeId(1),
+                },
+                wall: kiseki_common::time::WallTime {
+                    millis_since_epoch: 1,
+                    timezone: "UTC".into(),
+                },
+                quality: kiseki_common::time::ClockQuality::Ntp,
+            },
+            event_type: kiseki_audit::AuditEventType::AdminAction,
+            tenant_id: None,
+            actor: "a".into(),
+            description: "d".into(),
+            origin_node: Some("storage-2.example".into()),
+        };
+        let j = super::audit_event_to_json(&e, 1);
+        assert_eq!(j["origin_node"], "storage-2.example");
+        e.origin_node = None;
+        let j = super::audit_event_to_json(&e, 1);
+        assert!(j["origin_node"].is_null());
+    }
+
     /// D38b S1 review F2: the local bridges dial the management listener
     /// when one is set, at its own interface unless it is unspecified.
     #[test]

@@ -2836,16 +2836,18 @@ fn format_audit(body: &str) -> String {
         return "No audit events.\n".to_string();
     }
     let mut out = format!(
-        "\n{BOLD}{:<8} {:<22} {:<20} {}{RESET}\n",
-        "SEQ", "TYPE", "ACTOR", "DESCRIPTION"
+        "\n{BOLD}{:<8} {:<22} {:<20} {:<24} {}{RESET}\n",
+        "SEQ", "TYPE", "ACTOR", "ORIGIN", "DESCRIPTION"
     );
     for e in &events {
         let _ = writeln!(
             out,
-            "{:<8} {:<22} {:<20} {}",
+            "{:<8} {:<22} {:<20} {:<24} {}",
             json_u64(e, "sequence").unwrap_or(0),
             json_str(e, "type").unwrap_or("?"),
             json_str(e, "actor").unwrap_or("?"),
+            // D32c: `-` for a record committed locally.
+            json_str(e, "origin_node").unwrap_or("-"),
             json_str(e, "description").unwrap_or(""),
         );
     }
@@ -3057,6 +3059,20 @@ fn json_object_value<'a>(json: &'a str, key: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D32c: the CLI's audit table shows the origin node, and `-` for a
+    /// record committed locally.
+    #[test]
+    fn the_audit_table_shows_the_origin_node() {
+        let body = r#"{"events":[
+            {"sequence":1,"type":"AdminAction","actor":"a","description":"d","origin_node":"storage-2.example"},
+            {"sequence":2,"type":"AdminAction","actor":"a","description":"e","origin_node":null}]}"#;
+        let out = format_audit(body);
+        assert!(out.contains("ORIGIN"), "{out}");
+        assert!(out.contains("storage-2.example"), "{out}");
+        let local = out.lines().find(|l| l.contains(" e")).expect("row 2");
+        assert!(local.contains(" - "), "{local}");
+    }
 
     fn parse(argv: &[&str]) -> Result<Command, String> {
         let owned: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
