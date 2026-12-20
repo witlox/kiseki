@@ -9329,3 +9329,48 @@ check passed.
   - Still owed: env wiring after the naming conflict is settled, a
     per-tenant cap from the control plane, a rejection metric, and the
     I-NG7 refusal record.
+- **Phase 18g N8 built (2026-12-19): lease admission on a draining node
+  follows I-NG14.**
+  - `LeaseStore::acquire` refused every acquire while draining. I-NG14
+    admits a lease whose TTL ends inside the quiesce window. Production
+    was the layer in the wrong; the kernel matches the spec.
+  - It now calls the verified `lease_acquire_on_node_allowed`.
+  - The old test `drain_rejects_new_acquires` asserted the off-spec
+    behaviour: a 30 s lease inside a 59.5 s window. It is replaced by
+    `drain_admits_only_a_lease_that_ends_inside_the_window`, which
+    failed before the fix. Mutant `I-NG14-drain-ttl.patch` (refuse
+    all) fails it.
+  - **Limit, stated so it is not read as enforcement:** no production
+    code calls `begin_drain`. The node-drain flow does not reach the
+    lease store, so the draining input is true only in tests. The
+    status table reads PARTIAL.
+  - The `kernel-coverage` depth-1 count now includes the kernel:
+    129/152, 23 allowlisted. That is a reference, not a trigger.
+  - Owed: ADR-042 §16.1 phase 6. Connect node drain to `begin_drain`,
+    then un-defer the two `@drain` scenarios.
+- **Two stale verified-status rows corrected (2026-12-19).** I-D2 and
+  I-A6 still read UNBUILT ("emits nothing"). Re-checked against the
+  code, both are WIRED since #429 and #430, with tests named in the
+  rows. The test-quality findings in the old I-A6 row (a self-asserting
+  `kiseki-control` test, three unbound BDD steps) still stand.
+- **Keyserver test timeouts root-caused (2026-12-20): a port race in
+  the harness.**
+  - The intermittent 60 s timeouts in `keyserver_binary.rs`, earlier
+    `node_client_fetches_the_current_key` and this time
+    `break_glass_shred_needs_the_tenant_or_a_second_admin_and_the_window`,
+    were diagnosed through the harness's own report (#430):
+    `kiseki-keyserver: stopped error=keyserver gRPC: bind
+    127.0.0.1:41051: Address already in use`, exit code 1.
+  - `free_port()` released a `bind(0)` port. Under a loaded Tier 1 run,
+    another connection's source port took it in the ~1.2 s before the
+    keyserver bound it.
+  - **Fix:** `free_port()` picks below the kernel's ephemeral range
+    (20000–32000; this host and Linux default to 32768–60999), so the
+    kernel never hands the port out. The walk is seeded per process and
+    skips bound ports.
+  - **No test or mutant:** it is a race with no deterministic falsifier.
+    The evidence is the logged bind error. The suite passes 11/11 alone.
+  - The acceptance fixture's `free_port`
+    (`kiseki-acceptance/tests/steps/keyserver_fixture.rs:59`) has the
+    same shape and is not changed. It is owed if it shows the same
+    symptom.

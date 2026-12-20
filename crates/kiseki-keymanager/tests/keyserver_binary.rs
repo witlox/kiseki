@@ -29,12 +29,33 @@ use common::{crl_pem, member_cert, role_cert, role_cert_with_serial, test_ca, Te
 
 const BIN: &str = env!("CARGO_BIN_EXE_kiseki-keyserver");
 
+/// A port that is free now and that the kernel will not hand to anyone
+/// else before the keyserver binds it.
+///
+/// `bind(0)` draws from the ephemeral range (Linux: 32768-60999), the
+/// same range outbound connections take their source ports from. Under a
+/// loaded Tier 1 run another connection took a released port in the
+/// second before the keyserver bound it (2026-12-20: "bind
+/// 127.0.0.1:41051: Address already in use", the keyserver exited 1 and
+/// the test timed out at 60 s). A port below the range is never chosen by
+/// the kernel, so only another test choosing the same number could take
+/// it; the walk is seeded per process (nextest runs each test as one) and
+/// skips ports already bound.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    use std::sync::atomic::{AtomicU32, Ordering};
+    const LOW: u32 = 20_000;
+    const SPAN: u32 = 12_000; // 20000..32000, below 32768
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let seed = std::process::id().wrapping_mul(7_919);
+    for _ in 0..SPAN {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = LOW + seed.wrapping_add(n.wrapping_mul(104_729)) % SPAN;
+        let port = u16::try_from(port).expect("below 32768");
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no free port in {LOW}..{}", LOW + SPAN);
 }
 
 /// Kill the child on drop so a failed assertion leaves no process.
