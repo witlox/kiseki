@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/pnfs_ds_server.rs b/crates/kiseki-gateway/src/pnfs_ds_server.rs
+--- a/crates/kiseki-gateway/src/pnfs_ds_server.rs
++++ b/crates/kiseki-gateway/src/pnfs_ds_server.rs
+@@ -630,7 +630,7 @@
+     // Translate kernel offset to composition-absolute (mirrors op_read_ds
+     // for the legacy stripe-FH shape; one-segment-N-mirrors layouts use
+     // stripe_index=0 so abs_offset == offset).
+-    let abs_offset = if fh_shape(fh) == FhShape::WholeSegment {
++    let abs_offset = if true || fh_shape(fh) == FhShape::WholeSegment { // MUTANT (19b): legacy WRITE uses whole-segment offsets.
+         offset
+     } else {
+         let stripe_base = u64::from(fh.stripe_index).saturating_mul(ctx.stripe_size_bytes);

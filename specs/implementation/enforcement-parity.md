@@ -9883,9 +9883,40 @@ check passed.
     killed.
   - **Figures:**
     - kernel coverage 131/152 → 133/153 (both pNFS handle predicates
-      gained a caller);
+      gained a caller; the admissible set is unchanged, see the review
+      below);
     - proven production functions 160 → 161 (the README table sum);
     - unit 22's row 7 → 8 fns.
   - I-PN1 refines I-T1; it is not a safety lemma, so the lemma gate does
     not move. The I-PN1 map row reads WIRED; no tagged scenario drives a
     DS over the wire.
+  - **Adversary review of #457: merge with follow-ups. It found no
+    correctness or security defect; the DS admits exactly the handles it
+    admitted before.**
+    - **F1, Medium, fixed:** legacy READ and WRITE offset translation was
+      unpinned. A mutant forcing whole-segment math survived in each.
+      - The READ test now asserts the offset the gateway saw.
+      - A new WRITE test reads the buffer back at the absolute offset.
+      - Mutants `I-PN1-legacy-read-offset` and `-legacy-write-offset`,
+        killed.
+    - **F2, Medium, fixed:** legacy revocation was unpinned.
+      - `putfh_refuses_a_recalled_legacy_fh4` covers it. It recalls the
+        handle through a `#[cfg(test)]` hook, because production recalls
+        go through cached layouts, which hold only whole-segment
+        handles. In production a legacy handle is never recalled.
+      - Mutant `I-PN1-legacy-revocation`, killed.
+    - **F3, Low, records corrected:** the whole-segment predicate's
+      `stripe_index` conjunct cannot fail at its only caller, so the
+      admissible set is unchanged. N12 is closed by the decided split,
+      not by a behaviour change. A mutant dropping that conjunct
+      survives every test; only Lean catches it.
+    - **F4, Low, fixed although it predates this change:** the legacy
+      stripe base used a plain multiply. With `overflow-checks` on and
+      `KISEKI_PNFS_STRIPE_BYTES` unbounded, it could panic. It is now
+      `saturating_mul`. It was never reachable by an attacker: it needs
+      a valid MAC.
+    - **F5, Low, fixed:** the README row now names both predicates.
+    - F6 and F7, information only: the Lean contract matches the Rust,
+      and body 7 is the new function. The witnesses show the predicate
+      is consistent, not that the contract is non-vacuous; all eight
+      bodies share that pattern.

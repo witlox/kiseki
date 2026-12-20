@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/pnfs_ds_server.rs b/crates/kiseki-gateway/src/pnfs_ds_server.rs
+--- a/crates/kiseki-gateway/src/pnfs_ds_server.rs
++++ b/crates/kiseki-gateway/src/pnfs_ds_server.rs
+@@ -490,7 +490,7 @@
+             fh.stripe_index,
+         ),
+         FhShape::LegacyStripe => crate::pnfs_security_kernel::pnfs_fh_valid_on_ds_legacy_stripe(
+-            is_revoked,
++            false, // MUTANT (19b): a recalled legacy handle passes.
+             mac_matches,
+             fh.expiry_ms,
+             now_ms,

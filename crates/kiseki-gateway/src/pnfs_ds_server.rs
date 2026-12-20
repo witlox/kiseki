@@ -546,7 +546,7 @@ async fn op_read_ds<G: GatewayOps + Send + Sync + 'static>(
     let (abs_offset, bounded_count) = if fh_shape(fh) == FhShape::WholeSegment {
         (offset, u64::from(count))
     } else {
-        let stripe_base = u64::from(fh.stripe_index) * ctx.stripe_size_bytes;
+        let stripe_base = u64::from(fh.stripe_index).saturating_mul(ctx.stripe_size_bytes);
         let stripe_end = stripe_base.saturating_add(ctx.stripe_size_bytes);
         let abs = stripe_base.saturating_add(offset);
         let max_count = stripe_end.saturating_sub(abs);
@@ -633,7 +633,7 @@ async fn op_write_ds<G: GatewayOps + Send + Sync + 'static>(
     let abs_offset = if fh_shape(fh) == FhShape::WholeSegment {
         offset
     } else {
-        let stripe_base = u64::from(fh.stripe_index) * ctx.stripe_size_bytes;
+        let stripe_base = u64::from(fh.stripe_index).saturating_mul(ctx.stripe_size_bytes);
         stripe_base.saturating_add(offset)
     };
 
@@ -967,6 +967,9 @@ mod tests {
         reads: AtomicU64,
         writes: AtomicU64,
         fixed_response: Vec<u8>,
+        /// Offset of the last `read` — lets the legacy-shape test assert
+        /// the stripe-relative translation reached the gateway.
+        last_read_offset: std::sync::Mutex<Option<u64>>,
         /// Last `WriteRequest::name` seen — lets the #127 pNFS-half test
         /// assert the DS COMMIT named the composition it minted.
         last_name: std::sync::Mutex<Option<String>>,
@@ -990,9 +993,10 @@ mod tests {
     impl GatewayOps for TrackingGateway {
         async fn read(
             &self,
-            _req: ReadRequest,
+            req: ReadRequest,
         ) -> Result<crate::ops::ReadResponse, crate::error::GatewayError> {
             self.reads.fetch_add(1, Ordering::SeqCst);
+            *self.last_read_offset.lock().expect("last_read_offset") = Some(req.offset);
             Ok(crate::ops::ReadResponse {
                 data: self.fixed_response.clone(),
                 eof: false,
@@ -1044,6 +1048,7 @@ mod tests {
                 reads: AtomicU64::new(0),
                 writes: AtomicU64::new(0),
                 fixed_response: vec![0xee; 4096],
+                last_read_offset: std::sync::Mutex::new(None),
                 last_name: std::sync::Mutex::new(None),
                 chain_calls: std::sync::Mutex::new(Vec::new()),
             }),
@@ -1238,6 +1243,75 @@ mod tests {
         assert!(state.current_fh.is_none());
     }
 
+    /// 19b review F2: a recalled legacy per-stripe handle is refused at
+    /// PUTFH, like a recalled whole-segment one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn putfh_refuses_a_recalled_legacy_fh4() {
+        let key = derive_pnfs_fh_mac_key(&[0xab; 32], &[0xcd; 16]);
+        let mgr = Arc::new(crate::pnfs::MdsLayoutManager::new(
+            key.clone(),
+            crate::pnfs::MdsLayoutConfig {
+                stripe_size_bytes: 1_048_576,
+                layout_ttl_ms: 300_000,
+                max_entries: 100,
+                storage_ds_addrs: vec!["n1:2052".into()],
+                max_stripes_per_layout: 64,
+            },
+        ));
+        let (base, _) = make_ctx();
+        let ctx = DsContext {
+            gateway: Arc::clone(&base.gateway),
+            mac_key: key.clone(),
+            stripe_size_bytes: 1_048_576,
+            rt: tokio::runtime::Handle::current(),
+            now_ms: fixed_clock(1_000),
+            mds_layout_manager: Some(Arc::clone(&mgr)),
+            write_buffers: Arc::new(crate::pnfs_write_buffer::DsWriteBuffers::new()),
+        };
+        let fh = issue_fh(&key, 5_000, 3);
+        let mut buf = XdrWriter::new();
+        buf.write_opaque(&fh.encode());
+        let inner = buf.into_bytes();
+        let mut state = DsCompoundState::default();
+        let (status, _) = op_putfh_ds(&mut XdrReader::new(&inner), &ctx, &mut state).await;
+        assert_eq!(
+            status,
+            nfs4_status::NFS4_OK,
+            "a live legacy handle was refused"
+        );
+        mgr.revoke_for_test(&fh);
+        let mut state = DsCompoundState::default();
+        let (status, _) = op_putfh_ds(&mut XdrReader::new(&inner), &ctx, &mut state).await;
+        assert_eq!(
+            status,
+            nfs4_status::NFS4ERR_BADHANDLE,
+            "a recalled legacy handle passed"
+        );
+        assert!(state.current_fh.is_none());
+    }
+
+    /// 19b review F1: a WRITE under a legacy per-stripe handle lands at
+    /// the composition-absolute offset (`stripe_index * stripe_size +
+    /// offset`), not at the stripe-relative one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn write_under_a_legacy_fh4_lands_at_the_absolute_offset() {
+        let (ctx, key) = make_ctx();
+        let fh = issue_fh(&key, 5_000, 3);
+        let comp = fh.composition_id;
+        let state = DsCompoundState {
+            current_fh: Some(fh),
+        };
+        let w = write_args(8192, b"legacy");
+        let (st, _) = op_write_ds(&mut XdrReader::new(&w), &ctx, &state).await;
+        assert_eq!(st, nfs4_status::NFS4_OK);
+        let abs = 3 * ctx.stripe_size_bytes + 8192;
+        let (at_abs, _) = ctx.write_buffers.read(comp, abs, 6);
+        assert_eq!(
+            at_abs, b"legacy",
+            "the write did not land at the absolute offset"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn putfh_with_expired_fh4_returns_badhandle() {
         let (ctx, key) = make_ctx(); // now_ms = 1000
@@ -1294,9 +1368,18 @@ mod tests {
         let (status, _) = op_read_ds(&mut reader, &ctx, &state).await;
         assert_eq!(status, nfs4_status::NFS4_OK);
         assert_eq!(ctx.gateway.reads.load(Ordering::SeqCst), 1);
-        // Sanity check we'd compute the absolute offset correctly.
+        // A legacy per-stripe handle's offset is stripe-relative: the
+        // gateway must see the composition-absolute offset (19b, F1).
         let expected_abs = u64::from(stripe_index) * ctx.stripe_size_bytes + client_offset;
         assert_eq!(expected_abs, 3 * 1_048_576 + 8192);
+        assert_eq!(
+            *ctx.gateway
+                .last_read_offset
+                .lock()
+                .expect("last_read_offset"),
+            Some(expected_abs),
+            "the legacy offset was not translated"
+        );
         // Suppress unused-mut warning since this test mutates state for
         // construction only.
         let _ = state.current_fh.take();
@@ -1526,6 +1609,7 @@ mod tests {
             reads: AtomicU64::new(0),
             writes: AtomicU64::new(0),
             fixed_response: vec![0xee; 4096],
+            last_read_offset: std::sync::Mutex::new(None),
             last_name: std::sync::Mutex::new(None),
             chain_calls: std::sync::Mutex::new(Vec::new()),
         });
