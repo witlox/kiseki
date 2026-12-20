@@ -35,6 +35,11 @@ grace were each shown by a probe in a scratch copy of the tree.
      not a native-envelope property.
 2. **Init does not check that the namespace belongs to the caller's
    tenant.**
+   - *Update 2026-12-20:* the ordinary write path had the same hole and
+     is fixed. `write_impl` refuses a write naming another tenant's
+     namespace (`NamespaceNotFound`). Multipart init cannot get the same
+     check without a trait change, because `GatewayOps::start_multipart`
+     takes no tenant. That is part of D35.
    - Tenant B, with a matching certificate, can init, write parts and
      complete into tenant A's namespace. `upload_part_internal` then
      encrypts under the namespace owner's keys.

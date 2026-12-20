@@ -2295,6 +2295,56 @@ mod tests {
         assert_eq!(counter.with_label_values(&[tenant.as_str()]).get(), 1);
     }
 
+    /// I-T1: tenant B, with a certificate that matches its own payload
+    /// tenant, cannot write into tenant A's namespace by `put_object`.
+    #[tokio::test]
+    async fn a_tenant_cannot_write_into_another_tenants_namespace() {
+        let (gw, server) = make_server();
+        register_namespace(&gw).await; // owned by org()
+        let tenant_b = OrgId(uuid::Uuid::from_bytes([2; 16]));
+        let b = principal_with_san(&format!("spiffe://kiseki/tenant/{}", tenant_b.0));
+        let cf_b = np::ControlFields {
+            tenant_id: Some(org_to_proto(tenant_b)),
+            ..ctrl()
+        };
+        let err = server
+            .put_object(
+                &b,
+                np::PutObjectRequest {
+                    control: Some(cf_b.clone()),
+                    namespace_id: Some(ns_to_proto(ns())),
+                    name: "intruder".into(),
+                    data: b"y".to_vec(),
+                },
+            )
+            .await
+            .expect_err("tenant B wrote into tenant A's namespace");
+        // NOT_FOUND with the same message as a namespace that does not
+        // exist, so the refusal does not tell the two apart.
+        assert_eq!(err.code(), tonic::Code::NotFound, "{err:?}");
+        let missing = NamespaceId(uuid::Uuid::from_bytes([9; 16]));
+        let absent = server
+            .put_object(
+                &b,
+                np::PutObjectRequest {
+                    control: Some(cf_b.clone()),
+                    namespace_id: Some(ns_to_proto(missing)),
+                    name: "intruder".into(),
+                    data: b"y".to_vec(),
+                },
+            )
+            .await
+            .expect_err("a write to a missing namespace succeeded");
+        assert_eq!(absent.code(), tonic::Code::NotFound, "{absent:?}");
+        assert_eq!(
+            err.message().replace(&ns().0.to_string(), "<ns>"),
+            absent.message().replace(&missing.0.to_string(), "<ns>"),
+            "the cross-tenant refusal is distinguishable from a missing namespace"
+        );
+        // Multipart init is not covered: `GatewayOps::start_multipart`
+        // takes no tenant (D35, owed).
+    }
+
     #[tokio::test]
     async fn put_object_accepts_when_san_tenant_matches_payload() {
         let (gw, server) = make_server();

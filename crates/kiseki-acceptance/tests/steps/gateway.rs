@@ -71,7 +71,9 @@ async fn given_s3_view(w: &mut KisekiWorld, name: String, _wm: u64) {
 #[given(regex = r#"^a client issues NFS READ for "(\S+)" offset (\d+) length (\S+)$"#)]
 async fn given_nfs_read(w: &mut KisekiWorld, _path: String, _offset: u64, _len: String) {
     // Write data through pipeline so there's something to read.
-    let ns = w.ensure_namespace("default", "shard-default");
+    let ns = w
+        .ensure_namespace_in_gateway("default", "shard-default")
+        .await;
     let resp = w
         .gateway_write("default", b"nfs-read-test-data")
         .await
@@ -189,7 +191,8 @@ async fn when_gw_receives_plaintext(_w: &mut KisekiWorld, _gw: String) {
 #[then("the gateway:")]
 async fn then_gateway_steps(w: &mut KisekiWorld) {
     // Full write pipeline: plaintext → encrypt → store → composition.
-    w.ensure_namespace("default", "shard-default");
+    w.ensure_namespace_in_gateway("default", "shard-default")
+        .await;
     let resp = w.gateway_write("default", b"nfs-write-data").await;
     assert!(
         resp.is_ok(),
@@ -229,7 +232,8 @@ async fn when_gw_receives_data(_w: &mut KisekiWorld, _gw: String) {
 #[then("the gateway encrypts the data for the delta payload")]
 async fn then_encrypts_for_delta(w: &mut KisekiWorld) {
     // Small file: write through pipeline.
-    w.ensure_namespace("default", "shard-default");
+    w.ensure_namespace_in_gateway("default", "shard-default")
+        .await;
     let resp = w.gateway_write("default", &[0xab; 256]).await;
     assert!(resp.is_ok());
     w.last_composition_id = Some(resp.unwrap().composition_id);
@@ -1596,9 +1600,13 @@ async fn given_priority_hint(w: &mut KisekiWorld, _priority: String) {
 #[when("the gateway schedules the request against concurrent workload traffic")]
 async fn when_gw_schedules(w: &mut KisekiWorld) {
     // Write through gateway — scheduling is implicit.
-    w.ensure_namespace("default", "shard-default");
+    w.ensure_namespace_in_gateway("default", "shard-default")
+        .await;
     let result = w.gateway_write("default", b"scheduled-request").await;
-    assert!(result.is_ok(), "scheduled request should succeed");
+    assert!(
+        result.is_ok(),
+        "scheduled request should succeed: {result:?}"
+    );
 }
 
 #[then(regex = r#"^the request is placed in the (\S+) QoS class$"#)]
@@ -1615,7 +1623,8 @@ async fn then_qos_class(w: &mut KisekiWorld, _class: String) {
 async fn then_priority_rejected(w: &mut KisekiWorld) {
     // I-WA14: rejected hints don't affect the data path.
     // Verify the gateway still processes writes even after hint rejection.
-    w.ensure_namespace("default", "shard-default");
+    w.ensure_namespace_in_gateway("default", "shard-default")
+        .await;
     let resp = w.gateway_write("default", b"after-rejected-hint").await;
     assert!(resp.is_ok(), "request should proceed despite rejected hint");
 }
@@ -1710,7 +1719,8 @@ async fn then_caller_queue_only(w: &mut KisekiWorld) {
 #[then("data-path requests continue to be accepted")]
 async fn then_data_path_accepts(w: &mut KisekiWorld) {
     // Backpressure telemetry does not block the data path.
-    w.ensure_namespace("default", "shard-default");
+    w.ensure_namespace_in_gateway("default", "shard-default")
+        .await;
     let resp = w.gateway_write("default", b"data-path-continues").await;
     assert!(
         resp.is_ok(),
@@ -1817,7 +1827,8 @@ async fn then_rpcs_inherit_ref(w: &mut KisekiWorld) {
 async fn then_mounts_without_ref(w: &mut KisekiWorld) {
     // I-WA1, I-WA2: no advisory = normal data path.
     // Verify a gateway without advisory still works.
-    w.ensure_namespace("default", "shard-default");
+    w.ensure_namespace_in_gateway("default", "shard-default")
+        .await;
     let resp = w.gateway_write("default", b"no-advisory-mount").await;
     assert!(
         resp.is_ok(),
@@ -1845,7 +1856,8 @@ async fn when_requests_with_hints(_w: &mut KisekiWorld) {
 async fn then_ignores_advisory(w: &mut KisekiWorld) {
     // When advisory is disabled, all annotations are ignored.
     // Verify the gateway still processes requests normally.
-    w.ensure_namespace("default", "shard-default");
+    w.ensure_namespace_in_gateway("default", "shard-default")
+        .await;
     let resp = w.gateway_write("default", b"advisory-disabled").await;
     assert!(resp.is_ok(), "gateway should work with advisory disabled");
 }
@@ -1854,7 +1866,8 @@ async fn then_ignores_advisory(w: &mut KisekiWorld) {
 async fn then_default_scheduling(w: &mut KisekiWorld) {
     // Default scheduling = no QoS differentiation.
     // Verify a read-write roundtrip works at baseline.
-    w.ensure_namespace("default", "shard-default");
+    w.ensure_namespace_in_gateway("default", "shard-default")
+        .await;
     let resp = w
         .gateway_write("default", b"default-scheduling")
         .await
@@ -1876,7 +1889,8 @@ async fn then_default_scheduling(w: &mut KisekiWorld) {
 async fn then_no_regression(w: &mut KisekiWorld) {
     // I-WA12: disabling advisory causes zero correctness regression.
     // Verify the full write-read pipeline still works.
-    w.ensure_namespace("default", "shard-default");
+    w.ensure_namespace_in_gateway("default", "shard-default")
+        .await;
     let resp = w
         .gateway_write("default", b"no-regression-test")
         .await

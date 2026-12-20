@@ -2939,6 +2939,24 @@ impl InMemoryGateway {
         // BDDs / acceptance tests stay green:
         //   `req.tier` → `namespace.tier_policy[0]` → `"default"`.
         let ns_for_pool = self.compositions.namespace(req.namespace_id);
+        // I-T1: a namespace belongs to one tenant. A write naming another
+        // tenant is refused before any crypto or storage work, with the
+        // same message as a namespace that does not exist. Before this,
+        // the write went through and was stored under the namespace
+        // owner's tenant (found 2026-12-20). The refusal still returns
+        // sooner than the missing-namespace path, which fails only at
+        // `create` after the chunk writes: a timing difference, recorded.
+        if let Some(ns) = ns_for_pool.as_ref() {
+            if ns.tenant_id != req.tenant_id {
+                tracing::warn!("gateway write: rejected — namespace belongs to another tenant");
+                return Err(GatewayError::NamespaceNotFound(
+                    kiseki_composition::error::CompositionError::NamespaceNotFound(
+                        req.namespace_id,
+                    )
+                    .to_string(),
+                ));
+            }
+        }
         let preferred_class = req
             .tier
             .as_deref()

@@ -9706,3 +9706,78 @@ check passed.
     ADR" wording is corrected.
   - Four ADR042 patches that went stale from the edit were regenerated,
     and all are killed.
+- **I-T1: a write into another tenant's namespace is refused
+  (2026-12-20).** Found while tracing D35's namespace-ownership item.
+  - **The gap:** `InMemoryGateway::write_impl` took the tenant from the
+    namespace, not the request, and never compared the two.
+    - Shown by a test: tenant B, with a certificate matching its own
+      payload tenant, wrote into tenant A's namespace through native
+      `put_object`. The object was stored under A.
+    - Every single-object write reaches `write_impl` (S3, NFS, the pNFS
+      DS flush, native). Multipart does not. On S3 the case is moot today,
+      because S3 serves every request as the bootstrap tenant (the
+      2026-12-15 escalation, row 1).
+  - **The fix:** a write whose tenant differs from the namespace owner
+    is refused as `NamespaceNotFound` before any crypto or storage work,
+    with the same message as a namespace that does not exist.
+  - **Test:** `a_tenant_cannot_write_into_another_tenants_namespace`,
+    which failed before the fix with the object stored. **Mutants:**
+    `I-T1-namespace-owner-write` and `I-T1-refusal-indistinguishable`,
+    killed by that unit test. `run-mutant.sh` cannot run them, because
+    no scenario is tagged `@lemma:I-T1`.
+  - The compare is inline, like the read path. The verified
+    `is_same_tenant_u128` sits in `kiseki-control`, which the gateway
+    does not depend on.
+  - **Lemma verdict unchanged.** I-T1's bridge hypothesis concerns cache
+    admission. The evidence row records the write-side fix as a note.
+  - **Not covered:** multipart init, because `start_multipart` takes no
+    tenant (D35).
+  - **Adversary review: BLOCK, both findings fixed in the same PR.**
+    - **F1, High:** three `@library` BDD scenarios in
+      `protocol-gateway.feature` went red.
+      - Their steps registered `default` under `org-pharma` in the
+        standalone `comp_store` only, then wrote through the gateway,
+        whose `default` is owned by `org-test`
+        (`tests/world/legacy.rs:119`).
+      - **The harness relied on the cross-tenant write.** The 18
+        gateway-writing steps in `gateway.rs` and `protocol.rs` now use
+        `ensure_namespace_in_gateway`, which registers the namespace
+        under the writer.
+    - **F2, Medium:** the first refusal's message differed from a
+      missing namespace's. It is now identical; pinned by the test and
+      mutant `I-T1-refusal-indistinguishable`.
+      - **Still leaking, recorded:**
+        - timing: the missing-namespace path fails only at `create`,
+          after its chunk writes, which also leaves orphan chunks;
+        - composition level: cross-tenant get and delete answer
+          PermissionDenied, not NotFound;
+        - S3 CreateBucket answers 200 for a bucket another tenant owns.
+    - **F3–F6, Low, no change needed:**
+      - an unknown namespace is refused by every `create` path;
+      - forwarded writes are re-checked on the leader;
+      - nothing with side effects runs before the check;
+      - no production writer crosses tenants. One behaviour change: S3
+        or NFS writes into an admin-created namespace of a non-bootstrap
+        tenant now answer NotFound.
+    - **F7, recorded:**
+      - the S3 SigV4 path and the non-proxy native branch are not
+        exercised;
+      - no test pins that nothing is chunk-written on refusal.
+    - **F8:** the records were corrected (existence, surfaces, how the
+      mutant was killed).
+  - **Full BDD (Tier 2) on the branch: 399 of 408 passed in the first
+    run, which overlapped a reviewer's scratch build.**
+    - On a quiet re-run, 7 of the 9 failures passed. They were cluster
+      startups that timed out under load.
+    - **Main's Tier 2 has been red since `b2a3a6bb` (2026-12-19).** The
+      I-A6 tuning scenario (`authentication.feature:74`) expected one
+      audit record with an exact description. That commit made the
+      change record `: requested` before acting and `: applied` after,
+      so the step could never match.
+      - Runs 50569504061, 50572882764 and 50577901344 each failed on
+        that step, one of them also on the throughput flake. The last
+        green run is at `a4c05e32`.
+      - The step now requires both records, in order, by the admin.
+      - The scenario passes locally.
+    - The drained-voter scenario (`multi-node-raft.feature:699`)
+      failed once under load and passed twice when run alone.
