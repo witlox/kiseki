@@ -10246,3 +10246,31 @@ check passed.
     - Not a security hole meanwhile: under TLS the fabric listener admits
       fabric node certificates only.
   - S0 therefore ships nothing. The next slice is S1.
+- **D38b S1 built (2026-12-20, branch `parity/mgmt-plane-s1`):** the
+  cluster management listener.
+  - **`KISEKI_MGMT_ADDR`.** When set, `ControlService`,
+    `KeyManagerService`, `AdminService` and `StorageAdminService` serve on
+    their own listener, with the same TLS and the same per-service guards.
+  - **Unset:** they share the data listener with a warning (D38c-a).
+  - **Refused:** an address equal to `KISEKI_DATA_ADDR`.
+  - `LogService` and the fabric stay on the data listener.
+  - **Tests:**
+    - config unit test `mgmt_addr_is_optional_distinct_and_parsed`;
+    - `@integration` scenario "A separate management listener takes the
+      cluster management services". A cluster admin reads
+      `ClusterStatus` on the management port; the data port answers
+      `UNIMPLEMENTED` for StorageAdmin and KeyManager; a tenant is still
+      refused rotation there; a fabric node still reaches `LogService` on
+      the data port.
+  - **Mutants**, all killed: `D38b-mgmt-addr-honoured`,
+    `D38b-mgmt-keeps-key-guard`, `D38b-mgmt-addr-distinct`.
+  - **Unset path re-run:** the data-port scenario and the SRE scenario
+    still pass.
+  - **Not in S1:**
+    - the per-plane fabric peer list moved here from S0, now S1b;
+    - `KISEKI_MGMT_PEERS` and `ForwardAuditEvent`, which go with S3;
+    - the tenant plane, S4.
+  - **Clients are unchanged.** `kiseki-admin` and the harnesses still dial
+    the data port. That works while the variable is unset, and a
+    deployment that sets it must point clients at the new address.
+  - Lemma: none moves. This is the ADR-026 layer, not a theorem lemma.

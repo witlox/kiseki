@@ -3965,45 +3965,66 @@ pub async fn run_main(
         };
     let control_svc =
         tonic::service::interceptor::InterceptedService::new(control_svc, control_interceptor);
-    let router = builder.add_service(control_svc);
+    // D38b S1: the cluster management services. They are built once as
+    // routes and mounted either on their own listener (`KISEKI_MGMT_ADDR`)
+    // or, unset, on the data listener with a warning (D38c-a).
+    //
     // Escalation 2026-12-20: with TLS, the node's `KeyManagerService` applies
-    // the keyserver's role table (`authorize_key_service`). Before, a tenant
-    // certificate could rotate the node's system key.
-    // Escalation 2026-12-20 (D-ADV-1): with TLS, `LogService` admits fabric
-    // node certificates only and `AdminService` cluster admins only. The
-    // data listener admits any cluster-CA certificate, a tenant's included,
-    // so before this both were open to every tenant workload.
-    let router = if cfg.tls.is_some() {
-        router
+    // the keyserver's role table (`authorize_key_service`) and `AdminService`
+    // admits cluster admins only. ADR-025: StorageAdminService is for
+    // cluster admins, and for SREs on the closed per-RPC tables of §H5
+    // (D29f); its guard records the caller's identity for the audit log
+    // (I-A6). The guards stay on whichever listener serves these, since
+    // every listener admits any cluster-CA certificate. Without TLS there
+    // is no certificate to check (development profile).
+    let mgmt_routes = if cfg.tls.is_some() {
+        tonic::service::Routes::new(control_svc)
             .add_service(crate::storage_admin::StorageAdminAuthz::guarding(
                 key_svc,
                 crate::storage_admin::authorize_key_service,
             ))
             .add_service(crate::storage_admin::StorageAdminAuthz::guarding(
-                log_svc,
-                crate::storage_admin::authorize_log_service,
-            ))
-            .add_service(crate::storage_admin::StorageAdminAuthz::guarding(
                 admin_svc,
                 crate::storage_admin::authorize_admin_service,
             ))
+            .add_service(crate::storage_admin::StorageAdminAuthz::new(
+                storage_admin_svc,
+            ))
     } else {
-        router
+        tonic::service::Routes::new(control_svc)
             .add_service(key_svc)
-            .add_service(log_svc)
             .add_service(admin_svc)
+            .add_service(storage_admin_svc)
     };
-    // ADR-025: StorageAdminService is for cluster admins, and for SREs on
-    // the closed per-RPC tables of §H5 (D29f). With TLS configured the
-    // guard refuses every other certificate or RPC and records the
-    // caller's identity for the audit log (I-A6). Without TLS there is no
-    // certificate to check (development profile).
+    let (router, mgmt_router) = if let Some(mgmt_addr) = cfg.mgmt_addr {
+        tracing::info!(
+            %mgmt_addr,
+            "cluster management services on their own listener (D38b)"
+        );
+        let mgmt_router = builder.clone().add_routes(mgmt_routes);
+        (
+            builder.add_routes(tonic::service::Routes::default()),
+            Some((mgmt_addr, mgmt_router)),
+        )
+    } else {
+        tracing::warn!(
+            addr = %cfg.data_addr,
+            "KISEKI_MGMT_ADDR unset: cluster management services share the data \
+             listener (D38c-a; set it to separate the management network)"
+        );
+        (builder.add_routes(mgmt_routes), None)
+    };
+    // Escalation 2026-12-20 (D-ADV-1): with TLS, `LogService` admits fabric
+    // node certificates only. The data listener admits any cluster-CA
+    // certificate, a tenant's included, so before this it was open to every
+    // tenant workload. It is data-plane (node-internal) and stays here.
     let mut router = if cfg.tls.is_some() {
-        router.add_service(crate::storage_admin::StorageAdminAuthz::new(
-            storage_admin_svc,
+        router.add_service(crate::storage_admin::StorageAdminAuthz::guarding(
+            log_svc,
+            crate::storage_admin::authorize_log_service,
         ))
     } else {
-        router.add_service(storage_admin_svc)
+        router.add_service(log_svc)
     };
     // 2026-06-01: spawn the TCP-framed fabric listener BEFORE moving
     // `cluster_chunk_server` into the tonic Router. Both listeners
@@ -4259,6 +4280,45 @@ pub async fn run_main(
         tokio::spawn(async move {
             if let Err(e) = listener.run().await {
                 tracing::error!(error = %e, "TCP-framed native binding listener exited");
+            }
+        });
+    }
+
+    // D38b S1: the cluster management listener, when configured. Same TLS
+    // as the data listener (CA + CRL); the per-service guards decide who
+    // may call what. A bind failure stops the node.
+    if let Some((mgmt_addr, mgmt_router)) = mgmt_router {
+        let mgmt_tls =
+            listener_tls(cfg.tls.as_ref()).map_err(|e| format!("management gRPC listener: {e}"))?;
+        let listener = tokio::net::TcpListener::bind(mgmt_addr)
+            .await
+            .map_err(|e| format!("management gRPC bind {mgmt_addr}: {e}"))?;
+        if mgmt_tls.is_some() {
+            tracing::info!(%mgmt_addr, "management gRPC listening (mTLS)");
+        } else {
+            tracing::warn!(%mgmt_addr, "management gRPC listening (PLAINTEXT — development only)");
+        }
+        tokio::spawn(async move {
+            let served = match mgmt_tls {
+                Some(sc) => {
+                    mgmt_router
+                        .serve_with_incoming(kiseki_transport::grpc_tls::incoming(
+                            listener,
+                            &sc,
+                            "management",
+                        ))
+                        .await
+                }
+                None => {
+                    mgmt_router
+                        .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(
+                            listener,
+                        ))
+                        .await
+                }
+            };
+            if let Err(e) = served {
+                tracing::error!(error = %e, "management gRPC listener exited");
             }
         });
     }

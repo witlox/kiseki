@@ -70,6 +70,12 @@ pub struct ServerConfig {
     /// pNFS Data Server listener address (ADR-038 §D9). Default `:2052`.
     /// `None` disables the DS endpoint; if pNFS is enabled, must be set.
     pub ds_addr: Option<SocketAddr>,
+    /// Cluster management listener (`KISEKI_MGMT_ADDR`, D38b S1). When
+    /// set, `ControlService`, `KeyManagerService`, `AdminService` and
+    /// `StorageAdminService` move off the data listener onto this one.
+    /// Unset, they share the data listener with a warning (D38c-a; ADR-026
+    /// makes the management network optional).
+    pub mgmt_addr: Option<SocketAddr>,
     /// Optional override for per-peer DS endpoints. Same
     /// `id=host:port` format as `raft_peers`. When unset, the
     /// runtime derives DS addrs from `raft_peers` by substituting
@@ -257,6 +263,10 @@ impl ServerConfig {
             other => Some(other.parse().expect("invalid KISEKI_PORTMAP_ADDR")),
         };
 
+        let mgmt_addr =
+            parse_mgmt_addr(std::env::var("KISEKI_MGMT_ADDR").ok().as_deref(), data_addr)
+                .unwrap_or_else(|e| panic!("{e}"));
+
         let metrics_addr = std::env::var("KISEKI_METRICS_ADDR")
             .unwrap_or_else(|_| "0.0.0.0:9090".into())
             .parse()
@@ -380,12 +390,38 @@ impl ServerConfig {
             backup,
             spiffe_socket,
             ds_addr,
+            mgmt_addr,
             ds_peers,
             pnfs_enabled,
             pnfs,
             allow_plaintext_nfs,
         }
     }
+}
+
+/// `KISEKI_MGMT_ADDR` (D38b S1). Unset or empty: `None`, so the management
+/// services share the data listener. A value equal to `KISEKI_DATA_ADDR` is
+/// refused: two listeners cannot bind one address, and sharing is spelled
+/// by leaving the variable unset.
+///
+/// # Errors
+/// An unparsable address, or one equal to `data_addr`.
+pub fn parse_mgmt_addr(
+    raw: Option<&str>,
+    data_addr: SocketAddr,
+) -> Result<Option<SocketAddr>, String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let addr: SocketAddr = raw
+        .parse()
+        .map_err(|e| format!("invalid KISEKI_MGMT_ADDR {raw:?}: {e}"))?;
+    if addr == data_addr {
+        return Err(format!(
+            "KISEKI_MGMT_ADDR {addr} equals KISEKI_DATA_ADDR; leave it unset to share the data listener"
+        ));
+    }
+    Ok(Some(addr))
 }
 
 fn parse_backup_from_env() -> Option<BackupSettings> {
@@ -426,4 +462,26 @@ fn parse_backup_from_env() -> Option<BackupSettings> {
         include_data,
         cleanup_interval_secs,
     })
+}
+
+#[cfg(test)]
+mod mgmt_addr_tests {
+    use super::parse_mgmt_addr;
+
+    /// D38b S1: unset shares the data listener, a distinct address moves
+    /// the management services, and the data address itself is refused.
+    #[test]
+    fn mgmt_addr_is_optional_distinct_and_parsed() {
+        let data: std::net::SocketAddr = "10.0.0.5:9100".parse().unwrap();
+        assert_eq!(parse_mgmt_addr(None, data), Ok(None));
+        assert_eq!(parse_mgmt_addr(Some("  "), data), Ok(None));
+        assert_eq!(
+            parse_mgmt_addr(Some("192.168.1.5:9200"), data),
+            Ok(Some("192.168.1.5:9200".parse().unwrap()))
+        );
+        assert!(parse_mgmt_addr(Some("10.0.0.5:9100"), data)
+            .unwrap_err()
+            .contains("equals KISEKI_DATA_ADDR"));
+        assert!(parse_mgmt_addr(Some("mgmt-host"), data).is_err());
+    }
 }

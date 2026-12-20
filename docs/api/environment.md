@@ -22,6 +22,7 @@ lists them all.
 | `KISEKI_ADVISORY_ADDR` | `SocketAddr` | `0.0.0.0:9101` | Advisory gRPC listener address (isolated runtime) |
 | `KISEKI_S3_ADDR` | `SocketAddr` | `0.0.0.0:9000` | S3 HTTP gateway listener address |
 | `KISEKI_NFS_ADDR` | `SocketAddr` | `0.0.0.0:2049` | NFS server listener address |
+| `KISEKI_MGMT_ADDR` | `SocketAddr` | (unset) | Cluster management gRPC listener (D38b). When set, `ControlService`, `KeyManagerService`, `AdminService` and `StorageAdminService` move off the data listener onto this address, keeping their certificate checks. Unset, they share the data listener and the node logs a warning. Must differ from `KISEKI_DATA_ADDR`. |
 | `KISEKI_METRICS_ADDR` | `SocketAddr` | `0.0.0.0:9090` | Prometheus metrics and admin UI listener address |
 | `KISEKI_DATA_DIR` | `PathBuf` | (none) | Persistent storage directory. Every store under it is a fjall database, and a fjall database is a **directory**, not a single file (ADR-022 rev-7 removed the last `.redb` path). If unset, runs in-memory only. See [`admin/configuration.md`](../admin/configuration.md) for the layout. |
 | `KISEKI_NODE_ID` | `u64` | `0` | Raft node ID. 0 = single-node mode. |
