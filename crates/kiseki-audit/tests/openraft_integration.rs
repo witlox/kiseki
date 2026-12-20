@@ -39,6 +39,7 @@ fn make_event(
         tenant_id: tenant,
         actor: actor.into(),
         description: desc.into(),
+        origin_node: None,
     }
 }
 

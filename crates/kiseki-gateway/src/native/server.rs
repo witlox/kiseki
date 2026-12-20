@@ -250,6 +250,7 @@ impl ServerImpl {
             tenant_id: Some(tenant),
             actor: principal.to_owned(),
             description,
+            origin_node: None,
         }
     }
 

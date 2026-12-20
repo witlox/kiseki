@@ -181,6 +181,9 @@ impl Default for AuditLog {
 impl AuditOps for AuditLog {
     fn append(&self, mut event: AuditEvent) {
         stamp_if_zero(&mut event);
+        // Only the audit Raft group's apply may name an origin (D39e); a
+        // caller's value is not authenticated (S3c review F2).
+        event.origin_node = None;
         let mut shards = self.shards.lock().lock_or_die("store.shards");
         let key = event.tenant_id.map_or(ShardKey::System, ShardKey::Tenant);
         let shard = shards.entry(key).or_insert_with(|| AuditShard {
@@ -240,6 +243,48 @@ impl AuditOps for AuditLog {
 mod tests {
     use super::*;
 
+    /// S3c review F2: only the audit Raft group's apply may set
+    /// `origin_node`. A non-Raft store drops a caller's value, so it can
+    /// reach neither the cluster-admin view as an authenticated name nor a
+    /// tenant export (D39d).
+    #[test]
+    fn a_non_raft_store_drops_a_callers_origin_node() {
+        let tenant = OrgId(uuid::Uuid::from_bytes([3u8; 16]));
+        let event = AuditEvent {
+            sequence: SequenceNumber(0),
+            timestamp: stamped_now(),
+            event_type: AuditEventType::AdminAction,
+            tenant_id: Some(tenant),
+            actor: "a".into(),
+            description: "d".into(),
+            origin_node: Some("forged.example".into()),
+        };
+        let stores: Vec<(&str, Box<dyn AuditOps>)> = vec![
+            ("AuditLog", Box::new(AuditLog::new())),
+            (
+                "RaftAuditStore",
+                Box::new(crate::raft_store::RaftAuditStore::new()),
+            ),
+        ];
+        for (name, store) in stores {
+            store.append(event.clone());
+            let q = AuditQuery {
+                tenant_id: Some(tenant),
+                from: SequenceNumber(0),
+                limit: 10,
+                event_type: None,
+            };
+            let seen = store.query(&q);
+            assert_eq!(seen.len(), 1, "{name}");
+            assert_eq!(seen[0].origin_node, None, "{name}: query kept it");
+            assert_eq!(
+                store.tenant_export(tenant)[0].origin_node,
+                None,
+                "{name}: export kept it"
+            );
+        }
+    }
+
     /// I-A2 / I-A3: the query scope is the kernels' decision — a tenant
     /// query admits only that tenant's events, never another tenant's or a
     /// system event; the cluster-admin query admits only system events.
@@ -279,6 +324,7 @@ mod tests {
             tenant_id: tenant,
             actor: "test".into(),
             description: "test event".into(),
+            origin_node: None,
         }
     }
 
@@ -307,6 +353,7 @@ mod tests {
             tenant_id: None,
             actor: "kiseki-keymanager".into(),
             description: "system master key rotated".into(),
+            origin_node: None,
         }
     }
 

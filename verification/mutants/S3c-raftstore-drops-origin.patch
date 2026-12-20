@@ -1,0 +1,11 @@
+diff --git a/crates/kiseki-audit/src/raft_store.rs b/crates/kiseki-audit/src/raft_store.rs
+--- a/crates/kiseki-audit/src/raft_store.rs
++++ b/crates/kiseki-audit/src/raft_store.rs
+@@ -335,7 +335,6 @@
+         // Only the audit Raft group's apply may name an origin (D39e); a
+         // caller's value is not authenticated, and `AppendEventAt` would
+         // not persist it anyway (S3c review F2).
+-        event.origin_node = None;
+         let mut inner = self.inner.lock().lock_or_die("raft_store.inner");
+ 
+         let cmd = AuditCommand::AppendEventAt {

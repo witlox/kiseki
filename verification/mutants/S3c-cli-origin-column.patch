@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/bin/kiseki_admin.rs b/crates/kiseki-server/src/bin/kiseki_admin.rs
+--- a/crates/kiseki-server/src/bin/kiseki_admin.rs
++++ b/crates/kiseki-server/src/bin/kiseki_admin.rs
+@@ -2847,7 +2847,7 @@
+             json_str(e, "type").unwrap_or("?"),
+             json_str(e, "actor").unwrap_or("?"),
+             // D32c: `-` for a record committed locally.
+-            json_str(e, "origin_node").unwrap_or("-"),
++            json_str(e, "actor").unwrap_or("-"),
+             json_str(e, "description").unwrap_or(""),
+         );
+     }

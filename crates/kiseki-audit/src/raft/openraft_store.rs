@@ -11,6 +11,7 @@ use kiseki_raft::{
     tcp_transport, FjallRaftLogStore, KisekiNode, KisekiRaftConfig, MemLogStore,
     StubNetworkFactory, TcpNetworkFactory,
 };
+use openraft::type_config::async_runtime::WatchReceiver;
 use openraft::Raft;
 
 use kiseki_common::ids::{OrgId, SequenceNumber, ShardId};
@@ -34,6 +35,40 @@ use crate::raft_store::AuditCommand;
 use crate::store::AuditQuery;
 
 type C = AuditTypeConfig;
+
+/// Whether a forwarded record took effect (S3c).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppendedFrom {
+    /// Newly committed.
+    Applied,
+    /// Its `(origin_node, origin_seq)` was already committed: a retry.
+    Duplicate,
+}
+
+/// Why a forwarded record did not commit (S3c).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AppendFromError {
+    /// This node is not the group's leader; the hint, if known.
+    NotLeader(Option<u64>),
+    /// No commit, for another reason.
+    Unavailable,
+}
+
+/// `NotLeader` only for openraft's forward-to-leader answer: the forwarder
+/// re-resolves the leader on it, and retries in place on `Unavailable`
+/// (S3c review F8).
+fn map_append_error(
+    e: openraft::errors::RaftError<C, openraft::error::ClientWriteError<C>>,
+) -> AppendFromError {
+    use openraft::error::ClientWriteError;
+    use openraft::errors::RaftError;
+    match e {
+        RaftError::APIError(ClientWriteError::ForwardToLeader(hint)) => {
+            AppendFromError::NotLeader(hint.leader_id)
+        }
+        _ => AppendFromError::Unavailable,
+    }
+}
 
 /// OpenRaft-backed audit store.
 ///
@@ -213,6 +248,67 @@ impl OpenRaftAuditStore {
         Ok(())
     }
 
+    /// The audit group's current leader, if one is known.
+    pub async fn current_leader(&self) -> Option<u64> {
+        self.raft.current_leader().await
+    }
+
+    /// The current voters as `(raft_id, "host:port")`, read from the live
+    /// membership. Learners are excluded: only a voter may forward (S3
+    /// design). Empty before membership is initialized.
+    #[must_use]
+    pub fn voters(&self) -> Vec<(u64, String)> {
+        let metrics = self.raft.metrics();
+        let m = metrics.borrow_watched();
+        let membership = m.membership_config.membership();
+        let voters: std::collections::BTreeSet<u64> = membership.voter_ids().collect();
+        membership
+            .nodes()
+            .filter(|(id, _)| voters.contains(id))
+            .map(|(id, node)| (*id, node.addr.clone()))
+            .collect()
+    }
+
+    /// Commit a record forwarded by `origin_node`, at most once per
+    /// `(origin_node, origin_seq)` (S3c, D39e).
+    ///
+    /// `origin_node` is the FQDN the caller's certificate authenticated.
+    /// Any `origin_node` on `event` is ignored: the state machine sets the
+    /// field from the command, never from the caller.
+    ///
+    /// # Errors
+    /// `NotLeader` when this node cannot commit because another node leads;
+    /// `Unavailable` for any other failure.
+    pub async fn append_from(
+        &self,
+        origin_node: &str,
+        origin_seq: u64,
+        event: AuditEvent,
+    ) -> Result<AppendedFrom, AppendFromError> {
+        let mut event = event;
+        crate::store::stamp_if_zero(&mut event);
+        let resp = self
+            .raft
+            .client_write(AuditCommand::AppendEventFrom {
+                origin_node: origin_node.to_owned(),
+                origin_seq,
+                tenant_id: event.tenant_id.map(|o| *o.0.as_bytes()),
+                event_type: crate::raft_store::RaftAuditStore::event_type_to_str_pub(
+                    &event.event_type,
+                )
+                .to_owned(),
+                actor: event.actor,
+                description: event.description,
+                timestamp: event.timestamp,
+            })
+            .await
+            .map_err(map_append_error)?;
+        Ok(match resp.response() {
+            super::types::AuditResponse::Duplicate => AppendedFrom::Duplicate,
+            _ => AppendedFrom::Applied,
+        })
+    }
+
     /// Get the total event count from the state machine.
     pub async fn event_count(&self) -> u64 {
         let inner = self.state.lock().await;
@@ -288,6 +384,102 @@ impl OpenRaftAuditStore {
 #[cfg(test)]
 mod restart_tests {
     use super::*;
+
+    /// S3c review F8: a forward-to-leader answer is `NotLeader` with its
+    /// hint; a stopped group is `Unavailable`.
+    #[test]
+    fn append_errors_map_to_not_leader_only_on_forward_to_leader() {
+        use openraft::error::{ClientWriteError, ForwardToLeader};
+        use openraft::errors::{Fatal, RaftError};
+        let fwd = RaftError::APIError(ClientWriteError::ForwardToLeader(
+            ForwardToLeader::<C>::new(3, KisekiNode::new("n3.example:9103")),
+        ));
+        assert_eq!(map_append_error(fwd), AppendFromError::NotLeader(Some(3)));
+        let unknown = RaftError::APIError(ClientWriteError::ForwardToLeader(
+            ForwardToLeader::<C>::empty(),
+        ));
+        assert_eq!(map_append_error(unknown), AppendFromError::NotLeader(None));
+        let stopped = RaftError::<C, ClientWriteError<C>>::Fatal(Fatal::Stopped);
+        assert_eq!(map_append_error(stopped), AppendFromError::Unavailable);
+    }
+
+    /// S3c: the leader commits a forwarded record once per (FQDN, seq),
+    /// records the FQDN as `origin_node`, and reports leadership and voters
+    /// for the forwarding handler.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn append_from_commits_once_per_origin_and_records_the_fqdn() {
+        let mut peers = BTreeMap::new();
+        peers.insert(1, "storage-1.example:9103".to_owned());
+        let store = OpenRaftAuditStore::new(1, &peers, None)
+            .await
+            .expect("open");
+        store
+            .raft
+            .wait(Some(std::time::Duration::from_secs(10)))
+            .current_leader(1, "elected")
+            .await
+            .expect("elected");
+        assert_eq!(store.current_leader().await, Some(1));
+        assert_eq!(
+            store.voters(),
+            vec![(1, "storage-1.example:9103".to_owned())]
+        );
+        // A learner is a member but not a voter, and may not forward.
+        store
+            .raft
+            .add_learner(2, KisekiNode::new("storage-2.example:9103"), false)
+            .await
+            .expect("add learner");
+        store
+            .raft
+            .wait(Some(std::time::Duration::from_secs(10)))
+            .metrics(
+                |m| m.membership_config.membership().nodes().count() == 2,
+                "learner in membership",
+            )
+            .await
+            .expect("learner added");
+        assert_eq!(
+            store.voters(),
+            vec![(1, "storage-1.example:9103".to_owned())],
+            "a learner is not a voter"
+        );
+        let event = AuditEvent {
+            sequence: SequenceNumber(0),
+            timestamp: crate::store::stamped_now(),
+            event_type: crate::event::AuditEventType::AdminAction,
+            tenant_id: None,
+            actor: "CN=ops".into(),
+            description: "forwarded".into(),
+            origin_node: Some("caller-chosen.example".into()),
+        };
+        assert_eq!(
+            store
+                .append_from("storage-2.example", 9, event.clone())
+                .await,
+            Ok(AppendedFrom::Applied)
+        );
+        assert_eq!(
+            store
+                .append_from("storage-2.example", 9, event.clone())
+                .await,
+            Ok(AppendedFrom::Duplicate)
+        );
+        let all = store
+            .query(&AuditQuery {
+                tenant_id: None,
+                from: SequenceNumber(0),
+                limit: 10,
+                event_type: None,
+            })
+            .await;
+        assert_eq!(all.len(), 1);
+        assert_eq!(
+            all[0].origin_node.as_deref(),
+            Some("storage-2.example"),
+            "the origin is the one the leader authenticated, not the event's"
+        );
+    }
 
     /// D29a-i: events behind a snapshot survive a restart. Append, build
     /// a snapshot, purge the log behind it, shut down, reopen the same

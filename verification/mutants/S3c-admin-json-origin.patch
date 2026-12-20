@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/web/admin_extra.rs b/crates/kiseki-server/src/web/admin_extra.rs
+--- a/crates/kiseki-server/src/web/admin_extra.rs
++++ b/crates/kiseki-server/src/web/admin_extra.rs
+@@ -2898,7 +2898,7 @@
+         // D32c, D39e: the FQDN of the node whose forward committed the
+         // record; null for a record this node's group committed locally.
+         // Cluster-admin surface only; a tenant export omits it (D39d).
+-        "origin_node": e.origin_node,
++
+     })
+ }
+ 

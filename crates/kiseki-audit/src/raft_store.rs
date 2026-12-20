@@ -66,8 +66,12 @@ pub enum AuditCommand {
     /// one `(origin_node, origin_seq)` once. After `AppendEventAt` for the
     /// same postcard reason.
     AppendEventFrom {
-        /// The node that first emitted the record.
-        origin_node: u64,
+        /// The node that first emitted the record: its authenticated FQDN
+        /// (D39e, 2026-12-20; was the Raft id). The leader sets it from the
+        /// caller's certificate, never from the request. Changed while no
+        /// audit Raft group ran in production, so no persisted log holds the
+        /// old `u64` form.
+        origin_node: String,
         /// That node's sequence number for the record, unique per origin.
         origin_seq: u64,
         /// Tenant ID (None = system shard).
@@ -256,6 +260,7 @@ impl RaftAuditStore {
                     tenant_id: org_id,
                     actor: actor.clone(),
                     description: description.clone(),
+                    origin_node: None,
                 });
                 shard.tip = next_seq;
             }
@@ -327,6 +332,10 @@ impl AuditOps for RaftAuditStore {
     fn append(&self, event: AuditEvent) {
         let mut event = event;
         crate::store::stamp_if_zero(&mut event);
+        // Only the audit Raft group's apply may name an origin (D39e); a
+        // caller's value is not authenticated, and `AppendEventAt` would
+        // not persist it anyway (S3c review F2).
+        event.origin_node = None;
         let mut inner = self.inner.lock().lock_or_die("raft_store.inner");
 
         let cmd = AuditCommand::AppendEventAt {
@@ -424,6 +433,7 @@ mod tests {
             tenant_id: tenant,
             actor: "test".into(),
             description: "test event".into(),
+            origin_node: None,
         }
     }
 

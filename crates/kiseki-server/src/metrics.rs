@@ -915,6 +915,7 @@ async fn emit_cross_tenant_audit_posture(
             description: "cluster-admin cross-tenant audit reads permitted \
 (I-A3 downgrade) — operator opted in via KISEKI_AUDIT_CROSS_TENANT_READ=true"
                 .to_string(),
+            origin_node: None,
         });
         if let Err(e) = committed.await {
             auth.audit_cross_tenant_read = false;

@@ -1,10 +1,10 @@
 diff --git a/crates/kiseki-audit/src/raft/state_machine.rs b/crates/kiseki-audit/src/raft/state_machine.rs
 --- a/crates/kiseki-audit/src/raft/state_machine.rs
 +++ b/crates/kiseki-audit/src/raft/state_machine.rs
-@@ -148,9 +148,8 @@
+@@ -156,9 +156,8 @@
          } = cmd
          {
-             let seen = self.origins.entry(*origin_node).or_default();
+             let seen = self.origins.entry(origin_node.clone()).or_default();
 -            if !seen.insert(*origin_seq) {
 -                return false;
 -            }

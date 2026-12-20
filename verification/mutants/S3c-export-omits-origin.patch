@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-audit/src/raft/state_machine.rs b/crates/kiseki-audit/src/raft/state_machine.rs
+--- a/crates/kiseki-audit/src/raft/state_machine.rs
++++ b/crates/kiseki-audit/src/raft/state_machine.rs
+@@ -138,9 +138,7 @@
+         events.sort_by_key(|e| e.sequence);
+         // D39d: which node forwarded a record is cluster topology, not the
+         // tenant's to see.
+-        for e in &mut events {
+-            e.origin_node = None;
+-        }
++
+         events
+     }
+ 

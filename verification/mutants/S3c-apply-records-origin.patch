@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-audit/src/raft/state_machine.rs b/crates/kiseki-audit/src/raft/state_machine.rs
+--- a/crates/kiseki-audit/src/raft/state_machine.rs
++++ b/crates/kiseki-audit/src/raft/state_machine.rs
+@@ -234,7 +234,7 @@
+             tenant_id: org_id,
+             actor: actor.clone(),
+             description: description.clone(),
+-            origin_node,
++            origin_node: None,
+         });
+         shard.tip = next_seq;
+         self.event_count += 1;

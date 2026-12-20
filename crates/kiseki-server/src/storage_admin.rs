@@ -359,6 +359,7 @@ impl StorageAdminGrpc {
             tenant_id: None,
             actor: actor.to_owned(),
             description,
+            origin_node: None,
         }
     }
 
@@ -395,6 +396,7 @@ impl StorageAdminGrpc {
             tenant_id: None,
             actor: "storage-admin-rpc".into(),
             description,
+            origin_node: None,
         });
     }
 

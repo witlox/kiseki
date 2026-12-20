@@ -107,6 +107,7 @@ impl MemKeyStore {
             tenant_id,
             actor: "kiseki-keymanager".into(),
             description,
+            origin_node: None,
         }
     }
 

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-audit/src/raft/openraft_store.rs b/crates/kiseki-audit/src/raft/openraft_store.rs
+--- a/crates/kiseki-audit/src/raft/openraft_store.rs
++++ b/crates/kiseki-audit/src/raft/openraft_store.rs
+@@ -248,7 +248,7 @@
+         let voters: std::collections::BTreeSet<u64> = membership.voter_ids().collect();
+         membership
+             .nodes()
+-            .filter(|(id, _)| voters.contains(id))
++            .filter(|(id, _)| voters.contains(id) || true)
+             .map(|(id, node)| (*id, node.addr.clone()))
+             .collect()
+     }

@@ -347,6 +347,7 @@ impl AuditForwardHandler {
             tenant_id,
             actor: req.actor,
             description: req.description,
+            origin_node: None,
         };
         let origin = ForwardOrigin { raft_id, fabric_id };
         match self.sink.append_from(origin, req.origin_seq, event).await {
@@ -362,11 +363,123 @@ impl AuditForwardHandler {
     }
 }
 
+/// The audit Raft group as the forwarding handler's sink (S3c). The origin
+/// key is the authenticated FQDN, never the Raft id (D39e).
+#[async_trait::async_trait]
+impl AuditForwardSink for kiseki_audit::raft::OpenRaftAuditStore {
+    async fn current_leader(&self) -> Option<u64> {
+        kiseki_audit::raft::OpenRaftAuditStore::current_leader(self).await
+    }
+
+    fn voters(&self) -> Vec<(u64, String)> {
+        kiseki_audit::raft::OpenRaftAuditStore::voters(self)
+    }
+
+    async fn append_from(
+        &self,
+        origin: ForwardOrigin,
+        origin_seq: u64,
+        event: AuditEvent,
+    ) -> Result<Appended, SinkError> {
+        use kiseki_audit::raft::{AppendFromError, AppendedFrom};
+        match kiseki_audit::raft::OpenRaftAuditStore::append_from(
+            self,
+            &origin.fabric_id,
+            origin_seq,
+            event,
+        )
+        .await
+        {
+            Ok(AppendedFrom::Applied) => Ok(Appended::Applied),
+            Ok(AppendedFrom::Duplicate) => Ok(Appended::Duplicate),
+            Err(AppendFromError::NotLeader(_)) => Err(SinkError::NotLeader),
+            Err(AppendFromError::Unavailable) => {
+                Err(SinkError::Unavailable("audit group did not commit".into()))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
     use tonic::Code;
+
+    /// S3c: the real audit group behind the sink keys on the FQDN and
+    /// reports a retry as `Duplicate`; two origins sharing a Raft id but
+    /// not an FQDN are different records.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_raft_sink_keys_on_the_fqdn() {
+        let mut peers = std::collections::BTreeMap::new();
+        peers.insert(1, "n1.example.org:9103".to_owned());
+        let store = kiseki_audit::raft::OpenRaftAuditStore::new(1, &peers, None)
+            .await
+            .expect("open");
+        let sink: &dyn AuditForwardSink = &store;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while sink.current_leader().await != Some(1) {
+            assert!(Instant::now() < deadline, "not elected");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(sink.voters(), vec![(1, "n1.example.org:9103".to_owned())]);
+        let event = AuditEvent {
+            sequence: SequenceNumber(0),
+            timestamp: DeltaTimestamp {
+                hlc: HybridLogicalClock {
+                    physical_ms: 1,
+                    logical: 0,
+                    node_id: NodeId(2),
+                },
+                wall: WallTime {
+                    millis_since_epoch: 1,
+                    timezone: "UTC".into(),
+                },
+                quality: ClockQuality::Ntp,
+            },
+            event_type: AuditEventType::AdminAction,
+            tenant_id: None,
+            actor: "a".into(),
+            description: "d".into(),
+            origin_node: None,
+        };
+        let o = |fqdn: &str| ForwardOrigin {
+            raft_id: 2,
+            fabric_id: fqdn.into(),
+        };
+        assert_eq!(
+            sink.append_from(o("n2.example.org"), 5, event.clone())
+                .await,
+            Ok(Appended::Applied)
+        );
+        assert_eq!(
+            sink.append_from(o("n2.example.org"), 5, event.clone())
+                .await,
+            Ok(Appended::Duplicate)
+        );
+        assert_eq!(
+            sink.append_from(o("n9.example.org"), 5, event.clone())
+                .await,
+            Ok(Appended::Applied),
+            "the key is the FQDN, not the Raft id"
+        );
+        let q = kiseki_audit::store::AuditQuery {
+            tenant_id: None,
+            from: SequenceNumber(0),
+            limit: 10,
+            event_type: None,
+        };
+        let origins: Vec<_> = store
+            .query(&q)
+            .await
+            .into_iter()
+            .map(|e| e.origin_node)
+            .collect();
+        assert_eq!(
+            origins,
+            vec![Some("n2.example.org".into()), Some("n9.example.org".into())]
+        );
+    }
 
     struct FakeSink {
         leader: Option<u64>,
@@ -1091,6 +1204,7 @@ mod forwarder_tests {
             ]))),
             actor: "tenant-x".into(),
             description: "deleted".into(),
+            origin_node: None,
         }
     }
 
