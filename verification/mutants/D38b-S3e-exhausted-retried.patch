@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -848,8 +848,7 @@
+     use tonic::Code as C;
+     matches!(
+         code,
+-        C::Unavailable
+-            | C::ResourceExhausted
++        C::Unavailable // MUTANT: RESOURCE_EXHAUSTED final.
+             | C::DeadlineExceeded
+             | C::Aborted
+             | C::Unknown

@@ -1,0 +1,21 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -1278,13 +1278,10 @@
+         cert_pem: &[u8],
+         key_pem: &[u8],
+     ) -> Result<Self, String> {
+-        let mut tls = kiseki_transport::config::TlsConfig::client_config_requiring_server_role(
+-            ca_pem,
+-            cert_pem,
+-            key_pem,
+-            kiseki_transport::roles::ROLE_FABRIC,
+-        )
+-        .map_err(|e| e.to_string())?;
++        // MUTANT: host-name check only, no fabric role.
++        let (mut tls, _) =
++            kiseki_transport::config::TlsConfig::client_config(ca_pem, cert_pem, key_pem)
++                .map_err(|e| e.to_string())?;
+         tls.alpn_protocols = vec![b"h2".to_vec()];
+         Ok(Self {
+             peers: peers.into_iter().collect(),

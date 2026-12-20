@@ -788,3 +788,763 @@ mod tests {
         }
     }
 }
+
+// --- Follower side (D38b S3e) ----------------------------------------------
+
+/// The RPC to a leader, behind a trait so the retry policy is testable. The
+/// production transport requires the server to hold the fabric role (S3e-2).
+#[async_trait::async_trait]
+pub trait ForwardTransport: Send + Sync {
+    /// Send `req` to the node `leader`, giving up after `timeout`.
+    async fn forward(
+        &self,
+        leader: u64,
+        req: pb::ForwardAuditEventRequest,
+        timeout: std::time::Duration,
+    ) -> Result<pb::ForwardAuditEventResponse, Status>;
+}
+
+/// The forwarder's timing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForwardTiming {
+    /// How long one event may take before the audited action fails (I-A1).
+    pub deadline: std::time::Duration,
+    /// The longest single attempt.
+    pub attempt_timeout: std::time::Duration,
+    /// The pause between attempts.
+    pub backoff: std::time::Duration,
+}
+
+impl Default for ForwardTiming {
+    fn default() -> Self {
+        Self {
+            deadline: std::time::Duration::from_secs(15),
+            attempt_timeout: std::time::Duration::from_secs(5),
+            backoff: std::time::Duration::from_millis(50),
+        }
+    }
+}
+
+/// Why an event was not committed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ForwardFailure {
+    /// No commit within the deadline; the last reason.
+    Unavailable(String),
+    /// A leader refused the event outright; retrying cannot help.
+    Refused(String),
+}
+
+impl From<ForwardFailure> for kiseki_audit::error::AuditError {
+    fn from(_: ForwardFailure) -> Self {
+        Self::Unavailable
+    }
+}
+
+/// Whether a refusal from a leader is worth retrying with the same key.
+/// `RESOURCE_EXHAUSTED` is: the origin is over its rate (review F4), and a
+/// retry of an already-applied key may be refused for that reason too.
+#[must_use]
+pub fn retryable(code: tonic::Code) -> bool {
+    use tonic::Code as C;
+    matches!(
+        code,
+        C::Unavailable
+            | C::ResourceExhausted
+            | C::DeadlineExceeded
+            | C::Aborted
+            | C::Unknown
+            | C::Cancelled
+    )
+}
+
+/// The follower side: commits an event on the audit group, locally when this
+/// node leads and by forwarding otherwise, with one origin key per event.
+pub struct AuditForwarder {
+    sink: Arc<dyn AuditForwardSink>,
+    transport: Arc<dyn ForwardTransport>,
+    origin: ForwardOrigin,
+    sequence: Arc<kiseki_audit::origin::OriginSequence>,
+    timing: ForwardTiming,
+}
+
+impl AuditForwarder {
+    /// A forwarder for this node, known to the group as `origin`.
+    #[must_use]
+    pub fn new(
+        sink: Arc<dyn AuditForwardSink>,
+        transport: Arc<dyn ForwardTransport>,
+        origin: ForwardOrigin,
+        sequence: Arc<kiseki_audit::origin::OriginSequence>,
+        timing: ForwardTiming,
+    ) -> Self {
+        Self {
+            sink,
+            transport,
+            origin,
+            sequence,
+            timing,
+        }
+    }
+
+    /// Commit `event`, retrying with the same origin key until the deadline.
+    ///
+    /// # Errors
+    /// `Unavailable` when nothing committed within the deadline (the audited
+    /// action must then fail, I-A1); `Refused` when a leader refused it.
+    pub async fn commit(&self, event: &AuditEvent) -> Result<Appended, ForwardFailure> {
+        // One key per event, the same on every attempt: a retry of an
+        // applied event is a duplicate, never a second record.
+        let origin_seq = self.sequence.next().ok_or_else(|| {
+            ForwardFailure::Unavailable("this boot's origin sequence is exhausted".into())
+        })?;
+        let request = pb::ForwardAuditEventRequest {
+            origin_seq,
+            event_type: event_type_to_wire(&event.event_type).into(),
+            tenant_id: event
+                .tenant_id
+                .map(|t| t.0.as_bytes().to_vec())
+                .unwrap_or_default(),
+            actor: event.actor.clone(),
+            description: event.description.clone(),
+            timestamp: Some(timestamp_to_wire(&event.timestamp)),
+        };
+        let deadline = tokio::time::Instant::now() + self.timing.deadline;
+        let mut last = String::from("no audit-group leader");
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(ForwardFailure::Unavailable(last));
+            }
+            match self.sink.current_leader().await {
+                Some(leader) if leader == self.origin.raft_id => {
+                    match self
+                        .sink
+                        .append_from(self.origin.clone(), origin_seq, event.clone())
+                        .await
+                    {
+                        Ok(appended) => return Ok(appended),
+                        Err(SinkError::NotLeader) => last = "leadership moved".into(),
+                        Err(SinkError::Unavailable(why)) => last = why,
+                    }
+                }
+                Some(leader) => {
+                    let attempt = remaining.min(self.timing.attempt_timeout);
+                    match self
+                        .transport
+                        .forward(leader, request.clone(), attempt)
+                        .await
+                    {
+                        Ok(r) if r.applied => return Ok(Appended::Applied),
+                        Ok(_) => return Ok(Appended::Duplicate),
+                        Err(status) if retryable(status.code()) => {
+                            last = format!("leader {leader}: {}", status.message());
+                        }
+                        Err(status) => {
+                            return Err(ForwardFailure::Refused(format!(
+                                "leader {leader}: {:?}: {}",
+                                status.code(),
+                                status.message()
+                            )));
+                        }
+                    }
+                }
+                None => last = "no audit-group leader".into(),
+            }
+            let pause = self
+                .timing
+                .backoff
+                .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+            tokio::time::sleep(pause).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod forwarder_tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use tonic::Code;
+
+    struct ScriptedSink {
+        leaders: Mutex<VecDeque<Option<u64>>>,
+        local: Mutex<VecDeque<Result<Appended, SinkError>>>,
+        appended: Mutex<Vec<(ForwardOrigin, u64, AuditEvent)>>,
+    }
+
+    impl ScriptedSink {
+        fn new(leaders: &[Option<u64>]) -> Self {
+            Self {
+                leaders: Mutex::new(leaders.iter().copied().collect()),
+                local: Mutex::new(VecDeque::new()),
+                appended: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    /// Pop the next scripted value; the last one repeats.
+    fn next<T: Clone>(q: &Mutex<VecDeque<T>>, fallback: T) -> T {
+        let mut q = q.lock().unwrap();
+        if q.len() > 1 {
+            q.pop_front().unwrap()
+        } else {
+            q.front().cloned().unwrap_or(fallback)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AuditForwardSink for ScriptedSink {
+        async fn current_leader(&self) -> Option<u64> {
+            next(&self.leaders, None)
+        }
+        fn voters(&self) -> Vec<(u64, String)> {
+            Vec::new()
+        }
+        async fn append_from(
+            &self,
+            origin: ForwardOrigin,
+            origin_seq: u64,
+            event: AuditEvent,
+        ) -> Result<Appended, SinkError> {
+            let r = next(&self.local, Ok(Appended::Applied));
+            if r.is_ok() {
+                self.appended
+                    .lock()
+                    .unwrap()
+                    .push((origin, origin_seq, event));
+            }
+            r
+        }
+    }
+
+    struct ScriptedTransport {
+        results: Mutex<VecDeque<Result<bool, Code>>>,
+        calls: Mutex<Vec<(u64, pb::ForwardAuditEventRequest, Duration)>>,
+    }
+
+    impl ScriptedTransport {
+        fn new(results: &[Result<bool, Code>]) -> Self {
+            Self {
+                results: Mutex::new(results.iter().copied().collect()),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ForwardTransport for ScriptedTransport {
+        async fn forward(
+            &self,
+            leader: u64,
+            req: pb::ForwardAuditEventRequest,
+            timeout: Duration,
+        ) -> Result<pb::ForwardAuditEventResponse, Status> {
+            self.calls.lock().unwrap().push((leader, req, timeout));
+            next(&self.results, Ok(true))
+                .map(|applied| pb::ForwardAuditEventResponse { applied })
+                .map_err(|code| Status::new(code, "scripted"))
+        }
+    }
+
+    fn timing() -> ForwardTiming {
+        ForwardTiming {
+            deadline: Duration::from_millis(300),
+            attempt_timeout: Duration::from_millis(100),
+            backoff: Duration::from_millis(5),
+        }
+    }
+
+    fn event() -> AuditEvent {
+        AuditEvent {
+            sequence: SequenceNumber(0),
+            timestamp: DeltaTimestamp {
+                hlc: HybridLogicalClock {
+                    physical_ms: 7,
+                    logical: 2,
+                    node_id: NodeId(3),
+                },
+                wall: WallTime {
+                    millis_since_epoch: 7,
+                    timezone: "UTC".into(),
+                },
+                quality: ClockQuality::Ptp,
+            },
+            event_type: AuditEventType::DataDelete,
+            tenant_id: Some(OrgId(uuid::Uuid::from_bytes([
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+            ]))),
+            actor: "tenant-x".into(),
+            description: "deleted".into(),
+        }
+    }
+
+    fn forwarder(
+        sink: ScriptedSink,
+        transport: ScriptedTransport,
+    ) -> (
+        Arc<ScriptedSink>,
+        Arc<ScriptedTransport>,
+        AuditForwarder,
+        tempfile::TempDir,
+    ) {
+        let dir =
+            tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let seq = Arc::new(kiseki_audit::origin::OriginSequence::open(dir.path()).unwrap());
+        let sink = Arc::new(sink);
+        let transport = Arc::new(transport);
+        let origin = ForwardOrigin {
+            raft_id: 3,
+            fabric_id: "n3.example.org".into(),
+        };
+        let f = AuditForwarder::new(sink.clone(), transport.clone(), origin, seq, timing());
+        (sink, transport, f, dir)
+    }
+
+    #[tokio::test]
+    async fn the_leader_appends_locally_with_its_own_origin() {
+        let (sink, transport, f, _d) =
+            forwarder(ScriptedSink::new(&[Some(3)]), ScriptedTransport::new(&[]));
+        assert_eq!(f.commit(&event()).await, Ok(Appended::Applied));
+        assert!(transport.calls.lock().unwrap().is_empty());
+        let appended = sink.appended.lock().unwrap();
+        assert_eq!(appended.len(), 1);
+        assert_eq!(
+            appended[0].0,
+            ForwardOrigin {
+                raft_id: 3,
+                fabric_id: "n3.example.org".into()
+            }
+        );
+        assert_eq!(
+            appended[0].1 >> 40,
+            1,
+            "the value comes from this boot's OriginSequence"
+        );
+        assert_eq!(appended[0].2, event());
+    }
+
+    #[tokio::test]
+    async fn a_follower_forwards_and_retries_with_the_same_key() {
+        let (sink, transport, f, _d) = forwarder(
+            ScriptedSink::new(&[Some(1)]),
+            ScriptedTransport::new(&[
+                Err(Code::Unavailable),
+                Err(Code::ResourceExhausted),
+                Ok(false),
+            ]),
+        );
+        // A duplicate is still a commit: an earlier attempt applied it.
+        assert_eq!(f.commit(&event()).await, Ok(Appended::Duplicate));
+        let calls = transport.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(calls.iter().all(|(leader, _, _)| *leader == 1));
+        let key = calls[0].1.origin_seq;
+        assert!(
+            calls.iter().all(|(_, r, _)| r.origin_seq == key),
+            "one key per event"
+        );
+        assert!(calls.iter().all(|(_, _, t)| *t <= timing().attempt_timeout));
+        let r = &calls[0].1;
+        assert_eq!(r.event_type, pb::ForwardedAuditEventType::DataDelete as i32);
+        assert_eq!(r.tenant_id, (0u8..16).collect::<Vec<_>>());
+        assert_eq!(
+            (r.actor.as_str(), r.description.as_str()),
+            ("tenant-x", "deleted")
+        );
+        assert_eq!(r.timestamp, Some(timestamp_to_wire(&event().timestamp)));
+        assert!(sink.appended.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn each_event_takes_a_fresh_key() {
+        let (_, transport, f, _d) = forwarder(
+            ScriptedSink::new(&[Some(1)]),
+            ScriptedTransport::new(&[Ok(true)]),
+        );
+        f.commit(&event()).await.unwrap();
+        f.commit(&event()).await.unwrap();
+        let calls = transport.calls.lock().unwrap();
+        assert_ne!(calls[0].1.origin_seq, calls[1].1.origin_seq);
+    }
+
+    #[tokio::test]
+    async fn it_waits_for_a_leader_and_follows_leadership() {
+        // No leader, then this node leads but loses it mid-append, then node 2.
+        let sink = ScriptedSink::new(&[None, None, Some(3), Some(2)]);
+        sink.local
+            .lock()
+            .unwrap()
+            .push_back(Err(SinkError::NotLeader));
+        let (sink, transport, f, _d) = forwarder(sink, ScriptedTransport::new(&[Ok(true)]));
+        assert_eq!(f.commit(&event()).await, Ok(Appended::Applied));
+        let calls = transport.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, 2);
+        assert!(sink.appended.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_final() {
+        for code in [
+            Code::PermissionDenied,
+            Code::InvalidArgument,
+            Code::FailedPrecondition,
+            Code::Unimplemented,
+        ] {
+            let (_, transport, f, _d) = forwarder(
+                ScriptedSink::new(&[Some(1)]),
+                ScriptedTransport::new(&[Err(code)]),
+            );
+            assert!(
+                matches!(f.commit(&event()).await, Err(ForwardFailure::Refused(_))),
+                "{code:?}"
+            );
+            assert_eq!(transport.calls.lock().unwrap().len(), 1, "{code:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_committed_by_the_deadline_is_unavailable() {
+        let started = Instant::now();
+        let (_, transport, f, _d) = forwarder(
+            ScriptedSink::new(&[Some(1)]),
+            ScriptedTransport::new(&[Err(Code::Unavailable)]),
+        );
+        assert!(matches!(
+            f.commit(&event()).await,
+            Err(ForwardFailure::Unavailable(_))
+        ));
+        let elapsed = started.elapsed();
+        assert!(elapsed >= timing().deadline, "gave up early: {elapsed:?}");
+        assert!(elapsed < timing().deadline * 3, "overran: {elapsed:?}");
+        assert!(transport.calls.lock().unwrap().len() > 2, "it retried");
+        // With no leader at all, too.
+        let (_, _, f, _d) = forwarder(ScriptedSink::new(&[None]), ScriptedTransport::new(&[]));
+        assert!(matches!(
+            f.commit(&event()).await,
+            Err(ForwardFailure::Unavailable(_))
+        ));
+    }
+
+    #[test]
+    fn retry_classes() {
+        for c in [
+            Code::Unavailable,
+            Code::ResourceExhausted,
+            Code::DeadlineExceeded,
+            Code::Aborted,
+        ] {
+            assert!(retryable(c), "{c:?}");
+        }
+        for c in [
+            Code::PermissionDenied,
+            Code::InvalidArgument,
+            Code::FailedPrecondition,
+            Code::Unimplemented,
+            Code::Unauthenticated,
+        ] {
+            assert!(!retryable(c), "{c:?}");
+        }
+    }
+}
+
+/// The production transport (D38b S3e-2): `ForwardAuditEvent` over mTLS to
+/// the leader's management address, refusing any server whose certificate
+/// lacks the fabric role. `open_admin_channel` checks only the host name, so
+/// any CA-signed certificate at the leader's address could acknowledge a
+/// record that was never committed (I-A1); this connector cannot.
+pub struct GrpcForwardTransport {
+    peers: HashMap<u64, String>,
+    connector: tokio_rustls::TlsConnector,
+    channels: tokio::sync::Mutex<
+        HashMap<
+            u64,
+            pb::storage_admin_service_client::StorageAdminServiceClient<tonic::transport::Channel>,
+        >,
+    >,
+}
+
+impl GrpcForwardTransport {
+    /// A transport to `peers` (`(raft_id, "host:port")`, the management
+    /// addresses from `config::admin_forward_peers`), presenting this node's
+    /// certificate.
+    ///
+    /// # Errors
+    /// The TLS material does not parse.
+    pub fn new(
+        peers: Vec<(u64, String)>,
+        ca_pem: &[u8],
+        cert_pem: &[u8],
+        key_pem: &[u8],
+    ) -> Result<Self, String> {
+        let mut tls = kiseki_transport::config::TlsConfig::client_config_requiring_server_role(
+            ca_pem,
+            cert_pem,
+            key_pem,
+            kiseki_transport::roles::ROLE_FABRIC,
+        )
+        .map_err(|e| e.to_string())?;
+        tls.alpn_protocols = vec![b"h2".to_vec()];
+        Ok(Self {
+            peers: peers.into_iter().collect(),
+            connector: tokio_rustls::TlsConnector::from(Arc::new(tls)),
+            channels: tokio::sync::Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn channel(
+        &self,
+        addr: &str,
+    ) -> Result<
+        pb::storage_admin_service_client::StorageAdminServiceClient<tonic::transport::Channel>,
+        Status,
+    > {
+        let host = addr
+            .rsplit_once(':')
+            .map_or(addr, |(h, _)| h)
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        let name = rustls::pki_types::ServerName::try_from(host.to_owned())
+            .map_err(|e| Status::unavailable(format!("leader address {addr}: {e}")))?;
+        let (connector, target) = (self.connector.clone(), addr.to_owned());
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .map_err(|e| Status::unavailable(format!("leader address {addr}: {e}")))?
+            .connect_timeout(std::time::Duration::from_secs(3))
+            .connect_with_connector_lazy(tower::service_fn(move |_uri| {
+                let (connector, name, target) = (connector.clone(), name.clone(), target.clone());
+                async move {
+                    let tcp = tokio::net::TcpStream::connect(&target).await?;
+                    let tls = connector.connect(name, tcp).await?;
+                    Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(tls))
+                }
+            }));
+        Ok(pb::storage_admin_service_client::StorageAdminServiceClient::new(channel))
+    }
+}
+
+#[async_trait::async_trait]
+impl ForwardTransport for GrpcForwardTransport {
+    async fn forward(
+        &self,
+        leader: u64,
+        req: pb::ForwardAuditEventRequest,
+        timeout: std::time::Duration,
+    ) -> Result<pb::ForwardAuditEventResponse, Status> {
+        let addr = self.peers.get(&leader).ok_or_else(|| {
+            Status::unavailable(format!("leader {leader} has no management address"))
+        })?;
+        let mut client = {
+            let mut channels = self.channels.lock().await;
+            if let Some(c) = channels.get(&leader) {
+                c.clone()
+            } else {
+                let c = self.channel(addr)?;
+                channels.insert(leader, c.clone());
+                c
+            }
+        };
+        let mut request = tonic::Request::new(req);
+        request.set_timeout(timeout);
+        client
+            .forward_audit_event(request)
+            .await
+            .map(tonic::Response::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    struct LeaderSink {
+        log: Mutex<Vec<(ForwardOrigin, u64)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl AuditForwardSink for LeaderSink {
+        async fn current_leader(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn voters(&self) -> Vec<(u64, String)> {
+            vec![
+                (1, "n1.example.org:9100".into()),
+                (3, "n3.example.org:9100".into()),
+            ]
+        }
+        async fn append_from(
+            &self,
+            origin: ForwardOrigin,
+            origin_seq: u64,
+            _: AuditEvent,
+        ) -> Result<Appended, SinkError> {
+            let mut log = self.log.lock().unwrap();
+            if log.iter().any(|(o, s)| o == &origin && *s == origin_seq) {
+                return Ok(Appended::Duplicate);
+            }
+            log.push((origin, origin_seq));
+            Ok(Appended::Applied)
+        }
+    }
+
+    struct Pki {
+        ca: String,
+        issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+    }
+
+    impl Pki {
+        fn new() -> Self {
+            use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, KeyUsagePurpose};
+            let key = KeyPair::generate().unwrap();
+            let mut ca = CertificateParams::new(vec![]).unwrap();
+            ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+            let pem = ca.self_signed(&key).unwrap().pem();
+            Self {
+                ca: pem,
+                issuer: rcgen::Issuer::new(ca, key),
+            }
+        }
+
+        /// `(cert_pem, key_pem)` with `uri` and, for a server, `localhost`.
+        fn mint(&self, uri: &str, server: bool) -> (String, String) {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let names = if server {
+                vec!["localhost".to_owned()]
+            } else {
+                vec![]
+            };
+            let mut p = rcgen::CertificateParams::new(names).unwrap();
+            p.subject_alt_names
+                .push(rcgen::SanType::URI(uri.try_into().unwrap()));
+            (
+                p.signed_by(&key, &self.issuer).unwrap().pem(),
+                key.serialize_pem(),
+            )
+        }
+    }
+
+    /// Serve `ForwardAuditEvent` over mTLS with `server_uri` as the server's
+    /// identity; returns the port and the leader's sink.
+    async fn serve(pki: &Pki, server_uri: &str) -> (u16, Arc<LeaderSink>) {
+        let (cert, key) = pki.mint(server_uri, true);
+        let sc = Arc::new(
+            kiseki_transport::config::TlsConfig::server_config(
+                pki.ca.as_bytes(),
+                cert.as_bytes(),
+                key.as_bytes(),
+            )
+            .unwrap(),
+        );
+        let sink = Arc::new(LeaderSink {
+            log: Mutex::new(Vec::new()),
+        });
+        let grpc = crate::storage_admin::StorageAdminGrpc::for_tests()
+            .with_audit_forward(Arc::new(AuditForwardHandler::new(sink.clone(), 1, true)));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(pb::storage_admin_service_server::StorageAdminServiceServer::new(grpc))
+                .serve_with_incoming(kiseki_transport::grpc_tls::incoming(listener, &sc, "test")),
+        );
+        (port, sink)
+    }
+
+    fn request(seq: u64) -> pb::ForwardAuditEventRequest {
+        pb::ForwardAuditEventRequest {
+            origin_seq: seq,
+            event_type: pb::ForwardedAuditEventType::AdminAction.into(),
+            tenant_id: vec![],
+            actor: "ops".into(),
+            description: "x".into(),
+            timestamp: Some(timestamp_to_wire(&DeltaTimestamp {
+                hlc: HybridLogicalClock {
+                    physical_ms: 1,
+                    logical: 0,
+                    node_id: NodeId(3),
+                },
+                wall: WallTime {
+                    millis_since_epoch: 1,
+                    timezone: "UTC".into(),
+                },
+                quality: ClockQuality::Ntp,
+            })),
+        }
+    }
+
+    fn follower(pki: &Pki, port: u16) -> GrpcForwardTransport {
+        let (cert, key) = pki.mint("spiffe://cluster/fabric/n3.example.org", false);
+        GrpcForwardTransport::new(
+            vec![(1, format!("localhost:{port}"))],
+            pki.ca.as_bytes(),
+            cert.as_bytes(),
+            key.as_bytes(),
+        )
+        .unwrap()
+    }
+
+    /// Over a real mTLS connection the leader authenticates the follower,
+    /// binds it to voter 3, and a retry of the same key is a duplicate.
+    #[tokio::test]
+    async fn a_follower_forwards_over_mtls_and_is_bound_to_its_voter() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let pki = Pki::new();
+        let (port, sink) = serve(&pki, "spiffe://cluster/fabric/n1.example.org").await;
+        let t = follower(&pki, port);
+        let r = t
+            .forward(1, request(9), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(r.applied);
+        let r = t
+            .forward(1, request(9), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(!r.applied);
+        assert_eq!(
+            *sink.log.lock().unwrap(),
+            vec![(
+                ForwardOrigin {
+                    raft_id: 3,
+                    fabric_id: "n3.example.org".into()
+                },
+                9
+            )]
+        );
+        let err = t
+            .forward(2, request(10), Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code(),
+            tonic::Code::Unavailable,
+            "no address for voter 2"
+        );
+    }
+
+    /// A server at the leader's address whose certificate lacks the fabric
+    /// role is refused at the handshake: it can never acknowledge a record.
+    #[tokio::test]
+    async fn a_server_without_the_fabric_role_cannot_acknowledge() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let pki = Pki::new();
+        let (port, sink) = serve(
+            &pki,
+            "spiffe://kiseki/tenant/00000000-0000-0000-0000-0000000000a1",
+        )
+        .await;
+        let t = follower(&pki, port);
+        let err = t
+            .forward(1, request(9), Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(
+            retryable(err.code()),
+            "a transport failure is retried: {err:?}"
+        );
+        assert!(sink.log.lock().unwrap().is_empty());
+    }
+}
