@@ -10806,3 +10806,38 @@ check passed.
       call.
     - Recorded as a known weakness: `spawn` and `handle` name collisions
       decide two kernels' depth-2 liveness.
+- **Kernel-coverage fix merged (#469, 2026-12-20).**
+- **The three kernels it exposed (2026-12-20, branch
+  `parity/unshipped-kernels`):**
+  - `can_remove_device_state` (I-D5): already marked UNBUILT in
+    `enforcement-map.md`. The gate now agrees. No change.
+  - `is_consumer_stalled` (cited in the I-L4 row): stall detection is not
+    on the enforced GC path. The map row now says so.
+  - `shard_code_accepts_writes` (I-O6, Π) showed a **real production
+    gap**.
+    - `OpenRaftLogStore::precheck_append` and `submit_intents` checked
+      only the W4 maintenance flag.
+    - A merge source moved to `Retiring` by
+      `RaftShardStore::merge_shards` therefore went on accepting writes
+      and intents in production. The kernel, the in-memory store and the
+      legacy store all refuse them.
+    - The failing test showed `Ok(SequenceNumber(4))` for an append to a
+      Retiring shard.
+    - Fix: `ShardState::admit_write`, where the kernel decides and a
+      `match` picks the error, plus `ShardSmInner::effective_state`
+      (maintenance overrides lifecycle). All four append paths and
+      `shard_health` use them.
+    - Test: `write_admission_follows_the_lifecycle_state`. It covers
+      Splitting, Merging and Healthy admitted; Retiring refused for appends
+      and intents; maintenance refused for intents.
+    - Mutants `IO6-admit-write-kernel`, `-effective-state-maintenance`,
+      `-precheck-admits`, `-intents-admit`, `-memstore-admit` and
+      `-legacy-raft-admit` are all killed. `-intents-admit` survived until
+      the intent assertions were added; the original maintenance check on
+      that path had no test either.
+    - The map's I-O6 row is now **WIRED**. I-L16 stays UNBUILT and gains a
+      note: nothing enters a retired shard, but retire-only-when-empty is
+      still missing (#338).
+  - Kernel coverage: test-only went from 30 to **29**; depth 1 is
+    unchanged at 136/155.
+  - Lemma gate: I-O6 is Π, so no safety-lemma verdict moves.

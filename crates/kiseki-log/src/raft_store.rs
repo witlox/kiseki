@@ -778,14 +778,7 @@ impl LogOps for RaftLogStore {
                 .get(&req.shard_id)
                 .ok_or(LogError::ShardNotFound(req.shard_id))?;
 
-            match sm.info.state {
-                ShardState::Maintenance | ShardState::Retiring => {
-                    return Err(LogError::MaintenanceMode(req.shard_id));
-                }
-                ShardState::Election => return Err(LogError::LeaderUnavailable(req.shard_id)),
-                ShardState::QuorumLost => return Err(LogError::QuorumLost(req.shard_id)),
-                ShardState::Healthy | ShardState::Splitting | ShardState::Merging => {}
-            }
+            sm.info.state.admit_write(req.shard_id)?;
 
             if req.hashed_key < sm.info.range_start || req.hashed_key >= sm.info.range_end {
                 return Err(LogError::KeyOutOfRange(req.shard_id));

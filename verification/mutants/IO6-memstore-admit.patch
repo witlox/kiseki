@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-log/src/store.rs b/crates/kiseki-log/src/store.rs
+--- a/crates/kiseki-log/src/store.rs
++++ b/crates/kiseki-log/src/store.rs
+@@ -381,7 +381,7 @@
+             .get_mut(&req.shard_id)
+             .ok_or(LogError::ShardNotFound(req.shard_id))?;
+ 
+-        shard.reported_state().admit_write(req.shard_id)?;
++        let _ = shard.reported_state(); // MUTANT
+ 
+         if req.hashed_key < shard.info.range_start || req.hashed_key >= shard.info.range_end {
+             // ADR-034: during a split cutover, out-of-range writes that fall

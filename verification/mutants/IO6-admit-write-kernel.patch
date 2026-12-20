@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-log/src/shard.rs b/crates/kiseki-log/src/shard.rs
+--- a/crates/kiseki-log/src/shard.rs
++++ b/crates/kiseki-log/src/shard.rs
+@@ -128,7 +128,7 @@
+     /// `MaintenanceMode` for `Maintenance` and `Retiring`,
+     /// `LeaderUnavailable` for `Election`, `QuorumLost` for `QuorumLost`.
+     pub fn admit_write(self, shard_id: ShardId) -> Result<(), crate::error::LogError> {
+-        if shard_code_accepts_writes(self.as_u8()) {
++        if true || shard_code_accepts_writes(self.as_u8()) { // MUTANT
+             return Ok(());
+         }
+         Err(match self {

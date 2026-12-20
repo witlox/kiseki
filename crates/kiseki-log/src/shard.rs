@@ -117,6 +117,27 @@ impl ShardState {
         shard_code_accepts_writes(self.as_u8())
     }
 
+    /// Admit a write to a shard in this state (I-O6), or the error that
+    /// refuses it. The proven `shard_code_accepts_writes` kernel decides;
+    /// the `match` only picks the error. Every store's append path calls
+    /// this, so they cannot drift apart (before 2026-12-20 the production
+    /// Raft store checked only the maintenance flag and admitted writes to a
+    /// `Retiring` merge source).
+    ///
+    /// # Errors
+    /// `MaintenanceMode` for `Maintenance` and `Retiring`,
+    /// `LeaderUnavailable` for `Election`, `QuorumLost` for `QuorumLost`.
+    pub fn admit_write(self, shard_id: ShardId) -> Result<(), crate::error::LogError> {
+        if shard_code_accepts_writes(self.as_u8()) {
+            return Ok(());
+        }
+        Err(match self {
+            Self::Election => crate::error::LogError::LeaderUnavailable(shard_id),
+            Self::QuorumLost => crate::error::LogError::QuorumLost(shard_id),
+            _ => crate::error::LogError::MaintenanceMode(shard_id),
+        })
+    }
+
     /// Whether this shard is busy with a lifecycle operation (split or merge)
     /// and rejects the other operation (F-O6).
     #[must_use]

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-log/src/raft_store.rs b/crates/kiseki-log/src/raft_store.rs
+--- a/crates/kiseki-log/src/raft_store.rs
++++ b/crates/kiseki-log/src/raft_store.rs
+@@ -778,7 +778,7 @@
+                 .get(&req.shard_id)
+                 .ok_or(LogError::ShardNotFound(req.shard_id))?;
+ 
+-            sm.info.state.admit_write(req.shard_id)?;
++            let _ = &sm.info.state; // MUTANT
+ 
+             if req.hashed_key < sm.info.range_start || req.hashed_key >= sm.info.range_end {
+                 return Err(LogError::KeyOutOfRange(req.shard_id));
