@@ -1053,6 +1053,105 @@ async fn given_fresh_1_node_mtls(w: &mut KisekiWorld) {
     w.cluster.cluster_guard = Some(arc.lock_owned().await);
 }
 
+/// An mTLS channel to node-1's data port, presenting `cert`.
+async fn data_port_tls(w: &KisekiWorld, cert: &str, key: &str) -> tonic::transport::Channel {
+    use tonic::transport::{Certificate, Channel, ClientTlsConfig, Identity};
+    let certs = w.auth1_certs.as_ref().expect("no certs");
+    let guard = w.cluster.cluster_guard.as_ref().expect("no cluster");
+    let port = guard.node(1).ports.grpc_data;
+    let tls = ClientTlsConfig::new()
+        .ca_certificate(Certificate::from_pem(certs.ca_pem_text()))
+        .identity(Identity::from_pem(cert, key))
+        .domain_name("localhost");
+    Channel::from_shared(format!("https://127.0.0.1:{port}"))
+        .unwrap()
+        .tls_config(tls)
+        .unwrap()
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .connect()
+        .await
+        .expect("mTLS connect to the data-path port")
+}
+
+async fn tenant_data_channel(w: &KisekiWorld) -> tonic::transport::Channel {
+    let tenant = w
+        .auth1_certs
+        .as_ref()
+        .expect("no certs")
+        .mint_kiseki_tenant_cert("00000000-0000-0000-0000-000000000001");
+    data_port_tls(w, &tenant.cert_pem, &tenant.key_pem).await
+}
+
+#[then("a tenant certificate is refused LogService SetMaintenance as PERMISSION_DENIED")]
+async fn then_tenant_refused_log_service(w: &mut KisekiWorld) {
+    let mut c =
+        kiseki_proto::v1::log_service_client::LogServiceClient::new(tenant_data_channel(w).await);
+    let r = c
+        .set_maintenance(kiseki_proto::v1::SetMaintenanceRequest::default())
+        .await;
+    assert!(
+        denied(&r),
+        "a tenant reached LogService.SetMaintenance: {r:?}"
+    );
+}
+
+#[then("a tenant certificate is refused AdminService RestoreSnapshot as PERMISSION_DENIED")]
+async fn then_tenant_refused_admin_service(w: &mut KisekiWorld) {
+    let mut c = kiseki_proto::v1::admin_service_client::AdminServiceClient::new(
+        tenant_data_channel(w).await,
+    );
+    let r = c
+        .restore_snapshot(kiseki_proto::v1::RestoreSnapshotRequest::default())
+        .await;
+    assert!(
+        denied(&r),
+        "a tenant reached AdminService.RestoreSnapshot: {r:?}"
+    );
+}
+
+#[then("a tenant certificate is refused KeyManagerService RotateSystemKey as PERMISSION_DENIED")]
+async fn then_tenant_refused_key_service(w: &mut KisekiWorld) {
+    let mut c = kiseki_proto::v1::key_manager_service_client::KeyManagerServiceClient::new(
+        tenant_data_channel(w).await,
+    );
+    let r = c
+        .rotate_system_key(kiseki_proto::v1::RotateSystemKeyRequest::default())
+        .await;
+    assert!(denied(&r), "a tenant rotated the node's system key: {r:?}");
+}
+
+#[then("a fabric node certificate is not refused LogService ReadDeltas")]
+async fn then_fabric_reaches_log_service(w: &mut KisekiWorld) {
+    let node = w
+        .auth1_certs
+        .as_ref()
+        .expect("no certs")
+        .mint_cert_with_raw_san("node-9", "spiffe://cluster/fabric/node-9");
+    let mut c = kiseki_proto::v1::log_service_client::LogServiceClient::new(
+        data_port_tls(w, &node.cert_pem, &node.key_pem).await,
+    );
+    let r = c
+        .read_deltas(kiseki_proto::v1::ReadDeltasRequest::default())
+        .await;
+    assert!(!denied(&r), "the guard refused a fabric node: {r:?}");
+}
+
+#[then("a cluster admin certificate is not refused AdminService CreateSnapshot")]
+async fn then_admin_reaches_admin_service(w: &mut KisekiWorld) {
+    let admin = w
+        .auth1_certs
+        .as_ref()
+        .expect("no certs")
+        .mint_role_cert("ops-alice", "admin");
+    let mut c = kiseki_proto::v1::admin_service_client::AdminServiceClient::new(
+        data_port_tls(w, &admin.cert_pem, &admin.key_pem).await,
+    );
+    let r = c
+        .create_snapshot(kiseki_proto::v1::CreateSnapshotRequest::default())
+        .await;
+    assert!(!denied(&r), "the guard refused a cluster admin: {r:?}");
+}
+
 #[then("SetTuningParams with a tenant certificate is refused as PERMISSION_DENIED")]
 async fn then_tenant_cannot_tune(w: &mut KisekiWorld) {
     let tenant = w
