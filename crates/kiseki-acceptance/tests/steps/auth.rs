@@ -1084,29 +1084,28 @@ async fn tls_channel_to(
 }
 
 fn mgmt_port(w: &KisekiWorld) -> u16 {
-    w.cluster.name_index_state["mgmt-port"]
-        .parse()
-        .expect("the management listener's port")
+    w.cluster
+        .cluster_guard
+        .as_ref()
+        .expect("no cluster")
+        .node(1)
+        .ports
+        .grpc_mgmt
 }
 
 #[given("a 1-node mTLS cluster with a separate management listener")]
 async fn given_mtls_with_mgmt_listener(w: &mut KisekiWorld) {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .expect("a free port")
-        .port();
     let certs = std::sync::Arc::new(crate::steps::mtls_certs::MtlsCerts::generate(&[1]));
     let cluster = crate::steps::cluster_harness::ClusterHarness::start_mtls_with(
         1,
         std::sync::Arc::clone(&certs),
-        vec![("KISEKI_MGMT_ADDR".to_owned(), format!("127.0.0.1:{port}"))],
+        // The harness reserves the port with the node's others (review
+        // F6: a bind-`:0`-then-drop pick races the cluster's own allocation).
+        vec![("KISEKI_MGMT_ADDR".to_owned(), "per-node".to_owned())],
     )
     .await
     .expect("start the 1-node mTLS cluster with KISEKI_MGMT_ADDR");
     w.auth1_certs = Some(certs);
-    w.cluster
-        .name_index_state
-        .insert("mgmt-port".into(), port.to_string());
     let arc = std::sync::Arc::new(tokio::sync::Mutex::new(cluster));
     w.cluster.cluster_guard = Some(arc.lock_owned().await);
 }

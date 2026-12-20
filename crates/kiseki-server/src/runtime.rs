@@ -758,6 +758,22 @@ pub async fn run_main(
     // listener exists, so every one of them picks it up.
     install_raft_tls(cfg.tls.as_ref())?;
 
+    // D38b S1: node-to-node admin forwarding dials the peers' management
+    // listeners when this node has one, and refuses to start if a voter
+    // has none (review F1). Without a management listener, the fabric peers
+    // as before.
+    let admin_peers = crate::config::admin_forward_peers(
+        cfg.mgmt_addr,
+        &cfg.mgmt_peers,
+        &cfg.fabric_peers,
+        &cfg.raft_peers,
+        cfg.node_id,
+    )?;
+    tracing::info!(peers = ?admin_peers, "admin forwarding peers (D38b S1)");
+    // D38b S1 review F4: the data listener's shutdown also stops the
+    // management listener, so both drain on SIGTERM.
+    let (mgmt_stop_tx, mgmt_stop_rx) = tokio::sync::watch::channel(false);
+
     // --- Context construction ---
 
     // System disk detection (ADR-030). Boot-time snapshot — metric
@@ -3743,7 +3759,7 @@ pub async fn run_main(
                 cfg.node_id,
             )
             .with_forwarding(
-                cfg.fabric_peers.clone(),
+                admin_peers.clone(),
                 cfg.tls.as_ref().map(peer_client_tls).transpose()?,
             ),
         ));
@@ -3865,7 +3881,7 @@ pub async fn run_main(
             Arc::clone(ctrl),
             Arc::clone(raft),
             bootstrap_tenant.0.to_string(),
-            cfg.fabric_peers.clone(),
+            admin_peers.clone(),
             Arc::clone(&cluster_control_metrics_for_admin),
         );
     }
@@ -3953,6 +3969,8 @@ pub async fn run_main(
                 tracing::info!("data-path: SIGTERM received, draining...");
             }
         }
+        // D38b S1 review F4: the management listener drains with this one.
+        let _ = mgmt_stop_tx.send(true);
     };
 
     // ADR-025: ControlService's admin-only methods check the role the
@@ -3977,7 +3995,7 @@ pub async fn run_main(
     // (I-A6). The guards stay on whichever listener serves these, since
     // every listener admits any cluster-CA certificate. Without TLS there
     // is no certificate to check (development profile).
-    let mgmt_routes = if cfg.tls.is_some() {
+    let management_services = if cfg.tls.is_some() {
         tonic::service::Routes::new(control_svc)
             .add_service(crate::storage_admin::StorageAdminAuthz::guarding(
                 key_svc,
@@ -4001,7 +4019,7 @@ pub async fn run_main(
             %mgmt_addr,
             "cluster management services on their own listener (D38b)"
         );
-        let mgmt_router = builder.clone().add_routes(mgmt_routes);
+        let mgmt_router = builder.clone().add_routes(management_services);
         (
             builder.add_routes(tonic::service::Routes::default()),
             Some((mgmt_addr, mgmt_router)),
@@ -4012,7 +4030,7 @@ pub async fn run_main(
             "KISEKI_MGMT_ADDR unset: cluster management services share the data \
              listener (D38c-a; set it to separate the management network)"
         );
-        (builder.add_routes(mgmt_routes), None)
+        (builder.add_routes(management_services), None)
     };
     // Escalation 2026-12-20 (D-ADV-1): with TLS, `LogService` admits fabric
     // node certificates only. The data listener admits any cluster-CA
@@ -4298,22 +4316,26 @@ pub async fn run_main(
         } else {
             tracing::warn!(%mgmt_addr, "management gRPC listening (PLAINTEXT — development only)");
         }
+        let mut mgmt_stop_rx = mgmt_stop_rx;
+        let mgmt_stop = async move {
+            let _ = mgmt_stop_rx.wait_for(|stop| *stop).await;
+        };
         tokio::spawn(async move {
             let served = match mgmt_tls {
                 Some(sc) => {
                     mgmt_router
-                        .serve_with_incoming(kiseki_transport::grpc_tls::incoming(
-                            listener,
-                            &sc,
-                            "management",
-                        ))
+                        .serve_with_incoming_shutdown(
+                            kiseki_transport::grpc_tls::incoming(listener, &sc, "management"),
+                            mgmt_stop,
+                        )
                         .await
                 }
                 None => {
                     mgmt_router
-                        .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(
-                            listener,
-                        ))
+                        .serve_with_incoming_shutdown(
+                            tokio_stream::wrappers::TcpListenerStream::new(listener),
+                            mgmt_stop,
+                        )
                         .await
                 }
             };

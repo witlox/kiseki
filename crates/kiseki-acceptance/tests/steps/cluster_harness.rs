@@ -377,6 +377,20 @@ impl ClusterHarness {
             .map(|(id, port)| format!("{id}=127.0.0.1:{port}"))
             .collect::<Vec<_>>()
             .join(",");
+        // D38b S1: with per-node management listeners, every node learns
+        // the others' (KISEKI_MGMT_PEERS) for admin forwarding.
+        let mut extra_env = extra_env;
+        if extra_env
+            .iter()
+            .any(|(k, v)| k == "KISEKI_MGMT_ADDR" && v == "per-node")
+        {
+            let mgmt_peers = reservations
+                .iter()
+                .map(|(id, r)| format!("{id}=127.0.0.1:{}", r.ports().grpc_mgmt))
+                .collect::<Vec<_>>()
+                .join(",");
+            extra_env.push(("KISEKI_MGMT_PEERS".to_owned(), mgmt_peers));
+        }
         let ds_peers_env = reservations
             .iter()
             .map(|(id, r)| format!("{id}=127.0.0.1:{}", r.ports().ds_tcp))
@@ -807,6 +821,26 @@ pub async fn acquire_cluster_3_mtls() -> Result<Arc<Mutex<ClusterHarness>>, Stri
     .await
 }
 
+static CLUSTER_3_MTLS_MGMT: ClusterCell = OnceCell::const_new();
+
+/// Acquire a 3-node mTLS cluster in which every node serves the cluster
+/// management services on its own listener (`KISEKI_MGMT_ADDR`, D38b S1)
+/// and knows the others' (`KISEKI_MGMT_PEERS`).
+pub async fn acquire_cluster_3_mtls_mgmt() -> Result<Arc<Mutex<ClusterHarness>>, String> {
+    acquire_cached(
+        &CLUSTER_3_MTLS_MGMT,
+        "3-node mTLS with management listeners",
+        || {
+            ClusterHarness::start_mtls_with(
+                NODE_COUNT_3,
+                Arc::new(crate::steps::mtls_certs::MtlsCerts::generate(&[1, 2, 3])),
+                vec![("KISEKI_MGMT_ADDR".to_owned(), "per-node".to_owned())],
+            )
+        },
+    )
+    .await
+}
+
 static CLUSTER_3_AUDIT_XREAD: ClusterCell = OnceCell::const_new();
 
 /// Acquire a 3-node cluster started with `KISEKI_AUDIT_CROSS_TENANT_READ`
@@ -1136,7 +1170,13 @@ fn spawn_with_env(
         cmd.env("KISEKI_CHUNK_DEVICE_BYTES", bytes.to_string());
     }
     for (k, v) in extra_env {
-        cmd.env(k, v);
+        // D38b S1: `KISEKI_MGMT_ADDR=per-node` gives each node its own
+        // reserved management port.
+        if k == "KISEKI_MGMT_ADDR" && v == "per-node" {
+            cmd.env(k, format!("127.0.0.1:{}", ports.grpc_mgmt));
+        } else {
+            cmd.env(k, v);
+        }
     }
     cmd.envs(keyserver.node_env(node_id));
     if let Some(certs) = mtls_certs {

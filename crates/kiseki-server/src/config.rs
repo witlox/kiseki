@@ -76,6 +76,12 @@ pub struct ServerConfig {
     /// Unset, they share the data listener with a warning (D38c-a; ADR-026
     /// makes the management network optional).
     pub mgmt_addr: Option<SocketAddr>,
+    /// Peers' management listeners (`KISEKI_MGMT_PEERS`, `id=host:port`,
+    /// D38b S1). Read only when `mgmt_addr` is set: node-to-node admin
+    /// forwarding (`SubmitControlCommand`, retention holds, split and
+    /// merge) dials these instead of `fabric_peers`. See
+    /// [`admin_forward_peers`].
+    pub mgmt_peers: Vec<(u64, String)>,
     /// Optional override for per-peer DS endpoints. Same
     /// `id=host:port` format as `raft_peers`. When unset, the
     /// runtime derives DS addrs from `raft_peers` by substituting
@@ -266,6 +272,20 @@ impl ServerConfig {
         let mgmt_addr =
             parse_mgmt_addr(std::env::var("KISEKI_MGMT_ADDR").ok().as_deref(), data_addr)
                 .unwrap_or_else(|e| panic!("{e}"));
+        let mgmt_peers: Vec<(u64, String)> = std::env::var("KISEKI_MGMT_PEERS")
+            .unwrap_or_default()
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(|entry| {
+                let (id, addr) = entry
+                    .split_once('=')
+                    .unwrap_or_else(|| panic!("invalid KISEKI_MGMT_PEERS entry {entry:?}"));
+                let id: u64 = id
+                    .parse()
+                    .unwrap_or_else(|_| panic!("invalid KISEKI_MGMT_PEERS id {id:?}"));
+                (id, addr.to_owned())
+            })
+            .collect();
 
         let metrics_addr = std::env::var("KISEKI_METRICS_ADDR")
             .unwrap_or_else(|_| "0.0.0.0:9090".into())
@@ -391,6 +411,7 @@ impl ServerConfig {
             spiffe_socket,
             ds_addr,
             mgmt_addr,
+            mgmt_peers,
             ds_peers,
             pnfs_enabled,
             pnfs,
@@ -422,6 +443,43 @@ pub fn parse_mgmt_addr(
         ));
     }
     Ok(Some(addr))
+}
+
+/// The peer addresses node-to-node admin forwarding dials (D38b S1).
+///
+/// Without a management listener the admin services are on the data
+/// listener, so the forwarders dial `fabric_peers` as before. With one,
+/// the peers' data listeners no longer serve them: every other Raft voter
+/// must have a `KISEKI_MGMT_PEERS` entry, or the node refuses to start.
+/// Before this check a follower forwarded a retention hold, split or merge
+/// to the leader's data port and got `UNIMPLEMENTED`.
+///
+/// # Errors
+/// A management listener with a Raft voter missing from `mgmt_peers`.
+pub fn admin_forward_peers(
+    mgmt_addr: Option<SocketAddr>,
+    mgmt_peers: &[(u64, String)],
+    fabric_peers: &[(u64, String)],
+    raft_peers: &[(u64, String)],
+    node_id: u64,
+) -> Result<Vec<(u64, String)>, String> {
+    if mgmt_addr.is_none() {
+        return Ok(fabric_peers.to_vec());
+    }
+    let missing: Vec<u64> = raft_peers
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|id| *id != node_id && !mgmt_peers.iter().any(|(p, _)| p == id))
+        .collect();
+    if missing.is_empty() {
+        Ok(mgmt_peers.to_vec())
+    } else {
+        Err(format!(
+            "KISEKI_MGMT_ADDR is set but KISEKI_MGMT_PEERS lacks voter(s) {missing:?}: \
+             admin forwarding to them would reach a data listener that no longer \
+             serves the management services"
+        ))
+    }
 }
 
 fn parse_backup_from_env() -> Option<BackupSettings> {
@@ -483,5 +541,41 @@ mod mgmt_addr_tests {
             .unwrap_err()
             .contains("equals KISEKI_DATA_ADDR"));
         assert!(parse_mgmt_addr(Some("mgmt-host"), data).is_err());
+    }
+
+    /// D38b S1 review F1: with a management listener, admin forwarding
+    /// dials the management peers, and a voter without one is refused.
+    #[test]
+    fn admin_forwarding_follows_the_management_listener() {
+        use super::admin_forward_peers;
+        let mgmt: std::net::SocketAddr = "10.1.0.1:9200".parse().unwrap();
+        let fabric = vec![
+            (2, "10.0.0.2:9100".to_owned()),
+            (3, "10.0.0.3:9100".to_owned()),
+        ];
+        let mgmt_peers = vec![
+            (2, "10.1.0.2:9200".to_owned()),
+            (3, "10.1.0.3:9200".to_owned()),
+        ];
+        let raft = vec![
+            (1, "n1:9300".to_owned()),
+            (2, "n2:9300".to_owned()),
+            (3, "n3:9300".to_owned()),
+        ];
+        assert_eq!(
+            admin_forward_peers(None, &mgmt_peers, &fabric, &raft, 1),
+            Ok(fabric.clone())
+        );
+        assert_eq!(
+            admin_forward_peers(Some(mgmt), &mgmt_peers, &fabric, &raft, 1),
+            Ok(mgmt_peers.clone())
+        );
+        let err = admin_forward_peers(Some(mgmt), &mgmt_peers[..1], &fabric, &raft, 1).unwrap_err();
+        assert!(err.contains("[3]"), "{err}");
+        // A single node forwards to nobody, so it needs no peers.
+        assert_eq!(
+            admin_forward_peers(Some(mgmt), &[], &fabric, &raft[..1], 1),
+            Ok(Vec::new())
+        );
     }
 }

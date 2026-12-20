@@ -3,13 +3,13 @@ diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runt
 +++ b/crates/kiseki-server/src/runtime.rs
 @@ -3979,10 +3979,7 @@
      // is no certificate to check (development profile).
-     let mgmt_routes = if cfg.tls.is_some() {
+     let management_services = if cfg.tls.is_some() {
          tonic::service::Routes::new(control_svc)
 -            .add_service(crate::storage_admin::StorageAdminAuthz::guarding(
 -                key_svc,
 -                crate::storage_admin::authorize_key_service,
 -            ))
-+            .add_service(key_svc) // MUTANT: the key guard is dropped.
++            .add_service(key_svc) // MUTANT: the key guard is dropped (management listener).
              .add_service(crate::storage_admin::StorageAdminAuthz::guarding(
                  admin_svc,
                  crate::storage_admin::authorize_admin_service,

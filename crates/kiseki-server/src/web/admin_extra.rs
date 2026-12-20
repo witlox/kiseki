@@ -154,14 +154,30 @@ async fn api_topology_shards(State(state): State<UiState>) -> impl IntoResponse 
 /// from `KISEKI_DATA_ADDR`, defaulting to 9100. The split/merge
 /// bridges below dial this URL to invoke the local
 /// `StorageAdminService` gRPC.
+///
+/// D38b S1 review F2: with `KISEKI_MGMT_ADDR` set, `StorageAdminService`
+/// is on the management listener, so the bridges dial that port instead.
 fn local_data_endpoint_url() -> String {
-    let data_addr = std::env::var("KISEKI_DATA_ADDR").unwrap_or_else(|_| "0.0.0.0:9100".into());
-    let port = data_addr
-        .rsplit(':')
-        .next()
-        .and_then(|p| p.parse::<u16>().ok())
-        .unwrap_or(9100);
-    format!("http://127.0.0.1:{port}")
+    local_admin_endpoint_url(
+        std::env::var("KISEKI_DATA_ADDR").ok().as_deref(),
+        std::env::var("KISEKI_MGMT_ADDR").ok().as_deref(),
+    )
+}
+
+/// [`local_data_endpoint_url`] from the two variables' values.
+fn local_admin_endpoint_url(data_addr: Option<&str>, mgmt_addr: Option<&str>) -> String {
+    let data_addr = mgmt_addr
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(data_addr)
+        .unwrap_or("0.0.0.0:9100");
+    // A listener on the unspecified address is reachable on loopback; one
+    // bound to a specific interface (a management-network IP) only there.
+    match data_addr.parse::<std::net::SocketAddr>() {
+        Ok(addr) if addr.ip().is_unspecified() => format!("http://127.0.0.1:{}", addr.port()),
+        Ok(addr) => format!("http://{addr}"),
+        Err(_) => "http://127.0.0.1:9100".to_owned(),
+    }
 }
 
 /// Map a tonic `Status` to the right HTTP code + JSON body. Mirrors
@@ -3801,6 +3817,32 @@ fn parse_event_type(s: Option<&str>) -> Option<kiseki_audit::AuditEventType> {
 
 #[cfg(test)]
 mod tests {
+    /// D38b S1 review F2: the local bridges dial the management listener
+    /// when one is set, at its own interface unless it is unspecified.
+    #[test]
+    fn local_admin_endpoint_follows_the_management_listener() {
+        assert_eq!(
+            local_admin_endpoint_url(None, None),
+            "http://127.0.0.1:9100"
+        );
+        assert_eq!(
+            local_admin_endpoint_url(Some("0.0.0.0:9500"), None),
+            "http://127.0.0.1:9500"
+        );
+        assert_eq!(
+            local_admin_endpoint_url(Some("0.0.0.0:9500"), Some("0.0.0.0:9600")),
+            "http://127.0.0.1:9600"
+        );
+        assert_eq!(
+            local_admin_endpoint_url(Some("0.0.0.0:9500"), Some("10.1.0.7:9600")),
+            "http://10.1.0.7:9600"
+        );
+        assert_eq!(
+            local_admin_endpoint_url(Some("0.0.0.0:9500"), Some(" ")),
+            "http://127.0.0.1:9500"
+        );
+    }
+
     use super::*;
 
     /// ADR-057 gate 1, finding 3: a name in the request body never becomes

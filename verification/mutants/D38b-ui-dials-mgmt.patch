@@ -1,0 +1,16 @@
+diff --git a/crates/kiseki-server/src/web/admin_extra.rs b/crates/kiseki-server/src/web/admin_extra.rs
+--- a/crates/kiseki-server/src/web/admin_extra.rs
++++ b/crates/kiseki-server/src/web/admin_extra.rs
+@@ -166,10 +166,8 @@
+ 
+ /// [`local_data_endpoint_url`] from the two variables' values.
+ fn local_admin_endpoint_url(data_addr: Option<&str>, mgmt_addr: Option<&str>) -> String {
+-    let data_addr = mgmt_addr
+-        .map(str::trim)
+-        .filter(|s| !s.is_empty())
+-        .or(data_addr)
++    let _ = mgmt_addr; // MUTANT: the bridges keep dialling the data port.
++    let data_addr = data_addr
+         .unwrap_or("0.0.0.0:9100");
+     // A listener on the unspecified address is reachable on loopback; one
+     // bound to a specific interface (a management-network IP) only there.

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/config.rs b/crates/kiseki-server/src/config.rs
+--- a/crates/kiseki-server/src/config.rs
++++ b/crates/kiseki-server/src/config.rs
+@@ -471,7 +471,7 @@
+         .map(|(id, _)| *id)
+         .filter(|id| *id != node_id && !mgmt_peers.iter().any(|(p, _)| p == id))
+         .collect();
+-    if missing.is_empty() {
++    if true || missing.is_empty() { // MUTANT: a voter without a management peer is accepted.
+         Ok(mgmt_peers.to_vec())
+     } else {
+         Err(format!(

@@ -10270,7 +10270,43 @@ check passed.
     - the per-plane fabric peer list moved here from S0, now S1b;
     - `KISEKI_MGMT_PEERS` and `ForwardAuditEvent`, which go with S3;
     - the tenant plane, S4.
-  - **Clients are unchanged.** `kiseki-admin` and the harnesses still dial
-    the data port. That works while the variable is unset, and a
-    deployment that sets it must point clients at the new address.
+  - **Adversary review: merge with follow-ups.** Its first finding (F1,
+    HIGH) was that **internal** callers broke, not only external clients:
+    - With the variable set, node-to-node admin forwarding still dialled
+      each peer's *data* port (`fabric_peers`), which no longer serves
+      `StorageAdminService`. Affected: retention holds from a follower
+      (`hold_registry.rs`), and split and merge from a non-leader
+      (`storage_admin.rs`).
+    - **Fixed in S1:** `KISEKI_MGMT_PEERS` (the design's management peer
+      list, pulled forward from S3). `config::admin_forward_peers` uses
+      it when `KISEKI_MGMT_ADDR` is set, and a node refuses to start if a
+      Raft voter is missing from it. Both forwarders take that list.
+    - **Reproduced first:** the new 3-node scenario failed three times
+      against a stale binary without the fix ("forwarded to node-1, not
+      confirmed", tonic's bare `UNIMPLEMENTED`), then passed with it.
+  - **Review follow-ups:**
+    - F2: the web UI's local StorageAdmin bridges dial the management
+      listener, at its own IP unless it is unspecified
+      (`local_admin_endpoint_url`).
+    - F4: the management listener now drains on the data listener's
+      shutdown, through a watch channel.
+    - F6: the 1-node scenario uses a harness-reserved port. The harness
+      reserves a 10th port per node, `grpc_mgmt`.
+    - F3: the docs now name `KISEKI_MGMT_PEERS` and stop calling the
+      setting recommended.
+  - **Added tests:**
+    - unit tests `admin_forwarding_follows_the_management_listener` and
+      `local_admin_endpoint_follows_the_management_listener`;
+    - `@integration @multi-node` scenario "With management listeners a
+      follower forwards retention holds over the management plane".
+  - **Added mutants**, all killed: `D38b-hold-forward-uses-mgmt-peers`,
+    `D38b-mgmt-peers-cover-voters`, `D38b-ui-dials-mgmt`.
+  - **Still not pinned:**
+    - split and merge forwarding, which takes the same `admin_peers`
+      value but has no scenario of its own;
+    - F4's drain on shutdown;
+    - F5: a management listener that fails after binding is only logged.
+  - **External clients** (`kiseki-admin`, the harnesses' existing steps)
+    still dial what they are given. A deployment that sets the variable
+    must point them at it.
   - Lemma: none moves. This is the ADR-026 layer, not a theorem lemma.

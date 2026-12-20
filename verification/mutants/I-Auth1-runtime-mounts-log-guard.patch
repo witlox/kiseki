@@ -1,15 +1,15 @@
 diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
 --- a/crates/kiseki-server/src/runtime.rs
 +++ b/crates/kiseki-server/src/runtime.rs
-@@ -3979,10 +3979,7 @@
-                 key_svc,
-                 crate::storage_admin::authorize_key_service,
-             ))
--            .add_service(crate::storage_admin::StorageAdminAuthz::guarding(
--                log_svc,
--                crate::storage_admin::authorize_log_service,
--            ))
-+            .add_service(log_svc) // MUTANT: LogService unguarded under TLS.
-             .add_service(crate::storage_admin::StorageAdminAuthz::guarding(
-                 admin_svc,
-                 crate::storage_admin::authorize_admin_service,
+@@ -4019,10 +4019,7 @@
+     // certificate, a tenant's included, so before this it was open to every
+     // tenant workload. It is data-plane (node-internal) and stays here.
+     let mut router = if cfg.tls.is_some() {
+-        router.add_service(crate::storage_admin::StorageAdminAuthz::guarding(
+-            log_svc,
+-            crate::storage_admin::authorize_log_service,
+-        ))
++        router.add_service(log_svc) // MUTANT: LogService unguarded under TLS.
+     } else {
+         router.add_service(log_svc)
+     };
