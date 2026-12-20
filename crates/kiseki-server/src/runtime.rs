@@ -3112,6 +3112,7 @@ pub async fn run_main(
     let master_key_ready_for_health = Arc::clone(&master_key_ready);
     // Phase 18g: kept for the native server, built after `metrics` moves.
     let native_stream_cap_rejected = metrics.native_stream_cap_rejected_total.clone();
+    let native_writes_unattributed = metrics.native_writes_unattributed_total.clone();
     tokio::spawn(async move {
         if let Err(e) = crate::metrics::run_metrics_server(
             metrics_addr,
@@ -4070,7 +4071,10 @@ pub async fn run_main(
         .with_proxy_client(std::sync::Arc::clone(&proxy_client_for_native))
         // I-NG23: lease grants and releases are recorded.
         .with_audit(Arc::clone(&audit_for_ui))
-        .with_stream_cap_rejected_counter(native_stream_cap_rejected),
+        .with_stream_cap_rejected_counter(native_stream_cap_rejected)
+        // I-NG19: the default policy counts unattributed writes. No tenant
+        // requires workflow_ref until the tenant store carries the flag (D34a).
+        .with_unattributed_writes_counter(native_writes_unattributed),
     );
     native_server.set_proxy_fallback_enabled(proxy_fallback_enabled);
     // ADR-042 §16.1 phase 6 / I-NG14: this node's replicated drain puts
