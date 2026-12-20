@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -929,7 +929,7 @@
+                     let append =
+                         self.sink
+                             .append_from(self.origin.clone(), origin_seq, event.clone());
+-                    match tokio::time::timeout(remaining, append)
++                    match tokio::time::timeout(std::time::Duration::from_secs(3600), append) // MUTANT
+                         .await
+                         .unwrap_or_else(|_| {
+                             Err(SinkError::Unavailable("local append timed out".into()))

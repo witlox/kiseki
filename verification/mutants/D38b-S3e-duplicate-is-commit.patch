@@ -1,9 +1,9 @@
 diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
 --- a/crates/kiseki-server/src/audit_forward.rs
 +++ b/crates/kiseki-server/src/audit_forward.rs
-@@ -935,7 +935,7 @@
-                         .await
-                     {
+@@ -950,7 +950,7 @@
+                             ))
+                         }) {
                          Ok(r) if r.applied => return Ok(Appended::Applied),
 -                        Ok(_) => return Ok(Appended::Duplicate),
 +                        Ok(_) => last = "duplicate".into(), // MUTANT: a duplicate retried

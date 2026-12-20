@@ -854,6 +854,7 @@ pub fn retryable(code: tonic::Code) -> bool {
             | C::Aborted
             | C::Unknown
             | C::Cancelled
+            | C::Internal
     )
 }
 
@@ -915,13 +916,24 @@ impl AuditForwarder {
             if remaining.is_zero() {
                 return Err(ForwardFailure::Unavailable(last));
             }
-            match self.sink.current_leader().await {
+            // Every await is bounded by what remains (review F1, F2): a sink
+            // or transport that never answers must fail the action, not hang it.
+            let Ok(leader) = tokio::time::timeout(remaining, self.sink.current_leader()).await
+            else {
+                return Err(ForwardFailure::Unavailable(
+                    "audit-group leader lookup timed out".into(),
+                ));
+            };
+            match leader {
                 Some(leader) if leader == self.origin.raft_id => {
-                    match self
-                        .sink
-                        .append_from(self.origin.clone(), origin_seq, event.clone())
+                    let append =
+                        self.sink
+                            .append_from(self.origin.clone(), origin_seq, event.clone());
+                    match tokio::time::timeout(remaining, append)
                         .await
-                    {
+                        .unwrap_or_else(|_| {
+                            Err(SinkError::Unavailable("local append timed out".into()))
+                        }) {
                         Ok(appended) => return Ok(appended),
                         Err(SinkError::NotLeader) => last = "leadership moved".into(),
                         Err(SinkError::Unavailable(why)) => last = why,
@@ -929,11 +941,14 @@ impl AuditForwarder {
                 }
                 Some(leader) => {
                     let attempt = remaining.min(self.timing.attempt_timeout);
-                    match self
-                        .transport
-                        .forward(leader, request.clone(), attempt)
+                    let call = self.transport.forward(leader, request.clone(), attempt);
+                    match tokio::time::timeout(attempt, call)
                         .await
-                    {
+                        .unwrap_or_else(|_| {
+                            Err(Status::deadline_exceeded(
+                                "attempt timed out (connect or call)",
+                            ))
+                        }) {
                         Ok(r) if r.applied => return Ok(Appended::Applied),
                         Ok(_) => return Ok(Appended::Duplicate),
                         Err(status) if retryable(status.code()) => {
@@ -1217,8 +1232,25 @@ mod forwarder_tests {
         ));
         let elapsed = started.elapsed();
         assert!(elapsed >= timing().deadline, "gave up early: {elapsed:?}");
-        assert!(elapsed < timing().deadline * 3, "overran: {elapsed:?}");
-        assert!(transport.calls.lock().unwrap().len() > 2, "it retried");
+        assert!(
+            elapsed < timing().deadline + Duration::from_millis(150),
+            "overran: {elapsed:?}"
+        );
+        {
+            let calls = transport.calls.lock().unwrap();
+            assert!(calls.len() > 2, "it retried");
+            // Review F3: it pauses between attempts rather than spinning.
+            assert!(
+                calls.len() < 120,
+                "{} attempts in 300 ms: no backoff",
+                calls.len()
+            );
+            // Near the deadline an attempt gets only what remains.
+            assert!(
+                calls.iter().any(|(_, _, t)| *t < timing().attempt_timeout),
+                "attempts ignore the deadline"
+            );
+        }
         // With no leader at all, too.
         let (_, _, f, _d) = forwarder(ScriptedSink::new(&[None]), ScriptedTransport::new(&[]));
         assert!(matches!(
@@ -1227,13 +1259,117 @@ mod forwarder_tests {
         ));
     }
 
+    struct Hanging {
+        leader: Option<u64>,
+        hang_leader: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl AuditForwardSink for Hanging {
+        async fn current_leader(&self) -> Option<u64> {
+            if self.hang_leader {
+                std::future::pending::<()>().await;
+            }
+            self.leader
+        }
+        fn voters(&self) -> Vec<(u64, String)> {
+            Vec::new()
+        }
+        async fn append_from(
+            &self,
+            _: ForwardOrigin,
+            _: u64,
+            _: AuditEvent,
+        ) -> Result<Appended, SinkError> {
+            std::future::pending().await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ForwardTransport for Hanging {
+        async fn forward(
+            &self,
+            _: u64,
+            _: pb::ForwardAuditEventRequest,
+            _: Duration,
+        ) -> Result<pb::ForwardAuditEventResponse, Status> {
+            std::future::pending().await
+        }
+    }
+
+    /// Review F1/F2: nothing the forwarder awaits may outlive the deadline:
+    /// a hung leader lookup, a hung local append, or a transport that never
+    /// answers (a connect that stalls past the attempt timeout).
+    #[tokio::test]
+    async fn the_deadline_bounds_every_await() {
+        for (name, sink, transport) in [
+            (
+                "leader lookup",
+                Hanging {
+                    leader: Some(3),
+                    hang_leader: true,
+                },
+                false,
+            ),
+            (
+                "local append",
+                Hanging {
+                    leader: Some(3),
+                    hang_leader: false,
+                },
+                false,
+            ),
+            (
+                "transport",
+                Hanging {
+                    leader: Some(1),
+                    hang_leader: false,
+                },
+                true,
+            ),
+        ] {
+            let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into()))
+                .unwrap();
+            let seq = Arc::new(kiseki_audit::origin::OriginSequence::open(dir.path()).unwrap());
+            let t: Arc<dyn ForwardTransport> = if transport {
+                Arc::new(Hanging {
+                    leader: None,
+                    hang_leader: false,
+                })
+            } else {
+                Arc::new(ScriptedTransport::new(&[]))
+            };
+            let origin = ForwardOrigin {
+                raft_id: 3,
+                fabric_id: "n3.example.org".into(),
+            };
+            let f = AuditForwarder::new(Arc::new(sink), t, origin, seq, timing());
+            let started = Instant::now();
+            let r = tokio::time::timeout(Duration::from_secs(3), f.commit(&event())).await;
+            let r = r.unwrap_or_else(|_| panic!("{name}: commit outlived its deadline"));
+            assert!(
+                matches!(r, Err(ForwardFailure::Unavailable(_))),
+                "{name}: {r:?}"
+            );
+            assert!(
+                started.elapsed() < timing().deadline + Duration::from_millis(150),
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn retry_classes() {
+        // Review F3/F4: a connect timeout surfaces as UNKNOWN, a client-side
+        // grpc-timeout as CANCELLED, and an h2 reset as INTERNAL.
         for c in [
             Code::Unavailable,
             Code::ResourceExhausted,
             Code::DeadlineExceeded,
             Code::Aborted,
+            Code::Unknown,
+            Code::Cancelled,
+            Code::Internal,
         ] {
             assert!(retryable(c), "{c:?}");
         }
@@ -1286,6 +1422,11 @@ impl GrpcForwardTransport {
         )
         .map_err(|e| e.to_string())?;
         tls.alpn_protocols = vec![b"h2".to_vec()];
+        // A malformed address is a configuration error now, not 15 s of
+        // retries per event later (review F5).
+        for (id, addr) in &peers {
+            peer_server_name(addr).map_err(|e| format!("peer {id}: {e}"))?;
+        }
         Ok(Self {
             peers: peers.into_iter().collect(),
             connector: tokio_rustls::TlsConnector::from(Arc::new(tls)),
@@ -1300,13 +1441,7 @@ impl GrpcForwardTransport {
         pb::storage_admin_service_client::StorageAdminServiceClient<tonic::transport::Channel>,
         Status,
     > {
-        let host = addr
-            .rsplit_once(':')
-            .map_or(addr, |(h, _)| h)
-            .trim_start_matches('[')
-            .trim_end_matches(']');
-        let name = rustls::pki_types::ServerName::try_from(host.to_owned())
-            .map_err(|e| Status::unavailable(format!("leader address {addr}: {e}")))?;
+        let name = peer_server_name(addr).map_err(Status::unavailable)?;
         let (connector, target) = (self.connector.clone(), addr.to_owned());
         let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
             .map_err(|e| Status::unavailable(format!("leader address {addr}: {e}")))?
@@ -1321,6 +1456,26 @@ impl GrpcForwardTransport {
             }));
         Ok(pb::storage_admin_service_client::StorageAdminServiceClient::new(channel))
     }
+}
+
+/// The TLS server name of a `host:port` (or `[v6]:port`) peer address.
+fn peer_server_name(addr: &str) -> Result<rustls::pki_types::ServerName<'static>, String> {
+    let (host, port) = addr
+        .rsplit_once(':')
+        .ok_or_else(|| format!("address {addr:?} has no port"))?;
+    port.parse::<u16>()
+        .map_err(|_| format!("address {addr:?} has no numeric port"))?;
+    let host = match host.strip_prefix('[') {
+        Some(v6) => v6
+            .strip_suffix(']')
+            .ok_or_else(|| format!("address {addr:?}: unclosed bracket"))?,
+        None if host.contains(':') => {
+            return Err(format!("address {addr:?}: bracket an IPv6 host"))
+        }
+        None => host,
+    };
+    rustls::pki_types::ServerName::try_from(host.to_owned())
+        .map_err(|e| format!("address {addr:?}: {e}"))
 }
 
 #[async_trait::async_trait]
@@ -1523,6 +1678,41 @@ mod transport_tests {
             tonic::Code::Unavailable,
             "no address for voter 2"
         );
+    }
+
+    /// Review F5: a peer address with no port, or a host that is no server
+    /// name, is a configuration error at construction, not 15 s of retries.
+    #[test]
+    fn malformed_peer_addresses_are_refused_at_construction() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let pki = Pki::new();
+        let (cert, key) = pki.mint("spiffe://cluster/fabric/n3.example.org", false);
+        let build = |addr: &str| {
+            GrpcForwardTransport::new(
+                vec![(1, addr.to_owned())],
+                pki.ca.as_bytes(),
+                cert.as_bytes(),
+                key.as_bytes(),
+            )
+        };
+        for good in [
+            "localhost:9100",
+            "10.0.0.1:9100",
+            "[::1]:9100",
+            "n1.example.org:9100",
+        ] {
+            assert!(build(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "localhost",
+            "::1",
+            "n1.example.org:",
+            "n1.example.org:abc",
+            ":9100",
+            "bad host:9100",
+        ] {
+            assert!(build(bad).is_err(), "{bad}");
+        }
     }
 
     /// A server at the leader's address whose certificate lacks the fabric

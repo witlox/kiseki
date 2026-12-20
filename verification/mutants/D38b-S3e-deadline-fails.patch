@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
 --- a/crates/kiseki-server/src/audit_forward.rs
 +++ b/crates/kiseki-server/src/audit_forward.rs
-@@ -913,7 +913,7 @@
+@@ -914,7 +914,7 @@
          loop {
              let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
              if remaining.is_zero() {
 -                return Err(ForwardFailure::Unavailable(last));
 +                let _ = last; return Ok(Appended::Applied); // MUTANT
              }
-             match self.sink.current_leader().await {
-                 Some(leader) if leader == self.origin.raft_id => {
+             // Every await is bounded by what remains (review F1, F2): a sink
+             // or transport that never answers must fail the action, not hang it.

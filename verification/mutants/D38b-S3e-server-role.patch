@@ -1,7 +1,7 @@
 diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
 --- a/crates/kiseki-server/src/audit_forward.rs
 +++ b/crates/kiseki-server/src/audit_forward.rs
-@@ -1278,13 +1278,10 @@
+@@ -1414,13 +1414,10 @@
          cert_pem: &[u8],
          key_pem: &[u8],
      ) -> Result<Self, String> {
@@ -17,5 +17,5 @@ diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/sr
 +            kiseki_transport::config::TlsConfig::client_config(ca_pem, cert_pem, key_pem)
 +                .map_err(|e| e.to_string())?;
          tls.alpn_protocols = vec![b"h2".to_vec()];
-         Ok(Self {
-             peers: peers.into_iter().collect(),
+         // A malformed address is a configuration error now, not 15 s of
+         // retries per event later (review F5).

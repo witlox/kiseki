@@ -10658,3 +10658,66 @@ check passed.
     reconnects by itself). There is no 3-node test yet: it needs the
     audit group in the runtime (2d) and distinct loopback identities (S3a
     review F1).
+  - **Adversary review of S3e: merge with follow-ups.** Nothing in it
+    commits an event twice or reports a commit that did not happen, given
+    the 2d preconditions below.
+    - **F1, fixed:** the deadline did not bound the local path. A hung
+      `current_leader` or local `append_from` blocked `commit` past a
+      300 ms deadline, so a leader without quorum would block the audited
+      action rather than fail it (I-A1). Both awaits are now bounded by
+      what remains.
+    - **F2, fixed:** a remote attempt was not bounded while connecting.
+      The fixed 3 s `connect_timeout` ran before the `grpc-timeout`
+      started, so `commit` could overrun by about 3 s. Each attempt is now
+      wrapped in `tokio::time::timeout(attempt)`, and a timeout is a
+      retryable DEADLINE_EXCEEDED.
+      - Test: `the_deadline_bounds_every_await`, which failed first,
+        covering a hung lookup, a hung local append, and a transport that
+        never answers.
+      - Mutants: `-lookup-bounded`, `-local-append-bounded`,
+        `-forward-bounded`.
+    - **F3, fixed:** surviving mutants. UNKNOWN (a connect timeout) and
+      CANCELLED (a client-side `grpc-timeout`) were unpinned. Also
+      unpinned: the deadline doubled, the backoff deleted, and the attempt
+      ignoring what remains.
+      - The tests now pin all retry classes, the deadline to within 150 ms,
+        fewer than 120 attempts in 300 ms, and an attempt shorter than
+        `attempt_timeout` near the deadline.
+      - Mutants: `-unknown-retried`, `-cancelled-retried`,
+        `-deadline-exact`, `-backoff`, `-attempt-remaining`.
+    - **F4, fixed:** INTERNAL was final. tonic maps an h2 reset or GOAWAY
+      to INTERNAL, so it is now retried with the same key. Mutant:
+      `-internal-retried`.
+    - **F5, fixed:** a malformed peer address was retried for 15 s per
+      event. `GrpcForwardTransport::new` now refuses an address with no
+      numeric port, an unbracketed IPv6 host, or a host that is no server
+      name. Test: `malformed_peer_addresses_are_refused_at_construction`.
+      Mutant: `-address-validated`.
+    - **F6, records:** two S3e-1 statements were true only after F1 and F2:
+      "each attempt bounded by `min(attempt_timeout, remaining)`" and "at
+      the deadline … Unavailable". The retry-class list was not fully
+      tested until F3. All three hold now.
+    - **F7, preconditions 2d must meet** (not defects here):
+      - (a) The forwarder's `origin.raft_id` must equal the id the
+        leader's binding derives from this node's certificate. Otherwise a
+        local attempt and a forwarded attempt of one event, either side of
+        a leadership move, key under different origins and give two
+        records. S3b's startup self-binding check enforces this, so **S3b
+        before 2d**.
+      - (b) `ORIGIN_WINDOW` is still 4096, so **S3c before 2d**. The
+        leader's local path bypasses the limiter, so its rate is unbounded
+        in the window arithmetic.
+      - (c) FAILED_PRECONDITION ("no audit group on this node") is final.
+        That is correct only if 2d mounts the handler before the node can
+        become audit leader.
+      - (d) The caller of `commit` must not call it again on `Err`: a
+        second call takes a new key and can commit the event twice.
+      - (e) A `Refused` or `Unavailable` that follows a timed-out attempt
+        can leave a committed record for an action that then fails. This
+        fails closed and is accepted.
+    - **F8, information:** the server's fabric id is not bound to the
+      dialled leader id. Hostname verification is kept
+      (`RoleServerVerifier` wraps `WebPkiServerVerifier`), and a non-leader
+      answers UNAVAILABLE itself. The e2e rig's shared three-URI
+      certificate lets any node pass for any other there; S5 (per-node
+      PKI) fixes it.

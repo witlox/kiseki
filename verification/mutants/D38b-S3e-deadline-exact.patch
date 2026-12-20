@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -909,7 +909,7 @@
+             description: event.description.clone(),
+             timestamp: Some(timestamp_to_wire(&event.timestamp)),
+         };
+-        let deadline = tokio::time::Instant::now() + self.timing.deadline;
++        let deadline = tokio::time::Instant::now() + self.timing.deadline * 2; // MUTANT
+         let mut last = String::from("no audit-group leader");
+         loop {
+             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());

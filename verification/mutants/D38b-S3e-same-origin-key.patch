@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
 --- a/crates/kiseki-server/src/audit_forward.rs
 +++ b/crates/kiseki-server/src/audit_forward.rs
-@@ -931,7 +931,7 @@
+@@ -941,7 +941,7 @@
+                 }
+                 Some(leader) => {
                      let attempt = remaining.min(self.timing.attempt_timeout);
-                     match self
-                         .transport
--                        .forward(leader, request.clone(), attempt)
-+                        .forward(leader, pb::ForwardAuditEventRequest { origin_seq: self.sequence.next().unwrap_or(0), ..request.clone() }, attempt) // MUTANT: a new key per attempt
+-                    let call = self.transport.forward(leader, request.clone(), attempt);
++                    let call = self.transport.forward(leader, pb::ForwardAuditEventRequest { origin_seq: self.sequence.next().unwrap_or(0), ..request.clone() }, attempt); // MUTANT: a new key per attempt
+                     match tokio::time::timeout(attempt, call)
                          .await
-                     {
-                         Ok(r) if r.applied => return Ok(Appended::Applied),
+                         .unwrap_or_else(|_| {
