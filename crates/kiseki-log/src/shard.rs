@@ -213,3 +213,38 @@ pub struct ShardInfo {
     /// Key range upper bound (exclusive).
     pub range_end: [u8; 32],
 }
+
+#[cfg(test)]
+mod tests {
+    use super::ShardState;
+    use crate::error::LogError;
+    use kiseki_common::ids::ShardId;
+
+    /// The error contract of `admit_write` for every state (adversary review
+    /// of #470: the `Election` and `QuorumLost` arms had no test).
+    #[test]
+    fn admit_write_refuses_with_the_state_s_error() {
+        let id = ShardId(uuid::Uuid::from_u128(7));
+        for s in [
+            ShardState::Healthy,
+            ShardState::Splitting,
+            ShardState::Merging,
+        ] {
+            assert!(s.admit_write(id).is_ok(), "{s:?}");
+        }
+        for s in [ShardState::Maintenance, ShardState::Retiring] {
+            assert!(
+                matches!(s.admit_write(id), Err(LogError::MaintenanceMode(_))),
+                "{s:?}"
+            );
+        }
+        assert!(matches!(
+            ShardState::Election.admit_write(id),
+            Err(LogError::LeaderUnavailable(_))
+        ));
+        assert!(matches!(
+            ShardState::QuorumLost.admit_write(id),
+            Err(LogError::QuorumLost(_))
+        ));
+    }
+}

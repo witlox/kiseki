@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-log/src/shard.rs b/crates/kiseki-log/src/shard.rs
+--- a/crates/kiseki-log/src/shard.rs
++++ b/crates/kiseki-log/src/shard.rs
+@@ -133,7 +133,7 @@
+         }
+         Err(match self {
+             Self::Election => crate::error::LogError::LeaderUnavailable(shard_id),
+-            Self::QuorumLost => crate::error::LogError::QuorumLost(shard_id),
++            Self::QuorumLost => crate::error::LogError::MaintenanceMode(shard_id), // MUTANT
+             _ => crate::error::LogError::MaintenanceMode(shard_id),
+         })
+     }

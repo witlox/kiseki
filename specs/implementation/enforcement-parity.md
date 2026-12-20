@@ -10813,31 +10813,61 @@ check passed.
     `enforcement-map.md`. The gate now agrees. No change.
   - `is_consumer_stalled` (cited in the I-L4 row): stall detection is not
     on the enforced GC path. The map row now says so.
-  - `shard_code_accepts_writes` (I-O6, Π) showed a **real production
-    gap**.
-    - `OpenRaftLogStore::precheck_append` and `submit_intents` checked
-      only the W4 maintenance flag.
-    - A merge source moved to `Retiring` by
-      `RaftShardStore::merge_shards` therefore went on accepting writes
-      and intents in production. The kernel, the in-memory store and the
-      legacy store all refuse them.
-    - The failing test showed `Ok(SequenceNumber(4))` for an append to a
-      Retiring shard.
-    - Fix: `ShardState::admit_write`, where the kernel decides and a
-      `match` picks the error, plus `ShardSmInner::effective_state`
-      (maintenance overrides lifecycle). All four append paths and
-      `shard_health` use them.
-    - Test: `write_admission_follows_the_lifecycle_state`. It covers
-      Splitting, Merging and Healthy admitted; Retiring refused for appends
-      and intents; maintenance refused for intents.
-    - Mutants `IO6-admit-write-kernel`, `-effective-state-maintenance`,
-      `-precheck-admits`, `-intents-admit`, `-memstore-admit` and
-      `-legacy-raft-admit` are all killed. `-intents-admit` survived until
-      the intent assertions were added; the original maintenance check on
-      that path had no test either.
-    - The map's I-O6 row is now **WIRED**. I-L16 stays UNBUILT and gains a
-      note: nothing enters a retired shard, but retire-only-when-empty is
-      still missing (#338).
+  - `shard_code_accepts_writes` (I-O6, Π) exposed two gaps.
+    - **Latent:** `OpenRaftLogStore::precheck_append` and `submit_intents`
+      checked only the W4 maintenance flag. A merge source moved to
+      `Retiring` by `RaftShardStore::merge_shards` would go on accepting
+      writes and intents.
+      - The failing test showed `Ok(SequenceNumber(4))`.
+      - It is latent, not live. The only production path to `Retiring` is
+        admin `MergeShards`, which refuses unconditionally while
+        `MERGE_COPY_AND_RETIRE_WIRED` is `false` (`storage_admin.rs`,
+        #338).
+    - **Live, found by the review (F2a):** `put_intent_and_fan`, the
+      decoupled-ack path the gateway acknowledges PUTs on, checked no shard
+      state at all. A PUT to a shard in maintenance was stored, fanned and
+      **acknowledged**, contrary to I-O6. The failing test showed `Ok(())`.
+    - **Fix:**
+      - `ShardState::admit_write`: the kernel decides, and a `match` picks
+        the error.
+      - `ShardSmInner::effective_state`: maintenance overrides the
+        lifecycle state.
+      - `OpenRaftLogStore::admit_write`.
+      - Every write entry point calls them: `precheck_append` (all append
+        variants), `submit_intents`, `put_intent_and_fan` (after the
+        durability guard, before anything is stored), plus the in-memory
+        and legacy stores and `shard_health`.
+    - **Tests:**
+      - `write_admission_follows_the_lifecycle_state`;
+      - `put_intent_and_fan_refuses_a_shard_in_maintenance`;
+      - `admit_write_refuses_with_the_state_s_error` (every arm's error).
+    - **Mutants**, all killed: `IO6-admit-write-kernel`,
+      `-effective-state-maintenance`, `-precheck-admits`,
+      `-intents-admit`, `-memstore-admit`, `-legacy-raft-admit`,
+      `-decoupled-ack-admit`, `-election-error`, `-quorum-lost-error`.
+    - **Adversary review: merge with follow-ups.**
+      - F1 (the Retiring gap called live) and F3 (the I-O6 row omitted the
+        decoupled-ack path) are corrected in these records and the map.
+      - F2a is fixed. The Election-arm mutant is killed.
+      - F6 and F7: no regression from the Election and QuorumLost arms
+        (production never writes those states) or at split cutover.
+    - **Owed (F2b):** admission is advisory. The apply side of
+      `AppendDelta`, `ChunkAndDelta` and `IncorporateIntents` does not
+      re-check state, so a write prechecked before a state change commits
+      after it. The forwarding paths precheck a follower's possibly lagging
+      view.
+    - **Preconditions for setting `MERGE_COPY_AND_RETIRE_WIRED`** (#338),
+      recorded so the merge cannot be enabled without them:
+      - (i) an apply-time admission check, or drain-before-retire (F2b);
+      - (ii) intents acknowledged on a source before it retires must be
+        re-routed to the merged target or drained first. Otherwise
+        `drain_tick` retries `submit_intents` on the retiring shard for
+        ever, and the acknowledged write is never incorporated (F4,
+        I-L16);
+      - (iii) a refusal for `Retiring` that makes clients re-route.
+        `MaintenanceMode` is retriable and the gateway retries the dead
+        shard; split uses `KeyOutOfRange` for this (F5). Architect default:
+        `KeyOutOfRange` when the merge lands.
   - Kernel coverage: test-only went from 30 to **29**; depth 1 is
     unchanged at 136/155.
   - Lemma gate: I-O6 is Π, so no safety-lemma verdict moves.
