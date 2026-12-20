@@ -10755,3 +10755,15 @@ check passed.
     that the surviving paths keep their tests.
   - **D39 is still unanswered.** Recommendations were restated to the
     owner on 2026-12-20 and are not recorded as decisions.
+  - **Adversary review of S3f: merge.** Behaviour is unchanged for every
+    case without an authenticated dispatcher (unknown shard, shard
+    without aux, panic mapping, metrics, V2). Nothing else in the
+    workspace referenced the removed symbols. ADR-025's 2026-12-20
+    amendment already names `ForwardAuditEvent` as the replacement. All
+    173 mutant patches apply.
+    - Nit, left as is: `TestClient`'s leaf DER is now unused (`_leaf`).
+    - Nit, checked: the V2 no-aux ParseError case is still pinned, by
+      `unknown_tag_without_aux_is_parse_error`.
+    - Pre-existing: ADR-041 keys the per-peer cap on the certificate
+      fingerprint, while the code keys it on peer IP. Escalated as
+      `specs/escalations/2026-12-20-adr-041-per-peer-cap-keyed-on-cert-code-keys-on-ip.md`.
