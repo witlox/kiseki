@@ -51,8 +51,21 @@ spec gap open (analyst).
   plaintext peer. The test fails, in 10 s.
 - **Side finding:** a plaintext peer against the TLS listener hangs
   indefinitely, because the TCP-framed client sets no per-call timeout.
-  Callers depend on their own deadlines. Owed: a client-side call
-  timeout.
+  Callers depend on their own deadlines. ~~Owed: a client-side call
+  timeout.~~ **Fixed** (branch `parity/tcp-framed-timeout`,
+  2026-12-19):
+  - The 10 s connect bound now covers the TLS handshake too.
+  - Writes and the response wait run under a 10 s call deadline, the
+    gRPC fabric peer's `Endpoint::timeout`.
+  - A timed-out request's pending entry is removed.
+  - Tests:
+    - `a_peer_that_never_answers_fails_the_call`;
+    - `a_peer_that_never_completes_the_handshake_fails_the_connect`.
+  - Mutants:
+    - `fabric-tcp-call-timeout.patch`;
+    - `fabric-tcp-handshake-timeout.patch`;
+    - `fabric-tcp-pending-reap.patch`.
+    Each fails its test.
 - **Not run:** `docker-compose.3node-tls.yml` on the default transport,
   which should have shown the partition before the fix and should work
   after it.

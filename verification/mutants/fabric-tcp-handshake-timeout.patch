@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-chunk-cluster/src/peer/tcp_framed/client.rs b/crates/kiseki-chunk-cluster/src/peer/tcp_framed/client.rs
+--- a/crates/kiseki-chunk-cluster/src/peer/tcp_framed/client.rs
++++ b/crates/kiseki-chunk-cluster/src/peer/tcp_framed/client.rs
+@@ -154,8 +154,7 @@
+     /// configured) and spawn the reader loop. Caller holds the
+     /// `inner` mutex while calling this and stores the result.
+     async fn establish_connection(&self) -> io::Result<Inner> {
+-        tokio::time::timeout(self.connect_timeout, self.establish_connection_unbounded())
+-            .await
++        Ok::<_, ()>(self.establish_connection_unbounded().await) // MUTANT: handshake unbounded.
+             .map_err(|_| {
+                 io::Error::new(
+                     io::ErrorKind::TimedOut,

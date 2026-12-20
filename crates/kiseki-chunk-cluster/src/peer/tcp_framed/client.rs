@@ -46,7 +46,17 @@ use crate::peer::{FabricPeer, FabricPeerError};
 /// — peer unreachable inside this window fails the connect rather
 /// than blocking forever (which silently consumed the pool's
 /// connection budget pre-2026-04 GH #124).
+/// It bounds the TCP connect **and** the TLS handshake: a peer that
+/// accepts TCP and never completes the handshake would otherwise hold
+/// the connection mutex, and every call behind it, forever.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Per-call deadline over the request writes and the response wait, the
+/// gRPC fabric peer's `Endpoint::timeout` (`runtime.rs`). A peer that
+/// stops reading or never answers fails the call instead of hanging it,
+/// and the call's pending entry is removed (fabric escalation, owed
+/// item: "a call timeout in the TCP-framed client").
+const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Pending-request map — writer inserts, reader resolves.
 type PendingMap = DashMap<u64, oneshot::Sender<(WireStatus, Vec<u8>, Vec<u8>)>>;
@@ -78,6 +88,8 @@ pub struct TcpFramedFabricPeer {
     /// rustls handshake at connect; `None` → plaintext (dev mode).
     tls: Option<(TlsConnector, rustls::pki_types::ServerName<'static>)>,
     inner: AsyncMutex<Option<Inner>>,
+    connect_timeout: Duration,
+    call_timeout: Duration,
 }
 
 impl TcpFramedFabricPeer {
@@ -94,6 +106,8 @@ impl TcpFramedFabricPeer {
             addr,
             tls: None,
             inner: AsyncMutex::new(None),
+            connect_timeout: CONNECT_TIMEOUT,
+            call_timeout: CALL_TIMEOUT,
         })
     }
 
@@ -113,6 +127,8 @@ impl TcpFramedFabricPeer {
             addr,
             tls: Some((TlsConnector::from(client_config), server_name)),
             inner: AsyncMutex::new(None),
+            connect_timeout: CONNECT_TIMEOUT,
+            call_timeout: CALL_TIMEOUT,
         })
     }
 
@@ -138,17 +154,21 @@ impl TcpFramedFabricPeer {
     /// configured) and spawn the reader loop. Caller holds the
     /// `inner` mutex while calling this and stores the result.
     async fn establish_connection(&self) -> io::Result<Inner> {
-        let tcp = tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(&self.addr))
+        tokio::time::timeout(self.connect_timeout, self.establish_connection_unbounded())
             .await
             .map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
-                        "fabric TCP-framed connect timed out after {}s",
-                        CONNECT_TIMEOUT.as_secs()
+                        "fabric TCP-framed connect or handshake timed out after {:?}",
+                        self.connect_timeout
                     ),
                 )
-            })??;
+            })?
+    }
+
+    async fn establish_connection_unbounded(&self) -> io::Result<Inner> {
+        let tcp = tokio::net::TcpStream::connect(&self.addr).await?;
         // TCP_NODELAY — vectored writes (header + meta + bulk) hit a
         // Nagle 40 ms timer without it. Same gotcha as the gateway
         // client (`project_tcp_nodelay_pattern` memory).
@@ -212,7 +232,9 @@ impl TcpFramedFabricPeer {
                     FabricPeerError::Unavailable(format!("fabric tcp connect: {e}"))
                 })?);
         }
+        let deadline = tokio::time::Instant::now() + self.call_timeout;
         let inner = guard.as_mut().expect("inner just set");
+        let pending = Arc::clone(&inner.pending);
         let request_id = inner.next_request_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         inner.pending.insert(request_id, tx);
@@ -223,35 +245,60 @@ impl TcpFramedFabricPeer {
                 FabricPeerError::Transport(format!("encode header: {e}"))
             })?;
 
-        // Vectored write: [header, meta, bulk] in one syscall.
-        if let Err(e) = inner.write_half.write_all(&header).await {
-            inner.pending.remove(&request_id);
-            // Transport error — invalidate the connection so the
-            // next call reconnects.
+        // Vectored write: [header, meta, bulk] in one syscall. A peer
+        // that stops reading would block these writes, with the
+        // connection mutex held, so they run under the call deadline.
+        let written = tokio::time::timeout_at(deadline, async {
+            inner
+                .write_half
+                .write_all(&header)
+                .await
+                .map_err(|e| format!("write header: {e}"))?;
+            if !req_meta.is_empty() {
+                inner
+                    .write_half
+                    .write_all(&req_meta)
+                    .await
+                    .map_err(|e| format!("write meta: {e}"))?;
+            }
+            if !req_bulk.is_empty() {
+                inner
+                    .write_half
+                    .write_all(&req_bulk)
+                    .await
+                    .map_err(|e| format!("write bulk: {e}"))?;
+            }
+            Ok::<(), String>(())
+        })
+        .await
+        .unwrap_or_else(|_| Err(format!("write timed out after {:?}", self.call_timeout)));
+        if let Err(e) = written {
+            pending.remove(&request_id);
+            // Transport error or a half-written frame — invalidate the
+            // connection so the next call reconnects.
             *guard = None;
-            return Err(FabricPeerError::Transport(format!("write header: {e}")));
-        }
-        if !req_meta.is_empty() {
-            if let Err(e) = inner.write_half.write_all(&req_meta).await {
-                inner.pending.remove(&request_id);
-                *guard = None;
-                return Err(FabricPeerError::Transport(format!("write meta: {e}")));
-            }
-        }
-        if !req_bulk.is_empty() {
-            if let Err(e) = inner.write_half.write_all(&req_bulk).await {
-                inner.pending.remove(&request_id);
-                *guard = None;
-                return Err(FabricPeerError::Transport(format!("write bulk: {e}")));
-            }
+            return Err(FabricPeerError::Transport(e));
         }
         // Release the inner lock before awaiting the response so
         // other concurrent calls can write their requests in
         // parallel (true multiplex on the same connection).
         drop(guard);
 
-        rx.await
-            .map_err(|_| FabricPeerError::Transport("connection closed before response".into()))
+        match tokio::time::timeout_at(deadline, rx).await {
+            Ok(Ok(resp)) => Ok(resp),
+            Ok(Err(_)) => Err(FabricPeerError::Transport(
+                "connection closed before response".into(),
+            )),
+            Err(_) => {
+                // No answer in time: forget the request, so a peer that
+                // never answers does not grow the pending map.
+                pending.remove(&request_id);
+                Err(FabricPeerError::Unavailable(format!(
+                    "fabric call timed out after {:?}",
+                    self.call_timeout
+                )))
+            }
+        }
     }
 }
 
@@ -426,4 +473,79 @@ fn wire_status_to_result(status: WireStatus, reason_bytes: &[u8]) -> Result<(), 
         }
         _ => FabricPeerError::Transport(format!("{status:?}: {reason}")),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A listener that accepts connections and holds them open without
+    /// reading or writing a byte. Returns its address; the sockets live
+    /// as long as the returned task.
+    async fn silent_peer() -> (String, JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+        (addr, task)
+    }
+
+    fn short(peer: Arc<TcpFramedFabricPeer>) -> TcpFramedFabricPeer {
+        let peer = Arc::into_inner(peer).expect("sole owner");
+        TcpFramedFabricPeer {
+            connect_timeout: Duration::from_millis(300),
+            call_timeout: Duration::from_millis(300),
+            ..peer
+        }
+    }
+
+    /// A peer that accepts the request and never answers fails the call
+    /// within the call deadline, and leaves no pending entry behind.
+    #[tokio::test]
+    async fn a_peer_that_never_answers_fails_the_call() {
+        let (addr, _held) = silent_peer().await;
+        let peer = short(TcpFramedFabricPeer::new_lazy("p".into(), addr));
+        let started = std::time::Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            peer.has_fragment(kiseki_common::ids::ChunkId([7; 32]), 0),
+        )
+        .await
+        .expect("the call itself must give up, not the test");
+        assert!(res.is_err(), "{res:?}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let guard = peer.inner.lock().await;
+        let pending = guard.as_ref().map_or(0, |i| i.pending.len());
+        assert_eq!(pending, 0, "a timed-out call left its pending entry");
+    }
+
+    /// A TLS peer that accepts TCP and never completes the handshake
+    /// fails the connect within the connect deadline.
+    #[tokio::test]
+    async fn a_peer_that_never_completes_the_handshake_fails_the_connect() {
+        let (addr, _held) = silent_peer().await;
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let peer = short(TcpFramedFabricPeer::new_lazy_tls(
+            "p".into(),
+            addr,
+            Arc::new(cfg),
+            rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+        ));
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            peer.has_fragment(kiseki_common::ids::ChunkId([7; 32]), 0),
+        )
+        .await
+        .expect("the connect itself must give up, not the test");
+        assert!(res.is_err(), "{res:?}");
+    }
 }

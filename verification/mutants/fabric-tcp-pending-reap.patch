@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-chunk-cluster/src/peer/tcp_framed/client.rs b/crates/kiseki-chunk-cluster/src/peer/tcp_framed/client.rs
+--- a/crates/kiseki-chunk-cluster/src/peer/tcp_framed/client.rs
++++ b/crates/kiseki-chunk-cluster/src/peer/tcp_framed/client.rs
+@@ -292,7 +292,7 @@
+             Err(_) => {
+                 // No answer in time: forget the request, so a peer that
+                 // never answers does not grow the pending map.
+-                pending.remove(&request_id);
++                // MUTANT: the timed-out request stays pending.
+                 Err(FabricPeerError::Unavailable(format!(
+                     "fabric call timed out after {:?}",
+                     self.call_timeout
