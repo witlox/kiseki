@@ -1,10 +1,10 @@
 diff --git a/crates/kiseki-transport/src/roles.rs b/crates/kiseki-transport/src/roles.rs
 --- a/crates/kiseki-transport/src/roles.rs
 +++ b/crates/kiseki-transport/src/roles.rs
-@@ -156,7 +156,7 @@
+@@ -186,7 +186,7 @@
          _ => None,
      });
-     let first = ids.next()?;
+     let first = ids.next()?.ok()?;
 -    ids.next().is_none().then_some(first)
 +    Some(first) // MUTANT (D29a 2c-1): first match, ambiguity accepted.
  }

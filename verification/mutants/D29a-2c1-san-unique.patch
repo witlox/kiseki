@@ -1,7 +1,7 @@
 diff --git a/crates/kiseki-transport/src/roles.rs b/crates/kiseki-transport/src/roles.rs
 --- a/crates/kiseki-transport/src/roles.rs
 +++ b/crates/kiseki-transport/src/roles.rs
-@@ -144,7 +144,14 @@
+@@ -178,7 +178,14 @@
      // refused, so a second one cannot hide another fabric URI (adversary
      // review of 2c-1, L1). webpki rejects such a certificate at the
      // handshake too; this holds for an unverified one as well.
@@ -14,6 +14,6 @@ diff --git a/crates/kiseki-transport/src/roles.rs b/crates/kiseki-transport/src/
 +    let ParsedExtension::SubjectAlternativeName(san) = ext.parsed_extension() else {
 +        return None;
 +    };
+     // A URI that names the role with an unacceptable id still counts: a
+     // certificate carrying it beside a good one is ambiguous, not unique.
      let mut ids = san.general_names.iter().filter_map(|name| match name {
-         GeneralName::URI(uri) => {
-             let id = SpiffeId::parse(uri)?;

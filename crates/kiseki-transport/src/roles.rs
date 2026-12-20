@@ -121,13 +121,47 @@ pub fn cluster_role_id(cert_der: &[u8], role: &str) -> Option<String> {
         return None;
     };
     san.general_names.iter().find_map(|name| match name {
-        GeneralName::URI(uri) => {
-            let id = SpiffeId::parse(uri)?;
-            (id.trust_domain == CLUSTER_TRUST_DOMAIN && id.path.len() == 2 && id.path[0] == role)
-                .then(|| id.path[1].clone())
-        }
+        GeneralName::URI(uri) => role_uri_id(uri, role)?.ok(),
         _ => None,
     })
+}
+
+/// `Some(Ok(id))` for a well-formed `spiffe://cluster/<role>/<id>`,
+/// `Some(Err(()))` for a URI naming `role` whose id is not acceptable for
+/// it, `None` for any other URI.
+fn role_uri_id(uri: &str, role: &str) -> Option<Result<String, ()>> {
+    let id = SpiffeId::parse(uri)?;
+    if id.trust_domain != CLUSTER_TRUST_DOMAIN || id.path.len() != 2 || id.path[0] != role {
+        return None;
+    }
+    let name = id.path[1].clone();
+    Some(if role != ROLE_FABRIC || is_node_name(&name) {
+        Ok(name)
+    } else {
+        Err(())
+    })
+}
+
+/// A node's identity is its host name (D32a, D38c-d): lower case, no
+/// trailing root dot, RFC 1123 labels of 1–63 letters, digits or hyphens
+/// that neither start nor end with a hyphen, at most 253 bytes. An IPv4
+/// literal satisfies this too; whether a production cluster accepts one is
+/// decided where the identity is bound to a voter (D32a: IP in dev and test
+/// only). An upper-case name is refused, not folded: two spellings of one
+/// host would otherwise be two identities.
+#[must_use]
+pub fn is_node_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
 }
 
 /// The id of `role` in `cert_der`'s SAN, but only when the certificate
@@ -145,15 +179,13 @@ pub fn unique_cluster_role_id(cert_der: &[u8], role: &str) -> Option<String> {
     // review of 2c-1, L1). webpki rejects such a certificate at the
     // handshake too; this holds for an unverified one as well.
     let san = cert.subject_alternative_name().ok()??.value;
+    // A URI that names the role with an unacceptable id still counts: a
+    // certificate carrying it beside a good one is ambiguous, not unique.
     let mut ids = san.general_names.iter().filter_map(|name| match name {
-        GeneralName::URI(uri) => {
-            let id = SpiffeId::parse(uri)?;
-            (id.trust_domain == CLUSTER_TRUST_DOMAIN && id.path.len() == 2 && id.path[0] == role)
-                .then(|| id.path[1].clone())
-        }
+        GeneralName::URI(uri) => role_uri_id(uri, role),
         _ => None,
     });
-    let first = ids.next()?;
+    let first = ids.next()?.ok()?;
     ids.next().is_none().then_some(first)
 }
 
@@ -462,6 +494,68 @@ mod tests {
             unique_cluster_role_id(&cert_with_uris(&[]), ROLE_FABRIC),
             None
         );
+    }
+
+    /// D38c-d: a node is named by its lower-case host name. Upper case, a
+    /// trailing root dot, an empty or over-long label, and a label edged
+    /// with a hyphen are refused; a malformed fabric URI beside a good one
+    /// leaves no unique id.
+    #[test]
+    fn a_fabric_id_must_be_a_lower_case_host_name() {
+        for good in [
+            "node-1",
+            "kiseki-node1",
+            "9",
+            "n1.rack4.example.org",
+            "10.0.0.7",
+        ] {
+            assert!(is_node_name(good), "{good}");
+            let uri = format!("spiffe://cluster/fabric/{good}");
+            assert_eq!(
+                cluster_role_id(&cert_with_uris(&[&uri]), ROLE_FABRIC).as_deref(),
+                Some(good)
+            );
+        }
+        for bad in [
+            "Node-1",
+            "n1.example.org.",
+            "-n1",
+            "n1-",
+            "n1..example",
+            "n_1",
+            &"a".repeat(64),
+        ] {
+            assert!(!is_node_name(bad), "{bad}");
+            let uri = format!("spiffe://cluster/fabric/{bad}");
+            assert_eq!(
+                cluster_role_id(&cert_with_uris(&[&uri]), ROLE_FABRIC),
+                None,
+                "{bad}"
+            );
+        }
+        // The 253-byte limit (review F1): 254 bytes of well-formed labels is
+        // refused, 253 accepted. The earlier over-length case ended in `..b`
+        // and was refused for its empty label, so the limit was unpinned.
+        let at_limit = format!("{}b", "a.".repeat(126));
+        assert_eq!(at_limit.len(), 253);
+        assert!(is_node_name(&at_limit));
+        let over = format!("{}bb", "a.".repeat(126));
+        assert_eq!(over.len(), 254);
+        assert!(!is_node_name(&over), "a 254-byte name passed");
+        // The keyserver role keeps any SPIFFE-legal id.
+        assert_eq!(
+            cluster_role_id(
+                &cert_with_uris(&["spiffe://cluster/keyserver/KS_1"]),
+                ROLE_KEYSERVER
+            )
+            .as_deref(),
+            Some("KS_1")
+        );
+        let mixed = cert_with_uris(&[
+            "spiffe://cluster/fabric/node-1",
+            "spiffe://cluster/fabric/Node-1",
+        ]);
+        assert_eq!(unique_cluster_role_id(&mixed, ROLE_FABRIC), None);
     }
 
     /// A second SAN extension cannot hide another fabric URI: a
