@@ -273,9 +273,10 @@ impl LeaseStore {
     /// `acquire` returns `Draining` for any lease that would outlast the
     /// window. Existing leases continue to operate.
     ///
-    /// Idempotent: a drain already begun keeps its deadline. The control
-    /// plane re-announces the draining set on every apply, and resetting
-    /// the deadline each time would postpone it indefinitely.
+    /// Idempotent: a drain already begun keeps its deadline. The same
+    /// drain can reach a node more than once (a repeated
+    /// `SetNodeDraining`, a snapshot install, the sync at attach), and
+    /// resetting the deadline each time would postpone it.
     pub fn begin_drain(&self, now_ms: u64) {
         let mut until = self.drain_until_ms.lock();
         if until.is_none() {
@@ -396,14 +397,13 @@ mod tests {
         ));
     }
 
-    /// A re-announced drain keeps its first deadline: the control plane
-    /// repeats the draining set on every apply, and a reset would postpone
-    /// the window indefinitely. A cancel clears it.
+    /// A drain that reaches the node twice keeps its first deadline; a
+    /// reset would postpone the window. A cancel clears it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_repeated_drain_keeps_its_first_deadline() {
         let s = LeaseStore::new(10_000);
         s.begin_drain(1_000); // window ends at 11_000
-        s.begin_drain(9_000); // re-announced; must not move it to 19_000
+        s.begin_drain(9_000); // the same drain again; must not move it to 19_000
         match s.acquire(org(), ns(), 42, "alice".into(), 5_000, [0xab; 16], 9_000) {
             AcquireOutcome::Draining {
                 quiesce_window_remaining_ms,

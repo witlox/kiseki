@@ -1,8 +1,8 @@
 diff --git a/crates/kiseki-gateway/src/native/lease_store.rs b/crates/kiseki-gateway/src/native/lease_store.rs
 --- a/crates/kiseki-gateway/src/native/lease_store.rs
 +++ b/crates/kiseki-gateway/src/native/lease_store.rs
-@@ -278,9 +278,7 @@
-     /// the deadline each time would postpone it indefinitely.
+@@ -279,9 +279,7 @@
+     /// resetting the deadline each time would postpone it.
      pub fn begin_drain(&self, now_ms: u64) {
          let mut until = self.drain_until_ms.lock();
 -        if until.is_none() {

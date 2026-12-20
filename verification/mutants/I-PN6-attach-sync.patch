@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-server/src/cluster_control/store.rs b/crates/kiseki-server/src/cluster_control/store.rs
+--- a/crates/kiseki-server/src/cluster_control/store.rs
++++ b/crates/kiseki-server/src/cluster_control/store.rs
+@@ -402,9 +402,7 @@
+     /// drain applied before the layout manager existed is not missed.
+     pub fn attach_pnfs_recall(&self, recall: PnfsDrainRecall) {
+         let _ = self.pnfs_recall.set(recall);
+-        if let Some(recall) = self.pnfs_recall.get() {
+-            recall.sync(&self.raft_store.draining_nodes(), wall_ms());
+-        }
++        // MUTANT (I-PN6): a drain applied before the attach is missed.
+     }
+ 
+     /// GH #192: attach the gateway namespace registrar. Once
