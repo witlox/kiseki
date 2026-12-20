@@ -65,6 +65,9 @@ pub struct ServerImpl {
     /// client-side `StreamSlot` is only an early reject.
     stream_caps: Arc<parking_lot::Mutex<std::collections::HashMap<String, u64>>>,
     max_streams_per_tenant: u64,
+    /// `kiseki_native_stream_cap_rejected_total`: streams refused at the
+    /// cap (Phase 18g). `None` in tests that do not wire metrics.
+    stream_cap_rejected: Option<prometheus::IntCounter>,
     /// ADR-042 §4 proxy fallback toggle — `KISEKI_NATIVE_PROXY_FALLBACK`.
     /// `true` by default (flipped 2026-05-20 per GH #97 — single-
     /// endpoint native/FUSE/NFS clients against multi-shard topology
@@ -138,6 +141,7 @@ impl ServerImpl {
             topology: Arc::new(TopologyInjector::empty()),
             stream_caps: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             max_streams_per_tenant: 256,
+            stream_cap_rejected: None,
             proxy_fallback_enabled: AtomicBool::new(true),
             proxy_client: None,
             audit: None,
@@ -304,6 +308,9 @@ impl ServerImpl {
             if *active == 0 {
                 caps.remove(&key);
             }
+            if let Some(c) = &self.stream_cap_rejected {
+                c.inc();
+            }
             return Err(Status::resource_exhausted(format!(
                 "native_concurrent_stream_cap: {} streams in flight for this tenant",
                 self.max_streams_per_tenant
@@ -320,6 +327,14 @@ impl ServerImpl {
     #[must_use]
     pub fn with_max_streams_per_tenant(mut self, cap: u64) -> Self {
         self.max_streams_per_tenant = cap;
+        self
+    }
+
+    /// Count streams refused at the cap
+    /// (`kiseki_native_stream_cap_rejected_total`).
+    #[must_use]
+    pub fn with_stream_cap_rejected_counter(mut self, counter: prometheus::IntCounter) -> Self {
+        self.stream_cap_rejected = Some(counter);
         self
     }
 
@@ -1711,6 +1726,24 @@ mod tests {
             closed.admit_stream(&a).is_err(),
             "a cap of 0 admits nothing"
         );
+    }
+
+    /// 18g: a stream refused at the cap is counted, so an operator sees
+    /// the cap biting (`kiseki_native_stream_cap_rejected_total`); an
+    /// admitted stream is not.
+    #[test]
+    fn a_refused_stream_is_counted() {
+        let counter = prometheus::IntCounter::new("t_rejected", "t").expect("counter");
+        let (_gw, server) = make_server();
+        let server = server
+            .with_max_streams_per_tenant(1)
+            .with_stream_cap_rejected_counter(counter.clone());
+        let a = principal_with_san("spiffe://kiseki/tenant/00000000-0000-0000-0000-0000000000a1");
+        let _held = server.admit_stream(&a).expect("first");
+        assert_eq!(counter.get(), 0, "an admitted stream was counted");
+        let _ = server.admit_stream(&a).expect_err("over the cap");
+        let _ = server.admit_stream(&a).expect_err("over the cap");
+        assert_eq!(counter.get(), 2);
     }
 
     #[tokio::test]

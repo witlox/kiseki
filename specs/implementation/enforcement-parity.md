@@ -9472,3 +9472,20 @@ check passed.
     in the lease-store doc, its test comment, the I-NG14 map row and
     the phase 6 record. The doc edit made `I-NG14-drain-idempotent.patch`
     stale; it is regenerated and still killed.
+- **Phase 18g stream-cap metric built (2026-12-20).**
+  - `kiseki_native_stream_cap_rejected_total` is registered in
+    `metrics.rs`. `ServerImpl::admit_stream` increments it on each
+    refusal, through `with_stream_cap_rejected_counter`, which
+    `runtime.rs` wires.
+  - It has no tenant label. A per-tenant series would put tenant ids in
+    cluster metrics, which is a policy question no ADR settles here.
+  - **Test:** `a_refused_stream_is_counted`. It did not compile before
+    the change, then showed two refusals counted and one admission not.
+  - **Mutant:** `I-NG11-cap-rejected-counted.patch`, killed.
+  - **Not tested:** the runtime wiring itself. A server-level metrics
+    test would need a live native listener.
+  - `docs/admin/monitoring.md` lists the metric under Populated.
+  - Still owed from 18g:
+    - the `KISEKI_NATIVE_STREAM_CAP` naming conflict;
+    - a per-tenant cap;
+    - the I-NG7 refusal record.

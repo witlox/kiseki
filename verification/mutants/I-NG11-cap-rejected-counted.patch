@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -308,9 +308,7 @@
+             if *active == 0 {
+                 caps.remove(&key);
+             }
+-            if let Some(c) = &self.stream_cap_rejected {
+-                c.inc();
+-            }
++            // MUTANT (18g): a refusal is not counted.
+             return Err(Status::resource_exhausted(format!(
+                 "native_concurrent_stream_cap: {} streams in flight for this tenant",
+                 self.max_streams_per_tenant
