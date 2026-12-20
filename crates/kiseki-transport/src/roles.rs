@@ -189,12 +189,23 @@ pub fn unique_cluster_role_id(cert_der: &[u8], role: &str) -> Option<String> {
     ids.next().is_none().then_some(first)
 }
 
+/// The org id `segment` spells, if it is the one canonical spelling: the
+/// lower-case hyphenated form `Uuid` prints. `Uuid::parse_str` alone also
+/// takes upper case, braces, `urn:uuid:` and the unhyphenated form, so one
+/// tenant had five SANs (#442 S2 review F4).
+fn canonical_org_id(segment: &str) -> Option<uuid::Uuid> {
+    uuid::Uuid::parse_str(segment)
+        .ok()
+        .filter(|u| u.hyphenated().to_string() == segment)
+}
+
 /// The tenant a certificate speaks for (I-Auth3, I-NG21): the org id of
 /// its one `spiffe://kiseki/tenant/<uuid>` URI SAN, or `None`.
 ///
 /// `None` also when the certificate carries more than one such URI (the
 /// verified `tenant_san_count_unique`), a path below the tenant (I-Auth3:
-/// workloads are not encoded in it), an id that is not a UUID, any of the
+/// workloads are not encoded in it), an id that is not a UUID in its one
+/// canonical spelling (lower-case, hyphenated), any of the
 /// three administrative OUs (D26a-viii), or a `spiffe://cluster/<role>/…` role URI: an admin or a cluster
 /// member never speaks for a tenant.
 #[must_use]
@@ -226,7 +237,7 @@ pub fn tenant_identity(cert_der: &[u8]) -> Option<kiseki_common::ids::OrgId> {
             return None;
         }
         if let Some(rest) = uri.strip_prefix(TENANT_SAN_PREFIX) {
-            tenants.push(uuid::Uuid::parse_str(rest).ok());
+            tenants.push(canonical_org_id(rest));
         }
     }
     let count = u32::try_from(tenants.len()).unwrap_or(u32::MAX);
@@ -674,6 +685,13 @@ mod tests {
             ],
             vec![format!("spiffe://kiseki/tenant/{id}/workload/w")],
             vec!["spiffe://kiseki/tenant/org-pharma".to_owned()],
+            vec!["spiffe://kiseki/tenant/dev".to_owned()],
+            // One tenant, one spelling (#442 S2 review F4): `Uuid::parse_str`
+            // also takes these, so each named the same tenant as `{id}`.
+            vec![format!("spiffe://kiseki/tenant/{}", id.to_uppercase())],
+            vec![format!("spiffe://kiseki/tenant/{{{id}}}")],
+            vec![format!("spiffe://kiseki/tenant/urn:uuid:{id}")],
+            vec![format!("spiffe://kiseki/tenant/{}", id.replace('-', ""))],
             vec![format!("spiffe://cluster/org/{id}")],
             vec![
                 format!("spiffe://kiseki/tenant/{id}"),

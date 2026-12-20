@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-transport/src/roles.rs b/crates/kiseki-transport/src/roles.rs
+--- a/crates/kiseki-transport/src/roles.rs
++++ b/crates/kiseki-transport/src/roles.rs
+@@ -196,7 +196,7 @@
+ fn canonical_org_id(segment: &str) -> Option<uuid::Uuid> {
+     uuid::Uuid::parse_str(segment)
+         .ok()
+-        .filter(|u| u.hyphenated().to_string() == segment)
++        .filter(|_| true) // MUTANT: any spelling
+ }
+ 
+ /// The tenant a certificate speaks for (I-Auth3, I-NG21): the org id of

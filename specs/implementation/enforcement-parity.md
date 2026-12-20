@@ -10929,3 +10929,30 @@ check passed.
       acked backlog. That is folded into merge precondition (ii).
     - Low, pre-existing: a snapshot from before #373 has no topology
       section, so the installing replica keeps its old `state`.
+- **One tenant-SAN parser (#442 S2 review F4; I-NG21, I-Auth3), 2026-12-20.**
+  Before this change there were two tenant parsers:
+  - The native gateway compared bytes: any canonical
+    `spiffe://kiseki/tenant/<x>` passed, whatever `x` was.
+  - `tenant_identity` took five spellings of one UUID.
+
+  Found on reading: `enforce_san_payload_tenant_match` waves the tenant
+  `dev` through as the plaintext principal. A TLS certificate carrying
+  `spiffe://kiseki/tenant/dev` therefore skipped the cross-tenant check.
+  Issuing that certificate needs the cluster CA, so this was a
+  defence-in-depth hole, not an open door.
+  - `tenant_identity` now accepts only the canonical spelling
+    (`canonical_org_id`).
+  - `extract_canonical_tenant_san`, which both gateway listeners use,
+    requires `tenant_identity` to accept the certificate after the byte
+    check. New error `NotATenantIdentity`, reason tag
+    `NOT_A_TENANT_IDENTITY`.
+  - Tests: `a_san_that_names_no_org_id_is_not_a_tenant` covers `dev`, a
+    non-UUID id, upper case, a cluster URI and an admin OU.
+    `only_one_canonical_tenant_san_names_a_tenant` now covers the four
+    alternative spellings and `dev`. Both failed before the fix.
+  - Mutants `F4-tenant-san-canonical-spelling` and
+    `F4-gateway-defers-to-tenant-identity` are killed.
+  - The acceptance steps already mint lower-case UUID SANs. The feature
+    text's `spiffe://kiseki/tenant/org-pharma` is a label that the steps
+    replace with a UUID.
+  - Not done: the SigV4 and NFS-over-TLS attribution paths (I-Auth5).

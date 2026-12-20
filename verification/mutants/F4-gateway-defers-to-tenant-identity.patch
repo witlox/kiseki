@@ -1,0 +1,15 @@
+diff --git a/crates/kiseki-gateway/src/native/san_interceptor.rs b/crates/kiseki-gateway/src/native/san_interceptor.rs
+--- a/crates/kiseki-gateway/src/native/san_interceptor.rs
++++ b/crates/kiseki-gateway/src/native/san_interceptor.rs
+@@ -213,9 +213,8 @@
+     // handle tokens bind to. `tenant_identity` reads this same URI and takes
+     // only the canonical UUID spelling, so `Some` means the two agree. That
+     // also keeps the plaintext `dev` principal off TLS certificates.
+-    kiseki_transport::roles::tenant_identity(cert_der)
+-        .map(|_| canonical)
+-        .ok_or(InterceptError::NotATenantIdentity)
++    let _ = kiseki_transport::roles::tenant_identity(cert_der); // MUTANT
++    Ok(canonical)
+ }
+ 
+ // Helper for SAN-extension test convenience. Public so tests in
