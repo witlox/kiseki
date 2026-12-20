@@ -1,0 +1,10 @@
+diff --git a/crates/kiseki-proto/src/native_gateway_kernel.rs b/crates/kiseki-proto/src/native_gateway_kernel.rs
+--- a/crates/kiseki-proto/src/native_gateway_kernel.rs
++++ b/crates/kiseki-proto/src/native_gateway_kernel.rs
+@@ -192,5 +192,5 @@
+ /// inode number is reused (Phase 19a).
+ #[must_use]
+ pub const fn inode_successor_exists(last_allocated_inode: u64) -> bool {
+-    last_allocated_inode < u64::MAX
++    last_allocated_inode <= u64::MAX // MUTANT (19a): the limit has a successor.
+ }

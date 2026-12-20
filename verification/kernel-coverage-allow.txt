@@ -27,7 +27,6 @@ crush_placement_kernel::lift_removed_device_slot
 key_epoch_dedup_kernel::epoch_admissible_in_window
 native_gateway_kernel::classify_write_rpc_mode
 native_gateway_kernel::cxi_pre_decode_dos_admitted
-native_gateway_kernel::next_monotonic_inode
 native_gateway_kernel::trusted_compute_config_admissible
 node_drain_kernel::migration_within_concurrency_cap
 shard_kernel::is_delta_gc_eligible
