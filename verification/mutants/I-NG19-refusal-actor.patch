@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -380,6 +380,9 @@
+                         principal.cert_san_canonical(),
+                         format!("native write refused: {}", refusal.message()),
+                     );
++                    let mut event = kiseki_audit::event::AuditEvent { actor: String::new(), ..event }; // MUTANT (F7)
++                    let _ = (
++                    );
+                     event.event_type = kiseki_audit::event::AuditEventType::AuthFailure;
+                     // A refusal has no effect to withhold; a failed
+                     // append is logged and the write is refused either way.

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -404,7 +404,7 @@
+     /// peer proxied here (`forwarded_from_node` set) was counted at its
+     /// origin, so it is not counted again (adversary F3).
+     fn count_unattributed(&self, unattributed: bool, cf: &np::ControlFields, tenant: OrgId) {
+-        if !unattributed || cf.forwarded_from_node.is_some() {
++        if !unattributed { // MUTANT (F3): a proxied write is counted again.
+             return;
+         }
+         if let Some(c) = &self.unattributed_writes {

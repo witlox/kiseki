@@ -1,0 +1,18 @@
+diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -1112,12 +1112,12 @@
+         self.enforce_tenant(principal, &tenant).await?;
+         // I-NG19: refused at init, before any part is buffered
+         // (adversary F1: multipart bypassed the policy).
+-        self.apply_workflow_ref_policy(
++        let _ = self.apply_workflow_ref_policy( // MUTANT (I-NG19): init is not gated.
+             principal,
+             tenant,
+             workflow_ref_bytes(&cf.workflow_ref)?.is_some(),
+         )
+-        .await?;
++        .await;
+         let ns = ns_from_proto(req.namespace_id.as_ref())?;
+         let upload_id = self
+             .ops

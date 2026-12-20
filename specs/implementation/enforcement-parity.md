@@ -9521,6 +9521,54 @@ check passed.
     - ADR-042's "substitute `unattributed` on the audit event" has no
       event to land on: native write audit events carry no
       `workflow_ref`.
-    - `put_part` carries no `workflow_ref` and is not gated.
+    - *Corrected the same day by the adversary review:* this entry
+      first said "`put_part` carries no `workflow_ref` and is not gated".
+      That was false. See the review record below.
   - **Layers:** I-NG19 is Proposed, and ADR-042 §12 (Accepted) states
     the same rule, so the two agree.
+- **Adversary review of the I-NG19 change (2026-12-20). The verdict was
+  BLOCK; every finding is handled in the same PR.**
+  - **F1, High, fixed.** Multipart bypassed the policy.
+    - `InitMultipartRequest`, `PutPartHeader` and
+      `CompleteMultipartRequest` all carry `ControlFields.workflow_ref`
+      (`gateway_data.proto:492-524`). The reviewer stored an object
+      through init → part → complete as a required tenant, with no
+      refusal.
+    - `init_multipart` is now gated, refusing before any part is
+      buffered. `complete_multipart`, the call that creates the object,
+      is gated on its own `workflow_ref`.
+    - Test `a_required_workflow_ref_gates_multipart`; mutants
+      `I-NG19-multipart-init-gated` and `-multipart-complete-gated`.
+    - My first init mutant survived because it kept the `?`. The
+      recorded one drops the result and is killed.
+  - **F2, Medium, fixed.** The counter counted attempts, including
+    failed writes. It now counts after the write succeeds. Mutant
+    `I-NG19-count-after-write`.
+  - **F3, Medium, fixed.** A proxied write was counted at both the
+    origin and the leader. A request with `forwarded_from_node` set is
+    not counted again. Mutant `I-NG19-forwarded-not-recounted`. Test
+    `only_accepted_origin_writes_are_counted_unattributed` covers both
+    F2 and F3.
+  - **F4, Medium, recorded, not fixed.** Under an empty or dev SAN a
+    caller picks the tenant, so it can mint `{tenant}` series. After F2
+    only accepted writes count, which needs a registered namespace. The
+    remaining exposure is the dev posture the SAN fallback already
+    allows. The label itself is the ADR's.
+  - **F5, Low, recorded.** `put_object_stream` buffers the whole body
+    before the policy refuses. That is "before any storage work", but
+    not before memory.
+  - **F6, Low, fixed.** An unknown kernel outcome now fails closed
+    (`Status::internal`).
+  - **F7, Low, fixed.** The test now asserts the refusal record's actor
+    (the SAN). Mutant `I-NG19-refusal-actor`. `AuthFailure` stays:
+    there is no `SecurityFailure` variant.
+  - **Pre-existing, found while fixing F1, not changed here.**
+    `put_part_buffered` never calls `enforce_tenant`. Its doc promises
+    `PermissionDenied` on a SAN mismatch, so a caller holding any
+    `upload_id` can add parts under another tenant's upload. This is an
+    I-NG1 / I-T1 gap and an escalation candidate.
+  - **Reviewer's "not checked" items, still open:**
+    - `delete_object` under ADR-042 §12's "writes";
+    - namespace-to-tenant ownership in `ops.write`;
+    - CI does not re-run `verification/mutants/`, so they are evidence
+      at commit time only.

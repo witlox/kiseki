@@ -1,8 +1,8 @@
 diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
 --- a/crates/kiseki-gateway/src/native/server.rs
 +++ b/crates/kiseki-gateway/src/native/server.rs
-@@ -365,7 +365,7 @@
-     ) -> Result<(), Status> {
+@@ -368,7 +368,7 @@
+     ) -> Result<bool, Status> {
          match kiseki_proto::native_gateway_kernel::workflow_ref_write_policy_outcome(
              present,
 -            self.workflow_ref_required.contains(&tenant),

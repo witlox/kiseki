@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -737,6 +737,8 @@
+         let unattributed = self
+             .apply_workflow_ref_policy(principal, tenant, workflow_ref.is_some())
+             .await?;
++        self.count_unattributed(unattributed, cf, tenant); // MUTANT (F2): counted before the write.
++        let unattributed = false;
+ 
+         let name = if req.name.is_empty() {
+             None

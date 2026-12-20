@@ -355,14 +355,17 @@ impl ServerImpl {
 
     /// I-NG19 / ADR-042 §12, at the proto-handler boundary and before
     /// any storage work: a tenant that requires `workflow_ref` has a
-    /// write without one refused, with a security-failure record; under
-    /// the default policy the write proceeds and is counted unattributed.
+    /// write without one refused, with a security-failure record.
+    /// `Ok(true)` means the default policy admitted an unattributed
+    /// write: the caller counts it with [`Self::count_unattributed`] once
+    /// the write has succeeded (adversary F2: counting before the write
+    /// counted failed attempts).
     async fn apply_workflow_ref_policy(
         &self,
         principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
         tenant: OrgId,
         present: bool,
-    ) -> Result<(), Status> {
+    ) -> Result<bool, Status> {
         match kiseki_proto::native_gateway_kernel::workflow_ref_write_policy_outcome(
             present,
             self.workflow_ref_required.contains(&tenant),
@@ -386,13 +389,26 @@ impl ServerImpl {
                 }
                 Err(refusal)
             }
-            1 => {
-                if let Some(c) = &self.unattributed_writes {
-                    c.with_label_values(&[tenant.0.to_string().as_str()]).inc();
-                }
-                Ok(())
-            }
-            _ => Ok(()),
+            1 => Ok(true),
+            0 => Ok(false),
+            // The kernel returns 0, 1 or 2; anything else fails closed
+            // (adversary F6).
+            other => Err(Status::internal(format!(
+                "workflow_ref policy: unknown outcome {other}"
+            ))),
+        }
+    }
+
+    /// Count an accepted unattributed write
+    /// (`kiseki_native_writes_unattributed_total{tenant}`). A request a
+    /// peer proxied here (`forwarded_from_node` set) was counted at its
+    /// origin, so it is not counted again (adversary F3).
+    fn count_unattributed(&self, unattributed: bool, cf: &np::ControlFields, tenant: OrgId) {
+        if !unattributed || cf.forwarded_from_node.is_some() {
+            return;
+        }
+        if let Some(c) = &self.unattributed_writes {
+            c.with_label_values(&[tenant.0.to_string().as_str()]).inc();
         }
     }
 
@@ -718,7 +734,8 @@ impl ServerImpl {
         let ns = ns_from_proto(req.namespace_id.as_ref())?;
         let conditional = write_conditional_from(cf)?;
         let workflow_ref = workflow_ref_bytes(&cf.workflow_ref)?;
-        self.apply_workflow_ref_policy(principal, tenant, workflow_ref.is_some())
+        let unattributed = self
+            .apply_workflow_ref_policy(principal, tenant, workflow_ref.is_some())
             .await?;
 
         let name = if req.name.is_empty() {
@@ -845,6 +862,7 @@ impl ServerImpl {
             };
             self.ops.write(wreq).await.map_err(map_gateway_error)?
         };
+        self.count_unattributed(unattributed, cf, tenant);
         Ok(np::PutObjectResponse {
             composition_id: Some(comp_to_proto(resp.composition_id)),
             size: resp.bytes_written,
@@ -1092,7 +1110,14 @@ impl ServerImpl {
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
         self.enforce_tenant(principal, &tenant).await?;
-        let _ = tenant; // multipart impls don't need the tenant directly
+        // I-NG19: refused at init, before any part is buffered
+        // (adversary F1: multipart bypassed the policy).
+        self.apply_workflow_ref_policy(
+            principal,
+            tenant,
+            workflow_ref_bytes(&cf.workflow_ref)?.is_some(),
+        )
+        .await?;
         let ns = ns_from_proto(req.namespace_id.as_ref())?;
         let upload_id = self
             .ops
@@ -1153,12 +1178,21 @@ impl ServerImpl {
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
         self.enforce_tenant(principal, &tenant).await?;
-        let _ = tenant;
+        // I-NG19: the call that creates the object is gated on its own
+        // `workflow_ref`, and counted once it succeeds (adversary F1).
+        let unattributed = self
+            .apply_workflow_ref_policy(
+                principal,
+                tenant,
+                workflow_ref_bytes(&cf.workflow_ref)?.is_some(),
+            )
+            .await?;
         let comp = self
             .ops
             .complete_multipart(&req.upload_id, None)
             .await
             .map_err(map_gateway_error)?;
+        self.count_unattributed(unattributed, cf, tenant);
         Ok(np::CompleteMultipartResponse {
             composition_id: Some(comp_to_proto(comp)),
             size: 0,
@@ -1869,8 +1903,9 @@ mod tests {
             name: name.into(),
             data: b"y".to_vec(),
         };
+        let san = format!("spiffe://kiseki/tenant/{}", org().0);
         let err = server
-            .put_object(&anon_principal(), put("bare", ""))
+            .put_object(&principal_with_san(&san), put("bare", ""))
             .await
             .expect_err("a required workflow_ref was missing");
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
@@ -1883,6 +1918,7 @@ mod tests {
         });
         assert_eq!(refused.len(), 1, "{refused:?}");
         assert!(refused[0].description.contains("workflow_ref_required"));
+        assert_eq!(refused[0].actor, san, "the refusal names its caller");
         let lookup = np::LookupByNameRequest {
             control: Some(ctrl()),
             namespace_id: Some(ns_to_proto(ns())),
@@ -1903,6 +1939,109 @@ mod tests {
             )
             .await
             .expect("a write carrying workflow_ref passes");
+    }
+
+    /// I-NG19 on multipart (adversary F1): a required tenant's upload
+    /// without `workflow_ref` is refused at init, and a completion without
+    /// one is refused even when init carried one; nothing is stored.
+    #[tokio::test]
+    async fn a_required_workflow_ref_gates_multipart() {
+        let (gw, server) = make_server();
+        let server = server.with_workflow_ref_required(std::iter::once(org()).collect());
+        register_namespace(&gw).await;
+        let cf = |r: &str| {
+            Some(np::ControlFields {
+                workflow_ref: r.into(),
+                ..ctrl()
+            })
+        };
+        let tagged = "00000000-0000-0000-0000-00000000f00d";
+        let init = |r: &str| np::InitMultipartRequest {
+            control: cf(r),
+            namespace_id: Some(ns_to_proto(ns())),
+            name: "mp".into(),
+        };
+        let err = server
+            .init_multipart(&anon_principal(), init(""))
+            .await
+            .expect_err("init without a required workflow_ref");
+        assert!(err.message().contains("workflow_ref_required"), "{err:?}");
+
+        let upload_id = server
+            .init_multipart(&anon_principal(), init(tagged))
+            .await
+            .expect("init with workflow_ref")
+            .upload_id;
+        server
+            .put_part_buffered(
+                &anon_principal(),
+                np::PutPartHeader {
+                    control: cf(tagged),
+                    upload_id: upload_id.clone(),
+                    part_number: 1,
+                },
+                b"part".to_vec(),
+            )
+            .await
+            .expect("part");
+        let complete = |r: &str| np::CompleteMultipartRequest {
+            control: cf(r),
+            upload_id: upload_id.clone(),
+            parts: vec![],
+        };
+        let err = server
+            .complete_multipart(&anon_principal(), complete(""))
+            .await
+            .expect_err("completion without a required workflow_ref");
+        assert!(err.message().contains("workflow_ref_required"), "{err:?}");
+        server
+            .complete_multipart(&anon_principal(), complete(tagged))
+            .await
+            .expect("completion with workflow_ref");
+    }
+
+    /// I-NG19 counting (adversary F2, F3): a write that fails is not
+    /// counted, and a write a peer proxied here was counted at its origin.
+    #[tokio::test]
+    async fn only_accepted_origin_writes_are_counted_unattributed() {
+        let counter = prometheus::IntCounterVec::new(
+            prometheus::Opts::new("t_unattributed2", "t"),
+            &["tenant"],
+        )
+        .expect("counter");
+        let (gw, server) = make_server();
+        let server = server.with_unattributed_writes_counter(counter.clone());
+        let put = |forwarded: Option<u64>| np::PutObjectRequest {
+            control: Some(np::ControlFields {
+                forwarded_from_node: forwarded,
+                ..ctrl()
+            }),
+            namespace_id: Some(ns_to_proto(ns())),
+            name: String::new(),
+            data: b"y".to_vec(),
+        };
+        let tenant = org().0.to_string();
+        // Namespace not registered yet: the write fails, so no count.
+        let _ = server
+            .put_object(&anon_principal(), put(None))
+            .await
+            .expect_err("unregistered namespace");
+        assert_eq!(counter.with_label_values(&[tenant.as_str()]).get(), 0);
+        register_namespace(&gw).await;
+        server
+            .put_object(&anon_principal(), put(Some(7)))
+            .await
+            .expect("proxied write");
+        assert_eq!(
+            counter.with_label_values(&[tenant.as_str()]).get(),
+            0,
+            "a proxied write was counted twice"
+        );
+        server
+            .put_object(&anon_principal(), put(None))
+            .await
+            .expect("origin write");
+        assert_eq!(counter.with_label_values(&[tenant.as_str()]).get(), 1);
     }
 
     /// I-NG19 default policy: a write without `workflow_ref` proceeds and
