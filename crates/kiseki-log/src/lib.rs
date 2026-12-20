@@ -50,7 +50,6 @@ pub use instrumented::InstrumentedLogOps;
 pub use metrics::LogMetrics;
 pub use persistent_store::PersistentShardStore;
 pub use raft_shard_store::RaftShardStore;
-pub use raft_store::RaftLogStore;
 pub use shard::{ShardConfig, ShardInfo, ShardState};
 pub use store::MemShardStore;
 pub use traits::{AppendDeltaRequest, LogOps, ReadDeltasRequest};
