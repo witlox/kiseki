@@ -11088,3 +11088,23 @@ check passed.
         connections close.
       - A v4-mapped `::ffff:127.0.0.1` peer is not `is_loopback()`.
       - The loopback exemption could be narrowed to plaintext only.
+- **Legacy `RaftLogStore` removed (#471 follow-up, "the legacy apply is
+  not covered"), 2026-12-20.**
+  - `kiseki-log/src/raft_store.rs` held an in-memory command-log store
+    with its own apply. Its only reference outside the file was a
+    `lib.rs` re-export, and its apply had drifted from the production
+    state machine (no I-O6 refusal at apply). Removed rather than
+    patched.
+  - The file keeps `LogCommand` and its payload types, plus the postcard
+    wire-stability tests. The three tests that drove the store went with
+    it: `kiseki-log` drops from 299 tests to 296. The workspace builds.
+  - Mutant `IO6-legacy-raft-admit` targeted the removed store and is
+    deleted.
+  - Checked against those tests' append-only rule: #471's
+    `LogResponse::Refused` is the last variant, so the existing indices
+    are unchanged.
+  - The map's I-O6 row is corrected. It had misnamed the store
+    `RaftShardStore`.
+  - **Process note:** #474's branch was created from a stale local
+    `origin/main` (no `git fetch`) and conflicted with #473 in this file.
+    It was merged and re-verified (`make` rc=0). Fetch before branching.

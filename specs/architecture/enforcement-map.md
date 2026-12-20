@@ -441,10 +441,10 @@ as they are triaged. Until then, treat them as UNVERIFIED like the rest.
 | I-O5 (compaction trusts hash, explicit reconstruction) | `kiseki-log` compaction + verify command | Normal: merge by hashed_key. Verify: decrypt + re-hash with tenant key | `split_merge_kernel::merge_tiebreak_order_code` | — |
 | I-O6 (maintenance mode = read-only) | `kiseki-log` shard state machine | ShardState::Maintenance rejects AppendDelta | `shard_kernel::shard_code_accepts_writes` | **WIRED** (2026-12-20). Every write entry point calls `ShardState::admit_write`, where the kernel decides and a `match` picks the error.
 - Production: `OpenRaftLogStore::precheck_append` (all append variants), `submit_intents`, and the decoupled-ack `RaftShardStore::put_intent_and_fan`. Before, the last checked no state, so a PUT to a shard in maintenance was acknowledged.
-- Also the in-memory and legacy stores.
+- Also the in-memory store (`store.rs`).
 - **Backed at apply** (2026-12-20): the replicated state machine refuses `AppendDelta`, `ChunkAndDelta`, `IncorporateIntent` and `IncorporateIntents` with `LogResponse::Refused` when the effective state does not admit writes, before any mutation. A log write that races a state change is therefore refused on every replica.
 - **Not closed on the decoupled-ack path:** `put_intent_and_fan` checks admission once, then fans out and acknowledges on the intent quorum. A PUT that passes the check before `SetMaintenance` or `SetShardState(Retiring)` commits is acknowledged. Its intent is then refused at apply: delayed until maintenance ends, or stranded for good under `Retiring`.
-- The legacy `RaftShardStore` (`raft_store.rs`) state machine is not covered; it is not the production store.
+- The legacy in-memory `RaftLogStore` (`raft_store.rs`), which had its own apply without this refusal, was removed on 2026-12-20. Nothing outside its file used it. (This line earlier misnamed it `RaftShardStore`, which is the production per-shard wrapper.)
 - Tests: `write_admission_follows_the_lifecycle_state`, `put_intent_and_fan_refuses_a_shard_in_maintenance`, `admit_write_refuses_with_the_state_s_error`, `write_commands_are_refused_at_apply_when_the_shard_does_not_admit`. Mutants: `IO6-*`. |
 
 ## Node lifecycle invariants (ADR-035)
