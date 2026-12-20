@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-raft/src/tcp_transport.rs b/crates/kiseki-raft/src/tcp_transport.rs
+--- a/crates/kiseki-raft/src/tcp_transport.rs
++++ b/crates/kiseki-raft/src/tcp_transport.rs
+@@ -1833,9 +1833,7 @@
+ 
+ impl Drop for PeerSlot {
+     fn drop(&mut self) {
+-        if let Some(c) = self.active.get(&self.key) {
+-            c.fetch_sub(1, Ordering::Relaxed);
+-        }
++        let _ = &self.key; // MUTANT: the slot is never released
+     }
+ }
+ 

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-raft/src/tcp_transport.rs b/crates/kiseki-raft/src/tcp_transport.rs
+--- a/crates/kiseki-raft/src/tcp_transport.rs
++++ b/crates/kiseki-raft/src/tcp_transport.rs
+@@ -1878,7 +1878,7 @@
+             active: Arc::clone(&self.active),
+             key,
+         };
+-        if self.limit.is_some_and(|limit| active > limit) {
++        if self.limit.is_some_and(|limit| active >= limit) { // MUTANT
+             if let Some(m) = metrics {
+                 m.record_connection_cap_exceeded(&slot.key);
+             }

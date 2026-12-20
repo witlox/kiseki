@@ -11024,3 +11024,53 @@ check passed.
         I-NG7 covers them, since they come before any operation, is an
         architect call.
       - A per-peer cap rejection is only logged.
+- **ADR-041 per-peer cap keyed on the certificate (escalation
+  2026-12-20-adr-041-…, now Resolved), 2026-12-20.**
+  - The code is brought to the ADR, fix (b). Under mTLS the cap is
+    charged after the handshake, keyed on the SHA-256 fingerprint of the
+    peer leaf. Plaintext keeps the address. The loopback exemption is
+    unchanged.
+  - Test `the_per_peer_cap_counts_certificates_not_addresses` covers
+    three cases: a second certificate from the same address is served,
+    one certificate cannot exceed the cap, and closing a connection frees
+    its slot. It failed first under address keying.
+  - Mutants `ADR041-cap-keyed-on-cert`, `-cap-limit-inclusive` and
+    `-cap-slot-released` are killed. `kiseki-raft` gains `aws-lc-rs`,
+    already the workspace's crypto crate.
+  - **Owed (architect):** the outbound pool (256) plus the aux mux (4)
+    exceeds the inbound cap (256). ADR-041's test row uses 16.
+  - **Owed (from #473):** rate-limit SAN refusal records on both native
+    listeners.
+  - **Owed (spec gap, analyst):** D32b's per-origin forward limit has no
+    invariant. A token-bucket kernel needs one first: a Π obligation,
+    which moves the lemma-index counts. It is deferred while the handler
+    it guards stays unmounted (step 2d, blocked on D39a).
+  - **Adversary review: merge with follow-ups.** The certificate keying,
+    the RAII slot and the test are correct.
+    - **F1, High, fixed in this PR.** Removing the per-IP cap before the
+      handshake made a pre-existing hole reachable from one host. There
+      was no handshake timeout, so idle sockets held an fd each until
+      `accept` hit EMFILE, and `run` then exited for good (nothing
+      restarts it).
+      - Fix: `RAFT_HANDSHAKE_TIMEOUT` = 10 s (test
+        `a_stalled_handshake_is_closed`, mutant
+        `ADR041-handshake-timeout`), and an `accept` error now backs off
+        and continues. The backoff is untested.
+    - **F2, fixed.** The escalation had said ADR-041 accepted the
+      handshake-flood cost. It did not weigh it. Corrected.
+    - **F8, fixed.** The plaintext cap and the production loopback default
+      were untested. Now covered by test
+      `the_plaintext_cap_counts_addresses_and_loopback_is_exempt_by_default`,
+      with mutants `ADR041-plaintext-cap` and
+      `ADR041-loopback-exempt-default`.
+    - **F7, corrected.** The true outbound figure also counts one
+      connection per group replicating to the peer. The pool docstring's
+      stale "Default `16`" is fixed.
+    - **Pre-existing, recorded, not fixed:**
+      - The `active_connections` gauge is set only on admission, so it
+        reads stale-high.
+      - The cap-exceeded metric label is now a fingerprint, not an IP.
+      - Certificate rotation lets a node hold up to 2× the cap until old
+        connections close.
+      - A v4-mapped `::ffff:127.0.0.1` peer is not `is_loopback()`.
+      - The loopback exemption could be narrowed to plaintext only.
