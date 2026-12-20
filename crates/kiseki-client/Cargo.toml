@@ -37,7 +37,6 @@ remote-nfs = ["async-trait"]
 # Bindings are always-compiled when the `native` feature is on;
 # runtime selection picks per-edge per ADR-042 §3.2.
 native = [
-    "dep:kiseki-proto",
     "dep:tonic",
     "dep:dashmap",
     "dep:postcard",
@@ -52,7 +51,10 @@ kiseki-chunk = { workspace = true }
 kiseki-composition = { workspace = true }
 kiseki-crypto = { workspace = true }
 kiseki-gateway = { workspace = true }
-kiseki-proto = { workspace = true, optional = true }
+# Not optional since Phase 19a: `fuse_fs` guards inode allocation with
+# the verified `native_gateway_kernel` (I-NG22). It was already compiled
+# into every build through kiseki-gateway, so this adds nothing.
+kiseki-proto = { workspace = true }
 # ADR-042 §3.2 client-side per-edge selector reuses
 # kiseki-transport::native::OperatorPin for the
 # `KISEKI_NATIVE_TRANSPORT` semantics — same pin shape applies to

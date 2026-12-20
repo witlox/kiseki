@@ -2,7 +2,7 @@
 
 This directory contains Kiseki's machine-checked formal verification suite combining:
 
-1. **24 In-Place Rust MIR Verification Units** built with Google's [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`), capturing compiled MIR directly from **161 live production functions** under `crates/` and replaying total-correctness proofs inside a standalone, sandboxed Lean 4.35.0 kernel (`linux_bwrap`, ExecSeal Tier 1) with **zero duplicated `.rs` files** in `verification/`.
+1. **24 In-Place Rust MIR Verification Units** built with Google's [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`), capturing compiled MIR directly from **162 live production functions** under `crates/` and replaying total-correctness proofs inside a standalone, sandboxed Lean 4.35.0 kernel (`linux_bwrap`, ExecSeal Tier 1) with **zero duplicated `.rs` files** in `verification/`.
 2. **10 Mechanized Lean 4 Protocol Modules** (`verification/protocols/`) proving **81 replayed theorems**: decoupled ack and durability, chunk refcount convergence, hydrator compaction-gap safety, shard drain, slab tiering, key/envelope separation, native-gateway semantics, advisory isolation, boot order and the composition overlay. All are independently replayed through `leanexport` + `nanoda_bin`. Four modules were retired on 2026-12-15 by the Phase 23b bridge review: `BlockJournalCrash`, `TierQuotaAccounting`, `DeviceInventoryBudgets` and `AuditOrderingAndAvailability`.
 3. **The mechanized theorem** (`verification/theorem/`, Phase 23 of `specs/implementation/enforcement-parity.md`). It contains:
    - `specs/theorem.md`'s abstract model and failure model;
@@ -43,11 +43,11 @@ Read that number for exactly what it measures: an invariant is "named" when a `.
 
 ## 1. In-Place Rust MIR Units (`verification/inplace_*/`)
 
-All 24 in-place Anneal units (161 live production callable functions) pass standalone Lean 4 kernel replay (`[6/6]`) with **`0 sorry`**, **`taint_reasons: []`**, and only Lean's standard propositional extensionality axiom (`[propext]`).
+All 24 in-place Anneal units (162 live production callable functions) pass standalone Lean 4 kernel replay (`[6/6]`) with **`0 sorry`**, **`taint_reasons: []`**, and only Lean's standard propositional extensionality axiom (`[propext]`).
 
 > **Reachability caveat.** A receipt proves a theorem about a captured function
 > body. It says nothing about whether production code ever *calls* that body, so
-> the 161 figure is the size of the proven set, **not of the protected surface**.
+> the 162 figure is the size of the proven set, **not of the protected surface**.
 >
 > Of the 145 `pub fn` items across the 21 `*_kernel.rs` modules, **119 are
 > referenced from workspace `src/`** and 26 have no caller anywhere
@@ -71,7 +71,7 @@ All 24 in-place Anneal units (161 live production callable functions) pass stand
 > collapses by name, binaries are not modelled), so the list contains false
 > positives and must be read by hand.
 >
-> Treat "161 verified functions" as a statement about proofs, and this section
+> Treat "162 verified functions" as a statement about proofs, and this section
 > as the statement about coverage.
 
 > **What the invariant column is, and is not.** The **Invariants & ADRs
@@ -113,7 +113,7 @@ All 24 in-place Anneal units (161 live production callable functions) pass stand
 | 20 | `inplace_client_cache_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-client/src/client_cache_kernel.rs` (10 fns) | **`I-CC1`**, **`I-CC3`**, **`I-CC5`..`I-CC7`**, **`I-CC9`..`I-CC13`**, **`ADR-031`**: L1/L2 cache epoch & revocation check, parametric metadata-TTL freshness (`I-CC3` default **5 s**, `client/src/policy.rs:42`), parametric fabric-disconnect wipe trigger (`I-CC6` default **300 s**), crypto-shred cache wipe & detection-latency bound, `CacheMode` compliance override, staging caps (depth `<= 10`, files `<= 100 000`) | `crate_verified` |
 | 21 | `inplace_spiffe_san_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-common/src/spiffe_san_kernel.rs` (8 fns) | **`I-Auth3`**, **`I-NG1`**, **`I-NG5`**, **`I-NG17`**, **`I-NG21`**: RFC 3986 percent-decode normalization, control/slash/NUL smuggling rejection, unique tenant SAN rule (`count = 1`), non-empty `[1, 64]`-byte idempotency key (`MAX_IDEMPOTENCY_KEY_BYTES = 64`, `spiffe_san_kernel.rs:17`) | `crate_verified` |
 | 22 | `inplace_pnfs_security_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-gateway/src/pnfs_security_kernel.rs` (8 fns) | **`I-PN1`**, **`I-PN4`**, **`I-PN6`**, **`I-PN7`**, **`I-PN8`**, **`ADR-038`**, **`ADR-039`**: Dual-opt-in NFS plaintext gate + single-tenant cap + halved 60 s TTL (`PLAINTEXT_HALVED_LAYOUT_TTL_SECS`), **11**-opcode RFC 8881/8435 DS allowlist, `fh4` admissibility (whole-segment: `!revoked ∧ mac_matches ∧ expiry > now ∧ stripe_index = 0`; legacy per-stripe, Phase 19b: `!revoked ∧ mac_matches ∧ expiry > now`), active-node layout eligibility, full-segment MDS cache-hit coverage. `mac_matches` is an *input*: the constant-time compare itself lives at `gateway/src/pnfs.rs:213-223` and is outside the proof | `crate_verified` |
-| 23 | `inplace_native_gateway_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-proto/src/native_gateway_kernel.rs` (10 fns) | **`I-NG6c`**, **`I-NG9`**, **`I-NG11`**, **`I-NG12`**, **`I-NG14`**, **`I-NG18`**, **`I-NG19`**, **`I-NG22`**, **`I-NG24`**, **`I-NG26`**, **`I-NG28`**, **`ADR-042`**: Trusted-compute dual opt-in, unary / streaming / 64 MiB-multipart write tiering, pre-allocation stream cap, fencing token validated strictly *before* idempotency dedup (`I-NG18`), drain-quiesce lease TTL gate, `workflow_ref` write policy, single-`first`-frame stream automaton, never-reused monotonic inode, `NodeBindings` drain-state table, CXI 4-gate pre-decode DoS limiter | `crate_verified` |
+| 23 | `inplace_native_gateway_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-proto/src/native_gateway_kernel.rs` (11 fns) | **`I-NG6c`**, **`I-NG9`**, **`I-NG11`**, **`I-NG12`**, **`I-NG14`**, **`I-NG18`**, **`I-NG19`**, **`I-NG22`**, **`I-NG24`**, **`I-NG26`**, **`I-NG28`**, **`ADR-042`**: Trusted-compute dual opt-in, unary / streaming / 64 MiB-multipart write tiering, pre-allocation stream cap, fencing token validated strictly *before* idempotency dedup (`I-NG18`), drain-quiesce lease TTL gate, `workflow_ref` write policy, single-`first`-frame stream automaton, never-reused monotonic inode plus its exhaustion guard `inode_successor_exists` (Phase 19a), `NodeBindings` drain-state table, CXI 4-gate pre-decode DoS limiter | `crate_verified` |
 | 24 | `inplace_fuse_safety_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-fuse/src/fuse_safety_kernel.rs` (9 fns) | **`I-FUSE-1`..`I-FUSE-4`**, **`I-FUSE-7`**, **`I-FUSE-8`**, **`ADR-043`**: Exactly-once `ReplySlot` finalization & `EIO` drop fallback, panic/cancel isolation & guaranteed `in_flight` slot release, `ZeroOnCancel` drop zeroization, non-blocking `EAGAIN` backpressure, watchdog recovery | `crate_verified` |
 
 ### Claimed but not proven

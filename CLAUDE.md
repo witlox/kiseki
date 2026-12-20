@@ -7,7 +7,7 @@ invariants across 22 families (four added by `theorem.md` G34 and three by G39, 
 
 Formal verification (`verification/`, `make verify-lean`) has three parts.
 
-- **24 in-place Anneal units** (`cargo-anneal v0.2.0-alpha.17`) verify 161
+- **24 in-place Anneal units** (`cargo-anneal v0.2.0-alpha.17`) verify 162
   live production Rust functions against MIR: `0` duplicated `.rs` files in
   `verification/`, `0 sorry`, `taint_reasons: []`.
 - **10 mechanized Lean 4.35.0 protocol modules** have **81** constructive
@@ -116,12 +116,13 @@ The lesson generalises past this one family: **a gate that cannot parse
 an id reports neither pass nor fail for it.** Zero unsupported claims is
 not evidence that every claim was examined.
 
-Kernel coverage is **133/153** referenced from production (20 orphaned,
-20 allowlisted, 8 wrapper-only, 28 test-only; 2026-12-20, after
+Kernel coverage is **135/154** referenced from production (19 orphaned,
+19 allowlisted, 8 wrapper-only, 28 test-only; 2026-12-20, after
 `stream_open_admitted`, `lease_acquire_on_node_allowed`,
 `node_eligible_for_new_layout`, `workflow_ref_write_policy_outcome`,
 `pnfs_fh_valid_on_ds` and the new `pnfs_fh_valid_on_ds_legacy_stripe`
-(Phase 19b) gained callers) — not an enforcement
+(Phase 19b), then `next_monotonic_inode` and the new
+`inode_successor_exists` (Phase 19a) gained callers) — not an enforcement
 figure. A proof does not imply a caller.
 
 BDD acceptance: **408 scenarios executed by Tier 2**, all passing (push

@@ -1591,7 +1591,75 @@ private theorem cxi_dos_proof :
   rw [hEq] at hC ⊢
   exact hC.1
 
-/-! ## Top-Level CrateTheorem (`10/10` bodies) -/
+/-! ## 11. `inode_successor_exists` (`body_10`) -/
+
+private noncomputable def treeSuccExists : SymPathTree :=
+  match symProgExecTree (entryProgForBody Captured.program 10) [] 32
+      (symProgEntry 10 Captured.body_10 oneU64Args) with
+  | some t => t
+  | none => .ret (.conc .unit) []
+
+private theorem succ_exists_proof :
+    (∀ args : List Val, ValidEntryArgs Captured.body_10 args →
+      WellFormed (entryProgForBody Captured.program 10) { args := args }) ∧
+    Spec.SuccExistsContract Captured.program := by
+  have hCore : ∀ (args : List Val),
+      ValidEntryArgs Captured.body_10 args →
+      match args with
+      | [.scalar sLast] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody Captured.program 10
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ ok : Bool,
+          Spec.SatisfiesING22SuccessorExists sLast.bits.toNat ok ∧
+          Behavior ep q (.returned ⟨.bool ok, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.bool ok, ⟨[]⟩⟩)
+      | _ => False := by
+    intro args hMatch
+    let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hMatch
+    have hr1 : r0 = [] := checkArgsMatch_nil_iff.mp hm0
+    let ⟨b0, hv0, hTr0⟩ := checkVal_int_iff.mp hc0
+    have hArgsEq : args = [.scalar ⟨.i64, false, b0⟩] := by rw [hr0, hr1, hv0]
+    rw [hArgsEq] at hMatch ⊢
+    dsimp only
+    have hM0 := toNat_lt_modulus_of_trunc hTr0
+    let env : SymEnv := fun _ => .scalar ⟨.i64, false, b0⟩
+    have hEv0 := symScalar_var_eval env 0 .i64 b0 rfl hTr0
+    have hMap : oneU64Args.map (SymVal.eval env) = [.scalar ⟨.i64, false, b0⟩] := by
+      dsimp only [oneU64Args, List.map]
+      rw [symVal_var_eval env 0 .i64 b0 rfl hTr0]
+    have hVE : ValidEntryArgs Captured.body_10 (oneU64Args.map (SymVal.eval env)) := by
+      rw [hMap]; exact hMatch
+    let ok : Bool := decide (b0.toNat < Spec.u64Max)
+    have hHolds : SymTreeHolds (entryProgForBody Captured.program 10) env
+        (fun v => v = .bool ok) treeSuccExists := by
+      dsimp only [treeSuccExists, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
+      have hLMax : (BitVec.ofNat 128 18446744073709551615).toNat < intWidthModulus .i64 := by decide
+      have hBvMax : (BitVec.ofNat 128 18446744073709551615).toNat = Spec.u64Max := rfl
+      have hTrMax : truncateBitsComp .i64 (BitVec.ofNat 128 18446744073709551615) =
+          BitVec.ofNat 128 18446744073709551615 := rfl
+      refine ⟨rfl, ?_⟩
+      dsimp only [SymVal.eval, ok]
+      rw [hTrMax, symBool_cmp_lt_uint hEv0 (symScalar_lit_eval_uint env .i64 _ hLMax) hM0 hLMax,
+          hBvMax]
+    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 10)
+      (cuts := []) (fuel := 32) rfl rfl env hVE (t := treeSuccExists) rfl hHolds
+    dsimp only at hRes
+    rw [hMap] at hRes
+    have hSat : Spec.SatisfiesING22SuccessorExists b0.toNat ok :=
+      ⟨of_decide_eq_true, decide_eq_true⟩
+    exact ⟨hRes.1, hRes.2.2.1, ok, hSat, hRes.2.1, hRes.2.2.2 _ rfl⟩
+  refine ⟨?_, ⟨10, Captured.body_10, rfl, by decide, hCore⟩⟩
+  intro args hV
+  let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
+  have hr1 : r0 = [] := checkArgsMatch_nil_iff.mp hm0
+  let ⟨b0, hv0, _⟩ := checkVal_int_iff.mp hc0
+  have hEq : args = [.scalar ⟨.i64, false, b0⟩] := by rw [hr0, hr1, hv0]
+  have hC := hCore args hV
+  rw [hEq] at hC ⊢
+  exact hC.1
+
+/-! ## Top-Level CrateTheorem (`11/11` bodies) -/
 
 public theorem verify : Expected.claim := by
   have h0 := trusted_comp_proof
@@ -1604,8 +1672,9 @@ public theorem verify : Expected.claim := by
   have h7 := next_inode_proof
   have h8 := node_bind_proof
   have h9 := cxi_dos_proof
+  have h10 := succ_exists_proof
   refine ⟨rfl, rfl, rfl, rfl, rfl, by decide, ?_,
-          ⟨h0.2, h1.2, h2.2, h3.2, h4.2, h5.2, h6.2, h7.2, h8.2, h9.2⟩⟩
+          ⟨h0.2, h1.2, h2.2, h3.2, h4.2, h5.2, h6.2, h7.2, h8.2, h9.2, h10.2⟩⟩
   intro defId body hFound
   cases defId with
   | zero =>
@@ -1656,6 +1725,11 @@ public theorem verify : Expected.claim := by
                     | zero =>
                       have hEq : Captured.body_9 = body := Option.some.inj hFound
                       subst hEq; exact ⟨hFound, by decide, fun args hV _ => h9.1 args hV⟩
-                    | succ _ => cases hFound
+                    | succ d10 =>
+                      cases d10 with
+                      | zero =>
+                        have hEq : Captured.body_10 = body := Option.some.inj hFound
+                        subst hEq; exact ⟨hFound, by decide, fun args hV _ => h10.1 args hV⟩
+                      | succ _ => cases hFound
 
 end Proof

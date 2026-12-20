@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-client/src/fuse_fs.rs b/crates/kiseki-client/src/fuse_fs.rs
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -663,7 +663,7 @@
+             return Err(17); // EEXIST
+         }
+ 
+-        let ino = self.allocate_ino()?;
++        let ino = { let i = self.next_ino; self.next_ino += 1; i }; // MUTANT (19a): this site skips the guard.
+         self.inodes.insert(
+             ino,
+             InodeEntry::Dir {

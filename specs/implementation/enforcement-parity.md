@@ -465,7 +465,7 @@ mid-file renumbers every later body and forces ~8 edits per later proof.
 
 | Item | Unit | Work | Regen |
 |---|---|---|---|
-| **19a** append `inode_successor_exists` | `inplace_native_gateway_kernel` | `~25 LOC Rust + ~170 LOC Lean` | ×1 |
+| **19a** append `inode_successor_exists` — **done 2026-12-20** | `inplace_native_gateway_kernel` | `~25 LOC Rust + ~170 LOC Lean` | ×1 |
 | **19b** append `pnfs_fh_valid_on_ds_legacy_stripe` — **done 2026-12-20** | `inplace_pnfs_security_kernel` | `~70 LOC Rust + ~160 LOC Lean` | ×1 |
 | **19c** kernel rustdoc truth pass | `inplace_client_ffi_kernel`, `inplace_block_extent_kernel` | `~10 LOC`, doc only | ×2 |
 | **19d** append `audit_consumer_is_registered` | `inplace_audit_policy_kernel` | `~15 LOC Rust + ~160 LOC Lean` | ×1 |
@@ -519,7 +519,7 @@ in this tranche to share the regen — it needs per-node `NodeState` and the nam
 `active_node_set` to reach the gateway, which 20a/20d provide; if they haven't landed,
 defer this one item to 20d.
 
-### 19e — escalation (no code)
+### 19e — escalation (no code) — filed 2026-12-20 as `specs/escalations/2026-12-20-ing22-spec-echo-and-unwitnessed-boundaries.md`
 
 File `specs/escalations/2026-12-12-ing22-spec-echo-and-unwitnessed-boundaries.md`:
 (a) `SatisfiesING22NextInode`'s boundary conjunct is an echo of the implementation and its
@@ -9920,3 +9920,70 @@ check passed.
       and body 7 is the new function. The witnesses show the predicate
       is consistent, not that the contract is non-vacuous; all eight
       bodies share that pattern.
+
+- **Phase 19a, done 2026-12-20 (branch `parity/inode-successor-kernel`).**
+  Lemma: none directly. I-NG22 refines I-V2 (ρ), so the lemma gate does not
+  move. Unit 23 (`inplace_native_gateway_kernel`).
+  - **Kernel and proof:** `inode_successor_exists` (`last < u64::MAX`) is
+    appended at EOF as body 10.
+    - `SatisfiesING22SuccessorExists` and `SuccExistsContract` are its spec.
+    - `successor_guard_excludes_wrap` proves that a guard-admitted step
+      returns `last + 1`.
+    - Five witnesses were added: next-inode at `u64Max`, the guard at 100,
+      `u64Max - 1` and `u64Max`, and stream cap at `cap = 0` (19e (b)).
+    - The single unit verified at the first attempt: 15/15 crate bodies,
+      0 sorry, `[propext]`.
+  - **Production:** the three FUSE allocators now go through
+    `KisekiFuse::allocate_ino`. It refuses with ENOSPC when the guard is
+    false and mutates nothing; otherwise it steps with
+    `next_monotonic_inode`.
+    - Before this, the bare `+= 1` **panicked** at `u64::MAX`, because the
+      release profile keeps `overflow-checks`. The 2026-12-11 escalation
+      said it wraps in release; that was wrong, and N11 is corrected.
+  - **A premise the plan missed:** `fuse_fs` always compiles, but
+    kiseki-proto was an optional dependency enabled only by `native`.
+    - `cargo tree` showed kiseki-proto was already compiled into every
+      client build (through kiseki-gateway, kiseki-advisory,
+      kiseki-chunk-cluster and kiseki-control). It is now an unconditional
+      dependency and was dropped from `native`'s list. This adds nothing
+      to the build.
+    - `arch-check` constrains only kiseki-control. `cargo check` passes for
+      `--no-default-features`, `native`, `fuse` and `--all-features`.
+  - **Evidence:** the failing test came first: it panicked with "attempt to
+    add with overflow" at `mkdir_in`.
+    - Test `an_exhausted_inode_counter_refuses_with_enospc`.
+    - Five mutants, all killed: `I-NG22-successor-guard`,
+      `-successor-boundary`, `-create-site-guarded`, `-mkdir-site-guarded`
+      and `-symlink-site-guarded`.
+  - **Figures:** kernel coverage 133/153 → 135/154 (19 orphaned,
+    19 allowlisted); proven production functions 161 → 162. The figure is
+    computed from the README rows: 159, plus FFI's 3. A first regex missed
+    the two "(1 fn)" rows and gave 160.
+  - **Recorded as not done:**
+    - the I-NG22 map row reads UNBUILT after review (it said PARTIAL
+      first). The counter guarded is the client's local inode table; the
+      persisted per-namespace counter and orphan handling are 19e (c),
+      unbuilt.
+    - `create_apply_response` refuses after the gateway has minted the
+      composition. That leaves an orphan, as the existing EEXIST-race
+      refusal there already does.
+  - **Adversary review of #458: merge with follow-ups, nothing blocking.**
+    Every claim reproduced: the unit replays, all five mutants are killed,
+    and the figures 162 and 135/154 are correct.
+    - **F1, Medium, records corrected:** "the overflow half WIRED" credited
+      a counter I-NG22 does not describe. The FUSE table is in memory,
+      restarts at 2 on every mount, and repeats inode numbers across
+      remounts. The map row now reads UNBUILT, with an off-spec production
+      caller.
+    - **F2, Low, fixed:** the Spec docstring and the Rust doc comment
+      misdescribed the call site. The client passes its *next* inode,
+      hands that out, and steps. The docstring no longer claims freshness
+      against the inode table; that invariant is unproven.
+    - **F3, Low, fixed:** an exhausted create leaked one composition per
+      retry, because the guard ran only after the gateway write.
+      `create_build_request` now pre-checks it, the test pins that, and
+      mutant `I-NG22-create-precheck` is killed.
+    - Also from the review: kiseki-proto reaches the client through seven
+      crates, not four (keymanager, log and transport too; transport
+      depends on it unconditionally). In release the old panic was a
+      process abort, since `panic = "abort"`.

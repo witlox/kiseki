@@ -116,6 +116,21 @@ pub struct KisekiFuse<G: GatewayOps> {
 }
 
 impl<G: GatewayOps> KisekiFuse<G> {
+    /// Take the next inode number (I-NG22, Phase 19a). Refuses with
+    /// ENOSPC once the counter is exhausted, so the verified
+    /// `next_monotonic_inode` never takes its wrap-to-`0` branch and no
+    /// inode number is handed out twice. Mutates nothing on refusal.
+    fn allocate_ino(&mut self) -> Result<Ino, i32> {
+        use kiseki_proto::native_gateway_kernel::{inode_successor_exists, next_monotonic_inode};
+        if !inode_successor_exists(self.next_ino) {
+            tracing::warn!("fuse: inode counter exhausted; refusing create (ENOSPC)");
+            return Err(28); // ENOSPC
+        }
+        let ino = self.next_ino;
+        self.next_ino = next_monotonic_inode(ino);
+        Ok(ino)
+    }
+
     /// Create a new FUSE filesystem.
     pub fn new(gateway: G, tenant_id: OrgId, namespace_id: NamespaceId) -> Self {
         let mut inodes = HashMap::new();
@@ -475,6 +490,12 @@ impl<G: GatewayOps> KisekiFuse<G> {
         if self.children.contains_key(&(parent, name.to_owned())) {
             return Err(17); // EEXIST
         }
+        // I-NG22 (19a review F3): refuse before the gateway write, so an
+        // exhausted counter does not leak a composition per retry. The
+        // apply step re-checks under the write lock (`allocate_ino`).
+        if !kiseki_proto::native_gateway_kernel::inode_successor_exists(self.next_ino) {
+            return Err(28); // ENOSPC
+        }
         Ok(WriteRequest {
             tenant_id: self.tenant_id,
             namespace_id: self.namespace_id,
@@ -518,8 +539,7 @@ impl<G: GatewayOps> KisekiFuse<G> {
         if self.children.contains_key(&(parent, name.to_owned())) {
             return Err(17); // EEXIST raced
         }
-        let ino = self.next_ino;
-        self.next_ino += 1;
+        let ino = self.allocate_ino()?;
         self.inodes.insert(
             ino,
             InodeEntry::File {
@@ -649,8 +669,7 @@ impl<G: GatewayOps> KisekiFuse<G> {
             return Err(17); // EEXIST
         }
 
-        let ino = self.next_ino;
-        self.next_ino += 1;
+        let ino = self.allocate_ino()?;
         self.inodes.insert(
             ino,
             InodeEntry::Dir {
@@ -747,8 +766,7 @@ impl<G: GatewayOps> KisekiFuse<G> {
         if self.children.contains_key(&(parent, name.to_owned())) {
             return Err(17); // EEXIST
         }
-        let ino = self.next_ino;
-        self.next_ino += 1;
+        let ino = self.allocate_ino()?;
         self.inodes.insert(
             ino,
             InodeEntry::Symlink {
@@ -834,6 +852,43 @@ mod tests {
             InMemoryGateway::new(compositions, kiseki_chunk::arc_async(chunks), master_key);
 
         KisekiFuse::new(gateway, test_tenant(), test_namespace())
+    }
+
+    /// I-NG22, Phase 19a: an exhausted inode counter refuses every
+    /// creator with ENOSPC and changes nothing; it never wraps to 0 or
+    /// hands out an inode twice. The last inode below the limit is
+    /// still allocated.
+    #[test]
+    fn an_exhausted_inode_counter_refuses_with_enospc() {
+        const ENOSPC: i32 = 28;
+        let mut fs = setup_fuse();
+        fs.next_ino = u64::MAX - 1;
+        let last = fs.mkdir("last").expect("the last inode below the limit");
+        assert_eq!(last, u64::MAX - 1);
+        assert_eq!(fs.next_ino, u64::MAX);
+
+        let before = fs.inodes.len();
+        assert_eq!(fs.mkdir("d"), Err(ENOSPC));
+        assert_eq!(fs.symlink("l", "target"), Err(ENOSPC));
+        assert_eq!(fs.create("f", b"x".to_vec()), Err(ENOSPC));
+        assert_eq!(
+            fs.inodes.len(),
+            before,
+            "a refused create left an inode behind"
+        );
+        assert_eq!(fs.next_ino, u64::MAX, "a refused create moved the counter");
+        assert!(
+            !fs.inodes.contains_key(&0),
+            "the counter wrapped to inode 0"
+        );
+        assert!(fs.lookup("d").is_err() && fs.lookup("l").is_err());
+        // Review F3: the refusal comes before the gateway write, so no
+        // composition is minted and orphaned per retry.
+        assert_eq!(
+            fs.create_build_request(1, "g", b"x".to_vec()).map(|_| ()),
+            Err(ENOSPC),
+            "an exhausted counter reached the gateway"
+        );
     }
 
     #[test]
