@@ -22,6 +22,7 @@ use kiseki_common::tenancy::KeyEpoch;
 use kiseki_crypto::keys::SystemMasterKey;
 use parking_lot::RwLock;
 use std::collections::HashMap;
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 const SALT: &[u8] = b"kiseki-native-signing-keys-v1";
@@ -84,6 +85,9 @@ impl EpochKeys {
 pub struct SigningKeys {
     inner: RwLock<SigningKeysInner>,
     grace_ms: u64,
+    /// Wall-clock millis, injectable for tests. A retired epoch whose
+    /// deadline is at or before `clock()` is treated as unknown.
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
 struct SigningKeysInner {
@@ -112,7 +116,31 @@ impl SigningKeys {
                 retired_at: HashMap::new(),
             }),
             grace_ms,
+            clock: Arc::new(wall_clock_ms),
         }
+    }
+
+    /// Replace the clock (tests).
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// The keys for `epoch` if it is current or still inside its grace
+    /// window (ADR-042 §11.1). Evaluated on every lookup, so grace ends on
+    /// time without anything calling `prune_expired`.
+    fn live<'a>(&self, g: &'a SigningKeysInner, epoch: KeyEpoch) -> Option<&'a EpochKeys> {
+        // The current epoch is never past grace, whatever `retired_at`
+        // holds (adversary F1: a back-rotation left a stale deadline).
+        if epoch != g.current_epoch {
+            if let Some(deadline) = g.retired_at.get(&epoch) {
+                if *deadline <= (self.clock)() {
+                    return None;
+                }
+            }
+        }
+        g.keys.get(&epoch)
     }
 
     /// Current (master-key) epoch — the epoch the gateway mints new
@@ -130,21 +158,21 @@ impl SigningKeys {
     #[must_use]
     pub fn handle_token_key(&self, epoch: KeyEpoch) -> Option<Vec<u8>> {
         let g = self.inner.read();
-        g.keys.get(&epoch).map(|k| k.handle_token.to_vec())
+        self.live(&g, epoch).map(|k| k.handle_token.to_vec())
     }
 
     /// Look up the DEK-fetch-ticket signing key for an epoch.
     #[must_use]
     pub fn dek_fetch_ticket_key(&self, epoch: KeyEpoch) -> Option<Vec<u8>> {
         let g = self.inner.read();
-        g.keys.get(&epoch).map(|k| k.dek_fetch_ticket.to_vec())
+        self.live(&g, epoch).map(|k| k.dek_fetch_ticket.to_vec())
     }
 
     /// Look up the multipart upload-id signing key for an epoch.
     #[must_use]
     pub fn multipart_upload_id_key(&self, epoch: KeyEpoch) -> Option<Vec<u8>> {
         let g = self.inner.read();
-        g.keys.get(&epoch).map(|k| k.multipart_upload_id.to_vec())
+        self.live(&g, epoch).map(|k| k.multipart_upload_id.to_vec())
     }
 
     /// Promote a new master key. The previous epoch is moved into the
@@ -157,6 +185,13 @@ impl SigningKeys {
         if retiring == new_epoch {
             return;
         }
+        // Retired keys past grace are dropped here, under the same lock,
+        // so they do not accumulate across rotations; lookups already
+        // refuse them.
+        Self::drop_expired(&mut g, now_ms);
+        // A rotation back to an epoch still inside grace makes it current
+        // again: its retirement deadline no longer applies.
+        g.retired_at.remove(&new_epoch);
         g.keys.insert(new_epoch, EpochKeys::derive(new_master));
         g.current_epoch = new_epoch;
         g.retired_at
@@ -178,6 +213,10 @@ impl SigningKeys {
     /// Drop epochs whose grace window expired before `now_ms`.
     pub fn prune_expired(&self, now_ms: u64) {
         let mut g = self.inner.write();
+        Self::drop_expired(&mut g, now_ms);
+    }
+
+    fn drop_expired(g: &mut SigningKeysInner, now_ms: u64) {
         let to_drop: Vec<KeyEpoch> = g
             .retired_at
             .iter()
@@ -188,6 +227,13 @@ impl SigningKeys {
             g.retired_at.remove(&e);
         }
     }
+}
+
+/// Wall-clock millis since the Unix epoch.
+fn wall_clock_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]
@@ -214,10 +260,62 @@ mod tests {
         assert_ne!(*k.dek_fetch_ticket, *k.multipart_upload_id);
     }
 
+    /// ADR-042 §11.1: a retired epoch validates during grace and fails
+    /// after it, with no `prune_expired` call (adversary F2, 2026-12-20:
+    /// nothing in production called it, so grace never ended).
+    #[test]
+    fn an_epoch_past_its_grace_is_refused_without_a_prune() {
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let clock = Arc::clone(&now);
+        let store = SigningKeys::new(&SystemMasterKey::new([0x01; 32], KeyEpoch(1)), 60_000)
+            .with_clock(Arc::new(move || {
+                clock.load(std::sync::atomic::Ordering::SeqCst)
+            }));
+        let set = |t| now.store(t, std::sync::atomic::Ordering::SeqCst);
+        set(1_000);
+        store.rotate(&SystemMasterKey::new([0x02; 32], KeyEpoch(2)), 1_000);
+        set(60_999);
+        assert!(
+            store.handle_token_key(KeyEpoch(1)).is_some(),
+            "inside grace"
+        );
+        assert!(store.dek_fetch_ticket_key(KeyEpoch(1)).is_some());
+        assert!(store.multipart_upload_id_key(KeyEpoch(1)).is_some());
+        set(61_000);
+        assert!(store.handle_token_key(KeyEpoch(1)).is_none(), "grace ended");
+        assert!(store.dek_fetch_ticket_key(KeyEpoch(1)).is_none());
+        assert!(store.multipart_upload_id_key(KeyEpoch(1)).is_none());
+        assert!(
+            store.handle_token_key(KeyEpoch(2)).is_some(),
+            "the current epoch"
+        );
+    }
+
+    /// Adversary F1: rotating 1→2 then back 2→1 inside grace leaves
+    /// epoch 1 current, and it must stay valid after its old deadline.
+    #[test]
+    fn a_back_rotation_keeps_the_current_epoch_valid() {
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(1_000));
+        let clock = Arc::clone(&now);
+        let k1 = SystemMasterKey::new([0x01; 32], KeyEpoch(1));
+        let store = SigningKeys::new(&k1, 60_000).with_clock(Arc::new(move || {
+            clock.load(std::sync::atomic::Ordering::SeqCst)
+        }));
+        store.rotate(&SystemMasterKey::new([0x02; 32], KeyEpoch(2)), 1_000);
+        store.rotate(&k1, 30_000);
+        now.store(61_000, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(store.current_epoch(), KeyEpoch(1));
+        assert!(
+            store.multipart_upload_id_key(KeyEpoch(1)).is_some(),
+            "the current epoch was refused after a back-rotation"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn rotation_keeps_old_epoch_during_grace() {
         let old = SystemMasterKey::new([0x01; 32], KeyEpoch(1));
-        let store = SigningKeys::new(&old, 60_000);
+        // Synthetic time: the clock reads 1_000, inside the grace window.
+        let store = SigningKeys::new(&old, 60_000).with_clock(Arc::new(|| 1_000));
         assert!(store.handle_token_key(KeyEpoch(1)).is_some());
 
         let new = SystemMasterKey::new([0x02; 32], KeyEpoch(2));

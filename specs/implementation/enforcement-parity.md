@@ -9638,3 +9638,71 @@ check passed.
     `specs/escalations/2026-12-20-multipart-upload-ownership-is-not-enforced-across-surfaces.md`,
     with **D35 (architect) owed**: where upload ownership is enforced,
     whether the envelope is encrypted, and who prunes epochs.
+- **ADR-042 §11.1 key-epoch grace enforced (2026-12-20). This is the
+  signed-`upload_id` review's F2.**
+  - `SigningKeys` kept retired epochs in `retired_at`, but nothing
+    outside tests called `prune_expired`. So multipart upload ids minted
+    under any past epoch verified until restart. ADR-042 says tokens
+    "fail after grace".
+    - *Corrected by the review:* this first named handle tokens and DEK
+      fetch tickets too. Neither is minted in production: the
+      handle-token functions have no production caller, and `fetch_dek`
+      answers `keymanager_not_wired_in_phase_2`. Upload ids are the only
+      live consumer.
+  - **The fix:**
+    - Every per-epoch lookup goes through `live()`, which refuses a
+      retired epoch once `deadline <= clock()`.
+    - The clock is the wall clock in production and injectable for
+      tests (`with_clock`).
+    - `rotate` drops expired epochs under its write lock, so retired
+      keys do not accumulate.
+  - **Test:** `an_epoch_past_its_grace_is_refused_without_a_prune`.
+    All three key kinds are valid at deadline −1 and refused at the
+    deadline; the current epoch is unaffected. It did not compile
+    before the change.
+  - **Mutants:** `ADR042-grace-enforced.patch` (grace never ends) and
+    `ADR042-grace-boundary.patch` (`<` for `<=`), both killed.
+  - Two existing tests rotated at synthetic `now=1_000` and relied on
+    the missing check. They now inject a clock reading 1_000.
+  - **Not done:**
+    - ADR-042's `Unauthenticated{token_epoch_stale}` after grace. The
+      handle-token path returns its own error, and upload ids return the
+      opaque `PermissionDenied`.
+    - No test pins the prune in `rotate`. It is memory hygiene, not
+      correctness.
+  - The D35 escalation is updated: item 3 is fixed, and the "who prunes"
+    question is settled by the ADR.
+- **Adversary review of the key-epoch grace change (2026-12-20). The
+  verdict was BLOCK on F1, and it is fixed in the same PR.**
+  - **F1, Medium, a regression the change introduced, fixed.**
+    - Rotating 1→2 and then back 2→1 inside grace left epoch 1 current
+      with its stale deadline. Once that passed, the *current* epoch
+      was refused and every upload-id mint failed.
+    - `rotate` now clears the new epoch's deadline, and `live()` never
+      refuses the current epoch.
+    - The node does follow a backward keyserver epoch:
+      `MasterKeyRing::promote` accepts any held epoch.
+    - Test `a_back_rotation_keeps_the_current_epoch_valid`. Mutant
+      `ADR042-back-rotation-current` removes both defenses; either one
+      alone is redundant, and a mutant removing one survives, which is
+      recorded rather than hidden.
+  - **F2, Medium, owed as D35b (analyst).** An upload spanning a
+    rotation by more than grace cannot be completed or aborted natively.
+    The refusal's audit record now says "key epoch past rotation grace",
+    not "not issued to this tenant", so it no longer reads as a forgery.
+  - **F3, Low, recorded.** Wall-clock jumps move the grace window.
+    `Instant`-based deadlines would not, but `rotate` takes wall millis
+    from its caller.
+  - **F4, Low, fixed.** Under zero grace, a rotation between reading
+    the epoch and signing refused the mint. `sign_upload_id` retries
+    once with the new current epoch. No test pins it: it is a race.
+  - **F5, Low, recorded.**
+    - The default wall clock is not pinned by any test. A mutant making
+      it return 0 would survive.
+    - `live()` is not a verified kernel, so this is WIRED-level
+      evidence.
+  - **F6, Low, fixed.** The record named handle tokens and DEK tickets
+    as live consumers; they are not. The escalation's "settled by the
+    ADR" wording is corrected.
+  - Four ADR042 patches that went stale from the edit were regenerated,
+    and all are killed.
