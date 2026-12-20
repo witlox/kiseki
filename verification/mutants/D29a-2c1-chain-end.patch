@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-raft/src/tcp_transport.rs b/crates/kiseki-raft/src/tcp_transport.rs
+--- a/crates/kiseki-raft/src/tcp_transport.rs
++++ b/crates/kiseki-raft/src/tcp_transport.rs
+@@ -1879,7 +1879,7 @@
+             .get_ref()
+             .1
+             .peer_certificates()
+-            .and_then(|chain| chain.first())
++            .and_then(|chain| chain.last()) // MUTANT (2c-1 M2): wrong end of the chain.
+             .map(|leaf| Arc::new(leaf.as_ref().to_vec()));
+         serve_connection_frames(tls, registry, metrics, peer).await
+     } else {

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-raft/src/tcp_transport.rs b/crates/kiseki-raft/src/tcp_transport.rs
+--- a/crates/kiseki-raft/src/tcp_transport.rs
++++ b/crates/kiseki-raft/src/tcp_transport.rs
+@@ -1260,7 +1260,7 @@
+     let pools = AUX_MUX_POOLS.get_or_init(DashMap::new);
+     let key = (
+         addr.to_string(),
+-        tls_config.map_or(0, |cfg| Arc::as_ptr(cfg) as usize),
++        usize::from(tls_config.is_some()), // MUTANT (2c-1 M1): identities share a pool.
+     );
+     if let Some(p) = pools.get(&key) {
+         return Arc::clone(&p);

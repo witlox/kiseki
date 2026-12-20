@@ -9222,3 +9222,24 @@ check passed.
     - V2 cannot reach an authenticated handler.
     - Plain-aux-first ordering cannot be exploited.
     - No new DoS surface.
+- **2c-1 review follow-ups built (2026-12-19): M1, M2 and L1 closed.**
+  - **M1:** `AUX_MUX_POOLS` is keyed by `(addr, config pointer)`, with 0
+    for plaintext. The pool holds its own `Arc` of the config, so the
+    pointer cannot be reused while the pool lives.
+  - **M2:**
+    - The fixture's clients present `[leaf, ca]`.
+    - New test `two_callers_on_one_listener_keep_their_own_identities`:
+      two identities, three rounds, one listener, one process.
+    - New test `a_v2_frame_never_reaches_an_authenticated_handler`.
+  - **L1:** `unique_cluster_role_id` reads the SAN through
+    `subject_alternative_name()`, the accessor that refuses a duplicate
+    extension. Test: `a_second_san_extension_is_refused`.
+  - **Mutants:**
+    - `D29a-2c1-chain-end.patch`: `chain.last()`;
+    - `D29a-2c1-pool-identity.patch`: M1 reverted;
+    - `D29a-2c1-san-unique.patch`: the first extension only.
+    Each fails its test.
+  - **Not mutated:** a peer kept per listener. It has no one-line form.
+    The two-identity test covers it, but no mutant shows that.
+  - **L2 stays with 2c-2:** the handler formats the parsed node id back
+    and requires it to equal the SAN text.

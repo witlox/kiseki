@@ -1,0 +1,19 @@
+diff --git a/crates/kiseki-transport/src/roles.rs b/crates/kiseki-transport/src/roles.rs
+--- a/crates/kiseki-transport/src/roles.rs
++++ b/crates/kiseki-transport/src/roles.rs
+@@ -144,7 +144,14 @@
+     // refused, so a second one cannot hide another fabric URI (adversary
+     // review of 2c-1, L1). webpki rejects such a certificate at the
+     // handshake too; this holds for an unverified one as well.
+-    let san = cert.subject_alternative_name().ok()??.value;
++    // MUTANT (2c-1 L1): the first SAN extension only.
++    let ext = cert
++        .extensions()
++        .iter()
++        .find(|e| e.oid == x509_parser::oid_registry::OID_X509_EXT_SUBJECT_ALT_NAME)?;
++    let ParsedExtension::SubjectAlternativeName(san) = ext.parsed_extension() else {
++        return None;
++    };
+     let mut ids = san.general_names.iter().filter_map(|name| match name {
+         GeneralName::URI(uri) => {
+             let id = SpiffeId::parse(uri)?;

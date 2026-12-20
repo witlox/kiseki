@@ -1241,8 +1241,15 @@ fn aux_mux_conns_per_peer() -> usize {
     })
 }
 
-/// Process-wide registry of [`AuxMuxPool`]s, keyed like [`PEER_POOLS`].
-static AUX_MUX_POOLS: OnceLock<DashMap<(String, bool), Arc<AuxMuxPool>>> = OnceLock::new();
+/// Process-wide registry of [`AuxMuxPool`]s, keyed by address and by the
+/// identity of the client TLS config (0 for plaintext).
+///
+/// Keying by `is_some()` alone let two client identities dialling one
+/// address share a connection, so an authenticated handler would credit
+/// one identity's calls to the other (adversary review of D29a 2c-1, M1).
+/// The pointer is stable and never reused while the pool lives, because
+/// the pool holds its own `Arc` of the config.
+static AUX_MUX_POOLS: OnceLock<DashMap<(String, usize), Arc<AuxMuxPool>>> = OnceLock::new();
 
 fn get_or_create_aux_mux_pool(
     addr: &str,
@@ -1251,7 +1258,10 @@ fn get_or_create_aux_mux_pool(
     let installed = tls_config.is_none().then(cluster_client_tls).flatten();
     let tls_config = tls_config.or(installed.as_ref());
     let pools = AUX_MUX_POOLS.get_or_init(DashMap::new);
-    let key = (addr.to_string(), tls_config.is_some());
+    let key = (
+        addr.to_string(),
+        tls_config.map_or(0, |cfg| Arc::as_ptr(cfg) as usize),
+    );
     if let Some(p) = pools.get(&key) {
         return Arc::clone(&p);
     }
@@ -2608,16 +2618,14 @@ mod tests {
         )
     }
 
-    /// A CA, a server certificate for 127.0.0.1, and a client certificate
-    /// carrying `client_uri`; returns the two configs and the client
-    /// leaf's DER.
-    fn mtls_pair(
-        client_uri: &str,
-    ) -> (
-        Arc<rustls::ServerConfig>,
-        Arc<rustls::ClientConfig>,
-        Vec<u8>,
-    ) {
+    /// A client identity: its TLS config and its leaf's DER.
+    type TestClient = (Arc<rustls::ClientConfig>, Vec<u8>);
+
+    /// A CA, a server certificate for 127.0.0.1, and one client identity
+    /// per URI. Each client presents `[leaf, ca]`, so a handler handed the
+    /// wrong end of the chain is caught (adversary review of 2c-1, M2).
+    /// Returns the server config and each client's config and leaf DER.
+    fn mtls_fixture(client_uris: &[&str]) -> (Arc<rustls::ServerConfig>, Vec<TestClient>) {
         use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, SanType};
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let ca_key = KeyPair::generate().unwrap();
@@ -2631,12 +2639,6 @@ mod tests {
         sp.subject_alt_names
             .push(SanType::IpAddress(std::net::IpAddr::from([127, 0, 0, 1])));
         let server = sp.signed_by(&server_key, &issuer).unwrap();
-
-        let client_key = KeyPair::generate().unwrap();
-        let mut cp = CertificateParams::new(Vec::<String>::new()).unwrap();
-        cp.subject_alt_names
-            .push(SanType::URI(client_uri.try_into().unwrap()));
-        let client = cp.signed_by(&client_key, &issuer).unwrap();
 
         let mut roots = rustls::RootCertStore::empty();
         roots.add(ca.der().clone()).unwrap();
@@ -2656,42 +2658,56 @@ mod tests {
                 rustls::pki_types::PrivateKeyDer::Pkcs8(server_key.serialize_der().into()),
             )
             .unwrap();
-        let client_cfg = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_client_auth_cert(
-                vec![client.der().clone()],
-                rustls::pki_types::PrivateKeyDer::Pkcs8(client_key.serialize_der().into()),
-            )
-            .unwrap();
-        (
-            Arc::new(server_cfg),
-            Arc::new(client_cfg),
-            client.der().to_vec(),
-        )
+
+        let clients = client_uris
+            .iter()
+            .map(|uri| {
+                let key = KeyPair::generate().unwrap();
+                let mut cp = CertificateParams::new(Vec::<String>::new()).unwrap();
+                cp.subject_alt_names
+                    .push(SanType::URI((*uri).try_into().unwrap()));
+                let leaf = cp.signed_by(&key, &issuer).unwrap();
+                let cfg = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_root_certificates(Arc::clone(&roots))
+                    .with_client_auth_cert(
+                        vec![leaf.der().clone(), ca.der().clone()],
+                        rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+                    )
+                    .unwrap();
+                (Arc::new(cfg), leaf.der().to_vec())
+            })
+            .collect();
+        (Arc::new(server_cfg), clients)
     }
 
-    /// D29a step 2c-1: an authenticated aux dispatcher receives the TLS
-    /// caller's leaf certificate, byte for byte, and `None` on a
-    /// plaintext listener, so a handler can bind a caller to an authority
-    /// and refuse a caller with no certificate.
-    #[tokio::test]
-    async fn an_authenticated_aux_handler_sees_the_callers_certificate() {
-        let shard = ShardId(uuid::Uuid::from_u128(0x0A_00C1));
-        let (server_cfg, client_cfg, client_der) = mtls_pair("spiffe://cluster/fabric/node-2");
+    async fn spawn_tls_listener(cfg: Arc<rustls::ServerConfig>) -> (String, RegistryHandle) {
         let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = probe.local_addr().unwrap().to_string();
         drop(probe);
-        let listener = RaftRpcListener::new(addr.clone(), Some(server_cfg));
+        let listener = RaftRpcListener::new(addr.clone(), Some(cfg));
         let registry = listener.registry();
         tokio::spawn(async move {
             let _ = listener.run().await;
         });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        (addr, registry)
+    }
+
+    /// D29a step 2c-1: an authenticated aux dispatcher receives the TLS
+    /// caller's leaf certificate, byte for byte, though the caller sent
+    /// its whole chain, and `None` on a plaintext listener, so a handler
+    /// can bind a caller to an authority and refuse a caller with none.
+    #[tokio::test]
+    async fn an_authenticated_aux_handler_sees_the_callers_certificate() {
+        let shard = ShardId(uuid::Uuid::from_u128(0x0A_00C1));
+        let (server_cfg, clients) = mtls_fixture(&["spiffe://cluster/fabric/node-2"]);
+        let (client_cfg, client_der) = &clients[0];
+        let (addr, registry) = spawn_tls_listener(server_cfg).await;
         registry.register_aux_authenticated(shard, cert_echo());
 
-        let seen: Option<Vec<u8>> = rpc_call_aux(&addr, shard, "who_am_i", Some(&client_cfg), &())
+        let seen: Option<Vec<u8>> = rpc_call_aux(&addr, shard, "who_am_i", Some(client_cfg), &())
             .await
             .expect("mTLS aux call");
         assert_eq!(seen.as_deref(), Some(client_der.as_slice()));
@@ -2702,6 +2718,41 @@ mod tests {
             .await
             .expect("plaintext aux call");
         assert_eq!(seen, None, "a plaintext caller has no certificate");
+    }
+
+    /// Two identities calling one listener from one process are told
+    /// apart: each call reaches the handler with its own caller's leaf.
+    /// Catches a client pool shared across identities (M1) and a peer kept
+    /// per listener rather than per connection (M2).
+    #[tokio::test]
+    async fn two_callers_on_one_listener_keep_their_own_identities() {
+        let shard = ShardId(uuid::Uuid::from_u128(0x0A_00C3));
+        let (server_cfg, clients) = mtls_fixture(&[
+            "spiffe://cluster/fabric/node-1",
+            "spiffe://cluster/fabric/node-2",
+        ]);
+        let (addr, registry) = spawn_tls_listener(server_cfg).await;
+        registry.register_aux_authenticated(shard, cert_echo());
+        for _ in 0..3 {
+            for (cfg, leaf) in &clients {
+                let seen: Option<Vec<u8>> = rpc_call_aux(&addr, shard, "who_am_i", Some(cfg), &())
+                    .await
+                    .expect("mTLS aux call");
+                assert_eq!(seen.as_deref(), Some(leaf.as_slice()), "identity mixed up");
+            }
+        }
+    }
+
+    /// A V2 frame carrying an aux tag never reaches an authenticated
+    /// handler: only the multiplexed path serves it.
+    #[tokio::test]
+    async fn a_v2_frame_never_reaches_an_authenticated_handler() {
+        let (addr, registry) = spawn_listener().await;
+        let shard = ShardId(uuid::Uuid::from_u128(0x0A_00C4));
+        registry.inner.insert(shard, stub_raft_dispatch());
+        registry.register_aux_authenticated(shard, cert_echo());
+        let (status, _) = raw_rpc(&addr, shard, "who_am_i", &[]).await;
+        assert_eq!(status, DispatchStatus::ParseError as u8);
     }
 
     /// A tag the plain aux dispatcher serves never reaches the
