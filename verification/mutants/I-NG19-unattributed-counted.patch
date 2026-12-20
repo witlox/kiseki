@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -388,7 +388,7 @@
+             }
+             1 => {
+                 if let Some(c) = &self.unattributed_writes {
+-                    c.with_label_values(&[tenant.0.to_string().as_str()]).inc();
++                    let _ = c; // MUTANT (I-NG19): unattributed writes are not counted.
+                 }
+                 Ok(())
+             }

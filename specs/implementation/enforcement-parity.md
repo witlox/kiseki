@@ -9489,3 +9489,38 @@ check passed.
     - the `KISEKI_NATIVE_STREAM_CAP` naming conflict;
     - a per-tenant cap;
     - the I-NG7 refusal record.
+- **Phase 18g N9 built (2026-12-20): the `workflow_ref` write policy
+  (I-NG19, ADR-042 §12).**
+  - `ServerImpl::put_object`, which streaming writes reach too, calls the
+    verified `workflow_ref_write_policy_outcome`. It runs after the
+    tenant check and before any storage work.
+    - **Required tenant, no `workflow_ref`:** refused with
+      `InvalidArgument{workflow_ref_required}`, plus an `AuthFailure`
+      record. A failed append is logged and the write is refused either
+      way.
+    - **Default policy:** the write proceeds and is counted in
+      `kiseki_native_writes_unattributed_total{tenant}`. That label is
+      the one the ADR names.
+  - **Tests:**
+    - `a_required_workflow_ref_refuses_an_unattributed_write`: refused,
+      recorded, not stored, while a tagged write passes;
+    - `an_unattributed_write_is_counted_by_default`.
+    Neither compiled before the change.
+  - **Mutants:**
+    - `I-NG19-required-refuses.patch`;
+    - `I-NG19-refusal-audited.patch`;
+    - `I-NG19-unattributed-counted.patch`.
+    All three are killed.
+  - Kernel coverage is now 131/152, with 21 allowlisted.
+  - **Honest limits:**
+    - **D34a, architect, owed:** where `workflow_ref_required_for_writes`
+      lives. ADR-042 says "per-tenant policy field" and the tenant store
+      has none. Until it exists, production's required set is empty and
+      every tenant runs the default. The refusal branch is reachable
+      only through `with_workflow_ref_required`.
+    - ADR-042's "substitute `unattributed` on the audit event" has no
+      event to land on: native write audit events carry no
+      `workflow_ref`.
+    - `put_part` carries no `workflow_ref` and is not gated.
+  - **Layers:** I-NG19 is Proposed, and ADR-042 §12 (Accepted) states
+    the same rule, so the two agree.

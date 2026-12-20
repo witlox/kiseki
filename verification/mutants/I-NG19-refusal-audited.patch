@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -380,9 +380,7 @@
+                     event.event_type = kiseki_audit::event::AuditEventType::AuthFailure;
+                     // A refusal has no effect to withhold; a failed
+                     // append is logged and the write is refused either way.
+-                    if let Err(e) = audit.append_committed(event).await {
+-                        tracing::warn!(error = %e, "audit: workflow_ref refusal record failed");
+-                    }
++                    let _ = event; // MUTANT (I-NG19): the refusal leaves no record.
+                 }
+                 Err(refusal)
+             }

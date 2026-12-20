@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -365,7 +365,7 @@
+     ) -> Result<(), Status> {
+         match kiseki_proto::native_gateway_kernel::workflow_ref_write_policy_outcome(
+             present,
+-            self.workflow_ref_required.contains(&tenant),
++            false, // MUTANT (I-NG19): the per-tenant flag is ignored.
+         ) {
+             2 => {
+                 let refusal = Status::invalid_argument(
