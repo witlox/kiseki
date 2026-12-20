@@ -467,7 +467,7 @@ mid-file renumbers every later body and forces ~8 edits per later proof.
 |---|---|---|---|
 | **19a** append `inode_successor_exists` — **done 2026-12-20** | `inplace_native_gateway_kernel` | `~25 LOC Rust + ~170 LOC Lean` | ×1 |
 | **19b** append `pnfs_fh_valid_on_ds_legacy_stripe` — **done 2026-12-20** | `inplace_pnfs_security_kernel` | `~70 LOC Rust + ~160 LOC Lean` | ×1 |
-| **19c** kernel rustdoc truth pass | `inplace_client_ffi_kernel`, `inplace_block_extent_kernel` | `~10 LOC`, doc only | ×2 |
+| **19c** kernel rustdoc truth pass — **done 2026-12-20** | `inplace_client_ffi_kernel`, `inplace_block_extent_kernel` | `~10 LOC`, doc only | ×2 |
 | **19d** append `audit_consumer_is_registered` | `inplace_audit_policy_kernel` | `~15 LOC Rust + ~160 LOC Lean` | ×1 |
 
 ### 19a — S2 / I-NG22, the item that reconciles decisions 1 and 2
@@ -9987,3 +9987,137 @@ check passed.
       crates, not four (keymanager, log and transport too; transport
       depends on it unconditionally). In release the old panic was a
       process abort, since `panic = "abort"`.
+- **Phase 19c, done 2026-12-20 (branch `parity/kernel-doc-truth`).** Doc
+  only. No lemma, so the lemma gate does not move. Units 5
+  (`inplace_block_extent_kernel`) and 8 (`inplace_client_ffi_kernel`)
+  regenerate their receipts because the sources changed.
+  - N16: `kiseki_ffi_check_slice_ptr`'s `# Safety` now states
+    `FfiSliceSafetyPre`'s in-bounds condition.
+  - `extent_end_saturating` no longer claims the receipt covers
+    `overflow-checks = true`. It now credits the guard.
+  - **A correction found while doing it:** the 2026-12-11 audit said
+    release "matches" the receipts. It does not. Every profile, release
+    included, has built with `overflow-checks = true` since the first
+    commit. Every receipt records `"overflow_checks": false`.
+    - `docs/architecture/formal-verification.md` claimed the proofs
+      exclude "integer overflow traps". It now says they do not, and that
+      shipped freedom from overflow traps rests on the hand audit.
+  - **Owed, D37 (architect): capture the receipts with
+    `overflow_checks: true`?** Doing so adds overflow `Assert` terminators
+    to every unit's MIR, so all 24 proofs must discharge them. That is a
+    campaign on the scale of Phase 19, not a doc pass. Until it is decided,
+    "proven" means proven for the wrapping-arithmetic MIR.
+
+- **Owner answers on D32 (2026-12-20), partial:**
+  - **D32c, decided: yes.** Audit query results show the origin node.
+    `AuditEvent` gains an `origin_node` field, set by the leader from the
+    authenticated SAN (`#[serde(default)]`, so old records decode).
+    Still open: whether tenant exports carry it, or only cluster-admin
+    views.
+  - **D32a, reopened as a question:** the owner asked whether the
+    identity should be the node's FQDN (as `hostnamectl` reports it)
+    instead of `node-<raft_id>`. Not decided.
+  - **D32b, clarified, not decided:** a token bucket has two numbers, a
+    sustained rate and a burst. The 2c design never said where the bucket
+    sits.
+  - **Transport, reopened:** the owner recalled routing audit sync over
+    the control/management plane rather than the data plane. ADR-025's
+    `SubmitControlCommand` (2026-12-15 amendment; fabric certificates
+    only; reused by D28e for hold forwarding) is that path. The 2c
+    architect pass chose an aux RPC on the ADR-041 Raft listener instead.
+    Reopened for the owner.
+  - **D29d (c), owner context:** per-tenant audit groups exist so the
+    tenant control plane can see its tenant's audit. The owner asked
+    whether filtering could do this instead. Not decided.
+
+- **Owner decisions on audit sync and network planes (2026-12-20).**
+  They supersede the "reopened" items in the entry above.
+  - **D38a, transport: audit forwarding goes over the management plane,
+    not the Raft port.** This replaces the 2c architect pass's aux RPC on
+    the ADR-041 listener. It follows ADR-025's internal
+    `SubmitControlCommand` pattern: fabric node certificates only, as a
+    sibling RPC on the same service. It must reach the *audit* group's
+    leader, which need not be the control-plane leader.
+    - **Owner's condition:** there must also be a separate **tenant
+      management endpoint**. The management and data planes must be
+      partitionable onto separate VLAN/VXLAN segments.
+    - **Checked, a prerequisite:** no management plane exists in code.
+      The following all share one listener, `KISEKI_DATA_ADDR`
+      (`runtime.rs:3969-3983`, bound at `:4245`):
+      - `ControlService`;
+      - `StorageAdminService`, including `SubmitControlCommand`;
+      - the key, log and admin services;
+      - cluster chunk transfer;
+      - the native data API.
+    - Its own address setting each: S3, NFS, portmap, the advisory pair,
+      metrics, Raft and the pNFS DS.
+    - **Bound to `0.0.0.0` whatever is configured** (review F9): the
+      fabric TCP-framed listener at `data_port + offset`
+      (`runtime.rs:3993`), and the native TCP-framed probe hard-coded to
+      `0.0.0.0:9103` (`runtime.rs:4117`). VLAN partitioning needs both
+      made bindable.
+    - ADR-026's network table already puts `ControlService` and
+      monitoring on an optional management network. I-A2 (Confirmed)
+      already says the tenant audit export is "delivered on tenant VLAN".
+      The code contradicts both. **Specs and the earlier ADR win; the
+      code is wrong.**
+    - **Owed, D38b (architect): the listener split.** Three bindable
+      planes:
+      - cluster management: cluster-admin and fabric-node certificates;
+        `StorageAdminService`, the cluster `ControlService` APIs, and the
+        audit forward;
+      - tenant management: tenant-admin certificates; the tenant
+        `ControlService` APIs and the tenant audit export;
+      - data.
+    - The design must settle:
+      - which RPCs move;
+      - the default when an address is unset (sharing is allowed in
+        dev/test; whether production refuses to start). Refusing in
+        production contradicts ADR-026:126 ("Management network is NOT
+        required"), the earlier ADR, so that choice needs an ADR-026
+        amendment, the owner's call (review F10);
+      - client and e2e changes.
+    - 2c-2 waits on D38b.
+  - **D32a, decided:** the node's identity is its FQDN, as `hostnamectl`
+    reports it.
+    - The leader binds the caller's certificate name to the voter whose
+      `KISEKI_RAFT_PEERS` host is that FQDN.
+    - A peer listed by IP is allowed when `KISEKI_PROFILE` is `dev` or
+      `test`. Production refuses to start.
+  - **D32b, decided:** one token bucket per origin node, enforced at the
+    leader. Its sustained rate and burst stay at the suggested defaults
+    (1000/s, burst 2000), which are unmeasured.
+    - Over the limit, the forward is refused. The audited action must
+      then wait or fail: a record is never dropped (I-A1).
+  - **D32c** (decided earlier today): query results show `origin_node`.
+    Whether tenant exports show it is still open.
+  - **D29d (c), decided: amend ADR-009.**
+    - One physical audit Raft group, with a logical stream per tenant.
+    - Each stream has its own *capture* watermark (D29d-a), so a tenant
+      stream that falls behind blocks clean-up only for that tenant's
+      data shards. One group being unavailable still blocks it for every
+      tenant; the amendment lists that under "Given up" (review F6).
+    - Each stream has its own retention, set by compliance tags.
+    - Export is filtered (`include_in_tenant_export`, I-A2) and delivered
+      on the tenant management endpoint (D38a).
+    - This settles the conflict between ADR-009 and the code (the code
+      has one group). The only stated rationale it gives up is scaling
+      beyond one group.
+    - The ADR-009 amendment is written, as an amendment, not a new ADR
+      (2026-12-20, last section of ADR-009).
+  - **Adversary review of the 19c branch: merge with follow-ups; every
+    factual claim held** (24/24 receipts `overflow_checks: false`; one
+    profile commit; the shared listener; ADR-026; the mirror). Text fixed:
+    - F1/F2/F4: `formal-verification.md` now says exactly-pinned results
+      cannot wrap, the rest rests on the 2026-12-11 audit (21 kernels; later
+      appends unaudited), and names `panic = "abort"` too. The escalation
+      correction says the same, and the workflow comment that assumed
+      release lacks overflow checks is corrected.
+    - F5/F6: the ADR-009 amendment moves to the end, cites the D29d-a
+      note, and lists physical GC isolation under "Given up".
+    - F7–F10: this record says *capture* watermark, drops the stale
+      "Owed", names the two `0.0.0.0` listeners, and notes the ADR-026
+      conflict.
+    - **Deferred to D37:** `inplace_block_extent_kernel/Spec.lean:5-6`
+      still says "(never trapping or wrapping)". Editing it regenerates
+      the receipt; it goes with the D37 work.

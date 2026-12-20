@@ -27,7 +27,11 @@ pub const fn extent_end_fits(offset: u64, length: u64) -> bool {
 
 /// Saturating exclusive end offset `min(offset + length, u64::MAX)`.
 ///
-/// Never traps or wraps on `(u64::MAX, >0)` under `overflow-checks = true`.
+/// The addition runs only when `offset <= u64::MAX - length`, so it cannot
+/// overflow, and `(u64::MAX, >0)` saturates. That guard is what keeps
+/// overflow-checked builds (every workspace profile) from trapping here.
+/// The receipt verifies MIR captured with `overflow_checks = false`, so the
+/// proof covers wrapping-arithmetic MIR, not the trap-checked build.
 #[must_use]
 pub const fn extent_end_saturating(offset: u64, length: u64) -> u64 {
     if offset <= u64::MAX - length {

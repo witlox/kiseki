@@ -137,7 +137,7 @@ the proven rule at `max == 0` rejects everything.
 | N13 | I-CC11 | `client/src/staging.rs:43-58` defines `max_depth`/`max_files` as config; `record_staged` performs no bounds check and the getters have no non-test callers. |
 | N14 | — | Four proven rules guard policies that **do not exist in code**: `trusted_compute_config_admissible` (`crypto_shred_policy`: zero occurrences), `classify_write_rpc_mode` (`MAX_SINGLE_STREAM_BYTES`: zero non-kernel refs; no RPC tiering), `cxi_pre_decode_dos_admitted` (nothing size-checks a `CxiAttestationEnvelope`), `epoch_admissible_in_window` (`min_retained_epoch`/`shredded_before_epoch`: zero occurrences — the crypto-shred epoch fence is unimplemented; production uses set membership at `crypto/src/keys.rs:146`). |
 | N15 | I-B2 | `client/src/ffi.rs:84-87` documents only `seed_addr` but `:127` writes `*handle_out`. Every sibling export documents its out-pointer. Concrete UB for a C caller passing a misaligned or read-only `handle_out`. Comment-only. |
-| N16 | I-B4 | `kiseki_ffi_check_slice_ptr`'s `# Safety` ("points within a live caller allocation") is weaker than `FfiSliceSafetyPre` (`isInBounds alloc off len`). A doc-compliant caller can fall outside the theorem. No runtime consequence — the function never dereferences. |
+| N16 | I-B4 | `kiseki_ffi_check_slice_ptr`'s `# Safety` ("points within a live caller allocation") is weaker than `FfiSliceSafetyPre` (`isInBounds alloc off len`). A doc-compliant caller can fall outside the theorem. No runtime consequence — the function never dereferences. **Fixed 2026-12-20 (Phase 19c)**: the `# Safety` text now states the in-bounds precondition and that a caller outside it is outside the theorem. |
 
 ## Specification quality
 
@@ -218,6 +218,19 @@ hand-audited and is guarded, so no overflow is reachable — but
 `kiseki-block/src/extent_kernel.rs:16` claims "Never traps or wraps … under
 `overflow-checks = true`", a configuration no receipt covers. Reword, or capture
 a second receipt with `overflow_checks: true`.
+
+**Correction and resolution, 2026-12-20 (Phase 19c).** "Release matches on
+the semantically relevant axes" is wrong. `[profile.release]` has set
+`overflow-checks = true` since the first commit (`726351c8`), as have `dev`
+and `test`, and release uses `panic = "abort"` while every receipt records
+`"panic": "unwind"`. **No shipped build is the MIR that was proven.** Where a
+contract pins an operation's result exactly, that operation still cannot
+wrap; the rest rests on this audit, which covered the 21 kernels of
+2026-12-11 only. The extent
+doc comment is reworded (it now credits the guard, not the receipt), and
+`docs/architecture/formal-verification.md`, which claimed the proofs exclude
+"integer overflow traps", is corrected. Whether to capture receipts with
+`overflow_checks: true` is owed as D37.
 
 ## Settled during this audit (no action)
 

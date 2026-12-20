@@ -2,10 +2,11 @@ name: Formal Verification (Lean 4 + Anneal)
 
 on:
   # Cargo.toml and rust-toolchain.toml are in the filter because every receipt
-  # records `configuration` (panic, overflow_checks, edition, target). Adding
-  # `[profile.release] overflow-checks = true` would invalidate all 24
-  # receipts' recorded configuration without touching crates/ or
-  # verification/ — i.e. without re-running a single proof.
+  # records the capture `configuration` (panic, overflow_checks, edition,
+  # target). That configuration is Anneal's, not the workspace profile's:
+  # the receipts record overflow_checks=false and panic=unwind, while every
+  # profile sets overflow-checks = true and release sets panic = "abort"
+  # (D37 in specs/implementation/enforcement-parity.md).
   # Unfiltered for the same reason as `pull_request` below: the omitted
   # specs/features/** path meant a direct push of a .feature file skipped the
   # unbound-steps gate on `main` itself, so main's history was not continuously
