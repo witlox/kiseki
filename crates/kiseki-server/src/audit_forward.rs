@@ -42,6 +42,9 @@ pub const FORWARD_BURST: u64 = 2000;
 pub const MAX_ACTOR_BYTES: usize = 256;
 /// Longest accepted `description`, in bytes.
 pub const MAX_DESCRIPTION_BYTES: usize = 4096;
+/// Longest accepted wall-clock timezone name, in bytes (review F1; IANA
+/// names are far shorter).
+pub const MAX_TIMEZONE_BYTES: usize = 64;
 
 /// Who forwarded an event, as the leader authenticated and bound it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,7 +112,9 @@ impl Bucket {
         // RATE tokens per second = RATE milli-tokens per millisecond.
         let refill = micros.saturating_mul(FORWARD_RATE_PER_SEC) / 1000;
         self.milli = self.milli.saturating_add(refill).min(FORWARD_BURST * 1000);
-        self.last = now;
+        // Never backwards (review F2): an older instant from a request that
+        // reached the lock late refills nothing and keeps the clock.
+        self.last = self.last.max(now);
         if self.milli >= 1000 {
             self.milli -= 1000;
             true
@@ -119,8 +124,10 @@ impl Bucket {
     }
 }
 
-/// The per-origin rate limiter (D32b). Buckets exist only for bound voters,
-/// so their number is bounded by the voter count.
+/// The per-origin rate limiter (D32b). A bucket is created only for a
+/// caller that bound to a voter, and never pruned: their number is bounded by
+/// the Raft ids that have ever bound on this leader. The limiter is per
+/// leader instance, so an election hands every origin a fresh burst.
 #[derive(Debug, Default)]
 pub struct ForwardLimiter {
     buckets: std::sync::Mutex<HashMap<u64, Bucket>>,
@@ -226,6 +233,9 @@ pub fn timestamp_to_wire(ts: &DeltaTimestamp) -> pb::DeltaTimestamp {
 fn timestamp_from_wire(ts: &pb::DeltaTimestamp, origin: u64) -> Option<DeltaTimestamp> {
     let hlc = ts.hlc.as_ref()?;
     let wall = ts.wall.as_ref()?;
+    if wall.timezone.len() > MAX_TIMEZONE_BYTES {
+        return None;
+    }
     let quality = match pb::ClockQuality::try_from(ts.quality).ok()? {
         pb::ClockQuality::Unspecified => return None,
         pb::ClockQuality::Ntp => ClockQuality::Ntp,
@@ -548,6 +558,62 @@ mod tests {
         );
         assert_eq!(ev.tenant_id, None);
         assert_eq!(ev.actor, "ops");
+        // Review F3: everything else the emitter sent is kept as sent.
+        assert_eq!(ev.description, "rotated");
+        assert_eq!(ev.timestamp.hlc.physical_ms, 5);
+        assert_eq!(ev.timestamp.hlc.logical, 1);
+        assert_eq!(ev.timestamp.wall.millis_since_epoch, 5);
+        assert_eq!(ev.timestamp.wall.timezone, "UTC");
+        assert_eq!(ev.timestamp.quality, ClockQuality::Ntp);
+    }
+
+    /// Review F3: each clock quality maps to itself, and the wire form
+    /// round-trips apart from the HLC node id.
+    #[test]
+    fn timestamps_round_trip_with_the_origin_as_hlc_node() {
+        for quality in [
+            ClockQuality::Ntp,
+            ClockQuality::Ptp,
+            ClockQuality::Gps,
+            ClockQuality::Unsync,
+        ] {
+            let ts = DeltaTimestamp {
+                hlc: HybridLogicalClock {
+                    physical_ms: 11,
+                    logical: 3,
+                    node_id: NodeId(99),
+                },
+                wall: WallTime {
+                    millis_since_epoch: 12,
+                    timezone: "Europe/Zurich".into(),
+                },
+                quality,
+            };
+            let back = timestamp_from_wire(&timestamp_to_wire(&ts), 4).unwrap();
+            assert_eq!(back.hlc.node_id, NodeId(4));
+            assert_eq!(back.quality, quality);
+            assert_eq!((back.hlc.physical_ms, back.hlc.logical), (11, 3));
+            assert_eq!(back.wall, ts.wall);
+        }
+    }
+
+    /// Review F2: a call carrying an older instant must not move the
+    /// bucket's clock back, or the same interval is refilled twice.
+    #[test]
+    fn an_out_of_order_instant_does_not_refill_twice() {
+        let limiter = ForwardLimiter::default();
+        let t0 = Instant::now();
+        while limiter.admit(7, t0) {}
+        let t1 = t0 + Duration::from_secs(1);
+        let mut admitted = 0;
+        for _ in 0..20 {
+            admitted += (0..2000).filter(|_| limiter.admit(7, t1)).count();
+            admitted += usize::from(limiter.admit(7, t0));
+        }
+        assert!(
+            admitted as u64 <= FORWARD_RATE_PER_SEC,
+            "admitted {admitted} in one second"
+        );
     }
 
     #[tokio::test]
@@ -642,6 +708,16 @@ mod tests {
         let mut r = request(1);
         r.timestamp.as_mut().unwrap().quality = 0;
         cases.push(("unspecified clock quality", r));
+        // Review F1: the timezone is bounded like the other strings.
+        let mut r = request(1);
+        r.timestamp
+            .as_mut()
+            .unwrap()
+            .wall
+            .as_mut()
+            .unwrap()
+            .timezone = "z".repeat(MAX_TIMEZONE_BYTES + 1);
+        cases.push(("long timezone", r));
         for (name, r) in cases {
             let err = h.handle(Some(&leaf), r, Instant::now()).await.unwrap_err();
             assert_eq!(err.code(), Code::InvalidArgument, "{name}");
@@ -651,12 +727,21 @@ mod tests {
         let mut r = request(2);
         r.actor = "a".repeat(MAX_ACTOR_BYTES);
         r.description = "d".repeat(MAX_DESCRIPTION_BYTES);
-        r.tenant_id = vec![0xa1; 16];
+        // Distinct bytes, so a byte-order slip shows (review F3).
+        let bytes: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        r.tenant_id = bytes.to_vec();
+        r.timestamp
+            .as_mut()
+            .unwrap()
+            .wall
+            .as_mut()
+            .unwrap()
+            .timezone = "z".repeat(MAX_TIMEZONE_BYTES);
         h.handle(Some(&leaf), r, Instant::now()).await.unwrap();
         let log = sink.log.lock().unwrap();
         assert_eq!(
-            log[0].2.tenant_id,
-            Some(OrgId(uuid::Uuid::from_bytes([0xa1; 16])))
+            log[0].2.tenant_id.unwrap().0.to_string(),
+            "00010203-0405-0607-0809-0a0b0c0d0e0f"
         );
     }
 

@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -236,8 +236,8 @@
+     }
+     let quality = match pb::ClockQuality::try_from(ts.quality).ok()? {
+         pb::ClockQuality::Unspecified => return None,
+-        pb::ClockQuality::Ntp => ClockQuality::Ntp,
+-        pb::ClockQuality::Ptp => ClockQuality::Ptp,
++        pb::ClockQuality::Ntp => ClockQuality::Ptp, // MUTANT
++        pb::ClockQuality::Ptp => ClockQuality::Ntp,
+         pb::ClockQuality::Gps => ClockQuality::Gps,
+         pb::ClockQuality::Unsync => ClockQuality::Unsync,
+     };

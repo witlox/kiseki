@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -243,7 +243,7 @@
+     };
+     Some(DeltaTimestamp {
+         hlc: HybridLogicalClock {
+-            physical_ms: hlc.physical_ms,
++            physical_ms: 0, // MUTANT
+             logical: hlc.logical,
+             node_id: NodeId(origin),
+         },

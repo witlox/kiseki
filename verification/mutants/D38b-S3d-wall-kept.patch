@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -248,7 +248,7 @@
+             node_id: NodeId(origin),
+         },
+         wall: WallTime {
+-            millis_since_epoch: wall.millis_since_epoch,
++            millis_since_epoch: 0, // MUTANT
+             timezone: wall.timezone.clone(),
+         },
+         quality,

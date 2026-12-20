@@ -10563,3 +10563,37 @@ check passed.
       bucket is tested Rust;
     - the `RefusingAudit`-style wiring into the runtime (2d);
     - the client (S3e).
+  - **Adversary review of S3d: merge with follow-ups.** Nothing lets a
+    caller get a record attributed to another node or voter. `peer_leaf`'s
+    `certs.first()` is the leaf (tonic 0.14.6 passes rustls
+    `peer_certificates()` through, leaf first).
+    - **F1, fixed:** `wall.timezone` was unbounded, so a bound voter could
+      commit about 4 MiB per record into the immutable log. Now capped at
+      `MAX_TIMEZONE_BYTES = 64`, with mutant `D38b-S3d-timezone-cap`.
+    - **F2, fixed:** an out-of-order `now` moved the bucket's clock back
+      and refilled one interval twice. A probe admitted 22,000 in one
+      second against a 3,000 bound. Now `last = max(last, now)`, with test
+      `an_out_of_order_instant_does_not_refill_twice` (failed first) and
+      mutant `D38b-S3d-clock-monotonic`.
+    - **F3, fixed:** five hand-written mutants survived every test: tenant
+      byte order, HLC time zeroed, wall time zeroed, description dropped,
+      and clock quality swapped. The tests now pin the full timestamp, the
+      description, a 16-byte tenant id with distinct bytes, and each
+      quality. Mutants `-tenant-byte-order`, `-description-kept`,
+      `-hlc-time-kept`, `-wall-kept` and `-quality-map` are killed.
+    - **F4, owed to S3e:** a retry of an already-applied key still spends
+      a token, because the limiter runs before `append_from`. Under
+      backpressure, a retry of a committed record is refused near the 15 s
+      deadline. S3e must either treat RESOURCE_EXHAUSTED as back-off
+      within the deadline, or the leader checks for a duplicate before
+      charging. Invalid requests cost no token: they cost CPU only, which
+      is accepted.
+    - **F5, records:**
+      - Buckets are keyed by Raft id and never pruned. They are bounded by
+        every Raft id that has ever bound, not by the current voters; the
+        doc comment is corrected.
+      - The limiter is per leader instance, so each election hands every
+        origin a fresh burst. Within the 15 s horizon, one origin can apply
+        up to 15,000 + 2,000(k + 1) records over k elections. That exceeds
+        the planned `ORIGIN_WINDOW = 32768` at k ≥ 8. S3c must state this
+        bound or size for it.
