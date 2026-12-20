@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-raft/src/tcp_transport.rs b/crates/kiseki-raft/src/tcp_transport.rs
+--- a/crates/kiseki-raft/src/tcp_transport.rs
++++ b/crates/kiseki-raft/src/tcp_transport.rs
+@@ -1916,7 +1916,8 @@
+         // After the handshake, so the certificate is verified before the
+         // cap counts it (ADR-041).
+         let leaf = tls.get_ref().1.peer_certificates().and_then(<[_]>::first);
+-        let key = peer_cap_key(leaf.map(AsRef::as_ref), cap.peer_ip);
++        let key = peer_cap_key(None, cap.peer_ip); // MUTANT: keyed on the address
++        let _ = leaf;
+         let _slot = cap.admit(key, metrics.as_deref())?;
+         serve_connection_frames(tls, registry, metrics).await
+     } else {

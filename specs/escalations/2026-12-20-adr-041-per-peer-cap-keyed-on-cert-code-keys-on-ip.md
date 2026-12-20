@@ -1,6 +1,7 @@
 # ADR-041 keys the per-peer connection cap on the peer certificate; the code keys it on IP
 
-**Status:** Open (2026-12-20). Found by the adversary review of D38b S3f
+**Status:** Resolved (2026-12-20) by fix (b), the code brought to the ADR
+under "the earlier ADR wins". Found by the adversary review of D38b S3f
 (PR #468), as a pre-existing finding that S3f did not cause.
 
 **Layer:** ADR-041 and the code disagree. This file does not decide which
@@ -41,3 +42,26 @@ An architect decision on one of two fixes:
 Under "the earlier ADR wins", (b) is the default unless there is a reason
 to prefer IP keying. One such reason: an IP cap also limits unauthenticated
 connection floods, before any handshake cost.
+
+## Resolution (2026-12-20)
+
+Fix (b) is taken. The ADR is the earlier decision, and no reason was found
+to prefer IP keying. The one candidate reason, limiting unauthenticated
+connection floods before the handshake, is a cost the ADR accepted on
+purpose ("closed immediately after TLS handshake, so the cert is verified
+before the cap kicks in").
+- Under mTLS, `handle_one_connection` charges the cap after the handshake,
+  keyed on the SHA-256 fingerprint of the verified leaf (`peer_cap_key`).
+  An RAII `PeerSlot` releases the slot.
+- Plaintext (dev/test only) keeps the address key.
+- The loopback exemption is kept unchanged. ADR-041 is silent on it.
+- Test `the_per_peer_cap_counts_certificates_not_addresses` failed under
+  address keying. Mutants `ADR041-cap-keyed-on-cert`,
+  `-cap-limit-inclusive` and `-cap-slot-released` are killed.
+- New finding, not fixed: the outbound pool defaults to the same 256 as
+  the inbound cap (`raft_pool_size_per_peer` reads
+  `RAFT_TRANSPORT_PER_PEER_MAX_DEFAULT`), and the aux mux adds 4
+  connections per peer. One node can therefore open 260 connections to a
+  peer whose cap is 256. This held under address keying too. ADR-041's
+  F-M5 row uses a cap of 16. The figures need an architect decision
+  (owed).

@@ -10982,3 +10982,24 @@ check passed.
     - Pre-existing, not fixed: the TCP-framed refusal emits no audit
       event, while the gRPC path does. The I-Auth4 map row's "no
       management-network bind" may be stale against `83f50eca`.
+- **ADR-041 per-peer cap keyed on the certificate (escalation
+  2026-12-20-adr-041-…, now Resolved), 2026-12-20.**
+  - The code is brought to the ADR, fix (b). Under mTLS the cap is
+    charged after the handshake, keyed on the SHA-256 fingerprint of the
+    peer leaf. Plaintext keeps the address. The loopback exemption is
+    unchanged.
+  - Test `the_per_peer_cap_counts_certificates_not_addresses` covers
+    three cases: a second certificate from the same address is served,
+    one certificate cannot exceed the cap, and closing a connection frees
+    its slot. It failed first under address keying.
+  - Mutants `ADR041-cap-keyed-on-cert`, `-cap-limit-inclusive` and
+    `-cap-slot-released` are killed. `kiseki-raft` gains `aws-lc-rs`,
+    already the workspace's crypto crate.
+  - **Owed (architect):** the outbound pool (256) plus the aux mux (4)
+    exceeds the inbound cap (256). ADR-041's test row uses 16.
+  - **Owed (from #473):** rate-limit SAN refusal records on both native
+    listeners.
+  - **Owed (spec gap, analyst):** D32b's per-origin forward limit has no
+    invariant. A token-bucket kernel needs one first: a Π obligation,
+    which moves the lemma-index counts. It is deferred while the handler
+    it guards stays unmounted (step 2d, blocked on D39a).

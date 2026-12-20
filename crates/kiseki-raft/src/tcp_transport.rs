@@ -1633,14 +1633,18 @@ pub struct RaftRpcListener {
     addr: String,
     tls_acceptor: ArcSwap<Option<TlsAcceptor>>,
     registry: RegistryHandle,
-    /// Per-peer connection counter (gate-1 F-M5). Keyed by the peer
-    /// address string for now — once mTLS is wired through this
-    /// listener, switch to the cert subject.
+    /// Per-peer connection counter (gate-1 F-M5), keyed by
+    /// [`peer_cap_key`]: the leaf fingerprint under mTLS, else the address.
     active_per_peer: Arc<DashMap<String, AtomicU32>>,
     /// Optional metrics handle. None in unit tests; production wires
     /// the `KisekiMetrics`-owned `RaftTransportMetrics` via
     /// `with_metrics`.
     metrics: Option<Arc<crate::transport_metrics::RaftTransportMetrics>>,
+    /// Test override for [`per_peer_cap`]; `None` reads the environment.
+    cap_override: Option<u32>,
+    /// Loopback peers skip the cap (see `run`). Tests turn this off to
+    /// exercise the cap on 127.0.0.1.
+    exempt_loopback: bool,
 }
 
 impl RaftRpcListener {
@@ -1660,7 +1664,18 @@ impl RaftRpcListener {
             },
             active_per_peer: Arc::new(DashMap::new()),
             metrics: None,
+            cap_override: None,
+            exempt_loopback: true,
         }
+    }
+
+    /// Test builder: a fixed per-peer cap, applied to loopback peers too.
+    #[cfg(test)]
+    #[must_use]
+    fn with_cap_for_tests(mut self, cap: u32) -> Self {
+        self.cap_override = Some(cap);
+        self.exempt_loopback = false;
+        self
     }
 
     /// Builder: attach the per-node Raft transport metrics. Once set,
@@ -1723,55 +1738,28 @@ impl RaftRpcListener {
             let _ = tcp_stream.set_nodelay(true);
             let registry = self.registry.clone();
             let acceptor = self.tls_acceptor.load_full();
-            let per_peer = Arc::clone(&self.active_per_peer);
-            let peer_key = peer_addr.ip().to_string();
+            let cap = PeerCap {
+                active: Arc::clone(&self.active_per_peer),
+                // Loopback skips the cap: in plaintext dev/test the key is
+                // the address, which collapses every local node into one
+                // count. ADR-041 is silent on loopback; kept as it was.
+                limit: (!(self.exempt_loopback && peer_addr.ip().is_loopback()))
+                    .then(|| self.cap_override.unwrap_or_else(per_peer_cap)),
+                peer_ip: peer_addr.ip(),
+            };
             let metrics = self.metrics.clone();
-
-            // Per-peer cap (gate-1 F-M5). Skipped for loopback: the cap
-            // protects against external connection-flood DoS, but on
-            // loopback the meter key (peer IP) collapses every local
-            // process's connections into one bucket, so dev/test
-            // multi-node-on-127.0.0.1 trips the cap before the cluster
-            // can do useful work. Real peers (≠ loopback) still meter.
-            let counter = per_peer
-                .entry(peer_key.clone())
-                .or_insert_with(|| AtomicU32::new(0));
-            let active = counter.fetch_add(1, Ordering::Relaxed) + 1;
-            drop(counter);
-            let cap_applies = !peer_addr.ip().is_loopback();
-            if cap_applies && active > per_peer_cap() {
-                if let Some(c) = per_peer.get(&peer_key) {
-                    c.fetch_sub(1, Ordering::Relaxed);
-                }
-                if let Some(m) = &metrics {
-                    m.record_connection_cap_exceeded(&peer_key);
-                }
-                tracing::warn!(peer = %peer_key, active, "rejecting Raft RPC connection — per-peer cap exceeded");
-                drop(tcp_stream);
-                continue;
-            }
-            if let Some(m) = &metrics {
-                m.active_connections.set(
-                    self.active_per_peer
-                        .iter()
-                        .map(|e| i64::from(e.value().load(Ordering::Relaxed)))
-                        .sum(),
-                );
-            }
 
             tokio::spawn(async move {
                 let result = handle_one_connection(
                     tcp_stream,
                     acceptor.as_ref().clone(),
                     registry,
-                    metrics.clone(),
+                    metrics,
+                    cap,
                 )
                 .await;
-                if let Some(c) = per_peer.get(&peer_key) {
-                    c.fetch_sub(1, Ordering::Relaxed);
-                }
                 if let Err(e) = result {
-                    tracing::debug!(peer = %peer_key, error = %e, "Raft RPC connection handler ended");
+                    tracing::debug!(peer = %peer_addr, error = %e, "Raft RPC connection handler ended");
                 }
             });
         }
@@ -1828,19 +1816,111 @@ where
     listener.run().await
 }
 
+/// The per-peer connection cap (gate-1 F-M5, ADR-041 §"Per-peer
+/// connection cap") for one accepted connection. `limit` is `None` for an
+/// exempt (loopback) peer, whose connections are still counted.
+struct PeerCap {
+    active: Arc<DashMap<String, AtomicU32>>,
+    limit: Option<u32>,
+    peer_ip: std::net::IpAddr,
+}
+
+/// An admitted connection's place in its peer's count, released on drop.
+struct PeerSlot {
+    active: Arc<DashMap<String, AtomicU32>>,
+    key: String,
+}
+
+impl Drop for PeerSlot {
+    fn drop(&mut self) {
+        if let Some(c) = self.active.get(&self.key) {
+            c.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Who the cap counts: the SHA-256 fingerprint of the peer's verified leaf
+/// certificate under mTLS, as ADR-041 specifies, else (plaintext dev/test)
+/// the source address. Keying on the address let two nodes behind one NAT
+/// share a cap and one node reconnecting from several addresses hold several
+/// (escalation 2026-12-20-adr-041-per-peer-cap-keyed-on-cert-code-keys-on-ip).
+fn peer_cap_key(leaf: Option<&[u8]>, ip: std::net::IpAddr) -> String {
+    use std::fmt::Write as _;
+    match leaf {
+        Some(der) => {
+            let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, der);
+            let mut key = String::with_capacity(5 + 64);
+            key.push_str("cert:");
+            for b in digest.as_ref() {
+                let _ = write!(key, "{b:02x}");
+            }
+            key
+        }
+        None => format!("ip:{ip}"),
+    }
+}
+
+impl PeerCap {
+    /// Count one connection for `key`, or refuse it when that takes the
+    /// peer over its limit.
+    fn admit(
+        &self,
+        key: String,
+        metrics: Option<&crate::transport_metrics::RaftTransportMetrics>,
+    ) -> io::Result<PeerSlot> {
+        let active = self
+            .active
+            .entry(key.clone())
+            .or_insert_with(|| AtomicU32::new(0))
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        let slot = PeerSlot {
+            active: Arc::clone(&self.active),
+            key,
+        };
+        if self.limit.is_some_and(|limit| active > limit) {
+            if let Some(m) = metrics {
+                m.record_connection_cap_exceeded(&slot.key);
+            }
+            tracing::warn!(peer = %self.peer_ip, key = %slot.key, active,
+                "rejecting Raft RPC connection — per-peer cap exceeded");
+            return Err(network_error(
+                NetworkErrorKind::Transport,
+                "per-peer connection cap exceeded",
+            ));
+        }
+        if let Some(m) = metrics {
+            m.active_connections.set(
+                self.active
+                    .iter()
+                    .map(|e| i64::from(e.value().load(Ordering::Relaxed)))
+                    .sum(),
+            );
+        }
+        Ok(slot)
+    }
+}
+
 async fn handle_one_connection(
     tcp_stream: tokio::net::TcpStream,
     acceptor: Option<TlsAcceptor>,
     registry: RegistryHandle,
     metrics: Option<Arc<crate::transport_metrics::RaftTransportMetrics>>,
+    cap: PeerCap,
 ) -> io::Result<()> {
     if let Some(acc) = acceptor {
         let tls = acc
             .accept(tcp_stream)
             .await
             .map_err(|e| network_error(NetworkErrorKind::Transport, e))?;
+        // After the handshake, so the certificate is verified before the
+        // cap counts it (ADR-041).
+        let leaf = tls.get_ref().1.peer_certificates().and_then(<[_]>::first);
+        let key = peer_cap_key(leaf.map(AsRef::as_ref), cap.peer_ip);
+        let _slot = cap.admit(key, metrics.as_deref())?;
         serve_connection_frames(tls, registry, metrics).await
     } else {
+        let _slot = cap.admit(peer_cap_key(None, cap.peer_ip), metrics.as_deref())?;
         serve_connection_frames(tcp_stream, registry, metrics).await
     }
 }
@@ -2617,6 +2697,71 @@ mod tests {
         });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         (addr, registry)
+    }
+
+    /// ADR-041 §"Per-peer connection cap": the cap counts connections per
+    /// peer certificate, after the handshake, not per source address
+    /// (escalation 2026-12-20-adr-041-per-peer-cap-…). Two nodes behind one
+    /// address each get the cap; one certificate cannot exceed it.
+    #[tokio::test]
+    async fn the_per_peer_cap_counts_certificates_not_addresses() {
+        let shard = ShardId(uuid::Uuid::from_u128(0x0A_00C2));
+        let (server_cfg, clients) = mtls_fixture(&[
+            "spiffe://cluster/fabric/node-1",
+            "spiffe://cluster/fabric/node-2",
+        ]);
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = probe.local_addr().unwrap().to_string();
+        drop(probe);
+        let listener = RaftRpcListener::new(addr.clone(), Some(server_cfg)).with_cap_for_tests(1);
+        let registry = listener.registry();
+        tokio::spawn(async move {
+            let _ = listener.run().await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let aux: ShardDispatch = Arc::new(
+            move |tag: &str, _payload: &[u8]| -> futures::future::BoxFuture<'_, DispatchOutcome> {
+                let tag = tag.to_owned();
+                Box::pin(async move { DispatchOutcome::Ok(postcard::to_stdvec(&tag).unwrap()) })
+            },
+        );
+        registry.register_aux(shard, aux);
+
+        // node-1 holds its one connection open.
+        let tcp = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+        let held = tokio_rustls::TlsConnector::from(Arc::clone(&clients[0].0))
+            .connect(name, tcp)
+            .await
+            .expect("node-1's first connection");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        // node-2 comes from the same address with its own certificate.
+        let seen: String = rpc_call_aux(&addr, shard, "node-2", Some(&clients[1].0), &())
+            .await
+            .expect("a second certificate from the same address has its own cap");
+        assert_eq!(seen, "node-2");
+
+        // node-1's second connection is over its cap.
+        let over: Result<String, _> =
+            rpc_call_aux(&addr, shard, "node-1-again", Some(&clients[0].0), &()).await;
+        assert!(
+            over.is_err(),
+            "one certificate cannot exceed the cap: {over:?}"
+        );
+
+        // Closing the held connection frees node-1's slot.
+        drop(held);
+        let mut again = Err(std::io::Error::other("not tried"));
+        for _ in 0..20 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            again =
+                rpc_call_aux::<(), String>(&addr, shard, "node-1", Some(&clients[0].0), &()).await;
+            if again.is_ok() {
+                break;
+            }
+        }
+        assert_eq!(again.expect("the slot is released on close"), "node-1");
     }
 
     /// The multiplexed aux path serves a plain dispatcher over mTLS, to
