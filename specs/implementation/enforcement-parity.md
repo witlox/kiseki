@@ -10443,7 +10443,21 @@ check passed.
   - **Architect defaults, recorded:** only voters may forward; the D32b
     numbers are constants; the IP check is skipped for a single voter;
     the window is 32768.
-  - **Owed owner decisions (D39):**
+  - **D39, decided by the owner 2026-12-20** (all five recommendations
+    accepted as stated below):
+    - **D39a = (B):** a `declared_origin` is honoured only on plaintext,
+      and only when `KISEKI_PROFILE` is `dev` or `test`. Production always
+      takes the origin from the verified certificate, and a production
+      plaintext forward is refused.
+    - **D39b:** the 3-node forwarding BDD lands with 2d.
+    - **D39c:** the production IP refusal lands with the GCP scripts
+      moving to FQDNs, in the same change.
+    - **D39d:** tenant audit exports omit `origin_node`. Cluster-admin
+      query results show it (D32c).
+    - **D39e:** `origin_node` is the authenticated FQDN, not the Raft id.
+      `AppendEventFrom` carries it (S3c).
+    - S3b, S3c and then 2d are unblocked.
+  - **Owed owner decisions (D39)**, as they were put (kept for the record):
     - **D39a**, plaintext multi-node audit after 2d: (A) TLS required,
       (B) a `declared_origin` honoured only on plaintext in dev/test, or
       (C) followers keep audit local. Recommend (B). **Blocks 2d.**
@@ -10753,8 +10767,8 @@ check passed.
   - **Not a test-first change:** a removal has no failing test. The
     witness is that nothing outside the file referenced the symbols, and
     that the surviving paths keep their tests.
-  - **D39 is still unanswered.** Recommendations were restated to the
-    owner on 2026-12-20 and are not recorded as decisions.
+  - D39 was unanswered at the time of this entry. It was decided later on
+    2026-12-20; see the D39 block in the S3 design entry.
   - **Adversary review of S3f: merge.** Behaviour is unchanged for every
     case without an authenticated dispatcher (unknown shard, shard
     without aux, panic mapping, metrics, V2). Nothing else in the
