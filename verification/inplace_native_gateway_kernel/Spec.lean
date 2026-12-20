@@ -1,6 +1,6 @@
 /-
   Declarative whole-crate Profile v1 specification (`lean-miri`-bridged `CrateTheorem`)
-  for `crates/kiseki-proto/src/native_gateway_kernel.rs` (10/10 bodies, `I-NG6c`,
+  for `crates/kiseki-proto/src/native_gateway_kernel.rs` (11/11 bodies, `I-NG6c`,
   `I-NG9`, `I-NG11`, `I-NG12`, `I-NG14`, `I-NG18`, `I-NG19`, `I-NG22`, `I-NG24`,
   `I-NG26`, `I-NG28`):
   1. `trusted_compute_config_admissible` (`I-NG6c`): dual-flag `TrustedCompute => best_effort`.
@@ -13,6 +13,8 @@
   8. `next_monotonic_inode` (`I-NG22`): never-reused monotonic 64-bit inode allocator.
   9. `node_bindings_state_consistent` (`I-NG28`): `NodeBindings` drain-state consistency table.
   10. `cxi_pre_decode_dos_admitted` (`I-NG26`): CXI 4-gate pre-decode DoS limiter.
+  11. `inode_successor_exists` (`I-NG22`): the allocator's guard — a counter at
+      `last` has a successor iff `last < u64Max` (Phase 19a).
 -/
 module
 prelude
@@ -37,6 +39,7 @@ def idStreamAuto : String := "rust-path-v1::stream_frame_transition"
 def idNextInode : String := "rust-path-v1::next_monotonic_inode"
 def idNodeBind : String := "rust-path-v1::node_bindings_state_consistent"
 def idCxiDos : String := "rust-path-v1::cxi_pre_decode_dos_admitted"
+def idSuccExists : String := "rust-path-v1::inode_successor_exists"
 
 def SatisfiesING6cTrusted (isTC isBest ok : Bool) : Prop :=
   (isTC = true ∧ isBest = false → ok = false) ∧
@@ -83,6 +86,17 @@ def SatisfiesING22NextInode (last next : Nat) : Prop :=
   (last < u64Max → next = last + 1 ∧ last < next) ∧
   (last = u64Max → next = 0)
 
+/-- `I-NG22` guard: the counter at `last` has a successor iff `last < u64Max`. -/
+def SatisfiesING22SuccessorExists (last : Nat) (ok : Bool) : Prop :=
+  ok = true ↔ last < u64Max
+
+/-- `I-NG22`: an allocation admitted by the guard never takes the wrap
+branch, so the inode it hands out is `last + 1` and is fresh. -/
+theorem successor_guard_excludes_wrap {last next : Nat}
+    (hG : SatisfiesING22SuccessorExists last true)
+    (hN : SatisfiesING22NextInode last next) : next = last + 1 ∧ last < next :=
+  hN.1 (hG.mp rfl)
+
 def SatisfiesING28NodeBind
     (stateC : Nat) (empty allDrain noneDrain ok : Bool) : Prop :=
   ok = true ↔
@@ -111,7 +125,8 @@ theorem stale_fencing_blocks_dedup_replay
   | inl h1 => exact hNe h1.2
   | inr h2 => cases h2.1
 
-/-- Non-vacuity witnesses across all 10 native-gateway & CXI invariants. -/
+/-- Non-vacuity witnesses across all 11 native-gateway & CXI bodies, including the
+`cap = 0` and `last = u64Max` boundaries (Phase 19a, 19e (a)/(b)). -/
 theorem native_gateway_kernel_nonvacuous :
     SatisfiesING6cTrusted true true true ∧
     SatisfiesING6cTrusted true false false ∧
@@ -119,6 +134,7 @@ theorem native_gateway_kernel_nonvacuous :
     SatisfiesING9WriteMode 16384 8192 1 ∧
     SatisfiesING9WriteMode 70000000 8192 2 ∧
     SatisfiesING11StreamCap 255 256 true ∧
+    SatisfiesING11StreamCap 0 0 false ∧
     SatisfiesING18FencedOrder true 5 4 true 2 ∧
     SatisfiesING18FencedOrder true 5 5 true 1 ∧
     SatisfiesING14DrainLease true 10000 30000 true ∧
@@ -129,15 +145,21 @@ theorem native_gateway_kernel_nonvacuous :
     SatisfiesING24StreamAuto 1 0 3 ∧
     SatisfiesING24StreamAuto 0 1 3 ∧
     SatisfiesING22NextInode 100 101 ∧
+    SatisfiesING22NextInode u64Max 0 ∧
+    SatisfiesING22SuccessorExists 100 true ∧
+    SatisfiesING22SuccessorExists (u64Max - 1) true ∧
+    SatisfiesING22SuccessorExists u64Max false ∧
     SatisfiesING28NodeBind 2 false true false true ∧
     SatisfiesING28NodeBind 3 true false true true ∧
     SatisfiesING26CxiDos 10 100 4096 2048 72 false 4 64 true ∧
     SatisfiesING26CxiDos 10 100 20000 2048 72 false 4 64 false := by
   dsimp only [SatisfiesING6cTrusted, SatisfiesING9WriteMode, SatisfiesING11StreamCap,
     SatisfiesING18FencedOrder, SatisfiesING14DrainLease, SatisfiesING19WfPolicy,
-    SatisfiesING24StreamAuto, SatisfiesING22NextInode, SatisfiesING28NodeBind,
+    SatisfiesING24StreamAuto, SatisfiesING22NextInode, SatisfiesING22SuccessorExists,
+    SatisfiesING28NodeBind,
     SatisfiesING26CxiDos, u64Max]
   refine ⟨by decide, by decide, by decide, by decide, by decide,
+          by decide, by decide, by decide, by decide, by decide,
           by decide, by decide, by decide, by decide, by decide,
           by decide, by decide, by decide, by decide, by decide,
           by decide, by decide, by decide, by decide, by decide⟩
@@ -320,6 +342,23 @@ noncomputable def CxiDosContract (p : Program) : Prop :=
           SatisfiesPost ep q (fun out => out = .returned ⟨.bool ok, ⟨[]⟩⟩)
       | _ => False
 
+noncomputable def SuccExistsContract (p : Program) : Prop :=
+  ∃ (defId : DefId) (body : Body),
+    Trusted.MirSemantics.getElem? p.bodies defId = some body ∧
+    body.identity = idSuccExists ∧
+    ∀ (args : List Val),
+      ValidEntryArgs body args →
+      match args with
+      | [.scalar sLast] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody p defId
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ ok : Bool,
+          SatisfiesING22SuccessorExists sLast.bits.toNat ok ∧
+          Behavior ep q (.returned ⟨.bool ok, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.bool ok, ⟨[]⟩⟩)
+      | _ => False
+
 noncomputable def property (p : Program) : Prop :=
   TrustedCompContract p ∧
   WriteModeContract p ∧
@@ -330,7 +369,8 @@ noncomputable def property (p : Program) : Prop :=
   StreamAutoContract p ∧
   NextInodeContract p ∧
   NodeBindContract p ∧
-  CxiDosContract p
+  CxiDosContract p ∧
+  SuccExistsContract p
 
 noncomputable def specs : Specs := ⟨fun _ _ => True, property⟩
 

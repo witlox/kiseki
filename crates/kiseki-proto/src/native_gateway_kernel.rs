@@ -184,3 +184,13 @@ pub const fn cxi_pre_decode_dos_admitted(
         && sig_bytes <= CXI_MAX_SIGNATURE_BYTES
         && verify_queue_depth < verify_queue_cap
 }
+
+/// `I-NG22`: whether an inode counter at `last_allocated_inode` has a
+/// successor (`last < u64::MAX`). Callers check this before
+/// [`next_monotonic_inode`] and refuse the allocation when it is `false`,
+/// so that function's `0`-on-exhaustion branch is never taken and no
+/// inode number is reused (Phase 19a).
+#[must_use]
+pub const fn inode_successor_exists(last_allocated_inode: u64) -> bool {
+    last_allocated_inode < u64::MAX
+}
