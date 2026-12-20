@@ -18,6 +18,7 @@
 
 pub mod config;
 pub mod error;
+pub mod fabric_binding;
 pub mod grpc_tls;
 pub mod health;
 pub mod metrics;

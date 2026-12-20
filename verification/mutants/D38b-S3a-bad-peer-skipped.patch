@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-transport/src/fabric_binding.rs b/crates/kiseki-transport/src/fabric_binding.rs
+--- a/crates/kiseki-transport/src/fabric_binding.rs
++++ b/crates/kiseki-transport/src/fabric_binding.rs
+@@ -122,7 +122,7 @@
+     let identity = classify_identity(fabric_id)?;
+     let mut matches = Vec::new();
+     for (raft_id, addr) in voters {
+-        if classify_peer_host(addr)?.as_ref() == Some(&identity) {
++        if classify_peer_host(addr).ok().flatten().as_ref() == Some(&identity) { // MUTANT
+             matches.push(*raft_id);
+         }
+     }

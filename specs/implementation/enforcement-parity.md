@@ -10387,3 +10387,129 @@ check passed.
       which holds the GCP SSH key, into the session scratchpad. It deleted
       the copy at once, and none remains (checked). Future review briefs
       exclude `.gcp-build`.
+- **D38b S3 (D29a 2c-2), architect design (2026-12-20), recorded before
+  building.**
+  - **The premise was wrong: no audit Raft group runs in production.**
+    `runtime.rs:1471` builds one in-memory `AuditLog` per node, and
+    nothing in `kiseki-server` builds `OpenRaftAuditStore`. Swapping it in
+    is step 2d. So S3 builds the RPC, binding, limiter and client, but
+    nothing calls them in production until 2d. The 3-node BDD scenario
+    moves to 2d.
+  - **RPC:** `ForwardAuditEvent` on StorageAdminService, a sibling of
+    `SubmitControlCommand`, fabric certificates only.
+    - It carries no origin field. The leader takes the origin from the
+      caller's authenticated SAN.
+    - The event type is a closed enum; UNSPECIFIED or unknown is refused.
+    - ADR-025 gets an amendment (27 → 28 RPCs).
+  - **Leader handler, in order:** require mTLS; `unique_cluster_role_id`;
+    bind the SAN to exactly one current voter; check it is the leader (a
+    non-leader answers UNAVAILABLE and never proxies); validate fields;
+    the D32b token bucket; `append_from`. A replay answers `applied=false`.
+  - **SAN-to-voter binding (pure):**
+    - IPv4 only when `parse::<Ipv4Addr>()` round-trips to the same text.
+    - A name whose last label is all digits or `0x…` is IP-like and
+      refused in every profile. This closes the S2 review's F3.
+    - Peer hosts from `KISEKI_RAFT_PEERS` are lower-cased and lose one
+      trailing dot (S2 F5). A bracketed (IPv6) host never binds.
+    - Name never equals IP, and DNS is never consulted.
+    - Zero matches or more than one is refused. Production refuses an IP
+      identity.
+    - The decision becomes a kernel, `fabric_binding_admitted(matches,
+      is_ip, production)`, in unit 21.
+  - **Client:** `AuditForwarder`.
+    - One `OriginSequence` value per event, the same on every retry,
+      until a 15 s deadline, then `Unavailable`.
+    - It uses a TLS connector that **requires the server's fabric role**.
+      `open_admin_channel` checks only the hostname, so a non-node at the
+      leader's address could acknowledge an uncommitted record (I-A1).
+    - `OpenRaftAuditStore` gains `current_leader`, `voter_ids` and
+      `append_from`.
+  - **Defect designed out:** `ORIGIN_WINDOW = 4096` is smaller than one
+    origin's output within the retry horizon under D32b (1000 × 15 + 2000
+    = 17,000). A late retry would fall out of the window and apply twice.
+    Raised to 32768, with a `const` assertion. D31c was an architect
+    default, so this is recorded, not asked.
+  - **D32c:** `AuditEvent.origin_node` (`#[serde(default)]`), set only
+    by the store from `AppendEventFrom`. It shows in the cluster-admin
+    JSON and the CLI. No proto change in S3.
+  - **Slices:**
+    - S3a: the binding module and kernel.
+    - S3b: startup verdicts (production IP voter, duplicates, the node
+      binding to its own certificate).
+    - S3c: store API, `origin_node`, window.
+    - S3d: proto, guard, handler, token bucket.
+    - S3e: `AuditForwarder` and a crate-level 3-node mTLS test.
+    - S3f: retire the 2c-1 authenticated aux dispatch (D38c-e).
+  - **Architect defaults, recorded:** only voters may forward; the D32b
+    numbers are constants; the IP check is skipped for a single voter;
+    the window is 32768.
+  - **Owed owner decisions (D39):**
+    - **D39a**, plaintext multi-node audit after 2d: (A) TLS required,
+      (B) a `declared_origin` honoured only on plaintext in dev/test, or
+      (C) followers keep audit local. Recommend (B). **Blocks 2d.**
+    - **D39b**, where the 3-node BDD lands: recommend with 2d.
+    - **D39c**, when the production IP refusal lands: recommend with the
+      GCP script moving to FQDNs. **Gates S3b.**
+    - **D39d** (D32c remainder): do tenant exports carry `origin_node`?
+      Recommend no.
+    - **D39e**: is `origin_node` the Raft id or the authenticated FQDN?
+      Recommend the FQDN. **Must be settled before S3c**, while changing
+      `AppendEventFrom` is still free.
+    - None of these blocks S3a, S3d, S3e or S3f.
+- **D38b S3a built (2026-12-20, branch `parity/audit-forward-s3a`):** a
+  fabric certificate's node id is bound to exactly one Raft voter.
+  - `kiseki-transport/src/fabric_binding.rs`: `classify_identity`,
+    `classify_peer_host` and `bind_fabric_identity`, as designed above:
+    - canonical IPv4 or a name;
+    - IP-like names refused in every profile;
+    - peer hosts lower-cased with one trailing dot stripped, a numeric port
+      required, and a bracketed host that must be IPv6, which never binds;
+    - a name never equals an address, and DNS is never consulted;
+    - any malformed peer refuses the whole binding.
+  - **New verified kernel `spiffe_san_kernel::fabric_binding_admitted`**
+    (unit 21, now 9 fns; 163 verified functions in all), with
+    `SatisfiesIAuth1FabricBinding` (an iff), `fabric_binding_nonvacuous` and
+    `Proof.lean` §9. The unit verified alone and in the full `make
+    verify-lean` (rc=0): 0 sorry, axioms `[propext]`. Only unit 21's
+    receipt changes.
+    - **What the proof covers:** the counting decision only.
+      Classification, normalisation and matching are tested Rust, not
+      mechanized. Nothing here proves I-Auth1, and the README row adds no
+      claim.
+  - **Tests:** four tests, failing first against a stub.
+  - **Mutants, all killed:** `D38b-S3a-ip-like-name`, `-peer-host-fold`,
+    `-peer-trailing-dot`, `-bad-peer-skipped`, `-kernel-ambiguous`,
+    `-kernel-ip-production`, `-peer-port-numeric`, `-peer-bracket-ipv6`.
+    - The IPv4 round-trip mutant is **equivalent**, so its patch was
+      deleted. rustc 1.100's `Ipv4Addr` parser rejects every non-canonical
+      form (`010.0.0.1`, `127.1`, `0x7f.0.0.1`, `2130706433`, `10.0.0.07`),
+      checked by a probe. Any such text also has an all-digit last label.
+      The check stays as a guard against a parser change.
+  - **Kernel coverage 136/155, with a gate defect.** The gate counts
+    `fabric_binding_admitted` as live. Its only caller,
+    `bind_fabric_identity`, has no production caller until S3d.
+    `kernel-coverage.py`'s `wrapper_is_live` treats any module-level `use`
+    as a live wrapper. Five kernels are live only that way:
+    `can_remove_device_state`, `fabric_binding_admitted`,
+    `can_promote_caught_up_learner`, `shard_code_accepts_writes`,
+    `is_consumer_stalled`. See
+    `specs/escalations/2026-12-20-kernel-coverage-counts-a-module-use-as-a-live-wrapper.md`.
+  - **Adversary review: merge with follow-ups.**
+    - It found no binding-correctness defect and nothing wrong in the
+      proof, after 24 identity probes and 20 peer probes.
+    - F2, lenient peer parsing (three surviving mutants: `trim_end_matches`,
+      `split_once`, `contains('[')`): fixed. A numeric port is now
+      required, a bracketed non-IPv6 host is refused rather than skipped,
+      and the inputs are tests.
+    - **F1, owed to S3e and 2d:** an all-loopback cluster can never bind.
+      The harness lists every voter as `127.0.0.1`, so the result is
+      `Ambiguous`. The forwarder's 3-node tests need distinct per-node
+      addresses (`127.0.0.N`, as the architect proposed) or names.
+    - **F3, owed to S3b and S3d:** one bad peer refuses every binding. The
+      S3b startup verdict must refuse a bad host at boot (today
+      `config.rs:304` silently drops a malformed entry). If S3d reads
+      voters from Raft membership, `add_voter` addresses need the same
+      check.
+    - F5: the counting-only scope of the proof, recorded above.
+    - F6, pre-existing: the README's per-unit "(N fns)" figures sum to
+      160 against the 163 headline. Not chased here.

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-transport/src/fabric_binding.rs b/crates/kiseki-transport/src/fabric_binding.rs
+--- a/crates/kiseki-transport/src/fabric_binding.rs
++++ b/crates/kiseki-transport/src/fabric_binding.rs
+@@ -88,7 +88,7 @@
+     // `is_node_name` guarantees at least one non-empty label.
+     let last = text.rsplit('.').next().unwrap_or(text);
+     let ip_like = last.bytes().all(|b| b.is_ascii_digit()) || last.starts_with("0x");
+-    (!ip_like).then(|| NodeIdentity::Name(text.to_owned()))
++    let _ = ip_like; Some(NodeIdentity::Name(text.to_owned())) // MUTANT
+ }
+ 
+ /// Classify the host of a `host:port` peer entry. `Ok(None)` for a

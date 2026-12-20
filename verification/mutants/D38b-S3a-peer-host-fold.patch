@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-transport/src/fabric_binding.rs b/crates/kiseki-transport/src/fabric_binding.rs
+--- a/crates/kiseki-transport/src/fabric_binding.rs
++++ b/crates/kiseki-transport/src/fabric_binding.rs
+@@ -113,7 +113,7 @@
+             .and_then(|h| h.parse::<std::net::Ipv6Addr>().ok());
+         return v6.map(|_| None).ok_or_else(bad);
+     }
+-    let lower = host.to_ascii_lowercase();
++    let lower = host.to_owned(); // MUTANT: no lower-casing.
+     let host = lower.strip_suffix('.').unwrap_or(&lower);
+     classify(host).map(Some).ok_or_else(bad)
+ }
