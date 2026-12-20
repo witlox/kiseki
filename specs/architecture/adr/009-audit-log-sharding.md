@@ -119,3 +119,41 @@ here means how long a record stays in the active tier. The watermark
 that gates data-shard GC (§"watermark") is the *capture* watermark
 (I-A4), not export progress; see `specs/implementation/enforcement-parity.md`
 D29d.
+
+## Amendment (2026-12-20): one audit group, one logical stream per tenant
+
+**Owner's decision**, settling `specs/implementation/enforcement-parity.md`
+D29d (c): this ADR said per-tenant Raft groups, and the code has one
+group.
+
+**Decision:**
+- Audit is **one physical Raft group** (the D29a group). Each tenant has a
+  **logical stream** in it.
+- The system shard of §Architecture becomes the stream of records with no
+  tenant scope.
+
+What each stream keeps of the per-tenant design:
+- **Its own capture watermark per data shard** (§"GC interaction"). A
+  tenant stream that falls behind blocks delta GC only for that tenant's
+  data shards, while the group itself is healthy (see "Given up"). I-L4, I-A4 and I-A5 are unchanged.
+- **Its own retention,** set by compliance tags. "Retention" means time in
+  the active tier, as the D29d-a note above says: nothing is deleted
+  from 𝒜.
+- **Its own export:** a filtered stream (`include_in_tenant_export`, I-A2).
+  It is delivered on the tenant management endpoint, a network plane
+  separate from cluster management and from data (D38a, D38b). I-A2's
+  "delivered on tenant VLAN" is satisfied by deploying that endpoint on
+  the tenant's segment.
+
+**Given up:**
+- The scaling rationale ("a single global audit log is a cluster-wide GC
+  bottleneck"): every audit record now passes through one group.
+- **Physical GC isolation.** The per-stream watermark isolates a tenant
+  stream that falls behind *logically*. But if the one group is
+  unavailable or slow, capture stalls for every tenant at once. Under the
+  2026-12-13 amendment that holds delta GC down cluster-wide, fail-closed.
+  That is B-ADV-1's failure mode, accepted here. I-A5's safety valve still
+  bounds it per tenant.
+
+Throughput, or isolation beyond one group, is a future amendment, to be
+revisited when measured.

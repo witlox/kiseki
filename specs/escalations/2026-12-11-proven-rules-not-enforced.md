@@ -222,7 +222,11 @@ a second receipt with `overflow_checks: true`.
 **Correction and resolution, 2026-12-20 (Phase 19c).** "Release matches on
 the semantically relevant axes" is wrong. `[profile.release]` has set
 `overflow-checks = true` since the first commit (`726351c8`), as have `dev`
-and `test`. **No shipped build is the MIR that was proven.** The extent
+and `test`, and release uses `panic = "abort"` while every receipt records
+`"panic": "unwind"`. **No shipped build is the MIR that was proven.** Where a
+contract pins an operation's result exactly, that operation still cannot
+wrap; the rest rests on this audit, which covered the 21 kernels of
+2026-12-11 only. The extent
 doc comment is reworded (it now credits the guard, not the receipt), and
 `docs/architecture/formal-verification.md`, which claimed the proofs exclude
 "integer overflow traps", is corrected. Whether to capture receipts with
