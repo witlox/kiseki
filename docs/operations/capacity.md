@@ -245,11 +245,54 @@ days_until_full = (system_disk_capacity * soft_limit_pct - current_used) /
 
 ## Sizing recommendations
 
+### Deployment requirements
+
+Each figure is marked with its basis: **measured**, **derived** (from a
+spec or ADR rule) or **design assumption**. None has been validated on a
+production-scale cluster.
+
+**Network**
+
+| Item | Figure | Basis |
+|---|---|---|
+| Data fabric, minimum | 25 GbE per storage node | measured: the smallest NIC the GCP perf runs used (2 × 25 Gb per storage node saturated near 10 GB/s across clients) |
+| Data fabric, recommended | 100 GbE or faster, with RDMA (CXI, InfiniBand, RoCE) where available | design assumption: ADR-026 sizes Raft overhead against a 200 Gbps Slingshot fabric |
+| Management network | optional, recommended | ADR-026; the owner's D38a decision. Today every gRPC service shares the data listener; the plane split is D38b |
+
+**Cluster size by durability scheme**
+
+Erasure coding places each fragment on a distinct node (ADR-005). A drain
+may not leave any shard below its replica or fragment count (I-N4), so
+taking one node out for maintenance needs one node beyond the scheme's
+width.
+
+| Durability scheme | Minimum nodes | Minimum to drain one node | Storage overhead | Basis |
+|---|---|---|---|---|
+| Replication-3 | 3 | 4 | 3× | Raft majority; I-N3, I-N4 |
+| EC 4+2 | **6** | **7** | 1.5× | derived: ADR-005, I-N4 |
+| EC 8+3 | **11** | **12** | 1.375× | derived: ADR-005, I-N4 |
+
+- **Production minimum:** 7 nodes for EC 4+2, or 12 for EC 8+3.
+- **Production target:** 10–100+ nodes (see `durability.md`).
+
+**Where adding nodes stops adding write throughput.** A namespace starts
+with `max(min(3 × nodes, shard_cap), 3)` shards, with `shard_cap`
+defaulting to 64 (`kiseki-control/src/shard_topology.rs`).
+- Write throughput scales with shard count, so **from about 22 nodes one
+  namespace's default write throughput stops growing.**
+- This is per namespace: a cluster with several namespaces keeps scaling.
+- It moves with `shard_cap`: a cap of 128 plateaus near 43 nodes.
+- It is a tuning point, not a sizing rule.
+- It describes the specified three-replica design. The built system
+  places every shard on every node, so its write throughput does not
+  grow with node count at all yet. See
+  `specs/escalations/2026-12-13-cluster-idle-under-full-load-rf-n.md`.
+
 ### Small deployment (development/testing)
 
 | Component | Recommendation |
 |-----------|---------------|
-| Nodes | 3 (minimum for Raft) |
+| Nodes | 3 (minimum for Raft; Replication-3 only) |
 | System disk | 256 GB NVMe each (RAID-1 on 2x SSD) |
 | Data devices | 2x 1 TB NVMe per node |
 | Key manager | In-process on every storage node (the only shipped option) |
@@ -259,7 +302,7 @@ days_until_full = (system_disk_capacity * soft_limit_pct - current_used) /
 
 | Component | Recommendation |
 |-----------|---------------|
-| Nodes | 5-10 |
+| Nodes | 7-10 (7 is the EC 4+2 minimum that can still drain a node) |
 | System disk | 512 GB NVMe each (RAID-1) |
 | Data devices | 4-8 NVMe per node (2-8 TB each) |
 | Key manager | 3 dedicated nodes (specified, not built — in-process today) |
@@ -282,8 +325,10 @@ days_until_full = (system_disk_capacity * soft_limit_pct - current_used) /
   comfortable headroom. Include inline content estimates.
 - **Data devices**: At least `ec_data_chunks + ec_parity_chunks`
   devices per pool (for EC placement across distinct devices, I-D4).
-- **Network**: CXI or InfiniBand for clusters where storage bandwidth
-  is critical. TCP is acceptable for cold-tier pools.
+- **Network**: at least 25 GbE on the data fabric, 100 GbE or faster
+  recommended. Use CXI or InfiniBand where storage bandwidth is critical;
+  TCP is acceptable for cold-tier pools. See "Deployment requirements"
+  above.
 - **Memory**: At least 64 GB per storage node for Raft state, chunk
   metadata caching, and stream processor buffers.
 
