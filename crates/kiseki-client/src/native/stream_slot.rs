@@ -1,8 +1,9 @@
 //! Per-tenant in-flight stream slot guard (ADR-042 gate-1 round-2 N1).
 //!
 //! The native server bounds the number of concurrent streams a single
-//! tenant can hold (default 256, env `KISEKI_NATIVE_STREAM_CAP`). The
-//! client cooperates by acquiring a [`StreamSlot`] before opening a
+//! tenant can hold (default 256; `ServerImpl::admit_stream`, I-NG11).
+//! `KISEKI_NATIVE_STREAM_CAP` does not set it: the runtime reads that name
+//! as a message size. The client cooperates by acquiring a [`StreamSlot`] before opening a
 //! streaming RPC and releasing it when the operation completes —
 //! including on panic, future drop, or task cancellation. The
 //! `StreamSlot` is an RAII guard: `Drop` always decrements, so a
@@ -25,8 +26,10 @@ pub struct StreamCapMap {
 }
 
 impl StreamCapMap {
-    /// Build a new map with the given per-tenant cap. `cap == 0` means
-    /// "no cap".
+    /// Build a new map with the given per-tenant cap. A cap of 0 admits
+    /// no stream (Phase 18g), as the server's `admit_stream` and the
+    /// verified `stream_open_admitted` do; this map is only an early
+    /// reject, the server is the enforcement point.
     #[must_use]
     pub fn new(cap_per_tenant: usize) -> Self {
         Self {
@@ -49,7 +52,11 @@ impl StreamCapMap {
         // same `current < cap` and both increment past the cap.
         loop {
             let current = counter.load(Ordering::Acquire);
-            if self.cap_per_tenant > 0 && current >= self.cap_per_tenant {
+            // The server's rule, so client and server agree on every cap.
+            if !kiseki_proto::native_gateway_kernel::stream_open_admitted(
+                u64::try_from(current).unwrap_or(u64::MAX),
+                u64::try_from(self.cap_per_tenant).unwrap_or(u64::MAX),
+            ) {
                 return None;
             }
             let next = current + 1;
@@ -152,15 +159,13 @@ mod tests {
         assert_eq!(m.current(org(1)), 0);
     }
 
+    /// Phase 18g: a cap of 0 admits nothing, matching the verified
+    /// `stream_open_admitted` and the server's `admit_stream`. The client
+    /// read 0 as "no cap", so it opened streams the server refuses.
     #[test]
-    fn cap_zero_means_unlimited() {
+    fn cap_zero_admits_nothing() {
         let m = Arc::new(StreamCapMap::new(0));
-        let mut held = Vec::new();
-        for _ in 0..100 {
-            held.push(m.try_acquire(org(1)).unwrap());
-        }
-        assert_eq!(m.current(org(1)), 100);
-        held.clear();
+        assert!(m.try_acquire(org(1)).is_none());
         assert_eq!(m.current(org(1)), 0);
     }
 }
