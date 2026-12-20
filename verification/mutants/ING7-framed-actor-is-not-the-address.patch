@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/native_audit.rs b/crates/kiseki-server/src/native_audit.rs
+--- a/crates/kiseki-server/src/native_audit.rs
++++ b/crates/kiseki-server/src/native_audit.rs
+@@ -59,7 +59,7 @@
+     /// principal.
+     fn emit_security_failure_at(&self, reason: &str, listener: &str, peer_addr: &str) {
+         self.record(
+-            "unidentified",
++            peer_addr, // MUTANT: the address as actor
+             format!("native {listener} listener refused peer {peer_addr}: {reason}"),
+         );
+     }

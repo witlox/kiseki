@@ -4114,7 +4114,7 @@ pub async fn run_main(
         ));
     let native_intercept = std::sync::Arc::new(
         kiseki_gateway::native::san_interceptor::SanInterceptor::new(
-            native_audit,
+            std::sync::Arc::clone(&native_audit),
             cfg.tls.is_some(),
         ),
     );
@@ -4261,8 +4261,8 @@ pub async fn run_main(
                     tracing::warn!("TCP-framed binding probed with non-HostPort addr; skipping",);
                     continue;
                 };
-                tcp_framed_listener_to_spawn =
-                    Some(kiseki_gateway::native::tcp_framed::TcpFramedListener::new(
+                tcp_framed_listener_to_spawn = Some(
+                    kiseki_gateway::native::tcp_framed::TcpFramedListener::new(
                         addr_str.clone(),
                         std::sync::Arc::clone(&native_server),
                         // Same verifier (CA + CRL) as every other
@@ -4272,7 +4272,11 @@ pub async fn run_main(
                         listener_tls(cfg.tls.as_ref())
                             .map_err(|e| format!("native TCP-framed listener: {e}"))?,
                         /* allow_plaintext = */ cfg.tls.is_none(),
-                    ));
+                    )
+                    // A refused certificate reaches the cluster audit log,
+                    // as on the gRPC path (I-NG7's rejection half).
+                    .with_audit_sink(std::sync::Arc::clone(&native_audit)),
+                );
                 tracing::info!(
                     addr = %addr_str,
                     require_tls = cfg.tls.is_some(),

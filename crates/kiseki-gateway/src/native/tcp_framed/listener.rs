@@ -31,7 +31,9 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
 use crate::native::canonical_san::CanonicalSanUri;
-use crate::native::san_interceptor::extract_canonical_tenant_san;
+use crate::native::san_interceptor::{
+    extract_canonical_tenant_san, AuditSink, InterceptError, NullAuditSink,
+};
 use crate::native::server::ServerImpl;
 
 use super::connection::serve_connection;
@@ -63,6 +65,9 @@ pub struct TcpFramedListener {
     active_per_peer: Arc<DashMap<String, AtomicU32>>,
     per_peer_cap: u32,
     next_connection_id: Arc<AtomicU64>,
+    /// Where a refused certificate is recorded (I-NG7's rejection half).
+    /// The runtime passes the gRPC interceptor's cluster-audit sink.
+    audit: Arc<dyn AuditSink>,
 }
 
 impl TcpFramedListener {
@@ -87,7 +92,16 @@ impl TcpFramedListener {
             active_per_peer: Arc::new(DashMap::new()),
             per_peer_cap: NATIVE_TCP_FRAMED_PER_PEER_MAX,
             next_connection_id: Arc::new(AtomicU64::new(1)),
+            audit: Arc::new(NullAuditSink),
         }
+    }
+
+    /// Record refused certificates in `audit`, as the gRPC interceptor
+    /// does. Without it a refusal is only logged.
+    #[must_use]
+    pub fn with_audit_sink(mut self, audit: Arc<dyn AuditSink>) -> Self {
+        self.audit = audit;
+        self
     }
 
     /// Override the per-peer concurrent-connection cap. Defaults to
@@ -135,6 +149,7 @@ impl TcpFramedListener {
             let cap = self.per_peer_cap;
             let allow_plaintext = self.allow_plaintext;
             let conn_id_counter = Arc::clone(&self.next_connection_id);
+            let audit = Arc::clone(&self.audit);
 
             // Per-peer cap.
             let counter = per_peer
@@ -164,6 +179,7 @@ impl TcpFramedListener {
                     allow_plaintext,
                     server,
                     conn_id,
+                    (audit.as_ref(), &peer_key),
                 )
                 .await;
                 if let Some(c) = per_peer.get(&peer_key) {
@@ -188,6 +204,7 @@ async fn handle_one_connection(
     allow_plaintext: bool,
     server: Arc<ServerImpl>,
     conn_id: ConnectionId,
+    (audit, peer): (&dyn AuditSink, &str),
 ) -> io::Result<()> {
     // TCP_NODELAY: ADR-042 §2.2's per-call write splits the frame
     // into a small header (14 bytes) followed by the verb body.
@@ -202,7 +219,9 @@ async fn handle_one_connection(
     if let Some(acc) = acceptor {
         let tls = acc.accept(tcp_stream).await?;
         // Extract canonical SAN from the validated peer cert.
-        let principal = principal_from_tls(&tls, conn_id)?;
+        let (_, conn) = tls.get_ref();
+        let leaf = conn.peer_certificates().and_then(<[_]>::first);
+        let principal = principal_from_leaf(leaf, conn_id, audit, peer)?;
         match serve_connection(tls, server, principal).await {
             Ok(()) => Ok(()),
             Err(super::connection::ConnectionError::Io(e)) => Err(e),
@@ -228,31 +247,76 @@ async fn handle_one_connection(
     }
 }
 
-fn principal_from_tls(
-    tls: &tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+/// The principal a TLS client's leaf certificate names, or a refusal.
+/// A refusal is recorded in `audit` with the gRPC interceptor's reason tag
+/// and the peer address, then closes the session.
+fn principal_from_leaf(
+    leaf: Option<&rustls::pki_types::CertificateDer<'_>>,
     conn_id: ConnectionId,
+    audit: &dyn AuditSink,
+    peer: &str,
 ) -> io::Result<TcpFramedPrincipal> {
-    let (_, conn) = tls.get_ref();
-    let certs = conn.peer_certificates().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "TCP-framed: client cert required",
-        )
-    })?;
-    let leaf = certs.first().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "TCP-framed: client cert chain empty",
-        )
-    })?;
-    let canonical = extract_canonical_tenant_san(leaf.as_ref())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let canonical = leaf
+        .ok_or(InterceptError::ClientCertMissing)
+        .and_then(|leaf| extract_canonical_tenant_san(leaf.as_ref()))
+        .map_err(|e| {
+            audit.emit_security_failure_at(e.reason_tag(), "tcp-framed", peer);
+            io::Error::new(io::ErrorKind::InvalidData, format!("TCP-framed: {e}"))
+        })?;
     Ok(TcpFramedPrincipal::new(canonical.as_str(), conn_id))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// I-NG7's rejection half: a certificate the framed listener refuses is
+    /// recorded with the same reason tag the gRPC interceptor emits. Before,
+    /// the framed listener closed the session and wrote only a debug log
+    /// (#472 review, pre-existing finding).
+    #[test]
+    fn a_refused_certificate_is_audited_with_the_grpc_reason_tag() {
+        #[derive(Default)]
+        struct Collect(parking_lot::Mutex<Vec<(String, Option<String>)>>);
+        impl crate::native::san_interceptor::AuditSink for Collect {
+            fn emit_security_failure(&self, reason: &str, peer: Option<&str>) {
+                self.0
+                    .lock()
+                    .push((reason.to_owned(), peer.map(str::to_owned)));
+            }
+            fn emit_security_failure_at(&self, reason: &str, listener: &str, peer: &str) {
+                self.0
+                    .lock()
+                    .push((reason.to_owned(), Some(format!("{listener} {peer}"))));
+            }
+        }
+        let sink = Collect::default();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
+        params.subject_alt_names = vec![rcgen::SanType::URI(
+            "spiffe://kiseki/tenant/dev".try_into().unwrap(),
+        )];
+        let der = params.self_signed(&key).unwrap().der().to_vec();
+        let leaf = rustls::pki_types::CertificateDer::from(der);
+
+        let err = principal_from_leaf(Some(&leaf), ConnectionId(7), &sink, "10.0.0.9")
+            .expect_err("a dev tenant on TLS is refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(principal_from_leaf(None, ConnectionId(8), &sink, "10.0.0.9").is_err());
+        assert_eq!(
+            *sink.0.lock(),
+            vec![
+                (
+                    "NOT_A_TENANT_IDENTITY".to_owned(),
+                    Some("tcp-framed 10.0.0.9".to_owned())
+                ),
+                (
+                    "CLIENT_CERT_MISSING".to_owned(),
+                    Some("tcp-framed 10.0.0.9".to_owned())
+                ),
+            ]
+        );
+    }
     use crate::mem_gateway::InMemoryGateway;
     use crate::native::signing_keys::SigningKeys;
     use kiseki_chunk::ChunkStore;
