@@ -467,7 +467,7 @@ mid-file renumbers every later body and forces ~8 edits per later proof.
 |---|---|---|---|
 | **19a** append `inode_successor_exists` — **done 2026-12-20** | `inplace_native_gateway_kernel` | `~25 LOC Rust + ~170 LOC Lean` | ×1 |
 | **19b** append `pnfs_fh_valid_on_ds_legacy_stripe` — **done 2026-12-20** | `inplace_pnfs_security_kernel` | `~70 LOC Rust + ~160 LOC Lean` | ×1 |
-| **19c** kernel rustdoc truth pass | `inplace_client_ffi_kernel`, `inplace_block_extent_kernel` | `~10 LOC`, doc only | ×2 |
+| **19c** kernel rustdoc truth pass — **done 2026-12-20** | `inplace_client_ffi_kernel`, `inplace_block_extent_kernel` | `~10 LOC`, doc only | ×2 |
 | **19d** append `audit_consumer_is_registered` | `inplace_audit_policy_kernel` | `~15 LOC Rust + ~160 LOC Lean` | ×1 |
 
 ### 19a — S2 / I-NG22, the item that reconciles decisions 1 and 2
@@ -9987,3 +9987,45 @@ check passed.
       crates, not four (keymanager, log and transport too; transport
       depends on it unconditionally). In release the old panic was a
       process abort, since `panic = "abort"`.
+- **Phase 19c, done 2026-12-20 (branch `parity/kernel-doc-truth`).** Doc
+  only. No lemma, so the lemma gate does not move. Units 5
+  (`inplace_block_extent_kernel`) and 8 (`inplace_client_ffi_kernel`)
+  regenerate their receipts because the sources changed.
+  - N16: `kiseki_ffi_check_slice_ptr`'s `# Safety` now states
+    `FfiSliceSafetyPre`'s in-bounds condition.
+  - `extent_end_saturating` no longer claims the receipt covers
+    `overflow-checks = true`. It now credits the guard.
+  - **A correction found while doing it:** the 2026-12-11 audit said
+    release "matches" the receipts. It does not. Every profile, release
+    included, has built with `overflow-checks = true` since the first
+    commit. Every receipt records `"overflow_checks": false`.
+    - `docs/architecture/formal-verification.md` claimed the proofs
+      exclude "integer overflow traps". It now says they do not, and that
+      shipped freedom from overflow traps rests on the hand audit.
+  - **Owed, D37 (architect): capture the receipts with
+    `overflow_checks: true`?** Doing so adds overflow `Assert` terminators
+    to every unit's MIR, so all 24 proofs must discharge them. That is a
+    campaign on the scale of Phase 19, not a doc pass. Until it is decided,
+    "proven" means proven for the wrapping-arithmetic MIR.
+
+- **Owner answers on D32 (2026-12-20), partial:**
+  - **D32c, decided: yes.** Audit query results show the origin node.
+    `AuditEvent` gains an `origin_node` field, set by the leader from the
+    authenticated SAN (`#[serde(default)]`, so old records decode).
+    Still open: whether tenant exports carry it, or only cluster-admin
+    views.
+  - **D32a, reopened as a question:** the owner asked whether the
+    identity should be the node's FQDN (as `hostnamectl` reports it)
+    instead of `node-<raft_id>`. Not decided.
+  - **D32b, clarified, not decided:** a token bucket has two numbers, a
+    sustained rate and a burst. The 2c design never said where the bucket
+    sits.
+  - **Transport, reopened:** the owner recalled routing audit sync over
+    the control/management plane rather than the data plane. ADR-025's
+    `SubmitControlCommand` (2026-12-15 amendment; fabric certificates
+    only; reused by D28e for hold forwarding) is that path. The 2c
+    architect pass chose an aux RPC on the ADR-041 Raft listener instead.
+    Reopened for the owner.
+  - **D29d (c), owner context:** per-tenant audit groups exist so the
+    tenant control plane can see its tenant's audit. The owner asked
+    whether filtering could do this instead. Not decided.
