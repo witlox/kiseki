@@ -3110,6 +3110,8 @@ pub async fn run_main(
     let audit_for_spawn = Arc::clone(&audit_for_ui);
     let key_store_for_spawn: Arc<dyn kiseki_keymanager::KeyManagerOps> = Arc::clone(&key_store);
     let master_key_ready_for_health = Arc::clone(&master_key_ready);
+    // Phase 18g: kept for the native server, built after `metrics` moves.
+    let native_stream_cap_rejected = metrics.native_stream_cap_rejected_total.clone();
     tokio::spawn(async move {
         if let Err(e) = crate::metrics::run_metrics_server(
             metrics_addr,
@@ -4067,7 +4069,8 @@ pub async fn run_main(
         )
         .with_proxy_client(std::sync::Arc::clone(&proxy_client_for_native))
         // I-NG23: lease grants and releases are recorded.
-        .with_audit(Arc::clone(&audit_for_ui)),
+        .with_audit(Arc::clone(&audit_for_ui))
+        .with_stream_cap_rejected_counter(native_stream_cap_rejected),
     );
     native_server.set_proxy_fallback_enabled(proxy_fallback_enabled);
     // ADR-042 §16.1 phase 6 / I-NG14: this node's replicated drain puts

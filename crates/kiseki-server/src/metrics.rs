@@ -86,6 +86,8 @@ pub struct KisekiMetrics {
     /// operator alarm declared in ADR-042 §4 §"Consequences" (stale
     /// client topology cache or unstable leadership).
     pub native_proxy_forwards_total: IntCounterVec,
+    /// Phase 18g — native streams refused at the per-tenant cap (I-NG11).
+    pub native_stream_cap_rejected_total: prometheus::IntCounter,
 
     // --- Pool ---
     /// Pool capacity bytes (total).
@@ -421,6 +423,15 @@ impl KisekiMetrics {
         .expect("metric");
         registry
             .register(Box::new(native_proxy_forwards_total.clone()))
+            .expect("register");
+
+        let native_stream_cap_rejected_total = prometheus::IntCounter::new(
+            "kiseki_native_stream_cap_rejected_total",
+            "I-NG11 — native streaming writes refused at the per-tenant concurrent-stream cap",
+        )
+        .expect("metric");
+        registry
+            .register(Box::new(native_stream_cap_rejected_total.clone()))
             .expect("register");
 
         let pool_capacity_total = IntGaugeVec::new(
@@ -768,6 +779,7 @@ impl KisekiMetrics {
             gateway_workflow_ref_writes_total,
             stale_leader_redirects_total,
             native_proxy_forwards_total,
+            native_stream_cap_rejected_total,
             pool_capacity_total,
             pool_capacity_used,
             pool_device_capacity_bytes,
