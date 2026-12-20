@@ -90,8 +90,10 @@ def SatisfiesING22NextInode (last next : Nat) : Prop :=
 def SatisfiesING22SuccessorExists (last : Nat) (ok : Bool) : Prop :=
   ok = true ↔ last < u64Max
 
-/-- `I-NG22`: an allocation admitted by the guard never takes the wrap
-branch, so the inode it hands out is `last + 1` and is fresh. -/
+/-- `I-NG22`: a counter step admitted by the guard never takes the wrap
+branch: the new counter value is `last + 1`, strictly above `last`. This
+composes two predicates; it does not by itself prove the caller's
+inode table holds no key at or above the counter. -/
 theorem successor_guard_excludes_wrap {last next : Nat}
     (hG : SatisfiesING22SuccessorExists last true)
     (hN : SatisfiesING22NextInode last next) : next = last + 1 ∧ last < next :=

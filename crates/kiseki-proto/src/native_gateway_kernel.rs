@@ -185,11 +185,12 @@ pub const fn cxi_pre_decode_dos_admitted(
         && verify_queue_depth < verify_queue_cap
 }
 
-/// `I-NG22`: whether an inode counter at `last_allocated_inode` has a
-/// successor (`last < u64::MAX`). Callers check this before
-/// [`next_monotonic_inode`] and refuse the allocation when it is `false`,
-/// so that function's `0`-on-exhaustion branch is never taken and no
-/// inode number is reused (Phase 19a).
+/// `I-NG22`: whether stepping a counter at `last_allocated_inode` with
+/// [`next_monotonic_inode`] avoids its `0`-on-exhaustion branch
+/// (`last < u64::MAX`). The FUSE client passes its *next* inode (not yet
+/// handed out), hands that inode out, and steps the counter; it refuses
+/// the allocation when this is `false`, so `u64::MAX` is never handed out
+/// and the counter never wraps (Phase 19a).
 #[must_use]
 pub const fn inode_successor_exists(last_allocated_inode: u64) -> bool {
     last_allocated_inode < u64::MAX
