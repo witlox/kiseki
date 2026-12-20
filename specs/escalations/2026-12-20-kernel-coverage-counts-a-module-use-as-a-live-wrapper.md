@@ -37,7 +37,8 @@ drop should be reported rather than hidden.
 
 ## Resolution (2026-12-20)
 
-`referencing_fns` no longer records `<module>` for a module-level `use`.
+`referencing_fns` no longer records `<module>` for a module-level `use`
+(generalised to every `use` by the review follow-ups below).
 - Callers under the kernel's own name were already found by the scan.
 - An `as` alias is chased to its callers: in the same file for a private
   `use`, anywhere for a `pub use`.
@@ -69,5 +70,39 @@ job of the same name. Both fixes were observed failing it first: 4/7 before
 the `use` fix, then 7/9 before the `pub(crate)` fix.
 
 **Not fixed:** name collisions remain a heuristic weakness. For example,
-`selector.rs::plan` is counted as a caller of `drain_driver::plan`. Depth 2
+`selector.rs::plan` is counted as a caller of `drain_driver::plan`. Worse,
+`spawn` and `handle` match every tokio `.spawn(` and every `handle(` in the
+workspace. So the gate reaches "live" for `can_promote_caught_up_learner`
+and `fabric_binding_admitted` through collisions, although by the code
+(`runtime.rs` calls `drain_driver::spawn`) the first really is live. Depth 2
 stays a lower bound on wrongness, not proof of liveness.
+
+### Review follow-ups (2026-12-20, same branch)
+
+The adversary review said merge with follow-ups. Its F1 showed that the
+first fix only held for a `use` before a file's first `fn`: `build_index`
+never resets the enclosing function, so a later `use` was still credited to
+the preceding one. The records overstated the fix. No instance existed in
+the tree, and the review re-ran classification with every `use` skipped,
+with zero verdict changes. Now:
+- **F1:** a `use` statement is never a caller, wherever it stands,
+  including every line of a multi-line `use`.
+- **F2:** an alias is chased wherever its `use` stands, including on a
+  continuation line.
+- **F3:** alias chasing carries a visited set. A self-alias or an alias
+  cycle used to raise RecursionError.
+- **F4:** alias scope follows visibility: private stays in its file,
+  `pub(...)` in its crate, `pub` reaches the repository. `pub(crate) use`
+  had been chased repo-wide.
+- **F5:** the self-test has 16 verdicts, up from 9, and nine gate mutants
+  are killed:
+  - the `use`-is-caller, alias-chase and `ANY_FN` reverts;
+  - same-file scope and global scope;
+  - `use` skipped only before the first fn;
+  - crate scope made global;
+  - no cycle guard;
+  - multi-line `use` off.
+- Still unpinned: dropping `exclude_file` and `exclude_fn` in the
+  recursive alias call.
+- Workspace verdicts are unchanged by the follow-ups: still 136/155, 9
+  wrapper-only, 30 test-only.

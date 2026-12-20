@@ -10790,3 +10790,19 @@ check passed.
   - The three kernels newly marked wrapper-only or test-only are rules
     that were credited as shipped. Each is owed a production caller or an
     explicit UNBUILT mark.
+  - **Adversary review of the gate fix: merge with follow-ups.** All fixed
+    on the same branch.
+    - F1: a `use` is now never a caller wherever it stands. The first fix
+      held only before a file's first `fn`, and the records overstated
+      it.
+    - F2: aliases are chased on continuation lines and after the first fn.
+    - F3: the alias cycle guard. A self-alias had crashed the gate.
+    - F4: alias scope follows visibility (file, crate, repository).
+    - F5: the self-test has 9 → 16 verdicts, and nine gate mutants are
+      killed.
+    - Workspace verdicts are unchanged: 136/155, 9 wrapper-only, 30
+      test-only.
+    - Still unpinned: dropping the exclusions in the recursive alias
+      call.
+    - Recorded as a known weakness: `spawn` and `handle` name collisions
+      decide two kernels' depth-2 liveness.

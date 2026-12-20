@@ -125,7 +125,7 @@ Kernel coverage is **136/155** referenced from production (19 orphaned,
 `inode_successor_exists` (Phase 19a) gained callers; then
 `fabric_binding_admitted` was added (D38b S3a), which the gate counts
 live through the S3d handler although nothing mounts that handler until
-step 2d; then the gate stopped counting a module-level `use` as a live
+step 2d; then the gate stopped counting a `use` as a
 caller and started parsing `pub(crate) fn`, which moved
 `can_remove_device_state` to wrapper-only and `shard_code_accepts_writes`
 and `is_consumer_stalled` to test-only) — not an

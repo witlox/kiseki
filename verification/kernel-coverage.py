@@ -248,6 +248,17 @@ def build_index(files: list[Path]) -> tuple[dict, set[str]]:
     return index, roots
 
 
+USE_START = re.compile(r"^\s*(pub(?:\([^)]*\))?\s+)?use\b")
+
+
+def _crate_of(p: Path) -> str:
+    """`crates/<name>` for a source path (the last `crates` segment, so the
+    self-test's fixture crates under `target/` are told apart too)."""
+    parts = p.relative_to(REPO).parts
+    idx = [i for i, part in enumerate(parts) if part == "crates"]
+    return "/".join(parts[: idx[-1] + 2]) if idx else ""
+
+
 def referencing_fns(
     name: str,
     index: dict,
@@ -255,8 +266,9 @@ def referencing_fns(
     exclude_file: Path | None = None,
     exclude_fn: tuple[Path, str] | None = None,
     include_tests: bool = False,
+    _seen: set[str] | None = None,
 ) -> set[str]:
-    """Functions (as 'relpath::fn') that call, import, or name-reference `name`.
+    """Functions (as 'relpath::fn') that call or path-reference `name`.
 
     `exclude_file` drops a whole file (used at depth 1 to ignore the kernel's
     own definitions). `exclude_fn` drops just one function body (used at depth
@@ -264,48 +276,61 @@ def referencing_fns(
     sibling in the SAME file still counts -- before 2026-12-12 the whole file
     was excluded, which wrongly reported live wrappers like
     `pnfs_ds_server.rs::process_ds_op` as having no callers).
+
+    A `use` statement is an import, never a caller, wherever it stands and
+    however many lines it spans (escalation 2026-12-20 and its review: before,
+    a module-level `use` recorded the pseudo-caller `<module>`, always live).
+    Callers under the kernel's own name are found by the scan anyway. An `as`
+    alias is chased to its callers, within the scope its visibility allows: a
+    private `use` its own file, `pub(...)` its crate, `pub` the repository.
+    `_seen` stops alias cycles.
     """
+    seen = set(_seen or ()) | {name}
     call = re.compile(rf"\b{re.escape(name)}\s*\(")
-    use = re.compile(rf"\buse\b.*\b{re.escape(name)}\b")
     alias = re.compile(rf"\b{re.escape(name)}\s+as\s+([A-Za-z_][A-Za-z_0-9]*)")
     path_ref = re.compile(rf"::\s*{re.escape(name)}\b(?!\s*\()")
     out = set()
-    # A module-level `use` is an import, not a caller (escalation
-    # 2026-12-20): before, it recorded the pseudo-caller `<module>`, which
-    # `wrapper_is_live` treated as live whatever called the module's
-    # functions. Now the import records nothing itself. Callers under the
-    # kernel's own name are found by the scan anyway; an `as` alias is
-    # chased to its callers, in the same file for a private `use`, anywhere
-    # for a `pub use` re-export.
-    aliases: list[tuple[Path | None, str]] = []
+    aliases: list[tuple[str, Path, str]] = []
     for p, rows in index.items():
         if exclude_file is not None and p == exclude_file:
             continue
         rel = p.relative_to(REPO).as_posix()
+        in_use: str | None = None  # visibility of the open `use`, if any
         for _lineno, text, encl, is_test in rows:
             if not text:
+                continue
+            m = USE_START.match(text)
+            if m or in_use is not None:
+                vis = in_use if in_use is not None else (m.group(1) or "").strip()
+                in_use = None if ";" in text else vis
+                a = alias.search(text)
+                if a and (include_tests or not is_test):
+                    aliases.append((vis, p, a.group(1)))
                 continue
             if is_test and not include_tests:
                 continue
             if exclude_fn is not None and p == exclude_fn[0] and encl == exclude_fn[1]:
                 continue
-            if encl is None and use.search(text):
-                m = alias.search(text)
-                if m:
-                    scope = None if re.match(r"\s*pub\b", text) else p
-                    aliases.append((scope, m.group(1)))
-                continue
-            if call.search(text) or use.search(text) or path_ref.search(text):
+            if call.search(text) or path_ref.search(text):
                 out.add(f"{rel}::{encl or '<module>'}")
-    for scope, local in aliases:
-        for w in referencing_fns(
+    for vis, p, local in aliases:
+        if local in seen:
+            continue
+        if vis == "pub":
+            scope = index
+        elif vis.startswith("pub("):
+            crate = _crate_of(p)
+            scope = {q: r for q, r in index.items() if _crate_of(q) == crate}
+        else:
+            scope = {p: index[p]}
+        out |= referencing_fns(
             local,
-            {p: r for p, r in index.items() if scope is None or p == scope},
+            scope,
             exclude_file=exclude_file,
             exclude_fn=exclude_fn,
             include_tests=include_tests,
-        ):
-            out.add(w)
+            _seen=seen,
+        )
     return out
 
 
@@ -392,17 +417,31 @@ pub fn rule_alias() -> bool { true }
 pub fn rule_test_caller() -> bool { true }
 pub fn rule_crate_dead() -> bool { true }
 pub fn rule_super_live() -> bool { true }
+pub fn rule_pub_alias() -> bool { true }
+pub fn rule_private_alias() -> bool { true }
+pub fn rule_crate_alias() -> bool { true }
+pub fn rule_late_use() -> bool { true }
+pub fn rule_in_fn() -> bool { true }
+pub fn rule_self_alias() -> bool { true }
+pub fn rule_multiline_alias() -> bool { true }
 """
 
 SELF_TEST_USER = """\
 use crate::k_kernel::{rule_const, rule_dead, rule_live, rule_test_caller, rule_unused_import};
 use crate::k_kernel::rule_alias as aliased;
 use crate::k_kernel::{rule_crate_dead, rule_super_live};
+pub use crate::k_kernel::rule_pub_alias as exported;
+use crate::k_kernel::rule_private_alias as private_alias;
+pub(crate) use crate::k_kernel::rule_crate_alias as crate_alias;
+use crate::k_kernel::rule_self_alias as rule_self_alias;
+use crate::k_kernel::{
+    rule_multiline_alias as multi,
+};
 
 const LIMIT: bool = rule_const();
 
 pub fn live_caller() -> bool {
-    rule_live() && aliased()
+    rule_live() && aliased() && rule_self_alias() && multi()
 }
 
 fn dead_caller() -> bool {
@@ -424,6 +463,18 @@ pub(super) fn super_caller() -> bool {
 fn main() {
     live_caller();
     super_caller();
+    other_live();
+}
+
+use crate::k_kernel::rule_late_use;
+
+fn dead_inner() -> bool {
+    use crate::k_kernel::rule_in_fn;
+    rule_in_fn()
+}
+
+fn never_called() -> bool {
+    rule_late_use()
 }
 
 #[cfg(test)]
@@ -433,6 +484,18 @@ mod tests {
         super::tested_caller();
         crate::k_kernel::rule_test();
     }
+}
+"""
+
+SELF_TEST_OTHER = """\
+pub fn other_live() -> bool {
+    exported() && private_alias()
+}
+"""
+
+SELF_TEST_FAR = """\
+fn main() {
+    crate_alias();
 }
 """
 
@@ -446,6 +509,21 @@ SELF_TEST_EXPECT = {
     "rule_test_caller": "test_only",
     "rule_crate_dead": "dead",
     "rule_super_live": "live",
+    # review F5: a `pub use` alias is chased across files...
+    "rule_pub_alias": "live",
+    # ...a private alias only within its own file (another file's call of
+    # the same name is someone else's function)...
+    "rule_private_alias": "orphan",
+    # ...and a `pub(crate)` alias only within its crate.
+    "rule_crate_alias": "orphan",
+    # review F1: a `use` after the first fn is still an import, not a call
+    # (it follows the live `main`, so crediting it to `main` would show).
+    "rule_late_use": "dead",
+    "rule_in_fn": "dead",
+    # review F3: a self-alias must not recurse forever.
+    "rule_self_alias": "live",
+    # review F2: an alias on a continuation line of a multi-line `use`.
+    "rule_multiline_alias": "live",
 }
 
 
@@ -464,8 +542,12 @@ def self_test() -> int:
     kpath = src / "k_kernel.rs"
     kpath.write_text(SELF_TEST_KERNEL)
     (src / "user.rs").write_text(SELF_TEST_USER)
+    (src / "other.rs").write_text(SELF_TEST_OTHER)
+    far = root / "crates" / "fixture_far" / "src"
+    far.mkdir(parents=True)
+    (far / "far.rs").write_text(SELF_TEST_FAR)
     try:
-        index, roots = build_index(sorted(src.glob("*.rs")))
+        index, roots = build_index(sorted(root.glob("crates/*/src/*.rs")))
         failed = 0
         for fn, want in SELF_TEST_EXPECT.items():
             got, via = classify(fn, kpath, index, roots)
