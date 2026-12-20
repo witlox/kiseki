@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/native/tcp_framed/listener.rs b/crates/kiseki-gateway/src/native/tcp_framed/listener.rs
+--- a/crates/kiseki-gateway/src/native/tcp_framed/listener.rs
++++ b/crates/kiseki-gateway/src/native/tcp_framed/listener.rs
+@@ -260,7 +260,7 @@
+         .ok_or(InterceptError::ClientCertMissing)
+         .and_then(|leaf| extract_canonical_tenant_san(leaf.as_ref()))
+         .map_err(|e| {
+-            audit.emit_security_failure(e.reason_tag(), Some(peer));
++            let _ = (audit, peer); // MUTANT: refusal not audited
+             io::Error::new(io::ErrorKind::InvalidData, format!("TCP-framed: {e}"))
+         })?;
+     Ok(TcpFramedPrincipal::new(canonical.as_str(), conn_id))

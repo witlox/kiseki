@@ -86,7 +86,8 @@ pub enum InterceptError {
 impl InterceptError {
     /// Stable, audit-log-friendly tag. Renaming a variant is a
     /// breaking change for SOC dashboards keyed off this string.
-    fn reason_tag(&self) -> &'static str {
+    #[must_use]
+    pub fn reason_tag(&self) -> &'static str {
         match self {
             Self::TlsInfoMissing => "TLS_INFO_MISSING",
             Self::ClientCertMissing => "CLIENT_CERT_MISSING",
