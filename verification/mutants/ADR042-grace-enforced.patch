@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-gateway/src/native/signing_keys.rs b/crates/kiseki-gateway/src/native/signing_keys.rs
+--- a/crates/kiseki-gateway/src/native/signing_keys.rs
++++ b/crates/kiseki-gateway/src/native/signing_keys.rs
+@@ -132,9 +132,7 @@
+     /// time without anything calling `prune_expired`.
+     fn live<'a>(&self, g: &'a SigningKeysInner, epoch: KeyEpoch) -> Option<&'a EpochKeys> {
+         if let Some(deadline) = g.retired_at.get(&epoch) {
+-            if *deadline <= (self.clock)() {
+-                return None;
+-            }
++            let _ = deadline; // MUTANT (ADR-042 §11.1): grace never ends.
+         }
+         g.keys.get(&epoch)
+     }

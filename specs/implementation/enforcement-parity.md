@@ -9638,3 +9638,32 @@ check passed.
     `specs/escalations/2026-12-20-multipart-upload-ownership-is-not-enforced-across-surfaces.md`,
     with **D35 (architect) owed**: where upload ownership is enforced,
     whether the envelope is encrypted, and who prunes epochs.
+- **ADR-042 §11.1 key-epoch grace enforced (2026-12-20). This is the
+  signed-`upload_id` review's F2.**
+  - `SigningKeys` kept retired epochs in `retired_at`, but nothing
+    outside tests called `prune_expired`. So handle tokens, DEK fetch
+    tickets and upload ids minted under any past epoch verified until
+    restart. ADR-042 says they "fail after grace".
+  - **The fix:**
+    - Every per-epoch lookup goes through `live()`, which refuses a
+      retired epoch once `deadline <= clock()`.
+    - The clock is the wall clock in production and injectable for
+      tests (`with_clock`).
+    - `rotate` drops expired epochs under its write lock, so retired
+      keys do not accumulate.
+  - **Test:** `an_epoch_past_its_grace_is_refused_without_a_prune`.
+    All three key kinds are valid at deadline −1 and refused at the
+    deadline; the current epoch is unaffected. It did not compile
+    before the change.
+  - **Mutants:** `ADR042-grace-enforced.patch` (grace never ends) and
+    `ADR042-grace-boundary.patch` (`<` for `<=`), both killed.
+  - Two existing tests rotated at synthetic `now=1_000` and relied on
+    the missing check. They now inject a clock reading 1_000.
+  - **Not done:**
+    - ADR-042's `Unauthenticated{token_epoch_stale}` after grace. The
+      handle-token path returns its own error, and upload ids return the
+      opaque `PermissionDenied`.
+    - No test pins the prune in `rotate`. It is memory hygiene, not
+      correctness.
+  - The D35 escalation is updated: item 3 is fixed, and the "who prunes"
+    question is settled by the ADR.

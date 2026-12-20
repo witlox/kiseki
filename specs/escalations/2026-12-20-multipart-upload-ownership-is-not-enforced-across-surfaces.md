@@ -1,8 +1,9 @@
 # Multipart upload ownership is enforced only on the native handlers
 
-**Status:** open (architect). The native half is fixed on branch
-`parity/signed-upload-id` (2026-12-20). The S3 half, namespace ownership
-at init and key-epoch grace are not fixed.
+**Status:** open (architect).
+- The native half is fixed (#453, 2026-12-20).
+- Key-epoch grace (item 3) is fixed on branch `parity/signing-grace`.
+- The S3 half and namespace ownership at init are not fixed.
 
 **Found by:** an adversary review of the signed native `upload_id`,
 2026-12-20. The S3 bypass, the cross-namespace init and the unenforced
@@ -39,7 +40,14 @@ grace were each shown by a probe in a scratch copy of the tree.
      encrypts under the namespace owner's keys.
    - This is the same open item as "namespace-to-tenant ownership in
      `ops.write`", recorded in the I-NG19 review.
-3. **Key-epoch grace is never enforced.**
+3. **Key-epoch grace was never enforced. Fixed 2026-12-20, branch
+   `parity/signing-grace`.** Every per-epoch lookup now refuses a
+   retired epoch at its deadline, judged by the wall clock, so no
+   `prune_expired` call is needed. `rotate` prunes under its lock. Test
+   `an_epoch_past_its_grace_is_refused_without_a_prune`; mutants
+   `ADR042-grace-enforced` and `ADR042-grace-boundary`. The error
+   mapping is unchanged: `Unauthenticated{token_epoch_stale}` is still
+   owed. The original finding follows.
    - `SigningKeys::prune_expired` has no production caller. `rotate`
      keeps retired keys, and the per-epoch accessors ignore
      `retired_at`.
@@ -63,4 +71,6 @@ grace were each shown by a probe in a scratch copy of the tree.
 - Whether the native envelope should be encrypted (ADR-042 says
   "opacity"), or whether opacity stops mattering once the gateway
   enforces ownership.
-- Who calls `prune_expired`, and at what cadence.
+- ~~Who calls `prune_expired`, and at what cadence.~~ Settled by
+  ADR-042 §11.1 and built: lookups enforce grace, and nothing needs to
+  prune for correctness.

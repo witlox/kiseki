@@ -211,7 +211,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn rotation_grace_keeps_old_tokens_valid() {
-        let store = keys(1);
+        // Synthetic time: the clock reads 1_000, inside the grace window.
+        let store = keys(1).with_clock(std::sync::Arc::new(|| 1_000));
         let san = "spiffe://kiseki/tenant/org-x";
         let bytes = serialize_signed(&store, &sample_inner(1, san)).unwrap();
         // Rotate to epoch 2; old tokens still verify during grace.
