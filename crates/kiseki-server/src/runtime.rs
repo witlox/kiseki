@@ -4070,6 +4070,12 @@ pub async fn run_main(
         .with_audit(Arc::clone(&audit_for_ui)),
     );
     native_server.set_proxy_fallback_enabled(proxy_fallback_enabled);
+    // ADR-042 §16.1 phase 6 / I-NG14: this node's replicated drain puts
+    // its native lease store into drain mode (and a cancel takes it out).
+    // Before this, nothing called `begin_drain` outside tests.
+    if let Some(hook) = apply_hook_for_registry.as_ref() {
+        hook.attach_lease_drain(Arc::clone(native_server.lease_store()));
+    }
     tracing::info!(
         proxy_fallback = proxy_fallback_enabled,
         registered_peers = proxy_client_for_native.registered_nodes().len(),

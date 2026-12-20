@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-server/src/cluster_control/store.rs b/crates/kiseki-server/src/cluster_control/store.rs
+--- a/crates/kiseki-server/src/cluster_control/store.rs
++++ b/crates/kiseki-server/src/cluster_control/store.rs
+@@ -450,9 +450,7 @@
+ 
+     fn on_node_draining(&self, node_id: NodeId, draining: bool) {
+         self.raft_store.set_node_draining(node_id.0, draining);
+-        if node_id.0 == self.self_node_id {
+-            self.sync_lease_drain(draining);
+-        }
++        let _ = draining; // MUTANT (I-NG14): the drain never reaches the lease store.
+         if draining {
+             if let Some(recall) = self.pnfs_recall.get() {
+                 // A local side effect (cache invalidation), not replicated
