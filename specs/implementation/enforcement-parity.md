@@ -10721,3 +10721,37 @@ check passed.
       answers UNAVAILABLE itself. The e2e rig's shared three-URI
       certificate lets any node pass for any other there; S5 (per-node
       PKI) fixes it.
+- **D38b S3e merged (#467, 2026-12-20).**
+- **D38b S3f built (2026-12-20, branch `parity/retire-aux-auth-s3f`):**
+  the D29a 2c-1 authenticated aux dispatch is retired, per D38c answer 5.
+  - Removed from `kiseki-raft/src/tcp_transport.rs`:
+    - the types `PeerCert` and `AuthenticatedDispatch`;
+    - the `authenticated_aux` registry map;
+    - `register_aux_authenticated` and `unregister_aux_authenticated`;
+    - the per-connection leaf capture at the TLS handshake;
+    - the fall-through to the authenticated dispatcher in
+      `serve_aux_mux_request`, which serves the plain `aux` dispatcher
+      only again.
+  - Nothing outside the file called any of it (checked by grep across
+    `crates/`). Audit forwarding now rides gRPC `ForwardAuditEvent`
+    (S3d, S3e), whose handler reads the certificate from tonic.
+  - **Tests:**
+    - Removed: `an_authenticated_aux_handler_sees_the_callers_certificate`,
+      `two_callers_on_one_listener_keep_their_own_identities`,
+      `a_v2_frame_never_reaches_an_authenticated_handler`,
+      `the_plain_aux_dispatcher_is_consulted_first`, and the `cert_echo`
+      helper.
+    - Added: `the_aux_mux_path_serves_over_mtls`, so the TLS multiplexed
+      aux path keeps a test (two client identities, one listener).
+    - `kiseki-raft`: 97/97 pass.
+  - **Mutants:**
+    - `D29a-2c1-peer-cert` and `-chain-end` are deleted with the code
+      they mutated.
+    - New: `D38b-S3f-mux-serves-aux` (the mux path ignores the aux
+      dispatcher), killed by 5 tests.
+    - No other patch went stale.
+  - **Not a test-first change:** a removal has no failing test. The
+    witness is that nothing outside the file referenced the symbols, and
+    that the surviving paths keep their tests.
+  - **D39 is still unanswered.** Recommendations were restated to the
+    owner on 2026-12-20 and are not recorded as decisions.
