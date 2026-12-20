@@ -97,6 +97,9 @@ pub struct StorageAdminGrpc {
     /// group locally on apply. `None` falls back to the legacy
     /// direct-`LogOps` path (single-node only).
     cluster_control: Option<Arc<crate::cluster_control::OpenRaftControlStore>>,
+    /// The leader side of audit forwarding (D38b S3d). `None` until the
+    /// replicated audit group runs on this node (step 2d).
+    audit_forward: Option<Arc<crate::audit_forward::AuditForwardHandler>>,
     /// Concrete `RaftShardStore` handle for `initialize_shard`
     /// after a control-plane `RecordSplit` commits. Required when
     /// `cluster_control` is wired — the trait `LogOps` doesn't
@@ -168,6 +171,7 @@ impl StorageAdminGrpc {
             pool_mutations: None,
             log_store: None,
             cluster_control: None,
+            audit_forward: None,
             raft_store: None,
             bootstrap_namespace: uuid::Uuid::nil().to_string(),
             admin_peers: Vec::new(),
@@ -434,6 +438,17 @@ impl StorageAdminGrpc {
     #[must_use]
     pub fn with_peer_tls(mut self, tls: tonic::transport::ClientTlsConfig) -> Self {
         self.peer_tls = Some(tls);
+        self
+    }
+
+    /// Builder: serve `ForwardAuditEvent` through `handler` (D38b S3d).
+    #[must_use]
+    #[allow(dead_code)] // First production caller: step 2d.
+    pub fn with_audit_forward(
+        mut self,
+        handler: Arc<crate::audit_forward::AuditForwardHandler>,
+    ) -> Self {
+        self.audit_forward = Some(handler);
         self
     }
 
@@ -1848,6 +1863,25 @@ impl StorageAdminService for StorageAdminGrpc {
         .await
     }
 
+    async fn forward_audit_event(
+        &self,
+        req: Request<pb::ForwardAuditEventRequest>,
+    ) -> Result<Response<pb::ForwardAuditEventResponse>, Status> {
+        self.with_obs("StorageAdminService.ForwardAuditEvent", || async move {
+            let handler = self.audit_forward.as_ref().ok_or_else(|| {
+                Status::failed_precondition("ForwardAuditEvent: no audit group on this node")
+            })?;
+            // mTLS is required: unlike `admit_fabric_caller`, a plaintext
+            // connection passes no certificate, and the handler refuses it.
+            let leaf = peer_leaf(&req);
+            let resp = handler
+                .handle(leaf.as_deref(), req.into_inner(), std::time::Instant::now())
+                .await?;
+            Ok(Response::new(resp))
+        })
+        .await
+    }
+
     async fn set_shard_maintenance(
         &self,
         req: Request<pb::SetShardMaintenanceRequest>,
@@ -2321,6 +2355,15 @@ const MERGE_COPY_AND_RETIRE_WIRED: bool = false;
 /// Admission for node-to-node admin RPCs (`SubmitControlCommand`): under
 /// TLS the caller must present a fabric node certificate. A plaintext
 /// server (no TLS connect info) has the posture of every other admin RPC.
+/// The caller's leaf certificate, or `None` on a plaintext connection or
+/// without a client certificate.
+fn peer_leaf<T>(req: &Request<T>) -> Option<Vec<u8>> {
+    req.extensions()
+        .get::<tonic::transport::server::TlsConnectInfo<tonic::transport::server::TcpConnectInfo>>()
+        .and_then(tonic::transport::server::TlsConnectInfo::peer_certs)
+        .and_then(|certs| certs.first().map(|c| c.as_ref().to_vec()))
+}
+
 fn admit_fabric_caller<T>(req: &Request<T>) -> Result<(), Status> {
     let Some(info) = req
         .extensions()
@@ -2581,6 +2624,9 @@ pub fn role_may_call(role: kiseki_transport::roles::AdminRole, rpc: &str) -> boo
 /// The internal node-to-node RPC (ADR-025, 2026-12-15 amendment).
 pub const SUBMIT_CONTROL_COMMAND: &str = "SubmitControlCommand";
 
+/// The internal audit forward (ADR-025, 2026-12-20 amendment; D38b S3d).
+pub const FORWARD_AUDIT_EVENT: &str = "ForwardAuditEvent";
+
 /// ADR-025 §"Authorization model" and §H5 (D29f): who may call `rpc`.
 /// Returns the identity to record.
 ///
@@ -2596,14 +2642,13 @@ pub fn authorize(leaf: Option<&[u8]>, rpc: &str) -> Result<String, Status> {
     // fabric node certificates only, and no operator role. Before
     // 2026-12-19 this guard admitted admin OUs for it and refused nodes,
     // so forwarding to a leader could not work under TLS.
-    if rpc == SUBMIT_CONTROL_COMMAND {
+    if rpc == SUBMIT_CONTROL_COMMAND || rpc == FORWARD_AUDIT_EVENT {
         return kiseki_chunk_cluster::verify_fabric_san(leaf)
             .map(|node| format!("fabric node {node}"))
             .map_err(|_| {
-                Status::permission_denied(
-                    "StorageAdminService: SubmitControlCommand admits fabric node \
-                     certificates only",
-                )
+                Status::permission_denied(format!(
+                    "StorageAdminService: {rpc} admits fabric node certificates only"
+                ))
             });
     }
     let (role, id) = kiseki_transport::roles::admin_role(leaf).ok_or_else(|| {
@@ -5120,6 +5165,65 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
     }
 
+    /// D38b S3d: without a handler the node says it has no audit group;
+    /// with one, a plaintext caller (no certificate) is refused, never
+    /// admitted as the posture of `admit_fabric_caller` would.
+    #[tokio::test]
+    async fn forward_audit_event_needs_a_handler_and_a_client_certificate() {
+        struct NoSink;
+        #[async_trait::async_trait]
+        impl crate::audit_forward::AuditForwardSink for NoSink {
+            async fn current_leader(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn voters(&self) -> Vec<(u64, String)> {
+                vec![(1, "n1.example.org:9100".into())]
+            }
+            async fn append_from(
+                &self,
+                _: crate::audit_forward::ForwardOrigin,
+                _: u64,
+                _: kiseki_audit::event::AuditEvent,
+            ) -> Result<crate::audit_forward::Appended, crate::audit_forward::SinkError>
+            {
+                Ok(crate::audit_forward::Appended::Applied)
+            }
+        }
+        let req = || Request::new(pb::ForwardAuditEventRequest::default());
+        let (grpc, _shard) = fixture_with_log();
+        let err = grpc.forward_audit_event(req()).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+        let grpc = grpc.with_audit_forward(Arc::new(
+            crate::audit_forward::AuditForwardHandler::new(Arc::new(NoSink), 1, true),
+        ));
+        let err = grpc.forward_audit_event(req()).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+    }
+
+    /// ADR-025, 2026-12-20 amendment: the guard admits fabric node
+    /// certificates for `ForwardAuditEvent`, and no operator role.
+    #[test]
+    fn forward_audit_event_guard_admits_fabric_nodes_only() {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.subject_alt_names = vec![rcgen::SanType::URI(
+            rcgen::string::Ia5String::try_from("spiffe://cluster/fabric/n2.example.org").unwrap(),
+        )];
+        let key = rcgen::KeyPair::generate().unwrap();
+        let node = params.self_signed(&key).unwrap().der().to_vec();
+        assert!(authorize(Some(&node), FORWARD_AUDIT_EVENT).is_ok());
+        for role in ["admin", "sre-on-call", "sre-incident-response"] {
+            let cert = role_cert("ops-alice", role);
+            assert_eq!(
+                authorize(Some(&cert), FORWARD_AUDIT_EVENT)
+                    .unwrap_err()
+                    .code(),
+                Code::PermissionDenied,
+                "{role}"
+            );
+        }
+        assert!(proto_rpcs().iter().any(|r| r == FORWARD_AUDIT_EVENT));
+    }
+
     #[tokio::test]
     async fn merge_shards_is_refused_until_copy_and_retire_are_wired() {
         // GH #338 (owner, 2026-12-15): MergeShards used to report success
@@ -5294,9 +5398,10 @@ mod tests {
     /// Mechanical guard: `storage_admin.proto` must declare exactly
     /// 27 rpcs. ADR-025 §"Admin API surface" lists 25; ADR-034
     /// adds `MergeShards`; the split escalation (2026-12-15, option 1)
-    /// adds the internal, node-to-node `SubmitControlCommand`.
+    /// adds the internal, node-to-node `SubmitControlCommand`; D38b S3d
+    /// adds the internal `ForwardAuditEvent` (28).
     #[test]
-    fn proto_declares_exactly_27_rpcs() {
+    fn proto_declares_exactly_28_rpcs() {
         let proto_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent() // crates/
             .unwrap()
@@ -5310,8 +5415,8 @@ mod tests {
             .filter(|line| line.starts_with("rpc "))
             .count();
         assert_eq!(
-            rpc_count, 27,
-            "storage_admin.proto must declare exactly 27 rpcs; found {rpc_count}",
+            rpc_count, 28,
+            "storage_admin.proto must declare exactly 28 rpcs; found {rpc_count}",
         );
     }
 

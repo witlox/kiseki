@@ -10513,3 +10513,53 @@ check passed.
     - F5: the counting-only scope of the proof, recorded above.
     - F6, pre-existing: the README's per-unit "(N fns)" figures sum to
       160 against the 163 headline. Not chased here.
+- **D38b S3d built (2026-12-20, branch `parity/audit-forward-s3d`):** the
+  leader side of audit forwarding. Nothing mounts it in production until
+  step 2d.
+  - **Proto:**
+    - `StorageAdminService.ForwardAuditEvent`;
+    - a closed `ForwardedAuditEventType` with 19 values, one per
+      `AuditEventType`;
+    - the request carries `origin_seq`, type, tenant (empty or 16 bytes),
+      actor, description and a `DeltaTimestamp`, and **no origin**;
+    - the response carries `applied`, which is false for a duplicate.
+    - `storage_admin.proto` now imports `common.proto`.
+    - The ADR-025 amendment (2026-12-20) takes the surface to 28 RPCs.
+  - **Guard:** `authorize` admits fabric certificates only for
+    `FORWARD_AUDIT_EVENT`, as it does for `SubmitControlCommand`.
+  - **Handler:** `kiseki-server/src/audit_forward.rs`,
+    `AuditForwardHandler::handle`, steps 1–7 of the S3 design:
+    - mTLS required;
+    - `unique_cluster_role_id`;
+    - `bind_fabric_identity` against the sink's current voters, with the
+      profile's IP rule;
+    - leader-only, never proxying;
+    - field validation (actor ≤ 256 B, description ≤ 4096 B, a complete
+      timestamp, clock quality not UNSPECIFIED);
+    - a per-origin token bucket (D32b constants, 1000/s and burst 2000;
+      buckets exist only for bound voters);
+    - `append_from` with the bound origin `{raft_id, fabric_id}`. The HLC
+      node id is overwritten with the bound origin.
+  - The store is behind the `AuditForwardSink` trait. Its replicated
+    implementation is S3c. `ForwardOrigin` carries both the Raft id and
+    the fabric id, so D39e stays open.
+  - The service method refuses with FAILED_PRECONDITION when no handler is
+    mounted. Otherwise it passes the TLS leaf, or `None` on plaintext,
+    which the handler refuses.
+  - **Tests:** nine in `audit_forward`, plus
+    `forward_audit_event_needs_a_handler_and_a_client_certificate` and
+    `forward_audit_event_guard_admits_fabric_nodes_only`. The seven handler
+    tests failed first against a stub. The enum and bucket helpers were
+    written with their tests and rely on mutants instead.
+  - **Mutants, all killed:** `D38b-S3d-handler-unique`, `-origin-from-san`,
+    `-leader-only`, `-closed-enum`, `-rate-limit`, `-burst-cap`,
+    `-tenant-len`, `-duplicate-reported`, `-hlc-origin`,
+    `-bind-before-limit`, `-guard-fabric-only`.
+    - `-plaintext-refused` (an empty leaf instead of `None`) is
+      equivalent: empty bytes never parse as a certificate, so the patch
+      was dropped.
+  - **Not done here (owed):**
+    - the token-bucket kernel the architect suggested for unit 17. The
+      bucket is tested Rust;
+    - the `RefusingAudit`-style wiring into the runtime (2d);
+    - the client (S3e).

@@ -17,6 +17,7 @@ static ALLOC: dhat::Alloc = dhat::Alloc;
 
 pub(crate) mod admin;
 pub(crate) mod admin_grpc;
+pub(crate) mod audit_forward;
 pub(crate) mod backup;
 pub(crate) mod cli;
 pub(crate) mod cluster_control;

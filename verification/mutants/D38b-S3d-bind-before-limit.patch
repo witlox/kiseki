@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -292,7 +292,7 @@
+             &self.sink.voters(),
+             self.production,
+         )
+-        .map_err(|e| denied(e.to_string()))?;
++        .unwrap_or_else(|_| { let _ = self.limiter.admit(u64::MAX, now); 0 }); // MUTANT: unbound callers get through and touch the limiter
+         // 4: the leader appends; anyone else refuses, and never proxies.
+         if self.sink.current_leader().await != Some(self.self_id) {
+             return Err(Status::unavailable(

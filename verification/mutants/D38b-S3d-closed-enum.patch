@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -176,7 +176,7 @@
+     use pb::ForwardedAuditEventType as W;
+     use AuditEventType as A;
+     Some(match W::try_from(raw).ok()? {
+-        W::Unspecified => return None,
++        W::Unspecified => A::AdminAction, // MUTANT
+         W::KeyGeneration => A::KeyGeneration,
+         W::KeyRotation => A::KeyRotation,
+         W::KeyDestruction => A::KeyDestruction,

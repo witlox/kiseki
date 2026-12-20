@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2642,7 +2642,7 @@
+     // fabric node certificates only, and no operator role. Before
+     // 2026-12-19 this guard admitted admin OUs for it and refused nodes,
+     // so forwarding to a leader could not work under TLS.
+-    if rpc == SUBMIT_CONTROL_COMMAND || rpc == FORWARD_AUDIT_EVENT {
++    if rpc == SUBMIT_CONTROL_COMMAND { // MUTANT: ForwardAuditEvent falls to the role tables.
+         return kiseki_chunk_cluster::verify_fabric_san(leaf)
+             .map(|node| format!("fabric node {node}"))
+             .map_err(|_| {
