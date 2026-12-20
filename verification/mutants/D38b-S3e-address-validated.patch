@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -1425,7 +1425,7 @@
+         // A malformed address is a configuration error now, not 15 s of
+         // retries per event later (review F5).
+         for (id, addr) in &peers {
+-            peer_server_name(addr).map_err(|e| format!("peer {id}: {e}"))?;
++            let _ = (id, addr); // MUTANT: no validation at construction.
+         }
+         Ok(Self {
+             peers: peers.into_iter().collect(),

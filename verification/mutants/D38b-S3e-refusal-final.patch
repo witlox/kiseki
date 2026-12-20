@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -951,7 +951,7 @@
+                         }) {
+                         Ok(r) if r.applied => return Ok(Appended::Applied),
+                         Ok(_) => return Ok(Appended::Duplicate),
+-                        Err(status) if retryable(status.code()) => {
++                        Err(status) if true || retryable(status.code()) => { // MUTANT
+                             last = format!("leader {leader}: {}", status.message());
+                         }
+                         Err(status) => {

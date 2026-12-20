@@ -2496,6 +2496,7 @@ dependencies = [
  "fjall",
  "futures",
  "hyper",
+ "hyper-util",
  "kiseki-advisory",
  "kiseki-audit",
  "kiseki-backup",

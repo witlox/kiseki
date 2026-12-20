@@ -90,6 +90,10 @@ postcard = { workspace = true }
 fjall = "3.1"
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
+# The audit forwarder's connector, which requires the server's fabric role
+# (D38b S3e-2), as the keyserver client does.
+tower = { version = "0.5", features = ["util"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
 tonic = { workspace = true }
@@ -107,9 +111,5 @@ dhat = { version = "0.3", optional = true }
 [dev-dependencies]
 kiseki-audit = { workspace = true, features = ["testing"] }
 tempfile = "3"
-# Drives axum routers through `oneshot` in middleware tests without
-# binding a real TCP socket. Axum re-exports tower internally; the
-# explicit dev-dep is just so `use tower::ServiceExt` resolves.
-tower = { version = "0.5", features = ["util"] }
 # Builds client certificates for the ControlService role test (ADR-025).
 rcgen = "0.14"

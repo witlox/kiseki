@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -852,7 +852,7 @@
+             | C::ResourceExhausted
+             | C::DeadlineExceeded
+             | C::Aborted
+-            | C::Unknown
++            // MUTANT: UNKNOWN final.
+             | C::Cancelled
+             | C::Internal
+     )

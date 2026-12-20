@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -935,7 +935,7 @@
+                             Err(SinkError::Unavailable("local append timed out".into()))
+                         }) {
+                         Ok(appended) => return Ok(appended),
+-                        Err(SinkError::NotLeader) => last = "leadership moved".into(),
++                        Err(SinkError::NotLeader) => return Err(ForwardFailure::Unavailable("moved".into())), // MUTANT
+                         Err(SinkError::Unavailable(why)) => last = why,
+                     }
+                 }

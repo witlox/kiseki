@@ -10597,3 +10597,127 @@ check passed.
         up to 15,000 + 2,000(k + 1) records over k elections. That exceeds
         the planned `ORIGIN_WINDOW = 32768` at k ≥ 8. S3c must state this
         bound or size for it.
+- **D38b S3e-1 built (2026-12-20, branch `parity/audit-forward-s3e`):** the
+  follower side's retry policy. `AuditForwarder::commit` is in
+  `kiseki-server/src/audit_forward.rs`.
+  - **One `OriginSequence` value per event,** taken before the first
+    attempt and the same on every retry, so a retry of an applied event is
+    a duplicate, never a second record.
+  - **Where the event goes:**
+    - leader is this node: a local `append_from` with this node's origin;
+    - leader is another node: `ForwardTransport::forward`, with each
+      attempt bounded by `min(attempt_timeout, remaining)`;
+    - no leader: wait, then re-read.
+  - **Retry classes:** retry on UNAVAILABLE, RESOURCE_EXHAUSTED,
+    DEADLINE_EXCEEDED, ABORTED, UNKNOWN and CANCELLED; any other code is a
+    final `Refused`.
+  - **The review's F4 is settled here:** a retry refused as
+    RESOURCE_EXHAUSTED backs off and retries within the deadline. The
+    leader does not check for a duplicate before charging.
+  - `applied = false` counts as a commit (`Appended::Duplicate`).
+  - **At the deadline (15 s by default): `ForwardFailure::Unavailable`,**
+    which maps to `AuditError::Unavailable`, so the audited action fails
+    (I-A1). The `AuditOps` coupling lands in 2d.
+  - **Tests:** seven in `forwarder_tests`; six failed first against a
+    stub.
+  - **Mutants, all killed:** `D38b-S3e-same-origin-key`, `-deadline-fails`,
+    `-refusal-final`, `-duplicate-is-commit`, `-local-origin`,
+    `-attempt-bounded`, `-exhausted-retried`, `-not-leader-retried`,
+    `-tenant-bytes`.
+  - **Known gap:** the leader's own local appends bypass the handler's
+    limiter, so D32b's "per origin, the leader included" is not enforced
+    for the leader. That matters for the S3c `ORIGIN_WINDOW` bound.
+- **D38b S3e-2 built (2026-12-20, same branch):** `GrpcForwardTransport`,
+  the production `ForwardTransport`.
+  - It sends `ForwardAuditEvent` to the leader's management address, taken
+    from `config::admin_forward_peers` and keyed by Raft id.
+  - It uses a connector built from `client_config_requiring_server_role`
+    with `ROLE_FABRIC`, the same pattern as the keyserver client. A server
+    whose certificate lacks the fabric role fails the handshake, so it can
+    never acknowledge a record. `open_admin_channel` checks only the host
+    name, so it is not used here.
+  - There is one lazy channel per leader, and each request carries the
+    attempt timeout.
+  - `tower` (moved from dev-dependencies) and `hyper-util` become runtime
+    dependencies of `kiseki-server`. Both are already in the lockfile
+    through `kiseki-keymanager`.
+  - **Tests, over a real mTLS listener** (`grpc_tls::incoming`, as
+    production uses):
+    - `a_follower_forwards_over_mtls_and_is_bound_to_its_voter`: the
+      leader binds the follower's `n3.example.org` to voter 3, a retry is a
+      duplicate, and an unknown voter is UNAVAILABLE;
+    - `a_server_without_the_fabric_role_cannot_acknowledge`: a
+      tenant-certificate server at the leader's address is refused at the
+      handshake, as a retryable error, and its sink stays empty.
+    - Both passed when first run. They were not written failing first;
+      mutants `D38b-S3e-server-role` (a hostname-only connector) and
+      `-leader-address` (any peer's address) show they detect the
+      property. Both are killed.
+  - **Not covered:** the attempt timeout reaching the wire
+    (`set_timeout`), and channel eviction after a failure (a lazy channel
+    reconnects by itself). There is no 3-node test yet: it needs the
+    audit group in the runtime (2d) and distinct loopback identities (S3a
+    review F1).
+  - **Adversary review of S3e: merge with follow-ups.** Nothing in it
+    commits an event twice or reports a commit that did not happen, given
+    the 2d preconditions below.
+    - **F1, fixed:** the deadline did not bound the local path. A hung
+      `current_leader` or local `append_from` blocked `commit` past a
+      300 ms deadline, so a leader without quorum would block the audited
+      action rather than fail it (I-A1). Both awaits are now bounded by
+      what remains.
+    - **F2, fixed:** a remote attempt was not bounded while connecting.
+      The fixed 3 s `connect_timeout` ran before the `grpc-timeout`
+      started, so `commit` could overrun by about 3 s. Each attempt is now
+      wrapped in `tokio::time::timeout(attempt)`, and a timeout is a
+      retryable DEADLINE_EXCEEDED.
+      - Test: `the_deadline_bounds_every_await`, which failed first,
+        covering a hung lookup, a hung local append, and a transport that
+        never answers.
+      - Mutants: `-lookup-bounded`, `-local-append-bounded`,
+        `-forward-bounded`.
+    - **F3, fixed:** surviving mutants. UNKNOWN (a connect timeout) and
+      CANCELLED (a client-side `grpc-timeout`) were unpinned. Also
+      unpinned: the deadline doubled, the backoff deleted, and the attempt
+      ignoring what remains.
+      - The tests now pin all retry classes, the deadline to within 150 ms,
+        fewer than 120 attempts in 300 ms, and an attempt shorter than
+        `attempt_timeout` near the deadline.
+      - Mutants: `-unknown-retried`, `-cancelled-retried`,
+        `-deadline-exact`, `-backoff`, `-attempt-remaining`.
+    - **F4, fixed:** INTERNAL was final. tonic maps an h2 reset or GOAWAY
+      to INTERNAL, so it is now retried with the same key. Mutant:
+      `-internal-retried`.
+    - **F5, fixed:** a malformed peer address was retried for 15 s per
+      event. `GrpcForwardTransport::new` now refuses an address with no
+      numeric port, an unbracketed IPv6 host, or a host that is no server
+      name. Test: `malformed_peer_addresses_are_refused_at_construction`.
+      Mutant: `-address-validated`.
+    - **F6, records:** two S3e-1 statements were true only after F1 and F2:
+      "each attempt bounded by `min(attempt_timeout, remaining)`" and "at
+      the deadline … Unavailable". The retry-class list was not fully
+      tested until F3. All three hold now.
+    - **F7, preconditions 2d must meet** (not defects here):
+      - (a) The forwarder's `origin.raft_id` must equal the id the
+        leader's binding derives from this node's certificate. Otherwise a
+        local attempt and a forwarded attempt of one event, either side of
+        a leadership move, key under different origins and give two
+        records. S3b's startup self-binding check enforces this, so **S3b
+        before 2d**.
+      - (b) `ORIGIN_WINDOW` is still 4096, so **S3c before 2d**. The
+        leader's local path bypasses the limiter, so its rate is unbounded
+        in the window arithmetic.
+      - (c) FAILED_PRECONDITION ("no audit group on this node") is final.
+        That is correct only if 2d mounts the handler before the node can
+        become audit leader.
+      - (d) The caller of `commit` must not call it again on `Err`: a
+        second call takes a new key and can commit the event twice.
+      - (e) A `Refused` or `Unavailable` that follows a timed-out attempt
+        can leave a committed record for an action that then fails. This
+        fails closed and is accepted.
+    - **F8, information:** the server's fabric id is not bound to the
+      dialled leader id. Hostname verification is kept
+      (`RoleServerVerifier` wraps `WebPkiServerVerifier`), and a non-leader
+      answers UNAVAILABLE itself. The e2e rig's shared three-URI
+      certificate lets any node pass for any other there; S5 (per-node
+      PKI) fixes it.

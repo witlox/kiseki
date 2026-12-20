@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -854,7 +854,7 @@
+             | C::Aborted
+             | C::Unknown
+             | C::Cancelled
+-            | C::Internal
++            // MUTANT: INTERNAL final.
+     )
+ }
+ 
