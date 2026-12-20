@@ -89,6 +89,19 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     And an sre-incident-response certificate is not refused TriggerScrub
     And an sre-incident-response certificate is refused SetTuningParams as PERMISSION_DENIED
 
+  # Escalation 2026-12-20 (D-ADV-1): the data listener admits any
+  # cluster-CA certificate, so every service on it must check its caller.
+  # LogService is node-internal, AdminService is a cluster admin's, and the
+  # node's own KeyManagerService applies the keyserver's role table.
+  @integration
+  Scenario: A tenant certificate reaches no node-internal service on the data port
+    Given a 1-node mTLS cluster started for this scenario
+    Then a tenant certificate is refused LogService SetMaintenance as PERMISSION_DENIED
+    And a tenant certificate is refused AdminService RestoreSnapshot as PERMISSION_DENIED
+    And a tenant certificate is refused KeyManagerService RotateSystemKey as PERMISSION_DENIED
+    And a fabric node certificate is not refused LogService ReadDeltas
+    And a cluster admin certificate is not refused AdminService CreateSnapshot
+
   # --- Post-quantum key exchange on the data fabric (A-R2, RFC 8446 §4.2.8) ---
   #
   # Assumption A-R2 defers post-quantum readiness as future work. That

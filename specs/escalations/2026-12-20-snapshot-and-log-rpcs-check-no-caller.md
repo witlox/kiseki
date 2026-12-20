@@ -139,7 +139,15 @@ open it.
 
 ## Still open
 
-1. **The runtime mounting is unpinned at unit level.**
+1. **The runtime mounting: pinned at Tier 2 (2026-12-20).**
+   - The `@integration` scenario "A tenant certificate reaches no
+     node-internal service on the data port" (`authentication.feature`)
+     starts a 1-node mTLS cluster. A tenant certificate is refused all
+     three services; a fabric node and a cluster admin are not refused.
+   - Mutants `I-Auth1-runtime-mounts-log-guard`, `-admin-guard` and
+     `-key-guard` each serve one service unguarded under TLS. Each fails
+     the scenario.
+   - What follows is the record as filed, kept as history:
    - No unit test starts a TLS server and calls these services with a
      tenant certificate.
    - Inferred, not run: mutating the `if cfg.tls.is_some()` mounting in

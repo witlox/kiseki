@@ -10179,7 +10179,10 @@ check passed.
   - Five tests and six mutants, all killed. The guard mutant first
     survived the first test.
   - Adversary review: merge with follow-ups, all applied.
-  - **Unpinned:** the runtime mounting. A Tier 2 mTLS scenario is owed.
+  - **The runtime mounting is pinned at Tier 2.** An `@integration`
+    mTLS scenario refuses a tenant certificate on all three services and
+    admits a fabric node and a cluster admin. Three mounting mutants are
+    killed (follow-up branch `parity/data-port-authz-bdd`).
   - **Found:** the append forwarder dials plaintext, so it cannot reach a
     leader on a TLS cluster.
   - **Not built:** a per-tenant check inside `LogService`.
