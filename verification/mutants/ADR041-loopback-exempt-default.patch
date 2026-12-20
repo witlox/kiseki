@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-raft/src/tcp_transport.rs b/crates/kiseki-raft/src/tcp_transport.rs
+--- a/crates/kiseki-raft/src/tcp_transport.rs
++++ b/crates/kiseki-raft/src/tcp_transport.rs
+@@ -1673,7 +1673,7 @@
+             active_per_peer: Arc::new(DashMap::new()),
+             metrics: None,
+             cap_override: None,
+-            exempt_loopback: true,
++            exempt_loopback: false, // MUTANT
+             handshake_timeout: RAFT_HANDSHAKE_TIMEOUT,
+         }
+     }

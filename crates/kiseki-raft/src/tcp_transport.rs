@@ -798,9 +798,10 @@ impl PeerConnPool {
 }
 
 /// Slot count per peer for the Raft transport connection pool. Read once
-/// per process via `OnceLock`. Default `16` matches the per-peer inbound
-/// cap [`RAFT_TRANSPORT_PER_PEER_MAX_DEFAULT`] — the client's outbound
-/// pool size doesn't need to exceed what the server side accepts. Tune
+/// per process via `OnceLock`. The default is the per-peer inbound cap
+/// [`RAFT_TRANSPORT_PER_PEER_MAX_DEFAULT`] (256). With the aux mux and each
+/// group's own connection on top, a node can exceed a peer's cap; that
+/// figure is owed to the architect (ADR-041 escalation, 2026-12-20). Tune
 /// up with `KISEKI_RAFT_CONN_POOL_PER_PEER` for very high concurrency
 /// (the fan-out in a leaderless quorum producer scales with bench
 /// `--concurrency` × shard count); tune down with `1` to force serial
@@ -1645,7 +1646,15 @@ pub struct RaftRpcListener {
     /// Loopback peers skip the cap (see `run`). Tests turn this off to
     /// exercise the cap on 127.0.0.1.
     exempt_loopback: bool,
+    /// How long a peer may take to complete the TLS handshake. The cap is
+    /// charged only after it (ADR-041), so without a bound an idle socket
+    /// held an fd and a task for ever (#474 review F1).
+    handshake_timeout: std::time::Duration,
 }
+
+/// Default for [`RaftRpcListener::handshake_timeout`], matching the gRPC
+/// listeners' `HANDSHAKE_TIMEOUT` (`kiseki-transport/src/grpc_tls.rs`).
+const RAFT_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl RaftRpcListener {
     #[must_use]
@@ -1666,6 +1675,7 @@ impl RaftRpcListener {
             metrics: None,
             cap_override: None,
             exempt_loopback: true,
+            handshake_timeout: RAFT_HANDSHAKE_TIMEOUT,
         }
     }
 
@@ -1729,7 +1739,17 @@ impl RaftRpcListener {
         }
 
         loop {
-            let (tcp_stream, peer_addr) = listener.accept().await?;
+            // An accept error (EMFILE, ENFILE, ECONNABORTED) is not the
+            // listener's end: back off and keep serving. Before, `?` ended
+            // `run`, and nothing restarted it (#474 review F1).
+            let (tcp_stream, peer_addr) = match listener.accept().await {
+                Ok(accepted) => accepted,
+                Err(e) => {
+                    tracing::warn!(error = %e, "Raft RPC accept failed; backing off");
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
             // TCP_NODELAY on the accepted socket: with persistent
             // connection reuse, small Raft response frames would
             // otherwise sit in the kernel under Nagle (~40ms delayed-ACK
@@ -1748,6 +1768,7 @@ impl RaftRpcListener {
                 peer_ip: peer_addr.ip(),
             };
             let metrics = self.metrics.clone();
+            let handshake_timeout = self.handshake_timeout;
 
             tokio::spawn(async move {
                 let result = handle_one_connection(
@@ -1755,7 +1776,7 @@ impl RaftRpcListener {
                     acceptor.as_ref().clone(),
                     registry,
                     metrics,
-                    cap,
+                    (cap, handshake_timeout),
                 )
                 .await;
                 if let Err(e) = result {
@@ -1906,12 +1927,12 @@ async fn handle_one_connection(
     acceptor: Option<TlsAcceptor>,
     registry: RegistryHandle,
     metrics: Option<Arc<crate::transport_metrics::RaftTransportMetrics>>,
-    cap: PeerCap,
+    (cap, handshake_timeout): (PeerCap, std::time::Duration),
 ) -> io::Result<()> {
     if let Some(acc) = acceptor {
-        let tls = acc
-            .accept(tcp_stream)
+        let tls = tokio::time::timeout(handshake_timeout, acc.accept(tcp_stream))
             .await
+            .map_err(|_| network_error(NetworkErrorKind::Transport, "TLS handshake timed out"))?
             .map_err(|e| network_error(NetworkErrorKind::Transport, e))?;
         // After the handshake, so the certificate is verified before the
         // cap counts it (ADR-041).
@@ -2697,6 +2718,56 @@ mod tests {
         });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         (addr, registry)
+    }
+
+    /// #474 review F1: a peer that connects and never completes the TLS
+    /// handshake is closed after the handshake timeout. Without it, idle
+    /// sockets from one host (now uncapped before the handshake) held an fd
+    /// and a task each until `accept` hit EMFILE and the listener exited.
+    #[tokio::test]
+    async fn a_stalled_handshake_is_closed() {
+        let (server_cfg, _clients) = mtls_fixture(&["spiffe://cluster/fabric/node-1"]);
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = probe.local_addr().unwrap().to_string();
+        drop(probe);
+        let mut listener = RaftRpcListener::new(addr.clone(), Some(server_cfg));
+        listener.handshake_timeout = std::time::Duration::from_millis(200);
+        tokio::spawn(async move {
+            let _ = listener.run().await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let mut idle = TcpStream::connect(&addr).await.unwrap();
+        let mut buf = [0u8; 1];
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(3), idle.read(&mut buf))
+            .await
+            .expect("the server closes a stalled handshake");
+        assert!(matches!(closed, Ok(0) | Err(_)), "{closed:?}");
+    }
+
+    /// Plaintext (dev/test) keys the cap on the address (#474 review F8a),
+    /// and the production listener exempts loopback (F8b).
+    #[tokio::test]
+    async fn the_plaintext_cap_counts_addresses_and_loopback_is_exempt_by_default() {
+        assert!(RaftRpcListener::new("127.0.0.1:0".into(), None).exempt_loopback);
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = probe.local_addr().unwrap().to_string();
+        drop(probe);
+        let listener = RaftRpcListener::new(addr.clone(), None).with_cap_for_tests(1);
+        let registry = listener.registry();
+        tokio::spawn(async move {
+            let _ = listener.run().await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let shard = ShardId(uuid::Uuid::from_u128(0x0A_00C3));
+        registry.inner.insert(shard, stub_raft_dispatch());
+        let _held = TcpStream::connect(&addr).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let mut second = TcpStream::connect(&addr).await.unwrap();
+        let mut buf = [0u8; 1];
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(3), second.read(&mut buf))
+            .await
+            .expect("a second plaintext connection from one address is refused");
+        assert!(matches!(closed, Ok(0) | Err(_)), "{closed:?}");
     }
 
     /// ADR-041 §"Per-peer connection cap": the cap counts connections per
