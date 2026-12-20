@@ -490,6 +490,12 @@ impl<G: GatewayOps> KisekiFuse<G> {
         if self.children.contains_key(&(parent, name.to_owned())) {
             return Err(17); // EEXIST
         }
+        // I-NG22 (19a review F3): refuse before the gateway write, so an
+        // exhausted counter does not leak a composition per retry. The
+        // apply step re-checks under the write lock (`allocate_ino`).
+        if !kiseki_proto::native_gateway_kernel::inode_successor_exists(self.next_ino) {
+            return Err(28); // ENOSPC
+        }
         Ok(WriteRequest {
             tenant_id: self.tenant_id,
             namespace_id: self.namespace_id,
@@ -876,6 +882,13 @@ mod tests {
             "the counter wrapped to inode 0"
         );
         assert!(fs.lookup("d").is_err() && fs.lookup("l").is_err());
+        // Review F3: the refusal comes before the gateway write, so no
+        // composition is minted and orphaned per retry.
+        assert_eq!(
+            fs.create_build_request(1, "g", b"x".to_vec()).map(|_| ()),
+            Err(ENOSPC),
+            "an exhausted counter reached the gateway"
+        );
     }
 
     #[test]

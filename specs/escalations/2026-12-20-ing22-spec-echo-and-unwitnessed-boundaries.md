@@ -51,3 +51,8 @@ to `native_gateway_kernel_nonvacuous` with 19a.
 None exists. The counter 19a guards is the FUSE client's local inode table
 (`kiseki-client/src/fuse_fs.rs`), which is not persisted and is not
 per-namespace. The overflow fix is the small half. It does not build this one.
+
+**Review note (2026-12-20, #458 F1):** the FUSE counter also restarts at
+inode 2 on every mount, so its inode numbers repeat across remounts. The
+guard prevents wrap within one mount only. The map row's verdict is
+therefore UNBUILT, with the kernels counted as having an off-spec caller.

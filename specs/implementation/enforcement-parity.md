@@ -9960,9 +9960,30 @@ check passed.
     computed from the README rows: 159, plus FFI's 3. A first regex missed
     the two "(1 fn)" rows and gave 160.
   - **Recorded as not done:**
-    - the I-NG22 map row reads PARTIAL. The counter guarded is the client's
-      local inode table; the persisted per-namespace counter and orphan
-      handling are 19e (c), unbuilt.
+    - the I-NG22 map row reads UNBUILT after review (it said PARTIAL
+      first). The counter guarded is the client's local inode table; the
+      persisted per-namespace counter and orphan handling are 19e (c),
+      unbuilt.
     - `create_apply_response` refuses after the gateway has minted the
       composition. That leaves an orphan, as the existing EEXIST-race
       refusal there already does.
+  - **Adversary review of #458: merge with follow-ups, nothing blocking.**
+    Every claim reproduced: the unit replays, all five mutants are killed,
+    and the figures 162 and 135/154 are correct.
+    - **F1, Medium, records corrected:** "the overflow half WIRED" credited
+      a counter I-NG22 does not describe. The FUSE table is in memory,
+      restarts at 2 on every mount, and repeats inode numbers across
+      remounts. The map row now reads UNBUILT, with an off-spec production
+      caller.
+    - **F2, Low, fixed:** the Spec docstring and the Rust doc comment
+      misdescribed the call site. The client passes its *next* inode,
+      hands that out, and steps. The docstring no longer claims freshness
+      against the inode table; that invariant is unproven.
+    - **F3, Low, fixed:** an exhausted create leaked one composition per
+      retry, because the guard ran only after the gateway write.
+      `create_build_request` now pre-checks it, the test pins that, and
+      mutant `I-NG22-create-precheck` is killed.
+    - Also from the review: kiseki-proto reaches the client through seven
+      crates, not four (keymanager, log and transport too; transport
+      depends on it unconditionally). In release the old panic was a
+      process abort, since `panic = "abort"`.
