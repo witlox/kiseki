@@ -11299,3 +11299,11 @@ check passed.
   - **Not done here:** voters added later through Raft membership
     (`add_voter`) are not checked against these rules (S3a review F3's
     second half; owed to S3e/2d, where the handler reads membership).
+  - **CI flake in S3c's test, fixed here:** on #478's first run,
+    `append_from_commits_once_per_origin_and_records_the_fqdn` (merged in
+    #477) panicked when `add_learner` answered `InProgress`. The initial
+    membership entry was not yet applied, and openraft refuses a membership
+    change until the previous one commits. The test now waits for the
+    applied index to reach the membership log id first. It passed 8 of 8
+    local runs, but it passed locally before the fix too, so the race is
+    reasoned closed, not reproduced.

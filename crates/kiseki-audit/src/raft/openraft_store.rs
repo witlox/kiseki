@@ -424,7 +424,26 @@ mod restart_tests {
             store.voters(),
             vec![(1, "storage-1.example:9103".to_owned())]
         );
-        // A learner is a member but not a voter, and may not forward.
+        // A learner is a member but not a voter, and may not forward. Wait
+        // until the initial membership entry is applied first: before that,
+        // a membership change answers `InProgress` (seen in CI on #478).
+        store
+            .raft
+            .wait(Some(std::time::Duration::from_secs(10)))
+            .metrics(
+                |m| {
+                    let applied = m.last_applied.as_ref().map(openraft::LogId::index);
+                    let membership = m
+                        .membership_config
+                        .log_id()
+                        .as_ref()
+                        .map(openraft::LogId::index);
+                    applied.is_some() && applied >= membership
+                },
+                "initial membership applied",
+            )
+            .await
+            .expect("membership applied");
         store
             .raft
             .add_learner(2, KisekiNode::new("storage-2.example:9103"), false)
