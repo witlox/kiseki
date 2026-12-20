@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-transport/src/fabric_binding.rs b/crates/kiseki-transport/src/fabric_binding.rs
+--- a/crates/kiseki-transport/src/fabric_binding.rs
++++ b/crates/kiseki-transport/src/fabric_binding.rs
+@@ -198,7 +198,7 @@
+     }
+     for (i, (id, host)) in hosts.iter().enumerate() {
+         let Some(host) = host else { continue };
+-        if let Some((other, _)) = hosts[..i].iter().find(|(_, h)| h.as_ref() == Some(host)) {
++        if let Some((other, _)) = hosts[..i].iter().find(|(_, h)| h.as_ref() == Some(host) && false) {
+             flag(format!(
+                 "raft voters {other} and {id} share a host, so more than one voter \
+                  carries that identity and neither can bind"

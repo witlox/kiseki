@@ -191,7 +191,11 @@ locals {
   client_ips  = [for i in range(local.p.client_count) : "10.0.0.${30 + i}"]
 
   raft_port = 9300
-  all_peers = join(",", [for i, ip in local.storage_ips : "${i + 1}=${ip}:${local.raft_port}"])
+  # D32a, D39c: a node's identity is its FQDN, so the voter list names the
+  # instances by their GCE internal DNS names, not their IPs. Unset
+  # KISEKI_PROFILE is production, which refuses an IP-listed voter.
+  storage_fqdns = [for i in range(local.p.storage_count) : "kiseki-storage-${i + 1}.${var.zone}.c.${var.project_id}.internal"]
+  all_peers     = join(",", [for i, fqdn in local.storage_fqdns : "${i + 1}=${fqdn}:${local.raft_port}"])
 }
 
 # ============================================================================

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/config.rs b/crates/kiseki-server/src/config.rs
+--- a/crates/kiseki-server/src/config.rs
++++ b/crates/kiseki-server/src/config.rs
+@@ -304,7 +304,7 @@
+         // D38b S3b (S3a review F3): a malformed entry stops the node. It
+         // used to be dropped silently, which shrank the voter set.
+         let raft_peers = parse_raft_peers(&std::env::var("KISEKI_RAFT_PEERS").unwrap_or_default())
+-            .unwrap_or_else(|e| panic!("{e}"));
++            .unwrap_or_default();
+ 
+         let fabric_peers = std::env::var("KISEKI_FABRIC_PEERS")
+             .unwrap_or_default()

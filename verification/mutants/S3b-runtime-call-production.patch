@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -795,7 +795,7 @@
+         cfg.tls.as_ref(),
+         cfg.node_id,
+         &cfg.raft_peers,
+-        kiseki_common::profile::Profile::from_env()?.is_production(),
++        false,
+     )?;
+ 
+     // D38b S1: node-to-node admin forwarding dials the peers' management

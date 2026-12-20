@@ -1,0 +1,80 @@
+//! D38b S3b (review F2): the startup peer verdicts are wired into the real
+//! binary. Each case spawns `kiseki-server` and expects it to stop before
+//! joining anything, with the verdict's own message in its output. Checking
+//! the message, not only the exit status, keeps another refusal (mlock under
+//! production, D26c-i) from passing for this one.
+
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// Run the server with `env`, and return its combined output once it exits.
+/// Panics if it is still running after 60 s: the verdict did not stop it.
+fn exits_with(env: &[(&str, &str)]) -> String {
+    let base = std::env::var_os("TMPDIR").map_or_else(std::env::temp_dir, Into::into);
+    let dir = tempfile::tempdir_in(base).expect("tempdir");
+    let log = dir.path().join("out.log");
+    let out = std::fs::File::create(&log).expect("log");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kiseki-server"));
+    cmd.env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("KISEKI_DATA_DIR", dir.path())
+        .env("KISEKI_ADVISORY_ADDR", "127.0.0.1:0")
+        .env("KISEKI_DATA_ADDR", "127.0.0.1:0")
+        .env("KISEKI_METRICS_ADDR", "127.0.0.1:0")
+        .env("KISEKI_NODE_ID", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out.try_clone().expect("dup")))
+        .stderr(Stdio::from(out));
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("spawn kiseki-server");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("wait") {
+            break st;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let mut s = String::new();
+            let _ = std::fs::File::open(&log).and_then(|mut f| f.read_to_string(&mut s));
+            panic!("kiseki-server still running after 60 s; output:\n{s}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let mut s = String::new();
+    std::fs::File::open(&log)
+        .and_then(|mut f| f.read_to_string(&mut s))
+        .expect("read log");
+    assert!(!status.success(), "exited cleanly ({status}); output:\n{s}");
+    s
+}
+
+/// D32a, D39c: under production, voters listed by IP stop the node.
+#[test]
+fn production_refuses_ip_listed_voters_at_startup() {
+    let out = exits_with(&[
+        ("KISEKI_PROFILE", "production"),
+        ("KISEKI_RAFT_PEERS", "1=10.0.0.1:9300,2=10.0.0.2:9300"),
+    ]);
+    assert!(
+        out.contains("D32a") && out.contains("refused under the production profile"),
+        "stopped for another reason:\n{out}"
+    );
+}
+
+/// S3a review F3: a malformed entry stops the node in every profile, where
+/// it used to be dropped and the node started with a smaller voter set.
+#[test]
+fn a_malformed_peer_entry_stops_the_node_in_dev() {
+    let out = exits_with(&[
+        ("KISEKI_PROFILE", "dev"),
+        ("KISEKI_RAFT_PEERS", "1=n1.example:9300,n2.example:9300"),
+    ]);
+    assert!(
+        out.contains("invalid KISEKI_RAFT_PEERS entry"),
+        "stopped for another reason:\n{out}"
+    );
+}

@@ -11196,3 +11196,106 @@ check passed.
       has no origin column. D32c is met in the JSON and the CLI only.
   - **Not done here:** S3b (startup verdicts, with the GCP FQDN move under
     D39c), S3e's forwarder against the real store, and 2d.
+- **D38b S3b built (2026-12-20, branch `parity/audit-forward-s3b`, stacked
+  on S3c):** startup verdicts on the Raft peer list and on this node's own
+  certificate, under D32a and the owner's D39c.
+  - **Lemma and units:** I-Auth1 (a fabric identity binds to exactly one
+    voter). The counting decision is unit 21's `fabric_binding_admitted`,
+    unchanged. The verdicts are tested Rust, not mechanized. No kernel or
+    bridge moved, so `make verify-lean` was not run.
+  - **`config::parse_raft_peers`:** a `KISEKI_RAFT_PEERS` entry without
+    `=`, or with a non-`u64` id, stops the node. It used to be dropped
+    silently, shrinking the voter set (S3a review F3). Entries are trimmed.
+  - **`fabric_binding::raft_peer_verdict`**, run in `run_main` straight
+    after `install_raft_tls`, before any Raft group joins:
+    - in every profile, a repeated Raft id or a host that is neither a node
+      name nor a canonical IPv4 literal is refused;
+    - with more than one voter, an IP host (IPv4 or bracketed IPv6) and one
+      host listed under two ids (case and one trailing dot folded) are
+      refused under production and logged as warnings under dev and test;
+    - a single voter is never refused for its address.
+  - **`fabric_binding::own_binding_verdict`:** with TLS configured and more
+    than one voter, the node's certificate must carry a unique fabric id
+    that binds to its own Raft id. Production refuses otherwise; dev and
+    test warn. Without TLS there is nothing to check.
+  - **D39c, same change:** `infra/gcp/perf-cluster.tf` lists the voters by
+    their GCE zonal DNS names
+    (`kiseki-storage-N.<zone>.c.<project>.internal`), not `10.0.0.x`. The
+    perf cluster sets no `KISEKI_PROFILE`, so it runs production and would
+    otherwise have stopped. The seed wait in `setup-raw-storage.sh` now
+    reads `SEED_HOST`. **Not run against GCP:** that the zonal names
+    resolve on the VMs (the project needs zonal internal DNS) is unchecked.
+    `terraform fmt -check` passes.
+  - **Scenario changed:** "A node whose deployment profile differs from
+    its cluster's stops" now restarts node-3 with `KISEKI_PROFILE=dev`, not
+    `production`. Under production the node stops before joining, on the
+    loopback peer list (S3b) or on mlock (D26c-i), so the scenario no longer
+    witnessed the profile rule. Dev is the weaker profile in a test
+    cluster, the case the rule guards. A new step, "node-3's output names
+    the cluster profile rule", reads the restarted node's captured output
+    (review F4). Run: 1 scenario, 7 steps passed. Falsified: restarting with
+    `production` again fails that step, and the captured output shows the
+    node stopped on S3b's IP refusal. So before this change the scenario
+    could pass without the profile rule firing.
+  - **Tests, each failing first:**
+    - `a_repeated_id_or_bad_host_is_refused_in_every_profile`;
+    - `production_refuses_ip_and_shared_hosts_and_dev_warns`;
+    - `the_node_certificate_must_bind_to_its_own_id`;
+    - `a_malformed_raft_peer_entry_is_an_error`;
+    - `startup_refuses_a_certificate_bound_to_another_voter_in_production`
+      (reads a minted certificate from disk).
+  - **Mutants, all killed by tests:** `S3b-repeated-id`,
+    `-bad-host-refused`, `-single-voter-exempt`, `-ip-host-flagged`,
+    `-shared-host-flagged`, `-dev-warns`, `-own-binds-self`,
+    `-own-missing-fabric-id`, `-config-malformed-refused`,
+    `-runtime-reads-own-cert`.
+  - **Adversary review: merge with follow-ups.** No spelling it tried
+    (case, trailing dots, IPv4-mapped and scoped IPv6, empty hosts, ports,
+    `+1` ids) lets one certificate bind to two voters or a production node
+    start with an unbindable list.
+    - **F1, fixed:** the shipped examples (`examples/cluster-*.env.node*`)
+      and `docs/api/environment.md` listed voters by IP and set no profile,
+      so they now refused to start. The docs' `fabric/1` certificate would
+      also refuse, since an all-digit id is not a node name. Examples and
+      docs now use `nodeN.kiseki.example`, and say the fabric id is the
+      node's host as `KISEKI_RAFT_PEERS` lists it.
+      `docs/admin/configuration.md` no longer says malformed entries are
+      skipped.
+    - **F2, fixed:** no test covered the wiring. Removing the call in
+      `run_main`, passing `false` for production, or turning the config
+      panic into `unwrap_or_default` (a silent single-node start) all
+      survived. New integration test
+      `crates/kiseki-server/tests/startup_peer_refusal.rs` spawns the
+      binary and checks the refusal message, not only the exit. Mutants
+      `S3b-runtime-call-present`, `-runtime-call-production` and
+      `-config-panics-on-malformed` are killed. The first version matched
+      `D32a` alone, which the dev warning also prints, so the production
+      mutant survived. It now also requires "refused under the production
+      profile".
+    - **F3, fixed:** `perf-suite.sh` picked the "other" storage node by
+      removing `LEADER_HOST` from a list of IPs. With an FQDN leader it
+      removed nothing and could measure leader to leader. `perf-common.sh`
+      now sets `LEADER_IP` with `getent ahostsv4`, which passes an IP
+      through, and the filter uses it.
+    - **F4, fixed:** see the scenario note above.
+    - **F5, owed to 2d:** the self-binding check uses this node's own peer
+      list. Nothing checks that the list matches the leader's, so S3d
+      review F7(a)'s "S3b enforces this" holds only in production, with
+      TLS and identical lists.
+    - **F6, recorded:** the GCP cluster is unverified. A domain-scoped
+      project id (`example.com:proj`) would put a `:` in the host, which is
+      refused in every profile. Pre-existing: `setup-raw-storage.sh`
+      configures no keyserver or dev key, so under production `/health`
+      answers 503 and the seed wait never succeeds. The perf cluster does
+      not serve under production with or without this change.
+    - **F7, pre-existing (S3a):** `localhost` and single-label names pass
+      as identities in production. The binding stays unique; whether D32a
+      wants fully qualified names is open.
+    - **F8, recorded:** `main.rs` binds the advisory listener before
+      `run_main`, so one listener is up briefly before a refusal. No Raft
+      group exists yet. `KISEKI_MGMT_PEERS` is strict but untrimmed, and
+      `KISEKI_FABRIC_PEERS` and `KISEKI_RAFT_ADDR` still drop malformed
+      values (pre-existing).
+  - **Not done here:** voters added later through Raft membership
+    (`add_voter`) are not checked against these rules (S3a review F3's
+    second half; owed to S3e/2d, where the handler reads membership).

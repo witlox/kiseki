@@ -16,6 +16,15 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+
+/// Harness-only key in a spawn's extra env: capture that spawn's output to
+/// the named file (S3b review F4). The harness never passes it to the node.
+const HARNESS_CAPTURE_ENV: &str = "KISEKI_HARNESS_CAPTURE_TO";
+
+/// Where `restart_node_with_profile` writes the restarted node's output.
+pub fn profile_restart_log(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("profile-restart.log")
+}
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -640,6 +649,9 @@ impl ClusterHarness {
     /// Restart node `id` with `KISEKI_PROFILE` set to `profile` instead of
     /// the cluster's, without waiting for it to become ready: the cluster
     /// profile rule (owner decision, 2026-12-19) should stop it.
+    ///
+    /// The node's output goes to [`profile_restart_log`], so a step can
+    /// check which rule stopped it.
     pub fn restart_node_with_profile(&mut self, id: u64, profile: &str) -> Result<(), String> {
         let mut env = self.extra_env.clone();
         env.push(("KISEKI_PROFILE".into(), profile.into()));
@@ -647,6 +659,12 @@ impl ClusterHarness {
             .nodes
             .get_mut(&id)
             .ok_or_else(|| format!("unknown node {id}"))?;
+        env.push((
+            HARNESS_CAPTURE_ENV.into(),
+            profile_restart_log(node.data_dir.path())
+                .to_string_lossy()
+                .into_owned(),
+        ));
         let _ = node.process.kill();
         let _ = node.process.wait();
         node.process = spawn_with_env(
@@ -1169,7 +1187,14 @@ fn spawn_with_env(
         // a handful of PUTs fills it and the gateway returns a clean 507.
         cmd.env("KISEKI_CHUNK_DEVICE_BYTES", bytes.to_string());
     }
+    let mut capture_to: Option<String> = None;
     for (k, v) in extra_env {
+        // Harness-only: capture this spawn's output to a file, so a step
+        // can check why the node stopped (S3b review F4). Not passed on.
+        if k == HARNESS_CAPTURE_ENV {
+            capture_to = Some(v.clone());
+            continue;
+        }
         // D38b S1: `KISEKI_MGMT_ADDR=per-node` gives each node its own
         // reserved management port.
         if k == "KISEKI_MGMT_ADDR" && v == "per-node" {
@@ -1201,7 +1226,12 @@ fn spawn_with_env(
         // buffer would fill mid-test under RUST_LOG=warn and block the
         // child's next write — the file path avoids that.
         ;
-    if let Ok(dir) = std::env::var("KISEKI_HARNESS_LOG_DIR") {
+    if let Some(path) = capture_to {
+        let f = std::fs::File::create(&path).map_err(|e| format!("capture {path}: {e}"))?;
+        let f2 = f.try_clone().map_err(|e| format!("capture {path}: {e}"))?;
+        cmd.stdout(Stdio::from(f));
+        cmd.stderr(Stdio::from(f2));
+    } else if let Ok(dir) = std::env::var("KISEKI_HARNESS_LOG_DIR") {
         let _ = std::fs::create_dir_all(&dir);
         // Each scenario spawns fresh node-1/2/3; without a unique
         // suffix every scenario appends to the same node-N.log and
