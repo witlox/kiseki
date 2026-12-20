@@ -154,3 +154,19 @@ pub const fn layout_cache_hit_valid(
     };
     now_ms < exp && segment_covers
 }
+
+/// `I-PN1`, `ADR-039`: Data Server admissibility for a legacy per-stripe
+/// `fh4` (`stripe_index > 0`, issued by pre-15c.9 layouts that a client may
+/// still cache). Valid iff not recalled/revoked, constant-time HMAC matches,
+/// and `expiry_ms > now_ms`. The whole-segment rule, which also requires
+/// `stripe_index == 0`, is [`pnfs_fh_valid_on_ds`]; the DS classifies a
+/// handle's shape once and applies exactly one of the two.
+#[must_use]
+pub const fn pnfs_fh_valid_on_ds_legacy_stripe(
+    is_revoked: bool,
+    mac_matches: bool,
+    expiry_ms: u64,
+    now_ms: u64,
+) -> bool {
+    !is_revoked && mac_matches && expiry_ms > now_ms
+}
