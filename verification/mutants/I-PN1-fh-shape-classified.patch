@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/pnfs_ds_server.rs b/crates/kiseki-gateway/src/pnfs_ds_server.rs
+--- a/crates/kiseki-gateway/src/pnfs_ds_server.rs
++++ b/crates/kiseki-gateway/src/pnfs_ds_server.rs
+@@ -432,7 +432,7 @@
+ }
+ 
+ fn fh_shape(fh: &PnfsFileHandle) -> FhShape {
+-    if fh.stripe_index == 0 {
++    if true || fh.stripe_index == 0 { // MUTANT (19b): every handle classified whole-segment.
+         FhShape::WholeSegment
+     } else {
+         FhShape::LegacyStripe

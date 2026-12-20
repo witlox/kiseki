@@ -1,0 +1,17 @@
+diff --git a/crates/kiseki-gateway/src/pnfs_ds_server.rs b/crates/kiseki-gateway/src/pnfs_ds_server.rs
+--- a/crates/kiseki-gateway/src/pnfs_ds_server.rs
++++ b/crates/kiseki-gateway/src/pnfs_ds_server.rs
+@@ -489,11 +489,12 @@
+             now_ms,
+             fh.stripe_index,
+         ),
+-        FhShape::LegacyStripe => crate::pnfs_security_kernel::pnfs_fh_valid_on_ds_legacy_stripe(
++        FhShape::LegacyStripe => crate::pnfs_security_kernel::pnfs_fh_valid_on_ds( // MUTANT (19b): legacy judged by the whole-segment rule.
+             is_revoked,
+             mac_matches,
+             fh.expiry_ms,
+             now_ms,
++            fh.stripe_index,
+         ),
+     };
+     if !admissible {

@@ -1,6 +1,6 @@
 # Formal Verification (Lean 4)
 
-Kiseki uses [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`) and the **Lean 4** (`v4.35.0`) theorem prover at two layers: **24 Anneal units** prove per-function contracts of **160 production Rust functions** against their compiled MIR, **10 Lean 4 protocol modules** prove **81 replayed theorems** about abstract models of distributed protocols. The **mechanized theorem** (`verification/theorem/`, 36 modules) **derives all seven safety clauses**, (N) included, **from 45 lemma hypotheses** and proves them satisfiable and non-vacuous (**11 replayed theorems**, including a proof that ADR-003 Rev 1's key derivation falsifies (N)). (N) is proven symbolically. Progress (P) is stated and not proved. Its **60 replayed bridge theorems** connect all ten protocol modules to those lemmas. **155 of the 221 invariants** in `specs/invariants.md` are claimed by a gated row, and 182 are named by some `.lean` file.
+Kiseki uses [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`) and the **Lean 4** (`v4.35.0`) theorem prover at two layers: **24 Anneal units** prove per-function contracts of **161 production Rust functions** against their compiled MIR, **10 Lean 4 protocol modules** prove **81 replayed theorems** about abstract models of distributed protocols. The **mechanized theorem** (`verification/theorem/`, 36 modules) **derives all seven safety clauses**, (N) included, **from 45 lemma hypotheses** and proves them satisfiable and non-vacuous (**11 replayed theorems**, including a proof that ADR-003 Rev 1's key derivation falsifies (N)). (N) is proven symbolically. Progress (P) is stated and not proved. Its **60 replayed bridge theorems** connect all ten protocol modules to those lemmas. **155 of the 221 invariants** in `specs/invariants.md` are claimed by a gated row, and 182 are named by some `.lean` file.
 
 Where [ADR-037](../decisions/adr/037-test-infrastructure.md) (unit tests, property-based tests, Cucumber BDD scenarios, and multi-node fault injection) exercises runtime behavior across sampled executions, an Anneal proof covers **every** legal input and caller-memory layout of the function it targets — with **zero code duplication** (`0` `.rs` files in `verification/`). A protocol module covers every interleaving **of its model**, and nothing connects the model to the shipped code.
 
@@ -36,7 +36,7 @@ Read every "proves" below as Specified-and-Proven. Whether a rule is **Enforced*
                     │   (verification/protocols/*.lean)      │  recovery; bridged to the lemmas
                     ├────────────────────────────────────────┤
                     │   Lean 4 + Anneal In-Place MIR Proofs  │  Exhaustive total correctness &
-                    │   (24 units, 160 live Rust functions)  │  memory frame laws over 2^64+ inputs
+                    │   (24 units, 161 live Rust functions)  │  memory frame laws over 2^64+ inputs
                     ├────────────────────────────────────────┤
                     │   BDD & Multi-Node Integration         │  End-to-end Raft, gRPC, S3, NFS &
                     │   (kiseki-acceptance, Docker Compose)  │  FUSE cluster workflows (ADR-037)
@@ -48,7 +48,7 @@ Read every "proves" below as Specified-and-Proven. Whether a rule is **Enforced*
 
 Kiseki's formal verification suite operates at three layers:
 
-1. **In-place compiled Rust MIR proofs (`verification/inplace_*/`)**: 24 Anneal units verifying **160 live production Rust functions** across 13 workspace crates (`kiseki-common`, `kiseki-block`, `kiseki-chunk`, `kiseki-log`, `kiseki-control`, `kiseki-crypto`, `kiseki-view`, `kiseki-audit`, `kiseki-advisory`, `kiseki-proto`, `kiseki-gateway`, `kiseki-fuse`, and `kiseki-client`), proving:
+1. **In-place compiled Rust MIR proofs (`verification/inplace_*/`)**: 24 Anneal units verifying **161 live production Rust functions** across 13 workspace crates (`kiseki-common`, `kiseki-block`, `kiseki-chunk`, `kiseki-log`, `kiseki-control`, `kiseki-crypto`, `kiseki-view`, `kiseki-audit`, `kiseki-advisory`, `kiseki-proto`, `kiseki-gateway`, `kiseki-fuse`, and `kiseki-client`), proving:
    - **Total termination (`¬ Diverges`)**: Every verified function terminates in a finite number of MIR steps.
    - **Absence of panics, arithmetic traps, and UB (`WellFormed`)**: No integer overflow traps, division-by-zero faults, out-of-bounds accesses, misaligned pointer dereferences, or uninitialized reads occur for any valid input.
    - **Exact relational postconditions (`Behavior` & `SatisfiesPost`)**: Return values and mutated `CallerMemory` allocations satisfy declarative specifications authored directly from `specs/invariants.md` and Kiseki's ADRs.
