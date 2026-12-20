@@ -140,13 +140,11 @@ pub fn cluster_role_id(cert_der: &[u8], role: &str) -> Option<String> {
 #[must_use]
 pub fn unique_cluster_role_id(cert_der: &[u8], role: &str) -> Option<String> {
     let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der).ok()?;
-    let ext = cert
-        .extensions()
-        .iter()
-        .find(|e| e.oid == x509_parser::oid_registry::OID_X509_EXT_SUBJECT_ALT_NAME)?;
-    let ParsedExtension::SubjectAlternativeName(san) = ext.parsed_extension() else {
-        return None;
-    };
+    // The unique accessor: a certificate with two SAN extensions is
+    // refused, so a second one cannot hide another fabric URI (adversary
+    // review of 2c-1, L1). webpki rejects such a certificate at the
+    // handshake too; this holds for an unverified one as well.
+    let san = cert.subject_alternative_name().ok()??.value;
     let mut ids = san.general_names.iter().filter_map(|name| match name {
         GeneralName::URI(uri) => {
             let id = SpiffeId::parse(uri)?;
@@ -461,6 +459,29 @@ mod tests {
             unique_cluster_role_id(&cert_with_uris(&[]), ROLE_FABRIC),
             None
         );
+    }
+
+    /// A second SAN extension cannot hide another fabric URI: a
+    /// certificate carrying two is refused outright.
+    #[test]
+    fn a_second_san_extension_is_refused() {
+        let uri = b"spiffe://cluster/fabric/node-2";
+        let mut content = vec![0x30, u8::try_from(uri.len() + 2).unwrap(), 0x86];
+        content.push(u8::try_from(uri.len()).unwrap());
+        content.extend_from_slice(uri);
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.subject_alt_names.push(rcgen::SanType::URI(
+            "spiffe://cluster/fabric/node-1".try_into().unwrap(),
+        ));
+        params
+            .custom_extensions
+            .push(rcgen::CustomExtension::from_oid_content(
+                &[2, 5, 29, 17],
+                content,
+            ));
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap().der().to_vec();
+        assert_eq!(unique_cluster_role_id(&cert, ROLE_FABRIC), None);
     }
 
     /// D26a-ii: a tenant certificate is its admin's only with
