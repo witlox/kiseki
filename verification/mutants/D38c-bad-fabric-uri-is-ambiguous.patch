@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-transport/src/roles.rs b/crates/kiseki-transport/src/roles.rs
+--- a/crates/kiseki-transport/src/roles.rs
++++ b/crates/kiseki-transport/src/roles.rs
+@@ -182,7 +182,7 @@
+     // A URI that names the role with an unacceptable id still counts: a
+     // certificate carrying it beside a good one is ambiguous, not unique.
+     let mut ids = san.general_names.iter().filter_map(|name| match name {
+-        GeneralName::URI(uri) => role_uri_id(uri, role),
++        GeneralName::URI(uri) => role_uri_id(uri, role).filter(Result::is_ok), // MUTANT: bad ids are skipped.
+         _ => None,
+     });
+     let first = ids.next()?.ok()?;

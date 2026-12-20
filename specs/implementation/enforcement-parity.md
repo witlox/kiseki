@@ -10310,3 +10310,40 @@ check passed.
     still dial what they are given. A deployment that sets the variable
     must point them at it.
   - Lemma: none moves. This is the ADR-026 layer, not a theorem lemma.
+- **D38b S2 built (2026-12-20, branch `parity/spiffe-strict-s2`):** strict
+  SPIFFE IDs and node names. This closes the D38c-d "Found" item.
+  - **The SPIFFE ID standard's grammar**
+    (`kiseki-transport/src/spiffe.rs`, `SpiffeId::parse`):
+    - the scheme is exactly `spiffe://`;
+    - the trust domain uses only `a-z 0-9 . - _`;
+    - each path segment is non-empty, uses only `A-Za-z0-9 . - _`, and is
+      not `.` or `..`;
+    - no percent-encoding, query or fragment;
+    - at most 2048 bytes.
+    - Before, nothing was checked and empty segments were dropped, so
+      `spiffe://cluster/fabric//node-1` read as `fabric/node-1`.
+    - The verified `spiffe_domain_and_path_nonempty` kernel is still
+      called, and no kernel moved.
+  - **Node names** (`roles::is_node_name`, D32a, D38c-d):
+    - a fabric id must be a lower-case RFC 1123 host name: labels of
+      1–63 bytes, no hyphen at either edge, at most 253 bytes, no trailing
+      root dot;
+    - upper case is refused, not folded;
+    - other roles keep any SPIFFE-legal id;
+    - `unique_cluster_role_id` counts a malformed fabric URI, so a
+      certificate carrying one beside a good one has no unique id.
+    - An IPv4 literal passes the name rule. Production refusing it (D32a)
+      belongs where the identity is bound to a voter, in S3 (2c-2).
+  - **Tests:** `malformed_ids_are_refused` (12 malformed forms plus the
+    length limit) failed first, and `a_fabric_id_must_be_a_lower_case_host_name`.
+  - **Mutants:**
+    - new, all killed: `D38c-spiffe-no-empty-segment`,
+      `-spiffe-domain-charset`, `-fabric-id-lower-case`,
+      `-bad-fabric-uri-is-ambiguous`;
+    - `D29a-2c1-san-unique` and `D29a-2c1-unique-role`, regenerated
+      after the refactor, are still killed.
+  - **Regression:** 2,949 fast workspace tests and 132 `kiseki-chunk-cluster`
+    tests pass. The data-port mTLS scenario and the fabric-port
+    tenant-certificate scenario pass.
+  - The test PKI (BDD and e2e) already issues lower-case fabric ids
+    (`node-N`, `kiseki-nodeN`).

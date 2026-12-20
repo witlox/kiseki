@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-transport/src/spiffe.rs b/crates/kiseki-transport/src/spiffe.rs
+--- a/crates/kiseki-transport/src/spiffe.rs
++++ b/crates/kiseki-transport/src/spiffe.rs
+@@ -44,8 +44,7 @@
+ 
+         let path: Vec<String> = path_str.split('/').map(String::from).collect();
+         let segments_ok = path.iter().all(|seg| {
+-            !seg.is_empty()
+-                && seg != "."
++            seg != "." // MUTANT: empty segments pass.
+                 && seg != ".."
+                 && seg
+                     .bytes()

@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-transport/src/spiffe.rs b/crates/kiseki-transport/src/spiffe.rs
+--- a/crates/kiseki-transport/src/spiffe.rs
++++ b/crates/kiseki-transport/src/spiffe.rs
+@@ -38,9 +38,7 @@
+         let domain_ok = domain.bytes().all(|b| {
+             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_')
+         });
+-        if !domain_ok {
+-            return None;
+-        }
++        let _ = domain_ok; // MUTANT: any trust-domain character passes.
+ 
+         let path: Vec<String> = path_str.split('/').map(String::from).collect();
+         let segments_ok = path.iter().all(|seg| {

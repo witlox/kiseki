@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-transport/src/roles.rs b/crates/kiseki-transport/src/roles.rs
+--- a/crates/kiseki-transport/src/roles.rs
++++ b/crates/kiseki-transport/src/roles.rs
+@@ -160,7 +160,7 @@
+                 && !label.ends_with('-')
+                 && label
+                     .bytes()
+-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
++                    .all(|b| b.is_ascii_alphanumeric() || b == b'-') // MUTANT: upper case passes.
+         })
+ }
+ 
