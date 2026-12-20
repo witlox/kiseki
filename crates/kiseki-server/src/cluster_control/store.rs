@@ -224,6 +224,28 @@ impl PnfsDrainRecall {
             self.mgr.ds_drain_cancelled(addr);
         }
     }
+
+    /// Bring the layout manager in line with a whole draining set, as a
+    /// snapshot install or the attach at boot delivers it: every known
+    /// node in the set is recalled and excluded, every other is readmitted.
+    pub fn sync(&self, draining: &std::collections::BTreeSet<u64>, now_ms: u64) {
+        for (node, addr) in &self.ds_by_node {
+            if draining.contains(node) {
+                self.mgr
+                    .recall_for_node(NodeId(*node), addr, now_ms, now_ms);
+            } else {
+                self.mgr.ds_drain_cancelled(addr);
+            }
+        }
+    }
+}
+
+/// Wall-clock ms for local side effects (cache invalidation, lease
+/// windows), never for replicated state (#373).
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 pub struct ShardStoreApplyHook {
@@ -375,8 +397,14 @@ impl ShardStoreApplyHook {
     /// ADR-038: attach this node's pNFS MDS layout manager, so a drain
     /// applied here recalls the layouts that name the draining node's
     /// data server. Idempotent.
+    ///
+    /// At attach the already-replicated draining set is applied, so a
+    /// drain applied before the layout manager existed is not missed.
     pub fn attach_pnfs_recall(&self, recall: PnfsDrainRecall) {
         let _ = self.pnfs_recall.set(recall);
+        if let Some(recall) = self.pnfs_recall.get() {
+            recall.sync(&self.raft_store.draining_nodes(), wall_ms());
+        }
     }
 
     /// GH #192: attach the gateway namespace registrar. Once
@@ -450,8 +478,11 @@ impl ShardStoreApplyHook {
 
 impl ApplyHook for ShardStoreApplyHook {
     fn on_draining_nodes(&self, draining: &std::collections::BTreeSet<NodeId>) {
-        self.raft_store
-            .set_draining_nodes(draining.iter().map(|n| n.0).collect());
+        let ids: std::collections::BTreeSet<u64> = draining.iter().map(|n| n.0).collect();
+        if let Some(recall) = self.pnfs_recall.get() {
+            recall.sync(&ids, wall_ms());
+        }
+        self.raft_store.set_draining_nodes(ids);
         self.sync_lease_drain(draining.contains(&NodeId(self.self_node_id)));
     }
 
@@ -1121,6 +1152,84 @@ mod tests {
         assert!(
             after.stripes.iter().any(|s| s.ds_addr == addrs[1]),
             "a cancelled drain still kept the DS out of new layouts"
+        );
+    }
+
+    fn three_ds_manager(
+        addrs: &[&str; 3],
+    ) -> (Arc<kiseki_gateway::pnfs::MdsLayoutManager>, PnfsDrainRecall) {
+        use kiseki_gateway::pnfs::{MdsLayoutConfig, MdsLayoutManager, PnfsFhMacKey};
+        let mgr = Arc::new(MdsLayoutManager::new(
+            PnfsFhMacKey::from_bytes([7; 32]),
+            MdsLayoutConfig {
+                storage_ds_addrs: addrs.iter().map(|a| (*a).to_owned()).collect(),
+                ..Default::default()
+            },
+        ));
+        let recall = PnfsDrainRecall::new(
+            Arc::clone(&mgr),
+            (1u64..=3)
+                .zip(addrs.iter().map(|a| (*a).to_owned()))
+                .collect(),
+        );
+        (mgr, recall)
+    }
+
+    /// I-PN6: a drain learned by snapshot install, or applied before the
+    /// layout manager was attached, reaches new layouts like a live one.
+    #[test]
+    fn a_drain_by_snapshot_or_before_attach_reaches_new_layouts() {
+        use kiseki_gateway::pnfs::LayoutIoMode;
+        let addrs = ["10.0.0.1:2052", "10.0.0.2:2052", "10.0.0.3:2052"];
+        let mut peers = BTreeMap::new();
+        peers.insert(1u64, "127.0.0.1:1".to_owned());
+        let raft_store = Arc::new(kiseki_log::RaftShardStore::new(1, peers, None));
+        let hook =
+            ShardStoreApplyHook::new(Arc::clone(&raft_store), 1, raft_store.raft_runtime_handle());
+        let (mgr, recall) = three_ds_manager(&addrs);
+        hook.attach_pnfs_recall(recall);
+
+        // Snapshot install: the draining set arrives whole. Node 3 is in
+        // it, so its DS leaves new layouts; node 2 is not, so it stays in.
+        hook.on_draining_nodes(&[NodeId(3)].into_iter().collect());
+        let snap = mgr.layout_get(
+            OrgId(Uuid::from_u128(1)),
+            kiseki_common::ids::NamespaceId(Uuid::from_u128(2)),
+            kiseki_common::ids::CompositionId(Uuid::from_u128(11)),
+            0,
+            1_048_576,
+            LayoutIoMode::Read,
+            4_000,
+        );
+        let named: Vec<&str> = snap.stripes.iter().map(|s| s.ds_addr.as_str()).collect();
+        assert_eq!(
+            named,
+            vec![addrs[0], addrs[1]],
+            "a drain learned by snapshot did not reach new layouts"
+        );
+
+        // Boot order: the drain applied before the layout manager was
+        // attached is still honoured.
+        let mut peers = BTreeMap::new();
+        peers.insert(1u64, "127.0.0.1:1".to_owned());
+        let raft_store = Arc::new(kiseki_log::RaftShardStore::new(1, peers, None));
+        raft_store.set_node_draining(1, true);
+        let late_hook =
+            ShardStoreApplyHook::new(Arc::clone(&raft_store), 1, raft_store.raft_runtime_handle());
+        let (late_mgr, late_recall) = three_ds_manager(&addrs);
+        late_hook.attach_pnfs_recall(late_recall);
+        let boot = late_mgr.layout_get(
+            OrgId(Uuid::from_u128(1)),
+            kiseki_common::ids::NamespaceId(Uuid::from_u128(2)),
+            kiseki_common::ids::CompositionId(Uuid::from_u128(12)),
+            0,
+            1_048_576,
+            LayoutIoMode::Read,
+            5_000,
+        );
+        assert!(
+            boot.stripes.iter().all(|s| s.ds_addr != addrs[0]),
+            "a drain applied before the attach was missed"
         );
     }
 

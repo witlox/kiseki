@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-server/src/cluster_control/store.rs b/crates/kiseki-server/src/cluster_control/store.rs
+--- a/crates/kiseki-server/src/cluster_control/store.rs
++++ b/crates/kiseki-server/src/cluster_control/store.rs
+@@ -479,9 +479,7 @@
+ impl ApplyHook for ShardStoreApplyHook {
+     fn on_draining_nodes(&self, draining: &std::collections::BTreeSet<NodeId>) {
+         let ids: std::collections::BTreeSet<u64> = draining.iter().map(|n| n.0).collect();
+-        if let Some(recall) = self.pnfs_recall.get() {
+-            recall.sync(&ids, wall_ms());
+-        }
++        // MUTANT (I-PN6): a drain learned by snapshot never reaches pNFS.
+         self.raft_store.set_draining_nodes(ids);
+         self.sync_lease_drain(draining.contains(&NodeId(self.self_node_id)));
+     }

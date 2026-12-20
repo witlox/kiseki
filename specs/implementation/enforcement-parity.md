@@ -9382,10 +9382,15 @@ check passed.
       set names it, the store enters drain mode. A cancel takes it out.
     - At attach, the hook reads the already-replicated state, so a drain
       applied before the native server existed is not missed.
-  - `LeaseStore::begin_drain` is now idempotent. The control plane
-    re-announces the draining set on every apply, and a reset would
-    postpone the window indefinitely. A new `end_drain` serves the
-    cancel.
+  - `LeaseStore::begin_drain` is now idempotent. A new `end_drain`
+    serves the cancel.
+    - *Corrected 2026-12-20:* this entry first justified idempotence
+      by saying "the control plane re-announces the draining set on
+      every apply". That is false: `on_draining_nodes` fires only on
+      snapshot install (`state_machine.rs:917`).
+    - The real reason is that the same drain can arrive more than once:
+      a repeated `SetNodeDraining`, a snapshot install, the sync at
+      attach.
   - **Tests:**
     - `this_nodes_drain_reaches_its_lease_store`: through
       `dispatch_hook`, it covers another node's drain, this node's
@@ -9447,3 +9452,23 @@ check passed.
     escalation.
   - The Phase 18h lines for both stand as written. These notes record
     why neither was taken.
+- **I-PN6 snapshot and boot gaps closed (2026-12-20).**
+  - The new `PnfsDrainRecall::sync` takes the whole draining set. Every
+    known node in it is recalled and excluded; every other node is
+    readmitted.
+  - It runs in two places:
+    - from `on_draining_nodes`, the snapshot-install path, which before
+      neither recalled nor excluded;
+    - from `attach_pnfs_recall`, against the already-replicated set, as
+      the lease store does. A drain applied before the layout manager
+      existed was missed before.
+  - **Test:** `a_drain_by_snapshot_or_before_attach_reaches_new_layouts`
+    covers both paths. It failed on the snapshot path first, as part of
+    the recall test; it was split out because that test passed clippy's
+    100-line limit.
+  - **Mutants:** `I-PN6-snapshot-sync.patch` and
+    `I-PN6-attach-sync.patch`, both killed.
+  - **Also corrected:** the false "re-announces on every apply" claim,
+    in the lease-store doc, its test comment, the I-NG14 map row and
+    the phase 6 record. The doc edit made `I-NG14-drain-idempotent.patch`
+    stale; it is regenerated and still killed.
