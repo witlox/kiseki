@@ -2630,15 +2630,99 @@ pub fn authorize(leaf: Option<&[u8]>, rpc: &str) -> Result<String, Status> {
 /// Before D29f the check was an interceptor admitting OU=admin only, and
 /// before 2026-12-17 there was none: any certificate the cluster CA
 /// signed, a tenant's included, could drain nodes or change tuning.
+///
+/// The same guard fronts `LogService` and `AdminService` with their own
+/// checks ([`authorize_log_service`], [`authorize_admin_service`]),
+/// through [`Self::guarding`].
 #[derive(Clone)]
 pub struct StorageAdminAuthz<S> {
     inner: S,
+    check: CertCheck,
 }
 
+/// A per-RPC certificate check: the leaf certificate (if any) and the
+/// RPC name in, the identity to record or a refusal out.
+pub type CertCheck = fn(Option<&[u8]>, &str) -> Result<String, Status>;
+
 impl<S> StorageAdminAuthz<S> {
-    /// Guard `inner`.
+    /// Guard `inner` with the `StorageAdminService` table ([`authorize`]).
     pub fn new(inner: S) -> Self {
-        Self { inner }
+        Self::guarding(inner, authorize)
+    }
+
+    /// Guard `inner` with `check`.
+    pub fn guarding(inner: S, check: CertCheck) -> Self {
+        Self { inner, check }
+    }
+}
+
+/// `LogService` is node-internal: the gateway's append forwarder is its
+/// production caller (`kiseki-gateway/src/native/append_forwarder.rs`).
+/// Under TLS only a fabric node certificate may call any of its RPCs.
+/// Before 2026-12-20 nothing checked (D-ADV-1): a tenant workload's
+/// certificate could put any shard into maintenance or decrement another
+/// tenant's chunk refcount.
+///
+/// # Errors
+/// `PermissionDenied` without a certificate or without a fabric SAN.
+pub fn authorize_log_service(leaf: Option<&[u8]>, rpc: &str) -> Result<String, Status> {
+    let leaf =
+        leaf.ok_or_else(|| Status::permission_denied("LogService: client certificate required"))?;
+    kiseki_chunk_cluster::verify_fabric_san(leaf)
+        .map(|node| format!("fabric node {node}"))
+        .map_err(|_| {
+            Status::permission_denied(format!(
+                "LogService: {rpc} admits fabric node certificates only"
+            ))
+        })
+}
+
+/// The storage node's own `KeyManagerService` applies the role table the
+/// keyserver's delivering handler applies (`kiseki-keymanager/src/grpc.rs`,
+/// ADR-007 amendment): `RotateSystemKey` admits a keyserver certificate,
+/// `FetchMasterKey` a fabric node, `CurrentEpoch` and `Health` either. An
+/// RPC outside the table is refused. Before 2026-12-20 the node's instance
+/// checked nothing (`delivering: false`), so a tenant certificate could
+/// rotate the node's system key.
+///
+/// # Errors
+/// `PermissionDenied` without a certificate, without the role, or for an
+/// RPC outside the table.
+pub fn authorize_key_service(leaf: Option<&[u8]>, rpc: &str) -> Result<String, Status> {
+    use kiseki_transport::roles::{unique_cluster_role_id, ROLE_FABRIC, ROLE_KEYSERVER};
+    let leaf = leaf.ok_or_else(|| {
+        Status::permission_denied("KeyManagerService: client certificate required")
+    })?;
+    let roles: &[&str] = match rpc {
+        "RotateSystemKey" => &[ROLE_KEYSERVER],
+        "FetchMasterKey" => &[ROLE_FABRIC],
+        "CurrentEpoch" | "Health" => &[ROLE_FABRIC, ROLE_KEYSERVER],
+        _ => &[],
+    };
+    roles
+        .iter()
+        .find_map(|role| unique_cluster_role_id(leaf, role).map(|id| format!("{role} {id}")))
+        .ok_or_else(|| {
+            Status::permission_denied(format!(
+                "KeyManagerService: {rpc} admits only {roles:?} certificates"
+            ))
+        })
+}
+
+/// `AdminService` (snapshot create and restore) is a cluster admin's.
+/// Before 2026-12-20 neither RPC checked the caller.
+///
+/// # Errors
+/// `PermissionDenied` without a certificate carrying exactly the admin OU.
+pub fn authorize_admin_service(leaf: Option<&[u8]>, rpc: &str) -> Result<String, Status> {
+    use kiseki_transport::roles::AdminRole;
+    let leaf =
+        leaf.ok_or_else(|| Status::permission_denied("AdminService: client certificate required"))?;
+    match kiseki_transport::roles::admin_role(leaf) {
+        Some((AdminRole::ClusterAdmin, id)) => Ok(id),
+        _ => Err(Status::permission_denied(format!(
+            "AdminService: {rpc} requires a cluster-admin certificate (OU=admin)"
+        ))),
     }
 }
 
@@ -2679,7 +2763,7 @@ where
             .get::<tonic::transport::server::TlsConnectInfo<tonic::transport::server::TcpConnectInfo>>()
             .and_then(tonic::transport::server::TlsConnectInfo::peer_certs)
             .and_then(|certs| certs.first().map(|c| c.as_ref().to_vec()));
-        match authorize(leaf.as_deref(), &rpc) {
+        match (self.check)(leaf.as_deref(), &rpc) {
             Ok(id) => {
                 req.extensions_mut().insert(AdminIdentity(id));
                 Box::pin(self.inner.call(req))
@@ -2865,6 +2949,217 @@ mod tests {
         assert_eq!(
             authorize(None, "ClusterStatus").unwrap_err().code(),
             Code::PermissionDenied
+        );
+    }
+
+    fn fabric_cert(id: &str) -> Vec<u8> {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.subject_alt_names = vec![rcgen::SanType::URI(
+            rcgen::string::Ia5String::try_from(format!("spiffe://cluster/fabric/{id}")).unwrap(),
+        )];
+        let key = rcgen::KeyPair::generate().unwrap();
+        params.self_signed(&key).unwrap().der().to_vec()
+    }
+
+    fn tenant_cert() -> Vec<u8> {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.subject_alt_names = vec![rcgen::SanType::URI(
+            rcgen::string::Ia5String::try_from(format!(
+                "spiffe://cluster/org/{}",
+                uuid::Uuid::from_u128(42)
+            ))
+            .unwrap(),
+        )];
+        let key = rcgen::KeyPair::generate().unwrap();
+        params.self_signed(&key).unwrap().der().to_vec()
+    }
+
+    /// Escalation 2026-12-20 (D-ADV-1): `LogService` is node-internal.
+    /// Under TLS only a fabric node certificate may call it. Before the
+    /// fix any cluster-CA certificate, a tenant workload's included, could
+    /// put a shard in maintenance or decrement another tenant's chunk.
+    #[test]
+    fn log_service_admits_fabric_nodes_only() {
+        let node = fabric_cert("node-2");
+        assert_eq!(
+            authorize_log_service(Some(&node), "DecrementChunkRefcount").unwrap(),
+            "fabric node node-2"
+        );
+        for (who, cert) in [
+            ("tenant", Some(tenant_cert())),
+            ("admin", Some(role_cert("ops-alice", "admin"))),
+            ("none", None),
+        ] {
+            for rpc in [
+                "SetMaintenance",
+                "DecrementChunkRefcount",
+                "AppendDelta",
+                "ReadDeltas",
+            ] {
+                assert_eq!(
+                    authorize_log_service(cert.as_deref(), rpc)
+                        .unwrap_err()
+                        .code(),
+                    Code::PermissionDenied,
+                    "{who} reached LogService.{rpc}"
+                );
+            }
+        }
+    }
+
+    /// `StorageAdminAuthz::new` keeps the `StorageAdminService` table
+    /// (adversary finding 2): a fabric node may forward
+    /// `SubmitControlCommand` through it, which no other check admits.
+    #[tokio::test]
+    async fn new_guards_with_the_storage_admin_table() {
+        use tonic::codegen::Service as _;
+        let inner = tower::service_fn(|_req: tonic::codegen::http::Request<()>| async {
+            Ok::<_, std::convert::Infallible>(tonic::codegen::http::Response::new(
+                tonic::body::Body::empty(),
+            ))
+        });
+        let guard = StorageAdminAuthz::new(inner);
+        let node = fabric_cert("node-2");
+        assert!((guard.check)(Some(&node), SUBMIT_CONTROL_COMMAND).is_ok());
+        let sre = role_cert("bob", "sre-on-call");
+        assert!((guard.check)(Some(&sre), "ClusterStatus").is_ok());
+        let mut guard = guard;
+        let req = tonic::codegen::http::Request::builder()
+            .uri("/kiseki.v1.StorageAdminService/ClusterStatus")
+            .body(())
+            .unwrap();
+        let resp = guard.call(req).await.unwrap();
+        assert_eq!(
+            tonic::Status::from_header_map(resp.headers()).map(|s| s.code()),
+            Some(Code::PermissionDenied)
+        );
+    }
+
+    /// Escalation 2026-12-20, adversary finding 1: the storage node's own
+    /// `KeyManagerService` applies the keyserver's role table (ADR-007
+    /// amendment). Before the fix a tenant certificate could call
+    /// `RotateSystemKey` on the data port and mint epochs without bound.
+    #[test]
+    fn key_service_applies_the_keyserver_role_table() {
+        let node = fabric_cert("node-2");
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.subject_alt_names = vec![rcgen::SanType::URI(
+            rcgen::string::Ia5String::try_from("spiffe://cluster/keyserver/ks-1").unwrap(),
+        )];
+        let key = rcgen::KeyPair::generate().unwrap();
+        let keyserver = params.self_signed(&key).unwrap().der().to_vec();
+        for rpc in ["Health", "CurrentEpoch", "FetchMasterKey"] {
+            assert!(authorize_key_service(Some(&node), rpc).is_ok(), "{rpc}");
+        }
+        assert!(authorize_key_service(Some(&keyserver), "RotateSystemKey").is_ok());
+        assert!(authorize_key_service(Some(&keyserver), "CurrentEpoch").is_ok());
+        assert_eq!(
+            authorize_key_service(Some(&node), "RotateSystemKey")
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied,
+            "a node rotated the system key"
+        );
+        for (who, cert) in [
+            ("tenant", Some(tenant_cert())),
+            ("admin", Some(role_cert("ops-alice", "admin"))),
+            ("none", None),
+        ] {
+            for rpc in ["RotateSystemKey", "CurrentEpoch", "Health", "Unknown"] {
+                assert_eq!(
+                    authorize_key_service(cert.as_deref(), rpc)
+                        .unwrap_err()
+                        .code(),
+                    Code::PermissionDenied,
+                    "{who} reached KeyManagerService.{rpc}"
+                );
+            }
+        }
+        assert_eq!(
+            authorize_key_service(Some(&node), "SomethingNew")
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied,
+            "an RPC outside the table is open"
+        );
+    }
+
+    /// Escalation 2026-12-20: `AdminService` snapshots are a cluster
+    /// admin's. Before the fix `RestoreSnapshot` checked nothing.
+    #[test]
+    fn admin_service_admits_cluster_admins_only() {
+        assert_eq!(
+            authorize_admin_service(Some(&role_cert("ops-alice", "admin")), "RestoreSnapshot")
+                .unwrap(),
+            "CN=ops-alice"
+        );
+        for (who, cert) in [
+            ("tenant", Some(tenant_cert())),
+            ("sre", Some(role_cert("bob", "sre-incident-response"))),
+            ("fabric node", Some(fabric_cert("node-2"))),
+            ("none", None),
+        ] {
+            for rpc in ["CreateSnapshot", "RestoreSnapshot"] {
+                assert_eq!(
+                    authorize_admin_service(cert.as_deref(), rpc)
+                        .unwrap_err()
+                        .code(),
+                    Code::PermissionDenied,
+                    "{who} reached AdminService.{rpc}"
+                );
+            }
+        }
+    }
+
+    /// The guard applies the check it was built with: a request with no
+    /// TLS peer certificate is refused by the log-service check without
+    /// reaching the inner service.
+    #[tokio::test]
+    async fn the_guard_applies_its_own_check() {
+        use tonic::codegen::Service as _;
+        let reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&reached);
+        let inner = tower::service_fn(move |_req: tonic::codegen::http::Request<()>| {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            async {
+                Ok::<_, std::convert::Infallible>(tonic::codegen::http::Response::new(
+                    tonic::body::Body::empty(),
+                ))
+            }
+        });
+        let mut guard = StorageAdminAuthz::guarding(inner, authorize_log_service);
+        let req = tonic::codegen::http::Request::builder()
+            .uri("/kiseki.v1.LogService/SetMaintenance")
+            .body(())
+            .unwrap();
+        let resp = guard.call(req).await.unwrap();
+        let status = tonic::Status::from_header_map(resp.headers()).expect("a grpc-status");
+        assert_eq!(status.code(), Code::PermissionDenied);
+        assert!(
+            !reached.load(std::sync::atomic::Ordering::SeqCst),
+            "the inner service ran"
+        );
+
+        // A check that admits lets the request through: the guard uses the
+        // check it was given, not the StorageAdminService table.
+        let flag = std::sync::Arc::clone(&reached);
+        let inner = tower::service_fn(move |_req: tonic::codegen::http::Request<()>| {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            async {
+                Ok::<_, std::convert::Infallible>(tonic::codegen::http::Response::new(
+                    tonic::body::Body::empty(),
+                ))
+            }
+        });
+        let mut open = StorageAdminAuthz::guarding(inner, |_, _| Ok("anyone".to_owned()));
+        let req = tonic::codegen::http::Request::builder()
+            .uri("/kiseki.v1.LogService/SetMaintenance")
+            .body(())
+            .unwrap();
+        let _ = open.call(req).await.unwrap();
+        assert!(
+            reached.load(std::sync::atomic::Ordering::SeqCst),
+            "the guard ignored its check"
         );
     }
 

@@ -9,6 +9,7 @@
 - **Issue**: `auth_interceptor()` is a no-op pass-through, never attached to `LogServiceServer`
 - **Impact**: All LogService RPCs bypass tenant identity validation (I-Auth1, I-T1)
 - **Resolution**: Wire via `tonic::service::interceptor()`, implement OrgId extraction from peer certs
+- **Status (2026-12-20)**: open until 2026-12-20. Guarded under TLS as node-internal (fabric certificates only); see `specs/escalations/2026-12-20-snapshot-and-log-rpcs-check-no-caller.md`. The per-tenant OrgId check is still not built.
 
 ### D-ADV-2: S3 TLS flag silently ignored
 - **Location**: `crates/kiseki-gateway/src/s3_server.rs:149-153`

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2694,7 +2694,7 @@
+         Status::permission_denied("KeyManagerService: client certificate required")
+     })?;
+     let roles: &[&str] = match rpc {
+-        "RotateSystemKey" => &[ROLE_KEYSERVER],
++        "RotateSystemKey" => &[ROLE_KEYSERVER, ROLE_FABRIC], // MUTANT
+         "FetchMasterKey" => &[ROLE_FABRIC],
+         "CurrentEpoch" | "Health" => &[ROLE_FABRIC, ROLE_KEYSERVER],
+         _ => &[],

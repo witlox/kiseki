@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2647,7 +2647,7 @@
+ impl<S> StorageAdminAuthz<S> {
+     /// Guard `inner` with the `StorageAdminService` table ([`authorize`]).
+     pub fn new(inner: S) -> Self {
+-        Self::guarding(inner, authorize)
++        Self::guarding(inner, authorize_admin_service) // MUTANT
+     }
+ 
+     /// Guard `inner` with `check`.

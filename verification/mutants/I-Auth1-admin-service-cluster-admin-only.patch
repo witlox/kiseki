@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2687,7 +2687,7 @@
+     let leaf =
+         leaf.ok_or_else(|| Status::permission_denied("AdminService: client certificate required"))?;
+     match kiseki_transport::roles::admin_role(leaf) {
+-        Some((AdminRole::ClusterAdmin, id)) => Ok(id),
++        Some((_, id)) => Ok(id), // MUTANT: an SRE may restore a snapshot.
+         _ => Err(Status::permission_denied(format!(
+             "AdminService: {rpc} requires a cluster-admin certificate (OU=admin)"
+         ))),

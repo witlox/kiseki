@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2731,7 +2731,7 @@
+             .get::<tonic::transport::server::TlsConnectInfo<tonic::transport::server::TcpConnectInfo>>()
+             .and_then(tonic::transport::server::TlsConnectInfo::peer_certs)
+             .and_then(|certs| certs.first().map(|c| c.as_ref().to_vec()));
+-        match (self.check)(leaf.as_deref(), &rpc) {
++        match authorize(leaf.as_deref(), &rpc) { // MUTANT: the guard ignores its check.
+             Ok(id) => {
+                 req.extensions_mut().insert(AdminIdentity(id));
+                 Box::pin(self.inner.call(req))

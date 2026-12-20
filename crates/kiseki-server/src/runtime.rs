@@ -3965,11 +3965,34 @@ pub async fn run_main(
         };
     let control_svc =
         tonic::service::interceptor::InterceptedService::new(control_svc, control_interceptor);
-    let router = builder
-        .add_service(control_svc)
-        .add_service(key_svc)
-        .add_service(log_svc)
-        .add_service(admin_svc);
+    let router = builder.add_service(control_svc);
+    // Escalation 2026-12-20: with TLS, the node's `KeyManagerService` applies
+    // the keyserver's role table (`authorize_key_service`). Before, a tenant
+    // certificate could rotate the node's system key.
+    // Escalation 2026-12-20 (D-ADV-1): with TLS, `LogService` admits fabric
+    // node certificates only and `AdminService` cluster admins only. The
+    // data listener admits any cluster-CA certificate, a tenant's included,
+    // so before this both were open to every tenant workload.
+    let router = if cfg.tls.is_some() {
+        router
+            .add_service(crate::storage_admin::StorageAdminAuthz::guarding(
+                key_svc,
+                crate::storage_admin::authorize_key_service,
+            ))
+            .add_service(crate::storage_admin::StorageAdminAuthz::guarding(
+                log_svc,
+                crate::storage_admin::authorize_log_service,
+            ))
+            .add_service(crate::storage_admin::StorageAdminAuthz::guarding(
+                admin_svc,
+                crate::storage_admin::authorize_admin_service,
+            ))
+    } else {
+        router
+            .add_service(key_svc)
+            .add_service(log_svc)
+            .add_service(admin_svc)
+    };
     // ADR-025: StorageAdminService is for cluster admins, and for SREs on
     // the closed per-RPC tables of §H5 (D29f). With TLS configured the
     // guard refuses every other certificate or RPC and records the

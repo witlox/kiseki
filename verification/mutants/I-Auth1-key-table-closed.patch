@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2697,7 +2697,7 @@
+         "RotateSystemKey" => &[ROLE_KEYSERVER],
+         "FetchMasterKey" => &[ROLE_FABRIC],
+         "CurrentEpoch" | "Health" => &[ROLE_FABRIC, ROLE_KEYSERVER],
+-        _ => &[],
++        _ => &[ROLE_FABRIC], // MUTANT: an RPC outside the table is open.
+     };
+     roles
+         .iter()
