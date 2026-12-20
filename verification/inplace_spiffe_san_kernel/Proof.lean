@@ -1427,7 +1427,123 @@ private theorem spiffe_nonempty_proof :
   rw [hEq] at hC ⊢
   exact hC.1
 
-/-! ## Top-Level CrateTheorem (`8/8` bodies) -/
+/-! ## 9. `fabric_binding_admitted` (`body_8`) -/
+
+private noncomputable def fabricBindingArgs : List SymVal :=
+  [.scalar (.var 0 .i32 false), .bool (.var 1), .bool (.var 2)]
+
+private noncomputable def treeFabricBinding : SymPathTree :=
+  match symProgExecTree (entryProgForBody Captured.program 8) [] 48
+      (symProgEntry 8 Captured.body_8 fabricBindingArgs) with
+  | some t => t
+  | none => .ret (.conc .unit) []
+
+private theorem fabric_binding_proof :
+    (∀ args : List Val, ValidEntryArgs Captured.body_8 args →
+      WellFormed (entryProgForBody Captured.program 8) { args := args }) ∧
+    Spec.FabricBindingContract Captured.program := by
+  have hCore : ∀ (args : List Val),
+      ValidEntryArgs Captured.body_8 args →
+      match args with
+      | [.scalar sM, .bool isIp, .bool prod] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody Captured.program 8
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ ok : Bool,
+          Spec.SatisfiesIAuth1FabricBinding sM.bits.toNat isIp prod ok ∧
+          Behavior ep q (.returned ⟨.bool ok, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.bool ok, ⟨[]⟩⟩)
+      | _ => False := by
+    intro args hMatch
+    let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hMatch
+    let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
+    let ⟨v2, r2, hr2, hc2, hm2⟩ := checkArgsMatch_cons_iff.mp hm1
+    have hr3 : r2 = [] := checkArgsMatch_nil_iff.mp hm2
+    let ⟨b0, hv0, hTr0⟩ := checkVal_int_iff.mp hc0
+    let ⟨isIp, hv1⟩ := checkVal_bool_iff.mp hc1
+    let ⟨prod, hv2⟩ := checkVal_bool_iff.mp hc2
+    have hArgsEq : args = [.scalar ⟨.i32, false, b0⟩, .bool isIp, .bool prod] := by
+      rw [hr0, hr1, hr2, hr3, hv0, hv1, hv2]
+    rw [hArgsEq] at hMatch ⊢
+    dsimp only
+    have hM0 := toNat_lt_modulus_of_trunc hTr0
+    let env : SymEnv := fun n =>
+      match n with
+      | 0 => .scalar ⟨.i32, false, b0⟩
+      | 1 => .bool isIp
+      | _ => .bool prod
+    have hEv0 := symScalar_var_eval env 0 .i32 b0 rfl hTr0
+    have e1 := symBool_var_eval env 1 isIp rfl
+    have e2 := symBool_var_eval env 2 prod rfl
+    have hMap : fabricBindingArgs.map (SymVal.eval env) = [
+        .scalar ⟨.i32, false, b0⟩, .bool isIp, .bool prod] := by
+      dsimp only [fabricBindingArgs, List.map]
+      rw [symVal_var_eval env 0 .i32 b0 rfl hTr0,
+          symVal_bool_var_eval env 1 isIp rfl,
+          symVal_bool_var_eval env 2 prod rfl]
+    have hVE : ValidEntryArgs Captured.body_8 (fabricBindingArgs.map (SymVal.eval env)) := by
+      rw [hMap]; exact hMatch
+    let ok : Bool := decide (b0.toNat = 1) && !(isIp && prod)
+    have hHolds : SymTreeHolds (entryProgForBody Captured.program 8) env
+        (fun v => v = .bool ok) treeFabricBinding := by
+      dsimp only [treeFabricBinding, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
+      have hL1 : (BitVec.ofNat 128 1).toNat < intWidthModulus .i32 := by decide
+      have hBv1 : (BitVec.ofNat 128 1).toNat = 1 := rfl
+      have hTr1 : truncateBitsComp .i32 (BitVec.ofNat 128 1) = BitVec.ofNat 128 1 := rfl
+      refine ⟨fun hFEq => ?_, fun hTEq => ?_⟩
+      · have hCmp := symBool_cmp_eq_uint hEv0 (symScalar_lit_eval_uint env .i32 _ hL1) hM0 hL1
+        rw [hTr1, hCmp, hBv1] at hFEq
+        refine ⟨rfl, ?_⟩
+        dsimp only [SymVal.eval, SymBool.eval, ok]
+        rw [hFEq]; rfl
+      · have hCmp := symBool_cmp_eq_uint hEv0 (symScalar_lit_eval_uint env .i32 _ hL1) hM0 hL1
+        rw [hTr1, hCmp, hBv1] at hTEq
+        refine ⟨fun hFIp => ?_, fun hTIp => ?_⟩
+        · rw [e1] at hFIp
+          refine ⟨rfl, ?_⟩
+          dsimp only [SymVal.eval, SymBool.eval, ok]
+          rw [hTEq, hFIp]; rfl
+        · rw [e1] at hTIp
+          refine ⟨rfl, ?_⟩
+          dsimp only [SymVal.eval, SymBool.eval, ok]
+          rw [hTEq, hTIp]
+          exact congrArg (fun x => Val.bool (!x)) e2
+    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 8)
+      (cuts := []) (fuel := 48) rfl rfl env hVE (t := treeFabricBinding) rfl hHolds
+    dsimp only at hRes
+    rw [hMap] at hRes
+    have hSat : Spec.SatisfiesIAuth1FabricBinding b0.toNat isIp prod ok := by
+      dsimp only [Spec.SatisfiesIAuth1FabricBinding, ok]
+      cases h1 : decide (b0.toNat = 1) with
+      | false =>
+        exact ⟨fun h => (by cases h), fun h => False.elim ((of_decide_eq_false h1) h.1)⟩
+      | true =>
+        cases isIp with
+        | false =>
+          exact ⟨fun _ => ⟨of_decide_eq_true h1, fun h => (by cases h.1)⟩, fun _ => rfl⟩
+        | true =>
+          cases prod with
+          | true =>
+            exact ⟨fun h => (by cases h), fun h => False.elim (h.2 ⟨rfl, rfl⟩)⟩
+          | false =>
+            exact ⟨fun _ => ⟨of_decide_eq_true h1, fun h => (by cases h.2)⟩, fun _ => rfl⟩
+    exact ⟨hRes.1, hRes.2.2.1, ok, hSat, hRes.2.1, hRes.2.2.2 _ rfl⟩
+  refine ⟨?_, ⟨8, Captured.body_8, rfl, by decide, hCore⟩⟩
+  intro args hV
+  let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
+  let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
+  let ⟨v2, r2, hr2, hc2, hm2⟩ := checkArgsMatch_cons_iff.mp hm1
+  have hr3 : r2 = [] := checkArgsMatch_nil_iff.mp hm2
+  let ⟨b0, hv0, _⟩ := checkVal_int_iff.mp hc0
+  let ⟨isIp, hv1⟩ := checkVal_bool_iff.mp hc1
+  let ⟨prod, hv2⟩ := checkVal_bool_iff.mp hc2
+  have hEq : args = [.scalar ⟨.i32, false, b0⟩, .bool isIp, .bool prod] := by
+    rw [hr0, hr1, hr2, hr3, hv0, hv1, hv2]
+  have hC := hCore args hV
+  rw [hEq] at hC ⊢
+  exact hC.1
+
+/-! ## Top-Level CrateTheorem (`9/9` bodies) -/
 
 public theorem verify : Expected.claim := by
   have h0 := is_ascii_proof
@@ -1438,8 +1554,9 @@ public theorem verify : Expected.claim := by
   have h5 := san_unique_proof
   have h6 := idemp_len_proof
   have h7 := spiffe_nonempty_proof
+  have h8 := fabric_binding_proof
   refine ⟨rfl, rfl, rfl, rfl, rfl, by decide, ?_,
-          ⟨h0.2, h1.2, h2.2, h3.2, h4.2, h5.2, h6.2, h7.2⟩⟩
+          ⟨h0.2, h1.2, h2.2, h3.2, h4.2, h5.2, h6.2, h7.2, h8.2⟩⟩
   intro defId body hFound
   cases defId with
   | zero =>
@@ -1480,6 +1597,11 @@ public theorem verify : Expected.claim := by
                 | zero =>
                   have hEq : Captured.body_7 = body := Option.some.inj hFound
                   subst hEq; exact ⟨hFound, by decide, fun args hV _ => h7.1 args hV⟩
-                | succ _ => cases hFound
+                | succ d8 =>
+                  cases d8 with
+                  | zero =>
+                    have hEq : Captured.body_8 = body := Option.some.inj hFound
+                    subst hEq; exact ⟨hFound, by decide, fun args hV _ => h8.1 args hV⟩
+                  | succ _ => cases hFound
 
 end Proof

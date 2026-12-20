@@ -100,3 +100,15 @@ pub const fn idempotency_key_len_valid(len: u64) -> bool {
 pub const fn spiffe_domain_and_path_nonempty(domain_len: u64, nonempty_path_segments: u64) -> bool {
     domain_len > 0 && nonempty_path_segments > 0
 }
+
+/// `I-Auth1` (D32a, D38b S3a): a fabric certificate's node identity binds to
+/// a Raft voter only when exactly one voter carries it, and an IP identity
+/// is refused in production.
+#[must_use]
+pub const fn fabric_binding_admitted(
+    matching_voters: u32,
+    identity_is_ip: bool,
+    production: bool,
+) -> bool {
+    matching_voters == 1 && !(identity_is_ip && production)
+}
