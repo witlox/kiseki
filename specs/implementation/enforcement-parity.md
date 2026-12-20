@@ -10767,3 +10767,26 @@ check passed.
     - Pre-existing: ADR-041 keys the per-peer cap on the certificate
       fingerprint, while the code keys it on peer IP. Escalated as
       `specs/escalations/2026-12-20-adr-041-per-peer-cap-keyed-on-cert-code-keys-on-ip.md`.
+- **D38b S3f merged (#468, 2026-12-20).**
+- **Kernel-coverage gate fix (2026-12-20, branch
+  `parity/kernel-coverage-module-use`):** resolves
+  `specs/escalations/2026-12-20-kernel-coverage-counts-a-module-use-as-a-live-wrapper.md`.
+  - A module-level `use` is no longer a live caller. An `as` alias is
+    chased to its callers.
+  - `ANY_FN` now parses `pub(crate)`, `pub(super)` and `pub(in …)`
+    functions. Before, their bodies were credited to the preceding scope.
+  - **Re-measured:** depth 1 is unchanged at **136/155** (19 orphaned, 19
+    allowlisted). Wrapper-only went from **8 to 9**
+    (`can_remove_device_state`); test-only went from **28 to 30**
+    (`shard_code_accepts_writes`, `is_consumer_stalled`). These are the
+    escalation's predicted drop, shown in depth 2 because each kernel is
+    also called by name in its file.
+  - New `--self-test` (9 synthetic verdicts) runs in `make kernel-coverage`
+    and in the CI job of the same name, which keeps its name for ruleset
+    `main-2`. Both fixes failed the self-test before they landed.
+  - Figures were updated in `CLAUDE.md`, `specs/fidelity/INDEX.md` (which
+    was stale at 127/152 from 2026-12-18) and
+    `docs/architecture/formal-verification.md` (stale at 119/145).
+  - The three kernels newly marked wrapper-only or test-only are rules
+    that were credited as shipped. Each is owed a production caller or an
+    explicit UNBUILT mark.

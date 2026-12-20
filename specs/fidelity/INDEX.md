@@ -26,7 +26,7 @@
 > | Anneal MIR units | **24**, `EXPECTED_UNITS=24` | `verification/verify.sh:17`, 24 `verification/inplace_*` |
 > | Lean protocol modules | **10** + an `AllProtocols` aggregator. 4 were retired 2026-12-15, and all 10 are bridged to the theorem, most conditionally | `verification/protocols/`; verdicts in `enforcement-parity.md` Phases 23b and 23c |
 > | Mechanized theorem | `kiseki_safety`: T∧O∧D∧R∧I∧N∧A and `π_adm` **derived from 45 lemmas**, satisfiable and non-vacuous. (N) is symbolic, with computational soundness assumed. (P) is stated and **not proved** (2026-12-15) | `verification/theorem/` (29 modules incl. 11 bridge); `specs/theorem.md` §8 |
-> | Kernel coverage | **127 / 152** referenced from production — 25 orphaned, 25 allowlisted, **8 wrapper-only, 28 test-only** (2026-12-18) | `make kernel-coverage` |
+> | Kernel coverage | **136 / 155** referenced from production — 19 orphaned, 19 allowlisted, **9 wrapper-only, 30 test-only** (2026-12-20, after the gate stopped counting a module-level `use` as a live caller) | `make kernel-coverage` |
 > | Safety lemma obligations | **9** ENFORCED, **13** WIRED, **23** UNBUILT of 45 (2026-12-18, after I-C2b) | `make lemma-obligations` |
 >
 > **The formal-verification lane is the project's correctness mechanism, and

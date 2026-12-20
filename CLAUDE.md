@@ -117,15 +117,18 @@ an id reports neither pass nor fail for it.** Zero unsupported claims is
 not evidence that every claim was examined.
 
 Kernel coverage is **136/155** referenced from production (19 orphaned,
-19 allowlisted, 8 wrapper-only, 28 test-only; 2026-12-20, after
+19 allowlisted, 9 wrapper-only, 30 test-only; 2026-12-20, after
 `stream_open_admitted`, `lease_acquire_on_node_allowed`,
 `node_eligible_for_new_layout`, `workflow_ref_write_policy_outcome`,
 `pnfs_fh_valid_on_ds` and the new `pnfs_fh_valid_on_ds_legacy_stripe`
 (Phase 19b), then `next_monotonic_inode` and the new
 `inode_successor_exists` (Phase 19a) gained callers; then
-`fabric_binding_admitted` was added (D38b S3a), which the gate counts as
-referenced although its only caller, `bind_fabric_identity`, is itself
-called only from its own `#[cfg(test)]` module until S3d) — not an
+`fabric_binding_admitted` was added (D38b S3a), which the gate counts
+live through the S3d handler although nothing mounts that handler until
+step 2d; then the gate stopped counting a module-level `use` as a live
+caller and started parsing `pub(crate) fn`, which moved
+`can_remove_device_state` to wrapper-only and `shard_code_accepts_writes`
+and `is_consumer_stalled` to test-only) — not an
 enforcement figure. A proof does not imply a caller.
 
 BDD acceptance: **408 scenarios executed by Tier 2**, all passing (push

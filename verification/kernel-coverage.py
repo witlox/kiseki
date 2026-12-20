@@ -83,8 +83,11 @@ PUB_FN = re.compile(
     r'^\s*pub\s+(?:(?:const|unsafe|safe|extern\s+"[^"]*")\s+)*fn\s+([a-z_][a-z_0-9]*)',
     re.MULTILINE,
 )
+# `pub(crate)`, `pub(super)` and `pub(in path)` are visibilities too: before
+# 2026-12-20 only bare `pub` matched, so a restricted-visibility function's
+# body was credited to whatever preceded it (often `<module>`, always live).
 ANY_FN = re.compile(
-    r'^\s*(?:pub\s+)?(?:(?:const|unsafe|safe|async|extern\s+"[^"]*")\s+)*fn\s+([a-z_][a-z_0-9]*)'
+    r'^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|unsafe|safe|async|extern\s+"[^"]*")\s+)*fn\s+([a-z_][a-z_0-9]*)'
 )
 
 # `impl <Trait> for <Type>` -- captures the trait path. Generic args on either
@@ -264,8 +267,17 @@ def referencing_fns(
     """
     call = re.compile(rf"\b{re.escape(name)}\s*\(")
     use = re.compile(rf"\buse\b.*\b{re.escape(name)}\b")
+    alias = re.compile(rf"\b{re.escape(name)}\s+as\s+([A-Za-z_][A-Za-z_0-9]*)")
     path_ref = re.compile(rf"::\s*{re.escape(name)}\b(?!\s*\()")
     out = set()
+    # A module-level `use` is an import, not a caller (escalation
+    # 2026-12-20): before, it recorded the pseudo-caller `<module>`, which
+    # `wrapper_is_live` treated as live whatever called the module's
+    # functions. Now the import records nothing itself. Callers under the
+    # kernel's own name are found by the scan anyway; an `as` alias is
+    # chased to its callers, in the same file for a private `use`, anywhere
+    # for a `pub use` re-export.
+    aliases: list[tuple[Path | None, str]] = []
     for p, rows in index.items():
         if exclude_file is not None and p == exclude_file:
             continue
@@ -277,8 +289,23 @@ def referencing_fns(
                 continue
             if exclude_fn is not None and p == exclude_fn[0] and encl == exclude_fn[1]:
                 continue
+            if encl is None and use.search(text):
+                m = alias.search(text)
+                if m:
+                    scope = None if re.match(r"\s*pub\b", text) else p
+                    aliases.append((scope, m.group(1)))
+                continue
             if call.search(text) or use.search(text) or path_ref.search(text):
                 out.add(f"{rel}::{encl or '<module>'}")
+    for scope, local in aliases:
+        for w in referencing_fns(
+            local,
+            {p: r for p, r in index.items() if scope is None or p == scope},
+            exclude_file=exclude_file,
+            exclude_fn=exclude_fn,
+            include_tests=include_tests,
+        ):
+            out.add(w)
     return out
 
 
@@ -286,7 +313,9 @@ def wrapper_is_live(w: str, index: dict, roots: set[str]) -> bool:
     """Is wrapper `w` ('relpath::fn') reachable from production?"""
     wfn = w.rsplit("::", 1)[1]
     if wfn == "<module>":
-        return True  # module-level use/const: treat as live
+        # Module-level code that is not a `use` (a `const` or `static`
+        # initialiser) is evaluated with the module: live.
+        return True
     if w in roots:
         return True
     wpath = REPO / w.rsplit("::", 1)[0]
@@ -325,8 +354,137 @@ ALLOW_HEADER = [
 ]
 
 
+def classify(
+    fn: str, kpath: Path, index: dict, roots: set[str]
+) -> tuple[str, list[str]]:
+    """The verdict for kernel function `fn` defined in `kpath`.
+
+    Returns `(verdict, via)`, verdict one of:
+      "live"       a referencing function is reachable from production;
+      "dead"       referenced only from functions nothing calls;
+      "test_only"  referenced in production only from functions that tests
+                   reach, or only from test code;
+      "orphan"     not referenced from production at all (depth 1); `via`
+                   lists any test-code referrers.
+    """
+    wrappers = referencing_fns(fn, index, exclude_file=kpath)
+    if not wrappers:
+        tw = referencing_fns(fn, index, exclude_file=kpath, include_tests=True)
+        return "orphan", sorted(tw)
+    live = [w for w in sorted(wrappers) if wrapper_is_live(w, index, roots)]
+    if live:
+        return "live", live
+    reachable_in_tests = [
+        w for w in sorted(wrappers) if wrapper_is_test_reachable(w, index)
+    ]
+    if reachable_in_tests:
+        return "test_only", reachable_in_tests
+    return "dead", sorted(wrappers)
+
+
+SELF_TEST_KERNEL = """\
+pub fn rule_live() -> bool { true }
+pub fn rule_dead() -> bool { true }
+pub fn rule_const() -> bool { true }
+pub fn rule_test() -> bool { true }
+pub fn rule_unused_import() -> bool { true }
+pub fn rule_alias() -> bool { true }
+pub fn rule_test_caller() -> bool { true }
+pub fn rule_crate_dead() -> bool { true }
+pub fn rule_super_live() -> bool { true }
+"""
+
+SELF_TEST_USER = """\
+use crate::k_kernel::{rule_const, rule_dead, rule_live, rule_test_caller, rule_unused_import};
+use crate::k_kernel::rule_alias as aliased;
+use crate::k_kernel::{rule_crate_dead, rule_super_live};
+
+const LIMIT: bool = rule_const();
+
+pub fn live_caller() -> bool {
+    rule_live() && aliased()
+}
+
+fn dead_caller() -> bool {
+    rule_dead()
+}
+
+fn tested_caller() -> bool {
+    rule_test_caller()
+}
+
+pub(crate) fn crate_caller() -> bool {
+    rule_crate_dead()
+}
+
+pub(super) fn super_caller() -> bool {
+    rule_super_live()
+}
+
+fn main() {
+    live_caller();
+    super_caller();
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t() {
+        super::tested_caller();
+        crate::k_kernel::rule_test();
+    }
+}
+"""
+
+SELF_TEST_EXPECT = {
+    "rule_live": "live",
+    "rule_dead": "dead",
+    "rule_const": "live",
+    "rule_test": "orphan",
+    "rule_unused_import": "orphan",
+    "rule_alias": "live",
+    "rule_test_caller": "test_only",
+    "rule_crate_dead": "dead",
+    "rule_super_live": "live",
+}
+
+
+def self_test() -> int:
+    """Classify a synthetic crate and compare with the expected verdicts.
+
+    Pins the module-level `use` resolution (escalation 2026-12-20): an import
+    is not a caller; the functions in that file that call the kernel are.
+    """
+    import shutil
+
+    root = REPO / "target" / "test-tmp" / "kernel-coverage-self-test"
+    shutil.rmtree(root, ignore_errors=True)
+    src = root / "crates" / "fixture" / "src"
+    src.mkdir(parents=True)
+    kpath = src / "k_kernel.rs"
+    kpath.write_text(SELF_TEST_KERNEL)
+    (src / "user.rs").write_text(SELF_TEST_USER)
+    try:
+        index, roots = build_index(sorted(src.glob("*.rs")))
+        failed = 0
+        for fn, want in SELF_TEST_EXPECT.items():
+            got, via = classify(fn, kpath, index, roots)
+            if got != want:
+                failed += 1
+                print(f"self-test FAIL {fn}: want {want}, got {got} via {via}")
+        print(
+            f"kernel-coverage self-test: {len(SELF_TEST_EXPECT) - failed}/"
+            f"{len(SELF_TEST_EXPECT)} verdicts as expected"
+        )
+        return 1 if failed else 0
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def main() -> int:
     args = sys.argv[1:]
+    if "--self-test" in args:
+        return self_test()
     update = "--update-allow" in args
     report = "--report" in args
 
@@ -344,23 +502,15 @@ def main() -> int:
         stem = path.stem
         for fn in PUB_FN.findall(path.read_text(errors="replace")):
             total += 1
-            wrappers = referencing_fns(fn, index, exclude_file=path)
-            if not wrappers:
-                # Nothing in production references it. Is it test-reachable?
-                tw = referencing_fns(fn, index, exclude_file=path, include_tests=True)
+            verdict, via = classify(fn, path, index, roots)
+            if verdict == "orphan":
                 orphans.append(f"{stem}::{fn}")
-                if tw:
-                    test_only.append((f"{stem}::{fn}", sorted(tw)))
-                continue
-            live = [w for w in sorted(wrappers) if wrapper_is_live(w, index, roots)]
-            if not live:
-                reachable_in_tests = [
-                    w for w in sorted(wrappers) if wrapper_is_test_reachable(w, index)
-                ]
-                if reachable_in_tests:
-                    test_only.append((f"{stem}::{fn}", reachable_in_tests))
-                else:
-                    dead_wrapper.append((f"{stem}::{fn}", sorted(wrappers)))
+                if via:
+                    test_only.append((f"{stem}::{fn}", via))
+            elif verdict == "test_only":
+                test_only.append((f"{stem}::{fn}", via))
+            elif verdict == "dead":
+                dead_wrapper.append((f"{stem}::{fn}", via))
 
     allow = set()
     if ALLOW.is_file():
