@@ -1,0 +1,17 @@
+diff --git a/crates/kiseki-audit/src/origin.rs b/crates/kiseki-audit/src/origin.rs
+--- a/crates/kiseki-audit/src/origin.rs
++++ b/crates/kiseki-audit/src/origin.rs
+@@ -41,12 +41,7 @@
+     pub fn open(data_dir: &Path) -> io::Result<Self> {
+         let path = data_dir.join(EPOCH_FILE);
+         let previous = match std::fs::read_to_string(&path) {
+-            Ok(text) => text.trim().parse::<u64>().map_err(|e| {
+-                io::Error::new(
+-                    io::ErrorKind::InvalidData,
+-                    format!("{}: not an epoch: {e}", path.display()),
+-                )
+-            })?,
++            Ok(text) => text.trim().parse::<u64>().unwrap_or(0), // MUTANT (D29a): corrupt reads as fresh.
+             Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+             Err(e) => return Err(e),
+         };

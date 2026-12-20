@@ -9167,3 +9167,58 @@ check passed.
     Both fail their tests.
   - Nothing registers an authenticated dispatcher yet. The audit forward
     handler (2c-2) is its first caller, and waits on D32a–c.
+- **D29a restart-safe `origin_seq` built (2026-12-19), the defect the 2c
+  architect pass designed out:** `kiseki_audit::origin::OriginSequence`.
+  - Each open takes a fresh boot epoch from
+    `<data_dir>/audit-origin-epoch` and persists it before returning:
+    written, synced, renamed into place, directory synced.
+  - Values are `epoch << 40 | counter`. Every value from a later boot
+    exceeds every value from an earlier one, so the state machine's
+    window, which evicts its smallest entries first, also forgets earlier
+    boots first.
+  - A missing file is a fresh node, starting at epoch 1. A corrupt file
+    refuses to open; it is never reset.
+  - An exhausted boot (2^40 values) returns `None`; it never wraps into
+    the next epoch's range.
+  - **Tests:**
+    - `a_restarted_node_never_reissues_an_origin_seq`;
+    - `a_corrupt_epoch_file_is_refused_not_reset`;
+    - `an_exhausted_boot_hands_out_nothing`.
+  - **Mutants:**
+    - `D29a-origin-epoch-persist.patch`: the epoch is not persisted;
+    - `D29a-origin-epoch-reset.patch`: a corrupt file reads as fresh.
+    Both fail their tests.
+  - No production caller yet. The 2c-2 forwarding client and the leader's
+    own `AppendEventFrom` path are its callers.
+- **Adversary review of 2c-1 (#440), 2026-12-19: verdict "merge with
+  follow-ups", no blocker.** M1 and M2 must land before 2c-2 relies on
+  this code.
+  - **M1:** the client aux pool was keyed by `(addr, tls.is_some())`.
+    Two client identities dialling one address in one process would
+    share a connection, so a single-process 3-node test would credit
+    every forward to the first node. Fixed in the follow-up: the key
+    carries the config's identity.
+  - **M2:** the tests could not catch two plausible wrong
+    implementations:
+    - `chain.last()` instead of `chain.first()`, because the client sent
+      only its leaf;
+    - a peer kept per listener instead of per connection.
+    The follow-up presents `[leaf, ca]`, runs two identities on one
+    listener, and pins that a V2 frame never reaches an authenticated
+    handler.
+  - **L1:** `unique_cluster_role_id` read only the first SAN extension.
+    webpki already rejects a repeated SAN at the handshake; the
+    follow-up uses the unique-extension accessor anyway.
+  - **L2, carried to 2c-2:**
+    - `SpiffeId::parse` drops empty segments.
+    - `u64::from_str` accepts `node-+2` and `node-02`, so the handler
+      must format the parsed id back and require it to equal the SAN
+      text.
+  - **Confirmed fine:**
+    - Production always hands the handler a certificate the handshake
+      verified: client auth is mandatory and the fabric role is
+      required.
+    - The peer is captured per connection.
+    - V2 cannot reach an authenticated handler.
+    - Plain-aux-first ordering cannot be exploited.
+    - No new DoS surface.
