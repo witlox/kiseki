@@ -217,6 +217,13 @@ impl PnfsDrainRecall {
         };
         self.mgr.recall_for_node(NodeId(node), addr, now_ms, now_ms)
     }
+
+    /// `node`'s drain was cancelled: new layouts may name its DS again.
+    pub fn on_undrain(&self, node: u64) {
+        if let Some(addr) = self.ds_by_node.get(&node) {
+            self.mgr.ds_drain_cancelled(addr);
+        }
+    }
 }
 
 pub struct ShardStoreApplyHook {
@@ -468,6 +475,8 @@ impl ApplyHook for ShardStoreApplyHook {
                     "pNFS layouts recalled for drain (ADR-038)"
                 );
             }
+        } else if let Some(recall) = self.pnfs_recall.get() {
+            recall.on_undrain(node_id.0);
         }
     }
 
@@ -1098,6 +1107,21 @@ mod tests {
         );
         OpenRaftControlStore::dispatch_hook(&hook, &drain(false));
         assert_eq!(mgr.recall_log().len(), 1, "a cancel recalls nothing");
+        // ...and, once cancelled, node 2's DS is back in new layouts
+        // (ADR-038: only a draining node is excluded).
+        let after = mgr.layout_get(
+            OrgId(Uuid::from_u128(1)),
+            kiseki_common::ids::NamespaceId(Uuid::from_u128(2)),
+            kiseki_common::ids::CompositionId(Uuid::from_u128(10)),
+            0,
+            1_048_576,
+            LayoutIoMode::Read,
+            3_000,
+        );
+        assert!(
+            after.stripes.iter().any(|s| s.ds_addr == addrs[1]),
+            "a cancelled drain still kept the DS out of new layouts"
+        );
     }
 
     /// ADR-042 §16.1 phase 6 / I-NG14: this node's replicated drain puts

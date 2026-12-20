@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/store.rs b/crates/kiseki-server/src/cluster_control/store.rs
+--- a/crates/kiseki-server/src/cluster_control/store.rs
++++ b/crates/kiseki-server/src/cluster_control/store.rs
+@@ -476,7 +476,7 @@
+                 );
+             }
+         } else if let Some(recall) = self.pnfs_recall.get() {
+-            recall.on_undrain(node_id.0);
++            let _ = recall; // MUTANT (I-PN6): a cancel never readmits the DS.
+         }
+     }
+ 

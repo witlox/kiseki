@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/pnfs.rs b/crates/kiseki-gateway/src/pnfs.rs
+--- a/crates/kiseki-gateway/src/pnfs.rs
++++ b/crates/kiseki-gateway/src/pnfs.rs
+@@ -986,7 +986,7 @@
+         let mut inner = self.inner.lock().lock_or_die("pnfs.inner");
+         // Marked under the same lock as the recall, so a LAYOUTGET racing
+         // the recall cannot cache a new layout naming this DS.
+-        inner.draining_ds.insert(ds_addr.to_owned());
++        // MUTANT (I-PN6): the recall no longer marks the DS draining.
+         let to_remove: Vec<CompositionId> = inner
+             .cache
+             .iter()
