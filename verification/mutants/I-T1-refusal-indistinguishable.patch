@@ -1,0 +1,17 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2949,12 +2949,7 @@
+         if let Some(ns) = ns_for_pool.as_ref() {
+             if ns.tenant_id != req.tenant_id {
+                 tracing::warn!("gateway write: rejected — namespace belongs to another tenant");
+-                return Err(GatewayError::NamespaceNotFound(
+-                    kiseki_composition::error::CompositionError::NamespaceNotFound(
+-                        req.namespace_id,
+-                    )
+-                    .to_string(),
+-                ));
++                return Err(GatewayError::NamespaceNotFound(format!("namespace {} not found", req.namespace_id.0))); // MUTANT: a distinguishable refusal
+             }
+         }
+         let preferred_class = req

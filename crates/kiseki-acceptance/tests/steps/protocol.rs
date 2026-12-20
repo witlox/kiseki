@@ -585,7 +585,8 @@ async fn then_stateid_invalid(w: &mut KisekiWorld) {
 
 #[given(regex = r#"^a file "([^"]*)" exists in the namespace$"#)]
 async fn given_file_exists(w: &mut KisekiWorld, name: String) {
-    w.ensure_namespace("default", "shard-default");
+    w.ensure_namespace_in_gateway("default", "shard-default")
+        .await;
     let resp = w.gateway_write("default", name.as_bytes()).await.unwrap();
     w.last_composition_id = Some(resp.composition_id);
 }
@@ -875,7 +876,8 @@ async fn then_etag_returned(w: &mut KisekiWorld) {
 
 #[given(regex = r#"^an object "([^"]*)" was uploaded with body "([^"]*)"$"#)]
 async fn given_uploaded(w: &mut KisekiWorld, _key: String, body: String) {
-    w.ensure_namespace("default", "shard-default");
+    w.ensure_namespace_in_gateway("default", "shard-default")
+        .await;
     let resp = w.gateway_write("default", body.as_bytes()).await.unwrap();
     w.last_composition_id = Some(resp.composition_id);
 }
@@ -938,7 +940,8 @@ async fn when_delete(w: &mut KisekiWorld, _bucket: String) {
 
 #[given(regex = r#"^objects "([^"]*)" and "([^"]*)" exist in bucket "([^"]*)"$"#)]
 async fn given_objects_in_bucket(w: &mut KisekiWorld, a: String, b: String, _bucket: String) {
-    w.ensure_namespace("default", "shard-default");
+    w.ensure_namespace_in_gateway("default", "shard-default")
+        .await;
     let _ = w.gateway_write("default", a.as_bytes()).await;
     let _ = w.gateway_write("default", b.as_bytes()).await;
 }
@@ -1042,7 +1045,8 @@ async fn then_key_count_0(w: &mut KisekiWorld) {
 
 #[given(regex = r#"^objects "([^"]*)", "([^"]*)", "([^"]*)" exist$"#)]
 async fn given_three_objects(w: &mut KisekiWorld, a: String, b: String, c: String) {
-    w.ensure_namespace("default", "shard-default");
+    w.ensure_namespace_in_gateway("default", "shard-default")
+        .await;
     let _ = w.gateway_write("default", a.as_bytes()).await;
     let _ = w.gateway_write("default", b.as_bytes()).await;
     let _ = w.gateway_write("default", c.as_bytes()).await;
@@ -1367,7 +1371,8 @@ async fn when_read_beyond_eof(w: &mut KisekiWorld) {
 
 #[when(regex = r#"^the client sends COMPOUND with SEQUENCE \+ WRITE with data "([^"]*)"$"#)]
 async fn when_seq_write_data(w: &mut KisekiWorld, data: String) {
-    w.ensure_namespace("default", "shard-default");
+    w.ensure_namespace_in_gateway("default", "shard-default")
+        .await;
     let resp = w.gateway_write("default", data.as_bytes()).await.unwrap();
     w.last_composition_id = Some(resp.composition_id);
     w.last_error = None;
@@ -1572,7 +1577,8 @@ async fn given_file_compound(w: &mut KisekiWorld) {
 
 #[given("a small file exists")]
 async fn given_small_file(w: &mut KisekiWorld) {
-    w.ensure_namespace("default", "shard-default");
+    w.ensure_namespace_in_gateway("default", "shard-default")
+        .await;
     let resp = w
         .gateway_write("default", b"small-file-data")
         .await
@@ -1582,7 +1588,8 @@ async fn given_small_file(w: &mut KisekiWorld) {
 
 #[given(regex = r#"^a file "([^"]*)" exists$"#)]
 async fn given_file_exists_short(w: &mut KisekiWorld, name: String) {
-    w.ensure_namespace("default", "shard-default");
+    w.ensure_namespace_in_gateway("default", "shard-default")
+        .await;
     let resp = w.gateway_write("default", name.as_bytes()).await.unwrap();
     w.last_composition_id = Some(resp.composition_id);
 }
@@ -1666,7 +1673,8 @@ async fn when_seq_session(w: &mut KisekiWorld) {
 
 #[when("the client sends COMPOUND with WRITE + GETFH")]
 async fn when_write_getfh(w: &mut KisekiWorld) {
-    w.ensure_namespace("default", "shard-default");
+    w.ensure_namespace_in_gateway("default", "shard-default")
+        .await;
     let resp = w
         .gateway_write("default", b"nfs4-write-getfh")
         .await

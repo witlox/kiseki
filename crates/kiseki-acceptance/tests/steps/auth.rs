@@ -1170,12 +1170,22 @@ async fn then_tuning_audited(w: &mut KisekiWorld, actor: String) {
     let expected = w.cluster.name_index_state["ia6-expected"].clone();
     let guard = w.cluster.cluster_guard.as_ref().expect("no cluster");
     let events = crate::steps::multi_node_admin::audit_events_on_node(guard.node(1)).await;
-    let hit = events.iter().any(|e| {
-        e.get("description").and_then(serde_json::Value::as_str) == Some(expected.as_str())
-            && e.get("actor").and_then(serde_json::Value::as_str) == Some(actor.as_str())
-    });
+    // Since `b2a3a6bb` the change is recorded before it acts
+    // (`: requested`) and again once it took effect (`: applied`). Both
+    // must be present, in that order, with the admin as actor.
+    let seq_of = |phase: &str| {
+        let want = format!("{expected}: {phase}");
+        events.iter().find_map(|e| {
+            (e.get("description").and_then(serde_json::Value::as_str) == Some(want.as_str())
+                && e.get("actor").and_then(serde_json::Value::as_str) == Some(actor.as_str()))
+            .then(|| e.get("sequence").and_then(serde_json::Value::as_u64))
+            .flatten()
+        })
+    };
+    let (requested, applied) = (seq_of("requested"), seq_of("applied"));
     assert!(
-        hit,
-        "I-A6: no audit event `{expected}` by `{actor}` on node-1. Events: {events:?}"
+        matches!((requested, applied), (Some(r), Some(a)) if r < a),
+        "I-A6: expected `{expected}: requested` then `: applied` by `{actor}` on node-1 \
+         (got {requested:?}, {applied:?}). Events: {events:?}"
     );
 }

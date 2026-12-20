@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2947,7 +2947,7 @@
+         // sooner than the missing-namespace path, which fails only at
+         // `create` after the chunk writes: a timing difference, recorded.
+         if let Some(ns) = ns_for_pool.as_ref() {
+-            if ns.tenant_id != req.tenant_id {
++            if false && ns.tenant_id != req.tenant_id { // MUTANT (I-T1)
+                 tracing::warn!("gateway write: rejected — namespace belongs to another tenant");
+                 return Err(GatewayError::NamespaceNotFound(
+                     kiseki_composition::error::CompositionError::NamespaceNotFound(
