@@ -471,8 +471,9 @@ impl ShardSmInner {
     }
 
     /// `Some(Refused)` when the shard does not admit writes (I-O6, through
-    /// the proven kernel). Checked at the top of every write arm, before any
-    /// mutation, so the leader's advisory precheck is backed by a
+    /// the proven kernel). Checked at the top of every delta-writing arm
+    /// (`AppendDelta`, `ChunkAndDelta`, `IncorporateIntent` and
+    /// `IncorporateIntents`), before any mutation, so the leader's advisory precheck is backed by a
     /// deterministic refusal on every replica (adversary review of #470,
     /// F2b).
     fn write_refusal(&self) -> Option<LogResponse> {
@@ -1227,6 +1228,9 @@ impl ShardSmInner {
                 perspective_seq,
                 inline_payloads,
             } => {
+                if let Some(refused) = self.write_refusal() {
+                    return refused;
+                }
                 let item = IncorporateItem {
                     tenant_id_bytes: *tenant_id_bytes,
                     operation: *operation,
@@ -2913,14 +2917,17 @@ mod tests {
     /// write prechecked before `SetMaintenance` or `SetShardState(Retiring)`
     /// committed after it.
     #[test]
+    #[allow(clippy::too_many_lines)] // four commands, a seed and two states, inline
     fn write_commands_are_refused_at_apply_when_the_shard_does_not_admit() {
         type Set = fn(&mut ShardSmInner);
         let tenant = org(1);
+        // Chunks ride along so a guard placed after the refcount update is
+        // caught (#471 review: with empty chunk lists it was not).
         let append = LogCommand::AppendDelta {
             tenant_id_bytes: tenant,
             operation: 0,
             hashed_key: [1; 32],
-            chunk_refs: vec![],
+            chunk_refs: vec![cref(chunk(1))],
             payload: vec![1; 4],
             has_inline_data: false,
         };
@@ -2928,10 +2935,29 @@ mod tests {
             tenant_id_bytes: tenant,
             operation: 0,
             hashed_key: [2; 32],
-            chunk_refs: vec![],
+            chunk_refs: vec![cref(chunk(2))],
             payload: vec![2; 4],
             has_inline_data: false,
-            new_chunks: vec![],
+            new_chunks: vec![NewChunkMeta {
+                chunk_id: chunk(2),
+                placement: vec![1, 2, 3],
+                original_len: 4,
+            }],
+            inline_payloads: vec![],
+        };
+        let incorporate_one = LogCommand::IncorporateIntent {
+            tenant_id_bytes: tenant,
+            operation: 0,
+            hashed_key: [4; 32],
+            chunk_refs: vec![],
+            payload: vec![4; 4],
+            has_inline_data: false,
+            new_chunks: vec![NewChunkMeta {
+                chunk_id: chunk(4),
+                placement: vec![1, 2, 3],
+                original_len: 4,
+            }],
+            perspective_seq: hlc(4, 0, 1),
             inline_payloads: vec![],
         };
         let incorporate = LogCommand::IncorporateIntents {
@@ -2951,18 +2977,55 @@ mod tests {
             ("maintenance", |i| i.maintenance = true),
             ("retiring", |i| i.state = crate::shard::ShardState::Retiring),
         ];
+        // Chunk 1 exists before the shard stops admitting, so a refused
+        // `AppendDelta` that still bumped its refcount would show.
+        let seed = LogCommand::ChunkAndDelta {
+            tenant_id_bytes: tenant,
+            operation: 0,
+            hashed_key: [9; 32],
+            chunk_refs: vec![cref(chunk(1))],
+            payload: vec![9; 4],
+            has_inline_data: false,
+            new_chunks: vec![NewChunkMeta {
+                chunk_id: chunk(1),
+                placement: vec![1, 2, 3],
+                original_len: 4,
+            }],
+            inline_payloads: vec![],
+        };
+        let refcounts = |i: &ShardSmInner| {
+            let mut v: Vec<_> = i
+                .cluster_chunk_state
+                .iter()
+                .map(|(k, e)| (k.1 .0, e.refcount))
+                .collect();
+            v.sort_unstable();
+            v
+        };
         for (name, set) in refusing {
             let mut inner = fresh_inner();
+            let _ = inner.apply_command_at(&seed, 1, 1_000);
+            let before = refcounts(&inner);
+            assert_eq!(before.len(), 1, "seeded");
             set(&mut inner);
-            for (idx, cmd) in [&append, &chunk_and_delta, &incorporate]
+            for (idx, cmd) in [&append, &chunk_and_delta, &incorporate, &incorporate_one]
                 .into_iter()
                 .enumerate()
             {
-                let r = inner.apply_command_at(cmd, 1 + idx as u64, 1_000);
+                let r = inner.apply_command_at(cmd, 2 + idx as u64, 1_000);
                 assert!(matches!(r, LogResponse::Refused(_)), "{name}: {r}");
             }
-            assert_eq!(inner.tip, 0, "{name}: nothing appended");
-            assert!(inner.deltas.is_empty(), "{name}: nothing appended");
+            assert_eq!(inner.tip, 1, "{name}: nothing appended after the seed");
+            assert_eq!(
+                inner.deltas.len(),
+                1,
+                "{name}: nothing appended after the seed"
+            );
+            assert_eq!(
+                refcounts(&inner),
+                before,
+                "{name}: no chunk metadata created and no refcount touched"
+            );
         }
         // The caller sees the state's admission error, not `Unavailable`.
         let sid = kiseki_common::ids::ShardId(uuid::Uuid::from_u128(9));

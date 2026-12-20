@@ -1,0 +1,19 @@
+diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -1131,12 +1131,12 @@
+                 payload,
+                 has_inline_data,
+             } => {
+-                if let Some(refused) = self.write_refusal() {
+-                    return refused;
+-                }
+                 // A dedup-hit write lands here (its chunk was not new on
+                 // the gateway's node): its references still count (#343).
+                 self.apply_chunk_refs(tenant_id_bytes, *operation, chunk_refs, &[], log_index);
++                if let Some(refused) = self.write_refusal() { // MUTANT: after refs
++                    return refused;
++                }
+                 let mut inline_batch = Vec::new();
+                 let tip = self.append_delta_inner(
+                     tenant_id_bytes,

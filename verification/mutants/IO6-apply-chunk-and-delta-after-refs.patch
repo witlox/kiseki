@@ -1,0 +1,23 @@
+diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -1161,9 +1161,6 @@
+                 new_chunks,
+                 inline_payloads,
+             } => {
+-                if let Some(refused) = self.write_refusal() {
+-                    return refused;
+-                }
+                 // Atomic per D-4 round 2: chunk_meta entries are
+                 // created BEFORE the delta is appended so a reader
+                 // observing the delta after this apply step always
+@@ -1175,6 +1172,9 @@
+                     new_chunks,
+                     log_index,
+                 );
++                if let Some(refused) = self.write_refusal() { // MUTANT: after refs
++                    return refused;
++                }
+                 // #129: inline small-file payloads land in the local
+                 // inline store keyed by chunk_id (ADR-030 §2 canonical
+                 // key) on every replica, so the gateway read path on
