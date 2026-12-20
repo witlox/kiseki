@@ -1,0 +1,16 @@
+diff --git a/crates/kiseki-client/src/native/stream_slot.rs b/crates/kiseki-client/src/native/stream_slot.rs
+--- a/crates/kiseki-client/src/native/stream_slot.rs
++++ b/crates/kiseki-client/src/native/stream_slot.rs
+@@ -52,10 +52,8 @@
+         loop {
+             let current = counter.load(Ordering::Acquire);
+             // The server's rule, so client and server agree on every cap.
+-            if !kiseki_proto::native_gateway_kernel::stream_open_admitted(
+-                u64::try_from(current).unwrap_or(u64::MAX),
+-                u64::try_from(self.cap_per_tenant).unwrap_or(u64::MAX),
+-            ) {
++            // MUTANT (18g): a cap of 0 means unlimited again.
++            if self.cap_per_tenant > 0 && current >= self.cap_per_tenant {
+                 return None;
+             }
+             let next = current + 1;

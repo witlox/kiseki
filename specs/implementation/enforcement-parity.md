@@ -9312,3 +9312,20 @@ check passed.
     - `kiseki_native_stream_cap_rejected_total`.
     - An I-NG7 security-failure record for a refusal. AuthFailure-class
       volume goes by D13b.
+- **Phase 18g's client flip built (2026-12-19): the client's stream cap
+  reads 0 as the server does.**
+  - `StreamCapMap::try_acquire` now calls the verified
+    `stream_open_admitted`, the server's rule. A cap of 0 admits nothing
+    on either side.
+  - This is a **breaking change**, as 18g recorded, for anyone who
+    passed `with_stream_cap(0)` meaning unlimited. Nothing in the
+    workspace does; every caller passes 256 or 8.
+  - Test: `cap_zero_means_unlimited` is replaced by
+    `cap_zero_admits_nothing`, which failed before the flip. Mutant
+    `I-NG11-client-cap-zero.patch` restores the old guard and fails it.
+  - The module doc no longer claims `KISEKI_NATIVE_STREAM_CAP` sets the
+    cap.
+  - The I-NG11 status row now reads WIRED.
+  - Still owed: env wiring after the naming conflict is settled, a
+    per-tenant cap from the control plane, a rejection metric, and the
+    I-NG7 refusal record.
