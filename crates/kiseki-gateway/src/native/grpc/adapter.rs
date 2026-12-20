@@ -82,6 +82,8 @@ impl GatewayDataService for GrpcAdapter {
         // atomic CommitStream barrier with orphan-fragment scrub on
         // partial failure. v1 buffers.
         let principal = principal_from_request(&request);
+        // I-NG11: admitted before any staging buffer exists.
+        let _slot = self.inner.admit_stream(&principal)?;
         let mut stream = request.into_inner();
         let mut header: Option<np::PutObjectRequest> = None;
         let mut data: Vec<u8> = Vec::new();
@@ -256,6 +258,8 @@ impl GatewayDataService for GrpcAdapter {
         request: Request<Streaming<np::PutPartChunk>>,
     ) -> Result<Response<np::PutPartResponse>, Status> {
         let principal = principal_from_request(&request);
+        // I-NG11: admitted before any staging buffer exists.
+        let _slot = self.inner.admit_stream(&principal)?;
         let mut stream = request.into_inner();
         let mut header: Option<np::PutPartHeader> = None;
         let mut data: Vec<u8> = Vec::new();

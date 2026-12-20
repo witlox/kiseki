@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -421,7 +421,7 @@
+     fn drop(&mut self) {
+         let mut caps = self.caps.lock();
+         if let Some(active) = caps.get_mut(&self.key) {
+-            *active = active.saturating_sub(1);
++            let _ = &active; // MUTANT (I-NG11): the slot is never released.
+             if *active == 0 {
+                 caps.remove(&self.key);
+             }

@@ -58,16 +58,12 @@ pub struct ServerImpl {
     signing_keys: Arc<SigningKeys>,
     lease_store: Arc<LeaseStore>,
     topology: Arc<TopologyInjector>,
-    /// Per-tenant in-flight stream counter — enforced by the
-    /// `StreamSlot` RAII guard on the client; the server reads the
-    /// snapshot for `LimitExceeded` rejection on cap. Phase 4 wires
-    /// this to a real `DashMap` (gate-1 round-2 N1 lives on the
-    /// client; the server-side cap matches it). Currently unused; the
-    /// field exists so that runtime wiring in Phase 4 doesn't churn
-    /// the public `ServerImpl` shape.
-    #[allow(dead_code)]
-    stream_caps: Arc<parking_lot::Mutex<std::collections::HashMap<OrgId, AtomicU64>>>,
-    #[allow(dead_code)]
+    /// In-flight streaming writes per tenant (I-NG11), keyed by the
+    /// caller's SAN tenant segment: the cap is checked when a stream
+    /// opens, before its header (and so its payload tenant) has arrived.
+    /// Enforced here by [`Self::admit_stream`] (Phase 18g B6); the
+    /// client-side `StreamSlot` is only an early reject.
+    stream_caps: Arc<parking_lot::Mutex<std::collections::HashMap<String, u64>>>,
     max_streams_per_tenant: u64,
     /// ADR-042 §4 proxy fallback toggle — `KISEKI_NATIVE_PROXY_FALLBACK`.
     /// `true` by default (flipped 2026-05-20 per GH #97 — single-
@@ -276,6 +272,50 @@ impl ServerImpl {
         self.proxy_client.as_ref()
     }
 
+    /// Admit one streaming write for `principal`'s tenant, or refuse it
+    /// with `ResourceExhausted{native_concurrent_stream_cap}` (I-NG11).
+    /// Called by every streaming write handler before it allocates a
+    /// staging buffer. The check and the increment happen under one
+    /// lock, so concurrent opens cannot both take the last slot. The
+    /// returned guard releases the slot when the stream ends, however it
+    /// ends. The decision is the verified `stream_open_admitted`, so a
+    /// cap of 0 admits nothing, as the frozen spec requires.
+    ///
+    /// # Errors
+    /// `ResourceExhausted` when the tenant already has the cap's number
+    /// of streams in flight.
+    #[allow(clippy::result_large_err)]
+    pub fn admit_stream(
+        &self,
+        principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
+    ) -> Result<StreamGuard, Status> {
+        let key = principal
+            .cert_san_canonical()
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_owned();
+        let mut caps = self.stream_caps.lock();
+        let active = caps.entry(key.clone()).or_insert(0);
+        if !kiseki_proto::native_gateway_kernel::stream_open_admitted(
+            *active,
+            self.max_streams_per_tenant,
+        ) {
+            if *active == 0 {
+                caps.remove(&key);
+            }
+            return Err(Status::resource_exhausted(format!(
+                "native_concurrent_stream_cap: {} streams in flight for this tenant",
+                self.max_streams_per_tenant
+            )));
+        }
+        *active += 1;
+        Ok(StreamGuard {
+            caps: Arc::clone(&self.stream_caps),
+            key,
+        })
+    }
+
     /// Override the per-tenant in-flight stream cap.
     #[must_use]
     pub fn with_max_streams_per_tenant(mut self, cap: u64) -> Self {
@@ -370,6 +410,25 @@ fn org_from_proto(o: Option<&kiseki_proto::v1::OrgId>) -> Result<OrgId, Status> 
 /// the same check via their own adapter that fills in the canonical
 /// SAN from their per-connection stash.
 #[allow(clippy::result_large_err)]
+/// One admitted streaming write (I-NG11). Dropping it releases the slot.
+#[derive(Debug)]
+pub struct StreamGuard {
+    caps: Arc<parking_lot::Mutex<std::collections::HashMap<String, u64>>>,
+    key: String,
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        let mut caps = self.caps.lock();
+        if let Some(active) = caps.get_mut(&self.key) {
+            *active = active.saturating_sub(1);
+            if *active == 0 {
+                caps.remove(&self.key);
+            }
+        }
+    }
+}
+
 fn enforce_san_payload_tenant_match(
     principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
     payload_tenant: &OrgId,
@@ -1623,6 +1682,37 @@ mod tests {
 
     /// I-NG7: a cross-tenant request is refused *and recorded*, on the
     /// system shard, naming the certificate. It was refused silently.
+    /// I-NG11 (Phase 18g B6): the server enforces the per-tenant stream
+    /// cap. Opens past the cap are refused with `ResourceExhausted`,
+    /// another tenant is unaffected, a released slot is reusable, and a
+    /// cap of 0 admits nothing.
+    #[test]
+    fn the_server_caps_a_tenants_in_flight_streams() {
+        let (_gw, server) = make_server();
+        let server = server.with_max_streams_per_tenant(2);
+        let a = principal_with_san("spiffe://kiseki/tenant/00000000-0000-0000-0000-0000000000a1");
+        let b = principal_with_san("spiffe://kiseki/tenant/00000000-0000-0000-0000-0000000000b1");
+        let first = server.admit_stream(&a).expect("first");
+        let _second = server.admit_stream(&a).expect("second");
+        let refused = server.admit_stream(&a).expect_err("third is over the cap");
+        assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+        assert!(refused.message().contains("native_concurrent_stream_cap"));
+        let _other = server
+            .admit_stream(&b)
+            .expect("another tenant has its own cap");
+        drop(first);
+        let _again = server
+            .admit_stream(&a)
+            .expect("a released slot is reusable");
+
+        let (_gw, closed) = make_server();
+        let closed = closed.with_max_streams_per_tenant(0);
+        assert!(
+            closed.admit_stream(&a).is_err(),
+            "a cap of 0 admits nothing"
+        );
+    }
+
     #[tokio::test]
     async fn a_cross_tenant_request_is_recorded() {
         use kiseki_audit::event::AuditEventType;

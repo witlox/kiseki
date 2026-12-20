@@ -1,0 +1,16 @@
+diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -297,10 +297,8 @@
+             .to_owned();
+         let mut caps = self.stream_caps.lock();
+         let active = caps.entry(key.clone()).or_insert(0);
+-        if !kiseki_proto::native_gateway_kernel::stream_open_admitted(
+-            *active,
+-            self.max_streams_per_tenant,
+-        ) {
++        // MUTANT (I-NG11): a cap of 0 means unlimited.
++        if !(self.max_streams_per_tenant == 0 || *active < self.max_streams_per_tenant) {
+             if *active == 0 {
+                 caps.remove(&key);
+             }
