@@ -36,6 +36,7 @@ hot-path-trace = [
 ]
 
 [dependencies]
+base64 = { workspace = true }
 async-trait = { workspace = true }
 kiseki-advisory = { workspace = true }
 kiseki-common = { workspace = true }

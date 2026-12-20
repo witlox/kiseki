@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -456,7 +456,7 @@
+             .decode(wire)
+             .map_err(|_| "not a signed upload id".to_owned())
+             .and_then(|bytes| {
+-                super::multipart_upload_id::verify_and_decode(&self.signing_keys, &bytes, tenant)
++                super::multipart_upload_id::verify_and_decode(&self.signing_keys, &bytes, &postcard::from_bytes::<super::multipart_upload_id::MultipartUploadIdInner>(&bytes[1..bytes.len().saturating_sub(32)]).map(|i| i.tenant_id).unwrap_or(*tenant)) // MUTANT: the id vouches for its own tenant
+                     .map_err(|e| e.to_string())
+             });
+         match verified {

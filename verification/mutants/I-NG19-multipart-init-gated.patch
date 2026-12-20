@@ -1,7 +1,7 @@
 diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
 --- a/crates/kiseki-gateway/src/native/server.rs
 +++ b/crates/kiseki-gateway/src/native/server.rs
-@@ -1112,12 +1112,12 @@
+@@ -1155,12 +1155,12 @@
          self.enforce_tenant(principal, &tenant).await?;
          // I-NG19: refused at init, before any part is buffered
          // (adversary F1: multipart bypassed the policy).
@@ -14,5 +14,5 @@ diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/
 -        .await?;
 +        .await;
          let ns = ns_from_proto(req.namespace_id.as_ref())?;
-         let upload_id = self
+         let raw = self
              .ops
