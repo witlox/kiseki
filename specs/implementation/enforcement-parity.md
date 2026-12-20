@@ -9258,3 +9258,21 @@ check passed.
     admin OU) fails it.
   - `tenant_admin_identity` builds on `tenant_identity`, so the
     tenant-admin path inherits the refusal.
+- **TCP-framed fabric client bounded (2026-12-19), the fabric
+  escalation's owed call timeout.** A peer that accepted TCP and then
+  went silent could hang a caller in three places:
+  - the TLS handshake. It sat outside the connect bound and held the
+    connection mutex, so every call queued behind it;
+  - the request writes;
+  - the response wait, whose pending entry was never removed.
+  - **Fix:**
+    - The 10 s connect bound now covers the handshake.
+    - Writes and the response wait run under a 10 s call deadline,
+      matching the gRPC fabric peer.
+    - A write timeout invalidates the connection.
+    - A response timeout removes the pending entry and returns
+      `Unavailable`.
+  - Tests and mutants are recorded in the escalation. All three mutants
+    fail their tests.
+  - The cluster layer's own outer deadlines (`lib.rs:427, 554, 900,
+    1031`) are unchanged.

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-chunk-cluster/src/peer/tcp_framed/client.rs b/crates/kiseki-chunk-cluster/src/peer/tcp_framed/client.rs
+--- a/crates/kiseki-chunk-cluster/src/peer/tcp_framed/client.rs
++++ b/crates/kiseki-chunk-cluster/src/peer/tcp_framed/client.rs
+@@ -284,7 +284,7 @@
+         // parallel (true multiplex on the same connection).
+         drop(guard);
+ 
+-        match tokio::time::timeout_at(deadline, rx).await {
++        match Ok::<_, ()>(rx.await) { // MUTANT: the response wait is unbounded.
+             Ok(Ok(resp)) => Ok(resp),
+             Ok(Err(_)) => Err(FabricPeerError::Transport(
+                 "connection closed before response".into(),
