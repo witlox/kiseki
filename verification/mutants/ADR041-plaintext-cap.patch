@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-raft/src/tcp_transport.rs b/crates/kiseki-raft/src/tcp_transport.rs
+--- a/crates/kiseki-raft/src/tcp_transport.rs
++++ b/crates/kiseki-raft/src/tcp_transport.rs
+@@ -1940,7 +1940,7 @@
+         let _slot = cap.admit(key, metrics.as_deref())?;
+         serve_connection_frames(tls, registry, metrics).await
+     } else {
+-        let _slot = cap.admit(peer_cap_key(None, cap.peer_ip), metrics.as_deref())?;
++        let _ = &cap; // MUTANT: plaintext uncapped
+         serve_connection_frames(tcp_stream, registry, metrics).await
+     }
+ }

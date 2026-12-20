@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-raft/src/tcp_transport.rs b/crates/kiseki-raft/src/tcp_transport.rs
+--- a/crates/kiseki-raft/src/tcp_transport.rs
++++ b/crates/kiseki-raft/src/tcp_transport.rs
+@@ -1929,7 +1929,8 @@
+     (cap, handshake_timeout): (PeerCap, std::time::Duration),
+ ) -> io::Result<()> {
+     if let Some(acc) = acceptor {
+-        let tls = tokio::time::timeout(handshake_timeout, acc.accept(tcp_stream))
++        let _ = handshake_timeout; // MUTANT: no handshake bound
++        let tls = tokio::time::timeout(std::time::Duration::from_secs(86_400), acc.accept(tcp_stream))
+             .await
+             .map_err(|_| network_error(NetworkErrorKind::Transport, "TLS handshake timed out"))?
+             .map_err(|e| network_error(NetworkErrorKind::Transport, e))?;
