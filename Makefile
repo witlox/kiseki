@@ -215,6 +215,7 @@ kernel-coverage: ## Gate: every Anneal-verified kernel fn is reachable from prod
 	@# calls it. This keeps the set of verified-but-unreachable kernel
 	@# functions from growing silently. Pure Python + git grep, so it runs
 	@# in seconds and needs neither cargo-anneal nor Lean.
+	python3 verification/kernel-coverage.py --self-test
 	python3 verification/kernel-coverage.py
 
 invariant-attribution: ## Gate: every invariant ID verification/README.md claims is actually in that unit's Spec.lean or target .rs
