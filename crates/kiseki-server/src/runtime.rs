@@ -286,6 +286,38 @@ fn install_raft_tls(files: Option<&TlsFiles>) -> Result<(), String> {
     Ok(())
 }
 
+/// D38b S3b: refuse, under the production profile, a peer list or a node
+/// certificate that audit forwarding could not bind (D32a, D39c); warn under
+/// dev and test. A repeated id or a malformed host refuses in every profile.
+fn startup_peer_verdicts(
+    tls: Option<&TlsFiles>,
+    node_id: u64,
+    raft_peers: &[(u64, String)],
+    production: bool,
+) -> Result<(), String> {
+    use kiseki_transport::fabric_binding::{own_binding_verdict, raft_peer_verdict};
+    use rustls::pki_types::pem::PemObject;
+    for w in raft_peer_verdict(raft_peers, production)? {
+        tracing::warn!(warning = %w, "raft peers (D38b S3b)");
+    }
+    let Some(files) = tls else {
+        return Ok(());
+    };
+    let pem = std::fs::read(&files.cert_path)
+        .map_err(|e| format!("read cert {}: {e}", files.cert_path.display()))?;
+    let leaf = rustls::pki_types::CertificateDer::pem_slice_iter(&pem)
+        .next()
+        .transpose()
+        .map_err(|e| format!("parse cert {}: {e}", files.cert_path.display()))?;
+    let fabric_id = leaf.as_ref().and_then(|der| {
+        kiseki_transport::roles::unique_cluster_role_id(der, kiseki_transport::roles::ROLE_FABRIC)
+    });
+    if let Some(w) = own_binding_verdict(fabric_id.as_deref(), node_id, raft_peers, production)? {
+        tracing::warn!(warning = %w, "node certificate (D38b S3b)");
+    }
+    Ok(())
+}
+
 /// The rustls config for a listener that terminates TLS itself: S3, NFS
 /// and the fabric TCP-framed listener (GH #339).
 ///
@@ -757,6 +789,14 @@ pub async fn run_main(
     // mTLS whenever TLS is configured. Installed before any Raft group or
     // listener exists, so every one of them picks it up.
     install_raft_tls(cfg.tls.as_ref())?;
+    // D38b S3b: the peer list and this node's own certificate are checked
+    // before any Raft group joins.
+    startup_peer_verdicts(
+        cfg.tls.as_ref(),
+        cfg.node_id,
+        &cfg.raft_peers,
+        kiseki_common::profile::Profile::from_env()?.is_production(),
+    )?;
 
     // D38b S1: node-to-node admin forwarding dials the peers' management
     // listeners when this node has one, and refuses to start if a voter
@@ -4465,6 +4505,60 @@ pub async fn run_advisory(
 
     tracing::info!("advisory: shut down");
     Ok(())
+}
+
+#[cfg(test)]
+mod startup_peer_verdict_tests {
+    use super::startup_peer_verdicts;
+    use crate::config::TlsFiles;
+
+    fn files_with_fabric_cert(dir: &std::path::Path, fabric_id: &str) -> TlsFiles {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.subject_alt_names = vec![rcgen::SanType::URI(
+            rcgen::string::Ia5String::try_from(format!("spiffe://cluster/fabric/{fabric_id}"))
+                .unwrap(),
+        )];
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let cert_path = dir.join("node.pem");
+        std::fs::write(&cert_path, cert.pem()).unwrap();
+        TlsFiles {
+            ca_path: dir.join("unused-ca.pem"),
+            cert_path,
+            key_path: dir.join("unused-key.pem"),
+            crl_path: None,
+        }
+    }
+
+    /// D38b S3b: the startup check reads this node's certificate from disk
+    /// and refuses, in production, one that binds to another voter; dev
+    /// and test run. The peer list itself is checked in every case.
+    #[test]
+    fn startup_refuses_a_certificate_bound_to_another_voter_in_production() {
+        let base = std::env::var_os("TMPDIR").map_or_else(std::env::temp_dir, Into::into);
+        let dir = tempfile::tempdir_in(base).unwrap();
+        let peers = vec![
+            (1, "n1.example:9300".to_owned()),
+            (2, "n2.example:9300".to_owned()),
+        ];
+        let own = files_with_fabric_cert(dir.path(), "n1.example");
+        assert_eq!(startup_peer_verdicts(Some(&own), 1, &peers, true), Ok(()));
+        let other = files_with_fabric_cert(dir.path(), "n2.example");
+        assert!(startup_peer_verdicts(Some(&other), 1, &peers, true).is_err());
+        assert_eq!(
+            startup_peer_verdicts(Some(&other), 1, &peers, false),
+            Ok(())
+        );
+        let ip = vec![
+            (1, "10.0.0.10:9300".to_owned()),
+            (2, "10.0.0.11:9300".to_owned()),
+        ];
+        assert!(
+            startup_peer_verdicts(None, 1, &ip, true).is_err(),
+            "no TLS: peers still checked"
+        );
+        assert_eq!(startup_peer_verdicts(None, 1, &ip, false), Ok(()));
+    }
 }
 
 #[cfg(test)]

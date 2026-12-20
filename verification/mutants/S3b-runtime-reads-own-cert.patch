@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -303,6 +303,8 @@
+     let Some(files) = tls else {
+         return Ok(());
+     };
++    let _ = files;
++    return Ok(());
+     let pem = std::fs::read(&files.cert_path)
+         .map_err(|e| format!("read cert {}: {e}", files.cert_path.display()))?;
+     let leaf = rustls::pki_types::CertificateDer::pem_slice_iter(&pem)

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-transport/src/fabric_binding.rs b/crates/kiseki-transport/src/fabric_binding.rs
+--- a/crates/kiseki-transport/src/fabric_binding.rs
++++ b/crates/kiseki-transport/src/fabric_binding.rs
+@@ -229,7 +229,7 @@
+         return Ok(None);
+     }
+     let msg = match fabric_id {
+-        None => "this node's certificate carries no unique fabric id".to_owned(),
++        None => return Ok(None),
+         Some(fid) => match bind_fabric_identity(fid, voters, production) {
+             Ok(id) if id == self_id => return Ok(None),
+             Ok(id) => format!(

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-transport/src/fabric_binding.rs b/crates/kiseki-transport/src/fabric_binding.rs
+--- a/crates/kiseki-transport/src/fabric_binding.rs
++++ b/crates/kiseki-transport/src/fabric_binding.rs
+@@ -177,9 +177,6 @@
+         let host = classify_peer_host(addr).map_err(|e| format!("KISEKI_RAFT_PEERS: {e}"))?;
+         hosts.push((*id, host));
+     }
+-    if peers.len() < 2 {
+-        return Ok(Vec::new());
+-    }
+     let mut warnings = Vec::new();
+     let mut flag = |msg: String| -> Result<(), String> {
+         if production {

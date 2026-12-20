@@ -284,6 +284,10 @@ discover_leader() {
     LEADER_ID="unknown"
   fi
   LEADER_HOST=$(echo "$LEADER_S3" | sed 's|http://||; s|:.*||')
+  # D39c: the leader's address comes from its raft peer entry, now an FQDN,
+  # while ALL_STORAGE lists IPs. LEADER_IP is the address to compare with.
+  LEADER_IP=$(getent ahostsv4 "$LEADER_HOST" 2>/dev/null | awk 'NR==1{print $1}')
+  LEADER_IP=${LEADER_IP:-$LEADER_HOST}
   LEADER_NFS_HOST="$LEADER_HOST"
   {
     echo "leader_id=$LEADER_ID"

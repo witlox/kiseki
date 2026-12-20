@@ -37,7 +37,7 @@ all interfaces or a specific IP to restrict to one network.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `KISEKI_NODE_ID` | `0` | Unique integer identifier for this node within the cluster. Must be stable across restarts. Required for a cluster: the node runs the multi-node Raft path only when `KISEKI_NODE_ID > 0` **and** `KISEKI_RAFT_PEERS` lists more than one peer; otherwise it silently starts as a single-node deployment. |
-| `KISEKI_RAFT_PEERS` | (empty) | Comma-separated list of `id=host:port` pairs for all Raft voters. Example: `1=node1:9300,2=node2:9300,3=node3:9300`. Must be identical on every node. Malformed entries are skipped, not rejected. |
+| `KISEKI_RAFT_PEERS` | (empty) | Comma-separated list of `id=host:port` pairs for all Raft voters. Example: `1=node1:9300,2=node2:9300,3=node3:9300`. Must be identical on every node. A malformed entry (no `=`, or a non-integer id), a repeated id, or a host that is neither a host name nor an IPv4 address stops the node at startup. With more than one voter, a voter listed by IP address, or two voters sharing a host, is refused under the production profile and logged as a warning under `dev` and `test` (D32a: a node's identity is its FQDN). |
 | `KISEKI_BOOTSTRAP` | `false` | When `true`, the node creates an initial shard on first start. Set to `true` on exactly one node during initial cluster formation, then set back to `false`. |
 
 ---
@@ -131,7 +131,10 @@ This is acceptable for development but must not be used in production.
 >   refuses to start. These listeners no longer fall back to plaintext.
 > - The Raft listener (control plane, shard groups, intent and watermark
 >   channels) requires mTLS with a storage-node certificate
->   (`spiffe://cluster/fabric/<id>`) and applies the CRL. Without TLS
+>   (`spiffe://cluster/fabric/<id>`) and applies the CRL. `<id>` is the
+>   node's FQDN, spelled as its `KISEKI_RAFT_PEERS` entry spells the host.
+>   Under production, a node whose certificate does not bind to its own
+>   voter refuses to start. Without TLS
 >   configured it stays plaintext.
 > - The advisory TCP stream (`KISEKI_ADVISORY_STREAM_ADDR`) and the native
 >   TCP-framed binding (`KISEKI_NATIVE_TCP_ADDR`) terminate TLS with the

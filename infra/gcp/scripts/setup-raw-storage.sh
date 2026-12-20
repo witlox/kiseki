@@ -388,11 +388,11 @@ if [ "${node_id}" -eq 1 ]; then
   echo "Node 1: starting first (cluster seed)"
   systemctl start kiseki-server
 else
-  SEED_IP=$(echo "${all_peers}" | tr ',' '\n' | grep '^1=' | cut -d= -f2 | cut -d: -f1)
+  SEED_HOST=$(echo "${all_peers}" | tr ',' '\n' | grep '^1=' | cut -d= -f2 | cut -d: -f1)
   SEED_PORT=$(echo "${all_peers}" | tr ',' '\n' | grep '^1=' | cut -d= -f2 | cut -d: -f2)
-  echo "Waiting for seed node ($SEED_IP:$SEED_PORT) ..."
+  echo "Waiting for seed node ($SEED_HOST:$SEED_PORT) ..."
   for i in $(seq 1 120); do
-    if curl -sf --connect-timeout 2 "http://$SEED_IP:9090/health" >/dev/null 2>&1; then
+    if curl -sf --connect-timeout 2 "http://$SEED_HOST:9090/health" >/dev/null 2>&1; then
       echo "  Seed node ready after $${i}s"
       break
     fi

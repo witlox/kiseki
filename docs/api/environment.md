@@ -74,7 +74,8 @@ start** unless both `KISEKI_ALLOW_PLAINTEXT_NFS=true` and
 
 A storage node has no master key of its own. It fetches the current
 system master key from the `kiseki-keyserver` group over mTLS,
-presenting a certificate with the `spiffe://cluster/fabric/<id>` URI SAN,
+presenting a certificate with the `spiffe://cluster/fabric/<id>` URI SAN
+(`<id>` is the node's FQDN, as its `KISEKI_RAFT_PEERS` entry spells it),
 and accepts it only from a server whose certificate carries
 `spiffe://cluster/keyserver/<id>`. The key is held in memory only.
 
@@ -115,7 +116,7 @@ background and serves once the key arrives.
 | Variable | Type | Default | Description |
 |---|---|---|---|
 | `KISEKI_RAFT_ADDR` | `SocketAddr` | (none) | Raft RPC listen address. Required for multi-node clusters. |
-| `KISEKI_RAFT_PEERS` | `String` | (empty) | Comma-separated peer list in `id=addr` format, e.g. `1=10.0.0.1:9200,2=10.0.0.2:9200,3=10.0.0.3:9200` |
+| `KISEKI_RAFT_PEERS` | `String` | (empty) | Comma-separated peer list in `id=addr` format, e.g. `1=node1.kiseki.example:9200,2=node2.kiseki.example:9200,3=node3.kiseki.example:9200`. Under the production profile voters must be listed by FQDN (D32a); see `docs/admin/configuration.md`. |
 
 ---
 
@@ -217,12 +218,14 @@ kiseki-server
 export KISEKI_NODE_ID=1
 export KISEKI_DATA_DIR=/var/lib/kiseki
 export KISEKI_RAFT_ADDR=10.0.0.1:9200
-export KISEKI_RAFT_PEERS=1=10.0.0.1:9200,2=10.0.0.2:9200,3=10.0.0.3:9200
+# Voters by FQDN (D32a); an IP is refused under the production profile.
+export KISEKI_RAFT_PEERS=1=node1.kiseki.example:9200,2=node2.kiseki.example:9200,3=node3.kiseki.example:9200
 export KISEKI_CA_PATH=/etc/kiseki/ca.pem
 export KISEKI_CERT_PATH=/etc/kiseki/node1.pem
 export KISEKI_KEY_PATH=/etc/kiseki/node1-key.pem
-# node1.pem carries spiffe://cluster/fabric/1, so it also authenticates
-# to the keyservers.
+# node1.pem carries spiffe://cluster/fabric/node1.kiseki.example: the
+# fabric id is this node's host as KISEKI_RAFT_PEERS lists it. It also
+# authenticates to the keyservers.
 export KISEKI_KEYSERVER_ADDRS=10.0.0.11:9400,10.0.0.12:9400,10.0.0.13:9400
 export KISEKI_BOOTSTRAP=true
 kiseki-server

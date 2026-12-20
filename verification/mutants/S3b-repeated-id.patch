@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-transport/src/fabric_binding.rs b/crates/kiseki-transport/src/fabric_binding.rs
+--- a/crates/kiseki-transport/src/fabric_binding.rs
++++ b/crates/kiseki-transport/src/fabric_binding.rs
+@@ -171,7 +171,7 @@
+     let mut ids = std::collections::BTreeSet::new();
+     let mut hosts: Vec<(u64, Option<NodeIdentity>)> = Vec::new();
+     for (id, addr) in peers {
+-        if !ids.insert(*id) {
++        if !ids.insert(*id) && false {
+             return Err(format!("KISEKI_RAFT_PEERS lists raft id {id} twice"));
+         }
+         let host = classify_peer_host(addr).map_err(|e| format!("KISEKI_RAFT_PEERS: {e}"))?;

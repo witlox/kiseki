@@ -301,16 +301,10 @@ impl ServerConfig {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
 
-        let raft_peers = std::env::var("KISEKI_RAFT_PEERS")
-            .unwrap_or_default()
-            .split(',')
-            .filter(|s| !s.is_empty())
-            .filter_map(|entry| {
-                let (id_str, addr) = entry.split_once('=')?;
-                let id: u64 = id_str.parse().ok()?;
-                Some((id, addr.to_owned()))
-            })
-            .collect();
+        // D38b S3b (S3a review F3): a malformed entry stops the node. It
+        // used to be dropped silently, which shrank the voter set.
+        let raft_peers = parse_raft_peers(&std::env::var("KISEKI_RAFT_PEERS").unwrap_or_default())
+            .unwrap_or_else(|e| panic!("{e}"));
 
         let fabric_peers = std::env::var("KISEKI_FABRIC_PEERS")
             .unwrap_or_default()
@@ -520,6 +514,51 @@ fn parse_backup_from_env() -> Option<BackupSettings> {
         include_data,
         cleanup_interval_secs,
     })
+}
+
+/// Parse `KISEKI_RAFT_PEERS` (`id=host:port,...`). Blank entries and
+/// surrounding spaces are ignored. The host is checked later, against the
+/// profile, by `kiseki_transport::fabric_binding::raft_peer_verdict`.
+///
+/// # Errors
+/// An entry without `=`, or whose id is not a `u64` (D38b S3b).
+pub fn parse_raft_peers(raw: &str) -> Result<Vec<(u64, String)>, String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|entry| {
+            let (id, addr) = entry
+                .split_once('=')
+                .ok_or_else(|| format!("invalid KISEKI_RAFT_PEERS entry {entry:?}: no `=`"))?;
+            let id: u64 = id
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid KISEKI_RAFT_PEERS id {id:?} in {entry:?}"))?;
+            Ok((id, addr.trim().to_owned()))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod raft_peers_tests {
+    use super::parse_raft_peers;
+
+    /// D38b S3b (S3a review F3): a malformed entry is an error, not a
+    /// silently smaller voter set.
+    #[test]
+    fn a_malformed_raft_peer_entry_is_an_error() {
+        assert_eq!(
+            parse_raft_peers(" 1=n1.example:9300, ,2=n2.example:9300 "),
+            Ok(vec![
+                (1, "n1.example:9300".to_owned()),
+                (2, "n2.example:9300".to_owned())
+            ])
+        );
+        assert_eq!(parse_raft_peers(""), Ok(vec![]));
+        assert!(parse_raft_peers("1=n1.example:9300,n2.example:9300").is_err());
+        assert!(parse_raft_peers("1=n1.example:9300,two=n2.example:9300").is_err());
+        assert!(parse_raft_peers("-1=n1.example:9300").is_err());
+    }
 }
 
 #[cfg(test)]

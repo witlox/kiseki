@@ -149,12 +149,183 @@ pub fn bind_fabric_identity(
     })
 }
 
+/// The startup verdict on `KISEKI_RAFT_PEERS` (D38b S3b).
+///
+/// Refused in every profile: a repeated Raft id, or a host that is neither
+/// a node name nor a canonical IPv4 literal (S3a review F3: one bad peer
+/// would otherwise refuse every later binding).
+///
+/// With more than one voter, refused in production and returned as a
+/// warning in dev and test:
+/// - an IP host, IPv4 or bracketed IPv6 (D32a; landed with the GCP move to
+///   FQDNs, D39c);
+/// - one host listed under two ids, after folding case and one trailing
+///   dot. No certificate could bind to either id. The loopback test
+///   harness lists every voter this way.
+///
+/// A single voter is never refused for its address (S3 design).
+///
+/// # Errors
+/// The first refusal, as an operator-facing message.
+pub fn raft_peer_verdict(peers: &[(u64, String)], production: bool) -> Result<Vec<String>, String> {
+    let mut ids = std::collections::BTreeSet::new();
+    let mut hosts: Vec<(u64, Option<NodeIdentity>)> = Vec::new();
+    for (id, addr) in peers {
+        if !ids.insert(*id) {
+            return Err(format!("KISEKI_RAFT_PEERS lists raft id {id} twice"));
+        }
+        let host = classify_peer_host(addr).map_err(|e| format!("KISEKI_RAFT_PEERS: {e}"))?;
+        hosts.push((*id, host));
+    }
+    if peers.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let mut warnings = Vec::new();
+    let mut flag = |msg: String| -> Result<(), String> {
+        if production {
+            Err(format!("{msg}: refused under the production profile"))
+        } else {
+            warnings.push(msg);
+            Ok(())
+        }
+    };
+    for (id, host) in &hosts {
+        if !matches!(host, Some(NodeIdentity::Name(_))) {
+            flag(format!(
+                "raft voter {id} is listed by IP address; a node's identity is its FQDN (D32a)"
+            ))?;
+        }
+    }
+    for (i, (id, host)) in hosts.iter().enumerate() {
+        let Some(host) = host else { continue };
+        if let Some((other, _)) = hosts[..i].iter().find(|(_, h)| h.as_ref() == Some(host)) {
+            flag(format!(
+                "raft voters {other} and {id} share a host, so more than one voter \
+                 carries that identity and neither can bind"
+            ))?;
+        }
+    }
+    Ok(warnings)
+}
+
+/// The startup verdict on this node's own fabric certificate (D38b S3b):
+/// with more than one voter, its fabric id must bind to `self_id`.
+/// `fabric_id` is `None` when the certificate carries no unique fabric id.
+///
+/// `Ok(None)` when it binds, or with a single voter. `Ok(Some(warning))`
+/// when it does not, in dev and test.
+///
+/// # Errors
+/// Production, when the certificate does not bind to `self_id`: the
+/// leader would refuse every audit record this node forwards, and the
+/// certificate may belong to another voter.
+pub fn own_binding_verdict(
+    fabric_id: Option<&str>,
+    self_id: u64,
+    voters: &[(u64, String)],
+    production: bool,
+) -> Result<Option<String>, String> {
+    if voters.len() < 2 {
+        return Ok(None);
+    }
+    let msg = match fabric_id {
+        None => "this node's certificate carries no unique fabric id".to_owned(),
+        Some(fid) => match bind_fabric_identity(fid, voters, production) {
+            Ok(id) if id == self_id => return Ok(None),
+            Ok(id) => format!(
+                "this node's certificate ({fid}) binds to raft voter {id}, not to this node ({self_id})"
+            ),
+            Err(e) => format!("this node's certificate does not bind to raft voter {self_id}: {e}"),
+        },
+    };
+    if production {
+        Err(format!("{msg}: refused under the production profile"))
+    } else {
+        Ok(Some(msg))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn peers(list: &[(u64, &str)]) -> Vec<(u64, String)> {
         list.iter().map(|(id, a)| (*id, (*a).to_owned())).collect()
+    }
+
+    /// S3b: refused in every profile — a repeated id, or a host that is
+    /// neither a node name nor a canonical IPv4 literal (S3a review F3:
+    /// one bad peer would later refuse every binding).
+    #[test]
+    fn a_repeated_id_or_bad_host_is_refused_in_every_profile() {
+        for production in [true, false] {
+            let dup = peers(&[(1, "n1.example:9300"), (1, "n2.example:9300")]);
+            assert!(raft_peer_verdict(&dup, production).is_err(), "{production}");
+            let bad = peers(&[(1, "n1.example:9300"), (2, "N_2:9300")]);
+            assert!(raft_peer_verdict(&bad, production).is_err(), "{production}");
+            let no_port = peers(&[(1, "n1.example:9300"), (2, "n2.example")]);
+            assert!(
+                raft_peer_verdict(&no_port, production).is_err(),
+                "{production}"
+            );
+        }
+    }
+
+    /// S3b, D32a, D39c: with more than one voter, an IP host or one host
+    /// listed under two ids is refused in production and a warning in dev
+    /// and test. A single voter is never refused for its address.
+    #[test]
+    fn production_refuses_ip_and_shared_hosts_and_dev_warns() {
+        let ip = peers(&[(1, "10.0.0.10:9300"), (2, "n2.example:9300")]);
+        assert!(raft_peer_verdict(&ip, true).is_err());
+        assert_eq!(raft_peer_verdict(&ip, false).map(|w| w.len()), Ok(1));
+        let v6 = peers(&[(1, "[fd00::1]:9300"), (2, "n2.example:9300")]);
+        assert!(raft_peer_verdict(&v6, true).is_err());
+        assert_eq!(raft_peer_verdict(&v6, false).map(|w| w.len()), Ok(1));
+        // The BDD harness: every voter on loopback, distinct ports.
+        let shared = peers(&[(1, "127.0.0.1:9301"), (2, "127.0.0.1:9302")]);
+        assert!(raft_peer_verdict(&shared, true).is_err());
+        let warned = raft_peer_verdict(&shared, false).expect("dev runs");
+        assert!(
+            warned.iter().any(|w| w.contains("more than one")),
+            "{warned:?}"
+        );
+        let named_twice = peers(&[(1, "n1.example:9301"), (2, "N1.example.:9302")]);
+        assert!(
+            raft_peer_verdict(&named_twice, true).is_err(),
+            "folded spellings"
+        );
+        let single = peers(&[(1, "10.0.0.10:9300")]);
+        assert_eq!(raft_peer_verdict(&single, true), Ok(vec![]));
+        let good = peers(&[(1, "n1.example:9300"), (2, "n2.example:9300")]);
+        assert_eq!(raft_peer_verdict(&good, true), Ok(vec![]));
+    }
+
+    /// S3b: the node's own fabric certificate binds to its own Raft id.
+    /// Production refuses otherwise; dev and test warn.
+    #[test]
+    fn the_node_certificate_must_bind_to_its_own_id() {
+        let v = peers(&[(1, "n1.example:9300"), (2, "n2.example:9300")]);
+        assert_eq!(
+            own_binding_verdict(Some("n1.example"), 1, &v, true),
+            Ok(None)
+        );
+        assert!(own_binding_verdict(Some("n2.example"), 1, &v, true).is_err());
+        assert!(own_binding_verdict(Some("n9.example"), 1, &v, true).is_err());
+        assert!(
+            own_binding_verdict(None, 1, &v, true).is_err(),
+            "no fabric id"
+        );
+        assert!(matches!(
+            own_binding_verdict(Some("n2.example"), 1, &v, false),
+            Ok(Some(_))
+        ));
+        // A single voter, or no TLS identity to check against: nothing to bind.
+        let one = peers(&[(1, "n1.example:9300")]);
+        assert_eq!(
+            own_binding_verdict(Some("other.example"), 1, &one, true),
+            Ok(None)
+        );
     }
 
     #[test]

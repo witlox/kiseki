@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-transport/src/fabric_binding.rs b/crates/kiseki-transport/src/fabric_binding.rs
+--- a/crates/kiseki-transport/src/fabric_binding.rs
++++ b/crates/kiseki-transport/src/fabric_binding.rs
+@@ -182,7 +182,7 @@
+     }
+     let mut warnings = Vec::new();
+     let mut flag = |msg: String| -> Result<(), String> {
+-        if production {
++        if true {
+             Err(format!("{msg}: refused under the production profile"))
+         } else {
+             warnings.push(msg);

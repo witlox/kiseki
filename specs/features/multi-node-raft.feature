@@ -724,12 +724,16 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   # The deployment profile is per cluster (owner decision, 2026-12-19). The
   # control plane records the profile once; a node whose KISEKI_PROFILE
   # differs stops rather than run a profile other than its cluster's. The
-  # harness clusters run the test profile.
+  # harness clusters run the test profile. The node restarts with dev, the
+  # weaker profile: under production it would stop before joining, on the
+  # loopback peer list (D38b S3b) or on mlock (D26c-i), and the scenario
+  # would no longer witness the profile rule.
   @integration @multi-node
   Scenario: A node whose deployment profile differs from its cluster's stops
     Given a 3-node kiseki cluster
-    When node-3 is restarted with KISEKI_PROFILE=production
+    When node-3 is restarted with KISEKI_PROFILE=dev
     Then node-3's server process exits with a failure
+    And node-3's output names the cluster profile rule
     And node-3 restarted with the cluster's profile rejoins the cluster
 
   # ADR-035 (2026-12-13 amendment): a drain that does not complete within

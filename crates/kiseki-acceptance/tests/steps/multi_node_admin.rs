@@ -2875,6 +2875,23 @@ async fn when_node_restarted_with_profile(w: &mut KisekiWorld, node_id: u64, pro
         .unwrap_or_else(|e| panic!("restart node-{node_id} with profile {profile}: {e}"));
 }
 
+/// S3b review F4: the restarted node stopped on the cluster profile rule,
+/// not on another startup refusal (D26c-i mlock, D26c-ii keygroup profile,
+/// D38b S3b peers). Reads the output `restart_node_with_profile` captured.
+#[then(regex = r"^node-(\d+)'s output names the cluster profile rule$")]
+async fn then_output_names_cluster_profile_rule(w: &mut KisekiWorld, node_id: u64) {
+    let path = {
+        let guard = crate::steps::multi_node::cluster_mut(w);
+        crate::steps::cluster_harness::profile_restart_log(guard.node_mut(node_id).data_dir.path())
+    };
+    let out =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    assert!(
+        out.contains("may not run a different profile from its cluster"),
+        "node-{node_id} stopped, but not on the cluster profile rule:\n{out}"
+    );
+}
+
 #[then(regex = r"^node-(\d+)'s server process exits with a failure$")]
 async fn then_node_exits_with_failure(w: &mut KisekiWorld, node_id: u64) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);

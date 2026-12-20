@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-transport/src/fabric_binding.rs b/crates/kiseki-transport/src/fabric_binding.rs
+--- a/crates/kiseki-transport/src/fabric_binding.rs
++++ b/crates/kiseki-transport/src/fabric_binding.rs
+@@ -190,7 +190,7 @@
+         }
+     };
+     for (id, host) in &hosts {
+-        if !matches!(host, Some(NodeIdentity::Name(_))) {
++        if matches!(host, None) {
+             flag(format!(
+                 "raft voter {id} is listed by IP address; a node's identity is its FQDN (D32a)"
+             ))?;

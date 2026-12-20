@@ -74,7 +74,7 @@ for ip in $CLIENTS_WS; do
   log "  $ip (client) → $LEADER_HOST (leader): ${BW} Gbps" | tee -a "$RESULTS/bandwidth.txt"
 done
 
-OTHER_STORAGE=$(echo $ALL_STORAGE | tr ' ' '\n' | grep -v "^${LEADER_HOST}$" | head -1)
+OTHER_STORAGE=$(echo $ALL_STORAGE | tr ' ' '\n' | grep -v "^${LEADER_IP}$" | head -1)
 if [ -n "$OTHER_STORAGE" ]; then
   node_ssh "$OTHER_STORAGE" "pkill iperf3 2>/dev/null; iperf3 -s -D 2>/dev/null" 2>/dev/null
   sleep 1
