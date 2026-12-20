@@ -10929,3 +10929,56 @@ check passed.
       acked backlog. That is folded into merge precondition (ii).
     - Low, pre-existing: a snapshot from before #373 has no topology
       section, so the installing replica keeps its old `state`.
+- **One tenant-SAN parser (#442 S2 review F4; I-NG21, I-Auth3), 2026-12-20.**
+  Before this change there were two tenant parsers:
+  - The native gateway compared bytes: any canonical
+    `spiffe://kiseki/tenant/<x>` passed, whatever `x` was.
+  - `tenant_identity` took five spellings of one UUID.
+
+  Found on reading: `enforce_san_payload_tenant_match` waves the tenant
+  `dev` through as the plaintext principal. A TLS certificate carrying
+  `spiffe://kiseki/tenant/dev` therefore skipped the cross-tenant check.
+  Issuing that certificate needs the cluster CA, so this was a
+  defence-in-depth hole, not an open door.
+  - `tenant_identity` now accepts only the canonical spelling
+    (`canonical_org_id`).
+  - `extract_canonical_tenant_san`, which both gateway listeners use,
+    requires `tenant_identity` to accept the certificate after the byte
+    check. New error `NotATenantIdentity`, reason tag
+    `NOT_A_TENANT_IDENTITY`.
+  - Tests: `a_san_that_names_no_org_id_is_not_a_tenant` covers `dev`, a
+    non-UUID id, upper case, a cluster URI and an admin OU.
+    `only_one_canonical_tenant_san_names_a_tenant` now covers the four
+    alternative spellings and `dev`. Both failed before the fix.
+  - Mutants `F4-tenant-san-canonical-spelling` and
+    `F4-gateway-defers-to-tenant-identity` are killed.
+  - The acceptance steps mint lower-case UUID SANs. The feature text's
+    `spiffe://kiseki/tenant/org-pharma` is a label that the steps replace
+    with a UUID.
+  - Not done: the SigV4 and NFS-over-TLS attribution paths (I-Auth5).
+  - **Adversary review: block until F1.**
+    - **F1, High.** `mint_client_cert_with_serial` put
+      `spiffe://cluster/client/<cn>` beside the tenant URI. My claim that
+      "the steps already mint UUID SANs" missed it. Such a certificate
+      names no tenant, so the unrevoked step of the CRL scenario failed on
+      the native TCP-framed listener. The data-path gRPC step goes through
+      the same interceptor.
+      - Executed, not inferred: with the old fixture the scenario failed
+        one step; with the fixed fixture (the tenant URI alone) it passes,
+        14/14.
+      - No production code checks `spiffe://cluster/client`.
+    - **F2.** The map note had broken the auth table. It is moved below
+      the table.
+    - **F4.** I-NG21 said "non-kiseki SAN URIs are ignored", but the code
+      refuses a cluster URI beside the tenant URI (D26a). I-NG21 is now
+      amended: a cluster URI is kiseki's own, an administrative OU names no
+      tenant, and the org id has one canonical spelling.
+    - **Gap closed:** the gateway test now pins that an `OU=tenant-admin`
+      certificate passes (I-Auth6).
+    - Confirmed sound: `.map(|_| canonical)` needs no id comparison (both
+      parsers read the same single URI). The `dev` bypass is reachable
+      only through the plaintext principal (`require_tls = cfg.tls.is_some()`).
+      No survivors.
+    - Pre-existing, not fixed: the TCP-framed refusal emits no audit
+      event, while the gRPC path does. The I-Auth4 map row's "no
+      management-network bind" may be stale against `83f50eca`.

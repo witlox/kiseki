@@ -76,6 +76,11 @@ pub enum InterceptError {
     MultipleTenantSans,
     #[error("SAN canonicalization rejected: {0}")]
     Canonicalization(SanError),
+    /// The SAN is canonical but the certificate names no tenant by org id
+    /// (I-NG21, I-Auth3): `kiseki_transport::roles::tenant_identity`, the
+    /// one tenant parser, refuses it or reads a different tenant.
+    #[error("cert names no kiseki tenant org id (I-NG21, I-Auth3)")]
+    NotATenantIdentity,
 }
 
 impl InterceptError {
@@ -91,6 +96,7 @@ impl InterceptError {
             Self::NotTenantRole => "NOT_TENANT_ROLE",
             Self::MultipleTenantSans => "MULTIPLE_TENANT_SANS",
             Self::Canonicalization(_) => "SAN_CANONICALIZATION_MISMATCH",
+            Self::NotATenantIdentity => "NOT_A_TENANT_IDENTITY",
         }
     }
 }
@@ -201,7 +207,15 @@ pub fn extract_canonical_tenant_san(cert_der: &[u8]) -> Result<CanonicalSanUri, 
         return Err(InterceptError::MultipleTenantSans);
     }
     let single = hits.pop().expect("non-empty after length check");
-    canonicalize(single).map_err(InterceptError::Canonicalization)
+    let canonical = canonicalize(single).map_err(InterceptError::Canonicalization)?;
+    // Who the tenant is, the transport crate decides, for every listener
+    // alike (#442 S2 review F4). This check keeps only the byte form the
+    // handle tokens bind to. `tenant_identity` reads this same URI and takes
+    // only the canonical UUID spelling, so `Some` means the two agree. That
+    // also keeps the plaintext `dev` principal off TLS certificates.
+    kiseki_transport::roles::tenant_identity(cert_der)
+        .map(|_| canonical)
+        .ok_or(InterceptError::NotATenantIdentity)
 }
 
 // Helper for SAN-extension test convenience. Public so tests in
@@ -265,14 +279,67 @@ mod tests {
         params.self_signed(&key).unwrap().der().to_vec()
     }
 
+    const ORG: &str = "00000000-0000-0000-0000-0000000000a1";
+
     #[tokio::test(flavor = "multi_thread")]
     async fn tenant_san_extracted_and_canonicalized() {
-        let der = cert_with_sans(vec![rcgen::SanType::URI(
-            "spiffe://kiseki/tenant/org-pharma".try_into().unwrap(),
-        )]);
+        let uri = format!("spiffe://kiseki/tenant/{ORG}");
+        let der = cert_with_sans(vec![rcgen::SanType::URI(uri.as_str().try_into().unwrap())]);
         let san = extract_canonical_tenant_san(&der).unwrap();
-        assert_eq!(san.as_str(), "spiffe://kiseki/tenant/org-pharma");
-        assert_eq!(san.tenant_id(), "org-pharma");
+        assert_eq!(san.as_str(), uri);
+        assert_eq!(san.tenant_id(), ORG);
+    }
+
+    /// I-NG21 / I-Auth3: the SAN must name a tenant by its org id, as
+    /// `tenant_identity` reads it. A canonical-looking URI that names no
+    /// org id, or a certificate `tenant_identity` refuses, is not a tenant
+    /// (#442 S2 review F4). `dev` matters most: `enforce_san_payload_tenant_match`
+    /// waves it through as the plaintext principal, so a TLS certificate
+    /// carrying it skipped the cross-tenant check.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_san_that_names_no_org_id_is_not_a_tenant() {
+        let tenant = format!("spiffe://kiseki/tenant/{ORG}");
+        for uris in [
+            vec!["spiffe://kiseki/tenant/dev".to_owned()],
+            vec!["spiffe://kiseki/tenant/org-pharma".to_owned()],
+            vec![format!("spiffe://kiseki/tenant/{}", ORG.to_uppercase())],
+            vec![tenant.clone(), "spiffe://cluster/fabric/node-1".to_owned()],
+        ] {
+            let der = cert_with_sans(
+                uris.iter()
+                    .map(|u| rcgen::SanType::URI(u.as_str().try_into().unwrap()))
+                    .collect(),
+            );
+            let err = extract_canonical_tenant_san(&der).unwrap_err();
+            assert!(
+                matches!(err, InterceptError::NotATenantIdentity),
+                "{uris:?}: {err:?}"
+            );
+            assert_eq!(err.reason_tag(), "NOT_A_TENANT_IDENTITY");
+            assert!(err.to_string().contains("tenant"), "BDD matches on it");
+        }
+        // An administrative OU never speaks for a tenant (D26a-viii).
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::OrganizationalUnitName, "admin");
+        params.subject_alt_names = vec![rcgen::SanType::URI(tenant.as_str().try_into().unwrap())];
+        let der = params.self_signed(&key).unwrap().der().to_vec();
+        assert!(matches!(
+            extract_canonical_tenant_san(&der),
+            Err(InterceptError::NotATenantIdentity)
+        ));
+        // A tenant admin is still the tenant (I-Auth6): `OU=tenant-admin` is
+        // not an administrative OU, so its credential reaches the data path.
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::OrganizationalUnitName, "tenant-admin");
+        params.subject_alt_names = vec![rcgen::SanType::URI(tenant.as_str().try_into().unwrap())];
+        let der = params.self_signed(&key).unwrap().der().to_vec();
+        assert_eq!(extract_canonical_tenant_san(&der).unwrap().tenant_id(), ORG);
     }
 
     #[tokio::test(flavor = "multi_thread")]

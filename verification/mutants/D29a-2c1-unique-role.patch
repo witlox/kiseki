@@ -9,4 +9,4 @@ diff --git a/crates/kiseki-transport/src/roles.rs b/crates/kiseki-transport/src/
 +    Some(first) // MUTANT (D29a 2c-1): first match, ambiguity accepted.
  }
  
- /// The tenant a certificate speaks for (I-Auth3, I-NG21): the org id of
+ /// The org id `segment` spells, if it is the one canonical spelling: the
