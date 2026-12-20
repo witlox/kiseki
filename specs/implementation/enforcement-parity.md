@@ -9243,3 +9243,18 @@ check passed.
     The two-identity test covers it, but no mutant shows that.
   - **L2 stays with 2c-2:** the handler formats the parsed node id back
     and requires it to equal the SAN text.
+- **D26a-viii fixed (2026-12-19): a tenant SAN under an administrative
+  OU names no tenant.**
+  - `tenant_identity` refused only `OU=admin`. A tenant SAN beside
+    `OU=sre-on-call` therefore passed both as that tenant's workload and
+    as an SRE.
+  - It now refuses all three role OUs. It checks each OU directly
+    rather than calling `admin_role`, which returns `None` for two role
+    OUs and would have let such a certificate through as a tenant.
+  - No fixture relied on the old behaviour: the acceptance role
+    certificates carry no tenant SAN.
+  - Test: `a_tenant_san_under_an_admin_ou_names_no_tenant`. It failed
+    before the fix. Mutant `D26a-viii-tenant-not-sre.patch` (only the
+    admin OU) fails it.
+  - `tenant_admin_identity` builds on `tenant_identity`, so the
+    tenant-admin path inherits the refusal.

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-transport/src/roles.rs b/crates/kiseki-transport/src/roles.rs
+--- a/crates/kiseki-transport/src/roles.rs
++++ b/crates/kiseki-transport/src/roles.rs
+@@ -174,7 +174,7 @@
+     // `None` for two role OUs and would let that certificate through.
+     if cert.subject().iter_organizational_unit().any(|ou| {
+         ou.as_str()
+-            .is_ok_and(|v| [OU_ADMIN, OU_SRE_ON_CALL, OU_SRE_INCIDENT_RESPONSE].contains(&v))
++            .is_ok_and(|v| v == OU_ADMIN) // MUTANT (D26a-viii): only the admin OU.
+     }) {
+         return None;
+     }
