@@ -98,8 +98,10 @@ pub unsafe extern "C" fn kiseki_ffi_check_nonnull(ptr: *const u8) -> KisekiStatu
 /// # Safety
 ///
 /// When `len > 0`, `buf` is either C `NULL` (rejected with
-/// [`KisekiStatus::InvalidArgument`]) or points within a live caller allocation.
-/// This function never dereferences `buf`.
+/// [`KisekiStatus::InvalidArgument`]) or points into a live caller allocation
+/// with at least `len` bytes in bounds from `buf` (the theorem's
+/// `FfiSliceSafetyPre`). A caller outside that precondition is outside the
+/// theorem. This function never dereferences `buf`.
 #[no_mangle]
 pub unsafe extern "C" fn kiseki_ffi_check_slice_ptr(buf: *const u8, len: u64) -> KisekiStatus {
     if len > 0 && buf.is_null() {
