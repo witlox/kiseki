@@ -1,0 +1,19 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2668,13 +2668,8 @@
+ pub fn authorize_log_service(leaf: Option<&[u8]>, rpc: &str) -> Result<String, Status> {
+     let leaf =
+         leaf.ok_or_else(|| Status::permission_denied("LogService: client certificate required"))?;
+-    kiseki_chunk_cluster::verify_fabric_san(leaf)
+-        .map(|node| format!("fabric node {node}"))
+-        .map_err(|_| {
+-            Status::permission_denied(format!(
+-                "LogService: {rpc} admits fabric node certificates only"
+-            ))
+-        })
++    let _ = (leaf, rpc); // MUTANT: any certificate reaches LogService.
++    Ok("anyone".to_owned())
+ }
+ 
+ /// The storage node's own `KeyManagerService` applies the role table the

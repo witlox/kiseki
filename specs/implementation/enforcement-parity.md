@@ -10121,3 +10121,99 @@ check passed.
     - **Deferred to D37:** `inplace_block_extent_kernel/Spec.lean:5-6`
       still says "(never trapping or wrapping)". Editing it regenerates
       the receipt; it goes with the D37 work.
+
+- **D38b, architect design (2026-12-20), recorded before building.** This
+  is a read-only pass; the full report was relayed to the owner.
+  - **Planes:**
+    - **Cluster management:** `StorageAdminService` (with
+      `SubmitControlCommand` and a new `ForwardAuditEvent`),
+      `ControlService`, `AdminService` and `KeyManagerService`.
+    - **Tenant management:** `ControlService` restricted to its 8
+      tenant-callable RPCs, plus `AuditExportService`. That service has
+      **no server implementation** today.
+    - **Data:** `GatewayDataService`, `ClusterChunkService` and
+      `LogService`.
+    - Only `ControlService` serves two planes. The HTTP admin surface
+      (axum, `KISEKI_METRICS_ADDR`) is already separately bindable and
+      belongs to cluster management.
+  - **Configuration:**
+    - New settings `KISEKI_MGMT_ADDR`, `KISEKI_TENANT_MGMT_ADDR` and
+      `KISEKI_MGMT_PEERS`. The peers setting defaults to the fabric peers.
+    - **Unset ⇒ the plane mounts on the data router, as today,** so no
+      client breaks. That honours ADR-026.
+    - `KISEKI_NATIVE_TCP_ADDR` is already specified by ADR-042:298; the
+      code ignores it, and both harnesses set it.
+  - **Audit forward:** a follower reads the audit-group leader id from its
+    own Raft handle and maps it through `KISEKI_MGMT_PEERS`.
+    `OpenRaftAuditStore` needs a `current_leader` accessor.
+  - **Slices:**
+    - S0: bind the two `0.0.0.0` listeners.
+    - S1: the cluster management plane.
+    - S2: handshake roles. S1 and S2 together unblock 2c-2.
+    - S3: 2c-2.
+    - S4: the tenant plane.
+    - S5: e2e and per-node PKI, which is 2c-3.
+  - **Owed owner decisions (D38c), each with the architect's
+    recommendation:**
+    - (a) unset in production: share and warn, with no ADR-026
+      amendment;
+    - (b) tenant endpoints: a list, with optional `org=addr` pinning per
+      tenant VLAN;
+    - (c) cluster admins on the tenant plane: no;
+    - (d) the FQDN's certificate field: `spiffe://cluster/fabric/<fqdn>`,
+      exactly one;
+    - (e) the 2c-1 Raft-listener aux dispatch: retire it after S3.
+- **Data-port authorization (2026-12-20, branch `parity/data-port-authz`):**
+  the D38b pass found that `AdminService` snapshots and all of
+  `LogService` checked no caller on the data listener, which admits
+  tenant certificates. The LogService half is Phase D's D-ADV-1, open
+  since then. The adversary review found a third that the D38b pass did
+  not cover: the node's own `KeyManagerService`, through which a tenant
+  certificate could call `RotateSystemKey`.
+  - Lemma: I-Auth1 / I-T1 (refinements). The gate does not move.
+  - With TLS all three are now guarded:
+    - `LogService`: fabric node certificates only;
+    - `AdminService`: cluster admin only;
+    - `KeyManagerService`: the keyserver's role table (rotation needs a
+      keyserver certificate).
+  - Five tests and six mutants, all killed. The guard mutant first
+    survived the first test.
+  - Adversary review: merge with follow-ups, all applied.
+  - **Unpinned:** the runtime mounting. A Tier 2 mTLS scenario is owed.
+  - **Found:** the append forwarder dials plaintext, so it cannot reach a
+    leader on a TLS cluster.
+  - **Not built:** a per-tenant check inside `LogService`.
+  - See `specs/escalations/2026-12-20-snapshot-and-log-rpcs-check-no-caller.md`.
+- **D38c answered (owner, 2026-12-20).** Each answer carries the check run
+  before recording it.
+  - (a) **Unset in production: share and warn.** No ADR-026 amendment.
+  - (b) **Tenant endpoints: a list, with optional `org=addr` pinning** per
+    tenant VLAN or VXLAN.
+  - (c) **Cluster admins stay off the tenant plane.** Checked: nothing is
+    lost.
+    - Every tenant-callable `ControlService` RPC also admits the cluster
+      admin (`require_admin_or_tenant`, `require_admin_or_any_tenant`,
+      `kiseki-control/src/grpc/authz.rs:56-88`). `ControlService` is
+      served whole on the cluster plane.
+    - `AuditExportService` is tenant-only by its own proto: "Delivered on
+      tenant VLAN per I-A2" (`audit.proto:9-13`).
+  - (d) **Node identity `spiffe://cluster/fabric/<fqdn>`, exactly one per
+    certificate.** Checked: an FQDN is legal there.
+    - RFC 1123 host names use letters, digits, `-` and `.`. All are
+      unreserved URI characters and inside the SPIFFE path-segment set
+      `[A-Za-z0-9.-_]`.
+    - An internationalised name goes in as its ASCII A-label (`xn--…`).
+    - Two rules to build: lower-case the FQDN, since DNS is
+      case-insensitive but SPIFFE paths are not, and strip a trailing
+      root dot.
+    - **Found:** `SpiffeId::parse` (`kiseki-transport/src/spiffe.rs:20-42`)
+      validates no characters, and silently drops empty segments, so
+      `spiffe://cluster/fabric//node-1` reads as `fabric/node-1`. That is
+      laxer than the SPIFFE spec. Owed, with S2.
+  - (e) **Retire the 2c-1 aux dispatch after S3.** Checked: only the
+    authenticated half goes.
+    - `register_aux_authenticated` (`kiseki-raft/src/tcp_transport.rs:1647`)
+      has no production caller; only its own tests use it.
+    - The plain `register_aux` carries intent sync and consumer positions
+      (`kiseki-log/src/raft_shard_store.rs:501`, `intent_sync.rs`) and
+      stays.
