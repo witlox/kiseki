@@ -1,8 +1,8 @@
 diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
 --- a/crates/kiseki-gateway/src/native/server.rs
 +++ b/crates/kiseki-gateway/src/native/server.rs
-@@ -470,9 +470,7 @@
-                         "native multipart refused: upload_id not issued to this tenant".into(),
+@@ -489,9 +489,7 @@
+                         },
                      );
                      event.event_type = kiseki_audit::event::AuditEventType::AuthFailure;
 -                    if let Err(e) = audit.append_committed(event).await {

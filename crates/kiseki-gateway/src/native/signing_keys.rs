@@ -131,9 +131,13 @@ impl SigningKeys {
     /// window (ADR-042 §11.1). Evaluated on every lookup, so grace ends on
     /// time without anything calling `prune_expired`.
     fn live<'a>(&self, g: &'a SigningKeysInner, epoch: KeyEpoch) -> Option<&'a EpochKeys> {
-        if let Some(deadline) = g.retired_at.get(&epoch) {
-            if *deadline <= (self.clock)() {
-                return None;
+        // The current epoch is never past grace, whatever `retired_at`
+        // holds (adversary F1: a back-rotation left a stale deadline).
+        if epoch != g.current_epoch {
+            if let Some(deadline) = g.retired_at.get(&epoch) {
+                if *deadline <= (self.clock)() {
+                    return None;
+                }
             }
         }
         g.keys.get(&epoch)
@@ -185,6 +189,9 @@ impl SigningKeys {
         // so they do not accumulate across rotations; lookups already
         // refuse them.
         Self::drop_expired(&mut g, now_ms);
+        // A rotation back to an epoch still inside grace makes it current
+        // again: its retirement deadline no longer applies.
+        g.retired_at.remove(&new_epoch);
         g.keys.insert(new_epoch, EpochKeys::derive(new_master));
         g.current_epoch = new_epoch;
         g.retired_at
@@ -281,6 +288,26 @@ mod tests {
         assert!(
             store.handle_token_key(KeyEpoch(2)).is_some(),
             "the current epoch"
+        );
+    }
+
+    /// Adversary F1: rotating 1→2 then back 2→1 inside grace leaves
+    /// epoch 1 current, and it must stay valid after its old deadline.
+    #[test]
+    fn a_back_rotation_keeps_the_current_epoch_valid() {
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(1_000));
+        let clock = Arc::clone(&now);
+        let k1 = SystemMasterKey::new([0x01; 32], KeyEpoch(1));
+        let store = SigningKeys::new(&k1, 60_000).with_clock(Arc::new(move || {
+            clock.load(std::sync::atomic::Ordering::SeqCst)
+        }));
+        store.rotate(&SystemMasterKey::new([0x02; 32], KeyEpoch(2)), 1_000);
+        store.rotate(&k1, 30_000);
+        now.store(61_000, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(store.current_epoch(), KeyEpoch(1));
+        assert!(
+            store.multipart_upload_id_key(KeyEpoch(1)).is_some(),
+            "the current epoch was refused after a back-rotation"
         );
     }
 

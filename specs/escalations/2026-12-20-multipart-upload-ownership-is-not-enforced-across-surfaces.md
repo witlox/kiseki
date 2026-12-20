@@ -71,6 +71,16 @@ grace were each shown by a probe in a scratch copy of the tree.
 - Whether the native envelope should be encrypted (ADR-042 says
   "opacity"), or whether opacity stops mattering once the gateway
   enforces ownership.
-- ~~Who calls `prune_expired`, and at what cadence.~~ Settled by
-  ADR-042 §11.1 and built: lookups enforce grace, and nothing needs to
-  prune for correctness.
+- ~~Who calls `prune_expired`, and at what cadence.~~ Answered in code,
+  not by the ADR, which says nothing about pruning: lookups enforce
+  grace, so nothing needs to prune for correctness. The first wording
+  said "settled by ADR-042 §11.1", which overstated it.
+- **D35b (analyst):** is a multipart `upload_id` a grace-bound token
+  under §11.1?
+  - With grace enforced, an upload that spans a key rotation by more
+    than the grace window (default 5 min) can no longer be completed or
+    aborted on the native surface. Its parts are stranded until scrub
+    reclaims them.
+  - ADR-042 line 550 says an `upload_id` "is still valid post-restart",
+    but in the context of a listener restart, not a key rotation.
+  - The code follows §11.1's literal "tokens … fail after grace".

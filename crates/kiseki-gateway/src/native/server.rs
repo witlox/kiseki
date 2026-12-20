@@ -424,17 +424,24 @@ impl ServerImpl {
         use base64::Engine as _;
         let handle = uuid::Uuid::parse_str(raw)
             .map_err(|e| Status::internal(format!("gateway upload id is not a UUID: {e}")))?;
-        let inner = super::multipart_upload_id::MultipartUploadIdInner {
-            schema_version: 1,
-            tenant_id: tenant,
-            namespace_id: namespace,
-            internal_handle: *handle.as_bytes(),
-            issued_at_millis_since_epoch: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
-            master_key_epoch: self.signing_keys.current_epoch(),
+        let sign = || {
+            let inner = super::multipart_upload_id::MultipartUploadIdInner {
+                schema_version: 1,
+                tenant_id: tenant,
+                namespace_id: namespace,
+                internal_handle: *handle.as_bytes(),
+                issued_at_millis_since_epoch: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+                master_key_epoch: self.signing_keys.current_epoch(),
+            };
+            super::multipart_upload_id::serialize_signed(&self.signing_keys, &inner)
         };
-        let bytes = super::multipart_upload_id::serialize_signed(&self.signing_keys, &inner)
+        // A rotation between reading the current epoch and signing can
+        // retire that epoch at once under a zero grace window; one retry
+        // picks up the new current epoch (adversary F4).
+        let bytes = sign()
+            .or_else(|_| sign())
             .map_err(|e| Status::internal(format!("upload_id signing: {e}")))?;
         Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
     }
@@ -457,7 +464,14 @@ impl ServerImpl {
             .map_err(|_| "not a signed upload id".to_owned())
             .and_then(|bytes| {
                 super::multipart_upload_id::verify_and_decode(&self.signing_keys, &bytes, tenant)
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| match e {
+                        // Not a forgery: the id was minted under a key epoch
+                        // whose rotation grace has passed (adversary F2).
+                        super::multipart_upload_id::MultipartUploadIdError::KeyEpochUnknown(_) => {
+                            "stale key epoch".to_owned()
+                        }
+                        other => other.to_string(),
+                    })
             });
         match verified {
             Ok(inner) => Ok(uuid::Uuid::from_bytes(inner.internal_handle).to_string()),
@@ -467,7 +481,12 @@ impl ServerImpl {
                     let mut event = Self::lease_event(
                         *tenant,
                         principal.cert_san_canonical(),
-                        "native multipart refused: upload_id not issued to this tenant".into(),
+                        if why == "stale key epoch" {
+                            "native multipart refused: upload_id key epoch past rotation grace"
+                                .into()
+                        } else {
+                            "native multipart refused: upload_id not issued to this tenant".into()
+                        },
                     );
                     event.event_type = kiseki_audit::event::AuditEventType::AuthFailure;
                     if let Err(e) = audit.append_committed(event).await {

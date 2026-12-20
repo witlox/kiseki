@@ -1,0 +1,21 @@
+diff --git a/crates/kiseki-gateway/src/native/signing_keys.rs b/crates/kiseki-gateway/src/native/signing_keys.rs
+--- a/crates/kiseki-gateway/src/native/signing_keys.rs
++++ b/crates/kiseki-gateway/src/native/signing_keys.rs
+@@ -133,7 +133,7 @@
+     fn live<'a>(&self, g: &'a SigningKeysInner, epoch: KeyEpoch) -> Option<&'a EpochKeys> {
+         // The current epoch is never past grace, whatever `retired_at`
+         // holds (adversary F1: a back-rotation left a stale deadline).
+-        if epoch != g.current_epoch {
++        if true { // MUTANT (F1): the current epoch is subject to its stale deadline.
+             if let Some(deadline) = g.retired_at.get(&epoch) {
+                 if *deadline <= (self.clock)() {
+                     return None;
+@@ -191,7 +191,7 @@
+         Self::drop_expired(&mut g, now_ms);
+         // A rotation back to an epoch still inside grace makes it current
+         // again: its retirement deadline no longer applies.
+-        g.retired_at.remove(&new_epoch);
++        // MUTANT (F1): the stale deadline of a re-current epoch is kept.
+         g.keys.insert(new_epoch, EpochKeys::derive(new_master));
+         g.current_epoch = new_epoch;
+         g.retired_at
