@@ -4,6 +4,8 @@ package kiseki.v1;
 
 option go_package = "github.com/witlox/kiseki/control/proto/kiseki/v1";
 
+import "kiseki/v1/common.proto";
+
 // --- Storage Administration Service (ADR-025) ---
 //
 // Operator-facing API for storage subsystem management: devices,
@@ -55,6 +57,11 @@ service StorageAdminService {
   // runs a topology operation where the shard is led. Under TLS it admits
   // only fabric node certificates (`spiffe://cluster/fabric/node-*`).
   rpc SubmitControlCommand(SubmitControlCommandRequest) returns (SubmitControlCommandResponse);
+  // Internal, node to node (D29a 2c-2, D38a, D38b S3d): a follower hands an
+  // audit event to the audit group's leader. Fabric node certificates only.
+  // The origin is the caller's authenticated SAN bound to one Raft voter,
+  // never a request field.
+  rpc ForwardAuditEvent(ForwardAuditEventRequest) returns (ForwardAuditEventResponse);
   rpc SetShardMaintenance(SetShardMaintenanceRequest) returns (SetShardMaintenanceResponse);
 
   // === Repair and scrub (W4 trigger, W2 list) ===
@@ -349,6 +356,50 @@ message SubmitControlCommandRequest {
 }
 
 message SubmitControlCommandResponse {}
+
+// One value per `kiseki_audit::AuditEventType` variant. Closed: UNSPECIFIED
+// or an unknown value is refused, never read as ADMIN_ACTION.
+enum ForwardedAuditEventType {
+  FORWARDED_AUDIT_EVENT_TYPE_UNSPECIFIED = 0;
+  FORWARDED_AUDIT_EVENT_TYPE_KEY_GENERATION = 1;
+  FORWARDED_AUDIT_EVENT_TYPE_KEY_ROTATION = 2;
+  FORWARDED_AUDIT_EVENT_TYPE_KEY_DESTRUCTION = 3;
+  FORWARDED_AUDIT_EVENT_TYPE_KEY_ACCESS = 4;
+  FORWARDED_AUDIT_EVENT_TYPE_RE_ENCRYPTION = 5;
+  FORWARDED_AUDIT_EVENT_TYPE_DATA_READ = 6;
+  FORWARDED_AUDIT_EVENT_TYPE_DATA_WRITE = 7;
+  FORWARDED_AUDIT_EVENT_TYPE_DATA_DELETE = 8;
+  FORWARDED_AUDIT_EVENT_TYPE_AUTH_SUCCESS = 9;
+  FORWARDED_AUDIT_EVENT_TYPE_AUTH_FAILURE = 10;
+  FORWARDED_AUDIT_EVENT_TYPE_TENANT_LIFECYCLE = 11;
+  FORWARDED_AUDIT_EVENT_TYPE_ADMIN_ACTION = 12;
+  FORWARDED_AUDIT_EVENT_TYPE_POLICY_CHANGE = 13;
+  FORWARDED_AUDIT_EVENT_TYPE_MAINTENANCE_MODE = 14;
+  FORWARDED_AUDIT_EVENT_TYPE_ADVISORY_WORKFLOW = 15;
+  FORWARDED_AUDIT_EVENT_TYPE_ADVISORY_HINT = 16;
+  FORWARDED_AUDIT_EVENT_TYPE_ADVISORY_BUDGET_EXCEEDED = 17;
+  FORWARDED_AUDIT_EVENT_TYPE_SECURITY_DOWNGRADE_ENABLED = 18;
+  FORWARDED_AUDIT_EVENT_TYPE_NATIVE_LEASE = 19;
+}
+
+message ForwardAuditEventRequest {
+  // The origin's `OriginSequence` value. With the authenticated origin it
+  // is the idempotency key: a retry carries the same value.
+  uint64 origin_seq = 1;
+  ForwardedAuditEventType event_type = 2;
+  // Empty for the system stream, otherwise exactly 16 bytes.
+  bytes tenant_id = 3;
+  string actor = 4;
+  string description = 5;
+  // Emitter time. The leader overwrites the HLC node id with the bound
+  // origin's Raft id.
+  DeltaTimestamp timestamp = 6;
+}
+
+message ForwardAuditEventResponse {
+  // False when the origin key was already applied: a retry, still committed.
+  bool applied = 1;
+}
 
 message SetShardMaintenanceRequest {
   string shard_id = 1;

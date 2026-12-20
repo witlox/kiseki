@@ -360,3 +360,25 @@ API: under TLS it admits only fabric node certificates
 every other RPC here. It lives on this service, not on `ControlService`,
 because `ControlService` is implemented in `kiseki-control`, which cannot
 reach the server's control-plane Raft group. The surface is 27 RPCs.
+
+### Amendment (2026-12-20): internal `ForwardAuditEvent`
+
+D29a step 2c-2 / D38b S3, with owner decision D38a (audit forwarding goes over
+the management plane): a follower hands each audit event to the audit
+group's leader through a second internal, node-to-node RPC,
+`ForwardAuditEvent`.
+
+- Like `SubmitControlCommand`, it is not an operator API. The guard admits
+  fabric node certificates only.
+- Unlike `SubmitControlCommand`, the handler **requires mTLS**. A plaintext
+  connection carries no certificate, so it has no authenticated origin and
+  is refused (D39a is owed for plaintext dev clusters).
+- The request carries no origin. The leader takes the caller's one fabric id,
+  binds it to exactly one current Raft voter (D32a), and records that voter
+  as the origin.
+- A non-leader answers UNAVAILABLE and never proxies.
+- Each origin is rate-limited at 1000/s with a burst of 2000 (D32b).
+- The event type is a closed enum, so an unknown value is refused, never
+  read as `AdminAction`.
+
+The surface is 28 RPCs.

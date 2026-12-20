@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -111,7 +111,7 @@
+             u64::try_from(now.saturating_duration_since(self.last).as_micros()).unwrap_or(u64::MAX);
+         // RATE tokens per second = RATE milli-tokens per millisecond.
+         let refill = micros.saturating_mul(FORWARD_RATE_PER_SEC) / 1000;
+-        self.milli = self.milli.saturating_add(refill).min(FORWARD_BURST * 1000);
++        self.milli = self.milli.saturating_add(refill); // MUTANT: no cap.
+         // Never backwards (review F2): an older instant from a request that
+         // reached the lock late refills nothing and keeps the clock.
+         self.last = self.last.max(now);

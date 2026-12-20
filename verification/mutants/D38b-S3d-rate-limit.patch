@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -324,7 +324,7 @@
+             .and_then(|ts| timestamp_from_wire(ts, raft_id))
+             .ok_or_else(|| invalid("a complete timestamp is required"))?;
+         // 6: the origin's rate (D32b).
+-        if !self.limiter.admit(raft_id, now) {
++        if false && !self.limiter.admit(raft_id, now) { // MUTANT
+             return Err(Status::resource_exhausted(format!(
+                 "ForwardAuditEvent: origin {fabric_id} is over its forwarding rate"
+             )));

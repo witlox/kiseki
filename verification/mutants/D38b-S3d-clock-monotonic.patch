@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -114,7 +114,7 @@
+         self.milli = self.milli.saturating_add(refill).min(FORWARD_BURST * 1000);
+         // Never backwards (review F2): an older instant from a request that
+         // reached the lock late refills nothing and keeps the clock.
+-        self.last = self.last.max(now);
++        self.last = now; // MUTANT: the clock may move back.
+         if self.milli >= 1000 {
+             self.milli -= 1000;
+             true

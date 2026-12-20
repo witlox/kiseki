@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -237,7 +237,7 @@
+         hlc: HybridLogicalClock {
+             physical_ms: hlc.physical_ms,
+             logical: hlc.logical,
+-            node_id: NodeId(origin),
++            node_id: NodeId(hlc.node_id), // MUTANT: the request's node id.
+         },
+         wall: WallTime {
+             millis_since_epoch: wall.millis_since_epoch,
