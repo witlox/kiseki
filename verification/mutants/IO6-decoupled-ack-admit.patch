@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -621,7 +621,7 @@
+         // fanned or acknowledged. Before 2026-12-20 this path checked only
+         // durability and backpressure, so a PUT to a shard in maintenance
+         // was acked (adversary review of #470, F2a).
+-        self.get_shard(shard_id)?.admit_write().await?;
++        let _ = self.get_shard(shard_id); // MUTANT: no admission
+ 
+         // #261 ACK BACKPRESSURE. Park here, BEFORE the write is accepted,
+         // while this shard's acked-but-unincorporated backlog is over the

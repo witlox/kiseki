@@ -14,7 +14,7 @@ Where [ADR-037](../decisions/adr/037-test-infrastructure.md) (unit tests, proper
 
 (N) is proven in a symbolic model. Its computational soundness is an **assumption**, as are nonce uniqueness and the absence of timing channels. (P) is **stated, not proved**. Everything else is weaker in specific ways:
 
-- **Anneal units** prove that a function meets its contract. Each supports some lemma of the theorem; none states a clause. A proven function is enforcement only where the shipped path calls it — `make kernel-coverage` reports 136 of 155 kernel functions referenced from production (19 orphaned, 19 allowlisted, 9 wrapper-only, 30 test-only; 2026-12-20), and several orphans guard rules that ship unenforced (see the unit table below).
+- **Anneal units** prove that a function meets its contract. Each supports some lemma of the theorem; none states a clause. A proven function is enforcement only where the shipped path calls it — `make kernel-coverage` reports 136 of 155 kernel functions referenced from production (19 orphaned, 19 allowlisted, 9 wrapper-only, 29 test-only; 2026-12-20), and several orphans guard rules that ship unenforced (see the unit table below).
 - **Protocol modules** prove statements over their own models. **None is connected to the production code.** None references a `crates/` path, and no Anneal unit binds one to production Rust.
   - All ten modules are connected to the theorem: a bridge in `verification/theorem/` maps each module's model into the abstract one and proves an abstract lemma from the module's own theorems. Most bridges are conditional on hypotheses they state.
   - A module claims only the invariants its theorems support.

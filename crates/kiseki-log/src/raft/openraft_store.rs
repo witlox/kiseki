@@ -575,11 +575,25 @@ impl OpenRaftLogStore {
     /// stay inline to keep the two methods diff-comparable during the
     /// ADR-042 §4 review. That review has landed, and six copies of a
     /// correctness check is how the drift above happened.
+    /// Admit a write against this shard's effective state (I-O6): the W4
+    /// maintenance flag, else the replicated lifecycle state, through the
+    /// proven kernel. Advisory: the apply side does not re-check, so a state
+    /// change that commits between this check and the write's commit does
+    /// not refuse it (adversary review of #470, F2b; owed).
+    ///
+    /// # Errors
+    /// As [`ShardState::admit_write`].
+    pub async fn admit_write(&self) -> Result<(), LogError> {
+        self.state
+            .lock()
+            .await
+            .effective_state()
+            .admit_write(self.shard_id)
+    }
+
     async fn precheck_append(&self, hashed_key: &[u8; 32]) -> Result<(), LogError> {
         let inner = self.state.lock().await;
-        if inner.maintenance {
-            return Err(LogError::MaintenanceMode(self.shard_id));
-        }
+        inner.effective_state().admit_write(self.shard_id)?;
         if !kiseki_common::shard_range::key_in_shard_range_bytes32(
             hashed_key,
             &inner.range_start,
@@ -849,9 +863,7 @@ impl OpenRaftLogStore {
     {
         {
             let inner = self.state.lock().await;
-            if inner.maintenance {
-                return Err(LogError::MaintenanceMode(self.shard_id));
-            }
+            inner.effective_state().admit_write(self.shard_id)?;
         }
         let cmd = LogCommand::IncorporateIntents { items };
         let (responder, _commit_rx, complete_rx) = openraft::impls::ProgressResponder::new();
@@ -1393,11 +1405,7 @@ impl OpenRaftLogStore {
             // health report — it's the operator's "drain in
             // progress" signal and must be visible regardless of
             // whether the shard happens to be Splitting/Merging.
-            state: if inner.maintenance {
-                ShardState::Maintenance
-            } else {
-                inner.state
-            },
+            state: inner.effective_state(),
             config: inner.config.clone(),
             range_start: inner.range_start,
             range_end: inner.range_end,

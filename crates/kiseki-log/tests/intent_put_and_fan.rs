@@ -445,6 +445,47 @@ fn put_intent_and_fan_refuses_non_durable_store() {
     std::env::remove_var("KISEKI_MIN_ACKS");
 }
 
+/// The decoupled-ack path admits a write against the shard's state (I-O6)
+/// before it stores, fans or acknowledges anything. Before 2026-12-20 it
+/// checked only durability and backpressure, so a PUT to a shard in
+/// maintenance was stored and acknowledged (adversary review of #470, F2a).
+#[test]
+fn put_intent_and_fan_refuses_a_shard_in_maintenance() {
+    let _env = MIN_ACKS_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::env::set_var("KISEKI_MIN_ACKS", "1");
+    let ports = find_ports(1);
+    let peers = peers_map(&ports);
+    let addr = format!("127.0.0.1:{}", ports[0]);
+
+    let (n1, _d1) = spawn_durable_node(1, &addr, &peers);
+    n1.initialize_shard(test_shard()).expect("init membership");
+    std::thread::sleep(Duration::from_secs(2));
+
+    let rt = make_runtime();
+    rt.block_on(n1.set_maintenance(test_shard(), true))
+        .expect("maintenance on");
+    let res = rt.block_on(n1.put_intent_and_fan(test_shard(), rich_intent(seq(40, 0, 1), None)));
+    assert!(
+        matches!(res, Err(kiseki_log::error::LogError::MaintenanceMode(_))),
+        "a shard in maintenance must refuse a decoupled-ack write: {res:?}",
+    );
+    assert_eq!(
+        n1.intent_store(test_shard())
+            .unwrap()
+            .pending_len()
+            .unwrap(),
+        0,
+        "the refusal writes nothing",
+    );
+    rt.block_on(n1.set_maintenance(test_shard(), false))
+        .expect("maintenance off");
+    rt.block_on(n1.put_intent_and_fan(test_shard(), rich_intent(seq(41, 0, 1), None)))
+        .expect("admitted once maintenance is off");
+    std::env::remove_var("KISEKI_MIN_ACKS");
+}
+
 /// End-to-end producer → committer → Raft (ADR-047 `LeaderSink`): the
 /// per-shard committer SUPERVISOR on the leader runs election recovery
 /// then drains its local intent store into the Raft log.

@@ -583,6 +583,8 @@ impl RaftShardStore {
     ///
     /// # Errors
     /// [`LogError::ShardNotFound`] for a shard not hosted here;
+    /// [`LogError::MaintenanceMode`] for a shard in maintenance or retiring
+    /// (I-O6);
     /// [`LogError::Unavailable`] on a non-durable intent store or a local-store
     /// write failure; [`LogError::QuorumLost`] when the durable copies fall
     /// short of `min_acks`.
@@ -614,6 +616,12 @@ impl RaftShardStore {
             );
             return Err(LogError::Unavailable);
         }
+
+        // I-O6: admit against the shard's state before anything is stored,
+        // fanned or acknowledged. Before 2026-12-20 this path checked only
+        // durability and backpressure, so a PUT to a shard in maintenance
+        // was acked (adversary review of #470, F2a).
+        self.get_shard(shard_id)?.admit_write().await?;
 
         // #261 ACK BACKPRESSURE. Park here, BEFORE the write is accepted,
         // while this shard's acked-but-unincorporated backlog is over the

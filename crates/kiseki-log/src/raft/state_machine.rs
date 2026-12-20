@@ -459,6 +459,17 @@ pub struct ShardSmInner {
 const PENDING_CHUNK_DECREMENTS_CAP: usize = 65_536;
 
 impl ShardSmInner {
+    /// The state writes are admitted against and health reports: the W4
+    /// maintenance flag overrides the lifecycle state.
+    #[must_use]
+    pub(crate) fn effective_state(&self) -> crate::shard::ShardState {
+        if self.maintenance {
+            crate::shard::ShardState::Maintenance
+        } else {
+            self.state
+        }
+    }
+
     pub(crate) fn new(shard_id: ShardId, tenant_id: OrgId) -> Self {
         Self {
             delta_count: 0,

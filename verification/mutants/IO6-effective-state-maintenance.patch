@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -463,7 +463,7 @@
+     /// maintenance flag overrides the lifecycle state.
+     #[must_use]
+     pub(crate) fn effective_state(&self) -> crate::shard::ShardState {
+-        if self.maintenance {
++        if false && self.maintenance { // MUTANT
+             crate::shard::ShardState::Maintenance
+         } else {
+             self.state

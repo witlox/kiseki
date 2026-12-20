@@ -158,6 +158,58 @@ async fn maintenance_through_raft() {
     assert_eq!(health.state, kiseki_log::ShardState::Healthy);
 }
 
+/// Write admission follows the replicated lifecycle state through the
+/// proven `shard_code_accepts_writes` kernel, not only the maintenance flag.
+/// Before 2026-12-20 the production store checked `maintenance` alone, so a
+/// merge source moved to `Retiring` (`raft_shard_store::merge_shards`) went
+/// on accepting writes the kernel, the in-memory store and the legacy store
+/// all refuse.
+#[tokio::test]
+async fn write_admission_follows_the_lifecycle_state() {
+    use kiseki_log::ShardState;
+    let store = bootstrap_single(None).await;
+    for (i, state) in [
+        ShardState::Splitting,
+        ShardState::Merging,
+        ShardState::Healthy,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        store.set_shard_state(state).await.unwrap();
+        let key = 0x60 + u8::try_from(i).unwrap();
+        store
+            .append_delta(make_append_req(key))
+            .await
+            .unwrap_or_else(|e| panic!("{state:?} must accept writes: {e:?}"));
+    }
+    store.set_shard_state(ShardState::Retiring).await.unwrap();
+    let result = store.append_delta(make_append_req(0x70)).await;
+    assert!(
+        matches!(result, Err(kiseki_log::error::LogError::MaintenanceMode(_))),
+        "a retiring shard must refuse writes: {result:?}"
+    );
+    // The committer's intent path is admitted the same way.
+    assert!(
+        matches!(
+            store.submit_intents(Vec::new()).await,
+            Err(kiseki_log::error::LogError::MaintenanceMode(_))
+        ),
+        "a retiring shard must refuse incorporated intents"
+    );
+    store.set_shard_state(ShardState::Healthy).await.unwrap();
+    store.set_maintenance(true).await.unwrap();
+    assert!(
+        matches!(
+            store.submit_intents(Vec::new()).await,
+            Err(kiseki_log::error::LogError::MaintenanceMode(_))
+        ),
+        "a shard in maintenance must refuse incorporated intents"
+    );
+    store.set_maintenance(false).await.unwrap();
+    assert!(store.submit_intents(Vec::new()).await.is_ok());
+}
+
 #[tokio::test]
 async fn multiple_appends() {
     let store = bootstrap_single(None).await;

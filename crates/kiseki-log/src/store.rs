@@ -381,14 +381,7 @@ impl LogOps for MemShardStore {
             .get_mut(&req.shard_id)
             .ok_or(LogError::ShardNotFound(req.shard_id))?;
 
-        match shard.reported_state() {
-            ShardState::Maintenance | ShardState::Retiring => {
-                return Err(LogError::MaintenanceMode(req.shard_id));
-            }
-            ShardState::Election => return Err(LogError::LeaderUnavailable(req.shard_id)),
-            ShardState::QuorumLost => return Err(LogError::QuorumLost(req.shard_id)),
-            ShardState::Healthy | ShardState::Splitting | ShardState::Merging => {}
-        }
+        shard.reported_state().admit_write(req.shard_id)?;
 
         if req.hashed_key < shard.info.range_start || req.hashed_key >= shard.info.range_end {
             // ADR-034: during a split cutover, out-of-range writes that fall

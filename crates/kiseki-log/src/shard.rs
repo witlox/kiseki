@@ -117,6 +117,27 @@ impl ShardState {
         shard_code_accepts_writes(self.as_u8())
     }
 
+    /// Admit a write to a shard in this state (I-O6), or the error that
+    /// refuses it. The proven `shard_code_accepts_writes` kernel decides;
+    /// the `match` only picks the error. Every store's append path calls
+    /// this, so they cannot drift apart (before 2026-12-20 the production
+    /// Raft store checked only the maintenance flag and admitted writes to a
+    /// `Retiring` merge source).
+    ///
+    /// # Errors
+    /// `MaintenanceMode` for `Maintenance` and `Retiring`,
+    /// `LeaderUnavailable` for `Election`, `QuorumLost` for `QuorumLost`.
+    pub fn admit_write(self, shard_id: ShardId) -> Result<(), crate::error::LogError> {
+        if shard_code_accepts_writes(self.as_u8()) {
+            return Ok(());
+        }
+        Err(match self {
+            Self::Election => crate::error::LogError::LeaderUnavailable(shard_id),
+            Self::QuorumLost => crate::error::LogError::QuorumLost(shard_id),
+            _ => crate::error::LogError::MaintenanceMode(shard_id),
+        })
+    }
+
     /// Whether this shard is busy with a lifecycle operation (split or merge)
     /// and rejects the other operation (F-O6).
     #[must_use]
@@ -191,4 +212,39 @@ pub struct ShardInfo {
     pub range_start: [u8; 32],
     /// Key range upper bound (exclusive).
     pub range_end: [u8; 32],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ShardState;
+    use crate::error::LogError;
+    use kiseki_common::ids::ShardId;
+
+    /// The error contract of `admit_write` for every state (adversary review
+    /// of #470: the `Election` and `QuorumLost` arms had no test).
+    #[test]
+    fn admit_write_refuses_with_the_state_s_error() {
+        let id = ShardId(uuid::Uuid::from_u128(7));
+        for s in [
+            ShardState::Healthy,
+            ShardState::Splitting,
+            ShardState::Merging,
+        ] {
+            assert!(s.admit_write(id).is_ok(), "{s:?}");
+        }
+        for s in [ShardState::Maintenance, ShardState::Retiring] {
+            assert!(
+                matches!(s.admit_write(id), Err(LogError::MaintenanceMode(_))),
+                "{s:?}"
+            );
+        }
+        assert!(matches!(
+            ShardState::Election.admit_write(id),
+            Err(LogError::LeaderUnavailable(_))
+        ));
+        assert!(matches!(
+            ShardState::QuorumLost.admit_write(id),
+            Err(LogError::QuorumLost(_))
+        ));
+    }
 }

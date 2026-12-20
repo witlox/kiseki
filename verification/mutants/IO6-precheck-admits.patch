@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-log/src/raft/openraft_store.rs b/crates/kiseki-log/src/raft/openraft_store.rs
+--- a/crates/kiseki-log/src/raft/openraft_store.rs
++++ b/crates/kiseki-log/src/raft/openraft_store.rs
+@@ -593,7 +593,7 @@
+ 
+     async fn precheck_append(&self, hashed_key: &[u8; 32]) -> Result<(), LogError> {
+         let inner = self.state.lock().await;
+-        inner.effective_state().admit_write(self.shard_id)?;
++        if inner.maintenance { return Err(LogError::MaintenanceMode(self.shard_id)); } // MUTANT: flag only
+         if !kiseki_common::shard_range::key_in_shard_range_bytes32(
+             hashed_key,
+             &inner.range_start,

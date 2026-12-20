@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-log/src/raft/openraft_store.rs b/crates/kiseki-log/src/raft/openraft_store.rs
+--- a/crates/kiseki-log/src/raft/openraft_store.rs
++++ b/crates/kiseki-log/src/raft/openraft_store.rs
+@@ -847,7 +847,7 @@
+     {
+         {
+             let inner = self.state.lock().await;
+-            inner.effective_state().admit_write(self.shard_id)?;
++            let _ = inner; // MUTANT: intents never refused
+         }
+         let cmd = LogCommand::IncorporateIntents { items };
+         let (responder, _commit_rx, complete_rx) = openraft::impls::ProgressResponder::new();
