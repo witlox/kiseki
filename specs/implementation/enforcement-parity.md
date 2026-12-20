@@ -10987,8 +10987,10 @@ check passed.
   recorded a refused certificate in the cluster audit log. The framed-TCP
   listener closed the session and wrote only a debug log.
   - `principal_from_leaf` now decides and emits the interceptor's reason
-    tag with the peer address. A missing certificate is recorded too, as
-    `CLIENT_CERT_MISSING`.
+    tag with the peer address. Its missing-certificate branch
+    (`CLIENT_CERT_MISSING`) is defensive and unreachable under TLS: the
+    verifier makes client authentication mandatory, so the handshake fails
+    first.
   - `TcpFramedListener::with_audit_sink` carries the sink. The runtime
     passes the interceptor's `AuditLogSink`; the default is
     `NullAuditSink`.
@@ -10998,3 +11000,27 @@ check passed.
     would survive every test, because no scenario drives a refused
     certificate into the cluster audit log on either native listener.
   - I-NG7 stays UNBUILT: accepted data-plane operations are unrecorded.
+  - **Adversary review: merge with follow-ups.**
+    - No new flood vector. The emit is reached only after a completed mTLS
+      handshake, CRL included.
+    - **Fixed: the actor.** The gRPC path writes actor `unidentified`,
+      while the framed path wrote a bare IP. The new trait method
+      `AuditSink::emit_security_failure_at(reason, listener, peer_addr)`
+      keeps the actor `unidentified` and puts the listener and address in
+      the description. The old description ("at the SAN interceptor") was
+      also wrong for the framed listener.
+      - Test: `a_framed_refusal_keeps_the_address_out_of_the_actor`.
+      - Mutants: `ING7-framed-actor-is-not-the-address` (new) and
+        `ING7-framed-refusal-audited` (regenerated), both killed.
+    - **Fixed: the records.** The `CLIENT_CERT_MISSING` sentence above is
+      corrected, and the map row's stale 2026-12-19 sentence is marked.
+    - **Owed:**
+      - Rate-limit or coalesce SAN refusals on both listeners. A holder
+        of a CA-issued certificate that names no tenant gets one record
+        per handshake on the framed listener and one per RPC on gRPC,
+        into an unbounded in-memory `AuditLog`.
+      - Handshake refusals, such as a revoked certificate, are recorded
+        nowhere. Recording them needs that rate limit first. Whether
+        I-NG7 covers them, since they come before any operation, is an
+        architect call.
+      - A per-peer cap rejection is only logged.

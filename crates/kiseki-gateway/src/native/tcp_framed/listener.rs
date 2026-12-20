@@ -260,7 +260,7 @@ fn principal_from_leaf(
         .ok_or(InterceptError::ClientCertMissing)
         .and_then(|leaf| extract_canonical_tenant_san(leaf.as_ref()))
         .map_err(|e| {
-            audit.emit_security_failure(e.reason_tag(), Some(peer));
+            audit.emit_security_failure_at(e.reason_tag(), "tcp-framed", peer);
             io::Error::new(io::ErrorKind::InvalidData, format!("TCP-framed: {e}"))
         })?;
     Ok(TcpFramedPrincipal::new(canonical.as_str(), conn_id))
@@ -284,6 +284,11 @@ mod tests {
                     .lock()
                     .push((reason.to_owned(), peer.map(str::to_owned)));
             }
+            fn emit_security_failure_at(&self, reason: &str, listener: &str, peer: &str) {
+                self.0
+                    .lock()
+                    .push((reason.to_owned(), Some(format!("{listener} {peer}"))));
+            }
         }
         let sink = Collect::default();
         let key = rcgen::KeyPair::generate().unwrap();
@@ -303,11 +308,11 @@ mod tests {
             vec![
                 (
                     "NOT_A_TENANT_IDENTITY".to_owned(),
-                    Some("10.0.0.9".to_owned())
+                    Some("tcp-framed 10.0.0.9".to_owned())
                 ),
                 (
                     "CLIENT_CERT_MISSING".to_owned(),
-                    Some("10.0.0.9".to_owned())
+                    Some("tcp-framed 10.0.0.9".to_owned())
                 ),
             ]
         );
