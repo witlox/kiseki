@@ -104,6 +104,8 @@ non-kernel references. Direct contradiction, in the weaker direction.
 
 ### B6 — I-NG11: per-tenant stream cap is client-side, and inverts at `cap == 0`
 
+**Update 2026-12-19: the server half is fixed** (Phase 18g B6, branch `parity/native-stream-cap`): `ServerImpl::admit_stream` calls `stream_open_admitted` before both streaming write handlers buffer anything; the client's `cap == 0` reading is still owed. The original finding follows.
+
 `native_gateway_kernel.rs:48` proves `stream_open_admitted(active, max) =
 active < max`, documented as enforced "at the proto-handler boundary BEFORE
 staging buffer allocation" (orphan). Production enforces it in

@@ -116,8 +116,9 @@ The lesson generalises past this one family: **a gate that cannot parse
 an id reports neither pass nor fail for it.** Zero unsupported claims is
 not evidence that every claim was examined.
 
-Kernel coverage is **127/152** referenced from production (25 orphaned,
-25 allowlisted, 8 wrapper-only, 28 test-only; 2026-12-18) — not an enforcement
+Kernel coverage is **128/152** referenced from production (24 orphaned,
+24 allowlisted, 8 wrapper-only, 28 test-only; 2026-12-19, after
+`stream_open_admitted` gained its caller) — not an enforcement
 figure. A proof does not imply a caller.
 
 BDD acceptance: **399 scenarios executed by Tier 2**, all passing (run

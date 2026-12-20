@@ -9276,3 +9276,39 @@ check passed.
     fail their tests.
   - The cluster layer's own outer deadlines (`lib.rs:427, 554, 900,
     1031`) are unchanged.
+- **Phase 18g B6 built (2026-12-19): the native server enforces I-NG11's
+  per-tenant stream cap.** Decided in Phase 18g, never built until now.
+  - `ServerImpl::admit_stream(principal)` calls the verified
+    `stream_open_admitted` and increments under one lock, so two opens
+    cannot both take the last slot. It refuses with
+    `ResourceExhausted{native_concurrent_stream_cap}`.
+  - An RAII `StreamGuard` releases the slot however the stream ends.
+  - `PutObjectStream` and `PutPart`, the two live streaming writes, call
+    it before allocating a staging buffer. `WriteStream` is
+    unimplemented.
+  - The key is the caller's SAN tenant segment, because the payload
+    tenant arrives only with the header.
+  - A cap of 0 admits nothing, as the frozen spec requires.
+  - **Tests:**
+    - `the_server_caps_a_tenants_in_flight_streams` (unit);
+    - `tests/native_stream_cap.rs`, a real tonic server:
+      - `both_streaming_writes_are_refused_at_a_cap_of_zero`;
+      - `a_held_stream_takes_the_last_slot_until_it_ends`.
+  - **Mutants:**
+    - `I-NG11-put-part-admit.patch`: `PutPart` is not admitted;
+    - `I-NG11-slot-release.patch`: the slot is never released;
+    - `I-NG11-cap-zero.patch`: 0 means unlimited.
+    Each fails a test.
+  - `stream_open_admitted` leaves `kernel-coverage-allow.txt`. Kernel
+    coverage is 128/152, 24 allowlisted.
+  - **Still owed from 18g:**
+    - Flip the client's `cap == 0` reading
+      (`kiseki-client/src/native/stream_slot.rs:52`). This is a
+      breaking change, as 18g recorded.
+    - `KISEKI_NATIVE_STREAM_CAP` is not read for the cap. The runtime
+      reuses the name for a 64 MiB message size, a naming conflict to
+      settle before wiring it.
+    - A per-tenant cap from the control plane.
+    - `kiseki_native_stream_cap_rejected_total`.
+    - An I-NG7 security-failure record for a refusal. AuthFailure-class
+      volume goes by D13b.
