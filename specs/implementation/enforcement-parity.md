@@ -9781,3 +9781,75 @@ check passed.
       - The scenario passes locally.
     - The drained-voter scenario (`multi-node-raft.feature:699`)
       failed once under load and passed twice when run alone.
+- **I-NG7: a stream refused at the I-NG11 cap is recorded
+  (2026-12-20).** I-NG7 names the stream cap among the proto-boundary
+  refusals that must emit a security-failure record. `admit_stream`
+  only bumped a counter.
+  - `ServerImpl::admit_stream_audited` wraps it. A refusal appends an
+    `AuthFailure` record naming the SAN principal. The record is
+    system-scoped (`tenant_id: None`), because the stream is refused
+    before its header names a tenant. A failed append is logged, and the
+    stream is refused either way.
+  - Both streaming handlers (`PutObjectStream`, `PutPart`) call it.
+  - **Tests:**
+    - `a_refused_stream_is_recorded` (unit): an admitted stream leaves
+      no record; a refused one leaves one, with the actor and no tenant.
+    - `both_streaming_writes_are_refused_at_a_cap_of_zero` (the wire
+      test): it now requires one record per refused stream through a
+      real tonic server.
+  - **Mutants:** `I-NG7-stream-cap-refusal-recorded`,
+    `I-NG7-put-object-stream-audited` and `I-NG7-put-part-audited`, all
+    killed. `I-NG11-put-part-admit` went stale on the changed line and
+    was regenerated; it is killed.
+  - **Owed, D36 (architect): refusal records grow the audit log without
+    bound.**
+    - The native server writes to the in-memory `AuditLog`
+      (`runtime.rs:1454`). `append_committed` is a synchronous push onto
+      a per-shard `Vec` that nothing trims (`kiseki-audit/src/store.rs:182`).
+    - Each refusal retains roughly 300 bytes until restart. That holds
+      for every recorded refusal (cross-tenant, workflow_ref,
+      upload_id), not only the stream cap. This change adds a trigger,
+      not the vector.
+    - *Corrected by the review:* the first wording called each refusal a
+      consensus-backed write. It is not; the store has no consensus and
+      no I/O.
+    - The design question: retention, sampling or rate-limiting of
+      refusal records, and how that squares with I-NG7's "no native op
+      escapes the audit pipeline". It sits next to the in-memory log
+      itself, row 4 of `specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`,
+      now amended.
+  - The I-NG7 evidence row was stale: it said the I-NG1 payload
+    mismatch records nothing, but `enforce_tenant` records it.
+    Corrected. I-NG12 and I-NG14 were not checked. The verdict stays
+    UNBUILT, because accepted data-plane operations are unrecorded.
+  - **Adversary review: merge with follow-ups.**
+    - F1, Medium: the amplification note named the wrong cost. Corrected
+      above, and the escalation row amended.
+    - F2, Low, recorded: the wire test runs without the SAN interceptor,
+      so it pins only the record count. The actor, the absent tenant and
+      "no record on admission" are pinned by the unit test on the bare
+      server only.
+    - F3, Low, recorded: the cap is keyed on the SAN tenant, so the
+      refused tenant is known. Leaving it out keeps the record out of
+      that tenant's I-A2 export, the same debt as `enforce_tenant`'s
+      D31b. `AuditEvent` has no `namespace_id` or `workflow_ref` field
+      for any record.
+    - F4, cosmetic: a mutant patch's line numbers were stale; it was
+      regenerated.
+    - No defect found in lock ordering, slot accounting or coverage.
+      `admit_stream` has no other caller, and the TCP-framed listener
+      has no streaming verbs.
+  - **The remaining two refusals I-NG7 names, checked 2026-12-20:**
+    - **I-NG14 (lease on a draining node):** recorded, but as a
+      tenant-scoped `NativeLease` outcome, not a security-failure event.
+      Whether a drain refusal is a security failure at all is part of
+      D30c's design.
+    - **I-NG12 (fenced write):** cannot occur on any shipped surface.
+      - The fencing token is carried only on the handle-based
+        `Write`/`WriteStream` RPCs, and those answer `unimplemented`, as
+        does `Open` (`grpc/adapter.rs:331`, `:357`, `:364`).
+      - `LeaseStore::check_fencing_token` has no production caller. That
+        has been on record since Phase 22c; the reason was not.
+      - So `AcquireLease` grants leases whose fencing tokens nothing
+        consumes: a lease fences nothing today. The I-NG12 rejection is
+        unbuilt until the POSIX handle path exists.

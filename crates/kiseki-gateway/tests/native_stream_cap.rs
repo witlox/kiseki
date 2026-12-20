@@ -5,7 +5,8 @@
 //!
 //! A real `tonic` server wraps `GrpcAdapter`. With a cap of 0 both
 //! streaming write handlers (`PutObjectStream`, `PutPart`) refuse with
-//! `ResourceExhausted`, showing each calls `admit_stream`. With a cap of
+//! `ResourceExhausted`, showing each calls `admit_stream_audited`, and
+//! each refusal leaves a security-failure record (I-NG7). With a cap of
 //! 1 a held-open stream refuses a second, and its slot returns once it
 //! ends.
 
@@ -41,9 +42,17 @@ fn signing() -> Arc<SigningKeys> {
 }
 
 async fn serve(cap: u64) -> GatewayDataServiceClient<tonic::transport::Channel> {
+    serve_audited(cap, Arc::new(kiseki_audit::store::AuditLog::new())).await
+}
+
+async fn serve_audited(
+    cap: u64,
+    audit: Arc<kiseki_audit::store::AuditLog>,
+) -> GatewayDataServiceClient<tonic::transport::Channel> {
     let server = Arc::new(
         ServerImpl::new(Arc::new(Unused) as Arc<dyn GatewayOps>, signing())
-            .with_max_streams_per_tenant(cap),
+            .with_max_streams_per_tenant(cap)
+            .with_audit(audit as Arc<dyn kiseki_audit::store::AuditOps + Send + Sync>),
     );
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -77,7 +86,9 @@ fn first() -> np::PutObjectChunk {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn both_streaming_writes_are_refused_at_a_cap_of_zero() {
-    let mut client = serve(0).await;
+    use kiseki_audit::store::AuditOps;
+    let audit = Arc::new(kiseki_audit::store::AuditLog::new());
+    let mut client = serve_audited(0, Arc::clone(&audit)).await;
     let obj = client
         .put_object_stream(tokio_stream::iter(vec![first()]))
         .await
@@ -92,6 +103,18 @@ async fn both_streaming_writes_are_refused_at_a_cap_of_zero() {
         .await
         .expect_err("PutPart admitted past the cap");
     assert_eq!(part.code(), tonic::Code::ResourceExhausted, "{part:?}");
+    // I-NG7: each refusal at the wire leaves a security-failure record.
+    let recorded = audit.query(&kiseki_audit::store::AuditQuery {
+        tenant_id: None,
+        from: kiseki_common::ids::SequenceNumber(0),
+        limit: 10,
+        event_type: Some(kiseki_audit::event::AuditEventType::AuthFailure),
+    });
+    assert_eq!(
+        recorded.len(),
+        2,
+        "one record per refused stream: {recorded:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

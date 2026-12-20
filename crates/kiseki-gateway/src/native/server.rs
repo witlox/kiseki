@@ -331,6 +331,37 @@ impl ServerImpl {
         })
     }
 
+    /// I-NG7: [`Self::admit_stream`], with a refusal recorded as a
+    /// security failure at the proto-handler boundary. The record is
+    /// system-scoped: the stream is refused before its header names a
+    /// tenant. A refusal has no effect to withhold, so a failed append is
+    /// logged and the stream is refused either way.
+    ///
+    /// # Errors
+    /// `ResourceExhausted` when the tenant's stream cap is reached.
+    pub async fn admit_stream_audited(
+        &self,
+        principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
+    ) -> Result<StreamGuard, Status> {
+        let refusal = match self.admit_stream(principal) {
+            Ok(guard) => return Ok(guard),
+            Err(refusal) => refusal,
+        };
+        if let Some(audit) = self.audit.as_ref() {
+            let mut event = Self::lease_event(
+                OrgId(uuid::Uuid::nil()),
+                principal.cert_san_canonical(),
+                format!("native stream refused: {}", refusal.message()),
+            );
+            event.event_type = kiseki_audit::event::AuditEventType::AuthFailure;
+            event.tenant_id = None;
+            if let Err(e) = audit.append_committed(event).await {
+                tracing::warn!(error = %e, "audit: stream-cap refusal record failed");
+            }
+        }
+        Err(refusal)
+    }
+
     /// Override the per-tenant in-flight stream cap.
     #[must_use]
     pub fn with_max_streams_per_tenant(mut self, cap: u64) -> Self {
@@ -1950,6 +1981,46 @@ mod tests {
         let _ = server.admit_stream(&a).expect_err("over the cap");
         let _ = server.admit_stream(&a).expect_err("over the cap");
         assert_eq!(counter.get(), 2);
+    }
+
+    /// I-NG7: a stream refused at the I-NG11 cap leaves a security-failure
+    /// record naming the refused principal; an admitted stream does not.
+    #[tokio::test]
+    async fn a_refused_stream_is_recorded() {
+        use kiseki_audit::event::AuditEventType;
+        use kiseki_audit::store::{AuditLog, AuditOps, AuditQuery};
+        let audit = Arc::new(AuditLog::new());
+        let (_gw, server) = make_server();
+        let server = server
+            .with_max_streams_per_tenant(1)
+            .with_audit(Arc::clone(&audit) as Arc<dyn AuditOps + Send + Sync>);
+        let san = "spiffe://kiseki/tenant/00000000-0000-0000-0000-0000000000a1";
+        let a = principal_with_san(san);
+        let failures = || {
+            audit.query(&AuditQuery {
+                tenant_id: None,
+                from: kiseki_common::ids::SequenceNumber(0),
+                limit: 10,
+                event_type: Some(AuditEventType::AuthFailure),
+            })
+        };
+        let _held = server.admit_stream_audited(&a).await.expect("first");
+        assert!(failures().is_empty(), "an admitted stream was recorded");
+        let err = server
+            .admit_stream_audited(&a)
+            .await
+            .expect_err("over the cap");
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        let events = failures();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].actor, san);
+        assert!(events[0].tenant_id.is_none(), "{events:?}");
+        assert!(
+            events[0]
+                .description
+                .contains("native_concurrent_stream_cap"),
+            "{events:?}"
+        );
     }
 
     #[tokio::test]
