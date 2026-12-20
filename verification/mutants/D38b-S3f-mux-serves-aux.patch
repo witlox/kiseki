@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-raft/src/tcp_transport.rs b/crates/kiseki-raft/src/tcp_transport.rs
+--- a/crates/kiseki-raft/src/tcp_transport.rs
++++ b/crates/kiseki-raft/src/tcp_transport.rs
+@@ -2134,7 +2134,7 @@
+     let op_label = normalize_op(&tag);
+ 
+     let plain = registry.aux.get(&shard_id).map(|e| Arc::clone(&*e));
+-    let outcome = match plain {
++    let outcome = match plain.filter(|_| false) { // MUTANT: mux ignores aux
+         Some(aux) => {
+             // Mirror `aux_fallthrough`'s panic semantics: an aux panic
+             // maps to the `DispatcherPanic` wire status.

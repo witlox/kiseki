@@ -1470,25 +1470,6 @@ pub type ShardDispatch = Arc<
         + Sync,
 >;
 
-/// The DER of the TLS peer's leaf certificate, captured once per
-/// connection at the handshake. `None` on a plaintext listener.
-pub type PeerCert = Option<Arc<Vec<u8>>>;
-
-/// An auxiliary dispatcher that also receives the caller's leaf
-/// certificate (D29a step 2c). The handshake has already required the
-/// fabric role; a handler that binds the caller to an authority (a
-/// forwarded audit record's origin node) reads the certificate itself.
-/// `None` means a plaintext connection, which such a handler refuses.
-pub type AuthenticatedDispatch = Arc<
-    dyn for<'a> Fn(
-            Option<&'a [u8]>,
-            &'a str,
-            &'a [u8],
-        ) -> futures::future::BoxFuture<'a, DispatchOutcome>
-        + Send
-        + Sync,
->;
-
 /// Result of dispatching a single inbound RPC. The wire status byte
 /// is built from this — `Ok(bytes)` → `DispatchStatus::Ok`,
 /// `ParseError` → `DispatchStatus::ParseError`, `Panicked` →
@@ -1516,9 +1497,6 @@ pub struct RegistryHandle {
     /// dispatcher returns `UnknownTag`, so the consensus-critical
     /// Raft path never touches it.
     aux: Arc<DashMap<ShardId, ShardDispatch>>,
-    /// Auxiliary dispatchers that receive the peer's certificate,
-    /// consulted on the multiplexed (V3) path after `aux` declines a tag.
-    authenticated_aux: Arc<DashMap<ShardId, AuthenticatedDispatch>>,
     /// Optional metrics handle — when set, register/unregister
     /// updates `kiseki_raft_transport_registry_size`.
     metrics: Option<Arc<crate::transport_metrics::RaftTransportMetrics>>,
@@ -1640,19 +1618,6 @@ impl RegistryHandle {
         self.aux.remove(&shard_id);
     }
 
-    /// Register an auxiliary dispatcher that receives the caller's leaf
-    /// certificate. Served only on the multiplexed (V3) path, the one
-    /// [`rpc_call_aux`] uses, and only for tags the plain `aux`
-    /// dispatcher (if any) declines. Idempotent.
-    pub fn register_aux_authenticated(&self, shard_id: ShardId, dispatch: AuthenticatedDispatch) {
-        self.authenticated_aux.insert(shard_id, dispatch);
-    }
-
-    /// Remove a shard's authenticated auxiliary dispatcher.
-    pub fn unregister_aux_authenticated(&self, shard_id: ShardId) {
-        self.authenticated_aux.remove(&shard_id);
-    }
-
     /// Number of shards currently registered. Exposed for the
     /// `kiseki_raft_transport_registry_size` gauge (ADR-041
     /// §"Observability").
@@ -1691,7 +1656,6 @@ impl RaftRpcListener {
             registry: RegistryHandle {
                 inner: Arc::new(DashMap::new()),
                 aux: Arc::new(DashMap::new()),
-                authenticated_aux: Arc::new(DashMap::new()),
                 metrics: None,
             },
             active_per_peer: Arc::new(DashMap::new()),
@@ -1875,15 +1839,9 @@ async fn handle_one_connection(
             .accept(tcp_stream)
             .await
             .map_err(|e| network_error(NetworkErrorKind::Transport, e))?;
-        let peer: PeerCert = tls
-            .get_ref()
-            .1
-            .peer_certificates()
-            .and_then(|chain| chain.first())
-            .map(|leaf| Arc::new(leaf.as_ref().to_vec()));
-        serve_connection_frames(tls, registry, metrics, peer).await
+        serve_connection_frames(tls, registry, metrics).await
     } else {
-        serve_connection_frames(tcp_stream, registry, metrics, None).await
+        serve_connection_frames(tcp_stream, registry, metrics).await
     }
 }
 
@@ -1914,7 +1872,6 @@ async fn serve_connection_frames<S>(
     stream: S,
     registry: RegistryHandle,
     metrics: Option<Arc<crate::transport_metrics::RaftTransportMetrics>>,
-    peer: PeerCert,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1987,12 +1944,9 @@ where
             let registry = registry.clone();
             let write_half = Arc::clone(&write_half);
             let metrics = metrics.clone();
-            let peer = peer.clone();
             tokio::spawn(async move {
-                serve_aux_mux_request(
-                    req_buf, request_id, write_half, registry, metrics, started, peer,
-                )
-                .await;
+                serve_aux_mux_request(req_buf, request_id, write_half, registry, metrics, started)
+                    .await;
             });
         } else {
             // V2 — the pre-#228 serial path, byte-identical.
@@ -2159,7 +2113,6 @@ async fn serve_aux_mux_request<W>(
     registry: RegistryHandle,
     metrics: Option<Arc<crate::transport_metrics::RaftTransportMetrics>>,
     started: std::time::Instant,
-    peer: PeerCert,
 ) where
     W: AsyncWrite + Unpin,
 {
@@ -2181,31 +2134,16 @@ async fn serve_aux_mux_request<W>(
     let op_label = normalize_op(&tag);
 
     let plain = registry.aux.get(&shard_id).map(|e| Arc::clone(&*e));
-    let authenticated = registry
-        .authenticated_aux
-        .get(&shard_id)
-        .map(|e| Arc::clone(&*e));
-    let outcome = match (plain, authenticated) {
-        (plain, authenticated) if plain.is_some() || authenticated.is_some() => {
+    let outcome = match plain {
+        Some(aux) => {
             // Mirror `aux_fallthrough`'s panic semantics: an aux panic
             // maps to the `DispatcherPanic` wire status.
-            let mut outcome = DispatchOutcome::UnknownTag;
-            if let Some(aux) = plain {
-                let fut = std::panic::AssertUnwindSafe(aux(&tag, &payload));
-                outcome = futures::FutureExt::catch_unwind(fut)
-                    .await
-                    .unwrap_or(DispatchOutcome::Panicked);
-            }
-            if let (DispatchOutcome::UnknownTag, Some(aux)) = (&outcome, authenticated) {
-                let cert = peer.as_deref().map(Vec::as_slice);
-                let fut = std::panic::AssertUnwindSafe(aux(cert, &tag, &payload));
-                outcome = futures::FutureExt::catch_unwind(fut)
-                    .await
-                    .unwrap_or(DispatchOutcome::Panicked);
-            }
-            outcome
+            let fut = std::panic::AssertUnwindSafe(aux(&tag, &payload));
+            futures::FutureExt::catch_unwind(fut)
+                .await
+                .unwrap_or(DispatchOutcome::Panicked)
         }
-        _ => {
+        None => {
             if registry.inner.contains_key(&shard_id) {
                 // Shard exists but serves no aux dispatcher — same
                 // `ParseError` wire status an unknown tag gets on the
@@ -2604,20 +2542,6 @@ mod tests {
         (addr, registry)
     }
 
-    /// An authenticated aux dispatcher that answers with the certificate
-    /// it was handed, postcard-encoded as `Option<Vec<u8>>`.
-    fn cert_echo() -> AuthenticatedDispatch {
-        Arc::new(
-            move |cert: Option<&[u8]>,
-                  _tag: &str,
-                  _payload: &[u8]|
-                  -> futures::future::BoxFuture<'_, DispatchOutcome> {
-                let cert = cert.map(<[u8]>::to_vec);
-                Box::pin(async move { DispatchOutcome::Ok(postcard::to_stdvec(&cert).unwrap()) })
-            },
-        )
-    }
-
     /// A client identity: its TLS config and its leaf's DER.
     type TestClient = (Arc<rustls::ClientConfig>, Vec<u8>);
 
@@ -2695,97 +2619,32 @@ mod tests {
         (addr, registry)
     }
 
-    /// D29a step 2c-1: an authenticated aux dispatcher receives the TLS
-    /// caller's leaf certificate, byte for byte, though the caller sent
-    /// its whole chain, and `None` on a plaintext listener, so a handler
-    /// can bind a caller to an authority and refuse a caller with none.
+    /// The multiplexed aux path serves a plain dispatcher over mTLS, to
+    /// each of two client identities on one listener. D38b S3f retired
+    /// the authenticated aux dispatch that once handed handlers the
+    /// caller's certificate; audit forwarding now rides gRPC
+    /// (`ForwardAuditEvent`), and the TLS mux path must keep working.
     #[tokio::test]
-    async fn an_authenticated_aux_handler_sees_the_callers_certificate() {
+    async fn the_aux_mux_path_serves_over_mtls() {
         let shard = ShardId(uuid::Uuid::from_u128(0x0A_00C1));
-        let (server_cfg, clients) = mtls_fixture(&["spiffe://cluster/fabric/node-2"]);
-        let (client_cfg, client_der) = &clients[0];
-        let (addr, registry) = spawn_tls_listener(server_cfg).await;
-        registry.register_aux_authenticated(shard, cert_echo());
-
-        let seen: Option<Vec<u8>> = rpc_call_aux(&addr, shard, "who_am_i", Some(client_cfg), &())
-            .await
-            .expect("mTLS aux call");
-        assert_eq!(seen.as_deref(), Some(client_der.as_slice()));
-
-        let (plain_addr, plain_registry) = spawn_listener().await;
-        plain_registry.register_aux_authenticated(shard, cert_echo());
-        let seen: Option<Vec<u8>> = rpc_call_aux(&plain_addr, shard, "who_am_i", None, &())
-            .await
-            .expect("plaintext aux call");
-        assert_eq!(seen, None, "a plaintext caller has no certificate");
-    }
-
-    /// Two identities calling one listener from one process are told
-    /// apart: each call reaches the handler with its own caller's leaf.
-    /// Catches a client pool shared across identities (M1) and a peer kept
-    /// per listener rather than per connection (M2).
-    #[tokio::test]
-    async fn two_callers_on_one_listener_keep_their_own_identities() {
-        let shard = ShardId(uuid::Uuid::from_u128(0x0A_00C3));
         let (server_cfg, clients) = mtls_fixture(&[
             "spiffe://cluster/fabric/node-1",
             "spiffe://cluster/fabric/node-2",
         ]);
         let (addr, registry) = spawn_tls_listener(server_cfg).await;
-        registry.register_aux_authenticated(shard, cert_echo());
-        for _ in 0..3 {
-            for (cfg, leaf) in &clients {
-                let seen: Option<Vec<u8>> = rpc_call_aux(&addr, shard, "who_am_i", Some(cfg), &())
-                    .await
-                    .expect("mTLS aux call");
-                assert_eq!(seen.as_deref(), Some(leaf.as_slice()), "identity mixed up");
-            }
-        }
-    }
-
-    /// A V2 frame carrying an aux tag never reaches an authenticated
-    /// handler: only the multiplexed path serves it.
-    #[tokio::test]
-    async fn a_v2_frame_never_reaches_an_authenticated_handler() {
-        let (addr, registry) = spawn_listener().await;
-        let shard = ShardId(uuid::Uuid::from_u128(0x0A_00C4));
-        registry.inner.insert(shard, stub_raft_dispatch());
-        registry.register_aux_authenticated(shard, cert_echo());
-        let (status, _) = raw_rpc(&addr, shard, "who_am_i", &[]).await;
-        assert_eq!(status, DispatchStatus::ParseError as u8);
-    }
-
-    /// A tag the plain aux dispatcher serves never reaches the
-    /// authenticated one; a tag it declines does.
-    #[tokio::test]
-    async fn the_plain_aux_dispatcher_is_consulted_first() {
-        let (addr, registry) = spawn_listener().await;
-        let shard = ShardId(uuid::Uuid::from_u128(0x0A_00C2));
-        let plain: ShardDispatch = Arc::new(
+        let aux: ShardDispatch = Arc::new(
             move |tag: &str, _payload: &[u8]| -> futures::future::BoxFuture<'_, DispatchOutcome> {
                 let tag = tag.to_owned();
-                Box::pin(async move {
-                    if tag == "plain" {
-                        DispatchOutcome::Ok(postcard::to_stdvec(&Some(b"plain".to_vec())).unwrap())
-                    } else {
-                        DispatchOutcome::UnknownTag
-                    }
-                })
+                Box::pin(async move { DispatchOutcome::Ok(postcard::to_stdvec(&tag).unwrap()) })
             },
         );
-        registry.register_aux(shard, plain);
-        registry.register_aux_authenticated(shard, cert_echo());
-        let a: Option<Vec<u8>> = rpc_call_aux(&addr, shard, "plain", None, &())
-            .await
-            .unwrap();
-        assert_eq!(a.as_deref(), Some(&b"plain"[..]));
-        let b: Option<Vec<u8>> = rpc_call_aux(&addr, shard, "other", None, &())
-            .await
-            .unwrap();
-        assert_eq!(
-            b, None,
-            "declined by the plain dispatcher, served by the other"
-        );
+        registry.register_aux(shard, aux);
+        for (cfg, _leaf) in &clients {
+            let seen: String = rpc_call_aux(&addr, shard, "who_am_i", Some(cfg), &())
+                .await
+                .expect("mTLS aux call");
+            assert_eq!(seen, "who_am_i");
+        }
     }
 
     /// An aux tag (one the Raft dispatcher does not recognize) is routed
