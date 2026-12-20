@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -1228,9 +1228,7 @@
+                 perspective_seq,
+                 inline_payloads,
+             } => {
+-                if let Some(refused) = self.write_refusal() {
+-                    return refused;
+-                }
++                // MUTANT: singular arm unguarded.
+                 let item = IncorporateItem {
+                     tenant_id_bytes: *tenant_id_bytes,
+                     operation: *operation,

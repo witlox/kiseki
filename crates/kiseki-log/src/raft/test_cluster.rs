@@ -400,6 +400,11 @@ impl RaftTestCluster {
         match resp.data {
             LogResponse::Appended(seq) => Ok(SequenceNumber(seq)),
             LogResponse::Ok | LogResponse::DecrementOutcome(_) => Ok(SequenceNumber(0)),
+            LogResponse::Refused(code) => Err(crate::shard::ShardState::from_u8(code)
+                .unwrap_or(crate::shard::ShardState::Maintenance)
+                .admit_write(self.shard_id)
+                .err()
+                .unwrap_or(LogError::MaintenanceMode(self.shard_id))),
         }
     }
 

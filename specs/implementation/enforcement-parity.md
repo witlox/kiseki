@@ -10871,3 +10871,61 @@ check passed.
   - Kernel coverage: test-only went from 30 to **29**; depth 1 is
     unchanged at 136/155.
   - Lemma gate: I-O6 is Π, so no safety-lemma verdict moves.
+- **#470 merged (2026-12-20).**
+- **I-O6 at apply time (2026-12-20, branch `parity/io6-apply-time`):**
+  closes #470's review F2b for the production store.
+  - `ShardSmInner::write_refusal` is checked at the top of the
+    `AppendDelta`, `ChunkAndDelta` and `IncorporateIntents` apply arms,
+    before any mutation, including chunk refcounts. When the effective
+    state (maintenance over lifecycle) does not admit writes, through the
+    kernel, it returns the new `LogResponse::Refused(state_code)`.
+  - The state is replicated, so the refusal is deterministic on every
+    replica. A write prechecked before `SetMaintenance` or
+    `SetShardState(Retiring)` that commits after it is refused, not
+    appended. It still consumes a log index.
+  - `LogResponse::appended(shard_id)` maps `Refused` to the state's
+    admission error, so callers see `MaintenanceMode` rather than
+    `Unavailable`. The six append-result matches in
+    `OpenRaftLogStore` and `submit_intents` use it.
+  - Test: `write_commands_are_refused_at_apply_when_the_shard_does_not_admit`.
+    It covers maintenance and Retiring for all three commands, nothing
+    appended, Splitting admitted, and the error mapping. It failed first
+    (no variant).
+  - Mutants `IO6-apply-append`, `-apply-chunk-and-delta`,
+    `-apply-incorporate` and `-refused-maps-to-unavailable`: all killed.
+  - **Not covered:**
+    - the legacy `raft_store.rs` state machine, which is not the
+      production store;
+    - a multi-node race test: the unit test drives apply directly;
+    - `LogResponse` gains a variant, so a rolling upgrade across this
+      change would fail to decode it. There are no production installs.
+  - Precondition (i) for enabling merge (#338) is met for the log.
+    Preconditions (ii) (stranded acknowledged intents) and (iii) (a re-route
+    error for Retiring) remain.
+  - **Adversary review: merge with follow-ups.** Determinism holds:
+    `state` and `maintenance` change only through the log, and snapshot
+    install restores both. The guard comes before every mutation, and no
+    production flow commits a write in a non-admitting state. Follow-ups
+    on the same branch:
+    - **F3:** the singular `IncorporateIntent` arm was unguarded. It has no
+      production producer, but an old log could replay one. It is now
+      guarded, the doc comment is corrected, and mutant
+      `IO6-apply-incorporate-one` is killed.
+    - **F6:** two survivors: the guard moved below the refcount update in
+      `AppendDelta` and in `ChunkAndDelta`. The test now carries chunks,
+      seeds chunk 1 before the shard stops admitting, and asserts
+      refcounts and chunk metadata are unchanged. Mutants
+      `IO6-apply-append-after-refs` and `-chunk-and-delta-after-refs` are
+      killed. The first survived until the seed was added: a reference to
+      an absent chunk left the state empty.
+    - **F7 (records):** "a write that raced a state change is refused on
+      every replica" holds for log writes only. `put_intent_and_fan`
+      checks once, then acknowledges on the intent quorum. A PUT racing
+      `SetMaintenance` or `SetShardState(Retiring)` is acknowledged, and
+      its intent is refused at apply: delayed under maintenance, stranded
+      under Retiring. The map's I-O6 and I-L16 rows now say so. Closing it
+      needs the decoupled-ack path to re-check admission after the fan
+      (it still cannot un-ack), or the state change to wait for the shard's
+      acked backlog. That is folded into merge precondition (ii).
+    - Low, pre-existing: a snapshot from before #373 has no topology
+      section, so the installing replica keeps its old `state`.

@@ -640,10 +640,7 @@ impl OpenRaftLogStore {
             }
         })?;
 
-        match resp.response() {
-            LogResponse::Appended(seq) => Ok(SequenceNumber(*seq)),
-            LogResponse::Ok | LogResponse::DecrementOutcome(_) => Err(LogError::Unavailable),
-        }
+        resp.response().appended(self.shard_id).map(SequenceNumber)
     }
 
     /// Append a delta through Raft consensus, surfacing the
@@ -694,10 +691,7 @@ impl OpenRaftLogStore {
             .await
             .map_err(|e| map_raft_error_with_forwarding(e, self.shard_id))?;
 
-        match resp.response() {
-            LogResponse::Appended(seq) => Ok(SequenceNumber(*seq)),
-            LogResponse::Ok | LogResponse::DecrementOutcome(_) => Err(LogError::Unavailable),
-        }
+        resp.response().appended(self.shard_id).map(SequenceNumber)
     }
 
     /// Append a delta through Raft consensus (raw parameters).
@@ -737,10 +731,7 @@ impl OpenRaftLogStore {
             }
         })?;
 
-        match resp.response() {
-            LogResponse::Appended(seq) => Ok(SequenceNumber(*seq)),
-            LogResponse::Ok | LogResponse::DecrementOutcome(_) => Err(LogError::Unavailable),
-        }
+        resp.response().appended(self.shard_id).map(SequenceNumber)
     }
 
     /// Atomic chunk-meta-create + delta-append (Phase 16b D-4).
@@ -786,10 +777,7 @@ impl OpenRaftLogStore {
             }
         })?;
 
-        match resp.response() {
-            LogResponse::Appended(seq) => Ok(SequenceNumber(*seq)),
-            LogResponse::Ok | LogResponse::DecrementOutcome(_) => Err(LogError::Unavailable),
-        }
+        resp.response().appended(self.shard_id).map(SequenceNumber)
     }
 
     /// ADR-047 PART 8 — incorporate a BATCH of async-committed intents into
@@ -835,10 +823,7 @@ impl OpenRaftLogStore {
             }
         })?;
 
-        match resp.response() {
-            LogResponse::Appended(seq) => Ok(SequenceNumber(*seq)),
-            LogResponse::Ok | LogResponse::DecrementOutcome(_) => Err(LogError::Unavailable),
-        }
+        resp.response().appended(self.shard_id).map(SequenceNumber)
     }
 
     /// GH #230 — ENQUEUE a batched `IncorporateIntents` command without
@@ -881,10 +866,7 @@ impl OpenRaftLogStore {
                     LogError::Unavailable
                 }
             })?;
-            match resp.response() {
-                LogResponse::Appended(_) => Ok(()),
-                LogResponse::Ok | LogResponse::DecrementOutcome(_) => Err(LogError::Unavailable),
-            }
+            resp.response().appended(shard_id).map(|_| ())
         })
     }
 
@@ -917,10 +899,7 @@ impl OpenRaftLogStore {
             .await
             .map_err(|e| map_raft_error_with_forwarding(e, self.shard_id))?;
 
-        match resp.response() {
-            LogResponse::Appended(seq) => Ok(SequenceNumber(*seq)),
-            LogResponse::Ok | LogResponse::DecrementOutcome(_) => Err(LogError::Unavailable),
-        }
+        resp.response().appended(self.shard_id).map(SequenceNumber)
     }
 
     /// D28k (`I-N5`): propose moving `slot` of a chunk's placement from

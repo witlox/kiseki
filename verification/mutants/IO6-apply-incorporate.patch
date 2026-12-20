@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -1249,9 +1249,7 @@
+             // Raft round absorbs at most 1 000 intents. Returns the final tip
+             // (post-batch), matching the single-variant shape.
+             LogCommand::IncorporateIntents { items } => {
+-                if let Some(refused) = self.write_refusal() {
+-                    return refused;
+-                }
++                // MUTANT: no apply-time refusal.
+                 let mut last_tip = self.tip;
+                 // ONE inline-store commit for the whole entry (#212):
+                 // each item accumulates its payloads (borrowed from

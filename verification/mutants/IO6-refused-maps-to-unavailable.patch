@@ -1,0 +1,11 @@
+diff --git a/crates/kiseki-log/src/raft/types.rs b/crates/kiseki-log/src/raft/types.rs
+--- a/crates/kiseki-log/src/raft/types.rs
++++ b/crates/kiseki-log/src/raft/types.rs
+@@ -38,6 +38,7 @@
+     ) -> Result<u64, crate::error::LogError> {
+         match self {
+             Self::Appended(seq) => Ok(*seq),
++            Self::Refused(_) if true => Err(crate::error::LogError::Unavailable), // MUTANT
+             Self::Refused(code) => Err(crate::shard::ShardState::from_u8(*code)
+                 .unwrap_or(crate::shard::ShardState::Maintenance)
+                 .admit_write(shard_id)
