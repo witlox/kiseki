@@ -122,11 +122,19 @@ impl LeaseStore {
         lease_id_seed: [u8; 16],
         now_ms: u64,
     ) -> AcquireOutcome {
+        // I-NG14: while draining, admit only a lease that ends inside the
+        // quiesce window (the verified kernel). Refusing every acquire,
+        // as this did, contradicted the invariant.
         if let Some(deadline) = *self.drain_until_ms.lock() {
             if now_ms < deadline {
-                return AcquireOutcome::Draining {
-                    quiesce_window_remaining_ms: deadline - now_ms,
-                };
+                let remaining = deadline - now_ms;
+                if !kiseki_proto::native_gateway_kernel::lease_acquire_on_node_allowed(
+                    true, ttl_ms, remaining,
+                ) {
+                    return AcquireOutcome::Draining {
+                        quiesce_window_remaining_ms: remaining,
+                    };
+                }
             }
         }
         let mut leases = self.leases.lock();
@@ -261,8 +269,9 @@ impl LeaseStore {
         ) != 2
     }
 
-    /// Initiate drain mode (I-NG14). Subsequent `acquire` calls return
-    /// `Draining` until `now_ms + quiesce_window_ms`. Existing leases
+    /// Initiate drain mode (I-NG14). Until `now_ms + quiesce_window_ms`,
+    /// `acquire` returns `Draining` for any lease that would outlast the
+    /// window. No production code calls this yet (ADR-042 §16.1 phase 6). Existing leases
     /// continue to operate.
     pub fn begin_drain(&self, now_ms: u64) {
         *self.drain_until_ms.lock() = Some(now_ms.saturating_add(self.quiesce_window_ms));
@@ -375,13 +384,22 @@ mod tests {
         ));
     }
 
+    /// I-NG14: on a draining node a new lease is accepted only if its TTL
+    /// ends inside the quiesce window; otherwise `Draining`. The old
+    /// version of this test refused a 30 s lease inside a 59.5 s window,
+    /// which the invariant admits.
     #[tokio::test(flavor = "multi_thread")]
-    async fn drain_rejects_new_acquires() {
+    async fn drain_admits_only_a_lease_that_ends_inside_the_window() {
         let s = LeaseStore::new(60_000);
         s.begin_drain(1_000);
+        // 59.5 s of the window remain at t = 1.5 s.
         assert!(matches!(
-            s.acquire(org(), ns(), 42, "alice".into(), 30_000, [0xab; 16], 1_500),
+            s.acquire(org(), ns(), 42, "alice".into(), 90_000, [0xab; 16], 1_500),
             AcquireOutcome::Draining { .. }
+        ));
+        assert!(matches!(
+            s.acquire(org(), ns(), 43, "alice".into(), 30_000, [0xac; 16], 1_500),
+            AcquireOutcome::Granted(_)
         ));
     }
 }

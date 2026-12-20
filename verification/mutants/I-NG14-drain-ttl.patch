@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-gateway/src/native/lease_store.rs b/crates/kiseki-gateway/src/native/lease_store.rs
+--- a/crates/kiseki-gateway/src/native/lease_store.rs
++++ b/crates/kiseki-gateway/src/native/lease_store.rs
+@@ -128,9 +128,7 @@
+         if let Some(deadline) = *self.drain_until_ms.lock() {
+             if now_ms < deadline {
+                 let remaining = deadline - now_ms;
+-                if !kiseki_proto::native_gateway_kernel::lease_acquire_on_node_allowed(
+-                    true, ttl_ms, remaining,
+-                ) {
++                { // MUTANT (I-NG14): refuse every acquire while draining.
+                     return AcquireOutcome::Draining {
+                         quiesce_window_remaining_ms: remaining,
+                     };
