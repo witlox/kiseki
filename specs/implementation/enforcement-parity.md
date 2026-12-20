@@ -9404,3 +9404,46 @@ check passed.
       would refuse.
     Settling either is an architect question (owed as D33a). The
     `@drain` scenarios stay deferred.
+- **ADR-038 / I-PN6 drain half built (2026-12-20): a draining node's DS
+  is left out of new pNFS layouts.**
+  - **The gap:** the drain recall (D28l) removed cached layouts naming
+    the draining DS. But `layout_get` put every configured DS into every
+    new layout, so the next LAYOUTGET named the draining node again and
+    undid the recall.
+  - **The fix:**
+    - `MdsLayoutManager` keeps a draining-DS set, which `layout_get`
+      filters through the verified `node_eligible_for_new_layout`.
+    - `recall_for_node` marks the DS under the recall's own lock.
+    - The apply hook's cancel branch calls the new
+      `PnfsDrainRecall::on_undrain`, which readmits it.
+  - **Edge checked:** if every DS drains, the layout is empty. The NFS
+    server already answers that with zero segments, and the client reads
+    through the MDS (`nfs4_server.rs`, `stripes.first()` else-branch).
+  - **Tests:**
+    - `a_draining_ds_is_left_out_of_new_layouts` (new; it did not
+      compile before the change);
+    - `a_drain_recalls_the_layouts_naming_the_node`, extended with the
+      readmit.
+  - **Mutants:**
+    - `I-PN6-drained-ds-excluded.patch`;
+    - `I-PN6-recall-marks-draining.patch`;
+    - `I-PN6-undrain-readmits.patch`.
+    Each fails a test.
+  - Kernel coverage is now 130/152, with 22 allowlisted.
+  - **Layers:** I-PN6 is Proposed. ADR-038 (Accepted) states the same
+    drain exclusion, so the two agree and nothing waits on D30c-style
+    status. The `active_node_set` and shard-map halves are not built.
+  - **Owed:** a drain that arrives by snapshot install
+    (`on_draining_nodes`) neither recalls nor excludes. That predates
+    this change: the recall had the same gap.
+- **Two Phase 18h orphans re-classified as blocked (2026-12-20). The
+  reasons are in the allowlist, not decided here.**
+  - **N13, `staging_within_bounds`:** all three staging entry points call
+    `record_staged(path, &[], 0)`. Staging walks nothing, so a bounds
+    gate would gate constants.
+  - **`should_refuse_skew_writes`:** `ClockSkewDetector` has no
+    production constructor, so a write-path call would refuse nothing.
+    I-T6 states flagging, not refusal. See the 2026-12-13 I-T6
+    escalation.
+  - The Phase 18h lines for both stand as written. These notes record
+    why neither was taken.

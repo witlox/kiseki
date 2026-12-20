@@ -530,6 +530,10 @@ struct MdsLayoutInner {
     /// HLC ms-since-epoch. The Phase 15c BDD scenarios assert SLA
     /// against this log.
     recall_log: Vec<RecallRecord>,
+    /// DS addresses of nodes whose drain recall has fired (ADR-038,
+    /// I-PN6). New layouts leave them out; a cancelled drain removes the
+    /// entry.
+    draining_ds: std::collections::BTreeSet<String>,
 }
 
 /// One entry in the recall log.
@@ -630,6 +634,7 @@ impl MdsLayoutManager {
                 cache: std::collections::HashMap::new(),
                 revoked: std::collections::HashMap::new(),
                 recall_log: Vec::new(),
+                draining_ds: std::collections::BTreeSet::new(),
             }),
             config,
             mac_key: std::sync::RwLock::new(mac_key),
@@ -729,7 +734,24 @@ impl MdsLayoutManager {
         let nodes: Vec<String> = if self.config.storage_ds_addrs.is_empty() {
             vec!["127.0.0.1:2052".into()]
         } else {
-            self.config.storage_ds_addrs.clone()
+            // ADR-038 / I-PN6: a draining node's DS is excluded from new
+            // layouts (state code 2), so its drain recall is not undone by
+            // the next LAYOUTGET. The configured DS set stands in for the
+            // namespace's active node set, which is not modelled here.
+            let inner = self.inner.lock().lock_or_die("pnfs.inner");
+            self.config
+                .storage_ds_addrs
+                .iter()
+                .filter(|addr| {
+                    let state = if inner.draining_ds.contains(*addr) {
+                        2
+                    } else {
+                        0
+                    };
+                    crate::pnfs_security_kernel::node_eligible_for_new_layout(true, state)
+                })
+                .cloned()
+                .collect()
         };
         let num_nodes = nodes.len();
 
@@ -962,6 +984,9 @@ impl MdsLayoutManager {
     ) -> usize {
         let _ = node_id; // identity is captured in ds_addr for the bus payload
         let mut inner = self.inner.lock().lock_or_die("pnfs.inner");
+        // Marked under the same lock as the recall, so a LAYOUTGET racing
+        // the recall cannot cache a new layout naming this DS.
+        inner.draining_ds.insert(ds_addr.to_owned());
         let to_remove: Vec<CompositionId> = inner
             .cache
             .iter()
@@ -983,6 +1008,13 @@ impl MdsLayoutManager {
             }
         }
         n
+    }
+
+    /// A node's drain was cancelled: layouts issued from now on may name
+    /// its DS again (ADR-038).
+    pub fn ds_drain_cancelled(&self, ds_addr: &str) {
+        let mut inner = self.inner.lock().lock_or_die("pnfs.inner");
+        inner.draining_ds.remove(ds_addr);
     }
 
     /// Recall the layout for a specific composition (used on
@@ -1073,6 +1105,49 @@ mod mds_layout_tests {
 
     fn comp(idx: u128) -> CompositionId {
         CompositionId(uuid::Uuid::from_u128(idx))
+    }
+
+    /// ADR-038 / I-PN6: a draining node's DS is excluded from layouts
+    /// issued after its drain recall, so the recall is not undone by the
+    /// next LAYOUTGET; a cancelled drain puts it back.
+    #[test]
+    fn a_draining_ds_is_left_out_of_new_layouts() {
+        let addrs = ["n1:2052", "n2:2052", "n3:2052"];
+        let mgr = MdsLayoutManager::new(fixed_key(), cfg_with_nodes(addrs.to_vec()));
+        let get = |c: u128, now: u64| {
+            mgr.layout_get(
+                OrgId(uuid::Uuid::nil()),
+                NamespaceId(uuid::Uuid::from_u128(1)),
+                comp(c),
+                0,
+                1,
+                LayoutIoMode::Read,
+                now,
+            )
+        };
+        let mirrors = |l: &ServerLayout| -> Vec<String> {
+            l.stripes.iter().map(|s| s.ds_addr.clone()).collect()
+        };
+        assert_eq!(mirrors(&get(1, 1_000)), addrs.to_vec());
+
+        // Node 2 drains: its layout is recalled, and the next LAYOUTGET for
+        // the same composition must not name it again.
+        let recalled = mgr.recall_for_node(kiseki_common::ids::NodeId(2), "n2:2052", 2_000, 2_000);
+        assert_eq!(recalled, 1);
+        assert_eq!(
+            mirrors(&get(1, 2_100)),
+            vec!["n1:2052", "n3:2052"],
+            "a re-issued layout named the draining DS"
+        );
+        assert_eq!(
+            mirrors(&get(2, 2_100)),
+            vec!["n1:2052", "n3:2052"],
+            "a new layout named the draining DS"
+        );
+
+        // The drain is cancelled: new layouts may use the DS again.
+        mgr.ds_drain_cancelled("n2:2052");
+        assert_eq!(mirrors(&get(3, 2_200)), addrs.to_vec());
     }
 
     #[test]

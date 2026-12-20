@@ -22,7 +22,7 @@ advisory_policy_kernel::uniform_scope_error_code
 audit_policy_kernel::audit_consumer_allows_delta_gc
 client_cache_kernel::can_serve_chunk_from_cache
 client_cache_kernel::shred_detection_latency_bound_ms
-client_cache_kernel::staging_within_bounds
+client_cache_kernel::staging_within_bounds  # blocked: no traversal to bound. All three entry points (kiseki-client CLI stage_dataset, python.rs stage, ffi.rs kiseki_stage) call record_staged(path, &[], 0) -- dataset staging is a stub that records an intent and walks nothing, so there is no depth or file count to gate. Wiring the kernel now would gate constants. See enforcement-parity.md Phase 18h N13.
 crush_placement_kernel::lift_removed_device_slot
 key_epoch_dedup_kernel::epoch_admissible_in_window
 native_gateway_kernel::classify_write_rpc_mode
@@ -31,7 +31,6 @@ native_gateway_kernel::next_monotonic_inode
 native_gateway_kernel::trusted_compute_config_admissible
 native_gateway_kernel::workflow_ref_write_policy_outcome
 node_drain_kernel::migration_within_concurrency_cap
-pnfs_security_kernel::node_eligible_for_new_layout
 pnfs_security_kernel::pnfs_fh_valid_on_ds
 shard_kernel::is_delta_gc_eligible
 shard_topology_kernel::key_in_shard_range_u64  # blocked: domain mismatch — takes u64 prefixes, production keys/ranges are [u8;32]. See specs/escalations/2026-12-12-il15-range-kernel-domain-mismatch.md
@@ -40,4 +39,4 @@ split_merge_kernel::can_merge_adjacent_shards
 split_merge_kernel::combined_under_quarter_ceiling
 telemetry_budget_kernel::effective_k_threshold
 telemetry_budget_kernel::hint_payload_admissible
-time_kernel::should_refuse_skew_writes
+time_kernel::should_refuse_skew_writes  # blocked: skew is never measured. ClockSkewDetector has no production constructor, so its observation set is empty and a write-path call would refuse nothing, ever; I-T6 also states flagging, not refusal. See specs/escalations/2026-12-13-i-t6-clock-quality-is-asserted-never-measured.md.

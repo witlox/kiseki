@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/pnfs.rs b/crates/kiseki-gateway/src/pnfs.rs
+--- a/crates/kiseki-gateway/src/pnfs.rs
++++ b/crates/kiseki-gateway/src/pnfs.rs
+@@ -744,7 +744,7 @@
+                 .iter()
+                 .filter(|addr| {
+                     let state = if inner.draining_ds.contains(*addr) {
+-                        2
++                        0 // MUTANT (I-PN6): a draining DS reads as Active.
+                     } else {
+                         0
+                     };
