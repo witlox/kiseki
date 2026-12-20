@@ -1,0 +1,17 @@
+diff --git a/crates/kiseki-server/src/cluster_control/store.rs b/crates/kiseki-server/src/cluster_control/store.rs
+--- a/crates/kiseki-server/src/cluster_control/store.rs
++++ b/crates/kiseki-server/src/cluster_control/store.rs
+@@ -343,12 +343,7 @@
+     /// I-NG14), then apply the drain state already replicated, so a drain
+     /// applied before the native server existed is not missed.
+     pub fn attach_lease_drain(&self, leases: Arc<kiseki_gateway::native::lease_store::LeaseStore>) {
+-        let _ = self.lease_drain.set(leases);
+-        let draining = self
+-            .raft_store
+-            .draining_nodes()
+-            .contains(&self.self_node_id);
+-        self.sync_lease_drain(draining);
++        let _ = self.lease_drain.set(leases); // MUTANT (I-NG14): boot-time drain missed.
+     }
+ 
+     fn sync_lease_drain(&self, draining: bool) {

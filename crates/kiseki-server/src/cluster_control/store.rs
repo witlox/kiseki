@@ -247,6 +247,10 @@ pub struct ShardStoreApplyHook {
     /// draining. Attached late, like the hydrator registry, because the
     /// MDS layout manager is built after the control-plane Raft.
     pnfs_recall: std::sync::OnceLock<PnfsDrainRecall>,
+    /// This node's native lease store (I-NG14), attached once the native
+    /// server exists. A replicated drain of this node puts it in drain
+    /// mode; a cancel takes it out.
+    lease_drain: std::sync::OnceLock<Arc<kiseki_gateway::native::lease_store::LeaseStore>>,
     /// GH #192: gateway namespace registrar. Same late-attachment
     /// shape as `hydrator_registry` (the gateway is constructed
     /// after the control-plane Raft). Pre-attach applies (restart
@@ -282,6 +286,7 @@ impl ShardStoreApplyHook {
             config: kiseki_log::ShardConfig::default(),
             hydrator_registry: std::sync::OnceLock::new(),
             pnfs_recall: std::sync::OnceLock::new(),
+            lease_drain: std::sync::OnceLock::new(),
             namespace_registrar: std::sync::OnceLock::new(),
             raft_runtime,
         }
@@ -332,6 +337,32 @@ impl ShardStoreApplyHook {
     /// registry.
     pub fn attach_hydrator_registry(&self, registry: Arc<kiseki_composition::HydratorRegistry>) {
         let _ = self.hydrator_registry.set(registry);
+    }
+
+    /// Attach this node's native lease store (ADR-042 §16.1 phase 6,
+    /// I-NG14), then apply the drain state already replicated, so a drain
+    /// applied before the native server existed is not missed.
+    pub fn attach_lease_drain(&self, leases: Arc<kiseki_gateway::native::lease_store::LeaseStore>) {
+        let _ = self.lease_drain.set(leases);
+        let draining = self
+            .raft_store
+            .draining_nodes()
+            .contains(&self.self_node_id);
+        self.sync_lease_drain(draining);
+    }
+
+    fn sync_lease_drain(&self, draining: bool) {
+        let Some(leases) = self.lease_drain.get() else {
+            return;
+        };
+        if draining {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            leases.begin_drain(now_ms);
+        } else {
+            leases.end_drain();
+        }
     }
 
     /// ADR-038: attach this node's pNFS MDS layout manager, so a drain
@@ -414,10 +445,14 @@ impl ApplyHook for ShardStoreApplyHook {
     fn on_draining_nodes(&self, draining: &std::collections::BTreeSet<NodeId>) {
         self.raft_store
             .set_draining_nodes(draining.iter().map(|n| n.0).collect());
+        self.sync_lease_drain(draining.contains(&NodeId(self.self_node_id)));
     }
 
     fn on_node_draining(&self, node_id: NodeId, draining: bool) {
         self.raft_store.set_node_draining(node_id.0, draining);
+        if node_id.0 == self.self_node_id {
+            self.sync_lease_drain(draining);
+        }
         if draining {
             if let Some(recall) = self.pnfs_recall.get() {
                 // A local side effect (cache invalidation), not replicated
@@ -1063,6 +1098,77 @@ mod tests {
         );
         OpenRaftControlStore::dispatch_hook(&hook, &drain(false));
         assert_eq!(mgr.recall_log().len(), 1, "a cancel recalls nothing");
+    }
+
+    /// ADR-042 §16.1 phase 6 / I-NG14: this node's replicated drain puts
+    /// its native lease store into drain mode, so a lease that would
+    /// outlast the quiesce window is refused; a cancel lifts it; another
+    /// node's drain leaves it alone; and a drain applied before the store
+    /// was attached is not missed.
+    #[test]
+    fn this_nodes_drain_reaches_its_lease_store() {
+        use kiseki_gateway::native::lease_store::{AcquireOutcome, LeaseStore};
+        let now = || {
+            u64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis(),
+            )
+            .unwrap()
+        };
+        let long_lease = |ls: &LeaseStore, inode: u64| {
+            ls.acquire(
+                OrgId(Uuid::from_u128(1)),
+                kiseki_common::ids::NamespaceId(Uuid::from_u128(2)),
+                inode,
+                "p".into(),
+                90_000,
+                [u8::try_from(inode).unwrap(); 16],
+                now(),
+            )
+        };
+        let mut peers = BTreeMap::new();
+        peers.insert(1u64, "127.0.0.1:1".to_owned());
+        let raft_store = Arc::new(kiseki_log::RaftShardStore::new(1, peers, None));
+        let hook =
+            ShardStoreApplyHook::new(Arc::clone(&raft_store), 1, raft_store.raft_runtime_handle());
+        let leases = Arc::new(LeaseStore::new(60_000));
+        hook.attach_lease_drain(Arc::clone(&leases));
+        let drain = |node, draining| ControlCommand::SetNodeDraining {
+            node_id: NodeId(node),
+            draining,
+        };
+
+        OpenRaftControlStore::dispatch_hook(&hook, &drain(2, true));
+        assert!(
+            matches!(long_lease(&leases, 1), AcquireOutcome::Granted(_)),
+            "another node's drain reached this node's leases"
+        );
+        OpenRaftControlStore::dispatch_hook(&hook, &drain(1, true));
+        assert!(
+            matches!(long_lease(&leases, 2), AcquireOutcome::Draining { .. }),
+            "this node's drain did not reach its leases"
+        );
+        OpenRaftControlStore::dispatch_hook(&hook, &drain(1, false));
+        assert!(
+            matches!(long_lease(&leases, 3), AcquireOutcome::Granted(_)),
+            "a cancelled drain still refused leases"
+        );
+
+        // Boot order: the drain applied before the store was attached.
+        let mut peers = BTreeMap::new();
+        peers.insert(1u64, "127.0.0.1:1".to_owned());
+        let raft_store = Arc::new(kiseki_log::RaftShardStore::new(1, peers, None));
+        raft_store.set_node_draining(1, true);
+        let hook =
+            ShardStoreApplyHook::new(Arc::clone(&raft_store), 1, raft_store.raft_runtime_handle());
+        let late = Arc::new(LeaseStore::new(60_000));
+        hook.attach_lease_drain(Arc::clone(&late));
+        assert!(
+            matches!(long_lease(&late, 4), AcquireOutcome::Draining { .. }),
+            "a drain applied before the attach was missed"
+        );
     }
     use super::*;
     use kiseki_common::ids::OrgId;

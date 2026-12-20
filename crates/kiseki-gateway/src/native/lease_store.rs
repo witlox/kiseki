@@ -271,10 +271,22 @@ impl LeaseStore {
 
     /// Initiate drain mode (I-NG14). Until `now_ms + quiesce_window_ms`,
     /// `acquire` returns `Draining` for any lease that would outlast the
-    /// window. No production code calls this yet (ADR-042 §16.1 phase 6). Existing leases
-    /// continue to operate.
+    /// window. Existing leases continue to operate.
+    ///
+    /// Idempotent: a drain already begun keeps its deadline. The control
+    /// plane re-announces the draining set on every apply, and resetting
+    /// the deadline each time would postpone it indefinitely.
     pub fn begin_drain(&self, now_ms: u64) {
-        *self.drain_until_ms.lock() = Some(now_ms.saturating_add(self.quiesce_window_ms));
+        let mut until = self.drain_until_ms.lock();
+        if until.is_none() {
+            *until = Some(now_ms.saturating_add(self.quiesce_window_ms));
+        }
+    }
+
+    /// Leave drain mode: the drain was cancelled. New leases are admitted
+    /// as on any node.
+    pub fn end_drain(&self) {
+        *self.drain_until_ms.lock() = None;
     }
 }
 
@@ -381,6 +393,27 @@ mod tests {
         assert!(matches!(
             s.release(g.lease_id, "bob"),
             ReleaseOutcome::NotHolder
+        ));
+    }
+
+    /// A re-announced drain keeps its first deadline: the control plane
+    /// repeats the draining set on every apply, and a reset would postpone
+    /// the window indefinitely. A cancel clears it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repeated_drain_keeps_its_first_deadline() {
+        let s = LeaseStore::new(10_000);
+        s.begin_drain(1_000); // window ends at 11_000
+        s.begin_drain(9_000); // re-announced; must not move it to 19_000
+        match s.acquire(org(), ns(), 42, "alice".into(), 5_000, [0xab; 16], 9_000) {
+            AcquireOutcome::Draining {
+                quiesce_window_remaining_ms,
+            } => assert_eq!(quiesce_window_remaining_ms, 2_000),
+            _ => panic!("a 5 s lease outlasts the 2 s left in the first window"),
+        }
+        s.end_drain();
+        assert!(matches!(
+            s.acquire(org(), ns(), 43, "alice".into(), 5_000, [0xac; 16], 9_000),
+            AcquireOutcome::Granted(_)
         ));
     }
 

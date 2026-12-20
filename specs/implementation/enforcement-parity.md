@@ -9374,3 +9374,33 @@ check passed.
     (`kiseki-acceptance/tests/steps/keyserver_fixture.rs:59`) has the
     same shape and is not changed. It is owed if it shows the same
     symptom.
+- **ADR-042 §16.1 phase 6 built (2026-12-20): a node's drain reaches its
+  native lease store.**
+  - `ShardStoreApplyHook::attach_lease_drain` is attached in
+    `runtime.rs` beside the native server.
+    - When this node's `SetNodeDraining` applies, or the bulk draining
+      set names it, the store enters drain mode. A cancel takes it out.
+    - At attach, the hook reads the already-replicated state, so a drain
+      applied before the native server existed is not missed.
+  - `LeaseStore::begin_drain` is now idempotent. The control plane
+    re-announces the draining set on every apply, and a reset would
+    postpone the window indefinitely. A new `end_drain` serves the
+    cancel.
+  - **Tests:**
+    - `this_nodes_drain_reaches_its_lease_store`: through
+      `dispatch_hook`, it covers another node's drain, this node's
+      drain, a cancel, and the boot order;
+    - `a_repeated_drain_keeps_its_first_deadline`.
+  - **Mutants:**
+    - `I-NG14-drain-reaches-leases.patch`;
+    - `I-NG14-attach-sync.patch`;
+    - `I-NG14-drain-idempotent.patch`.
+    Each fails its test.
+  - The I-NG14 row reads **WIRED, divergent scope**. Recorded, not
+    decided:
+    - I-NG14 gates leases on inodes whose shard leader is the draining
+      node. The per-node store gates leases taken at that node.
+    - After the window the store admits leases again, where the kernel
+      would refuse.
+    Settling either is an architect question (owed as D33a). The
+    `@drain` scenarios stay deferred.
