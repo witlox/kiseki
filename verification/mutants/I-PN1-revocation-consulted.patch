@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/pnfs_ds_server.rs b/crates/kiseki-gateway/src/pnfs_ds_server.rs
+--- a/crates/kiseki-gateway/src/pnfs_ds_server.rs
++++ b/crates/kiseki-gateway/src/pnfs_ds_server.rs
+@@ -467,7 +467,7 @@
+     let is_revoked = ctx
+         .mds_layout_manager
+         .as_ref()
+-        .is_some_and(|mgr| mgr.is_revoked(&fh));
++        .is_some_and(|_mgr| false); // MUTANT (I-PN1): the recall list is ignored.
+     // When the MDS rotated K_layout, ctx.mac_key is stale by design —
+     // the production path passes the live key via the manager.
+     let live_key = ctx

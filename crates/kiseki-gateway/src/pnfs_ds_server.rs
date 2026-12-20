@@ -420,6 +420,25 @@ async fn process_ds_op<G: GatewayOps + Send + Sync + 'static>(
     }
 }
 
+/// A DS file handle's shape (I-PN1, ADR-039; 19b). Since 15c.9 the MDS
+/// issues only whole-segment handles (`stripe_index = 0`), whose offsets
+/// are file offsets; a legacy per-stripe handle's offsets are relative to
+/// its stripe. One classification, so admissibility and offset math
+/// cannot disagree about a handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FhShape {
+    WholeSegment,
+    LegacyStripe,
+}
+
+fn fh_shape(fh: &PnfsFileHandle) -> FhShape {
+    if fh.stripe_index == 0 {
+        FhShape::WholeSegment
+    } else {
+        FhShape::LegacyStripe
+    }
+}
+
 async fn op_putfh_ds<G: GatewayOps + Send + Sync + 'static>(
     reader: &mut XdrReader<'_>,
     ctx: &DsContext<G>,
@@ -438,28 +457,52 @@ async fn op_putfh_ds<G: GatewayOps + Send + Sync + 'static>(
         return (nfs4_status::NFS4ERR_BADHANDLE, w.into_bytes());
     };
 
-    // Phase 15c: consult the MDS-published recall list before MAC
-    // validation. A revoked fh4 must fail even if MAC + expiry pass
-    // (I-PN1 + ADR-038 §D6).
-    if let Some(mgr) = ctx.mds_layout_manager.as_ref() {
-        if mgr.is_revoked(&fh) {
-            tracing::debug!("DS rejected revoked fh4");
-            w.write_u32(nfs4_status::NFS4ERR_BADHANDLE);
-            return (nfs4_status::NFS4ERR_BADHANDLE, w.into_bytes());
-        }
-    }
-
+    // Admissibility is verified (I-PN1, ADR-039; 19b): not recalled
+    // (ADR-038 §D6, the MDS-published recall list), constant-time MAC
+    // match and unexpired, plus `stripe_index = 0` for a whole-segment
+    // handle. A legacy per-stripe handle (pre-15c.9 layouts a client may
+    // still cache) is judged by its own predicate. The shape is classified
+    // once, by `fh_shape`, which READ and WRITE also use for their offset
+    // math. Every failure is BADHANDLE.
+    let is_revoked = ctx
+        .mds_layout_manager
+        .as_ref()
+        .is_some_and(|mgr| mgr.is_revoked(&fh));
     // When the MDS rotated K_layout, ctx.mac_key is stale by design —
     // the production path passes the live key via the manager.
     let live_key = ctx
         .mds_layout_manager
         .as_ref()
         .map_or_else(|| ctx.mac_key.clone(), |m| m.current_mac_key());
-    if let Err(err) = fh.validate(&live_key, (ctx.now_ms)()) {
-        // Both MacMismatch and Expired map to BADHANDLE per I-PN1.
-        let reason = match err {
-            FhValidateError::MacMismatch => "mac_mismatch",
-            FhValidateError::Expired { .. } => "expired",
+    let now_ms = (ctx.now_ms)();
+    // `validate` compares the MAC in constant time before it looks at
+    // the expiry, so a MAC mismatch is told apart from expiry only here.
+    let mac_matches = !matches!(
+        fh.validate(&live_key, now_ms),
+        Err(FhValidateError::MacMismatch)
+    );
+    let admissible = match fh_shape(&fh) {
+        FhShape::WholeSegment => crate::pnfs_security_kernel::pnfs_fh_valid_on_ds(
+            is_revoked,
+            mac_matches,
+            fh.expiry_ms,
+            now_ms,
+            fh.stripe_index,
+        ),
+        FhShape::LegacyStripe => crate::pnfs_security_kernel::pnfs_fh_valid_on_ds_legacy_stripe(
+            is_revoked,
+            mac_matches,
+            fh.expiry_ms,
+            now_ms,
+        ),
+    };
+    if !admissible {
+        let reason = if is_revoked {
+            "revoked"
+        } else if !mac_matches {
+            "mac_mismatch"
+        } else {
+            "expired"
         };
         tracing::debug!(reason, "DS rejected fh4");
         w.write_u32(nfs4_status::NFS4ERR_BADHANDLE);
@@ -500,10 +543,10 @@ async fn op_read_ds<G: GatewayOps + Send + Sync + 'static>(
     // still cached at the kernel) keep the old translation: the
     // kernel's `offset` is stripe-relative, the DS adds
     // `stripe_index * stripe_size` and bounds reads to one stripe.
-    let (abs_offset, bounded_count) = if fh.stripe_index == 0 {
+    let (abs_offset, bounded_count) = if fh_shape(fh) == FhShape::WholeSegment {
         (offset, u64::from(count))
     } else {
-        let stripe_base = u64::from(fh.stripe_index) * ctx.stripe_size_bytes;
+        let stripe_base = u64::from(fh.stripe_index).saturating_mul(ctx.stripe_size_bytes);
         let stripe_end = stripe_base.saturating_add(ctx.stripe_size_bytes);
         let abs = stripe_base.saturating_add(offset);
         let max_count = stripe_end.saturating_sub(abs);
@@ -587,10 +630,10 @@ async fn op_write_ds<G: GatewayOps + Send + Sync + 'static>(
     // Translate kernel offset to composition-absolute (mirrors op_read_ds
     // for the legacy stripe-FH shape; one-segment-N-mirrors layouts use
     // stripe_index=0 so abs_offset == offset).
-    let abs_offset = if fh.stripe_index == 0 {
+    let abs_offset = if fh_shape(fh) == FhShape::WholeSegment {
         offset
     } else {
-        let stripe_base = u64::from(fh.stripe_index) * ctx.stripe_size_bytes;
+        let stripe_base = u64::from(fh.stripe_index).saturating_mul(ctx.stripe_size_bytes);
         stripe_base.saturating_add(offset)
     };
 
@@ -924,6 +967,9 @@ mod tests {
         reads: AtomicU64,
         writes: AtomicU64,
         fixed_response: Vec<u8>,
+        /// Offset of the last `read` — lets the legacy-shape test assert
+        /// the stripe-relative translation reached the gateway.
+        last_read_offset: std::sync::Mutex<Option<u64>>,
         /// Last `WriteRequest::name` seen — lets the #127 pNFS-half test
         /// assert the DS COMMIT named the composition it minted.
         last_name: std::sync::Mutex<Option<String>>,
@@ -947,9 +993,10 @@ mod tests {
     impl GatewayOps for TrackingGateway {
         async fn read(
             &self,
-            _req: ReadRequest,
+            req: ReadRequest,
         ) -> Result<crate::ops::ReadResponse, crate::error::GatewayError> {
             self.reads.fetch_add(1, Ordering::SeqCst);
+            *self.last_read_offset.lock().expect("last_read_offset") = Some(req.offset);
             Ok(crate::ops::ReadResponse {
                 data: self.fixed_response.clone(),
                 eof: false,
@@ -1001,6 +1048,7 @@ mod tests {
                 reads: AtomicU64::new(0),
                 writes: AtomicU64::new(0),
                 fixed_response: vec![0xee; 4096],
+                last_read_offset: std::sync::Mutex::new(None),
                 last_name: std::sync::Mutex::new(None),
                 chain_calls: std::sync::Mutex::new(Vec::new()),
             }),
@@ -1098,6 +1146,172 @@ mod tests {
         assert!(state.current_fh.is_none());
     }
 
+    /// I-PN1 / ADR-039 (19b): a legacy per-stripe handle is judged by
+    /// `pnfs_fh_valid_on_ds_legacy_stripe`. It is accepted while its MAC
+    /// and expiry hold, and refused once expired or under a foreign MAC
+    /// key; it is never judged by the whole-segment rule.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn putfh_judges_a_legacy_per_stripe_fh4_by_its_own_rule() {
+        let (ctx, key) = make_ctx(); // now_ms = 1000
+        let putfh = |fh: PnfsFileHandle| {
+            let mut buf = XdrWriter::new();
+            buf.write_opaque(&fh.encode());
+            buf.into_bytes()
+        };
+        let mut state = DsCompoundState::default();
+        let inner = putfh(issue_fh(&key, 5_000, 3));
+        let (status, _) = op_putfh_ds(&mut XdrReader::new(&inner), &ctx, &mut state).await;
+        assert_eq!(
+            status,
+            nfs4_status::NFS4_OK,
+            "a live legacy handle was refused"
+        );
+        let mut state = DsCompoundState::default();
+        let inner = putfh(issue_fh(&key, 500, 3)); // expiry < now
+        let (status, _) = op_putfh_ds(&mut XdrReader::new(&inner), &ctx, &mut state).await;
+        assert_eq!(
+            status,
+            nfs4_status::NFS4ERR_BADHANDLE,
+            "an expired legacy handle passed"
+        );
+        assert!(state.current_fh.is_none());
+        let foreign = derive_pnfs_fh_mac_key(&[0x01; 32], &[0x02; 16]);
+        let inner = putfh(issue_fh(&foreign, 5_000, 3));
+        let (status, _) = op_putfh_ds(&mut XdrReader::new(&inner), &ctx, &mut state).await;
+        assert_eq!(
+            status,
+            nfs4_status::NFS4ERR_BADHANDLE,
+            "a forged legacy handle passed"
+        );
+    }
+
+    /// I-PN1 / ADR-038 §D6: a handle from a recalled layout is refused at
+    /// PUTFH although its MAC and expiry still pass; before the recall
+    /// the same handle is accepted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn putfh_refuses_a_recalled_fh4() {
+        use kiseki_common::ids::{NamespaceId, OrgId};
+        let key = derive_pnfs_fh_mac_key(&[0xab; 32], &[0xcd; 16]);
+        let mgr = Arc::new(crate::pnfs::MdsLayoutManager::new(
+            key.clone(),
+            crate::pnfs::MdsLayoutConfig {
+                stripe_size_bytes: 1_048_576,
+                layout_ttl_ms: 300_000,
+                max_entries: 100,
+                storage_ds_addrs: vec!["n1:2052".into()],
+                max_stripes_per_layout: 64,
+            },
+        ));
+        let (base, _) = make_ctx();
+        let ctx = DsContext {
+            gateway: Arc::clone(&base.gateway),
+            mac_key: key.clone(),
+            stripe_size_bytes: 1_048_576,
+            rt: tokio::runtime::Handle::current(),
+            now_ms: fixed_clock(1_000),
+            mds_layout_manager: Some(Arc::clone(&mgr)),
+            write_buffers: Arc::new(crate::pnfs_write_buffer::DsWriteBuffers::new()),
+        };
+        let comp = kiseki_common::ids::CompositionId(uuid::Uuid::from_bytes([0x33; 16]));
+        let layout = mgr.layout_get(
+            OrgId(uuid::Uuid::from_bytes([0x11; 16])),
+            NamespaceId(uuid::Uuid::from_bytes([0x22; 16])),
+            comp,
+            0,
+            1,
+            crate::pnfs::LayoutIoMode::ReadWrite,
+            1_000,
+        );
+        let mut buf = XdrWriter::new();
+        buf.write_opaque(&layout.stripes[0].fh.encode());
+        let inner = buf.into_bytes();
+        let mut state = DsCompoundState::default();
+        let (status, _) = op_putfh_ds(&mut XdrReader::new(&inner), &ctx, &mut state).await;
+        assert_eq!(
+            status,
+            nfs4_status::NFS4_OK,
+            "an unrecalled handle was refused"
+        );
+        assert!(mgr.recall_composition(comp, crate::pnfs::RecallReason::ShardSplit, 1_000, 1_000));
+        let mut state = DsCompoundState::default();
+        let (status, _) = op_putfh_ds(&mut XdrReader::new(&inner), &ctx, &mut state).await;
+        assert_eq!(
+            status,
+            nfs4_status::NFS4ERR_BADHANDLE,
+            "a recalled handle was accepted"
+        );
+        assert!(state.current_fh.is_none());
+    }
+
+    /// 19b review F2: a recalled legacy per-stripe handle is refused at
+    /// PUTFH, like a recalled whole-segment one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn putfh_refuses_a_recalled_legacy_fh4() {
+        let key = derive_pnfs_fh_mac_key(&[0xab; 32], &[0xcd; 16]);
+        let mgr = Arc::new(crate::pnfs::MdsLayoutManager::new(
+            key.clone(),
+            crate::pnfs::MdsLayoutConfig {
+                stripe_size_bytes: 1_048_576,
+                layout_ttl_ms: 300_000,
+                max_entries: 100,
+                storage_ds_addrs: vec!["n1:2052".into()],
+                max_stripes_per_layout: 64,
+            },
+        ));
+        let (base, _) = make_ctx();
+        let ctx = DsContext {
+            gateway: Arc::clone(&base.gateway),
+            mac_key: key.clone(),
+            stripe_size_bytes: 1_048_576,
+            rt: tokio::runtime::Handle::current(),
+            now_ms: fixed_clock(1_000),
+            mds_layout_manager: Some(Arc::clone(&mgr)),
+            write_buffers: Arc::new(crate::pnfs_write_buffer::DsWriteBuffers::new()),
+        };
+        let fh = issue_fh(&key, 5_000, 3);
+        let mut buf = XdrWriter::new();
+        buf.write_opaque(&fh.encode());
+        let inner = buf.into_bytes();
+        let mut state = DsCompoundState::default();
+        let (status, _) = op_putfh_ds(&mut XdrReader::new(&inner), &ctx, &mut state).await;
+        assert_eq!(
+            status,
+            nfs4_status::NFS4_OK,
+            "a live legacy handle was refused"
+        );
+        mgr.revoke_for_test(&fh);
+        let mut state = DsCompoundState::default();
+        let (status, _) = op_putfh_ds(&mut XdrReader::new(&inner), &ctx, &mut state).await;
+        assert_eq!(
+            status,
+            nfs4_status::NFS4ERR_BADHANDLE,
+            "a recalled legacy handle passed"
+        );
+        assert!(state.current_fh.is_none());
+    }
+
+    /// 19b review F1: a WRITE under a legacy per-stripe handle lands at
+    /// the composition-absolute offset (`stripe_index * stripe_size +
+    /// offset`), not at the stripe-relative one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn write_under_a_legacy_fh4_lands_at_the_absolute_offset() {
+        let (ctx, key) = make_ctx();
+        let fh = issue_fh(&key, 5_000, 3);
+        let comp = fh.composition_id;
+        let state = DsCompoundState {
+            current_fh: Some(fh),
+        };
+        let w = write_args(8192, b"legacy");
+        let (st, _) = op_write_ds(&mut XdrReader::new(&w), &ctx, &state).await;
+        assert_eq!(st, nfs4_status::NFS4_OK);
+        let abs = 3 * ctx.stripe_size_bytes + 8192;
+        let (at_abs, _) = ctx.write_buffers.read(comp, abs, 6);
+        assert_eq!(
+            at_abs, b"legacy",
+            "the write did not land at the absolute offset"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn putfh_with_expired_fh4_returns_badhandle() {
         let (ctx, key) = make_ctx(); // now_ms = 1000
@@ -1154,9 +1368,18 @@ mod tests {
         let (status, _) = op_read_ds(&mut reader, &ctx, &state).await;
         assert_eq!(status, nfs4_status::NFS4_OK);
         assert_eq!(ctx.gateway.reads.load(Ordering::SeqCst), 1);
-        // Sanity check we'd compute the absolute offset correctly.
+        // A legacy per-stripe handle's offset is stripe-relative: the
+        // gateway must see the composition-absolute offset (19b, F1).
         let expected_abs = u64::from(stripe_index) * ctx.stripe_size_bytes + client_offset;
         assert_eq!(expected_abs, 3 * 1_048_576 + 8192);
+        assert_eq!(
+            *ctx.gateway
+                .last_read_offset
+                .lock()
+                .expect("last_read_offset"),
+            Some(expected_abs),
+            "the legacy offset was not translated"
+        );
         // Suppress unused-mut warning since this test mutates state for
         // construction only.
         let _ = state.current_fh.take();
@@ -1386,6 +1609,7 @@ mod tests {
             reads: AtomicU64::new(0),
             writes: AtomicU64::new(0),
             fixed_response: vec![0xee; 4096],
+            last_read_offset: std::sync::Mutex::new(None),
             last_name: std::sync::Mutex::new(None),
             chain_calls: std::sync::Mutex::new(Vec::new()),
         });

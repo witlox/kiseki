@@ -7,7 +7,7 @@ invariants across 22 families (four added by `theorem.md` G34 and three by G39, 
 
 Formal verification (`verification/`, `make verify-lean`) has three parts.
 
-- **24 in-place Anneal units** (`cargo-anneal v0.2.0-alpha.17`) verify 160
+- **24 in-place Anneal units** (`cargo-anneal v0.2.0-alpha.17`) verify 161
   live production Rust functions against MIR: `0` duplicated `.rs` files in
   `verification/`, `0 sorry`, `taint_reasons: []`.
 - **10 mechanized Lean 4.35.0 protocol modules** have **81** constructive
@@ -116,18 +116,21 @@ The lesson generalises past this one family: **a gate that cannot parse
 an id reports neither pass nor fail for it.** Zero unsupported claims is
 not evidence that every claim was examined.
 
-Kernel coverage is **131/152** referenced from production (21 orphaned,
-21 allowlisted, 8 wrapper-only, 28 test-only; 2026-12-20, after
+Kernel coverage is **133/153** referenced from production (20 orphaned,
+20 allowlisted, 8 wrapper-only, 28 test-only; 2026-12-20, after
 `stream_open_admitted`, `lease_acquire_on_node_allowed`,
-`node_eligible_for_new_layout` and `workflow_ref_write_policy_outcome`
-gained callers) — not an enforcement
+`node_eligible_for_new_layout`, `workflow_ref_write_policy_outcome`,
+`pnfs_fh_valid_on_ds` and the new `pnfs_fh_valid_on_ds_legacy_stripe`
+(Phase 19b) gained callers) — not an enforcement
 figure. A proof does not imply a caller.
 
-BDD acceptance: **399 scenarios executed by Tier 2**, all passing (run
-50348177112, 2026-12-18; the figure is the run log's, not a header
-count). **Tier 2 was green on `main`** on 2026-12-18 (push run
-50348130651, `a42451d4`) and on three branch runs that day, each at the
-first attempt. On 2026-12-13 it was RED (`62e1f71`: 368 pass + 2 fail;
+BDD acceptance: **408 scenarios executed by Tier 2**, all passing (push
+run 50588431341 on `main`, `f54bbc49`, 2026-12-20; the figure is the run
+log's, not a header count). Tier 2 was **red on `main` from `b2a3a6bb`
+(2026-12-19) until #455**: the I-A6 tuning step still matched one exact
+audit description after that commit split it into `: requested` and
+`: applied` (runs 50569504061, 50572882764, 50577901344). Earlier it was
+green on 2026-12-18 (push run 50348130651, `a42451d4`). On 2026-12-13 it was RED (`62e1f71`: 368 pass + 2 fail;
 GH #99, since closed). The throughput scenario
 (`multi-node-raft.feature:279`) is a known flake that has needed
 `gh run rerun --failed` before.

@@ -963,6 +963,15 @@ impl MdsLayoutManager {
         self.inner.lock().lock_or_die("pnfs.inner").cache.len()
     }
 
+    /// Test hook: put one handle on the recall list. Production recalls
+    /// go through cached layouts, which hold only whole-segment handles,
+    /// so a legacy per-stripe handle cannot be recalled any other way.
+    #[cfg(test)]
+    pub(crate) fn revoke_for_test(&self, fh: &PnfsFileHandle) {
+        let mut inner = self.inner.lock().lock_or_die("pnfs.inner");
+        inner.revoked.insert(fh.mac, fh.expiry_ms);
+    }
+
     /// Has the given fh4's MAC been revoked by a recent recall? The DS
     /// dispatcher consults this before MAC validation (Phase 15c).
     #[must_use]

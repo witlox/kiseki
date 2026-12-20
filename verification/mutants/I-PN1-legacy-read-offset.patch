@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/pnfs_ds_server.rs b/crates/kiseki-gateway/src/pnfs_ds_server.rs
+--- a/crates/kiseki-gateway/src/pnfs_ds_server.rs
++++ b/crates/kiseki-gateway/src/pnfs_ds_server.rs
+@@ -543,7 +543,7 @@
+     // still cached at the kernel) keep the old translation: the
+     // kernel's `offset` is stripe-relative, the DS adds
+     // `stripe_index * stripe_size` and bounds reads to one stripe.
+-    let (abs_offset, bounded_count) = if fh_shape(fh) == FhShape::WholeSegment {
++    let (abs_offset, bounded_count) = if true || fh_shape(fh) == FhShape::WholeSegment { // MUTANT (19b): legacy READ uses whole-segment offsets.
+         (offset, u64::from(count))
+     } else {
+         let stripe_base = u64::from(fh.stripe_index).saturating_mul(ctx.stripe_size_bytes);

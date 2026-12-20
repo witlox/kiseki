@@ -466,7 +466,7 @@ mid-file renumbers every later body and forces ~8 edits per later proof.
 | Item | Unit | Work | Regen |
 |---|---|---|---|
 | **19a** append `inode_successor_exists` | `inplace_native_gateway_kernel` | `~25 LOC Rust + ~170 LOC Lean` | ×1 |
-| **19b** append `pnfs_fh_valid_on_ds_legacy_stripe` | `inplace_pnfs_security_kernel` | `~70 LOC Rust + ~160 LOC Lean` | ×1 |
+| **19b** append `pnfs_fh_valid_on_ds_legacy_stripe` — **done 2026-12-20** | `inplace_pnfs_security_kernel` | `~70 LOC Rust + ~160 LOC Lean` | ×1 |
 | **19c** kernel rustdoc truth pass | `inplace_client_ffi_kernel`, `inplace_block_extent_kernel` | `~10 LOC`, doc only | ×2 |
 | **19d** append `audit_consumer_is_registered` | `inplace_audit_policy_kernel` | `~15 LOC Rust + ~160 LOC Lean` | ×1 |
 
@@ -9853,3 +9853,70 @@ check passed.
       - So `AcquireLease` grants leases whose fencing tokens nothing
         consumes: a lease fences nothing today. The I-NG12 rejection is
         unbuilt until the POSIX handle path exists.
+- **Phase 19b done (2026-12-20): I-PN1's DS handle check is the verified
+  kernel.** This follows the 2026-12-11 decision (escalation N12; plan
+  §19b), not a new one.
+  - *A first attempt overrode it, and was reverted before commit.* It
+    wired the four-conjunct `pnfs_fh_valid_on_ds` alone, which refused
+    legacy per-stripe handles. Re-reading §19b showed the decision was
+    to keep accepting them under their own predicate.
+  - **Kernel:** `pnfs_fh_valid_on_ds_legacy_stripe` (unrevoked, MAC,
+    unexpired) is appended at EOF of `pnfs_security_kernel.rs`.
+    - It is proven as unit 22's `body_7`, with a `FhValidLegacyContract`,
+      a `SatisfiesIPN1FhValidLegacy` predicate and three non-vacuity
+      witnesses.
+    - The existing `pnfs_fh_valid_on_ds` keeps its name, per §19b.
+    - The unit verified standalone (`anneal verify --request`): 0 sorry,
+      axioms `[propext]`.
+  - **DS:**
+    - `fh_shape` classifies a handle once. PUTFH applies exactly one
+      predicate. READ and WRITE use the same classifier for their offset
+      math, so admissibility and offset translation cannot disagree.
+    - Before, PUTFH re-implemented three conjuncts inline and never
+      consulted `stripe_index`.
+  - **Found:** no test checked that the DS refuses a recalled handle.
+    A mutant ignoring the recall list survived the whole gateway crate.
+    `putfh_refuses_a_recalled_fh4` now pins it.
+  - **Tests:** `putfh_refuses_a_recalled_fh4` and
+    `putfh_judges_a_legacy_per_stripe_fh4_by_its_own_rule` (live legacy
+    accepted; expired or forged legacy refused). **Mutants:** six, all
+    killed.
+  - **Figures:**
+    - kernel coverage 131/152 → 133/153 (both pNFS handle predicates
+      gained a caller; the admissible set is unchanged, see the review
+      below);
+    - proven production functions 160 → 161 (the README table sum);
+    - unit 22's row 7 → 8 fns.
+  - I-PN1 refines I-T1; it is not a safety lemma, so the lemma gate does
+    not move. The I-PN1 map row reads WIRED; no tagged scenario drives a
+    DS over the wire.
+  - **Adversary review of #457: merge with follow-ups. It found no
+    correctness or security defect; the DS admits exactly the handles it
+    admitted before.**
+    - **F1, Medium, fixed:** legacy READ and WRITE offset translation was
+      unpinned. A mutant forcing whole-segment math survived in each.
+      - The READ test now asserts the offset the gateway saw.
+      - A new WRITE test reads the buffer back at the absolute offset.
+      - Mutants `I-PN1-legacy-read-offset` and `-legacy-write-offset`,
+        killed.
+    - **F2, Medium, fixed:** legacy revocation was unpinned.
+      - `putfh_refuses_a_recalled_legacy_fh4` covers it. It recalls the
+        handle through a `#[cfg(test)]` hook, because production recalls
+        go through cached layouts, which hold only whole-segment
+        handles. In production a legacy handle is never recalled.
+      - Mutant `I-PN1-legacy-revocation`, killed.
+    - **F3, Low, records corrected:** the whole-segment predicate's
+      `stripe_index` conjunct cannot fail at its only caller, so the
+      admissible set is unchanged. N12 is closed by the decided split,
+      not by a behaviour change. A mutant dropping that conjunct
+      survives every test; only Lean catches it.
+    - **F4, Low, fixed although it predates this change:** the legacy
+      stripe base used a plain multiply. With `overflow-checks` on and
+      `KISEKI_PNFS_STRIPE_BYTES` unbounded, it could panic. It is now
+      `saturating_mul`. It was never reachable by an attacker: it needs
+      a valid MAC.
+    - **F5, Low, fixed:** the README row now names both predicates.
+    - F6 and F7, information only: the Lean contract matches the Rust,
+      and body 7 is the new function. The witnesses show the predicate
+      is consistent, not that the contract is non-vacuous; all eight
+      bodies share that pattern.

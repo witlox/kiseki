@@ -1488,7 +1488,130 @@ private theorem cache_hit_proof :
   rw [hEq] at hC ⊢
   exact hC.1
 
-/-! ## Top-Level CrateTheorem (`7/7` bodies) -/
+/-! ## 8. `pnfs_fh_valid_on_ds_legacy_stripe` (`body_7`) -/
+
+private noncomputable def fhValidLegacyArgs : List SymVal :=
+  [.bool (.var 0), .bool (.var 1), .scalar (.var 2 .i64 false),
+   .scalar (.var 3 .i64 false)]
+
+private noncomputable def treeFhValidLegacy : SymPathTree :=
+  match symProgExecTree (entryProgForBody Captured.program 7) [] 64
+      (symProgEntry 7 Captured.body_7 fhValidLegacyArgs) with
+  | some t => t
+  | none => .ret (.conc .unit) []
+
+private theorem fh_valid_legacy_proof :
+    (∀ args : List Val, ValidEntryArgs Captured.body_7 args →
+      WellFormed (entryProgForBody Captured.program 7) { args := args }) ∧
+    Spec.FhValidLegacyContract Captured.program := by
+  have hCore : ∀ (args : List Val),
+      ValidEntryArgs Captured.body_7 args →
+      match args with
+      | [.bool rev, .bool mac, .scalar sExp, .scalar sNow] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody Captured.program 7
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ ok : Bool,
+          Spec.SatisfiesIPN1FhValidLegacy rev mac sExp.bits.toNat sNow.bits.toNat ok ∧
+          Behavior ep q (.returned ⟨.bool ok, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.bool ok, ⟨[]⟩⟩)
+      | _ => False := by
+    intro args hMatch
+    let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hMatch
+    let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
+    let ⟨v2, r2, hr2, hc2, hm2⟩ := checkArgsMatch_cons_iff.mp hm1
+    let ⟨v3, r3, hr3, hc3, hm3⟩ := checkArgsMatch_cons_iff.mp hm2
+    have hr4 : r3 = [] := checkArgsMatch_nil_iff.mp hm3
+    let ⟨rev, hv0⟩ := checkVal_bool_iff.mp hc0
+    let ⟨mac, hv1⟩ := checkVal_bool_iff.mp hc1
+    let ⟨b2, hv2, hTr2⟩ := checkVal_int_iff.mp hc2
+    let ⟨b3, hv3, hTr3⟩ := checkVal_int_iff.mp hc3
+    have hArgsEq : args = [
+        .bool rev, .bool mac, .scalar ⟨.i64, false, b2⟩,
+        .scalar ⟨.i64, false, b3⟩] := by
+      rw [hr0, hr1, hr2, hr3, hr4, hv0, hv1, hv2, hv3]
+    rw [hArgsEq] at hMatch ⊢
+    dsimp only
+    have hM2 := toNat_lt_modulus_of_trunc hTr2
+    have hM3 := toNat_lt_modulus_of_trunc hTr3
+    let env : SymEnv := fun n =>
+      match n with
+      | 0 => .bool rev
+      | 1 => .bool mac
+      | 2 => .scalar ⟨.i64, false, b2⟩
+      | _ => .scalar ⟨.i64, false, b3⟩
+    have e0 := symBool_var_eval env 0 rev rfl
+    have e1 := symBool_var_eval env 1 mac rfl
+    have hEv2 := symScalar_var_eval env 2 .i64 b2 rfl hTr2
+    have hEv3 := symScalar_var_eval env 3 .i64 b3 rfl hTr3
+    have hMap : fhValidLegacyArgs.map (SymVal.eval env) = [
+        .bool rev, .bool mac, .scalar ⟨.i64, false, b2⟩,
+        .scalar ⟨.i64, false, b3⟩] := by
+      dsimp only [fhValidLegacyArgs, List.map]
+      rw [symVal_bool_var_eval env 0 rev rfl,
+          symVal_bool_var_eval env 1 mac rfl,
+          symVal_var_eval env 2 .i64 b2 rfl hTr2,
+          symVal_var_eval env 3 .i64 b3 rfl hTr3]
+    have hVE : ValidEntryArgs Captured.body_7 (fhValidLegacyArgs.map (SymVal.eval env)) := by
+      rw [hMap]; exact hMatch
+    let ok : Bool := (!rev) && mac && decide (b3.toNat < b2.toNat)
+    have hHolds : SymTreeHolds (entryProgForBody Captured.program 7) env
+        (fun v => v = .bool ok) treeFhValidLegacy := by
+      dsimp only [treeFhValidLegacy, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
+      refine ⟨fun hFRev => ?_, fun hTRev => ?_⟩
+      · rw [e0] at hFRev
+        refine ⟨fun hFMac => ?_, fun hTMac => ?_⟩
+        · rw [e1] at hFMac
+          refine ⟨rfl, ?_⟩
+          dsimp only [SymVal.eval, SymBool.eval, ok]
+          rw [hFRev, hFMac]; rfl
+        · rw [e1] at hTMac
+          refine ⟨rfl, ?_⟩
+          dsimp only [SymVal.eval, ok]
+          rw [hFRev, hTMac, symBool_cmp_gt_uint hEv2 hEv3 hM2 hM3]; rfl
+      · rw [e0] at hTRev
+        refine ⟨rfl, ?_⟩
+        dsimp only [SymVal.eval, SymBool.eval, ok]
+        rw [hTRev]; rfl
+    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 7)
+      (cuts := []) (fuel := 64) rfl rfl env hVE (t := treeFhValidLegacy) rfl hHolds
+    dsimp only at hRes
+    rw [hMap] at hRes
+    have hSat : Spec.SatisfiesIPN1FhValidLegacy rev mac b2.toNat b3.toNat ok := by
+      dsimp only [Spec.SatisfiesIPN1FhValidLegacy, ok]
+      refine ⟨fun hRev => ?_, ?_⟩
+      · rw [hRev]; rfl
+      · cases rev with
+        | true =>
+          exact ⟨fun h => (by cases h), fun h => (by cases h.1)⟩
+        | false =>
+          cases mac with
+          | false =>
+            exact ⟨fun h => (by cases h), fun h => (by cases h.2.1)⟩
+          | true =>
+            exact ⟨fun hExp => ⟨rfl, rfl, of_decide_eq_true hExp⟩,
+                   fun h => decide_eq_true h.2.2⟩
+    exact ⟨hRes.1, hRes.2.2.1, ok, hSat, hRes.2.1, hRes.2.2.2 _ rfl⟩
+  refine ⟨?_, ⟨7, Captured.body_7, rfl, by decide, hCore⟩⟩
+  intro args hV
+  let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
+  let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
+  let ⟨v2, r2, hr2, hc2, hm2⟩ := checkArgsMatch_cons_iff.mp hm1
+  let ⟨v3, r3, hr3, hc3, hm3⟩ := checkArgsMatch_cons_iff.mp hm2
+  have hr4 : r3 = [] := checkArgsMatch_nil_iff.mp hm3
+  let ⟨rev, hv0⟩ := checkVal_bool_iff.mp hc0
+  let ⟨mac, hv1⟩ := checkVal_bool_iff.mp hc1
+  let ⟨b2, hv2, _⟩ := checkVal_int_iff.mp hc2
+  let ⟨b3, hv3, _⟩ := checkVal_int_iff.mp hc3
+  have hEq : args = [
+      .bool rev, .bool mac, .scalar ⟨.i64, false, b2⟩,
+      .scalar ⟨.i64, false, b3⟩] := by
+    rw [hr0, hr1, hr2, hr3, hr4, hv0, hv1, hv2, hv3]
+  have hC := hCore args hV
+  rw [hEq] at hC ⊢
+  exact hC.1
+
+/-! ## Top-Level CrateTheorem (`8/8` bodies) -/
 
 public theorem verify : Expected.claim := by
   have h0 := nfs_outcome_proof
@@ -1498,8 +1621,9 @@ public theorem verify : Expected.claim := by
   have h4 := node_elig_proof
   have h5 := seg_covers_proof
   have h6 := cache_hit_proof
+  have h7 := fh_valid_legacy_proof
   refine ⟨rfl, rfl, rfl, rfl, rfl, by decide, ?_,
-          ⟨h0.2, h1.2, h2.2, h3.2, h4.2, h5.2, h6.2⟩⟩
+          ⟨h0.2, h1.2, h2.2, h3.2, h4.2, h5.2, h6.2, h7.2⟩⟩
   intro defId body hFound
   cases defId with
   | zero =>
@@ -1535,6 +1659,11 @@ public theorem verify : Expected.claim := by
               | zero =>
                 have hEq : Captured.body_6 = body := Option.some.inj hFound
                 subst hEq; exact ⟨hFound, by decide, fun args hV _ => h6.1 args hV⟩
-              | succ _ => cases hFound
+              | succ d7 =>
+                cases d7 with
+                | zero =>
+                  have hEq : Captured.body_7 = body := Option.some.inj hFound
+                  subst hEq; exact ⟨hFound, by decide, fun args hV _ => h7.1 args hV⟩
+                | succ _ => cases hFound
 
 end Proof

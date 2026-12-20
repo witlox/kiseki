@@ -1,6 +1,6 @@
 /-
   Declarative whole-crate Profile v1 specification (`lean-miri`-bridged `CrateTheorem`)
-  for `crates/kiseki-gateway/src/pnfs_security_kernel.rs` (7/7 bodies, `I-PN1`,
+  for `crates/kiseki-gateway/src/pnfs_security_kernel.rs` (8/8 bodies, `I-PN1`,
   `I-PN4`, `I-PN6`, `I-PN7`, `I-PN8`, `ADR-038`, `ADR-039`):
   1. `evaluate_nfs_security_outcome` (`I-PN7`): dual-flag single-tenant plaintext downgrade gate.
   2. `effective_nfs_layout_ttl_secs` (`I-PN4`, `I-PN7`): mandatory 60s TTL clamp in plaintext mode.
@@ -9,6 +9,8 @@
   5. `node_eligible_for_new_layout` (`I-PN6`): active namespace membership & non-draining node state.
   6. `layout_segment_covers_request` (`I-PN8`): full `(offset, length)` segment coverage predicate.
   7. `layout_cache_hit_valid` (`I-PN4`, `I-PN8`): TTL freshness AND full segment coverage.
+  8. `pnfs_fh_valid_on_ds_legacy_stripe` (`I-PN1`, `ADR-039`): unrevoked + MAC-verified +
+     `expiry > now`, for a legacy per-stripe handle (no `stripe_index` conjunct).
 -/
 module
 prelude
@@ -30,6 +32,7 @@ def idFhValid : String := "rust-path-v1::pnfs_fh_valid_on_ds"
 def idNodeElig : String := "rust-path-v1::node_eligible_for_new_layout"
 def idSegCovers : String := "rust-path-v1::layout_segment_covers_request"
 def idCacheHit : String := "rust-path-v1::layout_cache_hit_valid"
+def idFhValidLegacy : String := "rust-path-v1::pnfs_fh_valid_on_ds_legacy_stripe"
 
 def SatisfiesIPN7Outcome
     (cfgFlag envFlag tlsPresent : Bool) (tenants out : Nat) : Prop :=
@@ -54,6 +57,11 @@ def SatisfiesIPN1FhValid
   (revoked = true → ok = false) ∧
   (ok = true ↔ (revoked = false ∧ macOk = true ∧ now < expiry ∧ stripe = 0))
 
+def SatisfiesIPN1FhValidLegacy
+    (revoked macOk : Bool) (expiry now : Nat) (ok : Bool) : Prop :=
+  (revoked = true → ok = false) ∧
+  (ok = true ↔ (revoked = false ∧ macOk = true ∧ now < expiry))
+
 def SatisfiesIPN6NodeEligible (inActive : Bool) (stateC : Nat) (ok : Bool) : Prop :=
   (2 ≤ stateC → ok = false) ∧
   (ok = true ↔ (inActive = true ∧ (stateC = 0 ∨ stateC = 1)))
@@ -72,7 +80,7 @@ def SatisfiesIPN8CacheHit
   (covers = false → ok = false) ∧
   (ok = true ↔ (now < satAdd64 issued ttl ∧ covers = true))
 
-/-- Non-vacuity witnesses across all 7 pNFS security & layout-cache invariants. -/
+/-- Non-vacuity witnesses across all 8 pNFS security & layout-cache predicates. -/
 theorem pnfs_security_kernel_nonvacuous :
     SatisfiesIPN7Outcome false false true 4 0 ∧
     SatisfiesIPN7Outcome true true false 1 1 ∧
@@ -90,14 +98,17 @@ theorem pnfs_security_kernel_nonvacuous :
     SatisfiesIPN8SegCovers 0 0 4096 1024 1024 true ∧
     SatisfiesIPN8SegCovers 0 0 2048 1024 2048 false ∧
     SatisfiesIPN8CacheHit 2500 2000 300000 true true ∧
-    SatisfiesIPN8CacheHit 2500 2000 300000 false false := by
+    SatisfiesIPN8CacheHit 2500 2000 300000 false false ∧
+    SatisfiesIPN1FhValidLegacy false true 2000 1000 true ∧
+    SatisfiesIPN1FhValidLegacy false true 1000 1000 false ∧
+    SatisfiesIPN1FhValidLegacy true true 2000 1000 false := by
   dsimp only [SatisfiesIPN7Outcome, SatisfiesIPN7Ttl, SatisfiesIPN7DsOpcode,
     SatisfiesIPN1FhValid, SatisfiesIPN6NodeEligible, SatisfiesIPN8SegCovers,
-    SatisfiesIPN8CacheHit, satAdd64, u64Max, Nat.min, Nat.max]
+    SatisfiesIPN8CacheHit, SatisfiesIPN1FhValidLegacy, satAdd64, u64Max, Nat.min, Nat.max]
   refine ⟨by decide, by decide, by decide, by decide, by decide,
           by decide, by decide, by decide, by decide, by decide,
           by decide, by decide, by decide, by decide, by decide,
-          by decide, by decide⟩
+          by decide, by decide, by decide, by decide, by decide⟩
 
 noncomputable def NfsOutcomeContract (p : Program) : Prop :=
   ∃ (defId : DefId) (body : Body),
@@ -221,6 +232,23 @@ noncomputable def CacheHitContract (p : Program) : Prop :=
           SatisfiesPost ep q (fun out => out = .returned ⟨.bool ok, ⟨[]⟩⟩)
       | _ => False
 
+noncomputable def FhValidLegacyContract (p : Program) : Prop :=
+  ∃ (defId : DefId) (body : Body),
+    Trusted.MirSemantics.getElem? p.bodies defId = some body ∧
+    body.identity = idFhValidLegacy ∧
+    ∀ (args : List Val),
+      ValidEntryArgs body args →
+      match args with
+      | [.bool rev, .bool mac, .scalar sExp, .scalar sNow] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody p defId
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ ok : Bool,
+          SatisfiesIPN1FhValidLegacy rev mac sExp.bits.toNat sNow.bits.toNat ok ∧
+          Behavior ep q (.returned ⟨.bool ok, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.bool ok, ⟨[]⟩⟩)
+      | _ => False
+
 noncomputable def property (p : Program) : Prop :=
   NfsOutcomeContract p ∧
   EffTtlContract p ∧
@@ -228,7 +256,8 @@ noncomputable def property (p : Program) : Prop :=
   FhValidContract p ∧
   NodeEligibleContract p ∧
   SegCoversContract p ∧
-  CacheHitContract p
+  CacheHitContract p ∧
+  FhValidLegacyContract p
 
 noncomputable def specs : Specs := ⟨fun _ _ => True, property⟩
 

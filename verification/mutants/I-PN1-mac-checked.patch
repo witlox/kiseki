@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/pnfs_ds_server.rs b/crates/kiseki-gateway/src/pnfs_ds_server.rs
+--- a/crates/kiseki-gateway/src/pnfs_ds_server.rs
++++ b/crates/kiseki-gateway/src/pnfs_ds_server.rs
+@@ -477,7 +477,7 @@
+     let now_ms = (ctx.now_ms)();
+     // `validate` compares the MAC in constant time before it looks at
+     // the expiry, so a MAC mismatch is told apart from expiry only here.
+-    let mac_matches = !matches!(
++    let mac_matches = true || !matches!( // MUTANT (I-PN1): any MAC passes.
+         fh.validate(&live_key, now_ms),
+         Err(FhValidateError::MacMismatch)
+     );
