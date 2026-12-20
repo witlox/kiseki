@@ -10220,3 +10220,29 @@ check passed.
     - The plain `register_aux` carries intent sync and consumer positions
       (`kiseki-log/src/raft_shard_store.rs:501`, `intent_sync.rs`) and
       stays.
+- **D38b S0 re-scoped before building (2026-12-20).** The design's two
+  premises were checked against the code; one was wrong and the other is
+  not safe alone.
+  - **`KISEKI_NATIVE_TCP_ADDR` is honoured, not ignored.**
+    `TcpFramedProbe::new` reads it (`kiseki-gateway/src/native/tcp_framed/probe.rs:33-38`;
+    `disabled` disqualifies). The spawn arm binds the address the probe
+    returns (`kiseki-server/src/runtime.rs:4191-4213`). The literal at
+    `:4117` is only the ADR-042 §2.2 default. Nothing to build.
+  - **The fabric TCP listener's `0.0.0.0` bind (`runtime.rs:3992-3995`)
+    cannot be narrowed alone.**
+    - Peers dial a node's fabric at its *Raft* host plus the fabric
+      port (`fabric_addr_from_raft_peer`, `:233`; `derive_tcp_fabric_addr`,
+      `:2090`).
+    - If `KISEKI_DATA_ADDR` binds an IP other than the Raft host, the
+      gRPC fabric on `data_addr` is already unreachable. The TCP fabric
+      works only because it binds every interface.
+    - Binding it to `data_addr.ip()` would break the one working fabric
+      path in that configuration.
+    - The underlying defect: the fabric is a data-plane service dialled
+      at a Raft address. **Moved into S1,** which introduces per-plane
+      peer lists (`KISEKI_MGMT_PEERS`). The fabric peers come from the
+      data-plane list (`KISEKI_PEER_DATA_ADDRS` already exists for the
+      gateway proxy), and the bind narrows with that change.
+    - Not a security hole meanwhile: under TLS the fabric listener admits
+      fabric node certificates only.
+  - S0 therefore ships nothing. The next slice is S1.
