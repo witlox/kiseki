@@ -77,6 +77,8 @@ measurement or by the market, not by spec work, and stay Unknown until then.
 | A-D2 | CP for writes, bounded-staleness for reads | **Validated** | Regulatory data integrity drives write-consistency requirement. |
 | A-D3 | Full feature build in phases, no incremental releases | **Validated** | Feature completeness at launch. Build phases are internal sequencing. No public v1/v2 split — spec covers the complete system. |
 | A-D4 | Small-random-write POSIX I/O: bounded tolerance, not target | **Accepted (hint)** | Leaning toward "works for metadata-heavy ops but not data-heavy random I/O." Not a hard commitment yet; firm up during behavioral spec. |
+| A-D5 | Minimum data fabric is 25 GbE per storage node; 100 GbE or faster with RDMA is recommended. A management network is optional and recommended (ADR-026, D38a). | **Accepted (risk)** (owner, 2026-12-20) | 25 GbE is the smallest NIC measured (GCP runs); 100 GbE+ follows ADR-026's 200 Gbps fabric assumption. Neither is validated at production scale. Risk if false: a 25 GbE cluster saturates its network before its devices, below the throughput targets. |
+| A-D6 | Minimum cluster size follows the durability scheme: Replication-3 needs 3 nodes (4 to drain one), EC 4+2 needs 6 (7 to drain), EC 8+3 needs 11 (12 to drain). The production target is 10–100+ nodes. | **Validated (derived)** (owner, 2026-12-20) | Derived from ADR-005 (one fragment per distinct node) and I-N4 (a drain may not leave a shard short). Around 22 nodes, one namespace's default write throughput stops growing (`shard_cap` 64). That is a tuning point, not a sizing rule. Risk if false: none for the floors, which are arithmetic. |
 
 ---
 

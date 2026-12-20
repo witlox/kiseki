@@ -289,7 +289,7 @@ Diamond workflow via `.claude/CLAUDE.md`. Role definitions in `.claude/roles/`.
 - `docs/analysis/design-conversation.md` — original design conversation
 - `docs/prior-art/deltafs-mochi-evaluation.md` — DeltaFS + Mochi comparison
 - `specs/SEED.md` — original analyst seed
-- `specs/assumptions.md` — 74 tracked assumptions
+- `specs/assumptions.md` — 76 tracked assumptions
 - `specs/failure-modes.md` — failure modes (P0-P3)
 - `specs/adversarial-findings.md` — analyst adversarial findings
 - `specs/findings/architecture-review.md` — architect adversarial findings
