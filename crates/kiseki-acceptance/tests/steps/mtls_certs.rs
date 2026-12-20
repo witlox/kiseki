@@ -253,18 +253,15 @@ impl MtlsCerts {
         params
             .distinguished_name
             .push(rcgen::DnType::CommonName, common_name);
-        let san_uri = format!("spiffe://cluster/client/{common_name}");
+        // One tenant SAN and nothing else. The native listeners (gRPC and
+        // framed TCP) refuse a certificate that names no tenant, so the
+        // revocation question is reached rather than both certificates being
+        // refused. A `spiffe://cluster/…` URI beside it would make the
+        // certificate name no tenant (D26a, #472 review F1).
+        let san_uri = "spiffe://kiseki/tenant/00000000-0000-0000-0000-000000000001".to_owned();
         params
             .subject_alt_names
             .push(rcgen::SanType::URI(san_uri.clone().try_into().unwrap()));
-        // A tenant SAN too, so the native TCP-framed listener, which
-        // closes a session whose certificate names no tenant, reaches the
-        // revocation question rather than refusing both certificates.
-        params.subject_alt_names.push(rcgen::SanType::URI(
-            "spiffe://kiseki/tenant/00000000-0000-0000-0000-000000000001"
-                .try_into()
-                .unwrap(),
-        ));
         let key = KeyPair::generate().unwrap();
         let cert = params
             .signed_by(&key, &*self.ca_issuer.lock().unwrap())

@@ -10952,7 +10952,33 @@ check passed.
     alternative spellings and `dev`. Both failed before the fix.
   - Mutants `F4-tenant-san-canonical-spelling` and
     `F4-gateway-defers-to-tenant-identity` are killed.
-  - The acceptance steps already mint lower-case UUID SANs. The feature
-    text's `spiffe://kiseki/tenant/org-pharma` is a label that the steps
-    replace with a UUID.
+  - The acceptance steps mint lower-case UUID SANs. The feature text's
+    `spiffe://kiseki/tenant/org-pharma` is a label that the steps replace
+    with a UUID.
   - Not done: the SigV4 and NFS-over-TLS attribution paths (I-Auth5).
+  - **Adversary review: block until F1.**
+    - **F1, High.** `mint_client_cert_with_serial` put
+      `spiffe://cluster/client/<cn>` beside the tenant URI. My claim that
+      "the steps already mint UUID SANs" missed it. Such a certificate
+      names no tenant, so the unrevoked step of the CRL scenario failed on
+      the native TCP-framed listener. The data-path gRPC step goes through
+      the same interceptor.
+      - Executed, not inferred: with the old fixture the scenario failed
+        one step; with the fixed fixture (the tenant URI alone) it passes,
+        14/14.
+      - No production code checks `spiffe://cluster/client`.
+    - **F2.** The map note had broken the auth table. It is moved below
+      the table.
+    - **F4.** I-NG21 said "non-kiseki SAN URIs are ignored", but the code
+      refuses a cluster URI beside the tenant URI (D26a). I-NG21 is now
+      amended: a cluster URI is kiseki's own, an administrative OU names no
+      tenant, and the org id has one canonical spelling.
+    - **Gap closed:** the gateway test now pins that an `OU=tenant-admin`
+      certificate passes (I-Auth6).
+    - Confirmed sound: `.map(|_| canonical)` needs no id comparison (both
+      parsers read the same single URI). The `dev` bypass is reachable
+      only through the plaintext principal (`require_tls = cfg.tls.is_some()`).
+      No survivors.
+    - Pre-existing, not fixed: the TCP-framed refusal emits no audit
+      event, while the gRPC path does. The I-Auth4 map row's "no
+      management-network bind" may be stale against `83f50eca`.

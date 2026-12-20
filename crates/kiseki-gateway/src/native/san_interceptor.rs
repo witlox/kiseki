@@ -330,6 +330,16 @@ mod tests {
             extract_canonical_tenant_san(&der),
             Err(InterceptError::NotATenantIdentity)
         ));
+        // A tenant admin is still the tenant (I-Auth6): `OU=tenant-admin` is
+        // not an administrative OU, so its credential reaches the data path.
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::OrganizationalUnitName, "tenant-admin");
+        params.subject_alt_names = vec![rcgen::SanType::URI(tenant.as_str().try_into().unwrap())];
+        let der = params.self_signed(&key).unwrap().der().to_vec();
+        assert_eq!(extract_canonical_tenant_san(&der).unwrap().tenant_id(), ORG);
     }
 
     #[tokio::test(flavor = "multi_thread")]
