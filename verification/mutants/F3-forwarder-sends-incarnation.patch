@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -1048,7 +1048,7 @@
+         let origin_seq = self.sequence.next().ok_or_else(|| {
+             ForwardFailure::Unavailable("this boot's origin sequence is exhausted".into())
+         })?;
+-        let origin_incarnation = self.sequence.incarnation();
++        let origin_incarnation = 1;
+         let request = pb::ForwardAuditEventRequest {
+             origin_seq,
+             origin_incarnation,

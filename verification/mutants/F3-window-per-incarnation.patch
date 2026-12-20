@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-audit/src/raft/state_machine.rs b/crates/kiseki-audit/src/raft/state_machine.rs
+--- a/crates/kiseki-audit/src/raft/state_machine.rs
++++ b/crates/kiseki-audit/src/raft/state_machine.rs
+@@ -171,7 +171,7 @@
+             let windows = self.origins.entry(origin_node.clone()).or_default();
+             let at = if let Some(i) = windows
+                 .iter()
+-                .position(|(inc, _)| inc == origin_incarnation)
++                .position(|(_inc, _)| true)
+             {
+                 i
+             } else {

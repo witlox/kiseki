@@ -394,6 +394,12 @@ message ForwardAuditEventRequest {
   // Emitter time. The leader overwrites the HLC node id with the bound
   // origin's Raft id.
   DeltaTimestamp timestamp = 6;
+  // The origin data directory's incarnation (`OriginSequence`): random,
+  // non-zero, kept across restarts, new on a re-image. With the origin and
+  // `origin_seq` it forms the idempotency key, so a re-imaged node's
+  // restarted numbers are not taken as retries. Not an identity: the origin
+  // is still the caller's certificate. 0 (unset) is refused.
+  fixed64 origin_incarnation = 7;
 }
 
 message ForwardAuditEventResponse {

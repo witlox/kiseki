@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -397,7 +397,7 @@
+         match kiseki_audit::raft::OpenRaftAuditStore::append_from(
+             self,
+             &origin.fabric_id,
+-            origin_incarnation,
++            1,
+             origin_seq,
+             event,
+         )

@@ -11307,3 +11307,72 @@ check passed.
     applied index to reach the membership log id first. It passed 8 of 8
     local runs, but it passed locally before the fix too, so the race is
     reasoned closed, not reproduced.
+- **S3c review F3 closed (2026-12-21, branch
+  `parity/audit-origin-epoch-clock`):** a re-imaged node's forwarded
+  records are no longer answered `Duplicate`.
+  - **Lemma:** I-A1 (every audit event committed once, none lost). No
+    kernel or bridge moved, so `make verify-lean` was not run.
+  - **Defect:** `OriginSequence` numbers boots of one data directory. A
+    node re-imaged under the same FQDN starts a new directory at epoch 1 and
+    reissues its old install's `origin_seq` values. The leader's window,
+    keyed by FQDN since D39e, still holds them and answers `Duplicate`. The
+    forwarder takes that as committed, so the records are lost.
+  - **First attempt, rejected after adversary review:** a clock-floored
+    epoch, `max(previous + 1, minutes since 2026)`. The review probed
+    three ways it still collides or double-applies:
+    - a far-future boot leaves huge values in the window, which then evicts
+      every correct-clock value as soon as it is inserted;
+    - a recent crash-loop runs the epoch ahead of the clock, and a re-image
+      soon after reissues it. My record's "lifetime average" condition was
+      wrong;
+    - a pre-2026 clock reproduces the original defect exactly.
+    One numbering space shared by all installs cannot be made safe with a
+    clock.
+  - **Rule, architect default:** each data directory has a random, non-zero
+    64-bit **incarnation** (`audit-origin-incarnation`, created once, kept
+    across restarts; a corrupt or zero file refuses to open). The key is
+    `(origin FQDN, incarnation, origin_seq)`.
+    - The leader keeps one window per incarnation, so one install's numbers
+      are never compared with another's. No clock is involved, and the
+      epoch stays `previous + 1`.
+    - **Bound:** at most `MAX_INCARNATIONS` = 4 windows per FQDN, evicting
+      the oldest first-seen, so a voter cannot grow the leader's memory by
+      rotating incarnations. A retry from an evicted incarnation applies
+      again, which needs four re-images inside one 15 s retry horizon.
+    - **Wire:** `ForwardAuditEventRequest.origin_incarnation` (`fixed64`,
+      field 7). The handler refuses 0, proto3's unset value.
+      `AuditCommand::AppendEventFrom` gains the field in place: no audit
+      Raft group has run in production. ADR-025's `ForwardAuditEvent`
+      amendment is extended (not a new ADR): the request still carries no
+      origin, since the incarnation names no identity.
+    - **Trust:** the incarnation is self-declared by a bound voter. A voter
+      can only scope, or defeat, its own deduplication.
+  - **Still open:**
+    - Two processes sharing one data directory get the same incarnation and
+      epoch (no directory lock; pre-existing, review F5).
+    - An epoch file holding `u64::MAX` panics at `previous + 1`
+      (pre-existing, F6).
+    - A node whose identity moves from IP to FQDN (D39c) gets a new window
+      key, so a retry in flight across that restart could apply twice.
+  - **Tests, failing first:**
+    - `each_data_directory_has_its_own_lasting_incarnation`;
+    - `a_missing_incarnation_is_created_and_a_corrupt_one_refused`;
+    - `a_reimaged_origin_has_its_own_window`;
+    - `incarnations_per_origin_are_capped_oldest_first`.
+    Extended: the store and adapter tests apply a second incarnation of the
+    same FQDN, the handler refuses an unset incarnation, the handler and both
+    forwarder paths are checked to carry it, and the mTLS end-to-end test
+    sends a full 64-bit value over the wire.
+  - **Mutants, all killed:** `F3-incarnation-persisted`,
+    `-incarnation-corrupt-refused`, `-window-per-incarnation`,
+    `-incarnation-cap-oldest`, `-incarnation-cap-bound`,
+    `-store-carries-incarnation` (survived until the store test used a
+    second incarnation), `-handler-refuses-unset`,
+    `-handler-passes-incarnation`, `-forwarder-sends-incarnation`,
+    `-adapter-passes-incarnation`. Nine older patches went stale on the new
+    parameter and were regenerated.
+  - **Flake fixed in passing:**
+    `nothing_committed_by_the_deadline_is_unavailable` timed its 150 ms
+    overrun margin from before building the forwarder. That build fsyncs
+    the origin files, and the test failed once in a parallel run. It now
+    times from the commit.

@@ -80,10 +80,12 @@ pub trait AuditForwardSink: Send + Sync {
     async fn current_leader(&self) -> Option<u64>;
     /// The current voters, as `(raft_id, "host:port")`.
     fn voters(&self) -> Vec<(u64, String)>;
-    /// Commit `event` once per `(origin, origin_seq)`.
+    /// Commit `event` once per `(origin, origin_incarnation, origin_seq)`.
+    /// The incarnation scopes the origin's window (S3c review F3).
     async fn append_from(
         &self,
         origin: ForwardOrigin,
+        origin_incarnation: u64,
         origin_seq: u64,
         event: AuditEvent,
     ) -> Result<Appended, SinkError>;
@@ -311,6 +313,11 @@ impl AuditForwardHandler {
         }
         // 5: validate.
         let invalid = |why: &str| Status::invalid_argument(format!("ForwardAuditEvent: {why}"));
+        // 0 is proto3's unset value: a sender that names no incarnation
+        // would share one window across its re-images (S3c review F3).
+        if req.origin_incarnation == 0 {
+            return Err(invalid("origin_incarnation is unset"));
+        }
         let event_type =
             event_type_from_wire(req.event_type).ok_or_else(|| invalid("unknown event type"))?;
         let tenant_id = match req.tenant_id.len() {
@@ -350,7 +357,11 @@ impl AuditForwardHandler {
             origin_node: None,
         };
         let origin = ForwardOrigin { raft_id, fabric_id };
-        match self.sink.append_from(origin, req.origin_seq, event).await {
+        match self
+            .sink
+            .append_from(origin, req.origin_incarnation, req.origin_seq, event)
+            .await
+        {
             Ok(Appended::Applied) => Ok(pb::ForwardAuditEventResponse { applied: true }),
             Ok(Appended::Duplicate) => Ok(pb::ForwardAuditEventResponse { applied: false }),
             Err(SinkError::NotLeader) => Err(Status::unavailable(
@@ -378,6 +389,7 @@ impl AuditForwardSink for kiseki_audit::raft::OpenRaftAuditStore {
     async fn append_from(
         &self,
         origin: ForwardOrigin,
+        origin_incarnation: u64,
         origin_seq: u64,
         event: AuditEvent,
     ) -> Result<Appended, SinkError> {
@@ -385,6 +397,7 @@ impl AuditForwardSink for kiseki_audit::raft::OpenRaftAuditStore {
         match kiseki_audit::raft::OpenRaftAuditStore::append_from(
             self,
             &origin.fabric_id,
+            origin_incarnation,
             origin_seq,
             event,
         )
@@ -448,20 +461,26 @@ mod tests {
             fabric_id: fqdn.into(),
         };
         assert_eq!(
-            sink.append_from(o("n2.example.org"), 5, event.clone())
+            sink.append_from(o("n2.example.org"), 1, 5, event.clone())
                 .await,
             Ok(Appended::Applied)
         );
         assert_eq!(
-            sink.append_from(o("n2.example.org"), 5, event.clone())
+            sink.append_from(o("n2.example.org"), 1, 5, event.clone())
                 .await,
             Ok(Appended::Duplicate)
         );
         assert_eq!(
-            sink.append_from(o("n9.example.org"), 5, event.clone())
+            sink.append_from(o("n9.example.org"), 1, 5, event.clone())
                 .await,
             Ok(Appended::Applied),
             "the key is the FQDN, not the Raft id"
+        );
+        assert_eq!(
+            sink.append_from(o("n2.example.org"), 2, 5, event.clone())
+                .await,
+            Ok(Appended::Applied),
+            "a re-imaged node (new incarnation) is not a retry (S3c review F3)"
         );
         let q = kiseki_audit::store::AuditQuery {
             tenant_id: None,
@@ -477,7 +496,11 @@ mod tests {
             .collect();
         assert_eq!(
             origins,
-            vec![Some("n2.example.org".into()), Some("n9.example.org".into())]
+            vec![
+                Some("n2.example.org".into()),
+                Some("n9.example.org".into()),
+                Some("n2.example.org".into())
+            ]
         );
     }
 
@@ -485,6 +508,7 @@ mod tests {
         leader: Option<u64>,
         voters: Vec<(u64, String)>,
         log: std::sync::Mutex<Vec<(ForwardOrigin, u64, AuditEvent)>>,
+        incarnations: std::sync::Mutex<Vec<u64>>,
         fail: Option<SinkError>,
     }
 
@@ -498,6 +522,7 @@ mod tests {
                     (3, "n3.example.org:9100".into()),
                 ],
                 log: std::sync::Mutex::new(Vec::new()),
+                incarnations: std::sync::Mutex::new(Vec::new()),
                 fail: None,
             }
         }
@@ -514,12 +539,14 @@ mod tests {
         async fn append_from(
             &self,
             origin: ForwardOrigin,
+            origin_incarnation: u64,
             origin_seq: u64,
             event: AuditEvent,
         ) -> Result<Appended, SinkError> {
             if let Some(e) = &self.fail {
                 return Err(e.clone());
             }
+            self.incarnations.lock().unwrap().push(origin_incarnation);
             let mut log = self.log.lock().unwrap();
             if log
                 .iter()
@@ -553,6 +580,7 @@ mod tests {
 
     fn request(seq: u64) -> pb::ForwardAuditEventRequest {
         pb::ForwardAuditEventRequest {
+            origin_incarnation: 1,
             origin_seq: seq,
             event_type: pb::ForwardedAuditEventType::KeyRotation.into(),
             tenant_id: vec![],
@@ -663,6 +691,11 @@ mod tests {
             }
         );
         assert_eq!(*seq, 42);
+        assert_eq!(
+            *sink.incarnations.lock().unwrap(),
+            vec![1, 1],
+            "the request's incarnation reaches the sink"
+        );
         assert_eq!(ev.event_type, AuditEventType::KeyRotation);
         assert_eq!(
             ev.timestamp.hlc.node_id,
@@ -803,6 +836,10 @@ mod tests {
         let mut r = request(1);
         r.event_type = 0;
         cases.push(("unspecified type", r));
+        // S3c review F3: 0 is proto3's unset value.
+        let mut r = request(1);
+        r.origin_incarnation = 0;
+        cases.push(("unset incarnation", r));
         let mut r = request(1);
         r.event_type = 99;
         cases.push(("unknown type", r));
@@ -1011,8 +1048,10 @@ impl AuditForwarder {
         let origin_seq = self.sequence.next().ok_or_else(|| {
             ForwardFailure::Unavailable("this boot's origin sequence is exhausted".into())
         })?;
+        let origin_incarnation = self.sequence.incarnation();
         let request = pb::ForwardAuditEventRequest {
             origin_seq,
+            origin_incarnation,
             event_type: event_type_to_wire(&event.event_type).into(),
             tenant_id: event
                 .tenant_id
@@ -1039,9 +1078,12 @@ impl AuditForwarder {
             };
             match leader {
                 Some(leader) if leader == self.origin.raft_id => {
-                    let append =
-                        self.sink
-                            .append_from(self.origin.clone(), origin_seq, event.clone());
+                    let append = self.sink.append_from(
+                        self.origin.clone(),
+                        origin_incarnation,
+                        origin_seq,
+                        event.clone(),
+                    );
                     match tokio::time::timeout(remaining, append)
                         .await
                         .unwrap_or_else(|_| {
@@ -1099,6 +1141,7 @@ mod forwarder_tests {
         leaders: Mutex<VecDeque<Option<u64>>>,
         local: Mutex<VecDeque<Result<Appended, SinkError>>>,
         appended: Mutex<Vec<(ForwardOrigin, u64, AuditEvent)>>,
+        incarnations: Mutex<Vec<u64>>,
     }
 
     impl ScriptedSink {
@@ -1107,6 +1150,7 @@ mod forwarder_tests {
                 leaders: Mutex::new(leaders.iter().copied().collect()),
                 local: Mutex::new(VecDeque::new()),
                 appended: Mutex::new(Vec::new()),
+                incarnations: Mutex::new(Vec::new()),
             }
         }
     }
@@ -1132,11 +1176,13 @@ mod forwarder_tests {
         async fn append_from(
             &self,
             origin: ForwardOrigin,
+            origin_incarnation: u64,
             origin_seq: u64,
             event: AuditEvent,
         ) -> Result<Appended, SinkError> {
             let r = next(&self.local, Ok(Appended::Applied));
             if r.is_ok() {
+                self.incarnations.lock().unwrap().push(origin_incarnation);
                 self.appended
                     .lock()
                     .unwrap()
@@ -1232,10 +1278,16 @@ mod forwarder_tests {
 
     #[tokio::test]
     async fn the_leader_appends_locally_with_its_own_origin() {
-        let (sink, transport, f, _d) =
+        let (sink, transport, f, d) =
             forwarder(ScriptedSink::new(&[Some(3)]), ScriptedTransport::new(&[]));
         assert_eq!(f.commit(&event()).await, Ok(Appended::Applied));
         assert!(transport.calls.lock().unwrap().is_empty());
+        let boot_epoch: u64 =
+            std::fs::read_to_string(d.path().join(kiseki_audit::origin::EPOCH_FILE))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
         let appended = sink.appended.lock().unwrap();
         assert_eq!(appended.len(), 1);
         assert_eq!(
@@ -1246,16 +1298,27 @@ mod forwarder_tests {
             }
         );
         assert_eq!(
-            appended[0].1 >> 40,
-            1,
+            kiseki_audit::origin::OriginSequence::epoch_of(appended[0].1),
+            boot_epoch,
             "the value comes from this boot's OriginSequence"
         );
         assert_eq!(appended[0].2, event());
+        let incarnation: u64 =
+            std::fs::read_to_string(d.path().join(kiseki_audit::origin::INCARNATION_FILE))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+        assert_eq!(
+            *sink.incarnations.lock().unwrap(),
+            vec![incarnation],
+            "the local append carries this data directory's incarnation"
+        );
     }
 
     #[tokio::test]
     async fn a_follower_forwards_and_retries_with_the_same_key() {
-        let (sink, transport, f, _d) = forwarder(
+        let (sink, transport, f, d) = forwarder(
             ScriptedSink::new(&[Some(1)]),
             ScriptedTransport::new(&[
                 Err(Code::Unavailable),
@@ -1272,6 +1335,18 @@ mod forwarder_tests {
         assert!(
             calls.iter().all(|(_, r, _)| r.origin_seq == key),
             "one key per event"
+        );
+        let incarnation: u64 =
+            std::fs::read_to_string(d.path().join(kiseki_audit::origin::INCARNATION_FILE))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+        assert!(
+            calls
+                .iter()
+                .all(|(_, r, _)| r.origin_incarnation == incarnation),
+            "the request carries this data directory's incarnation"
         );
         assert!(calls.iter().all(|(_, _, t)| *t <= timing().attempt_timeout));
         let r = &calls[0].1;
@@ -1335,11 +1410,14 @@ mod forwarder_tests {
 
     #[tokio::test]
     async fn nothing_committed_by_the_deadline_is_unavailable() {
-        let started = Instant::now();
         let (_, transport, f, _d) = forwarder(
             ScriptedSink::new(&[Some(1)]),
             ScriptedTransport::new(&[Err(Code::Unavailable)]),
         );
+        // Timed from the commit, not from setup: building the forwarder
+        // opens `OriginSequence`, whose fsyncs could use up the overrun
+        // margin under load (failed once in a parallel run, 2026-12-21).
+        let started = Instant::now();
         assert!(matches!(
             f.commit(&event()).await,
             Err(ForwardFailure::Unavailable(_))
@@ -1392,6 +1470,7 @@ mod forwarder_tests {
         async fn append_from(
             &self,
             _: ForwardOrigin,
+            _: u64,
             _: u64,
             _: AuditEvent,
         ) -> Result<Appended, SinkError> {
@@ -1629,7 +1708,7 @@ mod transport_tests {
     use std::time::Duration;
 
     struct LeaderSink {
-        log: Mutex<Vec<(ForwardOrigin, u64)>>,
+        log: Mutex<Vec<(ForwardOrigin, u64, u64)>>,
     }
 
     #[async_trait::async_trait]
@@ -1646,14 +1725,16 @@ mod transport_tests {
         async fn append_from(
             &self,
             origin: ForwardOrigin,
+            origin_incarnation: u64,
             origin_seq: u64,
             _: AuditEvent,
         ) -> Result<Appended, SinkError> {
             let mut log = self.log.lock().unwrap();
-            if log.iter().any(|(o, s)| o == &origin && *s == origin_seq) {
+            let key = (origin, origin_incarnation, origin_seq);
+            if log.contains(&key) {
                 return Ok(Appended::Duplicate);
             }
-            log.push((origin, origin_seq));
+            log.push(key);
             Ok(Appended::Applied)
         }
     }
@@ -1724,6 +1805,7 @@ mod transport_tests {
 
     fn request(seq: u64) -> pb::ForwardAuditEventRequest {
         pb::ForwardAuditEventRequest {
+            origin_incarnation: 1,
             origin_seq: seq,
             event_type: pb::ForwardedAuditEventType::AdminAction.into(),
             tenant_id: vec![],
@@ -1763,15 +1845,16 @@ mod transport_tests {
         let pki = Pki::new();
         let (port, sink) = serve(&pki, "spiffe://cluster/fabric/n1.example.org").await;
         let t = follower(&pki, port);
-        let r = t
-            .forward(1, request(9), Duration::from_secs(5))
-            .await
-            .unwrap();
+        // An incarnation using all 64 bits shows `fixed64` field 7 crosses
+        // the wire intact (S3c review F3).
+        let incarnation = 0xDEAD_BEEF_0000_0001;
+        let req = || pb::ForwardAuditEventRequest {
+            origin_incarnation: incarnation,
+            ..request(9)
+        };
+        let r = t.forward(1, req(), Duration::from_secs(5)).await.unwrap();
         assert!(r.applied);
-        let r = t
-            .forward(1, request(9), Duration::from_secs(5))
-            .await
-            .unwrap();
+        let r = t.forward(1, req(), Duration::from_secs(5)).await.unwrap();
         assert!(!r.applied);
         assert_eq!(
             *sink.log.lock().unwrap(),
@@ -1780,6 +1863,7 @@ mod transport_tests {
                     raft_id: 3,
                     fabric_id: "n3.example.org".into()
                 },
+                incarnation,
                 9
             )]
         );

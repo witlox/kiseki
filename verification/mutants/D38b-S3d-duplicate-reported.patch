@@ -1,9 +1,9 @@
 diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
 --- a/crates/kiseki-server/src/audit_forward.rs
 +++ b/crates/kiseki-server/src/audit_forward.rs
-@@ -341,7 +341,7 @@
-         let origin = ForwardOrigin { raft_id, fabric_id };
-         match self.sink.append_from(origin, req.origin_seq, event).await {
+@@ -363,7 +363,7 @@
+             .await
+         {
              Ok(Appended::Applied) => Ok(pb::ForwardAuditEventResponse { applied: true }),
 -            Ok(Appended::Duplicate) => Ok(pb::ForwardAuditEventResponse { applied: false }),
 +            Ok(Appended::Duplicate) => Ok(pb::ForwardAuditEventResponse { applied: true }), // MUTANT

@@ -5185,6 +5185,7 @@ mod tests {
                 &self,
                 _: crate::audit_forward::ForwardOrigin,
                 _: u64,
+                _: u64,
                 _: kiseki_audit::event::AuditEvent,
             ) -> Result<crate::audit_forward::Appended, crate::audit_forward::SinkError>
             {

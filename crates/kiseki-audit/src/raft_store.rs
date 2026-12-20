@@ -72,6 +72,11 @@ pub enum AuditCommand {
         /// audit Raft group ran in production, so no persisted log holds the
         /// old `u64` form.
         origin_node: String,
+        /// The origin data directory's incarnation (`OriginSequence`), so a
+        /// node re-imaged under the same FQDN gets its own window (S3c
+        /// review F3). Self-declared by a bound voter; it scopes that
+        /// voter's own windows and names no identity.
+        origin_incarnation: u64,
         /// That node's sequence number for the record, unique per origin.
         origin_seq: u64,
         /// Tenant ID (None = system shard).
@@ -95,11 +100,12 @@ impl std::fmt::Display for AuditCommand {
             Self::AppendEventFrom {
                 event_type,
                 origin_node,
+                origin_incarnation,
                 origin_seq,
                 ..
             } => write!(
                 f,
-                "AppendEventFrom({event_type}, {origin_node}/{origin_seq})"
+                "AppendEventFrom({event_type}, {origin_node}/{origin_incarnation}/{origin_seq})"
             ),
         }
     }
