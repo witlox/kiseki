@@ -83,7 +83,7 @@ impl GatewayDataService for GrpcAdapter {
         // partial failure. v1 buffers.
         let principal = principal_from_request(&request);
         // I-NG11: admitted before any staging buffer exists.
-        let _slot = self.inner.admit_stream(&principal)?;
+        let _slot = self.inner.admit_stream_audited(&principal).await?;
         let mut stream = request.into_inner();
         let mut header: Option<np::PutObjectRequest> = None;
         let mut data: Vec<u8> = Vec::new();
@@ -259,7 +259,7 @@ impl GatewayDataService for GrpcAdapter {
     ) -> Result<Response<np::PutPartResponse>, Status> {
         let principal = principal_from_request(&request);
         // I-NG11: admitted before any staging buffer exists.
-        let _slot = self.inner.admit_stream(&principal)?;
+        let _slot = self.inner.admit_stream_audited(&principal).await?;
         let mut stream = request.into_inner();
         let mut header: Option<np::PutPartHeader> = None;
         let mut data: Vec<u8> = Vec::new();

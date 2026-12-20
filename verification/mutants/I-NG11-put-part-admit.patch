@@ -5,7 +5,7 @@ diff --git a/crates/kiseki-gateway/src/native/grpc/adapter.rs b/crates/kiseki-ga
      ) -> Result<Response<np::PutPartResponse>, Status> {
          let principal = principal_from_request(&request);
          // I-NG11: admitted before any staging buffer exists.
--        let _slot = self.inner.admit_stream(&principal)?;
+-        let _slot = self.inner.admit_stream_audited(&principal).await?;
 +        // MUTANT (I-NG11): PutPart is not admitted.
          let mut stream = request.into_inner();
          let mut header: Option<np::PutPartHeader> = None;

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/native/grpc/adapter.rs b/crates/kiseki-gateway/src/native/grpc/adapter.rs
+--- a/crates/kiseki-gateway/src/native/grpc/adapter.rs
++++ b/crates/kiseki-gateway/src/native/grpc/adapter.rs
+@@ -259,7 +259,7 @@
+     ) -> Result<Response<np::PutPartResponse>, Status> {
+         let principal = principal_from_request(&request);
+         // I-NG11: admitted before any staging buffer exists.
+-        let _slot = self.inner.admit_stream_audited(&principal).await?;
++        let _slot = self.inner.admit_stream(&principal)?; // MUTANT (I-NG7): PutPart refusal unrecorded
+         let mut stream = request.into_inner();
+         let mut header: Option<np::PutPartHeader> = None;
+         let mut data: Vec<u8> = Vec::new();

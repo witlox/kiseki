@@ -9781,3 +9781,34 @@ check passed.
       - The scenario passes locally.
     - The drained-voter scenario (`multi-node-raft.feature:699`)
       failed once under load and passed twice when run alone.
+- **I-NG7: a stream refused at the I-NG11 cap is recorded
+  (2026-12-20).** I-NG7 names the stream cap among the proto-boundary
+  refusals that must emit a security-failure record. `admit_stream`
+  only bumped a counter.
+  - `ServerImpl::admit_stream_audited` wraps it. A refusal appends an
+    `AuthFailure` record naming the SAN principal. The record is
+    system-scoped (`tenant_id: None`), because the stream is refused
+    before its header names a tenant. A failed append is logged, and the
+    stream is refused either way.
+  - Both streaming handlers (`PutObjectStream`, `PutPart`) call it.
+  - **Tests:**
+    - `a_refused_stream_is_recorded` (unit): an admitted stream leaves
+      no record; a refused one leaves one, with the actor and no tenant.
+    - `both_streaming_writes_are_refused_at_a_cap_of_zero` (the wire
+      test): it now requires one record per refused stream through a
+      real tonic server.
+  - **Mutants:** `I-NG7-stream-cap-refusal-recorded`,
+    `I-NG7-put-object-stream-audited` and `I-NG7-put-part-audited`, all
+    killed. `I-NG11-put-part-admit` went stale on the changed line and
+    was regenerated; it is killed.
+  - **Owed, D36 (architect): a refusal record per refused stream is an
+    audit-write amplifier.** Each append is a committed audit write, so
+    a tenant flooding past its cap turns cheap refusals into
+    consensus-backed writes. The counter shows the rate. Whether
+    refusal records should be sampled or rate-limited, and how that
+    squares with I-NG7's "no native op escapes the audit pipeline", is
+    a design question like D32b's rate-limit default.
+  - The I-NG7 evidence row was stale: it said the I-NG1 payload
+    mismatch records nothing, but `enforce_tenant` records it.
+    Corrected. I-NG12 and I-NG14 were not checked. The verdict stays
+    UNBUILT, because accepted data-plane operations are unrecorded.

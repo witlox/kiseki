@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
+--- a/crates/kiseki-gateway/src/native/server.rs
++++ b/crates/kiseki-gateway/src/native/server.rs
+@@ -321,9 +321,7 @@
+             );
+             event.event_type = kiseki_audit::event::AuditEventType::AuthFailure;
+             event.tenant_id = None;
+-            if let Err(e) = audit.append_committed(event).await {
+-                tracing::warn!(error = %e, "audit: stream-cap refusal record failed");
+-            }
++            let _ = event; // MUTANT (I-NG7): a refused stream leaves no record.
+         }
+         Err(refusal)
+     }
