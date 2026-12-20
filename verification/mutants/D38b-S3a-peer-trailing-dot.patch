@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-transport/src/fabric_binding.rs b/crates/kiseki-transport/src/fabric_binding.rs
+--- a/crates/kiseki-transport/src/fabric_binding.rs
++++ b/crates/kiseki-transport/src/fabric_binding.rs
+@@ -114,7 +114,7 @@
+         return v6.map(|_| None).ok_or_else(bad);
+     }
+     let lower = host.to_ascii_lowercase();
+-    let host = lower.strip_suffix('.').unwrap_or(&lower);
++    let host = lower.as_str(); // MUTANT: trailing dot kept.
+     classify(host).map(Some).ok_or_else(bad)
+ }
+ 

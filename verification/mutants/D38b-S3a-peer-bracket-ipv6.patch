@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-transport/src/fabric_binding.rs b/crates/kiseki-transport/src/fabric_binding.rs
+--- a/crates/kiseki-transport/src/fabric_binding.rs
++++ b/crates/kiseki-transport/src/fabric_binding.rs
+@@ -111,7 +111,7 @@
+         let v6 = inner
+             .strip_suffix(']')
+             .and_then(|h| h.parse::<std::net::Ipv6Addr>().ok());
+-        return v6.map(|_| None).ok_or_else(bad);
++        let _ = v6; return Ok(None); // MUTANT: any bracketed host skipped.
+     }
+     let lower = host.to_ascii_lowercase();
+     let host = lower.strip_suffix('.').unwrap_or(&lower);

@@ -1,6 +1,6 @@
 /-
   Declarative whole-crate Profile v1 specification (`lean-miri`-bridged `CrateTheorem`)
-  for `crates/kiseki-common/src/spiffe_san_kernel.rs` (8/8 bodies, `I-NG1`, `I-NG5`,
+  for `crates/kiseki-common/src/spiffe_san_kernel.rs` (9/9 bodies, `I-NG1`, `I-NG5`,
   `I-NG17`, `I-NG21`, `I-Auth1`, `I-Auth3`):
   1. `is_ascii_byte` (`I-NG1`): ASCII-only byte check (`b ≤ 127`) blocking IDN homographs.
   2. `is_ascii_lowercase_byte` (`I-NG1`): ASCII-only and no uppercase `A..=Z` (`65..=90`).
@@ -10,6 +10,8 @@
   6. `tenant_san_count_unique` (`I-NG21`): exact single-tenant SAN URI uniqueness (`count = 1`).
   7. `idempotency_key_len_valid` (`I-NG1`, `I-NG5`): `1..=64` byte idempotency-key boundary.
   8. `spiffe_domain_and_path_nonempty` (`I-Auth1`, `I-Auth3`): non-empty trust domain & path.
+  9. `fabric_binding_admitted` (`I-Auth1`, D32a, D38b S3a): a fabric identity binds to a
+     voter only when exactly one voter carries it, and never as an IP in production.
 -/
 module
 prelude
@@ -30,6 +32,7 @@ def idPercentAdm : String := "rust-path-v1::decoded_percent_byte_admissible"
 def idSanUnique : String := "rust-path-v1::tenant_san_count_unique"
 def idIdempLen : String := "rust-path-v1::idempotency_key_len_valid"
 def idSpiffeNonempty : String := "rust-path-v1::spiffe_domain_and_path_nonempty"
+def idFabricBinding : String := "rust-path-v1::fabric_binding_admitted"
 
 def SatisfiesING1Ascii (b : Nat) (ok : Bool) : Prop :=
   ok = true ↔ b ≤ 127
@@ -61,6 +64,22 @@ def SatisfiesING1IdempLen (len : Nat) (ok : Bool) : Prop :=
 
 def SatisfiesIAuth3Spiffe (domLen pathSegs : Nat) (ok : Bool) : Prop :=
   ok = true ↔ (0 < domLen ∧ 0 < pathSegs)
+
+/-- D32a, D38b S3a: exactly one matching voter, and not an IP identity in a
+    production cluster. -/
+def SatisfiesIAuth1FabricBinding (matching : Nat) (isIp prod ok : Bool) : Prop :=
+  ok = true ↔ (matching = 1 ∧ ¬ (isIp = true ∧ prod = true))
+
+/-- Non-vacuity of the binding rule: a name binds in production, an IP binds
+    outside it, an IP is refused in production, and zero or two matches refuse. -/
+theorem fabric_binding_nonvacuous :
+    SatisfiesIAuth1FabricBinding 1 false true true ∧
+    SatisfiesIAuth1FabricBinding 1 true false true ∧
+    SatisfiesIAuth1FabricBinding 1 true true false ∧
+    SatisfiesIAuth1FabricBinding 0 false false false ∧
+    SatisfiesIAuth1FabricBinding 2 false false false := by
+  dsimp only [SatisfiesIAuth1FabricBinding]
+  refine ⟨by decide, by decide, by decide, by decide, by decide⟩
 
 /-- Non-vacuity witnesses across all 8 SPIFFE & SAN canonicalization invariants,
     including `%2D` (`'-' = 45` rejected) and `%2F` (`'/' = 47` permitted). -/
@@ -227,6 +246,23 @@ noncomputable def SpiffeNonemptyContract (p : Program) : Prop :=
           SatisfiesPost ep q (fun out => out = .returned ⟨.bool ok, ⟨[]⟩⟩)
       | _ => False
 
+noncomputable def FabricBindingContract (p : Program) : Prop :=
+  ∃ (defId : DefId) (body : Body),
+    Trusted.MirSemantics.getElem? p.bodies defId = some body ∧
+    body.identity = idFabricBinding ∧
+    ∀ (args : List Val),
+      ValidEntryArgs body args →
+      match args with
+      | [.scalar sM, .bool isIp, .bool prod] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody p defId
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ ok : Bool,
+          SatisfiesIAuth1FabricBinding sM.bits.toNat isIp prod ok ∧
+          Behavior ep q (.returned ⟨.bool ok, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.bool ok, ⟨[]⟩⟩)
+      | _ => False
+
 noncomputable def property (p : Program) : Prop :=
   IsAsciiContract p ∧
   IsAsciiLowerContract p ∧
@@ -235,7 +271,8 @@ noncomputable def property (p : Program) : Prop :=
   PercentAdmContract p ∧
   SanUniqueContract p ∧
   IdempLenContract p ∧
-  SpiffeNonemptyContract p
+  SpiffeNonemptyContract p ∧
+  FabricBindingContract p
 
 noncomputable def specs : Specs := ⟨fun _ _ => True, property⟩
 

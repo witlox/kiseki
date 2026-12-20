@@ -1,0 +1,10 @@
+diff --git a/crates/kiseki-common/src/spiffe_san_kernel.rs b/crates/kiseki-common/src/spiffe_san_kernel.rs
+--- a/crates/kiseki-common/src/spiffe_san_kernel.rs
++++ b/crates/kiseki-common/src/spiffe_san_kernel.rs
+@@ -110,5 +110,5 @@
+     identity_is_ip: bool,
+     production: bool,
+ ) -> bool {
+-    matching_voters == 1 && !(identity_is_ip && production)
++    matching_voters == 1 // MUTANT: IP admitted in production.
+ }
