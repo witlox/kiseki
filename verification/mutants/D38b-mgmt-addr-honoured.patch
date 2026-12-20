@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -3996,7 +3996,7 @@
+             .add_service(admin_svc)
+             .add_service(storage_admin_svc)
+     };
+-    let (router, mgmt_router) = if let Some(mgmt_addr) = cfg.mgmt_addr {
++    let (router, mgmt_router) = if let Some(mgmt_addr) = None::<std::net::SocketAddr> { // MUTANT
+         tracing::info!(
+             %mgmt_addr,
+             "cluster management services on their own listener (D38b)"

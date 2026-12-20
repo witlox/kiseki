@@ -22,6 +22,8 @@ particular. Variables are grouped by function below.
 | `KISEKI_ADVISORY_ADDR` | `0.0.0.0:9101` | Listen address for the Workflow Advisory gRPC service. Runs on a dedicated tokio runtime, isolated from the data path (ADR-021). |
 | `KISEKI_S3_ADDR` | `0.0.0.0:9000` | Listen address for the S3 HTTP gateway. |
 | `KISEKI_NFS_ADDR` | `0.0.0.0:2049` | Listen address for the NFS gateway (v3 + v4.2). |
+| `KISEKI_MGMT_ADDR` | (unset) | Listen address for the cluster management gRPC services: `ControlService`, `KeyManagerService`, `AdminService`, `StorageAdminService`. Set it to an address on the management network to take these off the data fabric (ADR-026). Unset, they share `KISEKI_DATA_ADDR` and the node logs a warning. Must differ from `KISEKI_DATA_ADDR`. On a multi-node cluster every node needs `KISEKI_MGMT_PEERS` as well. Point `kiseki-admin` and other admin clients at this address; the node's own web UI bridges follow it. The tenant management plane and audit forwarding are not split yet (D38b S3, S4). |
+| `KISEKI_MGMT_PEERS` | (unset) | `id=host:port,...` of the other nodes' management listeners. Required with `KISEKI_MGMT_ADDR` on a multi-node cluster: followers forward retention holds, splits and merges to the leader there. A node refuses to start if a Raft voter is missing from it. |
 | `KISEKI_METRICS_ADDR` | `0.0.0.0:9090` | Listen address for Prometheus metrics (`/metrics`), health endpoint (`/health`), and admin dashboard (`/ui`). |
 | `KISEKI_RAFT_ADDR` | `0.0.0.0:9300` | Listen address for Raft consensus traffic between nodes. |
 

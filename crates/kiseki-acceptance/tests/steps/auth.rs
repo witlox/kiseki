@@ -1055,10 +1055,20 @@ async fn given_fresh_1_node_mtls(w: &mut KisekiWorld) {
 
 /// An mTLS channel to node-1's data port, presenting `cert`.
 async fn data_port_tls(w: &KisekiWorld, cert: &str, key: &str) -> tonic::transport::Channel {
-    use tonic::transport::{Certificate, Channel, ClientTlsConfig, Identity};
-    let certs = w.auth1_certs.as_ref().expect("no certs");
     let guard = w.cluster.cluster_guard.as_ref().expect("no cluster");
     let port = guard.node(1).ports.grpc_data;
+    tls_channel_to(w, port, cert, key).await
+}
+
+/// An mTLS channel to `port` on 127.0.0.1, presenting `cert`.
+async fn tls_channel_to(
+    w: &KisekiWorld,
+    port: u16,
+    cert: &str,
+    key: &str,
+) -> tonic::transport::Channel {
+    use tonic::transport::{Certificate, Channel, ClientTlsConfig, Identity};
+    let certs = w.auth1_certs.as_ref().expect("no certs");
     let tls = ClientTlsConfig::new()
         .ca_certificate(Certificate::from_pem(certs.ca_pem_text()))
         .identity(Identity::from_pem(cert, key))
@@ -1070,7 +1080,101 @@ async fn data_port_tls(w: &KisekiWorld, cert: &str, key: &str) -> tonic::transpo
         .connect_timeout(std::time::Duration::from_secs(5))
         .connect()
         .await
-        .expect("mTLS connect to the data-path port")
+        .expect("mTLS connect")
+}
+
+fn mgmt_port(w: &KisekiWorld) -> u16 {
+    w.cluster
+        .cluster_guard
+        .as_ref()
+        .expect("no cluster")
+        .node(1)
+        .ports
+        .grpc_mgmt
+}
+
+#[given("a 1-node mTLS cluster with a separate management listener")]
+async fn given_mtls_with_mgmt_listener(w: &mut KisekiWorld) {
+    let certs = std::sync::Arc::new(crate::steps::mtls_certs::MtlsCerts::generate(&[1]));
+    let cluster = crate::steps::cluster_harness::ClusterHarness::start_mtls_with(
+        1,
+        std::sync::Arc::clone(&certs),
+        // The harness reserves the port with the node's others (review
+        // F6: a bind-`:0`-then-drop pick races the cluster's own allocation).
+        vec![("KISEKI_MGMT_ADDR".to_owned(), "per-node".to_owned())],
+    )
+    .await
+    .expect("start the 1-node mTLS cluster with KISEKI_MGMT_ADDR");
+    w.auth1_certs = Some(certs);
+    let arc = std::sync::Arc::new(tokio::sync::Mutex::new(cluster));
+    w.cluster.cluster_guard = Some(arc.lock_owned().await);
+}
+
+async fn admin_channel_to(w: &KisekiWorld, port: u16) -> tonic::transport::Channel {
+    let admin = w
+        .auth1_certs
+        .as_ref()
+        .expect("no certs")
+        .mint_role_cert("ops-alice", "admin");
+    tls_channel_to(w, port, &admin.cert_pem, &admin.key_pem).await
+}
+
+#[then("a cluster admin reads ClusterStatus on the management listener")]
+async fn then_admin_status_on_mgmt(w: &mut KisekiWorld) {
+    let ch = admin_channel_to(w, mgmt_port(w)).await;
+    kiseki_proto::v1::storage_admin_service_client::StorageAdminServiceClient::new(ch)
+        .cluster_status(kiseki_proto::v1::ClusterStatusRequest {})
+        .await
+        .expect("D38b S1: StorageAdminService is served on KISEKI_MGMT_ADDR");
+}
+
+#[then("the data listener serves neither StorageAdminService nor KeyManagerService")]
+async fn then_data_lacks_mgmt(w: &mut KisekiWorld) {
+    let port = w
+        .cluster
+        .cluster_guard
+        .as_ref()
+        .expect("no cluster")
+        .node(1)
+        .ports
+        .grpc_data;
+    let ch = admin_channel_to(w, port).await;
+    let status =
+        kiseki_proto::v1::storage_admin_service_client::StorageAdminServiceClient::new(ch.clone())
+            .cluster_status(kiseki_proto::v1::ClusterStatusRequest {})
+            .await;
+    assert_eq!(
+        status.as_ref().err().map(tonic::Status::code),
+        Some(tonic::Code::Unimplemented),
+        "StorageAdminService still on the data listener: {status:?}"
+    );
+    let health = kiseki_proto::v1::key_manager_service_client::KeyManagerServiceClient::new(ch)
+        .health(kiseki_proto::v1::KeyManagerHealthRequest::default())
+        .await;
+    assert_eq!(
+        health.as_ref().err().map(tonic::Status::code),
+        Some(tonic::Code::Unimplemented),
+        "KeyManagerService still on the data listener: {health:?}"
+    );
+}
+
+#[then(
+    "a tenant certificate is refused KeyManagerService RotateSystemKey on the management listener"
+)]
+async fn then_tenant_refused_key_on_mgmt(w: &mut KisekiWorld) {
+    let tenant = w
+        .auth1_certs
+        .as_ref()
+        .expect("no certs")
+        .mint_kiseki_tenant_cert("00000000-0000-0000-0000-000000000001");
+    let ch = tls_channel_to(w, mgmt_port(w), &tenant.cert_pem, &tenant.key_pem).await;
+    let r = kiseki_proto::v1::key_manager_service_client::KeyManagerServiceClient::new(ch)
+        .rotate_system_key(kiseki_proto::v1::RotateSystemKeyRequest::default())
+        .await;
+    assert!(
+        denied(&r),
+        "the key-service guard did not move with it: {r:?}"
+    );
 }
 
 async fn tenant_data_channel(w: &KisekiWorld) -> tonic::transport::Channel {

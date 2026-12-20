@@ -32,6 +32,7 @@ fn no_reservation_hands_out_a_nodes_fabric_port() {
                 p.metrics,
                 p.raft,
                 p.ds_tcp,
+                p.grpc_mgmt,
             ]
         })
         .collect();

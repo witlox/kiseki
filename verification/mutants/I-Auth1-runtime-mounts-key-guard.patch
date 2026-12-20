@@ -1,15 +1,15 @@
 diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
 --- a/crates/kiseki-server/src/runtime.rs
 +++ b/crates/kiseki-server/src/runtime.rs
-@@ -3975,10 +3975,7 @@
-     // so before this both were open to every tenant workload.
-     let router = if cfg.tls.is_some() {
-         router
+@@ -3979,10 +3979,7 @@
+     // is no certificate to check (development profile).
+     let management_services = if cfg.tls.is_some() {
+         tonic::service::Routes::new(control_svc)
 -            .add_service(crate::storage_admin::StorageAdminAuthz::guarding(
 -                key_svc,
 -                crate::storage_admin::authorize_key_service,
 -            ))
 +            .add_service(key_svc) // MUTANT: KeyManagerService unguarded under TLS.
              .add_service(crate::storage_admin::StorageAdminAuthz::guarding(
-                 log_svc,
-                 crate::storage_admin::authorize_log_service,
+                 admin_svc,
+                 crate::storage_admin::authorize_admin_service,

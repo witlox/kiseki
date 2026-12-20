@@ -2625,9 +2625,17 @@ async fn when_hold_placed(w: &mut KisekiWorld, hold_id: String, ns: String) {
 }
 
 /// `ControlService` on a control-plane follower, over mTLS with a cluster
-/// admin certificate.
+/// admin certificate, at the follower's data listener.
 async fn mtls_follower_control_client(
     guard: &crate::steps::cluster_harness::ClusterHarness,
+) -> kiseki_proto::v1::control_service_client::ControlServiceClient<Channel> {
+    mtls_follower_control_client_at(guard, |p| p.grpc_data).await
+}
+
+/// [`mtls_follower_control_client`] at the port `port_of` picks.
+async fn mtls_follower_control_client_at(
+    guard: &crate::steps::cluster_harness::ClusterHarness,
+    port_of: fn(&crate::steps::ports::ServerPorts) -> u16,
 ) -> kiseki_proto::v1::control_service_client::ControlServiceClient<Channel> {
     use tonic::transport::{Certificate, ClientTlsConfig, Identity};
     let leader = control_leader(guard).await;
@@ -2642,7 +2650,7 @@ async fn mtls_follower_control_client(
         .ca_certificate(Certificate::from_pem(certs.ca_pem_text()))
         .identity(Identity::from_pem(&admin.cert_pem, &admin.key_pem))
         .domain_name("localhost");
-    let url = format!("https://localhost:{}", guard.node(follower).ports.grpc_data);
+    let url = format!("https://localhost:{}", port_of(&guard.node(follower).ports));
     let channel = Endpoint::from_shared(url)
         .expect("control gRPC endpoint")
         .tls_config(tls)
@@ -2685,6 +2693,52 @@ async fn when_mtls_hold_placed(w: &mut KisekiWorld, hold_id: String, ns: String)
 )]
 async fn when_mtls_hold_released(w: &mut KisekiWorld, hold_id: String) {
     let r = mtls_follower_control_client(cluster(w))
+        .await
+        .release_retention_hold(pb::ReleaseRetentionHoldRequest { hold_id })
+        .await
+        .map(|_| ());
+    note_failure(w, "ReleaseRetentionHold", r);
+}
+
+#[given("a 3-node mTLS kiseki cluster with management listeners")]
+async fn given_3_node_mtls_mgmt(w: &mut KisekiWorld) {
+    let arc = crate::steps::cluster_harness::acquire_cluster_3_mtls_mgmt()
+        .await
+        .expect("start the 3-node mTLS cluster with management listeners");
+    let guard = arc.lock_owned().await;
+    assert!(guard.leader_id().await.is_some(), "no elected leader");
+    w.cluster.cluster_guard = Some(guard);
+}
+
+/// D38b S1 review F1: with management listeners, a follower forwards to
+/// the leader's management listener (`KISEKI_MGMT_PEERS`). Before the fix
+/// it dialled the leader's data port, which no longer serves
+/// `StorageAdminService`, and the forward failed `UNIMPLEMENTED`.
+#[when(
+    regex = r#"^a cluster admin places retention hold "([^"]+)" on namespace "([^"]+)" through a control-plane follower's management listener$"#
+)]
+async fn when_mgmt_hold_placed(w: &mut KisekiWorld, hold_id: String, ns: String) {
+    w.cluster.last_error = None;
+    let r = mtls_follower_control_client_at(cluster(w), |p| p.grpc_mgmt)
+        .await
+        .set_retention_hold(pb::SetRetentionHoldRequest {
+            hold_id,
+            scope: Some(pb::set_retention_hold_request::Scope::NamespaceId(
+                pb::NamespaceId { value: ns },
+            )),
+            ttl_seconds: 0,
+            reason: "bdd management-plane forwarding".to_owned(),
+        })
+        .await
+        .map(|_| ());
+    note_failure(w, "SetRetentionHold", r);
+}
+
+#[when(
+    regex = r#"^the cluster admin releases retention hold "([^"]+)" through a control-plane follower's management listener$"#
+)]
+async fn when_mgmt_hold_released(w: &mut KisekiWorld, hold_id: String) {
+    let r = mtls_follower_control_client_at(cluster(w), |p| p.grpc_mgmt)
         .await
         .release_retention_hold(pb::ReleaseRetentionHoldRequest { hold_id })
         .await

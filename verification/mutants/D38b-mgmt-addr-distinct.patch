@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/config.rs b/crates/kiseki-server/src/config.rs
+--- a/crates/kiseki-server/src/config.rs
++++ b/crates/kiseki-server/src/config.rs
+@@ -416,7 +416,7 @@
+     let addr: SocketAddr = raw
+         .parse()
+         .map_err(|e| format!("invalid KISEKI_MGMT_ADDR {raw:?}: {e}"))?;
+-    if addr == data_addr {
++    if false && addr == data_addr { // MUTANT
+         return Err(format!(
+             "KISEKI_MGMT_ADDR {addr} equals KISEKI_DATA_ADDR; leave it unset to share the data listener"
+         ));

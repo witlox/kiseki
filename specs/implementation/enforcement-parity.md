@@ -10220,3 +10220,93 @@ check passed.
     - The plain `register_aux` carries intent sync and consumer positions
       (`kiseki-log/src/raft_shard_store.rs:501`, `intent_sync.rs`) and
       stays.
+- **D38b S0 re-scoped before building (2026-12-20).** The design's two
+  premises were checked against the code; one was wrong and the other is
+  not safe alone.
+  - **`KISEKI_NATIVE_TCP_ADDR` is honoured, not ignored.**
+    `TcpFramedProbe::new` reads it (`kiseki-gateway/src/native/tcp_framed/probe.rs:33-38`;
+    `disabled` disqualifies). The spawn arm binds the address the probe
+    returns (`kiseki-server/src/runtime.rs:4191-4213`). The literal at
+    `:4117` is only the ADR-042 §2.2 default. Nothing to build.
+  - **The fabric TCP listener's `0.0.0.0` bind (`runtime.rs:3992-3995`)
+    cannot be narrowed alone.**
+    - Peers dial a node's fabric at its *Raft* host plus the fabric
+      port (`fabric_addr_from_raft_peer`, `:233`; `derive_tcp_fabric_addr`,
+      `:2090`).
+    - If `KISEKI_DATA_ADDR` binds an IP other than the Raft host, the
+      gRPC fabric on `data_addr` is already unreachable. The TCP fabric
+      works only because it binds every interface.
+    - Binding it to `data_addr.ip()` would break the one working fabric
+      path in that configuration.
+    - The underlying defect: the fabric is a data-plane service dialled
+      at a Raft address. **Moved into S1,** which introduces per-plane
+      peer lists (`KISEKI_MGMT_PEERS`). The fabric peers come from the
+      data-plane list (`KISEKI_PEER_DATA_ADDRS` already exists for the
+      gateway proxy), and the bind narrows with that change.
+    - Not a security hole meanwhile: under TLS the fabric listener admits
+      fabric node certificates only.
+  - S0 therefore ships nothing. The next slice is S1.
+- **D38b S1 built (2026-12-20, branch `parity/mgmt-plane-s1`):** the
+  cluster management listener.
+  - **`KISEKI_MGMT_ADDR`.** When set, `ControlService`,
+    `KeyManagerService`, `AdminService` and `StorageAdminService` serve on
+    their own listener, with the same TLS and the same per-service guards.
+  - **Unset:** they share the data listener with a warning (D38c-a).
+  - **Refused:** an address equal to `KISEKI_DATA_ADDR`.
+  - `LogService` and the fabric stay on the data listener.
+  - **Tests:**
+    - config unit test `mgmt_addr_is_optional_distinct_and_parsed`;
+    - `@integration` scenario "A separate management listener takes the
+      cluster management services". A cluster admin reads
+      `ClusterStatus` on the management port; the data port answers
+      `UNIMPLEMENTED` for StorageAdmin and KeyManager; a tenant is still
+      refused rotation there; a fabric node still reaches `LogService` on
+      the data port.
+  - **Mutants**, all killed: `D38b-mgmt-addr-honoured`,
+    `D38b-mgmt-keeps-key-guard`, `D38b-mgmt-addr-distinct`.
+  - **Unset path re-run:** the data-port scenario and the SRE scenario
+    still pass.
+  - **Not in S1:**
+    - the per-plane fabric peer list moved here from S0, now S1b;
+    - `KISEKI_MGMT_PEERS` and `ForwardAuditEvent`, which go with S3;
+    - the tenant plane, S4.
+  - **Adversary review: merge with follow-ups.** Its first finding (F1,
+    HIGH) was that **internal** callers broke, not only external clients:
+    - With the variable set, node-to-node admin forwarding still dialled
+      each peer's *data* port (`fabric_peers`), which no longer serves
+      `StorageAdminService`. Affected: retention holds from a follower
+      (`hold_registry.rs`), and split and merge from a non-leader
+      (`storage_admin.rs`).
+    - **Fixed in S1:** `KISEKI_MGMT_PEERS` (the design's management peer
+      list, pulled forward from S3). `config::admin_forward_peers` uses
+      it when `KISEKI_MGMT_ADDR` is set, and a node refuses to start if a
+      Raft voter is missing from it. Both forwarders take that list.
+    - **Reproduced first:** the new 3-node scenario failed three times
+      against a stale binary without the fix ("forwarded to node-1, not
+      confirmed", tonic's bare `UNIMPLEMENTED`), then passed with it.
+  - **Review follow-ups:**
+    - F2: the web UI's local StorageAdmin bridges dial the management
+      listener, at its own IP unless it is unspecified
+      (`local_admin_endpoint_url`).
+    - F4: the management listener now drains on the data listener's
+      shutdown, through a watch channel.
+    - F6: the 1-node scenario uses a harness-reserved port. The harness
+      reserves a 10th port per node, `grpc_mgmt`.
+    - F3: the docs now name `KISEKI_MGMT_PEERS` and stop calling the
+      setting recommended.
+  - **Added tests:**
+    - unit tests `admin_forwarding_follows_the_management_listener` and
+      `local_admin_endpoint_follows_the_management_listener`;
+    - `@integration @multi-node` scenario "With management listeners a
+      follower forwards retention holds over the management plane".
+  - **Added mutants**, all killed: `D38b-hold-forward-uses-mgmt-peers`,
+    `D38b-mgmt-peers-cover-voters`, `D38b-ui-dials-mgmt`.
+  - **Still not pinned:**
+    - split and merge forwarding, which takes the same `admin_peers`
+      value but has no scenario of its own;
+    - F4's drain on shutdown;
+    - F5: a management listener that fails after binding is only logged.
+  - **External clients** (`kiseki-admin`, the harnesses' existing steps)
+    still dial what they are given. A deployment that sets the variable
+    must point them at it.
+  - Lemma: none moves. This is the ADR-026 layer, not a theorem lemma.

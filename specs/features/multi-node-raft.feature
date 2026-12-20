@@ -605,6 +605,17 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And the cluster admin releases retention hold "mtls-fwd-1" through a control-plane follower over mTLS
     Then both forwarded hold commands were acknowledged
 
+  # D38b S1 (review F1): with KISEKI_MGMT_ADDR on every node, the forward
+  # goes to the leader's management listener (KISEKI_MGMT_PEERS). Dialling
+  # the leader's data port, as before, reaches a listener that no longer
+  # serves the management services.
+  @integration @multi-node @cross-node
+  Scenario: With management listeners a follower forwards retention holds over the management plane
+    Given a 3-node mTLS kiseki cluster with management listeners
+    When a cluster admin places retention hold "mgmt-fwd-1" on namespace "default" through a control-plane follower's management listener
+    And the cluster admin releases retention hold "mgmt-fwd-1" through a control-plane follower's management listener
+    Then both forwarded hold commands were acknowledged
+
   @integration @degenerate
   Scenario: 1-node cluster degenerates to local-only (D-6)
     Given a running kiseki-server

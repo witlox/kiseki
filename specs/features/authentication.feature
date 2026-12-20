@@ -102,6 +102,20 @@ Feature: Authentication — mTLS, tenant identity, cluster admin IAM
     And a fabric node certificate is not refused LogService ReadDeltas
     And a cluster admin certificate is not refused AdminService CreateSnapshot
 
+  # D38b S1 (owner D38a, D38c-a): with KISEKI_MGMT_ADDR set, the cluster
+  # management services (ControlService, KeyManagerService, AdminService,
+  # StorageAdminService) move to their own listener and keep their guards.
+  # LogService is node-internal data-plane traffic and stays on the data
+  # listener. Unset, everything shares the data listener (the scenarios
+  # above).
+  @integration
+  Scenario: A separate management listener takes the cluster management services
+    Given a 1-node mTLS cluster with a separate management listener
+    Then a cluster admin reads ClusterStatus on the management listener
+    And the data listener serves neither StorageAdminService nor KeyManagerService
+    And a tenant certificate is refused KeyManagerService RotateSystemKey on the management listener
+    And a fabric node certificate is not refused LogService ReadDeltas
+
   # --- Post-quantum key exchange on the data fabric (A-R2, RFC 8446 §4.2.8) ---
   #
   # Assumption A-R2 defers post-quantum readiness as future work. That
