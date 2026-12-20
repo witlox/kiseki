@@ -162,17 +162,20 @@ pub fn unique_cluster_role_id(cert_der: &[u8], role: &str) -> Option<String> {
 ///
 /// `None` also when the certificate carries more than one such URI (the
 /// verified `tenant_san_count_unique`), a path below the tenant (I-Auth3:
-/// workloads are not encoded in it), an id that is not a UUID, the admin
-/// OU, or a `spiffe://cluster/<role>/…` role URI: an admin or a cluster
+/// workloads are not encoded in it), an id that is not a UUID, any of the
+/// three administrative OUs (D26a-viii), or a `spiffe://cluster/<role>/…` role URI: an admin or a cluster
 /// member never speaks for a tenant.
 #[must_use]
 pub fn tenant_identity(cert_der: &[u8]) -> Option<kiseki_common::ids::OrgId> {
     let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der).ok()?;
-    if cert
-        .subject()
-        .iter_organizational_unit()
-        .any(|ou| ou.as_str().is_ok_and(|v| v == OU_ADMIN))
-    {
+    // Any administrative OU, not only `admin` (D26a-viii): a tenant SAN
+    // beside `OU=sre-on-call` passed both as a workload and as an SRE.
+    // Checked per OU rather than through `admin_role`, which returns
+    // `None` for two role OUs and would let that certificate through.
+    if cert.subject().iter_organizational_unit().any(|ou| {
+        ou.as_str()
+            .is_ok_and(|v| [OU_ADMIN, OU_SRE_ON_CALL, OU_SRE_INCIDENT_RESPONSE].contains(&v))
+    }) {
         return None;
     }
     let ext = cert
@@ -482,6 +485,40 @@ mod tests {
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = params.self_signed(&key).unwrap().der().to_vec();
         assert_eq!(unique_cluster_role_id(&cert, ROLE_FABRIC), None);
+    }
+
+    /// D26a-viii: a tenant SAN under any administrative OU is no
+    /// tenant's. `OU=sre-on-call` beside a tenant SAN passed both as that
+    /// tenant's workload and as an SRE; two role OUs, which `admin_role`
+    /// refuses, must not fall through to a tenant either.
+    #[test]
+    fn a_tenant_san_under_an_admin_ou_names_no_tenant() {
+        let uri = "spiffe://kiseki/tenant/00000000-0000-0000-0000-0000000000a1";
+        let cert = |ous: &[&str]| {
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            for ou in ous {
+                params
+                    .distinguished_name
+                    .push(rcgen::DnType::OrganizationalUnitName, *ou);
+            }
+            params
+                .subject_alt_names
+                .push(rcgen::SanType::URI(uri.try_into().unwrap()));
+            let key = rcgen::KeyPair::generate().unwrap();
+            params.self_signed(&key).unwrap().der().to_vec()
+        };
+        assert!(
+            tenant_identity(&cert(&[])).is_some(),
+            "a workload is the tenant's"
+        );
+        for ous in [
+            &[OU_ADMIN][..],
+            &[OU_SRE_ON_CALL],
+            &[OU_SRE_INCIDENT_RESPONSE],
+            &[OU_SRE_ON_CALL, OU_SRE_INCIDENT_RESPONSE],
+        ] {
+            assert_eq!(tenant_identity(&cert(ous)), None, "{ous:?}");
+        }
     }
 
     /// D26a-ii: a tenant certificate is its admin's only with
