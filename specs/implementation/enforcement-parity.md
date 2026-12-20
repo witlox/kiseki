@@ -9839,3 +9839,17 @@ check passed.
     - No defect found in lock ordering, slot accounting or coverage.
       `admit_stream` has no other caller, and the TCP-framed listener
       has no streaming verbs.
+  - **The remaining two refusals I-NG7 names, checked 2026-12-20:**
+    - **I-NG14 (lease on a draining node):** recorded, but as a
+      tenant-scoped `NativeLease` outcome, not a security-failure event.
+      Whether a drain refusal is a security failure at all is part of
+      D30c's design.
+    - **I-NG12 (fenced write):** cannot occur on any shipped surface.
+      - The fencing token is carried only on the handle-based
+        `Write`/`WriteStream` RPCs, and those answer `unimplemented`, as
+        does `Open` (`grpc/adapter.rs:331`, `:357`, `:364`).
+      - `LeaseStore::check_fencing_token` has no production caller. That
+        has been on record since Phase 22c; the reason was not.
+      - So `AcquireLease` grants leases whose fencing tokens nothing
+        consumes: a lease fences nothing today. The I-NG12 rejection is
+        unbuilt until the POSIX handle path exists.
