@@ -10347,3 +10347,43 @@ check passed.
     tenant-certificate scenario pass.
   - The test PKI (BDD and e2e) already issues lower-case fabric ids
     (`node-N`, `kiseki-nodeN`).
+  - **Adversary review: merge with follow-ups.** The grammar matched the
+    SPIFFE ID standard on every point checked, and no test or e2e
+    certificate is newly refused.
+    - F1: the 253-byte name limit was unpinned. Its "over-length" case was
+      refused for an empty label, and removing the limit survived. Now
+      pinned at 253 accepted and 254 refused, with mutant
+      `D38c-node-name-253` killed.
+    - F2: the 2048-byte boundary was unpinned (`>` to `>=` survived). Now
+      pinned at 2048 accepted and 2049 refused, with mutant
+      `D38c-spiffe-2048-boundary` killed.
+    - **F5, a departure from D38c-d recorded here:** D38c-d said to
+      lower-case the FQDN and strip a trailing dot. The code **refuses**
+      both instead, so one host cannot hold two identities. Normalising
+      therefore moves to **certificate issuance** (`hostnamectl` can
+      report mixed case) and to S3's comparison against the
+      `KISEKI_RAFT_PEERS` host.
+    - **F3, owed to S3:** these all pass `is_node_name` but are IPv4
+      addresses to glibc and Rust's resolver fallback: `127.1`,
+      `0x7f.0.0.1`, `010.0.0.1` (octal), `2130706433`, `10.0.0.07`. S3's
+      voter binding must not lean on the name rule. The review's
+      suggestion: refuse an all-numeric last label for a name, and accept
+      an IP (dev and test only, D32a) as a separately parsed, canonical
+      `Ipv4Addr`. Not done here, because test PKI and docs use numeric
+      ids (`fabric/9`, `fabric/1`).
+    - **F4, pre-existing:** the tenant parsers disagree. `tenant_identity`
+      accepts five spellings of one UUID, braced and `urn:uuid:` forms
+      included. The gateway's `canonical_san` compares bytes and accepts
+      `%2F` and non-UUID ids, and does not refuse a tenant certificate
+      that also carries a `spiffe://cluster/…` URI. No tenant path calls
+      `SpiffeId::parse`, so S2 neither causes nor fixes this. Owed: one
+      tenant-SAN parser (I-NG21, I-Auth3).
+    - **F6, pre-existing:** `cluster_role_id`, the role check used by
+      Raft, the fabric and the keymanager, still returns the first good id
+      beside a malformed one. Only `unique_cluster_role_id`, the identity
+      binding, treats that as ambiguity. This is consistent with the
+      design but not uniform.
+    - **Process note:** the reviewer's scratch `rsync` copied `.gcp-build`,
+      which holds the GCP SSH key, into the session scratchpad. It deleted
+      the copy at once, and none remains (checked). Future review briefs
+      exclude `.gcp-build`.

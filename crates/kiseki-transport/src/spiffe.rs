@@ -144,8 +144,16 @@ mod tests {
         ] {
             assert_eq!(SpiffeId::parse(bad), None, "{bad} parsed");
         }
-        let long = format!("spiffe://cluster/{}", "a".repeat(2048));
-        assert_eq!(SpiffeId::parse(&long), None, "an ID over 2048 bytes parsed");
+        // The 2048-byte limit at its boundary (review F2).
+        let prefix = "spiffe://cluster/";
+        let at_limit = format!("{prefix}{}", "a".repeat(2048 - prefix.len()));
+        assert_eq!(at_limit.len(), 2048);
+        assert!(
+            SpiffeId::parse(&at_limit).is_some(),
+            "a 2048-byte ID was refused"
+        );
+        let over = format!("{prefix}{}", "a".repeat(2049 - prefix.len()));
+        assert_eq!(SpiffeId::parse(&over), None, "a 2049-byte ID parsed");
         // Upper case, dots, dashes and underscores are legal in a path.
         assert_eq!(
             SpiffeId::parse("spiffe://kiseki.local/Org_1/wl-a.b")

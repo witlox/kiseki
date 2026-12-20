@@ -524,7 +524,6 @@ mod tests {
             "n1..example",
             "n_1",
             &"a".repeat(64),
-            &format!("{}.b", "a.".repeat(126)),
         ] {
             assert!(!is_node_name(bad), "{bad}");
             let uri = format!("spiffe://cluster/fabric/{bad}");
@@ -534,6 +533,15 @@ mod tests {
                 "{bad}"
             );
         }
+        // The 253-byte limit (review F1): 254 bytes of well-formed labels is
+        // refused, 253 accepted. The earlier over-length case ended in `..b`
+        // and was refused for its empty label, so the limit was unpinned.
+        let at_limit = format!("{}b", "a.".repeat(126));
+        assert_eq!(at_limit.len(), 253);
+        assert!(is_node_name(&at_limit));
+        let over = format!("{}bb", "a.".repeat(126));
+        assert_eq!(over.len(), 254);
+        assert!(!is_node_name(&over), "a 254-byte name passed");
         // The keyserver role keeps any SPIFFE-legal id.
         assert_eq!(
             cluster_role_id(

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-transport/src/roles.rs b/crates/kiseki-transport/src/roles.rs
+--- a/crates/kiseki-transport/src/roles.rs
++++ b/crates/kiseki-transport/src/roles.rs
+@@ -152,7 +152,7 @@
+ #[must_use]
+ pub fn is_node_name(name: &str) -> bool {
+     !name.is_empty()
+-        && name.len() <= 253
++        // MUTANT: no 253-byte limit.
+         && name.split('.').all(|label| {
+             !label.is_empty()
+                 && label.len() <= 63

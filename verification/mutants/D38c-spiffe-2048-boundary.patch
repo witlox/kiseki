@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-transport/src/spiffe.rs b/crates/kiseki-transport/src/spiffe.rs
+--- a/crates/kiseki-transport/src/spiffe.rs
++++ b/crates/kiseki-transport/src/spiffe.rs
+@@ -30,7 +30,7 @@
+     /// Before, no character was checked and empty segments were dropped, so
+     /// `spiffe://cluster/fabric//node-1` read as `fabric/node-1`.
+     pub fn parse(uri: &str) -> Option<Self> {
+-        if uri.len() > 2048 {
++        if uri.len() >= 2048 { // MUTANT: off by one.
+             return None;
+         }
+         let rest = uri.strip_prefix("spiffe://")?;
