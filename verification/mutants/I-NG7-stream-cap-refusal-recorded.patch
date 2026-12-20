@@ -1,7 +1,7 @@
 diff --git a/crates/kiseki-gateway/src/native/server.rs b/crates/kiseki-gateway/src/native/server.rs
 --- a/crates/kiseki-gateway/src/native/server.rs
 +++ b/crates/kiseki-gateway/src/native/server.rs
-@@ -321,9 +321,7 @@
+@@ -355,9 +355,7 @@
              );
              event.event_type = kiseki_audit::event::AuditEventType::AuthFailure;
              event.tenant_id = None;

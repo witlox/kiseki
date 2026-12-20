@@ -9801,14 +9801,41 @@ check passed.
     `I-NG7-put-object-stream-audited` and `I-NG7-put-part-audited`, all
     killed. `I-NG11-put-part-admit` went stale on the changed line and
     was regenerated; it is killed.
-  - **Owed, D36 (architect): a refusal record per refused stream is an
-    audit-write amplifier.** Each append is a committed audit write, so
-    a tenant flooding past its cap turns cheap refusals into
-    consensus-backed writes. The counter shows the rate. Whether
-    refusal records should be sampled or rate-limited, and how that
-    squares with I-NG7's "no native op escapes the audit pipeline", is
-    a design question like D32b's rate-limit default.
+  - **Owed, D36 (architect): refusal records grow the audit log without
+    bound.**
+    - The native server writes to the in-memory `AuditLog`
+      (`runtime.rs:1454`). `append_committed` is a synchronous push onto
+      a per-shard `Vec` that nothing trims (`kiseki-audit/src/store.rs:182`).
+    - Each refusal retains roughly 300 bytes until restart. That holds
+      for every recorded refusal (cross-tenant, workflow_ref,
+      upload_id), not only the stream cap. This change adds a trigger,
+      not the vector.
+    - *Corrected by the review:* the first wording called each refusal a
+      consensus-backed write. It is not; the store has no consensus and
+      no I/O.
+    - The design question: retention, sampling or rate-limiting of
+      refusal records, and how that squares with I-NG7's "no native op
+      escapes the audit pipeline". It sits next to the in-memory log
+      itself, row 4 of `specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md`,
+      now amended.
   - The I-NG7 evidence row was stale: it said the I-NG1 payload
     mismatch records nothing, but `enforce_tenant` records it.
     Corrected. I-NG12 and I-NG14 were not checked. The verdict stays
     UNBUILT, because accepted data-plane operations are unrecorded.
+  - **Adversary review: merge with follow-ups.**
+    - F1, Medium: the amplification note named the wrong cost. Corrected
+      above, and the escalation row amended.
+    - F2, Low, recorded: the wire test runs without the SAN interceptor,
+      so it pins only the record count. The actor, the absent tenant and
+      "no record on admission" are pinned by the unit test on the bare
+      server only.
+    - F3, Low, recorded: the cap is keyed on the SAN tenant, so the
+      refused tenant is known. Leaving it out keeps the record out of
+      that tenant's I-A2 export, the same debt as `enforce_tenant`'s
+      D31b. `AuditEvent` has no `namespace_id` or `workflow_ref` field
+      for any record.
+    - F4, cosmetic: a mutant patch's line numbers were stale; it was
+      regenerated.
+    - No defect found in lock ordering, slot accounting or coverage.
+      `admit_stream` has no other caller, and the TCP-framed listener
+      has no streaming verbs.
