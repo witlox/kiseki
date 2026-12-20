@@ -22,8 +22,8 @@ impl AuditLogSink {
     }
 }
 
-impl AuditSink for AuditLogSink {
-    fn emit_security_failure(&self, reason: &str, peer_principal: Option<&str>) {
+impl AuditLogSink {
+    fn record(&self, actor: &str, description: String) {
         self.audit.append(AuditEvent {
             sequence: kiseki_common::ids::SequenceNumber(0),
             timestamp: kiseki_common::time::DeltaTimestamp {
@@ -40,9 +40,28 @@ impl AuditSink for AuditLogSink {
             },
             event_type: AuditEventType::AuthFailure,
             tenant_id: None,
-            actor: peer_principal.unwrap_or("unidentified").to_owned(),
-            description: format!("native data path refused at the SAN interceptor: {reason}"),
+            actor: actor.to_owned(),
+            description,
         });
+    }
+}
+
+impl AuditSink for AuditLogSink {
+    fn emit_security_failure(&self, reason: &str, peer_principal: Option<&str>) {
+        self.record(
+            peer_principal.unwrap_or("unidentified"),
+            format!("native data path refused at the SAN interceptor: {reason}"),
+        );
+    }
+
+    /// The actor stays `unidentified`, as on the gRPC path. The listener
+    /// and the peer address go in the description: an address is not a
+    /// principal.
+    fn emit_security_failure_at(&self, reason: &str, listener: &str, peer_addr: &str) {
+        self.record(
+            "unidentified",
+            format!("native {listener} listener refused peer {peer_addr}: {reason}"),
+        );
     }
 }
 
@@ -68,5 +87,26 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].actor, "unidentified");
         assert!(events[0].description.ends_with("CLIENT_CERT_MISSING"));
+    }
+
+    /// A framed-listener refusal records the same actor as the gRPC path,
+    /// with the listener and the peer address in the description only.
+    #[test]
+    fn a_framed_refusal_keeps_the_address_out_of_the_actor() {
+        let log = Arc::new(AuditLog::new());
+        let sink = AuditLogSink::new(Arc::clone(&log) as Arc<dyn AuditOps + Send + Sync>, 3);
+        sink.emit_security_failure_at("NOT_A_TENANT_IDENTITY", "tcp-framed", "10.0.0.9");
+        let events = log.query(&AuditQuery {
+            tenant_id: None,
+            from: kiseki_common::ids::SequenceNumber(0),
+            limit: 10,
+            event_type: Some(AuditEventType::AuthFailure),
+        });
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].actor, "unidentified");
+        assert_eq!(
+            events[0].description,
+            "native tcp-framed listener refused peer 10.0.0.9: NOT_A_TENANT_IDENTITY"
+        );
     }
 }

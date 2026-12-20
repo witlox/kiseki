@@ -44,6 +44,16 @@ pub trait AuditSink: Send + Sync {
     /// `MULTIPLE_TENANT_SANS`); `peer_principal` is whatever we could
     /// extract before rejecting (best-effort, may be `None`).
     fn emit_security_failure(&self, reason: &str, peer_principal: Option<&str>);
+
+    /// As [`Self::emit_security_failure`] with no principal, for a refusal
+    /// whose only known facts are the `listener` and the peer's network
+    /// address. The address is not a principal, so a sink must not record it
+    /// as the actor (#473 review: the framed listener wrote a bare IP where
+    /// the gRPC path writes `unidentified`).
+    fn emit_security_failure_at(&self, reason: &str, listener: &str, peer_addr: &str) {
+        let _ = (listener, peer_addr);
+        self.emit_security_failure(reason, None);
+    }
 }
 
 /// No-op sink. Useful when wiring up tests / non-production binaries
@@ -86,7 +96,8 @@ pub enum InterceptError {
 impl InterceptError {
     /// Stable, audit-log-friendly tag. Renaming a variant is a
     /// breaking change for SOC dashboards keyed off this string.
-    fn reason_tag(&self) -> &'static str {
+    #[must_use]
+    pub fn reason_tag(&self) -> &'static str {
         match self {
             Self::TlsInfoMissing => "TLS_INFO_MISSING",
             Self::ClientCertMissing => "CLIENT_CERT_MISSING",
