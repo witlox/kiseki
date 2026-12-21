@@ -11862,3 +11862,112 @@ check passed.
       `-rate-exhaustion-retried`. Regenerated on moved lines:
       `D38b-S3d-rate-limit`, `-tenant-byte-order`, `-tenant-len`,
       `F3-forwarder-sends-incarnation`, `F3-handler-refuses-unset`.
+- **D29a 2d-3b built (2026-12-21, branch `parity/audit-2d3b`, stacked on
+  2d-3a):** background records go to one ordered committer per node.
+  - **Lemma:** I-A1. No kernel or bridge moved.
+  - **The committer:** `ReplicatedAudit::append` queues the record on an
+    unbounded channel (D40 is owed). One task drains the queue, committing
+    each record with `commit_until_committed`.
+    - **Order:** call order is kept (2d-1 F8).
+    - **Never dropped while the process runs:** an outage longer than the
+      immediate class's deadline is outlasted (2d-1 F3, D32b).
+    - **Depth:** `pending()` reports accepted, unresolved records. The
+      metric that exports it is wired in 2d-3c.
+    - **Shutdown:** when the task ends with records unresolved, their
+      count is logged as lost. This log is not tested.
+    - **Committer stopped:** if `append` finds the committer gone, it logs
+      the record as not committed.
+  - **A refused record:** a record refused for its content (refused before
+    any key, 2d-3a) is replaced by a substitute that keeps its type and
+    tenant. The substitute's actor is truncated on a character boundary,
+    and its description is "a record was not committed: <reason>". The
+    2d-3a review's F2 substitute is done.
+  - **A node-class refusal** (`PERMISSION_DENIED`, `UNAUTHENTICATED`,
+    `FAILED_PRECONDITION`) blocks the queue, which is correct: every record
+    would be refused. (A leader's content refusal is not node-class; see
+    the review's F1 below.) The head record logs
+    once per attempt timeout, not once per record, and `pending()` grows.
+    The gauge is 2d-3c.
+  - **No runtime:** `ReplicatedAudit::new` returns an error outside a
+    tokio runtime instead of panicking (2d-1 F8).
+  - **Throughput:** commits are sequential, one Raft round trip per
+    background record. This is not measured. Immediate records do not
+    queue behind them.
+  - **Tests, failing first:**
+    - `background_records_commit_in_call_order`: the first key's append
+      is slow. A first version without the slow key let the unordered
+      mutant survive.
+    - `a_background_record_outlasts_the_deadline`;
+    - `a_refused_background_record_leaves_a_substitute`;
+    - `outside_a_runtime_it_is_an_error`.
+  - **Mutants, all killed:** `2d3b-ordered` (one task per record, the old
+    behaviour), `2d3b-no-deadline`, `2d3b-substitute`,
+    `2d3b-substitute-keeps-type`, `2d3b-substitute-truncates`,
+    `2d3b-no-runtime-is-error`.
+  - **Adversary review of 2d-3b: merge with follow-ups.** No loss or
+    double commit while the process runs. The substitute is never
+    committed for a record that was applied. No self-deadlock: a refused
+    original holds no key, and the committer holds at most one.
+    - **F1, medium, fixed by architect default (2026-12-21):** a leader's
+      `INVALID_ARGUMENT` is about one record, not the node. A version skew
+      can produce one, for example an event type the leader does not know.
+      Retried forever, it blocked every later background record. After
+      32,768 further keys, the head's held key would also fail every
+      immediate record on the node.
+      - **Decision:** with no deadline, a leader's `INVALID_ARGUMENT` now
+        ends the retry as `Refused`, and the committer commits a substitute.
+        The handler returns it only from step 5, before its append.
+        - An earlier attempt with the same key may have reached a
+          different leader that accepted it. So this substitute says the
+          record "may not have been committed".
+        - The forwarder's own pre-check now has its own variant,
+          `ForwardFailure::Invalid`. It is refused before any key, so its
+          substitute says the record "was not committed".
+        - Node-class codes keep blocking.
+      - No two Confirmed invariants conflict here: D32b forbids dropping,
+        and the hedged substitute drops nothing silently.
+    - **F2, medium, design, added to D40:** a flood's cost is commit lag,
+      not only memory.
+      - **Measured (single node, local path):** 20,000 appends drained in
+        18.1 s, the 2,000 burst and then exactly the 1,000/s D32b local
+        rate.
+      - A sustained flood above 1,000/s of native auth failures delays
+        every later background record from the node, admin and lifecycle
+        records included, by backlog/1000 seconds after the flood ends: a
+        1-hour flood at 10k/s leaves about 9 h of lag. The backlog is lost
+        on restart.
+      - Immediate records did not queue behind it: 6 of 6 committed in
+        0.5–1.2 ms with 15,533 pending.
+      - D40's recommendation, coalescing at the emitter, addresses this.
+    - **F3, fixed:** three surviving mutants are now killed.
+      - The substitute committed with a deadline:
+        `a_substitute_outlasts_the_deadline`.
+      - `fetch_sub` before the commit, so `pending` missed the head:
+        `pending_counts_the_record_in_flight`.
+      - The send-failure path not uncounting:
+        `with_the_committer_stopped_an_append_is_not_pending`.
+      - Still untested: the substitute-failed log branch, and the
+        sequence-exhausted arm.
+    - **F4, fixed:** `Draining::drop` now closes the receiver before
+      counting, so an append racing shutdown fails visibly (logged) instead
+      of landing in a buffer about to be dropped. Not tested.
+    - **F5, acknowledged:** dropping `ReplicatedAudit` does not stop a
+      committer whose head is stuck. It holds the forwarder and store until
+      runtime shutdown, which cancels it cleanly. In production the adapter
+      lives as long as the runtime.
+    - **F6, fixed:** `pending` is "accepted and not yet resolved, the one
+      being committed included". A record given up and logged is
+      resolved.
+    - **Tests added:** `a_leaders_content_refusal_leaves_a_hedged_substitute`
+      (the next record is not blocked);
+      `without_a_deadline_a_content_refusal_ends_the_retry` (forwarder);
+      and the three above.
+    - **Mutants, all killed:** `2d3b-content-refusal-ends-retry`,
+      `-substitute-hedged`, `-substitute-no-deadline`,
+      `-pending-counts-head`, `-send-failure-uncounted`. Regenerated on
+      moved code:
+      - `2d1-background-committed`: now "never queued", since the old
+        spawn line is gone;
+      - `2d3a-forwarder-prechecks`, `2d3a-refusal-retried-without-deadline`;
+      - `2d3b-no-deadline`, `-substitute`, `-substitute-keeps-type`,
+        `-substitute-truncates`.

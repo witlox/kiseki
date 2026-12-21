@@ -1098,8 +1098,13 @@ const KEY_WINDOW: u64 = kiseki_audit::raft::state_machine::ORIGIN_WINDOW as u64;
 pub enum ForwardFailure {
     /// No commit within the deadline; the last reason.
     Unavailable(String),
-    /// A leader refused the event outright; retrying cannot help.
+    /// A leader refused the event outright; retrying cannot help. An
+    /// earlier attempt with the same key may still have been applied by
+    /// another leader.
     Refused(String),
+    /// The forwarder's own content check refused the event before any key
+    /// was issued: nothing was applied (2d-3a review F2).
+    Invalid(String),
 }
 
 impl From<ForwardFailure> for kiseki_audit::error::AuditError {
@@ -1264,7 +1269,7 @@ impl AuditForwarder {
         // here, before any key: nothing was applied, so the caller may
         // record a substitute (2d-3a review F2).
         parse_forwarded(&request, self.origin.raft_id)
-            .map_err(|why| ForwardFailure::Refused(format!("invalid record: {why}")))?;
+            .map_err(|why| ForwardFailure::Invalid(format!("invalid record: {why}")))?;
         // One key per event, the same on every attempt: a retry of an
         // applied event is a duplicate, never a second record. Wait while
         // the key window is full.
@@ -1345,7 +1350,12 @@ impl AuditForwarder {
                                 status.code(),
                                 status.message()
                             );
-                            if deadline.is_some() {
+                            // A content refusal is about this record, not
+                            // this node: with no deadline it ends the retry
+                            // too, or it would block every later record
+                            // (2d-3b review F1). Node-class refusals keep
+                            // retrying: every record would be refused.
+                            if deadline.is_some() || status.code() == tonic::Code::InvalidArgument {
                                 return Err(ForwardFailure::Refused(why));
                             }
                             tracing::error!(
@@ -1543,6 +1553,22 @@ mod forwarder_tests {
                 && r.origin_incarnation == calls[0].1.origin_incarnation));
     }
 
+    /// With no deadline a leader's content refusal ends the retry: it is
+    /// about this record, and retrying it would block every later one
+    /// (2d-3b review F1).
+    #[tokio::test]
+    async fn without_a_deadline_a_content_refusal_ends_the_retry() {
+        let (_, transport, f, _) = forwarder(
+            ScriptedSink::new(&[Some(1)]),
+            ScriptedTransport::new(&[Err(Code::InvalidArgument), Ok(true)]),
+        );
+        assert!(matches!(
+            f.commit_until_committed(&event()).await,
+            Err(ForwardFailure::Refused(_))
+        ));
+        assert_eq!(transport.calls.lock().unwrap().len(), 1);
+    }
+
     /// With no deadline a refusal is retried after one attempt timeout, not
     /// at the backoff (review F4, M2).
     #[tokio::test]
@@ -1628,7 +1654,7 @@ mod forwarder_tests {
         let before = seq.peek();
         for r in [f.commit(&ev).await, f.commit_until_committed(&ev).await] {
             match r {
-                Err(ForwardFailure::Refused(why)) => assert!(why.contains("description"), "{why}"),
+                Err(ForwardFailure::Invalid(why)) => assert!(why.contains("description"), "{why}"),
                 other => panic!("expected a refusal, got {other:?}"),
             }
         }

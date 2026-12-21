@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/replicated_audit.rs b/crates/kiseki-server/src/replicated_audit.rs
+--- a/crates/kiseki-server/src/replicated_audit.rs
++++ b/crates/kiseki-server/src/replicated_audit.rs
+@@ -116,7 +116,7 @@
+     let (what, why) = match forwarder.commit_until_committed(event).await {
+         Ok(_) => return,
+         Err(ForwardFailure::Invalid(why)) => ("was not committed", why),
+-        Err(ForwardFailure::Refused(why)) => ("may not have been committed", why),
++        Err(ForwardFailure::Refused(why)) => ("was not committed", why), // MUTANT
+         Err(e) => {
+             tracing::error!(
+                 error = ?e,

@@ -5,10 +5,18 @@
 //! leads. Reads serve this replica's applied state, which may trail the
 //! leader; they are admin queries, not a commit path.
 //!
+//! Background records (`append`) go to one ordered committer per node
+//! (2d-3b): a queue drained by a single task that commits each record with
+//! no deadline, so call order is kept and nothing is dropped while the
+//! process runs (D32b). A record refused for its content is replaced by a
+//! visible substitute. Records still queued at shutdown are lost, and
+//! their count is logged. The queue is unbounded (owed owner question D40).
+//!
 //! The adapter changes nothing in the event. The group's `append_from`
 //! stamps a zero timestamp (ADR-057 §4) and records the origin from the
 //! command, never from the event (D32c), on both paths.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use kiseki_audit::error::AuditError;
@@ -16,44 +24,169 @@ use kiseki_audit::raft::OpenRaftAuditStore;
 use kiseki_audit::{AuditEvent, AuditOps, AuditQuery};
 use kiseki_common::ids::{OrgId, SequenceNumber};
 
-use crate::audit_forward::AuditForwarder;
+use crate::audit_forward::{
+    AuditForwarder, ForwardFailure, MAX_ACTOR_BYTES, MAX_DESCRIPTION_BYTES,
+};
 
 /// `AuditOps` over the replicated audit group.
 #[allow(dead_code)] // First production caller: step 2d-3 (runtime wiring).
 pub struct ReplicatedAudit {
     store: Arc<OpenRaftAuditStore>,
     forwarder: Arc<AuditForwarder>,
-    runtime: tokio::runtime::Handle,
+    queue: tokio::sync::mpsc::UnboundedSender<AuditEvent>,
+    /// Background records accepted and not yet resolved (committed, or
+    /// given up and logged).
+    pending: Arc<AtomicUsize>,
 }
 
 #[allow(dead_code)] // First production caller: step 2d-3 (runtime wiring).
 impl ReplicatedAudit {
-    /// Reads from `store`; writes through `forwarder`. Must be called
-    /// inside a tokio runtime, which `append` spawns onto.
-    #[must_use]
-    pub fn new(store: Arc<OpenRaftAuditStore>, forwarder: Arc<AuditForwarder>) -> Self {
-        Self {
+    /// Reads from `store`; writes through `forwarder`. Starts the
+    /// background committer on the current tokio runtime.
+    ///
+    /// # Errors
+    /// Called outside a tokio runtime (2d-1 review F8: it panicked).
+    pub fn new(
+        store: Arc<OpenRaftAuditStore>,
+        forwarder: Arc<AuditForwarder>,
+    ) -> Result<Self, String> {
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|_| "the replicated audit log needs a tokio runtime".to_owned())?;
+        let (queue, rx) = tokio::sync::mpsc::unbounded_channel();
+        let pending = Arc::new(AtomicUsize::new(0));
+        runtime.spawn(committer(
+            Arc::clone(&forwarder),
+            Draining {
+                rx,
+                pending: Arc::clone(&pending),
+            },
+        ));
+        Ok(Self {
             store,
             forwarder,
-            runtime: tokio::runtime::Handle::current(),
+            queue,
+            pending,
+        })
+    }
+
+    /// Background records accepted and not yet resolved, the one being
+    /// committed included.
+    #[must_use]
+    pub fn pending(&self) -> usize {
+        self.pending.load(Ordering::Relaxed)
+    }
+}
+
+/// The committer's queue. If the task ends with records unresolved (the
+/// runtime shutting down), their count is logged: they are lost.
+struct Draining {
+    rx: tokio::sync::mpsc::UnboundedReceiver<AuditEvent>,
+    pending: Arc<AtomicUsize>,
+}
+
+impl Drop for Draining {
+    fn drop(&mut self) {
+        // Close first, so an append racing shutdown fails visibly instead
+        // of landing in a buffer about to be dropped (2d-3b review F4).
+        self.rx.close();
+        let lost = self.pending.load(Ordering::Relaxed);
+        if lost > 0 {
+            tracing::error!(
+                lost,
+                "audit: background records were not committed before shutdown"
+            );
         }
     }
 }
 
+/// Commit queued records one at a time, in order.
+async fn committer(forwarder: Arc<AuditForwarder>, mut queue: Draining) {
+    while let Some(event) = queue.rx.recv().await {
+        commit_background(&forwarder, &event).await;
+        queue.pending.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Commit one background record with no deadline. A record refused for its
+/// content is replaced by a substitute that says so (2d-3a review F2):
+/// "was not committed" when the forwarder's own check refused it before
+/// any key, "may not have been committed" when a leader refused it, since
+/// an earlier attempt may have reached another leader (2d-3b review F1).
+async fn commit_background(forwarder: &AuditForwarder, event: &AuditEvent) {
+    let (what, why) = match forwarder.commit_until_committed(event).await {
+        Ok(_) => return,
+        Err(ForwardFailure::Invalid(why)) => ("was not committed", why),
+        Err(ForwardFailure::Refused(why)) => ("may not have been committed", why),
+        Err(e) => {
+            tracing::error!(
+                error = ?e,
+                event_type = ?event.event_type,
+                "audit: a background record was not committed",
+            );
+            return;
+        }
+    };
+    tracing::error!(
+        reason = %why,
+        event_type = ?event.event_type,
+        "audit: a background record was refused; committing a substitute",
+    );
+    if let Err(e) = forwarder
+        .commit_until_committed(&substitute_for(event, what, &why))
+        .await
+    {
+        tracing::error!(error = ?e, "audit: the substitute record was not committed");
+    }
+}
+
+/// A record that says `event` was not committed, and why. It keeps the
+/// event's type and tenant, so the same filters find it.
+fn substitute_for(event: &AuditEvent, what: &str, why: &str) -> AuditEvent {
+    use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
+    AuditEvent {
+        sequence: SequenceNumber(0),
+        // Zero: the group stamps it (ADR-057 §4).
+        timestamp: DeltaTimestamp {
+            hlc: HybridLogicalClock {
+                physical_ms: 0,
+                logical: 0,
+                node_id: kiseki_common::ids::NodeId(0),
+            },
+            wall: WallTime {
+                millis_since_epoch: 0,
+                timezone: "UTC".into(),
+            },
+            quality: ClockQuality::Ntp,
+        },
+        event_type: event.event_type.clone(),
+        tenant_id: event.tenant_id,
+        actor: truncated(&event.actor, MAX_ACTOR_BYTES),
+        description: truncated(&format!("a record {what}: {why}"), MAX_DESCRIPTION_BYTES),
+        origin_node: None,
+    }
+}
+
+/// `s` cut to at most `max` bytes, on a character boundary.
+fn truncated(s: &str, max: usize) -> String {
+    let mut end = s.len().min(max);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
 impl AuditOps for ReplicatedAudit {
-    /// The non-immediate class: committed in the background. A failure
-    /// cannot be reported to the caller, so it is logged.
+    /// The non-immediate class: queued for the ordered committer. A
+    /// failure cannot be reported to the caller, so it is logged.
     fn append(&self, event: AuditEvent) {
-        let forwarder = Arc::clone(&self.forwarder);
-        self.runtime.spawn(async move {
-            if let Err(e) = forwarder.commit(&event).await {
-                tracing::error!(
-                    error = ?e,
-                    event_type = ?event.event_type,
-                    "audit: a background record was not committed",
-                );
-            }
-        });
+        self.pending.fetch_add(1, Ordering::Relaxed);
+        if let Err(lost) = self.queue.send(event) {
+            self.pending.fetch_sub(1, Ordering::Relaxed);
+            tracing::error!(
+                event_type = ?lost.0.event_type,
+                "audit: the background committer has stopped; a record was not committed",
+            );
+        }
     }
 
     fn query(&self, q: &AuditQuery) -> Vec<AuditEvent> {
@@ -196,7 +329,10 @@ mod tests {
             Arc::new(kiseki_audit::origin::OriginSequence::new()),
             ForwardTiming::default(),
         ));
-        (store.clone(), ReplicatedAudit::new(store, forwarder))
+        (
+            store.clone(),
+            ReplicatedAudit::new(store, forwarder).unwrap(),
+        )
     }
 
     /// An emitter's event: zero timestamp, a stray origin, a tenant.
@@ -271,6 +407,296 @@ mod tests {
         assert_eq!(audit.total_events(), 1);
     }
 
+    async fn wait_for(store: &OpenRaftAuditStore, n: usize) {
+        let started = std::time::Instant::now();
+        while store.total_events() < n {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "never committed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// `store`, but the first key's append is slow: an unordered committer
+    /// would let later records commit first.
+    struct SlowFirst(Arc<OpenRaftAuditStore>);
+
+    #[async_trait::async_trait]
+    impl AuditForwardSink for SlowFirst {
+        async fn current_leader(&self) -> Option<u64> {
+            self.0.current_leader().await
+        }
+        fn voters(&self) -> Vec<(u64, String)> {
+            Vec::new()
+        }
+        async fn append_from(
+            &self,
+            o: ForwardOrigin,
+            i: u64,
+            q: u64,
+            e: AuditEvent,
+        ) -> Result<crate::audit_forward::Appended, SinkError> {
+            if q == 1 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            AuditForwardSink::append_from(&*self.0, o, i, q, e).await
+        }
+    }
+
+    /// 2d-3b: background records commit in call order (2d-1 review F8),
+    /// even when an earlier one is slow.
+    #[tokio::test]
+    async fn background_records_commit_in_call_order() {
+        let (store, _) = single_node().await;
+        let forwarder = Arc::new(AuditForwarder::new(
+            Arc::new(SlowFirst(store.clone())),
+            Arc::new(NoTransport),
+            origin(),
+            Arc::new(kiseki_audit::origin::OriginSequence::new()),
+            ForwardTiming::default(),
+        ));
+        let audit = ReplicatedAudit::new(store.clone(), forwarder).unwrap();
+        let actors: Vec<String> = (0..5).map(|i| format!("a{i}")).collect();
+        for a in &actors {
+            audit.append(emitted(a));
+        }
+        wait_for(&store, actors.len()).await;
+        let q = AuditQuery {
+            tenant_id: Some(OrgId(uuid::Uuid::from_u128(7))),
+            from: SequenceNumber(0),
+            limit: 100,
+            event_type: None,
+        };
+        let got: Vec<String> = audit.query(&q).into_iter().map(|e| e.actor).collect();
+        assert_eq!(got, actors);
+        assert_eq!(audit.pending(), 0);
+    }
+
+    /// A group with no leader until `until`, then `store`.
+    struct LeaderlessUntil(std::time::Instant, Arc<OpenRaftAuditStore>);
+
+    #[async_trait::async_trait]
+    impl AuditForwardSink for LeaderlessUntil {
+        async fn current_leader(&self) -> Option<u64> {
+            if std::time::Instant::now() < self.0 {
+                None
+            } else {
+                self.1.current_leader().await
+            }
+        }
+        fn voters(&self) -> Vec<(u64, String)> {
+            Vec::new()
+        }
+        async fn append_from(
+            &self,
+            o: ForwardOrigin,
+            i: u64,
+            q: u64,
+            e: AuditEvent,
+        ) -> Result<crate::audit_forward::Appended, SinkError> {
+            AuditForwardSink::append_from(&*self.1, o, i, q, e).await
+        }
+    }
+
+    /// 2d-3b: a background record outlasts an outage longer than the
+    /// immediate class's deadline; it is never given up (2d-1 review F3).
+    #[tokio::test]
+    async fn a_background_record_outlasts_the_deadline() {
+        let (store, _) = single_node().await;
+        let t = timing();
+        let forwarder = Arc::new(AuditForwarder::new(
+            Arc::new(LeaderlessUntil(
+                std::time::Instant::now() + t.deadline * 2,
+                store.clone(),
+            )),
+            Arc::new(NoTransport),
+            origin(),
+            Arc::new(kiseki_audit::origin::OriginSequence::new()),
+            t,
+        ));
+        let audit = ReplicatedAudit::new(store.clone(), forwarder).unwrap();
+        audit.append(emitted("patient"));
+        wait_for(&store, 1).await;
+        assert_eq!(store.total_events(), 1);
+    }
+
+    /// 2d-3b: a record refused for its content is replaced by a visible
+    /// substitute with its type and tenant (2d-3a review F2).
+    #[tokio::test]
+    async fn a_refused_background_record_leaves_a_substitute() {
+        let (store, audit) = single_node().await;
+        let mut ev = emitted(&"é".repeat(MAX_ACTOR_BYTES)); // 2 bytes each: too long
+        ev.event_type = AuditEventType::DataDelete;
+        audit.append(ev);
+        wait_for(&store, 1).await;
+        let got = audit.tenant_export(OrgId(uuid::Uuid::from_u128(7)));
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].event_type, AuditEventType::DataDelete);
+        assert!(
+            got[0].description.contains("not committed"),
+            "{}",
+            got[0].description
+        );
+        assert!(
+            got[0].description.contains("actor too long"),
+            "{}",
+            got[0].description
+        );
+        assert!(got[0].actor.len() <= MAX_ACTOR_BYTES && got[0].actor.starts_with('é'));
+    }
+
+    /// Refuses every forward for its content, as a leader of another
+    /// version might.
+    struct RefusesContent;
+
+    #[async_trait::async_trait]
+    impl ForwardTransport for RefusesContent {
+        async fn forward(
+            &self,
+            _: u64,
+            _: kiseki_proto::v1::ForwardAuditEventRequest,
+            _: Duration,
+        ) -> Result<kiseki_proto::v1::ForwardAuditEventResponse, tonic::Status> {
+            Err(tonic::Status::invalid_argument("unknown event type"))
+        }
+    }
+
+    /// Node 2 leads for the first lookup, then `store` (node 1).
+    struct RemoteThenLocal(std::sync::atomic::AtomicBool, Arc<OpenRaftAuditStore>);
+
+    #[async_trait::async_trait]
+    impl AuditForwardSink for RemoteThenLocal {
+        async fn current_leader(&self) -> Option<u64> {
+            if self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                self.1.current_leader().await
+            } else {
+                Some(2)
+            }
+        }
+        fn voters(&self) -> Vec<(u64, String)> {
+            Vec::new()
+        }
+        async fn append_from(
+            &self,
+            o: ForwardOrigin,
+            i: u64,
+            q: u64,
+            e: AuditEvent,
+        ) -> Result<crate::audit_forward::Appended, SinkError> {
+            AuditForwardSink::append_from(&*self.1, o, i, q, e).await
+        }
+    }
+
+    /// 2d-3b review F1: a leader's content refusal ends the record's retry
+    /// and leaves a substitute that says it may not have been committed,
+    /// instead of blocking every later record.
+    #[tokio::test]
+    async fn a_leaders_content_refusal_leaves_a_hedged_substitute() {
+        let (store, _) = single_node().await;
+        let forwarder = Arc::new(AuditForwarder::new(
+            Arc::new(RemoteThenLocal(
+                std::sync::atomic::AtomicBool::new(false),
+                store.clone(),
+            )),
+            Arc::new(RefusesContent),
+            origin(),
+            Arc::new(kiseki_audit::origin::OriginSequence::new()),
+            ForwardTiming::default(),
+        ));
+        let audit = ReplicatedAudit::new(store.clone(), forwarder).unwrap();
+        audit.append(emitted("skewed"));
+        audit.append(emitted("next"));
+        wait_for(&store, 2).await;
+        let got = audit.tenant_export(OrgId(uuid::Uuid::from_u128(7)));
+        assert!(
+            got[0].description.contains("may not have been committed")
+                && got[0].description.contains("unknown event type"),
+            "{}",
+            got[0].description
+        );
+        assert_eq!(got[1].actor, "next", "the next record was not blocked");
+    }
+
+    /// 2d-3b review F3 (M-c): the substitute is committed with no deadline
+    /// too, through an outage longer than the immediate class's.
+    #[tokio::test]
+    async fn a_substitute_outlasts_the_deadline() {
+        let (store, _) = single_node().await;
+        let t = timing();
+        let forwarder = Arc::new(AuditForwarder::new(
+            Arc::new(LeaderlessUntil(
+                std::time::Instant::now() + t.deadline * 2,
+                store.clone(),
+            )),
+            Arc::new(NoTransport),
+            origin(),
+            Arc::new(kiseki_audit::origin::OriginSequence::new()),
+            t,
+        ));
+        let audit = ReplicatedAudit::new(store.clone(), forwarder).unwrap();
+        audit.append(emitted(&"x".repeat(MAX_ACTOR_BYTES + 1)));
+        wait_for(&store, 1).await;
+        assert_eq!(store.total_events(), 1);
+    }
+
+    /// 2d-3b review F3 (M-a): `pending` counts the record being committed.
+    #[tokio::test]
+    async fn pending_counts_the_record_in_flight() {
+        let (store, _) = single_node().await;
+        let forwarder = Arc::new(AuditForwarder::new(
+            Arc::new(Leaderless),
+            Arc::new(NoTransport),
+            origin(),
+            Arc::new(kiseki_audit::origin::OriginSequence::new()),
+            timing(),
+        ));
+        let audit = ReplicatedAudit::new(store, forwarder).unwrap();
+        audit.append(emitted("stuck"));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(audit.pending(), 1);
+    }
+
+    /// 2d-3b review F3 (M-b): with the committer stopped, an append is
+    /// refused and not counted as pending.
+    #[test]
+    fn with_the_committer_stopped_an_append_is_not_pending() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let audit = rt.block_on(async {
+            let (store, _) = single_node().await;
+            let f = Arc::new(AuditForwarder::new(
+                Arc::new(Leaderless),
+                Arc::new(NoTransport),
+                origin(),
+                Arc::new(kiseki_audit::origin::OriginSequence::new()),
+                timing(),
+            ));
+            ReplicatedAudit::new(store, f).unwrap()
+        });
+        drop(rt); // the committer task ends with its runtime
+        audit.append(emitted("late"));
+        assert_eq!(audit.pending(), 0);
+    }
+
+    /// 2d-1 review F8: outside a runtime the adapter is an error, not a
+    /// panic.
+    #[test]
+    fn outside_a_runtime_it_is_an_error() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (store, forwarder) = rt.block_on(async {
+            let (store, _) = single_node().await;
+            let f = Arc::new(AuditForwarder::new(
+                Arc::new(Leaderless),
+                Arc::new(NoTransport),
+                origin(),
+                Arc::new(kiseki_audit::origin::OriginSequence::new()),
+                timing(),
+            ));
+            (store, f)
+        });
+        assert!(ReplicatedAudit::new(store, forwarder).is_err());
+    }
+
     /// A duplicate is a commit an earlier attempt made, so the effect may
     /// proceed (2d-1 review F9).
     #[tokio::test]
@@ -283,7 +709,7 @@ mod tests {
             Arc::new(kiseki_audit::origin::OriginSequence::new()),
             timing(),
         ));
-        let audit = ReplicatedAudit::new(store, forwarder);
+        let audit = ReplicatedAudit::new(store, forwarder).unwrap();
         assert!(audit.append_committed(emitted("again")).await.is_ok());
     }
 
@@ -299,7 +725,7 @@ mod tests {
             Arc::new(kiseki_audit::origin::OriginSequence::new()),
             timing(),
         ));
-        let audit = ReplicatedAudit::new(store, forwarder);
+        let audit = ReplicatedAudit::new(store, forwarder).unwrap();
         let started = std::time::Instant::now();
         assert!(matches!(
             audit.append_committed(emitted("refused")).await,

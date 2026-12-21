@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/replicated_audit.rs b/crates/kiseki-server/src/replicated_audit.rs
+--- a/crates/kiseki-server/src/replicated_audit.rs
++++ b/crates/kiseki-server/src/replicated_audit.rs
+@@ -180,8 +180,7 @@
+     /// failure cannot be reported to the caller, so it is logged.
+     fn append(&self, event: AuditEvent) {
+         self.pending.fetch_add(1, Ordering::Relaxed);
+-        if let Err(lost) = self.queue.send(event) {
+-            self.pending.fetch_sub(1, Ordering::Relaxed);
++        if let Err(lost) = self.queue.send(event) { // MUTANT: no fetch_sub
+             tracing::error!(
+                 event_type = ?lost.0.event_type,
+                 "audit: the background committer has stopped; a record was not committed",

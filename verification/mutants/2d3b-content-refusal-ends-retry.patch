@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -1355,7 +1355,7 @@
+                             // too, or it would block every later record
+                             // (2d-3b review F1). Node-class refusals keep
+                             // retrying: every record would be refused.
+-                            if deadline.is_some() || status.code() == tonic::Code::InvalidArgument {
++                            if deadline.is_some() { // MUTANT
+                                 return Err(ForwardFailure::Refused(why));
+                             }
+                             tracing::error!(

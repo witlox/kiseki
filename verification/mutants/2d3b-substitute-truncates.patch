@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/replicated_audit.rs b/crates/kiseki-server/src/replicated_audit.rs
+--- a/crates/kiseki-server/src/replicated_audit.rs
++++ b/crates/kiseki-server/src/replicated_audit.rs
+@@ -160,7 +160,7 @@
+         },
+         event_type: event.event_type.clone(),
+         tenant_id: event.tenant_id,
+-        actor: truncated(&event.actor, MAX_ACTOR_BYTES),
++        actor: event.actor.clone(), // MUTANT
+         description: truncated(&format!("a record {what}: {why}"), MAX_DESCRIPTION_BYTES),
+         origin_node: None,
+     }

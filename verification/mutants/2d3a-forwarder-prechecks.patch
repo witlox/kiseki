@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
 --- a/crates/kiseki-server/src/audit_forward.rs
 +++ b/crates/kiseki-server/src/audit_forward.rs
-@@ -1263,8 +1263,7 @@
+@@ -1268,8 +1268,7 @@
          // A record the handler would refuse for its content is refused
          // here, before any key: nothing was applied, so the caller may
          // record a substitute (2d-3a review F2).
 -        parse_forwarded(&request, self.origin.raft_id)
--            .map_err(|why| ForwardFailure::Refused(format!("invalid record: {why}")))?;
+-            .map_err(|why| ForwardFailure::Invalid(format!("invalid record: {why}")))?;
 +        // MUTANT: no pre-check
          // One key per event, the same on every attempt: a retry of an
          // applied event is a duplicate, never a second record. Wait while
