@@ -11420,7 +11420,9 @@ check passed.
     - It drives three writes: a follower's `AuditForwarder`, the leader's
       own (local path), and a raw retry of one key over the wire.
     - It requires all three replicas to converge on exactly three records,
-      each credited to the authenticated origin's address and HLC node id.
+      each credited to its origin's address and HLC node id. The two
+      forwarded records' origin is the authenticated certificate; the
+      leader-local record's is the forwarder's configured `ForwardOrigin`.
     - It passed five runs in a row, in 0.2–3.2 s.
   - **Defect found by the test, fixed:** the two paths stored different
     records for one event.
@@ -11429,13 +11431,42 @@ check passed.
       caller's node id. So the stored record depended on which node
       happened to lead.
     - `AuditForwarder::commit` now stamps the origin's Raft id before
-      either path. In production the two values normally agree, so this is
-      consistency, not a security fix: the local caller is the node itself.
+      either path. This is consistency, not a security fix: the local caller
+      is the node itself. It does change stored values: two production
+      emitters write `NodeId(0)` (`lease_event` in the native gateway,
+      `audit_event` in the key manager), and their records now carry the
+      node's Raft id. No production code reads an audit event's HLC node id
+      except the `Ord` tie-break.
   - **Mutants, both killed:**
     - `S3e-local-path-stamps-origin`;
     - `S3e-real-group-dedupe`: the state machine's duplicate check removed,
       killed by the 3-node test alone.
     - `F3-forwarder-sends-incarnation` was regenerated on the new lines.
+  - **Adversary review: merge with follow-ups.**
+    - **F1, fixed:** only the Linux 3-node test killed the stamp mutant;
+      the unit test's event already carried the origin's id. The
+      leader-local unit test now commits an event with `NodeId(0)`, and the
+      mutant dies under that test alone.
+    - **F2, fixed in part:** the Raft ports are reserved by bind-then-drop
+      and the listener handles were discarded, so a failed bind showed only
+      as a 30 s "no leader". The test now fails at once, naming the exited
+      listener. The reviewer saw 2 failures in a first batch of 48 runs, 16
+      at a time; 320 more concurrent runs passed. The cause is unconfirmed,
+      though a port race is likely. CI runs one copy.
+    - **F3, recorded:** node 1 initializes the group and led in 20 of 20
+      runs, so the test shows path independence only with voter 1 leading.
+      A leadership move before the follower's commit turns that write
+      local; it still matches, but witnesses no forwarding. The raw retry
+      always crosses mTLS, and a move before it panics loudly rather than
+      passing falsely.
+    - **F4, fixed:** two overstated record sentences (above).
+    - **F5, owed to 2d (analyst):** D32c's admin JSON documents `null` for
+      a local record. The forwarder's local path stores the node's own
+      fabric id, so once 2d routes every event through the forwarder no
+      record is `null`. Settle D32c against S3e F7(a) when 2d lands.
+    - **F6, information:** `S3e-real-group-dedupe` is the same edit as
+      `D29a-origin-dedupe`. It is kept as the witness that the 3-node test
+      kills it alone.
   - **Not done here:** 2d (mounting the handler and switching forwarding
     on in the runtime, with D39a's plaintext dev/test `declared_origin` and
     D39b's 3-node BDD), and `add_voter` addresses (S3a review F3).

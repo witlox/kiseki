@@ -1295,7 +1295,12 @@ mod forwarder_tests {
     async fn the_leader_appends_locally_with_its_own_origin() {
         let (sink, transport, f, seq) =
             forwarder(ScriptedSink::new(&[Some(3)]), ScriptedTransport::new(&[]));
-        assert_eq!(f.commit(&event()).await, Ok(Appended::Applied));
+        // A caller's node id that differs from the origin's (some emitters
+        // write NodeId(0)) is replaced, as the handler does for a forwarded
+        // record (S3e review F1: a portable kill for the stamp).
+        let mut ev = event();
+        ev.timestamp.hlc.node_id = NodeId(0);
+        assert_eq!(f.commit(&ev).await, Ok(Appended::Applied));
         assert!(transport.calls.lock().unwrap().is_empty());
         let appended = sink.appended.lock().unwrap();
         assert_eq!(appended.len(), 1);
@@ -1953,9 +1958,10 @@ mod transport_tests {
             peers.insert(i, format!("{}:{}", host(i), l.local_addr().unwrap().port()));
         }
         let mut stores = std::collections::BTreeMap::new();
+        let mut raft_servers = Vec::new();
         for i in 1..=3u64 {
             let store = Arc::new(OpenRaftAuditStore::new(i, &peers, None).await.unwrap());
-            drop(store.spawn_rpc_server(peers[&i].clone()));
+            raft_servers.push(store.spawn_rpc_server(peers[&i].clone()));
             stores.insert(i, store);
         }
         // gRPC, one server per node, each over mTLS with its own identity.
@@ -1997,6 +2003,13 @@ mod transport_tests {
                     break *l;
                 }
             }
+            // A Raft listener that failed to bind (its port was reserved by
+            // a bind-then-drop) ends its task: name that, not a timeout
+            // (S3e review F2).
+            assert!(
+                raft_servers.iter().all(|h| !h.is_finished()),
+                "a Raft listener exited, likely a port race"
+            );
             assert!(
                 started.elapsed() < Duration::from_secs(30),
                 "no leader: {views:?}"
