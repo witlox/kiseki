@@ -283,23 +283,16 @@ impl MemShardStore {
         let old_end = shard.info.range_end;
         shard.info.range_end = midpoint;
 
-        let mut new_deltas = Vec::new();
-        let mut old_deltas = Vec::new();
-        for delta in shard.deltas.drain(..) {
-            if delta.header.hashed_key >= midpoint {
-                new_deltas.push(delta);
-            } else {
-                old_deltas.push(delta);
-            }
-        }
-
-        shard.deltas = old_deltas;
-        shard.info.delta_count = shard.deltas.len() as u64;
-        shard.info.byte_size = shard
+        // I-L3: the upper half is copied, as the Raft path's
+        // `redistribute_upper_half` replays it; the source's committed log
+        // stays as it was (review of the I-L3 build, H2). Routing by the
+        // narrowed range decides which shard serves a key from here on.
+        let new_deltas: Vec<Delta> = shard
             .deltas
             .iter()
-            .map(|d| u64::from(d.header.payload_size) + 128)
-            .sum();
+            .filter(|d| d.header.hashed_key >= midpoint)
+            .cloned()
+            .collect();
 
         let tenant_id = shard.info.tenant_id;
         let config = shard.info.config.clone();
@@ -411,7 +404,9 @@ impl LogOps for MemShardStore {
             return Err(LogError::KeyOutOfRange(req.shard_id));
         }
 
-        let next_seq = SequenceNumber(shard.info.tip.0 + 1);
+        // I-L3: the single-node apply takes its sequence from the same
+        // proven kernel as the Raft apply (review of the I-L3 build, H2).
+        let next_seq = SequenceNumber(crate::shard_kernel::next_delta_sequence(shard.info.tip.0));
         #[allow(clippy::cast_possible_truncation)]
         let payload_size = req.payload.len() as u32;
 
@@ -1522,6 +1517,36 @@ mod tests {
              (moved: {moved:?})",
             next.0,
         );
+    }
+
+    /// I-L3 (review of the I-L3 build, H2): a split copies the upper half
+    /// to the new shard, as the Raft path's `redistribute_upper_half` does,
+    /// and leaves the source's committed log as it was. Draining it removed
+    /// committed deltas from the source shard's log.
+    #[tokio::test]
+    async fn a_split_keeps_the_source_shards_committed_log() {
+        let store = MemShardStore::new();
+        let shard_id = ShardId(uuid::Uuid::from_u128(0x5EC0_0021));
+        let new_shard_id = ShardId(uuid::Uuid::from_u128(0x5EC0_0022));
+        let tenant_id = OrgId(uuid::Uuid::from_u128(1));
+        let node_id = NodeId(1);
+        store.create_shard(shard_id, tenant_id, node_id, ShardConfig::default());
+        for key in [[0x80u8; 32], [0x10u8; 32], [0x90u8; 32]] {
+            store
+                .append_delta(append_req(shard_id, tenant_id, key))
+                .await
+                .expect("pre-split append");
+        }
+        let before = shard_sequences(&store, shard_id).await;
+        store
+            .split_shard(shard_id, new_shard_id, node_id)
+            .expect("default range is splittable");
+        assert_eq!(
+            shard_sequences(&store, shard_id).await,
+            before,
+            "I-L3: the split removed committed deltas from the source"
+        );
+        assert_eq!(shard_sequences(&store, new_shard_id).await, vec![1, 3]);
     }
 
     /// The contiguous counterpart: when the whole log moves to the upper

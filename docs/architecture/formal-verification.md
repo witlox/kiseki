@@ -1,6 +1,6 @@
 # Formal Verification (Lean 4)
 
-Kiseki uses [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`) and the **Lean 4** (`v4.35.0`) theorem prover at two layers: **24 Anneal units** prove per-function contracts of **162 production Rust functions** against their compiled MIR, **10 Lean 4 protocol modules** prove **81 replayed theorems** about abstract models of distributed protocols. The **mechanized theorem** (`verification/theorem/`, 36 modules) **derives all seven safety clauses**, (N) included, **from 45 lemma hypotheses** and proves them satisfiable and non-vacuous (**11 replayed theorems**, including a proof that ADR-003 Rev 1's key derivation falsifies (N)). (N) is proven symbolically. Progress (P) is stated and not proved. Its **60 replayed bridge theorems** connect all ten protocol modules to those lemmas. **155 of the 221 invariants** in `specs/invariants.md` are claimed by a gated row, and 182 are named by some `.lean` file.
+Kiseki uses [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`) and the **Lean 4** (`v4.35.0`) theorem prover at two layers: **25 Anneal units** prove per-function contracts of **165 production Rust functions** against their compiled MIR, **10 Lean 4 protocol modules** prove **81 replayed theorems** about abstract models of distributed protocols. The **mechanized theorem** (`verification/theorem/`, 36 modules) **derives all seven safety clauses**, (N) included, **from 45 lemma hypotheses** and proves them satisfiable and non-vacuous (**11 replayed theorems**, including a proof that ADR-003 Rev 1's key derivation falsifies (N)). (N) is proven symbolically. Progress (P) is stated and not proved. Its **60 replayed bridge theorems** connect all ten protocol modules to those lemmas. **155 of the 221 invariants** in `specs/invariants.md` are claimed by a gated row, and 182 are named by some `.lean` file.
 
 Where [ADR-037](../decisions/adr/037-test-infrastructure.md) (unit tests, property-based tests, Cucumber BDD scenarios, and multi-node fault injection) exercises runtime behavior across sampled executions, an Anneal proof covers **every** legal input and caller-memory layout of the function it targets — with **zero code duplication** (`0` `.rs` files in `verification/`). A protocol module covers every interleaving **of its model**, and nothing connects the model to the shipped code.
 
@@ -280,7 +280,7 @@ cargo anneal setup
 ### Verification commands
 
 ```bash
-# Full gate: zero-duplication check + 24 Anneal MIR units + Receipt v3 taint audit + 10 Lean 4 protocol modules + the theorem and its bridges
+# Full gate: zero-duplication check + 25 Anneal MIR units + Receipt v3 taint audit + 10 Lean 4 protocol modules + the theorem and its bridges
 make verify-lean
 
 # Protocol-only gate: compile the 10 protocol modules + aggregator and the 36 theorem modules, axiom audit, nanoda_bin replay of the 152 theorems

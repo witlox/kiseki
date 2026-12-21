@@ -13697,3 +13697,48 @@ Checks:
 - BDD `@lemma:I-C2b` 3-node scenario: 1/1 passed.
 
 I-C2b stays ENFORCED.
+
+#### I-L3 adversary review: the single-node path brought under the kernel (2026-12-21)
+
+The review's I-L3 verdict was "ENFORCED with amendments". H2 was a real
+violation on a production path, so it was fixed.
+
+**H2.** A node with no Raft peers runs `PersistentShardStore` over
+`MemShardStore` in production. That store's apply open-coded `tip + 1`.
+Worse, its split **drained** the upper half out of the source, which
+removed committed deltas from the source shard's log. The admin
+`SplitShard` RPC reaches it.
+- The apply now calls `next_delta_sequence`.
+- The split now copies the upper half, as the Raft path's
+  `redistribute_upper_half` already did.
+- `shard_split_redistributes_deltas` had asserted the drain (source plus
+  new equals the original count). It now asserts the copy: source 6, new 3.
+- Test `a_split_keeps_the_source_shards_committed_log`, red first.
+- Mutants `I-L3-single-node-append-at-tip` and `I-L3-split-drains-source`
+  are killed.
+- The merge moves no deltas, so copying creates no duplicate on merge.
+
+**M2, stated as hypotheses rather than fixed.**
+- Snapshot install replaces tip and deltas. Raft's log matching (`I-L2`)
+  makes the installed log extend the committed one.
+- `OpenRaftLogStore::compact_shard` keeps one delta per key, which would
+  break `I_L3`. It has no production caller: both `LogOps` forwards in
+  `kiseki-server` are `#[cfg(test)]`.
+- The row's earlier "nothing else writes the vector" was wrong, and is
+  withdrawn.
+
+**M3:** the row now says the mutants die through the sequence-keyed
+store, not through the test's prefix half.
+
+**L1:** stale citations replaced.
+
+**L3:** `REPLAY_DECLS` holds 62 bridge and 12 theorem declarations, not
+63 and 11. The protocol bridges number 42, not 43. Corrected in
+CLAUDE.md, INDEX.md and README.md. `formal-verification.md`'s opening
+line still said 24 units and 162 functions; it now says 25 and 165.
+
+Checks:
+- `make` rc=0.
+- BDD scenarios matching "split": 14/14 pass.
+- No kernel or Lean changed, so `verify-lean` was not re-run.
+- Gate: **11 ENFORCED, 16 WIRED, 18 UNBUILT**, unchanged by the fixes.

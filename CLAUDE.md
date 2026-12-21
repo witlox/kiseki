@@ -13,8 +13,8 @@ Formal verification (`verification/`, `make verify-lean`) has three parts.
 - **10 mechanized Lean 4.35.0 protocol modules** have **81** constructive
   theorems replayed through `nanoda_bin`. Four more were retired on
   2026-12-15.
-- **The mechanized theorem** (`verification/theorem/`, 37 modules) has **11**
-  replayed theorems plus **63** replayed bridge theorems:
+- **The mechanized theorem** (`verification/theorem/`, 37 modules) has **12**
+  replayed theorems plus **62** replayed bridge theorems:
   - `kiseki_safety` proves T∧O∧D∧R∧I∧N∧A, plus (A)'s `π_adm` line, from 45
     lemma hypotheses: 33 for (T)–(A) and 12 for (N) and `π_adm`. (N) is
     proven symbolically, under symbolic Ax-C as a hypothesis.
