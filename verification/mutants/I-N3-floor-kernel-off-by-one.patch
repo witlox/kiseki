@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-control/src/node_drain_kernel.rs b/crates/kiseki-control/src/node_drain_kernel.rs
+--- a/crates/kiseki-control/src/node_drain_kernel.rs
++++ b/crates/kiseki-control/src/node_drain_kernel.rs
+@@ -141,7 +141,7 @@
+ /// shard never drops below RF at any step of a drain.
+ #[must_use]
+ pub const fn voter_removal_keeps_floor(healthy_voters: u64, rf: u64) -> bool {
+-    healthy_voters >= rf
++    healthy_voters + 1 >= rf // MUTANT: removal one voter below the floor
+ }
+ 
+ #[cfg(test)]

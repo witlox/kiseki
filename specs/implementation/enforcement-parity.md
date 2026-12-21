@@ -13797,3 +13797,106 @@ I-C2b stays ENFORCED.
   - the `u64::MAX − 1` sentinel collision;
   - split followed by merge serves stale copies (merge is UNBUILT,
     `I-L14`).
+#### I-WA8 → WIRED: advisory lifecycle recorded by route (a) (2026-12-21, item 5 of the combined order)
+
+Lemma `I_WA8` = `Recorded E .advisory`: one record per occurrence, with
+the caller's tenant, in 𝒜 at the next step. No Lean unit or bridge reaches
+it, so WIRED is the ceiling.
+
+**What was built.**
+- `AdvisoryGrpc::record` calls `append_committed` before the occurrence
+  takes effect, and refuses the call (`Unavailable`) if the record is not
+  durable.
+- Covered occurrences: `declare-workflow`, `budget-exceeded`,
+  `phase-advance`, `phase-advance-rejected` and `end-workflow`.
+- Phase advance is decided on a clone, recorded, then applied.
+
+**Architect defaults, recorded now.**
+- (a) **The caller's tenant is the workload certificate's tenant SAN**
+  (`tenant_identity`). It is not `control_role_for`, which since D26a-ii
+  accepts only a tenant *admin*'s certificate. Advisory callers are
+  workloads.
+- (b) **With TLS, a certificate naming no tenant is refused**
+  (`PermissionDenied`). Without TLS (development) records carry no
+  tenant.
+- (c) **The advisory runtime starts before `run_main` builds the audit
+  log.** It therefore holds a once-set `AuditSlot` and refuses lifecycle
+  calls until the slot is set, rather than run them unaudited.
+- (d) **Not covered.** `telemetry-subscribed` has no occurrence: the RPC
+  is unimplemented. Four policy rejections have no code path producing
+  them: `profile_not_allowed`, `priority_not_allowed`,
+  `retention_policy_conflict` and `scope_violation`. `scope_violation`
+  needs I-WA3's ownership check. Each must call `record` when built.
+
+**Tests.**
+- Three unit or integration tests.
+- One `@lemma:I-WA8` scenario against the real binary
+  (`workflow-advisory.feature`). It needs `KISEKI_ADMIN_AUTH_DISABLED` to
+  read the audit log back.
+
+**Mutants killed.**
+- `I-WA8`: no record.
+- `I-WA8-unaudited-when-no-log`.
+- `I-WA8-wrong-tenant`: the tenant-admin check instead of the workload
+  check.
+- `I-WA8-slot-never-set`, killed by the scenario: the declare is refused
+  with `Unavailable`.
+
+**Checks.**
+- `make` rc=0.
+- The scenario passes.
+- The stale "G40a open" note was fixed with the row.
+- Gate on this branch, before merging `main`: 9 ENFORCED, 19 WIRED,
+  17 UNBUILT (I-WA8 UNBUILT → WIRED).
+- After merging `main` (#504, #505): **11 ENFORCED, 17 WIRED, 17
+  UNBUILT** of 45.
+
+Next: I-N3 and I-L2 → ENFORCED (item 6). An adversary review of this
+I-WA8 build runs before merge.
+
+**I-WA8 adversary review (2026-12-21): holds with amendments, fixed before merge.**
+- **High-1:** advisory records could flood the node's shared D32b audit
+  budget and delay data-path lease grants. Fixed: lifecycle calls are
+  admitted at **50/s, burst 100 per node** before being decided or
+  recorded; excess calls get `RESOURCE_EXHAUSTED` with no record and no
+  effect.
+  - *Architect default (recorded now):* a refusal at admission is a
+    transport-level throttle, not a lifecycle occurrence, so it writes no
+    record.
+- **Low-1:** probe, record and apply could interleave across calls. Fixed:
+  lifecycle calls are serialized by the same admission lock.
+- **Medium-1:** a declare dropped mid-record leaked its budget slot. Fixed
+  with a drop guard.
+- **Medium-2:** a production single node could record without a tenant.
+  Fixed: under the production profile a tenantless lifecycle call is
+  refused.
+- **Medium-4:** the TCP stream acked `phase_advance` messages. Fixed: it
+  now refuses lifecycle message types.
+- **Low-3:** test gaps closed.
+- **Medium-3** is escalated to
+  `specs/escalations/2026-12-21-advisory-audit-queue-vs-route-a.md`:
+  ADR-021 §1's drop-on-overflow queue against route (a), and a possible
+  cross-runtime coupling through the cached audit forward channel.
+- The other Lows are stated in the row.
+- Mutants: 6 new killed, `I-WA8.patch` regenerated, and every I-WA8 patch
+  applies.
+
+**I-N3 → ENFORCED (2026-12-21, item 6).**
+- The drain driver's removal floor (`healthy.len() >= rf`) is now the
+  kernel `voter_removal_keeps_floor`, proven as body_7 of
+  `inplace_node_drain_kernel`.
+- `BridgeNodeDrainKernel.bridge_I_N3` proves `I_N3` from that kernel under
+  `DrainByFloor`, by induction over the trace (`floor_holds`).
+- Mutants `I-N3-floor-kernel-off-by-one` and `I-N3-plan-ignores-floor`
+  were killed. `make` passes, and the Lean build passes with 158
+  declarations and the nanoda replay.
+- Lemma gate after merging `main` (which has #506):
+  **12 ENFORCED / 16 WIRED / 17 UNBUILT**, re-run by `lemma-obligations`.
+- The adversary review says it holds with amendments; the amendments are
+  in the row:
+  - the verdict covers the quorum conjunct only;
+  - RF is the constant 3, and the cluster needs at least 3 nodes;
+  - copies are counted as voters;
+  - **owed:** the floor counts a down but non-draining voter as healthy,
+    so the driver can leave fewer than RF live voters. *Architect
+    default:* the membership floor stands, and a liveness term is owed.

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-advisory/src/grpc.rs b/crates/kiseki-advisory/src/grpc.rs
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -314,6 +314,8 @@
+                 "advisory lifecycle needs an authenticated tenant (I-WA8)",
+             ));
+         }
++        return Ok(()); // MUTANT: lifecycle events are not recorded
++        #[allow(unreachable_code)]
+         log.append_committed(advisory_event(tenant, event_type, description))
+             .await
+             .map_err(|e| Status::unavailable(format!("advisory audit record not durable: {e}")))

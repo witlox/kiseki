@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-advisory/src/grpc.rs b/crates/kiseki-advisory/src/grpc.rs
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -275,7 +275,7 @@
+         &self,
+     ) -> Result<tokio::sync::MutexGuard<'_, LifecycleAdmission>, Status> {
+         let mut gate = self.lifecycle.lock().await;
+-        if gate.admit() {
++        if gate.admit() || true { // MUTANT: lifecycle calls are not rate-limited
+             Ok(gate)
+         } else {
+             Err(Status::resource_exhausted(

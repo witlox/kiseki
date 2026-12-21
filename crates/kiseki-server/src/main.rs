@@ -202,12 +202,17 @@ fn main() {
         crl_path: t.crl_path.clone(),
     });
     let advisory_table_for_grpc = shared_workflow_table.clone();
+    // I-WA8: set by `run_main` once the audit log exists.
+    let advisory_audit: kiseki_advisory::grpc::AuditSlot =
+        std::sync::Arc::new(std::sync::OnceLock::new());
+    let advisory_audit_for_grpc = std::sync::Arc::clone(&advisory_audit);
     let advisory_handle = advisory_rt.spawn(async move {
         if let Err(e) = runtime::run_advisory(
             advisory_addr,
             advisory_stream_addr,
             advisory_tls.as_ref(),
             advisory_table_for_grpc,
+            advisory_audit_for_grpc,
         )
         .await
         {
@@ -218,7 +223,7 @@ fn main() {
     // Run the main server on the main runtime.
     let main_workflow_table = shared_workflow_table.clone();
     main_rt.block_on(async move {
-        if let Err(e) = runtime::run_main(cfg, main_workflow_table).await {
+        if let Err(e) = runtime::run_main(cfg, main_workflow_table, advisory_audit).await {
             tracing::error!(error = %e, "server error");
             std::process::exit(1);
         }

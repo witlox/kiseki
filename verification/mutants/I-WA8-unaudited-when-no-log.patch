@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-advisory/src/grpc.rs b/crates/kiseki-advisory/src/grpc.rs
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -192,6 +192,8 @@
+             return Ok(());
+         };
+         let Some(log) = slot.get() else {
++            return Ok(()); // MUTANT: runs unaudited before the log exists
++            #[allow(unreachable_code)]
+             return Err(Status::unavailable(
+                 "audit log not ready: advisory lifecycle refused (I-WA8)",
+             ));
