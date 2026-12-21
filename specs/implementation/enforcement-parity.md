@@ -12635,3 +12635,32 @@ check passed.
   - **BDD:** the forwarding paths still pass. Scenarios named
     "SplitShard": 5 of 5. Scenarios named "retention hold": 4 of 4.
   - The lemma does not move: I-A7 stays UNBUILT.
+  - **Adversary review of the allowlist (2026-12-21):** sound, no
+    escalation.
+    - No legitimate path breaks. The RPC's only production senders are
+      the hold registry's forward and `submit_control` (split, plus the
+      unreachable merge). Every other producer submits locally.
+    - The classification matches every producer.
+    - There is no decode bypass: the command is externally tagged, there
+      is no serde alias, and the classified value is the one submitted.
+    - No BDD scenario sends a refused command.
+    - **Fixed (medium):** the tests pinned only 5 of the 12 variants. The
+      reviewer's mutants survived: `CreateNamespace` admitted, and a
+      forwarded `RecordSplit` or `SetRetentionHold` refused.
+      - The sync test is now `every_command_is_classified_for_forwarding`,
+        one row per variant with merge both unwired and wired, and a
+        length check of 12.
+      - Added `submit_control_command_with_a_malformed_command_is_invalid`.
+      - Mutants `F1-allowlist-createns`, `-split-refused` and
+        `-sethold-refused`: all killed.
+    - **Recorded:**
+      - A fabric certificate, or a plaintext caller, can still commit
+        `RecordSplit` with arbitrary fields, or release any hold. That
+        bypasses ControlService authorization and the I-A7 record, and is
+        steps 2–4 (D41).
+      - `submit_control` retries every forwarded error for 15 s,
+        including this PERMISSION_DENIED. Low: only a mixed-version merge
+        flag could hit it.
+      - Out of scope: on a follower, `UpsertNodeInventory` at boot gets
+        `ForwardToLeader` and has no forward path. This predates the
+        allowlist.

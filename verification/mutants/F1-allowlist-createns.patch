@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2379,8 +2379,8 @@
+         C::RecordMerge { .. } => merge_wired,
+         // Proposed locally by the node that decides them, or (placement
+         // policy, workload params, retire) by nothing in production.
+-        C::CreateNamespace { .. }
+-        | C::RetireShard { .. }
++        C::CreateNamespace { .. } => true, // MUTANT: CreateNamespace re-admitted
++        C::RetireShard { .. }
+         | C::UpsertNodeInventory { .. }
+         | C::SetPlacementPolicy { .. }
+         | C::SetWorkloadParams { .. }

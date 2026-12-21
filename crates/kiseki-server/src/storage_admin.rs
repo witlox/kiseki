@@ -5231,32 +5231,137 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
     }
 
-    /// The classification itself, for every command, with merge both
-    /// unwired and wired.
+    /// The classification itself, for every command (review: a table, so
+    /// a re-admitted bypass or a refused forward fails here, not only in
+    /// Tier 2). The `match` being exhaustive forces a new command to be
+    /// classified; this pins that the classification is right.
     #[test]
-    fn only_forwarded_commands_are_forwardable() {
+    #[allow(clippy::too_many_lines)] // one table row per ControlCommand variant
+    fn every_command_is_classified_for_forwarding() {
+        use crate::cluster_control::commands::{RetentionHoldRecord, RetentionHoldScope};
         use crate::cluster_control::ControlCommand as C;
+        use kiseki_common::ids::{NodeId, OrgId};
+        let sid = |n| ShardId(uuid::Uuid::from_u128(n));
+        let ns = || "ns".to_owned();
         let merge = C::RecordMerge {
-            namespace_id: "ns".into(),
-            surviving_shard_id: ShardId(uuid::Uuid::from_u128(1)),
-            retired_shard_id: ShardId(uuid::Uuid::from_u128(2)),
+            namespace_id: ns(),
+            surviving_shard_id: sid(1),
+            retired_shard_id: sid(2),
             new_range_start: [0; 32],
             new_range_end: [0xff; 32],
         };
-        assert!(!forwardable(&merge, false), "merge while unwired");
-        assert!(forwardable(&merge, true), "merge once wired");
-        assert!(forwardable(
-            &C::ReleaseRetentionHold {
-                hold_id: "h".into()
-            },
-            false
-        ));
-        assert!(!forwardable(
-            &C::SetNodeEvicted {
-                node_id: kiseki_common::ids::NodeId(1)
-            },
-            false
-        ));
+        // (command, forwardable while merge is unwired, once it is wired)
+        let table = [
+            (
+                C::CreateNamespace {
+                    namespace_id: ns(),
+                    tenant_id: OrgId(uuid::Uuid::nil()),
+                    shards: Vec::new(),
+                    fidelity: crate::cluster_control::commands::NamespaceFidelity::default(),
+                },
+                false,
+                false,
+            ),
+            (
+                C::RecordSplit {
+                    namespace_id: ns(),
+                    source_shard_id: sid(1),
+                    new_shard_id: sid(2),
+                    midpoint: [0x7f; 32],
+                    new_leader: NodeId(1),
+                    new_members: Vec::new(),
+                },
+                true,
+                true,
+            ),
+            (merge, false, true),
+            (
+                C::RetireShard {
+                    namespace_id: ns(),
+                    shard_id: sid(3),
+                },
+                false,
+                false,
+            ),
+            (
+                C::UpsertNodeInventory {
+                    node_id: NodeId(1),
+                    inventory: kiseki_common::NodeDeviceInventory::default(),
+                },
+                false,
+                false,
+            ),
+            (
+                C::SetPlacementPolicy {
+                    policy: kiseki_common::PlacementPolicy::default(),
+                    at_ms: 0,
+                },
+                false,
+                false,
+            ),
+            (
+                C::SetWorkloadParams {
+                    params: kiseki_common::WorkloadParams::default(),
+                    at_ms: 0,
+                },
+                false,
+                false,
+            ),
+            (C::SetNodeEvicted { node_id: NodeId(2) }, false, false),
+            (
+                C::SetNodeDraining {
+                    node_id: NodeId(2),
+                    draining: true,
+                },
+                false,
+                false,
+            ),
+            (
+                C::SetRetentionHold {
+                    hold_id: "h".into(),
+                    record: RetentionHoldRecord {
+                        scope: RetentionHoldScope::Namespace(ns()),
+                        at_ms: 0,
+                        ttl_seconds: 0,
+                        reason: String::new(),
+                    },
+                },
+                true,
+                true,
+            ),
+            (
+                C::ReleaseRetentionHold {
+                    hold_id: "h".into(),
+                },
+                true,
+                true,
+            ),
+            (
+                C::SetClusterProfile {
+                    profile: "dev".into(),
+                },
+                false,
+                false,
+            ),
+        ];
+        assert_eq!(table.len(), 12, "one row per ControlCommand variant");
+        for (cmd, unwired, wired) in &table {
+            assert_eq!(forwardable(cmd, false), *unwired, "{cmd} (merge unwired)");
+            assert_eq!(forwardable(cmd, true), *wired, "{cmd} (merge wired)");
+        }
+    }
+
+    #[tokio::test]
+    async fn submit_control_command_with_a_malformed_command_is_invalid() {
+        let (grpc, _shard) = fixture_with_log();
+        let err = grpc
+            .submit_control_command(Request::new(pb::SubmitControlCommandRequest {
+                command_json: b"{}".to_vec(),
+                wait_for_voters: false,
+            }))
+            .await
+            .expect_err("malformed");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
     }
 
     #[tokio::test]
