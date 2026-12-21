@@ -1223,7 +1223,8 @@ pub async fn run_main(
     };
 
     // Log store: Raft (multi-node), persistent (fjall), or in-memory.
-    let bootstrap_shard = kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1));
+    // One constant with the control plane's implicit split root (D41).
+    let bootstrap_shard = crate::cluster_control::state_machine::BOOTSTRAP_SHARD;
     let bootstrap_tenant = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1));
 
     // Holds the control-plane Raft store on multi-node deployments.
@@ -4072,6 +4073,11 @@ pub async fn run_main(
             ),
         ));
     }
+    // I-A7: policy changes (retention holds) are committed to the
+    // replicated audit log before they take effect.
+    let control_grpc = control_grpc.with_audit_recorder(Arc::new(
+        crate::control_audit::ControlAuditLog::new(Arc::clone(&audit_for_ui), cfg.node_id),
+    ));
     let control_svc = ControlServiceServer::new(control_grpc);
     tracing::info!("control plane: in-process (ControlService on data-path gRPC)");
 
@@ -4188,13 +4194,15 @@ pub async fn run_main(
         // because `StorageAdminService` is mounted on the data
         // port — forwarding non-leader admin calls to the leader
         // uses the same address.
-        storage_admin_handler = storage_admin_handler.with_cluster_control(
-            Arc::clone(ctrl),
-            Arc::clone(raft),
-            bootstrap_tenant.0.to_string(),
-            admin_peers.clone(),
-            Arc::clone(&cluster_control_metrics_for_admin),
-        );
+        storage_admin_handler = storage_admin_handler
+            .with_production_profile(audit_production)
+            .with_cluster_control(
+                Arc::clone(ctrl),
+                Arc::clone(raft),
+                bootstrap_tenant.0.to_string(),
+                admin_peers.clone(),
+                Arc::clone(&cluster_control_metrics_for_admin),
+            );
     }
     if let Some(files) = cfg.tls.as_ref() {
         storage_admin_handler = storage_admin_handler.with_peer_tls(peer_client_tls(files)?);

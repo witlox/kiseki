@@ -52,6 +52,13 @@ pub trait RetentionHoldRegistry: Send + Sync {
     /// # Errors
     /// As [`Self::set_hold`].
     async fn release_hold(&self, hold_id: &str) -> Result<(), tonic::Status>;
+
+    /// The scope of the active hold `hold_id`, if this node knows it. The
+    /// audit record of a release uses it so a tenant's hold is released in
+    /// the same trail it was set in (I-A7). A follower may lag.
+    async fn hold_scope(&self, _hold_id: &str) -> Option<DurableHoldScope> {
+        None
+    }
 }
 
 /// A retention hold on a namespace.

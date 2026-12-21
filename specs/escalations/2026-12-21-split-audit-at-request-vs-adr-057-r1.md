@@ -1,6 +1,6 @@
 # A shard split recorded at request time conflicts with ADR-057 R1
 
-**Status**: Open. Owner decision needed. PR #492 is held, not merged, until it is decided.
+**Status**: Resolved 2026-12-21 by owner decision: R1 rev 4 is route (a) for every topology change. A topology change commits a `requested` record before it is proposed and its outcome after. Splits land in PR #492; `CreateNamespace` gets the same wrapper; merge needs it before `MERGE_COPY_AND_RETIRE_WIRED` is set.
 **Date**: 2026-12-21
 **From**: implementer (enforcement-parity, I-A7)
 **To**: owner, then architect

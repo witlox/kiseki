@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2320,7 +2320,7 @@
+                 {
+                     Ok(response) => {
+                         // A refusal from apply is deterministic: never retried.
+-                        refused_by_control_plane(op, &response)?;
++                        let _ = refused_by_control_plane; // MUTANT
+                         return Ok(Some(response));
+                     }
+                     Err(e) => last = e.to_string(),

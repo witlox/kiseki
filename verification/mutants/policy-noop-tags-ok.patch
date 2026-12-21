@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-control/src/grpc/control_service.rs b/crates/kiseki-control/src/grpc/control_service.rs
+--- a/crates/kiseki-control/src/grpc/control_service.rs
++++ b/crates/kiseki-control/src/grpc/control_service.rs
+@@ -431,6 +431,8 @@
+     ) -> Result<Response<pb::SetComplianceTagsResponse>, Status> {
+         let _s = kiseki_tracing::span("ControlService.SetComplianceTags");
+         super::authz::require_admin(&request)?;
++        return Ok(Response::new(pb::SetComplianceTagsResponse {})); // MUTANT
++        #[allow(unreachable_code)]
+         Err(Status::unimplemented(
+             "SetComplianceTags: compliance tags set after creation are not stored yet; \
+              nothing was changed",

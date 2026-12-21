@@ -305,7 +305,7 @@ impl ClusterHarness {
 
     /// Variant that wires mTLS for the data-path / fabric layer.
     /// Generates a CA + per-node fabric certs (with
-    /// `spiffe://cluster/fabric/node-{id}` SAN URIs) + a tenant cert
+    /// `spiffe://cluster/fabric/127.0.0.{id}` SAN URIs) + a tenant cert
     /// (with `spiffe://cluster/org/...` SAN URI). Used by the
     /// "Tenant cert presented to fabric port is rejected" scenario.
     pub async fn start_mtls(node_count: u64) -> Result<Self, String> {
@@ -323,6 +323,12 @@ impl ClusterHarness {
         extra_env: Vec<(String, String)>,
     ) -> Result<Self, String> {
         Self::start_inner(node_count, Some(certs), None, None, extra_env).await
+    }
+
+    /// The host node `id`'s Raft listener is bound to.
+    #[must_use]
+    pub fn raft_host(&self, id: u64) -> String {
+        own_raft_host(&self.raft_peers_env, id)
     }
 
     /// Borrow the harness's mTLS certs (if any). The negative
@@ -376,9 +382,16 @@ impl ClusterHarness {
             raft_peer_ports.insert(*id, raft);
             data_peer_ports.insert(*id, data);
         }
+        // An mTLS cluster without a wire tap gives each node its own
+        // loopback address for Raft, and its certificate names that address
+        // (`mtls_certs.rs`). With every voter at 127.0.0.1 no certificate
+        // could bind to one voter (`fabric_binding`), so the leader refused
+        // every forwarded audit record on mTLS clusters (2026-12-21). The
+        // tap's forwarders listen on 127.0.0.1, so a tapped cluster keeps it.
+        let distinct_hosts = mtls_certs.is_some() && wire_tap.is_none();
         let raft_peers_env = raft_peer_ports
             .iter()
-            .map(|(id, port)| format!("{id}=127.0.0.1:{port}"))
+            .map(|(id, port)| format!("{id}={}:{port}", raft_host(*id, distinct_hosts)))
             .collect::<Vec<_>>()
             .join(",");
         let fabric_peers_env = data_peer_ports
@@ -1082,6 +1095,28 @@ fn spawn_node(
     })
 }
 
+/// The loopback host node `id`'s Raft listener uses.
+fn raft_host(id: u64, distinct: bool) -> String {
+    if distinct {
+        assert!(id < 255, "node-{id}: no distinct loopback address");
+        format!("127.0.0.{id}")
+    } else {
+        "127.0.0.1".to_owned()
+    }
+}
+
+/// The host node `id`'s own entry in `KISEKI_RAFT_PEERS` names: a node
+/// listens where its peers dial (the port is its own; a wire tap's entry
+/// names the tap's port on the same host).
+fn own_raft_host(raft_peers_env: &str, id: u64) -> String {
+    let prefix = format!("{id}=");
+    raft_peers_env
+        .split(',')
+        .find_map(|e| e.strip_prefix(prefix.as_str()))
+        .and_then(|addr| addr.rsplit_once(':').map(|(h, _)| h.to_owned()))
+        .unwrap_or_else(|| "127.0.0.1".to_owned())
+}
+
 #[allow(clippy::too_many_arguments)] // peer-config trio + bootstrap + tls bundle is intrinsically wide
 fn spawn_with_env(
     binary: &Path,
@@ -1119,7 +1154,10 @@ fn spawn_with_env(
             "KISEKI_METRICS_ADDR",
             format!("127.0.0.1:{}", ports.metrics),
         )
-        .env("KISEKI_RAFT_ADDR", format!("127.0.0.1:{}", ports.raft))
+        .env(
+            "KISEKI_RAFT_ADDR",
+            format!("{}:{}", own_raft_host(raft_peers_env, node_id), ports.raft),
+        )
         .env("KISEKI_DATA_DIR", data_dir)
         .env("KISEKI_NODE_ID", node_id.to_string())
         .env("KISEKI_PROFILE", "test")

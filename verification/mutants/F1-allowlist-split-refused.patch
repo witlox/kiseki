@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2374,7 +2374,8 @@
+     match cmd {
+         // `SplitShard` on a source leader that does not lead the control
+         // plane; retention holds placed through a follower.
+-        C::RecordSplit { .. } | C::SetRetentionHold { .. } | C::ReleaseRetentionHold { .. } => true,
++        C::RecordSplit { .. } => false, // MUTANT: a forwarded split refused
++        C::SetRetentionHold { .. } | C::ReleaseRetentionHold { .. } => true,
+         // `MergeShards` forwards it once merge's copy and retire are wired.
+         C::RecordMerge { .. } => merge_wired,
+         // Proposed locally by the node that decides them, or (placement

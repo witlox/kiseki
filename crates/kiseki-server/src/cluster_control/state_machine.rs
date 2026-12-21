@@ -150,6 +150,48 @@ pub struct ControlSnapshot {
     /// owner decision 2026-12-19). `None` in snapshots from before it.
     #[serde(default)]
     pub cluster_profile: Option<String>,
+    /// Shards in no namespace map: the bootstrap shard's split lineage
+    /// (D41 architect verdict; spec gap in escalation
+    /// `2026-12-21-bootstrap-shard-belongs-to-no-namespace-map.md`).
+    #[serde(default)]
+    pub unmapped_shards: std::collections::BTreeMap<uuid::Uuid, ShardSnapshot>,
+}
+
+/// Whether namespace-mapped shards may be split. Off until the gateway's
+/// `NamespaceShardMapStore` hydrates `RecordSplit` (D41 slice B): a split
+/// it never learns of would leave nodes routing on different maps (review
+/// F5, 2026-12-21).
+pub const MAPPED_SPLITS_WIRED: bool = false;
+
+/// The bootstrap shard: the root of the map-less lineage. Until its first
+/// split it is implicit, with the full key range.
+pub const BOOTSTRAP_SHARD: ShardId = ShardId(uuid::Uuid::from_u128(1));
+
+/// The implicit bootstrap root: the full key range, as the log store's
+/// default shard has.
+fn bootstrap_root() -> ShardSnapshot {
+    ShardSnapshot {
+        shard_id: BOOTSTRAP_SHARD,
+        range_start: [0u8; 32],
+        range_end: [0xFFu8; 32],
+        leader_node: NodeId(0),
+        members: Vec::new(),
+        is_retiring: false,
+    }
+}
+
+/// Where a split's source shard lives (D41 architect verdict). Counted
+/// across every map, so `HashMap` iteration order cannot change it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ShardOwner {
+    /// In exactly one namespace's map.
+    Mapped(String),
+    /// In the map-less registry, or the implicit bootstrap root.
+    Unmapped,
+    /// Nowhere.
+    Unknown,
+    /// In more than one place.
+    Ambiguous,
 }
 
 /// Inner state shared between the `RaftStateMachine` impl and
@@ -179,6 +221,12 @@ pub(crate) struct StateMachineInner {
     pub(crate) retention_holds:
         std::collections::BTreeMap<String, super::commands::RetentionHoldRecord>,
     pub(crate) cluster_profile: Option<String>,
+    pub(crate) unmapped_shards: std::collections::BTreeMap<uuid::Uuid, ShardSnapshot>,
+    /// Whether apply splits namespace-mapped shards. `false` until the
+    /// gateway learns of splits (D41 slice B); a code switch, never
+    /// replicated, so every replica of one build decides alike. Tests of the
+    /// mapped-split logic turn it on.
+    pub(crate) mapped_splits: bool,
     pub(crate) last_applied_log: Option<LogIdOf<C>>,
     pub(crate) last_membership: StoredMembershipOf<C>,
 }
@@ -192,9 +240,180 @@ impl StateMachineInner {
             evicted_nodes: std::collections::BTreeSet::new(),
             retention_holds: std::collections::BTreeMap::new(),
             cluster_profile: None,
+            unmapped_shards: std::collections::BTreeMap::new(),
+            mapped_splits: MAPPED_SPLITS_WIRED,
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
         }
+    }
+
+    /// The response to `cmd`, and whether its apply hook (and gateway
+    /// hydration) may fire. A rejected or duplicate command fires nothing
+    /// (D41 architect verdict: the hook used to run for every command,
+    /// whatever apply decided).
+    fn apply_outcome(&mut self, cmd: &ControlCommand) -> (ControlResponse, bool) {
+        if matches!(cmd, ControlCommand::RecordSplit { .. }) {
+            return self.apply_split(cmd);
+        }
+        let r = self.apply_command(cmd);
+        let dispatch = !matches!(
+            r,
+            ControlResponse::PolicyRejected { .. } | ControlResponse::SplitRejected { .. }
+        );
+        (r, dispatch)
+    }
+
+    /// Where `shard` lives, counted across every map and the map-less
+    /// registry so iteration order cannot change the answer.
+    pub(crate) fn owner_of(&self, shard: ShardId) -> ShardOwner {
+        let mut mapped: Vec<&String> = self
+            .namespaces
+            .iter()
+            .filter(|(_, m)| m.shards.iter().any(|s| s.shard_id == shard))
+            .map(|(ns, _)| ns)
+            .collect();
+        let unmapped = self.unmapped_shards.contains_key(&shard.0) || shard == BOOTSTRAP_SHARD;
+        match (mapped.len(), unmapped) {
+            (0, false) => ShardOwner::Unknown,
+            (0, true) => ShardOwner::Unmapped,
+            (1, false) => ShardOwner::Mapped(mapped.remove(0).clone()),
+            _ => ShardOwner::Ambiguous,
+        }
+    }
+
+    /// The record of `shard` wherever it lives, including the implicit
+    /// bootstrap root.
+    fn shard_record(&self, shard: ShardId) -> Option<ShardSnapshot> {
+        self.namespaces
+            .values()
+            .flat_map(|m| m.shards.iter())
+            .find(|s| s.shard_id == shard)
+            .or_else(|| self.unmapped_shards.get(&shard.0))
+            .cloned()
+            .or_else(|| (shard == BOOTSTRAP_SHARD).then(bootstrap_root))
+    }
+
+    /// `RecordSplit`, returning the response and whether the hook fires
+    /// (D41 architect verdict, 2026-12-21). Deterministic on every replica;
+    /// the first failing check decides:
+    /// 1. the source must have exactly one owner, and `namespace_id` must
+    ///    name it (`""` for the map-less bootstrap lineage);
+    /// 2. a `new_shard_id` that exists is an exact retry (same start,
+    ///    leader and members: recorded, nothing fires) or refused;
+    /// 3. the source must not be retiring;
+    /// 4. the midpoint must be exactly `compute_midpoint` of the source
+    ///    range (ADR-033 §3);
+    /// 5. non-empty members must include the new leader.
+    #[allow(clippy::too_many_lines)] // the five checks read in the verdict's order
+    fn apply_split(&mut self, cmd: &ControlCommand) -> (ControlResponse, bool) {
+        let ControlCommand::RecordSplit {
+            namespace_id,
+            source_shard_id,
+            new_shard_id,
+            midpoint,
+            new_leader,
+            new_members,
+        } = cmd
+        else {
+            unreachable!("apply_split takes a RecordSplit")
+        };
+        let refuse = |reason: String| (ControlResponse::SplitRejected { reason }, false);
+        let owner = self.owner_of(*source_shard_id);
+        let named = match &owner {
+            ShardOwner::Mapped(ns) => ns.as_str(),
+            ShardOwner::Unmapped => "",
+            ShardOwner::Unknown => {
+                return refuse(format!("unknown source shard {:?}", source_shard_id.0))
+            }
+            ShardOwner::Ambiguous => {
+                return refuse(format!(
+                    "source shard {:?} is in more than one map",
+                    source_shard_id.0
+                ))
+            }
+        };
+        if matches!(owner, ShardOwner::Mapped(_)) && !self.mapped_splits {
+            return refuse(format!(
+                "source shard {:?} is in namespace {named:?}; splits of namespace-mapped \
+                 shards wait on gateway map hydration",
+                source_shard_id.0
+            ));
+        }
+        if namespace_id != named {
+            return refuse(format!(
+                "source shard {:?} belongs to {named:?}, not {namespace_id:?}",
+                source_shard_id.0
+            ));
+        }
+        if let Some(existing) = self.shard_record(*new_shard_id) {
+            let exact_retry = existing.range_start == *midpoint
+                && existing.leader_node == *new_leader
+                && existing.members == *new_members;
+            if exact_retry {
+                return (
+                    ControlResponse::SplitRecorded {
+                        new_shard_id: *new_shard_id,
+                    },
+                    false,
+                );
+            }
+            return refuse(format!("shard {:?} already exists", new_shard_id.0));
+        }
+        let Some(source) = self.shard_record(*source_shard_id) else {
+            return refuse(format!("unknown source shard {:?}", source_shard_id.0));
+        };
+        if source.is_retiring {
+            return refuse(format!("source shard {:?} is retiring", source_shard_id.0));
+        }
+        let expected =
+            kiseki_log::auto_split::compute_midpoint(&source.range_start, &source.range_end);
+        if expected.as_ref() != Some(midpoint) {
+            return refuse(format!(
+                "the midpoint is not the source shard {:?}'s midpoint",
+                source_shard_id.0
+            ));
+        }
+        if !new_members.is_empty() && !new_members.contains(new_leader) {
+            return refuse(format!(
+                "the new shard's members omit its leader, node {}",
+                new_leader.0
+            ));
+        }
+        let new_shard = ShardSnapshot {
+            shard_id: *new_shard_id,
+            range_start: *midpoint,
+            range_end: source.range_end,
+            leader_node: *new_leader,
+            members: new_members.clone(),
+            is_retiring: false,
+        };
+        if let ShardOwner::Mapped(ns) = owner {
+            let map = self
+                .namespaces
+                .get_mut(&ns)
+                .expect("owner_of named an existing map");
+            if let Some(src) = map
+                .shards
+                .iter_mut()
+                .find(|s| s.shard_id == *source_shard_id)
+            {
+                src.range_end = *midpoint;
+            }
+            map.shards.push(new_shard);
+            map.shards.sort_by_key(|s| s.range_start);
+            map.version += 1;
+        } else {
+            let mut narrowed = source;
+            narrowed.range_end = *midpoint;
+            self.unmapped_shards.insert(source_shard_id.0, narrowed);
+            self.unmapped_shards.insert(new_shard_id.0, new_shard);
+        }
+        (
+            ControlResponse::SplitRecorded {
+                new_shard_id: *new_shard_id,
+            },
+            true,
+        )
     }
 
     #[allow(clippy::too_many_lines)] // 4 idempotent variants — splitting hides the parallel structure
@@ -232,58 +451,7 @@ impl StateMachineInner {
                 );
                 ControlResponse::NamespaceCreated { shard_count: count }
             }
-            ControlCommand::RecordSplit {
-                namespace_id,
-                source_shard_id,
-                new_shard_id,
-                midpoint,
-                new_leader,
-                new_members,
-            } => {
-                let Some(map) = self.namespaces.get_mut(namespace_id) else {
-                    // Idempotent: unknown namespace is a no-op (it
-                    // may have been retired by a later command).
-                    return ControlResponse::SplitRecorded {
-                        new_shard_id: *new_shard_id,
-                    };
-                };
-                // Idempotent on replay: if the new shard already
-                // exists, skip the mutation.
-                if map.shards.iter().any(|s| s.shard_id == *new_shard_id) {
-                    return ControlResponse::SplitRecorded {
-                        new_shard_id: *new_shard_id,
-                    };
-                }
-                let Some(idx) = map
-                    .shards
-                    .iter()
-                    .position(|s| s.shard_id == *source_shard_id)
-                else {
-                    // Source not found — possibly already split
-                    // (idempotent) or never existed; accept either
-                    // way to keep apply deterministic on replay.
-                    return ControlResponse::SplitRecorded {
-                        new_shard_id: *new_shard_id,
-                    };
-                };
-                let source = &mut map.shards[idx];
-                let upper_end = source.range_end;
-                source.range_end = *midpoint;
-                let new_shard = ShardSnapshot {
-                    shard_id: *new_shard_id,
-                    range_start: *midpoint,
-                    range_end: upper_end,
-                    leader_node: *new_leader,
-                    members: new_members.clone(),
-                    is_retiring: false,
-                };
-                map.shards.push(new_shard);
-                map.shards.sort_by_key(|s| s.range_start);
-                map.version += 1;
-                ControlResponse::SplitRecorded {
-                    new_shard_id: *new_shard_id,
-                }
-            }
+            ControlCommand::RecordSplit { .. } => self.apply_split(cmd).0,
             ControlCommand::RecordMerge {
                 namespace_id,
                 surviving_shard_id,
@@ -566,6 +734,20 @@ impl ControlStateMachine {
         self
     }
 
+    /// One active retention hold, if this replica has applied it (I-A7: the
+    /// release record's scope).
+    pub async fn retention_hold(
+        &self,
+        hold_id: &str,
+    ) -> Option<super::commands::RetentionHoldRecord> {
+        self.inner
+            .lock()
+            .await
+            .retention_holds
+            .get(hold_id)
+            .cloned()
+    }
+
     /// ADR-051 rev 2 / D28e: the active retention holds.
     #[cfg(test)]
     pub async fn retention_holds(
@@ -689,6 +871,7 @@ impl ControlStateMachine {
             evicted_nodes: inner.evicted_nodes.clone(),
             retention_holds: inner.retention_holds.clone(),
             cluster_profile: inner.cluster_profile.clone(),
+            unmapped_shards: inner.unmapped_shards.clone(),
         }
     }
 
@@ -701,9 +884,14 @@ impl ControlStateMachine {
         inner.catalog.clone()
     }
 
+    /// Where `source` lives, for naming a split's namespace (D41 architect
+    /// verdict). The same function apply checks the claim against.
+    pub async fn split_owner(&self, source: ShardId) -> ShardOwner {
+        self.inner.lock().await.owner_of(source)
+    }
+
     /// Get a single namespace's shard map. `None` if the namespace
     /// has not been created via `CreateNamespace` yet.
-    #[allow(dead_code)] // exposed for future read-side admin RPCs
     pub async fn namespace(&self, namespace_id: &str) -> Option<NamespaceShardMapSnapshot> {
         let inner = self.inner.lock().await;
         inner.namespaces.get(namespace_id).cloned()
@@ -726,6 +914,7 @@ impl RaftSnapshotBuilder<C> for ControlStateMachine {
             evicted_nodes: inner.evicted_nodes.clone(),
             retention_holds: inner.retention_holds.clone(),
             cluster_profile: inner.cluster_profile.clone(),
+            unmapped_shards: inner.unmapped_shards.clone(),
         };
         let data = serde_json::to_vec(&snap).map_err(io::Error::other)?;
         let snapshot_id = format!(
@@ -779,7 +968,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
                 let response = match &entry.payload {
                     EntryPayload::Blank => ControlResponse::Applied,
                     EntryPayload::Normal(cmd) => {
-                        let r = inner.apply_command(cmd);
+                        let (r, dispatch) = inner.apply_outcome(cmd);
                         if let Some(m) = self.metrics.as_ref() {
                             m.record_apply(super::ClusterControlMetrics::op_label(cmd));
                         }
@@ -791,7 +980,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
                             ControlCommand::SetNodeDraining { node_id, .. }
                                 if inner.evicted_nodes.contains(node_id)
                         );
-                        if !evicted_noop {
+                        if dispatch && !evicted_noop {
                             hook_dispatch.push(cmd.clone());
                         }
                         r
@@ -923,6 +1112,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
         inner.evicted_nodes = snap.evicted_nodes;
         inner.retention_holds = snap.retention_holds;
         inner.cluster_profile = snap.cluster_profile;
+        inner.unmapped_shards = snap.unmapped_shards;
         if let Some(fence) = self.reclaim_fence.as_ref() {
             fence.set_held(inner.retention_holds.len());
         }
@@ -943,6 +1133,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
             evicted_nodes: inner.evicted_nodes.clone(),
             retention_holds: inner.retention_holds.clone(),
             cluster_profile: inner.cluster_profile.clone(),
+            unmapped_shards: inner.unmapped_shards.clone(),
         };
         let data = serde_json::to_vec(&snap).map_err(io::Error::other)?;
         let meta = SnapshotMetaOf::<C> {
@@ -1140,6 +1331,7 @@ mod tests {
             evicted_nodes: std::collections::BTreeSet::new(),
             retention_holds: std::collections::BTreeMap::new(),
             cluster_profile: None,
+            unmapped_shards: std::collections::BTreeMap::new(),
         };
         let data = serde_json::to_vec(&snap).unwrap();
         let meta = SnapshotMetaOf::<C> {
@@ -1205,14 +1397,15 @@ mod tests {
     #[test]
     fn record_split_replaces_source_with_two_halves() {
         let mut sm = StateMachineInner::new();
+        sm.mapped_splits = true;
         sm.apply_command(&ControlCommand::CreateNamespace {
             namespace_id: ns(),
             tenant_id: org(),
             shards: vec![full_range(shard(1))],
             fidelity: NamespaceFidelity::default(),
         });
-        let mut midpoint = [0u8; 32];
-        midpoint[0] = 0x80;
+        // ADR-033 §3: a split is at the source range's midpoint.
+        let midpoint = kiseki_log::auto_split::compute_midpoint(&[0u8; 32], &[0xFFu8; 32]).unwrap();
         let resp = sm.apply_command(&ControlCommand::RecordSplit {
             namespace_id: ns(),
             source_shard_id: shard(1),
@@ -1240,14 +1433,15 @@ mod tests {
     #[test]
     fn record_split_is_idempotent_when_new_shard_already_present() {
         let mut sm = StateMachineInner::new();
+        sm.mapped_splits = true;
         sm.apply_command(&ControlCommand::CreateNamespace {
             namespace_id: ns(),
             tenant_id: org(),
             shards: vec![full_range(shard(1))],
             fidelity: NamespaceFidelity::default(),
         });
-        let mut midpoint = [0u8; 32];
-        midpoint[0] = 0x80;
+        // ADR-033 §3: a split is at the source range's midpoint.
+        let midpoint = kiseki_log::auto_split::compute_midpoint(&[0u8; 32], &[0xFFu8; 32]).unwrap();
         let cmd = ControlCommand::RecordSplit {
             namespace_id: ns(),
             source_shard_id: shard(1),
@@ -1357,6 +1551,7 @@ mod tests {
             evicted_nodes: std::collections::BTreeSet::new(),
             retention_holds: std::collections::BTreeMap::new(),
             cluster_profile: None,
+            unmapped_shards: std::collections::BTreeMap::new(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -1607,6 +1802,7 @@ mod tests {
             evicted_nodes: std::collections::BTreeSet::new(),
             retention_holds: std::collections::BTreeMap::new(),
             cluster_profile: None,
+            unmapped_shards: std::collections::BTreeMap::new(),
         };
         let bytes = serde_json::to_vec(&snap).expect("serialize");
         let parsed: ControlSnapshot = serde_json::from_slice(&bytes).expect("deserialize");
@@ -1691,5 +1887,295 @@ mod tests {
                 "default policy must cover {tier:?}"
             );
         }
+    }
+}
+
+/// D41 architect verdict: the `RecordSplit` rule, deterministic in apply.
+#[cfg(test)]
+mod split_rule_tests {
+    use super::*;
+    use crate::cluster_control::commands::ShardRecord;
+
+    fn sid(n: u128) -> ShardId {
+        ShardId(uuid::Uuid::from_u128(n))
+    }
+
+    fn mid(start: [u8; 32], end: [u8; 32]) -> [u8; 32] {
+        kiseki_log::auto_split::compute_midpoint(&start, &end).expect("divisible")
+    }
+
+    /// One namespace "ns" holding shard 10 over the full range.
+    fn mapped() -> StateMachineInner {
+        let mut sm = StateMachineInner::new();
+        sm.mapped_splits = true;
+        sm.apply_command(&ControlCommand::CreateNamespace {
+            namespace_id: "ns".into(),
+            tenant_id: OrgId(uuid::Uuid::nil()),
+            shards: vec![ShardRecord {
+                shard_id: sid(10),
+                range_start: [0u8; 32],
+                range_end: [0xFFu8; 32],
+                leader_node: NodeId(1),
+                members: vec![],
+            }],
+            fidelity: NamespaceFidelity::default(),
+        });
+        sm
+    }
+
+    fn split(ns: &str, source: u128, new: u128, midpoint: [u8; 32]) -> ControlCommand {
+        ControlCommand::RecordSplit {
+            namespace_id: ns.into(),
+            source_shard_id: sid(source),
+            new_shard_id: sid(new),
+            midpoint,
+            new_leader: NodeId(2),
+            new_members: vec![NodeId(2), NodeId(3)],
+        }
+    }
+
+    fn state(sm: &StateMachineInner) -> String {
+        let mut ns: Vec<_> = sm.namespaces.values().cloned().collect();
+        ns.sort_by(|a, b| a.namespace_id.cmp(&b.namespace_id));
+        format!("{ns:?} {:?}", sm.unmapped_shards)
+    }
+
+    fn rejected(sm: &mut StateMachineInner, cmd: &ControlCommand) {
+        let before = state(sm);
+        let (r, dispatch) = sm.apply_outcome(cmd);
+        assert!(
+            matches!(r, ControlResponse::SplitRejected { .. }),
+            "{cmd}: expected a rejection, got {r}"
+        );
+        assert!(!dispatch, "{cmd}: a rejected split must fire no hook");
+        assert_eq!(state(sm), before, "{cmd}: a rejected split changes nothing");
+    }
+
+    #[test]
+    fn a_split_of_a_mapped_shard_at_its_midpoint_is_recorded() {
+        let mut sm = mapped();
+        let m = mid([0u8; 32], [0xFFu8; 32]);
+        let (r, dispatch) = sm.apply_outcome(&split("ns", 10, 11, m));
+        assert_eq!(
+            r,
+            ControlResponse::SplitRecorded {
+                new_shard_id: sid(11)
+            }
+        );
+        assert!(dispatch);
+        let map = &sm.namespaces["ns"];
+        assert_eq!(map.shards.len(), 2);
+        assert_eq!(map.version, 2);
+        assert_eq!(map.shards[0].range_end, m);
+        assert_eq!(map.shards[1].range_start, m);
+    }
+
+    /// F1: every shortcut that used to fall through to the hook.
+    #[test]
+    fn a_rejected_split_changes_nothing_and_fires_no_hook() {
+        let m = mid([0u8; 32], [0xFFu8; 32]);
+        let mut sm = mapped();
+        rejected(&mut sm, &split("ns", 99, 11, m)); // unknown source
+        rejected(&mut sm, &split("ns", 10, 10, m)); // new id = the source
+        rejected(&mut sm, &split("", 1, 10, m)); // new id = a mapped shard
+        rejected(&mut sm, &split("ns", 10, 1, m)); // new id = the root
+        rejected(&mut sm, &split("no-such-ns", 10, 11, m)); // wrong namespace
+        rejected(&mut sm, &split("", 10, 11, m)); // mapped source named map-less
+        let mut wrong = m;
+        wrong[31] ^= 1;
+        rejected(&mut sm, &split("ns", 10, 11, wrong)); // not the midpoint
+        rejected(
+            &mut sm,
+            &ControlCommand::RecordSplit {
+                namespace_id: "ns".into(),
+                source_shard_id: sid(10),
+                new_shard_id: sid(11),
+                midpoint: m,
+                new_leader: NodeId(2),
+                new_members: vec![NodeId(1), NodeId(3)],
+            },
+        ); // members omit the leader
+    }
+
+    /// F4: of two splits of one source, the second is refused everywhere.
+    #[test]
+    fn a_second_split_against_the_old_range_is_refused() {
+        let m = mid([0u8; 32], [0xFFu8; 32]);
+        let mut sm = mapped();
+        assert!(sm.apply_outcome(&split("ns", 10, 11, m)).1);
+        rejected(&mut sm, &split("ns", 10, 12, m));
+    }
+
+    /// F3: a retry after a half-failed split recomputes the old midpoint
+    /// under a new id; it must not cut a degenerate shard.
+    #[test]
+    fn a_retry_after_a_half_failed_split_is_refused() {
+        let m = mid([0u8; 32], [0xFFu8; 32]);
+        let mut sm = mapped();
+        sm.apply_outcome(&split("ns", 10, 11, m));
+        rejected(&mut sm, &split("ns", 10, 13, m));
+    }
+
+    #[test]
+    fn an_exact_retry_of_a_committed_split_is_recorded_once() {
+        let m = mid([0u8; 32], [0xFFu8; 32]);
+        let mut sm = mapped();
+        let cmd = split("ns", 10, 11, m);
+        assert!(sm.apply_outcome(&cmd).1);
+        let before = state(&sm);
+        let (r, dispatch) = sm.apply_outcome(&cmd);
+        assert_eq!(
+            r,
+            ControlResponse::SplitRecorded {
+                new_shard_id: sid(11)
+            }
+        );
+        assert!(!dispatch, "a duplicate fires no hook");
+        assert_eq!(state(&sm), before);
+    }
+
+    #[test]
+    fn bootstrap_lineage_splits_are_recorded_in_the_registry() {
+        let mut sm = StateMachineInner::new();
+        let root_mid = mid([0u8; 32], [0xFFu8; 32]);
+        let (r, dispatch) = sm.apply_outcome(&split("", 1, 20, root_mid));
+        assert_eq!(
+            r,
+            ControlResponse::SplitRecorded {
+                new_shard_id: sid(20)
+            }
+        );
+        assert!(dispatch, "the new group is created");
+        assert_eq!(sm.unmapped_shards[&sid(1).0].range_end, root_mid);
+        assert_eq!(sm.unmapped_shards[&sid(20).0].range_start, root_mid);
+        // The child splits too.
+        let child_mid = mid(root_mid, [0xFFu8; 32]);
+        assert!(sm.apply_outcome(&split("", 20, 21, child_mid)).1);
+        // An unknown map-less source does not.
+        rejected(&mut sm, &split("", 77, 78, root_mid));
+        // Nor does a bootstrap split that names a namespace.
+        rejected(&mut sm, &split("ns", 1, 22, mid([0u8; 32], root_mid)));
+    }
+
+    #[test]
+    fn a_retiring_source_is_not_split() {
+        let mut sm = mapped();
+        sm.namespaces.get_mut("ns").unwrap().shards[0].is_retiring = true;
+        rejected(&mut sm, &split("ns", 10, 11, mid([0u8; 32], [0xFFu8; 32])));
+    }
+
+    /// A shard in two maps is ambiguous, whatever the insertion order.
+    #[test]
+    fn an_ambiguous_source_is_refused_in_any_order() {
+        for order in [["a", "b"], ["b", "a"]] {
+            let mut sm = StateMachineInner::new();
+            for ns in order {
+                sm.apply_command(&ControlCommand::CreateNamespace {
+                    namespace_id: ns.into(),
+                    tenant_id: OrgId(uuid::Uuid::nil()),
+                    shards: vec![ShardRecord {
+                        shard_id: sid(10),
+                        range_start: [0u8; 32],
+                        range_end: [0xFFu8; 32],
+                        leader_node: NodeId(1),
+                        members: vec![],
+                    }],
+                    fidelity: NamespaceFidelity::default(),
+                });
+            }
+            assert_eq!(sm.owner_of(sid(10)), ShardOwner::Ambiguous);
+            rejected(&mut sm, &split("a", 10, 11, mid([0u8; 32], [0xFFu8; 32])));
+        }
+    }
+
+    /// Review M1–M3: the registry rides every snapshot path. A follower that
+    /// catches up by snapshot must accept the child split the leader
+    /// accepts, or the replicas diverge.
+    #[tokio::test]
+    async fn a_snapshot_carries_the_registry_to_a_follower() {
+        let root_mid = mid([0u8; 32], [0xFFu8; 32]);
+        let child = split("", 20, 21, mid(root_mid, [0xFFu8; 32]));
+        let mut leader = ControlStateMachine::new();
+        {
+            let mut inner = leader.inner.lock().await;
+            assert!(inner.apply_outcome(&split("", 1, 20, root_mid)).1);
+            inner.last_applied_log = Some({
+                use openraft::vote::RaftLeaderId;
+                LogIdOf::<C>::new(
+                    openraft::vote::leader_id_adv::CommittedLeaderId::new(1, 1).to_committed(),
+                    3,
+                )
+            });
+        }
+        let built = leader.build_snapshot().await.unwrap();
+        let current = leader
+            .get_current_snapshot()
+            .await
+            .unwrap()
+            .expect("applied");
+        for snap in [built, current] {
+            let mut follower = ControlStateMachine::new();
+            follower
+                .install_snapshot(&snap.meta, snap.snapshot)
+                .await
+                .unwrap();
+            let mut inner = follower.inner.lock().await;
+            assert_eq!(inner.unmapped_shards.len(), 2);
+            assert!(
+                inner.apply_outcome(&child).1,
+                "the follower accepts the child split"
+            );
+        }
+    }
+
+    /// Review M4: an exact retry matches start, leader and members; any
+    /// other collision with an existing id is refused.
+    #[test]
+    fn a_retry_with_other_leader_or_members_is_refused() {
+        let m = mid([0u8; 32], [0xFFu8; 32]);
+        let mut sm = mapped();
+        assert!(sm.apply_outcome(&split("ns", 10, 11, m)).1);
+        let mut other_leader = split("ns", 10, 11, m);
+        let mut other_members = split("ns", 10, 11, m);
+        if let ControlCommand::RecordSplit { new_leader, .. } = &mut other_leader {
+            *new_leader = NodeId(3); // the members stay [2, 3]
+        }
+        if let ControlCommand::RecordSplit { new_members, .. } = &mut other_members {
+            *new_members = vec![NodeId(2)];
+        }
+        rejected(&mut sm, &other_leader);
+        rejected(&mut sm, &other_members);
+    }
+
+    /// Review M5: the map stays ordered by range when a shard that is not
+    /// the last one splits.
+    #[test]
+    fn a_split_keeps_a_multi_shard_map_in_range_order() {
+        let m = mid([0u8; 32], [0xFFu8; 32]);
+        let mut sm = mapped();
+        sm.apply_outcome(&split("ns", 10, 11, m)); // [10: 0..m] [11: m..FF]
+        let q = mid([0u8; 32], m);
+        assert!(sm.apply_outcome(&split("ns", 10, 12, q)).1);
+        let starts: Vec<_> = sm.namespaces["ns"]
+            .shards
+            .iter()
+            .map(|s| s.shard_id)
+            .collect();
+        assert_eq!(starts, vec![sid(10), sid(12), sid(11)]);
+    }
+
+    #[test]
+    fn the_registry_survives_a_snapshot_and_old_snapshots_decode() {
+        let mut sm = StateMachineInner::new();
+        sm.apply_outcome(&split("", 1, 20, mid([0u8; 32], [0xFFu8; 32])));
+        let snap = ControlSnapshot {
+            unmapped_shards: sm.unmapped_shards.clone(),
+            ..ControlSnapshot::default()
+        };
+        let back: ControlSnapshot =
+            serde_json::from_slice(&serde_json::to_vec(&snap).unwrap()).unwrap();
+        assert_eq!(back.unmapped_shards, sm.unmapped_shards);
+        let old: ControlSnapshot = serde_json::from_slice(br#"{"namespaces":{}}"#).unwrap();
+        assert!(old.unmapped_shards.is_empty());
     }
 }

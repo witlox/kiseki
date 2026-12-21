@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -264,7 +264,7 @@
+         match (mapped.len(), unmapped) {
+             (0, false) => ShardOwner::Unknown,
+             (0, true) => ShardOwner::Unmapped,
+-            (1, false) => ShardOwner::Mapped(mapped.remove(0).clone()),
++            (_, false) if !mapped.is_empty() => ShardOwner::Mapped(mapped.remove(0).clone()), // MUTANT
+             _ => ShardOwner::Ambiguous,
+         }
+     }

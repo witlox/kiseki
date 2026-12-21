@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -335,7 +335,7 @@
+                     ControlResponse::SplitRecorded {
+                         new_shard_id: *new_shard_id,
+                     },
+-                    false,
++                    true, // MUTANT: a duplicate fires the hook
+                 );
+             }
+             return refuse(format!("shard {:?} already exists", new_shard_id.0));

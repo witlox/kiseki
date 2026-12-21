@@ -1,0 +1,18 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -1903,13 +1903,7 @@
+                 .as_ref()
+                 .map(|c| c.voters())
+                 .unwrap_or_default();
+-            admit_control_forward(
+-                fabric_id.as_deref(),
+-                self.production,
+-                &voters,
+-                self.self_node_id,
+-                &cmd,
+-            )?;
++            let _ = (admit_control_forward, &fabric_id, &voters); // MUTANT: handler never admits
+             let ctrl = self.cluster_control.as_ref().ok_or_else(|| {
+                 Status::failed_precondition("SubmitControlCommand: no control plane on this node")
+             })?;

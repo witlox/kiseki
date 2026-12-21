@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2489,7 +2489,7 @@
+     };
+     let caller =
+         kiseki_transport::fabric_binding::bind_fabric_identity(fabric_id, voters, production)
+-            .map_err(|e| denied(e.to_string()))?;
++            .unwrap_or(2); // MUTANT: any certificate binds
+     if caller == self_id {
+         return Err(denied(
+             "a forward may not be bound to the leader itself".into(),

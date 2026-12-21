@@ -1,7 +1,7 @@
 diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -316,7 +316,7 @@
+@@ -320,7 +320,7 @@
          audit
              .append_committed(self.admin_record(admin, format!("{action}: requested")))
              .await

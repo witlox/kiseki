@@ -361,6 +361,33 @@ every other RPC here. It lives on this service, not on `ControlService`,
 because `ControlService` is implemented in `kiseki-control`, which cannot
 reach the server's control-plane Raft group. The surface is 27 RPCs.
 
+> **Amended 2026-12-21 (owner decision D41).** A node credential acting
+> outside its forwarding role is inside A-E4 for clause (A), so this RPC
+> binds its caller rather than trusting it. The plaintext posture above
+> gives way:
+> - The RPC carries only the commands a follower forwards: `RecordSplit`,
+>   `SetRetentionHold`, `ReleaseRetentionHold`, and `RecordMerge` once
+>   merge is wired. Anything else is refused (PERMISSION_DENIED).
+> - A production leader **refuses a plaintext call**, as it does for
+>   `ForwardAuditEvent`. A dev or test leader still admits one, unbound.
+> - Under TLS the caller's one fabric id must bind to exactly one current
+>   control-plane voter other than the leader itself (D32a binding).
+> - A `RecordSplit` must name the caller as the new shard's leader.
+> - Still owed: the leader's relay record, "node N committed C, claiming
+>   admin A", committed before proposing.
+>   A split's payload is checked in control-plane **apply**, the same way
+>   on every replica, for forwarded and local proposals alike (architect
+>   verdict, 2026-12-21):
+>   - the source must have exactly one owner, and the command must name it;
+>   - the midpoint must be exactly the source range's midpoint (ADR-033 §3);
+>   - non-empty members must include the new leader;
+>   - an existing new shard id is refused unless the command is an exact
+>     retry.
+>
+>   A refused or duplicate split fires no apply hook. Still open: a bound
+>   voter can split a shard it does not lead, because the map's
+>   `leader_node` is best-effort and not checked.
+
 ### Amendment (2026-12-20): internal `ForwardAuditEvent`
 
 D29a step 2c-2 / D38b S3, with owner decision D38a (audit forwarding goes over

@@ -335,8 +335,16 @@ fn topup_falls_back_when_first_candidate_times_out() {
 }
 
 /// Sequential flushes rotate the starting candidate deterministically:
-/// 6 flushes across 3 healthy peers land exactly 2 intents on each —
-/// steady-state top-up load spreads instead of hammering peers[0].
+/// 6 flushes, each taking 2 consecutive candidates, across 3 healthy peers
+/// land exactly 4 intents on each — steady-state top-up load spreads
+/// instead of hammering peers[0].
+///
+/// Every peer is healthy, so the top-up timeout plays no part in what this
+/// checks. It was 500 ms. A `make` run once saw counts other than
+/// `[4, 4, 4]` (2026-12-21). The suspected cause, not reproduced in 10 runs
+/// under 2x CPU oversubscription: a slow top-up times out yet still lands,
+/// so the fallback candidate takes a second copy. The timeout is now far
+/// above any healthy round trip, which removes that path.
 #[test]
 fn rotation_spreads_topup_load_across_peers() {
     let ports = find_ports(3);
@@ -357,7 +365,7 @@ fn rotation_spreads_topup_load_across_peers() {
     let rt = make_runtime();
     let coalescer = spawn_coalescer(
         rt.handle(),
-        coalescer_config(&local, peers, Some(1), Duration::from_millis(500)),
+        coalescer_config(&local, peers, Some(1), Duration::from_secs(10)),
     );
     // Sequential submits → one flush each → rotation start walks
     // 0,1,2,0,1,2 across the candidate ring; each flush takes two

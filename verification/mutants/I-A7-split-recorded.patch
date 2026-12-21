@@ -1,7 +1,7 @@
 diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -1532,7 +1532,7 @@
+@@ -1543,7 +1543,7 @@
                  // The new shard is named up front: a failure after
                  // `RecordSplit` commits is recorded as refused, and the trail
                  // must still identify the shard that now exists in topology.

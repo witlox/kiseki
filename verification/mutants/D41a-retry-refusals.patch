@@ -1,0 +1,20 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2509,15 +2509,7 @@
+ /// once (D41 architect verdict: `submit_control` used to retry
+ /// `PERMISSION_DENIED` for 15 s and answer `UNAVAILABLE`).
+ const fn forward_error_is_transient(code: tonic::Code) -> bool {
+-    matches!(
+-        code,
+-        tonic::Code::Unavailable
+-            | tonic::Code::Unknown
+-            | tonic::Code::DeadlineExceeded
+-            | tonic::Code::Cancelled
+-            | tonic::Code::Aborted
+-            | tonic::Code::ResourceExhausted
+-    )
++    true // MUTANT: every failure retried
+ }
+ 
+ /// A deterministic refusal from control-plane apply, as

@@ -77,6 +77,9 @@ pub struct StorageAdminGrpc {
     /// In-flight evacuation registry (ADR-025 W4). `None` =
     /// `CancelEvacuation` returns `FailedPrecondition`.
     evacuations: Option<Arc<EvacuationRegistry>>,
+    /// Whether the cluster runs under the production profile. Production
+    /// refuses a plaintext `SubmitControlCommand` (D41).
+    production: bool,
     /// On-demand scrub trigger (ADR-025 W4). `None` =
     /// `TriggerScrub` / `RepairChunk` return `FailedPrecondition`
     /// (which is what a single-node cluster sees today since the
@@ -105,10 +108,10 @@ pub struct StorageAdminGrpc {
     /// `cluster_control` is wired — the trait `LogOps` doesn't
     /// surface initialization, only the concrete type does.
     raft_store: Option<Arc<kiseki_log::RaftShardStore>>,
-    /// Bootstrap namespace id — the namespace under which the
-    /// bootstrap shard sits in the control-plane state machine.
-    /// Used to address `RecordSplit` / `RecordMerge` commands at
-    /// the right namespace map. Defaults to `Uuid::nil()` when
+    /// Bootstrap namespace id, still named by `RecordMerge` only. No
+    /// namespace map holds the bootstrap shard: `RecordSplit` names the
+    /// source's owner as the control plane resolves it (D41, 2026-12-21),
+    /// and the merge path is owed the same change before it is wired. Defaults to `Uuid::nil()` when
     /// running with no control-plane wiring.
     bootstrap_namespace: String,
     /// Node id → data-port `host:port` map for forwarding admin
@@ -167,6 +170,7 @@ impl StorageAdminGrpc {
             tuning: None,
             maintenance: None,
             evacuations: None,
+            production: false,
             scrub: None,
             pool_mutations: None,
             log_store: None,
@@ -430,9 +434,8 @@ impl StorageAdminGrpc {
     /// When wired, `SplitShard` / `MergeShards` go through the
     /// control-plane consensus layer so every node creates the
     /// new per-shard Raft group locally on apply. The
-    /// `bootstrap_namespace` parameter selects which namespace
-    /// the bootstrap shard sits in (`Uuid::from_u128(1)` matches
-    /// what `runtime::run_main` seeds).
+    /// `bootstrap_namespace` is named by `RecordMerge` only; splits
+    /// resolve their namespace from the control plane (D41).
     /// Node-to-node admin calls (forwarding to a shard or control-plane
     /// leader) dial the peer's data port with this TLS client config: the
     /// cluster CA and this node's fabric certificate (ADR-025, 2026-12-15
@@ -440,6 +443,14 @@ impl StorageAdminGrpc {
     #[must_use]
     pub fn with_peer_tls(mut self, tls: tonic::transport::ClientTlsConfig) -> Self {
         self.peer_tls = Some(tls);
+        self
+    }
+
+    /// Builder: the cluster's profile (D41). Unset means dev/test posture,
+    /// which only tests rely on; the runtime always sets it.
+    #[must_use]
+    pub fn with_production_profile(mut self, production: bool) -> Self {
+        self.production = production;
         self
     }
 
@@ -1523,10 +1534,10 @@ impl StorageAdminService for StorageAdminGrpc {
             }
             let shard = parse_shard_id(&r.shard_id)?;
             let new_shard = ShardId(uuid::Uuid::new_v4());
-            // I-A7 (shard topology changes), route (a): the request is
-            // committed before `RecordSplit` carries the change, and the
-            // outcome after. A split the audit log cannot record is not
-            // attempted.
+            // I-A7 (shard topology changes), route (a), owner decision
+            // 2026-12-21 (R1 rev 4): the request is committed before
+            // `RecordSplit` carries the change, and the outcome after. A split
+            // the audit log cannot record is not attempted.
             self.audited(
                 &admin,
                 // The new shard is named up front: a failure after
@@ -1551,8 +1562,9 @@ impl StorageAdminService for StorageAdminGrpc {
                             Status::internal(format!("split: read source: {e}"))
                         }
                     })?;
-                    // I-L6 split point via the Anneal-verified full-width
-                    // `(start + end) / 2`. The per-byte form this replaces
+                    // I-L6 split point via the full-width `(start + end) / 2`
+                    // (tested in `auto_split.rs`; no Lean or Anneal unit covers it,
+                    // though this comment claimed one until 2026-12-21). The per-byte form this replaces
                     // (`start[i]/2 + end[i]/2`) drops the carry between bytes, and
                     // the error compounds as ranges narrow: three successive
                     // lower-half splits from a default 64-shard topology put the
@@ -1600,8 +1612,34 @@ impl StorageAdminService for StorageAdminGrpc {
                         // 1. Replicate the topology mutation. Apply hook on
                         //    every node registers the new shard's per-shard
                         //    Raft group with its multiplexed listener.
+                        // The source's owner, by the same function apply checks
+                        // (D41 architect verdict). Splits of namespace-mapped shards
+                        // wait on gateway hydration of `RecordSplit` (slice B):
+                        // until then the gateway would never learn of the new shard.
+                        let owner = match self.cluster_control.as_ref() {
+                            Some(ctrl) => ctrl.state().split_owner(shard).await,
+                            None => crate::cluster_control::state_machine::ShardOwner::Unknown,
+                        };
+                        let namespace_id = match owner {
+                            crate::cluster_control::state_machine::ShardOwner::Unmapped => {
+                                String::new()
+                            }
+                            crate::cluster_control::state_machine::ShardOwner::Mapped(ns) => {
+                                return Err(Status::failed_precondition(format!(
+                                    "SplitShard: shard {} belongs to namespace {ns}; splits of \
+                             namespace-mapped shards wait on gateway map hydration",
+                                    shard.0
+                                )))
+                            }
+                            other => {
+                                return Err(Status::failed_precondition(format!(
+                            "SplitShard: shard {} cannot be split: {other:?} in the control plane",
+                            shard.0
+                        )))
+                            }
+                        };
                         let cmd = crate::cluster_control::ControlCommand::RecordSplit {
-                            namespace_id: self.bootstrap_namespace.clone(),
+                            namespace_id,
                             source_shard_id: shard,
                             new_shard_id: new_shard,
                             midpoint,
@@ -1623,7 +1661,16 @@ impl StorageAdminService for StorageAdminGrpc {
                                 )
                             }),
                         };
-                        self.submit_control(cmd, "split").await?;
+                        let response = self.submit_control(cmd, "split").await?;
+                        if let Some(r) = response {
+                            if r != (crate::cluster_control::ControlResponse::SplitRecorded {
+                                new_shard_id: new_shard,
+                            }) {
+                                return Err(Status::internal(format!(
+                                    "SplitShard: the control plane answered {r}"
+                                )));
+                            }
+                        }
 
                         // 2. Initialize membership on the new shard's Raft
                         //    group (this node is the new leader). Retry
@@ -1861,7 +1908,65 @@ impl StorageAdminService for StorageAdminGrpc {
         req: Request<pb::SubmitControlCommandRequest>,
     ) -> Result<Response<pb::SubmitControlCommandResponse>, Status> {
         self.with_obs("StorageAdminService.SubmitControlCommand", || async move {
-            admit_fabric_caller(&req)?;
+            // The certificate's fabric id. A TLS connection without a client
+            // certificate, or one that names no unique fabric id, is refused;
+            // a plaintext connection carries `None` (D41).
+            let fabric_id =
+                if req
+                    .extensions()
+                    .get::<tonic::transport::server::TlsConnectInfo<
+                        tonic::transport::server::TcpConnectInfo,
+                    >>()
+                    .is_some()
+                {
+                    let leaf = peer_leaf(&req).ok_or_else(|| {
+                        Status::permission_denied(
+                            "SubmitControlCommand: client certificate required",
+                        )
+                    })?;
+                    Some(
+                        kiseki_transport::roles::unique_cluster_role_id(
+                            &leaf,
+                            kiseki_transport::roles::ROLE_FABRIC,
+                        )
+                        .ok_or_else(|| {
+                            Status::permission_denied(
+                                "SubmitControlCommand: the certificate names no unique fabric id",
+                            )
+                        })?,
+                    )
+                } else {
+                    None
+                };
+            let cmd: crate::cluster_control::ControlCommand =
+                serde_json::from_slice(&req.get_ref().command_json).map_err(|e| {
+                    Status::invalid_argument(format!("SubmitControlCommand: bad command: {e}"))
+                })?;
+            // Only what a forwarding path sends (architect verdict
+            // 2026-12-21): every other command is proposed locally by the
+            // node that decides it, so over this RPC it could only be a
+            // bypass, e.g. `RecordMerge` around `MergeShards`' refusal.
+            if !forwardable(&cmd, MERGE_COPY_AND_RETIRE_WIRED) {
+                return Err(Status::permission_denied(format!(
+                    "SubmitControlCommand: {cmd} is not forwarded; it is proposed only \
+                     by the node that decides it"
+                )));
+            }
+            // Admission before the control-plane lookup, so a refused caller
+            // learns nothing about this node. Without a control plane there
+            // are no voters, and a certificate binds to none.
+            let voters = self
+                .cluster_control
+                .as_ref()
+                .map(|c| c.voters())
+                .unwrap_or_default();
+            admit_control_forward(
+                fabric_id.as_deref(),
+                self.production,
+                &voters,
+                self.self_node_id,
+                &cmd,
+            )?;
             let ctrl = self.cluster_control.as_ref().ok_or_else(|| {
                 Status::failed_precondition("SubmitControlCommand: no control plane on this node")
             })?;
@@ -1870,18 +1975,15 @@ impl StorageAdminService for StorageAdminGrpc {
                     "SubmitControlCommand: this node is not the control-plane leader",
                 ));
             }
-            let cmd: crate::cluster_control::ControlCommand =
-                serde_json::from_slice(&req.get_ref().command_json).map_err(|e| {
-                    Status::invalid_argument(format!("SubmitControlCommand: bad command: {e}"))
-                })?;
             let submitted = if req.get_ref().wait_for_voters {
                 ctrl.submit_and_wait_for_voters(cmd, CONTROL_VOTER_WAIT)
                     .await
-                    .map(|_| ())
             } else {
-                ctrl.submit(cmd).await.map(|_| ())
+                ctrl.submit(cmd).await
             };
-            submitted.map_err(|e| Status::unavailable(format!("SubmitControlCommand: {e}")))?;
+            let response =
+                submitted.map_err(|e| Status::unavailable(format!("SubmitControlCommand: {e}")))?;
+            refused_by_control_plane("SubmitControlCommand", &response)?;
             Ok(Response::new(pb::SubmitControlCommandResponse {}))
         })
         .await
@@ -2227,7 +2329,7 @@ impl StorageAdminGrpc {
         &self,
         cmd: crate::cluster_control::ControlCommand,
         op: &'static str,
-    ) -> Result<(), Status> {
+    ) -> Result<Option<crate::cluster_control::ControlResponse>, Status> {
         let ctrl = self.cluster_control.as_ref().ok_or_else(|| {
             Status::failed_precondition(format!("{op}: no control plane on this node"))
         })?;
@@ -2239,7 +2341,11 @@ impl StorageAdminGrpc {
             match ctrl.raft().current_leader().await {
                 Some(leader) if leader == self.self_node_id => match ctrl.submit(cmd.clone()).await
                 {
-                    Ok(_) => return Ok(()),
+                    Ok(response) => {
+                        // A refusal from apply is deterministic: never retried.
+                        refused_by_control_plane(op, &response)?;
+                        return Ok(Some(response));
+                    }
                     Err(e) => last = e.to_string(),
                 },
                 Some(leader) => match self.admin_addr_of(leader) {
@@ -2251,7 +2357,15 @@ impl StorageAdminGrpc {
                             })
                             .await
                         {
-                            Ok(_) => return Ok(()),
+                            Ok(_) => return Ok(None),
+                            // A definitive refusal keeps its code and is not
+                            // retried; only transient failures are.
+                            Err(s) if !forward_error_is_transient(s.code()) => {
+                                return Err(Status::new(
+                                    s.code(),
+                                    format!("{op}: node-{leader}: {}", s.message()),
+                                ))
+                            }
                             Err(s) => last = format!("node-{leader}: {}", s.message()),
                         },
                         Err(s) => last = s.message().to_owned(),
@@ -2377,6 +2491,31 @@ pub(crate) const CONTROL_VOTER_WAIT: std::time::Duration = std::time::Duration::
 /// each with a failing test first.
 const MERGE_COPY_AND_RETIRE_WIRED: bool = false;
 
+/// Whether `SubmitControlCommand` may carry `cmd`: only the commands a
+/// follower forwards to the control-plane leader. Exhaustive, with no `_`
+/// arm, so a new command does not compile until it is classified (ADR-057
+/// §2b.2).
+const fn forwardable(cmd: &crate::cluster_control::ControlCommand, merge_wired: bool) -> bool {
+    use crate::cluster_control::ControlCommand as C;
+    match cmd {
+        // `SplitShard` on a source leader that does not lead the control
+        // plane; retention holds placed through a follower.
+        C::RecordSplit { .. } | C::SetRetentionHold { .. } | C::ReleaseRetentionHold { .. } => true,
+        // `MergeShards` forwards it once merge's copy and retire are wired.
+        C::RecordMerge { .. } => merge_wired,
+        // Proposed locally by the node that decides them, or (placement
+        // policy, workload params, retire) by nothing in production.
+        C::CreateNamespace { .. }
+        | C::RetireShard { .. }
+        | C::UpsertNodeInventory { .. }
+        | C::SetPlacementPolicy { .. }
+        | C::SetWorkloadParams { .. }
+        | C::SetNodeEvicted { .. }
+        | C::SetNodeDraining { .. }
+        | C::SetClusterProfile { .. } => false,
+    }
+}
+
 /// Admission for node-to-node admin RPCs (`SubmitControlCommand`): under
 /// TLS the caller must present a fabric node certificate. A plaintext
 /// server (no TLS connect info) has the posture of every other admin RPC.
@@ -2389,23 +2528,85 @@ fn peer_leaf<T>(req: &Request<T>) -> Option<Vec<u8>> {
         .and_then(|certs| certs.first().map(|c| c.as_ref().to_vec()))
 }
 
-fn admit_fabric_caller<T>(req: &Request<T>) -> Result<(), Status> {
-    let Some(info) = req
-        .extensions()
-        .get::<tonic::transport::server::TlsConnectInfo<tonic::transport::server::TcpConnectInfo>>(
-        )
-    else {
-        return Ok(());
+/// Whether a forwarded control command's failure may be retried. Only
+/// transport-level failures are; a refusal keeps its code and returns at
+/// once (D41 architect verdict: `submit_control` used to retry
+/// `PERMISSION_DENIED` for 15 s and answer `UNAVAILABLE`).
+const fn forward_error_is_transient(code: tonic::Code) -> bool {
+    matches!(
+        code,
+        tonic::Code::Unavailable
+            | tonic::Code::Unknown
+            | tonic::Code::DeadlineExceeded
+            | tonic::Code::Cancelled
+            | tonic::Code::Aborted
+            | tonic::Code::ResourceExhausted
+    )
+}
+
+/// A deterministic refusal from control-plane apply, as
+/// `FAILED_PRECONDITION` (D41 architect verdict). Every other response
+/// passes.
+fn refused_by_control_plane(
+    op: &str,
+    response: &crate::cluster_control::ControlResponse,
+) -> Result<(), Status> {
+    use crate::cluster_control::ControlResponse as R;
+    match response {
+        R::SplitRejected { reason } | R::PolicyRejected { reason } => Err(
+            Status::failed_precondition(format!("{op}: refused by the control plane: {reason}")),
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// Who may propose `cmd` through `SubmitControlCommand` (D41, owner
+/// 2026-12-21: a node credential acting outside its forwarding role is
+/// inside A-E4, so it is bound, not trusted).
+///
+/// - `fabric_id` is the certificate's unique fabric id, or `None` on a
+///   plaintext call. Production refuses plaintext. Dev and test admit it
+///   unbound, as before (ADR-025 amended).
+/// - A fabric id must bind to exactly one current control-plane voter
+///   other than this node: a leader never forwards to itself.
+/// - A `RecordSplit` names its new shard's leader; the source leader that
+///   forwards it names itself, so `new_leader` must be the caller.
+///
+/// Returns the caller's voter id, or `None` for an unbound dev/test call.
+fn admit_control_forward(
+    fabric_id: Option<&str>,
+    production: bool,
+    voters: &[(u64, String)],
+    self_id: u64,
+    cmd: &crate::cluster_control::ControlCommand,
+) -> Result<Option<u64>, Status> {
+    let denied = |why: String| Status::permission_denied(format!("SubmitControlCommand: {why}"));
+    let Some(fabric_id) = fabric_id else {
+        if production {
+            return Err(denied(
+                "a plaintext call is refused under the production profile (D41)".into(),
+            ));
+        }
+        return Ok(None);
     };
-    let certs = info
-        .peer_certs()
-        .ok_or_else(|| Status::permission_denied("client certificate required"))?;
-    let leaf = certs
-        .first()
-        .ok_or_else(|| Status::permission_denied("client cert chain empty"))?;
-    kiseki_chunk_cluster::verify_fabric_san(leaf.as_ref())
-        .map(|_| ())
-        .map_err(|_| Status::permission_denied("not a fabric-role certificate"))
+    let caller =
+        kiseki_transport::fabric_binding::bind_fabric_identity(fabric_id, voters, production)
+            .map_err(|e| denied(e.to_string()))?;
+    if caller == self_id {
+        return Err(denied(
+            "a forward may not be bound to the leader itself".into(),
+        ));
+    }
+    if let crate::cluster_control::ControlCommand::RecordSplit { new_leader, .. } = cmd {
+        if new_leader.0 != caller {
+            return Err(denied(format!(
+                "a forwarded split must name its caller (node {caller}) as the new \
+                 shard's leader, not node {}",
+                new_leader.0
+            )));
+        }
+    }
+    Ok(Some(caller))
 }
 
 pub(crate) async fn open_admin_channel(
@@ -4829,67 +5030,6 @@ mod tests {
         (grpc, shard)
     }
 
-    /// I-A7 (shard topology changes): a split is recorded before the
-    /// topology entry that carries it, then its outcome with both halves,
-    /// attributed to the admin.
-    #[tokio::test]
-    async fn a_split_is_recorded_before_and_after() {
-        use kiseki_audit::store::AuditOps;
-        let (grpc, shard) = fixture_with_log();
-        let audit = Arc::new(kiseki_audit::store::AuditLog::new());
-        let grpc = grpc.with_audit(Arc::clone(&audit) as Arc<dyn AuditOps + Send + Sync>);
-        let mut req = Request::new(pb::SplitShardRequest {
-            shard_id: shard.0.to_string(),
-            pivot_key: String::new(),
-        });
-        req.extensions_mut()
-            .insert(AdminIdentity("CN=ops-alice".into()));
-        let r = grpc.split_shard(req).await.expect("split").into_inner();
-        let trail: Vec<(String, String)> = audit
-            .query(&kiseki_audit::store::AuditQuery {
-                tenant_id: None,
-                from: kiseki_common::ids::SequenceNumber(0),
-                limit: 100,
-                event_type: None,
-            })
-            .into_iter()
-            .map(|e| (e.actor, e.description))
-            .collect();
-        let action = format!("SplitShard {} into {}", shard.0, r.right_shard_id);
-        assert_eq!(
-            trail,
-            vec![
-                ("CN=ops-alice".to_owned(), format!("{action}: requested")),
-                ("CN=ops-alice".to_owned(), format!("{action}: applied")),
-            ]
-        );
-    }
-
-    /// I-A7, route (a): a split the audit log cannot record is not made.
-    #[tokio::test]
-    async fn a_split_the_audit_log_cannot_record_is_not_made() {
-        use kiseki_audit::store::AuditOps;
-        let (grpc, shard) = fixture_with_log();
-        let log = grpc.log_store.clone().expect("log");
-        let before = log.shard_health(shard).await.expect("shard").range_end;
-        let grpc = grpc.with_audit(
-            Arc::new(kiseki_audit::testing::RefusingAudit) as Arc<dyn AuditOps + Send + Sync>
-        );
-        let err = grpc
-            .split_shard(Request::new(pb::SplitShardRequest {
-                shard_id: shard.0.to_string(),
-                pivot_key: String::new(),
-            }))
-            .await
-            .expect_err("refused");
-        assert_eq!(err.code(), tonic::Code::Unavailable);
-        assert_eq!(
-            log.shard_health(shard).await.expect("shard").range_end,
-            before,
-            "the unrecorded split took effect"
-        );
-    }
-
     #[tokio::test]
     async fn split_shard_returns_new_shard_id() {
         let (grpc, shard) = fixture_with_log();
@@ -5233,6 +5373,623 @@ mod tests {
         assert_eq!(r.expect_err("err").code(), Code::InvalidArgument);
     }
 
+    /// The split rule through the handler, against a live single-node
+    /// control plane: apply refuses a wrong midpoint (`FAILED_PRECONDITION`,
+    /// the map unchanged), and until slice B refuses a mapped shard's split
+    /// at its true midpoint too.
+    #[tokio::test]
+    async fn submit_control_command_refuses_a_split_outside_the_source_range() {
+        use crate::cluster_control::{ControlCommand as C, OpenRaftControlStore};
+        use kiseki_common::ids::{NodeId, OrgId};
+        let listener = kiseki_raft::tcp_transport::RaftRpcListener::new("127.0.0.1:0".into(), None);
+        let registry = listener.registry();
+        let mut peers = std::collections::BTreeMap::new();
+        peers.insert(1, "127.0.0.1:1".to_owned());
+        let ctrl = Arc::new(
+            OpenRaftControlStore::new(
+                1,
+                &peers,
+                None,
+                &registry,
+                Arc::new(crate::cluster_control::NoopApplyHook),
+                true,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("control store"),
+        );
+        // Not 1: that is the bootstrap shard, which no map holds.
+        let source = ShardId(uuid::Uuid::from_u128(5));
+        let mut lo = [0u8; 32];
+        lo[0] = 0x10;
+        let mut hi = [0u8; 32];
+        hi[0] = 0x80;
+        ctrl.submit(C::CreateNamespace {
+            namespace_id: "ns".into(),
+            tenant_id: OrgId(uuid::Uuid::nil()),
+            shards: vec![crate::cluster_control::commands::ShardRecord {
+                shard_id: source,
+                range_start: lo,
+                range_end: hi,
+                leader_node: NodeId(1),
+                members: vec![],
+            }],
+            fidelity: crate::cluster_control::commands::NamespaceFidelity::default(),
+        })
+        .await
+        .expect("namespace");
+        let grpc = StorageAdminGrpc {
+            self_node_id: 1,
+            cluster_control: Some(Arc::clone(&ctrl)),
+            ..StorageAdminGrpc::for_tests()
+        };
+        let split = |midpoint: [u8; 32]| pb::SubmitControlCommandRequest {
+            command_json: serde_json::to_vec(&C::RecordSplit {
+                namespace_id: "ns".into(),
+                source_shard_id: source,
+                new_shard_id: ShardId(uuid::Uuid::from_u128(2)),
+                midpoint,
+                new_leader: NodeId(1),
+                new_members: Vec::new(),
+            })
+            .unwrap(),
+            wait_for_voters: false,
+        };
+        let err = grpc
+            .submit_control_command(Request::new(split([0xff; 32])))
+            .await
+            .expect_err("outside the range");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+        let shards = |ctrl: &OpenRaftControlStore| {
+            let ctrl = ctrl.state();
+            async move { ctrl.namespace("ns").await.unwrap().shards.len() }
+        };
+        assert_eq!(shards(&ctrl).await, 1, "a refused split leaves the map");
+        let mid = kiseki_log::auto_split::compute_midpoint(&lo, &hi).unwrap();
+        // Review F5: a forwarded split of a namespace-mapped shard is
+        // refused in apply even at the right midpoint, until slice B.
+        let err = grpc
+            .submit_control_command(Request::new(split(mid)))
+            .await
+            .expect_err("mapped splits wait on slice B");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+        assert!(err.message().contains("namespace-mapped"), "{err:?}");
+        assert_eq!(shards(&ctrl).await, 1);
+    }
+
+    /// Slice A: a shard in a namespace map is not split until the gateway
+    /// learns of splits (slice B). Refused before the control plane or the
+    /// log store is touched.
+    #[tokio::test]
+    async fn split_shard_refuses_a_namespace_mapped_shard_for_now() {
+        use crate::cluster_control::{ControlCommand as C, OpenRaftControlStore};
+        use kiseki_common::ids::{NodeId, OrgId};
+        use kiseki_log::{shard::ShardConfig, MemShardStore};
+        let log: Arc<dyn LogOps + Send + Sync> = Arc::new(MemShardStore::new());
+        let shard = ShardId(uuid::Uuid::from_u128(42));
+        log.create_shard(
+            shard,
+            OrgId(uuid::Uuid::nil()),
+            NodeId(0),
+            ShardConfig::default(),
+        );
+        let before = log.shard_health(shard).await.unwrap();
+        let listener = kiseki_raft::tcp_transport::RaftRpcListener::new("127.0.0.1:0".into(), None);
+        let registry = listener.registry();
+        let mut peers = std::collections::BTreeMap::new();
+        peers.insert(1, "127.0.0.1:1".to_owned());
+        let ctrl = Arc::new(
+            OpenRaftControlStore::new(
+                1,
+                &peers,
+                None,
+                &registry,
+                Arc::new(crate::cluster_control::NoopApplyHook),
+                true,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("control store"),
+        );
+        ctrl.submit(C::CreateNamespace {
+            namespace_id: "tenant-ns".into(),
+            tenant_id: OrgId(uuid::Uuid::nil()),
+            shards: vec![crate::cluster_control::commands::ShardRecord {
+                shard_id: shard,
+                range_start: before.range_start,
+                range_end: before.range_end,
+                leader_node: NodeId(1),
+                members: vec![],
+            }],
+            fidelity: crate::cluster_control::commands::NamespaceFidelity::default(),
+        })
+        .await
+        .expect("namespace");
+        let grpc = StorageAdminGrpc {
+            self_node_id: 1,
+            cluster_control: Some(Arc::clone(&ctrl)),
+            ..StorageAdminGrpc::for_tests().with_log_store(Arc::clone(&log))
+        };
+        let err = grpc
+            .split_shard(Request::new(pb::SplitShardRequest {
+                shard_id: shard.0.to_string(),
+                pivot_key: String::new(),
+            }))
+            .await
+            .expect_err("mapped shard");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+        assert_eq!(
+            log.shard_health(shard).await.unwrap().range_end,
+            before.range_end
+        );
+        assert_eq!(
+            ctrl.state()
+                .namespace("tenant-ns")
+                .await
+                .unwrap()
+                .shards
+                .len(),
+            1,
+            "nothing proposed"
+        );
+    }
+
+    /// F3 at the handler: the control plane holds a committed split of the
+    /// bootstrap shard that the log store never carried out (half-failed,
+    /// #338). A retry recomputes the old midpoint; apply refuses it on the
+    /// local path, and the log store is not touched.
+    #[tokio::test]
+    async fn split_shard_stops_when_the_control_plane_refuses() {
+        use crate::cluster_control::state_machine::BOOTSTRAP_SHARD;
+        use crate::cluster_control::{ControlCommand as C, OpenRaftControlStore};
+        use kiseki_common::ids::{NodeId, OrgId};
+        use kiseki_log::{shard::ShardConfig, MemShardStore};
+        let log: Arc<dyn LogOps + Send + Sync> = Arc::new(MemShardStore::new());
+        log.create_shard(
+            BOOTSTRAP_SHARD,
+            OrgId(uuid::Uuid::nil()),
+            NodeId(0),
+            ShardConfig::default(),
+        );
+        let before = log.shard_health(BOOTSTRAP_SHARD).await.unwrap();
+        let listener = kiseki_raft::tcp_transport::RaftRpcListener::new("127.0.0.1:0".into(), None);
+        let registry = listener.registry();
+        let mut peers = std::collections::BTreeMap::new();
+        peers.insert(1, "127.0.0.1:1".to_owned());
+        let ctrl = Arc::new(
+            OpenRaftControlStore::new(
+                1,
+                &peers,
+                None,
+                &registry,
+                Arc::new(crate::cluster_control::NoopApplyHook),
+                true,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("control store"),
+        );
+        let mid = kiseki_log::auto_split::compute_midpoint(&before.range_start, &before.range_end)
+            .unwrap();
+        let r = ctrl
+            .submit(C::RecordSplit {
+                namespace_id: String::new(),
+                source_shard_id: BOOTSTRAP_SHARD,
+                new_shard_id: ShardId(uuid::Uuid::from_u128(77)),
+                midpoint: mid,
+                new_leader: NodeId(1),
+                new_members: vec![],
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                r,
+                crate::cluster_control::ControlResponse::SplitRecorded { .. }
+            ),
+            "{r}"
+        );
+        let grpc = StorageAdminGrpc {
+            self_node_id: 1,
+            cluster_control: Some(Arc::clone(&ctrl)),
+            ..StorageAdminGrpc::for_tests().with_log_store(Arc::clone(&log))
+        };
+        let err = grpc
+            .split_shard(Request::new(pb::SplitShardRequest {
+                shard_id: BOOTSTRAP_SHARD.0.to_string(),
+                pivot_key: String::new(),
+            }))
+            .await
+            .expect_err("the control plane refuses");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+        assert_eq!(
+            log.shard_health(BOOTSTRAP_SHARD).await.unwrap().range_end,
+            before.range_end,
+            "the log store is not split"
+        );
+    }
+
+    /// I-A7 (shard topology changes): a split is recorded before the
+    /// topology entry that carries it, then its outcome with both halves,
+    /// attributed to the admin.
+    #[tokio::test]
+    async fn a_split_is_recorded_before_and_after() {
+        use kiseki_audit::store::AuditOps;
+        let (grpc, shard) = fixture_with_log();
+        let audit = Arc::new(kiseki_audit::store::AuditLog::new());
+        let grpc = grpc.with_audit(Arc::clone(&audit) as Arc<dyn AuditOps + Send + Sync>);
+        let mut req = Request::new(pb::SplitShardRequest {
+            shard_id: shard.0.to_string(),
+            pivot_key: String::new(),
+        });
+        req.extensions_mut()
+            .insert(AdminIdentity("CN=ops-alice".into()));
+        let r = grpc.split_shard(req).await.expect("split").into_inner();
+        let trail: Vec<(String, String)> = audit
+            .query(&kiseki_audit::store::AuditQuery {
+                tenant_id: None,
+                from: kiseki_common::ids::SequenceNumber(0),
+                limit: 100,
+                event_type: None,
+            })
+            .into_iter()
+            .map(|e| (e.actor, e.description))
+            .collect();
+        let action = format!("SplitShard {} into {}", shard.0, r.right_shard_id);
+        assert_eq!(
+            trail,
+            vec![
+                ("CN=ops-alice".to_owned(), format!("{action}: requested")),
+                ("CN=ops-alice".to_owned(), format!("{action}: applied")),
+            ]
+        );
+    }
+
+    /// I-A7, route (a): a split the audit log cannot record is not made.
+    #[tokio::test]
+    async fn a_split_the_audit_log_cannot_record_is_not_made() {
+        use kiseki_audit::store::AuditOps;
+        let (grpc, shard) = fixture_with_log();
+        let log = grpc.log_store.clone().expect("log");
+        let before = log.shard_health(shard).await.expect("shard").range_end;
+        let grpc = grpc.with_audit(
+            Arc::new(kiseki_audit::testing::RefusingAudit) as Arc<dyn AuditOps + Send + Sync>
+        );
+        let err = grpc
+            .split_shard(Request::new(pb::SplitShardRequest {
+                shard_id: shard.0.to_string(),
+                pivot_key: String::new(),
+            }))
+            .await
+            .expect_err("refused");
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            log.shard_health(shard).await.expect("shard").range_end,
+            before,
+            "the unrecorded split took effect"
+        );
+    }
+
+    #[test]
+    fn only_transport_failures_of_a_forward_are_retried() {
+        use tonic::Code as K;
+        // An h2 reset mid-call surfaces as Cancelled; a retry is safe
+        // because the same command is resent and apply records an exact
+        // retry once.
+        for code in [
+            K::Unavailable,
+            K::Unknown,
+            K::DeadlineExceeded,
+            K::Cancelled,
+            K::Aborted,
+            K::ResourceExhausted,
+        ] {
+            assert!(forward_error_is_transient(code), "{code:?}");
+        }
+        for code in [
+            K::FailedPrecondition,
+            K::PermissionDenied,
+            K::InvalidArgument,
+            K::NotFound,
+            K::Internal,
+            K::Unauthenticated,
+        ] {
+            assert!(!forward_error_is_transient(code), "{code:?}");
+        }
+    }
+
+    /// D41: the admission rule for a forwarded control command.
+    #[test]
+    fn a_forwarded_control_command_is_bound_to_one_other_voter() {
+        use crate::cluster_control::ControlCommand as C;
+        use kiseki_common::ids::NodeId;
+        let voters = vec![
+            (1, "node-1.cluster:9100".to_owned()),
+            (2, "node-2.cluster:9100".to_owned()),
+            (3, "node-3.cluster:9100".to_owned()),
+        ];
+        let hold = C::ReleaseRetentionHold {
+            hold_id: "h".into(),
+        };
+        let split = |leader| C::RecordSplit {
+            namespace_id: "ns".into(),
+            source_shard_id: ShardId(uuid::Uuid::from_u128(1)),
+            new_shard_id: ShardId(uuid::Uuid::from_u128(2)),
+            midpoint: [0x7f; 32],
+            new_leader: NodeId(leader),
+            new_members: Vec::new(),
+        };
+        let code = |r: Result<Option<u64>, Status>| r.map_err(|e| e.code());
+        // Plaintext: refused in production, unbound in dev and test.
+        assert_eq!(
+            code(admit_control_forward(None, true, &voters, 1, &hold)),
+            Err(tonic::Code::PermissionDenied)
+        );
+        assert_eq!(
+            code(admit_control_forward(None, false, &voters, 1, &hold)),
+            Ok(None)
+        );
+        // A voter's certificate binds to that voter.
+        assert_eq!(
+            code(admit_control_forward(
+                Some("node-2.cluster"),
+                true,
+                &voters,
+                1,
+                &hold
+            )),
+            Ok(Some(2))
+        );
+        // Not a voter; and the leader's own identity.
+        assert_eq!(
+            code(admit_control_forward(
+                Some("node-9.cluster"),
+                true,
+                &voters,
+                1,
+                &hold
+            )),
+            Err(tonic::Code::PermissionDenied)
+        );
+        assert_eq!(
+            code(admit_control_forward(
+                Some("node-1.cluster"),
+                true,
+                &voters,
+                1,
+                &hold
+            )),
+            Err(tonic::Code::PermissionDenied)
+        );
+        // A split names its caller as the new shard's leader, and no other.
+        assert_eq!(
+            code(admit_control_forward(
+                Some("node-2.cluster"),
+                true,
+                &voters,
+                1,
+                &split(2)
+            )),
+            Ok(Some(2))
+        );
+        assert_eq!(
+            code(admit_control_forward(
+                Some("node-2.cluster"),
+                true,
+                &voters,
+                1,
+                &split(3)
+            )),
+            Err(tonic::Code::PermissionDenied)
+        );
+    }
+
+    /// D41 at the handler: under the production profile a plaintext call is
+    /// refused before anything else is consulted.
+    #[tokio::test]
+    async fn plaintext_submit_control_command_refused_in_production() {
+        let (grpc, _shard) = fixture_with_log();
+        let grpc = grpc.with_production_profile(true);
+        let err = grpc
+            .submit_control_command(Request::new(pb::SubmitControlCommandRequest {
+                command_json: serde_json::to_vec(
+                    &crate::cluster_control::ControlCommand::ReleaseRetentionHold {
+                        hold_id: "h".into(),
+                    },
+                )
+                .unwrap(),
+                wait_for_voters: false,
+            }))
+            .await
+            .expect_err("plaintext in production");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+    }
+
+    /// Only forwarded commands cross `SubmitControlCommand`. A node
+    /// certificate cannot commit an eviction, a placement policy or, while
+    /// merge's copy and retire are unwired, a merge.
+    #[tokio::test]
+    async fn submit_control_command_refuses_unforwardable_commands() {
+        use crate::cluster_control::ControlCommand as C;
+        use kiseki_common::ids::NodeId;
+        let (grpc, _shard) = fixture_with_log();
+        let refused = [
+            C::SetNodeEvicted { node_id: NodeId(2) },
+            C::SetNodeDraining {
+                node_id: NodeId(2),
+                draining: true,
+            },
+            C::SetClusterProfile {
+                profile: "dev".into(),
+            },
+            C::RetireShard {
+                namespace_id: "ns".into(),
+                shard_id: ShardId(uuid::Uuid::from_u128(5)),
+            },
+        ];
+        for cmd in refused {
+            let err = grpc
+                .submit_control_command(Request::new(pb::SubmitControlCommandRequest {
+                    command_json: serde_json::to_vec(&cmd).unwrap(),
+                    wait_for_voters: false,
+                }))
+                .await
+                .expect_err("refused");
+            assert_eq!(err.code(), tonic::Code::PermissionDenied, "{cmd}: {err:?}");
+        }
+        // A forwarded command passes the check and then needs a control plane.
+        let err = grpc
+            .submit_control_command(Request::new(pb::SubmitControlCommandRequest {
+                command_json: serde_json::to_vec(&C::ReleaseRetentionHold {
+                    hold_id: "h".into(),
+                })
+                .unwrap(),
+                wait_for_voters: false,
+            }))
+            .await
+            .expect_err("no control plane");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+    }
+
+    /// The classification itself, for every command (review: a table, so
+    /// a re-admitted bypass or a refused forward fails here, not only in
+    /// Tier 2). The `match` being exhaustive forces a new command to be
+    /// classified; this pins that the classification is right.
+    #[test]
+    #[allow(clippy::too_many_lines)] // one table row per ControlCommand variant
+    fn every_command_is_classified_for_forwarding() {
+        use crate::cluster_control::commands::{RetentionHoldRecord, RetentionHoldScope};
+        use crate::cluster_control::ControlCommand as C;
+        use kiseki_common::ids::{NodeId, OrgId};
+        let sid = |n| ShardId(uuid::Uuid::from_u128(n));
+        let ns = || "ns".to_owned();
+        let merge = C::RecordMerge {
+            namespace_id: ns(),
+            surviving_shard_id: sid(1),
+            retired_shard_id: sid(2),
+            new_range_start: [0; 32],
+            new_range_end: [0xff; 32],
+        };
+        // (command, forwardable while merge is unwired, once it is wired)
+        let table = [
+            (
+                C::CreateNamespace {
+                    namespace_id: ns(),
+                    tenant_id: OrgId(uuid::Uuid::nil()),
+                    shards: Vec::new(),
+                    fidelity: crate::cluster_control::commands::NamespaceFidelity::default(),
+                },
+                false,
+                false,
+            ),
+            (
+                C::RecordSplit {
+                    namespace_id: ns(),
+                    source_shard_id: sid(1),
+                    new_shard_id: sid(2),
+                    midpoint: [0x7f; 32],
+                    new_leader: NodeId(1),
+                    new_members: Vec::new(),
+                },
+                true,
+                true,
+            ),
+            (merge, false, true),
+            (
+                C::RetireShard {
+                    namespace_id: ns(),
+                    shard_id: sid(3),
+                },
+                false,
+                false,
+            ),
+            (
+                C::UpsertNodeInventory {
+                    node_id: NodeId(1),
+                    inventory: kiseki_common::NodeDeviceInventory::default(),
+                },
+                false,
+                false,
+            ),
+            (
+                C::SetPlacementPolicy {
+                    policy: kiseki_common::PlacementPolicy::default(),
+                    at_ms: 0,
+                },
+                false,
+                false,
+            ),
+            (
+                C::SetWorkloadParams {
+                    params: kiseki_common::WorkloadParams::default(),
+                    at_ms: 0,
+                },
+                false,
+                false,
+            ),
+            (C::SetNodeEvicted { node_id: NodeId(2) }, false, false),
+            (
+                C::SetNodeDraining {
+                    node_id: NodeId(2),
+                    draining: true,
+                },
+                false,
+                false,
+            ),
+            (
+                C::SetRetentionHold {
+                    hold_id: "h".into(),
+                    record: RetentionHoldRecord {
+                        scope: RetentionHoldScope::Namespace(ns()),
+                        at_ms: 0,
+                        ttl_seconds: 0,
+                        reason: String::new(),
+                    },
+                },
+                true,
+                true,
+            ),
+            (
+                C::ReleaseRetentionHold {
+                    hold_id: "h".into(),
+                },
+                true,
+                true,
+            ),
+            (
+                C::SetClusterProfile {
+                    profile: "dev".into(),
+                },
+                false,
+                false,
+            ),
+        ];
+        assert_eq!(table.len(), 12, "one row per ControlCommand variant");
+        for (cmd, unwired, wired) in &table {
+            assert_eq!(forwardable(cmd, false), *unwired, "{cmd} (merge unwired)");
+            assert_eq!(forwardable(cmd, true), *wired, "{cmd} (merge wired)");
+        }
+    }
+
+    #[tokio::test]
+    async fn submit_control_command_with_a_malformed_command_is_invalid() {
+        let (grpc, _shard) = fixture_with_log();
+        let err = grpc
+            .submit_control_command(Request::new(pb::SubmitControlCommandRequest {
+                command_json: b"{}".to_vec(),
+                wait_for_voters: false,
+            }))
+            .await
+            .expect_err("malformed");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+    }
+
     #[tokio::test]
     async fn submit_control_command_without_control_plane_is_refused() {
         // A node with no control-plane Raft group cannot commit a control
@@ -5243,7 +6000,12 @@ mod tests {
         let (grpc, _shard) = fixture_with_log();
         let err = grpc
             .submit_control_command(Request::new(pb::SubmitControlCommandRequest {
-                command_json: b"{}".to_vec(),
+                command_json: serde_json::to_vec(
+                    &crate::cluster_control::ControlCommand::ReleaseRetentionHold {
+                        hold_id: "h".into(),
+                    },
+                )
+                .unwrap(),
                 wait_for_voters: false,
             }))
             .await
@@ -5253,7 +6015,7 @@ mod tests {
 
     /// D38b S3d: without a handler the node says it has no audit group;
     /// with one, a plaintext caller (no certificate) is refused, never
-    /// admitted as the posture of `admit_fabric_caller` would.
+    /// admitted unbound as `SubmitControlCommand` once did.
     #[tokio::test]
     async fn forward_audit_event_needs_a_handler_and_a_client_certificate() {
         struct NoSink;

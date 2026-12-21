@@ -2302,6 +2302,11 @@ mod transport_tests {
 
         /// `(cert_pem, key_pem)` with `uri` and, for a server, `localhost`.
         fn mint(&self, uri: &str, server: bool) -> (String, String) {
+            self.mint_uris(&[uri], server)
+        }
+
+        /// As `mint`, with every URI in `uris` as a SAN.
+        fn mint_uris(&self, uris: &[&str], server: bool) -> (String, String) {
             let key = rcgen::KeyPair::generate().unwrap();
             let names = if server {
                 vec!["localhost".to_owned()]
@@ -2309,8 +2314,10 @@ mod transport_tests {
                 vec![]
             };
             let mut p = rcgen::CertificateParams::new(names).unwrap();
-            p.subject_alt_names
-                .push(rcgen::SanType::URI(uri.try_into().unwrap()));
+            for uri in uris {
+                p.subject_alt_names
+                    .push(rcgen::SanType::URI((*uri).try_into().unwrap()));
+            }
             (
                 p.signed_by(&key, &self.issuer).unwrap().pem(),
                 key.serialize_pem(),
@@ -2732,6 +2739,79 @@ mod transport_tests {
                 );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
+        }
+    }
+
+    /// D41 at the handler, over real mTLS (review: a handler that ignored
+    /// the certificate passed every other test). Dev profile, no control
+    /// plane, so no voters: a certificate with one fabric id binds to none
+    /// and is refused (`PERMISSION_DENIED`) before the control-plane check.
+    /// A handler that treated it as plaintext would answer
+    /// `FAILED_PRECONDITION`. Two fabric ids, or none, are refused too.
+    #[tokio::test]
+    async fn submit_control_command_binds_the_certificate_not_the_connection() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let pki = Pki::new();
+        let (cert, key) = pki.mint("spiffe://cluster/fabric/n1.example.org", true);
+        let sc = Arc::new(
+            kiseki_transport::config::TlsConfig::server_config(
+                pki.ca.as_bytes(),
+                cert.as_bytes(),
+                key.as_bytes(),
+            )
+            .unwrap(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(
+                    pb::storage_admin_service_server::StorageAdminServiceServer::new(
+                        crate::storage_admin::StorageAdminGrpc::for_tests(),
+                    ),
+                )
+                .serve_with_incoming(kiseki_transport::grpc_tls::incoming(listener, &sc, "test")),
+        );
+        let call = |uris: Vec<&'static str>| {
+            let (cert, key) = pki.mint_uris(&uris, false);
+            let ca = pki.ca.clone();
+            async move {
+                let tls = tonic::transport::ClientTlsConfig::new()
+                    .ca_certificate(tonic::transport::Certificate::from_pem(ca))
+                    .identity(tonic::transport::Identity::from_pem(cert, key));
+                let mut c = crate::storage_admin::open_admin_channel(
+                    &format!("localhost:{port}"),
+                    Some(&tls),
+                )
+                .await
+                .unwrap();
+                c.submit_control_command(pb::SubmitControlCommandRequest {
+                    command_json: serde_json::to_vec(
+                        &crate::cluster_control::ControlCommand::ReleaseRetentionHold {
+                            hold_id: "h".into(),
+                        },
+                    )
+                    .unwrap(),
+                    wait_for_voters: false,
+                })
+                .await
+                .expect_err("refused")
+                .code()
+            }
+        };
+        for uris in [
+            vec!["spiffe://cluster/fabric/n2.example.org"],
+            vec![
+                "spiffe://cluster/fabric/n2.example.org",
+                "spiffe://cluster/fabric/n3.example.org",
+            ],
+            vec!["spiffe://kiseki/tenant/00000000-0000-0000-0000-000000000001"],
+        ] {
+            assert_eq!(
+                call(uris.clone()).await,
+                tonic::Code::PermissionDenied,
+                "{uris:?}"
+            );
         }
     }
 }

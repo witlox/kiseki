@@ -8784,7 +8784,9 @@ check passed.
     owner approval needed. Until approved, code binds GC to capture,
     which is what the Lean says.
   - **(c) Per-tenant groups (ADR-009) vs one group (code):** the theorem
-    is neutral. Owner decision owed as **D29d-c**: build per-tenant
+    is neutral. Owner decision owed as **D29d-c** (*decided 2026-12-20:
+    one group with per-tenant logical streams, ADR-009 amended; see the
+    2026-12-20 owner-decisions entry*): build per-tenant
     groups, or amend ADR-009 (one group, per-tenant shards and
     watermarks; per-tenant groups on a scale trigger). Building
     continues on one group, since either option refines 𝒜.
@@ -8990,7 +8992,7 @@ check passed.
     - **MEDIUM:** an authenticated tenant can force two awaited records
       per lease call, refusals included, with no rate limit. Once the
       store is replicated, that is a cross-tenant latency lever on the
-      one shared group (D29d-c, D29a-iv).
+      one shared group (D29d-c, decided 2026-12-20; D29a-iv).
     - **LOW-MEDIUM:** `api_drain_cancel` does not check that `node_id`
       exists, and the body's `admin` claim has no length limit.
     - **LOW:** `drain_capacity_refusal` uses fire-and-forget `append`.
@@ -12368,6 +12370,725 @@ check passed.
     `AuditOps` on the `ReplicatedAudit` trait object, and each row's
     mutant still applies.
   - Docs only, so `make verify-lean` was not run.
+- **ControlService audit, architect verdict (2026-12-21, read-only
+  pass):** I-A7's policy-change class on `ControlService`.
+  - **Governing rule:**
+    - D29d(d) governs ControlService, not ADR-057 §2b. §2b returns a
+      descriptor with the result, so the record lands after the effect.
+      `theorem.md` §4 (A) owes the policy and access classes "at once",
+      and (A) "holds at all times".
+    - That text dates from 2026-12-15 (`09bbbe8c`); §2b is from
+      2026-12-13. Specs win over ADRs, so this is an architect default,
+      not an owner stop.
+    - §2b also cannot be followed literally. The tonic trait fixes each
+      handler's return type, so a descriptor could travel only by a side
+      channel, which §2b.1 forbids.
+    - **Owed:** a marked ADR-057 rev-4 amendment to §2b, bundled with the
+      R1 escalation. The analyst's G43a sentence ("before the effect")
+      for `theorem.md`.
+  - **Design (default):**
+    - Seam in `kiseki-control`: a `#[must_use]` action enum plus an
+      injected async `ControlAuditRecorder` trait. This follows the D28e
+      `RetentionHoldRegistry` precedent, so `kiseki-control` takes no
+      dependency on `kiseki-audit`.
+    - Ordering: commit `requested` before the effect, and refuse with
+      UNAVAILABLE if it fails. Then the effect, then the outcome; an
+      outcome failure is logged.
+    - One consumer in `kiseki-server` maps each action to `PolicyChange`
+      over `append_committed`. Org-scoped holds are tenant-attributed.
+    - The recorder is a required constructor argument (§3), not a tower
+      interceptor: an interceptor sees requests, not decisions.
+  - **First slice:** `set_retention_hold` and `release_retention_hold`,
+    the only handlers with a durable effect (control-plane Raft).
+  - **Out of scope, each a finding:**
+    - `set_quota` and `set_compliance_tags` answer OK and store nothing
+      (`control_service.rs` ~394, ~398–417). They are defects; the
+      architect recommends UNIMPLEMENTED, per the D26a-iii 501 precedent.
+      **Owner.**
+    - The access request/approve/deny handlers use a per-process map that
+      gates nothing. Recording them would be a sham; they wait on durable
+      grant state.
+    - `set_maintenance_mode` has no data-path effect. `register_peer` is
+      in memory, and federation is unbuilt.
+    - `create_*` writes in-memory stores. The real shard-map update is
+      `ControlCommand::CreateNamespace` in `kiseki-server`, which can use
+      `storage_admin`'s `audited` directly.
+    - `maintenance.rs`'s `MaintenanceAuditEvent` descriptor has no caller
+      at all. ADR-057's cited test caller is stale.
+  - **Open:**
+    - The analyst should confirm that a retention hold is a "policy
+      change" (`ubiquitous-language.md:44` says it is policy-driven).
+    - How a namespace-scoped hold maps to a tenant. Interim: record it
+      system-scoped, with the namespace in the description.
+    - Whether an authz denial on ControlService counts as an I-A7
+      "policy-enforcement denial". Analyst; it is tied to the D32b
+      limiter question.
+    - Side notes, unchecked: `audited` runs the effect when no store is
+      wired (§3?). `release_retention_hold` falls back to a process-local
+      store where `set` refuses.
+- **Flake fixed: `committer_spawn_incorporates_intent_into_the_log`
+  (2026-12-21, branch `parity/flake-committer-spawn`).**
+  - Two assumptions made it load-sensitive:
+    - a blind 4 s sleep for the election;
+    - that the seed, n1, won it.
+  - It now polls for an elected leader (the #242 pattern, up to 120 s)
+    and loads the intents into that leader's store. The incorporation
+    poll is a 60 s deadline instead of 240 × 25 ms.
+  - **Runs:** 4 of 4 alone, then 3 of 3 with one CPU-spinning process per
+    core. Whether those processes overlapped the test runs was not
+    measured.
+  - Test only; no lemma moves. The other recorded flake,
+    `rotation_spreads_topup_load_across_peers`, is still owed.
+- **I-A7, retention holds recorded (2026-12-21, branch
+  `parity/audit-a7-holds`):** the architect's first ControlService slice.
+  - **Lemma:** I-A7, still UNBUILT, because other classes remain. No
+    kernel or bridge moved, so `make verify-lean` was not run.
+  - **Seam (`kiseki-control/src/control_audit.rs`):**
+    - a `#[must_use]` `ControlAuditAction` (`SetRetentionHold`,
+      `ReleaseRetentionHold`);
+    - `AuditPhase`;
+    - an injected `ControlAuditRecorder`;
+    - `audited`, which commits `Requested`, refuses with UNAVAILABLE if
+      that fails, runs the effect, then commits the outcome.
+    - `kiseki-control` takes no new dependency.
+  - **Handlers:**
+    - `set_retention_hold`, and `release_retention_hold` when a registry
+      is wired, run the registry call inside `audited`.
+    - With a registry but no recorder, both refuse with
+      FAILED_PRECONDITION (ADR-057 §3).
+    - The actor is `AuthenticatedIdentity`, or "unauthenticated (no TLS)".
+  - **Consumer (`kiseki-server/src/control_audit.rs`):**
+    - one exhaustive `match` maps each action to `PolicyChange` over
+      `append_committed`;
+    - an org-scoped hold carries `tenant_id`; a namespace-scoped hold is
+      system-scoped with the namespace named;
+    - it is wired in `runtime.rs` over the replicated audit log.
+  - **Tests, all red first:** `hold_audit_tests`:
+    - `a_retention_hold_is_recorded_before_and_after` (exact interleaving
+      of audit and effect);
+    - `..._cannot_record_is_not_set_or_released`;
+    - `a_refused_retention_hold_is_recorded_as_refused`;
+    - `..._without_an_audit_recorder_is_refused`.
+    - Server tests: `an_org_hold_is_a_policy_change_in_the_tenant_trail`
+      and `a_refused_commit_is_an_error`.
+    - The D28e test was given a no-op recorder.
+  - **Mutants:**
+    - `I-A7-hold-route-a` (refused request ignored): killed.
+    - `I-A7-hold-recorded` (org hold not tenant-attributed): killed.
+  - **Wiring mutant:** `I-A7-hold-wired` (no recorder wired in
+    `runtime.rs`) is killed by the I-C2b scenario "No node reclaims a
+    deleted chunk while a retention hold is in force". Without a recorder
+    the hold is refused (1 failed). That shows the runtime wiring is live.
+  - **Found by the full BDD, fixed in the harness:** both hold-forwarding
+    scenarios failed.
+    - "On an mTLS cluster a follower forwards retention holds…" and "With
+      management listeners…" ended with UNAVAILABLE, "audit log
+      unavailable".
+    - Server log: `ForwardAuditEvent: fabric id "node-2" names no raft
+      voter`.
+    - Cause: the harness's mTLS certificates named `node-N`, while every
+      Raft voter was `127.0.0.1:<port>`. `bind_fabric_identity` could
+      bind no certificate to a voter, so the audit leader refused every
+      forwarded record on an mTLS harness cluster.
+    - Until holds were audited, no mTLS scenario forwarded an audit
+      record, so nothing showed it. 2d-4 runs plaintext.
+    - Production is unaffected as designed: there certificates and voters
+      both name FQDNs (D32a).
+    - **Fix (harness only):**
+      - an mTLS cluster without a wire tap puts node N's Raft listener and
+        peer entry at `127.0.0.N`;
+      - its certificate carries fabric id `127.0.0.N` and that IP SAN,
+        which dev and test admit (D32a);
+      - `own_raft_host` makes a node listen where its peers dial;
+      - the I-Auth1 raft probe dials `raft_host(1)`.
+      - A tapped cluster keeps 127.0.0.1, because the tap's forwarders
+        listen there, so it still cannot forward audit records. That is
+        recorded, not fixed.
+    - **Runs after the fix:**
+      - the 3 scenarios named "mTLS": pass;
+      - the authentication feature: 8 of 8;
+      - both hold-forwarding scenarios: 2 of 2.
+    - **Other failures in that full run (407 of 412 passed):** three
+      known flakes, each seen before:
+      - drained-node learners (`multi-node-raft.feature:710`);
+      - write latency SLO;
+      - multi-shard namespace leaders.
+  - **Adversary review of the hold slice (2026-12-21):** verdict was "no
+    escalation".
+    - **Confirmed by the review:**
+      - ControlService set and release commit `requested` first, exactly
+        once.
+      - Follower forwarding records once, on the receiving node.
+      - Both listeners set `AuthenticatedIdentity`.
+      - The harness change makes no test vacuous: the I-Auth1 probe still
+        dials 127.0.0.1 for node 1.
+    - **The review's "the architect verdict does not exist" was
+      branch-relative.** The verdict is on `main` in `5800fe18` (#493).
+      This branch predated that merge, and `main` is now merged in.
+    - **Fixed:**
+      - **F2:** a registry error is recorded as `failed, outcome
+        unconfirmed: …`, not `refused`. The registry also errs when a
+        committed change was not confirmed on every voter in time.
+      - **F3:** a release now carries the hold's scope.
+        - `RetentionHoldRegistry::hold_scope` was added, read from the
+          applied control-plane state through
+          `OpenRaftControlStore::retention_hold_scope`.
+        - An org hold's release therefore lands in the tenant trail that
+          its set did.
+        - A lagging follower may not know the scope; the release is then
+          system-scoped.
+      - **F4:** new tests:
+        - `each_hold_action_is_described` (server);
+        - `a_refused_release_is_recorded_as_refused`;
+        - `an_unrecorded_outcome_does_not_fail_an_applied_hold`.
+        - New mutants, all killed: `I-A7-hold-release-scope`,
+          `I-A7-hold-release-type` and `I-A7-hold-outcome-swallowed`. They
+          cover the reviewer's survivors MA and S1–S3.
+      - **Doc drift:** `raft_host` no longer takes over `mtls_certs`'s doc
+        comment and `#[must_use]`. The feature comment names the new
+        fabric id.
+    - **Recorded, not fixed:**
+      - **F1 (medium, security; architect):** `SubmitControlCommand`
+        commits `SetRetentionHold`/`ReleaseRetentionHold` with no record.
+        It admits any fabric certificate, and any caller without TLS. A
+        node certificate can therefore release a litigation hold
+        unrecorded. This is the same path as the split review's item 3.
+        - Options: refuse hold variants on that RPC except from the
+          forwarding path, or record at the leader's apply.
+        - The I-A7 row now says so.
+      - **W2:** no test reads a hold record back from the replicated log.
+        `I-A7-hold-wired` shows only that some recorder is wired. Owed: a
+        BDD step that reads the `PolicyChange` record through
+        `/admin/audit/query`.
+      - **Harness coverage:** harness fabric ids are now IPs, admitted in
+        `test` only.
+        - No scenario exercises FQDN binding, or a valid fabric
+          certificate that names no voter.
+        - "Production is unaffected" is reasoned, not run: e2e has not
+          run since 2026-05-05.
+      - **Low:**
+        - the no-registry release fallback is unaudited but cannot change
+          state;
+        - a cluster-admin certificate without a CN is recorded as `CN=`.
+- **`SubmitControlCommand` audit bypass, architect verdict
+  (2026-12-21):** split review item 3 and hold review F1.
+  - **Inventory:**
+    - The RPC has three callers, all forwards:
+      - `ControlRaftHoldRegistry::forward`, for the two hold commands;
+      - `StorageAdminGrpc::submit_control`, for `RecordSplit`;
+      - `StorageAdminGrpc::submit_control`, for `RecordMerge`, which is
+        unreachable while merge is refused.
+    - 9 of the 12 `ControlCommand` variants are never forwarded. They are
+      proposed locally by the node that decides them.
+    - `SetPlacementPolicy`, `SetWorkloadParams` and `RetireShard` have no
+      production producer at all.
+    - Correction to the split review: `CreateNamespace` (`runtime.rs:718`,
+      `POST /admin/topology/namespaces`) submits locally, not through this
+      RPC. It is a separate unaudited map update.
+  - **Design (architect default, except for the owner line below):**
+    1. An exhaustive allowlist (built here).
+    2. Production refuses a plaintext call, as for `ForwardAuditEvent`.
+    3. Bind the caller's certificate to one voter. For `RecordSplit`,
+       require `new_leader` to be that voter.
+    4. The leader commits a relay record, "node N committed C, claiming
+       admin A", through `audited` before proposing. This is a different
+       fact from the follower's admin record, not a duplicate.
+    - Rejected:
+      - a proof-of-record: a compromised node can write its own record;
+      - recording at apply: that is every node, after the effect, so not
+        route (a).
+      - Narrowing the threat model would be a spec amendment. F1
+        (`theorem.md:70`) excludes Byzantine nodes only on consensus
+        paths; A-E4 and I-K22 already treat node credentials as
+        constrained principals.
+    - Not closed by any RPC fix: a compromised node that is the
+      control-plane leader proposing directly.
+  - **Split forwarding under mTLS (split review item 2) is confirmed from
+    code, not run.** The forward presents the node's fabric certificate to
+    `SplitShard`, which `authorize` sends to `admin_role` and refuses. The
+    fix is the same relay pattern on `SplitShard`, admitted only with
+    `x-kiseki-admin-forwarded`, or dropping the forward. Owed with
+    steps 2–4.
+  - **Owner (D41, recommendation yes):** is a node credential acting
+    outside its forwarding role inside A-E4 for clause (A), with F1
+    covering only node crash behaviour? If yes, steps 2–4 are architect
+    default, with an ADR-025 amendment: its 2026-12-15 plaintext-posture
+    line gives way to a production refusal.
+- **Step 1 built: the `SubmitControlCommand` allowlist (2026-12-21,
+  branch `parity/submit-control-allowlist`).**
+  - `forwardable(cmd, MERGE_COPY_AND_RETIRE_WIRED)` is an exhaustive
+    match with no `_` arm. It admits `RecordSplit`, `SetRetentionHold`
+    and `ReleaseRetentionHold`, and `RecordMerge` only once merge is
+    wired. Everything else is PERMISSION_DENIED.
+  - Decode and the allowlist now run before the control-plane check, so
+    they are testable without one.
+  - Closes, for a node certificate or a plaintext caller: `RecordMerge`
+    around `MergeShards`' refusal, `SetNodeEvicted` (terminal),
+    `SetClusterProfile`, and the rest. Unrecorded forwarded holds and
+    splits remain until steps 2–4.
+  - **Tests (red first against an admit-all stub):**
+    `submit_control_command_refuses_unforwardable_commands` and
+    `only_forwarded_commands_are_forwardable`. The existing no-control-
+    plane test now sends a valid forwarded command.
+  - **Mutants, all killed:**
+    - `F1-allowlist-admits-all`;
+    - `F1-allowlist-merge`;
+    - `F1-allowlist-unchecked`.
+  - **BDD:** the forwarding paths still pass. Scenarios named
+    "SplitShard": 5 of 5. Scenarios named "retention hold": 4 of 4.
+  - The lemma does not move: I-A7 stays UNBUILT.
+  - **Adversary review of the allowlist (2026-12-21):** sound, no
+    escalation.
+    - No legitimate path breaks. The RPC's only production senders are
+      the hold registry's forward and `submit_control` (split, plus the
+      unreachable merge). Every other producer submits locally.
+    - The classification matches every producer.
+    - There is no decode bypass: the command is externally tagged, there
+      is no serde alias, and the classified value is the one submitted.
+    - No BDD scenario sends a refused command.
+    - **Fixed (medium):** the tests pinned only 5 of the 12 variants. The
+      reviewer's mutants survived: `CreateNamespace` admitted, and a
+      forwarded `RecordSplit` or `SetRetentionHold` refused.
+      - The sync test is now `every_command_is_classified_for_forwarding`,
+        one row per variant with merge both unwired and wired, and a
+        length check of 12.
+      - Added `submit_control_command_with_a_malformed_command_is_invalid`.
+      - Mutants `F1-allowlist-createns`, `-split-refused` and
+        `-sethold-refused`: all killed.
+    - **Recorded:**
+      - A fabric certificate, or a plaintext caller, can still commit
+        `RecordSplit` with arbitrary fields, or release any hold. That
+        bypasses ControlService authorization and the I-A7 record, and is
+        steps 2–4 (D41).
+      - `submit_control` retries every forwarded error for 15 s,
+        including this PERMISSION_DENIED. Low: only a mixed-version merge
+        flag could hit it.
+      - Out of scope: on a follower, `UpsertNodeInventory` at boot gets
+        `ForwardToLeader` and has no forward path. This predates the
+        allowlist.
+- **Flake hardened, not confirmed fixed:
+  `rotation_spreads_topup_load_across_peers` (2026-12-21, branch
+  `parity/flake-topup-rotation`).**
+  - The test checks that sequential flushes rotate top-ups evenly
+    (`[4, 4, 4]` over three healthy peers). Its top-up timeout was
+    500 ms.
+  - Suspected cause: under load a top-up times out but still lands, so
+    the fallback candidate takes a second copy.
+  - The timeout is now 10 s. Every peer is healthy, so the timeout is not
+    what the test checks. The doc comment's "2 intents on each" was wrong
+    against its own `[4, 4, 4]` assertion, and is corrected.
+  - **Not reproduced:** the old 500 ms version passed 10 of 10 with
+    2 × nproc CPU-spinning processes running, and so did the new one. The
+    cause is unconfirmed; if it recurs on `main`, it is something else.
+  - Test only; no lemma moves.
+- **I-A7 hold records read back end to end (2026-12-21, branch
+  `parity/a7-hold-bdd`):** closes the hold review's W2, which noted that
+  the hold records were checked only in unit tests.
+  - The mTLS hold-forwarding scenario (`multi-node-raft.feature`) is now
+    tagged `@lemma:I-A7` and gains a step: every node's audit log holds
+    exactly four records for the hold. In order, they are the placement
+    `requested` and `applied`, then the release `requested` and
+    `applied`. Each record is a `PolicyChange`, and its actor is the
+    admin certificate's `CN=` identity.
+  - That is the first run-time evidence that the follower's records reach
+    every replica through the voter-bound forward under mTLS.
+  - Passed on its first run (1 of 1).
+  - **Mutant:** `I-A7-hold-bdd-requested-dropped` stops the server
+    committing the `requested` record. KILLED: the scenario fails.
+  - I-A7 stays UNBUILT. The other policy-change paths (D29c keyserver,
+    §2b rev 4) and the split slice (#492, held) remain.
+- **Owner decisions (2026-12-21).**
+  - **D41 = yes.** A node (fabric) credential acting outside its
+    forwarding role is inside A-E4 for clause (A). F1 covers only a node's
+    crash behaviour. Consequences, architect default from here:
+    - `SubmitControlCommand` steps 2–4: production refuses a plaintext
+      call; the certificate is bound to one voter, and for `RecordSplit`
+      `new_leader` must be that voter; the leader commits a relay record
+      before proposing.
+    - The same relay pattern on `SplitShard` for split forwarding under
+      mTLS.
+    - A marked ADR-025 amendment: its 2026-12-15 plaintext-posture line
+      gives way to a production refusal.
+  - **ADR-057 §2b rev 4 and G43a: approved.**
+    - ControlService records "requested" before the effect and the
+      outcome after (D29d(d)), not through §2b's descriptor.
+    - I-A5, I-L4 and `theorem.md:320` are reworded to tie GC to audit
+      *capture*, not export, as `I_prune` already says. The "before the
+      effect" sentence goes into `theorem.md` after :300.
+    - Spec edits owed next, through the analyst role.
+  - **`set_quota` and `set_compliance_tags` return UNIMPLEMENTED** until
+    built, following the D26a-iii 501 precedent.
+  - **D40: the audit queue stays unbounded.** Repeated auth failures are
+    coalesced per peer at the emitter. A bound is added only if a
+    measured flood shows the need.
+  - **D29d-c was already decided** (2026-12-20, ADR-009 amended: one
+    group, a logical stream per tenant). It resurfaced only because two
+    older lines in this file still said "owed"; both are annotated now.
+    The owner asked for a deeper check that nothing conflicts. Checked
+    against I-A1 to I-A7, `theorem.md` §4 (A) and ADR-009's own text:
+    - I-A1's "system-wide" log and I-A6's "cluster audit shard" read as
+      the group and its untenanted stream.
+    - I-A2's tenant VLAN delivery is met by the tenant management
+      endpoint (D38a/D38b).
+    - I-A4/I-A5's per-shard capture watermark is kept per stream.
+    - The theorem is neutral on physical layout.
+    - **No conflict.** The decision stands.
+  - **ADR-057 R1 rev 4: owner asked what blocks I-A4.** Findings, from
+    code:
+    - **No decision blocks it.** It is unbuilt work.
+    - The `RecordSplit` entry lives in the control-plane log, not a shard
+      delta log. That group uses `KisekiRaftConfig::default_config()`,
+      which snapshots every 4,000 entries
+      (`kiseki-raft/src/config.rs:42`), and openraft then purges the log
+      behind the snapshot. The shard map keeps the resulting topology,
+      but who split which shard, and when, leaves with the entry. Today
+      no split older than a few thousand control commands has any
+      record.
+    - Building I-A4 for route (c) needs three things:
+      1. a reader that captures topology entries from the control-plane
+         log into 𝒜 (today `kiseki-audit` is push-only, so there is no
+         capture position to register; enforcement-map I-A4 row);
+      2. a way to hold openraft's purge behind that capture position,
+         which openraft does not expose as a consumer hook;
+      3. the same gate on shard retirement (ADR-034).
+    - **Route (a) at request (#492) removes the need.** `theorem.md`
+      :327–331 requires 𝒜 to hold a record before an entry that is some
+      event's *only* record leaves its log. With the split recorded
+      before it is proposed, the log entry is never the only record. So
+      #492 is a complete answer for splits, not an interim one. I-A4
+      remains for any entry with no request-time record. Among the
+      topology producers that is `RecordMerge` (unreachable today) and
+      `CreateNamespace` (`runtime.rs:718`, the map-update class; it
+      submits locally with no record). Both need the same route-(a)
+      wrapper.
+    - Recommendation to the owner: R1 rev 4 = route (a) for every
+      topology change.
+- **`SetQuota` and `SetComplianceTags` return UNIMPLEMENTED (2026-12-21,
+  owner decision; branch `parity/control-noop-unimplemented`).**
+  - Before: each validated its scope and answered OK while storing
+    nothing (`control_service.rs`), so an admin could believe a quota or
+    compliance tag was in force.
+  - Now: the admin check runs first, as before, then UNIMPLEMENTED with
+    "nothing was changed". This follows the D26a-iii 501 precedent.
+  - No caller in code, tests, BDD or e2e depended on the OK (checked with
+    `git grep`).
+  - `docs/api/grpc.md` notes that quotas and tags are set at creation.
+  - **Test (red against the old handler, which answered NotFound for
+    the test's org):**
+    `quota_and_compliance_tags_are_unimplemented_not_silently_ok`.
+  - **Mutants, all killed:** `policy-noop-quota-ok`,
+    `policy-noop-tags-ok`, `policy-noop-unauthorized`.
+  - No lemma moves. Storing quotas and tags after creation is unbuilt.
+- **D41 steps 2 and 3 built: `SubmitControlCommand` binds its caller
+  (2026-12-21, branch `parity/d41-control-binding`).**
+  - `admit_control_forward(fabric_id, production, voters, self_id, cmd)`,
+    a pure rule:
+    - production refuses a plaintext call;
+    - dev and test admit plaintext unbound, as before;
+    - a certificate's unique fabric id must bind to exactly one current
+      control-plane voter (`bind_fabric_identity`, D32a), and that voter
+      may not be the leader itself;
+    - a `RecordSplit` must name the caller as `new_leader`. The source
+      leader forwards with `new_leader = self_node_id`
+      (`storage_admin.rs` `split_shard`).
+  - **The handler:**
+    - A TLS connection without a client certificate, or with no unique
+      fabric id, is refused. This replaces `admit_fabric_caller`, which
+      accepted any fabric SAN, unbound.
+    - Admission runs before the control-plane lookup, against the
+      voters from the new `OpenRaftControlStore::voters()`.
+    - The runtime sets `with_production_profile(audit_production)`.
+  - **ADR-025:** marked amendment under its 2026-12-15
+    `SubmitControlCommand` amendment, mirror synced.
+  - **Tests:**
+    - `a_forwarded_control_command_is_bound_to_one_other_voter`, red
+      against an admit-all stub.
+    - `plaintext_submit_control_command_refused_in_production`, at the
+      handler.
+  - **Mutants, all killed:** `D41-plaintext-in-production`,
+    `D41-self-bound`, `D41-split-any-leader`, `D41-unbound-voter`,
+    `D41-handler-unadmitted`.
+  - **Gap:** the handler's certificate path has no unit test.
+    `D41-handler-unadmitted` is killed only by the production plaintext
+    test. A handler that ignored the certificate under dev TLS would pass
+    every unit test, and the mTLS BDD exercises only admitted callers.
+  - **BDD, forwarding still works under mTLS:** "retention hold" 4 of 4,
+    "SplitShard" 5 of 5, "mTLS" 3 of 3.
+  - **Still owed (D41 step 4):** the leader's relay record before
+    proposing, which needs a new `on_behalf_of` field; and the relay
+    pattern on `SplitShard` for split forwarding under mTLS.
+  - I-A7 stays UNBUILT.
+  - **Adversary review of D41 and UNIMPLEMENTED (2026-12-21):** no
+    legitimate forward is refused, and the binding has no bypass.
+    - In production every forwarder binds to its own voter:
+      `own_binding_verdict` refuses to start a node whose certificate
+      does not. Every peer is a voter; there is no production
+      `add_learner`.
+    - Production plaintext was already unreachable: a multi-node
+      production node without TLS refuses to start
+      (`audit_transport_verdict`). The refusal is defence in depth.
+    - **Fixed (medium):** a mutant treating every TLS caller as plaintext
+      survived every test. New test
+      `submit_control_command_binds_the_certificate_not_the_connection`
+      (in `audit_forward.rs` `transport_tests`, real mTLS, dev profile,
+      no voters) checks that certificates with one, two or no fabric ids
+      are each PERMISSION_DENIED.
+      - Mutant `D41-tls-as-plaintext`: KILLED.
+      - The five earlier D41 mutants were re-run: all KILLED.
+      - The handler certificate-path gap is closed.
+    - **Recorded (medium), split payload:** a bound voter can still name
+      itself `new_leader` for a shard it does not lead, with any midpoint
+      or members. `RecordSplit` apply does not check the midpoint. This
+      is added to the ADR-025 amendment as owed, with an architect
+      default: the leader checks the midpoint against the source range,
+      and that `new_members` include `new_leader`.
+    - **Fixed (low):** `docs/api/grpc.md` claimed tags could be set on
+      workloads. Workloads take only a quota, and no RPC sets a
+      namespace's tags.
+    - **Recorded (low):**
+      - `hold_registry::forward` rewraps a binding refusal as
+        UNAVAILABLE "may already be in force… retry". That text is false
+        for a refusal.
+      - `docker-compose.3node-tls.yml` shares one certificate carrying
+        three fabric ids, so every forward there is now refused. That rig
+        is in no Makefile, CI or conftest, and `ForwardAuditEvent`
+        already had the same problem.
+      - Stale presentations of quota and tags as settable: ADR-025's
+        tuning table, `api-contracts.md:174`, `docs/admin/monitoring.md`
+        "quota changed", and `control-plane.feature` "tenant admin
+        updates a quota", which runs an empty step and so witnesses
+        itself.
+      - Dropping `with_production_profile` from the runtime survives
+        (low: production plaintext is unreachable), and `voters()` has
+        no unit test.
+- **D41 split-payload check built (2026-12-21, branch
+  `parity/d41-split-payload`):** closes the D41 review's medium residual.
+  - `split_payload_admitted(map, source, new, midpoint, new_leader,
+    members)` is a pure rule, called by `SubmitControlCommand` on the
+    leader for every `RecordSplit`, against
+    `ControlStateMachine::namespace` (its `dead_code` allow is removed).
+  - It refuses a midpoint not strictly inside the source shard's range,
+    and non-empty members that omit the new leader. Empty means every
+    node.
+  - It admits unchanged the cases apply treats as no-ops:
+    - an unknown namespace or source shard;
+    - a new shard id already in the map, i.e. a retried forward whose
+      first attempt committed.
+  - **Tests:**
+    - `a_forwarded_split_must_fit_the_leaders_map`, red against a stub.
+    - `submit_control_command_refuses_a_split_outside_the_source_range`:
+      the handler against a live single-node control store. A refused
+      split leaves the map unchanged; an in-range one commits.
+  - **Mutants, all killed:**
+    - `D41-split-midpoint-unchecked`, `-midpoint-inclusive`,
+      `-members-unchecked`;
+    - `-retry-refused`, `-handler-unchecked`.
+  - **BDD:** every scenario whose name contains "plit" passes, 20 of 20.
+    Not established: how many of them forward `RecordSplit` rather than
+    submit it locally on the control leader.
+  - **Still open, in the ADR-025 amendment:** a bound voter can split a
+    shard it does not lead, at an in-range midpoint, because the map's
+    `leader_node` is best-effort.
+  - **Adversary review: the residual is NOT closed (2026-12-21).** PR
+    #499 is a draft and held. The entry above overstated it in two ways.
+    - **F1 (high), the "no-op" premise is false.** Apply's *map* step is
+      a no-op for an unknown namespace, an unknown source, or an existing
+      new shard id. But every applied command still reaches
+      `dispatch_hook` (`state_machine.rs:800-818`, `store.rs:1046`),
+      which runs `set_shard_voters(new_shard_id, new_members)` and
+      `create_shard_idempotent`. The members check sits after the
+      shortcuts, so it is skipped too. The reviewer's probe:
+      - `new_shard_id` = an existing shard overwrites that shard's voter
+        record on every node;
+      - an unknown namespace plus a real source creates unlimited
+        per-shard Raft groups.
+      - This predates #499, which left it open while calling it harmless.
+    - **F2 (high, pre-existing), production splits name no namespace.**
+      `split_shard` always sends `namespace_id = bootstrap_namespace`,
+      which the runtime sets to `OrgId(1)`. No namespace with that id is
+      ever created (system namespaces are not seeded, `runtime.rs:1451`).
+      So the check never sees a map, and **a split never updates any real
+      namespace's shard map**. The "20 of 20" BDD figure is no evidence
+      for the check: those scenarios split the bootstrap shard.
+    - **F3 (medium, latent):** after a half-failed split (map committed,
+      log store rolled back; atomicity is #338), a retry recomputes the
+      same midpoint. With a real map it would be refused when forwarded
+      but commit a degenerate `[mid, mid)` shard when local.
+    - **F4 (medium-low):** the check reads applied state before
+      proposing, so two concurrent forwarded splits of one source both
+      pass. Not reproduced.
+    - **Architect question (taken next):**
+      - how a split names its namespace (`SplitShard` has no namespace
+        input, and the log store does not map shard to namespace);
+      - whether the rule moves into `apply_command`, refusing
+        deterministically and not dispatching the hook. That would cover
+        F1, F3, F4 and the local path.
+      - Splits of map-less shards (the bootstrap shard) must keep working.
+- **Architect verdict, D41 split payload (2026-12-21):** answers the
+  review above. Architect default; no owner decision is needed, because
+  no Confirmed invariants conflict and no ADR changes in substance.
+  - **Namespace:** apply resolves the owner of `source_shard_id` across
+    all maps, counting matches so `HashMap` order cannot matter: mapped,
+    unmapped, unknown or ambiguous. `namespace_id` is a checked claim;
+    a mismatch is rejected. `split_shard` fills it from the same function
+    instead of `bootstrap_namespace`.
+  - **Replay change, recorded:** old `RecordSplit` entries naming
+    `OrgId(1)` are rejected on replay. Dev clusters with old logs must be
+    wiped; there are no production installs.
+  - **The rule lives in `apply_command`,** as a pure
+    `ControlState::split_verdict`. #499's handler pre-check is removed.
+    Admission keeps `new_leader == caller`.
+  - **Order of checks.** The first failure decides:
+    1. source unknown or ambiguous, or the namespace does not match;
+    2. `new_shard_id` exists: an exact retry (same `range_start`, leader
+       and members) answers `SplitRecorded` with no change and no hook;
+       anything else is rejected;
+    3. the source is retiring;
+    4. the midpoint is not exactly `compute_midpoint(source range)`
+       (ADR-033 §3);
+    5. non-empty members omit the leader;
+    6. otherwise apply the split and fire the hook.
+  - **Structural:** apply returns `{response, dispatch}`. A rejected or
+    duplicate command dispatches no hook. This also fixes the existing
+    `PolicyRejected`, which every caller ignores today.
+  - **Map-less shards:** a replicated `unmapped_shards` registry. The
+    bootstrap shard is an implicit root with the full range. Its lineage
+    keeps splitting; other unknown sources are refused. Spec gap
+    escalated: `2026-12-21-bootstrap-shard-belongs-to-no-namespace-map.md`.
+  - **Callers:**
+    - a rejection becomes FAILED_PRECONDITION;
+    - `submit_control` stops retrying definitive refusals, and retries
+      only UNAVAILABLE, Unknown and DEADLINE_EXCEEDED;
+    - `split_shard` stops before initializing a group or splitting the
+      log on any refusal.
+  - **Covers:**
+    - F1: no hook on a rejection or a duplicate;
+    - F2: the real namespace is named;
+    - F3 and F4: the exact midpoint is checked against applied state on
+      every replica;
+    - the local path.
+  - **Risk:** once a real map changes on a split, the gateway's
+    `NamespaceShardMapStore` does not learn of it (`hydrate_shard_map`
+    ignores `RecordSplit`).
+  - **Build order (decided here):**
+    - **Slice A:** the apply rule, no-dispatch, the registry, and the
+      callers. Splits of *namespace-mapped* shards are refused at
+      `split_shard` with an explicit FAILED_PRECONDITION until slice B.
+      Today they "succeed" while leaving the map and gateway unaware, so
+      refusing is the honest state.
+    - **Slice B:** hydrate `RecordSplit` into `NamespaceShardMapStore`
+      and lift the refusal, with the BDD (a tenant namespace split, the
+      map shows two shards, a write to the upper half).
+    - PR #499 becomes slice A on the same branch.
+  - **Found on the way, checked:** `storage_admin.rs:1555` calls
+    `compute_midpoint` "Anneal-verified", but no `.lean` file under
+    `verification/` mentions a midpoint (`grep -rli midpoint`, empty).
+    The comment is corrected in slice A.
+  - Owed: an `error-taxonomy.md` row for a refused split (Permanent).
+- **D41 slice A built (2026-12-21, branch `parity/d41-split-payload`, PR
+  #499 rescoped):** the architect verdict above.
+  - **`ControlState`:**
+    - `owner_of` (mapped, unmapped, unknown or ambiguous, counted across
+      every map);
+    - an `unmapped_shards` registry, in the snapshot with
+      `#[serde(default)]`;
+    - an implicit bootstrap root, `BOOTSTRAP_SHARD`, shared with
+      `runtime.rs`;
+    - `apply_split`, with the verdict's five checks in order, refusing
+      with a new `ControlResponse::SplitRejected`;
+    - `apply_outcome` returns `(response, dispatch)`. The apply loop
+      dispatches the hook (and gateway hydration) only when `dispatch`
+      is true, so a rejected, duplicate or `PolicyRejected` command fires
+      nothing.
+  - **Callers:**
+    - `refused_by_control_plane` turns `SplitRejected` or
+      `PolicyRejected` into FAILED_PRECONDITION, in
+      `SubmitControlCommand` and on `submit_control`'s local path;
+    - `forward_error_is_transient` stops `submit_control` retrying
+      definitive refusals;
+    - `split_shard` names the owner through `split_owner`. It refuses a
+      namespace-mapped source until slice B, and returns before it
+      initializes a group or splits the log on any refusal.
+  - **#499's handler pre-check is removed.** Its five mutant patches
+    targeted that code and are deleted.
+  - **Comment fixed:** `compute_midpoint` is no longer called
+    "Anneal-verified".
+  - **Tests:**
+    - 9 in `state_machine.rs` `split_rule_tests`: 7 red against the
+      legacy apply. The other 2, a valid mapped split and snapshot
+      decode, pass under both.
+    - `a_rejected_split_fires_no_apply_hook`: the real apply loop, a
+      live store and a recording hook.
+    - `split_shard_refuses_a_namespace_mapped_shard_for_now`.
+    - `split_shard_stops_when_the_control_plane_refuses` (F3 end to end:
+      the log store is untouched).
+    - `only_transport_failures_of_a_forward_are_retried`.
+    - The handler test now expects FAILED_PRECONDITION from apply.
+    - The two older `record_split` tests now use the real midpoint.
+  - **Mutants, all killed:**
+    - `D41a-dispatch-on-rejection`, `-namespace-unchecked`,
+      `-any-midpoint`, `-duplicate-dispatches`, `-owner-first-match`;
+    - `-retry-refusals`, `-local-refusal-ignored`,
+      `-mapped-split-allowed`, `-members-unchecked`, `-retiring-split`.
+    - `I-L15.patch` was regenerated against the new call site; the
+      `@lemma:I-L15` scenario still kills it.
+  - **BDD:** every scenario named "plit", 20 of 20 (all split the
+    bootstrap lineage).
+  - **Replay change, recorded:** old `RecordSplit` entries naming
+    `OrgId(1)` are now rejected on replay, so dev clusters with old logs
+    must be wiped.
+  - **Next, slice B:** hydrate `RecordSplit` into
+    `NamespaceShardMapStore`, lift the mapped-shard refusal, and add a
+    tenant-namespace split BDD. Owed: an `error-taxonomy.md` row.
+- **D41 slice A: adversary review and response (2026-12-21).** The
+  review confirmed F1 closed for `RecordSplit`, F4 closed, no replica
+  divergence by iteration order, and the `PolicyRejected` no-dispatch a
+  no-op (its hook and hydration arms do nothing). It found:
+  - **F5 (Medium-High), fixed.** Apply accepted a *forwarded* split of a
+    namespace-mapped shard; "refused until slice B" held only in
+    `split_shard`. A snapshot-installed node would then route on the
+    split map while others route on the unsplit one. Apply now refuses
+    mapped sources unless `MAPPED_SPLITS_WIRED` (a code constant, `false`,
+    never replicated) is set. Tests of the mapped rule turn it on per
+    instance. The handler test now expects a mapped split at its true
+    midpoint to be refused through `SubmitControlCommand`. Mutant
+    `D41a-mapped-split-in-apply`: killed.
+  - **Test gaps M1–M5, closed.** New tests: the registry through
+    `build_snapshot`, `get_current_snapshot` and `install_snapshot` to a
+    follower that then accepts the child split; a retry differing only in
+    leader or only in members is refused; a split of a non-last shard
+    keeps the map in range order. Mutants `D41a-build-snapshot-drops-registry`,
+    `-current-snapshot-drops-registry`, `-install-drops-registry`,
+    `-retry-ignores-leader`, `-retry-ignores-members`, `-split-unsorted`:
+    all killed. M6 (`PolicyRejected` dispatches) is equivalent. M7
+    (`split_shard` not checking `SplitRecorded{new}`) is not killed: apply
+    always echoes the command's id, so the check is defensive and no test
+    reaches its error arm.
+  - **BDD:** split scenarios 20/20 again after these changes; `make` rc=0, lemma gate unchanged (9 ENFORCED, 17 WIRED, 19 UNBUILT).
+  - **Retry codes.** `forward_error_is_transient` now also retries
+    `Cancelled`, `Aborted` and `ResourceExhausted` (an h2 reset mid-call);
+    safe because the same command is resent and an exact retry is recorded
+    once. `D41a-retry-refusals` regenerated: killed.
+  - **Stale doc comments** on `bootstrap_namespace` / `with_cluster_control`
+    fixed.
+  - **Owed, not fixed (architect calls, recorded as defaults pending):**
+    - *Unbounded groups (Medium).* A bound voter can chain splits of the
+      bootstrap lineage (probe: 1023 accepted in ten rounds); each creates
+      a Raft group on every node. Apply does not check that the proposer
+      leads the source; this is ADR-025's open residual. Default: the
+      fix is that check, keyed on the replicated `leader_node`, which needs
+      `leader_node` maintained on leadership change first.
+    - *F3 is now a wedge, not a degenerate shard (Medium).* After a
+      half-failed split the control range is narrowed but the log store's
+      is not, so every later split of that shard is refused. Default: a
+      completion path in `split_shard` that, on finding a committed split
+      of its source in the control plane, finishes the log-store side
+      instead of proposing. Owed with slice B.
+    - `RecordMerge` still names `bootstrap_namespace` and does not touch
+      the registry; latent while `MERGE_COPY_AND_RETIRE_WIRED = false`.
+    - `rehydrate_gateway_namespaces` ignores registry shards (pre-existing).
+    - A namespace reusing shard id 1 makes the root ambiguous; whether a
+      production `CreateNamespace` can produce it is unchecked.
 - **I-A7, first class built: shard splits are recorded (2026-12-21,
   branch `parity/audit-a7-split`).** D29a no longer blocks I-A7, so the
   A row's lower-volume classes come first.
@@ -12480,3 +13201,25 @@ check passed.
         numbers are unmeasured defaults.
       - The architect re-pass stays owed, now framed as "batch per flush,
         or raise the cap".
+- **Owner decision, 2026-12-21: R1 rev 4 = route (a) for every topology
+  change.** The owner asked whether this adds too much administration. The
+  answer given: no operator work, because the records are automatic, as for
+  retention holds. Each change adds two audit records, which is negligible
+  against D32b's 1000/s: topology changes are operator-initiated, and
+  auto-split has no production caller. It adds one audit write of latency
+  to an admin call that already waits on consensus. Consequences:
+  - #492 is unheld and rebased on #499. The split body is re-wrapped in
+    `audited(...)` on main's slice A code.
+  - `CreateNamespace` is owed the same wrapper (next item).
+  - `RecordMerge` needs it before `MERGE_COPY_AND_RETIRE_WIRED` is set.
+  - With route (a) at request, I-A4 is not needed for topology history.
+  - Escalation `2026-12-21-split-audit-at-request-vs-adr-057-r1.md` is
+    resolved.
+  - Rebase checks: `make` rc=0, lemma gate unchanged (9 ENFORCED, 17
+    WIRED, 19 UNBUILT); split BDD 20/20. `I-A7-split-recorded` and
+    `I-A7-split-route-a` were regenerated: killed. `I-L15` was
+    regenerated: the `@lemma:I-L15` scenario still kills it.
+    `D41a-mapped-split-allowed` is deleted as **equivalent** since the F5
+    fix: apply refuses the mapped split even when the handler admits it,
+    so the handler's refusal only saves a consensus round and an audit
+    record.
