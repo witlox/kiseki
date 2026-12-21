@@ -13376,3 +13376,33 @@ rows.
 6. I-N3 and I-L2 → ENFORCED.
 7. I-A7 → WIRED.
 8. If D27a is decided: I-V1, I-V3 and I-CS2.
+
+#### I-T3 → WIRED (2026-12-21, item 2 of the combined order)
+
+Re-check before building, as owed:
+- #364's concern, one gateway holding every tenant's KEK, was decided by
+  D26c and closed in the spec as G41b (2026-12-19). `I-O3` now puts the
+  node gateway inside each served tenant's trust domain, on condition its
+  key cache is locked and excluded from core dumps.
+- `I_T3` (`TheoremNLemmas.lean:58`) says a principal holding a key in
+  tenant t's domain holds t's KEK. In the prose: no access by other tenants
+  or by shared processes outside the trust domain.
+
+Enforcement points:
+- `require_fabric` (keyserver ensure and fetch admit only `fabric`
+  certificates);
+- `key_memory_lock_verdict` (production refuses unlocked key memory, in
+  both binaries).
+
+Mutants, both killed:
+- `I-T3` (`require_fabric` admits any certificate), killed by
+  `keyserver_delivers_tenant_keys_to_storage_nodes_only`;
+- `I-T3-lock-condition`, killed by
+  `only_production_refuses_unlocked_key_memory`.
+
+Scope is recorded in the row: custody only; cross-tenant use inside the
+gateway is I-T1 and I-K*. No `@lemma:I-T3` scenario. Not ENFORCED: no
+unit decides custody.
+
+**Counter: 9 ENFORCED, 18 WIRED, 18 UNBUILT** (was 9 / 17 / 19). Adversary
+review before merge.

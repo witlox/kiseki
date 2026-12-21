@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-keymanager/src/tenant_grpc.rs b/crates/kiseki-keymanager/src/tenant_grpc.rs
+--- a/crates/kiseki-keymanager/src/tenant_grpc.rs
++++ b/crates/kiseki-keymanager/src/tenant_grpc.rs
+@@ -106,7 +106,7 @@
+         .peer_certs()
+         .and_then(|c| c.first().cloned())
+         .ok_or_else(|| Status::unauthenticated("a client certificate is required"))?;
+-    if kiseki_transport::roles::cluster_role_id(leaf.as_ref(), ROLE_FABRIC).is_some() {
++    if true || kiseki_transport::roles::cluster_role_id(leaf.as_ref(), ROLE_FABRIC).is_some() { // MUTANT (I-T3): any certificate gets tenant keys
+         Ok(())
+     } else {
+         Err(Status::permission_denied(
