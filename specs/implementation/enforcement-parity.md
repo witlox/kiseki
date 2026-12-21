@@ -13223,3 +13223,156 @@ check passed.
     fix: apply refuses the mapped split even when the handler admits it,
     so the handler's refusal only saves a consensus round and an audit
     record.
+
+### Selection rule changed: verdict flips first (owner decision, 2026-12-21)
+
+The owner asked why the lemma gate had moved four lemmas in three days.
+The gate was run against `main` at past dates:
+
+| Date | UNBUILT | WIRED | ENFORCED |
+|---|---|---|---|
+| 12-16 | 32 | 12 | 1 |
+| 12-17 | 28 | 16 | 1 |
+| 12-18 | 27 | 9 | 9 |
+| 12-19 | 23 | 13 | 9 |
+| 12-20 → 12-21 | 19 | 17 | 9 |
+
+All four moves (I-D2, I-N6, I-NG23, I-T4c) landed on 12-19. About 70 PRs
+since (#430–#499) changed no safety-lemma verdict:
+- about 25 built the replicated audit pipeline (D38b S1–S3f, D29a, 2d-1 to
+  2d-4), a prerequisite that flipped no row;
+- about 20 enforced refinement or policy rows (I-NG*, I-PN*, I-O6), which the
+  45-lemma gate does not count;
+- partial progress inside multi-class rows (I-A7, I-T1, I-NG7) does not show;
+- D41 review findings were all fixed before moving on, including ones that
+  did not block a lemma.
+
+Item selection followed file order and fixed every review finding, and the
+flat counter was never reported. **Decided (owner, 2026-12-21):**
+1. **Select for verdict flips.** The next item is the safety-lemma row
+   closest to WIRED or ENFORCED, measured by what it lacks, from the triage
+   below. File order no longer decides.
+2. **Triage review findings.** Fix a finding now only if it breaks the lemma
+   being built, or is a security hole of High severity or worse. Every other
+   finding goes on the owed list with an architect default.
+3. **Report the counter every tick,** and say plainly when it did not move.
+4. **Per-row triage first:** for each of the 19 UNBUILT and 17 WIRED rows,
+   what it still lacks, ranked by cost. Recorded below when done.
+
+#### Triage, part 1: the 17 WIRED rows (2026-12-21)
+
+Read-only delegate pass, with the gate claim re-checked here. The gate's
+ENFORCED needs, all at once (`lemma-obligations.py:243-251`):
+- caller evidence;
+- an Anneal unit whose README row claims the ID;
+- a kernel ⇒ lemma bridge in `REPLAY_DECLS`, in a module with a
+  `kernel-bridge-sync` marker for one of the row's units;
+- a runnable `@lemma:` scenario;
+- a killed mutant whose patch applies.
+
+**Gate defect, confirmed here.** On a copy of the tree with I-L4, I-C2b
+and I-L3 set to ENFORCED, only I-L3 failed. I-L4 and I-C2b passed,
+although both rows' notes say the shipped decision is not the kernel's:
+- I-C2b's fence is `reclaim_allowed`, not `can_gc_chunk_with_hold`;
+- I-L4's `gc_boundary` is a plain `min`, and the prune path checks no pin.
+
+The gate never checks that the enforcement point calls the unit's kernel.
+**Owed, first item:** the gate requires an enforcement point or caller
+citation to name a function of the claimed unit's kernel, and resolves it
+against `kernel-coverage.py`'s live-caller data. I-A1's row must then
+cite `next_audit_sequence`.
+
+**Honestly reachable ENFORCED, cheapest first:**
+1. **I-C2b** (S–M): a fence kernel in a crate `kiseki-chunk` can reach,
+   plus a bridge from "held > 0 ⇒ no drop".
+2. **I-L3** (S–M): the I-A1 pattern. A next-seq kernel in `shard_kernel`,
+   the log unit claims the ID, and a bridge in `BridgeLogShardKernel`.
+   Pruning is a named hypothesis.
+3. **I-N3** (M): a kernel for `plan`'s remove gate, with a bridge over
+   `drain_I_N3_quorum`.
+4. **I-L2** (M): a thin kernel for the snapshot set-membership test.
+5. **I-L4** (L): pin check on the prune path, view consumers (#337), two
+   unbridged conjuncts.
+
+**Not honestly reachable under today's definition (11):**
+- I-L1, I-L15 and I-K21 are properties openraft holds, or the command's
+  shape holds;
+- I-K1, I-K2, I-K4 and I-Auth1 are confinement or crypto data flow
+  (aws-lc, rustls);
+- I-A6, I-N6, I-T4c, I-D2 and I-NG23 are `Recorded` emission.
+
+A unit claim plus a bridge whose hypothesis is the lemma would satisfy the
+gate for these, and would be vacuous. **Owner decision owed (D42):** keep
+ENFORCED as is? Then today's WIRED rows top out at 14 of 45 ENFORCED
+(9 now plus the five above), before any UNBUILT row is counted. Or add a verdict for lemmas whose decision is data
+flow or a third party's, enforced by a killing test and a tagged scenario
+but with no proof bound?
+
+Side items that change no verdict: tagged scenarios for I-K21, I-T4c, I-D2
+and I-NG23 (S each).
+
+#### Triage, part 2: the 19 UNBUILT rows, and the combined order (2026-12-21)
+
+Read-only delegate pass. Claims re-checked here: the gate's WIRED bar
+(`lemma-obligations.py:238-244`), D27a's status, and #364 (OPEN).
+
+**Second gate defect.** WIRED needs only a non-empty enforcement point and
+caller text. No test or mutant is required: the mutant column is checked
+only when it is filled. All 17 current WIRED rows do carry killed mutants,
+but that is convention. **Owed with the first gate fix:** WIRED requires a
+killed mutant whose patch applies.
+
+**UNBUILT → WIRED, by cost:**
+- **I-T3 (S, candidate).** The delegate reports that the code
+  (`tenant_grpc.rs::require_fabric`) and a falsifying test
+  (`keyserver_binary.rs:533`) exist, and that the row's blocker is stale
+  (D26c decided, G41b resolved 2026-12-19). #364 is still OPEN. To
+  re-check before building: whether #364's "one gateway holds every
+  tenant's KEK" is what `I_T3` states.
+- **I-WA8 (M).** Advisory lifecycle records need the caller's identity
+  first (I-WA3).
+- **I-A7 (L, in progress).** Holds and splits are done. Still to record:
+  - `CreateNamespace` (three entry points);
+  - the key lifecycle (keyserver rotate and shred; needs a keyserver audit
+    sink, D29c);
+  - maintenance mode, `register_peer`, and access request, approve and deny;
+  - `ReplicationBlocked`, which has no event type. It is vacuous today,
+    and whether it blocks WIRED needs a ruling.
+- **Blocked on D27a:** I-V1, I-V3 and I-CS2 (M each), plus I-V2 and I-V5
+  (L). With D27b, also I-K9.
+- **L or larger, other blockers:**
+  - I-NG7 (D30c re-pass), with I-A3 behind it;
+  - I-T1 (no per-tenant cache ships);
+  - I-L7 (D26e build);
+  - I-L17, I-L16 and I-L14 (#338);
+  - I-CC12 (#341);
+  - I-WA5 (D29d, deferred by the owner);
+  - I-V4 (D27d, #333).
+
+**Stale notes to fix with their rows:**
+- I-T3 says an architect decision is owed;
+- I-WA8 calls G40a open;
+- the I-A7 review's item 18 says no `@lemma:I-A7` scenario exists;
+- the I-L7 escalation still says "decision owed".
+
+**D27a's status is inconsistent in this file.**
+- At :6116 it is listed as an architect decision, with (a) recommended.
+- The 2026-12-18 architect pass chose (a), with refinements: the store is
+  per-shard `π(σ_s|≤last_applied)` plus the overlay, and "caught up" is
+  measured against a leader-confirmed index.
+- The 2026-12-19 I-V1 verdict records it as owed by the owner.
+
+It is put to the owner rather than resolved here, because it unblocks five
+rows.
+
+**Combined order (rule 1 of the selection rule):**
+1. Gate fixes. ENFORCED must cite a live caller of the claimed unit's
+   kernel; WIRED must have a killed mutant. No verdict flips, but the
+   counter cannot be trusted without them.
+2. I-T3 → WIRED (after the #364 re-check).
+3. I-C2b → ENFORCED.
+4. I-L3 → ENFORCED.
+5. I-WA8 → WIRED.
+6. I-N3 and I-L2 → ENFORCED.
+7. I-A7 → WIRED.
+8. If D27a is decided: I-V1, I-V3 and I-CS2.
