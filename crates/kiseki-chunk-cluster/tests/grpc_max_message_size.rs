@@ -92,10 +92,13 @@ async fn fabric_accepts_envelope_at_full_chunk_size_cap() {
     let local = local_bridge(pool);
     let server = ClusterChunkServer::new(Arc::clone(&local), pool);
 
-    let server_addr = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        l.local_addr().expect("addr")
-    };
+    // Keep the listener bound and hand it to the server; re-binding a
+    // dropped ephemeral port raced other tests (AddrInUse).
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let server_addr = listener.local_addr().expect("addr");
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let server_handle = tokio::spawn(async move {
         Server::builder()
@@ -106,7 +109,7 @@ async fn fabric_accepts_envelope_at_full_chunk_size_cap() {
                     .max_decoding_message_size(FABRIC_MAX_MESSAGE_BYTES)
                     .max_encoding_message_size(FABRIC_MAX_MESSAGE_BYTES),
             )
-            .serve_with_shutdown(server_addr, async {
+            .serve_with_incoming_shutdown(incoming, async {
                 let _ = shutdown_rx.await;
             })
             .await
@@ -170,10 +173,13 @@ async fn fabric_small_envelope_still_round_trips() {
     let local = local_bridge(pool);
     let server = ClusterChunkServer::new(Arc::clone(&local), pool);
 
-    let server_addr = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        l.local_addr().expect("addr")
-    };
+    // Keep the listener bound and hand it to the server; re-binding a
+    // dropped ephemeral port raced other tests (AddrInUse).
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let server_addr = listener.local_addr().expect("addr");
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let server_handle = tokio::spawn(async move {
         Server::builder()
@@ -184,7 +190,7 @@ async fn fabric_small_envelope_still_round_trips() {
                     .max_decoding_message_size(FABRIC_MAX_MESSAGE_BYTES)
                     .max_encoding_message_size(FABRIC_MAX_MESSAGE_BYTES),
             )
-            .serve_with_shutdown(server_addr, async {
+            .serve_with_incoming_shutdown(incoming, async {
                 let _ = shutdown_rx.await;
             })
             .await
