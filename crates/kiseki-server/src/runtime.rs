@@ -4072,6 +4072,11 @@ pub async fn run_main(
             ),
         ));
     }
+    // I-A7: policy changes (retention holds) are committed to the
+    // replicated audit log before they take effect.
+    let control_grpc = control_grpc.with_audit_recorder(Arc::new(
+        crate::control_audit::ControlAuditLog::new(Arc::clone(&audit_for_ui), cfg.node_id),
+    ));
     let control_svc = ControlServiceServer::new(control_grpc);
     tracing::info!("control plane: in-process (ControlService on data-path gRPC)");
 

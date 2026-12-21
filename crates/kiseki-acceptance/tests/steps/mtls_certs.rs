@@ -9,7 +9,7 @@
 //!   docker-compose `gen-tls-certs.sh` material so the runtime's
 //!   `build_tls()` accepts both).
 //! - **Per-node fabric cert** — signed by the CA, carries the SAN URI
-//!   `spiffe://cluster/fabric/node-{id}` plus DNS `localhost` and IP
+//!   `spiffe://cluster/fabric/127.0.0.{id}` plus DNS `localhost` and IP
 //!   `127.0.0.1` so the data-path mTLS handshake completes regardless
 //!   of how the peer addresses the node.
 //! - **Tenant cert** — signed by the same CA, SAN URI
@@ -110,11 +110,20 @@ impl MtlsCerts {
             params
                 .subject_alt_names
                 .push(rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap()));
-            // The SAN URI the fabric SAN interceptor checks for.
+            // The node's own loopback address: an mTLS harness cluster puts
+            // each node's Raft listener there (`cluster_harness::raft_host`).
+            let own = format!("127.0.0.{id}");
+            if id != 1 {
+                params
+                    .subject_alt_names
+                    .push(rcgen::SanType::IpAddress(own.parse().unwrap()));
+            }
+            // The SAN URI the fabric SAN interceptor checks for. The fabric
+            // id is the node's identity, which binds it to exactly one voter
+            // (D32a: an IP in dev and test). A `node-N` name matched no
+            // voter, so forwarded audit records were refused.
             params.subject_alt_names.push(rcgen::SanType::URI(
-                format!("spiffe://cluster/fabric/node-{id}")
-                    .try_into()
-                    .unwrap(),
+                format!("spiffe://cluster/fabric/{own}").try_into().unwrap(),
             ));
             let key = KeyPair::generate().unwrap();
             let cert = params.signed_by(&key, &issuer).unwrap();

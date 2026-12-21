@@ -12368,3 +12368,77 @@ check passed.
     `AuditOps` on the `ReplicatedAudit` trait object, and each row's
     mutant still applies.
   - Docs only, so `make verify-lean` was not run.
+- **I-A7, retention holds recorded (2026-12-21, branch
+  `parity/audit-a7-holds`):** the architect's first ControlService slice.
+  - **Lemma:** I-A7, still UNBUILT, because other classes remain. No
+    kernel or bridge moved, so `make verify-lean` was not run.
+  - **Seam (`kiseki-control/src/control_audit.rs`):**
+    - a `#[must_use]` `ControlAuditAction` (`SetRetentionHold`,
+      `ReleaseRetentionHold`);
+    - `AuditPhase`;
+    - an injected `ControlAuditRecorder`;
+    - `audited`, which commits `Requested`, refuses with UNAVAILABLE if
+      that fails, runs the effect, then commits the outcome.
+    - `kiseki-control` takes no new dependency.
+  - **Handlers:**
+    - `set_retention_hold`, and `release_retention_hold` when a registry
+      is wired, run the registry call inside `audited`.
+    - With a registry but no recorder, both refuse with
+      FAILED_PRECONDITION (ADR-057 §3).
+    - The actor is `AuthenticatedIdentity`, or "unauthenticated (no TLS)".
+  - **Consumer (`kiseki-server/src/control_audit.rs`):**
+    - one exhaustive `match` maps each action to `PolicyChange` over
+      `append_committed`;
+    - an org-scoped hold carries `tenant_id`; a namespace-scoped hold is
+      system-scoped with the namespace named;
+    - it is wired in `runtime.rs` over the replicated audit log.
+  - **Tests, all red first:** `hold_audit_tests`:
+    - `a_retention_hold_is_recorded_before_and_after` (exact interleaving
+      of audit and effect);
+    - `..._cannot_record_is_not_set_or_released`;
+    - `a_refused_retention_hold_is_recorded_as_refused`;
+    - `..._without_an_audit_recorder_is_refused`.
+    - Server tests: `an_org_hold_is_a_policy_change_in_the_tenant_trail`
+      and `a_refused_commit_is_an_error`.
+    - The D28e test was given a no-op recorder.
+  - **Mutants:**
+    - `I-A7-hold-route-a` (refused request ignored): killed.
+    - `I-A7-hold-recorded` (org hold not tenant-attributed): killed.
+  - **Wiring mutant:** `I-A7-hold-wired` (no recorder wired in
+    `runtime.rs`) is killed by the I-C2b scenario "No node reclaims a
+    deleted chunk while a retention hold is in force". Without a recorder
+    the hold is refused (1 failed). That shows the runtime wiring is live.
+  - **Found by the full BDD, fixed in the harness:** both hold-forwarding
+    scenarios failed.
+    - "On an mTLS cluster a follower forwards retention holds…" and "With
+      management listeners…" ended with UNAVAILABLE, "audit log
+      unavailable".
+    - Server log: `ForwardAuditEvent: fabric id "node-2" names no raft
+      voter`.
+    - Cause: the harness's mTLS certificates named `node-N`, while every
+      Raft voter was `127.0.0.1:<port>`. `bind_fabric_identity` could
+      bind no certificate to a voter, so the audit leader refused every
+      forwarded record on an mTLS harness cluster.
+    - Until holds were audited, no mTLS scenario forwarded an audit
+      record, so nothing showed it. 2d-4 runs plaintext.
+    - Production is unaffected as designed: there certificates and voters
+      both name FQDNs (D32a).
+    - **Fix (harness only):**
+      - an mTLS cluster without a wire tap puts node N's Raft listener and
+        peer entry at `127.0.0.N`;
+      - its certificate carries fabric id `127.0.0.N` and that IP SAN,
+        which dev and test admit (D32a);
+      - `own_raft_host` makes a node listen where its peers dial;
+      - the I-Auth1 raft probe dials `raft_host(1)`.
+      - A tapped cluster keeps 127.0.0.1, because the tap's forwarders
+        listen there, so it still cannot forward audit records. That is
+        recorded, not fixed.
+    - **Runs after the fix:**
+      - the 3 scenarios named "mTLS": pass;
+      - the authentication feature: 8 of 8;
+      - both hold-forwarding scenarios: 2 of 2.
+    - **Other failures in that full run (407 of 412 passed):** three
+      known flakes, each seen before:
+      - drained-node learners (`multi-node-raft.feature:710`);
+      - write latency SLO;
+      - multi-shard namespace leaders.
