@@ -21,9 +21,9 @@ use crate::mem_protect;
 /// neither locked nor excluded from dumps.)
 ///
 /// Locking is best-effort (`RLIMIT_MEMLOCK`, `CAP_IPC_LOCK`);
-/// [`Self::mlocked`] says whether it took. `mlock` works on whole pages and
-/// is not reference-counted, so dropping one secret unlocks the page for
-/// any other secret sharing it; the dump exclusion is not undone.
+/// [`Self::mlocked`] says whether it took. `mlock` works on whole pages, so
+/// `mem_protect` counts the secrets on each page and unlocks it only when
+/// the last one is released. The page is also marked `MADV_DONTDUMP`.
 pub struct LockedSecret32 {
     material: Box<Zeroizing<[u8; 32]>>,
     mlocked: bool,
@@ -46,6 +46,13 @@ impl LockedSecret32 {
     /// The key bytes. Caller must not log, persist, or transmit them (I-K8).
     #[must_use]
     pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.material
+    }
+
+    /// The key where it is locked, for an AEAD call that takes a
+    /// `Zeroizing` key, without an unlocked copy (I-O3).
+    #[must_use]
+    pub fn as_zeroizing(&self) -> &Zeroizing<[u8; 32]> {
         &self.material
     }
 
@@ -158,6 +165,18 @@ impl TenantKek {
     #[must_use]
     pub fn material(&self) -> &[u8; 32] {
         self.material.as_bytes()
+    }
+
+    /// The key where it is locked, for the AEAD (no unlocked copy, I-O3).
+    #[must_use]
+    pub fn locked_key(&self) -> &Zeroizing<[u8; 32]> {
+        self.material.as_zeroizing()
+    }
+
+    /// Whether the key is locked in memory (`I-O3`, D26c).
+    #[must_use]
+    pub fn mlocked(&self) -> bool {
+        self.material.mlocked()
     }
 }
 

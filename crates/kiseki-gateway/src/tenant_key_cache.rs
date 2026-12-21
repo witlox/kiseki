@@ -85,6 +85,28 @@ impl TenantKeyMaterial {
         })
     }
 
+    /// Keys borrowed from their source, copied straight into locked memory
+    /// with no intermediate unlocked collection (review of PR #502).
+    ///
+    /// # Errors
+    /// `KeyUnavailable` if there is no KEK.
+    pub fn from_parts<'a>(
+        keks: impl IntoIterator<Item = (u64, &'a [u8; 32])>,
+        root: &[u8; 32],
+    ) -> Result<Self, DeltaCodecError> {
+        let keks: BTreeMap<u64, LockedSecret32> = keks
+            .into_iter()
+            .map(|(e, k)| (e, LockedSecret32::new(*k)))
+            .collect();
+        if keks.is_empty() {
+            return Err(DeltaCodecError::KeyUnavailable);
+        }
+        Ok(Self {
+            keks,
+            root: LockedSecret32::new(*root),
+        })
+    }
+
     /// The newest KEK.
     #[must_use]
     pub fn current_kek(&self) -> TenantKek {
@@ -162,6 +184,15 @@ impl TenantKeyFetcher for InProcessTenantKeys {
     }
 }
 
+/// Whether key material may be served: always when locking is not
+/// required (test and dev profiles warn instead), else only when it is
+/// locked in memory. `I-O3` as amended by D26c puts the node gateway in a
+/// tenant's trust domain only on that condition, which `I-T3` rests on.
+#[must_use]
+pub const fn key_material_admitted(locking_required: bool, mlocked: bool) -> bool {
+    !locking_required || mlocked
+}
+
 type MasterKeyFn = Arc<dyn Fn() -> Option<Arc<crate::master_keys::MasterKeyRing>> + Send + Sync>;
 type ClockFn = Arc<dyn Fn() -> Instant + Send + Sync>;
 
@@ -172,6 +203,8 @@ pub struct TenantKeyCache {
     ttl: Duration,
     clock: ClockFn,
     entries: Arc<Mutex<Entries>>,
+    /// Refuse key material that is not locked in memory (production).
+    locking_required: bool,
 }
 
 type Entries = HashMap<OrgId, (Instant, Arc<TenantKeyMaterial>)>;
@@ -188,6 +221,32 @@ impl TenantKeyCache {
             ttl: admitted_ttl(ttl),
             clock: Arc::new(Instant::now),
             entries: Arc::new(Mutex::new(HashMap::new())),
+            locking_required: false,
+        }
+    }
+
+    /// Refuse to serve key material that is not locked in memory. Set under
+    /// the production profile (`I-O3`, D26c).
+    #[must_use]
+    pub fn with_locked_keys_required(mut self, required: bool) -> Self {
+        self.locking_required = required;
+        self
+    }
+
+    /// `Ok` if key material locked as `mlocked` may be used.
+    ///
+    /// # Errors
+    /// `KeyUnavailable` when locking is required and the material is not
+    /// locked.
+    pub fn admit_locked(&self, mlocked: bool) -> Result<(), DeltaCodecError> {
+        if key_material_admitted(self.locking_required, mlocked) {
+            Ok(())
+        } else {
+            tracing::error!(
+                "tenant key material could not be locked in memory; refusing to use it \
+                 (I-O3, D26c): raise RLIMIT_MEMLOCK or grant CAP_IPC_LOCK"
+            );
+            Err(DeltaCodecError::KeyUnavailable)
         }
     }
 
@@ -239,17 +298,20 @@ impl TenantKeyCache {
     ) -> Result<(TenantKek, Instant), DeltaCodecError> {
         let (keys, until) = self.tenant_until(tenant).await?;
         let Some(epoch) = epoch else {
-            return Ok((keys.current_kek(), until));
+            let kek = keys.current_kek();
+            self.admit_locked(kek.mlocked())?;
+            return Ok((kek, until));
         };
         if let Some(k) = keys.kek(epoch) {
+            self.admit_locked(k.mlocked())?;
             return Ok((k, until));
         }
         // Sealed under a KEK newer than the cached entry: the KEK rotated
         // since this node fetched. One refetch.
         let (keys, until) = self.refetch(tenant).await?;
-        keys.kek(epoch)
-            .map(|k| (k, until))
-            .ok_or(DeltaCodecError::KeyUnavailable)
+        let k = keys.kek(epoch).ok_or(DeltaCodecError::KeyUnavailable)?;
+        self.admit_locked(k.mlocked())?;
+        Ok((k, until))
     }
 
     async fn refetch(
@@ -258,6 +320,10 @@ impl TenantKeyCache {
     ) -> Result<(Arc<TenantKeyMaterial>, Instant), DeltaCodecError> {
         match self.fetcher.fetch(tenant).await {
             Ok(keys) => {
+                if let Err(e) = self.admit_locked(keys.mlocked()) {
+                    self.lock().remove(&tenant);
+                    return Err(e);
+                }
                 let keys = Arc::new(keys);
                 let at = (self.clock)();
                 self.lock().insert(tenant, (at, Arc::clone(&keys)));

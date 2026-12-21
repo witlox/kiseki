@@ -45,14 +45,22 @@ const CHUNK_SECRET_LABEL: &str = "kiseki 2026-12-15 chunk-secret v1";
 const TENANT_DEDUP_LABEL: &[u8] = b"kiseki 2026-12-16 tenant-dedup v1";
 
 /// A tenant's root secret (ADR-044 rev 3). Tenant key material
-/// (`I-K15`): held only under the crypto-shred cache TTL.
-pub struct TenantRoot(Zeroizing<[u8; 32]>);
+/// (`I-K15`): held only under the crypto-shred cache TTL. Locked in memory
+/// and dump-excluded where it lives, like the cache it is copied from
+/// (`I-O3` as amended by D26c).
+pub struct TenantRoot(crate::keys::LockedSecret32);
 
 impl TenantRoot {
     /// Wrap 32 root bytes (unwrapped from the tenant key store).
     #[must_use]
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(Zeroizing::new(bytes))
+        Self(crate::keys::LockedSecret32::new(bytes))
+    }
+
+    /// Whether the copy is locked in memory.
+    #[must_use]
+    pub fn mlocked(&self) -> bool {
+        self.0.mlocked()
     }
 }
 
@@ -145,7 +153,7 @@ fn hkdf32(ikm: &[u8], salt: &[u8], info: &[u8]) -> Result<Zeroizing<[u8; 32]>, C
 pub fn chunk_scope_key(profile: HashProfile, scope: ChunkScope<'_>) -> Zeroizing<[u8; 32]> {
     let zero = [0u8; 32];
     let material: &[u8; 32] = match scope {
-        ChunkScope::Tenant(root) => &root.0,
+        ChunkScope::Tenant(root) => root.0.as_bytes(),
         ChunkScope::CrossTenant => &zero,
     };
     match profile {
@@ -188,7 +196,7 @@ pub fn chunk_secret(scope_key: &[u8; 32], plaintext: &[u8]) -> ObjectSecret {
 #[must_use]
 pub fn tenant_dedup_key(root: &TenantRoot) -> Zeroizing<[u8; 32]> {
     // HKDF over a 32-byte input with a fixed label cannot fail.
-    hkdf32(&*root.0, &[], TENANT_DEDUP_LABEL).unwrap_or_else(|_| Zeroizing::new([0u8; 32]))
+    hkdf32(root.0.as_bytes(), &[], TENANT_DEDUP_LABEL).unwrap_or_else(|_| Zeroizing::new([0u8; 32]))
 }
 
 /// AAD label for an object secret wrapped under a tenant KEK.
@@ -217,8 +225,9 @@ pub fn wrap_object_secret(
     object_id: &[u8],
     secret: &ObjectSecret,
 ) -> Result<Vec<u8>, CryptoError> {
-    let key = Zeroizing::new(*kek.material());
-    let (ct, nonce) = aead.seal(&key, &*secret.0, &wrap_aad(object_id))?;
+    // I-O3: the KEK where it is locked, not an unlocked stack copy.
+    let key = kek.locked_key();
+    let (ct, nonce) = aead.seal(key, &*secret.0, &wrap_aad(object_id))?;
     let mut out = Vec::with_capacity(WRAPPED_LEN);
     out.extend_from_slice(&kek.epoch.0.to_le_bytes());
     out.extend_from_slice(&nonce);
@@ -260,9 +269,10 @@ pub fn unwrap_object_secret(
     }
     let mut nonce = [0u8; crate::aead::GCM_NONCE_LEN];
     nonce.copy_from_slice(&wrapped[8..8 + crate::aead::GCM_NONCE_LEN]);
-    let key = Zeroizing::new(*kek.material());
+    // I-O3: the KEK where it is locked, not an unlocked stack copy.
+    let key = kek.locked_key();
     let pt = Zeroizing::new(aead.open(
-        &key,
+        key,
         &nonce,
         &wrapped[8 + crate::aead::GCM_NONCE_LEN..],
         &wrap_aad(object_id),

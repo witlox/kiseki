@@ -217,7 +217,7 @@ Re-run on real hardware still pending. See
 (opened 2026-12-12, continues the `build-phases.md` spine at Phase 18;
 work recorded through Phase 23f; Phase 24, pulling code and tests to
 the theorem lemma by lemma, opened 2026-12-15 and closed 2026-12-17;
-Phase 25, the MVP, brought 8 safety lemmas to ENFORCED, closed 2026-12-17; the lemma gate reads 10 ENFORCED, 16 WIRED, 19 UNBUILT of 45 on this branch (2026-12-21: I-C2b ENFORCED through the new reclaim-fence unit; I-T3 UNBUILT → WIRED is in flight on its own PR, after which 10/17/18; before, 9/17/19, unchanged since 2026-12-20; item selection now targets verdict flips); Phase 28, node drain and eviction, in progress). Its target — not a description of
+Phase 25, the MVP, brought 8 safety lemmas to ENFORCED, closed 2026-12-17; the lemma gate reads 10 ENFORCED, 17 WIRED, 18 UNBUILT of 45 (2026-12-21: I-T3 UNBUILT → WIRED (#503), I-C2b WIRED → ENFORCED through the new reclaim-fence unit; before, 9/17/19, unchanged since 2026-12-20; item selection now targets verdict flips); Phase 28, node drain and eviction, in progress). Its target — not a description of
 today — is parity between Specified, Proven and Enforced: every proven
 rule with a live production caller and a falsifiable test, every
 specified invariant either enforced or explicitly marked unbuilt, and

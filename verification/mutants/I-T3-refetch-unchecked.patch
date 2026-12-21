@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/tenant_key_cache.rs b/crates/kiseki-gateway/src/tenant_key_cache.rs
+--- a/crates/kiseki-gateway/src/tenant_key_cache.rs
++++ b/crates/kiseki-gateway/src/tenant_key_cache.rs
+@@ -298,7 +298,7 @@
+     ) -> Result<(Arc<TenantKeyMaterial>, Instant), DeltaCodecError> {
+         match self.fetcher.fetch(tenant).await {
+             Ok(keys) => {
+-                if let Err(e) = self.admit_locked(keys.mlocked()) {
++                if let Err(e) = self.admit_locked(true) { // MUTANT: fetched keys are not checked
+                     self.lock().remove(&tenant);
+                     return Err(e);
+                 }

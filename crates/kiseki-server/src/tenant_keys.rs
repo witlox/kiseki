@@ -60,8 +60,7 @@ impl TenantKeyFetcher for KeyserverFetcher {
             tracing::error!(?tenant, error = %e, "tenant root does not unwrap under its KEK");
             DeltaCodecError::KeyUnavailable
         })?;
-        let epochs: BTreeMap<u64, [u8; 32]> = keys.keks().map(|(e, k)| (e, *k)).collect();
-        TenantKeyMaterial::new(epochs, *root)
+        TenantKeyMaterial::from_parts(keys.keks(), &root)
     }
 }
 

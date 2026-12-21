@@ -11,11 +11,20 @@ use std::time::{Duration, Instant};
 /// Run the server with `env`, and return its combined output once it exits.
 /// Panics if it is still running after 60 s: the verdict did not stop it.
 fn exits_with(env: &[(&str, &str)]) -> String {
+    exits_with_limits(env, "")
+}
+
+/// [`exits_with`], with shell `ulimit` settings applied before the server
+/// starts (e.g. `ulimit -l 0`).
+fn exits_with_limits(env: &[(&str, &str)], ulimits: &str) -> String {
     let base = std::env::var_os("TMPDIR").map_or_else(std::env::temp_dir, Into::into);
     let dir = tempfile::tempdir_in(base).expect("tempdir");
     let log = dir.path().join("out.log");
     let out = std::fs::File::create(&log).expect("log");
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kiseki-server"));
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
+        .arg(format!("{ulimits}\nexec \"$0\""))
+        .arg(env!("CARGO_BIN_EXE_kiseki-server"));
     cmd.env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("KISEKI_DATA_DIR", dir.path())
@@ -152,4 +161,20 @@ fn a_changed_audit_membership_is_reported_at_startup() {
     let _ = child.kill();
     let _ = child.wait();
     assert!(found, "no membership warning; output:\n{s}");
+}
+
+/// D26c-i, `I-O3`: under production a node that cannot lock key memory
+/// does not start. Run with `RLIMIT_MEMLOCK` at zero; the refusal must be
+/// the lock verdict's own, not another one (review of PR #502: no test
+/// covered this call site).
+#[test]
+fn production_refuses_to_start_when_key_memory_cannot_be_locked() {
+    let out = exits_with_limits(
+        &[("KISEKI_PROFILE", "production")],
+        "ulimit -l 0 || exit 99",
+    );
+    assert!(
+        out.contains("key material cannot be locked in memory"),
+        "stopped for another reason:\n{out}"
+    );
 }
