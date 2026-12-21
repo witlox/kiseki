@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -1709,9 +1709,7 @@
+         )
+     };
+     if let Some(warning) = audit_membership_verdict(
+-        &audit_group
+-            .stored_membership(std::time::Duration::from_secs(5))
+-            .await,
++        &kiseki_audit::raft::StoredMembership::FirstBoot, // MUTANT: never read
+         &configured_audit_members(cfg.node_id, &cfg.raft_peers),
+         audit_production,
+     )? {

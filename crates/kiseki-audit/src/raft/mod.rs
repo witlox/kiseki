@@ -14,6 +14,8 @@ pub mod types;
 
 pub use log_store::AuditLogStore;
 pub use network::StubNetworkFactory;
-pub use openraft_store::{AppendFromError, AppendedFrom, OpenRaftAuditStore};
+pub use openraft_store::{
+    initial_members, AppendFromError, AppendedFrom, OpenRaftAuditStore, StoredMembership,
+};
 pub use state_machine::AuditStateMachine;
 pub use types::AuditTypeConfig;

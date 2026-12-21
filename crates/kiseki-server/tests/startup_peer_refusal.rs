@@ -100,3 +100,56 @@ fn a_malformed_peer_entry_stops_the_node_in_dev() {
         "stopped for another reason:\n{out}"
     );
 }
+
+/// 2d-3c review F7: a node whose stored audit membership differs from its
+/// configured peers says so at startup (it would refuse under production).
+/// The data directory is seeded with a three-voter audit group; the node is
+/// then started single-node in dev.
+#[test]
+fn a_changed_audit_membership_is_reported_at_startup() {
+    let base = std::env::var_os("TMPDIR").map_or_else(std::env::temp_dir, Into::into);
+    let dir = tempfile::tempdir_in(base).expect("tempdir");
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    rt.block_on(async {
+        let three: std::collections::BTreeMap<u64, String> =
+            (1..=3).map(|i| (i, format!("127.0.0.{i}:9300"))).collect();
+        let store = kiseki_audit::raft::OpenRaftAuditStore::new(1, &three, Some(dir.path()))
+            .await
+            .expect("seed the audit group");
+        drop(store);
+    });
+    drop(rt);
+
+    let log = dir.path().join("out.log");
+    let out = std::fs::File::create(&log).expect("log");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kiseki-server"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("KISEKI_DATA_DIR", dir.path())
+        .env("KISEKI_ADVISORY_ADDR", "127.0.0.1:0")
+        .env("KISEKI_DATA_ADDR", "127.0.0.1:0")
+        .env("KISEKI_METRICS_ADDR", "127.0.0.1:0")
+        .env("KISEKI_NODE_ID", "1")
+        .env("KISEKI_PROFILE", "dev")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out.try_clone().expect("dup")))
+        .stderr(Stdio::from(out))
+        .spawn()
+        .expect("spawn kiseki-server");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut s = String::new();
+    let found = loop {
+        s.clear();
+        let _ = std::fs::File::open(&log).and_then(|mut f| f.read_to_string(&mut s));
+        if s.contains("differ from the configured") {
+            break true;
+        }
+        if Instant::now() > deadline || child.try_wait().ok().flatten().is_some() {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(found, "no membership warning; output:\n{s}");
+}

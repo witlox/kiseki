@@ -1,0 +1,11 @@
+diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -384,6 +384,7 @@
+     use kiseki_audit::raft::StoredMembership;
+     let stored = match stored {
+         StoredMembership::FirstBoot => return Ok(None),
++        StoredMembership::Unread if production => return Err("unread".into()), // MUTANT
+         StoredMembership::Unread => {
+             return Ok(Some(
+                 "the audit group's stored membership was not loaded in time, so it \

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-audit/src/raft/openraft_store.rs b/crates/kiseki-audit/src/raft/openraft_store.rs
+--- a/crates/kiseki-audit/src/raft/openraft_store.rs
++++ b/crates/kiseki-audit/src/raft/openraft_store.rs
+@@ -301,7 +301,7 @@
+     /// no state. The runtime compares it with the configured peers (2d-3c
+     /// review F7).
+     pub async fn stored_membership(&self, within: std::time::Duration) -> StoredMembership {
+-        if !self.had_state {
++        if true { // MUTANT
+             return StoredMembership::FirstBoot;
+         }
+         let _ = self
