@@ -139,6 +139,7 @@ impl<'a, L: LogOps + ?Sized, V: ViewOps, H: DeltaHandler> TrackedStreamProcessor
             }
 
             let source_shards = view.descriptor.source_shards.clone();
+            let report_shards = source_shards.clone();
             let watermark = view.watermark;
 
             // Track the minimum max_seq across shards for consistent prefix.
@@ -203,6 +204,38 @@ impl<'a, L: LogOps + ?Sized, V: ViewOps, H: DeltaHandler> TrackedStreamProcessor
                 let _ =
                     self.views
                         .advance_watermark(view_id, advance_to, caught_up.then_some(now_ms));
+            }
+            // I-V1: the view is a log consumer at its watermark on every
+            // source shard, so the GC boundary never passes it.
+            let consumed = self
+                .views
+                .get_view(view_id)
+                .map_or(watermark, |v| v.watermark);
+            let name = kiseki_log::traits::view_consumer(view_id);
+            for shard_id in &report_shards {
+                // Review F1: deltas below the boundary are gone (prune is
+                // `seq < b`), so a view with `w + 1 < b` cannot be derived
+                // from the log. Reported, it would hold the boundary below
+                // the current one and stop GC for good; it is logged and
+                // left out instead. Rebuilding it from the shard base is
+                // owed.
+                let boundary = self
+                    .log
+                    .gc_boundary(*shard_id)
+                    .await
+                    .unwrap_or(SequenceNumber(0));
+                if consumed.0.saturating_add(1) < boundary.0 {
+                    tracing::warn!(
+                        view = %view_id.0,
+                        shard = %shard_id.0,
+                        watermark = consumed.0,
+                        gc_boundary = boundary.0,
+                        "view is below its shard's GC boundary: not derivable from the log, not reported as a consumer",
+                    );
+                    continue;
+                }
+                self.log
+                    .report_consumer_position(*shard_id, &name, consumed);
             }
         }
 
@@ -273,6 +306,77 @@ mod tests {
             })
             .unwrap();
         (views, view_id)
+    }
+
+    /// I-V1: a view is a log consumer, so the GC boundary never passes
+    /// its watermark. The hydrator has consumed all six deltas; the view
+    /// polled after three. A GC must keep deltas 4..=6 for the view.
+    #[test]
+    fn a_lagging_view_holds_the_gc_boundary() {
+        let log = MemShardStore::new();
+        let (mut views, view_id) = one_shard_view(&log, 3);
+        let tenant = OrgId(uuid::Uuid::from_u128(100));
+        let a = ShardId(uuid::Uuid::from_u128(1));
+        log.register_consumer(a, "hydrator", SequenceNumber(0))
+            .unwrap();
+        {
+            let mut sp = TrackedStreamProcessor::new(&log, &mut views);
+            sp.track(view_id);
+            futures_lite_block_on(sp.poll(1));
+        }
+        assert_eq!(
+            views.get_view(view_id).unwrap().watermark,
+            SequenceNumber(3)
+        );
+        for k in 3..6 {
+            append(&log, a, tenant, k);
+        }
+        log.advance_watermark(a, "hydrator", SequenceNumber(6))
+            .unwrap();
+        futures_lite_block_on(log.truncate_log(a)).unwrap();
+        let rest = futures_lite_block_on(log.read_deltas(kiseki_log::traits::ReadDeltasRequest {
+            shard_id: a,
+            from: SequenceNumber(4),
+            to: SequenceNumber(6),
+        }))
+        .unwrap();
+        assert_eq!(rest.len(), 3, "GC pruned deltas the view has not consumed");
+    }
+
+    /// I-V1 review F1: a view already below its shard's GC boundary (made
+    /// after the log was pruned past a full read window) cannot be derived
+    /// from the log. Reported, it would pin the boundary for good; it is
+    /// not reported, so GC goes on.
+    #[test]
+    fn a_view_below_the_gc_boundary_does_not_pin_gc() {
+        let log = MemShardStore::new();
+        let (mut views, view_id) = one_shard_view(&log, 0);
+        let tenant = OrgId(uuid::Uuid::from_u128(100));
+        let a = ShardId(uuid::Uuid::from_u128(1));
+        log.register_consumer(a, "hydrator", SequenceNumber(0))
+            .unwrap();
+        for k in 0..1200u32 {
+            append(&log, a, tenant, u8::try_from(k % 251).unwrap());
+        }
+        log.advance_watermark(a, "hydrator", SequenceNumber(1200))
+            .unwrap();
+        futures_lite_block_on(log.truncate_log(a)).unwrap();
+        {
+            let mut sp = TrackedStreamProcessor::new(&log, &mut views);
+            sp.track(view_id);
+            futures_lite_block_on(sp.poll(1));
+        }
+        for k in 0..10u8 {
+            append(&log, a, tenant, k);
+        }
+        log.advance_watermark(a, "hydrator", SequenceNumber(1210))
+            .unwrap();
+        futures_lite_block_on(log.truncate_log(a)).unwrap();
+        assert_eq!(
+            futures_lite_block_on(log.gc_boundary(a)).unwrap(),
+            SequenceNumber(1210),
+            "a view stranded below the boundary pinned GC"
+        );
     }
 
     /// I-CS2 (`bridge_I_CS2`'s `hserve`): the freshness stamp is a time at

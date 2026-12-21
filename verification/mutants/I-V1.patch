@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-view/src/stream_processor.rs b/crates/kiseki-view/src/stream_processor.rs
+--- a/crates/kiseki-view/src/stream_processor.rs
++++ b/crates/kiseki-view/src/stream_processor.rs
+@@ -234,8 +234,7 @@
+                     );
+                     continue;
+                 }
+-                self.log
+-                    .report_consumer_position(*shard_id, &name, consumed);
++                let _ = (shard_id, &name, consumed); // MUTANT: the view is not a log consumer
+             }
+         }
+ 

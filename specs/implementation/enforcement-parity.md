@@ -13935,3 +13935,27 @@ I-WA8 build runs before merge.
   `kiseki-server`. A scenario run after a server edit needs `cargo build
   -p kiseki-server` first. The first run here failed against a stale
   binary.
+
+**I-V1 → WIRED (2026-12-21).**
+- A derived view is now a log consumer. The stream processor reports each
+  view's watermark as `view:<id>` on its source shards.
+- On the in-memory and persistent stores, that report joins the GC
+  minimum directly.
+- On the Raft store, the watermark gather takes each voter's floor as the
+  slowest of its hydrator and its views (`node_floor`). The verified
+  `watermark_admits` then keeps the boundary at or below every floor.
+- Two red-first tests and three killed mutants.
+- Not ENFORCED: there is no bridge, because the floor is a fold over
+  consumer names.
+- Adversary review: holds with amendments.
+  - **High F1 fixed before merge.** A view already below the boundary
+    would have reported a stale position forever and stopped GC. It is
+    now left out and logged. Red-first test, mutant killed.
+- **Owed:**
+  - views start at 0, not at the boundary, and rebuilding one from the
+    shard base is not built;
+  - a restart race: a view reports after the hydrator;
+  - no end-to-end test through the state-machine prune;
+  - floors freeze for dead or discarded views;
+  - views on non-voters are not gathered.
+- Lemma gate: **12 ENFORCED / 17 WIRED / 16 UNBUILT.**

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-view/src/stream_processor.rs b/crates/kiseki-view/src/stream_processor.rs
+--- a/crates/kiseki-view/src/stream_processor.rs
++++ b/crates/kiseki-view/src/stream_processor.rs
+@@ -224,7 +224,7 @@
+                     .gc_boundary(*shard_id)
+                     .await
+                     .unwrap_or(SequenceNumber(0));
+-                if consumed.0.saturating_add(1) < boundary.0 {
++                if consumed.0.saturating_add(1) < boundary.0 && false { // MUTANT: a stranded view is reported
+                     tracing::warn!(
+                         view = %view_id.0,
+                         shard = %shard_id.0,
