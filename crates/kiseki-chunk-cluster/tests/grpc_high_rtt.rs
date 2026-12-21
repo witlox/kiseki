@@ -22,7 +22,7 @@
 //! under 10 s. Pre-fix: ≥16 s (timeout). Post-fix: ~1 s.
 //!
 //! Uses **only existing public APIs** —
-//! `tonic::transport::Server::builder().serve_with_shutdown(addr,_)`
+//! `tonic::transport::Server::builder().serve_with_incoming_shutdown(..)`
 //! and `tonic::transport::Channel::builder(uri).connect()`. The
 //! H2 window settings on both sides match what
 //! `kiseki-server::runtime` ships in production (commit f362060).
@@ -172,10 +172,11 @@ async fn fabric_64mib_put_fragment_under_simulated_cross_az_rtt() {
     // Real server on its own ephemeral port. H2 windows must
     // match the production runtime config; otherwise the bug
     // shifts to the server's flow-control side.
-    let server_addr = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("server bind");
-        l.local_addr().expect("server addr")
-    };
+    // The listener stays bound and is handed to the server: binding,
+    // dropping and re-binding the port raced other tests (AddrInUse).
+    let server_listener = TcpListener::bind("127.0.0.1:0").await.expect("server bind");
+    let server_addr = server_listener.local_addr().expect("server addr");
+    let server_incoming = tokio_stream::wrappers::TcpListenerStream::new(server_listener);
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let server_handle = tokio::spawn(async move {
         Server::builder()
@@ -186,7 +187,7 @@ async fn fabric_64mib_put_fragment_under_simulated_cross_az_rtt() {
                     .max_decoding_message_size(256 * 1024 * 1024)
                     .max_encoding_message_size(256 * 1024 * 1024),
             )
-            .serve_with_shutdown(server_addr, async {
+            .serve_with_incoming_shutdown(server_incoming, async {
                 let _ = shutdown_rx.await;
             })
             .await
