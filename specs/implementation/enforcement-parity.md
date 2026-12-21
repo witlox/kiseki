@@ -12664,3 +12664,18 @@ check passed.
       - Out of scope: on a follower, `UpsertNodeInventory` at boot gets
         `ForwardToLeader` and has no forward path. This predates the
         allowlist.
+- **Flake hardened, not confirmed fixed:
+  `rotation_spreads_topup_load_across_peers` (2026-12-21, branch
+  `parity/flake-topup-rotation`).**
+  - The test checks that sequential flushes rotate top-ups evenly
+    (`[4, 4, 4]` over three healthy peers). Its top-up timeout was
+    500 ms.
+  - Suspected cause: under load a top-up times out but still lands, so
+    the fallback candidate takes a second copy.
+  - The timeout is now 10 s. Every peer is healthy, so the timeout is not
+    what the test checks. The doc comment's "2 intents on each" was wrong
+    against its own `[4, 4, 4]` assertion, and is corrected.
+  - **Not reproduced:** the old 500 ms version passed 10 of 10 with
+    2 × nproc CPU-spinning processes running, and so did the new one. The
+    cause is unconfirmed; if it recurs on `main`, it is something else.
+  - Test only; no lemma moves.
