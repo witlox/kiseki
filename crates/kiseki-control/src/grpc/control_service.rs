@@ -786,6 +786,9 @@ mod hold_audit_tests {
                 ControlAuditAction::ReleaseRetentionHold { hold_id, scope } => {
                     format!("release {hold_id} {scope:?}")
                 }
+                ControlAuditAction::CreateNamespace { namespace_id, .. } => {
+                    format!("create namespace {namespace_id}")
+                }
             };
             self.log
                 .lock()

@@ -72,6 +72,20 @@ pub(crate) fn describe(
                 format!("ReleaseRetentionHold {hold_id}{on}: {outcome}"),
             )
         }
+        // A topology change (route (a), R1 rev 4), in the owning tenant's
+        // trail: `A_export` (`TheoremClauses.lean`) requires every event
+        // touching tenant t to be recoverable from t's export, and a
+        // namespace's shards are t's (`ShardId := TenantId × Nat`).
+        ControlAuditAction::CreateNamespace {
+            namespace_id,
+            tenant,
+            shards,
+            via,
+        } => (
+            AuditEventType::AdminAction,
+            Some(*tenant),
+            format!("CreateNamespace {namespace_id} ({shards} shards, via {via}): {outcome}"),
+        ),
     }
 }
 
@@ -110,12 +124,170 @@ impl ControlAuditRecorder for ControlAuditLog {
     }
 }
 
+/// The error a non-leader returns for an audited control-plane write. It
+/// names the forward so callers that retry on the leader (HTTP 421) still do.
+pub(crate) const NOT_LEADER: &str =
+    "not the control-plane leader: forward request to the leader; not attempted";
+
+/// I-A7, route (a) for a topology change (owner decision R1 rev 4): commit
+/// `requested` before `submit` runs, and refuse without running it if that
+/// record cannot commit; record the outcome after.
+///
+/// Only the control-plane leader records and submits. A non-leader's write
+/// would be refused by Raft anyway, so it is refused here first, unrecorded:
+/// nothing was attempted. With no recorder (tests, a node with no audit log)
+/// `submit` runs unrecorded.
+///
+/// # Errors
+/// [`NOT_LEADER`]; `audit log: …; … not attempted` if `requested` does not
+/// commit; otherwise `submit`'s error.
+pub(crate) async fn topology_change_audited<T, F, Fut>(
+    recorder: Option<&dyn ControlAuditRecorder>,
+    leads: bool,
+    actor: &str,
+    action: ControlAuditAction,
+    submit: F,
+) -> Result<T, std::io::Error>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T, std::io::Error>>,
+{
+    let Some(recorder) = recorder else {
+        return submit().await;
+    };
+    if !leads {
+        return Err(std::io::Error::other(NOT_LEADER));
+    }
+    kiseki_control::control_audit::audited(recorder, actor, action, async {
+        submit()
+            .await
+            .map_err(|e| tonic::Status::internal(e.to_string()))
+    })
+    .await
+    .map_err(|s| std::io::Error::other(s.message().to_owned()))
+}
+
+#[cfg(test)]
+mod topology_audit_tests {
+    use super::*;
+    use kiseki_common::ids::OrgId;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
+    /// Records each phase; fails every commit when `fail` is set.
+    #[derive(Default)]
+    struct Phases {
+        seen: Mutex<Vec<AuditPhase>>,
+        fail: bool,
+    }
+
+    #[tonic::async_trait]
+    impl ControlAuditRecorder for Phases {
+        async fn commit(
+            &self,
+            _: &str,
+            _: &ControlAuditAction,
+            phase: &AuditPhase,
+        ) -> Result<(), tonic::Status> {
+            if self.fail {
+                return Err(tonic::Status::unavailable("down"));
+            }
+            self.seen.lock().unwrap().push(phase.clone());
+            Ok(())
+        }
+    }
+
+    fn action() -> ControlAuditAction {
+        ControlAuditAction::CreateNamespace {
+            namespace_id: "ns".into(),
+            tenant: OrgId(uuid::Uuid::from_u128(1)),
+            shards: 1,
+            via: "test",
+        }
+    }
+
+    /// I-A7: the record is committed before the change is proposed.
+    #[tokio::test]
+    async fn a_topology_change_is_recorded_before_and_after() {
+        let rec = Phases::default();
+        let ran = AtomicBool::new(false);
+        let r = topology_change_audited(Some(&rec), true, "admin", action(), || async {
+            assert_eq!(*rec.seen.lock().unwrap(), vec![AuditPhase::Requested]);
+            ran.store(true, Ordering::SeqCst);
+            Ok::<u32, std::io::Error>(7)
+        })
+        .await;
+        assert_eq!(r.unwrap(), 7);
+        assert!(ran.load(Ordering::SeqCst));
+        assert_eq!(
+            *rec.seen.lock().unwrap(),
+            vec![AuditPhase::Requested, AuditPhase::Applied]
+        );
+    }
+
+    /// I-A7 route (a): a change the audit log cannot record is not made.
+    #[tokio::test]
+    async fn a_topology_change_the_audit_log_cannot_record_is_not_proposed() {
+        let rec = Phases {
+            fail: true,
+            ..Phases::default()
+        };
+        let ran = AtomicBool::new(false);
+        let r = topology_change_audited(Some(&rec), true, "admin", action(), || async {
+            ran.store(true, Ordering::SeqCst);
+            Ok::<(), std::io::Error>(())
+        })
+        .await;
+        let e = r.expect_err("must refuse");
+        assert!(e.to_string().contains("audit log"), "{e}");
+        assert!(!ran.load(Ordering::SeqCst), "the change was proposed");
+    }
+
+    /// A non-leader neither records nor proposes, and says to forward.
+    #[tokio::test]
+    async fn a_non_leader_refuses_unrecorded_and_names_the_forward() {
+        let rec = Phases::default();
+        let ran = AtomicBool::new(false);
+        let r = topology_change_audited(Some(&rec), false, "admin", action(), || async {
+            ran.store(true, Ordering::SeqCst);
+            Ok::<(), std::io::Error>(())
+        })
+        .await;
+        assert!(r
+            .expect_err("must refuse")
+            .to_string()
+            .contains("forward request to"));
+        assert!(!ran.load(Ordering::SeqCst));
+        assert!(rec.seen.lock().unwrap().is_empty());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use kiseki_audit::store::{AuditLog, AuditQuery};
     use kiseki_common::ids::OrgId;
     use kiseki_control::retention::DurableHold;
+
+    /// I-A7: a namespace creation is a topology change in its owner's
+    /// trail, so it is in that tenant's export (`A_export`).
+    #[test]
+    fn a_namespace_creation_is_recorded_in_its_tenants_trail() {
+        let tenant = OrgId(uuid::Uuid::from_u128(7));
+        let action = ControlAuditAction::CreateNamespace {
+            namespace_id: "ns-1".into(),
+            tenant,
+            shards: 3,
+            via: "admin topology route",
+        };
+        let (ty, t, d) = describe(&action, &AuditPhase::Requested);
+        assert_eq!(ty, AuditEventType::AdminAction);
+        assert_eq!(t, Some(tenant));
+        assert_eq!(
+            d,
+            "CreateNamespace ns-1 (3 shards, via admin topology route): requested"
+        );
+    }
 
     /// An org-scoped hold lands in that tenant's trail as a policy change.
     #[tokio::test]

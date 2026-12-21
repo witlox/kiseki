@@ -619,7 +619,29 @@ async fn api_create_sharded_namespace(
         fidelity: fidelity.clone(),
     };
 
-    match cluster_control_store.submit(cmd).await {
+    // I-A7, route (a) (R1 rev 4): recorded before it is proposed.
+    let recorder = state.audit.as_ref().map(|a| {
+        crate::control_audit::ControlAuditLog::new(Arc::clone(a), state.node_info.node_id)
+    });
+    let leads =
+        cluster_control_store.raft().current_leader().await == Some(state.node_info.node_id);
+    let action = kiseki_control::control_audit::ControlAuditAction::CreateNamespace {
+        namespace_id: namespace_id.clone(),
+        tenant: tenant_id,
+        shards: shards.len(),
+        via: "admin topology route",
+    };
+    let submitted = crate::control_audit::topology_change_audited(
+        recorder
+            .as_ref()
+            .map(|r| r as &dyn kiseki_control::control_audit::ControlAuditRecorder),
+        leads,
+        "cluster-admin",
+        action,
+        || cluster_control_store.submit(cmd),
+    )
+    .await;
+    match submitted {
         Ok(resp) => {
             let n = match resp {
                 crate::cluster_control::ControlResponse::NamespaceCreated { shard_count } => {
@@ -717,6 +739,9 @@ async fn api_create_sharded_namespace(
             // to retry against the leader.
             let code = if msg.contains("forward request to") {
                 StatusCode::MISDIRECTED_REQUEST
+            } else if msg.starts_with("audit log:") {
+                // Route (a): not recorded, so not attempted.
+                StatusCode::SERVICE_UNAVAILABLE
             } else {
                 StatusCode::INTERNAL_SERVER_ERROR
             };
