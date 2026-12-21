@@ -12368,3 +12368,53 @@ check passed.
     `AuditOps` on the `ReplicatedAudit` trait object, and each row's
     mutant still applies.
   - Docs only, so `make verify-lean` was not run.
+- **I-A7, first class built: shard splits are recorded (2026-12-21,
+  branch `parity/audit-a7-split`).** D29a no longer blocks I-A7, so the
+  A row's lower-volume classes come first.
+  - **Lemma:** I-A7, still UNBUILT: one of its classes is done, and the
+    row needs all of them. No kernel or bridge moved, so
+    `make verify-lean` was not run.
+  - **Why split first:** production changes topology only through the
+    `SplitShard` RPC.
+    - There is no background split monitor (I-L6 UNBUILT), so no
+      automatic split path exists to record.
+    - `MergeShards` is refused outright, so a merge changes nothing.
+  - **Built:** `split_shard` runs inside the existing `audited` helper,
+    route (a), on the node that runs the split (the source leader, after
+    forwarding).
+    - `SplitShard <shard>: requested` is committed before `RecordSplit`
+      carries the change, so the record exists before any entry that
+      could be pruned.
+    - The outcome follows, naming the new shard.
+    - A split the audit log cannot record is refused with UNAVAILABLE and
+      is not attempted.
+  - **Tests:** `a_split_is_recorded_before_and_after` and
+    `a_split_the_audit_log_cannot_record_is_not_made` both failed first.
+    - Mutants `I-A7-split-recorded` (the record does not name the shard)
+      and `I-A7-split-route-a` (a refused request ignored) are killed.
+    - A first attempt at the second mutant only failed to compile, and
+      was replaced.
+  - **Still unrecorded for I-A7:**
+    - shard-map updates from `CreateNamespace`;
+    - key lifecycle (rotation, destruction or shred, cache wipe,
+      provider configuration and migration);
+    - policy changes and policy-enforcement denials;
+    - `ReplicationBlocked`, which has no emitter because federation is
+      unbuilt.
+  - **Found while choosing the item, recorded for an architect re-pass
+    (no D-number yet):**
+    - D30c's per-op data-plane audit (I-NG7) is incompatible with D32b.
+      D32b caps a node's audit commits at 1000/s, burst 2000, and never
+      drops a record.
+    - The gateway has measured 27 291 NFS GETs/s on one node, so per-op
+      records would queue without bound behind the limiter. That is the
+      D40 backlog question at data-plane scale.
+    - D30c also predates the replicated sink, which made the 2026-12-19
+      memory argument moot but added the rate limit.
+    - I-NG7 cannot be built against D30c as written.
+  - **I-L15's mutant regenerated:** wrapping the split body re-indented
+    `submit_control(cmd, "split")`, so `I-L15.patch` stopped applying.
+    `lemma-obligations` failed on it, as it should. The patch was
+    regenerated with the same mutation and re-run on a rebuilt server, and
+    the `@lemma:I-L15` scenario kills it (1 failed). All other patches
+    apply.

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -316,7 +316,7 @@
+         audit
+             .append_committed(self.admin_record(admin, format!("{action}: requested")))
+             .await
+-            .map_err(|e| Status::unavailable(format!("audit log: {e}; {action} not attempted")))?;
++            .ok(); // MUTANT: a refused request record is ignored
+         let result = effect.await;
+         let outcome = match &result {
+             Ok(t) => match detail(t) {

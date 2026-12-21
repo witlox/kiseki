@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -1529,7 +1529,7 @@
+             // attempted.
+             self.audited(
+                 &admin,
+-                format!("SplitShard {}", shard.0),
++                format!("SplitShard {}", "MUTANT"), // MUTANT: the record does not name the shard
+                 async {
+                     // ADR-033 §4 path: read source range, submit RecordSplit
+                     // through control-plane consensus so every node's apply

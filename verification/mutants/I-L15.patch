@@ -1,13 +1,13 @@
 diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -1598,7 +1598,8 @@
-                         )
-                     }),
-                 };
--                self.submit_control(cmd, "split").await?;
-+                // MUTANT (I-L15): the split is not proposed to the control-plane log.
-+                let _ = cmd;
+@@ -1620,7 +1620,8 @@
+                                 )
+                             }),
+                         };
+-                        self.submit_control(cmd, "split").await?;
++                        // MUTANT (I-L15): the split is not proposed to the control-plane log.
++                        let _ = cmd;
  
-                 // 2. Initialize membership on the new shard's Raft
-                 //    group (this node is the new leader). Retry
+                         // 2. Initialize membership on the new shard's Raft
+                         //    group (this node is the new leader). Retry
