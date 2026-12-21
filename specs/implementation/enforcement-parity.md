@@ -12368,6 +12368,75 @@ check passed.
     `AuditOps` on the `ReplicatedAudit` trait object, and each row's
     mutant still applies.
   - Docs only, so `make verify-lean` was not run.
+- **ControlService audit, architect verdict (2026-12-21, read-only
+  pass):** I-A7's policy-change class on `ControlService`.
+  - **Governing rule:**
+    - D29d(d) governs ControlService, not ADR-057 §2b. §2b returns a
+      descriptor with the result, so the record lands after the effect.
+      `theorem.md` §4 (A) owes the policy and access classes "at once",
+      and (A) "holds at all times".
+    - That text dates from 2026-12-15 (`09bbbe8c`); §2b is from
+      2026-12-13. Specs win over ADRs, so this is an architect default,
+      not an owner stop.
+    - §2b also cannot be followed literally. The tonic trait fixes each
+      handler's return type, so a descriptor could travel only by a side
+      channel, which §2b.1 forbids.
+    - **Owed:** a marked ADR-057 rev-4 amendment to §2b, bundled with the
+      R1 escalation. The analyst's G43a sentence ("before the effect")
+      for `theorem.md`.
+  - **Design (default):**
+    - Seam in `kiseki-control`: a `#[must_use]` action enum plus an
+      injected async `ControlAuditRecorder` trait. This follows the D28e
+      `RetentionHoldRegistry` precedent, so `kiseki-control` takes no
+      dependency on `kiseki-audit`.
+    - Ordering: commit `requested` before the effect, and refuse with
+      UNAVAILABLE if it fails. Then the effect, then the outcome; an
+      outcome failure is logged.
+    - One consumer in `kiseki-server` maps each action to `PolicyChange`
+      over `append_committed`. Org-scoped holds are tenant-attributed.
+    - The recorder is a required constructor argument (§3), not a tower
+      interceptor: an interceptor sees requests, not decisions.
+  - **First slice:** `set_retention_hold` and `release_retention_hold`,
+    the only handlers with a durable effect (control-plane Raft).
+  - **Out of scope, each a finding:**
+    - `set_quota` and `set_compliance_tags` answer OK and store nothing
+      (`control_service.rs` ~394, ~398–417). They are defects; the
+      architect recommends UNIMPLEMENTED, per the D26a-iii 501 precedent.
+      **Owner.**
+    - The access request/approve/deny handlers use a per-process map that
+      gates nothing. Recording them would be a sham; they wait on durable
+      grant state.
+    - `set_maintenance_mode` has no data-path effect. `register_peer` is
+      in memory, and federation is unbuilt.
+    - `create_*` writes in-memory stores. The real shard-map update is
+      `ControlCommand::CreateNamespace` in `kiseki-server`, which can use
+      `storage_admin`'s `audited` directly.
+    - `maintenance.rs`'s `MaintenanceAuditEvent` descriptor has no caller
+      at all. ADR-057's cited test caller is stale.
+  - **Open:**
+    - The analyst should confirm that a retention hold is a "policy
+      change" (`ubiquitous-language.md:44` says it is policy-driven).
+    - How a namespace-scoped hold maps to a tenant. Interim: record it
+      system-scoped, with the namespace in the description.
+    - Whether an authz denial on ControlService counts as an I-A7
+      "policy-enforcement denial". Analyst; it is tied to the D32b
+      limiter question.
+    - Side notes, unchecked: `audited` runs the effect when no store is
+      wired (§3?). `release_retention_hold` falls back to a process-local
+      store where `set` refuses.
+- **Flake fixed: `committer_spawn_incorporates_intent_into_the_log`
+  (2026-12-21, branch `parity/flake-committer-spawn`).**
+  - Two assumptions made it load-sensitive:
+    - a blind 4 s sleep for the election;
+    - that the seed, n1, won it.
+  - It now polls for an elected leader (the #242 pattern, up to 120 s)
+    and loads the intents into that leader's store. The incorporation
+    poll is a 60 s deadline instead of 240 × 25 ms.
+  - **Runs:** 4 of 4 alone, then 3 of 3 with one CPU-spinning process per
+    core. Whether those processes overlapped the test runs was not
+    measured.
+  - Test only; no lemma moves. The other recorded flake,
+    `rotation_spreads_topup_load_across_peers`, is still owed.
 - **I-A7, retention holds recorded (2026-12-21, branch
   `parity/audit-a7-holds`):** the architect's first ControlService slice.
   - **Lemma:** I-A7, still UNBUILT, because other classes remain. No
