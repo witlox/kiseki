@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -1784,7 +1784,7 @@
+     Some(
+         positions
+             .iter()
+-            .filter(|(c, _)| c.starts_with(crate::traits::VIEW_CONSUMER_PREFIX))
++            .filter(|(c, _)| c.starts_with(crate::traits::VIEW_CONSUMER_PREFIX) && false) // MUTANT: views do not lower the floor
+             .map(|(_, p)| *p)
+             .fold(hydrator, u64::min),
+     )

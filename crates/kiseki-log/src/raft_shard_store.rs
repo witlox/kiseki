@@ -1767,8 +1767,26 @@ async fn advance_hydrator_watermark_round(
     }
 }
 
+/// A node's floor from its reported consumer positions (I-V1, I-L4): the
+/// slowest of its hydrator and its derived views. `None` until the
+/// hydrator has reported, so a node with no hydrator position never lets
+/// the boundary advance.
+fn node_floor(positions: &[(String, u64)]) -> Option<u64> {
+    let hydrator = positions
+        .iter()
+        .find_map(|(c, p)| (c == HYDRATOR_CONSUMER).then_some(*p))?;
+    Some(
+        positions
+            .iter()
+            .filter(|(c, _)| c.starts_with(crate::traits::VIEW_CONSUMER_PREFIX))
+            .map(|(_, p)| *p)
+            .fold(hydrator, u64::min),
+    )
+}
+
 /// The gather leg of [`advance_hydrator_watermark_round`]: every
-/// voter's node-local `hydrator` position as `(voter, Option<pos>)` —
+/// voter's floor ([`node_floor`]: the slowest of its `hydrator` and its
+/// derived views, I-V1) as `(voter, Option<pos>)` —
 /// self from the local report map, peers via the `consumer_positions`
 /// aux RPC. All legs run CONCURRENTLY with the same per-peer timeout,
 /// so the worst case is ~one [`WATERMARK_GATHER_PEER_TIMEOUT`]
@@ -1784,9 +1802,7 @@ async fn gather_voter_hydrator_positions(
         let voter = *voter;
         async move {
             let pos = if voter == local_node {
-                read_local_positions(local_positions, shard_id)
-                    .into_iter()
-                    .find_map(|(c, p)| (c == HYDRATOR_CONSUMER).then_some(p))
+                node_floor(&read_local_positions(local_positions, shard_id))
             } else if let Some(addr) = peers.get(&voter) {
                 match tokio::time::timeout(
                     WATERMARK_GATHER_PEER_TIMEOUT,
@@ -1794,9 +1810,7 @@ async fn gather_voter_hydrator_positions(
                 )
                 .await
                 {
-                    Ok(Ok(list)) => list
-                        .into_iter()
-                        .find_map(|(c, p)| (c == HYDRATOR_CONSUMER).then_some(p)),
+                    Ok(Ok(list)) => node_floor(&list),
                     Ok(Err(e)) => {
                         tracing::debug!(
                             shard_id = %shard_id.0,
@@ -2678,6 +2692,23 @@ mod tests {
 
     fn fresh_map() -> SharedConsumerPositions {
         Arc::new(Mutex::new(HashMap::new()))
+    }
+
+    /// I-V1: a node's floor is the slowest of its hydrator and its views,
+    /// so the replicated GC boundary never passes a view's watermark.
+    #[tokio::test]
+    async fn a_lagging_local_view_lowers_the_nodes_floor() {
+        let map = fresh_map();
+        let s = shard(1);
+        record_local_position(&map, s, HYDRATOR_CONSUMER, SequenceNumber(100));
+        record_local_position(&map, s, "view:301", SequenceNumber(40));
+        let got = gather_voter_hydrator_positions(s, &[1], &map, &BTreeMap::new(), 1).await;
+        assert_eq!(got, vec![(1, Some(40))]);
+        // With no hydrator report the node has no floor yet: no advance.
+        let only_view = fresh_map();
+        record_local_position(&only_view, s, "view:301", SequenceNumber(40));
+        let got = gather_voter_hydrator_positions(s, &[1], &only_view, &BTreeMap::new(), 1).await;
+        assert_eq!(got, vec![(1, None)]);
     }
 
     /// P3 — node-local reports are monotonic max per `(shard,

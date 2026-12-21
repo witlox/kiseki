@@ -112,6 +112,18 @@ pub trait AppendForwarder: Send + Sync {
 /// proposes `min` as the replicated watermark), not in the name.
 pub const HYDRATOR_CONSUMER: &str = "hydrator";
 
+/// I-V1: the prefix of a derived view's consumer name. A view reports its
+/// watermark under [`view_consumer`] through
+/// [`LogOps::report_consumer_position`], so the GC boundary, the minimum
+/// over consumers, never passes it.
+pub const VIEW_CONSUMER_PREFIX: &str = "view:";
+
+/// The consumer name a derived view reports under.
+#[must_use]
+pub fn view_consumer(view_id: kiseki_common::ids::ViewId) -> String {
+    format!("{VIEW_CONSUMER_PREFIX}{}", view_id.0)
+}
+
 /// Request to read a range of deltas.
 #[derive(Clone, Debug)]
 pub struct ReadDeltasRequest {
