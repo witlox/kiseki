@@ -12437,3 +12437,134 @@ check passed.
     measured.
   - Test only; no lemma moves. The other recorded flake,
     `rotation_spreads_topup_load_across_peers`, is still owed.
+- **I-A7, retention holds recorded (2026-12-21, branch
+  `parity/audit-a7-holds`):** the architect's first ControlService slice.
+  - **Lemma:** I-A7, still UNBUILT, because other classes remain. No
+    kernel or bridge moved, so `make verify-lean` was not run.
+  - **Seam (`kiseki-control/src/control_audit.rs`):**
+    - a `#[must_use]` `ControlAuditAction` (`SetRetentionHold`,
+      `ReleaseRetentionHold`);
+    - `AuditPhase`;
+    - an injected `ControlAuditRecorder`;
+    - `audited`, which commits `Requested`, refuses with UNAVAILABLE if
+      that fails, runs the effect, then commits the outcome.
+    - `kiseki-control` takes no new dependency.
+  - **Handlers:**
+    - `set_retention_hold`, and `release_retention_hold` when a registry
+      is wired, run the registry call inside `audited`.
+    - With a registry but no recorder, both refuse with
+      FAILED_PRECONDITION (ADR-057 §3).
+    - The actor is `AuthenticatedIdentity`, or "unauthenticated (no TLS)".
+  - **Consumer (`kiseki-server/src/control_audit.rs`):**
+    - one exhaustive `match` maps each action to `PolicyChange` over
+      `append_committed`;
+    - an org-scoped hold carries `tenant_id`; a namespace-scoped hold is
+      system-scoped with the namespace named;
+    - it is wired in `runtime.rs` over the replicated audit log.
+  - **Tests, all red first:** `hold_audit_tests`:
+    - `a_retention_hold_is_recorded_before_and_after` (exact interleaving
+      of audit and effect);
+    - `..._cannot_record_is_not_set_or_released`;
+    - `a_refused_retention_hold_is_recorded_as_refused`;
+    - `..._without_an_audit_recorder_is_refused`.
+    - Server tests: `an_org_hold_is_a_policy_change_in_the_tenant_trail`
+      and `a_refused_commit_is_an_error`.
+    - The D28e test was given a no-op recorder.
+  - **Mutants:**
+    - `I-A7-hold-route-a` (refused request ignored): killed.
+    - `I-A7-hold-recorded` (org hold not tenant-attributed): killed.
+  - **Wiring mutant:** `I-A7-hold-wired` (no recorder wired in
+    `runtime.rs`) is killed by the I-C2b scenario "No node reclaims a
+    deleted chunk while a retention hold is in force". Without a recorder
+    the hold is refused (1 failed). That shows the runtime wiring is live.
+  - **Found by the full BDD, fixed in the harness:** both hold-forwarding
+    scenarios failed.
+    - "On an mTLS cluster a follower forwards retention holds…" and "With
+      management listeners…" ended with UNAVAILABLE, "audit log
+      unavailable".
+    - Server log: `ForwardAuditEvent: fabric id "node-2" names no raft
+      voter`.
+    - Cause: the harness's mTLS certificates named `node-N`, while every
+      Raft voter was `127.0.0.1:<port>`. `bind_fabric_identity` could
+      bind no certificate to a voter, so the audit leader refused every
+      forwarded record on an mTLS harness cluster.
+    - Until holds were audited, no mTLS scenario forwarded an audit
+      record, so nothing showed it. 2d-4 runs plaintext.
+    - Production is unaffected as designed: there certificates and voters
+      both name FQDNs (D32a).
+    - **Fix (harness only):**
+      - an mTLS cluster without a wire tap puts node N's Raft listener and
+        peer entry at `127.0.0.N`;
+      - its certificate carries fabric id `127.0.0.N` and that IP SAN,
+        which dev and test admit (D32a);
+      - `own_raft_host` makes a node listen where its peers dial;
+      - the I-Auth1 raft probe dials `raft_host(1)`.
+      - A tapped cluster keeps 127.0.0.1, because the tap's forwarders
+        listen there, so it still cannot forward audit records. That is
+        recorded, not fixed.
+    - **Runs after the fix:**
+      - the 3 scenarios named "mTLS": pass;
+      - the authentication feature: 8 of 8;
+      - both hold-forwarding scenarios: 2 of 2.
+    - **Other failures in that full run (407 of 412 passed):** three
+      known flakes, each seen before:
+      - drained-node learners (`multi-node-raft.feature:710`);
+      - write latency SLO;
+      - multi-shard namespace leaders.
+  - **Adversary review of the hold slice (2026-12-21):** verdict was "no
+    escalation".
+    - **Confirmed by the review:**
+      - ControlService set and release commit `requested` first, exactly
+        once.
+      - Follower forwarding records once, on the receiving node.
+      - Both listeners set `AuthenticatedIdentity`.
+      - The harness change makes no test vacuous: the I-Auth1 probe still
+        dials 127.0.0.1 for node 1.
+    - **The review's "the architect verdict does not exist" was
+      branch-relative.** The verdict is on `main` in `5800fe18` (#493).
+      This branch predated that merge, and `main` is now merged in.
+    - **Fixed:**
+      - **F2:** a registry error is recorded as `failed, outcome
+        unconfirmed: …`, not `refused`. The registry also errs when a
+        committed change was not confirmed on every voter in time.
+      - **F3:** a release now carries the hold's scope.
+        - `RetentionHoldRegistry::hold_scope` was added, read from the
+          applied control-plane state through
+          `OpenRaftControlStore::retention_hold_scope`.
+        - An org hold's release therefore lands in the tenant trail that
+          its set did.
+        - A lagging follower may not know the scope; the release is then
+          system-scoped.
+      - **F4:** new tests:
+        - `each_hold_action_is_described` (server);
+        - `a_refused_release_is_recorded_as_refused`;
+        - `an_unrecorded_outcome_does_not_fail_an_applied_hold`.
+        - New mutants, all killed: `I-A7-hold-release-scope`,
+          `I-A7-hold-release-type` and `I-A7-hold-outcome-swallowed`. They
+          cover the reviewer's survivors MA and S1–S3.
+      - **Doc drift:** `raft_host` no longer takes over `mtls_certs`'s doc
+        comment and `#[must_use]`. The feature comment names the new
+        fabric id.
+    - **Recorded, not fixed:**
+      - **F1 (medium, security; architect):** `SubmitControlCommand`
+        commits `SetRetentionHold`/`ReleaseRetentionHold` with no record.
+        It admits any fabric certificate, and any caller without TLS. A
+        node certificate can therefore release a litigation hold
+        unrecorded. This is the same path as the split review's item 3.
+        - Options: refuse hold variants on that RPC except from the
+          forwarding path, or record at the leader's apply.
+        - The I-A7 row now says so.
+      - **W2:** no test reads a hold record back from the replicated log.
+        `I-A7-hold-wired` shows only that some recorder is wired. Owed: a
+        BDD step that reads the `PolicyChange` record through
+        `/admin/audit/query`.
+      - **Harness coverage:** harness fabric ids are now IPs, admitted in
+        `test` only.
+        - No scenario exercises FQDN binding, or a valid fabric
+          certificate that names no voter.
+        - "Production is unaffected" is reasoned, not run: e2e has not
+          run since 2026-05-05.
+      - **Low:**
+        - the no-registry release fallback is unaudited but cannot change
+          state;
+        - a cluster-admin certificate without a CN is recorded as `CN=`.

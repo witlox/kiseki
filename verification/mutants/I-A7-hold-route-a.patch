@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-control/src/control_audit.rs b/crates/kiseki-control/src/control_audit.rs
+--- a/crates/kiseki-control/src/control_audit.rs
++++ b/crates/kiseki-control/src/control_audit.rs
+@@ -70,7 +70,8 @@
+     recorder
+         .commit(actor, &action, &AuditPhase::Requested)
+         .await
+-        .map_err(|e| {
++        .or(Ok::<(), tonic::Status>(())) // MUTANT: a refused request record is ignored
++        .map_err(|e: tonic::Status| {
+             tonic::Status::unavailable(format!(
+                 "audit log: {}; {action:?} not attempted",
+                 e.message()

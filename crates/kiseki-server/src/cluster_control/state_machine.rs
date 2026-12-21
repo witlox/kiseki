@@ -566,6 +566,20 @@ impl ControlStateMachine {
         self
     }
 
+    /// One active retention hold, if this replica has applied it (I-A7: the
+    /// release record's scope).
+    pub async fn retention_hold(
+        &self,
+        hold_id: &str,
+    ) -> Option<super::commands::RetentionHoldRecord> {
+        self.inner
+            .lock()
+            .await
+            .retention_holds
+            .get(hold_id)
+            .cloned()
+    }
+
     /// ADR-051 rev 2 / D28e: the active retention holds.
     #[cfg(test)]
     pub async fn retention_holds(

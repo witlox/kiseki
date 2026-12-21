@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/control_audit.rs b/crates/kiseki-server/src/control_audit.rs
+--- a/crates/kiseki-server/src/control_audit.rs
++++ b/crates/kiseki-server/src/control_audit.rs
+@@ -44,7 +44,7 @@
+     match action {
+         ControlAuditAction::SetRetentionHold(h) => {
+             let (tenant, scope) = match &h.scope {
+-                DurableHoldScope::Org(org) => (Some(*org), format!("org {}", org.0)),
++                DurableHoldScope::Org(org) => (None, format!("org {}", org.0)), // MUTANT: not tenant-attributed
+                 DurableHoldScope::Namespace(ns) => (None, format!("namespace {ns}")),
+             };
+             (

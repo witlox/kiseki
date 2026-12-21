@@ -142,4 +142,14 @@ impl RetentionHoldRegistry for ControlRaftHoldRegistry {
         )
         .await
     }
+
+    async fn hold_scope(&self, hold_id: &str) -> Option<DurableHoldScope> {
+        self.store
+            .retention_hold_scope(hold_id)
+            .await
+            .map(|scope| match scope {
+                RetentionHoldScope::Org(o) => DurableHoldScope::Org(o),
+                RetentionHoldScope::Namespace(n) => DurableHoldScope::Namespace(n),
+            })
+    }
 }

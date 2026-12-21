@@ -13,6 +13,7 @@
 
 pub mod advisory_policy;
 pub mod cache_policy;
+pub mod control_audit;
 pub mod error;
 pub mod federation;
 pub mod flavor;

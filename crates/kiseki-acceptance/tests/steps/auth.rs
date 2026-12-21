@@ -968,7 +968,7 @@ async fn raft_probe(w: &KisekiWorld, san: &str) -> Result<(), String> {
     .map_err(|e| format!("client config: {e}"))?;
     let guard = w.cluster.cluster_guard.as_ref().expect("no cluster");
     let port = guard.node(1).ports.raft;
-    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+    let tcp = tokio::net::TcpStream::connect((guard.raft_host(1).as_str(), port))
         .await
         .map_err(|e| format!("connect: {e}"))?;
     let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));

@@ -29,6 +29,9 @@ pub struct ControlGrpc {
     access_requests: std::sync::Mutex<std::collections::HashMap<String, iam::AccessRequest>>,
     /// D28e: where holds are recorded durably. `None` refuses holds.
     hold_registry: Option<Arc<dyn crate::retention::RetentionHoldRegistry>>,
+    /// I-A7: commits policy-change records. Without one, the audited
+    /// actions refuse (ADR-057 §3).
+    audit: Option<Arc<dyn crate::control_audit::ControlAuditRecorder>>,
 }
 
 impl ControlGrpc {
@@ -53,6 +56,7 @@ impl ControlGrpc {
             maintenance: MaintenanceState::new(),
             access_requests: std::sync::Mutex::new(std::collections::HashMap::new()),
             hold_registry: None,
+            audit: None,
         }
     }
 
@@ -65,6 +69,40 @@ impl ControlGrpc {
         self.hold_registry = Some(registry);
         self
     }
+
+    /// I-A7: record policy changes through `recorder` (the replicated
+    /// audit log's committed append, in the server).
+    #[must_use]
+    pub fn with_audit_recorder(
+        mut self,
+        recorder: Arc<dyn crate::control_audit::ControlAuditRecorder>,
+    ) -> Self {
+        self.audit = Some(recorder);
+        self
+    }
+}
+
+impl ControlGrpc {
+    /// The recorder an audited action needs, or `FAILED_PRECONDITION`: an
+    /// action that could not be recorded is not taken (ADR-057 §3).
+    fn require_audit(
+        &self,
+        what: &str,
+    ) -> Result<&Arc<dyn crate::control_audit::ControlAuditRecorder>, Status> {
+        self.audit.as_ref().ok_or_else(|| {
+            Status::failed_precondition(format!(
+                "{what} refused: no audit log is wired to record it (I-A7)"
+            ))
+        })
+    }
+}
+
+/// Who asked: the certificate identity the TLS interceptor read, or a
+/// fixed marker on the plaintext development profile.
+fn control_actor<T>(req: &Request<T>) -> String {
+    req.extensions()
+        .get::<super::authz::AuthenticatedIdentity>()
+        .map_or_else(|| "unauthenticated (no TLS)".to_owned(), |a| a.0.clone())
 }
 
 fn to_status(e: &ControlError) -> Status {
@@ -423,6 +461,7 @@ impl ControlService for ControlGrpc {
     ) -> Result<Response<pb::SetRetentionHoldResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.SetRetentionHold");
         super::authz::require_admin(&request)?;
+        let actor = control_actor(&request);
         let req = request.into_inner();
         if req.hold_id.is_empty() {
             return Err(Status::invalid_argument("hold_id required"));
@@ -452,14 +491,21 @@ impl ControlService for ControlGrpc {
                 req.hold_id
             )));
         };
-        registry
-            .set_hold(crate::retention::DurableHold {
-                hold_id: req.hold_id,
-                scope,
-                ttl_seconds: req.ttl_seconds,
-                reason: req.reason,
-            })
-            .await?;
+        let recorder = self.require_audit("retention hold")?;
+        let hold = crate::retention::DurableHold {
+            hold_id: req.hold_id,
+            scope,
+            ttl_seconds: req.ttl_seconds,
+            reason: req.reason,
+        };
+        // I-A7, route (a): recorded before the hold is set.
+        crate::control_audit::audited(
+            recorder.as_ref(),
+            &actor,
+            crate::control_audit::ControlAuditAction::SetRetentionHold(hold.clone()),
+            registry.set_hold(hold),
+        )
+        .await?;
         Ok(Response::new(pb::SetRetentionHoldResponse {}))
     }
 
@@ -469,9 +515,21 @@ impl ControlService for ControlGrpc {
     ) -> Result<Response<pb::ReleaseRetentionHoldResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.ReleaseRetentionHold");
         super::authz::require_admin(&request)?;
+        let actor = control_actor(&request);
         let req = request.into_inner();
         if let Some(registry) = self.hold_registry.as_ref() {
-            registry.release_hold(&req.hold_id).await?;
+            let recorder = self.require_audit("retention hold release")?;
+            // I-A7, route (a): recorded before the hold is released.
+            crate::control_audit::audited(
+                recorder.as_ref(),
+                &actor,
+                crate::control_audit::ControlAuditAction::ReleaseRetentionHold {
+                    hold_id: req.hold_id.clone(),
+                    scope: registry.hold_scope(&req.hold_id).await,
+                },
+                registry.release_hold(&req.hold_id),
+            )
+            .await?;
         } else {
             self.retention
                 .release_hold(&req.hold_id)
@@ -631,14 +689,31 @@ mod retention_hold_tests {
         }
     }
 
+    struct NoAudit;
+
+    #[tonic::async_trait]
+    impl crate::control_audit::ControlAuditRecorder for NoAudit {
+        async fn commit(
+            &self,
+            _: &str,
+            _: &crate::control_audit::ControlAuditAction,
+            _: &crate::control_audit::AuditPhase,
+        ) -> Result<(), Status> {
+            Ok(())
+        }
+    }
+
     /// D28e: with a durable registry the hold is recorded there, with its
     /// scope, and a release goes there too.
     #[tokio::test]
     async fn a_retention_hold_is_recorded_in_the_durable_registry() {
         let rec = Arc::new(Recorder::default());
-        let svc = ControlGrpc::new(Arc::new(TenantStore::new())).with_hold_registry(
-            Arc::clone(&rec) as Arc<dyn crate::retention::RetentionHoldRegistry>,
-        );
+        let svc =
+            ControlGrpc::new(Arc::new(TenantStore::new()))
+                .with_hold_registry(
+                    Arc::clone(&rec) as Arc<dyn crate::retention::RetentionHoldRegistry>
+                )
+                .with_audit_recorder(Arc::new(NoAudit));
         svc.set_retention_hold(admin(Request::new(pb::SetRetentionHoldRequest {
             hold_id: "litigation-1".to_owned(),
             scope: Some(pb::set_retention_hold_request::Scope::NamespaceId(
@@ -692,6 +767,227 @@ mod retention_hold_tests {
         let err = svc.set_retention_hold(req).await.expect_err("must refuse");
         assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
         assert!(err.message().contains("D28e"), "{err}");
+    }
+}
+
+/// I-A7 policy changes, route (a): a retention hold is recorded before it
+/// is set or released, and its outcome after.
+#[cfg(test)]
+mod hold_audit_tests {
+    use super::*;
+    use crate::control_audit::{AuditPhase, ControlAuditAction, ControlAuditRecorder};
+    use crate::retention::{DurableHold, DurableHoldScope, RetentionHoldRegistry};
+
+    /// One ordered log shared by the recorder and the registry.
+    #[derive(Default)]
+    struct Trail {
+        log: std::sync::Mutex<Vec<String>>,
+        refuse_audit: bool,
+        refuse_effect: bool,
+        /// Commit `Requested`, refuse every outcome record.
+        refuse_outcome: bool,
+    }
+
+    #[tonic::async_trait]
+    impl ControlAuditRecorder for Trail {
+        async fn commit(
+            &self,
+            actor: &str,
+            action: &ControlAuditAction,
+            phase: &AuditPhase,
+        ) -> Result<(), Status> {
+            if self.refuse_audit || (self.refuse_outcome && *phase != AuditPhase::Requested) {
+                return Err(Status::unavailable("no quorum"));
+            }
+            let what = match action {
+                ControlAuditAction::SetRetentionHold(h) => format!("set {}", h.hold_id),
+                ControlAuditAction::ReleaseRetentionHold { hold_id, scope } => {
+                    format!("release {hold_id} {scope:?}")
+                }
+            };
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("audit {actor} {what} {phase:?}"));
+            Ok(())
+        }
+    }
+
+    #[tonic::async_trait]
+    impl RetentionHoldRegistry for Trail {
+        async fn set_hold(&self, hold: DurableHold) -> Result<(), Status> {
+            if self.refuse_effect {
+                return Err(Status::unavailable("not the leader"));
+            }
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("effect set {}", hold.hold_id));
+            Ok(())
+        }
+        async fn release_hold(&self, hold_id: &str) -> Result<(), Status> {
+            if self.refuse_effect {
+                return Err(Status::unavailable("not the leader"));
+            }
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("effect release {hold_id}"));
+            Ok(())
+        }
+        async fn hold_scope(&self, hold_id: &str) -> Option<DurableHoldScope> {
+            (hold_id == "lit-1").then(|| DurableHoldScope::Namespace("trials".into()))
+        }
+    }
+
+    fn svc(trail: &Arc<Trail>) -> ControlGrpc {
+        ControlGrpc::new(Arc::new(TenantStore::new()))
+            .with_hold_registry(Arc::clone(trail) as Arc<dyn RetentionHoldRegistry>)
+            .with_audit_recorder(Arc::clone(trail) as Arc<dyn ControlAuditRecorder>)
+    }
+
+    fn as_alice<T>(mut req: Request<T>) -> Request<T> {
+        req.extensions_mut()
+            .insert(super::super::authz::AuthenticatedRole(
+                super::super::authz::CallerRole::ClusterAdmin,
+            ));
+        req.extensions_mut()
+            .insert(super::super::authz::AuthenticatedIdentity(
+                "CN=ops-alice".into(),
+            ));
+        req
+    }
+
+    fn set_req() -> Request<pb::SetRetentionHoldRequest> {
+        as_alice(Request::new(pb::SetRetentionHoldRequest {
+            hold_id: "lit-1".to_owned(),
+            scope: Some(pb::set_retention_hold_request::Scope::NamespaceId(
+                pb::NamespaceId {
+                    value: "trials".to_owned(),
+                },
+            )),
+            ttl_seconds: 0,
+            reason: "case 7".to_owned(),
+        }))
+    }
+
+    fn release_req() -> Request<pb::ReleaseRetentionHoldRequest> {
+        as_alice(Request::new(pb::ReleaseRetentionHoldRequest {
+            hold_id: "lit-1".to_owned(),
+        }))
+    }
+
+    #[tokio::test]
+    async fn a_retention_hold_is_recorded_before_and_after() {
+        let trail = Arc::new(Trail::default());
+        let s = svc(&trail);
+        s.set_retention_hold(set_req()).await.expect("set");
+        s.release_retention_hold(release_req())
+            .await
+            .expect("release");
+        assert_eq!(
+            *trail.log.lock().unwrap(),
+            vec![
+                "audit CN=ops-alice set lit-1 Requested",
+                "effect set lit-1",
+                "audit CN=ops-alice set lit-1 Applied",
+                "audit CN=ops-alice release lit-1 Some(Namespace(\"trials\")) Requested",
+                "effect release lit-1",
+                "audit CN=ops-alice release lit-1 Some(Namespace(\"trials\")) Applied",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retention_hold_the_audit_log_cannot_record_is_not_set_or_released() {
+        let trail = Arc::new(Trail {
+            refuse_audit: true,
+            ..Trail::default()
+        });
+        let s = svc(&trail);
+        let err = s.set_retention_hold(set_req()).await.expect_err("set");
+        assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
+        let err = s
+            .release_retention_hold(release_req())
+            .await
+            .expect_err("release");
+        assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
+        assert!(
+            trail.log.lock().unwrap().is_empty(),
+            "an unrecorded effect ran"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_retention_hold_is_recorded_as_refused() {
+        let trail = Arc::new(Trail {
+            refuse_effect: true,
+            ..Trail::default()
+        });
+        let s = svc(&trail);
+        s.set_retention_hold(set_req()).await.expect_err("set");
+        assert_eq!(
+            *trail.log.lock().unwrap(),
+            vec![
+                "audit CN=ops-alice set lit-1 Requested",
+                "audit CN=ops-alice set lit-1 Refused(\"not the leader\")",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_release_is_recorded_as_refused() {
+        let trail = Arc::new(Trail {
+            refuse_effect: true,
+            ..Trail::default()
+        });
+        let s = svc(&trail);
+        s.release_retention_hold(release_req())
+            .await
+            .expect_err("release");
+        assert_eq!(
+            *trail.log.lock().unwrap(),
+            vec![
+                "audit CN=ops-alice release lit-1 Some(Namespace(\"trials\")) Requested",
+                "audit CN=ops-alice release lit-1 Some(Namespace(\"trials\")) Refused(\"not the leader\")",
+            ]
+        );
+    }
+
+    /// An outcome record that cannot commit is logged, not returned: the
+    /// effect has happened, so the caller is told it succeeded.
+    #[tokio::test]
+    async fn an_unrecorded_outcome_does_not_fail_an_applied_hold() {
+        let trail = Arc::new(Trail {
+            refuse_outcome: true,
+            ..Trail::default()
+        });
+        let s = svc(&trail);
+        s.set_retention_hold(set_req())
+            .await
+            .expect("the hold was set");
+        assert_eq!(
+            *trail.log.lock().unwrap(),
+            vec!["audit CN=ops-alice set lit-1 Requested", "effect set lit-1"]
+        );
+    }
+
+    /// ADR-057 §3: a hold that could not be recorded is not set, so a
+    /// registry without a recorder refuses.
+    #[tokio::test]
+    async fn a_retention_hold_without_an_audit_recorder_is_refused() {
+        let trail = Arc::new(Trail::default());
+        let s = ControlGrpc::new(Arc::new(TenantStore::new()))
+            .with_hold_registry(Arc::clone(&trail) as Arc<dyn RetentionHoldRegistry>);
+        let err = s.set_retention_hold(set_req()).await.expect_err("set");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+        let err = s
+            .release_retention_hold(release_req())
+            .await
+            .expect_err("release");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+        assert!(trail.log.lock().unwrap().is_empty());
+        let _ = DurableHoldScope::Namespace(String::new());
     }
 }
 
