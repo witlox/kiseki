@@ -13959,3 +13959,19 @@ I-WA8 build runs before merge.
   - floors freeze for dead or discarded views;
   - views on non-voters are not gathered.
 - Lemma gate: **12 ENFORCED / 17 WIRED / 16 UNBUILT.**
+
+**I-V1 reconciliation (2026-12-22).**
+- #510 was built without reading the 2026-12-19 I-V1 architect verdict.
+  This was a "check, don't infer" miss.
+- That verdict is reconciled with D27a = (a), the architect default of
+  2026-12-21:
+  - **The hydrator is the I-V1 view.** It was already gathered, so the
+    WIRED verdict stands on it. Its creation rule is `guard_replica_add`,
+    and its gap check is §D6.3.
+  - **#510 chose "registered"** for the `NoopHandler` loop, one of the
+    verdict's two options.
+- **Owed:** retiring that loop, which is the verdict's other option and
+  removes F4's GC hold, and refusing view creation once
+  `gc_boundary > 1`.
+- **Process fix:** before an item starts, grep the parity file for the
+  lemma ID and for every D-number its row cites.
