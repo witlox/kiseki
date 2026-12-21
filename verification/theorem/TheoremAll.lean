@@ -25,6 +25,7 @@ import BridgeTenantPolicyKernel
 import BridgeClientCacheKernel
 import BridgeKeyEpochDedupKernel
 import BridgeCrushPlacementKernel
+import BridgeReclaimFenceKernel
 
 #print axioms Kiseki.Theorem.reference_satisfies
 #print axioms Kiseki.Theorem.witness
@@ -85,7 +86,10 @@ import BridgeCrushPlacementKernel
 #print axioms Kiseki.Theorem.BridgeKeyEpochDedupKernel.bridge_I_K6
 #print axioms Kiseki.Theorem.BridgeLogShardKernel.bridge_I_CS1_kernel
 #print axioms Kiseki.Theorem.BridgeCrushPlacementKernel.bridge_I_L5
+#print axioms Kiseki.Theorem.BridgeReclaimFenceKernel.bridge_I_C2b
+#print axioms Kiseki.Theorem.BridgeReclaimFenceKernel.fence_refuses_under_hold
 #print axioms Kiseki.Theorem.BridgeLogShardKernel.bridge_I_X3
+#print axioms Kiseki.Theorem.BridgeLogShardKernel.bridge_I_L3
 #print axioms Kiseki.Theorem.BridgeLogShardKernel.bridge_I_C2_kernel
 
 -- Phase 23c bridges: the two modules Phase 23b left waiting for (N).

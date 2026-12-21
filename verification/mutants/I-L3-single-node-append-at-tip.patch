@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-log/src/store.rs b/crates/kiseki-log/src/store.rs
+--- a/crates/kiseki-log/src/store.rs
++++ b/crates/kiseki-log/src/store.rs
+@@ -406,7 +406,7 @@
+ 
+         // I-L3: the single-node apply takes its sequence from the same
+         // proven kernel as the Raft apply (review of the I-L3 build, H2).
+-        let next_seq = SequenceNumber(crate::shard_kernel::next_delta_sequence(shard.info.tip.0));
++        let next_seq = SequenceNumber(crate::shard_kernel::next_delta_sequence(shard.info.tip.0).saturating_sub(1)); // MUTANT: the single-node apply overwrites at the tip
+         #[allow(clippy::cast_possible_truncation)]
+         let payload_size = req.payload.len() as u32;
+ 

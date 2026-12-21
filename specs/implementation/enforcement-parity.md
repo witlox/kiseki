@@ -13558,6 +13558,245 @@ Adversary review: WIRED holds once the row is amended.
 - Owed: `PR_SET_DUMPABLE`, and a boot probe sized to the expected key
   cache.
 
+#### I-C2b → ENFORCED: the reclaim fence is a proven kernel (2026-12-21, item 3 of the combined order)
+
+Lemma I-C2b. New unit `inplace_reclaim_fence_kernel`. New bridge
+`BridgeReclaimFenceKernel.bridge_I_C2b`. Role: implementer.
+
+**Architect default: a new unit.** `kiseki-chunk` cannot depend on
+`kiseki-control` (`module-graph.md`), so it cannot call the proven
+`can_gc_chunk_with_hold`. The new unit proves `reclaim_permitted(holds,
+behind) = holds = 0 ∧ ¬behind` in `crates/kiseki-chunk/src/reclaim_fence_kernel.rs`.
+- Its MIR has the same shape as `can_gc_chunk_with_hold`, so its proof is
+  that one's, re-indexed.
+- `ReclaimFence::reclaim_allowed` calls it. Every reclaim path on a node
+  reaches that fence.
+
+The bridge proves `I_C2b` from the kernel's contract under `ReclaimByFence`.
+That hypothesis states that the hold count the fence reads is positive while
+the chunk is held in the replicated state. The control state machine's apply
+and snapshot-install calls establish it in code; it is not proved.
+
+**Required CI job name left as it is.** The job is still called "24 MIR
+Units + 5 Protocol Models". Ruleset `main-2` requires it by that name, so
+renaming it is an owner change.
+
+Checks:
+- Mutants killed: `I-C2b-fence-kernel-ignores-holds` and
+  `I-C2b-fence-caller-drops-holds`, plus the existing `I-C2b`.
+- `make` rc=0.
+- `make verify-lean` rc=0: 25/25 units, 154 declarations audited, nanoda
+  replay passed, kernel coverage 137/156.
+- Gate attacks on a copy of the tree, both failed as they should:
+  - drop the caller citation;
+  - cite the tenant-policy bridge.
+
+**Counter, with #503 (I-T3) merged: 10 ENFORCED, 17 WIRED, 18 UNBUILT.**
+Next: I-L3 → ENFORCED.
+
+#### D27a and D42 settled as architect defaults (2026-12-21)
+
+The owner was asked about both, then said they should not be waiting
+on owner input. The standing mandate is that a choice no ADR settles
+becomes a recorded architect default and work continues. This entry
+supersedes the "owed by the owner" wording at the I-V1 verdict
+(2026-12-19), at "D27a's status is inconsistent" and at the D42
+paragraph above. The owner may still reverse either.
+
+- **D27a = (a)**, as the 2026-12-18 architect pass chose it:
+  - the composition store is the per-shard `π(σ_s|≤last_applied)` plus
+    the overlay;
+  - a read waits until applied reaches a leader-confirmed index.
+  - I-V1, I-V3, I-CS2, I-V2 and I-V5 are now unblocked and join the
+    combined order after I-A7.
+- **D42 = no new verdict.** The eleven WIRED rows whose decision is
+  openraft's, rustls's or aws-lc's, or `Recorded` emission, stay WIRED.
+  - Each such row's notes say why ENFORCED is not reachable.
+  - That changes no code, and a verdict can still be added later.
+  - The honest ENFORCED ceiling from today's WIRED rows is therefore 14
+    of 45, before UNBUILT rows are built.
+
+#### I-L3 → ENFORCED: the apply's sequence step is proven (2026-12-21, item 4 of the combined order)
+
+Lemma I-L3. Unit `inplace_log_shard_kernel`, now 9/9 bodies, with the new
+`next_delta_sequence`. Bridge `BridgeLogShardKernel.bridge_I_L3`. This
+follows the I-A1 pattern, as the triage planned.
+- `append_delta_inner` sets the tip by `next_delta_sequence(tip)` (`tip + 1`,
+  saturating at `u64::MAX`) and appends one delta there. Before this it was
+  an open-coded `+= 1`.
+- The bridge proves `I_L3` through a sequence-keyed `DeltaStore`. Each step
+  either leaves a shard's logical log alone or applies one delta at the
+  kernel's next sequence, below the maximum.
+
+Named hypotheses, recorded in the row:
+- nothing else writes the delta vector;
+- the tip stays below `u64::MAX`;
+- the model's log is the logical log `1..tip`, so GC's physical prefix drop
+  is outside the map (`I_L4` governs it).
+
+Test: `each_apply_appends_above_the_tip_and_keeps_the_committed_prefix`.
+Like the I-A1 pattern, it binds existing behaviour, so it was not red
+first. The two mutants show that it bites.
+
+Checks:
+- Mutants killed: `I-L3-next-seq-repeats-tip` and `I-L3-apply-skips-kernel`.
+- `make` rc=0.
+- `make verify-lean` rc=0: 25/25 units, 155 declarations audited, replay
+  passed, kernel coverage 138/157.
+
+**Counter: 11 ENFORCED, 16 WIRED, 18 UNBUILT.** This branch is stacked on
+#504.
+
+**Owed (CI):** two required jobs hit GitHub's 15-minute limit today with
+no test failing: Clippy on #502 and BDD @smoke on #504. Each was rerun. If
+it recurs, raise the job's `timeout-minutes` or split the job.
+
+Next: I-WA8 → WIRED.
+#### I-C2b adversary review: the hold-ack window closed (2026-12-21)
+
+The review covered I-C2b and I-L3. Its I-C2b verdict was "ENFORCED with
+amendments". One finding was a real retention-hold violation, so it was
+fixed rather than only stated.
+
+**H1: the hold-ack window.** The leader acks `SetRetentionHold` once every
+voter has *appended* the entry. A follower's fence learns it is caught up
+from asynchronous metrics, so it could reclaim a chunk after the hold was
+acked.
+- Fix: the multiplexed transport gained a per-group append hook,
+  `register_shard_with_append_hook`.
+- The control group's hook notes the index in the fence before the entries
+  reach openraft, so before the follower can ack them.
+- The fence stays closed while applied < appended.
+- A reader/writer gate makes each reclaim's check-and-free atomic against
+  `note_appended`, `set_held` and losing catch-up.
+- Test: `every_follower_notes_an_acked_entry_before_acking_it`, 3 nodes
+  over TCP.
+- A GC sweep checked the fence once. Now every chunk's free is fenced
+  (`ChunkOps::gc_fenced`), in both the memory and persistent stores.
+
+**M1:** the test-knob `delete_chunk_force` bypassed the fence. It is now
+fenced.
+
+**M2, M3, H2 and L1–L3** belong to I-L3, apart from the citation and
+wording fixes in the I-C2b row (L1, L2).
+
+Mutants:
+- Killed: `I-C2b-follower-acks-unnoted`, `I-C2b-fence-ignores-unapplied`,
+  `I-C2b-sweep-skips-fence`, `I-C2b-persistent-sweep-skips-fence`,
+  `I-C2b-force-delete-unfenced`, and `I-C2b` (regenerated).
+- Deleted as equivalent: two "sweep goes on after a refusal" mutants. A
+  refused call frees nothing, so the `break` is only an early exit.
+- Not killed: the gate itself, a concurrency interleaving.
+
+Progress cost, stated in the row: after a leader change truncates an
+appended suffix that was never committed, the fence stays closed until the
+log grows past that suffix again.
+
+Checks:
+- `make` rc=0.
+- BDD `@lemma:I-C2b` 3-node scenario: 1/1 passed.
+
+I-C2b stays ENFORCED.
+
+#### I-L3 adversary review: the single-node path brought under the kernel (2026-12-21)
+
+The review's I-L3 verdict was "ENFORCED with amendments". H2 was a real
+violation on a production path, so it was fixed.
+
+**H2.** A node with no Raft peers runs `PersistentShardStore` over
+`MemShardStore` in production. That store's apply open-coded `tip + 1`.
+Worse, its split **drained** the upper half out of the source, which
+removed committed deltas from the source shard's log. The admin
+`SplitShard` RPC reaches it.
+- The apply now calls `next_delta_sequence`.
+- The split now copies the upper half, as the Raft path's
+  `redistribute_upper_half` already did.
+- `shard_split_redistributes_deltas` had asserted the drain (source plus
+  new equals the original count). It now asserts the copy: source 6, new 3.
+- Test `a_split_keeps_the_source_shards_committed_log`, red first.
+- Mutants `I-L3-single-node-append-at-tip` and `I-L3-split-drains-source`
+  are killed.
+- The merge moves no deltas, so copying creates no duplicate on merge.
+
+**M2, stated as hypotheses rather than fixed.**
+- Snapshot install replaces tip and deltas. Raft's log matching (`I-L2`)
+  makes the installed log extend the committed one.
+- `OpenRaftLogStore::compact_shard` keeps one delta per key, which would
+  break `I_L3`. It has no production caller: both `LogOps` forwards in
+  `kiseki-server` are `#[cfg(test)]`.
+- The row's earlier "nothing else writes the vector" was wrong, and is
+  withdrawn.
+
+**M3:** the row now says the mutants die through the sequence-keyed
+store, not through the test's prefix half.
+
+**L1:** stale citations replaced.
+
+**L3:** `REPLAY_DECLS` holds 62 bridge and 12 theorem declarations, not
+63 and 11. The protocol bridges number 42, not 43. Corrected in
+CLAUDE.md, INDEX.md and README.md. `formal-verification.md`'s opening
+line still said 24 units and 162 functions; it now says 25 and 165.
+
+Checks:
+- `make` rc=0.
+- BDD scenarios matching "split": 14/14 pass.
+- No kernel or Lean changed, so `verify-lean` was not re-run.
+- Gate: **11 ENFORCED, 16 WIRED, 18 UNBUILT**, unchanged by the fixes.
+#### I-C2b fix re-review: a deadlock and a restart window closed (2026-12-21)
+
+A fresh adversary review of the hold-ack fix found that it did not hold
+as committed.
+
+**C1 (Critical), introduced by the fix.** Two paths took the same two
+locks in opposite orders:
+- `gc` took the store lock, then the fence's gate.
+- `fenced` took the gate, then the store lock.
+
+parking_lot's task-fair RwLock let a parked fence writer close the cycle,
+wedging chunk I/O and the control Raft's append path. The reviewer
+reproduced this on parking_lot alone.
+- There is now one lock order: store, then gate.
+- Test `a_fence_writer_is_not_blocked_by_a_delete_waiting_for_the_store`
+  was red first.
+- Mutant `I-C2b-fenced-gate-before-store` is killed.
+
+**H1: the restart window.** `appended` lived only in memory. A follower
+whose persisted commit index trailed an acked hold reopened its fence
+after a restart, until the next heartbeat.
+- Startup now notes the whole local control log as appended, before Raft
+  can apply.
+- Test `a_restarted_node_counts_its_whole_log_as_appended`.
+- Mutant `I-C2b-restart-forgets-appended` is killed.
+
+**M1, pre-existing code.** The wait returned `Ok` when the node lost
+leadership mid-wait. It now fails, through `voters_wait_step`.
+- Test `a_wait_that_loses_leadership_fails`.
+- Mutant `I-C2b-lost-leader-acks` is killed.
+
+**M2 and L1 are stated in the row, not fixed.**
+- M2: a rejected append can hold the fence closed, a progress cost.
+- L1: the leader's own fence depends on metrics ordering.
+
+**L2:** two stale patches were regenerated. Every I-C2b patch applies.
+
+Checks:
+- `make` rc=0.
+- BDD `@lemma:I-C2b` scenario: 1/1 passed.
+
+I-C2b stays ENFORCED.
+
+**I-L3 re-review (2026-12-21): the code holds; one claim corrected.**
+- The H2 entry above said the admin `SplitShard` RPC reaches the drain on
+  the production single-node store. It does not:
+  - `PersistentShardStore` does not override `split_shard`, and the trait
+    default refuses.
+  - The drain was reachable only on the in-memory node with no
+    `data_dir`.
+  - The apply fix is on the production path.
+- The row now says so. It also states two further limits:
+  - the `u64::MAX − 1` sentinel collision;
+  - split followed by merge serves stale copies (merge is UNBUILT,
+    `I-L14`).
 #### I-WA8 → WIRED: advisory lifecycle recorded by route (a) (2026-12-21, item 5 of the combined order)
 
 Lemma `I_WA8` = `Recorded E .advisory`: one record per occurrence, with
@@ -13609,3 +13848,8 @@ it, so WIRED is the ceiling.
 - The stale "G40a open" note was fixed with the row.
 - Gate on this branch, before merging `main`: 9 ENFORCED, 19 WIRED,
   17 UNBUILT (I-WA8 UNBUILT → WIRED).
+- After merging `main` (#504, #505): **11 ENFORCED, 17 WIRED, 17
+  UNBUILT** of 45.
+
+Next: I-N3 and I-L2 → ENFORCED (item 6). An adversary review of this
+I-WA8 build runs before merge.

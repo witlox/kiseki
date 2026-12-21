@@ -14,7 +14,7 @@ fi
 # only an EMPTY unit list, so deleting 23 of 24 units would still have printed
 # "All 1/1 Anneal Receipt v3 files verified" and exited 0. A floor or a
 # self-derived count cannot detect its own erosion.
-EXPECTED_UNITS=24
+EXPECTED_UNITS=25
 
 # ---------------------------------------------------------------------------
 # 1. Zero-Duplication Gate: zero standalone/copied .rs files in verification/
@@ -28,7 +28,7 @@ fi
 echo "[1/5] Zero-duplication check passed (0 .rs files in verification/)."
 
 # ---------------------------------------------------------------------------
-# 2. In-Place Rust MIR Verification via Anneal (24 live production units)
+# 2. In-Place Rust MIR Verification via Anneal (25 live production units)
 # ---------------------------------------------------------------------------
 if [[ "${PROTOCOLS_ONLY}" == "0" ]]; then
   if [[ -n "${CARGO_ANNEAL:-}" ]]; then
@@ -50,7 +50,7 @@ if [[ "${PROTOCOLS_ONLY}" == "0" ]]; then
     "$@"
 
   # -------------------------------------------------------------------------
-  # 3. Cryptographic Receipt v3 Audit (24/24 verified & untainted)
+  # 3. Cryptographic Receipt v3 Audit (25/25 verified & untainted)
   # -------------------------------------------------------------------------
   echo "[3/5] Auditing Receipt v3 artifacts for zero taint..."
   python3 - "${SCRIPT_DIR}/batch.json" "${SCRIPT_DIR}/receipts" "${EXPECTED_UNITS}" "${SCRIPT_DIR}/.." <<'PY'
@@ -283,6 +283,7 @@ THEOREM_MODULES=(
   BridgeClientCacheKernel
   BridgeKeyEpochDedupKernel
   BridgeCrushPlacementKernel
+  BridgeReclaimFenceKernel
   TheoremAll
 )
 
@@ -427,7 +428,10 @@ REPLAY_DECLS=(
   Kiseki.Theorem.BridgeKeyEpochDedupKernel.bridge_I_K6
   Kiseki.Theorem.BridgeLogShardKernel.bridge_I_CS1_kernel
   Kiseki.Theorem.BridgeCrushPlacementKernel.bridge_I_L5
+  Kiseki.Theorem.BridgeReclaimFenceKernel.bridge_I_C2b
+  Kiseki.Theorem.BridgeReclaimFenceKernel.fence_refuses_under_hold
   Kiseki.Theorem.BridgeLogShardKernel.bridge_I_X3
+  Kiseki.Theorem.BridgeLogShardKernel.bridge_I_L3
   Kiseki.Theorem.BridgeLogShardKernel.bridge_I_C2_kernel
   Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_K1
   Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_L7

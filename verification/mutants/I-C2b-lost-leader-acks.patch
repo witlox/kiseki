@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/store.rs b/crates/kiseki-server/src/cluster_control/store.rs
+--- a/crates/kiseki-server/src/cluster_control/store.rs
++++ b/crates/kiseki-server/src/cluster_control/store.rs
+@@ -640,7 +640,7 @@
+ /// follower to wait for.
+ fn voters_wait_step(is_leader: bool, matched: Option<&[u64]>, target: u64) -> VotersWaitStep {
+     match (is_leader, matched) {
+-        (false, _) => VotersWaitStep::LostLeadership,
++        (false, _) => VotersWaitStep::Matched, // MUTANT: a deposed leader acks the hold
+         (true, None) => VotersWaitStep::Matched,
+         (true, Some(m)) if m.iter().all(|&i| i >= target) => VotersWaitStep::Matched,
+         (true, Some(_)) => VotersWaitStep::Wait,

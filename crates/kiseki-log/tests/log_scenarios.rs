@@ -308,7 +308,8 @@ async fn shard_split_redistributes_deltas() {
     let result = store.split_shard(test_shard_id(), new_id, test_node());
     assert!(result.is_ok());
 
-    // Both shards should exist and have deltas partitioned by key range.
+    // The new shard holds a copy of the upper half (leading bytes 130, 170,
+    // 210); the source keeps its committed log (I-L3), as on the Raft path.
     let old_info = store
         .shard_health(test_shard_id())
         .await
@@ -318,8 +319,14 @@ async fn shard_split_redistributes_deltas() {
         .await
         .unwrap_or_else(|_| unreachable!());
 
-    // Total deltas should equal original count.
-    assert_eq!(old_info.delta_count + new_info.delta_count, 6);
+    assert_eq!(
+        old_info.delta_count, 6,
+        "I-L3: the source lost committed deltas"
+    );
+    assert_eq!(
+        new_info.delta_count, 3,
+        "the upper half is not on the new shard"
+    );
 }
 
 // --- Scenario: Key out of range rejected ---

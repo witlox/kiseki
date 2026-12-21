@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-chunk/src/reclaim_fence_kernel.rs b/crates/kiseki-chunk/src/reclaim_fence_kernel.rs
+--- a/crates/kiseki-chunk/src/reclaim_fence_kernel.rs
++++ b/crates/kiseki-chunk/src/reclaim_fence_kernel.rs
+@@ -13,7 +13,7 @@
+ /// the leader (`I-C2b`).
+ #[must_use]
+ pub const fn reclaim_permitted(holds: u64, behind: bool) -> bool {
+-    holds == 0 && !behind
++    !behind // MUTANT: the fence ignores retention holds
+ }
+ 
+ #[cfg(test)]

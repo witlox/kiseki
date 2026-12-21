@@ -94,3 +94,29 @@ pub const fn chunk_tombstones(refcount: u64) -> bool {
 pub const fn split_admits(state_code: u8) -> bool {
     state_code == 0
 }
+
+/// The sequence number a shard assigns to its next committed delta
+/// (`I-L3`, `I-L1`): `tip + 1`, saturating only at `u64::MAX`. Every apply
+/// appends at a fresh sequence above every existing one, so no committed
+/// delta is overwritten while the tip is below the maximum.
+#[must_use]
+pub const fn next_delta_sequence(tip: u64) -> u64 {
+    if tip < u64::MAX {
+        tip + 1
+    } else {
+        u64::MAX
+    }
+}
+
+#[cfg(test)]
+mod next_delta_sequence_tests {
+    use super::next_delta_sequence;
+
+    #[test]
+    fn the_next_sequence_is_above_the_tip_until_the_maximum() {
+        assert_eq!(next_delta_sequence(0), 1);
+        assert_eq!(next_delta_sequence(41), 42);
+        assert_eq!(next_delta_sequence(u64::MAX - 1), u64::MAX);
+        assert_eq!(next_delta_sequence(u64::MAX), u64::MAX);
+    }
+}

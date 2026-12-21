@@ -773,7 +773,8 @@ impl ShardSmInner {
         log_index: u64,
         inline_batch: &mut Vec<([u8; 32], &'a [u8])>,
     ) -> u64 {
-        self.tip += 1;
+        // I-L3: the proven next sequence; an apply only appends above the tip.
+        self.tip = crate::shard_kernel::next_delta_sequence(self.tip);
         self.delta_count += 1;
         let next_seq = SequenceNumber(self.tip);
 
@@ -1788,6 +1789,46 @@ mod tests {
     /// Applying must produce BOTH a new delta AND a new
     /// `cluster_chunk_state` entry — atomically, in a single apply
     /// step. This is the I-L2 / I-L5 atomicity contract from D-4.
+    /// I-L3: an apply appends at the next sequence and leaves every
+    /// committed delta as it was: the log before is a prefix of the log
+    /// after.
+    #[test]
+    fn each_apply_appends_above_the_tip_and_keeps_the_committed_prefix() {
+        let mut inner = fresh_inner();
+        let mk = |k: u8| LogCommand::ChunkAndDelta {
+            tenant_id_bytes: org(1),
+            operation: 0,
+            hashed_key: [k; 32],
+            chunk_refs: vec![],
+            payload: vec![k; 8],
+            has_inline_data: false,
+            new_chunks: vec![],
+            inline_payloads: vec![],
+        };
+        let mut before: Vec<(u64, [u8; 32])> = Vec::new();
+        for (i, k) in [0x11u8, 0x22, 0x33].into_iter().enumerate() {
+            let _ = inner.apply_command(&mk(k), i as u64 + 1);
+            let now: Vec<(u64, [u8; 32])> = inner
+                .deltas
+                .iter()
+                .map(|d| (d.header.sequence.0, d.header.hashed_key))
+                .collect();
+            assert_eq!(
+                &now[..before.len()],
+                &before[..],
+                "a committed delta changed"
+            );
+            assert_eq!(now.len(), before.len() + 1, "one delta appended");
+            assert_eq!(
+                now.last().map(|d| d.0),
+                Some(i as u64 + 1),
+                "appended at tip + 1"
+            );
+            before = now;
+        }
+        assert_eq!(inner.tip, 3);
+    }
+
     #[test]
     fn combined_proposal_atomically_appends_delta_and_creates_chunk_meta() {
         let mut inner = fresh_inner();

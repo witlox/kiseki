@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/store.rs b/crates/kiseki-server/src/cluster_control/store.rs
+--- a/crates/kiseki-server/src/cluster_control/store.rs
++++ b/crates/kiseki-server/src/cluster_control/store.rs
+@@ -741,7 +741,7 @@
+         registry.register_shard_with_append_hook::<C, ControlStateMachine>(
+             CONTROL_RAFT_GROUP_ID,
+             Arc::new(raft.clone()),
+-            on_append,
++            on_append.and(None), // MUTANT: followers ack before closing their fence
+         );
+ 
+         if bootstrap && !already_initialized {
