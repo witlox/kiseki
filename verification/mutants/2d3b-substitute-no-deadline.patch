@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/replicated_audit.rs b/crates/kiseki-server/src/replicated_audit.rs
+--- a/crates/kiseki-server/src/replicated_audit.rs
++++ b/crates/kiseki-server/src/replicated_audit.rs
+@@ -132,7 +132,7 @@
+         "audit: a background record was refused; committing a substitute",
+     );
+     if let Err(e) = forwarder
+-        .commit_until_committed(&substitute_for(event, what, &why))
++        .commit(&substitute_for(event, what, &why)) // MUTANT
+         .await
+     {
+         tracing::error!(error = ?e, "audit: the substitute record was not committed");

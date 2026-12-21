@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-server/src/replicated_audit.rs b/crates/kiseki-server/src/replicated_audit.rs
 --- a/crates/kiseki-server/src/replicated_audit.rs
 +++ b/crates/kiseki-server/src/replicated_audit.rs
-@@ -45,7 +45,7 @@
-     /// cannot be reported to the caller, so it is logged.
+@@ -180,7 +180,7 @@
+     /// failure cannot be reported to the caller, so it is logged.
      fn append(&self, event: AuditEvent) {
-         let forwarder = Arc::clone(&self.forwarder);
--        self.runtime.spawn(async move {
-+        drop(async move {
-             if let Err(e) = forwarder.commit(&event).await {
-                 tracing::error!(
-                     error = ?e,
+         self.pending.fetch_add(1, Ordering::Relaxed);
+-        if let Err(lost) = self.queue.send(event) {
++        if let Err(lost) = Err::<(), _>(tokio::sync::mpsc::error::SendError(event)) { // MUTANT: never queued
+             self.pending.fetch_sub(1, Ordering::Relaxed);
+             tracing::error!(
+                 event_type = ?lost.0.event_type,

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/replicated_audit.rs b/crates/kiseki-server/src/replicated_audit.rs
+--- a/crates/kiseki-server/src/replicated_audit.rs
++++ b/crates/kiseki-server/src/replicated_audit.rs
+@@ -113,7 +113,7 @@
+ /// any key, "may not have been committed" when a leader refused it, since
+ /// an earlier attempt may have reached another leader (2d-3b review F1).
+ async fn commit_background(forwarder: &AuditForwarder, event: &AuditEvent) {
+-    let (what, why) = match forwarder.commit_until_committed(event).await {
++    let (what, why) = match forwarder.commit(event).await { // MUTANT
+         Ok(_) => return,
+         Err(ForwardFailure::Invalid(why)) => ("was not committed", why),
+         Err(ForwardFailure::Refused(why)) => ("may not have been committed", why),

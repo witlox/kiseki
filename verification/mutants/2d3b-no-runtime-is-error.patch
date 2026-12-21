@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/replicated_audit.rs b/crates/kiseki-server/src/replicated_audit.rs
+--- a/crates/kiseki-server/src/replicated_audit.rs
++++ b/crates/kiseki-server/src/replicated_audit.rs
+@@ -49,8 +49,7 @@
+         store: Arc<OpenRaftAuditStore>,
+         forwarder: Arc<AuditForwarder>,
+     ) -> Result<Self, String> {
+-        let runtime = tokio::runtime::Handle::try_current()
+-            .map_err(|_| "the replicated audit log needs a tokio runtime".to_owned())?;
++        let runtime = tokio::runtime::Handle::current(); // MUTANT
+         let (queue, rx) = tokio::sync::mpsc::unbounded_channel();
+         let pending = Arc::new(AtomicUsize::new(0));
+         runtime.spawn(committer(

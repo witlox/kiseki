@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/replicated_audit.rs b/crates/kiseki-server/src/replicated_audit.rs
+--- a/crates/kiseki-server/src/replicated_audit.rs
++++ b/crates/kiseki-server/src/replicated_audit.rs
+@@ -102,8 +102,8 @@
+ /// Commit queued records one at a time, in order.
+ async fn committer(forwarder: Arc<AuditForwarder>, mut queue: Draining) {
+     while let Some(event) = queue.rx.recv().await {
++        queue.pending.fetch_sub(1, Ordering::Relaxed); // MUTANT: before
+         commit_background(&forwarder, &event).await;
+-        queue.pending.fetch_sub(1, Ordering::Relaxed);
+     }
+ }
+ 
