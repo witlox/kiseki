@@ -13557,3 +13557,55 @@ Adversary review: WIRED holds once the row is amended.
   here.
 - Owed: `PR_SET_DUMPABLE`, and a boot probe sized to the expected key
   cache.
+
+#### I-WA8 → WIRED: advisory lifecycle recorded by route (a) (2026-12-21, item 5 of the combined order)
+
+Lemma `I_WA8` = `Recorded E .advisory`: one record per occurrence, with
+the caller's tenant, in 𝒜 at the next step. No Lean unit or bridge reaches
+it, so WIRED is the ceiling.
+
+**What was built.**
+- `AdvisoryGrpc::record` calls `append_committed` before the occurrence
+  takes effect, and refuses the call (`Unavailable`) if the record is not
+  durable.
+- Covered occurrences: `declare-workflow`, `budget-exceeded`,
+  `phase-advance`, `phase-advance-rejected` and `end-workflow`.
+- Phase advance is decided on a clone, recorded, then applied.
+
+**Architect defaults, recorded now.**
+- (a) **The caller's tenant is the workload certificate's tenant SAN**
+  (`tenant_identity`). It is not `control_role_for`, which since D26a-ii
+  accepts only a tenant *admin*'s certificate. Advisory callers are
+  workloads.
+- (b) **With TLS, a certificate naming no tenant is refused**
+  (`PermissionDenied`). Without TLS (development) records carry no
+  tenant.
+- (c) **The advisory runtime starts before `run_main` builds the audit
+  log.** It therefore holds a once-set `AuditSlot` and refuses lifecycle
+  calls until the slot is set, rather than run them unaudited.
+- (d) **Not covered.** `telemetry-subscribed` has no occurrence: the RPC
+  is unimplemented. Four policy rejections have no code path producing
+  them: `profile_not_allowed`, `priority_not_allowed`,
+  `retention_policy_conflict` and `scope_violation`. `scope_violation`
+  needs I-WA3's ownership check. Each must call `record` when built.
+
+**Tests.**
+- Three unit or integration tests.
+- One `@lemma:I-WA8` scenario against the real binary
+  (`workflow-advisory.feature`). It needs `KISEKI_ADMIN_AUTH_DISABLED` to
+  read the audit log back.
+
+**Mutants killed.**
+- `I-WA8`: no record.
+- `I-WA8-unaudited-when-no-log`.
+- `I-WA8-wrong-tenant`: the tenant-admin check instead of the workload
+  check.
+- `I-WA8-slot-never-set`, killed by the scenario: the declare is refused
+  with `Unavailable`.
+
+**Checks.**
+- `make` rc=0.
+- The scenario passes.
+- The stale "G40a open" note was fixed with the row.
+- Gate on this branch, before merging `main`: 9 ENFORCED, 19 WIRED,
+  17 UNBUILT (I-WA8 UNBUILT → WIRED).

@@ -89,14 +89,64 @@ fn proto_profile_to_domain(val: i32) -> Result<WorkloadProfile, Status> {
     }
 }
 
+fn advisory_event(
+    tenant: Option<kiseki_common::ids::OrgId>,
+    event_type: kiseki_audit::AuditEventType,
+    description: String,
+) -> kiseki_audit::AuditEvent {
+    use kiseki_common::ids::{NodeId, SequenceNumber};
+    use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
+    kiseki_audit::AuditEvent {
+        sequence: SequenceNumber(0),
+        timestamp: DeltaTimestamp {
+            hlc: HybridLogicalClock {
+                physical_ms: 0,
+                logical: 0,
+                node_id: NodeId(0),
+            },
+            wall: WallTime {
+                millis_since_epoch: 0,
+                timezone: "UTC".into(),
+            },
+            quality: ClockQuality::Ntp,
+        },
+        event_type,
+        tenant_id: tenant,
+        actor: tenant.map_or_else(
+            || "advisory:unauthenticated".to_owned(),
+            |t| format!("tenant:{}", t.0),
+        ),
+        description,
+        origin_node: None,
+    }
+}
+
+fn wf_hex(r: &WorkflowRef) -> String {
+    uuid::Uuid::from_bytes(r.0).simple().to_string()
+}
+
 // ============================================================================
 // Service implementation
 // ============================================================================
+
+/// The audit log the advisory service records lifecycle events in, set
+/// once by the runtime when its audit log exists. The advisory runtime
+/// starts first, so it holds the slot rather than the log.
+pub type AuditSlot = Arc<std::sync::OnceLock<Arc<dyn kiseki_audit::AuditOps + Send + Sync>>>;
+
+/// The tenant the caller's workload certificate speaks for, put in the
+/// request extensions by the server's interceptor. A client cannot set
+/// request extensions. Absent without TLS (the development profile).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CallerTenant(pub kiseki_common::ids::OrgId);
 
 /// gRPC handler for the Workflow Advisory service.
 pub struct AdvisoryGrpc {
     table: Arc<Mutex<WorkflowTable>>,
     budget: Arc<Mutex<BudgetEnforcer>>,
+    /// I-WA8: `None` only where no audit is wanted (unit tests). The
+    /// runtime always sets it.
+    audit: Option<AuditSlot>,
 }
 
 impl AdvisoryGrpc {
@@ -118,7 +168,38 @@ impl AdvisoryGrpc {
         Self {
             table,
             budget: Arc::new(Mutex::new(BudgetEnforcer::new(budget_config))),
+            audit: None,
         }
+    }
+
+    /// Record every lifecycle occurrence in the audit log behind `slot`
+    /// (I-WA8). Until the slot is set, lifecycle calls are refused.
+    #[must_use]
+    pub fn with_audit_slot(mut self, slot: AuditSlot) -> Self {
+        self.audit = Some(slot);
+        self
+    }
+
+    /// I-WA8, route (a): one record for this occurrence, durable before it
+    /// takes effect. `Err` means the caller must not let it take effect.
+    async fn record<T>(
+        &self,
+        req: &Request<T>,
+        event_type: kiseki_audit::AuditEventType,
+        description: String,
+    ) -> Result<(), Status> {
+        let Some(slot) = self.audit.as_ref() else {
+            return Ok(());
+        };
+        let Some(log) = slot.get() else {
+            return Err(Status::unavailable(
+                "audit log not ready: advisory lifecycle refused (I-WA8)",
+            ));
+        };
+        let tenant = req.extensions().get::<CallerTenant>().map(|t| t.0);
+        log.append_committed(advisory_event(tenant, event_type, description))
+            .await
+            .map_err(|e| Status::unavailable(format!("advisory audit record not durable: {e}")))
     }
 
     /// Borrow the shared workflow table — used by the runtime to wire
@@ -189,26 +270,53 @@ impl WorkflowAdvisoryService for AdvisoryGrpc {
         request: Request<DeclareWorkflowRequest>,
     ) -> Result<Response<DeclareWorkflowResponse>, Status> {
         let _s = kiseki_tracing::span("WorkflowAdvisoryService.DeclareWorkflow");
-        let req = request.into_inner();
+        let profile = proto_profile_to_domain(request.get_ref().profile)?;
+        let phase = PhaseId(request.get_ref().initial_phase_id);
 
-        // Budget check.
-        {
-            let mut budget = self.budget.lock().lock_or_warn("grpc.budget");
-            if let Err(e) = budget.try_declare() {
-                return Ok(Response::new(DeclareWorkflowResponse {
-                    outcome: Some(declare_workflow_response::Outcome::Error(
-                        domain_error_to_proto(&e),
-                    )),
-                }));
-            }
+        // Budget check. The slot is reserved here and released if the
+        // record below fails.
+        let refused = self
+            .budget
+            .lock()
+            .lock_or_warn("grpc.budget")
+            .try_declare()
+            .err();
+        if let Some(e) = refused {
+            self.record(
+                &request,
+                kiseki_audit::AuditEventType::AdvisoryBudgetExceeded,
+                format!("budget-exceeded: declare-workflow refused: {e}"),
+            )
+            .await?;
+            return Ok(Response::new(DeclareWorkflowResponse {
+                outcome: Some(declare_workflow_response::Outcome::Error(
+                    domain_error_to_proto(&e),
+                )),
+            }));
         }
-
-        let profile = proto_profile_to_domain(req.profile)?;
-        let phase = PhaseId(req.initial_phase_id);
 
         // Generate workflow ref via UUID.
         let handle = uuid::Uuid::new_v4().into_bytes();
         let wf_ref = WorkflowRef(handle);
+
+        if let Err(s) = self
+            .record(
+                &request,
+                kiseki_audit::AuditEventType::AdvisoryWorkflow,
+                format!(
+                    "declare-workflow: workflow={} phase={}",
+                    wf_hex(&wf_ref),
+                    phase.0
+                ),
+            )
+            .await
+        {
+            self.budget
+                .lock()
+                .lock_or_warn("grpc.budget")
+                .release_workflow();
+            return Err(s);
+        }
 
         let mut table = self.table.lock().lock_or_warn("grpc.table");
         table.declare(wf_ref, profile, phase);
@@ -228,8 +336,22 @@ impl WorkflowAdvisoryService for AdvisoryGrpc {
         request: Request<EndWorkflowRequest>,
     ) -> Result<Response<EndWorkflowResponse>, Status> {
         let _s = kiseki_tracing::span("WorkflowAdvisoryService.EndWorkflow");
-        let req = request.into_inner();
-        let wf_ref = extract_wf_ref(req.correlation.as_ref())?;
+        let wf_ref = extract_wf_ref(request.get_ref().correlation.as_ref())?;
+
+        let exists = self
+            .table
+            .lock()
+            .lock_or_warn("grpc.table")
+            .get(&wf_ref)
+            .is_some();
+        if exists {
+            self.record(
+                &request,
+                kiseki_audit::AuditEventType::AdvisoryWorkflow,
+                format!("end-workflow: workflow={}", wf_hex(&wf_ref)),
+            )
+            .await?;
+        }
 
         let mut table = self.table.lock().lock_or_warn("grpc.table");
         let ended = table.end(&wf_ref);
@@ -249,15 +371,44 @@ impl WorkflowAdvisoryService for AdvisoryGrpc {
         request: Request<PhaseAdvanceRequest>,
     ) -> Result<Response<PhaseAdvanceResponse>, Status> {
         let _s = kiseki_tracing::span("WorkflowAdvisoryService.PhaseAdvance");
-        let req = request.into_inner();
-        let wf_ref = extract_wf_ref(req.correlation.as_ref())?;
+        let wf_ref = extract_wf_ref(request.get_ref().correlation.as_ref())?;
+        let next = PhaseId(request.get_ref().next_phase_id);
+
+        // Decide on a copy, record the outcome, then apply it (I-WA8 route
+        // (a): the record is durable before the advance takes effect).
+        let outcome = {
+            let table = self.table.lock().lock_or_warn("grpc.table");
+            let mut probe = table
+                .get(&wf_ref)
+                .cloned()
+                .ok_or_else(|| Status::not_found("workflow not found"))?;
+            probe.advance_phase(next)
+        };
+        let description = match &outcome {
+            Ok(()) => format!(
+                "phase-advance: workflow={} phase={}",
+                wf_hex(&wf_ref),
+                next.0
+            ),
+            Err(e) => format!(
+                "phase-advance-rejected: workflow={} phase={} reason={e}",
+                wf_hex(&wf_ref),
+                next.0
+            ),
+        };
+        self.record(
+            &request,
+            kiseki_audit::AuditEventType::AdvisoryWorkflow,
+            description,
+        )
+        .await?;
 
         let mut table = self.table.lock().lock_or_warn("grpc.table");
         let entry = table
             .get_mut(&wf_ref)
             .ok_or_else(|| Status::not_found("workflow not found"))?;
 
-        if let Err(e) = entry.advance_phase(PhaseId(req.next_phase_id)) {
+        if let Err(e) = outcome.and_then(|()| entry.advance_phase(next)) {
             return Ok(Response::new(PhaseAdvanceResponse {
                 outcome: Some(phase_advance_response::Outcome::Error(
                     domain_error_to_proto(&e),

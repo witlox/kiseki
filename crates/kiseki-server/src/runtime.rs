@@ -933,6 +933,7 @@ fn dir_size_recursive(path: &std::path::Path) -> u64 {
 pub async fn run_main(
     cfg: ServerConfig,
     workflow_table: std::sync::Arc<std::sync::Mutex<kiseki_advisory::WorkflowTable>>,
+    advisory_audit: kiseki_advisory::grpc::AuditSlot,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // GH #339: Raft (control plane, shard groups, aux channels) runs over
     // mTLS whenever TLS is configured. Installed before any Raft group or
@@ -1784,6 +1785,9 @@ pub async fn run_main(
         });
     }
     let audit_for_ui: Arc<dyn kiseki_audit::AuditOps + Send + Sync> = audit_replicated;
+    // I-WA8: the advisory runtime records lifecycle events in this log,
+    // and refuses them until it is set.
+    let _ = advisory_audit.set(Arc::clone(&audit_for_ui));
     tracing::info!(
         events = audit_for_ui.total_events(),
         "audit log: replicated (D29a)",
@@ -4694,6 +4698,54 @@ pub async fn run_main(
     Ok(())
 }
 
+/// Put the tenant of the caller's workload certificate into the request
+/// (I-WA8: lifecycle records go to that tenant's audit shard). With TLS a
+/// certificate that speaks for no tenant is refused; without TLS (the
+/// development profile) there is no certificate and no tenant.
+///
+/// # Errors
+/// `PermissionDenied` for a TLS peer whose certificate names no tenant.
+#[allow(
+    clippy::result_large_err,
+    reason = "tonic's interceptor signature returns Result<_, Status>"
+)]
+pub fn advisory_tenant_interceptor(
+    mut req: tonic::Request<()>,
+) -> Result<tonic::Request<()>, tonic::Status> {
+    let Some(tls) = req
+        .extensions()
+        .get::<tonic::transport::server::TlsConnectInfo<tonic::transport::server::TcpConnectInfo>>(
+        )
+    else {
+        return Ok(req);
+    };
+    let leaf = tls
+        .peer_certs()
+        .and_then(|certs| certs.first().map(|c| c.as_ref().to_vec()));
+    let tenant = advisory_caller_tenant(leaf.as_deref())?;
+    req.extensions_mut()
+        .insert(kiseki_advisory::grpc::CallerTenant(tenant));
+    Ok(req)
+}
+
+/// The tenant a TLS advisory caller speaks for: its workload
+/// certificate's one canonical tenant SAN (I-WA8).
+///
+/// # Errors
+/// `PermissionDenied` when the certificate names no tenant.
+#[allow(
+    clippy::result_large_err,
+    reason = "the interceptor returns tonic's Status"
+)]
+pub fn advisory_caller_tenant(
+    leaf: Option<&[u8]>,
+) -> Result<kiseki_common::ids::OrgId, tonic::Status> {
+    leaf.and_then(kiseki_transport::roles::tenant_identity)
+        .ok_or_else(|| {
+            tonic::Status::permission_denied("advisory requires a tenant workload certificate")
+        })
+}
+
 /// Run the advisory runtime on its isolated tokio runtime.
 ///
 /// Starts both the gRPC service (on `addr`) and a TCP stream server
@@ -4705,6 +4757,7 @@ pub async fn run_advisory(
     stream_addr: SocketAddr,
     tls_files: Option<&TlsFiles>,
     workflow_table: Arc<std::sync::Mutex<kiseki_advisory::WorkflowTable>>,
+    audit: kiseki_advisory::grpc::AuditSlot,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let budget = BudgetConfig {
         hints_per_sec: 100,
@@ -4712,10 +4765,12 @@ pub async fn run_advisory(
         max_phases_per_workflow: 50,
     };
 
-    let advisory_svc = WorkflowAdvisoryServiceServer::new(AdvisoryGrpc::with_table(
-        workflow_table,
-        budget.clone(),
-    ));
+    // I-WA8: every lifecycle occurrence is recorded on the caller's
+    // tenant shard; `advisory_tenant_interceptor` names the tenant.
+    let advisory_svc = WorkflowAdvisoryServiceServer::with_interceptor(
+        AdvisoryGrpc::with_table(workflow_table, budget.clone()).with_audit_slot(audit),
+        advisory_tenant_interceptor,
+    );
 
     // Shared budget enforcer for the TCP stream server.
     let stream_budget = Arc::new(std::sync::Mutex::new(kiseki_advisory::BudgetEnforcer::new(
@@ -5503,5 +5558,50 @@ mod tests {
         let local_s3: std::net::SocketAddr = "0.0.0.0:9000".parse().unwrap();
         let got = super::compute_s3_peer_addrs(&raft_peers, local_s3);
         assert_eq!(got.get(&1).map(String::as_str), Some("kiseki-node1:9000"));
+    }
+
+    #[cfg(test)]
+    mod advisory_tenant_tests {
+        use crate::runtime::advisory_caller_tenant;
+
+        fn cert(ou: Option<&str>, san: Option<&str>) -> Vec<u8> {
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, "caller");
+            if let Some(ou) = ou {
+                params
+                    .distinguished_name
+                    .push(rcgen::DnType::OrganizationalUnitName, ou);
+            }
+            if let Some(san) = san {
+                params.subject_alt_names = vec![rcgen::SanType::URI(
+                    rcgen::string::Ia5String::try_from(san).unwrap(),
+                )];
+            }
+            let key = rcgen::KeyPair::generate().unwrap();
+            params.self_signed(&key).unwrap().der().to_vec()
+        }
+
+        /// I-WA8: a workload's lifecycle records go to the tenant its
+        /// certificate names; a certificate naming none is refused.
+        #[test]
+        fn an_advisory_caller_is_the_tenant_its_workload_certificate_names() {
+            let org = uuid::Uuid::from_u128(7);
+            let san = format!("spiffe://kiseki/tenant/{org}");
+            assert_eq!(
+                advisory_caller_tenant(Some(&cert(None, Some(&san)))).expect("tenant"),
+                kiseki_common::ids::OrgId(org)
+            );
+            for refused in [cert(Some("admin"), None), cert(None, None)] {
+                assert_eq!(
+                    advisory_caller_tenant(Some(&refused))
+                        .expect_err("no tenant")
+                        .code(),
+                    tonic::Code::PermissionDenied
+                );
+            }
+            assert!(advisory_caller_tenant(None).is_err());
+        }
     }
 }
