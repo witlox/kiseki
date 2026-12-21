@@ -1,10 +1,10 @@
 diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
 --- a/crates/kiseki-server/src/audit_forward.rs
 +++ b/crates/kiseki-server/src/audit_forward.rs
-@@ -1052,7 +1052,7 @@
-         let origin_seq = self.sequence.next().ok_or_else(|| {
-             ForwardFailure::Unavailable("this boot's origin sequence is exhausted".into())
-         })?;
+@@ -1238,7 +1238,7 @@
+         event: &AuditEvent,
+         deadline: Option<tokio::time::Instant>,
+     ) -> Result<Appended, ForwardFailure> {
 -        let origin_incarnation = self.sequence.incarnation();
 +        let origin_incarnation = 1;
          // The leader stamps a forwarded record's HLC node id with the bound

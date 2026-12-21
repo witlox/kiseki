@@ -11785,12 +11785,15 @@ check passed.
       timeout, since the group may be reconfigured.
     - Every await is bounded by one attempt.
     - It returns `Err` only when this boot's origin sequence is exhausted.
-    - `commit`, with a deadline, is unchanged in behaviour. Both now share
-      one loop, `commit_by`.
+    - `commit`, with a deadline, keeps its retry and timeout behaviour, but
+      on a leading node it is now rate limited (below). Both share one
+      loop, `commit_by`.
   - **The leader's own path is rate limited:** it is charged against a
     `ForwardLimiter` keyed by its own Raft id, with D32b's numbers.
     Exhaustion is retried like a remote `RESOURCE_EXHAUSTED` ("this node's
-    own audit rate is exhausted (D32b)"). This closes 2d-1 review F4(b).
+    own audit rate is exhausted (D32b)"). Its retry-horizon arithmetic
+    alone does not close 2d-1 review F4(b) once a commit has no deadline;
+    the key window below does.
   - **Tests, failing first:**
     - `without_a_deadline_a_record_outlasts_outages_and_refusals`: an
       outage longer than the deadline, then a refusal, then a commit, with
@@ -11801,3 +11804,61 @@ check passed.
     re-keying mutant duplicated `D38b-S3e-same-origin-key` and was
     dropped. All eleven `D38b-S3e-*` patches went stale on the new loop
     and were regenerated, all killed.
+  - **Adversary review of 2d-3a: merge with follow-ups.** F1 was to be
+    resolved before 2d-3b. It is fixed here instead.
+    - **F1, high, fixed (a double apply):** with no deadline, the dedupe
+      window's arithmetic, sized for a 15 s horizon, no longer held. A
+      retried key could fall out of `ORIGIN_WINDOW` while newer keys from
+      the same origin committed, and then apply again. The review gave two
+      paths: rate starvation of a background retry, and a local append of
+      an oversized record that the handler then refuses.
+      - **Fix:** the forwarder tracks its unresolved keys and never issues
+        one `ORIGIN_WINDOW` or more past the oldest. That is a bound in
+        keys, not time.
+      - **Effect:** a deadline commit fails closed ("audit key window
+        full"); a commit with no deadline waits.
+      - A key leaves the set however its commit ends, a dropped future
+        included (a drop guard).
+      - The bound also makes the rate and horizon arithmetic, and S3d F5's
+        per-election bursts, irrelevant to correctness for an honest
+        forwarder. A plaintext declaration (2d-2 F2) is not one.
+      - The `ORIGIN_WINDOW` and `MAX_INCARNATIONS` comments were updated
+        (F6).
+    - **F2, the content half fixed:** the handler's content checks are now
+      one function, `parse_forwarded`. The forwarder runs it before issuing
+      any key, on both paths.
+      - So a record the forwarder accepts is never refused for its content.
+      - The local path appends nothing the handler would refuse.
+      - A rejected record returns `Refused("invalid record: …")` with no
+        key spent, so a substitute is safe.
+      - **Owed to 2d-3b:**
+        - commit a visible substitute for such a record ("record not
+          committed: reason");
+        - for node-class refusals (`PERMISSION_DENIED`, …), block the
+          queue and raise a gauge, rather than logging per record.
+    - **F3, fixed:** the claim "exhaustion is retried" was untested; a
+      mutant returning at once survived.
+      `the_leaders_own_rate_exhaustion_is_retried` empties the bucket and
+      lets it refill mid-call.
+    - **F4, fixed:** surviving mutants M2–M4.
+      - M2: `without_a_deadline_a_refusal_pauses_one_attempt`. A first
+        version timed 80 backoffs and the mutant survived on scheduler
+        slack.
+      - M3/M4: `without_a_deadline_a_hung_lookup_is_retried`.
+      - M5, the clamp of the pause to the deadline, is pre-existing and
+        not covered.
+    - **F5:** the per-origin bucket is per leader instance, so each new
+      leadership brings a fresh burst (S3d F5). Now load control only: the
+      key window, not the rate, protects dedupe.
+    - **F6, fixed:** record wording.
+    - **Tests added:**
+      - `no_key_is_issued_a_window_past_the_oldest_unresolved`;
+      - `an_abandoned_key_leaves_the_window`;
+      - `an_invalid_record_is_refused_before_a_key`;
+      - the three above.
+    - **Mutants, all killed:** `2d3a-key-window-gates` (the boundary, `>`
+      for `>=`), `-resolved-key-leaves`, `-forwarder-prechecks`,
+      `-refusal-pauses`, `-no-deadline-attempt-bounded`,
+      `-rate-exhaustion-retried`. Regenerated on moved lines:
+      `D38b-S3d-rate-limit`, `-tenant-byte-order`, `-tenant-len`,
+      `F3-forwarder-sends-incarnation`, `F3-handler-refuses-unset`.

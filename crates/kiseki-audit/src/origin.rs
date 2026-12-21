@@ -54,6 +54,12 @@ impl OriginSequence {
         self.incarnation
     }
 
+    /// The value `next` would issue, without issuing it.
+    #[must_use]
+    pub fn peek(&self) -> u64 {
+        self.counter.load(Ordering::Relaxed)
+    }
+
     /// The next `origin_seq`, or `None` once the counter is spent.
     pub fn next(&self) -> Option<u64> {
         // Saturates at u64::MAX, which is never issued: a wrapping add
