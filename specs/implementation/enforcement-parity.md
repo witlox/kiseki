@@ -12568,3 +12568,99 @@ check passed.
         - the no-registry release fallback is unaudited but cannot change
           state;
         - a cluster-admin certificate without a CN is recorded as `CN=`.
+- **`SubmitControlCommand` audit bypass, architect verdict
+  (2026-12-21):** split review item 3 and hold review F1.
+  - **Inventory:**
+    - The RPC has three callers, all forwards:
+      - `ControlRaftHoldRegistry::forward`, for the two hold commands;
+      - `StorageAdminGrpc::submit_control`, for `RecordSplit`;
+      - `StorageAdminGrpc::submit_control`, for `RecordMerge`, which is
+        unreachable while merge is refused.
+    - 9 of the 12 `ControlCommand` variants are never forwarded. They are
+      proposed locally by the node that decides them.
+    - `SetPlacementPolicy`, `SetWorkloadParams` and `RetireShard` have no
+      production producer at all.
+    - Correction to the split review: `CreateNamespace` (`runtime.rs:718`,
+      `POST /admin/topology/namespaces`) submits locally, not through this
+      RPC. It is a separate unaudited map update.
+  - **Design (architect default, except for the owner line below):**
+    1. An exhaustive allowlist (built here).
+    2. Production refuses a plaintext call, as for `ForwardAuditEvent`.
+    3. Bind the caller's certificate to one voter. For `RecordSplit`,
+       require `new_leader` to be that voter.
+    4. The leader commits a relay record, "node N committed C, claiming
+       admin A", through `audited` before proposing. This is a different
+       fact from the follower's admin record, not a duplicate.
+    - Rejected:
+      - a proof-of-record: a compromised node can write its own record;
+      - recording at apply: that is every node, after the effect, so not
+        route (a).
+      - Narrowing the threat model would be a spec amendment. F1
+        (`theorem.md:70`) excludes Byzantine nodes only on consensus
+        paths; A-E4 and I-K22 already treat node credentials as
+        constrained principals.
+    - Not closed by any RPC fix: a compromised node that is the
+      control-plane leader proposing directly.
+  - **Split forwarding under mTLS (split review item 2) is confirmed from
+    code, not run.** The forward presents the node's fabric certificate to
+    `SplitShard`, which `authorize` sends to `admin_role` and refuses. The
+    fix is the same relay pattern on `SplitShard`, admitted only with
+    `x-kiseki-admin-forwarded`, or dropping the forward. Owed with
+    steps 2–4.
+  - **Owner (D41, recommendation yes):** is a node credential acting
+    outside its forwarding role inside A-E4 for clause (A), with F1
+    covering only node crash behaviour? If yes, steps 2–4 are architect
+    default, with an ADR-025 amendment: its 2026-12-15 plaintext-posture
+    line gives way to a production refusal.
+- **Step 1 built: the `SubmitControlCommand` allowlist (2026-12-21,
+  branch `parity/submit-control-allowlist`).**
+  - `forwardable(cmd, MERGE_COPY_AND_RETIRE_WIRED)` is an exhaustive
+    match with no `_` arm. It admits `RecordSplit`, `SetRetentionHold`
+    and `ReleaseRetentionHold`, and `RecordMerge` only once merge is
+    wired. Everything else is PERMISSION_DENIED.
+  - Decode and the allowlist now run before the control-plane check, so
+    they are testable without one.
+  - Closes, for a node certificate or a plaintext caller: `RecordMerge`
+    around `MergeShards`' refusal, `SetNodeEvicted` (terminal),
+    `SetClusterProfile`, and the rest. Unrecorded forwarded holds and
+    splits remain until steps 2–4.
+  - **Tests (red first against an admit-all stub):**
+    `submit_control_command_refuses_unforwardable_commands` and
+    `only_forwarded_commands_are_forwardable`. The existing no-control-
+    plane test now sends a valid forwarded command.
+  - **Mutants, all killed:**
+    - `F1-allowlist-admits-all`;
+    - `F1-allowlist-merge`;
+    - `F1-allowlist-unchecked`.
+  - **BDD:** the forwarding paths still pass. Scenarios named
+    "SplitShard": 5 of 5. Scenarios named "retention hold": 4 of 4.
+  - The lemma does not move: I-A7 stays UNBUILT.
+  - **Adversary review of the allowlist (2026-12-21):** sound, no
+    escalation.
+    - No legitimate path breaks. The RPC's only production senders are
+      the hold registry's forward and `submit_control` (split, plus the
+      unreachable merge). Every other producer submits locally.
+    - The classification matches every producer.
+    - There is no decode bypass: the command is externally tagged, there
+      is no serde alias, and the classified value is the one submitted.
+    - No BDD scenario sends a refused command.
+    - **Fixed (medium):** the tests pinned only 5 of the 12 variants. The
+      reviewer's mutants survived: `CreateNamespace` admitted, and a
+      forwarded `RecordSplit` or `SetRetentionHold` refused.
+      - The sync test is now `every_command_is_classified_for_forwarding`,
+        one row per variant with merge both unwired and wired, and a
+        length check of 12.
+      - Added `submit_control_command_with_a_malformed_command_is_invalid`.
+      - Mutants `F1-allowlist-createns`, `-split-refused` and
+        `-sethold-refused`: all killed.
+    - **Recorded:**
+      - A fabric certificate, or a plaintext caller, can still commit
+        `RecordSplit` with arbitrary fields, or release any hold. That
+        bypasses ControlService authorization and the I-A7 record, and is
+        steps 2–4 (D41).
+      - `submit_control` retries every forwarded error for 15 s,
+        including this PERMISSION_DENIED. Low: only a mixed-version merge
+        flag could hit it.
+      - Out of scope: on a follower, `UpsertNodeInventory` at boot gets
+        `ForwardToLeader` and has no forward path. This predates the
+        allowlist.

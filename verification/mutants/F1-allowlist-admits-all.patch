@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2386,7 +2386,7 @@
+         | C::SetWorkloadParams { .. }
+         | C::SetNodeEvicted { .. }
+         | C::SetNodeDraining { .. }
+-        | C::SetClusterProfile { .. } => false,
++        | C::SetClusterProfile { .. } => true, // MUTANT: every command crosses the RPC
+     }
+ }
+ 

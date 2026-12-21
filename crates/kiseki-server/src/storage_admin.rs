@@ -1840,6 +1840,20 @@ impl StorageAdminService for StorageAdminGrpc {
     ) -> Result<Response<pb::SubmitControlCommandResponse>, Status> {
         self.with_obs("StorageAdminService.SubmitControlCommand", || async move {
             admit_fabric_caller(&req)?;
+            let cmd: crate::cluster_control::ControlCommand =
+                serde_json::from_slice(&req.get_ref().command_json).map_err(|e| {
+                    Status::invalid_argument(format!("SubmitControlCommand: bad command: {e}"))
+                })?;
+            // Only what a forwarding path sends (architect verdict
+            // 2026-12-21): every other command is proposed locally by the
+            // node that decides it, so over this RPC it could only be a
+            // bypass, e.g. `RecordMerge` around `MergeShards`' refusal.
+            if !forwardable(&cmd, MERGE_COPY_AND_RETIRE_WIRED) {
+                return Err(Status::permission_denied(format!(
+                    "SubmitControlCommand: {cmd} is not forwarded; it is proposed only \
+                     by the node that decides it"
+                )));
+            }
             let ctrl = self.cluster_control.as_ref().ok_or_else(|| {
                 Status::failed_precondition("SubmitControlCommand: no control plane on this node")
             })?;
@@ -1848,10 +1862,6 @@ impl StorageAdminService for StorageAdminGrpc {
                     "SubmitControlCommand: this node is not the control-plane leader",
                 ));
             }
-            let cmd: crate::cluster_control::ControlCommand =
-                serde_json::from_slice(&req.get_ref().command_json).map_err(|e| {
-                    Status::invalid_argument(format!("SubmitControlCommand: bad command: {e}"))
-                })?;
             let submitted = if req.get_ref().wait_for_voters {
                 ctrl.submit_and_wait_for_voters(cmd, CONTROL_VOTER_WAIT)
                     .await
@@ -2354,6 +2364,31 @@ pub(crate) const CONTROL_VOTER_WAIT: std::time::Duration = std::time::Duration::
 /// retire phase (the retired shard's state on its own leader) are wired,
 /// each with a failing test first.
 const MERGE_COPY_AND_RETIRE_WIRED: bool = false;
+
+/// Whether `SubmitControlCommand` may carry `cmd`: only the commands a
+/// follower forwards to the control-plane leader. Exhaustive, with no `_`
+/// arm, so a new command does not compile until it is classified (ADR-057
+/// §2b.2).
+const fn forwardable(cmd: &crate::cluster_control::ControlCommand, merge_wired: bool) -> bool {
+    use crate::cluster_control::ControlCommand as C;
+    match cmd {
+        // `SplitShard` on a source leader that does not lead the control
+        // plane; retention holds placed through a follower.
+        C::RecordSplit { .. } | C::SetRetentionHold { .. } | C::ReleaseRetentionHold { .. } => true,
+        // `MergeShards` forwards it once merge's copy and retire are wired.
+        C::RecordMerge { .. } => merge_wired,
+        // Proposed locally by the node that decides them, or (placement
+        // policy, workload params, retire) by nothing in production.
+        C::CreateNamespace { .. }
+        | C::RetireShard { .. }
+        | C::UpsertNodeInventory { .. }
+        | C::SetPlacementPolicy { .. }
+        | C::SetWorkloadParams { .. }
+        | C::SetNodeEvicted { .. }
+        | C::SetNodeDraining { .. }
+        | C::SetClusterProfile { .. } => false,
+    }
+}
 
 /// Admission for node-to-node admin RPCs (`SubmitControlCommand`): under
 /// TLS the caller must present a fabric node certificate. A plaintext
@@ -5150,6 +5185,185 @@ mod tests {
         assert_eq!(r.expect_err("err").code(), Code::InvalidArgument);
     }
 
+    /// Only forwarded commands cross `SubmitControlCommand`. A node
+    /// certificate cannot commit an eviction, a placement policy or, while
+    /// merge's copy and retire are unwired, a merge.
+    #[tokio::test]
+    async fn submit_control_command_refuses_unforwardable_commands() {
+        use crate::cluster_control::ControlCommand as C;
+        use kiseki_common::ids::NodeId;
+        let (grpc, _shard) = fixture_with_log();
+        let refused = [
+            C::SetNodeEvicted { node_id: NodeId(2) },
+            C::SetNodeDraining {
+                node_id: NodeId(2),
+                draining: true,
+            },
+            C::SetClusterProfile {
+                profile: "dev".into(),
+            },
+            C::RetireShard {
+                namespace_id: "ns".into(),
+                shard_id: ShardId(uuid::Uuid::from_u128(5)),
+            },
+        ];
+        for cmd in refused {
+            let err = grpc
+                .submit_control_command(Request::new(pb::SubmitControlCommandRequest {
+                    command_json: serde_json::to_vec(&cmd).unwrap(),
+                    wait_for_voters: false,
+                }))
+                .await
+                .expect_err("refused");
+            assert_eq!(err.code(), tonic::Code::PermissionDenied, "{cmd}: {err:?}");
+        }
+        // A forwarded command passes the check and then needs a control plane.
+        let err = grpc
+            .submit_control_command(Request::new(pb::SubmitControlCommandRequest {
+                command_json: serde_json::to_vec(&C::ReleaseRetentionHold {
+                    hold_id: "h".into(),
+                })
+                .unwrap(),
+                wait_for_voters: false,
+            }))
+            .await
+            .expect_err("no control plane");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+    }
+
+    /// The classification itself, for every command (review: a table, so
+    /// a re-admitted bypass or a refused forward fails here, not only in
+    /// Tier 2). The `match` being exhaustive forces a new command to be
+    /// classified; this pins that the classification is right.
+    #[test]
+    #[allow(clippy::too_many_lines)] // one table row per ControlCommand variant
+    fn every_command_is_classified_for_forwarding() {
+        use crate::cluster_control::commands::{RetentionHoldRecord, RetentionHoldScope};
+        use crate::cluster_control::ControlCommand as C;
+        use kiseki_common::ids::{NodeId, OrgId};
+        let sid = |n| ShardId(uuid::Uuid::from_u128(n));
+        let ns = || "ns".to_owned();
+        let merge = C::RecordMerge {
+            namespace_id: ns(),
+            surviving_shard_id: sid(1),
+            retired_shard_id: sid(2),
+            new_range_start: [0; 32],
+            new_range_end: [0xff; 32],
+        };
+        // (command, forwardable while merge is unwired, once it is wired)
+        let table = [
+            (
+                C::CreateNamespace {
+                    namespace_id: ns(),
+                    tenant_id: OrgId(uuid::Uuid::nil()),
+                    shards: Vec::new(),
+                    fidelity: crate::cluster_control::commands::NamespaceFidelity::default(),
+                },
+                false,
+                false,
+            ),
+            (
+                C::RecordSplit {
+                    namespace_id: ns(),
+                    source_shard_id: sid(1),
+                    new_shard_id: sid(2),
+                    midpoint: [0x7f; 32],
+                    new_leader: NodeId(1),
+                    new_members: Vec::new(),
+                },
+                true,
+                true,
+            ),
+            (merge, false, true),
+            (
+                C::RetireShard {
+                    namespace_id: ns(),
+                    shard_id: sid(3),
+                },
+                false,
+                false,
+            ),
+            (
+                C::UpsertNodeInventory {
+                    node_id: NodeId(1),
+                    inventory: kiseki_common::NodeDeviceInventory::default(),
+                },
+                false,
+                false,
+            ),
+            (
+                C::SetPlacementPolicy {
+                    policy: kiseki_common::PlacementPolicy::default(),
+                    at_ms: 0,
+                },
+                false,
+                false,
+            ),
+            (
+                C::SetWorkloadParams {
+                    params: kiseki_common::WorkloadParams::default(),
+                    at_ms: 0,
+                },
+                false,
+                false,
+            ),
+            (C::SetNodeEvicted { node_id: NodeId(2) }, false, false),
+            (
+                C::SetNodeDraining {
+                    node_id: NodeId(2),
+                    draining: true,
+                },
+                false,
+                false,
+            ),
+            (
+                C::SetRetentionHold {
+                    hold_id: "h".into(),
+                    record: RetentionHoldRecord {
+                        scope: RetentionHoldScope::Namespace(ns()),
+                        at_ms: 0,
+                        ttl_seconds: 0,
+                        reason: String::new(),
+                    },
+                },
+                true,
+                true,
+            ),
+            (
+                C::ReleaseRetentionHold {
+                    hold_id: "h".into(),
+                },
+                true,
+                true,
+            ),
+            (
+                C::SetClusterProfile {
+                    profile: "dev".into(),
+                },
+                false,
+                false,
+            ),
+        ];
+        assert_eq!(table.len(), 12, "one row per ControlCommand variant");
+        for (cmd, unwired, wired) in &table {
+            assert_eq!(forwardable(cmd, false), *unwired, "{cmd} (merge unwired)");
+            assert_eq!(forwardable(cmd, true), *wired, "{cmd} (merge wired)");
+        }
+    }
+
+    #[tokio::test]
+    async fn submit_control_command_with_a_malformed_command_is_invalid() {
+        let (grpc, _shard) = fixture_with_log();
+        let err = grpc
+            .submit_control_command(Request::new(pb::SubmitControlCommandRequest {
+                command_json: b"{}".to_vec(),
+                wait_for_voters: false,
+            }))
+            .await
+            .expect_err("malformed");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+    }
+
     #[tokio::test]
     async fn submit_control_command_without_control_plane_is_refused() {
         // A node with no control-plane Raft group cannot commit a control
@@ -5160,7 +5374,12 @@ mod tests {
         let (grpc, _shard) = fixture_with_log();
         let err = grpc
             .submit_control_command(Request::new(pb::SubmitControlCommandRequest {
-                command_json: b"{}".to_vec(),
+                command_json: serde_json::to_vec(
+                    &crate::cluster_control::ControlCommand::ReleaseRetentionHold {
+                        hold_id: "h".into(),
+                    },
+                )
+                .unwrap(),
                 wait_for_voters: false,
             }))
             .await
