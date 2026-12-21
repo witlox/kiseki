@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2376,7 +2376,7 @@
+         // plane; retention holds placed through a follower.
+         C::RecordSplit { .. } | C::SetRetentionHold { .. } | C::ReleaseRetentionHold { .. } => true,
+         // `MergeShards` forwards it once merge's copy and retire are wired.
+-        C::RecordMerge { .. } => merge_wired,
++        C::RecordMerge { .. } => true, // MUTANT: merge forwarded while unwired
+         // Proposed locally by the node that decides them, or (placement
+         // policy, workload params, retire) by nothing in production.
+         C::CreateNamespace { .. }
