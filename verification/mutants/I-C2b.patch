@@ -1,14 +1,12 @@
 diff --git a/crates/kiseki-chunk/src/async_ops.rs b/crates/kiseki-chunk/src/async_ops.rs
-index 76a8c4e4..80b18f91 100644
 --- a/crates/kiseki-chunk/src/async_ops.rs
 +++ b/crates/kiseki-chunk/src/async_ops.rs
-@@ -318,7 +318,8 @@ impl<T: ChunkOps + Send + Sync + 'static> SyncBridge<T> {
-     }
- 
-     fn reclaim_allowed(&self) -> bool {
--        self.fence.as_ref().is_none_or(|f| f.reclaim_allowed())
-+        let _ = &self.fence;
-+        true
-     }
- 
-     /// Borrow the inner lock (test helper / integration glue).
+@@ -330,7 +330,7 @@
+         chunk_id: &ChunkId,
+         op: impl FnOnce(&mut T) -> Result<bool, ChunkError>,
+     ) -> Result<bool, ChunkError> {
+-        let Some(f) = self.fence.as_ref() else {
++        let Some(f) = self.fence.as_ref().filter(|_| false) else { // MUTANT: the store ignores the fence
+             return op(&mut self.inner.write());
+         };
+         let mut op = Some(op);

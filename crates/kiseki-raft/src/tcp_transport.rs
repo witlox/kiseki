@@ -1513,9 +1513,30 @@ impl RegistryHandle {
         C::D: Serialize + DeserializeOwned + Send + Sync + 'static,
         C::R: Serialize + DeserializeOwned + Send + Sync + 'static,
     {
+        self.register_shard_with_append_hook(shard_id, raft, None);
+    }
+
+    /// [`Self::register_shard`], plus `on_append`: called with the index of
+    /// the last entry of every incoming `AppendEntries` that carries
+    /// entries, **before** the entries reach the Raft and so before this
+    /// node can acknowledge them. A follower can then act on "I hold an
+    /// entry I have not applied yet" with no window in which the leader
+    /// already counts it as replicated (D28e, review of the I-C2b build).
+    pub fn register_shard_with_append_hook<C, SM>(
+        &self,
+        shard_id: ShardId,
+        raft: Arc<openraft::Raft<C, SM>>,
+        on_append: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    ) where
+        C: RaftTypeConfig<SnapshotData = Cursor<Vec<u8>>> + Send + Sync + 'static,
+        SM: openraft::storage::RaftStateMachine<C> + Send + Sync + 'static,
+        C::D: Serialize + DeserializeOwned + Send + Sync + 'static,
+        C::R: Serialize + DeserializeOwned + Send + Sync + 'static,
+    {
         let dispatch: ShardDispatch = Arc::new(
             move |tag: &str, payload: &[u8]| -> futures::future::BoxFuture<'_, DispatchOutcome> {
                 let raft = Arc::clone(&raft);
+                let on_append = on_append.clone();
                 let tag = tag.to_owned();
                 let payload = payload.to_vec();
                 Box::pin(async move {
@@ -1526,6 +1547,11 @@ impl RegistryHandle {
                                     Ok(r) => r,
                                     Err(_) => return DispatchOutcome::ParseError,
                                 };
+                            if let (Some(hook), Some(last)) =
+                                (on_append.as_ref(), req.entries.last())
+                            {
+                                hook(openraft::entry::RaftEntry::log_id_parts(last).1);
+                            }
                             let result = std::panic::AssertUnwindSafe(raft.append_entries(req));
                             match futures::FutureExt::catch_unwind(result).await {
                                 Ok(Ok(resp)) => DispatchOutcome::Ok(

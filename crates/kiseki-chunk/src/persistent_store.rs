@@ -951,7 +951,7 @@ impl ChunkOps for PersistentChunkStore {
         Ok(())
     }
 
-    fn gc(&mut self) -> u64 {
+    fn gc_fenced(&mut self, fenced: &dyn Fn(&mut dyn FnMut()) -> bool) -> u64 {
         let mut chunks = self.chunks.lock().unwrap_or_else(|e| {
             tracing::warn!("mutex poisoned in gc, recovering");
             e.into_inner()
@@ -974,25 +974,32 @@ impl ChunkOps for PersistentChunkStore {
         let mut removed_ids: Vec<ChunkId> = Vec::new();
 
         for (id, extents, pool_name, data_bytes) in &to_remove {
-            // Free every extent for this chunk; only drop metadata if
-            // ALL frees succeed. A partial-free leaves the in-memory
-            // entry in place so a future GC retries cleanly.
-            let mut all_freed = true;
-            for ext in extents {
-                if let Err(e) = self.device.free(ext) {
-                    tracing::warn!(chunk_id = %id, error = %e, "gc free failed, skipping");
-                    all_freed = false;
-                    break;
+            // I-C2b: each chunk's free runs inside the reclaim fence; the
+            // sweep stops at the first refusal.
+            let ran = fenced(&mut || {
+                // Free every extent for this chunk; only drop metadata if
+                // ALL frees succeed. A partial-free leaves the in-memory
+                // entry in place so a future GC retries cleanly.
+                let mut all_freed = true;
+                for ext in extents {
+                    if let Err(e) = self.device.free(ext) {
+                        tracing::warn!(chunk_id = %id, error = %e, "gc free failed, skipping");
+                        all_freed = false;
+                        break;
+                    }
                 }
-            }
-            if all_freed {
-                chunks.remove(id);
-                removed_ids.push(*id);
-                freed_count += 1;
-                // Update pool usage.
-                if let Some(mut p) = self.pools.get_mut(pool_name.as_str()) {
-                    p.used_bytes = p.used_bytes.saturating_sub(*data_bytes);
+                if all_freed {
+                    chunks.remove(id);
+                    removed_ids.push(*id);
+                    freed_count += 1;
+                    // Update pool usage.
+                    if let Some(mut p) = self.pools.get_mut(pool_name.as_str()) {
+                        p.used_bytes = p.used_bytes.saturating_sub(*data_bytes);
+                    }
                 }
+            });
+            if !ran {
+                break;
             }
         }
 
@@ -1463,6 +1470,34 @@ mod tests {
         let freed = store.gc();
         assert_eq!(freed, 1);
         assert!(store.read_chunk(&chunk_id).is_err());
+    }
+
+    /// Review of the I-C2b build (H1): every chunk's free asks the fence,
+    /// so a refusal partway through keeps the rest.
+    #[test]
+    fn a_refused_free_keeps_the_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let dev_path = dir.path().join("chunks.dev");
+        let meta_path = dir.path().join("chunks.meta");
+        let mut store =
+            PersistentChunkStore::init(&dev_path, &meta_path, 64 * 1024 * 1024).unwrap();
+        for b in [0x31u8, 0x32, 0x33] {
+            let env = test_envelope(b);
+            let id = env.chunk_id;
+            store.write_chunk(env, "default").unwrap();
+            store.decrement_refcount(&id).unwrap();
+        }
+        let allowed = std::cell::Cell::new(1u32);
+        let freed = store.gc_fenced(&|free| {
+            if allowed.get() == 0 {
+                return false;
+            }
+            allowed.set(allowed.get() - 1);
+            free();
+            true
+        });
+        assert_eq!(freed, 1, "a chunk was freed after the fence refused");
+        assert_eq!(store.gc(), 2, "the refused chunks are still there");
     }
 
     #[test]

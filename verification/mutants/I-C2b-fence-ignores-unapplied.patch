@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-chunk/src/reclaim_fence.rs b/crates/kiseki-chunk/src/reclaim_fence.rs
+--- a/crates/kiseki-chunk/src/reclaim_fence.rs
++++ b/crates/kiseki-chunk/src/reclaim_fence.rs
+@@ -94,7 +94,7 @@
+         let unapplied = self.applied.load(Ordering::SeqCst) < self.appended.load(Ordering::SeqCst);
+         crate::reclaim_fence_kernel::reclaim_permitted(
+             holds,
+-            !self.caught_up.load(Ordering::SeqCst) || unapplied,
++            !self.caught_up.load(Ordering::SeqCst) || (unapplied && false), // MUTANT: an unapplied entry is ignored
+         )
+     }
+ 

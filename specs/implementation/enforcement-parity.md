@@ -13652,3 +13652,48 @@ no test failing: Clippy on #502 and BDD @smoke on #504. Each was rerun. If
 it recurs, raise the job's `timeout-minutes` or split the job.
 
 Next: I-WA8 → WIRED.
+#### I-C2b adversary review: the hold-ack window closed (2026-12-21)
+
+The review covered I-C2b and I-L3. Its I-C2b verdict was "ENFORCED with
+amendments". One finding was a real retention-hold violation, so it was
+fixed rather than only stated.
+
+**H1: the hold-ack window.** The leader acks `SetRetentionHold` once every
+voter has *appended* the entry. A follower's fence learns it is caught up
+from asynchronous metrics, so it could reclaim a chunk after the hold was
+acked.
+- Fix: the multiplexed transport gained a per-group append hook,
+  `register_shard_with_append_hook`.
+- The control group's hook notes the index in the fence before the entries
+  reach openraft, so before the follower can ack them.
+- The fence stays closed while applied < appended.
+- A reader/writer gate makes each reclaim's check-and-free atomic against
+  `note_appended`, `set_held` and losing catch-up.
+- Test: `every_follower_notes_an_acked_entry_before_acking_it`, 3 nodes
+  over TCP.
+- A GC sweep checked the fence once. Now every chunk's free is fenced
+  (`ChunkOps::gc_fenced`), in both the memory and persistent stores.
+
+**M1:** the test-knob `delete_chunk_force` bypassed the fence. It is now
+fenced.
+
+**M2, M3, H2 and L1–L3** belong to I-L3, apart from the citation and
+wording fixes in the I-C2b row (L1, L2).
+
+Mutants:
+- Killed: `I-C2b-follower-acks-unnoted`, `I-C2b-fence-ignores-unapplied`,
+  `I-C2b-sweep-skips-fence`, `I-C2b-persistent-sweep-skips-fence`,
+  `I-C2b-force-delete-unfenced`, and `I-C2b` (regenerated).
+- Deleted as equivalent: two "sweep goes on after a refusal" mutants. A
+  refused call frees nothing, so the `break` is only an early exit.
+- Not killed: the gate itself, a concurrency interleaving.
+
+Progress cost, stated in the row: after a leader change truncates an
+appended suffix that was never committed, the fence stays closed until the
+log grows past that suffix again.
+
+Checks:
+- `make` rc=0.
+- BDD `@lemma:I-C2b` 3-node scenario: 1/1 passed.
+
+I-C2b stays ENFORCED.
