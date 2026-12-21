@@ -4768,7 +4768,16 @@ pub async fn run_advisory(
     // I-WA8: every lifecycle occurrence is recorded on the caller's
     // tenant shard; `advisory_tenant_interceptor` names the tenant.
     let advisory_svc = WorkflowAdvisoryServiceServer::with_interceptor(
-        AdvisoryGrpc::with_table(workflow_table, budget.clone()).with_audit_slot(audit),
+        AdvisoryGrpc::with_table(workflow_table, budget.clone())
+            .with_audit_slot(audit)
+            // Review of the I-WA8 build (Medium-2): a production node never
+            // records a lifecycle event without its tenant, even if it
+            // serves advisory without TLS.
+            .with_tenant_required(
+                kiseki_common::profile::Profile::from_env()
+                    .map_err(|e| format!("advisory: {e}"))?
+                    .is_production(),
+            ),
         advisory_tenant_interceptor,
     );
 

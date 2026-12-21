@@ -144,3 +144,171 @@ async fn with_no_audit_log_yet_a_declare_is_refused_and_declares_nothing() {
         "the refused declare still took effect"
     );
 }
+
+/// A log that fails, or never answers, on demand: the record a lifecycle
+/// call needs cannot be made.
+struct Sink {
+    inner: AuditLog,
+    mode: std::sync::atomic::AtomicU8,
+}
+
+const OK: u8 = 0;
+const FAIL: u8 = 1;
+const HANG: u8 = 2;
+
+impl AuditOps for Sink {
+    fn append(&self, event: kiseki_audit::AuditEvent) {
+        self.inner.append(event);
+    }
+    fn query(&self, q: &kiseki_audit::AuditQuery) -> Vec<kiseki_audit::AuditEvent> {
+        self.inner.query(q)
+    }
+    fn tip(&self, t: Option<OrgId>) -> kiseki_common::ids::SequenceNumber {
+        self.inner.tip(t)
+    }
+    fn total_events(&self) -> usize {
+        self.inner.total_events()
+    }
+    fn tenant_export(&self, t: OrgId) -> Vec<kiseki_audit::AuditEvent> {
+        self.inner.tenant_export(t)
+    }
+    fn append_committed<'a>(
+        &'a self,
+        event: kiseki_audit::AuditEvent,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), kiseki_audit::AuditError>> + Send + 'a>,
+    > {
+        match self.mode.load(std::sync::atomic::Ordering::SeqCst) {
+            FAIL => Box::pin(std::future::ready(Err(
+                kiseki_audit::AuditError::Unavailable,
+            ))),
+            HANG => Box::pin(std::future::pending()),
+            _ => {
+                self.inner.append(event);
+                Box::pin(std::future::ready(Ok(())))
+            }
+        }
+    }
+}
+
+fn with_sink(max_workflows: u32) -> (AdvisoryGrpc, Arc<Sink>) {
+    let sink = Arc::new(Sink {
+        inner: AuditLog::new(),
+        mode: std::sync::atomic::AtomicU8::new(OK),
+    });
+    let slot: AuditSlot = Arc::new(OnceLock::new());
+    let _ = slot.set(Arc::clone(&sink) as Arc<dyn AuditOps + Send + Sync>);
+    (
+        AdvisoryGrpc::new(budget(max_workflows)).with_audit_slot(slot),
+        sink,
+    )
+}
+
+async fn declared(svc: &AdvisoryGrpc) -> Option<WorkflowCorrelation> {
+    let resp = svc
+        .declare_workflow(req(declare()))
+        .await
+        .expect("declare")
+        .into_inner();
+    let Some(declare_workflow_response::Outcome::Success(ok)) = resp.outcome else {
+        panic!("declare refused: {resp:?}");
+    };
+    Some(WorkflowCorrelation {
+        workflow_ref: ok.workflow_ref,
+        ..Default::default()
+    })
+}
+
+/// Review of the I-WA8 build (Medium-1): a declare dropped while its
+/// record is pending (a client deadline) gives its budget slot back.
+#[tokio::test]
+async fn a_declare_dropped_mid_record_leaks_no_budget_slot() {
+    let (svc, sink) = with_sink(1);
+    sink.mode.store(HANG, std::sync::atomic::Ordering::SeqCst);
+    let dropped = tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        svc.declare_workflow(req(declare())),
+    )
+    .await;
+    assert!(dropped.is_err(), "the record was expected to hang");
+    assert_eq!(
+        svc.active_workflows(),
+        0,
+        "the dropped declare kept its slot"
+    );
+}
+
+/// Review of the I-WA8 build (Low-3): a refused record stops an end and a
+/// phase advance from taking effect, and a refused declare frees its slot.
+#[tokio::test]
+async fn a_refused_record_leaves_end_and_advance_without_effect() {
+    let (svc, sink) = with_sink(2);
+    let correlation = declared(&svc).await;
+    sink.mode.store(FAIL, std::sync::atomic::Ordering::SeqCst);
+    assert!(svc
+        .phase_advance(req(PhaseAdvanceRequest {
+            correlation: correlation.clone(),
+            next_phase_id: 9,
+            next_phase_tag: "x".into(),
+        }))
+        .await
+        .is_err());
+    assert!(svc
+        .end_workflow(req(EndWorkflowRequest {
+            correlation: correlation.clone(),
+        }))
+        .await
+        .is_err());
+    assert!(svc.declare_workflow(req(declare())).await.is_err());
+    assert_eq!(svc.active_workflows(), 1, "a refused declare kept its slot");
+    let table = svc.workflow_table();
+    let t = table.lock().expect("table");
+    assert_eq!(t.active_count(), 1, "the refused end took effect");
+    let wf = kiseki_common::advisory::WorkflowRef(
+        correlation
+            .and_then(|c| c.workflow_ref)
+            .expect("ref")
+            .handle
+            .try_into()
+            .expect("16 bytes"),
+    );
+    assert_eq!(
+        t.get(&wf).expect("workflow").current_phase.0,
+        1,
+        "the refused advance took effect"
+    );
+}
+
+/// Review of the I-WA8 build (Medium-2): under the production profile a
+/// lifecycle call without an authenticated tenant is refused, not
+/// recorded unattributed.
+#[tokio::test]
+async fn a_tenantless_call_is_refused_when_a_tenant_is_required() {
+    let (svc, log) = audited(2);
+    let svc = svc.with_tenant_required(true);
+    let err = svc
+        .declare_workflow(Request::new(declare()))
+        .await
+        .expect_err("declared without a tenant");
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    assert_eq!(svc.active_workflows(), 0);
+    assert_eq!(log.total_events(), 0);
+}
+
+/// Review of the I-WA8 build (High-1): lifecycle calls past the node's
+/// admission rate are refused before they are decided or recorded, so
+/// they cannot exhaust the node's audit budget.
+#[tokio::test]
+async fn lifecycle_calls_past_the_admission_rate_are_refused_unrecorded() {
+    let (svc, log) = audited(8);
+    let svc = svc.with_lifecycle_rate(0, 2);
+    declared(&svc).await;
+    declared(&svc).await;
+    let err = svc
+        .declare_workflow(req(declare()))
+        .await
+        .expect_err("admitted past the rate");
+    assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(advisory_records(&log).len(), 2);
+    assert_eq!(svc.active_workflows(), 2);
+}

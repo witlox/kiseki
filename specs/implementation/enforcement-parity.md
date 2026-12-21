@@ -13853,3 +13853,30 @@ it, so WIRED is the ceiling.
 
 Next: I-N3 and I-L2 → ENFORCED (item 6). An adversary review of this
 I-WA8 build runs before merge.
+
+**I-WA8 adversary review (2026-12-21): holds with amendments, fixed before merge.**
+- **High-1:** advisory records could flood the node's shared D32b audit
+  budget and delay data-path lease grants. Fixed: lifecycle calls are
+  admitted at **50/s, burst 100 per node** before being decided or
+  recorded; excess calls get `RESOURCE_EXHAUSTED` with no record and no
+  effect.
+  - *Architect default (recorded now):* a refusal at admission is a
+    transport-level throttle, not a lifecycle occurrence, so it writes no
+    record.
+- **Low-1:** probe, record and apply could interleave across calls. Fixed:
+  lifecycle calls are serialized by the same admission lock.
+- **Medium-1:** a declare dropped mid-record leaked its budget slot. Fixed
+  with a drop guard.
+- **Medium-2:** a production single node could record without a tenant.
+  Fixed: under the production profile a tenantless lifecycle call is
+  refused.
+- **Medium-4:** the TCP stream acked `phase_advance` messages. Fixed: it
+  now refuses lifecycle message types.
+- **Low-3:** test gaps closed.
+- **Medium-3** is escalated to
+  `specs/escalations/2026-12-21-advisory-audit-queue-vs-route-a.md`:
+  ADR-021 §1's drop-on-overflow queue against route (a), and a possible
+  cross-runtime coupling through the cached audit forward channel.
+- The other Lows are stated in the row.
+- Mutants: 6 new killed, `I-WA8.patch` regenerated, and every I-WA8 patch
+  applies.

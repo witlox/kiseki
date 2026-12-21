@@ -147,6 +147,73 @@ pub struct AdvisoryGrpc {
     /// I-WA8: `None` only where no audit is wanted (unit tests). The
     /// runtime always sets it.
     audit: Option<AuditSlot>,
+    /// I-WA8 under the production profile: a lifecycle call with no
+    /// authenticated tenant is refused rather than recorded unattributed.
+    tenant_required: bool,
+    /// Serializes lifecycle calls (decide, record, apply) and admits them
+    /// at a bounded rate, so advisory records cannot crowd the data path's
+    /// audit commits out of the node's audit budget (ADR-021; review of
+    /// the I-WA8 build, High-1 and Low-1).
+    lifecycle: tokio::sync::Mutex<LifecycleAdmission>,
+}
+
+/// Token bucket for advisory lifecycle calls on one node.
+#[derive(Debug)]
+struct LifecycleAdmission {
+    per_sec: u32,
+    burst: u32,
+    tokens: f64,
+    last: std::time::Instant,
+}
+
+impl LifecycleAdmission {
+    fn new(per_sec: u32, burst: u32) -> Self {
+        Self {
+            per_sec,
+            burst,
+            tokens: f64::from(burst),
+            last: std::time::Instant::now(),
+        }
+    }
+
+    fn admit(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        let refill = now.duration_since(self.last).as_secs_f64() * f64::from(self.per_sec);
+        self.tokens = (self.tokens + refill).min(f64::from(self.burst));
+        self.last = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Default lifecycle admission: 50 calls a second, bursts of 100. A
+/// twentieth of the node's D32b audit rate (1000/s), so advisory records
+/// alone cannot exhaust it (architect default, 2026-12-21).
+pub const LIFECYCLE_PER_SEC: u32 = 50;
+/// See [`LIFECYCLE_PER_SEC`].
+pub const LIFECYCLE_BURST: u32 = 100;
+
+/// Releases a reserved workflow-budget slot unless the declare committed
+/// it, so a declare dropped mid-record (a client deadline) leaks no slot
+/// (review of the I-WA8 build, Medium-1).
+struct ReservedSlot {
+    budget: Arc<Mutex<BudgetEnforcer>>,
+    armed: bool,
+}
+
+impl Drop for ReservedSlot {
+    fn drop(&mut self) {
+        if self.armed {
+            self.budget
+                .lock()
+                .lock_or_warn("grpc.budget")
+                .release_workflow();
+        }
+    }
 }
 
 impl AdvisoryGrpc {
@@ -169,6 +236,51 @@ impl AdvisoryGrpc {
             table,
             budget: Arc::new(Mutex::new(BudgetEnforcer::new(budget_config))),
             audit: None,
+            tenant_required: false,
+            lifecycle: tokio::sync::Mutex::new(LifecycleAdmission::new(
+                LIFECYCLE_PER_SEC,
+                LIFECYCLE_BURST,
+            )),
+        }
+    }
+
+    /// Refuse lifecycle calls that carry no authenticated tenant (the
+    /// production profile; I-WA8 records go to the tenant's shard).
+    #[must_use]
+    pub fn with_tenant_required(mut self, required: bool) -> Self {
+        self.tenant_required = required;
+        self
+    }
+
+    /// Override the lifecycle admission rate (tests; operators keep the
+    /// default).
+    #[must_use]
+    pub fn with_lifecycle_rate(mut self, per_sec: u32, burst: u32) -> Self {
+        self.lifecycle = tokio::sync::Mutex::new(LifecycleAdmission::new(per_sec, burst));
+        self
+    }
+
+    /// Workflows currently holding a budget slot.
+    #[must_use]
+    pub fn active_workflows(&self) -> u32 {
+        self.budget
+            .lock()
+            .lock_or_warn("grpc.budget")
+            .active_workflows()
+    }
+
+    /// Take the lifecycle lock and admit one call, or refuse it before it
+    /// is decided or recorded.
+    async fn admit_lifecycle(
+        &self,
+    ) -> Result<tokio::sync::MutexGuard<'_, LifecycleAdmission>, Status> {
+        let mut gate = self.lifecycle.lock().await;
+        if gate.admit() {
+            Ok(gate)
+        } else {
+            Err(Status::resource_exhausted(
+                "advisory lifecycle rate exceeded; retry later",
+            ))
         }
     }
 
@@ -197,6 +309,11 @@ impl AdvisoryGrpc {
             ));
         };
         let tenant = req.extensions().get::<CallerTenant>().map(|t| t.0);
+        if tenant.is_none() && self.tenant_required {
+            return Err(Status::permission_denied(
+                "advisory lifecycle needs an authenticated tenant (I-WA8)",
+            ));
+        }
         log.append_committed(advisory_event(tenant, event_type, description))
             .await
             .map_err(|e| Status::unavailable(format!("advisory audit record not durable: {e}")))
@@ -272,6 +389,7 @@ impl WorkflowAdvisoryService for AdvisoryGrpc {
         let _s = kiseki_tracing::span("WorkflowAdvisoryService.DeclareWorkflow");
         let profile = proto_profile_to_domain(request.get_ref().profile)?;
         let phase = PhaseId(request.get_ref().initial_phase_id);
+        let _lifecycle = self.admit_lifecycle().await?;
 
         // Budget check. The slot is reserved here and released if the
         // record below fails.
@@ -299,27 +417,24 @@ impl WorkflowAdvisoryService for AdvisoryGrpc {
         let handle = uuid::Uuid::new_v4().into_bytes();
         let wf_ref = WorkflowRef(handle);
 
-        if let Err(s) = self
-            .record(
-                &request,
-                kiseki_audit::AuditEventType::AdvisoryWorkflow,
-                format!(
-                    "declare-workflow: workflow={} phase={}",
-                    wf_hex(&wf_ref),
-                    phase.0
-                ),
-            )
-            .await
-        {
-            self.budget
-                .lock()
-                .lock_or_warn("grpc.budget")
-                .release_workflow();
-            return Err(s);
-        }
+        let mut slot = ReservedSlot {
+            budget: Arc::clone(&self.budget),
+            armed: true,
+        };
+        self.record(
+            &request,
+            kiseki_audit::AuditEventType::AdvisoryWorkflow,
+            format!(
+                "declare-workflow: workflow={} phase={}",
+                wf_hex(&wf_ref),
+                phase.0
+            ),
+        )
+        .await?;
 
         let mut table = self.table.lock().lock_or_warn("grpc.table");
         table.declare(wf_ref, profile, phase);
+        slot.armed = false;
 
         Ok(Response::new(DeclareWorkflowResponse {
             outcome: Some(declare_workflow_response::Outcome::Success(
@@ -337,6 +452,7 @@ impl WorkflowAdvisoryService for AdvisoryGrpc {
     ) -> Result<Response<EndWorkflowResponse>, Status> {
         let _s = kiseki_tracing::span("WorkflowAdvisoryService.EndWorkflow");
         let wf_ref = extract_wf_ref(request.get_ref().correlation.as_ref())?;
+        let _lifecycle = self.admit_lifecycle().await?;
 
         let exists = self
             .table
@@ -373,6 +489,7 @@ impl WorkflowAdvisoryService for AdvisoryGrpc {
         let _s = kiseki_tracing::span("WorkflowAdvisoryService.PhaseAdvance");
         let wf_ref = extract_wf_ref(request.get_ref().correlation.as_ref())?;
         let next = PhaseId(request.get_ref().next_phase_id);
+        let _lifecycle = self.admit_lifecycle().await?;
 
         // Decide on a copy, record the outcome, then apply it (I-WA8 route
         // (a): the record is durable before the advance takes effect).

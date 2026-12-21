@@ -1,10 +1,10 @@
 diff --git a/crates/kiseki-advisory/src/grpc.rs b/crates/kiseki-advisory/src/grpc.rs
 --- a/crates/kiseki-advisory/src/grpc.rs
 +++ b/crates/kiseki-advisory/src/grpc.rs
-@@ -197,6 +197,8 @@
+@@ -314,6 +314,8 @@
+                 "advisory lifecycle needs an authenticated tenant (I-WA8)",
              ));
-         };
-         let tenant = req.extensions().get::<CallerTenant>().map(|t| t.0);
+         }
 +        return Ok(()); // MUTANT: lifecycle events are not recorded
 +        #[allow(unreachable_code)]
          log.append_committed(advisory_event(tenant, event_type, description))
