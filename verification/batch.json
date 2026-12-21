@@ -120,6 +120,11 @@
       "id": "inplace_fuse_safety_kernel",
       "request": "inplace_fuse_safety_kernel/request.json",
       "receipt_out": "receipts/inplace_fuse_safety_kernel.receipt.json"
+    },
+    {
+      "id": "inplace_reclaim_fence_kernel",
+      "request": "inplace_reclaim_fence_kernel/request.json",
+      "receipt_out": "receipts/inplace_reclaim_fence_kernel.receipt.json"
     }
   ]
 }

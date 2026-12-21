@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-chunk/src/store.rs b/crates/kiseki-chunk/src/store.rs
+--- a/crates/kiseki-chunk/src/store.rs
++++ b/crates/kiseki-chunk/src/store.rs
+@@ -729,7 +729,7 @@
+         let mut count = 0u64;
+         let mut pools = self.pools.lock();
+         for id in &to_remove {
+-            let freed = fenced(&mut || {
++            let freed = (|f: &mut dyn FnMut()| { f(); true })(&mut || { // MUTANT: the sweep frees without the fence
+                 if let Some(entry) = chunks.remove(id) {
+                     if let Some(pool) = pools.get_mut(&entry.pool) {
+                         pool.used_bytes = pool.used_bytes.saturating_sub(entry.stored_bytes);

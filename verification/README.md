@@ -2,7 +2,7 @@
 
 This directory contains Kiseki's machine-checked formal verification suite combining:
 
-1. **24 In-Place Rust MIR Verification Units** built with Google's [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`), capturing compiled MIR directly from **162 live production functions** under `crates/` and replaying total-correctness proofs inside a standalone, sandboxed Lean 4.35.0 kernel (`linux_bwrap`, ExecSeal Tier 1) with **zero duplicated `.rs` files** in `verification/`.
+1. **25 In-Place Rust MIR Verification Units** built with Google's [**Anneal**](https://github.com/google/anneal) (`cargo-anneal v0.2.0-alpha.17`), capturing compiled MIR directly from **163 live production functions** under `crates/` and replaying total-correctness proofs inside a standalone, sandboxed Lean 4.35.0 kernel (`linux_bwrap`, ExecSeal Tier 1) with **zero duplicated `.rs` files** in `verification/`.
 2. **10 Mechanized Lean 4 Protocol Modules** (`verification/protocols/`) proving **81 replayed theorems**: decoupled ack and durability, chunk refcount convergence, hydrator compaction-gap safety, shard drain, slab tiering, key/envelope separation, native-gateway semantics, advisory isolation, boot order and the composition overlay. All are independently replayed through `leanexport` + `nanoda_bin`. Four modules were retired on 2026-12-15 by the Phase 23b bridge review: `BlockJournalCrash`, `TierQuotaAccounting`, `DeviceInventoryBudgets` and `AuditOrderingAndAvailability`.
 3. **The mechanized theorem** (`verification/theorem/`, Phase 23 of `specs/implementation/enforcement-parity.md`). It contains:
    - `specs/theorem.md`'s abstract model and failure model;
@@ -21,7 +21,7 @@ This directory contains Kiseki's machine-checked formal verification suite combi
 
    `lemma-index.py` checks `theorem.md` §5 against the derivation's signatures.
 
-   **60 bridge theorems** are replayed too (`Bridge*.lean`). Forty-three map one protocol module each into the abstract model and prove an abstract lemma from that module's own theorems. Seventeen, in seven `Bridge*Kernel.lean` files (Phase 24 step 2 and Phase 25), do the same for Anneal units. They restate a unit's predicates, and `verify.sh` has Lean check each restatement equal by `rfl` to the definition in the unit's own `Spec.lean`, compiled from the file Anneal proves the Rust against (`kernel-bridge-sync.py`'s byte comparison is only `make`'s fast pre-check). From those predicates they prove, conditionally: `I_V4`, `I_CS2`, `I_A2`, `I_K9`, `I_C2`, `I_C2b`, `I_T1`, `I_K15`, `I_CC12`, `I_K10`, `I_K6`, `I_L5` and `I_X3` whole, `I_C2` a second time from the log unit, `I_CS1` given its POSIX conjunct, plus `I_A1`'s append-only conjunct and three of `I_L4`'s five. `specs/architecture/enforcement-map.md`'s lemma-obligations table records the hypotheses each bridge takes. All ten protocol modules are bridged, and four more were retired. (N) is derived from its lemmas symbolically. (P) is stated and not proved. See `specs/theorem.md` §8.
+   **62 bridge theorems** are replayed too (`Bridge*.lean`). Forty-three map one protocol module each into the abstract model and prove an abstract lemma from that module's own theorems. Nineteen, in eight `Bridge*Kernel.lean` files (Phase 24 step 2, Phase 25, and the reclaim fence of 2026-12-21), do the same for Anneal units. They restate a unit's predicates, and `verify.sh` has Lean check each restatement equal by `rfl` to the definition in the unit's own `Spec.lean`, compiled from the file Anneal proves the Rust against (`kernel-bridge-sync.py`'s byte comparison is only `make`'s fast pre-check). From those predicates they prove, conditionally: `I_V4`, `I_CS2`, `I_A2`, `I_K9`, `I_C2`, `I_C2b` (twice: the tenant-policy unit and the reclaim fence), `I_T1`, `I_K15`, `I_CC12`, `I_K10`, `I_K6`, `I_L5` and `I_X3` whole, `I_C2` a second time from the log unit, `I_CS1` given its POSIX conjunct, plus `I_A1`'s append-only conjunct and three of `I_L4`'s five. `specs/architecture/enforcement-map.md`'s lemma-obligations table records the hypotheses each bridge takes. All ten protocol modules are bridged, and four more were retired. (N) is derived from its lemmas symbolically. (P) is stated and not proved. See `specs/theorem.md` §8.
 
 **Coverage, re-measured 2026-12-15 after Phase 23c.** `python3 verification/invariant-attribution.py --coverage` gives two figures:
 
@@ -43,7 +43,7 @@ Read that number for exactly what it measures: an invariant is "named" when a `.
 
 ## 1. In-Place Rust MIR Units (`verification/inplace_*/`)
 
-All 24 in-place Anneal units (163 live production callable functions) pass standalone Lean 4 kernel replay (`[6/6]`) with **`0 sorry`**, **`taint_reasons: []`**, and only Lean's standard propositional extensionality axiom (`[propext]`).
+All 25 in-place Anneal units (164 live production callable functions) pass standalone Lean 4 kernel replay (`[6/6]`) with **`0 sorry`**, **`taint_reasons: []`**, and only Lean's standard propositional extensionality axiom (`[propext]`).
 
 > **Reachability caveat.** A receipt proves a theorem about a captured function
 > body. It says nothing about whether production code ever *calls* that body, so
@@ -115,6 +115,7 @@ All 24 in-place Anneal units (163 live production callable functions) pass stand
 | 22 | `inplace_pnfs_security_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-gateway/src/pnfs_security_kernel.rs` (8 fns) | **`I-PN1`**, **`I-PN4`**, **`I-PN6`**, **`I-PN7`**, **`I-PN8`**, **`ADR-038`**, **`ADR-039`**: Dual-opt-in NFS plaintext gate + single-tenant cap + halved 60 s TTL (`PLAINTEXT_HALVED_LAYOUT_TTL_SECS`), **11**-opcode RFC 8881/8435 DS allowlist, `fh4` admissibility (whole-segment: `!revoked ∧ mac_matches ∧ expiry > now ∧ stripe_index = 0`; legacy per-stripe, Phase 19b: `!revoked ∧ mac_matches ∧ expiry > now`), active-node layout eligibility, full-segment MDS cache-hit coverage. `mac_matches` is an *input*: the constant-time compare itself lives at `gateway/src/pnfs.rs:213-223` and is outside the proof | `crate_verified` |
 | 23 | `inplace_native_gateway_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-proto/src/native_gateway_kernel.rs` (11 fns) | **`I-NG6c`**, **`I-NG9`**, **`I-NG11`**, **`I-NG12`**, **`I-NG14`**, **`I-NG18`**, **`I-NG19`**, **`I-NG22`**, **`I-NG24`**, **`I-NG26`**, **`I-NG28`**, **`ADR-042`**: Trusted-compute dual opt-in, unary / streaming / 64 MiB-multipart write tiering, pre-allocation stream cap, fencing token validated strictly *before* idempotency dedup (`I-NG18`), drain-quiesce lease TTL gate, `workflow_ref` write policy, single-`first`-frame stream automaton, never-reused monotonic inode plus its exhaustion guard `inode_successor_exists` (Phase 19a), `NodeBindings` drain-state table, CXI 4-gate pre-decode DoS limiter | `crate_verified` |
 | 24 | `inplace_fuse_safety_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-fuse/src/fuse_safety_kernel.rs` (9 fns) | **`I-FUSE-1`..`I-FUSE-4`**, **`I-FUSE-7`**, **`I-FUSE-8`**, **`ADR-043`**: Exactly-once `ReplySlot` finalization & `EIO` drop fallback, panic/cancel isolation & guaranteed `in_flight` slot release, `ZeroOnCancel` drop zeroization, non-blocking `EAGAIN` backpressure, watchdog recovery | `crate_verified` |
+| 25 | `inplace_reclaim_fence_kernel/` | Whole-module `crate` (`CrateTheorem`) | `crates/kiseki-chunk/src/reclaim_fence_kernel.rs` (1 fn) | **`I-C2b`**, **`ADR-051`**: Node reclaim fence (Alternative C): no physical reclaim while any retention hold is in the replicated state or the node is behind its leader | `crate_verified` |
 
 ### Claimed but not proven
 
@@ -311,6 +312,7 @@ verification/
 ├── inplace_pnfs_security_kernel/                  # Unit 22: crates/kiseki-gateway/src/pnfs_security_kernel.rs
 ├── inplace_native_gateway_kernel/                 # Unit 23: crates/kiseki-proto/src/native_gateway_kernel.rs
 ├── inplace_fuse_safety_kernel/                    # Unit 24: crates/kiseki-fuse/src/fuse_safety_kernel.rs
+├── inplace_reclaim_fence_kernel/                  # Unit 25: crates/kiseki-chunk/src/reclaim_fence_kernel.rs
 ├── protocols/                                     # Mechanized Lean 4.35.0 distributed protocol & crash proofs
 │   ├── lean-toolchain                             # Pinned leanprover/lean4:v4.35.0
 │   ├── DecoupledAckRaft.lean                      # Quorum intersection, ADR-047 durability, I-L1/I-L2/I-L3/I-L5/I-NG16
