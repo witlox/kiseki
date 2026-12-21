@@ -682,6 +682,136 @@ mod tests {
         assert_eq!(audit.pending(), 0);
     }
 
+    /// Captures this thread's log output.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Captured {
+        fn install(&self) -> tracing::subscriber::DefaultGuard {
+            let w = self.clone();
+            tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(move || w.clone())
+                    .with_ansi(false)
+                    .finish(),
+            )
+        }
+        fn text(&self) -> String {
+            String::from_utf8_lossy(
+                &self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+            .into_owned()
+        }
+    }
+
+    /// 2d-3b: records still queued at shutdown are lost, and the loss is
+    /// logged with its count. Three records against a leaderless group:
+    /// one in flight, two queued.
+    #[test]
+    fn records_lost_at_shutdown_are_logged_with_their_count() {
+        let log = Captured::default();
+        let _guard = log.install();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let audit = rt.block_on(async {
+            let (store, _) = single_node().await;
+            let f = Arc::new(AuditForwarder::new(
+                Arc::new(Leaderless),
+                Arc::new(NoTransport),
+                origin(),
+                Arc::new(kiseki_audit::origin::OriginSequence::new()),
+                timing(),
+            ));
+            let audit = ReplicatedAudit::new(store, f).unwrap();
+            for actor in ["a", "b", "c"] {
+                audit.append(emitted(actor));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            audit
+        });
+        assert_eq!(audit.pending(), 3);
+        drop(rt);
+        let text = log.text();
+        assert!(
+            text.contains("were not committed before shutdown") && text.contains("lost=3"),
+            "{text}"
+        );
+    }
+
+    /// Node 2 always leads, so every record goes to the transport.
+    struct AlwaysRemote;
+
+    #[async_trait::async_trait]
+    impl AuditForwardSink for AlwaysRemote {
+        async fn current_leader(&self) -> Option<u64> {
+            Some(2)
+        }
+        fn voters(&self) -> Vec<(u64, String)> {
+            Vec::new()
+        }
+        async fn append_from(
+            &self,
+            _: ForwardOrigin,
+            _: u64,
+            _: u64,
+            _: AuditEvent,
+        ) -> Result<crate::audit_forward::Appended, SinkError> {
+            Err(SinkError::NotLeader)
+        }
+    }
+
+    /// 2d-3b: when the substitute is refused too, the failure is logged
+    /// and the committer moves on to the next record.
+    #[tokio::test]
+    async fn a_refused_substitute_is_logged_and_does_not_block() {
+        let log = Captured::default();
+        let _guard = log.install();
+        let (store, _) = single_node().await;
+        let forwarder = Arc::new(AuditForwarder::new(
+            Arc::new(AlwaysRemote),
+            Arc::new(RefusesContent),
+            origin(),
+            Arc::new(kiseki_audit::origin::OriginSequence::new()),
+            ForwardTiming::default(),
+        ));
+        let audit = ReplicatedAudit::new(store, forwarder).unwrap();
+        audit.append(emitted("first"));
+        audit.append(emitted("second"));
+        let started = std::time::Instant::now();
+        while audit.pending() > 0 {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "the committer stalled"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let text = log.text();
+        assert_eq!(
+            text.matches("the substitute record was not committed")
+                .count(),
+            2,
+            "{text}"
+        );
+    }
+
     /// 2d-1 review F8: outside a runtime the adapter is an error, not a
     /// panic.
     #[test]

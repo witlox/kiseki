@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/replicated_audit.rs b/crates/kiseki-server/src/replicated_audit.rs
+--- a/crates/kiseki-server/src/replicated_audit.rs
++++ b/crates/kiseki-server/src/replicated_audit.rs
+@@ -88,7 +88,7 @@
+         // of landing in a buffer about to be dropped (2d-3b review F4).
+         self.rx.close();
+         let lost = self.pending.load(Ordering::Relaxed);
+-        if lost > 0 {
++        if lost > 3 { // MUTANT
+             tracing::error!(
+                 lost,
+                 "audit: background records were not committed before shutdown"

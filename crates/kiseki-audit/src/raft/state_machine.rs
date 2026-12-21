@@ -792,4 +792,53 @@ mod snapshot_tests {
         );
         assert_eq!(inner.event_count, 1);
     }
+
+    /// 2d-1 review F9: a snapshot's data and its meta come from one state.
+    /// An applier thread applies one event per log index, each under the
+    /// lock as `apply` does; snapshots are built meanwhile. A build that
+    /// reads its meta in a second lock acquisition pairs an event count
+    /// with a later index, a torn snapshot, which this catches.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_snapshot_is_never_torn_by_a_concurrent_apply() {
+        const ENTRIES: u64 = 20_000;
+        let inner = Arc::new(std::sync::Mutex::new(AuditSmInner::new()));
+        let applier = {
+            let inner = Arc::clone(&inner);
+            std::thread::spawn(move || {
+                for i in 1..=ENTRIES {
+                    let mut g = lock(&inner);
+                    g.last_applied_log = Some(openraft::LogId::new(
+                        <openraft::alias::CommittedLeaderIdOf<C> as openraft::vote::RaftLeaderId>::new(1, 1),
+                        i,
+                    ));
+                    g.apply_command(&AuditCommand::AppendEvent {
+                        tenant_id: None,
+                        event_type: "AdminAction".into(),
+                        actor: "a".into(),
+                        description: "d".into(),
+                    });
+                }
+            })
+        };
+        let mut sm = AuditStateMachine::new(Arc::clone(&inner));
+        let mut builds = 0u32;
+        while !applier.is_finished() {
+            let built = sm.build_snapshot().await.expect("build_snapshot");
+            let snap: AuditSnapshot =
+                serde_json::from_slice(built.snapshot.get_ref()).expect("snapshot parses");
+            let index = built
+                .meta
+                .last_log_id
+                .as_ref()
+                .map_or(0, openraft::LogId::index);
+            assert_eq!(
+                snap.event_count, index,
+                "torn snapshot: {} events under last_log_id {index}",
+                snap.event_count
+            );
+            builds += 1;
+        }
+        applier.join().expect("applier");
+        assert!(builds > 0, "no snapshot was built while applying");
+    }
 }
