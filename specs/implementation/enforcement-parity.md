@@ -12985,3 +12985,58 @@ check passed.
     `verification/` mentions a midpoint (`grep -rli midpoint`, empty).
     The comment is corrected in slice A.
   - Owed: an `error-taxonomy.md` row for a refused split (Permanent).
+- **D41 slice A built (2026-12-21, branch `parity/d41-split-payload`, PR
+  #499 rescoped):** the architect verdict above.
+  - **`ControlState`:**
+    - `owner_of` (mapped, unmapped, unknown or ambiguous, counted across
+      every map);
+    - an `unmapped_shards` registry, in the snapshot with
+      `#[serde(default)]`;
+    - an implicit bootstrap root, `BOOTSTRAP_SHARD`, shared with
+      `runtime.rs`;
+    - `apply_split`, with the verdict's five checks in order, refusing
+      with a new `ControlResponse::SplitRejected`;
+    - `apply_outcome` returns `(response, dispatch)`. The apply loop
+      dispatches the hook (and gateway hydration) only when `dispatch`
+      is true, so a rejected, duplicate or `PolicyRejected` command fires
+      nothing.
+  - **Callers:**
+    - `refused_by_control_plane` turns `SplitRejected` or
+      `PolicyRejected` into FAILED_PRECONDITION, in
+      `SubmitControlCommand` and on `submit_control`'s local path;
+    - `forward_error_is_transient` stops `submit_control` retrying
+      definitive refusals;
+    - `split_shard` names the owner through `split_owner`. It refuses a
+      namespace-mapped source until slice B, and returns before it
+      initializes a group or splits the log on any refusal.
+  - **#499's handler pre-check is removed.** Its five mutant patches
+    targeted that code and are deleted.
+  - **Comment fixed:** `compute_midpoint` is no longer called
+    "Anneal-verified".
+  - **Tests:**
+    - 9 in `state_machine.rs` `split_rule_tests`: 7 red against the
+      legacy apply. The other 2, a valid mapped split and snapshot
+      decode, pass under both.
+    - `a_rejected_split_fires_no_apply_hook`: the real apply loop, a
+      live store and a recording hook.
+    - `split_shard_refuses_a_namespace_mapped_shard_for_now`.
+    - `split_shard_stops_when_the_control_plane_refuses` (F3 end to end:
+      the log store is untouched).
+    - `only_transport_failures_of_a_forward_are_retried`.
+    - The handler test now expects FAILED_PRECONDITION from apply.
+    - The two older `record_split` tests now use the real midpoint.
+  - **Mutants, all killed:**
+    - `D41a-dispatch-on-rejection`, `-namespace-unchecked`,
+      `-any-midpoint`, `-duplicate-dispatches`, `-owner-first-match`;
+    - `-retry-refusals`, `-local-refusal-ignored`,
+      `-mapped-split-allowed`, `-members-unchecked`, `-retiring-split`.
+    - `I-L15.patch` was regenerated against the new call site; the
+      `@lemma:I-L15` scenario still kills it.
+  - **BDD:** every scenario named "plit", 20 of 20 (all split the
+    bootstrap lineage).
+  - **Replay change, recorded:** old `RecordSplit` entries naming
+    `OrgId(1)` are now rejected on replay, so dev clusters with old logs
+    must be wiped.
+  - **Next, slice B:** hydrate `RecordSplit` into
+    `NamespaceShardMapStore`, lift the mapped-shard refusal, and add a
+    tenant-namespace split BDD. Owed: an `error-taxonomy.md` row.

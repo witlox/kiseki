@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -320,7 +320,7 @@
+                 ))
+             }
+         };
+-        if namespace_id != named {
++        if false && namespace_id != named { // MUTANT
+             return refuse(format!(
+                 "source shard {:?} belongs to {named:?}, not {namespace_id:?}",
+                 source_shard_id.0

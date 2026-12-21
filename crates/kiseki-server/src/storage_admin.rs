@@ -1552,8 +1552,9 @@ impl StorageAdminService for StorageAdminGrpc {
                     Status::internal(format!("split: read source: {e}"))
                 }
             })?;
-            // I-L6 split point via the Anneal-verified full-width
-            // `(start + end) / 2`. The per-byte form this replaces
+            // I-L6 split point via the full-width `(start + end) / 2`
+            // (tested in `auto_split.rs`; no Lean or Anneal unit covers it,
+            // though this comment claimed one until 2026-12-21). The per-byte form this replaces
             // (`start[i]/2 + end[i]/2`) drops the carry between bytes, and
             // the error compounds as ranges narrow: three successive
             // lower-half splits from a default 64-shard topology put the
@@ -1601,8 +1602,32 @@ impl StorageAdminService for StorageAdminGrpc {
                 // 1. Replicate the topology mutation. Apply hook on
                 //    every node registers the new shard's per-shard
                 //    Raft group with its multiplexed listener.
+                // The source's owner, by the same function apply checks
+                // (D41 architect verdict). Splits of namespace-mapped shards
+                // wait on gateway hydration of `RecordSplit` (slice B):
+                // until then the gateway would never learn of the new shard.
+                let owner = match self.cluster_control.as_ref() {
+                    Some(ctrl) => ctrl.state().split_owner(shard).await,
+                    None => crate::cluster_control::state_machine::ShardOwner::Unknown,
+                };
+                let namespace_id = match owner {
+                    crate::cluster_control::state_machine::ShardOwner::Unmapped => String::new(),
+                    crate::cluster_control::state_machine::ShardOwner::Mapped(ns) => {
+                        return Err(Status::failed_precondition(format!(
+                            "SplitShard: shard {} belongs to namespace {ns}; splits of \
+                             namespace-mapped shards wait on gateway map hydration",
+                            shard.0
+                        )))
+                    }
+                    other => {
+                        return Err(Status::failed_precondition(format!(
+                            "SplitShard: shard {} cannot be split: {other:?} in the control plane",
+                            shard.0
+                        )))
+                    }
+                };
                 let cmd = crate::cluster_control::ControlCommand::RecordSplit {
-                    namespace_id: self.bootstrap_namespace.clone(),
+                    namespace_id,
                     source_shard_id: shard,
                     new_shard_id: new_shard,
                     midpoint,
@@ -1624,7 +1649,16 @@ impl StorageAdminService for StorageAdminGrpc {
                         )
                     }),
                 };
-                self.submit_control(cmd, "split").await?;
+                let response = self.submit_control(cmd, "split").await?;
+                if let Some(r) = response {
+                    if r != (crate::cluster_control::ControlResponse::SplitRecorded {
+                        new_shard_id: new_shard,
+                    }) {
+                        return Err(Status::internal(format!(
+                            "SplitShard: the control plane answered {r}"
+                        )));
+                    }
+                }
 
                 // 2. Initialize membership on the new shard's Raft
                 //    group (this node is the new leader). Retry
@@ -1913,26 +1947,6 @@ impl StorageAdminService for StorageAdminGrpc {
             let ctrl = self.cluster_control.as_ref().ok_or_else(|| {
                 Status::failed_precondition("SubmitControlCommand: no control plane on this node")
             })?;
-            if let crate::cluster_control::ControlCommand::RecordSplit {
-                namespace_id,
-                source_shard_id,
-                new_shard_id,
-                midpoint,
-                new_leader,
-                new_members,
-            } = &cmd
-            {
-                let map = ctrl.state().namespace(namespace_id).await;
-                split_payload_admitted(
-                    map.as_ref(),
-                    *source_shard_id,
-                    *new_shard_id,
-                    midpoint,
-                    *new_leader,
-                    new_members,
-                )
-                .map_err(|why| Status::permission_denied(format!("SubmitControlCommand: {why}")))?;
-            }
             if ctrl.raft().current_leader().await != Some(self.self_node_id) {
                 return Err(Status::unavailable(
                     "SubmitControlCommand: this node is not the control-plane leader",
@@ -1941,11 +1955,12 @@ impl StorageAdminService for StorageAdminGrpc {
             let submitted = if req.get_ref().wait_for_voters {
                 ctrl.submit_and_wait_for_voters(cmd, CONTROL_VOTER_WAIT)
                     .await
-                    .map(|_| ())
             } else {
-                ctrl.submit(cmd).await.map(|_| ())
+                ctrl.submit(cmd).await
             };
-            submitted.map_err(|e| Status::unavailable(format!("SubmitControlCommand: {e}")))?;
+            let response =
+                submitted.map_err(|e| Status::unavailable(format!("SubmitControlCommand: {e}")))?;
+            refused_by_control_plane("SubmitControlCommand", &response)?;
             Ok(Response::new(pb::SubmitControlCommandResponse {}))
         })
         .await
@@ -2291,7 +2306,7 @@ impl StorageAdminGrpc {
         &self,
         cmd: crate::cluster_control::ControlCommand,
         op: &'static str,
-    ) -> Result<(), Status> {
+    ) -> Result<Option<crate::cluster_control::ControlResponse>, Status> {
         let ctrl = self.cluster_control.as_ref().ok_or_else(|| {
             Status::failed_precondition(format!("{op}: no control plane on this node"))
         })?;
@@ -2303,7 +2318,11 @@ impl StorageAdminGrpc {
             match ctrl.raft().current_leader().await {
                 Some(leader) if leader == self.self_node_id => match ctrl.submit(cmd.clone()).await
                 {
-                    Ok(_) => return Ok(()),
+                    Ok(response) => {
+                        // A refusal from apply is deterministic: never retried.
+                        refused_by_control_plane(op, &response)?;
+                        return Ok(Some(response));
+                    }
                     Err(e) => last = e.to_string(),
                 },
                 Some(leader) => match self.admin_addr_of(leader) {
@@ -2315,7 +2334,15 @@ impl StorageAdminGrpc {
                             })
                             .await
                         {
-                            Ok(_) => return Ok(()),
+                            Ok(_) => return Ok(None),
+                            // A definitive refusal keeps its code and is not
+                            // retried; only transient failures are.
+                            Err(s) if !forward_error_is_transient(s.code()) => {
+                                return Err(Status::new(
+                                    s.code(),
+                                    format!("{op}: node-{leader}: {}", s.message()),
+                                ))
+                            }
                             Err(s) => last = format!("node-{leader}: {}", s.message()),
                         },
                         Err(s) => last = s.message().to_owned(),
@@ -2478,45 +2505,31 @@ fn peer_leaf<T>(req: &Request<T>) -> Option<Vec<u8>> {
         .and_then(|certs| certs.first().map(|c| c.as_ref().to_vec()))
 }
 
-/// Whether a forwarded `RecordSplit` describes a split the leader's own map
-/// allows (D41 review residual, ADR-025 amendment, architect default). A
-/// bound voter could otherwise move any shard's boundary: apply sets the
-/// source's `range_end` to the midpoint unchecked.
-///
-/// - The midpoint must lie strictly inside the source shard's range.
-/// - A non-empty member list must include the new leader (empty means
-///   every node).
-/// - Admitted unchanged, because apply makes them no-ops: an unknown
-///   namespace or source shard, and a new shard id already in the map (a
-///   retried forward whose first attempt committed).
-fn split_payload_admitted(
-    map: Option<&crate::cluster_control::state_machine::NamespaceShardMapSnapshot>,
-    source_shard_id: ShardId,
-    new_shard_id: ShardId,
-    midpoint: &[u8; 32],
-    new_leader: kiseki_common::ids::NodeId,
-    new_members: &[kiseki_common::ids::NodeId],
-) -> Result<(), String> {
-    let Some(map) = map else { return Ok(()) };
-    if map.shards.iter().any(|s| s.shard_id == new_shard_id) {
-        return Ok(());
+/// Whether a forwarded control command's failure may be retried. Only
+/// transport-level failures are; a refusal keeps its code and returns at
+/// once (D41 architect verdict: `submit_control` used to retry
+/// `PERMISSION_DENIED` for 15 s and answer `UNAVAILABLE`).
+const fn forward_error_is_transient(code: tonic::Code) -> bool {
+    matches!(
+        code,
+        tonic::Code::Unavailable | tonic::Code::Unknown | tonic::Code::DeadlineExceeded
+    )
+}
+
+/// A deterministic refusal from control-plane apply, as
+/// `FAILED_PRECONDITION` (D41 architect verdict). Every other response
+/// passes.
+fn refused_by_control_plane(
+    op: &str,
+    response: &crate::cluster_control::ControlResponse,
+) -> Result<(), Status> {
+    use crate::cluster_control::ControlResponse as R;
+    match response {
+        R::SplitRejected { reason } | R::PolicyRejected { reason } => Err(
+            Status::failed_precondition(format!("{op}: refused by the control plane: {reason}")),
+        ),
+        _ => Ok(()),
     }
-    let Some(source) = map.shards.iter().find(|s| s.shard_id == source_shard_id) else {
-        return Ok(());
-    };
-    if !(source.range_start < *midpoint && *midpoint < source.range_end) {
-        return Err(format!(
-            "the midpoint lies outside shard {}'s range",
-            source_shard_id.0
-        ));
-    }
-    if !new_members.is_empty() && !new_members.contains(&new_leader) {
-        return Err(format!(
-            "the new shard's members omit its leader, node {}",
-            new_leader.0
-        ));
-    }
-    Ok(())
 }
 
 /// Who may propose `cmd` through `SubmitControlCommand` (D41, owner
@@ -5332,70 +5345,9 @@ mod tests {
         assert_eq!(r.expect_err("err").code(), Code::InvalidArgument);
     }
 
-    /// The leader checks a forwarded split against its own map.
-    #[test]
-    fn a_forwarded_split_must_fit_the_leaders_map() {
-        use crate::cluster_control::state_machine::{NamespaceShardMapSnapshot, ShardSnapshot};
-        use kiseki_common::ids::{NodeId, OrgId};
-        let sid = |n| ShardId(uuid::Uuid::from_u128(n));
-        let mut lo = [0u8; 32];
-        lo[0] = 0x10;
-        let mut hi = [0u8; 32];
-        hi[0] = 0x80;
-        let mut mid = [0u8; 32];
-        mid[0] = 0x40;
-        let map = NamespaceShardMapSnapshot {
-            namespace_id: "ns".into(),
-            tenant_id: OrgId(uuid::Uuid::nil()),
-            version: 1,
-            fidelity: crate::cluster_control::commands::NamespaceFidelity::default(),
-            shards: vec![ShardSnapshot {
-                shard_id: sid(1),
-                range_start: lo,
-                range_end: hi,
-                leader_node: NodeId(2),
-                members: vec![NodeId(1), NodeId(2), NodeId(3)],
-                is_retiring: false,
-            }],
-        };
-        let check =
-            |m: Option<&NamespaceShardMapSnapshot>, new, mp: [u8; 32], members: &[NodeId]| {
-                split_payload_admitted(m, sid(1), sid(new), &mp, NodeId(2), members)
-            };
-        let both = [NodeId(2), NodeId(3)];
-        assert!(check(Some(&map), 2, mid, &both).is_ok(), "a real split");
-        assert!(
-            check(Some(&map), 2, mid, &[]).is_ok(),
-            "empty members: every node"
-        );
-        for bad in [lo, hi, [0u8; 32], [0xff; 32]] {
-            assert!(
-                check(Some(&map), 2, bad, &both).is_err(),
-                "midpoint {:x}",
-                bad[0]
-            );
-        }
-        assert!(
-            check(Some(&map), 2, mid, &[NodeId(1), NodeId(3)]).is_err(),
-            "members without the new leader"
-        );
-        // No-ops at apply stay admitted.
-        assert!(
-            check(None, 2, [0xff; 32], &both).is_ok(),
-            "unknown namespace"
-        );
-        assert!(
-            check(Some(&map), 1, [0xff; 32], &both).is_ok(),
-            "retried: new shard exists"
-        );
-        let other =
-            split_payload_admitted(Some(&map), sid(9), sid(2), &[0xff; 32], NodeId(2), &both);
-        assert!(other.is_ok(), "unknown source");
-    }
-
-    /// The split check at the handler, against a live single-node control
-    /// plane: a midpoint outside the source range is refused and the map is
-    /// unchanged; a midpoint inside it commits.
+    /// The split rule through the handler, against a live single-node
+    /// control plane: apply refuses a wrong midpoint (`FAILED_PRECONDITION`,
+    /// the map unchanged) and commits the source's midpoint.
     #[tokio::test]
     async fn submit_control_command_refuses_a_split_outside_the_source_range() {
         use crate::cluster_control::{ControlCommand as C, OpenRaftControlStore};
@@ -5419,7 +5371,8 @@ mod tests {
             .await
             .expect("control store"),
         );
-        let source = ShardId(uuid::Uuid::from_u128(1));
+        // Not 1: that is the bootstrap shard, which no map holds.
+        let source = ShardId(uuid::Uuid::from_u128(5));
         let mut lo = [0u8; 32];
         lo[0] = 0x10;
         let mut hi = [0u8; 32];
@@ -5459,18 +5412,189 @@ mod tests {
             .submit_control_command(Request::new(split([0xff; 32])))
             .await
             .expect_err("outside the range");
-        assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
         let shards = |ctrl: &OpenRaftControlStore| {
             let ctrl = ctrl.state();
             async move { ctrl.namespace("ns").await.unwrap().shards.len() }
         };
         assert_eq!(shards(&ctrl).await, 1, "a refused split leaves the map");
-        let mut mid = [0u8; 32];
-        mid[0] = 0x40;
+        let mid = kiseki_log::auto_split::compute_midpoint(&lo, &hi).unwrap();
         grpc.submit_control_command(Request::new(split(mid)))
             .await
             .expect("inside the range");
         assert_eq!(shards(&ctrl).await, 2);
+    }
+
+    /// Slice A: a shard in a namespace map is not split until the gateway
+    /// learns of splits (slice B). Refused before the control plane or the
+    /// log store is touched.
+    #[tokio::test]
+    async fn split_shard_refuses_a_namespace_mapped_shard_for_now() {
+        use crate::cluster_control::{ControlCommand as C, OpenRaftControlStore};
+        use kiseki_common::ids::{NodeId, OrgId};
+        use kiseki_log::{shard::ShardConfig, MemShardStore};
+        let log: Arc<dyn LogOps + Send + Sync> = Arc::new(MemShardStore::new());
+        let shard = ShardId(uuid::Uuid::from_u128(42));
+        log.create_shard(
+            shard,
+            OrgId(uuid::Uuid::nil()),
+            NodeId(0),
+            ShardConfig::default(),
+        );
+        let before = log.shard_health(shard).await.unwrap();
+        let listener = kiseki_raft::tcp_transport::RaftRpcListener::new("127.0.0.1:0".into(), None);
+        let registry = listener.registry();
+        let mut peers = std::collections::BTreeMap::new();
+        peers.insert(1, "127.0.0.1:1".to_owned());
+        let ctrl = Arc::new(
+            OpenRaftControlStore::new(
+                1,
+                &peers,
+                None,
+                &registry,
+                Arc::new(crate::cluster_control::NoopApplyHook),
+                true,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("control store"),
+        );
+        ctrl.submit(C::CreateNamespace {
+            namespace_id: "tenant-ns".into(),
+            tenant_id: OrgId(uuid::Uuid::nil()),
+            shards: vec![crate::cluster_control::commands::ShardRecord {
+                shard_id: shard,
+                range_start: before.range_start,
+                range_end: before.range_end,
+                leader_node: NodeId(1),
+                members: vec![],
+            }],
+            fidelity: crate::cluster_control::commands::NamespaceFidelity::default(),
+        })
+        .await
+        .expect("namespace");
+        let grpc = StorageAdminGrpc {
+            self_node_id: 1,
+            cluster_control: Some(Arc::clone(&ctrl)),
+            ..StorageAdminGrpc::for_tests().with_log_store(Arc::clone(&log))
+        };
+        let err = grpc
+            .split_shard(Request::new(pb::SplitShardRequest {
+                shard_id: shard.0.to_string(),
+                pivot_key: String::new(),
+            }))
+            .await
+            .expect_err("mapped shard");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+        assert_eq!(
+            log.shard_health(shard).await.unwrap().range_end,
+            before.range_end
+        );
+        assert_eq!(
+            ctrl.state()
+                .namespace("tenant-ns")
+                .await
+                .unwrap()
+                .shards
+                .len(),
+            1,
+            "nothing proposed"
+        );
+    }
+
+    /// F3 at the handler: the control plane holds a committed split of the
+    /// bootstrap shard that the log store never carried out (half-failed,
+    /// #338). A retry recomputes the old midpoint; apply refuses it on the
+    /// local path, and the log store is not touched.
+    #[tokio::test]
+    async fn split_shard_stops_when_the_control_plane_refuses() {
+        use crate::cluster_control::state_machine::BOOTSTRAP_SHARD;
+        use crate::cluster_control::{ControlCommand as C, OpenRaftControlStore};
+        use kiseki_common::ids::{NodeId, OrgId};
+        use kiseki_log::{shard::ShardConfig, MemShardStore};
+        let log: Arc<dyn LogOps + Send + Sync> = Arc::new(MemShardStore::new());
+        log.create_shard(
+            BOOTSTRAP_SHARD,
+            OrgId(uuid::Uuid::nil()),
+            NodeId(0),
+            ShardConfig::default(),
+        );
+        let before = log.shard_health(BOOTSTRAP_SHARD).await.unwrap();
+        let listener = kiseki_raft::tcp_transport::RaftRpcListener::new("127.0.0.1:0".into(), None);
+        let registry = listener.registry();
+        let mut peers = std::collections::BTreeMap::new();
+        peers.insert(1, "127.0.0.1:1".to_owned());
+        let ctrl = Arc::new(
+            OpenRaftControlStore::new(
+                1,
+                &peers,
+                None,
+                &registry,
+                Arc::new(crate::cluster_control::NoopApplyHook),
+                true,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("control store"),
+        );
+        let mid = kiseki_log::auto_split::compute_midpoint(&before.range_start, &before.range_end)
+            .unwrap();
+        let r = ctrl
+            .submit(C::RecordSplit {
+                namespace_id: String::new(),
+                source_shard_id: BOOTSTRAP_SHARD,
+                new_shard_id: ShardId(uuid::Uuid::from_u128(77)),
+                midpoint: mid,
+                new_leader: NodeId(1),
+                new_members: vec![],
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                r,
+                crate::cluster_control::ControlResponse::SplitRecorded { .. }
+            ),
+            "{r}"
+        );
+        let grpc = StorageAdminGrpc {
+            self_node_id: 1,
+            cluster_control: Some(Arc::clone(&ctrl)),
+            ..StorageAdminGrpc::for_tests().with_log_store(Arc::clone(&log))
+        };
+        let err = grpc
+            .split_shard(Request::new(pb::SplitShardRequest {
+                shard_id: BOOTSTRAP_SHARD.0.to_string(),
+                pivot_key: String::new(),
+            }))
+            .await
+            .expect_err("the control plane refuses");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+        assert_eq!(
+            log.shard_health(BOOTSTRAP_SHARD).await.unwrap().range_end,
+            before.range_end,
+            "the log store is not split"
+        );
+    }
+
+    #[test]
+    fn only_transport_failures_of_a_forward_are_retried() {
+        use tonic::Code as K;
+        for code in [K::Unavailable, K::Unknown, K::DeadlineExceeded] {
+            assert!(forward_error_is_transient(code), "{code:?}");
+        }
+        for code in [
+            K::FailedPrecondition,
+            K::PermissionDenied,
+            K::InvalidArgument,
+            K::NotFound,
+        ] {
+            assert!(!forward_error_is_transient(code), "{code:?}");
+        }
     }
 
     /// D41: the admission rule for a forwarded control command.

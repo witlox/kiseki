@@ -1,0 +1,11 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -1612,6 +1612,7 @@
+                 };
+                 let namespace_id = match owner {
+                     crate::cluster_control::state_machine::ShardOwner::Unmapped => String::new(),
++                    crate::cluster_control::state_machine::ShardOwner::Mapped(ns) if true => ns, // MUTANT
+                     crate::cluster_control::state_machine::ShardOwner::Mapped(ns) => {
+                         return Err(Status::failed_precondition(format!(
+                             "SplitShard: shard {} belongs to namespace {ns}; splits of \

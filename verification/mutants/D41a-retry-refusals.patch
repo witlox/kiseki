@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2512,7 +2512,7 @@
+ const fn forward_error_is_transient(code: tonic::Code) -> bool {
+     matches!(
+         code,
+-        tonic::Code::Unavailable | tonic::Code::Unknown | tonic::Code::DeadlineExceeded
++        _ // MUTANT: every failure retried
+     )
+ }
+ 

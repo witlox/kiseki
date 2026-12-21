@@ -45,6 +45,13 @@ pub enum ControlResponse {
         /// Why the apply was rejected.
         reason: String,
     },
+    /// `RecordSplit` was refused deterministically on every replica
+    /// (D41 architect verdict, 2026-12-21). State is unchanged and no apply
+    /// hook fires.
+    SplitRejected {
+        /// Why the split was refused.
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for ControlResponse {
@@ -58,6 +65,7 @@ impl std::fmt::Display for ControlResponse {
                 write!(f, "SplitRecorded(new={:?})", new_shard_id.0)
             }
             Self::PolicyRejected { reason } => write!(f, "PolicyRejected({reason})"),
+            Self::SplitRejected { reason } => write!(f, "SplitRejected({reason})"),
         }
     }
 }
