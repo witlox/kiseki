@@ -12244,3 +12244,43 @@ check passed.
     - It is the second load-sensitive `kiseki-log` test this week, after
       `committer_spawn_incorporates_intent_into_the_log` (2d-3c). Both are
       owed a look.
+- **Owed audit tests closed, 2026-12-21 (branch `parity/audit-window-prune`):**
+  - **Lemma:** I-A1. Tests only, no production code moved, so
+    `make verify-lean` was not run.
+  - **2d-1 review F9, torn snapshot:**
+    `a_snapshot_is_never_torn_by_a_concurrent_apply` builds snapshots
+    while another thread applies one event per index. Every snapshot's
+    event count must equal its `last_log_id` index.
+    - `2d1-F9-meta-after-serialize` reads the meta in a second lock after
+      serializing. It is killed in 6 of 6 runs.
+    - **Survives, recorded:** the meta read in a second lock acquisition
+      straight after the first. The window between the two is
+      nanoseconds, and the builder re-takes the lock before the applier is
+      scheduled. 6 of 6 runs passed. A black-box test cannot catch it;
+      only the single guard in `build_snapshot`, and review, do.
+  - **2d-3b untested log branches, now tested:**
+    - `records_lost_at_shutdown_are_logged_with_their_count`: three records
+      against a leaderless group, then the runtime is dropped; asserts
+      `lost=3`.
+    - `a_refused_substitute_is_logged_and_does_not_block`: a leader that
+      refuses every forward, so both records and both substitutes are
+      refused. Asserts two "substitute record was not committed" lines,
+      and that the committer drains.
+    - Mutants `2d3b-shutdown-loss-logged` and
+      `2d3b-substitute-failure-logged` are killed.
+  - **S3c review F4, windows never pruned, re-assessed and not built:**
+    - **Departed origins can no longer accumulate.** Membership is fixed
+      at first boot. A restart that changes ids or addresses is refused in
+      production (#488). In production one voter binds one fabric id, so
+      at most |voters| origins exist. In dev and test it is at most two
+      per voter (host and host:port, 2d-3c).
+    - **Still open: size per live voter.** Up to `MAX_INCARNATIONS`
+      (4) × `ORIGIN_WINDOW` (32 768) sequence numbers, roughly 1.8 MB of
+      snapshot JSON when every window is full. At 100 voters that is about
+      180 MB per snapshot.
+    - **Option, not taken:** keep fewer incarnation windows. A dead
+      incarnation cannot retry, so its window guards only a duplicate it
+      sent before it died.
+    - That trade (window size against duplicate safety) changes I-A1's
+      idempotency margin. It goes to an architect decision; recorded, no
+      D-number yet.

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/replicated_audit.rs b/crates/kiseki-server/src/replicated_audit.rs
+--- a/crates/kiseki-server/src/replicated_audit.rs
++++ b/crates/kiseki-server/src/replicated_audit.rs
+@@ -133,7 +133,7 @@
+         .commit_until_committed(&substitute_for(event, what, &why))
+         .await
+     {
+-        tracing::error!(error = ?e, "audit: the substitute record was not committed");
++        let _ = e; // MUTANT: silent
+     }
+ }
+ 
