@@ -1487,6 +1487,71 @@ async fn given_workflow_declared_via_grpc(w: &mut KisekiWorld, _name: String) {
     );
 }
 
+/// A server whose admin endpoints answer without a token, so the audit
+/// log can be read back (the development knob the cluster harness sets).
+#[given("a running kiseki-server whose admin API needs no token")]
+async fn given_server_admin_open(w: &mut KisekiWorld) {
+    w.server = Some(
+        crate::steps::harness::ServerHarness::start_with_env(&[(
+            "KISEKI_ADMIN_AUTH_DISABLED",
+            "true",
+        )])
+        .await
+        .expect("start kiseki-server with admin auth disabled"),
+    );
+}
+
+/// I-WA8: the running server's audit log holds the declare's record,
+/// read back through the admin audit query.
+#[then("the server's audit log records that workflow's declaration (I-WA8)")]
+async fn then_declare_audited(w: &mut KisekiWorld) {
+    let declared = w
+        .server()
+        .response_state
+        .get("workflow_ref_uuid")
+        .cloned()
+        .expect("Given step must set workflow_ref_uuid");
+    let want = format!(
+        "declare-workflow: workflow={}",
+        uuid::Uuid::parse_str(&declared).expect("uuid").simple()
+    );
+    let url = format!(
+        "http://127.0.0.1:{}/admin/audit/query?local_only=true&limit=500",
+        w.server().ports.metrics
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let body: serde_json::Value = w
+            .server()
+            .http
+            .get(&url)
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("GET {url}: {e}"))
+            .json()
+            .await
+            .expect("audit query json");
+        let found = body
+            .get("events")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|evs| {
+                evs.iter().any(|e| {
+                    e.get("description")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|d| d.starts_with(&want))
+                })
+            });
+        if found {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "I-WA8: no audit record {want:?}; audit query answered {body}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
 #[when("a S3 PUT arrives with the workflow_ref header set to the declared workflow")]
 async fn when_s3_put_with_declared_workflow_ref(w: &mut KisekiWorld) {
     let baseline = workflow_ref_counter(w, "valid").await;

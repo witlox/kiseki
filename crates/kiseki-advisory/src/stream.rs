@@ -15,7 +15,6 @@
 //! ```json
 //! {"type":"access_pattern","pattern":"sequential","file_id":42}
 //! {"type":"prefetch","file_id":1,"offset":0,"length":4096}
-//! {"type":"phase_advance","workflow_id":"...","phase":"training"}
 //! {"type":"profile","profile":"ai_training"}
 //! {"type":"heartbeat"}
 //! ```
@@ -167,6 +166,19 @@ fn process_hint_json(
     // Heartbeats are always accepted, no budget check.
     if hint_type == "heartbeat" {
         return (true, None);
+    }
+
+    // I-WA8: lifecycle operations are recorded in the audit log, which
+    // only the gRPC service does. The stream carries hints, so it refuses
+    // them rather than acknowledge an advance that never happened.
+    if matches!(
+        hint_type,
+        "phase_advance" | "declare_workflow" | "end_workflow"
+    ) {
+        return (
+            false,
+            Some("lifecycle_not_on_stream: use the advisory gRPC service".to_owned()),
+        );
     }
 
     // Budget check.
@@ -372,5 +384,22 @@ mod tests {
                 assert_eq!(ack["accepted"], false);
             }
         }
+    }
+
+    /// Review of the I-WA8 build (Medium-4): the stream does not take
+    /// lifecycle operations, which only the audited gRPC service performs.
+    #[test]
+    fn a_lifecycle_message_on_the_stream_is_refused() {
+        let budget = Arc::new(Mutex::new(BudgetEnforcer::new(BudgetConfig {
+            hints_per_sec: 100,
+            max_concurrent_workflows: 4,
+            max_phases_per_workflow: 4,
+        })));
+        let (accepted, reason) = process_hint_json(
+            r#"{"type":"phase_advance","workflow_id":"w","phase":"p"}"#,
+            &budget,
+        );
+        assert!(!accepted);
+        assert!(reason.is_some_and(|r| r.starts_with("lifecycle_not_on_stream")));
     }
 }

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-advisory/src/stream.rs b/crates/kiseki-advisory/src/stream.rs
+--- a/crates/kiseki-advisory/src/stream.rs
++++ b/crates/kiseki-advisory/src/stream.rs
+@@ -173,7 +173,7 @@
+     // them rather than acknowledge an advance that never happened.
+     if matches!(
+         hint_type,
+-        "phase_advance" | "declare_workflow" | "end_workflow"
++        "__never__" // MUTANT: the stream acks lifecycle messages
+     ) {
+         return (
+             false,

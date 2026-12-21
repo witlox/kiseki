@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+index 3e895dd1..15502a70 100644
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -1787,7 +1787,7 @@ pub async fn run_main(
+     let audit_for_ui: Arc<dyn kiseki_audit::AuditOps + Send + Sync> = audit_replicated;
+     // I-WA8: the advisory runtime records lifecycle events in this log,
+     // and refuses them until it is set.
+-    let _ = advisory_audit.set(Arc::clone(&audit_for_ui));
++    let _ = (&advisory_audit, &audit_for_ui); // MUTANT: the advisory service never gets the audit log
+     tracing::info!(
+         events = audit_for_ui.total_events(),
+         "audit log: replicated (D29a)",

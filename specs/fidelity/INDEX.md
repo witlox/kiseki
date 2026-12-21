@@ -27,7 +27,7 @@
 > | Lean protocol modules | **10** + an `AllProtocols` aggregator. 4 were retired 2026-12-15, and all 10 are bridged to the theorem, most conditionally | `verification/protocols/`; verdicts in `enforcement-parity.md` Phases 23b and 23c |
 > | Mechanized theorem | `kiseki_safety`: T∧O∧D∧R∧I∧N∧A and `π_adm` **derived from 45 lemmas**, satisfiable and non-vacuous. (N) is symbolic, with computational soundness assumed. (P) is stated and **not proved** (2026-12-15) | `verification/theorem/` (29 modules incl. 11 bridge); `specs/theorem.md` §8 |
 > | Kernel coverage | **136 / 155** referenced from production — 19 orphaned, 19 allowlisted, **9 wrapper-only, 29 test-only** (2026-12-20, after the gate stopped counting a `use` as a caller, then `shard_code_accepts_writes` gained a caller) | `make kernel-coverage` |
-> | Safety lemma obligations | **11** ENFORCED, **16** WIRED, **18** UNBUILT of 45 (2026-12-21: I-T3 → WIRED (#503), I-C2b → ENFORCED, I-L3 → ENFORCED; before, 9/17/19, flat since 2026-12-20) | `make lemma-obligations` |
+> | Safety lemma obligations | **11** ENFORCED, **17** WIRED, **17** UNBUILT of 45 (2026-12-21: I-T3 → WIRED (#503), I-WA8 → WIRED, I-C2b → ENFORCED, I-L3 → ENFORCED; before, 9/17/19, flat since 2026-12-20) | `make lemma-obligations` |
 >
 > **The formal-verification lane is the project's correctness mechanism, and
 > its design does not let a proof claim be asserted** — `make verify-lean`

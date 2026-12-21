@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-advisory/src/grpc.rs b/crates/kiseki-advisory/src/grpc.rs
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -518,7 +518,7 @@
+             kiseki_audit::AuditEventType::AdvisoryWorkflow,
+             description,
+         )
+-        .await?;
++        .await.ok(); // MUTANT: a failed record does not stop the advance
+ 
+         let mut table = self.table.lock().lock_or_warn("grpc.table");
+         let entry = table
