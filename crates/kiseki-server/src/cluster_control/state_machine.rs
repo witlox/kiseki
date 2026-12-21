@@ -157,6 +157,12 @@ pub struct ControlSnapshot {
     pub unmapped_shards: std::collections::BTreeMap<uuid::Uuid, ShardSnapshot>,
 }
 
+/// Whether namespace-mapped shards may be split. Off until the gateway's
+/// `NamespaceShardMapStore` hydrates `RecordSplit` (D41 slice B): a split
+/// it never learns of would leave nodes routing on different maps (review
+/// F5, 2026-12-21).
+pub const MAPPED_SPLITS_WIRED: bool = false;
+
 /// The bootstrap shard: the root of the map-less lineage. Until its first
 /// split it is implicit, with the full key range.
 pub const BOOTSTRAP_SHARD: ShardId = ShardId(uuid::Uuid::from_u128(1));
@@ -216,6 +222,11 @@ pub(crate) struct StateMachineInner {
         std::collections::BTreeMap<String, super::commands::RetentionHoldRecord>,
     pub(crate) cluster_profile: Option<String>,
     pub(crate) unmapped_shards: std::collections::BTreeMap<uuid::Uuid, ShardSnapshot>,
+    /// Whether apply splits namespace-mapped shards. `false` until the
+    /// gateway learns of splits (D41 slice B); a code switch, never
+    /// replicated, so every replica of one build decides alike. Tests of the
+    /// mapped-split logic turn it on.
+    pub(crate) mapped_splits: bool,
     pub(crate) last_applied_log: Option<LogIdOf<C>>,
     pub(crate) last_membership: StoredMembershipOf<C>,
 }
@@ -230,6 +241,7 @@ impl StateMachineInner {
             retention_holds: std::collections::BTreeMap::new(),
             cluster_profile: None,
             unmapped_shards: std::collections::BTreeMap::new(),
+            mapped_splits: MAPPED_SPLITS_WIRED,
             last_applied_log: None,
             last_membership: StoredMembershipOf::<C>::default(),
         }
@@ -320,6 +332,13 @@ impl StateMachineInner {
                 ))
             }
         };
+        if matches!(owner, ShardOwner::Mapped(_)) && !self.mapped_splits {
+            return refuse(format!(
+                "source shard {:?} is in namespace {named:?}; splits of namespace-mapped \
+                 shards wait on gateway map hydration",
+                source_shard_id.0
+            ));
+        }
         if namespace_id != named {
             return refuse(format!(
                 "source shard {:?} belongs to {named:?}, not {namespace_id:?}",
@@ -1378,6 +1397,7 @@ mod tests {
     #[test]
     fn record_split_replaces_source_with_two_halves() {
         let mut sm = StateMachineInner::new();
+        sm.mapped_splits = true;
         sm.apply_command(&ControlCommand::CreateNamespace {
             namespace_id: ns(),
             tenant_id: org(),
@@ -1413,6 +1433,7 @@ mod tests {
     #[test]
     fn record_split_is_idempotent_when_new_shard_already_present() {
         let mut sm = StateMachineInner::new();
+        sm.mapped_splits = true;
         sm.apply_command(&ControlCommand::CreateNamespace {
             namespace_id: ns(),
             tenant_id: org(),
@@ -1886,6 +1907,7 @@ mod split_rule_tests {
     /// One namespace "ns" holding shard 10 over the full range.
     fn mapped() -> StateMachineInner {
         let mut sm = StateMachineInner::new();
+        sm.mapped_splits = true;
         sm.apply_command(&ControlCommand::CreateNamespace {
             namespace_id: "ns".into(),
             tenant_id: OrgId(uuid::Uuid::nil()),
@@ -2064,6 +2086,82 @@ mod split_rule_tests {
             assert_eq!(sm.owner_of(sid(10)), ShardOwner::Ambiguous);
             rejected(&mut sm, &split("a", 10, 11, mid([0u8; 32], [0xFFu8; 32])));
         }
+    }
+
+    /// Review M1–M3: the registry rides every snapshot path. A follower that
+    /// catches up by snapshot must accept the child split the leader
+    /// accepts, or the replicas diverge.
+    #[tokio::test]
+    async fn a_snapshot_carries_the_registry_to_a_follower() {
+        let root_mid = mid([0u8; 32], [0xFFu8; 32]);
+        let child = split("", 20, 21, mid(root_mid, [0xFFu8; 32]));
+        let mut leader = ControlStateMachine::new();
+        {
+            let mut inner = leader.inner.lock().await;
+            assert!(inner.apply_outcome(&split("", 1, 20, root_mid)).1);
+            inner.last_applied_log = Some({
+                use openraft::vote::RaftLeaderId;
+                LogIdOf::<C>::new(
+                    openraft::vote::leader_id_adv::CommittedLeaderId::new(1, 1).to_committed(),
+                    3,
+                )
+            });
+        }
+        let built = leader.build_snapshot().await.unwrap();
+        let current = leader
+            .get_current_snapshot()
+            .await
+            .unwrap()
+            .expect("applied");
+        for snap in [built, current] {
+            let mut follower = ControlStateMachine::new();
+            follower
+                .install_snapshot(&snap.meta, snap.snapshot)
+                .await
+                .unwrap();
+            let mut inner = follower.inner.lock().await;
+            assert_eq!(inner.unmapped_shards.len(), 2);
+            assert!(
+                inner.apply_outcome(&child).1,
+                "the follower accepts the child split"
+            );
+        }
+    }
+
+    /// Review M4: an exact retry matches start, leader and members; any
+    /// other collision with an existing id is refused.
+    #[test]
+    fn a_retry_with_other_leader_or_members_is_refused() {
+        let m = mid([0u8; 32], [0xFFu8; 32]);
+        let mut sm = mapped();
+        assert!(sm.apply_outcome(&split("ns", 10, 11, m)).1);
+        let mut other_leader = split("ns", 10, 11, m);
+        let mut other_members = split("ns", 10, 11, m);
+        if let ControlCommand::RecordSplit { new_leader, .. } = &mut other_leader {
+            *new_leader = NodeId(3); // the members stay [2, 3]
+        }
+        if let ControlCommand::RecordSplit { new_members, .. } = &mut other_members {
+            *new_members = vec![NodeId(2)];
+        }
+        rejected(&mut sm, &other_leader);
+        rejected(&mut sm, &other_members);
+    }
+
+    /// Review M5: the map stays ordered by range when a shard that is not
+    /// the last one splits.
+    #[test]
+    fn a_split_keeps_a_multi_shard_map_in_range_order() {
+        let m = mid([0u8; 32], [0xFFu8; 32]);
+        let mut sm = mapped();
+        sm.apply_outcome(&split("ns", 10, 11, m)); // [10: 0..m] [11: m..FF]
+        let q = mid([0u8; 32], m);
+        assert!(sm.apply_outcome(&split("ns", 10, 12, q)).1);
+        let starts: Vec<_> = sm.namespaces["ns"]
+            .shards
+            .iter()
+            .map(|s| s.shard_id)
+            .collect();
+        assert_eq!(starts, vec![sid(10), sid(12), sid(11)]);
     }
 
     #[test]

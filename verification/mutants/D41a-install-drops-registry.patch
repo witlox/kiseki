@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1112,7 +1112,7 @@
+         inner.evicted_nodes = snap.evicted_nodes;
+         inner.retention_holds = snap.retention_holds;
+         inner.cluster_profile = snap.cluster_profile;
+-        inner.unmapped_shards = snap.unmapped_shards;
++        let _ = snap.unmapped_shards; // MUTANT
+         if let Some(fence) = self.reclaim_fence.as_ref() {
+             fence.set_held(inner.retention_holds.len());
+         }

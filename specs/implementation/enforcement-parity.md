@@ -13040,3 +13040,52 @@ check passed.
   - **Next, slice B:** hydrate `RecordSplit` into
     `NamespaceShardMapStore`, lift the mapped-shard refusal, and add a
     tenant-namespace split BDD. Owed: an `error-taxonomy.md` row.
+- **D41 slice A: adversary review and response (2026-12-21).** The
+  review confirmed F1 closed for `RecordSplit`, F4 closed, no replica
+  divergence by iteration order, and the `PolicyRejected` no-dispatch a
+  no-op (its hook and hydration arms do nothing). It found:
+  - **F5 (Medium-High), fixed.** Apply accepted a *forwarded* split of a
+    namespace-mapped shard; "refused until slice B" held only in
+    `split_shard`. A snapshot-installed node would then route on the
+    split map while others route on the unsplit one. Apply now refuses
+    mapped sources unless `MAPPED_SPLITS_WIRED` (a code constant, `false`,
+    never replicated) is set. Tests of the mapped rule turn it on per
+    instance. The handler test now expects a mapped split at its true
+    midpoint to be refused through `SubmitControlCommand`. Mutant
+    `D41a-mapped-split-in-apply`: killed.
+  - **Test gaps M1–M5, closed.** New tests: the registry through
+    `build_snapshot`, `get_current_snapshot` and `install_snapshot` to a
+    follower that then accepts the child split; a retry differing only in
+    leader or only in members is refused; a split of a non-last shard
+    keeps the map in range order. Mutants `D41a-build-snapshot-drops-registry`,
+    `-current-snapshot-drops-registry`, `-install-drops-registry`,
+    `-retry-ignores-leader`, `-retry-ignores-members`, `-split-unsorted`:
+    all killed. M6 (`PolicyRejected` dispatches) is equivalent. M7
+    (`split_shard` not checking `SplitRecorded{new}`) is not killed: apply
+    always echoes the command's id, so the check is defensive and no test
+    reaches its error arm.
+  - **BDD:** split scenarios 20/20 again after these changes; `make` rc=0, lemma gate unchanged (9 ENFORCED, 17 WIRED, 19 UNBUILT).
+  - **Retry codes.** `forward_error_is_transient` now also retries
+    `Cancelled`, `Aborted` and `ResourceExhausted` (an h2 reset mid-call);
+    safe because the same command is resent and an exact retry is recorded
+    once. `D41a-retry-refusals` regenerated: killed.
+  - **Stale doc comments** on `bootstrap_namespace` / `with_cluster_control`
+    fixed.
+  - **Owed, not fixed (architect calls, recorded as defaults pending):**
+    - *Unbounded groups (Medium).* A bound voter can chain splits of the
+      bootstrap lineage (probe: 1023 accepted in ten rounds); each creates
+      a Raft group on every node. Apply does not check that the proposer
+      leads the source; this is ADR-025's open residual. Default: the
+      fix is that check, keyed on the replicated `leader_node`, which needs
+      `leader_node` maintained on leadership change first.
+    - *F3 is now a wedge, not a degenerate shard (Medium).* After a
+      half-failed split the control range is narrowed but the log store's
+      is not, so every later split of that shard is refused. Default: a
+      completion path in `split_shard` that, on finding a committed split
+      of its source in the control plane, finishes the log-store side
+      instead of proposing. Owed with slice B.
+    - `RecordMerge` still names `bootstrap_namespace` and does not touch
+      the registry; latent while `MERGE_COPY_AND_RETIRE_WIRED = false`.
+    - `rehydrate_gateway_namespaces` ignores registry shards (pre-existing).
+    - A namespace reusing shard id 1 makes the root ambiguous; whether a
+      production `CreateNamespace` can produce it is unchecked.

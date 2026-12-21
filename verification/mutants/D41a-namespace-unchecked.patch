@@ -1,10 +1,10 @@
 diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
 --- a/crates/kiseki-server/src/cluster_control/state_machine.rs
 +++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
-@@ -320,7 +320,7 @@
-                 ))
-             }
-         };
+@@ -339,7 +339,7 @@
+                 source_shard_id.0
+             ));
+         }
 -        if namespace_id != named {
 +        if false && namespace_id != named { // MUTANT
              return refuse(format!(

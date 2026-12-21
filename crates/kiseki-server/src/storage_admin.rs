@@ -108,10 +108,10 @@ pub struct StorageAdminGrpc {
     /// `cluster_control` is wired — the trait `LogOps` doesn't
     /// surface initialization, only the concrete type does.
     raft_store: Option<Arc<kiseki_log::RaftShardStore>>,
-    /// Bootstrap namespace id — the namespace under which the
-    /// bootstrap shard sits in the control-plane state machine.
-    /// Used to address `RecordSplit` / `RecordMerge` commands at
-    /// the right namespace map. Defaults to `Uuid::nil()` when
+    /// Bootstrap namespace id, still named by `RecordMerge` only. No
+    /// namespace map holds the bootstrap shard: `RecordSplit` names the
+    /// source's owner as the control plane resolves it (D41, 2026-12-21),
+    /// and the merge path is owed the same change before it is wired. Defaults to `Uuid::nil()` when
     /// running with no control-plane wiring.
     bootstrap_namespace: String,
     /// Node id → data-port `host:port` map for forwarding admin
@@ -434,9 +434,8 @@ impl StorageAdminGrpc {
     /// When wired, `SplitShard` / `MergeShards` go through the
     /// control-plane consensus layer so every node creates the
     /// new per-shard Raft group locally on apply. The
-    /// `bootstrap_namespace` parameter selects which namespace
-    /// the bootstrap shard sits in (`Uuid::from_u128(1)` matches
-    /// what `runtime::run_main` seeds).
+    /// `bootstrap_namespace` is named by `RecordMerge` only; splits
+    /// resolve their namespace from the control plane (D41).
     /// Node-to-node admin calls (forwarding to a shard or control-plane
     /// leader) dial the peer's data port with this TLS client config: the
     /// cluster CA and this node's fabric certificate (ADR-025, 2026-12-15
@@ -2512,7 +2511,12 @@ fn peer_leaf<T>(req: &Request<T>) -> Option<Vec<u8>> {
 const fn forward_error_is_transient(code: tonic::Code) -> bool {
     matches!(
         code,
-        tonic::Code::Unavailable | tonic::Code::Unknown | tonic::Code::DeadlineExceeded
+        tonic::Code::Unavailable
+            | tonic::Code::Unknown
+            | tonic::Code::DeadlineExceeded
+            | tonic::Code::Cancelled
+            | tonic::Code::Aborted
+            | tonic::Code::ResourceExhausted
     )
 }
 
@@ -5347,7 +5351,8 @@ mod tests {
 
     /// The split rule through the handler, against a live single-node
     /// control plane: apply refuses a wrong midpoint (`FAILED_PRECONDITION`,
-    /// the map unchanged) and commits the source's midpoint.
+    /// the map unchanged), and until slice B refuses a mapped shard's split
+    /// at its true midpoint too.
     #[tokio::test]
     async fn submit_control_command_refuses_a_split_outside_the_source_range() {
         use crate::cluster_control::{ControlCommand as C, OpenRaftControlStore};
@@ -5419,10 +5424,15 @@ mod tests {
         };
         assert_eq!(shards(&ctrl).await, 1, "a refused split leaves the map");
         let mid = kiseki_log::auto_split::compute_midpoint(&lo, &hi).unwrap();
-        grpc.submit_control_command(Request::new(split(mid)))
+        // Review F5: a forwarded split of a namespace-mapped shard is
+        // refused in apply even at the right midpoint, until slice B.
+        let err = grpc
+            .submit_control_command(Request::new(split(mid)))
             .await
-            .expect("inside the range");
-        assert_eq!(shards(&ctrl).await, 2);
+            .expect_err("mapped splits wait on slice B");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+        assert!(err.message().contains("namespace-mapped"), "{err:?}");
+        assert_eq!(shards(&ctrl).await, 1);
     }
 
     /// Slice A: a shard in a namespace map is not split until the gateway
@@ -5584,7 +5594,17 @@ mod tests {
     #[test]
     fn only_transport_failures_of_a_forward_are_retried() {
         use tonic::Code as K;
-        for code in [K::Unavailable, K::Unknown, K::DeadlineExceeded] {
+        // An h2 reset mid-call surfaces as Cancelled; a retry is safe
+        // because the same command is resent and apply records an exact
+        // retry once.
+        for code in [
+            K::Unavailable,
+            K::Unknown,
+            K::DeadlineExceeded,
+            K::Cancelled,
+            K::Aborted,
+            K::ResourceExhausted,
+        ] {
             assert!(forward_error_is_transient(code), "{code:?}");
         }
         for code in [
@@ -5592,6 +5612,8 @@ mod tests {
             K::PermissionDenied,
             K::InvalidArgument,
             K::NotFound,
+            K::Internal,
+            K::Unauthenticated,
         ] {
             assert!(!forward_error_is_transient(code), "{code:?}");
         }

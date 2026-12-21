@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -348,7 +348,7 @@
+         if let Some(existing) = self.shard_record(*new_shard_id) {
+             let exact_retry = existing.range_start == *midpoint
+                 && existing.leader_node == *new_leader
+-                && existing.members == *new_members;
++                && true; // MUTANT
+             if exact_retry {
+                 return (
+                     ControlResponse::SplitRecorded {
