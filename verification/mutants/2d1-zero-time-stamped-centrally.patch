@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-audit/src/raft/openraft_store.rs b/crates/kiseki-audit/src/raft/openraft_store.rs
+--- a/crates/kiseki-audit/src/raft/openraft_store.rs
++++ b/crates/kiseki-audit/src/raft/openraft_store.rs
+@@ -288,8 +288,7 @@
+         origin_seq: u64,
+         event: AuditEvent,
+     ) -> Result<AppendedFrom, AppendFromError> {
+-        let mut event = event;
+-        crate::store::stamp_if_zero(&mut event);
++        let event = event; // MUTANT: no central stamp
+         let resp = self
+             .raft
+             .client_write(AuditCommand::AppendEventFrom {

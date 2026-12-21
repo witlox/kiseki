@@ -282,14 +282,14 @@ fn event_type_from_str(s: &str) -> AuditEventType {
 
 #[derive(Clone)]
 pub struct AuditStateMachine {
-    inner: Arc<tokio::sync::Mutex<AuditSmInner>>,
+    inner: Arc<std::sync::Mutex<AuditSmInner>>,
     /// Where the latest snapshot is persisted (D29a-i, as #372 for the log
     /// shards). `None` for an in-memory group.
     snapshot_path: Option<Arc<std::path::PathBuf>>,
 }
 
 impl AuditStateMachine {
-    pub(crate) fn new(inner: Arc<tokio::sync::Mutex<AuditSmInner>>) -> Self {
+    pub(crate) fn new(inner: Arc<std::sync::Mutex<AuditSmInner>>) -> Self {
         Self {
             inner,
             snapshot_path: None,
@@ -305,25 +305,36 @@ impl AuditStateMachine {
     }
 }
 
+/// Lock the shared state; a poisoned lock is recovered, since every write
+/// under it is a whole entry and leaves the state consistent.
+pub(crate) fn lock(m: &std::sync::Mutex<AuditSmInner>) -> std::sync::MutexGuard<'_, AuditSmInner> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl RaftSnapshotBuilder<C> for AuditStateMachine {
     async fn build_snapshot(&mut self) -> Result<SnapshotOf<C>, io::Error> {
-        let inner = self.inner.lock().await;
-        let snap = AuditSnapshot {
-            event_count: inner.event_count,
-            shards: inner.shards.clone(),
-            origins: inner.origins.clone(),
+        // Copy under the lock, serialize and persist after it: readers
+        // (2d's synchronous `AuditOps`) never wait on the disk.
+        let (snap, last_applied_log, last_membership) = {
+            let inner = lock(&self.inner);
+            (
+                AuditSnapshot {
+                    event_count: inner.event_count,
+                    shards: inner.shards.clone(),
+                    origins: inner.origins.clone(),
+                },
+                inner.last_applied_log,
+                inner.last_membership.clone(),
+            )
         };
         let data = serde_json::to_vec(&snap).map_err(io::Error::other)?;
         let snapshot_id = format!(
             "snap-{}",
-            inner
-                .last_applied_log
-                .as_ref()
-                .map_or(0, openraft::LogId::index)
+            last_applied_log.as_ref().map_or(0, openraft::LogId::index)
         );
         let meta = SnapshotMetaOf::<C> {
-            last_log_id: inner.last_applied_log,
-            last_membership: inner.last_membership.clone(),
+            last_log_id: last_applied_log,
+            last_membership,
             snapshot_id,
         };
         // On disk before openraft may purge the log behind it. A failed
@@ -344,7 +355,7 @@ impl RaftStateMachine<C> for AuditStateMachine {
     async fn applied_state(
         &mut self,
     ) -> Result<(Option<LogIdOf<C>>, StoredMembershipOf<C>), io::Error> {
-        let inner = self.inner.lock().await;
+        let inner = lock(&self.inner);
         Ok((inner.last_applied_log, inner.last_membership.clone()))
     }
 
@@ -352,8 +363,10 @@ impl RaftStateMachine<C> for AuditStateMachine {
     where
         Strm: futures::Stream<Item = Result<EntryResponder<C>, io::Error>> + Unpin + OptionalSend,
     {
-        let mut inner = self.inner.lock().await;
+        // The lock is taken per entry: a std guard cannot be held across the
+        // stream's await, and each entry is applied atomically.
         while let Some((entry, responder)) = entries.try_next().await? {
+            let mut inner = lock(&self.inner);
             inner.last_applied_log = Some(entry.log_id);
             let response = match &entry.payload {
                 EntryPayload::Blank => AuditResponse::Ok,
@@ -371,6 +384,7 @@ impl RaftStateMachine<C> for AuditStateMachine {
                     AuditResponse::Ok
                 }
             };
+            drop(inner);
             if let Some(responder) = responder {
                 responder.send(response);
             }
@@ -397,7 +411,7 @@ impl RaftStateMachine<C> for AuditStateMachine {
         if let Some(ref path) = self.snapshot_path {
             kiseki_raft::snapshot_file::persist_snapshot::<C>(path, meta, &data)?;
         }
-        let mut inner = self.inner.lock().await;
+        let mut inner = lock(&self.inner);
         inner.event_count = snap.event_count;
         inner.shards = snap.shards;
         inner.origins = snap.origins;
@@ -407,7 +421,7 @@ impl RaftStateMachine<C> for AuditStateMachine {
     }
 
     async fn get_current_snapshot(&mut self) -> Result<Option<SnapshotOf<C>>, io::Error> {
-        let inner = self.inner.lock().await;
+        let inner = lock(&self.inner);
         let Some(ref last) = inner.last_applied_log else {
             // An empty machine is a restart. openraft asks for the current
             // snapshot to restore from before re-applying the retained log.
@@ -726,12 +740,12 @@ mod snapshot_tests {
             <openraft::alias::CommittedLeaderIdOf<C> as openraft::vote::RaftLeaderId>::new(1, 1),
             1,
         ));
-        let mut sm_a = AuditStateMachine::new(Arc::new(tokio::sync::Mutex::new(a)))
+        let mut sm_a = AuditStateMachine::new(Arc::new(std::sync::Mutex::new(a)))
             .with_snapshot_path(path.clone());
         let built = sm_a.build_snapshot().await.expect("build_snapshot");
         assert!(path.exists(), "persisted before the builder returns");
 
-        let restarted_inner = Arc::new(tokio::sync::Mutex::new(AuditSmInner::new()));
+        let restarted_inner = Arc::new(std::sync::Mutex::new(AuditSmInner::new()));
         let mut restarted =
             AuditStateMachine::new(Arc::clone(&restarted_inner)).with_snapshot_path(path);
         let offered = restarted
@@ -744,7 +758,7 @@ mod snapshot_tests {
             .install_snapshot(&offered.meta, offered.snapshot)
             .await
             .expect("install");
-        assert_eq!(restarted_inner.lock().await.event_count, 1);
+        assert_eq!(lock(&restarted_inner).event_count, 1);
     }
 
     /// D29a: a member restored from a built snapshot still refuses a
@@ -757,16 +771,16 @@ mod snapshot_tests {
             <openraft::alias::CommittedLeaderIdOf<C> as openraft::vote::RaftLeaderId>::new(1, 1),
             1,
         ));
-        let mut sm_a = AuditStateMachine::new(Arc::new(tokio::sync::Mutex::new(a)));
+        let mut sm_a = AuditStateMachine::new(Arc::new(std::sync::Mutex::new(a)));
         let built = sm_a.build_snapshot().await.expect("build_snapshot");
 
-        let restored_inner = Arc::new(tokio::sync::Mutex::new(AuditSmInner::new()));
+        let restored_inner = Arc::new(std::sync::Mutex::new(AuditSmInner::new()));
         let mut restored = AuditStateMachine::new(Arc::clone(&restored_inner));
         restored
             .install_snapshot(&built.meta, built.snapshot)
             .await
             .expect("install");
-        let mut inner = restored_inner.lock().await;
+        let mut inner = lock(&restored_inner);
         assert!(
             !inner.apply_command(&super::snapshot_tests::from_origin(2, 7)),
             "the installed snapshot forgot the idempotency window"

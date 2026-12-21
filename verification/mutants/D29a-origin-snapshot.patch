@@ -1,8 +1,8 @@
 diff --git a/crates/kiseki-audit/src/raft/state_machine.rs b/crates/kiseki-audit/src/raft/state_machine.rs
 --- a/crates/kiseki-audit/src/raft/state_machine.rs
 +++ b/crates/kiseki-audit/src/raft/state_machine.rs
-@@ -354,7 +354,7 @@
-         let mut inner = self.inner.lock().await;
+@@ -414,7 +414,7 @@
+         let mut inner = lock(&self.inner);
          inner.event_count = snap.event_count;
          inner.shards = snap.shards;
 -        inner.origins = snap.origins;

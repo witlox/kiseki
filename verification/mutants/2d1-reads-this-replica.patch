@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/replicated_audit.rs b/crates/kiseki-server/src/replicated_audit.rs
+--- a/crates/kiseki-server/src/replicated_audit.rs
++++ b/crates/kiseki-server/src/replicated_audit.rs
+@@ -75,7 +75,8 @@
+     }
+ 
+     fn tenant_export(&self, tenant_id: OrgId) -> Vec<AuditEvent> {
+-        self.store.tenant_export(tenant_id)
++        let _ = tenant_id;
++        Vec::new()
+     }
+ 
+     /// The immediate class (I-A1 route (a)): resolves once the group has

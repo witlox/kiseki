@@ -44,7 +44,7 @@ async fn append_via_leader(stores: &[OpenRaftAuditStore], description: &str) {
 async fn wait_for_count(store: &OpenRaftAuditStore, n: u64) -> u64 {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
-        let c = store.event_count().await;
+        let c = store.event_count();
         if c >= n || tokio::time::Instant::now() >= deadline {
             return c;
         }

@@ -489,12 +489,7 @@ mod tests {
             limit: 10,
             event_type: None,
         };
-        let origins: Vec<_> = store
-            .query(&q)
-            .await
-            .into_iter()
-            .map(|e| e.origin_node)
-            .collect();
+        let origins: Vec<_> = store.query(&q).into_iter().map(|e| e.origin_node).collect();
         assert_eq!(
             origins,
             vec![
@@ -2116,7 +2111,6 @@ mod transport_tests {
             loop {
                 let got: Vec<(String, Option<String>, u64)> = store
                     .query(&q)
-                    .await
                     .into_iter()
                     .map(|e| (e.actor, e.origin_node, e.timestamp.hlc.node_id.0))
                     .collect();

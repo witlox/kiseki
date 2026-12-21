@@ -31,6 +31,7 @@ pub(crate) mod metrics;
 pub(crate) mod migration;
 pub(crate) mod native_audit;
 pub(crate) mod pool_overrides;
+pub(crate) mod replicated_audit;
 mod runtime;
 pub(crate) mod storage_admin;
 pub(crate) mod tenant_keys;
