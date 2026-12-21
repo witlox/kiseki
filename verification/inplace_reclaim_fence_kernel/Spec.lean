@@ -1,0 +1,58 @@
+/-
+  Declarative whole-crate Profile v1 specification (`lean-miri`-bridged `CrateTheorem`)
+  for `crates/kiseki-chunk/src/reclaim_fence_kernel.rs` (1/1 bodies, `I-C2b`,
+  ADR-051 rev 2 Alternative C):
+  1. `reclaim_permitted(holds, behind)` (`I-C2b`): `holds = 0 ∧ ¬behind`. Any
+     retention hold in the replicated state, or a node behind its leader,
+     refuses reclaim.
+-/
+module
+prelude
+public import Init.Data.Nat.Lemmas
+public import Trusted.MirSemantics
+
+@[expose] public section
+
+namespace Spec
+
+open Trusted.MirAst Trusted.MirSemantics
+
+def idReclaimPermitted : String := "rust-path-v1::reclaim_permitted"
+
+def SatisfiesIC2bReclaimFence (holds : Nat) (behind ok : Bool) : Prop :=
+  (behind = true → ok = false) ∧
+  (ok = true ↔ (holds = 0 ∧ behind = false))
+
+/-- Non-vacuity witness: no hold and caught up admits; a hold refuses. -/
+theorem reclaim_fence_kernel_nonvacuous :
+    SatisfiesIC2bReclaimFence 0 false true ∧
+    SatisfiesIC2bReclaimFence 1 false false ∧
+    SatisfiesIC2bReclaimFence 0 true false := by
+  dsimp only [SatisfiesIC2bReclaimFence]
+  refine ⟨by decide, by decide, by decide⟩
+
+noncomputable def ReclaimPermittedContract (p : Program) : Prop :=
+  ∃ (defId : DefId) (body : Body),
+    Trusted.MirSemantics.getElem? p.bodies defId = some body ∧
+    body.identity = idReclaimPermitted ∧
+    ∀ (args : List Val),
+      ValidEntryArgs body args →
+      match args with
+      | [.scalar sHolds, .bool behind] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody p defId
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ ok : Bool,
+          SatisfiesIC2bReclaimFence sHolds.bits.toNat behind ok ∧
+          Behavior ep q (.returned ⟨.bool ok, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.bool ok, ⟨[]⟩⟩)
+      | _ => False
+
+noncomputable def property (p : Program) : Prop :=
+  ReclaimPermittedContract p
+
+noncomputable def specs : Specs := ⟨fun _ _ => True, property⟩
+
+end Spec
+
+end

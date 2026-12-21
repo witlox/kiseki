@@ -64,7 +64,11 @@ impl ReclaimFence {
     /// Whether chunk data may be physically reclaimed on this node now.
     #[must_use]
     pub fn reclaim_allowed(&self) -> bool {
-        self.caught_up.load(Ordering::SeqCst) && self.held.load(Ordering::SeqCst) == 0
+        let holds = u64::try_from(self.held.load(Ordering::SeqCst)).unwrap_or(u64::MAX);
+        crate::reclaim_fence_kernel::reclaim_permitted(
+            holds,
+            !self.caught_up.load(Ordering::SeqCst),
+        )
     }
 
     /// Holds the replicated state held at the last apply.

@@ -13443,3 +13443,39 @@ name match, not root reachability; "killed" is self-reported. Not fixed:
 the reviewer's note that two WIRED mutant patches (I-L15, I-N3) touch no
 file of their own enforcement point. That is a candidate rule for later,
 not a defect in this item.
+
+#### I-C2b → ENFORCED: the reclaim fence is a proven kernel (2026-12-21, item 3 of the combined order)
+
+Lemma I-C2b. New unit `inplace_reclaim_fence_kernel`. New bridge
+`BridgeReclaimFenceKernel.bridge_I_C2b`. Role: implementer.
+
+**Architect default: a new unit.** `kiseki-chunk` cannot depend on
+`kiseki-control` (`module-graph.md`), so it cannot call the proven
+`can_gc_chunk_with_hold`. The new unit proves `reclaim_permitted(holds,
+behind) = holds = 0 ∧ ¬behind` in `crates/kiseki-chunk/src/reclaim_fence_kernel.rs`.
+- Its MIR has the same shape as `can_gc_chunk_with_hold`, so its proof is
+  that one's, re-indexed.
+- `ReclaimFence::reclaim_allowed` calls it. Every reclaim path on a node
+  reaches that fence.
+
+The bridge proves `I_C2b` from the kernel's contract under `ReclaimByFence`.
+That hypothesis states that the hold count the fence reads is positive while
+the chunk is held in the replicated state. The control state machine's apply
+and snapshot-install calls establish it in code; it is not proved.
+
+**Required CI job name left as it is.** The job is still called "24 MIR
+Units + 5 Protocol Models". Ruleset `main-2` requires it by that name, so
+renaming it is an owner change.
+
+Checks:
+- Mutants killed: `I-C2b-fence-kernel-ignores-holds` and
+  `I-C2b-fence-caller-drops-holds`, plus the existing `I-C2b`.
+- `make` rc=0.
+- `make verify-lean` rc=0: 25/25 units, 154 declarations audited, nanoda
+  replay passed, kernel coverage 137/156.
+- Gate attacks on a copy of the tree, both failed as they should:
+  - drop the caller citation;
+  - cite the tenant-policy bridge.
+
+**Counter on this branch: 10 ENFORCED, 16 WIRED, 19 UNBUILT.** With the
+I-T3 PR merged it becomes 10/17/18. Next: I-L3 → ENFORCED.

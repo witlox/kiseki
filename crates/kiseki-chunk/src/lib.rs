@@ -30,6 +30,7 @@ pub mod placement;
 pub mod pool;
 pub mod rebalance;
 pub mod reclaim_fence;
+pub mod reclaim_fence_kernel;
 pub mod scrub_engine;
 pub mod slab;
 pub mod small_object_store;
