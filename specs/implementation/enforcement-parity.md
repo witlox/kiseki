@@ -11735,3 +11735,69 @@ check passed.
     - Mutant `2d2-no-self-binding` covers the F2 fix.
       `D38b-S3d-bind-before-limit` and `D38b-S3d-leader-only` were
       regenerated.
+- **D29a 2d-3, architect addendum (2026-12-21), before building:** the
+  2d-1 review's F3, F4(b) and F8 are settled as follows. 2d-3 splits into
+  three slices.
+  - **2d-3a, forwarder:**
+    - **Commit until committed:** `AuditForwarder` gains a commit that
+      takes one key and retries it with no overall deadline, so a record is
+      never given up on and never re-keyed. Re-keying after an `Err` is
+      what S3e F7(d) forbids, since it can double-apply.
+    - **The leader's own path is rate limited:** the local path is charged
+      against a limiter keyed by its own Raft id, with D32b's numbers, and
+      exhaustion is retried like a remote `RESOURCE_EXHAUSTED`. This
+      closes F4(b): every origin's rate, the leader's included, now fits
+      the `ORIGIN_WINDOW` arithmetic.
+  - **2d-3b, background class:** `ReplicatedAudit::append` hands records
+    to one ordered committer per node, a queue drained by a single task
+    that commits each with 2d-3a's commit-until-committed.
+    - Call order is kept (F8).
+    - Nothing is dropped while the process runs (F3, D32b).
+    - The queue is unbounded. The default it replaces, the in-memory
+      `AuditLog`, already keeps every record in memory, so this widens no
+      exposure.
+    - On shutdown the records still queued are lost, and their count is
+      logged. Once the switch-over is on, a restart already loses what has
+      not committed.
+  - **2d-3c, runtime:** the wiring in the design above. Also:
+    - retire `fan_out_audit` for the replicated log (F2);
+    - derive `production` from `Profile::from_env()?.is_production()`
+      (2d-2 F5);
+    - choose `GrpcForwardTransport::plaintext` only when the node runs
+      without TLS.
+  - **Owed owner question, D40 (does not block 2d-3):** should the
+    background queue be bounded?
+    - D32b says a record is never dropped. An outsider can drive the
+      native auth-failure records, so an unbounded queue is a memory
+      exposure under a flood, as the in-memory log is today.
+    - The alternative: a bound, with fail-visible coalescing ("N records
+      not committed: queue full", committed when space frees) plus a
+      metric.
+    - **Recommend:** keep unbounded until a measured flood shows the
+      need, and coalesce repeated auth failures per peer at the emitter.
+      That bounds the outsider's reach without dropping a distinct event.
+- **D29a 2d-3a built (2026-12-21, branch `parity/audit-2d3`):**
+  `AuditForwarder` changes per the 2d-3 addendum.
+  - **Lemma:** I-A1. No kernel or bridge moved.
+  - **`commit_until_committed`:** a commit with no deadline that keeps one
+    key until it commits.
+    - A refusal is logged at error, then retried after one attempt
+      timeout, since the group may be reconfigured.
+    - Every await is bounded by one attempt.
+    - It returns `Err` only when this boot's origin sequence is exhausted.
+    - `commit`, with a deadline, is unchanged in behaviour. Both now share
+      one loop, `commit_by`.
+  - **The leader's own path is rate limited:** it is charged against a
+    `ForwardLimiter` keyed by its own Raft id, with D32b's numbers.
+    Exhaustion is retried like a remote `RESOURCE_EXHAUSTED` ("this node's
+    own audit rate is exhausted (D32b)"). This closes 2d-1 review F4(b).
+  - **Tests, failing first:**
+    - `without_a_deadline_a_record_outlasts_outages_and_refusals`: an
+      outage longer than the deadline, then a refusal, then a commit, with
+      one key throughout.
+    - `the_leaders_own_records_are_rate_limited`.
+  - **Mutants, all killed:** `2d3a-refusal-retried-without-deadline`,
+    `2d3a-no-deadline-outlasts`, `2d3a-local-path-rate-limited`. A
+    re-keying mutant duplicated `D38b-S3e-same-origin-key` and was
+    dropped. All eleven `D38b-S3e-*` patches went stale on the new loop
+    and were regenerated, all killed.

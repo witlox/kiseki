@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -1208,7 +1208,7 @@
+                     }
+                     r
+                 }
+-                None => self.timing.attempt_timeout,
++                None => return Err(ForwardFailure::Unavailable(last)), // MUTANT
+             };
+             let mut pause = self.timing.backoff;
+             // Every await is bounded by what remains (review F1, F2): a sink

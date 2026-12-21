@@ -1,10 +1,10 @@
 diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
 --- a/crates/kiseki-server/src/audit_forward.rs
 +++ b/crates/kiseki-server/src/audit_forward.rs
-@@ -940,7 +940,7 @@
+@@ -1240,7 +1240,7 @@
                      }
                  }
-                 Some(leader) => {
+                 Ok(Some(leader)) => {
 -                    let attempt = remaining.min(self.timing.attempt_timeout);
 +                    let attempt = self.timing.attempt_timeout; // MUTANT: ignores the deadline.
                      let call = self.transport.forward(leader, request.clone(), attempt);

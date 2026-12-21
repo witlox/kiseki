@@ -1,9 +1,9 @@
 diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
 --- a/crates/kiseki-server/src/audit_forward.rs
 +++ b/crates/kiseki-server/src/audit_forward.rs
-@@ -941,7 +941,7 @@
+@@ -1241,7 +1241,7 @@
                  }
-                 Some(leader) => {
+                 Ok(Some(leader)) => {
                      let attempt = remaining.min(self.timing.attempt_timeout);
 -                    let call = self.transport.forward(leader, request.clone(), attempt);
 +                    let call = self.transport.forward(leader, pb::ForwardAuditEventRequest { origin_seq: self.sequence.next().unwrap_or(0), ..request.clone() }, attempt); // MUTANT: a new key per attempt

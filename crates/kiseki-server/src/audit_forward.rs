@@ -1113,6 +1113,10 @@ pub struct AuditForwarder {
     origin: ForwardOrigin,
     sequence: Arc<kiseki_audit::origin::OriginSequence>,
     timing: ForwardTiming,
+    /// This node's own records, appended locally while it leads, are
+    /// charged at D32b's rate like any forwarded origin's (2d-1 review
+    /// F4(b)), so every origin fits the dedupe window's arithmetic.
+    local_limiter: ForwardLimiter,
 }
 
 impl AuditForwarder {
@@ -1131,6 +1135,7 @@ impl AuditForwarder {
             origin,
             sequence,
             timing,
+            local_limiter: ForwardLimiter::default(),
         }
     }
 
@@ -1140,6 +1145,34 @@ impl AuditForwarder {
     /// `Unavailable` when nothing committed within the deadline (the audited
     /// action must then fail, I-A1); `Refused` when a leader refused it.
     pub async fn commit(&self, event: &AuditEvent) -> Result<Appended, ForwardFailure> {
+        let deadline = tokio::time::Instant::now() + self.timing.deadline;
+        self.commit_by(event, Some(deadline)).await
+    }
+
+    /// Commit `event` with no deadline: keep retrying its one key until it
+    /// commits, a refusal included (logged, then retried after an attempt
+    /// timeout, since the group may be reconfigured). For a record nobody
+    /// waits on, which D32b says is never dropped. Never re-keyed: a fresh
+    /// key after an unknown outcome could apply twice (S3e F7(d)). Dropping
+    /// the future abandons it.
+    ///
+    /// # Errors
+    /// Only `Unavailable` when this boot's origin sequence is exhausted.
+    pub async fn commit_until_committed(
+        &self,
+        event: &AuditEvent,
+    ) -> Result<Appended, ForwardFailure> {
+        self.commit_by(event, None).await
+    }
+
+    // One retry loop for both classes: splitting the local and remote
+    // attempts apart would hide the shared bound on every await.
+    #[allow(clippy::too_many_lines)]
+    async fn commit_by(
+        &self,
+        event: &AuditEvent,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Appended, ForwardFailure> {
         // One key per event, the same on every attempt: a retry of an
         // applied event is a duplicate, never a second record.
         let origin_seq = self.sequence.next().ok_or_else(|| {
@@ -1167,40 +1200,49 @@ impl AuditForwarder {
             description: event.description.clone(),
             timestamp: Some(timestamp_to_wire(&event.timestamp)),
         };
-        let deadline = tokio::time::Instant::now() + self.timing.deadline;
         let mut last = String::from("no audit-group leader");
         loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(ForwardFailure::Unavailable(last));
-            }
+            // With no deadline every await is bounded by one attempt.
+            let remaining = match deadline {
+                Some(d) => {
+                    let r = d.saturating_duration_since(tokio::time::Instant::now());
+                    if r.is_zero() {
+                        return Err(ForwardFailure::Unavailable(last));
+                    }
+                    r
+                }
+                None => self.timing.attempt_timeout,
+            };
+            let mut pause = self.timing.backoff;
             // Every await is bounded by what remains (review F1, F2): a sink
             // or transport that never answers must fail the action, not hang it.
-            let Ok(leader) = tokio::time::timeout(remaining, self.sink.current_leader()).await
-            else {
-                return Err(ForwardFailure::Unavailable(
-                    "audit-group leader lookup timed out".into(),
-                ));
-            };
-            match leader {
-                Some(leader) if leader == self.origin.raft_id => {
-                    let append = self.sink.append_from(
-                        self.origin.clone(),
-                        origin_incarnation,
-                        origin_seq,
-                        event.clone(),
-                    );
-                    match tokio::time::timeout(remaining, append)
-                        .await
-                        .unwrap_or_else(|_| {
-                            Err(SinkError::Unavailable("local append timed out".into()))
-                        }) {
-                        Ok(appended) => return Ok(appended),
-                        Err(SinkError::NotLeader) => last = "leadership moved".into(),
-                        Err(SinkError::Unavailable(why)) => last = why,
+            match tokio::time::timeout(remaining, self.sink.current_leader()).await {
+                Err(_) => last = "audit-group leader lookup timed out".into(),
+                Ok(Some(leader)) if leader == self.origin.raft_id => {
+                    if self
+                        .local_limiter
+                        .admit(self.origin.raft_id, std::time::Instant::now())
+                    {
+                        let append = self.sink.append_from(
+                            self.origin.clone(),
+                            origin_incarnation,
+                            origin_seq,
+                            event.clone(),
+                        );
+                        match tokio::time::timeout(remaining, append)
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err(SinkError::Unavailable("local append timed out".into()))
+                            }) {
+                            Ok(appended) => return Ok(appended),
+                            Err(SinkError::NotLeader) => last = "leadership moved".into(),
+                            Err(SinkError::Unavailable(why)) => last = why,
+                        }
+                    } else {
+                        last = "this node's own audit rate is exhausted (D32b)".into();
                     }
                 }
-                Some(leader) => {
+                Ok(Some(leader)) => {
                     let attempt = remaining.min(self.timing.attempt_timeout);
                     let call = self.transport.forward(leader, request.clone(), attempt);
                     match tokio::time::timeout(attempt, call)
@@ -1216,20 +1258,29 @@ impl AuditForwarder {
                             last = format!("leader {leader}: {}", status.message());
                         }
                         Err(status) => {
-                            return Err(ForwardFailure::Refused(format!(
+                            let why = format!(
                                 "leader {leader}: {:?}: {}",
                                 status.code(),
                                 status.message()
-                            )));
+                            );
+                            if deadline.is_some() {
+                                return Err(ForwardFailure::Refused(why));
+                            }
+                            tracing::error!(
+                                origin_seq,
+                                reason = %why,
+                                "audit record refused; retrying the same key"
+                            );
+                            last = why;
+                            pause = self.timing.attempt_timeout;
                         }
                     }
                 }
-                None => last = "no audit-group leader".into(),
+                Ok(None) => last = "no audit-group leader".into(),
             }
-            let pause = self
-                .timing
-                .backoff
-                .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+            if let Some(d) = deadline {
+                pause = pause.min(d.saturating_duration_since(tokio::time::Instant::now()));
+            }
             tokio::time::sleep(pause).await;
         }
     }
@@ -1384,6 +1435,45 @@ mod forwarder_tests {
             timing(),
         );
         (sink, transport, f, seq)
+    }
+
+    /// 2d-3a: with no deadline a record outlasts an outage longer than the
+    /// deadline and a refusal, and every attempt carries its one key.
+    #[tokio::test]
+    async fn without_a_deadline_a_record_outlasts_outages_and_refusals() {
+        let mut leaders = vec![None; 80]; // 80 x 5 ms backoff > the 300 ms deadline
+        leaders.push(Some(1));
+        let (_, transport, f, _) = forwarder(
+            ScriptedSink::new(&leaders),
+            ScriptedTransport::new(&[Err(Code::PermissionDenied), Ok(true)]),
+        );
+        let started = std::time::Instant::now();
+        assert_eq!(
+            f.commit_until_committed(&event()).await,
+            Ok(Appended::Applied)
+        );
+        assert!(started.elapsed() > timing().deadline);
+        let calls = transport.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "refused once, then committed");
+        assert!(calls
+            .iter()
+            .all(|(_, r, _)| r.origin_seq == calls[0].1.origin_seq
+                && r.origin_incarnation == calls[0].1.origin_incarnation));
+    }
+
+    /// 2d-3a: the leader's own records are charged at D32b's rate like a
+    /// forwarded origin's (2d-1 review F4(b)).
+    #[tokio::test]
+    async fn the_leaders_own_records_are_rate_limited() {
+        let (sink, _, f, _) = forwarder(ScriptedSink::new(&[Some(3)]), ScriptedTransport::new(&[]));
+        // Spend the whole burst at a later instant, so nothing refills now.
+        let later = Instant::now() + std::time::Duration::from_secs(3600);
+        while f.local_limiter.admit(3, later) {}
+        match f.commit(&event()).await {
+            Err(ForwardFailure::Unavailable(why)) => assert!(why.contains("rate"), "{why}"),
+            other => panic!("expected a rate refusal, got {other:?}"),
+        }
+        assert!(sink.appended.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
