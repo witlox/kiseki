@@ -37,9 +37,9 @@ fn pages(ptr: *const u8, len: usize) -> impl Iterator<Item = usize> {
 
 /// Lock a memory region to prevent it from being swapped to disk.
 ///
-/// Also marks the region with `MADV_DONTDUMP` to exclude it from core
-/// dumps. Returns whether every page of the region is locked; on failure
-/// no page is left counted for this call.
+/// Also marks the region's pages `MADV_DONTDUMP` to exclude them from
+/// core dumps. Returns whether every page of the region is both locked and
+/// marked; on failure no page is left counted for this call.
 ///
 /// # Safety
 ///
@@ -67,23 +67,27 @@ pub(crate) unsafe fn mlock(ptr: *const u8, len: usize) -> bool {
         *held.get_mut(&page).expect("just inserted") += 1;
         taken.push(page);
     }
+    // MADV_DONTDUMP: exclude the pages from core dumps (Linux 3.4+). The
+    // address must be page-aligned, so the whole pages are marked, not the
+    // secret's own bytes (which failed with EINVAL: review of the I-T3
+    // build). A page that cannot be marked counts as not locked. The mark
+    // is not undone on release; neighbours on the page stay excluded too.
+    // On macOS this is a no-op (no MADV_DONTDUMP equivalent).
+    #[cfg(target_os = "linux")]
+    if ok {
+        for &page in &taken {
+            // SAFETY: `page` starts a page the caller's valid range touches.
+            if unsafe { libc::madvise(page as *mut libc::c_void, ps, libc::MADV_DONTDUMP) } != 0 {
+                ok = false;
+                break;
+            }
+        }
+    }
     if !ok {
         for page in taken {
             release(&mut held, page, ps);
         }
     }
-    drop(held);
-
-    // MADV_DONTDUMP: exclude from core dumps (Linux 3.4+).
-    // On macOS this is a no-op (no MADV_DONTDUMP equivalent).
-    #[cfg(target_os = "linux")]
-    {
-        // SAFETY: same memory region, valid for len bytes.
-        unsafe {
-            libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_DONTDUMP);
-        }
-    }
-
     ok
 }
 
@@ -152,5 +156,51 @@ mod tests {
         // SAFETY: as above.
         unsafe { munlock(b, 32) };
         assert_eq!(vm_lck_kb(), 0, "the last release unlocks the page");
+    }
+
+    /// Whether the mapping holding `addr` is marked `MADV_DONTDUMP` (`dd`).
+    fn dont_dump(addr: usize) -> bool {
+        let smaps = std::fs::read_to_string("/proc/self/smaps").expect("procfs");
+        let mut inside = false;
+        for line in smaps.lines() {
+            if let Some((range, _)) = line.split_once(' ') {
+                if let Some((lo, hi)) = range.split_once('-') {
+                    if let (Ok(lo), Ok(hi)) =
+                        (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16))
+                    {
+                        inside = lo <= addr && addr < hi;
+                        continue;
+                    }
+                }
+            }
+            if inside {
+                if let Some(flags) = line.strip_prefix("VmFlags:") {
+                    return flags.split_whitespace().any(|f| f == "dd");
+                }
+            }
+        }
+        false
+    }
+
+    /// Review of the I-T3 build (M1): `madvise` needs a page-aligned
+    /// address, so marking a 32-byte secret in place failed with `EINVAL`
+    /// and the key was never excluded from dumps. A secret off a page
+    /// boundary must still end up on a `dd` page.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_locked_secret_off_a_page_boundary_is_excluded_from_dumps() {
+        let page = vec![0u8; 3 * 4096];
+        let base = page.as_ptr().wrapping_add(page.as_ptr().align_offset(4096));
+        let secret = base.wrapping_add(4096 + 100);
+        assert!(!dont_dump(secret as usize), "the page starts dumpable");
+        // SAFETY: the range is inside `page`, which outlives the lock.
+        let locked = unsafe { mlock(secret, 32) };
+        assert!(locked, "mlock failed: RLIMIT_MEMLOCK too low for this test");
+        assert!(
+            dont_dump(secret as usize),
+            "the secret's page is still dumpable"
+        );
+        // SAFETY: as above.
+        unsafe { munlock(secret, 32) };
     }
 }

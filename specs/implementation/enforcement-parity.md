@@ -13538,4 +13538,22 @@ Defaults recorded as limits in the row, for the analyst:
 - a principal is read as a trust domain.
 
 **I-T3: UNBUILT → WIRED. Counter: 9 ENFORCED, 18 WIRED, 18 UNBUILT.**
-Adversary review before merge.
+
+Adversary review: WIRED holds once the row is amended.
+- Fixed now:
+  - H1, an unlocked KEK copy handed to the AEAD on every chunk
+    operation, now `TenantKek::locked_key`;
+  - M1, `MADV_DONTDUMP` on an unaligned address never took, so pages
+    are now marked and a failed mark counts as not locked; red test and
+    mutant;
+  - L1, a stale doc comment.
+- Recorded as limits in the row, under the selection rule:
+  - M2, `RLIMIT_CORE` relies on the dump handler;
+  - M3, the runtime production flag has no killing test;
+  - M4, a small `RLIMIT_MEMLOCK` passes boot and then fails closed
+    while serving, plus a per-request lock cost;
+  - L2, unzeroized by-value stack copies.
+- L3 (the `VmLck` test needs nextest's process-per-test) is noted
+  here.
+- Owed: `PR_SET_DUMPABLE`, and a boot probe sized to the expected key
+  cache.

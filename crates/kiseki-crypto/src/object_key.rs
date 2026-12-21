@@ -225,8 +225,9 @@ pub fn wrap_object_secret(
     object_id: &[u8],
     secret: &ObjectSecret,
 ) -> Result<Vec<u8>, CryptoError> {
-    let key = Zeroizing::new(*kek.material());
-    let (ct, nonce) = aead.seal(&key, &*secret.0, &wrap_aad(object_id))?;
+    // I-O3: the KEK where it is locked, not an unlocked stack copy.
+    let key = kek.locked_key();
+    let (ct, nonce) = aead.seal(key, &*secret.0, &wrap_aad(object_id))?;
     let mut out = Vec::with_capacity(WRAPPED_LEN);
     out.extend_from_slice(&kek.epoch.0.to_le_bytes());
     out.extend_from_slice(&nonce);
@@ -268,9 +269,10 @@ pub fn unwrap_object_secret(
     }
     let mut nonce = [0u8; crate::aead::GCM_NONCE_LEN];
     nonce.copy_from_slice(&wrapped[8..8 + crate::aead::GCM_NONCE_LEN]);
-    let key = Zeroizing::new(*kek.material());
+    // I-O3: the KEK where it is locked, not an unlocked stack copy.
+    let key = kek.locked_key();
     let pt = Zeroizing::new(aead.open(
-        &key,
+        key,
         &nonce,
         &wrapped[8 + crate::aead::GCM_NONCE_LEN..],
         &wrap_aad(object_id),
