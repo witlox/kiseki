@@ -89,6 +89,7 @@ import BridgeReclaimFenceKernel
 #print axioms Kiseki.Theorem.BridgeReclaimFenceKernel.bridge_I_C2b
 #print axioms Kiseki.Theorem.BridgeReclaimFenceKernel.fence_refuses_under_hold
 #print axioms Kiseki.Theorem.BridgeLogShardKernel.bridge_I_X3
+#print axioms Kiseki.Theorem.BridgeLogShardKernel.bridge_I_L3
 #print axioms Kiseki.Theorem.BridgeLogShardKernel.bridge_I_C2_kernel
 
 -- Phase 23c bridges: the two modules Phase 23b left waiting for (N).

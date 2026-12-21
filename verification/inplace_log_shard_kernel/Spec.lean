@@ -1,6 +1,6 @@
 /-
   Declarative whole-crate Profile v1 specification (`lean-miri`-bridged `CrateTheorem`)
-  for `crates/kiseki-log/src/shard_kernel.rs` (8/8 bodies):
+  for `crates/kiseki-log/src/shard_kernel.rs` (9/9 bodies):
   1. `shard_code_accepts_writes` (`I-O6` / `F-O6` / `ADR-033` / `ADR-034`):
      Maintenance (`6`), Election (`1`), QuorumLost (`2`), and Retiring (`5`) reject writes;
      writes accepted iff state code ∈ `{0 (Healthy), 3 (Splitting), 4 (Merging)}`.
@@ -20,6 +20,8 @@
      reclaim) iff its refcount is `0`.
   8. `split_admits` (`I-O6`, `ADR-034` §5, serving `I-L17`): a split may start iff the
      shard is `Healthy` (code `0`); Maintenance (`6`) and a busy shard (`3`, `4`) refuse it.
+  9. `next_delta_sequence` (`I-L3`, `I-L1`): the next committed delta's sequence is `tip + 1`,
+     strictly above the tip, saturating only at `u64::MAX`.
 -/
 module
 prelude
@@ -40,6 +42,20 @@ def idIntentQuorum : String := "rust-path-v1::intent_quorum_met"
 def idWatermarkAdmits : String := "rust-path-v1::watermark_admits"
 def idChunkTombstones : String := "rust-path-v1::chunk_tombstones"
 def idSplitAdmits : String := "rust-path-v1::split_admits"
+def idNextDeltaSeq : String := "rust-path-v1::next_delta_sequence"
+
+def u64Max : Nat := 18446744073709551615
+
+def SatisfiesIL3NextSeq (tip next : Nat) : Prop :=
+  (tip < u64Max → next = tip + 1 ∧ tip < next) ∧
+  (tip = u64Max → next = u64Max)
+
+/-- Non-vacuity witness for `next_delta_sequence`. -/
+theorem next_delta_sequence_nonvacuous :
+    SatisfiesIL3NextSeq 41 42 ∧ SatisfiesIL3NextSeq u64Max u64Max := by
+  dsimp only [SatisfiesIL3NextSeq]
+  exact ⟨⟨fun _ => ⟨rfl, by decide⟩, fun h => absurd h (by decide)⟩,
+    ⟨fun h => absurd h (Nat.lt_irrefl _), fun _ => rfl⟩⟩
 
 def SatisfiesIO6 (code : Nat) (accepts : Bool) : Prop :=
   (code = 6 → accepts = false) ∧
@@ -264,6 +280,24 @@ noncomputable def SplitAdmitsContract (p : Program) : Prop :=
           SatisfiesPost ep q (fun out => out = .returned ⟨.bool admits, ⟨[]⟩⟩)
       | _ => False
 
+noncomputable def NextDeltaSeqContract (p : Program) : Prop :=
+  ∃ (defId : DefId) (body : Body),
+    Trusted.MirSemantics.getElem? p.bodies defId = some body ∧
+    body.identity = idNextDeltaSeq ∧
+    ∀ (args : List Val),
+      ValidEntryArgs body args →
+      match args with
+      | [.scalar sTip] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody p defId
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ sNext : ScalarVal,
+          sNext.width = .i64 ∧ sNext.signed = false ∧ sNext.wf = true ∧
+          SatisfiesIL3NextSeq sTip.bits.toNat sNext.bits.toNat ∧
+          Behavior ep q (.returned ⟨.scalar sNext, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.scalar sNext, ⟨[]⟩⟩)
+      | _ => False
+
 noncomputable def property (p : Program) : Prop :=
   ShardAcceptsWritesContract p ∧
   ShardIsBusyContract p ∧
@@ -272,7 +306,8 @@ noncomputable def property (p : Program) : Prop :=
   IntentQuorumContract p ∧
   WatermarkAdmitsContract p ∧
   ChunkTombstoneContract p ∧
-  SplitAdmitsContract p
+  SplitAdmitsContract p ∧
+  NextDeltaSeqContract p
 
 noncomputable def specs : Specs := ⟨fun _ _ => True, property⟩
 

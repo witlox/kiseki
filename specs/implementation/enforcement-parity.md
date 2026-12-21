@@ -13615,3 +13615,40 @@ paragraph above. The owner may still reverse either.
   - That changes no code, and a verdict can still be added later.
   - The honest ENFORCED ceiling from today's WIRED rows is therefore 14
     of 45, before UNBUILT rows are built.
+
+#### I-L3 → ENFORCED: the apply's sequence step is proven (2026-12-21, item 4 of the combined order)
+
+Lemma I-L3. Unit `inplace_log_shard_kernel`, now 9/9 bodies, with the new
+`next_delta_sequence`. Bridge `BridgeLogShardKernel.bridge_I_L3`. This
+follows the I-A1 pattern, as the triage planned.
+- `append_delta_inner` sets the tip by `next_delta_sequence(tip)` (`tip + 1`,
+  saturating at `u64::MAX`) and appends one delta there. Before this it was
+  an open-coded `+= 1`.
+- The bridge proves `I_L3` through a sequence-keyed `DeltaStore`. Each step
+  either leaves a shard's logical log alone or applies one delta at the
+  kernel's next sequence, below the maximum.
+
+Named hypotheses, recorded in the row:
+- nothing else writes the delta vector;
+- the tip stays below `u64::MAX`;
+- the model's log is the logical log `1..tip`, so GC's physical prefix drop
+  is outside the map (`I_L4` governs it).
+
+Test: `each_apply_appends_above_the_tip_and_keeps_the_committed_prefix`.
+Like the I-A1 pattern, it binds existing behaviour, so it was not red
+first. The two mutants show that it bites.
+
+Checks:
+- Mutants killed: `I-L3-next-seq-repeats-tip` and `I-L3-apply-skips-kernel`.
+- `make` rc=0.
+- `make verify-lean` rc=0: 25/25 units, 155 declarations audited, replay
+  passed, kernel coverage 138/157.
+
+**Counter: 11 ENFORCED, 16 WIRED, 18 UNBUILT.** This branch is stacked on
+#504.
+
+**Owed (CI):** two required jobs hit GitHub's 15-minute limit today with
+no test failing: Clippy on #502 and BDD @smoke on #504. Each was rerun. If
+it recurs, raise the job's `timeout-minutes` or split the job.
+
+Next: I-WA8 → WIRED.

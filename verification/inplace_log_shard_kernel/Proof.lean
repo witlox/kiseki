@@ -1012,6 +1012,129 @@ private theorem split_admits_proof :
   rw [hEq] at hC ⊢
   exact hC.1
 
+private theorem symScalar_add_uint {env : SymEnv} {l r : SymScalar}
+    {w : IntWidth} {b1 b2 : BitVec 128}
+    (hL : l.eval env = ⟨w, false, b1⟩) (hR : r.eval env = ⟨w, false, b2⟩)
+    (h1 : b1.toNat < intWidthModulus w) (h2 : b2.toNat < intWidthModulus w)
+    (hSum : b1.toNat + b2.toNat < intWidthModulus w) :
+    (SymScalar.binOp .add l r).eval env =
+      ⟨w, false, BitVec.ofNat 128 (b1.toNat + b2.toNat)⟩ := by
+  dsimp only [SymScalar.eval]
+  rw [hL, hR, evalBinOpComp_eq, evalBinOp_add_unsigned_eq w h1 h2,
+      Anneal.MirSymExec.Internal.nat_mod_eq_of_lt hSum]
+
+/-! ## 9. `next_delta_sequence` (`I-L3`, `body_8`) -/
+
+private noncomputable def oneU64Args : List SymVal :=
+  [.scalar (.var 0 .i64 false)]
+
+private noncomputable def treeNextDeltaSeq : SymPathTree :=
+  match symProgExecTree (entryProgForBody Captured.program 8) [] 48
+      (symProgEntry 8 Captured.body_8 oneU64Args) with
+  | some t => t
+  | none => .ret (.conc .unit) []
+
+private theorem next_delta_seq_proof :
+    (∀ args : List Val, ValidEntryArgs Captured.body_8 args →
+      WellFormed (entryProgForBody Captured.program 8) { args := args }) ∧
+    Spec.NextDeltaSeqContract Captured.program := by
+  have hCore : ∀ (args : List Val),
+      ValidEntryArgs Captured.body_8 args →
+      match args with
+      | [.scalar sTip] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody Captured.program 8
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ sNext : ScalarVal,
+          sNext.width = .i64 ∧ sNext.signed = false ∧ sNext.wf = true ∧
+          Spec.SatisfiesIL3NextSeq sTip.bits.toNat sNext.bits.toNat ∧
+          Behavior ep q (.returned ⟨.scalar sNext, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.scalar sNext, ⟨[]⟩⟩)
+      | _ => False := by
+    intro args hMatch
+    let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hMatch
+    have hr1 : r0 = [] := checkArgsMatch_nil_iff.mp hm0
+    let ⟨b0, hv0, hTr0⟩ := checkVal_int_iff.mp hc0
+    have hArgsEq : args = [.scalar ⟨.i64, false, b0⟩] := by rw [hr0, hr1, hv0]
+    rw [hArgsEq] at hMatch ⊢
+    dsimp only
+    have hM0 := toNat_lt_modulus_of_trunc hTr0
+    let env : SymEnv := fun _ => .scalar ⟨.i64, false, b0⟩
+    have hEv0 := symScalar_var_eval env 0 .i64 b0 rfl hTr0
+    have hMap : oneU64Args.map (SymVal.eval env) = [.scalar ⟨.i64, false, b0⟩] := by
+      dsimp only [oneU64Args, List.map]
+      rw [symVal_var_eval env 0 .i64 b0 rfl hTr0]
+    have hVE : ValidEntryArgs Captured.body_8 (oneU64Args.map (SymVal.eval env)) := by
+      rw [hMap]; exact hMatch
+    let outNat : Nat := if decide (b0.toNat < Spec.u64Max) then b0.toNat + 1 else Spec.u64Max
+    let sNext : ScalarVal := ⟨.i64, false, BitVec.ofNat 128 outNat⟩
+    have hOutLtM : outNat < intWidthModulus .i64 := by
+      dsimp only [outNat]
+      cases hLt : decide (b0.toNat < Spec.u64Max) with
+      | true =>
+        rw [ite_prop_true rfl]
+        have hp := of_decide_eq_true hLt
+        exact Nat.lt_of_le_of_lt (Nat.succ_le_of_lt hp) (by decide : Spec.u64Max < intWidthModulus .i64)
+      | false =>
+        rw [ite_prop_false (by decide)]
+        decide
+    have hOutToNat : sNext.bits.toNat = outNat :=
+      Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le hOutLtM (by decide))
+    have hOutWf : sNext.wf = true := by
+      dsimp only [ScalarVal.wf, sNext]
+      have hBLt : (BitVec.ofNat 128 outNat).toNat < intWidthModulus .i64 := by
+        rw [hOutToNat]; exact hOutLtM
+      exact beq_iff_eq.mpr (truncateBits_of_toNat_lt hBLt)
+    have hHolds : SymTreeHolds (entryProgForBody Captured.program 8) env
+        (fun v => v = .scalar sNext) treeNextDeltaSeq := by
+      dsimp only [treeNextDeltaSeq, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
+      have hLMax : (BitVec.ofNat 128 18446744073709551615).toNat < intWidthModulus .i64 := by decide
+      have hL1 : (BitVec.ofNat 128 1).toNat < intWidthModulus .i64 := by decide
+      have hBvMax : (BitVec.ofNat 128 18446744073709551615).toNat = Spec.u64Max := rfl
+      have hBv1 : (BitVec.ofNat 128 1).toNat = 1 := rfl
+      have hTrMax : truncateBitsComp .i64 (BitVec.ofNat 128 18446744073709551615) =
+          BitVec.ofNat 128 18446744073709551615 := rfl
+      have hTr1 : truncateBitsComp .i64 (BitVec.ofNat 128 1) = BitVec.ofNat 128 1 := rfl
+      refine ⟨fun hFLt => ?_, fun hTLt => ?_⟩
+      · have hCmp := symBool_cmp_lt_uint hEv0 (symScalar_lit_eval_uint env .i64 _ hLMax) hM0 hLMax
+        rw [hTrMax, hCmp, hBvMax] at hFLt
+        have hNLt : ¬ (decide (b0.toNat < Spec.u64Max) = true) := by rw [hFLt]; decide
+        refine ⟨rfl, ?_⟩
+        dsimp only [SymVal.eval, SymScalar.eval, sNext, outNat]
+        rw [ite_prop_false hNLt]; rfl
+      · have hCmp := symBool_cmp_lt_uint hEv0 (symScalar_lit_eval_uint env .i64 _ hLMax) hM0 hLMax
+        rw [hTrMax, hCmp, hBvMax] at hTLt
+        have hp := of_decide_eq_true hTLt
+        have hSumLt : b0.toNat + (BitVec.ofNat 128 1).toNat < intWidthModulus .i64 := by
+          rw [hBv1]
+          exact Nat.lt_of_le_of_lt (Nat.succ_le_of_lt hp) (by decide : Spec.u64Max < intWidthModulus .i64)
+        have hAdd := symScalar_add_uint hEv0 (symScalar_lit_eval_uint env .i64 _ hL1) hM0 hL1 hSumLt
+        rw [hBv1] at hAdd
+        refine ⟨rfl, ?_⟩
+        dsimp only [SymVal.eval, sNext, outNat]
+        rw [hTr1, hAdd, ite_prop_true hTLt]
+    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 8)
+      (cuts := []) (fuel := 48) rfl rfl env hVE (t := treeNextDeltaSeq) rfl hHolds
+    dsimp only at hRes
+    rw [hMap] at hRes
+    have hSat : Spec.SatisfiesIL3NextSeq b0.toNat sNext.bits.toNat := by
+      rw [hOutToNat]
+      dsimp only [Spec.SatisfiesIL3NextSeq, outNat]
+      refine ⟨fun hLt => ?_, fun hEq => ?_⟩
+      · rw [ite_prop_true (decide_eq_true hLt)]
+        exact ⟨rfl, Nat.lt_succ_self _⟩
+      · rw [hEq, ite_prop_false (by decide)]
+    exact ⟨hRes.1, hRes.2.2.1, sNext, rfl, rfl, hOutWf, hSat, hRes.2.1, hRes.2.2.2 _ rfl⟩
+  refine ⟨?_, ⟨8, Captured.body_8, rfl, by decide, hCore⟩⟩
+  intro args hV
+  let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
+  have hr1 : r0 = [] := checkArgsMatch_nil_iff.mp hm0
+  let ⟨b0, hv0, _⟩ := checkVal_int_iff.mp hc0
+  have hEq : args = [.scalar ⟨.i64, false, b0⟩] := by rw [hr0, hr1, hv0]
+  have hC := hCore args hV
+  rw [hEq] at hC ⊢
+  exact hC.1
+
 public theorem verify : Expected.claim := by
   have hA := shard_accepts_proof
   have hB := shard_busy_proof
@@ -1021,7 +1144,8 @@ public theorem verify : Expected.claim := by
   have hW := watermark_admits_proof
   have hT := chunk_tombstones_proof
   have hSp := split_admits_proof
-  refine ⟨rfl, rfl, rfl, rfl, rfl, by decide, ?_, ⟨hA.2, hB.2, hG.2, hS.2, hQ.2, hW.2, hT.2, hSp.2⟩⟩
+  have hN := next_delta_seq_proof
+  refine ⟨rfl, rfl, rfl, rfl, rfl, by decide, ?_, ⟨hA.2, hB.2, hG.2, hS.2, hQ.2, hW.2, hT.2, hSp.2, hN.2⟩⟩
   intro defId body hFound
   cases defId with
   | zero =>
@@ -1062,6 +1186,11 @@ public theorem verify : Expected.claim := by
                 | zero =>
                   have hEq : Captured.body_7 = body := Option.some.inj hFound
                   subst hEq; exact ⟨hFound, by decide, fun args hV _ => hSp.1 args hV⟩
-                | succ _ => cases hFound
+                | succ d8 =>
+                  cases d8 with
+                  | zero =>
+                    have hEq : Captured.body_8 = body := Option.some.inj hFound
+                    subst hEq; exact ⟨hFound, by decide, fun args hV _ => hN.1 args hV⟩
+                  | succ _ => cases hFound
 
 end Proof

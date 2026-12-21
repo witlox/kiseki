@@ -431,6 +431,7 @@ REPLAY_DECLS=(
   Kiseki.Theorem.BridgeReclaimFenceKernel.bridge_I_C2b
   Kiseki.Theorem.BridgeReclaimFenceKernel.fence_refuses_under_hold
   Kiseki.Theorem.BridgeLogShardKernel.bridge_I_X3
+  Kiseki.Theorem.BridgeLogShardKernel.bridge_I_L3
   Kiseki.Theorem.BridgeLogShardKernel.bridge_I_C2_kernel
   Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_K1
   Kiseki.Theorem.BridgeKeyEnvelopeSeparation.bridge_I_L7
