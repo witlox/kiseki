@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
 --- a/crates/kiseki-server/src/audit_forward.rs
 +++ b/crates/kiseki-server/src/audit_forward.rs
-@@ -928,7 +928,7 @@
+@@ -1079,7 +1079,7 @@
+             match leader {
                  Some(leader) if leader == self.origin.raft_id => {
-                     let append =
-                         self.sink
--                            .append_from(self.origin.clone(), origin_seq, event.clone());
-+                            .append_from(ForwardOrigin { raft_id: 0, ..self.origin.clone() }, origin_seq, event.clone()); // MUTANT
-                     match tokio::time::timeout(remaining, append)
-                         .await
-                         .unwrap_or_else(|_| {
+                     let append = self.sink.append_from(
+-                        self.origin.clone(),
++                        ForwardOrigin { raft_id: 0, ..self.origin.clone() }, // MUTANT
+                         origin_incarnation,
+                         origin_seq,
+                         event.clone(),

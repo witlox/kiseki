@@ -43,10 +43,13 @@ struct AuditSnapshot {
     /// shard failed to build (#373 item 5).
     #[serde(with = "shard_pairs")]
     shards: HashMap<ShardKey, SmShard>,
-    /// The idempotency window per origin node (`AppendEventFrom`).
-    /// Defaulted so snapshots written before it still parse.
+    /// The idempotency windows per origin node (`AppendEventFrom`).
+    /// Defaulted so snapshots written before `origins` existed still parse.
+    /// A snapshot holding the pre-incarnation shape (one set per FQDN) is
+    /// refused as `InvalidData`, not misread; none exists, since no audit Raft
+    /// group has run in production.
     #[serde(default)]
-    origins: HashMap<String, BTreeSet<u64>>,
+    origins: HashMap<String, OriginWindows>,
 }
 
 /// How many recent `origin_seq`s the state machine remembers per origin
@@ -57,6 +60,20 @@ struct AuditSnapshot {
 pub const ORIGIN_WINDOW: usize = 32_768;
 
 const _: () = assert!(ORIGIN_WINDOW >= 1000 * 15 + 2000);
+
+/// How many incarnations' windows the state machine keeps per origin FQDN
+/// (S3c review F3, architect default 2026-12-21). Every server start is a new
+/// incarnation; the oldest first-seen window is evicted beyond this, so a
+/// voter cannot grow the leader's memory by rotating incarnations. An
+/// evicted incarnation belongs to a boot that has since been replaced
+/// several times, and forwarding retries only in-process, so its retries
+/// have stopped. If one still arrived it would apply again: a duplicate,
+/// never a loss.
+pub const MAX_INCARNATIONS: usize = 4;
+
+/// One origin FQDN's windows, as `(incarnation, seen origin_seqs)`, oldest
+/// first-seen first.
+pub(crate) type OriginWindows = Vec<(u64, BTreeSet<u64>)>;
 
 mod shard_pairs {
     use super::{HashMap, ShardKey, SmShard};
@@ -82,7 +99,7 @@ pub struct AuditSmInner {
     pub(crate) event_count: u64,
     pub(crate) shards: HashMap<ShardKey, SmShard>,
     /// Recently applied `origin_seq`s per origin node (`ORIGIN_WINDOW`).
-    pub(crate) origins: HashMap<String, BTreeSet<u64>>,
+    pub(crate) origins: HashMap<String, OriginWindows>,
     last_applied_log: Option<LogIdOf<C>>,
     last_membership: StoredMembershipOf<C>,
 }
@@ -151,11 +168,25 @@ impl AuditSmInner {
     fn apply_command(&mut self, cmd: &AuditCommand) -> bool {
         if let AuditCommand::AppendEventFrom {
             origin_node,
+            origin_incarnation,
             origin_seq,
             ..
         } = cmd
         {
-            let seen = self.origins.entry(origin_node.clone()).or_default();
+            let windows = self.origins.entry(origin_node.clone()).or_default();
+            let at = if let Some(i) = windows
+                .iter()
+                .position(|(inc, _)| inc == origin_incarnation)
+            {
+                i
+            } else {
+                windows.push((*origin_incarnation, BTreeSet::new()));
+                if windows.len() > MAX_INCARNATIONS {
+                    windows.remove(0);
+                }
+                windows.len() - 1
+            };
+            let seen = &mut windows[at].1;
             if !seen.insert(*origin_seq) {
                 return false;
             }
@@ -445,9 +476,14 @@ mod snapshot_tests {
     }
 
     pub(super) fn from_fqdn(fqdn: &str, seq: u64) -> AuditCommand {
+        from_incarnation(fqdn, 1, seq)
+    }
+
+    pub(super) fn from_incarnation(fqdn: &str, incarnation: u64, seq: u64) -> AuditCommand {
         let node = 0;
         AuditCommand::AppendEventFrom {
             origin_node: fqdn.to_owned(),
+            origin_incarnation: incarnation,
             origin_seq: seq,
             tenant_id: None,
             event_type: "AdminAction".into(),
@@ -553,6 +589,45 @@ mod snapshot_tests {
             .any(|e| e.description == "local" && e.origin_node.is_none()));
     }
 
+    /// S3c review F3: a node re-imaged under the same FQDN is a new
+    /// incarnation with its own window. Its numbers restart, and are not
+    /// taken as retries of the old install's; each window still dedupes.
+    #[test]
+    fn a_reimaged_origin_has_its_own_window() {
+        let mut inner = AuditSmInner::new();
+        assert!(inner.apply_command(&from_incarnation("n.example", 11, 5)));
+        assert!(
+            inner.apply_command(&from_incarnation("n.example", 22, 5)),
+            "the re-imaged node's first record was taken as a retry"
+        );
+        assert!(!inner.apply_command(&from_incarnation("n.example", 22, 5)));
+        assert!(!inner.apply_command(&from_incarnation("n.example", 11, 5)));
+    }
+
+    /// At most `MAX_INCARNATIONS` windows per FQDN, the oldest first-seen
+    /// evicted, so a voter cannot grow the leader's memory by rotating
+    /// incarnations.
+    #[test]
+    fn incarnations_per_origin_are_capped_oldest_first() {
+        let mut inner = AuditSmInner::new();
+        for inc in 1..=(MAX_INCARNATIONS as u64 + 1) {
+            assert!(inner.apply_command(&from_incarnation("n.example", inc, 1)));
+        }
+        assert_eq!(inner.origins["n.example"].len(), MAX_INCARNATIONS);
+        assert!(
+            inner.apply_command(&from_incarnation("n.example", 1, 1)),
+            "the oldest incarnation was not the one evicted"
+        );
+        assert!(
+            !inner.apply_command(&from_incarnation(
+                "n.example",
+                MAX_INCARNATIONS as u64 + 1,
+                1
+            )),
+            "the newest incarnation was evicted"
+        );
+    }
+
     /// The window is bounded per origin, and a snapshot written before it
     /// existed still parses.
     #[test]
@@ -561,7 +636,7 @@ mod snapshot_tests {
         for seq in 0..(ORIGIN_WINDOW as u64 + 10) {
             inner.apply_command(&from_origin(2, seq));
         }
-        assert_eq!(inner.origins["node-2.example"].len(), ORIGIN_WINDOW);
+        assert_eq!(inner.origins["node-2.example"][0].1.len(), ORIGIN_WINDOW);
         let old = br#"{"event_count":0,"shards":[]}"#;
         let back: AuditSnapshot = serde_json::from_slice(old).expect("old snapshot parses");
         assert!(back.origins.is_empty());

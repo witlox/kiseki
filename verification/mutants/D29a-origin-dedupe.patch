@@ -1,10 +1,10 @@
 diff --git a/crates/kiseki-audit/src/raft/state_machine.rs b/crates/kiseki-audit/src/raft/state_machine.rs
 --- a/crates/kiseki-audit/src/raft/state_machine.rs
 +++ b/crates/kiseki-audit/src/raft/state_machine.rs
-@@ -156,9 +156,8 @@
-         } = cmd
-         {
-             let seen = self.origins.entry(origin_node.clone()).or_default();
+@@ -182,9 +182,8 @@
+                 windows.len() - 1
+             };
+             let seen = &mut windows[at].1;
 -            if !seen.insert(*origin_seq) {
 -                return false;
 -            }

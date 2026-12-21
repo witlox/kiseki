@@ -41,7 +41,8 @@ type C = AuditTypeConfig;
 pub enum AppendedFrom {
     /// Newly committed.
     Applied,
-    /// Its `(origin_node, origin_seq)` was already committed: a retry.
+    /// Its `(origin_node, origin_incarnation, origin_seq)` was already
+    /// committed: a retry.
     Duplicate,
 }
 
@@ -270,7 +271,8 @@ impl OpenRaftAuditStore {
     }
 
     /// Commit a record forwarded by `origin_node`, at most once per
-    /// `(origin_node, origin_seq)` (S3c, D39e).
+    /// `(origin_node, origin_incarnation, origin_seq)` (S3c, D39e; the
+    /// incarnation is S3c review F3).
     ///
     /// `origin_node` is the FQDN the caller's certificate authenticated.
     /// Any `origin_node` on `event` is ignored: the state machine sets the
@@ -282,6 +284,7 @@ impl OpenRaftAuditStore {
     pub async fn append_from(
         &self,
         origin_node: &str,
+        origin_incarnation: u64,
         origin_seq: u64,
         event: AuditEvent,
     ) -> Result<AppendedFrom, AppendFromError> {
@@ -291,6 +294,7 @@ impl OpenRaftAuditStore {
             .raft
             .client_write(AuditCommand::AppendEventFrom {
                 origin_node: origin_node.to_owned(),
+                origin_incarnation,
                 origin_seq,
                 tenant_id: event.tenant_id.map(|o| *o.0.as_bytes()),
                 event_type: crate::raft_store::RaftAuditStore::event_type_to_str_pub(
@@ -474,15 +478,22 @@ mod restart_tests {
         };
         assert_eq!(
             store
-                .append_from("storage-2.example", 9, event.clone())
+                .append_from("storage-2.example", 1, 9, event.clone())
                 .await,
             Ok(AppendedFrom::Applied)
         );
         assert_eq!(
             store
-                .append_from("storage-2.example", 9, event.clone())
+                .append_from("storage-2.example", 1, 9, event.clone())
                 .await,
             Ok(AppendedFrom::Duplicate)
+        );
+        assert_eq!(
+            store
+                .append_from("storage-2.example", 2, 9, event.clone())
+                .await,
+            Ok(AppendedFrom::Applied),
+            "a new incarnation of the same FQDN is not a retry (S3c review F3)"
         );
         let all = store
             .query(&AuditQuery {
@@ -492,7 +503,7 @@ mod restart_tests {
                 event_type: None,
             })
             .await;
-        assert_eq!(all.len(), 1);
+        assert_eq!(all.len(), 2);
         assert_eq!(
             all[0].origin_node.as_deref(),
             Some("storage-2.example"),

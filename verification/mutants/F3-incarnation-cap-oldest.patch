@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-audit/src/raft/state_machine.rs b/crates/kiseki-audit/src/raft/state_machine.rs
+--- a/crates/kiseki-audit/src/raft/state_machine.rs
++++ b/crates/kiseki-audit/src/raft/state_machine.rs
+@@ -177,7 +177,7 @@
+             } else {
+                 windows.push((*origin_incarnation, BTreeSet::new()));
+                 if windows.len() > MAX_INCARNATIONS {
+-                    windows.remove(0);
++                    windows.remove(windows.len() - 1);
+                 }
+                 windows.len() - 1
+             };

@@ -376,6 +376,13 @@ group's leader through a second internal, node-to-node RPC,
 - The request carries no origin. The leader takes the caller's one fabric id,
   binds it to exactly one current Raft voter (D32a), and records that voter
   as the origin.
+- The request does carry `origin_incarnation` (2026-12-21): a random,
+  non-zero value taken fresh at every server start and never persisted. It
+  names no identity, but scopes the idempotency key `(origin,
+  origin_incarnation, origin_seq)`, so a restarted, re-imaged or cloned node
+  is never taken as retrying an earlier boot's records. 0 is refused. This
+  holds while forwarding retries only in-process; a durable forward queue
+  would need a key that outlives the boot.
 - A non-leader answers UNAVAILABLE and never proxies.
 - Each origin is rate-limited at 1000/s with a burst of 2000 (D32b).
 - The event type is a closed enum, so an unknown value is refused, never

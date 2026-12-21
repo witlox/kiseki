@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-audit/src/origin.rs b/crates/kiseki-audit/src/origin.rs
+--- a/crates/kiseki-audit/src/origin.rs
++++ b/crates/kiseki-audit/src/origin.rs
+@@ -69,7 +69,8 @@
+ /// leader refuses).
+ fn fresh_incarnation() -> u64 {
+     let (hi, lo) = uuid::Uuid::new_v4().as_u64_pair();
+-    let n = hi ^ lo;
++    let _ = (hi, lo);
++    let n = 0x5EED;
+     if n == 0 {
+         1
+     } else {

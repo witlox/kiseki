@@ -12,8 +12,9 @@ pub enum AuditResponse {
     Appended,
     /// Command completed.
     Ok,
-    /// An `AppendEventFrom` whose `(origin_node, origin_seq)` was already
-    /// applied: nothing appended. Last, so postcard indices stay put.
+    /// An `AppendEventFrom` whose `(origin_node, origin_incarnation,
+    /// origin_seq)` was already applied: nothing appended. Last, so
+    /// postcard indices stay put.
     Duplicate,
 }
 

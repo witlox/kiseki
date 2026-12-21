@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-audit/src/raft/openraft_store.rs b/crates/kiseki-audit/src/raft/openraft_store.rs
+--- a/crates/kiseki-audit/src/raft/openraft_store.rs
++++ b/crates/kiseki-audit/src/raft/openraft_store.rs
+@@ -293,7 +293,7 @@
+             .raft
+             .client_write(AuditCommand::AppendEventFrom {
+                 origin_node: origin_node.to_owned(),
+-                origin_incarnation,
++                origin_incarnation: 1,
+                 origin_seq,
+                 tenant_id: event.tenant_id.map(|o| *o.0.as_bytes()),
+                 event_type: crate::raft_store::RaftAuditStore::event_type_to_str_pub(

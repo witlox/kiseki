@@ -1,0 +1,19 @@
+diff --git a/crates/kiseki-audit/src/origin.rs b/crates/kiseki-audit/src/origin.rs
+--- a/crates/kiseki-audit/src/origin.rs
++++ b/crates/kiseki-audit/src/origin.rs
+@@ -68,13 +68,8 @@
+ /// 64 random bits from a v4 UUID, never 0 (proto3's unset value, which the
+ /// leader refuses).
+ fn fresh_incarnation() -> u64 {
+-    let (hi, lo) = uuid::Uuid::new_v4().as_u64_pair();
+-    let n = hi ^ lo;
+-    if n == 0 {
+-        1
+-    } else {
+-        n
+-    }
++    let _ = uuid::Uuid::new_v4();
++    0
+ }
+ 
+ #[cfg(test)]

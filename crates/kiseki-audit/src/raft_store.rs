@@ -63,8 +63,8 @@ pub enum AuditCommand {
     /// (D29a, adversary review of D29a-iii, 2026-12-19). A record
     /// forwarded from a follower may be proposed twice, for example after
     /// a timeout whose first attempt did commit; the state machine applies
-    /// one `(origin_node, origin_seq)` once. After `AppendEventAt` for the
-    /// same postcard reason.
+    /// one `(origin_node, origin_incarnation, origin_seq)` once. After
+    /// `AppendEventAt` for the same postcard reason.
     AppendEventFrom {
         /// The node that first emitted the record: its authenticated FQDN
         /// (D39e, 2026-12-20; was the Raft id). The leader sets it from the
@@ -72,6 +72,11 @@ pub enum AuditCommand {
         /// audit Raft group ran in production, so no persisted log holds the
         /// old `u64` form.
         origin_node: String,
+        /// The origin boot's incarnation (`OriginSequence`), fresh at every
+        /// server start, so no later boot shares an earlier one's window
+        /// (S3c review F3). Self-declared by a bound voter; it scopes that
+        /// voter's own windows and names no identity.
+        origin_incarnation: u64,
         /// That node's sequence number for the record, unique per origin.
         origin_seq: u64,
         /// Tenant ID (None = system shard).
@@ -95,11 +100,12 @@ impl std::fmt::Display for AuditCommand {
             Self::AppendEventFrom {
                 event_type,
                 origin_node,
+                origin_incarnation,
                 origin_seq,
                 ..
             } => write!(
                 f,
-                "AppendEventFrom({event_type}, {origin_node}/{origin_seq})"
+                "AppendEventFrom({event_type}, {origin_node}/{origin_incarnation}/{origin_seq})"
             ),
         }
     }
