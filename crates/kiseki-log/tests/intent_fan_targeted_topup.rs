@@ -231,7 +231,10 @@ fn targeted_topup_contacts_exactly_the_majority() {
         rt.handle(),
         // leader_id = Some(1) → leader IS local → no leader-first hop;
         // the 4-voter majority needs exactly two top-up acks.
-        coalescer_config(&local, peers, Some(1), Duration::from_millis(500)),
+        // 10 s, not 500 ms: a loaded CI or `make` host can stall a top-up
+        // past 500 ms, and the count below then reads a fallback (flake seen
+        // 2026-12-21, cause unconfirmed; same change as #496).
+        coalescer_config(&local, peers, Some(1), Duration::from_secs(10)),
     );
     rt.block_on(coalescer.submit(rich_intent(seq(1, 0, 1))))
         .expect("local + two targeted peers reach the 4-voter majority");

@@ -38,9 +38,18 @@ Verdicts, lowest first. A verdict needs the evidence on its line:
     UNCHECKED    nothing
     UNBUILT      notes name an issue (`#123`)
     PROVEN-ONLY  an Anneal unit, or a kernel ⇒ lemma bridge
-    WIRED        an enforcement point and caller evidence
+    WIRED        an enforcement point, caller evidence and a killed mutant
     ENFORCED     every column: WIRED's, an Anneal unit and a kernel => lemma
-                 bridge, at least one tagged scenario, and a killed mutant
+                 bridge, at least one tagged scenario, and a killed mutant;
+                 and the binding (2026-12-21): the point cites a `pub fn` of
+                 the unit's kernel whose Spec.lean contract predicate the
+                 lemma's own bridge (its name carries the ID) depends on,
+                 plus a function kernel-coverage finds calling it directly
+
+Limits of the binding, which is textual: "calling it directly" is a
+name-based match (kernel-coverage's call graph), not reachability from a
+production root; and a "killed" mutant is self-reported, the gate checks
+only that its patch applies.
 
 A row whose evidence cannot be located fails; it does not pass.
 """
@@ -90,6 +99,110 @@ def unit_claims() -> dict[str, set[str]]:
             if unit:
                 out.setdefault(unit.group(1), set()).update(ia.expand_ranges(cells[3])[0])
     return out
+
+
+def unit_kernel_files(unit: str) -> set[pathlib.Path]:
+    """The production source files an Anneal unit verifies, from its request."""
+    import json
+
+    req = ROOT / "verification" / unit / "request.json"
+    if not req.is_file():
+        return set()
+    comp = json.loads(req.read_text())["compilation"]
+    base = (req.parent / comp["source_root"]).resolve()
+    return {(base / f).resolve() for f in comp.get("source_files", [comp["crate_root"]])}
+
+
+_COVERAGE = None
+
+
+def live_kernel_fn(path: pathlib.Path, fn: str) -> bool:
+    """Whether kernel-coverage.py finds a live production caller of `fn`.
+
+    The same classification `make kernel-coverage` uses: "live" means
+    reachable from a production root, not only through a wrapper nothing
+    calls, and not only from tests.
+    """
+    global _COVERAGE
+    if _COVERAGE is None:
+        kc = load("kernel_coverage", "kernel-coverage.py")
+        index, roots = kc.build_index(kc.src_files())
+        _COVERAGE = (kc, index, roots)
+    kc, index, roots = _COVERAGE
+    return kc.classify(fn, path, index, roots)[0] == "live"
+
+
+def live_referrers(path: pathlib.Path, fn: str) -> set[str]:
+    """`path::fn` names that call kernel `fn` directly, per kernel-coverage."""
+    live_kernel_fn(path, fn)
+    kc, index, roots = _COVERAGE
+    verdict, via = kc.classify(fn, path, index, roots)
+    return set(via) if verdict == "live" else set()
+
+
+def _strip_lean(text: str) -> str:
+    text = re.sub(r"/-.*?-/", "", text, flags=re.S)
+    return re.sub(r"--[^\n]*", "", text)
+
+
+def contract_predicates(unit: str, fn: str) -> set[str]:
+    """The `Satisfies*` predicates the unit's Spec.lean contract binds to `fn`.
+
+    Spec.lean names each verified function by a `rust-path-v1::<fn>` identity
+    def, and the function's contract (`body.identity = <id>`) states the
+    predicate its result satisfies.
+    """
+    spec = ROOT / "verification" / unit / "Spec.lean"
+    if not spec.is_file():
+        return set()
+    text = _strip_lean(spec.read_text())
+    ids = {
+        m.group(1)
+        for m in re.finditer(r'def (\w+) : String := "rust-path-v1::(\w+)"', text)
+        if m.group(2) == fn
+    }
+    preds: set[str] = set()
+    decl = r"\n(?=(?:noncomputable |private |protected )*(?:theorem|def|abbrev|structure|lemma) )"
+    for block in re.split(decl, text):
+        if any(re.search(rf"body\.identity = {re.escape(i)}\b", block) for i in ids):
+            preds.update(re.findall(r"\b(Satisfies\w+)\b", block))
+    # `SatisfiesPost` is the generic MIR post-condition every contract uses;
+    # it names no lemma's predicate.
+    return preds - {"SatisfiesPost"}
+
+
+def bridge_reaches(decl: str, preds: set[str]) -> bool:
+    """Whether bridge `decl` depends, through its module's defs, on one of `preds`."""
+    module = decl.split(".")[-2]
+    f = ROOT / "verification" / "theorem" / f"{module}.lean"
+    if not f.is_file() or not preds:
+        return False
+    text = _strip_lean(f.read_text())
+    blocks = {
+        m.group(1): m.group(2)
+        for m in re.finditer(
+            r"\n(?:noncomputable |private |protected )*(?:def|theorem|abbrev|lemma|structure) (\w+)\b"
+            r"(.*?)(?=\n(?:noncomputable |private |protected )*(?:def|theorem|abbrev|lemma|structure) |\Z)",
+            text,
+            re.S,
+        )
+    }
+    seen: set[str] = set()
+    todo = [decl.split(".")[-1]]
+    while todo:
+        name = todo.pop()
+        if name in seen or name not in blocks:
+            continue
+        seen.add(name)
+        words = set(re.findall(r"\b(\w+)\b", blocks[name]))
+        if words & preds:
+            return True
+        todo.extend(w for w in words if w in blocks)
+    return False
+
+
+def lemma_token(lemma: str) -> str:
+    return lemma.replace("-", "_").replace(".", "_")
 
 
 def replay_decls() -> set[str]:
@@ -249,6 +362,57 @@ def main() -> int:
                 need.append("a runnable scenario tagged @lemma:" + lemma)
             if not mutant.startswith("killed"):
                 need.append("a killed mutant")
+            # 2026-12-21: a proof is evidence for the shipped code only if
+            # the shipped code calls *this lemma's* proven function. The
+            # enforcement point must cite a kernel function `fn` of a claimed
+            # unit such that all of these hold (adversary review of #501):
+            #  - `fn` is a `pub fn` defined in the unit's source (not any word
+            #    in the file);
+            #  - the unit's Spec.lean contract for `fn` names a `Satisfies*`
+            #    predicate that one of the row's bridges depends on, and that
+            #    bridge is this lemma's (its name carries the lemma ID), so
+            #    another lemma's predicate from the same kernel does not count;
+            #  - the row also cites a function that kernel-coverage finds
+            #    calling `fn` directly, so the cited call site is the shipped
+            #    one, not a same-named function elsewhere.
+            units = {x.strip().strip("`") for x in unit.split(",")} if unit != NONE else set()
+            bridges = [x.strip().strip("`") for x in bridge.split(",")] if bridge != NONE else []
+            token = lemma_token(lemma)
+            own = [
+                d
+                for b in bridges
+                for d in decls
+                if (d == b or d.endswith("." + b))
+                and re.search(rf"\b(?:bridge_)?{re.escape(token)}(?![0-9A-Za-z])", d.split(".")[-1])
+            ]
+            if bridges and not own:
+                need.append(f"a bridge whose name carries {token}")
+            cited = [
+                m.groups()
+                for e in (point.split("; ") if point != NONE else [])
+                if (m := re.fullmatch(r"`([^`]+)::([A-Za-z_][A-Za-z0-9_]*)`", e.strip()))
+            ]
+            cited_names = {f"{p}::{f}" for p, f in cited}
+            bound = False
+            for u in sorted(units):
+                kfiles = unit_kernel_files(u)
+                kc = load("kernel_coverage", "kernel-coverage.py")
+                for p, f in cited:
+                    kp = (ROOT / p).resolve()
+                    if kp not in kfiles or f not in kc.PUB_FN.findall(kp.read_text(errors="replace")):
+                        continue
+                    if not any(bridge_reaches(d, contract_predicates(u, f)) for d in own):
+                        continue
+                    if live_referrers(kp, f) & cited_names:
+                        bound = True
+            if not bound:
+                need.append(
+                    "an enforcement point citing a kernel `pub fn` whose contract this "
+                    "lemma's bridge depends on, together with its direct production caller"
+                )
+        if verdict == "WIRED" and not mutant.startswith("killed"):
+            # 2026-12-21: WIRED needs a falsifier, not only a call site.
+            need.append("a killed mutant")
         if need:
             errors.append(f"{lemma}: verdict {verdict} lacks " + ", ".join(need))
 
