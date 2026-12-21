@@ -11971,3 +11971,60 @@ check passed.
       - `2d3a-forwarder-prechecks`, `2d3a-refusal-retried-without-deadline`;
       - `2d3b-no-deadline`, `-substitute`, `-substitute-keeps-type`,
         `-substitute-truncates`.
+- **D29a 2d-3c built (2026-12-21, branch `parity/audit-2d3c`, stacked on
+  2d-3b):** the runtime serves the replicated audit log. The in-memory
+  `AuditLog` is no longer the server's audit store.
+  - **Lemma:** I-A1, durability and the commit path. No kernel or bridge
+    moved.
+  - **The group:**
+    - **Multi-node:** opened with `OpenRaftAuditStore::open` on the
+      dedicated Raft runtime, sharing the multiplexed listener's registry,
+      right after the control-plane group (ADR-041; mixing runtimes
+      deadlocks openraft).
+    - **Single node:** `OpenRaftAuditStore::new` with its own peer entry,
+      on the stub network.
+    - Both are durable under `KISEKI_DATA_DIR/raft`.
+  - **Writes:**
+    - `ReplicatedAudit` over the group and an `AuditForwarder`, with the
+      origin `{ cfg.node_id, the host of its own Raft peer entry }`
+      (`localhost` with none). Peers come from `admin_forward_peers`.
+    - **Transport:** with TLS, the mTLS transport from the node's own CA,
+      certificate and key; without TLS, the D39a plaintext transport.
+    - **Production flag:** the handler's flag is
+      `Profile::from_env()?.is_production()`, which fails safe on an unset
+      profile (2d-2 F5).
+  - **Handler:** mounted on `StorageAdminGrpc` when it is built, before
+    the server serves, so a node with an audit group never answers
+    `FAILED_PRECONDITION` (S3e F7(c)).
+  - **Architect default, startup refusal:** a production multi-node node
+    without TLS refuses to start ("…needs TLS: … the leader refuses a
+    plaintext forward in production (D39a)"). Its leader would refuse
+    every follower's audit forward, so every audited action on a follower
+    would fail. This settles 2d-2's "a production node without TLS, if not
+    already refused", which it was not. The BDD harness and every compose
+    file set `KISEKI_PROFILE`, so neither is affected.
+  - **Admin view (2d-1 F2):** `AuditOps::is_replicated` (default false;
+    `ReplicatedAudit` true). `/admin/audit/query` does not fan out over a
+    replicated log: the replica is the cluster view, and may trail the
+    leader. A per-node log still fans out.
+  - **Gauge:** `kiseki_audit_background_pending`, sampled from
+    `ReplicatedAudit::pending()` every 5 s.
+  - **D32c, the owed analyst question, settled:** every record now carries
+    its origin, the local path included, so D32c's `null` origin for a
+    local record no longer occurs. The field stays nullable for records
+    committed before 2d-3c and through `append_event`. This is recorded
+    here; no invariant changes.
+  - **Not done:**
+    - `spawn_rpc_server` stays for its tests; the runtime never called it.
+    - The 3-node BDD is 2d-4.
+    - Nothing unit-tests the wiring lines themselves (the handler mount,
+      the production flag, the group's runtime). 2d-4 exercises them on
+      real binaries, and the review reads them.
+  - **Tests:**
+    - `a_production_cluster_without_tls_refuses_to_start`;
+    - `the_audit_origin_is_the_own_peer_host`;
+    - `the_replicated_log_is_not_fanned_out`;
+    - `is_replicated` asserted on the real adapter.
+  - **Mutants, all killed:** `2d3c-replicated-not-fanned-out`,
+    `2d3c-adapter-is-replicated`, `2d3c-prod-plaintext-refused`,
+    `2d3c-origin-own-host`.

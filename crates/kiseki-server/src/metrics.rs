@@ -124,6 +124,10 @@ pub struct KisekiMetrics {
     pub master_key_epoch: IntGauge,
     /// How many master key epochs the node holds (current + retained).
     pub master_key_epochs_held: IntGauge,
+    /// Background audit records this node accepted and has not yet
+    /// committed (D29a 2d-3b/c). It grows while the audit group is
+    /// unreachable or refuses this node, and under a flood (D40).
+    pub audit_background_pending: IntGauge,
     /// Metadata tier on-disk bytes (`KISEKI_DATA_DIR/metadata` —
     /// compositions/views; ADR-030 "meta" tier on the system disk).
     pub storage_meta_bytes: IntGauge,
@@ -557,6 +561,15 @@ impl KisekiMetrics {
             .register(Box::new(master_key_epochs_held.clone()))
             .expect("register");
 
+        let audit_background_pending = IntGauge::new(
+            "kiseki_audit_background_pending",
+            "Background audit records accepted and not yet committed",
+        )
+        .expect("metric");
+        registry
+            .register(Box::new(audit_background_pending.clone()))
+            .expect("register");
+
         let storage_meta_bytes = IntGauge::new(
             "kiseki_storage_meta_bytes",
             "Metadata tier on-disk bytes (system disk, ADR-030 last-resort tier)",
@@ -806,6 +819,7 @@ impl KisekiMetrics {
             storage_chunk_count,
             master_key_epoch,
             master_key_epochs_held,
+            audit_background_pending,
             storage_meta_bytes,
             storage_small_bytes,
             node_metadata_capacity_bytes,

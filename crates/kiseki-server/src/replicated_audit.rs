@@ -29,7 +29,6 @@ use crate::audit_forward::{
 };
 
 /// `AuditOps` over the replicated audit group.
-#[allow(dead_code)] // First production caller: step 2d-3 (runtime wiring).
 pub struct ReplicatedAudit {
     store: Arc<OpenRaftAuditStore>,
     forwarder: Arc<AuditForwarder>,
@@ -39,7 +38,6 @@ pub struct ReplicatedAudit {
     pending: Arc<AtomicUsize>,
 }
 
-#[allow(dead_code)] // First production caller: step 2d-3 (runtime wiring).
 impl ReplicatedAudit {
     /// Reads from `store`; writes through `forwarder`. Starts the
     /// background committer on the current tokio runtime.
@@ -187,6 +185,10 @@ impl AuditOps for ReplicatedAudit {
                 "audit: the background committer has stopped; a record was not committed",
             );
         }
+    }
+
+    fn is_replicated(&self) -> bool {
+        true
     }
 
     fn query(&self, q: &AuditQuery) -> Vec<AuditEvent> {
@@ -389,6 +391,8 @@ mod tests {
         assert_eq!(queried[0].origin_node.as_deref(), Some("n1.example.org"));
         assert_eq!(audit.total_events(), 1);
         assert_eq!(audit.tip(Some(tenant)), queried[0].sequence);
+        // Every node serves this log: the admin view reads one replica.
+        assert!(audit.is_replicated());
     }
 
     /// A background record is committed too, though nothing waits for it.

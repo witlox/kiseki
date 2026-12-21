@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use kiseki_advisory::budget::BudgetConfig;
 use kiseki_advisory::grpc::AdvisoryGrpc;
-use kiseki_audit::AuditOps;
 use kiseki_control::grpc::ControlGrpc;
 use kiseki_keymanager::grpc::KeyManagerGrpc;
 use kiseki_log::grpc::LogGrpc;
@@ -316,6 +315,40 @@ fn startup_peer_verdicts(
         tracing::warn!(warning = %w, "node certificate (D38b S3b)");
     }
     Ok(())
+}
+
+/// D29a 2d-3c, following D39a: a production leader refuses a plaintext
+/// audit forward, so a production multi-node cluster without TLS could
+/// commit no follower's audit record, and every audited action on a
+/// follower would fail. Refuse to start instead, saying why.
+fn audit_transport_verdict(tls: bool, multi_node: bool, production: bool) -> Result<(), String> {
+    if production && multi_node && !tls {
+        return Err(
+            "a multi-node cluster under the production profile needs TLS: \
+                    audit records are forwarded to the audit-group leader, which \
+                    refuses a plaintext forward in production (D39a)"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// This node's audit origin: the host of its own Raft peer entry, the
+/// identity the leader binds a forward to (D32a, D39e). A single node with
+/// no peer entry is `localhost`.
+fn audit_origin_fabric_id(node_id: u64, raft_peers: &[(u64, String)]) -> String {
+    use kiseki_transport::fabric_binding::{classify_peer_host, NodeIdentity};
+    raft_peers
+        .iter()
+        .find(|(id, _)| *id == node_id)
+        .and_then(|(_, addr)| classify_peer_host(addr).ok().flatten())
+        .map_or_else(
+            || "localhost".to_owned(),
+            |identity| match identity {
+                NodeIdentity::Name(n) => n,
+                NodeIdentity::Ipv4(ip) => ip.to_string(),
+            },
+        )
 }
 
 /// The rustls config for a listener that terminates TLS itself: S3, NFS
@@ -1110,6 +1143,9 @@ pub async fn run_main(
     // machine of every shard writes it on apply; the chunk store reads it.
     let placement_overrides =
         Arc::new(kiseki_common::placement_overrides::PlacementOverrides::new());
+    // D29a 2d-3c: the multi-node audit group, opened beside the
+    // control-plane group below; a single node opens its own further down.
+    let mut audit_group: Option<Arc<kiseki_audit::raft::OpenRaftAuditStore>> = None;
     let log_store: Arc<dyn kiseki_log::LogOps + Send + Sync> = if cfg.node_id > 0
         && cfg.raft_peers.len() > 1
     {
@@ -1257,6 +1293,31 @@ pub async fn run_main(
             cfg.node_id,
             Arc::clone(&ctrl_store),
             &store_arc.raft_runtime_handle(),
+        );
+        // D29a 2d-3c: the audit group, on the same Raft runtime and the same
+        // multiplexed listener as the control-plane group (ADR-041; mixing
+        // runtimes deadlocks openraft).
+        let registry_for_audit = registry.clone();
+        let peers_for_audit = peers.clone();
+        let data_dir_for_audit = cfg.data_dir.clone();
+        let audit_rt = store_arc.raft_runtime_handle();
+        let node_for_audit = cfg.node_id;
+        audit_group = Some(
+            std::thread::spawn(move || {
+                audit_rt.block_on(async move {
+                    kiseki_audit::raft::OpenRaftAuditStore::open(
+                        node_for_audit,
+                        &peers_for_audit,
+                        data_dir_for_audit.as_deref(),
+                        Some(&registry_for_audit),
+                    )
+                    .await
+                    .map(Arc::new)
+                })
+            })
+            .join()
+            .map_err(|_| "audit raft thread panicked".to_owned())?
+            .map_err(|e| format!("audit raft init: {e}"))?,
         );
         tracing::info!(
             node_id = cfg.node_id,
@@ -1504,14 +1565,88 @@ pub async fn run_main(
         );
     }
 
-    // Audit: in-memory store. Wrapped in Arc so the admin web UI /
-    // `kiseki-admin audit query` can read events out of the same
-    // store the runtime appends to (NFS-fallback opt-in, plaintext
-    // banners, etc).
-    let audit_store: Arc<kiseki_audit::AuditLog> = Arc::new(kiseki_audit::AuditLog::new());
-    tracing::info!(events = audit_store.total_events(), "audit log: in-memory",);
-    let audit_for_ui: Arc<dyn kiseki_audit::AuditOps + Send + Sync> =
-        Arc::clone(&audit_store) as Arc<dyn kiseki_audit::AuditOps + Send + Sync>;
+    // Audit (D29a 2d-3c): the replicated audit log. Every record is
+    // committed by the audit group's leader under this node's origin key;
+    // reads serve this replica. The admin web UI and `kiseki-admin audit
+    // query` read the same log the runtime appends to.
+    let audit_production = kiseki_common::profile::Profile::from_env()?.is_production();
+    audit_transport_verdict(
+        cfg.tls.is_some(),
+        cfg.raft_peers.len() > 1,
+        audit_production,
+    )?;
+    let audit_group = if let Some(g) = audit_group {
+        g
+    } else {
+        let own: std::collections::BTreeMap<u64, String> = cfg
+            .raft_peers
+            .iter()
+            .filter(|(id, _)| *id == cfg.node_id)
+            .cloned()
+            .collect();
+        Arc::new(
+            kiseki_audit::raft::OpenRaftAuditStore::new(cfg.node_id, &own, cfg.data_dir.as_deref())
+                .await
+                .map_err(|e| format!("audit raft init: {e}"))?,
+        )
+    };
+    let audit_origin = crate::audit_forward::ForwardOrigin {
+        raft_id: cfg.node_id,
+        fabric_id: audit_origin_fabric_id(cfg.node_id, &cfg.raft_peers),
+    };
+    let audit_transport: Arc<dyn crate::audit_forward::ForwardTransport> = match cfg.tls.as_ref() {
+        Some(files) => {
+            let read = |p: &std::path::Path| {
+                std::fs::read(p).map_err(|e| format!("audit forwarding: read {}: {e}", p.display()))
+            };
+            Arc::new(crate::audit_forward::GrpcForwardTransport::new(
+                admin_peers.clone(),
+                &read(&files.ca_path)?,
+                &read(&files.cert_path)?,
+                &read(&files.key_path)?,
+            )?)
+        }
+        // D39a: a plaintext dev or test cluster declares its origin.
+        None => Arc::new(crate::audit_forward::GrpcForwardTransport::plaintext(
+            admin_peers.clone(),
+            audit_origin.fabric_id.clone(),
+        )?),
+    };
+    let audit_forward_handler = Arc::new(crate::audit_forward::AuditForwardHandler::new(
+        Arc::clone(&audit_group) as Arc<dyn crate::audit_forward::AuditForwardSink>,
+        cfg.node_id,
+        // 2d-2 review F5: from the profile, which fails safe when unset.
+        audit_production,
+    ));
+    let audit_forwarder = Arc::new(crate::audit_forward::AuditForwarder::new(
+        Arc::clone(&audit_group) as Arc<dyn crate::audit_forward::AuditForwardSink>,
+        audit_transport,
+        audit_origin,
+        Arc::new(kiseki_audit::origin::OriginSequence::new()),
+        crate::audit_forward::ForwardTiming::default(),
+    ));
+    let audit_replicated = Arc::new(crate::replicated_audit::ReplicatedAudit::new(
+        Arc::clone(&audit_group),
+        audit_forwarder,
+    )?);
+    {
+        let (audit, gauge) = (
+            Arc::clone(&audit_replicated),
+            metrics.audit_background_pending.clone(),
+        );
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+            loop {
+                tick.tick().await;
+                gauge.set(i64::try_from(audit.pending()).unwrap_or(i64::MAX));
+            }
+        });
+    }
+    let audit_for_ui: Arc<dyn kiseki_audit::AuditOps + Send + Sync> = audit_replicated;
+    tracing::info!(
+        events = audit_for_ui.total_events(),
+        "audit log: replicated (D29a)",
+    );
 
     // Metrics — built early so the cluster-fabric Arc<FabricMetrics>
     // can be threaded into the per-peer client wrappers below.
@@ -3214,13 +3349,12 @@ pub async fn run_main(
     }
     if let Some(audit_type) = security.audit_event {
         use kiseki_audit::event::AuditEvent;
-        use kiseki_audit::store::AuditOps;
         use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
         use std::time::{SystemTime, UNIX_EPOCH};
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
-        audit_store.append(AuditEvent {
+        audit_for_ui.append(AuditEvent {
             sequence: kiseki_common::ids::SequenceNumber(0),
             timestamp: DeltaTimestamp {
                 hlc: HybridLogicalClock {
@@ -3898,6 +4032,9 @@ pub async fn run_main(
         // `AuditLog` the admin UI reads, so a recorded repair is visible
         // through `/api/audit` rather than only in logs.
         .with_audit(Arc::clone(&audit_for_ui))
+        // D29a 2d-3c: mounted before the server serves, so a node with an
+        // audit group never answers FAILED_PRECONDITION (S3e review F7(c)).
+        .with_audit_forward(Arc::clone(&audit_forward_handler))
         .with_tuning_store(tuning_store)
         .with_maintenance(Arc::clone(&maintenance_mode))
         .with_evacuations(Arc::clone(&evacuation_registry))
@@ -4509,7 +4646,7 @@ pub async fn run_advisory(
 
 #[cfg(test)]
 mod startup_peer_verdict_tests {
-    use super::startup_peer_verdicts;
+    use super::{audit_origin_fabric_id, audit_transport_verdict, startup_peer_verdicts};
     use crate::config::TlsFiles;
 
     fn files_with_fabric_cert(dir: &std::path::Path, fabric_id: &str) -> TlsFiles {
@@ -4558,6 +4695,30 @@ mod startup_peer_verdict_tests {
             "no TLS: peers still checked"
         );
         assert_eq!(startup_peer_verdicts(None, 1, &ip, false), Ok(()));
+    }
+
+    /// D29a 2d-3c: a production multi-node cluster without TLS refuses to
+    /// start, since its leader would refuse every follower's audit forward
+    /// (D39a). Dev, test, a single node, or TLS start.
+    #[test]
+    fn a_production_cluster_without_tls_refuses_to_start() {
+        assert!(audit_transport_verdict(false, true, true).is_err());
+        assert_eq!(audit_transport_verdict(true, true, true), Ok(()));
+        assert_eq!(audit_transport_verdict(false, false, true), Ok(()));
+        assert_eq!(audit_transport_verdict(false, true, false), Ok(()));
+    }
+
+    /// The audit origin is the host of this node's own Raft peer entry,
+    /// normalised as the leader binds it; `localhost` with none.
+    #[test]
+    fn the_audit_origin_is_the_own_peer_host() {
+        let peers = vec![
+            (1, "N1.Example.org:9300".to_owned()),
+            (2, "10.0.0.2:9300".to_owned()),
+        ];
+        assert_eq!(audit_origin_fabric_id(1, &peers), "n1.example.org");
+        assert_eq!(audit_origin_fabric_id(2, &peers), "10.0.0.2");
+        assert_eq!(audit_origin_fabric_id(3, &peers), "localhost");
     }
 }
 

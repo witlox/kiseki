@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/replicated_audit.rs b/crates/kiseki-server/src/replicated_audit.rs
+--- a/crates/kiseki-server/src/replicated_audit.rs
++++ b/crates/kiseki-server/src/replicated_audit.rs
+@@ -188,7 +188,7 @@
+     }
+ 
+     fn is_replicated(&self) -> bool {
+-        true
++        false // MUTANT
+     }
+ 
+     fn query(&self, q: &AuditQuery) -> Vec<AuditEvent> {
