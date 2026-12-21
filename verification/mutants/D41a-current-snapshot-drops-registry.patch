@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -1133,7 +1133,7 @@
+             evicted_nodes: inner.evicted_nodes.clone(),
+             retention_holds: inner.retention_holds.clone(),
+             cluster_profile: inner.cluster_profile.clone(),
+-            unmapped_shards: inner.unmapped_shards.clone(),
++            unmapped_shards: std::collections::BTreeMap::new(), // MUTANT
+         };
+         let data = serde_json::to_vec(&snap).map_err(io::Error::other)?;
+         let meta = SnapshotMetaOf::<C> {

@@ -1330,6 +1330,73 @@ mod tests {
     use kiseki_common::ids::OrgId;
     use uuid::Uuid;
 
+    /// D41 review F1, through the real apply loop: a rejected `RecordSplit`
+    /// fires no hook, so it cannot overwrite a shard's voters or create a
+    /// group. An accepted split fires both, once.
+    #[tokio::test]
+    async fn a_rejected_split_fires_no_apply_hook() {
+        #[derive(Default)]
+        struct Recording {
+            calls: std::sync::Mutex<Vec<String>>,
+        }
+        impl ApplyHook for Recording {
+            fn on_shard_members(&self, shard_id: ShardId, _: &[NodeId]) {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("members {:?}", shard_id.0));
+            }
+            fn on_create_namespace(&self, _: &str, _: OrgId, _: ShardId, _: NodeId) {}
+            fn on_split(&self, _: &str, _: ShardId, new: ShardId, _: NodeId) {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("split {:?}", new.0));
+            }
+            fn on_merge(&self, _: &str, _: ShardId, _: ShardId) {}
+            fn on_retire(&self, _: &str, _: ShardId) {}
+        }
+        let listener = kiseki_raft::tcp_transport::RaftRpcListener::new("127.0.0.1:0".into(), None);
+        let registry = listener.registry();
+        let mut peers = BTreeMap::new();
+        peers.insert(1, "127.0.0.1:1".to_owned());
+        let hook = Arc::new(Recording::default());
+        let store = OpenRaftControlStore::new(
+            1,
+            &peers,
+            None,
+            &registry,
+            Arc::clone(&hook) as Arc<dyn ApplyHook>,
+            true,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("control store init");
+        let root_mid = kiseki_log::auto_split::compute_midpoint(&[0u8; 32], &[0xFFu8; 32]).unwrap();
+        let split = |new: u128, midpoint: [u8; 32]| ControlCommand::RecordSplit {
+            namespace_id: String::new(),
+            source_shard_id: ShardId(Uuid::from_u128(1)),
+            new_shard_id: ShardId(Uuid::from_u128(new)),
+            midpoint,
+            new_leader: NodeId(1),
+            new_members: vec![NodeId(1)],
+        };
+        // Rejected: not the midpoint; and a new id equal to the source.
+        let mut wrong = root_mid;
+        wrong[31] ^= 1;
+        for cmd in [split(7, wrong), split(1, root_mid)] {
+            let r = store.submit(cmd).await.expect("committed");
+            assert!(matches!(r, ControlResponse::SplitRejected { .. }), "{r}");
+        }
+        assert!(hook.calls.lock().unwrap().is_empty(), "{:?}", hook.calls);
+        // Accepted, then an exact retry: the hook fires once.
+        store.submit(split(7, root_mid)).await.expect("committed");
+        store.submit(split(7, root_mid)).await.expect("committed");
+        assert_eq!(hook.calls.lock().unwrap().len(), 2, "{:?}", hook.calls);
+    }
+
     /// Single-node smoke: create namespace via Raft, observe it in
     /// the state machine after submit returns.
     #[tokio::test]

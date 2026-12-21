@@ -375,12 +375,18 @@ reach the server's control-plane Raft group. The surface is 27 RPCs.
 > - A `RecordSplit` must name the caller as the new shard's leader.
 > - Still owed: the leader's relay record, "node N committed C, claiming
 >   admin A", committed before proposing.
->   Also owed: the leader checks a forwarded split's payload. A bound voter
->   can still name itself `new_leader` for a shard it does not lead, with
->   any `midpoint` or `new_members`, and `RecordSplit` apply does not check
->   the midpoint against the source range. Architect default: the leader
->   refuses a midpoint outside the source shard's `(range_start,
->   range_end)` in its own map, or `new_members` that omit `new_leader`.
+>   A split's payload is checked in control-plane **apply**, the same way
+>   on every replica, for forwarded and local proposals alike (architect
+>   verdict, 2026-12-21):
+>   - the source must have exactly one owner, and the command must name it;
+>   - the midpoint must be exactly the source range's midpoint (ADR-033 §3);
+>   - non-empty members must include the new leader;
+>   - an existing new shard id is refused unless the command is an exact
+>     retry.
+>
+>   A refused or duplicate split fires no apply hook. Still open: a bound
+>   voter can split a shard it does not lead, because the map's
+>   `leader_node` is best-effort and not checked.
 
 ### Amendment (2026-12-20): internal `ForwardAuditEvent`
 

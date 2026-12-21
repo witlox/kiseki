@@ -1223,7 +1223,8 @@ pub async fn run_main(
     };
 
     // Log store: Raft (multi-node), persistent (fjall), or in-memory.
-    let bootstrap_shard = kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1));
+    // One constant with the control plane's implicit split root (D41).
+    let bootstrap_shard = crate::cluster_control::state_machine::BOOTSTRAP_SHARD;
     let bootstrap_tenant = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1));
 
     // Holds the control-plane Raft store on multi-node deployments.

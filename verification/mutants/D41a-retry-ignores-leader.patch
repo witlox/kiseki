@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -347,7 +347,7 @@
+         }
+         if let Some(existing) = self.shard_record(*new_shard_id) {
+             let exact_retry = existing.range_start == *midpoint
+-                && existing.leader_node == *new_leader
++                && true // MUTANT
+                 && existing.members == *new_members;
+             if exact_retry {
+                 return (
