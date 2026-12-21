@@ -12313,7 +12313,8 @@ check passed.
   - **Checked alongside:** the replicated query path filters through
     `in_query_scope`, which wraps `include_in_tenant_export` and
     `visible_in_cluster_admin_view`. Only the sequence kernel had been
-    bypassed.
+    bypassed. **Corrected by the review, below:** I-A2's evidence was
+    stale in the same way, though its kernel was not bypassed.
   - **Gate gap, owed:** `lemma-obligations` checks that a row's mutant
     applies. It does not check that the mutant touches the path the server
     runs. A path switch keeps every ENFORCED row green while its mutant
@@ -12327,3 +12328,31 @@ check passed.
     patch made with uncommitted changes in the file carried those changes
     too. It now diffs against the file as it was before the mutation. The
     2d-4 patches were made with those files unchanged and apply cleanly.
+  - **Adversary review:** the I-A1 fix holds.
+    - The state machine is the only path that assigns sequences.
+    - Reusing the tip at `u64::MAX` keeps the log append-only and breaks
+      no consumer.
+    - Both mutants apply and test what they claim.
+    - **High, fixed: I-A2 had the same defect.** Its kernel still decided
+      on the live path (`AuditSmInner::query` filters through
+      `in_query_scope`). But `I-A2.patch` mutated `AuditLog::query`, and
+      re-run on a rebuilt server it survived the `@lemma:I-A2` scenario
+      (1 passed).
+      - The patch is regenerated on `AuditSmInner::query` (every shard
+        read, scope ignored), and the scenario kills it (1 failed).
+      - The row's caller citations are corrected.
+    - **Low, fixed:** the I-A1 row now says the quorum-durability conjunct
+      holds for the immediate class only. A background `append` returns
+      before its commit, and records queued at shutdown are lost (D40).
+      The row no longer lists `store.rs::append`, which the server does
+      not run, and the scenario name is now exact.
+    - **Low, owed:** stale line citations and "in-memory `AuditLog`" prose
+      in the I-A6, I-T4c, I-D2, I-N6 and I-NG23 rows. Their emission is
+      live, since they call `AuditOps` on the `ReplicatedAudit` trait
+      object, and their mutants mutate the call sites.
+    - **Info, recorded:**
+      - Installing a snapshot takes shards and tips wholesale, unchecked,
+        so a corrupt or foreign snapshot is the only realistic way to a
+        saturated tip.
+      - `I-A1-state-machine` is killed only at the saturation edge; below
+        it `tip + 1` equals the kernel.

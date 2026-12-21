@@ -1,23 +1,22 @@
-diff --git a/crates/kiseki-audit/src/store.rs b/crates/kiseki-audit/src/store.rs
-index 37a6d14..741f96c 100644
---- a/crates/kiseki-audit/src/store.rs
-+++ b/crates/kiseki-audit/src/store.rs
-@@ -175,15 +175,11 @@ impl AuditOps for AuditLog {
+diff --git a/crates/kiseki-audit/src/raft/state_machine.rs b/crates/kiseki-audit/src/raft/state_machine.rs
+--- a/crates/kiseki-audit/src/raft/state_machine.rs
++++ b/crates/kiseki-audit/src/raft/state_machine.rs
+@@ -120,16 +120,10 @@
  
-     fn query(&self, q: &AuditQuery) -> Vec<AuditEvent> {
-         let shards = self.shards.lock().lock_or_die("store.shards");
--        let key = q.tenant_id.map_or(ShardKey::System, ShardKey::Tenant);
--        let Some(shard) = shards.get(&key) else {
+     /// Query events from the state machine.
+     pub(crate) fn query(&self, q: &AuditQuery) -> Vec<AuditEvent> {
+-        let key = q
+-            .tenant_id
+-            .map_or(ShardKey::System, |o| ShardKey::Tenant(*o.0.as_bytes()));
+-        let Some(shard) = self.shards.get(&key) else {
 -            return Vec::new();
 -        };
--
 -        shard
 -            .events
 -            .iter()
--            .filter(|e| in_query_scope(e.tenant_id, q.tenant_id))
+-            .filter(|e| crate::store::in_query_scope(e.tenant_id, q.tenant_id))
 +        // MUTANT (I-A2): every shard is read and the kernel scope is ignored.
-+        let _ = in_query_scope;
-+        shards
++        self.shards
 +            .values()
 +            .flat_map(|s| s.events.iter())
              .filter(|e| e.sequence >= q.from)
