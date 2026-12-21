@@ -322,8 +322,28 @@ impl<T: ChunkOps + Send + Sync + 'static> SyncBridge<T> {
         self
     }
 
-    fn reclaim_allowed(&self) -> bool {
-        self.fence.as_ref().is_none_or(|f| f.reclaim_allowed())
+    /// Run one reclaim on the inner store inside the fence: refused with
+    /// `RetentionHoldActive` while the fence is closed, and the fence
+    /// cannot close until it returns.
+    fn fenced(
+        &self,
+        chunk_id: &ChunkId,
+        op: impl FnOnce(&mut T) -> Result<bool, ChunkError>,
+    ) -> Result<bool, ChunkError> {
+        let Some(f) = self.fence.as_ref() else {
+            return op(&mut self.inner.write());
+        };
+        let mut op = Some(op);
+        let mut out = None;
+        let ran = f.reclaim(&mut || {
+            if let Some(op) = op.take() {
+                out = Some(op(&mut self.inner.write()));
+            }
+        });
+        if !ran {
+            return Err(ChunkError::RetentionHoldActive(*chunk_id));
+        }
+        out.unwrap_or(Ok(false))
     }
 
     /// Borrow the inner lock (test helper / integration glue).
@@ -405,10 +425,12 @@ impl<T: ChunkOps + Send + Sync + 'static> AsyncChunkOps for SyncBridge<T> {
     }
 
     async fn gc(&self) -> u64 {
-        if !self.reclaim_allowed() {
-            return 0;
+        match self.fence.as_ref() {
+            // I-C2b: each chunk is freed inside the fence, so a hold that
+            // arrives mid-sweep stops the sweep.
+            Some(f) => self.inner.write().gc_fenced(&|free| f.reclaim(free)),
+            None => self.inner.write().gc(),
         }
-        self.inner.write().gc()
     }
 
     async fn refcount(&self, chunk_id: &ChunkId) -> Result<u64, ChunkError> {
@@ -461,14 +483,15 @@ impl<T: ChunkOps + Send + Sync + 'static> AsyncChunkOps for SyncBridge<T> {
         chunk_id: &ChunkId,
         fragment_index: u32,
     ) -> Result<bool, ChunkError> {
-        if !self.reclaim_allowed() {
-            return Err(ChunkError::RetentionHoldActive(*chunk_id));
-        }
-        self.inner.write().delete_fragment(chunk_id, fragment_index)
+        self.fenced(chunk_id, |inner| {
+            inner.delete_fragment(chunk_id, fragment_index)
+        })
     }
 
     async fn delete_chunk_force(&self, chunk_id: &ChunkId) -> Result<bool, ChunkError> {
-        self.inner.write().delete_chunk_force(chunk_id)
+        // Review of the I-C2b build (M1): the test-knob force delete is a
+        // reclaim too, and is fenced like the rest.
+        self.fenced(chunk_id, |inner| inner.delete_chunk_force(chunk_id))
     }
 
     async fn list_fragments(&self, chunk_id: &ChunkId) -> Vec<u32> {
@@ -590,6 +613,55 @@ mod tests {
         fence.set_caught_up(true);
         assert_eq!(bridge.gc().await, 1, "an open fence must let gc reclaim");
         assert!(bridge.delete_fragment(&frag, 0).await.expect("delete"));
+    }
+
+    /// Review of the I-C2b build (H1): the fence is consulted per chunk,
+    /// so a hold that lands mid-sweep stops the sweep. Here the fence lets
+    /// the first chunk go and refuses the rest.
+    #[tokio::test]
+    async fn a_hold_arriving_mid_sweep_stops_the_sweep() {
+        let mut store = store_with_pool("p");
+        for b in [0xC1u8, 0xC2, 0xC3] {
+            let env = make_envelope(b);
+            let id = env.chunk_id;
+            store.write_chunk(env, "p").expect("write");
+            store.decrement_refcount(&id).expect("decrement");
+        }
+        let allowed = std::cell::Cell::new(1u32);
+        let freed = store.gc_fenced(&|free| {
+            if allowed.get() == 0 {
+                return false;
+            }
+            allowed.set(allowed.get() - 1);
+            free();
+            true
+        });
+        assert_eq!(freed, 1, "the sweep went on after the fence closed");
+        assert_eq!(store.gc(), 2, "the refused chunks are still there");
+    }
+
+    /// Review of the I-C2b build (M1): the test-knob force delete is
+    /// fenced like every other reclaim.
+    #[tokio::test]
+    async fn a_closed_reclaim_fence_stops_the_force_delete() {
+        let fence = std::sync::Arc::new(crate::ReclaimFence::new());
+        fence.set_caught_up(true);
+        fence.set_held(1);
+        let bridge =
+            SyncBridge::new(store_with_pool("p")).with_reclaim_fence(std::sync::Arc::clone(&fence));
+        let env = make_envelope(0xD1);
+        let chunk_id = env.chunk_id;
+        bridge.write_chunk(env, "p").await.expect("write");
+        assert!(matches!(
+            bridge.delete_chunk_force(&chunk_id).await,
+            Err(crate::ChunkError::RetentionHoldActive(_))
+        ));
+        assert!(bridge.read_chunk(&chunk_id, None).await.is_ok());
+        fence.set_held(0);
+        assert!(bridge
+            .delete_chunk_force(&chunk_id)
+            .await
+            .expect("force delete"));
     }
 
     /// `SyncBridge` is a real bridge: writing through the async API

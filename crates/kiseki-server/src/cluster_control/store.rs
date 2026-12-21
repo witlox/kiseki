@@ -688,6 +688,7 @@ impl OpenRaftControlStore {
         }
         // ADR-051 rev 2 / D28e: the local chunk store's reclaim fence
         // reads the replicated hold count.
+        let reclaim_fence_for_hook = reclaim_fence.clone();
         if let Some(f) = reclaim_fence {
             state_machine = state_machine.with_reclaim_fence(f);
         }
@@ -730,9 +731,17 @@ impl OpenRaftControlStore {
         // — otherwise the leader's first AppendEntries on followers
         // races against group registration and the follower returns
         // unknown_shard.
-        registry.register_shard::<C, ControlStateMachine>(
+        // D28e (review of the I-C2b build, H1): a follower closes its
+        // reclaim fence for an incoming entry before it can ack it, so a
+        // hold acked once every voter appended it is never missed by a
+        // voter that has not applied it yet.
+        let on_append: Option<Arc<dyn Fn(u64) + Send + Sync>> = reclaim_fence_for_hook.map(|f| {
+            Arc::new(move |index: u64| f.note_appended(index)) as Arc<dyn Fn(u64) + Send + Sync>
+        });
+        registry.register_shard_with_append_hook::<C, ControlStateMachine>(
             CONTROL_RAFT_GROUP_ID,
             Arc::new(raft.clone()),
+            on_append,
         );
 
         if bootstrap && !already_initialized {
@@ -1735,5 +1744,100 @@ mod tests {
             &[("ns-post-attach".to_owned(), tenant, gold_tier_fidelity())],
             "pre-attach call skipped; post-attach call forwarded with fidelity",
         );
+    }
+
+    /// Review of the I-C2b build (H1): the leader acks a control write once
+    /// every voter has appended it, not applied it. Each follower must have
+    /// closed its reclaim fence for the entry before it could ack, so when
+    /// the write returns every follower's fence has noted the entry.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn every_follower_notes_an_acked_entry_before_acking_it() {
+        let ports: Vec<u16> = (0..3)
+            .map(|_| {
+                std::net::TcpListener::bind("127.0.0.1:0")
+                    .and_then(|l| l.local_addr())
+                    .map(|a| a.port())
+                    .expect("a free local port")
+            })
+            .collect();
+        let peers: BTreeMap<u64, String> = ports
+            .iter()
+            .enumerate()
+            .map(|(i, p)| ((i + 1) as u64, format!("127.0.0.1:{p}")))
+            .collect();
+        let mut stores = Vec::new();
+        let mut fences = Vec::new();
+        for (i, p) in ports.iter().enumerate() {
+            let listener =
+                kiseki_raft::tcp_transport::RaftRpcListener::new(format!("127.0.0.1:{p}"), None);
+            let registry = listener.registry();
+            tokio::spawn(async move {
+                let _ = listener.run().await;
+            });
+            let fence = Arc::new(kiseki_chunk::ReclaimFence::new());
+            fences.push(Arc::clone(&fence));
+            stores.push(
+                OpenRaftControlStore::new(
+                    (i + 1) as u64,
+                    &peers,
+                    None,
+                    &registry,
+                    Arc::new(NoopApplyHook),
+                    i == 0,
+                    None,
+                    None,
+                    Some(fence),
+                )
+                .await
+                .expect("control store init"),
+            );
+        }
+        let cmd = |n: u128| ControlCommand::CreateNamespace {
+            namespace_id: format!("ns-{n}"),
+            tenant_id: OrgId(Uuid::from_u128(1)),
+            shards: vec![super::super::commands::ShardRecord {
+                shard_id: ShardId(Uuid::from_u128(n)),
+                range_start: [0u8; 32],
+                range_end: [0xFFu8; 32],
+                leader_node: NodeId(1),
+                members: vec![],
+            }],
+            fidelity: NamespaceFidelity::default(),
+        };
+        // Write through whichever node leads, once one is elected.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let leader = 'found: loop {
+            for (i, s) in stores.iter().enumerate() {
+                if s.submit_and_wait_for_voters(cmd(1), std::time::Duration::from_secs(10))
+                    .await
+                    .is_ok()
+                {
+                    break 'found i;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no leader accepted a write"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        };
+        let index = stores[leader]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .last_applied
+            .as_ref()
+            .map(RaftLogId::index)
+            .expect("the leader applied the write");
+        for (i, f) in fences.iter().enumerate() {
+            if i != leader {
+                assert!(
+                    f.appended() >= index,
+                    "follower {} acked entry {index} with its fence noting only {}",
+                    i + 1,
+                    f.appended()
+                );
+            }
+        }
     }
 }

@@ -998,6 +998,11 @@ impl RaftStateMachine<C> for ControlStateMachine {
             namespaces_after = inner.namespaces.len();
             if let Some(fence) = self.reclaim_fence.as_ref() {
                 fence.set_held(inner.retention_holds.len());
+                // After `held`: the fence reopens for an appended entry
+                // only once its holds are counted.
+                if let Some(id) = inner.last_applied_log.as_ref() {
+                    fence.set_applied(openraft::log_id::RaftLogId::index(id));
+                }
             }
         }
         // Update the namespace gauge once per apply batch; the
@@ -1115,6 +1120,9 @@ impl RaftStateMachine<C> for ControlStateMachine {
         inner.unmapped_shards = snap.unmapped_shards;
         if let Some(fence) = self.reclaim_fence.as_ref() {
             fence.set_held(inner.retention_holds.len());
+            if let Some(id) = meta.last_log_id.as_ref() {
+                fence.set_applied(openraft::log_id::RaftLogId::index(id));
+            }
         }
         inner.last_applied_log = meta.last_log_id;
         inner.last_membership = meta.last_membership.clone();

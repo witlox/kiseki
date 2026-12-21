@@ -169,7 +169,19 @@ pub trait ChunkOps {
 
     /// Run GC: delete chunks with refcount=0 and no retention holds.
     /// Returns the number of chunks deleted.
-    fn gc(&mut self) -> u64;
+    fn gc(&mut self) -> u64 {
+        self.gc_fenced(&|free: &mut dyn FnMut()| {
+            free();
+            true
+        })
+    }
+
+    /// GC with every chunk's physical free passed to `fenced`, which runs
+    /// it only while reclaim is allowed and returns whether it did. The
+    /// sweep stops at the first refusal, so a retention hold that arrives
+    /// mid-sweep stops it (`I-C2b`; review of the I-C2b build, H1). The
+    /// default treats the whole sweep as one free.
+    fn gc_fenced(&mut self, fenced: &dyn Fn(&mut dyn FnMut()) -> bool) -> u64;
 
     /// Get the refcount for a chunk.
     fn refcount(&self, chunk_id: &ChunkId) -> Result<u64, ChunkError>;
@@ -706,7 +718,7 @@ impl ChunkOps for ChunkStore {
         Ok(())
     }
 
-    fn gc(&mut self) -> u64 {
+    fn gc_fenced(&mut self, fenced: &dyn Fn(&mut dyn FnMut()) -> bool) -> u64 {
         let mut chunks = self.chunks.lock();
         let to_remove: Vec<ChunkId> = chunks
             .iter()
@@ -714,14 +726,19 @@ impl ChunkOps for ChunkStore {
             .map(|(id, _)| *id)
             .collect();
 
-        let count = to_remove.len() as u64;
-
+        let mut count = 0u64;
         let mut pools = self.pools.lock();
         for id in &to_remove {
-            if let Some(entry) = chunks.remove(id) {
-                if let Some(pool) = pools.get_mut(&entry.pool) {
-                    pool.used_bytes = pool.used_bytes.saturating_sub(entry.stored_bytes);
+            let freed = fenced(&mut || {
+                if let Some(entry) = chunks.remove(id) {
+                    if let Some(pool) = pools.get_mut(&entry.pool) {
+                        pool.used_bytes = pool.used_bytes.saturating_sub(entry.stored_bytes);
+                    }
+                    count += 1;
                 }
+            });
+            if !freed {
+                break;
             }
         }
 

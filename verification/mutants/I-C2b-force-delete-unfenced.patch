@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-chunk/src/async_ops.rs b/crates/kiseki-chunk/src/async_ops.rs
+--- a/crates/kiseki-chunk/src/async_ops.rs
++++ b/crates/kiseki-chunk/src/async_ops.rs
+@@ -491,7 +491,7 @@
+     async fn delete_chunk_force(&self, chunk_id: &ChunkId) -> Result<bool, ChunkError> {
+         // Review of the I-C2b build (M1): the test-knob force delete is a
+         // reclaim too, and is fenced like the rest.
+-        self.fenced(chunk_id, |inner| inner.delete_chunk_force(chunk_id))
++        self.inner.write().delete_chunk_force(chunk_id) // MUTANT: the force delete skips the fence
+     }
+ 
+     async fn list_fragments(&self, chunk_id: &ChunkId) -> Vec<u32> {
