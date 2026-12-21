@@ -11635,3 +11635,17 @@ check passed.
       reads its meta in a second lock acquisition, a torn snapshot under a
       concurrent apply, still survives every test. It is owed with F1's
       concurrency test.
+- **2d-1 review F1 fixed (2026-12-21, branch
+  `fix/snapshot-persist-monotonic`):** a persisted snapshot can no longer
+  regress or tear.
+  - **Lemma:** I-A1, and log-shard durability (I-L), since both use the
+    shared `kiseki_raft::snapshot_file::persist_snapshot`. No kernel or
+    bridge moved, so `make verify-lean` was not run.
+  - **Rule:** writes to one snapshot path are serialized process-wide. A
+    write whose `last_log_id` index is below the file's is skipped, and an
+    unreadable file is replaced.
+  - Tests, mutants and what remains are in
+    `specs/escalations/2026-12-21-snapshot-build-and-install-can-regress-the-persisted-snapshot.md`.
+  - **Still owed from 2d-1 review F9:** a `build_snapshot` that reads its
+    meta in a second lock acquisition, a torn snapshot under a concurrent
+    apply, survives every test.
