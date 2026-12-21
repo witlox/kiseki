@@ -523,25 +523,45 @@ fn committer_spawn_incorporates_intent_into_the_log() {
     let (n3, _d3) = spawn_durable_node(3, &addrs[2], &peers);
 
     n1.initialize_shard(test_shard()).expect("init membership");
-    std::thread::sleep(Duration::from_secs(4)); // election + supervisors running
+
+    // Readiness poll (the #242 pattern), not a blind sleep: under load a
+    // fixed 4 s can end before the election, and the seed need not win it.
+    let rt = make_runtime();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let leader_id = loop {
+        if let Ok(info) = rt.block_on(LogOps::shard_health(&n1, test_shard())) {
+            if let Some(leader) = info.leader {
+                break leader.0;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no shard leader elected within 120s",
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let leader = match leader_id {
+        1 => &n1,
+        2 => &n2,
+        _ => &n3,
+    };
 
     // Pre-populate the leader's local intent store. Under LeaderSink the leader
     // is the sole incorporator and drains its OWN store (the fan includes the
-    // leader), so its supervisor incorporates these on the next drain tick —
-    // end to end into the Raft log. (n1 is the seed and the elected leader.)
-    let store = n1.intent_store(test_shard()).unwrap();
+    // leader), so its supervisor incorporates these on a drain tick — end to
+    // end into the Raft log.
+    let store = leader.intent_store(test_shard()).unwrap();
     store.put(rich_intent(seq(40, 0, 1), None)).unwrap();
     store.put(rich_intent(seq(41, 0, 1), None)).unwrap();
 
-    let rt = make_runtime();
+    // The supervisor detects leadership and recovers before it drains, so
+    // the bound is generous; it is a deadline, not a sleep.
+    let deadline = Instant::now() + Duration::from_secs(60);
     let mut incorporated = false;
-    for _ in 0..240 {
+    while Instant::now() < deadline {
         let drained = store.pending_len().unwrap() == 0;
         let tip = rt
-            .block_on(async {
-                use kiseki_log::traits::LogOps;
-                LogOps::shard_health(&n1, test_shard()).await
-            })
+            .block_on(LogOps::shard_health(leader, test_shard()))
             .map_or(0, |i| i.tip.0);
         if drained && tip >= 2 {
             incorporated = true;
