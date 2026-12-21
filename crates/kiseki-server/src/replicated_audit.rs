@@ -119,6 +119,29 @@ mod tests {
         }
     }
 
+    /// A group whose leader is this node and already holds every key: an
+    /// earlier attempt committed it.
+    struct AlreadyCommitted;
+
+    #[async_trait::async_trait]
+    impl AuditForwardSink for AlreadyCommitted {
+        async fn current_leader(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn voters(&self) -> Vec<(u64, String)> {
+            Vec::new()
+        }
+        async fn append_from(
+            &self,
+            _: ForwardOrigin,
+            _: u64,
+            _: u64,
+            _: AuditEvent,
+        ) -> Result<crate::audit_forward::Appended, SinkError> {
+            Ok(crate::audit_forward::Appended::Duplicate)
+        }
+    }
+
     /// A group with no leader: nothing ever commits.
     struct Leaderless;
 
@@ -206,7 +229,8 @@ mod tests {
     async fn an_immediate_record_is_committed_before_it_resolves() {
         let (_store, audit) = single_node().await;
         audit.append_committed(emitted("now")).await.unwrap();
-        // No waiting: the commit resolved after apply, so it is readable.
+        // No waiting: this node leads, and the commit resolved after its
+        // apply. A follower's replica may still trail at this point.
         let tenant = OrgId(uuid::Uuid::from_u128(7));
         let got = audit.tenant_export(tenant);
         assert_eq!(got.len(), 1);
@@ -245,6 +269,22 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(audit.total_events(), 1);
+    }
+
+    /// A duplicate is a commit an earlier attempt made, so the effect may
+    /// proceed (2d-1 review F9).
+    #[tokio::test]
+    async fn a_duplicate_counts_as_committed() {
+        let (store, _) = single_node().await;
+        let forwarder = Arc::new(AuditForwarder::new(
+            Arc::new(AlreadyCommitted),
+            Arc::new(NoTransport),
+            origin(),
+            Arc::new(kiseki_audit::origin::OriginSequence::new()),
+            timing(),
+        ));
+        let audit = ReplicatedAudit::new(store, forwarder);
+        assert!(audit.append_committed(emitted("again")).await.is_ok());
     }
 
     /// With no leader, `append_committed` fails within the deadline, so the

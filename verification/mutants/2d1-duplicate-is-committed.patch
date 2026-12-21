@@ -1,0 +1,17 @@
+diff --git a/crates/kiseki-server/src/replicated_audit.rs b/crates/kiseki-server/src/replicated_audit.rs
+--- a/crates/kiseki-server/src/replicated_audit.rs
++++ b/crates/kiseki-server/src/replicated_audit.rs
+@@ -84,7 +84,12 @@
+             self.forwarder
+                 .commit(&event)
+                 .await
+-                .map(|_| ())
++                .and_then(|a| match a {
++                    crate::audit_forward::Appended::Duplicate => Err(
++                        crate::audit_forward::ForwardFailure::Refused(String::new()),
++                    ), // MUTANT
++                    crate::audit_forward::Appended::Applied => Ok(()),
++                })
+                 .map_err(|e| {
+                     tracing::warn!(error = ?e, "audit: an immediate record was not committed");
+                     AuditError::from(e)

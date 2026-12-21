@@ -305,10 +305,12 @@ impl AuditStateMachine {
     }
 }
 
-/// Lock the shared state; a poisoned lock is recovered, since every write
-/// under it is a whole entry and leaves the state consistent.
+/// Lock the shared state. Raft state is a data-path lock: a panic under
+/// it can leave an entry half-applied (`last_applied_log` is set before
+/// `apply_command`), so poison is fatal, per `kiseki_common::locks`.
 pub(crate) fn lock(m: &std::sync::Mutex<AuditSmInner>) -> std::sync::MutexGuard<'_, AuditSmInner> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    use kiseki_common::locks::LockOrDie as _;
+    m.lock().lock_or_die("audit.state_machine")
 }
 
 impl RaftSnapshotBuilder<C> for AuditStateMachine {
