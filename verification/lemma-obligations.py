@@ -92,6 +92,37 @@ def unit_claims() -> dict[str, set[str]]:
     return out
 
 
+def unit_kernel_files(unit: str) -> set[pathlib.Path]:
+    """The production source files an Anneal unit verifies, from its request."""
+    import json
+
+    req = ROOT / "verification" / unit / "request.json"
+    if not req.is_file():
+        return set()
+    comp = json.loads(req.read_text())["compilation"]
+    base = (req.parent / comp["source_root"]).resolve()
+    return {(base / f).resolve() for f in comp.get("source_files", [comp["crate_root"]])}
+
+
+_COVERAGE = None
+
+
+def live_kernel_fn(path: pathlib.Path, fn: str) -> bool:
+    """Whether kernel-coverage.py finds a live production caller of `fn`.
+
+    The same classification `make kernel-coverage` uses: "live" means
+    reachable from a production root, not only through a wrapper nothing
+    calls, and not only from tests.
+    """
+    global _COVERAGE
+    if _COVERAGE is None:
+        kc = load("kernel_coverage", "kernel-coverage.py")
+        index, roots = kc.build_index(kc.src_files())
+        _COVERAGE = (kc, index, roots)
+    kc, index, roots = _COVERAGE
+    return kc.classify(fn, path, index, roots)[0] == "live"
+
+
 def replay_decls() -> set[str]:
     text = VERIFY_SH.read_text()
     block = text.split("REPLAY_DECLS=(", 1)[1].split("\n)", 1)[0]
@@ -249,6 +280,30 @@ def main() -> int:
                 need.append("a runnable scenario tagged @lemma:" + lemma)
             if not mutant.startswith("killed"):
                 need.append("a killed mutant")
+            # 2026-12-21: a proof is evidence for the shipped code only if
+            # the shipped code calls it. The enforcement point must name a
+            # function of a claimed unit's kernel that has a live production
+            # caller. Before this, a row whose shipped decision was not the
+            # kernel's (I-L4, I-C2b) passed as ENFORCED.
+            units = {x.strip().strip("`") for x in unit.split(",")} if unit != NONE else set()
+            kfiles = set().union(*(unit_kernel_files(u) for u in units)) if units else set()
+            cited = [
+                m.groups()
+                for e in (point.split("; ") if point != NONE else [])
+                if (m := re.fullmatch(r"`([^`]+)::([A-Za-z_][A-Za-z0-9_]*)`", e.strip()))
+            ]
+            if not any(
+                (ROOT / p).resolve() in kfiles and live_kernel_fn((ROOT / p).resolve(), f)
+                for p, f in cited
+            ):
+                need.append(
+                    "an enforcement point naming a live-called function of "
+                    + (", ".join(sorted(units)) or "its unit")
+                    + "'s kernel"
+                )
+        if verdict == "WIRED" and not mutant.startswith("killed"):
+            # 2026-12-21: WIRED needs a falsifier, not only a call site.
+            need.append("a killed mutant")
         if need:
             errors.append(f"{lemma}: verdict {verdict} lacks " + ", ".join(need))
 

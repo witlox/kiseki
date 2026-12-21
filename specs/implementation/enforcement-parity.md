@@ -13376,3 +13376,29 @@ rows.
 6. I-N3 and I-L2 → ENFORCED.
 7. I-A7 → WIRED.
 8. If D27a is decided: I-V1, I-V3 and I-CS2.
+
+#### Gate fixes built (2026-12-21, item 1 of the combined order)
+
+`verification/lemma-obligations.py`:
+- **ENFORCED** now requires an enforcement point naming a function of a
+  claimed unit's kernel (from the unit's `request.json` source files) that
+  `kernel-coverage.py`'s `classify` reports as `live`.
+- **WIRED** now requires a killed mutant.
+
+Rows fixed:
+- I-A1 and I-A2 lacked the citation: I-A1 named only the state machine, and
+  I-A2 the wrapper `in_query_scope`.
+- Both kernels have live callers (`next_audit_sequence` from
+  `raft/state_machine.rs::apply_command`; `include_in_tenant_export` via
+  `in_query_scope`), so both rows now cite the kernel function. This was a
+  citation gap, not an enforcement gap.
+
+Results:
+- Real tree: OK, figures unchanged (9 / 17 / 19).
+- Negative tests on a copy of the tree, all three FAIL as they should:
+  - I-L4 set to ENFORCED fails (no live-called function of its kernels);
+  - I-C2b set to ENFORCED fails the same way;
+  - I-L3's mutant cell emptied fails ("WIRED lacks a killed mutant").
+- Before the fix, the first two passed.
+
+The map's verdict definitions are updated to match.
