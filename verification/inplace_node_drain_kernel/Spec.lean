@@ -30,6 +30,7 @@ def idAcceptsLead : String := "rust-path-v1::node_accepts_new_leadership"
 def idCanEvict : String := "rust-path-v1::can_evict_draining_node"
 def idPromoteLearner : String := "rust-path-v1::can_promote_caught_up_learner"
 def idMigrationCap : String := "rust-path-v1::migration_within_concurrency_cap"
+def idRemovalFloor : String := "rust-path-v1::voter_removal_keeps_floor"
 
 def SatisfiesIN4 (candidates targetVoterShards rf : Nat) (canDrain : Bool) : Prop :=
   (canDrain = true ↔ (targetVoterShards = 0 ∨ rf ≤ candidates)) ∧
@@ -65,6 +66,17 @@ def SatisfiesISF3LearnerPromote (learnerSeq leaderSeq : Nat) (ok : Bool) : Prop 
 
 def SatisfiesISF4MigrationCap (inFlight numNodes : Nat) (ok : Bool) : Prop :=
   ok = true ↔ inFlight ≤ Nat.max 1 (numNodes / 10)
+
+/-- `I-N3`: a draining voter may be removed only while at least `rf`
+    healthy voters remain. -/
+def SatisfiesIN3RemovalFloor (healthy rf : Nat) (ok : Bool) : Prop :=
+  ok = true ↔ rf ≤ healthy
+
+/-- Non-vacuity: the floor admits at RF and refuses one below. -/
+theorem removal_floor_nonvacuous :
+    SatisfiesIN3RemovalFloor 3 3 true ∧ SatisfiesIN3RemovalFloor 2 3 false := by
+  dsimp only [SatisfiesIN3RemovalFloor]
+  decide
 
 /-- Non-vacuity witnesses across `RF=3` drain, `CancelDrain`, eviction, and `I-SF4` cap. -/
 theorem node_drain_kernel_nonvacuous :
@@ -219,6 +231,23 @@ noncomputable def MigrationCapContract (p : Program) : Prop :=
           SatisfiesPost ep q (fun out => out = .returned ⟨.bool ok, ⟨[]⟩⟩)
       | _ => False
 
+noncomputable def RemovalFloorContract (p : Program) : Prop :=
+  ∃ (defId : DefId) (body : Body),
+    Trusted.MirSemantics.getElem? p.bodies defId = some body ∧
+    body.identity = idRemovalFloor ∧
+    ∀ (args : List Val),
+      ValidEntryArgs body args →
+      match args with
+      | [.scalar sHealthy, .scalar sRf] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody p defId
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ ok : Bool,
+          SatisfiesIN3RemovalFloor sHealthy.bits.toNat sRf.bits.toNat ok ∧
+          Behavior ep q (.returned ⟨.bool ok, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.bool ok, ⟨[]⟩⟩)
+      | _ => False
+
 noncomputable def property (p : Program) : Prop :=
   CanDrainContract p ∧
   NodeTransitionContract p ∧
@@ -226,7 +255,8 @@ noncomputable def property (p : Program) : Prop :=
   AcceptsLeadershipContract p ∧
   CanEvictContract p ∧
   PromoteLearnerContract p ∧
-  MigrationCapContract p
+  MigrationCapContract p ∧
+  RemovalFloorContract p
 
 noncomputable def specs : Specs := ⟨fun _ _ => True, property⟩
 

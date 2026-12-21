@@ -13880,3 +13880,23 @@ I-WA8 build runs before merge.
 - The other Lows are stated in the row.
 - Mutants: 6 new killed, `I-WA8.patch` regenerated, and every I-WA8 patch
   applies.
+
+**I-N3 → ENFORCED (2026-12-21, item 6).**
+- The drain driver's removal floor (`healthy.len() >= rf`) is now the
+  kernel `voter_removal_keeps_floor`, proven as body_7 of
+  `inplace_node_drain_kernel`.
+- `BridgeNodeDrainKernel.bridge_I_N3` proves `I_N3` from that kernel under
+  `DrainByFloor`, by induction over the trace (`floor_holds`).
+- Mutants `I-N3-floor-kernel-off-by-one` and `I-N3-plan-ignores-floor`
+  were killed. `make` passes, and the Lean build passes with 158
+  declarations and the nanoda replay.
+- Lemma gate after merging `main` (which has #506):
+  **12 ENFORCED / 16 WIRED / 17 UNBUILT**, re-run by `lemma-obligations`.
+- The adversary review says it holds with amendments; the amendments are
+  in the row:
+  - the verdict covers the quorum conjunct only;
+  - RF is the constant 3, and the cluster needs at least 3 nodes;
+  - copies are counted as voters;
+  - **owed:** the floor counts a down but non-draining voter as healthy,
+    so the driver can leave fewer than RF live voters. *Architect
+    default:* the membership floor stands, and a liveness term is owed.

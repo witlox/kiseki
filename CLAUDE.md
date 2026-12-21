@@ -7,14 +7,14 @@ invariants across 22 families (four added by `theorem.md` G34 and three by G39, 
 
 Formal verification (`verification/`, `make verify-lean`) has three parts.
 
-- **25 in-place Anneal units** (`cargo-anneal v0.2.0-alpha.17`) verify 165
+- **25 in-place Anneal units** (`cargo-anneal v0.2.0-alpha.17`) verify 166
   live production Rust functions against MIR: `0` duplicated `.rs` files in
   `verification/`, `0 sorry`, `taint_reasons: []`.
 - **10 mechanized Lean 4.35.0 protocol modules** have **81** constructive
   theorems replayed through `nanoda_bin`. Four more were retired on
   2026-12-15.
-- **The mechanized theorem** (`verification/theorem/`, 37 modules) has **12**
-  replayed theorems plus **62** replayed bridge theorems:
+- **The mechanized theorem** (`verification/theorem/`, 38 modules) has **12**
+  replayed theorems plus **65** replayed bridge theorems:
   - `kiseki_safety` proves T∧O∧D∧R∧I∧N∧A, plus (A)'s `π_adm` line, from 45
     lemma hypotheses: 33 for (T)–(A) and 12 for (N) and `π_adm`. (N) is
     proven symbolically, under symbolic Ax-C as a hypothesis.
@@ -29,7 +29,7 @@ Formal verification (`verification/`, `make verify-lean`) has three parts.
     `specs/theorem.md` §8.
 
 `verification/verify.sh` `REPLAY_DECLS` is the single source of all these
-figures. It has 155 entries; the `Kiseki.Theorem.*` ones are the theorem's
+figures. It has 158 entries; the `Kiseki.Theorem.*` ones are the theorem's
 and the bridges'. Derive the figures from the array, not from this
 paragraph. See `docs/architecture/formal-verification.md`.
 
@@ -116,8 +116,10 @@ The lesson generalises past this one family: **a gate that cannot parse
 an id reports neither pass nor fail for it.** Zero unsupported claims is
 not evidence that every claim was examined.
 
-Kernel coverage is **138/157** referenced from production (19 orphaned,
-19 allowlisted, 9 wrapper-only, 29 test-only; 2026-12-21, after the new
+Kernel coverage is **139/158** referenced from production (19 orphaned,
+19 allowlisted, 9 wrapper-only, 29 test-only; 2026-12-21, after the drain
+unit's new `voter_removal_keeps_floor` gained its caller `drain_driver::plan`;
+before, 138/157, after the new
 unit's `reclaim_permitted` gained its caller `ReclaimFence::reclaim_allowed`
 and the log unit's new `next_delta_sequence` its caller `append_delta_inner`; earlier, 136/155 on 2026-12-20, after
 `stream_open_admitted`, `lease_acquire_on_node_allowed`,
@@ -218,7 +220,7 @@ Re-run on real hardware still pending. See
 (opened 2026-12-12, continues the `build-phases.md` spine at Phase 18;
 work recorded through Phase 23f; Phase 24, pulling code and tests to
 the theorem lemma by lemma, opened 2026-12-15 and closed 2026-12-17;
-Phase 25, the MVP, brought 8 safety lemmas to ENFORCED, closed 2026-12-17; the lemma gate reads 11 ENFORCED, 17 WIRED, 17 UNBUILT of 45 (2026-12-21: I-T3 UNBUILT → WIRED (#503), I-WA8 UNBUILT → WIRED (advisory lifecycle audit), I-C2b WIRED → ENFORCED through the new reclaim-fence unit, I-L3 WIRED → ENFORCED through the log unit's `next_delta_sequence`; before, 9/17/19, unchanged since 2026-12-20; item selection now targets verdict flips); Phase 28, node drain and eviction, in progress). Its target — not a description of
+Phase 25, the MVP, brought 8 safety lemmas to ENFORCED, closed 2026-12-17; the lemma gate reads 12 ENFORCED, 16 WIRED, 17 UNBUILT of 45 (2026-12-21: I-T3 UNBUILT → WIRED (#503), I-WA8 UNBUILT → WIRED (advisory lifecycle audit), I-N3 WIRED → ENFORCED through the drain unit's `voter_removal_keeps_floor`, I-C2b WIRED → ENFORCED through the new reclaim-fence unit, I-L3 WIRED → ENFORCED through the log unit's `next_delta_sequence`; before, 9/17/19, unchanged since 2026-12-20; item selection now targets verdict flips); Phase 28, node drain and eviction, in progress). Its target — not a description of
 today — is parity between Specified, Proven and Enforced: every proven
 rule with a live production caller and a falsifiable test, every
 specified invariant either enforced or explicitly marked unbuilt, and

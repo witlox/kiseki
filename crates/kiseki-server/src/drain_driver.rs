@@ -5,13 +5,17 @@
 //! driver. For each shard it leads, it takes at most one membership step per
 //! tick, chosen by [`plan`]:
 //!
+//! "Healthy" below means "not draining", counted by membership: a voter
+//! that is down but not draining still counts.
+//!
 //! 1. A draining leader hands leadership to a healthy voter (`I-N2`).
 //! 2. While the shard has fewer than RF healthy voters, a caught-up learner
 //!    that is not draining is promoted (`I-N3` steps 2–4). Caught up is the
 //!    verified `can_promote_caught_up_learner`.
 //! 3. Once RF healthy voters exist, the draining voter is removed entirely
-//!    (step 5). Removal never precedes promotion, so the shard never holds
-//!    fewer than RF voters.
+//!    (step 5), when the verified `voter_removal_keeps_floor` admits it.
+//!    Removal never precedes promotion, so the shard never holds fewer
+//!    than RF voters.
 //! 4. A draining learner is removed.
 //!
 //! A shard whose voters are every node (the bootstrap shard) has no learner
@@ -77,7 +81,11 @@ pub(crate) fn plan(view: &MembershipView, draining: &BTreeSet<u64>, rf: usize) -
             .copied()
             .map_or(DrainStep::Idle, DrainStep::TransferLeader);
     }
-    if healthy.len() >= rf {
+    // I-N3: the proven floor check decides removal.
+    if kiseki_control::node_drain_kernel::voter_removal_keeps_floor(
+        u64::try_from(healthy.len()).unwrap_or(u64::MAX),
+        u64::try_from(rf).unwrap_or(u64::MAX),
+    ) {
         return DrainStep::Remove(draining_voters[0]);
     }
     view.learners
