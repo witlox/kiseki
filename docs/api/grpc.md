@@ -93,6 +93,10 @@ shipped server it shares the data-path listener) · **Provider**: `kiseki-contro
 | Federation | `RegisterPeer`, `ListPeers` |
 | Maintenance | `SetMaintenanceMode` |
 
+`SetQuota` and `SetComplianceTags` return `UNIMPLEMENTED` (2026-12-21).
+They used to answer OK and store nothing. Set quotas and compliance tags
+when creating the organization, project or workload instead.
+
 There are no delete RPCs, and no advisory-policy RPCs, in `ControlService`.
 
 ---

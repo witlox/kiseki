@@ -12763,3 +12763,19 @@ check passed.
       wrapper.
     - Recommendation to the owner: R1 rev 4 = route (a) for every
       topology change.
+- **`SetQuota` and `SetComplianceTags` return UNIMPLEMENTED (2026-12-21,
+  owner decision; branch `parity/control-noop-unimplemented`).**
+  - Before: each validated its scope and answered OK while storing
+    nothing (`control_service.rs`), so an admin could believe a quota or
+    compliance tag was in force.
+  - Now: the admin check runs first, as before, then UNIMPLEMENTED with
+    "nothing was changed". This follows the D26a-iii 501 precedent.
+  - No caller in code, tests, BDD or e2e depended on the OK (checked with
+    `git grep`).
+  - `docs/api/grpc.md` notes that quotas and tags are set at creation.
+  - **Test (red against the old handler, which answered NotFound for
+    the test's org):**
+    `quota_and_compliance_tags_are_unimplemented_not_silently_ok`.
+  - **Mutants, all killed:** `policy-noop-quota-ok`,
+    `policy-noop-tags-ok`, `policy-noop-unauthorized`.
+  - No lemma moves. Storing quotas and tags after creation is unbuilt.

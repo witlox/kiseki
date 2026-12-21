@@ -408,51 +408,33 @@ impl ControlService for ControlGrpc {
         Ok(Response::new(pb::DenyAccessResponse {}))
     }
 
+    /// UNIMPLEMENTED until quotas are stored and enforced (owner decision
+    /// 2026-12-21; D26a-iii precedent). It used to validate the scope and
+    /// answer OK while storing nothing, so an admin could believe a quota
+    /// was in force.
     async fn set_quota(
         &self,
         request: Request<pb::SetQuotaRequest>,
     ) -> Result<Response<pb::SetQuotaResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.SetQuota");
         super::authz::require_admin(&request)?;
-        let req = request.into_inner();
-        // Verify the target scope exists.
-        match req.scope {
-            Some(pb::set_quota_request::Scope::OrgId(ref org)) => {
-                self.tenants
-                    .get_org(&org.value)
-                    .map_err(|e| to_status(&e))?;
-            }
-            Some(pb::set_quota_request::Scope::WorkloadId(ref wl)) => {
-                self.tenants
-                    .get_workload(&wl.value)
-                    .map_err(|e| to_status(&e))?;
-            }
-            None => return Err(Status::invalid_argument("scope required")),
-        }
-        let _quota = proto_quota(req.quota.as_ref());
-        Ok(Response::new(pb::SetQuotaResponse {}))
+        Err(Status::unimplemented(
+            "SetQuota: quotas are not stored or enforced yet; nothing was changed",
+        ))
     }
 
+    /// UNIMPLEMENTED until compliance tags are stored (owner decision
+    /// 2026-12-21), for the same reason as `set_quota`.
     async fn set_compliance_tags(
         &self,
         request: Request<pb::SetComplianceTagsRequest>,
     ) -> Result<Response<pb::SetComplianceTagsResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.SetComplianceTags");
         super::authz::require_admin(&request)?;
-        let req = request.into_inner();
-        // Verify scope exists.
-        match req.scope {
-            Some(pb::set_compliance_tags_request::Scope::OrgId(ref org)) => {
-                self.tenants
-                    .get_org(&org.value)
-                    .map_err(|e| to_status(&e))?;
-            }
-            Some(pb::set_compliance_tags_request::Scope::NamespaceId(ref ns)) => {
-                self.namespaces.get(&ns.value).map_err(|e| to_status(&e))?;
-            }
-            None => return Err(Status::invalid_argument("scope required")),
-        }
-        Ok(Response::new(pb::SetComplianceTagsResponse {}))
+        Err(Status::unimplemented(
+            "SetComplianceTags: compliance tags set after creation are not stored yet; \
+             nothing was changed",
+        ))
     }
 
     async fn set_retention_hold(
@@ -875,6 +857,43 @@ mod hold_audit_tests {
         as_alice(Request::new(pb::ReleaseRetentionHoldRequest {
             hold_id: "lit-1".to_owned(),
         }))
+    }
+
+    /// Owner decision 2026-12-21: a policy RPC that stores nothing answers
+    /// UNIMPLEMENTED, not OK, so no admin believes a quota or a compliance
+    /// tag is in force (the D26a-iii 501 precedent). Authorization still
+    /// comes first.
+    #[tokio::test]
+    async fn quota_and_compliance_tags_are_unimplemented_not_silently_ok() {
+        let s = svc(&Arc::new(Trail::default()));
+        let org = || pb::OrgId {
+            value: "org-1".to_owned(),
+        };
+        let err = s
+            .set_quota(as_alice(Request::new(pb::SetQuotaRequest {
+                scope: Some(pb::set_quota_request::Scope::OrgId(org())),
+                quota: None,
+            })))
+            .await
+            .expect_err("SetQuota stores nothing");
+        assert_eq!(err.code(), tonic::Code::Unimplemented, "{err:?}");
+        let err = s
+            .set_compliance_tags(as_alice(Request::new(pb::SetComplianceTagsRequest {
+                scope: Some(pb::set_compliance_tags_request::Scope::OrgId(org())),
+                tags: Vec::new(),
+            })))
+            .await
+            .expect_err("SetComplianceTags stores nothing");
+        assert_eq!(err.code(), tonic::Code::Unimplemented, "{err:?}");
+        // An unauthenticated caller is still refused as before.
+        let err = s
+            .set_quota(Request::new(pb::SetQuotaRequest {
+                scope: Some(pb::set_quota_request::Scope::OrgId(org())),
+                quota: None,
+            }))
+            .await
+            .expect_err("no role");
+        assert_ne!(err.code(), tonic::Code::Unimplemented, "{err:?}");
     }
 
     #[tokio::test]

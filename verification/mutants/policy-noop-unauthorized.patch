@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-control/src/grpc/control_service.rs b/crates/kiseki-control/src/grpc/control_service.rs
+--- a/crates/kiseki-control/src/grpc/control_service.rs
++++ b/crates/kiseki-control/src/grpc/control_service.rs
+@@ -417,7 +417,7 @@
+         request: Request<pb::SetQuotaRequest>,
+     ) -> Result<Response<pb::SetQuotaResponse>, Status> {
+         let _s = kiseki_tracing::span("ControlService.SetQuota");
+-        super::authz::require_admin(&request)?;
++        let _ = &request; // MUTANT: no admin check
+         Err(Status::unimplemented(
+             "SetQuota: quotas are not stored or enforced yet; nothing was changed",
+         ))
