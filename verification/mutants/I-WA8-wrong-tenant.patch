@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -4740,7 +4740,7 @@
+ pub fn advisory_caller_tenant(
+     leaf: Option<&[u8]>,
+ ) -> Result<kiseki_common::ids::OrgId, tonic::Status> {
+-    leaf.and_then(kiseki_transport::roles::tenant_identity)
++    leaf.and_then(kiseki_transport::roles::tenant_admin_identity) // MUTANT: only a tenant admin names a tenant
+         .ok_or_else(|| {
+             tonic::Status::permission_denied("advisory requires a tenant workload certificate")
+         })

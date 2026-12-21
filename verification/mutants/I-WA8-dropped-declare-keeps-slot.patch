@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-advisory/src/grpc.rs b/crates/kiseki-advisory/src/grpc.rs
+--- a/crates/kiseki-advisory/src/grpc.rs
++++ b/crates/kiseki-advisory/src/grpc.rs
+@@ -207,7 +207,7 @@
+ 
+ impl Drop for ReservedSlot {
+     fn drop(&mut self) {
+-        if self.armed {
++        if self.armed && false { // MUTANT: a dropped declare keeps its slot
+             self.budget
+                 .lock()
+                 .lock_or_warn("grpc.budget")

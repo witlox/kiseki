@@ -25,6 +25,16 @@ Feature: Workflow Advisory & Client Telemetry — bidirectional steering for HPC
     And the workload's allowed profiles are [ai-training, ai-inference, hpc-checkpoint]
     And workflow_declares_per_sec is 10 and max_prefetch_tuples_per_hint is 4096
 
+  # I-WA8 (route (a)): a lifecycle occurrence is recorded in the audit
+  # log before it takes effect, on the caller's tenant shard. Against the
+  # real server binary, so the runtime must hand the advisory service its
+  # audit log; a node that never does refuses every declare.
+  @integration @lemma:I-WA8
+  Scenario: A workflow declared over advisory gRPC is in the server's audit log
+    Given a running kiseki-server whose admin API needs no token
+    And a workflow "audited-run-1" declared via advisory gRPC
+    Then the server's audit log records that workflow's declaration (I-WA8)
+
   @library
   Scenario: Advisory channel outage does not affect data path
     Given the advisory subsystem on the client's serving node becomes unresponsive
