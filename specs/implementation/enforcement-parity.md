@@ -11404,3 +11404,38 @@ check passed.
     `nothing_committed_by_the_deadline_is_unavailable` timed its 150 ms
     overrun margin from before building the forwarder, whose setup fsynced
     the origin files then. It now times from the commit.
+- **D38b S3e completed: the forwarder against the real store (2026-12-21,
+  branch `parity/audit-forward-real-group`):** the crate-level 3-node mTLS
+  test S3e owed.
+  - **Lemma:** I-A1. No kernel or bridge moved, so `make verify-lean` was
+    not run.
+  - **Test:** `forwarding_commits_once_through_a_real_three_node_audit_group`
+    (`audit_forward.rs`, `transport_tests`, Linux only).
+    - Setup: three `OpenRaftAuditStore` replicas in one Raft group, on
+      voters `127.0.0.{1,2,3}`. These are distinct loopback hosts, so each
+      fabric certificate binds to exactly one voter; that also answers
+      S3d review F1 for tests. Each node serves `ForwardAuditEvent` over
+      mTLS. The handlers run as dev, since IP identities are admitted only
+      outside production (D32a).
+    - It drives three writes: a follower's `AuditForwarder`, the leader's
+      own (local path), and a raw retry of one key over the wire.
+    - It requires all three replicas to converge on exactly three records,
+      each credited to the authenticated origin's address and HLC node id.
+    - It passed five runs in a row, in 0.2–3.2 s.
+  - **Defect found by the test, fixed:** the two paths stored different
+    records for one event.
+    - The leader stamps a forwarded record's HLC node id with the bound
+      origin (handler step 5). The forwarder's local path kept the
+      caller's node id. So the stored record depended on which node
+      happened to lead.
+    - `AuditForwarder::commit` now stamps the origin's Raft id before
+      either path. In production the two values normally agree, so this is
+      consistency, not a security fix: the local caller is the node itself.
+  - **Mutants, both killed:**
+    - `S3e-local-path-stamps-origin`;
+    - `S3e-real-group-dedupe`: the state machine's duplicate check removed,
+      killed by the 3-node test alone.
+    - `F3-forwarder-sends-incarnation` was regenerated on the new lines.
+  - **Not done here:** 2d (mounting the handler and switching forwarding
+    on in the runtime, with D39a's plaintext dev/test `declared_origin` and
+    D39b's 3-node BDD), and `add_voter` addresses (S3a review F3).

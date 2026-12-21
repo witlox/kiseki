@@ -1053,6 +1053,13 @@ impl AuditForwarder {
             ForwardFailure::Unavailable("this boot's origin sequence is exhausted".into())
         })?;
         let origin_incarnation = self.sequence.incarnation();
+        // The leader stamps a forwarded record's HLC node id with the bound
+        // origin (handler step 5); the local path does the same, so the
+        // record does not depend on which node led (found by the S3e
+        // three-node test).
+        let mut event = event.clone();
+        event.timestamp.hlc.node_id = NodeId(self.origin.raft_id);
+        let event = &event;
         let request = pb::ForwardAuditEventRequest {
             origin_seq,
             origin_incarnation,
@@ -1921,5 +1928,194 @@ mod transport_tests {
             "a transport failure is retried: {err:?}"
         );
         assert!(sink.log.lock().unwrap().is_empty());
+    }
+
+    /// S3e, the owed crate-level test: three real `OpenRaftAuditStore`
+    /// replicas in one Raft group, each serving `ForwardAuditEvent` over
+    /// mTLS. A follower's forwarder, the leader's own forwarder and a raw
+    /// retry all reach the replicated log, once each, credited to the
+    /// authenticated origin on every replica.
+    ///
+    /// The voters are `127.0.0.{1,2,3}`, distinct loopback hosts, so each
+    /// certificate binds to exactly one voter. IP identities are admitted
+    /// only outside production (D32a), so the handlers run as dev.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::too_many_lines)] // one end-to-end scenario, read top to bottom
+    async fn forwarding_commits_once_through_a_real_three_node_audit_group() {
+        use kiseki_audit::raft::OpenRaftAuditStore;
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let pki = Pki::new();
+        let host = |i: u64| format!("127.0.0.{i}");
+        let mut peers = std::collections::BTreeMap::new();
+        for i in 1..=3u64 {
+            let l = std::net::TcpListener::bind(format!("{}:0", host(i))).unwrap();
+            peers.insert(i, format!("{}:{}", host(i), l.local_addr().unwrap().port()));
+        }
+        let mut stores = std::collections::BTreeMap::new();
+        for i in 1..=3u64 {
+            let store = Arc::new(OpenRaftAuditStore::new(i, &peers, None).await.unwrap());
+            drop(store.spawn_rpc_server(peers[&i].clone()));
+            stores.insert(i, store);
+        }
+        // gRPC, one server per node, each over mTLS with its own identity.
+        let mut grpc_peers = Vec::new();
+        for i in 1..=3u64 {
+            let (cert, key) = pki.mint(&format!("spiffe://cluster/fabric/{}", host(i)), true);
+            let sc = Arc::new(
+                kiseki_transport::config::TlsConfig::server_config(
+                    pki.ca.as_bytes(),
+                    cert.as_bytes(),
+                    key.as_bytes(),
+                )
+                .unwrap(),
+            );
+            let grpc = crate::storage_admin::StorageAdminGrpc::for_tests().with_audit_forward(
+                Arc::new(AuditForwardHandler::new(stores[&i].clone(), i, false)),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            grpc_peers.push((
+                i,
+                format!("localhost:{}", listener.local_addr().unwrap().port()),
+            ));
+            tokio::spawn(
+                tonic::transport::Server::builder()
+                    .add_service(
+                        pb::storage_admin_service_server::StorageAdminServiceServer::new(grpc),
+                    )
+                    .serve_with_incoming(kiseki_transport::grpc_tls::incoming(
+                        listener, &sc, "test",
+                    )),
+            );
+        }
+        let started = std::time::Instant::now();
+        let leader = loop {
+            let views: Vec<Option<u64>> =
+                futures::future::join_all(stores.values().map(|s| s.current_leader())).await;
+            if let Some(Some(l)) = views.first() {
+                if views.iter().all(|v| v == &Some(*l)) {
+                    break *l;
+                }
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "no leader: {views:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let follower_id = (1..=3u64).find(|i| *i != leader).unwrap();
+        let forwarder_for = |i: u64| {
+            let (cert, key) = pki.mint(&format!("spiffe://cluster/fabric/{}", host(i)), false);
+            let transport = GrpcForwardTransport::new(
+                grpc_peers.clone(),
+                pki.ca.as_bytes(),
+                cert.as_bytes(),
+                key.as_bytes(),
+            )
+            .unwrap();
+            AuditForwarder::new(
+                stores[&i].clone(),
+                Arc::new(transport),
+                ForwardOrigin {
+                    raft_id: i,
+                    fabric_id: host(i),
+                },
+                Arc::new(kiseki_audit::origin::OriginSequence::new()),
+                ForwardTiming::default(),
+            )
+        };
+        let event = |actor: &str| AuditEvent {
+            sequence: SequenceNumber(0),
+            timestamp: DeltaTimestamp {
+                hlc: HybridLogicalClock {
+                    physical_ms: 1,
+                    logical: 0,
+                    node_id: NodeId(99),
+                },
+                wall: WallTime {
+                    millis_since_epoch: 1,
+                    timezone: "UTC".into(),
+                },
+                quality: ClockQuality::Ntp,
+            },
+            event_type: AuditEventType::AdminAction,
+            tenant_id: None,
+            actor: actor.into(),
+            description: "s3e".into(),
+            origin_node: None,
+        };
+        // A follower forwards to the leader over mTLS.
+        assert_eq!(
+            forwarder_for(follower_id)
+                .commit(&event("from-follower"))
+                .await,
+            Ok(Appended::Applied)
+        );
+        // The leader appends locally under its own origin.
+        assert_eq!(
+            forwarder_for(leader).commit(&event("from-leader")).await,
+            Ok(Appended::Applied)
+        );
+        // A raw retry of one key commits once.
+        let (cert, key) = pki.mint(
+            &format!("spiffe://cluster/fabric/{}", host(follower_id)),
+            false,
+        );
+        let raw = GrpcForwardTransport::new(
+            grpc_peers.clone(),
+            pki.ca.as_bytes(),
+            cert.as_bytes(),
+            key.as_bytes(),
+        )
+        .unwrap();
+        let retry = || pb::ForwardAuditEventRequest {
+            origin_incarnation: 0x5EED,
+            actor: "retried".into(),
+            ..request(1)
+        };
+        let first = raw
+            .forward(leader, retry(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        let second = raw
+            .forward(leader, retry(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(first.applied && !second.applied, "{first:?} {second:?}");
+
+        let q = kiseki_audit::store::AuditQuery {
+            tenant_id: None,
+            from: SequenceNumber(0),
+            limit: 100,
+            event_type: None,
+        };
+        let want = vec![
+            (
+                "from-follower".to_owned(),
+                Some(host(follower_id)),
+                follower_id,
+            ),
+            ("from-leader".to_owned(), Some(host(leader)), leader),
+            ("retried".to_owned(), Some(host(follower_id)), follower_id),
+        ];
+        let started = std::time::Instant::now();
+        for (id, store) in &stores {
+            loop {
+                let got: Vec<(String, Option<String>, u64)> = store
+                    .query(&q)
+                    .await
+                    .into_iter()
+                    .map(|e| (e.actor, e.origin_node, e.timestamp.hlc.node_id.0))
+                    .collect();
+                if got == want {
+                    break;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(30),
+                    "replica {id}: {got:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
     }
 }
