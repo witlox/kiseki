@@ -12924,3 +12924,64 @@ check passed.
         deterministically and not dispatching the hook. That would cover
         F1, F3, F4 and the local path.
       - Splits of map-less shards (the bootstrap shard) must keep working.
+- **Architect verdict, D41 split payload (2026-12-21):** answers the
+  review above. Architect default; no owner decision is needed, because
+  no Confirmed invariants conflict and no ADR changes in substance.
+  - **Namespace:** apply resolves the owner of `source_shard_id` across
+    all maps, counting matches so `HashMap` order cannot matter: mapped,
+    unmapped, unknown or ambiguous. `namespace_id` is a checked claim;
+    a mismatch is rejected. `split_shard` fills it from the same function
+    instead of `bootstrap_namespace`.
+  - **Replay change, recorded:** old `RecordSplit` entries naming
+    `OrgId(1)` are rejected on replay. Dev clusters with old logs must be
+    wiped; there are no production installs.
+  - **The rule lives in `apply_command`,** as a pure
+    `ControlState::split_verdict`. #499's handler pre-check is removed.
+    Admission keeps `new_leader == caller`.
+  - **Order of checks.** The first failure decides:
+    1. source unknown or ambiguous, or the namespace does not match;
+    2. `new_shard_id` exists: an exact retry (same `range_start`, leader
+       and members) answers `SplitRecorded` with no change and no hook;
+       anything else is rejected;
+    3. the source is retiring;
+    4. the midpoint is not exactly `compute_midpoint(source range)`
+       (ADR-033 §3);
+    5. non-empty members omit the leader;
+    6. otherwise apply the split and fire the hook.
+  - **Structural:** apply returns `{response, dispatch}`. A rejected or
+    duplicate command dispatches no hook. This also fixes the existing
+    `PolicyRejected`, which every caller ignores today.
+  - **Map-less shards:** a replicated `unmapped_shards` registry. The
+    bootstrap shard is an implicit root with the full range. Its lineage
+    keeps splitting; other unknown sources are refused. Spec gap
+    escalated: `2026-12-21-bootstrap-shard-belongs-to-no-namespace-map.md`.
+  - **Callers:**
+    - a rejection becomes FAILED_PRECONDITION;
+    - `submit_control` stops retrying definitive refusals, and retries
+      only UNAVAILABLE, Unknown and DEADLINE_EXCEEDED;
+    - `split_shard` stops before initializing a group or splitting the
+      log on any refusal.
+  - **Covers:**
+    - F1: no hook on a rejection or a duplicate;
+    - F2: the real namespace is named;
+    - F3 and F4: the exact midpoint is checked against applied state on
+      every replica;
+    - the local path.
+  - **Risk:** once a real map changes on a split, the gateway's
+    `NamespaceShardMapStore` does not learn of it (`hydrate_shard_map`
+    ignores `RecordSplit`).
+  - **Build order (decided here):**
+    - **Slice A:** the apply rule, no-dispatch, the registry, and the
+      callers. Splits of *namespace-mapped* shards are refused at
+      `split_shard` with an explicit FAILED_PRECONDITION until slice B.
+      Today they "succeed" while leaving the map and gateway unaware, so
+      refusing is the honest state.
+    - **Slice B:** hydrate `RecordSplit` into `NamespaceShardMapStore`
+      and lift the refusal, with the BDD (a tenant namespace split, the
+      map shows two shards, a write to the upper half).
+    - PR #499 becomes slice A on the same branch.
+  - **Found on the way, checked:** `storage_admin.rs:1555` calls
+    `compute_midpoint` "Anneal-verified", but no `.lean` file under
+    `verification/` mentions a midpoint (`grep -rli midpoint`, empty).
+    The comment is corrected in slice A.
+  - Owed: an `error-taxonomy.md` row for a refused split (Permanent).
