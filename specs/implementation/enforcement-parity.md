@@ -13404,5 +13404,34 @@ Scope is recorded in the row: custody only; cross-tenant use inside the
 gateway is I-T1 and I-K*. No `@lemma:I-T3` scenario. Not ENFORCED: no
 unit decides custody.
 
-**Counter: 9 ENFORCED, 18 WIRED, 18 UNBUILT** (was 9 / 17 / 19). Adversary
-review before merge.
+**Withdrawn after the adversary review (2026-12-21): I-T3 stays UNBUILT.**
+
+The delivery gate is sound:
+- `require_fabric` fails closed;
+- no other RPC returns key bytes;
+- the keyserver's Raft group is keyserver-only and sealed.
+
+`I-O3`'s condition, that the gateway's key cache is locked and dump-excluded,
+is not enforced:
+- the boot check locks one 32-byte probe;
+- `mlocked()` has no caller;
+- per-request `LockedSecret32` drops `munlock` whole pages, which is not
+  reference-counted, so they unlock cached keys;
+- `tenant_keys.rs:63` and `TenantRoot::from_bytes` make unlocked copies;
+- a `disable_core_dumps` failure only warns under production;
+- the keyserver locks no tenant key (citing `keyserver.rs:324` as I-T3
+  evidence was wrong).
+
+The row records the built half, and its mutants stay as evidence. Next
+build item, the one that flips I-T3 (security, High):
+1. under production, refuse to cache keys that are not locked;
+2. borrow cached keys instead of building per-request copies, or
+   `mlockall` under production;
+3. make a core-dump disable failure fatal under production;
+4. a binary test with `RLIMIT_MEMLOCK=0` that kills the call-site mutants.
+
+Analyst note owed: `GroupCustody` (one key group per principal) does not fit
+a multi-tenant gateway process unless a principal is read as a trust
+domain.
+
+**Counter: 9 / 17 / 19, unchanged.**
