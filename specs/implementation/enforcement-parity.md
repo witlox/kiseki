@@ -12818,3 +12818,46 @@ check passed.
     proposing, which needs a new `on_behalf_of` field; and the relay
     pattern on `SplitShard` for split forwarding under mTLS.
   - I-A7 stays UNBUILT.
+  - **Adversary review of D41 and UNIMPLEMENTED (2026-12-21):** no
+    legitimate forward is refused, and the binding has no bypass.
+    - In production every forwarder binds to its own voter:
+      `own_binding_verdict` refuses to start a node whose certificate
+      does not. Every peer is a voter; there is no production
+      `add_learner`.
+    - Production plaintext was already unreachable: a multi-node
+      production node without TLS refuses to start
+      (`audit_transport_verdict`). The refusal is defence in depth.
+    - **Fixed (medium):** a mutant treating every TLS caller as plaintext
+      survived every test. New test
+      `submit_control_command_binds_the_certificate_not_the_connection`
+      (in `audit_forward.rs` `transport_tests`, real mTLS, dev profile,
+      no voters) checks that certificates with one, two or no fabric ids
+      are each PERMISSION_DENIED.
+      - Mutant `D41-tls-as-plaintext`: KILLED.
+      - The five earlier D41 mutants were re-run: all KILLED.
+      - The handler certificate-path gap is closed.
+    - **Recorded (medium), split payload:** a bound voter can still name
+      itself `new_leader` for a shard it does not lead, with any midpoint
+      or members. `RecordSplit` apply does not check the midpoint. This
+      is added to the ADR-025 amendment as owed, with an architect
+      default: the leader checks the midpoint against the source range,
+      and that `new_members` include `new_leader`.
+    - **Fixed (low):** `docs/api/grpc.md` claimed tags could be set on
+      workloads. Workloads take only a quota, and no RPC sets a
+      namespace's tags.
+    - **Recorded (low):**
+      - `hold_registry::forward` rewraps a binding refusal as
+        UNAVAILABLE "may already be in force… retry". That text is false
+        for a refusal.
+      - `docker-compose.3node-tls.yml` shares one certificate carrying
+        three fabric ids, so every forward there is now refused. That rig
+        is in no Makefile, CI or conftest, and `ForwardAuditEvent`
+        already had the same problem.
+      - Stale presentations of quota and tags as settable: ADR-025's
+        tuning table, `api-contracts.md:174`, `docs/admin/monitoring.md`
+        "quota changed", and `control-plane.feature` "tenant admin
+        updates a quota", which runs an empty step and so witnesses
+        itself.
+      - Dropping `with_production_profile` from the runtime survives
+        (low: production plaintext is unreachable), and `voters()` has
+        no unit test.
