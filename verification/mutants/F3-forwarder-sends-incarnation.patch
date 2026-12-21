@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
 --- a/crates/kiseki-server/src/audit_forward.rs
 +++ b/crates/kiseki-server/src/audit_forward.rs
-@@ -1048,7 +1048,7 @@
+@@ -1052,7 +1052,7 @@
          let origin_seq = self.sequence.next().ok_or_else(|| {
              ForwardFailure::Unavailable("this boot's origin sequence is exhausted".into())
          })?;
 -        let origin_incarnation = self.sequence.incarnation();
 +        let origin_incarnation = 1;
-         let request = pb::ForwardAuditEventRequest {
-             origin_seq,
-             origin_incarnation,
+         // The leader stamps a forwarded record's HLC node id with the bound
+         // origin (handler step 5); the local path does the same, so the
+         // record does not depend on which node led (found by the S3e

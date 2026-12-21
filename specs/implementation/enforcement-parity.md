@@ -11404,3 +11404,69 @@ check passed.
     `nothing_committed_by_the_deadline_is_unavailable` timed its 150 ms
     overrun margin from before building the forwarder, whose setup fsynced
     the origin files then. It now times from the commit.
+- **D38b S3e completed: the forwarder against the real store (2026-12-21,
+  branch `parity/audit-forward-real-group`):** the crate-level 3-node mTLS
+  test S3e owed.
+  - **Lemma:** I-A1. No kernel or bridge moved, so `make verify-lean` was
+    not run.
+  - **Test:** `forwarding_commits_once_through_a_real_three_node_audit_group`
+    (`audit_forward.rs`, `transport_tests`, Linux only).
+    - Setup: three `OpenRaftAuditStore` replicas in one Raft group, on
+      voters `127.0.0.{1,2,3}`. These are distinct loopback hosts, so each
+      fabric certificate binds to exactly one voter; that also answers
+      S3d review F1 for tests. Each node serves `ForwardAuditEvent` over
+      mTLS. The handlers run as dev, since IP identities are admitted only
+      outside production (D32a).
+    - It drives three writes: a follower's `AuditForwarder`, the leader's
+      own (local path), and a raw retry of one key over the wire.
+    - It requires all three replicas to converge on exactly three records,
+      each credited to its origin's address and HLC node id. The two
+      forwarded records' origin is the authenticated certificate; the
+      leader-local record's is the forwarder's configured `ForwardOrigin`.
+    - It passed five runs in a row, in 0.2–3.2 s.
+  - **Defect found by the test, fixed:** the two paths stored different
+    records for one event.
+    - The leader stamps a forwarded record's HLC node id with the bound
+      origin (handler step 5). The forwarder's local path kept the
+      caller's node id. So the stored record depended on which node
+      happened to lead.
+    - `AuditForwarder::commit` now stamps the origin's Raft id before
+      either path. This is consistency, not a security fix: the local caller
+      is the node itself. It does change stored values: two production
+      emitters write `NodeId(0)` (`lease_event` in the native gateway,
+      `audit_event` in the key manager), and their records now carry the
+      node's Raft id. No production code reads an audit event's HLC node id
+      except the `Ord` tie-break.
+  - **Mutants, both killed:**
+    - `S3e-local-path-stamps-origin`;
+    - `S3e-real-group-dedupe`: the state machine's duplicate check removed,
+      killed by the 3-node test alone.
+    - `F3-forwarder-sends-incarnation` was regenerated on the new lines.
+  - **Adversary review: merge with follow-ups.**
+    - **F1, fixed:** only the Linux 3-node test killed the stamp mutant;
+      the unit test's event already carried the origin's id. The
+      leader-local unit test now commits an event with `NodeId(0)`, and the
+      mutant dies under that test alone.
+    - **F2, fixed in part:** the Raft ports are reserved by bind-then-drop
+      and the listener handles were discarded, so a failed bind showed only
+      as a 30 s "no leader". The test now fails at once, naming the exited
+      listener. The reviewer saw 2 failures in a first batch of 48 runs, 16
+      at a time; 320 more concurrent runs passed. The cause is unconfirmed,
+      though a port race is likely. CI runs one copy.
+    - **F3, recorded:** node 1 initializes the group and led in 20 of 20
+      runs, so the test shows path independence only with voter 1 leading.
+      A leadership move before the follower's commit turns that write
+      local; it still matches, but witnesses no forwarding. The raw retry
+      always crosses mTLS, and a move before it panics loudly rather than
+      passing falsely.
+    - **F4, fixed:** two overstated record sentences (above).
+    - **F5, owed to 2d (analyst):** D32c's admin JSON documents `null` for
+      a local record. The forwarder's local path stores the node's own
+      fabric id, so once 2d routes every event through the forwarder no
+      record is `null`. Settle D32c against S3e F7(a) when 2d lands.
+    - **F6, information:** `S3e-real-group-dedupe` is the same edit as
+      `D29a-origin-dedupe`. It is kept as the witness that the 3-node test
+      kills it alone.
+  - **Not done here:** 2d (mounting the handler and switching forwarding
+    on in the runtime, with D39a's plaintext dev/test `declared_origin` and
+    D39b's 3-node BDD), and `add_voter` addresses (S3a review F3).
