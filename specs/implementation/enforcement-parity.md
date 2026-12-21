@@ -12889,3 +12889,38 @@ check passed.
   - **Still open, in the ADR-025 amendment:** a bound voter can split a
     shard it does not lead, at an in-range midpoint, because the map's
     `leader_node` is best-effort.
+  - **Adversary review: the residual is NOT closed (2026-12-21).** PR
+    #499 is a draft and held. The entry above overstated it in two ways.
+    - **F1 (high), the "no-op" premise is false.** Apply's *map* step is
+      a no-op for an unknown namespace, an unknown source, or an existing
+      new shard id. But every applied command still reaches
+      `dispatch_hook` (`state_machine.rs:800-818`, `store.rs:1046`),
+      which runs `set_shard_voters(new_shard_id, new_members)` and
+      `create_shard_idempotent`. The members check sits after the
+      shortcuts, so it is skipped too. The reviewer's probe:
+      - `new_shard_id` = an existing shard overwrites that shard's voter
+        record on every node;
+      - an unknown namespace plus a real source creates unlimited
+        per-shard Raft groups.
+      - This predates #499, which left it open while calling it harmless.
+    - **F2 (high, pre-existing), production splits name no namespace.**
+      `split_shard` always sends `namespace_id = bootstrap_namespace`,
+      which the runtime sets to `OrgId(1)`. No namespace with that id is
+      ever created (system namespaces are not seeded, `runtime.rs:1451`).
+      So the check never sees a map, and **a split never updates any real
+      namespace's shard map**. The "20 of 20" BDD figure is no evidence
+      for the check: those scenarios split the bootstrap shard.
+    - **F3 (medium, latent):** after a half-failed split (map committed,
+      log store rolled back; atomicity is #338), a retry recomputes the
+      same midpoint. With a real map it would be refused when forwarded
+      but commit a degenerate `[mid, mid)` shard when local.
+    - **F4 (medium-low):** the check reads applied state before
+      proposing, so two concurrent forwarded splits of one source both
+      pass. Not reproduced.
+    - **Architect question (taken next):**
+      - how a split names its namespace (`SplitShard` has no namespace
+        input, and the log store does not map shard to namespace);
+      - whether the rule moves into `apply_command`, refusing
+        deterministically and not dispatching the hook. That would cover
+        F1, F3, F4 and the local path.
+      - Splits of map-less shards (the bootstrap shard) must keep working.
