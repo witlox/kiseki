@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
 --- a/crates/kiseki-server/src/audit_forward.rs
 +++ b/crates/kiseki-server/src/audit_forward.rs
-@@ -316,7 +316,7 @@
-             16 => {
-                 let mut b = [0u8; 16];
-                 b.copy_from_slice(&req.tenant_id);
--                Some(OrgId(uuid::Uuid::from_bytes(b)))
-+                Some(OrgId(uuid::Uuid::from_bytes_le(b))) // MUTANT
-             }
-             _ => return Err(invalid("a tenant id is empty or 16 bytes")),
-         };
+@@ -281,7 +281,7 @@
+         16 => {
+             let mut b = [0u8; 16];
+             b.copy_from_slice(&req.tenant_id);
+-            Some(OrgId(uuid::Uuid::from_bytes(b)))
++            Some(OrgId(uuid::Uuid::from_bytes_le(b))) // MUTANT
+         }
+         _ => return Err("a tenant id is empty or 16 bytes"),
+     };

@@ -1,10 +1,10 @@
 diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
 --- a/crates/kiseki-server/src/audit_forward.rs
 +++ b/crates/kiseki-server/src/audit_forward.rs
-@@ -969,7 +969,7 @@
-                 .timing
-                 .backoff
-                 .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+@@ -1278,7 +1278,7 @@
+             if let Some(d) = deadline {
+                 pause = pause.min(d.saturating_duration_since(tokio::time::Instant::now()));
+             }
 -            tokio::time::sleep(pause).await;
 +            let _ = pause; tokio::task::yield_now().await; // MUTANT: no backoff.
          }

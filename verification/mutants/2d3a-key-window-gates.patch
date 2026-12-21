@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -1190,7 +1190,7 @@
+         use kiseki_common::locks::LockOrDie;
+         let mut set = self.in_flight.lock().lock_or_die("audit_forward.in_flight");
+         if let Some(&oldest) = set.first() {
+-            if self.sequence.peek().saturating_sub(oldest) >= KEY_WINDOW {
++            if self.sequence.peek().saturating_sub(oldest) > KEY_WINDOW { // MUTANT: one key too far
+                 return Ok(None);
+             }
+         }

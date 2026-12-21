@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -1293,7 +1293,7 @@
+                     }
+                     r
+                 }
+-                None => self.timing.attempt_timeout,
++                None => std::time::Duration::from_secs(3600), // MUTANT
+             };
+             let mut pause = self.timing.backoff;
+             // Every await is bounded by what remains (review F1, F2): a sink

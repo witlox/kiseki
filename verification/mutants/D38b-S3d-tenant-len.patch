@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
 --- a/crates/kiseki-server/src/audit_forward.rs
 +++ b/crates/kiseki-server/src/audit_forward.rs
-@@ -310,7 +310,7 @@
-                 b.copy_from_slice(&req.tenant_id);
-                 Some(OrgId(uuid::Uuid::from_bytes(b)))
-             }
--            _ => return Err(invalid("a tenant id is empty or 16 bytes")),
-+            _ => None, // MUTANT: bad tenant ids read as system.
-         };
-         if req.actor.len() > MAX_ACTOR_BYTES {
-             return Err(invalid("actor too long"));
+@@ -283,7 +283,7 @@
+             b.copy_from_slice(&req.tenant_id);
+             Some(OrgId(uuid::Uuid::from_bytes(b)))
+         }
+-        _ => return Err("a tenant id is empty or 16 bytes"),
++        _ => None, // MUTANT: bad tenant ids read as system.
+     };
+     if req.actor.len() > MAX_ACTOR_BYTES {
+         return Err("actor too long");

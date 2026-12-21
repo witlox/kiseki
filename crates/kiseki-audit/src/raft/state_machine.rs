@@ -54,9 +54,11 @@ struct AuditSnapshot {
 
 /// How many recent `origin_seq`s the state machine remembers per origin
 /// node (D31c, 2026-12-19). A retry of a record older than this many later
-/// records from the same node would be applied twice. Sized to outlast one
-/// origin's output over the forwarder's 15 s retry horizon under D32b
-/// (1000/s plus a 2000 burst = 17 000); 4096 did not (S3 design).
+/// records from the same node would be applied twice. The forwarder never
+/// issues a key this many past its oldest unresolved one (2d-3a review
+/// F1), which holds with no retry deadline. The assertion below is the
+/// earlier sizing, one origin's output over a 15 s horizon under D32b
+/// (1000/s plus a 2000 burst = 17 000), kept as a floor.
 pub const ORIGIN_WINDOW: usize = 32_768;
 
 const _: () = assert!(ORIGIN_WINDOW >= 1000 * 15 + 2000);
@@ -66,7 +68,8 @@ const _: () = assert!(ORIGIN_WINDOW >= 1000 * 15 + 2000);
 /// incarnation; the oldest first-seen window is evicted beyond this, so a
 /// voter cannot grow the leader's memory by rotating incarnations. An
 /// evicted incarnation belongs to a boot that has since been replaced
-/// several times, and forwarding retries only in-process, so its retries
+/// several times, and forwarding retries only in-process (with no deadline
+/// for background records, but never past the process), so its retries
 /// have stopped. If one still arrived it would apply again: a duplicate,
 /// never a loss.
 pub const MAX_INCARNATIONS: usize = 4;

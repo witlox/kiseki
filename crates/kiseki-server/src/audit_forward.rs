@@ -260,6 +260,45 @@ fn timestamp_from_wire(ts: &pb::DeltaTimestamp, origin: u64) -> Option<DeltaTime
     })
 }
 
+/// A forwarded record's content, checked: the handler's step 5 and the
+/// forwarder's pre-check share it, so a record the forwarder accepts is
+/// never refused for its content, and the local path appends nothing the
+/// handler would refuse (2d-3a review F2).
+fn parse_forwarded(
+    req: &pb::ForwardAuditEventRequest,
+    raft_id: u64,
+) -> Result<
+    (
+        AuditEventType,
+        Option<OrgId>,
+        kiseki_common::time::DeltaTimestamp,
+    ),
+    &'static str,
+> {
+    let event_type = event_type_from_wire(req.event_type).ok_or("unknown event type")?;
+    let tenant_id = match req.tenant_id.len() {
+        0 => None,
+        16 => {
+            let mut b = [0u8; 16];
+            b.copy_from_slice(&req.tenant_id);
+            Some(OrgId(uuid::Uuid::from_bytes(b)))
+        }
+        _ => return Err("a tenant id is empty or 16 bytes"),
+    };
+    if req.actor.len() > MAX_ACTOR_BYTES {
+        return Err("actor too long");
+    }
+    if req.description.len() > MAX_DESCRIPTION_BYTES {
+        return Err("description too long");
+    }
+    let timestamp = req
+        .timestamp
+        .as_ref()
+        .and_then(|ts| timestamp_from_wire(ts, raft_id))
+        .ok_or("a complete timestamp is required")?;
+    Ok((event_type, tenant_id, timestamp))
+}
+
 /// The leader-side handler.
 pub struct AuditForwardHandler {
     sink: Arc<dyn AuditForwardSink>,
@@ -344,28 +383,7 @@ impl AuditForwardHandler {
         if req.origin_incarnation == 0 {
             return Err(invalid("origin_incarnation is unset"));
         }
-        let event_type =
-            event_type_from_wire(req.event_type).ok_or_else(|| invalid("unknown event type"))?;
-        let tenant_id = match req.tenant_id.len() {
-            0 => None,
-            16 => {
-                let mut b = [0u8; 16];
-                b.copy_from_slice(&req.tenant_id);
-                Some(OrgId(uuid::Uuid::from_bytes(b)))
-            }
-            _ => return Err(invalid("a tenant id is empty or 16 bytes")),
-        };
-        if req.actor.len() > MAX_ACTOR_BYTES {
-            return Err(invalid("actor too long"));
-        }
-        if req.description.len() > MAX_DESCRIPTION_BYTES {
-            return Err(invalid("description too long"));
-        }
-        let timestamp = req
-            .timestamp
-            .as_ref()
-            .and_then(|ts| timestamp_from_wire(ts, raft_id))
-            .ok_or_else(|| invalid("a complete timestamp is required"))?;
+        let (event_type, tenant_id, timestamp) = parse_forwarded(&req, raft_id).map_err(invalid)?;
         // 6: the origin's rate (D32b).
         if !self.limiter.admit(raft_id, now) {
             return Err(Status::resource_exhausted(format!(
@@ -1072,6 +1090,9 @@ impl Default for ForwardTiming {
     }
 }
 
+/// The forwarder's key window: `ORIGIN_WINDOW` as a key distance.
+const KEY_WINDOW: u64 = kiseki_audit::raft::state_machine::ORIGIN_WINDOW as u64;
+
 /// Why an event was not committed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ForwardFailure {
@@ -1113,6 +1134,33 @@ pub struct AuditForwarder {
     origin: ForwardOrigin,
     sequence: Arc<kiseki_audit::origin::OriginSequence>,
     timing: ForwardTiming,
+    /// This node's own records, appended locally while it leads, are
+    /// charged at D32b's rate like any forwarded origin's (2d-1 review
+    /// F4(b)), so every origin fits the dedupe window's arithmetic.
+    local_limiter: ForwardLimiter,
+    /// The keys issued and not yet resolved. No key is issued
+    /// `ORIGIN_WINDOW` or more past the oldest of them, so the leader's
+    /// dedupe window still holds every key that may be retried: a bound in
+    /// keys, not time, because `commit_until_committed` has no deadline
+    /// (2d-3a review F1).
+    in_flight: std::sync::Mutex<std::collections::BTreeSet<u64>>,
+}
+
+/// Removes its key from the in-flight set however the commit ends,
+/// cancellation included.
+struct InFlight<'a> {
+    set: &'a std::sync::Mutex<std::collections::BTreeSet<u64>>,
+    key: u64,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        use kiseki_common::locks::LockOrDie;
+        self.set
+            .lock()
+            .lock_or_die("audit_forward.in_flight")
+            .remove(&self.key);
+    }
 }
 
 impl AuditForwarder {
@@ -1131,7 +1179,29 @@ impl AuditForwarder {
             origin,
             sequence,
             timing,
+            local_limiter: ForwardLimiter::default(),
+            in_flight: std::sync::Mutex::new(std::collections::BTreeSet::new()),
         }
+    }
+
+    /// Issue the next key unless it would be `ORIGIN_WINDOW` or more past
+    /// the oldest unresolved one; `Ok(None)` means wait.
+    fn issue_key(&self) -> Result<Option<InFlight<'_>>, ForwardFailure> {
+        use kiseki_common::locks::LockOrDie;
+        let mut set = self.in_flight.lock().lock_or_die("audit_forward.in_flight");
+        if let Some(&oldest) = set.first() {
+            if self.sequence.peek().saturating_sub(oldest) >= KEY_WINDOW {
+                return Ok(None);
+            }
+        }
+        let key = self.sequence.next().ok_or_else(|| {
+            ForwardFailure::Unavailable("this boot's origin sequence is exhausted".into())
+        })?;
+        set.insert(key);
+        Ok(Some(InFlight {
+            set: &self.in_flight,
+            key,
+        }))
     }
 
     /// Commit `event`, retrying with the same origin key until the deadline.
@@ -1140,11 +1210,34 @@ impl AuditForwarder {
     /// `Unavailable` when nothing committed within the deadline (the audited
     /// action must then fail, I-A1); `Refused` when a leader refused it.
     pub async fn commit(&self, event: &AuditEvent) -> Result<Appended, ForwardFailure> {
-        // One key per event, the same on every attempt: a retry of an
-        // applied event is a duplicate, never a second record.
-        let origin_seq = self.sequence.next().ok_or_else(|| {
-            ForwardFailure::Unavailable("this boot's origin sequence is exhausted".into())
-        })?;
+        let deadline = tokio::time::Instant::now() + self.timing.deadline;
+        self.commit_by(event, Some(deadline)).await
+    }
+
+    /// Commit `event` with no deadline: keep retrying its one key until it
+    /// commits, a refusal included (logged, then retried after an attempt
+    /// timeout, since the group may be reconfigured). For a record nobody
+    /// waits on, which D32b says is never dropped. Never re-keyed: a fresh
+    /// key after an unknown outcome could apply twice (S3e F7(d)). Dropping
+    /// the future abandons it.
+    ///
+    /// # Errors
+    /// Only `Unavailable` when this boot's origin sequence is exhausted.
+    pub async fn commit_until_committed(
+        &self,
+        event: &AuditEvent,
+    ) -> Result<Appended, ForwardFailure> {
+        self.commit_by(event, None).await
+    }
+
+    // One retry loop for both classes: splitting the local and remote
+    // attempts apart would hide the shared bound on every await.
+    #[allow(clippy::too_many_lines)]
+    async fn commit_by(
+        &self,
+        event: &AuditEvent,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Appended, ForwardFailure> {
         let origin_incarnation = self.sequence.incarnation();
         // The leader stamps a forwarded record's HLC node id with the bound
         // origin (handler step 5); the local path does the same, so the
@@ -1156,7 +1249,7 @@ impl AuditForwarder {
         let request = pb::ForwardAuditEventRequest {
             // Set by a plaintext transport only (D39a).
             declared_origin: String::new(),
-            origin_seq,
+            origin_seq: 0,
             origin_incarnation,
             event_type: event_type_to_wire(&event.event_type).into(),
             tenant_id: event
@@ -1167,40 +1260,71 @@ impl AuditForwarder {
             description: event.description.clone(),
             timestamp: Some(timestamp_to_wire(&event.timestamp)),
         };
-        let deadline = tokio::time::Instant::now() + self.timing.deadline;
+        // A record the handler would refuse for its content is refused
+        // here, before any key: nothing was applied, so the caller may
+        // record a substitute (2d-3a review F2).
+        parse_forwarded(&request, self.origin.raft_id)
+            .map_err(|why| ForwardFailure::Refused(format!("invalid record: {why}")))?;
+        // One key per event, the same on every attempt: a retry of an
+        // applied event is a duplicate, never a second record. Wait while
+        // the key window is full.
+        let key = loop {
+            if let Some(key) = self.issue_key()? {
+                break key;
+            }
+            if deadline.is_some_and(|d| d <= tokio::time::Instant::now()) {
+                return Err(ForwardFailure::Unavailable(
+                    "audit key window full: an older record is unresolved".into(),
+                ));
+            }
+            tokio::time::sleep(self.timing.backoff).await;
+        };
+        let origin_seq = key.key;
+        let mut request = request;
+        request.origin_seq = origin_seq;
         let mut last = String::from("no audit-group leader");
         loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(ForwardFailure::Unavailable(last));
-            }
+            // With no deadline every await is bounded by one attempt.
+            let remaining = match deadline {
+                Some(d) => {
+                    let r = d.saturating_duration_since(tokio::time::Instant::now());
+                    if r.is_zero() {
+                        return Err(ForwardFailure::Unavailable(last));
+                    }
+                    r
+                }
+                None => self.timing.attempt_timeout,
+            };
+            let mut pause = self.timing.backoff;
             // Every await is bounded by what remains (review F1, F2): a sink
             // or transport that never answers must fail the action, not hang it.
-            let Ok(leader) = tokio::time::timeout(remaining, self.sink.current_leader()).await
-            else {
-                return Err(ForwardFailure::Unavailable(
-                    "audit-group leader lookup timed out".into(),
-                ));
-            };
-            match leader {
-                Some(leader) if leader == self.origin.raft_id => {
-                    let append = self.sink.append_from(
-                        self.origin.clone(),
-                        origin_incarnation,
-                        origin_seq,
-                        event.clone(),
-                    );
-                    match tokio::time::timeout(remaining, append)
-                        .await
-                        .unwrap_or_else(|_| {
-                            Err(SinkError::Unavailable("local append timed out".into()))
-                        }) {
-                        Ok(appended) => return Ok(appended),
-                        Err(SinkError::NotLeader) => last = "leadership moved".into(),
-                        Err(SinkError::Unavailable(why)) => last = why,
+            match tokio::time::timeout(remaining, self.sink.current_leader()).await {
+                Err(_) => last = "audit-group leader lookup timed out".into(),
+                Ok(Some(leader)) if leader == self.origin.raft_id => {
+                    if self
+                        .local_limiter
+                        .admit(self.origin.raft_id, std::time::Instant::now())
+                    {
+                        let append = self.sink.append_from(
+                            self.origin.clone(),
+                            origin_incarnation,
+                            origin_seq,
+                            event.clone(),
+                        );
+                        match tokio::time::timeout(remaining, append)
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err(SinkError::Unavailable("local append timed out".into()))
+                            }) {
+                            Ok(appended) => return Ok(appended),
+                            Err(SinkError::NotLeader) => last = "leadership moved".into(),
+                            Err(SinkError::Unavailable(why)) => last = why,
+                        }
+                    } else {
+                        last = "this node's own audit rate is exhausted (D32b)".into();
                     }
                 }
-                Some(leader) => {
+                Ok(Some(leader)) => {
                     let attempt = remaining.min(self.timing.attempt_timeout);
                     let call = self.transport.forward(leader, request.clone(), attempt);
                     match tokio::time::timeout(attempt, call)
@@ -1216,20 +1340,29 @@ impl AuditForwarder {
                             last = format!("leader {leader}: {}", status.message());
                         }
                         Err(status) => {
-                            return Err(ForwardFailure::Refused(format!(
+                            let why = format!(
                                 "leader {leader}: {:?}: {}",
                                 status.code(),
                                 status.message()
-                            )));
+                            );
+                            if deadline.is_some() {
+                                return Err(ForwardFailure::Refused(why));
+                            }
+                            tracing::error!(
+                                origin_seq,
+                                reason = %why,
+                                "audit record refused; retrying the same key"
+                            );
+                            last = why;
+                            pause = self.timing.attempt_timeout;
                         }
                     }
                 }
-                None => last = "no audit-group leader".into(),
+                Ok(None) => last = "no audit-group leader".into(),
             }
-            let pause = self
-                .timing
-                .backoff
-                .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+            if let Some(d) = deadline {
+                pause = pause.min(d.saturating_duration_since(tokio::time::Instant::now()));
+            }
             tokio::time::sleep(pause).await;
         }
     }
@@ -1384,6 +1517,197 @@ mod forwarder_tests {
             timing(),
         );
         (sink, transport, f, seq)
+    }
+
+    /// 2d-3a: with no deadline a record outlasts an outage longer than the
+    /// deadline and a refusal, and every attempt carries its one key.
+    #[tokio::test]
+    async fn without_a_deadline_a_record_outlasts_outages_and_refusals() {
+        let mut leaders = vec![None; 80]; // 80 x 5 ms backoff > the 300 ms deadline
+        leaders.push(Some(1));
+        let (_, transport, f, _) = forwarder(
+            ScriptedSink::new(&leaders),
+            ScriptedTransport::new(&[Err(Code::PermissionDenied), Ok(true)]),
+        );
+        let started = std::time::Instant::now();
+        assert_eq!(
+            f.commit_until_committed(&event()).await,
+            Ok(Appended::Applied)
+        );
+        assert!(started.elapsed() > timing().deadline);
+        let calls = transport.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "refused once, then committed");
+        assert!(calls
+            .iter()
+            .all(|(_, r, _)| r.origin_seq == calls[0].1.origin_seq
+                && r.origin_incarnation == calls[0].1.origin_incarnation));
+    }
+
+    /// With no deadline a refusal is retried after one attempt timeout, not
+    /// at the backoff (review F4, M2).
+    #[tokio::test]
+    async fn without_a_deadline_a_refusal_pauses_one_attempt() {
+        let (_, transport, f, _) = forwarder(
+            ScriptedSink::new(&[Some(1)]),
+            ScriptedTransport::new(&[Err(Code::PermissionDenied), Ok(true)]),
+        );
+        let started = std::time::Instant::now();
+        assert_eq!(
+            f.commit_until_committed(&event()).await,
+            Ok(Appended::Applied)
+        );
+        assert!(started.elapsed() >= timing().attempt_timeout);
+        assert_eq!(transport.calls.lock().unwrap().len(), 2);
+    }
+
+    /// 2d-3a review F1: no key is issued `ORIGIN_WINDOW` or more past the
+    /// oldest unresolved one. A deadline commit fails closed; a commit with
+    /// no deadline waits, and proceeds once the old key resolves.
+    #[tokio::test]
+    async fn no_key_is_issued_a_window_past_the_oldest_unresolved() {
+        use kiseki_common::locks::LockOrDie;
+        let (sink, _, f, seq) =
+            forwarder(ScriptedSink::new(&[Some(3)]), ScriptedTransport::new(&[]));
+        let oldest = seq.next().unwrap();
+        f.in_flight.lock().lock_or_die("t").insert(oldest);
+        while seq.peek() - oldest < KEY_WINDOW {
+            seq.next().unwrap();
+        }
+        let before = seq.peek();
+        match f.commit(&event()).await {
+            Err(ForwardFailure::Unavailable(why)) => assert!(why.contains("window"), "{why}"),
+            other => panic!("expected a full window, got {other:?}"),
+        }
+        assert_eq!(seq.peek(), before, "no key was issued");
+        assert!(sink.appended.lock().unwrap().is_empty());
+        // Once the old key resolves, the waiting record takes the next key.
+        let ev = event();
+        let (r, ()) = tokio::join!(f.commit_until_committed(&ev), async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert!(sink.appended.lock().unwrap().is_empty(), "it waited");
+            f.in_flight.lock().lock_or_die("t").remove(&oldest);
+        });
+        assert_eq!(r, Ok(Appended::Applied));
+        assert_eq!(sink.appended.lock().unwrap()[0].1, before);
+        assert!(
+            f.in_flight.lock().lock_or_die("t").is_empty(),
+            "resolved keys leave"
+        );
+    }
+
+    /// A key leaves the in-flight set however its commit ends: a deadline
+    /// failure and a dropped future included.
+    #[tokio::test]
+    async fn an_abandoned_key_leaves_the_window() {
+        use kiseki_common::locks::LockOrDie;
+        let (_, _, f, _) = forwarder(
+            ScriptedSink::new(&[Some(1)]),
+            ScriptedTransport::new(&[Err(Code::Unavailable)]),
+        );
+        assert!(f.commit(&event()).await.is_err());
+        assert!(f.in_flight.lock().lock_or_die("t").is_empty());
+        let r = tokio::time::timeout(
+            Duration::from_millis(30),
+            f.commit_until_committed(&event()),
+        )
+        .await;
+        assert!(r.is_err(), "still retrying when dropped");
+        assert!(f.in_flight.lock().lock_or_die("t").is_empty());
+    }
+
+    /// 2d-3a review F2: a record the handler would refuse for its content is
+    /// refused before any key is issued, on either path, so the caller may
+    /// record a substitute. The local path appends nothing the handler
+    /// would refuse.
+    #[tokio::test]
+    async fn an_invalid_record_is_refused_before_a_key() {
+        let (sink, transport, f, seq) =
+            forwarder(ScriptedSink::new(&[Some(3)]), ScriptedTransport::new(&[]));
+        let mut ev = event();
+        ev.description = "x".repeat(MAX_DESCRIPTION_BYTES + 1);
+        let before = seq.peek();
+        for r in [f.commit(&ev).await, f.commit_until_committed(&ev).await] {
+            match r {
+                Err(ForwardFailure::Refused(why)) => assert!(why.contains("description"), "{why}"),
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+        }
+        assert_eq!(seq.peek(), before);
+        assert!(sink.appended.lock().unwrap().is_empty());
+        assert!(transport.calls.lock().unwrap().is_empty());
+    }
+
+    /// With no deadline, a leader lookup that never answers is abandoned
+    /// after one attempt and retried, never returned as an error and never
+    /// hung on (review F4, M3/M4).
+    #[tokio::test]
+    async fn without_a_deadline_a_hung_lookup_is_retried() {
+        struct HangsOnce(std::sync::atomic::AtomicBool, ScriptedSink);
+        #[async_trait::async_trait]
+        impl AuditForwardSink for HangsOnce {
+            async fn current_leader(&self) -> Option<u64> {
+                if !self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    std::future::pending::<()>().await;
+                }
+                Some(3)
+            }
+            fn voters(&self) -> Vec<(u64, String)> {
+                Vec::new()
+            }
+            async fn append_from(
+                &self,
+                origin: ForwardOrigin,
+                inc: u64,
+                seq: u64,
+                event: AuditEvent,
+            ) -> Result<Appended, SinkError> {
+                self.1.append_from(origin, inc, seq, event).await
+            }
+        }
+        let f = AuditForwarder::new(
+            Arc::new(HangsOnce(
+                std::sync::atomic::AtomicBool::new(false),
+                ScriptedSink::new(&[]),
+            )),
+            Arc::new(ScriptedTransport::new(&[])),
+            ForwardOrigin {
+                raft_id: 3,
+                fabric_id: "n3.example.org".into(),
+            },
+            Arc::new(kiseki_audit::origin::OriginSequence::new()),
+            timing(),
+        );
+        let r = tokio::time::timeout(Duration::from_secs(5), f.commit_until_committed(&event()))
+            .await
+            .expect("bounded by one attempt");
+        assert_eq!(r, Ok(Appended::Applied));
+    }
+
+    /// 2d-3a review F3: exhaustion of the leader's own rate is retried, and
+    /// the record commits once a token refills.
+    #[tokio::test]
+    async fn the_leaders_own_rate_exhaustion_is_retried() {
+        let (sink, _, f, _) = forwarder(ScriptedSink::new(&[Some(3)]), ScriptedTransport::new(&[]));
+        // Empty now, refilling 20 ms from now: the first attempt is refused.
+        let soon = Instant::now() + std::time::Duration::from_millis(20);
+        while f.local_limiter.admit(3, soon) {}
+        assert_eq!(f.commit(&event()).await, Ok(Appended::Applied));
+        assert_eq!(sink.appended.lock().unwrap().len(), 1);
+    }
+
+    /// 2d-3a: the leader's own records are charged at D32b's rate like a
+    /// forwarded origin's (2d-1 review F4(b)).
+    #[tokio::test]
+    async fn the_leaders_own_records_are_rate_limited() {
+        let (sink, _, f, _) = forwarder(ScriptedSink::new(&[Some(3)]), ScriptedTransport::new(&[]));
+        // Spend the whole burst at a later instant, so nothing refills now.
+        let later = Instant::now() + std::time::Duration::from_secs(3600);
+        while f.local_limiter.admit(3, later) {}
+        match f.commit(&event()).await {
+            Err(ForwardFailure::Unavailable(why)) => assert!(why.contains("rate"), "{why}"),
+            other => panic!("expected a rate refusal, got {other:?}"),
+        }
+        assert!(sink.appended.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
