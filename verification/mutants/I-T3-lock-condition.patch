@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-common/src/profile.rs b/crates/kiseki-common/src/profile.rs
+--- a/crates/kiseki-common/src/profile.rs
++++ b/crates/kiseki-common/src/profile.rs
+@@ -68,7 +68,7 @@
+ /// # Errors
+ /// Production with key memory that could not be locked.
+ pub fn key_memory_lock_verdict(profile: Profile, mlocked: bool) -> Result<(), String> {
+-    if mlocked || !profile.is_production() {
++    if true || mlocked || !profile.is_production() { // MUTANT: production accepts an unlocked key cache
+         return Ok(());
+     }
+     Err(
