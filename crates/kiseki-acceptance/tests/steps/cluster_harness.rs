@@ -325,15 +325,16 @@ impl ClusterHarness {
         Self::start_inner(node_count, Some(certs), None, None, extra_env).await
     }
 
-    /// Borrow the harness's mTLS certs (if any). The negative
-    /// "tenant cert rejected" step uses this to construct a tonic
-    /// Channel signed with the TENANT cert.
-    #[must_use]
     /// The host node `id`'s Raft listener is bound to.
+    #[must_use]
     pub fn raft_host(&self, id: u64) -> String {
         own_raft_host(&self.raft_peers_env, id)
     }
 
+    /// Borrow the harness's mTLS certs (if any). The negative
+    /// "tenant cert rejected" step uses this to construct a tonic
+    /// Channel signed with the TENANT cert.
+    #[must_use]
     pub fn mtls_certs(&self) -> Option<&crate::steps::mtls_certs::MtlsCerts> {
         self.mtls_certs.as_deref()
     }

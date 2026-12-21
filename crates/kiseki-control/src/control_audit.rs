@@ -26,6 +26,9 @@ pub enum ControlAuditAction {
     ReleaseRetentionHold {
         /// The released hold.
         hold_id: String,
+        /// Its scope, as this node knew it before the release; `None` if
+        /// unknown (no such hold here, or a lagging follower).
+        scope: Option<crate::retention::DurableHoldScope>,
     },
 }
 
@@ -36,7 +39,9 @@ pub enum AuditPhase {
     Requested,
     /// The effect succeeded.
     Applied,
-    /// The effect failed, with the reason.
+    /// The effect returned an error, with the reason. Not proof that it
+    /// did not happen: the registry errs when a committed change was not
+    /// confirmed on every node in time, so the record says "unconfirmed".
     Refused(String),
 }
 

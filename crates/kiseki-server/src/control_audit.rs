@@ -39,7 +39,10 @@ pub(crate) fn describe(
     let outcome = match phase {
         AuditPhase::Requested => "requested".to_owned(),
         AuditPhase::Applied => "applied".to_owned(),
-        AuditPhase::Refused(why) => format!("refused: {why}"),
+        // The registry errs both when it refused and when a committed
+        // change was not confirmed in time (adversary review F2), so the
+        // record does not claim the change did not happen.
+        AuditPhase::Refused(why) => format!("failed, outcome unconfirmed: {why}"),
     };
     match action {
         ControlAuditAction::SetRetentionHold(h) => {
@@ -56,11 +59,19 @@ pub(crate) fn describe(
                 ),
             )
         }
-        ControlAuditAction::ReleaseRetentionHold { hold_id } => (
-            AuditEventType::PolicyChange,
-            None,
-            format!("ReleaseRetentionHold {hold_id}: {outcome}"),
-        ),
+        ControlAuditAction::ReleaseRetentionHold { hold_id, scope } => {
+            // In the trail its hold was set in (review F3).
+            let (tenant, on) = match scope {
+                Some(DurableHoldScope::Org(org)) => (Some(*org), format!(" on org {}", org.0)),
+                Some(DurableHoldScope::Namespace(ns)) => (None, format!(" on namespace {ns}")),
+                None => (None, String::new()),
+            };
+            (
+                AuditEventType::PolicyChange,
+                tenant,
+                format!("ReleaseRetentionHold {hold_id}{on}: {outcome}"),
+            )
+        }
     }
 }
 
@@ -139,6 +150,58 @@ mod tests {
         );
     }
 
+    /// Every phase and scope maps to a policy change with its own text, and
+    /// an org hold's release lands in the tenant trail its set did.
+    #[test]
+    fn each_hold_action_is_described() {
+        let org = OrgId(uuid::Uuid::from_u128(7));
+        let ns_set = ControlAuditAction::SetRetentionHold(DurableHold {
+            hold_id: "h".into(),
+            scope: DurableHoldScope::Namespace("trials".into()),
+            ttl_seconds: 5,
+            reason: "r".into(),
+        });
+        assert_eq!(
+            describe(&ns_set, &AuditPhase::Requested),
+            (
+                AuditEventType::PolicyChange,
+                None,
+                "SetRetentionHold h on namespace trials (ttl 5s, reason \"r\"): requested".into()
+            )
+        );
+        let release = ControlAuditAction::ReleaseRetentionHold {
+            hold_id: "h".into(),
+            scope: Some(DurableHoldScope::Org(org)),
+        };
+        assert_eq!(
+            describe(&release, &AuditPhase::Applied),
+            (
+                AuditEventType::PolicyChange,
+                Some(org),
+                format!("ReleaseRetentionHold h on org {}: applied", org.0)
+            )
+        );
+        assert_eq!(
+            describe(&release, &AuditPhase::Refused("timeout".into())).2,
+            format!(
+                "ReleaseRetentionHold h on org {}: failed, outcome unconfirmed: timeout",
+                org.0
+            )
+        );
+        let unknown = ControlAuditAction::ReleaseRetentionHold {
+            hold_id: "h".into(),
+            scope: None,
+        };
+        assert_eq!(
+            describe(&unknown, &AuditPhase::Requested),
+            (
+                AuditEventType::PolicyChange,
+                None,
+                "ReleaseRetentionHold h: requested".into()
+            )
+        );
+    }
+
     /// A log that cannot commit refuses, so the action is not taken.
     #[tokio::test]
     async fn a_refused_commit_is_an_error() {
@@ -148,6 +211,7 @@ mod tests {
         );
         let action = ControlAuditAction::ReleaseRetentionHold {
             hold_id: "lit-1".into(),
+            scope: None,
         };
         let err = log
             .commit("x", &action, &AuditPhase::Requested)

@@ -614,7 +614,6 @@ pub struct OpenRaftControlStore {
     /// State machine handle — exposed via `state()` so future
     /// read-side admin RPCs can read the namespace shard map
     /// without going through Raft.
-    #[allow(dead_code)] // exposed by `state()` for follow-up reads
     state: ControlStateMachine,
     /// Optional metrics — `None` for tests, `Some` in production.
     /// Wired by `with_metrics(...)` after construction.
@@ -622,6 +621,15 @@ pub struct OpenRaftControlStore {
 }
 
 impl OpenRaftControlStore {
+    /// The scope of an active retention hold, as this replica has applied
+    /// it. A follower may lag the leader.
+    pub async fn retention_hold_scope(
+        &self,
+        hold_id: &str,
+    ) -> Option<super::commands::RetentionHoldScope> {
+        self.state.retention_hold(hold_id).await.map(|r| r.scope)
+    }
+
     /// Build the control-plane Raft group and register it with the
     /// multiplexed listener.
     ///

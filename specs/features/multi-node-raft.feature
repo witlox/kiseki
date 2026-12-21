@@ -578,7 +578,7 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
 
   # Promoted to @integration. The ClusterHarness now ships an mTLS
   # mode (`acquire_cluster_3_mtls`) that generates a CA + per-node
-  # fabric certs (SAN URI `spiffe://cluster/fabric/node-{id}`) + a
+  # fabric certs (SAN URI `spiffe://cluster/fabric/127.0.0.{id}`) + a
   # tenant cert (SAN URI `spiffe://cluster/org/...`) via rcgen, and
   # passes the per-node paths to each spawned child via
   # `KISEKI_CA_PATH` / `KISEKI_CERT_PATH` / `KISEKI_KEY_PATH`. The

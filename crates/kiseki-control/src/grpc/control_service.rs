@@ -525,6 +525,7 @@ impl ControlService for ControlGrpc {
                 &actor,
                 crate::control_audit::ControlAuditAction::ReleaseRetentionHold {
                     hold_id: req.hold_id.clone(),
+                    scope: registry.hold_scope(&req.hold_id).await,
                 },
                 registry.release_hold(&req.hold_id),
             )
@@ -783,6 +784,8 @@ mod hold_audit_tests {
         log: std::sync::Mutex<Vec<String>>,
         refuse_audit: bool,
         refuse_effect: bool,
+        /// Commit `Requested`, refuse every outcome record.
+        refuse_outcome: bool,
     }
 
     #[tonic::async_trait]
@@ -793,13 +796,13 @@ mod hold_audit_tests {
             action: &ControlAuditAction,
             phase: &AuditPhase,
         ) -> Result<(), Status> {
-            if self.refuse_audit {
+            if self.refuse_audit || (self.refuse_outcome && *phase != AuditPhase::Requested) {
                 return Err(Status::unavailable("no quorum"));
             }
             let what = match action {
                 ControlAuditAction::SetRetentionHold(h) => format!("set {}", h.hold_id),
-                ControlAuditAction::ReleaseRetentionHold { hold_id } => {
-                    format!("release {hold_id}")
+                ControlAuditAction::ReleaseRetentionHold { hold_id, scope } => {
+                    format!("release {hold_id} {scope:?}")
                 }
             };
             self.log
@@ -831,6 +834,9 @@ mod hold_audit_tests {
                 .unwrap()
                 .push(format!("effect release {hold_id}"));
             Ok(())
+        }
+        async fn hold_scope(&self, hold_id: &str) -> Option<DurableHoldScope> {
+            (hold_id == "lit-1").then(|| DurableHoldScope::Namespace("trials".into()))
         }
     }
 
@@ -885,9 +891,9 @@ mod hold_audit_tests {
                 "audit CN=ops-alice set lit-1 Requested",
                 "effect set lit-1",
                 "audit CN=ops-alice set lit-1 Applied",
-                "audit CN=ops-alice release lit-1 Requested",
+                "audit CN=ops-alice release lit-1 Some(Namespace(\"trials\")) Requested",
                 "effect release lit-1",
-                "audit CN=ops-alice release lit-1 Applied",
+                "audit CN=ops-alice release lit-1 Some(Namespace(\"trials\")) Applied",
             ]
         );
     }
@@ -926,6 +932,43 @@ mod hold_audit_tests {
                 "audit CN=ops-alice set lit-1 Requested",
                 "audit CN=ops-alice set lit-1 Refused(\"not the leader\")",
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_release_is_recorded_as_refused() {
+        let trail = Arc::new(Trail {
+            refuse_effect: true,
+            ..Trail::default()
+        });
+        let s = svc(&trail);
+        s.release_retention_hold(release_req())
+            .await
+            .expect_err("release");
+        assert_eq!(
+            *trail.log.lock().unwrap(),
+            vec![
+                "audit CN=ops-alice release lit-1 Some(Namespace(\"trials\")) Requested",
+                "audit CN=ops-alice release lit-1 Some(Namespace(\"trials\")) Refused(\"not the leader\")",
+            ]
+        );
+    }
+
+    /// An outcome record that cannot commit is logged, not returned: the
+    /// effect has happened, so the caller is told it succeeded.
+    #[tokio::test]
+    async fn an_unrecorded_outcome_does_not_fail_an_applied_hold() {
+        let trail = Arc::new(Trail {
+            refuse_outcome: true,
+            ..Trail::default()
+        });
+        let s = svc(&trail);
+        s.set_retention_hold(set_req())
+            .await
+            .expect("the hold was set");
+        assert_eq!(
+            *trail.log.lock().unwrap(),
+            vec!["audit CN=ops-alice set lit-1 Requested", "effect set lit-1"]
         );
     }
 
