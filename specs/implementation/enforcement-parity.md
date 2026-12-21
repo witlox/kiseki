@@ -13443,3 +13443,117 @@ name match, not root reachability; "killed" is self-reported. Not fixed:
 the reviewer's note that two WIRED mutant patches (I-L15, I-N3) touch no
 file of their own enforcement point. That is a candidate rule for later,
 not a defect in this item.
+#### I-T3 → WIRED (2026-12-21, item 2 of the combined order)
+
+Re-check before building, as owed:
+- #364's concern, one gateway holding every tenant's KEK, was decided by
+  D26c and closed in the spec as G41b (2026-12-19). `I-O3` now puts the
+  node gateway inside each served tenant's trust domain, on condition its
+  key cache is locked and excluded from core dumps.
+- `I_T3` (`TheoremNLemmas.lean:58`) says a principal holding a key in
+  tenant t's domain holds t's KEK. In the prose: no access by other tenants
+  or by shared processes outside the trust domain.
+
+Enforcement points:
+- `require_fabric` (keyserver ensure and fetch admit only `fabric`
+  certificates);
+- `key_memory_lock_verdict` (production refuses unlocked key memory, in
+  both binaries).
+
+Mutants, both killed:
+- `I-T3` (`require_fabric` admits any certificate), killed by
+  `keyserver_delivers_tenant_keys_to_storage_nodes_only`;
+- `I-T3-lock-condition`, killed by
+  `only_production_refuses_unlocked_key_memory`.
+
+Scope is recorded in the row: custody only; cross-tenant use inside the
+gateway is I-T1 and I-K*. No `@lemma:I-T3` scenario. Not ENFORCED: no
+unit decides custody.
+
+**Withdrawn after the adversary review (2026-12-21): I-T3 stays UNBUILT.**
+
+The delivery gate is sound:
+- `require_fabric` fails closed;
+- no other RPC returns key bytes;
+- the keyserver's Raft group is keyserver-only and sealed.
+
+`I-O3`'s condition, that the gateway's key cache is locked and dump-excluded,
+is not enforced:
+- the boot check locks one 32-byte probe;
+- `mlocked()` has no caller;
+- per-request `LockedSecret32` drops `munlock` whole pages, which is not
+  reference-counted, so they unlock cached keys;
+- `tenant_keys.rs:63` and `TenantRoot::from_bytes` make unlocked copies;
+- a `disable_core_dumps` failure only warns under production;
+- the keyserver locks no tenant key (citing `keyserver.rs:324` as I-T3
+  evidence was wrong).
+
+The row records the built half, and its mutants stay as evidence. Next
+build item, the one that flips I-T3 (security, High):
+1. under production, refuse to cache keys that are not locked;
+2. borrow cached keys instead of building per-request copies, or
+   `mlockall` under production;
+3. make a core-dump disable failure fatal under production;
+4. a binary test with `RLIMIT_MEMLOCK=0` that kills the call-site mutants.
+
+Analyst note owed: `GroupCustody` (one key group per principal) does not fit
+a multi-tenant gateway process unless a principal is read as a trust
+domain.
+
+**Counter: 9 / 17 / 19, unchanged.**
+
+#### I-T3: the key-lock condition built (2026-12-21)
+
+This is the build the #502 review named.
+1. **Page locks are reference-counted** in `kiseki-crypto::mem_protect`.
+   `munlock` happens only when a page's last secret is released. Before
+   this, any per-request `LockedSecret32` drop unlocked the cached keys on
+   its page. The new test reads `VmLck` and failed on the old code.
+2. **Under production the cache serves only locked keys.** This applies to
+   fetched keys, to `kek_until`'s KEK, and to the gateway's per-request KEK
+   and root copies. The decision is `key_material_admitted`, with the flag
+   set from the profile in `runtime.rs`. `TenantRoot` is now a
+   `LockedSecret32`.
+3. **Under production a core-dump disable failure stops the node**
+   (`core_dump_verdict`).
+4. **No unlocked intermediate map.** `TenantKeyMaterial::from_parts` copies
+   from the keyserver response straight into locked memory.
+
+Tests:
+- `tenant_keys_locked.rs` runs in its own process with `RLIMIT_MEMLOCK` 0.
+- A binary test runs `kiseki-server` under production with `ulimit -l 0`
+  and matches the lock verdict's own message; nothing had covered that call
+  site.
+
+Mutants: 7 killed, listed in the row. Not killed by a test:
+- the per-request copy check, because a copy on an already-locked page
+  reads as locked;
+- the core-dump call in `main`.
+
+Defaults recorded as limits in the row, for the analyst:
+- derived per-request keys are transient, zeroized and dump-excluded, not
+  locked;
+- in-transit gRPC buffers are not locked;
+- a fabric certificate is assumed issued only to a production node;
+- a principal is read as a trust domain.
+
+**I-T3: UNBUILT → WIRED. Counter: 9 ENFORCED, 18 WIRED, 18 UNBUILT.**
+
+Adversary review: WIRED holds once the row is amended.
+- Fixed now:
+  - H1, an unlocked KEK copy handed to the AEAD on every chunk
+    operation, now `TenantKek::locked_key`;
+  - M1, `MADV_DONTDUMP` on an unaligned address never took, so pages
+    are now marked and a failed mark counts as not locked; red test and
+    mutant;
+  - L1, a stale doc comment.
+- Recorded as limits in the row, under the selection rule:
+  - M2, `RLIMIT_CORE` relies on the dump handler;
+  - M3, the runtime production flag has no killing test;
+  - M4, a small `RLIMIT_MEMLOCK` passes boot and then fails closed
+    while serving, plus a per-request lock cost;
+  - L2, unzeroized by-value stack copies.
+- L3 (the `VmLck` test needs nextest's process-per-test) is noted
+  here.
+- Owed: `PR_SET_DUMPABLE`, and a boot probe sized to the expected key
+  cache.

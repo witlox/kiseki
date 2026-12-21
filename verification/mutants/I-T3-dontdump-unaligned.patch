@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-crypto/src/mem_protect.rs b/crates/kiseki-crypto/src/mem_protect.rs
+--- a/crates/kiseki-crypto/src/mem_protect.rs
++++ b/crates/kiseki-crypto/src/mem_protect.rs
+@@ -77,7 +77,7 @@
+     if ok {
+         for &page in &taken {
+             // SAFETY: `page` starts a page the caller's valid range touches.
+-            if unsafe { libc::madvise(page as *mut libc::c_void, ps, libc::MADV_DONTDUMP) } != 0 {
++            if unsafe { libc::madvise(page as *mut libc::c_void, ps, libc::MADV_NORMAL) } != 0 { // MUTANT: the page is not excluded from dumps
+                 ok = false;
+                 break;
+             }

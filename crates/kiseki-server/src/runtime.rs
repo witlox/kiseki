@@ -1666,11 +1666,18 @@ pub async fn run_main(
     let master_key_slot = kiseki_gateway::mem_gateway::MasterKeySlot::default();
     let tenant_key_cache = {
         let slot = Arc::clone(&master_key_slot);
-        Arc::new(kiseki_gateway::tenant_key_cache::TenantKeyCache::new(
-            crate::tenant_keys::fetcher_for(&key_source),
-            Arc::new(move || slot.load_full()),
-            crate::tenant_keys::ttl_from_env(),
-        ))
+        Arc::new(
+            kiseki_gateway::tenant_key_cache::TenantKeyCache::new(
+                crate::tenant_keys::fetcher_for(&key_source),
+                Arc::new(move || slot.load_full()),
+                crate::tenant_keys::ttl_from_env(),
+            )
+            // I-O3 (D26c): under production, tenant keys that cannot be
+            // locked in memory are not used.
+            .with_locked_keys_required(
+                kiseki_common::profile::Profile::from_env()?.is_production(),
+            ),
+        )
     };
     let delta_codec: Arc<dyn kiseki_composition::sealing::DeltaPayloadCodec> = Arc::new(
         kiseki_gateway::delta_codec::Rev2DeltaCodec::new(Arc::clone(&tenant_key_cache) as _),
