@@ -101,6 +101,22 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
     And the cluster admin triggers RepairChunk on node-1 for an unknown chunk
     Then node-1's audit log holds both refused repairs in strictly increasing sequence order
 
+  # D29a 2d-4 (D39b): the audit log is one replicated log, not one per
+  # node. Each node records a refused repair, so at least two of the three
+  # records are forwarded by a follower to the audit leader. Every node's
+  # replica must then hold all three, at the same sequence on every node,
+  # each carrying the origin of the node that recorded it. A per-node log,
+  # a follower that never forwards, or a record stamped with any origin
+  # other than its recorder's fails here. The harness is plaintext, so
+  # the origin is the follower's declared address as the leader bound it
+  # (D39a); the certificate path is covered by unit tests only.
+  @integration @multi-node @cross-node @lemma:I-A1
+  Scenario: Every node's audit record reaches every replica with its origin (I-A1)
+    Given a 3-node kiseki cluster
+    When the cluster admin triggers RepairChunk for an unknown chunk on every node
+    Then every node's audit log holds all three refused repairs at the same sequences
+    And each of those repairs carries the origin of the node that recorded it
+
   # --- Encryption invariant enforcement ---
 
   # I-K10 falsifier: by default a chunk id is keyed by the tenant's dedup

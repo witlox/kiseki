@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+index 7cabb4a3..dd0f8ea6 100644
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -1688,7 +1688,7 @@ pub async fn run_main(
+             }
+         });
+     }
+-    let audit_for_ui: Arc<dyn kiseki_audit::AuditOps + Send + Sync> = audit_replicated;
++    let audit_for_ui: Arc<dyn kiseki_audit::AuditOps + Send + Sync> = { let _ = &audit_replicated; Arc::new(kiseki_audit::store::AuditLog::new()) }; // MUTANT: per-node log
+     tracing::info!(
+         events = audit_for_ui.total_events(),
+         "audit log: replicated (D29a)",

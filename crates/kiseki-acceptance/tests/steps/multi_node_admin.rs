@@ -2438,6 +2438,119 @@ async fn then_audit_log_append_only(w: &mut KisekiWorld, node_id: u64) {
     );
 }
 
+/// D29a 2d-4: one refused repair per node, each chunk remembered under
+/// `repair_chunk_hex_<n>`.
+#[when(regex = r"^the cluster admin triggers RepairChunk for an unknown chunk on every node$")]
+async fn when_admin_repair_unknown_on_every_node(w: &mut KisekiWorld) {
+    let ids: Vec<u64> = cluster(w).nodes().map(|n| n.node_id).collect();
+    for id in ids {
+        when_admin_repair_unknown_chunk(w, id).await;
+        let hex = w
+            .cluster
+            .name_index_state
+            .get("repair_chunk_hex")
+            .cloned()
+            .expect("the repair step records its chunk");
+        w.cluster
+            .name_index_state
+            .insert(format!("repair_chunk_hex_{id}"), hex);
+    }
+}
+
+/// The per-node refused repairs remembered by the step above, by node id.
+fn repairs_by_node(w: &KisekiWorld) -> Vec<(u64, String)> {
+    let mut out: Vec<(u64, String)> = w
+        .cluster
+        .name_index_state
+        .iter()
+        .filter_map(|(k, v)| {
+            k.strip_prefix("repair_chunk_hex_")
+                .and_then(|id| id.parse().ok())
+                .map(|id| (id, v.clone()))
+        })
+        .collect();
+    out.sort();
+    assert!(!out.is_empty(), "the every-node repair step must run first");
+    out
+}
+
+/// D29a 2d-4: every replica holds every node's record, at one sequence
+/// each, the same on every node. A per-node log fails the first half; a
+/// replica that diverges fails the second.
+#[then(regex = r"^every node's audit log holds all three refused repairs at the same sequences$")]
+async fn then_every_replica_holds_every_repair(w: &mut KisekiWorld) {
+    let repairs = repairs_by_node(w);
+    let guard = cluster(w);
+    let mut seen: Option<Vec<u64>> = None;
+    let ids: Vec<u64> = guard.nodes().map(|n| n.node_id).collect();
+    for node in ids {
+        let events = audit_events_on_node_once(guard.node(node), |e| {
+            repairs
+                .iter()
+                .all(|(_, hex)| audit_event_naming(e, hex).is_some())
+        })
+        .await;
+        let seqs: Vec<u64> = repairs
+            .iter()
+            .map(|(by, hex)| {
+                let matching: Vec<&serde_json::Value> = events
+                    .iter()
+                    .filter(|e| {
+                        e.get("description")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|d| d.contains(hex.as_str()))
+                    })
+                    .collect();
+                assert_eq!(
+                    matching.len(),
+                    1,
+                    "node-{node}'s replica must hold node-{by}'s refused repair exactly once; \
+                     found {} among {} events",
+                    matching.len(),
+                    events.len(),
+                );
+                matching[0]
+                    .get("sequence")
+                    .and_then(serde_json::Value::as_u64)
+                    .expect("an audit event carries a sequence")
+            })
+            .collect();
+        match &seen {
+            None => seen = Some(seqs),
+            Some(first) => assert_eq!(
+                first, &seqs,
+                "node-{node}'s replica holds the repairs at other sequences than the first node's"
+            ),
+        }
+    }
+}
+
+/// D29a 2d-4 (D32c, D39e): each record carries the origin the audit leader
+/// bound for the node that recorded it. In the loopback harness every node
+/// shares 127.0.0.1, so a node's origin is its full Raft peer address.
+#[then(regex = r"^each of those repairs carries the origin of the node that recorded it$")]
+async fn then_each_repair_carries_its_origin(w: &mut KisekiWorld) {
+    let repairs = repairs_by_node(w);
+    let guard = cluster(w);
+    let reader = guard.node(repairs[0].0);
+    let events = audit_events_on_node_once(reader, |e| {
+        repairs
+            .iter()
+            .all(|(_, hex)| audit_event_naming(e, hex).is_some())
+    })
+    .await;
+    for (by, hex) in &repairs {
+        let event = audit_event_naming(&events, hex)
+            .unwrap_or_else(|| panic!("node-{by}'s refused repair is missing"));
+        let expected = format!("127.0.0.1:{}", guard.node(*by).ports.raft);
+        assert_eq!(
+            event.get("origin_node").and_then(serde_json::Value::as_str),
+            Some(expected.as_str()),
+            "node-{by}'s repair carries the wrong origin: {event}",
+        );
+    }
+}
+
 #[then(regex = r"^node-(\d+) records that repair in its audit log as refused, not accepted$")]
 async fn then_audit_records_repair_refused(w: &mut KisekiWorld, node_id: u64) {
     let chunk_hex = w
