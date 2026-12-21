@@ -12763,3 +12763,101 @@ check passed.
       wrapper.
     - Recommendation to the owner: R1 rev 4 = route (a) for every
       topology change.
+- **`SetQuota` and `SetComplianceTags` return UNIMPLEMENTED (2026-12-21,
+  owner decision; branch `parity/control-noop-unimplemented`).**
+  - Before: each validated its scope and answered OK while storing
+    nothing (`control_service.rs`), so an admin could believe a quota or
+    compliance tag was in force.
+  - Now: the admin check runs first, as before, then UNIMPLEMENTED with
+    "nothing was changed". This follows the D26a-iii 501 precedent.
+  - No caller in code, tests, BDD or e2e depended on the OK (checked with
+    `git grep`).
+  - `docs/api/grpc.md` notes that quotas and tags are set at creation.
+  - **Test (red against the old handler, which answered NotFound for
+    the test's org):**
+    `quota_and_compliance_tags_are_unimplemented_not_silently_ok`.
+  - **Mutants, all killed:** `policy-noop-quota-ok`,
+    `policy-noop-tags-ok`, `policy-noop-unauthorized`.
+  - No lemma moves. Storing quotas and tags after creation is unbuilt.
+- **D41 steps 2 and 3 built: `SubmitControlCommand` binds its caller
+  (2026-12-21, branch `parity/d41-control-binding`).**
+  - `admit_control_forward(fabric_id, production, voters, self_id, cmd)`,
+    a pure rule:
+    - production refuses a plaintext call;
+    - dev and test admit plaintext unbound, as before;
+    - a certificate's unique fabric id must bind to exactly one current
+      control-plane voter (`bind_fabric_identity`, D32a), and that voter
+      may not be the leader itself;
+    - a `RecordSplit` must name the caller as `new_leader`. The source
+      leader forwards with `new_leader = self_node_id`
+      (`storage_admin.rs` `split_shard`).
+  - **The handler:**
+    - A TLS connection without a client certificate, or with no unique
+      fabric id, is refused. This replaces `admit_fabric_caller`, which
+      accepted any fabric SAN, unbound.
+    - Admission runs before the control-plane lookup, against the
+      voters from the new `OpenRaftControlStore::voters()`.
+    - The runtime sets `with_production_profile(audit_production)`.
+  - **ADR-025:** marked amendment under its 2026-12-15
+    `SubmitControlCommand` amendment, mirror synced.
+  - **Tests:**
+    - `a_forwarded_control_command_is_bound_to_one_other_voter`, red
+      against an admit-all stub.
+    - `plaintext_submit_control_command_refused_in_production`, at the
+      handler.
+  - **Mutants, all killed:** `D41-plaintext-in-production`,
+    `D41-self-bound`, `D41-split-any-leader`, `D41-unbound-voter`,
+    `D41-handler-unadmitted`.
+  - **Gap:** the handler's certificate path has no unit test.
+    `D41-handler-unadmitted` is killed only by the production plaintext
+    test. A handler that ignored the certificate under dev TLS would pass
+    every unit test, and the mTLS BDD exercises only admitted callers.
+  - **BDD, forwarding still works under mTLS:** "retention hold" 4 of 4,
+    "SplitShard" 5 of 5, "mTLS" 3 of 3.
+  - **Still owed (D41 step 4):** the leader's relay record before
+    proposing, which needs a new `on_behalf_of` field; and the relay
+    pattern on `SplitShard` for split forwarding under mTLS.
+  - I-A7 stays UNBUILT.
+  - **Adversary review of D41 and UNIMPLEMENTED (2026-12-21):** no
+    legitimate forward is refused, and the binding has no bypass.
+    - In production every forwarder binds to its own voter:
+      `own_binding_verdict` refuses to start a node whose certificate
+      does not. Every peer is a voter; there is no production
+      `add_learner`.
+    - Production plaintext was already unreachable: a multi-node
+      production node without TLS refuses to start
+      (`audit_transport_verdict`). The refusal is defence in depth.
+    - **Fixed (medium):** a mutant treating every TLS caller as plaintext
+      survived every test. New test
+      `submit_control_command_binds_the_certificate_not_the_connection`
+      (in `audit_forward.rs` `transport_tests`, real mTLS, dev profile,
+      no voters) checks that certificates with one, two or no fabric ids
+      are each PERMISSION_DENIED.
+      - Mutant `D41-tls-as-plaintext`: KILLED.
+      - The five earlier D41 mutants were re-run: all KILLED.
+      - The handler certificate-path gap is closed.
+    - **Recorded (medium), split payload:** a bound voter can still name
+      itself `new_leader` for a shard it does not lead, with any midpoint
+      or members. `RecordSplit` apply does not check the midpoint. This
+      is added to the ADR-025 amendment as owed, with an architect
+      default: the leader checks the midpoint against the source range,
+      and that `new_members` include `new_leader`.
+    - **Fixed (low):** `docs/api/grpc.md` claimed tags could be set on
+      workloads. Workloads take only a quota, and no RPC sets a
+      namespace's tags.
+    - **Recorded (low):**
+      - `hold_registry::forward` rewraps a binding refusal as
+        UNAVAILABLE "may already be in force… retry". That text is false
+        for a refusal.
+      - `docker-compose.3node-tls.yml` shares one certificate carrying
+        three fabric ids, so every forward there is now refused. That rig
+        is in no Makefile, CI or conftest, and `ForwardAuditEvent`
+        already had the same problem.
+      - Stale presentations of quota and tags as settable: ADR-025's
+        tuning table, `api-contracts.md:174`, `docs/admin/monitoring.md`
+        "quota changed", and `control-plane.feature` "tenant admin
+        updates a quota", which runs an empty step and so witnesses
+        itself.
+      - Dropping `with_production_profile` from the runtime survives
+        (low: production plaintext is unreachable), and `voters()` has
+        no unit test.

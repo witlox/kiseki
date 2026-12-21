@@ -1,0 +1,11 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -1861,6 +1861,7 @@
+                         tonic::transport::server::TcpConnectInfo,
+                     >>()
+                     .is_some()
++                    && false // MUTANT: every TLS caller treated as plaintext
+                 {
+                     let leaf = peer_leaf(&req).ok_or_else(|| {
+                         Status::permission_denied(

@@ -4193,13 +4193,15 @@ pub async fn run_main(
         // because `StorageAdminService` is mounted on the data
         // port — forwarding non-leader admin calls to the leader
         // uses the same address.
-        storage_admin_handler = storage_admin_handler.with_cluster_control(
-            Arc::clone(ctrl),
-            Arc::clone(raft),
-            bootstrap_tenant.0.to_string(),
-            admin_peers.clone(),
-            Arc::clone(&cluster_control_metrics_for_admin),
-        );
+        storage_admin_handler = storage_admin_handler
+            .with_production_profile(audit_production)
+            .with_cluster_control(
+                Arc::clone(ctrl),
+                Arc::clone(raft),
+                bootstrap_tenant.0.to_string(),
+                admin_peers.clone(),
+                Arc::clone(&cluster_control_metrics_for_admin),
+            );
     }
     if let Some(files) = cfg.tls.as_ref() {
         storage_admin_handler = storage_admin_handler.with_peer_tls(peer_client_tls(files)?);

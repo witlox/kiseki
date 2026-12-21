@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-control/src/grpc/control_service.rs b/crates/kiseki-control/src/grpc/control_service.rs
+--- a/crates/kiseki-control/src/grpc/control_service.rs
++++ b/crates/kiseki-control/src/grpc/control_service.rs
+@@ -418,9 +418,7 @@
+     ) -> Result<Response<pb::SetQuotaResponse>, Status> {
+         let _s = kiseki_tracing::span("ControlService.SetQuota");
+         super::authz::require_admin(&request)?;
+-        Err(Status::unimplemented(
+-            "SetQuota: quotas are not stored or enforced yet; nothing was changed",
+-        ))
++        Ok(Response::new(pb::SetQuotaResponse {})) // MUTANT: silent OK again
+     }
+ 
+     /// UNIMPLEMENTED until compliance tags are stored (owner decision

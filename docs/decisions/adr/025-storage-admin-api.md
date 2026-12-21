@@ -361,6 +361,27 @@ every other RPC here. It lives on this service, not on `ControlService`,
 because `ControlService` is implemented in `kiseki-control`, which cannot
 reach the server's control-plane Raft group. The surface is 27 RPCs.
 
+> **Amended 2026-12-21 (owner decision D41).** A node credential acting
+> outside its forwarding role is inside A-E4 for clause (A), so this RPC
+> binds its caller rather than trusting it. The plaintext posture above
+> gives way:
+> - The RPC carries only the commands a follower forwards: `RecordSplit`,
+>   `SetRetentionHold`, `ReleaseRetentionHold`, and `RecordMerge` once
+>   merge is wired. Anything else is refused (PERMISSION_DENIED).
+> - A production leader **refuses a plaintext call**, as it does for
+>   `ForwardAuditEvent`. A dev or test leader still admits one, unbound.
+> - Under TLS the caller's one fabric id must bind to exactly one current
+>   control-plane voter other than the leader itself (D32a binding).
+> - A `RecordSplit` must name the caller as the new shard's leader.
+> - Still owed: the leader's relay record, "node N committed C, claiming
+>   admin A", committed before proposing.
+>   Also owed: the leader checks a forwarded split's payload. A bound voter
+>   can still name itself `new_leader` for a shard it does not lead, with
+>   any `midpoint` or `new_members`, and `RecordSplit` apply does not check
+>   the midpoint against the source range. Architect default: the leader
+>   refuses a midpoint outside the source shard's `(range_start,
+>   range_end)` in its own map, or `new_members` that omit `new_leader`.
+
 ### Amendment (2026-12-20): internal `ForwardAuditEvent`
 
 D29a step 2c-2 / D38b S3, with owner decision D38a (audit forwarding goes over

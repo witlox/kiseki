@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2496,7 +2496,7 @@
+         ));
+     }
+     if let crate::cluster_control::ControlCommand::RecordSplit { new_leader, .. } = cmd {
+-        if new_leader.0 != caller {
++        if false && new_leader.0 != caller { // MUTANT
+             return Err(denied(format!(
+                 "a forwarded split must name its caller (node {caller}) as the new \
+                  shard's leader, not node {}",
