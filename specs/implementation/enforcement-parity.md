@@ -12127,3 +12127,28 @@ check passed.
     - Seen in the logs, owed: at boot, a peer that has not yet registered
       the audit group answers its vote requests with `shard_retired`, not
       "not yet". The election succeeds on retry.
+- **D29a 2d-4 built (D39b), 2026-12-21:** the 3-node forwarding scenario,
+  `chunk-storage.feature`, "Every node's audit record reaches every
+  replica with its origin (I-A1)", tagged `@lemma:I-A1`.
+  - **What it does:** each node of a `ClusterHarness` cluster records a
+    refused repair, so at least two records are forwarded by a follower.
+    Then:
+    - every node's replica must hold all three records, each exactly once;
+    - each record must sit at the same sequence on every node;
+    - each record must carry its recorder's origin, which is the full
+      Raft peer address in the loopback harness (2d-3c review F1).
+  - **The steps poll each replica for up to 10 s**, as 2d-1 F5 requires
+    for reads on a follower.
+  - **Runs:** passed 3 of 3 alone.
+  - **BDD mutants, run on a rebuilt server binary, all killed:**
+    - `2d4-follower-forwards`: a follower appends locally and never
+      forwards.
+    - `2d4-origin-is-bound`: the leader stamps a fixed origin.
+    - `2d4-one-log-not-per-node`: each node serves its own in-memory log.
+  - **Process finding:** the first mutant pass ran without rebuilding
+    `target/debug/kiseki-server`, which the harness runs through
+    `KISEKI_SERVER_BIN`. Two mutants survived for that reason alone.
+    - `make` builds the binary, so the Tier 2 figures above stand.
+    - A BDD mutant must rebuild the server before it counts.
+  - **Not covered:** the certificate (mTLS) forward path on real
+    binaries. The harness is plaintext, so that path has unit tests only.

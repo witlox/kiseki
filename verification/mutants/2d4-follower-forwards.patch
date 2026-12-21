@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+index d7eba1f8..6c95ab44 100644
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -1369,7 +1369,7 @@ impl AuditForwarder {
+             // or transport that never answers must fail the action, not hang it.
+             match tokio::time::timeout(remaining, self.sink.current_leader()).await {
+                 Err(_) => last = "audit-group leader lookup timed out".into(),
+-                Ok(Some(leader)) if leader == self.origin.raft_id => {
++                Ok(Some(_leader)) if true => { // MUTANT: never forward
+                     if self
+                         .local_limiter
+                         .admit(self.origin.raft_id, std::time::Instant::now())
