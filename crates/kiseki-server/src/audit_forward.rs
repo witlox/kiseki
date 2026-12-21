@@ -297,9 +297,24 @@ impl AuditForwardHandler {
         use kiseki_transport::roles::{unique_cluster_role_id, ROLE_FABRIC};
         let denied = |why: String| Status::permission_denied(format!("ForwardAuditEvent: {why}"));
         // 1–3: exactly one fabric id, bound to exactly one current voter.
-        let leaf = leaf.ok_or_else(|| denied("an mTLS client certificate is required".into()))?;
-        let fabric_id = unique_cluster_role_id(leaf, ROLE_FABRIC)
-            .ok_or_else(|| denied("the certificate names no unique fabric id".into()))?;
+        // The certificate's id always wins. With no certificate, D39a lets
+        // a dev or test cluster declare one; production refuses.
+        let fabric_id = match leaf {
+            Some(leaf) => unique_cluster_role_id(leaf, ROLE_FABRIC)
+                .ok_or_else(|| denied("the certificate names no unique fabric id".into()))?,
+            None if self.production => {
+                return Err(denied(
+                    "a plaintext forward is refused under the production profile (D39a)".into(),
+                ))
+            }
+            None if !req.declared_origin.is_empty() => req.declared_origin.clone(),
+            None => {
+                return Err(denied(
+                    "an mTLS client certificate, or in dev/test a declared origin, is required"
+                        .into(),
+                ))
+            }
+        };
         let raft_id = kiseki_transport::fabric_binding::bind_fabric_identity(
             &fabric_id,
             &self.sink.voters(),
@@ -576,6 +591,7 @@ mod tests {
 
     fn request(seq: u64) -> pb::ForwardAuditEventRequest {
         pb::ForwardAuditEventRequest {
+            declared_origin: String::new(),
             origin_incarnation: 1,
             origin_seq: seq,
             event_type: pb::ForwardedAuditEventType::KeyRotation.into(),
@@ -789,6 +805,60 @@ mod tests {
             assert_eq!(err.code(), Code::PermissionDenied, "{name}");
         }
         assert!(sink.log.lock().unwrap().is_empty());
+    }
+
+    /// D39a: with no certificate, a dev or test leader binds the declared
+    /// origin like a certificate's id; production refuses, naming the rule.
+    /// A certificate always wins over a declaration.
+    #[tokio::test]
+    async fn a_declared_origin_binds_only_on_plaintext_outside_production() {
+        let now = Instant::now();
+        let declared = |origin: &str, seq| pb::ForwardAuditEventRequest {
+            declared_origin: origin.into(),
+            ..request(seq)
+        };
+        // Dev: the declaration is bound to its voter and committed.
+        let (sink, dev) = handler(FakeSink::new(Some(1)), false);
+        assert!(
+            dev.handle(None, declared("n2.example.org", 1), now)
+                .await
+                .unwrap()
+                .applied
+        );
+        // A declaration naming no voter is refused like an unbound cert.
+        let err = dev
+            .handle(None, declared("n9.example.org", 2), now)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+        // No certificate and no declaration: refused.
+        let err = dev.handle(None, request(3), now).await.unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+        // A certificate wins: n3's certificate declaring n2 commits as n3.
+        dev.handle(
+            Some(&fabric("n3.example.org")),
+            declared("n2.example.org", 4),
+            now,
+        )
+        .await
+        .unwrap();
+        let origins: Vec<String> = sink
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(o, _, _)| o.fabric_id.clone())
+            .collect();
+        assert_eq!(origins, vec!["n2.example.org", "n3.example.org"]);
+        // Production: a plaintext forward is refused, declared or not.
+        let (prod_sink, prod) = handler(FakeSink::new(Some(1)), true);
+        let err = prod
+            .handle(None, declared("n2.example.org", 1), now)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+        assert!(err.message().contains("production"), "{}", err.message());
+        assert!(prod_sink.log.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1056,6 +1126,8 @@ impl AuditForwarder {
         event.timestamp.hlc.node_id = NodeId(self.origin.raft_id);
         let event = &event;
         let request = pb::ForwardAuditEventRequest {
+            // Set by a plaintext transport only (D39a).
+            declared_origin: String::new(),
             origin_seq,
             origin_incarnation,
             event_type: event_type_to_wire(&event.event_type).into(),
@@ -1579,7 +1651,11 @@ mod forwarder_tests {
 /// record that was never committed (I-A1); this connector cannot.
 pub struct GrpcForwardTransport {
     peers: HashMap<u64, String>,
-    connector: tokio_rustls::TlsConnector,
+    /// `None` on a plaintext dev/test cluster (D39a).
+    connector: Option<tokio_rustls::TlsConnector>,
+    /// Sent as `declared_origin` on plaintext only: over mTLS the
+    /// certificate is the origin.
+    declared_origin: Option<String>,
     channels: tokio::sync::Mutex<
         HashMap<
             u64,
@@ -1616,7 +1692,26 @@ impl GrpcForwardTransport {
         }
         Ok(Self {
             peers: peers.into_iter().collect(),
-            connector: tokio_rustls::TlsConnector::from(Arc::new(tls)),
+            connector: Some(tokio_rustls::TlsConnector::from(Arc::new(tls))),
+            declared_origin: None,
+            channels: tokio::sync::Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// A plaintext transport for a dev or test cluster without TLS (D39a):
+    /// every request declares `fabric_id` as its origin. A production
+    /// leader refuses these calls.
+    ///
+    /// # Errors
+    /// A malformed peer address.
+    pub fn plaintext(peers: Vec<(u64, String)>, fabric_id: String) -> Result<Self, String> {
+        for (id, addr) in &peers {
+            peer_server_name(addr).map_err(|e| format!("peer {id}: {e}"))?;
+        }
+        Ok(Self {
+            peers: peers.into_iter().collect(),
+            connector: None,
+            declared_origin: Some(fabric_id),
             channels: tokio::sync::Mutex::new(HashMap::new()),
         })
     }
@@ -1629,18 +1724,25 @@ impl GrpcForwardTransport {
         Status,
     > {
         let name = peer_server_name(addr).map_err(Status::unavailable)?;
-        let (connector, target) = (self.connector.clone(), addr.to_owned());
-        let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+        let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
             .map_err(|e| Status::unavailable(format!("leader address {addr}: {e}")))?
-            .connect_timeout(std::time::Duration::from_secs(3))
-            .connect_with_connector_lazy(tower::service_fn(move |_uri| {
-                let (connector, name, target) = (connector.clone(), name.clone(), target.clone());
-                async move {
-                    let tcp = tokio::net::TcpStream::connect(&target).await?;
-                    let tls = connector.connect(name, tcp).await?;
-                    Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(tls))
-                }
-            }));
+            .connect_timeout(std::time::Duration::from_secs(3));
+        let Some(connector) = self.connector.clone() else {
+            return Ok(
+                pb::storage_admin_service_client::StorageAdminServiceClient::new(
+                    endpoint.connect_lazy(),
+                ),
+            );
+        };
+        let target = addr.to_owned();
+        let channel = endpoint.connect_with_connector_lazy(tower::service_fn(move |_uri| {
+            let (connector, name, target) = (connector.clone(), name.clone(), target.clone());
+            async move {
+                let tcp = tokio::net::TcpStream::connect(&target).await?;
+                let tls = connector.connect(name, tcp).await?;
+                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(tls))
+            }
+        }));
         Ok(pb::storage_admin_service_client::StorageAdminServiceClient::new(channel))
     }
 }
@@ -1686,6 +1788,10 @@ impl ForwardTransport for GrpcForwardTransport {
                 c
             }
         };
+        let mut req = req;
+        if let Some(origin) = &self.declared_origin {
+            req.declared_origin.clone_from(origin);
+        }
         let mut request = tonic::Request::new(req);
         request.set_timeout(timeout);
         client
@@ -1799,6 +1905,7 @@ mod transport_tests {
 
     fn request(seq: u64) -> pb::ForwardAuditEventRequest {
         pb::ForwardAuditEventRequest {
+            declared_origin: String::new(),
             origin_incarnation: 1,
             origin_seq: seq,
             event_type: pb::ForwardedAuditEventType::AdminAction.into(),
@@ -1904,6 +2011,50 @@ mod transport_tests {
             "bad host:9100",
         ] {
             assert!(build(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// D39a over a real plaintext connection: the plaintext transport
+    /// declares its origin, a dev leader binds it, and a production leader
+    /// refuses the same call.
+    #[tokio::test]
+    async fn a_plaintext_dev_forward_declares_its_origin() {
+        for production in [false, true] {
+            let sink = Arc::new(LeaderSink {
+                log: Mutex::new(Vec::new()),
+            });
+            let grpc = crate::storage_admin::StorageAdminGrpc::for_tests().with_audit_forward(
+                Arc::new(AuditForwardHandler::new(sink.clone(), 1, production)),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(
+                tonic::transport::Server::builder()
+                    .add_service(
+                        pb::storage_admin_service_server::StorageAdminServiceServer::new(grpc),
+                    )
+                    .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+            );
+            let t = GrpcForwardTransport::plaintext(
+                vec![(1, format!("localhost:{port}"))],
+                "n3.example.org".into(),
+            )
+            .unwrap();
+            let r = t.forward(1, request(9), Duration::from_secs(5)).await;
+            if production {
+                let err = r.unwrap_err();
+                assert_eq!(err.code(), tonic::Code::PermissionDenied);
+                assert!(sink.log.lock().unwrap().is_empty());
+            } else {
+                assert!(r.unwrap().applied);
+                assert_eq!(
+                    sink.log.lock().unwrap()[0].0,
+                    ForwardOrigin {
+                        raft_id: 3,
+                        fabric_id: "n3.example.org".into()
+                    }
+                );
+            }
         }
     }
 

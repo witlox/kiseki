@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -302,7 +302,7 @@
+         let fabric_id = match leaf {
+             Some(leaf) => unique_cluster_role_id(leaf, ROLE_FABRIC)
+                 .ok_or_else(|| denied("the certificate names no unique fabric id".into()))?,
+-            None if self.production => {
++            None if false => {
+                 return Err(denied(
+                     "a plaintext forward is refused under the production profile (D39a)".into(),
+                 ))

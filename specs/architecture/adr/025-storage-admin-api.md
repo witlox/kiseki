@@ -373,9 +373,15 @@ group's leader through a second internal, node-to-node RPC,
 - Unlike `SubmitControlCommand`, the handler **requires mTLS**. A plaintext
   connection carries no certificate, so it has no authenticated origin and
   is refused (D39a is owed for plaintext dev clusters).
-- The request carries no origin. The leader takes the caller's one fabric id,
-  binds it to exactly one current Raft voter (D32a), and records that voter
-  as the origin.
+- The leader takes the caller's one fabric id from its certificate, binds it
+  to exactly one current Raft voter (D32a), and records that voter as the
+  origin. Over mTLS the request names no origin.
+- On a plaintext dev or test cluster only (D39a, 2026-12-21), the request
+  may carry `declared_origin`, the sender's fabric id. The leader binds it
+  as it would a certificate's id. It is used only when the call has no
+  certificate, a certificate always wins, and a production leader refuses
+  any plaintext forward. It is unauthenticated: on plaintext any caller
+  can claim any voter.
 - The request does carry `origin_incarnation` (2026-12-21): a random,
   non-zero value taken fresh at every server start and never persisted. It
   names no identity, but scopes the idempotency key `(origin,

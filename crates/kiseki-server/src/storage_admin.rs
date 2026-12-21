@@ -1873,8 +1873,9 @@ impl StorageAdminService for StorageAdminGrpc {
             let handler = self.audit_forward.as_ref().ok_or_else(|| {
                 Status::failed_precondition("ForwardAuditEvent: no audit group on this node")
             })?;
-            // mTLS is required: unlike `admit_fabric_caller`, a plaintext
-            // connection passes no certificate, and the handler refuses it.
+            // The handler takes the origin from the certificate. A plaintext
+            // call passes none: production refuses it, and dev or test
+            // binds its declared origin instead (D39a).
             let leaf = peer_leaf(&req);
             let resp = handler
                 .handle(leaf.as_deref(), req.into_inner(), std::time::Instant::now())

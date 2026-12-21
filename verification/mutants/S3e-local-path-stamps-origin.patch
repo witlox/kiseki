@@ -1,7 +1,7 @@
 diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
 --- a/crates/kiseki-server/src/audit_forward.rs
 +++ b/crates/kiseki-server/src/audit_forward.rs
-@@ -1058,7 +1058,7 @@
+@@ -1123,7 +1123,7 @@
          // record does not depend on which node led (found by the S3e
          // three-node test).
          let mut event = event.clone();
@@ -9,4 +9,4 @@ diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/sr
 +        // MUTANT: the local path keeps the caller's node id.
          let event = &event;
          let request = pb::ForwardAuditEventRequest {
-             origin_seq,
+             // Set by a plaintext transport only (D39a).

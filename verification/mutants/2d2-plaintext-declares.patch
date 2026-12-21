@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -1789,9 +1789,7 @@
+             }
+         };
+         let mut req = req;
+-        if let Some(origin) = &self.declared_origin {
+-            req.declared_origin.clone_from(origin);
+-        }
++        let _ = &self.declared_origin; // MUTANT: nothing declared
+         let mut request = tonic::Request::new(req);
+         request.set_timeout(timeout);
+         client

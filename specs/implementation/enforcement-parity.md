@@ -11649,3 +11649,41 @@ check passed.
   - **Still owed from 2d-1 review F9:** a `build_snapshot` that reads its
     meta in a second lock acquisition, a torn snapshot under a concurrent
     apply, survives every test.
+- **D29a 2d-2 built (2026-12-21, branch `parity/audit-2d2`), D39a:**
+  a plaintext dev or test cluster can forward audit records.
+  - **Lemma:** I-A1. No kernel or bridge moved, so `make verify-lean` was
+    not run.
+  - **Wire:** `ForwardAuditEventRequest.declared_origin` (string, field 8).
+  - **Handler:**
+    - A certificate's fabric id always wins, and a declaration beside one
+      is ignored.
+    - With no certificate, a production leader refuses the call ("a
+      plaintext forward is refused under the production profile (D39a)").
+    - A dev or test leader binds the declaration to exactly one voter, as
+      it would a certificate's id. The rate limit and every later step
+      apply unchanged.
+    - No certificate and no declaration is refused.
+  - **Transport:** `GrpcForwardTransport::plaintext(peers, fabric_id)`
+    dials without TLS and sets `declared_origin` on every request. The
+    mTLS transport never sets it.
+  - **Trust, as D39a accepted:** the declaration is unauthenticated. On
+    plaintext any caller that can reach the listener can claim any voter's
+    origin. The 2d-1 review's F4(a) caveat applies: nothing cross-checks a
+    plaintext node's own origin with the leader. ADR-025's
+    `ForwardAuditEvent` amendment now says so; "the request carries no
+    origin" was true only over mTLS.
+  - **Tests, failing first:**
+    - `a_declared_origin_binds_only_on_plaintext_outside_production`
+      (handler): dev binds and commits; an unbound declaration and a bare
+      call are refused; a certificate beats a declaration; production
+      refuses, naming the rule.
+    - `a_plaintext_dev_forward_declares_its_origin`: a real plaintext
+      gRPC connection, dev and production.
+  - **Mutants, all killed:** `2d2-production-refuses-plaintext`,
+    `2d2-certificate-wins`, `2d2-plaintext-declares`,
+    `2d2-declared-is-bound`. `D38b-S3d-handler-unique` and
+    `S3e-local-path-stamps-origin` were regenerated on the new lines.
+  - **Not here:** choosing the transport at runtime (2d-3: plaintext only
+    when the node runs without TLS) and the startup refusal of a
+    production node without TLS, if one is not already enforced. That is
+    to be checked in 2d-3.
