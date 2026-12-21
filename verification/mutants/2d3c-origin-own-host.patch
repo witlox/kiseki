@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
 --- a/crates/kiseki-server/src/runtime.rs
 +++ b/crates/kiseki-server/src/runtime.rs
-@@ -345,7 +345,7 @@
-         .map_or_else(
-             || "localhost".to_owned(),
-             |identity| match identity {
+@@ -370,7 +370,7 @@
+             .ok()
+             .flatten()
+             .map(|identity| match identity {
 -                NodeIdentity::Name(n) => n,
 +                NodeIdentity::Name(_) => "localhost".to_owned(), // MUTANT
                  NodeIdentity::Ipv4(ip) => ip.to_string(),
-             },
-         )
+             })
+     };

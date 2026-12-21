@@ -118,7 +118,7 @@ kiseki-admin forwarding                   # proxy + stale-leader counters
 kiseki-admin audit query [--tenant <uuid>] [--type key-rotation] [--limit 200] [--from 1]
 ```
 
-Reads the in-memory audit shard. `--tenant` needs `KISEKI_AUDIT_CROSS_TENANT_READ=true` on the server: a tenant-scoped read from the admin surface is a documented downgrade per I-A3 and is logged in that tenant's audit shard. `--local-only` is also accepted. `--type` accepts any
+Reads the responding node's replica of the replicated audit log (D29a). `--tenant` needs `KISEKI_AUDIT_CROSS_TENANT_READ=true` on the server: a tenant-scoped read from the admin surface is a documented downgrade per I-A3 and is logged in that tenant's audit shard. `--local-only` is also accepted. `--type` accepts any
 `AuditEventType` variant in kebab- or PascalCase (`key-rotation`,
 `KeyRotation`, `KEYROTATION`).
 

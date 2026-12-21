@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -347,7 +347,7 @@
+     data_port: u16,
+ ) -> Vec<(u64, String)> {
+     let mut peers = admin_peers.to_vec();
+-    if !mgmt {
++    if false { // MUTANT
+         for (id, addr) in raft_peers {
+             if !peers.iter().any(|(p, _)| p == id) {
+                 peers.push((*id, fabric_addr_from_raft_peer(addr, data_port)));

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/metrics.rs b/crates/kiseki-server/src/metrics.rs
+--- a/crates/kiseki-server/src/metrics.rs
++++ b/crates/kiseki-server/src/metrics.rs
+@@ -966,7 +966,7 @@
+                     record is not committed, so cross-tenant audit reads stay refused (I-A3); \
+                     retrying"
+                     );
+-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
++                    return; // MUTANT: give up
+                 }
+             }
+         }

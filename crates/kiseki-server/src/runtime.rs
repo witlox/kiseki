@@ -333,22 +333,61 @@ fn audit_transport_verdict(tls: bool, multi_node: bool, production: bool) -> Res
     Ok(())
 }
 
+/// Where audit forwards reach each voter's `StorageAdminService`. With a
+/// management listener, `admin_peers`, which already lists every voter.
+/// Without one the service is on the data listener: `admin_peers` (the
+/// fabric peers) where given, else derived from the voter's Raft peer
+/// host and the data port, as the fabric peers are (2d-3c review F2: the
+/// compose clusters set neither, and a follower had no address for the
+/// leader).
+fn audit_forward_peers(
+    admin_peers: &[(u64, String)],
+    mgmt: bool,
+    raft_peers: &[(u64, String)],
+    data_port: u16,
+) -> Vec<(u64, String)> {
+    let mut peers = admin_peers.to_vec();
+    if !mgmt {
+        for (id, addr) in raft_peers {
+            if !peers.iter().any(|(p, _)| p == id) {
+                peers.push((*id, fabric_addr_from_raft_peer(addr, data_port)));
+            }
+        }
+    }
+    peers
+}
+
 /// This node's audit origin: the host of its own Raft peer entry, the
-/// identity the leader binds a forward to (D32a, D39e). A single node with
-/// no peer entry is `localhost`.
+/// identity the leader binds a forward to (D32a, D39e). When another voter
+/// shares that host (co-located dev and test nodes, which production
+/// refuses at startup), the whole peer address, which a plaintext
+/// declaration binds exactly (2d-3c). A single node with no peer entry is
+/// `localhost`.
 fn audit_origin_fabric_id(node_id: u64, raft_peers: &[(u64, String)]) -> String {
     use kiseki_transport::fabric_binding::{classify_peer_host, NodeIdentity};
-    raft_peers
-        .iter()
-        .find(|(id, _)| *id == node_id)
-        .and_then(|(_, addr)| classify_peer_host(addr).ok().flatten())
-        .map_or_else(
-            || "localhost".to_owned(),
-            |identity| match identity {
+    let host_of = |addr: &str| {
+        classify_peer_host(addr)
+            .ok()
+            .flatten()
+            .map(|identity| match identity {
                 NodeIdentity::Name(n) => n,
                 NodeIdentity::Ipv4(ip) => ip.to_string(),
-            },
-        )
+            })
+    };
+    let Some((_, own)) = raft_peers.iter().find(|(id, _)| *id == node_id) else {
+        return "localhost".to_owned();
+    };
+    let Some(host) = host_of(own) else {
+        return "localhost".to_owned();
+    };
+    let shared = raft_peers
+        .iter()
+        .any(|(id, addr)| *id != node_id && host_of(addr).as_deref() == Some(host.as_str()));
+    if shared {
+        own.to_ascii_lowercase()
+    } else {
+        host
+    }
 }
 
 /// The rustls config for a listener that terminates TLS itself: S3, NFS
@@ -835,6 +874,12 @@ pub async fn run_main(
     // listeners when this node has one, and refuses to start if a voter
     // has none (review F1). Without a management listener, the fabric peers
     // as before.
+    // D29a 2d-3c review F4: refused before this node joins any group.
+    audit_transport_verdict(
+        cfg.tls.is_some(),
+        cfg.raft_peers.len() > 1,
+        kiseki_common::profile::Profile::from_env()?.is_production(),
+    )?;
     let admin_peers = crate::config::admin_forward_peers(
         cfg.mgmt_addr,
         &cfg.mgmt_peers,
@@ -1570,11 +1615,6 @@ pub async fn run_main(
     // reads serve this replica. The admin web UI and `kiseki-admin audit
     // query` read the same log the runtime appends to.
     let audit_production = kiseki_common::profile::Profile::from_env()?.is_production();
-    audit_transport_verdict(
-        cfg.tls.is_some(),
-        cfg.raft_peers.len() > 1,
-        audit_production,
-    )?;
     let audit_group = if let Some(g) = audit_group {
         g
     } else {
@@ -1594,13 +1634,19 @@ pub async fn run_main(
         raft_id: cfg.node_id,
         fabric_id: audit_origin_fabric_id(cfg.node_id, &cfg.raft_peers),
     };
+    let audit_peers = audit_forward_peers(
+        &admin_peers,
+        cfg.mgmt_addr.is_some(),
+        &cfg.raft_peers,
+        cfg.data_addr.port(),
+    );
     let audit_transport: Arc<dyn crate::audit_forward::ForwardTransport> = match cfg.tls.as_ref() {
         Some(files) => {
             let read = |p: &std::path::Path| {
                 std::fs::read(p).map_err(|e| format!("audit forwarding: read {}: {e}", p.display()))
             };
             Arc::new(crate::audit_forward::GrpcForwardTransport::new(
-                admin_peers.clone(),
+                audit_peers.clone(),
                 &read(&files.ca_path)?,
                 &read(&files.cert_path)?,
                 &read(&files.key_path)?,
@@ -1608,7 +1654,7 @@ pub async fn run_main(
         }
         // D39a: a plaintext dev or test cluster declares its origin.
         None => Arc::new(crate::audit_forward::GrpcForwardTransport::plaintext(
-            admin_peers.clone(),
+            audit_peers.clone(),
             audit_origin.fabric_id.clone(),
         )?),
     };
@@ -4646,7 +4692,9 @@ pub async fn run_advisory(
 
 #[cfg(test)]
 mod startup_peer_verdict_tests {
-    use super::{audit_origin_fabric_id, audit_transport_verdict, startup_peer_verdicts};
+    use super::{
+        audit_forward_peers, audit_origin_fabric_id, audit_transport_verdict, startup_peer_verdicts,
+    };
     use crate::config::TlsFiles;
 
     fn files_with_fabric_cert(dir: &std::path::Path, fabric_id: &str) -> TlsFiles {
@@ -4719,6 +4767,48 @@ mod startup_peer_verdict_tests {
         assert_eq!(audit_origin_fabric_id(1, &peers), "n1.example.org");
         assert_eq!(audit_origin_fabric_id(2, &peers), "10.0.0.2");
         assert_eq!(audit_origin_fabric_id(3, &peers), "localhost");
+        // Co-located nodes sharing a host are told apart by address.
+        let loopback = vec![
+            (1, "127.0.0.1:9301".to_owned()),
+            (2, "127.0.0.1:9302".to_owned()),
+        ];
+        assert_eq!(audit_origin_fabric_id(2, &loopback), "127.0.0.1:9302");
+        // An IPv6 or malformed own entry falls back to localhost.
+        assert_eq!(
+            audit_origin_fabric_id(1, &[(1, "[::1]:9300".to_owned())]),
+            "localhost"
+        );
+        assert_eq!(
+            audit_origin_fabric_id(1, &[(1, "n1".to_owned())]),
+            "localhost"
+        );
+    }
+
+    /// 2d-3c review F2: without a management listener, a voter missing
+    /// from the fabric peers is reached on its Raft host's data port; given
+    /// fabric peers win; with a management listener nothing is derived.
+    #[test]
+    fn audit_forward_peers_cover_every_voter() {
+        let raft = vec![
+            (1, "n1.example.org:9300".to_owned()),
+            (2, "n2.example.org:9300".to_owned()),
+        ];
+        assert_eq!(
+            audit_forward_peers(&[], false, &raft, 9100),
+            vec![
+                (1, "n1.example.org:9100".to_owned()),
+                (2, "n2.example.org:9100".to_owned())
+            ]
+        );
+        let fabric = vec![(2, "127.0.0.1:20002".to_owned())];
+        assert_eq!(
+            audit_forward_peers(&fabric, false, &raft, 9100),
+            vec![
+                (2, "127.0.0.1:20002".to_owned()),
+                (1, "n1.example.org:9100".to_owned())
+            ]
+        );
+        assert_eq!(audit_forward_peers(&fabric, true, &raft, 9100), fabric);
     }
 }
 

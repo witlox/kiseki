@@ -2752,7 +2752,7 @@ async fn api_audit_query(
     // unless the operator opted in. Checked before the store is touched,
     // so a refusal cannot leak a count, a tip, or a timing signal.
     if let Some(tenant) = tenant_id {
-        if !state.auth.audit_cross_tenant_read {
+        if !state.auth.cross_tenant_read_permitted() {
             return (
                 axum::http::StatusCode::FORBIDDEN,
                 axum::Json(cross_tenant_audit_refusal()),
@@ -3050,7 +3050,7 @@ async fn fragment_audit_table(
     // I-A3, as in `api_audit_query`: the dashboard runs on the same
     // tenant-less admin principal, so the same refusal applies. Without it
     // this fragment is a second door to the data the JSON endpoint guards.
-    if tenant_id.is_some() && !state.auth.audit_cross_tenant_read {
+    if tenant_id.is_some() && !state.auth.cross_tenant_read_permitted() {
         return Html(String::from(
             "<div class=\"alert-row\"><span class=\"dot red\"></span><span class=\"msg\">\
 Tenant-scoped audit events are not shown to cluster admins (I-A3). Set \

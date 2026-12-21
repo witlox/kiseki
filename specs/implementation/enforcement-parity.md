@@ -12002,7 +12002,9 @@ check passed.
     every follower's audit forward, so every audited action on a follower
     would fail. This settles 2d-2's "a production node without TLS, if not
     already refused", which it was not. The BDD harness and every compose
-    file set `KISEKI_PROFILE`, so neither is affected.
+    file set `KISEKI_PROFILE`, so neither is affected by the profile. The
+    GCP perf cluster sets no profile and no TLS, so it is now refused at
+    boot. S3b F6 records that it did not serve before either.
   - **Admin view (2d-1 F2):** `AuditOps::is_replicated` (default false;
     `ReplicatedAudit` true). `/admin/audit/query` does not fan out over a
     replicated log: the replica is the cluster view, and may trail the
@@ -12028,3 +12030,100 @@ check passed.
   - **Mutants, all killed:** `2d3c-replicated-not-fanned-out`,
     `2d3c-adapter-is-replicated`, `2d3c-prod-plaintext-refused`,
     `2d3c-origin-own-host`.
+  - **Tier 2 on the first 2d-3c commit: 6 of 411 scenarios failed**
+    (`target/bdd-2d3c.log`; the slow unit stage first lost
+    `committer_spawn_incorporates_intent_into_the_log` to load: it passed
+    3 of 3 alone and `kiseki-log` is untouched). The adversary review
+    reached the same causes independently.
+    - **Review verdict: do not merge.** It reproduced F1 on HEAD: 3 runs
+      failed, and the parent commit passed.
+  - **Review F1, high, fixed (architect default, dev and test only):** the
+    harness lists every voter as `127.0.0.1:<port>`. A plaintext follower
+    declared `127.0.0.1`, which names every voter, so the leader refused
+    it as ambiguous, a node-class refusal.
+    - **Effect:** every follower's background queue blocked, and its
+      immediate records failed. That is why the repair records were
+      missing, drains were not done, and the cross-tenant opt-in was
+      turned off.
+    - **Fix:**
+      - `bind_declared_origin`: a declared `host:port` binds the one voter
+        at exactly that address. A bare host binds as a certificate's id
+        would.
+      - `audit_origin_fabric_id`: a node whose host another voter shares
+        uses its full peer address, so the local and forwarded paths
+        record the same origin.
+      - Production never reads a declaration, and refuses IP and shared
+        hosts at startup, so it is untouched.
+      - Under TLS, a loopback cluster would still be ambiguous, since
+        certificates carry hosts. This is not exercised.
+  - **Review F2, high, fixed:** with neither `KISEKI_MGMT_ADDR` nor
+    `KISEKI_FABRIC_PEERS` set, as in the compose clusters and the GCP
+    script, `admin_peers` was empty, so a follower had no address for the
+    leader. `audit_forward_peers` now fills each missing voter from its
+    Raft host and the data port, as the fabric peers are derived. With a
+    management listener, `admin_peers` already lists every voter.
+  - **Review F3, fixed in the steps:** a background record is not readable
+    straight after `append`; the probe missed 200 of 200. The three repair
+    steps now poll the replica, for up to 10 s, through
+    `audit_events_on_node_once`.
+    - Steps that read an immediate record on a node that is not the audit
+      leader still read once (2d-1 F5). They passed in the rerun.
+  - **The cross-tenant posture record (D29d(d), route (a)) was refused at
+    boot:** the group cannot commit before a majority is up, so its
+    15-second deadline ran out and the opt-in was switched off for the
+    process.
+    - **Fix:** the record is retried in the background until it commits.
+      Cross-tenant reads stay refused until then (a shared
+      `cross_tenant_posture` flag). Route (a) holds: the downgrade takes
+      effect only after its record.
+    - Each retry is a new commit, so a timed-out attempt that did apply
+      can leave a second posture record. That is benign, and recorded.
+    - **Tests:** `the_audit_downgrade_applies_only_once_recorded`, updated,
+      and `the_audit_downgrade_record_is_retried_until_committed`, which
+      refuses once and then commits.
+    - **Mutants, killed:** `2d3c-posture-gates-reads`,
+      `2d3c-posture-retried`.
+  - **Review F4, fixed:** `audit_transport_verdict` now runs next to
+    `startup_peer_verdicts`, before the node joins any group.
+    `production_refuses_a_cluster_without_tls_at_startup` (an integration
+    test on the binary) asserts the message and that no group came up.
+  - **Review F5, fixed:**
+    - `docs/admin/dashboard.md`: no in-memory warning, and no fan-out
+      description for the replicated log.
+    - `docs/api/cli.md`.
+    - Escalation `2026-12-15-shipped-surfaces-violate-the-theorem.md` #4
+      is marked fixed in code.
+  - **Review F6, in part:** the refusal call site is now covered (above,
+    mutant `2d3c-verdict-called-early`), as are `audit_origin_fabric_id`'s
+    IPv6 and malformed fallbacks. The handler mount, the production flag,
+    the transport choice and the gauge sampler are still covered only by
+    Tier 2 and review.
+  - **Review F7, recorded:**
+    - A node restarted from single-node into multi-node with the same data
+      directory keeps a one-voter audit group.
+    - A voter added later never joins the audit group (`add_voter`,
+      S3a F3), so every audited action on it now fails closed.
+    - Both are owed with `add_voter`.
+  - **Mutants added, all killed:** `2d3c-peers-derived`,
+    `2d3c-origin-shared-host-address`, `2d3c-declared-address-binds`,
+    `2d3c-verdict-called-early`. Regenerated on moved lines:
+    `2d2-certificate-wins`, `2d2-declaration-never-rescues-a-certificate`,
+    `2d2-declared-is-bound`, `2d2-production-refuses-plaintext`,
+    `2d3c-origin-own-host`, `D38b-S3d-bind-before-limit`,
+    `D38b-S3d-handler-unique`.
+  - **Tier 2 after the fixes: 409 of 411 passed** (`target/bdd-2d3c.log`,
+    2026-12-21); `make` rc=0, and lemma-obligations is unchanged (9
+    ENFORCED, 17 WIRED, 19 UNBUILT). The two failures:
+    - The throughput scenario (`multi-node-raft.feature:272`, "Raft write:
+      Unavailable") is the known flake.
+    - `multi-node-raft.feature:710`: node 5 of the 7-node drain cluster
+      did not answer `/health` within 60 s.
+      - It passed 3 of 3 runs alone. With server logs captured, the nodes
+        started about 2.4 s apart and none waited on the audit group.
+      - It is recorded as load-sensitive, but it was seen only on this
+        branch, as was the 20-node timeout in the first run (that run also
+        had F1). Each node now runs one more Raft group. If Tier 2 on
+        `main` repeats it, that cost is the first suspect.
+    - Seen in the logs, owed: at boot, a peer that has not yet registered
+      the audit group answers its vote requests with `shard_retired`, not
+      "not yet". The election succeeds on retry.

@@ -75,9 +75,25 @@ pub struct AuthConfig {
     /// while it is active, per the ADR-038 §D4.2 precedent, and each
     /// read it permits lands in the read tenant's own audit shard.
     pub audit_cross_tenant_read: bool,
+    /// Set while the opt-in's `SecurityDowngradeEnabled` record is not yet
+    /// committed: until then cross-tenant reads stay refused (D29d(d),
+    /// route (a)). The record is retried in the background, since the
+    /// replicated audit group cannot commit before a majority is up
+    /// (2d-3c). Shared, so the retry can clear it for every clone.
+    pub cross_tenant_posture_pending: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AuthConfig {
+    /// Whether cluster-admin cross-tenant audit reads are permitted now:
+    /// opted in, and the downgrade's record committed.
+    #[must_use]
+    pub fn cross_tenant_read_permitted(&self) -> bool {
+        self.audit_cross_tenant_read
+            && !self
+                .cross_tenant_posture_pending
+                .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Build the auth config from environment variables.
     ///
     /// - `KISEKI_ADMIN_TOKEN` — admin Bearer token. Empty / unset =
@@ -106,6 +122,7 @@ impl AuthConfig {
             admin_auth_disabled,
             cluster_info_public,
             audit_cross_tenant_read,
+            cross_tenant_posture_pending: Arc::default(),
         }
     }
 
@@ -293,6 +310,7 @@ mod tests {
             admin_auth_disabled: false,
             cluster_info_public: false,
             audit_cross_tenant_read: false,
+            cross_tenant_posture_pending: Arc::default(),
         }
     }
 

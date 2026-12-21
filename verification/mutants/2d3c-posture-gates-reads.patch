@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-server/src/web/auth.rs b/crates/kiseki-server/src/web/auth.rs
+--- a/crates/kiseki-server/src/web/auth.rs
++++ b/crates/kiseki-server/src/web/auth.rs
+@@ -88,8 +88,8 @@
+     /// opted in, and the downgrade's record committed.
+     #[must_use]
+     pub fn cross_tenant_read_permitted(&self) -> bool {
+-        self.audit_cross_tenant_read
+-            && !self
++        self.audit_cross_tenant_read // MUTANT: no gate
++            || !self
+                 .cross_tenant_posture_pending
+                 .load(std::sync::atomic::Ordering::Acquire)
+     }
