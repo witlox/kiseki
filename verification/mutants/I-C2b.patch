@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-chunk/src/async_ops.rs b/crates/kiseki-chunk/src/async_ops.rs
 --- a/crates/kiseki-chunk/src/async_ops.rs
 +++ b/crates/kiseki-chunk/src/async_ops.rs
-@@ -330,7 +330,7 @@
-         chunk_id: &ChunkId,
+@@ -336,7 +336,7 @@
          op: impl FnOnce(&mut T) -> Result<bool, ChunkError>,
      ) -> Result<bool, ChunkError> {
+         let mut inner = self.inner.write();
 -        let Some(f) = self.fence.as_ref() else {
 +        let Some(f) = self.fence.as_ref().filter(|_| false) else { // MUTANT: the store ignores the fence
-             return op(&mut self.inner.write());
+             return op(&mut inner);
          };
          let mut op = Some(op);

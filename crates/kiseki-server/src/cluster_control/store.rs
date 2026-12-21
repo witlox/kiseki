@@ -620,6 +620,33 @@ pub struct OpenRaftControlStore {
     metrics: Option<Arc<super::ClusterControlMetrics>>,
 }
 
+/// One step of [`OpenRaftControlStore::wait_for_voters_applied`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VotersWaitStep {
+    /// Every voter has matched the target.
+    Matched,
+    /// Keep waiting.
+    Wait,
+    /// This node is no longer leader, so it cannot see the voters.
+    LostLeadership,
+}
+
+/// Decide a wait step from this node's role and its replication view.
+///
+/// Re-review of the I-C2b fix (M1): a node that stopped leading cannot
+/// tell whether every voter matched, so the wait fails instead of
+/// returning `Ok`. A retention hold acked on that `Ok` could miss a voter
+/// that never appended it. A leader with no replication map has no
+/// follower to wait for.
+fn voters_wait_step(is_leader: bool, matched: Option<&[u64]>, target: u64) -> VotersWaitStep {
+    match (is_leader, matched) {
+        (false, _) => VotersWaitStep::LostLeadership,
+        (true, None) => VotersWaitStep::Matched,
+        (true, Some(m)) if m.iter().all(|&i| i >= target) => VotersWaitStep::Matched,
+        (true, Some(_)) => VotersWaitStep::Wait,
+    }
+}
+
 impl OpenRaftControlStore {
     /// The scope of an active retention hold, as this replica has applied
     /// it. A follower may lag the leader.
@@ -708,12 +735,22 @@ impl OpenRaftControlStore {
             let raft_dir = dir.join("raft");
             std::fs::create_dir_all(&raft_dir).ok();
             let log_path = raft_dir.join("cluster_control");
-            let log_store = FjallRaftLogStore::<C>::open(&log_path).map_err(|e| {
+            let mut log_store = FjallRaftLogStore::<C>::open(&log_path).map_err(|e| {
                 std::io::Error::other(format!(
                     "control raft log store {}: {e}",
                     log_path.display()
                 ))
             })?;
+            // Re-review of the I-C2b fix (H1): `appended` lives in memory,
+            // so a restarted node would open its fence with an acked hold
+            // still unapplied in its own log. Everything this log holds
+            // counts as appended before Raft can apply or the fence open.
+            if let Some(f) = reclaim_fence_for_hook.as_ref() {
+                let st = openraft::storage::RaftLogStorage::get_log_state(&mut log_store).await?;
+                if let Some(last) = st.last_log_id.as_ref() {
+                    f.note_appended(openraft::log_id::RaftLogId::index(last));
+                }
+            }
             let has_state = log_store.has_state();
             let raft = Raft::new(node_id, config, network, log_store, state_machine.clone())
                 .await
@@ -960,16 +997,22 @@ impl OpenRaftControlStore {
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                 continue;
             }
-            // `replication` is `Some` only on the leader. On a non-
-            // leader we can't observe follower state — `last_applied`
-            // above is the best signal we have, so return.
-            let Some(repl) = m.replication.as_ref() else {
-                return Ok(());
-            };
-            let all_caught_up = repl.iter().all(|(_, opt_log_id)| {
-                opt_log_id.as_ref().map_or(0, RaftLogId::index) >= target_index
+            let matched = m.replication.as_ref().map(|repl| {
+                repl.values()
+                    .map(|l| l.as_ref().map_or(0, RaftLogId::index))
+                    .collect::<Vec<_>>()
             });
-            if all_caught_up {
+            let verdict = voters_wait_step(
+                m.state == openraft::ServerState::Leader,
+                matched.as_deref(),
+                target_index,
+            );
+            if verdict == VotersWaitStep::LostLeadership {
+                return Err(std::io::Error::other(format!(
+                    "control-plane leadership lost before every voter matched {target_index}",
+                )));
+            }
+            if verdict == VotersWaitStep::Matched {
                 // Small tail sleep so the follower's apply task drains
                 // the in-flight entry before the caller proceeds.
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -1839,5 +1882,92 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Re-review of the I-C2b fix (H1): after a restart the fence counts
+    /// everything in the node's control log as appended, so an acked hold
+    /// still unapplied there keeps it closed.
+    #[tokio::test]
+    async fn a_restarted_node_counts_its_whole_log_as_appended() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut peers = BTreeMap::new();
+        peers.insert(1, "127.0.0.1:1".to_owned());
+        let open = |fence: Arc<kiseki_chunk::ReclaimFence>| {
+            let listener =
+                kiseki_raft::tcp_transport::RaftRpcListener::new("127.0.0.1:0".into(), None);
+            let registry = listener.registry();
+            let peers = peers.clone();
+            let path = dir.path().to_path_buf();
+            async move {
+                OpenRaftControlStore::new(
+                    1,
+                    &peers,
+                    Some(&path),
+                    &registry,
+                    Arc::new(NoopApplyHook),
+                    true,
+                    None,
+                    None,
+                    Some(fence),
+                )
+                .await
+                .expect("control store init")
+            }
+        };
+        let first = open(Arc::new(kiseki_chunk::ReclaimFence::new())).await;
+        first
+            .submit(ControlCommand::CreateNamespace {
+                namespace_id: "ns-restart".to_owned(),
+                tenant_id: OrgId(Uuid::from_u128(1)),
+                shards: vec![super::super::commands::ShardRecord {
+                    shard_id: ShardId(Uuid::from_u128(1)),
+                    range_start: [0u8; 32],
+                    range_end: [0xFFu8; 32],
+                    leader_node: NodeId(1),
+                    members: vec![],
+                }],
+                fidelity: NamespaceFidelity::default(),
+            })
+            .await
+            .expect("submit");
+        let last = first
+            .raft
+            .metrics()
+            .borrow_watched()
+            .last_log_index
+            .expect("a log");
+        first.raft.shutdown().await.expect("shutdown");
+        drop(first);
+
+        let fence = Arc::new(kiseki_chunk::ReclaimFence::new());
+        let _second = open(Arc::clone(&fence)).await;
+        assert!(
+            fence.appended() >= last,
+            "restarted with appended {} below its own log's last index {last}",
+            fence.appended()
+        );
+    }
+
+    /// Re-review of the I-C2b fix (M1): losing leadership mid-wait is an
+    /// error, never a match.
+    #[test]
+    fn a_wait_that_loses_leadership_fails() {
+        assert_eq!(
+            voters_wait_step(false, None, 5),
+            VotersWaitStep::LostLeadership
+        );
+        assert_eq!(
+            voters_wait_step(false, Some(&[9, 9]), 5),
+            VotersWaitStep::LostLeadership
+        );
+        assert_eq!(
+            voters_wait_step(true, Some(&[5, 4]), 5),
+            VotersWaitStep::Wait
+        );
+        assert_eq!(
+            voters_wait_step(true, Some(&[5, 6]), 5),
+            VotersWaitStep::Matched
+        );
+        assert_eq!(voters_wait_step(true, None, 5), VotersWaitStep::Matched);
     }
 }

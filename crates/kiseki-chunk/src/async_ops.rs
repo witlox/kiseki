@@ -325,19 +325,25 @@ impl<T: ChunkOps + Send + Sync + 'static> SyncBridge<T> {
     /// Run one reclaim on the inner store inside the fence: refused with
     /// `RetentionHoldActive` while the fence is closed, and the fence
     /// cannot close until it returns.
+    ///
+    /// Lock order is store, then the fence's gate, as in `gc`: nothing
+    /// holds the gate while waiting for the store (re-review of the I-C2b
+    /// fix, C1: the reverse order deadlocked against a GC sweep and a
+    /// fence writer).
     fn fenced(
         &self,
         chunk_id: &ChunkId,
         op: impl FnOnce(&mut T) -> Result<bool, ChunkError>,
     ) -> Result<bool, ChunkError> {
+        let mut inner = self.inner.write();
         let Some(f) = self.fence.as_ref() else {
-            return op(&mut self.inner.write());
+            return op(&mut inner);
         };
         let mut op = Some(op);
         let mut out = None;
         let ran = f.reclaim(&mut || {
             if let Some(op) = op.take() {
-                out = Some(op(&mut self.inner.write()));
+                out = Some(op(&mut inner));
             }
         });
         if !ran {
@@ -638,6 +644,40 @@ mod tests {
         });
         assert_eq!(freed, 1, "the sweep went on after the fence closed");
         assert_eq!(store.gc(), 2, "the refused chunks are still there");
+    }
+
+    /// Re-review of the I-C2b fix (C1): one lock order, store before
+    /// gate. A fenced delete waiting for the store lock must not hold the
+    /// fence's gate, or a fence writer (`note_appended`, on the control
+    /// Raft's append path) parks behind it, and with a GC sweep holding
+    /// the store lock the node deadlocks.
+    #[test]
+    fn a_fence_writer_is_not_blocked_by_a_delete_waiting_for_the_store() {
+        let fence = std::sync::Arc::new(crate::ReclaimFence::new());
+        let bridge = std::sync::Arc::new(
+            SyncBridge::new(store_with_pool("p")).with_reclaim_fence(std::sync::Arc::clone(&fence)),
+        );
+        fence.set_caught_up(true);
+        let inner = bridge.inner();
+        let held = inner.write();
+        let b = std::sync::Arc::clone(&bridge);
+        let deleter = std::thread::spawn(move || {
+            let _ = b.fenced(&ChunkId([0xE1; 32]), |_| Ok(false));
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let f = std::sync::Arc::clone(&fence);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            f.note_appended(9);
+            let _ = tx.send(());
+        });
+        let noted = rx.recv_timeout(std::time::Duration::from_secs(3)).is_ok();
+        drop(held);
+        deleter.join().expect("deleter");
+        assert!(
+            noted,
+            "note_appended parked behind a delete waiting for the store lock"
+        );
     }
 
     /// Review of the I-C2b build (M1): the test-knob force delete is

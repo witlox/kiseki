@@ -45,6 +45,10 @@ pub struct ReclaimFence {
     /// side: anything that closes the fence. A follower therefore cannot
     /// ack an entry, nor an apply count a hold, while a free that passed
     /// the check is still running (review of the I-C2b build, H1).
+    ///
+    /// Lock order: a reclaim takes the chunk store's lock first and this
+    /// gate second; a writer takes only this gate. Nothing may hold the
+    /// gate while waiting for anything else (re-review, C1).
     gate: parking_lot::RwLock<()>,
 }
 
