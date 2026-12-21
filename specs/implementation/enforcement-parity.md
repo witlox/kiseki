@@ -12779,3 +12779,42 @@ check passed.
   - **Mutants, all killed:** `policy-noop-quota-ok`,
     `policy-noop-tags-ok`, `policy-noop-unauthorized`.
   - No lemma moves. Storing quotas and tags after creation is unbuilt.
+- **D41 steps 2 and 3 built: `SubmitControlCommand` binds its caller
+  (2026-12-21, branch `parity/d41-control-binding`).**
+  - `admit_control_forward(fabric_id, production, voters, self_id, cmd)`,
+    a pure rule:
+    - production refuses a plaintext call;
+    - dev and test admit plaintext unbound, as before;
+    - a certificate's unique fabric id must bind to exactly one current
+      control-plane voter (`bind_fabric_identity`, D32a), and that voter
+      may not be the leader itself;
+    - a `RecordSplit` must name the caller as `new_leader`. The source
+      leader forwards with `new_leader = self_node_id`
+      (`storage_admin.rs` `split_shard`).
+  - **The handler:**
+    - A TLS connection without a client certificate, or with no unique
+      fabric id, is refused. This replaces `admit_fabric_caller`, which
+      accepted any fabric SAN, unbound.
+    - Admission runs before the control-plane lookup, against the
+      voters from the new `OpenRaftControlStore::voters()`.
+    - The runtime sets `with_production_profile(audit_production)`.
+  - **ADR-025:** marked amendment under its 2026-12-15
+    `SubmitControlCommand` amendment, mirror synced.
+  - **Tests:**
+    - `a_forwarded_control_command_is_bound_to_one_other_voter`, red
+      against an admit-all stub.
+    - `plaintext_submit_control_command_refused_in_production`, at the
+      handler.
+  - **Mutants, all killed:** `D41-plaintext-in-production`,
+    `D41-self-bound`, `D41-split-any-leader`, `D41-unbound-voter`,
+    `D41-handler-unadmitted`.
+  - **Gap:** the handler's certificate path has no unit test.
+    `D41-handler-unadmitted` is killed only by the production plaintext
+    test. A handler that ignored the certificate under dev TLS would pass
+    every unit test, and the mTLS BDD exercises only admitted callers.
+  - **BDD, forwarding still works under mTLS:** "retention hold" 4 of 4,
+    "SplitShard" 5 of 5, "mTLS" 3 of 3.
+  - **Still owed (D41 step 4):** the leader's relay record before
+    proposing, which needs a new `on_behalf_of` field; and the relay
+    pattern on `SplitShard` for split forwarding under mTLS.
+  - I-A7 stays UNBUILT.

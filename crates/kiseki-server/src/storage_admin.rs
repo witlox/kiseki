@@ -77,6 +77,9 @@ pub struct StorageAdminGrpc {
     /// In-flight evacuation registry (ADR-025 W4). `None` =
     /// `CancelEvacuation` returns `FailedPrecondition`.
     evacuations: Option<Arc<EvacuationRegistry>>,
+    /// Whether the cluster runs under the production profile. Production
+    /// refuses a plaintext `SubmitControlCommand` (D41).
+    production: bool,
     /// On-demand scrub trigger (ADR-025 W4). `None` =
     /// `TriggerScrub` / `RepairChunk` return `FailedPrecondition`
     /// (which is what a single-node cluster sees today since the
@@ -167,6 +170,7 @@ impl StorageAdminGrpc {
             tuning: None,
             maintenance: None,
             evacuations: None,
+            production: false,
             scrub: None,
             pool_mutations: None,
             log_store: None,
@@ -440,6 +444,14 @@ impl StorageAdminGrpc {
     #[must_use]
     pub fn with_peer_tls(mut self, tls: tonic::transport::ClientTlsConfig) -> Self {
         self.peer_tls = Some(tls);
+        self
+    }
+
+    /// Builder: the cluster's profile (D41). Unset means dev/test posture,
+    /// which only tests rely on; the runtime always sets it.
+    #[must_use]
+    pub fn with_production_profile(mut self, production: bool) -> Self {
+        self.production = production;
         self
     }
 
@@ -1839,7 +1851,36 @@ impl StorageAdminService for StorageAdminGrpc {
         req: Request<pb::SubmitControlCommandRequest>,
     ) -> Result<Response<pb::SubmitControlCommandResponse>, Status> {
         self.with_obs("StorageAdminService.SubmitControlCommand", || async move {
-            admit_fabric_caller(&req)?;
+            // The certificate's fabric id. A TLS connection without a client
+            // certificate, or one that names no unique fabric id, is refused;
+            // a plaintext connection carries `None` (D41).
+            let fabric_id =
+                if req
+                    .extensions()
+                    .get::<tonic::transport::server::TlsConnectInfo<
+                        tonic::transport::server::TcpConnectInfo,
+                    >>()
+                    .is_some()
+                {
+                    let leaf = peer_leaf(&req).ok_or_else(|| {
+                        Status::permission_denied(
+                            "SubmitControlCommand: client certificate required",
+                        )
+                    })?;
+                    Some(
+                        kiseki_transport::roles::unique_cluster_role_id(
+                            &leaf,
+                            kiseki_transport::roles::ROLE_FABRIC,
+                        )
+                        .ok_or_else(|| {
+                            Status::permission_denied(
+                                "SubmitControlCommand: the certificate names no unique fabric id",
+                            )
+                        })?,
+                    )
+                } else {
+                    None
+                };
             let cmd: crate::cluster_control::ControlCommand =
                 serde_json::from_slice(&req.get_ref().command_json).map_err(|e| {
                     Status::invalid_argument(format!("SubmitControlCommand: bad command: {e}"))
@@ -1854,6 +1895,21 @@ impl StorageAdminService for StorageAdminGrpc {
                      by the node that decides it"
                 )));
             }
+            // Admission before the control-plane lookup, so a refused caller
+            // learns nothing about this node. Without a control plane there
+            // are no voters, and a certificate binds to none.
+            let voters = self
+                .cluster_control
+                .as_ref()
+                .map(|c| c.voters())
+                .unwrap_or_default();
+            admit_control_forward(
+                fabric_id.as_deref(),
+                self.production,
+                &voters,
+                self.self_node_id,
+                &cmd,
+            )?;
             let ctrl = self.cluster_control.as_ref().ok_or_else(|| {
                 Status::failed_precondition("SubmitControlCommand: no control plane on this node")
             })?;
@@ -2402,23 +2458,53 @@ fn peer_leaf<T>(req: &Request<T>) -> Option<Vec<u8>> {
         .and_then(|certs| certs.first().map(|c| c.as_ref().to_vec()))
 }
 
-fn admit_fabric_caller<T>(req: &Request<T>) -> Result<(), Status> {
-    let Some(info) = req
-        .extensions()
-        .get::<tonic::transport::server::TlsConnectInfo<tonic::transport::server::TcpConnectInfo>>(
-        )
-    else {
-        return Ok(());
+/// Who may propose `cmd` through `SubmitControlCommand` (D41, owner
+/// 2026-12-21: a node credential acting outside its forwarding role is
+/// inside A-E4, so it is bound, not trusted).
+///
+/// - `fabric_id` is the certificate's unique fabric id, or `None` on a
+///   plaintext call. Production refuses plaintext. Dev and test admit it
+///   unbound, as before (ADR-025 amended).
+/// - A fabric id must bind to exactly one current control-plane voter
+///   other than this node: a leader never forwards to itself.
+/// - A `RecordSplit` names its new shard's leader; the source leader that
+///   forwards it names itself, so `new_leader` must be the caller.
+///
+/// Returns the caller's voter id, or `None` for an unbound dev/test call.
+fn admit_control_forward(
+    fabric_id: Option<&str>,
+    production: bool,
+    voters: &[(u64, String)],
+    self_id: u64,
+    cmd: &crate::cluster_control::ControlCommand,
+) -> Result<Option<u64>, Status> {
+    let denied = |why: String| Status::permission_denied(format!("SubmitControlCommand: {why}"));
+    let Some(fabric_id) = fabric_id else {
+        if production {
+            return Err(denied(
+                "a plaintext call is refused under the production profile (D41)".into(),
+            ));
+        }
+        return Ok(None);
     };
-    let certs = info
-        .peer_certs()
-        .ok_or_else(|| Status::permission_denied("client certificate required"))?;
-    let leaf = certs
-        .first()
-        .ok_or_else(|| Status::permission_denied("client cert chain empty"))?;
-    kiseki_chunk_cluster::verify_fabric_san(leaf.as_ref())
-        .map(|_| ())
-        .map_err(|_| Status::permission_denied("not a fabric-role certificate"))
+    let caller =
+        kiseki_transport::fabric_binding::bind_fabric_identity(fabric_id, voters, production)
+            .map_err(|e| denied(e.to_string()))?;
+    if caller == self_id {
+        return Err(denied(
+            "a forward may not be bound to the leader itself".into(),
+        ));
+    }
+    if let crate::cluster_control::ControlCommand::RecordSplit { new_leader, .. } = cmd {
+        if new_leader.0 != caller {
+            return Err(denied(format!(
+                "a forwarded split must name its caller (node {caller}) as the new \
+                 shard's leader, not node {}",
+                new_leader.0
+            )));
+        }
+    }
+    Ok(Some(caller))
 }
 
 pub(crate) async fn open_admin_channel(
@@ -5185,6 +5271,113 @@ mod tests {
         assert_eq!(r.expect_err("err").code(), Code::InvalidArgument);
     }
 
+    /// D41: the admission rule for a forwarded control command.
+    #[test]
+    fn a_forwarded_control_command_is_bound_to_one_other_voter() {
+        use crate::cluster_control::ControlCommand as C;
+        use kiseki_common::ids::NodeId;
+        let voters = vec![
+            (1, "node-1.cluster:9100".to_owned()),
+            (2, "node-2.cluster:9100".to_owned()),
+            (3, "node-3.cluster:9100".to_owned()),
+        ];
+        let hold = C::ReleaseRetentionHold {
+            hold_id: "h".into(),
+        };
+        let split = |leader| C::RecordSplit {
+            namespace_id: "ns".into(),
+            source_shard_id: ShardId(uuid::Uuid::from_u128(1)),
+            new_shard_id: ShardId(uuid::Uuid::from_u128(2)),
+            midpoint: [0x7f; 32],
+            new_leader: NodeId(leader),
+            new_members: Vec::new(),
+        };
+        let code = |r: Result<Option<u64>, Status>| r.map_err(|e| e.code());
+        // Plaintext: refused in production, unbound in dev and test.
+        assert_eq!(
+            code(admit_control_forward(None, true, &voters, 1, &hold)),
+            Err(tonic::Code::PermissionDenied)
+        );
+        assert_eq!(
+            code(admit_control_forward(None, false, &voters, 1, &hold)),
+            Ok(None)
+        );
+        // A voter's certificate binds to that voter.
+        assert_eq!(
+            code(admit_control_forward(
+                Some("node-2.cluster"),
+                true,
+                &voters,
+                1,
+                &hold
+            )),
+            Ok(Some(2))
+        );
+        // Not a voter; and the leader's own identity.
+        assert_eq!(
+            code(admit_control_forward(
+                Some("node-9.cluster"),
+                true,
+                &voters,
+                1,
+                &hold
+            )),
+            Err(tonic::Code::PermissionDenied)
+        );
+        assert_eq!(
+            code(admit_control_forward(
+                Some("node-1.cluster"),
+                true,
+                &voters,
+                1,
+                &hold
+            )),
+            Err(tonic::Code::PermissionDenied)
+        );
+        // A split names its caller as the new shard's leader, and no other.
+        assert_eq!(
+            code(admit_control_forward(
+                Some("node-2.cluster"),
+                true,
+                &voters,
+                1,
+                &split(2)
+            )),
+            Ok(Some(2))
+        );
+        assert_eq!(
+            code(admit_control_forward(
+                Some("node-2.cluster"),
+                true,
+                &voters,
+                1,
+                &split(3)
+            )),
+            Err(tonic::Code::PermissionDenied)
+        );
+    }
+
+    /// D41 at the handler: under the production profile a plaintext call is
+    /// refused before anything else is consulted.
+    #[tokio::test]
+    async fn plaintext_submit_control_command_refused_in_production() {
+        let (grpc, _shard) = fixture_with_log();
+        let grpc = grpc.with_production_profile(true);
+        let err = grpc
+            .submit_control_command(Request::new(pb::SubmitControlCommandRequest {
+                command_json: serde_json::to_vec(
+                    &crate::cluster_control::ControlCommand::ReleaseRetentionHold {
+                        hold_id: "h".into(),
+                    },
+                )
+                .unwrap(),
+                wait_for_voters: false,
+            }))
+            .await
+            .expect_err("plaintext in production");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+    }
+
     /// Only forwarded commands cross `SubmitControlCommand`. A node
     /// certificate cannot commit an eviction, a placement policy or, while
     /// merge's copy and retire are unwired, a merge.
@@ -5389,7 +5582,7 @@ mod tests {
 
     /// D38b S3d: without a handler the node says it has no audit group;
     /// with one, a plaintext caller (no certificate) is refused, never
-    /// admitted as the posture of `admit_fabric_caller` would.
+    /// admitted unbound as `SubmitControlCommand` once did.
     #[tokio::test]
     async fn forward_audit_event_needs_a_handler_and_a_client_certificate() {
         struct NoSink;

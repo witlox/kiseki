@@ -766,6 +766,21 @@ impl OpenRaftControlStore {
         self.state.clone()
     }
 
+    /// The current voters as `(raft_id, addr)`, for binding a forwarding
+    /// node's certificate to one of them (D41).
+    #[must_use]
+    pub fn voters(&self) -> Vec<(u64, String)> {
+        let metrics = self.raft.metrics();
+        let m = metrics.borrow_watched();
+        let membership = m.membership_config.membership();
+        let voters: std::collections::BTreeSet<u64> = membership.voter_ids().collect();
+        membership
+            .nodes()
+            .filter(|(id, _)| voters.contains(id))
+            .map(|(id, node)| (*id, node.addr.clone()))
+            .collect()
+    }
+
     /// Borrow the underlying Raft handle.
     #[must_use]
     #[allow(dead_code)] // exposed for tests
