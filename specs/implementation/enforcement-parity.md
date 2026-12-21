@@ -12861,3 +12861,31 @@ check passed.
       - Dropping `with_production_profile` from the runtime survives
         (low: production plaintext is unreachable), and `voters()` has
         no unit test.
+- **D41 split-payload check built (2026-12-21, branch
+  `parity/d41-split-payload`):** closes the D41 review's medium residual.
+  - `split_payload_admitted(map, source, new, midpoint, new_leader,
+    members)` is a pure rule, called by `SubmitControlCommand` on the
+    leader for every `RecordSplit`, against
+    `ControlStateMachine::namespace` (its `dead_code` allow is removed).
+  - It refuses a midpoint not strictly inside the source shard's range,
+    and non-empty members that omit the new leader. Empty means every
+    node.
+  - It admits unchanged the cases apply treats as no-ops:
+    - an unknown namespace or source shard;
+    - a new shard id already in the map, i.e. a retried forward whose
+      first attempt committed.
+  - **Tests:**
+    - `a_forwarded_split_must_fit_the_leaders_map`, red against a stub.
+    - `submit_control_command_refuses_a_split_outside_the_source_range`:
+      the handler against a live single-node control store. A refused
+      split leaves the map unchanged; an in-range one commits.
+  - **Mutants, all killed:**
+    - `D41-split-midpoint-unchecked`, `-midpoint-inclusive`,
+      `-members-unchecked`;
+    - `-retry-refused`, `-handler-unchecked`.
+  - **BDD:** every scenario whose name contains "plit" passes, 20 of 20.
+    Not established: how many of them forward `RecordSplit` rather than
+    submit it locally on the control leader.
+  - **Still open, in the ADR-025 amendment:** a bound voter can split a
+    shard it does not lead, at an in-range midpoint, because the map's
+    `leader_node` is best-effort.

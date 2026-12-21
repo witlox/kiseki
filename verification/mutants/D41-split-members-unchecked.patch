@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2510,7 +2510,7 @@
+             source_shard_id.0
+         ));
+     }
+-    if !new_members.is_empty() && !new_members.contains(&new_leader) {
++    if false && !new_members.contains(&new_leader) { // MUTANT
+         return Err(format!(
+             "the new shard's members omit its leader, node {}",
+             new_leader.0

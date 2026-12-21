@@ -717,7 +717,6 @@ impl ControlStateMachine {
 
     /// Get a single namespace's shard map. `None` if the namespace
     /// has not been created via `CreateNamespace` yet.
-    #[allow(dead_code)] // exposed for future read-side admin RPCs
     pub async fn namespace(&self, namespace_id: &str) -> Option<NamespaceShardMapSnapshot> {
         let inner = self.inner.lock().await;
         inner.namespaces.get(namespace_id).cloned()

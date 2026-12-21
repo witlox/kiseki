@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2498,9 +2498,7 @@
+     new_members: &[kiseki_common::ids::NodeId],
+ ) -> Result<(), String> {
+     let Some(map) = map else { return Ok(()) };
+-    if map.shards.iter().any(|s| s.shard_id == new_shard_id) {
+-        return Ok(());
+-    }
++    // MUTANT: a retried forward is checked against the already-split map
+     let Some(source) = map.shards.iter().find(|s| s.shard_id == source_shard_id) else {
+         return Ok(());
+     };
