@@ -13377,6 +13377,72 @@ rows.
 7. I-A7 → WIRED.
 8. If D27a is decided: I-V1, I-V3 and I-CS2.
 
+#### Gate fixes built (2026-12-21, item 1 of the combined order)
+
+`verification/lemma-obligations.py`:
+- **ENFORCED** now requires an enforcement point naming a function of a
+  claimed unit's kernel (from the unit's `request.json` source files) that
+  `kernel-coverage.py`'s `classify` reports as `live`.
+- **WIRED** now requires a killed mutant.
+
+Rows fixed:
+- I-A1 and I-A2 lacked the citation: I-A1 named only the state machine, and
+  I-A2 the wrapper `in_query_scope`.
+- Both kernels have live callers (`next_audit_sequence` from
+  `raft/state_machine.rs::apply_command`; `include_in_tenant_export` via
+  `in_query_scope`), so both rows now cite the kernel function. This was a
+  citation gap, not an enforcement gap.
+
+Results:
+- Real tree: OK, figures unchanged (9 / 17 / 19).
+- Negative tests on a copy of the tree, all three FAIL as they should:
+  - I-L4 set to ENFORCED fails (no live-called function of its kernels);
+  - I-C2b set to ENFORCED fails the same way;
+  - I-L3's mutant cell emptied fails ("WIRED lacks a killed mutant").
+- Before the fix, the first two passed.
+
+The map's verdict definitions are updated to match.
+
+#### Gate fix, adversary review and response (2026-12-21)
+
+The review of #501 found the first version did not do what it claimed:
+- **F1 (High):** citing *any* live function of the same kernel passed.
+  I-L4 passed with I-X3's `watermark_admits`; I-C2b with I-K15's
+  `cache_ttl_valid_secs`.
+- **F2 (High):** any word in the file passed (`shard_kernel.rs::new`, from
+  a doc comment).
+- **F3 (High):** "live" is two name-based hops, not reachability.
+  Removing I-A1's kernel call left `next_audit_sequence` live through
+  same-named `append` functions.
+- **F5 (Medium):** another lemma's bridge for the same unit passed.
+
+Fixed. ENFORCED now requires all of:
+- the cited kernel function is a `pub fn` of the unit's source;
+- its Spec.lean contract predicate (`body.identity = rust-path-v1::<fn>`,
+  minus the generic `SatisfiesPost`) is reached by the row's own bridge,
+  whose name carries the lemma ID;
+- the row also cites a function that kernel-coverage reports as a direct
+  caller.
+
+I-L5 and I-K6 now cite their real call sites (`lib.rs::write_durable`,
+`master_keys.rs::retain`).
+
+**Attacks re-run on a copy of the tree, all FAIL now:**
+- I-L4 and I-C2b flipped bare;
+- each with another lemma's live predicate;
+- I-L4 with a doc-comment word;
+- I-C2b with I-K15's bridge;
+- I-A1 with no call site;
+- I-L3 with no mutant.
+
+Before the fix, the other-predicate and doc-word attacks passed. Real tree:
+OK, 9 / 17 / 19.
+
+**Limits recorded in the map and the docstring:** the call binding is a
+name match, not root reachability; "killed" is self-reported. Not fixed:
+the reviewer's note that two WIRED mutant patches (I-L15, I-N3) touch no
+file of their own enforcement point. That is a candidate rule for later,
+not a defect in this item.
 #### I-T3 → WIRED (2026-12-21, item 2 of the combined order)
 
 Re-check before building, as owed:
