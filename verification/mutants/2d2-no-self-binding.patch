@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -326,7 +326,7 @@
+         // A forward bound to this node is never real: the leader appends its
+         // own records locally. On plaintext it would be a declaration
+         // claiming the leader (2d-2 review F2).
+-        if raft_id == self.self_id {
++        if false {
+             return Err(denied(
+                 "a forward may not be bound to the leader itself".into(),
+             ));

@@ -270,7 +270,9 @@ pub struct AuditForwardHandler {
 
 impl AuditForwardHandler {
     /// A handler for the node `self_id`. `production` applies D32a's
-    /// refusal of IP identities.
+    /// refusal of IP identities and D39a's refusal of a plaintext forward.
+    /// Derive it from `Profile::from_env()?.is_production()`, which treats
+    /// an unset profile as production: anything else could fail open.
     #[must_use]
     pub fn new(sink: Arc<dyn AuditForwardSink>, self_id: u64, production: bool) -> Self {
         Self {
@@ -321,6 +323,14 @@ impl AuditForwardHandler {
             self.production,
         )
         .map_err(|e| denied(e.to_string()))?;
+        // A forward bound to this node is never real: the leader appends its
+        // own records locally. On plaintext it would be a declaration
+        // claiming the leader (2d-2 review F2).
+        if raft_id == self.self_id {
+            return Err(denied(
+                "a forward may not be bound to the leader itself".into(),
+            ));
+        }
         // 4: the leader appends; anyone else refuses, and never proxies.
         if self.sink.current_leader().await != Some(self.self_id) {
             return Err(Status::unavailable(
@@ -850,6 +860,24 @@ mod tests {
             .map(|(o, _, _)| o.fabric_id.clone())
             .collect();
         assert_eq!(origins, vec!["n2.example.org", "n3.example.org"]);
+        // A certificate without one fabric id is refused, however well a
+        // declaration beside it would bind (review F3).
+        let tenant = cert(
+            &["spiffe://kiseki/tenant/00000000-0000-0000-0000-0000000000a1"],
+            &[],
+        );
+        let err = dev
+            .handle(Some(&tenant), declared("n2.example.org", 5), now)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+        // A declaration claiming the leader itself is refused (review F2).
+        let err = dev
+            .handle(None, declared("n1.example.org", 6), now)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+        assert_eq!(sink.log.lock().unwrap().len(), 2);
         // Production: a plaintext forward is refused, declared or not.
         let (prod_sink, prod) = handler(FakeSink::new(Some(1)), true);
         let err = prod
@@ -2012,6 +2040,22 @@ mod transport_tests {
         ] {
             assert!(build(bad).is_err(), "{bad}");
         }
+    }
+
+    /// Only the plaintext transport declares an origin; over mTLS the
+    /// certificate is the origin (review F4).
+    #[test]
+    fn only_the_plaintext_transport_declares() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let pki = Pki::new();
+        let tls = follower(&pki, 1);
+        assert_eq!(tls.declared_origin, None);
+        let plain = GrpcForwardTransport::plaintext(
+            vec![(1, "localhost:1".into())],
+            "n3.example.org".into(),
+        )
+        .unwrap();
+        assert_eq!(plain.declared_origin.as_deref(), Some("n3.example.org"));
     }
 
     /// D39a over a real plaintext connection: the plaintext transport

@@ -370,9 +370,10 @@ group's leader through a second internal, node-to-node RPC,
 
 - Like `SubmitControlCommand`, it is not an operator API. The guard admits
   fabric node certificates only.
-- Unlike `SubmitControlCommand`, the handler **requires mTLS**. A plaintext
-  connection carries no certificate, so it has no authenticated origin and
-  is refused (D39a is owed for plaintext dev clusters).
+- Unlike `SubmitControlCommand`, the handler **requires mTLS in
+  production**. A plaintext connection carries no certificate, so it has no
+  authenticated origin, and a production leader refuses it. A dev or test
+  leader accepts a declared origin instead (D39a, below).
 - The leader takes the caller's one fabric id from its certificate, binds it
   to exactly one current Raft voter (D32a), and records that voter as the
   origin. Over mTLS the request names no origin.

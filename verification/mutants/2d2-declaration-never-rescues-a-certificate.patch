@@ -1,0 +1,11 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -303,6 +303,7 @@
+         // a dev or test cluster declare one; production refuses.
+         let fabric_id = match leaf {
+             Some(leaf) => unique_cluster_role_id(leaf, ROLE_FABRIC)
++                .or_else(|| (!req.declared_origin.is_empty()).then(|| req.declared_origin.clone())) // MUTANT
+                 .ok_or_else(|| denied("the certificate names no unique fabric id".into()))?,
+             None if self.production => {
+                 return Err(denied(

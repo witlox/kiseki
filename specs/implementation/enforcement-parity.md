@@ -11687,3 +11687,51 @@ check passed.
     when the node runs without TLS) and the startup refusal of a
     production node without TLS, if one is not already enforced. That is
     to be checked in 2d-3.
+  - **Adversary review of 2d-2: merge with follow-ups.** No path lets a
+    production node honour a declaration. Every gRPC listener, the
+    management one included, requires a client certificate at the
+    handshake, and under TLS `StorageAdminAuthz` refuses a call without
+    one before the handler runs. So "no certificate" means plaintext today.
+    - **F1, fixed:** stale text. ADR-025 still said the handler "requires
+      mTLS … D39a is owed", contradicting the next bullet. The proto field
+      7 comment and the `AuditForwardHandler::new` doc were also stale.
+    - **F2, owner-visible note (D39a), and one part fixed:** in dev and
+      test a declaration can suppress another node's genuine records, not
+      only forge them. "Claim any voter's origin" understated it.
+      - **Pre-claiming a key:** `origin_incarnation` travels in the clear,
+        so a sniffer can send nX's next key first. nX's real forward is
+        then answered `Duplicate`, which the forwarder takes as committed,
+        and the record is lost.
+      - **Evicting a window:** rotating more than `MAX_INCARNATIONS`
+        incarnations under nX evicts nX's live window, so nX's retries can
+        apply twice.
+      - **Using up a budget:** flooding as nX exhausts nX's rate budget
+        until its forwards fail.
+      - **Reach:** with `KISEKI_MGMT_ADDR` unset, StorageAdminService sits
+        on the plaintext data listener, so any workload on the data
+        network has this reach.
+      - D39e ("`origin_node` is the authenticated FQDN") does not hold for
+        records committed by declaration, and nothing marks them.
+      - **Fixed:** a forward bound to the leader's own id is now refused,
+        under any identity. The leader appends its own records locally, so
+        such a forward is never real.
+      - All of this stays inside D39a's "unauthenticated", dev and test
+        only. It is recorded so the owner sees the full consequence. No
+        question is open.
+    - **F3, fixed:** a mutant letting a declaration rescue a certificate
+      with no unique fabric id survived; in production that would break
+      D39a. The handler test now pairs such a certificate with a
+      declaration. Mutant `2d2-declaration-never-rescues-a-certificate`.
+    - **F4, fixed:** "the mTLS transport never declares" was untested.
+      `only_the_plaintext_transport_declares` now covers it. Mutant
+      `2d2-tls-transport-never-declares`.
+    - **F5, precondition for 2d-3:** the handler cannot tell "no
+      certificate" from "plaintext". That is sound only while every TLS
+      listener requires client certificates. And 2d-3 must derive
+      `production` from `Profile::from_env()?.is_production()`, which fails
+      safe on an unset profile: a hard-coded value, or one derived from
+      `cfg.tls.is_none()`, would fail open. The 2d-3 review checks that
+      line.
+    - Mutant `2d2-no-self-binding` covers the F2 fix.
+      `D38b-S3d-bind-before-limit` and `D38b-S3d-leader-only` were
+      regenerated.

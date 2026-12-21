@@ -1,9 +1,9 @@
 diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
 --- a/crates/kiseki-server/src/audit_forward.rs
 +++ b/crates/kiseki-server/src/audit_forward.rs
-@@ -294,7 +294,7 @@
-         )
-         .map_err(|e| denied(e.to_string()))?;
+@@ -332,7 +332,7 @@
+             ));
+         }
          // 4: the leader appends; anyone else refuses, and never proxies.
 -        if self.sink.current_leader().await != Some(self.self_id) {
 +        if false { // MUTANT: no leader check.

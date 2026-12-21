@@ -399,7 +399,8 @@ message ForwardAuditEventRequest {
   // new on every server start. With the origin and `origin_seq` it forms
   // the idempotency key, so a restarted, re-imaged or cloned node's numbers
   // are never taken as an earlier boot's retries. Not an identity: the origin
-  // is still the caller's certificate. 0 (unset) is refused.
+  // is the caller's certificate (or, on plaintext dev/test only, its
+  // `declared_origin`). 0 (unset) is refused.
   fixed64 origin_incarnation = 7;
   // D39a: the sender's fabric id, declared, for a plaintext dev/test
   // cluster that has no certificates. The leader honours it only when the
