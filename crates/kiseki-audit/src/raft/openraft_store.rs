@@ -77,7 +77,7 @@ fn map_append_error(
 /// reads from the shared `AuditSmInner`.
 pub struct OpenRaftAuditStore {
     raft: Raft<C, AuditStateMachine>,
-    state: Arc<tokio::sync::Mutex<AuditSmInner>>,
+    state: Arc<std::sync::Mutex<AuditSmInner>>,
 }
 
 impl OpenRaftAuditStore {
@@ -109,7 +109,7 @@ impl OpenRaftAuditStore {
         registry: Option<&kiseki_raft::RegistryHandle>,
     ) -> Result<Self, AuditError> {
         let config = KisekiRaftConfig::default_config();
-        let state_inner = Arc::new(tokio::sync::Mutex::new(AuditSmInner::new()));
+        let state_inner = Arc::new(std::sync::Mutex::new(AuditSmInner::new()));
         let mut state_machine = AuditStateMachine::new(Arc::clone(&state_inner));
         // D29a-i: a durable group persists its snapshots next to its log, so
         // a restart after openraft's purge does not lose events.
@@ -314,14 +314,16 @@ impl OpenRaftAuditStore {
     }
 
     /// Get the total event count from the state machine.
-    pub async fn event_count(&self) -> u64 {
-        let inner = self.state.lock().await;
+    #[must_use]
+    pub fn event_count(&self) -> u64 {
+        let inner = super::state_machine::lock(&self.state);
         inner.event_count
     }
 
     /// Get health status.
-    pub async fn health(&self) -> AuditHealth {
-        let inner = self.state.lock().await;
+    #[must_use]
+    pub fn health(&self) -> AuditHealth {
+        let inner = super::state_machine::lock(&self.state);
         AuditHealth {
             status: AuditStatus::Healthy,
             event_count: inner.event_count,
@@ -352,35 +354,39 @@ impl OpenRaftAuditStore {
         Ok(())
     }
 
-    /// Query audit events from the shared state machine.
+    /// Query audit events from this replica's applied state.
     ///
-    /// Async equivalent of `AuditOps::query`.
-    pub async fn query(&self, q: &AuditQuery) -> Vec<AuditEvent> {
-        let inner = self.state.lock().await;
+    /// Synchronous, like `AuditOps::query`.
+    #[must_use]
+    pub fn query(&self, q: &AuditQuery) -> Vec<AuditEvent> {
+        let inner = super::state_machine::lock(&self.state);
         inner.query(q)
     }
 
     /// Get the tip (latest sequence number) for a tenant or system shard.
     ///
-    /// Async equivalent of `AuditOps::tip`.
-    pub async fn tip(&self, tenant_id: Option<OrgId>) -> SequenceNumber {
-        let inner = self.state.lock().await;
+    /// Synchronous, like `AuditOps::tip`.
+    #[must_use]
+    pub fn tip(&self, tenant_id: Option<OrgId>) -> SequenceNumber {
+        let inner = super::state_machine::lock(&self.state);
         inner.tip(tenant_id)
     }
 
     /// Total event count across all shards.
     ///
-    /// Async equivalent of `AuditOps::total_events`.
-    pub async fn total_events(&self) -> usize {
-        let inner = self.state.lock().await;
+    /// Synchronous, like `AuditOps::total_events`.
+    #[must_use]
+    pub fn total_events(&self) -> usize {
+        let inner = super::state_machine::lock(&self.state);
         inner.total_events()
     }
 
     /// Export all events for a specific tenant.
     ///
-    /// Async equivalent of `AuditOps::tenant_export`.
-    pub async fn tenant_export(&self, tenant_id: OrgId) -> Vec<AuditEvent> {
-        let inner = self.state.lock().await;
+    /// Synchronous, like `AuditOps::tenant_export`.
+    #[must_use]
+    pub fn tenant_export(&self, tenant_id: OrgId) -> Vec<AuditEvent> {
+        let inner = super::state_machine::lock(&self.state);
         inner.tenant_export(tenant_id)
     }
 }
@@ -495,14 +501,12 @@ mod restart_tests {
             Ok(AppendedFrom::Applied),
             "a new incarnation of the same FQDN is not a retry (S3c review F3)"
         );
-        let all = store
-            .query(&AuditQuery {
-                tenant_id: None,
-                from: SequenceNumber(0),
-                limit: 10,
-                event_type: None,
-            })
-            .await;
+        let all = store.query(&AuditQuery {
+            tenant_id: None,
+            from: SequenceNumber(0),
+            limit: 10,
+            event_type: None,
+        });
         assert_eq!(all.len(), 2);
         assert_eq!(
             all[0].origin_node.as_deref(),
@@ -555,7 +559,7 @@ mod restart_tests {
             .purged(Some(last), "log purged")
             .await
             .expect("purged");
-        assert_eq!(store.event_count().await, 5);
+        assert_eq!(store.event_count(), 5);
         store.raft.shutdown().await.expect("shutdown");
         drop(store);
 
@@ -579,7 +583,7 @@ mod restart_tests {
             .await
             .expect("restored");
         assert_eq!(
-            reopened.event_count().await,
+            reopened.event_count(),
             5,
             "I-A1: the purged events come back from the persisted snapshot"
         );

@@ -1,0 +1,17 @@
+diff --git a/crates/kiseki-server/src/replicated_audit.rs b/crates/kiseki-server/src/replicated_audit.rs
+--- a/crates/kiseki-server/src/replicated_audit.rs
++++ b/crates/kiseki-server/src/replicated_audit.rs
+@@ -81,9 +81,10 @@
+     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AuditError>> + Send + 'a>>
+     {
+         Box::pin(async move {
+-            self.forwarder
+-                .commit(&event)
+-                .await
++            Ok::<crate::audit_forward::Appended, crate::audit_forward::ForwardFailure>({
++                let _ = self.forwarder.commit(&event).await; // MUTANT: a failure reads as a commit
++                crate::audit_forward::Appended::Applied
++            })
+                 .map(|_| ())
+                 .map_err(|e| {
+                     tracing::warn!(error = ?e, "audit: an immediate record was not committed");

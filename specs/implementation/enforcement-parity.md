@@ -11470,3 +11470,168 @@ check passed.
   - **Not done here:** 2d (mounting the handler and switching forwarding
     on in the runtime, with D39a's plaintext dev/test `declared_origin` and
     D39b's 3-node BDD), and `add_voter` addresses (S3a review F3).
+- **D29a step 2d, architect design (2026-12-21), recorded before
+  building:** swap the runtime's in-memory `AuditLog` for the replicated
+  audit group and switch forwarding on.
+  - **Lemma:** I-A1 (route (a), immediate-class records committed before
+    their effect), with I-A2 (tenant export) and I-WA8 (one record per
+    occurrence). No kernel moves, so no `make verify-lean` is expected.
+  - **Today, checked:** `runtime.rs:1511` builds one `AuditLog` per node;
+    `audit_for_ui` hands it to the admin readers; nothing builds
+    `OpenRaftAuditStore`, `AuditForwardHandler` or `AuditForwarder`
+    outside tests. `StorageAdminService` is served at `runtime.rs:3936`,
+    on the management listener when `KISEKI_MGMT_ADDR` is set and the
+    data listener otherwise. `admin_forward_peers` (`config.rs:453`)
+    already chooses between those peer lists for node-to-node admin calls.
+  - **Slices:**
+    - **2d-1, adapter:** `ReplicatedAudit` in `kiseki-server`, implementing
+      `AuditOps` over an `OpenRaftAuditStore` and an `AuditForwarder`.
+      - `append_committed` awaits `AuditForwarder::commit`. `Applied` and
+        `Duplicate` are `Ok`; `Unavailable` and `Refused` are
+        `AuditError::Unavailable`, so the caller aborts the effect.
+      - `append`, the non-immediate class, spawns the same commit and logs
+        a failure; it cannot report one.
+      - The reads (`query`, `tip`, `total_events`, `tenant_export`) serve
+        this replica's applied state. `AuditOps` reads are synchronous,
+        and the state sits behind a tokio mutex. The adapter needs
+        synchronous read access without blocking a runtime thread; how
+        is decided while building and recorded then.
+      - A follower's reads may trail the leader. That is acceptable for
+        admin queries; it is not a commit path.
+    - **2d-2, D39a:** `ForwardAuditEventRequest.declared_origin`
+      (string, field 8). The handler honours it only when the call has no
+      client certificate and the profile is `dev` or `test`. Otherwise
+      the origin is the certificate, as now, and a production plaintext
+      forward is refused. A plaintext `ForwardTransport` is used only when
+      the node runs without TLS.
+    - **2d-3, runtime:**
+      - Build the group with `OpenRaftAuditStore::open(node, raft_peers,
+        data_dir, registry)`: the multiplexed listener in multi-node, the
+        stub network single-node.
+      - Mount `AuditForwardHandler` on `StorageAdminGrpc` before the group
+        can elect, so FAILED_PRECONDITION is never the answer of a node
+        that can lead (S3e review F7(c)).
+      - Build the forwarder with origin `ForwardOrigin { raft_id:
+        cfg.node_id, fabric_id }`. The fabric id is the certificate's
+        `ROLE_FABRIC` id, which S3b's self-binding check already ties to
+        `cfg.node_id` in production (F7(a)). On plaintext it is this
+        node's own Raft peer host. Peers come from `admin_forward_peers`.
+      - Replace `audit_store` and `audit_for_ui` with the adapter. Retire
+        the standalone `spawn_rpc_server`.
+    - **2d-4, D39b:** the 3-node forwarding BDD scenario on
+      `ClusterHarness`.
+  - **Preconditions from the S3e review F7, against this design**
+    (corrected after the 2d-1 review, F4): (a) S3b's self-binding, in
+    production with TLS only; (b) S3c's window, but the leader's local
+    path is still unthrottled, owed to 2d-3; (c) mount order, in 2d-3;
+    (d) `audited` never calls `append_committed` twice for one event;
+    (e) accepted.
+  - **Owed analyst question, settled at 2d-3:** D32c documents a `null`
+    origin for a local record, but every record will carry one through
+    the forwarder (S3e review F5).
+- **D29a 2d-1 built (2026-12-21, branch `parity/audit-2d`):**
+  `ReplicatedAudit` (`kiseki-server/src/replicated_audit.rs`), `AuditOps`
+  over the replicated group. It has no production caller until 2d-3.
+  - **Writes:**
+    - `append_committed` awaits `AuditForwarder::commit`. `Applied` and
+      `Duplicate` are `Ok`; any failure is `AuditError::Unavailable`.
+    - `append` spawns the same commit on the runtime captured at
+      construction and logs a failure.
+    - The adapter changes nothing in the event. The group's `append_from`
+      already stamps a zero timestamp (ADR-057 §4) and records the origin
+      from the command, on both paths. A first draft stamped in the
+      adapter too; its mutant survived, so that stamp was removed.
+  - **Reads, the design's open question, decided:** the audit state
+    machine's shared state moved from a tokio mutex to a std mutex.
+    `OpenRaftAuditStore`'s readers (`query`, `tip`, `total_events`,
+    `tenant_export`, `event_count`, `health`) are now synchronous, and the
+    adapter calls them directly.
+    - A std guard cannot be held across an await, so `apply` takes the
+      lock per entry; each entry is still applied whole.
+    - `build_snapshot` copies under the lock, then serializes and persists
+      after releasing it, so a reader never waits on that disk write.
+      `get_current_snapshot` still clones and serializes under the lock,
+      and on restart reads the disk under it.
+    - Poison is fatal (`lock_or_die`). `kiseki_common::locks` names Raft
+      state as a data-path lock. A panic can leave an entry half-applied,
+      since `last_applied_log` is set before `apply_command`. The release
+      profile aborts on panic anyway.
+  - **Tests, failing first:**
+    - `an_immediate_record_is_committed_before_it_resolves`: readable
+      straight after `append_committed`, stamped, the origin in the admin
+      query, none in the tenant export;
+    - `a_background_record_is_committed`;
+    - `without_a_commit_the_immediate_path_fails`: a leaderless group fails
+      within the deadline and commits nothing.
+    - The 77 existing audit and forwarding tests pass with the synchronous
+      readers.
+  - **Mutants, all killed:** `2d1-committed-fails-closed`,
+    `2d1-duplicate-is-committed` (added after review F9),
+    `2d1-background-committed`, `2d1-reads-this-replica` (it empties
+    `tenant_export`; a single node cannot tell a local read from a leader
+    read),
+    `2d1-zero-time-stamped-centrally`. `D29a-origin-snapshot` was
+    regenerated. Two candidates were discarded as equivalent: removing the
+    guard's drop before the responder send, and clearing the event's
+    `origin_node` in the adapter. The second was removed from the code.
+  - **Adversary review of 2d-1: merge with follow-ups.** Nothing in 2d-1
+    breaks a state-machine invariant: apply is atomic per entry,
+    snapshot meta and data agree, and a mid-batch snapshot is legal in
+    openraft. The serious findings concern the 2d design and a
+    pre-existing race.
+    - **F1, pre-existing, escalated:** a snapshot build and an install can
+      regress the persisted snapshot, or tear it through their shared
+      temp file. See
+      `specs/escalations/2026-12-21-snapshot-build-and-install-can-regress-the-persisted-snapshot.md`.
+      It is the next item after 2d-1.
+    - **F2, design, owed to 2d-3:** the admin audit view
+      (`fan_out_audit`, `web/admin_extra.rs`) fetches every peer's audit
+      and dedupes on `(node_id, tenant_id, sequence)`. Once every node
+      serves the same replicated log, each record appears once per node.
+      2d-3 must retire that fan-out, or rekey its dedupe, for the
+      replicated log.
+    - **F3, design, owed to 2d-3 (architect):** `append`, the background
+      class, gives up after the forwarder's 15 s deadline and only logs
+      the failure. D32b says a record is never dropped.
+      - Concrete cases: the startup plaintext-NFS record
+        (`runtime.rs:3223`) is lost if the group takes more than 15 s to
+        elect. `native_audit.rs` records every refused connection, with no
+        local limit, so an outsider can drive a follower into the leader's
+        rate limit; each event then retries for 15 s and is dropped.
+      - 2d-3 must decide how the background class waits without
+        dropping, within one boot (an in-process queue does not
+        contradict the per-boot incarnation), and how it bounds memory.
+    - **F4, design, corrected:** the preconditions line above overstated
+      F7.
+      - (b) S3c fixed only the window. The leader's local path still
+        bypasses the limiter, so its own background appends can push more
+        than `ORIGIN_WINDOW` keys through one retry horizon. A timed-out
+        local attempt that did apply can then land twice (I-WA8). This is
+        owed to 2d-3, together with F3.
+      - (a) holds only in production, with TLS and identical peer lists
+        (S3b review F5). On plaintext, 2d-3's origin is this node's own
+        peer host, and nothing cross-checks it with the leader. D39a's
+        `declared_origin` path in 2d-2 must state that limit.
+    - **F5, fixed:** the test comment claimed a read straight after
+      `append_committed` always sees the record. That holds on the leader
+      only, so the 2d-4 BDD must not read on a follower without waiting.
+    - **F6, recorded:** waiters now block worker threads, where before
+      they parked. Hold times are unchanged: `query` scans a whole shard,
+      `tenant_export` clones and sorts one, and `get_current_snapshot`
+      serializes everything. A large export can delay apply past
+      `append_committed`'s deadline; that fails closed, at a cost to
+      liveness. No critical section contains an await.
+    - **F7, fixed:** the poison comment was false and against the
+      convention. Poison is now fatal (`lock_or_die`).
+    - **F8, recorded:**
+      - Each `append` spawns its own task, so two background records from
+        one caller may commit out of order. `AuditLog` kept call order.
+      - After runtime shutdown a spawned append is dropped without a log.
+      - `new` panics outside a runtime.
+      All of these go to 2d-3 with F3.
+    - **F9, fixed in part:** `append_committed` treating `Duplicate` as a
+      failure survived; `a_duplicate_counts_as_committed` and the mutant
+      `2d1-duplicate-is-committed` now cover it. A `build_snapshot` that
+      reads its meta in a second lock acquisition, a torn snapshot under a
+      concurrent apply, still survives every test. It is owed with F1's
+      concurrency test.
