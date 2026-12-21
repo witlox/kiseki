@@ -12418,3 +12418,13 @@ check passed.
     regenerated with the same mutation and re-run on a rebuilt server, and
     the `@lemma:I-L15` scenario kills it (1 failed). All other patches
     apply.
+  - **Escalated, PR #492 held:** ADR-057 R1 (rev 3) chose route (c) for
+    splits: no copy at the time, and a record before the entry is pruned.
+    The split work above uses route (a). (A) admits either, but under the
+    standing rule the earlier ADR wins unless the owner decides otherwise.
+    - See
+      `specs/escalations/2026-12-21-split-audit-at-request-vs-adr-057-r1.md`.
+    - Recommendation: keep (a) as the interim and amend R1 (rev 4). Route
+      (c)'s GC-time record needs I-A4, which is UNBUILT, so today no split
+      is ever recorded on the ADR's route.
+    - Not a rule-8 stop: work continues on items the ADR covers.
