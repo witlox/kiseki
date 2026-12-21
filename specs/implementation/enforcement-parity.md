@@ -13797,3 +13797,23 @@ I-C2b stays ENFORCED.
   - the `u64::MAX − 1` sentinel collision;
   - split followed by merge serves stale copies (merge is UNBUILT,
     `I-L14`).
+
+**I-N3 → ENFORCED (2026-12-21, item 6).**
+- The drain driver's removal floor (`healthy.len() >= rf`) is now the
+  kernel `voter_removal_keeps_floor`, proven as body_7 of
+  `inplace_node_drain_kernel`.
+- `BridgeNodeDrainKernel.bridge_I_N3` proves `I_N3` from that kernel under
+  `DrainByFloor`, by induction over the trace (`floor_holds`).
+- Mutants `I-N3-floor-kernel-off-by-one` and `I-N3-plan-ignores-floor`
+  were killed. `make` passes, and the Lean build passes with 158
+  declarations and the nanoda replay.
+- Lemma gate on this branch: **12 ENFORCED / 15 WIRED / 18 UNBUILT**. It
+  was cut from `main` without #506; with #506 the count is 12/16/17.
+- The adversary review says it holds with amendments; the amendments are
+  in the row:
+  - the verdict covers the quorum conjunct only;
+  - RF is the constant 3, and the cluster needs at least 3 nodes;
+  - copies are counted as voters;
+  - **owed:** the floor counts a down but non-draining voter as healthy,
+    so the driver can leave fewer than RF live voters. *Architect
+    default:* the membership floor stands, and a liveness term is owed.

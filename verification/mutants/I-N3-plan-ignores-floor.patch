@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/drain_driver.rs b/crates/kiseki-server/src/drain_driver.rs
+--- a/crates/kiseki-server/src/drain_driver.rs
++++ b/crates/kiseki-server/src/drain_driver.rs
+@@ -81,7 +81,7 @@
+     if kiseki_control::node_drain_kernel::voter_removal_keeps_floor(
+         u64::try_from(healthy.len()).unwrap_or(u64::MAX),
+         u64::try_from(rf).unwrap_or(u64::MAX),
+-    ) {
++    ) || !healthy.is_empty() { // MUTANT: the plan removes without the floor
+         return DrainStep::Remove(draining_voters[0]);
+     }
+     view.learners

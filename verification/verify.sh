@@ -284,6 +284,7 @@ THEOREM_MODULES=(
   BridgeKeyEpochDedupKernel
   BridgeCrushPlacementKernel
   BridgeReclaimFenceKernel
+  BridgeNodeDrainKernel
   TheoremAll
 )
 
@@ -430,6 +431,9 @@ REPLAY_DECLS=(
   Kiseki.Theorem.BridgeCrushPlacementKernel.bridge_I_L5
   Kiseki.Theorem.BridgeReclaimFenceKernel.bridge_I_C2b
   Kiseki.Theorem.BridgeReclaimFenceKernel.fence_refuses_under_hold
+  Kiseki.Theorem.BridgeNodeDrainKernel.floor_holds
+  Kiseki.Theorem.BridgeNodeDrainKernel.bridge_I_N3
+  Kiseki.Theorem.BridgeNodeDrainKernel.floor_refuses_below_rf
   Kiseki.Theorem.BridgeLogShardKernel.bridge_I_X3
   Kiseki.Theorem.BridgeLogShardKernel.bridge_I_L3
   Kiseki.Theorem.BridgeLogShardKernel.bridge_I_C2_kernel

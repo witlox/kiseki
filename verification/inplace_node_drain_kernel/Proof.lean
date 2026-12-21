@@ -1018,6 +1018,82 @@ private theorem migration_cap_proof :
   rw [hEq] at hC ⊢
   exact hC.1
 
+/-! ## 7. `voter_removal_keeps_floor` (`body_7`) -/
+
+private noncomputable def treeRemovalFloor : SymPathTree :=
+  match symProgExecTree (entryProgForBody Captured.program 7) [] 16
+      (symProgEntry 7 Captured.body_7 twoU64Args) with
+  | some t => t
+  | none => .ret (.conc .unit) []
+
+private theorem removal_floor_proof :
+    (∀ args : List Val, ValidEntryArgs Captured.body_7 args →
+      WellFormed (entryProgForBody Captured.program 7) { args := args }) ∧
+    Spec.RemovalFloorContract Captured.program := by
+  have hCore : ∀ (args : List Val),
+      ValidEntryArgs Captured.body_7 args →
+      match args with
+      | [.scalar sHealthy, .scalar sRf] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody Captured.program 7
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ ok : Bool,
+          Spec.SatisfiesIN3RemovalFloor sHealthy.bits.toNat sRf.bits.toNat ok ∧
+          Behavior ep q (.returned ⟨.bool ok, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.bool ok, ⟨[]⟩⟩)
+      | _ => False := by
+    intro args hMatch
+    let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hMatch
+    let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
+    have hr2 : r1 = [] := checkArgsMatch_nil_iff.mp hm1
+    let ⟨bA, hv0, hTr0⟩ := checkVal_int_iff.mp hc0
+    let ⟨bB, hv1, hTr1⟩ := checkVal_int_iff.mp hc1
+    have hArgsEq : args = [.scalar ⟨.i64, false, bA⟩, .scalar ⟨.i64, false, bB⟩] := by
+      rw [hr0, hr1, hr2, hv0, hv1]
+    rw [hArgsEq] at hMatch ⊢
+    dsimp only
+    have hM0 : bA.toNat < intWidthModulus .i64 := toNat_lt_modulus_of_trunc hTr0
+    have hM1 : bB.toNat < intWidthModulus .i64 := toNat_lt_modulus_of_trunc hTr1
+    let env : SymEnv := fun i =>
+      match i with
+      | 0 => .scalar ⟨.i64, false, bA⟩
+      | _ => .scalar ⟨.i64, false, bB⟩
+    have hEv0 := symScalar_var_eval env 0 .i64 bA rfl hTr0
+    have hEv1 := symScalar_var_eval env 1 .i64 bB rfl hTr1
+    have hMap : twoU64Args.map (SymVal.eval env) =
+        [.scalar ⟨.i64, false, bA⟩, .scalar ⟨.i64, false, bB⟩] := by
+      dsimp only [twoU64Args, List.map]
+      rw [symVal_var_eval env 0 .i64 bA rfl hTr0,
+          symVal_var_eval env 1 .i64 bB rfl hTr1]
+    have hVE : ValidEntryArgs Captured.body_7 (twoU64Args.map (SymVal.eval env)) := by
+      rw [hMap]; exact hMatch
+    let ok : Bool := decide (bB.toNat ≤ bA.toNat)
+    have hHolds : SymTreeHolds (entryProgForBody Captured.program 7) env
+        (fun v => v = .bool ok) treeRemovalFloor := by
+      dsimp only [treeRemovalFloor, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
+      refine ⟨rfl, ?_⟩
+      dsimp only [SymVal.eval, ok]
+      rw [symBool_cmp_ge_uint hEv0 hEv1 hM0 hM1]
+    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 7)
+      (cuts := []) (fuel := 16) rfl rfl env hVE (t := treeRemovalFloor) rfl hHolds
+    dsimp only at hRes
+    rw [hMap] at hRes
+    have hSat : Spec.SatisfiesIN3RemovalFloor bA.toNat bB.toNat ok :=
+      ⟨fun h => of_decide_eq_true h, fun h => decide_eq_true h⟩
+    exact ⟨hRes.1, hRes.2.2.1, ok, hSat, hRes.2.1, hRes.2.2.2 _ rfl⟩
+  refine ⟨?_, ⟨7, Captured.body_7, rfl, by decide, hCore⟩⟩
+  intro args hV
+  let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
+  let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
+  have hr2 : r1 = [] := checkArgsMatch_nil_iff.mp hm1
+  let ⟨b0, hv0, _⟩ := checkVal_int_iff.mp hc0
+  let ⟨b1, hv1, _⟩ := checkVal_int_iff.mp hc1
+  have hEq : args = [.scalar ⟨.i64, false, b0⟩, .scalar ⟨.i64, false, b1⟩] := by
+    rw [hr0, hr1, hr2, hv0, hv1]
+  have hC := hCore args hV
+  rw [hEq] at hC ⊢
+  exact hC.1
+
 public theorem verify : Expected.claim := by
   have h0 := can_drain_proof
   have h1 := node_transition_proof
@@ -1025,8 +1101,9 @@ public theorem verify : Expected.claim := by
   have h4 := can_evict_proof
   have h5 := promote_learner_proof
   have h6 := migration_cap_proof
+  have h7 := removal_floor_proof
   refine ⟨rfl, rfl, rfl, rfl, rfl, by decide, ?_,
-          ⟨h0.2, h1.2, h23.2.2.1, h23.2.2.2, h4.2, h5.2, h6.2⟩⟩
+          ⟨h0.2, h1.2, h23.2.2.1, h23.2.2.2, h4.2, h5.2, h6.2, h7.2⟩⟩
   intro defId body hFound
   cases defId with
   | zero =>
@@ -1062,6 +1139,11 @@ public theorem verify : Expected.claim := by
               | zero =>
                 have hEq : Captured.body_6 = body := Option.some.inj hFound
                 subst hEq; exact ⟨hFound, by decide, fun args hV _ => h6.1 args hV⟩
-              | succ _ => cases hFound
+              | succ d7 =>
+                cases d7 with
+                | zero =>
+                  have hEq : Captured.body_7 = body := Option.some.inj hFound
+                  subst hEq; exact ⟨hFound, by decide, fun args hV _ => h7.1 args hV⟩
+                | succ _ => cases hFound
 
 end Proof
