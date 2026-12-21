@@ -1,14 +1,14 @@
 diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -1649,7 +1649,9 @@
-                         )
-                     }),
-                 };
--                let response = self.submit_control(cmd, "split").await?;
-+                // MUTANT (I-L15): the split is not proposed to the control-plane log.
-+                let _ = cmd;
-+                let response: Option<crate::cluster_control::ControlResponse> = None;
-                 if let Some(r) = response {
-                     if r != (crate::cluster_control::ControlResponse::SplitRecorded {
-                         new_shard_id: new_shard,
+@@ -1661,7 +1661,9 @@
+                                 )
+                             }),
+                         };
+-                        let response = self.submit_control(cmd, "split").await?;
++                        // MUTANT (I-L15): the split is not proposed to the control-plane log.
++                        let _ = cmd;
++                        let response: Option<crate::cluster_control::ControlResponse> = None;
+                         if let Some(r) = response {
+                             if r != (crate::cluster_control::ControlResponse::SplitRecorded {
+                                 new_shard_id: new_shard,

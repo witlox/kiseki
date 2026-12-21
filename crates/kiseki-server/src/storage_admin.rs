@@ -1527,231 +1527,255 @@ impl StorageAdminService for StorageAdminGrpc {
                     "StorageAdminService.SplitShard: log_store dep not wired",
                 )
             })?;
+            let admin = caller_identity(&req);
             let r = req.into_inner();
             if r.shard_id.is_empty() {
                 return Err(Status::invalid_argument("shard_id is required"));
             }
             let shard = parse_shard_id(&r.shard_id)?;
             let new_shard = ShardId(uuid::Uuid::new_v4());
+            // I-A7 (shard topology changes), route (a), owner decision
+            // 2026-12-21 (R1 rev 4): the request is committed before
+            // `RecordSplit` carries the change, and the outcome after. A split
+            // the audit log cannot record is not attempted.
+            self.audited(
+                &admin,
+                // The new shard is named up front: a failure after
+                // `RecordSplit` commits is recorded as refused, and the trail
+                // must still identify the shard that now exists in topology.
+                format!("SplitShard {} into {}", shard.0, new_shard.0),
+                async {
+                    // ADR-033 §4 path: read source range, submit RecordSplit
+                    // through control-plane consensus so every node's apply
+                    // hook registers the new shard locally, then explicitly
+                    // initialize the new shard's membership, then drive
+                    // source-side rebalancing.
+                    //
+                    // Single-node setups (in-memory / persistent stores) skip
+                    // the control-plane step — there's no cluster to
+                    // coordinate across. The legacy `LogOps::split_shard` is
+                    // self-contained for those.
+                    let source_info = log.shard_health(shard).await.map_err(|e| {
+                        if matches!(e, kiseki_log::error::LogError::ShardNotFound(_)) {
+                            Status::not_found(format!("shard {} not found", r.shard_id))
+                        } else {
+                            Status::internal(format!("split: read source: {e}"))
+                        }
+                    })?;
+                    // I-L6 split point via the full-width `(start + end) / 2`
+                    // (tested in `auto_split.rs`; no Lean or Anneal unit covers it,
+                    // though this comment claimed one until 2026-12-21). The per-byte form this replaces
+                    // (`start[i]/2 + end[i]/2`) drops the carry between bytes, and
+                    // the error compounds as ranges narrow: three successive
+                    // lower-half splits from a default 64-shard topology put the
+                    // midpoint exactly on `range_start`, leaving the source shard
+                    // an empty range while the new shard claims the whole original
+                    // one. Above ~129 shards it can land *below* `range_start`,
+                    // producing an inverted source range and an overlap with the
+                    // preceding shard. Neither case was checked for.
+                    let midpoint = kiseki_log::auto_split::compute_midpoint(
+                        &source_info.range_start,
+                        &source_info.range_end,
+                    )
+                    .ok_or_else(|| {
+                        Status::failed_precondition(
+                            kiseki_log::error::LogError::ShardRangeIndivisible(shard).to_string(),
+                        )
+                    })?;
 
-            // ADR-033 §4 path: read source range, submit RecordSplit
-            // through control-plane consensus so every node's apply
-            // hook registers the new shard locally, then explicitly
-            // initialize the new shard's membership, then drive
-            // source-side rebalancing.
-            //
-            // Single-node setups (in-memory / persistent stores) skip
-            // the control-plane step — there's no cluster to
-            // coordinate across. The legacy `LogOps::split_shard` is
-            // self-contained for those.
-            let source_info = log.shard_health(shard).await.map_err(|e| {
-                if matches!(e, kiseki_log::error::LogError::ShardNotFound(_)) {
-                    Status::not_found(format!("shard {} not found", r.shard_id))
-                } else {
-                    Status::internal(format!("split: read source: {e}"))
-                }
-            })?;
-            // I-L6 split point via the full-width `(start + end) / 2`
-            // (tested in `auto_split.rs`; no Lean or Anneal unit covers it,
-            // though this comment claimed one until 2026-12-21). The per-byte form this replaces
-            // (`start[i]/2 + end[i]/2`) drops the carry between bytes, and
-            // the error compounds as ranges narrow: three successive
-            // lower-half splits from a default 64-shard topology put the
-            // midpoint exactly on `range_start`, leaving the source shard
-            // an empty range while the new shard claims the whole original
-            // one. Above ~129 shards it can land *below* `range_start`,
-            // producing an inverted source range and an overlap with the
-            // preceding shard. Neither case was checked for.
-            let midpoint = kiseki_log::auto_split::compute_midpoint(
-                &source_info.range_start,
-                &source_info.range_end,
-            )
-            .ok_or_else(|| {
-                Status::failed_precondition(
-                    kiseki_log::error::LogError::ShardRangeIndivisible(shard).to_string(),
-                )
-            })?;
-
-            // P3a refusal gate (GH #223, error-taxonomy 41b23b5):
-            // split redistribution replays the source's delta history
-            // from sequence 1; once watermark-advance GC has pruned
-            // the log (gc boundary > 1) that replay would silently
-            // lose every upper-half key whose only deltas are gone.
-            // Refuse FAIL-FAST — before the control-plane RecordSplit
-            // — so a refused split leaves no dangling topology entry
-            // or empty per-shard Raft group behind. The deep gate
-            // inside `redistribute_upper_half` still guards the
-            // replay itself (defense in depth against the boundary
-            // advancing between this check and step 3).
-            // FAILED_PRECONDITION mirrors `kiseki_log::grpc::
-            // to_status` — retrying cannot un-prune history; the
-            // compacted-replay unlock is #223/#220 follow-up.
-            let boundary = log.gc_boundary(shard).await.map_or(0, |b| b.0);
-            if boundary > 1 {
-                return Err(Status::failed_precondition(
-                    kiseki_log::error::LogError::DeltaLogPruned {
-                        shard_id: shard,
-                        gc_boundary: boundary,
+                    // P3a refusal gate (GH #223, error-taxonomy 41b23b5):
+                    // split redistribution replays the source's delta history
+                    // from sequence 1; once watermark-advance GC has pruned
+                    // the log (gc boundary > 1) that replay would silently
+                    // lose every upper-half key whose only deltas are gone.
+                    // Refuse FAIL-FAST — before the control-plane RecordSplit
+                    // — so a refused split leaves no dangling topology entry
+                    // or empty per-shard Raft group behind. The deep gate
+                    // inside `redistribute_upper_half` still guards the
+                    // replay itself (defense in depth against the boundary
+                    // advancing between this check and step 3).
+                    // FAILED_PRECONDITION mirrors `kiseki_log::grpc::
+                    // to_status` — retrying cannot un-prune history; the
+                    // compacted-replay unlock is #223/#220 follow-up.
+                    let boundary = log.gc_boundary(shard).await.map_or(0, |b| b.0);
+                    if boundary > 1 {
+                        return Err(Status::failed_precondition(
+                            kiseki_log::error::LogError::DeltaLogPruned {
+                                shard_id: shard,
+                                gc_boundary: boundary,
+                            }
+                            .to_string(),
+                        ));
                     }
-                    .to_string(),
-                ));
-            }
 
-            if self.cluster_control.is_some() {
-                // 1. Replicate the topology mutation. Apply hook on
-                //    every node registers the new shard's per-shard
-                //    Raft group with its multiplexed listener.
-                // The source's owner, by the same function apply checks
-                // (D41 architect verdict). Splits of namespace-mapped shards
-                // wait on gateway hydration of `RecordSplit` (slice B):
-                // until then the gateway would never learn of the new shard.
-                let owner = match self.cluster_control.as_ref() {
-                    Some(ctrl) => ctrl.state().split_owner(shard).await,
-                    None => crate::cluster_control::state_machine::ShardOwner::Unknown,
-                };
-                let namespace_id = match owner {
-                    crate::cluster_control::state_machine::ShardOwner::Unmapped => String::new(),
-                    crate::cluster_control::state_machine::ShardOwner::Mapped(ns) => {
-                        return Err(Status::failed_precondition(format!(
-                            "SplitShard: shard {} belongs to namespace {ns}; splits of \
+                    if self.cluster_control.is_some() {
+                        // 1. Replicate the topology mutation. Apply hook on
+                        //    every node registers the new shard's per-shard
+                        //    Raft group with its multiplexed listener.
+                        // The source's owner, by the same function apply checks
+                        // (D41 architect verdict). Splits of namespace-mapped shards
+                        // wait on gateway hydration of `RecordSplit` (slice B):
+                        // until then the gateway would never learn of the new shard.
+                        let owner = match self.cluster_control.as_ref() {
+                            Some(ctrl) => ctrl.state().split_owner(shard).await,
+                            None => crate::cluster_control::state_machine::ShardOwner::Unknown,
+                        };
+                        let namespace_id = match owner {
+                            crate::cluster_control::state_machine::ShardOwner::Unmapped => {
+                                String::new()
+                            }
+                            crate::cluster_control::state_machine::ShardOwner::Mapped(ns) => {
+                                return Err(Status::failed_precondition(format!(
+                                    "SplitShard: shard {} belongs to namespace {ns}; splits of \
                              namespace-mapped shards wait on gateway map hydration",
-                            shard.0
-                        )))
-                    }
-                    other => {
-                        return Err(Status::failed_precondition(format!(
+                                    shard.0
+                                )))
+                            }
+                            other => {
+                                return Err(Status::failed_precondition(format!(
                             "SplitShard: shard {} cannot be split: {other:?} in the control plane",
                             shard.0
                         )))
+                            }
+                        };
+                        let cmd = crate::cluster_control::ControlCommand::RecordSplit {
+                            namespace_id,
+                            source_shard_id: shard,
+                            new_shard_id: new_shard,
+                            midpoint,
+                            new_leader: kiseki_common::ids::NodeId(self.self_node_id.max(1)),
+                            // D28g: 3 placed voters starting at the new leader.
+                            new_members: self.raft_store.as_ref().map_or_else(Vec::new, |rs| {
+                                // #342: no new placements on a draining node.
+                                let draining = rs.draining_nodes();
+                                let nodes: Vec<kiseki_common::ids::NodeId> = rs
+                                    .peer_ids()
+                                    .into_iter()
+                                    .filter(|id| !draining.contains(id))
+                                    .map(kiseki_common::ids::NodeId)
+                                    .collect();
+                                kiseki_control::shard_topology::place_members(
+                                    kiseki_common::ids::NodeId(self.self_node_id.max(1)),
+                                    &nodes,
+                                    kiseki_control::shard_topology::SHARD_REPLICATION_FACTOR,
+                                )
+                            }),
+                        };
+                        let response = self.submit_control(cmd, "split").await?;
+                        if let Some(r) = response {
+                            if r != (crate::cluster_control::ControlResponse::SplitRecorded {
+                                new_shard_id: new_shard,
+                            }) {
+                                return Err(Status::internal(format!(
+                                    "SplitShard: the control plane answered {r}"
+                                )));
+                            }
+                        }
+
+                        // 2. Initialize membership on the new shard's Raft
+                        //    group (this node is the new leader). Retry
+                        //    briefly to absorb follower-apply lag — followers
+                        //    apply RecordSplit ~ms after commit, but the
+                        //    initialize() vote sweep can still race.
+                        let raft_store = self.raft_store.as_ref().ok_or_else(|| {
+                            Status::failed_precondition(
+                                "SplitShard: raft_store dep not wired alongside cluster_control",
+                            )
+                        })?;
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(15);
+                        let mut attempt = 0u32;
+                        loop {
+                            match raft_store.initialize_shard_async(new_shard).await {
+                                Ok(()) => break,
+                                Err(e) if std::time::Instant::now() < deadline => {
+                                    attempt += 1;
+                                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                                    tracing::debug!(
+                                        attempt,
+                                        error = %e,
+                                        "SplitShard: initialize_shard retry",
+                                    );
+                                }
+                                Err(e) => {
+                                    return Err(Status::internal(format!(
+                                        "split: initialize new shard: {e}"
+                                    )));
+                                }
+                            }
+                        }
                     }
-                };
-                let cmd = crate::cluster_control::ControlCommand::RecordSplit {
-                    namespace_id,
-                    source_shard_id: shard,
-                    new_shard_id: new_shard,
-                    midpoint,
-                    new_leader: kiseki_common::ids::NodeId(self.self_node_id.max(1)),
-                    // D28g: 3 placed voters starting at the new leader.
-                    new_members: self.raft_store.as_ref().map_or_else(Vec::new, |rs| {
-                        // #342: no new placements on a draining node.
-                        let draining = rs.draining_nodes();
-                        let nodes: Vec<kiseki_common::ids::NodeId> = rs
-                            .peer_ids()
-                            .into_iter()
-                            .filter(|id| !draining.contains(id))
-                            .map(kiseki_common::ids::NodeId)
-                            .collect();
-                        kiseki_control::shard_topology::place_members(
+
+                    // 3. Drive source-side rebalancing through the source's
+                    //    existing per-shard Raft group. Tightens range,
+                    //    redistributes upper-half deltas, resets state.
+                    //    `LogOps::split_shard` short-circuits the create-
+                    //    new-shard step when `has_shard(new_shard)` is true
+                    //    — which it is now, post-RecordSplit.
+                    //
+                    //    Retry on `LeaderUnavailable` / `ForwardToLeader`: the
+                    //    RecordSplit at step 1 + initialize at step 2 ran
+                    //    against the control-plane Raft group; the *source*
+                    //    shard's own per-shard Raft group can be mid-election
+                    //    or mid-handoff at this point. The 15 s budget mirrors
+                    //    `submit_control`.
+                    let split_deadline =
+                        std::time::Instant::now() + std::time::Duration::from_secs(15);
+                    let mut split_attempt = 0u32;
+                    loop {
+                        match log.split_shard(
+                            shard,
+                            new_shard,
                             kiseki_common::ids::NodeId(self.self_node_id.max(1)),
-                            &nodes,
-                            kiseki_control::shard_topology::SHARD_REPLICATION_FACTOR,
-                        )
-                    }),
-                };
-                let response = self.submit_control(cmd, "split").await?;
-                if let Some(r) = response {
-                    if r != (crate::cluster_control::ControlResponse::SplitRecorded {
-                        new_shard_id: new_shard,
-                    }) {
-                        return Err(Status::internal(format!(
-                            "SplitShard: the control plane answered {r}"
-                        )));
-                    }
-                }
-
-                // 2. Initialize membership on the new shard's Raft
-                //    group (this node is the new leader). Retry
-                //    briefly to absorb follower-apply lag — followers
-                //    apply RecordSplit ~ms after commit, but the
-                //    initialize() vote sweep can still race.
-                let raft_store = self.raft_store.as_ref().ok_or_else(|| {
-                    Status::failed_precondition(
-                        "SplitShard: raft_store dep not wired alongside cluster_control",
-                    )
-                })?;
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-                let mut attempt = 0u32;
-                loop {
-                    match raft_store.initialize_shard_async(new_shard).await {
-                        Ok(()) => break,
-                        Err(e) if std::time::Instant::now() < deadline => {
-                            attempt += 1;
-                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                            tracing::debug!(
-                                attempt,
-                                error = %e,
-                                "SplitShard: initialize_shard retry",
-                            );
-                        }
-                        Err(e) => {
-                            return Err(Status::internal(format!(
-                                "split: initialize new shard: {e}"
-                            )));
+                        ) {
+                            Ok(_) => break,
+                            Err(kiseki_log::error::LogError::ShardNotFound(_)) => {
+                                return Err(Status::not_found(format!(
+                                    "shard {} not found",
+                                    r.shard_id
+                                )));
+                            }
+                            // P3a (GH #223): typed refusal — surface as
+                            // FAILED_PRECONDITION (matches `kiseki_log::grpc::
+                            // to_status`), not an opaque INTERNAL. Reached
+                            // only when the boundary advanced between the
+                            // fail-fast gate above and this step.
+                            Err(e @ kiseki_log::error::LogError::DeltaLogPruned { .. }) => {
+                                return Err(Status::failed_precondition(format!("split: {e}")));
+                            }
+                            Err(e)
+                                if matches!(
+                                    e,
+                                    kiseki_log::error::LogError::LeaderUnavailable(_)
+                                        | kiseki_log::error::LogError::ForwardToLeader { .. }
+                                        | kiseki_log::error::LogError::ShardSplitting(_)
+                                ) && std::time::Instant::now() < split_deadline =>
+                            {
+                                split_attempt += 1;
+                                tracing::debug!(
+                                    attempt = split_attempt,
+                                    error = %e,
+                                    "SplitShard: source rebalance retry on transient leader state",
+                                );
+                                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                            }
+                            Err(e) => {
+                                return Err(Status::internal(format!(
+                                    "split: source rebalance: {e}"
+                                )));
+                            }
                         }
                     }
-                }
-            }
 
-            // 3. Drive source-side rebalancing through the source's
-            //    existing per-shard Raft group. Tightens range,
-            //    redistributes upper-half deltas, resets state.
-            //    `LogOps::split_shard` short-circuits the create-
-            //    new-shard step when `has_shard(new_shard)` is true
-            //    — which it is now, post-RecordSplit.
-            //
-            //    Retry on `LeaderUnavailable` / `ForwardToLeader`: the
-            //    RecordSplit at step 1 + initialize at step 2 ran
-            //    against the control-plane Raft group; the *source*
-            //    shard's own per-shard Raft group can be mid-election
-            //    or mid-handoff at this point. The 15 s budget mirrors
-            //    `submit_control`.
-            let split_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-            let mut split_attempt = 0u32;
-            loop {
-                match log.split_shard(
-                    shard,
-                    new_shard,
-                    kiseki_common::ids::NodeId(self.self_node_id.max(1)),
-                ) {
-                    Ok(_) => break,
-                    Err(kiseki_log::error::LogError::ShardNotFound(_)) => {
-                        return Err(Status::not_found(format!("shard {} not found", r.shard_id)));
-                    }
-                    // P3a (GH #223): typed refusal — surface as
-                    // FAILED_PRECONDITION (matches `kiseki_log::grpc::
-                    // to_status`), not an opaque INTERNAL. Reached
-                    // only when the boundary advanced between the
-                    // fail-fast gate above and this step.
-                    Err(e @ kiseki_log::error::LogError::DeltaLogPruned { .. }) => {
-                        return Err(Status::failed_precondition(format!("split: {e}")));
-                    }
-                    Err(e)
-                        if matches!(
-                            e,
-                            kiseki_log::error::LogError::LeaderUnavailable(_)
-                                | kiseki_log::error::LogError::ForwardToLeader { .. }
-                                | kiseki_log::error::LogError::ShardSplitting(_)
-                        ) && std::time::Instant::now() < split_deadline =>
-                    {
-                        split_attempt += 1;
-                        tracing::debug!(
-                            attempt = split_attempt,
-                            error = %e,
-                            "SplitShard: source rebalance retry on transient leader state",
-                        );
-                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                    }
-                    Err(e) => {
-                        return Err(Status::internal(format!("split: source rebalance: {e}")));
-                    }
-                }
-            }
-
-            Ok(Response::new(pb::SplitShardResponse {
-                left_shard_id: shard.0.to_string(),
-                right_shard_id: new_shard.0.to_string(),
-                committed_at_log_index: 0,
-            }))
+                    Ok(Response::new(pb::SplitShardResponse {
+                        left_shard_id: shard.0.to_string(),
+                        right_shard_id: new_shard.0.to_string(),
+                        committed_at_log_index: 0,
+                    }))
+                },
+                |_: &Response<pb::SplitShardResponse>| String::new(),
+            )
+            .await
         })
         .await
     }
@@ -5588,6 +5612,67 @@ mod tests {
             log.shard_health(BOOTSTRAP_SHARD).await.unwrap().range_end,
             before.range_end,
             "the log store is not split"
+        );
+    }
+
+    /// I-A7 (shard topology changes): a split is recorded before the
+    /// topology entry that carries it, then its outcome with both halves,
+    /// attributed to the admin.
+    #[tokio::test]
+    async fn a_split_is_recorded_before_and_after() {
+        use kiseki_audit::store::AuditOps;
+        let (grpc, shard) = fixture_with_log();
+        let audit = Arc::new(kiseki_audit::store::AuditLog::new());
+        let grpc = grpc.with_audit(Arc::clone(&audit) as Arc<dyn AuditOps + Send + Sync>);
+        let mut req = Request::new(pb::SplitShardRequest {
+            shard_id: shard.0.to_string(),
+            pivot_key: String::new(),
+        });
+        req.extensions_mut()
+            .insert(AdminIdentity("CN=ops-alice".into()));
+        let r = grpc.split_shard(req).await.expect("split").into_inner();
+        let trail: Vec<(String, String)> = audit
+            .query(&kiseki_audit::store::AuditQuery {
+                tenant_id: None,
+                from: kiseki_common::ids::SequenceNumber(0),
+                limit: 100,
+                event_type: None,
+            })
+            .into_iter()
+            .map(|e| (e.actor, e.description))
+            .collect();
+        let action = format!("SplitShard {} into {}", shard.0, r.right_shard_id);
+        assert_eq!(
+            trail,
+            vec![
+                ("CN=ops-alice".to_owned(), format!("{action}: requested")),
+                ("CN=ops-alice".to_owned(), format!("{action}: applied")),
+            ]
+        );
+    }
+
+    /// I-A7, route (a): a split the audit log cannot record is not made.
+    #[tokio::test]
+    async fn a_split_the_audit_log_cannot_record_is_not_made() {
+        use kiseki_audit::store::AuditOps;
+        let (grpc, shard) = fixture_with_log();
+        let log = grpc.log_store.clone().expect("log");
+        let before = log.shard_health(shard).await.expect("shard").range_end;
+        let grpc = grpc.with_audit(
+            Arc::new(kiseki_audit::testing::RefusingAudit) as Arc<dyn AuditOps + Send + Sync>
+        );
+        let err = grpc
+            .split_shard(Request::new(pb::SplitShardRequest {
+                shard_id: shard.0.to_string(),
+                pivot_key: String::new(),
+            }))
+            .await
+            .expect_err("refused");
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            log.shard_health(shard).await.expect("shard").range_end,
+            before,
+            "the unrecorded split took effect"
         );
     }
 

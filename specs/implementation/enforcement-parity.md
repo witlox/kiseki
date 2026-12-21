@@ -13089,3 +13089,137 @@ check passed.
     - `rehydrate_gateway_namespaces` ignores registry shards (pre-existing).
     - A namespace reusing shard id 1 makes the root ambiguous; whether a
       production `CreateNamespace` can produce it is unchecked.
+- **I-A7, first class built: shard splits are recorded (2026-12-21,
+  branch `parity/audit-a7-split`).** D29a no longer blocks I-A7, so the
+  A row's lower-volume classes come first.
+  - **Lemma:** I-A7, still UNBUILT: one of its classes is done, and the
+    row needs all of them. No kernel or bridge moved, so
+    `make verify-lean` was not run.
+  - **Why split first:** `SplitShard` is the admin topology RPC with a
+    live effect. Corrected by review: it is not the only path. See
+    `SubmitControlCommand` below.
+    - There is no background split monitor (I-L6 UNBUILT), so no
+      automatic split path exists to record.
+    - `MergeShards` is refused outright, so a merge changes nothing.
+  - **Built:** `split_shard` runs inside the existing `audited` helper,
+    route (a), on the node that runs the split. Forwarding to the source
+    leader works only on plaintext clusters; see the review below.
+    - `SplitShard <shard> into <new>: requested` is committed before `RecordSplit`
+      carries the change, so the record exists before any entry that
+      could be pruned.
+    - The outcome follows, naming the new shard.
+    - A split the audit log cannot record is refused with UNAVAILABLE and
+      is not attempted.
+  - **Tests:** `a_split_is_recorded_before_and_after` and
+    `a_split_the_audit_log_cannot_record_is_not_made` both failed first.
+    - Mutants `I-A7-split-recorded` (the record does not name the shard)
+      and `I-A7-split-route-a` (a refused request ignored) are killed.
+    - A first attempt at the second mutant only failed to compile, and
+      was replaced.
+  - **Still unrecorded for I-A7:**
+    - shard-map updates from `CreateNamespace`;
+    - key lifecycle (rotation, destruction or shred, cache wipe,
+      provider configuration and migration);
+    - policy changes and policy-enforcement denials;
+    - `ReplicationBlocked`, which has no emitter because federation is
+      unbuilt.
+  - **Found while choosing the item, recorded for an architect re-pass
+    (no D-number yet):**
+    - D30c's per-op data-plane audit (I-NG7) is incompatible with D32b.
+      D32b caps a node's audit commits at 1000/s, burst 2000, and never
+      drops a record.
+    - The gateway has measured 27 291 NFS GETs/s on one node, so per-op
+      records would queue without bound behind the limiter. That is the
+      D40 backlog question at data-plane scale.
+    - D30c also predates the replicated sink, which made the 2026-12-19
+      memory argument moot but added the rate limit.
+    - I-NG7 cannot be built against D30c as written.
+  - **I-L15's mutant regenerated:** wrapping the split body re-indented
+    `submit_control(cmd, "split")`, so `I-L15.patch` stopped applying.
+    `lemma-obligations` failed on it, as it should. The patch was
+    regenerated with the same mutation and re-run on a rebuilt server, and
+    the `@lemma:I-L15` scenario kills it (1 failed). All other patches
+    apply.
+  - **Escalated, PR #492 held:** ADR-057 R1 (rev 3) chose route (c) for
+    splits: no copy at the time, and a record before the entry is pruned.
+    The split work above uses route (a). (A) admits either, but under the
+    standing rule the earlier ADR wins unless the owner decides otherwise.
+    - See
+      `specs/escalations/2026-12-21-split-audit-at-request-vs-adr-057-r1.md`.
+    - Recommendation: keep (a) as the interim and amend R1 (rev 4). Route
+      (c)'s GC-time record needs I-A4, which is UNBUILT, so today no split
+      is ever recorded on the ADR's route.
+    - Not a rule-8 stop: work continues on items the ADR covers.
+  - **Adversary review of the split slice (2026-12-21):** verdict was
+    "no escalation", with medium findings for the architect.
+    - **Confirmed by the review:**
+      - Forwarding records once, on the executing node.
+      - Early returns inside the audited block are recorded as refused.
+      - No auto-split runs in production.
+      - `MergeShards` is refused before any change.
+      - Both tests pass, both mutants are killed, all 297 patches apply,
+        and the lemma gate is unchanged.
+    - **Fixed (item 9):** the records now name the new shard,
+      `SplitShard <src> into <new>: requested|applied|refused`.
+      - Reason: a failure after `RecordSplit` commits (initialize, or the
+        rebalance) is recorded as refused although the map changed. The
+        trail must name the shard that now exists.
+      - `I-A7-split-recorded` was regenerated: the record omits the new
+        shard. Killed.
+    - **Recorded for the architect, not fixed:**
+      - **Item 3: `SubmitControlCommand` is an unaudited topology path.**
+        It commits any `ControlCommand` gated only by
+        `admit_fabric_caller`, which is open without TLS. So a node
+        certificate can commit `RecordMerge`, bypassing the `MergeShards`
+        refusal. The same holds for `CreateNamespace` from the data-path
+        first touch (`runtime.rs:718`) and `POST
+        /admin/topology/namespaces`. The I-A7 row now says so.
+      - **Item 2, pre-existing:** split forwarding calls the leader's
+        `SplitShard` with the node's fabric certificate. Under mTLS
+        `authorize` admits fabric certificates only for
+        `SubmitControlCommand` and `ForwardAuditEvent`, so a forwarded
+        split is refused. Reasoned from code, not run. Nothing carries the
+        admin's identity across the forward. The HTTP split route dials
+        plaintext gRPC with no client certificate.
+      - **Item 8:** a client timeout (forward 20 s, web 30 s) can cancel
+        the inline handler after `RecordSplit` commits. The handler can
+        run up to about 45 s. That leaves a request with no outcome. A
+        retry draws a fresh UUID and commits a second `RecordSplit`: an
+        empty `[mid, mid)` shard. Reasoned, not run.
+      - **Item 18:** the "before `RecordSplit`" ordering is untested.
+        The fixture wires no `cluster_control`, so a mutant moving
+        `submit_control` out of the audited block would survive. No
+        `@lemma:I-A7` scenario exists.
+    - **Q3, my D30c/D32b note was overstated:**
+      - "Would queue without bound" is wrong for D30c as written. Its
+        channel is bounded and its sender awaits, so it would cap the data
+        plane near 1000 ops/s per node instead.
+      - Unbounded queueing happens only through `ReplicatedAudit::append`.
+      - D32b counts forwards, not records. D30c's δ_A/2 flush could
+        batch, one forward per flush.
+      - The tension is real only for per-record forwarding, and D32b's
+        numbers are unmeasured defaults.
+      - The architect re-pass stays owed, now framed as "batch per flush,
+        or raise the cap".
+- **Owner decision, 2026-12-21: R1 rev 4 = route (a) for every topology
+  change.** The owner asked whether this adds too much administration. The
+  answer given: no operator work, because the records are automatic, as for
+  retention holds. Each change adds two audit records, which is negligible
+  against D32b's 1000/s: topology changes are operator-initiated, and
+  auto-split has no production caller. It adds one audit write of latency
+  to an admin call that already waits on consensus. Consequences:
+  - #492 is unheld and rebased on #499. The split body is re-wrapped in
+    `audited(...)` on main's slice A code.
+  - `CreateNamespace` is owed the same wrapper (next item).
+  - `RecordMerge` needs it before `MERGE_COPY_AND_RETIRE_WIRED` is set.
+  - With route (a) at request, I-A4 is not needed for topology history.
+  - Escalation `2026-12-21-split-audit-at-request-vs-adr-057-r1.md` is
+    resolved.
+  - Rebase checks: `make` rc=0, lemma gate unchanged (9 ENFORCED, 17
+    WIRED, 19 UNBUILT); split BDD 20/20. `I-A7-split-recorded` and
+    `I-A7-split-route-a` were regenerated: killed. `I-L15` was
+    regenerated: the `@lemma:I-L15` scenario still kills it.
+    `D41a-mapped-split-allowed` is deleted as **equivalent** since the F5
+    fix: apply refuses the mapped split even when the handler admits it,
+    so the handler's refusal only saves a consensus round and an audit
+    record.
