@@ -134,3 +134,28 @@ pub const fn migration_within_concurrency_cap(in_flight_after: u32, num_nodes: u
         (in_flight_after as u64) * 10 <= (num_nodes as u64)
     }
 }
+
+/// Whether a draining voter may be removed from a shard whose voters
+/// other than the draining ones number `healthy_voters` (`I-N3`): only
+/// while at least the replication factor `rf` of them remain, so the
+/// shard never drops below RF voters at any step of a drain. The count is
+/// by membership: a voter that is down but not draining counts.
+#[must_use]
+pub const fn voter_removal_keeps_floor(healthy_voters: u64, rf: u64) -> bool {
+    healthy_voters >= rf
+}
+
+#[cfg(test)]
+mod voter_removal_floor_tests {
+    use super::voter_removal_keeps_floor;
+
+    /// I-N3: removal only while RF healthy voters remain.
+    #[test]
+    fn removal_needs_rf_healthy_voters() {
+        assert!(voter_removal_keeps_floor(3, 3));
+        assert!(voter_removal_keeps_floor(4, 3));
+        assert!(!voter_removal_keeps_floor(2, 3));
+        assert!(!voter_removal_keeps_floor(0, 1));
+        assert!(voter_removal_keeps_floor(u64::MAX, u64::MAX));
+    }
+}

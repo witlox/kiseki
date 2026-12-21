@@ -13881,6 +13881,25 @@ I-WA8 build runs before merge.
 - Mutants: 6 new killed, `I-WA8.patch` regenerated, and every I-WA8 patch
   applies.
 
+**I-N3 → ENFORCED (2026-12-21, item 6).**
+- The drain driver's removal floor (`healthy.len() >= rf`) is now the
+  kernel `voter_removal_keeps_floor`, proven as body_7 of
+  `inplace_node_drain_kernel`.
+- `BridgeNodeDrainKernel.bridge_I_N3` proves `I_N3` from that kernel under
+  `DrainByFloor`, by induction over the trace (`floor_holds`).
+- Mutants `I-N3-floor-kernel-off-by-one` and `I-N3-plan-ignores-floor`
+  were killed. `make` passes, and the Lean build passes with 158
+  declarations and the nanoda replay.
+- Lemma gate after merging `main` (which has #506):
+  **12 ENFORCED / 16 WIRED / 17 UNBUILT**, re-run by `lemma-obligations`.
+- The adversary review says it holds with amendments; the amendments are
+  in the row:
+  - the verdict covers the quorum conjunct only;
+  - RF is the constant 3, and the cluster needs at least 3 nodes;
+  - copies are counted as voters;
+  - **owed:** the floor counts a down but non-draining voter as healthy,
+    so the driver can leave fewer than RF live voters. *Architect
+    default:* the membership floor stands, and a liveness term is owed.
 **I-L2 deferred; I-A7 `CreateNamespace` recorded (2026-12-21).**
 - **I-L2** is deferred, as an *architect decision*:
   - The supervisor's prune passes exactly the state machine's
@@ -13910,7 +13929,8 @@ I-WA8 build runs before merge.
   - Four mutants killed. The `@lemma:I-A7` scenario passes.
   - The verdict stays UNBUILT, because key lifecycle, other policy and
     `ReplicationBlocked` are still unrecorded.
-  - **The counter did not move: 12/16/17** with #507 merged.
+  - **The counter did not move:** 12/16/17 after merging `main`
+    (#507 merged), re-run by `lemma-obligations`.
 - Process trap found: `make -n test-slow`'s BDD line does not rebuild
   `kiseki-server`. A scenario run after a server edit needs `cargo build
   -p kiseki-server` first. The first run here failed against a stale
