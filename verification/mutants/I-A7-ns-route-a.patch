@@ -1,0 +1,17 @@
+diff --git a/crates/kiseki-server/src/control_audit.rs b/crates/kiseki-server/src/control_audit.rs
+--- a/crates/kiseki-server/src/control_audit.rs
++++ b/crates/kiseki-server/src/control_audit.rs
+@@ -160,10 +160,10 @@
+     if !leads {
+         return Err(std::io::Error::other(NOT_LEADER));
+     }
++    // MUTANT: the change is proposed before the record is committed
++    let done = submit().await;
+     kiseki_control::control_audit::audited(recorder, actor, action, async {
+-        submit()
+-            .await
+-            .map_err(|e| tonic::Status::internal(e.to_string()))
++        done.map_err(|e| tonic::Status::internal(e.to_string()))
+     })
+     .await
+     .map_err(|s| std::io::Error::other(s.message().to_owned()))

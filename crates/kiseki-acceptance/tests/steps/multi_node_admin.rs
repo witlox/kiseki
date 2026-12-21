@@ -1191,7 +1191,140 @@ async fn when_admin_create_sharded_ns(w: &mut KisekiWorld, shards: u32) {
     w.cluster
         .name_index_state
         .insert("ns99_shard_ids".into(), shard_ids.join(","));
+    w.cluster
+        .name_index_state
+        .insert("ns99_namespace_id".into(), namespace_id);
+    w.cluster
+        .name_index_state
+        .insert("ns99_tenant_id".into(), tenant_id);
     w.last_error = None;
+}
+
+/// I-A7: S3 `CreateBucket` of a fresh bucket, which provisions its
+/// namespace through the gateway's first touch. Sent to the node that
+/// accepted the admin namespace create, the control-plane leader: on a
+/// follower the provisioner refuses and the gateway falls back to a local
+/// single-shard namespace, which proposes no `CreateNamespace`.
+#[when("a client creates a new S3 bucket on the control-plane leader")]
+async fn when_create_new_bucket_on_leader(w: &mut KisekiWorld) {
+    let bucket = format!("ia7-{}", uuid::Uuid::new_v4().simple());
+    let leader_port: u16 = w
+        .cluster
+        .name_index_state
+        .get("ns99_leader_port")
+        .and_then(|p| p.parse().ok())
+        .expect("the admin namespace step recorded the leader's port");
+    let (base, http) = {
+        let g = cluster(w);
+        let n = g
+            .nodes()
+            .find(|n| n.ports.metrics == leader_port)
+            .expect("one node has the leader's port");
+        (n.s3_base.clone(), n.http.clone())
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let last = match http.put(format!("{base}/{bucket}")).send().await {
+            Ok(r) if r.status().is_success() => break,
+            Ok(r) => format!("HTTP {}", r.status()),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            std::time::Instant::now() < deadline,
+            "CreateBucket {bucket} not accepted within 60s (last: {last})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    w.cluster
+        .name_index_state
+        .insert("ia7_bucket".into(), bucket);
+}
+
+/// I-A7: each namespace's `CreateNamespace` has a `requested` and an
+/// `applied` record in its owner's trail on every node's replica of the
+/// audit log.
+#[then(
+    "every node's audit log records both namespace creations, requested and applied, in each owner's trail"
+)]
+async fn then_namespace_creations_audited(w: &mut KisekiWorld) {
+    let get = |k: &str| {
+        w.cluster
+            .name_index_state
+            .get(k)
+            .cloned()
+            .unwrap_or_else(|| panic!("{k} was not recorded by an earlier step"))
+    };
+    let bucket = get("ia7_bucket");
+    // The gateway's bucket-to-namespace map (`s3_server::namespace_from_bucket`),
+    // and the S3 fallback tenant, the bootstrap org (`runtime.rs` `bootstrap_tenant`).
+    let bucket_ns = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, bucket.as_bytes()).to_string();
+    let owners = [
+        (get("ns99_namespace_id"), get("ns99_tenant_id")),
+        (bucket_ns, uuid::Uuid::from_u128(1).to_string()),
+    ];
+    let has = |events: &[serde_json::Value], ns: &str, phase: &str| {
+        events.iter().any(|e| {
+            e.get("description")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|d| {
+                    d.starts_with(&format!("CreateNamespace {ns} "))
+                        && d.ends_with(&format!(": {phase}"))
+                })
+        })
+    };
+    let g = cluster(w);
+    for node in g.nodes() {
+        for (ns, tenant) in &owners {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let events = loop {
+                let events = tenant_audit_events_on_node(node, tenant).await;
+                let done = has(&events, ns, "requested") && has(&events, ns, "applied");
+                if done || std::time::Instant::now() >= deadline {
+                    break events;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            };
+            for phase in ["requested", "applied"] {
+                assert!(
+                    has(&events, ns, phase),
+                    "node-{}'s trail for tenant {tenant} lacks CreateNamespace {ns} {phase} (I-A7); \
+                     CreateNamespace records: {:?}",
+                    node.node_id,
+                    events
+                        .iter()
+                        .filter_map(|e| e.get("description").and_then(serde_json::Value::as_str))
+                        .filter(|d| d.starts_with("CreateNamespace"))
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+}
+
+/// One node's own replica of `tenant`'s audit trail (no fan-out).
+async fn tenant_audit_events_on_node(
+    node: &crate::steps::cluster_harness::NodeHandle,
+    tenant: &str,
+) -> Vec<serde_json::Value> {
+    let url = node.admin_url(&format!(
+        "admin/audit/query?tenant={tenant}&local_only=true&limit=500"
+    ));
+    let resp = node
+        .http
+        .get(&url)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("GET {url}: {e}"));
+    let status = resp.status();
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .unwrap_or_else(|e| panic!("tenant audit query ({status}) was not JSON: {e}"));
+    assert!(status.is_success(), "GET {url}: {status} {json}");
+    json.get("events")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default()
 }
 
 #[then(

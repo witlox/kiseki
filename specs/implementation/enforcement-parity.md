@@ -13880,3 +13880,38 @@ I-WA8 build runs before merge.
 - The other Lows are stated in the row.
 - Mutants: 6 new killed, `I-WA8.patch` regenerated, and every I-WA8 patch
   applies.
+
+**I-L2 deferred; I-A7 `CreateNamespace` recorded (2026-12-21).**
+- **I-L2** is deferred, as an *architect decision*:
+  - The supervisor's prune passes exactly the state machine's
+    `recent_incorporated` snapshot to `remove_seqs`. A kernel at that point
+    would decide only "this seq is in the incorporated set": an identity
+    predicate, which is a wrapper, not enforcement.
+  - A useful kernel needs `recent_incorporated` to carry each entry's log
+    index, so that it can check the index against the local applied
+    index. That refactor is owed.
+  - The verdict stays WIRED, from the scenario and its mutant.
+- **I-A7: `CreateNamespace` is recorded by route (a)** (R1 rev 4).
+  - One helper, `control_audit::topology_change_audited`, is used by both
+    production proposers: the admin topology route and the gateway's
+    first-touch provisioner.
+  - The record goes to the owning tenant's trail. A first cut made it
+    system-scoped, like a split, and the adversary review showed that
+    breaks `A_export`; it was fixed before merge.
+  - *Architect default:* a non-leader refuses before recording, since
+    nothing is attempted.
+  - **Owed from the review:**
+    - the state machine must say whether it created the namespace, so a
+      race loser's record stops claiming `applied`;
+    - split records are tenantless, the same `A_export` gap;
+    - the architect must decide whether `ControlService::create_namespace`
+      and `/admin` `api_create_namespace` are topology changes;
+    - the first-touch fallback is unrecorded; this is stated in the row.
+  - Four mutants killed. The `@lemma:I-A7` scenario passes.
+  - The verdict stays UNBUILT, because key lifecycle, other policy and
+    `ReplicationBlocked` are still unrecorded.
+  - **The counter did not move: 12/16/17** with #507 merged.
+- Process trap found: `make -n test-slow`'s BDD line does not rebuild
+  `kiseki-server`. A scenario run after a server edit needs `cargo build
+  -p kiseki-server` first. The first run here failed against a stale
+  binary.

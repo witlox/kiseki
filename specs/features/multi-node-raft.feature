@@ -609,6 +609,18 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     Then both forwarded hold commands were acknowledged
     And every node's audit log records retention hold "mtls-fwd-1" placed and released as policy changes
 
+  # I-A7 (topology changes, route (a), owner decision R1 rev 4): a namespace
+  # creation is recorded, requested and applied, in its owner's audit trail,
+  # whether the cluster admin creates it or a gateway's first touch of a new
+  # bucket does. That `requested` commits before the command is proposed is
+  # shown by `control_audit::topology_audit_tests`, not by this scenario.
+  @integration @multi-node @cross-node @lemma:I-A7
+  Scenario: A namespace creation is recorded in its tenant's audit trail
+    Given a 3-node kiseki cluster with cross-tenant audit reads enabled
+    When the admin creates a 1-shard namespace via admin HTTP
+    And a client creates a new S3 bucket on the control-plane leader
+    Then every node's audit log records both namespace creations, requested and applied, in each owner's trail
+
   # D38b S1 (review F1): with KISEKI_MGMT_ADDR on every node, the forward
   # goes to the leader's management listener (KISEKI_MGMT_PEERS). Dialling
   # the leader's data port, as before, reaches a listener that no longer

@@ -30,6 +30,18 @@ pub enum ControlAuditAction {
         /// unknown (no such hold here, or a lagging follower).
         scope: Option<crate::retention::DurableHoldScope>,
     },
+    /// `CreateNamespace` (a topology change; owner decision R1 rev 4).
+    CreateNamespace {
+        /// The namespace being created.
+        namespace_id: String,
+        /// The tenant that owns it.
+        tenant: kiseki_common::ids::OrgId,
+        /// How many shards it is created with.
+        shards: usize,
+        /// Who proposed it: the admin topology route, or a gateway's
+        /// first touch of a new namespace.
+        via: &'static str,
+    },
 }
 
 /// Which record of an action this is.
@@ -63,7 +75,7 @@ pub trait ControlAuditRecorder: Send + Sync {
 /// Run `effect` under audit: `Requested` first (refused with `UNAVAILABLE`
 /// if it cannot commit), then the outcome. An outcome that fails to commit
 /// is logged: the effect has happened, and the trail shows the request.
-pub(crate) async fn audited<T, Fut>(
+pub async fn audited<T, Fut>(
     recorder: &dyn ControlAuditRecorder,
     actor: &str,
     action: ControlAuditAction,

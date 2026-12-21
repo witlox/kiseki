@@ -680,6 +680,9 @@ fn parse_node_metadata_soft_limit_from_metrics(text: &str) -> Option<u64> {
 /// which returns the existing shard count.
 struct ControlPlaneProvisioner {
     ctrl_store: Arc<crate::cluster_control::OpenRaftControlStore>,
+    /// I-A7: records each first-touch `CreateNamespace` by route (a).
+    audit: Arc<crate::control_audit::ControlAuditLog>,
+    node_id: u64,
     raft_store: Arc<kiseki_log::RaftShardStore>,
     active_nodes: Vec<kiseki_common::ids::NodeId>,
     raft_runtime: tokio::runtime::Handle,
@@ -731,6 +734,14 @@ impl kiseki_gateway::mem_gateway::NamespaceProvisioner for ControlPlaneProvision
         // pipeline parks on the host runtime's reactor.
         let ctrl = Arc::clone(&self.ctrl_store);
         let store = Arc::clone(&self.raft_store);
+        let audit = Arc::clone(&self.audit);
+        let node_id = self.node_id;
+        let action = kiseki_control::control_audit::ControlAuditAction::CreateNamespace {
+            namespace_id: namespace_id.0.to_string(),
+            tenant: tenant_id,
+            shards: shard_ids.len(),
+            via: "gateway first touch",
+        };
         // submit_and_wait_for_voters waits for all voters to receive
         // the CreateNamespace log entry — the apply hook will have
         // fired (or will fire imminently) on every node. After that
@@ -764,9 +775,17 @@ impl kiseki_gateway::mem_gateway::NamespaceProvisioner for ControlPlaneProvision
         let res = self
             .raft_runtime
             .spawn(async move {
-                let resp = ctrl
-                    .submit_and_wait_for_voters(cmd, std::time::Duration::from_secs(10))
-                    .await;
+                // I-A7, route (a) (R1 rev 4): recorded before it is
+                // proposed; a follower refuses unrecorded, as Raft would.
+                let leads = ctrl.raft().current_leader().await == Some(node_id);
+                let resp = crate::control_audit::topology_change_audited(
+                    Some(&*audit as &dyn kiseki_control::control_audit::ControlAuditRecorder),
+                    leads,
+                    "gateway",
+                    action,
+                    || ctrl.submit_and_wait_for_voters(cmd, std::time::Duration::from_secs(10)),
+                )
+                .await;
                 // GH #101: the per-shard Raft membership is initialized by
                 // each shard's assigned `leader_node` via the control-plane
                 // apply hook (`ShardStoreApplyHook::on_create_namespace`),
@@ -3276,6 +3295,11 @@ pub async fn run_main(
         };
         let provisioner = Arc::new(ControlPlaneProvisioner {
             ctrl_store: Arc::clone(ctrl_store),
+            audit: Arc::new(crate::control_audit::ControlAuditLog::new(
+                Arc::clone(&audit_for_ui),
+                cfg.node_id,
+            )),
+            node_id: cfg.node_id,
             raft_store: Arc::clone(raft_store),
             active_nodes,
             raft_runtime: raft_store.raft_runtime_handle(),

@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-server/src/web/admin_extra.rs b/crates/kiseki-server/src/web/admin_extra.rs
+--- a/crates/kiseki-server/src/web/admin_extra.rs
++++ b/crates/kiseki-server/src/web/admin_extra.rs
+@@ -632,9 +632,7 @@
+         via: "admin topology route",
+     };
+     let submitted = crate::control_audit::topology_change_audited(
+-        recorder
+-            .as_ref()
+-            .map(|r| r as &dyn kiseki_control::control_audit::ControlAuditRecorder),
++        None, // MUTANT: the admin route proposes unrecorded
+         leads,
+         "cluster-admin",
+         action,
