@@ -1,14 +1,13 @@
-diff --git a/crates/kiseki-audit/src/store.rs b/crates/kiseki-audit/src/store.rs
-index a55529ba..5849d786 100644
---- a/crates/kiseki-audit/src/store.rs
-+++ b/crates/kiseki-audit/src/store.rs
-@@ -142,7 +142,8 @@ impl AuditOps for AuditLog {
-             tip: SequenceNumber(0),
-         });
+diff --git a/crates/kiseki-audit/src/raft/state_machine.rs b/crates/kiseki-audit/src/raft/state_machine.rs
+--- a/crates/kiseki-audit/src/raft/state_machine.rs
++++ b/crates/kiseki-audit/src/raft/state_machine.rs
+@@ -245,7 +245,8 @@
  
+         // I-A1: the verified kernel, as `AuditLog::append` uses. This is the
+         // server's path since 2d-3c.
 -        let next_seq = SequenceNumber(crate::audit_policy_kernel::next_audit_sequence(shard.tip.0));
 +        // MUTANT (I-A1): the kernel is bypassed; the sequence stops advancing after 1 (duplicates).
 +        let next_seq = SequenceNumber(shard.tip.0.max(1));
-         event.sequence = next_seq;
-         shard.tip = next_seq;
-         shard.events.push(event);
+         let log_index = self
+             .last_applied_log
+             .as_ref()

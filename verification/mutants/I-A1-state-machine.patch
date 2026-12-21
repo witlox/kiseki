@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-audit/src/raft/state_machine.rs b/crates/kiseki-audit/src/raft/state_machine.rs
+--- a/crates/kiseki-audit/src/raft/state_machine.rs
++++ b/crates/kiseki-audit/src/raft/state_machine.rs
+@@ -245,7 +245,7 @@
+ 
+         // I-A1: the verified kernel, as `AuditLog::append` uses. This is the
+         // server's path since 2d-3c.
+-        let next_seq = SequenceNumber(crate::audit_policy_kernel::next_audit_sequence(shard.tip.0));
++        let next_seq = SequenceNumber(shard.tip.0 + 1); // MUTANT (I-A1): the kernel bypassed
+         let log_index = self
+             .last_applied_log
+             .as_ref()
