@@ -1,0 +1,11 @@
+diff --git a/crates/kiseki-log/src/store.rs b/crates/kiseki-log/src/store.rs
+--- a/crates/kiseki-log/src/store.rs
++++ b/crates/kiseki-log/src/store.rs
+@@ -293,6 +293,7 @@
+             .filter(|d| d.header.hashed_key >= midpoint)
+             .cloned()
+             .collect();
++        shard.deltas.retain(|d| d.header.hashed_key < midpoint); // MUTANT: the split drains the source
+ 
+         let tenant_id = shard.info.tenant_id;
+         let config = shard.info.config.clone();

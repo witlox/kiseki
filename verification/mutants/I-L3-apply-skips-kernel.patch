@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
+--- a/crates/kiseki-log/src/raft/state_machine.rs
++++ b/crates/kiseki-log/src/raft/state_machine.rs
+@@ -774,7 +774,7 @@
+         inline_batch: &mut Vec<([u8; 32], &'a [u8])>,
+     ) -> u64 {
+         // I-L3: the proven next sequence; an apply only appends above the tip.
+-        self.tip = crate::shard_kernel::next_delta_sequence(self.tip);
++        self.tip = crate::shard_kernel::next_delta_sequence(self.tip).saturating_sub(1); // MUTANT: the apply overwrites at the tip
+         self.delta_count += 1;
+         let next_seq = SequenceNumber(self.tip);
+ 

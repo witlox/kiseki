@@ -13616,6 +13616,42 @@ paragraph above. The owner may still reverse either.
   - The honest ENFORCED ceiling from today's WIRED rows is therefore 14
     of 45, before UNBUILT rows are built.
 
+#### I-L3 → ENFORCED: the apply's sequence step is proven (2026-12-21, item 4 of the combined order)
+
+Lemma I-L3. Unit `inplace_log_shard_kernel`, now 9/9 bodies, with the new
+`next_delta_sequence`. Bridge `BridgeLogShardKernel.bridge_I_L3`. This
+follows the I-A1 pattern, as the triage planned.
+- `append_delta_inner` sets the tip by `next_delta_sequence(tip)` (`tip + 1`,
+  saturating at `u64::MAX`) and appends one delta there. Before this it was
+  an open-coded `+= 1`.
+- The bridge proves `I_L3` through a sequence-keyed `DeltaStore`. Each step
+  either leaves a shard's logical log alone or applies one delta at the
+  kernel's next sequence, below the maximum.
+
+Named hypotheses, recorded in the row:
+- nothing else writes the delta vector;
+- the tip stays below `u64::MAX`;
+- the model's log is the logical log `1..tip`, so GC's physical prefix drop
+  is outside the map (`I_L4` governs it).
+
+Test: `each_apply_appends_above_the_tip_and_keeps_the_committed_prefix`.
+Like the I-A1 pattern, it binds existing behaviour, so it was not red
+first. The two mutants show that it bites.
+
+Checks:
+- Mutants killed: `I-L3-next-seq-repeats-tip` and `I-L3-apply-skips-kernel`.
+- `make` rc=0.
+- `make verify-lean` rc=0: 25/25 units, 155 declarations audited, replay
+  passed, kernel coverage 138/157.
+
+**Counter: 11 ENFORCED, 16 WIRED, 18 UNBUILT.** This branch is stacked on
+#504.
+
+**Owed (CI):** two required jobs hit GitHub's 15-minute limit today with
+no test failing: Clippy on #502 and BDD @smoke on #504. Each was rerun. If
+it recurs, raise the job's `timeout-minutes` or split the job.
+
+Next: I-WA8 → WIRED.
 #### I-C2b adversary review: the hold-ack window closed (2026-12-21)
 
 The review covered I-C2b and I-L3. Its I-C2b verdict was "ENFORCED with
@@ -13662,6 +13698,50 @@ Checks:
 
 I-C2b stays ENFORCED.
 
+#### I-L3 adversary review: the single-node path brought under the kernel (2026-12-21)
+
+The review's I-L3 verdict was "ENFORCED with amendments". H2 was a real
+violation on a production path, so it was fixed.
+
+**H2.** A node with no Raft peers runs `PersistentShardStore` over
+`MemShardStore` in production. That store's apply open-coded `tip + 1`.
+Worse, its split **drained** the upper half out of the source, which
+removed committed deltas from the source shard's log. The admin
+`SplitShard` RPC reaches it.
+- The apply now calls `next_delta_sequence`.
+- The split now copies the upper half, as the Raft path's
+  `redistribute_upper_half` already did.
+- `shard_split_redistributes_deltas` had asserted the drain (source plus
+  new equals the original count). It now asserts the copy: source 6, new 3.
+- Test `a_split_keeps_the_source_shards_committed_log`, red first.
+- Mutants `I-L3-single-node-append-at-tip` and `I-L3-split-drains-source`
+  are killed.
+- The merge moves no deltas, so copying creates no duplicate on merge.
+
+**M2, stated as hypotheses rather than fixed.**
+- Snapshot install replaces tip and deltas. Raft's log matching (`I-L2`)
+  makes the installed log extend the committed one.
+- `OpenRaftLogStore::compact_shard` keeps one delta per key, which would
+  break `I_L3`. It has no production caller: both `LogOps` forwards in
+  `kiseki-server` are `#[cfg(test)]`.
+- The row's earlier "nothing else writes the vector" was wrong, and is
+  withdrawn.
+
+**M3:** the row now says the mutants die through the sequence-keyed
+store, not through the test's prefix half.
+
+**L1:** stale citations replaced.
+
+**L3:** `REPLAY_DECLS` holds 62 bridge and 12 theorem declarations, not
+63 and 11. The protocol bridges number 42, not 43. Corrected in
+CLAUDE.md, INDEX.md and README.md. `formal-verification.md`'s opening
+line still said 24 units and 162 functions; it now says 25 and 165.
+
+Checks:
+- `make` rc=0.
+- BDD scenarios matching "split": 14/14 pass.
+- No kernel or Lean changed, so `verify-lean` was not re-run.
+- Gate: **11 ENFORCED, 16 WIRED, 18 UNBUILT**, unchanged by the fixes.
 #### I-C2b fix re-review: a deadlock and a restart window closed (2026-12-21)
 
 A fresh adversary review of the hold-ack fix found that it did not hold
@@ -13704,3 +13784,16 @@ Checks:
 - BDD `@lemma:I-C2b` scenario: 1/1 passed.
 
 I-C2b stays ENFORCED.
+
+**I-L3 re-review (2026-12-21): the code holds; one claim corrected.**
+- The H2 entry above said the admin `SplitShard` RPC reaches the drain on
+  the production single-node store. It does not:
+  - `PersistentShardStore` does not override `split_shard`, and the trait
+    default refuses.
+  - The drain was reachable only on the in-memory node with no
+    `data_dir`.
+  - The apply fix is on the production path.
+- The row now says so. It also states two further limits:
+  - the `u64::MAX − 1` sentinel collision;
+  - split followed by merge serves stale copies (merge is UNBUILT,
+    `I-L14`).

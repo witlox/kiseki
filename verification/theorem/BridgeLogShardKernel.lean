@@ -67,6 +67,14 @@ open Kiseki.Theorem.BridgeViewPinKernel
 
 /-! ## The kernel's predicate (copied from `inplace_log_shard_kernel/Spec.lean`) -/
 
+-- kernel-bridge-sync: inplace_log_shard_kernel u64Max
+def u64Max : Nat := 18446744073709551615
+
+-- kernel-bridge-sync: inplace_log_shard_kernel SatisfiesIL3NextSeq
+def SatisfiesIL3NextSeq (tip next : Nat) : Prop :=
+  (tip < u64Max → next = tip + 1 ∧ tip < next) ∧
+  (tip = u64Max → next = u64Max)
+
 -- kernel-bridge-sync: inplace_log_shard_kernel SatisfiesICS1IntentQuorum
 def SatisfiesICS1IntentQuorum (durable minAcks voters : Nat) (met : Bool) : Prop :=
   met = true ↔ (minAcks ≤ durable ∧ (voters ≤ durable ∨ voters - durable < durable))
@@ -284,5 +292,66 @@ theorem bridge_I_C2_kernel (E : Exec) (h : DropByTombstone E) : I_C2 E := by
   refine ⟨fun hr => ?_, fun hi => ?_⟩
   · have := hrc (Or.inl hr); rw [h0] at this; exact Nat.lt_irrefl 0 this
   · have := hrc (Or.inr hi); rw [h0] at this; exact Nat.lt_irrefl 0 this
+
+/-! ## `I-L3`: a committed delta is never changed, through a sequence-keyed log
+
+The Raft apply (`state_machine.rs::append_delta_inner`) sets the tip to
+`next_delta_sequence(tip)` and appends one delta keyed by it. As with
+`I-A1`'s audit log (`BridgeAuditPolicyKernel`), the kernel gives an append
+only below `u64::MAX`; at the maximum it returns the tip itself.
+
+**Pruning is a named hypothesis.** The model's shard log is the logical log
+`1..tip`. GC drops a prefix of the physical vector below the boundary `b`
+(`I_L4`), and `hstep` reads the logical log, not the physical one: the map
+`DeltaStore.abs` takes every sequence `1..tip`, pruned or not. -/
+
+/-- The production shape: deltas keyed by sequence `1..tip`. -/
+structure DeltaStore where
+  entry : Nat → Delta
+  tip : Nat
+
+/-- The map into a shard's logical log. -/
+def DeltaStore.abs (s : DeltaStore) : List Delta :=
+  (List.range s.tip).map (fun i => s.entry (i + 1))
+
+/-- The apply: delta `d` at sequence `next`. -/
+def DeltaStore.write (s : DeltaStore) (next : Nat) (d : Delta) : DeltaStore :=
+  { entry := fun j => if j = next then d else s.entry j
+    tip := max s.tip next }
+
+/-- Below the maximum, an apply at the kernel's next sequence appends. -/
+theorem apply_at_next_appends (s : DeltaStore) (next : Nat) (d : Delta)
+    (hk : SatisfiesIL3NextSeq s.tip next) (hlt : s.tip < u64Max) :
+    (s.write next d).abs = s.abs ++ [d] := by
+  obtain ⟨hn, _⟩ := hk.1 hlt
+  subst hn
+  unfold DeltaStore.abs DeltaStore.write
+  simp only [Nat.max_def, Nat.le_succ, ite_true]
+  rw [List.range_succ, List.map_append]
+  congr 1
+  · apply List.map_congr_left
+    intro i hi
+    have : i < s.tip := List.mem_range.mp hi
+    simp only [Nat.add_right_cancel_iff]
+    simp [Nat.ne_of_lt this]
+  · simp
+
+/-- **Bridge to `I_L3`.** Hypothesis `hstep`: at every step each shard's
+    logical log is the abstraction of a sequence-keyed store below the
+    maximum, and the next step's is either the same store or the store after
+    one apply at the kernel's next sequence. -/
+theorem bridge_I_L3 (E : Exec)
+    (hstep : ∀ t s, ∃ st : DeltaStore, ((E.sys t).shards s).log = st.abs ∧ st.tip < u64Max ∧
+      (((E.sys (t + 1)).shards s).log = st.abs ∨
+        ∃ next d, SatisfiesIL3NextSeq st.tip next ∧
+          ((E.sys (t + 1)).shards s).log = (st.write next d).abs)) :
+    I_L3 E := by
+  intro t s
+  obtain ⟨st, hs, hlt, hnext⟩ := hstep t s
+  rcases hnext with h | ⟨next, d, hk, h⟩
+  · rw [hs, h]
+    exact List.prefix_refl _
+  · rw [hs, h, apply_at_next_appends st next d hk hlt]
+    exact List.prefix_append _ _
 
 end Kiseki.Theorem.BridgeLogShardKernel
