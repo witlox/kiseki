@@ -13258,3 +13258,55 @@ flat counter was never reported. **Decided (owner, 2026-12-21):**
 3. **Report the counter every tick,** and say plainly when it did not move.
 4. **Per-row triage first:** for each of the 19 UNBUILT and 17 WIRED rows,
    what it still lacks, ranked by cost. Recorded below when done.
+
+#### Triage, part 1: the 17 WIRED rows (2026-12-21)
+
+Read-only delegate pass, with the gate claim re-checked here. The gate's
+ENFORCED needs, all at once (`lemma-obligations.py:243-251`):
+- caller evidence;
+- an Anneal unit whose README row claims the ID;
+- a kernel ⇒ lemma bridge in `REPLAY_DECLS`, in a module with a
+  `kernel-bridge-sync` marker for one of the row's units;
+- a runnable `@lemma:` scenario;
+- a killed mutant whose patch applies.
+
+**Gate defect, confirmed here.** On a copy of the tree with I-L4, I-C2b
+and I-L3 set to ENFORCED, only I-L3 failed. I-L4 and I-C2b passed,
+although both rows' notes say the shipped decision is not the kernel's:
+- I-C2b's fence is `reclaim_allowed`, not `can_gc_chunk_with_hold`;
+- I-L4's `gc_boundary` is a plain `min`, and the prune path checks no pin.
+
+The gate never checks that the enforcement point calls the unit's kernel.
+**Owed, first item:** the gate requires an enforcement point or caller
+citation to name a function of the claimed unit's kernel, and resolves it
+against `kernel-coverage.py`'s live-caller data. I-A1's row must then
+cite `next_audit_sequence`.
+
+**Honestly reachable ENFORCED, cheapest first:**
+1. **I-C2b** (S–M): a fence kernel in a crate `kiseki-chunk` can reach,
+   plus a bridge from "held > 0 ⇒ no drop".
+2. **I-L3** (S–M): the I-A1 pattern. A next-seq kernel in `shard_kernel`,
+   the log unit claims the ID, and a bridge in `BridgeLogShardKernel`.
+   Pruning is a named hypothesis.
+3. **I-N3** (M): a kernel for `plan`'s remove gate, with a bridge over
+   `drain_I_N3_quorum`.
+4. **I-L2** (M): a thin kernel for the snapshot set-membership test.
+5. **I-L4** (L): pin check on the prune path, view consumers (#337), two
+   unbridged conjuncts.
+
+**Not honestly reachable under today's definition (11):**
+- I-L1, I-L15 and I-K21 are properties openraft holds, or the command's
+  shape holds;
+- I-K1, I-K2, I-K4 and I-Auth1 are confinement or crypto data flow
+  (aws-lc, rustls);
+- I-A6, I-N6, I-T4c, I-D2 and I-NG23 are `Recorded` emission.
+
+A unit claim plus a bridge whose hypothesis is the lemma would satisfy the
+gate for these, and would be vacuous. **Owner decision owed (D42):** keep
+ENFORCED as is, and the ceiling is 14 of 45 (19 with I-L4 and the
+UNBUILT-side gains)? Or add a verdict for lemmas whose decision is data
+flow or a third party's, enforced by a killing test and a tagged scenario
+but with no proof bound?
+
+Side items that change no verdict: tagged scenarios for I-K21, I-T4c, I-D2
+and I-NG23 (S each).
