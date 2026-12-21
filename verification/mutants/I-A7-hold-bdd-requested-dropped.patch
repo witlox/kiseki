@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/control_audit.rs b/crates/kiseki-server/src/control_audit.rs
+--- a/crates/kiseki-server/src/control_audit.rs
++++ b/crates/kiseki-server/src/control_audit.rs
+@@ -84,6 +84,9 @@
+         phase: &AuditPhase,
+     ) -> Result<(), tonic::Status> {
+         let (event_type, tenant_id, description) = describe(action, phase);
++        if matches!(phase, AuditPhase::Requested) {
++            return Ok(()); // MUTANT: the request record is never committed
++        }
+         self.audit
+             .append_committed(AuditEvent {
+                 sequence: SequenceNumber(0),

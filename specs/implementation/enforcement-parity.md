@@ -8784,7 +8784,9 @@ check passed.
     owner approval needed. Until approved, code binds GC to capture,
     which is what the Lean says.
   - **(c) Per-tenant groups (ADR-009) vs one group (code):** the theorem
-    is neutral. Owner decision owed as **D29d-c**: build per-tenant
+    is neutral. Owner decision owed as **D29d-c** (*decided 2026-12-20:
+    one group with per-tenant logical streams, ADR-009 amended; see the
+    2026-12-20 owner-decisions entry*): build per-tenant
     groups, or amend ADR-009 (one group, per-tenant shards and
     watermarks; per-tenant groups on a scale trigger). Building
     continues on one group, since either option refines 𝒜.
@@ -8990,7 +8992,7 @@ check passed.
     - **MEDIUM:** an authenticated tenant can force two awaited records
       per lease call, refusals included, with no rate limit. Once the
       store is replicated, that is a cross-tenant latency lever on the
-      one shared group (D29d-c, D29a-iv).
+      one shared group (D29d-c, decided 2026-12-20; D29a-iv).
     - **LOW-MEDIUM:** `api_drain_cancel` does not check that `node_id`
       exists, and the body's `admin` claim has no length limit.
     - **LOW:** `drain_capacity_refusal` uses fire-and-forget `append`.
@@ -12679,3 +12681,85 @@ check passed.
     2 × nproc CPU-spinning processes running, and so did the new one. The
     cause is unconfirmed; if it recurs on `main`, it is something else.
   - Test only; no lemma moves.
+- **I-A7 hold records read back end to end (2026-12-21, branch
+  `parity/a7-hold-bdd`):** closes the hold review's W2, which noted that
+  the hold records were checked only in unit tests.
+  - The mTLS hold-forwarding scenario (`multi-node-raft.feature`) is now
+    tagged `@lemma:I-A7` and gains a step: every node's audit log holds
+    exactly four records for the hold. In order, they are the placement
+    `requested` and `applied`, then the release `requested` and
+    `applied`. Each record is a `PolicyChange`, and its actor is the
+    admin certificate's `CN=` identity.
+  - That is the first run-time evidence that the follower's records reach
+    every replica through the voter-bound forward under mTLS.
+  - Passed on its first run (1 of 1).
+  - **Mutant:** `I-A7-hold-bdd-requested-dropped` stops the server
+    committing the `requested` record. KILLED: the scenario fails.
+  - I-A7 stays UNBUILT. The other policy-change paths (D29c keyserver,
+    §2b rev 4) and the split slice (#492, held) remain.
+- **Owner decisions (2026-12-21).**
+  - **D41 = yes.** A node (fabric) credential acting outside its
+    forwarding role is inside A-E4 for clause (A). F1 covers only a node's
+    crash behaviour. Consequences, architect default from here:
+    - `SubmitControlCommand` steps 2–4: production refuses a plaintext
+      call; the certificate is bound to one voter, and for `RecordSplit`
+      `new_leader` must be that voter; the leader commits a relay record
+      before proposing.
+    - The same relay pattern on `SplitShard` for split forwarding under
+      mTLS.
+    - A marked ADR-025 amendment: its 2026-12-15 plaintext-posture line
+      gives way to a production refusal.
+  - **ADR-057 §2b rev 4 and G43a: approved.**
+    - ControlService records "requested" before the effect and the
+      outcome after (D29d(d)), not through §2b's descriptor.
+    - I-A5, I-L4 and `theorem.md:320` are reworded to tie GC to audit
+      *capture*, not export, as `I_prune` already says. The "before the
+      effect" sentence goes into `theorem.md` after :300.
+    - Spec edits owed next, through the analyst role.
+  - **`set_quota` and `set_compliance_tags` return UNIMPLEMENTED** until
+    built, following the D26a-iii 501 precedent.
+  - **D40: the audit queue stays unbounded.** Repeated auth failures are
+    coalesced per peer at the emitter. A bound is added only if a
+    measured flood shows the need.
+  - **D29d-c was already decided** (2026-12-20, ADR-009 amended: one
+    group, a logical stream per tenant). It resurfaced only because two
+    older lines in this file still said "owed"; both are annotated now.
+    The owner asked for a deeper check that nothing conflicts. Checked
+    against I-A1 to I-A7, `theorem.md` §4 (A) and ADR-009's own text:
+    - I-A1's "system-wide" log and I-A6's "cluster audit shard" read as
+      the group and its untenanted stream.
+    - I-A2's tenant VLAN delivery is met by the tenant management
+      endpoint (D38a/D38b).
+    - I-A4/I-A5's per-shard capture watermark is kept per stream.
+    - The theorem is neutral on physical layout.
+    - **No conflict.** The decision stands.
+  - **ADR-057 R1 rev 4: owner asked what blocks I-A4.** Findings, from
+    code:
+    - **No decision blocks it.** It is unbuilt work.
+    - The `RecordSplit` entry lives in the control-plane log, not a shard
+      delta log. That group uses `KisekiRaftConfig::default_config()`,
+      which snapshots every 4,000 entries
+      (`kiseki-raft/src/config.rs:42`), and openraft then purges the log
+      behind the snapshot. The shard map keeps the resulting topology,
+      but who split which shard, and when, leaves with the entry. Today
+      no split older than a few thousand control commands has any
+      record.
+    - Building I-A4 for route (c) needs three things:
+      1. a reader that captures topology entries from the control-plane
+         log into 𝒜 (today `kiseki-audit` is push-only, so there is no
+         capture position to register; enforcement-map I-A4 row);
+      2. a way to hold openraft's purge behind that capture position,
+         which openraft does not expose as a consumer hook;
+      3. the same gate on shard retirement (ADR-034).
+    - **Route (a) at request (#492) removes the need.** `theorem.md`
+      :327–331 requires 𝒜 to hold a record before an entry that is some
+      event's *only* record leaves its log. With the split recorded
+      before it is proposed, the log entry is never the only record. So
+      #492 is a complete answer for splits, not an interim one. I-A4
+      remains for any entry with no request-time record. Among the
+      topology producers that is `RecordMerge` (unreachable today) and
+      `CreateNamespace` (`runtime.rs:718`, the map-update class; it
+      submits locally with no record). Both need the same route-(a)
+      wrapper.
+    - Recommendation to the owner: R1 rev 4 = route (a) for every
+      topology change.
