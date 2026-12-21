@@ -13310,3 +13310,69 @@ but with no proof bound?
 
 Side items that change no verdict: tagged scenarios for I-K21, I-T4c, I-D2
 and I-NG23 (S each).
+
+#### Triage, part 2: the 19 UNBUILT rows, and the combined order (2026-12-21)
+
+Read-only delegate pass. Claims re-checked here: the gate's WIRED bar
+(`lemma-obligations.py:238-244`), D27a's status, and #364 (OPEN).
+
+**Second gate defect.** WIRED needs only a non-empty enforcement point and
+caller text. No test or mutant is required: the mutant column is checked
+only when it is filled. All 17 current WIRED rows do carry killed mutants,
+but that is convention. **Owed with the first gate fix:** WIRED requires a
+killed mutant whose patch applies.
+
+**UNBUILT → WIRED, by cost:**
+- **I-T3 (S, candidate).** The delegate reports that the code
+  (`tenant_grpc.rs::require_fabric`) and a falsifying test
+  (`keyserver_binary.rs:533`) exist, and that the row's blocker is stale
+  (D26c decided, G41b resolved 2026-12-19). #364 is still OPEN. To
+  re-check before building: whether #364's "one gateway holds every
+  tenant's KEK" is what `I_T3` states.
+- **I-WA8 (M).** Advisory lifecycle records need the caller's identity
+  first (I-WA3).
+- **I-A7 (L, in progress).** Holds and splits are done. Still to record:
+  - `CreateNamespace` (three entry points);
+  - the key lifecycle (keyserver rotate and shred; needs a keyserver audit
+    sink, D29c);
+  - maintenance mode, `register_peer`, and access request, approve and deny;
+  - `ReplicationBlocked`, which has no event type. It is vacuous today,
+    and whether it blocks WIRED needs a ruling.
+- **Blocked on D27a:** I-V1, I-V3 and I-CS2 (M each), plus I-V2 and I-V5
+  (L). With D27b, also I-K9.
+- **L or larger, other blockers:**
+  - I-NG7 (D30c re-pass), with I-A3 behind it;
+  - I-T1 (no per-tenant cache ships);
+  - I-L7 (D26e build);
+  - I-L17, I-L16 and I-L14 (#338);
+  - I-CC12 (#341);
+  - I-WA5 (D29d, deferred by the owner);
+  - I-V4 (D27d, #333).
+
+**Stale notes to fix with their rows:**
+- I-T3 says an architect decision is owed;
+- I-WA8 calls G40a open;
+- the I-A7 review's item 18 says no `@lemma:I-A7` scenario exists;
+- the I-L7 escalation still says "decision owed".
+
+**D27a's status is inconsistent in this file.**
+- At :6116 it is listed as an architect decision, with (a) recommended.
+- The 2026-12-18 architect pass chose (a), with refinements: the store is
+  per-shard `π(σ_s|≤last_applied)` plus the overlay, and "caught up" is
+  measured against a leader-confirmed index.
+- The 2026-12-19 I-V1 verdict records it as owed by the owner.
+
+It is put to the owner rather than resolved here, because it unblocks five
+rows.
+
+**Combined order (rule 1 of the selection rule):**
+1. Gate fixes. ENFORCED must cite a live caller of the claimed unit's
+   kernel; WIRED must have a killed mutant. No verdict flips, but the
+   counter cannot be trusted without them.
+2. I-T3 → WIRED (after the #364 re-check).
+3. I-C2b → ENFORCED.
+4. I-L3 → ENFORCED.
+5. I-WA8 → WIRED.
+6. I-N3 and I-L2 → ENFORCED.
+7. I-A7 → WIRED.
+8. If D27a is decided: I-V1, I-V3 and I-CS2.
