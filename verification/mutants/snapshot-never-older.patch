@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-raft/src/snapshot_file.rs b/crates/kiseki-raft/src/snapshot_file.rs
+--- a/crates/kiseki-raft/src/snapshot_file.rs
++++ b/crates/kiseki-raft/src/snapshot_file.rs
+@@ -59,7 +59,7 @@
+     let lock = path_lock(path);
+     let _guard = lock.lock().lock_or_warn("snapshot_file.path");
+     match load_meta::<C>(path) {
+-        Ok(Some(on_disk)) if on_disk.last_log_id.index() > meta.last_log_id.index() => {
++        Ok(Some(on_disk)) if false && on_disk.last_log_id.index() > meta.last_log_id.index() => {
+             tracing::info!(
+                 path = %path.display(),
+                 on_disk = ?on_disk.last_log_id,

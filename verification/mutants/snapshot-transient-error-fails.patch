@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-raft/src/snapshot_file.rs b/crates/kiseki-raft/src/snapshot_file.rs
+--- a/crates/kiseki-raft/src/snapshot_file.rs
++++ b/crates/kiseki-raft/src/snapshot_file.rs
+@@ -72,7 +72,7 @@
+         Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+             tracing::warn!(path = %path.display(), error = %e, "snapshot: replacing an unreadable file");
+         }
+-        Err(e) => return Err(e),
++        Err(_) => {} // MUTANT: every read error replaces
+     }
+     write_image::<C>(path, meta, data)
+ }

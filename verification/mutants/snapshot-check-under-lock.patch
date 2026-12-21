@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-raft/src/snapshot_file.rs b/crates/kiseki-raft/src/snapshot_file.rs
+--- a/crates/kiseki-raft/src/snapshot_file.rs
++++ b/crates/kiseki-raft/src/snapshot_file.rs
+@@ -57,8 +57,9 @@
+     SnapshotMetaOf<C>: serde::Serialize + serde::de::DeserializeOwned,
+ {
+     let lock = path_lock(path);
++    let decision = load_meta::<C>(path); // MUTANT: checked before the lock
+     let _guard = lock.lock().lock_or_warn("snapshot_file.path");
+-    match load_meta::<C>(path) {
++    match decision {
+         Ok(Some(on_disk)) if on_disk.last_log_id.index() > meta.last_log_id.index() => {
+             tracing::info!(
+                 path = %path.display(),

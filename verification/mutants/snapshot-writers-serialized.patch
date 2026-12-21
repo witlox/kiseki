@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-raft/src/snapshot_file.rs b/crates/kiseki-raft/src/snapshot_file.rs
+--- a/crates/kiseki-raft/src/snapshot_file.rs
++++ b/crates/kiseki-raft/src/snapshot_file.rs
+@@ -57,7 +57,7 @@
+     SnapshotMetaOf<C>: serde::Serialize + serde::de::DeserializeOwned,
+ {
+     let lock = path_lock(path);
+-    let _guard = lock.lock().lock_or_warn("snapshot_file.path");
++    let _ = &lock; // MUTANT: writers not serialized
+     match load_meta::<C>(path) {
+         Ok(Some(on_disk)) if on_disk.last_log_id.index() > meta.last_log_id.index() => {
+             tracing::info!(
