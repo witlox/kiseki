@@ -13661,3 +13661,46 @@ Checks:
 - BDD `@lemma:I-C2b` 3-node scenario: 1/1 passed.
 
 I-C2b stays ENFORCED.
+
+#### I-C2b fix re-review: a deadlock and a restart window closed (2026-12-21)
+
+A fresh adversary review of the hold-ack fix found that it did not hold
+as committed.
+
+**C1 (Critical), introduced by the fix.** Two paths took the same two
+locks in opposite orders:
+- `gc` took the store lock, then the fence's gate.
+- `fenced` took the gate, then the store lock.
+
+parking_lot's task-fair RwLock let a parked fence writer close the cycle,
+wedging chunk I/O and the control Raft's append path. The reviewer
+reproduced this on parking_lot alone.
+- There is now one lock order: store, then gate.
+- Test `a_fence_writer_is_not_blocked_by_a_delete_waiting_for_the_store`
+  was red first.
+- Mutant `I-C2b-fenced-gate-before-store` is killed.
+
+**H1: the restart window.** `appended` lived only in memory. A follower
+whose persisted commit index trailed an acked hold reopened its fence
+after a restart, until the next heartbeat.
+- Startup now notes the whole local control log as appended, before Raft
+  can apply.
+- Test `a_restarted_node_counts_its_whole_log_as_appended`.
+- Mutant `I-C2b-restart-forgets-appended` is killed.
+
+**M1, pre-existing code.** The wait returned `Ok` when the node lost
+leadership mid-wait. It now fails, through `voters_wait_step`.
+- Test `a_wait_that_loses_leadership_fails`.
+- Mutant `I-C2b-lost-leader-acks` is killed.
+
+**M2 and L1 are stated in the row, not fixed.**
+- M2: a rejected append can hold the fence closed, a progress cost.
+- L1: the leader's own fence depends on metrics ordering.
+
+**L2:** two stale patches were regenerated. Every I-C2b patch applies.
+
+Checks:
+- `make` rc=0.
+- BDD `@lemma:I-C2b` scenario: 1/1 passed.
+
+I-C2b stays ENFORCED.

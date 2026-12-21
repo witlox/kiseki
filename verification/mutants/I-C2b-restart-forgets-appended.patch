@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/store.rs b/crates/kiseki-server/src/cluster_control/store.rs
+--- a/crates/kiseki-server/src/cluster_control/store.rs
++++ b/crates/kiseki-server/src/cluster_control/store.rs
+@@ -720,7 +720,7 @@
+             // counts as appended before Raft can apply or the fence open.
+             if let Some(f) = reclaim_fence_for_hook.as_ref() {
+                 let st = openraft::storage::RaftLogStorage::get_log_state(&mut log_store).await?;
+-                if let Some(last) = st.last_log_id.as_ref() {
++                if let Some(last) = st.last_log_id.as_ref().filter(|_| false) { // MUTANT: a restart forgets its appended log
+                     f.note_appended(openraft::log_id::RaftLogId::index(last));
+                 }
+             }
