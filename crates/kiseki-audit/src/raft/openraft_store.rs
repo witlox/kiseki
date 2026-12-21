@@ -75,9 +75,41 @@ fn map_append_error(
 ///
 /// Single-node Raft for now. Writes go through `client_write()`,
 /// reads from the shared `AuditSmInner`.
+/// The members `open(node_id, peers, ..)` initializes a new group with, as
+/// `(raft_id, "host:port")`. One source for `open` and for the runtime's
+/// membership check (2d-3c review F7, add-voter review F1), so the two
+/// cannot drift.
+#[must_use]
+pub fn initial_members(node_id: u64, peers: &BTreeMap<u64, String>) -> BTreeMap<u64, String> {
+    if peers.len() > 1 {
+        peers.clone()
+    } else {
+        let addr = peers
+            .get(&node_id)
+            .map_or_else(|| "localhost:9103".to_owned(), Clone::clone);
+        std::iter::once((node_id, addr)).collect()
+    }
+}
+
+/// What a restarted audit group holds as membership (2d-3c review F7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredMembership {
+    /// The log held no state at open: a first boot, or a fresh node not yet
+    /// replicated to.
+    FirstBoot,
+    /// The stored voters, as `(raft_id, "host:port")`.
+    Voters(BTreeMap<u64, String>),
+    /// The log held state but no membership was loaded in time: a vote
+    /// saved before any membership arrived, or a slow start.
+    Unread,
+}
+
 pub struct OpenRaftAuditStore {
     raft: Raft<C, AuditStateMachine>,
     state: Arc<std::sync::Mutex<AuditSmInner>>,
+    /// The durable log held state when this store opened: a restart, not a
+    /// first boot.
+    had_state: bool,
 }
 
 impl OpenRaftAuditStore {
@@ -119,17 +151,10 @@ impl OpenRaftAuditStore {
             state_machine = state_machine.with_snapshot_path(raft_dir.join("audit.snapshot"));
         }
 
-        let members: BTreeMap<u64, KisekiNode> = if peers.len() > 1 {
-            peers
-                .iter()
-                .map(|(id, addr)| (*id, KisekiNode::new(addr)))
-                .collect()
-        } else {
-            let mut m = BTreeMap::new();
-            let addr = peers.get(&node_id).map_or("localhost:9103", String::as_str);
-            m.insert(node_id, KisekiNode::new(addr));
-            m
-        };
+        let members: BTreeMap<u64, KisekiNode> = initial_members(node_id, peers)
+            .iter()
+            .map(|(id, addr)| (*id, KisekiNode::new(addr)))
+            .collect();
 
         let (raft, already_initialized) = if let Some(dir) = data_dir {
             let raft_dir = dir.join("raft");
@@ -197,6 +222,7 @@ impl OpenRaftAuditStore {
         Ok(Self {
             raft,
             state: state_inner,
+            had_state: already_initialized,
         })
     }
 
@@ -268,6 +294,36 @@ impl OpenRaftAuditStore {
             .filter(|(id, _)| voters.contains(id))
             .map(|(id, node)| (*id, node.addr.clone()))
             .collect()
+    }
+
+    /// The membership stored on disk, waiting up to `within` for the Raft
+    /// core to load it after `open`. `FirstBoot` at once when the log held
+    /// no state. The runtime compares it with the configured peers (2d-3c
+    /// review F7).
+    pub async fn stored_membership(&self, within: std::time::Duration) -> StoredMembership {
+        if !self.had_state {
+            return StoredMembership::FirstBoot;
+        }
+        let _ = self
+            .raft
+            .wait(Some(within))
+            .metrics(
+                |m| {
+                    m.membership_config
+                        .membership()
+                        .voter_ids()
+                        .next()
+                        .is_some()
+                },
+                "stored membership loaded",
+            )
+            .await;
+        let voters = self.voters();
+        if voters.is_empty() {
+            StoredMembership::Unread
+        } else {
+            StoredMembership::Voters(voters.into_iter().collect())
+        }
     }
 
     /// Commit a record forwarded by `origin_node`, at most once per
@@ -513,6 +569,52 @@ mod restart_tests {
             Some("storage-2.example"),
             "the origin is the one the leader authenticated, not the event's"
         );
+    }
+
+    /// A restart keeps the stored membership, whatever peers it is given,
+    /// and `stored_voters` reports it. The runtime's membership check
+    /// (2d-3c review F7) relies on both.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restart_keeps_the_stored_membership() {
+        let base = std::env::var_os("TMPDIR").map_or_else(std::env::temp_dir, Into::into);
+        let dir = tempfile::tempdir_in(base).unwrap();
+        let one: BTreeMap<u64, String> = [(1, "n1.example.org:9300".to_owned())].into();
+        let store = OpenRaftAuditStore::new(1, &one, Some(dir.path()))
+            .await
+            .expect("open");
+        store
+            .raft
+            .wait(Some(std::time::Duration::from_secs(10)))
+            .current_leader(1, "elected")
+            .await
+            .expect("elected");
+        store.raft.shutdown().await.expect("shutdown");
+        drop(store);
+
+        let three: BTreeMap<u64, String> = [
+            (1, "n1.example.org:9300".to_owned()),
+            (2, "n2.example.org:9300".to_owned()),
+            (3, "n3.example.org:9300".to_owned()),
+        ]
+        .into();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let reopened = loop {
+            match OpenRaftAuditStore::new(1, &three, Some(dir.path())).await {
+                Ok(s) => break s,
+                Err(e) => {
+                    assert!(tokio::time::Instant::now() < deadline, "reopen: {e:?}");
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+            }
+        };
+        assert_eq!(
+            reopened
+                .stored_membership(std::time::Duration::from_secs(5))
+                .await,
+            StoredMembership::Voters(one.clone()),
+            "the stored one-voter membership must survive the restart"
+        );
+        reopened.raft.shutdown().await.expect("shutdown");
     }
 
     /// D29a-i: events behind a snapshot survive a restart. Append, build

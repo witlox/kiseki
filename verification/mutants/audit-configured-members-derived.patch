@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -349,7 +349,7 @@
+     raft_peers: &[(u64, String)],
+ ) -> std::collections::BTreeMap<u64, String> {
+     let peers: std::collections::BTreeMap<u64, String> =
+-        if runs_multi_node_raft(node_id, raft_peers) {
++        if false && runs_multi_node_raft(node_id, raft_peers) { // MUTANT: always own
+             raft_peers.iter().cloned().collect()
+         } else {
+             raft_peers

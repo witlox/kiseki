@@ -333,6 +333,83 @@ fn audit_transport_verdict(tls: bool, multi_node: bool, production: bool) -> Res
     Ok(())
 }
 
+/// Whether this node runs the multi-node Raft groups. One predicate for the
+/// group opening and the audit membership check (add-voter review F1:
+/// node id 0 with several peers runs single-node, and the check must
+/// compare against what was opened).
+fn runs_multi_node_raft(node_id: u64, raft_peers: &[(u64, String)]) -> bool {
+    node_id > 0 && raft_peers.len() > 1
+}
+
+/// The members this node's audit group was initialized with: all peers when
+/// it runs multi-node, else its own entry (`OpenRaftAuditStore::new` with
+/// `own`).
+fn configured_audit_members(
+    node_id: u64,
+    raft_peers: &[(u64, String)],
+) -> std::collections::BTreeMap<u64, String> {
+    let peers: std::collections::BTreeMap<u64, String> =
+        if runs_multi_node_raft(node_id, raft_peers) {
+            raft_peers.iter().cloned().collect()
+        } else {
+            raft_peers
+                .iter()
+                .filter(|(id, _)| *id == node_id)
+                .cloned()
+                .collect()
+        };
+    kiseki_audit::raft::initial_members(node_id, &peers)
+}
+
+/// Compare the audit group's stored voters with the configured ones
+/// (2d-3c review F7). No path adds a voter to a running cluster (ADR-035's
+/// join transition is unbuilt), so the group's membership is fixed at its
+/// first boot. A node restarted with other peers, say from single-node to
+/// multi-node, keeps the old membership: the new voters never join, and
+/// every audited action on them fails closed. Under production the node
+/// stops; in dev and test it warns (D26c). Nothing is stored on a first
+/// boot, so an empty `stored` passes.
+///
+/// Addresses count as well as ids: the group dials the stored addresses, so
+/// a re-addressed peer list leaves the group dialling the old hosts
+/// (add-voter review F6). A membership that could not be read in time
+/// warns in every profile and is not refused: a node that saved a vote
+/// before any membership reached it holds state with no membership, and
+/// refusing it would stop a legitimate restart (add-voter review F4).
+fn audit_membership_verdict(
+    stored: &kiseki_audit::raft::StoredMembership,
+    configured: &std::collections::BTreeMap<u64, String>,
+    production: bool,
+) -> Result<Option<String>, String> {
+    use kiseki_audit::raft::StoredMembership;
+    let stored = match stored {
+        StoredMembership::FirstBoot => return Ok(None),
+        StoredMembership::Unread => {
+            return Ok(Some(
+                "the audit group's stored membership was not loaded in time, so it \
+                 was not compared with the configured peers"
+                    .into(),
+            ))
+        }
+        StoredMembership::Voters(v) => v,
+    };
+    if stored == configured {
+        return Ok(None);
+    }
+    let why = format!(
+        "the audit group's stored voters {stored:?} differ from the configured \
+         peers {configured:?}. Membership is fixed at first boot (no node join, \
+         ADR-035), so the missing or moved voters cannot commit an audit record. \
+         Restore the original KISEKI_RAFT_PEERS or rebuild the cluster's data \
+         directories"
+    );
+    if production {
+        Err(why)
+    } else {
+        Ok(Some(why))
+    }
+}
+
 /// Where audit forwards reach each voter's `StorageAdminService`. With a
 /// management listener, `admin_peers`, which already lists every voter.
 /// Without one the service is on the data listener: `admin_peers` (the
@@ -1191,9 +1268,10 @@ pub async fn run_main(
     // D29a 2d-3c: the multi-node audit group, opened beside the
     // control-plane group below; a single node opens its own further down.
     let mut audit_group: Option<Arc<kiseki_audit::raft::OpenRaftAuditStore>> = None;
-    let log_store: Arc<dyn kiseki_log::LogOps + Send + Sync> = if cfg.node_id > 0
-        && cfg.raft_peers.len() > 1
-    {
+    let log_store: Arc<dyn kiseki_log::LogOps + Send + Sync> = if runs_multi_node_raft(
+        cfg.node_id,
+        &cfg.raft_peers,
+    ) {
         // Multi-node Raft: consensus-replicated log store.
         let peers: std::collections::BTreeMap<u64, String> =
             cfg.raft_peers.iter().cloned().collect();
@@ -1630,6 +1708,15 @@ pub async fn run_main(
                 .map_err(|e| format!("audit raft init: {e}"))?,
         )
     };
+    if let Some(warning) = audit_membership_verdict(
+        &audit_group
+            .stored_membership(std::time::Duration::from_secs(5))
+            .await,
+        &configured_audit_members(cfg.node_id, &cfg.raft_peers),
+        audit_production,
+    )? {
+        tracing::warn!(target: "kiseki::audit", "{warning}");
+    }
     let audit_origin = crate::audit_forward::ForwardOrigin {
         raft_id: cfg.node_id,
         fabric_id: audit_origin_fabric_id(cfg.node_id, &cfg.raft_peers),
@@ -4693,7 +4780,8 @@ pub async fn run_advisory(
 #[cfg(test)]
 mod startup_peer_verdict_tests {
     use super::{
-        audit_forward_peers, audit_origin_fabric_id, audit_transport_verdict, startup_peer_verdicts,
+        audit_forward_peers, audit_membership_verdict, audit_origin_fabric_id,
+        audit_transport_verdict, configured_audit_members, startup_peer_verdicts,
     };
     use crate::config::TlsFiles;
 
@@ -4781,6 +4869,74 @@ mod startup_peer_verdict_tests {
         assert_eq!(
             audit_origin_fabric_id(1, &[(1, "n1".to_owned())]),
             "localhost"
+        );
+    }
+
+    /// 2d-3c review F7: a stored membership other than the configured one
+    /// stops a production node and warns elsewhere; a first boot (nothing
+    /// stored) and a matching restart pass.
+    #[test]
+    fn a_changed_audit_membership_is_refused_in_production() {
+        use kiseki_audit::raft::StoredMembership;
+        let three: std::collections::BTreeMap<u64, String> = (1..=3)
+            .map(|i| (i, format!("n{i}.example.org:9300")))
+            .collect();
+        let one: std::collections::BTreeMap<u64, String> =
+            [(1, "n1.example.org:9300".to_owned())].into();
+        let voters =
+            |m: &std::collections::BTreeMap<u64, String>| StoredMembership::Voters(m.clone());
+        assert_eq!(
+            audit_membership_verdict(&StoredMembership::FirstBoot, &three, true),
+            Ok(None)
+        );
+        assert_eq!(
+            audit_membership_verdict(&voters(&three), &three, true),
+            Ok(None)
+        );
+        let refused = audit_membership_verdict(&voters(&one), &three, true)
+            .expect_err("production refuses a changed membership");
+        assert!(refused.contains("differ from the configured"), "{refused}");
+        assert!(matches!(
+            audit_membership_verdict(&voters(&one), &three, false),
+            Ok(Some(_))
+        ));
+        // The other direction: a multi-node group restarted single-node.
+        assert!(audit_membership_verdict(&voters(&three), &one, true).is_err());
+        // Same ids, moved hosts (review F6).
+        let moved: std::collections::BTreeMap<u64, String> = (1..=3)
+            .map(|i| (i, format!("m{i}.example.org:9300")))
+            .collect();
+        assert!(audit_membership_verdict(&voters(&moved), &three, true).is_err());
+        // Unread warns and is not refused, even in production (review F4).
+        assert!(matches!(
+            audit_membership_verdict(&StoredMembership::Unread, &three, true),
+            Ok(Some(_))
+        ));
+    }
+
+    /// Add-voter review F1/F2: the configured members are what the group
+    /// was opened with. A multi-node node gets every peer, so its matching
+    /// restart passes; node id 0 runs single-node whatever its peers.
+    #[test]
+    fn the_configured_audit_members_match_what_was_opened() {
+        let peers: Vec<(u64, String)> = (1..=3)
+            .map(|i| (i, format!("n{i}.example.org:9300")))
+            .collect();
+        assert_eq!(
+            configured_audit_members(2, &peers),
+            peers.iter().cloned().collect()
+        );
+        let zero: Vec<(u64, String)> = vec![
+            (0, "n0.example.org:9300".to_owned()),
+            (1, "n1.example.org:9300".to_owned()),
+        ];
+        assert_eq!(
+            configured_audit_members(0, &zero),
+            [(0, "n0.example.org:9300".to_owned())].into()
+        );
+        assert_eq!(
+            configured_audit_members(1, &[]),
+            [(1, "localhost:9103".to_owned())].into()
         );
     }
 

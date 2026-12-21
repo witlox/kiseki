@@ -12152,3 +12152,95 @@ check passed.
     - A BDD mutant must rebuild the server before it counts.
   - **Not covered:** the certificate (mTLS) forward path on real
     binaries. The harness is plaintext, so that path has unit tests only.
+- **2d-3c review F7, `add_voter`, built as a startup check (architect
+  default), 2026-12-21:**
+  - **Finding: no production path adds a voter to a running cluster.**
+    - Every group's membership is `KISEKI_RAFT_PEERS` at first boot.
+    - ADR-035's "(new) → Active, node joins cluster" transition is
+      unbuilt; only shard-group learners move, through drain (#342).
+    - So "a voter added later" has no code to fix. What does happen is a
+      restart with other peers, and the audit group keeps its stored
+      membership. The new voters never join, and every audited action on
+      them fails closed. The same holds for single-node to multi-node, and
+      for the reverse.
+  - **Built:**
+    - `OpenRaftAuditStore::stored_voters(within)` gives the stored voters.
+      It is empty at once on a first boot, since the store now remembers
+      `had_state`, so first boots pay no wait.
+    - `audit_membership_verdict` compares the stored voters with the
+      configured ones. Under production a mismatch stops the node; in dev
+      and test it warns (D26c). The verdict runs once the group is open.
+  - **Tests:**
+    - `a_restart_keeps_the_stored_membership` (kiseki-audit) is the
+      precondition. It found that `voters()` is empty right after a
+      reopen, until the Raft core loads its state, hence the wait.
+    - `a_changed_audit_membership_is_refused_in_production` (unit).
+    - `a_changed_audit_membership_is_reported_at_startup`: the binary,
+      with a seeded three-voter group, started single-node in dev.
+  - **Mutants, killed:** `audit-membership-verdict`,
+    `audit-membership-checked-at-boot`, `audit-stored-voters-after-restart`.
+    `D29a-ii-downgrade` had gone stale with 2d-3c's posture rewrite and is
+    regenerated on the retry loop; it is killed.
+  - **Open:**
+    - Node join (ADR-035), with the audit group's `add_learner` and
+      promote as part of it, stays unbuilt and has no D-number.
+    - The control and shard groups keep stored membership the same way,
+      and nothing checks them. Recorded, not chased here.
+    - The production refusal is unit-tested only. In production the
+      binary needs TLS and FQDN peers before it reaches this check.
+  - **Adversary review:** no legitimate restart is refused through the
+    paths asked about. A purged log loads its membership from the snapshot
+    meta, so the check still has a membership to compare after a purge
+    (probed). The claim "no production path adds an audit or control
+    voter" holds (grep).
+    - **F1, medium, fixed:** the check said "multi-node" when there was
+      more than one peer. The opening code also requires a node id above 0.
+      - So node id 0 with several peers (also the default when
+        `KISEKI_NODE_ID` is unset) opened a single-node group, passed its
+        first boot, and was refused on every restart after that.
+      - Both now use `runs_multi_node_raft`. The configured members come
+        from `kiseki_audit::raft::initial_members`, the same function
+        `open` initializes with.
+      - Pre-existing and still open: node 0 with peers silently runs
+        single-node at all.
+    - **F2, medium, fixed:** nothing showed that a matching multi-node
+      restart passes. `the_configured_audit_members_match_what_was_opened`
+      now does (mutant `audit-configured-members-derived`, killed).
+    - **F3, low, open:** the production refusal is unit-tested only.
+    - **F4, fixed:** a timed-out read returned empty, which the check took
+      as a first boot.
+      - `stored_membership` now returns `FirstBoot`, `Voters` or `Unread`.
+        `Unread` warns in every profile and is never refused.
+      - Why not refuse: a node that saved a vote before any membership
+        reached it holds state with no membership. The probe showed it
+        waits the full 5 s and loads nothing, so refusing would stop a
+        legitimate restart (mutant `audit-membership-unread-not-refused`,
+        killed).
+    - **F5, fixed:** a doc comment had been displaced; it is back on its
+      test.
+    - **F6, fixed:** addresses now count as well as ids, since the group
+      dials the stored addresses (mutant
+      `audit-membership-addresses-count`, killed).
+  - **Mutants regenerated on moved lines, all killed:**
+    `audit-membership-verdict`, `audit-membership-checked-at-boot`,
+    `audit-stored-voters-after-restart`, `D29a-i`. The first attempt at
+    `audit-membership-checked-at-boot` was killed only because it did not
+    compile; it was rewritten, and the rewrite is killed by the binary
+    test.
+  - **Tier 2 on the pre-review commit: 410 of 412 passed**
+    (`target/bdd-addv.log`). No node logged the membership warning. Both
+    failures passed when rerun on the fixed binary:
+    - the drain-learners scenario (`multi-node-raft.feature:710`), which
+      also failed in 2d-3c's first run;
+    - the single-server smoke start (S3 not ready within 30 s).
+    - Load is the likely cause, but `:710` has now failed twice in full
+      runs on these branches. Watch it on `main`.
+  - **`make` flake, recorded:** the first `make` failed on
+    `kiseki-log::intent_fan_targeted_topup::rotation_spreads_topup_load_across_peers`
+    (the peers' pending counts were not `[4, 4, 4]`).
+    - It passed 8 of 8 alone, and `kiseki-log` is untouched here.
+    - The test assumes one flush per sequential submit within a 500 ms
+      coalescer window. Load can break that assumption.
+    - It is the second load-sensitive `kiseki-log` test this week, after
+      `committer_spawn_incorporates_intent_into_the_log` (2d-3c). Both are
+      owed a look.

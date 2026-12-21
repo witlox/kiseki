@@ -1,12 +1,11 @@
 diff --git a/crates/kiseki-server/src/metrics.rs b/crates/kiseki-server/src/metrics.rs
 --- a/crates/kiseki-server/src/metrics.rs
 +++ b/crates/kiseki-server/src/metrics.rs
-@@ -918,7 +918,7 @@
-             origin_node: None,
-         });
-         if let Err(e) = committed.await {
--            auth.audit_cross_tenant_read = false;
-+            // MUTANT (D29a-ii): the downgrade applies without its record.
-             tracing::error!(
-                 target: "kiseki::audit::security",
-                 error = %e,
+@@ -959,6 +959,7 @@
+                     return;
+                 }
+                 Err(e) => {
++                    pending.store(false, Ordering::Release); // MUTANT (D29a-ii): the downgrade applies without its record.
+                     tracing::error!(
+                         target: "kiseki::audit::security",
+                         error = %e,
