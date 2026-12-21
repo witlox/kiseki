@@ -12356,3 +12356,15 @@ check passed.
         saturated tip.
       - `I-A1-state-machine` is killed only at the saturation edge; below
         it `tip + 1` equals the kernel.
+- **I-A1 review's Low finding fixed, 2026-12-21 (branch
+  `parity/audit-row-citations`):** the I-A6, I-T4c, I-D2, I-N6 and
+  I-NG23 obligation rows cited lines that had moved.
+  - Each citation was re-located by grepping for the emission it names.
+  - "in-memory `AuditLog`" now reads "the replicated audit log".
+  - The I-N6 row described the drain's old order (record after the
+    commit). It now gives the D29a-ii order: `: requested` committed
+    before the proposal, then the outcome.
+  - **Verdicts unchanged.** Each emission is live, since all five call
+    `AuditOps` on the `ReplicatedAudit` trait object, and each row's
+    mutant still applies.
+  - Docs only, so `make verify-lean` was not run.
