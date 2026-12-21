@@ -598,12 +598,16 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   # admin guard refused fabric certificates, so it could not succeed. Each
   # command here is accepted by a follower only once the leader confirmed
   # every voter has it.
-  @integration @multi-node @cross-node
+  #
+  # I-A7 (policy changes, route (a)): each hold command is recorded before
+  # it takes effect, and the record reaches every replica of the audit log.
+  @integration @multi-node @cross-node @lemma:I-A7
   Scenario: On an mTLS cluster a follower forwards retention holds to the control-plane leader
     Given a 3-node mTLS kiseki cluster
     When a cluster admin places retention hold "mtls-fwd-1" on namespace "default" through a control-plane follower over mTLS
     And the cluster admin releases retention hold "mtls-fwd-1" through a control-plane follower over mTLS
     Then both forwarded hold commands were acknowledged
+    And every node's audit log records retention hold "mtls-fwd-1" placed and released as policy changes
 
   # D38b S1 (review F1): with KISEKI_MGMT_ADDR on every node, the forward
   # goes to the leader's management listener (KISEKI_MGMT_PEERS). Dialling

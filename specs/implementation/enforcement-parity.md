@@ -12664,3 +12664,19 @@ check passed.
       - Out of scope: on a follower, `UpsertNodeInventory` at boot gets
         `ForwardToLeader` and has no forward path. This predates the
         allowlist.
+- **I-A7 hold records read back end to end (2026-12-21, branch
+  `parity/a7-hold-bdd`):** closes the hold review's W2, which noted that
+  the hold records were checked only in unit tests.
+  - The mTLS hold-forwarding scenario (`multi-node-raft.feature`) is now
+    tagged `@lemma:I-A7` and gains a step: every node's audit log holds
+    exactly four records for the hold. In order, they are the placement
+    `requested` and `applied`, then the release `requested` and
+    `applied`. Each record is a `PolicyChange`, and its actor is the
+    admin certificate's `CN=` identity.
+  - That is the first run-time evidence that the follower's records reach
+    every replica through the voter-bound forward under mTLS.
+  - Passed on its first run (1 of 1).
+  - **Mutant:** `I-A7-hold-bdd-requested-dropped` stops the server
+    committing the `requested` record. KILLED: the scenario fails.
+  - I-A7 stays UNBUILT. The other policy-change paths (D29c keyserver,
+    §2b rev 4) and the split slice (#492, held) remain.

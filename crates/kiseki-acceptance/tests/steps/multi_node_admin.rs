@@ -2896,6 +2896,83 @@ async fn then_both_forwarded_acked(w: &mut KisekiWorld) {
     );
 }
 
+/// I-A7: the follower commits `requested` before the hold changes and the
+/// outcome after, through the replicated audit log, so every replica holds
+/// all four records, in order, as policy changes by an authenticated admin.
+#[then(
+    regex = r#"^every node's audit log records retention hold "([^"]+)" placed and released as policy changes$"#
+)]
+async fn then_hold_recorded_everywhere(w: &mut KisekiWorld, hold_id: String) {
+    let expected = [
+        format!("SetRetentionHold {hold_id} on namespace default (ttl 0s"),
+        format!("ReleaseRetentionHold {hold_id} on namespace default: requested"),
+        format!("ReleaseRetentionHold {hold_id} on namespace default: applied"),
+    ];
+    let guard = cluster(w);
+    for node in guard.running_nodes() {
+        let events = audit_events_on_node_once(node, |ev| {
+            expected
+                .iter()
+                .all(|needle| audit_event_naming(ev, needle).is_some())
+        })
+        .await;
+        let holds: Vec<&serde_json::Value> = events
+            .iter()
+            .filter(|e| {
+                e.get("description")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|d| d.contains(&format!("RetentionHold {hold_id} ")))
+            })
+            .collect();
+        let descriptions: Vec<&str> = holds
+            .iter()
+            .filter_map(|e| e.get("description").and_then(serde_json::Value::as_str))
+            .collect();
+        assert_eq!(
+            holds.len(),
+            4,
+            "node-{}: expected the hold's requested and applied records for \
+             both the placement and the release, got {descriptions:#?}",
+            node.node_id
+        );
+        let order: Vec<bool> = descriptions
+            .iter()
+            .map(|d| d.ends_with(": requested"))
+            .collect();
+        assert_eq!(
+            order,
+            [true, false, true, false],
+            "node-{}: each command's request must precede its outcome: {descriptions:#?}",
+            node.node_id
+        );
+        assert!(
+            descriptions[0].starts_with("SetRetentionHold")
+                && descriptions[1].ends_with(": applied")
+                && descriptions[2].starts_with("ReleaseRetentionHold")
+                && descriptions[3].ends_with(": applied"),
+            "node-{}: placement, then release, each applied: {descriptions:#?}",
+            node.node_id
+        );
+        for e in &holds {
+            assert_eq!(
+                e.get("type").and_then(serde_json::Value::as_str),
+                Some("PolicyChange"),
+                "node-{}: {e}",
+                node.node_id
+            );
+            let actor = e
+                .get("actor")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            assert!(
+                actor.starts_with("CN="),
+                "node-{}: the actor must be the admin certificate's identity, got {actor:?}",
+                node.node_id
+            );
+        }
+    }
+}
+
 #[when(regex = r#"^retention hold "([^"]+)" is released through the control-plane leader$"#)]
 async fn when_hold_released(w: &mut KisekiWorld, hold_id: String) {
     let guard = cluster(w);
