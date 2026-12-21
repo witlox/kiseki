@@ -1650,8 +1650,13 @@ impl InMemoryGateway {
                 chunk_scope_key(HashProfile::selected(), ChunkScope::CrossTenant),
             ),
         };
+        let kek = keys.current_kek();
+        // I-O3 (D26c): the per-request copies are locked like the cache.
+        cache
+            .admit_locked(root.mlocked() && kek.mlocked())
+            .map_err(tenant_key_error)?;
         Ok(ChunkKeys {
-            kek: keys.current_kek(),
+            kek,
             not_after,
             dedup_key,
             scope_key,

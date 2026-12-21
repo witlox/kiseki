@@ -61,6 +61,26 @@ impl Profile {
     }
 }
 
+/// D26c: whether a process may run when core dumps could not be disabled.
+/// Production refuses, since `I-O3` puts the gateway in a tenant's trust
+/// domain only with its keys excluded from dumps; test and dev warn.
+///
+/// # Errors
+/// Production with core dumps still enabled.
+pub fn core_dump_verdict(profile: Profile, disabled: Result<(), String>) -> Result<(), String> {
+    match disabled {
+        Ok(()) => Ok(()),
+        Err(e) if !profile.is_production() => {
+            tracing::warn!(error = %e, "could not disable core dumps (I-O3, D26c)");
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "core dumps could not be disabled ({e}); under the production profile a node \
+             holding tenant keys must exclude them from dumps (I-O3, D26c)"
+        )),
+    }
+}
+
 /// D26c-i: whether a process may run when key memory could not be locked
 /// (`mlocked` false). Production refuses; test and dev run (the caller
 /// warns).
@@ -99,6 +119,15 @@ mod tests {
     }
 
     /// D26c-i: production stops without locked key memory; dev and test run.
+    #[test]
+    fn only_production_refuses_enabled_core_dumps() {
+        let failed = || Err("EPERM".to_owned());
+        assert!(core_dump_verdict(Profile::Production, failed()).is_err());
+        assert!(core_dump_verdict(Profile::Production, Ok(())).is_ok());
+        assert!(core_dump_verdict(Profile::Test, failed()).is_ok());
+        assert!(core_dump_verdict(Profile::Dev, failed()).is_ok());
+    }
+
     #[test]
     fn only_production_refuses_unlocked_key_memory() {
         assert!(key_memory_lock_verdict(Profile::Production, false).is_err());

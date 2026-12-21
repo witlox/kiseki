@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-common/src/profile.rs b/crates/kiseki-common/src/profile.rs
+--- a/crates/kiseki-common/src/profile.rs
++++ b/crates/kiseki-common/src/profile.rs
+@@ -70,7 +70,7 @@
+ pub fn core_dump_verdict(profile: Profile, disabled: Result<(), String>) -> Result<(), String> {
+     match disabled {
+         Ok(()) => Ok(()),
+-        Err(e) if !profile.is_production() => {
++        Err(e) if true || !profile.is_production() => { // MUTANT: production only warns
+             tracing::warn!(error = %e, "could not disable core dumps (I-O3, D26c)");
+             Ok(())
+         }

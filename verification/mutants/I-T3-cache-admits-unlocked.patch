@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/tenant_key_cache.rs b/crates/kiseki-gateway/src/tenant_key_cache.rs
+--- a/crates/kiseki-gateway/src/tenant_key_cache.rs
++++ b/crates/kiseki-gateway/src/tenant_key_cache.rs
+@@ -168,7 +168,7 @@
+ /// tenant's trust domain only on that condition, which `I-T3` rests on.
+ #[must_use]
+ pub const fn key_material_admitted(locking_required: bool, mlocked: bool) -> bool {
+-    !locking_required || mlocked
++    true // MUTANT: unlocked key material is served under production
+ }
+ 
+ type MasterKeyFn = Arc<dyn Fn() -> Option<Arc<crate::master_keys::MasterKeyRing>> + Send + Sync>;

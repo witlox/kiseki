@@ -159,6 +159,12 @@ impl TenantKek {
     pub fn material(&self) -> &[u8; 32] {
         self.material.as_bytes()
     }
+
+    /// Whether the key is locked in memory (`I-O3`, D26c).
+    #[must_use]
+    pub fn mlocked(&self) -> bool {
+        self.material.mlocked()
+    }
 }
 
 impl core::fmt::Debug for TenantKek {

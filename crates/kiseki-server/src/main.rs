@@ -165,9 +165,13 @@ fn main() {
     // crash must not write them to a core file. The keys themselves are
     // also `MADV_DONTDUMP` (`kiseki_crypto::LockedSecret32`); this covers
     // every other copy (request buffers, plaintext in flight).
-    match integrity::disable_core_dumps() {
-        Ok(()) => tracing::info!("core dumps disabled (RLIMIT_CORE=0)"),
-        Err(e) => tracing::warn!(error = %e, "could not disable core dumps (I-O3, D26c)"),
+    let dumps = integrity::disable_core_dumps().map_err(|e| e.to_string());
+    if dumps.is_ok() {
+        tracing::info!("core dumps disabled (RLIMIT_CORE=0)");
+    }
+    if let Err(e) = kiseki_common::profile::core_dump_verdict(profile, dumps) {
+        tracing::error!(error = %e, "kiseki-server: refusing to start");
+        std::process::exit(1);
     }
 
     // Build the isolated advisory runtime (ADR-021 §1).

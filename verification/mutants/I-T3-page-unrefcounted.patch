@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-crypto/src/mem_protect.rs b/crates/kiseki-crypto/src/mem_protect.rs
+--- a/crates/kiseki-crypto/src/mem_protect.rs
++++ b/crates/kiseki-crypto/src/mem_protect.rs
+@@ -89,7 +89,7 @@
+ 
+ fn release(held: &mut HashMap<usize, usize>, page: usize, ps: usize) {
+     if let Some(count) = held.get_mut(&page) {
+-        *count -= 1;
++        *count = 0; // MUTANT: one release unlocks the page for everyone
+         if *count == 0 {
+             held.remove(&page);
+             // SAFETY: the page was locked by `mlock` above and is unlocked
