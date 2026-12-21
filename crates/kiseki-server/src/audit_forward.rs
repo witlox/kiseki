@@ -13,7 +13,8 @@
 //!    hop would credit the record to the proxy;
 //! 5. validates the fields, the event type through a closed enum;
 //! 6. charges the origin's token bucket (D32b: 1000/s, burst 2000);
-//! 7. appends with the bound origin and the caller's `origin_seq`.
+//! 7. appends with the bound origin and the caller's `origin_incarnation`
+//!    and `origin_seq` (0 incarnation refused in step 5).
 //!
 //! The store side is the [`AuditForwardSink`] trait. Its replicated
 //! implementation lands with the store API (S3c); until step 2d swaps the
@@ -314,7 +315,7 @@ impl AuditForwardHandler {
         // 5: validate.
         let invalid = |why: &str| Status::invalid_argument(format!("ForwardAuditEvent: {why}"));
         // 0 is proto3's unset value: a sender that names no incarnation
-        // would share one window across its re-images (S3c review F3).
+        // would share one window across its boots (S3c review F3).
         if req.origin_incarnation == 0 {
             return Err(invalid("origin_incarnation is unset"));
         }
@@ -346,7 +347,7 @@ impl AuditForwardHandler {
                 "ForwardAuditEvent: origin {fabric_id} is over its forwarding rate"
             )));
         }
-        // 7: append once per (origin, origin_seq).
+        // 7: append once per (origin, origin_incarnation, origin_seq).
         let event = AuditEvent {
             sequence: SequenceNumber(0),
             timestamp,
@@ -873,6 +874,9 @@ mod tests {
             assert_eq!(err.code(), Code::InvalidArgument, "{name}");
         }
         assert!(sink.log.lock().unwrap().is_empty());
+        // Validation runs before the limiter: no malformed request spent a
+        // token (F3 review item 4).
+        assert!(h.limiter.buckets.lock().unwrap().is_empty());
         // At the limits, and with a 16-byte tenant id, it commits.
         let mut r = request(2);
         r.actor = "a".repeat(MAX_ACTOR_BYTES);
@@ -1261,33 +1265,31 @@ mod forwarder_tests {
         Arc<ScriptedSink>,
         Arc<ScriptedTransport>,
         AuditForwarder,
-        tempfile::TempDir,
+        Arc<kiseki_audit::origin::OriginSequence>,
     ) {
-        let dir =
-            tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into())).unwrap();
-        let seq = Arc::new(kiseki_audit::origin::OriginSequence::open(dir.path()).unwrap());
+        let seq = Arc::new(kiseki_audit::origin::OriginSequence::new());
         let sink = Arc::new(sink);
         let transport = Arc::new(transport);
         let origin = ForwardOrigin {
             raft_id: 3,
             fabric_id: "n3.example.org".into(),
         };
-        let f = AuditForwarder::new(sink.clone(), transport.clone(), origin, seq, timing());
-        (sink, transport, f, dir)
+        let f = AuditForwarder::new(
+            sink.clone(),
+            transport.clone(),
+            origin,
+            seq.clone(),
+            timing(),
+        );
+        (sink, transport, f, seq)
     }
 
     #[tokio::test]
     async fn the_leader_appends_locally_with_its_own_origin() {
-        let (sink, transport, f, d) =
+        let (sink, transport, f, seq) =
             forwarder(ScriptedSink::new(&[Some(3)]), ScriptedTransport::new(&[]));
         assert_eq!(f.commit(&event()).await, Ok(Appended::Applied));
         assert!(transport.calls.lock().unwrap().is_empty());
-        let boot_epoch: u64 =
-            std::fs::read_to_string(d.path().join(kiseki_audit::origin::EPOCH_FILE))
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap();
         let appended = sink.appended.lock().unwrap();
         assert_eq!(appended.len(), 1);
         assert_eq!(
@@ -1298,27 +1300,20 @@ mod forwarder_tests {
             }
         );
         assert_eq!(
-            kiseki_audit::origin::OriginSequence::epoch_of(appended[0].1),
-            boot_epoch,
-            "the value comes from this boot's OriginSequence"
+            appended[0].1, 1,
+            "the value is this boot's OriginSequence's first"
         );
         assert_eq!(appended[0].2, event());
-        let incarnation: u64 =
-            std::fs::read_to_string(d.path().join(kiseki_audit::origin::INCARNATION_FILE))
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap();
         assert_eq!(
             *sink.incarnations.lock().unwrap(),
-            vec![incarnation],
-            "the local append carries this data directory's incarnation"
+            vec![seq.incarnation()],
+            "the local append carries this boot's incarnation"
         );
     }
 
     #[tokio::test]
     async fn a_follower_forwards_and_retries_with_the_same_key() {
-        let (sink, transport, f, d) = forwarder(
+        let (sink, transport, f, seq) = forwarder(
             ScriptedSink::new(&[Some(1)]),
             ScriptedTransport::new(&[
                 Err(Code::Unavailable),
@@ -1336,17 +1331,11 @@ mod forwarder_tests {
             calls.iter().all(|(_, r, _)| r.origin_seq == key),
             "one key per event"
         );
-        let incarnation: u64 =
-            std::fs::read_to_string(d.path().join(kiseki_audit::origin::INCARNATION_FILE))
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap();
         assert!(
             calls
                 .iter()
-                .all(|(_, r, _)| r.origin_incarnation == incarnation),
-            "the request carries this data directory's incarnation"
+                .all(|(_, r, _)| r.origin_incarnation == seq.incarnation()),
+            "the request carries this boot's incarnation"
         );
         assert!(calls.iter().all(|(_, _, t)| *t <= timing().attempt_timeout));
         let r = &calls[0].1;
@@ -1521,9 +1510,7 @@ mod forwarder_tests {
                 true,
             ),
         ] {
-            let dir = tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| ".".into()))
-                .unwrap();
-            let seq = Arc::new(kiseki_audit::origin::OriginSequence::open(dir.path()).unwrap());
+            let seq = Arc::new(kiseki_audit::origin::OriginSequence::new());
             let t: Arc<dyn ForwardTransport> = if transport {
                 Arc::new(Hanging {
                     leader: None,

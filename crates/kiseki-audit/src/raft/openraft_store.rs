@@ -41,7 +41,8 @@ type C = AuditTypeConfig;
 pub enum AppendedFrom {
     /// Newly committed.
     Applied,
-    /// Its `(origin_node, origin_seq)` was already committed: a retry.
+    /// Its `(origin_node, origin_incarnation, origin_seq)` was already
+    /// committed: a retry.
     Duplicate,
 }
 

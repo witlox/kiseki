@@ -383,8 +383,9 @@ enum ForwardedAuditEventType {
 }
 
 message ForwardAuditEventRequest {
-  // The origin's `OriginSequence` value. With the authenticated origin it
-  // is the idempotency key: a retry carries the same value.
+  // The origin's `OriginSequence` value. With the authenticated origin and
+  // `origin_incarnation` it is the idempotency key: a retry carries the
+  // same value.
   uint64 origin_seq = 1;
   ForwardedAuditEventType event_type = 2;
   // Empty for the system stream, otherwise exactly 16 bytes.
@@ -394,10 +395,10 @@ message ForwardAuditEventRequest {
   // Emitter time. The leader overwrites the HLC node id with the bound
   // origin's Raft id.
   DeltaTimestamp timestamp = 6;
-  // The origin data directory's incarnation (`OriginSequence`): random,
-  // non-zero, kept across restarts, new on a re-image. With the origin and
-  // `origin_seq` it forms the idempotency key, so a re-imaged node's
-  // restarted numbers are not taken as retries. Not an identity: the origin
+  // The origin boot's incarnation (`OriginSequence`): random, non-zero and
+  // new on every server start. With the origin and `origin_seq` it forms
+  // the idempotency key, so a restarted, re-imaged or cloned node's numbers
+  // are never taken as an earlier boot's retries. Not an identity: the origin
   // is still the caller's certificate. 0 (unset) is refused.
   fixed64 origin_incarnation = 7;
 }

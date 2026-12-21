@@ -1,0 +1,11 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -312,6 +312,7 @@
+                 "ForwardAuditEvent: this node is not the audit-group leader",
+             ));
+         }
++        let _ = self.limiter.admit(raft_id, now); // MUTANT: token spent before validation
+         // 5: validate.
+         let invalid = |why: &str| Status::invalid_argument(format!("ForwardAuditEvent: {why}"));
+         // 0 is proto3's unset value: a sender that names no incarnation

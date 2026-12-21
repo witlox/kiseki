@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-audit/src/origin.rs b/crates/kiseki-audit/src/origin.rs
+--- a/crates/kiseki-audit/src/origin.rs
++++ b/crates/kiseki-audit/src/origin.rs
+@@ -62,7 +62,7 @@
+         // replacement is above the MSRV.)
+         let mut n = self.counter.load(Ordering::Relaxed);
+         loop {
+-            let next = n.checked_add(1)?;
++            let next = n.wrapping_add(1);
+             match self
+                 .counter
+                 .compare_exchange_weak(n, next, Ordering::Relaxed, Ordering::Relaxed)

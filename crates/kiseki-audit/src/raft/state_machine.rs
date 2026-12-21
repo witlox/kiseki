@@ -44,7 +44,10 @@ struct AuditSnapshot {
     #[serde(with = "shard_pairs")]
     shards: HashMap<ShardKey, SmShard>,
     /// The idempotency windows per origin node (`AppendEventFrom`).
-    /// Defaulted so snapshots written before it still parse.
+    /// Defaulted so snapshots written before `origins` existed still parse.
+    /// A snapshot holding the pre-incarnation shape (one set per FQDN) is
+    /// refused as `InvalidData`, not misread; none exists, since no audit Raft
+    /// group has run in production.
     #[serde(default)]
     origins: HashMap<String, OriginWindows>,
 }
@@ -59,11 +62,13 @@ pub const ORIGIN_WINDOW: usize = 32_768;
 const _: () = assert!(ORIGIN_WINDOW >= 1000 * 15 + 2000);
 
 /// How many incarnations' windows the state machine keeps per origin FQDN
-/// (S3c review F3, architect default 2026-12-21). A node re-imaged under the
-/// same name is a new incarnation; the oldest first-seen window is evicted
-/// beyond this, so a voter cannot grow the leader's memory by rotating
-/// incarnations. A retry from an evicted incarnation applies again, which
-/// needs that many re-images inside one retry horizon (15 s).
+/// (S3c review F3, architect default 2026-12-21). Every server start is a new
+/// incarnation; the oldest first-seen window is evicted beyond this, so a
+/// voter cannot grow the leader's memory by rotating incarnations. An
+/// evicted incarnation belongs to a boot that has since been replaced
+/// several times, and forwarding retries only in-process, so its retries
+/// have stopped. If one still arrived it would apply again: a duplicate,
+/// never a loss.
 pub const MAX_INCARNATIONS: usize = 4;
 
 /// One origin FQDN's windows, as `(incarnation, seen origin_seqs)`, oldest

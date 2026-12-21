@@ -1,10 +1,10 @@
 diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
 --- a/crates/kiseki-server/src/audit_forward.rs
 +++ b/crates/kiseki-server/src/audit_forward.rs
-@@ -315,7 +315,7 @@
+@@ -316,7 +316,7 @@
          let invalid = |why: &str| Status::invalid_argument(format!("ForwardAuditEvent: {why}"));
          // 0 is proto3's unset value: a sender that names no incarnation
-         // would share one window across its re-images (S3c review F3).
+         // would share one window across its boots (S3c review F3).
 -        if req.origin_incarnation == 0 {
 +        if false {
              return Err(invalid("origin_incarnation is unset"));
