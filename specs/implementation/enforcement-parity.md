@@ -13402,3 +13402,44 @@ Results:
 - Before the fix, the first two passed.
 
 The map's verdict definitions are updated to match.
+
+#### Gate fix, adversary review and response (2026-12-21)
+
+The review of #501 found the first version did not do what it claimed:
+- **F1 (High):** citing *any* live function of the same kernel passed.
+  I-L4 passed with I-X3's `watermark_admits`; I-C2b with I-K15's
+  `cache_ttl_valid_secs`.
+- **F2 (High):** any word in the file passed (`shard_kernel.rs::new`, from
+  a doc comment).
+- **F3 (High):** "live" is two name-based hops, not reachability.
+  Removing I-A1's kernel call left `next_audit_sequence` live through
+  same-named `append` functions.
+- **F5 (Medium):** another lemma's bridge for the same unit passed.
+
+Fixed. ENFORCED now requires all of:
+- the cited kernel function is a `pub fn` of the unit's source;
+- its Spec.lean contract predicate (`body.identity = rust-path-v1::<fn>`,
+  minus the generic `SatisfiesPost`) is reached by the row's own bridge,
+  whose name carries the lemma ID;
+- the row also cites a function that kernel-coverage reports as a direct
+  caller.
+
+I-L5 and I-K6 now cite their real call sites (`lib.rs::write_durable`,
+`master_keys.rs::retain`).
+
+**Attacks re-run on a copy of the tree, all FAIL now:**
+- I-L4 and I-C2b flipped bare;
+- each with another lemma's live predicate;
+- I-L4 with a doc-comment word;
+- I-C2b with I-K15's bridge;
+- I-A1 with no call site;
+- I-L3 with no mutant.
+
+Before the fix, the other-predicate and doc-word attacks passed. Real tree:
+OK, 9 / 17 / 19.
+
+**Limits recorded in the map and the docstring:** the call binding is a
+name match, not root reachability; "killed" is self-reported. Not fixed:
+the reviewer's note that two WIRED mutant patches (I-L15, I-N3) touch no
+file of their own enforcement point. That is a candidate rule for later,
+not a defect in this item.
