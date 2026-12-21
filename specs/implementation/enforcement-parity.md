@@ -13223,3 +13223,38 @@ check passed.
     fix: apply refuses the mapped split even when the handler admits it,
     so the handler's refusal only saves a consensus round and an audit
     record.
+
+### Selection rule changed: verdict flips first (owner decision, 2026-12-21)
+
+The owner asked why the lemma gate had moved four lemmas in three days.
+The gate was run against `main` at past dates:
+
+| Date | UNBUILT | WIRED | ENFORCED |
+|---|---|---|---|
+| 12-16 | 32 | 12 | 1 |
+| 12-17 | 28 | 16 | 1 |
+| 12-18 | 27 | 9 | 9 |
+| 12-19 | 23 | 13 | 9 |
+| 12-20 → 12-21 | 19 | 17 | 9 |
+
+All four moves (I-D2, I-N6, I-NG23, I-T4c) landed on 12-19. About 70 PRs
+since (#430–#499) changed no safety-lemma verdict:
+- about 25 built the replicated audit pipeline (D38b S1–S3f, D29a, 2d-1 to
+  2d-4), a prerequisite that flipped no row;
+- about 20 enforced refinement or policy rows (I-NG*, I-PN*, I-O6), which the
+  45-lemma gate does not count;
+- partial progress inside multi-class rows (I-A7, I-T1, I-NG7) does not show;
+- D41 review findings were all fixed before moving on, including ones that
+  did not block a lemma.
+
+Item selection followed file order and fixed every review finding, and the
+flat counter was never reported. **Decided (owner, 2026-12-21):**
+1. **Select for verdict flips.** The next item is the safety-lemma row
+   closest to WIRED or ENFORCED, measured by what it lacks, from the triage
+   below. File order no longer decides.
+2. **Triage review findings.** Fix a finding now only if it breaks the lemma
+   being built, or is a security hole of High severity or worse. Every other
+   finding goes on the owed list with an architect default.
+3. **Report the counter every tick,** and say plainly when it did not move.
+4. **Per-row triage first:** for each of the 19 UNBUILT and 17 WIRED rows,
+   what it still lacks, ranked by cost. Recorded below when done.
