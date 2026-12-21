@@ -12284,3 +12284,46 @@ check passed.
     - That trade (window size against duplicate safety) changes I-A1's
       idempotency margin. It goes to an architect decision; recorded, no
       D-number yet.
+- **I-A1 regression found and fixed, 2026-12-21 (branch
+  `parity/audit-a1-kernel`):** for about a day the kernel behind an
+  ENFORCED verdict was off the shipped path.
+  - **Lemma:** I-A1, ENFORCED. No kernel or bridge moved, only a new
+    caller, so `make verify-lean` was not run.
+  - **Found by:** re-reading the I-A1 obligation row after D29a closed. It
+    still named `store.rs::append` and the in-memory log.
+  - **What happened:**
+    - From 2d-3c (#486) the server commits audit records through the
+      replicated state machine. `AuditSmInner::apply_command` computed
+      `tip + 1` itself and never called `next_audit_sequence`.
+    - So the verified kernel was off the shipped path, and a tip at
+      `u64::MAX` overflowed (a panic in debug builds).
+    - `verification/mutants/I-A1.patch` still mutated `AuditLog::append`,
+      which the server no longer runs. Re-run 2026-12-21 on a rebuilt
+      server: the `@lemma:I-A1` scenario passed, so the mutant survived.
+    - The verdict stayed ENFORCED, and every gate stayed green.
+  - **Fixed:** the state machine now takes each sequence from the kernel.
+    - Test `the_state_machine_takes_its_sequence_from_the_kernel` failed
+      first with "attempt to add with overflow".
+    - Mutant `I-A1-state-machine` (unit) is killed.
+    - `I-A1.patch` is regenerated on the state machine, and the scenario
+      kills it.
+    - The enforcement-map row names the live caller, and records the
+      regression and the quorum-durability conjunct, which is now built
+      but unbridged.
+  - **Checked alongside:** the replicated query path filters through
+    `in_query_scope`, which wraps `include_in_tenant_export` and
+    `visible_in_cluster_admin_view`. Only the sequence kernel had been
+    bypassed.
+  - **Gate gap, owed:** `lemma-obligations` checks that a row's mutant
+    applies. It does not check that the mutant touches the path the server
+    runs. A path switch keeps every ENFORCED row green while its mutant
+    mutates dead code.
+    - The check that would have caught this: re-run each ENFORCED row's
+      mutant against its scenario whenever a row's cited caller stops
+      being the live one.
+    - That is a Tier 2 cost, so not every commit can run it. Recorded for
+      an architect decision.
+  - **Process fix:** the BDD mutant helper diffed against HEAD, so a
+    patch made with uncommitted changes in the file carried those changes
+    too. It now diffs against the file as it was before the mutation. The
+    2d-4 patches were made with those files unchanged and apply cleanly.

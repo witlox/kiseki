@@ -243,7 +243,9 @@ impl AuditSmInner {
             tip: SequenceNumber(0),
         });
 
-        let next_seq = SequenceNumber(shard.tip.0 + 1);
+        // I-A1: the verified kernel, as `AuditLog::append` uses. This is the
+        // server's path since 2d-3c.
+        let next_seq = SequenceNumber(crate::audit_policy_kernel::next_audit_sequence(shard.tip.0));
         let log_index = self
             .last_applied_log
             .as_ref()
@@ -840,5 +842,49 @@ mod snapshot_tests {
         }
         applier.join().expect("applier");
         assert!(builds > 0, "no snapshot was built while applying");
+    }
+
+    /// I-A1 on the shipped path: the replicated state machine takes each
+    /// sequence from the verified kernel, which saturates at `u64::MAX` and
+    /// reuses the tip there. Before this the state machine computed
+    /// `tip + 1` itself, so the kernel was off the server's path after
+    /// 2d-3c, and a tip at `u64::MAX` overflowed.
+    #[test]
+    fn the_state_machine_takes_its_sequence_from_the_kernel() {
+        let mut inner = AuditSmInner::new();
+        let append = |inner: &mut AuditSmInner| {
+            inner.apply_command(&AuditCommand::AppendEvent {
+                tenant_id: None,
+                event_type: "AdminAction".into(),
+                actor: "a".into(),
+                description: "d".into(),
+            })
+        };
+        append(&mut inner);
+        append(&mut inner);
+        let seqs: Vec<u64> = inner.shards[&ShardKey::System]
+            .events
+            .iter()
+            .map(|e| e.sequence.0)
+            .collect();
+        assert_eq!(seqs, vec![1, 2]);
+
+        inner
+            .shards
+            .get_mut(&ShardKey::System)
+            .expect("system shard")
+            .tip = SequenceNumber(u64::MAX);
+        append(&mut inner);
+        let last = inner.shards[&ShardKey::System]
+            .events
+            .last()
+            .expect("appended")
+            .sequence
+            .0;
+        assert_eq!(
+            last,
+            crate::audit_policy_kernel::next_audit_sequence(u64::MAX),
+            "the sequence must be the kernel's"
+        );
     }
 }
