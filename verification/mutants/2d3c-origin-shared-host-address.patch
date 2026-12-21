@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -383,7 +383,7 @@
+     let shared = raft_peers
+         .iter()
+         .any(|(id, addr)| *id != node_id && host_of(addr).as_deref() == Some(host.as_str()));
+-    if shared {
++    if false { // MUTANT
+         own.to_ascii_lowercase()
+     } else {
+         host

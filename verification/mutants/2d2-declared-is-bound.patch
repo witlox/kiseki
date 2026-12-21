@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
 --- a/crates/kiseki-server/src/audit_forward.rs
 +++ b/crates/kiseki-server/src/audit_forward.rs
-@@ -316,7 +316,7 @@
-             }
+@@ -390,7 +390,7 @@
          };
-         let raft_id = kiseki_transport::fabric_binding::bind_fabric_identity(
--            &fabric_id,
-+            if leaf.is_none() { "n2.example.org" } else { &fabric_id }, // MUTANT
-             &self.sink.voters(),
-             self.production,
-         )
+         let voters = self.sink.voters();
+         let raft_id = if declared {
+-            bind_declared_origin(&fabric_id, &voters)
++            bind_declared_origin("n2.example.org", &voters) // MUTANT
+         } else {
+             kiseki_transport::fabric_binding::bind_fabric_identity(
+                 &fabric_id,

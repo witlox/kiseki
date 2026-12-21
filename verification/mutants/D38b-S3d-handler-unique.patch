@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
 --- a/crates/kiseki-server/src/audit_forward.rs
 +++ b/crates/kiseki-server/src/audit_forward.rs
-@@ -300,7 +300,7 @@
-         // The certificate's id always wins. With no certificate, D39a lets
+@@ -371,7 +371,7 @@
          // a dev or test cluster declare one; production refuses.
-         let fabric_id = match leaf {
--            Some(leaf) => unique_cluster_role_id(leaf, ROLE_FABRIC)
-+            Some(leaf) => kiseki_transport::roles::cluster_role_id(leaf, ROLE_FABRIC) // MUTANT
-                 .ok_or_else(|| denied("the certificate names no unique fabric id".into()))?,
-             None if self.production => {
-                 return Err(denied(
+         let (fabric_id, declared) = match leaf {
+             Some(leaf) => (
+-                unique_cluster_role_id(leaf, ROLE_FABRIC)
++                kiseki_transport::roles::cluster_role_id(leaf, ROLE_FABRIC) // MUTANT
+                     .ok_or_else(|| denied("the certificate names no unique fabric id".into()))?,
+                 false,
+             ),

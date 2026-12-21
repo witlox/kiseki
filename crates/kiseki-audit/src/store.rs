@@ -110,6 +110,12 @@ pub trait AuditOps {
     /// Append an audit event. Routes to the appropriate tenant or system shard.
     fn append(&self, event: AuditEvent);
 
+    /// Whether every node serves this same log (D29a): a cluster view then
+    /// reads one replica rather than fanning out to every node.
+    fn is_replicated(&self) -> bool {
+        false
+    }
+
     /// Query audit events for a tenant or system shard.
     fn query(&self, q: &AuditQuery) -> Vec<AuditEvent>;
 

@@ -65,6 +65,28 @@ fn production_refuses_ip_listed_voters_at_startup() {
     );
 }
 
+/// D29a 2d-3c: a production multi-node node without TLS stops before it
+/// joins any group, since its leader would refuse every audit forward
+/// (D39a).
+#[test]
+fn production_refuses_a_cluster_without_tls_at_startup() {
+    let out = exits_with(&[
+        ("KISEKI_PROFILE", "production"),
+        (
+            "KISEKI_RAFT_PEERS",
+            "1=n1.example.org:9300,2=n2.example.org:9300",
+        ),
+    ]);
+    assert!(
+        out.contains("needs TLS") && out.contains("D39a"),
+        "stopped for another reason:\n{out}"
+    );
+    assert!(
+        !out.contains("control-plane Raft group: up"),
+        "it joined a group first:\n{out}"
+    );
+}
+
 /// S3a review F3: a malformed entry stops the node in every profile, where
 /// it used to be dropped and the node started with a smaller voter set.
 #[test]

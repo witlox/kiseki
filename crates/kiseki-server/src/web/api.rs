@@ -1402,6 +1402,7 @@ mod ui_router_auth_tests {
             admin_auth_disabled: false,
             cluster_info_public: false,
             audit_cross_tenant_read: false,
+            cross_tenant_posture_pending: StdArc::default(),
         }
     }
 

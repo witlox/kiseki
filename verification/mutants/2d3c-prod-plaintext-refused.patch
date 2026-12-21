@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -322,7 +322,7 @@
+ /// commit no follower's audit record, and every audited action on a
+ /// follower would fail. Refuse to start instead, saying why.
+ fn audit_transport_verdict(tls: bool, multi_node: bool, production: bool) -> Result<(), String> {
+-    if production && multi_node && !tls {
++    if production && multi_node && !tls && false { // MUTANT
+         return Err(
+             "a multi-node cluster under the production profile needs TLS: \
+                     audit records are forwarded to the audit-group leader, which \

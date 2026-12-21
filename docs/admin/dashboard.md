@@ -270,23 +270,24 @@ shard.  This is the compliance-facing trail (key rotations, namespace
 lifecycle, drain requests, ...) — *distinct* from the Alerts tab,
 which surfaces severity-driven operational state.
 
-> **Warning — the audit log is in memory.** The server builds its audit
-> store in memory (boot log: `audit log: in-memory`) and loses every
-> event on restart. Do not treat it as a compliance record until a
-> persistent audit store ships. Recorded as #4 in
-> [`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md).
+The audit log is replicated (D29a, boot log: `audit log: replicated
+(D29a)`): every record is committed by the audit Raft group's leader and
+kept in its log under the data directory. Each node serves its own
+replica, which may trail the leader briefly. A background record (one
+nobody waits on) commits shortly after the action that emitted it;
+`kiseki_audit_background_pending` counts those not yet committed.
 
 Backed by `GET /admin/audit/query` (tenant-scoped queries take
 `?tenant=<uuid>` and event-type filters take `?event_type=key-rotation`
 or any other variant in `AuditEventType`).  The CLI equivalent is
 `kiseki-admin audit query [--tenant T] [--type X] [--limit N]`.
 
-**Cross-node aggregation (D5)**: by default, `/admin/audit/query`
-fans out to every peer in `/cluster/info`'s `peers[]`, merges the
-results, dedupes by `(node_id, tenant_id, sequence)`, and truncates
-to `limit`. The response includes `aggregated: true` plus
-`reachable_nodes` and `unreachable_nodes` lists so operators can
-spot partial-fan-out runs.
+**Cross-node view**: every node serves the same replicated log, so
+`/admin/audit/query` answers from the responding node's replica and
+does not fan out (`aggregated: false`). Each record carries its
+`origin_node`. The fan-out described as D5, which merged per-node logs
+and returned `reachable_nodes` / `unreachable_nodes`, applies only to a
+per-node audit store, which the server no longer uses.
 
 Pass `?local_only=true` (HTTP) or `--local-only` (CLI) to query
 only the responding node's audit shard. Per-peer fetches use a 5-second

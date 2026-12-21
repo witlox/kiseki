@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/web/admin_extra.rs b/crates/kiseki-server/src/web/admin_extra.rs
+--- a/crates/kiseki-server/src/web/admin_extra.rs
++++ b/crates/kiseki-server/src/web/admin_extra.rs
+@@ -2797,7 +2797,7 @@
+     // D29a 2d-3c (2d-1 review F2): every node serves the replicated log,
+     // so a fan-out would show each record once per node. This replica is
+     // the cluster view; it may trail the leader.
+-    let do_fanout = !params.local_only && !params.no_fanout && !audit.is_replicated();
++    let do_fanout = !params.local_only && !params.no_fanout; // MUTANT
+     let aggregated_local = local_events
+         .iter()
+         .map(|e| audit_event_to_json(e, state.node_info.node_id))

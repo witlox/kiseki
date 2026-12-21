@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -312,7 +312,8 @@
+     let has_port = declared
+         .rsplit_once(':')
+         .is_some_and(|(_, port)| port.parse::<u16>().is_ok());
+-    if !has_port {
++    let _ = has_port; // MUTANT: always by host
++    if true {
+         return bind_fabric_identity(declared, voters, false);
+     }
+     let want = declared.to_ascii_lowercase();

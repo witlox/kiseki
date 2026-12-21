@@ -124,6 +124,10 @@ pub struct KisekiMetrics {
     pub master_key_epoch: IntGauge,
     /// How many master key epochs the node holds (current + retained).
     pub master_key_epochs_held: IntGauge,
+    /// Background audit records this node accepted and has not yet
+    /// committed (D29a 2d-3b/c). It grows while the audit group is
+    /// unreachable or refuses this node, and under a flood (D40).
+    pub audit_background_pending: IntGauge,
     /// Metadata tier on-disk bytes (`KISEKI_DATA_DIR/metadata` —
     /// compositions/views; ADR-030 "meta" tier on the system disk).
     pub storage_meta_bytes: IntGauge,
@@ -557,6 +561,15 @@ impl KisekiMetrics {
             .register(Box::new(master_key_epochs_held.clone()))
             .expect("register");
 
+        let audit_background_pending = IntGauge::new(
+            "kiseki_audit_background_pending",
+            "Background audit records accepted and not yet committed",
+        )
+        .expect("metric");
+        registry
+            .register(Box::new(audit_background_pending.clone()))
+            .expect("register");
+
         let storage_meta_bytes = IntGauge::new(
             "kiseki_storage_meta_bytes",
             "Metadata tier on-disk bytes (system disk, ADR-030 last-resort tier)",
@@ -806,6 +819,7 @@ impl KisekiMetrics {
             storage_chunk_count,
             master_key_epoch,
             master_key_epochs_held,
+            audit_background_pending,
             storage_meta_bytes,
             storage_small_bytes,
             node_metadata_capacity_bytes,
@@ -877,63 +891,86 @@ impl Default for KisekiMetrics {
 /// cluster posture, not any one tenant's event.
 ///
 /// Route (a) (D29d(d), 2026-12-19): the downgrade takes effect only once
-/// its record is committed. If the audit log refuses it, the opt-in is
-/// switched off for this process and cross-tenant reads stay refused.
-async fn emit_cross_tenant_audit_posture(
-    auth: &mut crate::web::auth::AuthConfig,
+/// its record is committed. Until then cross-tenant reads stay refused.
+/// The record is retried in the background until it commits: the
+/// replicated audit group cannot commit before a majority of nodes is up,
+/// so a single attempt at boot would switch the opt-in off for good
+/// (2d-3c). Each retry is a new commit, so a timed-out attempt that did
+/// apply may leave a second record of the same posture.
+fn emit_cross_tenant_audit_posture(
+    auth: &crate::web::auth::AuthConfig,
     audit: Option<&crate::web::admin_extra::AuditHandle>,
     node_id: u64,
 ) {
     use kiseki_audit::event::{AuditEvent, AuditEventType};
     use kiseki_common::time::{ClockQuality, DeltaTimestamp, HybridLogicalClock, WallTime};
+    use std::sync::atomic::Ordering;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     if !auth.audit_cross_tenant_read {
         return;
     }
-    if let Some(store) = audit {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
-        let committed = store.append_committed(AuditEvent {
-            sequence: kiseki_common::ids::SequenceNumber(0),
-            timestamp: DeltaTimestamp {
-                hlc: HybridLogicalClock {
-                    physical_ms: now_ms,
-                    logical: 0,
-                    node_id: kiseki_common::ids::NodeId(node_id),
-                },
-                wall: WallTime {
-                    millis_since_epoch: now_ms,
-                    timezone: "UTC".into(),
-                },
-                quality: ClockQuality::Ntp,
+    let Some(store) = audit.cloned() else {
+        tracing::warn!(
+            target: "kiseki::audit::security",
+            "KISEKI_AUDIT_CROSS_TENANT_READ=true with no audit log: cluster admins can read \
+        tenant-scoped audit events (I-A3 downgrade)"
+        );
+        return;
+    };
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
+    let event = AuditEvent {
+        sequence: kiseki_common::ids::SequenceNumber(0),
+        timestamp: DeltaTimestamp {
+            hlc: HybridLogicalClock {
+                physical_ms: now_ms,
+                logical: 0,
+                node_id: kiseki_common::ids::NodeId(node_id),
             },
-            event_type: AuditEventType::SecurityDowngradeEnabled,
-            tenant_id: None,
-            actor: "kiseki-server".to_string(),
-            description: "cluster-admin cross-tenant audit reads permitted \
+            wall: WallTime {
+                millis_since_epoch: now_ms,
+                timezone: "UTC".into(),
+            },
+            quality: ClockQuality::Ntp,
+        },
+        event_type: AuditEventType::SecurityDowngradeEnabled,
+        tenant_id: None,
+        actor: "kiseki-server".to_string(),
+        description: "cluster-admin cross-tenant audit reads permitted \
 (I-A3 downgrade) — operator opted in via KISEKI_AUDIT_CROSS_TENANT_READ=true"
-                .to_string(),
-            origin_node: None,
-        });
-        if let Err(e) = committed.await {
-            auth.audit_cross_tenant_read = false;
-            tracing::error!(
-                target: "kiseki::audit::security",
-                error = %e,
-                "KISEKI_AUDIT_CROSS_TENANT_READ=true not applied: the audit log \
-            refused the downgrade record, so cross-tenant audit reads stay refused (I-A3)"
-            );
-            return;
+            .to_string(),
+        origin_node: None,
+    };
+    let pending = std::sync::Arc::clone(&auth.cross_tenant_posture_pending);
+    pending.store(true, Ordering::Release);
+    tokio::spawn(async move {
+        loop {
+            match store.append_committed(event.clone()).await {
+                Ok(()) => {
+                    pending.store(false, Ordering::Release);
+                    tracing::warn!(
+                        target: "kiseki::audit::security",
+                        "KISEKI_AUDIT_CROSS_TENANT_READ=true: cluster admins can read \
+                    tenant-scoped audit events (I-A3 downgrade). Each such read is recorded in \
+                    the read tenant's own audit shard."
+                    );
+                    return;
+                }
+                Err(e) => {
+                    tracing::error!(
+                        target: "kiseki::audit::security",
+                        error = %e,
+                        "KISEKI_AUDIT_CROSS_TENANT_READ=true not yet applied: the downgrade \
+                    record is not committed, so cross-tenant audit reads stay refused (I-A3); \
+                    retrying"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+            }
         }
-    }
-    tracing::warn!(
-        target: "kiseki::audit::security",
-        "KISEKI_AUDIT_CROSS_TENANT_READ=true: cluster admins can read \
-    tenant-scoped audit events (I-A3 downgrade). Each such read is recorded in \
-    the read tenant's own audit shard."
-    );
+    });
 }
 
 /// Start the metrics + admin UI HTTP server on the given address.
@@ -977,9 +1014,9 @@ pub async fn run_metrics_server(
     let metrics_for_ui = metrics.clone();
     // Built before `UiState` so the state can carry it: the D5 audit
     // fan-out needs the admin token to query a peer's `/admin/audit/query`.
-    let mut auth = web::auth::AuthConfig::from_env();
+    let auth = web::auth::AuthConfig::from_env();
 
-    emit_cross_tenant_audit_posture(&mut auth, audit.as_ref(), node_info.node_id).await;
+    emit_cross_tenant_audit_posture(&auth, audit.as_ref(), node_info.node_id);
 
     let ui_state = web::api::UiState {
         aggregator: std::sync::Arc::clone(&aggregator),
@@ -1010,6 +1047,7 @@ pub async fn run_metrics_server(
         admin_auth_disabled = auth.admin_auth_disabled,
         cluster_info_public = auth.cluster_info_public,
         audit_cross_tenant_read = auth.audit_cross_tenant_read,
+        cross_tenant_posture_pending = !auth.cross_tenant_read_permitted() && auth.audit_cross_tenant_read,
         "metrics + admin UI auth posture",
     );
 
@@ -1216,18 +1254,95 @@ mod tests {
             ..Default::default()
         };
         let refusing: crate::web::admin_extra::AuditHandle = std::sync::Arc::new(RefusingAudit);
-        let mut auth = opted_in();
-        emit_cross_tenant_audit_posture(&mut auth, Some(&refusing), 1).await;
+        let auth = opted_in();
+        emit_cross_tenant_audit_posture(&auth, Some(&refusing), 1);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(
-            !auth.audit_cross_tenant_read,
+            !auth.cross_tenant_read_permitted(),
             "the downgrade applied without its record"
         );
 
+        // 2d-3c: a log that commits later (a group still electing) applies
+        // the downgrade once it does, instead of switching it off for good.
         let log = std::sync::Arc::new(kiseki_audit::store::AuditLog::new());
         let handle: crate::web::admin_extra::AuditHandle = log.clone();
-        let mut auth = opted_in();
-        emit_cross_tenant_audit_posture(&mut auth, Some(&handle), 1).await;
-        assert!(auth.audit_cross_tenant_read);
+        let auth = opted_in();
+        emit_cross_tenant_audit_posture(&auth, Some(&handle), 1);
+        let started = std::time::Instant::now();
+        while !auth.cross_tenant_read_permitted() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "never applied"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         assert_eq!(kiseki_audit::AuditOps::total_events(log.as_ref()), 1);
+    }
+
+    /// Refuses the first commit, then commits: a group that elects late.
+    struct LateLog(std::sync::atomic::AtomicBool, kiseki_audit::store::AuditLog);
+
+    impl kiseki_audit::AuditOps for LateLog {
+        fn append(&self, e: kiseki_audit::AuditEvent) {
+            self.1.append(e);
+        }
+        fn query(&self, q: &kiseki_audit::AuditQuery) -> Vec<kiseki_audit::AuditEvent> {
+            self.1.query(q)
+        }
+        fn tip(&self, t: Option<kiseki_common::ids::OrgId>) -> kiseki_common::ids::SequenceNumber {
+            self.1.tip(t)
+        }
+        fn total_events(&self) -> usize {
+            self.1.total_events()
+        }
+        fn tenant_export(&self, t: kiseki_common::ids::OrgId) -> Vec<kiseki_audit::AuditEvent> {
+            self.1.tenant_export(t)
+        }
+        fn append_committed<'a>(
+            &'a self,
+            e: kiseki_audit::AuditEvent,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), kiseki_audit::error::AuditError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            if self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                self.1.append(e);
+                Box::pin(std::future::ready(Ok(())))
+            } else {
+                Box::pin(std::future::ready(Err(
+                    kiseki_audit::error::AuditError::Unavailable,
+                )))
+            }
+        }
+    }
+
+    /// 2d-3c: a refused first attempt is retried, and the downgrade
+    /// applies once the record commits.
+    #[tokio::test]
+    async fn the_audit_downgrade_record_is_retried_until_committed() {
+        let late = std::sync::Arc::new(LateLog(
+            std::sync::atomic::AtomicBool::new(false),
+            kiseki_audit::store::AuditLog::new(),
+        ));
+        let handle: crate::web::admin_extra::AuditHandle = late.clone();
+        let auth = crate::web::auth::AuthConfig {
+            audit_cross_tenant_read: true,
+            ..Default::default()
+        };
+        emit_cross_tenant_audit_posture(&auth, Some(&handle), 1);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!auth.cross_tenant_read_permitted(), "refused at first");
+        let started = std::time::Instant::now();
+        while !auth.cross_tenant_read_permitted() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "never retried"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(kiseki_audit::AuditOps::total_events(&late.1), 1);
     }
 }

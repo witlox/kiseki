@@ -299,6 +299,35 @@ fn parse_forwarded(
     Ok((event_type, tenant_id, timestamp))
 }
 
+/// The voter a plaintext declaration names (D39a; dev and test only, as the
+/// handler never reads one in production). A `host:port` names the one
+/// voter at exactly that address, so co-located nodes that share a host,
+/// as the loopback harness's do, stay distinct; a bare host binds as a
+/// certificate's id would (2d-3c, architect default).
+fn bind_declared_origin(
+    declared: &str,
+    voters: &[(u64, String)],
+) -> Result<u64, kiseki_transport::fabric_binding::BindError> {
+    use kiseki_transport::fabric_binding::{bind_fabric_identity, BindError};
+    let has_port = declared
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| port.parse::<u16>().is_ok());
+    if !has_port {
+        return bind_fabric_identity(declared, voters, false);
+    }
+    let want = declared.to_ascii_lowercase();
+    let matches: Vec<u64> = voters
+        .iter()
+        .filter(|(_, addr)| addr.to_ascii_lowercase() == want)
+        .map(|(id, _)| *id)
+        .collect();
+    match matches.as_slice() {
+        [one] => Ok(*one),
+        [] => Err(BindError::NoMatch(declared.to_owned())),
+        _ => Err(BindError::Ambiguous(declared.to_owned())),
+    }
+}
+
 /// The leader-side handler.
 pub struct AuditForwardHandler {
     sink: Arc<dyn AuditForwardSink>,
@@ -340,15 +369,18 @@ impl AuditForwardHandler {
         // 1–3: exactly one fabric id, bound to exactly one current voter.
         // The certificate's id always wins. With no certificate, D39a lets
         // a dev or test cluster declare one; production refuses.
-        let fabric_id = match leaf {
-            Some(leaf) => unique_cluster_role_id(leaf, ROLE_FABRIC)
-                .ok_or_else(|| denied("the certificate names no unique fabric id".into()))?,
+        let (fabric_id, declared) = match leaf {
+            Some(leaf) => (
+                unique_cluster_role_id(leaf, ROLE_FABRIC)
+                    .ok_or_else(|| denied("the certificate names no unique fabric id".into()))?,
+                false,
+            ),
             None if self.production => {
                 return Err(denied(
                     "a plaintext forward is refused under the production profile (D39a)".into(),
                 ))
             }
-            None if !req.declared_origin.is_empty() => req.declared_origin.clone(),
+            None if !req.declared_origin.is_empty() => (req.declared_origin.clone(), true),
             None => {
                 return Err(denied(
                     "an mTLS client certificate, or in dev/test a declared origin, is required"
@@ -356,11 +388,16 @@ impl AuditForwardHandler {
                 ))
             }
         };
-        let raft_id = kiseki_transport::fabric_binding::bind_fabric_identity(
-            &fabric_id,
-            &self.sink.voters(),
-            self.production,
-        )
+        let voters = self.sink.voters();
+        let raft_id = if declared {
+            bind_declared_origin(&fabric_id, &voters)
+        } else {
+            kiseki_transport::fabric_binding::bind_fabric_identity(
+                &fabric_id,
+                &voters,
+                self.production,
+            )
+        }
         .map_err(|e| denied(e.to_string()))?;
         // A forward bound to this node is never real: the leader appends its
         // own records locally. On plaintext it would be a declaration
@@ -833,6 +870,33 @@ mod tests {
             assert_eq!(err.code(), Code::PermissionDenied, "{name}");
         }
         assert!(sink.log.lock().unwrap().is_empty());
+    }
+
+    /// 2d-3c: co-located dev nodes share a host, as the loopback harness's
+    /// do. A declared `host:port` binds the one voter at that address; the
+    /// bare shared host is ambiguous and refused. A certificate's id never
+    /// binds by address.
+    #[tokio::test]
+    async fn a_declared_address_binds_co_located_voters() {
+        let now = Instant::now();
+        let mut fake = FakeSink::new(Some(1));
+        fake.voters = (1..=3).map(|n| (n, format!("127.0.0.1:930{n}"))).collect();
+        let (sink, h) = handler(fake, false);
+        let declared = |origin: &str, seq| pb::ForwardAuditEventRequest {
+            declared_origin: origin.into(),
+            ..request(seq)
+        };
+        assert!(
+            h.handle(None, declared("127.0.0.1:9302", 1), now)
+                .await
+                .unwrap()
+                .applied
+        );
+        assert_eq!(sink.log.lock().unwrap()[0].0.raft_id, 2);
+        for bad in ["127.0.0.1", "127.0.0.1:9309"] {
+            let err = h.handle(None, declared(bad, 2), now).await.unwrap_err();
+            assert_eq!(err.code(), Code::PermissionDenied, "{bad}");
+        }
     }
 
     /// D39a: with no certificate, a dev or test leader binds the declared

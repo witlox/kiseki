@@ -2752,7 +2752,7 @@ async fn api_audit_query(
     // unless the operator opted in. Checked before the store is touched,
     // so a refusal cannot leak a count, a tip, or a timing signal.
     if let Some(tenant) = tenant_id {
-        if !state.auth.audit_cross_tenant_read {
+        if !state.auth.cross_tenant_read_permitted() {
             return (
                 axum::http::StatusCode::FORBIDDEN,
                 axum::Json(cross_tenant_audit_refusal()),
@@ -2794,7 +2794,10 @@ async fn api_audit_query(
     // a per-peer recursion. Each peer record is keyed by `(node_id,
     // tenant_id, sequence)` for dedup; the global view sorts by
     // sequence and truncates to `limit`.
-    let do_fanout = !params.local_only && !params.no_fanout;
+    // D29a 2d-3c (2d-1 review F2): every node serves the replicated log,
+    // so a fan-out would show each record once per node. This replica is
+    // the cluster view; it may trail the leader.
+    let do_fanout = !params.local_only && !params.no_fanout && !audit.is_replicated();
     let aggregated_local = local_events
         .iter()
         .map(|e| audit_event_to_json(e, state.node_info.node_id))
@@ -3047,7 +3050,7 @@ async fn fragment_audit_table(
     // I-A3, as in `api_audit_query`: the dashboard runs on the same
     // tenant-less admin principal, so the same refusal applies. Without it
     // this fragment is a second door to the data the JSON endpoint guards.
-    if tenant_id.is_some() && !state.auth.audit_cross_tenant_read {
+    if tenant_id.is_some() && !state.auth.cross_tenant_read_permitted() {
         return Html(String::from(
             "<div class=\"alert-row\"><span class=\"dot red\"></span><span class=\"msg\">\
 Tenant-scoped audit events are not shown to cluster admins (I-A3). Set \
@@ -4425,6 +4428,55 @@ mod tests {
             .await
             .into_response()
             .status()
+    }
+
+    /// An `AuditLog` that reports itself replicated, as `ReplicatedAudit`
+    /// does.
+    struct Replicated(kiseki_audit::store::AuditLog);
+
+    impl AuditOps for Replicated {
+        fn append(&self, e: kiseki_audit::AuditEvent) {
+            self.0.append(e);
+        }
+        fn is_replicated(&self) -> bool {
+            true
+        }
+        fn query(&self, q: &AuditQuery) -> Vec<kiseki_audit::AuditEvent> {
+            self.0.query(q)
+        }
+        fn tip(&self, t: Option<kiseki_common::ids::OrgId>) -> kiseki_common::ids::SequenceNumber {
+            self.0.tip(t)
+        }
+        fn total_events(&self) -> usize {
+            self.0.total_events()
+        }
+        fn tenant_export(&self, t: kiseki_common::ids::OrgId) -> Vec<kiseki_audit::AuditEvent> {
+            self.0.tenant_export(t)
+        }
+    }
+
+    async fn cluster_audit_query(state: UiState) -> serde_json::Value {
+        let params: AuditQueryParams =
+            serde_json::from_value(serde_json::json!({})).expect("params");
+        let resp = api_audit_query(State(state), Query(params))
+            .await
+            .into_response();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        serde_json::from_slice(&body).expect("json")
+    }
+
+    /// D29a 2d-3c (2d-1 review F2): over the replicated log the cluster
+    /// view is this replica; it does not fan out, which would show each
+    /// record once per node. A per-node log still fans out.
+    #[tokio::test]
+    async fn the_replicated_log_is_not_fanned_out() {
+        let replicated =
+            drain_state(Arc::new(Replicated(kiseki_audit::store::AuditLog::new()))).await;
+        assert_eq!(cluster_audit_query(replicated).await["aggregated"], false);
+        let per_node = drain_state(Arc::new(kiseki_audit::store::AuditLog::new())).await;
+        assert_eq!(cluster_audit_query(per_node).await["aggregated"], true);
     }
 
     /// D29d(d), route (a): an opted-in cross-tenant audit read whose record

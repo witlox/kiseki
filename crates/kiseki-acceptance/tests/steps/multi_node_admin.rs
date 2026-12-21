@@ -2163,6 +2163,24 @@ async fn then_export_holds_own_read(w: &mut KisekiWorld, tenant: String, node_id
 }
 
 /// Read one node's own audit events via `/admin/audit/query`.
+/// `node`'s audit events once `ready` holds of them, or after 10 s,
+/// whichever is first. A background record commits through the replicated
+/// audit group after the action returns (D29a 2d-3b/c), so a step that
+/// reads right after the action polls the replica.
+pub(crate) async fn audit_events_on_node_once(
+    node: &crate::steps::cluster_harness::NodeHandle,
+    ready: impl Fn(&[serde_json::Value]) -> bool,
+) -> Vec<serde_json::Value> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let events = audit_events_on_node(node).await;
+        if ready(&events) || std::time::Instant::now() >= deadline {
+            return events;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 pub(crate) async fn audit_events_on_node(
     node: &crate::steps::cluster_harness::NodeHandle,
 ) -> Vec<serde_json::Value> {
@@ -2326,7 +2344,10 @@ async fn then_audit_records_repair_accepted(w: &mut KisekiWorld, node_id: u64) {
         .cloned()
         .expect("repair_id missing — the RepairChunk step must run first");
     let guard = cluster(w);
-    let events = audit_events_on_node(guard.node(node_id)).await;
+    let events = audit_events_on_node_once(guard.node(node_id), |e| {
+        audit_event_naming(e, &repair_id).is_some()
+    })
+    .await;
 
     let event = audit_event_naming(&events, &repair_id).unwrap_or_else(|| {
         panic!(
@@ -2385,16 +2406,19 @@ async fn then_audit_records_repair_accepted(w: &mut KisekiWorld, node_id: u64) {
 )]
 async fn then_audit_log_append_only(w: &mut KisekiWorld, node_id: u64) {
     let guard = cluster(w);
-    let events = audit_events_on_node(guard.node(node_id)).await;
-    let repairs = events
-        .iter()
-        .filter(|e| {
-            e.get("type").and_then(serde_json::Value::as_str) == Some("AdminAction")
-                && e.get("description")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|d| d.contains("failed"))
-        })
-        .count();
+    let refused = |events: &[serde_json::Value]| {
+        events
+            .iter()
+            .filter(|e| {
+                e.get("type").and_then(serde_json::Value::as_str) == Some("AdminAction")
+                    && e.get("description")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|d| d.contains("failed"))
+            })
+            .count()
+    };
+    let events = audit_events_on_node_once(guard.node(node_id), |e| refused(e) >= 2).await;
+    let repairs = refused(&events);
     assert!(
         repairs >= 2,
         "node-{node_id}'s audit log must still hold both refused repairs \
@@ -2423,7 +2447,10 @@ async fn then_audit_records_repair_refused(w: &mut KisekiWorld, node_id: u64) {
         .cloned()
         .expect("repair_chunk_hex missing — the RepairChunk step must run first");
     let guard = cluster(w);
-    let events = audit_events_on_node(guard.node(node_id)).await;
+    let events = audit_events_on_node_once(guard.node(node_id), |e| {
+        audit_event_naming(e, &chunk_hex).is_some()
+    })
+    .await;
 
     let event = audit_event_naming(&events, &chunk_hex).unwrap_or_else(|| {
         panic!(
