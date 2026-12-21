@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -1529,7 +1529,7 @@
-             // attempted.
-             self.audited(
-                 &admin,
--                format!("SplitShard {}", shard.0),
-+                format!("SplitShard {}", "MUTANT"), // MUTANT: the record does not name the shard
+@@ -1532,7 +1532,7 @@
+                 // The new shard is named up front: a failure after
+                 // `RecordSplit` commits is recorded as refused, and the trail
+                 // must still identify the shard that now exists in topology.
+-                format!("SplitShard {} into {}", shard.0, new_shard.0),
++                format!("SplitShard {}", shard.0), // MUTANT: the record does not name the new shard
                  async {
                      // ADR-033 §4 path: read source range, submit RecordSplit
                      // through control-plane consensus so every node's apply

@@ -1529,7 +1529,10 @@ impl StorageAdminService for StorageAdminGrpc {
             // attempted.
             self.audited(
                 &admin,
-                format!("SplitShard {}", shard.0),
+                // The new shard is named up front: a failure after
+                // `RecordSplit` commits is recorded as refused, and the trail
+                // must still identify the shard that now exists in topology.
+                format!("SplitShard {} into {}", shard.0, new_shard.0),
                 async {
                     // ADR-033 §4 path: read source range, submit RecordSplit
                     // through control-plane consensus so every node's apply
@@ -1723,9 +1726,7 @@ impl StorageAdminService for StorageAdminGrpc {
                         committed_at_log_index: 0,
                     }))
                 },
-                |resp: &Response<pb::SplitShardResponse>| {
-                    format!("new shard {}", resp.get_ref().right_shard_id)
-                },
+                |_: &Response<pb::SplitShardResponse>| String::new(),
             )
             .await
         })
@@ -4854,15 +4855,12 @@ mod tests {
             .into_iter()
             .map(|e| (e.actor, e.description))
             .collect();
-        let action = format!("SplitShard {}", shard.0);
+        let action = format!("SplitShard {} into {}", shard.0, r.right_shard_id);
         assert_eq!(
             trail,
             vec![
                 ("CN=ops-alice".to_owned(), format!("{action}: requested")),
-                (
-                    "CN=ops-alice".to_owned(),
-                    format!("{action}: applied (new shard {})", r.right_shard_id)
-                ),
+                ("CN=ops-alice".to_owned(), format!("{action}: applied")),
             ]
         );
     }

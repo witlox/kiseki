@@ -12374,15 +12374,16 @@ check passed.
   - **Lemma:** I-A7, still UNBUILT: one of its classes is done, and the
     row needs all of them. No kernel or bridge moved, so
     `make verify-lean` was not run.
-  - **Why split first:** production changes topology only through the
-    `SplitShard` RPC.
+  - **Why split first:** `SplitShard` is the admin topology RPC with a
+    live effect. Corrected by review: it is not the only path. See
+    `SubmitControlCommand` below.
     - There is no background split monitor (I-L6 UNBUILT), so no
       automatic split path exists to record.
     - `MergeShards` is refused outright, so a merge changes nothing.
   - **Built:** `split_shard` runs inside the existing `audited` helper,
-    route (a), on the node that runs the split (the source leader, after
-    forwarding).
-    - `SplitShard <shard>: requested` is committed before `RecordSplit`
+    route (a), on the node that runs the split. Forwarding to the source
+    leader works only on plaintext clusters; see the review below.
+    - `SplitShard <shard> into <new>: requested` is committed before `RecordSplit`
       carries the change, so the record exists before any entry that
       could be pruned.
     - The outcome follows, naming the new shard.
@@ -12428,3 +12429,54 @@ check passed.
       (c)'s GC-time record needs I-A4, which is UNBUILT, so today no split
       is ever recorded on the ADR's route.
     - Not a rule-8 stop: work continues on items the ADR covers.
+  - **Adversary review of the split slice (2026-12-21):** verdict was
+    "no escalation", with medium findings for the architect.
+    - **Confirmed by the review:**
+      - Forwarding records once, on the executing node.
+      - Early returns inside the audited block are recorded as refused.
+      - No auto-split runs in production.
+      - `MergeShards` is refused before any change.
+      - Both tests pass, both mutants are killed, all 297 patches apply,
+        and the lemma gate is unchanged.
+    - **Fixed (item 9):** the records now name the new shard,
+      `SplitShard <src> into <new>: requested|applied|refused`.
+      - Reason: a failure after `RecordSplit` commits (initialize, or the
+        rebalance) is recorded as refused although the map changed. The
+        trail must name the shard that now exists.
+      - `I-A7-split-recorded` was regenerated: the record omits the new
+        shard. Killed.
+    - **Recorded for the architect, not fixed:**
+      - **Item 3: `SubmitControlCommand` is an unaudited topology path.**
+        It commits any `ControlCommand` gated only by
+        `admit_fabric_caller`, which is open without TLS. So a node
+        certificate can commit `RecordMerge`, bypassing the `MergeShards`
+        refusal. The same holds for `CreateNamespace` from the data-path
+        first touch (`runtime.rs:718`) and `POST
+        /admin/topology/namespaces`. The I-A7 row now says so.
+      - **Item 2, pre-existing:** split forwarding calls the leader's
+        `SplitShard` with the node's fabric certificate. Under mTLS
+        `authorize` admits fabric certificates only for
+        `SubmitControlCommand` and `ForwardAuditEvent`, so a forwarded
+        split is refused. Reasoned from code, not run. Nothing carries the
+        admin's identity across the forward. The HTTP split route dials
+        plaintext gRPC with no client certificate.
+      - **Item 8:** a client timeout (forward 20 s, web 30 s) can cancel
+        the inline handler after `RecordSplit` commits. The handler can
+        run up to about 45 s. That leaves a request with no outcome. A
+        retry draws a fresh UUID and commits a second `RecordSplit`: an
+        empty `[mid, mid)` shard. Reasoned, not run.
+      - **Item 18:** the "before `RecordSplit`" ordering is untested.
+        The fixture wires no `cluster_control`, so a mutant moving
+        `submit_control` out of the audited block would survive. No
+        `@lemma:I-A7` scenario exists.
+    - **Q3, my D30c/D32b note was overstated:**
+      - "Would queue without bound" is wrong for D30c as written. Its
+        channel is bounded and its sender awaits, so it would cap the data
+        plane near 1000 ops/s per node instead.
+      - Unbounded queueing happens only through `ReplicatedAudit::append`.
+      - D32b counts forwards, not records. D30c's δ_A/2 flush could
+        batch, one forward per flush.
+      - The tension is real only for per-record forwarding, and D32b's
+        numbers are unmeasured defaults.
+      - The architect re-pass stays owed, now framed as "batch per flush,
+        or raise the cap".
