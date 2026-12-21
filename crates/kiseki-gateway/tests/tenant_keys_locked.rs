@@ -22,7 +22,10 @@ async fn unlocked_tenant_keys_are_refused_when_locking_is_required() {
         rlim_max: 0,
     };
     // SAFETY: setrlimit reads a valid rlimit; this process locks nothing more.
-    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &zero) }, 0);
+    assert_eq!(
+        unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, std::ptr::from_ref(&zero)) },
+        0
+    );
     assert!(
         !kiseki_crypto::keys::key_memory_lockable(),
         "mlock still succeeds: is the test running with CAP_IPC_LOCK?"

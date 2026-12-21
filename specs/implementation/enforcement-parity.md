@@ -13501,3 +13501,41 @@ a multi-tenant gateway process unless a principal is read as a trust
 domain.
 
 **Counter: 9 / 17 / 19, unchanged.**
+
+#### I-T3: the key-lock condition built (2026-12-21)
+
+This is the build the #502 review named.
+1. **Page locks are reference-counted** in `kiseki-crypto::mem_protect`.
+   `munlock` happens only when a page's last secret is released. Before
+   this, any per-request `LockedSecret32` drop unlocked the cached keys on
+   its page. The new test reads `VmLck` and failed on the old code.
+2. **Under production the cache serves only locked keys.** This applies to
+   fetched keys, to `kek_until`'s KEK, and to the gateway's per-request KEK
+   and root copies. The decision is `key_material_admitted`, with the flag
+   set from the profile in `runtime.rs`. `TenantRoot` is now a
+   `LockedSecret32`.
+3. **Under production a core-dump disable failure stops the node**
+   (`core_dump_verdict`).
+4. **No unlocked intermediate map.** `TenantKeyMaterial::from_parts` copies
+   from the keyserver response straight into locked memory.
+
+Tests:
+- `tenant_keys_locked.rs` runs in its own process with `RLIMIT_MEMLOCK` 0.
+- A binary test runs `kiseki-server` under production with `ulimit -l 0`
+  and matches the lock verdict's own message; nothing had covered that call
+  site.
+
+Mutants: 7 killed, listed in the row. Not killed by a test:
+- the per-request copy check, because a copy on an already-locked page
+  reads as locked;
+- the core-dump call in `main`.
+
+Defaults recorded as limits in the row, for the analyst:
+- derived per-request keys are transient, zeroized and dump-excluded, not
+  locked;
+- in-transit gRPC buffers are not locked;
+- a fabric certificate is assumed issued only to a production node;
+- a principal is read as a trust domain.
+
+**I-T3: UNBUILT → WIRED. Counter: 9 ENFORCED, 18 WIRED, 18 UNBUILT.**
+Adversary review before merge.
