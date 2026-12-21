@@ -13303,8 +13303,8 @@ cite `next_audit_sequence`.
 
 A unit claim plus a bridge whose hypothesis is the lemma would satisfy the
 gate for these, and would be vacuous. **Owner decision owed (D42):** keep
-ENFORCED as is, and the ceiling is 14 of 45 (19 with I-L4 and the
-UNBUILT-side gains)? Or add a verdict for lemmas whose decision is data
+ENFORCED as is? Then today's WIRED rows top out at 14 of 45 ENFORCED
+(9 now plus the five above), before any UNBUILT row is counted. Or add a verdict for lemmas whose decision is data
 flow or a third party's, enforced by a killing test and a tagged scenario
 but with no proof bound?
 
