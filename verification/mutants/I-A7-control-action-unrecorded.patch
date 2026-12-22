@@ -1,0 +1,16 @@
+diff --git a/crates/kiseki-control/src/grpc/control_service.rs b/crates/kiseki-control/src/grpc/control_service.rs
+--- a/crates/kiseki-control/src/grpc/control_service.rs
++++ b/crates/kiseki-control/src/grpc/control_service.rs
+@@ -109,10 +109,8 @@
+         change: impl FnOnce() -> Result<T, ControlError> + Send + 'static,
+     ) -> Result<T, Status> {
+         let recorder = Arc::clone(self.require_audit(what)?);
+-        audited(recorder, actor, action, move || async move {
+-            change().map_err(|e| to_status(&e))
+-        })
+-        .await
++        let _ = (recorder, actor, action, tokio::task::yield_now().await);
++        change().map_err(|e| to_status(&e))
+     }
+ 
+     /// I-T4: the tenant's answer to an access request, in that tenant's

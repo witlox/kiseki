@@ -1,0 +1,15 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2038,8 +2038,9 @@
+                 m.set(shard, r.enabled);
+                 Ok(())
+             };
+-            self.audited(&admin, action, set, |()| String::new())
+-                .await?;
++            let _ = (&admin, action);
++            let done: Result<(), Status> = set.await;
++            done?;
+             // committed_at_log_index = 0 — node-local mutation;
+             // W5 will replicate via Raft for cluster-wide effect.
+             Ok(Response::new(pb::SetShardMaintenanceResponse {

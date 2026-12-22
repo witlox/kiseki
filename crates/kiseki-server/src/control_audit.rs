@@ -32,6 +32,10 @@ impl ControlAuditLog {
 /// that tenant's shard and its export. A namespace-scoped hold is
 /// system-scoped with the namespace named: which tenant owns a namespace
 /// is not resolved here (architect interim, 2026-12-21).
+#[allow(
+    clippy::too_many_lines,
+    reason = "one exhaustive match: a new action must be mapped here"
+)]
 pub(crate) fn describe(
     action: &ControlAuditAction,
     phase: &AuditPhase,
@@ -86,6 +90,80 @@ pub(crate) fn describe(
             Some(*tenant),
             format!("CreateNamespace {namespace_id} ({shards} shards, via {via}): {outcome}"),
         ),
+        // I-T4: access to a tenant's data, in that tenant's trail.
+        ControlAuditAction::RequestAccess {
+            request_id,
+            tenant,
+            scope,
+        } => (
+            AuditEventType::AdminAction,
+            *tenant,
+            format!("RequestAccess {request_id} to {scope}: {outcome}"),
+        ),
+        ControlAuditAction::AnswerAccess {
+            request_id,
+            tenant,
+            requester,
+            approve,
+            reason,
+        } => (
+            AuditEventType::AdminAction,
+            *tenant,
+            format!(
+                "{} {request_id} of {requester:?}{}: {outcome}",
+                if *approve {
+                    "ApproveAccess"
+                } else {
+                    "DenyAccess"
+                },
+                if reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (reason {reason:?})")
+                }
+            ),
+        ),
+        ControlAuditAction::RegisterPeer { site, endpoint } => (
+            AuditEventType::PolicyChange,
+            None,
+            format!("RegisterPeer {site:?} at {endpoint:?}: {outcome}"),
+        ),
+        ControlAuditAction::SetMaintenanceMode { enabled } => (
+            AuditEventType::MaintenanceMode,
+            None,
+            format!("SetMaintenanceMode enabled={enabled}: {outcome}"),
+        ),
+        ControlAuditAction::SetNamespacePolicy {
+            namespace_id,
+            tenant,
+            change,
+        } => (
+            AuditEventType::PolicyChange,
+            Some(*tenant),
+            format!("SetNamespacePolicy {namespace_id} {change}: {outcome}"),
+        ),
+        ControlAuditAction::SetShardMaintenance {
+            shard,
+            tenant,
+            enabled,
+        } => (
+            AuditEventType::MaintenanceMode,
+            Some(*tenant),
+            format!(
+                "SetShardMaintenance {} log read-only={enabled}: {outcome}",
+                shard.0
+            ),
+        ),
+        ControlAuditAction::CreateTenancy {
+            rpc,
+            id,
+            tenant,
+            policy,
+        } => (
+            AuditEventType::PolicyChange,
+            *tenant,
+            format!("{rpc} {id} ({policy}): {outcome}"),
+        ),
     }
 }
 
@@ -124,6 +202,52 @@ impl ControlAuditRecorder for ControlAuditLog {
     }
 }
 
+/// `LogService.SetMaintenance` under audit (I-A7, route (a)).
+pub(crate) struct ShardMaintenanceAudit(pub(crate) Arc<dyn ControlAuditRecorder>);
+
+#[tonic::async_trait]
+impl kiseki_log::grpc::MaintenanceRecorder for ShardMaintenanceAudit {
+    async fn recorded(
+        &self,
+        peer_cert: Option<Vec<u8>>,
+        shard: kiseki_common::ids::ShardId,
+        tenant: kiseki_common::ids::OrgId,
+        enabled: bool,
+        change: kiseki_log::grpc::MaintenanceChange,
+    ) -> Result<(), tonic::Status> {
+        use kiseki_transport::roles::{cluster_role_id, ROLE_FABRIC};
+        let actor = match peer_cert {
+            None => "unauthenticated (no TLS)".to_owned(),
+            Some(c) => cluster_role_id(&c, ROLE_FABRIC).map_or_else(
+                || "a certificate with no storage-node role".to_owned(),
+                |id| format!("{ROLE_FABRIC}/{id}"),
+            ),
+        };
+        kiseki_control::control_audit::audited(
+            Arc::clone(&self.0),
+            actor,
+            ControlAuditAction::SetShardMaintenance {
+                shard,
+                tenant,
+                enabled,
+            },
+            move || change,
+        )
+        .await
+    }
+}
+
+/// A task that ends with whoever waits for it. A first touch runs on the
+/// Raft runtime; without this, one whose client has gone would keep its
+/// turn in the gateway's queue. What `audited` has started still finishes.
+pub(crate) struct AbortOnDrop<T>(pub(crate) tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// The error a non-leader returns for an audited control-plane write. It
 /// names the forward so callers that retry on the leader (HTTP 421) still do.
 pub(crate) const NOT_LEADER: &str =
@@ -142,15 +266,16 @@ pub(crate) const NOT_LEADER: &str =
 /// [`NOT_LEADER`]; `audit log: …; … not attempted` if `requested` does not
 /// commit; otherwise `submit`'s error.
 pub(crate) async fn topology_change_audited<T, F, Fut>(
-    recorder: Option<&dyn ControlAuditRecorder>,
+    recorder: Option<Arc<dyn ControlAuditRecorder>>,
     leads: bool,
     actor: &str,
     action: ControlAuditAction,
     submit: F,
 ) -> Result<T, std::io::Error>
 where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<T, std::io::Error>>,
+    T: Send + 'static,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<T, std::io::Error>> + Send + 'static,
 {
     let Some(recorder) = recorder else {
         return submit().await;
@@ -158,7 +283,7 @@ where
     if !leads {
         return Err(std::io::Error::other(NOT_LEADER));
     }
-    kiseki_control::control_audit::audited(recorder, actor, action, async {
+    kiseki_control::control_audit::audited(recorder, actor.to_owned(), action, || async {
         submit()
             .await
             .map_err(|e| tonic::Status::internal(e.to_string()))
@@ -206,16 +331,69 @@ mod topology_audit_tests {
         }
     }
 
+    /// First touches that stall hold the gateway's places. Those queued
+    /// behind them leave with their clients, so a later one gets a turn.
+    #[tokio::test]
+    async fn abandoned_first_touches_leave_the_gateways_queue() {
+        use std::sync::atomic::AtomicUsize;
+        struct Quiet;
+        #[tonic::async_trait]
+        impl ControlAuditRecorder for Quiet {
+            async fn commit(
+                &self,
+                _: &str,
+                _: &ControlAuditAction,
+                _: &AuditPhase,
+            ) -> Result<(), tonic::Status> {
+                Ok(())
+            }
+        }
+        let ran = Arc::new(AtomicUsize::new(0));
+        let go = Arc::new(tokio::sync::Semaphore::new(0));
+        let touch = || {
+            let (ran, go) = (Arc::clone(&ran), Arc::clone(&go));
+            AbortOnDrop(tokio::spawn(topology_change_audited(
+                Some(Arc::new(Quiet) as Arc<dyn ControlAuditRecorder>),
+                true,
+                kiseki_control::control_audit::GATEWAY_ACTOR,
+                ControlAuditAction::SetMaintenanceMode { enabled: true },
+                move || async move {
+                    ran.fetch_add(1, Ordering::SeqCst);
+                    let _ = go.acquire().await;
+                    Ok::<_, std::io::Error>(())
+                },
+            )))
+        };
+        let settle = || tokio::time::sleep(std::time::Duration::from_millis(50));
+        let clients: Vec<_> = (0..100).map(|_| touch()).collect();
+        settle().await;
+        assert_eq!(ran.load(Ordering::SeqCst), 16, "the gateway's places");
+        drop(clients);
+        let mut last = touch();
+        settle().await;
+        go.add_permits(1);
+        (&mut last.0).await.unwrap().unwrap();
+        settle().await;
+        assert_eq!(ran.load(Ordering::SeqCst), 17, "an abandoned one ran");
+    }
+
     /// I-A7: the record is committed before the change is proposed.
     #[tokio::test]
     async fn a_topology_change_is_recorded_before_and_after() {
-        let rec = Phases::default();
-        let ran = AtomicBool::new(false);
-        let r = topology_change_audited(Some(&rec), true, "admin", action(), || async {
-            assert_eq!(*rec.seen.lock().unwrap(), vec![AuditPhase::Requested]);
-            ran.store(true, Ordering::SeqCst);
-            Ok::<u32, std::io::Error>(7)
-        })
+        let rec = Arc::new(Phases::default());
+        let ran = Arc::new(AtomicBool::new(false));
+        let (seen, flag) = (rec.clone(), ran.clone());
+        let r = topology_change_audited(
+            Some(rec.clone()),
+            true,
+            "admin",
+            action(),
+            move || async move {
+                assert_eq!(*seen.seen.lock().unwrap(), vec![AuditPhase::Requested]);
+                flag.store(true, Ordering::SeqCst);
+                Ok::<u32, std::io::Error>(7)
+            },
+        )
         .await;
         assert_eq!(r.unwrap(), 7);
         assert!(ran.load(Ordering::SeqCst));
@@ -228,15 +406,23 @@ mod topology_audit_tests {
     /// I-A7 route (a): a change the audit log cannot record is not made.
     #[tokio::test]
     async fn a_topology_change_the_audit_log_cannot_record_is_not_proposed() {
-        let rec = Phases {
+        let rec = Arc::new(Phases {
             fail: true,
             ..Phases::default()
-        };
-        let ran = AtomicBool::new(false);
-        let r = topology_change_audited(Some(&rec), true, "admin", action(), || async {
-            ran.store(true, Ordering::SeqCst);
-            Ok::<(), std::io::Error>(())
-        })
+        });
+        let ran = Arc::new(AtomicBool::new(false));
+        let (seen, flag) = (rec.clone(), ran.clone());
+        let r = topology_change_audited(
+            Some(rec.clone()),
+            true,
+            "admin",
+            action(),
+            move || async move {
+                let _ = seen;
+                flag.store(true, Ordering::SeqCst);
+                Ok::<(), std::io::Error>(())
+            },
+        )
         .await;
         let e = r.expect_err("must refuse");
         assert!(e.to_string().contains("audit log"), "{e}");
@@ -246,12 +432,20 @@ mod topology_audit_tests {
     /// A non-leader neither records nor proposes, and says to forward.
     #[tokio::test]
     async fn a_non_leader_refuses_unrecorded_and_names_the_forward() {
-        let rec = Phases::default();
-        let ran = AtomicBool::new(false);
-        let r = topology_change_audited(Some(&rec), false, "admin", action(), || async {
-            ran.store(true, Ordering::SeqCst);
-            Ok::<(), std::io::Error>(())
-        })
+        let rec = Arc::new(Phases::default());
+        let ran = Arc::new(AtomicBool::new(false));
+        let (seen, flag) = (rec.clone(), ran.clone());
+        let r = topology_change_audited(
+            Some(rec.clone()),
+            false,
+            "admin",
+            action(),
+            move || async move {
+                let _ = seen;
+                flag.store(true, Ordering::SeqCst);
+                Ok::<(), std::io::Error>(())
+            },
+        )
         .await;
         assert!(r
             .expect_err("must refuse")
@@ -390,5 +584,114 @@ mod tests {
             .await
             .expect_err("refused");
         assert_eq!(err.code(), tonic::Code::Unavailable);
+    }
+
+    /// I-O6's switch: recorded before the shard changes, or not changed.
+    #[tokio::test]
+    async fn a_shards_read_only_state_is_recorded_or_refused() {
+        use kiseki_log::grpc::MaintenanceRecorder;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let shard = kiseki_common::ids::ShardId(uuid::Uuid::from_u128(9));
+        let tenant = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(7));
+        let audit = Arc::new(AuditLog::new());
+        let stores: [(Arc<dyn AuditOps + Send + Sync>, bool); 2] = [
+            (audit.clone(), true),
+            (Arc::new(kiseki_audit::testing::RefusingAudit), false),
+        ];
+        for (store, recorded) in stores {
+            let ran = Arc::new(AtomicBool::new(false));
+            let flag = ran.clone();
+            let r = ShardMaintenanceAudit(Arc::new(ControlAuditLog::new(store, 1)))
+                .recorded(
+                    None,
+                    shard,
+                    tenant,
+                    true,
+                    Box::pin(async move {
+                        flag.store(true, Ordering::SeqCst);
+                        Ok(())
+                    }),
+                )
+                .await;
+            assert_eq!(r.is_ok(), recorded, "{r:?}");
+            assert_eq!(ran.load(Ordering::SeqCst), recorded);
+        }
+        let seen: Vec<_> = audit
+            .query(&AuditQuery {
+                tenant_id: Some(tenant),
+                from: SequenceNumber(0),
+                limit: 10,
+                event_type: Some(AuditEventType::MaintenanceMode),
+            })
+            .into_iter()
+            .map(|e| e.description)
+            .collect();
+        let what = format!("SetShardMaintenance {} log read-only=true", shard.0);
+        assert_eq!(
+            seen,
+            [format!("{what}: requested"), format!("{what}: applied")]
+        );
+    }
+
+    /// Access to a tenant's data is in that tenant's trail; what concerns
+    /// the whole cluster is in the system's.
+    #[test]
+    fn each_remaining_action_lands_in_its_trail() {
+        let t = OrgId(uuid::Uuid::from_u128(7));
+        for (action, kind, tenant, text) in [
+            (
+                ControlAuditAction::RequestAccess {
+                    request_id: "r".into(),
+                    tenant: Some(t),
+                    scope: "Tenant \"\"".into(),
+                },
+                AuditEventType::AdminAction,
+                Some(t),
+                "RequestAccess r to Tenant \"\": applied",
+            ),
+            (
+                ControlAuditAction::AnswerAccess {
+                    request_id: "r".into(),
+                    tenant: Some(t),
+                    requester: "CN=alice".into(),
+                    approve: false,
+                    reason: String::new(),
+                },
+                AuditEventType::AdminAction,
+                Some(t),
+                "DenyAccess r of \"CN=alice\": applied",
+            ),
+            (
+                ControlAuditAction::RegisterPeer {
+                    site: "b".into(),
+                    endpoint: "e".into(),
+                },
+                AuditEventType::PolicyChange,
+                None,
+                "RegisterPeer \"b\" at \"e\": applied",
+            ),
+            (
+                ControlAuditAction::SetMaintenanceMode { enabled: true },
+                AuditEventType::MaintenanceMode,
+                None,
+                "SetMaintenanceMode enabled=true: applied",
+            ),
+            (
+                ControlAuditAction::CreateTenancy {
+                    rpc: "CreateProject",
+                    id: "p".into(),
+                    tenant: Some(t),
+                    policy: "none".into(),
+                },
+                AuditEventType::PolicyChange,
+                Some(t),
+                "CreateProject p (none): applied",
+            ),
+        ] {
+            assert_eq!(
+                describe(&action, &AuditPhase::Applied),
+                (kind, tenant, text.to_owned())
+            );
+        }
     }
 }

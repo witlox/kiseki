@@ -1,0 +1,11 @@
+diff --git a/crates/kiseki-server/src/web/admin_extra.rs b/crates/kiseki-server/src/web/admin_extra.rs
+--- a/crates/kiseki-server/src/web/admin_extra.rs
++++ b/crates/kiseki-server/src/web/admin_extra.rs
+@@ -882,6 +882,7 @@
+             .namespace(ns_id)
+             .ok_or_else(|| tonic::Status::not_found("namespace not registered on this node"))?;
+         edit(&mut ns);
++        comps.add_namespace(ns.clone()); // MUTANT: kept before it is replicated
+         kiseki_composition::log_bridge::emit_namespace_create(
+             log.as_ref(),
+             ns.shard_id,

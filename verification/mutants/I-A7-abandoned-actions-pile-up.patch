@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-control/src/control_audit.rs b/crates/kiseki-control/src/control_audit.rs
+--- a/crates/kiseki-control/src/control_audit.rs
++++ b/crates/kiseki-control/src/control_audit.rs
+@@ -204,7 +204,7 @@
+     T: Send + 'static,
+     Fut: Future<Output = Result<T, Status>> + Send + 'static,
+ {
+-    let place = place(&actor).await?;
++    let place = place(&actor).await.map(drop)?; // MUTANT: no place is held
+     let work = async move {
+         let _place = place;
+         recorder

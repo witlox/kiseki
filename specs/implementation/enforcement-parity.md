@@ -15579,3 +15579,149 @@ Architect defaults:
 Not decided here: what counts as a "policy-enforcement denial" beyond a
 blocked replication. I-A7 names the class without listing its members;
 analyst item.
+
+**Slice 4, built (2026-12-22): the control plane's actions are recorded.**
+- `ControlService`: `RequestAccess`, `ApproveAccess`, `DenyAccess`,
+  `RegisterPeer`, `SetMaintenanceMode`, and the creation of an organization,
+  project or workload (which sets its compliance tags and quota) go through
+  `ControlGrpc::recorded`. `StorageAdminService.SetShardMaintenance` goes
+  through that service's own helper.
+- An answer to a request that is not the caller's, or is already answered,
+  is refused unrecorded: nothing is attempted.
+- `control_audit.rs::audited` runs in a task of its own, so its outcome
+  survives a caller that goes away (owed from the slice 2 review).
+  `storage_admin.rs::audited` still loses it: owed.
+- **Found:** `LogService.SetMaintenance` changed any shard's replicated
+  read-only state (I-O6), unrecorded, for any storage node's certificate. It
+  is recorded now too, through a recorder injected into `LogGrpc`
+  (`crates/kiseki-server/src/control_audit.rs::ShardMaintenanceAudit`), and
+  refused without one. A first attempt refused the RPC outright. That was
+  wrong: `api-contracts.md` specifies it, and it is the only way into that
+  state. `SetShardMaintenance` sets a different, node-local flag.
+- Scenario (`@lemma:I-A7`, `multi-node-raft.feature`): the access, peer and
+  maintenance records on all three nodes, each in its trail.
+- Mutants killed: `I-A7-control-action-unrecorded`,
+  `I-A7-control-outcome-dies-with-caller`,
+  `I-A7-shard-maintenance-unrecorded`, `I-A7-log-maintenance-unrecorded`.
+  Seven older `I-A7-hold-*` and `I-A7-ns-*` patches no longer applied after
+  the helper changed; they were regenerated and killed again.
+- No live scenario calls `LogService.SetMaintenance` successfully
+  (`authentication.feature` has one refused). If the recorder were
+  not wired in `runtime.rs`, the RPC would refuse, not run unrecorded.
+- Local runs of several cluster suites at once made one cluster fail to
+  elect a leader; the same set passes alone. Run them one at a time.
+
+**Slice 4, adversary review (2026-12-22): three High, all fixed.**
+- **H1, fixed.** Every answer a tenant's admin gave over mTLS was recorded as
+  `unauthenticated (no TLS)`: the interceptor named only cluster admins. The
+  unit tests injected an identity that production never set, and the scenario
+  did not compare actors. Now `tenant <id> admin CN=<cn>`; the scenario
+  asserts the actor. Mutant `I-A7-tenant-admin-unnamed`.
+- **H2, fixed.** Detaching `audited` left nothing bounding what a caller could
+  start and abandon (the keyserver's N1, repeated here). A caller now has one
+  action in progress; its next waits in the request, so it goes away with its
+  caller, and one caller's actions start in the order sent (M4). The
+  gateway, which acts for all its clients, has 16 (architect default). Mutant
+  `I-A7-abandoned-actions-pile-up`. Two callers' effects and outcome records
+  may still interleave.
+- **H3, fixed.** `POST /admin/topology/namespaces/{id}/size-band-pools` and
+  `/tier-policy` changed where a tenant's data is placed, unrecorded. They are
+  recorded in the tenant's trail (`SetNamespacePolicy`), and so are the HTTP
+  routes that create an organization, project or workload. All five are
+  refused on a node without an audit log. The two policy routes used to keep
+  the change locally when it could not be replicated; now they do not. Mutant
+  `I-A7-policy-routes-unrecorded`.
+- **M2, M3, fixed.** `RequestAccess` ignored the level and duration asked for
+  and stored read-write for 24 h. It stores and records what was asked;
+  unstated means read-only, 24 h (architect default). A `tenant_id` that is no
+  id, or a scope naming another tenant, is refused. A namespace scope is
+  recorded as given: whose it is, is not checked. A denial's reason is
+  recorded.
+- **M5, fixed.** `SetMaintenanceMode` for one shard switched the whole store.
+  Refused.
+- **M6, fixed for `LogService.SetMaintenance`**, which is in the shard's
+  tenant's trail. `StorageAdminService.SetShardMaintenance` is still
+  tenantless, as splits are: owed.
+- **L3, fixed.** Without TLS a request's actor is the fixed marker, not the
+  name the client wrote.
+- **Open, for the analyst (M1).** `GetOrganization`, `ListOrganizations`, the
+  HTTP tenant routes and `GET /admin/composition/{id}` let a cluster admin
+  read a tenant's setup or an object's metadata with no approval and no
+  record. Is that "access to tenant config, logs or data" (I-A7, I-T4)? An
+  approval also permits nothing today: `AccessRequest::can_access` has no
+  production caller. I-A7 cannot be WIRED before this is settled.
+- **Owed (Low):** hold ids, namespace names and failure reasons are recorded
+  unquoted; an over-long field is refused as retryable; a definite refusal is
+  recorded as "outcome unconfirmed"; a panicking effect leaves no outcome; a
+  foreign access request id answers PERMISSION_DENIED, an unknown one
+  NOT_FOUND. gRPC creates an organization with `CrossTenant` dedup and HTTP
+  with `TenantIsolated` (ADR-044); nothing reads the field.
+- **Correction** to the design table above: `InternalProvider` does have a
+  production caller (`tenant_keys.rs`). Provider *configuration* still has
+  none.
+- One `make` run failed in `multiplexed_audit_group`
+  (`an_audit_record_reaches_every_member_over_the_shared_listener`, member 2
+  never got the record). It passed 6 of 6 alone. Cause not established; the
+  test drops its listener's bind error, so a port taken by another test would
+  look like this.
+
+**Slice 4, second pass, on the fixes (2026-12-22).** H2's fix had two new
+defects:
+- **N1 (High), fixed.** A gateway's first touch runs in a task of its own on
+  the Raft runtime, so one whose client had left kept its turn in the queue
+  for the gateway's 16 places, and delayed every other client's. It now ends
+  with its client (`AbortOnDrop`). Mutant
+  `I-A7-abandoned-first-touch-queues`.
+- **N2 (Medium-High), fixed.** A Raft write waits for a quorum without a
+  limit, and kept its caller's place meanwhile, so one stuck shard blocked
+  everything else that caller did on the node. An effect now has 20 s, after
+  which it is recorded and answered as unconfirmed; an action waits at most
+  10 s for its caller's earlier one, then is refused unrecorded (architect
+  defaults). Mutant `I-A7-stuck-effect-keeps-its-place`.
+- **N4, N6, N7, N8, fixed:** `docs/api/grpc.md` claimed `CreateNamespace` is
+  recorded; an error sent admins to an RPC that refuses them; "not kept
+  locally" had no test (mutant `I-A7-unreplicated-policy-kept`); a clipped
+  name is now marked as clipped.
+- **N3, owed.** Two placement-policy changes in quick succession can still
+  lose the first: the hydrator overwrites this node's record as it catches
+  up, and the second change starts from that. Older than this slice; the
+  comment that called it solved is corrected.
+- **N5, owed.** The admin namespace route checks for a duplicate, and both
+  proposers check leadership, before the wait. A retried create can answer
+  201 with shard ids that do not exist, and a node that loses leadership
+  while waiting records a request it then fails. Belongs with the owed "the
+  state machine must say whether it created the namespace".
+- **Stated:** a first touch refused a place falls back to a local
+  single-shard namespace, unrecorded, as it does in any other failure of the
+  proposal (gap (1) in the I-A7 row).
+
+**#527's full scenario run (51159987565), commit `8320d0cd`.** Attempt 1
+failed only on "Throughput scales with shard count" (1.3x, needs 1.5x; the
+same on `main`, run 51025934698). Attempt 2 failed only on "Operator
+workflow — graceful node retirement" (`drive_voter_replacements`:
+`raft unavailable`). Both run an in-process `RaftTestCluster` from crates
+#527 does not change. **Owed (test infrastructure):**
+`test_cluster.rs::add_learner` and `change_membership` drop openraft's error,
+so a leader change between finding the leader and calling it cannot be told
+from a lost quorum, and is not retried.
+
+**Ruling on M1: what "tenant config" is (analyst default, 2026-12-22; the
+owner may reverse it).** Under I-T4 and I-A7:
+- **Not tenant config:** an organization's own record (name, compliance tags,
+  quota, dedup policy). The cluster admin creates it and sets those
+  (`api-contracts.md`, Control Plane table), so reading them back crosses no
+  boundary. `GetOrganization`, `ListOrganizations` and their HTTP
+  counterparts stay open and unrecorded.
+- **Tenant config or data:** what is made inside the organization. That is its
+  projects, workloads and namespaces, and an object's record
+  (`GET /admin/composition/{id}`: namespace, size, chunk ids).
+- A cluster admin reads all of these today with no approval and no record:
+  the HTTP routes `/admin/tenants/projects`, `/workloads`, `/namespaces`,
+  `/describe` (for those kinds) and `/admin/composition/{id}`.
+- **Next slice (5):** design first. An approved, unexpired access request must
+  permit the read (`AccessRequest::can_access`), and each read is recorded in
+  the tenant's trail before it is answered. To settle there: access requests
+  live in one node's memory, so an approval is unknown to the other nodes and
+  lost on restart; the HTTP routes share one credential, so they cannot say
+  which admin asks; the audit query's opt-in (I-A2) is the precedent for a
+  development escape.

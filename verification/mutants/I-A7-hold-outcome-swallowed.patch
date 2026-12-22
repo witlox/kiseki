@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-control/src/control_audit.rs b/crates/kiseki-control/src/control_audit.rs
 --- a/crates/kiseki-control/src/control_audit.rs
 +++ b/crates/kiseki-control/src/control_audit.rs
-@@ -87,6 +87,8 @@
-         Err(s) => AuditPhase::Refused(s.message().to_owned()),
-     };
-     if let Err(e) = recorder.commit(actor, &action, &phase).await {
-+        return Err(e); // MUTANT: an unrecorded outcome fails the applied action
-+        #[allow(unreachable_code)]
-         tracing::warn!(
-             error = %e,
-             action = ?action,
+@@ -159,6 +159,8 @@
+             Err(s) => AuditPhase::Refused(s.message().to_owned()),
+         };
+         if let Err(e) = recorder.commit(&actor, &action, &phase).await {
++            return Err(e); // MUTANT: an unrecorded outcome fails the applied action
++            #[allow(unreachable_code)]
+             tracing::warn!(
+                 error = %e,
+                 action = ?action,

@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
 --- a/crates/kiseki-server/src/runtime.rs
 +++ b/crates/kiseki-server/src/runtime.rs
-@@ -779,7 +779,7 @@
-                 // proposed; a follower refuses unrecorded, as Raft would.
+@@ -851,7 +851,7 @@
                  let leads = ctrl.raft().current_leader().await == Some(node_id);
+                 let proposer = Arc::clone(&ctrl);
                  let resp = crate::control_audit::topology_change_audited(
--                    Some(&*audit as &dyn kiseki_control::control_audit::ControlAuditRecorder),
-+                    None, // MUTANT: first touch proposes unrecorded
+-                    Some(audit),
++                    { drop(audit); None }, // MUTANT: first touch proposes unrecorded
                      leads,
-                     "gateway",
+                     kiseki_control::control_audit::GATEWAY_ACTOR,
                      action,

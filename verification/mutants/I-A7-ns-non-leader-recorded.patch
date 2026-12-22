@@ -1,7 +1,7 @@
 diff --git a/crates/kiseki-server/src/control_audit.rs b/crates/kiseki-server/src/control_audit.rs
 --- a/crates/kiseki-server/src/control_audit.rs
 +++ b/crates/kiseki-server/src/control_audit.rs
-@@ -157,7 +157,7 @@
+@@ -203,7 +203,7 @@
      let Some(recorder) = recorder else {
          return submit().await;
      };
@@ -9,4 +9,4 @@ diff --git a/crates/kiseki-server/src/control_audit.rs b/crates/kiseki-server/sr
 +    if !leads && false { // MUTANT: a non-leader records and proposes
          return Err(std::io::Error::other(NOT_LEADER));
      }
-     kiseki_control::control_audit::audited(recorder, actor, action, async {
+     kiseki_control::control_audit::audited(recorder, actor.to_owned(), action, || async {

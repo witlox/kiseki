@@ -843,18 +843,22 @@ impl kiseki_gateway::mem_gateway::NamespaceProvisioner for ControlPlaneProvision
         // so gating on `resp.is_ok()` alone is equivalent to "I am
         // the control-plane leader" — which is the right condition
         // for who-initializes-the-new-shard.
-        let res = self
-            .raft_runtime
-            .spawn(async move {
+        let mut provisioning =
+            crate::control_audit::AbortOnDrop(self.raft_runtime.spawn(async move {
                 // I-A7, route (a) (R1 rev 4): recorded before it is
                 // proposed; a follower refuses unrecorded, as Raft would.
                 let leads = ctrl.raft().current_leader().await == Some(node_id);
+                let proposer = Arc::clone(&ctrl);
                 let resp = crate::control_audit::topology_change_audited(
-                    Some(&*audit as &dyn kiseki_control::control_audit::ControlAuditRecorder),
+                    Some(audit),
                     leads,
-                    "gateway",
+                    kiseki_control::control_audit::GATEWAY_ACTOR,
                     action,
-                    || ctrl.submit_and_wait_for_voters(cmd, std::time::Duration::from_secs(10)),
+                    move || async move {
+                        proposer
+                            .submit_and_wait_for_voters(cmd, std::time::Duration::from_secs(10))
+                            .await
+                    },
                 )
                 .await;
                 // GH #101: the per-shard Raft membership is initialized by
@@ -902,11 +906,10 @@ impl kiseki_gateway::mem_gateway::NamespaceProvisioner for ControlPlaneProvision
                     }
                 }
                 resp
-            })
-            .await
-            .map_err(|e| {
-                kiseki_gateway::error::GatewayError::Upstream(format!("raft join failed: {e}"))
-            })?;
+            }));
+        let res = (&mut provisioning.0).await.map_err(|e| {
+            kiseki_gateway::error::GatewayError::Upstream(format!("raft join failed: {e}"))
+        })?;
         match res {
             Ok(_) => Ok(()),
             Err(e) => {
@@ -4217,9 +4220,10 @@ pub async fn run_main(
     }
     // I-A7: policy changes (retention holds) are committed to the
     // replicated audit log before they take effect.
-    let control_grpc = control_grpc.with_audit_recorder(Arc::new(
+    let control_audit: Arc<dyn kiseki_control::control_audit::ControlAuditRecorder> = Arc::new(
         crate::control_audit::ControlAuditLog::new(Arc::clone(&audit_for_ui), cfg.node_id),
-    ));
+    );
+    let control_grpc = control_grpc.with_audit_recorder(Arc::clone(&control_audit));
     let control_svc = ControlServiceServer::new(control_grpc);
     tracing::info!("control plane: in-process (ControlService on data-path gRPC)");
 
@@ -4228,7 +4232,9 @@ pub async fn run_main(
     // service (`SplitShard` / `MergeShards`) before LogGrpc takes
     // ownership.
     let log_for_admin: Arc<dyn kiseki_log::traits::LogOps + Send + Sync> = Arc::clone(&sealed_log);
-    let log_svc = LogServiceServer::new(LogGrpc::new(log_store));
+    let log_svc = LogServiceServer::new(LogGrpc::new(log_store).with_maintenance_recorder(
+        Arc::new(crate::control_audit::ShardMaintenanceAudit(control_audit)),
+    ));
     let admin_svc = kiseki_proto::v1::admin_service_server::AdminServiceServer::new(
         crate::admin_grpc::AdminGrpc::from_runtime(),
     );
