@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -1471,7 +1471,7 @@
+         let intents = self
+             .intent_store(shard_id)
+             .ok_or(LogError::ShardNotFound(shard_id))?;
+-        leader_read_barrier(shard_id, &store, intents.as_ref(), Some(&recovery)).await?;
++        let _ = (&intents, &recovery); // MUTANT: removed without the barrier
+         let removed = store.remove_member(node).await;
+         // Adversary F-A: the change can commit even when the call errs (a
+         // leadership loss mid-change), so drop the parked view whenever the

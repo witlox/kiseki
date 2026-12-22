@@ -14625,3 +14625,61 @@ I-V3 stays WIRED. ENFORCED still needs:
   missing end-to-end F2 falsifier: an intent acked without the leader,
   then the removal of a voter that held it. That needs an in-process
   multi-node `RaftShardStore` harness, which is the next item.
+
+**I-V3 → ENFORCED (2026-12-22), pending a final adversary check before
+merge.**
+
+- **Correction.** The F2 entries above say no in-process multi-node
+  `RaftShardStore` harness exists. That was wrong:
+  `crates/kiseki-log/tests/intent_put_and_fan.rs::spawn_durable_node` is
+  one, and I had not looked.
+- **The end-to-end F2 falsifier:**
+  `crates/kiseki-log/tests/seal_before_removal.rs::a_removed_voters_acked_intent_is_in_the_log_before_it_leaves`
+  (slow, Tier 2).
+  1. Four durable voters.
+  2. An intent is put only on two followers, B and C. The test shows the
+     tip does not move unprompted.
+  3. The leader runs `seal_and_remove_member(C)`.
+  4. C is no longer a voter, and the tip has advanced.
+- It passed four times locally, about 3.9 s each.
+- Mutant `I-V3-removal-unbarriered`, which drops `leader_read_barrier`
+  before `remove_member`, is killed on the intended assertion: "C was
+  removed while the intent acked on {B, C} was not in the log".
+- **The row:**
+  - The point now cites the kernel's direct caller,
+    `mem_gateway.rs::await_applied`, and `seal_and_remove_member`.
+  - Verdict ENFORCED. The gate is OK: 14 ENFORCED, 17 WIRED, 14 UNBUILT.
+  - CLAUDE.md and INDEX.md are updated.
+
+**I-V3 ENFORCED: final adversary check (2026-12-22).**
+
+**Verdict:** ENFORCED holds for a cluster where every node runs this build.
+No shipped surface gives an `.ok` POSIX read that misses an acked intent.
+- Gate binding: sound.
+- `drain_driver` is the only production removal.
+- Both ack paths are sealed.
+- The ancient-intent drop fails closed.
+- F-B, F-C and F-D are availability only.
+
+**Corrections applied before commit:**
+- The row's caller line citations were stale, on main as well; they now
+  match the code.
+- The row no longer calls F-E harmless. It states the single-version
+  assumption: a leader without the seal removes voters unsealed. No
+  release carries the barrier without the seal, and the 2026-06 release
+  serves NFS with no barrier at all.
+- The falsifier's doc now states what it models (an intent acked at 3
+  voters before a promotion) and what it does not prove: the seal itself,
+  which unit tests and mutants cover.
+
+**Owed:**
+- **POSIX floor hardening (latent).** `await_posix_read_floor` returns
+  `Ok` for a namespace this node does not know, and it does not confirm
+  the control plane first. `await_object_read_floor` closed both holes for
+  I-CS2. This is unreachable today, because NFS and pNFS serve only the
+  boot-registered namespace, FUSE reads only its own inodes, and
+  `MAPPED_SPLITS_WIRED = false`.
+  - **Default:** mirror I-CS2's control-plane and unknown-namespace
+    confirmation into the POSIX floor before either of those switches
+    changes.
+- **The falsifier** should assert the stranded key, not only the tip.
