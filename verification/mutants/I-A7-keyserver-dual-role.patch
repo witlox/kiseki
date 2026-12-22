@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -387,7 +387,7 @@
+         };
+         let denied = |why: String| Status::permission_denied(format!("ForwardAuditEvent: {why}"));
+         if let Some(leaf) = leaf.filter(|l| names_cluster_role(l, ROLE_KEYSERVER)) {
+-            if names_cluster_role(leaf, ROLE_FABRIC) {
++            if false {
+                 return Err(denied(
+                     "the certificate names both the fabric and the keyserver role".into(),
+                 ));

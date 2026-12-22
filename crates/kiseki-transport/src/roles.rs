@@ -164,6 +164,25 @@ pub fn is_node_name(name: &str) -> bool {
         })
 }
 
+/// Whether `cert_der` names `role` at all, in any SAN URI and with an
+/// acceptable id or not. A certificate that does not parse, or has two SAN
+/// extensions, counts as naming it: a caller that uses this to refuse a
+/// certificate with a second role must fail closed.
+#[must_use]
+pub fn names_cluster_role(cert_der: &[u8], role: &str) -> bool {
+    let Ok((_, cert)) = x509_parser::certificate::X509Certificate::from_der(cert_der) else {
+        return true;
+    };
+    match cert.subject_alternative_name() {
+        Err(_) => true,
+        Ok(None) => false,
+        Ok(Some(san)) => san.value.general_names.iter().any(|name| match name {
+            GeneralName::URI(uri) => role_uri_id(uri, role).is_some(),
+            _ => false,
+        }),
+    }
+}
+
 /// The id of `role` in `cert_der`'s SAN, but only when the certificate
 /// carries **exactly one** `spiffe://cluster/<role>/<id>` URI.
 ///

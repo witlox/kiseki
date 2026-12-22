@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/audit_forward.rs b/crates/kiseki-server/src/audit_forward.rs
+--- a/crates/kiseki-server/src/audit_forward.rs
++++ b/crates/kiseki-server/src/audit_forward.rs
+@@ -394,7 +394,7 @@
+             }
+             let id = unique_cluster_role_id(leaf, ROLE_KEYSERVER)
+                 .ok_or_else(|| denied("the certificate names no unique keyserver id".into()))?;
+-            if !event_type_from_wire(req.event_type).is_some_and(|t| KEYSERVER_EVENTS.contains(&t))
++            if !event_type_from_wire(req.event_type).is_some_and(|_| true)
+             {
+                 return Err(denied(
+                     "a keyserver may record key rotation and destruction only".into(),

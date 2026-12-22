@@ -15459,3 +15459,16 @@ Item 6 of the combined order, reopened.
 - **To build, in order:** admission on the audit side; the keyserver's sink
   and its endpoint setting, required under the production profile; shred and
   break-glass steps; rotation; the I-A7 scenario against a real keyserver.
+
+**Slice 1, built (2026-12-22): the audit side admits a keyserver.** PR #526
+merged first (`52af465a`).
+- `ForwardAuditEvent` takes a certificate with exactly one keyserver SAN, for
+  `KeyRotation` and `KeyDestruction` only, and for no other RPC of the
+  service. A certificate naming both roles is refused. The origin is
+  `keyserver/<id>`, with its own rate (ADR-025, 2026-12-22 amendment).
+- Mutants killed: `I-A7-keyserver-any-event`, `I-A7-keyserver-dual-role`,
+  `I-A7-keyserver-guard-every-rpc`.
+- Corrected: `audit_forward.rs` said no production node mounts the handler;
+  `runtime.rs` does.
+- No keyserver sends anything yet, so I-A7 stays UNBUILT. Next is slice 2:
+  the keyserver's client and its required endpoint setting.

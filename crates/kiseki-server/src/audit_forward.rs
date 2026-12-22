@@ -16,14 +16,13 @@
 //! 7. appends with the bound origin and the caller's `origin_incarnation`
 //!    and `origin_seq` (0 incarnation refused in step 5).
 //!
-//! The store side is the [`AuditForwardSink`] trait. Its replicated
-//! implementation lands with the store API (S3c); until step 2d swaps the
-//! replicated group into the runtime, no production node mounts this.
-
-// Nothing in production constructs the handler until step 2d, and the
-// client-side conversions are first used by the forwarder (S3e). The
-// tests below exercise every item.
-#![allow(dead_code)]
+//! A keyserver (I-A7, 2026-12-22) is no voter of this group. Its record is
+//! admitted instead of steps 2 and 3 by exactly one
+//! `spiffe://cluster/keyserver/<id>` SAN, for [`KEYSERVER_EVENTS`] only,
+//! with the origin `keyserver/<id>` and a rate of its own.
+//!
+//! The store side is the [`AuditForwardSink`] trait, implemented by the
+//! replicated audit group; `runtime.rs` mounts the handler on every node.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -47,13 +46,37 @@ pub const MAX_DESCRIPTION_BYTES: usize = 4096;
 /// names are far shorter).
 pub const MAX_TIMEZONE_BYTES: usize = 64;
 
+/// The event types a keyserver may record: the key lifecycle it runs.
+pub const KEYSERVER_EVENTS: [AuditEventType; 2] =
+    [AuditEventType::KeyRotation, AuditEventType::KeyDestruction];
+
 /// Who forwarded an event, as the leader authenticated and bound it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForwardOrigin {
-    /// The voter the fabric id bound to.
+    /// The voter the fabric id bound to; 0 for a keyserver, which is none.
     pub raft_id: u64,
-    /// The authenticated fabric id (the node's host name, D32a).
+    /// The authenticated fabric id (the node's host name, D32a), or
+    /// `keyserver/<id>`: a host name has no `/`, so the two never meet.
     pub fabric_id: String,
+}
+
+/// Whose token bucket a forward is charged to.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RateKey {
+    /// A voter, by Raft id: every name that binds to it shares one bucket.
+    Voter(u64),
+    /// A keyserver, by its authenticated origin.
+    Keyserver(String),
+}
+
+impl ForwardOrigin {
+    fn rate_key(&self) -> RateKey {
+        if self.raft_id == 0 {
+            RateKey::Keyserver(self.fabric_id.clone())
+        } else {
+            RateKey::Voter(self.raft_id)
+        }
+    }
 }
 
 /// Whether an append took effect.
@@ -128,17 +151,18 @@ impl Bucket {
 }
 
 /// The per-origin rate limiter (D32b). A bucket is created only for a
-/// caller that bound to a voter, and never pruned: their number is bounded by
-/// the Raft ids that have ever bound on this leader. The limiter is per
+/// caller that bound to a voter or is a keyserver, and never pruned: their
+/// number is bounded by the Raft ids that have ever bound on this leader and
+/// the keyserver certificates the cluster CA issued. The limiter is per
 /// leader instance, so an election hands every origin a fresh burst.
 #[derive(Debug, Default)]
 pub struct ForwardLimiter {
-    buckets: std::sync::Mutex<HashMap<u64, Bucket>>,
+    buckets: std::sync::Mutex<HashMap<RateKey, Bucket>>,
 }
 
 impl ForwardLimiter {
     /// Charge one forward to `origin` at `now`.
-    pub fn admit(&self, origin: u64, now: Instant) -> bool {
+    pub fn admit(&self, origin: RateKey, now: Instant) -> bool {
         let mut buckets = self
             .buckets
             .lock()
@@ -351,21 +375,36 @@ impl AuditForwardHandler {
         }
     }
 
-    /// Handle one forward from the caller whose leaf certificate is `leaf`.
-    ///
-    /// # Errors
-    /// `PERMISSION_DENIED` for a caller that is not exactly one bound voter;
-    /// `UNAVAILABLE` when not the leader or the append did not commit;
-    /// `INVALID_ARGUMENT` for a malformed request; `RESOURCE_EXHAUSTED` over
-    /// the origin's rate.
-    pub async fn handle(
+    /// Steps 1–3: the origin the caller's certificate proves, or, on a dev or
+    /// test cluster without certificates, the voter it declares.
+    fn bind_origin(
         &self,
         leaf: Option<&[u8]>,
-        req: pb::ForwardAuditEventRequest,
-        now: Instant,
-    ) -> Result<pb::ForwardAuditEventResponse, Status> {
-        use kiseki_transport::roles::{unique_cluster_role_id, ROLE_FABRIC};
+        req: &pb::ForwardAuditEventRequest,
+    ) -> Result<ForwardOrigin, Status> {
+        use kiseki_transport::roles::{
+            names_cluster_role, unique_cluster_role_id, ROLE_FABRIC, ROLE_KEYSERVER,
+        };
         let denied = |why: String| Status::permission_denied(format!("ForwardAuditEvent: {why}"));
+        if let Some(leaf) = leaf.filter(|l| names_cluster_role(l, ROLE_KEYSERVER)) {
+            if names_cluster_role(leaf, ROLE_FABRIC) {
+                return Err(denied(
+                    "the certificate names both the fabric and the keyserver role".into(),
+                ));
+            }
+            let id = unique_cluster_role_id(leaf, ROLE_KEYSERVER)
+                .ok_or_else(|| denied("the certificate names no unique keyserver id".into()))?;
+            if !event_type_from_wire(req.event_type).is_some_and(|t| KEYSERVER_EVENTS.contains(&t))
+            {
+                return Err(denied(
+                    "a keyserver may record key rotation and destruction only".into(),
+                ));
+            }
+            return Ok(ForwardOrigin {
+                raft_id: 0,
+                fabric_id: format!("{ROLE_KEYSERVER}/{id}"),
+            });
+        }
         // 1–3: exactly one fabric id, bound to exactly one current voter.
         // The certificate's id always wins. With no certificate, D39a lets
         // a dev or test cluster declare one; production refuses.
@@ -407,6 +446,24 @@ impl AuditForwardHandler {
                 "a forward may not be bound to the leader itself".into(),
             ));
         }
+        Ok(ForwardOrigin { raft_id, fabric_id })
+    }
+
+    /// Handle one forward from the caller whose leaf certificate is `leaf`.
+    ///
+    /// # Errors
+    /// `PERMISSION_DENIED` for a caller that is neither exactly one bound
+    /// voter nor a keyserver recording a key event;
+    /// `UNAVAILABLE` when not the leader or the append did not commit;
+    /// `INVALID_ARGUMENT` for a malformed request; `RESOURCE_EXHAUSTED` over
+    /// the origin's rate.
+    pub async fn handle(
+        &self,
+        leaf: Option<&[u8]>,
+        req: pb::ForwardAuditEventRequest,
+        now: Instant,
+    ) -> Result<pb::ForwardAuditEventResponse, Status> {
+        let origin = self.bind_origin(leaf, &req)?;
         // 4: the leader appends; anyone else refuses, and never proxies.
         if self.sink.current_leader().await != Some(self.self_id) {
             return Err(Status::unavailable(
@@ -420,11 +477,13 @@ impl AuditForwardHandler {
         if req.origin_incarnation == 0 {
             return Err(invalid("origin_incarnation is unset"));
         }
-        let (event_type, tenant_id, timestamp) = parse_forwarded(&req, raft_id).map_err(invalid)?;
+        let (event_type, tenant_id, timestamp) =
+            parse_forwarded(&req, origin.raft_id).map_err(invalid)?;
         // 6: the origin's rate (D32b).
-        if !self.limiter.admit(raft_id, now) {
+        if !self.limiter.admit(origin.rate_key(), now) {
             return Err(Status::resource_exhausted(format!(
-                "ForwardAuditEvent: origin {fabric_id} is over its forwarding rate"
+                "ForwardAuditEvent: origin {} is over its forwarding rate",
+                origin.fabric_id
             )));
         }
         // 7: append once per (origin, origin_incarnation, origin_seq).
@@ -437,7 +496,6 @@ impl AuditForwardHandler {
             description: req.description,
             origin_node: None,
         };
-        let origin = ForwardOrigin { raft_id, fabric_id };
         match self
             .sink
             .append_from(origin, req.origin_incarnation, req.origin_seq, event)
@@ -723,21 +781,23 @@ mod tests {
         let limiter = ForwardLimiter::default();
         let t0 = Instant::now();
         let burst = (0..FORWARD_BURST + 10)
-            .filter(|_| limiter.admit(7, t0))
+            .filter(|_| limiter.admit(RateKey::Voter(7), t0))
             .count();
         assert_eq!(burst as u64, FORWARD_BURST);
         // 10 ms at 1000/s refills 10 tokens, and no more.
         let t1 = t0 + Duration::from_millis(10);
-        let refilled = (0..50).filter(|_| limiter.admit(7, t1)).count();
+        let refilled = (0..50)
+            .filter(|_| limiter.admit(RateKey::Voter(7), t1))
+            .count();
         assert_eq!(refilled, 10);
         // A long pause refills to the burst, not beyond it.
         let t2 = t1 + Duration::from_secs(3600);
         let capped = (0..FORWARD_BURST + 10)
-            .filter(|_| limiter.admit(7, t2))
+            .filter(|_| limiter.admit(RateKey::Voter(7), t2))
             .count();
         assert_eq!(capped as u64, FORWARD_BURST);
         // Origins do not share a bucket.
-        assert!(limiter.admit(8, t2));
+        assert!(limiter.admit(RateKey::Voter(8), t2));
     }
 
     #[tokio::test]
@@ -826,12 +886,14 @@ mod tests {
     fn an_out_of_order_instant_does_not_refill_twice() {
         let limiter = ForwardLimiter::default();
         let t0 = Instant::now();
-        while limiter.admit(7, t0) {}
+        while limiter.admit(RateKey::Voter(7), t0) {}
         let t1 = t0 + Duration::from_secs(1);
         let mut admitted = 0;
         for _ in 0..20 {
-            admitted += (0..2000).filter(|_| limiter.admit(7, t1)).count();
-            admitted += usize::from(limiter.admit(7, t0));
+            admitted += (0..2000)
+                .filter(|_| limiter.admit(RateKey::Voter(7), t1))
+                .count();
+            admitted += usize::from(limiter.admit(RateKey::Voter(7), t0));
         }
         assert!(
             admitted as u64 <= FORWARD_RATE_PER_SEC,
@@ -1098,6 +1160,103 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), Code::PermissionDenied);
         assert_eq!(h.limiter.buckets.lock().unwrap().len(), 2);
+    }
+
+    fn keyserver(id: &str) -> Vec<u8> {
+        cert(&[&format!("spiffe://cluster/keyserver/{id}")], &[])
+    }
+
+    fn key_event(seq: u64, t: &AuditEventType) -> pb::ForwardAuditEventRequest {
+        pb::ForwardAuditEventRequest {
+            event_type: event_type_to_wire(t).into(),
+            ..request(seq)
+        }
+    }
+
+    /// I-A7: a keyserver is no voter, so its record is admitted under its
+    /// own identity, which no storage node's can equal.
+    #[tokio::test]
+    async fn a_keyserver_records_its_key_events_under_its_own_identity() {
+        for t in [AuditEventType::KeyRotation, AuditEventType::KeyDestruction] {
+            let (sink, h) = handler(FakeSink::new(Some(1)), true);
+            let r = h
+                .handle(Some(&keyserver("ks-1")), key_event(1, &t), Instant::now())
+                .await
+                .unwrap();
+            assert!(r.applied);
+            let log = sink.log.lock().unwrap();
+            assert_eq!(log[0].0.fabric_id, "keyserver/ks-1");
+            assert_eq!(log[0].2.event_type, t);
+        }
+    }
+
+    /// Any other event type from a keyserver is refused: its certificate
+    /// must not write a data-plane or policy record.
+    #[tokio::test]
+    async fn a_keyserver_may_record_key_events_only() {
+        let (sink, h) = handler(FakeSink::new(Some(1)), true);
+        for raw in 1..=64 {
+            let Some(t) = event_type_from_wire(raw) else {
+                continue;
+            };
+            if matches!(
+                t,
+                AuditEventType::KeyRotation | AuditEventType::KeyDestruction
+            ) {
+                continue;
+            }
+            let err = h
+                .handle(Some(&keyserver("ks-1")), key_event(1, &t), Instant::now())
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), Code::PermissionDenied, "{t:?}");
+        }
+        assert!(sink.log.lock().unwrap().is_empty());
+    }
+
+    /// A certificate naming both roles, or two keyservers, is ambiguous.
+    #[tokio::test]
+    async fn an_ambiguous_keyserver_certificate_is_refused() {
+        let (_, h) = handler(FakeSink::new(Some(1)), true);
+        let ks = "spiffe://cluster/keyserver/ks-1";
+        for other in [
+            "spiffe://cluster/fabric/n2.example.org",
+            "spiffe://cluster/fabric/n9.example.org",
+            // Names the fabric role with an id it does not accept.
+            "spiffe://cluster/fabric/192.0.2.1",
+            "spiffe://cluster/keyserver/ks-2",
+        ] {
+            let err = h
+                .handle(
+                    Some(&cert(&[ks, other], &[])),
+                    key_event(1, &AuditEventType::KeyRotation),
+                    Instant::now(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), Code::PermissionDenied, "{other}");
+        }
+    }
+
+    /// Each keyserver has its own rate, apart from every storage node's.
+    #[tokio::test]
+    async fn a_keyservers_rate_is_its_own() {
+        let (_, h) = handler(FakeSink::new(Some(1)), true);
+        let now = Instant::now();
+        let rotation = |seq| key_event(seq, &AuditEventType::KeyRotation);
+        for seq in 0..FORWARD_BURST {
+            h.handle(Some(&keyserver("ks-1")), rotation(seq), now)
+                .await
+                .unwrap();
+        }
+        let err = h
+            .handle(Some(&keyserver("ks-1")), rotation(FORWARD_BURST), now)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::ResourceExhausted);
+        for leaf in [keyserver("ks-2"), fabric("n2.example.org")] {
+            assert!(h.handle(Some(&leaf), rotation(0), now).await.is_ok());
+        }
     }
 
     #[tokio::test]
@@ -1372,7 +1531,7 @@ impl AuditForwarder {
                 Ok(Some(leader)) if leader == self.origin.raft_id => {
                     if self
                         .local_limiter
-                        .admit(self.origin.raft_id, std::time::Instant::now())
+                        .admit(self.origin.rate_key(), std::time::Instant::now())
                     {
                         let append = self.sink.append_from(
                             self.origin.clone(),
@@ -1780,7 +1939,7 @@ mod forwarder_tests {
         let (sink, _, f, _) = forwarder(ScriptedSink::new(&[Some(3)]), ScriptedTransport::new(&[]));
         // Empty now, refilling 20 ms from now: the first attempt is refused.
         let soon = Instant::now() + std::time::Duration::from_millis(20);
-        while f.local_limiter.admit(3, soon) {}
+        while f.local_limiter.admit(RateKey::Voter(3), soon) {}
         assert_eq!(f.commit(&event()).await, Ok(Appended::Applied));
         assert_eq!(sink.appended.lock().unwrap().len(), 1);
     }
@@ -1792,7 +1951,7 @@ mod forwarder_tests {
         let (sink, _, f, _) = forwarder(ScriptedSink::new(&[Some(3)]), ScriptedTransport::new(&[]));
         // Spend the whole burst at a later instant, so nothing refills now.
         let later = Instant::now() + std::time::Duration::from_secs(3600);
-        while f.local_limiter.admit(3, later) {}
+        while f.local_limiter.admit(RateKey::Voter(3), later) {}
         match f.commit(&event()).await {
             Err(ForwardFailure::Unavailable(why)) => assert!(why.contains("rate"), "{why}"),
             other => panic!("expected a rate refusal, got {other:?}"),

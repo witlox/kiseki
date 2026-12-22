@@ -2869,6 +2869,15 @@ pub fn authorize(leaf: Option<&[u8]>, rpc: &str) -> Result<String, Status> {
     // 2026-12-19 this guard admitted admin OUs for it and refused nodes,
     // so forwarding to a leader could not work under TLS.
     if rpc == SUBMIT_CONTROL_COMMAND || rpc == FORWARD_AUDIT_EVENT {
+        // ADR-025, 2026-12-22 amendment: a keyserver records its key events
+        // here. The handler decides which events, and refuses a
+        // certificate that names both roles.
+        if rpc == FORWARD_AUDIT_EVENT {
+            use kiseki_transport::roles::{unique_cluster_role_id, ROLE_KEYSERVER};
+            if let Some(id) = unique_cluster_role_id(leaf, ROLE_KEYSERVER) {
+                return Ok(format!("keyserver {id}"));
+            }
+        }
         return kiseki_chunk_cluster::verify_fabric_san(leaf)
             .map(|node| format!("fabric node {node}"))
             .map_err(|_| {
@@ -6047,6 +6056,25 @@ mod tests {
         ));
         let err = grpc.forward_audit_event(req()).await.unwrap_err();
         assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+    }
+
+    /// ADR-025, 2026-12-22 amendment: a keyserver certificate passes the
+    /// guard for `ForwardAuditEvent` and for no other RPC of the service.
+    #[test]
+    fn a_keyserver_certificate_may_call_forward_audit_event_only() {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.subject_alt_names = vec![rcgen::SanType::URI(
+            rcgen::string::Ia5String::try_from("spiffe://cluster/keyserver/ks-1").unwrap(),
+        )];
+        let key = rcgen::KeyPair::generate().unwrap();
+        let ks = params.self_signed(&key).unwrap().der().to_vec();
+        for rpc in proto_rpcs() {
+            assert_eq!(
+                authorize(Some(&ks), &rpc).is_ok(),
+                rpc == FORWARD_AUDIT_EVENT,
+                "{rpc}"
+            );
+        }
     }
 
     /// ADR-025, 2026-12-20 amendment: the guard admits fabric node
