@@ -1861,7 +1861,8 @@ fn read_local_positions(map: &SharedConsumerPositions, shard_id: ShardId) -> Vec
 }
 
 /// One watermark-advance round (P3 / I-L4), leader side. Gathers
-/// every CURRENT VOTER's node-local `hydrator` position — self from
+/// every CURRENT MEMBER's (voters and, since 2026-12-22, learners:
+/// [`round_members`]) node-local `hydrator` position — self from
 /// the local report map, peers via the `consumer_positions` aux RPC —
 /// and, when every voter answered and their `min` exceeds the SM's
 /// current `hydrator` watermark, proposes ONE replicated
@@ -1887,13 +1888,15 @@ async fn advance_hydrator_watermark_round(
     local_node: u64,
     last_skip_warn: &mut Option<std::time::Instant>,
 ) {
-    let voters = store.voter_ids();
-    if voters.is_empty() {
+    let membership = store.membership_view();
+    if membership.voters.is_empty() {
         // Membership not initialized yet — nothing to advance.
         return;
     }
+    // I-L4 (D4): every member holding a replica, learners included.
+    let members = round_members(&membership);
     let gathered =
-        gather_voter_hydrator_positions(shard_id, &voters, local_positions, peers, local_node)
+        gather_voter_hydrator_positions(shard_id, &members, local_positions, peers, local_node)
             .await;
 
     // P3 observability: a round skipped for a missing voter is only
@@ -1914,9 +1917,9 @@ async fn advance_hydrator_watermark_round(
             tracing::warn!(
                 shard_id = %shard_id.0,
                 missing_voters = ?missing,
-                "watermark advance: round skipped — voter(s) unreachable or \
+                "watermark advance: round skipped — member(s) unreachable or \
                  not reporting a hydrator position; delta pruning (I-L4) is \
-                 stalled until every voter reports",
+                 stalled until every member reports",
             );
         }
         return;
@@ -1952,6 +1955,15 @@ async fn advance_hydrator_watermark_round(
             );
         }
     }
+}
+
+/// I-L4 (D4, 2026-12-22): the members whose positions bound the round:
+/// every member holding a replica, voters and learners. Under D27a = (a) a
+/// shard's derived views are the hydrators over its replicas, and a
+/// learner runs one too; gathering voters only let the boundary pass a
+/// lagging learner's hydrator.
+fn round_members(view: &crate::raft::MembershipView) -> Vec<u64> {
+    view.voters.iter().chain(&view.learners).copied().collect()
 }
 
 /// A node's floor from its reported consumer positions (I-V1, I-L4): the
@@ -3094,6 +3106,19 @@ mod tests {
         let mut after = vec![(NodeId(2), Vec::new())];
         add_sealed_views(&mut after, &sealed, &[1, 2, 4]);
         assert_eq!(after.len(), 1, "a removed voter's parked view was counted");
+    }
+
+    /// I-L4 (D4): the round must not pass any replica's hydrator, so it
+    /// gathers learners as well as voters: a learner (a drain's caught-up
+    /// replacement, say) runs a hydrator over its own replica.
+    #[test]
+    fn the_round_gathers_learners_as_well_as_voters() {
+        let view = crate::raft::MembershipView {
+            voters: [1, 2, 3].into(),
+            learners: [4].into(),
+            ..Default::default()
+        };
+        assert_eq!(round_members(&view), vec![1, 2, 3, 4]);
     }
 
     /// I-V1: a node's floor is the slowest of its hydrator and its views,

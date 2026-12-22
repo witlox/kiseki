@@ -14939,3 +14939,154 @@ The open items are:
 - the boundary is not the kernel's decision: `is_delta_gc_eligible` has
   no caller;
 - the prune path checks no pin.
+
+**I-L4: architect plan to reach ENFORCED (2026-12-22).**
+
+**Findings, read-only, by the architect agent:**
+- **Consumers.** On a shipped shard the registered consumers are the
+  hydrator (`hydrator_registry.rs:218`, `:288`) and one production view
+  per node on the bootstrap shard (`stream_processor.rs:237`, reporting
+  `view:<id>`).
+- **Floor.** The leader's gather folds each voter's consumer list into
+  one floor (`raft_shard_store.rs` `node_floor`). The replicated
+  watermark is a single `hydrator` key, so `gc_boundary` is a minimum
+  over one element.
+- **The decision** is the round `watermark_advance_decision`, which
+  calls I-X3's verified `watermark_admits` once per voter floor. The
+  fold is unverified.
+- **Audit** is push-only: no audit consumer exists.
+- **Pins** are unbuilt (#333, D27d). `acquire_pin` has only test
+  callers.
+- **Stale citation.** The row cites `openraft_store.rs:1106`, but
+  `gc_boundary` is now at `:1284`.
+
+**Plan:**
+1. **S1. Fix I-V1 F2.** A node answers a gather with `None` until every
+   view it tracks has reported its persisted watermark.
+2. **S2. Change the round.** Admit with `watermark_admits` against every
+   consumer of every voter. Retire the fold.
+3. **S3. Lean.** Add `bridge_I_L4_consumers` beside
+   `bridge_I_L4_retention`, modelled on `boundary_below_voters`. Its
+   hypotheses: each derived view has a reported consumer at or below its
+   `w`; pins are empty (D2); `b' ≤ auditW` (D1). Run `make verify-lean`.
+4. **S4. Scenario and mutant.**
+   - A test knob pauses a node's view processor.
+   - A new `@lemma:I-L4` scenario: the boundary stays at or below a held
+     view's watermark, and the view resumes.
+   - `I-L4.patch` becomes "admit against the hydrator only".
+5. **S5. Row.**
+   - Point: `raft_shard_store.rs::watermark_advance_decision` and
+     `shard_kernel.rs::watermark_admits`.
+   - Then run `lemma-obligations` and an adversary review.
+
+**Architect defaults (owner may reverse):**
+- **D1.** On a shard delta log, `auditW` maps to the log tip. Every E_sec
+  class on the shard path is recorded through route (a), at the effect,
+  into the audit log rather than the shard log. D29d(b) already binds GC
+  to capture. Owed: an analyst confirmation that no shard-path class uses
+  route (c). If one does, I-A4 blocks I-L4.
+- **D2.** The pin conjunct may hold vacuously under ENFORCED while pins
+  are unbuilt, on three conditions:
+  - the hypothesis is named in the row;
+  - `acquire_pin` stays test-only;
+  - when #333 builds pins, they register as consumers (D27d), so the
+    same kernel check covers them.
+- **D3.** A stranded view (I-V1 F1, never reported) is outside the
+  map's `derived` set. That is I-V1's breach; the rebuild is owed.
+
+**Risk to check in S2.** A view on a node that does not vote on its
+source shard is never gathered, so prune can pass it. The bootstrap view
+runs on every node, so this applies whenever the bootstrap shard has
+fewer voters than nodes. This must be checked.
+
+**I-L4 S2 risk, checked (2026-12-22).**
+
+**Membership.** The bootstrap shard is created with no placement, so
+`voter_peers` makes every peer a voter, and on a fresh cluster each
+node's view is gathered.
+
+**The gap.** It covers members that are not voters:
+- learners, including the caught-up learners of a drain;
+- views on a learner's local replica, which the voter-only gather never
+  asks, so prune can pass them.
+
+**Architect default (D4).** The round gathers every member that holds a
+replica: voters plus the learners from `membership_view`. A missing
+answer from either skips the round. Learners are transient (drain
+catch-up), so the cost is delayed pruning only. A drained node leaves
+membership and exits, taking its view with it.
+
+**Scope.** Views exist in production only on the bootstrap shard
+(`runtime.rs` `create_view`), so no non-member node runs a view of a
+shard.
+
+**I-L4 plan revised (2026-12-22): read D27a before building.**
+
+The architect agent's plan treated the `kiseki-view` stream processor's
+`view:<id>` consumers as the lemma's derived views. Under D27a = (a)
+(owner, 2026-12-21; reconciled in "I-V1 reconciliation") the shipped
+read-path view is the composition store plus the per-shard hydrator, with
+the hydrator's applied position as its watermark. So `derived(s)` maps to
+the hydrator of every member holding a replica of `s`. The `NoopHandler`
+view loop is not on the read path; its retirement is owed.
+
+`I_L4`'s five conjuncts on the shipped path:
+1. **Derived views.** The round admits with `watermark_admits` against
+   each gathered member's floor, which is at most its hydrator. The hole
+   is learners (D4).
+2. **Live pins.** Vacuous (D2).
+3. **Audit.** The tip (D1).
+4. **Quorum.** `AdvanceWatermark` is a Raft-committed proposal.
+5. **Transferable base.** ADR-040 §D6.2, built in Phase 28b.
+
+**Revised steps:**
+- **S1 dropped.** It concerned the view loop's restart race, which is
+  not a derived view under D27a.
+- **S2' (code).** Gather voters plus learners (D4). Keep `node_floor`:
+  the view loop's entries only lower a floor, which is conservative.
+  Red-first unit test on the member set; the mutant gathers voters only.
+- **S3 (Lean).** A bridge `bridge_I_L4_members` carrying conjunct 1
+  from `SatisfiesIX3Admits` over every member's hydrator. Conjuncts 2–5
+  are named hypotheses.
+- **S4 (BDD).** An `@lemma:I-L4` scenario in which a learner's hydrator
+  lags while the voters advance. The boundary must not pass it.
+
+**I-L4 WIRED → ENFORCED (2026-12-22), pending adversary review.**
+
+**A live defect, found and fixed.** ADR-026 makes every node outside a
+namespace shard's 3 voters a hydrating learner. The watermark round
+gathered voters only, so on any cluster of 4 or more nodes pruning passed
+learners' hydrators.
+- Confirmed: with the voter-only gather, the new scenario's paused
+  learner had to install a shard base.
+- Fix: `round_members` gathers voters and learners (D4).
+- Unit test `the_round_gathers_learners_as_well_as_voters` was red
+  first.
+
+**Lean.** `bridge_I_L4_members` in `BridgeLogShardKernel.lean`:
+- It carries the views conjunct from `SatisfiesIX3Admits` over every
+  member's reported position.
+- It names the other four conjuncts as hypotheses: D2 (pins), D1
+  (audit), quorum, and a transferable base.
+- It has a non-vacuity witness, `witness_members_admit`.
+- `make verify-lean` passed with 161 audited theorems and the
+  independent replay.
+
+**Scenario.** "Pruning never passes a learner's hydrator"
+(`@lemma:I-L4`) runs on its own 4-node fast-watermark cluster:
+1. The learner of a 1-shard namespace is paused.
+2. Five writes go through the shard leader, and the rounds run.
+3. The learner resumes.
+4. It catches up by replay, with no base install and no halt.
+
+It passes. `I-L4.patch`, which gathers voters only, was killed by hand on
+that assertion ("node-4, a learner, installed a shard base").
+
+**Row.**
+- Point: `watermark_advance_decision`, `watermark_admits` and
+  `round_members`.
+- Bridge: `bridge_I_L4_members`.
+- `bridge_I_L4_retention` stays replayed, but its three-way kernel has no
+  caller.
+
+**Gate:** 16 ENFORCED, 16 WIRED, 13 UNBUILT.

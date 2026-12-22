@@ -566,6 +566,22 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And the second follower's hydrator is resumed
     Then the second follower serves every object written while it was paused, without a stalled hydrator
 
+  # I-L4 (D4, 2026-12-22): under D27a = (a) a shard's derived views are the
+  # hydrators over its replicas, and ADR-026 makes every node outside a
+  # namespace shard's 3 voters a hydrating learner. The watermark round must
+  # gather the learner too: a round over voters only prunes past it while it
+  # is paused, and on resuming it can only install a shard base. Own
+  # cluster: 4 nodes, so the shard has exactly one learner.
+  @integration @multi-node @cross-node @lemma:I-L4
+  Scenario: Pruning never passes a learner's hydrator (I-L4, ADR-026)
+    Given a 4-node kiseki cluster with a fast watermark round
+    And a 1-shard namespace "l4-learner" with leaders distributed across the cluster
+    And every shard of the namespace has 3 voters and the other nodes as learners
+    And the namespace shard's learner has its hydrator paused
+    When a client writes 5 objects to the namespace via its shard leader and the watermark rounds run
+    And the learner's hydrator is resumed
+    Then the learner serves every object by replay, without installing a shard base
+
   # I-L4's last conjunct and theorem.md C5 (ADR-040 §D6.2, GH #370): the
   # boundary may advance only while the shard base is obtainable by any
   # replica, so a node that loses its composition store after the log was
