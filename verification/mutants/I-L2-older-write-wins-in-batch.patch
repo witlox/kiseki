@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-composition/src/persistent/fjall.rs b/crates/kiseki-composition/src/persistent/fjall.rs
+--- a/crates/kiseki-composition/src/persistent/fjall.rs
++++ b/crates/kiseki-composition/src/persistent/fjall.rs
+@@ -802,7 +802,7 @@
+             };
+             let new_key = name_key(ns, &name);
+             let id_bytes = id.0.as_bytes();
+-            let stored = match name_seqs.get(&new_key)? {
++            let stored = match self.name_seqs.get(&new_key)?.map(|s| s.to_vec()) { // MUTANT: guard reads the state before the batch
+                 Some(bytes) => Some(decode_name_seq(&bytes)?),
+                 None => None,
+             };

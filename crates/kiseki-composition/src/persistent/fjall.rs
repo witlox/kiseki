@@ -49,7 +49,7 @@ use kiseki_common::time::HybridLogicalClock;
 use kiseki_log::intent::PerspectiveSeq;
 
 use super::error::PersistentStoreError;
-use super::storage::{lww_accepts_bind, CompositionStorage, HydrationBatch, ShardBase};
+use super::storage::{lww_accepts_bind, CompositionStorage, HydrationBatch, NameOp, ShardBase};
 use crate::composition::Composition;
 use crate::namespace::Namespace;
 
@@ -266,6 +266,39 @@ pub struct FjallStorage {
     /// Group-commit gate for the hydration barrier (see
     /// [`HydrationSyncGate`]).
     hydration_sync: HydrationSyncGate,
+}
+
+/// A keyspace as a write batch in progress will leave it: the keys the batch
+/// has touched, over the committed ones.
+struct StagedKeys<'a> {
+    keyspace: &'a Keyspace,
+    staged: std::collections::HashMap<Vec<u8>, Option<Vec<u8>>>,
+}
+
+impl<'a> StagedKeys<'a> {
+    fn over(keyspace: &'a Keyspace) -> Self {
+        Self {
+            keyspace,
+            staged: std::collections::HashMap::new(),
+        }
+    }
+
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, PersistentStoreError> {
+        match self.staged.get(key) {
+            Some(value) => Ok(value.clone()),
+            None => Ok(self.keyspace.get(key)?.map(|s| s.to_vec())),
+        }
+    }
+
+    fn insert(&mut self, wb: &mut fjall::OwnedWriteBatch, key: Vec<u8>, value: Vec<u8>) {
+        wb.insert(self.keyspace, key.clone(), value.clone());
+        self.staged.insert(key, Some(value));
+    }
+
+    fn remove(&mut self, wb: &mut fjall::OwnedWriteBatch, key: Vec<u8>) {
+        wb.remove(self.keyspace, key.clone());
+        self.staged.insert(key, None);
+    }
 }
 
 impl FjallStorage {
@@ -738,35 +771,39 @@ impl CompositionStorage for FjallStorage {
             wb.insert(&self.comps, comp.id.0.as_bytes().to_vec(), bytes);
             self.attribute(&mut wb, comp.id, Some(batch.shard_id))?;
         }
+        // A write batch cannot be read back, so what this batch has already
+        // done to a name is kept beside it: one tick may bind a name twice.
+        let mut names = StagedKeys::over(&self.names);
+        let mut names_rev = StagedKeys::over(&self.names_rev);
+        let mut name_seqs = StagedKeys::over(&self.name_seqs);
         for id in batch.removes {
             self.attribute(&mut wb, id, None)?;
-            // Cascade-drop name binding (same as `remove`).
-            let prior_name = self.names_rev.get(id.0.as_bytes())?.map(|s| s.to_vec());
             wb.remove(&self.comps, id.0.as_bytes().to_vec());
-            if let Some(name_key_bytes) = prior_name {
-                wb.remove(&self.names, name_key_bytes.clone());
-                wb.remove(&self.names_rev, id.0.as_bytes().to_vec());
-                wb.remove(&self.name_seqs, name_key_bytes);
-            }
         }
         // ADR-047 MF-1 / MF-9 — per-name LWW guard. For each insert,
         // bind iff `lww_accepts_bind(stored, incoming)`. Sync surface
         // (`incoming = None`) binds unconditionally AND clears the
         // stored seq; async (`Some(seq)`) records the new seq on
-        // accept. We READ the current seq before mutating so the
-        // guard sees the pre-batch state — incremental updates within
-        // one batch are not exercised today (one hydrator tick =
-        // one batch = at most one bind per name in practice; the
-        // hydrator's staging vec is appended in delta order). If
-        // multiple binds for the same name ever land in one batch,
-        // the LWW guard's commutativity (a stale write loses
-        // regardless of arrival order vs. a fresh one) keeps the
-        // outcome correct on next-tick re-apply.
-        for (ns, name, id, incoming_seq) in batch.name_inserts {
+        // accept. The stored seq includes this batch's earlier binds: an
+        // older write can follow a newer one in the log (the leader's
+        // intent pull), and nothing re-applies a batch.
+        for op in batch.name_ops {
+            let (ns, name, id, incoming_seq) = match op {
+                NameOp::Bind { ns, name, id, seq } => (ns, name, id, seq),
+                NameOp::Unbind(id) => {
+                    let id_bytes = id.0.as_bytes();
+                    if let Some(key) = names_rev.get(id_bytes)? {
+                        names.remove(&mut wb, key.clone());
+                        names_rev.remove(&mut wb, id_bytes.to_vec());
+                        name_seqs.remove(&mut wb, key);
+                    }
+                    continue;
+                }
+            };
             let new_key = name_key(ns, &name);
             let id_bytes = id.0.as_bytes();
-            let stored = match self.name_seqs.get(&new_key)? {
-                Some(slice) => Some(decode_name_seq(slice.as_ref())?),
+            let stored = match name_seqs.get(&new_key)? {
+                Some(bytes) => Some(decode_name_seq(&bytes)?),
                 None => None,
             };
             if !lww_accepts_bind(stored, incoming_seq) {
@@ -779,47 +816,22 @@ impl CompositionStorage for FjallStorage {
                 );
                 continue;
             }
-            let prev_id = self.names.get(&new_key)?.map(|s| s.to_vec());
-            let old_rev = self.names_rev.get(id_bytes)?.map(|s| s.to_vec());
-            if let Some(prev) = prev_id {
+            if let Some(prev) = names.get(&new_key)? {
                 if prev.as_slice() != id_bytes.as_slice() {
-                    wb.remove(&self.names_rev, prev);
+                    names_rev.remove(&mut wb, prev);
                 }
             }
-            if let Some(old) = old_rev {
+            if let Some(old) = names_rev.get(id_bytes)? {
                 if old != new_key {
-                    wb.remove(&self.names, old.clone());
-                    wb.remove(&self.name_seqs, old);
+                    names.remove(&mut wb, old.clone());
+                    name_seqs.remove(&mut wb, old);
                 }
             }
-            wb.insert(&self.names, new_key.clone(), id_bytes.to_vec());
-            wb.insert(&self.names_rev, id_bytes.to_vec(), new_key.clone());
+            names.insert(&mut wb, new_key.clone(), id_bytes.to_vec());
+            names_rev.insert(&mut wb, id_bytes.to_vec(), new_key.clone());
             match incoming_seq {
-                Some(s) => wb.insert(&self.name_seqs, new_key, encode_name_seq(s).to_vec()),
-                None => wb.remove(&self.name_seqs, new_key),
-            }
-        }
-        for (ns, name, incoming_seq) in batch.name_removes {
-            let key = name_key(ns, &name);
-            let stored = match self.name_seqs.get(&key)? {
-                Some(slice) => Some(decode_name_seq(slice.as_ref())?),
-                None => None,
-            };
-            if !lww_accepts_bind(stored, incoming_seq) {
-                tracing::debug!(
-                    ns = %ns.0,
-                    name = %name,
-                    stored = ?stored,
-                    incoming = ?incoming_seq,
-                    "name-unbind: skipped (LWW guard: incoming seq < stored)",
-                );
-                continue;
-            }
-            let existed_id = self.names.get(&key)?.map(|s| s.to_vec());
-            wb.remove(&self.names, key.clone());
-            wb.remove(&self.name_seqs, key);
-            if let Some(id_bytes) = existed_id {
-                wb.remove(&self.names_rev, id_bytes);
+                Some(s) => name_seqs.insert(&mut wb, new_key, encode_name_seq(s).to_vec()),
+                None => name_seqs.remove(&mut wb, new_key),
             }
         }
 
@@ -1062,6 +1074,15 @@ mod tests {
     use super::*;
     use kiseki_common::ids::OrgId;
 
+    fn name_binds(
+        names: Vec<(NamespaceId, String, CompositionId, Option<PerspectiveSeq>)>,
+    ) -> Vec<NameOp> {
+        names
+            .into_iter()
+            .map(|(ns, name, id, seq)| NameOp::Bind { ns, name, id, seq })
+            .collect()
+    }
+
     /// Open a throwaway fjall database on REAL disk under `target/`.
     /// Not `/tmp`: tmpfs makes `fsync(2)` free, which would hide the
     /// very cost this gate exists to reduce.
@@ -1073,6 +1094,88 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create gate test dir");
         let db = Database::builder(&dir).open().expect("open fjall db");
         (db, dir)
+    }
+
+    /// A batch must leave the name index as its deltas applied one at a time
+    /// would, or replicas that poll at different moments disagree. Every
+    /// sequence of four changes over two objects and two names: the first
+    /// applied on its own, the rest in one batch, on both backends.
+    ///
+    /// Covers an older write behind a newer one (the leader's pull, I-L2)
+    /// and a key deleted and written again.
+    #[test]
+    fn a_hydration_batch_changes_names_as_its_deltas_would_one_by_one() {
+        use crate::persistent::MemoryStorage;
+
+        let seq = |ms: u64| {
+            PerspectiveSeq(kiseki_common::time::HybridLogicalClock {
+                physical_ms: ms,
+                logical: 0,
+                node_id: kiseki_common::ids::NodeId(1),
+            })
+        };
+        let shard = ShardId(uuid::Uuid::from_u128(1));
+        let apply = |store: &dyn CompositionStorage, ops: Vec<NameOp>| {
+            let mut batch = HydrationBatch::advance(shard, SequenceNumber(1));
+            batch.name_ops = ops;
+            store.apply_hydration_batch(batch).unwrap();
+        };
+
+        // Each sequence gets its own namespace and objects, so that one
+        // batch, and one fsync, carries all of them.
+        let ids = |case: u128| [1, 2].map(|n| CompositionId(uuid::Uuid::from_u128(case * 4 + n)));
+        let op = |case: u128, k: usize| {
+            let id = ids(case)[k % 2];
+            if k >= 12 {
+                return NameOp::Unbind(id);
+            }
+            NameOp::Bind {
+                ns: NamespaceId(uuid::Uuid::from_u128(case)),
+                name: ["a", "b"][k / 2 % 2].into(),
+                id,
+                seq: [None, Some(seq(5)), Some(seq(10))][k / 4],
+            }
+        };
+        // Objects and names are interchangeable, so the first change always
+        // uses the first of each: every fourth kind.
+        let cases = 4 * 14usize.pow(3);
+        let changes = |case: usize| {
+            let kinds = [
+                case % 4 * 4,
+                case / 4 % 14,
+                case / (4 * 14) % 14,
+                case / (4 * 14 * 14),
+            ];
+            kinds.map(|k| op(case as u128, k))
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let fjall = FjallStorage::open(dir.path()).unwrap();
+        let memory = MemoryStorage::new();
+        let one_by_one = MemoryStorage::new();
+        let firsts = || (0..cases).map(|c| changes(c)[0].clone()).collect();
+        apply(&fjall, firsts());
+        apply(&memory, firsts());
+        let rests = || (0..cases).flat_map(|c| changes(c)[1..].to_vec()).collect();
+        apply(&fjall, rests());
+        apply(&memory, rests());
+
+        for case in 0..cases {
+            for change in changes(case) {
+                apply(&one_by_one, vec![change]);
+            }
+            let ns = NamespaceId(uuid::Uuid::from_u128(case as u128));
+            let index = |store: &dyn CompositionStorage| {
+                (
+                    ["a", "b"].map(|n| store.name_lookup(ns, n).unwrap()),
+                    ["a", "b"].map(|n| store.name_seq_lookup(ns, n).unwrap()),
+                    ids(case as u128).map(|id| store.name_for(id).unwrap()),
+                )
+            };
+            let want = index(&one_by_one);
+            assert_eq!(index(&fjall), want, "fjall: {:?}", changes(case));
+            assert_eq!(index(&memory), want, "memory: {:?}", changes(case));
+        }
     }
 
     /// Sequential barriers are each uncovered, so each must fsync.
@@ -1336,8 +1439,7 @@ mod tests {
                     shard_id: shard,
                     puts: staged.values().cloned().collect(),
                     removes: Vec::new(),
-                    name_inserts: name_inserts.clone(),
-                    name_removes: Vec::new(),
+                    name_ops: name_binds(name_inserts.clone()),
                     namespaces: Vec::new(),
                     new_last_applied_seq: SequenceNumber((round + 1) * batch_size),
                     stuck_state: Some(None),
@@ -1843,7 +1945,7 @@ mod tests {
     ) -> HydrationBatch {
         let mut b = HydrationBatch::advance(shard, SequenceNumber(to));
         b.puts = puts;
-        b.name_inserts = names;
+        b.name_ops = name_binds(names);
         b
     }
 

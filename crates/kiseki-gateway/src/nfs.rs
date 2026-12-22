@@ -121,7 +121,7 @@ impl<G: GatewayOps> NfsGateway<G> {
                 data: req.data,
                 // #127: ride the name into the Create delta's name field
                 // so it replicates to every node's name index (hydrator
-                // name_inserts), the same path S3 PUT uses. The node-local
+                // name_ops), the same path S3 PUT uses. The node-local
                 // `dir_index` in NfsContext stays as a fast local cache;
                 // this is what makes a name resolvable cluster-wide.
                 name: req.name,
@@ -163,7 +163,7 @@ impl<G: GatewayOps> NfsGateway<G> {
     /// Resolve a POSIX name via the **replicated** name index (#127).
     /// The cross-node / post-restart LOOKUP fallback when this node's
     /// in-memory `dir_index` misses — reads the local store the hydrator
-    /// keeps current from Create-delta `name_inserts`. Mirrors
+    /// keeps current from Create-delta `name_ops`. Mirrors
     /// `GatewayOps::lookup_object_by_name`.
     pub async fn lookup_name(
         &self,

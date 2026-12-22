@@ -48,7 +48,7 @@ use crate::composition::{
     decode_composition_update_payload, Composition, CompositionStore, INLINE_DATA_THRESHOLD,
 };
 use crate::metrics::{skip_reason, CompositionMetrics};
-use crate::persistent::HydrationBatch;
+use crate::persistent::{HydrationBatch, NameOp};
 use crate::sealing::{DeltaCodecError, DeltaPayloadCodec};
 use kiseki_common::ids::NamespaceId;
 use kiseki_log::intent::PerspectiveSeq;
@@ -65,17 +65,8 @@ struct Staging {
     puts: HashMap<CompositionId, Composition>,
     /// Composition ids scheduled for delete in this batch.
     removes: HashSet<CompositionId>,
-    /// Name bindings to insert on commit. Populated from Create
-    /// deltas that carry a name. The fourth tuple element is the
-    /// ingress-assigned `PerspectiveSeq` decoded from the Create
-    /// payload (ADR-047 MF-1): `Some(seq)` for async (decoupled-ack)
-    /// writes, `None` for sync surfaces.
-    name_inserts: Vec<(NamespaceId, String, CompositionId, Option<PerspectiveSeq>)>,
-    /// Name bindings to remove on commit. Populated from Delete
-    /// deltas — looked up via reverse index since the Delete payload
-    /// itself carries only the `composition_id`. Carries the optional
-    /// `PerspectiveSeq` for the same LWW guard as inserts.
-    name_removes: Vec<(NamespaceId, String, Option<PerspectiveSeq>)>,
+    /// Changes to the name index, in delta order.
+    name_ops: Vec<NameOp>,
     /// ADR-040 Phase 18 — namespaces to register in the in-memory
     /// `CompositionStore` wrapper before applying any Create deltas
     /// that reference them. Populated from
@@ -113,6 +104,7 @@ impl Staging {
     fn remove(&mut self, id: CompositionId) {
         self.puts.remove(&id);
         self.removes.insert(id);
+        self.name_ops.push(NameOp::Unbind(id));
     }
 
     /// Stage a name bind for the hydration batch.
@@ -137,21 +129,12 @@ impl Staging {
         id: CompositionId,
         perspective_seq: Option<PerspectiveSeq>,
     ) {
-        self.name_inserts.push((ns, name, id, perspective_seq));
-    }
-
-    /// Stage a name unbind for the hydration batch with the same
-    /// cross-surface seq contract as [`Self::bind_name`]. An older-seq
-    /// async unbind cannot unbind a newer-seq name (would resurrect a
-    /// stale view). Sync unbinds (`perspective_seq = None`) are
-    /// unconditional.
-    fn unbind_name(
-        &mut self,
-        ns: NamespaceId,
-        name: String,
-        perspective_seq: Option<PerspectiveSeq>,
-    ) {
-        self.name_removes.push((ns, name, perspective_seq));
+        self.name_ops.push(NameOp::Bind {
+            ns,
+            name,
+            id,
+            seq: perspective_seq,
+        });
     }
 }
 
@@ -559,7 +542,7 @@ impl CompositionHydrator {
                     match delta.header.operation {
                         OperationType::Create => stage_create(store, &mut staging, delta),
                         OperationType::Update => stage_update(store, &mut staging, delta),
-                        OperationType::Delete => stage_delete(store, &mut staging, delta),
+                        OperationType::Delete => stage_delete(&mut staging, delta),
                         OperationType::NamespaceCreate => {
                             stage_namespace_create(&mut staging, delta)
                         }
@@ -672,8 +655,7 @@ impl CompositionHydrator {
             shard_id,
             puts,
             removes,
-            name_inserts: staging.name_inserts,
-            name_removes: staging.name_removes,
+            name_ops: staging.name_ops,
             namespaces: namespace_inserts,
             new_last_applied_seq: last_applied_in_batch,
             stuck_state: stuck_state_update,
@@ -783,8 +765,7 @@ impl CompositionHydrator {
             shard_id,
             puts: Vec::new(),
             removes: Vec::new(),
-            name_inserts: Vec::new(),
-            name_removes: Vec::new(),
+            name_ops: Vec::new(),
             namespaces: Vec::new(),
             new_last_applied_seq: self.last_applied_cache,
             stuck_state: None,
@@ -945,32 +926,16 @@ fn stage_update(
     DeltaOutcome::Applied
 }
 
-fn stage_delete(
-    store: &CompositionStore,
-    staging: &mut Staging,
-    delta: &kiseki_log::delta::Delta,
-) -> DeltaOutcome {
+fn stage_delete(staging: &mut Staging, delta: &kiseki_log::delta::Delta) -> DeltaOutcome {
     let Some(comp_id) = decode_composition_delete_payload(&delta.payload.ciphertext) else {
         return DeltaOutcome::PermanentSkip {
             reason: "delete_payload_decode",
         };
     };
-    // Resolve the name binding (if any) so the follower's name index
-    // unbinds atomically with the composition row. Without this, a
-    // GET-by-key after the delete would still resolve to a vanished
-    // composition_id until the next compaction.
-    //
-    // **Cross-surface seq contract (ADR-047 MF-1 / MF-9):** Delete
-    // deltas today go through the synchronous gateway path only —
-    // ADR-014 deletes are not async-ack-eligible at the time of
-    // writing — so the unbind here is sync-surface (`None`):
-    // unconditional, raft-commit-order authoritative. If a future
-    // async Delete is added, extend the Delete payload to carry a
-    // `PerspectiveSeq` and thread it here. The current LWW guard at
-    // apply time accepts a `None` unconditionally.
-    if let Ok(Some((ns, name))) = store.with_storage_locked(|s| s.name_for(comp_id)) {
-        staging.unbind_name(ns, name, None);
-    }
+    // Also drops the object's name, in delta order: without that, a
+    // GET-by-key after the delete would resolve to a composition that is
+    // gone. Deletes come from the synchronous path only (ADR-014) and carry
+    // no `PerspectiveSeq`; Raft order decides.
     staging.remove(comp_id);
     DeltaOutcome::Applied
 }
@@ -2534,8 +2499,7 @@ mod tests {
                         shard_id: ShardId(uuid::Uuid::from_u128(1)),
                         puts: Vec::new(),
                         removes: Vec::new(),
-                        name_inserts: Vec::new(),
-                        name_removes: Vec::new(),
+                        name_ops: Vec::new(),
                         namespaces: Vec::new(),
                         new_last_applied_seq: kiseki_common::ids::SequenceNumber(5),
                         stuck_state: Some(None),
@@ -2650,6 +2614,53 @@ mod tests {
         // Reads keep resolving (now from storage).
         assert_eq!(store.get(comp_id).unwrap().size, 64);
         assert_eq!(store.lookup_by_name(ns_id, "obj").unwrap(), Some(comp_id));
+    }
+
+    /// A key deleted and written again must resolve to the new object on a
+    /// node that hydrates both deltas in one poll.
+    #[tokio::test]
+    async fn a_key_deleted_and_rewritten_in_one_poll_keeps_the_new_object() {
+        let store = fresh_store_with_default_ns();
+        let (log, shard_id) = fresh_log();
+        let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
+        let id = |n: u128| CompositionId(uuid::Uuid::from_u128(n));
+        let named = |c| encode_composition_create_payload(c, ns_id, 1, Some("obj"), &[], None);
+        let mut hydrator = CompositionHydrator::new(Arc::clone(&store), shard_id);
+
+        append_create(&log, shard_id, named(id(11)), vec![]).await;
+        assert_eq!(hydrator.poll(&log).await, 1);
+
+        let delete = encode_composition_delete_payload(id(11));
+        append_delta_op(&log, shard_id, OperationType::Delete, delete, vec![]).await;
+        append_create(&log, shard_id, named(id(12)), vec![]).await;
+        assert_eq!(hydrator.poll(&log).await, 2);
+        assert_eq!(store.lookup_by_name(ns_id, "obj").unwrap(), Some(id(12)));
+
+        // Written and deleted within one poll: nothing is left behind.
+        let delete = encode_composition_delete_payload(id(12));
+        append_delta_op(&log, shard_id, OperationType::Delete, delete, vec![]).await;
+        append_create(&log, shard_id, named(id(13)), vec![]).await;
+        let delete = encode_composition_delete_payload(id(13));
+        append_delta_op(&log, shard_id, OperationType::Delete, delete, vec![]).await;
+        assert_eq!(hydrator.poll(&log).await, 3);
+        assert_eq!(store.lookup_by_name(ns_id, "obj").unwrap(), None);
+
+        // The delete cleared the first write's sequence, so an older one
+        // that lands after it is bound: log order decides.
+        let named_at = |c, ms| {
+            let seq = PerspectiveSeq(kiseki_common::time::HybridLogicalClock {
+                physical_ms: ms,
+                logical: 0,
+                node_id: NodeId(1),
+            });
+            encode_composition_create_payload(c, ns_id, 1, Some("obj"), &[], Some(seq))
+        };
+        append_create(&log, shard_id, named_at(id(14), 10), vec![]).await;
+        let delete = encode_composition_delete_payload(id(14));
+        append_delta_op(&log, shard_id, OperationType::Delete, delete, vec![]).await;
+        append_create(&log, shard_id, named_at(id(15), 5), vec![]).await;
+        assert_eq!(hydrator.poll(&log).await, 3);
+        assert_eq!(store.lookup_by_name(ns_id, "obj").unwrap(), Some(id(15)));
     }
 
     /// P4 (#226) — LWW across the drain: applying the OLDER comp's

@@ -63,7 +63,7 @@ async fn when_open_create_and_write(w: &mut KisekiWorld, payload: String, node_i
 // ---------------------------------------------------------------------------
 // #127: cross-node POSIX name resolution. A named file written on one
 // node must be resolvable BY NAME (NFSv4 LOOKUP) from another node —
-// the name rides the replicated Create delta (hydrator name_inserts),
+// the name rides the replicated Create delta (hydrator `name_ops`),
 // not the writer's node-local in-memory dir_index. This is the real
 // regression guard the shared-store unit test can't provide (it shares
 // one store, so it can't prove replication).
