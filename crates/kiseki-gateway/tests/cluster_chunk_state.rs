@@ -236,6 +236,7 @@ fn setup_with_placement_and_target(
         tier_policy: Vec::new(),
 
         size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+        read_staleness_pref_ms: None,
     });
 
     let chunks = ChunkStore::new();
@@ -636,6 +637,7 @@ fn setup_with_chunks(
         tier_policy: Vec::new(),
 
         size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+        read_staleness_pref_ms: None,
     });
 
     let master_key = SystemMasterKey::new([0x42; 32], KeyEpoch(1));
@@ -1040,6 +1042,7 @@ async fn write_to_remote_led_shard_forwards_to_leader() {
         tier_policy: Vec::new(),
 
         size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+        read_staleness_pref_ms: None,
     });
     let chunks = ChunkStore::new();
     let forwarder = Arc::new(MockForwarder::default());

@@ -62,6 +62,10 @@ pub mod op {
     /// shard leader for the position its store must reach. MUST equal
     /// `kiseki_log::intent_sync::READ_BARRIER_TAG`.
     pub const READ_BARRIER: &str = "read_barrier";
+    /// I-CS2 aux tag `read_index`: an object read on a follower asking the
+    /// shard leader for a `ReadIndex`-confirmed tip (no intent drain).
+    /// Wire-compat coupling with `kiseki_log::intent_sync::READ_INDEX_TAG`.
+    pub const READ_INDEX: &str = "read_index";
     /// Unknown / unrecognized tag.
     pub const UNKNOWN: &str = "unknown";
 }

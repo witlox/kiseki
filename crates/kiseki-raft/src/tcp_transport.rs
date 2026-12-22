@@ -2350,6 +2350,7 @@ fn normalize_op(tag: &str) -> &'static str {
         "consumer_positions" => crate::transport_metrics::op::CONSUMER_POSITIONS,
         "shard_base_page" => crate::transport_metrics::op::SHARD_BASE_PAGE,
         "read_barrier" => crate::transport_metrics::op::READ_BARRIER,
+        "read_index" => crate::transport_metrics::op::READ_INDEX,
         _ => crate::transport_metrics::op::UNKNOWN,
     }
 }

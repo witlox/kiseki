@@ -59,6 +59,9 @@ struct DecoupledSpyLog {
     /// I-V3: the position `read_barrier` reports (the shard leader's tip
     /// once every acked intent is incorporated).
     barrier: AtomicU64,
+    /// I-CS2: the tip `read_index` reports, and how often it was asked.
+    index: AtomicU64,
+    index_calls: AtomicUsize,
 }
 
 impl DecoupledSpyLog {
@@ -73,6 +76,11 @@ impl DecoupledSpyLog {
 impl LogOps for DecoupledSpyLog {
     async fn read_barrier(&self, _shard_id: ShardId) -> Result<SequenceNumber, LogError> {
         Ok(SequenceNumber(self.barrier.load(Ordering::SeqCst)))
+    }
+
+    async fn read_index(&self, _shard_id: ShardId) -> Result<SequenceNumber, LogError> {
+        self.index_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(SequenceNumber(self.index.load(Ordering::SeqCst)))
     }
 
     async fn put_intent_and_fan(
@@ -182,6 +190,14 @@ impl LogOps for DecoupledSpyLog {
 /// Build a gateway attached to `log`. Decoupled-ack is THE write path for
 /// async-eligible surfaces — no capability flag.
 fn setup(log: Arc<dyn LogOps + Send + Sync>) -> InMemoryGateway {
+    setup_with_staleness(log, None, Vec::new())
+}
+
+fn setup_with_staleness(
+    log: Arc<dyn LogOps + Send + Sync>,
+    read_staleness_pref_ms: Option<u64>,
+    compliance_tags: Vec<kiseki_composition::namespace::ComplianceTag>,
+) -> InMemoryGateway {
     let compositions = CompositionStore::new().with_log(log);
     compositions.add_namespace(Namespace {
         id: test_namespace(),
@@ -189,10 +205,11 @@ fn setup(log: Arc<dyn LogOps + Send + Sync>) -> InMemoryGateway {
         shard_id: test_shard(),
         read_only: false,
         versioning_enabled: false,
-        compliance_tags: Vec::new(),
+        compliance_tags,
         tier_policy: Vec::new(),
 
         size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+        read_staleness_pref_ms,
     });
     let chunks = ChunkStore::new();
     let master_key = SystemMasterKey::new([0x42; 32], KeyEpoch(1));
@@ -324,6 +341,61 @@ async fn posix_read_waits_for_the_leaders_barrier() {
         .await
         .expect("a POSIX read at the barrier is served");
     assert_eq!(posix.data, plaintext);
+}
+
+/// I-CS2: an object read is served only from a store confirmed, within the
+/// namespace's effective staleness bound, to cover the shard's log. The
+/// verified `is_within_staleness_bound` decides whether to refresh the
+/// confirmation (a `ReadIndex` tip, applied here), judged at the latest
+/// instant the read can be answered (the check time plus twice the read
+/// budget), not at the check.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_object_read_refreshes_once_its_confirmation_is_older_than_the_bound() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup_with_staleness(
+        Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>,
+        // Above the floor's answer margin (2 × the 1 s read budget): a bound
+        // at or below it refreshes on every read.
+        Some(2300),
+        Vec::new(),
+    );
+    let plaintext = vec![0x3Cu8; 512];
+    let resp = gw
+        .write(write_req(WriteSurface::S3, plaintext.clone()))
+        .await
+        .expect("S3 write must fast-ack");
+    let read = || ReadRequest {
+        tenant_id: test_tenant(),
+        namespace_id: test_namespace(),
+        composition_id: resp.composition_id,
+        offset: 0,
+        length: plaintext.len() as u64,
+        surface: ReadSurface::Object,
+    };
+    let calls = || log.index_calls.load(Ordering::SeqCst);
+
+    // No confirmation yet: the first read asks the leader.
+    assert_eq!(gw.read(read()).await.expect("served").data, plaintext);
+    assert_eq!(calls(), 1, "an unconfirmed shard is refreshed");
+    // Within the bound: served from the confirmation.
+    gw.read(read()).await.expect("served");
+    assert_eq!(calls(), 1, "a confirmation within the bound is reused");
+    // Older than the bound once the answer margin is counted: refreshed.
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    gw.read(read()).await.expect("served");
+    assert_eq!(
+        calls(),
+        2,
+        "a confirmation older than the bound is refreshed"
+    );
+    // The leader's confirmed tip is ahead of this node's store: refused,
+    // never served stale.
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    log.index.store(5, Ordering::SeqCst);
+    match gw.read(read()).await {
+        Err(GatewayError::ServiceUnavailable(_)) => {}
+        other => panic!("a store behind the confirmed tip must not serve, got {other:?}"),
+    }
 }
 
 /// S3 with quorum Err: the gateway surfaces the failure to the client.

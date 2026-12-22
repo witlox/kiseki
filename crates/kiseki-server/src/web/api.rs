@@ -1730,6 +1730,7 @@ mod admin_inspect_composition_tests {
             compliance_tags: Vec::new(),
             tier_policy: Vec::new(),
             size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+            read_staleness_pref_ms: None,
         });
         // Volatile-at-ack row (P4): lands in the overlay, NOT storage.
         let comp_id = store

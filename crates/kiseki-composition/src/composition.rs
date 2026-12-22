@@ -339,6 +339,7 @@ pub fn decode_namespace_create_payload(payload: &[u8]) -> Option<crate::namespac
         compliance_tags: Vec::new(),
         tier_policy,
         size_band_pools,
+        read_staleness_pref_ms: None,
     })
 }
 
@@ -2393,6 +2394,7 @@ mod tests {
             compliance_tags: Vec::new(),
             tier_policy: Vec::new(),
             size_band_pools: crate::namespace::NamespaceSizeBandPools::default(),
+            read_staleness_pref_ms: None,
         }
     }
 
@@ -3224,6 +3226,7 @@ mod tests {
             compliance_tags: vec![ComplianceTag::RevFadp],
             tier_policy: Vec::new(),
             size_band_pools: crate::namespace::NamespaceSizeBandPools::default(),
+            read_staleness_pref_ms: None,
         };
 
         let effective = ns.effective_compliance_tags(&org_tags);
@@ -3251,6 +3254,7 @@ mod tests {
             compliance_tags: vec![ComplianceTag::Hipaa, ComplianceTag::Gdpr],
             tier_policy: Vec::new(),
             size_band_pools: crate::namespace::NamespaceSizeBandPools::default(),
+            read_staleness_pref_ms: None,
         };
 
         let effective = ns.effective_compliance_tags(&org_tags);
@@ -3749,6 +3753,7 @@ mod tests {
                 },
             ],
             size_band_pools: crate::namespace::NamespaceSizeBandPools::default(),
+            read_staleness_pref_ms: None,
         };
         let bytes = encode_namespace_create_payload(&ns);
         let back = decode_namespace_create_payload(&bytes).expect("decode");
@@ -3812,6 +3817,7 @@ mod tests {
                 replicated: None,
                 ec: Some("bulk-ec".into()),
             },
+            read_staleness_pref_ms: None,
         };
         let bytes = encode_namespace_create_payload(&ns);
         let back = decode_namespace_create_payload(&bytes).expect("decode");

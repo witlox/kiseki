@@ -1103,6 +1103,7 @@ mod tests {
             compliance_tags: Vec::new(),
             tier_policy: Vec::new(),
             size_band_pools: crate::namespace::NamespaceSizeBandPools::default(),
+            read_staleness_pref_ms: None,
         });
         Arc::new(store)
     }
@@ -1403,6 +1404,7 @@ mod tests {
                 compliance_tags: Vec::new(),
                 tier_policy: Vec::new(),
                 size_band_pools: crate::namespace::NamespaceSizeBandPools::default(),
+                read_staleness_pref_ms: None,
             });
             let (log, shard_id) = fresh_log();
             let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
@@ -1475,6 +1477,7 @@ mod tests {
             compliance_tags: Vec::new(),
             tier_policy: Vec::new(),
             size_band_pools: crate::namespace::NamespaceSizeBandPools::default(),
+            read_staleness_pref_ms: None,
         });
         Arc::new(store)
     }
@@ -1806,6 +1809,7 @@ mod tests {
             compliance_tags: Vec::new(),
             tier_policy: Vec::new(),
             size_band_pools: crate::namespace::NamespaceSizeBandPools::default(),
+            read_staleness_pref_ms: None,
         });
         assert_eq!(hydrator.poll(&log).await, 1);
         store.with_storage_locked(|s| {

@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2120,9 +2120,7 @@
+                 log.read_index(shard_id)
+             })
+             .await?;
+-            confirm
+-                .confirmed_at_ms
+-                .fetch_max(asked_at, std::sync::atomic::Ordering::AcqRel);
++            let _ = (&confirm, asked_at); // MUTANT: confirmation never stamped
+         }
+         Ok(())
+     }

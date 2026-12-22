@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2108,7 +2108,7 @@
+                     bound_ms,
+                 )
+             };
+-            if fresh(&confirm) {
++            if true || fresh(&confirm) { // MUTANT: kernel bypassed, never refresh
+                 continue;
+             }
+             let _one_refresh = confirm.refresh.lock().await;

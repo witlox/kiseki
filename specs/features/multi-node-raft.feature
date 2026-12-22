@@ -519,6 +519,23 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And within 15 seconds an NFSv4 LOOKUP+READ of it on the other follower returns its body
     And all nodes' incoming intents are allowed
 
+  # I-CS2 falsifier: an object read is answered only from a store confirmed,
+  # within the namespace's staleness bound (default 5 s, D27b), to cover the
+  # shard's log. Once a write has been in the log for longer than the bound,
+  # a follower whose hydrator is held behind it cannot be confirmed and must
+  # answer 503. A 404 would be an absence no prefix within the bound
+  # supports (theorem clause (R)).
+  @integration @multi-node @cross-node @lemma:I-CS2
+  Scenario: An object read on a lagging follower is not answered older than its staleness bound (I-CS2)
+    Given a 3-node kiseki cluster
+    And one follower's hydrator is paused
+    When a client S3 PUTs an object to the leader and it is acknowledged
+    And the write has been in the log longer than the object-read staleness bound
+    Then an S3 GET of it on the paused follower answers 503
+    And an S3 HEAD of it on the paused follower answers 503
+    When the follower's hydrator is resumed
+    Then within 15 seconds an S3 GET of it on the paused follower returns its body
+
   # I-X3 falsifier: a replica's composition store stays reconstructible
   # from its shard's retained deltas. The watermark round prunes only to
   # the minimum hydrator position over every voter; a follower held behind

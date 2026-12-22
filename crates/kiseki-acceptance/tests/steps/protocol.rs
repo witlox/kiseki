@@ -1001,6 +1001,7 @@ async fn given_empty_bucket(w: &mut KisekiWorld, bucket: String) {
             tier_policy: Vec::new(),
 
             size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+            read_staleness_pref_ms: None,
         })
         .await;
 }
@@ -1232,6 +1233,7 @@ async fn when_get_bucket(w: &mut KisekiWorld, bucket: String) {
             tier_policy: Vec::new(),
 
             size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+            read_staleness_pref_ms: None,
         })
         .await;
     w.last_error = None;
@@ -1754,6 +1756,7 @@ async fn given_bucket_no_objects(w: &mut KisekiWorld, bucket: String) {
             tier_policy: Vec::new(),
 
             size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+            read_staleness_pref_ms: None,
         })
         .await;
 }

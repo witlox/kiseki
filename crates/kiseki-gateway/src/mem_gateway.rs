@@ -340,6 +340,11 @@ pub struct InMemoryGateway {
     /// — sixteen concurrent readers all serialized through one
     /// futex.
     view_store: Option<Arc<parking_lot::RwLock<ViewStore>>>,
+    /// I-CS2: per shard, when this node last confirmed its store covers
+    /// the shard's log (see [`ShardReadConfirm`]).
+    read_confirm: std::sync::Mutex<
+        std::collections::HashMap<kiseki_common::ids::ShardId, Arc<ShardReadConfirm>>,
+    >,
     /// Total gateway requests (reads + writes).
     pub requests_total: AtomicU64,
     /// Cumulative bytes written through the gateway.
@@ -786,6 +791,7 @@ impl InMemoryGateway {
             tenant_keys: None,
             forwarder: None,
             view_store: None,
+            read_confirm: std::sync::Mutex::new(std::collections::HashMap::new()),
             requests_total: AtomicU64::new(0),
             bytes_written: AtomicU64::new(0),
             bytes_read: AtomicU64::new(0),
@@ -1878,6 +1884,7 @@ impl InMemoryGateway {
             compliance_tags: Vec::new(),
             tier_policy: Vec::new(),
             size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+            read_staleness_pref_ms: None,
         };
         // Phase 1: local mutation + capture log handle. Scope the
         // MutexGuard so it drops before any .await point.
@@ -1943,6 +1950,26 @@ fn gateway_read_retry_budget() -> std::time::Duration {
     })
 }
 
+/// I-CS2: one shard's object-read freshness on this node.
+///
+/// `confirmed_at_ms` is this node's wall time when it *asked* the shard
+/// leader for a `ReadIndex`-confirmed tip that its hydrator then applied.
+/// Every log entry at that instant is at or below the tip, so the store
+/// covers the log as of `confirmed_at_ms`. Only this node's clock is
+/// compared with itself. `refresh` lets one refresh run per shard; reads
+/// that queue behind it re-check and usually find the shard fresh.
+#[derive(Default)]
+struct ShardReadConfirm {
+    confirmed_at_ms: std::sync::atomic::AtomicU64,
+    refresh: tokio::sync::Mutex<()>,
+}
+
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 /// I-V3: first poll interval while a POSIX read waits for its floor. It
 /// doubles per retry up to [`POSIX_FLOOR_POLL_MAX`], so a refusing or
 /// slow leader is not asked for a barrier every 5 ms.
@@ -1969,6 +1996,137 @@ impl InMemoryGateway {
         vec![ns.shard_id]
     }
 
+    /// Ask for the position this node must apply (`fetch`, retried with
+    /// backoff), then wait until its hydrator has applied it. The wait's
+    /// decision is the verified `posix_read_floor_met`. Either step past
+    /// `deadline` answers `ServiceUnavailable`.
+    async fn await_applied<F, Fut>(
+        &self,
+        shard_id: kiseki_common::ids::ShardId,
+        deadline: std::time::Instant,
+        what: &str,
+        fetch: F,
+    ) -> Result<(), GatewayError>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<
+            Output = Result<kiseki_common::ids::SequenceNumber, kiseki_log::error::LogError>,
+        >,
+    {
+        let mut pause = POSIX_FLOOR_POLL;
+        let required = loop {
+            // The leader may take longer than this read's budget; never
+            // wait past the deadline.
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            match tokio::time::timeout(remaining, fetch()).await {
+                Ok(Ok(seq)) => break seq,
+                _ if std::time::Instant::now() >= deadline => {
+                    return Err(GatewayError::ServiceUnavailable(format!(
+                        "{what}: none for shard {} within the read budget",
+                        shard_id.0
+                    )));
+                }
+                _ => {
+                    tokio::time::sleep(pause).await;
+                    pause = (pause * 2).min(POSIX_FLOOR_POLL_MAX);
+                }
+            }
+        };
+        loop {
+            let applied = self
+                .compositions
+                .with_storage_locked(|s| s.last_applied_seq(shard_id))
+                .map_or(0, |seq| seq.0);
+            if kiseki_view::view_pin_kernel::posix_read_floor_met(applied, required.0) {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(GatewayError::ServiceUnavailable(format!(
+                    "{what}: shard {} applied {applied}, required {}",
+                    shard_id.0, required.0
+                )));
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(POSIX_FLOOR_POLL_MAX);
+        }
+    }
+
+    fn read_confirm_of(&self, shard_id: kiseki_common::ids::ShardId) -> Arc<ShardReadConfirm> {
+        Arc::clone(
+            self.read_confirm
+                .lock()
+                .lock_or_die("mem_gateway.read_confirm")
+                .entry(shard_id)
+                .or_default(),
+        )
+    }
+
+    /// I-CS2, the object read floor. For every shard of the namespace, the
+    /// verified `is_within_staleness_bound` decides whether this node's
+    /// confirmation is recent enough for the namespace's effective bound
+    /// (the verified `effective_staleness_ms` of its preference and
+    /// compliance tags, I-K9). If not, the node refreshes it: a
+    /// `ReadIndex`-confirmed tip from the shard leader, applied here. The
+    /// read then happens at the refresh's instant. A refresh that does not
+    /// finish within the read budget answers `ServiceUnavailable`, never a
+    /// read older than the bound.
+    ///
+    /// No log (in-memory gateway) or an unknown namespace: no floor.
+    async fn await_object_read_floor(
+        &self,
+        namespace_id: kiseki_common::ids::NamespaceId,
+    ) -> Result<(), GatewayError> {
+        let Some(log) = self.compositions.log() else {
+            return Ok(());
+        };
+        let Some(ns) = self.compositions.namespace(namespace_id) else {
+            return Ok(());
+        };
+        let has_hipaa = ns
+            .compliance_tags
+            .contains(&kiseki_composition::namespace::ComplianceTag::Hipaa);
+        let bound_ms = kiseki_control::tenant_policy_kernel::effective_staleness_ms(
+            ns.read_staleness_pref_ms
+                .unwrap_or(kiseki_composition::namespace::DEFAULT_OBJECT_READ_STALENESS_MS),
+            has_hipaa,
+        );
+        let budget = gateway_read_retry_budget();
+        let deadline = std::time::Instant::now() + budget;
+        // The kernel must accept at the instant the read is *answered*, not
+        // when it is checked. After this check the read can still spend the
+        // rest of this floor's budget (later shards' refreshes) and `read`'s
+        // own composition retry budget, so judge freshness at the latest
+        // answer instant. The kernel is monotone in `now`.
+        let answer_margin_ms =
+            u64::try_from(budget.as_millis().saturating_mul(2)).unwrap_or(u64::MAX);
+        for shard_id in self.namespace_read_shards(&ns) {
+            let confirm = self.read_confirm_of(shard_id);
+            let fresh = |c: &ShardReadConfirm| {
+                kiseki_view::view_pin_kernel::is_within_staleness_bound(
+                    c.confirmed_at_ms.load(std::sync::atomic::Ordering::Acquire),
+                    wall_ms().saturating_add(answer_margin_ms),
+                    bound_ms,
+                )
+            };
+            if fresh(&confirm) {
+                continue;
+            }
+            let _one_refresh = confirm.refresh.lock().await;
+            if fresh(&confirm) {
+                continue;
+            }
+            let asked_at = wall_ms();
+            self.await_applied(shard_id, deadline, "I-CS2: read index", || {
+                log.read_index(shard_id)
+            })
+            .await?;
+            confirm
+                .confirmed_at_ms
+                .fetch_max(asked_at, std::sync::atomic::Ordering::AcqRel);
+        }
+        Ok(())
+    }
+
     /// I-V3, the POSIX read floor. For every shard of the namespace: take
     /// the shard leader's read barrier (the tip once every write acked
     /// before now is incorporated, confirmed by `ReadIndex`), then wait
@@ -1989,44 +2147,16 @@ impl InMemoryGateway {
             return Ok(());
         };
         let deadline = std::time::Instant::now() + gateway_read_retry_budget();
-        let mut pause = POSIX_FLOOR_POLL;
         for shard_id in self.namespace_read_shards(&ns) {
-            let required = loop {
-                // The leader's drain may wait longer than this read's
-                // budget; never past the deadline.
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                let outcome = tokio::time::timeout(remaining, log.read_barrier(shard_id)).await;
-                match outcome {
-                    Ok(Ok(seq)) => break seq,
-                    _ if std::time::Instant::now() >= deadline => {
-                        return Err(GatewayError::ServiceUnavailable(format!(
-                            "I-V3: no read barrier for shard {} within the read budget",
-                            shard_id.0
-                        )));
-                    }
-                    _ => {
-                        tokio::time::sleep(pause).await;
-                        pause = (pause * 2).min(POSIX_FLOOR_POLL_MAX);
-                    }
-                }
-            };
-            loop {
-                let applied = self
-                    .compositions
-                    .with_storage_locked(|s| s.last_applied_seq(shard_id))
-                    .map_or(0, |seq| seq.0);
-                if kiseki_view::view_pin_kernel::posix_read_floor_met(applied, required.0) {
-                    break;
-                }
-                if std::time::Instant::now() >= deadline {
-                    return Err(GatewayError::ServiceUnavailable(format!(
-                        "I-V3: shard {} applied {applied}, read barrier {}",
-                        shard_id.0, required.0
-                    )));
-                }
-                tokio::time::sleep(pause).await;
-                pause = (pause * 2).min(POSIX_FLOOR_POLL_MAX);
-            }
+            let asked_at = wall_ms();
+            self.await_applied(shard_id, deadline, "I-V3: read barrier", || {
+                log.read_barrier(shard_id)
+            })
+            .await?;
+            // A completed barrier is also a leader-confirmed tip (I-CS2).
+            self.read_confirm_of(shard_id)
+                .confirmed_at_ms
+                .fetch_max(asked_at, std::sync::atomic::Ordering::AcqRel);
         }
         Ok(())
     }
@@ -2076,8 +2206,15 @@ impl GatewayOps for InMemoryGateway {
     async fn read(&self, req: ReadRequest) -> Result<ReadResponse, GatewayError> {
         // (B9: dropped "entry" debug — phase histograms cover this.)
         // I-V3: a POSIX read first waits for the shard leader's barrier.
-        if req.surface == crate::ops::ReadSurface::Posix {
-            self.await_posix_read_floor(req.namespace_id).await?;
+        // I-CS2: an object read first meets its staleness bound.
+        match req.surface {
+            crate::ops::ReadSurface::Posix => {
+                self.await_posix_read_floor(req.namespace_id).await?;
+            }
+            crate::ops::ReadSurface::Object => {
+                self.await_object_read_floor(req.namespace_id).await?;
+            }
+            crate::ops::ReadSurface::PosixFloorMet => {}
         }
         let composition_lookup_started = std::time::Instant::now();
         // Phase 16f / ADR-040 §D7: on a follower, the hydrator may not
@@ -2815,6 +2952,9 @@ impl GatewayOps for InMemoryGateway {
         namespace_id: kiseki_common::ids::NamespaceId,
         name: &str,
     ) -> Result<Option<kiseki_common::ids::CompositionId>, GatewayError> {
+        // I-CS2 / clause (R): "absent" must come from a prefix within the
+        // bound too, so the name lookup meets the object read floor.
+        self.await_object_read_floor(namespace_id).await?;
         let comps = self.compositions.as_ref();
         let id = comps.lookup_by_name(namespace_id, name).map_err(|e| {
             tracing::warn!(error = %e, "gateway lookup_object_by_name: lookup_by_name failed");
@@ -2891,6 +3031,8 @@ impl GatewayOps for InMemoryGateway {
         namespace_id: kiseki_common::ids::NamespaceId,
         prefix: Option<&str>,
     ) -> Result<Vec<(String, kiseki_common::ids::CompositionId, u64)>, GatewayError> {
+        // I-CS2: a listing reports absence too; it meets the object floor.
+        self.await_object_read_floor(namespace_id).await?;
         let comps = self.compositions.as_ref();
         let pairs = comps.list_names(namespace_id, prefix).map_err(|e| {
             tracing::warn!(error = %e, "gateway list_named: list_names failed");

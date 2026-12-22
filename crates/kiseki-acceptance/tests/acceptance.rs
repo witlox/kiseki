@@ -271,6 +271,7 @@ impl KisekiWorld {
             tier_policy: Vec::new(),
 
             size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+            read_staleness_pref_ms: None,
         });
         self.namespace_ids.insert(name.to_owned(), ns_id);
         ns_id
@@ -301,6 +302,7 @@ impl KisekiWorld {
                 tier_policy: Vec::new(),
 
                 size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+                read_staleness_pref_ms: None,
             })
             .await;
         ns_id
@@ -371,6 +373,7 @@ impl KisekiWorld {
             tier_policy: Vec::new(),
 
             size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+            read_staleness_pref_ms: None,
         };
         self.legacy.gateway.add_namespace(ns.clone()).await;
 
@@ -436,6 +439,7 @@ impl KisekiWorld {
                 tier_policy: Vec::new(),
 
                 size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+                read_staleness_pref_ms: None,
             })
             .await;
     }
@@ -608,6 +612,7 @@ impl KisekiWorld {
 
                     size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(
                     ),
+                    read_staleness_pref_ms: None,
                 })
                 .await;
         }

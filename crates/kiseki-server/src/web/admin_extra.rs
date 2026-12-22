@@ -4320,6 +4320,7 @@ mod tests {
             compliance_tags: Vec::new(),
             tier_policy: Vec::new(),
             size_band_pools: Default::default(),
+            read_staleness_pref_ms: None,
         });
 
         // The handler block then runs unconditionally with the
