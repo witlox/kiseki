@@ -408,7 +408,11 @@ mod nfs_tests {
             .unwrap();
         assert_eq!(resp.count, 5);
 
-        let (lookup_fh, attrs) = ctx.lookup_by_name("test.dat").await.unwrap();
+        let (lookup_fh, attrs) = ctx
+            .lookup_by_name("test.dat")
+            .await
+            .expect("answered")
+            .unwrap();
         assert_eq!(lookup_fh, fh);
         assert_eq!(attrs.file_type, FileType::Regular);
         assert_eq!(attrs.size, 5);
@@ -420,7 +424,7 @@ mod nfs_tests {
         ctx.write_named("a.txt", b"aaa".to_vec()).await.unwrap();
         ctx.write_named("b.txt", b"bbb".to_vec()).await.unwrap();
 
-        let entries = ctx.readdir().await;
+        let entries = ctx.readdir().await.expect("answered");
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         // 2026-05-04: `readdir()` no longer emits `.` / `..`. The
         // Linux NFS client (v3 and v4) synthesizes them locally
@@ -441,10 +445,18 @@ mod nfs_tests {
     async fn nfs3_remove_file() {
         let ctx = setup_nfs_ctx();
         ctx.write_named("gone.txt", b"bye".to_vec()).await.unwrap();
-        assert!(ctx.lookup_by_name("gone.txt").await.is_some());
+        assert!(ctx
+            .lookup_by_name("gone.txt")
+            .await
+            .expect("answered")
+            .is_some());
 
         ctx.remove_file("gone.txt").await.unwrap();
-        assert!(ctx.lookup_by_name("gone.txt").await.is_none());
+        assert!(ctx
+            .lookup_by_name("gone.txt")
+            .await
+            .expect("answered")
+            .is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -453,8 +465,16 @@ mod nfs_tests {
         ctx.write_named("old.txt", b"data".to_vec()).await.unwrap();
 
         ctx.rename_file("old.txt", "new.txt").await.unwrap();
-        assert!(ctx.lookup_by_name("old.txt").await.is_none());
-        assert!(ctx.lookup_by_name("new.txt").await.is_some());
+        assert!(ctx
+            .lookup_by_name("old.txt")
+            .await
+            .expect("answered")
+            .is_none());
+        assert!(ctx
+            .lookup_by_name("new.txt")
+            .await
+            .expect("answered")
+            .is_some());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -465,13 +485,13 @@ mod nfs_tests {
         assert_eq!(attrs.mode, 0o755);
 
         // Should appear in readdir.
-        let entries = ctx.readdir().await;
+        let entries = ctx.readdir().await.expect("answered");
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert!(names.contains(&"subdir"));
 
         // Remove it.
         ctx.rmdir("subdir").unwrap();
-        let entries = ctx.readdir().await;
+        let entries = ctx.readdir().await.expect("answered");
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert!(!names.contains(&"subdir"));
     }
@@ -512,7 +532,11 @@ mod nfs_tests {
             .unwrap();
 
         ctx.link(&fh, "hardlink.txt").unwrap();
-        let (link_fh, _) = ctx.lookup_by_name("hardlink.txt").await.unwrap();
+        let (link_fh, _) = ctx
+            .lookup_by_name("hardlink.txt")
+            .await
+            .expect("answered")
+            .unwrap();
         assert_eq!(link_fh, fh); // same handle
     }
 

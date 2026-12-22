@@ -2955,6 +2955,18 @@ pub async fn run_main(
         size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
         read_staleness_pref_ms: None,
     });
+    // ADR-040 §D11: without a control plane a namespace exists only as a
+    // `NamespaceCreate` delta, which a restart does not replay. With one,
+    // the control plane is the truth and re-registers them below (GH #192).
+    if cluster_control_store.is_none() {
+        match comp_store.restore_namespaces() {
+            Ok(n) => tracing::info!(namespaces = n, "namespaces restored from the store"),
+            Err(e) => tracing::error!(
+                error = %e,
+                "namespaces not restored: their objects answer 503 until each is re-created",
+            ),
+        }
+    }
     let _ = view_store.write().create_view(kiseki_view::ViewDescriptor {
         view_id: bootstrap_view,
         tenant_id: bootstrap_tenant,

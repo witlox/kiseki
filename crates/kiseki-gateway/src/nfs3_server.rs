@@ -124,6 +124,15 @@ where
     }
 }
 
+/// I-V3: a store that cannot answer yet is not "no such file".
+fn absent_or_retry(e: &crate::error::GatewayError) -> u32 {
+    if matches!(e, crate::error::GatewayError::ServiceUnavailable(_)) {
+        status::NFS3ERR_JUKEBOX
+    } else {
+        status::NFS3ERR_NOENT
+    }
+}
+
 async fn dispatch_nfs3<G: GatewayOps>(
     header: &RpcCallHeader,
     reader: &mut XdrReader<'_>,
@@ -145,6 +154,7 @@ async fn dispatch_nfs3<G: GatewayOps>(
             | proc::READ
             | proc::READDIR
             | proc::READDIRPLUS
+            | proc::REMOVE
     ) && ctx.posix_read_floor().await.is_err()
     {
         let mut w = XdrWriter::new();
@@ -153,6 +163,10 @@ async fn dispatch_nfs3<G: GatewayOps>(
         // RFC 1813 §3.3: every reading procedure's failure body except
         // GETATTR's is one post_op_attr; send it absent.
         if header.procedure != proc::GETATTR {
+            w.write_bool(false);
+        }
+        // REMOVE's is a wcc_data: pre and post attributes, both absent.
+        if header.procedure == proc::REMOVE {
             w.write_bool(false);
         }
         return w.into_bytes();
@@ -251,8 +265,8 @@ async fn reply_getattr<G: GatewayOps>(
                 w.write_u32(0);
             }
         }
-        Err(_) => {
-            w.write_u32(status::NFS3ERR_NOENT);
+        Err(e) => {
+            w.write_u32(absent_or_retry(&e));
         }
     }
 
@@ -390,14 +404,18 @@ async fn reply_lookup<G: GatewayOps>(
     let name = reader.read_string().unwrap_or_default();
 
     match ctx.lookup_by_name(&name).await {
-        Some((fh, _attrs)) => {
+        Ok(Some((fh, _attrs))) => {
             w.write_u32(status::NFS3_OK);
             w.write_opaque(&fh);
             w.write_bool(false); // post-op attrs omitted
             w.write_bool(false); // dir attrs omitted
         }
-        None => {
+        Ok(None) => {
             w.write_u32(status::NFS3ERR_NOENT);
+            w.write_bool(false);
+        }
+        Err(e) => {
+            w.write_u32(absent_or_retry(&e));
             w.write_bool(false);
         }
     }
@@ -450,11 +468,18 @@ async fn reply_readdir<G: GatewayOps>(
 
     let _dir_fh = reader.read_opaque().unwrap_or_default();
 
+    let entries = match ctx.readdir().await {
+        Ok(entries) => entries,
+        Err(e) => {
+            w.write_u32(absent_or_retry(&e));
+            w.write_bool(false); // dir attrs omitted
+            return w.into_bytes();
+        }
+    };
     w.write_u32(status::NFS3_OK);
     w.write_bool(false); // dir attrs omitted
     w.write_opaque_fixed(&[0u8; 8]); // cookieverf
 
-    let entries = ctx.readdir().await;
     for (i, entry) in entries.iter().enumerate() {
         w.write_bool(true);
         w.write_u64(entry.fileid);
@@ -484,8 +509,8 @@ async fn reply_remove<G: GatewayOps>(
             w.write_bool(false); // pre wcc
             w.write_bool(false); // post wcc
         }
-        Err(_) => {
-            w.write_u32(status::NFS3ERR_NOENT);
+        Err(e) => {
+            w.write_u32(absent_or_retry(&e));
             w.write_bool(false);
             w.write_bool(false);
         }
@@ -656,8 +681,11 @@ async fn reply_setattr<G: GatewayOps>(
             w.write_bool(false); // pre wcc
             w.write_bool(false); // post wcc
         }
-        Err(_) => {
-            w.write_u32(status::NFS3ERR_IO);
+        Err(e) => {
+            w.write_u32(match e {
+                crate::error::GatewayError::ServiceUnavailable(_) => status::NFS3ERR_JUKEBOX,
+                _ => status::NFS3ERR_IO,
+            });
             w.write_bool(false);
             w.write_bool(false);
         }
@@ -917,11 +945,18 @@ async fn reply_readdirplus<G: GatewayOps>(
     let _dircount = reader.read_u32().unwrap_or(0);
     let _maxcount = reader.read_u32().unwrap_or(0);
 
+    let entries = match ctx.readdir().await {
+        Ok(entries) => entries,
+        Err(e) => {
+            w.write_u32(absent_or_retry(&e));
+            w.write_bool(false); // dir attrs omitted
+            return w.into_bytes();
+        }
+    };
     w.write_u32(status::NFS3_OK);
     w.write_bool(false); // dir attrs omitted
     w.write_opaque_fixed(&[0u8; 8]); // cookieverf
 
-    let entries = ctx.readdir().await;
     for (i, entry) in entries.iter().enumerate() {
         w.write_bool(true); // entry follows
         w.write_u64(entry.fileid);
@@ -965,9 +1000,20 @@ async fn reply_pathconf<G: GatewayOps>(
     };
 
     w.write_u32(status::NFS3_OK);
+    let attrs = ctx.getattr(&fh).await;
+    // Attributes this node cannot confirm are left out, not made up. The
+    // mount root's need no store, so a mount never sees this.
+    if matches!(
+        attrs,
+        Err(crate::error::GatewayError::ServiceUnavailable(_))
+    ) {
+        w.write_bool(false);
+        write_pathconf_limits(&mut w);
+        return w.into_bytes();
+    }
     // post_op_attr = TRUE + fattr3.
     w.write_bool(true);
-    let attrs = ctx.getattr(&fh).await.unwrap_or(crate::nfs_ops::NfsAttrs {
+    let attrs = attrs.unwrap_or(crate::nfs_ops::NfsAttrs {
         file_type: crate::nfs_ops::FileType::Directory,
         size: 4096,
         mode: 0o755,
@@ -995,14 +1041,17 @@ async fn reply_pathconf<G: GatewayOps>(
         w.write_u32(0); // atime, mtime, ctime
     }
 
+    write_pathconf_limits(&mut w);
+    w.into_bytes()
+}
+
+fn write_pathconf_limits(w: &mut XdrWriter) {
     w.write_u32(1024); // linkmax
     w.write_u32(255); // name_max
     w.write_bool(true); // no_trunc
     w.write_bool(false); // chown_restricted
     w.write_bool(false); // case_insensitive — kiseki paths are case-sensitive
     w.write_bool(true); // case_preserving
-
-    w.into_bytes()
 }
 
 /// COMMIT flushes pending writes to stable storage.
@@ -1144,6 +1193,7 @@ mod tests {
         let (file_fh, _) = ctx
             .lookup_by_name("testfile.txt")
             .await
+            .expect("answered")
             .expect("file should exist");
 
         // WRITE to the file handle.
@@ -1202,7 +1252,11 @@ mod tests {
         let mut r = XdrReader::new(&bb);
         let _ = dispatch_nfs3(&header, &mut r, &ctx).await;
 
-        let (fh, _) = ctx.lookup_by_name("persist.txt").await.expect("created");
+        let (fh, _) = ctx
+            .lookup_by_name("persist.txt")
+            .await
+            .expect("answered")
+            .expect("created");
 
         // WRITE with FILE_SYNC (what `echo`/coreutils send).
         let header = make_header(proc::WRITE);
@@ -1231,6 +1285,7 @@ mod tests {
         let (fh2, attrs) = ctx
             .lookup_by_name("persist.txt")
             .await
+            .expect("answered")
             .expect("file resolves post-commit");
         assert!(
             attrs.size > 0,
@@ -1475,6 +1530,7 @@ mod tests {
         let (looked_fh, looked_attrs) = ctx
             .lookup_by_name("perf")
             .await
+            .expect("answered")
             .expect("lookup_by_name must find the dir");
         assert_eq!(looked_fh, fh);
         assert!(matches!(
@@ -1655,6 +1711,7 @@ mod tests {
         let (file_fh, _) = ctx
             .lookup_by_name("commit-probe.bin")
             .await
+            .expect("answered")
             .expect("created");
         // COMMIT it.
         let mut body = XdrWriter::new();
@@ -1773,12 +1830,18 @@ mod tests {
         assert_eq!(st, status::NFS3_OK, "RENAME within same dir should succeed");
         // src.bin → NOENT
         assert!(
-            ctx.lookup_by_name("src.bin").await.is_none(),
+            ctx.lookup_by_name("src.bin")
+                .await
+                .expect("answered")
+                .is_none(),
             "post-RENAME, src name MUST NOT resolve",
         );
         // dst.bin → resolves
         assert!(
-            ctx.lookup_by_name("dst.bin").await.is_some(),
+            ctx.lookup_by_name("dst.bin")
+                .await
+                .expect("answered")
+                .is_some(),
             "post-RENAME, dst name MUST resolve",
         );
     }
@@ -1798,7 +1861,11 @@ mod tests {
         let bytes = body.into_bytes();
         let mut reader = XdrReader::new(&bytes);
         let _ = dispatch_nfs3(&make_header(proc::CREATE), &mut reader, &ctx).await;
-        let (file_fh, _) = ctx.lookup_by_name("notalink.bin").await.expect("created");
+        let (file_fh, _) = ctx
+            .lookup_by_name("notalink.bin")
+            .await
+            .expect("answered")
+            .expect("created");
         let mut body = XdrWriter::new();
         body.write_opaque(&file_fh);
         let bytes = body.into_bytes();
@@ -1887,7 +1954,11 @@ mod tests {
         let bytes = body.into_bytes();
         let mut reader = XdrReader::new(&bytes);
         let _ = dispatch_nfs3(&make_header(proc::CREATE), &mut reader, &ctx).await;
-        let (orig_fh, _) = ctx.lookup_by_name("orig.bin").await.expect("created");
+        let (orig_fh, _) = ctx
+            .lookup_by_name("orig.bin")
+            .await
+            .expect("answered")
+            .expect("created");
         let mut body = XdrWriter::new();
         body.write_opaque(&orig_fh); // target fh
         body.write_opaque(&root); // link_dir
@@ -1908,6 +1979,7 @@ mod tests {
         let (new_fh, _) = ctx
             .lookup_by_name("hardlink.bin")
             .await
+            .expect("answered")
             .expect("hardlink.bin must resolve");
         assert_eq!(
             new_fh, orig_fh,

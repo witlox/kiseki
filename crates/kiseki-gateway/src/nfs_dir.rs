@@ -109,10 +109,33 @@ impl DirectoryIndex {
 
     /// Remove a file from the namespace directory.
     pub fn remove(&self, ns: NamespaceId, name: &str) -> bool {
+        self.remove_where(ns, name, |_| true)
+    }
+
+    /// Remove a file only while its name still holds `composition_id`, so
+    /// a file created or renamed onto the name meanwhile keeps its entry.
+    pub fn remove_if_holds(
+        &self,
+        ns: NamespaceId,
+        name: &str,
+        composition_id: CompositionId,
+    ) -> bool {
+        self.remove_where(ns, name, |e| e.composition_id == composition_id)
+    }
+
+    fn remove_where(
+        &self,
+        ns: NamespaceId,
+        name: &str,
+        matches: impl FnOnce(&DirEntry) -> bool,
+    ) -> bool {
         let mut entries = self.entries.lock().lock_or_die("nfs_dir.unknown");
         let Some(dir) = entries.get_mut(&ns) else {
             return false;
         };
+        if !dir.by_name.get(name).is_some_and(matches) {
+            return false;
+        }
         let Some(entry) = dir.by_name.remove(name) else {
             return false;
         };
@@ -156,6 +179,18 @@ mod tests {
 
     fn comp(n: u128) -> CompositionId {
         CompositionId(uuid::Uuid::from_u128(n))
+    }
+
+    /// REMOVE awaits the delete before it drops the entry; a file put on
+    /// the name meanwhile must keep its own.
+    #[test]
+    fn remove_if_holds_leaves_a_newer_file_on_the_name() {
+        let idx = DirectoryIndex::new();
+        idx.insert(ns1(), "f".into(), [2; 32], comp(2), 1);
+        assert!(!idx.remove_if_holds(ns1(), "f", comp(1)));
+        assert_eq!(idx.lookup(ns1(), "f").unwrap().composition_id, comp(2));
+        assert!(idx.remove_if_holds(ns1(), "f", comp(2)));
+        assert!(idx.lookup(ns1(), "f").is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]

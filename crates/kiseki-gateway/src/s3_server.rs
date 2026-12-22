@@ -1182,14 +1182,10 @@ async fn delete_or_abort<G: GatewayOps + Send + Sync + 'static>(
             state.stale_leader_redirects_total.as_deref(),
             &tenant_label,
         ),
-        Err(e) => {
-            let code = if e.to_string().contains("not found") {
-                StatusCode::NO_CONTENT
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            };
-            (code, e.to_string()).into_response()
+        Err(e) if e.to_string().contains("not found") => {
+            (StatusCode::NO_CONTENT, e.to_string()).into_response()
         }
+        Err(e) => gateway_error_fallback(e),
     }
 }
 
@@ -2073,6 +2069,7 @@ mod tests {
                 removes: Vec::new(),
                 name_inserts: Vec::new(),
                 name_removes: Vec::new(),
+                namespaces: Vec::new(),
                 new_last_applied_seq: kiseki_common::ids::SequenceNumber(0),
                 stuck_state: Some(None),
                 halted: Some(true),

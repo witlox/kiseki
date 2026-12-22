@@ -355,6 +355,349 @@ async fn posix_read_waits_for_the_leaders_barrier() {
     assert_eq!(posix.data, plaintext);
 }
 
+/// I-V1 (D5), I-V3, I-CS2: the read floor confirms the shards of the
+/// namespace the request names, so an object must be answered only through
+/// its own namespace. Naming another one, known or unknown, would serve the
+/// object from a store that was never confirmed for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_object_is_not_read_through_a_namespace_it_is_not_in() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let other = NamespaceId(uuid::Uuid::from_u128(201));
+    gw.add_namespace(Namespace {
+        id: other,
+        tenant_id: test_tenant(),
+        shard_id: ShardId(uuid::Uuid::from_u128(2)),
+        read_only: false,
+        versioning_enabled: false,
+        compliance_tags: Vec::new(),
+        tier_policy: Vec::new(),
+        size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+        read_staleness_pref_ms: None,
+    })
+    .await;
+    let unknown = NamespaceId(uuid::Uuid::from_u128(202));
+    let resp = gw
+        .write(write_req(WriteSurface::S3, vec![0x5A; 1024]))
+        .await
+        .expect("S3 write must fast-ack");
+    let read = |namespace_id, surface| ReadRequest {
+        tenant_id: test_tenant(),
+        namespace_id,
+        composition_id: resp.composition_id,
+        offset: 0,
+        length: 1024,
+        surface,
+    };
+    // Its own shard's store is behind; the other namespace's is not.
+    log.index_of.lock().unwrap().insert(test_shard(), 5);
+    for surface in [ReadSurface::Object, ReadSurface::Posix] {
+        for ns in [other, unknown] {
+            let got = gw.read(read(ns, surface)).await;
+            assert!(
+                got.is_err(),
+                "{surface:?}: read through namespace {ns:?}, which does not hold the object"
+            );
+        }
+    }
+    // Through its own namespace, once its shard is caught up, it is served.
+    log.index_of.lock().unwrap().clear();
+    let own = gw.read(read(test_namespace(), ReadSurface::Object)).await;
+    assert!(own.is_ok(), "{own:?}");
+}
+
+/// I-V1 (D5): a row survives a restart, its namespace's registration need
+/// not. With the namespace unknown, no floor can name the shards that hold
+/// the object, so nothing found under it is answered: not by id, not by
+/// name, not in a listing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_whose_namespace_is_not_registered_is_not_served() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let resp = gw
+        .write(write_req(WriteSurface::S3, vec![0x5A; 1024]))
+        .await
+        .expect("S3 write must fast-ack");
+    let read = |surface| ReadRequest {
+        tenant_id: test_tenant(),
+        namespace_id: test_namespace(),
+        composition_id: resp.composition_id,
+        offset: 0,
+        length: 1024,
+        surface,
+    };
+    let ns = gw
+        .compositions_handle()
+        .remove_namespace(test_namespace())
+        .expect("registered");
+    for surface in [ReadSurface::Object, ReadSurface::Posix] {
+        match gw.read(read(surface)).await {
+            Err(GatewayError::ServiceUnavailable(_)) => {}
+            other => panic!("{surface:?}: served with its namespace unknown: {other:?}"),
+        }
+    }
+    match gw
+        .lookup_object_by_name(test_tenant(), test_namespace(), "obj")
+        .await
+    {
+        Err(GatewayError::ServiceUnavailable(_)) => {}
+        other => panic!("a name was answered with its namespace unknown: {other:?}"),
+    }
+    match gw.list_named(test_tenant(), test_namespace(), None).await {
+        Err(GatewayError::ServiceUnavailable(_)) => {}
+        other => panic!("a listing was answered with its namespace unknown: {other:?}"),
+    }
+    match gw.list(test_tenant(), test_namespace()).await {
+        Err(GatewayError::ServiceUnavailable(_)) => {}
+        other => panic!("ids were listed with their namespace unknown: {other:?}"),
+    }
+    match gw
+        .delete(test_tenant(), test_namespace(), resp.composition_id)
+        .await
+    {
+        Err(GatewayError::ServiceUnavailable(_)) => {}
+        other => panic!("a delete ran with its namespace unknown: {other:?}"),
+    }
+    assert!(
+        matches!(
+            gw.posix_read_floor(test_namespace()).await,
+            Err(GatewayError::ServiceUnavailable(_))
+        ),
+        "the POSIX floor of an unknown namespace is not met"
+    );
+    // Registered again, it is served.
+    gw.add_namespace(ns).await;
+    for surface in [ReadSurface::Object, ReadSurface::Posix] {
+        gw.read(read(surface)).await.expect("served");
+    }
+}
+
+/// I-CS2: a delete reports absence and acts on what it finds, so it meets
+/// the object read floor of the namespace it names, and removes only an
+/// object of that namespace.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_meets_the_floor_and_stays_in_its_namespace() {
+    use kiseki_composition::CompositionOps;
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let other = NamespaceId(uuid::Uuid::from_u128(201));
+    gw.add_namespace(Namespace {
+        id: other,
+        tenant_id: test_tenant(),
+        shard_id: ShardId(uuid::Uuid::from_u128(2)),
+        read_only: false,
+        versioning_enabled: false,
+        compliance_tags: Vec::new(),
+        tier_policy: Vec::new(),
+        size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+        read_staleness_pref_ms: None,
+    })
+    .await;
+    let id = gw
+        .write(write_req(WriteSurface::S3, vec![1; 64]))
+        .await
+        .expect("S3 write must fast-ack")
+        .composition_id;
+    log.index_of.lock().unwrap().insert(test_shard(), 5);
+    let absent = kiseki_common::ids::CompositionId(uuid::Uuid::from_u128(9));
+    for target in [id, absent] {
+        match gw.delete(test_tenant(), test_namespace(), target).await {
+            Err(GatewayError::ServiceUnavailable(_)) => {}
+            got => panic!("a delete was judged on a store behind the log: {got:?}"),
+        }
+    }
+    log.index_of.lock().unwrap().clear();
+    let got = gw.delete(test_tenant(), other, id).await;
+    assert!(
+        matches!(&got, Err(e) if e.to_string().contains("not found")),
+        "a delete through another namespace must answer as missing: {got:?}"
+    );
+    assert!(gw.compositions_handle().get(id).is_ok(), "it was deleted");
+    gw.delete(test_tenant(), test_namespace(), id)
+        .await
+        .expect("deleted through its own namespace");
+    assert!(gw.compositions_handle().get(id).is_err());
+}
+
+/// I-CS2: NFS meets the POSIX floor first, but its attributes, lookups and
+/// listings then come from calls with the object floor, which also needs
+/// the control plane. When that cannot be confirmed NFS must pass the
+/// refusal on: not size 0, not "no such file", not a shorter listing.
+#[tokio::test(flavor = "multi_thread")]
+async fn nfs_passes_on_a_refusal_it_meets_after_its_own_floor() {
+    use kiseki_gateway::nfs::NfsGateway;
+    use kiseki_gateway::nfs3_server::handle_nfs3_first_message;
+    use kiseki_gateway::nfs_ops::NfsContext;
+    use kiseki_gateway::nfs_xdr::{RpcCallHeader, XdrReader, XdrWriter};
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = Arc::new(setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>));
+    let id = gw
+        .write(write_req(WriteSurface::S3, vec![1; 64]))
+        .await
+        .expect("S3 write must fast-ack")
+        .composition_id;
+    let control = Arc::new(SpyControl::default());
+    control.index.store(5, Ordering::SeqCst);
+    gw.set_control_read_index(Arc::clone(&control) as _);
+    let ctx = NfsContext::new(
+        NfsGateway::new(Arc::clone(&gw)),
+        test_tenant(),
+        test_namespace(),
+    );
+    // NFS's own floor confirms the control plane too, so it refuses before
+    // an op of the same request changes anything.
+    match ctx.posix_read_floor().await {
+        Err(GatewayError::ServiceUnavailable(_)) => {}
+        got => panic!("the POSIX floor was met without the control plane: {got:?}"),
+    }
+    let fh = ctx.handles.file_handle(test_namespace(), test_tenant(), id);
+    // SETATTR (2) and PATHCONF (20) read attributes and have no floor of
+    // their own: JUKEBOX, and attributes left out.
+    let reply = |procedure: u32| {
+        let mut call = XdrWriter::new();
+        for word in [7, 0, 2, 100_003, 3, procedure, 0, 0, 0, 0] {
+            call.write_u32(word); // xid, CALL, RPC v2, NFS v3, no auth
+        }
+        call.write_opaque(&fh);
+        if procedure == 2 {
+            (0..7).for_each(|_| call.write_u32(0)); // sattr3: set nothing
+        }
+        let call = call.into_bytes();
+        let header = RpcCallHeader::decode(&mut XdrReader::new(&call)).expect("header");
+        let ctx = &ctx;
+        async move {
+            let reply = handle_nfs3_first_message(&header, &call, ctx).await;
+            let words = reply.chunks(4).skip(6);
+            words
+                .map(|w| u32::from_be_bytes(w.try_into().unwrap()))
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(reply(2).await, [10_008, 0, 0], "status, then wcc_data");
+    assert_eq!(reply(20).await, [0, 0, 1024, 255, 1, 0, 0, 1]);
+    match ctx.getattr(&fh).await {
+        Err(GatewayError::ServiceUnavailable(_)) => {}
+        got => panic!("GETATTR answered without a confirmation: {got:?}"),
+    }
+    for name in ["obj", "nosuchfile"] {
+        match ctx.lookup_by_name(name).await {
+            Err(GatewayError::ServiceUnavailable(_)) => {}
+            got => panic!("LOOKUP {name} answered without a confirmation: {got:?}"),
+        }
+    }
+    match ctx.readdir().await {
+        Err(GatewayError::ServiceUnavailable(_)) => {}
+        got => panic!(
+            "READDIR answered without a confirmation: {:?}",
+            got.map(|e| e.len())
+        ),
+    }
+    control.applied.store(5, Ordering::SeqCst);
+    assert_eq!(ctx.getattr(&fh).await.expect("confirmed").size, 64);
+    assert_eq!(reply(2).await[0], 0, "SETATTR once confirmed");
+    let (_, attrs) = ctx.lookup_by_name("obj").await.unwrap().expect("found");
+    assert_eq!(attrs.size, 64);
+    assert_eq!(ctx.readdir().await.unwrap().len(), 1);
+    assert!(ctx.lookup_by_name("nosuchfile").await.unwrap().is_none());
+}
+
+/// I-V3: REMOVE says whether a file exists. On a store behind the log it
+/// must ask the client to retry, never answer "no such file" or "removed".
+#[tokio::test(flavor = "multi_thread")]
+async fn an_nfs_remove_on_a_store_behind_the_log_is_not_answered() {
+    use kiseki_gateway::nfs::NfsGateway;
+    use kiseki_gateway::nfs3_server::handle_nfs3_first_message;
+    use kiseki_gateway::nfs_ops::NfsContext;
+    use kiseki_gateway::nfs_xdr::{RpcCallHeader, XdrReader, XdrWriter};
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = Arc::new(setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>));
+    gw.write(write_req(WriteSurface::S3, vec![1; 64]))
+        .await
+        .expect("S3 write must fast-ack");
+    let ctx = NfsContext::new(
+        NfsGateway::new(Arc::clone(&gw)),
+        test_tenant(),
+        test_namespace(),
+    );
+    log.index.store(5, Ordering::SeqCst);
+    for name in ["obj", "nosuchfile"] {
+        match ctx.remove_file(name).await {
+            Err(GatewayError::ServiceUnavailable(_)) => {}
+            got => panic!("REMOVE {name} was answered on a store behind the log: {got:?}"),
+        }
+    }
+    // On the wire (RFC 1813 §3.3.12): JUKEBOX, then an empty wcc_data.
+    log.barrier.store(5, Ordering::SeqCst);
+    let mut call = XdrWriter::new();
+    for word in [7, 0, 2, 100_003, 3, 12, 0, 0, 0, 0] {
+        call.write_u32(word); // xid, CALL, RPC v2, NFS v3 REMOVE, no auth
+    }
+    call.write_opaque(&ctx.handles.root_handle(test_namespace(), test_tenant()));
+    call.write_string("obj");
+    let call = call.into_bytes();
+    let header = RpcCallHeader::decode(&mut XdrReader::new(&call)).expect("header");
+    let reply = handle_nfs3_first_message(&header, &call, &ctx).await;
+    let words: Vec<u32> = reply
+        .chunks(4)
+        .map(|w| u32::from_be_bytes(w.try_into().unwrap()))
+        .collect();
+    assert_eq!(words[6..], [10_008, 0, 0], "status, then wcc_data");
+    log.barrier.store(0, Ordering::SeqCst);
+    log.index.store(0, Ordering::SeqCst);
+    ctx.remove_file("obj").await.expect("removed");
+}
+
+/// I-V1 (D5): a conditional write reads the name index to judge its
+/// condition, so it meets the shard leader's barrier first. A store behind
+/// the log (after losing it, or halted) would find no name and let
+/// `If-None-Match: *` replace an object that exists.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conditional_write_is_not_judged_on_a_store_behind_the_log() {
+    use kiseki_gateway::ops::WriteConditional;
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let conditional = |cond| WriteRequest {
+        conditional: Some(cond),
+        ..write_req(WriteSurface::S3, vec![1; 64])
+    };
+    log.barrier.store(5, Ordering::SeqCst);
+    for cond in [
+        WriteConditional::IfNoneMatch,
+        WriteConditional::IfMatch(kiseki_common::ids::CompositionId(uuid::Uuid::from_u128(9))),
+    ] {
+        match gw.write(conditional(cond)).await {
+            Err(GatewayError::ServiceUnavailable(_)) => {}
+            other => panic!("a condition was judged on a store below the barrier: {other:?}"),
+        }
+    }
+    assert_eq!(
+        log.intent_calls.load(Ordering::SeqCst),
+        0,
+        "a refused write reached the log"
+    );
+    // A bucket confirmed unknown answers as it does without a condition.
+    log.barrier.store(0, Ordering::SeqCst);
+    let unknown = WriteRequest {
+        namespace_id: NamespaceId(uuid::Uuid::from_u128(202)),
+        ..conditional(WriteConditional::IfNoneMatch)
+    };
+    match gw.write(unknown).await {
+        Err(GatewayError::NamespaceNotFound(_)) => {}
+        other => panic!("an unknown bucket must be reported as such: {other:?}"),
+    }
+    log.barrier.store(5, Ordering::SeqCst);
+    // An unconditional write reads nothing, so it does not wait.
+    gw.write(write_req(WriteSurface::S3, vec![2; 64]))
+        .await
+        .expect("an unconditional write is not gated");
+    // At the barrier the condition is judged on what is there.
+    log.barrier.store(0, Ordering::SeqCst);
+    match gw.write(conditional(WriteConditional::IfNoneMatch)).await {
+        Err(GatewayError::PreconditionFailed(_)) => {}
+        other => panic!("the name exists, so If-None-Match must fail: {other:?}"),
+    }
+}
+
 /// I-V3 (FUSE escalation): the FUSE client reaches the server over the
 /// native tcp-framed transport. Its `_posix` verbs must not be fast-acked
 /// (ADR-047 F-3: POSIX never acks ahead of the commit) and must meet the

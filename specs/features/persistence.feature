@@ -24,6 +24,17 @@ Feature: Persistence and crash recovery (ADR-022)
     And the storage node restarts
     Then the objects "inline-acked" and "chunked-acked" read back intact
 
+  # ADR-040 §D11. A bucket a client created exists on a node without a
+  # control plane only as a delta that a restart does not replay. The
+  # scenario above uses the bucket every boot registers.
+  @integration
+  Scenario: A bucket a client created survives a clean server restart
+    Given a storage node with its data on disk
+    When a client creates the bucket "kept" and S3 PUTs "before" into it
+    And the storage node restarts
+    Then the object "before" in the bucket "kept" reads back intact
+    And the bucket "kept" takes the new object "after"
+
   # === Raft log persistence ===
 
   @library @slow

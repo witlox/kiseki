@@ -324,6 +324,16 @@ pub struct NfsContext<G: GatewayOps> {
     pub last_flushed_len: Mutex<HashMap<FileHandle, usize>>,
 }
 
+/// The answer in `result`, or `None` for an error NFS reads as "nothing
+/// there". A refusal is neither: I-V3 and I-CS2 have the client retry.
+fn answered<T>(result: Result<T, GatewayError>) -> Result<Option<T>, GatewayError> {
+    match result {
+        Ok(v) => Ok(Some(v)),
+        Err(e @ GatewayError::ServiceUnavailable(_)) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 impl<G: GatewayOps> NfsContext<G> {
     /// I-V3: wait for this namespace's POSIX read floor before a name or
     /// attribute is resolved, so a file acked through any surface on any
@@ -429,11 +439,7 @@ impl<G: GatewayOps> NfsContext<G> {
         // for a non-empty composition (it skips OPEN+READ on a 0-byte
         // regular file). Resolve the actual size via gateway.list,
         // which already filters by tenant.
-        let size = self
-            .gateway
-            .list(tenant_id, ns_id)
-            .await
-            .ok()
+        let size = answered(self.gateway.list(tenant_id, ns_id).await)?
             .and_then(|entries| {
                 entries
                     .into_iter()
@@ -819,12 +825,8 @@ impl<G: GatewayOps> NfsContext<G> {
         &self,
         name: &str,
         comp_id: CompositionId,
-    ) -> (FileHandle, NfsAttrs) {
-        let size = self
-            .gateway
-            .list(self.tenant_id, self.namespace_id)
-            .await
-            .ok()
+    ) -> Result<(FileHandle, NfsAttrs), GatewayError> {
+        let size = answered(self.gateway.list(self.tenant_id, self.namespace_id).await)?
             .and_then(|entries| {
                 entries
                     .into_iter()
@@ -846,11 +848,18 @@ impl<G: GatewayOps> NfsContext<G> {
             gid: 0,
             fileid: u64::from_le_bytes(comp_id.0.as_bytes()[..8].try_into().unwrap_or([0; 8])),
         };
-        (fh, attrs)
+        Ok((fh, attrs))
     }
 
     /// Look up a file by name in the namespace. Returns handle + attrs.
-    pub async fn lookup_by_name(&self, name: &str) -> Option<(FileHandle, NfsAttrs)> {
+    ///
+    /// # Errors
+    /// [`GatewayError::ServiceUnavailable`] when this node cannot answer
+    /// yet, which is not "no such file".
+    pub async fn lookup_by_name(
+        &self,
+        name: &str,
+    ) -> Result<Option<(FileHandle, NfsAttrs)>, GatewayError> {
         // 1) NFS-CREATE'd files and `mkdir`'d subdirs are tracked in
         // `dir_index`. The index alone doesn't carry type info — we
         // ask the handle registry whether the resolved handle is a
@@ -894,7 +903,7 @@ impl<G: GatewayOps> NfsContext<G> {
                     gid: 0,
                     fileid,
                 };
-                return Some((entry.file_handle, attrs));
+                return Ok(Some((entry.file_handle, attrs)));
             }
             if entry.size > 0 {
                 local_regular = Some(entry);
@@ -910,23 +919,24 @@ impl<G: GatewayOps> NfsContext<G> {
         // so `lookup_name` finds it (same store + path S3 GET uses). On
         // a hit, prime the local dir_index so subsequent ops fast-path
         // and READDIR surfaces it.
-        let replicated = self
-            .gateway
-            .lookup_name(self.tenant_id, self.namespace_id, name)
-            .await;
+        let replicated = answered(
+            self.gateway
+                .lookup_name(self.tenant_id, self.namespace_id, name)
+                .await,
+        )?
+        .flatten();
         if let Some(entry) = local_regular {
             // The replicated binding is the same composition, or there is
             // none (an NFS rename binds the new name only here, a tracked
             // gap; the lookup failing keeps the old behaviour): serve the
             // local entry. A different composition falls through and
             // repoints `dir_index` below.
-            let same = matches!(&replicated, Ok(Some(c)) if *c == entry.composition_id);
-            if same || !matches!(&replicated, Ok(Some(_))) {
-                return Some((entry.file_handle, regular_attrs(&entry)));
+            if replicated.is_none_or(|c| c == entry.composition_id) {
+                return Ok(Some((entry.file_handle, regular_attrs(&entry))));
             }
         }
-        if let Ok(Some(comp_id)) = replicated {
-            return Some(self.adopt_replicated_binding(name, comp_id).await);
+        if let Some(comp_id) = replicated {
+            return self.adopt_replicated_binding(name, comp_id).await.map(Some);
         }
 
         // 2) Phase 15c.3: composition-by-UUID lookup. S3 PUT'd
@@ -935,7 +945,9 @@ impl<G: GatewayOps> NfsContext<G> {
         // the name as a UUID and consult the gateway list.
         if let Ok(uuid) = uuid::Uuid::parse_str(name) {
             let comp_id = CompositionId(uuid);
-            if let Ok(entries) = self.gateway.list(self.tenant_id, self.namespace_id).await {
+            if let Some(entries) =
+                answered(self.gateway.list(self.tenant_id, self.namespace_id).await)?
+            {
                 if let Some((_, size)) = entries.iter().find(|(cid, _)| *cid == comp_id).copied() {
                     // Materialize a file handle for the composition; future
                     // PUTFH/READ requests will resolve through the registry.
@@ -953,14 +965,14 @@ impl<G: GatewayOps> NfsContext<G> {
                             comp_id.0.as_bytes()[..8].try_into().unwrap_or([0; 8]),
                         ),
                     };
-                    return Some((fh, attrs));
+                    return Ok(Some((fh, attrs)));
                 }
             }
         }
 
         // Nothing committed under this name — fall back to the deferred
         // size-0 placeholder (a genuinely empty `create`d/`touch`ed file).
-        pending_placeholder.map(|(fh, fileid)| {
+        Ok(pending_placeholder.map(|(fh, fileid)| {
             (
                 fh,
                 NfsAttrs {
@@ -973,7 +985,7 @@ impl<G: GatewayOps> NfsContext<G> {
                     fileid,
                 },
             )
-        })
+        }))
     }
 
     /// List directory entries for READDIR.
@@ -991,7 +1003,11 @@ impl<G: GatewayOps> NfsContext<G> {
     /// every production NFSv4 server (NFS-Ganesha, knfsd, EFS)
     /// omits them for the same reason. Wire-test guard:
     /// `nfs4_server::tests::readdir_response_omits_dot_and_dotdot`.
-    pub async fn readdir(&self) -> Vec<ReadDirEntry> {
+    ///
+    /// # Errors
+    /// [`GatewayError::ServiceUnavailable`] when this node cannot answer
+    /// yet; a listing without the replicated names would be a wrong one.
+    pub async fn readdir(&self) -> Result<Vec<ReadDirEntry>, GatewayError> {
         let mut entries: Vec<ReadDirEntry> = Vec::new();
 
         // NFS-CREATE'd files (named via dir_index). Their backing
@@ -1015,11 +1031,11 @@ impl<G: GatewayOps> NfsContext<G> {
         // the hydrator keeps current locally. Surface them by name so
         // `ls` is consistent cluster-wide. Dedup against the local
         // dir_index by name (a locally-written file appears in both).
-        if let Ok(named) = self
-            .gateway
-            .list_names(self.tenant_id, self.namespace_id)
-            .await
-        {
+        if let Some(named) = answered(
+            self.gateway
+                .list_names(self.tenant_id, self.namespace_id)
+                .await,
+        )? {
             for (name, comp_id, _size) in named {
                 if seen_names.contains(&name) {
                     continue;
@@ -1039,7 +1055,7 @@ impl<G: GatewayOps> NfsContext<G> {
         // namespace (S3-PUT'd objects have no dir_index entry but
         // are visible to NFS as files named by their UUID). Skip
         // any composition that's already surfaced via a named entry.
-        if let Ok(comps) = self.gateway.list(self.tenant_id, self.namespace_id).await {
+        if let Some(comps) = answered(self.gateway.list(self.tenant_id, self.namespace_id).await)? {
             for (comp_id, _size) in comps {
                 if named_comp_ids.contains(&comp_id) {
                     continue;
@@ -1053,7 +1069,7 @@ impl<G: GatewayOps> NfsContext<G> {
             }
         }
 
-        entries
+        Ok(entries)
     }
 
     /// Remove a file by name.
@@ -1072,10 +1088,8 @@ impl<G: GatewayOps> NfsContext<G> {
         // Resolve the composition id: local dir_index fast path, else
         // the replicated name index (#127 — a file created on ANOTHER
         // node has no local dir_index entry but is still removable via
-        // its replicated binding). Drop the local dir entry first so the
-        // kernel sees the file gone the instant REMOVE returns.
+        // its replicated binding).
         let composition_id = if let Some(entry) = self.dir_index.lookup(self.namespace_id, name) {
-            self.dir_index.remove(self.namespace_id, name);
             entry.composition_id
         } else {
             match self
@@ -1084,6 +1098,8 @@ impl<G: GatewayOps> NfsContext<G> {
                 .await
             {
                 Ok(Some(id)) => id,
+                // I-V3: a store that cannot answer yet is not "absent".
+                Err(e @ GatewayError::ServiceUnavailable(_)) => return Err(e),
                 _ => return Err(GatewayError::ProtocolError("file not found".into())),
             }
         };
@@ -1093,21 +1109,32 @@ impl<G: GatewayOps> NfsContext<G> {
         // and the gateway delete path would just error out. Real
         // files always carry a concrete UUID.
         if composition_id.0.is_nil() {
+            self.dir_index.remove(self.namespace_id, name);
             return Ok(());
         }
 
-        // Best-effort: gateway.delete decrements chunk refcounts and
+        // A delete refused because this node's store is behind did nothing:
+        // the client retries, and the dir entry stays until one succeeds.
+        // Otherwise best-effort: gateway.delete decrements chunk refcounts and
         // emits the cluster-wide Delete delta. If the call fails (e.g.
         // the composition was already deleted out-of-band, or the
         // cluster transport is degraded) we still return Ok — the dir
         // entry is gone, the kernel is satisfied, and the next GC pass
         // is harmless because the composition's chunks remain
         // ref-held by any surviving references.
-        if let Err(e) = self
+        let deleted = self
             .gateway
             .delete(self.tenant_id, self.namespace_id, composition_id)
-            .await
-        {
+            .await;
+        if let Err(e @ GatewayError::ServiceUnavailable(_)) = deleted {
+            return Err(e);
+        }
+        // Drop the local dir entry before REMOVE returns, so the kernel
+        // sees the file gone. Only this file's entry: another may have been
+        // created or renamed onto the name while the delete ran.
+        self.dir_index
+            .remove_if_holds(self.namespace_id, name, composition_id);
+        if let Err(e) = deleted {
             tracing::warn!(
                 error = %e,
                 name = %name,
@@ -1386,7 +1413,11 @@ mod tests {
         let _ = ctx.write_named("B", vec![b'o'; 100]).await.expect("old B");
         let (a_fh, a_resp) = ctx.write_named("A", vec![b'n'; 200]).await.expect("new A");
         ctx.rename_file("A", "B").await.expect("mv A B");
-        let (fh, attrs) = ctx.lookup_by_name("B").await.expect("lookup B");
+        let (fh, attrs) = ctx
+            .lookup_by_name("B")
+            .await
+            .expect("answered")
+            .expect("lookup B");
         assert_eq!(fh, a_fh, "B resolved to the overwritten file");
         assert_eq!(attrs.size, u64::from(a_resp.count));
     }
@@ -1420,6 +1451,7 @@ mod tests {
         let (fh, attrs) = ctx
             .lookup_by_name("shared-key")
             .await
+            .expect("answered")
             .expect("lookup after the overwrite");
         let want = ctx
             .handles
@@ -1449,6 +1481,7 @@ mod tests {
         let before = ctx
             .lookup_by_name("pf.txt")
             .await
+            .expect("answered")
             .expect("placeholder lookup");
         assert_eq!(before.1.size, 0, "uncommitted file reads as empty");
         assert_eq!(before.1.file_type, FileType::Regular);
@@ -1474,6 +1507,7 @@ mod tests {
         let after = ctx
             .lookup_by_name("pf.txt")
             .await
+            .expect("answered")
             .expect("committed lookup");
         assert_eq!(
             after.1.size,
@@ -1590,6 +1624,7 @@ mod tests {
         let (fh, attrs) = nodes[1]
             .lookup_by_name("shared.txt")
             .await
+            .expect("answered")
             .expect("#127: cross-node LOOKUP must resolve via the replicated name index");
         assert_eq!(
             attrs.size,
@@ -1608,6 +1643,7 @@ mod tests {
         let names: Vec<String> = nodes[1]
             .readdir()
             .await
+            .expect("answered")
             .into_iter()
             .map(|e| e.name)
             .collect();

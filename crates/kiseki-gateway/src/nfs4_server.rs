@@ -351,6 +351,15 @@ where
     }
 }
 
+/// I-V3: a store that cannot answer yet is not "no such file".
+fn absent_or_retry(e: &crate::error::GatewayError) -> u32 {
+    if matches!(e, crate::error::GatewayError::ServiceUnavailable(_)) {
+        nfs4_status::NFS4ERR_DELAY
+    } else {
+        nfs4_status::NFS4ERR_NOENT
+    }
+}
+
 /// I-V3: whether `op_code` reads or mutates file state, so the COMPOUND
 /// must meet the POSIX read floor before it runs. Session, client-id and
 /// filehandle plumbing does not.
@@ -413,7 +422,9 @@ async fn dispatch_compound<G: GatewayOps>(
     // first op that reads or mutates. Checking it there rather than per
     // reading op keeps a mutation earlier in the COMPOUND from running and
     // then answering DELAY (the client would replay it). Ops later in the
-    // COMPOUND read at or after this check, so it serves them all.
+    // COMPOUND read at or after this check. They meet the object floor as
+    // well, on the confirmation taken here; if that runs out first, DELAY
+    // can still follow a mutation.
     let mut floor_checked = false;
     for _ in 0..num_ops {
         let op_code = match reader.read_u32() {
@@ -931,9 +942,10 @@ async fn op_getattr<G: GatewayOps>(
     } else {
         match ctx.getattr(&fh).await {
             Ok(a) => a,
-            Err(_) => {
-                w.write_u32(nfs4_status::NFS4ERR_NOENT);
-                return (nfs4_status::NFS4ERR_NOENT, w.into_bytes());
+            Err(e) => {
+                let status = absent_or_retry(&e);
+                w.write_u32(status);
+                return (status, w.into_bytes());
             }
         }
     };
@@ -2034,14 +2046,19 @@ async fn op_open<G: GatewayOps>(
         // NOCREATE: open existing file by name.
         tracing::debug!(name = %name, "nfs4 op_open: NOCREATE (lookup) path");
         match ctx.lookup_by_name(&name).await {
-            Some((fh, _attrs)) => {
+            Ok(Some((fh, _attrs))) => {
                 let sid = sessions.open_file(fh);
                 state.current_fh = Some(fh);
                 state.current_stateid = Some(sid);
                 write_open_resok(&mut w, &sid, 0);
                 nfs4_status::NFS4_OK
             }
-            None => {
+            Err(e) => {
+                let status = absent_or_retry(&e);
+                w.write_u32(status);
+                status
+            }
+            Ok(None) => {
                 tracing::debug!(
                     name = %name,
                     "nfs4 op_open: NOCREATE — file not found → NFS4ERR_NOENT",
@@ -2186,12 +2203,17 @@ async fn op_lookup<G: GatewayOps>(
     }
 
     let status = match ctx.lookup_by_name(&name).await {
-        Some((fh, _attrs)) => {
+        Ok(Some((fh, _attrs))) => {
             state.current_fh = Some(fh);
             w.write_u32(nfs4_status::NFS4_OK);
             nfs4_status::NFS4_OK
         }
-        None => {
+        Err(e) => {
+            let status = absent_or_retry(&e);
+            w.write_u32(status);
+            status
+        }
+        Ok(None) => {
             w.write_u32(nfs4_status::NFS4ERR_NOENT);
             nfs4_status::NFS4ERR_NOENT
         }
@@ -2224,9 +2246,10 @@ async fn op_remove<G: GatewayOps>(
             w.write_u64(0); // after  changeid4
             nfs4_status::NFS4_OK
         }
-        Err(_) => {
-            w.write_u32(nfs4_status::NFS4ERR_NOENT);
-            nfs4_status::NFS4ERR_NOENT
+        Err(e) => {
+            let status = absent_or_retry(&e);
+            w.write_u32(status);
+            status
         }
     };
 
@@ -2257,6 +2280,14 @@ async fn op_readdir<G: GatewayOps>(
         w.write_u32(nfs4_status::NFS4ERR_NOFILEHANDLE);
         return (nfs4_status::NFS4ERR_NOFILEHANDLE, w.into_bytes());
     }
+    let entries = match ctx.readdir().await {
+        Ok(entries) => entries,
+        Err(e) => {
+            let status = absent_or_retry(&e);
+            w.write_u32(status);
+            return (status, w.into_bytes());
+        }
+    };
     w.write_u32(nfs4_status::NFS4_OK);
     w.write_opaque_fixed(&[0u8; 8]); // cookieverf
 
@@ -2266,7 +2297,6 @@ async fn op_readdir<G: GatewayOps>(
     // attr_vals opaque length prefix), which made the kernel
     // mis-parse the linked-list and silently drop every entry —
     // the Phase 15c.3 ls-empty bug.
-    let entries = ctx.readdir().await;
     for (i, entry) in entries.iter().enumerate() {
         w.write_bool(true); // nextentry pointer = present
         w.write_u64((i + 1) as u64); // cookie
@@ -2352,15 +2382,13 @@ async fn op_setattr<G: GatewayOps>(
         return (nfs4_status::NFS4ERR_BADHANDLE, w.into_bytes());
     };
 
-    let status = if ctx.setattr(fh, None).await.is_ok() {
-        w.write_u32(nfs4_status::NFS4_OK);
-        w.write_u32(0); // attrsset bitmap count (none actually set)
-        nfs4_status::NFS4_OK
-    } else {
-        w.write_u32(nfs4_status::NFS4ERR_IO);
-        w.write_u32(0);
-        nfs4_status::NFS4ERR_IO
+    let status = match ctx.setattr(fh, None).await {
+        Ok(_) => nfs4_status::NFS4_OK,
+        Err(crate::error::GatewayError::ServiceUnavailable(_)) => nfs4_status::NFS4ERR_DELAY,
+        Err(_) => nfs4_status::NFS4ERR_IO,
     };
+    w.write_u32(status);
+    w.write_u32(0); // attrsset bitmap count (none actually set)
 
     (status, w.into_bytes())
 }
@@ -3168,7 +3196,11 @@ mod tests {
         ctx.write_named("closeable.txt", b"data".to_vec())
             .await
             .unwrap();
-        let (fh, _) = ctx.lookup_by_name("closeable.txt").await.unwrap();
+        let (fh, _) = ctx
+            .lookup_by_name("closeable.txt")
+            .await
+            .expect("answered")
+            .unwrap();
         let sid = sessions.open_file(fh);
 
         let mut state = CompoundState {

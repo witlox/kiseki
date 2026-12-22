@@ -1520,6 +1520,49 @@ async fn then_objects_intact(w: &mut KisekiWorld, a: String, b: String) {
     ik6_read_intact(w, &b).await;
 }
 
+async fn put_in_bucket(w: &KisekiWorld, bucket: &str, name: &str) {
+    let url = w.server().s3_url(&format!("{bucket}/{name}"));
+    let put = w.server().http.put(&url).body(ik6_body(name));
+    let resp = put.send().await.expect("HTTP PUT failed");
+    assert!(
+        resp.status().is_success(),
+        "PUT {bucket}/{name}: {}",
+        resp.status()
+    );
+}
+
+async fn assert_intact_in_bucket(w: &KisekiWorld, bucket: &str, name: &str) {
+    let url = w.server().s3_url(&format!("{bucket}/{name}"));
+    let resp = w.server().http.get(&url).send().await.expect("HTTP GET");
+    let status = resp.status();
+    let body = resp.bytes().await.expect("body");
+    assert!(status.is_success(), "GET {bucket}/{name}: {status}");
+    assert!(body == ik6_body(name), "GET {bucket}/{name}: other bytes");
+}
+
+#[when(regex = r#"^a client creates the bucket "([^"]+)" and S3 PUTs "([^"]+)" into it$"#)]
+async fn when_create_bucket_and_put(w: &mut KisekiWorld, bucket: String, name: String) {
+    let url = w.server().s3_url(&bucket);
+    let resp = w.server().http.put(&url).send().await.expect("PUT bucket");
+    assert!(
+        resp.status().is_success(),
+        "PUT {bucket}: {}",
+        resp.status()
+    );
+    put_in_bucket(w, &bucket, &name).await;
+}
+
+#[then(regex = r#"^the object "([^"]+)" in the bucket "([^"]+)" reads back intact$"#)]
+async fn then_object_in_bucket_intact(w: &mut KisekiWorld, name: String, bucket: String) {
+    assert_intact_in_bucket(w, &bucket, &name).await;
+}
+
+#[then(regex = r#"^the bucket "([^"]+)" takes the new object "([^"]+)"$"#)]
+async fn then_bucket_takes_object(w: &mut KisekiWorld, bucket: String, name: String) {
+    put_in_bucket(w, &bucket, &name).await;
+    assert_intact_in_bucket(w, &bucket, &name).await;
+}
+
 async fn ik6_gauge(w: &KisekiWorld, name: &str) -> Option<i64> {
     let url = format!("http://127.0.0.1:{}/metrics", w.server().ports.metrics);
     let text = w
