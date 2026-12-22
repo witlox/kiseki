@@ -14883,5 +14883,59 @@ closes the S3 counterexample. The review raised these findings:
   URI (refused). The rival S3 step still accepts any failure; the owner
   step offsets that.
 
-**Still owed:** the full BDD run on the first commit is in progress, and
-the new code needs building and running once it finishes.
+**Results once built:**
+- The full BDD run on the first commit: 418/419. The failure was the
+  drain scenario at cluster start (the known load flake).
+- The new code passes its unit test and the scenario.
+- Mutant `I-T1-nfs-plaintext-count` was KILLED by hand: "a TLS cluster
+  served plaintext NFS".
+- Mutant `I-T1-nfs-any-tenant` was KILLED on the NFS/DS step, run by
+  hand.
+- `run-mutant.sh I-Auth1` was KILLED on the S3 revoked step.
+
+**I-T1: third review (2026-12-22).** No High findings. The NFS fix is
+complete on the TLS path; mTLS scenarios are unaffected (none use NFS
+besides the new pair).
+
+**Fixed in this pass:**
+- The parity entry still said the mutants were unrun. It now records the
+  results.
+- "Implementing §D4.2.4" overstated the change. The ADR bounds a
+  per-namespace tenant count, which nothing tracks. The code reads "TLS
+  configured" as "more than one tenant", which is an architect reading.
+  - A plaintext cluster with several tenants is not refused.
+  - Such a cluster has no tenant binding at all (the `dev` SAN), so it is
+    outside the row's TLS assumption.
+- The call site was unwitnessed. It now calls `nfs_security_gate`, which
+  the unit test exercises; reverting the count inside it is mutant
+  `I-T1-nfs-plaintext-count`.
+- The DS assertion is now evaluated: both listeners are checked before
+  asserting.
+- `tls_admits` times out connect and handshake as a harness error,
+  never as a verdict.
+- `docs/api/environment.md` now documents the refusal.
+
+**Owed:**
+- ADR-038's other startup check (pNFS enabled and `tenant_count > 1`
+  and DS rate limiting off → refuse) has no code.
+
+**I-T1 verification after the third review's fixes (2026-12-22):**
+- **Full BDD on the branch, with the mTLS harness change:** 418/419.
+  - The one failure was the drain scenario's 7-node cluster start. This
+    is the same load flake as the previous run, and the scenario passes
+    alone.
+- **Unit tests:** pass.
+- **The `@lemma:I-T1` scenario:** passes.
+- **Mutants, re-run by hand on the refactored code:**
+  - `I-T1-nfs-plaintext-count`: KILLED ("a TLS cluster served plaintext
+    NFS").
+  - `I-T1-nfs-any-tenant`: KILLED, with org-rival admitted on both NFS
+    and pNFS DS.
+- `make` passes.
+- **Gate:** 15 ENFORCED, 17 WIRED, 13 UNBUILT.
+
+**Next item: I-L4.** It is the only WIRED row with a unit and a bridge.
+The open items are:
+- the boundary is not the kernel's decision: `is_delta_gc_eligible` has
+  no caller;
+- the prune path checks no pin.
