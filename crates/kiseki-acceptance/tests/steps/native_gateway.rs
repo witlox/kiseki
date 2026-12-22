@@ -260,6 +260,95 @@ async fn given_native_client_configured(w: &mut KisekiWorld, name: String) {
 }
 
 // ---------------------------------------------------------------------
+// @auth @lemma:I-T1 — another tenant cannot read an object
+// ---------------------------------------------------------------------
+
+/// A GET of the last written composition by `client` as `tenant`.
+async fn get_last_as(
+    w: &KisekiWorld,
+    client: &str,
+    tenant: OrgId,
+    namespace: &str,
+) -> Result<Vec<u8>, tonic::Status> {
+    let ns = *w
+        .native
+        .namespaces
+        .get(namespace)
+        .expect("namespace not registered (missing Given step?)");
+    let comp = w.native.last_composition.expect("no composition written");
+    let mut grpc = w.native.client(client).client.rpc_client();
+    grpc.get_object(tonic::Request::new(np::GetObjectRequest {
+        control: Some(ctrl(tenant, None, "")),
+        namespace_id: Some(ns_id(ns)),
+        range_start: 0,
+        range_end: 0,
+        key: Some(np::get_object_request::Key::CompositionId(
+            kiseki_proto::v1::CompositionId {
+                value: comp.0.to_string(),
+            },
+        )),
+    }))
+    .await
+    .map(|r| r.into_inner().data)
+}
+
+/// I-T1: the owner reads its object back, which leaves the chunk's
+/// plaintext in the gateway's decrypt cache (keyed by chunk id alone), so
+/// the ownership check is then the only barrier to another tenant.
+#[when(regex = r#"^client-a reads the object back as tenant "([^"]*)" and gets its data$"#)]
+async fn when_client_a_reads_back(w: &mut KisekiWorld, tenant: String) {
+    let tenant_id = w.native.tenant_id_for(&tenant);
+    let data = get_last_as(w, "client-a", tenant_id, "trials")
+        .await
+        .unwrap_or_else(|s| panic!("the owner could not read its object: {s:?}"));
+    assert_eq!(data, vec![0xab; 4096], "the owner read different bytes");
+}
+
+/// A second tenant with its own certificate (SAN `spiffe://kiseki/tenant/<id>`).
+#[given(regex = r#"^tenant "([^"]*)" has native client "([^"]*)" with its own tenant cert$"#)]
+async fn given_second_tenant_client(w: &mut KisekiWorld, tenant: String, name: String) {
+    let tenant_id = w.native.tenant_id_for(&tenant);
+    let cert = cluster_ref(w)
+        .mtls_certs()
+        .expect("mTLS certs")
+        .mint_kiseki_tenant_cert(&tenant_id.0.to_string());
+    let channel = dial_with_cert(cluster_ref(w), &cert.cert_pem, &cert.key_pem)
+        .await
+        .expect("native client dial");
+    let client = Arc::new(NativeClient::from_channel(channel, tenant_id));
+    w.native.clients.insert(
+        name,
+        NamedClient {
+            san_uri: cert.san_uri.clone(),
+            tenant_name: tenant,
+            tenant_id,
+            client,
+        },
+    );
+}
+
+#[when(
+    regex = r#"^client-b asks for client-a's object by its composition id as tenant "([^"]*)"$"#
+)]
+async fn when_client_b_reads(w: &mut KisekiWorld, tenant: String) {
+    let tenant_id = w.native.tenant_id_for(&tenant);
+    match get_last_as(w, "client-b", tenant_id, "trials").await {
+        Ok(data) => panic!(
+            "tenant {tenant} read another tenant's object ({} bytes)",
+            data.len()
+        ),
+        Err(s) => w.native.last_status = Some(s),
+    }
+}
+
+#[then("client-b is refused as a tenant mismatch")]
+async fn then_client_b_refused(w: &mut KisekiWorld) {
+    let s = w.native.last_status.as_ref().expect("no refusal captured");
+    assert_eq!(s.code(), tonic::Code::Unauthenticated, "{s:?}");
+    assert!(s.message().contains("tenant mismatch"), "{s:?}");
+}
+
+// ---------------------------------------------------------------------
 // @auth — cert SAN matches payload tenant_id
 // ---------------------------------------------------------------------
 
