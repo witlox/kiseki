@@ -14339,3 +14339,45 @@ premise or bypass the floor, and the gate counter does not move:
 
 Next for I-V3: M3 first, because it is node-local and testable in the
 gateway.
+
+**I-V3 blockers M3 and the drain recovery threshold fixed (2026-12-22).**
+- **M3.** `NfsContext::lookup_by_name` served a non-empty regular
+  `dir_index` hit without asking the replicated name index. A rebinding
+  by another surface (an S3 PUT of the same key) was therefore invisible
+  to POSIX reads, even after the read floor had applied it. Fix: when the
+  replicated binding names a different composition, it wins. A replicated
+  miss still serves the local entry, because an NFS rename binds the new
+  name only locally (a tracked gap). As a result, a delete through another
+  surface after a local rename is not seen; that is recorded on the row.
+  Test red first; mutant `I-V3-local-binding-served` is killed.
+- **Recovery threshold.** `ShardCommitter` sized its gather
+  (`N − min_acks + 1`) from the voter count frozen at spawn. During a
+  drain's RF+1 window, a 2-view gather could miss an intent acked by the
+  other 2 of 4 voters, which breaks `bridge_I_V3`'s premise. Fix:
+  `with_live_cluster_size` reads the live Raft voter count, never below
+  the placed count. Test red first (by compile, then by assertion under
+  the frozen-size mutant `I-V3-recovery-size-frozen`, which is killed).
+- **Remaining blocker:** FUSE reads are ungated (escalation). I-V3 stays
+  WIRED, and the counter does not move.
+
+**Checks:**
+- gateway 707/707 and kiseki-log 301/301 pass;
+- scenarios pass: drain-to-learners, drain-abort, I-A2 audit export, and
+  the three `@lemma:I-V3`.
+
+**Full suite with M3 (local):** 416 of 418. One failure is a single-node
+server start timeout. The other is the drain-to-learners scenario's
+fragment check, which reported **no** fragment of any of its 30 chunks on
+any node but node-2. It failed in the last three full local runs, and
+passes alone and on CI.
+- The empty set means the step's chunk ids were not found on any node,
+  not that evacuation was slow.
+- Owed: rerun the full suite with `KISEKI_HARNESS_LOG_DIR` to capture
+  server logs.
+
+**Tier 2 on `main` red after #516** (run 50983385318, 417/418):
+- The I-A2 audit-export scenario got 403. The cross-tenant opt-in takes
+  effect only once its downgrade audit record commits, and a failed first
+  append retries every 5 s.
+- The step now waits up to 30 s while the answer is that refusal. This is
+  a test-layer race, not a regression from #515 or #516.

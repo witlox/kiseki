@@ -1277,6 +1277,11 @@ impl RaftShardStore {
                 .collect()
         });
         let gatherer = TransportIntentGatherer::with_resolver(shard_id, resolver, None);
+        // I-V3 review: the recovery threshold follows the live voter set too
+        // (RF+1 while a drain promotes a learner), never below the placed count.
+        let live_store = Arc::clone(store);
+        let live_voters: crate::shard_committer::LiveClusterSize =
+            Arc::new(move || live_store.voter_ids().len());
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         // #261: the cell this shard's drain publishes its backlog into.
         // Created HERE, before the supervisor thread is spawned, because
@@ -1334,7 +1339,8 @@ impl RaftShardStore {
                         sink,
                         cluster_size,
                         min_acks,
-                    );
+                    )
+                    .with_live_cluster_size(live_voters);
                     // GH #230 — the pipelined drain (depth >= 1). `None`
                     // keeps the legacy serial `drain_local` path.
                     let pipelined = (pipeline_depth >= 1).then(|| {

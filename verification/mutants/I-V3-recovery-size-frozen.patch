@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-log/src/shard_committer.rs b/crates/kiseki-log/src/shard_committer.rs
+--- a/crates/kiseki-log/src/shard_committer.rs
++++ b/crates/kiseki-log/src/shard_committer.rs
+@@ -117,7 +117,7 @@
+     /// The cluster size the recovery threshold is computed from now.
+     fn effective_cluster_size(&self) -> usize {
+         let live = self.live_cluster_size.as_ref().map_or(0, |f| f());
+-        self.cluster_size.max(live)
++        let _ = live; self.cluster_size // MUTANT: threshold frozen at spawn
+     }
+ 
+     /// Run one steady-state drain-all pass (`LeaderSink` — leader-only).

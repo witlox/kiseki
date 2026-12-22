@@ -2235,14 +2235,26 @@ async fn tenant_audit_events(
     tenant: &str,
 ) -> Vec<serde_json::Value> {
     let url = node.admin_url(&format!("admin/audit/query?tenant={tenant}&limit=500"));
-    let resp = node
-        .http
-        .get(&url)
-        .send()
-        .await
-        .unwrap_or_else(|e| panic!("GET {url}: {e}"));
-    let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
+    // The opt-in takes effect only once its downgrade record has committed
+    // (`metrics.rs`, retried every 5 s), so a fresh cluster refuses for a
+    // while. Wait that out; a refusal that outlasts it is a failure.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let (status, body) = loop {
+        let resp = node
+            .http
+            .get(&url)
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("GET {url}: {e}"));
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        let pending = status == reqwest::StatusCode::FORBIDDEN
+            && body.contains("KISEKI_AUDIT_CROSS_TENANT_READ");
+        if !pending || std::time::Instant::now() >= deadline {
+            break (status, body);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    };
     assert!(
         status.is_success(),
         "tenant audit query {url} returned {status}: {body}"

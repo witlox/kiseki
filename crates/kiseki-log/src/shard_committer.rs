@@ -74,8 +74,14 @@ pub struct ShardCommitter<S: IncorporationSink> {
     local_store: Arc<dyn IntentStore>,
     sink: S,
     cluster_size: usize,
+    /// The shard's current voter count, read at every recovery (I-V3
+    /// review). `None`: `cluster_size` alone.
+    live_cluster_size: Option<LiveClusterSize>,
     min_acks: usize,
 }
+
+/// Reads a shard's current Raft voter count.
+pub type LiveClusterSize = Arc<dyn Fn() -> usize + Send + Sync>;
 
 impl<S: IncorporationSink> ShardCommitter<S> {
     /// Build a driver over the local store, sink, cluster size, and `min_acks`.
@@ -92,8 +98,26 @@ impl<S: IncorporationSink> ShardCommitter<S> {
             local_store,
             sink,
             cluster_size,
+            live_cluster_size: None,
             min_acks,
         }
+    }
+
+    /// Size the recovery threshold from the shard's live voter count, never
+    /// below the `cluster_size` given at construction. While a drain
+    /// promotes a learner the shard has RF+1 voters, and an intent acked by
+    /// `min_acks` of them can be missed by a gather sized for RF (I-V3
+    /// review; the read barrier's premise).
+    #[must_use]
+    pub fn with_live_cluster_size(mut self, live: LiveClusterSize) -> Self {
+        self.live_cluster_size = Some(live);
+        self
+    }
+
+    /// The cluster size the recovery threshold is computed from now.
+    fn effective_cluster_size(&self) -> usize {
+        let live = self.live_cluster_size.as_ref().map_or(0, |f| f());
+        self.cluster_size.max(live)
     }
 
     /// Run one steady-state drain-all pass (`LeaderSink` — leader-only).
@@ -187,7 +211,7 @@ impl<S: IncorporationSink> ShardCommitter<S> {
 
         // Threshold guard (InsufficientQuorum) + the BTreeMap union live in
         // `recover_pending`; we do not replicate them here.
-        let union = recover_pending(&views, self.cluster_size, self.min_acks)?;
+        let union = recover_pending(&views, self.effective_cluster_size(), self.min_acks)?;
         restore_into(&*self.local_store, &union)
     }
 }
@@ -342,6 +366,33 @@ mod tests {
         let again = committer.recover(&peer_sets).unwrap();
         assert_eq!(again, 0);
         assert_eq!(store.pending_len().unwrap(), 3);
+    }
+
+    /// I-V3 review: while a drain promotes a learner the shard has 4 voters.
+    /// An intent acked by 2 of them can sit only on the 2 nodes this gather
+    /// did not reach, so a 2-view gather (enough for 3 voters) must be
+    /// refused, not unioned into an incomplete set.
+    #[test]
+    fn recovery_is_sized_from_the_live_voter_count() {
+        let store = Arc::new(InMemIntentStore::new());
+        fill(&store, &[seq(1, 0, 1)]);
+        let mut committer = ShardCommitter::new(store.clone(), RecordingSink::new(), 3, 2)
+            .with_live_cluster_size(Arc::new(|| 4));
+        let peer_sets = vec![(NodeId(2), Vec::new())];
+        match committer.recover(&peer_sets) {
+            Err(IntentError::InsufficientQuorum { have, need }) => {
+                assert_eq!(have, 2);
+                assert_eq!(need, 3);
+            }
+            other => panic!("a gather sized for 3 voters was accepted with 4: {other:?}"),
+        }
+        // A live count below the placed one never lowers the threshold.
+        let mut shrunk = ShardCommitter::new(store.clone(), RecordingSink::new(), 3, 2)
+            .with_live_cluster_size(Arc::new(|| 1));
+        assert!(matches!(
+            shrunk.recover(&[]),
+            Err(IntentError::InsufficientQuorum { have: 1, need: 2 })
+        ));
     }
 
     #[test]
