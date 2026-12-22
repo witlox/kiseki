@@ -14750,3 +14750,74 @@ certificate SAN to the payload tenant, so it reaches `same_tenant`.
   - `raft/state_machine.rs:300`
   - `control/shard_topology.rs:479`
   - `iam.rs:220`
+
+**I-T1 ENFORCED attempt (2026-12-22): withheld after adversary review; the row stays WIRED.**
+
+**The scenario.** `native-gateway.feature`, "Native GET — another tenant
+cannot read an object by its composition id" (`@lemma:I-T1`), runs on the
+spawned mTLS cluster:
+1. client-a (the bootstrap tenant org-pharma) writes 4 KiB natively.
+2. client-a reads it back, which warms the decrypt cache.
+3. Tenant "org-rival" gets its own certificate (SAN
+   `spiffe://kiseki/tenant/<id>`) and asks for the same composition id.
+4. It is refused: `Unauthenticated`, "tenant mismatch".
+
+**Evidence:**
+- Passes locally.
+- `verification/run-mutant.sh I-T1`: KILLED. With the kernel bypassed,
+  the server handed org-rival all 4096 bytes. That is the gated
+  end-to-end falsifier.
+
+**The row keeps its caveats:**
+- **Mapping.** The bridge's cache is read as whatever plaintext the
+  gateway returns to a tenant. That is an architect reading.
+- **Authentication.** It assumes an authenticated principal: TLS binds
+  the SAN, while the plaintext `dev` SAN accepts any tenant.
+- **Single-tenant surfaces.** S3 and NFS serve as the bootstrap tenant.
+
+**Gate:** 15 ENFORCED, 17 WIRED, 13 UNBUILT.
+
+**I-T1 adversary review of ENFORCED (2026-12-22): withheld.**
+
+**Verdict: does not hold.** The native path is correctly enforced, and the
+scenario fails for the right reason:
+- the SAN binding is checked under TLS;
+- the asserted refusal is the gateway's, not the interceptor's;
+- the warm cache is shared on node 1.
+
+The bridge's `hfill`, however, needs the acting tenant to be the recipient,
+and two counterexamples break that.
+
+**1. S3 (High; escalation 2026-12-15 row 1, still open).**
+- The S3 listener (`listener_tls`) admits any certificate the cluster CA
+  signed.
+- Every handler then acts as `fallback_tenant`.
+- So org-rival, holding the same tenant certificate, can GET org-pharma's
+  object from the `trials` bucket over S3. The check runs as
+  (bootstrap, bootstrap).
+- NFS follows the same logic; its listener has not been traced.
+
+**2. pNFS DS write buffer (Medium).** `op_read_ds` serves
+`write_buffers.read` before any gateway read. Today that buffer holds
+bootstrap-tenant data only, so the row's mapping is wrong but nothing
+leaks.
+
+**Also noted:**
+- `comp.tenant_id` is the namespace owner. Native `init_multipart` lacks a
+  namespace-owner check (D35), so tenant B can plant parts in A's object.
+  That is an integrity issue.
+
+**Recorded state:**
+- The row stays WIRED; the scenario stays as its evidence.
+- Gate: 14 ENFORCED, 18 WIRED, 13 UNBUILT.
+
+**Architect default (owner may reverse).** S3 and NFS are single-tenant
+surfaces serving the bootstrap tenant until escalation row 1 lands per-request
+authentication. On a TLS cluster their listeners refuse a client
+certificate whose SAN names any other tenant (`roles::tenant_identity`),
+mirroring the fabric listener's role check. A certificate naming no tenant
+is unchanged; that is row 1's remaining gap, an (N) matter rather than one
+tenant reaching another.
+
+Next item: build that refusal, then re-attempt ENFORCED with an S3
+cross-tenant step added to the scenario.

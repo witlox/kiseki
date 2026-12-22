@@ -39,6 +39,17 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
 
   # --- Object-flavored writes (I-NG2) ---
 
+  # I-T1: the verified tenant kernel decides the gateway's ownership check.
+  # The owner reads first, so the chunk is warm in the decrypt cache (keyed
+  # by chunk id alone) and the ownership check is the only barrier left.
+  @native @auth @lemma:I-T1
+  Scenario: Native GET — another tenant cannot read an object by its composition id
+    When client-a sends a native Write with payload tenant_id="org-pharma" and namespace_id="trials"
+    And client-a reads the object back as tenant "org-pharma" and gets its data
+    Given tenant "org-rival" has native client "client-b" with its own tenant cert
+    When client-b asks for client-a's object by its composition id as tenant "org-rival"
+    Then client-b is refused as a tenant mismatch
+
   @native @objects
   Scenario: Native object PUT — small payload (≤ inline threshold)
     Given the inline threshold is 8 KiB
