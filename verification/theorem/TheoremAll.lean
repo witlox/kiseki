@@ -74,6 +74,7 @@ import BridgeNodeDrainKernel
 #print axioms Kiseki.Theorem.BridgeNativeGatewaySemantics.bridge_I_NG23
 #print axioms Kiseki.Theorem.BridgeViewPinKernel.bridge_I_V4
 #print axioms Kiseki.Theorem.BridgeViewPinKernel.bridge_I_CS2
+#print axioms Kiseki.Theorem.BridgeViewPinKernel.bridge_I_V3
 #print axioms Kiseki.Theorem.BridgeAuditPolicyKernel.bridge_I_A1_append_only
 #print axioms Kiseki.Theorem.BridgeAuditPolicyKernel.bridge_I_A2
 #print axioms Kiseki.Theorem.BridgeLogShardKernel.bridge_I_L4_retention
