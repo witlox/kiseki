@@ -2922,7 +2922,6 @@ async fn mtls_follower_control_client_at(
     guard: &crate::steps::cluster_harness::ClusterHarness,
     port_of: fn(&crate::steps::ports::ServerPorts) -> u16,
 ) -> kiseki_proto::v1::control_service_client::ControlServiceClient<Channel> {
-    use tonic::transport::{Certificate, ClientTlsConfig, Identity};
     let leader = control_leader(guard).await;
     let follower = guard
         .running_nodes()
@@ -2930,20 +2929,176 @@ async fn mtls_follower_control_client_at(
         .find(|&n| n != leader)
         .expect("a node other than the control-plane leader");
     let certs = guard.mtls_certs().expect("an mTLS cluster");
-    let admin = certs.mint_admin_cert("ops-hold");
+    let port = port_of(&guard.node(follower).ports);
+    mtls_control_client(certs, port, &certs.mint_admin_cert("ops-hold")).await
+}
+
+/// `ControlService` at `port`, over mTLS with `cert`.
+async fn mtls_control_client(
+    certs: &crate::steps::mtls_certs::MtlsCerts,
+    port: u16,
+    cert: &crate::steps::mtls_certs::TenantClientCert,
+) -> kiseki_proto::v1::control_service_client::ControlServiceClient<Channel> {
+    use tonic::transport::{Certificate, ClientTlsConfig, Identity};
     let tls = ClientTlsConfig::new()
         .ca_certificate(Certificate::from_pem(certs.ca_pem_text()))
-        .identity(Identity::from_pem(&admin.cert_pem, &admin.key_pem))
+        .identity(Identity::from_pem(&cert.cert_pem, &cert.key_pem))
         .domain_name("localhost");
-    let url = format!("https://localhost:{}", port_of(&guard.node(follower).ports));
+    let url = format!("https://localhost:{port}");
     let channel = Endpoint::from_shared(url)
         .expect("control gRPC endpoint")
         .tls_config(tls)
         .expect("tls config")
         .connect()
         .await
-        .expect("mTLS connect to ControlService on a follower");
+        .expect("mTLS connect to ControlService");
     kiseki_proto::v1::control_service_client::ControlServiceClient::new(channel)
+}
+
+/// The tenant whose data the I-A7 scenario asks for.
+const ASKED_TENANT: &str = "00000000-0000-0000-0000-0000000000a7";
+
+/// I-T4 on one node: two requests, one granted and one denied. Answers
+/// need the tenant's admin; the cluster admin only asks.
+#[when("a cluster admin asks for a tenant's data twice and the tenant's admin grants one and denies the other")]
+async fn when_access_asked_and_answered(w: &mut KisekiWorld) {
+    let guard = cluster(w);
+    let certs = guard.mtls_certs().expect("an mTLS cluster");
+    let port = guard.node(1).ports.grpc_data;
+    let mut admin = mtls_control_client(certs, port, &certs.mint_admin_cert("ops-ask")).await;
+    let mut tenant =
+        mtls_control_client(certs, port, &certs.mint_tenant_admin_cert(ASKED_TENANT)).await;
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        ids.push(
+            admin
+                .request_access(pb::AccessRequest {
+                    tenant_id: Some(pb::OrgId {
+                        value: ASKED_TENANT.to_owned(),
+                    }),
+                    duration_hours: 2,
+                    ..Default::default()
+                })
+                .await
+                .expect("RequestAccess")
+                .into_inner()
+                .request_id,
+        );
+    }
+    tenant
+        .approve_access(pb::ApproveAccessRequest {
+            request_id: ids[0].clone(),
+            ..Default::default()
+        })
+        .await
+        .expect("ApproveAccess");
+    tenant
+        .deny_access(pb::DenyAccessRequest {
+            request_id: ids[1].clone(),
+            reason: "not needed".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .expect("DenyAccess");
+    w.cluster.access_request_ids = ids;
+}
+
+#[when("the cluster admin registers a peer site and enters and leaves maintenance mode")]
+async fn when_peer_and_maintenance(w: &mut KisekiWorld) {
+    let guard = cluster(w);
+    let certs = guard.mtls_certs().expect("an mTLS cluster");
+    let port = guard.node(1).ports.grpc_data;
+    let mut admin = mtls_control_client(certs, port, &certs.mint_admin_cert("ops-ask")).await;
+    admin
+        .register_peer(pb::RegisterPeerRequest {
+            site_name: "site-b".to_owned(),
+            endpoint: "https://site-b.example:9000".to_owned(),
+        })
+        .await
+        .expect("RegisterPeer");
+    for enabled in [true, false] {
+        admin
+            .set_maintenance_mode(pb::SetMaintenanceModeRequest {
+                enabled,
+                ..Default::default()
+            })
+            .await
+            .expect("SetMaintenanceMode");
+    }
+}
+
+/// I-A7 on every replica: `requested`, then `applied`, in the right trail
+/// and by the caller its certificate names.
+#[then("every node's audit log records the access steps in the tenant's trail and the rest in the system trail, each requested and then applied")]
+async fn then_control_actions_recorded(w: &mut KisekiWorld) {
+    let ids = w.cluster.access_request_ids.clone();
+    let tenant_admin = format!("tenant {ASKED_TENANT} admin CN=tenant-admin");
+    let of_tenant: [(&str, String); 4] = [
+        (
+            "CN=ops-ask",
+            format!("RequestAccess {} to Tenant \"\" (ReadOnly, 2 h)", ids[0]),
+        ),
+        (
+            "CN=ops-ask",
+            format!("RequestAccess {} to Tenant \"\" (ReadOnly, 2 h)", ids[1]),
+        ),
+        (
+            &tenant_admin,
+            format!("ApproveAccess {} of \"CN=ops-ask\"", ids[0]),
+        ),
+        (
+            &tenant_admin,
+            format!(
+                "DenyAccess {} of \"CN=ops-ask\" (reason \"not needed\")",
+                ids[1]
+            ),
+        ),
+    ];
+    let of_system = [
+        "RegisterPeer \"site-b\" at \"https://site-b.example:9000\"".to_owned(),
+        "SetMaintenanceMode enabled=true".to_owned(),
+        "SetMaintenanceMode enabled=false".to_owned(),
+    ]
+    .map(|a| ("CN=ops-ask", a));
+    let missing = |events: &[serde_json::Value], actions: &[(&str, String)]| -> Vec<String> {
+        let at = |actor: &str, text: String| {
+            let is = |e: &serde_json::Value, k: &str, v: &str| {
+                e.get(k).and_then(serde_json::Value::as_str) == Some(v)
+            };
+            events
+                .iter()
+                .find(|e| is(e, "description", &text) && is(e, "actor", actor))
+                .and_then(|e| e.get("sequence")?.as_u64())
+        };
+        actions
+            .iter()
+            .filter(|(who, a)| {
+                let r = at(who, format!("{a}: requested"));
+                let d = at(who, format!("{a}: applied"));
+                !matches!((r, d), (Some(r), Some(d)) if r < d)
+            })
+            .map(|(who, a)| format!("{a} by {who}"))
+            .collect()
+    };
+    for node in cluster(w).nodes() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let mut left = missing(
+                &tenant_audit_events_on_node(node, ASKED_TENANT).await,
+                &of_tenant,
+            );
+            left.extend(missing(&audit_events_on_node(node).await, &of_system));
+            if left.is_empty() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "I-A7: node-{} lacks a requested and applied record of {left:?}",
+                node.node_id
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
 }
 
 fn note_failure(w: &mut KisekiWorld, what: &str, r: Result<(), tonic::Status>) {

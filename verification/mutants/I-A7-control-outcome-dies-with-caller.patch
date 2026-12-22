@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-control/src/control_audit.rs b/crates/kiseki-control/src/control_audit.rs
+--- a/crates/kiseki-control/src/control_audit.rs
++++ b/crates/kiseki-control/src/control_audit.rs
+@@ -167,9 +167,7 @@
+         }
+         result
+     };
+-    tokio::spawn(work.in_current_span())
+-        .await
+-        .unwrap_or_else(|e| Err(Status::internal(format!("outcome unconfirmed: {e}"))))
++    work.in_current_span().await
+ }
+ 
+ #[cfg(test)]

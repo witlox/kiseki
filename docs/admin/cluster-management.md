@@ -249,6 +249,10 @@ error when a shard's state is `Maintenance` (I-O6), but no operator CLI
 sets that state; it is reachable only through the `LogService`
 `SetMaintenance` gRPC call.
 
+Both calls, and `ControlService.SetMaintenanceMode`, are recorded in the
+audit log before they take effect, and refused with `UNAVAILABLE` if they
+cannot be (I-A7).
+
 ### Cross-shard operations
 
 Cross-shard rename returns `EXDEV` (I-L8). Shards are independent

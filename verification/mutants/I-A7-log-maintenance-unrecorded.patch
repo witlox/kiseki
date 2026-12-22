@@ -1,0 +1,16 @@
+diff --git a/crates/kiseki-log/src/grpc.rs b/crates/kiseki-log/src/grpc.rs
+--- a/crates/kiseki-log/src/grpc.rs
++++ b/crates/kiseki-log/src/grpc.rs
+@@ -582,8 +582,10 @@
+                 .map_err(|e| to_status(&e))
+         });
+         recorder
+-            .recorded(peer_cert, shard_id, tenant, req.enabled, change)
+-            .await?;
++            .recorded(peer_cert, shard_id, tenant, req.enabled, Box::pin(async { Ok(()) }))
++            .await
++            .ok();
++        change.await?; // MUTANT: changed whatever the record did
+         Ok(Response::new(SetMaintenanceResponse {}))
+     }
+ 

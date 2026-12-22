@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/web/admin_extra.rs b/crates/kiseki-server/src/web/admin_extra.rs
+--- a/crates/kiseki-server/src/web/admin_extra.rs
++++ b/crates/kiseki-server/src/web/admin_extra.rs
+@@ -836,7 +836,8 @@
+     use axum::http::StatusCode;
+     let done = match control_recorder(state) {
+         Some(r) => {
+-            kiseki_control::control_audit::audited(r, ADMIN_ACTOR.to_owned(), action, change).await
++            let _ = (r, action);
++            change().await // MUTANT: the change runs unrecorded
+         }
+         None => Err(tonic::Status::unavailable(
+             "refused: this node has no audit log to record it (I-A7)",

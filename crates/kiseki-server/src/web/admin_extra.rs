@@ -620,9 +620,7 @@ async fn api_create_sharded_namespace(
     };
 
     // I-A7, route (a) (R1 rev 4): recorded before it is proposed.
-    let recorder = state.audit.as_ref().map(|a| {
-        crate::control_audit::ControlAuditLog::new(Arc::clone(a), state.node_info.node_id)
-    });
+    let recorder = control_recorder(&state);
     let leads =
         cluster_control_store.raft().current_leader().await == Some(state.node_info.node_id);
     let action = kiseki_control::control_audit::ControlAuditAction::CreateNamespace {
@@ -631,16 +629,12 @@ async fn api_create_sharded_namespace(
         shards: shards.len(),
         via: "admin topology route",
     };
-    let submitted = crate::control_audit::topology_change_audited(
-        recorder
-            .as_ref()
-            .map(|r| r as &dyn kiseki_control::control_audit::ControlAuditRecorder),
-        leads,
-        "cluster-admin",
-        action,
-        || cluster_control_store.submit(cmd),
-    )
-    .await;
+    let submitted =
+        crate::control_audit::topology_change_audited(recorder, leads, ADMIN_ACTOR, action, {
+            let control = Arc::clone(cluster_control_store);
+            move || async move { control.submit(cmd).await }
+        })
+        .await;
     match submitted {
         Ok(resp) => {
             let n = match resp {
@@ -739,7 +733,7 @@ async fn api_create_sharded_namespace(
             // to retry against the leader.
             let code = if msg.contains("forward request to") {
                 StatusCode::MISDIRECTED_REQUEST
-            } else if msg.starts_with("audit log:") {
+            } else if msg.starts_with("audit log:") || msg.starts_with("an earlier action") {
                 // Route (a): not recorded, so not attempted.
                 StatusCode::SERVICE_UNAVAILABLE
             } else {
@@ -809,6 +803,117 @@ fn encode_range_hex(bytes: &[u8; 32]) -> String {
     s
 }
 
+/// Who the admin routes' records name: they share one credential.
+const ADMIN_ACTOR: &str = "cluster-admin";
+
+type AdminReply = (axum::http::StatusCode, axum::Json<serde_json::Value>);
+
+/// This node's recorder of control-plane actions, if it has an audit log.
+fn control_recorder(
+    state: &UiState,
+) -> Option<Arc<dyn kiseki_control::control_audit::ControlAuditRecorder>> {
+    state.audit.as_ref().map(|a| {
+        Arc::new(crate::control_audit::ControlAuditLog::new(
+            Arc::clone(a),
+            state.node_info.node_id,
+        )) as Arc<dyn kiseki_control::control_audit::ControlAuditRecorder>
+    })
+}
+
+/// Run an admin route's change under audit (I-A7, route (a)): recorded
+/// first; refused with 503 if it cannot be, also when this node has no
+/// audit log.
+async fn admin_change_audited<T, F, Fut>(
+    state: &UiState,
+    action: kiseki_control::control_audit::ControlAuditAction,
+    change: F,
+) -> Result<T, AdminReply>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<T, tonic::Status>> + Send + 'static,
+{
+    use axum::http::StatusCode;
+    let done = match control_recorder(state) {
+        Some(r) => {
+            kiseki_control::control_audit::audited(r, ADMIN_ACTOR.to_owned(), action, change).await
+        }
+        None => Err(tonic::Status::unavailable(
+            "refused: this node has no audit log to record it (I-A7)",
+        )),
+    };
+    done.map_err(|e| {
+        let code = match e.code() {
+            tonic::Code::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            tonic::Code::NotFound => StatusCode::NOT_FOUND,
+            tonic::Code::DeadlineExceeded => StatusCode::GATEWAY_TIMEOUT,
+            tonic::Code::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+            _ => StatusCode::CONFLICT,
+        };
+        (code, axum::Json(serde_json::json!({"error": e.message()})))
+    })
+}
+
+/// Change a namespace's placement policy under audit, in its tenant's
+/// trail: replicate the edited record to its shard, then keep it here.
+/// `edit` sees this node's record as it is when its turn comes. That record
+/// can be older than the last change: the hydrator overwrites it as it
+/// catches up, so a change made meanwhile can drop an earlier one.
+async fn change_namespace_policy(
+    state: &UiState,
+    ns: &kiseki_composition::namespace::Namespace,
+    change: String,
+    edit: impl FnOnce(&mut kiseki_composition::namespace::Namespace) + Send + 'static,
+) -> Result<kiseki_composition::namespace::Namespace, AdminReply> {
+    let (Some(comps), Some(log)) = (state.compositions.clone(), state.log_store.clone()) else {
+        return Err((
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(serde_json::json!({"error": "composition store / log not wired"})),
+        ));
+    };
+    let ns_id = ns.id;
+    let action = kiseki_control::control_audit::ControlAuditAction::SetNamespacePolicy {
+        namespace_id: ns_id.0.to_string(),
+        tenant: ns.tenant_id,
+        change,
+    };
+    admin_change_audited(state, action, move || async move {
+        let mut ns = comps
+            .namespace(ns_id)
+            .ok_or_else(|| tonic::Status::not_found("namespace not registered on this node"))?;
+        edit(&mut ns);
+        kiseki_composition::log_bridge::emit_namespace_create(
+            log.as_ref(),
+            ns.shard_id,
+            ns.tenant_id,
+            &ns,
+        )
+        .await
+        .map_err(|e| tonic::Status::unavailable(format!("failed to replicate the change: {e}")))?;
+        comps.add_namespace(ns.clone());
+        Ok(ns)
+    })
+    .await
+}
+
+/// An organization, project or workload the admin routes create: the
+/// record names its id and the policy it starts with.
+fn tenancy_creation(
+    rpc: &'static str,
+    id: &str,
+    org_id: &str,
+    policy: &str,
+) -> kiseki_control::control_audit::ControlAuditAction {
+    kiseki_control::control_audit::ControlAuditAction::CreateTenancy {
+        rpc,
+        id: id.to_owned(),
+        tenant: uuid::Uuid::parse_str(org_id)
+            .ok()
+            .map(kiseki_common::ids::OrgId),
+        policy: format!("{policy}no compliance tags, zero quota, via admin route"),
+    }
+}
+
 /// ADR-024 2026-05-31 amendment §"three-tier durability" —
 /// `POST /admin/topology/namespaces/{namespace_id}/size-band-pools`
 ///
@@ -818,11 +923,13 @@ fn encode_range_hex(bytes: &[u8; 32]) -> String {
 /// ```
 /// An empty-string value clears that band back to the cluster default.
 /// A missing field leaves that band's selector unchanged. Effects:
-/// 1. Update the namespace record in the leader's `CompositionStore`.
-/// 2. Re-emit a `NamespaceCreate` delta on the namespace's shard so
+/// 1. Record the change in the tenant's audit trail (I-A7); 503 and no
+///    change if it cannot be.
+/// 2. Emit a `NamespaceCreate` delta on the namespace's shard so
 ///    followers' hydrators replace their in-memory copy (the hydrator
 ///    treats a `NamespaceCreate` for a known id as an upsert, see
 ///    `hydrator.rs::namespace_inserts`).
+/// 3. Update the namespace record in this node's `CompositionStore`.
 ///
 /// Idempotent: posting the same body twice is a no-op. 404 if the
 /// namespace is unknown; 503 if the composition store isn't wired
@@ -833,7 +940,7 @@ async fn api_set_namespace_size_band_pools(
     body: String,
 ) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
     use axum::http::StatusCode;
-    let (Some(comps), Some(log)) = (state.compositions.as_ref(), state.log_store.as_ref()) else {
+    let (Some(comps), Some(_)) = (state.compositions.as_ref(), state.log_store.as_ref()) else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             axum::Json(serde_json::json!({
@@ -850,7 +957,7 @@ async fn api_set_namespace_size_band_pools(
         );
     };
     let ns_id = kiseki_common::ids::NamespaceId(ns_uuid);
-    let Some(mut ns) = comps.namespace(ns_id) else {
+    let Some(ns) = comps.namespace(ns_id) else {
         return (
             StatusCode::NOT_FOUND,
             axum::Json(serde_json::json!({
@@ -877,39 +984,29 @@ async fn api_set_namespace_size_band_pools(
 
     // Per-band update: present + non-empty → set, present + empty → clear,
     // absent → leave alone. The CLI maps the `default` sentinel to empty.
-    let apply = |slot: &mut Option<String>, key: &str| {
-        if let Some(v) = parsed.get(key) {
-            if let Some(s) = v.as_str() {
-                if s.is_empty() {
-                    *slot = None;
-                } else {
-                    *slot = Some(s.to_owned());
-                }
+    let band = |key: &str| parsed.get(key).and_then(serde_json::Value::as_str);
+    let bands = ["inline", "replicated", "ec"].map(|k| band(k).map(str::to_owned));
+    let change = format!(
+        "size-band pools (inline, replicated, ec; None = unchanged, empty = default) {bands:?}"
+    );
+    let edited = change_namespace_policy(&state, &ns, change, move |ns| {
+        let [inline, replicated, ec] = bands;
+        let pools = &mut ns.size_band_pools;
+        for (slot, new) in [
+            (&mut pools.inline, inline),
+            (&mut pools.replicated, replicated),
+            (&mut pools.ec, ec),
+        ] {
+            if let Some(v) = new {
+                *slot = (!v.is_empty()).then_some(v);
             }
         }
+    })
+    .await;
+    let ns = match edited {
+        Ok(ns) => ns,
+        Err(refused) => return refused,
     };
-    apply(&mut ns.size_band_pools.inline, "inline");
-    apply(&mut ns.size_band_pools.replicated, "replicated");
-    apply(&mut ns.size_band_pools.ec, "ec");
-
-    comps.add_namespace(ns.clone());
-    if let Err(e) = kiseki_composition::log_bridge::emit_namespace_create(
-        log.as_ref(),
-        ns.shard_id,
-        ns.tenant_id,
-        &ns,
-    )
-    .await
-    {
-        // Roll back so leader + followers don't diverge. The caller
-        // can retry; we surface the underlying error verbatim.
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            axum::Json(serde_json::json!({
-                "error": format!("failed to replicate size_band_pools update: {e}"),
-            })),
-        );
-    }
     (
         StatusCode::OK,
         axum::Json(serde_json::json!({
@@ -935,7 +1032,7 @@ async fn api_set_namespace_tier_policy(
     body: String,
 ) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
     use axum::http::StatusCode;
-    let (Some(comps), Some(log)) = (state.compositions.as_ref(), state.log_store.as_ref()) else {
+    let (Some(comps), Some(_)) = (state.compositions.as_ref(), state.log_store.as_ref()) else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             axum::Json(serde_json::json!({
@@ -952,7 +1049,7 @@ async fn api_set_namespace_tier_policy(
         );
     };
     let ns_id = kiseki_common::ids::NamespaceId(ns_uuid);
-    let Some(mut ns) = comps.namespace(ns_id) else {
+    let Some(ns) = comps.namespace(ns_id) else {
         return (
             StatusCode::NOT_FOUND,
             axum::Json(serde_json::json!({
@@ -994,23 +1091,15 @@ async fn api_set_namespace_tier_policy(
         })
         .unwrap_or_default();
 
-    ns.tier_policy = tier_policy;
-    comps.add_namespace(ns.clone());
-    if let Err(e) = kiseki_composition::log_bridge::emit_namespace_create(
-        log.as_ref(),
-        ns.shard_id,
-        ns.tenant_id,
-        &ns,
-    )
-    .await
-    {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            axum::Json(serde_json::json!({
-                "error": format!("failed to replicate tier_policy update: {e}"),
-            })),
-        );
-    }
+    let change = format!("tier policy {tier_policy:?}");
+    let edited = change_namespace_policy(&state, &ns, change, move |ns| {
+        ns.tier_policy = tier_policy;
+    })
+    .await;
+    let ns = match edited {
+        Ok(ns) => ns,
+        Err(refused) => return refused,
+    };
     let tiers_json: Vec<_> = ns
         .tier_policy
         .iter()
@@ -2136,15 +2225,25 @@ async fn api_create_org(
         },
         compression_enabled: false,
     };
-    match store.create_org(org) {
+    let action = tenancy_creation(
+        "CreateOrganization",
+        &org_id,
+        &org_id,
+        "dedup TenantIsolated, ",
+    );
+    let store = Arc::clone(store);
+    let created = admin_change_audited(&state, action, move || async move {
+        store
+            .create_org(org)
+            .map_err(|e| tonic::Status::already_exists(e.to_string()))
+    })
+    .await;
+    match created {
         Ok(()) => (
             axum::http::StatusCode::CREATED,
             axum::Json(serde_json::json!({"org_id": org_id})),
         ),
-        Err(e) => (
-            axum::http::StatusCode::CONFLICT,
-            axum::Json(serde_json::json!({"error": e.to_string()})),
-        ),
+        Err(refused) => refused,
     }
 }
 
@@ -2190,15 +2289,20 @@ async fn api_create_project(
             metadata_ops_per_sec: 0,
         },
     };
-    match store.create_project(proj) {
+    let action = tenancy_creation("CreateProject", &project_id, &proj.org_id, "");
+    let store = Arc::clone(store);
+    let created = admin_change_audited(&state, action, move || async move {
+        store
+            .create_project(proj)
+            .map_err(|e| tonic::Status::already_exists(e.to_string()))
+    })
+    .await;
+    match created {
         Ok(()) => (
             axum::http::StatusCode::CREATED,
             axum::Json(serde_json::json!({"project_id": project_id})),
         ),
-        Err(e) => (
-            axum::http::StatusCode::CONFLICT,
-            axum::Json(serde_json::json!({"error": e.to_string()})),
-        ),
+        Err(refused) => refused,
     }
 }
 
@@ -2240,15 +2344,20 @@ async fn api_create_workload(
             metadata_ops_per_sec: 0,
         },
     };
-    match store.create_workload(wl) {
+    let action = tenancy_creation("CreateWorkload", &workload_id, &wl.org_id, "");
+    let store = Arc::clone(store);
+    let created = admin_change_audited(&state, action, move || async move {
+        store
+            .create_workload(wl)
+            .map_err(|e| tonic::Status::already_exists(e.to_string()))
+    })
+    .await;
+    match created {
         Ok(()) => (
             axum::http::StatusCode::CREATED,
             axum::Json(serde_json::json!({"workload_id": workload_id})),
         ),
-        Err(e) => (
-            axum::http::StatusCode::CONFLICT,
-            axum::Json(serde_json::json!({"error": e.to_string()})),
-        ),
+        Err(refused) => refused,
     }
 }
 
@@ -4447,6 +4556,164 @@ mod tests {
         .await
         .into_response()
         .status()
+    }
+
+    /// A log and a composition store holding one namespace.
+    fn one_namespace(
+        ns_id: kiseki_common::ids::NamespaceId,
+        tenant: kiseki_common::ids::OrgId,
+    ) -> (
+        Arc<kiseki_log::MemShardStore>,
+        Arc<kiseki_composition::composition::CompositionStore>,
+    ) {
+        let shard = kiseki_common::ids::ShardId(uuid::Uuid::from_u128(8));
+        let log = Arc::new(kiseki_log::MemShardStore::new());
+        log.create_shard(
+            shard,
+            tenant,
+            kiseki_common::ids::NodeId(1),
+            kiseki_log::ShardConfig::default(),
+        );
+        let comps = Arc::new(kiseki_composition::composition::CompositionStore::new());
+        comps.add_namespace(kiseki_composition::namespace::Namespace {
+            id: ns_id,
+            tenant_id: tenant,
+            shard_id: shard,
+            read_only: false,
+            versioning_enabled: false,
+            compliance_tags: Vec::new(),
+            tier_policy: Vec::new(),
+            size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+            read_staleness_pref_ms: None,
+        });
+        (log, comps)
+    }
+
+    /// A change that cannot be replicated is not kept on this node either.
+    #[tokio::test]
+    async fn a_policy_that_cannot_be_replicated_is_not_kept() {
+        let ns_id = kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(9));
+        let tenant = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(7));
+        let (_, comps) = one_namespace(ns_id, tenant);
+        let mut state = drain_state(Arc::new(kiseki_audit::store::AuditLog::new())).await;
+        state.compositions = Some(Arc::clone(&comps));
+        // A log that does not have the namespace's shard.
+        state.log_store = Some(Arc::new(kiseki_log::MemShardStore::new()));
+        let r = api_set_namespace_size_band_pools(
+            State(state),
+            axum::extract::Path(ns_id.0.to_string()),
+            r#"{"ec": "bulk"}"#.to_owned(),
+        )
+        .await;
+        assert_eq!(r.0, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(comps.namespace(ns_id).unwrap().size_band_pools.ec, None);
+    }
+
+    /// I-A7, route (a): the routes that set a namespace's placement policy
+    /// or create an organization, project or workload record first, in the
+    /// tenant's trail, and change nothing they cannot record.
+    #[tokio::test]
+    async fn tenant_policy_routes_are_recorded_or_change_nothing() {
+        use axum::extract::Path;
+        use axum::http::StatusCode;
+        use kiseki_common::ids::{NamespaceId, OrgId, SequenceNumber};
+        let tenant = OrgId(uuid::Uuid::from_u128(7));
+        let ns_id = NamespaceId(uuid::Uuid::from_u128(9));
+        let audit = Arc::new(kiseki_audit::store::AuditLog::new());
+        let (log, comps) = one_namespace(ns_id, tenant);
+        let tenants = Arc::new(TenantStore::new());
+        let mut state = drain_state(Arc::new(RefusingAudit)).await;
+        state.compositions = Some(Arc::clone(&comps));
+        state.log_store = Some(log);
+        state.tenants = Some(Arc::clone(&tenants));
+
+        let bands = |s: &UiState| {
+            api_set_namespace_size_band_pools(
+                State(s.clone()),
+                Path(ns_id.0.to_string()),
+                r#"{"ec": "bulk"}"#.to_owned(),
+            )
+        };
+        let tiers = |s: &UiState| {
+            api_set_namespace_tier_policy(
+                State(s.clone()),
+                Path(ns_id.0.to_string()),
+                r#"{"tier_policy": [{"tier": "fast", "quota_bytes": 5}]}"#.to_owned(),
+            )
+        };
+        let org = |s: &UiState| {
+            api_create_org(
+                State(s.clone()),
+                axum::Json(CreateOrgBody { name: "a".into() }),
+            )
+        };
+
+        // Refused by the audit log, and with no audit log at all.
+        let mut without = state.clone();
+        without.audit = None;
+        for s in [&state, &without] {
+            assert_eq!(bands(s).await.0, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(tiers(s).await.0, StatusCode::SERVICE_UNAVAILABLE);
+            let r = org(s).await.into_response().status();
+            assert_eq!(r, StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let ns = comps.namespace(ns_id).unwrap();
+        assert_eq!(ns.size_band_pools.ec, None);
+        assert_eq!(ns.tier_policy.len(), 0);
+        assert!(tenants.list_orgs().is_empty());
+
+        state.audit = Some(Arc::clone(&audit) as AuditHandle);
+        assert_eq!(bands(&state).await.0, StatusCode::OK);
+        assert_eq!(tiers(&state).await.0, StatusCode::OK);
+        let ns = comps.namespace(ns_id).unwrap();
+        assert_eq!(ns.size_band_pools.ec.as_deref(), Some("bulk"));
+        assert_eq!(ns.tier_policy.len(), 1, "{ns:?}");
+        let trail = |t: Option<OrgId>| -> Vec<String> {
+            audit
+                .query(&AuditQuery {
+                    tenant_id: t,
+                    from: SequenceNumber(0),
+                    limit: 20,
+                    event_type: None,
+                })
+                .into_iter()
+                .map(|e| e.description)
+                .collect()
+        };
+        let seen = trail(Some(tenant));
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert!(
+            seen[0].contains("size-band") && seen[0].contains("bulk"),
+            "{seen:?}"
+        );
+        assert!(
+            seen[2].contains("tier policy") && seen[2].contains("fast"),
+            "{seen:?}"
+        );
+        for pair in seen.chunks(2) {
+            assert!(pair[0].ends_with(": requested"), "{seen:?}");
+            assert!(pair[1].ends_with(": applied"), "{seen:?}");
+        }
+
+        // A creation, then what belongs to it, in the new tenant's trail.
+        let created = org(&state).await.into_response().status();
+        assert_eq!(created, StatusCode::CREATED);
+        let org_id = tenants.list_orgs()[0].id.clone();
+        let r = api_create_project(
+            State(state.clone()),
+            axum::Json(CreateProjectBody {
+                org_id: org_id.clone(),
+                name: "p".into(),
+            }),
+        )
+        .await;
+        assert_eq!(r.into_response().status(), StatusCode::CREATED);
+        let owner = OrgId(uuid::Uuid::parse_str(&org_id).unwrap());
+        let of = |rpc: &str| {
+            let n = trail(Some(owner));
+            n.iter().filter(|d| d.starts_with(rpc)).count()
+        };
+        assert_eq!((of("CreateOrganization"), of("CreateProject")), (2, 2));
     }
 
     async fn tenant_audit_query(state: UiState) -> axum::http::StatusCode {

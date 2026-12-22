@@ -199,7 +199,9 @@ async fn grpc_maintenance_mode() {
         ShardConfig::default(),
     );
 
-    let log_grpc = LogGrpc::new(Arc::clone(&store) as Arc<dyn kiseki_log::LogOps + Send + Sync>);
+    let recorder = Arc::new(Recorder::default());
+    let log_grpc = LogGrpc::new(Arc::clone(&store) as Arc<dyn kiseki_log::LogOps + Send + Sync>)
+        .with_maintenance_recorder(recorder.clone());
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -219,16 +221,22 @@ async fn grpc_maintenance_mode() {
         .await
         .unwrap();
 
-    // Enable maintenance.
-    client
-        .set_maintenance(proto::SetMaintenanceRequest {
-            shard_id: Some(proto::ShardId {
-                value: test_shard().0.to_string(),
-            }),
-            enabled: true,
-        })
+    // Enable maintenance. I-A7: refused while it cannot be recorded.
+    let request = || proto::SetMaintenanceRequest {
+        shard_id: Some(proto::ShardId {
+            value: test_shard().0.to_string(),
+        }),
+        enabled: true,
+    };
+    let err = client.set_maintenance(request()).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unavailable);
+    let state = kiseki_log::LogOps::shard_health(&*store, test_shard())
         .await
-        .unwrap();
+        .unwrap()
+        .state;
+    assert_eq!(state, kiseki_log::ShardState::Healthy, "changed unrecorded");
+    recorder.up.store(true, std::sync::atomic::Ordering::SeqCst);
+    client.set_maintenance(request()).await.unwrap();
 
     // Health should show maintenance.
     let resp = client
@@ -371,4 +379,27 @@ async fn grpc_shard_not_found() {
         .unwrap_err();
 
     assert_eq!(err.code(), tonic::Code::NotFound);
+}
+
+/// Refuses, without running the change, until `up`.
+#[derive(Default)]
+struct Recorder {
+    up: std::sync::atomic::AtomicBool,
+}
+
+#[tonic::async_trait]
+impl kiseki_log::grpc::MaintenanceRecorder for Recorder {
+    async fn recorded(
+        &self,
+        _: Option<Vec<u8>>,
+        _: ShardId,
+        _: OrgId,
+        _: bool,
+        change: kiseki_log::grpc::MaintenanceChange,
+    ) -> Result<(), tonic::Status> {
+        if !self.up.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(tonic::Status::unavailable("audit log down"));
+        }
+        change.await
+    }
 }

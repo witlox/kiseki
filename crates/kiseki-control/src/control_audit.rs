@@ -1,4 +1,4 @@
-//! I-A7 policy changes on `ControlService`, recorded by route (a).
+//! I-A7 events on `ControlService`, recorded by route (a).
 //!
 //! `kiseki-control` may not depend on `kiseki-audit` (ADR-027, ADR-057,
 //! `make arch-check`), so the recorder is injected, as the D28e
@@ -11,6 +11,17 @@
 //! after-the-effect descriptor is not enough for an immediate class: a
 //! crash between effect and record loses the record (architect verdict
 //! 2026-12-21; ADR-057 amendment owed).
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
+
+use kiseki_common::ids::OrgId;
+use kiseki_common::locks::LockOrDie;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tonic::Status;
+use tracing::Instrument;
 
 use crate::retention::DurableHold;
 
@@ -35,12 +46,78 @@ pub enum ControlAuditAction {
         /// The namespace being created.
         namespace_id: String,
         /// The tenant that owns it.
-        tenant: kiseki_common::ids::OrgId,
+        tenant: OrgId,
         /// How many shards it is created with.
         shards: usize,
         /// Who proposed it: the admin topology route, or a gateway's
         /// first touch of a new namespace.
         via: &'static str,
+    },
+    /// `RequestAccess`: a cluster admin asks for a tenant's data (I-T4).
+    RequestAccess {
+        /// The request.
+        request_id: String,
+        /// The tenant asked; `None` if the caller named no tenant id.
+        tenant: Option<OrgId>,
+        /// What it asks for: scope, level and duration, as stored.
+        scope: String,
+    },
+    /// `ApproveAccess` or `DenyAccess`: the tenant's answer.
+    AnswerAccess {
+        /// The request.
+        request_id: String,
+        /// The tenant that answered.
+        tenant: Option<OrgId>,
+        /// Who had asked.
+        requester: String,
+        /// Whether it was granted.
+        approve: bool,
+        /// The reason given for a denial.
+        reason: String,
+    },
+    /// `RegisterPeer` (a policy change: where data may be replicated).
+    RegisterPeer {
+        /// The peer site.
+        site: String,
+        /// Its endpoint.
+        endpoint: String,
+    },
+    /// `SetMaintenanceMode`.
+    SetMaintenanceMode {
+        /// Entered, or left.
+        enabled: bool,
+    },
+    /// `LogService.SetMaintenance`: one shard's log becomes read-only, or
+    /// writable again (I-O6).
+    SetShardMaintenance {
+        /// The shard.
+        shard: kiseki_common::ids::ShardId,
+        /// The tenant whose shard it is.
+        tenant: OrgId,
+        /// Entered, or left.
+        enabled: bool,
+    },
+    /// A namespace's placement policy (size-band pools, tier policy),
+    /// which decides the pools its data goes to.
+    SetNamespacePolicy {
+        /// The namespace.
+        namespace_id: String,
+        /// The tenant that owns it.
+        tenant: OrgId,
+        /// The change, in words.
+        change: String,
+    },
+    /// An organization, project or workload created with the policy
+    /// (compliance tags, quota) it starts with. Nothing sets either later.
+    CreateTenancy {
+        /// `CreateOrganization`, `CreateProject` or `CreateWorkload`.
+        rpc: &'static str,
+        /// Its id.
+        id: String,
+        /// The organization it is, or belongs to.
+        tenant: Option<OrgId>,
+        /// The policy, in words.
+        policy: String,
     },
 }
 
@@ -69,41 +146,266 @@ pub trait ControlAuditRecorder: Send + Sync {
         actor: &str,
         action: &ControlAuditAction,
         phase: &AuditPhase,
-    ) -> Result<(), tonic::Status>;
+    ) -> Result<(), Status>;
+}
+
+/// The actor name of this node's own gateway, which acts for all its
+/// clients at once. No certificate identity has this form.
+pub const GATEWAY_ACTOR: &str = "gateway";
+
+/// How many actions the gateway may have in progress.
+const GATEWAY_PLACES: usize = 16;
+
+/// How long an action waits for its caller's earlier one.
+const PLACE_WAIT: Duration = Duration::from_secs(10);
+
+/// How long an effect may take. A Raft write waits for a quorum however
+/// long that takes, and would keep its caller's place all that time.
+/// Longer than the 10 s a namespace creation waits for every voter.
+const EFFECT_LIMIT: Duration = Duration::from_secs(20);
+
+/// One caller's place among the actions in progress. An action outlives
+/// the request that started it, so without this a caller could start any
+/// number and leave; they would share the audit log's window with every
+/// other caller on the node. A caller has one place: its next action waits,
+/// in the request, until the last has its outcome, and is refused after
+/// [`PLACE_WAIT`]. So its actions also start in the order it sent them.
+async fn place(actor: &str) -> Result<OwnedSemaphorePermit, Status> {
+    static PLACES: LazyLock<Mutex<HashMap<String, Arc<Semaphore>>>> = LazyLock::new(Mutex::default);
+    let places = {
+        let mut all = PLACES.lock().lock_or_die("control_audit.places");
+        // A place held or waited for holds its semaphore too.
+        all.retain(|_, s| Arc::strong_count(s) > 1);
+        let n = if actor == GATEWAY_ACTOR {
+            GATEWAY_PLACES
+        } else {
+            1
+        };
+        Arc::clone(
+            all.entry(actor.to_owned())
+                .or_insert_with(|| Arc::new(Semaphore::new(n))),
+        )
+    };
+    tokio::time::timeout(PLACE_WAIT, places.acquire_owned())
+        .await
+        .map_err(|_| {
+            Status::unavailable("an earlier action by this caller is unfinished; not attempted")
+        })?
+        .map_err(|e| Status::internal(e.to_string()))
 }
 
 /// Run `effect` under audit: `Requested` first (refused with `UNAVAILABLE`
 /// if it cannot commit), then the outcome. An outcome that fails to commit
 /// is logged: the effect has happened, and the trail shows the request.
+///
+/// All three run in a task of their own, so a caller that disconnects or
+/// times out does not take the outcome record with it. `actor` may have one
+/// action in progress ([`place`]). An effect that has not answered within
+/// [`EFFECT_LIMIT`] is recorded, and returned, as unconfirmed.
+///
+/// # Errors
+/// `UNAVAILABLE`, with `effect` never called, if `Requested` does not
+/// commit or an earlier action is unfinished; `DEADLINE_EXCEEDED` if
+/// `effect` did not answer; otherwise `effect`'s own error.
 pub async fn audited<T, Fut>(
-    recorder: &dyn ControlAuditRecorder,
-    actor: &str,
+    recorder: Arc<dyn ControlAuditRecorder>,
+    actor: String,
     action: ControlAuditAction,
-    effect: Fut,
-) -> Result<T, tonic::Status>
+    effect: impl FnOnce() -> Fut + Send + 'static,
+) -> Result<T, Status>
 where
-    Fut: std::future::Future<Output = Result<T, tonic::Status>>,
+    T: Send + 'static,
+    Fut: Future<Output = Result<T, Status>> + Send + 'static,
 {
-    recorder
-        .commit(actor, &action, &AuditPhase::Requested)
-        .await
-        .map_err(|e| {
-            tonic::Status::unavailable(format!(
-                "audit log: {}; {action:?} not attempted",
-                e.message()
-            ))
-        })?;
-    let result = effect.await;
-    let phase = match &result {
-        Ok(_) => AuditPhase::Applied,
-        Err(s) => AuditPhase::Refused(s.message().to_owned()),
+    let place = place(&actor).await?;
+    let work = async move {
+        let _place = place;
+        recorder
+            .commit(&actor, &action, &AuditPhase::Requested)
+            .await
+            .map_err(|e| {
+                Status::unavailable(format!(
+                    "audit log: {}; {action:?} not attempted",
+                    e.message()
+                ))
+            })?;
+        let result = tokio::time::timeout(EFFECT_LIMIT, effect())
+            .await
+            .unwrap_or_else(|_| {
+                Err(Status::deadline_exceeded(format!(
+                    "no answer in {EFFECT_LIMIT:?}; it may still take effect"
+                )))
+            });
+        let phase = match &result {
+            Ok(_) => AuditPhase::Applied,
+            Err(s) => AuditPhase::Refused(s.message().to_owned()),
+        };
+        if let Err(e) = recorder.commit(&actor, &action, &phase).await {
+            tracing::warn!(
+                error = %e,
+                action = ?action,
+                "audit: outcome record failed; the trail shows the request with no outcome",
+            );
+        }
+        result
     };
-    if let Err(e) = recorder.commit(actor, &action, &phase).await {
-        tracing::warn!(
-            error = %e,
-            action = ?action,
-            "audit: outcome record failed; the trail shows the request with no outcome",
+    tokio::spawn(work.in_current_span())
+        .await
+        .unwrap_or_else(|e| Err(Status::internal(format!("outcome unconfirmed: {e}"))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Phases(Mutex<Vec<AuditPhase>>);
+
+    #[tonic::async_trait]
+    impl ControlAuditRecorder for Phases {
+        async fn commit(
+            &self,
+            _: &str,
+            _: &ControlAuditAction,
+            phase: &AuditPhase,
+        ) -> Result<(), Status> {
+            self.0.lock().unwrap().push(phase.clone());
+            Ok(())
+        }
+    }
+
+    /// A log whose commits wait for `open`, then succeed.
+    struct Stalled {
+        open: tokio::sync::Semaphore,
+        waiting: std::sync::atomic::AtomicUsize,
+    }
+
+    #[tonic::async_trait]
+    impl ControlAuditRecorder for Stalled {
+        async fn commit(
+            &self,
+            _: &str,
+            _: &ControlAuditAction,
+            _: &AuditPhase,
+        ) -> Result<(), Status> {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.waiting.fetch_add(1, SeqCst);
+            let _open = self.open.acquire().await.unwrap();
+            self.waiting.fetch_sub(1, SeqCst);
+            Ok(())
+        }
+    }
+
+    /// Actions started and abandoned do not pile up: a caller has one in
+    /// progress, another caller is not held up by it, and what the first
+    /// sent last takes effect last.
+    #[tokio::test]
+    async fn a_caller_has_one_action_in_progress() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let log = Arc::new(Stalled {
+            open: tokio::sync::Semaphore::new(0),
+            waiting: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let state = Arc::new(Mutex::new(Vec::new()));
+        let toggle = |actor: &str, enabled: bool| {
+            let state = Arc::clone(&state);
+            tokio::spawn(audited(
+                Arc::clone(&log) as Arc<dyn ControlAuditRecorder>,
+                actor.to_owned(),
+                ControlAuditAction::SetMaintenanceMode { enabled },
+                move || async move {
+                    state.lock().unwrap().push(enabled);
+                    Ok::<_, Status>(())
+                },
+            ))
+        };
+        let settle = || tokio::time::sleep(std::time::Duration::from_millis(50));
+        for _ in 0..20 {
+            let abandoned = toggle("CN=mallory", true);
+            settle().await;
+            abandoned.abort();
+        }
+        assert_eq!(log.waiting.load(SeqCst), 1, "abandoned actions pile up");
+        let last = toggle("CN=mallory", false);
+        let other = toggle("CN=alice", true);
+        settle().await;
+        assert_eq!(log.waiting.load(SeqCst), 2, "another caller is held up");
+        log.open.add_permits(2);
+        last.await.unwrap().unwrap();
+        other.await.unwrap().unwrap();
+        let state = state.lock().unwrap();
+        assert_eq!(state.len(), 3, "{state:?}");
+        assert_eq!(state.last(), Some(&false), "{state:?}");
+    }
+
+    /// A Raft write without a quorum never answers. It must not keep its
+    /// caller from doing anything else.
+    #[tokio::test(start_paused = true)]
+    async fn an_effect_that_never_answers_gives_up_its_place() {
+        let trail = Arc::new(Phases::default());
+        let act = |effect: bool| {
+            audited(
+                Arc::clone(&trail) as Arc<dyn ControlAuditRecorder>,
+                "CN=stuck".to_owned(),
+                ControlAuditAction::SetMaintenanceMode { enabled: true },
+                move || async move {
+                    if !effect {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok::<_, Status>(())
+                },
+            )
+        };
+        let start = tokio::time::Instant::now();
+        let stuck = tokio::spawn(act(false));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        // Refused, not left waiting, and nothing recorded for it.
+        let err = act(true).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        assert_eq!(trail.0.lock().unwrap().len(), 1);
+        let err = stuck.await.unwrap().unwrap_err();
+        assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+        act(true).await.expect("the place is free again");
+        assert!(start.elapsed() < Duration::from_secs(30), "held too long");
+        let seen = trail.0.lock().unwrap();
+        assert!(matches!(seen[1], AuditPhase::Refused(_)), "{seen:?}");
+        assert_eq!(seen[3], AuditPhase::Applied);
+    }
+
+    /// tonic drops a handler whose client went away. The outcome of what
+    /// that client started is still recorded.
+    #[tokio::test]
+    async fn a_caller_that_goes_away_does_not_take_the_outcome_with_it() {
+        let trail = Arc::new(Phases::default());
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        let effect = move || async move {
+            started.send(()).unwrap();
+            finished.await.unwrap();
+            Ok::<_, Status>(())
+        };
+        let handler = tokio::spawn(audited(
+            trail.clone(),
+            "CN=alice".into(),
+            ControlAuditAction::SetMaintenanceMode { enabled: true },
+            effect,
+        ));
+        running.await.unwrap();
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        finish
+            .send(())
+            .expect("the effect was dropped with its caller");
+        for _ in 0..200 {
+            if trail.0.lock().unwrap().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            *trail.0.lock().unwrap(),
+            [AuditPhase::Requested, AuditPhase::Applied]
         );
     }
-    result
 }

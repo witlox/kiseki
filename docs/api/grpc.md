@@ -46,7 +46,7 @@ it (`crates/kiseki-server/src/runtime.rs`).
 | `AppendChunkAndDelta` | Append a delta and its new `cluster_chunk_state` rows atomically. A follower gateway that hits `ForwardToLeader` re-issues the append here against the shard leader. |
 | `ReadDeltas` | Read deltas in `[from, to]` inclusive from a shard. |
 | `ShardHealth` | Shard health and metadata. |
-| `SetMaintenance` | Set or clear maintenance mode on a shard (I-O6). |
+| `SetMaintenance` | Set or clear maintenance mode on a shard (I-O6). Recorded in the audit log first; refused if it cannot be (I-A7). |
 | `DecrementChunkRefcount` | Decrement a chunk's replicated refcount on the shard leader (forward half of the delete path, I-C2). |
 
 Log truncation/GC, shard split and compaction are not `LogService` RPCs.
@@ -98,6 +98,17 @@ They used to answer OK and store nothing. Quotas can be set only when an
 organization, project or workload is created. Compliance tags can be set
 only when an organization or project is created. No RPC sets a
 namespace's tags.
+
+Every RPC above that changes something, except `CreateNamespace`, is
+recorded in the audit log first, and refused if it cannot be (I-A7). A caller
+has one such change in progress at a time on a node. Its next one waits, and
+is refused after 10 seconds. A change that has not answered in 20 seconds
+returns `DEADLINE_EXCEEDED` and may still take effect.
+
+`RequestAccess` stores the level and duration asked for; unstated means
+read-only for 24 hours. `tenant_id` must be a tenant's id, and an `org`
+scope must name the same tenant. `SetMaintenanceMode` applies to every
+namespace and refuses a `shard_id` scope.
 
 There are no delete RPCs, and no advisory-policy RPCs, in `ControlService`.
 

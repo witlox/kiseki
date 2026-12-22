@@ -9,6 +9,7 @@ use kiseki_proto::v1::control_service_server::ControlService;
 use kiseki_proto::v1::{self as pb};
 use tonic::{Request, Response, Status};
 
+use crate::control_audit::{audited, ControlAuditAction};
 use crate::error::ControlError;
 use crate::federation::{FederationRegistry, Peer};
 use crate::flavor;
@@ -19,14 +20,16 @@ use crate::retention::RetentionStore;
 use crate::tenant::{Organization, Project, TenantStore, Workload};
 use kiseki_common::locks::LockOrDie;
 
+type AccessRequests = Arc<std::sync::Mutex<std::collections::HashMap<String, iam::AccessRequest>>>;
+
 /// gRPC handler wrapping the control-plane stores.
 pub struct ControlGrpc {
     tenants: Arc<TenantStore>,
     namespaces: Arc<NamespaceStore>,
     retention: RetentionStore,
-    federation: FederationRegistry,
-    maintenance: MaintenanceState,
-    access_requests: std::sync::Mutex<std::collections::HashMap<String, iam::AccessRequest>>,
+    federation: Arc<FederationRegistry>,
+    maintenance: Arc<MaintenanceState>,
+    access_requests: AccessRequests,
     /// D28e: where holds are recorded durably. `None` refuses holds.
     hold_registry: Option<Arc<dyn crate::retention::RetentionHoldRegistry>>,
     /// I-A7: commits policy-change records. Without one, the audited
@@ -52,9 +55,9 @@ impl ControlGrpc {
             tenants,
             namespaces,
             retention: RetentionStore::new(),
-            federation: FederationRegistry::new(),
-            maintenance: MaintenanceState::new(),
-            access_requests: std::sync::Mutex::new(std::collections::HashMap::new()),
+            federation: Arc::new(FederationRegistry::new()),
+            maintenance: Arc::new(MaintenanceState::new()),
+            access_requests: AccessRequests::default(),
             hold_registry: None,
             audit: None,
         }
@@ -70,7 +73,7 @@ impl ControlGrpc {
         self
     }
 
-    /// I-A7: record policy changes through `recorder` (the replicated
+    /// I-A7: record audited actions through `recorder` (the replicated
     /// audit log's committed append, in the server).
     #[must_use]
     pub fn with_audit_recorder(
@@ -95,6 +98,124 @@ impl ControlGrpc {
             ))
         })
     }
+
+    /// Run a change to this node's own stores under audit (I-A7, route
+    /// (a)): recorded first, refused if it cannot be.
+    async fn recorded<T: Send + 'static>(
+        &self,
+        what: &str,
+        actor: String,
+        action: ControlAuditAction,
+        change: impl FnOnce() -> Result<T, ControlError> + Send + 'static,
+    ) -> Result<T, Status> {
+        let recorder = Arc::clone(self.require_audit(what)?);
+        audited(recorder, actor, action, move || async move {
+            change().map_err(|e| to_status(&e))
+        })
+        .await
+    }
+
+    /// I-T4: the tenant's answer to an access request, in that tenant's
+    /// trail. A request that is not the caller's to answer, or is already
+    /// answered, is refused unrecorded: nothing is attempted.
+    async fn answer_access(
+        &self,
+        role: super::authz::CallerRole,
+        actor: String,
+        request_id: String,
+        approve: bool,
+        reason: String,
+    ) -> Result<(), Status> {
+        let action = {
+            let requests = self
+                .access_requests
+                .lock()
+                .lock_or_die("control_service.access_requests");
+            let ar = requests
+                .get(&request_id)
+                .ok_or_else(|| Status::not_found("access request not found"))?;
+            // I-T4: only the target tenant answers; never the cluster admin.
+            super::authz::check_tenant(role, &ar.tenant_id)?;
+            if ar.status != iam::RequestStatus::Pending {
+                return Err(Status::failed_precondition(format!(
+                    "access request is already {:?}",
+                    ar.status
+                )));
+            }
+            ControlAuditAction::AnswerAccess {
+                request_id: request_id.clone(),
+                tenant: org_id_of(&ar.tenant_id),
+                requester: ar.requester_id.clone(),
+                approve,
+                reason,
+            }
+        };
+        let requests = Arc::clone(&self.access_requests);
+        self.recorded("access answer", actor, action, move || {
+            let mut requests = requests
+                .lock()
+                .lock_or_die("control_service.access_requests");
+            let ar = requests
+                .get_mut(&request_id)
+                .ok_or_else(|| ControlError::NotFound("access request".into()))?;
+            if approve {
+                ar.approve()
+            } else {
+                ar.deny()
+            }
+        })
+        .await
+    }
+}
+
+/// The organization an id names, for attributing a record; `None` if it is
+/// not one.
+fn org_id_of(id: &str) -> Option<kiseki_common::ids::OrgId> {
+    uuid::Uuid::parse_str(id)
+        .ok()
+        .map(kiseki_common::ids::OrgId)
+}
+
+/// What an access request asks for, checked. The tenant is the one that is
+/// asked and whose trail records it, so the scope must be its own.
+fn asked_access(
+    req: &pb::AccessRequest,
+) -> Result<(String, iam::AccessScope, String, iam::AccessLevel, u32), Status> {
+    let tenant_id = req.tenant_id.as_ref().map_or("", |o| o.value.as_str());
+    let Some(tenant) = org_id_of(tenant_id) else {
+        return Err(Status::invalid_argument("tenant_id must be a tenant's id"));
+    };
+    let (scope, target) = match &req.scope {
+        Some(pb::access_request::Scope::Namespace(ns)) => {
+            (iam::AccessScope::Namespace, ns.value.clone())
+        }
+        Some(pb::access_request::Scope::Org(org)) if org_id_of(&org.value) != Some(tenant) => {
+            return Err(Status::invalid_argument(
+                "scope names a tenant other than tenant_id",
+            ));
+        }
+        Some(pb::access_request::Scope::Org(org)) => (iam::AccessScope::Tenant, org.value.clone()),
+        None => (iam::AccessScope::Tenant, String::new()),
+    };
+    // Unstated: read-only, for a day.
+    let level = match req.access_level() {
+        pb::AccessLevel::ReadWrite => iam::AccessLevel::ReadWrite,
+        pb::AccessLevel::ReadOnly | pb::AccessLevel::Unspecified => iam::AccessLevel::ReadOnly,
+    };
+    let hours = match req.duration_hours {
+        0 => 24,
+        h => h,
+    };
+    // As `check_tenant` compares it.
+    Ok((tenant.0.to_string(), scope, target, level, hours))
+}
+
+/// The policy something is created with, in words.
+fn policy_text(tags: &[ComplianceTag], q: &Quota) -> String {
+    format!(
+        "compliance tags {tags:?}, quota {} bytes / {} iops / {} metadata ops",
+        q.capacity_bytes, q.iops, q.metadata_ops_per_sec
+    )
 }
 
 /// Who asked: the certificate identity the TLS interceptor read, or a
@@ -151,6 +272,7 @@ impl ControlService for ControlGrpc {
     ) -> Result<Response<pb::CreateOrganizationResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.CreateOrganization");
         super::authz::require_admin(&request)?;
+        let actor = control_actor(&request);
         let req = request.into_inner();
         let id = uuid::Uuid::new_v4().to_string();
         let org = Organization {
@@ -161,7 +283,17 @@ impl ControlService for ControlGrpc {
             quota: proto_quota(req.quota.as_ref()),
             compression_enabled: false,
         };
-        self.tenants.create_org(org).map_err(|e| to_status(&e))?;
+        let action = ControlAuditAction::CreateTenancy {
+            rpc: "CreateOrganization",
+            id: id.clone(),
+            tenant: org_id_of(&id),
+            policy: policy_text(&org.compliance_tags, &org.quota),
+        };
+        let tenants = Arc::clone(&self.tenants);
+        self.recorded("organization", actor, action, move || {
+            tenants.create_org(org)
+        })
+        .await?;
         Ok(Response::new(pb::CreateOrganizationResponse {
             org_id: Some(pb::OrgId { value: id }),
         }))
@@ -178,6 +310,7 @@ impl ControlService for ControlGrpc {
             .as_ref()
             .map_or("", |o| o.value.as_str());
         super::authz::require_admin_or_tenant(&request, org)?;
+        let actor = control_actor(&request);
         let req = request.into_inner();
         let org_id = req
             .org_id
@@ -192,9 +325,17 @@ impl ControlService for ControlGrpc {
             compliance_tags: proto_tags(&req.compliance_tags),
             quota: proto_quota(req.quota.as_ref()),
         };
-        self.tenants
-            .create_project(proj)
-            .map_err(|e| to_status(&e))?;
+        let action = ControlAuditAction::CreateTenancy {
+            rpc: "CreateProject",
+            id: id.clone(),
+            tenant: org_id_of(&proj.org_id),
+            policy: policy_text(&proj.compliance_tags, &proj.quota),
+        };
+        let tenants = Arc::clone(&self.tenants);
+        self.recorded("project", actor, action, move || {
+            tenants.create_project(proj)
+        })
+        .await?;
         Ok(Response::new(pb::CreateProjectResponse {
             project_id: Some(pb::ProjectId { value: id }),
         }))
@@ -211,6 +352,7 @@ impl ControlService for ControlGrpc {
             .as_ref()
             .map_or("", |o| o.value.as_str());
         super::authz::require_admin_or_tenant(&request, org)?;
+        let actor = control_actor(&request);
         let req = request.into_inner();
         let org_id = req
             .org_id
@@ -230,9 +372,17 @@ impl ControlService for ControlGrpc {
             name: req.name,
             quota: proto_quota(req.quota.as_ref()),
         };
-        self.tenants
-            .create_workload(wl)
-            .map_err(|e| to_status(&e))?;
+        let action = ControlAuditAction::CreateTenancy {
+            rpc: "CreateWorkload",
+            id: id.clone(),
+            tenant: org_id_of(&wl.org_id),
+            policy: policy_text(&[], &wl.quota),
+        };
+        let tenants = Arc::clone(&self.tenants);
+        self.recorded("workload", actor, action, move || {
+            tenants.create_workload(wl)
+        })
+        .await?;
         Ok(Response::new(pb::CreateWorkloadResponse {
             workload_id: Some(pb::WorkloadId { value: id }),
         }))
@@ -337,34 +487,38 @@ impl ControlService for ControlGrpc {
             .extensions()
             .get::<super::authz::AuthenticatedIdentity>()
             .map(|i| i.0.clone());
+        let actor = control_actor(&request);
         let req = request.into_inner();
         let requester = authenticated.unwrap_or_else(|| req.requester.clone());
         let id = uuid::Uuid::new_v4().to_string();
-        let tenant_id = req
-            .tenant_id
-            .as_ref()
-            .map(|o| o.value.clone())
-            .unwrap_or_default();
-        let (scope, scope_target) = match req.scope {
-            Some(pb::access_request::Scope::Namespace(ns)) => {
-                (iam::AccessScope::Namespace, ns.value)
-            }
-            Some(pb::access_request::Scope::Org(org)) => (iam::AccessScope::Tenant, org.value),
-            None => (iam::AccessScope::Tenant, String::new()),
-        };
+        let (tenant_id, scope, scope_target, level, hours) = asked_access(&req)?;
         let access_req = iam::AccessRequest::new(
             &id,
             &requester,
             &tenant_id,
             scope,
             &scope_target,
-            iam::AccessLevel::ReadWrite,
-            24,
+            level,
+            hours,
         );
-        self.access_requests
-            .lock()
-            .lock_or_die("control_service.access_requests")
-            .insert(id.clone(), access_req);
+        // In the trail of the tenant whose data it asks for.
+        let action = ControlAuditAction::RequestAccess {
+            request_id: id.clone(),
+            tenant: org_id_of(&tenant_id),
+            scope: format!(
+                "{:?} {:?} ({:?}, {hours} h)",
+                access_req.scope, access_req.scope_target, access_req.access_level
+            ),
+        };
+        let (requests, key) = (Arc::clone(&self.access_requests), id.clone());
+        self.recorded("access request", actor, action, move || {
+            requests
+                .lock()
+                .lock_or_die("control_service.access_requests")
+                .insert(key, access_req);
+            Ok(())
+        })
+        .await?;
         Ok(Response::new(pb::AccessRequestResponse { request_id: id }))
     }
 
@@ -374,17 +528,15 @@ impl ControlService for ControlGrpc {
     ) -> Result<Response<pb::ApproveAccessResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.ApproveAccess");
         let role = super::authz::extract_role(&request);
-        let req = request.into_inner();
-        let mut requests = self
-            .access_requests
-            .lock()
-            .lock_or_die("control_service.access_requests");
-        let ar = requests
-            .get_mut(&req.request_id)
-            .ok_or_else(|| Status::not_found("access request not found"))?;
-        // I-T4: only the target tenant answers; never the cluster admin.
-        super::authz::check_tenant(role, &ar.tenant_id)?;
-        ar.approve().map_err(|e| to_status(&e))?;
+        let actor = control_actor(&request);
+        self.answer_access(
+            role,
+            actor,
+            request.into_inner().request_id,
+            true,
+            String::new(),
+        )
+        .await?;
         Ok(Response::new(pb::ApproveAccessResponse {}))
     }
 
@@ -394,17 +546,10 @@ impl ControlService for ControlGrpc {
     ) -> Result<Response<pb::DenyAccessResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.DenyAccess");
         let role = super::authz::extract_role(&request);
+        let actor = control_actor(&request);
         let req = request.into_inner();
-        let mut requests = self
-            .access_requests
-            .lock()
-            .lock_or_die("control_service.access_requests");
-        let ar = requests
-            .get_mut(&req.request_id)
-            .ok_or_else(|| Status::not_found("access request not found"))?;
-        // I-T4: only the target tenant answers; never the cluster admin.
-        super::authz::check_tenant(role, &ar.tenant_id)?;
-        ar.deny().map_err(|e| to_status(&e))?;
+        self.answer_access(role, actor, req.request_id, false, req.reason)
+            .await?;
         Ok(Response::new(pb::DenyAccessResponse {}))
     }
 
@@ -481,11 +626,12 @@ impl ControlService for ControlGrpc {
             reason: req.reason,
         };
         // I-A7, route (a): recorded before the hold is set.
-        crate::control_audit::audited(
-            recorder.as_ref(),
-            &actor,
-            crate::control_audit::ControlAuditAction::SetRetentionHold(hold.clone()),
-            registry.set_hold(hold),
+        let registry = Arc::clone(registry);
+        audited(
+            Arc::clone(recorder),
+            actor,
+            ControlAuditAction::SetRetentionHold(hold.clone()),
+            move || async move { registry.set_hold(hold).await },
         )
         .await?;
         Ok(Response::new(pb::SetRetentionHoldResponse {}))
@@ -502,15 +648,14 @@ impl ControlService for ControlGrpc {
         if let Some(registry) = self.hold_registry.as_ref() {
             let recorder = self.require_audit("retention hold release")?;
             // I-A7, route (a): recorded before the hold is released.
-            crate::control_audit::audited(
-                recorder.as_ref(),
-                &actor,
-                crate::control_audit::ControlAuditAction::ReleaseRetentionHold {
-                    hold_id: req.hold_id.clone(),
-                    scope: registry.hold_scope(&req.hold_id).await,
-                },
-                registry.release_hold(&req.hold_id),
-            )
+            let action = ControlAuditAction::ReleaseRetentionHold {
+                hold_id: req.hold_id.clone(),
+                scope: registry.hold_scope(&req.hold_id).await,
+            };
+            let registry = Arc::clone(registry);
+            audited(Arc::clone(recorder), actor, action, move || async move {
+                registry.release_hold(&req.hold_id).await
+            })
             .await?;
         } else {
             self.retention
@@ -586,6 +731,7 @@ impl ControlService for ControlGrpc {
     ) -> Result<Response<pb::RegisterPeerResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.RegisterPeer");
         super::authz::require_admin(&request)?;
+        let actor = control_actor(&request);
         let req = request.into_inner();
         let peer_id = uuid::Uuid::new_v4().to_string();
         let peer = Peer {
@@ -596,7 +742,15 @@ impl ControlService for ControlGrpc {
             config_sync: false,
             data_cipher_only: false,
         };
-        self.federation.register(peer).map_err(|e| to_status(&e))?;
+        let action = ControlAuditAction::RegisterPeer {
+            site: peer.site_id.clone(),
+            endpoint: peer.endpoint.clone(),
+        };
+        let federation = Arc::clone(&self.federation);
+        self.recorded("peer registration", actor, action, move || {
+            federation.register(peer)
+        })
+        .await?;
         Ok(Response::new(pb::RegisterPeerResponse { peer_id }))
     }
 
@@ -629,14 +783,32 @@ impl ControlService for ControlGrpc {
     ) -> Result<Response<pb::SetMaintenanceModeResponse>, Status> {
         let _s = kiseki_tracing::span("ControlService.SetMaintenanceMode");
         super::authz::require_admin(&request)?;
+        let actor = control_actor(&request);
         let req = request.into_inner();
-        if req.enabled {
-            self.maintenance.enable();
-            self.namespaces.set_read_only(true);
-        } else {
-            self.maintenance.disable();
-            self.namespaces.set_read_only(false);
+        // Only the whole store can be switched here. A request for less was
+        // applied to all of it.
+        match req.scope {
+            None | Some(pb::set_maintenance_mode_request::Scope::ClusterWide(true)) => {}
+            Some(_) => {
+                return Err(Status::invalid_argument(
+                    "SetMaintenanceMode applies to every namespace and has no narrower scope",
+                ))
+            }
         }
+        let enabled = req.enabled;
+        let (maintenance, namespaces) =
+            (Arc::clone(&self.maintenance), Arc::clone(&self.namespaces));
+        let action = ControlAuditAction::SetMaintenanceMode { enabled };
+        self.recorded("maintenance mode", actor, action, move || {
+            if enabled {
+                maintenance.enable();
+            } else {
+                maintenance.disable();
+            }
+            namespaces.set_read_only(enabled);
+            Ok(())
+        })
+        .await?;
         Ok(Response::new(pb::SetMaintenanceModeResponse {}))
     }
 }
@@ -671,7 +843,7 @@ mod retention_hold_tests {
         }
     }
 
-    struct NoAudit;
+    pub(super) struct NoAudit;
 
     #[tonic::async_trait]
     impl crate::control_audit::ControlAuditRecorder for NoAudit {
@@ -757,7 +929,7 @@ mod retention_hold_tests {
 #[cfg(test)]
 mod hold_audit_tests {
     use super::*;
-    use crate::control_audit::{AuditPhase, ControlAuditAction, ControlAuditRecorder};
+    use crate::control_audit::{AuditPhase, ControlAuditRecorder};
     use crate::retention::{DurableHold, DurableHoldScope, RetentionHoldRegistry};
 
     /// One ordered log shared by the recorder and the registry.
@@ -789,6 +961,7 @@ mod hold_audit_tests {
                 ControlAuditAction::CreateNamespace { namespace_id, .. } => {
                     format!("create namespace {namespace_id}")
                 }
+                other => format!("{other:?}"),
             };
             self.log
                 .lock()
@@ -1021,6 +1194,12 @@ mod role_tests {
     use kiseki_common::ids::OrgId;
     use tonic::Code;
 
+    /// Every action that must be recorded can be.
+    fn recording() -> ControlGrpc {
+        ControlGrpc::new(Arc::new(TenantStore::new()))
+            .with_audit_recorder(Arc::new(super::retention_hold_tests::NoAudit))
+    }
+
     fn as_role<T>(role: CallerRole, body: T) -> Request<T> {
         let mut req = Request::new(body);
         req.extensions_mut().insert(AuthenticatedRole(role));
@@ -1037,7 +1216,7 @@ mod role_tests {
     /// An SRE does none of these.
     #[tokio::test]
     async fn each_control_method_admits_only_its_callers() {
-        let svc = ControlGrpc::new(Arc::new(TenantStore::new()));
+        let svc = recording();
         let admin = CallerRole::ClusterAdmin;
         let org_req = || pb::CreateOrganizationRequest {
             name: "acme".to_owned(),
@@ -1129,7 +1308,7 @@ mod role_tests {
     /// not.
     #[tokio::test]
     async fn the_flavor_catalog_is_readable_by_tenants() {
-        let svc = ControlGrpc::new(Arc::new(TenantStore::new()));
+        let svc = recording();
         let tenant = CallerRole::Tenant(OrgId(uuid::Uuid::from_u128(3)));
         for (role, ok) in [
             (tenant, true),
@@ -1152,7 +1331,7 @@ mod role_tests {
     /// a different name in the request body is ignored.
     #[tokio::test]
     async fn the_requester_is_the_certificate_identity() {
-        let svc = ControlGrpc::new(Arc::new(TenantStore::new()));
+        let svc = recording();
         let mut req = as_role(
             CallerRole::ClusterAdmin,
             pb::AccessRequest {
@@ -1180,5 +1359,364 @@ mod role_tests {
             .get(&id)
             .map(|r| r.requester_id.clone());
         assert_eq!(recorded.as_deref(), Some("CN=alice"));
+    }
+}
+
+/// I-A7: the remaining audited actions on `ControlService`, route (a).
+#[cfg(test)]
+mod action_audit_tests {
+    use super::super::authz::{AuthenticatedIdentity, AuthenticatedRole, CallerRole};
+    use super::*;
+    use crate::control_audit::{AuditPhase, ControlAuditRecorder};
+    use kiseki_common::ids::OrgId;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Trail {
+        down: AtomicBool,
+        seen: Mutex<Vec<(String, ControlAuditAction, AuditPhase)>>,
+    }
+
+    #[tonic::async_trait]
+    impl ControlAuditRecorder for Trail {
+        async fn commit(
+            &self,
+            actor: &str,
+            action: &ControlAuditAction,
+            phase: &AuditPhase,
+        ) -> Result<(), Status> {
+            if self.down.load(Ordering::SeqCst) {
+                return Err(Status::unavailable("no quorum"));
+            }
+            self.seen
+                .lock()
+                .unwrap()
+                .push((actor.to_owned(), action.clone(), phase.clone()));
+            Ok(())
+        }
+    }
+
+    impl Trail {
+        /// The one action recorded since the last call, which must have
+        /// been requested and then applied, by `actor`.
+        fn one(&self, actor: &str) -> ControlAuditAction {
+            let seen = std::mem::take(&mut *self.seen.lock().unwrap());
+            assert_eq!(seen.len(), 2, "{seen:?}");
+            assert_eq!(seen[0].2, AuditPhase::Requested);
+            assert_eq!(seen[1].2, AuditPhase::Applied);
+            assert!(seen.iter().all(|r| r.0 == actor), "{seen:?}");
+            assert_eq!(seen[0].1, seen[1].1);
+            seen[0].1.clone()
+        }
+    }
+
+    const TENANT: OrgId = OrgId(uuid::Uuid::from_u128(7));
+
+    fn by<T>(role: CallerRole, name: &str, body: T) -> Request<T> {
+        let mut req = Request::new(body);
+        req.extensions_mut().insert(AuthenticatedRole(role));
+        req.extensions_mut()
+            .insert(AuthenticatedIdentity(name.to_owned()));
+        req
+    }
+
+    fn alice<T>(body: T) -> Request<T> {
+        by(CallerRole::ClusterAdmin, "CN=alice", body)
+    }
+
+    fn fixture() -> (ControlGrpc, Arc<Trail>) {
+        let trail = Arc::new(Trail::default());
+        let svc = ControlGrpc::new(Arc::new(TenantStore::new()))
+            .with_audit_recorder(Arc::clone(&trail) as Arc<dyn ControlAuditRecorder>);
+        (svc, trail)
+    }
+
+    fn ask() -> Request<pb::AccessRequest> {
+        alice(pb::AccessRequest {
+            tenant_id: Some(pb::OrgId {
+                value: TENANT.0.to_string(),
+            }),
+            ..Default::default()
+        })
+    }
+
+    fn approve(id: &str) -> Request<pb::ApproveAccessRequest> {
+        by(
+            CallerRole::Tenant(TENANT),
+            "tenant t admin CN=bob",
+            pb::ApproveAccessRequest {
+                request_id: id.to_owned(),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn deny(id: &str) -> Request<pb::DenyAccessRequest> {
+        by(
+            CallerRole::Tenant(TENANT),
+            "tenant t admin CN=bob",
+            pb::DenyAccessRequest {
+                request_id: id.to_owned(),
+                reason: "not needed".into(),
+                ..Default::default()
+            },
+        )
+    }
+
+    async fn asked(svc: &ControlGrpc) -> String {
+        svc.request_access(ask())
+            .await
+            .expect("asked")
+            .into_inner()
+            .request_id
+    }
+
+    #[tokio::test]
+    async fn an_access_request_and_its_answer_are_recorded_for_the_tenant() {
+        let (svc, trail) = fixture();
+        for granted in [true, false] {
+            let id = asked(&svc).await;
+            let ControlAuditAction::RequestAccess {
+                request_id, tenant, ..
+            } = trail.one("CN=alice")
+            else {
+                panic!("not a request")
+            };
+            assert_eq!((request_id, tenant), (id.clone(), Some(TENANT)));
+
+            if granted {
+                svc.approve_access(approve(&id)).await.expect("approved");
+            } else {
+                svc.deny_access(deny(&id)).await.expect("denied");
+            }
+            assert_eq!(
+                trail.one("tenant t admin CN=bob"),
+                ControlAuditAction::AnswerAccess {
+                    request_id: id.clone(),
+                    tenant: Some(TENANT),
+                    requester: "CN=alice".into(),
+                    approve: granted,
+                    reason: if granted { "" } else { "not needed" }.into(),
+                }
+            );
+            // Answered once: a second answer attempts nothing.
+            svc.approve_access(approve(&id)).await.expect_err("again");
+            assert!(trail.seen.lock().unwrap().is_empty());
+        }
+    }
+
+    /// The tenant answers what the record says was asked, and only for
+    /// itself.
+    #[tokio::test]
+    async fn an_access_request_is_recorded_as_stored_or_refused() {
+        use pb::access_request::Scope;
+        let (svc, trail) = fixture();
+        let asks = |tenant: &str, scope, level: pb::AccessLevel, hours| {
+            alice(pb::AccessRequest {
+                tenant_id: Some(pb::OrgId {
+                    value: tenant.to_owned(),
+                }),
+                scope,
+                access_level: level.into(),
+                duration_hours: hours,
+                ..Default::default()
+            })
+        };
+        let t = TENANT.0.to_string();
+        let ns = Scope::Namespace(pb::NamespaceId { value: "ns".into() });
+        for (scope, level, hours, text, stored) in [
+            (
+                Some(ns),
+                pb::AccessLevel::ReadWrite,
+                2,
+                "Namespace \"ns\" (ReadWrite, 2 h)",
+                (iam::AccessLevel::ReadWrite, 2),
+            ),
+            (
+                None,
+                pb::AccessLevel::Unspecified,
+                0,
+                "Tenant \"\" (ReadOnly, 24 h)",
+                (iam::AccessLevel::ReadOnly, 24),
+            ),
+        ] {
+            let id = svc
+                .request_access(asks(&t, scope, level, hours))
+                .await
+                .expect("asked")
+                .into_inner()
+                .request_id;
+            let ControlAuditAction::RequestAccess { scope, .. } = trail.one("CN=alice") else {
+                panic!("not a request")
+            };
+            assert_eq!(scope, text);
+            let requests = svc.access_requests.lock().unwrap();
+            let got = &requests[&id];
+            assert_eq!((got.access_level.clone(), got.duration_hours), stored);
+        }
+        let other = Scope::Org(pb::OrgId {
+            value: uuid::Uuid::from_u128(8).to_string(),
+        });
+        for bad in [
+            asks(&t, Some(other), pb::AccessLevel::ReadOnly, 1),
+            asks("org-pharma", None, pb::AccessLevel::ReadOnly, 1),
+        ] {
+            let err = svc.request_access(bad).await.unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
+        assert_eq!(svc.access_requests.lock().unwrap().len(), 2);
+        assert!(trail.seen.lock().unwrap().is_empty());
+    }
+
+    /// It used to switch the whole store and say nothing.
+    #[tokio::test]
+    async fn maintenance_mode_for_one_shard_is_refused() {
+        use pb::set_maintenance_mode_request::Scope;
+        let (svc, trail) = fixture();
+        let shard = Scope::ShardId(pb::ShardId { value: "s".into() });
+        for scope in [shard, Scope::ClusterWide(false)] {
+            let err = svc
+                .set_maintenance_mode(alice(pb::SetMaintenanceModeRequest {
+                    scope: Some(scope),
+                    enabled: true,
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
+        assert!(!svc.maintenance.is_enabled());
+        assert!(trail.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn peers_maintenance_and_tenancy_policy_are_recorded() {
+        let (svc, trail) = fixture();
+        svc.register_peer(alice(pb::RegisterPeerRequest {
+            site_name: "site-b".into(),
+            endpoint: "https://b:9".into(),
+        }))
+        .await
+        .expect("registered");
+        assert_eq!(
+            trail.one("CN=alice"),
+            ControlAuditAction::RegisterPeer {
+                site: "site-b".into(),
+                endpoint: "https://b:9".into(),
+            }
+        );
+        svc.set_maintenance_mode(alice(pb::SetMaintenanceModeRequest {
+            enabled: true,
+            ..Default::default()
+        }))
+        .await
+        .expect("entered");
+        assert!(svc.maintenance.is_enabled());
+        assert_eq!(
+            trail.one("CN=alice"),
+            ControlAuditAction::SetMaintenanceMode { enabled: true }
+        );
+        svc.set_maintenance_mode(alice(pb::SetMaintenanceModeRequest {
+            enabled: false,
+            ..Default::default()
+        }))
+        .await
+        .expect("left");
+        let _ = trail.one("CN=alice");
+
+        let org = svc
+            .create_organization(alice(pb::CreateOrganizationRequest {
+                name: "acme".into(),
+                compliance_tags: vec![1],
+                ..Default::default()
+            }))
+            .await
+            .expect("created")
+            .into_inner()
+            .org_id
+            .unwrap();
+        let ControlAuditAction::CreateTenancy {
+            rpc,
+            tenant,
+            policy,
+            ..
+        } = trail.one("CN=alice")
+        else {
+            panic!("not a creation")
+        };
+        assert_eq!(rpc, "CreateOrganization");
+        assert_eq!(tenant, org_id_of(&org.value));
+        assert!(policy.contains("Hipaa"), "{policy}");
+
+        let project = svc
+            .create_project(alice(pb::CreateProjectRequest {
+                org_id: Some(org.clone()),
+                name: "p".into(),
+                compliance_tags: vec![2],
+                ..Default::default()
+            }))
+            .await
+            .expect("created")
+            .into_inner()
+            .project_id;
+        let ControlAuditAction::CreateTenancy { rpc, policy, .. } = trail.one("CN=alice") else {
+            panic!("not a creation")
+        };
+        assert_eq!(rpc, "CreateProject");
+        assert!(policy.contains("Gdpr"), "{policy}");
+        svc.create_workload(alice(pb::CreateWorkloadRequest {
+            org_id: Some(org),
+            project_id: project,
+            name: "w".into(),
+            ..Default::default()
+        }))
+        .await
+        .expect("created");
+        let _ = trail.one("CN=alice");
+    }
+
+    /// Route (a): what the audit log cannot record does not happen.
+    #[tokio::test]
+    async fn an_action_the_audit_log_cannot_record_is_not_taken() {
+        let (svc, trail) = fixture();
+        let id = asked(&svc).await;
+        trail.down.store(true, Ordering::SeqCst);
+        let refused = |s: Status| assert_eq!(s.code(), tonic::Code::Unavailable, "{s:?}");
+
+        refused(svc.request_access(ask()).await.unwrap_err());
+        refused(svc.approve_access(approve(&id)).await.unwrap_err());
+        refused(svc.deny_access(deny(&id)).await.unwrap_err());
+        {
+            let requests = svc.access_requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[&id].status, iam::RequestStatus::Pending);
+        }
+        refused(
+            svc.register_peer(alice(pb::RegisterPeerRequest {
+                site_name: "site-b".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err(),
+        );
+        assert!(svc.federation.list_peers().is_empty());
+        refused(
+            svc.set_maintenance_mode(alice(pb::SetMaintenanceModeRequest {
+                enabled: true,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err(),
+        );
+        assert!(!svc.maintenance.is_enabled());
+        refused(
+            svc.create_organization(alice(pb::CreateOrganizationRequest {
+                name: "acme".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err(),
+        );
+        assert!(svc.tenants.list_orgs().is_empty());
     }
 }

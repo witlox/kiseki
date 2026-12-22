@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-control/src/control_audit.rs b/crates/kiseki-control/src/control_audit.rs
+--- a/crates/kiseki-control/src/control_audit.rs
++++ b/crates/kiseki-control/src/control_audit.rs
+@@ -229,7 +229,7 @@
+                     e.message()
+                 ))
+             })?;
+-        let result = tokio::time::timeout(EFFECT_LIMIT, effect())
++        let result = tokio::time::timeout(EFFECT_LIMIT * 100_000, effect())
+             .await
+             .unwrap_or_else(|_| {
+                 Err(Status::deadline_exceeded(format!(

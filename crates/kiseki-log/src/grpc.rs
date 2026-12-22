@@ -19,13 +19,51 @@ use crate::traits::LogOps;
 /// gRPC handler wrapping a `LogOps` implementation.
 pub struct LogGrpc {
     ops: std::sync::Arc<dyn LogOps + Send + Sync>,
+    maintenance_recorder: Option<std::sync::Arc<dyn MaintenanceRecorder>>,
+}
+
+/// A maintenance change that has not run yet.
+pub type MaintenanceChange = futures::future::BoxFuture<'static, Result<(), Status>>;
+
+/// I-A7: records shard maintenance changes. Injected, because this crate
+/// may not depend on the audit log.
+#[tonic::async_trait]
+pub trait MaintenanceRecorder: Send + Sync {
+    /// Commit a record that `peer_cert`'s holder asked for this, run
+    /// `change`, and record how it ended.
+    ///
+    /// # Errors
+    /// `UNAVAILABLE`, with `change` never run, if the first record cannot
+    /// be committed; otherwise `change`'s own error.
+    async fn recorded(
+        &self,
+        peer_cert: Option<Vec<u8>>,
+        shard: kiseki_common::ids::ShardId,
+        tenant: kiseki_common::ids::OrgId,
+        enabled: bool,
+        change: MaintenanceChange,
+    ) -> Result<(), Status>;
 }
 
 impl LogGrpc {
     /// Create a new gRPC handler.
     #[must_use]
     pub fn new(ops: std::sync::Arc<dyn LogOps + Send + Sync>) -> Self {
-        Self { ops }
+        Self {
+            ops,
+            maintenance_recorder: None,
+        }
+    }
+
+    /// Record maintenance changes through `recorder`. Without one,
+    /// `SetMaintenance` is refused (ADR-057 §3).
+    #[must_use]
+    pub fn with_maintenance_recorder(
+        mut self,
+        recorder: std::sync::Arc<dyn MaintenanceRecorder>,
+    ) -> Self {
+        self.maintenance_recorder = Some(recorder);
+        self
     }
 }
 
@@ -519,14 +557,33 @@ impl LogService for LogGrpc {
         request: Request<SetMaintenanceRequest>,
     ) -> Result<Response<SetMaintenanceResponse>, Status> {
         let _s = kiseki_tracing::span("LogService.SetMaintenance");
+        // I-A7: recorded before the shard changes state, and refused if it
+        // cannot be.
+        let recorder = self.maintenance_recorder.as_ref().ok_or_else(|| {
+            Status::failed_precondition(
+                "SetMaintenance refused: no audit log is wired to record it (I-A7)",
+            )
+        })?;
+        let peer_cert = request
+            .peer_certs()
+            .and_then(|c| c.first().map(|l| l.as_ref().to_vec()));
         let req = request.into_inner();
         let shard_id = extract_shard_id(req.shard_id)?;
-
-        self.ops
-            .set_maintenance(shard_id, req.enabled)
+        let tenant = self
+            .ops
+            .shard_health(shard_id)
             .await
-            .map_err(|e| to_status(&e))?;
-
+            .map_err(|e| to_status(&e))?
+            .tenant_id;
+        let ops = std::sync::Arc::clone(&self.ops);
+        let change = Box::pin(async move {
+            ops.set_maintenance(shard_id, req.enabled)
+                .await
+                .map_err(|e| to_status(&e))
+        });
+        recorder
+            .recorded(peer_cert, shard_id, tenant, req.enabled, change)
+            .await?;
         Ok(Response::new(SetMaintenanceResponse {}))
     }
 

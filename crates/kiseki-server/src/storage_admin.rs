@@ -2019,6 +2019,7 @@ impl StorageAdminService for StorageAdminGrpc {
                     "StorageAdminService.SetShardMaintenance: maintenance dep not wired",
                 )
             })?;
+            let admin = caller_identity(&req);
             let r = req.into_inner();
             if r.shard_id.is_empty() {
                 return Err(Status::invalid_argument("shard_id is required"));
@@ -2031,7 +2032,14 @@ impl StorageAdminService for StorageAdminGrpc {
             if shard != self.bootstrap_shard {
                 return Err(Status::not_found(format!("shard {} not found", r.shard_id)));
             }
-            m.set(shard, r.enabled);
+            // I-A7, route (a): recorded before the flag moves.
+            let action = format!("SetShardMaintenance {} enabled={}", shard.0, r.enabled);
+            let set = async {
+                m.set(shard, r.enabled);
+                Ok(())
+            };
+            self.audited(&admin, action, set, |()| String::new())
+                .await?;
             // committed_at_log_index = 0 — node-local mutation;
             // W5 will replicate via Raft for cluster-wide effect.
             Ok(Response::new(pb::SetShardMaintenanceResponse {
@@ -3075,6 +3083,28 @@ pub fn control_role_for(leaf: Option<&[u8]>) -> kiseki_control::grpc::authz::Cal
     }
 }
 
+/// Who a caller that may change something is, for the audit log (I-A7). A
+/// tenant's admin is named with its tenant: two tenants may use one name.
+fn control_identity_for(
+    cert: &[u8],
+    role: kiseki_control::grpc::authz::CallerRole,
+) -> Option<String> {
+    use kiseki_control::grpc::authz::CallerRole;
+    match role {
+        CallerRole::ClusterAdmin => kiseki_transport::roles::admin_identity(cert),
+        CallerRole::Tenant(t) => {
+            let mut cn = kiseki_transport::roles::subject_cn(cert).unwrap_or_default();
+            // The audit log refuses an actor over 256 bytes.
+            if let Some((cut, _)) = cn.char_indices().nth(48) {
+                cn.truncate(cut);
+                cn.push('…');
+            }
+            Some(format!("tenant {} admin CN={cn}", t.0))
+        }
+        CallerRole::Sre | CallerRole::Unknown => None,
+    }
+}
+
 /// With TLS: put the certificate's role into the request for
 /// `ControlService`'s per-method checks. Replaces a client-set
 /// `x-kiseki-role` header that nothing set, whose absence meant admin.
@@ -3095,14 +3125,9 @@ pub fn control_tls_interceptor(mut req: Request<()>) -> Result<Request<()>, Stat
     let role = control_role_for(leaf.as_deref());
     req.extensions_mut()
         .insert(kiseki_control::grpc::authz::AuthenticatedRole(role));
-    if role == kiseki_control::grpc::authz::CallerRole::ClusterAdmin {
-        if let Some(id) = leaf
-            .as_deref()
-            .and_then(kiseki_transport::roles::admin_identity)
-        {
-            req.extensions_mut()
-                .insert(kiseki_control::grpc::authz::AuthenticatedIdentity(id));
-        }
+    if let Some(id) = leaf.and_then(|c| control_identity_for(&c, role)) {
+        req.extensions_mut()
+            .insert(kiseki_control::grpc::authz::AuthenticatedIdentity(id));
     }
     Ok(req)
 }
@@ -3517,6 +3542,18 @@ mod tests {
             ))),
             CallerRole::Tenant(kiseki_common::ids::OrgId(org))
         );
+        // I-A7: a record of what a tenant's admin does names it.
+        let tenant = CallerRole::Tenant(kiseki_common::ids::OrgId(org));
+        let who = |ou, role| control_identity_for(&cert(Some(ou), None), role);
+        assert_eq!(
+            who("tenant-admin", tenant),
+            Some(format!("tenant {org} admin CN=caller"))
+        );
+        assert_eq!(
+            who("admin", CallerRole::ClusterAdmin).as_deref(),
+            Some("CN=caller")
+        );
+        assert_eq!(who("sre-on-call", CallerRole::Sre), None);
         // D26a-ii: the same tenant SAN without the OU is a workload's.
         assert_eq!(
             control_role_for(Some(&cert(
@@ -4384,6 +4421,53 @@ mod tests {
             store.is_in_maintenance(shard),
             "admin RPC must flip the same atomic the data path consults"
         );
+    }
+
+    /// I-A7: recorded before and after, and not done if it cannot be.
+    #[tokio::test]
+    async fn shard_maintenance_is_recorded_or_refused() {
+        use kiseki_audit::store::AuditOps;
+        let set = |shard: ShardId| {
+            let mut req = Request::new(pb::SetShardMaintenanceRequest {
+                shard_id: shard.0.to_string(),
+                enabled: true,
+            });
+            req.extensions_mut()
+                .insert(AdminIdentity("CN=ops-alice".into()));
+            req
+        };
+        let (grpc, store) = fixture_with_maintenance();
+        let shard = grpc.bootstrap_shard;
+        let audit = Arc::new(kiseki_audit::store::AuditLog::new());
+        let grpc = grpc.with_audit(Arc::clone(&audit) as Arc<dyn AuditOps + Send + Sync>);
+        grpc.set_shard_maintenance(set(shard)).await.expect("ok");
+        assert!(store.is_in_maintenance(shard));
+        let trail: Vec<(String, String)> = audit
+            .query(&kiseki_audit::store::AuditQuery {
+                tenant_id: None,
+                from: kiseki_common::ids::SequenceNumber(0),
+                limit: 100,
+                event_type: None,
+            })
+            .into_iter()
+            .map(|e| (e.actor, e.description))
+            .collect();
+        let action = format!("SetShardMaintenance {} enabled=true", shard.0);
+        assert_eq!(
+            trail,
+            vec![
+                ("CN=ops-alice".to_owned(), format!("{action}: requested")),
+                ("CN=ops-alice".to_owned(), format!("{action}: applied")),
+            ]
+        );
+
+        let (grpc, store) = fixture_with_maintenance();
+        let grpc = grpc.with_audit(
+            Arc::new(kiseki_audit::testing::RefusingAudit) as Arc<dyn AuditOps + Send + Sync>
+        );
+        let err = grpc.set_shard_maintenance(set(shard)).await.unwrap_err();
+        assert_eq!(err.code(), Code::Unavailable);
+        assert!(!store.is_in_maintenance(shard));
     }
 
     #[tokio::test]

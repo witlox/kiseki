@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/control_audit.rs b/crates/kiseki-server/src/control_audit.rs
+--- a/crates/kiseki-server/src/control_audit.rs
++++ b/crates/kiseki-server/src/control_audit.rs
+@@ -244,7 +244,7 @@
+ 
+ impl<T> Drop for AbortOnDrop<T> {
+     fn drop(&mut self) {
+-        self.0.abort();
++        // MUTANT: the task outlives its waiter
+     }
+ }
+ 

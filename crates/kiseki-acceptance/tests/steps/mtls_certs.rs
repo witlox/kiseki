@@ -294,7 +294,22 @@ impl MtlsCerts {
     /// # Panics
     /// On certificate generation failure (test fixture).
     pub fn mint_role_cert(&self, common_name: &str, ou: &str) -> TenantClientCert {
+        self.mint_cert(common_name, ou, None)
+    }
+
+    /// The admin of `tenant` (D26a-ii): its SAN and `OU=tenant-admin`.
+    pub fn mint_tenant_admin_cert(&self, tenant: &str) -> TenantClientCert {
+        let san = format!("spiffe://kiseki/tenant/{tenant}");
+        self.mint_cert("tenant-admin", "tenant-admin", Some(&san))
+    }
+
+    fn mint_cert(&self, common_name: &str, ou: &str, san_uri: Option<&str>) -> TenantClientCert {
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        if let Some(uri) = san_uri {
+            params
+                .subject_alt_names
+                .push(rcgen::SanType::URI(uri.try_into().unwrap()));
+        }
         params.is_ca = rcgen::IsCa::NoCa;
         params
             .distinguished_name
@@ -307,7 +322,7 @@ impl MtlsCerts {
             .signed_by(&key, &*self.ca_issuer.lock().unwrap())
             .unwrap();
         TenantClientCert {
-            san_uri: String::new(),
+            san_uri: san_uri.unwrap_or_default().to_owned(),
             cert_pem: cert.pem(),
             key_pem: key.serialize_pem(),
         }

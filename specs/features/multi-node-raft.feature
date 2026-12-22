@@ -705,6 +705,16 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And a client creates a new S3 bucket on the control-plane leader
     Then every node's audit log records both namespace creations, requested and applied, in each owner's trail
 
+  # I-A7 (cluster-admin access with the tenant's answer; policy; maintenance),
+  # route (a). That an action the audit log cannot record is not taken is
+  # shown by `control_service::action_audit_tests`, not by this scenario.
+  @integration @multi-node @cross-node @lemma:I-A7
+  Scenario: Access requests, peers and maintenance mode are recorded in the audit log
+    Given a 3-node mTLS kiseki cluster with cross-tenant audit reads enabled
+    When a cluster admin asks for a tenant's data twice and the tenant's admin grants one and denies the other
+    And the cluster admin registers a peer site and enters and leaves maintenance mode
+    Then every node's audit log records the access steps in the tenant's trail and the rest in the system trail, each requested and then applied
+
   # D38b S1 (review F1): with KISEKI_MGMT_ADDR on every node, the forward
   # goes to the leader's management listener (KISEKI_MGMT_PEERS). Dialling
   # the leader's data port, as before, reaches a listener that no longer
