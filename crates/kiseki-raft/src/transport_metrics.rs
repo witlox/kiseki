@@ -66,6 +66,10 @@ pub mod op {
     /// shard leader for a `ReadIndex`-confirmed tip (no intent drain).
     /// Wire-compat coupling with `kiseki_log::intent_sync::READ_INDEX_TAG`.
     pub const READ_INDEX: &str = "read_index";
+    /// I-V3 (adversary F2) aux tag `intent_seal_and_gather`: the shard
+    /// leader sealing a voter's intent store before removing it. MUST equal
+    /// `kiseki_log::intent_sync::INTENT_SEAL_AND_GATHER_TAG`.
+    pub const INTENT_SEAL_AND_GATHER: &str = "intent_seal_and_gather";
     /// Unknown / unrecognized tag.
     pub const UNKNOWN: &str = "unknown";
 }

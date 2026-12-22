@@ -1,0 +1,11 @@
+diff --git a/crates/kiseki-log/src/intent_seal.rs b/crates/kiseki-log/src/intent_seal.rs
+--- a/crates/kiseki-log/src/intent_seal.rs
++++ b/crates/kiseki-log/src/intent_seal.rs
+@@ -63,6 +63,7 @@
+         let Some(marker) = &self.marker else {
+             return Ok(());
+         };
++        if true { let _ = marker; return Ok(()); } // MUTANT: seal not persisted
+         let io = |e: std::io::Error| IntentError::Fjall(format!("intent seal marker: {e}"));
+         let f = std::fs::File::create(marker).map_err(io)?;
+         f.sync_all().map_err(io)?;

@@ -3226,6 +3226,38 @@ async fn then_evicted_node_exits(w: &mut KisekiWorld, node_id: u64) {
     }
 }
 
+/// I-V3 (adversary F2): a voter is removed only after its intent store
+/// was sealed, so it acks nothing its removal would strand. The seal is a
+/// durable marker beside each sealed store (`<shard>/intents.sealed`);
+/// the drained node voted in at least one shard, so at least one exists.
+#[then(regex = r"^node-(\d+)'s intent stores were sealed before its removal$")]
+async fn then_drained_node_intents_sealed(w: &mut KisekiWorld, node_id: u64) {
+    fn markers(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                markers(&p, found);
+            } else if p.file_name().is_some_and(|n| n == "intents.sealed") {
+                found.push(p);
+            }
+        }
+    }
+    let dir = {
+        let guard = crate::steps::multi_node::cluster_mut(w);
+        guard.node_mut(node_id).data_dir.path().to_path_buf()
+    };
+    let mut found = Vec::new();
+    markers(&dir, &mut found);
+    assert!(
+        !found.is_empty(),
+        "node-{node_id} was removed as a voter without a sealed intent store under {}",
+        dir.display()
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The deployment profile is per cluster (owner decision, 2026-12-19).
 // ---------------------------------------------------------------------------

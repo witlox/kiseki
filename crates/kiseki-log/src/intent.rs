@@ -68,6 +68,18 @@ pub enum IntentError {
     /// seam need not leak `LogError` into callers that match on `IntentError`.
     #[error("intent incorporation into the log failed: {0}")]
     Incorporate(String),
+
+    /// I-V3 (adversary F2): the store is sealed ahead of its voter's
+    /// removal and acknowledges no new intent. A non-ack, never a durable
+    /// copy.
+    #[error("intent store sealed: its voter is being removed")]
+    Sealed,
+
+    /// The store cannot be sealed (it is not a
+    /// [`crate::intent_seal::SealableIntentStore`]). A drain treats it as a
+    /// refusal and does not remove the voter.
+    #[error("intent store cannot be sealed")]
+    NotSealable,
 }
 
 impl From<fjall::Error> for IntentError {
@@ -178,6 +190,17 @@ pub trait IntentStore: Send + Sync {
     ) -> BoxFuture<'_, Result<Vec<PutOutcome>, IntentError>> {
         let res = self.put_batch(intents);
         Box::pin(std::future::ready(res))
+    }
+
+    /// I-V3 (adversary F2): seal the store against new acks, then return
+    /// its pending set. Every ack either completes before the seal (and is
+    /// in the set) or is refused. The default refuses: a store that cannot
+    /// be sealed must not let its voter be removed.
+    ///
+    /// # Errors
+    /// [`IntentError::NotSealable`] by default; backing-store faults.
+    fn seal_and_pending(&self) -> BoxFuture<'_, Result<Vec<WriteIntent>, IntentError>> {
+        Box::pin(std::future::ready(Err(IntentError::NotSealable)))
     }
 
     /// Pending (un-incorporated) intents, ascending by perspective seq — the
@@ -1587,6 +1610,12 @@ impl IntentStore for FjallIntentStore {
     }
 }
 
+/// A minimal intent at `physical_ms` (tests in sibling modules).
+#[cfg(test)]
+pub(crate) fn test_intent(physical_ms: u64) -> WriteIntent {
+    tests::intent(tests::seq(physical_ms, 0, 1), None)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1597,7 +1626,7 @@ mod tests {
     use crate::delta::OperationType;
     use crate::traits::AppendDeltaRequest;
 
-    fn seq(physical_ms: u64, logical: u32, node: u64) -> PerspectiveSeq {
+    pub(crate) fn seq(physical_ms: u64, logical: u32, node: u64) -> PerspectiveSeq {
         PerspectiveSeq(HybridLogicalClock {
             physical_ms,
             logical,
@@ -1605,7 +1634,7 @@ mod tests {
         })
     }
 
-    fn intent(s: PerspectiveSeq, key: Option<IdempotencyKey>) -> WriteIntent {
+    pub(crate) fn intent(s: PerspectiveSeq, key: Option<IdempotencyKey>) -> WriteIntent {
         WriteIntent {
             perspective_seq: s,
             idempotency_key: key,

@@ -118,7 +118,9 @@ pub(crate) fn spawn(store: Arc<RaftShardStore>) {
                     DrainStep::Idle => continue,
                     DrainStep::TransferLeader(to) => store.transfer_leader(shard, to).await,
                     DrainStep::Promote(n) => store.promote_learner(shard, n).await,
-                    DrainStep::Remove(n) => store.remove_member(shard, n).await,
+                    // I-V3 (adversary F2): a voter is sealed and its intents
+                    // incorporated before it is removed.
+                    DrainStep::Remove(n) => store.seal_and_remove_member(shard, n).await,
                 };
                 match res {
                     Ok(()) => tracing::info!(shard_id = %shard.0, ?step, "drain step applied"),
