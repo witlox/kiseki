@@ -21,13 +21,17 @@
     or above its shard's GC boundary. The kernel's view state machine
     (`Discarded` absorbing; `Building` becomes `Active` once the watermark
     is positive) does not mention the boundary.
-  - `I-V3`: **not supported.** `I_V3` is POSIX read-your-writes. The kernel
-    function the claim cites is the staleness bound, which is `I-CS2`'s.
+  - `I-V3`: **bridged, conditionally** (2026-12-22, after the unit gained
+    `posix_read_floor_met`). Given that a POSIX read is answered only after
+    the read-floor kernel accepted a required position covering every write
+    the reading client had acknowledged on the key's shard, `I_V3` follows
+    (`bridge_I_V3`): what the floor's position covers, every larger
+    watermark covers (`covers_mono`).
   - `I-K9`, `I-L4`: not examined here; they are not in this batch.
 
   **The kernel predicates are restated, not imported.** Anneal builds the
   unit's `Spec.lean` in its own module environment (`prelude`,
-  `Trusted.MirSemantics`), which the theorem modules cannot import. The five
+  `Trusted.MirSemantics`), which the theorem modules cannot import. The six
   `Satisfies*` definitions below are byte-identical copies of the unit's.
   `verification/kernel-bridge-sync.py` fails if a copy drifts from its
   source.
@@ -64,6 +68,10 @@ def SatisfiesIV4Protects (pinPos : Nat) (expired : Bool) (cand : Nat) (prot : Bo
 -- kernel-bridge-sync: inplace_view_pin_kernel SatisfiesIV3Staleness
 def SatisfiesIV3Staleness (lastAdv now maxStale : Nat) (ok : Bool) : Prop :=
   ok = true ↔ now ≤ lastAdv + maxStale
+
+-- kernel-bridge-sync: inplace_view_pin_kernel SatisfiesIV3ReadFloor
+def SatisfiesIV3ReadFloor (applied required : Nat) (ok : Bool) : Prop :=
+  ok = true ↔ required ≤ applied
 
 -- kernel-bridge-sync: inplace_view_pin_kernel SatisfiesIV2Watermark
 def SatisfiesIV2Watermark (curr pos next : Nat) : Prop :=
@@ -177,6 +185,38 @@ theorem bridge_I_CS2 (E : Exec) (h3 : I_L3 E)
   have hle : t ≤ lastAdv + r.bound := hsat.mp hok
   have hmono := log_length_mono E h3 ((E.sys t).map r.key) (t - r.bound) lastAdv (by omega)
   omega
+
+/-! ## `I-V3`: the read floor gives POSIX read-your-writes -/
+
+/-- What a log prefix of length `a` covers, every longer prefix covers. -/
+theorem covers_mono (S : Sys) (s : ShardId) (a b id : Nat) (hab : a ≤ b)
+    (h : S.covers s a id) : S.covers s b id := by
+  rcases h with hin | htake
+  · exact Or.inl hin
+  · refine Or.inr ?_
+    obtain ⟨x, hx, hxid⟩ := List.mem_map.mp htake
+    have hpre : (S.shards s).log.take a = ((S.shards s).log.take b).take a := by
+      rw [List.take_take, Nat.min_eq_left hab]
+    rw [hpre] at hx
+    exact List.mem_map.mpr ⟨x, List.mem_of_mem_take hx, hxid⟩
+
+/-- **Bridge to `I_V3`.** Hypothesis `hfloor`: a POSIX read answered at
+    watermark `w` at step `t` was answered only after the read-floor kernel,
+    fed `w` as the applied position and some `req` as the required one,
+    accepted, and `req` covers every write the reading client had
+    acknowledged earlier on the key's current shard. In code, `req` is the
+    shard leader's read barrier, which incorporates every acked intent
+    (ADR-047); that it does is the premise, not a consequence. -/
+theorem bridge_I_V3 (E : Exec)
+    (hfloor : ∀ t r w v, E.label t = .read r → r.answer = .ok w v → r.surface = .posix →
+      ∃ req ok, SatisfiesIV3ReadFloor w req ok ∧ ok = true ∧
+        ∀ t₀, t₀ < t → ∀ s₀ d, E.label t₀ = .ackIntent s₀ d → d.client = r.client →
+          (E.sys t).map d.key = (E.sys t).map r.key →
+            (E.sys t).covers ((E.sys t).map r.key) req d.idem) :
+    I_V3 E := by
+  intro t r w v hl ha hs t₀ ht₀ s₀ d hack hcl hmap
+  obtain ⟨req, ok, hsat, hok, hcov⟩ := hfloor t r w v hl ha hs
+  exact covers_mono _ _ req w d.idem (hsat.mp hok) (hcov t₀ ht₀ s₀ d hack hcl hmap)
 
 /-! ## `I-V2`, narrowed: the watermark stays within the log -/
 

@@ -14,7 +14,7 @@ Formal verification (`verification/`, `make verify-lean`) has three parts.
   theorems replayed through `nanoda_bin`. Four more were retired on
   2026-12-15.
 - **The mechanized theorem** (`verification/theorem/`, 38 modules) has **12**
-  replayed theorems plus **65** replayed bridge theorems:
+  replayed theorems plus **66** replayed bridge theorems:
   - `kiseki_safety` proves T∧O∧D∧R∧I∧N∧A, plus (A)'s `π_adm` line, from 45
     lemma hypotheses: 33 for (T)–(A) and 12 for (N) and `π_adm`. (N) is
     proven symbolically, under symbolic Ax-C as a hypothesis.
@@ -29,7 +29,7 @@ Formal verification (`verification/`, `make verify-lean`) has three parts.
     `specs/theorem.md` §8.
 
 `verification/verify.sh` `REPLAY_DECLS` is the single source of all these
-figures. It has 158 entries; the `Kiseki.Theorem.*` ones are the theorem's
+figures. It has 159 entries; the `Kiseki.Theorem.*` ones are the theorem's
 and the bridges'. Derive the figures from the array, not from this
 paragraph. See `docs/architecture/formal-verification.md`.
 

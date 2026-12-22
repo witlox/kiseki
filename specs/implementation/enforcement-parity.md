@@ -14311,3 +14311,31 @@ settled as follows:
 - **Verdict:** the binding gate passes. The confirmations are the
   bridge's `hserve` premise, and no known violation remains, so I-CS2 is
   ENFORCED. The gate now reads 13 ENFORCED / 18 WIRED / 14 UNBUILT.
+
+**I-V3 bridge (2026-12-22): Proven, still WIRED.**
+`BridgeViewPinKernel.bridge_I_V3` proves `I_V3` conditionally.
+- It restates `SatisfiesIV3ReadFloor`, `rfl`-linked to the unit's
+  `Spec.lean`.
+- Its premise: the required position the floor checks covers every write
+  the reading client acknowledged on the key's shard. In code, that
+  position is the leader's read barrier, which incorporates every acked
+  intent.
+- `covers_mono` (a prefix's coverage carries to every longer prefix)
+  finishes it.
+- `make verify-lean` rc=0: 159 replayed declarations, 0 sorryAx, axioms
+  ⊆ {propext, Quot.sound}; 26 predicates `rfl`-linked; nanoda replay
+  passed. Bridge count 65 → 66.
+- The module docstring's "I-V3: not supported" verdict dated from before
+  the unit had `posix_read_floor_met`; it is replaced.
+
+ENFORCED is withheld. Three owed items from the I-V3 review break the
+premise or bypass the floor, and the gate counter does not move:
+- **(M3)** the node-local `dir_index` fast path in `lookup_by_name`;
+- **FUSE** reads are ungated
+  (`specs/escalations/2026-12-22-fuse-writes-fast-acked-and-reads-ungated.md`);
+- **recovery threshold:** it uses the cluster size frozen at spawn, which
+  is too low while a drain's promoted learner makes RF+1 voters. The
+  barrier can then miss an acked intent.
+
+Next for I-V3: M3 first, because it is node-local and testable in the
+gateway.
