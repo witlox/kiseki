@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -3606,7 +3606,7 @@
+     };
+     let access_requests: Arc<dyn kiseki_control::iam::AccessRequestRegistry> =
+         match control_registry.as_ref() {
+-            Some(r) => Arc::clone(r) as _,
++            Some(_) => Arc::new(kiseki_control::iam::LocalAccessRequests::default()), // MUTANT
+             None => Arc::new(kiseki_control::iam::LocalAccessRequests::default()),
+         };
+     let access_requests_for_spawn = Arc::clone(&access_requests);

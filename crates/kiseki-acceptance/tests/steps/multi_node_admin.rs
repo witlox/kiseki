@@ -2181,6 +2181,17 @@ async fn then_system_audit_query_succeeds(w: &mut KisekiWorld) {
     );
 }
 
+/// I-A7: the same token, the shipped default.
+#[then("without a tenant's approval the same node refuses the lists of projects, workloads and namespaces")]
+async fn then_unapproved_lists_are_refused(w: &mut KisekiWorld) {
+    let node = cluster(w).node(1);
+    for kind in ["projects", "workloads", "namespaces"] {
+        let (status, body) = admin_get(node, &format!("admin/tenants/{kind}")).await;
+        assert_eq!(status, 403, "{kind}: {body}");
+        assert!(body.to_string().contains("RequestAccess"), "{kind}: {body}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ADR-057 §1 claim 2: admin-triggered chunk repair is audited.
 //
@@ -3001,6 +3012,246 @@ async fn when_access_asked_and_answered(w: &mut KisekiWorld) {
         .await
         .expect("DenyAccess");
     w.cluster.access_request_ids = ids;
+}
+
+#[given("two tenants with a project each on node-3")]
+async fn given_two_tenants_with_projects(w: &mut KisekiWorld) {
+    let mut made = Vec::new();
+    {
+        let guard = cluster(w);
+        let certs = guard.mtls_certs().expect("an mTLS cluster");
+        let port = guard.node(3).ports.grpc_data;
+        let mut admin = mtls_control_client(certs, port, &certs.mint_admin_cert("ops-read")).await;
+        for name in ["read-a", "read-b"] {
+            let org = admin
+                .create_organization(pb::CreateOrganizationRequest {
+                    name: name.to_owned(),
+                    ..Default::default()
+                })
+                .await
+                .expect("CreateOrganization")
+                .into_inner()
+                .org_id
+                .expect("org id");
+            let project = admin
+                .create_project(pb::CreateProjectRequest {
+                    org_id: Some(org.clone()),
+                    name: format!("{name}-project"),
+                    ..Default::default()
+                })
+                .await
+                .expect("CreateProject")
+                .into_inner()
+                .project_id
+                .expect("project id");
+            made.push((org.value, project.value));
+        }
+    }
+    w.cluster.tenant_projects = made;
+}
+
+/// The ids kept: the first tenant's granted and denied requests, then the
+/// second tenant's granted one.
+#[when("a cluster admin asks on node-1 for access to both, and on node-2 the first tenant grants one request and denies another and the second tenant grants its own")]
+async fn when_asked_on_one_and_answered_on_two(w: &mut KisekiWorld) {
+    let tenants = w.cluster.tenant_projects.clone();
+    let mut ids = Vec::new();
+    {
+        let guard = cluster(w);
+        let certs = guard.mtls_certs().expect("an mTLS cluster");
+        let asks_at = guard.node(1).ports.grpc_data;
+        let answers_at = guard.node(2).ports.grpc_data;
+        let ops = certs.mint_admin_cert("ops-read");
+        let mut admin = mtls_control_client(certs, asks_at, &ops).await;
+        for (tenant, grant) in [(0, true), (0, false), (1, true)] {
+            let org = &tenants[tenant].0;
+            let id = admin
+                .request_access(pb::AccessRequest {
+                    tenant_id: Some(pb::OrgId { value: org.clone() }),
+                    duration_hours: 1,
+                    ..Default::default()
+                })
+                .await
+                .expect("RequestAccess")
+                .into_inner()
+                .request_id;
+            let cert = certs.mint_tenant_admin_cert(org);
+            let mut tenant = mtls_control_client(certs, answers_at, &cert).await;
+            // Node 2 may not have applied the request yet; it then says
+            // NOT_FOUND.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let request_id = id.clone();
+                let answered = if grant {
+                    let ask = pb::ApproveAccessRequest {
+                        request_id,
+                        ..Default::default()
+                    };
+                    tenant.approve_access(ask).await.map(|_| ())
+                } else {
+                    let ask = pb::DenyAccessRequest {
+                        request_id,
+                        ..Default::default()
+                    };
+                    tenant.deny_access(ask).await.map(|_| ())
+                };
+                match answered {
+                    Ok(()) => break,
+                    Err(s)
+                        if s.code() == tonic::Code::NotFound
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                    Err(s) => panic!("the answer on node-2: {s:?}"),
+                }
+            }
+            ids.push(id);
+        }
+    }
+    w.cluster.access_request_ids = ids;
+}
+
+async fn admin_get(
+    node: &crate::steps::cluster_harness::NodeHandle,
+    path: &str,
+) -> (u16, serde_json::Value) {
+    let url = node.admin_url(path);
+    let resp = node
+        .http
+        .get(&url)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("GET {url}: {e}"));
+    let status = resp.status().as_u16();
+    let body = resp.json().await.unwrap_or(serde_json::Value::Null);
+    (status, body)
+}
+
+#[then("node-3 shows the first tenant's project, and only that, under the first tenant's approval")]
+async fn then_node_3_shows_the_project(w: &mut KisekiWorld) {
+    let granted = w.cluster.access_request_ids[0].clone();
+    let project = w.cluster.tenant_projects[0].1.clone();
+    let node = cluster(w).node(3);
+    let list = format!("admin/tenants/projects?access_request={granted}");
+    // The approval was committed through node 2; node 3 refuses until it
+    // has applied it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let body = loop {
+        let (status, body) = admin_get(node, &list).await;
+        if status == 200 {
+            break body;
+        }
+        assert!(
+            status == 403 && std::time::Instant::now() < deadline,
+            "node-3 under the approval: {status} {body}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    let ids: Vec<&str> = body["projects"]
+        .as_array()
+        .expect("projects")
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    assert_eq!(ids, [project.as_str()], "{body}");
+    let one = format!("admin/tenants/describe?id={project}&access_request={granted}");
+    let (status, body) = admin_get(node, &one).await;
+    assert_eq!(
+        (status, body["id"].as_str()),
+        (200, Some(&*project)),
+        "{body}"
+    );
+}
+
+#[then("node-3 refuses the denied request and answers the first tenant's project as missing under the second tenant's approval")]
+async fn then_node_3_refuses_the_others(w: &mut KisekiWorld) {
+    let ids = w.cluster.access_request_ids.clone();
+    let tenants = w.cluster.tenant_projects.clone();
+    let node = cluster(w).node(3);
+    let (status, body) = admin_get(
+        node,
+        &format!("admin/tenants/projects?access_request={}", ids[1]),
+    )
+    .await;
+    assert_eq!(status, 403, "a denied request: {body}");
+    // The second approval works for its own tenant, so what follows is a
+    // refusal by tenant and not by lag.
+    let read = |project: &str| {
+        let path = format!(
+            "admin/tenants/describe?id={project}&access_request={}",
+            ids[2]
+        );
+        async move { admin_get(node, &path).await }
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while read(&tenants[1].1).await.0 != 200 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "node-3 never took the second tenant's approval"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let (status, body) = read(&tenants[0].1).await;
+    assert_eq!(status, 404, "another tenant's project: {body}");
+}
+
+#[then("every node's audit log holds the one permitted list and the one permitted read in the first tenant's trail")]
+async fn then_reads_recorded_on_every_node(w: &mut KisekiWorld) {
+    let granted = w.cluster.access_request_ids[0].clone();
+    let (org, project) = w.cluster.tenant_projects[0].clone();
+    let basis = format!("(access request {granted} by \"CN=ops-read\", approved by the tenant)");
+    let want = [
+        format!("cluster-admin read the projects list {basis}"),
+        format!("cluster-admin read project \"{project}\" {basis}"),
+    ];
+    for node in cluster(w).nodes() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let got: Vec<String> = tenant_audit_events_on_node(node, &org)
+                .await
+                .iter()
+                .filter_map(|e| e["description"].as_str())
+                .filter(|d| d.starts_with("cluster-admin read") && !d.contains("audit events"))
+                .map(str::to_owned)
+                .collect();
+            if got == want {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "I-A7: node-{} holds {got:?}, not {want:?}",
+                node.node_id
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+}
+
+/// Node 3 replays or installs the control-plane state; nothing else tells it.
+#[then("after a restart node-3 still accepts the approval and refuses the denied request")]
+async fn then_approval_survives_a_restart(w: &mut KisekiWorld) {
+    let ids = w.cluster.access_request_ids.clone();
+    crate::steps::multi_node::cluster_mut(w)
+        .restart_node(3)
+        .await
+        .unwrap_or_else(|e| panic!("restart node-3: {e}"));
+    let node = cluster(w).node(3);
+    let list = |id: &str| format!("admin/tenants/projects?access_request={id}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let (status, body) = admin_get(node, &list(&ids[0])).await;
+        if status == 200 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the approval after a restart: {status} {body}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let (status, body) = admin_get(node, &list(&ids[1])).await;
+    assert_eq!(status, 403, "a denied request after a restart: {body}");
 }
 
 #[when("the cluster admin registers a peer site and enters and leaves maintenance mode")]

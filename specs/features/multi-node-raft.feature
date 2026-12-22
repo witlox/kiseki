@@ -715,6 +715,21 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And the cluster admin registers a peer site and enters and leaves maintenance mode
     Then every node's audit log records the access steps in the tenant's trail and the rest in the system trail, each requested and then applied
 
+  # I-A7 / I-T4: an approval permits the read, on every node. The three
+  # nodes each do one part, so an approval kept on the node that took it
+  # fails here. The request named decides even though the cluster has opted
+  # in to unapproved reads, which it has only so that the steps can read a
+  # tenant's trail; the refusal without a request is in the I-A3 scenario.
+  @integration @multi-node @cross-node @lemma:I-A7
+  Scenario: A cluster admin reads a tenant's projects only under that tenant's approval
+    Given a 3-node mTLS kiseki cluster with cross-tenant audit reads enabled
+    And two tenants with a project each on node-3
+    When a cluster admin asks on node-1 for access to both, and on node-2 the first tenant grants one request and denies another and the second tenant grants its own
+    Then node-3 shows the first tenant's project, and only that, under the first tenant's approval
+    And node-3 refuses the denied request and answers the first tenant's project as missing under the second tenant's approval
+    And every node's audit log holds the one permitted list and the one permitted read in the first tenant's trail
+    And after a restart node-3 still accepts the approval and refuses the denied request
+
   # D38b S1 (review F1): with KISEKI_MGMT_ADDR on every node, the forward
   # goes to the leader's management listener (KISEKI_MGMT_PEERS). Dialling
   # the leader's data port, as before, reaches a listener that no longer

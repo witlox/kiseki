@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/web/tenant_reads.rs b/crates/kiseki-server/src/web/tenant_reads.rs
+--- a/crates/kiseki-server/src/web/tenant_reads.rs
++++ b/crates/kiseki-server/src/web/tenant_reads.rs
+@@ -376,7 +376,8 @@
+     let owner = tenant_id(&org).ok_or_else(|| Box::new(refusal("the object names no tenant")))?;
+     permit
+         .record(state, owner, &format!("{kind} {id:?}"))
+-        .await?;
++        .await
++        .ok();
+     Ok(axum::Json(row).into_response())
+ }
+ 

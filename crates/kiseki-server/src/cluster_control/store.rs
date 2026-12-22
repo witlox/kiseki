@@ -672,6 +672,14 @@ impl OpenRaftControlStore {
         self.state.retention_hold(hold_id).await.map(|r| r.scope)
     }
 
+    /// I-T4: one access request, as this replica has applied it.
+    pub async fn access_request(
+        &self,
+        request_id: &str,
+    ) -> Option<kiseki_control::iam::AccessRequest> {
+        self.state.access_request(request_id).await
+    }
+
     /// Build the control-plane Raft group and register it with the
     /// multiplexed listener.
     ///
@@ -1201,6 +1209,8 @@ impl OpenRaftControlStore {
             // D28e: the state machine itself tells the reclaim fence.
             | ControlCommand::SetRetentionHold { .. }
             | ControlCommand::ReleaseRetentionHold { .. }
+            | ControlCommand::RecordAccessRequest { .. }
+            | ControlCommand::AnswerAccessRequest { .. }
             | ControlCommand::SetClusterProfile { .. } => {}
             ControlCommand::SetNodeDraining { node_id, draining } => {
                 hook.on_node_draining(*node_id, *draining);

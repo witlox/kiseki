@@ -1,0 +1,28 @@
+diff --git a/crates/kiseki-server/src/cluster_control/commands.rs b/crates/kiseki-server/src/cluster_control/commands.rs
+--- a/crates/kiseki-server/src/cluster_control/commands.rs
++++ b/crates/kiseki-server/src/cluster_control/commands.rs
+@@ -162,11 +162,6 @@
+         /// The record kept for the hold.
+         record: RetentionHoldRecord,
+     },
+-    /// Release a retention hold. Idempotent.
+-    ReleaseRetentionHold {
+-        /// The hold to release.
+-        hold_id: String,
+-    },
+     /// The cluster's deployment profile (owner decision, 2026-12-19: the
+     /// profile is per cluster). Applied only while none is recorded: the
+     /// first record stands for the cluster's lifetime.
+@@ -174,6 +169,12 @@
+         /// `production`, `test` or `dev`.
+         profile: String,
+     },
++    /// Release a retention hold. Idempotent.
++    ReleaseRetentionHold {
++        /// The hold to release.
++        hold_id: String,
++    },
++
+     /// I-T4: a cluster admin asks for access to a tenant's data. Stored
+     /// unanswered whatever it carries; an id already present is unchanged.
+     /// Requests that are spent as of this one's time are dropped.

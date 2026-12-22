@@ -52,6 +52,8 @@ pub struct ClusterState {
         Option<tokio::sync::OwnedMutexGuard<crate::steps::cluster_harness::ClusterHarness>>,
     /// I-A7: the access requests a scenario made.
     pub access_request_ids: Vec<String>,
+    /// I-A7: `(tenant, project)` ids of the tenants a scenario created.
+    pub tenant_projects: Vec<(String, String)>,
     /// D28e: the chunk ids of a composition, recorded before it is
     /// deleted so later steps can look for them on every node.
     pub recorded_chunks: Vec<String>,

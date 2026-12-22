@@ -110,6 +110,7 @@ Feature: Control Plane - Tenancy, IAM, policy, placement, federation
     Then the audit query is refused with HTTP 403
     And the refusal names the "KISEKI_AUDIT_CROSS_TENANT_READ" opt-in knob
     And a system-scoped audit query on the same node still succeeds
+    And without a tenant's approval the same node refuses the lists of projects, workloads and namespaces
 
   # I-A2 falsifier: tenant-scoped audit export never carries another
   # tenant's events. Tenant exports exist on the shipped server only

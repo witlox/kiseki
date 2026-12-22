@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/web/tenant_reads.rs b/crates/kiseki-server/src/web/tenant_reads.rs
+--- a/crates/kiseki-server/src/web/tenant_reads.rs
++++ b/crates/kiseki-server/src/web/tenant_reads.rs
+@@ -223,7 +223,8 @@
+         .collect();
+     permit
+         .record(state, tenant, &format!("the {key} list"))
+-        .await?;
++        .await
++        .ok();
+     Ok(axum::Json(json!({key: rows, "available": true})).into_response())
+ }
+ 

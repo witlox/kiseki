@@ -180,16 +180,20 @@ workload certificate of the tenant is refused (D26a-ii).
 
 ```
 kiseki-admin tenant list                  # orgs (default)
-kiseki-admin tenant list --type project
-kiseki-admin tenant list --type workload
-kiseki-admin tenant list --type namespace
+kiseki-admin tenant list --type project --access-request <request-id>
+kiseki-admin tenant list --type workload --access-request <request-id>
+kiseki-admin tenant list --type namespace --access-request <request-id>
 kiseki-admin tenant create-org "Acme Corp"
 kiseki-admin tenant create-project <org-id> <name>
 kiseki-admin tenant create-workload <project-id> <name>
 kiseki-admin tenant create-namespace <workload-id> <name>
-kiseki-admin tenant describe <id>
+kiseki-admin tenant describe <id> [--access-request <request-id>]
 kiseki-admin tenant delete <id> [--yes]
 ```
+
+Everything below the organization is the tenant's: reading it needs an access
+request that the tenant's admin approved (see
+[REST API](rest.md#reads-of-a-tenants-data)).
 
 ### config show
 

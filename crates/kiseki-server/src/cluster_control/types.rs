@@ -52,6 +52,12 @@ pub enum ControlResponse {
         /// Why the split was refused.
         reason: String,
     },
+    /// `RecordAccessRequest` or `AnswerAccessRequest` changed nothing: too
+    /// many waiting, no such request, or it was answered otherwise.
+    AccessRejected {
+        /// Why.
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for ControlResponse {
@@ -66,6 +72,9 @@ impl std::fmt::Display for ControlResponse {
             }
             Self::PolicyRejected { reason } => write!(f, "PolicyRejected({reason})"),
             Self::SplitRejected { reason } => write!(f, "SplitRejected({reason})"),
+            Self::AccessRejected { reason } => {
+                write!(f, "AccessRejected({reason})")
+            }
         }
     }
 }

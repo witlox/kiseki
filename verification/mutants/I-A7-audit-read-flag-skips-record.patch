@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/web/admin_extra.rs b/crates/kiseki-server/src/web/admin_extra.rs
+--- a/crates/kiseki-server/src/web/admin_extra.rs
++++ b/crates/kiseki-server/src/web/admin_extra.rs
+@@ -2713,7 +2713,8 @@
+         // Also when `no_fanout` says a coordinator recorded the read: any
+         // holder of the token can set it. A replicated log is never fanned
+         // out, so a cluster still records one read once.
+-        if let Err(e) = record_cross_tenant_audit_read(&state, tenant, "/admin/audit/query").await {
++        if params.no_fanout {
++        } else if let Err(e) = record_cross_tenant_audit_read(&state, tenant, "/admin/audit/query").await {
+             return (
+                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                 axum::Json(serde_json::json!({

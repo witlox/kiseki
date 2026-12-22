@@ -822,15 +822,27 @@ fn handle_namespaces(args: &[String]) {
     let endpoint = parse_admin_endpoint(args);
     let sub = args.first().map_or("list", String::as_str);
     if sub != "list" {
-        eprintln!("Usage: kiseki-client namespaces list [--endpoint URL]");
+        eprintln!("Usage: kiseki-client namespaces list [--access-request ID] [--endpoint URL]");
         std::process::exit(2);
     }
-    match http_get_admin(&endpoint, "/admin/tenants/namespaces") {
+    // The server shows a tenant's namespaces only under that tenant's
+    // approval (I-A7).
+    let request = args
+        .iter()
+        .position(|a| a == "--access-request")
+        .and_then(|i| args.get(i + 1));
+    let path = match request {
+        Some(id) if id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') => {
+            format!("/admin/tenants/namespaces?access_request={id}")
+        }
+        Some(_) => {
+            eprintln!("--access-request takes the id RequestAccess returned");
+            std::process::exit(2);
+        }
+        None => "/admin/tenants/namespaces".to_owned(),
+    };
+    match http_get_admin(&endpoint, &path) {
         Ok(body) => {
-            // Tenant filtering: production filters by the client's own
-            // tenant. The HTTP endpoint already only exposes the
-            // namespaces the responding node knows; for a single-
-            // tenant deploy that is all of them.
             print!("{body}");
             println!();
         }

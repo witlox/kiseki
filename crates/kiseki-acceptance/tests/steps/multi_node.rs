@@ -1568,10 +1568,10 @@ async fn then_refcount_one_on_new_leader(w: &mut KisekiWorld) {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// `GET /admin/composition/{id}` on `node`, returning the chunk-id hex
+/// `GET /admin/test/composition/{id}` on `node`, returning the chunk-id hex
 /// list. Empty if the composition isn't present on this node.
 async fn composition_chunks_via(node: &NodeHandle, comp_id: &str) -> Vec<String> {
-    let url = node.admin_url(&format!("admin/composition/{comp_id}"));
+    let url = node.admin_url(&format!("admin/test/composition/{comp_id}"));
     let Ok(resp) = node.http.get(&url).send().await else {
         return Vec::new();
     };

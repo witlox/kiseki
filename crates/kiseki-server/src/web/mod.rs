@@ -9,3 +9,4 @@ pub mod aggregator;
 pub mod api;
 pub mod auth;
 pub mod events;
+pub mod tenant_reads;

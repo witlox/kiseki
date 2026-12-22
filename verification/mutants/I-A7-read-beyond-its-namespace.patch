@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/web/tenant_reads.rs b/crates/kiseki-server/src/web/tenant_reads.rs
+--- a/crates/kiseki-server/src/web/tenant_reads.rs
++++ b/crates/kiseki-server/src/web/tenant_reads.rs
+@@ -88,7 +88,7 @@
+                         let named = uuid::Uuid::new_v5(dns, r.scope_target.as_bytes());
+                         r.covers_namespace(n) || named.to_string() == n
+                     });
+-                in_scope && r.can_access(&owner.0.to_string())
++                r.can_access(&owner.0.to_string())
+             }
+             Self::OptIn(tenant) => tenant.is_none_or(|t| t == owner),
+         }

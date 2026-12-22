@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use axum::extract::State;
-use axum::response::{Html, IntoResponse};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 
@@ -52,6 +52,9 @@ pub struct UiState {
     pub tenants: Option<super::admin_extra::TenantHandle>,
     /// Namespace store — exposed for the Tenants tab's namespace list.
     pub namespaces: Option<super::admin_extra::NamespaceHandle>,
+    /// I-T4: cluster admins' access requests, for the tenant reads. The
+    /// same registry as the gRPC `ControlService`.
+    pub access_requests: Option<Arc<dyn kiseki_control::iam::AccessRequestRegistry>>,
     /// Drain orchestrator — `kiseki-admin drain {start,cancel,status}`.
     pub drain: Option<super::admin_extra::DrainHandle>,
     /// Auth posture snapshot taken at boot. `AuthConfig`'s own doc has
@@ -212,6 +215,7 @@ pub fn ui_router(state: UiState, auth: AuthConfig) -> Router {
         //   POST /admin/test/shard/{id}/transfer-leader/{node} — move a shard's
         //                                                  Raft leadership (run on its leader)
         //   GET  /admin/test/control/leader              — the control-plane leader
+        //   GET  /admin/test/composition/{id}            — an object record, unapproved
         //   DELETE /admin/test/chunk/{id}/fragment/{idx} — drop a single
         //                                                  local fragment file
         //   POST /admin/test/shard/{id}/advance-watermark/{pos} — drive the
@@ -241,6 +245,10 @@ pub fn ui_router(state: UiState, auth: AuthConfig) -> Router {
             post(admin_test_transfer_leader),
         )
         .route("/admin/test/control/leader", get(admin_test_control_leader))
+        .route(
+            "/admin/test/composition/{composition_id}",
+            get(admin_test_composition),
+        )
         .route(
             "/admin/test/chunk/{chunk_id}/fragment/{fragment_index}",
             axum::routing::delete(admin_test_drop_fragment),
@@ -839,23 +847,75 @@ async fn admin_inspect_chunk(
 /// list for a given composition. Used by tooling to chain into
 /// `/admin/chunk/{chunk_id}` (operators rarely have a chunk id at
 /// hand; they have the S3 etag, which is the composition id).
+///
+/// A tenant's object record: I-A7, see [`super::tenant_reads`].
 async fn admin_inspect_composition(
     State(state): State<UiState>,
     axum::extract::Path(comp_id_str): axum::extract::Path<String>,
-) -> impl IntoResponse {
+    axum::extract::Query(access): axum::extract::Query<super::tenant_reads::AccessParams>,
+) -> Response {
+    let permit = match super::tenant_reads::Permit::judge(&state, &access).await {
+        Ok(p) => p,
+        Err(refused) => return *refused,
+    };
+    let comp = match find_composition(&state, &comp_id_str) {
+        Ok(c) => c,
+        Err(refused) => return refused.into_response(),
+    };
+    // Another tenant's object is answered as a missing one (I-T1).
+    let reached = comp.filter(|c| {
+        permit.reaches(
+            &c.tenant_id.0.to_string(),
+            Some(&c.namespace_id.0.to_string()),
+        )
+    });
+    let Some(comp) = reached else {
+        return composition_not_found(&state, &comp_id_str).into_response();
+    };
+    let what = format!("the record of object {}", comp.id.0);
+    if let Err(refused) = permit.record(&state, comp.tenant_id, &what).await {
+        return *refused;
+    }
+    axum::Json(composition_row(&state, &comp)).into_response()
+}
+
+/// `GET /admin/test/composition/{composition_id}`: the same record without
+/// an approval, for the test harness, whose plaintext clusters have no
+/// tenant identity that could approve. Production refuses to start with
+/// test knobs on.
+async fn admin_test_composition(
+    State(state): State<UiState>,
+    axum::extract::Path(comp_id_str): axum::extract::Path<String>,
+) -> Response {
+    if !test_knobs_enabled() {
+        return test_knobs_disabled_response().into_response();
+    }
+    match find_composition(&state, &comp_id_str) {
+        Ok(Some(comp)) => axum::Json(composition_row(&state, &comp)).into_response(),
+        Ok(None) => composition_not_found(&state, &comp_id_str).into_response(),
+        Err(refused) => refused.into_response(),
+    }
+}
+
+type JsonAnswer = (axum::http::StatusCode, axum::Json<serde_json::Value>);
+
+/// The composition an inspection names, if this node has it.
+fn find_composition(
+    state: &UiState,
+    comp_id: &str,
+) -> Result<Option<kiseki_composition::composition::Composition>, JsonAnswer> {
     use kiseki_composition::CompositionOps as _;
-    let Ok(uuid) = uuid::Uuid::parse_str(&comp_id_str) else {
-        return (
+    let Ok(uuid) = uuid::Uuid::parse_str(comp_id) else {
+        return Err((
             axum::http::StatusCode::BAD_REQUEST,
             axum::Json(serde_json::json!({"error": "composition_id must be a UUID"})),
-        );
+        ));
     };
-    let comp_id = kiseki_common::ids::CompositionId(uuid);
     let Some(ref store) = state.compositions else {
-        return (
+        return Err((
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             axum::Json(serde_json::json!({"error": "composition store not initialized"})),
-        );
+        ));
     };
     // P4 (#226) read-coherence on the inspection path: rows created
     // at ack on async surfaces live in the CompositionStore's
@@ -866,30 +926,35 @@ async fn admin_inspect_composition(
     // PUT. Inspection must see what the data path serves — the
     // overlay-aware `CompositionOps::get` (ADR-047 §F-3 / I-CS2
     // bounded-stale visibility contract).
-    match store.get(comp_id) {
-        Ok(comp) => (
-            axum::http::StatusCode::OK,
-            axum::Json(serde_json::json!({
-                "node_id": state.node_info.node_id,
-                "composition_id": comp_id_str,
-                "found": true,
-                "namespace_id": comp.namespace_id.0.to_string(),
-                "shard_id": comp.shard_id.0.to_string(),
-                "size": comp.size,
-                "version": comp.version,
-                "has_inline_data": comp.has_inline_data,
-                "chunk_ids": comp.chunks.iter().map(|r| hex_chunk_id(&r.chunk_id)).collect::<Vec<_>>(),
-            })),
-        ),
-        Err(_) => (
-            axum::http::StatusCode::NOT_FOUND,
-            axum::Json(serde_json::json!({
-                "node_id": state.node_info.node_id,
-                "composition_id": comp_id_str,
-                "found": false,
-            })),
-        ),
-    }
+    Ok(store.get(kiseki_common::ids::CompositionId(uuid)).ok())
+}
+
+fn composition_row(
+    state: &UiState,
+    comp: &kiseki_composition::composition::Composition,
+) -> serde_json::Value {
+    serde_json::json!({
+        "node_id": state.node_info.node_id,
+        "composition_id": comp.id.0.to_string(),
+        "found": true,
+        "namespace_id": comp.namespace_id.0.to_string(),
+        "shard_id": comp.shard_id.0.to_string(),
+        "size": comp.size,
+        "version": comp.version,
+        "has_inline_data": comp.has_inline_data,
+        "chunk_ids": comp.chunks.iter().map(|r| hex_chunk_id(&r.chunk_id)).collect::<Vec<_>>(),
+    })
+}
+
+fn composition_not_found(state: &UiState, comp_id: &str) -> JsonAnswer {
+    (
+        axum::http::StatusCode::NOT_FOUND,
+        axum::Json(serde_json::json!({
+            "node_id": state.node_info.node_id,
+            "composition_id": comp_id,
+            "found": false,
+        })),
+    )
 }
 
 fn parse_chunk_id_hex(s: &str) -> Option<kiseki_common::ids::ChunkId> {
@@ -967,7 +1032,7 @@ fn format_bytes(bytes: u64) -> String {
 // regardless of how it was built.
 // ---------------------------------------------------------------------------
 
-fn test_knobs_enabled() -> bool {
+pub(crate) fn test_knobs_enabled() -> bool {
     std::env::var("KISEKI_ENABLE_TEST_KNOBS").as_deref() == Ok("1")
 }
 
@@ -1266,6 +1331,7 @@ mod cluster_info_rev2_tests {
             key_manager: None,
             tenants: None,
             namespaces: None,
+            access_requests: None,
             drain: None,
             auth: AuthConfig::default(),
         }
@@ -1355,6 +1421,7 @@ mod cluster_info_rev2_tests {
             key_manager: None,
             tenants: None,
             namespaces: None,
+            access_requests: None,
             drain: None,
             auth: AuthConfig::default(),
         };
@@ -1444,6 +1511,7 @@ mod ui_router_auth_tests {
             key_manager: None,
             tenants: None,
             namespaces: None,
+            access_requests: None,
             drain: None,
             auth: AuthConfig::default(),
         }
@@ -1704,6 +1772,18 @@ mod admin_inspect_composition_tests {
     use kiseki_composition::composition::CompositionStore;
     use kiseki_composition::Namespace;
 
+    async fn inspect(mut state: UiState, id: String) -> Response {
+        // Opted in: what an approval permits is tested in `tenant_reads`.
+        state.auth.audit_cross_tenant_read = true;
+        state.audit = Some(Arc::new(kiseki_audit::store::AuditLog::new()));
+        admin_inspect_composition(
+            State(state),
+            axum::extract::Path(id),
+            axum::extract::Query(super::super::tenant_reads::AccessParams::default()),
+        )
+        .await
+    }
+
     fn ui_state_with_compositions(store: Arc<CompositionStore>) -> UiState {
         UiState {
             aggregator: Arc::new(MetricsAggregator::new("127.0.0.1:9090".to_owned(), 10)),
@@ -1725,6 +1805,7 @@ mod admin_inspect_composition_tests {
             key_manager: None,
             tenants: None,
             namespaces: None,
+            access_requests: None,
             drain: None,
             auth: AuthConfig::default(),
         }
@@ -1772,10 +1853,7 @@ mod admin_inspect_composition_tests {
 
         // The admin inspection handler must see it (overlay-aware get).
         let state = ui_state_with_compositions(Arc::clone(&store));
-        let resp =
-            admin_inspect_composition(State(state), axum::extract::Path(comp_id.0.to_string()))
-                .await
-                .into_response();
+        let resp = inspect(state, comp_id.0.to_string()).await;
         assert_eq!(
             resp.status(),
             axum::http::StatusCode::OK,
@@ -1798,12 +1876,7 @@ mod admin_inspect_composition_tests {
     async fn unknown_composition_still_reports_not_found() {
         let store = Arc::new(CompositionStore::default());
         let state = ui_state_with_compositions(store);
-        let resp = admin_inspect_composition(
-            State(state),
-            axum::extract::Path(uuid::Uuid::from_u128(99).to_string()),
-        )
-        .await
-        .into_response();
+        let resp = inspect(state, uuid::Uuid::from_u128(99).to_string()).await;
         assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND);
     }
 }

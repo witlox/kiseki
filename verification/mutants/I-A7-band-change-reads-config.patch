@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/web/admin_extra.rs b/crates/kiseki-server/src/web/admin_extra.rs
+--- a/crates/kiseki-server/src/web/admin_extra.rs
++++ b/crates/kiseki-server/src/web/admin_extra.rs
+@@ -993,7 +993,7 @@
+     let bands = names.map(|k| band(k).map(str::to_owned));
+     // The bands left alone are the tenant's configuration: this is a change,
+     // not a way to read them (I-T4).
+-    if bands.iter().all(Option::is_none) {
++    if false {
+         return (
+             StatusCode::BAD_REQUEST,
+             axum::Json(serde_json::json!({

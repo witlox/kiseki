@@ -6,12 +6,13 @@
 //!
 //! Spec: `ubiquitous-language.md#Authentication`, I-T4, I-Auth4.
 
-use std::time::Instant;
+use kiseki_common::locks::LockOrDie as _;
+use serde::{Deserialize, Serialize};
 
 use crate::error::ControlError;
 
 /// What the access request covers.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum AccessScope {
     /// Access to a specific namespace.
     Namespace,
@@ -20,7 +21,7 @@ pub enum AccessScope {
 }
 
 /// Permitted operations.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum AccessLevel {
     /// Read operations only.
     ReadOnly,
@@ -29,7 +30,7 @@ pub enum AccessLevel {
 }
 
 /// Lifecycle state of an access request.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum RequestStatus {
     /// Awaiting tenant admin decision.
     Pending,
@@ -55,7 +56,7 @@ impl RequestStatus {
 }
 
 /// A cluster admin requesting access to tenant data (I-T4: deny by default).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AccessRequest {
     /// Unique request identifier.
     pub id: String,
@@ -73,8 +74,32 @@ pub struct AccessRequest {
     pub duration_hours: u32,
     /// Current lifecycle state.
     pub status: RequestStatus,
-    /// When access was granted (for expiry calculation).
-    approved_at: Option<Instant>,
+    /// When it was asked, by the wall clock of the node that took it.
+    pub requested_at_ms: u64,
+    /// When it was approved, by the wall clock of the node that took the
+    /// answer. The window runs from here.
+    approved_at_ms: Option<u64>,
+}
+
+/// How far an approval may lie in a reading node's future (clock skew)
+/// before that node refuses it.
+const APPROVAL_SKEW_MS: u64 = 60_000;
+
+/// How long a request without an open window is kept.
+const UNUSED_REQUEST_MS: u64 = 30 * 24 * 3_600_000;
+
+/// The longest window a request may ask for: 30 days.
+pub const MAX_ACCESS_HOURS: u32 = 720;
+
+/// How many unanswered requests one requester may have.
+const MAX_UNANSWERED: usize = 100;
+
+/// This node's wall clock, in milliseconds since the epoch.
+#[must_use]
+pub fn wall_clock_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 impl AccessRequest {
@@ -98,12 +123,38 @@ impl AccessRequest {
             access_level,
             duration_hours,
             status: RequestStatus::Pending,
-            approved_at: None,
+            requested_at_ms: wall_clock_ms(),
+            approved_at_ms: None,
         }
     }
 
-    /// Approve the request — transitions pending -> approved.
+    /// This request as first asked: unanswered, whatever it carried.
+    #[must_use]
+    pub fn unanswered(mut self) -> Self {
+        self.status = RequestStatus::Pending;
+        self.approved_at_ms = None;
+        self
+    }
+
+    /// Whether the tenant already gave this answer.
+    #[must_use]
+    pub fn answered(&self, approve: bool) -> bool {
+        self.status
+            == if approve {
+                RequestStatus::Approved
+            } else {
+                RequestStatus::Denied
+            }
+    }
+
+    /// Approve the request now — transitions pending -> approved.
     pub fn approve(&mut self) -> Result<(), ControlError> {
+        self.approve_at(wall_clock_ms())
+    }
+
+    /// Approve the request as of `now_ms`, which a replicated apply takes
+    /// from the command, never from its own clock.
+    pub fn approve_at(&mut self, now_ms: u64) -> Result<(), ControlError> {
         if !crate::tenant_policy_kernel::access_request_transition_valid(
             self.status.as_code(),
             crate::tenant_policy_kernel::REQ_APPROVED,
@@ -114,7 +165,7 @@ impl AccessRequest {
             )));
         }
         self.status = RequestStatus::Approved;
-        self.approved_at = Some(Instant::now());
+        self.approved_at_ms = Some(now_ms);
         Ok(())
     }
 
@@ -150,16 +201,7 @@ impl AccessRequest {
     /// production caller existed; the name was the defect.
     #[must_use]
     pub fn grant_window_open(&self) -> bool {
-        if let Some(approved_at) = self.approved_at {
-            crate::tenant_policy_kernel::access_grant_is_active(
-                self.status.as_code(),
-                true,
-                self.duration_hours,
-                approved_at.elapsed().as_secs(),
-            )
-        } else {
-            false
-        }
+        self.active(true, wall_clock_ms())
     }
 
     /// Authorize this grant's holder against `tenant_id` (`I-T1`).
@@ -169,16 +211,44 @@ impl AccessRequest {
     /// an approved grant for one tenant does not authorize another.
     #[must_use]
     pub fn can_access(&self, tenant_id: &str) -> bool {
-        if let Some(approved_at) = self.approved_at {
-            crate::tenant_policy_kernel::access_grant_is_active(
-                self.status.as_code(),
-                self.tenant_id == tenant_id,
-                self.duration_hours,
-                approved_at.elapsed().as_secs(),
-            )
-        } else {
-            false
+        self.can_access_at(tenant_id, wall_clock_ms())
+    }
+
+    /// [`Self::can_access`] as of `now_ms`.
+    #[must_use]
+    pub fn can_access_at(&self, tenant_id: &str, now_ms: u64) -> bool {
+        self.active(self.tenant_id == tenant_id, now_ms)
+    }
+
+    /// Whether the scope reaches `namespace`. Says nothing about approval.
+    #[must_use]
+    pub fn covers_namespace(&self, namespace: &str) -> bool {
+        match self.scope {
+            AccessScope::Tenant => true,
+            AccessScope::Namespace => self.scope_target == namespace,
         }
+    }
+
+    /// Whether nothing will need this request after `now_ms`: its window has
+    /// closed, or it was denied or left unanswered for 30 days.
+    #[must_use]
+    pub fn spent_at(&self, now_ms: u64) -> bool {
+        match self.approved_at_ms {
+            Some(at) => now_ms.saturating_sub(at) >= u64::from(self.duration_hours) * 3_600_000,
+            None => now_ms.saturating_sub(self.requested_at_ms) >= UNUSED_REQUEST_MS,
+        }
+    }
+
+    fn active(&self, same_tenant: bool, now_ms: u64) -> bool {
+        self.approved_at_ms.is_some_and(|at| {
+            at <= now_ms.saturating_add(APPROVAL_SKEW_MS)
+                && crate::tenant_policy_kernel::access_grant_is_active(
+                    self.status.as_code(),
+                    same_tenant,
+                    self.duration_hours,
+                    now_ms.saturating_sub(at) / 1000,
+                )
+        })
     }
 
     /// Build an audit event descriptor for this request.
@@ -195,6 +265,128 @@ impl AccessRequest {
             tenant_id: self.tenant_id.clone(),
             scope_target: self.scope_target.clone(),
         }
+    }
+}
+
+/// Where access requests and their answers are kept.
+#[tonic::async_trait]
+pub trait AccessRequestRegistry: Send + Sync {
+    /// Keep a new request, unanswered.
+    ///
+    /// # Errors
+    /// A `Status` the RPC returns as is.
+    async fn record(&self, request: AccessRequest) -> Result<(), tonic::Status>;
+
+    /// Record the tenant's answer. The first answer stands; giving it again
+    /// succeeds.
+    ///
+    /// # Errors
+    /// `FAILED_PRECONDITION` if it was answered otherwise, `NOT_FOUND` if there
+    /// is no such request; otherwise as [`Self::record`].
+    async fn answer(&self, request_id: &str, approve: bool) -> Result<(), tonic::Status>;
+
+    /// The request, as this node knows it. A follower may lag.
+    async fn get(&self, request_id: &str) -> Option<AccessRequest>;
+}
+
+/// The requests of a cluster, or of one node that has no control plane.
+/// Deterministic: time comes in as an argument.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AccessRequests(std::collections::BTreeMap<String, AccessRequest>);
+
+impl AccessRequests {
+    /// Keep `request`, unanswered, and drop what is spent as of its time. An
+    /// id already present keeps its first request.
+    ///
+    /// # Errors
+    /// [`ControlError::Rejected`] if its requester has [`MAX_UNANSWERED`]
+    /// requests waiting already.
+    pub fn record(&mut self, request: AccessRequest) -> Result<(), ControlError> {
+        let now_ms = request.requested_at_ms;
+        self.0.retain(|_, r| !r.spent_at(now_ms));
+        let waiting = |r: &&AccessRequest| {
+            r.status == RequestStatus::Pending && r.requester_id == request.requester_id
+        };
+        if !self.0.contains_key(&request.id)
+            && self.0.values().filter(waiting).count() >= MAX_UNANSWERED
+        {
+            return Err(ControlError::Rejected(format!(
+                "{MAX_UNANSWERED} access requests of this requester are unanswered"
+            )));
+        }
+        self.0
+            .entry(request.id.clone())
+            .or_insert_with(|| request.unanswered());
+        Ok(())
+    }
+
+    /// Answer a request as of `at_ms`. Giving the same answer again changes
+    /// nothing, the window included, and succeeds: the first reply may have
+    /// been lost.
+    ///
+    /// # Errors
+    /// [`ControlError::NotFound`], or [`ControlError::Rejected`] if it was
+    /// answered otherwise.
+    pub fn answer(&mut self, id: &str, approve: bool, at_ms: u64) -> Result<(), ControlError> {
+        let request = self
+            .0
+            .get_mut(id)
+            .ok_or_else(|| ControlError::NotFound("access request".into()))?;
+        if request.answered(approve) {
+            Ok(())
+        } else if approve {
+            request.approve_at(at_ms)
+        } else {
+            request.deny()
+        }
+    }
+
+    /// The request `id`.
+    #[must_use]
+    pub fn get(&self, id: &str) -> Option<&AccessRequest> {
+        self.0.get(id)
+    }
+}
+
+/// [`AccessRequestRegistry`] of a node without a control plane: in memory,
+/// so a restart forgets every approval, which refuses.
+#[derive(Default)]
+pub struct LocalAccessRequests(std::sync::Mutex<AccessRequests>);
+
+#[cfg(test)]
+impl LocalAccessRequests {
+    pub(crate) fn count(&self) -> usize {
+        self.0.lock().unwrap().0.len()
+    }
+}
+
+#[tonic::async_trait]
+impl AccessRequestRegistry for LocalAccessRequests {
+    async fn record(&self, request: AccessRequest) -> Result<(), tonic::Status> {
+        self.0
+            .lock()
+            .lock_or_die("iam.access_requests")
+            .record(request)
+            .map_err(|e| tonic::Status::failed_precondition(e.to_string()))
+    }
+
+    async fn answer(&self, request_id: &str, approve: bool) -> Result<(), tonic::Status> {
+        self.0
+            .lock()
+            .lock_or_die("iam.access_requests")
+            .answer(request_id, approve, wall_clock_ms())
+            .map_err(|e| match e {
+                ControlError::NotFound(m) => tonic::Status::not_found(m),
+                e => tonic::Status::failed_precondition(e.to_string()),
+            })
+    }
+
+    async fn get(&self, request_id: &str) -> Option<AccessRequest> {
+        self.0
+            .lock()
+            .lock_or_die("iam.access_requests")
+            .get(request_id)
+            .cloned()
     }
 }
 
@@ -294,6 +486,94 @@ mod tests {
         assert!(!req.can_access("org-biotech"));
         let audit = req.audit_event();
         assert_eq!(audit.event_type, "access_request_approved");
+    }
+
+    /// The window runs from the approval's own time and closes; an approval
+    /// from a clock well ahead of this one is refused, not extended.
+    #[test]
+    fn an_approval_is_judged_by_the_time_it_carries() {
+        const HOUR: u64 = 3_600_000;
+        let at = 1_000 * HOUR;
+        let mut req = pending_request();
+        req.approve_at(at).unwrap();
+        for (now, open) in [
+            (at, true),
+            (at + 4 * HOUR - 1_000, true),
+            (at + 4 * HOUR, false),
+            (at - 60_000, true),
+            (at - 60_001, false),
+        ] {
+            assert_eq!(req.can_access_at("org-pharma", now), open, "at {now}");
+            assert!(!req.can_access_at("org-biotech", now));
+        }
+        assert!(!req.spent_at(at + 4 * HOUR - 1));
+        assert!(req.spent_at(at + 4 * HOUR));
+        assert!(req.covers_namespace("trials") && !req.covers_namespace("other"));
+    }
+
+    /// The first answer stands, a request cannot arrive already approved,
+    /// and what is spent is dropped by the time a later request carries.
+    #[test]
+    fn the_first_answer_stands_and_spent_requests_are_dropped() {
+        const HOUR: u64 = 3_600_000;
+        let ask = |id: &str, at: u64| {
+            let mut r = pending_request();
+            (r.id, r.requested_at_ms) = (id.to_owned(), at);
+            r
+        };
+        let mut all = AccessRequests::default();
+        let mut forged = ask("a", HOUR);
+        forged.approve_at(HOUR).unwrap();
+        all.record(forged).unwrap();
+        assert!(!all.get("a").unwrap().can_access_at("org-pharma", HOUR));
+
+        all.answer("a", false, HOUR).unwrap();
+        assert!(matches!(
+            all.answer("a", true, HOUR),
+            Err(ControlError::Rejected(_))
+        ));
+        assert!(!all.get("a").unwrap().can_access_at("org-pharma", HOUR));
+        all.answer("a", false, HOUR).unwrap();
+        assert!(matches!(
+            all.answer("none", true, HOUR),
+            Err(ControlError::NotFound(_))
+        ));
+
+        all.record(ask("b", HOUR)).unwrap();
+        all.answer("b", true, HOUR).unwrap();
+        all.record(ask("b", HOUR)).unwrap();
+        all.answer("b", true, 3 * HOUR).unwrap();
+        assert!(
+            !all.get("b").unwrap().can_access_at("org-pharma", 5 * HOUR),
+            "restarted"
+        );
+        assert!(
+            all.get("b").unwrap().can_access_at("org-pharma", HOUR),
+            "a repeated request keeps its answer"
+        );
+        all.record(ask("c", 5 * HOUR)).unwrap();
+        assert!(all.get("b").is_none(), "its window closed");
+        assert!(all.get("a").is_some(), "denied, kept 30 days");
+        all.record(ask("d", 721 * HOUR)).unwrap();
+        assert!(all.get("a").is_none() && all.get("c").is_some());
+    }
+
+    #[test]
+    fn a_requester_has_a_bounded_number_waiting() {
+        let mut all = AccessRequests::default();
+        let ask = |n: usize, who: &str| {
+            let mut r = pending_request();
+            (r.id, r.requester_id) = (format!("{who}-{n}"), who.to_owned());
+            r
+        };
+        for n in 0..MAX_UNANSWERED {
+            all.record(ask(n, "alice")).unwrap();
+        }
+        assert!(all.record(ask(MAX_UNANSWERED, "alice")).is_err());
+        all.record(ask(0, "alice")).unwrap();
+        all.record(ask(0, "bob")).unwrap();
+        all.answer("alice-0", false, 0).unwrap();
+        all.record(ask(MAX_UNANSWERED, "alice")).unwrap();
     }
 
     #[test]

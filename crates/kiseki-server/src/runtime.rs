@@ -317,6 +317,18 @@ fn startup_peer_verdicts(
     Ok(())
 }
 
+/// I-A7: production does not start with the test knobs on.
+fn test_knob_verdict(production: bool, knobs: bool) -> Result<(), String> {
+    if production && knobs {
+        return Err(
+            "KISEKI_ENABLE_TEST_KNOBS=1 is refused under the production profile: the knobs \
+             inject faults and read tenants' object records without their approval (I-A7)"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 /// D29a 2d-3c, following D39a: a production leader refuses a plaintext
 /// audit forward, so a production multi-node cluster without TLS could
 /// commit no follower's audit record, and every audited action on a
@@ -1045,6 +1057,10 @@ pub async fn run_main(
     workflow_table: std::sync::Arc<std::sync::Mutex<kiseki_advisory::WorkflowTable>>,
     advisory_audit: kiseki_advisory::grpc::AuditSlot,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    test_knob_verdict(
+        kiseki_common::profile::Profile::from_env()?.is_production(),
+        crate::web::api::test_knobs_enabled(),
+    )?;
     // GH #339: Raft (control plane, shard groups, aux channels) runs over
     // mTLS whenever TLS is configured. Installed before any Raft group or
     // listener exists, so every one of them picks it up.
@@ -3572,6 +3588,28 @@ pub async fn run_main(
         Arc::new(kiseki_control::namespace::NamespaceStore::new());
     let drain_orchestrator: Arc<kiseki_control::node_lifecycle::DrainOrchestrator> =
         Arc::new(kiseki_control::node_lifecycle::DrainOrchestrator::new());
+    // What `ControlService` keeps in the control-plane Raft (D28e, I-T4):
+    // an approval then holds on every node, and past a restart. Without a
+    // control plane, access requests stay on this node, in memory.
+    let control_registry = match cluster_control_store.as_ref() {
+        Some(ctrl) => Some(Arc::new(
+            crate::cluster_control::hold_registry::ControlRaftRegistry::new(
+                Arc::clone(ctrl),
+                cfg.node_id,
+            )
+            .with_forwarding(
+                admin_peers.clone(),
+                cfg.tls.as_ref().map(peer_client_tls).transpose()?,
+            ),
+        )),
+        None => None,
+    };
+    let access_requests: Arc<dyn kiseki_control::iam::AccessRequestRegistry> =
+        match control_registry.as_ref() {
+            Some(r) => Arc::clone(r) as _,
+            None => Arc::new(kiseki_control::iam::LocalAccessRequests::default()),
+        };
+    let access_requests_for_spawn = Arc::clone(&access_requests);
     // UI handles cloned for the spawn (originals stay in scope to
     // pass to the gRPC `ControlService` further down).
     let tenants_for_spawn = Arc::clone(&control_tenants_for_ui);
@@ -3598,6 +3636,7 @@ pub async fn run_main(
             Some(key_store_for_spawn),
             Some(tenants_for_spawn),
             Some(namespaces_for_spawn),
+            access_requests_for_spawn,
             Some(drain_for_spawn),
             master_key_ready_for_health,
         )
@@ -4206,18 +4245,10 @@ pub async fn run_main(
     // D28e: with a control-plane Raft, retention holds are recorded there
     // and every node's reclaim fence honours them; without one,
     // `SetRetentionHold` refuses.
-    if let Some(ctrl) = cluster_control_store.as_ref() {
-        control_grpc = control_grpc.with_hold_registry(Arc::new(
-            crate::cluster_control::hold_registry::ControlRaftHoldRegistry::new(
-                Arc::clone(ctrl),
-                cfg.node_id,
-            )
-            .with_forwarding(
-                admin_peers.clone(),
-                cfg.tls.as_ref().map(peer_client_tls).transpose()?,
-            ),
-        ));
+    if let Some(registry) = control_registry.as_ref() {
+        control_grpc = control_grpc.with_hold_registry(Arc::clone(registry) as _);
     }
+    control_grpc = control_grpc.with_access_requests(access_requests);
     // I-A7: policy changes (retention holds) are committed to the
     // replicated audit log before they take effect.
     let control_audit: Arc<dyn kiseki_control::control_audit::ControlAuditRecorder> = Arc::new(
@@ -5047,6 +5078,13 @@ mod startup_peer_verdict_tests {
             "no TLS: peers still checked"
         );
         assert_eq!(startup_peer_verdicts(None, 1, &ip, false), Ok(()));
+    }
+
+    #[test]
+    fn production_refuses_test_knobs() {
+        assert!(super::test_knob_verdict(true, true).is_err());
+        assert!(super::test_knob_verdict(true, false).is_ok());
+        assert!(super::test_knob_verdict(false, true).is_ok());
     }
 
     /// D29a 2d-3c: a production multi-node cluster without TLS refuses to

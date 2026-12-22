@@ -1,5 +1,6 @@
 //! D28e: `ControlService`'s retention holds, recorded in the control-plane
-//! Raft (ADR-051 rev 2, Alternative C).
+//! Raft (ADR-051 rev 2, Alternative C). I-T4: its access requests and their
+//! answers, too, so an approval holds on every node.
 //!
 //! A hold is acknowledged only once every voter has matched its entry
 //! (`submit_and_wait_for_voters`), so an acknowledged hold is in every
@@ -8,6 +9,7 @@
 
 use std::sync::Arc;
 
+use kiseki_control::iam::{wall_clock_ms, AccessRequest, AccessRequestRegistry};
 use kiseki_control::retention::{DurableHold, DurableHoldScope, RetentionHoldRegistry};
 use tonic::Status;
 
@@ -17,8 +19,9 @@ use super::{ControlCommand, OpenRaftControlStore};
 /// How long a hold waits for every voter to match it.
 const VOTER_WAIT: std::time::Duration = crate::storage_admin::CONTROL_VOTER_WAIT;
 
-/// [`RetentionHoldRegistry`] over this node's control-plane Raft.
-pub struct ControlRaftHoldRegistry {
+/// [`RetentionHoldRegistry`] and [`AccessRequestRegistry`] over this node's
+/// control-plane Raft.
+pub struct ControlRaftRegistry {
     store: Arc<OpenRaftControlStore>,
     self_node_id: u64,
     /// Every node's data-port address, to forward to the leader.
@@ -26,8 +29,8 @@ pub struct ControlRaftHoldRegistry {
     peer_tls: Option<tonic::transport::ClientTlsConfig>,
 }
 
-impl ControlRaftHoldRegistry {
-    /// Record holds through `store`; `self_node_id` is this node.
+impl ControlRaftRegistry {
+    /// Record through `store`; `self_node_id` is this node.
     #[must_use]
     pub fn new(store: Arc<OpenRaftControlStore>, self_node_id: u64) -> Self {
         Self {
@@ -53,7 +56,13 @@ impl ControlRaftHoldRegistry {
         self
     }
 
-    async fn forward(&self, op: &str, leader: u64, cmd: &ControlCommand) -> Result<(), Status> {
+    async fn forward(
+        &self,
+        op: &str,
+        leader: u64,
+        cmd: &ControlCommand,
+        reach: Reach,
+    ) -> Result<(), Status> {
         let Some((_, addr)) = self.peers.iter().find(|(id, _)| *id == leader) else {
             return Err(Status::unavailable(format!(
                 "{op}: this node is not the control-plane leader; retry on node-{leader}"
@@ -66,53 +75,104 @@ impl ControlRaftHoldRegistry {
         client
             .submit_control_command(kiseki_proto::v1::SubmitControlCommandRequest {
                 command_json,
-                wait_for_voters: true,
+                wait_for_voters: matches!(reach, Reach::EveryVoter),
             })
             .await
             .map(|_| ())
-            .map_err(|s| {
-                Status::unavailable(format!(
-                    "{op}: forwarded to node-{leader}, not confirmed on every node ({}); it \
-                     may already be in force where applied. Retry: the command is idempotent",
-                    s.message()
-                ))
+            .map_err(|s| match reach {
+                // Apply refused it on every replica: a definite answer.
+                Reach::Majority if s.code() == tonic::Code::FailedPrecondition => s,
+                _ => unconfirmed(
+                    op,
+                    &format!("forwarded to node-{leader}: {}", s.message()),
+                    reach,
+                ),
             })
     }
 
-    async fn submit(&self, op: &str, cmd: ControlCommand) -> Result<(), Status> {
+    async fn submit(&self, op: &str, cmd: ControlCommand, reach: Reach) -> Result<(), Status> {
         match self.store.raft().current_leader().await {
             Some(l) if l == self.self_node_id => {}
-            Some(l) => return self.forward(op, l, &cmd).await,
+            Some(l) => return self.forward(op, l, &cmd, reach).await,
             None => {
                 return Err(Status::unavailable(format!(
                     "{op}: no control-plane leader; retry"
                 )))
             }
         }
-        self.store
-            .submit_and_wait_for_voters(cmd, VOTER_WAIT)
-            .await
-            .map(|_| ())
-            .map_err(|e| {
-                // The entry may be committed even though not every voter
-                // confirmed it in time; it is then in force wherever it is
-                // applied. The caller must not take this as success.
-                Status::unavailable(format!(
-                    "{op}: not confirmed on every node ({e}); it may already be \
-                     in force where applied. Retry: the command is idempotent"
-                ))
-            })
+        let submitted = match reach {
+            Reach::EveryVoter => self.store.submit_and_wait_for_voters(cmd, VOTER_WAIT).await,
+            Reach::Majority => self.store.submit(cmd).await,
+        };
+        let response = submitted.map_err(|e| unconfirmed(op, &e.to_string(), reach))?;
+        crate::storage_admin::refused_by_control_plane(op, &response)
     }
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+/// How far an entry must have got before it is acknowledged.
+#[derive(Clone, Copy)]
+enum Reach {
+    /// Every voter has matched it: a hold must bind every node's reclaim.
+    EveryVoter,
+    /// It is committed: a node that lags an approval refuses.
+    Majority,
+}
+
+/// The entry may be committed although this could not be confirmed; it is
+/// then in force wherever it is applied. The caller must not take this as
+/// success.
+fn unconfirmed(op: &str, why: &str, reach: Reach) -> Status {
+    let (what, retry) = match reach {
+        Reach::EveryVoter => (
+            "not confirmed on every node",
+            "Retry: the command is idempotent",
+        ),
+        Reach::Majority if op == "RequestAccess" => (
+            "not confirmed",
+            "Ask again; the tenant may then see two requests",
+        ),
+        Reach::Majority => ("not confirmed", "Give the same answer again"),
+    };
+    Status::unavailable(format!(
+        "{op}: {what} ({why}); it may already be in force where applied. {retry}"
+    ))
 }
 
 #[tonic::async_trait]
-impl RetentionHoldRegistry for ControlRaftHoldRegistry {
+impl AccessRequestRegistry for ControlRaftRegistry {
+    async fn record(&self, request: AccessRequest) -> Result<(), Status> {
+        self.submit(
+            "RequestAccess",
+            ControlCommand::RecordAccessRequest { request },
+            Reach::Majority,
+        )
+        .await
+    }
+
+    async fn answer(&self, request_id: &str, approve: bool) -> Result<(), Status> {
+        self.submit(
+            if approve {
+                "ApproveAccess"
+            } else {
+                "DenyAccess"
+            },
+            ControlCommand::AnswerAccessRequest {
+                request_id: request_id.to_owned(),
+                approve,
+                at_ms: wall_clock_ms(),
+            },
+            Reach::Majority,
+        )
+        .await
+    }
+
+    async fn get(&self, request_id: &str) -> Option<AccessRequest> {
+        self.store.access_request(request_id).await
+    }
+}
+
+#[tonic::async_trait]
+impl RetentionHoldRegistry for ControlRaftRegistry {
     async fn set_hold(&self, hold: DurableHold) -> Result<(), Status> {
         let scope = match hold.scope {
             DurableHoldScope::Org(o) => RetentionHoldScope::Org(o),
@@ -124,11 +184,12 @@ impl RetentionHoldRegistry for ControlRaftHoldRegistry {
                 hold_id: hold.hold_id,
                 record: RetentionHoldRecord {
                     scope,
-                    at_ms: now_ms(),
+                    at_ms: wall_clock_ms(),
                     ttl_seconds: hold.ttl_seconds,
                     reason: hold.reason,
                 },
             },
+            Reach::EveryVoter,
         )
         .await
     }
@@ -139,6 +200,7 @@ impl RetentionHoldRegistry for ControlRaftHoldRegistry {
             ControlCommand::ReleaseRetentionHold {
                 hold_id: hold_id.to_owned(),
             },
+            Reach::EveryVoter,
         )
         .await
     }

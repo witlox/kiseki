@@ -1975,6 +1975,9 @@ impl StorageAdminService for StorageAdminGrpc {
                     "SubmitControlCommand: this node is not the control-plane leader",
                 ));
             }
+            let cmd = cmd
+                .stamped_by_leader(kiseki_control::iam::wall_clock_ms())
+                .map_err(|e| Status::failed_precondition(format!("SubmitControlCommand: {e}")))?;
             let submitted = if req.get_ref().wait_for_voters {
                 ctrl.submit_and_wait_for_voters(cmd, CONTROL_VOTER_WAIT)
                     .await
@@ -2507,8 +2510,13 @@ const fn forwardable(cmd: &crate::cluster_control::ControlCommand, merge_wired: 
     use crate::cluster_control::ControlCommand as C;
     match cmd {
         // `SplitShard` on a source leader that does not lead the control
-        // plane; retention holds placed through a follower.
-        C::RecordSplit { .. } | C::SetRetentionHold { .. } | C::ReleaseRetentionHold { .. } => true,
+        // plane; retention holds, access requests and their answers taken
+        // by a follower.
+        C::RecordSplit { .. }
+        | C::SetRetentionHold { .. }
+        | C::ReleaseRetentionHold { .. }
+        | C::RecordAccessRequest { .. }
+        | C::AnswerAccessRequest { .. } => true,
         // `MergeShards` forwards it once merge's copy and retire are wired.
         C::RecordMerge { .. } => merge_wired,
         // Proposed locally by the node that decides them, or (placement
@@ -2555,15 +2563,17 @@ const fn forward_error_is_transient(code: tonic::Code) -> bool {
 /// A deterministic refusal from control-plane apply, as
 /// `FAILED_PRECONDITION` (D41 architect verdict). Every other response
 /// passes.
-fn refused_by_control_plane(
+pub(crate) fn refused_by_control_plane(
     op: &str,
     response: &crate::cluster_control::ControlResponse,
 ) -> Result<(), Status> {
     use crate::cluster_control::ControlResponse as R;
     match response {
-        R::SplitRejected { reason } | R::PolicyRejected { reason } => Err(
-            Status::failed_precondition(format!("{op}: refused by the control plane: {reason}")),
-        ),
+        R::SplitRejected { reason }
+        | R::PolicyRejected { reason }
+        | R::AccessRejected { reason } => Err(Status::failed_precondition(format!(
+            "{op}: refused by the control plane: {reason}"
+        ))),
         _ => Ok(()),
     }
 }
@@ -6056,6 +6066,30 @@ mod tests {
                 true,
             ),
             (
+                C::RecordAccessRequest {
+                    request: kiseki_control::iam::AccessRequest::new(
+                        "r",
+                        "CN=alice",
+                        "t",
+                        kiseki_control::iam::AccessScope::Tenant,
+                        "",
+                        kiseki_control::iam::AccessLevel::ReadOnly,
+                        1,
+                    ),
+                },
+                true,
+                true,
+            ),
+            (
+                C::AnswerAccessRequest {
+                    request_id: "r".into(),
+                    approve: true,
+                    at_ms: 0,
+                },
+                true,
+                true,
+            ),
+            (
                 C::SetClusterProfile {
                     profile: "dev".into(),
                 },
@@ -6063,7 +6097,36 @@ mod tests {
                 false,
             ),
         ];
-        assert_eq!(table.len(), 12, "one row per ControlCommand variant");
+        assert_eq!(table.len(), 14, "one row per ControlCommand variant");
+        // The Raft log is postcard: a variant is its position, so a moved one
+        // misreads every entry written before.
+        let mut positions: Vec<(u8, String)> = table
+            .iter()
+            .map(|(cmd, ..)| {
+                let name = format!("{cmd:?}");
+                let name = name.split([' ', '{']).next().unwrap_or_default();
+                (postcard::to_stdvec(cmd).unwrap()[0], name.to_owned())
+            })
+            .collect();
+        positions.sort();
+        let want = [
+            "CreateNamespace",
+            "RecordSplit",
+            "RecordMerge",
+            "RetireShard",
+            "UpsertNodeInventory",
+            "SetPlacementPolicy",
+            "SetWorkloadParams",
+            "SetNodeEvicted",
+            "SetNodeDraining",
+            "SetRetentionHold",
+            "ReleaseRetentionHold",
+            "SetClusterProfile",
+            "RecordAccessRequest",
+            "AnswerAccessRequest",
+        ];
+        let want: Vec<(u8, String)> = (0u8..).zip(want.map(str::to_owned)).collect();
+        assert_eq!(positions, want);
         for (cmd, unwired, wired) in &table {
             assert_eq!(forwardable(cmd, false), *unwired, "{cmd} (merge unwired)");
             assert_eq!(forwardable(cmd, true), *wired, "{cmd} (merge wired)");

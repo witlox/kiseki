@@ -106,7 +106,7 @@ variables.
 ```bash
 kiseki-client --version
 kiseki-client whoami                       # scrapes /admin/whoami, falls back to /cluster/info
-kiseki-client namespaces list              # scrapes /admin/tenants/namespaces
+kiseki-client namespaces list --access-request ID   # /admin/tenants/namespaces, with the tenant's approval
 kiseki-client quota                        # scrapes /metrics (gateway-counter usage proxy)
 kiseki-client topology                     # scrapes /admin/topology/shards
 ```

@@ -146,6 +146,9 @@ pub struct ControlSnapshot {
     /// ADR-051 rev 2 / D28e: active retention holds by id.
     #[serde(default)]
     pub retention_holds: std::collections::BTreeMap<String, super::commands::RetentionHoldRecord>,
+    /// I-T4: cluster admins' access requests and the tenants' answers.
+    #[serde(default)]
+    pub access_requests: kiseki_control::iam::AccessRequests,
     /// The cluster's deployment profile, once recorded (per cluster,
     /// owner decision 2026-12-19). `None` in snapshots from before it.
     #[serde(default)]
@@ -220,6 +223,7 @@ pub(crate) struct StateMachineInner {
     pub(crate) evicted_nodes: std::collections::BTreeSet<NodeId>,
     pub(crate) retention_holds:
         std::collections::BTreeMap<String, super::commands::RetentionHoldRecord>,
+    pub(crate) access_requests: kiseki_control::iam::AccessRequests,
     pub(crate) cluster_profile: Option<String>,
     pub(crate) unmapped_shards: std::collections::BTreeMap<uuid::Uuid, ShardSnapshot>,
     /// Whether apply splits namespace-mapped shards. `false` until the
@@ -239,6 +243,7 @@ impl StateMachineInner {
             draining_nodes: std::collections::BTreeSet::new(),
             evicted_nodes: std::collections::BTreeSet::new(),
             retention_holds: std::collections::BTreeMap::new(),
+            access_requests: kiseki_control::iam::AccessRequests::default(),
             cluster_profile: None,
             unmapped_shards: std::collections::BTreeMap::new(),
             mapped_splits: MAPPED_SPLITS_WIRED,
@@ -589,6 +594,24 @@ impl StateMachineInner {
                 self.retention_holds.remove(hold_id);
                 ControlResponse::Applied
             }
+            ControlCommand::RecordAccessRequest { request } => {
+                match self.access_requests.record(request.clone()) {
+                    Ok(()) => ControlResponse::Applied,
+                    Err(e) => ControlResponse::AccessRejected {
+                        reason: e.to_string(),
+                    },
+                }
+            }
+            ControlCommand::AnswerAccessRequest {
+                request_id,
+                approve,
+                at_ms,
+            } => match self.access_requests.answer(request_id, *approve, *at_ms) {
+                Ok(()) => ControlResponse::Applied,
+                Err(e) => ControlResponse::AccessRejected {
+                    reason: e.to_string(),
+                },
+            },
             ControlCommand::SetClusterProfile { profile } => {
                 // The first record stands; a later one changes nothing.
                 if self.cluster_profile.is_none() {
@@ -748,6 +771,19 @@ impl ControlStateMachine {
             .cloned()
     }
 
+    /// I-T4: one access request, as this replica has applied it.
+    pub async fn access_request(
+        &self,
+        request_id: &str,
+    ) -> Option<kiseki_control::iam::AccessRequest> {
+        self.inner
+            .lock()
+            .await
+            .access_requests
+            .get(request_id)
+            .cloned()
+    }
+
     /// ADR-051 rev 2 / D28e: the active retention holds.
     #[cfg(test)]
     pub async fn retention_holds(
@@ -840,6 +876,8 @@ impl ControlStateMachine {
             | ControlCommand::SetNodeEvicted { .. }
             | ControlCommand::SetRetentionHold { .. }
             | ControlCommand::ReleaseRetentionHold { .. }
+            | ControlCommand::RecordAccessRequest { .. }
+            | ControlCommand::AnswerAccessRequest { .. }
             | ControlCommand::SetClusterProfile { .. } => {}
         }
     }
@@ -870,6 +908,7 @@ impl ControlStateMachine {
             draining_nodes: inner.draining_nodes.clone(),
             evicted_nodes: inner.evicted_nodes.clone(),
             retention_holds: inner.retention_holds.clone(),
+            access_requests: inner.access_requests.clone(),
             cluster_profile: inner.cluster_profile.clone(),
             unmapped_shards: inner.unmapped_shards.clone(),
         }
@@ -913,6 +952,7 @@ impl RaftSnapshotBuilder<C> for ControlStateMachine {
             draining_nodes: inner.draining_nodes.clone(),
             evicted_nodes: inner.evicted_nodes.clone(),
             retention_holds: inner.retention_holds.clone(),
+            access_requests: inner.access_requests.clone(),
             cluster_profile: inner.cluster_profile.clone(),
             unmapped_shards: inner.unmapped_shards.clone(),
         };
@@ -1116,6 +1156,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
         inner.draining_nodes = snap.draining_nodes;
         inner.evicted_nodes = snap.evicted_nodes;
         inner.retention_holds = snap.retention_holds;
+        inner.access_requests = snap.access_requests;
         inner.cluster_profile = snap.cluster_profile;
         inner.unmapped_shards = snap.unmapped_shards;
         if let Some(fence) = self.reclaim_fence.as_ref() {
@@ -1140,6 +1181,7 @@ impl RaftStateMachine<C> for ControlStateMachine {
             draining_nodes: inner.draining_nodes.clone(),
             evicted_nodes: inner.evicted_nodes.clone(),
             retention_holds: inner.retention_holds.clone(),
+            access_requests: inner.access_requests.clone(),
             cluster_profile: inner.cluster_profile.clone(),
             unmapped_shards: inner.unmapped_shards.clone(),
         };
@@ -1285,6 +1327,65 @@ mod tests {
         );
     }
 
+    /// I-T4: an approval is replicated state. It survives a snapshot, its
+    /// window runs from the time the command carries, and a second answer
+    /// is refused in the response.
+    #[tokio::test]
+    async fn an_access_approval_is_replicated_state() {
+        use kiseki_control::iam::{AccessLevel, AccessRequest, AccessScope};
+        let request = AccessRequest::new(
+            "r1",
+            "CN=alice",
+            "t1",
+            AccessScope::Tenant,
+            "",
+            AccessLevel::ReadOnly,
+            1,
+        );
+        let at = request.requested_at_ms;
+        let answer = |approve| ControlCommand::AnswerAccessRequest {
+            request_id: "r1".into(),
+            approve,
+            at_ms: at,
+        };
+        let mut inner = StateMachineInner::new();
+        assert!(matches!(
+            inner.apply_command(&answer(true)),
+            ControlResponse::AccessRejected { .. }
+        ));
+        inner.apply_command(&ControlCommand::RecordAccessRequest { request });
+        assert_eq!(inner.apply_command(&answer(true)), ControlResponse::Applied);
+        assert!(matches!(
+            inner.apply_command(&answer(false)),
+            ControlResponse::AccessRejected { .. }
+        ));
+
+        let snap = ControlSnapshot {
+            access_requests: inner.access_requests,
+            ..ControlSnapshot::default()
+        };
+        let meta = SnapshotMetaOf::<C> {
+            last_log_id: None,
+            last_membership: StoredMembershipOf::<C>::default(),
+            snapshot_id: "snap-access".to_owned(),
+        };
+        let mut sm = ControlStateMachine::new();
+        sm.install_snapshot(&meta, Cursor::new(serde_json::to_vec(&snap).unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(sm.snapshot().await.access_requests, snap.access_requests);
+        let got = sm.access_request("r1").await.expect("kept");
+        assert!(got.can_access_at("t1", at + 3_599_000));
+        assert!(!got.can_access_at("t1", at + 3_600_000), "window closed");
+        assert!(!got.can_access_at("t2", at));
+
+        // A snapshot from before access requests existed decodes with none.
+        sm.install_snapshot(&meta, Cursor::new(br#"{"namespaces":{}}"#.to_vec()))
+            .await
+            .unwrap();
+        assert!(sm.access_request("r1").await.is_none());
+    }
+
     #[tokio::test]
     async fn install_snapshot_fires_namespace_applied_for_each_namespace() {
         #[derive(Default)]
@@ -1338,6 +1439,7 @@ mod tests {
             draining_nodes: std::collections::BTreeSet::new(),
             evicted_nodes: std::collections::BTreeSet::new(),
             retention_holds: std::collections::BTreeMap::new(),
+            access_requests: kiseki_control::iam::AccessRequests::default(),
             cluster_profile: None,
             unmapped_shards: std::collections::BTreeMap::new(),
         };
@@ -1558,6 +1660,7 @@ mod tests {
             draining_nodes: std::collections::BTreeSet::new(),
             evicted_nodes: std::collections::BTreeSet::new(),
             retention_holds: std::collections::BTreeMap::new(),
+            access_requests: kiseki_control::iam::AccessRequests::default(),
             cluster_profile: None,
             unmapped_shards: std::collections::BTreeMap::new(),
         };
@@ -1809,6 +1912,7 @@ mod tests {
             draining_nodes: std::collections::BTreeSet::new(),
             evicted_nodes: std::collections::BTreeSet::new(),
             retention_holds: std::collections::BTreeMap::new(),
+            access_requests: kiseki_control::iam::AccessRequests::default(),
             cluster_profile: None,
             unmapped_shards: std::collections::BTreeMap::new(),
         };
@@ -2107,6 +2211,16 @@ mod split_rule_tests {
         {
             let mut inner = leader.inner.lock().await;
             assert!(inner.apply_outcome(&split("", 1, 20, root_mid)).1);
+            let request = kiseki_control::iam::AccessRequest::new(
+                "r1",
+                "CN=alice",
+                "t1",
+                kiseki_control::iam::AccessScope::Tenant,
+                "",
+                kiseki_control::iam::AccessLevel::ReadOnly,
+                1,
+            );
+            inner.access_requests.record(request).unwrap();
             inner.last_applied_log = Some({
                 use openraft::vote::RaftLeaderId;
                 LogIdOf::<C>::new(
@@ -2129,6 +2243,7 @@ mod split_rule_tests {
                 .unwrap();
             let mut inner = follower.inner.lock().await;
             assert_eq!(inner.unmapped_shards.len(), 2);
+            assert!(inner.access_requests.get("r1").is_some(), "I-T4");
             assert!(
                 inner.apply_outcome(&child).1,
                 "the follower accepts the child split"
