@@ -14242,3 +14242,42 @@ Findings, checked against the code:
 - the `@lemma:I-CS2` scenario passes;
 - `make` is below.
 - `make` rc=0 after the fixes (2026-12-22).
+
+**Tier 2 red after #513 (2026-12-22): a scenario contradicted I-CS2.**
+Push run 50952809465 on `99c12375` failed 16 of 418 scenarios.
+- One was real: "6-node EC read fails when 3 fragments are unrecoverable"
+  (`chunk-storage.feature`). Killing 3 of 6 nodes also takes the metadata
+  Raft groups below quorum. node-1's store can then not be confirmed
+  within the bound, so the object read floor answers 503 before the
+  chunk layer is reached. That 503 is I-CS2's honest answer
+  (`.unavailable`), so the **scenario** was the wrong layer, not the code.
+- The other 15 were a cascade: the failed scenario left a node down, and
+  the next "Given a 6-node kiseki cluster" steps could not scrape it.
+- **Fix:** before the kill, node-1 lists the bucket. A listing reads names
+  only, so it confirms node-1's store without caching a chunk. The GET
+  after the kill, inside the bound, then fails on fragments. A GET or a
+  HEAD as the primer was tried first; both cache the chunk, and the later
+  read succeeded.
+- **Checks:** the scenario passes alone. The full suite locally gave 416
+  of 418. The two failures were the known throughput p99 flake
+  (`multi-node-raft.feature:273`) and the 7-node drain cluster missing
+  its 60 s health deadline under load. Both pass when re-run alone.
+
+**I-CS2 → ENFORCED attempt (parked, branch `parity/i-cs2-enforced`,
+unpushed).** It closes review #1: the read now confirms the control plane
+(a ReadIndex on the control group, then local apply), and for a
+namespace still unknown, the bootstrap shard, before answering absent.
+The unit test and two mutants are killed, and `make` passed. The
+re-review (2026-12-22) kept ENFORCED withheld on:
+- **N1:** writes fall back to `ns.shard_id` when the shard map has no
+  entry, but reads confirm only the mapped shards. Fix: add `ns.shard_id`
+  to the read set.
+- **N2 (inferred, not run):** on 4 or more nodes, a node that is not a
+  member of a shard has no leader for it, so every object read there
+  answers 503 once its confirmation goes stale. This would also apply to
+  #513. A 4+-node check comes next.
+- **#4** (split lag) is not closed by the control confirmation:
+  `RecordSplit` does not update the gateway map. It is inert while
+  `storage_admin.rs` refuses splits of namespace-mapped shards.
+- **Gate gap:** `run-mutant.sh` runs only `<ID>.patch`, so the variant
+  patches are evidence by hand, not gated.
