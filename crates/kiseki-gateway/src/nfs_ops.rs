@@ -793,7 +793,7 @@ impl<G: GatewayOps> NfsContext<G> {
     ///
     /// `name` (#127): when `Some`, the POSIX name rides the Create
     /// delta so it replicates to every node's name index (hydrator
-    /// name_inserts) — the same path S3 PUT binds a key through. Pass
+    /// name_ops) — the same path S3 PUT binds a key through. Pass
     /// `None` for an unnamed/by-handle write.
     pub async fn write_with_optional_id(
         &self,

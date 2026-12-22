@@ -15341,3 +15341,96 @@ Pruning was sound; D5 was not.
 - **Closed:** "POSIX floor hardening", owed from I-V3 above.
 - **Owed:** NFSv3 RENAME judges existence on the node-local index, and
   CREATE never checks it. A shard base does not carry namespaces.
+
+#### I-L2 stays WIRED; an acked write the leader missed now reaches the log (2026-12-22)
+
+Item 6 of the combined order, reopened.
+
+- **Kernel built and withdrawn.** `intent_removable(applied, incorporated_at)`
+  at the self-prune. The adversary review showed it decides nothing: the
+  window push follows the delta append under one lock, so a seq in the window
+  is already in the log, and Raft's applied index is the same event read
+  later. The bridge closed without the comparison. The 2026-12-21 deferral
+  suggested this route; it does not work either.
+- **What would earn ENFORCED:** a proof that every recorded seq was appended,
+  over the apply's own decision (append, duplicate, ancient), and `hstep`
+  ("nothing else removes an intent") true of the shipped code.
+- **Bug found by the review, reproduced:** an ack needs `min_acks` replicas,
+  not the leader. When the leader's hop fails, the rescue fan fills the
+  quorum from the followers. The leader drains only its own store, so the
+  write waited for an election or a POSIX read. On an S3-only shard it stayed
+  unreadable, and once older than the dedup window (60 s or 100,000 entries)
+  recovery dropped it as ancient. ADR-047's Finding D foresaw it. It
+  preferred a fan that requires the leader, with a steady-state pull as the
+  alternative. The shipped fan only tries the leader first. Requiring it
+  loses to a stale leader id (I-V3 review, C1), so this is the pull.
+- **Fix:** the leader repeats the recovery gather every 5 s
+  (`KISEKI_INTENT_PULL_INTERVAL_MS`), as its own task so that a hung voter
+  does not hold up the drain. The gather now asks voters concurrently, each
+  under a 10 s bound (owed since I-V3: it was serial and unbounded). Ancient
+  drops warn once per round, not once per intent.
+- **Architect default (owner may reverse):** the 5 s interval. Such a write
+  stays unreadable for about that long, plus up to 10 s when a voter hangs
+  and plus the drain's own delay under load.
+- **Adversary review of the fix: merge after fixes.** Fixed here:
+  - The interval counted supervisor ticks. Under load a tick can take
+    seconds, so the pull could have come later than the 60 s window. It is
+    now a duration.
+  - **A second bug, reproduced, older than the pull:** the durable
+    composition store checked every bind in a hydration batch against the
+    state *before* the batch. An older write later in the same batch took
+    the name from a newer acknowledged one, on that node only. The memory
+    backend was right, and its test was the only one. A comment claimed the
+    next tick would repair it; nothing re-applies a batch. Landing older
+    writes late is the pull's normal work, so this had to be fixed with it.
+    Reproduced by a single-order test on both backends, red first; mutant
+    `I-L2-older-write-wins-in-batch`.
+  - The pull test now fails if leadership moved, and checks which write
+    landed.
+  - The I-V3 scenario "A POSIX read sees a write acknowledged without the
+    leader" runs on a cluster with the pull switched off. Otherwise the pull
+    could do the barrier's work and hide its mutant.
+  - A failed gather is logged; a restore skips what the leader already holds.
+- **Re-check of the fixes: merge after fixes.** Fixed here:
+  - **A third bug, reproduced, also older than the pull:** a key deleted and
+    written again lost its name on any node that hydrated both deltas in one
+    batch, because every bind was applied before every unbind. The node
+    answered "not found" for an acknowledged object until the key was
+    written again. The batch now carries one list of name changes in log
+    order (`NameOp`), and an unbind names the composition, not the key.
+    Tests: `a_key_deleted_and_rewritten_in_one_poll_keeps_the_new_object`
+    (red first), and
+    `a_hydration_batch_changes_names_as_its_deltas_would_one_by_one`, which
+    runs every sequence of four changes over two objects and two names on
+    both backends. It replaces the single-order test named above. The
+    reviewer's suggested fix (skip the unbind, and any bind of a deleted
+    object) was not used: it can leave an older version bound.
+  - The pull restores from whichever voters answered
+    (`ShardCommitter::restore_available`). It had used the recovery
+    threshold, so with 5 voters and 2 down it did nothing.
+  - Third review (the name order and the pull's restore only): merge. It
+    added two older problems to the escalation: the "ancient" test can also
+    let an applied write through, and a base install leaves stale names in
+    the overlay.
+  - Mutants, all killed: `I-L2-leader-never-pulls`,
+    `I-L2-pull-needs-threshold`, `I-L2-older-write-wins-in-batch`,
+    `I-L2-unbinds-applied-last`. `I-V1-namespace-not-recorded` regenerated.
+- **Escalated, not fixed** (all older than the pull):
+  `specs/escalations/2026-12-22-late-and-stale-intents-vs-deletes-and-failed-writes.md`.
+  A delete can be undone by an earlier write that lands after it; a
+  returning leader re-applies its own old intents; a failed write can appear
+  without its data; and the "ancient" test is a guess, which can also block
+  POSIX reads on a shard.
+- **Owed:**
+  - an intent older than the whole window is still dropped, with an alarm:
+    above 20,000 writes/s per shard the 100,000-entry window is shorter than
+    the interval, and a leader whose pulls fail for 60 s while it keeps
+    applying writes has the same gap;
+  - an election or barrier round waits for its slowest voter, up to 10 s,
+    although the threshold may be met sooner; a very large backlog on a slow
+    link could miss that bound every time;
+  - the pull's cost under load is unmeasured: each one carries every voter's
+    whole backlog;
+  - a voter that lost its disk does not get its pending intents back until
+    they are in the log.
+- **Gate:** unchanged by this item.

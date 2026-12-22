@@ -650,11 +650,11 @@ impl RaftShardStore {
     /// — the caller MUST NOT ack (an acked write is guaranteed on `≥ min_acks`
     /// replicas, I-L2/I-CS1).
     ///
-    /// # Fan-includes-leader (MF-3 — closes the no-election orphan)
-    /// The fan target set MUST include the **current shard leader**, because the
-    /// leader is the sole incorporator (`LeaderSink`) draining its own store: an
-    /// acked intent that never reaches the leader would be incorporated by no
-    /// one until an unrelated election (R4 violation). So:
+    /// # The fan tries the leader first (MF-3)
+    /// The leader is the sole incorporator (`LeaderSink`) and drains its own
+    /// store. Its ack is preferred, not required: when its hop fails, the other
+    /// voters can fill the quorum, and the leader's periodic pull (I-L2)
+    /// fetches the intent. So:
     /// - if THIS node is the leader, the local put already covers it — fan the
     ///   rest to reach `min_acks`;
     /// - else, fan the leader FIRST (awaiting its ack), then fan the remaining
@@ -1738,6 +1738,23 @@ const WATERMARK_GATHER_PEER_TIMEOUT: Duration = Duration::from_secs(3);
 /// without debug logging.
 const WATERMARK_SKIP_WARN_INTERVAL: Duration = Duration::from_secs(60);
 
+/// I-L2 (ADR-047 Finding D) — default time between the leader's intent
+/// pulls. Well inside the 60 s dedup window, past which recovery takes a
+/// gathered intent for ancient and drops it.
+const INTENT_PULL_DEFAULT_INTERVAL_MS: u64 = 5_000;
+
+/// `KISEKI_INTENT_PULL_INTERVAL_MS`, else the default. A duration, not a
+/// tick count: under load one supervisor tick can take seconds, and a
+/// counted interval would outgrow the dedup window.
+fn intent_pull_interval() -> Duration {
+    Duration::from_millis(
+        std::env::var("KISEKI_INTENT_PULL_INTERVAL_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(INTENT_PULL_DEFAULT_INTERVAL_MS),
+    )
+}
+
 /// Prometheus counter for skipped watermark-advance rounds (P3
 /// observability). `OnceLock` so multi-shard processes register the
 /// metric once — same idiom as `state_machine.rs`.
@@ -2135,6 +2152,68 @@ fn add_sealed_views(
     }
 }
 
+/// What a [`PeerIntentGatherer`] answers.
+type PeerViews = Result<Vec<(NodeId, Vec<WriteIntent>)>, crate::intent::IntentError>;
+
+/// The views a recovery round restores from, and whether an intent was
+/// dropped as ancient.
+///
+/// PART 8 §6 — recovery dedup. Drops a gathered intent whose seq is in the
+/// SM's recent set (already incorporated on this node), or that predates
+/// every entry of that set once the window has evicted. Reads the set after
+/// the gather, so it reflects the applied log.
+async fn recovery_views(
+    shard_id: ShardId,
+    mut peers: Vec<(NodeId, Vec<WriteIntent>)>,
+    read_recovery: &ReadRecovery,
+    store: &OpenRaftLogStore,
+) -> (Vec<(NodeId, Vec<WriteIntent>)>, bool) {
+    // I-V3 (adversary F2): a voter sealed for removal counts with the view
+    // it gave at its seal.
+    add_sealed_views(
+        &mut peers,
+        &read_recovery
+            .sealed_views
+            .lock()
+            .lock_or_die("raft_shard_store.sealed_views"),
+        &store.voter_ids(),
+    );
+    let recent = store.recent_incorporated_snapshot().await;
+    let cutoff = store.ancient_cutoff_log_index().await;
+    // A gathered intent carries no log index to compare with the cutoff, so
+    // "ancient" is a heuristic for Finding Q's partition-recovery case: the
+    // window has evicted, and the seq predates all of it.
+    let oldest_recent = (cutoff > 0)
+        .then(|| recent.iter().map(|h| h.physical_ms).min())
+        .flatten();
+    // An intent it drops may be an acked write never incorporated (an orphan
+    // older than the window), hence the alarm and the returned flag.
+    let mut ancient = std::collections::BTreeSet::new();
+    for (_, set) in &mut peers {
+        set.retain(|intent| {
+            let seq = intent.perspective_seq.0;
+            if recent.contains(&seq) {
+                return false;
+            }
+            if oldest_recent.is_some_and(|min| seq.physical_ms < min.saturating_sub(1)) {
+                ancient.insert(intent.perspective_seq);
+                return false;
+            }
+            true
+        });
+    }
+    if let Some(oldest) = ancient.first() {
+        tracing::warn!(
+            shard_id = %shard_id.0,
+            dropped = ancient.len(),
+            ?oldest,
+            cutoff,
+            "LeaderSink: recovery dropped ancient intents (Finding Q alarm)",
+        );
+    }
+    (peers, !ancient.is_empty())
+}
+
 /// I-V3: the per-shard [`ReadRecovery`] map (durable shards only).
 type SharedReadRecovery = Arc<Mutex<HashMap<ShardId, Arc<ReadRecovery>>>>;
 
@@ -2235,7 +2314,11 @@ async fn gather_voter_hydrator_positions(
 ///    legacy serial `drain_local()`. Submission is batch-aware (GH #253):
 ///    with a round already in flight, sub-`KISEKI_COMMITTER_MIN_PIPELINE_BATCH`
 ///    leftovers hold and accumulate instead of flooding sub-batch rounds.
-/// 5. **Watermark-advance round (leader only, every
+/// 5. **Intent pull (leader only, every `KISEKI_INTENT_PULL_INTERVAL_MS`):**
+///    the election-recovery gather again, in steady state (I-L2, ADR-047
+///    Finding D). An ack needs `min_acks` replicas, not the leader; without
+///    this, a write the leader missed waits for the next election.
+/// 6. **Watermark-advance round (leader only, every
 ///    `watermark.every_ticks` ticks — P3 / I-L4):** gather every
 ///    voter's node-local `hydrator` position and propose `min` as ONE
 ///    replicated `AdvanceWatermark`; see
@@ -2259,7 +2342,7 @@ async fn run_supervisor_loop<S, G, A>(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) where
     S: crate::intent_committer::IncorporationSink,
-    G: PeerIntentGatherer,
+    G: PeerIntentGatherer + 'static,
     A: crate::committer_pipeline::PipelinedIntentAppender,
 {
     if *shutdown.borrow() {
@@ -2275,6 +2358,11 @@ async fn run_supervisor_loop<S, G, A>(
     // flight per shard, so an unreachable member's gather timeout does not
     // hold up this loop's committer drain.
     let mut watermark_round: Option<tokio::task::JoinHandle<Option<std::time::Instant>>> = None;
+    // I-L2: the pull's gather, off this loop for the same reason.
+    let gatherer = Arc::new(gatherer);
+    let pull_interval = intent_pull_interval();
+    let mut last_pull = std::time::Instant::now();
+    let mut pull: Option<tokio::task::JoinHandle<PeerViews>> = None;
 
     loop {
         tick = tick.wrapping_add(1);
@@ -2332,6 +2420,10 @@ async fn run_supervisor_loop<S, G, A>(
             if let Some(p) = pipelined.as_mut() {
                 p.clear_in_flight();
             }
+            // Its successor recovers from its own gather.
+            if let Some(p) = pull.take() {
+                p.abort();
+            }
         }
         was_leader = is_leader;
 
@@ -2350,77 +2442,10 @@ async fn run_supervisor_loop<S, G, A>(
                     .load(std::sync::atomic::Ordering::Acquire);
             if !recovered_this_term || barrier_waiting {
                 match gatherer.gather_pending().await {
-                    Ok(mut peers) => {
-                        // I-V3 (adversary F2): a voter sealed for removal
-                        // counts with the view it gave at its seal.
-                        add_sealed_views(
-                            &mut peers,
-                            &read_recovery
-                                .sealed_views
-                                .lock()
-                                .lock_or_die("raft_shard_store.sealed_views"),
-                            &leadership_store.voter_ids(),
-                        );
-                        // PART 8 §6 — recovery dedup. Drop any re-gathered
-                        // intent whose seq is in the SM's recent set (already
-                        // incorporated on this node) or whose source's
-                        // sentinel falls below the ancient cutoff. Re-read
-                        // the snapshot AFTER any wait so it reflects the
-                        // applied log.
-                        let recent_snap = leadership_store.recent_incorporated_snapshot().await;
-                        let cutoff = leadership_store.ancient_cutoff_log_index().await;
-                        // I-V3: an intent the ancient heuristic drops may be
-                        // an acked write never incorporated (an orphan older
-                        // than the dedup window). A round that dropped one
-                        // does not serve read barriers: they answer DELAY
-                        // rather than miss it.
-                        let mut dropped_ancient = false;
-                        let filtered: Vec<(NodeId, Vec<WriteIntent>)> = peers
-                            .into_iter()
-                            .map(|(node, set)| {
-                                let kept: Vec<WriteIntent> = set
-                                    .into_iter()
-                                    .filter(|intent| {
-                                        let seq = intent.perspective_seq.0;
-                                        // Already applied here -> drop.
-                                        if recent_snap.contains(&seq) {
-                                            return false;
-                                        }
-                                        // The recovery filter for "ancient"
-                                        // is operationally suspicious. Without
-                                        // a log-index attached to the recovered
-                                        // intent we can't compare against
-                                        // cutoff directly, but a non-zero
-                                        // cutoff with an empty recent set is
-                                        // already odd; we surface that as an
-                                        // alarm + drop only when the cutoff
-                                        // is non-zero AND this seq pre-dates
-                                        // every recent-set entry's physical_ms
-                                        // — a heuristic for Finding Q's
-                                        // partition-recovery case.
-                                        if cutoff > 0 {
-                                            if let Some(min_recent) = recent_snap
-                                                .iter()
-                                                .min_by_key(|h| h.physical_ms)
-                                            {
-                                                if seq.physical_ms < min_recent.physical_ms.saturating_sub(1) {
-                                                    tracing::warn!(
-                                                        shard_id = %shard_id.0,
-                                                        seq = ?seq,
-                                                        cutoff,
-                                                        "LeaderSink: recovery dropped ancient intent (Finding Q alarm)",
-                                                    );
-                                                    dropped_ancient = true;
-                                                    return false;
-                                                }
-                                            }
-                                        }
-                                        true
-                                    })
-                                    .collect();
-                                (node, kept)
-                            })
-                            .collect();
+                    Ok(peers) => {
+                        let (filtered, dropped_ancient) =
+                            recovery_views(shard_id, peers, &read_recovery, &leadership_store)
+                                .await;
                         match committer.recover(&filtered) {
                             Ok(restored) => {
                                 recovered_this_term = true;
@@ -2454,6 +2479,45 @@ async fn run_supervisor_loop<S, G, A>(
                     Err(e) => {
                         tracing::warn!(shard_id = %shard_id.0, error = %e, "LeaderSink: recovery peer gather failed — retrying");
                     }
+                }
+            }
+
+            // (2c) I-L2: the steady-state pull. It restores what a voter
+            // holds and the leader missed; the drain below incorporates it.
+            if recovered_this_term {
+                let landed = match pull.take_if(|p| p.is_finished()) {
+                    Some(done) => match done.await {
+                        Ok(Ok(peers)) => Some(peers),
+                        Ok(Err(e)) => {
+                            tracing::warn!(shard_id = %shard_id.0, error = %e, "LeaderSink: intent pull failed; retrying");
+                            None
+                        }
+                        Err(e) => {
+                            tracing::warn!(shard_id = %shard_id.0, error = %e, "LeaderSink: intent pull task died; retrying");
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                if let Some(peers) = landed {
+                    let (views, _) =
+                        recovery_views(shard_id, peers, &read_recovery, &leadership_store).await;
+                    match committer.restore_available(&views) {
+                        Ok(0) => {}
+                        Ok(restored) => tracing::info!(
+                            shard_id = %shard_id.0,
+                            restored,
+                            "LeaderSink: pulled intents this leader did not hold",
+                        ),
+                        Err(e) => {
+                            tracing::warn!(shard_id = %shard_id.0, error = %e, "LeaderSink: intent pull could not restore; retrying");
+                        }
+                    }
+                }
+                if pull.is_none() && last_pull.elapsed() >= pull_interval {
+                    last_pull = std::time::Instant::now();
+                    let gatherer = Arc::clone(&gatherer);
+                    pull = Some(tokio::spawn(async move { gatherer.gather_pending().await }));
                 }
             }
 

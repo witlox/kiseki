@@ -34,6 +34,7 @@ lists them all.
 | `KISEKI_DS_ADDR` | `SocketAddr` | `0.0.0.0:2052` | pNFS data-server listener address |
 | `KISEKI_PNFS_ENABLED` | `bool` | `true` | pNFS layouts on/off |
 | `KISEKI_MIN_ACKS` | `usize` | `2` | Durable intent copies (local included) before an S3/native write is acked (ADR-047). A floor, not the quorum: the ack also needs a strict majority of the shard's voters (I-CS1), so a value below a majority raises to it. On a 5-voter shard the default acks at 3. |
+| `KISEKI_INTENT_PULL_INTERVAL_MS` | `u64` | `5000` | How often a shard leader fetches acknowledged writes it did not receive itself from the other voters. An ack does not need the leader, so such a write stays unreadable for about this long, plus up to 10 s if a voter hangs, plus the commit itself. Keep it well below 60000: past the 60 s dedup window the write is dropped as stale, with a warning. `0` pulls on every supervisor tick; there is no off switch. |
 
 ---
 

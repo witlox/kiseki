@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -2514,7 +2514,7 @@
+                         }
+                     }
+                 }
+-                if pull.is_none() && last_pull.elapsed() >= pull_interval {
++                if false && pull.is_none() && last_pull.elapsed() >= pull_interval { // MUTANT: no steady-state pull
+                     last_pull = std::time::Instant::now();
+                     let gatherer = Arc::clone(&gatherer);
+                     pull = Some(tokio::spawn(async move { gatherer.gather_pending().await }));

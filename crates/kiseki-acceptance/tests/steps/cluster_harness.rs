@@ -904,6 +904,24 @@ pub async fn acquire_cluster_3_epoch_watch() -> Result<Arc<Mutex<ClusterHarness>
     .await
 }
 
+static CLUSTER_3_NO_INTENT_PULL: ClusterCell = OnceCell::const_new();
+
+/// Acquire a 3-node cluster whose leader never runs its periodic intent pull
+/// (I-L2), so that only a read barrier can fetch a write the leader missed.
+/// Used by I-V3.
+pub async fn acquire_cluster_3_no_intent_pull() -> Result<Arc<Mutex<ClusterHarness>>, String> {
+    acquire_cached(&CLUSTER_3_NO_INTENT_PULL, "3-node no intent pull", || {
+        ClusterHarness::start_with_env(
+            NODE_COUNT_3,
+            vec![(
+                "KISEKI_INTENT_PULL_INTERVAL_MS".to_owned(),
+                "86400000".to_owned(),
+            )],
+        )
+    })
+    .await
+}
+
 static CLUSTER_3_FAST_WATERMARK: ClusterCell = OnceCell::const_new();
 
 /// Acquire a 3-node cluster whose watermark round runs every 500 ms

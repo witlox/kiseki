@@ -15,10 +15,10 @@
 //! **`LeaderSink` driver.** The committer runs ONLY on the shard leader. Its
 //! steady state is [`ShardCommitter::drain_local`]: read ALL local pending
 //! intents above the F-2 floor, incorporate them ascending, prune. No peer
-//! gossip, no watermark — the durability fan includes the leader, so the
-//! leader holds every acked intent in its own store. The [`PeerIntentGatherer`]
-//! seam survives ONLY for election recovery ([`ShardCommitter::recover`] via
-//! [`PeerIntentGatherer::gather_pending`]).
+//! gossip, no watermark. The durability fan prefers the leader but does not
+//! need it, so the leader can lack an acked intent: [`ShardCommitter::recover`]
+//! restores those from the voters ([`PeerIntentGatherer::gather_pending`]) on
+//! election, when a POSIX read barrier asks, and every few seconds (I-L2).
 //!
 //! The leader-only supervisor that watches Raft leadership, runs `recover()`
 //! on becoming leader, and drives `drain_local` (and the follower self-prune)
@@ -34,8 +34,8 @@ use crate::intent::{IntentError, IntentStore, WriteIntent};
 use crate::intent_committer::{recover_pending, restore_into, Committer, IncorporationSink};
 
 /// The per-shard committer's view of its peer replicas' intent stores,
-/// gathered over the wire for **election recovery only** (ADR-047 `LeaderSink` /
-/// gate-1 O2). The concrete gRPC `IntentSync` implementation is in
+/// gathered over the wire for the leader's recovery rounds (ADR-047
+/// `LeaderSink` / gate-1 O2). The concrete `IntentSync` implementation is in
 /// [`crate::intent_sync`]; tests use a fake.
 ///
 /// Dispatch is **generic** (`G: PeerIntentGatherer`), not `dyn` — the
@@ -44,7 +44,6 @@ use crate::intent_committer::{recover_pending, restore_into, Committer, Incorpor
 ///
 /// The steady-state `next_pending` gossip is GONE under `LeaderSink` (no
 /// watermark to advance); only the recovery gather remains.
-#[allow(async_fn_in_trait)]
 pub trait PeerIntentGatherer: Send + Sync {
     /// Each peer's full pending set, for election intent-recovery (gate-1
     /// **O2**), **keyed by the peer's [`NodeId`]** — one entry per *reachable*
@@ -58,7 +57,9 @@ pub trait PeerIntentGatherer: Send + Sync {
     ///
     /// # Errors
     /// Transport / peer-store failure rendered into [`IntentError`].
-    async fn gather_pending(&self) -> Result<Vec<(NodeId, Vec<WriteIntent>)>, IntentError>;
+    fn gather_pending(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Vec<(NodeId, Vec<WriteIntent>)>, IntentError>> + Send;
 }
 
 /// The per-shard committer driver (ADR-047 phase 5b-core).
@@ -122,9 +123,8 @@ impl<S: IncorporationSink> ShardCommitter<S> {
 
     /// Run one steady-state drain-all pass (`LeaderSink` — leader-only).
     ///
-    /// The leader holds every acked intent in its own store (the fan includes
-    /// the leader), so it incorporates purely from the local store with NO peer
-    /// consultation: read all pending above the F-2 floor, append ascending,
+    /// Incorporates purely from the local store, with NO peer consultation
+    /// ([`Self::recover`] and [`Self::restore_available`] fill it): read all pending above the F-2 floor, append ascending,
     /// prune. See [`Committer::run`].
     ///
     /// # Returns
@@ -213,6 +213,24 @@ impl<S: IncorporationSink> ShardCommitter<S> {
         // `recover_pending`; we do not replicate them here.
         let union = recover_pending(&views, self.effective_cluster_size(), self.min_acks)?;
         restore_into(&*self.local_store, &union)
+    }
+
+    /// Restore whatever these peers hold that the local store does not,
+    /// however few answered: the periodic pull (I-L2). [`Self::recover`]'s
+    /// threshold guards a claim that nothing acked is missing. This makes no
+    /// such claim, and must not end a term's recovery or serve a barrier.
+    ///
+    /// # Errors
+    /// [`IntentError`] from the local store.
+    pub fn restore_available(
+        &self,
+        peer_pending: &[(NodeId, Vec<WriteIntent>)],
+    ) -> Result<usize, IntentError> {
+        let mut restored = 0;
+        for (_, set) in peer_pending {
+            restored += restore_into(&*self.local_store, set)?;
+        }
+        Ok(restored)
     }
 }
 
@@ -366,6 +384,25 @@ mod tests {
         let again = committer.recover(&peer_sets).unwrap();
         assert_eq!(again, 0);
         assert_eq!(store.pending_len().unwrap(), 3);
+    }
+
+    /// I-L2 review: 5 voters, two down. An election round must refuse three
+    /// views of five, but the pull must still fetch what they hold.
+    #[test]
+    fn restore_available_does_not_need_the_recovery_threshold() {
+        let store = Arc::new(InMemIntentStore::new());
+        fill(&store, &[seq(1, 0, 1)]);
+        let mut committer = ShardCommitter::new(store.clone(), RecordingSink::new(), 5, 2);
+        let missed = vec![intent(seq(1, 0, 1), None), intent(seq(2, 0, 1), None)];
+        let peers = vec![(NodeId(2), missed.clone()), (NodeId(3), missed)];
+
+        assert!(matches!(
+            committer.recover(&peers),
+            Err(IntentError::InsufficientQuorum { .. })
+        ));
+        assert_eq!(committer.restore_available(&peers).unwrap(), 1);
+        assert_eq!(store.pending_len().unwrap(), 2);
+        assert_eq!(committer.restore_available(&peers).unwrap(), 0);
     }
 
     /// I-V3 review: while a drain promotes a learner the shard has 4 voters.

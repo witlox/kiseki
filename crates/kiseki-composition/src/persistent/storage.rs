@@ -403,6 +403,31 @@ pub struct ShardBase {
     pub names: Vec<BaseName>,
 }
 
+/// One change to the name index, from one delta.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NameOp {
+    /// A Create delta that carries a name (S3 PUT path). Followers replay
+    /// these so GET-by-key and LIST work uniformly across nodes.
+    ///
+    /// `seq` is the ingress [`PerspectiveSeq`] from the payload (ADR-047
+    /// MF-1 / MF-9). `Some` engages the per-name LWW guard
+    /// ([`lww_accepts_bind`]); `None` (sync surfaces) binds unconditionally.
+    Bind {
+        /// Namespace of the name.
+        ns: NamespaceId,
+        /// The name.
+        name: String,
+        /// The composition it resolves to.
+        id: CompositionId,
+        /// Ingress sequence, if the write was asynchronous.
+        seq: Option<PerspectiveSeq>,
+    },
+    /// A Delete delta: drop the name this composition holds, if it still
+    /// holds one. A name since taken by another composition is untouched,
+    /// so no sequence is needed.
+    Unbind(CompositionId),
+}
+
 /// One hydrator-poll's worth of state changes. Applied atomically by
 /// `apply_hydration_batch`.
 #[derive(Debug)]
@@ -417,28 +442,12 @@ pub struct HydrationBatch {
     /// `Composition` already has the bumped `version` and updated
     /// `chunks`/`size`).
     pub puts: Vec<Composition>,
-    /// Composition ids to remove (Delete deltas).
+    /// Composition ids to remove (Delete deltas). Rows only: each needs a
+    /// [`NameOp::Unbind`] too, or its name outlives it.
     pub removes: Vec<CompositionId>,
-    /// Name bindings to insert: `(namespace_id, name, composition_id,
-    /// perspective_seq)`. Populated from Create deltas that carry a
-    /// name (S3 PUT path). Followers replay these so GET-by-key +
-    /// LIST work uniformly across nodes.
-    ///
-    /// The fourth tuple element carries the optional ingress
-    /// [`PerspectiveSeq`] decoded from the Create payload (ADR-047
-    /// MF-1 / MF-9). `Some(seq)` engages the per-name LWW guard at
-    /// apply time; `None` (sync surfaces) binds unconditionally.
-    pub name_inserts: Vec<(NamespaceId, String, CompositionId, Option<PerspectiveSeq>)>,
-    /// Name bindings to remove: `(namespace_id, name,
-    /// perspective_seq)`. Populated from Delete deltas via
-    /// reverse-lookup of the composition's current name binding.
-    /// The hydrator resolves the name on the leader (or via its own
-    /// local `name_for` lookup) before emitting the batch.
-    ///
-    /// `perspective_seq = Some(seq)` engages the per-name LWW guard
-    /// — an older-seq Delete must not unbind a newer-seq Create's
-    /// binding (MF-1). `None` unbinds unconditionally (sync surface).
-    pub name_removes: Vec<(NamespaceId, String, Option<PerspectiveSeq>)>,
+    /// Changes to the name index, in log order. Order matters: a key can be
+    /// deleted and written again within one batch.
+    pub name_ops: Vec<NameOp>,
     /// Namespaces to record, from `NamespaceCreate` deltas (ADR-040
     /// §D11). In the same batch as `new_last_applied_seq`, because the
     /// delta is not replayed once that has moved past it.
@@ -469,8 +478,7 @@ impl HydrationBatch {
             shard_id,
             puts: Vec::new(),
             removes: Vec::new(),
-            name_inserts: Vec::new(),
-            name_removes: Vec::new(),
+            name_ops: Vec::new(),
             namespaces: Vec::new(),
             new_last_applied_seq,
             stuck_state: Some(None),
@@ -482,10 +490,7 @@ impl HydrationBatch {
     /// True if the batch has any data changes (vs. just meta updates).
     #[must_use]
     pub fn has_data_changes(&self) -> bool {
-        !self.puts.is_empty()
-            || !self.removes.is_empty()
-            || !self.name_inserts.is_empty()
-            || !self.name_removes.is_empty()
+        !self.puts.is_empty() || !self.removes.is_empty() || !self.name_ops.is_empty()
     }
 }
 
@@ -507,7 +512,7 @@ pub struct MemoryStorage {
     /// Maintained alongside the composition table; persisted as part
     /// of `apply_hydration_batch` on the leader and updated atomically
     /// with the underlying composition mutations on followers via
-    /// `name_inserts` / `name_removes`.
+    /// `name_ops`.
     names: parking_lot::Mutex<HashMap<(NamespaceId, String), CompositionId>>,
     /// Name index reverse: `composition_id` → (`namespace_id`, name). Used
     /// by Delete deltas to find what to unbind. A composition without
@@ -756,12 +761,6 @@ impl CompositionStorage for MemoryStorage {
         }
         for id in batch.removes {
             owner.remove(&id);
-            // Drop any name binding for the removed composition first
-            // so the forward index can't outlive the data row.
-            if let Some((ns, name)) = names_reverse.remove(&id) {
-                names.remove(&(ns, name.clone()));
-                name_seqs.remove(&(ns, name));
-            }
             compositions.remove(&id);
         }
         // ADR-047 MF-1 / MF-9 — per-name LWW guard. For each insert,
@@ -769,7 +768,17 @@ impl CompositionStorage for MemoryStorage {
         // sync-surface case (`incoming = None`) binds unconditionally
         // AND clears the stored seq (`-∞` stamp); async (`Some(seq)`)
         // updates the stamp on accept.
-        for (ns, name, id, incoming_seq) in batch.name_inserts {
+        for op in batch.name_ops {
+            let (ns, name, id, incoming_seq) = match op {
+                NameOp::Bind { ns, name, id, seq } => (ns, name, id, seq),
+                NameOp::Unbind(id) => {
+                    if let Some(key) = names_reverse.remove(&id) {
+                        names.remove(&key);
+                        name_seqs.remove(&key);
+                    }
+                    continue;
+                }
+            };
             let key = (ns, name.clone());
             let stored = name_seqs.get(&key).copied();
             if !lww_accepts_bind(stored, incoming_seq) {
@@ -804,25 +813,6 @@ impl CompositionStorage for MemoryStorage {
                     name_seqs.remove(&key);
                 }
             }
-        }
-        for (ns, name, incoming_seq) in batch.name_removes {
-            let key = (ns, name.clone());
-            let stored = name_seqs.get(&key).copied();
-            if !lww_accepts_bind(stored, incoming_seq) {
-                tracing::debug!(
-                    ns = %ns.0,
-                    name = %name,
-                    stored = ?stored,
-                    incoming = ?incoming_seq,
-                    "name-unbind: skipped (LWW guard: incoming seq < stored)",
-                );
-                continue;
-            }
-            if let Some(id) = names.remove(&key) {
-                names_reverse.remove(&id);
-            }
-            // Clear the seq stamp on accept.
-            name_seqs.remove(&key);
         }
         self.last_applied_seq
             .lock()
@@ -1067,40 +1057,8 @@ mod lww_guard_tests {
     }
 
     #[test]
-    fn stage_delete_guard_skips_older() {
-        // An older-seq async unbind must NOT unbind a newer-seq name.
-        // Hydration apply path: feed in a `name_removes` entry with an
-        // older seq than what's stored — expect the unbind to be
-        // dropped silently.
-        let store = MemoryStorage::new();
-        let ns = ns();
-        // Bind with seq=5
-        assert!(store
-            .name_insert_with_seq(ns, "k".into(), id(1), Some(seq(5, 0, 1)))
-            .unwrap());
-        // Apply a hydration batch with an OLDER-seq unbind → no-op.
-        let batch = HydrationBatch {
-            shard_id: ShardId(uuid::Uuid::from_u128(1)),
-            puts: Vec::new(),
-            removes: Vec::new(),
-            name_inserts: Vec::new(),
-            name_removes: vec![(ns, "k".into(), Some(seq(2, 0, 1)))],
-            namespaces: Vec::new(),
-            new_last_applied_seq: SequenceNumber(0),
-            stuck_state: None,
-            halted: None,
-            migrated_chunk_evictions: Vec::new(),
-        };
-        store.apply_hydration_batch(batch).unwrap();
-        // Binding survives.
-        assert_eq!(store.name_lookup(ns, "k").unwrap(), Some(id(1)));
-        assert_eq!(store.name_seq_lookup(ns, "k").unwrap(), Some(seq(5, 0, 1)));
-    }
-
-    #[test]
     fn hydration_batch_lww_guard_drops_older_insert() {
-        // The mirror case of stage_delete_guard_skips_older for inserts:
-        // a hydration apply with an older-seq Create must not regress
+        // A hydration apply with an older-seq Create must not regress
         // the newer-seq binding.
         let store = MemoryStorage::new();
         let ns = ns();
@@ -1111,8 +1069,12 @@ mod lww_guard_tests {
             shard_id: ShardId(uuid::Uuid::from_u128(1)),
             puts: Vec::new(),
             removes: Vec::new(),
-            name_inserts: vec![(ns, "k".into(), id(2), Some(seq(2, 0, 1)))],
-            name_removes: Vec::new(),
+            name_ops: vec![NameOp::Bind {
+                ns,
+                name: "k".into(),
+                id: id(2),
+                seq: Some(seq(2, 0, 1)),
+            }],
             namespaces: Vec::new(),
             new_last_applied_seq: SequenceNumber(0),
             stuck_state: None,

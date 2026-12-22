@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -655,7 +655,7 @@
+             shard_id,
+             puts,
+             removes,
+-            name_ops: staging.name_ops,
++            name_ops: { let mut ops = staging.name_ops; ops.sort_by_key(|o| matches!(o, NameOp::Unbind(_))); ops }, // MUTANT: unbinds after all binds
+             namespaces: namespace_inserts,
+             new_last_applied_seq: last_applied_in_batch,
+             stuck_state: stuck_state_update,
