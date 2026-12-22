@@ -14821,3 +14821,40 @@ tenant reaching another.
 
 Next item: build that refusal, then re-attempt ENFORCED with an S3
 cross-tenant step added to the scenario.
+
+**I-T1: S3/NFS/pNFS DS refuse another tenant's certificate; ENFORCED
+(2026-12-22), pending adversary review.**
+
+**The architect default is built:**
+- `kiseki-transport` `roles::single_tenant_surface_admits`: a
+  certificate that carries any `spiffe://kiseki/tenant/` URI must name
+  exactly the bootstrap tenant.
+- A `SingleTenantClientVerifier` and
+  `TlsConfig::server_config_for_single_tenant_surface` carry that check.
+- The runtime's `single_tenant_listener_tls` serves S3 and NFS. The pNFS
+  DS reuses `nfs_tls`.
+
+**Evidence:**
+- **Unit test** `a_single_tenant_surface_refuses_another_tenants_certificate`
+  covers:
+  - bootstrap: admitted;
+  - no tenant: admitted;
+  - another tenant: refused;
+  - two tenants: refused;
+  - non-canonical: refused;
+  - garbage: refused.
+- **The scenario** gains two steps: "tenant org-pharma reads the object
+  over S3", which shows the path is live, and "tenant org-rival cannot
+  read the object over S3". It passes.
+- **BDD mutant `I-T1-s3-any-tenant`** (S3/NFS listeners back to the
+  unchecked config): KILLED on the S3 step, with org-rival reading 4096
+  bytes. Run by hand to confirm the step.
+- No BDD step presents a non-bootstrap tenant's certificate to S3 or NFS
+  (grep).
+
+**Row flipped to ENFORCED** with its assumptions stated:
+- TLS is configured.
+- A tenant's certificates name it. A tenant-less certificate is still
+  served as the bootstrap tenant (escalation row 1, an (N) matter).
+
+Gate: 15 ENFORCED, 17 WIRED, 13 UNBUILT.

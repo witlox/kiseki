@@ -203,6 +203,7 @@ async fn given_namespace_registered(w: &mut KisekiWorld, namespace: String, tena
     let real_ns = register_namespace_via_s3(cluster_ref(w), &bucket, tenant_id)
         .await
         .expect("register namespace via S3 bucket-create");
+    w.native.buckets.insert(namespace.clone(), bucket);
     w.native.namespaces.insert(namespace, real_ns);
 }
 
@@ -341,6 +342,75 @@ async fn when_client_b_reads(w: &mut KisekiWorld, tenant: String) {
     }
 }
 
+/// An S3 GET of the last written object from node 1, presenting `tenant`'s
+/// certificate.
+async fn s3_get_last_as(w: &mut KisekiWorld, tenant: &str) -> Result<Vec<u8>, String> {
+    let tenant_id = w.native.tenant_id_for(tenant);
+    let bucket = w
+        .native
+        .buckets
+        .get("trials")
+        .expect("no trials bucket")
+        .clone();
+    let name = w.native.last_name.clone().expect("no object written");
+    let harness = cluster_ref(w);
+    let certs = harness.mtls_certs().expect("mTLS harness");
+    let cert = certs.mint_kiseki_tenant_cert(&tenant_id.0.to_string());
+    let id = reqwest::Identity::from_pem(format!("{}\n{}", cert.cert_pem, cert.key_pem).as_bytes())
+        .map_err(|e| format!("identity: {e}"))?;
+    let http = reqwest::Client::builder()
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(certs.ca_pem_text().as_bytes())
+                .map_err(|e| format!("root cert: {e}"))?,
+        )
+        .identity(id)
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("reqwest build: {e}"))?;
+    let url = format!(
+        "https://localhost:{}/{bucket}/{name}",
+        harness.node(1).ports.s3_http
+    );
+    let resp = http
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("GET: {e}"))?;
+    let status = resp.status();
+    let body = resp.bytes().await.map_err(|e| format!("body: {e}"))?;
+    if status.is_success() {
+        Ok(body.to_vec())
+    } else {
+        Err(format!("GET returned {status}"))
+    }
+}
+
+/// The S3 path is live for the owner: the refusal below is then the
+/// surface's, not a wrong URL's.
+#[then(regex = r#"^tenant "([^"]*)" reads the object over S3$"#)]
+async fn then_owner_reads_over_s3(w: &mut KisekiWorld, tenant: String) {
+    let data = s3_get_last_as(w, &tenant)
+        .await
+        .unwrap_or_else(|e| panic!("the owner could not read over S3: {e}"));
+    assert_eq!(
+        data,
+        vec![0xab; 4096],
+        "the owner read different bytes over S3"
+    );
+}
+
+/// I-T1: S3 serves every request as the bootstrap tenant, so it must not
+/// admit another tenant's certificate at all.
+#[then(regex = r#"^tenant "([^"]*)" cannot read the object over S3$"#)]
+async fn then_rival_cannot_read_over_s3(w: &mut KisekiWorld, tenant: String) {
+    if let Ok(data) = s3_get_last_as(w, &tenant).await {
+        panic!(
+            "tenant {tenant} read another tenant's object over S3 ({} bytes)",
+            data.len()
+        );
+    }
+}
+
 #[then("client-b is refused as a tenant mismatch")]
 async fn then_client_b_refused(w: &mut KisekiWorld) {
     let s = w.native.last_status.as_ref().expect("no refusal captured");
@@ -364,10 +434,12 @@ async fn when_client_a_writes_payload(w: &mut KisekiWorld, tenant: String, names
         .expect("namespace not registered (missing Given step?)");
     let client = w.native.client("client-a").client.clone();
     let mut grpc = client.rpc_client();
+    let name = format!("audit-target-{}", uuid::Uuid::new_v4().simple());
+    w.native.last_name = Some(name.clone());
     let mut req = tonic::Request::new(np::PutObjectRequest {
         control: Some(ctrl(tenant_id, None, "")),
         namespace_id: Some(ns_id(ns)),
-        name: format!("audit-target-{}", uuid::Uuid::new_v4().simple()),
+        name,
         data: vec![0xab; 4096],
     });
     // Carry an `x-tenant-id` metadata so audit emission can record

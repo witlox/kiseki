@@ -477,7 +477,19 @@ fn audit_origin_fabric_id(node_id: u64, raft_peers: &[(u64, String)]) -> String 
 /// fell back to plaintext on a build failure, and `KISEKI_CRL_PATH` was
 /// parsed but never read.
 fn listener_tls(files: Option<&TlsFiles>) -> Result<Option<Arc<rustls::ServerConfig>>, String> {
-    listener_tls_for(files, None)
+    listener_tls_for(files, ListenerCheck::None)
+}
+
+/// The S3 and NFS listeners' TLS: as [`listener_tls`], and a client
+/// certificate naming a tenant other than `bootstrap` fails the
+/// handshake (I-T1). Both surfaces serve every request as the bootstrap
+/// tenant (escalation 2026-12-15 row 1), so until 2026-12-22 another
+/// tenant's certificate read the bootstrap tenant's objects through them.
+fn single_tenant_listener_tls(
+    files: Option<&TlsFiles>,
+    bootstrap: kiseki_common::ids::OrgId,
+) -> Result<Option<Arc<rustls::ServerConfig>>, String> {
+    listener_tls_for(files, ListenerCheck::BootstrapTenant(bootstrap))
 }
 
 /// The fabric TCP-framed listener's TLS: as [`listener_tls`], and the
@@ -491,7 +503,10 @@ fn listener_tls(files: Option<&TlsFiles>) -> Result<Option<Arc<rustls::ServerCon
 fn fabric_listener_tls(
     files: Option<&TlsFiles>,
 ) -> Result<Option<Arc<rustls::ServerConfig>>, String> {
-    listener_tls_for(files, Some(kiseki_transport::roles::ROLE_FABRIC))
+    listener_tls_for(
+        files,
+        ListenerCheck::Role(kiseki_transport::roles::ROLE_FABRIC),
+    )
 }
 
 /// The TCP-framed fabric client's TLS: the cluster CA and this node's
@@ -546,9 +561,18 @@ fn tcp_fabric_peer(
     ))
 }
 
+/// What a self-terminating listener checks of a client certificate
+/// beyond the cluster CA.
+#[derive(Clone, Copy)]
+enum ListenerCheck {
+    None,
+    Role(&'static str),
+    BootstrapTenant(kiseki_common::ids::OrgId),
+}
+
 fn listener_tls_for(
     files: Option<&TlsFiles>,
-    client_role: Option<&'static str>,
+    check: ListenerCheck,
 ) -> Result<Option<Arc<rustls::ServerConfig>>, String> {
     let Some(files) = files else {
         return Ok(None);
@@ -564,15 +588,26 @@ fn listener_tls_for(
         .as_deref()
         .map(|p| read(p, "CRL"))
         .transpose()?;
-    match client_role {
-        Some(role) => kiseki_transport::TlsConfig::server_config_requiring_client_role(
-            &ca_pem,
-            &cert_pem,
-            &key_pem,
-            crl_pem.as_deref(),
-            role,
-        ),
-        None => kiseki_transport::TlsConfig::server_config_with_crl(
+    match check {
+        ListenerCheck::Role(role) => {
+            kiseki_transport::TlsConfig::server_config_requiring_client_role(
+                &ca_pem,
+                &cert_pem,
+                &key_pem,
+                crl_pem.as_deref(),
+                role,
+            )
+        }
+        ListenerCheck::BootstrapTenant(t) => {
+            kiseki_transport::TlsConfig::server_config_for_single_tenant_surface(
+                &ca_pem,
+                &cert_pem,
+                &key_pem,
+                crl_pem.as_deref(),
+                t,
+            )
+        }
+        ListenerCheck::None => kiseki_transport::TlsConfig::server_config_with_crl(
             &ca_pem,
             &cert_pem,
             &key_pem,
@@ -3423,7 +3458,8 @@ pub async fn run_main(
         Some(Arc::new(metrics.stale_leader_redirects_total.clone())),
     );
     let s3_addr = cfg.s3_addr;
-    let s3_tls = listener_tls(cfg.tls.as_ref()).map_err(|e| format!("S3 listener: {e}"))?;
+    let s3_tls = single_tenant_listener_tls(cfg.tls.as_ref(), bootstrap_tenant)
+        .map_err(|e| format!("S3 listener: {e}"))?;
     tokio::spawn(async move {
         kiseki_gateway::s3_server::run_s3_server(s3_addr, s3_router, s3_tls).await;
     });
@@ -3578,7 +3614,8 @@ pub async fn run_main(
 
     let nfs_tls = match security.mode {
         kiseki_gateway::nfs_security::NfsTransport::Tls => {
-            listener_tls(cfg.tls.as_ref()).map_err(|e| format!("NFS listener: {e}"))?
+            single_tenant_listener_tls(cfg.tls.as_ref(), bootstrap_tenant)
+                .map_err(|e| format!("NFS listener: {e}"))?
         }
         kiseki_gateway::nfs_security::NfsTransport::Plaintext => None,
     };

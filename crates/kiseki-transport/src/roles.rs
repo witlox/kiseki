@@ -264,6 +264,96 @@ pub fn tenant_admin_identity(cert_der: &[u8]) -> Option<kiseki_common::ids::OrgI
 /// I-NG21's canonical tenant SAN prefix.
 const TENANT_SAN_PREFIX: &str = "spiffe://kiseki/tenant/";
 
+/// I-T1 on a single-tenant surface (S3, NFS), which serves every request
+/// as the bootstrap tenant until per-request authentication lands
+/// (escalation 2026-12-15 row 1): whether a client certificate may
+/// connect. A certificate that carries any tenant SAN must name exactly
+/// `bootstrap`; otherwise another tenant's certificate would be served
+/// the bootstrap tenant's data. A certificate naming no tenant (an
+/// admin's, a cluster member's) is not refused here.
+#[must_use]
+pub fn single_tenant_surface_admits(cert_der: &[u8], bootstrap: kiseki_common::ids::OrgId) -> bool {
+    let Ok((_, cert)) = x509_parser::certificate::X509Certificate::from_der(cert_der) else {
+        return false;
+    };
+    let names_a_tenant = cert.extensions().iter().any(|e| {
+        matches!(e.parsed_extension(), ParsedExtension::SubjectAlternativeName(san)
+            if san.general_names.iter().any(|n|
+                matches!(n, GeneralName::URI(u) if u.starts_with(TENANT_SAN_PREFIX))))
+    });
+    !names_a_tenant || tenant_identity(cert_der) == Some(bootstrap)
+}
+
+/// Server side for a single-tenant surface: verifies a client certificate
+/// against the cluster CA, then requires [`single_tenant_surface_admits`].
+#[derive(Debug)]
+pub struct SingleTenantClientVerifier {
+    inner: Arc<dyn ClientCertVerifier>,
+    bootstrap: kiseki_common::ids::OrgId,
+}
+
+impl SingleTenantClientVerifier {
+    /// Wrap `inner` (a `WebPKI` client verifier) to admit only `bootstrap`.
+    #[must_use]
+    pub fn new(inner: Arc<dyn ClientCertVerifier>, bootstrap: kiseki_common::ids::OrgId) -> Self {
+        Self { inner, bootstrap }
+    }
+}
+
+impl ClientCertVerifier for SingleTenantClientVerifier {
+    fn offer_client_auth(&self) -> bool {
+        self.inner.offer_client_auth()
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        self.inner.client_auth_mandatory()
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        self.inner.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        let ok = self
+            .inner
+            .verify_client_cert(end_entity, intermediates, now)?;
+        if single_tenant_surface_admits(end_entity, self.bootstrap) {
+            Ok(ok)
+        } else {
+            Err(rustls::Error::General(
+                "certificate names a tenant this surface does not serve".into(),
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
 fn wrong_role(role: &str) -> rustls::Error {
     rustls::Error::General(format!("peer certificate does not carry the {role} role"))
 }
@@ -459,6 +549,31 @@ mod tests {
         for ou in ["sre", "sre-on-call-x", "SRE-ON-CALL", "sre-incident"] {
             assert_eq!(admin_role(&cert_with_subject("x", &[ou])), None, "{ou}");
         }
+    }
+
+    /// I-T1: a single-tenant surface admits the bootstrap tenant's
+    /// certificate and one naming no tenant, and refuses one naming any
+    /// other tenant, or several tenants.
+    #[test]
+    fn a_single_tenant_surface_refuses_another_tenants_certificate() {
+        let boot = kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1));
+        let b = "spiffe://kiseki/tenant/00000000-0000-0000-0000-000000000001";
+        let other = "spiffe://kiseki/tenant/6f1d9c3e-0b7a-4f6e-9a51-2c4d8e7f0a12";
+        assert!(single_tenant_surface_admits(&cert_with_uris(&[b]), boot));
+        assert!(single_tenant_surface_admits(&cert_with_uris(&[]), boot));
+        assert!(!single_tenant_surface_admits(
+            &cert_with_uris(&[other]),
+            boot
+        ));
+        assert!(!single_tenant_surface_admits(
+            &cert_with_uris(&[b, other]),
+            boot
+        ));
+        assert!(!single_tenant_surface_admits(
+            &cert_with_uris(&["spiffe://kiseki/tenant/NOT-CANONICAL"]),
+            boot
+        ));
+        assert!(!single_tenant_surface_admits(b"not a certificate", boot));
     }
 
     fn cert_with_uris(uris: &[&str]) -> Vec<u8> {

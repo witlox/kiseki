@@ -49,6 +49,8 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
     Given tenant "org-rival" has native client "client-b" with its own tenant cert
     When client-b asks for client-a's object by its composition id as tenant "org-rival"
     Then client-b is refused as a tenant mismatch
+    And tenant "org-pharma" reads the object over S3
+    And tenant "org-rival" cannot read the object over S3
 
   @native @objects
   Scenario: Native object PUT — small payload (≤ inline threshold)

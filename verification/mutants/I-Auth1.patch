@@ -1,14 +1,12 @@
-diff --git a/crates/kiseki-transport/src/config.rs b/crates/kiseki-transport/src/config.rs
-index 11f851a3..831670c9 100644
 --- a/crates/kiseki-transport/src/config.rs
 +++ b/crates/kiseki-transport/src/config.rs
-@@ -128,7 +128,8 @@ impl TlsConfig {
+@@ -136,7 +136,8 @@
          key_pem: &[u8],
          crl_pem: Option<&[u8]>,
      ) -> Result<rustls::ServerConfig, TransportError> {
--        Self::server_config_for(ca_pem, cert_pem, key_pem, crl_pem, None)
+-        Self::server_config_for(ca_pem, cert_pem, key_pem, crl_pem, ClientCheck::None)
 +        let _ = crl_pem;
-+        Self::server_config_for(ca_pem, cert_pem, key_pem, None, None)
++        Self::server_config_for(ca_pem, cert_pem, key_pem, None, ClientCheck::None)
      }
  
      /// As [`Self::server_config_with_crl`], and the client certificate
