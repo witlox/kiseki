@@ -290,7 +290,10 @@ theorem bridge_I_X3 (E : Exec) (voters : ShardId → List Nat)
     (`hpins`, D2: pins are unbuilt), the audit capture point bounds the
     boundary (`haudit`, D1), the advance is a quorum-committed proposal
     (`hquorum`), and the shard base is transferable (`htransfer`,
-    ADR-040 §D6.2). -/
+    ADR-040 §D6.2). `members s` does not vary with time: it is the
+    membership the round gathered, and a member added between that
+    gather and the commit is not covered by `hstep`; it joins through the
+    transferable base (`htransfer`), so `hderived` is assumed for it. -/
 theorem bridge_I_L4_members (E : Exec) (members : ShardId → List Nat)
     (pos : Nat → ShardId → Nat → Nat)
     (hstep : ∀ t s, ((E.sys t).shards s).b < ((E.sys (t + 1)).shards s).b →
