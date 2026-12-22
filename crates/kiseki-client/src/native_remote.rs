@@ -112,6 +112,28 @@ impl NativeRemoteGateway {
         Arc::clone(&self.clients[idx])
     }
 
+    /// The tcp-framed verb for a write on `surface`. A POSIX write (FUSE)
+    /// uses `put_object_posix`, which the server never fast-acks; the
+    /// surface rides on the verb name because the postcard wire has no room
+    /// for a new field (I-V3, the FUSE escalation). An older server answers
+    /// "unknown verb", surfaced as an error, never a silent object write.
+    fn put_verb(surface: kiseki_gateway::ops::WriteSurface) -> &'static str {
+        if surface.is_async_ack_eligible() {
+            "put_object"
+        } else {
+            "put_object_posix"
+        }
+    }
+
+    /// The tcp-framed verb for a read on `surface`: a POSIX read uses
+    /// `get_object_posix`, which meets the POSIX read floor first.
+    fn get_verb(surface: kiseki_gateway::ops::ReadSurface) -> &'static str {
+        match surface {
+            kiseki_gateway::ops::ReadSurface::Posix => "get_object_posix",
+            _ => "get_object",
+        }
+    }
+
     fn ctrl(tenant: OrgId) -> kiseki_proto::v1::native::ControlFields {
         kiseki_proto::v1::native::ControlFields {
             tenant_id: Some(kiseki_proto::v1::OrgId {
@@ -167,7 +189,7 @@ impl GatewayOps for NativeRemoteGateway {
             .map_err(|e| GatewayError::ProtocolError(format!("native read encode: {e}")))?;
         let (resp_meta, resp_bulk) = self
             .pick()
-            .call_ok("get_object", req_meta, Vec::new())
+            .call_ok(Self::get_verb(req.surface), req_meta, Vec::new())
             .await
             .map_err(|e| map_native_err("get_object", &e))?;
         let resp: kiseki_proto::v1::native::GetObjectResponse = postcard::from_bytes(&resp_meta)
@@ -192,6 +214,7 @@ impl GatewayOps for NativeRemoteGateway {
         // V3 PUT: meta carries the typed request with `data` empty;
         // the actual payload rides as bulk.
         let bytes_written = req.data.len() as u64;
+        let verb = Self::put_verb(req.surface);
         // Server requires a non-empty name for the binding index.
         // FUSE callers pass `None`; mint a UUID so the put still
         // routes through the named-PUT path uniformly.
@@ -208,9 +231,9 @@ impl GatewayOps for NativeRemoteGateway {
             .map_err(|e| GatewayError::ProtocolError(format!("native write encode: {e}")))?;
         let (resp_meta, _resp_bulk) = self
             .pick()
-            .call_ok("put_object", req_meta, req.data)
+            .call_ok(verb, req_meta, req.data)
             .await
-            .map_err(|e| map_native_err("put_object", &e))?;
+            .map_err(|e| map_native_err(verb, &e))?;
         let resp: kiseki_proto::v1::native::PutObjectResponse = postcard::from_bytes(&resp_meta)
             .map_err(|e| GatewayError::ProtocolError(format!("native write decode: {e}")))?;
         let comp = resp.composition_id.ok_or_else(|| {
@@ -253,5 +276,38 @@ impl GatewayOps for NativeRemoteGateway {
             .await
             .map_err(|e| map_native_err("delete_object", &e))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod surface_verb_tests {
+    use super::NativeRemoteGateway;
+    use kiseki_gateway::ops::{ReadSurface, WriteSurface};
+
+    /// I-V3 (FUSE escalation): the POSIX surfaces travel as the `_posix`
+    /// verbs, which the server never fast-acks and floors; the object
+    /// surfaces keep the object verbs.
+    #[test]
+    fn posix_surfaces_use_the_posix_verbs() {
+        assert_eq!(
+            NativeRemoteGateway::put_verb(WriteSurface::Fuse),
+            "put_object_posix"
+        );
+        assert_eq!(
+            NativeRemoteGateway::put_verb(WriteSurface::Native),
+            "put_object"
+        );
+        assert_eq!(
+            NativeRemoteGateway::put_verb(WriteSurface::S3),
+            "put_object"
+        );
+        assert_eq!(
+            NativeRemoteGateway::get_verb(ReadSurface::Posix),
+            "get_object_posix"
+        );
+        assert_eq!(
+            NativeRemoteGateway::get_verb(ReadSurface::Object),
+            "get_object"
+        );
     }
 }

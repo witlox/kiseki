@@ -30,3 +30,33 @@ through. That holds only until a reconnect or failover.
 - A `surface` field on the native proto's Put and Get.
 - The server honours it: no fast ack for FUSE, and the POSIX read floor
   for FUSE reads.
+
+## Architect default (2026-12-22): method names, not a field
+The native wire is postcard over the prost types
+(`kiseki-proto/build.rs` derives serde; `native_remote.rs` encodes
+with `postcard::to_allocvec`). Postcard is positional. A `surface` field
+added to `ControlFields`, which sits mid-message in every request, would
+change the layout, and every mixed-version client/server pair would fail
+to decode the other. This is the same hazard as
+`2026-12-22-serde-default-on-postcard-control-log-entries.md`.
+
+Instead, the POSIX surface is carried by **method name** on the
+tcp-framed transport the FUSE client uses: `put_object_posix` and
+`get_object_posix`, with request and response types unchanged. (FUSE
+resolves names client-side, so no lookup verb is needed; the first draft
+of this note listed two more verbs that were never built.)
+- The server registers them next to the existing names. A `_posix` write
+  is never fast-acked. A `_posix` read meets the POSIX read floor
+  (`await_posix_read_floor`) before it is served.
+- The FUSE client (`NativeRemoteGateway` with `WriteSurface::Fuse` or
+  `ReadSurface::Posix`) calls the `_posix` names.
+- An older server answers "unknown method". The client surfaces that as
+  an error; it does not silently fall back to the ungated name.
+- The gRPC `GatewayDataService` is not used by FUSE and is left as is.
+- A follower's POSIX write is normally forwarded by the wired
+  `AppendForwarder` and committed before the ack. The refusal of the
+  proxy re-issue applies only where no forwarder is wired.
+- **Not covered: FUSE over HTTP.** `kiseki-client` can mount through
+  `RemoteHttpGateway` (S3 PUT/GET; the release binary ships it), so its
+  writes are fast-acked and its reads are object reads. Adversary F3,
+  2026-12-22; open.

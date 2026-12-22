@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/native/tcp_framed/dispatch.rs b/crates/kiseki-gateway/src/native/tcp_framed/dispatch.rs
+--- a/crates/kiseki-gateway/src/native/tcp_framed/dispatch.rs
++++ b/crates/kiseki-gateway/src/native/tcp_framed/dispatch.rs
+@@ -151,7 +151,7 @@
+                 Err(e) => return protocol_error("get_object", e),
+             };
+             let surface = if verb_tag == "get_object_posix" {
+-                crate::ops::ReadSurface::Posix
++                crate::ops::ReadSurface::Object // MUTANT: POSIX get not floored
+             } else {
+                 crate::ops::ReadSurface::Object
+             };

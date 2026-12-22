@@ -14381,3 +14381,81 @@ passes alone and on CI.
   append retries every 5 s.
 - The step now waits up to 30 s while the answer is that refusal. This is
   a test-layer race, not a regression from #515 or #516.
+
+**I-V3 FUSE blocker: architect default recorded (2026-12-22).** The
+escalation's "surface field on the native proto" would break the
+postcard native wire across versions. The POSIX surface rides on
+`_posix` method names on the tcp-framed transport instead. Details are in
+`specs/escalations/2026-12-22-fuse-writes-fast-acked-and-reads-ungated.md`,
+"Architect default". Implementation is next. It needs an adversary review
+before merge, because it touches the durability (fast-ack) path.
+
+**I-V3 FUSE verbs built; ENFORCED withheld by adversary review (2026-12-22).**
+
+**What was built:**
+- Server: tcp-framed `put_object_posix` (never fast-acked) and
+  `get_object_posix` (POSIX read floor), via
+  `ServerImpl::put_object_as` / `get_object_as`.
+- Client: `NativeRemoteGateway` picks the verb by surface, and FUSE reads
+  are now `ReadSurface::Posix`.
+- Tests and mutants:
+  - `native_posix_verbs_are_not_fast_acked_and_meet_the_read_floor`
+    (red first: `UnknownVerb`), with mutants `I-V3-fuse-put-fast-acked`
+    and `I-V3-fuse-get-unfloored`;
+  - `fuse_reads_are_posix_reads` (`I-V3-fuse-read-object`);
+  - `posix_surfaces_use_the_posix_verbs`
+    (`I-V3-fuse-client-object-verb`, run by hand because it needs
+    `--all-features`).
+- Found on the way: since #513, `src/fuse_daemon.rs`, the `kiseki_client`
+  binary and two FUSE integration tests had not compiled under the `fuse`
+  feature. #513's `read_staleness_pref_ms` sweep never reached them,
+  because neither `make` nor `feature-matrix.yml` builds `kiseki-client`'s
+  features; the matrix also runs only on manifest changes. They are fixed.
+  The CI gap is owed.
+
+**Review verdict: not ENFORCED.**
+- **F1 (High; a regression from #517's M3) — fixed here.** `mv A B` over
+  an existing `B` read back the old `B`. Rename unbinds only the old name
+  in the replicated index, so `B` stayed bound to the overwritten
+  composition, and M3 preferred that differing binding. Rename now also
+  unbinds the target. Test
+  `a_rename_over_an_existing_name_resolves_to_the_renamed_file`.
+- **F2 (High; pre-existing in election recovery, now on the read path) —
+  a blocker for ENFORCED.** The intent fan and the recovery gather both
+  use the *current* voters, and `remove_member` hands off no intents.
+  Example: an intent acked on {B, C} with the leader missing it; then a
+  drain promotes D and removes C. The intent now lives only on B, and a
+  gather of {A, D} meets the threshold. The barrier then passes without
+  it, so `bridge_I_V3`'s premise fails. This is inferred and has not been
+  reproduced.
+  - **Architect default:** a drain incorporates the removed voter's
+    pending intents (a recovery round on the shard leader that includes
+    the leaving voter) before `remove_member`. Owed, as the next I-V3
+    item.
+- **F3 (Medium) — scope.** FUSE over HTTP (`RemoteHttpGateway`, shipped in
+  the release binary) is S3 underneath: its writes are fast-acked and its
+  reads are object reads. ENFORCED needs it refused or scoped out of the
+  row. It is recorded in the FUSE escalation.
+- **F4 (Low) — fixed.** The escalation named two verbs that were never
+  built; corrected.
+- **The reviewer corrected the framing on two points:**
+  - `I_V3` constrains only `.ackIntent` (fast-acked) writes, so making FUSE
+    writes synchronous moves them under I-CS1, not I-V3. The read gating
+    is what I-V3 needs.
+  - In production a follower's POSIX write is forwarded by the wired
+    `AppendForwarder` and committed before the ack. The proxy refusal is a
+    fallback.
+
+**Counter:** unchanged at 13 / 18 / 14.
+
+**FUSE verbs and F1: evidence (2026-12-22).**
+- The F1 fix is falsified by mutant `I-V3-rename-target-bound` (killed).
+- Full local Tier 2: 418 scenarios, 415 passed, 3 failed. All three pass
+  when run alone, so they are load flakes:
+  - "Quorum loss makes shard unavailable for writes";
+  - "Write latency within SLO";
+  - the drain-to-learners scenario, whose fragment check failed again with
+    an empty held set for all 30 chunks.
+- The drain failure is still owed. `KISEKI_HARNESS_LOG_DIR` captured the
+  node logs, but at the default level no log line names a chunk id, so the
+  rerun needs `RUST_LOG=debug` for that scenario under full-suite load.

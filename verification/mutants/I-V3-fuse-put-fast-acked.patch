@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/native/tcp_framed/dispatch.rs b/crates/kiseki-gateway/src/native/tcp_framed/dispatch.rs
+--- a/crates/kiseki-gateway/src/native/tcp_framed/dispatch.rs
++++ b/crates/kiseki-gateway/src/native/tcp_framed/dispatch.rs
+@@ -130,7 +130,7 @@
+             // buffer into the Vec<u8> of the request struct.
+             req.data = req_bulk.to_vec();
+             let surface = if verb_tag == "put_object_posix" {
+-                crate::ops::WriteSurface::Fuse
++                crate::ops::WriteSurface::Native // MUTANT: POSIX put fast-acked
+             } else {
+                 crate::ops::WriteSurface::Native
+             };

@@ -845,6 +845,24 @@ impl ServerImpl {
         principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
         req: np::PutObjectRequest,
     ) -> Result<np::PutObjectResponse, Status> {
+        self.put_object_as(principal, req, WriteSurface::Native)
+            .await
+    }
+
+    /// [`Self::put_object`] for an explicit write surface. The tcp-framed
+    /// `put_object_posix` verb passes [`WriteSurface::Fuse`]: a POSIX write
+    /// is never fast-acked (ADR-047 F-3), and when it would be re-issued to
+    /// the shard leader as a native (fast-ackable) `PutObject` it is refused
+    /// with `Unavailable` instead (I-V3, the FUSE escalation).
+    ///
+    /// # Errors
+    /// As [`Self::put_object`].
+    pub async fn put_object_as(
+        &self,
+        principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
+        req: np::PutObjectRequest,
+        surface: WriteSurface,
+    ) -> Result<np::PutObjectResponse, Status> {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
         let tenant = org_from_proto(cf.tenant_id.as_ref())?;
@@ -897,9 +915,9 @@ impl ServerImpl {
                 forwarded_from_node: cf.forwarded_from_node,
                 comp_id_override: None,
                 tier: None,
-                // ADR-047: native gRPC write is async-ack-eligible (object
-                // semantics, bounded-stale per ADR-014).
-                surface: WriteSurface::Native,
+                // ADR-047: a native object write is async-ack-eligible
+                // (bounded-stale per ADR-014); a POSIX one is not.
+                surface,
                 // #146 — native PutObject writes the full body in one
                 // shot; no chain.
                 base_composition_id: None,
@@ -911,6 +929,14 @@ impl ServerImpl {
                     shard_id,
                     leader_node_id,
                 }) => {
+                    if !surface.is_async_ack_eligible() {
+                        // The proxy re-issue is a native PutObject, which
+                        // the leader would fast-ack. Refuse; the client
+                        // retries (I-V3, the FUSE escalation).
+                        return Err(Status::unavailable(format!(
+                            "POSIX write not proxied to the shard leader (it would be fast-acked): shard={shard_id:?} leader={leader_node_id:?}"
+                        )));
+                    }
                     if let Some(pc) = self.proxy_client() {
                         // Wire-level re-issue: dial the leader's
                         // GatewayDataService::put_object and return
@@ -970,9 +996,9 @@ impl ServerImpl {
                 forwarded_from_node: cf.forwarded_from_node,
                 comp_id_override: None,
                 tier: None,
-                // ADR-047: native gRPC write is async-ack-eligible (object
-                // semantics, bounded-stale per ADR-014).
-                surface: WriteSurface::Native,
+                // ADR-047: a native object write is async-ack-eligible
+                // (bounded-stale per ADR-014); a POSIX one is not.
+                surface,
                 // #146 — native PutObject writes the full body in one
                 // shot; no chain.
                 base_composition_id: None,
@@ -1003,6 +1029,22 @@ impl ServerImpl {
         &self,
         principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
         req: np::GetObjectRequest,
+    ) -> Result<np::GetObjectResponse, Status> {
+        self.get_object_as(principal, req, crate::ops::ReadSurface::Object)
+            .await
+    }
+
+    /// [`Self::get_object`] for an explicit read surface. The tcp-framed
+    /// `get_object_posix` verb passes [`crate::ops::ReadSurface::Posix`], so
+    /// the read meets the POSIX read floor first (I-V3, the FUSE escalation).
+    ///
+    /// # Errors
+    /// As [`Self::get_object`].
+    pub async fn get_object_as(
+        &self,
+        principal: &dyn kiseki_proto::native_contract::RequestPrincipal,
+        req: np::GetObjectRequest,
+        surface: crate::ops::ReadSurface,
     ) -> Result<np::GetObjectResponse, Status> {
         let cf = require_control(&req.control)?;
         validate_idempotency_key(&cf.idempotency_key)?;
@@ -1038,7 +1080,7 @@ impl ServerImpl {
             composition_id: comp,
             offset: req.range_start,
             length,
-            surface: crate::ops::ReadSurface::Object,
+            surface,
         };
         let resp = self.ops.read(read_req).await.map_err(map_gateway_error)?;
         Ok(np::GetObjectResponse {

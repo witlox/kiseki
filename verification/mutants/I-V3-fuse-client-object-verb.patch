@@ -1,0 +1,11 @@
+--- a/crates/kiseki-client/src/native_remote.rs
++++ b/crates/kiseki-client/src/native_remote.rs
+@@ -118,7 +118,7 @@
+     /// for a new field (I-V3, the FUSE escalation). An older server answers
+     /// "unknown verb", surfaced as an error, never a silent object write.
+     fn put_verb(surface: kiseki_gateway::ops::WriteSurface) -> &'static str {
+-        if surface.is_async_ack_eligible() {
++        if true || surface.is_async_ack_eligible() { // MUTANT: FUSE put on the object verb
+             "put_object"
+         } else {
+             "put_object_posix"
