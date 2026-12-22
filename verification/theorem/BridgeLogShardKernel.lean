@@ -339,7 +339,13 @@ theorem witness_members_admit :
     only when the kernel admits it against every member's reported
     position (`hstep`), which is at most the reporting member's watermark
     (`hderived`). `members s` is static, with the same limit as in
-    `bridge_I_L4_members`. -/
+    `bridge_I_L4_members`.
+
+    The model's `b` counts pruned deltas, and `kappa` folds that prefix.
+    The shipped `gc_boundary` `G` is the first sequence kept, so `b` is
+    `G - 1`. An admission of `G` against a member is then one of `G - 1`
+    whenever the boundary moves, and a base installed at `p ≥ G - 1`
+    enters at or above `b`. -/
 theorem bridge_I_V1_members (E : Exec) (members : ShardId → List Nat)
     (pos : Nat → ShardId → Nat → Nat)
     (h0 : ∀ X ∈ (E.sys 0).derived, ((E.sys 0).shards X.shard).b ≤ X.w)

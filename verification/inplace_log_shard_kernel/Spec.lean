@@ -13,7 +13,7 @@
      in exact unbounded natural-number arithmetic (no underflow when `consumer_pos >= max_pos`).
   5. `intent_quorum_met` (`I-CS1`, `I-L2`): `durable` copies ack iff they reach
      `min_acks` and a strict majority of the shard's `voters`.
-  6. `watermark_admits` (`I-X3`): a prune boundary `candidate` is admitted against one
+  6. `watermark_admits` (`I-X3`, `I-V1`): a prune boundary `candidate` is admitted against one
      voter iff it moves forward (`current < candidate`) and does not pass that voter's
      applied position (`candidate ≤ voter_pos`).
   7. `chunk_tombstones` (`I-C2`): a chunk's cluster row is tombstoned (released for

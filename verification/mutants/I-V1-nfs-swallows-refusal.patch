@@ -1,0 +1,11 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -329,7 +329,6 @@
+ fn answered<T>(result: Result<T, GatewayError>) -> Result<Option<T>, GatewayError> {
+     match result {
+         Ok(v) => Ok(Some(v)),
+-        Err(e @ GatewayError::ServiceUnavailable(_)) => Err(e),
+         Err(_) => Ok(None),
+     }
+ }
