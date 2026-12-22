@@ -15434,3 +15434,28 @@ Item 6 of the combined order, reopened.
   - a voter that lost its disk does not get its pending intents back until
     they are in the log.
 - **Gate:** unchanged by this item.
+
+#### I-A7, key lifecycle: design (2026-12-22, item 7 of the combined order)
+
+- **Lemma:** I-A7, still UNBUILT. No Anneal unit or bridge. This is the
+  key-lifecycle class, D29c's owed keyserver sink. Today the keyserver writes
+  shreds to `tracing` only, and a system-key rotation nowhere.
+- **What the spec requires:** `theorem.md` §4 (A) marks the class route (a),
+  so its record is owed at once. `Recorded` is stated over the audit log.
+- **Architect default (owner may reverse):** the keyserver commits a
+  `requested` record to the storage cluster's audit log **before** it
+  rotates or shreds, and the outcome after, as retention holds and splits
+  already do. If the record cannot commit, the operation is refused.
+  - The way in is the existing `ForwardAuditEvent`, admitting the
+    `keyserver` role for key-lifecycle event types only.
+  - A tenant's shred goes in that tenant's trail; a system-key rotation in
+    the system trail.
+- **Rejected:** records kept in the key group's own Raft log and pulled
+  later. They would commit atomically with the change, but reach the audit
+  log late. That is route (c), which the table does not allow for this class.
+- **Cost, stated:** a tenant cannot shred while the storage cluster's audit
+  group has no quorum. There is no boot cycle: handing out keys needs no
+  record, so storage nodes can still start.
+- **To build, in order:** admission on the audit side; the keyserver's sink
+  and its endpoint setting, required under the production profile; shred and
+  break-glass steps; rotation; the I-A7 scenario against a real keyserver.
