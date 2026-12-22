@@ -922,6 +922,24 @@ pub async fn acquire_cluster_3_fast_watermark() -> Result<Arc<Mutex<ClusterHarne
     .await
 }
 
+static CLUSTER_4_FAST_WATERMARK: ClusterCell = OnceCell::const_new();
+
+/// Acquire a 4-node cluster with a 500 ms watermark round (I-L4, D4): a
+/// namespace shard there has 3 voters and one learner (ADR-026), so the
+/// round's member set can be seen to include the learner.
+pub async fn acquire_cluster_4_fast_watermark() -> Result<Arc<Mutex<ClusterHarness>>, String> {
+    acquire_cached(&CLUSTER_4_FAST_WATERMARK, "4-node fast watermark", || {
+        ClusterHarness::start_with_env(
+            4,
+            vec![(
+                "KISEKI_WATERMARK_ADVANCE_INTERVAL_MS".to_owned(),
+                "500".to_owned(),
+            )],
+        )
+    })
+    .await
+}
+
 static CLUSTER_3_BASE_TRANSFER: ClusterCell = OnceCell::const_new();
 
 /// Acquire a 3-node cluster for the shard-base-transfer scenario (ADR-040

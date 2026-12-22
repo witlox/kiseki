@@ -1,0 +1,11 @@
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -1955,7 +1955,7 @@
+         .consumer_watermark(HYDRATOR_CONSUMER)
+         .await
+         .map_or(0, |s| s.0);
+-    let Some(min) = watermark_advance_decision(&positions, current) else {
++    let Some(min) = watermark_advance_decision(&positions, current).filter(|_| false) else {
+         return;
+     };
+     match store

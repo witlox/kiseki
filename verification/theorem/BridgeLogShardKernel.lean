@@ -275,6 +275,57 @@ theorem bridge_I_X3 (E : Exec) (voters : ShardId → List Nat)
     I_X3 E :=
   fun t s hu => hstore t s hu (boundary_below_voters E voters pos h0 hmono hstep t s)
 
+/-! ## `I-L4` from the round's kernel (D27a = (a)) -/
+
+/-- **`I-L4`** from `watermark_admits`, as the shipped round decides it.
+
+    Under D27a = (a), a shard's derived views are the hydrators of its
+    replica-holding members (voters and learners), each with its applied
+    position as watermark. The leader's round advances `b` only when the
+    kernel admits the new boundary against every member's reported
+    position (`hstep`), and a reported position is at most the reporting
+    member's view watermark after the step (`hderived`: reports lag the
+    applied position). The other four conjuncts are named hypotheses
+    rather than kernel results: no pin is live on the shipped path
+    (`hpins`, D2: pins are unbuilt), the audit capture point bounds the
+    boundary (`haudit`, D1), the advance is a quorum-committed proposal
+    (`hquorum`), and the shard base is transferable (`htransfer`,
+    ADR-040 §D6.2). `members s` does not vary with time: it is the
+    membership the round gathered, and a member added between that
+    gather and the commit is not covered by `hstep`; it joins through the
+    transferable base (`htransfer`), so `hderived` is assumed for it. -/
+theorem bridge_I_L4_members (E : Exec) (members : ShardId → List Nat)
+    (pos : Nat → ShardId → Nat → Nat)
+    (hstep : ∀ t s, ((E.sys t).shards s).b < ((E.sys (t + 1)).shards s).b →
+      ∀ v, v ∈ members s → SatisfiesIX3Admits ((E.sys (t + 1)).shards s).b
+        ((E.sys t).shards s).b (pos t s v) true)
+    (hderived : ∀ t s, ∀ X ∈ (E.sys (t + 1)).derived, X.shard = s →
+      ∃ v, v ∈ members s ∧ pos t s v ≤ X.w)
+    (hpins : ∀ t s, ((E.sys t).shards s).b < ((E.sys (t + 1)).shards s).b →
+      ∀ p ∈ (E.sys (t + 1)).pins, p.shard ≠ s)
+    (haudit : ∀ t s, ((E.sys t).shards s).b < ((E.sys (t + 1)).shards s).b →
+      ((E.sys (t + 1)).shards s).b ≤ ((E.sys (t + 1)).shards s).auditW)
+    (hquorum : ∀ t s, ((E.sys t).shards s).b < ((E.sys (t + 1)).shards s).b →
+      E.cfg.maj (.shard s) ≤ (E.sys (t + 1)).copies (.shard s))
+    (htransfer : ∀ t s, ((E.sys t).shards s).b < ((E.sys (t + 1)).shards s).b →
+      ((E.sys (t + 1)).shards s).transferable = true) :
+    I_L4 E := by
+  intro t s hlt
+  refine ⟨?_, ?_, haudit t s hlt, hquorum t s hlt, htransfer t s hlt⟩
+  · intro X hX hXs
+    obtain ⟨v, hv, hle⟩ := hderived t s X hX hXs
+    exact Nat.le_trans ((hstep t s hlt v hv).mp rfl).2 hle
+  · intro p hp hps _
+    exact absurd hps (hpins t s hlt p hp)
+
+/-- Non-vacuity: a member at 12 admits an advance from 7 to 10, and a
+    view at 11 is then above the new boundary. -/
+theorem witness_members_admit :
+    SatisfiesIX3Admits 10 7 12 true ∧ 10 ≤ 11 := by
+  refine ⟨?_, by decide⟩
+  unfold SatisfiesIX3Admits
+  exact ⟨fun _ => ⟨by decide, by decide⟩, fun _ => rfl⟩
+
 /-! ## `I-C2`: a referenced chunk is never released -/
 
 /-- How production drops a chunk: only after the kernel tombstoned its row,

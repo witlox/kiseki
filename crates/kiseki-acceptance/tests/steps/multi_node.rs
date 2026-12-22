@@ -2782,6 +2782,230 @@ async fn then_wiped_follower_caught_up(w: &mut KisekiWorld) {
     assert_caught_up(w, id, "d62_keys", "I-L4, ADR-040 §D6.2").await;
 }
 
+// ---------------------------------------------------------------------------
+// I-L4 (D4): the watermark round gathers learners as well as voters. Under
+// D27a = (a) a shard's derived views are the hydrators over its replicas,
+// and ADR-026 makes every node outside a namespace shard's 3 voters a
+// learner that hydrates. A round over voters only prunes past a paused
+// learner, which must then install a shard base (or halt) when it resumes.
+// ---------------------------------------------------------------------------
+
+#[given("a 4-node kiseki cluster with a fast watermark round")]
+async fn given_4_node_fast_watermark(w: &mut KisekiWorld) {
+    let cluster_arc = crate::steps::cluster_harness::acquire_cluster_4_fast_watermark()
+        .await
+        .expect("failed to start the fast-watermark 4-node cluster");
+    let guard = cluster_arc.lock_owned().await;
+    assert!(
+        guard.leader_id().await.is_some(),
+        "4-node cluster has no leader"
+    );
+    w.cluster.cluster_guard = Some(guard);
+}
+
+/// The namespace's (single) shard: its leader and its one learner, read
+/// from the shard's leader view on node 1.
+async fn ns_shard_roles(w: &KisekiWorld) -> (u64, u64) {
+    let sid = w.cluster.name_index_state["fwd_shard_ids"]
+        .split(',')
+        .next()
+        .expect("no shard id")
+        .to_owned();
+    let (port, http) = {
+        let g = cluster(w);
+        let n = g.node(1);
+        (n.ports.metrics, n.http.clone())
+    };
+    let url = format!("http://127.0.0.1:{port}/cluster/shards/{sid}/leader");
+    let json: serde_json::Value = http
+        .get(&url)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("GET {url}: {e}"))
+        .json()
+        .await
+        .unwrap_or_default();
+    let ids = |k: &str| -> Vec<u64> {
+        json.get(k)
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(serde_json::Value::as_u64).collect())
+            .unwrap_or_default()
+    };
+    let voters = ids("voters");
+    let learners: Vec<u64> = ids("raft_members")
+        .into_iter()
+        .filter(|m| !voters.contains(m))
+        .collect();
+    assert_eq!(learners.len(), 1, "expected one learner: {json}");
+    let leader = json.get("leader_id").and_then(serde_json::Value::as_u64);
+    (
+        leader.unwrap_or_else(|| panic!("no shard leader: {json}")),
+        learners[0],
+    )
+}
+
+/// The namespace shard's delta GC boundary as node `id` reports it.
+async fn ns_gc_boundary(w: &KisekiWorld, id: u64) -> u64 {
+    let sid = w.cluster.name_index_state["fwd_shard_ids"]
+        .split(',')
+        .next()
+        .expect("no shard id")
+        .to_owned();
+    let (port, http) = {
+        let g = cluster(w);
+        let n = g.node(id);
+        (n.ports.metrics, n.http.clone())
+    };
+    let url = format!("http://127.0.0.1:{port}/cluster/shards/{sid}/leader");
+    let json: serde_json::Value = http
+        .get(&url)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("GET {url}: {e}"))
+        .json()
+        .await
+        .unwrap_or_default();
+    json.get("gc_boundary")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_else(|| panic!("no gc_boundary on node-{id}: {json}"))
+}
+
+#[given("the namespace shard's learner has its hydrator paused")]
+async fn given_learner_paused(w: &mut KisekiWorld) {
+    let (leader, learner) = ns_shard_roles(w).await;
+    set_hydrator_paused(cluster(w).node(learner), true).await;
+    w.cluster
+        .name_index_state
+        .insert("paused_follower".to_owned(), learner.to_string());
+    w.cluster
+        .name_index_state
+        .insert("ns_leader".to_owned(), leader.to_string());
+}
+
+#[when(
+    regex = r"^a client writes (\d+) objects to the namespace via its shard leader and the watermark rounds run$"
+)]
+async fn when_writes_to_ns(w: &mut KisekiWorld, n: usize) {
+    let bucket = w.cluster.name_index_state["fwd_bucket"].clone();
+    let leader: u64 = w.cluster.name_index_state["ns_leader"].parse().unwrap();
+    let stamp = unique_key();
+    let keys: Vec<String> = (0..n).map(|i| format!("l4m-{stamp}-{i}")).collect();
+    let (base, http) = {
+        let g = cluster(w);
+        let nd = g.node(leader);
+        (nd.s3_base.clone(), nd.http.clone())
+    };
+    for k in &keys {
+        let url = format!("{base}/{bucket}/{k}");
+        let r = http
+            .put(&url)
+            .body(format!("body-{k}"))
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("PUT {url}: {e}"));
+        assert!(r.status().is_success(), "PUT {url}: {}", r.status());
+    }
+    w.cluster
+        .name_index_state
+        .insert("l4m_keys".to_owned(), keys.join(","));
+    // Several 500 ms rounds run while the learner lags.
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+}
+
+#[when("the learner's hydrator is resumed")]
+async fn when_learner_resumed(w: &mut KisekiWorld) {
+    // The boundary as it stands at the resume: rounds during the pause may
+    // legitimately raise it up to the paused learner's position, so
+    // progress is measured from here, not from the pause.
+    let leader: u64 = w.cluster.name_index_state["ns_leader"].parse().unwrap();
+    let at_resume = ns_gc_boundary(w, leader).await;
+    w.cluster
+        .name_index_state
+        .insert("l4m_boundary_at_resume".to_owned(), at_resume.to_string());
+    let id = paused_follower(w);
+    set_hydrator_paused(cluster(w).node(id), false).await;
+}
+
+/// The lemma's observable: nothing the learner still needed was pruned,
+/// so it catches up by replay, installs no shard base and does not halt.
+#[then("the learner serves every object by replay, without installing a shard base, and pruning resumes")]
+async fn then_learner_replayed(w: &mut KisekiWorld) {
+    let id = paused_follower(w);
+    let bucket = w.cluster.name_index_state["fwd_bucket"].clone();
+    let keys: Vec<String> = w.cluster.name_index_state["l4m_keys"]
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    let (base, http, metrics) = {
+        let g = cluster(w);
+        let nd = g.node(id);
+        (nd.s3_base.clone(), nd.http.clone(), nd.ports.metrics)
+    };
+    for k in &keys {
+        let url = format!("{base}/{bucket}/{k}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            if let Ok(r) = http.get(&url).send().await {
+                if r.status().is_success() {
+                    let body = r.text().await.unwrap_or_default();
+                    assert_eq!(body, format!("body-{k}"), "node-{id} {url}");
+                    break;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "node-{id} never served {url}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+    let url = format!("http://127.0.0.1:{metrics}/metrics");
+    let body = http
+        .get(&url)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("GET {url}: {e}"))
+        .text()
+        .await
+        .unwrap_or_default();
+    let sum = |name: &str| -> u64 {
+        body.lines()
+            .filter(|l| l.starts_with(name))
+            .filter_map(|l| l.split_whitespace().last()?.parse::<f64>().ok())
+            .map(|v| v as u64)
+            .sum()
+    };
+    assert_eq!(
+        sum("kiseki_composition_hydrator_base_installs_total"),
+        0,
+        "I-L4: node-{id}, a learner, installed a shard base: the boundary passed its hydrator"
+    );
+    assert_eq!(
+        sum("kiseki_composition_hydrator_stalled"),
+        0,
+        "I-L4: node-{id}'s hydrator halted: the boundary passed it"
+    );
+    // Progress: with every member caught up, the rounds advance the
+    // boundary past where it stood when the learner resumed. A round that
+    // never advanced would pass the safety checks above vacuously.
+    let leader: u64 = w.cluster.name_index_state["ns_leader"].parse().unwrap();
+    let at_resume: u64 = w.cluster.name_index_state["l4m_boundary_at_resume"]
+        .parse()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let now = ns_gc_boundary(w, leader).await;
+        if now > at_resume {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "I-L4 progress: the boundary stayed at {now} (was {at_resume} at the resume) after the learner caught up"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
 #[then("that follower installed a shard base")]
 async fn then_wiped_follower_installed_base(w: &mut KisekiWorld) {
     let id = d62_follower(w);

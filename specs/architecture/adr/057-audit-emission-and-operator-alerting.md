@@ -1,6 +1,6 @@
 # ADR-057: Audit emission at the enforcement points, and an operator alerting seam
 
-**Status**: Accepted (rev 3 — R1 narrowed 2026-12-15 by `specs/theorem.md` G19; see R1).
+**Status**: Accepted (rev 4 — R1 moved to route (a) at request by owner decision 2026-12-21; rev 3 narrowed it 2026-12-15 by `specs/theorem.md` G19; see R1).
 **Date**: 2026-12-13. Rev 2 same day — open questions 1–4 decided.
 **Deciders**: Architect. Adversarial review required before implementation.
 **Context**: ADR-021 (telemetry + audit), ADR-038 §D4.2 (security posture
@@ -372,6 +372,20 @@ an audit copy is a second record of the same fact with its own drift risk.
 > that point instead of waiving it, and the consequence below — "only one
 > new variant" — no longer holds: a topology variant is needed at GC time.
 > `specs/theorem.md` §4 (A), route (c), and §7 G19.
+>
+> **Rev 4 (owner decision, 2026-12-21): every topology change is recorded
+> by route (a), at request.** This covers split, merge and map updates
+> (`CreateNamespace` included). They are recorded the way storage-admin
+> actions are, as an `AdminAction` audit record written synchronously
+> with the request. This supersedes rev 3's deferral to GC time, and
+> I-A4 is no longer needed for topology history.
+> - Records are automatic, with no operator work, and topology changes
+>   are rare against D32b's rate.
+> - The rows "shard split … withdrawn, R1" in §1 and the consequence
+>   below describe rev 2 and are kept as history.
+> - `specs/theorem.md`'s E_sec table carries the current route.
+> - The decision is recorded in `specs/implementation/enforcement-parity.md`
+>   ("Owner decision, 2026-12-21: R1 rev 4").
 
 Consequence: **only one new `AuditEventType` variant**,
 `ReplicationBlocked`. The enum goes from 18 to 19, not 20. §1's shard-split

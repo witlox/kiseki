@@ -1,0 +1,21 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -1810,11 +1810,12 @@
+     let positions = Arc::clone(&ctx.positions);
+     let peers = ctx.peers.clone();
+     let local = ctx.local_node;
+-    tokio::spawn(async move {
+-        advance_hydrator_watermark_round(shard_id, &store, &positions, &peers, local, &mut warned)
+-            .await;
+-        warned
+-    })
++    tokio::task::block_in_place(|| {
++        tokio::runtime::Handle::current().block_on(advance_hydrator_watermark_round(
++            shard_id, &store, &positions, &peers, local, &mut warned,
++        ));
++    });
++    tokio::spawn(async move { warned })
+ }
+ 
+ /// P3 / I-L4 — the leader's watermark-advance decision, pure for
