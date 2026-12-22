@@ -15854,3 +15854,46 @@ review.
 only, not an approval; there is no revoke; `GET /admin/chunk/{id}` is open and
 unrecorded, and tells anyone who holds a chunk id its size, refcount and creation
 time (finding 9, predates this slice).
+
+### I-A7 step 6: the classes nothing produces, and "policy-enforcement denial" (2026-12-23, open)
+
+**Read, not yet built.** Slice 5 is PR #529.
+
+**Proposed analyst ruling, for the adversary review.** A policy-enforcement
+denial is a refusal of a request that is authenticated, authorized and well
+formed, made because of a policy an administrator set: a quota, a compliance
+tag, a retention hold, a residency rule, a namespace's flag. A failed identity
+or authorization check is not one: it is an authentication event, and on the
+native path `I-NG7`'s security-failure event. `BridgeNativeGatewaySemantics.lean`
+puts every boundary refusal in the `policy` class, which is wider than this and
+does not contradict it.
+
+**What refuses by policy today:**
+
+| Policy | Where | State |
+|---|---|---|
+| Quota ceiling, at creation of a project or workload | `tenant.rs` `validate_quota`, inside the audited effect | recorded as the outcome |
+| Quota, on a write | `check_quota_consumption` | no caller |
+| Compliance tag against a shred | `check_shred_allowed` | no caller |
+| Data residency | `FederationError::DataResidencyViolation` | never constructed |
+| Trusted-compute flag (native) | ticket fields only | no check exists |
+| Advisory policy violation | `AdvisoryAuditEvent::PolicyViolation` | `I-WA8`'s class |
+| Retention hold against chunk GC | `ChunkError::RetentionHoldActive` | an internal GC step, not a request |
+
+**Key-lifecycle classes with no producer:** `MemGateway::wipe_decrypt_cache`,
+`TenantKeyGroup::rotate_kek` and `run_rotation_monitor` have no production
+caller; no provider configuration or migration path was found.
+`TenantKeyCache` drops a key when its TTL ends or when the keyserver answers
+that the tenant is shredded. Proposed: that is expiry, not the wipe of ADR-057
+R4, because the entry is past its TTL either way and the shred is recorded.
+
+**To build:** a gate that names each absent producer and fails when one gains a
+production caller, so that the row cannot stay WIRED while a class goes
+unrecorded. Its test adds a caller and expects the failure.
+
+**Checked since:** the HTTP creation routes judge the quota inside the audited
+effect (`admin_change_audited`), so a refusal is recorded. The keyserver never
+looks at a retention hold before a shred, so no such refusal exists to record;
+the missing check is `I-K22`'s and ADR-010 §3's, not this row's.
+
+**Still to check:** other refusals by namespace policy on the write path.
