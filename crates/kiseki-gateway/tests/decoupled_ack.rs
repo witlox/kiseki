@@ -355,6 +355,101 @@ async fn posix_read_waits_for_the_leaders_barrier() {
     assert_eq!(posix.data, plaintext);
 }
 
+/// I-V3 (FUSE escalation): the FUSE client reaches the server over the
+/// native tcp-framed transport. Its `_posix` verbs must not be fast-acked
+/// (ADR-047 F-3: POSIX never acks ahead of the commit) and must meet the
+/// POSIX read floor; the object verbs keep their object semantics.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_posix_verbs_are_not_fast_acked_and_meet_the_read_floor() {
+    use kiseki_gateway::native::tcp_framed::dispatch::dispatch_verb;
+    use kiseki_proto::native_contract::wire_tcp_framed::WireStatus;
+    use kiseki_proto::v1::native as np;
+
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let signing = Arc::new(kiseki_gateway::native::SigningKeys::new(
+        &SystemMasterKey::new([0x42; 32], KeyEpoch(1)),
+        60_000,
+    ));
+    let server =
+        kiseki_gateway::native::ServerImpl::new(Arc::new(gw) as Arc<dyn GatewayOps>, signing);
+    let principal = kiseki_gateway::native::tcp_framed::TcpFramedPrincipal::new(
+        "",
+        kiseki_proto::native_contract::ConnectionId(0),
+    );
+    let ctrl = |key: u8| np::ControlFields {
+        tenant_id: Some(kiseki_proto::v1::OrgId {
+            value: test_tenant().0.to_string(),
+        }),
+        idempotency_key: vec![key; 16],
+        workflow_ref: String::new(),
+        cache_hint: None,
+        conditional: None,
+        forwarded_from_node: None,
+    };
+    let ns = || {
+        Some(kiseki_proto::v1::NamespaceId {
+            value: test_namespace().0.to_string(),
+        })
+    };
+    let put = |name: &str, key: u8| {
+        postcard::to_allocvec(&np::PutObjectRequest {
+            control: Some(ctrl(key)),
+            namespace_id: ns(),
+            name: name.to_owned(),
+            data: Vec::new(),
+        })
+        .unwrap()
+    };
+
+    // A POSIX put commits before it is acknowledged.
+    let (st, meta, _) = dispatch_verb(
+        &server,
+        &principal,
+        "put_object_posix",
+        &put("fuse-file", 1),
+        b"posix",
+    )
+    .await;
+    assert_eq!(st, WireStatus::Ok, "{}", String::from_utf8_lossy(&meta));
+    assert_eq!(
+        log.intent_calls.load(Ordering::SeqCst),
+        0,
+        "a POSIX put was fast-acked"
+    );
+    assert_eq!(log.sync_calls.load(Ordering::SeqCst), 1);
+    let comp = postcard::from_bytes::<np::PutObjectResponse>(&meta)
+        .unwrap()
+        .composition_id;
+
+    // The object verb keeps the fast ack.
+    let (st, _, _) =
+        dispatch_verb(&server, &principal, "put_object", &put("s3-key", 2), b"obj").await;
+    assert_eq!(st, WireStatus::Ok);
+    assert_eq!(log.intent_calls.load(Ordering::SeqCst), 1);
+
+    // A POSIX get below the leader's barrier is not served.
+    let get = postcard::to_allocvec(&np::GetObjectRequest {
+        control: Some(ctrl(3)),
+        namespace_id: ns(),
+        range_start: 0,
+        range_end: 0,
+        key: Some(np::get_object_request::Key::CompositionId(comp.unwrap())),
+    })
+    .unwrap();
+    log.barrier.store(9, Ordering::SeqCst);
+    let (st, _, _) = dispatch_verb(&server, &principal, "get_object_posix", &get, b"").await;
+    assert_ne!(
+        st,
+        WireStatus::Ok,
+        "a POSIX get below the barrier was served"
+    );
+    log.barrier.store(0, Ordering::SeqCst);
+    let (st, _, bulk) = dispatch_verb(&server, &principal, "get_object_posix", &get, b"").await;
+    assert_eq!(st, WireStatus::Ok);
+    assert_eq!(bulk, b"posix");
+}
+
 /// I-CS2: an object read is served only from a store confirmed, within the
 /// namespace's effective staleness bound, to cover the shard's log. The
 /// verified `is_within_staleness_bound` decides whether to refresh the

@@ -892,6 +892,7 @@ mod concurrency_tests {
             tier_policy: Vec::new(),
 
             size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+            read_staleness_pref_ms: None,
         });
         let chunks = ChunkStore::new();
         let master_key = SystemMasterKey::new([0xCC; 32], KeyEpoch(1));

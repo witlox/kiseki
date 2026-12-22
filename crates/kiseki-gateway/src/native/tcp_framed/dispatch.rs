@@ -116,7 +116,10 @@ pub async fn dispatch_verb(
     match verb_tag {
         // ---------------- Object verbs ----------------
         // Request-bulk verb: PutObjectRequest.data ← req_bulk.
-        "put_object" => {
+        // `put_object_posix` is the FUSE client's verb: the same request,
+        // never fast-acked (I-V3, the FUSE escalation; the name carries the
+        // surface because the postcard wire has no room for a new field).
+        "put_object" | "put_object_posix" => {
             let mut req: np::PutObjectRequest = match postcard::from_bytes(req_meta) {
                 Ok(r) => r,
                 Err(e) => return protocol_error("put_object", e),
@@ -126,7 +129,12 @@ pub async fn dispatch_verb(
             // server reassembles here. One memcopy from the wire
             // buffer into the Vec<u8> of the request struct.
             req.data = req_bulk.to_vec();
-            match server.put_object(principal, req).await {
+            let surface = if verb_tag == "put_object_posix" {
+                crate::ops::WriteSurface::Fuse
+            } else {
+                crate::ops::WriteSurface::Native
+            };
+            match server.put_object_as(principal, req, surface).await {
                 Ok(resp) => match postcard::to_allocvec(&resp) {
                     Ok(meta) => (WireStatus::Ok, meta, Vec::new()),
                     Err(e) => internal_encode_error("put_object", e),
@@ -135,12 +143,19 @@ pub async fn dispatch_verb(
             }
         }
         // Response-bulk verb: GetObjectResponse.data → bulk.
-        "get_object" => {
+        // `get_object_posix`: the FUSE client's read, which meets the POSIX
+        // read floor first (I-V3, the FUSE escalation).
+        "get_object" | "get_object_posix" => {
             let req: np::GetObjectRequest = match postcard::from_bytes(req_meta) {
                 Ok(r) => r,
                 Err(e) => return protocol_error("get_object", e),
             };
-            match server.get_object(principal, req).await {
+            let surface = if verb_tag == "get_object_posix" {
+                crate::ops::ReadSurface::Posix
+            } else {
+                crate::ops::ReadSurface::Object
+            };
+            match server.get_object_as(principal, req, surface).await {
                 Ok(mut resp) => {
                     // V3 hot path: take the bulk OUT of the response
                     // before postcard-encoding, ship it raw on the

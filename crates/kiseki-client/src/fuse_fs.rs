@@ -291,7 +291,8 @@ impl<G: GatewayOps> KisekiFuse<G> {
             composition_id: *composition_id,
             offset,
             length: u64::from(size),
-            surface: kiseki_gateway::ops::ReadSurface::Object,
+            // I-V3: a FUSE read is a POSIX read; it meets the read floor.
+            surface: kiseki_gateway::ops::ReadSurface::Posix,
         }))
         .map(|r| r.data)
         .map_err(|_| libc_eio())
@@ -330,7 +331,8 @@ impl<G: GatewayOps> KisekiFuse<G> {
                     composition_id: old_composition_id,
                     offset: 0,
                     length: old_size,
-                    surface: kiseki_gateway::ops::ReadSurface::Object,
+                    // I-V3: the read-modify-write base is a POSIX read.
+                    surface: kiseki_gateway::ops::ReadSurface::Posix,
                 }))
                 .map(|r| r.data)
                 .map_err(|_| libc_eio())?
@@ -1263,6 +1265,92 @@ mod tests {
     /// Spy gateway counts bytes shipped through `read`/`write`. The
     /// assertion: between create + reset + 1-byte write, we must NOT
     /// transfer the entire file.
+    /// I-V3 (FUSE escalation): every read FUSE issues, the plain read and
+    /// the read-modify-write base, is a POSIX read, so the server applies
+    /// the POSIX read floor (and the native client sends `get_object_posix`).
+    #[test]
+    fn fuse_reads_are_posix_reads() {
+        use std::sync::{Arc, Mutex};
+
+        struct SurfaceSpy {
+            inner: InMemoryGateway,
+            seen: Arc<Mutex<Vec<kiseki_gateway::ops::ReadSurface>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl GatewayOps for SurfaceSpy {
+            async fn read(
+                &self,
+                req: ReadRequest,
+            ) -> Result<kiseki_gateway::ops::ReadResponse, kiseki_gateway::error::GatewayError>
+            {
+                self.seen.lock().unwrap().push(req.surface);
+                self.inner.read(req).await
+            }
+            async fn write(
+                &self,
+                req: WriteRequest,
+            ) -> Result<kiseki_gateway::ops::WriteResponse, kiseki_gateway::error::GatewayError>
+            {
+                self.inner.write(req).await
+            }
+            async fn delete(
+                &self,
+                tenant_id: OrgId,
+                namespace_id: NamespaceId,
+                composition_id: CompositionId,
+            ) -> Result<(), kiseki_gateway::error::GatewayError> {
+                self.inner
+                    .delete(tenant_id, namespace_id, composition_id)
+                    .await
+            }
+        }
+
+        let compositions = CompositionStore::new();
+        compositions.add_namespace(Namespace {
+            id: test_namespace(),
+            tenant_id: test_tenant(),
+            shard_id: ShardId(uuid::Uuid::from_u128(1)),
+            read_only: false,
+            versioning_enabled: false,
+            compliance_tags: Vec::new(),
+            tier_policy: Vec::new(),
+            size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+            read_staleness_pref_ms: None,
+        });
+        let inner = InMemoryGateway::new(
+            compositions,
+            kiseki_chunk::arc_async(ChunkStore::new()),
+            SystemMasterKey::new([0x42; 32], KeyEpoch(1)),
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut fs = KisekiFuse::new(
+            SurfaceSpy {
+                inner,
+                seen: Arc::clone(&seen),
+            },
+            test_tenant(),
+            test_namespace(),
+        );
+        let ino = fs.create("f.txt", b"hello".to_vec()).unwrap();
+        fs.flush(ino).unwrap();
+        // A fresh handle state: the next write loads its base by a read.
+        let mut fs2 = fs;
+        fs2.dirty.clear();
+        let _ = fs2.read(ino, 0, 5).unwrap();
+        fs2.write(ino, 5, b"!").unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert!(
+            seen.len() >= 2,
+            "expected a read and a read-modify-write base: {seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .all(|s| *s == kiseki_gateway::ops::ReadSurface::Posix),
+            "a FUSE read went out as {seen:?}"
+        );
+    }
+
     #[test]
     fn small_write_does_not_re_ship_whole_file() {
         use std::sync::atomic::{AtomicU64, Ordering};

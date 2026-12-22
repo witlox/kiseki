@@ -1143,6 +1143,17 @@ impl<G: GatewayOps> NfsContext<G> {
         {
             tracing::warn!(error = %e, %old_name, "nfs rename: replicated old-name unbind failed");
         }
+        // Adversary F1: a rename over an existing name replaces it. Retire
+        // the target's replicated binding too, or `lookup_by_name` (which
+        // prefers a differing replicated binding, M3) would resolve the
+        // target to the overwritten file.
+        if let Err(e) = self
+            .gateway
+            .unbind_name(self.tenant_id, self.namespace_id, new_name)
+            .await
+        {
+            tracing::warn!(error = %e, %new_name, "nfs rename: replicated target unbind failed");
+        }
         Ok(())
     }
 
@@ -1362,6 +1373,22 @@ mod tests {
         );
         let nfs_gw = NfsGateway::new(gw);
         NfsContext::new(nfs_gw, tenant, ns)
+    }
+
+    /// Adversary F1 (regression from M3): `mv A B` over an existing `B` must
+    /// resolve `B` to `A`'s composition. Rename unbinds only the old name in
+    /// the replicated index, so `B`'s replicated binding still named the
+    /// overwritten file, and M3 preferred it: the atomic-replace pattern
+    /// read back the old content.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rename_over_an_existing_name_resolves_to_the_renamed_file() {
+        let ctx = ctx();
+        let _ = ctx.write_named("B", vec![b'o'; 100]).await.expect("old B");
+        let (a_fh, a_resp) = ctx.write_named("A", vec![b'n'; 200]).await.expect("new A");
+        ctx.rename_file("A", "B").await.expect("mv A B");
+        let (fh, attrs) = ctx.lookup_by_name("B").await.expect("lookup B");
+        assert_eq!(fh, a_fh, "B resolved to the overwritten file");
+        assert_eq!(attrs.size, u64::from(a_resp.count));
     }
 
     /// I-V3 (review M3): a name another surface rebinds (an S3 PUT of the

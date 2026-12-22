@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1149,7 +1149,7 @@
+         // target to the overwritten file.
+         if let Err(e) = self
+             .gateway
+-            .unbind_name(self.tenant_id, self.namespace_id, new_name)
++            .unbind_name(self.tenant_id, self.namespace_id, old_name) // MUTANT: target binding kept
+             .await
+         {
+             tracing::warn!(error = %e, %new_name, "nfs rename: replicated target unbind failed");

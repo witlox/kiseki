@@ -494,6 +494,7 @@ fn handle_mount(args: &[String]) {
             tier_policy: Vec::new(),
 
             size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+            read_staleness_pref_ms: None,
         });
         let master_key = kiseki_crypto::keys::SystemMasterKey::new(
             [0x42; 32],
