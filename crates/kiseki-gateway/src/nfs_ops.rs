@@ -813,6 +813,42 @@ impl<G: GatewayOps> NfsContext<G> {
         Ok((fh, resp))
     }
 
+    /// Serve `name`'s replicated binding to `comp_id` and prime `dir_index`
+    /// with it, so later ops fast-path and READDIR surfaces it.
+    async fn adopt_replicated_binding(
+        &self,
+        name: &str,
+        comp_id: CompositionId,
+    ) -> (FileHandle, NfsAttrs) {
+        let size = self
+            .gateway
+            .list(self.tenant_id, self.namespace_id)
+            .await
+            .ok()
+            .and_then(|entries| {
+                entries
+                    .into_iter()
+                    .find(|(cid, _)| *cid == comp_id)
+                    .map(|(_, sz)| sz)
+            })
+            .unwrap_or(0);
+        let fh = self
+            .handles
+            .file_handle(self.namespace_id, self.tenant_id, comp_id);
+        self.dir_index
+            .insert(self.namespace_id, name.to_owned(), fh, comp_id, size);
+        let attrs = NfsAttrs {
+            file_type: FileType::Regular,
+            size,
+            mode: 0o644,
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            fileid: u64::from_le_bytes(comp_id.0.as_bytes()[..8].try_into().unwrap_or([0; 8])),
+        };
+        (fh, attrs)
+    }
+
     /// Look up a file by name in the namespace. Returns handle + attrs.
     pub async fn lookup_by_name(&self, name: &str) -> Option<(FileHandle, NfsAttrs)> {
         // 1) NFS-CREATE'd files and `mkdir`'d subdirs are tracked in
@@ -828,6 +864,11 @@ impl<G: GatewayOps> NfsContext<G> {
         // Defer those to the replicated lookup (1b) below; only fall back
         // to the empty placeholder if that misses too.
         let mut pending_placeholder: Option<(FileHandle, u64)> = None;
+        // I-V3 (review M3): a non-empty regular hit is checked against the
+        // replicated binding below before it is served. Another surface
+        // (an S3 PUT of the same key) rebinds the name there and never
+        // touches this node's `dir_index`.
+        let mut local_regular: Option<crate::nfs_dir::DirEntry> = None;
         if let Some(entry) = self.dir_index.lookup(self.namespace_id, name) {
             let fileid = u64::from_le_bytes(entry.file_handle[..8].try_into().unwrap_or([0; 8]));
             let is_dir = self.handles.is_directory(&entry.file_handle);
@@ -838,13 +879,11 @@ impl<G: GatewayOps> NfsContext<G> {
             // defer it (don't return) so the replicated lookup below can
             // surface the DS-COMMIT'd bytes + name. Dirs, symlinks, and
             // non-empty files are authoritative here.
-            if is_dir || is_lnk || entry.size > 0 {
+            if is_dir || is_lnk {
                 let (file_type, size, mode, nlink) = if is_dir {
                     (FileType::Directory, 4096, 0o755, 2)
-                } else if is_lnk {
-                    (FileType::Symlink, entry.size, 0o777, 1)
                 } else {
-                    (FileType::Regular, entry.size, 0o644, 1)
+                    (FileType::Symlink, entry.size, 0o777, 1)
                 };
                 let attrs = NfsAttrs {
                     file_type,
@@ -857,7 +896,11 @@ impl<G: GatewayOps> NfsContext<G> {
                 };
                 return Some((entry.file_handle, attrs));
             }
-            pending_placeholder = Some((entry.file_handle, fileid));
+            if entry.size > 0 {
+                local_regular = Some(entry);
+            } else {
+                pending_placeholder = Some((entry.file_handle, fileid));
+            }
         }
 
         // 1b) #127: replicated name index. Resolves a name written on
@@ -867,38 +910,23 @@ impl<G: GatewayOps> NfsContext<G> {
         // so `lookup_name` finds it (same store + path S3 GET uses). On
         // a hit, prime the local dir_index so subsequent ops fast-path
         // and READDIR surfaces it.
-        if let Ok(Some(comp_id)) = self
+        let replicated = self
             .gateway
             .lookup_name(self.tenant_id, self.namespace_id, name)
-            .await
-        {
-            let size = self
-                .gateway
-                .list(self.tenant_id, self.namespace_id)
-                .await
-                .ok()
-                .and_then(|entries| {
-                    entries
-                        .into_iter()
-                        .find(|(cid, _)| *cid == comp_id)
-                        .map(|(_, sz)| sz)
-                })
-                .unwrap_or(0);
-            let fh = self
-                .handles
-                .file_handle(self.namespace_id, self.tenant_id, comp_id);
-            self.dir_index
-                .insert(self.namespace_id, name.to_owned(), fh, comp_id, size);
-            let attrs = NfsAttrs {
-                file_type: FileType::Regular,
-                size,
-                mode: 0o644,
-                nlink: 1,
-                uid: 0,
-                gid: 0,
-                fileid: u64::from_le_bytes(comp_id.0.as_bytes()[..8].try_into().unwrap_or([0; 8])),
-            };
-            return Some((fh, attrs));
+            .await;
+        if let Some(entry) = local_regular {
+            // The replicated binding is the same composition, or there is
+            // none (an NFS rename binds the new name only here, a tracked
+            // gap; the lookup failing keeps the old behaviour): serve the
+            // local entry. A different composition falls through and
+            // repoints `dir_index` below.
+            let same = matches!(&replicated, Ok(Some(c)) if *c == entry.composition_id);
+            if same || !matches!(&replicated, Ok(Some(_))) {
+                return Some((entry.file_handle, regular_attrs(&entry)));
+            }
+        }
+        if let Ok(Some(comp_id)) = replicated {
+            return Some(self.adopt_replicated_binding(name, comp_id).await);
         }
 
         // 2) Phase 15c.3: composition-by-UUID lookup. S3 PUT'd
@@ -1277,6 +1305,19 @@ pub struct ReadDirEntry {
     pub name: String,
 }
 
+/// The attributes of a regular file served from its `dir_index` entry.
+fn regular_attrs(entry: &crate::nfs_dir::DirEntry) -> NfsAttrs {
+    NfsAttrs {
+        file_type: FileType::Regular,
+        size: entry.size,
+        mode: 0o644,
+        nlink: 1,
+        uid: 0,
+        gid: 0,
+        fileid: u64::from_le_bytes(entry.file_handle[..8].try_into().unwrap_or([0; 8])),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! Unit tests for the NFS write-buffer + flush_writes path.
@@ -1321,6 +1362,47 @@ mod tests {
         );
         let nfs_gw = NfsGateway::new(gw);
         NfsContext::new(nfs_gw, tenant, ns)
+    }
+
+    /// I-V3 (review M3): a name another surface rebinds (an S3 PUT of the
+    /// same key, which binds the name in the replicated index but never
+    /// touches this node's `dir_index`) must resolve to the new
+    /// composition. A non-empty `dir_index` hit used to be returned without
+    /// asking the replicated index, so a POSIX read after the overwrite
+    /// served the old bytes although the read floor had applied the new
+    /// binding.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_rebound_by_another_surface_resolves_to_the_new_composition() {
+        let ctx = ctx();
+        let (old_fh, _) = ctx
+            .write_named("shared-key", vec![b'A'; 1024])
+            .await
+            .expect("nfs write");
+        let resp = ctx
+            .gateway
+            .write(crate::nfs::NfsWriteRequest {
+                tenant_id: ctx.tenant_id,
+                namespace_id: ctx.namespace_id,
+                data: vec![b'B'; 2048],
+                comp_id_override: None,
+                name: Some("shared-key".to_owned()),
+            })
+            .await
+            .expect("other-surface write");
+
+        let (fh, attrs) = ctx
+            .lookup_by_name("shared-key")
+            .await
+            .expect("lookup after the overwrite");
+        let want = ctx
+            .handles
+            .file_handle(ctx.namespace_id, ctx.tenant_id, resp.composition_id);
+        assert_ne!(fh, old_fh, "the stale node-local binding was served");
+        assert_eq!(
+            fh, want,
+            "resolves the composition the name is bound to now"
+        );
+        assert_eq!(attrs.size, 2048);
     }
 
     /// #127 (pNFS half) read-side guard. The kernel pNFS write path leaves
