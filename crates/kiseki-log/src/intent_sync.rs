@@ -111,6 +111,17 @@ pub const SHARD_BASE_PAGE_TAG: &str = "shard_base_page";
 /// MUST equal this string verbatim.
 pub const READ_BARRIER_TAG: &str = "read_barrier";
 
+/// I-CS2 aux tag: an object read whose node's confirmation is older than
+/// its staleness bound asks the shard leader for a tip confirmed by
+/// openraft `ReadIndex`. Unlike [`READ_BARRIER_TAG`] it runs no recovery
+/// round and drains no intents: I-CS2 bounds the log, not pending intents.
+/// Request `()`, response `postcard(u64)`; a node that cannot confirm one
+/// (not leader, `ReadIndex` failed) answers `ParseError`.
+///
+/// Wire-compat coupling: `kiseki_raft::transport_metrics::op::READ_INDEX`
+/// MUST equal this string verbatim.
+pub const READ_INDEX_TAG: &str = "read_index";
+
 /// Serves one [`READ_BARRIER_TAG`] request on this node: the barrier
 /// position, or `None` when this node cannot give one.
 pub type ReadBarrierFn = Arc<dyn Fn() -> BoxFuture<'static, Option<u64>> + Send + Sync>;
@@ -352,10 +363,20 @@ pub fn build_shard_aux_dispatcher(
     shard_id: ShardId,
     base_source: SharedShardBaseSource,
     barrier: ReadBarrierFn,
+    read_index: ReadBarrierFn,
 ) -> ShardDispatch {
     let intents = build_intent_dispatcher(store);
     Arc::new(
         move |tag: &str, payload: &[u8]| -> BoxFuture<'_, DispatchOutcome> {
+            if tag == READ_INDEX_TAG {
+                let read_index = Arc::clone(&read_index);
+                return Box::pin(async move {
+                    match read_index().await {
+                        Some(tip) => encode_ok(&tip),
+                        None => DispatchOutcome::ParseError,
+                    }
+                });
+            }
             if tag == READ_BARRIER_TAG {
                 let barrier = Arc::clone(&barrier);
                 return Box::pin(async move {
@@ -440,6 +461,20 @@ pub async fn fetch_read_barrier(
     tls_config: Option<&Arc<rustls::ClientConfig>>,
 ) -> std::io::Result<u64> {
     rpc_call_aux(addr, shard_id, READ_BARRIER_TAG, tls_config, &()).await
+}
+
+/// Client half of [`READ_INDEX_TAG`] (I-CS2): ask the shard leader at
+/// `addr` for a `ReadIndex`-confirmed tip.
+///
+/// # Errors
+/// Transport/connect failure, a non-`Ok` wire status (the node could not
+/// confirm a tip), or a decode fault.
+pub async fn fetch_read_index(
+    addr: &str,
+    shard_id: ShardId,
+    tls_config: Option<&Arc<rustls::ClientConfig>>,
+) -> std::io::Result<u64> {
+    rpc_call_aux(addr, shard_id, READ_INDEX_TAG, tls_config, &()).await
 }
 
 /// Postcard-encode an `Ok` response body, degrading an encode fault to
@@ -656,6 +691,11 @@ mod tests {
             kiseki_raft::transport_metrics::op::READ_BARRIER,
             "read_barrier tag drift — metric label out of sync"
         );
+        assert_eq!(
+            READ_INDEX_TAG,
+            kiseki_raft::transport_metrics::op::READ_INDEX,
+            "read_index tag drift — metric label out of sync"
+        );
     }
 
     /// A non-trivial append: real `chunk_refs`, payload, operation, and a
@@ -869,6 +909,7 @@ mod tests {
             shard,
             Arc::clone(&base),
             Arc::new(|| Box::pin(async { None })),
+            Arc::new(|| Box::pin(async { None })),
         );
         let req = postcard::to_stdvec(&serde_bytes::ByteBuf::from(vec![1u8, 2, 3])).unwrap();
         assert!(matches!(
@@ -908,6 +949,7 @@ mod tests {
             ShardId(uuid::Uuid::from_u128(1)),
             Arc::new(std::sync::OnceLock::new()),
             Arc::new(|| Box::pin(async { Some(42) })),
+            Arc::new(|| Box::pin(async { Some(7) })),
         );
 
         // Round-trip: request body is `()` (empty postcard), response
@@ -937,6 +979,14 @@ mod tests {
             panic!("expected Ok from the read-barrier arm");
         };
         assert_eq!(postcard::from_bytes::<u64>(&bytes).unwrap(), 42);
+
+        // The I-CS2 read-index arm answers its own closure, not the barrier.
+        let DispatchOutcome::Ok(bytes) =
+            dispatch(READ_INDEX_TAG, &postcard::to_stdvec(&()).unwrap()).await
+        else {
+            panic!("expected Ok from the read-index arm");
+        };
+        assert_eq!(postcard::from_bytes::<u64>(&bytes).unwrap(), 7);
 
         // The intent arms still work through the composed dispatcher...
         let intent = rich_intent(seq(1, 0, 1), None);

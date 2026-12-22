@@ -2865,6 +2865,7 @@ pub async fn run_main(
         tier_policy: Vec::new(),
 
         size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+        read_staleness_pref_ms: None,
     });
     let _ = view_store.write().create_view(kiseki_view::ViewDescriptor {
         view_id: bootstrap_view,

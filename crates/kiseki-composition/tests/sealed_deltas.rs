@@ -96,6 +96,7 @@ fn setup() -> (
         compliance_tags: Vec::new(),
         tier_policy: Vec::new(),
         size_band_pools: NamespaceSizeBandPools::default(),
+        read_staleness_pref_ms: None,
     });
     (inner, codec, sealed, Arc::new(store))
 }

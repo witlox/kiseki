@@ -2689,6 +2689,7 @@ mod tests {
             tier_policy: Vec::new(),
 
             size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+            read_staleness_pref_ms: None,
         });
         let gw = InMemoryGateway::new(
             store,

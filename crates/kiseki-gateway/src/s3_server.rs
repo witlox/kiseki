@@ -914,6 +914,11 @@ async fn head_object<G: GatewayOps + Send + Sync + 'static>(
             Ok(u) => CompositionId(u),
             Err(_) => return StatusCode::NOT_FOUND.into_response(),
         },
+        // I-CS2 / clause (R): a node that cannot meet the read floor
+        // answers unavailable, never absent.
+        Err(crate::error::GatewayError::ServiceUnavailable(_)) => {
+            return (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "5")]).into_response();
+        }
         Err(_) => return StatusCode::NOT_FOUND.into_response(),
     };
 
@@ -934,6 +939,9 @@ async fn head_object<G: GatewayOps + Send + Sync + 'static>(
             ],
         )
             .into_response(),
+        Err(crate::error::GatewayError::ServiceUnavailable(_)) => {
+            (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "5")]).into_response()
+        }
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
 }

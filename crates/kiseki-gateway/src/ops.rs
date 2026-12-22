@@ -17,19 +17,24 @@ pub struct ReadRequest {
     pub offset: u64,
     /// Number of bytes to read.
     pub length: u64,
-    /// The reading protocol's consistency class (I-V3). `Posix` reads
-    /// wait for the shard leader's read barrier; `Object` reads do not.
+    /// The reading protocol's consistency class (I-V3, I-CS2). `Posix`
+    /// reads wait for the shard leader's read barrier; `Object` reads for
+    /// a confirmation within the namespace's staleness bound.
     pub surface: ReadSurface,
 }
 
 /// The consistency class of a read (I-V3, theorem clause (R)).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReadSurface {
-    /// S3 and native object reads: bounded staleness (ADR-014).
+    /// S3 and native object reads: bounded staleness (ADR-014, I-CS2).
     #[default]
     Object,
-    /// NFS and pNFS reads: read-your-writes on any node (ADR-013).
+    /// NFS and pNFS reads: read-your-writes on any node (ADR-013, I-V3).
     Posix,
+    /// A POSIX read whose caller already met the I-V3 floor for this
+    /// request (an `NFSv4` COMPOUND or `NFSv3` procedure checks it once,
+    /// before its first reading op): no second floor.
+    PosixFloorMet,
 }
 
 /// A read response.

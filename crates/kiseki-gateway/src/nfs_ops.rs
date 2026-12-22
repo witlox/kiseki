@@ -477,7 +477,7 @@ impl<G: GatewayOps> NfsContext<G> {
         offset: u64,
         count: u32,
     ) -> Result<NfsReadResponse, GatewayError> {
-        self.read_with_surface(fh, offset, count, crate::ops::ReadSurface::Object)
+        self.read_with_surface(fh, offset, count, crate::ops::ReadSurface::PosixFloorMet)
             .await
     }
 
@@ -1312,6 +1312,7 @@ mod tests {
             tier_policy: Vec::new(),
 
             size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+            read_staleness_pref_ms: None,
         });
         let gw = InMemoryGateway::new(
             store,
@@ -1449,6 +1450,7 @@ mod tests {
             tier_policy: Vec::new(),
 
             size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+            read_staleness_pref_ms: None,
         });
         let gw = Arc::new(InMemoryGateway::new(
             store,

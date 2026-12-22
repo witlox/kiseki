@@ -14132,3 +14132,113 @@ This is the architect pass, read-only, recorded as decided.
   - `ReadSurface::default()` fails open.
 - `make verify-lean` passed after the main build: 158 declarations
   audited, 0 sorryAx, the formal verification suite passed.
+
+#### I-CS2 → WIRED: D27b settled as an architect default (2026-12-22)
+
+Next item after I-V3 (PR #512), per the combined order's item 8 (I-V1, I-V3,
+I-CS2 once D27a was decided). Lemma `I_CS2` (`TheoremLemmas.lean:176`):
+an object read answered at `w` covers every log entry that existed at
+`t − r.bound`. Unit `inplace_view_pin_kernel` (`is_within_staleness_bound`)
+and bridge `BridgeViewPinKernel.bridge_I_CS2` exist; the caller binding does
+not (no production view is BoundedStaleness). Spec form, `theorem.md` (R):
+`now − time(floor) ≤ max(view preference, compliance floor)`.
+
+D27b ("how BoundedStaleness is configured", owner) was never decided and no
+ADR settles it. Per the standing mandate it becomes an architect default,
+extending the 2026-12-18 architect pass ("store the bound replicated, not in
+the in-process `ControlService`"). The owner may reverse it.
+- **Where the preference lives:** a per-namespace `read_staleness_pref_ms`
+  in `NamespaceFidelity`, so it rides `CreateNamespace` through
+  `cluster_control` consensus and survives replay and snapshot install.
+  `#[serde(default)]` keeps older logs and JSON snapshots readable.
+  **Withdrawn the same day** (adversary review #2): control Raft entries
+  are postcard, so `#[serde(default)]` keeps only JSON snapshots readable,
+  and the field would have broken replay of every `CreateNamespace`. The
+  preference stays on `Namespace` only, unreplicated and unset in
+  production. Under
+  D27a = (a) the namespace's composition store is the view, so the
+  namespace is the view descriptor.
+- **Unset:** `DEFAULT_OBJECT_READ_STALENESS_MS = 5000`, the bound the
+  `view-materialization.feature` example uses. ADR-047 promises object reads
+  "eventually consistent within the I-CS2 staleness bound", so a non-zero
+  default is intended; 0 would make every S3 GET a leader round trip.
+- **Effective bound:** the verified `effective_staleness_ms(pref, has_hipaa)`
+  (`inplace_tenant_policy_kernel`, I-K9), over the namespace's compliance
+  tags.
+- **What "fresh as of" means:** per node and shard, `confirmed_at_ms`, this
+  node's wall time when it *requested* a leader-confirmed index (openraft
+  `ReadIndex`) that its hydrator's `last_applied` later reached. The log at
+  that instant is no longer than the index, so the store covers it. Only
+  this node's clock is compared with itself. A read is served iff
+  `is_within_staleness_bound(confirmed_at_ms, now, bound)`. Otherwise the
+  node refreshes, within the read budget, or answers unavailable (S3 503),
+  never absent. A completed I-V3 barrier also stamps it.
+
+Built (2026-12-22, branch `parity/i-cs2`, stacked on #512):
+- `LogOps::read_index` (default 0) and the `read_index` aux tag: a
+  `ReadIndex`-confirmed tip with no recovery round and no drain, served by
+  the leader (`RaftShardStore::object_read_index`).
+- `InMemoryGateway::await_object_read_floor`: object reads (`read` with
+  `ReadSurface::Object`), name lookups and listings meet it. One refresh
+  per shard at a time. A completed I-V3 barrier also stamps the
+  confirmation. S3 HEAD now answers 503, not 404, when the floor cannot be
+  met.
+- `ReadSurface::PosixFloorMet` replaces the NFS paths' use of `Object` to
+  skip a second POSIX floor; `Object` now means the object floor.
+- Evidence:
+  - gateway test
+    `an_object_read_refreshes_once_its_confirmation_is_older_than_the_bound`
+    (red under every mutant: `I-CS2`, `I-CS2-confirmation-not-stamped`,
+    `I-CS2-raw-preference`, `I-CS2-object-read-ungated`, `I-K9`);
+  - scenario "An object read on a lagging follower is not answered older
+    than its staleness bound (I-CS2)", whose mutant
+    `I-CS2-floor-off-bdd` is killed.
+- Verdicts: I-CS2 UNBUILT → **ENFORCED** (the binding passes:
+  `is_within_staleness_bound` cited with its direct caller
+  `await_object_read_floor`), I-K9 UNBUILT → **WIRED** (no HIPAA scenario).
+  The gate reads 13 ENFORCED / 19 WIRED / 13 UNBUILT on this branch.
+- The question of whether `max` lets a compliance floor loosen a stricter
+  preference is escalated to the analyst:
+  `specs/escalations/2026-12-22-compliance-floor-max-loosens-a-stricter-view.md`.
+- `make` rc=0. No kernel or Lean moved, so `make verify-lean` was not run.
+  Adversary review in flight before merge.
+
+**I-CS2 adversary review (2026-12-22): the ENFORCED claim does not hold.**
+Findings, checked against the code:
+- **High #1:** a namespace this node does not know yet gets no floor, so a
+  lagging follower answers 404 or an empty listing. In the Lean model that
+  is `.ok w none`, which `I_CS2` constrains. Closing it needs a confirmed
+  control-plane read the gateway can reach. That is an interface question
+  for the architect, and it is owed.
+- **High #2:** `#[serde(default)]` on a postcard control-log entry breaks
+  replay. The `NamespaceFidelity` field is withdrawn. The four existing
+  fields with the same defect are escalated:
+  `specs/escalations/2026-12-22-serde-default-on-postcard-control-log-entries.md`.
+- **Medium #3:** the kernel was judged at check time, not at answer time.
+  Fixed: it is judged at check time plus twice the read budget. New mutant
+  `I-CS2-no-answer-margin`, killed. The test now uses a 2300 ms preference,
+  because any bound at or below the 2 s margin refreshes on every read.
+- **Medium #7:** I-K9's caller is inert, since no preference is ever set.
+  I-K9 is back to UNBUILT. Its mutant and `I-CS2-raw-preference` were
+  removed, because the HIPAA floor cannot be told apart from the raw
+  preference under the margin.
+- **Low #8:** HEAD's `get_object` leg mapped 503 to 404. Fixed.
+- **Owed:**
+  - #4: shard-map lag after a split, and `ShardNotFound` retried to the
+    deadline;
+  - #5: a rolling upgrade's `UnknownTag`;
+  - #6: refresh queueing, and a hydrator lag over the budget turning object
+    reads into 503s (unmeasured);
+  - FUSE reads, which are `Object` reads.
+
+**Verdicts:**
+- **I-CS2 → WIRED, not ENFORCED.** The binding gate passes, but the
+  lemma has a known violation.
+- **I-K9 stays UNBUILT.**
+- The gate reads 12 ENFORCED / 19 WIRED / 14 UNBUILT.
+
+**Checks re-run after the fixes:**
+- every I-CS2 mutant was re-killed against the reworked test;
+- the `@lemma:I-CS2` scenario passes;
+- `make` is below.
+- `make` rc=0 after the fixes (2026-12-22).

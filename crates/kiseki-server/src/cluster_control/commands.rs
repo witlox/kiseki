@@ -320,6 +320,10 @@ impl NamespaceFidelity {
             compliance_tags: self.compliance_tags.clone(),
             tier_policy: self.tier_policy.clone(),
             size_band_pools: self.size_band_pools.clone(),
+            // I-CS2: not replicated yet. Control Raft entries are postcard,
+            // so a field added to this struct would break replay of every
+            // existing `CreateNamespace` entry; it needs its own command.
+            read_staleness_pref_ms: None,
         }
     }
 }

@@ -55,6 +55,7 @@ fn setup() -> (Arc<MemShardStore>, CompositionStore, ViewStore) {
         compliance_tags: Vec::new(),
         tier_policy: Vec::new(),
         size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+        read_staleness_pref_ms: None,
     });
 
     let mut views = ViewStore::new();

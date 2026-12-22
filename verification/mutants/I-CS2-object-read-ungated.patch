@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2211,9 +2211,7 @@
+             crate::ops::ReadSurface::Posix => {
+                 self.await_posix_read_floor(req.namespace_id).await?;
+             }
+-            crate::ops::ReadSurface::Object => {
+-                self.await_object_read_floor(req.namespace_id).await?;
+-            }
++            crate::ops::ReadSurface::Object => {} // MUTANT: object reads ungated
+             crate::ops::ReadSurface::PosixFloorMet => {}
+         }
+         let composition_lookup_started = std::time::Instant::now();

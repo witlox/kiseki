@@ -346,6 +346,7 @@ mod tests {
             compliance_tags: Vec::new(),
             tier_policy: Vec::new(),
             size_band_pools: crate::namespace::NamespaceSizeBandPools::default(),
+            read_staleness_pref_ms: None,
         });
         Arc::new(store)
     }

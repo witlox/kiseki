@@ -93,7 +93,21 @@ pub struct Namespace {
     /// from ADR-045). Drives `select_pool_for_write` in the gateway
     /// PUT path. Empty (default) inherits the cluster default chain.
     pub size_band_pools: NamespaceSizeBandPools,
+    /// I-CS2 / I-K9: the namespace's object-read staleness preference in
+    /// milliseconds (D27b, architect default 2026-12-22). `None` means
+    /// [`DEFAULT_OBJECT_READ_STALENESS_MS`]. The effective bound is
+    /// `effective_staleness_ms(preference, has_hipaa)`.
+    ///
+    /// Not replicated and not settable in production yet: every production
+    /// path builds `None`. Carrying it through `cluster_control` needs a
+    /// new control command, because control Raft entries are postcard and
+    /// a field added to `CreateNamespace` would break replay.
+    pub read_staleness_pref_ms: Option<u64>,
 }
+
+/// I-CS2: the object-read staleness preference of a namespace that sets
+/// none (D27b, architect default 2026-12-22).
+pub const DEFAULT_OBJECT_READ_STALENESS_MS: u64 = 5000;
 
 impl Namespace {
     /// Effective compliance tags: org-level merged with namespace-level.

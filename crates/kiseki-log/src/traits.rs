@@ -275,6 +275,20 @@ pub trait LogOps: Send + Sync {
         Ok(SequenceNumber(0))
     }
 
+    /// I-CS2: a shard tip confirmed by the shard leader at a moment after
+    /// this call began (openraft `ReadIndex`): every entry in the log when
+    /// the call began is at or below it. Unlike [`Self::read_barrier`] it
+    /// drains no pending intents.
+    ///
+    /// Default `0`, for the same reason as [`Self::read_barrier`]: a store
+    /// with no Raft group is its own single replica.
+    ///
+    /// # Errors
+    /// Shard lookup failure, or no leader able to confirm a tip.
+    async fn read_index(&self, _shard_id: ShardId) -> Result<SequenceNumber, LogError> {
+        Ok(SequenceNumber(0))
+    }
+
     /// The lowest sequence number still visible to readers of this
     /// shard's delta log, after any truncate/compact GC. Returns
     /// `SequenceNumber(0)` for a shard that has either never accepted

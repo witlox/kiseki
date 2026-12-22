@@ -73,6 +73,7 @@ fn fixture() -> Fixture {
             compliance_tags: Vec::new(),
             tier_policy: Vec::new(),
             size_band_pools: NamespaceSizeBandPools::default(),
+            read_staleness_pref_ms: None,
         });
     }
     let chunks = kiseki_chunk::arc_async(ChunkStore::new());

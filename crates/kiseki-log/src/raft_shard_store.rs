@@ -511,6 +511,32 @@ impl RaftShardStore {
             .map_err(|_| LogError::LeaderUnavailable(shard_id))
     }
 
+    /// I-CS2: a shard tip the leader confirmed by `ReadIndex` after this
+    /// call began. Computed here when this node leads the shard; otherwise
+    /// asked of the leader over the [`crate::intent_sync::READ_INDEX_TAG`]
+    /// aux RPC.
+    ///
+    /// # Errors
+    /// [`LogError::ShardNotFound`] for a shard not hosted here;
+    /// [`LogError::LeaderUnavailable`] when no leader can confirm a tip.
+    pub async fn object_read_index(&self, shard_id: ShardId) -> Result<SequenceNumber, LogError> {
+        let store = self.get_shard(shard_id)?;
+        if store.is_leader() {
+            return read_index_tip(shard_id, &store).await;
+        }
+        let leader = store
+            .current_leader_id()
+            .ok_or(LogError::LeaderUnavailable(shard_id))?;
+        let addr = self
+            .peers
+            .get(&leader)
+            .ok_or(LogError::LeaderUnavailable(shard_id))?;
+        crate::intent_sync::fetch_read_index(addr, shard_id, None)
+            .await
+            .map(SequenceNumber)
+            .map_err(|_| LogError::LeaderUnavailable(shard_id))
+    }
+
     /// The `consumer_positions` aux-dispatcher source for `shard_id`
     /// (P3): a closure over the shared node-local report map, re-read
     /// per request.
@@ -552,6 +578,11 @@ impl RaftShardStore {
                     .map(|tip| tip.0)
             })
         });
+        let index_store = Arc::clone(store);
+        let read_index: crate::intent_sync::ReadBarrierFn = Arc::new(move || {
+            let store = Arc::clone(&index_store);
+            Box::pin(async move { read_index_tip(shard_id, &store).await.ok().map(|tip| tip.0) })
+        });
         reg.register_aux(
             shard_id,
             build_shard_aux_dispatcher(
@@ -560,6 +591,7 @@ impl RaftShardStore {
                 shard_id,
                 Arc::clone(&self.shard_base_source),
                 barrier,
+                read_index,
             ),
         );
         tracing::info!(shard_id = %shard_id.0, "shard registered with Raft RPC listener");
@@ -2513,6 +2545,10 @@ impl LogOps for RaftShardStore {
 
     async fn read_barrier(&self, shard_id: ShardId) -> Result<SequenceNumber, LogError> {
         self.posix_read_barrier(shard_id).await
+    }
+
+    async fn read_index(&self, shard_id: ShardId) -> Result<SequenceNumber, LogError> {
+        self.object_read_index(shard_id).await
     }
 
     async fn transfer_shard_leader(&self, shard_id: ShardId, to: u64) -> Result<(), LogError> {

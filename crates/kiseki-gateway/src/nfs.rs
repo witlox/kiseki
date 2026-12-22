@@ -22,7 +22,7 @@ pub struct NfsReadRequest {
     pub offset: u64,
     /// Byte count.
     pub count: u32,
-    /// `Posix` waits for the I-V3 read floor; `Object` means the caller
+    /// `Posix` waits for the I-V3 read floor; `PosixFloorMet` means the caller
     /// already met it (an `NFSv4` COMPOUND checks it once, before its first
     /// reading or mutating op).
     pub surface: crate::ops::ReadSurface,

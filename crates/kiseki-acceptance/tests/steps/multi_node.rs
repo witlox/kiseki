@@ -2586,6 +2586,69 @@ async fn when_follower_resumed(w: &mut KisekiWorld) {
     set_hydrator_paused(guard.node(id), false).await;
 }
 
+// ---------------------------------------------------------------------------
+// I-CS2: bounded staleness for object reads. A write in the log for longer
+// than the bound must be covered by any object read that is answered; a node
+// whose store cannot be confirmed within the bound answers 503, not 404.
+// ---------------------------------------------------------------------------
+
+#[when("the write has been in the log longer than the object-read staleness bound")]
+async fn when_write_older_than_bound(_w: &mut KisekiWorld) {
+    tokio::time::sleep(std::time::Duration::from_millis(
+        kiseki_composition::namespace::DEFAULT_OBJECT_READ_STALENESS_MS + 1500,
+    ))
+    .await;
+}
+
+#[then(regex = r"^an S3 (GET|HEAD) of it on the paused follower answers 503$")]
+async fn then_s3_on_paused_follower_503(w: &mut KisekiWorld, method: String) {
+    let key = w.cluster.name_index_state["l2_key"].clone();
+    let id = paused_follower(w);
+    let guard = cluster(w);
+    let node = guard.node(id);
+    let url = s3_node_url(node, &key);
+    let req = if method == "GET" {
+        node.http.get(&url)
+    } else {
+        node.http.head(&url)
+    };
+    let resp = req
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("{method} {url}: {e}"));
+    let status = resp.status().as_u16();
+    assert_eq!(
+        status, 503,
+        "I-CS2: node-{id} answered {method} {key} with {status}; the write has been in \
+         the log longer than the staleness bound and this node's store is behind it, so \
+         only 503 is allowed (404 is a stale absence)"
+    );
+}
+
+#[then(regex = r"^within (\d+) seconds an S3 GET of it on the paused follower returns its body$")]
+async fn then_s3_on_paused_follower_body(w: &mut KisekiWorld, secs: u64) {
+    let key = w.cluster.name_index_state["l2_key"].clone();
+    let body = w.cluster.name_index_state["l2_body"].clone();
+    let id = paused_follower(w);
+    let guard = cluster(w);
+    let node = guard.node(id);
+    let url = s3_node_url(node, &key);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let mut last = String::new();
+    while std::time::Instant::now() < deadline {
+        if let Ok(resp) = node.http.get(&url).send().await {
+            let status = resp.status();
+            let got = resp.bytes().await.unwrap_or_default();
+            if status.is_success() && got.as_ref() == body.as_bytes() {
+                return;
+            }
+            last = format!("{status}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    panic!("node-{id} never served {key} within {secs}s (last: {last})");
+}
+
 #[then("the follower serves every object written while it was paused, without a stalled hydrator")]
 async fn then_follower_caught_up(w: &mut KisekiWorld) {
     let id = paused_follower(w);
