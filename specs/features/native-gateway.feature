@@ -51,6 +51,8 @@ Feature: Native Gateway Data Service — gRPC data-plane for native clients
     Then client-b is refused as a tenant mismatch
     And tenant "org-pharma" reads the object over S3
     And tenant "org-rival" cannot read the object over S3
+    And the NFS and pNFS DS listeners admit tenant "org-pharma"'s certificate
+    And the NFS and pNFS DS listeners refuse tenant "org-rival"'s certificate
 
   @native @objects
   Scenario: Native object PUT — small payload (≤ inline threshold)

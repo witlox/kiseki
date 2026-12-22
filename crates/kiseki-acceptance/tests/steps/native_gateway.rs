@@ -411,6 +411,72 @@ async fn then_rival_cannot_read_over_s3(w: &mut KisekiWorld, tenant: String) {
     }
 }
 
+/// Opens TLS to node 1's `port` with `tenant`'s certificate and waits for
+/// the server's verdict. Under TLS 1.3 a refused client certificate
+/// surfaces as an alert on the client's first read; an admitted one leaves
+/// the server waiting for an RPC record, so the read times out.
+async fn tls_admits(w: &mut KisekiWorld, tenant: &str, port: u16) -> Result<(), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let tenant_id = w.native.tenant_id_for(tenant);
+    let certs = cluster_ref(w).mtls_certs().expect("mTLS harness");
+    let cert = certs.mint_kiseki_tenant_cert(&tenant_id.0.to_string());
+    let mut roots = rustls::RootCertStore::empty();
+    for c in rustls_pemfile::certs(&mut certs.ca_pem_text().as_bytes()).filter_map(Result::ok) {
+        roots.add(c).map_err(|e| format!("root: {e}"))?;
+    }
+    let chain = rustls_pemfile::certs(&mut cert.cert_pem.as_bytes())
+        .filter_map(Result::ok)
+        .collect::<Vec<_>>();
+    let key = rustls_pemfile::private_key(&mut cert.key_pem.as_bytes())
+        .map_err(|e| format!("key: {e}"))?
+        .ok_or("no key")?;
+    let cfg = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(chain, key)
+        .map_err(|e| format!("client config: {e}"))?;
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .map_err(|e| format!("connect: {e}"))?;
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))
+        .connect(name, tcp)
+        .await
+        .map_err(|e| format!("handshake: {e}"))?;
+    // A 4-byte RPC record mark announcing a body that never comes.
+    tls.write_all(&[0x80, 0, 0, 4])
+        .await
+        .map_err(|e| format!("write: {e}"))?;
+    let mut buf = [0u8; 1];
+    match tokio::time::timeout(Duration::from_secs(2), tls.read(&mut buf)).await {
+        Err(_) => Ok(()),
+        Ok(Ok(0)) => Err("closed".into()),
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(format!("read: {e}")),
+    }
+}
+
+/// I-T1 on NFS and the pNFS DS, which serve as the bootstrap tenant: the
+/// owner's certificate is admitted, so a refusal below is the listener's.
+#[then(regex = r#"^the NFS and pNFS DS listeners admit tenant "([^"]*)"'s certificate$"#)]
+async fn then_nfs_admits(w: &mut KisekiWorld, tenant: String) {
+    let ports = cluster_ref(w).node(1).ports.clone();
+    for (what, port) in [("NFS", ports.nfs_tcp), ("pNFS DS", ports.ds_tcp)] {
+        tls_admits(w, &tenant, port)
+            .await
+            .unwrap_or_else(|e| panic!("{what} refused the owner's certificate: {e}"));
+    }
+}
+
+#[then(regex = r#"^the NFS and pNFS DS listeners refuse tenant "([^"]*)"'s certificate$"#)]
+async fn then_nfs_refuses(w: &mut KisekiWorld, tenant: String) {
+    let ports = cluster_ref(w).node(1).ports.clone();
+    for (what, port) in [("NFS", ports.nfs_tcp), ("pNFS DS", ports.ds_tcp)] {
+        if tls_admits(w, &tenant, port).await.is_ok() {
+            panic!("{what} admitted tenant {tenant}'s certificate");
+        }
+    }
+}
+
 #[then("client-b is refused as a tenant mismatch")]
 async fn then_client_b_refused(w: &mut KisekiWorld) {
     let s = w.native.last_status.as_ref().expect("no refusal captured");

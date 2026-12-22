@@ -569,6 +569,12 @@ mod tests {
             &cert_with_uris(&[b, other]),
             boot
         ));
+        // A tenant URI beside a cluster role URI names no tenant
+        // (`tenant_identity` is None), yet carries one: refused.
+        assert!(!single_tenant_surface_admits(
+            &cert_with_uris(&[other, "spiffe://cluster/fabric/node-1"]),
+            boot
+        ));
         assert!(!single_tenant_surface_admits(
             &cert_with_uris(&["spiffe://kiseki/tenant/NOT-CANONICAL"]),
             boot

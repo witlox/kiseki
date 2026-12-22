@@ -1246,7 +1246,12 @@ fn spawn_with_env(
         let node = certs.node(node_id);
         cmd.env("KISEKI_CA_PATH", &node.ca)
             .env("KISEKI_CERT_PATH", &node.cert)
-            .env("KISEKI_KEY_PATH", &node.key);
+            .env("KISEKI_KEY_PATH", &node.key)
+            // ADR-038 §D4.2.4: plaintext NFS is single-tenant only, and a
+            // TLS cluster admits tenants by certificate, so it serves NFS
+            // over TLS (the node refuses to start with the fallback flags).
+            .env_remove("KISEKI_ALLOW_PLAINTEXT_NFS")
+            .env_remove("KISEKI_INSECURE_NFS");
     }
     cmd
         .env(

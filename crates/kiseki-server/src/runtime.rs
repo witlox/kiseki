@@ -480,6 +480,23 @@ fn listener_tls(files: Option<&TlsFiles>) -> Result<Option<Arc<rustls::ServerCon
     listener_tls_for(files, ListenerCheck::None)
 }
 
+/// The tenant count ADR-038 §D4.2.4 bounds for the plaintext NFS
+/// fallback ("reject if `tenant_count > 1`: plaintext is single-tenant
+/// only"). A cluster with TLS configured admits tenants by certificate at
+/// any time, so its count is not bounded at boot: it counts as more than
+/// one, and the fallback is refused. Without TLS no request carries a
+/// tenant binding at all, so there is one. Until 2026-12-22 the runtime
+/// passed a literal 1, so a TLS cluster could serve plaintext NFS, as the
+/// bootstrap tenant, to anyone on the network, other tenants included
+/// (I-T1).
+const fn nfs_listener_tenant_count(tls_configured: bool) -> usize {
+    if tls_configured {
+        usize::MAX
+    } else {
+        1
+    }
+}
+
 /// The S3 and NFS listeners' TLS: as [`listener_tls`], and a client
 /// certificate naming a tenant other than `bootstrap` fails the
 /// handshake (I-T1). Both surfaces serve every request as the bootstrap
@@ -3568,7 +3585,7 @@ pub async fn run_main(
         env_insecure_nfs,
         cfg.tls.is_some(),
         cfg.pnfs.layout_ttl_seconds,
-        1, // bootstrap_tenant on this listener — single-tenant default
+        nfs_listener_tenant_count(cfg.tls.is_some()),
     )
     .map_err(|e| format!("NFS security gate refused start: {e}"))?;
 
@@ -5133,6 +5150,31 @@ mod startup_peer_verdict_tests {
 
 #[cfg(test)]
 mod tests {
+    use super::nfs_listener_tenant_count;
+
+    /// ADR-038 §D4.2.4 and I-T1: a TLS cluster refuses the plaintext NFS
+    /// fallback, since another tenant could reach the bootstrap tenant's
+    /// data through it; a cluster without TLS may still opt in.
+    #[test]
+    fn a_tls_cluster_refuses_the_plaintext_nfs_fallback() {
+        let tls = kiseki_gateway::nfs_security::evaluate(
+            true,
+            true,
+            true,
+            300,
+            nfs_listener_tenant_count(true),
+        );
+        assert!(tls.is_err(), "a TLS cluster served plaintext NFS: {tls:?}");
+        let dev = kiseki_gateway::nfs_security::evaluate(
+            true,
+            true,
+            false,
+            300,
+            nfs_listener_tenant_count(false),
+        );
+        assert!(dev.is_ok(), "{dev:?}");
+    }
+
     use std::collections::HashSet;
     use std::path::PathBuf;
 

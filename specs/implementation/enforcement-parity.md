@@ -14858,3 +14858,30 @@ cross-tenant step added to the scenario.
   served as the bootstrap tenant (escalation row 1, an (N) matter).
 
 Gate: 15 ENFORCED, 17 WIRED, 13 UNBUILT.
+
+**I-T1: review of the single-tenant listeners (2026-12-22).** The fix
+closes the S3 counterexample. The review raised these findings:
+
+- **High: a TLS cluster could still serve NFS and the pNFS DS in
+  ADR-038's plaintext fallback.** The runtime passed a literal tenant
+  count of 1, so §D4.2.4's "reject if `tenant_count > 1`" never fired. The
+  BDD harness also ran every mTLS cluster that way.
+  - Architect default, implementing the ADR: a TLS cluster admits tenants
+    by certificate at any time, so its tenant count is unbounded at boot.
+  - `nfs_listener_tenant_count(true)` is therefore `usize::MAX`, and the
+    fallback is refused.
+  - Without TLS the count is 1, since no request carries a tenant binding.
+  - The harness drops the flags on mTLS clusters. The TLS compose file
+    never set them.
+- **Medium: the NFS and pNFS DS refusal was untested.** The scenario now
+  makes TLS handshakes to both ports. It expects org-pharma admitted and
+  org-rival refused.
+- **Medium: the I-Auth1 mutant no longer covered S3, NFS or the DS.** It
+  now drops the CRL in `server_config_for`, which every listener builds
+  through. The stale `runtime.rs:263` citation is fixed.
+- **Low:** a unit case was added for a tenant URI beside a cluster role
+  URI (refused). The rival S3 step still accepts any failure; the owner
+  step offsets that.
+
+**Still owed:** the full BDD run on the first commit is in progress, and
+the new code needs building and running once it finishes.
