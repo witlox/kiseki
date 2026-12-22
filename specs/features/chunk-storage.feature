@@ -338,12 +338,23 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
   # destroys 3 of the 5 fragments held by remote peers (plus the
   # leader's own = 1 local fragment surviving). Read needs ≥4
   # fragments → fails.
+  #
+  # node-1 lists the bucket before the kill. Killing 3 of 6 nodes
+  # also takes the metadata Raft groups below quorum, and an object read
+  # first needs its node's store confirmed within the staleness bound
+  # (I-CS2): without a recent confirmation the honest answer is 503
+  # (unavailable), which pre-empts the EC path this scenario tests. The
+  # bucket listing (names only, so no chunk is read or cached; a HEAD
+  # reads the body) confirms node-1's store,
+  # so the GET after the kill, inside the bound, reaches the chunk layer
+  # and fails on fragments.
   @integration @multi-node @ec
   Scenario: 6-node EC read fails when 3 fragments are unrecoverable
     Given a 6-node kiseki cluster
     When a client writes 1MB via S3 PUT to node-1
     And every follower has received the fragment
-    And 3 follower nodes are killed
+    Then an S3 listing of the bucket on node-1 finds the object
+    When 3 follower nodes are killed
     Then a S3 GET from node-1 fails with chunk lost
     And the killed nodes are restarted and rejoin the cluster
 

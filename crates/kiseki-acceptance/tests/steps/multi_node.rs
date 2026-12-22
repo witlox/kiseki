@@ -1832,6 +1832,28 @@ async fn then_killed_nodes_restarted(w: &mut KisekiWorld) {
     );
 }
 
+/// A names-only read of the scenario's bucket: it meets the object read
+/// floor (I-CS2, `list_named`) without reading, and so without caching, any
+/// chunk. (An S3 HEAD reads the object's body.)
+#[then(regex = r"^an S3 listing of the bucket on node-(\d+) finds the object$")]
+async fn then_listing_finds_object(w: &mut KisekiWorld, target: u64) {
+    let bucket = w.cluster.bucket.clone().expect("bucket missing");
+    let guard = cluster(w);
+    let node = guard.node(target);
+    let url = format!("{}/{bucket}?list-type=2", node.s3_base);
+    let resp = node
+        .http
+        .get(&url)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("GET {url}: {e}"));
+    assert!(
+        resp.status().is_success(),
+        "list {url} on node-{target}: {}",
+        resp.status()
+    );
+}
+
 #[then(regex = r"^a S3 GET from node-(\d+) fails with chunk lost$")]
 async fn then_get_fails_chunk_lost(w: &mut KisekiWorld, target: u64) {
     let bucket = w.cluster.bucket.clone().expect("bucket missing");
