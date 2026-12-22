@@ -43,6 +43,10 @@ pub struct NativeWorld {
     /// steps.
     pub last_composition: Option<CompositionId>,
     pub last_etag: Option<Vec<u8>>,
+    /// Namespace name → the S3 bucket that registered it.
+    pub buckets: HashMap<String, String>,
+    /// Object name of the last successful PUT.
+    pub last_name: Option<String>,
     /// Last gRPC error captured by a `When` step. The matching `Then`
     /// step asserts on its code / message.
     pub last_status: Option<tonic::Status>,

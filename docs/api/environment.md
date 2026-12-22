@@ -41,7 +41,7 @@ lists them all.
 
 | Variable | Default | Description |
 |---|---|---|
-| `KISEKI_ALLOW_PLAINTEXT_NFS` | `false` | With `KISEKI_INSECURE_NFS`, permits the audited plaintext NFS fallback (ADR-038 §D4.2). Without a TLS bundle and without **both** flags, the server refuses to start. |
+| `KISEKI_ALLOW_PLAINTEXT_NFS` | `false` | With `KISEKI_INSECURE_NFS`, permits the audited plaintext NFS fallback (ADR-038 §D4.2). Without a TLS bundle and without **both** flags, the server refuses to start. With a TLS bundle configured and both flags, it also refuses to start (2026-12-22): a TLS cluster admits tenants by certificate, and plaintext NFS is single-tenant only (ADR-038 §D4.2.4). |
 | `KISEKI_INSECURE_NFS` | `false` | Second required flag for plaintext NFS (`true` or `1`). |
 | `KISEKI_ADMIN_TOKEN` | (unset) | Bearer token for the admin HTTP tier (`/admin/*`, `/ui/*`). |
 | `KISEKI_ADMIN_AUTH_DISABLED` | `false` | `true` disables admin-tier auth. If neither this nor `KISEKI_ADMIN_TOKEN` is set, admin routes return a misconfiguration error. |

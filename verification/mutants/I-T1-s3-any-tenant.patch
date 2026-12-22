@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -489,7 +489,8 @@
+     files: Option<&TlsFiles>,
+     bootstrap: kiseki_common::ids::OrgId,
+ ) -> Result<Option<Arc<rustls::ServerConfig>>, String> {
+-    listener_tls_for(files, ListenerCheck::BootstrapTenant(bootstrap))
++    let _ = bootstrap;
++    listener_tls_for(files, ListenerCheck::None)
+ }
+ 
+ /// The fabric TCP-framed listener's TLS: as [`listener_tls`], and the

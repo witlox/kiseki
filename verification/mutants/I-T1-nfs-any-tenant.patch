@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -3631,8 +3631,7 @@
+ 
+     let nfs_tls = match security.mode {
+         kiseki_gateway::nfs_security::NfsTransport::Tls => {
+-            single_tenant_listener_tls(cfg.tls.as_ref(), bootstrap_tenant)
+-                .map_err(|e| format!("NFS listener: {e}"))?
++            listener_tls(cfg.tls.as_ref()).map_err(|e| format!("NFS listener: {e}"))?
+         }
+         kiseki_gateway::nfs_security::NfsTransport::Plaintext => None,
+     };

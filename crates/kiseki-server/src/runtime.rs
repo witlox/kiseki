@@ -477,7 +477,55 @@ fn audit_origin_fabric_id(node_id: u64, raft_peers: &[(u64, String)]) -> String 
 /// fell back to plaintext on a build failure, and `KISEKI_CRL_PATH` was
 /// parsed but never read.
 fn listener_tls(files: Option<&TlsFiles>) -> Result<Option<Arc<rustls::ServerConfig>>, String> {
-    listener_tls_for(files, None)
+    listener_tls_for(files, ListenerCheck::None)
+}
+
+/// The tenant count ADR-038 §D4.2.4 bounds for the plaintext NFS
+/// fallback, as an architect reading (2026-12-22), not the ADR's own
+/// per-namespace count, which nothing tracks ("reject if `tenant_count > 1`: plaintext is single-tenant
+/// only"). A cluster with TLS configured admits tenants by certificate at
+/// any time, so its count is not bounded at boot: it counts as more than
+/// one, and the fallback is refused. Without TLS no request carries a
+/// tenant binding at all, so there is one. Until 2026-12-22 the runtime
+/// passed a literal 1, so a TLS cluster could serve plaintext NFS, as the
+/// bootstrap tenant, to anyone on the network, other tenants included
+/// (I-T1).
+const fn nfs_listener_tenant_count(tls_configured: bool) -> usize {
+    if tls_configured {
+        usize::MAX
+    } else {
+        1
+    }
+}
+
+/// The NFS transport gate as the runtime calls it: ADR-038 §D4 with the
+/// tenant count from [`nfs_listener_tenant_count`].
+fn nfs_security_gate(
+    allow_plaintext_cfg: bool,
+    insecure_env_set: bool,
+    tls_configured: bool,
+    layout_ttl_seconds: u64,
+) -> Result<kiseki_gateway::nfs_security::NfsSecurity, kiseki_gateway::nfs_security::NfsSecurityError>
+{
+    kiseki_gateway::nfs_security::evaluate(
+        allow_plaintext_cfg,
+        insecure_env_set,
+        tls_configured,
+        layout_ttl_seconds,
+        nfs_listener_tenant_count(tls_configured),
+    )
+}
+
+/// The S3 and NFS listeners' TLS: as [`listener_tls`], and a client
+/// certificate naming a tenant other than `bootstrap` fails the
+/// handshake (I-T1). Both surfaces serve every request as the bootstrap
+/// tenant (escalation 2026-12-15 row 1), so until 2026-12-22 another
+/// tenant's certificate read the bootstrap tenant's objects through them.
+fn single_tenant_listener_tls(
+    files: Option<&TlsFiles>,
+    bootstrap: kiseki_common::ids::OrgId,
+) -> Result<Option<Arc<rustls::ServerConfig>>, String> {
+    listener_tls_for(files, ListenerCheck::BootstrapTenant(bootstrap))
 }
 
 /// The fabric TCP-framed listener's TLS: as [`listener_tls`], and the
@@ -491,7 +539,10 @@ fn listener_tls(files: Option<&TlsFiles>) -> Result<Option<Arc<rustls::ServerCon
 fn fabric_listener_tls(
     files: Option<&TlsFiles>,
 ) -> Result<Option<Arc<rustls::ServerConfig>>, String> {
-    listener_tls_for(files, Some(kiseki_transport::roles::ROLE_FABRIC))
+    listener_tls_for(
+        files,
+        ListenerCheck::Role(kiseki_transport::roles::ROLE_FABRIC),
+    )
 }
 
 /// The TCP-framed fabric client's TLS: the cluster CA and this node's
@@ -546,9 +597,18 @@ fn tcp_fabric_peer(
     ))
 }
 
+/// What a self-terminating listener checks of a client certificate
+/// beyond the cluster CA.
+#[derive(Clone, Copy)]
+enum ListenerCheck {
+    None,
+    Role(&'static str),
+    BootstrapTenant(kiseki_common::ids::OrgId),
+}
+
 fn listener_tls_for(
     files: Option<&TlsFiles>,
-    client_role: Option<&'static str>,
+    check: ListenerCheck,
 ) -> Result<Option<Arc<rustls::ServerConfig>>, String> {
     let Some(files) = files else {
         return Ok(None);
@@ -564,15 +624,26 @@ fn listener_tls_for(
         .as_deref()
         .map(|p| read(p, "CRL"))
         .transpose()?;
-    match client_role {
-        Some(role) => kiseki_transport::TlsConfig::server_config_requiring_client_role(
-            &ca_pem,
-            &cert_pem,
-            &key_pem,
-            crl_pem.as_deref(),
-            role,
-        ),
-        None => kiseki_transport::TlsConfig::server_config_with_crl(
+    match check {
+        ListenerCheck::Role(role) => {
+            kiseki_transport::TlsConfig::server_config_requiring_client_role(
+                &ca_pem,
+                &cert_pem,
+                &key_pem,
+                crl_pem.as_deref(),
+                role,
+            )
+        }
+        ListenerCheck::BootstrapTenant(t) => {
+            kiseki_transport::TlsConfig::server_config_for_single_tenant_surface(
+                &ca_pem,
+                &cert_pem,
+                &key_pem,
+                crl_pem.as_deref(),
+                t,
+            )
+        }
+        ListenerCheck::None => kiseki_transport::TlsConfig::server_config_with_crl(
             &ca_pem,
             &cert_pem,
             &key_pem,
@@ -3423,7 +3494,8 @@ pub async fn run_main(
         Some(Arc::new(metrics.stale_leader_redirects_total.clone())),
     );
     let s3_addr = cfg.s3_addr;
-    let s3_tls = listener_tls(cfg.tls.as_ref()).map_err(|e| format!("S3 listener: {e}"))?;
+    let s3_tls = single_tenant_listener_tls(cfg.tls.as_ref(), bootstrap_tenant)
+        .map_err(|e| format!("S3 listener: {e}"))?;
     tokio::spawn(async move {
         kiseki_gateway::s3_server::run_s3_server(s3_addr, s3_router, s3_tls).await;
     });
@@ -3527,12 +3599,11 @@ pub async fn run_main(
     // binds so the server refuses to start cleanly on misconfiguration.
     let env_insecure_nfs =
         std::env::var("KISEKI_INSECURE_NFS").is_ok_and(|v| v == "true" || v == "1");
-    let security = kiseki_gateway::nfs_security::evaluate(
+    let security = nfs_security_gate(
         cfg.allow_plaintext_nfs,
         env_insecure_nfs,
         cfg.tls.is_some(),
         cfg.pnfs.layout_ttl_seconds,
-        1, // bootstrap_tenant on this listener — single-tenant default
     )
     .map_err(|e| format!("NFS security gate refused start: {e}"))?;
 
@@ -3578,7 +3649,8 @@ pub async fn run_main(
 
     let nfs_tls = match security.mode {
         kiseki_gateway::nfs_security::NfsTransport::Tls => {
-            listener_tls(cfg.tls.as_ref()).map_err(|e| format!("NFS listener: {e}"))?
+            single_tenant_listener_tls(cfg.tls.as_ref(), bootstrap_tenant)
+                .map_err(|e| format!("NFS listener: {e}"))?
         }
         kiseki_gateway::nfs_security::NfsTransport::Plaintext => None,
     };
@@ -5096,6 +5168,23 @@ mod startup_peer_verdict_tests {
 
 #[cfg(test)]
 mod tests {
+    use super::nfs_security_gate;
+
+    /// ADR-038 §D4.2.4 and I-T1: a TLS cluster refuses the plaintext NFS
+    /// fallback, since another tenant could reach the bootstrap tenant's
+    /// data through it; a cluster without TLS may still opt in.
+    #[test]
+    fn a_tls_cluster_refuses_the_plaintext_nfs_fallback() {
+        let tls = nfs_security_gate(true, true, true, 300);
+        assert!(tls.is_err(), "a TLS cluster served plaintext NFS: {tls:?}");
+        let dev = nfs_security_gate(true, true, false, 300);
+        assert!(dev.is_ok(), "{dev:?}");
+        assert!(
+            nfs_security_gate(false, false, true, 300).is_ok(),
+            "TLS NFS refused"
+        );
+    }
+
     use std::collections::HashSet;
     use std::path::PathBuf;
 

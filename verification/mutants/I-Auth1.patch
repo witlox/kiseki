@@ -1,14 +1,11 @@
-diff --git a/crates/kiseki-transport/src/config.rs b/crates/kiseki-transport/src/config.rs
-index 11f851a3..831670c9 100644
 --- a/crates/kiseki-transport/src/config.rs
 +++ b/crates/kiseki-transport/src/config.rs
-@@ -128,7 +128,8 @@ impl TlsConfig {
-         key_pem: &[u8],
-         crl_pem: Option<&[u8]>,
-     ) -> Result<rustls::ServerConfig, TransportError> {
--        Self::server_config_for(ca_pem, cert_pem, key_pem, crl_pem, None)
-+        let _ = crl_pem;
-+        Self::server_config_for(ca_pem, cert_pem, key_pem, None, None)
-     }
+@@ -229,7 +229,7 @@
+             rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store));
  
-     /// As [`Self::server_config_with_crl`], and the client certificate
+         // Add CRLs if provided.
+-        if let Some(crl_data) = crl_pem {
++        if let Some(crl_data) = crl_pem.filter(|_| false) {
+             let crls: Vec<CertificateRevocationListDer<'static>> =
+                 rustls_pemfile::crls(&mut BufReader::new(crl_data))
+                     .collect::<Result<Vec<_>, _>>()

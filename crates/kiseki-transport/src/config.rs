@@ -24,6 +24,14 @@ pub struct TlsConfig {
     ca_certs: Vec<CertificateDer<'static>>,
 }
 
+/// What a server checks of a client certificate beyond the cluster CA.
+#[derive(Debug, Clone, Copy)]
+enum ClientCheck {
+    None,
+    Role(&'static str),
+    BootstrapTenant(kiseki_common::ids::OrgId),
+}
+
 impl TlsConfig {
     /// Build a TLS configuration from PEM-encoded materials.
     ///
@@ -128,7 +136,7 @@ impl TlsConfig {
         key_pem: &[u8],
         crl_pem: Option<&[u8]>,
     ) -> Result<rustls::ServerConfig, TransportError> {
-        Self::server_config_for(ca_pem, cert_pem, key_pem, crl_pem, None)
+        Self::server_config_for(ca_pem, cert_pem, key_pem, crl_pem, ClientCheck::None)
     }
 
     /// As [`Self::server_config_with_crl`], and the client certificate
@@ -142,7 +150,27 @@ impl TlsConfig {
         crl_pem: Option<&[u8]>,
         role: &'static str,
     ) -> Result<rustls::ServerConfig, TransportError> {
-        Self::server_config_for(ca_pem, cert_pem, key_pem, crl_pem, Some(role))
+        Self::server_config_for(ca_pem, cert_pem, key_pem, crl_pem, ClientCheck::Role(role))
+    }
+
+    /// As [`Self::server_config_with_crl`], for a surface that serves every
+    /// request as the `bootstrap` tenant (S3, NFS): a client certificate
+    /// naming any other tenant fails the handshake (I-T1; see
+    /// [`crate::roles::single_tenant_surface_admits`]).
+    pub fn server_config_for_single_tenant_surface(
+        ca_pem: &[u8],
+        cert_pem: &[u8],
+        key_pem: &[u8],
+        crl_pem: Option<&[u8]>,
+        bootstrap: kiseki_common::ids::OrgId,
+    ) -> Result<rustls::ServerConfig, TransportError> {
+        Self::server_config_for(
+            ca_pem,
+            cert_pem,
+            key_pem,
+            crl_pem,
+            ClientCheck::BootstrapTenant(bootstrap),
+        )
     }
 
     /// As [`Self::client_config`], and the server certificate must also
@@ -176,7 +204,7 @@ impl TlsConfig {
         cert_pem: &[u8],
         key_pem: &[u8],
         crl_pem: Option<&[u8]>,
-        role: Option<&'static str>,
+        check: ClientCheck,
     ) -> Result<rustls::ServerConfig, TransportError> {
         use rustls::pki_types::CertificateRevocationListDer;
 
@@ -214,9 +242,14 @@ impl TlsConfig {
         let client_verifier = verifier_builder
             .build()
             .map_err(|e| TransportError::ConfigError(format!("client verifier: {e}")))?;
-        let client_verifier: Arc<dyn rustls::server::danger::ClientCertVerifier> = match role {
-            Some(role) => Arc::new(crate::roles::RoleClientVerifier::new(client_verifier, role)),
-            None => client_verifier,
+        let client_verifier: Arc<dyn rustls::server::danger::ClientCertVerifier> = match check {
+            ClientCheck::Role(role) => {
+                Arc::new(crate::roles::RoleClientVerifier::new(client_verifier, role))
+            }
+            ClientCheck::BootstrapTenant(t) => Arc::new(
+                crate::roles::SingleTenantClientVerifier::new(client_verifier, t),
+            ),
+            ClientCheck::None => client_verifier,
         };
 
         // Parse server cert chain and key.

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/runtime.rs b/crates/kiseki-server/src/runtime.rs
+--- a/crates/kiseki-server/src/runtime.rs
++++ b/crates/kiseki-server/src/runtime.rs
+@@ -490,7 +490,7 @@
+ /// bootstrap tenant, to anyone on the network, other tenants included
+ /// (I-T1).
+ const fn nfs_listener_tenant_count(tls_configured: bool) -> usize {
+-    if tls_configured {
++    if tls_configured && false {
+         usize::MAX
+     } else {
+         1

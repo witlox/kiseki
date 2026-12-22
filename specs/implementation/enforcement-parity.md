@@ -14821,3 +14821,121 @@ tenant reaching another.
 
 Next item: build that refusal, then re-attempt ENFORCED with an S3
 cross-tenant step added to the scenario.
+
+**I-T1: S3/NFS/pNFS DS refuse another tenant's certificate; ENFORCED
+(2026-12-22), pending adversary review.**
+
+**The architect default is built:**
+- `kiseki-transport` `roles::single_tenant_surface_admits`: a
+  certificate that carries any `spiffe://kiseki/tenant/` URI must name
+  exactly the bootstrap tenant.
+- A `SingleTenantClientVerifier` and
+  `TlsConfig::server_config_for_single_tenant_surface` carry that check.
+- The runtime's `single_tenant_listener_tls` serves S3 and NFS. The pNFS
+  DS reuses `nfs_tls`.
+
+**Evidence:**
+- **Unit test** `a_single_tenant_surface_refuses_another_tenants_certificate`
+  covers:
+  - bootstrap: admitted;
+  - no tenant: admitted;
+  - another tenant: refused;
+  - two tenants: refused;
+  - non-canonical: refused;
+  - garbage: refused.
+- **The scenario** gains two steps: "tenant org-pharma reads the object
+  over S3", which shows the path is live, and "tenant org-rival cannot
+  read the object over S3". It passes.
+- **BDD mutant `I-T1-s3-any-tenant`** (S3/NFS listeners back to the
+  unchecked config): KILLED on the S3 step, with org-rival reading 4096
+  bytes. Run by hand to confirm the step.
+- No BDD step presents a non-bootstrap tenant's certificate to S3 or NFS
+  (grep).
+
+**Row flipped to ENFORCED** with its assumptions stated:
+- TLS is configured.
+- A tenant's certificates name it. A tenant-less certificate is still
+  served as the bootstrap tenant (escalation row 1, an (N) matter).
+
+Gate: 15 ENFORCED, 17 WIRED, 13 UNBUILT.
+
+**I-T1: review of the single-tenant listeners (2026-12-22).** The fix
+closes the S3 counterexample. The review raised these findings:
+
+- **High: a TLS cluster could still serve NFS and the pNFS DS in
+  ADR-038's plaintext fallback.** The runtime passed a literal tenant
+  count of 1, so §D4.2.4's "reject if `tenant_count > 1`" never fired. The
+  BDD harness also ran every mTLS cluster that way.
+  - Architect default, implementing the ADR: a TLS cluster admits tenants
+    by certificate at any time, so its tenant count is unbounded at boot.
+  - `nfs_listener_tenant_count(true)` is therefore `usize::MAX`, and the
+    fallback is refused.
+  - Without TLS the count is 1, since no request carries a tenant binding.
+  - The harness drops the flags on mTLS clusters. The TLS compose file
+    never set them.
+- **Medium: the NFS and pNFS DS refusal was untested.** The scenario now
+  makes TLS handshakes to both ports. It expects org-pharma admitted and
+  org-rival refused.
+- **Medium: the I-Auth1 mutant no longer covered S3, NFS or the DS.** It
+  now drops the CRL in `server_config_for`, which every listener builds
+  through. The stale `runtime.rs:263` citation is fixed.
+- **Low:** a unit case was added for a tenant URI beside a cluster role
+  URI (refused). The rival S3 step still accepts any failure; the owner
+  step offsets that.
+
+**Results once built:**
+- The full BDD run on the first commit: 418/419. The failure was the
+  drain scenario at cluster start (the known load flake).
+- The new code passes its unit test and the scenario.
+- Mutant `I-T1-nfs-plaintext-count` was KILLED by hand: "a TLS cluster
+  served plaintext NFS".
+- Mutant `I-T1-nfs-any-tenant` was KILLED on the NFS/DS step, run by
+  hand.
+- `run-mutant.sh I-Auth1` was KILLED on the S3 revoked step.
+
+**I-T1: third review (2026-12-22).** No High findings. The NFS fix is
+complete on the TLS path; mTLS scenarios are unaffected (none use NFS
+besides the new pair).
+
+**Fixed in this pass:**
+- The parity entry still said the mutants were unrun. It now records the
+  results.
+- "Implementing §D4.2.4" overstated the change. The ADR bounds a
+  per-namespace tenant count, which nothing tracks. The code reads "TLS
+  configured" as "more than one tenant", which is an architect reading.
+  - A plaintext cluster with several tenants is not refused.
+  - Such a cluster has no tenant binding at all (the `dev` SAN), so it is
+    outside the row's TLS assumption.
+- The call site was unwitnessed. It now calls `nfs_security_gate`, which
+  the unit test exercises; reverting the count inside it is mutant
+  `I-T1-nfs-plaintext-count`.
+- The DS assertion is now evaluated: both listeners are checked before
+  asserting.
+- `tls_admits` times out connect and handshake as a harness error,
+  never as a verdict.
+- `docs/api/environment.md` now documents the refusal.
+
+**Owed:**
+- ADR-038's other startup check (pNFS enabled and `tenant_count > 1`
+  and DS rate limiting off → refuse) has no code.
+
+**I-T1 verification after the third review's fixes (2026-12-22):**
+- **Full BDD on the branch, with the mTLS harness change:** 418/419.
+  - The one failure was the drain scenario's 7-node cluster start. This
+    is the same load flake as the previous run, and the scenario passes
+    alone.
+- **Unit tests:** pass.
+- **The `@lemma:I-T1` scenario:** passes.
+- **Mutants, re-run by hand on the refactored code:**
+  - `I-T1-nfs-plaintext-count`: KILLED ("a TLS cluster served plaintext
+    NFS").
+  - `I-T1-nfs-any-tenant`: KILLED, with org-rival admitted on both NFS
+    and pNFS DS.
+- `make` passes.
+- **Gate:** 15 ENFORCED, 17 WIRED, 13 UNBUILT.
+
+**Next item: I-L4.** It is the only WIRED row with a unit and a bridge.
+The open items are:
+- the boundary is not the kernel's decision: `is_delta_gc_eligible` has
+  no caller;
+- the prune path checks no pin.
