@@ -463,6 +463,27 @@ pub async fn fetch_read_barrier(
     rpc_call_aux(addr, shard_id, READ_BARRIER_TAG, tls_config, &()).await
 }
 
+/// I-CS2: an aux dispatcher that serves only [`READ_INDEX_TAG`], for a Raft
+/// group with no intents (the control plane). Every other tag answers
+/// `UnknownTag`.
+#[must_use]
+pub fn build_read_index_dispatcher(read_index: ReadBarrierFn) -> ShardDispatch {
+    Arc::new(
+        move |tag: &str, _payload: &[u8]| -> BoxFuture<'_, DispatchOutcome> {
+            if tag != READ_INDEX_TAG {
+                return Box::pin(async { DispatchOutcome::UnknownTag });
+            }
+            let read_index = Arc::clone(&read_index);
+            Box::pin(async move {
+                match read_index().await {
+                    Some(index) => encode_ok(&index),
+                    None => DispatchOutcome::ParseError,
+                }
+            })
+        },
+    )
+}
+
 /// Client half of [`READ_INDEX_TAG`] (I-CS2): ask the shard leader at
 /// `addr` for a `ReadIndex`-confirmed tip.
 ///
@@ -979,6 +1000,20 @@ mod tests {
             panic!("expected Ok from the read-barrier arm");
         };
         assert_eq!(postcard::from_bytes::<u64>(&bytes).unwrap(), 42);
+
+        // A read-index-only dispatcher (the control group) serves the tag
+        // and nothing else.
+        let only = build_read_index_dispatcher(Arc::new(|| Box::pin(async { Some(9) })));
+        let DispatchOutcome::Ok(bytes) =
+            only(READ_INDEX_TAG, &postcard::to_stdvec(&()).unwrap()).await
+        else {
+            panic!("expected Ok from the read-index-only dispatcher");
+        };
+        assert_eq!(postcard::from_bytes::<u64>(&bytes).unwrap(), 9);
+        assert!(matches!(
+            only(READ_BARRIER_TAG, &[]).await,
+            DispatchOutcome::UnknownTag
+        ));
 
         // The I-CS2 read-index arm answers its own closure, not the barrier.
         let DispatchOutcome::Ok(bytes) =

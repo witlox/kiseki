@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2140,8 +2140,7 @@
+             .clone();
+         if let Some(control) = control {
+             let bound = bound_of(self.compositions.namespace(namespace_id).as_ref());
+-            self.confirm_control(control.as_ref(), bound, margin, deadline)
+-                .await?;
++            let _ = (control, bound); // MUTANT: control plane not confirmed
+         }
+         let ns = if let Some(ns) = self.compositions.namespace(namespace_id) {
+             ns

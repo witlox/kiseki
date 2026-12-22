@@ -1,0 +1,15 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2155,9 +2155,8 @@
+             self.confirm_shard(log.as_ref(), bootstrap, bound_of(None), margin, deadline)
+                 .await?;
+             match self.compositions.namespace(namespace_id) {
+-                Some(ns) => ns,
+-                // Confirmed absent on every source within the bound.
+-                None => return Ok(()),
++                // MUTANT: the namespace learned during the confirm is not re-floored
++                _ => return Ok(()),
+             }
+         };
+         let bound = bound_of(Some(&ns));

@@ -345,6 +345,11 @@ pub struct InMemoryGateway {
     read_confirm: std::sync::Mutex<
         std::collections::HashMap<kiseki_common::ids::ShardId, Arc<ShardReadConfirm>>,
     >,
+    /// I-CS2: the control plane's confirmed read, when this node runs one.
+    control_read: std::sync::RwLock<Option<Arc<dyn ControlReadIndex>>>,
+    /// I-CS2: when this node last confirmed its namespace registry and shard
+    /// map against the control-plane leader.
+    control_confirm: ShardReadConfirm,
     /// Total gateway requests (reads + writes).
     pub requests_total: AtomicU64,
     /// Cumulative bytes written through the gateway.
@@ -792,6 +797,8 @@ impl InMemoryGateway {
             forwarder: None,
             view_store: None,
             read_confirm: std::sync::Mutex::new(std::collections::HashMap::new()),
+            control_read: std::sync::RwLock::new(None),
+            control_confirm: ShardReadConfirm::default(),
             requests_total: AtomicU64::new(0),
             bytes_written: AtomicU64::new(0),
             bytes_read: AtomicU64::new(0),
@@ -1092,6 +1099,15 @@ impl InMemoryGateway {
     /// Clear the shard map (simulates stale cache — falls back to namespace `shard_id`).
     pub fn clear_shard_map(&self) {
         *self.shard_map.write().lock_or_die("mem_gateway.unknown") = None;
+    }
+
+    /// I-CS2: attach the control plane's confirmed read, so an object read
+    /// confirms the namespace registry and shard map it consults.
+    pub fn set_control_read_index(&self, control: Arc<dyn ControlReadIndex>) {
+        *self
+            .control_read
+            .write()
+            .lock_or_die("mem_gateway.control_read") = Some(control);
     }
 
     /// Re-attach a shard map store after clearing (simulates cache refresh).
@@ -1964,6 +1980,19 @@ struct ShardReadConfirm {
     refresh: tokio::sync::Mutex<()>,
 }
 
+/// I-CS2: a confirmed read of the control plane, which owns the namespace
+/// registry and shard map an object read consults. Implemented by the
+/// server's control-plane Raft store.
+#[async_trait::async_trait]
+pub trait ControlReadIndex: Send + Sync {
+    /// A control-plane log index the leader confirmed by `ReadIndex` after
+    /// this call began.
+    async fn read_index(&self) -> Result<u64, String>;
+    /// The highest control-plane log index this node has applied, with its
+    /// namespace registry and shard map updated through it.
+    fn applied_index(&self) -> u64;
+}
+
 fn wall_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1979,21 +2008,26 @@ const POSIX_FLOOR_POLL: std::time::Duration = std::time::Duration::from_millis(5
 const POSIX_FLOOR_POLL_MAX: std::time::Duration = std::time::Duration::from_millis(100);
 
 impl InMemoryGateway {
-    /// The shards a namespace's reads can touch: every shard of its
-    /// shard map (ADR-033), else its single shard.
+    /// The shards a namespace's reads can touch: its own shard, plus every
+    /// shard of its shard map (ADR-033). The own shard is always included
+    /// because a write falls back to it whenever the writer's shard map
+    /// has no entry for the namespace (I-CS2 re-review N1), so objects can
+    /// sit there even once a map exists.
     fn namespace_read_shards(
         &self,
         ns: &kiseki_composition::namespace::Namespace,
     ) -> Vec<kiseki_common::ids::ShardId> {
+        let mut shards = vec![ns.shard_id];
         if let Some(ref shard_map) = *self.shard_map.read().lock_or_die("mem_gateway.shard_map") {
             if let Ok(map) = shard_map.get(&ns.id.0.to_string(), ns.tenant_id) {
-                let shards: Vec<_> = map.shards.iter().map(|r| r.shard_id).collect();
-                if !shards.is_empty() {
-                    return shards;
+                for r in &map.shards {
+                    if !shards.contains(&r.shard_id) {
+                        shards.push(r.shard_id);
+                    }
                 }
             }
         }
-        vec![ns.shard_id]
+        shards
     }
 
     /// Ask for the position this node must apply (`fetch`, retried with
@@ -2061,17 +2095,23 @@ impl InMemoryGateway {
         )
     }
 
-    /// I-CS2, the object read floor. For every shard of the namespace, the
+    /// I-CS2, the object read floor. Every source the read consults must be
+    /// confirmed within the namespace's effective bound (the verified
+    /// `effective_staleness_ms` of its preference and compliance tags):
+    /// first the control plane, which owns the namespace registry and the
+    /// shard map; then each of the namespace's shards. For each, the
     /// verified `is_within_staleness_bound` decides whether this node's
-    /// confirmation is recent enough for the namespace's effective bound
-    /// (the verified `effective_staleness_ms` of its preference and
-    /// compliance tags, I-K9). If not, the node refreshes it: a
-    /// `ReadIndex`-confirmed tip from the shard leader, applied here. The
-    /// read then happens at the refresh's instant. A refresh that does not
+    /// confirmation is recent enough; if not, the node refreshes it (a
+    /// `ReadIndex`-confirmed index, applied here). A refresh that does not
     /// finish within the read budget answers `ServiceUnavailable`, never a
     /// read older than the bound.
     ///
-    /// No log (in-memory gateway) or an unknown namespace: no floor.
+    /// A namespace still unknown once the control plane is confirmed may
+    /// have been created on another node's first touch, which only the
+    /// bootstrap shard's `NamespaceCreate` delta carries; that shard is
+    /// confirmed too before the absence is answered.
+    ///
+    /// No log (in-memory gateway): no floor.
     async fn await_object_read_floor(
         &self,
         namespace_id: kiseki_common::ids::NamespaceId,
@@ -2079,51 +2119,147 @@ impl InMemoryGateway {
         let Some(log) = self.compositions.log() else {
             return Ok(());
         };
-        let Some(ns) = self.compositions.namespace(namespace_id) else {
-            return Ok(());
-        };
-        let has_hipaa = ns
-            .compliance_tags
-            .contains(&kiseki_composition::namespace::ComplianceTag::Hipaa);
-        let bound_ms = kiseki_control::tenant_policy_kernel::effective_staleness_ms(
-            ns.read_staleness_pref_ms
-                .unwrap_or(kiseki_composition::namespace::DEFAULT_OBJECT_READ_STALENESS_MS),
-            has_hipaa,
-        );
         let budget = gateway_read_retry_budget();
         let deadline = std::time::Instant::now() + budget;
         // The kernel must accept at the instant the read is *answered*, not
         // when it is checked. After this check the read can still spend the
-        // rest of this floor's budget (later shards' refreshes) and `read`'s
-        // own composition retry budget, so judge freshness at the latest
-        // answer instant. The kernel is monotone in `now`.
-        let answer_margin_ms =
-            u64::try_from(budget.as_millis().saturating_mul(2)).unwrap_or(u64::MAX);
+        // rest of this floor's budget (later refreshes) and `read`'s own
+        // composition retry budget, so judge freshness at the latest answer
+        // instant. The kernel is monotone in `now`.
+        let margin = u64::try_from(budget.as_millis().saturating_mul(2)).unwrap_or(u64::MAX);
+        let bound_of = |ns: Option<&kiseki_composition::namespace::Namespace>| {
+            let pref = ns
+                .and_then(|n| n.read_staleness_pref_ms)
+                .unwrap_or(kiseki_composition::namespace::DEFAULT_OBJECT_READ_STALENESS_MS);
+            let has_hipaa = ns.is_some_and(|n| {
+                n.compliance_tags
+                    .contains(&kiseki_composition::namespace::ComplianceTag::Hipaa)
+            });
+            kiseki_control::tenant_policy_kernel::effective_staleness_ms(pref, has_hipaa)
+        };
+
+        let control = self
+            .control_read
+            .read()
+            .lock_or_die("mem_gateway.control_read")
+            .clone();
+        if let Some(control) = control {
+            let bound = bound_of(self.compositions.namespace(namespace_id).as_ref());
+            self.confirm_control(control.as_ref(), bound, margin, deadline)
+                .await?;
+        }
+        let ns = if let Some(ns) = self.compositions.namespace(namespace_id) {
+            ns
+        } else {
+            let bootstrap = kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1));
+            self.confirm_shard(log.as_ref(), bootstrap, bound_of(None), margin, deadline)
+                .await?;
+            match self.compositions.namespace(namespace_id) {
+                Some(ns) => ns,
+                // Confirmed absent on every source within the bound.
+                None => return Ok(()),
+            }
+        };
+        let bound = bound_of(Some(&ns));
         for shard_id in self.namespace_read_shards(&ns) {
-            let confirm = self.read_confirm_of(shard_id);
-            let fresh = |c: &ShardReadConfirm| {
-                kiseki_view::view_pin_kernel::is_within_staleness_bound(
-                    c.confirmed_at_ms.load(std::sync::atomic::Ordering::Acquire),
-                    wall_ms().saturating_add(answer_margin_ms),
-                    bound_ms,
-                )
-            };
-            if fresh(&confirm) {
-                continue;
-            }
-            let _one_refresh = confirm.refresh.lock().await;
-            if fresh(&confirm) {
-                continue;
-            }
-            let asked_at = wall_ms();
-            self.await_applied(shard_id, deadline, "I-CS2: read index", || {
-                log.read_index(shard_id)
-            })
-            .await?;
+            self.confirm_shard(log.as_ref(), shard_id, bound, margin, deadline)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Whether `confirm`'s time is within `bound_ms` at the latest answer
+    /// instant (now plus `margin_ms`): the verified kernel decides.
+    fn confirmation_fresh(confirm: &ShardReadConfirm, bound_ms: u64, margin_ms: u64) -> bool {
+        kiseki_view::view_pin_kernel::is_within_staleness_bound(
             confirm
                 .confirmed_at_ms
-                .fetch_max(asked_at, std::sync::atomic::Ordering::AcqRel);
+                .load(std::sync::atomic::Ordering::Acquire),
+            wall_ms().saturating_add(margin_ms),
+            bound_ms,
+        )
+    }
+
+    /// I-CS2: confirm one shard's store within `bound_ms`, refreshing it by
+    /// the shard leader's `ReadIndex` tip if needed (one refresh at a time).
+    async fn confirm_shard(
+        &self,
+        log: &(dyn kiseki_log::traits::LogOps + Send + Sync),
+        shard_id: kiseki_common::ids::ShardId,
+        bound_ms: u64,
+        margin_ms: u64,
+        deadline: std::time::Instant,
+    ) -> Result<(), GatewayError> {
+        let confirm = self.read_confirm_of(shard_id);
+        if Self::confirmation_fresh(&confirm, bound_ms, margin_ms) {
+            return Ok(());
         }
+        let _one_refresh = confirm.refresh.lock().await;
+        if Self::confirmation_fresh(&confirm, bound_ms, margin_ms) {
+            return Ok(());
+        }
+        let asked_at = wall_ms();
+        self.await_applied(shard_id, deadline, "I-CS2: read index", || {
+            log.read_index(shard_id)
+        })
+        .await?;
+        confirm
+            .confirmed_at_ms
+            .fetch_max(asked_at, std::sync::atomic::Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// I-CS2: confirm this node's namespace registry and shard map within
+    /// `bound_ms`: the control-plane leader's `ReadIndex`, then this node's
+    /// control-plane apply reaching it.
+    async fn confirm_control(
+        &self,
+        control: &dyn ControlReadIndex,
+        bound_ms: u64,
+        margin_ms: u64,
+        deadline: std::time::Instant,
+    ) -> Result<(), GatewayError> {
+        let confirm = &self.control_confirm;
+        if Self::confirmation_fresh(confirm, bound_ms, margin_ms) {
+            return Ok(());
+        }
+        let _one_refresh = confirm.refresh.lock().await;
+        if Self::confirmation_fresh(confirm, bound_ms, margin_ms) {
+            return Ok(());
+        }
+        let asked_at = wall_ms();
+        let mut pause = POSIX_FLOOR_POLL;
+        let required = loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            match tokio::time::timeout(remaining, control.read_index()).await {
+                Ok(Ok(index)) => break index,
+                _ if std::time::Instant::now() >= deadline => {
+                    return Err(GatewayError::ServiceUnavailable(
+                        "I-CS2: no control-plane read index within the read budget".into(),
+                    ));
+                }
+                _ => {
+                    tokio::time::sleep(pause).await;
+                    pause = (pause * 2).min(POSIX_FLOOR_POLL_MAX);
+                }
+            }
+        };
+        loop {
+            let applied = control.applied_index();
+            if kiseki_view::view_pin_kernel::posix_read_floor_met(applied, required) {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(GatewayError::ServiceUnavailable(format!(
+                    "I-CS2: control plane applied {applied}, required {required}"
+                )));
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(POSIX_FLOOR_POLL_MAX);
+        }
+        confirm
+            .confirmed_at_ms
+            .fetch_max(asked_at, std::sync::atomic::Ordering::AcqRel);
         Ok(())
     }
 

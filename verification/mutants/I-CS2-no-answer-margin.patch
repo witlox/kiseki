@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2104,7 +2104,7 @@
-             let fresh = |c: &ShardReadConfirm| {
-                 kiseki_view::view_pin_kernel::is_within_staleness_bound(
-                     c.confirmed_at_ms.load(std::sync::atomic::Ordering::Acquire),
--                    wall_ms().saturating_add(answer_margin_ms),
-+                    wall_ms().saturating_add(answer_margin_ms * 0), // MUTANT: judged at check time
-                     bound_ms,
-                 )
-             };
+@@ -2170,7 +2170,7 @@
+             confirm
+                 .confirmed_at_ms
+                 .load(std::sync::atomic::Ordering::Acquire),
+-            wall_ms().saturating_add(margin_ms),
++            wall_ms().saturating_add(margin_ms * 0), // MUTANT: judged at check time
+             bound_ms,
+         )
+     }

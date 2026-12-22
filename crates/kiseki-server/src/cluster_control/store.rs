@@ -611,6 +611,11 @@ impl ApplyHook for ShardStoreApplyHook {
 /// for `CONTROL_RAFT_GROUP_ID` route in.
 pub struct OpenRaftControlStore {
     raft: Raft<C, ControlStateMachine>,
+    /// Raft transport address per node, for the I-CS2 `read_index` aux RPC
+    /// to the control-plane leader.
+    peers: BTreeMap<u64, String>,
+    /// This node's Raft id.
+    node_id: u64,
     /// State machine handle — exposed via `state()` so future
     /// read-side admin RPCs can read the namespace shard map
     /// without going through Raft.
@@ -618,6 +623,16 @@ pub struct OpenRaftControlStore {
     /// Optional metrics — `None` for tests, `Some` in production.
     /// Wired by `with_metrics(...)` after construction.
     metrics: Option<Arc<super::ClusterControlMetrics>>,
+}
+
+/// I-CS2: on the control-plane leader, the `ReadIndex`-confirmed log
+/// index; `None` when this node cannot confirm one (not leader, quorum
+/// lost). An empty log confirms 0.
+async fn leader_read_index(raft: &Raft<C, ControlStateMachine>) -> Option<u64> {
+    raft.ensure_linearizable(openraft::ReadPolicy::ReadIndex)
+        .await
+        .ok()
+        .map(|id| id.as_ref().map_or(0, RaftLogId::index))
 }
 
 /// One step of [`OpenRaftControlStore::wait_for_voters_applied`].
@@ -780,6 +795,17 @@ impl OpenRaftControlStore {
             Arc::new(raft.clone()),
             on_append,
         );
+        // I-CS2: a follower's object read asks this group's leader for a
+        // `ReadIndex`-confirmed index (the namespace registry and shard map
+        // as of the request).
+        let read_index_raft = raft.clone();
+        registry.register_aux(
+            CONTROL_RAFT_GROUP_ID,
+            kiseki_log::intent_sync::build_read_index_dispatcher(Arc::new(move || {
+                let raft = read_index_raft.clone();
+                Box::pin(async move { leader_read_index(&raft).await })
+            })),
+        );
 
         if bootstrap && !already_initialized {
             // First boot of a fresh cluster: write the initial
@@ -798,9 +824,50 @@ impl OpenRaftControlStore {
 
         Ok(Self {
             raft,
+            peers: peers.clone(),
+            node_id,
             state: state_machine,
             metrics,
         })
+    }
+
+    /// I-CS2: a control-plane log index the leader confirmed by `ReadIndex`
+    /// after this call began. Every command committed when the call began
+    /// is at or below it. Asked of the leader over the `read_index` aux RPC
+    /// when this node does not lead.
+    ///
+    /// # Errors
+    /// No known leader, no address for it, or the leader could not confirm.
+    pub async fn confirmed_read_index(&self) -> std::io::Result<u64> {
+        let leader = self
+            .raft
+            .current_leader()
+            .await
+            .ok_or_else(|| std::io::Error::other("control plane: no leader"))?;
+        if leader == self.node_id {
+            return leader_read_index(&self.raft)
+                .await
+                .ok_or_else(|| std::io::Error::other("control plane: ReadIndex failed"));
+        }
+        let addr = self
+            .peers
+            .get(&leader)
+            .ok_or_else(|| std::io::Error::other("control plane: no address for the leader"))?;
+        kiseki_log::intent_sync::fetch_read_index(addr, CONTROL_RAFT_GROUP_ID, None).await
+    }
+
+    /// I-CS2: the highest control-plane log index this node has applied.
+    /// The apply hook and the shard-map hydration run inside apply, so the
+    /// gateway's namespace registry and shard map reflect every command at
+    /// or below it.
+    #[must_use]
+    pub fn applied_index(&self) -> u64 {
+        self.raft
+            .metrics()
+            .borrow_watched()
+            .last_applied
+            .as_ref()
+            .map_or(0, RaftLogId::index)
     }
 
     /// Borrow the underlying state machine — for tests and read-side
