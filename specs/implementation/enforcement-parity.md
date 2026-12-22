@@ -15546,3 +15546,36 @@ here:
   the caller goes away (F2's shape, there before this change).
 - An objection whose record fails is logged, not retried.
 - No test for a hung audit address or for a wait on the sender's lock.
+
+**Slice 4, design (2026-12-22): the control plane's unrecorded actions.**
+
+What the code can produce today, read per class of I-A7:
+
+| Class | Live producer without a record | Verdict |
+|---|---|---|
+| Access requests and answers | `ControlService.RequestAccess`, `ApproveAccess`, `DenyAccess` | build |
+| Maintenance mode | `ControlService.SetMaintenanceMode`, `StorageAdminService.SetShardMaintenance` | build |
+| Federation peers | `ControlService.RegisterPeer` | build |
+| Compliance tags | set only at `CreateOrganization` and `CreateProject` | build, with the tenant's creation |
+| Blocked replication | none: no production code replicates to a peer, so nothing is blocked | holds by absence |
+| Post-shred cache wipe | none found on a server or client path | holds by absence |
+| Provider configuration, migration | none: the provider types have no production caller found | holds by absence |
+
+Architect defaults:
+- **Route (a)**, through the helper retention holds already use
+  (`control_audit.rs::audited`): `requested` commits first, and the action
+  is refused if it cannot. An access answer is recorded in the target
+  tenant's trail, and so is the request, since it asks for that tenant's
+  data. Peers and maintenance go in the system trail.
+- **No objection-style exception.** Denying access leaves the requester
+  without it, and an unanswered request grants nothing, so a refused denial
+  exposes nothing (contrast review F1 above).
+- **`audited` gets F2's fix** at the same time: it still loses the outcome
+  when the caller goes away.
+- **"Holds by absence" is not WIRED on its own.** Each absent class needs a
+  check that fails when a producer appears without a record. Whether such a
+  check is enough for the row is put to the adversary review.
+
+Not decided here: what counts as a "policy-enforcement denial" beyond a
+blocked replication. I-A7 names the class without listing its members;
+analyst item.
