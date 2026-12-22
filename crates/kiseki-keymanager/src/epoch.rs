@@ -51,6 +51,12 @@ pub trait KeyManagerOps: Send + Sync {
     /// CSPRNG-generated master key.
     async fn rotate(&self) -> Result<KeyEpoch, KeyManagerError>;
 
+    /// Whether this instance can perform a write now: false on a follower
+    /// of a replicated key group.
+    async fn leads(&self) -> bool {
+        true
+    }
+
     /// Mark an old epoch's migration as complete.
     async fn mark_migration_complete(&self, epoch: KeyEpoch) -> Result<(), KeyManagerError>;
 

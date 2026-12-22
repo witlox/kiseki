@@ -423,3 +423,24 @@ group's leader through a second internal, node-to-node RPC,
   read as `AdminAction`.
 
 The surface is 28 RPCs.
+
+### Amendment (2026-12-22): `ForwardAuditEvent` admits a keyserver
+
+`I-A7` and ADR-057 §1 require key rotation and key destruction to be
+recorded in the audit log. The keyserver (ADR-007) performs both and is not
+a member of the audit group, so it records them through this RPC.
+
+- The guard admits a certificate with exactly one
+  `spiffe://cluster/keyserver/<id>` SAN for `ForwardAuditEvent`, and for no
+  other RPC of this service.
+- The handler accepts only `KeyRotation` and `KeyDestruction` from it. Any
+  other event type is refused.
+- A certificate that names both the keyserver and the fabric role is
+  refused.
+- The recorded origin is `keyserver/<id>`. A node's identity is a host
+  name, which has no `/`, so the two cannot be confused.
+- Each keyserver has its own rate limit, equal to a node's.
+- As for a node, the actor and tenant in the record are the caller's claim;
+  the origin is what its certificate proves.
+
+The surface is still 28 RPCs.

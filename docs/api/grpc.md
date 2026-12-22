@@ -63,7 +63,7 @@ Split and merge are exposed through `StorageAdminService`
 |---|---|
 | `FetchMasterKey` | Fetch the master key for an epoch. Called at server startup and on rotation. |
 | `CurrentEpoch` | Current epoch, retained epochs, and the key group's deployment profile (D26c-ii; empty if not reported). |
-| `RotateSystemKey` | Rotate the system key; creates a new epoch. |
+| `RotateSystemKey` | Rotate the system key; creates a new epoch. Keyserver only, recorded in the audit log first (I-A7); a storage node's own `KeyManagerService` refuses it. |
 | `Health` | Health check. |
 
 The key manager never sees individual chunk IDs (ADR-003). System DEK
@@ -73,8 +73,8 @@ derivation is local (HKDF, no RPC).
 
 Defined in `key.proto`, not registered by `kiseki-server`:
 `RotateTenantKey`, `CryptoShred`, `FullReEncrypt`, `CheckKmsHealth`.
-`kiseki-admin keys rotate` goes through the HTTP admin API instead (see
-[CLI](cli.md)). `keys shred` is refused (D26a-iii).
+`kiseki-admin keys rotate` and `keys shred` are refused (see
+[CLI](cli.md)).
 
 ---
 

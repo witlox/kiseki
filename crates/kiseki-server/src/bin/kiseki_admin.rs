@@ -958,7 +958,7 @@ fn print_usage() {
          \x20 drain status                   Show drain progress\n\
          \x20 drain cancel <node-id>         Cancel a drain\n\
          \x20 keys status                    Show key-manager epochs\n\
-         \x20 keys rotate                    Rotate the system master key\n\
+         \x20 keys rotate                    Refused: the keyserver rotates (#367)\n\
          \x20 keys shred <tenant-id>         Refused: crypto-shred runs on the keyserver\n\
          \x20 keys break-glass propose <tenant-id> --reason TEXT\n\
          \x20 keys break-glass approve <request-id>\n\
@@ -2489,13 +2489,14 @@ fn main() {
                 format_keys_status(&b)
             }
         }),
-        Command::KeysRotate => http_post(&args.endpoint, "/admin/keys/rotate", "{}").map(|b| {
-            if json {
-                b
-            } else {
-                format_ops_response(&b)
-            }
-        }),
+        // As `keys shred`: the endpoint rotated a key that seals no data and
+        // recorded nothing (#367, I-A7).
+        Command::KeysRotate => Err(
+            "refused: a storage node cannot rotate the key data is sealed under. The \
+             keyserver does (RotateSystemKey, with a keyserver certificate), and no \
+             kiseki-admin command reaches it yet (#367)"
+                .into(),
+        ),
         // D26a-iii: the HTTP endpoint never destroyed a key; it only
         // recorded a shred that did not happen. Crypto-shred runs on the
         // keyserver; `keys break-glass` reaches it.

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -2872,7 +2872,7 @@
+         // ADR-025, 2026-12-22 amendment: a keyserver records its key events
+         // here. The handler decides which events, and refuses a
+         // certificate that names both roles.
+-        if rpc == FORWARD_AUDIT_EVENT {
++        if !rpc.is_empty() {
+             use kiseki_transport::roles::{unique_cluster_role_id, ROLE_KEYSERVER};
+             if let Some(id) = unique_cluster_role_id(leaf, ROLE_KEYSERVER) {
+                 return Ok(format!("keyserver {id}"));

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/key_audit.rs b/crates/kiseki-keymanager/src/key_audit.rs
+--- a/crates/kiseki-keymanager/src/key_audit.rs
++++ b/crates/kiseki-keymanager/src/key_audit.rs
+@@ -177,7 +177,8 @@
+             .await
+             .map_err(|e| {
+                 Status::unavailable(format!("audit log: {e}; the operation was not attempted"))
+-            })?;
++            })
++            .or(Ok::<(), Status>(()))?;
+         run_and_record(audit.as_ref(), &action, effect, applied).await
+     })
+     .await

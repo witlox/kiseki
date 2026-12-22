@@ -117,8 +117,7 @@ Separately, every `kiseki-server` still runs a key manager in-process
   (`key manager: in-memory (ephemeral) ready`) — lost on restart.
 
 The store is **per node and not Raft-replicated**. `kiseki-admin keys
-status` and `keys rotate` act on the node you address
-(`--endpoint`), not the cluster. The server's own comment describes it
+status` shows the node you address (`--endpoint`), not the cluster. The server's own comment describes it
 as "bootstrapped with a fixed key; production requires the Raft-backed
 OpenRaftKeyStore" (`runtime.rs`); whether that key is a constant has not
 been traced. Recorded as #5 in
@@ -161,9 +160,12 @@ but the server does not use it.
 - The keyserver's `RotateSystemKey` cuts a new epoch in its Raft group
   and keeps the old ones. It admits only the `keyserver` role, and no
   `kiseki-admin` command reaches it.
-- `kiseki-admin keys rotate` (`POST /admin/keys/rotate`) rotates the
-  addressed node's in-process key store, which seals and opens no data.
-  It does not rotate the key data is sealed under (#367).
+- Each rotation is recorded in the storage cluster's audit log before it
+  runs; see [Audit records](#audit-records-of-key-operations).
+- `kiseki-admin keys rotate` is refused, and `POST /admin/keys/rotate`
+  answers 501 (2026-12-22). They used to rotate the addressed node's
+  in-process key store, which seals and opens no data, and recorded
+  nothing (#367).
 - Each storage node asks the keyserver for its epochs every
   `KISEKI_MASTER_KEY_POLL_SECS` (default 30). A new current epoch seals
   from then on, and every retained epoch keeps opening, live and after
@@ -221,6 +223,41 @@ storage node.
 
 ---
 
+### Audit records of key operations
+
+The keyserver commits a record to the storage cluster's audit log
+**before** it rotates the system key, shreds a tenant or takes a break-glass
+step, and the outcome after (I-A7). If the first record cannot be
+committed, the operation is refused with `UNAVAILABLE`. A tenant's
+objection to a break-glass shred is the exception: it takes effect whether
+or not it can be recorded, and its record follows.
+
+- Set `KISEKI_KEYSERVER_AUDIT_ADDRS` to the management address of every
+  storage node that votes in the cluster's Raft groups: `KISEKI_MGMT_ADDR`
+  where one is set, otherwise the data port. Only the audit group's leader
+  accepts a record, and the keyserver tries the addresses in turn. Under
+  the production profile the keyserver does not start without it.
+- A shred is refused while the storage cluster's audit group has no
+  quorum. Handing out keys needs no record, so storage nodes can still
+  start.
+- If the outcome cannot be recorded, the keyserver logs an error and the
+  audit log shows the request with no outcome. A keyserver that stops
+  between the two records leaves the same trace, without the log line, so
+  a request with no outcome says nothing about whether the operation ran.
+- An operation carries on after its caller disconnects or times out. Look
+  in the audit log before repeating it.
+- Each caller has one operation in progress at a time; a second is refused
+  with `RESOURCE_EXHAUSTED` until the first is recorded. A tenant's
+  objection is not held up by its other operations.
+- An objection has no `requested` record. If its record cannot be
+  committed, only the keyserver's log shows it.
+- Update `KISEKI_KEYSERVER_AUDIT_ADDRS` when the cluster's voters change.
+- **Upgrade the storage nodes before the keyservers.** An older storage
+  node refuses a keyserver's records, and every rotation and shred with
+  them.
+- A tenant's shreds are in that tenant's trail. System key rotations are
+  in the system trail.
+
 ## Crypto-shred
 
 Crypto-shred is the specified authoritative deletion mechanism in
@@ -262,8 +299,8 @@ Kiseki: destroying the tenant KEK renders all tenant data unreadable.
 - **Ciphertext remains on disk**: Physical GC runs separately when chunk
   refcount = 0 AND no retention hold is active (I-C2b — hold check not
   enforced, see the warning above).
-- **Audit trail preserved**: Crypto-shred events are recorded in the
-  audit log (in memory today — not preserved across restarts).
+- **Audit trail preserved**: the keyserver records each shred in the
+  storage cluster's replicated audit log, in the tenant's trail.
 
 ### Ordering requirement (specified)
 
@@ -411,7 +448,7 @@ testing.
 
 | Key type | Recommended interval | Enforcement |
 |----------|---------------------|-------------|
-| System master key | Quarterly | Manual, **per node** (`kiseki-admin --endpoint … keys rotate` on each node; no re-encryption of old data) |
+| System master key | Quarterly | The keyserver's `RotateSystemKey`; no operator command reaches it yet (#367), and old data is not re-encrypted |
 | Tenant KEK | Per tenant policy | At the tenant's own KMS; no Kiseki integration ships |
 | TLS certificates | Annual | Cluster CA renewal. Revocation via `KISEKI_CRL_PATH` is checked by the storage node's TLS listeners but **not** by the keyserver's gRPC listener (#339) — there a revoked certificate keeps access until it expires or the CA is rotated |
 

@@ -65,6 +65,15 @@ impl AdminRole {
     }
 }
 
+/// The certificate's subject common name, for naming its holder in a
+/// record. It carries no authority.
+#[must_use]
+pub fn subject_cn(cert_der: &[u8]) -> Option<String> {
+    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der).ok()?;
+    let cn = cert.subject().iter_common_name().next()?;
+    cn.as_str().ok().map(str::to_owned)
+}
+
 /// The administrative role and identity (`"CN=<cn>"`) a certificate
 /// carries, or `None`: when it names none of the three role OUs, names
 /// more than one (no certificate holds two roles), or does not parse.
@@ -162,6 +171,25 @@ pub fn is_node_name(name: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         })
+}
+
+/// Whether `cert_der` names `role` at all, in any SAN URI and with an
+/// acceptable id or not. A certificate that does not parse, or has two SAN
+/// extensions, counts as naming it: a caller that uses this to refuse a
+/// certificate with a second role must fail closed.
+#[must_use]
+pub fn names_cluster_role(cert_der: &[u8], role: &str) -> bool {
+    let Ok((_, cert)) = x509_parser::certificate::X509Certificate::from_der(cert_der) else {
+        return true;
+    };
+    match cert.subject_alternative_name() {
+        Err(_) => true,
+        Ok(None) => false,
+        Ok(Some(san)) => san.value.general_names.iter().any(|name| match name {
+            GeneralName::URI(uri) => role_uri_id(uri, role).is_some(),
+            _ => false,
+        }),
+    }
 }
 
 /// The id of `role` in `cert_der`'s SAN, but only when the certificate

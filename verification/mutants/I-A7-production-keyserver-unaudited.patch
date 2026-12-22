@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-keymanager/src/keyserver.rs b/crates/kiseki-keymanager/src/keyserver.rs
+--- a/crates/kiseki-keymanager/src/keyserver.rs
++++ b/crates/kiseki-keymanager/src/keyserver.rs
+@@ -235,7 +235,7 @@
+         }
+         let audit = audit_target(get)?;
+         // ADR-057 §3: a deployment with no audit log fails to start.
+-        if audit.is_none() && profile.is_production() {
++        if audit.is_none() && profile.is_production() && false {
+             return Err(KeyserverError::Config(
+                 "KISEKI_KEYSERVER_AUDIT_ADDRS is required under the production profile: key \
+                  rotations and shreds are recorded in the storage cluster's audit log (I-A7)"

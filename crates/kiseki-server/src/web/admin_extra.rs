@@ -3213,26 +3213,31 @@ async fn api_keys_shred() -> impl IntoResponse {
     )
 }
 
-async fn api_keys_rotate(State(state): State<UiState>) -> impl IntoResponse {
-    let Some(km) = state.key_manager.as_ref() else {
-        return (
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            axum::Json(serde_json::json!({"error": "key manager not wired"})),
-        );
-    };
-    match km.rotate().await {
-        Ok(epoch) => (
-            axum::http::StatusCode::OK,
-            axum::Json(serde_json::json!({
-                "status": "ok",
-                "message": format!("rotated to epoch {}", epoch.0),
-                "new_epoch": epoch.0,
-            })),
-        ),
-        Err(e) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({"error": e.to_string()})),
-        ),
+/// `POST /admin/keys/rotate` rotates nothing and records nothing. Before
+/// 2026-12-22 it cut an epoch in this node's own key store, which seals no
+/// data (#367), and answered "rotated" with no audit record (I-A7). The
+/// key data is sealed under is rotated by the keyserver, which records it.
+async fn api_keys_rotate() -> impl IntoResponse {
+    (
+        axum::http::StatusCode::NOT_IMPLEMENTED,
+        axum::Json(serde_json::json!({
+            "error": "this endpoint does not rotate the key data is sealed under",
+            "detail": "the keyserver rotates the system key: RotateSystemKey, with a \
+                       keyserver certificate. No operator command reaches it yet (#367)",
+        })),
+    )
+}
+
+#[cfg(test)]
+mod key_rotation_tests {
+    use super::*;
+
+    /// I-A7: a rotation that could not be recorded is not performed, and an
+    /// operator is not told that one happened.
+    #[tokio::test]
+    async fn the_admin_api_does_not_claim_a_key_rotation() {
+        let resp = api_keys_rotate().await.into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::NOT_IMPLEMENTED);
     }
 }
 

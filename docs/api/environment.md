@@ -108,6 +108,8 @@ background and serves once the key arrives.
 | `KISEKI_CA_PATH`, `KISEKI_CERT_PATH`, `KISEKI_KEY_PATH` | `PathBuf` | (required) | The keyserver's own certificate must carry the `keyserver` role |
 | `KISEKI_CRL_PATH` | `PathBuf` | (none) | Optional CRL |
 | `KISEKI_PROFILE` | `production`\|`test`\|`dev` | `production` | Under `production` the keyserver does not start if key memory cannot be locked (D26c-i) or if `KISEKI_KEYSERVER_SHRED_WINDOW_SECS` is below 24 h (D26a-iv). The key group records its first leader's profile; a member whose own differs does not start, and `CurrentEpoch` reports the group's profile so a storage node of another profile exits (D26c-ii). |
+| `KISEKI_KEYSERVER_AUDIT_ADDRS` | `host:port,…` | (none) | Management addresses of the storage cluster's voting nodes, where key rotations and shreds are recorded before they run (I-A7). **Required under `production`**; without it a `test` or `dev` keyserver writes those records to its process log only. |
+| `KISEKI_KEYSERVER_AUDIT_CA_PATH`, `KISEKI_KEYSERVER_AUDIT_CERT_PATH`, `KISEKI_KEYSERVER_AUDIT_KEY_PATH` | `PathBuf` | the keyserver's own | TLS material for those connections when the storage cluster has another CA. Set all three or none. The certificate must carry the `keyserver` role. |
 | `KISEKI_KEYSERVER_SHRED_WINDOW_SECS` | seconds | `86400` | The break-glass shred objection window (D26a). Below 24 h only under `test` or `dev`. |
 
 ---

@@ -144,9 +144,14 @@ kiseki-admin drain cancel <node-id>
 
 ```
 kiseki-admin keys status                  # current epoch + per-epoch history
-kiseki-admin keys rotate                  # cut a new system master-key epoch
+kiseki-admin keys rotate                  # refused: see below
 kiseki-admin keys shred <tenant-id> [--yes]   # refused: see below
 ```
+
+`keys rotate` is refused, and `POST /admin/keys/rotate` answers 501
+(2026-12-22). Both used to report a rotation of a per-node key that seals
+no data, with no audit record. The keyserver rotates the key data is sealed
+under; no operator command reaches it yet (#367).
 
 `keys shred` is refused without contacting a server, and `POST
 /admin/keys/shred` answers 501 (D26a-iii, 2026-12-19). Both used to

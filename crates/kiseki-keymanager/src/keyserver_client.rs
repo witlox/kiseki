@@ -43,13 +43,13 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))
 }
 
-fn server_name(addr: &str) -> Result<ServerName<'static>, String> {
+pub(crate) fn server_name(addr: &str) -> Result<ServerName<'static>, String> {
     let host = addr
         .rsplit_once(':')
         .map_or(addr, |(h, _)| h)
         .trim_start_matches('[')
         .trim_end_matches(']');
-    ServerName::try_from(host.to_owned()).map_err(|e| format!("keyserver address {addr}: {e}"))
+    ServerName::try_from(host.to_owned()).map_err(|e| format!("address {addr}: {e}"))
 }
 
 /// An mTLS channel to one keyserver that refuses any server certificate
@@ -65,13 +65,25 @@ pub async fn connect(
 }
 
 async fn channel(cfg: &KeyserverClientConfig, addr: &str) -> Result<Channel, String> {
+    mtls_channel(cfg, addr, ROLE_KEYSERVER)
+        .await
+        .map_err(|e| format!("keyserver {e}"))
+}
+
+/// An mTLS channel to `addr`, whose certificate must carry `server_role`.
+/// The PEM files are read on every call, so a renewed certificate is used.
+pub(crate) async fn mtls_channel(
+    cfg: &KeyserverClientConfig,
+    addr: &str,
+    server_role: &'static str,
+) -> Result<Channel, String> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (ca, cert, key) = (
         read(&cfg.ca_path)?,
         read(&cfg.cert_path)?,
         read(&cfg.key_path)?,
     );
-    let mut tls = TlsConfig::client_config_requiring_server_role(&ca, &cert, &key, ROLE_KEYSERVER)
+    let mut tls = TlsConfig::client_config_requiring_server_role(&ca, &cert, &key, server_role)
         .map_err(|e| e.to_string())?;
     tls.alpn_protocols = vec![b"h2".to_vec()];
     let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
@@ -90,7 +102,7 @@ async fn channel(cfg: &KeyserverClientConfig, addr: &str) -> Result<Channel, Str
             }
         }))
         .await
-        .map_err(|e| format!("keyserver {addr}: {e}"))?;
+        .map_err(|e| format!("{addr}: {e}"))?;
     Ok(channel)
 }
 

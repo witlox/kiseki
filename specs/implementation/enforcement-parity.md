@@ -15434,3 +15434,115 @@ Item 6 of the combined order, reopened.
   - a voter that lost its disk does not get its pending intents back until
     they are in the log.
 - **Gate:** unchanged by this item.
+
+#### I-A7, key lifecycle: design (2026-12-22, item 7 of the combined order)
+
+- **Lemma:** I-A7, still UNBUILT. No Anneal unit or bridge. This is the
+  key-lifecycle class, D29c's owed keyserver sink. Today the keyserver writes
+  shreds to `tracing` only, and a system-key rotation nowhere.
+- **What the spec requires:** `theorem.md` §4 (A) marks the class route (a),
+  so its record is owed at once. `Recorded` is stated over the audit log.
+- **Architect default (owner may reverse):** the keyserver commits a
+  `requested` record to the storage cluster's audit log **before** it
+  rotates or shreds, and the outcome after, as retention holds and splits
+  already do. If the record cannot commit, the operation is refused.
+  - The way in is the existing `ForwardAuditEvent`, admitting the
+    `keyserver` role for key-lifecycle event types only.
+  - A tenant's shred goes in that tenant's trail; a system-key rotation in
+    the system trail.
+- **Rejected:** records kept in the key group's own Raft log and pulled
+  later. They would commit atomically with the change, but reach the audit
+  log late. That is route (c), which the table does not allow for this class.
+- **Cost, stated:** a tenant cannot shred while the storage cluster's audit
+  group has no quorum. There is no boot cycle: handing out keys needs no
+  record, so storage nodes can still start.
+- **To build, in order:** admission on the audit side; the keyserver's sink
+  and its endpoint setting, required under the production profile; shred and
+  break-glass steps; rotation; the I-A7 scenario against a real keyserver.
+
+**Slice 1, built (2026-12-22): the audit side admits a keyserver.** PR #526
+merged first (`52af465a`).
+- `ForwardAuditEvent` takes a certificate with exactly one keyserver SAN, for
+  `KeyRotation` and `KeyDestruction` only, and for no other RPC of the
+  service. A certificate naming both roles is refused. The origin is
+  `keyserver/<id>`, with its own rate (ADR-025, 2026-12-22 amendment).
+- Mutants killed: `I-A7-keyserver-any-event`, `I-A7-keyserver-dual-role`,
+  `I-A7-keyserver-guard-every-rpc`.
+- Corrected: `audit_forward.rs` said no production node mounts the handler;
+  `runtime.rs` does.
+- No keyserver sends anything yet, so I-A7 stays UNBUILT. Next is slice 2:
+  the keyserver's client and its required endpoint setting.
+
+**Slice 2, built (2026-12-22): the keyserver records its key operations.**
+- `crates/kiseki-keymanager/src/key_audit.rs::audited` commits `requested`
+  before each rotation, shred and break-glass step, refuses the operation if
+  that cannot commit, and records the outcome after. A tenant's objection is
+  the exception (review F1, below).
+- Production callers: `KeyManagerGrpc::rotate_system_key` and
+  `TenantKeyStoreGrpc::destroy` (five RPCs; an objection goes through
+  `recorded_after`). A follower refuses first, unrecorded.
+- `KISEKI_KEYSERVER_AUDIT_ADDRS` is required under production. Without it, a
+  test or dev keyserver logs its records and says so at error level
+  (architect default).
+- **Found while tracing callers:** two more ways to rotate, both on a
+  storage node's own key store, which seals no data, both unrecorded.
+  `RotateSystemKey` on the node's `KeyManagerService` and `POST
+  /admin/keys/rotate` (with `kiseki-admin keys rotate`) are now refused,
+  as `keys shred` was under D26a-iii (architect default; the owner may
+  reverse it). #367 stays open: no operator command reaches the keyserver's
+  rotation.
+- Two older tests expected a production keyserver to exit, and would now
+  have passed for the wrong reason (no audit address). They set one, and
+  check the message.
+- Scenario (`@lemma:I-A7`, `key-management.feature`): a live keyserver's
+  shred and rotation appear on all three nodes, each in its trail.
+- Mutants killed: `I-A7-key-op-runs-unrecorded`, `I-A7-shred-not-audited`,
+  `I-A7-production-keyserver-unaudited`.
+- **I-A7 stays UNBUILT.** Of the key-lifecycle class, tenant KEK rotation has
+  no production caller, and the post-shred cache wipe and provider
+  configuration and migration are not recorded. Other classes still owed:
+  maintenance mode, `register_peer`, access request, approval and denial,
+  `ReplicationBlocked`.
+- **Owed:** the compose files do not set the audit address.
+
+**Adversary review of slices 1–3 (2026-12-22): merge after fixes.** Fixed
+here:
+- **F1 (High, introduced by slice 2).** A tenant's objection was refused when
+  the audit log was down, while its window kept running, so the shred could
+  then run over an attempted "no". An objection now takes effect first and is
+  recorded after (architect default; `key_audit.rs::recorded_after`). An
+  acknowledgement is still recorded first. Mutant
+  `I-A7-objection-needs-audit`.
+- **F2 (High, introduced).** A client that disconnected or timed out took the
+  outcome record with it. The record, the operation and the outcome now run
+  in a task of their own, and the operation has a 10 s limit. Mutant
+  `I-A7-outcome-dies-with-caller`.
+- **F3 (Medium, introduced).** A newly elected leader could file a tenant's
+  shred in the system trail. The request is now looked up with a
+  linearizable read, and an unknown id is refused unrecorded. The stale
+  leader itself is not reproduced in a test. Mutant
+  `I-A7-step-on-unknown-request-recorded` covers the refusal on `respond`
+  only; approve and execute use the same lookup, untested.
+- **F4.** I-K22 no longer says the records are owed (D29c is built).
+- **F6–F11.** A definite refusal is recorded as `refused`, not as
+  unconfirmed; the span is back on `rotate`; a refusal no longer repeats the
+  caller's reason; the objection window starts at the proposal, not before
+  its record; the tenant admin's CN is in the record; a follower's refusal
+  has a test and a mutant (`I-A7-follower-records-rotation`,
+  `I-A7-follower-records-shred`).
+- **Second pass, on the fixes.** N1 (Medium): F2's fix let a caller that
+  resets its calls queue operations without limit. Each caller now has one
+  key operation in progress at a time, held until its outcome is recorded;
+  a tenant's admins share one, and an objection has its own (architect
+  default). Mutant `I-A7-slot-freed-with-caller`. N2 (Low): an actor longer
+  than the audit log accepts is clipped, not refused.
+
+**Owed from the review:**
+- F5 (Medium, reduced by N1's fix): records are sent one at a time. A
+  tenant now holds at most two places in that queue, but many tenants acting
+  at once can still make each other wait past the 15 s limit. Default:
+  outcomes ahead of requests.
+- `kiseki-control`'s `control_audit.rs::audited` also loses its outcome when
+  the caller goes away (F2's shape, there before this change).
+- An objection whose record fails is logged, not retried.
+- No test for a hung audit address or for a wait on the sender's lock.

@@ -375,8 +375,8 @@ journalctl -u kiseki-server | grep -E 'key store|key manager|node identity'
 kiseki-admin --endpoint http://node1:9090 keys status
 ```
 
-Key stores are per node and not replicated: compare `keys status`
-across nodes after any `keys rotate`. There is no `kiseki-server
+`keys status` shows a node's own key store, which seals no data;
+`keys rotate` is refused (#367). There is no `kiseki-server
 keymanager …` subcommand and no `kms_reachability` metric. A
 Raft-replicated HA key manager (I-K12) is specified, not built — see
 [Key Management](../admin/key-management.md#system-key-manager).

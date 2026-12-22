@@ -58,9 +58,10 @@ service StorageAdminService {
   // only fabric node certificates (`spiffe://cluster/fabric/node-*`).
   rpc SubmitControlCommand(SubmitControlCommandRequest) returns (SubmitControlCommandResponse);
   // Internal, node to node (D29a 2c-2, D38a, D38b S3d): a follower hands an
-  // audit event to the audit group's leader. Fabric node certificates only.
-  // The origin is the caller's authenticated SAN bound to one Raft voter,
-  // never a request field.
+  // audit event to the audit group's leader. The origin is the caller's
+  // authenticated SAN bound to one Raft voter, never a request field.
+  // A keyserver certificate is admitted too, for key rotation and key
+  // destruction events only (I-A7, 2026-12-22). No other certificate is.
   rpc ForwardAuditEvent(ForwardAuditEventRequest) returns (ForwardAuditEventResponse);
   rpc SetShardMaintenance(SetShardMaintenanceRequest) returns (SetShardMaintenanceResponse);
 

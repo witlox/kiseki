@@ -17,6 +17,7 @@ use tonic::{Request, Response, Status};
 
 use crate::epoch::KeyManagerOps;
 use crate::error::KeyManagerError;
+use crate::key_audit::{audited, KeyAction, KeyAudit, KeyEventKind};
 
 /// gRPC handler wrapping a `KeyManagerOps` implementation.
 ///
@@ -25,6 +26,9 @@ use crate::error::KeyManagerError;
 /// the bare `PersistentKeyStore` based on `KISEKI_OBSERVABILITY`).
 pub struct KeyManagerGrpc<T: KeyManagerOps + ?Sized> {
     ops: Arc<T>,
+    /// Where rotations are recorded (I-A7). `None` on a storage node,
+    /// which never rotates.
+    audit: Option<Arc<dyn KeyAudit>>,
     /// `true` only in `kiseki-keyserver` (ADR-007 amendment, GH #109):
     /// `FetchMasterKey` returns the key to storage-node (`fabric`)
     /// certificates, `RotateSystemKey` is keyserver-only, and every RPC
@@ -42,6 +46,7 @@ impl<T: KeyManagerOps + ?Sized> KeyManagerGrpc<T> {
     pub fn new(ops: Arc<T>) -> Self {
         Self {
             ops,
+            audit: None,
             delivering: false,
             profile: String::new(),
         }
@@ -50,11 +55,13 @@ impl<T: KeyManagerOps + ?Sized> KeyManagerGrpc<T> {
     /// The keyserver's handler: delivers master keys to storage nodes
     /// over the mTLS connection it is served on. Must only be served
     /// with TLS that requires a client certificate; a request with no
-    /// peer certificate is refused.
+    /// peer certificate is refused. Every rotation is recorded in `audit`
+    /// first (I-A7).
     #[must_use]
-    pub fn delivering(ops: Arc<T>) -> Self {
+    pub fn delivering(ops: Arc<T>, audit: Arc<dyn KeyAudit>) -> Self {
         Self {
             ops,
+            audit: Some(audit),
             delivering: true,
             profile: String::new(),
         }
@@ -91,6 +98,31 @@ impl<T: KeyManagerOps + ?Sized> KeyManagerGrpc<T> {
                 roles.join(" or ")
             )))
         }
+    }
+}
+
+impl<T: KeyManagerOps + ?Sized + 'static> KeyManagerGrpc<T> {
+    /// Rotate, recorded first (I-A7). A follower's write would be refused:
+    /// nothing is attempted, so nothing is recorded.
+    async fn rotate_recorded(
+        &self,
+        audit: Arc<dyn KeyAudit>,
+        caller: &str,
+        triggered_by: &str,
+    ) -> Result<DomainKeyEpoch, Status> {
+        if !self.ops.leads().await {
+            return Err(Status::unavailable("not the key group's leader"));
+        }
+        let action = KeyAction {
+            kind: KeyEventKind::Rotation,
+            tenant: None,
+            actor: format!("{ROLE_KEYSERVER}/{caller}"),
+            what: format!("rotate the system key (triggered by {triggered_by:?})"),
+            slot: None,
+        };
+        let ops = self.ops.clone();
+        let rotate = move || async move { ops.rotate().await.map_err(|e| to_status(&e)) };
+        audited(audit, action, rotate, |e| format!("applied, epoch {}", e.0)).await
     }
 }
 
@@ -180,9 +212,22 @@ impl<T: KeyManagerOps + Send + Sync + ?Sized + 'static> KeyManagerService for Ke
         request: Request<RotateSystemKeyRequest>,
     ) -> Result<Response<RotateSystemKeyResponse>, Status> {
         let _s = kiseki_tracing::span("KeyManagerService.RotateSystemKey");
-        // Storage nodes never rotate the system key.
+        // Storage nodes never rotate the system key: a storage node's own
+        // handler would only mint an epoch the group does not have, with no
+        // audit record (I-A7).
         self.require_role(&request, &[ROLE_KEYSERVER])?;
-        let new_epoch = self.ops.rotate().await.map_err(|e| to_status(&e))?;
+        let Some(audit) = &self.audit else {
+            return Err(Status::failed_precondition(
+                "RotateSystemKey: only the keyserver rotates the system key",
+            ));
+        };
+        let caller = request
+            .peer_certs()
+            .and_then(|c| kiseki_transport::roles::cluster_role_id(c.first()?, ROLE_KEYSERVER))
+            .unwrap_or_default();
+        let new_epoch = self
+            .rotate_recorded(audit.clone(), &caller, &request.get_ref().triggered_by)
+            .await?;
         Ok(Response::new(RotateSystemKeyResponse {
             new_epoch: Some(to_proto_epoch(new_epoch)),
         }))
@@ -201,5 +246,60 @@ impl<T: KeyManagerOps + Send + Sync + ?Sized + 'static> KeyManagerService for Ke
             leader: 0,                // filled by Raft layer
             healthy: true,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::epoch::EpochInfo;
+    use crate::key_audit::KeyRecord;
+
+    /// A follower, which must be asked for nothing else.
+    struct Follower;
+
+    #[tonic::async_trait]
+    impl KeyManagerOps for Follower {
+        async fn fetch_master_key(
+            &self,
+            _: DomainKeyEpoch,
+        ) -> Result<Arc<kiseki_crypto::keys::SystemMasterKey>, KeyManagerError> {
+            unreachable!()
+        }
+        async fn current_epoch(&self) -> Result<DomainKeyEpoch, KeyManagerError> {
+            unreachable!()
+        }
+        async fn rotate(&self) -> Result<DomainKeyEpoch, KeyManagerError> {
+            panic!("a follower attempted a rotation")
+        }
+        async fn leads(&self) -> bool {
+            false
+        }
+        async fn mark_migration_complete(&self, _: DomainKeyEpoch) -> Result<(), KeyManagerError> {
+            unreachable!()
+        }
+        async fn list_epochs(&self) -> Vec<EpochInfo> {
+            unreachable!()
+        }
+    }
+
+    struct NoRecord;
+
+    #[tonic::async_trait]
+    impl KeyAudit for NoRecord {
+        async fn commit(&self, r: &KeyRecord) -> Result<(), String> {
+            panic!("a follower recorded {r:?}")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_follower_refuses_a_rotation_and_records_nothing() {
+        let audit: Arc<dyn KeyAudit> = Arc::new(NoRecord);
+        let err = KeyManagerGrpc::delivering(Arc::new(Follower), audit.clone())
+            .rotate_recorded(audit, "ks-1", "test")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        assert!(err.message().contains("leader"), "{err:?}");
     }
 }

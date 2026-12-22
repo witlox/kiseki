@@ -373,6 +373,31 @@ impl TenantKeyGroup {
         }
     }
 
+    /// Break-glass request `id`, after a linearizable read: every request
+    /// the group has committed is visible, on a leader elected a moment ago
+    /// too.
+    ///
+    /// # Errors
+    /// `ShredRefused` if there is none; `Unavailable` if this member does
+    /// not lead or has no quorum.
+    pub async fn committed_shred_request(
+        &self,
+        id: u64,
+    ) -> Result<crate::break_glass::BreakGlassShred, KeyManagerError> {
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+        let read = self
+            .store
+            .raft
+            .ensure_linearizable(openraft::ReadPolicy::ReadIndex);
+        match tokio::time::timeout(LIMIT, read).await {
+            Ok(Ok(_)) => self
+                .shred_request(id)
+                .await
+                .ok_or_else(|| KeyManagerError::ShredRefused(format!("no shred request {id}"))),
+            _ => Err(KeyManagerError::Unavailable),
+        }
+    }
+
     /// A break-glass request as this member has applied it.
     pub async fn shred_request(&self, id: u64) -> Option<crate::break_glass::BreakGlassShred> {
         self.store
@@ -387,6 +412,14 @@ impl TenantKeyGroup {
     /// Whether this member currently leads the group.
     pub async fn is_leader(&self) -> bool {
         self.store.is_leader().await
+    }
+
+    /// This member as it would be if another led the group.
+    #[cfg(test)]
+    pub(crate) fn led_by_another(self) -> Self {
+        Self {
+            store: self.store.led_by_another(),
+        }
     }
 
     /// Stop this member.

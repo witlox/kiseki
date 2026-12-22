@@ -411,6 +411,14 @@ impl OpenRaftKeyStore {
         self.raft.current_leader().await == Some(self.node_id)
     }
 
+    /// This member as it would be if another led the group: the leader's
+    /// id is no longer its own.
+    #[cfg(test)]
+    pub(crate) fn led_by_another(mut self) -> Self {
+        self.node_id += 1;
+        self
+    }
+
     /// Stop this member: shut its Raft core down (releasing the log
     /// store) and stop its listener. Dropping the store alone leaves
     /// the Raft core running until the runtime ends.
@@ -460,6 +468,10 @@ impl KeyManagerOps for OpenRaftKeyStore {
             .find(|e| e.is_current)
             .map(|e| e.key.epoch)
             .ok_or(KeyManagerError::Unavailable)
+    }
+
+    async fn leads(&self) -> bool {
+        self.is_leader().await
     }
 
     async fn rotate(&self) -> Result<KeyEpoch, KeyManagerError> {

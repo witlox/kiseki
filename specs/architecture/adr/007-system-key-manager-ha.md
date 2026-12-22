@@ -80,6 +80,16 @@ owner decided them on 2026-12-16 and they are settled here.
 4. **No plaintext, no in-memory mode.** A multi-member group without mTLS,
    a keyserver without a data directory or node identity, and a keyserver
    whose own certificate lacks the `keyserver` role all refuse to start.
+5. **Key operations are recorded first** (I-A7, amended 2026-12-22). The
+   keyserver commits a `requested` record to the storage cluster's audit
+   log (`ForwardAuditEvent`, ADR-025) before a rotation, a shred or a
+   break-glass step, and refuses the operation if it cannot. A tenant's
+   objection to a break-glass shred takes effect first and is recorded
+   after: it can only prevent a destruction, and refusing it during an
+   audit outage would let the shred run. A keyserver
+   under the production profile with no audit address refuses to start
+   (ADR-057 §3). A storage node's own `KeyManagerService` refuses
+   `RotateSystemKey`.
 
 Not decided here: KMS- or HSM-backed sealing instead of the node-local key
 (GH #347), and follower forwarding of writes (a follower returns
