@@ -818,6 +818,25 @@ pub(crate) fn gateway_err_to_errno(e: &kiseki_gateway::error::GatewayError) -> i
     }
 }
 
+/// I-V3 (adversary F3): why a FUSE mount cannot use `endpoint`, or `None`
+/// when it can. ADR-047 F-3: FUSE is never fast-acked, and its reads meet
+/// the POSIX read floor. An `http(s)://` endpoint is the S3 listener, whose
+/// writes are fast-acked object writes and whose reads are object reads,
+/// so a mount over it is refused. Use `kiseki://` (the native transport,
+/// which carries the POSIX verbs).
+#[must_use]
+pub fn fuse_endpoint_refusal(endpoint: &str) -> Option<&'static str> {
+    if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
+        Some(
+            "a FUSE mount over the S3 listener (http(s)://) is refused: its writes \
+             would be fast-acked and its reads not POSIX-consistent (ADR-047 F-3, \
+             I-V3). Use a kiseki:// endpoint or --seeds.",
+        )
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1349,6 +1368,15 @@ mod tests {
                 .all(|s| *s == kiseki_gateway::ops::ReadSurface::Posix),
             "a FUSE read went out as {seen:?}"
         );
+    }
+
+    /// I-V3 (adversary F3): FUSE over the S3 listener is refused; the
+    /// native transport is not.
+    #[test]
+    fn a_fuse_mount_over_http_is_refused() {
+        assert!(super::fuse_endpoint_refusal("http://storage-1:9000").is_some());
+        assert!(super::fuse_endpoint_refusal("https://storage-1:9000").is_some());
+        assert!(super::fuse_endpoint_refusal("kiseki://storage-1:9103").is_none());
     }
 
     #[test]

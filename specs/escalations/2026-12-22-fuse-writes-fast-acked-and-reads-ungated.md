@@ -1,7 +1,12 @@
 # FUSE writes are fast-acknowledged and FUSE reads are not POSIX-gated
 
-**Status**: Open. Found while designing I-V3. It does not block I-V3 WIRED,
-which is scoped to NFS and pNFS.
+**Status**: Resolved 2026-12-22 for the shipped surfaces:
+- the native transport's `_posix` verbs (#518);
+- the refusal of a FUSE mount over HTTP (F3).
+
+What remains is a library residual: `KisekiFuse` can still be built over
+`RemoteHttpGateway`, and no shipped binary does so. Found while designing
+I-V3.
 **Date**: 2026-12-22
 **From**: architect (enforcement-parity, I-V3 design)
 **To**: architect, implementer
@@ -56,7 +61,7 @@ of this note listed two more verbs that were never built.)
 - A follower's POSIX write is normally forwarded by the wired
   `AppendForwarder` and committed before the ack. The refusal of the
   proxy re-issue applies only where no forwarder is wired.
-- **Not covered: FUSE over HTTP.** `kiseki-client` can mount through
+- **FUSE over HTTP, refused since 2026-12-22 (F3 closed).** Before that it was not covered. `kiseki-client` can mount through
   `RemoteHttpGateway` (S3 PUT/GET; the release binary ships it), so its
   writes are fast-acked and its reads are object reads. Adversary F3,
   2026-12-22; open.

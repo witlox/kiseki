@@ -53,11 +53,11 @@ was not verified for this page. There is no transport override
 variable — `KISEKI_TRANSPORT` is not read.
 
 ```bash
-# Native TCP-framed (preferred)
+# Native TCP-framed (the only networked transport a mount accepts)
 kiseki-client mount --endpoint kiseki://node1:9103 --mountpoint /mnt/kiseki
-# S3 listener (one HTTP round trip per FUSE op)
-kiseki-client mount --endpoint http://node1:9000 --mountpoint /mnt/kiseki
 ```
+
+A mount over the S3 listener (`http(s)://`) is refused (ADR-047 F-3, I-V3).
 
 ### Transport tuning
 

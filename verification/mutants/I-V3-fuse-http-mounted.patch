@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-client/src/fuse_fs.rs b/crates/kiseki-client/src/fuse_fs.rs
+--- a/crates/kiseki-client/src/fuse_fs.rs
++++ b/crates/kiseki-client/src/fuse_fs.rs
+@@ -826,7 +826,7 @@
+ /// which carries the POSIX verbs).
+ #[must_use]
+ pub fn fuse_endpoint_refusal(endpoint: &str) -> Option<&'static str> {
+-    if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
++    if endpoint.starts_with("http://") && endpoint.is_empty() {
+         Some(
+             "a FUSE mount over the S3 listener (http(s)://) is refused: its writes \
+              would be fast-acked and its reads not POSIX-consistent (ADR-047 F-3, \

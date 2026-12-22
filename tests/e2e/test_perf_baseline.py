@@ -483,7 +483,7 @@ def test_perf_fuse_seq_read(
 set -euo pipefail
 MNT=/mnt/kiseki
 mkdir -p "$MNT"
-kiseki-client mount --endpoint http://kiseki-node1:9000 \
+kiseki-client mount --endpoint kiseki://kiseki-node1:9103 \
     --mountpoint "$MNT" --cache-mode bypass --read-write &
 DAEMON_PID=$!
 trap 'fusermount3 -u "$MNT" 2>/dev/null || true; kill $DAEMON_PID 2>/dev/null || true' EXIT
@@ -666,7 +666,7 @@ fio --name=load --rw=write --direct=0 --bs=1M --size=512M --numjobs=2 \
 set -euo pipefail
 MNT=/mnt/kiseki
 mkdir -p "$MNT"
-kiseki-client mount --endpoint http://kiseki-node1:9000 \
+kiseki-client mount --endpoint kiseki://kiseki-node1:9103 \
     --mountpoint "$MNT" --cache-mode bypass --read-write &
 DAEMON_PID=$!
 trap 'fusermount3 -u "$MNT" 2>/dev/null || true; kill $DAEMON_PID 2>/dev/null || true' EXIT
@@ -766,7 +766,7 @@ def test_perf_fuse_seq_write(
 set -euo pipefail
 MNT=/mnt/kiseki
 mkdir -p "$MNT"
-kiseki-client mount --endpoint http://kiseki-node1:9000 \
+kiseki-client mount --endpoint kiseki://kiseki-node1:9103 \
     --mountpoint "$MNT" --cache-mode bypass --read-write &
 DAEMON_PID=$!
 trap 'fusermount3 -u "$MNT" 2>/dev/null || true; kill $DAEMON_PID 2>/dev/null || true' EXIT

@@ -14601,3 +14601,27 @@ I-V3 stays WIRED. ENFORCED still needs:
   within 60 s under load, the known start flake. That scenario passes
   alone with the seal.
 - `make` rc=0. Lemma gate unchanged: 13 / 18 / 14.
+
+**I-V3 F3 closed: FUSE over HTTP refused (2026-12-22).**
+- `kiseki-client mount` with an `http(s)://` endpoint now exits 1 with an
+  error naming ADR-047 F-3 and I-V3, whatever features are built in.
+  Before, it mounted over the S3 listener: fast-acked writes and object
+  reads.
+  - The check is `fuse_fs::fuse_endpoint_refusal`; the test is
+    `a_fuse_mount_over_http_is_refused`; mutant `I-V3-fuse-http-mounted`
+    is killed.
+  - Checked by hand: the binary built with `fuse,remote-http,native`
+    refuses with exit 1.
+- The e2e perf-baseline mounts (`tests/e2e/test_perf_baseline.py`, three
+  sites) moved to `kiseki://kiseki-node1:9103`, which the 3-node compose
+  stack serves. **Not run:** Tier 3 has not run since 2026-05-05.
+- `docs/guide/fuse-mount.md`, `docs/api/cli.md` and
+  `docs/operations/performance.md` were updated.
+- **Residual:** the library can still build `KisekiFuse` over
+  `RemoteHttpGateway`; the cross-protocol BDD steps in `gateway.rs` do so.
+  This is not a shipped surface.
+- **I-V3 stays WIRED.** All the row's blockers are now closed: M3, the
+  threshold, FUSE, F1, F2 and F3. ENFORCED is still withheld on the
+  missing end-to-end F2 falsifier: an intent acked without the leader,
+  then the removal of a voter that held it. That needs an in-process
+  multi-node `RaftShardStore` harness, which is the next item.

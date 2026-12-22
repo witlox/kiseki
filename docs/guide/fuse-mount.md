@@ -27,9 +27,10 @@ as a local filesystem through FUSE. This page has two parts:
 
 ### Building
 
-The mount needs the `fuse` feature, plus the feature for the endpoint
-scheme you will use: `native` for `kiseki://`, `remote-http` for
-`http(s)://`.
+The mount needs the `fuse` and `native` features, and a `kiseki://`
+endpoint (or `--seeds`). A mount over the S3 listener (`http(s)://`) is
+refused: its writes would be fast-acked and its reads would not be
+POSIX-consistent (ADR-047 F-3, I-V3).
 
 ```bash
 cargo build --release -p kiseki-client --bin kiseki-client --features fuse,native
@@ -73,10 +74,6 @@ kiseki-client mount \
     --seeds storage-1:9103,storage-2:9103,storage-3:9103 \
     --mountpoint /mnt/kiseki
 
-# S3 listener as transport (one HTTP round trip per FUSE op; needs the
-# remote-http feature).
-kiseki-client mount --endpoint http://storage-1:9000 --mountpoint /mnt/kiseki
-
 # In-process sandbox, no server (development only).
 kiseki-client mount --in-memory --mountpoint /mnt/kiseki
 ```
@@ -85,7 +82,7 @@ The Docker Compose stack does not publish port 9103.
 
 | Flag | Effect |
 |------|--------|
-| `--endpoint <url>` | `kiseki://host:port` (native) or `http(s)://host:port` (S3 listener) |
+| `--endpoint <url>` | `kiseki://host:port` (native). `http(s)://` is refused for a mount |
 | `--seeds h1,h2,...` | Multi-seed dial; takes precedence over `--endpoint` |
 | `--mountpoint <path>` | Required |
 | `--in-memory` | In-process sandbox; mutually exclusive with `--endpoint` / `--seeds` |

@@ -304,9 +304,12 @@ what is designed but not built.
 ```
 kiseki-client mount --endpoint kiseki://host:9103 --mountpoint /mnt/kiseki
 kiseki-client mount --seeds host1,host2,host3 --mountpoint /mnt/kiseki
-kiseki-client mount --endpoint http://host:9000 --mountpoint /mnt/kiseki
 kiseki-client mount --in-memory --mountpoint /mnt/kiseki
 ```
+
+An `http(s)://` endpoint (the S3 listener) is refused for a mount: its
+writes would be fast-acked and its reads not POSIX-consistent (ADR-047
+F-3, I-V3).
 
 Other flags: `--read-only`, `--read-write`, `--cache-mode`, `--cache-dir`.
 `--cache-mode` and `--cache-dir` are accepted but have no effect; the
