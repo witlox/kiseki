@@ -93,3 +93,13 @@ pub const fn next_view_state_on_advance(state_code: u8, new_watermark: u64) -> u
         2
     }
 }
+
+/// `I-V3`: the POSIX read floor. A POSIX read on any node is served only
+/// once the store it reads from has applied the log up to `required`, the
+/// shard leader's barrier position: the tip after every intent the leader
+/// held when the read began has been incorporated, confirmed by a
+/// `ReadIndex` round. Returns `true` iff `applied >= required`.
+#[must_use]
+pub const fn posix_read_floor_met(applied: u64, required: u64) -> bool {
+    applied >= required
+}

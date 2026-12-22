@@ -28,6 +28,7 @@ def idPinProtects : String := "rust-path-v1::pin_protects_sequence"
 def idStalenessOk : String := "rust-path-v1::is_within_staleness_bound"
 def idNextWatermark : String := "rust-path-v1::next_view_watermark"
 def idNextViewState : String := "rust-path-v1::next_view_state_on_advance"
+def idPosixReadFloor : String := "rust-path-v1::posix_read_floor_met"
 
 def SatisfiesIV4ClampTtl (req maxTtl out : Nat) : Prop :=
   out ≤ maxTtl ∧
@@ -52,6 +53,16 @@ def SatisfiesIV1State (state wm nextState : Nat) : Prop :=
   (state = 1 → nextState = 1) ∧
   (state = 0 → ((wm = 0 → nextState = 0) ∧ (0 < wm → nextState = 1))) ∧
   (2 < state → nextState = 2)
+
+/-- I-V3: a POSIX read is served iff the store has applied up to the
+leader's barrier position. -/
+def SatisfiesIV3ReadFloor (applied required : Nat) (ok : Bool) : Prop :=
+  ok = true ↔ required ≤ applied
+
+theorem posix_read_floor_nonvacuous :
+    SatisfiesIV3ReadFloor 10 10 true ∧ SatisfiesIV3ReadFloor 9 10 false := by
+  dsimp only [SatisfiesIV3ReadFloor]
+  exact ⟨by decide, by decide⟩
 
 theorem view_pin_kernel_nonvacuous :
     SatisfiesIV4ClampTtl 600 300 300 ∧
@@ -175,13 +186,31 @@ noncomputable def NextViewStateContract (p : Program) : Prop :=
           SatisfiesPost ep q (fun out => out = .returned ⟨.scalar sNext, ⟨[]⟩⟩)
       | _ => False
 
+noncomputable def PosixReadFloorContract (p : Program) : Prop :=
+  ∃ (defId : DefId) (body : Body),
+    Trusted.MirSemantics.getElem? p.bodies defId = some body ∧
+    body.identity = idPosixReadFloor ∧
+    ∀ (args : List Val),
+      ValidEntryArgs body args →
+      match args with
+      | [.scalar sApplied, .scalar sRequired] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody p defId
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ ok : Bool,
+          SatisfiesIV3ReadFloor sApplied.bits.toNat sRequired.bits.toNat ok ∧
+          Behavior ep q (.returned ⟨.bool ok, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.bool ok, ⟨[]⟩⟩)
+      | _ => False
+
 noncomputable def property (p : Program) : Prop :=
   ClampTtlContract p ∧
   PinExpiredContract p ∧
   PinProtectsContract p ∧
   StalenessOkContract p ∧
   NextWatermarkContract p ∧
-  NextViewStateContract p
+  NextViewStateContract p ∧
+  PosixReadFloorContract p
 
 noncomputable def specs : Specs := ⟨fun _ _ => True, property⟩
 
