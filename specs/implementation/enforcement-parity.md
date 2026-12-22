@@ -15725,3 +15725,74 @@ owner may reverse it).** Under I-T4 and I-A7:
   lost on restart; the HTTP routes share one credential, so they cannot say
   which admin asks; the audit query's opt-in (I-A2) is the precedent for a
   development escape.
+
+### The throughput scenario's measurement (2026-12-22)
+
+"Throughput scales with shard count" failed four full runs in one day (one on
+`main`). It compared one round of 20 sequential writes with one of 100
+concurrent ones, some 15 ms each on a CI runner. Undisturbed the ratio is 7 to
+8, on disk and in RAM, debug and release. Under CPU contention single rounds
+ranged from 1.7 to 14.9. The bar (1.5) is unchanged; the scenario now takes the
+median of five alternating rounds, and a failed concurrent write fails it
+instead of counting as throughput. 12 of 12 runs pass, 6 of them under load; with the writes serialised, 6 of 6 fail.
+**Owed:** the scenario says 10 shards, but the step drives one Raft group from
+10 writers. It shows that one shard batches concurrent writes, not that
+throughput scales with shards (ADR-026).
+
+### I-A7 slice 5, design: a cluster admin reads tenant data only with the tenant's approval (2026-12-22)
+
+**Lemma.** I-A7's `adminAccess` class ("cluster-admin access to tenant
+config, logs or data, with the tenant-admin approval that permits it").
+It also gives I-T4 its first production caller of
+`tenant_policy_kernel::access_grant_is_active`. No Lean change is planned:
+the kernel exists and is proven, and nothing calls it.
+
+**Today.** `POST`-side access requests exist (slice 4), but an approval
+permits nothing. It lives in one node's memory, so the other nodes do not know
+it and a restart loses it. The reads it should permit are open.
+
+**Decisions (architect defaults; the owner may reverse any).**
+1. **Requests and answers are replicated**, as retention holds are (D28e): two
+   control-plane commands, `RecordAccessRequest` and `AnswerAccessRequest`.
+   The first answer stands: apply ignores a second, and says so in its
+   response, so the audit record of a lost race reads "failed". The proposer
+   stamps the time; apply reads no clock (ADR-049). An entry is dropped once
+   its window has closed, or after 30 days unanswered.
+2. **A read names the request it relies on:** `?access_request=<id>`. The HTTP
+   admin routes share one token, so they cannot tell which admin asks. The
+   approved request names the admin and the tenant.
+3. **The check** is the kernel's: approved, same tenant, inside the window. A
+   namespace-scoped approval reaches that namespace only. A node decides from
+   its own replica: one that lags refuses more, never less, because nothing
+   revokes an approval (a revoke is not specified).
+4. **The record** goes in the tenant's trail before the answer is sent, route
+   (a). It names the request, its requester and what was read. If it cannot be
+   committed, the read is refused.
+5. **Routes.**
+   - `/admin/tenants/projects`, `/workloads`, `/namespaces`: only the
+     approving tenant's rows.
+   - `/describe` for those kinds, and `/admin/composition/{id}`: only if the
+     object is that tenant's. Another tenant's object is answered as a missing
+     one (I-T1's existence rule).
+   - Without an approval: 403, naming `RequestAccess`. Organizations stay open
+     (the M1 ruling above).
+6. **Development escape:** the I-A2 opt-in
+   (`KISEKI_AUDIT_CROSS_TENANT_READ`), which already records itself as a
+   security downgrade, also permits these reads without an approval. They are
+   still recorded. The test harness reads `/admin/composition/{id}` in many
+   scenarios and takes this path.
+
+**Trust, stated.** A follower forwards the command to the control-plane leader
+over the fabric (`SubmitControlCommand`), which cannot re-check the tenant's
+certificate. A storage node could therefore forge an approval, as it can a
+retention hold (review F1, 2026-12-21).
+
+**Order of work.** (a) Commands, state and registry, with the kernel check;
+(b) the five routes and their records; (c) a live scenario: refused without an
+approval, served on a node other than the one that took the answer, refused
+for another tenant, recorded on every replica; (d) mutants for the check, the
+record and the tenant filter; (e) adversary review.
+
+**What is then left for I-A7 WIRED:** a check that fails when a class held by
+absence gains a producer (blocked replication, post-shred cache wipe, provider
+configuration), and the analyst ruling on "policy-enforcement denial".
