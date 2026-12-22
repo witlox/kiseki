@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-keymanager/src/key_audit.rs b/crates/kiseki-keymanager/src/key_audit.rs
+--- a/crates/kiseki-keymanager/src/key_audit.rs
++++ b/crates/kiseki-keymanager/src/key_audit.rs
+@@ -154,9 +154,7 @@
+ async fn detached<T: Send + 'static>(
+     work: impl Future<Output = Result<T, Status>> + Send + 'static,
+ ) -> Result<T, Status> {
+-    tokio::spawn(work.in_current_span())
+-        .await
+-        .unwrap_or_else(|e| Err(Status::internal(format!("outcome unconfirmed: {e}"))))
++    work.in_current_span().await
+ }
+ 
+ async fn run_and_record<T, Fut>(

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-keymanager/src/tenant_grpc.rs b/crates/kiseki-keymanager/src/tenant_grpc.rs
+--- a/crates/kiseki-keymanager/src/tenant_grpc.rs
++++ b/crates/kiseki-keymanager/src/tenant_grpc.rs
+@@ -150,7 +150,7 @@
+                     format!("objection/{}", tenant.0),
+                     format!("object to break-glass crypto-shred request {id}"),
+                 )?;
+-                recorded_after(
++                audited(
+                     self.audit.clone(),
+                     action,
+                     move || async move {

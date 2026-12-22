@@ -65,6 +65,10 @@ impl KeyManagerOps for InstrumentedKeyManager {
         result
     }
 
+    async fn leads(&self) -> bool {
+        self.inner.leads().await
+    }
+
     #[tracing::instrument(skip(self))]
     async fn rotate(&self) -> Result<KeyEpoch, KeyManagerError> {
         let result = self.inner.rotate().await;

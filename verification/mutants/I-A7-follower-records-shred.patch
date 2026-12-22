@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-keymanager/src/tenant_grpc.rs b/crates/kiseki-keymanager/src/tenant_grpc.rs
+--- a/crates/kiseki-keymanager/src/tenant_grpc.rs
++++ b/crates/kiseki-keymanager/src/tenant_grpc.rs
+@@ -75,7 +75,7 @@
+         T: Send + 'static,
+         Fut: Future<Output = Result<T, KeyManagerError>> + Send + 'static,
+     {
+-        if !self.group.is_leader().await {
++        if false {
+             return Err(to_status(&KeyManagerError::Unavailable));
+         }
+         let action = self.destruction(tenant, caller, caller.slot.clone(), what)?;

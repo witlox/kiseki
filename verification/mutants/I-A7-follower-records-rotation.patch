@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-keymanager/src/grpc.rs b/crates/kiseki-keymanager/src/grpc.rs
+--- a/crates/kiseki-keymanager/src/grpc.rs
++++ b/crates/kiseki-keymanager/src/grpc.rs
+@@ -110,7 +110,7 @@
+         caller: &str,
+         triggered_by: &str,
+     ) -> Result<DomainKeyEpoch, Status> {
+-        if !self.ops.leads().await {
++        if false {
+             return Err(Status::unavailable("not the key group's leader"));
+         }
+         let action = KeyAction {

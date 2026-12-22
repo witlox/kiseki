@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-keymanager/src/tenant_grpc.rs b/crates/kiseki-keymanager/src/tenant_grpc.rs
+--- a/crates/kiseki-keymanager/src/tenant_grpc.rs
++++ b/crates/kiseki-keymanager/src/tenant_grpc.rs
+@@ -81,7 +81,8 @@
+         let action = self.destruction(tenant, caller, caller.slot.clone(), what)?;
+         let group = self.group.clone();
+         let effect = move || async move { effect(group).await.map_err(|e| to_status(&e)) };
+-        audited(self.audit.clone(), action, effect, applied).await
++        let _ = (action, applied);
++        effect().await
+     }
+ 
+     /// # Errors

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-keymanager/src/key_audit.rs b/crates/kiseki-keymanager/src/key_audit.rs
+--- a/crates/kiseki-keymanager/src/key_audit.rs
++++ b/crates/kiseki-keymanager/src/key_audit.rs
+@@ -171,6 +171,8 @@
+     T: Send + 'static,
+     Fut: Future<Output = Result<T, Status>> + Send + 'static,
+ {
++    let mut action = action;
++    let _slot = action.slot.take();
+     detached(async move {
+         audit
+             .commit(&action.record("requested"))

@@ -119,7 +119,7 @@ nodes with it, every drain already failed with `unknown node`. See
 
 ```bash
 kiseki-admin keys status                   # current epoch + history
-kiseki-admin keys rotate                   # cut a new epoch
+kiseki-admin keys rotate                   # refused (#367)
 kiseki-admin keys shred <tenant-id> [--yes]
 ```
 

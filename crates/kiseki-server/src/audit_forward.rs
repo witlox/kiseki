@@ -2410,6 +2410,7 @@ mod transport_tests {
 
     struct LeaderSink {
         log: Mutex<Vec<(ForwardOrigin, u64, u64)>>,
+        events: Mutex<Vec<AuditEvent>>,
     }
 
     #[async_trait::async_trait]
@@ -2428,7 +2429,7 @@ mod transport_tests {
             origin: ForwardOrigin,
             origin_incarnation: u64,
             origin_seq: u64,
-            _: AuditEvent,
+            event: AuditEvent,
         ) -> Result<Appended, SinkError> {
             let mut log = self.log.lock().unwrap();
             let key = (origin, origin_incarnation, origin_seq);
@@ -2436,6 +2437,7 @@ mod transport_tests {
                 return Ok(Appended::Duplicate);
             }
             log.push(key);
+            self.events.lock().unwrap().push(event);
             Ok(Appended::Applied)
         }
     }
@@ -2487,6 +2489,11 @@ mod transport_tests {
     /// Serve `ForwardAuditEvent` over mTLS with `server_uri` as the server's
     /// identity; returns the port and the leader's sink.
     async fn serve(pki: &Pki, server_uri: &str) -> (u16, Arc<LeaderSink>) {
+        serve_as(pki, server_uri, 1).await
+    }
+
+    /// As `serve`, on the node `self_id`; node 1 leads the group.
+    async fn serve_as(pki: &Pki, server_uri: &str, self_id: u64) -> (u16, Arc<LeaderSink>) {
         let (cert, key) = pki.mint(server_uri, true);
         let sc = Arc::new(
             kiseki_transport::config::TlsConfig::server_config(
@@ -2498,9 +2505,11 @@ mod transport_tests {
         );
         let sink = Arc::new(LeaderSink {
             log: Mutex::new(Vec::new()),
+            events: Mutex::new(Vec::new()),
         });
-        let grpc = crate::storage_admin::StorageAdminGrpc::for_tests()
-            .with_audit_forward(Arc::new(AuditForwardHandler::new(sink.clone(), 1, true)));
+        let grpc = crate::storage_admin::StorageAdminGrpc::for_tests().with_audit_forward(
+            Arc::new(AuditForwardHandler::new(sink.clone(), self_id, true)),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(
@@ -2544,6 +2553,98 @@ mod transport_tests {
             key.as_bytes(),
         )
         .unwrap()
+    }
+
+    /// The keyserver's own client, with a certificate for `uri`.
+    fn key_audit(
+        pki: &Pki,
+        dir: &std::path::Path,
+        uri: &str,
+        ports: &[u16],
+    ) -> kiseki_keymanager::key_audit::ForwardedKeyAudit {
+        let (cert, key) = pki.mint(uri, false);
+        let file = |name: &str, pem: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, pem).unwrap();
+            p
+        };
+        kiseki_keymanager::key_audit::ForwardedKeyAudit::new(
+            kiseki_keymanager::keyserver_client::KeyserverClientConfig {
+                addrs: ports.iter().map(|p| format!("localhost:{p}")).collect(),
+                ca_path: file("ca.pem", &pki.ca),
+                cert_path: file("cert.pem", &cert),
+                key_path: file("key.pem", &key),
+            },
+        )
+        .with_deadline(Duration::from_secs(3))
+    }
+
+    fn shred_record() -> kiseki_keymanager::key_audit::KeyRecord {
+        kiseki_keymanager::key_audit::KeyRecord {
+            kind: kiseki_keymanager::key_audit::KeyEventKind::Destruction,
+            tenant: Some(OrgId(uuid::Uuid::from_u128(7))),
+            actor: "CN=alice".into(),
+            description: "requested: shred".into(),
+        }
+    }
+
+    /// I-A7: the keyserver finds the leader behind a node that is not, and
+    /// commits one record there under its own identity.
+    #[tokio::test]
+    async fn a_keyserver_commits_its_record_on_the_leader_over_mtls() {
+        use kiseki_keymanager::key_audit::KeyAudit;
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let (pki, dir) = (Pki::new(), tempfile::tempdir().unwrap());
+        let (follower, idle) = serve_as(&pki, "spiffe://cluster/fabric/n3.example.org", 3).await;
+        let (leader, sink) = serve(&pki, "spiffe://cluster/fabric/n1.example.org").await;
+        let audit = key_audit(
+            &pki,
+            dir.path(),
+            "spiffe://cluster/keyserver/ks-1",
+            &[follower, leader],
+        );
+        audit.commit(&shred_record()).await.unwrap();
+        audit.commit(&shred_record()).await.unwrap();
+        assert!(idle.log.lock().unwrap().is_empty());
+        let log = sink.log.lock().unwrap();
+        assert_eq!(log.len(), 2, "two records, each with its own key");
+        assert_eq!(log[0].0.fabric_id, "keyserver/ks-1");
+        let events = sink.events.lock().unwrap();
+        assert_eq!(events[0].event_type, AuditEventType::KeyDestruction);
+        assert_eq!(events[0].tenant_id, shred_record().tenant);
+        assert_eq!(events[0].actor, "CN=alice");
+        assert_eq!(events[0].description, "requested: shred");
+    }
+
+    /// Nothing counts as recorded when the server is no storage node, or
+    /// the caller no keyserver, or nobody leads.
+    #[tokio::test]
+    async fn a_keyservers_record_fails_unless_a_storage_node_that_leads_takes_it() {
+        use kiseki_keymanager::key_audit::KeyAudit;
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let pki = Pki::new();
+        let (ks, node) = (
+            "spiffe://cluster/keyserver/ks-1",
+            "spiffe://cluster/fabric/n1.example.org",
+        );
+        for (server, self_id, caller) in [
+            ("spiffe://cluster/keyserver/ks-9", 1, ks),
+            (
+                node,
+                1,
+                "spiffe://kiseki/tenant/00000000-0000-0000-0000-000000000007",
+            ),
+            (node, 3, ks),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (port, sink) = serve_as(&pki, server, self_id).await;
+            let audit = key_audit(&pki, dir.path(), caller, &[port]);
+            assert!(
+                audit.commit(&shred_record()).await.is_err(),
+                "recorded by {server} (node {self_id}) for {caller}"
+            );
+            assert!(sink.log.lock().unwrap().is_empty());
+        }
     }
 
     /// Over a real mTLS connection the leader authenticates the follower,
@@ -2646,6 +2747,7 @@ mod transport_tests {
         for production in [false, true] {
             let sink = Arc::new(LeaderSink {
                 log: Mutex::new(Vec::new()),
+                events: Mutex::new(Vec::new()),
             });
             let grpc = crate::storage_admin::StorageAdminGrpc::for_tests().with_audit_forward(
                 Arc::new(AuditForwardHandler::new(sink.clone(), 1, production)),

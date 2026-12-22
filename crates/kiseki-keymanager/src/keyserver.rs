@@ -20,6 +20,8 @@
 //! | `KISEKI_DATA_DIR` | Where the sealed Raft log lives (required) |
 //! | `KISEKI_CA_PATH`, `KISEKI_CERT_PATH`, `KISEKI_KEY_PATH` | Cluster CA, this member's certificate and key (required) |
 //! | `KISEKI_CRL_PATH` | Optional CRL applied to inbound Raft connections |
+//! | `KISEKI_KEYSERVER_AUDIT_ADDRS` | The storage nodes' management addresses, `host:port,…`, where key rotations and shreds are recorded before they run (I-A7). Required under the production profile |
+//! | `KISEKI_KEYSERVER_AUDIT_CA_PATH`, `…_CERT_PATH`, `…_KEY_PATH` | TLS material for those connections if the storage cluster has another CA; all three or none |
 //! | `KISEKI_SPIFFE_SOCKET` | Optional node-identity source, as on storage nodes |
 
 use std::collections::BTreeMap;
@@ -34,6 +36,8 @@ use kiseki_transport::roles::{cluster_role_id, ROLE_KEYSERVER};
 use tonic::transport::Server;
 
 use crate::grpc::KeyManagerGrpc;
+use crate::key_audit::{ForwardedKeyAudit, KeyAudit, LogOnlyKeyAudit};
+use crate::keyserver_client::KeyserverClientConfig;
 use crate::node_identity::{select_node_identity, NodeIdentityInputs};
 use crate::raft::openraft_store::GroupKind;
 use crate::raft::{KeyGroupStorage, KeyGroupTls, OpenRaftKeyStore};
@@ -70,6 +74,9 @@ pub struct KeyserverConfig {
     pub shred_window: std::time::Duration,
     /// The deployment profile (`KISEKI_PROFILE`, unset = production).
     pub profile: kiseki_common::profile::Profile,
+    /// Where key-lifecycle records are committed (I-A7); `None` only under
+    /// the test and dev profiles, which then log them.
+    pub audit: Option<KeyserverClientConfig>,
 }
 
 /// Why a keyserver refused to start.
@@ -117,6 +124,58 @@ fn parse_peers(raw: &str) -> Result<BTreeMap<u64, String>, KeyserverError> {
         }
     }
     Ok(peers)
+}
+
+/// The audit addresses and the TLS material to reach them with.
+fn audit_target(
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<KeyserverClientConfig>, KeyserverError> {
+    let set = |name: &str| get(name).filter(|v| !v.trim().is_empty());
+    let addrs: Vec<String> = set("KISEKI_KEYSERVER_AUDIT_ADDRS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|a| a.trim().to_owned())
+        .filter(|a| !a.is_empty())
+        .collect();
+    if addrs.is_empty() {
+        return Ok(None);
+    }
+    for a in &addrs {
+        if a.rsplit_once(':')
+            .is_none_or(|(_, p)| p.parse::<u16>().is_err())
+        {
+            return Err(KeyserverError::Config(format!(
+                "KISEKI_KEYSERVER_AUDIT_ADDRS entry {a:?} is not host:port"
+            )));
+        }
+        crate::keyserver_client::server_name(a)
+            .map_err(|e| KeyserverError::Config(format!("KISEKI_KEYSERVER_AUDIT_ADDRS: {e}")))?;
+    }
+    let own = [
+        "KISEKI_KEYSERVER_AUDIT_CA_PATH",
+        "KISEKI_KEYSERVER_AUDIT_CERT_PATH",
+        "KISEKI_KEYSERVER_AUDIT_KEY_PATH",
+    ]
+    .map(set);
+    let [ca_path, cert_path, key_path] = match own {
+        [Some(ca), Some(cert), Some(key)] => [ca, cert, key],
+        [None, None, None] => [
+            required(get, "KISEKI_CA_PATH")?,
+            required(get, "KISEKI_CERT_PATH")?,
+            required(get, "KISEKI_KEY_PATH")?,
+        ],
+        _ => {
+            return Err(KeyserverError::Config(
+                "set all three KISEKI_KEYSERVER_AUDIT_{CA,CERT,KEY}_PATH or none".into(),
+            ))
+        }
+    };
+    Ok(Some(KeyserverClientConfig {
+        addrs,
+        ca_path: ca_path.into(),
+        cert_path: cert_path.into(),
+        key_path: key_path.into(),
+    }))
 }
 
 impl KeyserverConfig {
@@ -174,6 +233,15 @@ impl KeyserverConfig {
                 shred_window.as_secs()
             )));
         }
+        let audit = audit_target(get)?;
+        // ADR-057 §3: a deployment with no audit log fails to start.
+        if audit.is_none() && profile.is_production() {
+            return Err(KeyserverError::Config(
+                "KISEKI_KEYSERVER_AUDIT_ADDRS is required under the production profile: key \
+                 rotations and shreds are recorded in the storage cluster's audit log (I-A7)"
+                    .into(),
+            ));
+        }
         let grpc_addr = get("KISEKI_KEYSERVER_GRPC_ADDR")
             .unwrap_or_else(|| DEFAULT_GRPC_ADDR.into())
             .parse()
@@ -194,6 +262,7 @@ impl KeyserverConfig {
                 .map(Into::into),
             shred_window,
             profile,
+            audit,
         })
     }
 }
@@ -263,6 +332,20 @@ async fn start_groups(
             Err(e.into())
         }
     }
+}
+
+/// Where this member records key operations. `from_lookup` has refused a
+/// production configuration without an audit address.
+fn key_audit(config: &KeyserverConfig) -> Arc<dyn KeyAudit> {
+    if let Some(target) = config.audit.clone() {
+        return Arc::new(ForwardedKeyAudit::new(target));
+    }
+    tracing::error!(
+        profile = config.profile.name(),
+        "keyserver: KISEKI_KEYSERVER_AUDIT_ADDRS is unset; key rotations and shreds go to \
+         the process log only, not the audit log"
+    );
+    Arc::new(LogOnlyKeyAudit)
 }
 
 /// Start this member, wait until it holds the group's current epoch,
@@ -354,12 +437,15 @@ pub async fn run(
     let grpc_listener = tokio::net::TcpListener::bind(config.grpc_addr)
         .await
         .map_err(|e| KeyserverError::Serve(format!("bind {}: {e}", config.grpc_addr)))?;
+    let audit = key_audit(&config);
     let result = Server::builder()
         .add_service(KeyManagerServiceServer::new(
-            KeyManagerGrpc::delivering(Arc::clone(&store)).with_profile(config.profile.name()),
+            KeyManagerGrpc::delivering(Arc::clone(&store), Arc::clone(&audit))
+                .with_profile(config.profile.name()),
         ))
         .add_service(TenantKeyStoreServiceServer::new(
-            TenantKeyStoreGrpc::new(Arc::clone(&tenants)).with_shred_window(config.shred_window),
+            TenantKeyStoreGrpc::new(Arc::clone(&tenants), audit)
+                .with_shred_window(config.shred_window),
         ))
         .serve_with_incoming_shutdown(
             kiseki_transport::grpc_tls::incoming(
@@ -411,11 +497,57 @@ mod tests {
             "KISEKI_KEYSERVER_PEERS",
             "1=10.0.0.1:9401, 2=10.0.0.2:9401,3=10.0.0.3:9401",
         ));
+        env.push(("KISEKI_KEYSERVER_AUDIT_ADDRS", "n1.example:9100"));
         let c = KeyserverConfig::from_lookup(&lookup(&env)).unwrap();
         assert_eq!(c.node_id, 2);
         assert_eq!(c.peers.len(), 3);
         assert_eq!(c.peers[&2], "10.0.0.2:9401");
         assert_eq!(c.grpc_addr, DEFAULT_GRPC_ADDR.parse().unwrap());
+    }
+
+    /// ADR-057 §3 (I-A7): no audit log, no production keyserver.
+    #[test]
+    fn production_needs_an_audit_address_and_test_does_not() {
+        let with = |extra: &[(&str, &str)]| {
+            let mut env = BASE.to_vec();
+            env.extend_from_slice(extra);
+            KeyserverConfig::from_lookup(&lookup(&env))
+        };
+        for profile in [&[][..], &[("KISEKI_PROFILE", "production")]] {
+            let err = with(profile).unwrap_err().to_string();
+            assert!(err.contains("KISEKI_KEYSERVER_AUDIT_ADDRS"), "{err}");
+        }
+        assert!(with(&[("KISEKI_PROFILE", "test")]).unwrap().audit.is_none());
+
+        let addrs = (
+            "KISEKI_KEYSERVER_AUDIT_ADDRS",
+            "n1.example:9100, n2.example:9100",
+        );
+        let audit = with(&[addrs]).unwrap().audit.unwrap();
+        assert_eq!(audit.addrs, ["n1.example:9100", "n2.example:9100"]);
+        assert_eq!(audit.cert_path, PathBuf::from("/etc/kiseki/ks.pem"));
+
+        for bad in ["n1.example", "n1.example:x", "n1 example:9100"] {
+            assert!(
+                with(&[("KISEKI_KEYSERVER_AUDIT_ADDRS", bad)]).is_err(),
+                "accepted {bad:?}"
+            );
+        }
+        let ca = (
+            "KISEKI_KEYSERVER_AUDIT_CA_PATH",
+            "/etc/kiseki/storage-ca.pem",
+        );
+        assert!(with(&[addrs, ca]).is_err(), "accepted one path of three");
+        let audit = with(&[
+            addrs,
+            ca,
+            ("KISEKI_KEYSERVER_AUDIT_CERT_PATH", "/a.pem"),
+            ("KISEKI_KEYSERVER_AUDIT_KEY_PATH", "/a.key"),
+        ])
+        .unwrap()
+        .audit
+        .unwrap();
+        assert_eq!(audit.ca_path, PathBuf::from(ca.1));
     }
 
     #[test]

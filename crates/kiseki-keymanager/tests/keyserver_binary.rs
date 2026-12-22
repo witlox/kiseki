@@ -382,6 +382,141 @@ fn exits_nonzero(mut ks: Keyserver, why: &str) {
     assert!(!status.success(), "keyserver exited 0 {why}");
 }
 
+/// What the keyserver on `data` wrote before it exited.
+fn output_of(data: &Path) -> String {
+    std::fs::read_to_string(data.with_extension("stderr")).unwrap_or_default()
+}
+
+/// A storage node's management address that serves nothing: enough for
+/// the production profile to accept the configuration.
+fn audit_addr() -> (String, String) {
+    (
+        "KISEKI_KEYSERVER_AUDIT_ADDRS".into(),
+        format!("localhost:{}", free_port()),
+    )
+}
+
+/// I-A7: a keyserver that cannot record a key operation does not perform
+/// it. The audit address here is a storage node's port that does not serve
+/// the admin service, so no record can commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_key_is_rotated_or_shredded_when_it_cannot_be_recorded() {
+    use common::{admin_cert, tenant_cert};
+    use kiseki_keymanager::keyserver_client::ensure_tenant_keys;
+    use kiseki_proto::v1::{OrgId as ProtoOrgId, ProposeTenantShredRequest, TenantKeysRequest};
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let ca = test_ca("kiseki test cluster CA");
+
+    // A storage node by certificate, serving some other gRPC service.
+    let (cert, key) = role_cert(&ca, "node-1", Some(ROLE_FABRIC));
+    let audit_port = free_port();
+    let other = std::sync::Arc::new(
+        kiseki_keymanager::OpenRaftKeyStore::new(1, &std::collections::BTreeMap::new(), None, None)
+            .await
+            .unwrap(),
+    );
+    let node = tonic::transport::Server::builder()
+        .tls_config(
+            tonic::transport::ServerTlsConfig::new()
+                .identity(Identity::from_pem(&cert, &key))
+                .client_ca_root(Certificate::from_pem(&ca.pem)),
+        )
+        .unwrap()
+        .add_service(
+            kiseki_proto::v1::key_manager_service_server::KeyManagerServiceServer::new(
+                kiseki_keymanager::grpc::KeyManagerGrpc::new(other),
+            ),
+        )
+        .serve(format!("127.0.0.1:{audit_port}").parse().unwrap());
+    let node = tokio::spawn(node);
+
+    let (cert, key) = member_cert(&ca, "ks-1");
+    let mut env = tls_env(dir.path(), &ca, &cert, &key);
+    env.push((
+        "KISEKI_KEYSERVER_AUDIT_ADDRS".into(),
+        format!("localhost:{audit_port}"),
+    ));
+    let port = free_port();
+    let _ks = spawn(&dir.path().join("data"), port, &env);
+    let mut storage = node_client(&ca, port).await;
+
+    // Handing out keys needs no record, so a storage node can still boot.
+    let tenant = uuid::Uuid::from_u128(0xa7);
+    let cfg = client_cfg(dir.path(), &ca, port, "node-9", Some(ROLE_FABRIC));
+    let ensure = || ensure_tenant_keys(&cfg, kiseki_common::ids::OrgId(tenant));
+    let before = *ensure().await.unwrap().current_kek();
+
+    let mut ks = client(&ca, port, "ks-2", Some(ROLE_KEYSERVER)).await;
+    let err = ks.rotate_system_key(rotate()).await.unwrap_err();
+    assert_eq!(err.code(), Code::Unavailable, "{err:?}");
+    assert!(err.message().contains("was not attempted"), "{err:?}");
+    assert_eq!(current_epoch(&mut storage).await, 1, "rotated unrecorded");
+
+    let id = || {
+        Some(ProtoOrgId {
+            value: tenant.to_string(),
+        })
+    };
+    let mut admin = tenant_store_client(&ca, port, tenant_cert(&ca, tenant)).await;
+    let err = admin
+        .shred_tenant_keys(TenantKeysRequest { tenant_id: id() })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::Unavailable, "{err:?}");
+    assert_eq!(
+        *ensure().await.expect("shredded unrecorded").current_kek(),
+        before
+    );
+
+    let mut alice = tenant_store_client(&ca, port, admin_cert(&ca, "alice")).await;
+    let err = alice
+        .propose_tenant_shred(ProposeTenantShredRequest {
+            tenant_id: id(),
+            reason: "incident 7".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::Unavailable, "{err:?}");
+    node.abort();
+}
+
+/// I-A7: a storage node's own handler never rotates. It would mint an
+/// epoch the key group does not have, recorded nowhere.
+#[tokio::test]
+async fn a_storage_nodes_handler_does_not_rotate_the_system_key() {
+    use kiseki_keymanager::KeyManagerOps;
+    use kiseki_proto::v1::key_manager_service_server::KeyManagerService;
+    let store = std::sync::Arc::new(
+        kiseki_keymanager::OpenRaftKeyStore::new(1, &std::collections::BTreeMap::new(), None, None)
+            .await
+            .unwrap(),
+    );
+    let before = store.current_epoch().await.unwrap();
+    let err = kiseki_keymanager::grpc::KeyManagerGrpc::new(std::sync::Arc::clone(&store))
+        .rotate_system_key(tonic::Request::new(rotate()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition, "{err:?}");
+    assert_eq!(store.current_epoch().await.unwrap(), before);
+}
+
+/// ADR-057 §3: a production keyserver with nowhere to record key
+/// operations refuses to start, and says which setting is missing.
+#[test]
+fn a_production_keyserver_without_an_audit_address_refuses_to_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = test_ca("kiseki test cluster CA");
+    let (cert, key) = member_cert(&ca, "ks-1");
+    let mut env = tls_env(dir.path(), &ca, &cert, &key);
+    env.push(("KISEKI_PROFILE".into(), "production".into()));
+    let data = dir.path().join("data");
+    exits_nonzero(spawn(&data, free_port(), &env), "with no audit address");
+    let out = output_of(&data);
+    assert!(out.contains("KISEKI_KEYSERVER_AUDIT_ADDRS"), "{out}");
+}
+
 #[test]
 fn keyserver_refuses_to_start_without_tls_material() {
     let dir = tempfile::tempdir().unwrap();
@@ -400,8 +535,12 @@ fn keyserver_refuses_a_short_shred_window_under_production() {
     let mut env = tls_env(dir.path(), &ca, &cert, &key);
     env.push(("KISEKI_KEYSERVER_SHRED_WINDOW_SECS".into(), "3".into()));
     env.push(("KISEKI_PROFILE".into(), "production".into()));
-    let ks = spawn(&dir.path().join("data"), free_port(), &env);
+    env.push(audit_addr());
+    let data = dir.path().join("data");
+    let ks = spawn(&data, free_port(), &env);
     exits_nonzero(ks, "with a 3 s window under the production profile");
+    let out = output_of(&data);
+    assert!(out.contains("KISEKI_KEYSERVER_SHRED_WINDOW_SECS"), "{out}");
 }
 
 /// D26c-ii (owner decision, 2026-12-19: the profile is per cluster): a key
@@ -424,8 +563,11 @@ async fn keyserver_refuses_to_serve_a_key_group_of_another_profile() {
     // production (default 24 h window, so only the profile differs).
     let mut prod = env.clone();
     prod.push(("KISEKI_PROFILE".into(), "production".into()));
+    prod.push(audit_addr());
     let ks = spawn(&data, free_port(), &prod);
     exits_nonzero(ks, "under production in a key group recorded as test");
+    let out = output_of(&data);
+    assert!(out.contains("its key group's profile is test"), "{out}");
     // Under its group's profile it serves again, and tells storage nodes
     // the group's profile so they can refuse a key group of another.
     let port = free_port();
@@ -513,7 +655,10 @@ async fn node_client_refuses_a_server_that_is_not_a_keyserver() {
         .unwrap()
         .add_service(
             kiseki_proto::v1::key_manager_service_server::KeyManagerServiceServer::new(
-                kiseki_keymanager::grpc::KeyManagerGrpc::delivering(impostor),
+                kiseki_keymanager::grpc::KeyManagerGrpc::delivering(
+                    impostor,
+                    std::sync::Arc::new(kiseki_keymanager::key_audit::LogOnlyKeyAudit),
+                ),
             ),
         )
         .serve(format!("127.0.0.1:{port}").parse().unwrap());

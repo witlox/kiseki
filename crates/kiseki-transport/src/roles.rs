@@ -65,6 +65,15 @@ impl AdminRole {
     }
 }
 
+/// The certificate's subject common name, for naming its holder in a
+/// record. It carries no authority.
+#[must_use]
+pub fn subject_cn(cert_der: &[u8]) -> Option<String> {
+    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der).ok()?;
+    let cn = cert.subject().iter_common_name().next()?;
+    cn.as_str().ok().map(str::to_owned)
+}
+
 /// The administrative role and identity (`"CN=<cn>"`) a certificate
 /// carries, or `None`: when it names none of the three role OUs, names
 /// more than one (no certificate holds two roles), or does not parse.

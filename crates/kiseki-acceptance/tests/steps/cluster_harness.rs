@@ -888,6 +888,25 @@ pub async fn acquire_cluster_3_audit_xread() -> Result<Arc<Mutex<ClusterHarness>
     .await
 }
 
+static CLUSTER_3_MTLS_AUDIT_XREAD: ClusterCell = OnceCell::const_new();
+
+/// As [`acquire_cluster_3_audit_xread`], over mTLS: a keyserver commits its
+/// key records only to a storage node it can authenticate (I-A7).
+pub async fn acquire_cluster_3_mtls_audit_xread() -> Result<Arc<Mutex<ClusterHarness>>, String> {
+    acquire_cached(
+        &CLUSTER_3_MTLS_AUDIT_XREAD,
+        "3-node mTLS audit cross-read",
+        || {
+            ClusterHarness::start_mtls_with(
+                NODE_COUNT_3,
+                Arc::new(crate::steps::mtls_certs::MtlsCerts::generate(&[1, 2, 3])),
+                vec![("KISEKI_AUDIT_CROSS_TENANT_READ".to_owned(), "1".to_owned())],
+            )
+        },
+    )
+    .await
+}
+
 static CLUSTER_3_EPOCH_WATCH: ClusterCell = OnceCell::const_new();
 
 /// Acquire a 3-node cluster whose nodes check their master-key epochs

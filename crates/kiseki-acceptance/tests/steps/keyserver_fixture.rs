@@ -30,6 +30,8 @@ pub struct KeyserverFixture {
     /// D26a objection window passed to the keyserver; `None` keeps its
     /// 24 h default.
     shred_window_secs: Option<u64>,
+    /// More environment for the keyserver process.
+    extra_env: Vec<(String, String)>,
 }
 
 impl Drop for KeyserverFixture {
@@ -148,6 +150,7 @@ impl KeyserverFixture {
             issuer,
             process: Mutex::new(None),
             shred_window_secs: None,
+            extra_env: Vec::new(),
         }
     }
 
@@ -159,6 +162,45 @@ impl KeyserverFixture {
     pub async fn start_with_shred_window(secs: u64) -> Result<Self, String> {
         let mut f = Self::prepare();
         f.shred_window_secs = Some(secs);
+        f.start_process().await?;
+        Ok(f)
+    }
+
+    /// As [`Self::start`], recording key operations (I-A7) in the audit log
+    /// of the storage nodes at `addrs`. Their cluster has its own CA, so
+    /// the keyserver reaches them with `cert` from that CA.
+    ///
+    /// # Errors
+    /// As [`Self::start`].
+    ///
+    /// # Panics
+    /// On write failure (test fixture).
+    pub async fn start_recording_at(
+        addrs: &[String],
+        ca: &Path,
+        cert: &crate::steps::mtls_certs::TenantClientCert,
+    ) -> Result<Self, String> {
+        let mut f = Self::prepare();
+        let (cert_path, key_path) = (
+            f.dir.path().join("audit.pem"),
+            f.dir.path().join("audit.key"),
+        );
+        std::fs::write(&cert_path, &cert.cert_pem).unwrap();
+        std::fs::write(&key_path, &cert.key_pem).unwrap();
+        f.extra_env = [
+            ("KISEKI_KEYSERVER_AUDIT_ADDRS", addrs.join(",")),
+            ("KISEKI_KEYSERVER_AUDIT_CA_PATH", ca.display().to_string()),
+            (
+                "KISEKI_KEYSERVER_AUDIT_CERT_PATH",
+                cert_path.display().to_string(),
+            ),
+            (
+                "KISEKI_KEYSERVER_AUDIT_KEY_PATH",
+                key_path.display().to_string(),
+            ),
+        ]
+        .map(|(k, v)| (k.to_owned(), v))
+        .to_vec();
         f.start_process().await?;
         Ok(f)
     }
@@ -281,6 +323,7 @@ impl KeyserverFixture {
         if let Some(secs) = self.shred_window_secs {
             cmd.env("KISEKI_KEYSERVER_SHRED_WINDOW_SECS", secs.to_string());
         }
+        cmd.envs(self.extra_env.iter().cloned());
         // Tied to the test binary's lifetime like the server children
         // (cucumber exits without running Drop on failure).
         crate::steps::cluster_harness::install_pdeathsig(&mut cmd);

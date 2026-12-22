@@ -13,6 +13,8 @@ pub struct KmsState {
     pub break_glass_keyserver: Option<Arc<crate::steps::keyserver_fixture::KeyserverFixture>>,
     pub break_glass_window_secs: u64,
     pub break_glass_request: Option<u64>,
+    /// I-A7: the epoch the scenario's keyserver rotated to.
+    pub rotated_epoch: Option<u64>,
     /// D26a: the last `kiseki-admin keys break-glass` JSON output.
     pub break_glass_cli_output: Option<serde_json::Value>,
 }
@@ -40,6 +42,7 @@ impl KmsState {
             break_glass_keyserver: None,
             break_glass_window_secs: 0,
             break_glass_request: None,
+            rotated_epoch: None,
             break_glass_cli_output: None,
         }
     }

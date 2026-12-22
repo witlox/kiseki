@@ -1302,7 +1302,7 @@ async fn then_namespace_creations_audited(w: &mut KisekiWorld) {
 }
 
 /// One node's own replica of `tenant`'s audit trail (no fan-out).
-async fn tenant_audit_events_on_node(
+pub(crate) async fn tenant_audit_events_on_node(
     node: &crate::steps::cluster_harness::NodeHandle,
     tenant: &str,
 ) -> Vec<serde_json::Value> {

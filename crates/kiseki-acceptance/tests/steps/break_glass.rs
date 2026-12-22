@@ -343,3 +343,110 @@ async fn then_cli_reports_ran(w: &mut KisekiWorld, how: String) {
         "{out}"
     );
 }
+
+// --- I-A7: key operations recorded in the storage cluster's audit log -----
+
+#[given("a 3-node mTLS kiseki cluster with cross-tenant audit reads enabled")]
+async fn given_mtls_xread_cluster(w: &mut KisekiWorld) {
+    let arc = crate::steps::cluster_harness::acquire_cluster_3_mtls_audit_xread()
+        .await
+        .expect("3-node mTLS cluster with audit cross-reads");
+    w.cluster.cluster_guard = Some(arc.lock_owned().await);
+}
+
+#[given(
+    regex = r"^a keyserver recording in that cluster's audit log and holding keys for tenant (\S+)$"
+)]
+async fn given_recording_keyserver(w: &mut KisekiWorld, name: String) {
+    let ks = {
+        let g = w.cluster.cluster_guard.as_ref().expect("no cluster");
+        let certs = g.mtls_certs().expect("an mTLS cluster");
+        let addrs: Vec<String> = g
+            .nodes()
+            .map(|n| format!("127.0.0.1:{}", n.ports.grpc_data))
+            .collect();
+        let cert = certs.mint_cert_with_raw_san("ks-audit", "spiffe://cluster/keyserver/ks-audit");
+        KeyserverFixture::start_recording_at(&addrs, certs.ca_path(), &cert)
+            .await
+            .expect("start the recording keyserver")
+    };
+    w.kms.break_glass_keyserver = Some(Arc::new(ks));
+    let mut node = keyserver(w)
+        .tenant_store_client(
+            "kiseki-node-1",
+            None,
+            Some("spiffe://cluster/fabric/node-1"),
+        )
+        .await
+        .expect("node client");
+    node.ensure_tenant_keys(keys_req(&name))
+        .await
+        .expect("ensure tenant keys");
+}
+
+#[when(regex = r"^tenant (\S+)'s admin crypto-shreds the tenant$")]
+async fn when_tenant_shreds(w: &mut KisekiWorld, name: String) {
+    tenant(w, &name)
+        .await
+        .shred_tenant_keys(keys_req(&name))
+        .await
+        .expect("the tenant's admin shreds it");
+    assert!(shredded(w, &name).await, "the keys are still delivered");
+}
+
+#[when("the keyserver rotates its system key")]
+async fn when_keyserver_rotates(w: &mut KisekiWorld) {
+    w.kms.rotated_epoch = Some(keyserver(w).rotate_system_key().await.expect("rotate"));
+}
+
+/// The sequence of the `kind` record described exactly by `description`.
+fn key_record(events: &[serde_json::Value], description: &str) -> Option<u64> {
+    let mut found = events
+        .iter()
+        .filter(|e| e.get("description").and_then(serde_json::Value::as_str) == Some(description));
+    let seq = found.next()?.get("sequence")?.as_u64();
+    assert!(found.next().is_none(), "recorded twice: {description}");
+    seq
+}
+
+#[then(
+    regex = r"^every node's audit log records the shred in tenant (\S+)'s trail and the rotation in the system trail, each requested and then applied$"
+)]
+async fn then_key_operations_recorded(w: &mut KisekiWorld, name: String) {
+    use crate::steps::multi_node_admin::{audit_events_on_node, tenant_audit_events_on_node};
+    let tenant = tenant_id(&name).to_string();
+    let epoch = w.kms.rotated_epoch.expect("no rotation");
+    let shred = "crypto-shred by the tenant";
+    let rotate = "rotate the system key (triggered by \"kiseki-acceptance (GH #358)\")";
+    let g = w.cluster.cluster_guard.as_ref().expect("no cluster");
+    for node in g.nodes() {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let of_tenant = tenant_audit_events_on_node(node, &tenant).await;
+            let of_system = audit_events_on_node(node).await;
+            let pairs = [
+                (&of_tenant, shred, "applied".to_owned()),
+                (&of_system, rotate, format!("applied, epoch {epoch}")),
+            ]
+            .map(|(events, what, applied)| {
+                (
+                    key_record(events, &format!("requested: {what}")),
+                    key_record(events, &format!("{applied}: {what}")),
+                )
+            });
+            if pairs
+                .iter()
+                .all(|(r, a)| matches!((r, a), (Some(r), Some(a)) if r < a))
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "I-A7: node-{}: (requested, applied) for the shred and the rotation are {pairs:?}\n\
+                 tenant trail: {of_tenant:?}\nsystem trail: {of_system:?}",
+                node.node_id
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}

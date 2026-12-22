@@ -143,6 +143,19 @@ Feature: Key Management — Two-layer encryption, key lifecycle, crypto-shred
     And tenant cli-b's keys are gone
     And tenant cli-c still has its keys
 
+  # I-A7 (key lifecycle, route (a)): the keyserver is not a member of the
+  # storage cluster, so it commits each record to that cluster's audit log
+  # over mTLS before it shreds or rotates. That an unrecorded operation does
+  # not run is shown by `keyserver_binary.rs`
+  # (`no_key_is_rotated_or_shredded_when_it_cannot_be_recorded`).
+  @integration @multi-node @cross-node @lemma:I-A7
+  Scenario: A crypto-shred and a system key rotation are recorded in the storage cluster's audit log
+    Given a 3-node mTLS kiseki cluster with cross-tenant audit reads enabled
+    And a keyserver recording in that cluster's audit log and holding keys for tenant ka-a
+    When tenant ka-a's admin crypto-shreds the tenant
+    And the keyserver rotates its system key
+    Then every node's audit log records the shred in tenant ka-a's trail and the rotation in the system trail, each requested and then applied
+
   # I-K6, on a running node (GH #358). The node checks the keyserver's
   # epochs every second. The running node must take the new epoch without
   # a restart, and still read what it sealed under the old one; a node
