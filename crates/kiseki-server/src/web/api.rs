@@ -716,6 +716,9 @@ async fn shard_leader(
         false
     };
 
+    // I-L4: the shard's delta GC boundary on this node (everything below
+    // it is pruned), so an operator, or a scenario, can see pruning progress.
+    let gc_boundary = log.gc_boundary(shard_id).await.ok().map(|b| b.0);
     match log.shard_health(shard_id).await {
         Ok(info) => (
             axum::http::StatusCode::OK,
@@ -727,6 +730,7 @@ async fn shard_leader(
                 "last_committed_seq": info.tip.0,
                 "state": format!("{:?}", info.state),
                 "composition_hydrator_halted": composition_halted,
+                "gc_boundary": gc_boundary,
             })),
         ),
         Err(e) => (

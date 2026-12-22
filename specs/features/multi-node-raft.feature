@@ -580,7 +580,7 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And the namespace shard's learner has its hydrator paused
     When a client writes 5 objects to the namespace via its shard leader and the watermark rounds run
     And the learner's hydrator is resumed
-    Then the learner serves every object by replay, without installing a shard base
+    Then the learner serves every object by replay, without installing a shard base, and pruning resumes
 
   # I-L4's last conjunct and theorem.md C5 (ADR-040 §D6.2, GH #370): the
   # boundary may advance only while the shard base is obtainable by any

@@ -347,7 +347,7 @@ requires it; the set is closed (D13b).
 | Policy changes, and policy-enforcement denials other than the next row's | `I-A7` (G34); ADR-057 §1 (`PolicyChange`) | (a) |
 | Blocked federation replication (`ReplicationBlocked`) — **windowed** | `I-A7` (G34); ADR-057 §1, R2 | (a), or (b) within `δ_A` |
 | Cluster-admin access to tenant config, logs or data, and the tenant-admin approval that permits it | `I-A7` (G34) | (a) |
-| Shard topology changes — split, merge, map updates | `I-A7` (G34); ADR-057 R1 | (c), then (a) before the entry is pruned or its shard retired |
+| Shard topology changes — split, merge, map updates | `I-A7` (G34); ADR-057 R1 | (a), at request (ADR-057 R1 rev 4, owner decision 2026-12-21; until then (c), then (a) before the entry is pruned or its shard retired) |
 
 **Outside E_sec, deliberately (G40a, G40d).** Two event kinds that
 invariants mention are not in the table, and so (A) does not cover them.

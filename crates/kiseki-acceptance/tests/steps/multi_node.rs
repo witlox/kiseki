@@ -2844,6 +2844,32 @@ async fn ns_shard_roles(w: &KisekiWorld) -> (u64, u64) {
     )
 }
 
+/// The namespace shard's delta GC boundary as node `id` reports it.
+async fn ns_gc_boundary(w: &KisekiWorld, id: u64) -> u64 {
+    let sid = w.cluster.name_index_state["fwd_shard_ids"]
+        .split(',')
+        .next()
+        .expect("no shard id")
+        .to_owned();
+    let (port, http) = {
+        let g = cluster(w);
+        let n = g.node(id);
+        (n.ports.metrics, n.http.clone())
+    };
+    let url = format!("http://127.0.0.1:{port}/cluster/shards/{sid}/leader");
+    let json: serde_json::Value = http
+        .get(&url)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("GET {url}: {e}"))
+        .json()
+        .await
+        .unwrap_or_default();
+    json.get("gc_boundary")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_else(|| panic!("no gc_boundary on node-{id}: {json}"))
+}
+
 #[given("the namespace shard's learner has its hydrator paused")]
 async fn given_learner_paused(w: &mut KisekiWorld) {
     let (leader, learner) = ns_shard_roles(w).await;
@@ -2851,6 +2877,10 @@ async fn given_learner_paused(w: &mut KisekiWorld) {
     w.cluster
         .name_index_state
         .insert("paused_follower".to_owned(), learner.to_string());
+    let at_pause = ns_gc_boundary(w, leader).await;
+    w.cluster
+        .name_index_state
+        .insert("l4m_boundary_at_pause".to_owned(), at_pause.to_string());
     w.cluster
         .name_index_state
         .insert("ns_leader".to_owned(), leader.to_string());
@@ -2894,7 +2924,7 @@ async fn when_learner_resumed(w: &mut KisekiWorld) {
 
 /// The lemma's observable: nothing the learner still needed was pruned,
 /// so it catches up by replay, installs no shard base and does not halt.
-#[then("the learner serves every object by replay, without installing a shard base")]
+#[then("the learner serves every object by replay, without installing a shard base, and pruning resumes")]
 async fn then_learner_replayed(w: &mut KisekiWorld) {
     let id = paused_follower(w);
     let bucket = w.cluster.name_index_state["fwd_bucket"].clone();
@@ -2951,6 +2981,25 @@ async fn then_learner_replayed(w: &mut KisekiWorld) {
         0,
         "I-L4: node-{id}'s hydrator halted: the boundary passed it"
     );
+    // Progress: with every member caught up, the rounds advance the
+    // boundary past where it stood when the learner was paused. A round
+    // that never advanced would pass the safety checks above vacuously.
+    let leader: u64 = w.cluster.name_index_state["ns_leader"].parse().unwrap();
+    let at_pause: u64 = w.cluster.name_index_state["l4m_boundary_at_pause"]
+        .parse()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let now = ns_gc_boundary(w, leader).await;
+        if now > at_pause {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "I-L4 progress: the boundary stayed at {now} (was {at_pause} at the pause) after the learner caught up"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
 }
 
 #[then("that follower installed a shard base")]

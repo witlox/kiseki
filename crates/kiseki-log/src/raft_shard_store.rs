@@ -1793,8 +1793,33 @@ struct WatermarkAdvanceCtx {
     draining: SharedDraining,
 }
 
+/// Starts one watermark round as its own task and returns at once (I-L4,
+/// 2026-12-22). Since the round gathers learners too, every shard's round
+/// waits on an unreachable node; inline, that wait (one gather timeout)
+/// held up the supervisor's committer drain, and with it the POSIX read
+/// barrier, on every shard. A skipped round is always safe, so running it
+/// beside the drain changes no decision. Resolves to the updated
+/// skip-warning throttle.
+fn spawn_watermark_round(
+    shard_id: ShardId,
+    store: &Arc<OpenRaftLogStore>,
+    ctx: &WatermarkAdvanceCtx,
+    mut warned: Option<std::time::Instant>,
+) -> tokio::task::JoinHandle<Option<std::time::Instant>> {
+    let store = Arc::clone(store);
+    let positions = Arc::clone(&ctx.positions);
+    let peers = ctx.peers.clone();
+    let local = ctx.local_node;
+    tokio::spawn(async move {
+        advance_hydrator_watermark_round(shard_id, &store, &positions, &peers, local, &mut warned)
+            .await;
+        warned
+    })
+}
+
 /// P3 / I-L4 — the leader's watermark-advance decision, pure for
-/// testability. `positions[i]` is voter *i*'s reported `hydrator`
+/// testability. `positions[i]` is member *i*'s (voter or learner,
+/// [`round_members`]) reported `hydrator`
 /// position (`None` = unreachable / no addr / never reported);
 /// `current` is the SM's current `hydrator` watermark.
 ///
@@ -1916,7 +1941,7 @@ async fn advance_hydrator_watermark_round(
             *last_skip_warn = Some(now);
             tracing::warn!(
                 shard_id = %shard_id.0,
-                missing_voters = ?missing,
+                missing_members = ?missing,
                 "watermark advance: round skipped — member(s) unreachable or \
                  not reporting a hydrator position; delta pruning (I-L4) is \
                  stalled until every member reports",
@@ -2246,6 +2271,10 @@ async fn run_supervisor_loop<S, G, A>(
     // P3 observability — per-shard throttle for the skipped-round WARN
     // (at most one per WATERMARK_SKIP_WARN_INTERVAL).
     let mut watermark_skip_warned_at: Option<std::time::Instant> = None;
+    // I-L4 (2026-12-22): the round runs as its own task, at most one in
+    // flight per shard, so an unreachable member's gather timeout does not
+    // hold up this loop's committer drain.
+    let mut watermark_round: Option<tokio::task::JoinHandle<Option<std::time::Instant>>> = None;
 
     loop {
         tick = tick.wrapping_add(1);
@@ -2447,16 +2476,22 @@ async fn run_supervisor_loop<S, G, A>(
             // only: the proposal is a Raft `client_write`, and one
             // gatherer per shard keeps the aux fan bounded. Lost
             // leadership mid-round is handled inside (warn + skip).
-            if tick % watermark.every_ticks == 0 {
-                advance_hydrator_watermark_round(
+            if tick % watermark.every_ticks == 0
+                && watermark_round
+                    .as_ref()
+                    .is_none_or(tokio::task::JoinHandle::is_finished)
+            {
+                if let Some(done) = watermark_round.take() {
+                    if let Ok(warned) = done.await {
+                        watermark_skip_warned_at = warned;
+                    }
+                }
+                watermark_round = Some(spawn_watermark_round(
                     shard_id,
                     &leadership_store,
-                    &watermark.positions,
-                    &watermark.peers,
-                    watermark.local_node,
-                    &mut watermark_skip_warned_at,
-                )
-                .await;
+                    &watermark,
+                    watermark_skip_warned_at,
+                ));
             }
 
             // (6) D28g stage 1: on the leader, every configured node that is
@@ -3106,6 +3141,66 @@ mod tests {
         let mut after = vec![(NodeId(2), Vec::new())];
         add_sealed_views(&mut after, &sealed, &[1, 2, 4]);
         assert_eq!(after.len(), 1, "a removed voter's parked view was counted");
+    }
+
+    /// I-L4: the watermark round runs beside the supervisor's committer
+    /// drain. Starting it returns at once even while a member's gather
+    /// waits out its timeout, so an unreachable learner (every non-voter
+    /// is one, ADR-026) cannot hold up the drain on every shard.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_round_waiting_on_an_unreachable_member_does_not_block_its_caller() {
+        // Accepts connections through its backlog and never answers.
+        let hang = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hang_addr = hang.local_addr().unwrap().to_string();
+        let s = shard(1);
+        let me: BTreeMap<u64, String> = [(1, "127.0.0.1:1".to_owned())].into();
+        let store = Arc::new(
+            OpenRaftLogStore::new(
+                1,
+                s,
+                kiseki_common::ids::OrgId(uuid::Uuid::from_u128(1)),
+                &me,
+                None,
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        store.initialize_membership(&me).await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !store.is_leader() {
+            assert!(std::time::Instant::now() < deadline, "no leader");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let learner: BTreeMap<u64, String> = [(2, hang_addr.clone())].into();
+        store.ensure_learners(&learner).await;
+        assert!(
+            store.membership_view().learners.contains(&2),
+            "learner not added"
+        );
+        let positions = fresh_map();
+        record_local_position(&positions, s, HYDRATOR_CONSUMER, SequenceNumber(5));
+        let ctx = WatermarkAdvanceCtx {
+            positions,
+            peers: [(1, "127.0.0.1:1".to_owned()), (2, hang_addr)].into(),
+            local_node: 1,
+            every_ticks: 1,
+            draining: SharedDraining::default(),
+        };
+        let started = std::time::Instant::now();
+        let round = spawn_watermark_round(s, &store, &ctx, None);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "starting the round blocked for {:?}",
+            started.elapsed()
+        );
+        assert!(!round.is_finished(), "the round did not wait on the member");
+        round.await.unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_secs(2),
+            "the gather never waited on the unreachable member, so this proves nothing"
+        );
+        drop(hang);
     }
 
     /// I-L4 (D4): the round must not pass any replica's hydrator, so it

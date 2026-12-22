@@ -15090,3 +15090,54 @@ that assertion ("node-4, a learner, installed a shard base").
   caller.
 
 **Gate:** 16 ENFORCED, 16 WIRED, 13 UNBUILT.
+
+**I-L4 adversary review (2026-12-22).**
+
+**Verdict:** the safety change holds. `hderived`, `hpins` and `hquorum`
+hold, and the cited lines are correct. ENFORCED was not earned before
+the following fixes.
+
+- **F1 High (progress): a dead node stalled pruning on every namespace
+  shard.** Under D28g stage 1, every configured non-draining peer is a
+  permanent learner of every shard.
+  - D4's statement "learners are transient" was **wrong** and is
+    withdrawn.
+  - Mitigated: the round runs as its own task, at most one in flight per
+    shard (`spawn_watermark_round`).
+    - The unit test `a_round_waiting_on_an_unreachable_member_does_not_block_its_caller`
+      shows the round starts in under 500 ms while the gather waits
+      3 s.
+    - Mutant `I-L4-round-inline` was killed: "starting the round
+      blocked for 3.0s".
+  - The unbounded log growth until a drain is escalated:
+    `specs/escalations/2026-12-22-a-dead-node-stalls-pruning-on-every-namespace-shard.md`.
+    The architect default keeps the safety rule; the invariant's text
+    says a stalled consumer blocks GC.
+- **F2 High: D1 contradicted `theorem.md:350`.** The table said route (c)
+  for topology changes.
+  - Resolution: the owner's 2026-12-21 decision, ADR-057 R1 rev 4, moved
+    every topology change to route (a) at request. The parity file
+    already says "I-A4 is not needed for topology history".
+  - So D1 rests on that owner decision. The stale layer was
+    `theorem.md`'s table row, now updated to (a), noting the history.
+  - In code, a split records through `audited(...)` on the control log.
+  - Merges are refused (`MERGE_COPY_AND_RETIRE_WIRED = false`), and
+    `RecordMerge` needs the wrapper before that changes.
+- **F3 Medium: the bridge's member set is static.** The docstring now
+  says so. A member added between the gather and the commit joins through
+  the transferable base.
+- **F4 Medium: the scenario checked safety only.** `/cluster/shards/{id}/leader`
+  now reports `gc_boundary`. The scenario asserts that the boundary
+  advances past its value at the pause once the learner catches up.
+- **F5 Low:** wording. The `missing_members` field and the decision doc
+  are updated. `gather_voter_hydrator_positions` keeps its name.
+- **Checks after the fixes (2026-12-22).**
+  - Full BDD on the pre-fix commit: 417 of 420 passed.
+    - The three failures were the mTLS retention-hold forward, the drain
+      fragment check and the restarted node-6 under inline volume.
+    - On the fixed tree all three pass when run alone.
+    - The restart failure matches F1: the inline round's 3 s wait
+      per shard on a dead node.
+  - `@lemma:I-L4`: 3 of 3 pass, including the progress assertion.
+  - New mutant `I-L4-round-never-advances` (the decision always skips):
+    killed with "the boundary stayed at 0 (was 0 at the pause)".
