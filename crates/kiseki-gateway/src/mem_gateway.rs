@@ -1952,6 +1952,22 @@ impl InMemoryGateway {
     }
 }
 
+/// I-T1: whether `owner` and `acting` are the same tenant, decided by the
+/// verified kernel (`inplace_tenant_policy_kernel`). Every tenant-ownership
+/// check in the gateway crate goes through it.
+///
+/// For a chunk in the decrypt cache (keyed by chunk id alone, filled by
+/// every read and by inline writes) this check is the only barrier: the
+/// cached plaintext is served without the tenant-bound AEAD open.
+pub(crate) fn same_tenant(
+    owner: kiseki_common::ids::OrgId,
+    acting: kiseki_common::ids::OrgId,
+) -> bool {
+    let (o_hi, o_lo) = owner.0.as_u64_pair();
+    let (a_hi, a_lo) = acting.0.as_u64_pair();
+    kiseki_control::tenant_policy_kernel::is_same_tenant_u128(a_hi, a_lo, o_hi, o_lo)
+}
+
 /// The gateway read retry budget, `KISEKI_GATEWAY_READ_RETRY_BUDGET_MS`
 /// (default 1000). Parsed once: `std::env::var` takes a process-global
 /// lock, and reading it per call was 9.78% of CPU at 64 KiB GET.
@@ -2446,7 +2462,7 @@ impl GatewayOps for InMemoryGateway {
         self.observe_get_phase("composition_lookup", composition_lookup_started.elapsed());
 
         // Verify tenant ownership (I-T1).
-        if comp.tenant_id != req.tenant_id {
+        if !same_tenant(comp.tenant_id, req.tenant_id) {
             tracing::warn!(
                 expected_tenant = %req.tenant_id.0,
                 actual_tenant = %comp.tenant_id.0,
@@ -2818,7 +2834,7 @@ impl GatewayOps for InMemoryGateway {
                 GatewayError::Upstream(e.to_string())
             })?
             .into_iter()
-            .filter(|c| c.tenant_id == tenant_id)
+            .filter(|c| same_tenant(c.tenant_id, tenant_id))
             .map(|c| (c.id, c.size))
             .collect();
         tracing::debug!(returned = entries.len(), "gateway list: success");
@@ -2936,7 +2952,7 @@ impl GatewayOps for InMemoryGateway {
                 tracing::warn!(error = %e, "gateway delete: compositions.get failed");
                 GatewayError::Upstream(e.to_string())
             })?;
-            if comp.tenant_id != tenant_id {
+            if !same_tenant(comp.tenant_id, tenant_id) {
                 tracing::warn!(
                     expected_tenant = %tenant_id.0,
                     actual_tenant = %comp.tenant_id.0,
@@ -3062,7 +3078,7 @@ impl GatewayOps for InMemoryGateway {
         // bucket — defense in depth even if S3 routing is correct.
         let comps = self.compositions.as_ref();
         if let Ok(comp) = comps.get(composition_id) {
-            if comp.tenant_id != tenant_id {
+            if !same_tenant(comp.tenant_id, tenant_id) {
                 tracing::warn!(
                     expected_tenant = %tenant_id.0,
                     actual_tenant = %comp.tenant_id.0,
@@ -3102,7 +3118,7 @@ impl GatewayOps for InMemoryGateway {
         // would see each other's keys.
         if let Some(comp_id) = id {
             if let Ok(comp) = comps.get(comp_id) {
-                if comp.tenant_id != tenant_id {
+                if !same_tenant(comp.tenant_id, tenant_id) {
                     tracing::warn!(
                         expected_tenant = %tenant_id.0,
                         actual_tenant = %comp.tenant_id.0,
@@ -3178,7 +3194,7 @@ impl GatewayOps for InMemoryGateway {
         for (name, comp_id) in pairs {
             // Pull the composition for size + tenant filter.
             if let Ok(comp) = comps.get(comp_id) {
-                if comp.tenant_id == tenant_id {
+                if same_tenant(comp.tenant_id, tenant_id) {
                     out.push((name, comp_id, comp.size));
                 }
             }
@@ -3300,7 +3316,7 @@ impl InMemoryGateway {
         // sooner than the missing-namespace path, which fails only at
         // `create` after the chunk writes: a timing difference, recorded.
         if let Some(ns) = ns_for_pool.as_ref() {
-            if ns.tenant_id != req.tenant_id {
+            if !same_tenant(ns.tenant_id, req.tenant_id) {
                 tracing::warn!("gateway write: rejected — namespace belongs to another tenant");
                 return Err(GatewayError::NamespaceNotFound(
                     kiseki_composition::error::CompositionError::NamespaceNotFound(

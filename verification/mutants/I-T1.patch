@@ -1,0 +1,12 @@
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1965,7 +1965,8 @@
+ ) -> bool {
+     let (o_hi, o_lo) = owner.0.as_u64_pair();
+     let (a_hi, a_lo) = acting.0.as_u64_pair();
+-    kiseki_control::tenant_policy_kernel::is_same_tenant_u128(a_hi, a_lo, o_hi, o_lo)
++    let _ = kiseki_control::tenant_policy_kernel::is_same_tenant_u128(a_hi, a_lo, o_hi, o_lo);
++    true
+ }
+ 
+ /// The gateway read retry budget, `KISEKI_GATEWAY_READ_RETRY_BUDGET_MS`

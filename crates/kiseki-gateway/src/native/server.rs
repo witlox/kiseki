@@ -2462,6 +2462,64 @@ mod tests {
         // takes no tenant (D35, owed).
     }
 
+    /// I-T1: tenant B, with a certificate that matches its own payload
+    /// tenant, cannot read tenant A's object by its composition id. The
+    /// verified `is_same_tenant_u128` decides the ownership check, which
+    /// refuses before any key work.
+    #[tokio::test]
+    async fn a_tenant_cannot_read_another_tenants_object() {
+        let (gw, server) = make_server();
+        register_namespace(&gw).await; // owned by org()
+        let a = principal_with_san(&format!("spiffe://kiseki/tenant/{}", org().0));
+        let put = server
+            .put_object(
+                &a,
+                np::PutObjectRequest {
+                    control: Some(ctrl()),
+                    namespace_id: Some(ns_to_proto(ns())),
+                    name: "secret".into(),
+                    data: b"tenant A only".to_vec(),
+                },
+            )
+            .await
+            .expect("tenant A writes");
+        let tenant_b = OrgId(uuid::Uuid::from_bytes([2; 16]));
+        let b = principal_with_san(&format!("spiffe://kiseki/tenant/{}", tenant_b.0));
+        let get = |control| np::GetObjectRequest {
+            control: Some(control),
+            namespace_id: Some(ns_to_proto(ns())),
+            range_start: 0,
+            range_end: 0,
+            key: Some(np::get_object_request::Key::CompositionId(
+                put.composition_id.clone().unwrap(),
+            )),
+        };
+        let cf_b = np::ControlFields {
+            tenant_id: Some(org_to_proto(tenant_b)),
+            ..ctrl()
+        };
+        // A reads first: the chunk's plaintext is now in the decrypt cache,
+        // keyed by chunk id alone, so the ownership check is the only
+        // barrier left between B and it.
+        let own = server
+            .get_object(&a, get(ctrl()))
+            .await
+            .expect("tenant A reads its own object");
+        assert_eq!(own.data, b"tenant A only");
+        match server.get_object(&b, get(cf_b)).await {
+            Ok(resp) => panic!(
+                "tenant B read tenant A's object: {:?}",
+                String::from_utf8_lossy(&resp.data)
+            ),
+            // The ownership check refuses before any key work. With the
+            // chunk warm in the decrypt cache it is the only barrier.
+            Err(e) => {
+                assert_eq!(e.code(), tonic::Code::Unauthenticated, "{e:?}");
+                assert!(e.message().contains("tenant mismatch"), "{e:?}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn put_object_accepts_when_san_tenant_matches_payload() {
         let (gw, server) = make_server();
