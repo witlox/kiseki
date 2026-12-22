@@ -14,7 +14,7 @@ Formal verification (`verification/`, `make verify-lean`) has three parts.
   theorems replayed through `nanoda_bin`. Four more were retired on
   2026-12-15.
 - **The mechanized theorem** (`verification/theorem/`, 38 modules) has **12**
-  replayed theorems plus **66** replayed bridge theorems:
+  replayed theorems plus **69** replayed bridge theorems:
   - `kiseki_safety` proves T∧O∧D∧R∧I∧N∧A, plus (A)'s `π_adm` line, from 45
     lemma hypotheses: 33 for (T)–(A) and 12 for (N) and `π_adm`. (N) is
     proven symbolically, under symbolic Ax-C as a hypothesis.
@@ -29,7 +29,7 @@ Formal verification (`verification/`, `make verify-lean`) has three parts.
     `specs/theorem.md` §8.
 
 `verification/verify.sh` `REPLAY_DECLS` is the single source of all these
-figures. It has 159 entries; the `Kiseki.Theorem.*` ones are the theorem's
+figures. It has 162 entries; the `Kiseki.Theorem.*` ones are the theorem's
 and the bridges'. Derive the figures from the array, not from this
 paragraph. See `docs/architecture/formal-verification.md`.
 
@@ -55,14 +55,14 @@ verification/invariant-attribution.py --coverage` computes both and
 excludes `verification/theorem/` by rule: a lemma hypothesis that names an
 ID assumes the invariant, it does not prove it.
 
-- **155 of 221 invariants are claimed** by a README row that the
+- **157 of 221 invariants are claimed** by a README row that the
   attribution gate checks.
 - **183 of 221 are named** by some `.lean` file (2026-12-18). This includes docstring
   mentions whose claims the review dropped.
 
 Before the bridge review the figures were 201 claimed and 202 of 211 named.
 The drop is the review working: retired modules, plus claims no theorem
-supported. It is not lost proof. The 66 unclaimed IDs are:
+supported. It is not lost proof. The 64 unclaimed IDs are:
 
 - 9 deliberately not mechanized: `I-Auth2`, `I-FUSE-5`, `I-FUSE-6`,
   `I-K11`, `I-K13`, `I-NG27`, `I-O3`, `I-O4`, `I-O7`.
@@ -73,12 +73,14 @@ supported. It is not lost proof. The 66 unclaimed IDs are:
 - `I-O10`, `I-Auth6` and `I-K22`, added 2026-12-19 for the owner's D26
   decisions. They are Π obligations with no Lean model yet; their code
   landed first, in PRs #418–#420.
-- 49 dropped by the review: 42 in Phase 23b, plus `I-X1`, `I-K3`,
+- 47 dropped by the review: 42 in Phase 23b, plus `I-X1`, `I-K3`,
   `I-WA4` and `I-CC2` in Phase 23c, less `I-L1` and `I-L2`, which
   `DecoupledAckRaft` now supports (Phase 23f), plus `I-V1`, `I-V3`,
   `I-A3`, `I-Auth1`, `I-L15` and `I-D2`, which their Anneal units do not
   support (Phase 24 step 2), less `I-CP6`, which `HydratorCompactionGap`
-  supports again as amended by G35c (Phase 24 step 6). `I-TQ` and `I-DI` now have no claim
+  supports again as amended by G35c (Phase 24 step 6), and
+  less `I-V1` and `I-V3`, claimed again by the log-shard and view-pin
+  units (2026-12-22). `I-TQ` and `I-DI` now have no claim
   at all.
 
 **Neither figure is proof depth or enforcement.**
@@ -88,8 +90,8 @@ complete inside 2026-12-14 without the proofs underneath changing. Today 0
 of 22 families are fully claimed and 20 partly. Phase 23c's trims took X,
 WA and CC from full to partial.
 
-The gate, `verification/invariant-attribution.py`, reports **173 claims
-supported, 0 unsupported, 0 allowlisted** across 34 rows. It was 228
+The gate, `verification/invariant-attribution.py`, reports **177 claims
+supported, 0 unsupported, 0 allowlisted** across 35 rows. It was 228
 across 38 rows before the review.
 
 On 2026-12-14 the gate was fixed: it had read `cells[3]` for every README
@@ -224,7 +226,7 @@ Re-run on real hardware still pending. See
 (opened 2026-12-12, continues the `build-phases.md` spine at Phase 18;
 work recorded through Phase 23f; Phase 24, pulling code and tests to
 the theorem lemma by lemma, opened 2026-12-15 and closed 2026-12-17;
-Phase 25, the MVP, brought 8 safety lemmas to ENFORCED, closed 2026-12-17; the lemma gate reads 16 ENFORCED, 16 WIRED, 13 UNBUILT of 45 (2026-12-22: I-L4 WIRED → ENFORCED (the watermark round gathers learners as well as voters, so pruning never passes a learner's hydrator; new bridge `bridge_I_L4_members` from the round's kernel); I-T1 UNBUILT → WIRED → ENFORCED (the gateway's tenant-ownership checks call the verified kernel; S3, NFS and pNFS DS refuse another tenant's certificate at the handshake; a cross-tenant scenario over native and S3 kills both mutants); I-V3 WIRED → ENFORCED (the drain seals a voter before removing it, FUSE rides POSIX verbs, FUSE over HTTP refused); I-CS2 WIRED → ENFORCED (control-plane, bootstrap-shard and own-shard confirmation close the unknown-namespace finding); before that, I-CS2 UNBUILT → WIRED (the object read floor, D27b as an architect default; ENFORCED withheld on an adversary finding); I-V3 UNBUILT → WIRED (the POSIX read barrier); 2026-12-21: I-T3 UNBUILT → WIRED (#503), I-V1 UNBUILT → WIRED (views are log consumers), I-WA8 UNBUILT → WIRED (advisory lifecycle audit), I-N3 WIRED → ENFORCED through the drain unit's `voter_removal_keeps_floor`, I-C2b WIRED → ENFORCED through the new reclaim-fence unit, I-L3 WIRED → ENFORCED through the log unit's `next_delta_sequence`; before, 9/17/19, unchanged since 2026-12-20; item selection now targets verdict flips); Phase 28, node drain and eviction, in progress). Its target — not a description of
+Phase 25, the MVP, brought 8 safety lemmas to ENFORCED, closed 2026-12-17; the lemma gate reads 17 ENFORCED, 15 WIRED, 13 UNBUILT of 45 (2026-12-22: I-V1 WIRED → ENFORCED (the same round and kernel keep the boundary at or below every replica's view; new bridge `bridge_I_V1_members`); I-L4 WIRED → ENFORCED (the watermark round gathers learners as well as voters, so pruning never passes a learner's hydrator; new bridge `bridge_I_L4_members` from the round's kernel); I-T1 UNBUILT → WIRED → ENFORCED (the gateway's tenant-ownership checks call the verified kernel; S3, NFS and pNFS DS refuse another tenant's certificate at the handshake; a cross-tenant scenario over native and S3 kills both mutants); I-V3 WIRED → ENFORCED (the drain seals a voter before removing it, FUSE rides POSIX verbs, FUSE over HTTP refused); I-CS2 WIRED → ENFORCED (control-plane, bootstrap-shard and own-shard confirmation close the unknown-namespace finding); before that, I-CS2 UNBUILT → WIRED (the object read floor, D27b as an architect default; ENFORCED withheld on an adversary finding); I-V3 UNBUILT → WIRED (the POSIX read barrier); 2026-12-21: I-T3 UNBUILT → WIRED (#503), I-V1 UNBUILT → WIRED (views are log consumers), I-WA8 UNBUILT → WIRED (advisory lifecycle audit), I-N3 WIRED → ENFORCED through the drain unit's `voter_removal_keeps_floor`, I-C2b WIRED → ENFORCED through the new reclaim-fence unit, I-L3 WIRED → ENFORCED through the log unit's `next_delta_sequence`; before, 9/17/19, unchanged since 2026-12-20; item selection now targets verdict flips); Phase 28, node drain and eviction, in progress). Its target — not a description of
 today — is parity between Specified, Proven and Enforced: every proven
 rule with a live production caller and a falsifiable test, every
 specified invariant either enforced or explicitly marked unbuilt, and

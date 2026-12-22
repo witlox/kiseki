@@ -27,7 +27,7 @@
 > | Lean protocol modules | **10** + an `AllProtocols` aggregator. 4 were retired 2026-12-15, and all 10 are bridged to the theorem, most conditionally | `verification/protocols/`; verdicts in `enforcement-parity.md` Phases 23b and 23c |
 > | Mechanized theorem | `kiseki_safety`: T∧O∧D∧R∧I∧N∧A and `π_adm` **derived from 45 lemmas**, satisfiable and non-vacuous. (N) is symbolic, with computational soundness assumed. (P) is stated and **not proved** (2026-12-15) | `verification/theorem/` (29 modules incl. 11 bridge); `specs/theorem.md` §8 |
 > | Kernel coverage | **136 / 155** referenced from production — 19 orphaned, 19 allowlisted, **9 wrapper-only, 29 test-only** (2026-12-20, after the gate stopped counting a `use` as a caller, then `shard_code_accepts_writes` gained a caller) | `make kernel-coverage` |
-> | Safety lemma obligations | **16** ENFORCED, **16** WIRED, **13** UNBUILT of 45 (2026-12-22: I-L4 → ENFORCED (learners gathered); I-T1 → WIRED → ENFORCED after S3/NFS/DS refuse other tenants' certificates; I-V3 → ENFORCED; I-CS2 → ENFORCED; I-CS2 → WIRED; I-V3 → WIRED; 2026-12-21: I-T3 → WIRED (#503), I-V1 → WIRED, I-WA8 → WIRED, I-N3 → ENFORCED, I-C2b → ENFORCED, I-L3 → ENFORCED; before, 9/17/19, flat since 2026-12-20) | `make lemma-obligations` |
+> | Safety lemma obligations | **17** ENFORCED, **15** WIRED, **13** UNBUILT of 45 (2026-12-22: I-V1 → ENFORCED (same round and kernel; two read-floor holes closed); I-L4 → ENFORCED (learners gathered); I-T1 → WIRED → ENFORCED after S3/NFS/DS refuse other tenants' certificates; I-V3 → ENFORCED; I-CS2 → ENFORCED; I-CS2 → WIRED; I-V3 → WIRED; 2026-12-21: I-T3 → WIRED (#503), I-V1 → WIRED, I-WA8 → WIRED, I-N3 → ENFORCED, I-C2b → ENFORCED, I-L3 → ENFORCED; before, 9/17/19, flat since 2026-12-20) | `make lemma-obligations` |
 >
 > **The formal-verification lane is the project's correctness mechanism, and
 > its design does not let a proof claim be asserted** — `make verify-lean`
@@ -130,7 +130,7 @@
 > and excludes `verification/theorem/` by rule, because a lemma hypothesis
 > naming an ID assumes it.
 >
-> - **Claimed:** 155 of 221 invariants appear in a README claims cell,
+> - **Claimed:** 157 of 221 invariants appear in a README claims cell,
 >   which the attribution gate checks.
 >   - 0 families are fully claimed and 20 partly. Phase 23c's trims took
 >     X, WA and CC from full to partial.
@@ -153,11 +153,13 @@
 > - 9 deliberately not mechanized (`verification/README.md`);
 > - 4 G34 invariants, named only as lemma hypotheses;
 > - `I-K21` (Phase 23e), named only as a lemma hypothesis;
-> - 50 dropped by the review: 42 in Phase 23b, plus `I-X1`, `I-K3`,
+> - `I-O10`, `I-Auth6` and `I-K22` (2026-12-19), with no Lean model yet;
+> - 47 dropped by the review: 42 in Phase 23b, plus `I-X1`, `I-K3`,
 >   `I-WA4` and `I-CC2` in Phase 23c, less `I-L1` and `I-L2`, which
 >   `DecoupledAckRaft` now supports (Phase 23f), plus `I-V1`, `I-V3`,
 >   `I-A3`, `I-Auth1`, `I-L15` and `I-D2`, which their Anneal units were
->   shown not to support (Phase 24 step 2).
+>   shown not to support (Phase 24 step 2), less `I-CP6` (Phase 24
+>   step 6), `I-V1` and `I-V3` (2026-12-22), which are claimed again.
 >
 > The family figure is still the wrong headline. It went complete →
 > incomplete → complete inside 2026-12-14 without the evidence underneath

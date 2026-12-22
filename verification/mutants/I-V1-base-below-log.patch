@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -333,7 +333,7 @@
+                 return 0;
+             }
+         };
+-        if earliest.0 > p.0.saturating_add(1) {
++        if false && earliest.0 > p.0.saturating_add(1) {
+             tracing::warn!(shard = %shard_id.0, base = p.0, earliest = earliest.0, "composition hydrator: pulled base ends before the retained log starts; not installed");
+             return 0;
+         }

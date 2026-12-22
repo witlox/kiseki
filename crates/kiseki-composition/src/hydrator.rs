@@ -652,8 +652,8 @@ impl CompositionHydrator {
         // re-applying the same NamespaceCreate after a hydrator
         // restart is safe (it overwrites with identical metadata).
         let namespace_inserts = std::mem::take(&mut staging.namespace_inserts);
-        for ns in namespace_inserts {
-            store.add_namespace(ns);
+        for ns in &namespace_inserts {
+            store.add_namespace(ns.clone());
         }
 
         let puts: Vec<Composition> = staging.puts.into_values().collect();
@@ -674,6 +674,7 @@ impl CompositionHydrator {
             removes,
             name_inserts: staging.name_inserts,
             name_removes: staging.name_removes,
+            namespaces: namespace_inserts,
             new_last_applied_seq: last_applied_in_batch,
             stuck_state: stuck_state_update,
             halted: None,
@@ -784,6 +785,7 @@ impl CompositionHydrator {
             removes: Vec::new(),
             name_inserts: Vec::new(),
             name_removes: Vec::new(),
+            namespaces: Vec::new(),
             new_last_applied_seq: self.last_applied_cache,
             stuck_state: None,
             halted: Some(true),
@@ -1987,6 +1989,52 @@ mod tests {
         }
     }
 
+    /// ADR-040 §D11: a namespace recorded from the log comes back after a
+    /// restart as its latest delta left it, and the hydrator goes on. Boot
+    /// asks for this only without a control plane; with one, see #371.
+    #[tokio::test]
+    async fn a_restart_restores_a_namespace_known_only_from_the_log() {
+        let base = std::env::var_os("TMPDIR").map_or_else(std::env::temp_dir, Into::into);
+        let dir = tempfile::tempdir_in(base).unwrap();
+        let shard = ShardId(uuid::Uuid::from_u128(1));
+        let ns = |read_only| Namespace {
+            id: NamespaceId(uuid::Uuid::from_u128(0x371)),
+            read_only,
+            ..fresh_store_with_default_ns().list_namespaces()[0].clone()
+        };
+        let ns_delta = |seq, read_only| {
+            let mut d = build_delta_at_seq(
+                seq,
+                crate::composition::encode_namespace_create_payload(&ns(read_only)),
+            );
+            d.header.operation = OperationType::NamespaceCreate;
+            d
+        };
+        let create = |seq| {
+            let id = CompositionId(uuid::Uuid::from_u128(u128::from(seq)));
+            build_delta_at_seq(seq, enc_create(id, ns(false).id, 1))
+        };
+        let open = || {
+            Arc::new(CompositionStore::with_storage(Box::new(
+                crate::persistent::FjallStorage::open(dir.path()).unwrap(),
+            )))
+        };
+        {
+            let store = open();
+            let deltas = vec![ns_delta(1, false), create(2), ns_delta(3, true)];
+            let mut h = CompositionHydrator::new(Arc::clone(&store), shard);
+            assert_eq!(h.poll(&shard_log(deltas, 1, 3)).await, 3);
+        }
+
+        let store = open();
+        assert_eq!(store.namespace(ns(true).id), None, "not without asking");
+        assert_eq!(store.restore_namespaces().unwrap(), 1);
+        assert_eq!(store.namespace(ns(true).id), Some(ns(true)));
+        let mut h = CompositionHydrator::new(Arc::clone(&store), shard);
+        h.poll(&shard_log(vec![create(4)], 1, 4)).await;
+        assert_eq!(h.last_applied(), kiseki_common::ids::SequenceNumber(4));
+    }
+
     /// #371, reproduced at unit level. A namespace that reached a follower
     /// only through its `NamespaceCreate` delta is gone after a restart
     /// (ADR-040 §D11 keeps namespaces in memory), while `last_applied`
@@ -2100,6 +2148,9 @@ mod tests {
             base: crate::persistent::ShardBase,
         ) -> Result<(), crate::persistent::PersistentStoreError> {
             self.inner.install_shard_base(base)
+        }
+        fn namespaces(&self) -> Result<Vec<Namespace>, crate::persistent::PersistentStoreError> {
+            self.inner.namespaces()
         }
         fn get(
             &self,
@@ -2485,6 +2536,7 @@ mod tests {
                         removes: Vec::new(),
                         name_inserts: Vec::new(),
                         name_removes: Vec::new(),
+                        namespaces: Vec::new(),
                         new_last_applied_seq: kiseki_common::ids::SequenceNumber(5),
                         stuck_state: Some(None),
                         halted: None,

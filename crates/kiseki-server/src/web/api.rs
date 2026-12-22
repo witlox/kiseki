@@ -710,10 +710,18 @@ async fn shard_leader(
     // surface the composition hydrator's per-shard halt flag so load
     // balancers and clients can route around a halt on this specific
     // shard without taking the whole node out of rotation.
-    let composition_halted = if let Some(ref comps) = state.compositions {
-        comps.with_storage_locked(|s| s.halted(shard_id).unwrap_or(false))
+    //
+    // I-V1: this node's applied position for the shard, its view's
+    // watermark; `null` when the node cannot read it.
+    let (composition_halted, hydrator_applied) = if let Some(ref comps) = state.compositions {
+        comps.with_storage_locked(|s| {
+            (
+                s.halted(shard_id).unwrap_or(false),
+                s.last_applied_seq(shard_id).ok().map(|p| p.0),
+            )
+        })
     } else {
-        false
+        (false, None)
     };
 
     // I-L4: the shard's delta GC boundary on this node (everything below
@@ -731,6 +739,7 @@ async fn shard_leader(
                 "state": format!("{:?}", info.state),
                 "composition_hydrator_halted": composition_halted,
                 "gc_boundary": gc_boundary,
+                "hydrator_applied_seq": hydrator_applied,
             })),
         ),
         Err(e) => (

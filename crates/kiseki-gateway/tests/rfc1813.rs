@@ -404,6 +404,7 @@ async fn s3_3_7_write_at_offset_zero_returns_ok_and_count() {
     let (file_fh, _) = ctx
         .lookup_by_name("layer1-write.txt")
         .await
+        .expect("answered")
         .expect("CREATE must have registered the handle");
 
     // WRITE with stable_how = FILE_SYNC (2) per RFC 1813 §3.3.7.
@@ -558,6 +559,7 @@ async fn s3_3_7_write_at_nonzero_offset_buffers_data() {
     let (file_fh, _) = ctx
         .lookup_by_name("buffered-write.txt")
         .await
+        .expect("answered")
         .expect("CREATE must have registered the handle");
 
     // WRITE at offset 100, UNSTABLE — must be buffered, not rejected.

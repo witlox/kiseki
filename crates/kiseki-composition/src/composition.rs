@@ -1215,6 +1215,22 @@ impl CompositionStore {
         self.namespaces.write().insert(ns.id, ns);
     }
 
+    /// Register every namespace the log recorded in this store (ADR-040
+    /// §D11), replacing what is registered under the same id. For a boot
+    /// without a control plane, where the log is the only place a
+    /// namespace exists and its delta is not replayed. Returns how many.
+    ///
+    /// # Errors
+    /// A backend read or decode failure; nothing is registered then.
+    pub fn restore_namespaces(&self) -> Result<usize, crate::persistent::PersistentStoreError> {
+        let recorded = self.storage.namespaces()?;
+        let n = recorded.len();
+        for ns in recorded {
+            self.add_namespace(ns);
+        }
+        Ok(n)
+    }
+
     /// Remove a namespace registration. Used by `ensure_namespace_exists`
     /// to roll back after a Raft replication failure (ADR-040 Phase 18).
     /// Returns the removed namespace if it was registered.
@@ -4486,6 +4502,11 @@ mod tests {
                 base: crate::persistent::ShardBase,
             ) -> Result<(), crate::persistent::PersistentStoreError> {
                 self.inner.install_shard_base(base)
+            }
+            fn namespaces(
+                &self,
+            ) -> Result<Vec<Namespace>, crate::persistent::PersistentStoreError> {
+                self.inner.namespaces()
             }
             fn get(
                 &self,

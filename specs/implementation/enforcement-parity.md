@@ -15177,3 +15177,167 @@ the following fixes.
     had no leader within 20 s). The latter passes 5 of 5 alone. A load
     effect of the spawned round is not excluded; the full run is repeated
     with server logs before merge.
+- **Full BDD before merge (2026-12-22, `2733f29d`).**
+  - CI, `bdd.yml` dispatched on the branch (run 51102570297, release
+    build): green, slow-marked unit tests included.
+  - Local, debug build: 404 of 420. One root failure and 15 that follow
+    from it.
+    - Root: "6-node EC read fails when 3 fragments are unrecoverable"
+      got the I-CS2 503 instead of `chunk lost`. The scenario needs
+      node-1's control-plane confirmation, taken by the listing step, to
+      be still fresh at the GET. The log shows node-1 asking for a new
+      read index as soon as the peers were gone, so it was not. It passes
+      3 of 3 alone. Which step used up the window was not measured. The
+      I-L4 change does not touch that read path.
+    - The other 15 died in `Given a 6-node kiseki cluster`: the failed
+      scenario never restarted the nodes it had killed, and the shared
+      cluster stayed broken.
+  - The earlier leader-election and drain failures did not recur in
+    either run. Their cause is unknown.
+  - **Owed (test infrastructure):**
+    - restore a shared cluster's killed nodes when a scenario fails;
+    - make the `chunk lost` scenario independent of the staleness window.
+- **Process: full BDD runs in CI from now on**, by dispatching `bdd.yml`
+  on the branch (BDD step 970 s, against about 32 min here; this disk's
+  fsync has a 12 ms median). Local runs stay filtered.
+
+**I-V1 WIRED → ENFORCED, plan (2026-12-22).** Lemma `I-V1` (T), unit
+`inplace_log_shard_kernel` (`watermark_admits`), same round as I-L4.
+
+- **Mapping (architect default D5, owner may reverse).** Under D27a = (a)
+  the `derived` set is the hydrators whose node can answer a read. A
+  hydrator behind the boundary is not in it until it has installed a
+  shard base. The read path does not test the halt flag; what keeps such
+  a node from answering is the read floor (I-V3, I-CS2), which needs the
+  store to reach the leader's confirmed index.
+- **Lean.** `bridge_I_V1_members`, by induction: a view continues or
+  enters at or above the boundary, and the boundary moves only when the
+  kernel admits it against every member. It does not assume a node's
+  position never goes back. Compiled alone; `verify-lean` is still to run.
+- **To do.**
+  1. Tag scenarios `@lemma:I-V1`: the paused learner (a view continues)
+     and the lost composition store (a view re-enters by the base).
+  2. A mutant for the entry half: a base that ends below the retained log
+     is installed anyway.
+  3. Row, `lemma-obligations`, `make`, `verify-lean`, adversary review.
+
+**I-V1 WIRED → ENFORCED (2026-12-22).**
+- **Observed directly.** `/cluster/shards/{id}/leader` now reports
+  `hydrator_applied_seq` beside `gc_boundary`. Two `@lemma:I-V1`
+  scenarios read both: no member prunes past a paused learner's view, and
+  a node that lost its composition store re-enters at or above the
+  boundary. 2 of 2 pass.
+- **Mutant.** `I-V1.patch` makes the round follow the fastest member.
+  Gated run: KILLED, "pruned to 5, past node-4's view at 0". The former
+  patch of that name is `I-V1-view-not-reported.patch`.
+- **Claim.** The log-shard unit claims `I-V1` for `watermark_admits`.
+- **Entry half.** `hkeep` is a hypothesis. The code behind it is the base
+  install's guard, held by a unit test, not by a kernel.
+- **Counts re-derived:** 162 replay entries (69 bridges), 157 of 221
+  claimed, 177 claims across 35 rows. `I-V3`'s claim had returned without
+  being recorded.
+- **Gate:** 17 ENFORCED, 15 WIRED, 13 UNBUILT.
+
+**I-V1 adversary review (2026-12-22): not earned as first written.**
+Pruning was sound; D5 was not.
+- **F1 High, two live defects, both reproduced by a red test and fixed.**
+  - A conditional write was judged on the receiving node's name index
+    with no floor, so a node behind the log let `If-None-Match: *`
+    replace an existing object. It now meets the shard leader's read
+    barrier first. Mutant `I-V1-conditional-unfloored`: killed.
+  - `read()` never compared the object's namespace with the one the
+    request named, and the floor confirms the named one's shards. Naming
+    another namespace, or an unknown one on the POSIX surface, served the
+    object unconfirmed. Such a read is now answered as missing. Mutant
+    `I-V1-foreign-namespace-read`: killed. **This was also a hole in
+    I-V3 and I-CS2, ENFORCED on `main` since 2026-12-22.**
+- **Escalated:** conditional writes racing on different nodes can both
+  succeed (`specs/escalations/2026-12-22-conditional-writes-race-across-nodes.md`).
+- **F2 Medium.** The model's `b` is `gc_boundary - 1`. Stated in the
+  bridge and the row.
+- **F3 Medium.** The rebuilt-view step reads after catch-up, so it does not
+  see the instant of entry. The row says so, and the base guard has its
+  own mutant, `I-V1-base-below-log`: killed.
+- **F4.** A removed member can answer from a held confirmation for about
+  3 s. Stated in the row.
+- **F5.** Stale counts corrected.
+- **Second review (2026-12-22): one more hole in D5, fixed.** Each was
+  reproduced by a red test first.
+  - **High (narrow).** A row survives a restart, its namespace's
+    registration need not. Both floors passed an unknown namespace, so the
+    object was served unconfirmed. The POSIX floor now looks for it on the
+    control plane and the bootstrap shard, as the object floor did, and
+    nothing found under a namespace still unknown is answered (read,
+    lookup, listing, delete). Test:
+    `a_row_whose_namespace_is_not_registered_is_not_served`. Mutant
+    `I-V1-unregistered-namespace`.
+  - **Medium.** `delete()` met no floor and ignored the namespace it was
+    given. It now meets the object floor and answers a foreign object as
+    missing. Test: `a_delete_meets_the_floor_and_stays_in_its_namespace`.
+    Mutant `I-V1-delete-unfloored`. S3 DELETE maps the refusal to 503.
+  - **Medium.** NFSv3 REMOVE turned a refused floor into "no such file".
+    It now meets the POSIX floor and answers JUKEBOX (NFSv4: DELAY).
+    Test: `an_nfs_remove_on_a_store_behind_the_log_is_not_answered`.
+  - Traced and fine by reading: scrub, the `#146` base lookup, the slab
+    compactor (it answers no client).
+- **Third review (2026-12-22): one regression and one more hole, fixed.**
+  - **High, mine.** On a node with no control plane every created bucket
+    was unregistered after a restart, so refusing unknown namespaces turned
+    working reads into 503. Reproduced on a real server; the same run
+    showed writes there already failed with `NoSuchBucket`, an older bug.
+    **Decision (architect default, ADR-040 rev 7):** the hydration batch
+    records namespaces, and a boot without a control plane restores them.
+    D28b (#371) stays open for clusters, where the 2026-12-18 review
+    rejected persisting them as a second truth; there a namespace whose
+    provisioning failed now answers 503 after a restart. Tests: the
+    scenario "A bucket a client created survives a clean server restart"
+    and `a_restart_restores_a_namespace_known_only_from_the_log`.
+  - **Medium.** `list()` met no floor; S3 LIST could show unnamed rows of
+    an unknown namespace. It now refuses as `list_named` does.
+  - **Medium.** NFS REMOVE dropped the directory entry by name after the
+    delete, so it could drop a file created on the name meanwhile. It now
+    drops only the entry of the file it deleted
+    (`remove_if_holds_leaves_a_newer_file_on_the_name`).
+  - **Low.** A conditional write refuses when the floor confirmed nothing.
+- **Fourth review (2026-12-22): ENFORCED earned, with two fixes.**
+  - **High.** NFS swallowed a refusal it met after its own floor. When the
+    control plane could not be confirmed, GETATTR reported a 64-byte
+    object as size 0 (reproduced), LOOKUP said "no such file" and READDIR
+    left names out. The LOOKUP and READDIR half was already on `main`, in
+    the by-name calls. All three now answer JUKEBOX or DELAY. Test:
+    `nfs_passes_on_a_refusal_it_meets_after_its_own_floor`. Mutant
+    `I-V1-nfs-swallows-refusal`: killed.
+  - **Medium.** A conditional write to an unknown bucket answered 503; it
+    answers `NoSuchBucket` again.
+  - D5 now says "client data path": `GET /admin/composition/{id}` reads
+    this node's store on purpose, as a per-node diagnostic.
+- **Fifth pass (2026-12-22), on the NFS change only: ENFORCED earned, no
+  High.** Fixed:
+  - **Medium.** SETATTR reads attributes, so it met the same refusal and
+    answered an I/O error. It now answers JUKEBOX or DELAY.
+  - **Medium.** In an NFSv4 COMPOUND the refusal could follow a mutation,
+    which a client may then replay. NFS's floor now meets the object floor
+    as well, before the first op. Mutant
+    `I-V1-nfs-floor-skips-object-floor`: killed. A narrow window stays:
+    the confirmation can run out during the COMPOUND while the control
+    plane is unreachable.
+  - **Low.** PATHCONF leaves out attributes it cannot confirm.
+  - **Architect default:** every NFS request that meets the floor now
+    needs the control plane confirmed within the namespace's staleness
+    bound. FUSE, native reads and conditional writes do not.
+  - **Owed (low, older):** NFS reads any other error from `list()` as
+    "nothing there", so a storage error can still show size 0; NFSv3
+    READ's I/O failure body lacks its `post_op_attr`.
+- **Mutants regenerated**, because the code around them changed:
+  `I-CS2-object-read-ungated`, `I-CS2-recheck-skipped`,
+  `I-V1-conditional-unfloored`, `I-V3-read-ungated`,
+  `I-V3-local-binding-served`. All killed.
+- **Owed:** seven secondary mutant patches no longer apply on `main`
+  either, and no gate notices, since `lemma-obligations` checks only
+  `<ID>.patch`: `2d4-one-log-not-per-node`, `D41a-install-drops-registry`,
+  `fabric-tcp-role`, `I-C2b-follower-acks-unnoted`,
+  `I-N3-floor-kernel-off-by-one`, `I-T1-namespace-owner-write`,
+  `I-T1-refusal-indistinguishable`.
+- **Closed:** "POSIX floor hardening", owed from I-V3 above.
+- **Owed:** NFSv3 RENAME judges existence on the node-local index, and
+  CREATE never checks it. A shard base does not carry namespaces.

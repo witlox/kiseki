@@ -23,6 +23,7 @@ use kiseki_log::intent::PerspectiveSeq;
 
 use super::error::PersistentStoreError;
 use crate::composition::Composition;
+use crate::namespace::Namespace;
 
 /// ADR-047 MF-1 / MF-9 — per-name LWW guard predicate. Returns `true`
 /// iff a bind / unbind with the `incoming` perspective seq should be
@@ -361,6 +362,13 @@ pub trait CompositionStorage: Send + Sync {
     /// `last_applied_seq` / `stuck_state` meta updates.
     fn apply_hydration_batch(&self, batch: HydrationBatch) -> Result<(), PersistentStoreError>;
 
+    /// The namespaces recorded by [`HydrationBatch::namespaces`], each as
+    /// its latest `NamespaceCreate` delta left it (ADR-040 §D11).
+    ///
+    /// # Errors
+    /// A backend read or decode failure.
+    fn namespaces(&self) -> Result<Vec<Namespace>, PersistentStoreError>;
+
     /// ADR-040 §D6.2: the shard base `(κ_p, p)` for `shard_id`, read
     /// consistently: every composition row whose last hydrated write came
     /// from `shard_id`'s log, the name binding of each, and `p`, the
@@ -431,6 +439,10 @@ pub struct HydrationBatch {
     /// — an older-seq Delete must not unbind a newer-seq Create's
     /// binding (MF-1). `None` unbinds unconditionally (sync surface).
     pub name_removes: Vec<(NamespaceId, String, Option<PerspectiveSeq>)>,
+    /// Namespaces to record, from `NamespaceCreate` deltas (ADR-040
+    /// §D11). In the same batch as `new_last_applied_seq`, because the
+    /// delta is not replayed once that has moved past it.
+    pub namespaces: Vec<Namespace>,
     /// Advance `last_applied_seq` to this value. Always set; the
     /// hydrator never commits a batch without advancing.
     pub new_last_applied_seq: SequenceNumber,
@@ -459,6 +471,7 @@ impl HydrationBatch {
             removes: Vec::new(),
             name_inserts: Vec::new(),
             name_removes: Vec::new(),
+            namespaces: Vec::new(),
             new_last_applied_seq,
             stuck_state: Some(None),
             halted: None,
@@ -518,6 +531,8 @@ pub struct MemoryStorage {
     halted: parking_lot::Mutex<HashMap<ShardId, bool>>,
     /// ADR-040 §D6.2: the log shard whose hydrator last wrote each row.
     owner: parking_lot::Mutex<HashMap<CompositionId, ShardId>>,
+    /// ADR-040 §D11: namespaces recorded from the log.
+    namespaces: parking_lot::Mutex<HashMap<NamespaceId, Namespace>>,
 }
 
 impl std::fmt::Debug for MemoryStorage {
@@ -542,6 +557,7 @@ impl MemoryStorage {
             stuck_state: parking_lot::Mutex::new(HashMap::new()),
             halted: parking_lot::Mutex::new(HashMap::new()),
             owner: parking_lot::Mutex::new(HashMap::new()),
+            namespaces: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 }
@@ -817,7 +833,14 @@ impl CompositionStorage for MemoryStorage {
         if let Some(halted) = batch.halted {
             self.halted.lock().insert(batch.shard_id, halted);
         }
+        self.namespaces
+            .lock()
+            .extend(batch.namespaces.into_iter().map(|ns| (ns.id, ns)));
         Ok(())
+    }
+
+    fn namespaces(&self) -> Result<Vec<Namespace>, PersistentStoreError> {
+        Ok(self.namespaces.lock().values().cloned().collect())
     }
 
     fn export_shard_base(&self, shard_id: ShardId) -> Result<ShardBase, PersistentStoreError> {
@@ -1062,6 +1085,7 @@ mod lww_guard_tests {
             removes: Vec::new(),
             name_inserts: Vec::new(),
             name_removes: vec![(ns, "k".into(), Some(seq(2, 0, 1)))],
+            namespaces: Vec::new(),
             new_last_applied_seq: SequenceNumber(0),
             stuck_state: None,
             halted: None,
@@ -1089,6 +1113,7 @@ mod lww_guard_tests {
             removes: Vec::new(),
             name_inserts: vec![(ns, "k".into(), id(2), Some(seq(2, 0, 1)))],
             name_removes: Vec::new(),
+            namespaces: Vec::new(),
             new_last_applied_seq: SequenceNumber(0),
             stuck_state: None,
             halted: None,

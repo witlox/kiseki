@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-composition/src/hydrator.rs b/crates/kiseki-composition/src/hydrator.rs
+--- a/crates/kiseki-composition/src/hydrator.rs
++++ b/crates/kiseki-composition/src/hydrator.rs
+@@ -674,7 +674,7 @@
+             removes,
+             name_inserts: staging.name_inserts,
+             name_removes: staging.name_removes,
+-            namespaces: namespace_inserts,
++            namespaces: Vec::new(),
+             new_last_applied_seq: last_applied_in_batch,
+             stuck_state: stuck_state_update,
+             halted: None,

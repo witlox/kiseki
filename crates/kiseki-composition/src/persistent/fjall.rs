@@ -51,6 +51,7 @@ use kiseki_log::intent::PerspectiveSeq;
 use super::error::PersistentStoreError;
 use super::storage::{lww_accepts_bind, CompositionStorage, HydrationBatch, ShardBase};
 use crate::composition::Composition;
+use crate::namespace::Namespace;
 
 use super::encoding::{
     decode_composition, decode_stuck_state, encode_composition, encode_stuck_state, name_key,
@@ -132,6 +133,16 @@ mod meta_keys {
         let mut out = Vec::with_capacity(prefix.len() + 16);
         out.extend_from_slice(prefix);
         out.extend_from_slice(shard_id.0.as_bytes());
+        out
+    }
+
+    /// Prefix of the namespace records (ADR-040 §D11).
+    pub const NAMESPACE_PREFIX: &[u8] = b"namespace:";
+
+    /// Namespace record key: `b"namespace:" || namespace_uuid_bytes`.
+    pub fn namespace(id: kiseki_common::ids::NamespaceId) -> Vec<u8> {
+        let mut out = NAMESPACE_PREFIX.to_vec();
+        out.extend_from_slice(id.0.as_bytes());
         out
     }
 
@@ -714,6 +725,9 @@ impl CompositionStorage for FjallStorage {
         Ok(false)
     }
 
+    // One atomic write batch (I-CP1): splitting it would hide what commits
+    // together.
+    #[allow(clippy::too_many_lines)]
     fn apply_hydration_batch(&self, batch: HydrationBatch) -> Result<(), PersistentStoreError> {
         // One fjall batch covers every mutation in the hydration
         // tick atomically — same I-CP1 contract as redb.
@@ -830,6 +844,13 @@ impl CompositionStorage for FjallStorage {
                 vec![u8::from(halted)],
             );
         }
+        for ns in &batch.namespaces {
+            wb.insert(
+                &self.meta,
+                meta_keys::namespace(ns.id),
+                crate::composition::encode_namespace_create_payload(ns),
+            );
+        }
         wb.commit()?;
         // Hydration batch always fsyncs — the durability barrier is
         // load-bearing for `last_applied_seq` correctness on
@@ -846,6 +867,19 @@ impl CompositionStorage for FjallStorage {
         // guarantee.
         self.hydration_sync.barrier(&self.db)?;
         Ok(())
+    }
+
+    fn namespaces(&self) -> Result<Vec<Namespace>, PersistentStoreError> {
+        let mut out = Vec::new();
+        for entry in self.meta.prefix(meta_keys::NAMESPACE_PREFIX) {
+            let (_, v) = entry.into_inner()?;
+            out.push(
+                crate::composition::decode_namespace_create_payload(&v).ok_or_else(|| {
+                    PersistentStoreError::Decode("undecodable namespace record".into())
+                })?,
+            );
+        }
+        Ok(out)
     }
 
     fn export_shard_base(&self, shard_id: ShardId) -> Result<ShardBase, PersistentStoreError> {
@@ -1304,6 +1338,7 @@ mod tests {
                     removes: Vec::new(),
                     name_inserts: name_inserts.clone(),
                     name_removes: Vec::new(),
+                    namespaces: Vec::new(),
                     new_last_applied_seq: SequenceNumber((round + 1) * batch_size),
                     stuck_state: Some(None),
                     halted: None,

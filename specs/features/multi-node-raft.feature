@@ -572,14 +572,17 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   # gather the learner too: a round over voters only prunes past it while it
   # is paused, and on resuming it can only install a shard base. Own
   # cluster: 4 nodes, so the shard has exactly one learner.
-  @integration @multi-node @cross-node @lemma:I-L4
+  # I-V1 is read directly while the learner is paused: no member's boundary
+  # is past the learner's applied position.
+  @integration @multi-node @cross-node @lemma:I-L4 @lemma:I-V1
   Scenario: Pruning never passes a learner's hydrator (I-L4, ADR-026)
     Given a 4-node kiseki cluster with a fast watermark round
     And a 1-shard namespace "l4-learner" with leaders distributed across the cluster
     And every shard of the namespace has 3 voters and the other nodes as learners
     And the namespace shard's learner has its hydrator paused
     When a client writes 5 objects to the namespace via its shard leader and the watermark rounds run
-    And the learner's hydrator is resumed
+    Then no member has pruned the namespace shard past the paused learner's position
+    When the learner's hydrator is resumed
     Then the learner serves every object by replay, without installing a shard base, and pruning resumes
 
   # I-L4's last conjunct and theorem.md C5 (ADR-040 §D6.2, GH #370): the
@@ -589,13 +592,16 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   # cannot, because the deltas are gone. The last step makes the scenario
   # non-vacuous: if nothing was pruned, the node would rebuild by replay
   # and install no base. Own cluster: it destroys a node's store.
-  @integration @multi-node @cross-node @lemma:I-L4
+  # For I-V1 this is the other half: a view that restarts at 0 enters again
+  # at or above the boundary.
+  @integration @multi-node @cross-node @lemma:I-L4 @lemma:I-V1
   Scenario: A node that lost its composition store after pruning rebuilds it from the shard base (I-L4, ADR-040 §D6.2)
     Given a 3-node kiseki cluster of its own for shard base transfer
     When a client writes 5 objects via the leader and the watermark rounds run
     And one follower loses its composition store and restarts
     Then that follower serves every object, without a stalled hydrator
     And that follower installed a shard base
+    And that follower's view is at or above the shard's GC boundary
 
   # Promoted to @integration. Now reproducible: `write_chunk`
   # early-exits on `min_acks` (the slow peer's PutFragment is

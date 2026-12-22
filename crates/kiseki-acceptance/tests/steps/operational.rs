@@ -1614,7 +1614,7 @@ async fn then_useful_for_models(_w: &mut KisekiWorld) {
     let root_fh = nfs_ctx
         .handles
         .root_handle(nfs_ctx.namespace_id, nfs_ctx.tenant_id);
-    let readdir = nfs_ctx.readdir().await;
+    let readdir = nfs_ctx.readdir().await.expect("answered");
     // readdir succeeds — the read-only data access path is functional.
     assert!(
         readdir.len() >= 0,

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2474,7 +2474,7 @@
+         // I-V1, I-V3, I-CS2: the read floor confirmed the shards of the
+         // namespace the request names. An object of another namespace was
+         // not covered by it, and is not in the one named: answer as missing.
+-        if comp.namespace_id != req.namespace_id {
++        if false && comp.namespace_id != req.namespace_id {
+             tracing::warn!(
+                 requested_namespace = %req.namespace_id.0,
+                 "gateway read: composition is not in the requested namespace",

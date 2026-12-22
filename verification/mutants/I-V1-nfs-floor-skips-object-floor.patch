@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2370,7 +2370,7 @@
+         // and the calls it makes after that meet the object floor. Meeting
+         // that here as well puts its refusal before the change. The other
+         // POSIX surfaces have one call per request and do not need it.
+-        self.await_object_read_floor(namespace_id).await?;
++        // MUTANT: the object floor is not met up front
+         if self.await_posix_read_floor(namespace_id).await? {
+             Ok(())
+         } else {

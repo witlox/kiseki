@@ -2844,30 +2844,84 @@ async fn ns_shard_roles(w: &KisekiWorld) -> (u64, u64) {
     )
 }
 
-/// The namespace shard's delta GC boundary as node `id` reports it.
-async fn ns_gc_boundary(w: &KisekiWorld, id: u64) -> u64 {
-    let sid = w.cluster.name_index_state["fwd_shard_ids"]
-        .split(',')
-        .next()
-        .expect("no shard id")
-        .to_owned();
+/// One node's own view of a shard, from `/cluster/shards/{sid}/leader`.
+async fn shard_status(w: &KisekiWorld, id: u64, sid: &str) -> serde_json::Value {
     let (port, http) = {
         let g = cluster(w);
         let n = g.node(id);
         (n.ports.metrics, n.http.clone())
     };
     let url = format!("http://127.0.0.1:{port}/cluster/shards/{sid}/leader");
-    let json: serde_json::Value = http
-        .get(&url)
+    http.get(&url)
         .send()
         .await
         .unwrap_or_else(|e| panic!("GET {url}: {e}"))
         .json()
         .await
-        .unwrap_or_default();
-    json.get("gc_boundary")
+        .unwrap_or_default()
+}
+
+fn status_seq(status: &serde_json::Value, id: u64, field: &str) -> u64 {
+    status
+        .get(field)
         .and_then(serde_json::Value::as_u64)
-        .unwrap_or_else(|| panic!("no gc_boundary on node-{id}: {json}"))
+        .unwrap_or_else(|| panic!("no {field} on node-{id}: {status}"))
+}
+
+fn ns_shard_id(w: &KisekiWorld) -> String {
+    w.cluster.name_index_state["fwd_shard_ids"]
+        .split(',')
+        .next()
+        .expect("no shard id")
+        .to_owned()
+}
+
+/// The namespace shard's delta GC boundary as node `id` reports it.
+async fn ns_gc_boundary(w: &KisekiWorld, id: u64) -> u64 {
+    let status = shard_status(w, id, &ns_shard_id(w)).await;
+    status_seq(&status, id, "gc_boundary")
+}
+
+/// I-V1, observed directly: on every member, the shard's GC boundary is at
+/// or below `view`'s applied position. Boundaries are read first; the
+/// position only grows, so a later read cannot hide a breach that lasts.
+/// Returns (highest boundary, position, highest committed sequence).
+async fn assert_boundary_at_or_below(w: &KisekiWorld, sid: &str, view: u64) -> (u64, u64, u64) {
+    let members: Vec<u64> = cluster(w).nodes().map(|n| n.node_id).collect();
+    let (mut boundary, mut tip) = (0, 0);
+    for id in members {
+        let status = shard_status(w, id, sid).await;
+        boundary = boundary.max(status_seq(&status, id, "gc_boundary"));
+        tip = tip.max(status_seq(&status, id, "last_committed_seq"));
+    }
+    let status = shard_status(w, view, sid).await;
+    let applied = status_seq(&status, view, "hydrator_applied_seq");
+    assert!(
+        boundary <= applied,
+        "I-V1: shard {sid} is pruned to {boundary}, past node-{view}'s view at {applied}"
+    );
+    (boundary, applied, tip)
+}
+
+#[then("no member has pruned the namespace shard past the paused learner's position")]
+async fn then_boundary_below_paused_learner(w: &mut KisekiWorld) {
+    let learner = paused_follower(w);
+    let (_, applied, tip) = assert_boundary_at_or_below(w, &ns_shard_id(w), learner).await;
+    assert!(
+        applied < tip,
+        "node-{learner}'s view is at the tip {tip}, so it was not lagging and this proves nothing"
+    );
+}
+
+#[then("that follower's view is at or above the shard's GC boundary")]
+async fn then_rebuilt_view_above_boundary(w: &mut KisekiWorld) {
+    let id = d62_follower(w);
+    let sid = uuid::Uuid::from_u128(1).to_string();
+    let (boundary, ..) = assert_boundary_at_or_below(w, &sid, id).await;
+    assert!(
+        boundary > 0,
+        "nothing was pruned, so this proves nothing about a view entering above the boundary"
+    );
 }
 
 #[given("the namespace shard's learner has its hydrator paused")]

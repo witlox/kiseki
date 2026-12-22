@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
 --- a/crates/kiseki-gateway/src/nfs_ops.rs
 +++ b/crates/kiseki-gateway/src/nfs_ops.rs
-@@ -921,7 +921,7 @@
+@@ -931,7 +931,7 @@
+             // gap; the lookup failing keeps the old behaviour): serve the
              // local entry. A different composition falls through and
              // repoints `dir_index` below.
-             let same = matches!(&replicated, Ok(Some(c)) if *c == entry.composition_id);
--            if same || !matches!(&replicated, Ok(Some(_))) {
-+            if true || same || !matches!(&replicated, Ok(Some(_))) { // MUTANT: stale local binding served
-                 return Some((entry.file_handle, regular_attrs(&entry)));
+-            if replicated.is_none_or(|c| c == entry.composition_id) {
++            if true || replicated.is_none_or(|c| c == entry.composition_id) { // MUTANT: stale local binding served
+                 return Ok(Some((entry.file_handle, regular_attrs(&entry))));
              }
          }

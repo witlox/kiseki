@@ -2128,12 +2128,17 @@ impl InMemoryGateway {
     /// confirmed too before the absence is answered.
     ///
     /// No log (in-memory gateway): no floor.
+    ///
+    /// Returns whether the namespace's own shards were confirmed. `false`
+    /// is a namespace confirmed unknown: "absent" is a sound answer for it,
+    /// but a row found under it is not (a row survives a restart, its
+    /// namespace's registration need not), see [`unconfirmed_namespace`].
     async fn await_object_read_floor(
         &self,
         namespace_id: kiseki_common::ids::NamespaceId,
-    ) -> Result<(), GatewayError> {
+    ) -> Result<bool, GatewayError> {
         let Some(log) = self.compositions.log() else {
-            return Ok(());
+            return Ok(true);
         };
         let budget = gateway_read_retry_budget();
         let deadline = std::time::Instant::now() + budget;
@@ -2173,7 +2178,7 @@ impl InMemoryGateway {
             match self.compositions.namespace(namespace_id) {
                 Some(ns) => ns,
                 // Confirmed absent on every source within the bound.
-                None => return Ok(()),
+                None => return Ok(false),
             }
         };
         let bound = bound_of(Some(&ns));
@@ -2181,7 +2186,7 @@ impl InMemoryGateway {
             self.confirm_shard(log.as_ref(), shard_id, bound, margin, deadline)
                 .await?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Whether `confirm`'s time is within `bound_ms` at the latest answer
@@ -2286,19 +2291,41 @@ impl InMemoryGateway {
     /// the verified `posix_read_floor_met`. A floor not reached within the
     /// read retry budget answers `ServiceUnavailable`, never a stale read.
     ///
-    /// No log (in-memory gateway) or an unknown namespace: no floor; the
-    /// lookup that follows answers for the namespace.
+    /// No log (in-memory gateway): no floor. A namespace unknown here is
+    /// looked for as the object floor does, on the control plane and the
+    /// bootstrap shard. Returns whether the namespace's own shards were
+    /// confirmed, as [`Self::await_object_read_floor`] does.
     async fn await_posix_read_floor(
         &self,
         namespace_id: kiseki_common::ids::NamespaceId,
-    ) -> Result<(), GatewayError> {
+    ) -> Result<bool, GatewayError> {
         let Some(log) = self.compositions.log() else {
-            return Ok(());
-        };
-        let Some(ns) = self.compositions.namespace(namespace_id) else {
-            return Ok(());
+            return Ok(true);
         };
         let deadline = std::time::Instant::now() + gateway_read_retry_budget();
+        let ns = if let Some(ns) = self.compositions.namespace(namespace_id) {
+            ns
+        } else {
+            let control = self
+                .control_read
+                .read()
+                .lock_or_die("mem_gateway.control_read")
+                .clone();
+            if let Some(control) = control {
+                // Bound 0 always refreshes: no staleness is allowed here.
+                self.confirm_control(control.as_ref(), 0, 0, deadline)
+                    .await?;
+            }
+            let bootstrap = kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1));
+            self.await_applied(bootstrap, deadline, "I-V3: read barrier", || {
+                log.read_barrier(bootstrap)
+            })
+            .await?;
+            match self.compositions.namespace(namespace_id) {
+                Some(ns) => ns,
+                None => return Ok(false),
+            }
+        };
         for shard_id in self.namespace_read_shards(&ns) {
             let asked_at = wall_ms();
             self.await_applied(shard_id, deadline, "I-V3: read barrier", || {
@@ -2310,8 +2337,27 @@ impl InMemoryGateway {
                 .confirmed_at_ms
                 .fetch_max(asked_at, std::sync::atomic::Ordering::AcqRel);
         }
-        Ok(())
+        Ok(true)
     }
+}
+
+/// I-V1 (D5): the refusal for something found under a namespace no read
+/// floor could confirm, because this node does not know the namespace.
+fn unconfirmed_namespace(namespace_id: kiseki_common::ids::NamespaceId) -> GatewayError {
+    tracing::warn!(
+        namespace_id = %namespace_id.0,
+        "gateway: namespace not registered on this node; its shards cannot be confirmed",
+    );
+    GatewayError::ServiceUnavailable("the namespace's shards cannot be confirmed".into())
+}
+
+/// The answer for a composition this node does not hold in the namespace
+/// the request names.
+fn composition_missing(composition_id: kiseki_common::ids::CompositionId) -> GatewayError {
+    GatewayError::Upstream(
+        kiseki_composition::error::CompositionError::CompositionNotFound(composition_id)
+            .to_string(),
+    )
 }
 
 #[async_trait::async_trait]
@@ -2320,7 +2366,16 @@ impl GatewayOps for InMemoryGateway {
         &self,
         namespace_id: kiseki_common::ids::NamespaceId,
     ) -> Result<(), GatewayError> {
-        self.await_posix_read_floor(namespace_id).await
+        // NFS checks this floor once, before a request changes anything,
+        // and the calls it makes after that meet the object floor. Meeting
+        // that here as well puts its refusal before the change. The other
+        // POSIX surfaces have one call per request and do not need it.
+        self.await_object_read_floor(namespace_id).await?;
+        if self.await_posix_read_floor(namespace_id).await? {
+            Ok(())
+        } else {
+            Err(unconfirmed_namespace(namespace_id))
+        }
     }
 
     /// Run all registered fsync hooks. Each drives a real `fsync(2)`
@@ -2359,15 +2414,15 @@ impl GatewayOps for InMemoryGateway {
         // (B9: dropped "entry" debug — phase histograms cover this.)
         // I-V3: a POSIX read first waits for the shard leader's barrier.
         // I-CS2: an object read first meets its staleness bound.
-        match req.surface {
-            crate::ops::ReadSurface::Posix => {
-                self.await_posix_read_floor(req.namespace_id).await?;
-            }
+        let confirmed = match req.surface {
+            crate::ops::ReadSurface::Posix => self.await_posix_read_floor(req.namespace_id).await?,
             crate::ops::ReadSurface::Object => {
-                self.await_object_read_floor(req.namespace_id).await?;
+                self.await_object_read_floor(req.namespace_id).await?
             }
-            crate::ops::ReadSurface::PosixFloorMet => {}
-        }
+            // The caller met `posix_read_floor`, which refuses a namespace
+            // it could not confirm.
+            crate::ops::ReadSurface::PosixFloorMet => true,
+        };
         let composition_lookup_started = std::time::Instant::now();
         // Phase 16f / ADR-040 §D7: on a follower, the hydrator may not
         // have applied the create-delta yet for a composition the
@@ -2469,6 +2524,20 @@ impl GatewayOps for InMemoryGateway {
                 "gateway read: tenant mismatch — returning AuthenticationFailed",
             );
             return Err(GatewayError::AuthenticationFailed("tenant mismatch".into()));
+        }
+
+        // I-V1, I-V3, I-CS2: the read floor confirmed the shards of the
+        // namespace the request names. An object of another namespace was
+        // not covered by it, and is not in the one named: answer as missing.
+        if comp.namespace_id != req.namespace_id {
+            tracing::warn!(
+                requested_namespace = %req.namespace_id.0,
+                "gateway read: composition is not in the requested namespace",
+            );
+            return Err(composition_missing(req.composition_id));
+        }
+        if !confirmed {
+            return Err(unconfirmed_namespace(req.namespace_id));
         }
 
         // Check view staleness and ReadYourWrites consistency (I-K9, I-V3).
@@ -2825,6 +2894,8 @@ impl GatewayOps for InMemoryGateway {
         tenant_id: kiseki_common::ids::OrgId,
         namespace_id: kiseki_common::ids::NamespaceId,
     ) -> Result<Vec<(kiseki_common::ids::CompositionId, u64)>, GatewayError> {
+        // I-CS2: as `list_named`, a listing meets the object read floor.
+        let confirmed = self.await_object_read_floor(namespace_id).await?;
         // Filter by tenant_id to prevent cross-tenant composition ID leak.
         let compositions = self.compositions.as_ref();
         let entries: Vec<(kiseki_common::ids::CompositionId, u64)> = compositions
@@ -2837,6 +2908,9 @@ impl GatewayOps for InMemoryGateway {
             .filter(|c| same_tenant(c.tenant_id, tenant_id))
             .map(|c| (c.id, c.size))
             .collect();
+        if !entries.is_empty() && !confirmed {
+            return Err(unconfirmed_namespace(namespace_id));
+        }
         tracing::debug!(returned = entries.len(), "gateway list: success");
         Ok(entries)
     }
@@ -2919,9 +2993,12 @@ impl GatewayOps for InMemoryGateway {
     async fn delete(
         &self,
         tenant_id: kiseki_common::ids::OrgId,
-        _namespace_id: kiseki_common::ids::NamespaceId,
+        requested_ns: kiseki_common::ids::NamespaceId,
         composition_id: kiseki_common::ids::CompositionId,
     ) -> Result<(), GatewayError> {
+        // I-CS2: "no such object" is an answer from this node's store, and
+        // the object found is acted on, so a delete meets the read floor.
+        let confirmed = self.await_object_read_floor(requested_ns).await?;
         // Phase 17 item 1: emit a Delete delta to the Raft log so
         // followers' composition hydrators can apply `delete_at` and
         // remove the composition from their local stores. Without
@@ -2959,6 +3036,13 @@ impl GatewayOps for InMemoryGateway {
                     "gateway delete: tenant mismatch",
                 );
                 return Err(GatewayError::AuthenticationFailed("tenant mismatch".into()));
+            }
+            // The floor covered the named namespace only (as in `read`).
+            if comp.namespace_id != requested_ns {
+                return Err(composition_missing(composition_id));
+            }
+            if !confirmed {
+                return Err(unconfirmed_namespace(requested_ns));
             }
             (comp.shard_id, comp.namespace_id, compositions.log())
             // guard drops here — emit runs off-lock
@@ -3106,12 +3190,15 @@ impl GatewayOps for InMemoryGateway {
     ) -> Result<Option<kiseki_common::ids::CompositionId>, GatewayError> {
         // I-CS2 / clause (R): "absent" must come from a prefix within the
         // bound too, so the name lookup meets the object read floor.
-        self.await_object_read_floor(namespace_id).await?;
+        let confirmed = self.await_object_read_floor(namespace_id).await?;
         let comps = self.compositions.as_ref();
         let id = comps.lookup_by_name(namespace_id, name).map_err(|e| {
             tracing::warn!(error = %e, "gateway lookup_object_by_name: lookup_by_name failed");
             GatewayError::Upstream(e.to_string())
         })?;
+        if id.is_some() && !confirmed {
+            return Err(unconfirmed_namespace(namespace_id));
+        }
         // Tenant ownership check: a composition's tenant must match
         // the requesting tenant. Without this, two tenants who happen
         // to use the same namespace_id (administrative misconfiguration)
@@ -3184,12 +3271,15 @@ impl GatewayOps for InMemoryGateway {
         prefix: Option<&str>,
     ) -> Result<Vec<(String, kiseki_common::ids::CompositionId, u64)>, GatewayError> {
         // I-CS2: a listing reports absence too; it meets the object floor.
-        self.await_object_read_floor(namespace_id).await?;
+        let confirmed = self.await_object_read_floor(namespace_id).await?;
         let comps = self.compositions.as_ref();
         let pairs = comps.list_names(namespace_id, prefix).map_err(|e| {
             tracing::warn!(error = %e, "gateway list_named: list_names failed");
             GatewayError::Upstream(e.to_string())
         })?;
+        if !pairs.is_empty() && !confirmed {
+            return Err(unconfirmed_namespace(namespace_id));
+        }
         let mut out = Vec::with_capacity(pairs.len());
         for (name, comp_id) in pairs {
             // Pull the composition for size + tenant filter.
@@ -3453,6 +3543,19 @@ impl InMemoryGateway {
                 tracing::warn!("gateway write: rejected — namespace is read-only");
                 return Err(GatewayError::ReadOnlyNamespace);
             }
+        }
+        // I-V1: judging a condition reads this node's name index, so the
+        // write first meets the shard leader's barrier. A store behind the
+        // log would find no name and let `If-None-Match: *` replace an
+        // object that exists. This does not serialize two conditional
+        // writes racing on different nodes; see
+        // `specs/escalations/2026-12-22-conditional-writes-race-across-nodes.md`.
+        if req.conditional.is_some() && !self.await_posix_read_floor(req.namespace_id).await? {
+            // Confirmed unknown: the answer `create` gives without a condition.
+            return Err(GatewayError::NamespaceNotFound(
+                kiseki_composition::error::CompositionError::NamespaceNotFound(req.namespace_id)
+                    .to_string(),
+            ));
         }
         // (B6: the conditional check used to live here in its own
         // composition-mutex critical section, then drop, then encrypt,
@@ -4534,6 +4637,7 @@ mod halt_mode_tests {
                 removes: Vec::new(),
                 name_inserts: Vec::new(),
                 name_removes: Vec::new(),
+                namespaces: Vec::new(),
                 new_last_applied_seq: kiseki_common::ids::SequenceNumber(0),
                 stuck_state: Some(None),
                 halted: Some(true),

@@ -19,6 +19,9 @@ ADR-036 (LogOps shard management)
 
 ## Revision history
 
+- **rev 7** (2026-12-22, architect default): §D11. The hydration batch
+  also records namespaces, and a boot without a control plane restores
+  them. With a control plane nothing changes; #371 (D28b) stays open.
 - **rev 6** (2026-12-18, GH #370, owner decisions D1 and D4 of
   2026-12-16): §D6.2 is built, and its install is amended. The base is
   installed **atomically with the hydrator's `last_applied_seq`**, not
@@ -790,6 +793,16 @@ map is moved to redb. The other two stay in-memory:
   `cfg.bootstrap`). Tenant-created namespaces aren't replicated
   yet; that's Phase 18 territory and gets its own ADR with its
   own replicate-and-persist path.
+  **Amended by rev 7.** Where there is a control plane, it is the truth
+  and re-registers at boot the namespaces it created, with their
+  creation-time settings (GH #192); a namespace whose provisioning failed
+  is not among them (#371). Where there is none, a
+  namespace exists only as a `NamespaceCreate` delta, which a restart
+  does not replay, so every created bucket was lost. The hydrator now
+  records the namespace in the batch that moves `last_applied_seq` past
+  the delta (I-CP1), and such a boot restores it. The record is not a
+  second truth: it is what the log says up to that position, and a node
+  with a control plane does not read it.
 - **`multiparts: HashMap<String, (MultipartUpload, NamespaceId)>`**
   stays in-memory. In-flight multipart uploads are dropped on
   restart, consistent with current S3 semantics: an S3 client
