@@ -195,6 +195,18 @@ pub trait IntentStore: Send + Sync {
     /// Backing-store I/O or codec failure (durable impls only).
     fn next_pending_seq(&self) -> Result<Option<PerspectiveSeq>, IntentError>;
 
+    /// Highest pending perspective seq, `None` if nothing is pending. The
+    /// I-V3 read barrier snapshots it, then waits until
+    /// [`Self::next_pending_seq`] has moved past it: every intent pending
+    /// when the read began has then left the store, which happens only
+    /// once it is incorporated (self-prune removes applied seqs).
+    ///
+    /// # Errors
+    /// Backing-store I/O or codec failure (durable impls only).
+    fn last_pending_seq(&self) -> Result<Option<PerspectiveSeq>, IntentError> {
+        Ok(self.pending()?.last().map(|i| i.perspective_seq))
+    }
+
     /// Drop intents up to and including `up_to` once incorporated into the
     /// Raft log. Pruning is an optimization derivable from the log, never a
     /// correctness dependency (ADR-047 §F-2 — recovery re-derives from the
@@ -1464,6 +1476,16 @@ impl IntentStore for FjallIntentStore {
             .lock()
             .lock_or_die("intent_store.fjall.pending_index");
         Ok(idx.by_seq.keys().next().copied())
+    }
+
+    fn last_pending_seq(&self) -> Result<Option<PerspectiveSeq>, IntentError> {
+        // Pure memory read — the highest key.
+        let idx = self
+            .core
+            .pending_index
+            .lock()
+            .lock_or_die("intent_store.fjall.pending_index");
+        Ok(idx.by_seq.keys().next_back().copied())
     }
 
     fn prune(&self, up_to: PerspectiveSeq) -> Result<(), IntentError> {

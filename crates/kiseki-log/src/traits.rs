@@ -260,6 +260,21 @@ pub trait LogOps: Send + Sync {
     /// Get shard health and metadata.
     async fn shard_health(&self, shard_id: ShardId) -> Result<ShardInfo, LogError>;
 
+    /// I-V3: the position a store must have applied before it answers a
+    /// POSIX read on `shard_id`: the shard tip once every write acked
+    /// before the call is in the log. The Raft store asks the shard
+    /// leader (drain its pending intents, confirm by `ReadIndex`).
+    ///
+    /// Default `0`, a floor every store meets: a store with no Raft group
+    /// serves one node, runs no hydrator, and its gateway reads the
+    /// composition store the write path itself updated before the ack.
+    ///
+    /// # Errors
+    /// Shard lookup failure, or no leader able to give a barrier.
+    async fn read_barrier(&self, _shard_id: ShardId) -> Result<SequenceNumber, LogError> {
+        Ok(SequenceNumber(0))
+    }
+
     /// The lowest sequence number still visible to readers of this
     /// shard's delta log, after any truncate/compact GC. Returns
     /// `SequenceNumber(0)` for a shard that has either never accepted

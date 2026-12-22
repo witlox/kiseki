@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -1893,7 +1893,7 @@
+         .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+         + 1;
+     let start = std::time::Instant::now();
+-    while recovery.done.load(std::sync::atomic::Ordering::Acquire) < round {
++    while false && recovery.done.load(std::sync::atomic::Ordering::Acquire) < round { // MUTANT: no recovery round
+         if !store.is_leader() {
+             return Err(LogError::LeaderUnavailable(shard_id));
+         }

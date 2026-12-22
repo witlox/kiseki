@@ -2348,6 +2348,8 @@ fn normalize_op(tag: &str) -> &'static str {
         "intent_put" => crate::transport_metrics::op::INTENT_PUT,
         "intent_gather_pending" => crate::transport_metrics::op::INTENT_GATHER_PENDING,
         "consumer_positions" => crate::transport_metrics::op::CONSUMER_POSITIONS,
+        "shard_base_page" => crate::transport_metrics::op::SHARD_BASE_PAGE,
+        "read_barrier" => crate::transport_metrics::op::READ_BARRIER,
         _ => crate::transport_metrics::op::UNKNOWN,
     }
 }

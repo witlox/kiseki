@@ -346,14 +346,6 @@ pub struct InMemoryGateway {
     pub bytes_written: AtomicU64,
     /// Cumulative bytes read through the gateway.
     pub bytes_read: AtomicU64,
-    /// Last-written sequence per session for `ReadYourWrites` enforcement.
-    /// Maps (tenant, namespace) → highest committed sequence number.
-    last_written_seq: std::sync::Mutex<
-        std::collections::HashMap<
-            (kiseki_common::ids::OrgId, kiseki_common::ids::NamespaceId),
-            kiseki_common::ids::SequenceNumber,
-        >,
-    >,
     /// Inline data threshold (ADR-030). Files with encrypted payload
     /// at or below this size are stored inline in the delta payload
     /// instead of as chunk extents. 0 = disable inline.
@@ -797,7 +789,6 @@ impl InMemoryGateway {
             requests_total: AtomicU64::new(0),
             bytes_written: AtomicU64::new(0),
             bytes_read: AtomicU64::new(0),
-            last_written_seq: std::sync::Mutex::new(std::collections::HashMap::new()),
             inline_threshold: 0, // disabled by default; set via with_inline_threshold
             slab_store: std::sync::RwLock::new(None),
             slab_backlog: std::sync::RwLock::new(None),
@@ -1126,11 +1117,6 @@ impl InMemoryGateway {
     pub async fn crash(&self) {
         // Clear composition namespace cache (ephemeral).
         self.compositions.clear_namespaces();
-        // Clear session tracking.
-        self.last_written_seq
-            .lock()
-            .lock_or_die("mem_gateway.unknown")
-            .clear();
         // Reset counters.
         self.requests_total.store(0, Ordering::Relaxed);
         self.bytes_written.store(0, Ordering::Relaxed);
@@ -1943,8 +1929,118 @@ impl InMemoryGateway {
     }
 }
 
+/// The gateway read retry budget, `KISEKI_GATEWAY_READ_RETRY_BUDGET_MS`
+/// (default 1000). Parsed once: `std::env::var` takes a process-global
+/// lock, and reading it per call was 9.78% of CPU at 64 KiB GET.
+fn gateway_read_retry_budget() -> std::time::Duration {
+    static BUDGET: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let ms = std::env::var("KISEKI_GATEWAY_READ_RETRY_BUDGET_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(1000);
+        std::time::Duration::from_millis(ms)
+    })
+}
+
+/// I-V3: first poll interval while a POSIX read waits for its floor. It
+/// doubles per retry up to [`POSIX_FLOOR_POLL_MAX`], so a refusing or
+/// slow leader is not asked for a barrier every 5 ms.
+const POSIX_FLOOR_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// I-V3: the longest pause between floor polls.
+const POSIX_FLOOR_POLL_MAX: std::time::Duration = std::time::Duration::from_millis(100);
+
+impl InMemoryGateway {
+    /// The shards a namespace's reads can touch: every shard of its
+    /// shard map (ADR-033), else its single shard.
+    fn namespace_read_shards(
+        &self,
+        ns: &kiseki_composition::namespace::Namespace,
+    ) -> Vec<kiseki_common::ids::ShardId> {
+        if let Some(ref shard_map) = *self.shard_map.read().lock_or_die("mem_gateway.shard_map") {
+            if let Ok(map) = shard_map.get(&ns.id.0.to_string(), ns.tenant_id) {
+                let shards: Vec<_> = map.shards.iter().map(|r| r.shard_id).collect();
+                if !shards.is_empty() {
+                    return shards;
+                }
+            }
+        }
+        vec![ns.shard_id]
+    }
+
+    /// I-V3, the POSIX read floor. For every shard of the namespace: take
+    /// the shard leader's read barrier (the tip once every write acked
+    /// before now is incorporated, confirmed by `ReadIndex`), then wait
+    /// until this node's hydrator has applied up to it. The decision is
+    /// the verified `posix_read_floor_met`. A floor not reached within the
+    /// read retry budget answers `ServiceUnavailable`, never a stale read.
+    ///
+    /// No log (in-memory gateway) or an unknown namespace: no floor; the
+    /// lookup that follows answers for the namespace.
+    async fn await_posix_read_floor(
+        &self,
+        namespace_id: kiseki_common::ids::NamespaceId,
+    ) -> Result<(), GatewayError> {
+        let Some(log) = self.compositions.log() else {
+            return Ok(());
+        };
+        let Some(ns) = self.compositions.namespace(namespace_id) else {
+            return Ok(());
+        };
+        let deadline = std::time::Instant::now() + gateway_read_retry_budget();
+        let mut pause = POSIX_FLOOR_POLL;
+        for shard_id in self.namespace_read_shards(&ns) {
+            let required = loop {
+                // The leader's drain may wait longer than this read's
+                // budget; never past the deadline.
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let outcome = tokio::time::timeout(remaining, log.read_barrier(shard_id)).await;
+                match outcome {
+                    Ok(Ok(seq)) => break seq,
+                    _ if std::time::Instant::now() >= deadline => {
+                        return Err(GatewayError::ServiceUnavailable(format!(
+                            "I-V3: no read barrier for shard {} within the read budget",
+                            shard_id.0
+                        )));
+                    }
+                    _ => {
+                        tokio::time::sleep(pause).await;
+                        pause = (pause * 2).min(POSIX_FLOOR_POLL_MAX);
+                    }
+                }
+            };
+            loop {
+                let applied = self
+                    .compositions
+                    .with_storage_locked(|s| s.last_applied_seq(shard_id))
+                    .map_or(0, |seq| seq.0);
+                if kiseki_view::view_pin_kernel::posix_read_floor_met(applied, required.0) {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(GatewayError::ServiceUnavailable(format!(
+                        "I-V3: shard {} applied {applied}, read barrier {}",
+                        shard_id.0, required.0
+                    )));
+                }
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(POSIX_FLOOR_POLL_MAX);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[async_trait::async_trait]
 impl GatewayOps for InMemoryGateway {
+    async fn posix_read_floor(
+        &self,
+        namespace_id: kiseki_common::ids::NamespaceId,
+    ) -> Result<(), GatewayError> {
+        self.await_posix_read_floor(namespace_id).await
+    }
+
     /// Run all registered fsync hooks. Each drives a real `fsync(2)`
     /// on its backing store (composition fjall, chunk-store block
     /// device). FUSE / NFS callers invoke this from their
@@ -1979,6 +2075,10 @@ impl GatewayOps for InMemoryGateway {
     // observability. Internal `tracing::debug!` calls remain.
     async fn read(&self, req: ReadRequest) -> Result<ReadResponse, GatewayError> {
         // (B9: dropped "entry" debug — phase histograms cover this.)
+        // I-V3: a POSIX read first waits for the shard leader's barrier.
+        if req.surface == crate::ops::ReadSurface::Posix {
+            self.await_posix_read_floor(req.namespace_id).await?;
+        }
         let composition_lookup_started = std::time::Instant::now();
         // Phase 16f / ADR-040 §D7: on a follower, the hydrator may not
         // have applied the create-delta yet for a composition the
@@ -2000,16 +2100,7 @@ impl GatewayOps for InMemoryGateway {
         // process-global RwLock under the hood (futex-contended on
         // Linux). Reading it on every gateway.read() was 9.78% of
         // CPU at 64 KiB GET on the perf flame.
-        #[allow(clippy::items_after_statements)]
-        static COMP_RETRY_BUDGET: std::sync::OnceLock<std::time::Duration> =
-            std::sync::OnceLock::new();
-        let comp_retry_budget = *COMP_RETRY_BUDGET.get_or_init(|| {
-            let ms = std::env::var("KISEKI_GATEWAY_READ_RETRY_BUDGET_MS")
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(1000);
-            std::time::Duration::from_millis(ms)
-        });
+        let comp_retry_budget = gateway_read_retry_budget();
         let deadline = std::time::Instant::now() + comp_retry_budget;
         // Loop, cloning the composition out before releasing the lock,
         // so the parking_lot guard is never held across the
@@ -2110,31 +2201,10 @@ impl GatewayOps for InMemoryGateway {
                         );
                         return Err(GatewayError::StaleView { lag_ms });
                     }
-                    // ReadYourWrites: ensure view has caught up to our last write.
-                    if matches!(
-                        view.descriptor.consistency,
-                        kiseki_view::ConsistencyModel::ReadYourWrites
-                    ) {
-                        let last_seq = self
-                            .last_written_seq
-                            .lock()
-                            .lock_or_die("mem_gateway.last_written_seq")
-                            .get(&(req.tenant_id, req.namespace_id))
-                            .copied();
-                        if let Some(seq) = last_seq {
-                            if view.watermark < seq {
-                                tracing::warn!(
-                                    view_id = %view_id.0,
-                                    view_watermark = ?view.watermark,
-                                    last_written_seq = ?seq,
-                                    "gateway read: view watermark behind last_written_seq (RYW)",
-                                );
-                                return Err(GatewayError::StaleView {
-                                    lag_ms: 0, // not time-based, sequence-based
-                                });
-                            }
-                        }
-                    }
+                    // ReadYourWrites is not checked here: the shipped POSIX
+                    // read-your-writes rule is I-V3's read floor
+                    // (`await_posix_read_floor`), measured on the store the
+                    // read is served from, not on a kiseki-view watermark.
                 }
             }
         }
@@ -4193,6 +4263,7 @@ mod halt_mode_tests {
             composition_id: CompositionId(uuid::Uuid::new_v4()),
             offset: 0,
             length: u64::MAX,
+            surface: crate::ops::ReadSurface::Object,
         };
 
         let started = std::time::Instant::now();
@@ -4232,6 +4303,7 @@ mod halt_mode_tests {
             composition_id: CompositionId(uuid::Uuid::new_v4()),
             offset: 0,
             length: u64::MAX,
+            surface: crate::ops::ReadSurface::Object,
         };
         let result = gw.read(req).await;
         std::env::remove_var("KISEKI_GATEWAY_READ_RETRY_BUDGET_MS");
@@ -4262,6 +4334,7 @@ mod halt_mode_tests {
             composition_id: CompositionId(uuid::Uuid::new_v4()),
             offset: 0,
             length: u64::MAX,
+            surface: crate::ops::ReadSurface::Object,
         };
         let started = std::time::Instant::now();
         let result = gw.read(req).await;
@@ -4307,6 +4380,7 @@ mod halt_mode_tests {
             composition_id: CompositionId(uuid::Uuid::new_v4()),
             offset: 0,
             length: u64::MAX,
+            surface: crate::ops::ReadSurface::Object,
         };
         let started = std::time::Instant::now();
         let _ = gw.read(req).await;
@@ -4347,6 +4421,7 @@ mod halt_mode_tests {
             composition_id: CompositionId(uuid::Uuid::new_v4()),
             offset: 0,
             length: u64::MAX,
+            surface: crate::ops::ReadSurface::Object,
         };
         let _ = gw.read(req).await;
         std::env::remove_var("KISEKI_GATEWAY_READ_RETRY_BUDGET_MS");
@@ -4484,6 +4559,7 @@ mod chunking_tests {
                 composition_id: resp.composition_id,
                 offset: 0,
                 length: data.len() as u64,
+                surface: crate::ops::ReadSurface::Object,
             })
             .await
             .unwrap();
@@ -4571,6 +4647,7 @@ mod chunking_tests {
                 composition_id: resp.composition_id,
                 offset: 0,
                 length: data.len() as u64,
+                surface: crate::ops::ReadSurface::Object,
             })
             .await
             .unwrap();
@@ -4614,6 +4691,7 @@ mod chunking_tests {
                 composition_id: resp.composition_id,
                 offset: 0,
                 length: original.len() as u64,
+                surface: crate::ops::ReadSurface::Object,
             })
             .await
             .unwrap();
@@ -4667,6 +4745,7 @@ mod chunking_tests {
                 composition_id: resp.composition_id,
                 offset: 1024 * 1024,
                 length: 1024 * 1024,
+                surface: crate::ops::ReadSurface::Object,
             })
             .await
             .unwrap();
@@ -4714,6 +4793,7 @@ mod chunking_tests {
                 composition_id: resp.composition_id,
                 offset: u64::try_from(chunk - 1024 * 1024).unwrap(),
                 length: 2 * 1024 * 1024,
+                surface: crate::ops::ReadSurface::Object,
             })
             .await
             .unwrap();
@@ -4763,6 +4843,7 @@ mod chunking_tests {
                 composition_id: resp.composition_id,
                 offset: u64::try_from(chunk + 4 * 1024 * 1024).unwrap(),
                 length: 1024 * 1024,
+                surface: crate::ops::ReadSurface::Object,
             })
             .await
             .unwrap();
@@ -4802,6 +4883,7 @@ mod chunking_tests {
                 composition_id: resp.composition_id,
                 offset: data.len() as u64,
                 length: 4096,
+                surface: crate::ops::ReadSurface::Object,
             })
             .await
             .unwrap();
@@ -4841,6 +4923,7 @@ mod chunking_tests {
                 composition_id: resp.composition_id,
                 offset: 0,
                 length: 0,
+                surface: crate::ops::ReadSurface::Object,
             })
             .await
             .unwrap();
@@ -4879,7 +4962,8 @@ mod chunking_tests {
                 namespace_id: namespace,
                 composition_id: resp.composition_id,
                 offset: 50 * 1024,
-                length: 1024 * 1024, // way more than the remaining 50 KiB
+                length: 1024 * 1024, // way more than the remaining 50 KiB,
+                surface: crate::ops::ReadSurface::Object,
             })
             .await
             .unwrap();
@@ -4932,6 +5016,7 @@ mod chunking_tests {
                 composition_id: comp_id,
                 offset: 0,
                 length: comp.size,
+                surface: crate::ops::ReadSurface::Object,
             })
             .await
             .expect("read");
@@ -4949,6 +5034,7 @@ mod chunking_tests {
                 composition_id: comp_id,
                 offset: 8,
                 length: 7,
+                surface: crate::ops::ReadSurface::Object,
             })
             .await
             .expect("range read");
@@ -4962,6 +5048,7 @@ mod chunking_tests {
                 composition_id: comp_id,
                 offset: 25,
                 length: 8,
+                surface: crate::ops::ReadSurface::Object,
             })
             .await
             .expect("tail read");
@@ -5069,6 +5156,7 @@ mod inline_ack_path_tests {
             composition_id: comp_id,
             offset: 0,
             length: len,
+            surface: crate::ops::ReadSurface::Object,
         })
         .await
         .expect("read must succeed")
@@ -5230,6 +5318,7 @@ mod phase_duration_tests {
                 composition_id: resp.composition_id,
                 offset: 0,
                 length: payload.len() as u64,
+                surface: crate::ops::ReadSurface::Object,
             })
             .await
             .expect("read must succeed");

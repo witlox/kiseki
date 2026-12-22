@@ -71,6 +71,7 @@ async fn nfs_write_read_roundtrip() {
             composition_id: write_resp.composition_id,
             offset: 0,
             count: 4096,
+            surface: kiseki_gateway::ops::ReadSurface::Posix,
         })
         .await
         .unwrap();
@@ -177,6 +178,7 @@ async fn concurrent_nfs_mixed_read_write() {
                         composition_id: comp_id,
                         offset: 0,
                         count: 2048,
+                        surface: kiseki_gateway::ops::ReadSurface::Posix,
                     }))
                     .unwrap();
                 assert_eq!(resp.data.len(), 2048);

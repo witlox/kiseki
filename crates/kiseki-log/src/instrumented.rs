@@ -207,6 +207,10 @@ impl LogOps for InstrumentedLogOps {
         self.inner.gc_boundary(shard_id).await
     }
 
+    async fn read_barrier(&self, shard_id: ShardId) -> Result<SequenceNumber, LogError> {
+        self.inner.read_barrier(shard_id).await
+    }
+
     async fn transfer_shard_leader(&self, shard_id: ShardId, to: u64) -> Result<(), LogError> {
         self.inner.transfer_shard_leader(shard_id, to).await
     }

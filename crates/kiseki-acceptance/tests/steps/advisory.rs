@@ -766,6 +766,7 @@ async fn when_client_reads_writes(w: &mut KisekiWorld, _comp: String) {
             composition_id: write_resp.composition_id,
             offset: 0,
             length: u64::MAX,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
         .expect("data-path read must succeed despite advisory outage");

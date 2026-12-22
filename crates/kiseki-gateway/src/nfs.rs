@@ -22,6 +22,10 @@ pub struct NfsReadRequest {
     pub offset: u64,
     /// Byte count.
     pub count: u32,
+    /// `Posix` waits for the I-V3 read floor; `Object` means the caller
+    /// already met it (an `NFSv4` COMPOUND checks it once, before its first
+    /// reading or mutating op).
+    pub surface: crate::ops::ReadSurface,
 }
 
 /// NFS READ response.
@@ -77,6 +81,15 @@ impl<G: GatewayOps> NfsGateway<G> {
         Self { inner }
     }
 
+    /// I-V3: the POSIX read floor for `namespace_id` (see
+    /// [`GatewayOps::posix_read_floor`]).
+    ///
+    /// # Errors
+    /// `ServiceUnavailable` when the floor is not reached in time.
+    pub async fn posix_read_floor(&self, namespace_id: NamespaceId) -> Result<(), GatewayError> {
+        self.inner.posix_read_floor(namespace_id).await
+    }
+
     /// NFS READ — reads from a file handle at a given offset.
     pub async fn read(&self, req: NfsReadRequest) -> Result<NfsReadResponse, GatewayError> {
         let read_resp = self
@@ -87,6 +100,7 @@ impl<G: GatewayOps> NfsGateway<G> {
                 composition_id: req.composition_id,
                 offset: req.offset,
                 length: u64::from(req.count),
+                surface: req.surface,
             })
             .await?;
 

@@ -653,6 +653,7 @@ impl KisekiWorld {
                 composition_id,
                 offset: 0,
                 length: u64::MAX,
+                surface: kiseki_gateway::ops::ReadSurface::Object,
             })
             .await
             .map_err(|e| e.to_string())

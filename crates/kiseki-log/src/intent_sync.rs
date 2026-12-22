@@ -101,6 +101,20 @@ pub const CONSUMER_POSITIONS_TAG: &str = "consumer_positions";
 /// `ParseError`, which the caller treats as "this peer cannot serve".
 pub const SHARD_BASE_PAGE_TAG: &str = "shard_base_page";
 
+/// I-V3 aux tag: the POSIX read barrier. A follower serving a POSIX read
+/// asks the shard leader for the delta position its store must have
+/// applied before the read may be answered. Request `()`, response
+/// `postcard(u64)`; a leader that cannot give one (not leader, recovery
+/// not done, drain timed out, `ReadIndex` failed) answers `ParseError`.
+///
+/// Wire-compat coupling: `kiseki_raft::transport_metrics::op::READ_BARRIER`
+/// MUST equal this string verbatim.
+pub const READ_BARRIER_TAG: &str = "read_barrier";
+
+/// Serves one [`READ_BARRIER_TAG`] request on this node: the barrier
+/// position, or `None` when this node cannot give one.
+pub type ReadBarrierFn = Arc<dyn Fn() -> BoxFuture<'static, Option<u64>> + Send + Sync>;
+
 /// Serves one [`SHARD_BASE_PAGE_TAG`] request for a shard: request bytes
 /// in, response bytes out (`None` = cannot serve).
 pub type ShardBaseSourceFn =
@@ -337,10 +351,20 @@ pub fn build_shard_aux_dispatcher(
     positions: ConsumerPositionsFn,
     shard_id: ShardId,
     base_source: SharedShardBaseSource,
+    barrier: ReadBarrierFn,
 ) -> ShardDispatch {
     let intents = build_intent_dispatcher(store);
     Arc::new(
         move |tag: &str, payload: &[u8]| -> BoxFuture<'_, DispatchOutcome> {
+            if tag == READ_BARRIER_TAG {
+                let barrier = Arc::clone(&barrier);
+                return Box::pin(async move {
+                    match barrier().await {
+                        Some(tip) => encode_ok(&tip),
+                        None => DispatchOutcome::ParseError,
+                    }
+                });
+            }
             if tag == CONSUMER_POSITIONS_TAG {
                 let positions = Arc::clone(&positions);
                 return Box::pin(async move { encode_ok(&positions()) });
@@ -402,6 +426,20 @@ pub async fn fetch_consumer_positions(
     tls_config: Option<&Arc<rustls::ClientConfig>>,
 ) -> std::io::Result<Vec<(String, u64)>> {
     rpc_call_aux(addr, shard_id, CONSUMER_POSITIONS_TAG, tls_config, &()).await
+}
+
+/// Client half of [`READ_BARRIER_TAG`] (I-V3): ask the shard leader at
+/// `addr` for the position a POSIX read must wait for.
+///
+/// # Errors
+/// Transport/connect failure, a non-`Ok` wire status (the leader could
+/// not give a barrier), or a decode fault.
+pub async fn fetch_read_barrier(
+    addr: &str,
+    shard_id: ShardId,
+    tls_config: Option<&Arc<rustls::ClientConfig>>,
+) -> std::io::Result<u64> {
+    rpc_call_aux(addr, shard_id, READ_BARRIER_TAG, tls_config, &()).await
 }
 
 /// Postcard-encode an `Ok` response body, degrading an encode fault to
@@ -613,6 +651,11 @@ mod tests {
             kiseki_raft::transport_metrics::op::SHARD_BASE_PAGE,
             "shard_base_page tag drift — metric label out of sync"
         );
+        assert_eq!(
+            READ_BARRIER_TAG,
+            kiseki_raft::transport_metrics::op::READ_BARRIER,
+            "read_barrier tag drift — metric label out of sync"
+        );
     }
 
     /// A non-trivial append: real `chunk_refs`, payload, operation, and a
@@ -820,8 +863,13 @@ mod tests {
         let store: Arc<dyn IntentStore> = Arc::new(InMemIntentStore::new());
         let shard = ShardId(uuid::Uuid::from_u128(7));
         let base: SharedShardBaseSource = Arc::new(std::sync::OnceLock::new());
-        let dispatch =
-            build_shard_aux_dispatcher(store, Arc::new(Vec::new), shard, Arc::clone(&base));
+        let dispatch = build_shard_aux_dispatcher(
+            store,
+            Arc::new(Vec::new),
+            shard,
+            Arc::clone(&base),
+            Arc::new(|| Box::pin(async { None })),
+        );
         let req = postcard::to_stdvec(&serde_bytes::ByteBuf::from(vec![1u8, 2, 3])).unwrap();
         assert!(matches!(
             dispatch(SHARD_BASE_PAGE_TAG, &req).await,
@@ -859,6 +907,7 @@ mod tests {
             Arc::new(move || source.lock().unwrap().clone()),
             ShardId(uuid::Uuid::from_u128(1)),
             Arc::new(std::sync::OnceLock::new()),
+            Arc::new(|| Box::pin(async { Some(42) })),
         );
 
         // Round-trip: request body is `()` (empty postcard), response
@@ -880,6 +929,14 @@ mod tests {
         };
         let decoded: Vec<(String, u64)> = postcard::from_bytes(&bytes).unwrap();
         assert_eq!(decoded, vec![("hydrator".to_owned(), 99)]);
+
+        // The I-V3 barrier arm answers the barrier closure's position.
+        let DispatchOutcome::Ok(bytes) =
+            dispatch(READ_BARRIER_TAG, &postcard::to_stdvec(&()).unwrap()).await
+        else {
+            panic!("expected Ok from the read-barrier arm");
+        };
+        assert_eq!(postcard::from_bytes::<u64>(&bytes).unwrap(), 42);
 
         // The intent arms still work through the composed dispatcher...
         let intent = rich_intent(seq(1, 0, 1), None);

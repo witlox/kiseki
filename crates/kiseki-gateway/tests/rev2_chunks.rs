@@ -126,6 +126,7 @@ async fn get(
         composition_id: comp,
         offset: 0,
         length: u64::MAX,
+        surface: kiseki_gateway::ops::ReadSurface::Object,
     })
     .await
     .map(|r| r.data)

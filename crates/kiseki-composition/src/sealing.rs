@@ -221,6 +221,10 @@ impl LogOps for SealedLog {
         self.inner.gc_boundary(shard_id).await
     }
 
+    async fn read_barrier(&self, shard_id: ShardId) -> Result<SequenceNumber, LogError> {
+        self.inner.read_barrier(shard_id).await
+    }
+
     async fn set_maintenance(&self, shard_id: ShardId, enabled: bool) -> Result<(), LogError> {
         self.inner.set_maintenance(shard_id, enabled).await
     }

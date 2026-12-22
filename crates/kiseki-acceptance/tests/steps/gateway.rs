@@ -307,6 +307,7 @@ async fn then_decrypts_tenant_system(w: &mut KisekiWorld) {
             composition_id: comp_id,
             offset: 0,
             length: u64::MAX,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
         .expect("S3 read");
@@ -416,6 +417,7 @@ async fn then_visible_after_consume(w: &mut KisekiWorld) {
             composition_id: comp_id,
             offset: 0,
             length: u64::MAX,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
         .expect("object should be visible");
