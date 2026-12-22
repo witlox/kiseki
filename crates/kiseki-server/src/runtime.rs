@@ -922,6 +922,23 @@ impl crate::cluster_control::NamespaceRegistrar for GatewayNamespaceRegistrar {
     }
 }
 
+/// I-CS2: the gateway's view of the control plane's confirmed read.
+struct ControlReadIndexAdapter(Arc<crate::cluster_control::OpenRaftControlStore>);
+
+#[async_trait::async_trait]
+impl kiseki_gateway::mem_gateway::ControlReadIndex for ControlReadIndexAdapter {
+    async fn read_index(&self) -> Result<u64, String> {
+        self.0
+            .confirmed_read_index()
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    fn applied_index(&self) -> u64 {
+        self.0.applied_index()
+    }
+}
+
 /// Recursive directory size in bytes. Tolerates I/O errors (returns
 /// the partial sum). Used by the periodic composition-store gauge —
 /// fjall is a keyspace directory rather than a single file.
@@ -3266,6 +3283,11 @@ pub async fn run_main(
     if let Some(sm) = shard_map_store_for_gateway.as_ref() {
         gw.set_shard_map(Arc::clone(sm));
         tracing::info!("gateway shard_map: wired (ADR-033 §5 routing engaged)",);
+    }
+    // I-CS2: object reads confirm the namespace registry and shard map
+    // against the control-plane leader within their staleness bound.
+    if let Some(ctrl) = cluster_control_store.as_ref() {
+        gw.set_control_read_index(Arc::new(ControlReadIndexAdapter(Arc::clone(ctrl))));
     }
 
     // ADR-033 §1: wire the first-touch provisioner so any namespace

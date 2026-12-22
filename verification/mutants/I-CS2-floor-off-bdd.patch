@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2099,7 +2099,7 @@
-         // answer instant. The kernel is monotone in `now`.
-         let answer_margin_ms =
-             u64::try_from(budget.as_millis().saturating_mul(2)).unwrap_or(u64::MAX);
+@@ -2156,7 +2156,7 @@
+             }
+         };
+         let bound = bound_of(Some(&ns));
 -        for shard_id in self.namespace_read_shards(&ns) {
-+        for shard_id in self.namespace_read_shards(&ns).into_iter().take(0) { // MUTANT: object floor off
-             let confirm = self.read_confirm_of(shard_id);
-             let fresh = |c: &ShardReadConfirm| {
-                 kiseki_view::view_pin_kernel::is_within_staleness_bound(
++        for shard_id in self.namespace_read_shards(&ns).into_iter().take(0) { // MUTANT: shard floors off
+             self.confirm_shard(log.as_ref(), shard_id, bound, margin, deadline)
+                 .await?;
+         }

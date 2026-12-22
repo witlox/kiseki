@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2018,6 +2018,8 @@
+         ns: &kiseki_composition::namespace::Namespace,
+     ) -> Vec<kiseki_common::ids::ShardId> {
+         let mut shards = vec![ns.shard_id];
++        let mapped = self.shard_map.read().lock_or_die("mem_gateway.shard_map").as_ref().and_then(|m| m.get(&ns.id.0.to_string(), ns.tenant_id).ok()).is_some_and(|m| !m.shards.is_empty());
++        if mapped { shards.clear(); } // MUTANT: own shard dropped once a map exists
+         if let Some(ref shard_map) = *self.shard_map.read().lock_or_die("mem_gateway.shard_map") {
+             if let Ok(map) = shard_map.get(&ns.id.0.to_string(), ns.tenant_id) {
+                 for r in &map.shards {

@@ -14263,8 +14263,8 @@ Push run 50952809465 on `99c12375` failed 16 of 418 scenarios.
   (`multi-node-raft.feature:273`) and the 7-node drain cluster missing
   its 60 s health deadline under load. Both pass when re-run alone.
 
-**I-CS2 → ENFORCED attempt (parked, branch `parity/i-cs2-enforced`,
-unpushed).** It closes review #1: the read now confirms the control plane
+**I-CS2 → ENFORCED attempt (first parked on branch
+`parity/i-cs2-enforced`; the outcome is the next entry).** It closes review #1: the read now confirms the control plane
 (a ReadIndex on the control group, then local apply), and for a
 namespace still unknown, the bootstrap shard, before answering absent.
 The unit test and two mutants are killed, and `make` passed. The
@@ -14281,3 +14281,33 @@ re-review (2026-12-22) kept ENFORCED withheld on:
   `storage_admin.rs` refuses splits of namespace-mapped shards.
 - **Gate gap:** `run-mutant.sh` runs only `<ID>.patch`, so the variant
   patches are evidence by hand, not gated.
+
+**I-CS2 → ENFORCED (2026-12-22).** The parked attempt's findings were
+settled as follows:
+- **N1 fixed.** `namespace_read_shards` now always includes the
+  namespace's own shard. Test
+  `an_object_read_confirms_the_namespace_shard_as_well_as_the_mapped_ones`
+  went red first, and mutant `I-CS2-own-shard-unconfirmed` is killed.
+- **N2 refuted, by a run.** Under D28g stage 1 the shard leader makes
+  every non-voter a learner about every 500 ms
+  (`raft_shard_store.rs:2326`). A learner receives AppendEntries, learns
+  the leader and hydrates. "Distributed multi-shard S3 writes forward to
+  the shard leader (GH #111)" reads 60 objects from node-2 across a
+  6-shard, 6-node namespace, where node-2 is a learner for about half the
+  shards, and it passed with the floor in place. What remains is a window
+  of up to ~500 ms after a namespace is created, during which such a read
+  answers 503. That is liveness, recorded on the row.
+- **Re-check gap closed.** Test
+  `a_namespace_learned_during_the_bootstrap_confirm_meets_its_own_floor`
+  covers it, and mutant `I-CS2-recheck-skipped` is killed.
+- **#4 (split lag)** stays a residual on the row. It is inert while
+  splits of namespace-mapped shards are refused; whoever allows them must
+  update the gateway map first.
+- **Full suite (local, rebased on #514):** 413 of 418. All five failures
+  pass when re-run alone: two drain scenarios, the GH #255 restart
+  catch-up, and two single-node servers whose S3 port missed its 30 s
+  start. The run before the floor's control step had two such load
+  failures. Tier 2 on `main` after merge is the arbiter.
+- **Verdict:** the binding gate passes. The confirmations are the
+  bridge's `hserve` premise, and no known violation remains, so I-CS2 is
+  ENFORCED. The gate now reads 13 ENFORCED / 18 WIRED / 14 UNBUILT.

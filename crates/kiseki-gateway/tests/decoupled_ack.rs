@@ -62,6 +62,11 @@ struct DecoupledSpyLog {
     /// I-CS2: the tip `read_index` reports, and how often it was asked.
     index: AtomicU64,
     index_calls: AtomicUsize,
+    /// I-CS2: per-shard overrides of `index`.
+    index_of: Mutex<std::collections::HashMap<ShardId, u64>>,
+    /// I-CS2: run once, on the next `read_index` (a delta applied while
+    /// the read confirms a shard).
+    on_index: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl DecoupledSpyLog {
@@ -78,8 +83,15 @@ impl LogOps for DecoupledSpyLog {
         Ok(SequenceNumber(self.barrier.load(Ordering::SeqCst)))
     }
 
-    async fn read_index(&self, _shard_id: ShardId) -> Result<SequenceNumber, LogError> {
+    async fn read_index(&self, shard_id: ShardId) -> Result<SequenceNumber, LogError> {
         self.index_calls.fetch_add(1, Ordering::SeqCst);
+        let hook = self.on_index.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        if let Some(i) = self.index_of.lock().unwrap().get(&shard_id) {
+            return Ok(SequenceNumber(*i));
+        }
         Ok(SequenceNumber(self.index.load(Ordering::SeqCst)))
     }
 
@@ -396,6 +408,132 @@ async fn an_object_read_refreshes_once_its_confirmation_is_older_than_the_bound(
         Err(GatewayError::ServiceUnavailable(_)) => {}
         other => panic!("a store behind the confirmed tip must not serve, got {other:?}"),
     }
+}
+
+/// I-CS2 (re-review N1): a write falls back to the namespace's own shard
+/// when the shard map has no entry for it, so a read must confirm that
+/// shard too, not only the mapped ones. Here the map names another shard;
+/// the namespace's own shard is behind its tip, and the read must not be
+/// answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_object_read_confirms_the_namespace_shard_as_well_as_the_mapped_ones() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let mapped = ShardId(uuid::Uuid::from_u128(0x5eed));
+    let map = Arc::new(kiseki_control::shard_topology::NamespaceShardMapStore::new());
+    map.register_namespace_with_shards(
+        &test_namespace().0.to_string(),
+        test_tenant(),
+        vec![kiseki_control::shard_topology::ShardRange {
+            shard_id: mapped,
+            range_start: [0; 32],
+            range_end: [0xff; 32],
+            leader_node: NodeId(1),
+            members: vec![NodeId(1)],
+        }],
+    )
+    .expect("register");
+    gw.set_shard_map(map);
+    log.index_of.lock().unwrap().insert(mapped, 0);
+    log.index_of.lock().unwrap().insert(test_shard(), 4);
+
+    match gw
+        .lookup_object_by_name(test_tenant(), test_namespace(), "k")
+        .await
+    {
+        Err(GatewayError::ServiceUnavailable(_)) => {}
+        other => panic!("an unconfirmed namespace shard must not answer, got {other:?}"),
+    }
+    log.index_of.lock().unwrap().insert(test_shard(), 0);
+    let found = gw
+        .lookup_object_by_name(test_tenant(), test_namespace(), "k")
+        .await
+        .expect("confirmed on both shards");
+    assert_eq!(found, None);
+}
+
+/// I-CS2: a namespace the bootstrap shard's confirmation brings in (its
+/// first-touch `NamespaceCreate`) is read through its own shards' floor,
+/// not reported absent and not answered unconfirmed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_namespace_learned_during_the_bootstrap_confirm_meets_its_own_floor() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let late = NamespaceId(uuid::Uuid::from_u128(0x1a7e));
+    let own = ShardId(uuid::Uuid::from_u128(0xbeef));
+    let comps = gw.compositions_handle();
+    *log.on_index.lock().unwrap() = Some(Box::new(move || {
+        comps.add_namespace(Namespace {
+            id: late,
+            tenant_id: test_tenant(),
+            shard_id: own,
+            read_only: false,
+            versioning_enabled: false,
+            compliance_tags: Vec::new(),
+            tier_policy: Vec::new(),
+            size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
+            read_staleness_pref_ms: None,
+        });
+    }));
+    log.index_of.lock().unwrap().insert(own, 4);
+
+    match gw.lookup_object_by_name(test_tenant(), late, "k").await {
+        Err(GatewayError::ServiceUnavailable(_)) => {}
+        other => panic!("a namespace behind on its own shard must not answer, got {other:?}"),
+    }
+}
+
+/// A control plane whose confirmed index and applied index the test sets.
+#[derive(Default)]
+struct SpyControl {
+    index: AtomicU64,
+    applied: AtomicU64,
+}
+
+#[async_trait::async_trait]
+impl kiseki_gateway::mem_gateway::ControlReadIndex for SpyControl {
+    async fn read_index(&self) -> Result<u64, String> {
+        Ok(self.index.load(Ordering::SeqCst))
+    }
+    fn applied_index(&self) -> u64 {
+        self.applied.load(Ordering::SeqCst)
+    }
+}
+
+/// I-CS2 (adversary review #1): "not found" is an answer too. A namespace
+/// this node does not know is reported absent only once the control plane
+/// (namespace registry, shard map) and the bootstrap shard (first-touch
+/// `NamespaceCreate` deltas) are confirmed within the bound.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_namespace_is_absent_only_once_confirmed() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let control = Arc::new(SpyControl::default());
+    gw.set_control_read_index(Arc::clone(&control) as _);
+    let unknown = kiseki_common::ids::NamespaceId(uuid::Uuid::from_u128(0xdead));
+
+    // The control-plane leader has committed past what this node applied.
+    control.index.store(3, Ordering::SeqCst);
+    match gw.lookup_object_by_name(test_tenant(), unknown, "k").await {
+        Err(GatewayError::ServiceUnavailable(_)) => {}
+        other => panic!("an unconfirmed registry must not report absence, got {other:?}"),
+    }
+
+    // Control plane confirmed, but the bootstrap shard is behind its tip.
+    control.applied.store(3, Ordering::SeqCst);
+    log.index.store(5, Ordering::SeqCst);
+    match gw.lookup_object_by_name(test_tenant(), unknown, "k").await {
+        Err(GatewayError::ServiceUnavailable(_)) => {}
+        other => panic!("an unconfirmed bootstrap shard must not report absence, got {other:?}"),
+    }
+
+    // Both confirmed: the absence is backed.
+    log.index.store(0, Ordering::SeqCst);
+    let found = gw
+        .lookup_object_by_name(test_tenant(), unknown, "k")
+        .await
+        .expect("a confirmed absence is answered");
+    assert_eq!(found, None);
 }
 
 /// S3 with quorum Err: the gateway surfaces the failure to the client.
