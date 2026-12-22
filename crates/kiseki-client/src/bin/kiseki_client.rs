@@ -423,23 +423,17 @@ fn handle_mount(args: &[String]) {
         }
     }
 
-    // Networked HTTP path: --endpoint is http(s):// and `remote-http` is
-    // compiled in. Returns from the function on success.
-    #[cfg(all(feature = "fuse", feature = "remote-http"))]
-    {
-        use std::path::Path;
-        if !in_memory {
-            let endpoint = endpoint.clone().expect("validated above");
-            if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
-                println!(
-                    "Mounting at {mountpoint} via remote {endpoint} (cache_mode: {cache_mode})",
-                );
-                let gw = kiseki_client::remote_http::RemoteHttpGateway::new(endpoint);
-                let fuse = kiseki_client::fuse_fs::KisekiFuse::new(gw, tenant, namespace);
-                kiseki_client::fuse_daemon::mount(fuse, Path::new(&mountpoint), read_write)
-                    .expect("FUSE mount failed");
-                return;
-            }
+    // I-V3 (adversary F3): a FUSE mount over the S3 listener is refused,
+    // whatever features are compiled in. ADR-047 F-3: FUSE is never
+    // fast-acked, and an http(s):// endpoint is the S3 listener.
+    #[cfg(feature = "fuse")]
+    if !in_memory {
+        if let Some(why) = endpoint
+            .as_deref()
+            .and_then(kiseki_client::fuse_fs::fuse_endpoint_refusal)
+        {
+            eprintln!("Error: {why}");
+            std::process::exit(1);
         }
     }
 
@@ -459,20 +453,6 @@ fn handle_mount(args: &[String]) {
             }
         }
     }
-    #[cfg(all(feature = "fuse", not(feature = "remote-http")))]
-    if !in_memory {
-        if let Some(ep) = endpoint.as_deref() {
-            if ep.starts_with("http://") || ep.starts_with("https://") {
-                eprintln!(
-                    "Error: this binary was built without `remote-http` — \
-                     http:// endpoints cannot be served. Rebuild with \
-                     `--features remote-http` or use kiseki://.",
-                );
-                std::process::exit(1);
-            }
-        }
-    }
-
     #[cfg(feature = "fuse")]
     {
         use std::path::Path;
