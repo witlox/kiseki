@@ -2351,6 +2351,7 @@ fn normalize_op(tag: &str) -> &'static str {
         "shard_base_page" => crate::transport_metrics::op::SHARD_BASE_PAGE,
         "read_barrier" => crate::transport_metrics::op::READ_BARRIER,
         "read_index" => crate::transport_metrics::op::READ_INDEX,
+        "intent_seal_and_gather" => crate::transport_metrics::op::INTENT_SEAL_AND_GATHER,
         _ => crate::transport_metrics::op::UNKNOWN,
     }
 }

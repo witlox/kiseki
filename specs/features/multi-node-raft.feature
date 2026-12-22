@@ -794,6 +794,7 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And each object reads back identically from node-3
     And node-1's admin HTTP API reports node-2 Evicted
     And node-2's server process exits on its own
+    And node-2's intent stores were sealed before its removal
     And every chunk of the objects has all 6 fragments on nodes other than node-2
     And the audit log records node-2 going Active to Draining to Evicted (I-N6)
     And no lifecycle audit record names the claimed operator "ops" as its actor

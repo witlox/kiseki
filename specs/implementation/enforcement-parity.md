@@ -14459,3 +14459,145 @@ before merge, because it touches the durability (fast-ack) path.
 - The drain failure is still owed. `KISEKI_HARNESS_LOG_DIR` captured the
   node logs, but at the default level no log line names a chunk id, so the
   rerun needs `RUST_LOG=debug` for that scenario under full-suite load.
+
+**I-V3 F2: architect default, seal before voter removal (2026-12-22).**
+
+**What the code does today:**
+- `intent_put` (`intent_sync.rs::build_intent_dispatcher`) acks for any
+  node, including one that is draining or already removed.
+- The fan and the recovery gather both use the current voters.
+
+So an ack quorum that includes a voter later removed falls outside the
+`N − min_acks + 1` overlap argument once the configuration is stable.
+ADR-047 O2 requires gathering from old and new configurations only
+while the change is in flight; it is silent afterwards. This default
+extends O2 and does not contradict it.
+
+**The default:**
+1. **The seal.** An intent store can be **sealed**. The flag is durable,
+   in the store. A sealed store refuses `intent_put` (a non-ack) but
+   still serves gathers. The check and the store write are atomic with
+   respect to the seal.
+2. **Seal and gather.** A new aux tag, `intent_seal_and_gather`, seals
+   the store and then returns its pending set. A new tag name rather
+   than a payload change, for the same postcard reason as the FUSE verbs.
+   An older peer answers `UnknownTag`, which fails closed: the removal
+   is not made.
+3. **Before a removal.** Before `DrainStep::Remove(n)`, the shard leader
+   runs a round that:
+   - seals `n` and gathers its pending set;
+   - gathers the other voters to the usual threshold;
+   - restores the union, then drains it, as the read barrier does.
+
+   Only then does it call `remove_member`. If `n` cannot be sealed
+   (unreachable), the step fails and retries on the next tick.
+4. **Liveness cost.** Draining an unreachable node stalls until it is
+   reachable again. This is owed: an operator force-path needs an
+   analyst decision on what it may lose.
+
+**I-V3 F2: the seal is built (2026-12-22).**
+
+**What was built:**
+- `kiseki-log::intent_seal::SealableIntentStore` wraps every shard's
+  intent store, Fjall and in-memory alike.
+  - It refuses `submit_batch`, which both ack paths use, once sealed.
+  - The seal is durable through a marker, `<shard>/intents.sealed`.
+  - It is ordered after every in-flight ack by an async RwLock.
+  - Recovery restores (`put`/`put_batch`) are not refused.
+- New aux tag `intent_seal_and_gather`; a store that cannot be sealed
+  answers `ParseError`, through the trait's default
+  `seal_and_pending → NotSealable`.
+- `RaftShardStore::seal_and_remove_member`, for a voter:
+  1. seal it and gather its view;
+  2. park the view in the shard's `ReadRecovery::sealed_views`, which
+     every round adds through `add_sealed_views`;
+  3. run `leader_read_barrier`;
+  4. only then `remove_member`.
+
+  A learner is removed directly. The drain driver's `Remove` now calls it.
+
+**Evidence:**
+- Tests:
+  - `a_sealed_store_refuses_acks_and_stays_sealed_across_a_reopen`;
+  - `dispatcher_seal_and_gather_ends_the_replicas_acks`;
+  - `a_round_counts_a_sealed_voters_view_once`;
+  - drain BDD step "node-2's intent stores were sealed before its
+    removal" (passes).
+- Mutants killed:
+  - `I-V3-seal-unchecked`;
+  - `I-V3-seal-not-durable`;
+  - `I-V3-sealed-views-dropped`;
+  - `I-V3-unsealable-seals`;
+  - `I-V3-drain-unsealed` (BDD).
+- **Not reproduced:** the stranded-intent sequence itself (an intent acked
+  without the leader, then the removal). No in-process multi-node
+  `RaftShardStore` harness exists, so the end-to-end F2 falsifier is
+  owed.
+
+**Owed:**
+- An aborted drain leaves the node's stores sealed. That is safe, but it
+  costs that voter's acks until the stores are unsealed; unsealing on
+  abort needs a decision.
+- A drain of an unreachable voter stalls; see the default above.
+
+**F3 decision, by ADR-047 F-3 ("FUSE never fast-acked"; the earlier ADR
+wins):** a FUSE mount over `RemoteHttpGateway` is refused at startup,
+with an error naming the native transport. It is not scoped out of
+I-V3. This is the next item.
+
+**F2 seal: adversary review (2026-12-22).**
+
+Verdicts:
+- (a) ack paths: holds;
+- (b) seal ordering: holds;
+- (c) parked views: partial (F-A);
+- (d) leadership change: holds, conditionally;
+- (e) acks after the barrier: holds; the `need` arithmetic meets every
+  post-seal quorum;
+- (f) other membership changes: holds; `drain_driver` is the only
+  production removal;
+- (g) liveness: the recorded note understated it (F-B).
+
+Findings:
+- **F-A (High): fixed here.** A parked view could outlive its node's
+  removal: the entry was cleared only on the success path. That view
+  then counted toward the threshold.
+  - Example: V' = {a, b, c}, `min_acks` = 2, `need` = 2. The leader's view
+    plus a parked n meet `need` and miss an intent acked on {b, c}.
+  - `add_sealed_views` now counts a parked view only for a live voter.
+    The entry is dropped after any removal attempt that leaves the node
+    a non-voter. The test `a_round_counts_a_sealed_voters_view_once` gains
+    the removed-voter case.
+- **F-B (Medium): owed, with an architect default.**
+  - The coalescer refuses the whole batch when its local `submit_batch`
+    fails, so a sealed node's gateway refuses every write to that shard.
+    Between the seal and the removal, the remaining voters then run with
+    no fault tolerance.
+  - **Default:** a `Sealed` local refusal counts as zero local copies, and
+    the fan proceeds. A sealed store is a refusal, not a fault.
+- **F-C (Medium): owed.** There is no unseal. The marker survives
+  `retire_shard`, so a node re-added to a shard, or one whose drain was
+  aborted, opens sealed for good.
+  - **Default:** remove the marker when a shard is retired or recreated on
+    the node, and when a drain is aborted. That removal is only safe for a
+    node that is no longer a voter, or once a recovery round has
+    incorporated its view.
+- **F-D (Low): owed.** If `persist_marker` fails after `File::create`, the
+  store is not sealed in memory but opens sealed after a restart.
+- **F-E (Low): owed.** A leader built without the seal still removes
+  voters unsealed during a rolling upgrade.
+
+I-V3 stays WIRED. ENFORCED still needs:
+- F3 (FUSE over HTTP refused);
+- the end-to-end F2 falsifier, which needs an in-process multi-node
+  harness.
+
+**F2 seal: evidence after F-A (2026-12-22).**
+- Mutant `I-V3-parked-nonvoter-counted` is killed. A first draft of it was
+  "killed" only by a compile failure; it was rewritten so that it builds.
+- `I-V3-sealed-views-dropped` was regenerated for the new signature.
+- Full local Tier 2 before the F-A fix: 418 scenarios, 417 passed. The one
+  failure was the drain scenario's cluster start: node-5 was not ready
+  within 60 s under load, the known start flake. That scenario passes
+  alone with the seal.
+- `make` rc=0. Lemma gate unchanged: 13 / 18 / 14.

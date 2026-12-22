@@ -1030,12 +1030,23 @@ impl RaftShardStore {
                     // power-loss window. `KISEKI_INTENT_FLUSH_INTERVAL_MS=0`
                     // opts back into strict per-write fsync.
                     self.spawn_intent_flusher(&store);
-                    let store: Arc<dyn IntentStore> = store;
+                    // I-V3 (adversary F2): sealable before this voter's
+                    // removal; the seal marker sits beside the store.
+                    let marker = path.with_extension("sealed");
+                    let store: Arc<dyn IntentStore> = Arc::new(
+                        crate::intent_seal::SealableIntentStore::new(store, Some(marker)),
+                    );
                     (store, true)
                 }
                 // `data_dir = None` (in-memory test cluster) is volatile, so it is
                 // NOT durable for decoupled-ack purposes.
-                None => (Arc::new(InMemIntentStore::new()), false),
+                None => (
+                    Arc::new(crate::intent_seal::SealableIntentStore::new(
+                        Arc::new(InMemIntentStore::new()),
+                        None,
+                    )) as Arc<dyn IntentStore>,
+                    false,
+                ),
             };
         self.intent_stores
             .lock()
@@ -1402,6 +1413,78 @@ impl RaftShardStore {
     /// [`LogError`] when the shard is unknown or the change is refused.
     pub async fn remove_member(&self, shard_id: ShardId, node: u64) -> Result<(), LogError> {
         self.get_shard(shard_id)?.remove_member(node).await
+    }
+
+    /// I-V3 (adversary F2): remove `node` from `shard_id` (leader only),
+    /// first folding into the log every intent it may hold.
+    ///
+    /// The recovery gather's overlap argument covers only ack quorums inside
+    /// the current voters, so a voter cannot simply be removed.
+    ///
+    /// For a voter, in order:
+    /// 1. Seal its intent store with [`crate::intent_sync::seal_and_gather`]:
+    ///    it acks nothing from now on, and returns what it holds.
+    /// 2. Park that set in the shard's recovery state, so every later round
+    ///    counts it.
+    /// 3. Run the read barrier: a recovery round that started after the
+    ///    park, then a drain of everything pending.
+    /// 4. Only then remove the voter.
+    ///
+    /// A learner holds no counted intents and is removed directly, as is
+    /// any member of a shard without a durable intent store.
+    ///
+    /// # Errors
+    /// - [`LogError::LeaderUnavailable`] when this node does not lead.
+    /// - [`LogError::Unavailable`] when the voter cannot be sealed: it is
+    ///   unreachable, predates the tag, or its store cannot be sealed. The
+    ///   voter is then not removed.
+    /// - Any error from the barrier or the membership change.
+    pub async fn seal_and_remove_member(
+        &self,
+        shard_id: ShardId,
+        node: u64,
+    ) -> Result<(), LogError> {
+        let store = self.get_shard(shard_id)?;
+        if !store.is_leader() {
+            return Err(LogError::LeaderUnavailable(shard_id));
+        }
+        let recovery = read_recovery_of(&self.read_recovery, shard_id);
+        let Some(recovery) = recovery.filter(|_| store.voter_ids().contains(&node)) else {
+            return store.remove_member(node).await;
+        };
+        if node == self.node_id {
+            // The leader is never removed; the drain hands leadership off first.
+            return Err(LogError::Unavailable);
+        }
+        let addr = self.peers.get(&node).ok_or(LogError::Unavailable)?;
+        let view = crate::intent_sync::seal_and_gather(addr, shard_id, None)
+            .await
+            .map_err(|e| {
+                tracing::warn!(shard_id = %shard_id.0, node, error = %e, "drain: voter not sealed; not removed");
+                LogError::Unavailable
+            })?;
+        recovery
+            .sealed_views
+            .lock()
+            .lock_or_die("raft_shard_store.sealed_views")
+            .insert(NodeId(node), view);
+        let intents = self
+            .intent_store(shard_id)
+            .ok_or(LogError::ShardNotFound(shard_id))?;
+        leader_read_barrier(shard_id, &store, intents.as_ref(), Some(&recovery)).await?;
+        let removed = store.remove_member(node).await;
+        // Adversary F-A: the change can commit even when the call errs (a
+        // leadership loss mid-change), so drop the parked view whenever the
+        // node is no longer a voter. Rounds count a parked view only for a
+        // voter in any case.
+        if !store.voter_ids().contains(&node) {
+            recovery
+                .sealed_views
+                .lock()
+                .lock_or_die("raft_shard_store.sealed_views")
+                .remove(&NodeId(node));
+        }
+        removed
     }
 
     /// #342 (I-N2): hand `shard_id`'s leadership to `to`.
@@ -1988,6 +2071,31 @@ async fn read_index_tip(
 struct ReadRecovery {
     requested: std::sync::atomic::AtomicU64,
     done: std::sync::atomic::AtomicU64,
+    /// I-V3 (adversary F2): the pending sets of voters sealed ahead of
+    /// their removal, by node id. Every recovery round adds them to its
+    /// gather (a sealed voter's set only shrinks, by incorporation) until
+    /// the removal is made, so a failed round cannot lose one.
+    sealed_views: Mutex<HashMap<NodeId, Vec<WriteIntent>>>,
+}
+
+/// I-V3 (adversary F2): add to a recovery gather the view of every voter
+/// sealed for removal that the gather did not reach. A sealed store's
+/// pending set only shrinks, so the view it gave at its seal still covers
+/// it, and it counts toward the threshold as that voter's view.
+///
+/// Only a node that is still a voter counts (adversary F-A): a parked entry
+/// can outlive its node's removal, and a non-voter's view counted toward
+/// the threshold would let a round miss an intent acked on the voters.
+fn add_sealed_views(
+    peers: &mut Vec<(NodeId, Vec<WriteIntent>)>,
+    sealed: &HashMap<NodeId, Vec<WriteIntent>>,
+    voters: &[u64],
+) {
+    for (node, view) in sealed {
+        if voters.contains(&node.0) && !peers.iter().any(|(n, _)| n == node) {
+            peers.push((*node, view.clone()));
+        }
+    }
 }
 
 /// I-V3: the per-shard [`ReadRecovery`] map (durable shards only).
@@ -2201,7 +2309,17 @@ async fn run_supervisor_loop<S, G, A>(
                     .load(std::sync::atomic::Ordering::Acquire);
             if !recovered_this_term || barrier_waiting {
                 match gatherer.gather_pending().await {
-                    Ok(peers) => {
+                    Ok(mut peers) => {
+                        // I-V3 (adversary F2): a voter sealed for removal
+                        // counts with the view it gave at its seal.
+                        add_sealed_views(
+                            &mut peers,
+                            &read_recovery
+                                .sealed_views
+                                .lock()
+                                .lock_or_die("raft_shard_store.sealed_views"),
+                            &leadership_store.voter_ids(),
+                        );
                         // PART 8 §6 — recovery dedup. Drop any re-gathered
                         // intent whose seq is in the SM's recent set (already
                         // incorporated on this node) or whose source's
@@ -2947,6 +3065,35 @@ mod tests {
 
     fn fresh_map() -> SharedConsumerPositions {
         Arc::new(Mutex::new(HashMap::new()))
+    }
+
+    /// I-V3 (adversary F2): a recovery round counts a sealed voter's view
+    /// when the gather did not reach it, and never twice.
+    #[test]
+    fn a_round_counts_a_sealed_voters_view_once() {
+        let held = crate::intent::test_intent(7);
+        let mut sealed = HashMap::new();
+        sealed.insert(NodeId(3), vec![held.clone()]);
+
+        let mut peers = vec![(NodeId(2), Vec::new())];
+        add_sealed_views(&mut peers, &sealed, &[1, 2, 3]);
+        assert_eq!(peers.len(), 2, "the sealed voter's view was not counted");
+        assert!(peers
+            .iter()
+            .any(|(n, v)| *n == NodeId(3)
+                && v.iter().any(|i| i.perspective_seq == held.perspective_seq)));
+
+        let mut reached = vec![(NodeId(3), Vec::new())];
+        add_sealed_views(&mut reached, &sealed, &[1, 2, 3]);
+        assert_eq!(reached.len(), 1, "a reached voter was counted twice");
+
+        // Adversary F-A: once node 3 is no longer a voter (removed, though
+        // the parked entry outlived the removal), its view must not count
+        // toward the threshold, or two views could meet it while missing an
+        // intent acked on the two remaining peers.
+        let mut after = vec![(NodeId(2), Vec::new())];
+        add_sealed_views(&mut after, &sealed, &[1, 2, 4]);
+        assert_eq!(after.len(), 1, "a removed voter's parked view was counted");
     }
 
     /// I-V1: a node's floor is the slowest of its hydrator and its views,

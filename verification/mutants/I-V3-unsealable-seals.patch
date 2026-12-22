@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-log/src/intent.rs b/crates/kiseki-log/src/intent.rs
+--- a/crates/kiseki-log/src/intent.rs
++++ b/crates/kiseki-log/src/intent.rs
+@@ -200,7 +200,7 @@
+     /// # Errors
+     /// [`IntentError::NotSealable`] by default; backing-store faults.
+     fn seal_and_pending(&self) -> BoxFuture<'_, Result<Vec<WriteIntent>, IntentError>> {
+-        Box::pin(std::future::ready(Err(IntentError::NotSealable)))
++        Box::pin(std::future::ready(self.pending())) // MUTANT: unsealable store reports sealed
+     }
+ 
+     /// Pending (un-incorporated) intents, ascending by perspective seq — the

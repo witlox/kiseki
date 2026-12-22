@@ -111,6 +111,18 @@ pub const SHARD_BASE_PAGE_TAG: &str = "shard_base_page";
 /// MUST equal this string verbatim.
 pub const READ_BARRIER_TAG: &str = "read_barrier";
 
+/// I-V3 (adversary F2) aux tag: seal this replica's intent store against
+/// new acks, then return its pending set, as [`INTENT_GATHER_PENDING_TAG`]
+/// does. Sent by the shard leader before it removes this voter. Request
+/// `()`, response `postcard(Vec<WireIntent>)`; a store that cannot be
+/// sealed answers `ParseError`, and a peer that predates the tag answers
+/// `UnknownTag`, so the voter is not removed.
+///
+/// Wire-compat coupling:
+/// `kiseki_raft::transport_metrics::op::INTENT_SEAL_AND_GATHER` MUST equal
+/// this string verbatim.
+pub const INTENT_SEAL_AND_GATHER_TAG: &str = "intent_seal_and_gather";
+
 /// I-CS2 aux tag: an object read whose node's confirmation is older than
 /// its staleness bound asks the shard leader for a tip confirmed by
 /// openraft `ReadIndex`. Unlike [`READ_BARRIER_TAG`] it runs no recovery
@@ -235,6 +247,17 @@ pub fn build_intent_dispatcher(store: Arc<dyn IntentStore>) -> ShardDispatch {
             let payload = payload.to_vec();
             Box::pin(async move {
                 match tag.as_str() {
+                    INTENT_SEAL_AND_GATHER_TAG => match store.seal_and_pending().await {
+                        Ok(intents) => {
+                            let wire: Vec<WireIntent> =
+                                intents.iter().map(WireIntent::from).collect();
+                            encode_ok(&wire)
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, tag = %tag, "IntentSync seal_and_gather failed");
+                            DispatchOutcome::ParseError
+                        }
+                    },
                     INTENT_GATHER_PENDING_TAG => match store.pending() {
                         Ok(intents) => {
                             let wire: Vec<WireIntent> =
@@ -447,6 +470,24 @@ pub async fn fetch_consumer_positions(
     tls_config: Option<&Arc<rustls::ClientConfig>>,
 ) -> std::io::Result<Vec<(String, u64)>> {
     rpc_call_aux(addr, shard_id, CONSUMER_POSITIONS_TAG, tls_config, &()).await
+}
+
+/// Client half of [`INTENT_SEAL_AND_GATHER_TAG`] (I-V3, adversary F2):
+/// seal the intent store of the voter at `addr` and return its pending set.
+///
+/// # Errors
+/// Any transport fault, non-`Ok` status (a store that cannot be sealed, a
+/// peer that predates the tag) or decode fault: the voter is not removed.
+pub async fn seal_and_gather(
+    addr: &str,
+    shard_id: ShardId,
+    tls_config: Option<&Arc<rustls::ClientConfig>>,
+) -> Result<Vec<WriteIntent>, IntentError> {
+    let wire: Vec<WireIntent> =
+        rpc_call_aux(addr, shard_id, INTENT_SEAL_AND_GATHER_TAG, tls_config, &())
+            .await
+            .map_err(|e| IntentError::Fjall(format!("seal_and_gather {addr}: {e}")))?;
+    wire.into_iter().map(WireIntent::into_intent).collect()
 }
 
 /// Client half of [`READ_BARRIER_TAG`] (I-V3): ask the shard leader at
@@ -717,6 +758,11 @@ mod tests {
             kiseki_raft::transport_metrics::op::READ_INDEX,
             "read_index tag drift — metric label out of sync"
         );
+        assert_eq!(
+            INTENT_SEAL_AND_GATHER_TAG,
+            kiseki_raft::transport_metrics::op::INTENT_SEAL_AND_GATHER,
+            "intent_seal_and_gather tag drift — metric label out of sync"
+        );
     }
 
     /// A non-trivial append: real `chunk_refs`, payload, operation, and a
@@ -872,6 +918,48 @@ mod tests {
         assert_append_eq(&pending[1].append, &two.append);
         assert_eq!(pending[2].perspective_seq, three.perspective_seq);
         assert_append_eq(&pending[2].append, &three.append);
+    }
+
+    /// I-V3 (adversary F2): `intent_seal_and_gather` returns what the
+    /// replica holds, and after it `intent_put` acks nothing. A store that
+    /// cannot be sealed answers `ParseError`, so its voter is not removed.
+    #[tokio::test]
+    async fn dispatcher_seal_and_gather_ends_the_replicas_acks() {
+        let store: Arc<dyn IntentStore> = Arc::new(crate::intent_seal::SealableIntentStore::new(
+            Arc::new(InMemIntentStore::new()),
+            None,
+        ));
+        let dispatch = build_intent_dispatcher(Arc::clone(&store));
+        let put = |i: &WriteIntent| postcard::to_stdvec(&vec![WireIntent::from(i)]).unwrap();
+        let held = rich_intent(seq(9, 1, 2), Some([0xb1u8; 16]));
+        assert!(matches!(
+            dispatch(INTENT_PUT_TAG, &put(&held)).await,
+            DispatchOutcome::Ok(_)
+        ));
+
+        let DispatchOutcome::Ok(bytes) = dispatch(INTENT_SEAL_AND_GATHER_TAG, &[]).await else {
+            panic!("a sealable store must seal");
+        };
+        let view: Vec<WireIntent> = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(view.len(), 1, "the seal returns what the replica held");
+
+        let late = rich_intent(seq(9, 2, 2), Some([0xb2u8; 16]));
+        let acked = match dispatch(INTENT_PUT_TAG, &put(&late)).await {
+            DispatchOutcome::Ok(b) => postcard::from_bytes::<Vec<bool>>(&b)
+                .unwrap()
+                .into_iter()
+                .any(|a| a),
+            _ => false,
+        };
+        assert!(!acked, "a sealed replica acked an intent");
+        assert_eq!(store.pending_len().unwrap(), 1);
+
+        let plain: Arc<dyn IntentStore> = Arc::new(InMemIntentStore::new());
+        let plain_dispatch = build_intent_dispatcher(plain);
+        assert!(matches!(
+            plain_dispatch(INTENT_SEAL_AND_GATHER_TAG, &[]).await,
+            DispatchOutcome::ParseError
+        ));
     }
 
     /// A malformed `intent_put` payload degrades to `ParseError` (a non-ack)

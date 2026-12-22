@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -2091,7 +2091,7 @@
+     sealed: &HashMap<NodeId, Vec<WriteIntent>>,
+     voters: &[u64],
+ ) {
+-    for (node, view) in sealed {
++    for (node, view) in sealed.iter().take(0) { // MUTANT: sealed views dropped
+         if voters.contains(&node.0) && !peers.iter().any(|(n, _)| n == node) {
+             peers.push((*node, view.clone()));
+         }

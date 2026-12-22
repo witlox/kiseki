@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/drain_driver.rs b/crates/kiseki-server/src/drain_driver.rs
+--- a/crates/kiseki-server/src/drain_driver.rs
++++ b/crates/kiseki-server/src/drain_driver.rs
+@@ -120,7 +120,7 @@
+                     DrainStep::Promote(n) => store.promote_learner(shard, n).await,
+                     // I-V3 (adversary F2): a voter is sealed and its intents
+                     // incorporated before it is removed.
+-                    DrainStep::Remove(n) => store.seal_and_remove_member(shard, n).await,
++                    DrainStep::Remove(n) => store.remove_member(shard, n).await, // MUTANT: removed unsealed
+                 };
+                 match res {
+                     Ok(()) => tracing::info!(shard_id = %shard.0, ?step, "drain step applied"),

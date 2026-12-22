@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-log/src/intent_seal.rs b/crates/kiseki-log/src/intent_seal.rs
+--- a/crates/kiseki-log/src/intent_seal.rs
++++ b/crates/kiseki-log/src/intent_seal.rs
+@@ -90,9 +90,7 @@
+     ) -> BoxFuture<'_, Result<Vec<PutOutcome>, IntentError>> {
+         Box::pin(async move {
+             let _ack = self.gate.read().await;
+-            if self.is_sealed() {
+-                return Err(IntentError::Sealed);
+-            }
++            // MUTANT: seal not checked
+             self.inner.submit_batch(intents).await
+         })
+     }
