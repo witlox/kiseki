@@ -73,6 +73,19 @@ private theorem symBool_cmp_le_uint {env : SymEnv} {l r : SymScalar}
   | true => exact decide_eq_true (Int.ofNat_le.mpr (of_decide_eq_true hCmp))
   | false => exact decide_eq_false (fun h => (of_decide_eq_false hCmp) (Int.ofNat_le.mp h))
 
+private theorem symBool_cmp_ge_uint {env : SymEnv} {l r : SymScalar}
+    {w : IntWidth} {b1 b2 : BitVec 128}
+    (hL : l.eval env = ⟨w, false, b1⟩) (hR : r.eval env = ⟨w, false, b2⟩)
+    (h1 : b1.toNat < intWidthModulus w) (h2 : b2.toNat < intWidthModulus w) :
+    (SymBool.cmp .ge l r).eval env = decide (b2.toNat ≤ b1.toNat) := by
+  dsimp only [SymBool.eval]
+  rw [hL, hR, evalBinOpComp_eq, (evalBinOp_cmp_eq w false b1 b2).2.2.2.2.2,
+      decodeScalar_unsigned_of_lt h1, decodeScalar_unsigned_of_lt h2]
+  dsimp only
+  cases hCmp : decide (b2.toNat ≤ b1.toNat) with
+  | true => exact decide_eq_true (Int.ofNat_le.mpr (of_decide_eq_true hCmp))
+  | false => exact decide_eq_false (fun h => (of_decide_eq_false hCmp) (Int.ofNat_le.mp h))
+
 private theorem symBool_cmp_eq_uint {env : SymEnv} {l r : SymScalar}
     {w : IntWidth} {b1 b2 : BitVec 128}
     (hL : l.eval env = ⟨w, false, b1⟩) (hR : r.eval env = ⟨w, false, b2⟩)
@@ -822,7 +835,83 @@ private theorem next_view_state_proof :
   rw [hEq] at hC ⊢
   exact hC.1
 
-/-! ## Top-Level CrateTheorem (`6/6` bodies) -/
+/-! ## 7. `posix_read_floor_met` (`body_6`) -/
+
+private noncomputable def treePosixReadFloor : SymPathTree :=
+  match symProgExecTree (entryProgForBody Captured.program 6) [] 16
+      (symProgEntry 6 Captured.body_6 twoU64Args) with
+  | some t => t
+  | none => .ret (.conc .unit) []
+
+private theorem posix_read_floor_proof :
+    (∀ args : List Val, ValidEntryArgs Captured.body_6 args →
+      WellFormed (entryProgForBody Captured.program 6) { args := args }) ∧
+    Spec.PosixReadFloorContract Captured.program := by
+  have hCore : ∀ (args : List Val),
+      ValidEntryArgs Captured.body_6 args →
+      match args with
+      | [.scalar sApplied, .scalar sRequired] =>
+        let q : Query := { args := args }
+        let ep := entryProgForBody Captured.program 6
+        WellFormed ep q ∧ (¬ Diverges ep q) ∧
+        ∃ ok : Bool,
+          Spec.SatisfiesIV3ReadFloor sApplied.bits.toNat sRequired.bits.toNat ok ∧
+          Behavior ep q (.returned ⟨.bool ok, ⟨[]⟩⟩) ∧
+          SatisfiesPost ep q (fun out => out = .returned ⟨.bool ok, ⟨[]⟩⟩)
+      | _ => False := by
+    intro args hMatch
+    let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hMatch
+    let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
+    have hr2 : r1 = [] := checkArgsMatch_nil_iff.mp hm1
+    let ⟨bA, hv0, hTr0⟩ := checkVal_int_iff.mp hc0
+    let ⟨bB, hv1, hTr1⟩ := checkVal_int_iff.mp hc1
+    have hArgsEq : args = [.scalar ⟨.i64, false, bA⟩, .scalar ⟨.i64, false, bB⟩] := by
+      rw [hr0, hr1, hr2, hv0, hv1]
+    rw [hArgsEq] at hMatch ⊢
+    dsimp only
+    have hM0 : bA.toNat < intWidthModulus .i64 := toNat_lt_modulus_of_trunc hTr0
+    have hM1 : bB.toNat < intWidthModulus .i64 := toNat_lt_modulus_of_trunc hTr1
+    let env : SymEnv := fun i =>
+      match i with
+      | 0 => .scalar ⟨.i64, false, bA⟩
+      | _ => .scalar ⟨.i64, false, bB⟩
+    have hEv0 := symScalar_var_eval env 0 .i64 bA rfl hTr0
+    have hEv1 := symScalar_var_eval env 1 .i64 bB rfl hTr1
+    have hMap : twoU64Args.map (SymVal.eval env) =
+        [.scalar ⟨.i64, false, bA⟩, .scalar ⟨.i64, false, bB⟩] := by
+      dsimp only [twoU64Args, List.map]
+      rw [symVal_var_eval env 0 .i64 bA rfl hTr0,
+          symVal_var_eval env 1 .i64 bB rfl hTr1]
+    have hVE : ValidEntryArgs Captured.body_6 (twoU64Args.map (SymVal.eval env)) := by
+      rw [hMap]; exact hMatch
+    let ok : Bool := decide (bB.toNat ≤ bA.toNat)
+    have hHolds : SymTreeHolds (entryProgForBody Captured.program 6) env
+        (fun v => v = .bool ok) treePosixReadFloor := by
+      dsimp only [treePosixReadFloor, symProgExecTree, symProgExecTreeStep, SymTreeHolds]
+      refine ⟨rfl, ?_⟩
+      dsimp only [SymVal.eval, ok]
+      rw [symBool_cmp_ge_uint hEv0 hEv1 hM0 hM1]
+    have hRes := symProgExecTree_entry_eq_behavior (p := Captured.program) (defId := 6)
+      (cuts := []) (fuel := 16) rfl rfl env hVE (t := treePosixReadFloor) rfl hHolds
+    dsimp only at hRes
+    rw [hMap] at hRes
+    have hSat : Spec.SatisfiesIV3ReadFloor bA.toNat bB.toNat ok :=
+      ⟨fun h => of_decide_eq_true h, fun h => decide_eq_true h⟩
+    exact ⟨hRes.1, hRes.2.2.1, ok, hSat, hRes.2.1, hRes.2.2.2 _ rfl⟩
+  refine ⟨?_, ⟨6, Captured.body_6, rfl, by decide, hCore⟩⟩
+  intro args hV
+  let ⟨v0, r0, hr0, hc0, hm0⟩ := checkArgsMatch_cons_iff.mp hV
+  let ⟨v1, r1, hr1, hc1, hm1⟩ := checkArgsMatch_cons_iff.mp hm0
+  have hr2 : r1 = [] := checkArgsMatch_nil_iff.mp hm1
+  let ⟨b0, hv0, _⟩ := checkVal_int_iff.mp hc0
+  let ⟨b1, hv1, _⟩ := checkVal_int_iff.mp hc1
+  have hEq : args = [.scalar ⟨.i64, false, b0⟩, .scalar ⟨.i64, false, b1⟩] := by
+    rw [hr0, hr1, hr2, hv0, hv1]
+  have hC := hCore args hV
+  rw [hEq] at hC ⊢
+  exact hC.1
+
+/-! ## Top-Level CrateTheorem (`7/7` bodies) -/
 
 public theorem verify : Expected.claim := by
   have h0 := clamp_ttl_proof
@@ -831,8 +920,9 @@ public theorem verify : Expected.claim := by
   have h3 := staleness_ok_proof
   have h4 := next_watermark_proof
   have h5 := next_view_state_proof
+  have h6 := posix_read_floor_proof
   refine ⟨rfl, rfl, rfl, rfl, rfl, by decide, ?_,
-          ⟨h0.2, h1.2, h2.2, h3.2, h4.2, h5.2⟩⟩
+          ⟨h0.2, h1.2, h2.2, h3.2, h4.2, h5.2, h6.2⟩⟩
   intro defId body hFound
   cases defId with
   | zero =>
@@ -863,6 +953,11 @@ public theorem verify : Expected.claim := by
             | zero =>
               have hEq : Captured.body_5 = body := Option.some.inj hFound
               subst hEq; exact ⟨hFound, by decide, fun args hV _ => h5.1 args hV⟩
-            | succ _ => cases hFound
+            | succ d6 =>
+              cases d6 with
+              | zero =>
+                have hEq : Captured.body_6 = body := Option.some.inj hFound
+                subst hEq; exact ⟨hFound, by decide, fun args hV _ => h6.1 args hV⟩
+              | succ _ => cases hFound
 
 end Proof

@@ -9,7 +9,7 @@
 //! are NEVER decoupled — `WriteSurface::is_async_ack_eligible` returns false
 //! for them and they take the synchronous emit (ADR-013 close-to-open).
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kiseki_chunk::store::ChunkStore;
@@ -18,8 +18,9 @@ use kiseki_common::tenancy::KeyEpoch;
 use kiseki_composition::composition::CompositionStore;
 use kiseki_composition::namespace::Namespace;
 use kiseki_crypto::keys::SystemMasterKey;
+use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::mem_gateway::InMemoryGateway;
-use kiseki_gateway::ops::{GatewayOps, ReadRequest, WriteRequest, WriteSurface};
+use kiseki_gateway::ops::{GatewayOps, ReadRequest, ReadSurface, WriteRequest, WriteSurface};
 use kiseki_log::error::LogError;
 use kiseki_log::intent::WriteIntent;
 use kiseki_log::shard::{ShardConfig, ShardInfo, ShardState};
@@ -55,6 +56,9 @@ struct DecoupledSpyLog {
     intents: Mutex<Vec<WriteIntent>>,
     /// How many times the synchronous `append_*` emit was invoked.
     sync_calls: AtomicUsize,
+    /// I-V3: the position `read_barrier` reports (the shard leader's tip
+    /// once every acked intent is incorporated).
+    barrier: AtomicU64,
 }
 
 impl DecoupledSpyLog {
@@ -67,6 +71,10 @@ impl DecoupledSpyLog {
 
 #[async_trait::async_trait]
 impl LogOps for DecoupledSpyLog {
+    async fn read_barrier(&self, _shard_id: ShardId) -> Result<SequenceNumber, LogError> {
+        Ok(SequenceNumber(self.barrier.load(Ordering::SeqCst)))
+    }
+
     async fn put_intent_and_fan(
         &self,
         _shard_id: ShardId,
@@ -263,10 +271,59 @@ async fn s3_decoupled_fast_acks_and_is_read_your_writes() {
             composition_id: resp.composition_id,
             offset: 0,
             length: plaintext.len() as u64,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
         .expect("read-your-writes must resolve the locally-created composition");
     assert_eq!(read.data, plaintext, "decoupled write must round-trip");
+}
+
+/// I-V3: a POSIX read is answered only once this node's composition store
+/// has applied the shard leader's read barrier. An S3 write is fast-acked
+/// before it is incorporated, so a POSIX read through this node while the
+/// barrier is ahead of the hydrator answers unavailable (NFS: DELAY), never
+/// a state that may miss the acked write. An object read is not gated.
+#[tokio::test]
+async fn posix_read_waits_for_the_leaders_barrier() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let plaintext = vec![0x5Au8; 1024];
+    let resp = gw
+        .write(write_req(WriteSurface::S3, plaintext.clone()))
+        .await
+        .expect("S3 write must fast-ack");
+    let read = |surface| ReadRequest {
+        tenant_id: test_tenant(),
+        namespace_id: test_namespace(),
+        composition_id: resp.composition_id,
+        offset: 0,
+        length: plaintext.len() as u64,
+        surface,
+    };
+
+    // The leader's barrier is ahead of this node's hydrator (nothing applied).
+    log.barrier.store(5, Ordering::SeqCst);
+    match gw.read(read(ReadSurface::Posix)).await {
+        Err(GatewayError::ServiceUnavailable(_)) => {}
+        other => panic!("a POSIX read below the barrier must wait, got {other:?}"),
+    }
+    assert!(
+        matches!(
+            gw.posix_read_floor(test_namespace()).await,
+            Err(GatewayError::ServiceUnavailable(_))
+        ),
+        "LOOKUP/GETATTR/READDIR's floor must refuse below the barrier"
+    );
+    let object = gw.read(read(ReadSurface::Object)).await;
+    assert!(object.is_ok(), "an object read is not gated: {object:?}");
+
+    // Barrier met: the POSIX read is served.
+    log.barrier.store(0, Ordering::SeqCst);
+    let posix = gw
+        .read(read(ReadSurface::Posix))
+        .await
+        .expect("a POSIX read at the barrier is served");
+    assert_eq!(posix.data, plaintext);
 }
 
 /// S3 with quorum Err: the gateway surfaces the failure to the client.
@@ -387,6 +444,7 @@ async fn s3_volatile_create_served_pre_hydration() {
             composition_id: resp.composition_id,
             offset: 0,
             length: plaintext.len() as u64,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
         .expect("GET-by-id must be served from the overlay pre-hydration");

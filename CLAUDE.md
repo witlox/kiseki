@@ -7,7 +7,7 @@ invariants across 22 families (four added by `theorem.md` G34 and three by G39, 
 
 Formal verification (`verification/`, `make verify-lean`) has three parts.
 
-- **25 in-place Anneal units** (`cargo-anneal v0.2.0-alpha.17`) verify 166
+- **25 in-place Anneal units** (`cargo-anneal v0.2.0-alpha.17`) verify 167
   live production Rust functions against MIR: `0` duplicated `.rs` files in
   `verification/`, `0 sorry`, `taint_reasons: []`.
 - **10 mechanized Lean 4.35.0 protocol modules** have **81** constructive
@@ -116,8 +116,10 @@ The lesson generalises past this one family: **a gate that cannot parse
 an id reports neither pass nor fail for it.** Zero unsupported claims is
 not evidence that every claim was examined.
 
-Kernel coverage is **139/158** referenced from production (19 orphaned,
-19 allowlisted, 9 wrapper-only, 29 test-only; 2026-12-21, after the drain
+Kernel coverage is **140/159** referenced from production (19 orphaned,
+19 allowlisted, 9 wrapper-only, 29 test-only; 2026-12-22, after the new
+`posix_read_floor_met` gained its caller `await_posix_read_floor`; before,
+139/158 on 2026-12-21, after the drain
 unit's new `voter_removal_keeps_floor` gained its caller `drain_driver::plan`;
 before, 138/157, after the new
 unit's `reclaim_permitted` gained its caller `ReclaimFence::reclaim_allowed`
@@ -220,7 +222,7 @@ Re-run on real hardware still pending. See
 (opened 2026-12-12, continues the `build-phases.md` spine at Phase 18;
 work recorded through Phase 23f; Phase 24, pulling code and tests to
 the theorem lemma by lemma, opened 2026-12-15 and closed 2026-12-17;
-Phase 25, the MVP, brought 8 safety lemmas to ENFORCED, closed 2026-12-17; the lemma gate reads 12 ENFORCED, 17 WIRED, 16 UNBUILT of 45 (2026-12-21: I-T3 UNBUILT → WIRED (#503), I-V1 UNBUILT → WIRED (views are log consumers), I-WA8 UNBUILT → WIRED (advisory lifecycle audit), I-N3 WIRED → ENFORCED through the drain unit's `voter_removal_keeps_floor`, I-C2b WIRED → ENFORCED through the new reclaim-fence unit, I-L3 WIRED → ENFORCED through the log unit's `next_delta_sequence`; before, 9/17/19, unchanged since 2026-12-20; item selection now targets verdict flips); Phase 28, node drain and eviction, in progress). Its target — not a description of
+Phase 25, the MVP, brought 8 safety lemmas to ENFORCED, closed 2026-12-17; the lemma gate reads 12 ENFORCED, 18 WIRED, 15 UNBUILT of 45 (2026-12-22: I-V3 UNBUILT → WIRED (the POSIX read barrier); 2026-12-21: I-T3 UNBUILT → WIRED (#503), I-V1 UNBUILT → WIRED (views are log consumers), I-WA8 UNBUILT → WIRED (advisory lifecycle audit), I-N3 WIRED → ENFORCED through the drain unit's `voter_removal_keeps_floor`, I-C2b WIRED → ENFORCED through the new reclaim-fence unit, I-L3 WIRED → ENFORCED through the log unit's `next_delta_sequence`; before, 9/17/19, unchanged since 2026-12-20; item selection now targets verdict flips); Phase 28, node drain and eviction, in progress). Its target — not a description of
 today — is parity between Specified, Proven and Enforced: every proven
 rule with a live production caller and a falsifiable test, every
 specified invariant either enforced or explicitly marked unbuilt, and

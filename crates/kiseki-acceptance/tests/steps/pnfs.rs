@@ -1949,6 +1949,7 @@ async fn then_old_composition_unchanged(world: &mut KisekiWorld) {
             composition_id: fh.composition_id,
             offset: 0,
             length: u64::MAX,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         },
     )
     .await
@@ -2172,6 +2173,7 @@ async fn then_pre_write_bytes_visible(world: &mut KisekiWorld) {
             composition_id: fh.composition_id,
             offset: 0,
             length: u64::MAX,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         },
     )
     .await
@@ -2237,6 +2239,7 @@ async fn then_composition_contains(world: &mut KisekiWorld, expected: String) {
             composition_id: resolved,
             offset: 0,
             length: u64::MAX,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         },
     )
     .await

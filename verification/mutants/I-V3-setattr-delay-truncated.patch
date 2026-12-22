@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -431,7 +431,7 @@
+                 // SETATTR4res is a struct: its `attrsset` bitmap follows
+                 // the status even on error (RFC 8881 §18.30). Every other
+                 // gated op's result is void on error.
+-                if op_code == op::SETATTR {
++                if op_code == op::SETATTR && false { // MUTANT: truncated SETATTR4res
+                     w.write_u32(0);
+                 }
+                 op_results.push(w.into_bytes());

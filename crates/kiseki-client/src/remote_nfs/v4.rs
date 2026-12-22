@@ -596,14 +596,20 @@ impl Nfs4Client {
         // returned NFS4ERR_NOENT the COMPOUND halts before READ, so the
         // op is absent — surfaced as a clear "name not found" error.
         let read_bytes = op::READ.to_be_bytes();
-        let pos = reply
-            .windows(4)
-            .rposition(|x| x == read_bytes)
-            .ok_or_else(|| {
-                GatewayError::ProtocolError(
-                    "LOOKUP+READ: no READ result — LOOKUP failed (name not resolved?)".into(),
-                )
-            })?;
+        let Some(pos) = reply.windows(4).rposition(|x| x == read_bytes) else {
+            // Name the LOOKUP status (NOENT 2, DELAY 10008, ...) so a
+            // caller can tell "not there" from "retry later".
+            let lookup_bytes = op::LOOKUP.to_be_bytes();
+            let status = reply
+                .windows(4)
+                .rposition(|x| x == lookup_bytes)
+                .and_then(|p| reply.get(p + 4..p + 8))
+                .map(|b| u32::from_be_bytes(b.try_into().expect("fixed len")));
+            return Err(GatewayError::ProtocolError(match status {
+                Some(st) => format!("LOOKUP+READ: no READ result — LOOKUP: {st}"),
+                None => "LOOKUP+READ: no READ result — LOOKUP failed (name not resolved?)".into(),
+            }));
+        };
         let r = &reply[pos..];
         if r.len() < 16 {
             return Err(GatewayError::ProtocolError("READ reply short".into()));

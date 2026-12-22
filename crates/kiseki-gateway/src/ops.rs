@@ -17,6 +17,19 @@ pub struct ReadRequest {
     pub offset: u64,
     /// Number of bytes to read.
     pub length: u64,
+    /// The reading protocol's consistency class (I-V3). `Posix` reads
+    /// wait for the shard leader's read barrier; `Object` reads do not.
+    pub surface: ReadSurface,
+}
+
+/// The consistency class of a read (I-V3, theorem clause (R)).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReadSurface {
+    /// S3 and native object reads: bounded staleness (ADR-014).
+    #[default]
+    Object,
+    /// NFS and pNFS reads: read-your-writes on any node (ADR-013).
+    Posix,
 }
 
 /// A read response.
@@ -427,6 +440,22 @@ pub trait GatewayOps: Send + Sync {
         ))
     }
 
+    /// I-V3: wait until this node's composition store has applied the
+    /// shard leader's read barrier for every shard of `namespace_id`, so a
+    /// POSIX read here sees every write acknowledged before it began, on
+    /// any node. NFS calls it before LOOKUP, GETATTR and READDIR; a
+    /// `ReadSurface::Posix` read calls it itself.
+    ///
+    /// Default: no floor (gateways that serve no POSIX surface).
+    ///
+    /// # Errors
+    /// [`GatewayError::ServiceUnavailable`] when the floor is not reached
+    /// within the read retry budget (NFS answers `NFS4ERR_DELAY`).
+    async fn posix_read_floor(&self, namespace_id: NamespaceId) -> Result<(), GatewayError> {
+        let _ = namespace_id;
+        Ok(())
+    }
+
     /// Ensure a namespace exists in the composition store.
     ///
     /// Called by `create_bucket` to register the namespace before any
@@ -494,6 +523,9 @@ impl<G: GatewayOps> GatewayOps for std::sync::Arc<G> {
         namespace_id: NamespaceId,
     ) -> Result<(), GatewayError> {
         (**self).ensure_namespace(tenant_id, namespace_id).await
+    }
+    async fn posix_read_floor(&self, namespace_id: NamespaceId) -> Result<(), GatewayError> {
+        (**self).posix_read_floor(namespace_id).await
     }
     async fn lookup_object_by_name(
         &self,

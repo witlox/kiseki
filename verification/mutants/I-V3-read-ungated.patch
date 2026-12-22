@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2062,7 +2062,7 @@
+     async fn read(&self, req: ReadRequest) -> Result<ReadResponse, GatewayError> {
+         // (B9: dropped "entry" debug — phase histograms cover this.)
+         // I-V3: a POSIX read first waits for the shard leader's barrier.
+-        if req.surface == crate::ops::ReadSurface::Posix {
++        if req.surface == crate::ops::ReadSurface::Posix && false { // MUTANT: POSIX reads skip the floor
+             self.await_posix_read_floor(req.namespace_id).await?;
+         }
+         let composition_lookup_started = std::time::Instant::now();

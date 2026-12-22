@@ -64,6 +64,9 @@ mod status {
     pub const NFS3_OK: u32 = 0;
     pub const NFS3ERR_NOENT: u32 = 2;
     pub const NFS3ERR_IO: u32 = 5;
+    /// RFC 1813 §2.6: the server cannot answer now; retry later. I-V3
+    /// answers it when the POSIX read floor is not yet reached.
+    pub const NFS3ERR_JUKEBOX: u32 = 10008;
     pub const NFS3ERR_EXIST: u32 = 17;
     pub const NFS3ERR_NOTDIR: u32 = 20;
     pub const NFS3ERR_INVAL: u32 = 22;
@@ -131,6 +134,29 @@ async fn dispatch_nfs3<G: GatewayOps>(
         procedure = header.procedure,
         "NFSv3 dispatch"
     );
+    // I-V3: a reading procedure first meets the POSIX read floor. Each
+    // NFSv3 RPC is one procedure, so no mutation can precede the refusal.
+    if matches!(
+        header.procedure,
+        proc::GETATTR
+            | proc::LOOKUP
+            | proc::ACCESS
+            | proc::READLINK
+            | proc::READ
+            | proc::READDIR
+            | proc::READDIRPLUS
+    ) && ctx.posix_read_floor().await.is_err()
+    {
+        let mut w = XdrWriter::new();
+        encode_reply_accepted(&mut w, header.xid, 0);
+        w.write_u32(status::NFS3ERR_JUKEBOX);
+        // RFC 1813 §3.3: every reading procedure's failure body except
+        // GETATTR's is one post_op_attr; send it absent.
+        if header.procedure != proc::GETATTR {
+            w.write_bool(false);
+        }
+        return w.into_bytes();
+    }
     match header.procedure {
         proc::NULL => reply_null(header.xid).await,
         proc::GETATTR => reply_getattr(header.xid, reader, ctx).await,
@@ -264,7 +290,8 @@ async fn reply_read<G: GatewayOps>(
         return w.into_bytes();
     }
 
-    match ctx.read(&fh, offset, count).await {
+    // The dispatcher met the I-V3 floor before this procedure.
+    match ctx.read_floor_met(&fh, offset, count).await {
         Ok(resp) => {
             w.write_u32(status::NFS3_OK);
             // post-op attributes (false = not present)

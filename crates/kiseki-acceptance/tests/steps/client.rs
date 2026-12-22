@@ -323,6 +323,7 @@ async fn then_no_plaintext(_w: &mut KisekiWorld) {
             composition_id: resp.composition_id,
             offset: 0,
             length: u64::MAX,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
         .unwrap();
@@ -680,6 +681,7 @@ async fn then_fetch_encrypted(_w: &mut KisekiWorld) {
             composition_id: resp.composition_id,
             offset: 0,
             length: u64::MAX,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
         .unwrap();
@@ -742,6 +744,7 @@ async fn then_decrypt_inprocess(_w: &mut KisekiWorld) {
             composition_id: wr.composition_id,
             offset: 0,
             length: u64::MAX,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
         .unwrap();
@@ -818,6 +821,7 @@ async fn then_no_plaintext_leak(_w: &mut KisekiWorld) {
             composition_id: resp.composition_id,
             offset: 0,
             length: u64::MAX,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
         .unwrap();
@@ -892,6 +896,7 @@ async fn then_ryw(_w: &mut KisekiWorld) {
             composition_id: wr.composition_id,
             offset: 0,
             length: u64::MAX,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
         .unwrap();
@@ -979,6 +984,7 @@ async fn then_no_fuse_overhead(_w: &mut KisekiWorld) {
             composition_id: wr.composition_id,
             offset: 0,
             length: u64::MAX,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
         .unwrap();
@@ -1030,6 +1036,7 @@ async fn then_lower_latency(_w: &mut KisekiWorld) {
             composition_id: wr.composition_id,
             offset: 0,
             length: 2,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
         .unwrap();
@@ -1080,6 +1087,7 @@ async fn then_buffer(_w: &mut KisekiWorld) {
             composition_id: wr.composition_id,
             offset: 0,
             length: u64::MAX,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
         .unwrap();
@@ -1171,6 +1179,7 @@ async fn then_plaintext_only_mem(_w: &mut KisekiWorld) {
             composition_id: wr.composition_id,
             offset: 0,
             length: u64::MAX,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
         .unwrap();
@@ -1526,6 +1535,7 @@ async fn then_decrypt_inprocess2(_w: &mut KisekiWorld) {
             composition_id: wr.composition_id,
             offset: 0,
             length: u64::MAX,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
         .unwrap();
@@ -1648,6 +1658,7 @@ async fn then_committed_durable(_w: &mut KisekiWorld) {
             composition_id: wr.composition_id,
             offset: 0,
             length: u64::MAX,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
         .unwrap();
@@ -2133,6 +2144,7 @@ async fn then_total_order(_w: &mut KisekiWorld) {
             composition_id: w1.composition_id,
             offset: 0,
             length: u64::MAX,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
         .unwrap();
@@ -2143,6 +2155,7 @@ async fn then_total_order(_w: &mut KisekiWorld) {
             composition_id: w2.composition_id,
             offset: 0,
             length: u64::MAX,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
         .unwrap();
@@ -2214,6 +2227,7 @@ async fn then_no_write_loss(_w: &mut KisekiWorld) {
             composition_id: w1.composition_id,
             offset: 0,
             length: u64::MAX,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
         .is_ok());
@@ -2224,6 +2238,7 @@ async fn then_no_write_loss(_w: &mut KisekiWorld) {
             composition_id: w2.composition_id,
             offset: 0,
             length: u64::MAX,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
         .is_ok());
@@ -2281,6 +2296,7 @@ async fn then_reads_ok(_w: &mut KisekiWorld) {
             composition_id: wr.composition_id,
             offset: 0,
             length: u64::MAX,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
         .unwrap();

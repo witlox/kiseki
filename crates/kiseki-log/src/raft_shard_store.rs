@@ -105,6 +105,10 @@ pub struct RaftShardStore {
     /// [`InMemIntentStore`], mirroring the shard log store's persistence
     /// choice.
     intent_stores: Mutex<HashMap<ShardId, Arc<dyn IntentStore>>>,
+    /// I-V3: per durable shard (one with a supervisor), the read
+    /// barrier's on-demand recovery rounds. Shared with the aux
+    /// dispatcher's barrier closure, which looks its shard up per call.
+    read_recovery: SharedReadRecovery,
     /// Shards whose per-shard [`IntentStore`] opened DURABLY (a
     /// [`FjallIntentStore`], not the [`InMemIntentStore`] degrade). The
     /// decoupled-ack path (`put_intent_and_fan` + the committer spawn) runs
@@ -258,6 +262,7 @@ impl RaftShardStore {
         Self {
             shards: Mutex::new(HashMap::new()),
             intent_stores: Mutex::new(HashMap::new()),
+            read_recovery: Arc::new(Mutex::new(HashMap::new())),
             durable_intent_shards: Mutex::new(HashSet::new()),
             intent_backlog_limit: crate::committer_pipeline::intent_backlog_limit_from_env(),
             min_acks,
@@ -471,6 +476,41 @@ impl RaftShardStore {
             .collect())
     }
 
+    /// I-V3: the POSIX read barrier for `shard_id`, the delta position a
+    /// store must have applied before a POSIX read on it is answered.
+    /// Computed here when this node leads the shard; otherwise asked of
+    /// the leader over the [`crate::intent_sync::READ_BARRIER_TAG`] aux
+    /// RPC.
+    ///
+    /// # Errors
+    /// [`LogError::ShardNotFound`] for a shard not hosted here;
+    /// [`LogError::LeaderUnavailable`] when no leader can give a barrier
+    /// (unknown or unreachable leader, `ReadIndex` failed);
+    /// [`LogError::Unavailable`] when the leader's recovery round or the
+    /// drain of its pending intents did not finish in time.
+    pub async fn posix_read_barrier(&self, shard_id: ShardId) -> Result<SequenceNumber, LogError> {
+        let store = self.get_shard(shard_id)?;
+        if store.is_leader() {
+            let intents = self
+                .intent_store(shard_id)
+                .ok_or(LogError::ShardNotFound(shard_id))?;
+            let recovery = read_recovery_of(&self.read_recovery, shard_id);
+            return leader_read_barrier(shard_id, &store, intents.as_ref(), recovery.as_deref())
+                .await;
+        }
+        let leader = store
+            .current_leader_id()
+            .ok_or(LogError::LeaderUnavailable(shard_id))?;
+        let addr = self
+            .peers
+            .get(&leader)
+            .ok_or(LogError::LeaderUnavailable(shard_id))?;
+        crate::intent_sync::fetch_read_barrier(addr, shard_id, None)
+            .await
+            .map(SequenceNumber)
+            .map_err(|_| LogError::LeaderUnavailable(shard_id))
+    }
+
     /// The `consumer_positions` aux-dispatcher source for `shard_id`
     /// (P3): a closure over the shared node-local report map, re-read
     /// per request.
@@ -498,6 +538,20 @@ impl RaftShardStore {
             return;
         };
         reg.register_shard(shard_id, store.raft_handle());
+        let barrier_store = Arc::clone(store);
+        let barrier_intents = Arc::clone(intent_store);
+        let barrier_recovery = Arc::clone(&self.read_recovery);
+        let barrier: crate::intent_sync::ReadBarrierFn = Arc::new(move || {
+            let store = Arc::clone(&barrier_store);
+            let intents = Arc::clone(&barrier_intents);
+            let recovery = read_recovery_of(&barrier_recovery, shard_id);
+            Box::pin(async move {
+                leader_read_barrier(shard_id, &store, intents.as_ref(), recovery.as_deref())
+                    .await
+                    .ok()
+                    .map(|tip| tip.0)
+            })
+        });
         reg.register_aux(
             shard_id,
             build_shard_aux_dispatcher(
@@ -505,6 +559,7 @@ impl RaftShardStore {
                 self.positions_fn_for(shard_id),
                 shard_id,
                 Arc::clone(&self.shard_base_source),
+                barrier,
             ),
         );
         tracing::info!(shard_id = %shard_id.0, "shard registered with Raft RPC listener");
@@ -751,6 +806,11 @@ impl RaftShardStore {
         self.durable_intent_shards
             .lock()
             .lock_or_die("raft_shard_store.durable_intent_shards")
+            .remove(&shard_id);
+        // I-V3: a re-created shard id must not inherit served rounds.
+        self.read_recovery
+            .lock()
+            .lock_or_die("raft_shard_store.read_recovery")
             .remove(&shard_id);
         // W12: drop the coalescer handle — closes the mpsc channel, the
         // background task observes the closure and exits cleanly.
@@ -1202,6 +1262,11 @@ impl RaftShardStore {
         // A separate handle to the SAME intent store, for the per-node
         // self-prune (the committer owns its own clone for incorporation).
         let prune_store = Arc::clone(&intent_store);
+        let read_recovery = Arc::new(ReadRecovery::default());
+        self.read_recovery
+            .lock()
+            .lock_or_die("raft_shard_store.read_recovery")
+            .insert(shard_id, Arc::clone(&read_recovery));
         // P3 / I-L4 — the leader-side watermark-advance round: every
         // `every_ticks` ticks (≈5 s), gather every voter's node-local
         // hydrator position and propose `min` as ONE replicated
@@ -1257,6 +1322,7 @@ impl RaftShardStore {
                         leadership_store,
                         prune_store,
                         watermark,
+                        read_recovery,
                         COMMITTER_INTERVAL,
                         shutdown_rx,
                     )
@@ -1784,6 +1850,120 @@ fn node_floor(positions: &[(String, u64)]) -> Option<u64> {
     )
 }
 
+/// I-V3: how long the read barrier waits for the leader's pending intents
+/// to drain before the read answers unavailable (the client retries).
+const READ_BARRIER_DRAIN_MAX: Duration = Duration::from_secs(5);
+
+/// I-V3: poll interval of the read barrier's drain wait.
+const READ_BARRIER_POLL: Duration = Duration::from_millis(5);
+
+/// I-V3: the leader's half of the POSIX read barrier.
+///
+/// 1. Refuse unless this node leads.
+/// 2. Ask the supervisor for a recovery round and wait for one that
+///    started after the request. An intent can be acked without the
+///    leader holding it (a failed leader hop rescued by followers, an
+///    unknown or stale leader). The round gathers pending intents from
+///    `RF − min_acks + 1` replicas, which meets every ack quorum, and
+///    restores them into this store.
+/// 3. Snapshot the highest pending intent, then wait until every intent
+///    up to it has left the store. Intents leave only once incorporated,
+///    so every write acknowledged before the read began is now in the log.
+/// 4. Confirm leadership with a `ReadIndex` round, which also waits until
+///    the confirmed index is applied here.
+/// 5. Return the tip: the position the reading store must reach.
+///
+/// `recovery` is `None` for a shard without a durable intent store: it has
+/// no supervisor, and `put_intent_and_fan` refuses to ack on it, so no
+/// intent can be pending; steps 2 and 3 are skipped.
+async fn leader_read_barrier(
+    shard_id: ShardId,
+    store: &OpenRaftLogStore,
+    intents: &dyn IntentStore,
+    recovery: Option<&ReadRecovery>,
+) -> Result<SequenceNumber, LogError> {
+    if !store.is_leader() {
+        return Err(LogError::LeaderUnavailable(shard_id));
+    }
+    let Some(recovery) = recovery else {
+        return read_index_tip(shard_id, store).await;
+    };
+    let round = recovery
+        .requested
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+        + 1;
+    let start = std::time::Instant::now();
+    while recovery.done.load(std::sync::atomic::Ordering::Acquire) < round {
+        if !store.is_leader() {
+            return Err(LogError::LeaderUnavailable(shard_id));
+        }
+        if start.elapsed() >= READ_BARRIER_DRAIN_MAX {
+            return Err(LogError::Unavailable);
+        }
+        tokio::time::sleep(READ_BARRIER_POLL).await;
+    }
+    if let Some(snapshot) = intents
+        .last_pending_seq()
+        .map_err(|_| LogError::Unavailable)?
+    {
+        let start = std::time::Instant::now();
+        loop {
+            match intents
+                .next_pending_seq()
+                .map_err(|_| LogError::Unavailable)?
+            {
+                Some(next) if next <= snapshot => {}
+                _ => break,
+            }
+            if !store.is_leader() {
+                return Err(LogError::LeaderUnavailable(shard_id));
+            }
+            if start.elapsed() >= READ_BARRIER_DRAIN_MAX {
+                return Err(LogError::Unavailable);
+            }
+            tokio::time::sleep(READ_BARRIER_POLL).await;
+        }
+    }
+    read_index_tip(shard_id, store).await
+}
+
+/// I-V3: confirm leadership by `ReadIndex` (which waits until the
+/// confirmed index is applied here) and return the tip.
+async fn read_index_tip(
+    shard_id: ShardId,
+    store: &OpenRaftLogStore,
+) -> Result<SequenceNumber, LogError> {
+    store
+        .raft_handle()
+        .ensure_linearizable(openraft::ReadPolicy::ReadIndex)
+        .await
+        .map_err(|_| LogError::LeaderUnavailable(shard_id))?;
+    Ok(store.shard_health().await.tip)
+}
+
+/// I-V3: a shard's on-demand recovery rounds for the POSIX read barrier.
+/// A barrier takes the next round number from `requested`; the supervisor
+/// reads `requested` before a recovery gather and, once the round lands,
+/// raises `done` to that value. `done ≥ n` therefore means a round that
+/// started after request `n` has restored every acked intent.
+#[derive(Default)]
+struct ReadRecovery {
+    requested: std::sync::atomic::AtomicU64,
+    done: std::sync::atomic::AtomicU64,
+}
+
+/// I-V3: the per-shard [`ReadRecovery`] map (durable shards only).
+type SharedReadRecovery = Arc<Mutex<HashMap<ShardId, Arc<ReadRecovery>>>>;
+
+/// I-V3: `shard_id`'s [`ReadRecovery`], or `None` when it has no
+/// supervisor (non-durable intent store).
+fn read_recovery_of(map: &SharedReadRecovery, shard_id: ShardId) -> Option<Arc<ReadRecovery>> {
+    map.lock()
+        .lock_or_die("raft_shard_store.read_recovery")
+        .get(&shard_id)
+        .map(Arc::clone)
+}
+
 /// The gather leg of [`advance_hydrator_watermark_round`]: every
 /// voter's floor ([`node_floor`]: the slowest of its `hydrator` and its
 /// derived views, I-V1) as `(voter, Option<pos>)` —
@@ -1891,6 +2071,7 @@ async fn run_supervisor_loop<S, G, A>(
     leadership_store: Arc<OpenRaftLogStore>,
     prune_store: Arc<dyn IntentStore>,
     watermark: WatermarkAdvanceCtx,
+    read_recovery: Arc<ReadRecovery>,
     interval: Duration,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) where
@@ -1969,7 +2150,18 @@ async fn run_supervisor_loop<S, G, A>(
 
         if is_leader {
             // (2a) Election recovery — once per term, retried until it lands.
-            if !recovered_this_term {
+            // I-V3: also on demand, when a read barrier has asked for a
+            // round newer than the last one served. `wanted` is read before
+            // the gather, so a round covers only requests made before it
+            // started: its gather then sees every intent acked before them.
+            let wanted = read_recovery
+                .requested
+                .load(std::sync::atomic::Ordering::Acquire);
+            let barrier_waiting = wanted
+                > read_recovery
+                    .done
+                    .load(std::sync::atomic::Ordering::Acquire);
+            if !recovered_this_term || barrier_waiting {
                 match gatherer.gather_pending().await {
                     Ok(peers) => {
                         // PART 8 §6 — recovery dedup. Drop any re-gathered
@@ -1980,6 +2172,12 @@ async fn run_supervisor_loop<S, G, A>(
                         // applied log.
                         let recent_snap = leadership_store.recent_incorporated_snapshot().await;
                         let cutoff = leadership_store.ancient_cutoff_log_index().await;
+                        // I-V3: an intent the ancient heuristic drops may be
+                        // an acked write never incorporated (an orphan older
+                        // than the dedup window). A round that dropped one
+                        // does not serve read barriers: they answer DELAY
+                        // rather than miss it.
+                        let mut dropped_ancient = false;
                         let filtered: Vec<(NodeId, Vec<WriteIntent>)> = peers
                             .into_iter()
                             .map(|(node, set)| {
@@ -2015,6 +2213,7 @@ async fn run_supervisor_loop<S, G, A>(
                                                         cutoff,
                                                         "LeaderSink: recovery dropped ancient intent (Finding Q alarm)",
                                                     );
+                                                    dropped_ancient = true;
                                                     return false;
                                                 }
                                             }
@@ -2028,6 +2227,16 @@ async fn run_supervisor_loop<S, G, A>(
                         match committer.recover(&filtered) {
                             Ok(restored) => {
                                 recovered_this_term = true;
+                                if dropped_ancient {
+                                    tracing::warn!(
+                                        shard_id = %shard_id.0,
+                                        "I-V3: recovery round dropped an ancient intent; it does not serve POSIX read barriers",
+                                    );
+                                } else {
+                                    read_recovery
+                                        .done
+                                        .fetch_max(wanted, std::sync::atomic::Ordering::AcqRel);
+                                }
                                 tracing::info!(
                                     shard_id = %shard_id.0,
                                     restored,
@@ -2300,6 +2509,10 @@ impl LogOps for RaftShardStore {
     async fn gc_boundary(&self, shard_id: ShardId) -> Result<SequenceNumber, LogError> {
         let store = self.get_shard(shard_id)?;
         Ok(store.gc_boundary().await)
+    }
+
+    async fn read_barrier(&self, shard_id: ShardId) -> Result<SequenceNumber, LogError> {
+        self.posix_read_barrier(shard_id).await
     }
 
     async fn transfer_shard_leader(&self, shard_id: ShardId, to: u64) -> Result<(), LogError> {

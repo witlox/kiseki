@@ -325,6 +325,17 @@ pub struct NfsContext<G: GatewayOps> {
 }
 
 impl<G: GatewayOps> NfsContext<G> {
+    /// I-V3: wait for this namespace's POSIX read floor before a name or
+    /// attribute is resolved, so a file acked through any surface on any
+    /// node is not answered `NOENT` here.
+    ///
+    /// # Errors
+    /// `ServiceUnavailable` when the floor is not reached in time; the
+    /// NFS server answers `NFS4ERR_DELAY` and the client retries.
+    pub async fn posix_read_floor(&self) -> Result<(), GatewayError> {
+        self.gateway.posix_read_floor(self.namespace_id).await
+    }
+
     /// Create a new NFS context.
     /// Create a new NFS context with default (empty) pNFS layout manager.
     pub fn new(gateway: NfsGateway<G>, tenant_id: OrgId, namespace_id: NamespaceId) -> Self {
@@ -446,12 +457,36 @@ impl<G: GatewayOps> NfsContext<G> {
         })
     }
 
-    /// Read from a file handle.
+    /// Read from a file handle, waiting for the I-V3 POSIX read floor.
     pub async fn read(
         &self,
         fh: &FileHandle,
         offset: u64,
         count: u32,
+    ) -> Result<NfsReadResponse, GatewayError> {
+        self.read_with_surface(fh, offset, count, crate::ops::ReadSurface::Posix)
+            .await
+    }
+
+    /// Read from a file handle whose caller has already met the I-V3 read
+    /// floor (an `NFSv4` COMPOUND checks it once, before its first reading
+    /// or mutating op), so the read takes no second barrier.
+    pub async fn read_floor_met(
+        &self,
+        fh: &FileHandle,
+        offset: u64,
+        count: u32,
+    ) -> Result<NfsReadResponse, GatewayError> {
+        self.read_with_surface(fh, offset, count, crate::ops::ReadSurface::Object)
+            .await
+    }
+
+    async fn read_with_surface(
+        &self,
+        fh: &FileHandle,
+        offset: u64,
+        count: u32,
+        surface: crate::ops::ReadSurface,
     ) -> Result<NfsReadResponse, GatewayError> {
         // Buffer-served path: a CREATE-via-`create_pending_named`
         // pre-populates write_buffers, and a WRITE before the
@@ -516,6 +551,7 @@ impl<G: GatewayOps> NfsContext<G> {
                 composition_id: comp_id,
                 offset,
                 count,
+                surface,
             })
             .await
     }

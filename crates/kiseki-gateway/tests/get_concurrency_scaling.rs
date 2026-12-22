@@ -98,6 +98,7 @@ async fn build_warm_gateway() -> (Arc<InMemoryGateway>, CompositionId) {
             composition_id: resp.composition_id,
             offset: 0,
             length: u64::MAX,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
         .expect("warm-read");
@@ -121,6 +122,7 @@ async fn run_concurrency(parallelism: usize) -> f64 {
                         composition_id: comp_id,
                         offset: 0,
                         length: u64::MAX,
+                        surface: kiseki_gateway::ops::ReadSurface::Object,
                     })
                     .await
                     .expect("read");

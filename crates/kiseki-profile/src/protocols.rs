@@ -242,6 +242,7 @@ impl Driver for S3Driver {
                 composition_id: key.composition_id,
                 offset: 0,
                 length: u64::MAX,
+                surface: kiseki_gateway::ops::ReadSurface::Object,
             })
             .await
             .map_err(|e| format!("s3 get: {e}"))?;
@@ -312,6 +313,7 @@ impl Driver for Nfs3Driver {
                 composition_id: key.composition_id,
                 offset: 0,
                 length: u64::MAX,
+                surface: kiseki_gateway::ops::ReadSurface::Object,
             })
             .await
             .map_err(|e| format!("nfs3 get: {e}"))?;
@@ -382,6 +384,7 @@ impl Driver for Nfs4Driver {
                 composition_id: key.composition_id,
                 offset: 0,
                 length: u64::MAX,
+                surface: kiseki_gateway::ops::ReadSurface::Object,
             })
             .await
             .map_err(|e| format!("nfs4 get: {e}"))?;
@@ -887,6 +890,7 @@ impl Driver for FuseDriver {
                 composition_id: key.composition_id,
                 offset: 0,
                 length: u64::MAX,
+                surface: kiseki_gateway::ops::ReadSurface::Object,
             })
             .await
             .map_err(|e| format!("fuse gateway read: {e}"))?;
@@ -1153,6 +1157,7 @@ impl Driver for InProcessDriver {
                 composition_id: key.composition_id,
                 offset: 0,
                 length: u64::MAX,
+                surface: kiseki_gateway::ops::ReadSurface::Object,
             })
             .await
             .map_err(|e| format!("in-process get: {e}"))?;
@@ -1474,6 +1479,7 @@ impl Driver for InProcessPersistentDriver {
                 composition_id: key.composition_id,
                 offset: 0,
                 length: u64::MAX,
+                surface: kiseki_gateway::ops::ReadSurface::Object,
             })
             .await
             .map_err(|e| format!("in-process-persistent get: {e}"))?;

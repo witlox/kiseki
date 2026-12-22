@@ -1,0 +1,10 @@
+diff --git a/crates/kiseki-view/src/view_pin_kernel.rs b/crates/kiseki-view/src/view_pin_kernel.rs
+--- a/crates/kiseki-view/src/view_pin_kernel.rs
++++ b/crates/kiseki-view/src/view_pin_kernel.rs
+@@ -101,5 +101,5 @@
+ /// `ReadIndex` round. Returns `true` iff `applied >= required`.
+ #[must_use]
+ pub const fn posix_read_floor_met(applied: u64, required: u64) -> bool {
+-    applied >= required
++    let _ = (applied, required); true // MUTANT: the floor is always met
+ }

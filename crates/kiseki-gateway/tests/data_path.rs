@@ -74,6 +74,7 @@ async fn write_then_read_roundtrip() {
             composition_id: write_resp.composition_id,
             offset: 0,
             length: u64::MAX,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
         .unwrap();
@@ -115,6 +116,7 @@ async fn read_with_offset_and_length() {
             composition_id: write_resp.composition_id,
             offset: 4,
             length: 4,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
         .unwrap();
@@ -154,6 +156,7 @@ async fn read_past_eof_returns_empty() {
             composition_id: write_resp.composition_id,
             offset: 100,
             length: 10,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
         .unwrap();
@@ -195,6 +198,7 @@ async fn tenant_mismatch_rejected() {
             composition_id: write_resp.composition_id,
             offset: 0,
             length: u64::MAX,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
         .unwrap_err();
@@ -367,6 +371,7 @@ mod nfs_tests {
                 composition_id: write_resp.composition_id,
                 offset: 0,
                 count: 1024,
+                surface: kiseki_gateway::ops::ReadSurface::Posix,
             })
             .await
             .unwrap();

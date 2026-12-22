@@ -94,6 +94,7 @@ impl<G: GatewayOps> S3Gateway<G> {
                 composition_id: req.composition_id,
                 offset: 0,
                 length: u64::MAX,
+                surface: crate::ops::ReadSurface::Object,
             })
             .await?;
 
@@ -241,6 +242,7 @@ impl<G: GatewayOps> S3Gateway<G> {
                 composition_id: req.composition_id,
                 offset: 0,
                 length: u64::MAX,
+                surface: crate::ops::ReadSurface::Object,
             })
             .await?;
         Ok(HeadObjectResponse {

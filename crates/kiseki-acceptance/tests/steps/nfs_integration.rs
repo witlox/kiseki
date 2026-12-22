@@ -250,6 +250,7 @@ async fn then_nfs_read_sequential(w: &mut KisekiWorld, expected_len: usize, expe
             composition_id: comp_id,
             offset: 0,
             length: expected_len as u64,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
         .expect("NFS read");
@@ -339,6 +340,7 @@ async fn then_nfs_read_10kb(w: &mut KisekiWorld) {
             composition_id: comp_id,
             offset: 0,
             length: 10240,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
         .expect("NFS read 10KB");
@@ -404,6 +406,7 @@ async fn when_nfs_read_cross(w: &mut KisekiWorld) {
             composition_id: comp_id,
             offset: 0,
             length: 2048,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
     {
@@ -618,6 +621,7 @@ async fn nfs3_read_back(w: &KisekiWorld) -> Vec<u8> {
             composition_id: comp_id,
             offset: 0,
             length: u64::MAX,
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
         .expect("NFSv3 read failed");

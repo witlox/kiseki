@@ -586,18 +586,27 @@ async fn op_read_ds<G: GatewayOps + Send + Sync + 'static>(
         composition_id: resolved_cid,
         offset: suffix_offset,
         length: suffix_len,
+        surface: crate::ops::ReadSurface::Posix,
     };
 
-    let status = if let Ok(resp) = ctx.block_gateway(ctx.gateway.read(req)) {
-        w.write_u32(nfs4_status::NFS4_OK);
-        w.write_bool(resp.eof);
-        let mut out = buf_prefix;
-        out.extend_from_slice(&resp.data);
-        w.write_opaque(&out);
-        nfs4_status::NFS4_OK
-    } else {
-        w.write_u32(nfs4_status::NFS4ERR_IO);
-        nfs4_status::NFS4ERR_IO
+    let status = match ctx.block_gateway(ctx.gateway.read(req)) {
+        Ok(resp) => {
+            w.write_u32(nfs4_status::NFS4_OK);
+            w.write_bool(resp.eof);
+            let mut out = buf_prefix;
+            out.extend_from_slice(&resp.data);
+            w.write_opaque(&out);
+            nfs4_status::NFS4_OK
+        }
+        // I-V3: the read floor is not reached yet; the client retries.
+        Err(crate::error::GatewayError::ServiceUnavailable(_)) => {
+            w.write_u32(nfs4_status::NFS4ERR_DELAY);
+            nfs4_status::NFS4ERR_DELAY
+        }
+        Err(_) => {
+            w.write_u32(nfs4_status::NFS4ERR_IO);
+            nfs4_status::NFS4ERR_IO
+        }
     };
 
     (status, w.into_bytes())

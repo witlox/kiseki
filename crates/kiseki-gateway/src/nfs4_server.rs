@@ -94,6 +94,9 @@ pub mod nfs4_status {
     pub const NFS4_OK: u32 = 0;
     pub const NFS4ERR_NOENT: u32 = 2;
     pub const NFS4ERR_IO: u32 = 5;
+    /// RFC 8881 §15.1.1.3: the server cannot answer now; retry later.
+    /// I-V3 answers it when a POSIX read floor is not yet reached.
+    pub const NFS4ERR_DELAY: u32 = 10008;
     pub const NFS4ERR_NOSPC: u32 = 28;
     pub const NFS4ERR_NOTSUPP: u32 = 10004;
     pub const NFS4ERR_BADHANDLE: u32 = 10001;
@@ -348,6 +351,30 @@ where
     }
 }
 
+/// I-V3: whether `op_code` reads or mutates file state, so the COMPOUND
+/// must meet the POSIX read floor before it runs. Session, client-id and
+/// filehandle plumbing does not.
+const fn needs_posix_read_floor(op_code: u32) -> bool {
+    !matches!(
+        op_code,
+        op::EXCHANGE_ID
+            | op::CREATE_SESSION
+            | op::DESTROY_SESSION
+            | op::DESTROY_CLIENTID
+            | op::BIND_CONN_TO_SESSION
+            | op::SEQUENCE
+            | op::RECLAIM_COMPLETE
+            | op::SECINFO_NO_NAME
+            | op::PUTFH
+            | op::PUTROOTFH
+            | op::SAVEFH
+            | op::RESTOREFH
+            | op::GETFH
+            | op::CLOSE
+            | op::LAYOUTRETURN
+    )
+}
+
 async fn dispatch_compound<G: GatewayOps>(
     header: &RpcCallHeader,
     reader: &mut XdrReader<'_>,
@@ -382,12 +409,36 @@ async fn dispatch_compound<G: GatewayOps>(
         return w.into_bytes();
     }
 
+    // I-V3: the POSIX read floor, checked once per COMPOUND, before its
+    // first op that reads or mutates. Checking it there rather than per
+    // reading op keeps a mutation earlier in the COMPOUND from running and
+    // then answering DELAY (the client would replay it). Ops later in the
+    // COMPOUND read at or after this check, so it serves them all.
+    let mut floor_checked = false;
     for _ in 0..num_ops {
         let op_code = match reader.read_u32() {
             Ok(c) => c,
             Err(_) => break,
         };
         op_codes.push(op_code);
+
+        if !floor_checked && needs_posix_read_floor(op_code) {
+            floor_checked = true;
+            if ctx.posix_read_floor().await.is_err() {
+                let mut w = XdrWriter::new();
+                w.write_u32(op_code);
+                w.write_u32(nfs4_status::NFS4ERR_DELAY);
+                // SETATTR4res is a struct: its `attrsset` bitmap follows
+                // the status even on error (RFC 8881 §18.30). Every other
+                // gated op's result is void on error.
+                if op_code == op::SETATTR {
+                    w.write_u32(0);
+                }
+                op_results.push(w.into_bytes());
+                compound_status = nfs4_status::NFS4ERR_DELAY;
+                break;
+            }
+        }
 
         let (status, result) = process_op(op_code, reader, ctx, sessions, &mut state).await;
         op_results.push(result);
@@ -1140,12 +1191,19 @@ async fn op_read<G: GatewayOps>(
         return (nfs4_status::NFS4ERR_NOFILEHANDLE, w.into_bytes());
     };
 
-    let status = match ctx.read(fh, offset, count).await {
+    // The COMPOUND met the I-V3 floor before its first reading op.
+    let status = match ctx.read_floor_met(fh, offset, count).await {
         Ok(resp) => {
             w.write_u32(nfs4_status::NFS4_OK);
             w.write_bool(resp.eof);
             w.write_opaque(&resp.data);
             nfs4_status::NFS4_OK
+        }
+        // I-V3: a POSIX read whose floor is not reached is retried, not
+        // failed.
+        Err(crate::error::GatewayError::ServiceUnavailable(_)) => {
+            w.write_u32(nfs4_status::NFS4ERR_DELAY);
+            nfs4_status::NFS4ERR_DELAY
         }
         Err(_) => {
             w.write_u32(nfs4_status::NFS4ERR_IO);
@@ -2606,6 +2664,7 @@ pub(crate) async fn op_reclaim_complete(reader: &mut XdrReader<'_>) -> (u32, Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::GatewayError;
     use crate::mem_gateway::InMemoryGateway;
     use crate::nfs::NfsGateway;
     use crate::nfs_ops::NfsContext;
@@ -4203,5 +4262,90 @@ mod tests {
         );
 
         let _ = state; // silence unused warning if compound state is touched in later refactors
+    }
+
+    /// A gateway whose I-V3 read floor is never met.
+    struct FloorRefusingGateway;
+
+    #[async_trait::async_trait]
+    impl GatewayOps for FloorRefusingGateway {
+        async fn read(
+            &self,
+            _req: crate::ops::ReadRequest,
+        ) -> Result<crate::ops::ReadResponse, GatewayError> {
+            Err(GatewayError::Upstream("not reached".into()))
+        }
+        async fn write(
+            &self,
+            _req: crate::ops::WriteRequest,
+        ) -> Result<crate::ops::WriteResponse, GatewayError> {
+            Err(GatewayError::Upstream("not reached".into()))
+        }
+        async fn posix_read_floor(&self, _namespace_id: NamespaceId) -> Result<(), GatewayError> {
+            Err(GatewayError::ServiceUnavailable(
+                "I-V3 floor not met".into(),
+            ))
+        }
+    }
+
+    async fn compound_reply(ops: &[u32]) -> Vec<u8> {
+        let ctx = NfsContext::new(
+            NfsGateway::new(FloorRefusingGateway),
+            OrgId(uuid::Uuid::nil()),
+            NamespaceId(uuid::Uuid::from_u128(1)),
+        );
+        let mut w = XdrWriter::new();
+        w.write_opaque(&[]); // tag
+        w.write_u32(1); // minor version
+        w.write_u32(u32::try_from(ops.len()).unwrap());
+        for op in ops {
+            w.write_u32(*op); // args are never read: the gate refuses first
+        }
+        let body = w.into_bytes();
+        let header = RpcCallHeader {
+            xid: 7,
+            program: 100_003,
+            version: 4,
+            procedure: 1,
+        };
+        dispatch_compound(
+            &header,
+            &mut XdrReader::new(&body),
+            &ctx,
+            &SessionManager::new(),
+        )
+        .await
+    }
+
+    fn tail_u32s(reply: &[u8], n: usize) -> Vec<u32> {
+        reply[reply.len() - 4 * n..]
+            .chunks(4)
+            .map(|c| u32::from_be_bytes(c.try_into().unwrap()))
+            .collect()
+    }
+
+    /// I-V3: an unmet read floor refuses the COMPOUND at its first reading
+    /// or mutating op with NFS4ERR_DELAY, before that op runs. SETATTR's
+    /// result carries its (empty) `attrsset` bitmap after the status; a
+    /// void-on-error op's does not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unmet_read_floor_delays_the_compound_before_its_first_op() {
+        let reply = compound_reply(&[op::SETATTR]).await;
+        assert_eq!(
+            tail_u32s(&reply, 4),
+            vec![1, op::SETATTR, nfs4_status::NFS4ERR_DELAY, 0],
+            "one result: SETATTR, DELAY, empty attrsset"
+        );
+        let reply = compound_reply(&[op::LOOKUP]).await;
+        assert_eq!(
+            tail_u32s(&reply, 3),
+            vec![1, op::LOOKUP, nfs4_status::NFS4ERR_DELAY],
+        );
+        // Filehandle plumbing alone does not take the barrier.
+        let reply = compound_reply(&[op::PUTROOTFH]).await;
+        assert_eq!(
+            tail_u32s(&reply, 2),
+            vec![op::PUTROOTFH, nfs4_status::NFS4_OK]
+        );
     }
 }

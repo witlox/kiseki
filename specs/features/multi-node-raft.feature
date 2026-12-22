@@ -475,6 +475,50 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     And within 30 seconds the acknowledged object is readable from the new leader
     And the killed node is restarted and rejoins the cluster
 
+  # I-V3 falsifier: a POSIX read on any node sees every write acknowledged
+  # before it (theorem (R); ADR-013 "open() on any node"). An S3 write is
+  # acknowledged before incorporation (ADR-047); a POSIX read on a node
+  # whose store has not applied it waits for the shard leader's read
+  # barrier and answers NFS4ERR_DELAY, never NOENT. One attempt per read:
+  # a retry would absorb the lag the lemma is about.
+  @integration @multi-node @cross-node @lemma:I-V3
+  Scenario: A POSIX read on a lagging follower waits for an acknowledged write (I-V3)
+    Given a 3-node kiseki cluster
+    And one follower's hydrator is paused
+    When a client S3 PUTs an object to the leader and it is acknowledged
+    Then one NFSv4 LOOKUP+READ of it on the paused follower answers NFS4ERR_DELAY
+    When the follower's hydrator is resumed
+    Then within 15 seconds an NFSv4 LOOKUP+READ of it on the paused follower returns its body
+
+  # I-V3, the leader half: the write is acknowledged on the intent quorum
+  # but not yet incorporated, so no store anywhere holds it. The read
+  # barrier waits for the leader to incorporate every intent pending when
+  # the read began; a barrier that returned the tip without that drain
+  # would let a follower answer NOENT.
+  @integration @multi-node @cross-node @lemma:I-V3
+  Scenario: A POSIX read waits for an acknowledged write the leader has not incorporated (I-V3)
+    Given a 3-node kiseki cluster
+    And the leader's incorporation is paused
+    When a client S3 PUTs an object to the leader and it is acknowledged
+    Then one NFSv4 LOOKUP+READ of it on a follower answers NFS4ERR_DELAY
+    When the leader's incorporation is resumed
+    Then within 15 seconds an NFSv4 LOOKUP+READ of it on a follower returns its body
+
+  # I-V3, the intent the leader does not hold: with the leader refusing
+  # incoming intents, a PUT through a follower is acknowledged on the two
+  # followers alone. The read barrier must pull it into the leader by a
+  # recovery round that started after the read; a barrier that only
+  # drained the leader's own intents would let the other follower answer
+  # NOENT, and the write would stay unincorporated until an election.
+  @integration @multi-node @cross-node @lemma:I-V3
+  Scenario: A POSIX read sees a write acknowledged without the leader (I-V3)
+    Given a 3-node kiseki cluster
+    And the leader has its incoming intents denied
+    When a client S3 PUTs an object to a follower and it is acknowledged
+    Then one NFSv4 LOOKUP+READ of it on the other follower answers NFS4ERR_DELAY or its body
+    And within 15 seconds an NFSv4 LOOKUP+READ of it on the other follower returns its body
+    And all nodes' incoming intents are allowed
+
   # I-X3 falsifier: a replica's composition store stays reconstructible
   # from its shard's retained deltas. The watermark round prunes only to
   # the minimum hydrator position over every voter; a follower held behind

@@ -291,6 +291,7 @@ impl<G: GatewayOps> KisekiFuse<G> {
             composition_id: *composition_id,
             offset,
             length: u64::from(size),
+            surface: kiseki_gateway::ops::ReadSurface::Object,
         }))
         .map(|r| r.data)
         .map_err(|_| libc_eio())
@@ -329,6 +330,7 @@ impl<G: GatewayOps> KisekiFuse<G> {
                     composition_id: old_composition_id,
                     offset: 0,
                     length: old_size,
+                    surface: kiseki_gateway::ops::ReadSurface::Object,
                 }))
                 .map(|r| r.data)
                 .map_err(|_| libc_eio())?

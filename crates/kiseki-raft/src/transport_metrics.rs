@@ -58,6 +58,10 @@ pub mod op {
     /// pulled by a replica whose hydrator halted on a pruned log. MUST
     /// equal `kiseki_log::intent_sync::SHARD_BASE_PAGE_TAG`.
     pub const SHARD_BASE_PAGE: &str = "shard_base_page";
+    /// I-V3 aux tag `read_barrier`: a POSIX read on a follower asking the
+    /// shard leader for the position its store must reach. MUST equal
+    /// `kiseki_log::intent_sync::READ_BARRIER_TAG`.
+    pub const READ_BARRIER: &str = "read_barrier";
     /// Unknown / unrecognized tag.
     pub const UNKNOWN: &str = "unknown";
 }

@@ -1038,6 +1038,7 @@ impl ServerImpl {
             composition_id: comp,
             offset: req.range_start,
             length,
+            surface: crate::ops::ReadSurface::Object,
         };
         let resp = self.ops.read(read_req).await.map_err(map_gateway_error)?;
         Ok(np::GetObjectResponse {
@@ -1115,6 +1116,7 @@ impl ServerImpl {
                 composition_id: comp,
                 offset: 0,
                 length: 0,
+                surface: crate::ops::ReadSurface::Object,
             })
             .await
             .map_err(map_gateway_error)?;

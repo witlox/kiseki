@@ -13975,3 +13975,160 @@ I-WA8 build runs before merge.
   `gc_boundary > 1`.
 - **Process fix:** before an item starts, grep the parity file for the
   lemma ID and for every D-number its row cites.
+
+#### I-V3, design (2026-12-22, combined order after I-V1)
+
+Lemma I-V3. Unit `inplace_view_pin_kernel` (new function). No bridge yet.
+This is the architect pass, read-only, recorded as decided.
+- **Framing.** POSIX writes are never fast-acked (`ops.rs:64`, ADR-047
+  F-3). I-V3's `ackIntent` case is therefore cross-surface: write
+  through S3 or native, read through POSIX. The same-surface case
+  (NFS write, read through another node) is I-CS1's `ackSync` conjunct.
+  One mechanism closes both.
+- **Mechanism: (i), a leader barrier.** A POSIX read on any node first
+  gets a barrier from the shard leader. The leader:
+  1. snapshots its pending intents (MF-3 puts every acked intent in the
+     leader's store);
+  2. waits until none of them is still pending;
+  3. confirms leadership with openraft `ReadIndex`;
+  4. returns its tip.
+
+  The reading node then waits until its hydrator's `last_applied` reaches
+  that tip.
+- **Rejected:**
+  - (ii), serving the overlay, makes `I_s` visible (D5, and the
+    2026-12-15 strike of ADR-047 §6);
+  - (iii), a client token, is I-V5's mechanism, and NFS cannot carry one.
+- No ADR conflict: ADR-013 ("open() on any node"), and ADR-040 §D7's
+  retry budget is reused.
+- **Decision point:**
+  `view_pin_kernel::posix_read_floor_met(applied, required) = applied ≥ required`.
+- **Scope of WIRED:** NFS and pNFS reads (the gateway read, LOOKUP,
+  GETATTR, READDIR). S3 and native reads stay ungated: object semantics,
+  and the I-L2 scenario requires S3 followers to answer 404.
+- **Not ENFORCED until:**
+  - a bridge with hypotheses H1, barrier soundness, and H2, the served
+    state is `viewAt applied` (I-V2, UNBUILT);
+  - FUSE coverage. FUSE writes are fast-acked and its reads are
+    ungated: `specs/escalations/2026-12-22-fuse-writes-fast-acked-and-reads-ungated.md`.
+- `last_written_seq` is deleted. It is never written, it is per node,
+  and it compares a `kiseki-view` watermark rather than the store the
+  read is served from.
+- **Architect default (owner may reverse): accept the per-read barrier
+  cost on POSIX.** Every POSIX read pays a leader round trip, a
+  `ReadIndex` heartbeat and a backlog drain. Concurrent barriers per
+  shard are coalesced, and the cost is owed a measurement.
+- **Analyst note owed:** `invariants.md:85` says "the stream processor
+  enforces it". Under D27a = (a) the gateway enforces it.
+- **Build order:**
+  1. kernel and Spec contract;
+  2. `LogOps::read_barrier`, leader and aux-RPC follower;
+  3. gateway `ReadSurface::Posix` and the floor wait;
+  4. NFS and pNFS callers, with `ServiceUnavailable` → NFS4ERR_DELAY;
+  5. delete `last_written_seq`;
+  6. two `@lemma:I-V3` scenarios (follower hydrator paused; leader
+     incorporation paused), mutants on the kernel and on the drain.
+
+**I-V3 → WIRED (2026-12-22), built per the design above.**
+- Kernel: `view_pin_kernel::posix_read_floor_met`, the unit's 7th body.
+  Spec contract `PosixReadFloorContract`; the single-unit Anneal run
+  passed.
+- Log: `LogOps::read_barrier`. The default is 0 for stores without a
+  Raft group.
+  - `RaftShardStore::posix_read_barrier` serves it on the leader with
+    `leader_read_barrier`.
+  - Followers forward it over the new `read_barrier` aux tag.
+  - The barrier refuses until the supervisor's election recovery has
+    finished (a new per-shard `read_recovered` flag).
+  - `SealedLog` and `InstrumentedLogOps` forward it. A wrapper relying on
+    the default would silently drop the floor.
+- Gateway: `ReadRequest.surface` (`ReadSurface::{Object, Posix}`),
+  `await_posix_read_floor`, and `GatewayOps::posix_read_floor`.
+  - NFS READ and pNFS DS READ are `Posix`. NFSv4 GETATTR, OPEN-by-name,
+    LOOKUP and READDIR call the floor.
+  - Not reaching the floor maps to `NFS4ERR_DELAY`, never to `NOENT` or
+    `IO`.
+  - The barrier call is bounded by the read budget.
+- `last_written_seq` deleted.
+- Tests:
+  - gateway `posix_read_waits_for_the_leaders_barrier`;
+  - two `@lemma:I-V3` scenarios.
+- Four mutants killed: `I-V3`, `I-V3-read-ungated` (unit), and
+  `I-V3-floor-off-bdd`, `I-V3-barrier-skips-drain` (one scenario each).
+- The unit test was written after the code. Its red evidence is the two
+  mutants, not a pre-change run.
+- The NFS client's `read_by_name` error now names the LOOKUP status.
+- **BDD harness trap:** `KISEKI_SCENARIO_FILTER=… eval "$CMD"` under zsh
+  does not export the filter. The whole suite then runs, and a failing
+  pause scenario leaves the shared cluster paused, breaking later
+  scenarios. Export the variable, or use `KISEKI_TAG_FILTER`.
+- Lemma gate: **12 ENFORCED / 18 WIRED / 15 UNBUILT.**
+
+**I-V3 adversary review (2026-12-22): does not hold. Fixing before merge.**
+- **C1, Critical.** The design premise "MF-3 puts every acked intent in
+  the leader's store" is false. Three cases ack an intent the leader
+  lacks:
+  - the leader hop fails and the rescue fills the quorum from followers
+    (`intent_fan_coalescer.rs:409-531`);
+  - the leader is unknown;
+  - a stale leader id sends the fan to a deposed node after the new
+    leader's recovery gather.
+
+  The barrier's snapshot then misses the intent.
+- **Architect default (owner may reverse), chosen over the two
+  alternatives:**
+  - The barrier asks the supervisor for an **on-demand recovery round**
+    and waits for one that *started after the request*.
+  - That round is the election-recovery gather. It takes the union of
+    pending intents on at least RF − min_acks + 1 replicas, which
+    intersects every ack quorum. The intents restored into the leader's
+    store are then drained as before.
+  - One round serves every request made before it started, which is
+    the coalescing the design promised.
+  - This also gives the R4 orphan a pull path whenever a POSIX read
+    touches the shard.
+- **Rejected:**
+  - requiring the leader's ack for quorum, which still loses to a stale
+    leader that does not yet know it was deposed;
+  - a per-read gather inside the barrier, which duplicates the
+    committer's recovery outside its thread.
+- **Fixes in the same PR:**
+  - H2: NFSv3 maps an unmet floor to JUKEBOX and gates LOOKUP, GETATTR
+    and READDIR.
+  - H3: NFSv4 gates once at COMPOUND start, before any op (a mutation
+    must not run and then answer DELAY).
+  - M1: shards without a durable intent store, which have no supervisor
+    and accept no fast-acked writes, skip recovery and drain.
+  - M2: the gateway's barrier retry backs off.
+  - L2: retire drops the shard's barrier state.
+- **H1 (leadership flap unseen by the supervisor):** no longer a hole for
+  I-V3, because every barrier waits for a fresh recovery round. It stays
+  a pre-existing I-L2 concern for the committer itself (owed).
+- **Stated as owed:**
+  - M3: the node-local `dir_index` fast path can serve a name another
+    surface overwrote. This is part of the H2 hypothesis, I-V2.
+  - M4: one stalled delta holds POSIX reads on the whole shard.
+  - L1: lower-HLC starvation, capped at 5 s.
+- Also corrected: the ADR-047 committer-redesign escalation's sentence
+  "a stale-leader fan is caught by the new leader's election recovery"
+  is false when the fan lands after the gather.
+
+**I-V3 fix re-check (2026-12-22).**
+- Verdicts: H1, H2, M1, M2 and L2 fixed; C1 and H3 partially fixed.
+- **Fixed in this PR:**
+  - The ancient-intent filter could drop an acked-but-unincorporated
+    orphan, and the round still served barriers. A round that drops one
+    now serves none: the read answers DELAY.
+  - The COMPOUND gate's DELAY result for SETATTR lacked SETATTR4res's
+    `attrsset` bitmap, a truncated XDR reply. Fixed, with a test and two
+    mutants.
+- **Stated as owed:**
+  - the stale recovery `cluster_size` while a drain promotes a learner
+    (pre-existing);
+  - serial recovery gathers with no aux-RPC timeout found;
+  - NFSv3 name-resolving mutations ungated;
+  - the barrier-registration window before the supervisor inserts its
+    entry (it fails open, for microseconds);
+  - `ReadSurface::default()` fails open.
+- `make verify-lean` passed after the main build: 158 declarations
+  audited, 0 sorryAx, the formal verification suite passed.

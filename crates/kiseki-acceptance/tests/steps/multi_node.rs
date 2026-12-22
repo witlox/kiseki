@@ -1291,6 +1291,166 @@ async fn then_followers_cannot_read_yet(w: &mut KisekiWorld) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// I-V3: a POSIX read on any node sees every write acknowledged before it.
+//
+// An S3 write is acknowledged on the intent quorum, before incorporation
+// (ADR-047). A POSIX read on a node whose store has not applied it must
+// wait (NFS4ERR_DELAY), never answer NOENT. Each LOOKUP+READ below is ONE
+// attempt: a retry loop would absorb the very lag the lemma is about.
+// ---------------------------------------------------------------------------
+
+/// The node an I-V3 step reads through: the paused follower, or the first
+/// follower when the leader's incorporation is what is held.
+async fn i_v3_reader(w: &KisekiWorld, which: &str) -> u64 {
+    if which == "the paused follower" {
+        return paused_follower(w);
+    }
+    if which == "the other follower" {
+        let writer: u64 = w.cluster.name_index_state["v3_writer"]
+            .parse()
+            .expect("v3_writer");
+        let leader: u64 = w.cluster.name_index_state["v3_leader"]
+            .parse()
+            .expect("v3_leader");
+        return (1..=3)
+            .find(|id| *id != writer && *id != leader)
+            .expect("no other follower");
+    }
+    let guard = cluster(w);
+    let leader = guard.leader_id().await.expect("no leader");
+    (1..=3).find(|id| *id != leader).expect("no follower")
+}
+
+async fn nfs_read_once(w: &KisekiWorld, node_id: u64, name: &str) -> Result<Vec<u8>, String> {
+    let port = cluster(w).node(node_id).ports.nfs_tcp;
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().expect("nfs addr");
+    let nfs = kiseki_client::remote_nfs::v4::Nfs4Client::v41(addr);
+    nfs.read_by_name(name, 1 << 20)
+        .await
+        .map_err(|e| format!("{e}"))
+}
+
+#[then(
+    regex = r"^one NFSv4 LOOKUP\+READ of it on (the paused follower|the other follower|a follower) answers NFS4ERR_DELAY$"
+)]
+async fn then_nfs_lookup_delays(w: &mut KisekiWorld, which: String) {
+    let key = w.cluster.name_index_state["l2_key"].clone();
+    let node = i_v3_reader(w, &which).await;
+    let outcome = nfs_read_once(w, node, &key).await;
+    match outcome {
+        // NFS4ERR_DELAY (10008), as the op status or the COMPOUND's.
+        Err(e) if e.contains("10008") => {}
+        other => panic!(
+            "I-V3: node-{node} must answer NFS4ERR_DELAY for {key}, acknowledged but not yet \
+             applied there; got {other:?} (\"LOOKUP: 2\" is NOENT: the acked write was missed)"
+        ),
+    }
+}
+
+#[given("the leader has its incoming intents denied")]
+async fn given_leader_denies_intents(w: &mut KisekiWorld) {
+    let leader = cluster(w).leader_id().await.expect("no leader");
+    set_node_intent_deny(w, leader, true).await;
+    w.cluster
+        .name_index_state
+        .insert("v3_leader".to_owned(), leader.to_string());
+}
+
+/// I-V3 / review C1: an S3 PUT through a follower whose leader hop is
+/// refused is acknowledged on the two followers alone, so the leader's
+/// intent store does not hold it.
+#[when("a client S3 PUTs an object to a follower and it is acknowledged")]
+async fn when_put_acked_on_follower(w: &mut KisekiWorld) {
+    let key = format!("v3-{}", unique_key());
+    let body = format!("body-{key}");
+    let leader: u64 = w.cluster.name_index_state["v3_leader"]
+        .parse()
+        .expect("v3_leader");
+    let writer = (1..=3).find(|id| *id != leader).expect("no follower");
+    {
+        let guard = cluster(w);
+        let node = guard.node(writer);
+        let url = s3_node_url(node, &key);
+        let resp = node
+            .http
+            .put(&url)
+            .body(body.clone().into_bytes())
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("PUT {url}: {e}"));
+        let status = resp.status();
+        assert!(
+            status.is_success(),
+            "node-{writer} must acknowledge on the two followers' intent quorum; got {status}: {}",
+            resp.text().await.unwrap_or_default(),
+        );
+    }
+    let s = &mut w.cluster.name_index_state;
+    s.insert("l2_key".to_owned(), key);
+    s.insert("l2_body".to_owned(), body);
+    s.insert("v3_writer".to_owned(), writer.to_string());
+}
+
+#[then(
+    regex = r"^one NFSv4 LOOKUP\+READ of it on (the paused follower|the other follower|a follower) answers NFS4ERR_DELAY or its body$"
+)]
+async fn then_nfs_lookup_delays_or_serves(w: &mut KisekiWorld, which: String) {
+    let key = w.cluster.name_index_state["l2_key"].clone();
+    let body = w.cluster.name_index_state["l2_body"].clone();
+    let node = i_v3_reader(w, &which).await;
+    let outcome = nfs_read_once(w, node, &key).await;
+    match outcome {
+        Ok(ref data) if data == body.as_bytes() => {}
+        Err(ref e) if e.contains("10008") => {}
+        other => panic!(
+            "I-V3: node-{node} answered {other:?} for {key}, acknowledged before the read; \
+             only NFS4ERR_DELAY or the body is allowed (\"LOOKUP: 2\" is NOENT: the read barrier \
+             missed an intent the leader does not hold)"
+        ),
+    }
+}
+
+#[when("the leader's incorporation is resumed")]
+async fn when_leader_incorporation_resumed(w: &mut KisekiWorld) {
+    let guard = cluster(w);
+    let leader = guard.leader_id().await.expect("no leader");
+    let node = guard.node(leader);
+    let url = node.admin_url("admin/test/incorporate/pause/0");
+    let resp = node
+        .http
+        .post(&url)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("POST {url}: {e}"));
+    assert!(
+        resp.status().is_success(),
+        "incorporate resume knob {url}: {}",
+        resp.status()
+    );
+}
+
+#[then(
+    regex = r"^within (\d+) seconds an NFSv4 LOOKUP\+READ of it on (the paused follower|the other follower|a follower) returns its body$"
+)]
+async fn then_nfs_lookup_returns_body(w: &mut KisekiWorld, secs: u64, which: String) {
+    let key = w.cluster.name_index_state["l2_key"].clone();
+    let body = w.cluster.name_index_state["l2_body"].clone();
+    let node = i_v3_reader(w, &which).await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        let outcome = nfs_read_once(w, node, &key).await;
+        match outcome {
+            Ok(data) if data == body.as_bytes() => return,
+            other => assert!(
+                std::time::Instant::now() < deadline,
+                "I-V3: node-{node} did not serve {key} within {secs}s: {other:?}"
+            ),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
 #[then(regex = r"^within (\d+) seconds the acknowledged object is readable from the new leader$")]
 async fn then_acked_object_readable(w: &mut KisekiWorld, secs: u64) {
     let key = w.cluster.name_index_state["l2_key"].clone();

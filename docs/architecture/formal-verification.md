@@ -36,7 +36,7 @@ Read every "proves" below as Specified-and-Proven. Whether a rule is **Enforced*
                     │   (verification/protocols/*.lean)      │  recovery; bridged to the lemmas
                     ├────────────────────────────────────────┤
                     │   Lean 4 + Anneal In-Place MIR Proofs  │  Exhaustive total correctness &
-                    │   (25 units, 166 live Rust functions)  │  memory frame laws over 2^64+ inputs
+                    │   (25 units, 167 live Rust functions)  │  memory frame laws over 2^64+ inputs
                     ├────────────────────────────────────────┤
                     │   BDD & Multi-Node Integration         │  End-to-end Raft, gRPC, S3, NFS &
                     │   (kiseki-acceptance, Docker Compose)  │  FUSE cluster workflows (ADR-037)
@@ -48,7 +48,7 @@ Read every "proves" below as Specified-and-Proven. Whether a rule is **Enforced*
 
 Kiseki's formal verification suite operates at three layers:
 
-1. **In-place compiled Rust MIR proofs (`verification/inplace_*/`)**: 25 Anneal units verifying **166 live production Rust functions** across 13 workspace crates (`kiseki-common`, `kiseki-block`, `kiseki-chunk`, `kiseki-log`, `kiseki-control`, `kiseki-crypto`, `kiseki-view`, `kiseki-audit`, `kiseki-advisory`, `kiseki-proto`, `kiseki-gateway`, `kiseki-fuse`, and `kiseki-client`), proving:
+1. **In-place compiled Rust MIR proofs (`verification/inplace_*/`)**: 25 Anneal units verifying **167 live production Rust functions** across 13 workspace crates (`kiseki-common`, `kiseki-block`, `kiseki-chunk`, `kiseki-log`, `kiseki-control`, `kiseki-crypto`, `kiseki-view`, `kiseki-audit`, `kiseki-advisory`, `kiseki-proto`, `kiseki-gateway`, `kiseki-fuse`, and `kiseki-client`), proving:
    - **Total termination (`¬ Diverges`)**: Every verified function terminates in a finite number of MIR steps.
    - **Absence of panics and UB (`WellFormed`)**: no division-by-zero faults, out-of-bounds accesses, misaligned pointer dereferences, or uninitialized reads occur for any valid input. **The trap-checked build is not the proven MIR.** Every receipt records `"overflow_checks": false` and `"panic": "unwind"`. Every workspace profile builds with `overflow-checks = true`, and release also uses `panic = "abort"` (`Cargo.toml`). So no shipped build is the MIR that was proven. What still carries over: where a contract pins an operation's result exactly (for example `endOff = off + len` in `SatisfiesEndSaturating`), a wrapped result would falsify the post, so that operation cannot wrap, and the checked build cannot trap there. Operations whose results no contract pins rest on the hand audit of 2026-12-11, which covered the 21 kernels of that date. Functions appended since were not part of it. See D37 in `specs/implementation/enforcement-parity.md`.
    - **Exact relational postconditions (`Behavior` & `SatisfiesPost`)**: Return values and mutated `CallerMemory` allocations satisfy declarative specifications authored directly from `specs/invariants.md` and Kiseki's ADRs.
