@@ -137,7 +137,8 @@ pub fn verify_and_decode(
     signed_input.extend_from_slice(body);
     hmac::verify(&mac_key, &signed_input, tag).map_err(|_| DekFetchTicketError::HmacInvalid)?;
 
-    if inner.tenant_id != *presenting_tenant {
+    // I-T1: decided by the verified kernel.
+    if !crate::mem_gateway::same_tenant(inner.tenant_id, *presenting_tenant) {
         return Err(DekFetchTicketError::TenantMismatch);
     }
     if now_ms >= inner.expires_at_millis_since_epoch {

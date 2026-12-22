@@ -14683,3 +14683,70 @@ No shipped surface gives an `.ok` POSIX read that misses an acked intent.
     confirmation into the POSIX floor before either of those switches
     changes.
 - **The falsifier** should assert the stranded key, not only the tip.
+
+**I-T1 UNBUILT → WIRED (2026-12-22), pending adversary review.**
+
+**Selection.** I-T1 already had a unit and a bridge. Its kernel,
+`is_same_tenant_u128`, had no production caller, and the gateway compared
+tenants inline at seven sites.
+
+**What was built:**
+- `mem_gateway.rs::same_tenant` calls the kernel. All seven sites (read,
+  write namespace owner, delete, bind, lookup, list) go through it.
+- Test `native::server::tests::a_tenant_cannot_read_another_tenants_object`:
+  tenant B, with a certificate matching its own payload tenant, asks for
+  A's composition. The test asserts the ownership refusal:
+  `Unauthenticated`, "tenant mismatch".
+- Mutant `I-T1` (= `I-T1-kernel-bypassed`) is killed.
+
+**Found on the way.** With the compare disabled, the read still fails, at
+AEAD: the DEK derivation binds the tenant (I-K4). The kernel decides the
+first of two barriers, so the test asserts which barrier refused. A test
+that only checked that no data came back would not have killed the mutant.
+
+**Not ENFORCED:**
+- there is no `@lemma:I-T1` scenario;
+- the bridge's hypothesis concerns client-cache admission, and reading it
+  as "FUSE's page cache is filled only from reads that pass this check" is
+  an architect mapping;
+- S3 still serves every request as the bootstrap tenant (escalation
+  2026-12-15, row 1).
+
+**Gate:** 14 ENFORCED, 18 WIRED, 13 UNBUILT.
+
+**I-T1: adversary review (2026-12-22).**
+
+**Verdict:** WIRED holds for the code. The refactor preserves behaviour,
+and the kernel is symmetric. Under TLS, a native request binds the
+certificate SAN to the payload tenant, so it reaches `same_tenant`.
+
+**Corrections applied:**
+- **High: the "two barriers" text was false.** The decrypt cache is keyed
+  by chunk id alone, filled by every read and by inline writes, with a 30 s
+  TTL. It serves without the tenant-bound AEAD open, so for a warm chunk
+  the ownership check is the only barrier.
+  - The test now reads as A first, warming the cache.
+  - The mutant then hands B A's plaintext ("tenant A only"), and the test
+    catches it.
+  - The row and this file no longer claim AEAD refuses either way.
+- **Two inline compares were missed.** `native/multipart_upload_id.rs` and
+  `native/dek_fetch_ticket.rs` now go through `same_tenant` too, so "every
+  check in the gateway crate" is true.
+- **Cleanups:** the doc comment of `gateway_read_retry_budget` had been
+  split by the new helper, and is restored. The duplicate patch
+  `I-T1-kernel-bypassed` is removed, leaving `I-T1.patch` regenerated
+  against the new helper.
+- **Recorded in the row:** the binding holds only under TLS. A plaintext
+  cluster's `dev` SAN accepts any payload tenant.
+
+**Owed:**
+- **Existence oracle (pre-existing, Medium).** A foreign id is refused at
+  once, while a missing id waits out the retry budget; delete behaves the
+  same way. Ids are UUIDv4.
+  - **Default:** answer a foreign id exactly as a missing one, as the
+    write path already does for namespaces.
+- Compares outside the gateway were not assessed:
+  - `keymanager/tenant_grpc.rs:184`
+  - `raft/state_machine.rs:300`
+  - `control/shard_topology.rs:479`
+  - `iam.rs:220`
