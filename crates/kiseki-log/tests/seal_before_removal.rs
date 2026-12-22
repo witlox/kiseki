@@ -10,7 +10,8 @@
 //! `RaftShardStore::seal_and_remove_member` must therefore leave the intent
 //! in the log by the time it returns. The test first shows that nothing
 //! else incorporates it: the leader's committer drains only its own store,
-//! and this term's election recovery has already run (the sentinel drained).
+//! this term's election recovery has already run (the sentinel drained), and
+//! the periodic pull is switched off here.
 //!
 //! What it models: at 4 voters the coalescer needs 3 copies, so an intent
 //! on {B, C} alone is one acked at 3 voters before a drain promoted the
@@ -121,6 +122,8 @@ fn intent(s: PerspectiveSeq) -> WriteIntent {
 #[ignore = "slow: 4-node Raft election, recovery round and membership change"]
 fn a_removed_voters_acked_intent_is_in_the_log_before_it_leaves() {
     std::env::remove_var("KISEKI_MIN_ACKS"); // default 2
+                                             // The leader's periodic pull (I-L2) would hide what this test isolates.
+    std::env::set_var("KISEKI_INTENT_PULL_INTERVAL_MS", "3600000");
     let ports = find_ports(4);
     let peers: BTreeMap<u64, String> = ports
         .iter()

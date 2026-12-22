@@ -662,22 +662,36 @@ impl TransportIntentGatherer {
     }
 }
 
+/// Per-peer bound on a pending-intent gather. Generous: a peer's whole
+/// backlog travels in one answer, and a voter omitted here counts against
+/// the recovery threshold.
+const INTENT_GATHER_PEER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl PeerIntentGatherer for TransportIntentGatherer {
     async fn gather_pending(&self) -> Result<Vec<(NodeId, Vec<WriteIntent>)>, IntentError> {
-        let peers = self.current_peers();
-        let mut out = Vec::with_capacity(peers.len());
-        for peer in &peers {
-            // postcard(Vec<WireIntent>) on the wire.
-            let resp: Result<Vec<WireIntent>, _> = rpc_call_aux(
-                &peer.addr,
-                self.shard_id,
-                INTENT_GATHER_PENDING_TAG,
-                self.tls_config.as_ref(),
-                &(),
-            )
+        // Concurrent, each under its own timeout: a peer that hangs is
+        // omitted like one that is down, and costs the round one timeout.
+        let answers =
+            futures::future::join_all(self.current_peers().into_iter().map(|peer| async move {
+                // postcard(Vec<WireIntent>) on the wire.
+                let resp = tokio::time::timeout(
+                    INTENT_GATHER_PEER_TIMEOUT,
+                    rpc_call_aux::<_, Vec<WireIntent>>(
+                        &peer.addr,
+                        self.shard_id,
+                        INTENT_GATHER_PENDING_TAG,
+                        self.tls_config.as_ref(),
+                        &(),
+                    ),
+                )
+                .await;
+                (peer, resp)
+            }))
             .await;
+        let mut out = Vec::with_capacity(answers.len());
+        for (peer, resp) in answers {
             match resp {
-                Ok(wire) => {
+                Ok(Ok(wire)) => {
                     // A decode fault on an otherwise-reachable peer IS an error
                     // (a protocol/version bug, not an absent peer): surface it
                     // so the committer logs + retries rather than silently
@@ -688,14 +702,17 @@ impl PeerIntentGatherer for TransportIntentGatherer {
                         .collect::<Result<Vec<_>, _>>()?;
                     out.push((peer.node_id, intents));
                 }
-                Err(e) => {
-                    tracing::debug!(
-                        node = peer.node_id.0,
-                        addr = %peer.addr,
-                        error = %e,
-                        "IntentSync gather_pending: peer unreachable, skipping",
-                    );
-                }
+                Ok(Err(e)) => tracing::debug!(
+                    node = peer.node_id.0,
+                    addr = %peer.addr,
+                    error = %e,
+                    "IntentSync gather_pending: peer unreachable, skipping",
+                ),
+                Err(_) => tracing::debug!(
+                    node = peer.node_id.0,
+                    addr = %peer.addr,
+                    "IntentSync gather_pending: peer timed out, skipping",
+                ),
             }
         }
         Ok(out)

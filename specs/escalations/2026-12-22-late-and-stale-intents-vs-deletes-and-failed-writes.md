@@ -1,0 +1,92 @@
+# Late, stale and failed intents: five ways a write can come out wrong
+
+**Status** (2026-12-22): **open**. All five predate the leader's intent
+pull (I-L2). The adversary reviews of the pull found them. Each was
+confirmed by reading the code; none has been reproduced. Architect
+defaults are given per item, and the owner may reverse them. None is built.
+
+## 1. A delete can be undone by an earlier write that lands after it
+
+- A `Delete` delta is written synchronously and carries no perspective seq.
+  The hydrator unbinds the name unconditionally and clears its seq stamp
+  (`crates/kiseki-composition/src/hydrator.rs::stage_delete`).
+- **Sequence:** a PUT is acknowledged but not yet in the log. A DELETE,
+  served from the ingress node's overlay, commits first. The PUT's delta
+  lands next, finds no seq stamp, and binds the name again. The deleted
+  object is back on every node.
+- **Window:** about one committer tick when the leader holds the intent.
+  When the leader missed it, the window is the pull interval (5 s default);
+  before the pull it lasted until an election or a POSIX read.
+- **Default:** `delete` meets the leader's read barrier
+  (`await_posix_read_floor`) before it emits its delta. The barrier drains
+  every write acknowledged before it, so the delete lands after them. Cost:
+  one barrier per delete, and a delete then fails wherever item 4 blocks the
+  barrier. The alternative, a seq tombstone per deleted name,
+  needs its own garbage collection.
+
+## 2. A returning leader re-applies its own old intents
+
+- `recovery_views` filters what the *peers* sent.
+  `ShardCommitter::recover` and `PipelinedCommitter::drain_tick` also take
+  the leader's own store, unfiltered.
+- The state machine's ancient gate compares the entry's **log index** with
+  the cutoff (`apply_one_incorporate`). A resubmitted intent gets a new
+  index, so the gate cannot catch it.
+- **Sequence:** a node goes down holding pending intents, stays down past
+  the 60 s dedup window, returns and becomes leader. It submits them again:
+  chunk references are counted twice, and a deleted name can come back.
+- This is ADR-047 Finding AA, which PART 8 meant to close.
+- **Default:** apply the recovery filter to the local store too, at the
+  start of a term. This shares item 4's weakness.
+
+## 3. A write the client was told failed can appear, without its data
+
+- The chunk fan and the intent fan run together
+  (`crates/kiseki-gateway/src/mem_gateway.rs`, `try_join!`). The "chunks
+  before the intent" premise in `shard_committer.rs` and
+  `intent_committer.rs` is therefore false.
+- A failed write's intent stays in the stores it reached. The leader's drain
+  or its pull then puts it in the log. That is allowed for the metadata,
+  because a failed write's outcome is unknown to the client. It is not
+  harmless when the chunks missed their quorum: a failed overwrite can
+  replace a good version with one that cannot be read.
+- **Default:** send the intent only after the chunk quorum. This costs the
+  parallel fan's latency gain, so measure it first. Restricting the pull to
+  intents that could have reached `min_acks` was considered and rejected: it
+  would leave behind an acknowledged write whose other holder lost its disk.
+
+## 4. "Ancient" is a guess, and it drops real writes
+
+- A gathered intent carries no log index, so recovery calls it ancient when
+  the window has evicted and the seq predates the whole window. An
+  acknowledged write that never reached the log meets that test too, when
+  the leader keeps applying writes for 60 s while its pulls fail, or above
+  about 20,000 writes/s per shard. (An outage without a leader is safe: the
+  window only moves when a write is applied.)
+- A follower whose window moved past its pending intents while it was down,
+  or while it caught up by snapshot, keeps them: its self-prune goes by the
+  window. Each pull then drops them with a warning, which would hide a real
+  loss.
+- **It can also miss.** The test uses the lowest timestamp in the window. A
+  write that was applied late keeps that low, so a newer write that has
+  already left the window does not look ancient. If a returning voter still
+  holds it, the leader applies it again: chunk references are counted twice,
+  and a deleted object can come back. The periodic pull repeats this test
+  every 5 s, where only an election or a barrier used to.
+- **A round that drops an ancient intent serves no read barrier** (I-V3).
+  One such follower therefore makes every POSIX read and conditional write
+  on that shard fail as unavailable, for as long as it holds the intent.
+- **Default:** none yet. It needs a durable "already incorporated" answer
+  for any seq, not a window.
+
+## 5. A shard-base install leaves old in-memory names in front of new ones
+
+- A write's row and name wait in memory until its delta is hydrated
+  (`drain_pending`, called only from the hydrator's `poll`).
+  `lookup_by_name` reads that overlay first.
+- **Sequence:** a node takes a write of k, then its hydrator halts and
+  installs a shard base that already covers the write. The delta is never
+  replayed, so the overlay entry stays. When another node writes k again,
+  this node keeps answering with its old version until it restarts.
+- **Default:** after an install, drain every overlay row whose composition
+  the base contains or whose delta it covers.

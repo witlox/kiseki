@@ -7,8 +7,8 @@
 //! the client has already been acked (the ADR-047 decoupling).
 //!
 //! **`LeaderSink` (the redesign).** The stability watermark is gone. The shard
-//! LEADER is the sole incorporator: the durability fan *includes the leader*
-//! (so the leader holds every acked intent locally), and the leader's committer
+//! LEADER is the sole incorporator: the durability fan *tries the leader first*
+//! (an acked intent it missed is pulled from the voters), and its committer
 //! simply drains its OWN store ascending-by-perspective-seq into the Raft log
 //! in BATCHES of up to [`DRAIN_BATCH_CAP`] — no peer gossip, no majority
 //! watermark. There is exactly one writer (the Raft leader) appending; the
@@ -24,7 +24,7 @@
 //!    sink, then prunes the *successfully appended* seqs only.
 //! 3. [`recover_pending`] / [`restore_into`] — election recovery (gate-1 O2):
 //!    a new leader unions the pending sets across a `cluster_size − min_acks + 1`
-//!    gather before resuming, so it holds every acked intent.
+//!    gather before resuming, so it holds every intent acked before that.
 
 use std::collections::BTreeMap;
 
@@ -133,9 +133,9 @@ impl Committer {
     /// Run one drain-all committer pass (`LeaderSink` steady state, PART 8).
     ///
     /// The caller MUST be the shard leader (the leader-only supervisor enforces
-    /// this — see `RaftShardStore`). The leader holds every acked intent in its
-    /// own store (the durability fan includes the leader), so it incorporates
-    /// purely from `store`:
+    /// this — see `RaftShardStore`). An acked intent the leader
+    /// missed is restored into `store` first (recovery, or the periodic pull),
+    /// so this incorporates purely from `store`:
     ///
     /// 1. Read ALL pending intents from the store — **no floor filter** (PART 6
     ///    bug: a global floor silently drops legitimate older-seq writes from
@@ -278,15 +278,13 @@ pub fn recover_pending(
 /// can incorporate them. Idempotent: re-running with the same set is a no-op
 /// (the store keys by perspective-seq). Returns the number newly inserted.
 ///
-/// Recovery only rebuilds the pending set; it does **not** filter against the
-/// log. The committer's F-2 `seq > max_incorporated` floor — not recovery — is
-/// what drops anything already in the Raft log on the next [`Committer::run`].
+/// It does **not** filter against the log. The caller drops what the dedup
+/// window already holds, and the state machine's duplicate gate catches the
+/// rest.
 ///
-/// "Newly inserted" is measured by perspective-seq, not by
-/// [`PutOutcome`]: a keyless re-restore of the same seq returns
-/// [`PutOutcome::Recorded`] (the store overwrites the row in place) yet adds
-/// nothing, so the count is taken against the pre-existing seq set. This keeps
-/// the return honest for both keyed and keyless intents.
+/// A seq the store already holds is skipped, not re-put: the periodic pull
+/// gathers the whole backlog each time, and a put takes the lock the ack path
+/// uses.
 ///
 /// # Errors
 /// Propagates [`IntentError`] from [`IntentStore::pending`] or
@@ -295,9 +293,6 @@ pub fn restore_into(
     target: &dyn IntentStore,
     recovered: &[WriteIntent],
 ) -> Result<usize, IntentError> {
-    // Snapshot the seqs already present so the count reflects genuine first
-    // insertions (the store keys by perspective-seq; a keyless put of an
-    // existing seq overwrites in place and still reports `Recorded`).
     let existing: std::collections::BTreeSet<PerspectiveSeq> = target
         .pending()?
         .into_iter()
@@ -305,11 +300,11 @@ pub fn restore_into(
         .collect();
     let mut inserted = 0;
     for intent in recovered {
-        let is_new = !existing.contains(&intent.perspective_seq);
-        let _ = target.put(intent.clone())?;
-        if is_new {
-            inserted += 1;
+        if existing.contains(&intent.perspective_seq) {
+            continue;
         }
+        let _ = target.put(intent.clone())?;
+        inserted += 1;
     }
     Ok(inserted)
 }

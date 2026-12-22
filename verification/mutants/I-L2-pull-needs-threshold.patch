@@ -1,0 +1,11 @@
+diff --git a/crates/kiseki-log/src/shard_committer.rs b/crates/kiseki-log/src/shard_committer.rs
+--- a/crates/kiseki-log/src/shard_committer.rs
++++ b/crates/kiseki-log/src/shard_committer.rs
+@@ -228,6 +228,7 @@
+         peer_pending: &[(NodeId, Vec<WriteIntent>)],
+     ) -> Result<usize, IntentError> {
+         let mut restored = 0;
++        if 1 + peer_pending.len() < self.cluster_size - self.min_acks + 1 { return Ok(0); } // MUTANT
+         for (_, set) in peer_pending {
+             restored += restore_into(&*self.local_store, set)?;
+         }

@@ -2534,6 +2534,22 @@ fn s3_node_url(node: &NodeHandle, key: &str) -> String {
 // written meanwhile never reach its store.
 // ---------------------------------------------------------------------------
 
+#[given("a 3-node kiseki cluster whose leader does not pull missed intents")]
+async fn given_3_node_no_intent_pull(w: &mut KisekiWorld) {
+    let cluster_arc = crate::steps::cluster_harness::acquire_cluster_3_no_intent_pull()
+        .await
+        .expect("failed to start the no-intent-pull 3-node cluster");
+    let guard = cluster_arc.lock_owned().await;
+    assert!(
+        guard.leader_id().await.is_some(),
+        "no-intent-pull cluster has no elected leader"
+    );
+    w.cluster.cluster_guard = Some(guard);
+    w.cluster.bucket = Some("default".to_owned());
+    w.cluster.key = Some(unique_key());
+    snapshot_quorum_lost_baseline(w).await;
+}
+
 #[given("a 3-node kiseki cluster with a fast watermark round")]
 async fn given_3_node_fast_watermark(w: &mut KisekiWorld) {
     let cluster_arc = crate::steps::cluster_harness::acquire_cluster_3_fast_watermark()

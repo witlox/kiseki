@@ -509,10 +509,11 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   # followers alone. The read barrier must pull it into the leader by a
   # recovery round that started after the read; a barrier that only
   # drained the leader's own intents would let the other follower answer
-  # NOENT, and the write would stay unincorporated until an election.
+  # NOENT. The leader's periodic pull (I-L2) would fetch it too, so it is
+  # switched off here: this scenario is about the barrier.
   @integration @multi-node @cross-node @lemma:I-V3
   Scenario: A POSIX read sees a write acknowledged without the leader (I-V3)
-    Given a 3-node kiseki cluster
+    Given a 3-node kiseki cluster whose leader does not pull missed intents
     And the leader has its incoming intents denied
     When a client S3 PUTs an object to a follower and it is acknowledged
     Then one NFSv4 LOOKUP+READ of it on the other follower answers NFS4ERR_DELAY or its body
