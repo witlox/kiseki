@@ -15141,3 +15141,39 @@ the following fixes.
   - `@lemma:I-L4`: 3 of 3 pass, including the progress assertion.
   - New mutant `I-L4-round-never-advances` (the decision always skips):
     killed with "the boundary stayed at 0 (was 0 at the pause)".
+
+**I-L4 second review (2026-12-22, fixes only): merge, no High.**
+- **Fixed: the progress check measured from the pause.** Rounds during
+  the pause may raise the boundary up to the paused learner's position.
+  The check now measures from the resume (`l4m_boundary_at_resume`).
+- **Fixed: ADR-057 was the stale layer.** Its status and R1 now record
+  rev 4: route (a) at request, as `AdminAction`.
+- **Owed (Medium): the unit test covers the helper, not the
+  supervisor.** These mutants survive:
+  - awaiting the handle inside the loop;
+  - deleting the `is_none_or(is_finished)` guard.
+- **Owed (Low): a round can outlive its supervisor.** The `JoinHandle`
+  is not aborted at loop exit. There is no harm today: `retire_shard` has
+  no production caller and merges are refused.
+- **Owed (Low): a panicking round's `JoinError` is dropped silently.**
+- **Owed, older than this change: `ensure_learners` never calls
+  `guard_replica_add`.** That function's docstring says every add path
+  must.
+- **Corrections to my own record:**
+  - The round ran *after* the drain (step 5), delaying the next tick's
+    drain. It did not run before it.
+  - The 3 s stall applies to a blackholed node; a refused port fails
+    fast.
+  - The supervisor runs on every durable shard, not only namespace
+    shards.
+- **Checks (2026-12-22).**
+  - `@lemma:I-L4` 3 of 3 with the progress check measured from the resume.
+  - `I-L4-round-never-advances` re-run against it: killed, "the boundary
+    stayed at 0 (was 0 at the resume)". `make` rc=0.
+  - A full BDD run on `6e796f18` was cut off by a session restart at
+    about 363 of 420 scenarios, so it is **not** a pass. It had two
+    failures: the known 7-node drain start flake, and "Multi-shard
+    namespace-create elects a raft leader for every shard" (1 of 6 shards
+    had no leader within 20 s). The latter passes 5 of 5 alone. A load
+    effect of the spawned round is not excluded; the full run is repeated
+    with server logs before merge.

@@ -2877,10 +2877,6 @@ async fn given_learner_paused(w: &mut KisekiWorld) {
     w.cluster
         .name_index_state
         .insert("paused_follower".to_owned(), learner.to_string());
-    let at_pause = ns_gc_boundary(w, leader).await;
-    w.cluster
-        .name_index_state
-        .insert("l4m_boundary_at_pause".to_owned(), at_pause.to_string());
     w.cluster
         .name_index_state
         .insert("ns_leader".to_owned(), leader.to_string());
@@ -2918,6 +2914,14 @@ async fn when_writes_to_ns(w: &mut KisekiWorld, n: usize) {
 
 #[when("the learner's hydrator is resumed")]
 async fn when_learner_resumed(w: &mut KisekiWorld) {
+    // The boundary as it stands at the resume: rounds during the pause may
+    // legitimately raise it up to the paused learner's position, so
+    // progress is measured from here, not from the pause.
+    let leader: u64 = w.cluster.name_index_state["ns_leader"].parse().unwrap();
+    let at_resume = ns_gc_boundary(w, leader).await;
+    w.cluster
+        .name_index_state
+        .insert("l4m_boundary_at_resume".to_owned(), at_resume.to_string());
     let id = paused_follower(w);
     set_hydrator_paused(cluster(w).node(id), false).await;
 }
@@ -2982,21 +2986,21 @@ async fn then_learner_replayed(w: &mut KisekiWorld) {
         "I-L4: node-{id}'s hydrator halted: the boundary passed it"
     );
     // Progress: with every member caught up, the rounds advance the
-    // boundary past where it stood when the learner was paused. A round
-    // that never advanced would pass the safety checks above vacuously.
+    // boundary past where it stood when the learner resumed. A round that
+    // never advanced would pass the safety checks above vacuously.
     let leader: u64 = w.cluster.name_index_state["ns_leader"].parse().unwrap();
-    let at_pause: u64 = w.cluster.name_index_state["l4m_boundary_at_pause"]
+    let at_resume: u64 = w.cluster.name_index_state["l4m_boundary_at_resume"]
         .parse()
         .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
         let now = ns_gc_boundary(w, leader).await;
-        if now > at_pause {
+        if now > at_resume {
             break;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "I-L4 progress: the boundary stayed at {now} (was {at_pause} at the pause) after the learner caught up"
+            "I-L4 progress: the boundary stayed at {now} (was {at_resume} at the resume) after the learner caught up"
         );
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
