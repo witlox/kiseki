@@ -326,6 +326,51 @@ theorem witness_members_admit :
   unfold SatisfiesIX3Admits
   exact ⟨fun _ => ⟨by decide, by decide⟩, fun _ => rfl⟩
 
+/-! ## `I-V1` from the round's kernel (D27a = (a)) -/
+
+/-- **`I-V1`** from `watermark_admits`, over the same members as `I-L4`.
+
+    `derived` holds the hydrators that serve reads. A hydrator halted
+    behind the boundary is not among them until it has installed a shard
+    base. So a view at `t + 1` either continues a view of the same shard
+    that was no further ahead, or enters at or above the boundary
+    (`hkeep`; no assumption that a node's position never goes back, since
+    a node that lost its store restarts at `0`). The boundary advances
+    only when the kernel admits it against every member's reported
+    position (`hstep`), which is at most the reporting member's watermark
+    (`hderived`). `members s` is static, with the same limit as in
+    `bridge_I_L4_members`. -/
+theorem bridge_I_V1_members (E : Exec) (members : ShardId → List Nat)
+    (pos : Nat → ShardId → Nat → Nat)
+    (h0 : ∀ X ∈ (E.sys 0).derived, ((E.sys 0).shards X.shard).b ≤ X.w)
+    (hstep : ∀ t s, ((E.sys t).shards s).b < ((E.sys (t + 1)).shards s).b →
+      ∀ v, v ∈ members s → SatisfiesIX3Admits ((E.sys (t + 1)).shards s).b
+        ((E.sys t).shards s).b (pos t s v) true)
+    (hderived : ∀ t s, ∀ X ∈ (E.sys (t + 1)).derived, X.shard = s →
+      ∃ v, v ∈ members s ∧ pos t s v ≤ X.w)
+    (hkeep : ∀ t, ∀ X ∈ (E.sys (t + 1)).derived,
+      (∃ Y ∈ (E.sys t).derived, Y.shard = X.shard ∧ Y.w ≤ X.w) ∨
+        ((E.sys (t + 1)).shards X.shard).b ≤ X.w) :
+    I_V1 E := by
+  intro t
+  induction t with
+  | zero => exact h0
+  | succ n ih =>
+    intro X hX
+    cases Nat.lt_or_ge ((E.sys n).shards X.shard).b
+        ((E.sys (n + 1)).shards X.shard).b with
+    | inl hlt =>
+      obtain ⟨v, hv, hle⟩ := hderived n X.shard X hX rfl
+      exact Nat.le_trans ((hstep n X.shard hlt v hv).mp rfl).2 hle
+    | inr hge =>
+      cases hkeep n X hX with
+      | inl hY =>
+        obtain ⟨Y, hYm, hYs, hYw⟩ := hY
+        have hb := ih Y hYm
+        rw [hYs] at hb
+        exact Nat.le_trans hge (Nat.le_trans hb hYw)
+      | inr hb => exact hb
+
 /-! ## `I-C2`: a referenced chunk is never released -/
 
 /-- How production drops a chunk: only after the kernel tombstoned its row,
