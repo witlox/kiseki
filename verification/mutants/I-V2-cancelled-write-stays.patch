@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -357,7 +357,7 @@
+         match (self.id, self.upload) {
+             (Some(id), Some(upload)) => self.compositions.undo_finalize(upload, id),
+             (Some(id), None) => {
+-                self.compositions.discard_volatile(id);
++                let _ = id; // MUTANT: an abandoned row stays pending
+             }
+             (None, _) => {}
+         }

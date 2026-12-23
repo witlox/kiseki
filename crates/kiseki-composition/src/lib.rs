@@ -17,6 +17,7 @@
 pub mod base_transfer;
 pub mod composition;
 pub mod error;
+pub mod hydration_signal;
 pub mod hydrator;
 pub mod hydrator_registry;
 pub mod log_bridge;

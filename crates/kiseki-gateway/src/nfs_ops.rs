@@ -463,15 +463,9 @@ impl<G: GatewayOps> NfsContext<G> {
         // Phase 15c.3 (B1): kernel `cat /mnt/pnfs/<uuid>` short-
         // circuits to ENOENT-equivalent when GETATTR reports size=0
         // for a non-empty composition (it skips OPEN+READ on a 0-byte
-        // regular file). Resolve the actual size via gateway.list,
-        // which already filters by tenant.
-        let size = answered(self.gateway.list(tenant_id, ns_id).await)?
-            .and_then(|entries| {
-                entries
-                    .into_iter()
-                    .find(|(cid, _)| *cid == comp_id)
-                    .map(|(_, sz)| sz)
-            })
+        // regular file). The gateway answers for this tenant's objects only.
+        let size = answered(self.gateway.object_size(tenant_id, ns_id, comp_id).await)?
+            .flatten()
             .unwrap_or(0);
 
         Ok(NfsAttrs {
@@ -852,14 +846,13 @@ impl<G: GatewayOps> NfsContext<G> {
         name: &str,
         comp_id: CompositionId,
     ) -> Result<(FileHandle, NfsAttrs), GatewayError> {
-        let size = answered(self.gateway.list(self.tenant_id, self.namespace_id).await)?
-            .and_then(|entries| {
-                entries
-                    .into_iter()
-                    .find(|(cid, _)| *cid == comp_id)
-                    .map(|(_, sz)| sz)
-            })
-            .unwrap_or(0);
+        let size = answered(
+            self.gateway
+                .object_size(self.tenant_id, self.namespace_id, comp_id)
+                .await,
+        )?
+        .flatten()
+        .unwrap_or(0);
         let fh = self
             .handles
             .file_handle(self.namespace_id, self.tenant_id, comp_id);
@@ -968,31 +961,31 @@ impl<G: GatewayOps> NfsContext<G> {
         // 2) Phase 15c.3: composition-by-UUID lookup. S3 PUT'd
         // objects are named by their composition UUID; the kernel
         // sends `LOOKUP("<uuid>")` for `dd /mnt/pnfs/<uuid>`. Parse
-        // the name as a UUID and consult the gateway list.
+        // the name as a UUID and ask the gateway for it.
         if let Ok(uuid) = uuid::Uuid::parse_str(name) {
             let comp_id = CompositionId(uuid);
-            if let Some(entries) =
-                answered(self.gateway.list(self.tenant_id, self.namespace_id).await)?
-            {
-                if let Some((_, size)) = entries.iter().find(|(cid, _)| *cid == comp_id).copied() {
-                    // Materialize a file handle for the composition; future
-                    // PUTFH/READ requests will resolve through the registry.
-                    let fh = self
-                        .handles
-                        .file_handle(self.namespace_id, self.tenant_id, comp_id);
-                    let attrs = NfsAttrs {
-                        file_type: FileType::Regular,
-                        size,
-                        mode: 0o644,
-                        nlink: 1,
-                        uid: 0,
-                        gid: 0,
-                        fileid: u64::from_le_bytes(
-                            comp_id.0.as_bytes()[..8].try_into().unwrap_or([0; 8]),
-                        ),
-                    };
-                    return Ok(Some((fh, attrs)));
-                }
+            let size = self
+                .gateway
+                .object_size(self.tenant_id, self.namespace_id, comp_id)
+                .await;
+            if let Some(size) = answered(size)?.flatten() {
+                // Materialize a file handle for the composition; future
+                // PUTFH/READ requests will resolve through the registry.
+                let fh = self
+                    .handles
+                    .file_handle(self.namespace_id, self.tenant_id, comp_id);
+                let attrs = NfsAttrs {
+                    file_type: FileType::Regular,
+                    size,
+                    mode: 0o644,
+                    nlink: 1,
+                    uid: 0,
+                    gid: 0,
+                    fileid: u64::from_le_bytes(
+                        comp_id.0.as_bytes()[..8].try_into().unwrap_or([0; 8]),
+                    ),
+                };
+                return Ok(Some((fh, attrs)));
             }
         }
 
@@ -1405,13 +1398,27 @@ mod tests {
     use kiseki_crypto::keys::SystemMasterKey;
 
     fn ctx() -> NfsContext<InMemoryGateway> {
+        context_over(gateway())
+    }
+
+    fn context_over<G: GatewayOps>(gw: G) -> NfsContext<G> {
+        NfsContext::new(NfsGateway::new(gw), tenant(), namespace())
+    }
+
+    fn tenant() -> OrgId {
+        OrgId(uuid::Uuid::nil())
+    }
+
+    fn namespace() -> NamespaceId {
+        NamespaceId(uuid::Uuid::from_u128(1))
+    }
+
+    fn gateway() -> InMemoryGateway {
         let master_key = SystemMasterKey::new([0u8; 32], KeyEpoch(1));
-        let tenant = OrgId(uuid::Uuid::nil());
-        let ns = NamespaceId(uuid::Uuid::from_u128(1));
         let store = CompositionStore::new();
         store.add_namespace(kiseki_composition::namespace::Namespace {
-            id: ns,
-            tenant_id: tenant,
+            id: namespace(),
+            tenant_id: tenant(),
             shard_id: kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1)),
             read_only: false,
             versioning_enabled: false,
@@ -1421,13 +1428,11 @@ mod tests {
             size_band_pools: kiseki_composition::namespace::NamespaceSizeBandPools::default(),
             read_staleness_pref_ms: None,
         });
-        let gw = InMemoryGateway::new(
+        InMemoryGateway::new(
             store,
             kiseki_chunk::arc_async(ChunkStore::new()),
             master_key,
-        );
-        let nfs_gw = NfsGateway::new(gw);
-        NfsContext::new(nfs_gw, tenant, ns)
+        )
     }
 
     /// Adversary F1 (regression from M3): `mv A B` over an existing `B` must

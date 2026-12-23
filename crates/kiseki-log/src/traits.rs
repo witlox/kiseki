@@ -265,14 +265,14 @@ pub trait LogOps: Send + Sync {
     /// before the call is in the log. The Raft store asks the shard
     /// leader (drain its pending intents, confirm by `ReadIndex`).
     ///
-    /// Default `0`, a floor every store meets: a store with no Raft group
-    /// serves one node, runs no hydrator, and its gateway reads the
-    /// composition store the write path itself updated before the ack.
+    /// Default: this store's own tip, which is right for a store with no Raft
+    /// group. It is its only replica and appends before it acknowledges, but
+    /// its composition store follows through the hydrator as any other does.
     ///
     /// # Errors
     /// Shard lookup failure, or no leader able to give a barrier.
-    async fn read_barrier(&self, _shard_id: ShardId) -> Result<SequenceNumber, LogError> {
-        Ok(SequenceNumber(0))
+    async fn read_barrier(&self, shard_id: ShardId) -> Result<SequenceNumber, LogError> {
+        Ok(self.shard_health(shard_id).await?.tip)
     }
 
     /// I-CS2: a shard tip confirmed by the shard leader at a moment after
@@ -280,13 +280,12 @@ pub trait LogOps: Send + Sync {
     /// the call began is at or below it. Unlike [`Self::read_barrier`] it
     /// drains no pending intents.
     ///
-    /// Default `0`, for the same reason as [`Self::read_barrier`]: a store
-    /// with no Raft group is its own single replica.
+    /// Default: this store's own tip, as for [`Self::read_barrier`].
     ///
     /// # Errors
     /// Shard lookup failure, or no leader able to confirm a tip.
-    async fn read_index(&self, _shard_id: ShardId) -> Result<SequenceNumber, LogError> {
-        Ok(SequenceNumber(0))
+    async fn read_index(&self, shard_id: ShardId) -> Result<SequenceNumber, LogError> {
+        Ok(self.shard_health(shard_id).await?.tip)
     }
 
     /// The lowest sequence number still visible to readers of this

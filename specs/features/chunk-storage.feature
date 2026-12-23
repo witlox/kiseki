@@ -165,10 +165,10 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
   # `fragment_index = 0`. Spec: phase-16-cross-node-chunks.md (rev 4),
   # ADR-005, ADR-026.
   #
-  # Visibility contract (ADR-047 §F-3 / I-CS2, P4 #226/#227): the
-  # composition row is volatile-at-ack on async surfaces — the ingress
-  # node serves it from the CompositionStore overlay immediately, and
-  # cross-node visibility is BOUNDED-STALE (hydration ≤ ~100 ms poll +
+  # Visibility contract (ADR-047 §F-3 / I-CS2 / I-V2, #226/#227): the
+  # composition row is volatile-at-ack on async surfaces — no node serves
+  # it to a client before the log has it (the inspection used below shows
+  # it on the ingress node at once), and visibility is BOUNDED-STALE (hydration ≤ ~100 ms poll +
   # drain). The chunk-id discovery sweep below therefore polls with a
   # bounded 2 s budget (`composition_chunks_any_node`); the fragment-
   # PLACEMENT assertions stay strict.

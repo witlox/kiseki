@@ -9,6 +9,9 @@
 //! are NEVER decoupled — `WriteSurface::is_async_ack_eligible` returns false
 //! for them and they take the synchronous emit (ADR-013 close-to-open).
 
+#[path = "common/hydrate.rs"]
+mod hydrate;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -20,7 +23,9 @@ use kiseki_composition::namespace::Namespace;
 use kiseki_crypto::keys::SystemMasterKey;
 use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::mem_gateway::InMemoryGateway;
-use kiseki_gateway::ops::{GatewayOps, ReadRequest, ReadSurface, WriteRequest, WriteSurface};
+use kiseki_gateway::ops::{
+    GatewayOps, ReadRequest, ReadSurface, WriteConditional, WriteRequest, WriteSurface,
+};
 use kiseki_log::error::LogError;
 use kiseki_log::intent::WriteIntent;
 use kiseki_log::shard::{ShardConfig, ShardInfo, ShardState};
@@ -56,6 +61,8 @@ struct DecoupledSpyLog {
     intents: Mutex<Vec<WriteIntent>>,
     /// How many times the synchronous `append_*` emit was invoked.
     sync_calls: AtomicUsize,
+    /// The synchronous appends that carry a composition.
+    appended: Mutex<Vec<AppendChunkAndDeltaRequest>>,
     /// I-V3: the position `read_barrier` reports (the shard leader's tip
     /// once every acked intent is incorporated).
     barrier: AtomicU64,
@@ -72,6 +79,8 @@ struct DecoupledSpyLog {
     keyless: AtomicBool,
     /// Run once, while the next write is on its way into the log.
     on_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The intent quorum never answers.
+    hung: AtomicBool,
 }
 
 impl DecoupledSpyLog {
@@ -123,6 +132,10 @@ impl LogOps for DecoupledSpyLog {
     ) -> Result<(), LogError> {
         self.intent_calls.fetch_add(1, Ordering::SeqCst);
         self.intents.lock().unwrap().push(intent);
+        self.committing();
+        if self.hung.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         if self.intent_ok.load(Ordering::SeqCst) {
             Ok(())
         } else {
@@ -133,28 +146,46 @@ impl LogOps for DecoupledSpyLog {
         }
     }
 
-    async fn append_delta(&self, _req: AppendDeltaRequest) -> Result<SequenceNumber, LogError> {
+    async fn append_delta(&self, req: AppendDeltaRequest) -> Result<SequenceNumber, LogError> {
+        self.appended
+            .lock()
+            .unwrap()
+            .push(AppendChunkAndDeltaRequest {
+                delta: req,
+                new_chunks: Vec::new(),
+                inline_payloads: Vec::new(),
+            });
         self.sync_append()
     }
 
     async fn append_delta_with_forwarding(
         &self,
-        _req: AppendDeltaRequest,
+        req: AppendDeltaRequest,
     ) -> Result<SequenceNumber, LogError> {
+        self.appended
+            .lock()
+            .unwrap()
+            .push(AppendChunkAndDeltaRequest {
+                delta: req,
+                new_chunks: Vec::new(),
+                inline_payloads: Vec::new(),
+            });
         self.sync_append()
     }
 
     async fn append_chunk_and_delta(
         &self,
-        _req: AppendChunkAndDeltaRequest,
+        req: AppendChunkAndDeltaRequest,
     ) -> Result<SequenceNumber, LogError> {
+        self.appended.lock().unwrap().push(req);
         self.sync_append()
     }
 
     async fn append_chunk_and_delta_with_forwarding(
         &self,
-        _req: AppendChunkAndDeltaRequest,
+        req: AppendChunkAndDeltaRequest,
     ) -> Result<SequenceNumber, LogError> {
+        self.appended.lock().unwrap().push(req);
         self.sync_append()
     }
 
@@ -243,9 +274,28 @@ fn setup_with_staleness(
     let chunks = ChunkStore::new();
     let master_key = SystemMasterKey::new([0x42; 32], KeyEpoch(1));
     InMemoryGateway::new(compositions, kiseki_chunk::arc_async(chunks), master_key)
+        .with_tenant_keys(hydrate::tenant_keys())
         .with_node_id(7)
         .with_cluster_placement(vec![1, 2, 3])
         .with_target_copies(3)
+}
+
+/// The write of `id` enters the log, and the hydrator applies it. Until then
+/// no read shows it (I-V2).
+async fn incorporated(
+    log: &DecoupledSpyLog,
+    gw: &InMemoryGateway,
+    id: kiseki_common::ids::CompositionId,
+) {
+    let intents = log.intents.lock().unwrap().clone();
+    let mut writes = log.appended.lock().unwrap().clone();
+    writes.extend(intents.into_iter().map(|i| i.append));
+    let creates = |w: &AppendChunkAndDeltaRequest| {
+        kiseki_composition::decode_composition_create_payload(&w.delta.payload)
+            .is_some_and(|row| row.0 == id)
+    };
+    let write = writes.into_iter().rev().find(creates);
+    hydrate::apply(gw, write.expect("the log was given this write")).await;
 }
 
 fn write_req(surface: WriteSurface, data: Vec<u8>) -> WriteRequest {
@@ -276,10 +326,9 @@ fn surface_async_eligibility() {
 }
 
 /// S3 with quorum Ok: the gateway fast-acks via `put_intent_and_fan` (no
-/// synchronous emit) and the data is read-your-writes readable on the SAME
-/// gateway.
+/// synchronous emit), and the data is readable once the write is in the log.
 #[tokio::test(flavor = "multi_thread")]
-async fn s3_decoupled_fast_acks_and_is_read_your_writes() {
+async fn s3_decoupled_fast_acks_and_is_readable_once_incorporated() {
     let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
     let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
 
@@ -307,9 +356,7 @@ async fn s3_decoupled_fast_acks_and_is_read_your_writes() {
     };
     assert_eq!(minted_node, NodeId(7));
 
-    // Read-your-writes on the same gateway: the composition was created
-    // locally before the intent, so the GET resolves without the Raft
-    // delta having been incorporated.
+    incorporated(&log, &gw, resp.composition_id).await;
     let read = gw
         .read(ReadRequest {
             tenant_id: test_tenant(),
@@ -320,7 +367,7 @@ async fn s3_decoupled_fast_acks_and_is_read_your_writes() {
             surface: kiseki_gateway::ops::ReadSurface::Object,
         })
         .await
-        .expect("read-your-writes must resolve the locally-created composition");
+        .expect("an incorporated write is readable");
     assert_eq!(read.data, plaintext, "decoupled write must round-trip");
 }
 
@@ -338,6 +385,7 @@ async fn posix_read_waits_for_the_leaders_barrier() {
         .write(write_req(WriteSurface::S3, plaintext.clone()))
         .await
         .expect("S3 write must fast-ack");
+    incorporated(&log, &gw, resp.composition_id).await;
     let read = |surface| ReadRequest {
         tenant_id: test_tenant(),
         namespace_id: test_namespace(),
@@ -406,6 +454,7 @@ async fn a_delete_waits_for_the_writes_before_it() {
     let (tenant, ns) = (test_tenant(), test_namespace());
     let put = gw.write(write_req(WriteSurface::S3, vec![1; 64]));
     let object = put.await.unwrap().composition_id;
+    incorporated(&log, &gw, object).await;
 
     log.barrier.store(5, Ordering::SeqCst);
     let by_id = gw.delete(tenant, ns, object).await;
@@ -449,6 +498,7 @@ async fn a_delete_the_hydrator_applied_first_succeeds() {
     let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
     let put = gw.write(write_req(WriteSurface::Nfs, vec![1; 64])).await;
     let object = put.unwrap().composition_id;
+    incorporated(&log, &gw, object).await;
     let store = gw.compositions_handle();
     *log.on_commit.lock().unwrap() = Some(Box::new(move || store.delete_at(object).unwrap()));
     gw.delete(test_tenant(), test_namespace(), object)
@@ -546,6 +596,7 @@ async fn an_object_is_not_read_through_a_namespace_it_is_not_in() {
         .write(write_req(WriteSurface::S3, vec![0x5A; 1024]))
         .await
         .expect("S3 write must fast-ack");
+    incorporated(&log, &gw, resp.composition_id).await;
     let read = |namespace_id, surface| ReadRequest {
         tenant_id: test_tenant(),
         namespace_id,
@@ -583,6 +634,7 @@ async fn a_row_whose_namespace_is_not_registered_is_not_served() {
         .write(write_req(WriteSurface::S3, vec![0x5A; 1024]))
         .await
         .expect("S3 write must fast-ack");
+    incorporated(&log, &gw, resp.composition_id).await;
     let read = |surface| ReadRequest {
         tenant_id: test_tenant(),
         namespace_id: test_namespace(),
@@ -663,6 +715,7 @@ async fn a_delete_meets_the_floor_and_stays_in_its_namespace() {
         .await
         .expect("S3 write must fast-ack")
         .composition_id;
+    incorporated(&log, &gw, id).await;
     log.barrier.store(5, Ordering::SeqCst);
     let absent = kiseki_common::ids::CompositionId(uuid::Uuid::from_u128(9));
     for target in [id, absent] {
@@ -701,6 +754,7 @@ async fn nfs_passes_on_a_refusal_it_meets_after_its_own_floor() {
         .await
         .expect("S3 write must fast-ack")
         .composition_id;
+    incorporated(&log, &gw, id).await;
     let control = Arc::new(SpyControl::default());
     control.index.store(5, Ordering::SeqCst);
     gw.set_control_read_index(Arc::clone(&control) as _);
@@ -776,9 +830,13 @@ async fn an_nfs_remove_on_a_store_behind_the_log_is_not_answered() {
     use kiseki_gateway::nfs_xdr::{RpcCallHeader, XdrReader, XdrWriter};
     let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
     let gw = Arc::new(setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>));
-    gw.write(write_req(WriteSurface::S3, vec![1; 64]))
-        .await
-        .expect("S3 write must fast-ack");
+    let put = gw.write(write_req(WriteSurface::S3, vec![1; 64])).await;
+    incorporated(
+        &log,
+        &gw,
+        put.expect("S3 write must fast-ack").composition_id,
+    )
+    .await;
     let ctx = NfsContext::new(
         NfsGateway::new(Arc::clone(&gw)),
         test_tenant(),
@@ -852,9 +910,11 @@ async fn a_conditional_write_is_not_judged_on_a_store_behind_the_log() {
     }
     log.barrier.store(5, Ordering::SeqCst);
     // An unconditional write reads nothing, so it does not wait.
-    gw.write(write_req(WriteSurface::S3, vec![2; 64]))
+    let put = gw
+        .write(write_req(WriteSurface::S3, vec![2; 64]))
         .await
         .expect("an unconditional write is not gated");
+    incorporated(&log, &gw, put.composition_id).await;
     // At the barrier the condition is judged on what is there.
     log.barrier.store(0, Ordering::SeqCst);
     match gw.write(conditional(WriteConditional::IfNoneMatch)).await {
@@ -874,13 +934,13 @@ async fn native_posix_verbs_are_not_fast_acked_and_meet_the_read_floor() {
     use kiseki_proto::v1::native as np;
 
     let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
-    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let gw = Arc::new(setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>));
     let signing = Arc::new(kiseki_gateway::native::SigningKeys::new(
         &SystemMasterKey::new([0x42; 32], KeyEpoch(1)),
         60_000,
     ));
     let server =
-        kiseki_gateway::native::ServerImpl::new(Arc::new(gw) as Arc<dyn GatewayOps>, signing);
+        kiseki_gateway::native::ServerImpl::new(Arc::clone(&gw) as Arc<dyn GatewayOps>, signing);
     let principal = kiseki_gateway::native::tcp_framed::TcpFramedPrincipal::new(
         "",
         kiseki_proto::native_contract::ConnectionId(0),
@@ -929,6 +989,8 @@ async fn native_posix_verbs_are_not_fast_acked_and_meet_the_read_floor() {
     let comp = postcard::from_bytes::<np::PutObjectResponse>(&meta)
         .unwrap()
         .composition_id;
+    let id = comp.as_ref().unwrap().value.parse().unwrap();
+    incorporated(&log, &gw, kiseki_common::ids::CompositionId(id)).await;
 
     // The object verb keeps the fast ack.
     let (st, _, _) =
@@ -979,6 +1041,7 @@ async fn an_object_read_refreshes_once_its_confirmation_is_older_than_the_bound(
         .write(write_req(WriteSurface::S3, plaintext.clone()))
         .await
         .expect("S3 write must fast-ack");
+    incorporated(&log, &gw, resp.composition_id).await;
     let read = || ReadRequest {
         tenant_id: test_tenant(),
         namespace_id: test_namespace(),
@@ -1230,84 +1293,107 @@ async fn fuse_surface_never_decoupled() {
 
 // --- P4 (#226): volatile composition overlay on the async path ----------
 
-/// Async PUT: the composition row + name binding are created in the
-/// volatile overlay only — invisible to raw storage (the hydrator
-/// materializes durably later) — yet immediately served on GET-by-id
-/// and S3-style name lookup pre-hydration.
-#[tokio::test(flavor = "multi_thread")]
-async fn s3_volatile_create_served_pre_hydration() {
+/// I-V2: a write that is acknowledged but not in the log is shown by no
+/// read, and a read that asks for it waits for it.
+#[tokio::test]
+async fn a_read_waits_for_a_pending_write_and_never_shows_it() {
     let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
-    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
-
-    let plaintext = vec![0x5Au8; 4096];
-    let resp = gw
-        .write(write_req(WriteSurface::S3, plaintext.clone()))
-        .await
-        .expect("S3 write must fast-ack");
-
-    let comps = gw.compositions_handle();
-    // Overlay-only: the raw storage backend (the hydrator's view)
-    // must NOT have the row — durable materialization rides the
-    // hydrator's Create-delta apply.
-    assert!(
-        comps
-            .with_storage_locked(|s| s.get(resp.composition_id).unwrap())
-            .is_none(),
-        "async PUT must not write the composition row through to storage",
-    );
-    assert_eq!(comps.pending_len(), 1, "the row lives in the overlay");
-
-    // GET-by-id pre-hydration.
-    let read = gw
-        .read(ReadRequest {
-            tenant_id: test_tenant(),
-            namespace_id: test_namespace(),
-            composition_id: resp.composition_id,
+    let gw = Arc::new(setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>));
+    let (tenant, ns) = (test_tenant(), test_namespace());
+    let put = gw.write(write_req(WriteSurface::S3, vec![0x5A; 64])).await;
+    let id = put.expect("S3 write must fast-ack").composition_id;
+    let read = || {
+        gw.read(ReadRequest {
+            tenant_id: tenant,
+            namespace_id: ns,
+            composition_id: id,
             offset: 0,
-            length: plaintext.len() as u64,
-            surface: kiseki_gateway::ops::ReadSurface::Object,
+            length: 64,
+            surface: ReadSurface::Object,
         })
-        .await
-        .expect("GET-by-id must be served from the overlay pre-hydration");
-    assert_eq!(read.data, plaintext);
-
-    // S3-style name lookup pre-hydration (lookup_by_name + get both
-    // consult the overlay).
-    let by_name = gw
-        .lookup_object_by_name(test_tenant(), test_namespace(), "obj")
-        .await
-        .expect("name lookup must not error");
-    assert_eq!(
-        by_name,
-        Some(resp.composition_id),
-        "S3 name lookup must resolve the pending binding pre-hydration",
+    };
+    let (by_id, by_name, names, ids) = tokio::join!(
+        read(),
+        gw.lookup_object_by_name(tenant, ns, "obj"),
+        gw.list_named(tenant, ns, None),
+        gw.list(tenant, ns),
     );
+    assert!(matches!(by_id, Err(GatewayError::NotFound(_))), "{by_id:?}");
+    assert_eq!(by_name.unwrap(), None);
+    assert_eq!(names.unwrap(), vec![]);
+    assert_eq!(ids.unwrap(), vec![]);
+
+    // It enters the log while they wait.
+    let (hydrator, entering) = (Arc::clone(&gw), Arc::clone(&log));
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        incorporated(&entering, &hydrator, id).await;
+    });
+    let (by_id, by_name, names, ids) = tokio::join!(
+        read(),
+        gw.lookup_object_by_name(tenant, ns, "obj"),
+        gw.list_named(tenant, ns, None),
+        gw.list(tenant, ns),
+    );
+    assert_eq!(by_id.unwrap().data, vec![0x5A; 64]);
+    assert_eq!(by_name.unwrap(), Some(id));
+    assert_eq!(names.unwrap().len(), 1);
+    assert_eq!(ids.unwrap().len(), 1);
 }
 
-/// POSIX surfaces stay durable write-through: an NFS write must land
-/// in raw storage immediately and leave the overlay untouched.
-#[tokio::test(flavor = "multi_thread")]
-async fn nfs_write_stays_durable_write_through() {
+/// I-V2, on every write path: while a write is on its way into the log the
+/// store has nothing of it, so one that is refused was never shown.
+#[tokio::test]
+async fn no_write_is_stored_before_the_log_has_it() {
     let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
     let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let stored = Arc::new(Mutex::new(Vec::new()));
+    let watch = |path: &'static str| {
+        let (store, stored) = (gw.compositions_handle(), Arc::clone(&stored));
+        *log.on_commit.lock().unwrap() = Some(Box::new(move || {
+            stored.lock().unwrap().push((path, store.count().unwrap()));
+        }));
+    };
+    let flush = WriteRequest {
+        name: None,
+        comp_id_override: Some(kiseki_common::ids::CompositionId(uuid::Uuid::from_u128(77))),
+        ..write_req(WriteSurface::Nfs, vec![1; 64])
+    };
+    for refuse in [true, false] {
+        log.intent_ok.store(!refuse, Ordering::SeqCst);
+        log.keyless.store(refuse, Ordering::SeqCst);
+        watch("S3");
+        let s3 = gw.write(write_req(WriteSurface::S3, vec![2; 64])).await;
+        watch("multipart");
+        let upload = gw.start_multipart(test_namespace()).await.unwrap();
+        gw.upload_part(&upload, 1, b"part").await.unwrap();
+        let multipart = gw.complete_multipart(&upload, Some("obj")).await;
+        watch("NFS flush");
+        let nfs = gw.write(flush.clone()).await;
+        let refused = [s3.is_err(), multipart.is_err(), nfs.is_err()];
+        assert_eq!(refused, [refuse; 3]);
+        if refuse {
+            assert_eq!(gw.compositions_handle().pending_len(), 0, "left behind");
+        }
+    }
+    let seen = stored.lock().unwrap().clone();
+    let paths = ["S3", "multipart", "NFS flush"].map(|p| (p, 0));
+    assert_eq!(seen, [paths, paths].concat());
+    assert_eq!(gw.compositions_handle().count().unwrap(), 0);
+}
 
-    let resp = gw
-        .write(write_req(WriteSurface::Nfs, vec![0x33u8; 4096]))
-        .await
-        .expect("NFS write");
-
-    let comps = gw.compositions_handle();
-    assert_eq!(
-        comps.pending_len(),
-        0,
-        "POSIX surface must NOT use the volatile overlay"
-    );
-    assert!(
-        comps
-            .with_storage_locked(|s| s.get(resp.composition_id).unwrap())
-            .is_some(),
-        "NFS write must be durable write-through at ack",
-    );
+/// A client that goes away in the middle of its write leaves nothing that a
+/// reader of the name would wait for.
+#[tokio::test]
+async fn a_cancelled_write_leaves_nothing_pending() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    log.hung.store(true, Ordering::SeqCst);
+    let write = gw.write(write_req(WriteSurface::S3, vec![1; 64]));
+    let cut = tokio::time::timeout(std::time::Duration::from_millis(100), write).await;
+    assert!(cut.is_err(), "the write must still have been running");
+    assert_eq!(log.intent_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(gw.compositions_handle().pending_len(), 0);
 }
 
 /// Failed fan: the rollback discards the volatile row + name binding
@@ -1354,6 +1440,7 @@ async fn an_append_refused_for_a_missing_key_is_retriable() {
         .await
         .unwrap()
         .composition_id;
+    incorporated(&log, &gw, stored).await;
 
     log.keyless.store(true, Ordering::SeqCst);
     let write = gw
@@ -1381,6 +1468,7 @@ async fn a_refused_multipart_completion_can_be_retried() {
         .await
         .unwrap()
         .composition_id;
+    incorporated(&log, &gw, before).await;
     let upload = gw.start_multipart(ns).await.unwrap();
     gw.upload_part(&upload, 1, b"part").await.unwrap();
 
@@ -1393,6 +1481,7 @@ async fn a_refused_multipart_completion_can_be_retried() {
 
     log.intent_ok.store(true, Ordering::SeqCst);
     let made = gw.complete_multipart(&upload, Some("obj")).await.unwrap();
+    incorporated(&log, &gw, made).await;
     let held = gw.lookup_object_by_name(tenant, ns, "obj").await.unwrap();
     assert_eq!(held, Some(made));
     let ids: Vec<String> = log
@@ -1404,4 +1493,188 @@ async fn a_refused_multipart_completion_can_be_retried() {
         .collect();
     assert_eq!(ids.len(), 2);
     assert_eq!(ids[0], ids[1], "both tries are the same object");
+}
+
+/// A completion whose quorum call failed although the intent survived, tried
+/// again by the client: both deltas apply, the object is one object, nothing
+/// stays held, and two deletes at once release its chunk once. Another
+/// object with the same bytes keeps them.
+#[tokio::test]
+async fn a_retried_completion_is_one_object_and_is_released_once() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(false));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let (tenant, ns) = (test_tenant(), test_namespace());
+    let survivor = || log.intents.lock().unwrap().last().unwrap().append.clone();
+
+    let up = gw.start_multipart(ns).await.unwrap();
+    gw.upload_part(&up, 1, b"shared bytes").await.unwrap();
+    gw.complete_multipart(&up, None).await.unwrap_err();
+    hydrate::apply(&gw, survivor()).await;
+    log.intent_ok.store(true, Ordering::SeqCst);
+    let made = gw.complete_multipart(&up, None).await.unwrap();
+    hydrate::apply(&gw, survivor()).await;
+    assert_eq!(gw.compositions_handle().pending_len(), 0);
+
+    let mut req = write_req(WriteSurface::S3, b"shared bytes".to_vec());
+    req.name = None;
+    let other = gw.write(req).await.unwrap().composition_id;
+    incorporated(&log, &gw, other).await;
+    let (a, b) = tokio::join!(gw.delete(tenant, ns, made), gw.delete(tenant, ns, made));
+    assert!(a.is_ok() || b.is_ok(), "{a:?} {b:?}");
+    let left = gw
+        .read(ReadRequest {
+            tenant_id: tenant,
+            namespace_id: ns,
+            composition_id: other,
+            offset: 0,
+            length: 64,
+            surface: ReadSurface::Object,
+        })
+        .await;
+    assert_eq!(left.unwrap().data, b"shared bytes");
+}
+
+/// I-V2: the ingress node does not store its own synchronous write. If it
+/// did, it could undo a later delta its hydrator had applied meanwhile.
+#[tokio::test]
+async fn a_synchronous_write_is_stored_by_the_hydrator_only() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let put = gw.write(write_req(WriteSurface::Nfs, vec![1; 64])).await;
+    let id = put.unwrap().composition_id;
+    let stored = || {
+        let row = gw.compositions_handle();
+        row.with_storage_locked(|s| s.get(id).unwrap()).is_some()
+    };
+    assert!(!stored());
+    incorporated(&log, &gw, id).await;
+    assert!(stored());
+}
+
+/// A refused overwrite leaves the acknowledged write before it where it was:
+/// a read of the name waits for that one.
+#[tokio::test]
+async fn a_refused_overwrite_does_not_hide_the_write_before_it() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = Arc::new(setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>));
+    let put = |byte| gw.write(write_req(WriteSurface::S3, vec![byte; 64]));
+    let acked = put(1).await.unwrap().composition_id;
+    log.intent_ok.store(false, Ordering::SeqCst);
+    put(2).await.unwrap_err();
+    let (hydrator, entering) = (Arc::clone(&gw), Arc::clone(&log));
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        incorporated(&entering, &hydrator, acked).await;
+    });
+    let got = gw.lookup_object_by_name(test_tenant(), test_namespace(), "obj");
+    assert_eq!(got.await.unwrap(), Some(acked));
+}
+
+/// A completion whose client went away can be tried again.
+#[tokio::test]
+async fn a_cancelled_completion_leaves_the_upload_open() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let up = gw.start_multipart(test_namespace()).await.unwrap();
+    gw.upload_part(&up, 1, b"part").await.unwrap();
+    log.hung.store(true, Ordering::SeqCst);
+    let gone = gw.complete_multipart(&up, None);
+    tokio::time::timeout(std::time::Duration::from_millis(50), gone)
+        .await
+        .unwrap_err();
+    log.hung.store(false, Ordering::SeqCst);
+    gw.complete_multipart(&up, None).await.unwrap();
+}
+
+/// A write that is not acknowledged yet delays no reader.
+#[tokio::test]
+async fn a_slow_write_delays_no_listing_and_no_getattr() {
+    use kiseki_gateway::nfs::NfsGateway;
+    use kiseki_gateway::nfs_ops::NfsContext;
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = Arc::new(setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>));
+    let nfs = NfsContext::new(
+        NfsGateway::new(Arc::clone(&gw)),
+        test_tenant(),
+        test_namespace(),
+    );
+    let (fh, wrote) = nfs.write_named("other", vec![1; 64]).await.unwrap();
+    let id = gw.compositions_handle().pending_in(test_namespace())[0];
+    incorporated(&log, &gw, id).await;
+    log.hung.store(true, Ordering::SeqCst);
+    let slow = Arc::clone(&gw);
+    let stuck = tokio::spawn(async move {
+        let _ = slow.write(write_req(WriteSurface::S3, vec![2; 64])).await;
+    });
+    while gw.compositions_handle().pending_len() == 0 {
+        tokio::task::yield_now().await;
+    }
+    let reads = async {
+        let size = nfs.getattr(&fh).await.unwrap().size;
+        (size, nfs.readdir().await.unwrap().len())
+    };
+    let quick = std::time::Duration::from_millis(500);
+    let (size, listed) = tokio::time::timeout(quick, reads).await.expect("no wait");
+    assert_eq!(size, u64::from(wrote.count));
+    assert!(listed > 0);
+    stuck.abort();
+}
+
+/// A row that was acknowledged but whose delta never enters the log (a native
+/// retry the intent store took for a duplicate) must not decide a condition:
+/// the barrier the conditional write has met covers it.
+#[tokio::test]
+async fn a_condition_is_not_judged_on_a_write_that_never_entered_the_log() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let (tenant, ns) = (test_tenant(), test_namespace());
+    let put = |conditional| {
+        let mut req = write_req(WriteSurface::S3, vec![1; 64]);
+        req.conditional = conditional;
+        gw.write(req)
+    };
+    let logged = put(None).await.unwrap().composition_id;
+    let lost = put(None).await.unwrap().composition_id;
+    incorporated(&log, &gw, logged).await;
+
+    let on_lost = put(Some(WriteConditional::IfMatch(lost))).await;
+    assert!(matches!(on_lost, Err(GatewayError::PreconditionFailed(_))));
+    let made = put(Some(WriteConditional::IfMatch(logged))).await.unwrap();
+    incorporated(&log, &gw, made.composition_id).await;
+    assert!(gw.delete_by_name(tenant, ns, "obj").await.unwrap());
+    put(Some(WriteConditional::IfNoneMatch)).await.unwrap();
+}
+
+/// A single node has no Raft and no intents to drain, but its store follows
+/// its log through the hydrator all the same. A condition on an object that
+/// was just acknowledged must see that object, applied here yet or not.
+#[tokio::test]
+async fn a_condition_without_raft_sees_the_write_acknowledged_before_it() {
+    let log = Arc::new(kiseki_log::MemShardStore::new());
+    log.create_shard(
+        test_shard(),
+        test_tenant(),
+        NodeId(1),
+        ShardConfig::default(),
+    );
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    kiseki_composition::HydratorRegistry::new(gw.compositions_handle(), log, None)
+        .with_name_keys(hydrate::tenant_keys())
+        .register(test_shard());
+    let put = |name: String, conditional| {
+        let mut req = write_req(WriteSurface::S3, vec![1; 64]);
+        (req.name, req.conditional) = (Some(name), conditional);
+        gw.write(req)
+    };
+    let refused = |r| matches!(r, Err(GatewayError::PreconditionFailed(_)));
+    for i in 0..10 {
+        let name = || format!("k{i}");
+        let first = put(name(), None).await.unwrap().composition_id;
+        assert!(refused(
+            put(name(), Some(WriteConditional::IfNoneMatch)).await
+        ));
+        let on_first = || Some(WriteConditional::IfMatch(first));
+        put(name(), on_first()).await.unwrap();
+        assert!(refused(put(name(), on_first()).await));
+    }
 }
