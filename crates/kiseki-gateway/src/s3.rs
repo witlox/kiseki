@@ -80,6 +80,33 @@ impl<G: GatewayOps> S3Gateway<G> {
         Self { inner }
     }
 
+    /// [`GatewayOps::presented_read_floor`].
+    ///
+    /// # Errors
+    /// See there.
+    pub async fn presented_read_floor(
+        &self,
+        namespace_id: NamespaceId,
+    ) -> Result<(), GatewayError> {
+        self.inner.presented_read_floor(namespace_id).await
+    }
+
+    /// [`GatewayOps::perspective_now`].
+    pub fn perspective_now(&self) -> Option<kiseki_log::intent::PerspectiveSeq> {
+        self.inner.perspective_now()
+    }
+
+    /// [`GatewayOps::observe_perspective`].
+    ///
+    /// # Errors
+    /// See there.
+    pub fn observe_perspective(
+        &self,
+        seq: kiseki_log::intent::PerspectiveSeq,
+    ) -> Result<(), GatewayError> {
+        self.inner.observe_perspective(seq)
+    }
+
     /// S3 `GetObject` — reads an object and returns the plaintext body
     /// plus stored Content-Type (RFC 6838 round-trip).
     pub async fn get_object(

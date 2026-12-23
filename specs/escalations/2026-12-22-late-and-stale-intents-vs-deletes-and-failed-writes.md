@@ -1,9 +1,13 @@
-# Late, stale and failed intents: five ways a write can come out wrong
+# Late, stale and failed intents: six ways a write can come out wrong
 
 **Status** (2026-12-22): **open**. All five predate the leader's intent
 pull (I-L2). The adversary reviews of the pull found them. Each was
-confirmed by reading the code; none has been reproduced. Architect
-defaults are given per item, and the owner may reverse them. None is built.
+confirmed by reading the code. Architect defaults are given per item, and
+the owner may reverse them.
+
+**2026-12-23:** item 1 was reproduced (37 of 40 deletes undone on a healthy
+three-node cluster) and its default is built, on the I-V5 branch. Item 6 was
+added. Items 2 to 6 are open and not built.
 
 ## 1. A delete can be undone by an earlier write that lands after it
 
@@ -90,3 +94,18 @@ defaults are given per item, and the owner may reverse them. None is built.
   this node keeps answering with its old version until it restarts.
 - **Default:** after an install, drain every overlay row whose composition
   the base contains or whose delta it covers.
+
+## 6. A synchronous overwrite can be undone in the same way
+
+- A write on the synchronous path (NFS, FUSE) carries no perspective seq. Its
+  name binding clears the seq stamp (`lww_accepts_bind`: a write without a seq
+  always wins, and any seq wins over a binding without one).
+- **Sequence:** an S3 PUT of name k is acknowledged but not yet in the log. An
+  NFS client closes a file of the same name; its write commits first. The PUT's
+  delta lands next and takes the name back. The NFS write was acknowledged later
+  and is lost.
+- NFS meets the barrier before its operations, except CLOSE, which is where
+  buffered data is written. Read from the code, not reproduced. It needs two
+  protocols writing one name within a committer tick.
+- **Default:** a named synchronous write meets the barrier too, once its cost on
+  small NFS files is measured.

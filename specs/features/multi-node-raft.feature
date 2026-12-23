@@ -537,6 +537,35 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     When the follower's hydrator is resumed
     Then within 15 seconds an S3 GET of it on the paused follower returns its body
 
+  # I-V5 falsifier: a write's answer carries a token, and a read that
+  # presents it is answered from a store that holds the write, or not at all.
+  # The read comes at once, inside the 5 s bound of I-CS2, so without the
+  # token a lagging follower may answer 404: the second step shows that it
+  # does, and so that the token is what makes the difference. Mutant:
+  # verification/mutants/I-V5.patch (the token is parsed and ignored).
+  # DELETE waits for the barrier with or without a token (next scenario).
+  @integration @multi-node @cross-node @lemma:I-V5
+  Scenario: A read that presents a write's token never misses that write (I-V5)
+    Given a 3-node kiseki cluster
+    And an object read has just been answered on every node
+    And one follower's hydrator is paused
+    When a client S3 PUTs an object to the leader and it is acknowledged
+    Then an S3 GET of it on the paused follower without the token answers 404
+    And an S3 GET, HEAD, LIST and DELETE on the paused follower with the token each answer 503
+    When the follower's hydrator is resumed
+    Then within 15 seconds an S3 GET of it on the paused follower with the token returns its body
+
+  # A PUT is acknowledged before it is in the log; a DELETE goes straight
+  # into the log. Without a barrier the DELETE lands first and the PUT then
+  # brings the object back on every node: 37 of 40 in the adversary review
+  # of I-V5. Mutant: verification/mutants/I-V5-delete-unfloored.patch.
+  @integration @multi-node @cross-node @lemma:I-V5
+  Scenario: An acknowledged DELETE is not undone by the write before it (I-V5)
+    Given a 3-node kiseki cluster
+    When a client S3 PUTs 40 objects through the leader and DELETEs each as soon as it is acknowledged
+    Then a GET that presents the DELETE's token answers 404 for each of them
+    And 2 seconds later every node still answers 404 for each of them
+
   # I-X3 falsifier: a replica's composition store stays reconstructible
   # from its shard's retained deltas. The watermark round prunes only to
   # the minimum hydrator position over every voter; a follower held behind

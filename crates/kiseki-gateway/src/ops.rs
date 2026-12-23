@@ -461,6 +461,48 @@ pub trait GatewayOps: Send + Sync {
         Ok(())
     }
 
+    /// I-V5: wait until this node's store covers every write acknowledged
+    /// before now in `namespace_id`, on any node. A read that presents a
+    /// perspective sequence meets this first; whatever the sequence is, the
+    /// writes it stands for were acknowledged before the read.
+    ///
+    /// # Errors
+    /// [`GatewayError::ServiceUnavailable`] when the floor is not reached
+    /// within the read retry budget. By default
+    /// [`GatewayError::OperationNotSupported`]: a gateway without the floor
+    /// must not answer as if it had met it.
+    async fn presented_read_floor(&self, namespace_id: NamespaceId) -> Result<(), GatewayError> {
+        let _ = namespace_id;
+        Err(GatewayError::OperationNotSupported(
+            "reads that present a perspective sequence".into(),
+        ))
+    }
+
+    /// I-V5: a perspective sequence at or above that of every write this
+    /// node has acknowledged. `None` by default: nothing to hand out.
+    fn perspective_now(&self) -> Option<kiseki_log::intent::PerspectiveSeq> {
+        None
+    }
+
+    /// I-V5, ADR-047 §1: order every write this node takes from here on
+    /// after `seq`, which its client presented. Without it a node whose
+    /// clock is behind would give a client's overwrite a lower sequence than
+    /// the write it replaces, and the older one would win.
+    ///
+    /// # Errors
+    /// [`GatewayError::ServiceUnavailable`] when `seq` is further ahead of
+    /// this node's clock than healthy nodes differ. By default
+    /// [`GatewayError::OperationNotSupported`].
+    fn observe_perspective(
+        &self,
+        seq: kiseki_log::intent::PerspectiveSeq,
+    ) -> Result<(), GatewayError> {
+        let _ = seq;
+        Err(GatewayError::OperationNotSupported(
+            "writes that present a perspective sequence".into(),
+        ))
+    }
+
     /// I-L7: whether this node can read the object names of `namespace_id`
     /// now. A surface that keeps names in memory asks before it answers
     /// from them, so they end with the tenant's keys.
@@ -545,6 +587,18 @@ impl<G: GatewayOps> GatewayOps for std::sync::Arc<G> {
     }
     async fn posix_read_floor(&self, namespace_id: NamespaceId) -> Result<(), GatewayError> {
         (**self).posix_read_floor(namespace_id).await
+    }
+    async fn presented_read_floor(&self, namespace_id: NamespaceId) -> Result<(), GatewayError> {
+        (**self).presented_read_floor(namespace_id).await
+    }
+    fn perspective_now(&self) -> Option<kiseki_log::intent::PerspectiveSeq> {
+        (**self).perspective_now()
+    }
+    fn observe_perspective(
+        &self,
+        seq: kiseki_log::intent::PerspectiveSeq,
+    ) -> Result<(), GatewayError> {
+        (**self).observe_perspective(seq)
     }
     async fn names_readable(&self, namespace_id: NamespaceId) -> Result<(), GatewayError> {
         (**self).names_readable(namespace_id).await

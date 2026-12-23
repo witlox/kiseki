@@ -27,6 +27,11 @@
     the reading client had acknowledged on the key's shard, `I_V3` follows
     (`bridge_I_V3`): what the floor's position covers, every larger
     watermark covers (`covers_mono`).
+  - `I-V5`: **bridged, conditionally** (2026-12-23), by the same kernel: a
+    read that presents a perspective sequence is answered only after the
+    read-floor kernel accepted a required position covering every write at or
+    below that sequence which the client had acknowledged on the key's shard
+    (`bridge_I_V5`).
   - `I-K9`, `I-L4`: not examined here; they are not in this batch.
 
   **The kernel predicates are restated, not imported.** Anneal builds the
@@ -217,6 +222,32 @@ theorem bridge_I_V3 (E : Exec)
   intro t r w v hl ha hs t₀ ht₀ s₀ d hack hcl hmap
   obtain ⟨req, ok, hsat, hok, hcov⟩ := hfloor t r w v hl ha hs
   exact covers_mono _ _ req w d.idem (hsat.mp hok) (hcov t₀ ht₀ s₀ d hack hcl hmap)
+
+/-- **Bridge to `I_V5`.** Hypothesis `hfloor`: an object read that presents
+    a perspective sequence `p` and is answered at watermark `w` at step `t`
+    was answered only after the read-floor kernel, fed `w` as the applied
+    position and some `req` as the required one, accepted, and `req` covers
+    every write at or below `p` that the reading client had acknowledged
+    earlier on the key's current shard.
+
+    In code, `req` is the shard leader's read barrier, which covers what was
+    acknowledged before the barrier **began**. The premise therefore also
+    assumes that the client does not have a write at or below `p`
+    acknowledged between then and the answer: a client that reads while its
+    own write is still open, with a sequence taken from elsewhere, is outside
+    it. That the barrier covers acknowledged writes is, as in `bridge_I_V3`,
+    the premise and not a consequence. -/
+theorem bridge_I_V5 (E : Exec)
+    (hfloor : ∀ t r w v p, E.label t = .read r → r.answer = .ok w v → r.surface = .object →
+      r.presented = some p →
+      ∃ req ok, SatisfiesIV3ReadFloor w req ok ∧ ok = true ∧
+        ∀ t₀, t₀ < t → ∀ s₀ d, E.ack t₀ s₀ d → d.client = r.client → d.persp ≤ p →
+          (E.sys t).map d.key = (E.sys t).map r.key →
+            (E.sys t).covers ((E.sys t).map r.key) req d.idem) :
+    I_V5 E := by
+  intro t r w v hl ha hs p hp t₀ ht₀ s₀ d hack hcl hle hmap
+  obtain ⟨req, ok, hsat, hok, hcov⟩ := hfloor t r w v p hl ha hs hp
+  exact covers_mono _ _ req w d.idem (hsat.mp hok) (hcov t₀ ht₀ s₀ d hack hcl hle hmap)
 
 /-! ## `I-V2`, narrowed: the watermark stays within the log -/
 

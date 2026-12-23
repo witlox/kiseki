@@ -260,6 +260,10 @@ pub fn s3_router_with_peers<G: GatewayOps + Send + Sync + 'static>(
                 .delete(delete_or_abort::<G>)
                 .post(post_multipart::<G>),
         )
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            perspective_layer::<G>,
+        ))
         .layer(metric_layer)
         // S3 single-PUT cap. AWS allows 5 GiB per PutObject; clients
         // chunk larger objects via multipart upload. axum's default
@@ -270,6 +274,67 @@ pub fn s3_router_with_peers<G: GatewayOps + Send + Sync + 'static>(
         // (DoS via memory exhaustion).
         .layer(DefaultBodyLimit::max(5 * 1024 * 1024 * 1024))
         .with_state(state)
+}
+
+/// The perspective sequence a client holds (ADR-014, I-V5): on the answer to
+/// a write, and presented on a later request.
+pub const PERSPECTIVE_HEADER: &str = "x-kiseki-perspective";
+
+/// I-V5, for every S3 request in one place. A read that presents a
+/// perspective sequence is answered only from a store that covers the writes
+/// it stands for, a write that presents one is ordered after it, and an
+/// acknowledged write answers with one to present. DELETE
+/// counts as a read: it resolves a name, and a lagging node would find
+/// nothing to delete. A sequence that does not parse is refused, not ignored.
+async fn perspective_layer<G: GatewayOps + Send + Sync + 'static>(
+    State(state): State<Arc<S3State<G>>>,
+    params: Result<axum::extract::RawPathParams, axum::extract::rejection::RawPathParamsRejection>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::Method;
+    let method = req.method().clone();
+    let writes = matches!(method, Method::PUT | Method::POST | Method::DELETE);
+    // The router's decoded parameter, as the handlers see it: a bucket read
+    // from the raw path would miss one that is percent-encoded.
+    let bucket = params.as_ref().ok().and_then(|p| {
+        p.iter()
+            .find_map(|(name, value)| (name == "bucket").then_some(value))
+    });
+    if let Some(presented) = req.headers().get(PERSPECTIVE_HEADER) {
+        let parsed = presented
+            .to_str()
+            .ok()
+            .and_then(|v| v.parse::<kiseki_log::intent::PerspectiveSeq>().ok());
+        let Some(presented) = parsed else {
+            return s3_error_response(
+                StatusCode::BAD_REQUEST,
+                "InvalidArgument",
+                "x-kiseki-perspective is not a value this service returned",
+            );
+        };
+        if writes {
+            if let Err(e) = state.gateway.observe_perspective(presented) {
+                return gateway_error_fallback(e);
+            }
+        }
+        let reads = matches!(method, Method::GET | Method::HEAD | Method::DELETE);
+        if let Some(bucket) = bucket.filter(|_| reads) {
+            let ns_id = namespace_from_bucket(bucket);
+            if let Err(e) = state.gateway.presented_read_floor(ns_id).await {
+                return gateway_error_fallback(e);
+            }
+        }
+    }
+    let mut response = next.run(req).await;
+    if writes && response.status().is_success() {
+        // Taken after the write was acknowledged, so not below its sequence.
+        let held = state.gateway.perspective_now().map(|seq| seq.to_string());
+        if let Some(value) = held.and_then(|v| axum::http::HeaderValue::try_from(v).ok()) {
+            response.headers_mut().insert(PERSPECTIVE_HEADER, value);
+        }
+    }
+    response
 }
 
 /// ADR-008 rev 2 / ADR-014 — emit a `307 Temporary Redirect` toward
@@ -770,18 +835,17 @@ async fn get_object<G: GatewayOps + Send + Sync + 'static>(
             // and routed through 4-5 fallible `try_from` parses.
             build_get_response_with_headers(body_bytes, resp.content_length, &etag, stored_ct)
         }
-        Err(e @ crate::error::GatewayError::ServiceUnavailable(_)) => gateway_error_fallback(e),
-        Err(e) => {
-            if e.to_string().contains("not found") {
-                s3_error_response(
-                    StatusCode::NOT_FOUND,
-                    "NoSuchKey",
-                    "The specified key does not exist.",
-                )
-            } else {
-                gateway_error_fallback(e)
-            }
-        }
+        // Clause (R): only the store saying there is no such object is "no
+        // such key". One whose data cannot be read is not absent.
+        Err(
+            crate::error::GatewayError::NotFound(_)
+            | crate::error::GatewayError::NamespaceNotFound(_),
+        ) => s3_error_response(
+            StatusCode::NOT_FOUND,
+            "NoSuchKey",
+            "The specified key does not exist.",
+        ),
+        Err(e) => gateway_error_fallback(e),
     }
 }
 
@@ -941,10 +1005,11 @@ async fn head_object<G: GatewayOps + Send + Sync + 'static>(
         )
             .into_response(),
         Err(
-            e @ (crate::error::GatewayError::ServiceUnavailable(_)
-            | crate::error::GatewayError::TenantShredded(_)),
-        ) => gateway_error_fallback(e),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+            crate::error::GatewayError::NotFound(_)
+            | crate::error::GatewayError::NamespaceNotFound(_)
+            | crate::error::GatewayError::AuthenticationFailed(_),
+        ) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => gateway_error_fallback(e),
     }
 }
 
@@ -1135,29 +1200,34 @@ async fn delete_or_abort<G: GatewayOps + Send + Sync + 'static>(
     //   2. UUID-by-id fallback when the key parses as a UUID and is
     //      not bound by name.
     // S3 DELETE is idempotent — a no-op on missing keys returns 204.
-    let comp_id = match state
+    let deleted = match state
         .gateway
-        .lookup_object_by_name(state.fallback_tenant, ns_id, &key)
+        .delete_by_name(state.fallback_tenant, ns_id, &key)
         .await
     {
-        Ok(Some(id)) => id,
-        Ok(None) => match uuid::Uuid::parse_str(&key) {
-            Ok(u) => CompositionId(u),
-            Err(_) => return StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => Ok(()),
+        Ok(false) => match uuid::Uuid::parse_str(&key) {
+            Ok(u) => {
+                state
+                    .gateway
+                    .delete_object(DeleteObjectRequest {
+                        tenant_id: state.fallback_tenant,
+                        namespace_id: ns_id,
+                        composition_id: CompositionId(u),
+                    })
+                    .await
+            }
+            Err(_) => Ok(()),
         },
-        Err(e) => return gateway_error_fallback(e),
+        Err(e) => Err(e),
     };
 
-    match state
-        .gateway
-        .delete_object(DeleteObjectRequest {
-            tenant_id: state.fallback_tenant,
-            namespace_id: ns_id,
-            composition_id: comp_id,
-        })
-        .await
-    {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+    match deleted {
+        Ok(())
+        | Err(
+            crate::error::GatewayError::NotFound(_)
+            | crate::error::GatewayError::NamespaceNotFound(_),
+        ) => StatusCode::NO_CONTENT.into_response(),
         Err(crate::error::GatewayError::LeaderUnavailable {
             shard_id,
             leader_hint,
@@ -1184,9 +1254,6 @@ async fn delete_or_abort<G: GatewayOps + Send + Sync + 'static>(
             state.stale_leader_redirects_total.as_deref(),
             &tenant_label,
         ),
-        Err(e) if e.to_string().contains("not found") => {
-            (StatusCode::NO_CONTENT, e.to_string()).into_response()
-        }
         Err(e) => gateway_error_fallback(e),
     }
 }
@@ -1532,6 +1599,209 @@ mod tests {
         let s3gw = S3Gateway::new(gw);
         let tenant = OrgId(uuid::Uuid::nil());
         s3_router(s3gw, tenant)
+    }
+
+    /// A gateway that records which floors it was asked for and answers them
+    /// as told. It has no objects, and takes every write.
+    #[derive(Default)]
+    struct FloorSpy {
+        behind: std::sync::atomic::AtomicBool,
+        floors: std::sync::Mutex<Vec<NamespaceId>>,
+        observed: std::sync::Mutex<Vec<kiseki_log::intent::PerspectiveSeq>>,
+    }
+
+    #[async_trait::async_trait]
+    impl GatewayOps for FloorSpy {
+        async fn read(
+            &self,
+            _: crate::ops::ReadRequest,
+        ) -> Result<crate::ops::ReadResponse, crate::error::GatewayError> {
+            Err(crate::error::GatewayError::NotFound("no object".into()))
+        }
+        async fn write(
+            &self,
+            req: crate::ops::WriteRequest,
+        ) -> Result<crate::ops::WriteResponse, crate::error::GatewayError> {
+            Ok(crate::ops::WriteResponse {
+                composition_id: kiseki_common::ids::CompositionId(uuid::Uuid::from_u128(5)),
+                bytes_written: req.data.len() as u64,
+            })
+        }
+        async fn delete_by_name(
+            &self,
+            _: OrgId,
+            _: NamespaceId,
+            _: &str,
+        ) -> Result<bool, crate::error::GatewayError> {
+            Ok(true)
+        }
+        fn observe_perspective(
+            &self,
+            seq: kiseki_log::intent::PerspectiveSeq,
+        ) -> Result<(), crate::error::GatewayError> {
+            self.observed.lock().unwrap().push(seq);
+            Ok(())
+        }
+        async fn presented_read_floor(
+            &self,
+            namespace_id: NamespaceId,
+        ) -> Result<(), crate::error::GatewayError> {
+            self.floors.lock().unwrap().push(namespace_id);
+            if self.behind.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(crate::error::GatewayError::ServiceUnavailable(
+                    "behind".into(),
+                ));
+            }
+            Ok(())
+        }
+        fn perspective_now(&self) -> Option<kiseki_log::intent::PerspectiveSeq> {
+            "9.8.7".parse().ok()
+        }
+    }
+
+    /// The answer to `method uri`, presenting `token`, and the floors asked.
+    async fn presenting(
+        spy: &Arc<FloorSpy>,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+    ) -> (StatusCode, Option<String>, Vec<NamespaceId>) {
+        spy.floors.lock().unwrap().clear();
+        let app = s3_router(S3Gateway::new(Arc::clone(spy)), OrgId(uuid::Uuid::nil()));
+        let mut req = Request::builder().method(method).uri(uri);
+        if let Some(token) = token {
+            req = req.header(PERSPECTIVE_HEADER, token);
+        }
+        let resp = app.oneshot(req.body(Body::from("x")).unwrap()).await;
+        let resp = resp.unwrap();
+        let given = resp.headers().get(PERSPECTIVE_HEADER);
+        let given = given.map(|v| v.to_str().unwrap().to_owned());
+        let floors = spy.floors.lock().unwrap().clone();
+        (resp.status(), given, floors)
+    }
+
+    /// I-V5: every read that presents a token is refused while the floor of
+    /// its bucket is not met, however the bucket is spelled. Without a token
+    /// no floor is asked for.
+    #[tokio::test]
+    async fn a_presented_token_puts_every_read_behind_the_floor() {
+        let spy = Arc::new(FloorSpy::default());
+        spy.behind.store(true, std::sync::atomic::Ordering::SeqCst);
+        let ns = namespace_from_bucket("photos");
+        for (method, uri) in [
+            ("GET", "/photos/a/b"),
+            ("GET", "/%70hotos/a/b"),
+            ("HEAD", "/photos/a/b"),
+            ("DELETE", "/photos/a/b"),
+            ("GET", "/photos"),
+            ("GET", "/photos?list-type=2&prefix=a"),
+            ("HEAD", "/photos"),
+        ] {
+            let (status, given, floors) = presenting(&spy, method, uri, Some("1.2.3")).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method} {uri}");
+            assert_eq!((given, floors), (None, vec![ns]), "{method} {uri}");
+            let (status, _, floors) = presenting(&spy, method, uri, None).await;
+            assert_ne!(status, StatusCode::SERVICE_UNAVAILABLE, "{method} {uri}");
+            assert!(floors.is_empty(), "{method} {uri}");
+        }
+        spy.behind.store(false, std::sync::atomic::Ordering::SeqCst);
+        let (status, _, floors) = presenting(&spy, "GET", "/photos/a", Some("1.2.3")).await;
+        assert_eq!((status, floors), (StatusCode::NOT_FOUND, vec![ns]));
+    }
+
+    /// I-V5: a token this service did not give is refused, never ignored.
+    #[tokio::test]
+    async fn a_malformed_token_is_refused() {
+        let spy = Arc::new(FloorSpy::default());
+        for method in ["GET", "HEAD", "PUT", "DELETE"] {
+            for token in ["", "7", "1.2.3.4", "now"] {
+                let (status, ..) = presenting(&spy, method, "/photos/a", Some(token)).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {token:?}");
+            }
+        }
+    }
+
+    /// I-V5: an acknowledged write answers with a token, a refused one and a
+    /// read do not.
+    #[tokio::test]
+    async fn an_acknowledged_write_answers_with_a_token() {
+        let spy = Arc::new(FloorSpy::default());
+        for method in ["PUT", "DELETE"] {
+            let (status, given, _) = presenting(&spy, method, "/photos/a", None).await;
+            assert!(status.is_success(), "{method}: {status}");
+            assert_eq!(given.as_deref(), Some("9.8.7"), "{method}");
+        }
+        for (method, uri) in [
+            ("GET", "/photos/a"),
+            ("PUT", "/photos/a?uploadId=u&partNumber=1"),
+        ] {
+            let (status, given, _) = presenting(&spy, method, uri, None).await;
+            assert!(!status.is_success(), "{method}: {status}");
+            assert_eq!(given, None, "{method}");
+        }
+        let (status, given, _) = presenting(&spy, "GET", "/photos", None).await;
+        assert_eq!((status, given), (StatusCode::OK, None));
+    }
+
+    /// I-V5: a write that presents a token is ordered after it; a read
+    /// orders nothing.
+    #[tokio::test]
+    async fn a_write_is_ordered_after_the_token_it_presents() {
+        let spy = Arc::new(FloorSpy::default());
+        for method in ["PUT", "DELETE", "GET", "HEAD"] {
+            presenting(&spy, method, "/photos/a", Some("1.2.3")).await;
+        }
+        let token = "1.2.3".parse().unwrap();
+        assert_eq!(*spy.observed.lock().unwrap(), [token, token]);
+    }
+
+    /// Clause (R): an object whose data cannot be read is not absent, though
+    /// the reason says "not found" too.
+    #[tokio::test]
+    async fn an_unreadable_object_is_not_answered_as_absent() {
+        struct Broken;
+        #[async_trait::async_trait]
+        impl GatewayOps for Broken {
+            async fn read(
+                &self,
+                _: crate::ops::ReadRequest,
+            ) -> Result<crate::ops::ReadResponse, crate::error::GatewayError> {
+                Err(crate::error::GatewayError::Upstream(
+                    "chunk not found".into(),
+                ))
+            }
+            async fn write(
+                &self,
+                _: crate::ops::WriteRequest,
+            ) -> Result<crate::ops::WriteResponse, crate::error::GatewayError> {
+                unreachable!()
+            }
+            async fn delete_by_name(
+                &self,
+                _: OrgId,
+                _: NamespaceId,
+                _: &str,
+            ) -> Result<bool, crate::error::GatewayError> {
+                Err(crate::error::GatewayError::Upstream(
+                    "chunk not found".into(),
+                ))
+            }
+            async fn lookup_object_by_name(
+                &self,
+                _: OrgId,
+                _: NamespaceId,
+                _: &str,
+            ) -> Result<Option<CompositionId>, crate::error::GatewayError> {
+                Ok(Some(CompositionId(uuid::Uuid::from_u128(5))))
+            }
+        }
+        let app = s3_router(S3Gateway::new(Broken), OrgId(uuid::Uuid::nil()));
+        for method in ["GET", "HEAD", "DELETE"] {
+            let req = Request::builder().method(method).uri("/photos/a");
+            let resp = app.clone().oneshot(req.body(Body::empty()).unwrap()).await;
+            let status = resp.unwrap().status();
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{method}");
+        }
     }
 
     /// Bug 12 (GCP 2026-05-04 3rd run): PUT object to a bucket that
@@ -2481,12 +2751,12 @@ mod tests {
                 leader_node_id: self.leader_node_id,
             })
         }
-        async fn delete(
+        async fn delete_by_name(
             &self,
             _tenant_id: kiseki_common::ids::OrgId,
             _namespace_id: kiseki_common::ids::NamespaceId,
-            _composition_id: kiseki_common::ids::CompositionId,
-        ) -> Result<(), crate::error::GatewayError> {
+            _name: &str,
+        ) -> Result<bool, crate::error::GatewayError> {
             Err(crate::error::GatewayError::ForwardToLeader {
                 shard_id: self.shard_id,
                 leader_node_id: self.leader_node_id,
@@ -2567,12 +2837,12 @@ mod tests {
                 leader_hint: self.leader_hint,
             })
         }
-        async fn delete(
+        async fn delete_by_name(
             &self,
             _tenant_id: kiseki_common::ids::OrgId,
             _namespace_id: kiseki_common::ids::NamespaceId,
-            _composition_id: kiseki_common::ids::CompositionId,
-        ) -> Result<(), crate::error::GatewayError> {
+            _name: &str,
+        ) -> Result<bool, crate::error::GatewayError> {
             Err(crate::error::GatewayError::LeaderUnavailable {
                 shard_id: self.shard_id,
                 leader_hint: self.leader_hint,

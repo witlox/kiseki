@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-gateway/src/s3_server.rs b/crates/kiseki-gateway/src/s3_server.rs
+--- a/crates/kiseki-gateway/src/s3_server.rs
++++ b/crates/kiseki-gateway/src/s3_server.rs
+@@ -321,9 +321,7 @@
+         let reads = matches!(method, Method::GET | Method::HEAD | Method::DELETE);
+         if let Some(bucket) = bucket.filter(|_| reads) {
+             let ns_id = namespace_from_bucket(bucket);
+-            if let Err(e) = state.gateway.presented_read_floor(ns_id).await {
+-                return gateway_error_fallback(e);
+-            }
++            let _ = state.gateway.presented_read_floor(ns_id).await; // MUTANT: the token is ignored
+         }
+     }
+     let mut response = next.run(req).await;

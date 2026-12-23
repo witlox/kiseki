@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2520,8 +2520,8 @@
+         &self,
+         namespace_id: kiseki_common::ids::NamespaceId,
+     ) -> Result<bool, GatewayError> {
+-        let barrier = self.await_floor_of_now(namespace_id).await?;
+-        Ok(self.await_object_read_floor(namespace_id).await? && barrier)
++        // MUTANT: a delete lands before the writes acknowledged before it.
++        self.await_object_read_floor(namespace_id).await
+     }
+ 
+     /// The shard leaders' barrier (I-V3) on every shard the namespace has

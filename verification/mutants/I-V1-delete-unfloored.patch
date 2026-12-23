@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2988,7 +2988,7 @@
+@@ -3429,7 +3429,7 @@
+         requested_ns: kiseki_common::ids::NamespaceId,
+         composition_id: kiseki_common::ids::CompositionId,
      ) -> Result<(), GatewayError> {
-         // I-CS2: "no such object" is an answer from this node's store, and
-         // the object found is acted on, so a delete meets the read floor.
--        let confirmed = self.await_object_read_floor(requested_ns).await?;
-+        let confirmed = true;
-         // Phase 17 item 1: emit a Delete delta to the Raft log so
-         // followers' composition hydrators can apply `delete_at` and
-         // remove the composition from their local stores. Without
+-        let confirmed = self.await_delete_floor(requested_ns).await?;
++        let confirmed = true; // MUTANT
+         self.delete_confirmed(tenant_id, requested_ns, composition_id, confirmed)
+             .await
+     }

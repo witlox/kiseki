@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2760,7 +2760,7 @@
+             .perspective_clock
+             .lock()
+             .lock_or_die("mem_gateway.perspective_clock");
+-        *clock = clock.merge(seq.0, now_ms).map_err(|_| ahead())?;
++        clock.merge(seq.0, now_ms).map_err(|_| ahead())?; // MUTANT: dropped
+         Ok(())
+     }
+ 

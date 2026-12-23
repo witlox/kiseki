@@ -94,7 +94,8 @@ pub const fn next_view_state_on_advance(state_code: u8, new_watermark: u64) -> u
     }
 }
 
-/// `I-V3`: the POSIX read floor. A POSIX read on any node is served only
+/// `I-V3`: the POSIX read floor, which `I-V5` also asks of an object read
+/// that presents a perspective sequence. A POSIX read on any node is served only
 /// once the store it reads from has applied the log up to `required`, the
 /// shard leader's barrier position: the tip after every intent the leader
 /// held when the read began has been incorporated, confirmed by a
