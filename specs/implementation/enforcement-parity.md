@@ -16425,6 +16425,11 @@ to itself no more than its neighbours do. In the second run
 `fsync_amortises_with_a_shared_database_but_not_per_shard` failed as well, at
 11.99x against 4x. Fixed on the I-V5 branch: each of the two measures up to three
 times and fails only when all three miss the same bounds as before.
+**Correction, same day:** the journal-mutex failures from PR #532 on were not the
+runner. I-L7 had the test seal each name inside the timed section, parallel CPU
+work in both arms, which took the ratio from about 7x to 3.5x here and below 2x on
+CI's faster disk. The names are now sealed before the clock starts: 6.9x to 7.4x in
+three runs here.
 
 ### I-V5: a read that presents a write's token — design (2026-12-23)
 

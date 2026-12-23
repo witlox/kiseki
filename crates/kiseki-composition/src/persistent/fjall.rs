@@ -1748,14 +1748,14 @@ mod tests {
                         .map(|i| {
                             let store = Arc::clone(&stores[i % stores.len()]);
                             let b = Arc::clone(&barrier);
-                            let name = format!("{tag}-r{rep}-op{i}");
+                            // Sealed before the clock starts: that is CPU work both
+                            // arms do in parallel, and it hides the journal's share.
+                            let name = sealed(ns, &format!("{tag}-r{rep}-op{i}"));
                             #[allow(clippy::cast_possible_truncation)]
                             let comp = make_comp((rep * N + i + 1) as u8);
                             scope.spawn(move || {
                                 b.wait();
-                                store
-                                    .put_with_name(comp, ns, sealed(ns, &name), None)
-                                    .unwrap();
+                                store.put_with_name(comp, ns, name, None).unwrap();
                             })
                         })
                         .collect();
