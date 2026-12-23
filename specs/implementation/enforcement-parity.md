@@ -16694,6 +16694,11 @@ as `HydratorRegistry` paces it. The failure itself was not reproduced; a stall o
   that, because its barrier already waits for the shard's tip. A delete and an update
   leave a held marker, so a read of that object waits instead of showing the old
   state. A rename writes a delta that moves the name.
+  *Checked 2026-12-23:* nothing in production writes an Update delta; only tests do. So this is about a delete. Today
+  the node that serves a delete removes the row from its store as soon as the delta commits, ahead of older deltas it
+  has not applied, so its store is no prefix of the log. *Design:* it marks the object as deleted instead, the
+  hydrator removes the row, and a read of the object or of its name waits for that, with the limits of a held row.
+  The object's references are given up once, by the delete that set the mark.
 
 **The logged rename (2026-12-23, `parity/i-v2-logged-rename`).** As designed, with these
 choices:
@@ -16853,7 +16858,8 @@ Fixed, the first three with a test that failed before:
 - Medium: a READ failed when what another client had written could not be stored. It answers from the
   store now.
 - Medium: an open handle kept reading its old object after a LOOKUP had found a newer one. Without a
-  LOOKUP on this node it still does, and so does a pNFS layout.
+  LOOKUP on this node it still did, and so did a pNFS layout; both closed the same day ("pNFS writes go to
+  the metadata server").
 - Low: CLOSE changed the current file handle of its COMPOUND (no test).
 
 *Not fixed, architect defaults:* (g) each store gives the file another handle for LOOKUP and
@@ -16891,7 +16897,7 @@ when it is tried again**
 `-open-handle-stays-behind`, `-seen-file-comes-back`. `I-V2-update-in-place-not-flushed` is gone with
 the code it changed.
 
-*Owed:* (1) the pNFS data server's buffer has the same faults; next. (2) A limit on all buffers
+*Owed:* (1) the pNFS data server's buffer has the same faults (closed: "pNFS writes go to the metadata server"). (2) A limit on all buffers
 together: a client that never commits fills the memory. (3) Appending to an object instead of
 writing it again, for files that end on a chunk boundary. (4) `GatewayOps for Arc<G>` drops two more
 calls, and the server's S3 gateway goes through it: `set_object_content_type`, probably why a
@@ -17035,6 +17041,11 @@ numbers, and of two parts with the same number the later one.
   before). The 6-node multipart scenario now sends its parts last to first, and one of them twice.
 - Mutants, KILLED: `multipart-parts-in-arrival-order`, `multipart-part-twice`.
 - Objects written before this fix cannot be told apart from good ones. There are no installations.
+- Adversary review (by reading): right for the parts an upload has when it completes. Not covered: "later" is the part
+  that was *stored* last. If a client sends a part again with other bytes and the first send finishes after the second,
+  the old bytes win. The list of parts and their ETags, next, closes that; its priority goes up. Also owed: a replaced
+  part's chunk is never freed; part numbers 0 and above 10,000 are accepted; a completion sent twice answers 500; the
+  NFS client backends (no caller) still join a repeated part twice.
 - Owed: `CompleteMultipartUpload`'s list of parts is ignored, natively too. S3 makes the object from the listed parts
   only and refuses one whose ETag does not match. Default: do that; a completion without a list takes every part.
 
@@ -17078,8 +17089,93 @@ it ended before a sweep was due.
 
 *Checked (2026-12-23):* with both loops at 1 s the server from before the fix hangs, and the fixed one passes 2 of 2.
 Mutant `raft-blocking-call-holds-its-worker`: killed. `make` rc=0; slow unit tests 37 of 37. The full
-suite in CI on this commit is still to come.
+suite in CI on this commit passed: 432 of 432 scenarios, and the slow tests (run 51426946792). Merged as #564.
+
+*Adversary review, after the merge (by reading):* the fix is right and covers every Raft call, and **the same
+deadlock was possible through the view store's lock**, which the stream processor held while it waited for the
+log. Fixed on the pNFS branch; see the escalation. So "the cause is found" said too much. Left as they are:
+`create_shard` blocks a worker too, but waits only for its own new store; `stop_committer` could hang, at process
+exit only.
 
 *Kept for next time:* a scenario that fails twice in the same way is a fault until a stack
 says otherwise; and a local run repeats CI only with a disk as fast as CI's and with the
 features that run before it.
+
+### I-V2: pNFS writes go to the metadata server (2026-12-23, `parity/i-v2-pnfs-buffer`)
+
+*What was wrong.* Read, not run. The data server collected writes in a buffer of its own:
+- It starts empty whatever the file holds, READ is answered from data that is not in the log, a WRITE that
+  arrives during a flush is dropped, the write verifier never changes, and one client's DESTROY_SESSION empties it
+  for all.
+- ADR-039 lists every node as a mirror. A client reads from one mirror and **writes to all of them** (RFC 8435), so
+  N data servers each collect the file, and each stores it.
+
+*Architect default (ADR-038 rev 4, amends D5 and D5.1; the owner may reverse it):*
+1. LAYOUTGET for writing answers `LAYOUTUNAVAILABLE`. The client then writes through the metadata server, whose
+   buffer was reviewed in #539. A data server refuses WRITE and COMMIT; its buffer, its redirects and the names on
+   layouts are deleted.
+2. A client can now read through a layout and write past it, and the layout names the object from before. So a data
+   server answers READ only while the object's name still leads to it, checked after the I-V3 read floor; else
+   `STALE`. LAYOUTGET names the object the handle leads to now, and answers `LAYOUTUNAVAILABLE` for one that no name
+   leads to. This closes "and so does a pNFS layout" in #539's list, on every node.
+
+*Why not the alternatives:*
+- One mirror, on this node, sharing the NFS buffer: my first draft. ADR-039 A1 records that a single mirror made a Linux
+  client loop on LAYOUTGET and LAYOUTRETURN, and no kernel client runs here.
+- Repairing the buffer: with N mirrors it needs a commit across nodes. #74 lost data twice this way.
+- Refusing was in the code before, as a stopgap (#76, 2026-05-17), and #74 names it as one way to close.
+
+*Cost:* two lookups per READ on a data server, not measured. No parallel writes, but there were none: each write
+went to every node.
+
+*Built.* `GatewayOps::is_current` (`current_name` since the second review; default: no; `Arc<G>` passes it on) meets the POSIX read floor, takes the object's
+name from the replicated index and looks the name up again, because a write that is acknowledged and not applied yet may
+have taken it. LAYOUTGET and the data server's READ both ask it. `pnfs_write_buffer.rs`, its metrics, its setting
+`KISEKI_PNFS_DS_BUFFER_CAP_BYTES`, the redirects and the names on layouts are gone.
+- I-PN2, I-PN3 and I-PN7 said that a data server writes; amended. The proven list of operations
+  (`is_allowed_ds_opcode`) no longer has WRITE and COMMIT, and its proof is redone for nine operations.
+- Tests over the wire format, one or two nodes on one log: `tests/pnfs_layouts.rs`; all four failed before. The six
+  `@ds-write` scenarios looked at the buffer; three `@pnfs-writes` scenarios look at what a client gets.
+- Mutants, all killed: `I-V2-ds-reads-replaced`, `I-V2-layout-to-write-with`, `I-V2-layout-of-an-unnamed-object`,
+  `I-V2-current-name-ignores-pending` (survived until it had a test of its own), `I-V3-ds-read-skips-floor`.
+  Five mutants of layout names are gone with the names.
+- **Not checked:** what a Linux client does on `STALE`. No kernel client runs here.
+
+*Adversary review (`d3c26f36`, by reading): fix first.* Each was reproduced by a test that failed, then fixed:
+- A client that got `STALE` and went back to the metadata server **read the replaced bytes there**, and their size,
+  through the handle it had open. READ, GETATTR and LAYOUTGET now follow the file's name when the object is no longer
+  current. This was #539's open point too.
+- A layout was granted while a WRITE to the file was answered and not stored. LAYOUTGET stores it first, as READ does
+  (`I-V2-layout-before-the-writes`).
+- LAYOUTGET with the id of another tenant's file answered `DELAY`, that of no file `LAYOUTUNAVAILABLE`
+  (`I-T1-layout-tells-of-a-foreign-file`).
+- The invariants and the proven list still allowed writes; changed before the review arrived.
+
+*Second review, of those fixes only (`20f8ffbc`, by reading): fix first.* Tests failed, then fixed:
+- A file that was replaced **and then removed** elsewhere still gave its old bytes through an open handle. A removed one
+  answered size 0 to GETATTR, and `IO` to READ after a second of waiting. Both now answer `STALE`, on v3 and v4
+  (`I-V2-removed-file-still-answers`, `I-V2-removed-file-is-an-io-error`).
+- After a rename elsewhere, a handle followed the *old* name to whatever file took it, as in a log rotation. The gateway
+  now says which name leads to the object, and the handle moves along with the rename (`GatewayOps::current_name`,
+  `NfsContext::open_file`; `I-V2-open-file-keeps-its-object`, `I-V2-open-file-takes-the-old-name`).
+- GETATTR said 0 for a file created here and written elsewhere, where READ gave its bytes (`I-V2-created-file-stays-empty`).
+- A repoint in progress could be missed; the object that the lookup returns is used now. No test: the gap has no wait in it.
+
+*Left, all need a file identity in the log (the next I-V2 step):* a file that is renamed and then replaced before this
+node is asked about it cannot be told from one that was only replaced, so the handle follows the old name; one that is
+removed and created again under its name is taken for the same file; a flush can store a buffer over such a new file.
+*Owed, low, older:* READ on the metadata server with an unregistered `<id><zeros>` handle answers at once for another
+tenant's object and after a second for none; the caller must know the UUID.
+
+*A test step that waited for nothing.* "every follower has received the fragment" compared the leader's counters
+with 1. They run since the cluster started and scenarios share it, so a follower's copy could arrive after the scenario had dropped
+it (red in CI on #565, run 51431664854, second attempt). It asks the followers now. The first attempt was red on
+the throughput scenario, a known flake; every scenario passed in one of the two. #565 merged on that and on its
+required checks.
+
+*Accepted, architect default:* a layout that a client already holds shows an UNSTABLE write only after its COMMIT. NFS
+promises other clients no more than that, and the writer has it in its cache.
+*Owed:* a READ or GETATTR through a handle asks the name index once more than before; not measured. The read floor
+covers the shards this node knows, so for up to 5 s after a split a replacement on the new shard could be missed; all
+POSIX reads share this. `base_composition_id` and `base_bytes` of a write have no caller left in production.
+

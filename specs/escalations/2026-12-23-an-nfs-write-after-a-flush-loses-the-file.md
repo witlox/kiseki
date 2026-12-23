@@ -60,9 +60,9 @@ All of the list above, and what the tests over the wire format found besides
   restarted without its uncommitted data. It is random per start now, and changes when data that
   could not be stored is dropped.
 
-## Still open: the pNFS data server
+## The pNFS data server (closed 2026-12-23 by ADR-038 rev 4)
 
-Found by reading `pnfs_write_buffer.rs` and `pnfs_ds_server.rs`, not reproduced:
+Data servers take no writes any more, and the buffer is deleted. Found before that by reading `pnfs_write_buffer.rs` and `pnfs_ds_server.rs`, not reproduced:
 - the first WRITE at an offset into a file that has data fills the space before it with zeros;
 - a WRITE below what was already drained answers `NOSPC`;
 - a COMMIT that does not end on a chunk boundary probably makes the file read wrongly after the next

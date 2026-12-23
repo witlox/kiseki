@@ -76,9 +76,15 @@ Kiseki implements NFSv4.1 with the Flex Files Layout type (RFC 8435):
 the gateway is the metadata server (MDS) and an in-process DS listener
 on each node (`KISEKI_DS_ADDR`, default `0.0.0.0:2052`) serves as the
 data server (DS); there is no separate `kiseki-pnfs-ds` binary. On a Linux NFSv4.1 client
-that fully understands Flex Files this is a fast path — reads and
-writes go directly to the DS that owns the chunks, bypassing the
-MDS metadata stream.
+that fully understands Flex Files, reads go directly to a DS, bypassing
+the MDS metadata stream. Writes go through the MDS: LAYOUTGET for writing
+answers `NFS4ERR_LAYOUTUNAVAILABLE`, and a DS refuses WRITE and COMMIT
+(ADR-038 rev 4). A layout lists every node as a mirror, and a client sends
+each write to every mirror, so writing through layouts was never parallel.
+
+A DS answers a READ only while the object in the layout is the one its
+name leads to. After an overwrite it answers `NFS4ERR_STALE`, and the
+client has to ask the MDS again.
 
 ### `KISEKI_DISABLE_PNFS_LAYOUT` (deprecated — leave unset)
 
@@ -87,8 +93,6 @@ capped NFSv4.1 reads at ~0.5 MB/s on 3-node compose. Resolved by:
 
 - `d7d90a5` (2026-05-10) — DS session persistence + seqid + NONE_EXT
   fix; 8 MiB sequential read recovered to ~800 MB/s.
-- `6ff8e65` (2026-05-10) — DS WRITE round-trip with correct
-  UNSTABLE / COMMIT semantics.
 
 The env var is still honored by `nfs4_server.rs` for A/B testing the
 MDS-only fallback path, but should not be set in production. The GCP

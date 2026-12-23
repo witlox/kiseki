@@ -326,6 +326,23 @@ pub trait GatewayOps: Send + Sync {
         Err(GatewayError::ProtocolError("delete not supported".into()))
     }
 
+    /// The name that leads to the object, after the read floor of `surface`.
+    /// `None` if it was replaced or removed, or never had a name: of that one
+    /// nobody can tell.
+    ///
+    /// # Errors
+    /// `ServiceUnavailable`: the floor is not met yet.
+    async fn current_name(
+        &self,
+        tenant_id: OrgId,
+        namespace_id: NamespaceId,
+        composition_id: CompositionId,
+        surface: ReadSurface,
+    ) -> Result<Option<String>, GatewayError> {
+        let _ = (tenant_id, namespace_id, composition_id, surface);
+        Ok(None)
+    }
+
     /// Resolve `(namespace_id, name)` → `composition_id` via the per-
     /// bucket secondary index. Returns `None` if no composition is
     /// bound to that name. Used by the S3 GET/HEAD path to map URL
@@ -633,6 +650,17 @@ impl<G: GatewayOps> GatewayOps for std::sync::Arc<G> {
     }
     async fn names_readable(&self, namespace_id: NamespaceId) -> Result<(), GatewayError> {
         (**self).names_readable(namespace_id).await
+    }
+    async fn current_name(
+        &self,
+        tenant_id: OrgId,
+        namespace_id: NamespaceId,
+        composition_id: CompositionId,
+        surface: ReadSurface,
+    ) -> Result<Option<String>, GatewayError> {
+        (**self)
+            .current_name(tenant_id, namespace_id, composition_id, surface)
+            .await
     }
     async fn lookup_object_by_name(
         &self,

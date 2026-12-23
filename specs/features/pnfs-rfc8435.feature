@@ -1,9 +1,9 @@
 Feature: pNFS Flexible Files Layout (ADR-038, RFC 8435)
 
   Real Linux pNFS clients receive a Flexible Files Layout (RFC 8435)
-  from the MDS, resolve `device_id` via GETDEVICEINFO, and issue
-  READ/WRITE/COMMIT directly to a per-storage-node Data Server (DS)
-  endpoint. The DS is stateless: it validates the self-authenticating
+  from the MDS, resolve `device_id` via GETDEVICEINFO, and issue READ
+  directly to a per-storage-node Data Server (DS) endpoint. They write
+  through the MDS (rev 4). The DS is stateless: it validates the self-authenticating
   fh4 (HMAC-SHA256/16 over tenant‖namespace‖composition‖stripe‖expiry,
   with domain-separation tag `kiseki/pnfs-fh/v1\0`) and forwards the
   op to the existing `GatewayOps`.
@@ -59,9 +59,9 @@ Feature: pNFS Flexible Files Layout (ADR-038, RFC 8435)
     And no later op in the COMPOUND was parsed
 
   @library @pnfs-15a
-  Scenario: DS accepts only the eleven required ops
+  Scenario: DS accepts only the nine required ops
     When the DS dispatcher table is enumerated
-    Then exactly eleven op codes are handled: EXCHANGE_ID, CREATE_SESSION, DESTROY_SESSION, DESTROY_CLIENTID, RECLAIM_COMPLETE, SEQUENCE, PUTFH, READ, WRITE, COMMIT, GETATTR
+    Then exactly nine op codes are handled: EXCHANGE_ID, CREATE_SESSION, DESTROY_SESSION, DESTROY_CLIENTID, RECLAIM_COMPLETE, SEQUENCE, PUTFH, READ, GETATTR
     And every other op returns NFS4ERR_NOTSUPP
 
   @library @pnfs-15a
@@ -266,63 +266,31 @@ Feature: pNFS Flexible Files Layout (ADR-038, RFC 8435)
     And `pnfs_topology_event_lag_total{reason="recv_lag"}` has incremented
 
   # ============================================================================
-  # Phase 15d / 16 — DS WRITE via chunk-staging buffer (ADR-038 rev 3 §D5 + §D5.1)
-  # End-to-end pNFS write path: kernel WRITE → DS per-composition buffer →
-  # COMMIT drains via GatewayOps::write → redirect table rewrites OLD fh4
-  # reads to the new composition. Reads against the SAME composition_id
-  # post-COMMIT see the merged result.
+  # Writes go through the metadata server (ADR-038 rev 4, I-V2). A client
+  # sends a write to every mirror of a layout, and each data server would
+  # store the file.
   # ============================================================================
 
-  @library @pnfs-15d @ds-write @deferred-feature
-  Scenario: DS WRITE accumulates plaintext into a per-composition buffer
-    Given a composition "obj-w1" of size 64 KiB exists in "default"
-    And the MDS has issued a write-mode layout for "obj-w1" stripe 0
-    When a client sends NFSv4.1 WRITE to the DS using stripe-0 fh4 with offset 0 length 4096
-    Then the DS returns NFS4_OK with count=4096 and stable=UNSTABLE4
-    And the bytes are staged in the chunk buffer, not yet committed to GatewayOps
+  @library @pnfs-writes
+  Scenario: A client gets no layout to write with
+    Given an NFS client wrote "data" to the file "w1"
+    When the client asks for a layout of "w1" to write with
+    Then it is told that there is no layout
+    When the client asks for a layout of "w1" to read with
+    Then a data server answers a READ through that layout with "data"
 
-  @library @pnfs-15d @ds-write
-  Scenario: COMMIT drains the buffer through GatewayOps::write and records a redirect
-    Given a client has issued WRITE to the DS at offset 0 length 8192 for "obj-w2"
-    When the client sends COMMIT to the DS for "obj-w2"
-    Then the DS returns COMMIT4OK with the new composition's verifier
-    And a subsequent READ via the OLD fh4 returns the merged bytes from the new composition
-    And ADR-040 composition immutability is preserved (old composition_id is unchanged on disk)
+  @library @pnfs-writes
+  Scenario: A data server refuses WRITE and COMMIT
+    Given an NFS client wrote "data" to the file "w2"
+    When the client asks for a layout of "w2" to read with
+    Then a data server refuses a WRITE and a COMMIT through that layout
+    And a data server answers a READ through that layout with "data"
 
-  @library @pnfs-15d @ds-write
-  Scenario: WRITE past KISEKI_PNFS_DS_BUFFER_CAP_BYTES auto-drains and succeeds (#146)
-    Given the per-composition buffer cap is 1 MiB (test override)
-    And a client has buffered 1 MiB on stateid S via WRITE
-    When the client sends another WRITE of 4 KiB on stateid S
-    Then the DS performs an INLINE auto-drain via GatewayOps::write
-    And the DS returns NFS4_OK for the WRITE
-    And the buffer chain anchor advances to the just-drained composition
-    And the buffer total bytes equal 4 KiB (the post-drain delta)
-    # The Linux pNFS client does NOT issue COMMIT on NFS4ERR_NOSPC — it
-    # returns the error to userspace. So the server must drain on its
-    # own to unblock sustained writes. The chain anchor preserves the
-    # cumulative content for the next COMMIT (the #74 property).
-
-  @library @pnfs-15d @ds-write
-  Scenario: Single WRITE LARGER than the buffer cap still returns NFS4ERR_NOSPC (#146)
-    Given the per-composition buffer cap is 1 MiB (test override)
-    When the client sends a fresh WRITE of 2048 KiB on stateid S
-    Then the DS returns NFS4ERR_NOSPC
-    # Even a fresh buffer can't hold a single WRITE larger than the
-    # cap; the inline auto-drain doesn't help here. The kernel
-    # surfaces this to userspace (which is correct — it's a real
-    # client-side error).
-
-  @library @pnfs-15d @ds-write
-  Scenario: DESTROY_SESSION drops pending buffers without implicit flush
-    Given a client has buffered 8 KiB on stateid S via WRITE
-    When the DS receives DESTROY_SESSION for the owning session before COMMIT
-    Then the DS clears the buffer
-    And a subsequent READ via the OLD fh4 returns the pre-WRITE composition bytes (no implicit flush)
-
-  @library @pnfs-15d @ds-write
-  Scenario: Overlapping WRITEs resolve last-write-wins (POSIX pwrite semantics)
-    Given a client sends WRITE to the DS at offset 0 length 8 with bytes "AAAAAAAA"
-    When the client sends WRITE at offset 4 length 4 with bytes "BBBB"
-    And the client sends COMMIT
-    Then the resulting composition contains "AAAABBBB"
+  @library @pnfs-writes
+  Scenario: A layout does not answer with what the file held before
+    Given an NFS client wrote "old" to the file "w3"
+    And the client asks for a layout of "w3" to read with
+    When the client writes "new" to the file "w3"
+    Then a data server refuses a READ through that layout as stale
+    When the client asks for a layout of "w3" to read with
+    Then a data server answers a READ through that layout with "new"

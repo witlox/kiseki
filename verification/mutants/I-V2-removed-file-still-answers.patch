@@ -1,0 +1,11 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -555,6 +555,7 @@
+         let there = self.lookup_by_name(&name.unwrap_or(known)).await?;
+         there
+             .and_then(|(at, _)| self.object_now(&at))
++            .or(Some(object))
+             .map(OpenFile::Named)
+             .ok_or_else(|| GatewayError::NotFound("the file was removed".into()))
+     }

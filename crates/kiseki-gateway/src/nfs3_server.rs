@@ -143,6 +143,15 @@ fn absent_or_retry(e: &crate::error::GatewayError) -> u32 {
     }
 }
 
+/// The status of a question about an open file that failed: the file may be
+/// gone.
+fn open_failure(e: &crate::error::GatewayError) -> u32 {
+    match e {
+        crate::error::GatewayError::NotFound(_) => status::NFS3ERR_STALE,
+        e => absent_or_retry(e),
+    }
+}
+
 /// The status of a change of a file that failed.
 fn write_failure(e: &crate::error::GatewayError) -> u32 {
     use crate::error::GatewayError as E;
@@ -329,7 +338,7 @@ async fn reply_getattr<G: GatewayOps>(
             }
         }
         Err(e) => {
-            w.write_u32(absent_or_retry(&e));
+            w.write_u32(open_failure(&e));
         }
     }
 
@@ -378,7 +387,10 @@ async fn reply_read<G: GatewayOps>(
             w.write_opaque(&resp.data);
         }
         Err(e) => {
-            w.write_u32(io_or_retry(&e));
+            w.write_u32(match e {
+                crate::error::GatewayError::NotFound(_) => status::NFS3ERR_STALE,
+                e => io_or_retry(&e),
+            });
             w.write_bool(false); // post-op attributes
         }
     }
@@ -993,11 +1005,13 @@ async fn reply_pathconf<G: GatewayOps>(
 
     w.write_u32(status::NFS3_OK);
     let attrs = ctx.getattr(&fh).await;
-    // Attributes this node cannot confirm are left out, not made up. The
+    // Attributes of a file that is gone, or that this node cannot confirm, are
+    // left out, not made up. The
     // mount root's need no store, so a mount never sees this.
     if matches!(
         attrs,
-        Err(crate::error::GatewayError::ServiceUnavailable(_))
+        Err(crate::error::GatewayError::ServiceUnavailable(_)
+            | crate::error::GatewayError::NotFound(_))
     ) {
         w.write_bool(false);
         write_pathconf_limits(&mut w);

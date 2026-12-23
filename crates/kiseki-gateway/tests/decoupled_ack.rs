@@ -1354,6 +1354,29 @@ async fn a_read_waits_for_a_pending_write_and_never_shows_it() {
     assert_eq!(ids.unwrap().len(), 1);
 }
 
+/// A pNFS client asks through a layout for the object that a name led to. A
+/// write that took the name is acknowledged and not in the log yet.
+#[tokio::test]
+async fn an_object_is_not_current_once_its_replacement_is_acknowledged() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = Arc::new(setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>));
+    let (tenant, ns) = (test_tenant(), test_namespace());
+    let put = |byte| gw.write(write_req(WriteSurface::S3, vec![byte; 64]));
+    let old = put(1).await.unwrap().composition_id;
+    incorporated(&log, &gw, old).await;
+    let name = |id| gw.current_name(tenant, ns, id, ReadSurface::Posix);
+    assert_eq!(name(old).await.unwrap().as_deref(), Some("obj"));
+
+    let new = put(2).await.unwrap().composition_id;
+    let (hydrator, entering) = (Arc::clone(&gw), Arc::clone(&log));
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        incorporated(&entering, &hydrator, new).await;
+    });
+    assert_eq!(name(old).await.unwrap(), None);
+    assert_eq!(name(new).await.unwrap().as_deref(), Some("obj"));
+}
+
 /// I-V2, on every write path: while a write is on its way into the log the
 /// store has nothing of it, so one that is refused was never shown.
 #[tokio::test]
@@ -1739,7 +1762,6 @@ mod nfs_names {
     use kiseki_common::ids::CompositionId;
     use kiseki_gateway::nfs::NfsGateway;
     use kiseki_gateway::nfs_ops::{CreateHow, NfsContext};
-    use kiseki_gateway::pnfs::{LayoutIoMode, MdsLayoutConfig, MdsLayoutManager, PnfsFhMacKey};
     use kiseki_log::delta::OperationType;
 
     type Gw = Arc<InMemoryGateway>;
@@ -2131,95 +2153,6 @@ mod nfs_names {
             assert!(a.lookup_by_name(&old).await.unwrap().is_none());
             assert_eq!(size(&a, &new).await, Some(8));
         }
-    }
-
-    fn node_with_layouts(gw: &Gw) -> (Node, Arc<MdsLayoutManager>) {
-        let config = MdsLayoutConfig {
-            stripe_size_bytes: 1_048_576,
-            layout_ttl_ms: 300_000,
-            max_entries: 100,
-            storage_ds_addrs: vec!["n1:2052".into()],
-            max_stripes_per_layout: 64,
-        };
-        let key = PnfsFhMacKey::from_bytes([0xab; 32]);
-        let mgr = Arc::new(MdsLayoutManager::new(key, config));
-        let (tenant, ns) = (test_tenant(), test_namespace());
-        let gateway = NfsGateway::new(Arc::clone(gw));
-        let layouts = Some(Arc::clone(&mgr));
-        let n = NfsContext::with_storage_nodes_and_mgr(gateway, tenant, ns, vec![], layouts);
-        (Arc::new(n), mgr)
-    }
-
-    /// The DS COMMIT of a file that was replaced or removed must not take the
-    /// name back.
-    #[tokio::test]
-    async fn the_layout_of_a_file_that_is_gone_has_no_name() {
-        let (log, gw) = env();
-        let (n, mgr) = node_with_layouts(&gw);
-        let (tenant, ns) = (test_tenant(), test_namespace());
-        for name in ["replaced", "removed", "created again"] {
-            let id = put(&log, &gw, &n, name, 64).await;
-            let _ = mgr.layout_get(tenant, ns, id, 0, 1, LayoutIoMode::ReadWrite, 1000);
-            mgr.set_composition_name(id, name.into());
-            // A LAYOUTGET after the layout has expired keeps the name.
-            let _ = mgr.layout_get(tenant, ns, id, 0, 1, LayoutIoMode::ReadWrite, 900_000);
-            assert_eq!(mgr.composition_name(id).as_deref(), Some(name));
-            if name == "removed" {
-                n.remove_file(name).await.unwrap();
-            } else if name == "created again" {
-                n.create_pending_named(name).await.unwrap();
-            } else {
-                put(&log, &gw, &n, "tmp", 32).await;
-                n.rename_file("tmp", name).await.unwrap();
-            }
-            assert_eq!(mgr.composition_name(id), None, "{name}");
-        }
-    }
-
-    /// A data server may have stored the file already, and another node may
-    /// have renamed it: what is under the new name can be this very file.
-    #[tokio::test]
-    async fn a_file_with_a_layout_does_not_delete_what_it_is_renamed_to() {
-        let (log, gw) = env();
-        let (n, mgr) = node_with_layouts(&gw);
-        let (tenant, ns) = (test_tenant(), test_namespace());
-        let there = put(&log, &gw, &node(&gw), "final", 64).await;
-        let (_, r) = n.create_pending_named("tmp").await.unwrap();
-        let id = r.composition_id;
-        let _ = mgr.layout_get(tenant, ns, id, 0, 1, LayoutIoMode::ReadWrite, 1000);
-        mgr.set_composition_name(id, "tmp".into());
-        n.rename_file("tmp", "final").await.unwrap();
-        assert!(stored(&gw, there));
-    }
-
-    /// The DS COMMIT names what it stores after the layout.
-    #[tokio::test]
-    async fn a_pnfs_layout_follows_the_rename() {
-        let (_log, gw) = env();
-        let (n, mgr) = node_with_layouts(&gw);
-        let (tenant, ns) = (test_tenant(), test_namespace());
-        let (_, r) = n.create_pending_named("tmp").await.unwrap();
-        let id = r.composition_id;
-        let _ = mgr.layout_get(tenant, ns, id, 0, 1, LayoutIoMode::ReadWrite, 1000);
-        mgr.set_composition_name(id, "tmp".into());
-        n.rename_file("tmp", "final").await.unwrap();
-        assert_eq!(mgr.composition_name(id).as_deref(), Some("final"));
-    }
-
-    /// Another node renamed the file. Once this node has seen the new name,
-    /// the DS COMMIT stores under it too, and does not bring the old one back.
-    #[tokio::test]
-    async fn a_pnfs_layout_follows_a_rename_on_another_node() {
-        let (_log, gw) = live();
-        let (a, mgr) = node_with_layouts(&gw);
-        let fh = open(&a, "f", b"data").await;
-        let id = CompositionId(uuid::Uuid::from_slice(&fh[..16]).unwrap());
-        let (tenant, ns) = (test_tenant(), test_namespace());
-        let _ = mgr.layout_get(tenant, ns, id, 0, 1, LayoutIoMode::ReadWrite, 1000);
-        mgr.set_composition_name(id, "f".into());
-        node(&gw).rename_file("f", "g").await.unwrap();
-        assert_eq!(size(&a, "g").await, Some(4));
-        assert_eq!(mgr.composition_name(id).as_deref(), Some("g"));
     }
 
     /// RFC 8881 §18.26.3.

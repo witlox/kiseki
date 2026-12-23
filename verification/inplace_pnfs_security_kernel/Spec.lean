@@ -4,7 +4,7 @@
   `I-PN4`, `I-PN6`, `I-PN7`, `I-PN8`, `ADR-038`, `ADR-039`):
   1. `evaluate_nfs_security_outcome` (`I-PN7`): dual-flag single-tenant plaintext downgrade gate.
   2. `effective_nfs_layout_ttl_secs` (`I-PN4`, `I-PN7`): mandatory 60s TTL clamp in plaintext mode.
-  3. `is_allowed_ds_opcode` (`I-PN7`): strict 11-opcode RFC 8881 / 8435 DS allowlist.
+  3. `is_allowed_ds_opcode` (`I-PN7`): strict 9-opcode DS allowlist (ADR-038 rev 4: no WRITE, no COMMIT).
   4. `pnfs_fh_valid_on_ds` (`I-PN1`, `ADR-039`): unrevoked + MAC-verified + `expiry > now` + `stripe_index = 0`.
   5. `node_eligible_for_new_layout` (`I-PN6`): active namespace membership & non-draining node state.
   6. `layout_segment_covers_request` (`I-PN8`): full `(offset, length)` segment coverage predicate.
@@ -49,8 +49,8 @@ def SatisfiesIPN7Ttl (isPlain : Bool) (cfgTtl effTtl : Nat) : Prop :=
 
 def SatisfiesIPN7DsOpcode (op : Nat) (ok : Bool) : Prop :=
   ok = true ↔
-    (op = 5 ∨ op = 9 ∨ op = 22 ∨ op = 25 ∨ op = 38 ∨ op = 42 ∨
-     op = 43 ∨ op = 44 ∨ op = 53 ∨ op = 57 ∨ op = 58)
+    (op = 9 ∨ op = 22 ∨ op = 25 ∨ op = 42 ∨ op = 43 ∨ op = 44 ∨
+     op = 53 ∨ op = 57 ∨ op = 58)
 
 def SatisfiesIPN1FhValid
     (revoked macOk : Bool) (expiry now stripe : Nat) (ok : Bool) : Prop :=
@@ -90,6 +90,7 @@ theorem pnfs_security_kernel_nonvacuous :
     SatisfiesIPN7Ttl true 300 60 ∧
     SatisfiesIPN7Ttl false 300 300 ∧
     SatisfiesIPN7DsOpcode 25 true ∧
+    SatisfiesIPN7DsOpcode 38 false ∧
     SatisfiesIPN7DsOpcode 18 false ∧
     SatisfiesIPN1FhValid false true 2000 1000 0 true ∧
     SatisfiesIPN1FhValid true true 2000 1000 0 false ∧
@@ -105,7 +106,7 @@ theorem pnfs_security_kernel_nonvacuous :
   dsimp only [SatisfiesIPN7Outcome, SatisfiesIPN7Ttl, SatisfiesIPN7DsOpcode,
     SatisfiesIPN1FhValid, SatisfiesIPN6NodeEligible, SatisfiesIPN8SegCovers,
     SatisfiesIPN8CacheHit, SatisfiesIPN1FhValidLegacy, satAdd64, u64Max, Nat.min, Nat.max]
-  refine ⟨by decide, by decide, by decide, by decide, by decide,
+  refine ⟨by decide, by decide, by decide, by decide, by decide, by decide,
           by decide, by decide, by decide, by decide, by decide,
           by decide, by decide, by decide, by decide, by decide,
           by decide, by decide, by decide, by decide, by decide⟩

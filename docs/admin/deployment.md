@@ -404,7 +404,7 @@ Before starting a production cluster, verify the following:
 - [ ] Raft port (9300) reachable between all nodes
 - [ ] Metrics port (9090) accessible to monitoring infrastructure
 - [ ] NFS MDS port (2049) accessible to clients
-- [ ] pNFS DS port (2052) accessible to clients — required for NFSv4.1 Flex Files layout reads/writes; the MDS issues a LAYOUTGET pointing the client at this port
+- [ ] pNFS DS port (2052) accessible to clients — required for NFSv4.1 Flex Files layout reads; the MDS issues a LAYOUTGET pointing the client at this port
 - [ ] S3 port (9000) accessible to clients
 - [ ] Management network separated from data fabric (recommended)
 

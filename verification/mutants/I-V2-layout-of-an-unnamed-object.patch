@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -576,7 +576,7 @@
+             OpenFile::Unnamed(object) => {
+                 let (ns, tenant, id) = object;
+                 let name = self.gateway.current_name(tenant, ns, id, floor).await?;
+-                Ok(name.map(|_| object))
++                Ok(name.map(|_| object).or(Some(object)))
+             }
+         }
+     }

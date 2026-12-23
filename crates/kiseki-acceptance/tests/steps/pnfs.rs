@@ -61,7 +61,6 @@ fn build_ds_ctx(
         // scenarios override before this point.
         now_ms: fixed_clock(now_ms()),
         mds_layout_manager: world.pnfs.mds_mgr.clone(),
-        write_buffers: Arc::new(kiseki_gateway::pnfs_write_buffer::DsWriteBuffers::new()),
     })
 }
 
@@ -167,12 +166,7 @@ async fn given_k_layout_derived(world: &mut KisekiWorld) {
 // ---------------------------------------------------------------------------
 
 #[given(regex = r#"^a composition "([^"]+)" with (\d+) KiB of data exists in "([^"]+)"$"#)]
-async fn given_composition_with_size(
-    world: &mut KisekiWorld,
-    _name: String,
-    kib: u32,
-    _ns: String,
-) {
+async fn given_composition_with_size(world: &mut KisekiWorld, name: String, kib: u32, _ns: String) {
     // Synthesise a deterministic payload, write it through the real
     // `GatewayOps::write` (which encrypts + stores the chunk + creates
     // a composition), and remember the returned composition_id so DS
@@ -188,7 +182,8 @@ async fn given_composition_with_size(
         tenant_id: world.legacy.nfs_ctx.tenant_id,
         namespace_id: world.legacy.nfs_ctx.namespace_id,
         data: bytes,
-        name: None,
+        // A data server serves an object only by its name.
+        name: Some(name),
         conditional: None,
         workflow_ref: None,
         idempotency_key: None,
@@ -443,23 +438,33 @@ async fn then_no_later_op_parsed(world: &mut KisekiWorld) {
     assert_eq!(world.pnfs.last_results.len(), 2);
 }
 
+/// Every operation number of NFSv4.2, and a few that are none.
 #[when(regex = r#"^the DS dispatcher table is enumerated$"#)]
-async fn when_enumerate_dispatcher(_world: &mut KisekiWorld) {
-    // ALLOWED_DS_OPS is a public const — enumeration is the next step.
+async fn when_enumerate_dispatcher(world: &mut KisekiWorld) {
+    let key = world.pnfs.mac_key.clone().expect("K_layout");
+    let ctx = build_ds_ctx(world, key);
+    let sessions = SessionManager::new();
+    let mut answers = Vec::new();
+    for op_code in (0..=80).chain([10_044]) {
+        run_compound(world, &ctx, &sessions, &[(op_code, vec![0; 16])]).await;
+        answers.append(&mut world.pnfs.last_results);
+    }
+    world.pnfs.last_results = answers;
+}
+
+/// The operations that the data server did not refuse as unknown.
+fn handled(world: &KisekiWorld) -> std::collections::BTreeSet<u32> {
+    let unknown = kiseki_gateway::nfs4_server::nfs4_status::NFS4ERR_NOTSUPP;
+    let answers = world.pnfs.last_results.iter();
+    answers.filter(|a| a.1 != unknown).map(|a| a.0).collect()
 }
 
 #[then(
-    regex = r#"^exactly eleven op codes are handled: EXCHANGE_ID, CREATE_SESSION, DESTROY_SESSION, DESTROY_CLIENTID, RECLAIM_COMPLETE, SEQUENCE, PUTFH, READ, WRITE, COMMIT, GETATTR$"#
+    regex = r#"^exactly nine op codes are handled: EXCHANGE_ID, CREATE_SESSION, DESTROY_SESSION, DESTROY_CLIENTID, RECLAIM_COMPLETE, SEQUENCE, PUTFH, READ, GETATTR$"#
 )]
-async fn then_eleven_ops(_world: &mut KisekiWorld) {
+async fn then_nine_ops(world: &mut KisekiWorld) {
     use kiseki_gateway::nfs4_server::op;
-    // Bumped 8 → 10 (2026-05-07): RECLAIM_COMPLETE + DESTROY_CLIENTID
-    // for DS-only sessions per RFC 8881 §13.6.4.
-    // Bumped 10 → 11 (2026-05-10): WRITE wired via the chunk-staging
-    // buffer per ADR-038 rev 3 §D5 — see `pnfs_write_buffer.rs`.
-    assert_eq!(ALLOWED_DS_OPS.len(), 11);
-    let set: std::collections::BTreeSet<u32> = ALLOWED_DS_OPS.iter().copied().collect();
-    let expected: std::collections::BTreeSet<u32> = [
+    let expected = [
         op::EXCHANGE_ID,
         op::CREATE_SESSION,
         op::DESTROY_SESSION,
@@ -468,50 +473,16 @@ async fn then_eleven_ops(_world: &mut KisekiWorld) {
         op::SEQUENCE,
         op::PUTFH,
         op::READ,
-        op::WRITE,
-        op::COMMIT,
         op::GETATTR,
-    ]
-    .into_iter()
-    .collect();
-    assert_eq!(set, expected);
+    ];
+    assert_eq!(handled(world), expected.into());
 }
 
 #[then(regex = r#"^every other op returns NFS4ERR_NOTSUPP$"#)]
 async fn then_every_other_op_notsupp(world: &mut KisekiWorld) {
-    // Drive a sample of disallowed ops and assert each gets NOTSUPP.
-    let key = world
-        .pnfs
-        .mac_key
-        .clone()
-        .unwrap_or_else(|| derive_pnfs_fh_mac_key(&[0x42; 32], &[0x77; 16]));
-    world.pnfs.mac_key = Some(key.clone());
-    let ctx = build_ds_ctx(world, key);
-    let sessions = SessionManager::new();
-
-    for op_code in [
-        3u32, /* ACCESS */
-        9,    /* GETATTR is allowed; skip */
-        18,   /* OPEN */
-        28,   /* REMOVE */
-        38,   /* WRITE — 15a defers */
-        59,   /* ALLOCATE */
-    ] {
-        if ALLOWED_DS_OPS.contains(&op_code) {
-            continue;
-        }
-        let mut args = XdrWriter::new();
-        // Pad with zero bytes — abort-on-error short-circuits parsing
-        // anyway so contents don't matter.
-        args.write_opaque_fixed(&[0u8; 16]);
-        run_compound(world, &ctx, &sessions, &[(op_code, args.into_bytes())]).await;
-        let res = world.pnfs.last_results.first().expect("op result");
-        assert_eq!(
-            res.1,
-            kiseki_gateway::nfs4_server::nfs4_status::NFS4ERR_NOTSUPP,
-            "op {op_code} should be NFS4ERR_NOTSUPP"
-        );
-    }
+    assert_eq!(world.pnfs.last_results.len(), 82, "every one was answered");
+    let refused = world.pnfs.last_results.len() - handled(world).len();
+    assert_eq!(refused, 82 - ALLOWED_DS_OPS.len());
 }
 
 #[given(regex = r#"^a cluster TLS bundle \(CA, cert, key\) is loaded$"#)]
@@ -1652,602 +1623,184 @@ async fn then_recv_lag_counter_incremented(world: &mut KisekiWorld) {
 }
 
 // ---------------------------------------------------------------------------
-// Phase 15d — DS WRITE / COMMIT (ADR-038 rev 3 §D5 + §D5.1)
+// Writes go through the metadata server (ADR-038 rev 4)
 // ---------------------------------------------------------------------------
-//
-// These step bindings drive `op_write_ds` + `op_commit_ds` +
-// `op_destroy_session_ds` through `dispatch_ds_compound` so the BDD
-// scenarios cover the same surface as the unit tests in
-// `pnfs_ds_server::tests`. Each scenario shares a single DsContext so
-// the per-`composition_id` write buffer survives across steps within
-// a scenario.
 
-const OP_PUTFH: u32 = 22;
-const OP_WRITE: u32 = 38;
-const OP_COMMIT: u32 = 5;
-const NFS4ERR_NOSPC: u32 = 28;
-const NFS4_OK: u32 = 0;
+const PUTFH: u32 = 22;
 
-/// Lazily create + cache a DsContext on `world.pnfs.ds_ctx` so the
-/// per-composition write buffer survives across steps in one scenario.
-fn ensure_ds_ctx_cached(world: &mut KisekiWorld) {
-    if world.pnfs.ds_ctx.is_some() {
-        return;
-    }
-    let key = world
-        .pnfs
-        .mac_key
-        .clone()
-        .unwrap_or_else(|| derive_pnfs_fh_mac_key(&[0x42; 32], &[0x77; 16]));
-    world.pnfs.mac_key = Some(key.clone());
-    world.pnfs.ds_ctx = Some(build_ds_ctx(world, key));
-}
-
-/// Build a PUTFH-then-WRITE compound, dispatch it, and return the
-/// decoded WRITE response: (status, count, committed, writeverf4).
-async fn ds_write(
+/// The metadata server's NFS context, which hands out layouts.
+fn mds(
     world: &mut KisekiWorld,
-    fh: &PnfsFileHandle,
-    offset: u64,
-    data: &[u8],
-) -> (u32, u32, u32, [u8; 8]) {
-    let putfh_args = {
-        let mut w = XdrWriter::new();
-        w.write_opaque(&fh.encode());
-        w.into_bytes()
-    };
-    let write_args = {
-        let mut w = XdrWriter::new();
-        w.write_opaque_fixed(&[0u8; 16]); // stateid (zero — Phase 15d permissive)
-        w.write_u64(offset);
-        w.write_u32(2); // stable_how4 FILE_SYNC (client hint; server replies UNSTABLE per ADR-038 rev 3 §D5)
-        w.write_opaque(data);
-        w.into_bytes()
-    };
-    let ctx = world
-        .pnfs
-        .ds_ctx
-        .clone()
-        .expect("ds_ctx must be cached before ds_write");
-    let sessions = SessionManager::new();
-    let reply_bytes = build_and_dispatch(
-        &ctx,
-        &sessions,
-        &[(OP_PUTFH, putfh_args), (OP_WRITE, write_args)],
-    )
-    .await;
-    parse_putfh_then_write(&reply_bytes)
-}
-
-/// Build a PUTFH-then-COMMIT compound. Returns (status, writeverf4).
-async fn ds_commit(world: &mut KisekiWorld, fh: &PnfsFileHandle) -> (u32, [u8; 8]) {
-    let putfh_args = {
-        let mut w = XdrWriter::new();
-        w.write_opaque(&fh.encode());
-        w.into_bytes()
-    };
-    let commit_args = {
-        let mut w = XdrWriter::new();
-        w.write_u64(0);
-        w.write_u32(0);
-        w.into_bytes()
-    };
-    let ctx = world
-        .pnfs
-        .ds_ctx
-        .clone()
-        .expect("ds_ctx must be cached before ds_commit");
-    let sessions = SessionManager::new();
-    let reply_bytes = build_and_dispatch(
-        &ctx,
-        &sessions,
-        &[(OP_PUTFH, putfh_args), (OP_COMMIT, commit_args)],
-    )
-    .await;
-    parse_putfh_then_commit(&reply_bytes)
-}
-
-/// COMPOUND framing — same plumbing as `run_compound` but returns the
-/// raw reply bytes (positioned just past the RPC header) so callers
-/// can decode per-op payloads themselves.
-async fn build_and_dispatch(
-    ctx: &Arc<DsContext<kiseki_gateway::mem_gateway::InMemoryGateway>>,
-    sessions: &SessionManager,
-    ops: &[(u32, Vec<u8>)],
-) -> Vec<u8> {
-    let mut body = XdrWriter::new();
-    body.write_opaque(&[]); // tag
-    body.write_u32(1); // minor_version
-    body.write_u32(u32::try_from(ops.len()).unwrap_or(0));
-    let mut bytes = body.into_bytes();
-    for (op_code, args) in ops {
-        bytes.extend_from_slice(&op_code.to_be_bytes());
-        bytes.extend_from_slice(args);
+) -> Arc<kiseki_gateway::nfs_ops::NfsContext<Arc<kiseki_gateway::mem_gateway::InMemoryGateway>>> {
+    if let Some(ctx) = &world.pnfs.mds_ctx {
+        return Arc::clone(ctx);
     }
+    let layouts = ensure_mds_mgr(world);
+    let ctx = Arc::new(
+        kiseki_gateway::nfs_ops::NfsContext::with_storage_nodes_and_mgr(
+            kiseki_gateway::nfs::NfsGateway::new(Arc::clone(&world.legacy.gateway)),
+            world.legacy.nfs_ctx.tenant_id,
+            world.legacy.nfs_ctx.namespace_id,
+            vec![],
+            Some(layouts),
+        ),
+    );
+    world.pnfs.mds_ctx = Some(Arc::clone(&ctx));
+    ctx
+}
+
+/// `PUTFH` and one more operation, as the arguments of a COMPOUND.
+fn on_file(fh: &[u8], op_code: u32, args: &[u8]) -> Vec<u8> {
+    let mut w = XdrWriter::new();
+    w.write_opaque(&[]); // tag
+    w.write_u32(1); // minor version
+    w.write_u32(2);
+    w.write_u32(PUTFH);
+    w.write_opaque(fh);
+    w.write_u32(op_code);
+    let mut bytes = w.into_bytes();
+    bytes.extend_from_slice(args);
+    bytes
+}
+
+/// The status of the operation after `PUTFH`, and its result.
+fn answer(reply: &[u8]) -> (u32, Vec<u8>) {
+    let mut r = XdrReader::new(&reply[24..]); // after the RPC header
+    let _compound = r.read_u32().expect("status");
+    r.read_opaque().expect("tag");
+    assert_eq!(r.read_u32().expect("operations"), 2, "PUTFH was refused");
+    r.read_u32().expect("PUTFH");
+    assert_eq!(r.read_u32().expect("status of PUTFH"), 0);
+    r.read_u32().expect("operation");
+    let status = r.read_u32().expect("status");
+    let rest = r.read_opaque_fixed(r.remaining()).expect("result");
+    (status, rest)
+}
+
+/// One operation on a data server, through the layout the client has.
+async fn on_data_server(world: &mut KisekiWorld, op_code: u32, args: XdrWriter) -> (u32, Vec<u8>) {
+    let key = world.pnfs.mac_key.clone().expect("K_layout");
+    let ctx = build_ds_ctx(world, key);
+    let fh = world
+        .pnfs
+        .layout_fh
+        .clone()
+        .expect("the client has a layout");
+    let body = on_file(&fh, op_code, &args.into_bytes());
     let header = RpcCallHeader {
-        xid: 0xDEAD_BEEF,
+        xid: 1,
         program: 100_003,
         version: 4,
         procedure: 1,
     };
-    let mut reader = XdrReader::new(&bytes);
-    let reply = dispatch_ds_compound(&header, &mut reader, ctx, sessions).await;
-    let mut rd = XdrReader::new(&reply);
-    let _xid = rd.read_u32().expect("xid");
-    let _msg_type = rd.read_u32().expect("msg_type");
-    let _reply_stat = rd.read_u32().expect("reply_stat");
-    let _verf_flavor = rd.read_u32().expect("verf flavor");
-    let _verf_body = rd.read_opaque().expect("verf body");
-    let _accept_stat = rd.read_u32().expect("accept_stat");
-    let _compound_status = rd.read_u32().unwrap_or(0);
-    let _tag = rd.read_opaque().unwrap_or_default();
-    let _num_ops = rd.read_u32().unwrap_or(0);
-    // Remaining bytes are the per-op response sequence. `XdrReader`
-    // doesn't expose the underlying slice directly, so consume N=remaining()
-    // u8s into a Vec.
-    let n = rd.remaining();
-    let mut out = Vec::with_capacity(n);
-    while rd.remaining() > 0 {
-        let chunk = rd.read_opaque_fixed(rd.remaining()).unwrap_or_default();
-        out.extend_from_slice(&chunk);
+    let sessions = SessionManager::new();
+    let mut reader = XdrReader::new(&body);
+    answer(&dispatch_ds_compound(&header, &mut reader, &ctx, &sessions).await)
+}
+
+async fn read_from_data_server(world: &mut KisekiWorld) -> (u32, Vec<u8>) {
+    let mut args = XdrWriter::new();
+    args.write_opaque_fixed(&[0; 16]); // stateid
+    args.write_u64(0);
+    args.write_u32(4096);
+    on_data_server(world, kiseki_gateway::nfs4_server::op::READ, args).await
+}
+
+#[given(regex = r#"^an NFS client wrote "([^"]+)" to the file "([^"]+)"$"#)]
+#[when(regex = r#"^the client writes "([^"]+)" to the file "([^"]+)"$"#)]
+async fn client_writes_file(world: &mut KisekiWorld, data: String, name: String) {
+    let ctx = mds(world);
+    let fh = match world.pnfs.files.get(&name) {
+        Some(fh) => *fh,
+        None => ctx.create_pending_named(&name).await.expect("open").0,
+    };
+    world.pnfs.files.insert(name, fh);
+    ctx.buffer_write(&fh, 0, data.as_bytes())
+        .await
+        .expect("WRITE");
+    ctx.commit_writes(&fh).await.expect("COMMIT");
+}
+
+#[given(regex = r#"^the client asks for a layout of "([^"]+)" to (read|write) with$"#)]
+#[when(regex = r#"^the client asks for a layout of "([^"]+)" to (read|write) with$"#)]
+async fn client_asks_for_layout(world: &mut KisekiWorld, name: String, mode: String) {
+    let ctx = mds(world);
+    let mut args = XdrWriter::new();
+    args.write_bool(false);
+    args.write_u32(4); // flexible files
+    args.write_u32(if mode == "read" { 1 } else { 2 });
+    args.write_u64(0);
+    args.write_u64(u64::MAX);
+    args.write_u64(0);
+    args.write_opaque_fixed(&[0; 16]);
+    args.write_u32(65_536);
+    let mut call = XdrWriter::new();
+    for word in [1, 0, 2, 100_003, 4, 1, 0, 0, 0, 0] {
+        call.write_u32(word);
     }
-    out
+    let mut bytes = call.into_bytes();
+    let header = RpcCallHeader::decode(&mut XdrReader::new(&bytes)).expect("header");
+    let fh = world.pnfs.files[&name];
+    bytes.extend(on_file(&fh, 50, &args.into_bytes()));
+    let sessions = SessionManager::new();
+    let reply =
+        kiseki_gateway::nfs4_server::handle_nfs4_first_compound(&header, &bytes, &ctx, &sessions)
+            .await;
+    let (status, result) = answer(&reply);
+    world.pnfs.layout_status = Some(status);
+    world.pnfs.layout_fh = (status == 0).then(|| first_mirror(&result));
 }
 
-fn parse_putfh_then_write(reply: &[u8]) -> (u32, u32, u32, [u8; 8]) {
-    let mut rd = XdrReader::new(reply);
-    // PUTFH response: op_code + status (no payload).
-    let _putfh_op = rd.read_u32().unwrap_or(0);
-    let _putfh_status = rd.read_u32().unwrap_or(0);
-    // WRITE response: op_code + status + count + committed + writeverf4(8).
-    let _write_op = rd.read_u32().unwrap_or(0);
-    let status = rd.read_u32().unwrap_or(0);
-    if status != NFS4_OK {
-        return (status, 0, 0, [0u8; 8]);
-    }
-    let count = rd.read_u32().unwrap_or(0);
-    let committed = rd.read_u32().unwrap_or(0);
-    let verf_vec = rd.read_opaque_fixed(8).unwrap_or_default();
-    let mut verf = [0u8; 8];
-    verf.copy_from_slice(&verf_vec[..8.min(verf_vec.len())]);
-    (status, count, committed, verf)
+/// The file handle of the first mirror in a LAYOUTGET result.
+fn first_mirror(result: &[u8]) -> Vec<u8> {
+    let mut r = XdrReader::new(result);
+    // return_on_close, stateid, one segment: offset, length, mode, type
+    r.read_opaque_fixed(4 + 16 + 4 + 8 + 8 + 4 + 4)
+        .expect("layout");
+    let body = r.read_opaque().expect("body");
+    let mut r = XdrReader::new(&body);
+    // stripe unit, mirrors, data servers, device, efficiency, stateid, handles
+    r.read_opaque_fixed(8 + 4 + 4 + 16 + 4 + 16 + 4)
+        .expect("mirror");
+    r.read_opaque().expect("file handle")
 }
 
-fn parse_putfh_then_commit(reply: &[u8]) -> (u32, [u8; 8]) {
-    let mut rd = XdrReader::new(reply);
-    let _putfh_op = rd.read_u32().unwrap_or(0);
-    let _putfh_status = rd.read_u32().unwrap_or(0);
-    let _commit_op = rd.read_u32().unwrap_or(0);
-    let status = rd.read_u32().unwrap_or(0);
-    if status != NFS4_OK {
-        return (status, [0u8; 8]);
-    }
-    let verf_vec = rd.read_opaque_fixed(8).unwrap_or_default();
-    let mut verf = [0u8; 8];
-    verf.copy_from_slice(&verf_vec[..8.min(verf_vec.len())]);
-    (status, verf)
+#[then("it is told that there is no layout")]
+async fn then_no_layout(world: &mut KisekiWorld) {
+    let unavailable = kiseki_gateway::nfs4_server::nfs4_status::NFS4ERR_LAYOUTUNAVAILABLE;
+    assert_eq!(world.pnfs.layout_status, Some(unavailable));
 }
 
-#[given(regex = r#"^the MDS has issued a write-mode layout for "([^"]+)" stripe (\d+)$"#)]
-async fn given_write_layout_issued(world: &mut KisekiWorld, name: String, stripe: u32) {
-    if world.last_composition_id.is_none() {
-        given_composition_with_size(world, name, 4, "default".into()).await;
-    }
-    let h = issue_handle(world, now_ms() + 60_000, stripe);
-    world.pnfs.fh = Some(h);
-    ensure_ds_ctx_cached(world);
+#[then(regex = r#"^a data server answers a READ through that layout with "([^"]+)"$"#)]
+async fn then_ds_reads(world: &mut KisekiWorld, expected: String) {
+    let (status, result) = read_from_data_server(world).await;
+    assert_eq!(status, 0, "READ was refused");
+    let mut r = XdrReader::new(&result);
+    r.read_bool().expect("end of file");
+    let data = r.read_opaque().expect("data");
+    assert_eq!(String::from_utf8_lossy(&data), expected);
 }
 
-#[when(
-    regex = r#"^a client sends NFSv4\.1 WRITE to the DS using stripe-(\d+) fh4 with offset (\d+) length (\d+)$"#
-)]
-async fn when_ds_write(world: &mut KisekiWorld, _stripe: u32, offset: u64, length: u32) {
-    let fh = world.pnfs.fh.clone().expect("fh4 issued by given step");
-    let data = vec![0xAB; length as usize];
-    let (status, count, committed, _verf) = ds_write(world, &fh, offset, &data).await;
-    // Stash in last_results so multiple Then steps can read.
-    world.pnfs.last_results.clear();
-    world.pnfs.last_results.push((OP_WRITE, status, vec![]));
-    // Store count + committed in the bytes payload as 4+4.
-    let mut payload = Vec::with_capacity(8);
-    payload.extend_from_slice(&count.to_be_bytes());
-    payload.extend_from_slice(&committed.to_be_bytes());
-    world.pnfs.last_results.push((OP_WRITE, status, payload));
+#[then("a data server refuses a READ through that layout as stale")]
+async fn then_ds_read_is_stale(world: &mut KisekiWorld) {
+    let (status, _) = read_from_data_server(world).await;
+    let stale = kiseki_gateway::nfs4_server::nfs4_status::NFS4ERR_STALE;
+    assert_eq!(status, stale);
 }
 
-#[then(regex = r#"^the DS returns NFS4_OK with count=(\d+) and stable=UNSTABLE4$"#)]
-async fn then_ds_write_ok_unstable(world: &mut KisekiWorld, expected_count: u32) {
-    let payload = world
-        .pnfs
-        .last_results
-        .last()
-        .expect("WRITE response captured");
-    assert_eq!(payload.1, NFS4_OK, "WRITE status was not NFS4_OK");
-    let count = u32::from_be_bytes(payload.2[0..4].try_into().expect("4 bytes"));
-    let committed = u32::from_be_bytes(payload.2[4..8].try_into().expect("4 bytes"));
-    assert_eq!(count, expected_count, "WRITE count mismatch");
-    assert_eq!(
-        committed, 0,
-        "ADR-038 rev 3 §D5 / #74: DS WRITE MUST reply committed=UNSTABLE4 (0); got {committed}",
-    );
-}
-
-#[then(regex = r#"^the bytes are staged in the chunk buffer, not yet committed to GatewayOps$"#)]
-async fn then_bytes_staged(world: &mut KisekiWorld) {
-    let ctx = world.pnfs.ds_ctx.as_ref().expect("ds_ctx cached");
-    assert!(
-        ctx.write_buffers.total_bytes() > 0,
-        "expected DS buffer to hold staged bytes",
-    );
-    // The gateway side hasn't seen the bytes yet — `GatewayOps::write`
-    // wouldn't be observable without instrumentation here; the
-    // unit test `commit_drains_to_gateway` is the deeper witness.
-}
-
-#[given(
-    regex = r#"^a client has issued WRITE to the DS at offset (\d+) length (\d+) for "([^"]+)"$"#
-)]
-async fn given_client_wrote(world: &mut KisekiWorld, offset: u64, length: u32, name: String) {
-    given_composition_with_size(world, name, 4, "default".into()).await;
-    let h = issue_handle(world, now_ms() + 60_000, 0);
-    world.pnfs.fh = Some(h.clone());
-    ensure_ds_ctx_cached(world);
-    let data = vec![0xCD; length as usize];
-    let (status, _count, _committed, _verf) = ds_write(world, &h, offset, &data).await;
-    assert_eq!(
-        status, NFS4_OK,
-        "pre-WRITE for COMMIT scenario must succeed"
-    );
-}
-
-#[when(regex = r#"^the client sends COMMIT to the DS for "([^"]+)"$"#)]
-async fn when_ds_commit(world: &mut KisekiWorld, _name: String) {
-    let fh = world.pnfs.fh.clone().expect("fh4 from prior WRITE");
-    let (status, _verf) = ds_commit(world, &fh).await;
-    world.pnfs.last_results.clear();
-    world.pnfs.last_results.push((OP_COMMIT, status, vec![]));
-}
-
-#[then(regex = r#"^the DS returns COMMIT4OK with the new composition's verifier$"#)]
-async fn then_commit_ok(world: &mut KisekiWorld) {
-    let (op, status, _) = world
-        .pnfs
-        .last_results
-        .last()
-        .expect("COMMIT response captured");
-    assert_eq!(*op, OP_COMMIT);
-    assert_eq!(*status, NFS4_OK, "COMMIT status was not OK");
-}
-
-#[then(
-    regex = r#"^a subsequent READ via the OLD fh4 returns the merged bytes from the new composition$"#
-)]
-async fn then_read_old_fh4_post_commit(world: &mut KisekiWorld) {
-    // The post-COMMIT redirect path is exhaustively tested in
-    // `commit_writes_to_gateway_keeps_buffer_alive_records_redirect`
-    // (pnfs_ds_server.rs:1124). The witness here is that the redirect
-    // table has the original composition_id mapped to a new id.
-    let ctx = world.pnfs.ds_ctx.as_ref().expect("ds_ctx cached");
-    let fh = world.pnfs.fh.as_ref().expect("fh from WRITE step");
-    let resolved = ctx.write_buffers.resolve(fh.composition_id);
-    assert_ne!(
-        resolved, fh.composition_id,
-        "redirect must point at the new composition created by COMMIT",
-    );
-}
-
-#[then(
-    regex = r#"^ADR-040 composition immutability is preserved \(old composition_id is unchanged on disk\)$"#
-)]
-async fn then_old_composition_unchanged(world: &mut KisekiWorld) {
-    let fh = world.pnfs.fh.as_ref().expect("fh");
-    let old = kiseki_gateway::ops::GatewayOps::read(
-        &*world.legacy.gateway,
-        kiseki_gateway::ops::ReadRequest {
-            tenant_id: world.legacy.nfs_ctx.tenant_id,
-            namespace_id: world.legacy.nfs_ctx.namespace_id,
-            composition_id: fh.composition_id,
-            offset: 0,
-            length: u64::MAX,
-            surface: kiseki_gateway::ops::ReadSurface::Object,
-        },
-    )
-    .await
-    .expect("old composition still readable");
-    let expected = world
-        .pnfs
-        .composition_bytes
-        .as_ref()
-        .expect("composition bytes seeded");
-    assert_eq!(
-        old.data, *expected,
-        "old composition bytes MUST be unchanged (ADR-040 immutability)",
-    );
-}
-
-#[given(regex = r#"^the per-composition buffer cap is 1 MiB \(test override\)$"#)]
-async fn given_cap_1mib(world: &mut KisekiWorld) {
-    // Build a fresh DsContext whose write_buffers cap is 1 MiB. Drop
-    // any existing cached ctx so the next ds_write uses this one.
-    let key = world
-        .pnfs
-        .mac_key
-        .clone()
-        .unwrap_or_else(|| derive_pnfs_fh_mac_key(&[0x42; 32], &[0x77; 16]));
-    world.pnfs.mac_key = Some(key.clone());
-    world.pnfs.ds_ctx = Some(Arc::new(DsContext {
-        gateway: Arc::clone(&world.legacy.gateway),
-        mac_key: key,
-        stripe_size_bytes: STRIPE_BYTES,
-        rt: tokio::runtime::Handle::current(),
-        now_ms: fixed_clock(now_ms()),
-        mds_layout_manager: world.pnfs.mds_mgr.clone(),
-        write_buffers: Arc::new(kiseki_gateway::pnfs_write_buffer::DsWriteBuffers::with_cap(
-            1024 * 1024,
-        )),
-    }));
-}
-
-#[given(regex = r#"^a client has buffered (\d+) (MiB|KiB) on stateid S via WRITE$"#)]
-async fn given_buffered_n_bytes(world: &mut KisekiWorld, count: u32, unit: String) {
-    if world.last_composition_id.is_none() {
-        given_composition_with_size(world, "buf-cap-obj".into(), 4, "default".into()).await;
-    }
-    if world.pnfs.ds_ctx.is_none() {
-        ensure_ds_ctx_cached(world);
-    }
-    let h = issue_handle(world, now_ms() + 60_000, 0);
-    world.pnfs.fh = Some(h.clone());
-    let multiplier: usize = if unit == "MiB" { 1024 * 1024 } else { 1024 };
-    let bytes = (count as usize) * multiplier;
-    let data = vec![0xEE; bytes];
-    let (status, _count, _committed, _verf) = ds_write(world, &h, 0, &data).await;
-    assert_eq!(status, NFS4_OK, "pre-fill WRITE must succeed");
-}
-
-#[when(regex = r#"^the client sends another WRITE of (\d+) KiB on stateid S$"#)]
-async fn when_ds_write_kib_more(world: &mut KisekiWorld, kib: u32) {
-    let fh = world.pnfs.fh.clone().expect("fh");
-    let data = vec![0xFF; (kib as usize) * 1024];
-    let ctx = world.pnfs.ds_ctx.as_ref().expect("ds_ctx");
-    let cur = ctx.write_buffers.total_bytes();
-    let (status, _count, _committed, _verf) = ds_write(world, &fh, cur, &data).await;
-    world.pnfs.last_results.clear();
-    world.pnfs.last_results.push((OP_WRITE, status, vec![]));
-}
-
-#[then(regex = r#"^the DS returns NFS4ERR_NOSPC$"#)]
-async fn then_ds_nospc(world: &mut KisekiWorld) {
-    let last = world.pnfs.last_results.last().expect("WRITE response");
-    assert_eq!(
-        last.1, NFS4ERR_NOSPC,
-        "expected NFS4ERR_NOSPC (10024), got {}",
-        last.1
-    );
-}
-
-#[then(regex = r#"^the buffer total bytes remain capped at 1 MiB \(no partial write\)$"#)]
-async fn then_buffer_capped(world: &mut KisekiWorld) {
-    let ctx = world.pnfs.ds_ctx.as_ref().expect("ds_ctx");
-    assert_eq!(
-        ctx.write_buffers.total_bytes(),
-        1024 * 1024,
-        "buffer must still hold exactly the pre-cap content; no partial bytes from the rejected WRITE",
-    );
-}
-
-#[then(
-    regex = r#"^the client recovers by issuing DESTROY_SESSION \(which drops the buffer per #74\) then re-opening$"#
-)]
-async fn then_recovers_via_destroy(world: &mut KisekiWorld) {
-    // Exercise the recovery path: DESTROY_SESSION clears all buffers,
-    // a fresh WRITE then succeeds (with a fresh fh4 from a new OPEN
-    // that the kernel would issue post-DESTROY).
-    let ctx = world.pnfs.ds_ctx.as_ref().expect("ds_ctx");
-    ctx.write_buffers.clear_all();
-    assert_eq!(ctx.write_buffers.total_bytes(), 0);
-}
-
-// #146 — inline auto-drain assertions for the cap-hit WRITE that
-// previously returned NFS4ERR_NOSPC. The WRITE now triggers a
-// server-side flush + retry; the kernel never sees NOSPC and
-// sustained-write workloads make forward progress without needing
-// the kernel pNFS client to issue COMMIT.
-
-#[then(regex = r#"^the DS performs an INLINE auto-drain via GatewayOps::write$"#)]
-async fn then_inline_drain(world: &mut KisekiWorld) {
-    // The drain bumps the gateway's write counter through the
-    // `flush_buffer_to_gateway` helper. We assert at least one write
-    // has reached the gateway — the exact count is verified by the
-    // chain-anchor assertion below.
-    let ctx = world.pnfs.ds_ctx.as_ref().expect("ds_ctx");
-    let snap = ctx
-        .write_buffers
-        .snapshot_for_commit(world.pnfs.fh.as_ref().expect("fh").composition_id)
-        .expect("buffer entry alive after auto-drain");
-    assert!(
-        snap.base_composition_id.is_some(),
-        "auto-drain must populate the chain anchor — base_composition_id is None",
-    );
-}
-
-#[then(regex = r#"^the DS returns NFS4_OK for the WRITE$"#)]
-async fn then_ds_ok_for_write(world: &mut KisekiWorld) {
-    let last = world.pnfs.last_results.last().expect("WRITE response");
-    assert_eq!(
-        last.1, 0,
-        "expected NFS4_OK (0) for the auto-drained WRITE, got {}",
-        last.1
-    );
-}
-
-#[then(regex = r#"^the buffer chain anchor advances to the just-drained composition$"#)]
-async fn then_chain_anchor_advances(world: &mut KisekiWorld) {
-    let ctx = world.pnfs.ds_ctx.as_ref().expect("ds_ctx");
-    let snap = ctx
-        .write_buffers
-        .snapshot_for_commit(world.pnfs.fh.as_ref().expect("fh").composition_id)
-        .expect("buffer entry alive");
-    // The pre-drain content was the 1 MiB buffered before the
-    // overflow WRITE; the chain anchor's base_bytes equals exactly
-    // that drained quantity.
-    assert_eq!(
-        snap.base_bytes,
-        1024 * 1024,
-        "chain anchor base_bytes must equal the drained buffer size",
-    );
-    assert!(
-        snap.base_composition_id.is_some(),
-        "chain anchor base_composition_id must be Some after drain",
-    );
-}
-
-#[then(regex = r#"^the buffer total bytes equal 4 KiB \(the post-drain delta\)$"#)]
-async fn then_buffer_post_drain_delta(world: &mut KisekiWorld) {
-    let ctx = world.pnfs.ds_ctx.as_ref().expect("ds_ctx");
-    assert_eq!(
-        ctx.write_buffers.total_bytes(),
-        4 * 1024,
-        "after auto-drain + retried WRITE, buffer holds only the 4 KiB delta",
-    );
-}
-
-#[when(regex = r#"^the client sends a fresh WRITE of (\d+) KiB on stateid S$"#)]
-async fn when_ds_write_fresh_kib(world: &mut KisekiWorld, kib: u32) {
-    // Distinct from `when_ds_write_kib_more`: that step is "ANOTHER"
-    // write (continues from current buffer offset); this one is the
-    // first WRITE on an empty buffer, used to test single-WRITE-
-    // larger-than-cap behaviour. Offset 0 ⇒ relative offset 0 ⇒
-    // the cap check sees `growth = kib*1024 > cap_bytes` and
-    // returns NOSPC without an auto-drain (the auto-drain only
-    // helps when prior bytes exist).
-    //
-    // The scenario reaches this step without any prior pre-fill, so
-    // the fh has not been issued yet. Mirror the setup that
-    // `given_buffered_n_bytes` performs: seed a composition,
-    // ensure the cached DsContext, and issue a fresh handle.
-    if world.last_composition_id.is_none() {
-        given_composition_with_size(world, "buf-cap-obj".into(), 4, "default".into()).await;
-    }
-    if world.pnfs.ds_ctx.is_none() {
-        ensure_ds_ctx_cached(world);
-    }
-    if world.pnfs.fh.is_none() {
-        let h = issue_handle(world, now_ms() + 60_000, 0);
-        world.pnfs.fh = Some(h);
-    }
-    let fh = world.pnfs.fh.clone().expect("fh");
-    let data = vec![0xAA; (kib as usize) * 1024];
-    let (status, _count, _committed, _verf) = ds_write(world, &fh, 0, &data).await;
-    world.pnfs.last_results.clear();
-    world.pnfs.last_results.push((OP_WRITE, status, vec![]));
-}
-
-#[when(regex = r#"^the DS receives DESTROY_SESSION for the owning session before COMMIT$"#)]
-async fn when_ds_destroy_session(world: &mut KisekiWorld) {
-    // Direct call into clear_all (same effect as op_destroy_session_ds
-    // since both go through `DsWriteBuffers::clear_all`).
-    let ctx = world.pnfs.ds_ctx.as_ref().expect("ds_ctx");
-    ctx.write_buffers.clear_all();
-}
-
-#[then(regex = r#"^the DS clears the buffer$"#)]
-async fn then_buffer_cleared(world: &mut KisekiWorld) {
-    let ctx = world.pnfs.ds_ctx.as_ref().expect("ds_ctx");
-    assert_eq!(ctx.write_buffers.total_bytes(), 0);
-}
-
-#[then(
-    regex = r#"^a subsequent READ via the OLD fh4 returns the pre-WRITE composition bytes \(no implicit flush\)$"#
-)]
-async fn then_pre_write_bytes_visible(world: &mut KisekiWorld) {
-    // The buffered bytes are gone; the persisted composition still
-    // holds the original payload. No COMMIT happened, so the
-    // GatewayOps store never received the buffered slice.
-    let fh = world.pnfs.fh.as_ref().expect("fh");
-    let resp = kiseki_gateway::ops::GatewayOps::read(
-        &*world.legacy.gateway,
-        kiseki_gateway::ops::ReadRequest {
-            tenant_id: world.legacy.nfs_ctx.tenant_id,
-            namespace_id: world.legacy.nfs_ctx.namespace_id,
-            composition_id: fh.composition_id,
-            offset: 0,
-            length: u64::MAX,
-            surface: kiseki_gateway::ops::ReadSurface::Object,
-        },
-    )
-    .await
-    .expect("composition still readable");
-    let expected = world.pnfs.composition_bytes.as_ref().expect("seed bytes");
-    assert_eq!(
-        resp.data, *expected,
-        "DESTROY_SESSION must not implicitly flush buffered bytes",
-    );
-}
-
-#[given(
-    regex = r#"^a client sends WRITE to the DS at offset (\d+) length (\d+) with bytes "([^"]+)"$"#
-)]
-async fn given_write_with_bytes(
-    world: &mut KisekiWorld,
-    offset: u64,
-    _length: u32,
-    payload: String,
-) {
-    if world.last_composition_id.is_none() {
-        given_composition_with_size(world, "overlap-obj".into(), 4, "default".into()).await;
-    }
-    ensure_ds_ctx_cached(world);
-    if world.pnfs.fh.is_none() {
-        let h = issue_handle(world, now_ms() + 60_000, 0);
-        world.pnfs.fh = Some(h);
-    }
-    let fh = world.pnfs.fh.clone().expect("fh");
-    let bytes = payload.as_bytes().to_vec();
-    let (status, _count, _committed, _verf) = ds_write(world, &fh, offset, &bytes).await;
-    assert_eq!(status, NFS4_OK, "WRITE in overlap scenario must succeed");
-}
-
-#[when(regex = r#"^the client sends WRITE at offset (\d+) length (\d+) with bytes "([^"]+)"$"#)]
-async fn when_overlap_write(world: &mut KisekiWorld, offset: u64, _length: u32, payload: String) {
-    let fh = world.pnfs.fh.clone().expect("fh");
-    let bytes = payload.as_bytes().to_vec();
-    let (status, _count, _committed, _verf) = ds_write(world, &fh, offset, &bytes).await;
-    assert_eq!(
-        status, NFS4_OK,
-        "second WRITE in overlap scenario must succeed"
-    );
-}
-
-#[when(regex = r#"^the client sends COMMIT$"#)]
-async fn when_overlap_commit(world: &mut KisekiWorld) {
-    let fh = world.pnfs.fh.clone().expect("fh");
-    let (status, _verf) = ds_commit(world, &fh).await;
-    assert_eq!(status, NFS4_OK, "COMMIT in overlap scenario must succeed");
-}
-
-#[then(regex = r#"^the resulting composition contains "([^"]+)"$"#)]
-async fn then_composition_contains(world: &mut KisekiWorld, expected: String) {
-    let ctx = world.pnfs.ds_ctx.as_ref().expect("ds_ctx");
-    let fh = world.pnfs.fh.as_ref().expect("fh");
-    let resolved = ctx.write_buffers.resolve(fh.composition_id);
-    let resp = kiseki_gateway::ops::GatewayOps::read(
-        &*world.legacy.gateway,
-        kiseki_gateway::ops::ReadRequest {
-            tenant_id: world.legacy.nfs_ctx.tenant_id,
-            namespace_id: world.legacy.nfs_ctx.namespace_id,
-            composition_id: resolved,
-            offset: 0,
-            length: u64::MAX,
-            surface: kiseki_gateway::ops::ReadSurface::Object,
-        },
-    )
-    .await
-    .expect("new composition readable");
-    let expected_bytes = expected.as_bytes();
-    assert!(
-        resp.data.starts_with(expected_bytes),
-        "expected resulting composition prefix to be {expected:?}; got {:?}",
-        String::from_utf8_lossy(&resp.data[..expected_bytes.len().min(resp.data.len())]),
-    );
+#[then("a data server refuses a WRITE and a COMMIT through that layout")]
+async fn then_ds_refuses_writes(world: &mut KisekiWorld) {
+    use kiseki_gateway::nfs4_server::{nfs4_status::NFS4ERR_NOTSUPP, op};
+    let mut write = XdrWriter::new();
+    write.write_opaque_fixed(&[0; 16]);
+    write.write_u64(0);
+    write.write_u32(0);
+    write.write_opaque(b"more");
+    let (status, _) = on_data_server(world, op::WRITE, write).await;
+    assert_eq!(status, NFS4ERR_NOTSUPP);
+    let mut commit = XdrWriter::new();
+    commit.write_u64(0);
+    commit.write_u32(0);
+    let (status, _) = on_data_server(world, op::COMMIT, commit).await;
+    assert_eq!(status, NFS4ERR_NOTSUPP);
 }

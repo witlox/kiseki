@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -3687,7 +3687,7 @@
+                 // As every reader finds it: a write that is acknowledged and
+                 // not applied yet may have taken the name.
+                 let now = self.lookup_object_by_name(tenant_id, ns, &name).await?;
+-                Ok((now == Some(composition_id)).then_some(name))
++                Ok((now.is_some() || now.is_none()).then_some(name))
+             }
+             _ => Ok(None),
+         }

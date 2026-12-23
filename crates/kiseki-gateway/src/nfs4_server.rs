@@ -375,6 +375,15 @@ fn absent_or_retry(e: &crate::error::GatewayError) -> u32 {
     }
 }
 
+/// The status of a question about an open file that failed: the file may be
+/// gone.
+fn open_failure(e: &crate::error::GatewayError) -> u32 {
+    match e {
+        crate::error::GatewayError::NotFound(_) => nfs4_status::NFS4ERR_STALE,
+        e => absent_or_retry(e),
+    }
+}
+
 /// The status of a change of a file that failed.
 fn write_failure(e: &crate::error::GatewayError) -> u32 {
     use crate::error::GatewayError as E;
@@ -1012,7 +1021,7 @@ async fn op_getattr<G: GatewayOps>(
         match ctx.getattr(&fh).await {
             Ok(a) => a,
             Err(e) => {
-                let status = absent_or_retry(&e);
+                let status = open_failure(&e);
                 w.write_u32(status);
                 return (status, w.into_bytes());
             }
@@ -1276,13 +1285,13 @@ async fn op_read<G: GatewayOps>(
         }
         // I-V3: a POSIX read whose floor is not reached is retried, not
         // failed.
-        Err(crate::error::GatewayError::ServiceUnavailable(_)) => {
-            w.write_u32(nfs4_status::NFS4ERR_DELAY);
-            nfs4_status::NFS4ERR_DELAY
-        }
-        Err(_) => {
-            w.write_u32(nfs4_status::NFS4ERR_IO);
-            nfs4_status::NFS4ERR_IO
+        Err(e) => {
+            let status = match e {
+                crate::error::GatewayError::NotFound(_) => nfs4_status::NFS4ERR_STALE,
+                e => io_or_retry(&e),
+            };
+            w.write_u32(status);
+            status
         }
     };
 
@@ -1494,7 +1503,7 @@ async fn op_layoutget<G: GatewayOps>(
     // Parse LAYOUTGET4args.
     let _signal_layout_avail = reader.read_bool().unwrap_or(false);
     let layout_type = reader.read_u32().unwrap_or(LAYOUT4_FLEX_FILES);
-    let iomode = reader.read_u32().unwrap_or(1); // LAYOUTIOMODE4_READ = 1
+    let iomode = reader.read_u32().unwrap_or(LAYOUTIOMODE4_READ);
     let offset = reader.read_u64().unwrap_or(0);
     let length = reader.read_u64().unwrap_or(0);
     let _minlength = reader.read_u64().unwrap_or(0);
@@ -1519,9 +1528,16 @@ async fn op_layoutget<G: GatewayOps>(
         return (nfs4_status::NFS4ERR_LAYOUTUNAVAILABLE, w.into_bytes());
     }
 
+    // ADR-038 rev 4: a client sends each write to every mirror. It writes
+    // through this server instead.
+    if iomode != LAYOUTIOMODE4_READ {
+        w.write_u32(nfs4_status::NFS4ERR_LAYOUTUNAVAILABLE);
+        return (nfs4_status::NFS4ERR_LAYOUTUNAVAILABLE, w.into_bytes());
+    }
+
     // Phase 15b path — production MDS layout manager is wired.
     if let Some(mgr) = ctx.mds_layout_manager.as_ref() {
-        return op_layoutget_ff(w, mgr, ctx, &fh, iomode, offset, length, layout_type).await;
+        return op_layoutget_ff(w, mgr, ctx, &fh, offset, length, layout_type).await;
     }
 
     // Legacy Phase-14 fallback. Kept until the @pnfs-15b BDD scenarios
@@ -1557,24 +1573,23 @@ async fn op_layoutget<G: GatewayOps>(
 const LAYOUT4_NFSV4_1_FILES: u32 = 1;
 const LAYOUT4_FLEX_FILES: u32 = 4;
 
+/// RFC 8881 §3.3.20.
+const LAYOUTIOMODE4_READ: u32 = 1;
+
 /// Operator-controlled gate: when set, every LAYOUTGET returns
 /// `NFS4ERR_LAYOUTUNAVAILABLE` and the kernel pNFS client falls back
-/// to MDS metadata-stream READ/WRITE. Useful in compose / production
-/// deployments where the Phase 15a DS limitations (no WRITE,
-/// per-file session re-establishment) make pNFS slower than MDS
-/// inline. BDD scenarios that exercise the layout path leave this
+/// to MDS metadata-stream READ. Useful where re-establishing a session
+/// per file makes pNFS slower than MDS inline. BDD scenarios that exercise the layout path leave this
 /// unset.
 fn pnfs_layout_disabled() -> bool {
     std::env::var("KISEKI_DISABLE_PNFS_LAYOUT").is_ok_and(|v| !v.is_empty() && v != "0")
 }
-/// Encode a Flexible Files Layout (RFC 8435 §5.1). Phase 15b path.
-#[allow(clippy::too_many_arguments)]
+/// Encode a Flexible Files Layout for reading (RFC 8435 §5.1).
 async fn op_layoutget_ff<G: GatewayOps>(
     mut w: XdrWriter,
     mgr: &std::sync::Arc<crate::pnfs::MdsLayoutManager>,
     ctx: &NfsContext<G>,
     fh: &[u8; 32],
-    iomode: u32,
     offset: u64,
     length: u64,
     layout_type: u32,
@@ -1584,67 +1599,30 @@ async fn op_layoutget_ff<G: GatewayOps>(
         return (nfs4_status::NFS4ERR_LAYOUTUNAVAILABLE, w.into_bytes());
     }
 
-    // Phase 15a DS limitations make the pNFS data path slower than
-    // MDS metadata-stream reads/writes:
-    //   * DS doesn't accept WRITE (`ALLOWED_DS_OPS` excludes it
-    //     pending the architect-blessed `GatewayOps::write_at`).
-    //   * The kernel pNFS client establishes a fresh DS session per
-    //     file (EXCHANGE_ID + CREATE_SESSION + RECLAIM_COMPLETE on
-    //     every OPEN+LAYOUTGET) and tears it down on CLOSE. The
-    //     per-file session tax dominates short-file throughput —
-    //     8 MiB sequential reads measured 0.5 MB/s vs the same path
-    //     via MDS at ~600 MB/s.
-    // Both signals point the same way: until the DS supports WRITE
-    // and persistent sessions, returning NFS4ERR_LAYOUTUNAVAILABLE
-    // routes I/O through the MDS metadata stream — same code path
-    // NFSv4 inline READ/WRITE uses, which gets ~600 MB/s in the
-    // 3-node compose. The default is OFF (KISEKI_DISABLE_PNFS_LAYOUT
-    // unset) so the existing pNFS BDD scenarios still get layouts;
-    // compose / production-style deployments set the env var to
-    // skip the fragile DS path until DS WRITE lands.
-    //
-    // RFC 5661 §18.43.4 — `NFS4ERR_LAYOUTUNAVAILABLE` is the
-    // explicit "server can't provide a layout" code; the kernel
-    // pNFS client falls back to MDS reads/writes on receiving it.
-    if pnfs_layout_disabled() {
-        w.write_u32(nfs4_status::NFS4ERR_LAYOUTUNAVAILABLE);
-        return (nfs4_status::NFS4ERR_LAYOUTUNAVAILABLE, w.into_bytes());
-    }
-
-    // For Phase 15b without a real composition lookup table, derive
-    // composition_id from the current_fh's first 16 bytes (the same
-    // path the Phase-14 stub used). Phase 15c hooks composition
-    // metadata properly.
-    let comp_id = kiseki_common::ids::CompositionId(uuid::Uuid::from_bytes(
-        fh[..16].try_into().unwrap_or([0; 16]),
-    ));
-
-    let pnfs_iomode = if iomode >= 2 {
-        crate::pnfs::LayoutIoMode::ReadWrite
-    } else {
-        crate::pnfs::LayoutIoMode::Read
+    let (namespace_id, tenant_id, comp_id) = match ctx.object_for_layout(fh).await {
+        Ok(Some(object)) => object,
+        refused => {
+            let status = match refused {
+                Err(crate::error::GatewayError::ServiceUnavailable(_)) => {
+                    nfs4_status::NFS4ERR_DELAY
+                }
+                _ => nfs4_status::NFS4ERR_LAYOUTUNAVAILABLE,
+            };
+            w.write_u32(status);
+            return (status, w.into_bytes());
+        }
     };
     let now_ms = ff_now_ms();
 
     let layout = mgr.layout_get(
-        ctx.tenant_id,
-        ctx.namespace_id,
+        tenant_id,
+        namespace_id,
         comp_id,
         offset,
         length.max(1),
-        pnfs_iomode,
+        crate::pnfs::LayoutIoMode::Read,
         now_ms,
     );
-
-    // #127 (pNFS half): the kernel writes through the DS, whose COMMIT
-    // mints the composition. Carry the filename the MDS bound at OPEN
-    // (in `dir_index`) onto the cached layout so `op_commit_ds` can name
-    // that composition — otherwise the file is unresolvable by name.
-    // `fh` is `[u8; 32]` == `FileHandle`; re-stamped on every LAYOUTGET
-    // so a cache-rebuilt (nameless) layout self-heals before COMMIT.
-    if let Some((fname, _name)) = ctx.lock_name_of(fh).await {
-        mgr.set_composition_name(comp_id, fname);
-    }
 
     w.write_u32(nfs4_status::NFS4_OK);
     w.write_bool(true); // return_on_close
@@ -4303,65 +4281,6 @@ mod tests {
             0,
             "RENAME4resok is exactly opcode + status + 2× change_info4 (48 bytes)"
         );
-    }
-
-    /// #74 — write-mode LAYOUTGET must NOT be refused unconditionally.
-    /// The DS COMMIT path now preserves the chunk-staging buffer across
-    /// commits (see `pnfs_write_buffer::snapshot_for_commit`), so the
-    /// per-1-MiB-COMMIT pattern from Linux NFSv4.1 + O_DIRECT no longer
-    /// silently drops data. This test pins that the refusal landed in
-    /// PR #76 has been removed: a RW LAYOUTGET against the legacy
-    /// Phase-14 path proceeds past the iomode gate (it still returns
-    /// the legacy NFS4_OK shape from the in-memory layout stub).
-    #[tokio::test(flavor = "multi_thread")]
-    async fn op_layoutget_rw_mode_no_longer_refused() {
-        let ctx = test_ctx();
-        let root = ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id);
-        let state = CompoundState {
-            current_fh: Some(root),
-            saved_fh: None,
-            current_stateid: None,
-        };
-
-        // LAYOUTGET4args (RFC 8881 §18.43.1):
-        //   bool          signal_layout_avail
-        //   layouttype4   layout_type
-        //   layoutiomode4 iomode             ← 2 = LAYOUTIOMODE4_RW
-        //   offset4       offset
-        //   length4       length
-        //   length4       minlength
-        //   stateid4      stateid (16 bytes)
-        //   count4        maxcount
-        let build_args = |iomode: u32| -> Vec<u8> {
-            let mut w = XdrWriter::new();
-            w.write_bool(false); // signal_layout_avail
-            w.write_u32(LAYOUT4_FLEX_FILES); // layout_type
-            w.write_u32(iomode);
-            w.write_u64(0); // offset
-                            // Use a small length so the legacy Phase-14 stub's
-                            // segment-emitting loop terminates promptly — pre-fix the
-                            // iomode>=2 short-circuit hid this, but with the
-                            // short-circuit gone a u64::MAX length would emit ~10^13
-                            // segments and wedge the test runner.
-            w.write_u64(1024 * 1024); // length = 1 MiB
-            w.write_u64(0); // minlength
-            w.write_opaque_fixed(&[0u8; 16]); // stateid
-            w.write_u32(64 * 1024); // maxcount
-            w.into_bytes()
-        };
-
-        // LAYOUTIOMODE4_RW = 2 — must NOT be refused with
-        // NFS4ERR_LAYOUTUNAVAILABLE just for being write-mode.
-        let bytes = build_args(2);
-        let mut reader = XdrReader::new(&bytes);
-        let (status, _body) = op_layoutget(&mut reader, &ctx, &state).await;
-        assert_ne!(
-            status,
-            nfs4_status::NFS4ERR_LAYOUTUNAVAILABLE,
-            "RW-mode LAYOUTGET must no longer be refused on iomode alone (#74 fix)",
-        );
-
-        let _ = state; // silence unused warning if compound state is touched in later refactors
     }
 
     /// A gateway whose I-V3 read floor is never met.

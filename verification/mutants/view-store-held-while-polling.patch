@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-view/src/stream_processor.rs b/crates/kiseki-view/src/stream_processor.rs
+--- a/crates/kiseki-view/src/stream_processor.rs
++++ b/crates/kiseki-view/src/stream_processor.rs
+@@ -112,7 +112,7 @@
+ /// (`specs/escalations/2026-12-23-a-shard-stopped-answering-reads.md`).
+ impl TrackedViews for std::sync::Arc<parking_lot::RwLock<ViewStore>> {
+     fn position(&self, view_id: ViewId) -> Option<(SequenceNumber, Vec<ShardId>)> {
+-        self.read().position(view_id)
++        std::mem::ManuallyDrop::new(self.read()).position(view_id)
+     }
+ 
+     fn advance(

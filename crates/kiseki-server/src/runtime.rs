@@ -3736,7 +3736,6 @@ pub async fn run_main(
                 rt: tokio::runtime::Handle::current(),
                 now_ms: Arc::new(kiseki_gateway::pnfs_ds_server::default_now_ms),
                 mds_layout_manager: pnfs_layout_mgr.clone(),
-                write_buffers: Arc::new(kiseki_gateway::pnfs_write_buffer::DsWriteBuffers::new()),
             });
             let ds_tls_for_thread = nfs_tls.clone();
             tokio::spawn(async move {
@@ -3753,30 +3752,22 @@ pub async fn run_main(
     }
 
     // Stream processor: polls deltas from log → advances view watermarks.
-    // Uses block_in_place to hold the std::sync::MutexGuard (not Send)
-    // while awaiting the async poll(). This is safe because the spawned
-    // task runs on a multi-thread runtime with block_in_place support.
     let sp_log = Arc::clone(&log_store);
-    let sp_views = Arc::clone(&view_store);
+    let mut sp_views = Arc::clone(&view_store);
     let sp_view_id = kiseki_common::ids::ViewId(uuid::Uuid::from_u128(1));
-    let sp_rt = tokio::runtime::Handle::current();
     tokio::spawn(async move {
+        let mut sp = kiseki_view::stream_processor::TrackedStreamProcessor::new(
+            sp_log.as_ref(),
+            &mut sp_views,
+        );
+        sp.track(sp_view_id);
         loop {
-            tokio::task::block_in_place(|| {
-                let mut vs = sp_views.write();
-                let mut sp = kiseki_view::stream_processor::TrackedStreamProcessor::new(
-                    sp_log.as_ref(),
-                    &mut *vs,
-                );
-                sp.track(sp_view_id);
-                sp_rt.block_on(
-                    sp.poll(
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
-                    ),
-                );
-            });
+            sp.poll(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            )
+            .await;
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     });
