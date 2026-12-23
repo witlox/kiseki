@@ -315,22 +315,24 @@ Diamond workflow via `.claude/CLAUDE.md`. Role definitions in `.claude/roles/`.
 ## Pre-commit
 
 Run `make` before committing. `make verify` is an alias for `check`
-and runs **fifteen** targets, not four: `rust-fmt-check`, `rust-clippy`,
-`test-fast`, `arch-check`, plus **eleven** Python gates —
+and runs **sixteen** targets, not four: `rust-fmt-check`, `rust-clippy`,
+`test-fast`, `arch-check`, plus **twelve** Python gates —
 `kernel-coverage`, `invariant-attribution`, `unit-source-integrity`,
 `unbound-steps`, `self-witnessing-steps`, `adr-impl-refs` (ADRs must not
 cite implementation that does not exist), `adr-mirror`
 (`docs/decisions/adr/` must be a byte-exact copy of
 `specs/architecture/adr/`; fix with `make docs-sync`), `theorem-sync`,
 `lemma-index`, `lemma-obligations` (one evidence row per safety lemma,
-no verdict above its evidence; Phase 24) and `kernel-bridge-sync` (a
+no verdict above its evidence; Phase 24), `absent-producers` (the I-A7
+event classes nothing produces still have no producer) and
+`kernel-bridge-sync` (a
 kernel predicate restated in a bridge is byte-identical to its Anneal
 unit's `Spec.lean`; Phase 24 — the fast pre-check; the binding check is
 `verify.sh`'s Lean link step, which proves each restatement equal to the
 unit's own definition by `rfl`). Derive the list
 from the `check:` line rather than trusting this count.
 
-Nine of the eleven are regex heuristics over source text — strictly weaker
+Ten of the twelve are regex heuristics over source text — strictly weaker
 than the proofs they police, and the only thing connecting the proofs to
 shipped code. `adr-mirror` and `kernel-bridge-sync` are the exceptions:
 they compare bytes, so they are exact. It exists because the two ADR trees are hand-maintained copies and

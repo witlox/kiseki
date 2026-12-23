@@ -107,10 +107,11 @@ pub enum ControlAuditAction {
         /// The change, in words.
         change: String,
     },
-    /// An organization, project or workload created with the policy
+    /// An organization, project, workload or namespace created with the policy
     /// (compliance tags, quota) it starts with. Nothing sets either later.
     CreateTenancy {
-        /// `CreateOrganization`, `CreateProject` or `CreateWorkload`.
+        /// `CreateOrganization`, `CreateProject`, `CreateWorkload` or
+        /// `CreateNamespace`.
         rpc: &'static str,
         /// Its id.
         id: String,

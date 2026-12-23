@@ -449,6 +449,7 @@ impl ControlService for ControlGrpc {
             .as_ref()
             .map_or("", |o| o.value.as_str());
         super::authz::require_admin_or_tenant(&request, org)?;
+        let actor = control_actor(&request);
         let req = request.into_inner();
         let org_id = req
             .org_id
@@ -456,6 +457,12 @@ impl ControlService for ControlGrpc {
             .map(|o| o.value.clone())
             .unwrap_or_default();
         let id = uuid::Uuid::new_v4().to_string();
+        let action = ControlAuditAction::CreateTenancy {
+            rpc: "CreateNamespace",
+            id: id.clone(),
+            tenant: org_id_of(&org_id),
+            policy: "no compliance tags".into(),
+        };
         let ns = Namespace {
             id: id.clone(),
             org_id,
@@ -464,7 +471,10 @@ impl ControlService for ControlGrpc {
             compliance_tags: vec![],
             read_only: false,
         };
-        self.namespaces.create(ns).map_err(|e| to_status(&e))?;
+        // Maintenance mode refuses here: the refusal is the recorded outcome.
+        let namespaces = Arc::clone(&self.namespaces);
+        self.recorded("namespace", actor, action, move || namespaces.create(ns))
+            .await?;
         // Retrieve to get auto-assigned shard_id.
         let created = self.namespaces.get(&id).map_err(|e| to_status(&e))?;
         Ok(Response::new(pb::CreateNamespaceResponse {
@@ -1677,6 +1687,40 @@ mod action_audit_tests {
         .await
         .expect("created");
         let _ = trail.one("CN=alice");
+    }
+
+    /// Maintenance mode refuses new namespaces. The refusal is recorded, as a
+    /// creation is (I-A7, a policy-enforcement denial).
+    #[tokio::test]
+    async fn a_namespace_refused_in_maintenance_is_recorded() {
+        let (svc, trail) = fixture();
+        let ask = || {
+            alice(pb::CreateNamespaceRequest {
+                org_id: Some(pb::OrgId {
+                    value: TENANT.0.to_string(),
+                }),
+                ..Default::default()
+            })
+        };
+        svc.create_namespace(ask()).await.expect("created");
+        let ControlAuditAction::CreateTenancy { rpc, tenant, .. } = trail.one("CN=alice") else {
+            panic!("not a creation")
+        };
+        assert_eq!((rpc, tenant), ("CreateNamespace", Some(TENANT)));
+
+        svc.namespaces.set_read_only(true);
+        svc.create_namespace(ask()).await.expect_err("read-only");
+        let seen = std::mem::take(&mut *trail.seen.lock().unwrap());
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(seen[0].2, AuditPhase::Requested);
+        assert!(matches!(seen[1].2, AuditPhase::Refused(_)), "{seen:?}");
+
+        svc.namespaces.set_read_only(false);
+        trail.down.store(true, Ordering::SeqCst);
+        let before = svc.namespaces.list().len();
+        let e = svc.create_namespace(ask()).await.expect_err("unrecorded");
+        assert_eq!(e.code(), tonic::Code::Unavailable);
+        assert_eq!(svc.namespaces.list().len(), before);
     }
 
     /// Route (a): what the audit log cannot record does not happen.

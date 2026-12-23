@@ -1,0 +1,25 @@
+diff --git a/crates/kiseki-server/src/web/admin_extra.rs b/crates/kiseki-server/src/web/admin_extra.rs
+--- a/crates/kiseki-server/src/web/admin_extra.rs
++++ b/crates/kiseki-server/src/web/admin_extra.rs
+@@ -2423,13 +2423,14 @@
+         read_only: false,
+     };
+     let action = tenancy_creation("CreateNamespace", &namespace_id, &ns.org_id, "");
+-    let namespaces = Arc::clone(namespaces);
+-    let created = admin_change_audited(&state, action, move || async move {
+-        namespaces
+-            .create(ns)
+-            .map_err(|e| tonic::Status::already_exists(e.to_string()))
+-    })
+-    .await;
++    let _ = action;
++    let created: Result<(), (axum::http::StatusCode, axum::Json<serde_json::Value>)> =
++        namespaces.create(ns).map_err(|e| {
++            (
++                axum::http::StatusCode::CONFLICT,
++                axum::Json(serde_json::json!({"error": e.to_string()})),
++            )
++        });
+     match created {
+         Ok(()) => (
+             axum::http::StatusCode::CREATED,

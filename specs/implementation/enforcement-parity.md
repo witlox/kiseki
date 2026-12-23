@@ -15865,8 +15865,8 @@ formed, made because of a policy an administrator set: a quota, a compliance
 tag, a retention hold, a residency rule, a namespace's flag. A failed identity
 or authorization check is not one: it is an authentication event, and on the
 native path `I-NG7`'s security-failure event. `BridgeNativeGatewaySemantics.lean`
-puts every boundary refusal in the `policy` class, which is wider than this and
-does not contradict it.
+puts every boundary refusal in the `policy` class, which is wider than this
+(the review below: the definition has to say so).
 
 **What refuses by policy today:**
 
@@ -15887,13 +15887,53 @@ caller; no provider configuration or migration path was found.
 that the tenant is shredded. Proposed: that is expiry, not the wipe of ADR-057
 R4, because the entry is past its TTL either way and the shred is recorded.
 
-**To build:** a gate that names each absent producer and fails when one gains a
-production caller, so that the row cannot stay WIRED while a class goes
-unrecorded. Its test adds a caller and expects the failure.
+**Built:** `verification/absent-producers.py`, in `make` and in the CI job that
+checks the lemma index. It names each absent producer and fails when one gains a
+production caller, or when its own definition is gone. Its self-test plants a
+producer per entry. It is a regex search: a producer written from scratch under
+a new name is not seen.
+
+**It found one on its first run.** `SetMaintenanceMode` makes the control
+plane's namespace registry read-only, and the registry then refuses new
+namespaces. That is a policy-enforcement denial by the ruling above, and neither
+`ControlService.CreateNamespace` nor `POST /admin/tenants/namespaces` recorded
+it, nor a creation. Both record now, route (a): test
+`a_namespace_refused_in_maintenance_is_recorded` and
+`a_namespace_creation_or_refusal_is_recorded`; mutants
+`I-A7-namespace-registry-unrecorded`, `I-A7-namespace-route-unrecorded`.
 
 **Checked since:** the HTTP creation routes judge the quota inside the audited
 effect (`admin_change_audited`), so a refusal is recorded. The keyserver never
 looks at a retention hold before a shred, so no such refusal exists to record;
 the missing check is `I-K22`'s and ADR-010 §3's, not this row's.
 
-**Still to check:** other refusals by namespace policy on the write path.
+**The write path:** a composition's namespace has a read-only flag that refuses
+writes, and nothing in production sets it; the gate pins that. Merges are
+refused by a constant, which the gate pins too.
+
+**Adversary review of the row (2026-12-23): not WIRED.** What must change first,
+in the order it will be built:
+1. **First touch (High).** `ensure_namespace_exists` in `mem_gateway.rs` falls
+   back to a local, unrecorded namespace when the provisioner fails: on every
+   node that does not lead the control plane, and on the leader during an audit
+   outage. Architect default: no fallback when a provisioner is wired. A
+   follower's first touch goes to the leader, and a failure is a retryable
+   refusal. Single-node mode records it too.
+2. **`GET /admin/chunk/{id}` (High)** is an admin read of tenant data with no
+   approval and no record.
+3. **The meaning of "policy-enforcement denial" (High)** belongs in
+   `theorem.md` and `invariants.md`, not only here. It has to agree with the
+   bridge, name where authorization refusals and boot configuration go, and
+   treat a shard's maintenance state and the registry's read-only state alike.
+   Today the first refuses writes unrecorded and the second is recorded.
+4. **The gate misses** other spellings: the `read_only` shorthand, a value
+   passed on, the bare error path, a provider constructor not called `new`. It
+   also has no entry for `execute_split`, `SetPlacementPolicy`,
+   `SetWorkloadParams` and `RetireShard`.
+5. **The row's evidence:** an enforcement point, a caller, `I-A7.patch`, the
+   classes that are vacuous, and the records that carry no tenant (splits,
+   `SetShardMaintenance`, namespace-scoped holds): fixed, or stated.
+
+To state in the row: `SetClusterProfile` is committed at boot unrecorded; the
+loser of a `CreateNamespace` race records `applied`; native denial records are
+best effort.
