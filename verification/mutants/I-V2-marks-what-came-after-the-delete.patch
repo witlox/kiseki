@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-composition/src/composition.rs b/crates/kiseki-composition/src/composition.rs
+--- a/crates/kiseki-composition/src/composition.rs
++++ b/crates/kiseki-composition/src/composition.rs
+@@ -1963,7 +1963,7 @@
+         };
+         // Applied, and the row is one that was created after it: a retried
+         // completion has the id of the first try.
+-        if self.is_applied(&mark) || self.awaits_delete(id) {
++        if self.awaits_delete(id) {
+             return Err(CompositionError::CompositionNotFound(id));
+         }
+         let mut deleted = self.deleted.write();

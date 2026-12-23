@@ -311,6 +311,12 @@ async fn incorporated(
     hydrate::apply(gw, write.expect("the log was given this write")).await;
 }
 
+/// The hydrator applies the Delete that the log was given last.
+async fn delete_incorporated(log: &DecoupledSpyLog, gw: &InMemoryGateway) {
+    let delete = log.appended.lock().unwrap().last().unwrap().clone();
+    hydrate::apply(gw, delete).await;
+}
+
 fn write_req(surface: WriteSurface, data: Vec<u8>) -> WriteRequest {
     WriteRequest {
         tenant_id: test_tenant(),
@@ -747,6 +753,7 @@ async fn a_delete_meets_the_floor_and_stays_in_its_namespace() {
     gw.delete(test_tenant(), test_namespace(), id)
         .await
         .expect("deleted through its own namespace");
+    delete_incorporated(&log, &gw).await;
     assert!(gw.compositions_handle().get(id).is_err());
 }
 
@@ -1587,6 +1594,86 @@ async fn a_synchronous_write_is_stored_by_the_hydrator_only() {
     assert!(stored());
 }
 
+/// I-V2: the node that serves a delete keeps the row until its hydrator has
+/// applied the Delete, or its store would be ahead of older deltas. A read
+/// that comes after the delete waits for that, whichever way it asks.
+#[tokio::test]
+async fn a_read_waits_for_an_acknowledged_delete() {
+    for way in ["name", "size", "read", "list", "current", "delete"] {
+        let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+        let gw = Arc::new(setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>));
+        let (tenant, ns) = (test_tenant(), test_namespace());
+        let put = gw.write(write_req(WriteSurface::S3, vec![1; 64])).await;
+        let id = put.unwrap().composition_id;
+        incorporated(&log, &gw, id).await;
+        assert!(gw.delete_by_name(tenant, ns, "obj").await.unwrap());
+        let store = gw.compositions_handle();
+        let stored = store.with_storage_locked(|s| s.get(id).unwrap());
+        assert!(stored.is_some(), "removed ahead of the log");
+
+        let (hydrator, entering) = (Arc::clone(&gw), Arc::clone(&log));
+        let applying = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            delete_incorporated(&entering, &hydrator).await;
+        });
+        let gone = match way {
+            "name" => (gw.lookup_object_by_name(tenant, ns, "obj").await)
+                .unwrap()
+                .is_none(),
+            "size" => gw.object_size(tenant, ns, id).await.unwrap().is_none(),
+            "list" => gw.list_named(tenant, ns, None).await.unwrap().is_empty(),
+            "delete" => !gw.delete_by_name(tenant, ns, "obj").await.unwrap(),
+            "current" => {
+                let name = gw.current_name(tenant, ns, id, ReadSurface::Posix);
+                name.await.unwrap().is_none()
+            }
+            _ => {
+                let req = ReadRequest {
+                    tenant_id: tenant,
+                    namespace_id: ns,
+                    composition_id: id,
+                    offset: 0,
+                    length: 64,
+                    surface: ReadSurface::Object,
+                };
+                matches!(gw.read(req).await, Err(GatewayError::NotFound(_)))
+            }
+        };
+        assert!(gone, "{way} shows the deleted object");
+        applying.await.unwrap();
+    }
+}
+
+/// The node that said an object is gone does not show it again, however late
+/// its hydrator is.
+#[tokio::test]
+async fn a_read_is_refused_while_a_delete_is_not_applied() {
+    let log = Arc::new(DecoupledSpyLog::with_intent_ok(true));
+    let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
+    let (tenant, ns) = (test_tenant(), test_namespace());
+    let put = gw.write(write_req(WriteSurface::S3, vec![1; 64])).await;
+    let id = put.unwrap().composition_id;
+    incorporated(&log, &gw, id).await;
+    gw.delete(tenant, ns, id).await.unwrap();
+    let read = ReadRequest {
+        tenant_id: tenant,
+        namespace_id: ns,
+        composition_id: id,
+        offset: 0,
+        length: 64,
+        surface: ReadSurface::Object,
+    };
+    let (name, size, read, list) = tokio::join!(
+        gw.lookup_object_by_name(tenant, ns, "obj"),
+        gw.object_size(tenant, ns, id),
+        gw.read(read),
+        gw.list_named(tenant, ns, None),
+    );
+    let got = [name.err(), size.err(), read.err(), list.err()];
+    let refused = |e: &Option<_>| matches!(e, Some(GatewayError::ServiceUnavailable(_)));
+    assert!(got.iter().all(refused), "{got:?}");
+}
+
 /// A refused overwrite leaves the acknowledged write before it where it was:
 /// a read of the name waits for that one.
 #[tokio::test]
@@ -1718,6 +1805,7 @@ async fn a_condition_is_not_judged_on_a_write_that_never_entered_the_log() {
     let made = put(Some(WriteConditional::IfMatch(logged))).await.unwrap();
     incorporated(&log, &gw, made.composition_id).await;
     assert!(gw.delete_by_name(tenant, ns, "obj").await.unwrap());
+    delete_incorporated(&log, &gw).await;
     put(Some(WriteConditional::IfNoneMatch)).await.unwrap();
 }
 
@@ -1922,6 +2010,7 @@ mod nfs_names {
         let other = put(&log, &gw, &a, "other", 32).await;
         let (tenant, ns) = (test_tenant(), test_namespace());
         assert!(gw.delete_by_name(tenant, ns, "old").await.unwrap());
+        delete_incorporated(&log, &gw).await;
         let refused = a.rename_file("old", "other").await;
         assert!(matches!(refused, Err(GatewayError::NotFound(_))));
         assert!(stored(&gw, other));

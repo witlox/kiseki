@@ -1,8 +1,8 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -2750,6 +2750,7 @@
-                     Some((ref log, shard)) if log.counts_chunk_references() => {
+@@ -2826,6 +2826,7 @@
+                     Some((ref log, shard, _)) if log.counts_chunk_references() => {
                          self.decrement_cluster_refcount(log.as_ref(), shard, tenant_id, *chunk_id)
                              .await;
 +                        let _ = self.chunks.delete_distributed(chunk_id, tenant_id).await;

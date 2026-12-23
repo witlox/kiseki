@@ -1369,12 +1369,22 @@ impl InMemoryGateway {
     /// read retry budget, and then answers from the store. So a GET right
     /// after a PUT to the same node finds the object. A write that is not
     /// acknowledged yet delays nobody.
-    async fn await_incorporated(&self, held: &[kiseki_common::ids::CompositionId]) {
+    async fn await_incorporated(
+        &self,
+        held: &[kiseki_common::ids::CompositionId],
+    ) -> Result<(), GatewayError> {
         let deadline = std::time::Instant::now() + gateway_read_retry_budget();
         self.compositions
             .hydration()
             .wait_until(deadline, || !self.compositions.any_awaited(held))
             .await;
+        // A create that is late is absent, as it was. A deleted object is not
+        // shown again by the node that said it was gone.
+        if held.iter().any(|id| self.compositions.awaits_delete(*id)) {
+            let why = "a delete is not applied here yet".to_owned();
+            return Err(GatewayError::ServiceUnavailable(why));
+        }
+        Ok(())
     }
 
     /// List compositions in a namespace (for S3 `ListObjectsV2`).
@@ -2743,40 +2753,15 @@ impl InMemoryGateway {
         composition_id: kiseki_common::ids::CompositionId,
         confirmed: bool,
     ) -> Result<(), GatewayError> {
-        // Phase 17 item 1: emit a Delete delta to the Raft log so
-        // followers' composition hydrators can apply `delete_at` and
-        // remove the composition from their local stores. Without
-        // this, an S3 DELETE on the leader was invisible to followers
-        // (the gateway's `compositions` HashMap is per-node).
-        //
-        // Lock discipline: hold the compositions lock across (1) the
-        // tenant check, (2) the delta emit, and (3) the local delete.
-        // The hydrator polls the same Arc<Mutex<...>> so without
-        // lock-spanning we could race: hydrator applies `delete_at`
-        // (composition gone), gateway's `compositions.delete(...)`
-        // then errors with `CompositionNotFound`, S3 sees a 5xx for
-        // a delete that actually succeeded. tokio::sync::Mutex lets
-        // us hold across the emit await; release before chunk-
-        // refcount Raft work since that's a separate transaction.
+        // The Delete goes into the log, and every node's hydrator removes the
+        // object, this node's too (I-V2).
         tracing::debug!("gateway delete: entry");
-        // parking_lot::Mutex is non-async, so we extract everything
-        // we need from the composition under a brief lock, drop the
-        // guard, then run the emit (async). Re-acquire the lock for
-        // the local delete after the emit commits. The window between
-        // emit-commit and local-delete is small; a concurrent reader
-        // may briefly see the composition while the cluster-wide
-        // tombstone has already landed — acceptable per S3 / POSIX
-        // delete semantics (no atomicity-with-readers contract).
         let comp = self.owned_object(tenant_id, requested_ns, composition_id, confirmed)?;
         let (shard_id, namespace_id) = (comp.shard_id, comp.namespace_id);
         let log = self.compositions.log();
 
-        // Emit the Delete tombstone if a log is attached. If the emit
-        // fails, the local store is left intact so the operation is
-        // re-tryable from the same client. Multi-node clusters depend
-        // on this — without the delta, followers retain stale
-        // compositions until the next operator-driven full re-sync.
-        let mut counted_on = None;
+        // If this fails nothing has changed here, and the client can try again.
+        let mut logged = None;
         if let Some(ref log) = log {
             let hashed_key = kiseki_composition::composition_hash_key(namespace_id, composition_id);
             let routed_shard = self.write_shard(tenant_id, namespace_id, shard_id, &hashed_key);
@@ -2788,7 +2773,7 @@ impl InMemoryGateway {
             // #111: forward-aware so a delete routed to a remote-led
             // shard commits on the leader (delta-only append; the
             // refcount decrement + fan-out run on the leader).
-            kiseki_composition::log_bridge::emit_chunk_and_delta_forwarding_to(
+            let seq = kiseki_composition::log_bridge::emit_chunk_and_delta_forwarding_to(
                 log.as_ref(),
                 self.forwarder.as_deref(),
                 routed_shard,
@@ -2806,29 +2791,28 @@ impl InMemoryGateway {
                 append_error("delete delta emit", &e)
             })?;
             tracing::debug!("gateway delete: delete delta committed");
-            counted_on = Some((Arc::clone(log), routed_shard));
+            logged = Some((Arc::clone(log), routed_shard, seq));
         }
 
-        // Local delete only after the cluster has the tombstone.
-        // Re-acquire the parking_lot guard briefly for the delete.
-        let delete_result = {
-            let compositions = self.compositions.as_ref();
-            match compositions.delete(composition_id) {
-                Ok(result) => result,
-                // The hydrator, or a delete beside this one, was first: the
-                // object is gone, as asked. Its chunks are not released here:
-                // two deletes of one object would release them twice.
-                Err(kiseki_composition::error::CompositionError::CompositionNotFound(_))
-                    if log.is_some() =>
-                {
-                    return Ok(());
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "gateway delete: local compositions.delete failed");
-                    return Err(composition_error(&e));
-                }
+        let marked = match logged {
+            Some((_, shard, seq)) => self.compositions.mark_deleted(composition_id, shard, seq),
+            None => self.compositions.delete(composition_id),
+        };
+        let delete_result = match marked {
+            Ok(result) => result,
+            // The hydrator, or a delete beside this one, was first: the
+            // object is gone, as asked. Its chunks are not released here:
+            // two deletes of one object would release them twice.
+            Err(kiseki_composition::error::CompositionError::CompositionNotFound(_))
+                if log.is_some() =>
+            {
+                return Ok(());
             }
-        }; // guard drops here — chunk-refcount Raft work runs off-lock
+            Err(e) => {
+                tracing::warn!(error = %e, "gateway delete: local delete failed");
+                return Err(composition_error(&e));
+            }
+        };
 
         // I-C2: only when the object was removed (not hidden by a delete
         // marker) are its references given up, on the shard that counted
@@ -2838,8 +2822,8 @@ impl InMemoryGateway {
         // references leaves it to the chunk store's own count.
         if let kiseki_composition::DeleteResult::Removed(ref released) = delete_result {
             for chunk_id in released {
-                match counted_on {
-                    Some((ref log, shard)) if log.counts_chunk_references() => {
+                match logged {
+                    Some((ref log, shard, _)) if log.counts_chunk_references() => {
                         self.decrement_cluster_refcount(log.as_ref(), shard, tenant_id, *chunk_id)
                             .await;
                     }
@@ -2991,6 +2975,12 @@ impl GatewayOps for InMemoryGateway {
             crate::ops::ReadSurface::PosixFloorMet => true,
         };
         let composition_lookup_started = std::time::Instant::now();
+        if self.compositions.awaits_delete(req.composition_id) {
+            self.await_incorporated(&[req.composition_id]).await?;
+            // Gone: nothing to wait for below.
+            let row = self.compositions.get(req.composition_id);
+            row.map_err(|e| composition_error(&e))?;
+        }
         // Phase 16f / ADR-040 §D7: on a follower, the hydrator may not
         // have applied the create-delta yet for a composition the
         // client just PUT on the leader. Retry briefly so a tight
@@ -3486,7 +3476,7 @@ impl GatewayOps for InMemoryGateway {
         // Filter by tenant_id to prevent cross-tenant composition ID leak.
         let compositions = self.compositions.as_ref();
         self.await_incorporated(&compositions.pending_in(namespace_id))
-            .await;
+            .await?;
         let entries: Vec<(kiseki_common::ids::CompositionId, u64)> = compositions
             .list_by_namespace(namespace_id)
             .map_err(|e| {
@@ -3511,7 +3501,7 @@ impl GatewayOps for InMemoryGateway {
         composition_id: kiseki_common::ids::CompositionId,
     ) -> Result<Option<u64>, GatewayError> {
         let confirmed = self.await_object_read_floor(namespace_id).await?;
-        self.await_incorporated(&[composition_id]).await;
+        self.await_incorporated(&[composition_id]).await?;
         let comp = match self.compositions.get(composition_id) {
             Ok(c) if same_tenant(c.tenant_id, tenant_id) && c.namespace_id == namespace_id => c,
             Ok(_) | Err(kiseki_composition::error::CompositionError::CompositionNotFound(_)) => {
@@ -3608,7 +3598,7 @@ impl GatewayOps for InMemoryGateway {
         composition_id: kiseki_common::ids::CompositionId,
     ) -> Result<(), GatewayError> {
         let confirmed = self.await_delete_floor(requested_ns).await?;
-        self.await_incorporated(&[composition_id]).await;
+        self.await_incorporated(&[composition_id]).await?;
         self.delete_confirmed(tenant_id, requested_ns, composition_id, confirmed)
             .await
     }
@@ -3708,13 +3698,20 @@ impl GatewayOps for InMemoryGateway {
             return Ok(None);
         };
         self.await_incorporated(&comps.pending_named(namespace_id, name, key.as_ref()))
-            .await;
-        let id = comps
-            .lookup_by_name(namespace_id, name, key.as_ref())
-            .map_err(|e| {
-                tracing::warn!(error = %e, "gateway lookup_object_by_name: lookup_by_name failed");
-                name_error(&e)
-            })?;
+            .await?;
+        let named = || {
+            comps
+                .lookup_by_name(namespace_id, name, key.as_ref())
+                .map_err(|e| {
+                    tracing::warn!(error = %e, "gateway lookup_object_by_name: lookup_by_name failed");
+                    name_error(&e)
+                })
+        };
+        let mut id = named()?;
+        if let Some(found) = id.filter(|id| comps.awaits_delete(*id)) {
+            self.await_incorporated(&[found]).await?;
+            id = named()?;
+        }
         if id.is_some() && !confirmed {
             return Err(unconfirmed_namespace(namespace_id));
         }
@@ -3744,11 +3741,6 @@ impl GatewayOps for InMemoryGateway {
         namespace_id: kiseki_common::ids::NamespaceId,
         name: &str,
     ) -> Result<bool, GatewayError> {
-        // Resolve the name to a composition_id, then route through the
-        // standard delete path so chunk-refcount + Raft Delete delta
-        // are emitted. The hydrator will drop the name binding via
-        // the reverse-lookup in stage_delete on every follower; we
-        // also drop it locally here for the leader.
         // The floor comes first: the name may be bound to a newer object
         // that this node has not applied yet.
         let confirmed = self.await_delete_floor(namespace_id).await?;
@@ -3761,9 +3753,6 @@ impl GatewayOps for InMemoryGateway {
         };
         self.delete_confirmed(tenant_id, namespace_id, comp_id, confirmed)
             .await?;
-        // The standard delete path's storage.remove drops the name
-        // binding via the same reverse-index logic, but be explicit
-        // here in case a future code path takes a different exit.
         Ok(true)
     }
 
@@ -3845,7 +3834,7 @@ impl GatewayOps for InMemoryGateway {
             return Ok(Vec::new());
         };
         self.await_incorporated(&comps.pending_in(namespace_id))
-            .await;
+            .await?;
         let pairs = comps
             .list_names(namespace_id, prefix, key.as_ref())
             .map_err(|e| {

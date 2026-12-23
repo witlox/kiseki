@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1380,7 +1380,7 @@
+             .await;
+         // A create that is late is absent, as it was. A deleted object is not
+         // shown again by the node that said it was gone.
+-        if held.iter().any(|id| self.compositions.awaits_delete(*id)) {
++        if held.iter().any(|id| self.compositions.awaits_delete(*id)) && false {
+             let why = "a delete is not applied here yet".to_owned();
+             return Err(GatewayError::ServiceUnavailable(why));
+         }

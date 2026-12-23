@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2975,7 +2975,7 @@
+             crate::ops::ReadSurface::PosixFloorMet => true,
+         };
+         let composition_lookup_started = std::time::Instant::now();
+-        if self.compositions.awaits_delete(req.composition_id) {
++        if self.compositions.awaits_delete(req.composition_id) && false {
+             self.await_incorporated(&[req.composition_id]).await?;
+             // Gone: nothing to wait for below.
+             let row = self.compositions.get(req.composition_id);

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -3708,7 +3708,7 @@
+                 })
+         };
+         let mut id = named()?;
+-        if let Some(found) = id.filter(|id| comps.awaits_delete(*id)) {
++        if let Some(found) = id.filter(|id| comps.awaits_delete(*id) && false) {
+             self.await_incorporated(&[found]).await?;
+             id = named()?;
+         }
