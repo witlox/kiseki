@@ -444,24 +444,16 @@ impl<G: GatewayOps> NfsContext<G> {
         // target-path bytes — Group V #1 saved us from EIO but the
         // link was unusable).
         let is_symlink = self.handles.is_symlink(fh);
-        self.follow(fh, crate::ops::ReadSurface::PosixFloorMet)
-            .await?;
-
-        let (ns_id, tenant_id, Some(comp_id)) = self
-            .handles
-            .lookup(fh)
-            .ok_or_else(|| GatewayError::ProtocolError("stale file handle".into()))?
-        else {
-            return Err(GatewayError::ProtocolError("expected file handle".into()));
+        // Phase 15c.3 (B1): a client does not read a file whose size is 0, so
+        // that is the answer only for one that is empty.
+        let floor = crate::ops::ReadSurface::PosixFloorMet;
+        let (comp_id, size) = match self.open_file(fh, floor).await? {
+            OpenFile::Named((ns, tenant, id)) | OpenFile::Unnamed((ns, tenant, id)) => {
+                let size = answered(self.gateway.object_size(tenant, ns, id).await)?;
+                (id, size.flatten().unwrap_or(0))
+            }
+            OpenFile::Empty => (object_of(fh), 0),
         };
-
-        // Phase 15c.3 (B1): kernel `cat /mnt/pnfs/<uuid>` short-
-        // circuits to ENOENT-equivalent when GETATTR reports size=0
-        // for a non-empty composition (it skips OPEN+READ on a 0-byte
-        // regular file). The gateway answers for this tenant's objects only.
-        let size = answered(self.gateway.object_size(tenant_id, ns_id, comp_id).await)?
-            .flatten()
-            .unwrap_or(0);
 
         Ok(NfsAttrs {
             file_type: if is_symlink {
@@ -522,46 +514,71 @@ impl<G: GatewayOps> NfsContext<G> {
         }
     }
 
-    /// Another node or protocol may have replaced the object of an open
-    /// file. The handle leads to what the file holds now, after the read
-    /// floor of `surface`. `false` if `fh` has no name here to follow: then
-    /// nothing was asked.
-    async fn follow(
+    /// What an open handle leads to now, after the read floor of `surface`.
+    /// Another node or protocol may have replaced the file's object, renamed
+    /// the file or removed it.
+    ///
+    /// # Errors
+    /// `NotFound`: the file is gone. `ProtocolError`: `fh` is not a file's.
+    async fn open_file(
         &self,
         fh: &FileHandle,
         surface: crate::ops::ReadSurface,
-    ) -> Result<bool, GatewayError> {
-        let Some(name) = self.dir_index.name_for(self.namespace_id, fh) else {
-            return Ok(false);
-        };
-        let Some((ns, tenant, id)) = self.object_now(fh).filter(|_| !self.created_here(fh)) else {
-            return Ok(false);
-        };
-        if !self.gateway.is_current(tenant, ns, id, surface).await? {
-            self.lookup_by_name(&name).await?;
+    ) -> Result<OpenFile, GatewayError> {
+        let known = self.dir_index.name_for(self.namespace_id, fh);
+        if self.created_here(fh) {
+            let there = match known {
+                Some(name) => self.lookup_by_name(&name).await?,
+                None => None,
+            };
+            let stored = there.filter(|(_, attrs)| attrs.size > 0);
+            let object = stored.and_then(|(at, _)| self.object_now(&at));
+            return Ok(object.map_or(OpenFile::Empty, OpenFile::Named));
         }
-        Ok(true)
+        let Some(object) = self.object_now(fh) else {
+            let why = match self.handles.lookup(fh) {
+                Some(_) => "expected file handle",
+                None => "stale file handle",
+            };
+            return Err(GatewayError::ProtocolError(why.into()));
+        };
+        let Some(known) = known else {
+            return Ok(OpenFile::Unnamed(object));
+        };
+        let (ns, tenant, id) = object;
+        let name = self.gateway.current_name(tenant, ns, id, surface).await?;
+        if name.as_ref() == Some(&known) {
+            return Ok(OpenFile::Named(object));
+        }
+        // Renamed, and this moves the handle along; or replaced, and it leads
+        // to what has the name now.
+        let there = self.lookup_by_name(&name.unwrap_or(known)).await?;
+        there
+            .and_then(|(at, _)| self.object_now(&at))
+            .map(OpenFile::Named)
+            .ok_or_else(|| GatewayError::NotFound("the file was removed".into()))
     }
 
     /// The object that a layout of the file names: a data server reads what
-    /// is stored, and only while the object's name leads to it. `None` if
-    /// there is no such object.
+    /// is stored, and only while a name leads to it. `None` if there is no
+    /// such object.
     pub(crate) async fn object_for_layout(
         &self,
         fh: &FileHandle,
-    ) -> Result<Option<(NamespaceId, OrgId, CompositionId)>, GatewayError> {
+    ) -> Result<Option<ObjectOf>, GatewayError> {
         use crate::ops::ReadSurface::{Posix, PosixFloorMet};
         // The COMPOUND met the floor before this operation.
         let stored = self.store_written(fh).await?;
-        let mut floor = if stored { Posix } else { PosixFloorMet };
-        if self.follow(fh, floor).await? {
-            floor = PosixFloorMet;
+        let floor = if stored { Posix } else { PosixFloorMet };
+        match self.open_file(fh, floor).await? {
+            OpenFile::Named(object) => Ok(Some(object)),
+            OpenFile::Empty => Ok(None),
+            OpenFile::Unnamed(object) => {
+                let (ns, tenant, id) = object;
+                let name = self.gateway.current_name(tenant, ns, id, floor).await?;
+                Ok(name.map(|_| object))
+            }
         }
-        let Some((ns, tenant, id)) = self.object_now(fh) else {
-            return Ok(None);
-        };
-        let current = self.gateway.is_current(tenant, ns, id, floor).await?;
-        Ok(current.then_some((ns, tenant, id)))
     }
 
     async fn read_with_surface(
@@ -571,50 +588,24 @@ impl<G: GatewayOps> NfsContext<G> {
         count: u32,
         surface: crate::ops::ReadSurface,
     ) -> Result<NfsReadResponse, GatewayError> {
-        let mut surface = surface;
-        let mut at = *fh;
-        if self.store_written(fh).await? {
-            surface = crate::ops::ReadSurface::Posix;
-        }
-        if self.follow(fh, surface).await? {
-            surface = crate::ops::ReadSurface::PosixFloorMet;
-        }
-        // Nothing was stored from here. A data server or another node may have
-        // stored the file.
-        if self.created_here(fh) {
-            let name = self.dir_index.name_for(self.namespace_id, fh);
-            let there = match name {
-                Some(name) => self.lookup_by_name(&name).await?,
-                None => None,
-            };
-            match there {
-                Some((now, attrs)) if attrs.size > 0 => at = now,
-                _ => {
-                    return Ok(NfsReadResponse {
-                        data: Vec::new(),
-                        eof: true,
-                    })
-                }
+        let stored = self.store_written(fh).await?;
+        let mut surface = if stored {
+            crate::ops::ReadSurface::Posix
+        } else {
+            surface
+        };
+        let (ns_id, tenant_id, comp_id) = match self.open_file(fh, surface).await? {
+            OpenFile::Named(object) => {
+                surface = crate::ops::ReadSurface::PosixFloorMet;
+                object
             }
-        }
-        let fh = &at;
-
-        // Group II partial (2026-05-15): an NFS client may PUTFH a
-        // synthetic `[comp_id 16][zeros 16]` handle that this server's
-        // HandleRegistry never registered — e.g. a composition created
-        // via the S3 gateway. The client's deterministic-fh contract
-        // (kiseki-client/src/remote_nfs/v4.rs:594) is "the first 16
-        // bytes ARE the composition_id, the rest is zeros". Honor it:
-        // if registry lookup misses AND the fh has that exact shape,
-        // resolve the comp_id directly from the bytes. The composition
-        // still has to exist (otherwise `gateway.read` returns
-        // CompositionNotFound and the caller maps it to NFS4ERR_IO).
-        let Some((ns_id, tenant_id, comp_id)) = self.object_now(fh) else {
-            let why = match self.handles.lookup(fh) {
-                Some(_) => "cannot read a directory",
-                None => "stale file handle",
-            };
-            return Err(GatewayError::ProtocolError(why.into()));
+            OpenFile::Unnamed(object) => object,
+            OpenFile::Empty => {
+                return Ok(NfsReadResponse {
+                    data: Vec::new(),
+                    eof: true,
+                })
+            }
         };
 
         self.gateway
@@ -630,11 +621,9 @@ impl<G: GatewayOps> NfsContext<G> {
     }
 
     /// The object that `fh` leads to; `None` if it is not one of a file. A
-    /// handle that is not known here can be an object's id and zeros.
-    pub(crate) fn object_now(
-        &self,
-        fh: &FileHandle,
-    ) -> Option<(NamespaceId, OrgId, CompositionId)> {
+    /// handle that is not known here can be an object's id and zeros: a client
+    /// makes that of an object that S3 stored (`remote_nfs::v4`).
+    pub(crate) fn object_now(&self, fh: &FileHandle) -> Option<ObjectOf> {
         match self.handles.lookup(fh) {
             Some((ns, tenant, id)) => Some((ns, tenant, id?)),
             None if fh[16..] == [0; 16] => Some((self.namespace_id, self.tenant_id, object_of(fh))),
@@ -1831,6 +1820,19 @@ fn object_of(fh: &FileHandle) -> CompositionId {
     let mut id = [0u8; 16];
     id.copy_from_slice(&fh[..16]);
     CompositionId(uuid::Uuid::from_bytes(id))
+}
+
+/// An object, the namespace it is in and the tenant it belongs to.
+type ObjectOf = (NamespaceId, OrgId, CompositionId);
+
+/// What an open handle leads to.
+enum OpenFile {
+    /// What the file's name leads to: the read floor is met.
+    Named(ObjectOf),
+    /// No name of it is known here, and nothing was asked.
+    Unnamed(ObjectOf),
+    /// Created here, and nobody has stored anything.
+    Empty,
 }
 
 /// What a name leads to.

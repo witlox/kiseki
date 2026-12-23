@@ -17128,7 +17128,7 @@ features that run before it.
 *Cost:* two lookups per READ on a data server, not measured. No parallel writes, but there were none: each write
 went to every node.
 
-*Built.* `GatewayOps::is_current` (default: no; `Arc<G>` passes it on) meets the POSIX read floor, takes the object's
+*Built.* `GatewayOps::is_current` (`current_name` since the second review; default: no; `Arc<G>` passes it on) meets the POSIX read floor, takes the object's
 name from the replicated index and looks the name up again, because a write that is acknowledged and not applied yet may
 have taken it. LAYOUTGET and the data server's READ both ask it. `pnfs_write_buffer.rs`, its metrics, its setting
 `KISEKI_PNFS_DS_BUFFER_CAP_BYTES`, the redirects and the names on layouts are gone.
@@ -17137,20 +17137,41 @@ have taken it. LAYOUTGET and the data server's READ both ask it. `pnfs_write_buf
 - Tests over the wire format, one or two nodes on one log: `tests/pnfs_layouts.rs`; all four failed before. The six
   `@ds-write` scenarios looked at the buffer; three `@pnfs-writes` scenarios look at what a client gets.
 - Mutants, all killed: `I-V2-ds-reads-replaced`, `I-V2-layout-to-write-with`, `I-V2-layout-of-an-unnamed-object`,
-  `I-V2-is-current-ignores-pending` (survived until it had a test of its own), `I-V3-ds-read-skips-floor`.
+  `I-V2-current-name-ignores-pending` (survived until it had a test of its own), `I-V3-ds-read-skips-floor`.
   Five mutants of layout names are gone with the names.
 - **Not checked:** what a Linux client does on `STALE`. No kernel client runs here.
 
 *Adversary review (`d3c26f36`, by reading): fix first.* Each was reproduced by a test that failed, then fixed:
 - A client that got `STALE` and went back to the metadata server **read the replaced bytes there**, and their size,
   through the handle it had open. READ, GETATTR and LAYOUTGET now follow the file's name when the object is no longer
-  current (`NfsContext::follow`; mutant `I-V2-handle-keeps-what-was-replaced`). This was #539's open point too. A
-  handle whose file was renamed on another node keeps its object.
+  current. This was #539's open point too.
 - A layout was granted while a WRITE to the file was answered and not stored. LAYOUTGET stores it first, as READ does
   (`I-V2-layout-before-the-writes`).
 - LAYOUTGET with the id of another tenant's file answered `DELAY`, that of no file `LAYOUTUNAVAILABLE`
   (`I-T1-layout-tells-of-a-foreign-file`).
 - The invariants and the proven list still allowed writes; changed before the review arrived.
+
+*Second review, of those fixes only (`20f8ffbc`, by reading): fix first.* Tests failed, then fixed:
+- A file that was replaced **and then removed** elsewhere still gave its old bytes through an open handle. A removed one
+  answered size 0 to GETATTR, and `IO` to READ after a second of waiting. Both now answer `STALE`, on v3 and v4
+  (`I-V2-removed-file-still-answers`, `I-V2-removed-file-is-an-io-error`).
+- After a rename elsewhere, a handle followed the *old* name to whatever file took it, as in a log rotation. The gateway
+  now says which name leads to the object, and the handle moves along with the rename (`GatewayOps::current_name`,
+  `NfsContext::open_file`; `I-V2-open-file-keeps-its-object`, `I-V2-open-file-takes-the-old-name`).
+- GETATTR said 0 for a file created here and written elsewhere, where READ gave its bytes (`I-V2-created-file-stays-empty`).
+- A repoint in progress could be missed; the object that the lookup returns is used now. No test: the gap has no wait in it.
+
+*Left, all need a file identity in the log (the next I-V2 step):* a file that is renamed and then replaced before this
+node is asked about it cannot be told from one that was only replaced, so the handle follows the old name; one that is
+removed and created again under its name is taken for the same file; a flush can store a buffer over such a new file.
+*Owed, low, older:* READ on the metadata server with an unregistered `<id><zeros>` handle answers at once for another
+tenant's object and after a second for none; the caller must know the UUID.
+
+*A test step that waited for nothing.* "every follower has received the fragment" compared the leader's counters
+with 1. They run since the cluster started and scenarios share it, so a follower's copy could arrive after the scenario had dropped
+it (red in CI on #565, run 51431664854, second attempt). It asks the followers now. The first attempt was red on
+the throughput scenario, a known flake; every scenario passed in one of the two. #565 merged on that and on its
+required checks.
 
 *Accepted, architect default:* a layout that a client already holds shows an UNSTABLE write only after its COMMIT. NFS
 promises other clients no more than that, and the writer has it in its cache.

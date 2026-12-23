@@ -188,19 +188,19 @@ impl<G: GatewayOps> NfsGateway<G> {
             .await
     }
 
-    /// See [`GatewayOps::is_current`].
+    /// See [`GatewayOps::current_name`].
     ///
     /// # Errors
     /// `ServiceUnavailable`: the read floor is not met yet.
-    pub async fn is_current(
+    pub async fn current_name(
         &self,
         tenant_id: OrgId,
         namespace_id: NamespaceId,
         composition_id: CompositionId,
         surface: crate::ops::ReadSurface,
-    ) -> Result<bool, GatewayError> {
+    ) -> Result<Option<String>, GatewayError> {
         self.inner
-            .is_current(tenant_id, namespace_id, composition_id, surface)
+            .current_name(tenant_id, namespace_id, composition_id, surface)
             .await
     }
 

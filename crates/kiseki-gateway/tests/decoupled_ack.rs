@@ -1364,10 +1364,8 @@ async fn an_object_is_not_current_once_its_replacement_is_acknowledged() {
     let put = |byte| gw.write(write_req(WriteSurface::S3, vec![byte; 64]));
     let old = put(1).await.unwrap().composition_id;
     incorporated(&log, &gw, old).await;
-    assert!(gw
-        .is_current(tenant, ns, old, ReadSurface::Posix)
-        .await
-        .unwrap());
+    let name = |id| gw.current_name(tenant, ns, id, ReadSurface::Posix);
+    assert_eq!(name(old).await.unwrap().as_deref(), Some("obj"));
 
     let new = put(2).await.unwrap().composition_id;
     let (hydrator, entering) = (Arc::clone(&gw), Arc::clone(&log));
@@ -1375,14 +1373,8 @@ async fn an_object_is_not_current_once_its_replacement_is_acknowledged() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         incorporated(&entering, &hydrator, new).await;
     });
-    assert!(!gw
-        .is_current(tenant, ns, old, ReadSurface::Posix)
-        .await
-        .unwrap());
-    assert!(gw
-        .is_current(tenant, ns, new, ReadSurface::Posix)
-        .await
-        .unwrap());
+    assert_eq!(name(old).await.unwrap(), None);
+    assert_eq!(name(new).await.unwrap().as_deref(), Some("obj"));
 }
 
 /// I-V2, on every write path: while a write is on its way into the log the

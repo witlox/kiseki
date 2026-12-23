@@ -170,12 +170,7 @@ impl Node {
             w.write_opaque_fixed(&[0; 16]);
             w.write_u32(65_536);
         });
-        let mut bytes = header();
-        let call = RpcCallHeader::decode(&mut XdrReader::new(&bytes)).unwrap();
-        bytes.extend(compound(fh, 50, &op));
-        let sessions = SessionManager::new();
-        let reply = handle_nfs4_first_compound(&call, &bytes, &self.mds, &sessions).await;
-        let (status, rest) = second(&reply);
+        let (status, rest) = self.metadata_server(fh, 50, &op).await;
         if status != OK {
             return Err(status);
         }
@@ -204,6 +199,39 @@ impl Node {
                 fh
             })
             .collect())
+    }
+
+    /// One operation on the metadata server of this node.
+    async fn metadata_server(&self, fh: &[u8], code: u32, op: &[u8]) -> (u32, Vec<u8>) {
+        let mut bytes = header();
+        let call = RpcCallHeader::decode(&mut XdrReader::new(&bytes)).unwrap();
+        bytes.extend(compound(fh, code, op));
+        let sessions = SessionManager::new();
+        second(&handle_nfs4_first_compound(&call, &bytes, &self.mds, &sessions).await)
+    }
+
+    /// What a client that has the file open sees of it here: its size and
+    /// its bytes, or the status of GETATTR and of READ.
+    async fn open_file(&self, fh: &Fh) -> (Result<u64, u32>, Result<Vec<u8>, u32>) {
+        let size = args(|w| {
+            w.write_u32(1);
+            w.write_u32(1 << 4);
+        });
+        let (status, attrs) = self.metadata_server(fh, 9, &size).await;
+        let size = attrs.last_chunk::<8>().map(|b| u64::from_be_bytes(*b));
+        let read = args(|w| {
+            w.write_opaque_fixed(&[0; 16]);
+            w.write_u64(0);
+            w.write_u32(4096);
+        });
+        let (read, rest) = self.metadata_server(fh, 25, &read).await;
+        let data = || {
+            let mut r = XdrReader::new(&rest);
+            r.read_bool().unwrap(); // end of file
+            r.read_opaque().unwrap()
+        };
+        let size = (status == OK).then(|| size.unwrap()).ok_or(status);
+        (size, (read == OK).then(data).ok_or(read))
     }
 
     /// One operation on the data server of this node.
@@ -307,7 +335,6 @@ async fn a_layout_ends_with_its_file() {
     assert_eq!(a.mds.read(&replaced, 0, 99).await.unwrap().data, b"theirs");
     let after = &a.layout(&replaced, READ).await.unwrap()[0];
     assert_eq!(a.read(after).await.unwrap(), b"theirs");
-    assert!(a.mds.read(&removed, 0, 99).await.is_err());
     assert_eq!(a.mds.read(&renamed, 0, 99).await.unwrap().data, b"old");
 
     // No name leads to this one, so nobody could tell when it is replaced.
@@ -317,6 +344,43 @@ async fn a_layout_ends_with_its_file() {
             .unwrap()
             .composition_id;
     assert_eq!(a.layout(&handle(id), READ).await, Err(UNAVAILABLE));
+}
+
+/// A client keeps a file open, and another node changes it. The handle leads
+/// to the file and not to an object it once had.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_file_is_the_one_that_is_there_now() {
+    let [a, b] = nodes();
+    let gone = (Err(STALE), Err(STALE));
+    let theirs = (Ok(6), Ok(b"theirs".to_vec()));
+    let old = (Ok(3), Ok(b"old".to_vec()));
+    let replace = |name| b.gw.write(put(NS, TENANT, Some(name)));
+
+    let removed = a.open("removed", b"old").await;
+    b.gw.delete_by_name(TENANT, NS, "removed").await.unwrap();
+    assert_eq!(a.open_file(&removed).await, gone);
+
+    let replaced = a.open("replaced", b"old").await;
+    replace("replaced").await.unwrap();
+    b.gw.delete_by_name(TENANT, NS, "replaced").await.unwrap();
+    assert_eq!(a.open_file(&replaced).await, gone);
+
+    // Another file takes the name it had.
+    let renamed = a.open("log", b"old").await;
+    b.gw.posix_read_floor(NS).await.unwrap(); // as a request does first
+    b.mds.rename_file("log", "log.1").await.unwrap();
+    assert_eq!(a.open_file(&renamed).await, old);
+    replace("log").await.unwrap();
+    assert_eq!(a.open_file(&renamed).await, old);
+    replace("log.1").await.unwrap();
+    b.gw.delete_by_name(TENANT, NS, "log").await.unwrap();
+    assert_eq!(a.open_file(&renamed).await, theirs);
+
+    // Created here, and written elsewhere only.
+    let (created, _) = a.mds.create_pending_named("created").await.unwrap();
+    assert_eq!(a.open_file(&created).await, (Ok(0), Ok(vec![])));
+    replace("created").await.unwrap();
+    assert_eq!(a.open_file(&created).await, theirs);
 }
 
 /// What a file of another tenant gets, a file that is not there gets too.

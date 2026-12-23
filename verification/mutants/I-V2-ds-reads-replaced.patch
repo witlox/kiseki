@@ -2,11 +2,11 @@ diff --git a/crates/kiseki-gateway/src/pnfs_ds_server.rs b/crates/kiseki-gateway
 --- a/crates/kiseki-gateway/src/pnfs_ds_server.rs
 +++ b/crates/kiseki-gateway/src/pnfs_ds_server.rs
 @@ -539,7 +539,7 @@
-         let current = ctx
+         let name = ctx
              .gateway
-             .is_current(fh.tenant_id, fh.namespace_id, id, posix);
--        if !current.await? {
-+        if !current.await? && false {
+             .current_name(fh.tenant_id, fh.namespace_id, id, posix);
+-        if name.await?.is_none() {
++        if name.await?.is_none() && false {
              return Err(GatewayError::NotFound("replaced or removed".into()));
          }
          let req = ReadRequest {

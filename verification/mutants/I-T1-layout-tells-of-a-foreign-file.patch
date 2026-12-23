@@ -8,5 +8,5 @@ diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/sr
 -            Ok(object) if object.namespace_id == namespace_id => {}
 +            Ok(_) if namespace_id == namespace_id => {}
              Ok(_) | Err(kiseki_composition::CompositionError::CompositionNotFound(_)) => {
-                 return Ok(false)
+                 return Ok(None)
              }

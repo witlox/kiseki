@@ -375,6 +375,15 @@ fn absent_or_retry(e: &crate::error::GatewayError) -> u32 {
     }
 }
 
+/// The status of a question about an open file that failed: the file may be
+/// gone.
+fn open_failure(e: &crate::error::GatewayError) -> u32 {
+    match e {
+        crate::error::GatewayError::NotFound(_) => nfs4_status::NFS4ERR_STALE,
+        e => absent_or_retry(e),
+    }
+}
+
 /// The status of a change of a file that failed.
 fn write_failure(e: &crate::error::GatewayError) -> u32 {
     use crate::error::GatewayError as E;
@@ -1012,7 +1021,7 @@ async fn op_getattr<G: GatewayOps>(
         match ctx.getattr(&fh).await {
             Ok(a) => a,
             Err(e) => {
-                let status = absent_or_retry(&e);
+                let status = open_failure(&e);
                 w.write_u32(status);
                 return (status, w.into_bytes());
             }
@@ -1276,13 +1285,13 @@ async fn op_read<G: GatewayOps>(
         }
         // I-V3: a POSIX read whose floor is not reached is retried, not
         // failed.
-        Err(crate::error::GatewayError::ServiceUnavailable(_)) => {
-            w.write_u32(nfs4_status::NFS4ERR_DELAY);
-            nfs4_status::NFS4ERR_DELAY
-        }
-        Err(_) => {
-            w.write_u32(nfs4_status::NFS4ERR_IO);
-            nfs4_status::NFS4ERR_IO
+        Err(e) => {
+            let status = match e {
+                crate::error::GatewayError::NotFound(_) => nfs4_status::NFS4ERR_STALE,
+                e => io_or_retry(&e),
+            };
+            w.write_u32(status);
+            status
         }
     };
 

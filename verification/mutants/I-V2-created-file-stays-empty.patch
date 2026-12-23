@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -531,7 +531,7 @@
+                 Some(name) => self.lookup_by_name(&name).await?,
+                 None => None,
+             };
+-            let stored = there.filter(|(_, attrs)| attrs.size > 0);
++            let stored = there.filter(|(_, attrs)| attrs.size > u64::MAX - 1);
+             let object = stored.and_then(|(at, _)| self.object_now(&at));
+             return Ok(object.map_or(OpenFile::Empty, OpenFile::Named));
+         }

@@ -3658,13 +3658,13 @@ impl GatewayOps for InMemoryGateway {
         Ok(())
     }
 
-    async fn is_current(
+    async fn current_name(
         &self,
         tenant_id: kiseki_common::ids::OrgId,
         namespace_id: kiseki_common::ids::NamespaceId,
         composition_id: kiseki_common::ids::CompositionId,
         surface: crate::ops::ReadSurface,
-    ) -> Result<bool, GatewayError> {
+    ) -> Result<Option<String>, GatewayError> {
         if surface == crate::ops::ReadSurface::Posix {
             self.posix_read_floor(namespace_id).await?;
         } else if !self.await_object_read_floor(namespace_id).await? {
@@ -3674,12 +3674,12 @@ impl GatewayOps for InMemoryGateway {
         match self.compositions.get(composition_id) {
             Ok(object) if object.namespace_id == namespace_id => {}
             Ok(_) | Err(kiseki_composition::CompositionError::CompositionNotFound(_)) => {
-                return Ok(false)
+                return Ok(None)
             }
             Err(e) => return Err(composition_error(&e)),
         }
         let Some(key) = self.name_key(tenant_id, namespace_id).await? else {
-            return Ok(false);
+            return Ok(None);
         };
         let named = self.compositions.name_for(composition_id, key.as_ref());
         match named.map_err(|e| name_error(&e))? {
@@ -3687,9 +3687,9 @@ impl GatewayOps for InMemoryGateway {
                 // As every reader finds it: a write that is acknowledged and
                 // not applied yet may have taken the name.
                 let now = self.lookup_object_by_name(tenant_id, ns, &name).await?;
-                Ok(now == Some(composition_id))
+                Ok((now == Some(composition_id)).then_some(name))
             }
-            _ => Ok(false),
+            _ => Ok(None),
         }
     }
 

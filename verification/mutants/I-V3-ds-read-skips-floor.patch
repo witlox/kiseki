@@ -3,7 +3,7 @@ diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/sr
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
 @@ -3666,7 +3666,6 @@
          surface: crate::ops::ReadSurface,
-     ) -> Result<bool, GatewayError> {
+     ) -> Result<Option<String>, GatewayError> {
          if surface == crate::ops::ReadSurface::Posix {
 -            self.posix_read_floor(namespace_id).await?;
          } else if !self.await_object_read_floor(namespace_id).await? {

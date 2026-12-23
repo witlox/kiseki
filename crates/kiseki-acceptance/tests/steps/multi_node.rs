@@ -564,36 +564,18 @@ async fn then_restart_killed(w: &mut KisekiWorld) {
 
 #[when("every follower has received the fragment")]
 async fn when_every_follower_has_fragment(w: &mut KisekiWorld) {
-    // Wait until node-1's per-peer put-ok counter has incremented at
-    // least once for *both* followers — proving the fan-out reached
-    // node-2 AND node-3 (not just `min_acks=2` worth of any two).
-    {
+    // Asked of the followers. The leader's counters cannot tell: they run
+    // since the cluster started, and scenarios share it.
+    let followers: Vec<u64> = {
         let guard = cluster(w);
-        let leader = guard.node(1);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        loop {
-            let text = scrape_metrics(leader).await;
-            let to_n2 = sum_counter_matching_all(
-                &text,
-                "kiseki_fabric_ops_total",
-                &[r#"op="put""#, r#"peer="node-2""#, r#"outcome="ok""#],
-            );
-            let to_n3 = sum_counter_matching_all(
-                &text,
-                "kiseki_fabric_ops_total",
-                &[r#"op="put""#, r#"peer="node-3""#, r#"outcome="ok""#],
-            );
-            if to_n2 >= 1.0 && to_n3 >= 1.0 {
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                panic!(
-                    "fabric replication did not reach both followers within 15s: \
-                     to-node-2={to_n2}, to-node-3={to_n3}",
-                );
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        }
+        guard
+            .nodes()
+            .map(|n| n.node_id)
+            .filter(|id| *id != 1)
+            .collect()
+    };
+    for id in followers {
+        then_every_chunk_has_fragment_on(w, id).await;
     }
     // Snapshot per-node fabric `op="get"` baseline NOW — the next step
     // will issue a S3 GET that fans out via fabric on EC clusters, and

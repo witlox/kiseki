@@ -1,0 +1,11 @@
+diff --git a/crates/kiseki-gateway/src/nfs4_server.rs b/crates/kiseki-gateway/src/nfs4_server.rs
+--- a/crates/kiseki-gateway/src/nfs4_server.rs
++++ b/crates/kiseki-gateway/src/nfs4_server.rs
+@@ -1287,7 +1287,6 @@
+         // failed.
+         Err(e) => {
+             let status = match e {
+-                crate::error::GatewayError::NotFound(_) => nfs4_status::NFS4ERR_STALE,
+                 e => io_or_retry(&e),
+             };
+             w.write_u32(status);

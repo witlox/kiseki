@@ -326,21 +326,21 @@ pub trait GatewayOps: Send + Sync {
         Err(GatewayError::ProtocolError("delete not supported".into()))
     }
 
-    /// Whether the object is the one its name leads to, after the read floor
-    /// of `surface`. Not one that was replaced or removed, nor one that never
-    /// had a name: of that one nobody can tell.
+    /// The name that leads to the object, after the read floor of `surface`.
+    /// `None` if it was replaced or removed, or never had a name: of that one
+    /// nobody can tell.
     ///
     /// # Errors
     /// `ServiceUnavailable`: the floor is not met yet.
-    async fn is_current(
+    async fn current_name(
         &self,
         tenant_id: OrgId,
         namespace_id: NamespaceId,
         composition_id: CompositionId,
         surface: ReadSurface,
-    ) -> Result<bool, GatewayError> {
+    ) -> Result<Option<String>, GatewayError> {
         let _ = (tenant_id, namespace_id, composition_id, surface);
-        Ok(false)
+        Ok(None)
     }
 
     /// Resolve `(namespace_id, name)` → `composition_id` via the per-
@@ -651,15 +651,15 @@ impl<G: GatewayOps> GatewayOps for std::sync::Arc<G> {
     async fn names_readable(&self, namespace_id: NamespaceId) -> Result<(), GatewayError> {
         (**self).names_readable(namespace_id).await
     }
-    async fn is_current(
+    async fn current_name(
         &self,
         tenant_id: OrgId,
         namespace_id: NamespaceId,
         composition_id: CompositionId,
         surface: ReadSurface,
-    ) -> Result<bool, GatewayError> {
+    ) -> Result<Option<String>, GatewayError> {
         (**self)
-            .is_current(tenant_id, namespace_id, composition_id, surface)
+            .current_name(tenant_id, namespace_id, composition_id, surface)
             .await
     }
     async fn lookup_object_by_name(

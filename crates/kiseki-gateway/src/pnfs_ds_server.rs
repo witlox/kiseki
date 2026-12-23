@@ -536,10 +536,10 @@ async fn op_read_ds<G: GatewayOps + Send + Sync + 'static>(
         // names the object from before.
         let id = fh.composition_id;
         let posix = crate::ops::ReadSurface::Posix;
-        let current = ctx
+        let name = ctx
             .gateway
-            .is_current(fh.tenant_id, fh.namespace_id, id, posix);
-        if !current.await? {
+            .current_name(fh.tenant_id, fh.namespace_id, id, posix);
+        if name.await?.is_none() {
             return Err(GatewayError::NotFound("replaced or removed".into()));
         }
         let req = ReadRequest {
@@ -639,14 +639,14 @@ mod tests {
         ) -> Result<crate::ops::WriteResponse, GatewayError> {
             unreachable!("a data server does not write")
         }
-        async fn is_current(
+        async fn current_name(
             &self,
             _tenant: kiseki_common::ids::OrgId,
             _namespace: kiseki_common::ids::NamespaceId,
             _id: kiseki_common::ids::CompositionId,
             _surface: crate::ops::ReadSurface,
-        ) -> Result<bool, GatewayError> {
-            Ok(true)
+        ) -> Result<Option<String>, GatewayError> {
+            Ok(Some(String::new()))
         }
     }
 
