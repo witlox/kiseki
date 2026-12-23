@@ -16362,6 +16362,11 @@ that forges a header (D41). Mutants: `I-L7-log-takes-unsealed`,
   this machine): 100,000 names in 168 ms with every name opened, 54 ms for the
   rows alone.
 
+**I-L7: UNBUILT to WIRED (2026-12-23), subject to the adversary review.**
+`run-mutant.sh I-L7` fails all three scenarios. Obligations: 17 ENFORCED,
+17 WIRED, 11 UNBUILT. Not ENFORCED: no kernel decides whether a payload is
+sealed. The scenario run in CI is 51250016194.
+
 **Owed, found by these scenarios; the server of slice 2 does the same
 (2026-12-23).**
 - *A renamed file's old name comes back.* After an NFS create and a rename, S3
