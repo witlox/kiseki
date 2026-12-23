@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -4125,7 +4125,7 @@
+                     id: chunk_id,
+                     // The tag is stored apart: as long as the plaintext.
+                     ciphertext_len: piece_len,
+-                    in_chunk_store: true,
++                    in_chunk_store: false,
+                 });
+                 staged_envelopes.push(None);
+                 continue;

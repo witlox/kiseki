@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-chunk/src/async_ops.rs b/crates/kiseki-chunk/src/async_ops.rs
+--- a/crates/kiseki-chunk/src/async_ops.rs
++++ b/crates/kiseki-chunk/src/async_ops.rs
+@@ -613,7 +613,7 @@
+         // Looked at again under the store's exclusive lock. A write that comes
+         // after this look stores its bytes after the free.
+         self.fenced(chunk_id, |inner| {
+-            if !dying.is_due(chunk_id, then) {
++            if !dying.is_due(chunk_id, then.max(std::time::Instant::now())) {
+                 return Ok(false);
+             }
+             let freed = inner.reclaim(chunk_id)?;

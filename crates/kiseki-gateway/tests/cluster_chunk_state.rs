@@ -11,17 +11,22 @@
 
 #[path = "common/hydrate.rs"]
 mod hydrate;
+#[path = "common/nodes.rs"]
+mod nodes;
 
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex};
 
 use kiseki_chunk::store::ChunkStore;
 use kiseki_chunk::{AsyncChunkOps, ChunkError};
+use kiseki_chunk_cluster::ec::EcStrategy;
 use kiseki_common::ids::{ChunkId, NamespaceId, NodeId, OrgId, SequenceNumber, ShardId};
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_composition::composition::CompositionStore;
 use kiseki_composition::namespace::Namespace;
 use kiseki_crypto::envelope::Envelope;
 use kiseki_crypto::keys::SystemMasterKey;
+use kiseki_gateway::error::GatewayError;
 use kiseki_gateway::mem_gateway::InMemoryGateway;
 use kiseki_gateway::ops::{GatewayOps, WriteRequest};
 use kiseki_log::error::LogError;
@@ -29,6 +34,8 @@ use kiseki_log::shard::{ShardConfig, ShardInfo, ShardState};
 use kiseki_log::traits::{
     AppendChunkAndDeltaRequest, AppendDeltaRequest, AppendForwarder, LogOps, ReadDeltasRequest,
 };
+
+use nodes::Nodes;
 
 fn test_tenant() -> OrgId {
     OrgId(uuid::Uuid::from_u128(100))
@@ -58,10 +65,54 @@ struct RecordingLog {
     /// follower-ingress DELETE whose cluster refcount decrement can
     /// only commit on the shard leader.
     decrement_forward_to: Mutex<Option<u64>>,
+    /// What becomes of the nodes once a chunk's row is appended.
+    then: Mutex<Option<(Arc<Nodes>, Then)>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Then {
+    /// Only node 0 answers.
+    Alone,
+    /// So many other nodes have freed the chunk.
+    Freed(usize),
+    /// Every node has, and has no space left.
+    Full,
+}
+
+impl RecordingLog {
+    async fn appended(&self) {
+        let then = self.then.lock().unwrap().clone();
+        let Some((nodes, then)) = then else { return };
+        if then == Then::Alone {
+            return nodes.only(&[0]);
+        }
+        let named = {
+            let calls = self.chunk_and_delta_calls.lock().unwrap();
+            calls.last().unwrap().delta.chunk_refs[0].chunk_id
+        };
+        match then {
+            Then::Alone => {}
+            Then::Freed(n) => {
+                for at in 1..=n {
+                    nodes.free(at, &named).await;
+                }
+            }
+            Then::Full => {
+                for at in 0..3 {
+                    nodes.free(at, &named).await;
+                }
+                nodes.fill().await;
+            }
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl LogOps for RecordingLog {
+    fn counts_chunk_references(&self) -> bool {
+        true
+    }
+
     async fn append_delta(&self, req: AppendDeltaRequest) -> Result<SequenceNumber, LogError> {
         self.plain_calls.lock().unwrap().push(req);
         Ok(SequenceNumber(1))
@@ -72,6 +123,7 @@ impl LogOps for RecordingLog {
         req: AppendChunkAndDeltaRequest,
     ) -> Result<SequenceNumber, LogError> {
         self.chunk_and_delta_calls.lock().unwrap().push(req);
+        self.appended().await;
         Ok(SequenceNumber(1))
     }
 
@@ -92,6 +144,7 @@ impl LogOps for RecordingLog {
         req: AppendChunkAndDeltaRequest,
     ) -> Result<SequenceNumber, LogError> {
         self.chunk_and_delta_calls.lock().unwrap().push(req);
+        self.appended().await;
         Ok(SequenceNumber(1))
     }
 
@@ -112,6 +165,7 @@ impl LogOps for RecordingLog {
         } else {
             self.chunk_and_delta_calls.lock().unwrap().push(req);
         }
+        self.appended().await;
         Ok(())
     }
 
@@ -148,8 +202,7 @@ impl LogOps for RecordingLog {
             });
         }
         // Test default: no tombstone. Specific tests override via a
-        // separate field (see tombstone_responder below) when they
-        // want the gateway to take the fan-out branch.
+        // separate field.
         Ok(*self.tombstone_response.lock().unwrap())
     }
 
@@ -318,14 +371,11 @@ async fn fresh_chunk_write_emits_chunk_and_delta_proposal() {
     );
 }
 
-/// RED test #2: a write that hits dedup (same plaintext as a prior
-/// write) does NOT carry a `new_chunks` entry — the chunk already
-/// exists, so we don't propose a new `cluster_chunk_state` row. The
-/// proposal is either plain `AppendDelta` or `ChunkAndDelta` with
-/// empty `new_chunks`. (Step 1 keeps it simple: plain `AppendDelta`
-/// on dedup.)
+/// A write of content this node already has names its chunk in the log too:
+/// the row may be another shard's, or missing because the write that stored
+/// the chunk failed. The state machine adds a reference to a row that exists.
 #[tokio::test(flavor = "multi_thread")]
-async fn dedup_write_does_not_emit_chunk_and_delta() {
+async fn a_duplicate_write_names_its_chunk_in_the_log() {
     let log = Arc::new(RecordingLog::default());
     let gw = setup(Arc::clone(&log) as Arc<dyn LogOps + Send + Sync>);
 
@@ -374,20 +424,15 @@ async fn dedup_write_does_not_emit_chunk_and_delta() {
     let chunk_calls = log.chunk_and_delta_calls.lock().unwrap();
     let plain_calls = log.plain_calls.lock().unwrap();
 
-    // First write goes ChunkAndDelta. Second write must NOT carry a
-    // new chunk — that's a phantom cluster_chunk_state row (refcount
-    // collision) which would corrupt dedup accounting.
-    assert_eq!(
-        chunk_calls.len(),
-        1,
-        "only the first write should propose a ChunkAndDelta with a new chunk; got {}",
-        chunk_calls.len()
-    );
-    assert_eq!(
-        plain_calls.len(),
-        1,
-        "the dedup-hit second write should take the plain AppendDelta path"
-    );
+    assert!(plain_calls.is_empty());
+    let chunks: Vec<_> = chunk_calls.iter().map(|c| &c.new_chunks).collect();
+    assert_eq!(chunks.len(), 2);
+    assert_eq!(chunks[0].len(), 1);
+    let row = |i: usize| {
+        let c = &chunks[i][0];
+        (c.chunk_id, c.original_len, c.placement.clone())
+    };
+    assert_eq!(row(0), row(1), "the same chunk, length and nodes");
 }
 
 // === Phase 16b step 2: placement plumbing + decrement on delete ===
@@ -662,12 +707,11 @@ fn setup_with_chunks(
         .with_cluster_placement(placement)
 }
 
-/// RED: when the log reports the chunk's `cluster_chunk_state` row
-/// transitioned to tombstoned (refcount→0), the gateway calls
-/// `chunks.delete_distributed` exactly once for that chunk so the
-/// leader's fan-out reclaims fragments on every peer.
+/// I-C2: that one shard's row lost its last reference says nothing about the
+/// other shards, and a node's own count nothing about the other nodes. The
+/// delete gives up the reference and touches no bytes.
 #[tokio::test(flavor = "multi_thread")]
-async fn tombstone_decrement_triggers_delete_distributed() {
+async fn a_delete_leaves_the_bytes_to_each_node() {
     let log = Arc::new(RecordingLog::default());
     *log.tombstone_response.lock().unwrap() = true;
     let chunks = RecordingChunks::new();
@@ -704,14 +748,11 @@ async fn tombstone_decrement_triggers_delete_distributed() {
         .await
         .expect("delete");
 
-    let fanouts = chunks.fanout_calls.lock().unwrap();
-    assert_eq!(
-        fanouts.len(),
-        1,
-        "tombstone signal must trigger exactly one fan-out"
-    );
-    assert_eq!(fanouts[0].0 .0, chunk_id);
-    assert_eq!(fanouts[0].1, test_tenant());
+    let released = log.decrement_calls.lock().unwrap().clone();
+    let expected = (test_shard(), test_tenant(), ChunkId(chunk_id));
+    assert_eq!(released, vec![expected]);
+    assert!(chunks.fanout_calls.lock().unwrap().is_empty());
+    assert_eq!(chunks.refcount(&ChunkId(chunk_id)).await.unwrap(), 1);
 }
 
 /// I-C2 regression (chunk-storage.feature:141, bdd.yml run
@@ -787,14 +828,8 @@ async fn delete_on_follower_forwards_refcount_decrement_to_leader() {
     assert_eq!(shard, test_shard());
     assert_eq!(tenant, test_tenant());
     assert_eq!(cid.0, chunk_id, "decrement targets the released chunk");
-    // The leader's tombstone signal still drives the fan-out.
-    let fanouts = chunks.fanout_calls.lock().unwrap();
-    assert_eq!(
-        fanouts.len(),
-        1,
-        "forwarded tombstone signal must trigger the DeleteFragment fan-out"
-    );
-    assert_eq!(fanouts[0].0 .0, chunk_id);
+    // I-C2: the bytes are left to each node's own sweep.
+    assert!(chunks.fanout_calls.lock().unwrap().is_empty());
 }
 
 /// RED: when the log reports `tombstoned=false` (another composition
@@ -1110,4 +1145,211 @@ async fn write_to_remote_led_shard_forwards_to_leader() {
         calls[0].1, 1,
         "the write's single new chunk rides the forwarded append"
     );
+}
+
+fn put(data: Vec<u8>) -> WriteRequest {
+    WriteRequest {
+        tenant_id: test_tenant(),
+        namespace_id: test_namespace(),
+        data,
+        name: None,
+        conditional: None,
+        workflow_ref: None,
+        idempotency_key: None,
+        forwarded_from_node: None,
+        comp_id_override: None,
+        tier: None,
+        surface: kiseki_gateway::WriteSurface::S3,
+        base_composition_id: None,
+        base_bytes: 0,
+    }
+}
+
+/// The gateway of node `at`.
+fn gateway_of(nodes: &Nodes, at: usize, log: &Arc<RecordingLog>) -> InMemoryGateway {
+    let (store, ids) = nodes.store(at);
+    setup_with_chunks(Arc::clone(log) as _, store, ids)
+}
+
+/// I-L5: a write that lost its chunk quorum and is tried again, at the same
+/// node or another, is acknowledged only with its quorum, and the log knows
+/// the chunk, so that it can be repaired.
+async fn a_retry_gets_its_quorum(nodes: &Nodes, reached: usize, retry_at: usize, fill: u8) {
+    let log = Arc::new(RecordingLog::default());
+    nodes.only(&[reached]);
+    let data = vec![fill; 64 * 1024];
+    for at in [0, retry_at] {
+        let write = gateway_of(nodes, at, &log).write(put(data.clone())).await;
+        let retry_later = matches!(write, Err(GatewayError::ServiceUnavailable(_)));
+        assert!(retry_later, "too few nodes have it: {write:?}");
+    }
+
+    nodes.all();
+    let retry = gateway_of(nodes, retry_at, &log).write(put(data)).await;
+    retry.expect("every node is back");
+    let calls = log.chunk_and_delta_calls.lock().unwrap().clone();
+    let new = calls.last().map(|c| c.new_chunks.len());
+    let plain = log.plain_calls.lock().unwrap().clone();
+    let id = match (calls.last(), plain.last()) {
+        (Some(call), _) => call.delta.chunk_refs[0].chunk_id,
+        (None, Some(call)) => call.chunk_refs[0].chunk_id,
+        (None, None) => panic!("no delta"),
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let holders = nodes.holders(&id).await;
+    assert!(holders >= nodes.min_acks, "acknowledged on {holders} nodes");
+    assert_eq!(new, Some(1), "the log does not know the chunk");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replicated_write_that_is_tried_again_gets_its_quorum() {
+    let nodes = Nodes::new(3, 2, EcStrategy::Replication { copies: 3 });
+    a_retry_gets_its_quorum(&nodes, 0, 0, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_erasure_coded_write_that_is_tried_again_elsewhere_gets_its_quorum() {
+    let ec = EcStrategy::Ec { data: 4, parity: 2 };
+    let nodes = Nodes::new(6, 4, ec);
+    // The fragments' places follow from the content.
+    for fill in 0..15 {
+        let reached = 1 + usize::from(fill) % 5;
+        a_retry_gets_its_quorum(&nodes, reached, reached, fill).await;
+    }
+}
+
+/// Content that enough nodes hold is not sent to them again, also while one
+/// of them is away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_duplicate_is_not_sent_again() {
+    let ec = EcStrategy::Ec { data: 4, parity: 2 };
+    let replicas = EcStrategy::Replication { copies: 3 };
+    for (n, min_acks, strategy) in [(3, 2, replicas), (6, 4, ec)] {
+        let nodes = Nodes::new(n, min_acks, strategy);
+        let log = Arc::new(RecordingLog::default());
+        let gw = gateway_of(&nodes, 0, &log);
+        gw.write(put(vec![7; 64 * 1024])).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let sent = nodes.puts.load(SeqCst);
+        let there: Vec<usize> = (0..n - 1).collect();
+        for reached in [(0..n).collect(), there] {
+            nodes.only(&reached);
+            gw.write(put(vec![7; 64 * 1024])).await.unwrap();
+        }
+        assert_eq!(nodes.puts.load(SeqCst), sent, "{strategy:?}");
+    }
+}
+
+/// A part of a multipart upload is no exception.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_that_is_tried_again_gets_its_quorum() {
+    let nodes = Nodes::new(3, 2, EcStrategy::Replication { copies: 3 });
+    let log = Arc::new(RecordingLog::default());
+    let gw = gateway_of(&nodes, 0, &log);
+    let upload = gw.start_multipart(test_namespace()).await.unwrap();
+    nodes.only(&[0]);
+    let first = gw.upload_part(&upload, 1, &[9; 4096]).await;
+    let retry_later = matches!(first, Err(GatewayError::ServiceUnavailable(_)));
+    assert!(retry_later, "{first:?}");
+    nodes.all();
+    gw.upload_part(&upload, 1, &[9; 4096]).await.unwrap();
+    gw.complete_multipart(&upload, None).await.unwrap();
+    let calls = log.chunk_and_delta_calls.lock().unwrap().clone();
+    assert_eq!(calls.last().map(|c| c.new_chunks.len()), Some(1));
+}
+
+/// I-C2: the parts of an upload have no row yet. If their bytes are gone when
+/// it completes, there is no object. If too few nodes answer, the client asks
+/// again later.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_completes_only_if_its_parts_are_held() {
+    let nodes = Nodes::new(3, 2, EcStrategy::Replication { copies: 3 });
+    let log = Arc::new(RecordingLog::default());
+    let gw = gateway_of(&nodes, 0, &log);
+    let upload = gw.start_multipart(test_namespace()).await.unwrap();
+    gw.upload_part(&upload, 1, &[9; 4096]).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let part = gw.compositions_handle().multipart_parts(&upload)[0].chunk_id;
+
+    nodes.only(&[0]);
+    let done = gw.complete_multipart(&upload, None).await;
+    let later = matches!(done, Err(GatewayError::ServiceUnavailable(_)));
+    assert!(later, "{done:?}");
+
+    nodes.all();
+    nodes.free(1, &part).await;
+    nodes.free(2, &part).await;
+    let done = gw.complete_multipart(&upload, None).await;
+    let gone = matches!(done, Err(GatewayError::InvalidArgument(_)));
+    assert!(gone, "{done:?}");
+    assert!(log.chunk_and_delta_calls.lock().unwrap().is_empty());
+
+    gw.upload_part(&upload, 2, &[9; 4096]).await.unwrap();
+    gw.complete_multipart(&upload, None).await.unwrap();
+}
+
+/// I-C2: nodes keep a chunk for a grace period after they said they have it. A
+/// write whose row took longer to get into the log asks them again, and sends
+/// its data again if it must: its object can be found already.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_write_is_acknowledged_only_whole() {
+    use kiseki_gateway::WriteSurface;
+    let replicas = (3, 2, EcStrategy::Replication { copies: 3 });
+    let ec = (6, 4, EcStrategy::Ec { data: 4, parity: 2 });
+    let cases = [
+        // Not slow: nothing is asked.
+        (300, replicas, Then::Alone, true),
+        (0, replicas, Then::Alone, false),
+        (0, replicas, Then::Freed(2), true),
+        (0, ec, Then::Freed(3), true),
+        // The client, or an NFS buffer, keeps the data.
+        (0, replicas, Then::Full, false),
+    ];
+    for surface in [WriteSurface::S3, WriteSurface::Nfs] {
+        for (grace, (n, min_acks, strategy), then, acknowledged) in cases {
+            let nodes = Arc::new(Nodes::new(n, min_acks, strategy));
+            let log = Arc::new(RecordingLog::default());
+            let gw = gateway_of(&nodes, 0, &log)
+                .with_reclaim_grace(std::time::Duration::from_secs(grace));
+            let write = || {
+                let mut w = put(vec![5; 64 * 1024]);
+                w.surface = surface;
+                gw.write(w)
+            };
+            write().await.expect("every node has it");
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            *log.then.lock().unwrap() = Some((Arc::clone(&nodes), then));
+            let slow = write().await;
+            let as_expected = match &slow {
+                Ok(_) => acknowledged,
+                Err(e) => !acknowledged && matches!(e, GatewayError::ServiceUnavailable(_)),
+            };
+            assert!(as_expected, "{surface:?} {then:?} {slow:?}");
+            let id = {
+                let calls = log.chunk_and_delta_calls.lock().unwrap();
+                assert_eq!(calls.len(), 2, "both are in the log");
+                calls[1].delta.chunk_refs[0].chunk_id
+            };
+            let holders = nodes.holders(&id).await;
+            let whole = holders >= min_acks || !acknowledged;
+            assert!(whole, "{strategy:?} {then:?}: on {holders}");
+        }
+    }
+}
+
+/// A multipart upload's data is with the client, who has to ask again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_completion_asks_again_before_it_is_acknowledged() {
+    for then in [Then::Alone, Then::Freed(2)] {
+        let nodes = Arc::new(Nodes::new(3, 2, EcStrategy::Replication { copies: 3 }));
+        let log = Arc::new(RecordingLog::default());
+        let gw = gateway_of(&nodes, 0, &log).with_reclaim_grace(std::time::Duration::ZERO);
+        let upload = gw.start_multipart(test_namespace()).await.unwrap();
+        gw.upload_part(&upload, 1, &[9; 4096]).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        *log.then.lock().unwrap() = Some((Arc::clone(&nodes), then));
+        let done = gw.complete_multipart(&upload, None).await;
+        let later = matches!(done, Err(GatewayError::ServiceUnavailable(_)));
+        assert!(later, "{then:?} {done:?}");
+    }
 }

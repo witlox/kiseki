@@ -1,0 +1,323 @@
+//! The sweep that frees this node's copy of a chunk no object uses (I-C2).
+//!
+//! A chunk's id is the same in all of a tenant's namespaces, but every shard
+//! counts its own references. No single shard's row, and no node's own
+//! refcount, says that a chunk is unused. So every node decides for its own
+//! copy, from all shards:
+//!
+//! 1. A row lost its last reference: unless another shard has a live row,
+//!    the chunk is *dying* ([`kiseki_chunk::dying`]).
+//! 2. Its grace period is over: this node catches up with the leader of every
+//!    shard, looks again, and frees what still has no live row.
+//!
+//! Nothing here is remembered over a restart: the rows are read again and
+//! the grace period starts anew.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use kiseki_chunk::dying::DyingChunks;
+use kiseki_chunk::AsyncChunkOps;
+use kiseki_common::ids::{ChunkId, OrgId, ShardId};
+use kiseki_log::error::LogError;
+use kiseki_log::traits::LogOps;
+
+use crate::ShardSource;
+
+/// How long one shard may take to confirm its tip and to be caught up with.
+const CATCH_UP_LIMIT: Duration = Duration::from_secs(5);
+
+/// One per node.
+pub struct ReclaimSweep {
+    log: Arc<dyn LogOps>,
+    local: Arc<dyn AsyncChunkOps>,
+    dying: Arc<DyingChunks>,
+    shards: ShardSource,
+    /// Under which tenants a dying chunk had a row.
+    tenants: tokio::sync::Mutex<HashMap<ChunkId, HashSet<OrgId>>>,
+}
+
+impl ReclaimSweep {
+    /// `local` must be the store that `dying` was given to.
+    #[must_use]
+    pub fn new(
+        log: Arc<dyn LogOps>,
+        local: Arc<dyn AsyncChunkOps>,
+        dying: Arc<DyingChunks>,
+        shards: ShardSource,
+    ) -> Self {
+        Self {
+            log,
+            local,
+            dying,
+            shards,
+            tenants: tokio::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// One pass. Returns how many chunks were freed.
+    ///
+    /// # Errors
+    /// A shard could not be read, or not be caught up with: nothing more is
+    /// freed in this pass, and the chunks stay dying.
+    pub async fn run_once(&self) -> Result<u64, LogError> {
+        let shards = (self.shards)();
+        let mut tenants = self.tenants.lock().await;
+        for shard in &shards {
+            for (tenant, chunk_id) in self.log.take_tombstoned_chunks(*shard).await? {
+                tenants.entry(chunk_id).or_default().insert(tenant);
+                self.dying.mark(chunk_id);
+            }
+        }
+        // As far as this node knows, some are used again, or still.
+        let mut used = Vec::new();
+        for (chunk_id, of) in tenants.iter() {
+            if self.is_referenced(&shards, of, *chunk_id).await? {
+                used.push(*chunk_id);
+            }
+        }
+        for chunk_id in used {
+            self.dying.unmark(&chunk_id);
+            tenants.remove(&chunk_id);
+        }
+        // What a write asked for since then may have a row that the shards'
+        // logs, as read below, do not show yet.
+        let then = std::time::Instant::now();
+        let due = self.dying.due(then);
+        if due.is_empty() || !self.local.may_reclaim().await {
+            return Ok(0);
+        }
+        for shard in &shards {
+            self.catch_up(*shard).await?;
+        }
+        let mut freed = 0;
+        for chunk_id in due {
+            // Without a tenant to ask for, nothing says that it is unused.
+            let Some(of) = tenants.get(&chunk_id).cloned() else {
+                continue;
+            };
+            if self.is_referenced(&shards, &of, chunk_id).await? {
+                self.dying.unmark(&chunk_id);
+                tenants.remove(&chunk_id);
+                continue;
+            }
+            match self.local.free_dying(&chunk_id, then).await {
+                Ok(here) => freed += u64::from(here),
+                Err(e) => {
+                    tracing::debug!(%chunk_id, error = %e, "reclaim: kept for now");
+                    if !self.local.may_reclaim().await {
+                        break;
+                    }
+                }
+            }
+            if !self.dying.contains(&chunk_id) {
+                tenants.remove(&chunk_id);
+            }
+        }
+        Ok(freed)
+    }
+
+    async fn is_referenced(
+        &self,
+        shards: &[ShardId],
+        tenants: &HashSet<OrgId>,
+        chunk_id: ChunkId,
+    ) -> Result<bool, LogError> {
+        for shard in shards {
+            for tenant in tenants {
+                let row = self.log.cluster_chunk_state_get(*shard, *tenant, chunk_id);
+                if row.await?.is_some_and(|row| !row.tombstoned) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Until this node's replica has every write acknowledged before now: one
+    /// that lags may not have the row that keeps a chunk.
+    async fn catch_up(&self, shard: ShardId) -> Result<(), LogError> {
+        let caught_up = async {
+            let tip = self.log.read_barrier(shard).await?;
+            while self.log.shard_health(shard).await?.tip < tip {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok(())
+        };
+        let waited = tokio::time::timeout(CATCH_UP_LIMIT, caught_up).await;
+        waited.unwrap_or(Err(LogError::LeaderUnavailable(shard)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
+    use kiseki_chunk::{ChunkStore, ReclaimFence, SyncBridge};
+    use kiseki_common::ids::{NodeId, SequenceNumber};
+    use kiseki_common::tenancy::KeyEpoch;
+    use kiseki_crypto::envelope::Envelope;
+    use kiseki_log::raft::state_machine::ClusterChunkStateEntry;
+    use kiseki_log::shard::{ShardConfig, ShardInfo, ShardState};
+    use kiseki_log::traits::{AppendDeltaRequest, ReadDeltasRequest};
+
+    const CHUNK: ChunkId = ChunkId([7; 32]);
+    /// The leader's tip. The chunk's new row is at this position.
+    const TIP: u64 = 4;
+
+    /// A replica that lags: the chunk's old row is tombstoned here, and the
+    /// row a later write made comes with the last entry.
+    struct LaggingReplica {
+        here: AtomicU64,
+        leader: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl LogOps for LaggingReplica {
+        async fn read_barrier(&self, shard: ShardId) -> Result<SequenceNumber, LogError> {
+            let tip = self.leader.then_some(SequenceNumber(TIP));
+            tip.ok_or(LogError::LeaderUnavailable(shard))
+        }
+        async fn shard_health(&self, shard_id: ShardId) -> Result<ShardInfo, LogError> {
+            Ok(ShardInfo {
+                shard_id,
+                tenant_id: OrgId(uuid::Uuid::nil()),
+                raft_members: vec![NodeId(1)],
+                voters: vec![NodeId(1)],
+                leader: None,
+                tip: SequenceNumber(self.here.fetch_add(1, SeqCst)),
+                delta_count: 0,
+                byte_size: 0,
+                state: ShardState::Healthy,
+                config: ShardConfig::default(),
+                range_start: [0; 32],
+                range_end: [0xff; 32],
+            })
+        }
+        async fn take_tombstoned_chunks(
+            &self,
+            _: ShardId,
+        ) -> Result<Vec<(OrgId, ChunkId)>, LogError> {
+            Ok(vec![(OrgId(uuid::Uuid::nil()), CHUNK)])
+        }
+        async fn cluster_chunk_state_get(
+            &self,
+            _: ShardId,
+            _: OrgId,
+            _: ChunkId,
+        ) -> Result<Option<ClusterChunkStateEntry>, LogError> {
+            let live = self.here.load(SeqCst) > TIP;
+            Ok(Some(ClusterChunkStateEntry {
+                refcount: u64::from(live),
+                placement: vec![1],
+                tombstoned: !live,
+                created_ms: 0,
+                original_len: 0,
+                relocated: false,
+            }))
+        }
+
+        async fn put_intent_and_fan(
+            &self,
+            _: ShardId,
+            _: kiseki_log::intent::WriteIntent,
+        ) -> Result<(), LogError> {
+            unreachable!()
+        }
+        async fn append_delta(&self, _: AppendDeltaRequest) -> Result<SequenceNumber, LogError> {
+            unreachable!()
+        }
+        async fn read_deltas(
+            &self,
+            _: ReadDeltasRequest,
+        ) -> Result<Vec<kiseki_log::delta::Delta>, LogError> {
+            unreachable!()
+        }
+        async fn set_maintenance(&self, _: ShardId, _: bool) -> Result<(), LogError> {
+            unreachable!()
+        }
+        async fn truncate_log(&self, _: ShardId) -> Result<SequenceNumber, LogError> {
+            unreachable!()
+        }
+        async fn compact_shard(&self, _: ShardId) -> Result<u64, LogError> {
+            unreachable!()
+        }
+        fn create_shard(&self, _: ShardId, _: OrgId, _: NodeId, _: ShardConfig) {}
+        fn update_shard_range(&self, _: ShardId, _: [u8; 32], _: [u8; 32]) {}
+        fn set_shard_state(&self, _: ShardId, _: ShardState) {}
+        fn set_shard_config(&self, _: ShardId, _: ShardConfig) {}
+        async fn register_consumer(
+            &self,
+            _: ShardId,
+            _: &str,
+            _: SequenceNumber,
+        ) -> Result<(), LogError> {
+            unreachable!()
+        }
+        async fn advance_watermark(
+            &self,
+            _: ShardId,
+            _: &str,
+            _: SequenceNumber,
+        ) -> Result<(), LogError> {
+            unreachable!()
+        }
+    }
+
+    /// One pass over a replica that lags. Its result, and whether the bytes
+    /// are still there.
+    async fn sweep_once(leader: bool, holds: usize) -> (Result<u64, LogError>, bool) {
+        let fence = Arc::new(ReclaimFence::open_without_holds());
+        fence.set_held(holds);
+        let dying = Arc::new(DyingChunks::new(Duration::ZERO));
+        let local: Arc<dyn AsyncChunkOps> = Arc::new(
+            SyncBridge::new(ChunkStore::new())
+                .with_dying(Arc::clone(&dying))
+                .with_reclaim_fence(fence),
+        );
+        let envelope = Envelope {
+            chunk_id: CHUNK,
+            ciphertext: vec![7; 64],
+            auth_tag: [0; 16],
+            nonce: [0; 12],
+            system_epoch: KeyEpoch(1),
+            tenant_epoch: None,
+            tenant_wrapped_material: None,
+        };
+        local.write_chunk(envelope, "default").await.unwrap();
+        let log = Arc::new(LaggingReplica {
+            here: AtomicU64::new(0),
+            leader,
+        });
+        let shard = ShardId(uuid::Uuid::from_u128(1));
+        let shards: ShardSource = Arc::new(move || vec![shard]);
+        let sweep = ReclaimSweep::new(log, Arc::clone(&local), dying, shards);
+        let pass = sweep.run_once().await;
+        (pass, local.read_chunk(&CHUNK, None).await.is_ok())
+    }
+
+    #[tokio::test]
+    async fn a_node_that_lags_catches_up_before_it_frees() {
+        let (pass, there) = sweep_once(true, 0).await;
+        assert_eq!(pass.unwrap(), 0);
+        assert!(there, "a write this node had not seen references the chunk");
+    }
+
+    #[tokio::test]
+    async fn nothing_is_freed_while_a_shard_has_no_leader() {
+        let (pass, there) = sweep_once(false, 0).await;
+        assert!(pass.is_err());
+        assert!(there);
+    }
+
+    /// Under a hold there is nothing to do, so no shard is asked either: this
+    /// one would answer with an error.
+    #[tokio::test]
+    async fn a_hold_ends_the_pass_before_any_shard_is_asked() {
+        let (pass, there) = sweep_once(false, 1).await;
+        assert_eq!(pass.unwrap(), 0);
+        assert!(there);
+    }
+}

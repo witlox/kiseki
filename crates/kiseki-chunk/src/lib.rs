@@ -17,6 +17,7 @@
 pub mod async_ops;
 pub mod crush_placement_kernel;
 pub mod device;
+pub mod dying;
 pub mod ec;
 pub mod error;
 pub mod evacuation;
@@ -37,7 +38,7 @@ pub mod small_object_store;
 pub mod store;
 pub mod striping;
 
-pub use async_ops::{arc_async, AsyncChunkOps, SyncBridge};
+pub use async_ops::{arc_async, AsyncChunkOps, Held, SyncBridge};
 pub use ec::EcEncoded;
 pub use error::ChunkError;
 #[cfg(any(feature = "gpu-cuda", feature = "gpu-rocm", test))]

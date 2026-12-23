@@ -227,6 +227,28 @@ Feature: Chunk Storage - Encrypted chunk persistence, placement, and lifecycle
     When the first key is deleted via S3 DELETE
     Then within 30 seconds the shared chunk's refcount on the leader drops to 1 and no node tombstones it
 
+  # A chunk's id is the same in all of a tenant's buckets, but each bucket's
+  # shard counts its own references. The default bucket is on the bootstrap
+  # shard, the other on a shard of its own.
+  @integration @multi-node @cross-node @lemma:I-C2
+  Scenario: Deleting an object leaves the default bucket's object with the same content whole (I-C2)
+    Given a 3-node kiseki cluster whose chunk GC runs every second
+    When a client writes the same 1MB to a new bucket and to the default bucket through node-1
+    And the object in the new bucket is deleted through node-1
+    Then after 8 seconds every node still holds the other object's chunk
+    And the other object is read back from every node
+
+  @integration @multi-node @cross-node @lemma:I-C2
+  Scenario: Deleting the default bucket's object leaves the same content in another bucket whole (I-C2)
+    Given a 3-node kiseki cluster whose chunk GC runs every second
+    When a client writes the same 1MB to a new bucket and to the default bucket through node-1
+    And the object in the default bucket is deleted through node-1
+    Then after 8 seconds every node still holds the other object's chunk
+    And the other object is read back from every node
+    # Nothing uses the content any more: every node gives up its copy.
+    When the other object is deleted through node-2
+    Then within 30 seconds no node holds its chunk
+
   # I-C2b, ADR-051 rev 2 Alternative C (D28e): while any retention hold
   # is in force no node reclaims chunk data, on any path. The hold is
   # placed through ControlService on a follower, which forwards it to the

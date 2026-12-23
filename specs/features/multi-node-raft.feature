@@ -439,6 +439,8 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     Then a 1MB S3 PUT to the leader fails with quorum lost
     And the leader's fabric_quorum_lost_total ticked at least 1
     And all nodes' incoming fabric is allowed
+    # The failed attempt left its copy on the leader, which is not a quorum.
+    And the same S3 PUT to the leader succeeds and at least 2 nodes hold its chunk
 
   # I-CS1 falsifier: the intent-path twin of D-5. The chunk fabric stays
   # open, so the chunk quorum (I-L5) is met; only the intent quorum can

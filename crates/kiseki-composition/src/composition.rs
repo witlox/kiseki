@@ -783,19 +783,13 @@ pub trait CompositionOps {
     /// Start a multipart upload.
     fn start_multipart(&self, namespace_id: NamespaceId) -> Result<String, CompositionError>;
 
-    /// Upload a single part of a multipart upload. `was_new` is the
-    /// `is_new` bool returned by the chunk store's `write_chunk` —
-    /// `true` when the part's chunk was a fresh write, `false` on
-    /// a dedup hit. The complete-multipart path uses this to build
-    /// the `new_chunks` list for the Raft Create-delta so followers'
-    /// `cluster_chunk_state` is seeded for cross-node fabric reads.
+    /// Upload a single part of a multipart upload.
     fn upload_part(
         &self,
         upload_id: &str,
         part_number: u32,
         chunk: ChunkRef,
         size: u64,
-        was_new: bool,
     ) -> Result<(), CompositionError>;
 
     /// Abort a multipart upload — marks parts for GC.
@@ -2254,8 +2248,7 @@ impl CompositionStore {
     /// Return a snapshot of the parts uploaded for a multipart
     /// upload. Returns an empty Vec if the upload doesn't exist.
     /// Used by `complete_multipart` to build the `new_chunks` list
-    /// for the Raft Create-delta from each part's tracked
-    /// `was_new` bit.
+    /// for the Raft Create-delta.
     #[must_use]
     pub fn multipart_parts(&self, upload_id: &str) -> Vec<crate::multipart::MultipartPart> {
         self.multiparts
@@ -2542,7 +2535,6 @@ impl CompositionOps for CompositionStore {
         part_number: u32,
         chunk: ChunkRef,
         size: u64,
-        was_new: bool,
     ) -> Result<(), CompositionError> {
         let mut multiparts = self.multiparts.lock();
         let (upload, _ns_id) = multiparts
@@ -2554,7 +2546,6 @@ impl CompositionOps for CompositionStore {
             chunk_id: chunk.chunk_id,
             wrapped_secret: chunk.wrapped_secret,
             size,
-            was_new,
         }) {
             return Err(CompositionError::MultipartNotFinalized(
                 upload_id.to_owned(),
@@ -2802,14 +2793,12 @@ mod tests {
                     chunk_id: ChunkId([0x01; 32]),
                     wrapped_secret: Vec::new(),
                     size: 512,
-                    was_new: true,
                 });
                 upload.add_part(crate::multipart::MultipartPart {
                     part_number: 2,
                     chunk_id: ChunkId([0x02; 32]),
                     wrapped_secret: Vec::new(),
                     size: 512,
-                    was_new: true,
                 });
             }
         }
@@ -2841,7 +2830,6 @@ mod tests {
                     chunk_id: ChunkId([0x03; 32]),
                     wrapped_secret: Vec::new(),
                     size: 512,
-                    was_new: true,
                 });
             }
         }
@@ -3184,7 +3172,6 @@ mod tests {
                 1,
                 ChunkRef::without_secret(ChunkId([0x10; 32])),
                 1024,
-                true,
             )
             .unwrap();
         store
@@ -3193,7 +3180,6 @@ mod tests {
                 2,
                 ChunkRef::without_secret(ChunkId([0x11; 32])),
                 1024,
-                true,
             )
             .unwrap();
         store
@@ -3202,7 +3188,6 @@ mod tests {
                 3,
                 ChunkRef::without_secret(ChunkId([0x12; 32])),
                 1024,
-                true,
             )
             .unwrap();
 
@@ -3227,7 +3212,6 @@ mod tests {
                 1,
                 ChunkRef::without_secret(ChunkId([0x10; 32])),
                 1024,
-                true,
             )
             .unwrap();
         store
@@ -3236,7 +3220,6 @@ mod tests {
                 2,
                 ChunkRef::without_secret(ChunkId([0x11; 32])),
                 1024,
-                true,
             )
             .unwrap();
 
@@ -3261,7 +3244,6 @@ mod tests {
             1,
             ChunkRef::without_secret(ChunkId([0x10; 32])),
             512,
-            true,
         );
         assert!(result.is_err());
     }
@@ -3584,7 +3566,6 @@ mod tests {
                 1,
                 ChunkRef::without_secret(ChunkId([0xa0; 32])),
                 512,
-                true,
             )
             .unwrap();
         store
@@ -3593,7 +3574,6 @@ mod tests {
                 2,
                 ChunkRef::without_secret(ChunkId([0xa1; 32])),
                 512,
-                true,
             )
             .unwrap();
 
@@ -3686,7 +3666,6 @@ mod tests {
                 1,
                 ChunkRef::without_secret(ChunkId([0x10; 32])),
                 512,
-                true,
             )
             .unwrap();
         let mp_id = store.finalize_multipart(&upload_id).unwrap();

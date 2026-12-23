@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-chunk-cluster/src/reclaim.rs b/crates/kiseki-chunk-cluster/src/reclaim.rs
+--- a/crates/kiseki-chunk-cluster/src/reclaim.rs
++++ b/crates/kiseki-chunk-cluster/src/reclaim.rs
+@@ -85,7 +85,7 @@
+         // logs, as read below, do not show yet.
+         let then = std::time::Instant::now();
+         let due = self.dying.due(then);
+-        if due.is_empty() || !self.local.may_reclaim().await {
++        if due.is_empty() {
+             return Ok(0);
+         }
+         for shard in &shards {

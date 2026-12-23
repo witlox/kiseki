@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -179,7 +179,7 @@
+ fn map_chunk_write_error(e: &kiseki_chunk::ChunkError) -> GatewayError {
+     // Too few nodes answered: the same write can succeed later.
+     if matches!(e, kiseki_chunk::ChunkError::QuorumLost { .. }) {
+-        return GatewayError::ServiceUnavailable(e.to_string());
++        return GatewayError::Upstream(e.to_string());
+     }
+     let rendered = e.to_string();
+     let lower = rendered.to_ascii_lowercase();

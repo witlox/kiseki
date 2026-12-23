@@ -55,7 +55,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::stream::{FuturesUnordered, StreamExt};
-use kiseki_chunk::{AsyncChunkOps, ChunkError};
+use kiseki_chunk::{AsyncChunkOps, ChunkError, Held};
 use kiseki_common::ids::{ChunkId, OrgId};
 use kiseki_crypto::envelope::Envelope;
 
@@ -73,6 +73,7 @@ pub mod maintenance;
 pub mod metrics;
 pub mod peer;
 pub mod placement;
+pub mod reclaim;
 pub mod repair_tracker;
 pub mod scrub;
 pub mod scrub_adapters;
@@ -92,6 +93,7 @@ pub use peer::{
     FabricPeer, FabricPeerError, GrpcFabricPeer, TcpFramedFabricListener, TcpFramedFabricPeer,
 };
 pub use placement::pick_placement;
+pub use reclaim::ReclaimSweep;
 pub use scrub::{
     ChunkPlacement, ChunkScrubInfo, ClusterChunkOracle, FragmentAvailabilityOracle, LogChunkOracle,
     OrphanDecision, OrphanDeleter, OrphanScrub, OrphanScrubPolicy, OrphanScrubReport, Repairer,
@@ -205,6 +207,9 @@ impl ClusterCfg {
     }
 }
 
+/// Who should hold a fragment, and which: a peer, or this node (`None`).
+type HolderSlot<'a> = (Option<&'a Arc<dyn FabricPeer>>, u32);
+
 /// `AsyncChunkOps` implementation that fans writes out to peer nodes
 /// via [`FabricPeer`] and falls back to peer reads on local miss.
 ///
@@ -268,6 +273,80 @@ impl ClusteredChunkStore {
             .unwrap_or_else(|| {
                 crate::placement::pick_placement(chunk_id, &self.cfg.cluster_nodes, total)
             })
+    }
+
+    /// The nodes of an EC chunk's fragments: `placement[i]` holds fragment `i`.
+    fn ec_placement(&self, chunk_id: &ChunkId, total: usize) -> Vec<u64> {
+        if !self.cfg.cluster_nodes.is_empty() {
+            return self.placement_for(chunk_id, total);
+        }
+        // Best-effort: derive node ids from peer names. Keeps unit tests
+        // using "p1".."pN" working without setting `cluster_nodes`.
+        let id = |(i, p): (usize, &Arc<dyn FabricPeer>)| {
+            let n = p.name();
+            n.strip_prefix("node-")
+                .or_else(|| n.strip_prefix('p'))
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or((i + 1) as u64)
+        };
+        self.peers.iter().enumerate().map(id).take(total).collect()
+    }
+
+    /// I-L5: whether enough nodes hold `chunk_id` now for a write that adds
+    /// no copy of it to be acknowledged. That this node has it says nothing:
+    /// a write that lost its quorum leaves what it wrote behind.
+    async fn held_durably(&self, chunk_id: ChunkId) -> Held {
+        // Nodes that did not answer, among them those this node has no way to ask.
+        let mut silent = 0;
+        let (nodes, min_fragments): (Vec<HolderSlot<'_>>, usize) =
+            if let crate::ec::EcStrategy::Ec { data, parity } = self.cfg.ec_strategy {
+                let placement =
+                    self.ec_placement(&chunk_id, usize::from(data) + usize::from(parity));
+                let slot = |(index, node): (u32, u64)| {
+                    let here = self.cfg.self_node_id != 0 && node == self.cfg.self_node_id;
+                    let names = [format!("node-{node}"), format!("p{node}")];
+                    let peer = self
+                        .peers
+                        .iter()
+                        .find(|p| names.iter().any(|n| n == p.name()));
+                    (here || peer.is_some()).then_some((peer.filter(|_| !here), index))
+                };
+                let slots = placement.len();
+                let nodes: Vec<_> = (0..).zip(placement).filter_map(slot).collect();
+                silent = slots - nodes.len();
+                (nodes, self.cfg.ec_strategy.min_fragments_for_read())
+            } else {
+                let peers = self.peers.iter().map(|p| (Some(p), 0));
+                (std::iter::once((None, 0)).chain(peers).collect(), 0)
+            };
+
+        let mut held = 0;
+        let mut asked: FuturesUnordered<_> = FuturesUnordered::new();
+        for (peer, index) in nodes {
+            let Some(peer) = peer else {
+                let local = self.local.as_ref();
+                held += usize::from(scrub_adapters::holds_fragment(local, &chunk_id, index).await);
+                continue;
+            };
+            let has = peer.has_fragment(chunk_id, index);
+            asked.push(tokio::time::timeout(self.cfg.get_timeout, has));
+        }
+        loop {
+            if self.write_durable(held, min_fragments) {
+                return Held::Yes;
+            }
+            if !self.write_durable(held + silent + asked.len(), min_fragments) {
+                return Held::No;
+            }
+            if !self.write_durable(held + asked.len(), min_fragments) {
+                return Held::Unknown;
+            }
+            match asked.next().await {
+                Some(Ok(Ok(has))) => held += usize::from(has),
+                Some(_) => silent += 1,
+                None => return Held::Unknown,
+            }
+        }
     }
 
     /// Attach a [`FabricMetrics`] — fabric ops will be recorded.
@@ -782,25 +861,7 @@ impl AsyncChunkOps for ClusteredChunkStore {
             // leader's fragment is now written via write_chunk_ec
             // below, addressed by (chunk_id, fragment_index).
             let stored = true;
-            let placement = if self.cfg.cluster_nodes.is_empty() {
-                // Best-effort: derive node ids from peer names. Keeps
-                // unit tests using "p1".."pN" working without
-                // forcing tests to also set cluster_nodes.
-                self.peers
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| {
-                        let n = p.name();
-                        n.strip_prefix("node-")
-                            .or_else(|| n.strip_prefix('p'))
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .unwrap_or((i + 1) as u64)
-                    })
-                    .take(total)
-                    .collect::<Vec<_>>()
-            } else {
-                self.placement_for(&envelope.chunk_id, total)
-            };
+            let placement = self.ec_placement(&envelope.chunk_id, total);
             // Snapshot the crypto metadata + ciphertext length BEFORE
             // moving `envelope` into the EC fan. We don't need to
             // keep the bytes around — the EC fragments are already
@@ -980,22 +1041,7 @@ impl AsyncChunkOps for ClusteredChunkStore {
         // Symmetry with the write_chunk dispatch added in step 1.
         if let crate::ec::EcStrategy::Ec { data, parity } = self.cfg.ec_strategy {
             let total = usize::from(data) + usize::from(parity);
-            let placement = if self.cfg.cluster_nodes.is_empty() {
-                self.peers
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| {
-                        let n = p.name();
-                        n.strip_prefix("node-")
-                            .or_else(|| n.strip_prefix('p'))
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .unwrap_or((i + 1) as u64)
-                    })
-                    .take(total)
-                    .collect::<Vec<_>>()
-            } else {
-                self.placement_for(chunk_id, total)
-            };
+            let placement = self.ec_placement(chunk_id, total);
             // GH #107: `original_len` is the chunk's exact ciphertext
             // length, threaded from the gateway (which reads it from the
             // Raft-replicated object composition — available on every
@@ -1074,6 +1120,11 @@ impl AsyncChunkOps for ClusteredChunkStore {
     }
 
     async fn try_increment_if_exists(&self, chunk_id: &ChunkId) -> Result<Option<u64>, ChunkError> {
+        if self.local.refcount(chunk_id).await.is_err()
+            || self.held_durably(*chunk_id).await != Held::Yes
+        {
+            return Ok(None);
+        }
         self.local.try_increment_if_exists(chunk_id).await
     }
 
@@ -1103,6 +1154,10 @@ impl AsyncChunkOps for ClusteredChunkStore {
 
     async fn refcount(&self, chunk_id: &ChunkId) -> Result<u64, ChunkError> {
         self.local.refcount(chunk_id).await
+    }
+
+    async fn is_held(&self, chunk_id: &ChunkId) -> Held {
+        self.held_durably(*chunk_id).await
     }
 
     async fn delete_distributed(

@@ -1,8 +1,7 @@
 diff --git a/crates/kiseki-log/src/raft/state_machine.rs b/crates/kiseki-log/src/raft/state_machine.rs
-index 77ff91c..2137a44 100644
 --- a/crates/kiseki-log/src/raft/state_machine.rs
 +++ b/crates/kiseki-log/src/raft/state_machine.rs
-@@ -1115,7 +1115,9 @@ impl ShardSmInner {
+@@ -1252,7 +1252,9 @@
                  if let Some(entry) = self.cluster_chunk_state.get_mut(&key) {
                      let was_tombstoned = entry.tombstoned;
                      entry.refcount = entry.refcount.saturating_sub(1);
@@ -12,4 +11,4 @@ index 77ff91c..2137a44 100644
 +                    if !was_tombstoned {
                          entry.tombstoned = true;
                          tombstoned_now = true;
-                     }
+                         self.newly_tombstoned.push(key);

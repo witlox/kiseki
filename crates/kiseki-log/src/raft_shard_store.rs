@@ -2749,6 +2749,17 @@ impl LogOps for RaftShardStore {
         Ok(store.cluster_chunk_state_get(tenant_id, chunk_id).await)
     }
 
+    fn counts_chunk_references(&self) -> bool {
+        true
+    }
+
+    async fn take_tombstoned_chunks(
+        &self,
+        shard_id: ShardId,
+    ) -> Result<Vec<(OrgId, ChunkId)>, LogError> {
+        Ok(self.get_shard(shard_id)?.take_tombstoned_chunks().await)
+    }
+
     async fn cluster_chunk_state_iter(
         &self,
         shard_id: ShardId,

@@ -1,0 +1,11 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1484,7 +1484,6 @@
+         let relied_since = Stopwatch::start();
+         let parts = self.compositions.multipart_parts(upload_id);
+         let part_chunks: Vec<_> = parts.iter().map(|p| p.chunk_id).collect();
+-        self.parts_still_held(&part_chunks).await?;
+ 
+         // Phase 1: lock store, finalize, gather everything we need
+         // for the Raft emit + name bind, drop the lock before any

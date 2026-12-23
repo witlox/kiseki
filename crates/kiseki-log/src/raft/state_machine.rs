@@ -145,7 +145,7 @@ type C = LogTypeConfig;
 /// Encoded with **postcard** (node-internal format; pre-prod, no
 /// compat shim — serde_json was 2-4× the bytes and the encode cost).
 ///
-/// `cluster_chunk_state` and the parked decrements are not in this struct.
+/// `cluster_chunk_state` is not in this struct.
 /// They travel in the [`SnapshotChunks`] section after the topology (#372),
 /// which closes #220's restart gap.
 /// PR-NOTE: `recent_incorporated` rides every snapshot — up to
@@ -208,12 +208,14 @@ type ChunkKeyBytes = ([u8; 16], [u8; 32]);
 
 /// The shard's chunk accounting, a third section after [`SnapshotTopology`]
 /// (#372). It was absent (the #220 restart gap): a follower installed from a
-/// snapshot, or a node restarted from one, lost every refcount, placement and
-/// parked decrement at or below the snapshot. Once snapshots persist (#372) a
+/// snapshot, or a node restarted from one, lost every refcount and placement
+/// at or below the snapshot. Once snapshots persist (#372) a
 /// restart always goes through one, so the gap would be hit on every restart.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct SnapshotChunks {
     rows: Vec<(ChunkKeyBytes, ClusterChunkStateEntry)>,
+    /// Always empty; kept for the format. It held decrements that came
+    /// before their row (GH #241).
     pending_decrements: Vec<(ChunkKeyBytes, u64)>,
 }
 
@@ -429,34 +431,11 @@ pub struct ShardSmInner {
     pub(crate) dedup_window_entries: usize,
     /// Per-shard cap on `apply_ms` age (ms) before the front entry evicts.
     pub(crate) dedup_window_ms: u64,
-    /// GH #241 — decrements parked because `cluster_chunk_state` lacks the
-    /// row. ADR-047 async-ack made this ordering COMMON: an S3 PUT fast-acks
-    /// once its intent is quorum-durable, but the `cluster_chunk_state` row
-    /// is only created when the committer incorporates the Create intent
-    /// (~one `COMMITTER_INTERVAL` later). A DELETE inside that window
-    /// commits its `DecrementChunkRefcount` BEFORE the row exists; dropping
-    /// it (the pre-#241 behavior) leaked the refcount permanently — the row
-    /// then materialized at refcount 1 with nothing ever decrementing it,
-    /// so the chunk never tombstoned and GC never fired
-    /// (chunk-storage.feature:141, bdd run 27316155103).
-    ///
-    /// Parked decrements drain inside `apply_chunk_refs` when the row is
-    /// created, in the same apply step — every replica applies the same
-    /// command sequence, so the map (and the drain) is deterministic
-    /// replicated state. Bounded by [`PENDING_CHUNK_DECREMENTS_CAP`]; at
-    /// the cap a new park degrades to the historical drop-with-ERROR.
-    /// Carried, with `cluster_chunk_state`, in the snapshot's
-    /// [`SnapshotChunks`] section (#372).
-    pub(crate) pending_chunk_decrements: HashMap<(OrgId, ChunkId), u64>,
+    /// Chunks whose row lost its last reference since the node's reclaim
+    /// sweep last asked ([`Self::take_tombstoned`]). Local, not replicated:
+    /// a snapshot install and a log replay fill it again.
+    pub(crate) newly_tombstoned: Vec<(OrgId, ChunkId)>,
 }
-
-/// Upper bound on distinct parked-decrement keys (GH #241). A parked entry
-/// is ~56 bytes; the legitimate population is "DELETEs racing their PUT's
-/// create incorporation" — committer-drain-window sized, near zero at rest.
-/// Hitting the cap means a bookkeeping anomaly is parking decrements for
-/// rows that will never be created; refusing to park degrades exactly to
-/// the pre-#241 drop semantics (ERROR-logged), never worse.
-const PENDING_CHUNK_DECREMENTS_CAP: usize = 65_536;
 
 impl ShardSmInner {
     /// The state writes are admitted against and health reports: the W4
@@ -506,7 +485,7 @@ impl ShardSmInner {
             recent_incorporated_seqs: HashSet::new(),
             dedup_window_entries: dedup_window_entries(),
             dedup_window_ms: dedup_window_ms(),
-            pending_chunk_decrements: HashMap::new(),
+            newly_tombstoned: Vec::new(),
         }
     }
 
@@ -846,21 +825,10 @@ impl ShardSmInner {
     /// decrements once per entry of the composition's chunk list, so
     /// the two must count alike. A row this delta seeds (via
     /// `new_chunks`) starts at its occurrence count; a row that already
-    /// exists gains it. Whether the gateway put a chunk in `new_chunks`
-    /// is its node-local `was_new` bit, so a dedup hit (no `new_chunks`,
-    /// plain `AppendDelta`) and a concurrent first write on another
-    /// node (`new_chunks` for a row that now exists) are both just
-    /// references here. Only `Create` counts: no other operation is
+    /// exists gains it. The gateway names every chunk of the object in
+    /// `new_chunks`, those it already had included. Only `Create` counts: no other operation is
     /// emitted with new references. A chunk with no row that this
     /// delta does not seed (an inline payload) has nothing to count.
-    ///
-    /// GH #241: a freshly-created row immediately absorbs any parked
-    /// decrements (a DELETE whose `DecrementChunkRefcount` applied
-    /// before this create — the common ordering under ADR-047
-    /// async-ack). Parked decrements covering every reference drive
-    /// the row straight to refcount 0 + tombstoned, in this same apply
-    /// step, so every replica converges identically and the GC scrub
-    /// gets its signal.
     fn apply_chunk_refs(
         &mut self,
         tenant_id_bytes: &[u8; 16],
@@ -881,31 +849,16 @@ impl ShardSmInner {
             let key = (tenant, ChunkId(nc.chunk_id));
             if self.cluster_chunk_state.contains_key(&key) {
                 // Existing row: keep its placement; its references are
-                // added below. No parked decrement can exist for a
-                // present key (parks only accumulate while the key is
-                // absent and drain the moment it is created).
+                // added below.
                 continue;
             }
-            let seeded = references.remove(&nc.chunk_id).unwrap_or(1).max(1);
-            let parked = self.pending_chunk_decrements.remove(&key).unwrap_or(0);
-            let refcount = seeded.saturating_sub(parked);
-            let tombstoned = crate::shard_kernel::chunk_tombstones(refcount);
-            if tombstoned {
-                tracing::info!(
-                    shard = %self.shard_id.0,
-                    tenant = %tenant.0,
-                    chunk_id = ?nc.chunk_id,
-                    parked,
-                    "cluster_chunk_state row created with parked decrement(s) \
-                     drained — tombstoned at birth (GH #241 delete-before-create)",
-                );
-            }
+            let refcount = references.remove(&nc.chunk_id).unwrap_or(1).max(1);
             self.cluster_chunk_state.insert(
                 key,
                 ClusterChunkStateEntry {
                     refcount,
                     placement: nc.placement.clone(),
-                    tombstoned,
+                    tombstoned: false,
                     created_ms: log_index,
                     original_len: nc.original_len,
                     relocated: false,
@@ -918,15 +871,14 @@ impl ShardSmInner {
                 entry.refcount = entry.refcount.saturating_add(n);
                 if entry.tombstoned {
                     // Same revival `IncrementChunkRefcount` performs. The
-                    // tombstone may already have fanned out
-                    // `DeleteFragment`, so this reference can be to
-                    // reclaimed bytes: a race GH #343 does not close.
-                    tracing::warn!(
+                    // bytes are there: the write sent them again, or found
+                    // them held less than a grace period ago
+                    // (`kiseki_chunk::dying`).
+                    tracing::info!(
                         shard = %self.shard_id.0,
                         tenant = %tenant.0,
                         chunk_id = ?chunk_id,
-                        "Create references a tombstoned chunk — row revived; \
-                         its fragments may already be reclaimed (I-C2)",
+                        "Create references a tombstoned chunk — row revived",
                     );
                     entry.tombstoned = false;
                 }
@@ -1077,15 +1029,9 @@ impl ShardSmInner {
             .map(|(k, v)| (key(k), v.clone()))
             .collect();
         rows.sort_by_key(|r| r.0);
-        let mut pending_decrements: Vec<_> = self
-            .pending_chunk_decrements
-            .iter()
-            .map(|(k, n)| (key(k), *n))
-            .collect();
-        pending_decrements.sort_by_key(|r| r.0);
         let chunks = SnapshotChunks {
             rows,
-            pending_decrements,
+            pending_decrements: Vec::new(),
         };
         let mut data = postcard::to_stdvec(&snap).map_err(io::Error::other)?;
         data.extend(postcard::to_stdvec(&topology).map_err(io::Error::other)?);
@@ -1309,39 +1255,19 @@ impl ShardSmInner {
                     if !was_tombstoned && crate::shard_kernel::chunk_tombstones(entry.refcount) {
                         entry.tombstoned = true;
                         tombstoned_now = true;
+                        self.newly_tombstoned.push(key);
                     }
-                } else if self.pending_chunk_decrements.len() >= PENDING_CHUNK_DECREMENTS_CAP
-                    && !self.pending_chunk_decrements.contains_key(&key)
-                {
-                    // GH #241 overflow posture: refusing to park is
-                    // exactly the pre-#241 drop (a leak the operator
-                    // must reconcile) — never silent.
-                    tracing::error!(
-                        shard = %self.shard_id.0,
-                        tenant = %tenant.0,
-                        chunk_id = ?chunk_id,
-                        parked = self.pending_chunk_decrements.len(),
-                        "DecrementChunkRefcount on missing cluster_chunk_state row \
-                         REFUSED: pending-decrement map at cap — refcount leak \
-                         (I-C2), operator reconciliation required",
-                    );
                 } else {
-                    // GH #241: the row does not exist yet — the Create
-                    // intent that materializes it is still in the
-                    // committer's drain window (ADR-047 async-ack).
-                    // Park the decrement; `apply_chunk_refs` drains it
-                    // when the row is created, in the same apply lock.
-                    // The caller sees `false` (not tombstoned YET);
-                    // the eventual tombstone is observed by the
-                    // orphan-fragment scrub, which is the reclaim
-                    // authority for this ordering.
-                    *self.pending_chunk_decrements.entry(key).or_insert(0) += 1;
+                    // Every write acknowledged before a delete is in the log
+                    // before the delete looks (I-V5), so this chunk was never
+                    // counted here: an inline payload, or a row on another
+                    // shard. Kept for later, the decrement would take a
+                    // reference from an object written after it (I-C2).
                     tracing::info!(
                         shard = %self.shard_id.0,
                         tenant = %tenant.0,
                         chunk_id = ?chunk_id,
-                        "DecrementChunkRefcount precedes the chunk's create \
-                         incorporation — parked until apply_chunk_refs (GH #241)",
+                        "DecrementChunkRefcount on a chunk with no row here — ignored",
                     );
                 }
                 LogResponse::DecrementOutcome(tombstoned_now)
@@ -1533,11 +1459,9 @@ impl RaftStateMachine<C> for ShardStateMachine {
             if let Some(o) = inner.placement_overrides.clone() {
                 inner.attach_placement_overrides(o);
             }
-            inner.pending_chunk_decrements = c
-                .pending_decrements
-                .into_iter()
-                .map(|(k, n)| (key(k), n))
-                .collect();
+            let dead = inner.cluster_chunk_state.iter();
+            let dead = dead.filter(|(_, e)| e.tombstoned).map(|(k, _)| *k);
+            inner.newly_tombstoned = dead.collect();
         }
         if let Some(t) = topology {
             inner.range_start = t.range_start;
@@ -2039,9 +1963,9 @@ mod tests {
     }
 
     /// I-C2 (GH #343): a row seeded by a Create that names its chunk twice
-    /// starts at two, less any decrements parked before it (GH #241).
+    /// starts at two.
     #[test]
-    fn seeded_row_counts_occurrences_less_parked_decrements() {
+    fn seeded_row_counts_occurrences() {
         let mut inner = fresh_inner();
         let tenant = org(2);
         let c = chunk(0xD3);
@@ -2071,7 +1995,7 @@ mod tests {
             2,
         );
         let entry = &inner.cluster_chunk_state[&key];
-        assert_eq!(entry.refcount, 1, "two references less one parked delete");
+        assert_eq!(entry.refcount, 2, "two references");
         assert!(!entry.tombstoned, "one reference remains");
     }
 
@@ -2277,45 +2201,24 @@ mod tests {
         assert!(entry.tombstoned, "refcount=0 must mark entry tombstoned");
     }
 
-    // -----------------------------------------------------------
-    // GH #241 — DELETE racing the async Create incorporation.
-    //
-    // The chunk-storage.feature:141 shape (bdd run 27316155103):
-    // an S3 PUT fast-acks once its intent is quorum-durable
-    // (ADR-047); the `cluster_chunk_state` row only materializes
-    // when the committer incorporates the Create intent ~one
-    // 50 ms drain tick later. A DELETE inside that window commits
-    // `DecrementChunkRefcount` BEFORE the row exists. The decrement
-    // MUST NOT be dropped: it parks and drains when the create
-    // applies, leaving refcount 0 + tombstoned — the GC signal.
-    // -----------------------------------------------------------
-
-    /// RED before the #241 fix: the decrement no-opped on the missing
-    /// row and the later `IncorporateIntent` (the production async-ack
-    /// create path) materialized it at refcount 1 — leaked forever.
+    /// I-C2: a decrement for a chunk that has no row here takes nothing from
+    /// an object written later. Kept for later (GH #241), it made that
+    /// object's row dead at birth.
     #[test]
-    fn decrement_before_async_create_parks_and_drains_on_incorporate() {
+    fn a_decrement_without_a_row_takes_no_later_reference() {
         let mut inner = fresh_inner();
-        let tenant = org(1);
-        let chunk_id = chunk(9);
-
-        // 1. The DELETE's decrement applies first — no row yet.
-        let resp = inner.apply_command(
-            &LogCommand::DecrementChunkRefcount {
-                tenant_id_bytes: tenant,
-                chunk_id,
-            },
-            1,
-        );
-        // Not tombstoned NOW (the row doesn't exist) — the signal
-        // fires at create-apply; reclaim is the scrub's job.
+        let (tenant, chunk_id) = (org(1), chunk(9));
+        let decrement = LogCommand::DecrementChunkRefcount {
+            tenant_id_bytes: tenant,
+            chunk_id,
+        };
+        let resp = inner.apply_command(&decrement, 1);
         assert!(matches!(resp, LogResponse::DecrementOutcome(false)));
 
-        // 2. The committer incorporates the PUT's Create intent.
-        let mut cmd = mk_incorporate(tenant, hlc(10, 0, 1));
+        let mut create = mk_incorporate(tenant, hlc(10, 0, 1));
         if let LogCommand::IncorporateIntent {
             ref mut new_chunks, ..
-        } = cmd
+        } = create
         {
             *new_chunks = vec![NewChunkMeta {
                 chunk_id,
@@ -2323,180 +2226,15 @@ mod tests {
                 original_len: 1024,
             }];
         }
-        let _ = inner.apply_command_at(&cmd, 2, 1_000);
-
-        // 3. The row must converge to the deleted state, not leak at 1.
-        let key = (OrgId(uuid::Uuid::from_bytes(tenant)), ChunkId(chunk_id));
-        let entry = inner
-            .cluster_chunk_state
-            .get(&key)
-            .expect("create must still materialize the row");
-        assert_eq!(
-            entry.refcount, 0,
-            "parked decrement must drain at create-apply (GH #241 leak)"
-        );
-        assert!(
-            entry.tombstoned,
-            "refcount 0 at birth must tombstone the row so GC has its signal"
-        );
-        assert!(
-            inner.pending_chunk_decrements.is_empty(),
-            "drained park must not linger"
-        );
-    }
-
-    /// Same ordering through the synchronous `ChunkAndDelta` create
-    /// path (POSIX surfaces) — the park must drain regardless of which
-    /// create shape materializes the row.
-    #[test]
-    fn decrement_before_sync_create_drains_via_chunk_and_delta() {
-        let mut inner = fresh_inner();
-        let tenant = org(1);
-        let chunk_id = chunk(10);
-
-        let _ = inner.apply_command(
-            &LogCommand::DecrementChunkRefcount {
-                tenant_id_bytes: tenant,
-                chunk_id,
-            },
-            1,
-        );
-        let _ = inner.apply_command(
-            &LogCommand::ChunkAndDelta {
-                tenant_id_bytes: tenant,
-                operation: 0,
-                hashed_key: [0; 32],
-                chunk_refs: vec![cref(chunk_id)],
-                payload: vec![],
-                has_inline_data: false,
-                new_chunks: vec![NewChunkMeta {
-                    chunk_id,
-                    placement: vec![1, 2, 3],
-                    original_len: 0,
-                }],
-                inline_payloads: vec![],
-            },
-            2,
-        );
+        let _ = inner.apply_command_at(&create, 2, 1_000);
 
         let key = (OrgId(uuid::Uuid::from_bytes(tenant)), ChunkId(chunk_id));
-        let entry = inner.cluster_chunk_state.get(&key).expect("row exists");
-        assert_eq!(entry.refcount, 0);
-        assert!(entry.tombstoned);
-    }
+        let row = &inner.cluster_chunk_state[&key];
+        assert_eq!((row.refcount, row.tombstoned), (1, false));
+        assert_eq!(inner.newly_tombstoned, Vec::new());
 
-    /// A parked decrement for chunk A must not bleed into chunk B's
-    /// create, and a create with NO parked decrement keeps the normal
-    /// refcount-1 birth.
-    #[test]
-    fn parked_decrement_is_keyed_per_chunk() {
-        let mut inner = fresh_inner();
-        let tenant = org(1);
-        let chunk_a = chunk(11);
-        let chunk_b = chunk(12);
-
-        let _ = inner.apply_command(
-            &LogCommand::DecrementChunkRefcount {
-                tenant_id_bytes: tenant,
-                chunk_id: chunk_a,
-            },
-            1,
-        );
-        // Create B only — A's park must stay parked.
-        let _ = inner.apply_command(
-            &LogCommand::ChunkAndDelta {
-                tenant_id_bytes: tenant,
-                operation: 0,
-                hashed_key: [0; 32],
-                chunk_refs: vec![cref(chunk_b)],
-                payload: vec![],
-                has_inline_data: false,
-                new_chunks: vec![NewChunkMeta {
-                    chunk_id: chunk_b,
-                    placement: vec![1, 2, 3],
-                    original_len: 0,
-                }],
-                inline_payloads: vec![],
-            },
-            2,
-        );
-
-        let key_b = (OrgId(uuid::Uuid::from_bytes(tenant)), ChunkId(chunk_b));
-        let entry_b = inner.cluster_chunk_state.get(&key_b).expect("B exists");
-        assert_eq!(entry_b.refcount, 1, "B is untouched by A's park");
-        assert!(!entry_b.tombstoned);
-        let key_a = (OrgId(uuid::Uuid::from_bytes(tenant)), ChunkId(chunk_a));
-        assert_eq!(
-            inner.pending_chunk_decrements.get(&key_a).copied(),
-            Some(1),
-            "A's decrement stays parked until A's create applies"
-        );
-    }
-
-    /// At the cap, a park for a NEW key is refused (degrades to the
-    /// historical drop) while an existing parked key still accumulates
-    /// — the bound is on distinct keys, deterministic across replicas.
-    #[test]
-    fn pending_decrement_park_refuses_new_keys_at_cap() {
-        let mut inner = fresh_inner();
-        let tenant = org(1);
-
-        // Fill to the cap with distinct keys (no rows exist).
-        for i in 0..PENDING_CHUNK_DECREMENTS_CAP {
-            let mut id = [0u8; 32];
-            let idx = u64::try_from(i).expect("usize fits u64");
-            id[..8].copy_from_slice(&idx.to_be_bytes());
-            id[8] = 0xA5; // disjoint from the probe keys below
-            let _ = inner.apply_command(
-                &LogCommand::DecrementChunkRefcount {
-                    tenant_id_bytes: tenant,
-                    chunk_id: id,
-                },
-                1,
-            );
-        }
-        assert_eq!(
-            inner.pending_chunk_decrements.len(),
-            PENDING_CHUNK_DECREMENTS_CAP
-        );
-
-        // A new key is refused — map does not grow.
-        let probe = chunk(0xEE);
-        let _ = inner.apply_command(
-            &LogCommand::DecrementChunkRefcount {
-                tenant_id_bytes: tenant,
-                chunk_id: probe,
-            },
-            2,
-        );
-        assert_eq!(
-            inner.pending_chunk_decrements.len(),
-            PENDING_CHUNK_DECREMENTS_CAP,
-            "cap must hold for new keys"
-        );
-        let probe_key = (OrgId(uuid::Uuid::from_bytes(tenant)), ChunkId(probe));
-        assert!(
-            !inner.pending_chunk_decrements.contains_key(&probe_key),
-            "refused park must not be recorded"
-        );
-
-        // An EXISTING parked key still accumulates at the cap.
-        let mut first = [0u8; 32];
-        first[..8].copy_from_slice(&0u64.to_be_bytes());
-        first[8] = 0xA5;
-        let _ = inner.apply_command(
-            &LogCommand::DecrementChunkRefcount {
-                tenant_id_bytes: tenant,
-                chunk_id: first,
-            },
-            3,
-        );
-        let first_key = (OrgId(uuid::Uuid::from_bytes(tenant)), ChunkId(first));
-        assert_eq!(
-            inner.pending_chunk_decrements.get(&first_key).copied(),
-            Some(2),
-            "existing key accumulates past the cap check"
-        );
+        let _ = inner.apply_command(&decrement, 3);
+        assert_eq!(inner.newly_tombstoned, vec![key], "the last reference");
     }
 
     // -----------------------------------------------------------
@@ -3303,13 +3041,13 @@ mod tests {
         assert_eq!(b.config, expected_config);
     }
 
-    /// #372 (#220's gap): chunk refcounts, placement and parked decrements
+    /// #372 (#220's gap): chunk refcounts and placement
     /// ride the snapshot, so a node restored from one keeps them.
     #[tokio::test(flavor = "multi_thread")]
     async fn chunk_accounting_survives_a_snapshot_install() {
         let mut a = fresh_inner();
         let key = (OrgId(uuid::Uuid::from_u128(7)), ChunkId([3u8; 32]));
-        let parked = (OrgId(uuid::Uuid::from_u128(7)), ChunkId([4u8; 32]));
+        let dead = (OrgId(uuid::Uuid::from_u128(7)), ChunkId([4u8; 32]));
         a.cluster_chunk_state.insert(
             key,
             ClusterChunkStateEntry {
@@ -3321,7 +3059,9 @@ mod tests {
                 relocated: false,
             },
         );
-        a.pending_chunk_decrements.insert(parked, 1);
+        let mut dead_row = a.cluster_chunk_state[&key].clone();
+        (dead_row.refcount, dead_row.tombstoned) = (0, true);
+        a.cluster_chunk_state.insert(dead, dead_row);
         let mut sm_a = ShardStateMachine::new(Arc::new(tokio::sync::Mutex::new(a)));
         let snapshot = sm_a.build_snapshot().await.expect("build_snapshot");
 
@@ -3333,7 +3073,11 @@ mod tests {
         let row = b.cluster_chunk_state.get(&key).expect("row restored");
         assert_eq!((row.refcount, row.placement.clone()), (2, vec![1, 2, 3]));
         assert_eq!((row.created_ms, row.original_len), (11, 99));
-        assert_eq!(b.pending_chunk_decrements.get(&parked), Some(&1));
+        assert_eq!(
+            b.newly_tombstoned,
+            vec![dead],
+            "the sweep hears of it again"
+        );
     }
 
     /// #372: a snapshot is on disk once built, and an empty machine (a

@@ -16908,6 +16908,131 @@ a test, and the tests choose new ports and try again. An earlier version watched
 listener while it waited, and passed 720 of 720 runs under load with five such clashes; the review found
 that a restarted member could be ready before its bind failed.
 
+### I-L5: a chunk write that is tried again gets its quorum (2026-12-23, `fix/retried-chunk-write`)
+
+**Lemma:** I-L5 (clause (D)), and I-CS1. The fault and its two forms are in
+`specs/escalations/2026-12-23-a-retried-chunk-write-is-acked-on-one-copy.md`. Both were
+reproduced first: a retry was acknowledged with one copy of two on three nodes, and with two
+fragments of the four it takes to read the object on six.
+
+*Built, as architect defaults:*
+- **A duplicate counts only if enough nodes hold it now.** `ClusteredChunkStore::held_durably`
+  asks the peers with `HasFragment` and decides with the I-L5 kernel. Without that the chunk is
+  written again. This replaces the default recorded earlier today, "only once this node has seen it
+  reach its quorum": a remembered fact goes stale when a peer drops its copy, and a node that got
+  a fragment from another node needs no rule of its own.
+  *Cost:* one round trip to the peers per duplicate chunk, not measured. A miss sends the chunk again.
+- **A write names every chunk in its shard's log**, those it already had included. A row that exists only
+  gains the reference. Before, a retry left no row, and so did a duplicate of another shard's chunk;
+  the repair reads rows only.
+- **`QuorumLost` is retryable:** S3 503, NFS DELAY with the data kept. Parts of a multipart upload too; a
+  repeated part no longer counts its chunk twice.
+- `ChunkOps::holds_fragment` looks a fragment up. `list_fragments` walked every fragment of the node
+  under its lock, for each `HasFragment` and each repair check.
+
+*A chunk is sealed the same way every time under one system key* (ADR-003 Rev 2: key and nonce follow
+from the content), so fragments of two attempts fit together. Not across a rotation of that key: #562.
+
+*Mutants, all KILLED:* `I-L5-duplicate-unasked`, `I-L5-absent-counts-as-held`,
+`I-L5-duplicate-always-sent`, `I-L5-duplicate-without-a-row`, `I-L5-lost-quorum-is-final`.
+
+*Adversary review of `187780c9`: may not merge.* It found the delete across buckets for real (next section),
+and that no test retried **while the peers are still away**; the retry tests do now. I-L5 stays WIRED
+either way: the chunk writes and the intent run at the same time, so a refused PUT's intent can surface
+without its chunks (#545).
+
+*Correction:* "a write names every chunk" does not hold for a chained pNFS commit, which leaves out the chunks
+of its base. "NFS DELAY with the data kept" does not hold for pNFS, which answers `NFS4ERR_IO` (owed below).
+
+### I-C2: each node frees its own copy (2026-12-23, same branch)
+
+**Lemma:** I-C2 (clause (I)). **Verdict: ENFORCED → WIRED**, so the counter reads 16 / 20 / 9.
+
+*Reproduced on three nodes, both ways round:* two buckets hold the same content, one object is deleted, and the
+other object's chunk is left on one node of three. A chunk's id is the same in all of a tenant's namespaces, but
+each shard counts its own references, the decrement went to the bootstrap shard whatever shard had the
+row, and the delete then told every peer to drop its copy. `main` before this branch was read, not run.
+
+*Built, as architect defaults (this settles D28d and #263's open choice):*
+- **The replicated rows of all shards decide, and each node frees only its own copy.** When a row loses its
+  last reference and no hosted shard has a live one, the chunk is *dying*. After a grace period (300 s,
+  `KISEKI_CHUNK_RECLAIM_GRACE_S`) the node catches up with every shard's leader, looks again and frees it
+  (`ReclaimSweep`, `DyingChunks`). A shard that cannot be reached postpones the pass. A delete no longer sends
+  `DeleteFragment`, and no longer lowers the local count where the log counts references.
+- **A node keeps what it said it has.** Bytes that arrive, and every answer that this node holds the chunk, restart
+  the grace period. A write whose row took over 60 s to get into the log (or half this node's own period, if that is
+  shorter) asks the nodes again. If too few still hold its chunks it sends them again, because its row is in
+  the log and readers can find the object; it answers 503 only if that fails. The writer's clock is the longer of
+  the steady and the wall clock, because the steady one stands still during a suspend. Nodes may have different
+  periods from 120 s up; below that the node warns that all must have the same.
+- **The decrement goes to the shard the delete went to.** One without a row is ignored. This reverses GH #241's
+  parking: every delete meets the read barrier first, and a parked decrement took a later write's reference.
+- **A multipart upload checks at completion that its parts are still held:** parts have no row until then. If one is
+  gone the client must upload it again (400); if too few nodes answer it asks again later (503).
+
+*Second review, of `5cd83861`: may not merge.* It found that a dying chunk did not count as held even after its bytes
+arrived again, so a multipart upload of just-deleted content was refused for at least 300 s; that the 120 s check ran
+before the append and so did not cover it, which could lose a stalled write's only fragments; that peers which did not
+answer were taken for "gone"; and that the sweep took the store's exclusive lock once per chunk under a hold.
+*Third review, of `de125625`:* those four fixed; no way found to lose an acknowledged write if all nodes have the same
+grace period. It refused one thing: a slow write whose chunks were gone was answered 503 while its object was already
+visible. Now its data is sent again. Also fixed: different grace periods, an EC slot this node has no peer for, and
+the missing test that a hold ends the pass early. *Fourth review, of `81fa76c6`: may merge.* Its two small findings are
+fixed, each with a test: a pass that takes longer than the grace period could free a chunk that a write asked for
+meanwhile; and a full device at the second send made NFS drop its buffer (now 503, whatever the error).
+
+*Cost:* space comes back after the grace period, not within one GC tick. The dedup gauge reads high for as long as any
+object uses the content, because a delete no longer lowers the local count it multiplies by. The sweep needs every shard on every node, which holds while all nodes host all shards (D28g stage 1).
+
+*Mutants, all KILLED by unit tests:* `I-C2-sweep-asks-one-shard`, `I-C2-sweep-does-not-catch-up`,
+`I-C2-answer-does-not-renew`, `I-C2-free-without-a-second-look`, `I-C2-slow-write-not-asked`,
+`I-C2-slow-write-not-sent-again`, `I-C2-slow-pass-frees-what-was-asked-for`, `I-C2-second-send-is-final`, `I-C2-sweep-asks-shards-under-a-hold`,
+`I-C2-delete-tells-the-peers`, `I-L5-unreachable-counts-as-held`, `I-L5-silence-is-absence`,
+`I-L5-upload-completes-without-a-part`. By the scenarios: `I-C2` (regenerated) and
+`I-C2-decrement-on-the-first-shard`. *Not tested:* a real suspend, and a pause of a virtual machine that neither clock
+shows; sending several pieces again.
+
+*What keeps I-C2 below ENFORCED (read, not run):*
+- Two nodes that delete the same object at once can both release its chunks.
+- The delete of an inline object lowers the row of a later chunk-path object with the same content (#263).
+- After a shard split a row stays on the source shard.
+- **Slab pools free by the node's own count** (`requires_migration`): the compactor moves one object to a slab, the
+  other nodes' count of the shared chunk reaches zero, and `gc` frees it although a second bucket's object uses
+  it. Older than this branch. Default: such a pool's chunks go through the sweep too.
+- Before cross-tenant dedup can be turned on, the sweep must look at every tenant's row.
+- Leaks, not losses: an overwrite releases nothing, nor does a delete the hydrator applied first; aborted uploads
+  and refused writes leave their chunks; so does a decrement lost to a crash. The orphan scrub never reaches its TTL.
+
+*Owed from the review, with defaults:*
+- On 4 and 5 nodes a write goes to all peers but its row lists three by hash, so the copies that counted can
+  all be outside it. Default: the row lists the nodes that answered.
+- A duplicate's row ignores a relocation of the chunk. Default: placement comes from the overrides first.
+- pNFS answers `NFS4ERR_IO` and FUSE `EIO` for a lost quorum. Default: DELAY, and a retry in the client.
+- The held check asks per piece, one after another. Default: side by side, as completion does.
+- A part number uploaded twice puts the data in the object twice. Next small item.
+- A multipart upload that runs longer than the grace period, with content that was deleted just before it or before a
+  restart, can lose an early part; completion then answers 400. Default: the gateway asks for the parts of its
+  open uploads while they are dying. A completion that stalls for over 60 s and finds a part gone answers 503, but
+  its object is visible (as in #545); the gateway no longer has the bytes. So it is when a slow write's second send
+  fails, or its client disconnects or the gateway stops before that. Default: append, check and send in a task of
+  their own, which a disconnect does not cancel.
+- The second send counts the chunk again on nodes that have it. Only the dedup gauge and slab pools use that count;
+  in a slab pool the chunk may never be freed. After a rotation of the system key it has the fault of #562.
+- A native write retried with the same 16-byte idempotency key while its first intent is pending is told success
+  with an id that never reaches the log. Older. Default: answer with the first write's id.
+- After a restart each tombstoned row ever made costs one store lock in the sweep. Default: prune such rows.
+- Found beside it (triage of the open issues, read, not run): the hydrator skips a delta it cannot decrypt for
+  good (`DeltaCodecError::Undecryptable` → `PermanentSkip`), so a node with a wrong key can miss an acknowledged
+  write (I-CP6, #368). Default: halt and alarm; skip only a shredded tenant's deltas.
+
+**Issues closed (2026-12-23, agreed with the owner):** #107, #109, #110, #115, #124, #129, #132, #133, #138, #177,
+#200, #207, #208, #226, #228, #229, #239, #266, #273, #335, #364, #370, #371. #339 and #363 stay open: no
+scenario for NFS over TLS and no reload of the revocation list, and no single test from the CLI shred to a refused read.
+
+**Open points filed (2026-12-23, asked for by the owner):** #540 to #563, one per escalation without an
+issue and one per owed list. #544 to #547 are not marked low priority: conditional writes across nodes,
+late intents, multipart ownership (D35) and clock quality (I-T6).
+
 ### Raft transport: a reply that never comes (2026-12-23)
 
 Not a lemma: progress (P). Found while looking for the cause of the shard that

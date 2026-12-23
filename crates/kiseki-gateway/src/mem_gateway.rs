@@ -13,6 +13,8 @@
 #![allow(clippy::unused_async)]
 #![allow(clippy::similar_names)]
 
+use kiseki_chunk::dying::Stopwatch;
+use kiseki_chunk::Held;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use std::sync::Arc;
@@ -60,7 +62,17 @@ impl PutPhaseChildren {
 struct ChunkLanded {
     id: kiseki_common::ids::ChunkId,
     ciphertext_len: u64,
-    was_new: bool,
+    /// In the chunk store, so that the shard keeps a row for it. An inline
+    /// piece travels in the delta.
+    in_chunk_store: bool,
+}
+
+/// `data` as it is cut into chunks. No data is one empty piece.
+fn pieces_of(data: &[u8]) -> impl Iterator<Item = &[u8]> + Send {
+    let empty = data.is_empty().then_some(data);
+    empty
+        .into_iter()
+        .chain(data.chunks(MAX_PLAINTEXT_PER_CHUNK))
 }
 
 /// Maximum plaintext bytes per chunk on the write path.
@@ -174,7 +186,11 @@ fn device_class_from_label(label: &str) -> Option<kiseki_chunk::pool::DeviceClas
     }
 }
 
-fn map_chunk_write_error<E: std::fmt::Display>(e: E) -> GatewayError {
+fn map_chunk_write_error(e: &kiseki_chunk::ChunkError) -> GatewayError {
+    // Too few nodes answered: the same write can succeed later.
+    if matches!(e, kiseki_chunk::ChunkError::QuorumLost { .. }) {
+        return GatewayError::ServiceUnavailable(e.to_string());
+    }
     let rendered = e.to_string();
     let lower = rendered.to_ascii_lowercase();
     if lower.contains("device full")
@@ -530,6 +546,9 @@ pub struct InMemoryGateway {
     /// target. Production runtimes set this from the per-cluster-
     /// size durability defaults table.
     target_copies: usize,
+    /// A write that took longer than this asks the nodes again whether they
+    /// have its chunks (I-C2).
+    ask_again_after: std::time::Duration,
     /// Optional read-path retry metrics (ADR-040 §D7 + §D10 — F-4
     /// closure). When `Some`, the read path increments
     /// `read_retry_total` on every retry-loop hit and
@@ -895,6 +914,7 @@ impl InMemoryGateway {
             put_phase_children: std::sync::RwLock::new(None),
             cluster_placement: Vec::new(),
             target_copies: 0,
+            ask_again_after: kiseki_chunk::dying::ASK_AGAIN_AFTER,
             retry_metrics: None,
             fsync_hooks: std::sync::RwLock::new(Vec::new()),
             decrypt_cache: parking_lot::Mutex::new(DecryptCache::new(read_decrypt_cache_ttl())),
@@ -1409,22 +1429,11 @@ impl InMemoryGateway {
 
         let size = data.len() as u64;
 
-        // Capture `was_new` from the chunk store so the eventual
-        // `complete_multipart_internal` can include this part's chunk
-        // in the Create-delta's `new_chunks` list (Raft state machine
-        // seeds `cluster_chunk_state` from that). On a dedup hit
-        // (`was_new = false`), the chunk is already tracked from a
-        // previous write — don't double-seed.
-        let was_new = self
-            .chunks
+        // Counts its own reference when the chunk is there already.
+        self.chunks
             .write_chunk(env, "default")
             .await
-            .map_err(|e| GatewayError::Upstream(e.to_string()))?;
-        if !was_new {
-            // Mirror the regular write path: dedup hits bump the
-            // chunk's local refcount so cleanup-on-delete is correct.
-            let _ = self.chunks.increment_refcount(&chunk_id).await;
-        }
+            .map_err(|e| map_chunk_write_error(&e))?;
 
         self.compositions
             .upload_part(
@@ -1432,7 +1441,6 @@ impl InMemoryGateway {
                 part_number,
                 kiseki_common::ids::ChunkRef::new(chunk_id, wrapped),
                 size,
-                was_new,
             )
             .map_err(|e| GatewayError::Upstream(e.to_string()))?;
 
@@ -1451,8 +1459,7 @@ impl InMemoryGateway {
     /// local-only `bind_name` call), and a GET-by-key on a follower
     /// would silently 404.
     ///
-    /// The Create-delta also carries `new_chunks` (built from each
-    /// part's tracked `was_new` bit) so `cluster_chunk_state` is
+    /// The Create-delta also carries `new_chunks` (every part's chunk) so `cluster_chunk_state` is
     /// seeded for the multipart's chunks. Cross-node fabric reads
     /// rely on that state — without it, a GET routed to a follower
     /// would `ChunkLost` because no peer knows where the fragment
@@ -1483,6 +1490,11 @@ impl InMemoryGateway {
             _ => None,
         };
 
+        let relied_since = Stopwatch::start();
+        let parts = self.compositions.multipart_parts(upload_id);
+        let part_chunks: Vec<_> = parts.iter().map(|p| p.chunk_id).collect();
+        self.parts_still_held(&part_chunks).await?;
+
         // Phase 1: lock store, finalize, gather everything we need
         // for the Raft emit + name bind, drop the lock before any
         // await on Raft consensus (ADR-032).
@@ -1500,7 +1512,6 @@ impl InMemoryGateway {
                     name_error(&e)
                 })?;
             // Pull part-level metadata while we still hold the lock.
-            // Need `was_new` to build the new_chunks list below, plus
             // `size` (the part's plaintext length — == ciphertext length,
             // since the AEAD stores the tag separately) to record each
             // chunk's `original_len`. Without it the EC scrub/repair path
@@ -1510,7 +1521,6 @@ impl InMemoryGateway {
             let new_chunks_sized: Vec<(kiseki_common::ids::ChunkId, u64)> = comps
                 .multipart_parts(upload_id)
                 .into_iter()
-                .filter(|p| p.was_new)
                 .map(|p| (p.chunk_id, p.size))
                 .collect();
             let comp = comps.get_written(comp_id).map_err(|e| {
@@ -1654,6 +1664,12 @@ impl InMemoryGateway {
                 shard_id = %shard_id.0,
                 "complete_multipart: decoupled fast-ack (intent durable)",
             );
+            // The parts' bytes are with the client.
+            if self.may_be_gone(relied_since, &part_chunks).await {
+                return Err(GatewayError::ServiceUnavailable(
+                    "the completion took too long and a part may be gone".into(),
+                ));
+            }
         }
         held_row.accept();
         // #374 item 1: the upload id is retired once the completion has
@@ -1938,6 +1954,16 @@ impl InMemoryGateway {
     #[must_use]
     pub fn with_target_copies(mut self, target_copies: usize) -> Self {
         self.target_copies = target_copies;
+        self
+    }
+
+    /// How long this node's chunk store keeps a chunk after it said that it has
+    /// it. The other nodes may differ, so a longer period does not make a write
+    /// wait longer than [`ASK_AGAIN_AFTER`](kiseki_chunk::dying::ASK_AGAIN_AFTER)
+    /// before it asks again.
+    #[must_use]
+    pub fn with_reclaim_grace(mut self, grace: std::time::Duration) -> Self {
+        self.ask_again_after = (grace / 2).min(kiseki_chunk::dying::ASK_AGAIN_AFTER);
         self
     }
 
@@ -2600,6 +2626,84 @@ impl InMemoryGateway {
         Ok(comp)
     }
 
+    /// Whether enough nodes hold every one of `chunks`: `No` if one is gone.
+    async fn all_held(&self, chunks: &[kiseki_common::ids::ChunkId]) -> Held {
+        use futures::StreamExt as _;
+        let mut answers = futures::stream::iter(chunks.to_vec())
+            .map(|id| async move { self.chunks.is_held(&id).await })
+            .buffer_unordered(16);
+        let mut all = Held::Yes;
+        while let Some(held) = answers.next().await {
+            match held {
+                Held::Yes => {}
+                Held::No => return Held::No,
+                Held::Unknown => all = Held::Unknown,
+            }
+        }
+        all
+    }
+
+    /// I-C2: a node keeps a chunk it received, or said it has, for a grace
+    /// period, and the row of a write keeps it once it is in the log. Whether
+    /// that took so long that `chunks` may be gone from too many nodes.
+    async fn may_be_gone(&self, since: Stopwatch, chunks: &[kiseki_common::ids::ChunkId]) -> bool {
+        since.elapsed() > self.ask_again_after && self.all_held(chunks).await != Held::Yes
+    }
+
+    /// Before a write is acknowledged: if its chunks may be gone, send them
+    /// again. Its row is in the log, so readers can find the object already,
+    /// and nothing frees what is stored from here on.
+    async fn keep_whole(
+        &self,
+        since: Stopwatch,
+        landed: &[ChunkLanded],
+        data: &[u8],
+        keys: &ChunkKeys,
+        master_key: &SystemMasterKey,
+        pool: &str,
+    ) -> Result<(), GatewayError> {
+        let stored = landed.iter().filter(|l| l.in_chunk_store);
+        let named: Vec<_> = stored.map(|l| l.id).collect();
+        if !self.may_be_gone(since, &named).await {
+            return Ok(());
+        }
+        tracing::warn!(
+            chunks = named.len(),
+            "gateway write: slow; sending its chunks again"
+        );
+        for (piece, _) in pieces_of(data)
+            .zip(landed)
+            .filter(|(_, l)| l.in_chunk_store)
+        {
+            let (id, secret, _) = self.chunk_identity(keys, piece)?;
+            let sealed =
+                kiseki_crypto::object_key::seal_object(&self.aead, master_key, &id, &secret, piece)
+                    .map_err(|e| GatewayError::Upstream(e.to_string()))?;
+            // Whatever the reason, whoever still has the data must keep it.
+            let sent = self.chunks.write_chunk(sealed, pool).await;
+            sent.map_err(|e| GatewayError::ServiceUnavailable(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// I-L5, I-C2: a part's chunks have no row until the upload completes. If
+    /// other objects with the same content were deleted meanwhile, they may be
+    /// gone.
+    async fn parts_still_held(
+        &self,
+        chunks: &[kiseki_common::ids::ChunkId],
+    ) -> Result<(), GatewayError> {
+        match self.all_held(chunks).await {
+            Held::Yes => Ok(()),
+            Held::No => Err(GatewayError::InvalidArgument(
+                "a part of this upload is no longer stored; upload it again".into(),
+            )),
+            Held::Unknown => Err(GatewayError::ServiceUnavailable(
+                "too few nodes answer for the parts of this upload".into(),
+            )),
+        }
+    }
+
     /// The shard a write of `hashed_key` goes to, the same way as the Create
     /// path (ADR-033 multi-shard routing); `home` if no map says otherwise.
     fn write_shard(
@@ -2672,6 +2776,7 @@ impl InMemoryGateway {
         // re-tryable from the same client. Multi-node clusters depend
         // on this — without the delta, followers retain stale
         // compositions until the next operator-driven full re-sync.
+        let mut counted_on = None;
         if let Some(ref log) = log {
             let hashed_key = kiseki_composition::composition_hash_key(namespace_id, composition_id);
             let routed_shard = self.write_shard(tenant_id, namespace_id, shard_id, &hashed_key);
@@ -2701,6 +2806,7 @@ impl InMemoryGateway {
                 append_error("delete delta emit", &e)
             })?;
             tracing::debug!("gateway delete: delete delta committed");
+            counted_on = Some((Arc::clone(log), routed_shard));
         }
 
         // Local delete only after the cluster has the tombstone.
@@ -2724,29 +2830,21 @@ impl InMemoryGateway {
             }
         }; // guard drops here — chunk-refcount Raft work runs off-lock
 
-        // Decrement chunk refcounts only when actually removed (not
-        // a versioned delete marker). I-C2: GC when refcount reaches 0.
-        // Two refcount tracks:
-        //   - Local `ChunkStore` refcount drives this node's GC sweep.
-        //   - `cluster_chunk_state` refcount drives cluster-wide GC
-        //     (DeleteFragment fan-out lands in the next step).
+        // I-C2: only when the object was removed (not hidden by a delete
+        // marker) are its references given up, on the shard that counted
+        // them. What no shard references any more, each node frees by itself
+        // (`kiseki_chunk_cluster::reclaim`): neither this shard's count nor
+        // this node's says that a chunk is unused. A log that counts no
+        // references leaves it to the chunk store's own count.
         if let kiseki_composition::DeleteResult::Removed(ref released) = delete_result {
             for chunk_id in released {
-                let _ = self.chunks.decrement_refcount(chunk_id).await;
-                if let Some(ref log) = log {
-                    // Phase 16c: read the tombstone signal from the
-                    // Raft state machine. `true` means
-                    // `cluster_chunk_state[(tenant, chunk_id)]`
-                    // transitioned refcount → 0; the leader fans
-                    // `DeleteFragment` out to the placement list so
-                    // every peer's local store can reclaim. `false`
-                    // means another composition still references the
-                    // chunk — leave it alone.
-                    let tombstoned = self
-                        .decrement_cluster_refcount(log.as_ref(), shard_id, tenant_id, *chunk_id)
-                        .await;
-                    if tombstoned {
-                        let _ = self.chunks.delete_distributed(chunk_id, tenant_id).await;
+                match counted_on {
+                    Some((ref log, shard)) if log.counts_chunk_references() => {
+                        self.decrement_cluster_refcount(log.as_ref(), shard, tenant_id, *chunk_id)
+                            .await;
+                    }
+                    _ => {
+                        let _ = self.chunks.decrement_refcount(chunk_id).await;
                     }
                 }
             }
@@ -4011,8 +4109,8 @@ impl InMemoryGateway {
         // The conditional check is now folded into the create
         // critical section below. Cost: a write whose conditional
         // FAILS pays the encrypt + write_chunk before the failure
-        // surfaces — those chunks orphan with refcount=0 and GC
-        // collects them. Conditional failures are the minority path,
+        // surfaces, and nothing collects those chunks: no row names
+        // them. Conditional failures are the minority path,
         // so this is a fair trade for atomicity + one fewer lock.)
         let bytes_written = req.data.len() as u64;
         self.requests_total.fetch_add(1, Ordering::Relaxed);
@@ -4032,14 +4130,11 @@ impl InMemoryGateway {
         // get a single-chunk composition, identical to the pre-fix
         // shape. The 0-byte case yields a 1-chunk composition with an
         // empty-payload chunk (POSIX `touch` / NFSv4 OPEN-CREATE).
-        let raw_pieces: Vec<&[u8]> = if req.data.is_empty() {
-            vec![&req.data[..]]
-        } else {
-            req.data.chunks(MAX_PLAINTEXT_PER_CHUNK).collect()
-        };
+        let raw_pieces: Vec<&[u8]> = pieces_of(&req.data).collect();
         let pieces_len = raw_pieces.len();
 
         let mut landed: Vec<ChunkLanded> = Vec::with_capacity(pieces_len);
+        let relied_since = Stopwatch::start();
         // ADR-047 §"Problem" / §11: EC fan and Raft intent fan are
         // *orthogonal* — data durability vs metadata ordering — and
         // should run in parallel on the ack path. The previous
@@ -4132,8 +4227,9 @@ impl InMemoryGateway {
             if let Ok(Some(_)) = self.chunks.try_increment_if_exists(&chunk_id).await {
                 landed.push(ChunkLanded {
                     id: chunk_id,
-                    ciphertext_len: 0,
-                    was_new: false,
+                    // The tag is stored apart: as long as the plaintext.
+                    ciphertext_len: piece_len,
+                    in_chunk_store: true,
                 });
                 staged_envelopes.push(None);
                 continue;
@@ -4167,7 +4263,7 @@ impl InMemoryGateway {
             // decided in `will_inline` ABOVE the dedup preflight (so
             // inline-bound pieces skip the global-mutex probe that
             // can only miss for them).
-            let mut chunk_was_new = false;
+            let mut in_chunk_store = false;
             // (`chunk_write_started` removed — `chunk_write` phase is
             // now timed at the parallel-fan call site below for
             // async-ack, and at the sync-fan call site for POSIX.)
@@ -4270,16 +4366,7 @@ impl InMemoryGateway {
                 // alongside the intent fan (async-ack branch) or
                 // before the sync emit (POSIX branch).
                 //
-                // `chunk_was_new = true` is the dedup-pre-check
-                // result. The PersistentChunkStore's internal
-                // race-check (concurrent same-content insert) may
-                // flip `is_new` to false at write time, but for
-                // unique-content workloads the pre-check is
-                // authoritative. Race-case false-positive
-                // `new_chunks` entries land idempotently on the
-                // state-machine apply (cluster_chunk_state re-seed
-                // is a no-op when the row already exists).
-                chunk_was_new = true;
+                in_chunk_store = true;
                 staged_envelopes.push(Some(env));
             }
             // observe_put_phase("chunk_write") moved out of the loop
@@ -4288,7 +4375,7 @@ impl InMemoryGateway {
             landed.push(ChunkLanded {
                 id: chunk_id,
                 ciphertext_len,
-                was_new: chunk_was_new,
+                in_chunk_store,
             });
         }
         let new_chunk_ids: Vec<kiseki_common::ids::ChunkId> = landed.iter().map(|l| l.id).collect();
@@ -4539,14 +4626,15 @@ impl InMemoryGateway {
                 emit_params.0
             };
 
-            // Phase 16b D-4: if this write created a new chunk, carry
-            // it in the `new_chunks` list so the per-shard Raft state
-            // machine seeds a `cluster_chunk_state[(tenant, chunk_id)]`
-            // row atomically with the delta. Dedup-hit writes use the
-            // plain `AppendDelta` path.
+            // Phase 16b D-4: the delta names every chunk it refers to, so
+            // that this shard has a `cluster_chunk_state[(tenant, chunk_id)]`
+            // row for each and can repair it. A chunk this node already had
+            // is named too: its row may be another shard's, or missing
+            // because the write that stored it failed. A row that exists
+            // stays as it is and only gains the reference.
             let new_chunks: Vec<kiseki_log::raft_store::NewChunkMeta> = landed
                 .iter()
-                .filter(|l| l.was_new)
+                .filter(|l| l.in_chunk_store)
                 .map(|l| {
                     // Phase 16c step 2: when target_copies is set, pick
                     // exactly that many nodes via rendezvous hashing. When
@@ -4748,7 +4836,7 @@ impl InMemoryGateway {
                                 error = %e,
                                 "gateway write: chunks.write_chunk failed in parallel fan",
                             );
-                            map_chunk_write_error(e)
+                            map_chunk_write_error(&e)
                         })?;
                     }
                     Ok::<std::time::Duration, GatewayError>(inner_started.elapsed())
@@ -4797,6 +4885,15 @@ impl InMemoryGateway {
                             shard_id = %shard_id.0,
                             "gateway write: decoupled fast-ack (parallel fans complete)",
                         );
+                        self.keep_whole(
+                            relied_since,
+                            &landed,
+                            &req.data,
+                            &chunk_keys,
+                            &master_key,
+                            &pool,
+                        )
+                        .await?;
                         held_row.accept();
                         return Ok(WriteResponse {
                             composition_id: comp_id,
@@ -4832,7 +4929,7 @@ impl InMemoryGateway {
             for env in staged_envelopes.drain(..).flatten() {
                 self.chunks.write_chunk(env, &pool).await.map_err(|e| {
                     tracing::warn!(error = %e, "gateway write: sync chunk_write failed");
-                    map_chunk_write_error(e)
+                    map_chunk_write_error(&e)
                 })?;
             }
             self.observe_put_phase("chunk_write", chunk_write_started_sync.elapsed());
@@ -4872,6 +4969,15 @@ impl InMemoryGateway {
                         seq = ?seq,
                         "gateway write: emit_chunk_and_delta committed",
                     );
+                    self.keep_whole(
+                        relied_since,
+                        &landed,
+                        &req.data,
+                        &chunk_keys,
+                        &master_key,
+                        &pool,
+                    )
+                    .await?;
                     held_row.accept();
                 }
                 Err(kiseki_log::error::LogError::KeyOutOfRange(sid)) => {
@@ -4951,7 +5057,7 @@ impl InMemoryGateway {
                     error = %e,
                     "gateway write: single-node chunk_write failed",
                 );
-                map_chunk_write_error(e)
+                map_chunk_write_error(&e)
             })?;
         }
         if single_node_had_writes {

@@ -264,12 +264,24 @@ pub trait ChunkOps {
         ))
     }
 
+    /// Free everything this node has of a chunk, whatever its refcount,
+    /// unless a retention hold is on it (I-C2b).
+    fn reclaim(&mut self, chunk_id: &ChunkId) -> Result<bool, ChunkError> {
+        self.delete_chunk_force(chunk_id)
+    }
+
     /// Phase 16c step 6: list every `fragment_index` currently held
     /// for `chunk_id`. Used by the under-replication scrub's
     /// `HasFragment`-style probe and by EC-mode reads to determine
     /// which fragments this node already has locally.
     fn list_fragments(&self, _chunk_id: &ChunkId) -> Vec<u32> {
         Vec::new()
+    }
+
+    /// Whether this node holds one fragment. The stores look it up, where
+    /// `list_fragments` walks all they have.
+    fn holds_fragment(&self, chunk_id: &ChunkId, fragment_index: u32) -> bool {
+        self.list_fragments(chunk_id).contains(&fragment_index)
     }
 
     /// Whether this node holds the chunk's whole envelope as data: a live
@@ -793,6 +805,18 @@ impl ChunkOps for ChunkStore {
             .is_some())
     }
 
+    fn reclaim(&mut self, chunk_id: &ChunkId) -> Result<bool, ChunkError> {
+        let chunk = self
+            .chunks
+            .lock()
+            .get(chunk_id)
+            .map(|e| !e.retention_holds.is_empty());
+        if chunk == Some(true) {
+            return Err(ChunkError::RetentionHoldActive(*chunk_id));
+        }
+        self.delete_chunk_force(chunk_id)
+    }
+
     fn delete_chunk_force(&mut self, chunk_id: &ChunkId) -> Result<bool, ChunkError> {
         let chunk_removed = self.chunks.lock().remove(chunk_id).is_some();
         let mut fragments = self.fragments.lock();
@@ -816,6 +840,11 @@ impl ChunkOps for ChunkStore {
             .filter(|(cid, _)| *cid == target)
             .map(|(_, idx)| *idx)
             .collect()
+    }
+
+    fn holds_fragment(&self, chunk_id: &ChunkId, fragment_index: u32) -> bool {
+        let key = (*chunk_id, fragment_index);
+        self.fragments.lock().contains_key(&key)
     }
 
     fn snapshot_pools(&self) -> Vec<AffinityPool> {

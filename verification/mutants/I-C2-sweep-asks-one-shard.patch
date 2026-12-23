@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-chunk-cluster/src/reclaim.rs b/crates/kiseki-chunk-cluster/src/reclaim.rs
+--- a/crates/kiseki-chunk-cluster/src/reclaim.rs
++++ b/crates/kiseki-chunk-cluster/src/reclaim.rs
+@@ -114,7 +114,7 @@
+         tenants: &HashSet<OrgId>,
+         chunk_id: ChunkId,
+     ) -> Result<bool, LogError> {
+-        for shard in shards {
++        for shard in shards.iter().take(1) {
+             for tenant in tenants {
+                 let row = self.log.cluster_chunk_state_get(*shard, *tenant, chunk_id);
+                 if row.await?.is_some_and(|row| !row.tombstoned) {

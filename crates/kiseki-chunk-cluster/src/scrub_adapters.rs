@@ -336,10 +336,8 @@ pub(crate) async fn holds_fragment(
     chunk_id: &ChunkId,
     index: u32,
 ) -> bool {
-    if store.list_fragments(chunk_id).await.contains(&index) {
-        return true;
-    }
-    index == 0 && store.holds_chunk_bytes(chunk_id).await
+    store.holds_fragment(chunk_id, index).await
+        || (index == 0 && store.holds_chunk_bytes(chunk_id).await)
 }
 
 #[cfg(test)]

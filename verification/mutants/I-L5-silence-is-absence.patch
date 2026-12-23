@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-chunk-cluster/src/lib.rs b/crates/kiseki-chunk-cluster/src/lib.rs
+--- a/crates/kiseki-chunk-cluster/src/lib.rs
++++ b/crates/kiseki-chunk-cluster/src/lib.rs
+@@ -339,7 +339,7 @@
+             }
+             match asked.next().await {
+                 Some(Ok(Ok(has))) => held += usize::from(has),
+-                Some(_) => silent += 1,
++                Some(_) => {}
+                 None => return Held::Unknown,
+             }
+         }

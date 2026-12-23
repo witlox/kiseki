@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2681,7 +2681,7 @@
+                     .map_err(|e| GatewayError::Upstream(e.to_string()))?;
+             // Whatever the reason, whoever still has the data must keep it.
+             let sent = self.chunks.write_chunk(sealed, pool).await;
+-            sent.map_err(|e| GatewayError::ServiceUnavailable(e.to_string()))?;
++            sent.map_err(|e| map_chunk_write_error(&e))?;
+         }
+         Ok(())
+     }

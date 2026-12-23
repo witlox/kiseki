@@ -1007,6 +1007,13 @@ impl OpenRaftLogStore {
             .cloned()
     }
 
+    /// See [`crate::traits::LogOps::take_tombstoned_chunks`].
+    pub async fn take_tombstoned_chunks(
+        &self,
+    ) -> Vec<(kiseki_common::ids::OrgId, kiseki_common::ids::ChunkId)> {
+        std::mem::take(&mut self.state.lock().await.newly_tombstoned)
+    }
+
     /// Phase 16c step 3: iterate every `cluster_chunk_state` row.
     pub async fn cluster_chunk_state_iter(
         &self,

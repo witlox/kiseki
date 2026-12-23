@@ -239,7 +239,9 @@ gRPC API (`SetTuningParams` / `GetTuningParams`; CLI:
 > are not Raft-replicated (`committed_at_log_index` is always 0, "Raft
 > replication lands in W5") and no audit event is emitted. The live
 > cadences are fixed or env-driven instead: chunk GC every
-> `KISEKI_CHUNK_GC_INTERVAL_S` (default 60 s) and the cross-node scrub
+> `KISEKI_CHUNK_GC_INTERVAL_S` (default 60 s), which frees a chunk
+> `KISEKI_CHUNK_RECLAIM_GRACE_S` (default 300 s)
+> after its last reference is gone or a write last asked for it, and the cross-node scrub
 > every 600 s. The table below is the ADR-025 specification —
 > **specified, not built**.
 
