@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -963,7 +963,7 @@
+         }
+         let (name, tenant) = BOOTSTRAP_NAMESPACE;
+         let bootstrap = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, name.as_bytes());
+-        (id == bootstrap).then_some(tenant)
++        (id == bootstrap && false).then_some(tenant) // MUTANT
+     }
+ 
+     /// Get a single namespace's shard map. `None` if the namespace

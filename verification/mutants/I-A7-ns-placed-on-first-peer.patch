@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/first_touch.rs b/crates/kiseki-server/src/first_touch.rs
+--- a/crates/kiseki-server/src/first_touch.rs
++++ b/crates/kiseki-server/src/first_touch.rs
+@@ -95,7 +95,7 @@
+     if fit.is_empty() {
+         fit = nodes.to_vec();
+     }
+-    fit.sort_by_key(|n| *n != leader);
++    let _ = leader; // MUTANT
+     fit
+ }
+ 

@@ -32,7 +32,12 @@ use crate::retention::DurableHold;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControlAuditAction {
     /// `SetRetentionHold` (a policy change).
-    SetRetentionHold(DurableHold),
+    SetRetentionHold {
+        /// The hold.
+        hold: DurableHold,
+        /// The tenant whose data it is on ([`crate::retention::RetentionHoldRegistry::hold_tenant`]).
+        tenant: Option<OrgId>,
+    },
     /// `ReleaseRetentionHold` (a policy change).
     ReleaseRetentionHold {
         /// The released hold.
@@ -40,6 +45,8 @@ pub enum ControlAuditAction {
         /// Its scope, as this node knew it before the release; `None` if
         /// unknown (no such hold here, or a lagging follower).
         scope: Option<crate::retention::DurableHoldScope>,
+        /// As for `SetRetentionHold`.
+        tenant: Option<OrgId>,
     },
     /// `CreateNamespace` (a topology change; owner decision R1 rev 4).
     CreateNamespace {

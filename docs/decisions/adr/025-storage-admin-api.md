@@ -373,9 +373,9 @@ reach the server's control-plane Raft group. The surface is 27 RPCs.
 > - Under TLS the caller's one fabric id must bind to exactly one current
 >   control-plane voter other than the leader itself (D32a binding).
 > - A `RecordSplit` must name the caller as the new shard's leader.
-> - Still owed: the leader's relay record, "node N committed C, claiming
->   admin A", committed before proposing.
->   A split's payload is checked in control-plane **apply**, the same way
+> - The leader's relay record, committed before proposing (built
+>   2026-12-23, below).
+> - A split's payload is checked in control-plane **apply**, the same way
 >   on every replica, for forwarded and local proposals alike (architect
 >   verdict, 2026-12-21):
 >   - the source must have exactly one owner, and the command must name it;
@@ -387,6 +387,12 @@ reach the server's control-plane Raft group. The surface is 27 RPCs.
 >   A refused or duplicate split fires no apply hook. Still open: a bound
 >   voter can split a shard it does not lead, because the map's
 >   `leader_node` is best-effort and not checked.
+>
+> **Built 2026-12-23 (D41 step 4).** The leader commits a record of the
+> forwarded command to the audit log before it proposes it, naming the
+> forwarding node's certificate. If it cannot, it proposes nothing. The
+> record does not repeat which admin the node claims to act for: a
+> compromised node could claim any. The node's own record names the admin.
 
 ### Amendment (2026-12-20): internal `ForwardAuditEvent`
 

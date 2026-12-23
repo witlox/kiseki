@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -595,7 +595,7 @@
+                     .retention_holds
+                     .entry(hold_id.clone())
+                     .or_insert_with(|| record.clone());
+-                if held.same_hold(record) {
++                if held.same_hold(record) || true { // MUTANT
+                     ControlResponse::Applied
+                 } else {
+                     ControlResponse::HoldExists {

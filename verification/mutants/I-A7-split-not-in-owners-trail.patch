@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
+--- a/crates/kiseki-server/src/storage_admin.rs
++++ b/crates/kiseki-server/src/storage_admin.rs
+@@ -1561,7 +1561,7 @@
+             // the audit log cannot record is not attempted.
+             self.audited(
+                 &admin,
+-                Some(tenant),
++                None, // MUTANT: in the system trail
+                 // The new shard is named up front: a failure after
+                 // `RecordSplit` commits is recorded as refused, and the trail
+                 // must still identify the shard that now exists in topology.

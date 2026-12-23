@@ -4,6 +4,7 @@
 //! its tenant's audit trail first (I-A7, route (a), R1 rev 4). What cannot be
 //! recorded is not created.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -81,6 +82,23 @@ fn first_touch_command(namespace: NamespaceId, tenant: OrgId, nodes: &[NodeId]) 
     }
 }
 
+/// The nodes a first touch may use, the shard's first leader in front. Only
+/// that node starts the shard's group, so it is one known to be up: the
+/// control-plane leader. A draining node takes no new shard (I-N1), unless
+/// every node drains.
+fn placement(nodes: &[NodeId], leader: NodeId, draining: &BTreeSet<NodeId>) -> Vec<NodeId> {
+    let mut fit: Vec<NodeId> = nodes
+        .iter()
+        .copied()
+        .filter(|n| !draining.contains(n))
+        .collect();
+    if fit.is_empty() {
+        fit = nodes.to_vec();
+    }
+    fit.sort_by_key(|n| *n != leader);
+    fit
+}
+
 /// Record and submit `cmd`. A namespace that somebody else created first is
 /// there, which is all a first touch wants, but this record does not claim it.
 async fn create_recorded(
@@ -149,17 +167,20 @@ impl NamespaceProvisioner for ControlPlaneNamespaces {
         namespace_id: NamespaceId,
         tenant_id: OrgId,
     ) -> Result<(), GatewayError> {
-        let cmd = first_touch_command(namespace_id, tenant_id, &self.active_nodes);
+        let nodes = self.active_nodes.clone();
         let action = creation(namespace_id, tenant_id, 1);
         let (control, registry) = (Arc::clone(&self.control), Arc::clone(&self.registry));
         let (audit, shards) = (Arc::clone(&self.audit), Arc::clone(&self.raft_store));
         // A client that leaves takes its place in the gateway's queue along.
         let mut task = AbortOnDrop(self.raft_runtime.spawn(async move {
-            if control.raft().current_leader().await.is_none() {
+            let Some(leader) = control.raft().current_leader().await else {
                 return Err(Status::unavailable(
                     "no control-plane leader; not attempted",
                 ));
-            }
+            };
+            let draining = control.state().draining_nodes().await;
+            let nodes = placement(&nodes, NodeId(leader), &draining);
+            let cmd = first_touch_command(namespace_id, tenant_id, &nodes);
             create_recorded(registry, audit, action, cmd).await?;
             wait_until_writable(&control, &shards, &namespace_id.0.to_string(), tenant_id).await
         }));
@@ -208,6 +229,7 @@ mod tests {
     use crate::control_audit::ControlAuditLog;
     use kiseki_audit::store::{AuditLog, AuditOps, AuditQuery};
     use kiseki_common::ids::SequenceNumber;
+    use kiseki_control::retention::{DurableHoldScope, RetentionHoldRegistry};
 
     const TENANT: OrgId = OrgId(uuid::Uuid::from_u128(7));
     const NS: NamespaceId = NamespaceId(uuid::Uuid::from_u128(9));
@@ -283,26 +305,53 @@ mod tests {
         Arc::new(store)
     }
 
+    /// A new bucket's shard starts on a node that is up and stays.
+    #[test]
+    fn a_first_touch_is_placed_on_the_leader_and_off_draining_nodes() {
+        let n = |ids: &[u64]| ids.iter().map(|i| NodeId(*i)).collect::<Vec<_>>();
+        let place = |leader, draining: &[u64]| {
+            placement(
+                &n(&[1, 2, 3]),
+                NodeId(leader),
+                &n(draining).into_iter().collect(),
+            )
+        };
+        assert_eq!(place(2, &[]), n(&[2, 1, 3]));
+        assert_eq!(place(3, &[1]), n(&[3, 2]));
+        assert_eq!(place(1, &[1]), n(&[2, 3]));
+        assert_eq!(place(3, &[1, 2, 3]), n(&[3, 1, 2]));
+    }
+
     /// Two gateways touch one bucket. Both succeed, the shard map keeps the
     /// first one's shard, and only that one's record says it was applied.
     #[tokio::test]
     async fn the_loser_of_a_race_does_not_record_a_creation() {
+        let dns = &uuid::Uuid::NAMESPACE_DNS;
+        let ns = NamespaceId(uuid::Uuid::new_v5(dns, b"trials"));
         let control = control().await;
         let registry = Arc::new(ControlRaftRegistry::new(Arc::clone(&control), 1));
         let audit = Arc::new(AuditLog::new());
         let touch = |a: Arc<dyn ControlAuditRecorder>| {
-            let cmd = first_touch_command(NS, TENANT, &[NodeId(1)]);
-            create_recorded(Arc::clone(&registry), a, creation(NS, TENANT, 1), cmd)
+            let cmd = first_touch_command(ns, TENANT, &[NodeId(1)]);
+            create_recorded(Arc::clone(&registry), a, creation(ns, TENANT, 1), cmd)
         };
         let refused = touch(recorder(Arc::new(kiseki_audit::testing::RefusingAudit))).await;
         assert_eq!(refused.unwrap_err().code(), tonic::Code::Unavailable);
-        let id = NS.0.to_string();
+        let id = ns.0.to_string();
         assert!(control.state().namespace(&id).await.is_none(), "unrecorded");
 
         touch(recorder(Arc::clone(&audit) as _)).await.unwrap();
         let first = control.state().namespace(&id).await.unwrap().shards;
         touch(recorder(Arc::clone(&audit) as _)).await.unwrap();
         assert_eq!(control.state().namespace(&id).await.unwrap().shards, first);
+        // A hold on it is its owner's; one on an unknown name is nobody's.
+        let on = |named: &str| DurableHoldScope::Namespace(named.to_owned());
+        assert_eq!(registry.hold_tenant(&on(&id)).await, Some(TENANT));
+        assert_eq!(registry.hold_tenant(&on("nowhere")).await, None);
+        // S3 names it by its bucket. The bootstrap namespace is in no map.
+        assert_eq!(registry.hold_tenant(&on("trials")).await, Some(TENANT));
+        let root = Some(OrgId(uuid::Uuid::from_u128(1)));
+        assert_eq!(registry.hold_tenant(&on("default")).await, root);
         let seen = trail(&audit);
         assert_eq!(seen.len(), 4, "{seen:?}");
         assert!(seen[1].ends_with(": applied"), "{seen:?}");

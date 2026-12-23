@@ -3445,22 +3445,41 @@ async fn then_both_forwarded_acked(w: &mut KisekiWorld) {
 /// outcome after, through the replicated audit log, so every replica holds
 /// all four records, in order, as policy changes by an authenticated admin.
 #[then(
-    regex = r#"^every node's audit log records retention hold "([^"]+)" placed and released as policy changes$"#
+    regex = r#"^every node's audit log records retention hold "([^"]+)" placed and released as policy changes in the owning tenant's trail$"#
 )]
 async fn then_hold_recorded_everywhere(w: &mut KisekiWorld, hold_id: String) {
     let expected = [
         format!("SetRetentionHold {hold_id} on namespace default (ttl 0s"),
         format!("ReleaseRetentionHold {hold_id} on namespace default: requested"),
         format!("ReleaseRetentionHold {hold_id} on namespace default: applied"),
+        format!("relayed: SetRetentionHold(id={hold_id})"),
+        format!("relayed: ReleaseRetentionHold(id={hold_id})"),
     ];
+    // The bootstrap tenant owns "default".
+    let owner = uuid::Uuid::from_u128(1).to_string();
     let guard = cluster(w);
     for node in guard.running_nodes() {
-        let events = audit_events_on_node_once(node, |ev| {
-            expected
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let events = loop {
+            let ev = tenant_audit_events_on_node(node, &owner).await;
+            let all = expected
                 .iter()
-                .all(|needle| audit_event_naming(ev, needle).is_some())
-        })
-        .await;
+                .all(|needle| audit_event_naming(&ev, needle).is_some());
+            if all || std::time::Instant::now() >= deadline {
+                break ev;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
+        for relay in &expected[3..] {
+            let e = audit_event_naming(&events, relay)
+                .unwrap_or_else(|| panic!("node-{}: no {relay:?}: {events:#?}", node.node_id));
+            let actor = e.get("actor").and_then(serde_json::Value::as_str);
+            assert!(
+                actor.is_some_and(|a| a.starts_with("fabric/")),
+                "node-{}: a relay names the forwarding node: {e}",
+                node.node_id
+            );
+        }
         let holds: Vec<&serde_json::Value> = events
             .iter()
             .filter(|e| {

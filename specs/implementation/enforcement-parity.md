@@ -16029,3 +16029,115 @@ error path, and any associated function of an external KMS provider. Self-test
 
 Checks for blockers 3 and 4: `make verify-lean` rc=0 (25/25 units, 162
 declarations replayed) and `make` rc=0.
+
+**Blocker 5, built (2026-12-23).** Three records carried no tenant, so they
+were missing from that tenant's export (`A_export`). Splits and
+`SetShardMaintenance` now take the tenant from the shard; a hold takes it from
+`RetentionHoldRegistry::hold_tenant`, which looks the namespace up in the
+control plane's map. A hold's scope is free text and any hold stops all
+reclaim, so a name the map does not hold still goes to the system trail; the
+bootstrap namespace is one. A split of a shard that does not exist is now
+refused before it is recorded: nothing was asked of any tenant.
+
+Mutants killed: `I-A7` (the row's: no `requested` record; 3 of 5 live scenarios
+fail), `I-A7-split-not-in-owners-trail`,
+`I-A7-chunk-maintenance-not-in-owners-trail`, `I-A7-hold-owner-unresolved`,
+`I-A7-hold-tenant-dropped`; five older ones regenerated and killed again. Live
+`lemma:I-A7` 5/5 on the unmutated build.
+
+**Second adversary review of the row (2026-12-23): NOT WIRED.** The row was
+drafted as WIRED and went back to UNBUILT. Each blocker was checked in the code and
+stands:
+
+1. `SubmitControlCommand` commits a policy or topology change with no record.
+   The draft row excused it with "Ax-H: such a node is trusted". That was
+   wrong twice: Ax-H is the time axiom, and the owner's D41 puts a node
+   credential acting outside its forwarding role inside A-E4 for (A). D41 step
+   4, the leader's relay record, was owed and is now a blocker.
+2. A hold names a namespace in free text. A bucket name ("trials") did not
+   resolve to its owner, although the id is derived from it (UUIDv5), nor did a
+   namespace made through `ControlService`, nor the bootstrap namespace.
+3. The `workflow_ref` denial has no producer: only tests call
+   `with_workflow_ref_required`. The draft row called it live, and the gate
+   does not watch it.
+4. The new mutant patches were untracked.
+
+Fixed with them: a hold id used again for a different scope answers "applied"
+and changes nothing (a false record); a first touch checks the shard map's
+tenant when the namespace is there but not in the local store; the reason G44
+gives for a maintenance refusal ("retriable") does not match the code; the row
+must name organization reads, drain voter replacement and the empty snapshot
+routes.
+
+**Built the same day.**
+
+- **Relay record (D41 step 4):** `StorageAdminGrpc::record_relay` commits one
+  record before the leader proposes a forwarded command, in the trail of the
+  tenant the command is about. For what exists already the tenant is looked up
+  on the leader (a split's from its shard, a release's from the hold); a new
+  namespace and an access request name their own. The actor is the forwarding
+  node's certificate. It says "relayed: ...: requested" and claims no outcome. What cannot be recorded is not proposed
+  (`UNAVAILABLE`, which forwarders already retry). One record, not two: the node
+  that took the request records the outcome.
+- **A hold's owner:** `ControlStateMachine::namespace_tenant` looks a name up as
+  an id, then as a bucket name, then as the bootstrap namespace;
+  `ControlService` then tries its own namespaces.
+- **A hold id used again** for a different hold answers `ALREADY_EXISTS`; the
+  same hold sent again still succeeds.
+- **`workflow_ref`:** in the producer gate (15 classes, self-test 59/59) and in
+  the row's vacuous list.
+- **The shard map's tenant** is checked on a first touch, also before the local
+  store has the namespace.
+- **Placement of a first touch:** on the control-plane leader, off draining
+  nodes. It was always the first configured peer. The missing fallback made
+  that visible, so it was fixed here.
+
+Eight new mutants killed: `I-A7-relay-unrecorded`,
+`-relay-trusts-named-namespace`, `-hold-bucket-name-unresolved`,
+`-hold-bootstrap-unresolved`, `-hold-id-reused`,
+`-hold-registry-namespace-unresolved`, `-ns-placed-on-first-peer`,
+`-ns-mapped-owner-unchecked`; three regenerated and killed again. Live
+`lemma:I-A7` 5/5; the mTLS hold scenario now reads the owning tenant's trail and
+requires the relay records.
+
+**Third reading (2026-12-23): one more path.** The reviewer confirmed the
+fixes above and found that a node certificate could append a `NamespaceCreate`
+delta through `LogService.AppendDelta` or `AppendChunkAndDelta`. Every hydrator
+applies it as an overwrite, so it could change a namespace's owner,
+`read_only` flag and tier policy with no record. A write intent from a peer was
+a third way in, through the same decoder. No forwarding path sends the operation
+(`emit_namespace_create` appends locally), so the decoder now refuses it. Mutant
+`I-A7-remote-namespace-create`: killed. The relay record also refuses, under the
+production profile, when no audit log is wired. The reviewer accepts both
+rulings below, and that the relay record names no claimed admin (ADR-025
+amended).
+
+**Rulings (analyst default).** Raft membership is not the shard map (D6), so a
+drain's voter replacement is not a topology event; the drain is recorded. The
+maintenance refusal stays outside G44: `I-O6` itself calls it retriable, so the
+spec is right and the code is not.
+
+**Owed from this review (none breaks the lemma):**
+
+- `kiseki-log`'s gRPC maps `MaintenanceMode` to `FAILED_PRECONDITION`, while
+  `I-O6` asks for a retriable error.
+- `CreateBucket` answers success for a namespace that is in the map but has no
+  shard leader; only the creating call waits.
+- `POST /admin/topology/namespaces` keeps its id as given. An uppercase UUID is
+  another namespace than the one a first touch names, and a raw name such as
+  "trials" shadows the bucket of that name when a hold's owner is looked up.
+- A first touch falls back to the configured order when the control-plane leader
+  is itself draining, and the first node in it may be down.
+- A node can put a misleading relay record in another tenant's trail by
+  forwarding a creation of a namespace that exists; nothing changes.
+- `topology_change_audited(None, ..)` runs the change; `admin_change_audited`
+  refuses.
+- `ops_maintenance` answers "enabled" and changes nothing.
+- `SetShardMaintenance` falls back to the system trail when the shard's health
+  cannot be read.
+- `first_touch_shape` accepts no members, a leader outside the members and an id
+  that is not a UUID.
+- Two first touches at once on a node without a control plane both record
+  "applied".
+- 27 mutant patches no longer apply, and no gate notices (`lemma-obligations`
+  checks only `<ID>.patch`).

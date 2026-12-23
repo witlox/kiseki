@@ -1,11 +1,11 @@
 diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -293,7 +293,9 @@
+@@ -273,7 +273,9 @@
      where
          Fut: std::future::Future<Output = Result<T, Status>>,
      {
--        self.audited(admin, action, effect, detail).await
+-        self.audited(admin, None, action, effect, detail).await
 +        // MUTANT (I-T4c): pool modifications bypass the audit.
 +        let _ = (admin, action, detail);
 +        effect.await

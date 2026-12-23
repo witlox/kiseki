@@ -684,14 +684,17 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   # every voter has it.
   #
   # I-A7 (policy changes, route (a)): each hold command is recorded before
-  # it takes effect, and the record reaches every replica of the audit log.
+  # it takes effect, and the record reaches every replica of the audit log,
+  # in the trail of the tenant that owns the namespace. The leader records
+  # what the follower forwards as well, under the follower's certificate
+  # (D41 step 4).
   @integration @multi-node @cross-node @lemma:I-A7
   Scenario: On an mTLS cluster a follower forwards retention holds to the control-plane leader
-    Given a 3-node mTLS kiseki cluster
+    Given a 3-node mTLS kiseki cluster with cross-tenant audit reads enabled
     When a cluster admin places retention hold "mtls-fwd-1" on namespace "default" through a control-plane follower over mTLS
     And the cluster admin releases retention hold "mtls-fwd-1" through a control-plane follower over mTLS
     Then both forwarded hold commands were acknowledged
-    And every node's audit log records retention hold "mtls-fwd-1" placed and released as policy changes
+    And every node's audit log records retention hold "mtls-fwd-1" placed and released as policy changes in the owning tenant's trail
 
   # I-A7 (topology changes, route (a), owner decision R1 rev 4): a namespace
   # creation is recorded, requested and applied, in its owner's audit trail,

@@ -57,6 +57,11 @@ pub enum ControlResponse {
         /// Why the split was refused.
         reason: String,
     },
+    /// `SetRetentionHold` changed nothing: another hold has the id.
+    HoldExists {
+        /// The id.
+        hold_id: String,
+    },
     /// `RecordAccessRequest` or `AnswerAccessRequest` changed nothing: too
     /// many waiting, no such request, or it was answered otherwise.
     AccessRejected {
@@ -75,6 +80,7 @@ impl std::fmt::Display for ControlResponse {
             Self::NamespaceExists { namespace_id } => {
                 write!(f, "NamespaceExists({namespace_id})")
             }
+            Self::HoldExists { hold_id } => write!(f, "HoldExists({hold_id})"),
             Self::SplitRecorded { new_shard_id } => {
                 write!(f, "SplitRecorded(new={:?})", new_shard_id.0)
             }

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-server/src/cluster_control/hold_registry.rs b/crates/kiseki-server/src/cluster_control/hold_registry.rs
+--- a/crates/kiseki-server/src/cluster_control/hold_registry.rs
++++ b/crates/kiseki-server/src/cluster_control/hold_registry.rs
+@@ -232,7 +232,7 @@
+     async fn hold_tenant(&self, scope: &DurableHoldScope) -> Option<kiseki_common::ids::OrgId> {
+         match scope {
+             DurableHoldScope::Org(org) => Some(*org),
+-            DurableHoldScope::Namespace(ns) => self.store.state().namespace_tenant(ns).await,
++            DurableHoldScope::Namespace(_) => None, // MUTANT
+         }
+     }
+ }

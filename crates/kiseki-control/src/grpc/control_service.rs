@@ -165,6 +165,26 @@ impl ControlGrpc {
 
 /// The organization an id names, for attributing a record; `None` if it is
 /// not one.
+impl ControlGrpc {
+    /// The tenant whose data a hold's scope is, in whose trail its record
+    /// goes: as the shard map says, else as this node's own namespaces do.
+    async fn hold_owner(
+        &self,
+        registry: &dyn crate::retention::RetentionHoldRegistry,
+        scope: &crate::retention::DurableHoldScope,
+    ) -> Option<kiseki_common::ids::OrgId> {
+        if let Some(tenant) = registry.hold_tenant(scope).await {
+            return Some(tenant);
+        }
+        match scope {
+            crate::retention::DurableHoldScope::Namespace(ns) => {
+                org_id_of(&self.namespaces.get(ns).ok()?.org_id)
+            }
+            crate::retention::DurableHoldScope::Org(org) => Some(*org),
+        }
+    }
+}
+
 fn org_id_of(id: &str) -> Option<kiseki_common::ids::OrgId> {
     uuid::Uuid::parse_str(id)
         .ok()
@@ -634,13 +654,14 @@ impl ControlService for ControlGrpc {
             reason: req.reason,
         };
         // I-A7, route (a): recorded before the hold is set.
+        let action = ControlAuditAction::SetRetentionHold {
+            tenant: self.hold_owner(&**registry, &hold.scope).await,
+            hold: hold.clone(),
+        };
         let registry = Arc::clone(registry);
-        audited(
-            Arc::clone(recorder),
-            actor,
-            ControlAuditAction::SetRetentionHold(hold.clone()),
-            move || async move { registry.set_hold(hold).await },
-        )
+        audited(Arc::clone(recorder), actor, action, move || async move {
+            registry.set_hold(hold).await
+        })
         .await?;
         Ok(Response::new(pb::SetRetentionHoldResponse {}))
     }
@@ -656,9 +677,15 @@ impl ControlService for ControlGrpc {
         if let Some(registry) = self.hold_registry.as_ref() {
             let recorder = self.require_audit("retention hold release")?;
             // I-A7, route (a): recorded before the hold is released.
+            let scope = registry.hold_scope(&req.hold_id).await;
+            let tenant = match &scope {
+                Some(s) => self.hold_owner(&**registry, s).await,
+                None => None,
+            };
             let action = ControlAuditAction::ReleaseRetentionHold {
                 hold_id: req.hold_id.clone(),
-                scope: registry.hold_scope(&req.hold_id).await,
+                scope,
+                tenant,
             };
             let registry = Arc::clone(registry);
             audited(Arc::clone(recorder), actor, action, move || async move {
@@ -939,6 +966,10 @@ mod hold_audit_tests {
     use super::*;
     use crate::control_audit::{AuditPhase, ControlAuditRecorder};
     use crate::retention::{DurableHold, DurableHoldScope, RetentionHoldRegistry};
+    use kiseki_common::ids::OrgId;
+
+    /// Who owns the namespace "trials", on which every hold here is.
+    const TRIALS_OWNER: OrgId = OrgId(uuid::Uuid::from_u128(7));
 
     /// One ordered log shared by the recorder and the registry.
     #[derive(Default)]
@@ -962,8 +993,16 @@ mod hold_audit_tests {
                 return Err(Status::unavailable("no quorum"));
             }
             let what = match action {
-                ControlAuditAction::SetRetentionHold(h) => format!("set {}", h.hold_id),
-                ControlAuditAction::ReleaseRetentionHold { hold_id, scope } => {
+                ControlAuditAction::SetRetentionHold { hold, tenant } => {
+                    assert_eq!(*tenant, Some(TRIALS_OWNER));
+                    format!("set {}", hold.hold_id)
+                }
+                ControlAuditAction::ReleaseRetentionHold {
+                    hold_id,
+                    scope,
+                    tenant,
+                } => {
+                    assert_eq!(*tenant, Some(TRIALS_OWNER));
                     format!("release {hold_id} {scope:?}")
                 }
                 ControlAuditAction::CreateNamespace { namespace_id, .. } => {
@@ -1003,6 +1042,9 @@ mod hold_audit_tests {
         }
         async fn hold_scope(&self, hold_id: &str) -> Option<DurableHoldScope> {
             (hold_id == "lit-1").then(|| DurableHoldScope::Namespace("trials".into()))
+        }
+        async fn hold_tenant(&self, scope: &DurableHoldScope) -> Option<OrgId> {
+            matches!(scope, DurableHoldScope::Namespace(n) if n == "trials").then_some(TRIALS_OWNER)
         }
     }
 
@@ -1173,6 +1215,32 @@ mod hold_audit_tests {
             *trail.log.lock().unwrap(),
             vec!["audit CN=ops-alice set lit-1 Requested", "effect set lit-1"]
         );
+    }
+
+    /// A namespace this service created is its org's, though no shard map
+    /// has it.
+    #[tokio::test]
+    async fn a_hold_on_a_control_service_namespace_is_its_orgs() {
+        let s = svc(&Arc::new(Trail::default()));
+        let org = OrgId(uuid::Uuid::from_u128(8));
+        s.namespaces
+            .create(crate::namespace::Namespace {
+                id: "lab".into(),
+                org_id: org.0.to_string(),
+                project_id: String::new(),
+                shard_id: String::new(),
+                compliance_tags: Vec::new(),
+                read_only: false,
+            })
+            .unwrap();
+        let owner = |ns: &str| DurableHoldScope::Namespace(ns.to_owned());
+        let registry = Trail::default();
+        assert_eq!(s.hold_owner(&registry, &owner("lab")).await, Some(org));
+        assert_eq!(
+            s.hold_owner(&registry, &owner("trials")).await,
+            Some(TRIALS_OWNER)
+        );
+        assert_eq!(s.hold_owner(&registry, &owner("nowhere")).await, None);
     }
 
     /// ADR-057 §3: a hold that could not be recorded is not set, so a

@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-server/src/cluster_control/state_machine.rs b/crates/kiseki-server/src/cluster_control/state_machine.rs
+--- a/crates/kiseki-server/src/cluster_control/state_machine.rs
++++ b/crates/kiseki-server/src/cluster_control/state_machine.rs
+@@ -955,7 +955,8 @@
+         let id = uuid::Uuid::parse_str(named)
+             .unwrap_or_else(|_| uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, named.as_bytes()));
+         let inner = self.inner.lock().await;
+-        if let Some(ns) = [named, &id.to_string()]
++        // MUTANT: only the id is looked up
++        if let Some(ns) = [named]
+             .iter()
+             .find_map(|n| inner.namespaces.get(*n))
+         {

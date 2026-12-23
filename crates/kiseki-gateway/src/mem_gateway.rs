@@ -1840,7 +1840,7 @@ impl InMemoryGateway {
         // namespace. A provisioner creates it there, and in the audit log
         // first (I-A7). If it cannot, nothing is registered here either: a
         // namespace of this node's own would be unrecorded and off the map.
-        if !self.in_shard_map(namespace_id) {
+        if self.mapped_tenant(namespace_id).is_none() {
             let provisioner = self
                 .namespace_provisioner
                 .read()
@@ -1850,17 +1850,20 @@ impl InMemoryGateway {
                 p.provision(namespace_id, tenant_id).await?;
             }
         }
-        if let Some(ns) = self.compositions.namespace(namespace_id) {
-            return if same_tenant(ns.tenant_id, tenant_id) {
-                Ok(())
-            } else {
-                Err(GatewayError::PreconditionFailed(
-                    "the namespace name is taken".into(),
-                ))
-            };
+        // The map may name an owner before this node's store has it.
+        let mapped = self.mapped_tenant(namespace_id);
+        let known = self.compositions.namespace(namespace_id);
+        let owner = known.as_ref().map(|ns| ns.tenant_id).or(mapped);
+        if owner.is_some_and(|o| !same_tenant(o, tenant_id)) {
+            return Err(GatewayError::PreconditionFailed(
+                "the namespace name is taken".into(),
+            ));
+        }
+        if known.is_some() {
+            return Ok(());
         }
         let registered = register_new_namespace(&self.compositions, tenant_id, namespace_id).await;
-        if registered.is_err() && self.in_shard_map(namespace_id) {
+        if registered.is_err() && mapped.is_some() {
             // The control plane registers it on every node, so the delta was
             // a second copy of that news, and its loss costs nothing.
             self.compositions
@@ -1870,12 +1873,16 @@ impl InMemoryGateway {
         registered
     }
 
-    fn in_shard_map(&self, namespace_id: kiseki_common::ids::NamespaceId) -> bool {
+    /// The owner the control plane's shard map names.
+    fn mapped_tenant(
+        &self,
+        namespace_id: kiseki_common::ids::NamespaceId,
+    ) -> Option<kiseki_common::ids::OrgId> {
         self.shard_map
             .read()
             .lock_or_die("mem_gateway.unknown")
             .as_ref()
-            .is_some_and(|sm| sm.namespace_exists(&namespace_id.0.to_string()))
+            .and_then(|sm| sm.namespace_tenant(&namespace_id.0.to_string()))
     }
 }
 
@@ -4882,6 +4889,26 @@ mod chunking_tests {
             "{refused:?}"
         );
         gw.ensure_namespace_exists(tenant, namespace).await.unwrap();
+
+        // The same when only the shard map has it so far.
+        let mapped = NamespaceId(uuid::Uuid::from_u128(904));
+        let map = Arc::new(kiseki_control::shard_topology::NamespaceShardMapStore::new());
+        map.create_namespace(
+            &mapped.0.to_string(),
+            tenant,
+            &kiseki_control::shard_topology::ShardTopologyConfig::default(),
+            &[kiseki_common::ids::NodeId(1)],
+            None,
+        )
+        .unwrap();
+        gw.set_shard_map(map);
+        let refused = gw.ensure_namespace_exists(other, mapped).await;
+        assert!(
+            matches!(refused, Err(GatewayError::PreconditionFailed(_))),
+            "{refused:?}"
+        );
+        assert!(gw.compositions_handle().namespace(mapped).is_none());
+        gw.ensure_namespace_exists(tenant, mapped).await.unwrap();
     }
 
     /// Composition for a 384 MiB write must reference at least 2 chunks.

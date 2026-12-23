@@ -9,4 +9,4 @@ diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/sr
 +                let _ = p.provision(namespace_id, tenant_id).await; // MUTANT: fall back to a local namespace
              }
          }
-         if let Some(ns) = self.compositions.namespace(namespace_id) {
+         // The map may name an owner before this node's store has it.

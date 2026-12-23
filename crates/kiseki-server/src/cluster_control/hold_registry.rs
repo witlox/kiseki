@@ -80,15 +80,9 @@ impl ControlRaftRegistry {
             .await
             .map(|_| ())
             .map_err(|s| match reach {
+                _ if s.code() == tonic::Code::AlreadyExists => s,
                 // Apply refused it on every replica: a definite answer.
-                Reach::Majority
-                    if matches!(
-                        s.code(),
-                        tonic::Code::FailedPrecondition | tonic::Code::AlreadyExists
-                    ) =>
-                {
-                    s
-                }
+                Reach::Majority if s.code() == tonic::Code::FailedPrecondition => s,
                 _ => unconfirmed(
                     op,
                     &format!("forwarded to node-{leader}: {}", s.message()),
@@ -233,5 +227,12 @@ impl RetentionHoldRegistry for ControlRaftRegistry {
                 RetentionHoldScope::Org(o) => DurableHoldScope::Org(o),
                 RetentionHoldScope::Namespace(n) => DurableHoldScope::Namespace(n),
             })
+    }
+
+    async fn hold_tenant(&self, scope: &DurableHoldScope) -> Option<kiseki_common::ids::OrgId> {
+        match scope {
+            DurableHoldScope::Org(org) => Some(*org),
+            DurableHoldScope::Namespace(ns) => self.store.state().namespace_tenant(ns).await,
+        }
     }
 }

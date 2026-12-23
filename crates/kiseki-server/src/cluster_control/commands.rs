@@ -249,6 +249,16 @@ pub struct RetentionHoldRecord {
     pub reason: String,
 }
 
+impl RetentionHoldRecord {
+    /// Whether `other` asks for the hold this is, whenever it was asked.
+    #[must_use]
+    pub fn same_hold(&self, other: &Self) -> bool {
+        self.scope == other.scope
+            && self.ttl_seconds == other.ttl_seconds
+            && self.reason == other.reason
+    }
+}
+
 // I-K8-style courtesy: Display omits payload bytes (key ranges) so
 // trace logs don't dump 32-byte boundaries on every consensus event.
 impl std::fmt::Display for ControlCommand {

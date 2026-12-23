@@ -1,11 +1,12 @@
 diff --git a/crates/kiseki-server/src/storage_admin.rs b/crates/kiseki-server/src/storage_admin.rs
 --- a/crates/kiseki-server/src/storage_admin.rs
 +++ b/crates/kiseki-server/src/storage_admin.rs
-@@ -308,7 +308,9 @@
+@@ -288,8 +288,9 @@
      where
          Fut: std::future::Future<Output = Result<T, Status>>,
      {
--        self.audited(admin, action, effect, |_| String::new()).await
+-        self.audited(admin, None, action, effect, |_| String::new())
+-            .await
 +        // MUTANT (I-D2): device transitions bypass the audit.
 +        let _ = (admin, action);
 +        effect.await
