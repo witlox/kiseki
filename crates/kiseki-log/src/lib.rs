@@ -42,6 +42,9 @@ pub mod shard_kernel;
 pub mod split;
 pub mod split_merge_kernel;
 pub mod store;
+#[cfg(test)]
+#[path = "../tests/common/sealed.rs"]
+mod test_sealed;
 pub mod traits;
 pub mod watermark;
 

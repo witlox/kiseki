@@ -598,7 +598,9 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
   # donates the base, it has a row that it wrote itself.
   # For I-V1 this is the other half: a view that restarts at 0 enters again
   # at or above the boundary.
-  @integration @multi-node @cross-node @lemma:I-L4 @lemma:I-V1
+  # For I-L7: the names reached these stores by a local write, by hydration
+  # and in the pulled base, and none of the three may leave one in clear.
+  @integration @multi-node @cross-node @lemma:I-L4 @lemma:I-V1 @lemma:I-L7
   Scenario: A node that lost its composition store after pruning rebuilds it from the shard base (I-L4, ADR-040 §D6.2)
     Given a 3-node kiseki cluster of its own for shard base transfer
     When a client completes a multipart upload through each node
@@ -607,6 +609,7 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     Then that follower serves every object, without a stalled hydrator
     And that follower installed a shard base
     And that follower's view is at or above the shard's GC boundary
+    And no file of any node contains an object's name
 
   # Promoted to @integration. Now reproducible: `write_chunk`
   # early-exits on `min_acks` (the slow peer's PutFragment is

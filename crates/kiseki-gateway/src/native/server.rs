@@ -732,7 +732,9 @@ fn map_gateway_error(e: GatewayError) -> Status {
         GatewayError::ReadOnlyNamespace => Status::failed_precondition("namespace is read-only"),
         GatewayError::InsufficientStorage(m) => Status::resource_exhausted(m),
         GatewayError::ServiceUnavailable(m) => Status::unavailable(m),
-        GatewayError::PreconditionFailed(m) => Status::failed_precondition(m),
+        GatewayError::PreconditionFailed(m) | GatewayError::TenantShredded(m) => {
+            Status::failed_precondition(m)
+        }
         // Both NotFound (composition missing) and NamespaceNotFound
         // map to gRPC NOT_FOUND. The S3 layer disambiguates the two
         // for HTTP semantics; native callers don't.

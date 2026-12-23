@@ -2837,6 +2837,26 @@ async fn then_wiped_follower_caught_up(w: &mut KisekiWorld) {
     assert_caught_up(w, id, "d62_keys", "I-L4, ADR-040 §D6.2").await;
 }
 
+/// I-L7: the wiped follower has served every one of these names, so they
+/// are in its store; the other nodes hold them from their own writes and
+/// from hydration.
+#[then("no file of any node contains an object's name")]
+async fn then_no_name_in_any_store(w: &mut KisekiWorld) {
+    let keys: Vec<String> = w.cluster.name_index_state["d62_keys"]
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    for node in cluster(w).nodes() {
+        let (total, hits) = crate::steps::crypto::files_containing(node.data_dir.path(), &keys);
+        assert!(total > 0, "node-{} has no files", node.node_id);
+        assert!(
+            hits.is_empty(),
+            "I-L7: an object name is in clear on node-{}, in {hits:?}",
+            node.node_id
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // I-L4 (D4): the watermark round gathers learners as well as voters. Under
 // D27a = (a) a shard's derived views are the hydrators over its replicas,

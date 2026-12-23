@@ -16317,6 +16317,64 @@ base. ADR-040 rev 8 (§D1.1) records the format: store layout 3, record version
   6 ms on that disk. CI's full run at the default is still to come.
 No verdict change yet: slices 4 to 6.
 
+**Slice 4 built (2026-12-23): no key is not "no such file".**
+- A shred has its own error, `GatewayError::TenantShredded`: S3 410, NFS IO,
+  native `FAILED_PRECONDITION`. A missing key stays retriable. S3 HEAD answered
+  404 for any failed lookup; it no longer does.
+- The NFS read floor also needs the tenant's name key, and NFSv3 CREATE, MKDIR,
+  SYMLINK, LINK, RMDIR and RENAME now meet that floor too (owed under I-V3).
+  NFS reads only an explicit "not found" as absent; every other error is one.
+- RENAME retires the replicated bindings before it touches `dir_index`, and
+  reports a failure there. REMOVE no longer reports success on a shred.
+- Design point 8, amended: `dir_index` is not wiped when a key expires, because
+  directories, symlinks and pending creates exist nowhere else. It is not
+  answered from until the key is back, and a shred wipes it (within a minute on
+  an idle server).
+- **Found and fixed: NFSv4 CLOSE reported success for a write it had failed to
+  store.** The buffered data was dropped and only the absence of the file showed
+  it. A retriable failure now answers `DELAY` and keeps the open and its data; a
+  final one answers `IO`.
+- Still true, not changed: NFSv4 COMMIT is a no-op, so an `fsync` before CLOSE
+  succeeds with the data only in this server's memory
+  (`docs/operations/durability.md`).
+- Mutants: `I-L7-nfs-names-outlive-key`, `I-L7-close-hides-failed-flush`.
+
+**Slice 5 built (2026-12-23): the log refuses what is not sealed.** Both append
+calls of `LogService` and the `intent_put` dispatcher check for the sealed header
+and refuse anything else before it is stored. The log holds no key, so it checks
+the header and not the seal: this stops a sender that skipped sealing, not one
+that forges a header (D41). Mutants: `I-L7-log-takes-unsealed`,
+`I-L7-intent-takes-unsealed`.
+
+**Slice 6 built (2026-12-23): the scenarios.** `@lemma:I-L7` now tags three:
+- *No object name reaches a device unsealed*: a PUT with a marked name and
+  content type, a multipart completion, an NFS create and a rename, then a
+  restart, a listing by name, and a scan of the data dir. The server of slice 2
+  fails it.
+- *A name whose key is missing is not a missing object*: keyserver stopped, 5 s
+  key TTL; GET, HEAD, LIST, NFS LOOKUP and REMOVE ask for a retry, for names
+  that exist and names that do not.
+- The I-L4 base-transfer scenario also scans every file of all three nodes: names
+  written locally, hydrated, and received in a pulled base.
+- The scan reads only the data ranges of a file (`SEEK_DATA`). A node's device is
+  a sparse 4 GiB file, and reading the holes took more than ten minutes.
+- Listing, measured (`measure_listing_a_hundred_thousand_names`, release build,
+  this machine): 100,000 names in 168 ms with every name opened, 54 ms for the
+  rows alone.
+
+**Owed, found by these scenarios; the server of slice 2 does the same
+(2026-12-23).**
+- *A renamed file's old name comes back.* After an NFS create and a rename, S3
+  LIST shows the old name again. The rename unbinds it on this node only and
+  emits no delta. Likely cause, not traced: the file's own Create delta is
+  hydrated after the rename and binds the name again. Default: a rename delta,
+  with the "delete after rename" item, which has the same root.
+- *An object's Content-Type does not survive a restart.* GET right after a
+  restart answers without the type the PUT carried. Likely cause, not traced:
+  the Create delta does not carry the attribute, so the hydrated row replaces the
+  one that had it, and other nodes never have it. Default: carry it in the
+  delta's sealed payload.
+
 **Owed, test infrastructure (2026-12-23).** The slow test
 `gateway_put_serializes_on_the_journal_mutex` failed once in CI at 1.18x against
 its lower bound of 2x (run 51226952385, PR #531, which does not touch that path);

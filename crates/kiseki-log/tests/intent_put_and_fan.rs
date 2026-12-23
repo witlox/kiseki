@@ -32,6 +32,9 @@
 //! drives its async section through an explicit runtime `block_on`, matching
 //! `intent_sync_transport.rs` / `multi_shard_transport.rs`.
 
+#[path = "common/sealed.rs"]
+mod common;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -244,7 +247,7 @@ fn rich_intent(s: PerspectiveSeq, key: Option<IdempotencyKey>) -> WriteIntent {
                     kiseki_common::ids::ChunkRef::without_secret(ChunkId([0x11u8; 32])),
                     kiseki_common::ids::ChunkRef::without_secret(ChunkId([0x22u8; 32])),
                 ],
-                payload: vec![0xde, 0xad, 0xbe, 0xef],
+                payload: common::sealed(&[0xde, 0xad, 0xbe, 0xef]),
                 has_inline_data: true,
             },
             new_chunks: vec![NewChunkMeta {

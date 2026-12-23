@@ -40,6 +40,9 @@
 //! panics. Each test drives its async section through an explicit
 //! runtime `block_on`, matching `intent_sync_transport.rs`.
 
+#[path = "common/sealed.rs"]
+mod common;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -112,7 +115,7 @@ fn rich_intent(s: PerspectiveSeq) -> WriteIntent {
                 chunk_refs: vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
                     [0x11u8; 32],
                 ))],
-                payload: vec![0xde, 0xad],
+                payload: common::sealed(&[0xde, 0xad]),
                 has_inline_data: true,
             },
             new_chunks: vec![NewChunkMeta {

@@ -30,6 +30,9 @@
 //! drives its async section through an explicit runtime `block_on`, matching
 //! `multi_shard_transport.rs`.
 
+#[path = "common/sealed.rs"]
+mod common;
+
 use std::collections::BTreeMap;
 
 use kiseki_common::ids::{ChunkId, NodeId, OrgId, ShardId};
@@ -106,7 +109,7 @@ fn rich_intent(s: PerspectiveSeq, key: Option<IdempotencyKey>) -> WriteIntent {
                     kiseki_common::ids::ChunkRef::without_secret(ChunkId([0x11u8; 32])),
                     kiseki_common::ids::ChunkRef::without_secret(ChunkId([0x22u8; 32])),
                 ],
-                payload: vec![0xde, 0xad, 0xbe, 0xef, 0x01, 0x02],
+                payload: common::sealed(&[0xde, 0xad, 0xbe, 0xef, 0x01, 0x02]),
                 has_inline_data: true,
             },
             new_chunks: vec![NewChunkMeta {

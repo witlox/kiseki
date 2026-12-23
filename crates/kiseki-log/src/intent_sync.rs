@@ -316,7 +316,14 @@ pub fn build_intent_dispatcher(store: Arc<dyn IntentStore>) -> ShardDispatch {
                         // legitimate per-PUT condition.)
                         let mut intents = Vec::with_capacity(wires.len());
                         for w in wires {
-                            match w.into_intent() {
+                            // I-L7: an unsealed payload is refused like one that
+                            // does not decode, and is never stored.
+                            let intent = w.into_intent().and_then(|i| {
+                                crate::grpc::require_sealed(&i.append.delta.payload)
+                                    .map_err(|e| IntentError::Codec(e.into()))?;
+                                Ok(i)
+                            });
+                            match intent {
                                 Ok(i) => intents.push(i),
                                 Err(e) => {
                                     tracing::warn!(error = %e, tag = %tag, "IntentSync intent_put append decode failed");
@@ -723,6 +730,7 @@ impl PeerIntentGatherer for TransportIntentGatherer {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::test_sealed::sealed;
     use kiseki_common::ids::{ChunkId, OrgId};
     use kiseki_common::time::{ClockQuality, DeltaTimestamp, WallTime};
 
@@ -809,7 +817,7 @@ mod tests {
                             (0u8..68).collect(),
                         ),
                     ],
-                    payload: vec![0xde, 0xad, 0xbe, 0xef],
+                    payload: sealed(&[0xde, 0xad, 0xbe, 0xef]),
                     has_inline_data: true,
                 },
                 new_chunks: vec![NewChunkMeta {
@@ -935,6 +943,21 @@ mod tests {
         assert_append_eq(&pending[1].append, &two.append);
         assert_eq!(pending[2].perspective_seq, three.perspective_seq);
         assert_append_eq(&pending[2].append, &three.append);
+    }
+
+    /// I-L7: a write intent whose payload is not sealed is not stored, and
+    /// the batch it came in is not acked.
+    #[tokio::test]
+    async fn dispatcher_intent_put_refuses_an_unsealed_payload() {
+        let store: Arc<dyn IntentStore> = Arc::new(InMemIntentStore::new());
+        let dispatch = build_intent_dispatcher(Arc::clone(&store));
+        let good = rich_intent(seq(7, 3, 2), None);
+        let mut bad = rich_intent(seq(7, 4, 2), None);
+        bad.append.delta.payload = b"an object name in clear".to_vec();
+        let wires: Vec<WireIntent> = [&good, &bad].map(WireIntent::from).to_vec();
+        let outcome = dispatch(INTENT_PUT_TAG, &postcard::to_stdvec(&wires).unwrap()).await;
+        assert!(matches!(outcome, DispatchOutcome::ParseError));
+        assert!(store.pending().unwrap().is_empty());
     }
 
     /// I-V3 (adversary F2): `intent_seal_and_gather` returns what the

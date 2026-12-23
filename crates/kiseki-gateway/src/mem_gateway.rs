@@ -282,7 +282,7 @@ fn tenant_key_error(e: kiseki_composition::sealing::DeltaCodecError) -> GatewayE
     use kiseki_composition::sealing::DeltaCodecError;
     match e {
         DeltaCodecError::TenantShredded => {
-            GatewayError::NotFound("the tenant was crypto-shredded; its data is gone".into())
+            GatewayError::TenantShredded("the tenant was crypto-shredded; its data is gone".into())
         }
         _ => GatewayError::ServiceUnavailable(
             "tenant keys are unavailable on this node (GH #332); retry".into(),
@@ -2424,10 +2424,20 @@ impl GatewayOps for InMemoryGateway {
         // that here as well puts its refusal before the change. The other
         // POSIX surfaces have one call per request and do not need it.
         self.await_object_read_floor(namespace_id).await?;
-        if self.await_posix_read_floor(namespace_id).await? {
-            Ok(())
-        } else {
-            Err(unconfirmed_namespace(namespace_id))
+        if !self.await_posix_read_floor(namespace_id).await? {
+            return Err(unconfirmed_namespace(namespace_id));
+        }
+        self.names_readable(namespace_id).await
+    }
+
+    async fn names_readable(
+        &self,
+        namespace_id: kiseki_common::ids::NamespaceId,
+    ) -> Result<(), GatewayError> {
+        // An unknown namespace has no names.
+        match self.compositions.namespace(namespace_id) {
+            Some(ns) => self.tenant_name_key(ns.tenant_id).await.map(|_| ()),
+            None => Ok(()),
         }
     }
 

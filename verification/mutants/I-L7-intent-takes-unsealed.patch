@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-log/src/intent_sync.rs b/crates/kiseki-log/src/intent_sync.rs
+--- a/crates/kiseki-log/src/intent_sync.rs
++++ b/crates/kiseki-log/src/intent_sync.rs
+@@ -320,7 +320,8 @@
+                             // does not decode, and is never stored.
+                             let intent = w.into_intent().and_then(|i| {
+                                 crate::grpc::require_sealed(&i.append.delta.payload)
+-                                    .map_err(|e| IntentError::Codec(e.into()))?;
++                                    .map_err(|e| IntentError::Codec(e.into())) // MUTANT: the refusal is dropped.
++                                    .ok();
+                                 Ok(i)
+                             });
+                             match intent {

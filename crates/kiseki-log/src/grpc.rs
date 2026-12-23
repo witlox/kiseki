@@ -224,6 +224,17 @@ pub fn proto_to_append_chunk_and_delta(
     })
 }
 
+/// I-L7: a delta payload another node sent must be sealed. This log stores
+/// what it is sent, and its own node seals before it appends
+/// (`kiseki-composition`'s `SealedLog`); a sender that did not would put
+/// object names on every replica's device. Only the header can be checked:
+/// the log holds no key.
+pub(crate) fn require_sealed(payload: &[u8]) -> Result<(), &'static str> {
+    kiseki_crypto::delta_payload::parse_sealed_delta(payload)
+        .map(|_| ())
+        .map_err(|_| "delta payload is not sealed (I-L7)")
+}
+
 /// The operation of a delta another node sent, here or in a write intent.
 /// It carries clients' writes. A `NamespaceCreate` sets a namespace's owner and
 /// policy on every node, so a node certificate that could send one would change
@@ -436,6 +447,7 @@ impl LogService for LogGrpc {
             .collect::<Result<Vec<_>, &str>>()
             .map_err(Status::invalid_argument)?;
 
+        require_sealed(&req.payload).map_err(Status::invalid_argument)?;
         let domain_req = crate::traits::AppendDeltaRequest {
             shard_id,
             tenant_id: OrgId(org_id),
@@ -466,6 +478,7 @@ impl LogService for LogGrpc {
         let _s = kiseki_tracing::span("LogService.AppendChunkAndDelta");
         let req = request.into_inner();
         let domain_req = proto_to_append_chunk_and_delta(req).map_err(Status::invalid_argument)?;
+        require_sealed(&domain_req.delta.payload).map_err(Status::invalid_argument)?;
         let seq = self
             .ops
             .append_chunk_and_delta(domain_req)

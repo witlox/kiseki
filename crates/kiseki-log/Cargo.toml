@@ -21,6 +21,7 @@ hot-path-trace = ["kiseki-tracing/hot-path-trace"]
 [dependencies]
 async-trait = { workspace = true }
 kiseki-common = { workspace = true }
+kiseki-crypto = { workspace = true }
 kiseki-proto = { workspace = true }
 kiseki-raft = { workspace = true }
 kiseki-tracing = { workspace = true }

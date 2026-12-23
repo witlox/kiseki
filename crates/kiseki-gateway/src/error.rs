@@ -71,6 +71,13 @@ pub enum GatewayError {
     #[error("service unavailable: {0}")]
     ServiceUnavailable(String),
 
+    /// The tenant was crypto-shredded: its keys are gone for good, so its
+    /// data and names can never be opened again (I-K5, I-L7). Not "not
+    /// found", which would be an answer about one object, and not worth a
+    /// retry.
+    #[error("tenant shredded: {0}")]
+    TenantShredded(String),
+
     /// HTTP-style conditional request failed. Maps to S3 `412
     /// Precondition Failed` for `If-None-Match: *` against an existing
     /// key, `If-Match: <etag>` mismatch, or related conditional checks.

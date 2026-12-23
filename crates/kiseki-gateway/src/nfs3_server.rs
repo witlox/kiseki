@@ -124,12 +124,44 @@ where
     }
 }
 
-/// I-V3: a store that cannot answer yet is not "no such file".
+/// The status of an operation on a name: only a gateway that says there
+/// is nothing is "no such file" (I-V3, I-L7).
 fn absent_or_retry(e: &crate::error::GatewayError) -> u32 {
+    use crate::error::GatewayError as E;
+    match e {
+        E::NotFound(_) | E::NamespaceNotFound(_) | E::ProtocolError(_) | E::InvalidArgument(_) => {
+            status::NFS3ERR_NOENT
+        }
+        _ => io_or_retry(e),
+    }
+}
+
+/// The status of an operation that failed: retriable or not.
+fn io_or_retry(e: &crate::error::GatewayError) -> u32 {
     if matches!(e, crate::error::GatewayError::ServiceUnavailable(_)) {
         status::NFS3ERR_JUKEBOX
     } else {
-        status::NFS3ERR_NOENT
+        status::NFS3ERR_IO
+    }
+}
+
+/// How many absent attribute fields (one `FALSE` each) follow the status
+/// in the failure body of a procedure that reads or changes names (RFC
+/// 1813 §3.3), or `None` for one that does neither: a `post_op_attr` is
+/// one, a `wcc_data` two.
+const fn floor_refusal_attrs(procedure: u32) -> Option<usize> {
+    match procedure {
+        proc::GETATTR => Some(0),
+        proc::LOOKUP
+        | proc::ACCESS
+        | proc::READLINK
+        | proc::READ
+        | proc::READDIR
+        | proc::READDIRPLUS => Some(1),
+        proc::CREATE | proc::MKDIR | proc::SYMLINK | proc::REMOVE | proc::RMDIR => Some(2),
+        proc::LINK => Some(3),
+        proc::RENAME => Some(4),
+        _ => None,
     }
 }
 
@@ -143,33 +175,20 @@ async fn dispatch_nfs3<G: GatewayOps>(
         procedure = header.procedure,
         "NFSv3 dispatch"
     );
-    // I-V3: a reading procedure first meets the POSIX read floor. Each
-    // NFSv3 RPC is one procedure, so no mutation can precede the refusal.
-    if matches!(
-        header.procedure,
-        proc::GETATTR
-            | proc::LOOKUP
-            | proc::ACCESS
-            | proc::READLINK
-            | proc::READ
-            | proc::READDIR
-            | proc::READDIRPLUS
-            | proc::REMOVE
-    ) && ctx.posix_read_floor().await.is_err()
-    {
-        let mut w = XdrWriter::new();
-        encode_reply_accepted(&mut w, header.xid, 0);
-        w.write_u32(status::NFS3ERR_JUKEBOX);
-        // RFC 1813 §3.3: every reading procedure's failure body except
-        // GETATTR's is one post_op_attr; send it absent.
-        if header.procedure != proc::GETATTR {
-            w.write_bool(false);
+    // I-V3, I-L7: a procedure on names or attributes first meets the POSIX
+    // read floor, which needs the tenant's key. Each NFSv3 RPC is one
+    // procedure, so no mutation can precede the refusal. WRITE and COMMIT
+    // are not here: they carry a handle, and the flush needs the key.
+    if let Some(absent) = floor_refusal_attrs(header.procedure) {
+        if let Err(e) = ctx.posix_read_floor().await {
+            let mut w = XdrWriter::new();
+            encode_reply_accepted(&mut w, header.xid, 0);
+            w.write_u32(io_or_retry(&e));
+            for _ in 0..absent {
+                w.write_bool(false);
+            }
+            return w.into_bytes();
         }
-        // REMOVE's is a wcc_data: pre and post attributes, both absent.
-        if header.procedure == proc::REMOVE {
-            w.write_bool(false);
-        }
-        return w.into_bytes();
     }
     match header.procedure {
         proc::NULL => reply_null(header.xid).await,
@@ -314,8 +333,9 @@ async fn reply_read<G: GatewayOps>(
             w.write_bool(resp.eof);
             w.write_opaque(&resp.data);
         }
-        Err(_) => {
-            w.write_u32(status::NFS3ERR_IO);
+        Err(e) => {
+            w.write_u32(io_or_retry(&e));
+            w.write_bool(false); // post-op attributes
         }
     }
 
@@ -541,8 +561,8 @@ async fn reply_rename<G: GatewayOps>(
             w.write_bool(false);
             w.write_bool(false);
         }
-        Err(_) => {
-            w.write_u32(status::NFS3ERR_NOENT);
+        Err(e) => {
+            w.write_u32(absent_or_retry(&e));
             w.write_bool(false);
             w.write_bool(false);
             w.write_bool(false);
@@ -764,8 +784,8 @@ async fn reply_readlink<G: GatewayOps>(
             w.write_u32(status::NFS3ERR_INVAL);
             w.write_bool(false);
         }
-        Err(_) => {
-            w.write_u32(status::NFS3ERR_IO);
+        Err(e) => {
+            w.write_u32(io_or_retry(&e));
             w.write_bool(false);
         }
     }
@@ -839,8 +859,8 @@ async fn reply_symlink<G: GatewayOps>(
             w.write_bool(false); // pre wcc
             w.write_bool(false); // post wcc
         }
-        Err(_) => {
-            w.write_u32(status::NFS3ERR_IO);
+        Err(e) => {
+            w.write_u32(io_or_retry(&e));
             w.write_bool(false);
             w.write_bool(false);
         }
@@ -1089,8 +1109,8 @@ async fn reply_commit<G: GatewayOps>(
             w.write_bool(false); // post wcc
             w.write_opaque_fixed(&[0u8; 8]); // write verifier
         }
-        Err(_) => {
-            w.write_u32(status::NFS3ERR_IO);
+        Err(e) => {
+            w.write_u32(io_or_retry(&e));
             w.write_bool(false);
             w.write_bool(false);
         }
@@ -2027,5 +2047,64 @@ mod tests {
         // ability to mount + ls a directory is the meaningful invariant
         // here. Deeper shape pinning belongs in a dedicated wire-fixture
         // test under crates/kiseki-gateway/tests/.
+    }
+
+    /// I-L7: as over NFSv4, a procedure on a name whose key is missing asks
+    /// for a retry and one on a shredded tenant's name fails, with the
+    /// failure body RFC 1813 gives that procedure; and it changes nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_without_its_key_is_not_a_missing_file() {
+        use kiseki_composition::sealing::DeltaCodecError;
+        let (ctx, keys) = crate::test_keys::nfs_ctx();
+        ctx.write_named("known", b"x".to_vec()).await.unwrap();
+        let one = |name: &str| {
+            let mut w = XdrWriter::new();
+            w.write_opaque(&[0; 32]);
+            w.write_string(name);
+            w.into_bytes()
+        };
+        let two = {
+            let mut w = XdrWriter::new();
+            for name in ["known", "moved"] {
+                w.write_opaque(&[0; 32]);
+                w.write_string(name);
+            }
+            w.into_bytes()
+        };
+        for (verdict, want) in [
+            (DeltaCodecError::KeyUnavailable, status::NFS3ERR_JUKEBOX),
+            (DeltaCodecError::TenantShredded, status::NFS3ERR_IO),
+        ] {
+            keys.set(Some(verdict));
+            // Procedure, arguments, absent attributes in its failure body.
+            for (procedure, args, absent) in [
+                (proc::LOOKUP, one("known"), 1),
+                (proc::LOOKUP, one("unknown"), 1),
+                (proc::REMOVE, one("unknown"), 2),
+                (proc::CREATE, one("new"), 2),
+                (proc::MKDIR, one("newdir"), 2),
+                (proc::RMDIR, one("newdir"), 2),
+                (proc::RENAME, two.clone(), 4),
+            ] {
+                let header = RpcCallHeader {
+                    xid: 7,
+                    program: 100_003,
+                    version: 3,
+                    procedure,
+                };
+                let reply = dispatch_nfs3(&header, &mut XdrReader::new(&args), &ctx).await;
+                let mut expected = want.to_be_bytes().to_vec();
+                expected.extend(std::iter::repeat_n(0u8, 4 * absent));
+                assert_eq!(reply[24..], expected, "{verdict:?}: procedure {procedure}");
+            }
+            if verdict == DeltaCodecError::KeyUnavailable {
+                keys.set(None);
+                assert!(ctx.lookup_by_name("known").await.unwrap().is_some());
+                assert!(ctx.lookup_by_name("moved").await.unwrap().is_none());
+                assert!(ctx.lookup_by_name("new").await.unwrap().is_none());
+            }
+        }
+        // The shred also ends the names this node kept in memory.
+        assert_eq!(ctx.dir_index.count(ctx.namespace_id), 0);
     }
 }

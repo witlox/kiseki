@@ -19,7 +19,7 @@ use kiseki_composition::composition::CompositionStore;
 use kiseki_composition::error::CompositionError;
 use kiseki_composition::naming::{NameKey as _, NameKeySource};
 use kiseki_composition::persistent::{
-    CompositionStorage, FjallStorage, HydrationBatch, MemoryStorage, PersistentStoreError,
+    CompositionStorage, FjallStorage, HydrationBatch, MemoryStorage, NameOp, PersistentStoreError,
 };
 use kiseki_composition::sealing::DeltaCodecError;
 use kiseki_composition::{
@@ -291,4 +291,43 @@ async fn a_shard_base_keeps_names_sealed_and_checks_the_key() {
         ));
         assert_eq!(store.lookup_by_name(NS, &name, &key()).unwrap(), Some(id));
     }
+}
+
+/// What sealing costs a listing: the store opens every name of the
+/// namespace, whatever the prefix. Compared with reading the same rows and
+/// opening none.
+#[test]
+#[ignore = "slow: writes and lists 100,000 names; run with --release"]
+fn measure_listing_a_hundred_thousand_names() {
+    const NAMES: u32 = 100_000;
+    let dir = tempfile::tempdir().unwrap();
+    let key = key();
+    let store = FjallStorage::open(dir.path()).unwrap();
+    // One batch, as hydration writes them: a commit per name would measure
+    // the disk's sync latency.
+    let mut batch = HydrationBatch::advance(SHARD, SequenceNumber(1));
+    for i in 0..NAMES {
+        let name = format!("dataset/shard-{:03}/part-{i:06}.parquet", i % 512);
+        batch.name_ops.push(NameOp::Bind {
+            ns: NS,
+            name: common::name_key::sealed(NS, &name),
+            id: CompositionId(uuid::Uuid::from_u128(u128::from(i) + 1)),
+            seq: None,
+        });
+    }
+    store.apply_hydration_batch(batch).unwrap();
+    let rows_only = std::time::Instant::now();
+    assert_eq!(store.name_list(NS).unwrap().len(), NAMES as usize);
+    let rows_only = rows_only.elapsed();
+    let comps = CompositionStore::with_storage(Box::new(store));
+    let mut opened = Vec::new();
+    for prefix in [None, Some("dataset/shard-007/")] {
+        let started = std::time::Instant::now();
+        let listed = comps.list_names(NS, prefix, &key).unwrap().len();
+        opened.push((prefix, listed, started.elapsed()));
+    }
+    println!("rows alone: {rows_only:?}; opened: {opened:?}");
+    // Both open every name; the prefix is applied after.
+    assert_eq!(opened[0].1, NAMES as usize);
+    assert!(opened[1].1 < 200);
 }

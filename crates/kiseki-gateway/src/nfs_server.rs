@@ -104,6 +104,23 @@ pub async fn serve_nfs_listener<G: GatewayOps + Send + Sync + 'static>(
     .await;
 }
 
+/// How often an idle server checks that its cached names may stay.
+const NAME_KEY_CHECK: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// I-L7: every request checks the tenant's key before it uses the names
+/// this server holds in memory. With no requests, this check removes them
+/// after a crypto-shred.
+async fn end_names_with_their_keys<G: GatewayOps>(ctx: std::sync::Weak<NfsContext<G>>) {
+    loop {
+        tokio::time::sleep(NAME_KEY_CHECK).await;
+        let Some(ctx) = ctx.upgrade() else { return };
+        if ctx.dir_index.count(ctx.namespace_id) > 0 {
+            // A missing key is not a shred: the names stay, unanswered.
+            let _ = ctx.names_readable().await;
+        }
+    }
+}
+
 /// Phase 15c.4 — same as `serve_nfs_listener` plus an optional
 /// production `MdsLayoutManager`. When threaded through, the kernel's
 /// LAYOUTGET path returns Flex Files layouts pointing at real DS
@@ -129,6 +146,7 @@ pub async fn serve_nfs_listener_with_mgr<G: GatewayOps + Send + Sync + 'static>(
     if let Ok(addr) = listener.local_addr() {
         tracing::info!(addr = %addr, "NFS server listening (NFSv3 + NFSv4.2)");
     }
+    tokio::spawn(end_names_with_their_keys(Arc::downgrade(&ctx)));
     // Convert to tokio listener for async accept. The std listener
     // was set_nonblocking(true) + busy-looped before; tokio's
     // listener gives us proper readiness notification + cooperative

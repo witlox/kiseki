@@ -48,6 +48,10 @@
 // else, and the workspace's `missing_docs` lint then fails the
 // feature-off `cargo clippy -- -D warnings` that CI actually runs.
 #[cfg(feature = "hot-path-trace")]
+#[path = "common/sealed.rs"]
+mod common;
+
+#[cfg(feature = "hot-path-trace")]
 mod pif_spans {
     use std::collections::BTreeMap;
     use std::time::Duration;
@@ -131,7 +135,7 @@ mod pif_spans {
                     chunk_refs: vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
                         [0x11u8; 32],
                     ))],
-                    payload: vec![0xde, 0xad, 0xbe, 0xef],
+                    payload: crate::common::sealed(&[0xde, 0xad, 0xbe, 0xef]),
                     has_inline_data: true,
                 },
                 new_chunks: vec![NewChunkMeta {
