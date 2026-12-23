@@ -36,6 +36,7 @@ hot-path-trace = [
 ]
 
 [dependencies]
+futures = "0.3"
 base64 = { workspace = true }
 async-trait = { workspace = true }
 kiseki-advisory = { workspace = true }
@@ -84,6 +85,7 @@ uuid = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+tempfile = "3"
 libc = { workspace = true }
 kiseki-audit = { workspace = true, features = ["testing"] }
 axum = { version = "0.8", features = ["tokio"] }

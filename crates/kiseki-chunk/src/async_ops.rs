@@ -27,6 +27,29 @@ use kiseki_crypto::envelope::Envelope;
 use crate::error::ChunkError;
 use crate::store::ChunkOps;
 
+/// The answer to [`AsyncChunkOps::is_held`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Held {
+    /// Enough nodes said that they have it.
+    Yes,
+    /// Too many nodes said that they do not.
+    No,
+    /// Too few nodes answered.
+    Unknown,
+}
+
+impl Held {
+    /// The answer of a store that knows.
+    #[must_use]
+    pub fn of(held: bool) -> Self {
+        if held {
+            Self::Yes
+        } else {
+            Self::No
+        }
+    }
+}
+
 /// Async parallel of [`ChunkOps`]. Methods take `&self` (interior
 /// mutability is the implementer's concern — [`SyncBridge`] uses
 /// a `tokio::sync::Mutex`; `ClusteredChunkStore` uses internal
@@ -180,6 +203,13 @@ pub trait AsyncChunkOps: Send + Sync {
         Vec::new()
     }
 
+    /// See `ChunkOps::holds_fragment`.
+    async fn holds_fragment(&self, chunk_id: &ChunkId, fragment_index: u32) -> bool {
+        self.list_fragments(chunk_id)
+            .await
+            .contains(&fragment_index)
+    }
+
     /// See `ChunkOps::holds_chunk_bytes`.
     async fn holds_chunk_bytes(&self, chunk_id: &ChunkId) -> bool {
         self.refcount(chunk_id).await.is_ok_and(|rc| rc > 0)
@@ -195,6 +225,29 @@ pub trait AsyncChunkOps: Send + Sync {
         Err(ChunkError::Io(
             "delete_chunk_force not implemented for this AsyncChunkOps".into(),
         ))
+    }
+
+    /// Whether this node may free anything now (I-C2b). A refusal is no
+    /// verdict on any single chunk.
+    async fn may_reclaim(&self) -> bool {
+        true
+    }
+
+    /// Free this node's copy of a chunk whose grace period was over at `then`
+    /// ([`crate::dying`]), when the caller last made sure of its references.
+    /// `false` if it was not, or nothing was here.
+    async fn free_dying(
+        &self,
+        _chunk_id: &ChunkId,
+        _then: std::time::Instant,
+    ) -> Result<bool, ChunkError> {
+        Ok(false)
+    }
+
+    /// Whether enough nodes hold the chunk for a write to name it without
+    /// sending it. A store without peers is enough by itself.
+    async fn is_held(&self, chunk_id: &ChunkId) -> Held {
+        Held::of(self.refcount(chunk_id).await.is_ok())
     }
 
     /// Snapshot every affinity pool with its current device list.
@@ -302,6 +355,8 @@ pub struct SyncBridge<T: ChunkOps + Send + Sync + 'static> {
     /// where a retention hold stops it. `None` (tests, single-purpose
     /// stores) never refuses.
     fence: Option<Arc<crate::ReclaimFence>>,
+    /// Set where the replicated chunk rows decide what is freed (I-C2).
+    dying: Option<Arc<crate::dying::DyingChunks>>,
 }
 
 impl<T: ChunkOps + Send + Sync + 'static> SyncBridge<T> {
@@ -311,7 +366,33 @@ impl<T: ChunkOps + Send + Sync + 'static> SyncBridge<T> {
         Self {
             inner: Arc::new(parking_lot::RwLock::new(inner)),
             fence: None,
+            dying: None,
         }
+    }
+
+    /// Let `dying` decide which chunks may be freed.
+    #[must_use]
+    pub fn with_dying(mut self, dying: Arc<crate::dying::DyingChunks>) -> Self {
+        self.dying = Some(dying);
+        self
+    }
+
+    fn relied_on(&self, chunk_id: &ChunkId) {
+        if let Some(d) = self.dying.as_ref() {
+            d.renew(chunk_id);
+        }
+    }
+
+    /// What the store answers when asked whether it has the chunk. If it
+    /// does, it keeps it for a grace period from here: the store's lock is
+    /// held, so no free comes in between.
+    fn has(&self, chunk_id: &ChunkId, ask: impl FnOnce(&T) -> bool) -> bool {
+        let inner = self.inner.read();
+        let has = ask(&inner);
+        if has {
+            self.relied_on(chunk_id);
+        }
+        has
     }
 
     /// Refuse physical reclaim (`gc`, `delete_fragment`) while `fence`
@@ -370,6 +451,7 @@ impl<T: ChunkOps + Send + Sync + 'static> AsyncChunkOps for SyncBridge<T> {
     async fn write_chunk(&self, envelope: Envelope, pool: &str) -> Result<bool, ChunkError> {
         // GH #137: `&self` on the inner store → read lock here so
         // concurrent writers parallelize on the inner interior locks.
+        self.relied_on(&envelope.chunk_id);
         self.inner.read().write_chunk(envelope, pool)
     }
 
@@ -393,7 +475,12 @@ impl<T: ChunkOps + Send + Sync + 'static> AsyncChunkOps for SyncBridge<T> {
         // inner store (one chunk-index critical section, no I/O) → read
         // lock here, so the gateway's per-write dedup preflight no longer
         // serializes every writer through the exclusive lock.
-        self.inner.read().try_increment_if_exists(chunk_id)
+        let inner = self.inner.read();
+        let found = inner.try_increment_if_exists(chunk_id)?;
+        if found.is_some() {
+            self.relied_on(chunk_id);
+        }
+        Ok(found)
     }
 
     async fn register_ec_chunk(
@@ -404,6 +491,7 @@ impl<T: ChunkOps + Send + Sync + 'static> AsyncChunkOps for SyncBridge<T> {
         // Mirrors the `try_increment_if_exists` lock shape: the
         // inner-store method is `&self` (chunk-index critical section
         // only), so a read lock here is enough.
+        self.relied_on(&envelope.chunk_id);
         self.inner.read().register_ec_chunk(envelope, pool)
     }
 
@@ -458,6 +546,7 @@ impl<T: ChunkOps + Send + Sync + 'static> AsyncChunkOps for SyncBridge<T> {
         bytes: Vec<u8>,
     ) -> Result<(), ChunkError> {
         // GH #137: `&self` on the inner store → read lock here.
+        self.relied_on(chunk_id);
         self.inner
             .read()
             .write_fragment(chunk_id, fragment_index, bytes)
@@ -471,6 +560,7 @@ impl<T: ChunkOps + Send + Sync + 'static> AsyncChunkOps for SyncBridge<T> {
         pool: &str,
     ) -> Result<(), ChunkError> {
         // GH #137: `&self` on the inner store → read lock here.
+        self.relied_on(chunk_id);
         self.inner
             .read()
             .write_fragment_in_pool(chunk_id, fragment_index, bytes, pool)
@@ -504,8 +594,40 @@ impl<T: ChunkOps + Send + Sync + 'static> AsyncChunkOps for SyncBridge<T> {
         self.inner.read().list_fragments(chunk_id)
     }
 
+    async fn holds_fragment(&self, chunk_id: &ChunkId, fragment_index: u32) -> bool {
+        self.has(chunk_id, |s| s.holds_fragment(chunk_id, fragment_index))
+    }
+
     async fn holds_chunk_bytes(&self, chunk_id: &ChunkId) -> bool {
-        self.inner.read().holds_chunk_bytes(chunk_id)
+        self.has(chunk_id, |s| s.holds_chunk_bytes(chunk_id))
+    }
+
+    async fn free_dying(
+        &self,
+        chunk_id: &ChunkId,
+        then: std::time::Instant,
+    ) -> Result<bool, ChunkError> {
+        let Some(dying) = self.dying.as_ref() else {
+            return Ok(false);
+        };
+        // Looked at again under the store's exclusive lock. A write that comes
+        // after this look stores its bytes after the free.
+        self.fenced(chunk_id, |inner| {
+            if !dying.is_due(chunk_id, then) {
+                return Ok(false);
+            }
+            let freed = inner.reclaim(chunk_id)?;
+            dying.unmark(chunk_id);
+            Ok(freed)
+        })
+    }
+
+    async fn may_reclaim(&self) -> bool {
+        self.fence.as_ref().is_none_or(|f| f.reclaim_allowed())
+    }
+
+    async fn is_held(&self, chunk_id: &ChunkId) -> Held {
+        Held::of(self.has(chunk_id, |s| s.refcount(chunk_id).is_ok()))
     }
 
     async fn snapshot_pools(&self) -> Vec<crate::pool::AffinityPool> {

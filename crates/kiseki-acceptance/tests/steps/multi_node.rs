@@ -967,6 +967,117 @@ async fn when_same_body_two_keys(w: &mut KisekiWorld) {
     s.insert("c2_etag2".to_owned(), e2);
 }
 
+/// Content that no other scenario stores.
+fn body_of_its_own(len: usize) -> Vec<u8> {
+    let id = *uuid::Uuid::new_v4().as_bytes();
+    id.iter().copied().cycle().take(len).collect()
+}
+
+#[when("a client writes the same 1MB to a new bucket and to the default bucket through node-1")]
+async fn when_same_body_two_buckets(w: &mut KisekiWorld) {
+    let body = body_of_its_own(ONE_MEBIBYTE);
+    let mut etags = Vec::new();
+    when_create_fresh_bucket_on_node1(w).await;
+    let new = w.cluster.bucket.clone().expect("just created");
+    let key = unique_key();
+    for (which, bucket) in [("new", new), ("default", "default".to_owned())] {
+        let etag = {
+            let guard = cluster(w);
+            let n1 = guard.node(1);
+            let url = format!("{}/{bucket}/{key}", n1.s3_base);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let resp = n1.http.put(&url).body(body.clone()).send().await;
+                let resp = resp.expect("PUT reaches node-1");
+                if resp.status().is_success() {
+                    break resp.headers()["etag"].to_str().unwrap().replace('"', "");
+                }
+                let status = resp.status();
+                assert!(std::time::Instant::now() < deadline, "PUT {url}: {status}");
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        };
+        let s = &mut w.cluster.name_index_state;
+        s.insert(format!("two_buckets_{which}"), format!("{bucket}/{key}"));
+        etags.push(etag);
+    }
+    let (first, second) = (chunks_of(w, &etags[0]).await, chunks_of(w, &etags[1]).await);
+    assert_eq!(first, second, "one chunk, or the scenario shows nothing");
+    // Both are in the log and on every node before the delete.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while holders(w, &first[0]).await.len() < 3 {
+        assert!(std::time::Instant::now() < deadline, "not on every node");
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    let s = &mut w.cluster.name_index_state;
+    s.insert("two_buckets_chunk".to_owned(), first[0].clone());
+    w.cluster.expected_body = Some(body);
+}
+
+#[when(regex = r"^the object in the (new|default) bucket is deleted through node-1$")]
+async fn when_one_buckets_object_deleted(w: &mut KisekiWorld, which: String) {
+    let other = if which == "new" { "default" } else { "new" };
+    let s = &mut w.cluster.name_index_state;
+    let object = s[&format!("two_buckets_{which}")].clone();
+    let left = s[&format!("two_buckets_{other}")].clone();
+    s.insert("two_buckets_left".to_owned(), left);
+    let guard = cluster(w);
+    let n1 = guard.node(1);
+    let url = format!("{}/{object}", n1.s3_base);
+    let resp = n1.http.delete(&url).send().await.expect("DELETE");
+    assert!(resp.status().is_success(), "{}", resp.status());
+}
+
+#[then(regex = r"^after (\d+) seconds every node still holds the other object's chunk$")]
+async fn then_other_objects_chunk_stays(w: &mut KisekiWorld, secs: u64) {
+    tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+    let chunk = w.cluster.name_index_state["two_buckets_chunk"].clone();
+    let on = holders(w, &chunk).await;
+    assert_eq!(on.len(), 3, "the other object's chunk is left on {on:?}");
+}
+
+#[when("the other object is deleted through node-2")]
+async fn when_other_object_deleted(w: &mut KisekiWorld) {
+    let object = w.cluster.name_index_state["two_buckets_left"].clone();
+    let guard = cluster(w);
+    let n2 = guard.node(2);
+    let url = format!("{}/{object}", n2.s3_base);
+    let resp = n2.http.delete(&url).send().await.expect("DELETE");
+    assert!(resp.status().is_success(), "{}", resp.status());
+}
+
+#[then("within 30 seconds no node holds its chunk")]
+async fn then_no_node_holds_the_chunk(w: &mut KisekiWorld) {
+    let chunk = w.cluster.name_index_state["two_buckets_chunk"].clone();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let on = holders(w, &chunk).await;
+        if on.is_empty() {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "still on {on:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+#[then("the other object is read back from every node")]
+async fn then_other_object_reads(w: &mut KisekiWorld) {
+    let object = w.cluster.name_index_state["two_buckets_left"].clone();
+    let body = w.cluster.expected_body.clone().expect("written above");
+    let guard = cluster(w);
+    for n in guard.nodes() {
+        let url = format!("{}/{object}", n.s3_base);
+        let resp = n.http.get(&url).send().await.expect("GET");
+        let status = resp.status();
+        let got = resp.bytes().await.unwrap_or_default();
+        assert!(
+            status.is_success() && got == body,
+            "node-{}: {status}",
+            n.node_id
+        );
+    }
+}
+
 #[then("both keys share one chunk with refcount 2 on the leader")]
 async fn then_shared_refcount_two(w: &mut KisekiWorld) {
     let e1 = w.cluster.name_index_state["c2_etag1"].clone();
@@ -1811,13 +1922,15 @@ async fn when_kill_n_followers(w: &mut KisekiWorld, n: u64) {
 /// fabric quorum loss deterministic regardless of who won the election.
 #[then(regex = r"^a (\d+)MB S3 PUT to the leader fails with quorum lost$")]
 async fn then_put_to_leader_fails_quorum_lost(w: &mut KisekiWorld, mb: usize) {
-    let body = vec![0u8; mb * ONE_MEBIBYTE];
+    let body = body_of_its_own(mb * ONE_MEBIBYTE);
     let bucket = w
         .cluster
         .bucket
         .clone()
         .unwrap_or_else(|| "default".to_owned());
     let key = format!("bdd-quorum-lost-{}", uuid::Uuid::new_v4().simple());
+    w.cluster.key = Some(key.clone());
+    w.cluster.expected_body = Some(body.clone());
     let guard = cluster(w);
     let any = guard.nodes().next().expect("at least one node");
     let lid = leader_id_via(any)
@@ -1840,6 +1953,32 @@ async fn then_put_to_leader_fails_quorum_lost(w: &mut KisekiWorld, mb: usize) {
          wanted 5xx with `quorum lost` — the leader's fabric write quorum (min_acks=2) \
          must fail when both its peers' incoming fabric is denied",
     );
+}
+
+/// The nodes that hold data of a chunk, not only a record of it.
+async fn holders(w: &KisekiWorld, chunk: &str) -> Vec<u64> {
+    let guard = cluster(w);
+    let mut holders = Vec::new();
+    for n in guard.nodes() {
+        if inspect_chunk(n, chunk).await["fragment0_bytes"].is_u64() {
+            holders.push(n.node_id);
+        }
+    }
+    holders
+}
+
+#[then(regex = r"^the same S3 PUT to the leader succeeds and at least (\d+) nodes hold its chunk$")]
+async fn then_retry_gets_its_quorum(w: &mut KisekiWorld, need: usize) {
+    let key = w.cluster.key.clone().expect("a PUT before this");
+    let body = w.cluster.expected_body.clone().expect("a PUT before this");
+    let etag = put_body_to_leader(w, &key, &body).await;
+    for chunk in chunks_of(w, &etag).await {
+        let on = holders(w, &chunk).await;
+        assert!(
+            on.len() >= need,
+            "acknowledged with {chunk} on nodes {on:?}"
+        );
+    }
 }
 
 #[then(regex = r"^the leader's fabric_quorum_lost_total ticked at least (\d+)$")]

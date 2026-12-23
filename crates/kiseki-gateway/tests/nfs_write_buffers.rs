@@ -10,9 +10,12 @@ use std::time::Duration;
 #[path = "common/hydrate.rs"]
 #[allow(dead_code)] // `apply` is for tests whose log is a spy
 mod hydrate;
+#[path = "common/nodes.rs"]
+mod nodes;
 
 use kiseki_chunk::store::ChunkStore;
 use kiseki_chunk::{AsyncChunkOps, ChunkError};
+use kiseki_chunk_cluster::ec::EcStrategy;
 use kiseki_common::ids::{ChunkId, NamespaceId, NodeId, OrgId, ShardId};
 use kiseki_common::tenancy::KeyEpoch;
 use kiseki_composition::composition::CompositionStore;
@@ -29,6 +32,7 @@ use kiseki_gateway::nfs_xdr::{RpcCallHeader, XdrReader, XdrWriter};
 use kiseki_log::shard::ShardConfig;
 use kiseki_log::traits::LogOps;
 use kiseki_log::MemShardStore;
+use nodes::Nodes;
 
 type Fh = [u8; 32];
 type Ctx = NfsContext<Arc<InMemoryGateway>>;
@@ -41,6 +45,7 @@ const OK: u32 = 0;
 const EXIST: u32 = 17;
 const FBIG: u32 = 27;
 const STALE: u32 = 70;
+const DELAY: u32 = 10008;
 
 /// Chunks that can be told to take a while to arrive after they were read, and
 /// a disk that can be told to be full.
@@ -721,6 +726,26 @@ async fn a_refused_change_leaves_the_writes_before_it() {
         full.store(false, SeqCst);
         assert_eq!(c.commit(&fh).await, (OK, told[4..].to_vec()));
         assert_eq!(c.elsewhere(&gw, &name).await.unwrap(), mine);
+    }
+}
+
+/// Data that too few nodes can take now is kept, and the client is asked to try
+/// again.
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_wait_for_nodes_that_are_away() {
+    let nodes = Nodes::new(3, 2, EcStrategy::Replication { copies: 3 });
+    let gw = gateway_over(nodes.store(0).0);
+    for (i, c) in Client::both(&node(&gw)).iter().enumerate() {
+        let name = format!("f{i}");
+        let fh = c.open(&name).await;
+        let data = format!("data {i}").into_bytes();
+        let (_, told) = c.write(&fh, 0, &data).await;
+        nodes.only(&[0]);
+        assert_eq!(c.commit(&fh).await.0, DELAY);
+        nodes.all();
+        let (status, verifier) = c.commit(&fh).await;
+        assert_eq!((status, &verifier[..]), (OK, &told[4..]));
+        assert_eq!(c.elsewhere(&gw, &name).await.unwrap(), data);
     }
 }
 

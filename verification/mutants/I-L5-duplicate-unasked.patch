@@ -1,0 +1,11 @@
+diff --git a/crates/kiseki-chunk-cluster/src/lib.rs b/crates/kiseki-chunk-cluster/src/lib.rs
+--- a/crates/kiseki-chunk-cluster/src/lib.rs
++++ b/crates/kiseki-chunk-cluster/src/lib.rs
+@@ -1121,7 +1121,6 @@
+ 
+     async fn try_increment_if_exists(&self, chunk_id: &ChunkId) -> Result<Option<u64>, ChunkError> {
+         if self.local.refcount(chunk_id).await.is_err()
+-            || self.held_durably(*chunk_id).await != Held::Yes
+         {
+             return Ok(None);
+         }

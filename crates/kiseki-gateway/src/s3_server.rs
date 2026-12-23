@@ -448,6 +448,9 @@ fn gateway_error_fallback(e: crate::error::GatewayError) -> axum::response::Resp
         crate::error::GatewayError::TenantShredded(msg) => {
             s3_error_response(axum::http::StatusCode::GONE, "TenantShredded", &msg)
         }
+        crate::error::GatewayError::InvalidArgument(msg) => {
+            s3_error_response(axum::http::StatusCode::BAD_REQUEST, "InvalidArgument", &msg)
+        }
         other => (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             other.to_string(),

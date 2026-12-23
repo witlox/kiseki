@@ -582,21 +582,15 @@ fn committer_spawn_incorporates_intent_into_the_log() {
     n3.shutdown();
 }
 
-/// GH #241 / chunk-storage.feature:141 (bdd run 27316155103) — a DELETE's
-/// `DecrementChunkRefcount` racing its PUT's async Create incorporation
-/// must still converge the `cluster_chunk_state` row to refcount 0 +
-/// tombstoned.
+/// GH #241: a DELETE that comes right after the acknowledgement of its object's
+/// PUT releases the chunk.
 ///
-/// The production shape this pins: an S3 PUT fast-acks once
-/// `put_intent_and_fan` reaches quorum (ADR-047); the row that the
-/// decrement targets is only created when the leader's committer
-/// supervisor incorporates the Create intent — one ~50 ms drain tick
-/// (pipelined per #230) later. The BDD scenario DELETEs ~9 ms after the
-/// PUT ack, so the decrement commits FIRST and, pre-fix, no-opped on the
-/// missing row; the create then materialized it at refcount 1 — leaked
-/// forever (the scenario's 30 s poll times out). With the parked-decrement
-/// fix the decrement waits in the SM and drains at create-apply, so this
-/// test converges in EITHER ordering of the race.
+/// An S3 PUT is acknowledged once `put_intent_and_fan` reaches its quorum
+/// (ADR-047). The chunk's row is made only when the leader's supervisor
+/// incorporates the intent, one drain tick later. A decrement that found no
+/// row would be ignored, and the chunk would never be freed. So every delete
+/// first asks the shard for its read barrier (`await_delete_floor` in the
+/// gateway), which incorporates what is pending, as this test does.
 #[test]
 #[ignore = "slow: 3-node Raft election + committer-supervisor incorporate race; flakes under CI workspace-parallel load"]
 fn delete_racing_async_create_converges_refcount_to_zero() {
@@ -646,10 +640,11 @@ fn delete_racing_async_create_converges_refcount_to_zero() {
     rt.block_on(leader.put_intent_and_fan(test_shard(), intent))
         .expect("quorum intent-write should succeed");
 
-    // 2. The DELETE, immediately after the ack (the BDD scenario gap is
-    //    ~9 ms; the committer drain tick is 50 ms, so the decrement
-    //    commits before the Create incorporation with near certainty).
-    //    Retry the typed ForwardToLeader hint like the #242 forwarder.
+    // 2. The DELETE, immediately after the ack: the barrier, then the
+    //    decrement. Retry the typed ForwardToLeader hint like the #242
+    //    forwarder.
+    rt.block_on(LogOps::read_barrier(leader, test_shard()))
+        .expect("read barrier");
     let mut target = leader_id;
     let mut tombstoned_now = false;
     for _ in 0..10 {
@@ -671,9 +666,8 @@ fn delete_racing_async_create_converges_refcount_to_zero() {
     }
     eprintln!("[repro] decrement committed (tombstoned_now={tombstoned_now})");
 
-    // 3. The invariant the BDD scenario asserts: within 30 s the row
-    //    exists with refcount 0 + tombstoned on the leader. Pre-fix the
-    //    row converges to refcount=1/!tombstoned instead (the leak).
+    // 3. The invariant the BDD scenario asserts: within 30 s the row has
+    //    refcount 0 and is tombstoned on the leader.
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut last: Option<kiseki_log::raft::state_machine::ClusterChunkStateEntry> = None;
     loop {

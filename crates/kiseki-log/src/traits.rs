@@ -213,8 +213,8 @@ pub trait LogOps: Send + Sync {
     }
 
     /// Decrement a chunk's `cluster_chunk_state` refcount — Phase 16b.
-    /// On reaching zero the entry is tombstoned and the leader is
-    /// expected to fan `DeleteFragment` out to its placement list.
+    /// On reaching zero the entry is tombstoned, and each node's reclaim
+    /// sweep hears of it ([`Self::take_tombstoned_chunks`]).
     /// Phase 16c returns `true` iff this call transitioned the entry
     /// to tombstoned; default `Ok(false)` keeps existing in-memory
     /// implementations side-effect-free.
@@ -463,6 +463,25 @@ pub trait LogOps: Send + Sync {
         _chunk_id: ChunkId,
     ) -> Result<Option<ClusterChunkStateEntry>, LogError> {
         Ok(None)
+    }
+
+    /// Whether this log counts chunk references per shard. Where it does,
+    /// only its rows decide what a node may free (I-C2). Where it does not,
+    /// the chunk store's own refcount does.
+    fn counts_chunk_references(&self) -> bool {
+        false
+    }
+
+    /// The chunks whose row on this node's replica of the shard lost its
+    /// last reference since the last call. After a restart, all of them.
+    ///
+    /// # Errors
+    /// Shard lookup failure.
+    async fn take_tombstoned_chunks(
+        &self,
+        _shard_id: ShardId,
+    ) -> Result<Vec<(OrgId, ChunkId)>, LogError> {
+        Ok(Vec::new())
     }
 
     /// Phase 16c step 3: iterate every `cluster_chunk_state` row on

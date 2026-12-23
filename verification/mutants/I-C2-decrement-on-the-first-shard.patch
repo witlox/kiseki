@@ -1,0 +1,15 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2714,7 +2714,10 @@
+                 append_error("delete delta emit", &e)
+             })?;
+             tracing::debug!("gateway delete: delete delta committed");
+-            counted_on = Some((Arc::clone(log), routed_shard));
++            counted_on = Some((
++                Arc::clone(log),
++                kiseki_common::ids::ShardId(uuid::Uuid::from_u128(1)),
++            ));
+         }
+ 
+         // Local delete only after the cluster has the tombstone.

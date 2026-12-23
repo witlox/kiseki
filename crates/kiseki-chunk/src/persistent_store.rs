@@ -28,6 +28,9 @@ use crate::persistent::FjallMetaStore;
 use crate::pool::AffinityPool;
 use crate::store::ChunkOps;
 
+/// `data + parity` are two `u8`s (`EcStrategy::Ec`).
+const MAX_FRAGMENT_INDEX: u32 = 2 * u8::MAX as u32;
+
 /// Compile-time assertion: `ChunkId` must be exactly 32 bytes.
 const _: () = assert!(std::mem::size_of::<ChunkId>() == 32);
 
@@ -1118,6 +1121,9 @@ impl ChunkOps for PersistentChunkStore {
             for ext in &entry.extents {
                 let _ = self.device.free(ext);
             }
+            if let Some(mut p) = self.pools.get_mut(entry.record.pool_name.as_str()) {
+                p.used_bytes = p.used_bytes.saturating_sub(entry.record.data_bytes);
+            }
             anything_removed = true;
         }
         // Per-fragment path (EC, server.put_fragment for fragment_index>0).
@@ -1127,11 +1133,10 @@ impl ChunkOps for PersistentChunkStore {
                 .fragments
                 .lock()
                 .lock_or_die("persistent_store.fragments");
-            let keys: Vec<(ChunkId, u32)> = fragments
-                .keys()
-                .filter(|(c, _)| c == chunk_id)
-                .copied()
-                .collect();
+            // Looked up one by one: a walk over all fragments of the node
+            // would hold the lock too long for each chunk freed.
+            let keys = (0..=MAX_FRAGMENT_INDEX).map(|i| (*chunk_id, i));
+            let keys: Vec<_> = keys.filter(|k| fragments.contains_key(k)).collect();
             let mut extents = Vec::with_capacity(keys.len());
             let mut indices = Vec::with_capacity(keys.len());
             for k in keys {
@@ -1158,6 +1163,18 @@ impl ChunkOps for PersistentChunkStore {
         Ok(anything_removed)
     }
 
+    fn reclaim(&mut self, chunk_id: &ChunkId) -> Result<bool, ChunkError> {
+        let held = {
+            let chunks = self.chunks.lock().lock_or_die("persistent_store.chunks");
+            let entry = chunks.get(chunk_id);
+            entry.is_some_and(|e| !e.record.retention_holds.is_empty())
+        };
+        if held {
+            return Err(ChunkError::RetentionHoldActive(*chunk_id));
+        }
+        self.delete_chunk_force(chunk_id)
+    }
+
     /// A live record with extents, or a genuinely empty chunk (an empty
     /// file: `data_bytes == 0`). An EC writer's dedup record has
     /// `data_bytes > 0` and no extents: it holds no bytes.
@@ -1179,6 +1196,13 @@ impl ChunkOps for PersistentChunkStore {
             .filter(|(cid, _)| *cid == target)
             .map(|(_, idx)| *idx)
             .collect()
+    }
+
+    fn holds_fragment(&self, chunk_id: &ChunkId, fragment_index: u32) -> bool {
+        self.fragments
+            .lock()
+            .lock_or_die("persistent_store.fragments")
+            .contains_key(&(*chunk_id, fragment_index))
     }
 
     fn snapshot_pools(&self) -> Vec<crate::pool::AffinityPool> {

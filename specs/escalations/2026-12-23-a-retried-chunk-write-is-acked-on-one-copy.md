@@ -1,8 +1,9 @@
 # A chunk write that is tried again after it lost its quorum is acknowledged without one
 
-**Status:** OPEN. Next item after the NFS write buffers.
-**Found:** 2026-12-23, by the third adversary review of the NFS write buffers. Established by reading;
-the reproduction is owed as the first step of the fix.
+**Status:** FIX BUILT on `fix/retried-chunk-write`, second review owed. All forms below were reproduced first.
+What was built is in `specs/implementation/enforcement-parity.md`, "I-L5: a chunk write that is tried again gets
+its quorum" and "I-C2: each node frees its own copy".
+**Found:** 2026-12-23, by the third adversary review of the NFS write buffers.
 **Severity:** High. Acknowledged data can be lost with one node (I-L5, I-CS1).
 **Applies to:** S3 PUT, native writes, NFS and FUSE; replication (clusters of 2 to 5 nodes) and erasure coding
 (6 or more).
@@ -31,31 +32,25 @@ A chunk that reached its quorum, but whose delta failed, is safe but also gets n
 
 `upload_part` always asks the peers, but on a retry its chunk is "not new" and gets no row either.
 
-## Suspected beside it: a delete in one bucket leaves another bucket's object with one copy
+## Beside it: a delete in one bucket leaves another bucket's object with one copy
 
-Read, not run. A chunk's id is the same in all of a tenant's namespaces, but its row is kept per shard, and each
-namespace has a shard of its own. An object in bucket B with the content of one in bucket A is a duplicate:
-the peers are not told, and B's shard gets no row. Deleting A's object takes the row in A's
-shard to zero, and `delete_distributed` makes every peer give up its only reference. B's object then
-has the copy of the node that took both writes, and no row to repair it from. If a three-node
-test shows it, it contradicts I-C2 too.
+**Reproduced 2026-12-23**, both ways round, by two `@lemma:I-C2` scenarios in `chunk-storage.feature`.
+A chunk's id is the same in all of a tenant's namespaces, but its row is kept per shard, and each
+namespace has a shard of its own. The delete lowered the row of the bootstrap shard, whichever shard had
+the reference, and at zero `delete_distributed` made every peer drop its copy. The other object was left
+with the copy of one node. This contradicts I-C2.
 
 ## What it contradicts
 
 This contradicts the I-L5 row in `specs/architecture/enforcement-map.md`: its bridge assumes that a chunk
 is referenced only after its gate said "durable". The row is WIRED, not ENFORCED, until this is fixed.
 
-**Default (architect):** a chunk that is present locally counts as stored only once this node has seen it reach
-its quorum. A fragment that came from another node is no such evidence. Without it, after a
-restart for example, the write goes to the peers again.
+**Default (architect), as built:** a chunk that is present counts as stored only if enough nodes hold it now, which
+the node asks them. The first default, "once this node has seen it reach its quorum", was dropped: a
+remembered fact goes stale when a peer gives up its copy.
 
-**To settle before building it:**
-- A chunk written again is "new" to the delta, so it can get a row in a second shard. Two rows count their
-  references apart, and the one that reaches zero first deletes the fragments, as in the section above.
-- With erasure coding, a second attempt seals the content with another nonce. Fragments of two attempts must
-  not be mixed in one object.
-- Every failed attempt adds one to the local refcount.
-- `ChunkError::QuorumLost` should become `ServiceUnavailable`, so that S3 answers 503 and NFS keeps the
-  client's data and asks it to come back. It was built and taken out again, because it leads clients
-  into this fault. `upload_part` does not use the same mapping.
-- A test's fake store must keep the local copy when the quorum fails, as the real one does.
+**The points to settle, settled:**
+- Two rows in two shards: no row alone frees anything any more; a node looks at all shards.
+- Fragments of two attempts fit together under one system key (ADR-003 Rev 2). Across a rotation: #562.
+- A failed attempt's extra local reference no longer matters where the log counts references.
+- `QuorumLost` is `ServiceUnavailable`, for `upload_part` too. pNFS and FUSE are owed.

@@ -325,6 +325,17 @@ impl LogOps for SealedLog {
             .await
     }
 
+    fn counts_chunk_references(&self) -> bool {
+        self.inner.counts_chunk_references()
+    }
+
+    async fn take_tombstoned_chunks(
+        &self,
+        shard_id: ShardId,
+    ) -> Result<Vec<(OrgId, ChunkId)>, LogError> {
+        self.inner.take_tombstoned_chunks(shard_id).await
+    }
+
     async fn cluster_chunk_state_iter(
         &self,
         shard_id: ShardId,

@@ -1759,6 +1759,20 @@ pub async fn run_main(
     // set, otherwise in-memory. Wrapped via SyncBridge so it satisfies
     // AsyncChunkOps — the cluster fabric and the gateway both consume the
     // async surface (Phase 16a, D-7).
+    // I-C2: how long a chunk no object uses is kept before its bytes go.
+    let grace = std::env::var("KISEKI_CHUNK_RECLAIM_GRACE_S");
+    let grace = grace.ok().and_then(|s| s.parse().ok());
+    let grace = grace.map_or(kiseki_chunk::dying::DEFAULT_GRACE, |s| {
+        std::time::Duration::from_secs(s)
+    });
+    if grace < kiseki_chunk::dying::SAFE_GRACE {
+        tracing::warn!(
+            grace_s = grace.as_secs(),
+            safe_s = kiseki_chunk::dying::SAFE_GRACE.as_secs(),
+            "KISEKI_CHUNK_RECLAIM_GRACE_S is so short that it must be the same on every node",
+        );
+    }
+    let dying_chunks = Arc::new(kiseki_chunk::dying::DyingChunks::new(grace));
     let local_chunk_store: Arc<dyn kiseki_chunk::AsyncChunkOps> = if let Some(ref dir) =
         cfg.data_dir
     {
@@ -1876,28 +1890,24 @@ pub async fn run_main(
             "chunk store: persistent (raw block, group commit)",
         );
         Arc::new(
-            kiseki_chunk::SyncBridge::new(store).with_reclaim_fence(Arc::clone(&reclaim_fence)),
+            kiseki_chunk::SyncBridge::new(store)
+                .with_reclaim_fence(Arc::clone(&reclaim_fence))
+                .with_dying(Arc::clone(&dying_chunks)),
         )
     } else {
         tracing::info!("chunk store: in-memory (no persistence)");
         Arc::new(
             kiseki_chunk::SyncBridge::new(kiseki_chunk::ChunkStore::new())
-                .with_reclaim_fence(Arc::clone(&reclaim_fence)),
+                .with_reclaim_fence(Arc::clone(&reclaim_fence))
+                .with_dying(Arc::clone(&dying_chunks)),
         )
     };
 
-    // GH #36 — periodic chunk GC. `decrement_refcount` (called by the
-    // gateway delete path on NFS REMOVE / S3 DELETE / FUSE unlink)
-    // drops the refcount, but the actual device-extent reclamation
-    // happens inside `AsyncChunkOps::gc()` which sweeps chunks whose
-    // refcount has reached 0 (and have no retention holds) and calls
-    // `device.free()` on each extent. Without this task the bitmap
-    // allocator's free list bled out on the GCP 2026-05-15 perf
-    // cluster — ~200 GB of cumulative writes filled every node despite
-    // every fio file having been `rm`-ed between runs. `largest_free_
-    // blocks=64` (256 KiB) was the smoking gun: the free list had
-    // collapsed into singleton tail-extents because reclaimed space
-    // never returned.
+    // GH #36 — the periodic chunk sweep, which is what gives device space
+    // back. Where the log counts chunk references (every Raft store), the
+    // rows of all shards decide what is freed (`ReclaimSweep`). `gc` frees what
+    // the node's own refcount says is unused: chunks that moved into a slab
+    // (ADR-048), and everything where no log counts references.
     //
     // Cadence: 60 s default, override via `KISEKI_CHUNK_GC_INTERVAL_S`.
     // Cheap when there's nothing to do — `gc()` is an in-memory
@@ -1906,6 +1916,15 @@ pub async fn run_main(
     // garbage.
     {
         let gc_store = Arc::clone(&local_chunk_store);
+        let sweep = raft_shard_store_for_admin.as_ref().map(|store| {
+            let hosted = Arc::clone(store);
+            kiseki_chunk_cluster::ReclaimSweep::new(
+                Arc::clone(&log_store) as Arc<dyn kiseki_log::LogOps>,
+                Arc::clone(&local_chunk_store),
+                Arc::clone(&dying_chunks),
+                Arc::new(move || hosted.shard_ids()),
+            )
+        });
         let gc_interval_s = std::env::var("KISEKI_CHUNK_GC_INTERVAL_S")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
@@ -1919,9 +1938,15 @@ pub async fn run_main(
             tick.tick().await;
             loop {
                 tick.tick().await;
-                let freed = gc_store.gc().await;
+                let mut freed = gc_store.gc().await;
+                if let Some(ref sweep) = sweep {
+                    match sweep.run_once().await {
+                        Ok(n) => freed += n,
+                        Err(e) => tracing::warn!(error = %e, "chunk reclaim: postponed"),
+                    }
+                }
                 if freed > 0 {
-                    tracing::info!(freed_chunks = freed, "chunk GC swept refcount-0 chunks");
+                    tracing::info!(freed_chunks = freed, "chunk GC freed unused chunks");
                 } else {
                     tracing::debug!("chunk GC: nothing to reclaim");
                 }
@@ -2916,6 +2941,7 @@ pub async fn run_main(
             // size-derived `copies` so a 6-node Replication-3 cluster
             // doesn't list all 6 nodes in every cluster_chunk_state row.
             .with_target_copies(usize::from(durability.copies))
+            .with_reclaim_grace(grace)
             // ADR-040 §D7 + §D10 / F-4 closure: thread the read-path
             // retry counters (`kiseki_gateway_read_retry_total` and
             // `kiseki_gateway_read_retry_exhausted_total`) into the

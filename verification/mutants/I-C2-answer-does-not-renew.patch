@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-chunk/src/async_ops.rs b/crates/kiseki-chunk/src/async_ops.rs
+--- a/crates/kiseki-chunk/src/async_ops.rs
++++ b/crates/kiseki-chunk/src/async_ops.rs
+@@ -384,7 +384,7 @@
+     fn has(&self, chunk_id: &ChunkId, ask: impl FnOnce(&T) -> bool) -> bool {
+         let inner = self.inner.read();
+         let has = ask(&inner);
+-        if has {
++        if false {
+             self.relied_on(chunk_id);
+         }
+         has

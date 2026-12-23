@@ -76,8 +76,9 @@ Tenant KEK (wraps system DEK derivation parameters per tenant)
   node caches them for `KISEKI_TENANT_KEY_TTL_SECS` (default 60, clamped
   to 5-300 s, I-K15), and cached plaintext never outlives that entry.
   Without tenant keys a node refuses the tenant's reads and writes. One
-  server process holds every tenant's keys it serves: the shared-process
-  half of I-T3 is not met (#364).
+  server process holds every tenant's keys it serves; I-O3 allows that on
+  condition that the cache is locked in memory and kept out of core dumps
+  (D26c).
 - **Tenant root**: Per tenant, never leaves the keyserver unwrapped
   except into a storage node's cache. The tenant's dedup key and chunk
   secret scope derive from it, so chunk ids are tenant-scoped.
@@ -269,18 +270,14 @@ Kiseki: destroying the tenant KEK renders all tenant data unreadable.
 > [`2026-12-15-shipped-surfaces-violate-the-theorem.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-15-shipped-surfaces-violate-the-theorem.md)).
 > `kiseki-admin keys shred` is refused (D26a-iii, 2026-12-19). Before
 > that it recorded a crypto-shred audit event and destroyed nothing. For an Internal-mode tenant the keyserver is the KMS,
-> and no operator path reaches its `ShredTenantKeys` (#363). Data you
-> shred through Kiseki today remains readable.
+> and an operator reaches it with `kiseki-admin keys break-glass` (D26a).
+> The destroyed key is not erased from the keyserver's disk (#362).
 > Destroy the key at the tenant's own KMS, and treat cache wipe and
 > gateway decrypt-cache invalidation as unverified
 > ([`2026-12-13-comments-that-claim-wiring-that-does-not-exist.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-13-comments-that-claim-wiring-that-does-not-exist.md) §1).
 
-> **Warning — retention holds do not block GC.** I-C2b says ciphertext
-> is collected only when refcount = 0 **and** no retention hold is
-> active. The hold check is not enforced on the GC path (B2 in
-> [`2026-12-11-proven-rules-not-enforced.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-11-proven-rules-not-enforced.md);
-> ADR-051 accepted, not built). A legal hold set through Kiseki will not
-> keep unreferenced chunks on disk.
+Retention holds block GC (I-C2b, ADR-051): a node does not free a chunk
+that is under a hold.
 
 ### Process (specified)
 
@@ -297,8 +294,7 @@ Kiseki: destroying the tenant KEK renders all tenant data unreadable.
 - **Data is semantically deleted**: No component can decrypt the tenant's
   data because the KEK is destroyed.
 - **Ciphertext remains on disk**: Physical GC runs separately when chunk
-  refcount = 0 AND no retention hold is active (I-C2b — hold check not
-  enforced, see the warning above).
+  refcount = 0 AND no retention hold is active (I-C2b).
 - **Audit trail preserved**: the keyserver records each shred in the
   storage cluster's replicated audit log, in the tenant's trail.
 
@@ -310,8 +306,7 @@ If retention holds are needed, they must be set before crypto-shred:
 Set retention hold -> Crypto-shred -> Hold expires -> GC eligible
 ```
 
-This is meant to prevent a race between crypto-shred and GC (I-C2b).
-Since GC ignores holds today, the ordering protects nothing yet.
+This prevents a race between crypto-shred and GC (I-C2b).
 
 ### Detection latency
 

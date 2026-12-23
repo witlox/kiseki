@@ -176,9 +176,10 @@ df -h /var/lib/kiseki
 3. **Evacuate** — not available: evacuation moves no data. See the
    device warning [below](#device-evacuation).
 4. **Delete data**: Remove compositions/objects to free space. Chunk GC
-   runs every `KISEKI_CHUNK_GC_INTERVAL_S` seconds (default 60).
-   Retention holds are **not** honoured by GC today (I-C2b, B2 in
-   [`2026-12-11-proven-rules-not-enforced.md`](https://github.com/witlox/kiseki/blob/main/specs/escalations/2026-12-11-proven-rules-not-enforced.md)).
+   runs every `KISEKI_CHUNK_GC_INTERVAL_S` seconds (default 60) and frees
+   a chunk `KISEKI_CHUNK_RECLAIM_GRACE_S` seconds (default 300) after its
+   last reference is gone, or after a write last asked for it. It frees nothing while a shard has no leader.
+   A chunk under a retention hold stays (I-C2b).
 5. **Adjust thresholds** if the defaults are too conservative for your
    deployment:
    ```bash
