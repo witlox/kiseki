@@ -1007,6 +1007,12 @@ impl OpenRaftLogStore {
             .cloned()
     }
 
+    /// Keep everyone else from the shard's state until the guard is dropped.
+    #[cfg(test)]
+    pub(crate) async fn hold_state(&self) -> tokio::sync::OwnedMutexGuard<ShardSmInner> {
+        Arc::clone(&self.state).lock_owned().await
+    }
+
     /// See [`crate::traits::LogOps::take_tombstoned_chunks`].
     pub async fn take_tombstoned_chunks(
         &self,

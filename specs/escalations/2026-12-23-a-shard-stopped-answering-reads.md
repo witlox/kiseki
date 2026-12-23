@@ -1,7 +1,9 @@
 # A shard stopped answering reads and did not recover
 
-**Status** (2026-12-23): **open.** Seen once in 8 runs. A fault that can cause
-most of it is found and fixed (below); that it was the cause is not shown.
+**Status** (2026-12-23): **the likely cause is found and fixed** ("The deadlock",
+below): it explains every observation, was made to happen on a real cluster, and is
+gone with the fix. That this one sighting was it cannot be shown, so #548 stays open
+until the full suite has run without it for a while.
 **From**: adversary (second pass on I-V5)
 **Clause**: (P), progress. No wrong answer was seen.
 
@@ -18,6 +20,31 @@ most of it is found and fixed (below); that it was the cause is not shown.
 - Seven other runs, six unmodified and one with a later fix, did not show it.
   The mutant only removes a wait, so the reviewer suspects an older fault. That
   has not been shown. No thread stacks were taken.
+
+## The deadlock (2026-12-23)
+
+Found because the full suite in CI stopped twice in three runs at the volume scenario
+(GH #255): one of three shard leaders went silent and its writes were never answered.
+
+1. A loop in `runtime.rs` (ADR-030, every 60 s) reads a shard's state, which gives the
+   state lock to the next in line. If that is a task of the same runtime, tokio runs
+   it next **on the same worker**, and no other worker may take it over.
+2. The loop then calls `submit_shard_config`, which blocks that worker until a Raft
+   commit is applied (`RaftShardStore::run_blocking`).
+3. Applying needs the state lock. It belongs to a task that cannot run. The shard
+   never applies anything again, while its heartbeats go on.
+
+It needs a new inline threshold for a shard led here at the moment another task waits
+for its state. The loop is as old as ADR-030. The reclaim sweep of the I-C2 branch, also
+every 60 s from the start of the node, waits for the same lock and made it likely.
+
+- *Shown on a cluster:* the server from before the fix with both loops at 1 s hangs in
+  the volume scenario; the stack of the stuck worker is
+  `run_main → submit_shard_config → JoinHandle::join`.
+- *Fixed:* `run_blocking` tells tokio that the worker blocks (`block_in_place`), so its
+  tasks move to another one. It covers splits and merges from the admin service too.
+- *Test:* `a_blocking_call_lets_the_next_in_line_for_the_state_run` fails every time
+  without it.
 
 ## Consequence if it is real
 

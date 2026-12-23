@@ -1578,12 +1578,9 @@ impl RaftShardStore {
     pub fn initialize_shard(&self, shard_id: ShardId) -> Result<(), LogError> {
         let store = self.get_shard(shard_id)?;
         let peers = self.voter_peers(shard_id);
-        let handle = self.rt.handle().clone();
-        let res = std::thread::spawn(move || {
-            handle.block_on(async move { store.initialize_membership(&peers).await })
-        })
-        .join()
-        .map_err(|_| LogError::Unavailable)?;
+        let res = self.run_blocking(&store, move |s| {
+            Box::pin(async move { s.initialize_membership(&peers).await })
+        })?;
         if res.is_ok() {
             tracing::info!(
                 shard_id = %shard_id.0,
@@ -1668,9 +1665,23 @@ impl RaftShardStore {
     {
         let s = Arc::clone(store);
         let handle = self.rt.handle().clone();
-        std::thread::spawn(move || handle.block_on(f(s)))
-            .join()
-            .map_err(|_| LogError::Unavailable)
+        let call = move || {
+            std::thread::spawn(move || handle.block_on(f(s)))
+                .join()
+                .map_err(|_| LogError::Unavailable)
+        };
+        // The task that this worker would run next may have just been given
+        // the lock that the call waits for, and no other worker takes it over
+        // unless this one says that it blocks.
+        let caller = tokio::runtime::Handle::try_current();
+        let on_workers = |h: tokio::runtime::Handle| {
+            h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        };
+        if caller.is_ok_and(on_workers) {
+            tokio::task::block_in_place(call)
+        } else {
+            call()
+        }
     }
 
     /// Sync helper for `OpenRaftLogStore::shard_health` from sync
@@ -3420,6 +3431,42 @@ mod tests {
             ShardState::Healthy,
             "a refused split must leave the source as it was"
         );
+    }
+
+    /// A task that gives the state lock to another one and then makes a
+    /// blocking call must not keep that one from running: the call needs the
+    /// lock too, and the shard would stand still for good.
+    #[test]
+    fn a_blocking_call_lets_the_next_in_line_for_the_state_run() {
+        let (done, ended) = std::sync::mpsc::channel();
+        // A thread of its own, so that a deadlock fails the test.
+        std::thread::spawn(move || {
+            let store = Arc::new(RaftShardStore::new(1, BTreeMap::new(), None));
+            let (id, tenant) = (shard(0x5021), OrgId(uuid::Uuid::from_u128(7)));
+            store.create_shard(id, tenant, NodeId(1), ShardConfig::default(), None);
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            // It owns a runtime, which must not end on a worker.
+            let _outlives_the_tasks = Arc::clone(&store);
+            // Spawned, so that it runs on a worker.
+            let blocking = rt.spawn(async move {
+                let held = store.get_shard(id).unwrap().hold_state().await;
+                let next = Arc::clone(&store);
+                let next = tokio::spawn(async move { next.take_tombstoned_chunks(id).await });
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                drop(held);
+                let found = store.shard_tenant(id);
+                next.await.unwrap().unwrap();
+                found
+            });
+            let found = rt.block_on(blocking).unwrap();
+            done.send(found == Some(tenant)).unwrap();
+        });
+        let right = ended.recv_timeout(Duration::from_secs(20));
+        assert_eq!(right, Ok(true), "Err: neither task got further");
     }
 
     // --- watermark_advance_decision (P3 / I-L4) --------------------------

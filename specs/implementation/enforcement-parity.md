@@ -17055,3 +17055,20 @@ An independent review of #534 refused the first version, and was right:
 - **Older:** a stopped follower's storage error was read as a partial success. *Fixed.*
 
 What is owed is listed in the escalation.
+
+### A blocked worker stopped a shard for good (2026-12-23, `fix/retried-chunk-write`)
+
+Not a lemma: progress (P). Two of three full runs in CI on the I-C2 branch hung in the
+12,000-object scenario; `main` had passed ten. It was not a flake: the branch's sweep made
+an older deadlock likely. Cause, proof and fix are in
+`specs/escalations/2026-12-23-a-shard-stopped-answering-reads.md`, which it probably explains
+as well (#548). The scenario passed on its own, in a debug build and in release, because
+it ended before a sweep was due.
+
+*Checked (2026-12-23):* with both loops at 1 s the server from before the fix hangs, and the fixed one passes 2 of 2.
+Mutant `raft-blocking-call-holds-its-worker`: killed. `make` rc=0; slow unit tests 37 of 37. The full
+suite in CI on this commit is still to come.
+
+*Kept for next time:* a scenario that fails twice in the same way is a fault until a stack
+says otherwise; and a local run repeats CI only with a disk as fast as CI's and with the
+features that run before it.

@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-log/src/raft_shard_store.rs b/crates/kiseki-log/src/raft_shard_store.rs
+--- a/crates/kiseki-log/src/raft_shard_store.rs
++++ b/crates/kiseki-log/src/raft_shard_store.rs
+@@ -1678,7 +1678,7 @@
+             h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+         };
+         if caller.is_ok_and(on_workers) {
+-            tokio::task::block_in_place(call)
++            call()
+         } else {
+             call()
+         }
