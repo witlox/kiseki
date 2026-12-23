@@ -16967,6 +16967,8 @@ row, and the delete then told every peer to drop its copy. `main` before this br
   periods from 120 s up; below that the node warns that all must have the same.
 - **The decrement goes to the shard the delete went to.** One without a row is ignored. This reverses GH #241's
   parking: every delete meets the read barrier first, and a parked decrement took a later write's reference.
+  The slow test `delete_racing_async_create_converges_refcount_to_zero` decremented without that barrier and failed
+  in the first full run of #564; it now asks for it, as every delete does.
 - **A multipart upload checks at completion that its parts are still held:** parts have no row until then. If one is
   gone the client must upload it again (400); if too few nodes answer it asks again later (503).
 
