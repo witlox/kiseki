@@ -1337,15 +1337,15 @@ impl ServerImpl {
     }
 
     /// Native `CompleteMultipart` handler — finalises a multipart
-    /// upload. The server reassembles the buffered parts in part-
-    /// number order and writes a single composition atomically.
+    /// upload. The object is every part uploaded, in the order of their
+    /// numbers, written as one composition. The request's part list is not
+    /// looked at: a gap or an `ETag` that does not match is not refused.
     ///
     /// # Errors
-    /// `Status::InvalidArgument` for malformed control / `upload_id`
-    /// / part list; `Status::PermissionDenied` on SAN mismatch;
-    /// `Status::NotFound` for an unknown `upload_id`;
-    /// `Status::FailedPrecondition` on a part-number gap or `ETag`
-    /// mismatch; `Status::Unavailable` on gateway-side write failure.
+    /// `Status::InvalidArgument` for malformed control / `upload_id`,
+    /// or when a part's data is gone; `Status::PermissionDenied` on SAN
+    /// mismatch; `Status::NotFound` for an unknown `upload_id`;
+    /// `Status::Unavailable` on gateway-side write failure.
     pub async fn complete_multipart(
         &self,
         principal: &dyn kiseki_proto::native_contract::RequestPrincipal,

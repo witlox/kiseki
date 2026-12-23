@@ -17011,7 +17011,7 @@ shows; sending several pieces again.
 - A duplicate's row ignores a relocation of the chunk. Default: placement comes from the overrides first.
 - pNFS answers `NFS4ERR_IO` and FUSE `EIO` for a lost quorum. Default: DELAY, and a retry in the client.
 - The held check asks per piece, one after another. Default: side by side, as completion does.
-- A part number uploaded twice puts the data in the object twice. Next small item.
+- ~~A part number uploaded twice puts the data in the object twice.~~ Fixed, with a worse one beside it: next section.
 - A multipart upload that runs longer than the grace period, with content that was deleted just before it or before a
   restart, can lose an early part; completion then answers 400. Default: the gateway asks for the parts of its
   open uploads while they are dying. A completion that stalls for over 60 s and finds a part gone answers 503, but
@@ -17026,6 +17026,17 @@ shows; sending several pieces again.
 - Found beside it (triage of the open issues, read, not run): the hydrator skips a delta it cannot decrypt for
   good (`DeltaCodecError::Undecryptable` → `PermanentSkip`), so a node with a wrong key can miss an acknowledged
   write (I-CP6, #368). Default: halt and alarm; skip only a shredded tenant's deltas.
+
+**Multipart parts were joined in the order they arrived (2026-12-23).** Found while fixing the doubled part. S3 clients
+upload parts side by side, so an object could be acknowledged with its data in the wrong order, on every surface that
+has multipart (S3 and native). Every test uploaded in order. An upload now has each number once, in the order of the
+numbers, and of two parts with the same number the later one.
+- Test: `parts_make_the_object_in_the_order_of_their_numbers` (over HTTP; it read `ten.old.one.two, again.ten.`
+  before). The 6-node multipart scenario now sends its parts last to first, and one of them twice.
+- Mutants, KILLED: `multipart-parts-in-arrival-order`, `multipart-part-twice`.
+- Objects written before this fix cannot be told apart from good ones. There are no installations.
+- Owed: `CompleteMultipartUpload`'s list of parts is ignored, natively too. S3 makes the object from the listed parts
+  only and refuses one whose ETag does not match. Default: do that; a completion without a list takes every part.
 
 **Issues closed (2026-12-23, agreed with the owner):** #107, #109, #110, #115, #124, #129, #132, #133, #138, #177,
 #200, #207, #208, #226, #228, #229, #239, #266, #273, #335, #364, #370, #371. #339 and #363 stay open: no

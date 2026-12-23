@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-composition/src/multipart.rs b/crates/kiseki-composition/src/multipart.rs
+--- a/crates/kiseki-composition/src/multipart.rs
++++ b/crates/kiseki-composition/src/multipart.rs
+@@ -67,7 +67,7 @@
+         let number = part.part_number;
+         match self.parts.binary_search_by_key(&number, |p| p.part_number) {
+             Ok(at) => self.parts[at] = part,
+-            Err(at) => self.parts.insert(at, part),
++            Err(_) => self.parts.push(part),
+         }
+         self.object = None;
+         true

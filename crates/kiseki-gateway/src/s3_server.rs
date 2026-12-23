@@ -3304,4 +3304,45 @@ mod tests {
             }
         }
     }
+
+    /// Clients send parts side by side, and send one again when the answer is
+    /// lost. The object has each part once, in the order of their numbers; of
+    /// two with the same number, the later one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn parts_make_the_object_in_the_order_of_their_numbers() {
+        let ns = namespace_from_bucket("b");
+        let (gw, _keys) = crate::test_keys::gateway(ns);
+        let gw = Arc::new(gw);
+        let app = s3_router(
+            crate::s3::S3Gateway::new(Arc::clone(&gw)),
+            crate::test_keys::tenant(),
+        );
+        let send = |method: &'static str, uri: String, body: &'static str| {
+            let app = app.clone();
+            async move {
+                let req = Request::builder().method(method).uri(uri);
+                let answer = app.oneshot(req.body(Body::from(body)).unwrap());
+                let (head, body) = answer.await.unwrap().into_parts();
+                let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                assert_eq!(head.status, StatusCode::OK);
+                String::from_utf8(body.to_vec()).unwrap()
+            }
+        };
+        let started = send("POST", "/b/mp?uploads".into(), "").await;
+        let started: serde_json::Value = serde_json::from_str(&started).unwrap();
+        let id = started["uploadId"].as_str().unwrap();
+        for (number, part) in [
+            (10, "ten."),
+            (2, "old."),
+            (1, "one."),
+            (2, "two, again."),
+            (10, "ten."),
+        ] {
+            let uri = format!("/b/mp?partNumber={number}&uploadId={id}");
+            send("PUT", uri, part).await;
+        }
+        send("POST", format!("/b/mp?uploadId={id}"), "").await;
+        let object = send("GET", "/b/mp".into(), "").await;
+        assert_eq!(object, "one.two, again.ten.");
+    }
 }
