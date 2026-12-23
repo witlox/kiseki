@@ -1,0 +1,11 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -1239,7 +1239,6 @@
+     /// The log has the rename: `dir_index` follows, and so do the pNFS
+     /// layouts, after which a DS COMMIT names what it stores.
+     fn renamed(&self, old_name: &str, new_name: &str) {
+-        self.name_layouts(new_name, None);
+         self.dir_index.rename(self.namespace_id, old_name, new_name);
+         self.name_layouts(new_name, Some(new_name));
+     }

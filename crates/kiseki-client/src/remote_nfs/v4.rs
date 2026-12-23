@@ -624,6 +624,37 @@ impl Nfs4Client {
         }
         Ok(r[16..16 + data_len].to_vec())
     }
+
+    /// Rename a file in the export root (PUTROOTFH + SAVEFH + RENAME).
+    ///
+    /// # Errors
+    /// [`GatewayError::ProtocolError`] naming the status the server gave.
+    pub async fn rename_by_name(&self, old: &str, new: &str) -> Result<(), GatewayError> {
+        let mut guard = self.ensure_session().await?;
+        let sess = guard
+            .as_mut()
+            .expect("session not initialized — call connect_v41() first");
+        let mut w = XdrWriter::new();
+        w.write_string(old);
+        w.write_string(new);
+        let ops = [
+            (op::PUTROOTFH, Vec::new()),
+            (op::SAVEFH, Vec::new()),
+            (op::RENAME, w.into_bytes()),
+        ];
+        let reply = sess.sequenced_compound(self.minor_version, &ops)?;
+        let rename = op::RENAME.to_be_bytes();
+        let status = reply
+            .windows(4)
+            .rposition(|x| x == rename)
+            .and_then(|p| reply.get(p + 4..p + 8))
+            .map(|b| u32::from_be_bytes(b.try_into().expect("fixed len")));
+        match status {
+            Some(NFS4_OK) => Ok(()),
+            Some(st) => Err(GatewayError::ProtocolError(format!("RENAME: {st}"))),
+            None => Err(GatewayError::ProtocolError("RENAME: no result".into())),
+        }
+    }
 }
 
 #[async_trait::async_trait]

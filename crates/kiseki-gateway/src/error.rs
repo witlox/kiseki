@@ -91,6 +91,15 @@ pub enum GatewayError {
     #[error("not found: {0}")]
     NotFound(String),
 
+    /// The name is taken by something the request cannot replace.
+    #[error("already exists: {0}")]
+    AlreadyExists(String),
+
+    /// I-L8: a rename that more than one shard would have to agree on. The
+    /// client copies and deletes instead, as POSIX callers do on `EXDEV`.
+    #[error("cross-shard rename (EXDEV)")]
+    CrossShardRename,
+
     /// The bucket / namespace named in the request hasn't been
     /// registered. Distinct from [`Self::NotFound`] (object missing
     /// inside a known namespace) so the HTTP layer maps cleanly to

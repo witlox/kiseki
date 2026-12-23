@@ -68,6 +68,7 @@ mod status {
     /// answers it when the POSIX read floor is not yet reached.
     pub const NFS3ERR_JUKEBOX: u32 = 10008;
     pub const NFS3ERR_EXIST: u32 = 17;
+    pub const NFS3ERR_XDEV: u32 = 18;
     pub const NFS3ERR_NOTDIR: u32 = 20;
     pub const NFS3ERR_INVAL: u32 = 22;
     pub const NFS3ERR_NOTEMPTY: u32 = 66;
@@ -132,6 +133,8 @@ fn absent_or_retry(e: &crate::error::GatewayError) -> u32 {
         E::NotFound(_) | E::NamespaceNotFound(_) | E::ProtocolError(_) | E::InvalidArgument(_) => {
             status::NFS3ERR_NOENT
         }
+        E::AlreadyExists(_) => status::NFS3ERR_EXIST,
+        E::CrossShardRename => status::NFS3ERR_XDEV,
         _ => io_or_retry(e),
     }
 }
@@ -206,7 +209,7 @@ async fn dispatch_nfs3<G: GatewayOps>(
         proc::REMOVE => reply_remove(header.xid, reader, ctx).await,
         proc::RMDIR => reply_rmdir(header.xid, reader, ctx).await,
         proc::RENAME => reply_rename(header.xid, reader, ctx).await,
-        proc::LINK => reply_link(header.xid, reader, ctx).await,
+        proc::LINK => reply_link(header.xid),
         proc::READDIR => reply_readdir(header.xid, reader, ctx).await,
         proc::READDIRPLUS => reply_readdirplus(header.xid, reader, ctx).await,
         proc::PATHCONF => reply_pathconf(header.xid, reader, ctx).await,
@@ -459,7 +462,7 @@ async fn reply_create<G: GatewayOps>(
     // following WRITE op's flush_writes call will create the actual
     // composition. Saves the per-PUT cost of a wasted empty
     // composition + Raft delta + fjall journal write.
-    match ctx.create_pending_named(&name) {
+    match ctx.create_pending_named(&name).await {
         Ok((new_fh, _resp)) => {
             w.write_u32(status::NFS3_OK);
             w.write_bool(true);
@@ -626,7 +629,7 @@ async fn reply_fsinfo<G: GatewayOps>(xid: u32, _ctx: &NfsContext<G>) -> Vec<u8> 
     w.write_u32(0);
     w.write_u32(1);
     // properties
-    w.write_u32(0x001b); // FSF_LINK | FSF_SYMLINK | FSF_HOMOGENEOUS | FSF_CANSETTIME
+    w.write_u32(0x001a); // FSF_SYMLINK | FSF_HOMOGENEOUS | FSF_CANSETTIME
 
     w.into_bytes()
 }
@@ -810,7 +813,7 @@ async fn reply_mkdir<G: GatewayOps>(
         }
     }
 
-    match ctx.mkdir(&name) {
+    match ctx.mkdir(&name).await {
         Ok((new_fh, _attrs)) => {
             w.write_u32(status::NFS3_OK);
             // post_op_fh3: handle follows = true + handle
@@ -891,7 +894,7 @@ async fn reply_rmdir<G: GatewayOps>(
     let _dir_fh = reader.read_opaque().unwrap_or_default();
     let name = reader.read_string().unwrap_or_default();
 
-    match ctx.rmdir(&name) {
+    match ctx.rmdir(&name).await {
         Ok(()) => {
             w.write_u32(status::NFS3_OK);
             w.write_bool(false); // pre wcc
@@ -907,47 +910,15 @@ async fn reply_rmdir<G: GatewayOps>(
     w.into_bytes()
 }
 
-async fn reply_link<G: GatewayOps>(
-    xid: u32,
-    reader: &mut XdrReader<'_>,
-    ctx: &NfsContext<G>,
-) -> Vec<u8> {
+/// The log gives an object one name, so there is nothing a hard link could be
+/// (ADR-013, "Hard links are not built").
+fn reply_link(xid: u32) -> Vec<u8> {
     let mut w = XdrWriter::new();
     encode_reply_accepted(&mut w, xid, 0);
-
-    let target_fh = match reader.read_opaque() {
-        Ok(fh) if fh.len() == 32 => {
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&fh);
-            arr
-        }
-        _ => {
-            w.write_u32(status::NFS3ERR_BADHANDLE);
-            w.write_bool(false); // post-op attrs
-            w.write_bool(false); // pre wcc
-            w.write_bool(false); // post wcc
-            return w.into_bytes();
-        }
-    };
-
-    let _dir_fh = reader.read_opaque().unwrap_or_default();
-    let name = reader.read_string().unwrap_or_default();
-
-    match ctx.link(&target_fh, &name) {
-        Ok(()) => {
-            w.write_u32(status::NFS3_OK);
-            w.write_bool(false); // post-op file attrs
-            w.write_bool(false); // pre wcc
-            w.write_bool(false); // post wcc
-        }
-        Err(_) => {
-            w.write_u32(status::NFS3ERR_IO);
-            w.write_bool(false);
-            w.write_bool(false);
-            w.write_bool(false);
-        }
-    }
-
+    w.write_u32(status::NFS3ERR_NOTSUPP);
+    w.write_bool(false); // post-op file attrs
+    w.write_bool(false); // pre wcc
+    w.write_bool(false); // post wcc
     w.into_bytes()
 }
 
@@ -1066,7 +1037,7 @@ async fn reply_pathconf<G: GatewayOps>(
 }
 
 fn write_pathconf_limits(w: &mut XdrWriter) {
-    w.write_u32(1024); // linkmax
+    w.write_u32(1); // linkmax: a file has one name
     w.write_u32(255); // name_max
     w.write_bool(true); // no_trunc
     w.write_bool(false); // chown_restricted
@@ -1527,7 +1498,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn mkdir_registers_handle_so_followup_ops_dont_badhandle() {
         let ctx = test_ctx();
-        let (fh, attrs) = ctx.mkdir("perf").expect("mkdir must succeed");
+        let (fh, attrs) = ctx.mkdir("perf").await.expect("mkdir must succeed");
 
         // Bug regression: handle MUST resolve via the registry.
         assert!(
@@ -1694,15 +1665,12 @@ mod tests {
         let mut r = reader_at_proc_body(&reply);
         let st = r.read_u32().unwrap();
         assert_eq!(st, status::NFS3_OK, "PATHCONF on root should succeed");
-        // post_op_attr flag
-        let _attrs_follow = r.read_bool().unwrap();
-        // linkmax MUST be > 0; otherwise hard links can't be created
-        // (a Linux client interpreting linkmax=0 disables `link(2)`).
+        // post_op_attr: the flag, then fattr3 (84 bytes)
+        assert!(r.read_bool().unwrap(), "the root has attributes");
+        r.read_opaque_fixed(84).unwrap();
+        // A file has one name, and no hard links.
         let linkmax = r.read_u32().unwrap();
-        assert!(
-            linkmax > 0,
-            "PATHCONF linkmax MUST be > 0 for hard links to be usable",
-        );
+        assert_eq!(linkmax, 1);
         // name_max MUST accommodate at least 255 (POSIX_NAME_MAX). A
         // smaller value breaks paths like `tmp/<long-test-fixture>.bin`.
         let name_max = r.read_u32().unwrap();
@@ -1963,9 +1931,9 @@ mod tests {
 
     // ---------- LINK (§3.3.15) ----------
     #[tokio::test(flavor = "multi_thread")]
-    async fn link_to_regular_file_yields_two_names_for_one_inode() {
-        // RFC 1813 §3.3.15: LINK creates a hard link. Both names
-        // resolve to the same file handle.
+    async fn link_is_refused() {
+        // RFC 1813 §3.3.15 allows NFS3ERR_NOTSUPP. The file keeps its one
+        // name, and the new one leads nowhere.
         let ctx = test_ctx();
         let root = ctx.handles.root_handle(ctx.namespace_id, ctx.tenant_id);
         let mut body = XdrWriter::new();
@@ -1988,24 +1956,11 @@ mod tests {
         let reply = dispatch_nfs3(&make_header(proc::LINK), &mut reader, &ctx).await;
         let mut r = reader_at_proc_body(&reply);
         let st = r.read_u32().unwrap();
-        if st == status::NFS3ERR_NOTSUPP {
-            return; // hard links unsupported is also acceptable per RFC
-        }
-        assert_eq!(
-            st,
-            status::NFS3_OK,
-            "LINK should succeed or return NOTSUPP; got 0x{st:x}"
-        );
-        let (new_fh, _) = ctx
-            .lookup_by_name("hardlink.bin")
-            .await
-            .expect("answered")
-            .expect("hardlink.bin must resolve");
-        assert_eq!(
-            new_fh, orig_fh,
-            "RFC 1813 §3.3.15: both names MUST resolve to the same fh \
-             (same inode, same composition_id encoded in fh prefix)",
-        );
+        assert_eq!(st, status::NFS3ERR_NOTSUPP);
+        let linked = ctx.lookup_by_name("hardlink.bin").await;
+        assert!(linked.expect("answered").is_none());
+        let kept = ctx.lookup_by_name("orig.bin").await;
+        assert_eq!(kept.expect("answered").expect("kept").0, orig_fh);
     }
 
     // ---------- READDIRPLUS (§3.3.17) ----------

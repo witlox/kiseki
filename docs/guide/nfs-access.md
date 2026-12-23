@@ -92,7 +92,7 @@ encrypts before writing to the log and chunk store.
 | `create`, `unlink`, `mkdir`, `rmdir` | Yes | Yes |
 | `rename` | Yes (by name) | Yes |
 | `symlink`, `readlink` | Yes | Yes |
-| Hard links | `LINK` | `LINK` |
+| Hard links | Refused: `NFS4ERR_NOTSUPP` | Refused: `NFS3ERR_NOTSUPP` |
 | `readdir` | Yes | `READDIR`, `READDIRPLUS` |
 | `chmod` | **Silently ignored**: SETATTR discards every attribute and replies OK | Mode is applied |
 | `chown`, `truncate`, `utimes` | **Silently ignored** (SETATTR replies OK, nothing changes) | **Silently ignored** (uid/gid/size/times are parsed and dropped; reply OK) |
@@ -114,7 +114,8 @@ above (§2).
 | Extended attributes | `getxattr`, `setxattr`, `listxattr`, `removexattr` |
 | POSIX file locks (`fcntl`) | Per-gateway lock state, lost on gateway failover |
 | `O_APPEND`, `O_CREAT\|O_EXCL` | Atomic via delta |
-| `rename` across namespaces, hard links across namespaces | `EXDEV` |
+| `rename` across namespaces | `EXDEV` |
+| hard links | Not built yet; refused with `NFS4ERR_NOTSUPP` / `NFS3ERR_NOTSUPP` |
 | Sparse files | Holes tracked in the composition; zero-fill on read |
 
 ### Not supported by design (ADR-013)

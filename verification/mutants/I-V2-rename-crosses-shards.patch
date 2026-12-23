@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -3653,7 +3653,7 @@
+     ) -> Result<(), GatewayError> {
+         // I-L8: names have no order across shards. Nodes that apply two shards
+         // in a different order would keep different files on the new name.
+-        if self.shards_of(tenant_id, namespace_id) > 1 {
++        if self.shards_of(tenant_id, namespace_id) > 99 {
+             return Err(GatewayError::CrossShardRename);
+         }
+         // As a delete: a write acknowledged before the rename must be in the

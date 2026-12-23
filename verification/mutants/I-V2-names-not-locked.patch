@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_dir.rs b/crates/kiseki-gateway/src/nfs_dir.rs
+--- a/crates/kiseki-gateway/src/nfs_dir.rs
++++ b/crates/kiseki-gateway/src/nfs_dir.rs
+@@ -62,7 +62,7 @@
+             lock: Some(Arc::clone(&lock)),
+             guard: None,
+         };
+-        guard.guard = Some(lock.lock_owned().await);
++        drop(lock);
+         guard
+     }
+ 

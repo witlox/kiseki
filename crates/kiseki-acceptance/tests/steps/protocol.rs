@@ -289,7 +289,7 @@ async fn given_file_with_content(w: &mut KisekiWorld, name: String, content: Str
     );
     w.legacy.nfs_ctx.dir_index.insert(
         w.legacy.nfs_ctx.namespace_id,
-        name,
+        &name,
         fh,
         resp.composition_id,
         content.len() as u64,
@@ -1654,7 +1654,7 @@ async fn given_files_exist(w: &mut KisekiWorld, a: String, b: String) {
         );
         w.legacy.nfs_ctx.dir_index.insert(
             w.legacy.nfs_ctx.namespace_id,
-            name.clone(),
+            &name,
             fh,
             resp.composition_id,
             name.len() as u64,

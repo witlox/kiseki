@@ -1,0 +1,13 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -980,9 +980,6 @@
+                 None => Resolved::Differs(Some(comp_id)),
+             });
+         }
+-        if found.as_ref().is_some_and(|e| !e.local) {
+-            return Ok(Resolved::Differs(None));
+-        }
+ 
+         // 2) Phase 15c.3: composition-by-UUID lookup. S3 PUT'd
+         // objects are named by their composition UUID; the kernel

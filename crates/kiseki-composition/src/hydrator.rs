@@ -148,7 +148,7 @@ impl Staging {
 #[derive(Debug, Clone)]
 enum DeltaOutcome {
     /// The state change is staged into the batch (or is a hydrator-
-    /// no-op like Rename); advance past this delta.
+    /// no-op like `SetAttribute`); advance past this delta.
     Applied,
     /// The delta is structurally un-applyable; advance past it but
     /// log + count via `kiseki_composition_hydrator_skip_total{reason}`.
@@ -488,6 +488,7 @@ impl CompositionHydrator {
             OperationType::Create
                 | OperationType::Update
                 | OperationType::Delete
+                | OperationType::Rename
                 | OperationType::NamespaceCreate
                 | OperationType::MigrateChunkLocations
         ) {
@@ -666,13 +667,19 @@ impl CompositionHydrator {
                         }
                         OperationType::Update => stage_update(store, &mut staging, delta),
                         OperationType::Delete => stage_delete(&mut staging, delta),
+                        OperationType::Rename => {
+                            match self.open_create(store, &staging, delta).await {
+                                Ok(row) => stage_rename(store, &mut staging, row),
+                                Err(skip) => skip,
+                            }
+                        }
                         OperationType::NamespaceCreate => {
                             stage_namespace_create(&mut staging, delta)
                         }
                         OperationType::MigrateChunkLocations => {
                             stage_migrate_chunk_locations(store, &mut staging, delta)
                         }
-                        // Rename, SetAttribute, Finalize aren't installed by
+                        // SetAttribute and Finalize aren't installed by
                         // the hydrator. Treat as Applied so the seq advances
                         // and we don't infinite-loop.
                         _ => DeltaOutcome::Applied,
@@ -1076,6 +1083,18 @@ fn stage_delete(staging: &mut Staging, delta: &kiseki_log::delta::Delta) -> Delt
     DeltaOutcome::Applied
 }
 
+/// Move an object's name, in delta order. An object that is gone was deleted
+/// before the rename entered the log: its Create is in the same shard.
+fn stage_rename(store: &CompositionStore, staging: &mut Staging, row: CreateRow) -> DeltaOutcome {
+    if let Some(name) = row.name {
+        if staging.view(store, row.id).is_some() {
+            // The store drops the name the object had.
+            staging.bind_name(row.namespace_id, name, row.id, None);
+        }
+    }
+    DeltaOutcome::Applied
+}
+
 /// ADR-048 — apply a `MigrateChunkLocations` delta. Flips the
 /// composition's `chunk_locations[idx]` entries to
 /// `ChunkRefLocation::Cold { pool_name, slab_id, offset_in_slab,
@@ -1186,7 +1205,8 @@ mod tests {
     }
     use crate::composition::{
         encode_composition_create_payload, encode_composition_delete_payload,
-        encode_composition_update_payload, CompositionOps, CompositionStore,
+        encode_composition_rename_payload, encode_composition_update_payload, CompositionOps,
+        CompositionStore,
     };
 
     /// Test helper: encode a nameless Create payload (no name, no
@@ -2941,6 +2961,65 @@ mod tests {
             store.lookup_by_name(ns_id, "obj", &key()).unwrap(),
             Some(id(15))
         );
+    }
+
+    /// A rename moves the name in log order: the old name goes, the object
+    /// that held the new one loses it, and a later write of either name wins.
+    #[tokio::test]
+    async fn a_rename_moves_the_name_in_log_order() {
+        let store = fresh_store_with_default_ns();
+        let (log, shard_id) = fresh_log();
+        let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
+        let id = |n: u128| CompositionId(uuid::Uuid::from_u128(n));
+        let named = |c, n| encode_composition_create_payload(c, ns_id, 1, Some(n), &[], None);
+        let rename = |c, n| encode_composition_rename_payload(c, ns_id, n);
+        let at = |n: &str| store.lookup_by_name(ns_id, n, &key()).unwrap();
+        let mut hydrator =
+            CompositionHydrator::new(Arc::clone(&store), shard_id).with_name_keys(source());
+
+        append_create(&log, shard_id, named(id(11), "a"), vec![]).await;
+        append_create(&log, shard_id, named(id(12), "b"), vec![]).await;
+        append_delta_op(
+            &log,
+            shard_id,
+            OperationType::Rename,
+            rename(id(11), "b"),
+            vec![],
+        )
+        .await;
+        assert_eq!(hydrator.poll(&log).await, 3);
+        assert_eq!((at("a"), at("b")), (None, Some(id(11))));
+
+        // "a" is written again, then the object it once named is renamed:
+        // the new "a" stays.
+        append_create(&log, shard_id, named(id(13), "a"), vec![]).await;
+        append_delta_op(
+            &log,
+            shard_id,
+            OperationType::Rename,
+            rename(id(11), "c"),
+            vec![],
+        )
+        .await;
+        assert_eq!(hydrator.poll(&log).await, 2);
+        assert_eq!(
+            (at("a"), at("b"), at("c")),
+            (Some(id(13)), None, Some(id(11)))
+        );
+
+        // An object deleted before the rename does not come back.
+        let delete = encode_composition_delete_payload(id(11));
+        append_delta_op(&log, shard_id, OperationType::Delete, delete, vec![]).await;
+        append_delta_op(
+            &log,
+            shard_id,
+            OperationType::Rename,
+            rename(id(11), "d"),
+            vec![],
+        )
+        .await;
+        assert_eq!(hydrator.poll(&log).await, 2);
+        assert_eq!((at("c"), at("d")), (None, None));
     }
 
     /// P4 (#226) — LWW across the drain: applying the OLDER comp's

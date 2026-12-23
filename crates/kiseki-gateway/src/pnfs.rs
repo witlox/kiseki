@@ -513,6 +513,9 @@ pub struct MdsLayoutManager {
     inner: std::sync::Mutex<MdsLayoutInner>,
     config: MdsLayoutConfig,
     mac_key: std::sync::RwLock<PnfsFhMacKey>,
+    /// The name locks of the `NfsContext` that hands out these layouts. A DS
+    /// COMMIT stores under a name too.
+    names: std::sync::Arc<crate::nfs_dir::NameLocks>,
 }
 
 struct MdsLayoutInner {
@@ -638,6 +641,7 @@ impl MdsLayoutManager {
             }),
             config,
             mac_key: std::sync::RwLock::new(mac_key),
+            names: std::sync::Arc::default(),
         }
     }
 
@@ -830,21 +834,22 @@ impl MdsLayoutManager {
         let now_ms_bytes = now_ms.to_be_bytes();
         stateid[12..16].copy_from_slice(&now_ms_bytes[4..8]);
 
-        let layout = ServerLayout {
+        let mut layout = ServerLayout {
             composition_id,
             stripes,
             stateid,
             issued_at_ms: now_ms,
             ttl_ms: self.config.layout_ttl_ms,
-            // Carried separately by `set_composition_name` after the
-            // caller resolves the filename; a rebuilt (cache-miss)
-            // layout starts nameless and is re-stamped on every
-            // LAYOUTGET, so a transient None here self-heals.
+            // `set_composition_name` stamps it.
             name: None,
         };
 
         // Insert + LRU-evict on capacity (I-PN8).
         let mut inner = self.inner.lock().lock_or_die("pnfs.inner");
+        // A DS COMMIT may come before the caller stamps the new layout: until
+        // then it has the name of the one it replaces.
+        let replaced = inner.cache.get(&composition_id);
+        layout.name = replaced.and_then(|l| l.name.clone());
         inner.cache.insert(composition_id, layout.clone());
         if inner.cache.len() > self.config.max_entries {
             // Evict the entry with the smallest issued_at_ms.
@@ -870,6 +875,21 @@ impl MdsLayoutManager {
         let mut inner = self.inner.lock().lock_or_die("pnfs.inner");
         if let Some(layout) = inner.cache.get_mut(&composition_id) {
             layout.name = Some(name);
+        }
+    }
+
+    pub(crate) fn names(&self) -> &std::sync::Arc<crate::nfs_dir::NameLocks> {
+        &self.names
+    }
+
+    /// Change the name a layout was stamped with, or take it away. A layout
+    /// that has none is of an unnamed file and stays so.
+    pub fn rename_layout(&self, composition_id: CompositionId, name: Option<&str>) {
+        let mut inner = self.inner.lock().lock_or_die("pnfs.inner");
+        if let Some(layout) = inner.cache.get_mut(&composition_id) {
+            if layout.name.is_some() {
+                layout.name = name.map(str::to_owned);
+            }
         }
     }
 

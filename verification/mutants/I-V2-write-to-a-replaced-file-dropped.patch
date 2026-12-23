@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/nfs_ops.rs b/crates/kiseki-gateway/src/nfs_ops.rs
+--- a/crates/kiseki-gateway/src/nfs_ops.rs
++++ b/crates/kiseki-gateway/src/nfs_ops.rs
+@@ -675,7 +675,7 @@
+                     .object_size(self.tenant_id, self.namespace_id, made_for)
+                     .await,
+             )?;
+-            let target_id = if buffer.flushed == 0 && stored.flatten().is_none() {
++            let target_id = if buffer.flushed == 0 || stored.is_none() {
+                 made_for
+             } else {
+                 CompositionId(uuid::Uuid::new_v4())

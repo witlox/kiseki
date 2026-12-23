@@ -565,6 +565,17 @@ pub fn decode_composition_create_payload(payload: &[u8]) -> Option<DecodedCompos
     ))
 }
 
+/// Encode a composition-rename delta payload: a Create's, for an object that
+/// exists, with its new name. Size and the rest are not used.
+#[must_use]
+pub fn encode_composition_rename_payload(
+    comp_id: CompositionId,
+    namespace_id: NamespaceId,
+    new_name: &str,
+) -> Vec<u8> {
+    encode_composition_create_payload(comp_id, namespace_id, 0, Some(new_name), &[], None)
+}
+
 /// Encode a composition-update delta payload.
 #[must_use]
 pub fn encode_composition_update_payload(comp_id: CompositionId, bytes_written: u64) -> Vec<u8> {

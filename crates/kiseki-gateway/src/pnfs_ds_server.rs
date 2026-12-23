@@ -787,14 +787,19 @@ async fn flush_buffer_to_gateway<G: GatewayOps + Send + Sync + 'static>(
     ctx: &DsContext<G>,
     fh: &PnfsFileHandle,
 ) -> Result<(), crate::error::GatewayError> {
+    // The name stays locked until the data is stored under it: a rename onto
+    // it, or a REMOVE, comes before or after.
+    let bound = match &ctx.mds_layout_manager {
+        Some(m) => {
+            let name_now = || m.composition_name(fh.composition_id);
+            m.names().lock_current(name_now).await
+        }
+        None => None,
+    };
     let Some(entry) = ctx.write_buffers.snapshot_for_commit(fh.composition_id) else {
         // No buffered writes — nothing to do.
         return Ok(());
     };
-    let bound_name = ctx
-        .mds_layout_manager
-        .as_ref()
-        .and_then(|m| m.composition_name(fh.composition_id));
     let base_composition_id = entry.base_composition_id;
     let base_bytes = entry.base_bytes;
     let delta_bytes = u64::try_from(entry.data.len()).unwrap_or(0);
@@ -802,7 +807,7 @@ async fn flush_buffer_to_gateway<G: GatewayOps + Send + Sync + 'static>(
         tenant_id: entry.tenant_id,
         namespace_id: entry.namespace_id,
         data: entry.data,
-        name: bound_name,
+        name: bound.as_ref().map(|(name, _)| name.clone()),
         conditional: None,
         workflow_ref: None,
         idempotency_key: None,
@@ -1663,6 +1668,27 @@ mod tests {
             gw.last_name.lock().expect("last_name").as_deref(),
             Some("report.bin"),
             "DS COMMIT must name the minted composition from the layout"
+        );
+
+        // The file is renamed while the next COMMIT begins: the name is
+        // locked until the rename is done, and the data goes to the new one.
+        let renaming = mgr.names().lock("report.bin").await;
+        let w = write_args(11, b" and more");
+        let mut r = XdrReader::new(&w);
+        let (st, _) = op_write_ds(&mut r, &ctx, &state).await;
+        assert_eq!(st, nfs4_status::NFS4_OK);
+        let committing = tokio::spawn(async move {
+            let c = commit_args(0, 0);
+            let mut r = XdrReader::new(&c);
+            op_commit_ds(&mut r, &ctx, &state).await.0
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        mgr.rename_layout(comp, Some("renamed.bin"));
+        drop(renaming);
+        assert_eq!(committing.await.unwrap(), nfs4_status::NFS4_OK);
+        assert_eq!(
+            gw.last_name.lock().expect("last_name").as_deref(),
+            Some("renamed.bin")
         );
     }
 
