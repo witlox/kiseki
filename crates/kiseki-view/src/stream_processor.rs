@@ -12,11 +12,11 @@
 //! batch of deltas per view. Production would run this in a background
 //! task on a timer or triggered by `DeltaCommitted` events.
 
-use kiseki_common::ids::SequenceNumber;
+use kiseki_common::ids::{SequenceNumber, ShardId, ViewId};
 use kiseki_log::delta::Delta;
 use kiseki_log::traits::{LogOps, ReadDeltasRequest};
 
-use crate::view::{ViewOps, ViewState};
+use crate::view::{ViewOps, ViewState, ViewStore};
 
 /// Callback for processing deltas during stream consumption.
 ///
@@ -73,20 +73,76 @@ impl<F: FnMut(&[u8]) -> Vec<u8>> DeltaHandler for DecryptingHandler<F> {
     }
 }
 
+/// The views a stream processor advances. It asks for one thing at a time,
+/// so that nothing of the store is held while it waits for the log.
+pub trait TrackedViews {
+    /// Where the view is, and the shards it reads. `None` if it is gone.
+    fn position(&self, view_id: ViewId) -> Option<(SequenceNumber, Vec<ShardId>)>;
+
+    /// See [`ViewOps::advance_watermark`]. Where the view is afterwards.
+    fn advance(
+        &mut self,
+        view_id: ViewId,
+        to: SequenceNumber,
+        caught_up_at_ms: Option<u64>,
+    ) -> Option<SequenceNumber>;
+}
+
+impl<V: ViewOps> TrackedViews for V {
+    fn position(&self, view_id: ViewId) -> Option<(SequenceNumber, Vec<ShardId>)> {
+        let view = self.get_view(view_id).ok()?;
+        (view.state != ViewState::Discarded)
+            .then(|| (view.watermark, view.descriptor.source_shards.clone()))
+    }
+
+    fn advance(
+        &mut self,
+        view_id: ViewId,
+        to: SequenceNumber,
+        caught_up_at_ms: Option<u64>,
+    ) -> Option<SequenceNumber> {
+        let _ = self.advance_watermark(view_id, to, caught_up_at_ms);
+        Some(self.get_view(view_id).ok()?.watermark)
+    }
+}
+
+/// The store that the gateway reads too. A read takes this lock on a worker of
+/// the runtime. Held while the processor waited for the log, it could stop
+/// that worker with the task that the log was waiting for
+/// (`specs/escalations/2026-12-23-a-shard-stopped-answering-reads.md`).
+impl TrackedViews for std::sync::Arc<parking_lot::RwLock<ViewStore>> {
+    fn position(&self, view_id: ViewId) -> Option<(SequenceNumber, Vec<ShardId>)> {
+        self.read().position(view_id)
+    }
+
+    fn advance(
+        &mut self,
+        view_id: ViewId,
+        to: SequenceNumber,
+        caught_up_at_ms: Option<u64>,
+    ) -> Option<SequenceNumber> {
+        self.write().advance(view_id, to, caught_up_at_ms)
+    }
+}
+
 /// Stream processor with explicit view ID tracking.
 ///
 /// Bridges Log → View by polling deltas from source shards
 /// and advancing view watermarks. Optionally processes delta
 /// content via a `DeltaHandler`.
-pub struct TrackedStreamProcessor<'a, L: LogOps + ?Sized, V: ViewOps, H: DeltaHandler = NoopHandler>
-{
+pub struct TrackedStreamProcessor<
+    'a,
+    L: LogOps + ?Sized,
+    V: TrackedViews,
+    H: DeltaHandler = NoopHandler,
+> {
     log: &'a L,
     views: &'a mut V,
     tracked_views: Vec<kiseki_common::ids::ViewId>,
     handler: H,
 }
 
-impl<'a, L: LogOps + ?Sized, V: ViewOps> TrackedStreamProcessor<'a, L, V, NoopHandler> {
+impl<'a, L: LogOps + ?Sized, V: TrackedViews> TrackedStreamProcessor<'a, L, V, NoopHandler> {
     /// Create a new tracked stream processor (no delta processing).
     pub fn new(log: &'a L, views: &'a mut V) -> Self {
         Self {
@@ -98,7 +154,7 @@ impl<'a, L: LogOps + ?Sized, V: ViewOps> TrackedStreamProcessor<'a, L, V, NoopHa
     }
 }
 
-impl<'a, L: LogOps + ?Sized, V: ViewOps, H: DeltaHandler> TrackedStreamProcessor<'a, L, V, H> {
+impl<'a, L: LogOps + ?Sized, V: TrackedViews, H: DeltaHandler> TrackedStreamProcessor<'a, L, V, H> {
     /// Create a stream processor with a custom delta handler.
     pub fn with_handler(log: &'a L, views: &'a mut V, handler: H) -> Self {
         Self {
@@ -130,17 +186,11 @@ impl<'a, L: LogOps + ?Sized, V: ViewOps, H: DeltaHandler> TrackedStreamProcessor
 
         for i in 0..self.tracked_views.len() {
             let view_id = self.tracked_views[i];
-            let Ok(view) = self.views.get_view(view_id) else {
+            let Some((watermark, source_shards)) = self.views.position(view_id) else {
                 continue;
             };
-
-            if view.state == ViewState::Discarded {
-                continue;
-            }
-
-            let source_shards = view.descriptor.source_shards.clone();
             let report_shards = source_shards.clone();
-            let watermark = view.watermark;
+            let mut consumed = watermark;
 
             // Track the minimum max_seq across shards for consistent prefix.
             // Each shard's position folds in with `min`. Before, both match
@@ -201,16 +251,13 @@ impl<'a, L: LogOps + ?Sized, V: ViewOps, H: DeltaHandler> TrackedStreamProcessor
 
             if let Some(advance_to) = min_max_seq {
                 let caught_up = all_at_tip && advance_to >= highest;
-                let _ =
-                    self.views
-                        .advance_watermark(view_id, advance_to, caught_up.then_some(now_ms));
+                consumed = self
+                    .views
+                    .advance(view_id, advance_to, caught_up.then_some(now_ms))
+                    .unwrap_or(watermark);
             }
             // I-V1: the view is a log consumer at its watermark on every
             // source shard, so the GC boundary never passes it.
-            let consumed = self
-                .views
-                .get_view(view_id)
-                .map_or(watermark, |v| v.watermark);
             let name = kiseki_log::traits::view_consumer(view_id);
             for shard_id in &report_shards {
                 // Review F1: deltas below the boundary are gone (prune is
@@ -252,6 +299,8 @@ mod tests {
     use kiseki_log::shard::ShardConfig;
     use kiseki_log::store::MemShardStore;
     use kiseki_log::traits::AppendDeltaRequest;
+    use parking_lot::RwLock;
+    use std::sync::Arc;
 
     fn append(log: &MemShardStore, shard: ShardId, tenant: OrgId, key: u8) {
         let req = AppendDeltaRequest {
@@ -306,6 +355,28 @@ mod tests {
             })
             .unwrap();
         (views, view_id)
+    }
+
+    /// The gateway reads the store the processor advances. Nothing of it is
+    /// held between two steps of the processor, which wait for the log.
+    #[test]
+    fn a_reader_does_not_wait_for_the_log() {
+        struct Reader(Arc<RwLock<ViewStore>>);
+        impl DeltaHandler for Reader {
+            fn handle_deltas(&mut self, _deltas: &[Delta]) {
+                // Here, or the processor blocks on its own lock next.
+                assert!(self.0.try_write().is_some(), "the store is locked");
+            }
+        }
+        let log = MemShardStore::new();
+        let (views, view_id) = one_shard_view(&log, 3);
+        let mut views = Arc::new(RwLock::new(views));
+        let reader = Reader(Arc::clone(&views));
+        let mut sp = TrackedStreamProcessor::with_handler(&log, &mut views, reader);
+        sp.track(view_id);
+        assert_eq!(futures_lite_block_on(sp.poll(1)), 3);
+        let after = views.read().position(view_id).unwrap().0;
+        assert_eq!(after, SequenceNumber(3));
     }
 
     /// I-V1: a view is a log consumer, so the GC boundary never passes

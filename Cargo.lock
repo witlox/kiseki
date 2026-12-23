@@ -2589,6 +2589,7 @@ dependencies = [
  "fjall",
  "kiseki-common",
  "kiseki-log",
+ "parking_lot 0.12.5",
  "postcard",
  "prometheus",
  "proptest",

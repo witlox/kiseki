@@ -1,8 +1,9 @@
 # A shard stopped answering reads and did not recover
 
-**Status** (2026-12-23): **the likely cause is found and fixed** ("The deadlock",
-below): it explains every observation, was made to happen on a real cluster, and is
-gone with the fix. That this one sighting was it cannot be shown, so #548 stays open
+**Status** (2026-12-23): **two causes are found and fixed** ("The deadlock" and
+"The same deadlock through another lock", below). The first was made to happen on a
+real cluster and is gone with the fix; the second was found by reading. Either
+explains every observation. Which one this sighting was cannot be shown, so #548 stays open
 until the full suite has run without it for a while.
 **From**: adversary (second pass on I-V5)
 **Clause**: (P), progress. No wrong answer was seen.
@@ -45,6 +46,23 @@ every 60 s from the start of the node, waits for the same lock and made it likel
   tasks move to another one. It covers splits and merges from the admin service too.
 - *Test:* `a_blocking_call_lets_the_next_in_line_for_the_state_run` fails every time
   without it.
+
+## The same deadlock through another lock (2026-12-23)
+
+Found by the adversary review of the first fix, by reading; not reproduced.
+
+1. The view stream processor (`runtime.rs`, every 100 ms) held the write lock of the view
+   store while it waited for the bootstrap shard's log, and so for its state lock.
+2. Every gateway read takes the view store's lock on a worker, blocking it.
+3. A GET that had just given the state lock to the next task of its worker, and then
+   blocked on the view store, waited for the processor. The processor waited for the state
+   lock, which belonged to that task, and no other worker could run it.
+
+- *Fixed:* the processor takes the lock to read a view's position and to advance it, and
+  never while it waits for the log (`TrackedViews`). Reads also no longer wait while the
+  log is slow.
+- *Test:* `a_reader_does_not_wait_for_the_log`; mutant `view-store-held-while-polling`, KILLED. No test covers
+  the loop in `runtime.rs` itself, but the task it runs in no longer compiles with a guard held across the wait.
 
 ## Consequence if it is real
 
