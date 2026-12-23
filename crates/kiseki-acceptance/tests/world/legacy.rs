@@ -71,6 +71,9 @@ pub struct LegacyState {
     pub tcp_endpoints: HashMap<String, std::net::SocketAddr>,
     pub tcp_shutdowns: Vec<Arc<std::sync::atomic::AtomicBool>>,
     pub s3_tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// The gateway's hydrators, one per shard, as every server runs them.
+    pub hydrators: Vec<tokio::task::JoinHandle<()>>,
+    pub tenant_keys: Arc<kiseki_gateway::tenant_key_cache::TenantKeyCache>,
 
     // Topology events (ADR-038 Phase 15d)
     pub topology_bus: Option<Arc<kiseki_control::topology_events::TopologyEventBus>>,
@@ -82,13 +85,31 @@ impl Drop for LegacyState {
         for s in &self.tcp_shutdowns {
             s.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        for h in self.s3_tasks.drain(..) {
+        for h in self.s3_tasks.drain(..).chain(self.hydrators.drain(..)) {
             h.abort();
         }
     }
 }
 
 impl LegacyState {
+    /// Apply `shard`'s log to the gateway's composition store. Without this
+    /// an acknowledged write stays unreadable (I-V2).
+    pub fn hydrate(&mut self, shard: ShardId) {
+        let log = Arc::clone(&self.log_store);
+        let mut hydrator = kiseki_composition::hydrator::CompositionHydrator::new(
+            self.gateway.compositions_handle(),
+            shard,
+        )
+        .with_name_keys(Arc::clone(&self.tenant_keys) as _);
+        self.hydrators.push(tokio::spawn(async move {
+            loop {
+                if hydrator.poll(log.as_ref()).await == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            }
+        }));
+    }
+
     pub fn new() -> Self {
         let audit_log = Arc::new(AuditLog::new());
         let key_store = MemKeyStore::new().unwrap_or_else(|_| MemKeyStore::default());
@@ -140,15 +161,28 @@ impl LegacyState {
         let shard_map_store = Arc::new(NamespaceShardMapStore::new());
         let telemetry_bus = Arc::new(kiseki_advisory::TelemetryBus::new());
 
+        // The gateway and its hydrators seal names under the same keys.
+        let tenant_keys = {
+            use kiseki_gateway::tenant_key_cache as keys;
+            let master = Arc::new(kiseki_gateway::master_keys::MasterKeyRing::single(
+                kiseki_crypto::keys::SystemMasterKey::new([0x42; 32], KeyEpoch(1)),
+            ));
+            Arc::new(keys::TenantKeyCache::new(
+                Arc::new(keys::InProcessTenantKeys::default()),
+                Arc::new(move || Some(Arc::clone(&master))),
+                keys::MAX_TTL,
+            ))
+        };
         let gateway = Arc::new(
             InMemoryGateway::new(gw_comps, kiseki_chunk::arc_async(gw_chunks), gw_master)
+                .with_tenant_keys(Arc::clone(&tenant_keys))
                 .with_shard_map(Arc::clone(&shard_map_store)),
         );
         gateway.set_telemetry_bus(Arc::clone(&telemetry_bus));
         let nfs_gw = NfsGateway::new(Arc::clone(&gateway));
         let nfs_ctx = Arc::new(NfsContext::new(nfs_gw, default_tenant, default_ns));
 
-        Self {
+        let mut state = Self {
             log_store,
             mem_shard_store,
             key_store,
@@ -179,8 +213,12 @@ impl LegacyState {
             tcp_endpoints: HashMap::new(),
             tcp_shutdowns: Vec::new(),
             s3_tasks: Vec::new(),
+            hydrators: Vec::new(),
+            tenant_keys,
             topology_bus: None,
             topology_sub: None,
-        }
+        };
+        state.hydrate(default_shard);
+        state
     }
 }

@@ -566,6 +566,22 @@ Feature: Multi-node Raft — replication, failover, and consistency (ADR-026)
     Then a GET that presents the DELETE's token answers 404 for each of them
     And 2 seconds later every node still answers 404 for each of them
 
+  # I-V2 falsifier: a read is answered from a prefix of the log. The
+  # leader's committer is held, so both writes are acknowledged on the
+  # intent quorum and neither is in the log. The node that took them must
+  # still answer the older body and "no such object" (ADR-047 §6).
+  @integration @multi-node @cross-node @lemma:I-V2
+  Scenario: A read never shows a write that is not in the log yet (I-V2)
+    Given a 3-node kiseki cluster
+    And an object read has just been answered on every node
+    And an object is stored and readable on the leader
+    And the leader's incorporation is paused
+    When a client overwrites it and PUTs a new object through the leader, and both are acknowledged
+    Then the leader answers the first body for the one and 404 for the other
+    And a LIST on the leader shows only the first
+    When the leader's incorporation is resumed
+    Then within 15 seconds the leader answers the acknowledged body for both
+
   # I-X3 falsifier: a replica's composition store stays reconstructible
   # from its shard's retained deltas. The watermark round prunes only to
   # the minimum hydrator position over every voter; a follower held behind

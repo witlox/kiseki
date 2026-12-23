@@ -167,6 +167,17 @@ impl<G: GatewayOps> NfsGateway<G> {
     ) -> Result<Vec<(kiseki_common::ids::CompositionId, u64)>, GatewayError> {
         self.inner.list(tenant_id, namespace_id).await
     }
+    /// The size of one composition; see `GatewayOps::object_size`.
+    pub async fn object_size(
+        &self,
+        tenant_id: kiseki_common::ids::OrgId,
+        namespace_id: kiseki_common::ids::NamespaceId,
+        composition_id: kiseki_common::ids::CompositionId,
+    ) -> Result<Option<u64>, GatewayError> {
+        self.inner
+            .object_size(tenant_id, namespace_id, composition_id)
+            .await
+    }
 
     /// Resolve a POSIX name via the **replicated** name index (#127).
     /// The cross-node / post-restart LOOKUP fallback when this node's

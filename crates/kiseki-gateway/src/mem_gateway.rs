@@ -325,7 +325,42 @@ fn append_error(what: &str, e: &kiseki_log::error::LogError) -> GatewayError {
 fn name_error(e: &kiseki_composition::error::CompositionError) -> GatewayError {
     match e {
         kiseki_composition::error::CompositionError::Name(k) => tenant_key_error(*k),
+        kiseki_composition::error::CompositionError::PendingFull => {
+            GatewayError::ServiceUnavailable(e.to_string())
+        }
         _ => GatewayError::Upstream(e.to_string()),
+    }
+}
+
+/// A row this node holds for a write that is not in the log yet (I-V2). It
+/// is dropped unless the write goes through, also when the client goes away
+/// and the request is cancelled. A completion's upload is then open again,
+/// for a retry or an abort.
+struct HeldRow<'a> {
+    compositions: &'a CompositionStore,
+    id: Option<kiseki_common::ids::CompositionId>,
+    upload: Option<&'a str>,
+}
+
+impl HeldRow<'_> {
+    /// The write is acknowledged: the hydrator stores the row when it
+    /// applies the delta, and reads wait for that.
+    fn accept(mut self) {
+        if let Some(id) = self.id.take() {
+            self.compositions.accept_pending(id);
+        }
+    }
+}
+
+impl Drop for HeldRow<'_> {
+    fn drop(&mut self) {
+        match (self.id, self.upload) {
+            (Some(id), Some(upload)) => self.compositions.undo_finalize(upload, id),
+            (Some(id), None) => {
+                self.compositions.discard_volatile(id);
+            }
+            (None, _) => {}
+        }
     }
 }
 
@@ -1309,6 +1344,19 @@ impl InMemoryGateway {
         self.compositions.add_namespace(ns);
     }
 
+    /// I-V2: no read answers from a write that is not in the log. One that
+    /// asks for an acknowledged row waits until it is incorporated, up to the
+    /// read retry budget, and then answers from the store. So a GET right
+    /// after a PUT to the same node finds the object. A write that is not
+    /// acknowledged yet delays nobody.
+    async fn await_incorporated(&self, held: &[kiseki_common::ids::CompositionId]) {
+        let deadline = std::time::Instant::now() + gateway_read_retry_budget();
+        self.compositions
+            .hydration()
+            .wait_until(deadline, || !self.compositions.any_awaited(held))
+            .await;
+    }
+
     /// List compositions in a namespace (for S3 `ListObjectsV2`).
     pub async fn list_compositions(
         &self,
@@ -1438,12 +1486,19 @@ impl InMemoryGateway {
         // Phase 1: lock store, finalize, gather everything we need
         // for the Raft emit + name bind, drop the lock before any
         // await on Raft consensus (ADR-032).
-        let (comp_id, log, emit_params, new_chunks_sized, replaced) = {
+        //
+        // I-V2: with a log, the object and its name are held in the overlay
+        // until the log has them.
+        let seq = self.next_perspective_seq();
+        let (comp_id, log, emit_params, new_chunks_sized) = {
             let comps = self.compositions.as_ref();
-            let comp_id = comps.finalize_multipart(upload_id).map_err(|e| {
-                tracing::warn!(error = %e, "complete_multipart: finalize_multipart failed");
-                GatewayError::Upstream(e.to_string())
-            })?;
+            let log = comps.log();
+            let comp_id = comps
+                .finalize_upload(upload_id, log.is_some())
+                .map_err(|e| {
+                    tracing::warn!(error = %e, "complete_multipart: finalize_multipart failed");
+                    name_error(&e)
+                })?;
             // Pull part-level metadata while we still hold the lock.
             // Need `was_new` to build the new_chunks list below, plus
             // `size` (the part's plaintext length — == ciphertext length,
@@ -1458,7 +1513,7 @@ impl InMemoryGateway {
                 .filter(|p| p.was_new)
                 .map(|p| (p.chunk_id, p.size))
                 .collect();
-            let comp = comps.get(comp_id).map_err(|e| {
+            let comp = comps.get_written(comp_id).map_err(|e| {
                 tracing::warn!(error = %e, "complete_multipart: get post-finalize failed");
                 GatewayError::Upstream(e.to_string())
             })?;
@@ -1470,23 +1525,24 @@ impl InMemoryGateway {
                 comp.size,
                 comp.chunk_plaintext_lens.clone(),
             );
-            // Bind the URL key locally so the leader resolves
-            // GET-by-key immediately; followers get the same binding
-            // via the Raft delta's `name` field.
-            let mut replaced = None;
             if let (Some(n), Some(key)) = (name, name_key.as_ref()) {
-                replaced = comps
-                    .lookup_by_name(comp.namespace_id, n, key.as_ref())
-                    .map_err(|e| name_error(&e))?;
-                comps
-                    .bind_name(comp.namespace_id, n, comp_id, key.as_ref())
-                    .map_err(|e| {
-                        tracing::warn!(error = %e, "complete_multipart: local bind_name failed");
-                        name_error(&e)
-                    })?;
+                let bound = if log.is_some() {
+                    comps.bind_name_pending(comp.namespace_id, n, comp_id, key.as_ref())
+                } else {
+                    comps.bind_name(comp.namespace_id, n, comp_id, key.as_ref())
+                };
+                if let Err(e) = bound {
+                    tracing::warn!(error = %e, "complete_multipart: local bind_name failed");
+                    comps.undo_finalize(upload_id, comp_id);
+                    return Err(name_error(&e));
+                }
             }
-            let log = comps.log();
-            (comp_id, log, params, new_chunks_sized, replaced)
+            (comp_id, log, params, new_chunks_sized)
+        };
+        let held_row = HeldRow {
+            compositions: self.compositions.as_ref(),
+            id: log.is_some().then_some(comp_id),
+            upload: Some(upload_id),
         };
         tracing::debug!(
             comp_id = %comp_id.0,
@@ -1553,12 +1609,9 @@ impl InMemoryGateway {
             // — no capability gate, no synchronous fallback. Mint a
             // perspective-seq, record the intent on a quorum, and FAST-ACK.
             // The parts' chunks are already `min_acks`-durable (uploaded
-            // BEFORE finalize — I-L5) and the composition + local name
-            // binding are already installed (read-your-writes holds on this
-            // node); the committer replays the Create delta +
+            // BEFORE finalize — I-L5); the committer replays the Create delta +
             // `cluster_chunk_state` asynchronously. On ANY error the error
             // propagates to the client — pre-production: no legacy fallback.
-            let seq = self.next_perspective_seq();
             // ADR-047 MF-1: encode the payload with `Some(seq)` so the
             // hydrator's per-name LWW guard sees it.
             let async_comp_payload = kiseki_composition::encode_composition_create_payload(
@@ -1594,7 +1647,6 @@ impl InMemoryGateway {
                     error = %e,
                     "complete_multipart: put_intent_and_fan failed — write rejected",
                 );
-                self.undo_completion(upload_id, comp_id, replaced, name.zip(name_key.as_deref()));
                 return Err(append_error("multipart intent quorum", &e));
             }
             tracing::debug!(
@@ -1603,41 +1655,11 @@ impl InMemoryGateway {
                 "complete_multipart: decoupled fast-ack (intent durable)",
             );
         }
+        held_row.accept();
         // #374 item 1: the upload id is retired once the completion has
         // gone through; before, the multipart map was never pruned.
         self.compositions.as_ref().retire_multipart(upload_id);
         Ok(comp_id)
-    }
-
-    /// Take back a completion whose intent was refused: the object goes,
-    /// `replaced` holds its name again, and the client can retry or abort
-    /// the upload.
-    fn undo_completion(
-        &self,
-        upload_id: &str,
-        comp_id: kiseki_common::ids::CompositionId,
-        replaced: Option<kiseki_common::ids::CompositionId>,
-        name: Option<(&str, &dyn kiseki_composition::naming::NameKey)>,
-    ) {
-        let ns_id = self.compositions.multipart_namespace(upload_id);
-        let mut undone = self.compositions.undo_finalize(upload_id, comp_id);
-        if let (Ok(()), Some(ns_id), Some(replaced), Some((name, key))) =
-            (&undone, ns_id, replaced, name)
-        {
-            // Unless another write has taken the name meanwhile.
-            undone = match self.compositions.lookup_by_name(ns_id, name, key) {
-                Ok(None) => self.compositions.bind_name(ns_id, name, replaced, key),
-                Ok(Some(_)) => Ok(()),
-                Err(e) => Err(e),
-            };
-        }
-        if let Err(e) = undone {
-            tracing::error!(
-                comp_id = %comp_id.0,
-                error = %e,
-                "complete_multipart: a refused completion was not fully taken back",
-            );
-        }
     }
 
     /// Abort a multipart upload.
@@ -2215,23 +2237,27 @@ impl InMemoryGateway {
                 }
             }
         };
-        loop {
-            let applied = self
-                .compositions
+        let applied = || {
+            self.compositions
                 .with_storage_locked(|s| s.last_applied_seq(shard_id))
-                .map_or(0, |seq| seq.0);
-            if kiseki_view::view_pin_kernel::posix_read_floor_met(applied, required.0) {
-                return Ok(());
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(GatewayError::ServiceUnavailable(format!(
-                    "{what}: shard {} applied {applied}, required {}",
-                    shard_id.0, required.0
-                )));
-            }
-            tokio::time::sleep(pause).await;
-            pause = (pause * 2).min(POSIX_FLOOR_POLL_MAX);
+                .map_or(0, |seq| seq.0)
+        };
+        let met = self
+            .compositions
+            .hydration()
+            .wait_until(deadline, || {
+                kiseki_view::view_pin_kernel::posix_read_floor_met(applied(), required.0)
+            })
+            .await;
+        if met {
+            return Ok(());
         }
+        Err(GatewayError::ServiceUnavailable(format!(
+            "{what}: shard {} applied {}, required {}",
+            shard_id.0,
+            applied(),
+            required.0
+        )))
     }
 
     fn read_confirm_of(&self, shard_id: kiseki_common::ids::ShardId) -> Arc<ShardReadConfirm> {
@@ -2926,7 +2952,12 @@ impl GatewayOps for InMemoryGateway {
             match outcome {
                 Ok(c) => break c,
                 Err(GatewayError::Upstream(ref s)) if s == "retry" => {
-                    tokio::time::sleep(COMP_RETRY_INTERVAL).await;
+                    // The wait wakes this node's hydrators.
+                    let next = std::time::Instant::now() + COMP_RETRY_INTERVAL;
+                    self.compositions
+                        .hydration()
+                        .wait_until(next, || self.compositions.get(req.composition_id).is_ok())
+                        .await;
                 }
                 Err(e) => return Err(e),
             }
@@ -3275,7 +3306,7 @@ impl GatewayOps for InMemoryGateway {
     ) -> Result<(), GatewayError> {
         let comps = self.compositions.as_ref();
         let owner = comps
-            .get(composition_id)
+            .get_written(composition_id)
             .map_err(|e| GatewayError::Upstream(e.to_string()))?
             .tenant_id;
         let key = self.tenant_name_key(owner).await?;
@@ -3330,6 +3361,8 @@ impl GatewayOps for InMemoryGateway {
         let confirmed = self.await_object_read_floor(namespace_id).await?;
         // Filter by tenant_id to prevent cross-tenant composition ID leak.
         let compositions = self.compositions.as_ref();
+        self.await_incorporated(&compositions.pending_in(namespace_id))
+            .await;
         let entries: Vec<(kiseki_common::ids::CompositionId, u64)> = compositions
             .list_by_namespace(namespace_id)
             .map_err(|e| {
@@ -3345,6 +3378,27 @@ impl GatewayOps for InMemoryGateway {
         }
         tracing::debug!(returned = entries.len(), "gateway list: success");
         Ok(entries)
+    }
+
+    async fn object_size(
+        &self,
+        tenant_id: kiseki_common::ids::OrgId,
+        namespace_id: kiseki_common::ids::NamespaceId,
+        composition_id: kiseki_common::ids::CompositionId,
+    ) -> Result<Option<u64>, GatewayError> {
+        let confirmed = self.await_object_read_floor(namespace_id).await?;
+        self.await_incorporated(&[composition_id]).await;
+        let comp = match self.compositions.get(composition_id) {
+            Ok(c) if same_tenant(c.tenant_id, tenant_id) && c.namespace_id == namespace_id => c,
+            Ok(_) | Err(kiseki_composition::error::CompositionError::CompositionNotFound(_)) => {
+                return Ok(None);
+            }
+            Err(e) => return Err(composition_error(&e)),
+        };
+        if !confirmed {
+            return Err(unconfirmed_namespace(namespace_id));
+        }
+        Ok(Some(comp.size))
     }
 
     #[tracing::instrument(skip(self), fields(namespace_id = %namespace_id.0))]
@@ -3430,6 +3484,7 @@ impl GatewayOps for InMemoryGateway {
         composition_id: kiseki_common::ids::CompositionId,
     ) -> Result<(), GatewayError> {
         let confirmed = self.await_delete_floor(requested_ns).await?;
+        self.await_incorporated(&[composition_id]).await;
         self.delete_confirmed(tenant_id, requested_ns, composition_id, confirmed)
             .await
     }
@@ -3456,7 +3511,7 @@ impl GatewayOps for InMemoryGateway {
         // tenant rebind another tenant's composition under its own
         // bucket — defense in depth even if S3 routing is correct.
         let comps = self.compositions.as_ref();
-        if let Ok(comp) = comps.get(composition_id) {
+        if let Ok(comp) = comps.get_written(composition_id) {
             if !same_tenant(comp.tenant_id, tenant_id) {
                 tracing::warn!(
                     expected_tenant = %tenant_id.0,
@@ -3493,6 +3548,8 @@ impl GatewayOps for InMemoryGateway {
         let Some(key) = self.name_key(tenant_id, namespace_id).await? else {
             return Ok(None);
         };
+        self.await_incorporated(&comps.pending_named(namespace_id, name, key.as_ref()))
+            .await;
         let id = comps
             .lookup_by_name(namespace_id, name, key.as_ref())
             .map_err(|e| {
@@ -3588,6 +3645,8 @@ impl GatewayOps for InMemoryGateway {
         let Some(key) = self.name_key(tenant_id, namespace_id).await? else {
             return Ok(Vec::new());
         };
+        self.await_incorporated(&comps.pending_in(namespace_id))
+            .await;
         let pairs = comps
             .list_names(namespace_id, prefix, key.as_ref())
             .map_err(|e| {
@@ -4187,7 +4246,8 @@ impl InMemoryGateway {
             .map(|(c, w)| kiseki_common::ids::ChunkRef::new(*c, w))
             .collect();
         let (chunk_ids, final_bytes_written) = if let Some(base_id) = req.base_composition_id {
-            let base = self.compositions.as_ref().get(base_id).map_err(|e| {
+            // The writer's own earlier flush, maybe not applied here yet.
+            let base = self.compositions.get_written(base_id).map_err(|e| {
                 tracing::warn!(
                     base_composition_id = ?base_id,
                     error = %e,
@@ -4222,21 +4282,15 @@ impl InMemoryGateway {
         // (e.g., If-None-Match: * → exactly one writer succeeds) is
         // race-free against concurrent writers.
         let composition_record_started = std::time::Instant::now();
-        // P4 (#226): async-ack-eligible surfaces create the composition
-        // row + name binding in the volatile in-memory overlay at ack
-        // time; the durable fjall materialization rides the hydrator
-        // when the Create delta applies (which drains the overlay row).
-        // POSIX surfaces and the NFS `comp_id_override` arm stay on the
-        // durable write-through path. Volatile additionally requires a
-        // log: with no log there is no Create delta and no hydrator to
-        // materialize the row, so fall back to durable.
+        // I-V2: with a log, every surface holds its row in the overlay and
+        // the hydrator stores it when the Create delta applies. Without a
+        // log there is no delta and no hydrator, so the row is stored here.
         let log = self.compositions.log();
+        let held = log.is_some();
         let volatile_created =
             req.surface.is_async_ack_eligible() && log.is_some() && req.comp_id_override.is_none();
-        // Mint the perspective-seq BEFORE the create so the volatile
-        // name binding carries the same seq the intent (and the Create
-        // delta's hydrator-side LWW guard) will use. `None` on the
-        // durable path — the async branch below mints there.
+        // Minted before the create, so that writes of one name on this node
+        // get their seqs in the order of their binds.
         let pre_minted_seq = if volatile_created {
             Some(self.next_perspective_seq())
         } else {
@@ -4271,6 +4325,9 @@ impl InMemoryGateway {
             // possible `?` propagation includes the map_err cost.
             let comp_res = {
                 kiseki_tracing::hot_timer_guard!(_ht_comp = "gw.comp_create");
+                // I-V2: with a log, every row is held in the overlay
+                // until the log has the write; without one there is nothing
+                // to wait for and the row is stored.
                 match (&named, req.comp_id_override) {
                     // Cross-protocol comp-id pin (Group V #1). The NFS
                     // flush-on-COMMIT path supplies the placeholder UUID it
@@ -4281,6 +4338,14 @@ impl InMemoryGateway {
                     // composition. `name` is incompatible with the
                     // override (S3 PUT doesn't use override; NFS doesn't
                     // use name); ignore name here.
+                    (_, Some(target_id)) if held => comps
+                        .hold_at(
+                            target_id,
+                            req.namespace_id,
+                            chunk_ids.clone(),
+                            final_bytes_written,
+                        )
+                        .map(|()| target_id),
                     (_, Some(target_id)) => comps
                         .create_at(
                             target_id,
@@ -4295,7 +4360,7 @@ impl InMemoryGateway {
                             .as_ref()
                             .map(|cond| ConditionalCheckAdapter { cond, name });
                         let check_ref = check_owner.as_ref().map(|c| c as &dyn ConditionalCheck);
-                        if volatile_created {
+                        if held {
                             // P4 (#226): volatile overlay create —
                             // same atomic existing-check + conditional
                             // semantics, no storage write. Durable
@@ -4306,7 +4371,6 @@ impl InMemoryGateway {
                                 check_ref,
                                 chunk_ids.clone(),
                                 final_bytes_written,
-                                pre_minted_seq,
                                 name_key.as_ref(),
                             )
                         } else {
@@ -4321,7 +4385,7 @@ impl InMemoryGateway {
                         }
                     }
                     (None, None) => {
-                        if volatile_created {
+                        if held {
                             // P4 (#226): see the named arm above.
                             comps.create_volatile(
                                 req.namespace_id,
@@ -4371,7 +4435,7 @@ impl InMemoryGateway {
                 (ns.shard_id, ns.tenant_id)
             } else {
                 let comp = comps
-                    .get(comp_id)
+                    .get_written(comp_id)
                     .expect("composition was just created above; must be present");
                 (comp.shard_id, comp.tenant_id)
             };
@@ -4379,6 +4443,13 @@ impl InMemoryGateway {
             (comp_id, params)
         }; // Lock dropped here — before Raft consensus.
            // (B9: dropped "composition created (pre-Raft)" debug.)
+
+        // Dropped on every way out but an acknowledgement.
+        let held_row = HeldRow {
+            compositions: self.compositions.as_ref(),
+            id: held.then_some(comp_id),
+            upload: None,
+        };
 
         // Emit delta to log (async, slow — Raft consensus).
         if let Some(ref log) = log {
@@ -4658,6 +4729,7 @@ impl InMemoryGateway {
                             shard_id = %shard_id.0,
                             "gateway write: decoupled fast-ack (parallel fans complete)",
                         );
+                        held_row.accept();
                         return Ok(WriteResponse {
                             composition_id: comp_id,
                             bytes_written: final_bytes_written,
@@ -4674,15 +4746,6 @@ impl InMemoryGateway {
                             error = %e,
                             "gateway write: parallel fan failed — write rejected",
                         );
-                        // P4 (#226): the volatile path created the row
-                        // in the pending overlay — discard it there.
-                        // `discard_volatile` returns false when the
-                        // overlay was at capacity and the create fell
-                        // back to the durable write-through path;
-                        // delete the durable row in that case.
-                        if !volatile_created || !self.compositions.discard_volatile(comp_id) {
-                            let _ = self.compositions.delete(comp_id).ok();
-                        }
                         return Err(e);
                     }
                 }
@@ -4741,6 +4804,7 @@ impl InMemoryGateway {
                         seq = ?seq,
                         "gateway write: emit_chunk_and_delta committed",
                     );
+                    held_row.accept();
                 }
                 Err(kiseki_log::error::LogError::KeyOutOfRange(sid)) => {
                     tracing::warn!(
@@ -4748,7 +4812,6 @@ impl InMemoryGateway {
                         shard_id = %sid.0,
                         "gateway write: KeyOutOfRange — rolling back composition",
                     );
-                    let _ = self.compositions.delete(comp_id).ok();
                     return Err(GatewayError::KeyOutOfRange { shard_id: sid });
                 }
                 Err(kiseki_log::error::LogError::ForwardToLeader {
@@ -4760,7 +4823,6 @@ impl InMemoryGateway {
                     // leader if one was present. Roll back the
                     // provisional composition; the authoritative entry is
                     // whatever the leader commits + replicates back.
-                    let _ = self.compositions.delete(comp_id).ok();
                     if with_forwarding {
                         // Native proxy-fallback path: bubble the hint so
                         // the native server's ProxyClient can re-dial.
@@ -4783,7 +4845,6 @@ impl InMemoryGateway {
                         error = %e,
                         "gateway write: emit_chunk_and_delta failed — rolling back composition",
                     );
-                    let _ = self.compositions.delete(comp_id).ok();
                     // ADR-021 / I-WA5: emit a per-tenant backpressure
                     // signal whenever the data path returns a retriable
                     // error. Subscribers (workloads with active workflow

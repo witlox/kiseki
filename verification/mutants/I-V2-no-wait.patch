@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -1353,7 +1353,7 @@
+         let deadline = std::time::Instant::now() + gateway_read_retry_budget();
+         self.compositions
+             .hydration()
+-            .wait_until(deadline, || !self.compositions.any_awaited(held))
++            .wait_until(deadline, || true || !self.compositions.any_awaited(held)) // MUTANT
+             .await;
+     }
+ 

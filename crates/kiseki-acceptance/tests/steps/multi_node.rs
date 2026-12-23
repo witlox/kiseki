@@ -1604,9 +1604,9 @@ async fn composition_chunks_via(node: &NodeHandle, comp_id: &str) -> Vec<String>
 /// the first non-empty result.
 ///
 /// ADR-047 §F-3 / I-CS2 (P4, #226/#227): composition visibility at
-/// PUT-ack is BOUNDED-STALE on async surfaces. The ingress node
-/// serves the row immediately from the CompositionStore's volatile
-/// overlay; followers materialize it via hydration (≤ ~100 ms poll +
+/// PUT-ack is BOUNDED-STALE on async surfaces. The inspection endpoint
+/// shows the row at once on the ingress node, though no client read does
+/// (I-V2); followers materialize it via hydration (≤ ~100 ms poll +
 /// drain). A one-shot sweep right at ack can therefore race the
 /// drain — poll with a bounded budget (2 s, 50 ms interval, mirroring
 /// the gateway's own 1 s read-retry posture) so the helper pins
@@ -3746,4 +3746,131 @@ async fn then_converged_value_is_one_of(
         observed == candidate_a || observed == candidate_b,
         "converged value {observed:?} must be one of {candidate_a:?} or {candidate_b:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// I-V2: a read is answered from a prefix of the log, never from a write that
+// is acknowledged (or still being written) but not incorporated yet.
+// ---------------------------------------------------------------------------
+
+const V2_KEYS: [&str; 2] = ["v2_old", "v2_new"];
+
+/// PUT `body` under the scenario's `which` key through the leader.
+async fn v2_put(w: &KisekiWorld, which: &str, body: &str) {
+    let guard = cluster(w);
+    let node = guard.node(guard.leader_id().await.expect("no leader"));
+    let url = s3_node_url(node, &w.cluster.name_index_state[which]);
+    let resp = node
+        .http
+        .put(&url)
+        .body(body.to_owned())
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("PUT {url}: {e}"));
+    assert!(resp.status().is_success(), "PUT {url}: {}", resp.status());
+}
+
+/// GET the scenario's `which` key on the leader: status and body.
+async fn v2_get(w: &KisekiWorld, which: &str) -> (u16, String) {
+    let guard = cluster(w);
+    let node = guard.node(guard.leader_id().await.expect("no leader"));
+    let url = s3_node_url(node, &w.cluster.name_index_state[which]);
+    let resp = node
+        .http
+        .get(&url)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("GET {url}: {e}"));
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    (status, if status == 200 { body } else { String::new() })
+}
+
+/// Poll until the leader answers `want` for every key of the scenario.
+async fn v2_until(w: &KisekiWorld, secs: u64, want: &[(&str, &str)]) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    for (which, body) in want {
+        loop {
+            let got = v2_get(w, which).await;
+            if got == (200, (*body).to_owned()) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{which}: the leader still answers {got:?}, not {body:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+}
+
+#[given("an object is stored and readable on the leader")]
+async fn given_v2_object_stored(w: &mut KisekiWorld) {
+    for which in V2_KEYS {
+        let key = format!("{which}-{}", unique_key());
+        w.cluster.name_index_state.insert(which.to_owned(), key);
+    }
+    v2_put(w, "v2_old", "first").await;
+    v2_until(w, 15, &[("v2_old", "first")]).await;
+    // The read above may have been served before the write was in the log,
+    // which is what this scenario is about: wait for a follower's copy.
+    let guard = cluster(w);
+    let leader = guard.leader_id().await.expect("no leader");
+    let follower = guard
+        .nodes()
+        .find(|n| n.node_id != leader)
+        .expect("no follower");
+    let url = s3_node_url(follower, &w.cluster.name_index_state["v2_old"]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while follower
+        .http
+        .get(&url)
+        .send()
+        .await
+        .map(|r| r.status())
+        .ok()
+        != Some(reqwest::StatusCode::OK)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first object never reached a follower"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+#[when(
+    "a client overwrites it and PUTs a new object through the leader, and both are acknowledged"
+)]
+async fn when_v2_overwrite_and_new(w: &mut KisekiWorld) {
+    v2_put(w, "v2_old", "second").await;
+    v2_put(w, "v2_new", "new").await;
+}
+
+#[then("the leader answers the first body for the one and 404 for the other")]
+async fn then_v2_prefix_answers(w: &mut KisekiWorld) {
+    let (old, new) = tokio::join!(v2_get(w, "v2_old"), v2_get(w, "v2_new"));
+    assert_eq!(
+        (old, new),
+        ((200, "first".to_owned()), (404, String::new())),
+        "the leader answered from a write that is not in the log"
+    );
+}
+
+#[then("a LIST on the leader shows only the first")]
+async fn then_v2_list_prefix(w: &mut KisekiWorld) {
+    let guard = cluster(w);
+    let node = guard.node(guard.leader_id().await.expect("no leader"));
+    let mut url = s3_node_url(node, "");
+    url.truncate(url.trim_end_matches('/').len());
+    let resp = node.http.get(&url).send().await.expect("LIST");
+    assert_eq!(resp.status().as_u16(), 200, "LIST {url}");
+    let body = resp.text().await.expect("LIST body");
+    let shown = V2_KEYS.map(|k| body.contains(&w.cluster.name_index_state[k]));
+    assert_eq!(shown, [true, false], "LIST shows (old, new) as {shown:?}");
+}
+
+#[then(regex = r"^within (\d+) seconds the leader answers the acknowledged body for both$")]
+async fn then_v2_incorporated(w: &mut KisekiWorld, secs: u64) {
+    v2_until(w, secs, &[("v2_old", "second"), ("v2_new", "new")]).await;
 }

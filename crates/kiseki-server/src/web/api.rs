@@ -907,7 +907,6 @@ fn find_composition(
     state: &UiState,
     comp_id: &str,
 ) -> Result<Option<kiseki_composition::composition::Composition>, JsonAnswer> {
-    use kiseki_composition::CompositionOps as _;
     let Ok(uuid) = uuid::Uuid::parse_str(comp_id) else {
         return Err((
             axum::http::StatusCode::BAD_REQUEST,
@@ -920,16 +919,12 @@ fn find_composition(
             axum::Json(serde_json::json!({"error": "composition store not initialized"})),
         ));
     };
-    // P4 (#226) read-coherence on the inspection path: rows created
-    // at ack on async surfaces live in the CompositionStore's
-    // volatile overlay (`pending`) until the hydrator materializes
-    // them durably. Reading via raw storage (`with_storage_locked`)
-    // is overlay-blind BY DESIGN (the hydrator depends on that), so
-    // it 404s a fresh async object on the very node that acked the
-    // PUT. Inspection must see what the data path serves — the
-    // overlay-aware `CompositionOps::get` (ADR-047 §F-3 / I-CS2
-    // bounded-stale visibility contract).
-    Ok(store.get(kiseki_common::ids::CompositionId(uuid)).ok())
+    // Inspection shows a row its write still holds pending as well: tests
+    // and operators ask the node that took the write. No client read does
+    // (I-V2).
+    Ok(store
+        .get_written(kiseki_common::ids::CompositionId(uuid))
+        .ok())
 }
 
 fn composition_row(
@@ -1778,16 +1773,8 @@ mod ui_router_auth_tests {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod admin_inspect_composition_tests {
-    //! P4 (#226/#227) read-coherence on the inspection path
-    //! (ADR-047 §F-3 / I-CS2): a composition created at ack on an
-    //! async surface lives in the `CompositionStore`'s volatile
-    //! overlay until the hydrator materializes it. The
-    //! `/admin/composition/{id}` handler must consult the
-    //! overlay-aware `CompositionOps::get` — the raw-storage read it
-    //! previously used is overlay-blind BY DESIGN (the hydrator
-    //! depends on that) and 404'd a fresh async object on the very
-    //! node that acked the PUT, which is exactly the Tier-2
-    //! chunk-storage regression this pins.
+    //! `/admin/composition/{id}` also shows a row that is still pending on
+    //! this node, which the raw-storage read it once used does not have.
 
     use super::*;
     use kiseki_common::ids::{ChunkId, NamespaceId, OrgId, ShardId};
@@ -1873,7 +1860,7 @@ mod admin_inspect_composition_tests {
              admin handler",
         );
 
-        // The admin inspection handler must see it (overlay-aware get).
+        // The admin inspection handler must see it.
         let state = ui_state_with_compositions(Arc::clone(&store));
         let resp = inspect(state, comp_id.0.to_string()).await;
         assert_eq!(

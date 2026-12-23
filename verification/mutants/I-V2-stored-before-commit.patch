@@ -1,0 +1,15 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -4286,7 +4286,10 @@
+         // the hydrator stores it when the Create delta applies. Without a
+         // log there is no delta and no hydrator, so the row is stored here.
+         let log = self.compositions.log();
+-        let held = log.is_some();
++        // MUTANT: a synchronous write is stored before the log has it.
++        let held = log.is_some()
++            && req.surface.is_async_ack_eligible()
++            && req.comp_id_override.is_none();
+         let volatile_created =
+             req.surface.is_async_ack_eligible() && log.is_some() && req.comp_id_override.is_none();
+         // Minted before the create, so that writes of one name on this node

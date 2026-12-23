@@ -129,7 +129,7 @@ async fn no_name_or_attribute_is_on_disk_in_clear() {
             .unwrap();
 
         let volatile = store
-            .create_with_name_volatile(NS, &format!("{NAME}-0"), None, vec![], 100, None, &key)
+            .create_with_name_volatile(NS, &format!("{NAME}-0"), None, vec![], 100, &key)
             .unwrap();
         store.set_content_type(volatile, Some(TYPE), &key).unwrap();
         let foreign = CompositionId(uuid::Uuid::from_u128(0xf0e1));
@@ -198,7 +198,7 @@ async fn a_wrong_key_is_refused_not_answered_with_absent() {
     );
     refused(
         store
-            .create_with_name_volatile(NS, "new", None, vec![], 1, None, &other)
+            .create_with_name_volatile(NS, "new", None, vec![], 1, &other)
             .map(drop),
     );
     assert_eq!(store.pending_len(), 0);

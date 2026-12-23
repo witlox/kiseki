@@ -1,11 +1,12 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -1596,7 +1596,6 @@
-                     error = %e,
-                     "complete_multipart: put_intent_and_fan failed — write rejected",
-                 );
--                self.undo_completion(upload_id, comp_id, replaced, name.zip(name_key.as_deref()));
-                 return Err(append_error("multipart intent quorum", &e));
+@@ -355,7 +355,7 @@
+ impl Drop for HeldRow<'_> {
+     fn drop(&mut self) {
+         match (self.id, self.upload) {
+-            (Some(id), Some(upload)) => self.compositions.undo_finalize(upload, id),
++            (Some(_), Some(_)) => {} // MUTANT: a refused completion is not undone
+             (Some(id), None) => {
+                 self.compositions.discard_volatile(id);
              }
-             tracing::debug!(

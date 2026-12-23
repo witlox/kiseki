@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-composition/src/composition.rs b/crates/kiseki-composition/src/composition.rs
+--- a/crates/kiseki-composition/src/composition.rs
++++ b/crates/kiseki-composition/src/composition.rs
+@@ -1524,7 +1524,9 @@
+     ) -> Result<Option<CompositionId>, CompositionError> {
+         self.check_name_key(namespace_id, key, false)?;
+         let token = key.token(namespace_id, name);
+-        Ok(self.storage.name_lookup(namespace_id, &token)?)
++        // MUTANT: a name is answered from a write that is not in the log.
++        let held = self.pending_names.read().newest(&(namespace_id, token));
++        Ok(held.or(self.storage.name_lookup(namespace_id, &token)?))
+     }
+ 
+     /// Reverse-lookup: `composition_id` → `(namespace_id, name)` if the

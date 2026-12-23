@@ -300,6 +300,21 @@ pub trait GatewayOps: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// The size of one composition; `None` if the namespace has no such
+    /// composition of this tenant.
+    async fn object_size(
+        &self,
+        tenant_id: OrgId,
+        namespace_id: NamespaceId,
+        composition_id: CompositionId,
+    ) -> Result<Option<u64>, GatewayError> {
+        let all = self.list(tenant_id, namespace_id).await?;
+        Ok(all
+            .into_iter()
+            .find(|(id, _)| *id == composition_id)
+            .map(|(_, size)| size))
+    }
+
     /// Delete a composition by ID.
     async fn delete(
         &self,
@@ -546,6 +561,16 @@ impl<G: GatewayOps> GatewayOps for std::sync::Arc<G> {
         namespace_id: NamespaceId,
     ) -> Result<Vec<(CompositionId, u64)>, GatewayError> {
         (**self).list(tenant_id, namespace_id).await
+    }
+    async fn object_size(
+        &self,
+        tenant_id: OrgId,
+        namespace_id: NamespaceId,
+        composition_id: CompositionId,
+    ) -> Result<Option<u64>, GatewayError> {
+        (**self)
+            .object_size(tenant_id, namespace_id, composition_id)
+            .await
     }
     async fn delete(
         &self,
