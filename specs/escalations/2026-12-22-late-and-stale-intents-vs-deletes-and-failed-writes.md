@@ -1,4 +1,4 @@
-# Late, stale and failed intents: six ways a write can come out wrong
+# Late, stale and failed intents: nine ways a write can come out wrong
 
 **Status** (2026-12-22): **open**. All five predate the leader's intent
 pull (I-L2). The adversary reviews of the pull found them. Each was
@@ -7,7 +7,8 @@ the owner may reverse them.
 
 **2026-12-23:** item 1 was reproduced (37 of 40 deletes undone on a healthy
 three-node cluster) and its default is built, on the I-V5 branch. Item 6 was
-added. Items 2 to 6 are open and not built.
+added. Items 2 to 6 are open and not built. The second review of #535 added items
+7 to 9 (all older than that PR), and that PR closes item 5.
 
 ## 1. A delete can be undone by an earlier write that lands after it
 
@@ -94,6 +95,10 @@ added. Items 2 to 6 are open and not built.
   this node keeps answering with its old version until it restarts.
 - **Default:** after an install, drain every overlay row whose composition
   the base contains or whose delta it covers.
+- **Built (2026-12-23, #535):** no read is answered from the overlay any more,
+  and an install drains the rows it brings. A row whose Create and Delete were
+  both folded into the base stays held. It delays reads for up to 60 s and decides
+  no condition.
 
 ## 6. A synchronous overwrite can be undone in the same way
 
@@ -109,3 +114,33 @@ added. Items 2 to 6 are open and not built.
   protocols writing one name within a committer tick.
 - **Default:** a named synchronous write meets the barrier too, once its cost on
   small NFS files is measured.
+
+## 7. A completion retried after a delete is acknowledged without its data
+
+- A refused multipart completion keeps its composition id for the retry.
+- **Sequence:** a completion is refused, but its intent survives and is applied.
+  Someone deletes the object, which releases its chunks. The client tries the
+  completion again and is told it succeeded. The object is back, and its chunks have
+  no reference, so the sweep can reclaim them: an acknowledged object that cannot be
+  read.
+- Reproduced by the reviewer in a unit test. Rare, because it needs a refused
+  completion whose intent survives and a delete before the retry.
+- **Default:** none yet. The completion's identity must be known to the log, so
+  that a second Create of one id after its Delete is refused (I-L16, #338).
+
+## 8. A completion tried twice counts its chunks twice
+
+- Each try has its own seq, so the state machine takes both and counts the chunk
+  references twice (`apply_chunk_refs`). One delete releases one, and the chunks are
+  never freed. Reproduced against `apply_command`.
+- **Default:** as item 7: one identity for all tries of a completion.
+
+## 9. Two deletes of one object through two nodes can release its chunks twice
+
+- Each gateway decides from its own store whether it removed the object
+  (`delete_confirmed` in `mem_gateway.rs`), and both can say yes. A chunk that another
+  object shares then loses that object's reference. Read from the code, not
+  reproduced.
+- **Default:** release in the shard's state machine when it applies the Delete, so
+  that the log decides once. This is the default already recorded for a delete the
+  hydrator applies first.

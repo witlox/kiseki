@@ -91,7 +91,7 @@ where:
 | `0x00` | OK — dispatcher returned a response | typed openraft response, serde_json |
 | `0x01` | `unknown_shard` — registry has no entry for `shard_id` | empty |
 | `0x02` | `parse_error` — request was malformed at version/shard/tag | empty |
-| `0x03` | `dispatcher_panic` — dispatcher panicked; listener stayed up | empty |
+| `0x03` | `dispatcher_panic` — dispatcher panicked, or (since #534, 2026-12-23) the shard's Raft has stopped, for example on a storage error; listener stayed up | empty |
 
 The response status byte (added after gate-1 finding F-H2) lets the
 client distinguish "shard retired" from "transport error" so the
@@ -388,7 +388,7 @@ status byte → typed `RPCError`:
 | `0x00 ok` | `Ok(parse_response_body)` | normal path |
 | `0x01 unknown_shard` | `Err(RPCError::Network(NetworkError::ShardRetired))` | `kiseki_log` interceptor catches `ShardRetired`, fires `NamespaceShardMap` cache refresh, then propagates to openraft as a normal `Network` error so its retry/backoff still applies |
 | `0x02 parse_error` | `Err(RPCError::Network(NetworkError::ProtocolMismatch))` | wedge on cluster-version mismatch — operator alert |
-| `0x03 dispatcher_panic` | `Err(RPCError::Network(NetworkError::ServerPanic))` | log + metric; openraft retries (a single panic likely transient) |
+| `0x03 dispatcher_panic` | `Err(RPCError::Network(NetworkError::ServerPanic))` | log + metric; openraft retries (a single panic is likely transient; a stopped Raft answers this until its node restarts) |
 
 The `NetworkError` is a kiseki-defined wrapper carrying these
 sub-variants; openraft sees a single `RPCError::Network`. The
@@ -515,7 +515,7 @@ with the existing `kiseki_fabric_*` and `kiseki_gateway_*` patterns):
 | `kiseki_raft_transport_registry_size` | gauge | — | active shard count on this listener |
 | `kiseki_raft_transport_unknown_shard_total` | counter | — | inbound RPCs targeted at a `shard_id` not in the registry (high values during in-flight membership changes; persistently high values indicate stale peer caches) |
 | `kiseki_raft_transport_listener_restarts_total` | counter | — | supervisor restarts on listener panic (gate-1 F-H3); should stay 0 in steady state |
-| `kiseki_raft_transport_dispatcher_panic_total` | counter | `shard, op` | per-task panics caught by the catch_unwind wrapper; per-shard so a misbehaving Raft instance is identifiable |
+| `kiseki_raft_transport_dispatcher_panic_total` | counter | `shard, op` | per-task panics caught by the catch_unwind wrapper, and calls to a shard whose Raft has stopped; per-shard so a misbehaving Raft instance is identifiable |
 | `kiseki_raft_transport_connection_cap_exceeded_total` | counter | `peer` | per-peer connection cap exceedances (gate-1 F-M5) |
 | `kiseki_raft_transport_active_connections` | gauge | — | current accepted-connection count on this listener (DoS visibility — gate-1 F-M5) |
 

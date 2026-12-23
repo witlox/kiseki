@@ -9,6 +9,9 @@
 //!
 //! These tests are RED before step 1 wires the gateway path.
 
+#[path = "common/hydrate.rs"]
+mod hydrate;
+
 use std::sync::{Arc, Mutex};
 
 use kiseki_chunk::store::ChunkStore;
@@ -161,6 +164,16 @@ impl LogOps for RecordingLog {
         Err(LogError::Unavailable)
     }
 
+    /// These tests apply a write from a log of their own, so nothing here is
+    /// ever behind.
+    async fn read_barrier(&self, _shard_id: ShardId) -> Result<SequenceNumber, LogError> {
+        Ok(SequenceNumber(0))
+    }
+
+    async fn read_index(&self, _shard_id: ShardId) -> Result<SequenceNumber, LogError> {
+        Ok(SequenceNumber(0))
+    }
+
     async fn set_maintenance(&self, _shard_id: ShardId, _enabled: bool) -> Result<(), LogError> {
         Ok(())
     }
@@ -242,6 +255,7 @@ fn setup_with_placement_and_target(
     let chunks = ChunkStore::new();
     let master_key = SystemMasterKey::new([0x42; 32], KeyEpoch(1));
     InMemoryGateway::new(compositions, kiseki_chunk::arc_async(chunks), master_key)
+        .with_tenant_keys(hydrate::tenant_keys())
         .with_cluster_placement(placement)
         .with_target_copies(target_copies)
 }
@@ -541,6 +555,8 @@ async fn composition_delete_emits_decrement_for_each_chunk() {
     // Sanity check that the write produced exactly one new chunk.
     let chunk_id = log.chunk_and_delta_calls.lock().unwrap()[0].new_chunks[0].chunk_id;
 
+    let write = log.chunk_and_delta_calls.lock().unwrap()[0].clone();
+    hydrate::apply(&gw, write).await;
     gw.delete(test_tenant(), test_namespace(), resp.composition_id)
         .await
         .expect("delete");
@@ -641,7 +657,9 @@ fn setup_with_chunks(
     });
 
     let master_key = SystemMasterKey::new([0x42; 32], KeyEpoch(1));
-    InMemoryGateway::new(compositions, chunks, master_key).with_cluster_placement(placement)
+    InMemoryGateway::new(compositions, chunks, master_key)
+        .with_tenant_keys(hydrate::tenant_keys())
+        .with_cluster_placement(placement)
 }
 
 /// RED: when the log reports the chunk's `cluster_chunk_state` row
@@ -680,6 +698,8 @@ async fn tombstone_decrement_triggers_delete_distributed() {
         .expect("write");
     let chunk_id = log.chunk_and_delta_calls.lock().unwrap()[0].new_chunks[0].chunk_id;
 
+    let write = log.chunk_and_delta_calls.lock().unwrap()[0].clone();
+    hydrate::apply(&gw, write).await;
     gw.delete(test_tenant(), test_namespace(), resp.composition_id)
         .await
         .expect("delete");
@@ -742,6 +762,8 @@ async fn delete_on_follower_forwards_refcount_decrement_to_leader() {
         .expect("write");
     let chunk_id = log.chunk_and_delta_calls.lock().unwrap()[0].new_chunks[0].chunk_id;
 
+    let write = log.chunk_and_delta_calls.lock().unwrap()[0].clone();
+    hydrate::apply(&gw, write).await;
     gw.delete(test_tenant(), test_namespace(), resp.composition_id)
         .await
         .expect("delete");
@@ -809,6 +831,8 @@ async fn non_tombstone_decrement_does_not_fan_out() {
         .await
         .expect("write");
 
+    let write = log.chunk_and_delta_calls.lock().unwrap()[0].clone();
+    hydrate::apply(&gw, write).await;
     gw.delete(test_tenant(), test_namespace(), resp.composition_id)
         .await
         .expect("delete");

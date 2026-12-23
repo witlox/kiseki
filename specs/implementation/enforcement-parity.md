@@ -16538,6 +16538,168 @@ Owed from the second pass:
 - A cluster stopped serving reads and did not recover, once:
   `specs/escalations/2026-12-23-a-shard-stopped-answering-reads.md`.
 
+### I-V2: a read is answered from what is in the log (opened 2026-12-23)
+
+**Lemma:** I-V2 (clause (R)), UNBUILT, #337. Rule in force: the owner's decision of
+2026-12-15 ("Owner decisions on the analyst answers"): the spec stands, the code is
+wrong, and the #226 overlay is gated on incorporation. ADR-047 §6 agrees.
+
+**What breaks it today** (read from the code, 2026-12-23). A node answers from a
+write that no log holds yet in four places:
+1. S3 and native writes put row and name in the volatile overlay before the intent
+   quorum, and `get`, `lookup_by_name`, `name_for` and `list_names` read it.
+2. NFS and FUSE writes store the row (`create_at`, `create_with_name`) before the
+   synchronous emit, and delete it again if the emit fails.
+3. `complete_multipart` finalizes and binds the name before the intent quorum, and
+   `undo_completion` takes both back.
+4. An overlay at its cap falls back to a durable row, also before the quorum.
+In each, a reader can see a write that is then refused and disappears.
+
+**Design (architect):**
+- *One rule:* a row that is not in the log is held in the overlay, on every
+  surface, and no read answers from the overlay.
+- *A read that meets a pending row waits.* If the id or the name it asks for is
+  pending on this node, the read waits until that row is incorporated or discarded,
+  within the existing read retry budget (ADR-040 §D7, 1 s), and then answers from
+  the store. So a PUT followed by a GET on the same node still finds the object in
+  the normal case, although no answer comes from an unlogged write. A wait only
+  covers the rows pending when the read began, so steady overwrites cannot hold it.
+- *Synchronous writes* move their row from the overlay to the store after the emit
+  has committed. Rollback becomes a discard of the overlay row.
+- *Multipart completion* builds its row in the overlay too, and
+  `undo_completion` shrinks to a discard.
+- *Overlay at its cap:* a create is refused, retriable (503). This replaces #226's
+  "never rejected". The synchronous path would break the order of writes: its row
+  carries no sequence, so an older pending write to the same name would win over it.
+- Writers (conditional checks, Content-Type, update, rename) keep seeing the
+  overlay: `If-None-Match` must refuse a name that is being written here.
+- *Without a log* (single-process fixtures) there is nothing to wait for and rows
+  are stored directly, as today.
+
+**Exit for WIRED:** a scenario in which a write that never reaches its quorum is
+not visible on the node that took it, and a mutant that answers from the overlay.
+**ENFORCED** also needs a kernel for "this row may be shown" and a bridge from
+`hydrator_views_I_V2`'s setting to the read conjunct. Decide after WIRED.
+
+**Slice 1 built (2026-12-23): UNBUILT to WIRED, for half of the lemma.** No client
+read is answered from a write that is not in the log. The scenario failed on the
+server before the change ("the leader answered from a write that is not in the log")
+and passes after it. Four mutants.
+
+*Cost, measured (debug build, three nodes on one machine, 150 PUT then GET per
+node, one at a time):* a GET right after a PUT to the same node takes 48 ms on the
+leader and 80 to 90 ms on the others (median), against 1 ms when the node answered
+from the unlogged write. A GET of an object already in the log is not affected, and
+PUT is unchanged. No GET missed its object. The first version took 103 ms, because
+an idle hydrator looks at the log every 100 ms. A waiting read now wakes it
+(`hydration_signal.rs`), which I-V3's and I-V5's waits use too. What is left is the
+leader's round every 50 ms and the follower learning of the commit. Owed, if the
+owner wants it lower: a waiting read asks the leader to start its round at once.
+
+The in-process test world of the scenarios had a log and no hydrator, so a write was
+only ever readable there from the overlay. It now runs one per shard, as every server
+does.
+
+**Adversary review of slice 1 (2026-12-23): not mergeable as it stood.** Each finding
+was shown by a test that fails, on a snapshot of the change.
+
+| # | Finding | Decision |
+|---|---|---|
+| N1 | `publish_pending` races the hydrator's batch: a node keeps an overwritten name, or a deleted row, for good | fix now: the write path no longer stores a row; only the hydrator does |
+| N2 | A multipart completion retried after an unclear refusal holds its row for good; two DELETEs then release its chunks twice and free another object's data | fix now: a Create for a row already stored drains the held one |
+| N3 | A row whose Create arrives inside a shard base, or whose native retry was deduplicated, is held for good | fix now |
+| N4 | A listing waits for every held row of the namespace, also unacknowledged ones | fix now: wait for acknowledged rows only |
+| N5 | A refused overwrite hides the acknowledged write before it | fix now |
+| N6 | A cancelled completion leaves the upload neither retriable nor abortable | fix now |
+| N7 | A waiting read uses up the hydrator's retry budget, a count, in 0.6 s instead of 10 s | fix now: at most one retry counts per poll interval |
+
+*Done (2026-12-23), each with the review's failing case as a permanent test:*
+- With a log, the write path stores no row; the hydrator does. `publish_pending` is gone, so slice 2 no
+  longer owes that part for synchronous creates; deletes and renames remain.
+- A held row records when its write was acknowledged. A read waits only for
+  acknowledged rows, and for at most 60 s after that. An older one also gives up its
+  slot when the overlay is full. This bounds what a leaked row costs a *read*.
+- NFS `GETATTR` asks for one object's size instead of listing the namespace.
+- *Architect default, question 3 of the review:* when the wait runs out, a read still
+  answers from the store. It does not answer 503. The owner's ruling of 2026-12-15
+  already gives object read-your-writes to I-V5's token, and a 503 would refuse every
+  listing of a namespace for one slow write.
+- *Owed before ENFORCED:* NFS serves its own write buffer to a reader by name before
+  the flush, so a write that is not in the log can be read there (the pNFS DS has a
+  similar buffer, not tested).
+- *Moved to I-L16 (#338):* a native retry under the same key while the first intent is
+  pending is acknowledged with a composition id that never enters the log, so a GET by
+  that id finds nothing. The key is also matched without the tenant, so two tenants on
+  one shard that pick the same key would lose the second write. *Design:* derive one
+  identity from tenant, namespace, key and content, and use it as both the intent key
+  and the composition id.
+
+**Second review of slice 1 (#535, 2026-12-23): refused again, on three points.** N1, N2
+(on the node) and N4 to N7 hold. All three are fixed here:
+
+- *N3 was not closed.* A row whose delta never comes still decided conditional writes,
+  after the 60 s too: `If-None-Match: *` answered 412 for a deleted name. A conditional
+  write has met the shard leader's barrier, which covers every write acknowledged before
+  it began. So a row older than that and still held does not count.
+- *New in slice 1:* at the cap every refused create searched all 65,536 rows under the
+  locks the hydrator needs (64 refused writers: 5.5 million drains/s down to about 40).
+  Now one search per second.
+- *Text:* "bounds every leak" and "only the hydrator stores a row" were too strong.
+
+**Its re-check of those fixes (2026-12-23): refused once more, on one point, fixed.**
+The sentence on N3 was false on a single node. `read_barrier` answered 0 by default, for a
+store without Raft, "because it runs no hydrator"; since this slice the hydrator is what
+fills its store. So a condition ignored the object acknowledged just before it, and
+`If-None-Match: *` replaced that object (its measurement: 45 of 50 tries, 0 of 50 before).
+The default of `read_barrier` and `read_index` is now the store's own tip. Test
+`a_condition_without_raft_sees_the_write_acknowledged_before_it`, mutant
+`I-V2-no-barrier-without-raft`. The cap and the first case of N3 hold, by its runs. It asks
+for no further full review. *Consequence:* a read on a single node now waits for the
+hydrator, as on a cluster; a waiting read makes it poll at once.
+
+*Owed, by its numbers:* (3) and (4) a retried multipart completion, and two deletes of
+one object through two nodes: late-intents escalation, items 7 to 9; (5)
+`set_content_type` reads and writes a whole row outside the hydrator's batch, and can
+bring back a row deleted meanwhile, reachable by id only; (6) a deduplicated retry makes
+listings wait 1 s for up to 60 s, which goes with the I-L16 item; (7) a row evicted at
+the cap loses its Content-Type; (8) a refused second flush drops the row of the first;
+(9) a waiting read makes every shard's hydrator poll, and a halted one then logs an error
+200 times a second; pNFS COMMIT answers IO, not DELAY, when the overlay is full. The cap
+is per node, so one stalled shard makes creates on all shards answer 503: a cap per shard
+is owed.
+
+*Full scenario run on the first push (51303025789): 428 of 429.* "Advisory channel
+outage does not affect data path" allows 100 ms for a write and a read. The test
+world's hydrator loop slept 20 ms between polls and heeded no signal. Measured under
+load: 18 ms median and 32 ms at most, against 0.7 ms and 1.1 ms once the loop is paced
+as `HydratorRegistry` paces it. The failure itself was not reproduced; a stall of about
+70 ms on the runner is enough to explain it.
+
+**Slice 2, owed before ENFORCED: a prefix has no gaps.** Found while writing the row.
+- A node removes a deleted row as soon as its Delete has committed. Entries from other
+  nodes with lower positions may not be applied here yet, so a reader can see entry 6
+  without entry 5. (Synchronous creates did the same until the review of slice 1.)
+- NFS rename (`unbind_object_name`) removes the old name in the local store only and
+  writes no delta. Names then differ between nodes, and from the log.
+  *Confirmed 2026-12-23 with a failing test:* the new name lives only in the node's
+  `dir_index`. A second NFS context over the same store, which is this node after a
+  restart, finds neither the old name nor the new one. The file's composition is still
+  there. So this item comes first in slice 2, ahead of the other two.
+  *Design:* the delta is an `OperationType::Rename`, which every log encoding already
+  carries and no code writes. Its payload is the namespace, both names and the
+  composition id. The hydrator drops the old binding if it still names that composition,
+  and binds the new one, in log order. The rename answers once its delta has committed.
+- *Design (architect default):* only the hydrator writes the store. A synchronous
+  write stays held until the hydrator has applied it. A POSIX read pays nothing for
+  that, because its barrier already waits for the shard's tip. A delete and an update
+  leave a held marker, so a read of that object waits instead of showing the old
+  state. A rename writes a delta that moves the name.
+
+Owed, found on the way: the line numbers in most older rows of the lemma table point
+at the wrong line, because later work moved the code, and no gate notices.
+*Default:* `lemma-obligations.py` checks that a cited line holds the symbol the row
+names, and the rows are corrected once.
+
 ### Raft transport: a reply that never comes (2026-12-23)
 
 Not a lemma: progress (P). Found while looking for the cause of the shard that

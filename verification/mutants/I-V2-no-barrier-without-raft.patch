@@ -1,0 +1,14 @@
+diff --git a/crates/kiseki-log/src/traits.rs b/crates/kiseki-log/src/traits.rs
+--- a/crates/kiseki-log/src/traits.rs
++++ b/crates/kiseki-log/src/traits.rs
+@@ -271,8 +271,8 @@
+     ///
+     /// # Errors
+     /// Shard lookup failure, or no leader able to give a barrier.
+-    async fn read_barrier(&self, shard_id: ShardId) -> Result<SequenceNumber, LogError> {
+-        Ok(self.shard_health(shard_id).await?.tip)
++    async fn read_barrier(&self, _shard_id: ShardId) -> Result<SequenceNumber, LogError> {
++        Ok(SequenceNumber(0))
+     }
+ 
+     /// I-CS2: a shard tip confirmed by the shard leader at a moment after

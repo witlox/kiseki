@@ -211,6 +211,7 @@ impl KisekiWorld {
         self.legacy
             .log_store
             .create_shard(id, tenant, NodeId(1), ShardConfig::default());
+        self.legacy.hydrate(id);
         self.shard_names.insert(name.to_owned(), id);
         id
     }

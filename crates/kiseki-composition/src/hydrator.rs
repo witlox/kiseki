@@ -217,6 +217,11 @@ pub struct CompositionHydrator {
     /// acquiring the storage lock. Was node-global pre-PR-2 of #87.
     halted_cache: bool,
     transient_retry_threshold: u32,
+    /// Polls closer together than this count as one retry: a waiting read
+    /// makes the loop poll far more often than its interval.
+    retry_interval: std::time::Duration,
+    /// When a retry was last counted.
+    last_retry: Option<std::time::Instant>,
     /// Poll-window size (#231): deltas read — and applied in ONE
     /// atomic backend commit + ONE fsync — per poll. From
     /// `KISEKI_HYDRATOR_BATCH`, clamped to `[1, MAX_HYDRATOR_BATCH]`.
@@ -267,6 +272,8 @@ impl CompositionHydrator {
             last_applied_cache,
             halted_cache,
             transient_retry_threshold: read_transient_retry_threshold(),
+            retry_interval: std::time::Duration::ZERO,
+            last_retry: None,
             batch_window: read_hydrator_batch(),
             metrics: None,
             codec: None,
@@ -338,6 +345,7 @@ impl CompositionHydrator {
             tracing::error!(shard = %shard_id.0, error = %e, "composition hydrator: shard base install failed; still halted");
             return 0;
         }
+        self.compositions.base_installed();
         self.last_applied_cache = p;
         self.halted_cache = false;
         if let Some(m) = self.metrics.as_ref() {
@@ -356,6 +364,13 @@ impl CompositionHydrator {
     #[must_use]
     pub fn with_batch_window(mut self, window: u64) -> Self {
         self.batch_window = window.clamp(1, MAX_HYDRATOR_BATCH);
+        self
+    }
+
+    /// Count at most one transient retry per `interval`.
+    #[must_use]
+    pub fn with_retry_interval(mut self, interval: std::time::Duration) -> Self {
+        self.retry_interval = interval;
         self
     }
 
@@ -682,9 +697,20 @@ impl CompositionHydrator {
                 }
                 DeltaOutcome::TransientSkip { reason } => {
                     let (current_at, current_retries) = match prior_stuck_state {
-                        Some((s, r)) if s == delta.header.sequence => (s, r),
+                        Some((s, r)) if s == delta.header.sequence => {
+                            if applied_count == 0
+                                && last_applied_in_batch == self.last_applied_cache
+                                && self
+                                    .last_retry
+                                    .is_some_and(|t| t.elapsed() < self.retry_interval)
+                            {
+                                return 0;
+                            }
+                            (s, r)
+                        }
                         _ => (delta.header.sequence, 0),
                     };
+                    self.last_retry = Some(std::time::Instant::now());
                     let new_retries = current_retries.saturating_add(1);
                     // I-CP6 (amended 2026-12-15, G35c): never advance
                     // past a transient skip. Past the retry budget,
@@ -758,6 +784,9 @@ impl CompositionHydrator {
             .iter()
             .map(|c| c.id)
             .chain(removes.iter().copied())
+            // Stored before this batch and created again: a retried
+            // completion. Its held row goes like any other.
+            .chain(staging.owned.iter().copied())
             .collect();
         let batch = HydrationBatch {
             shard_id,
@@ -1373,6 +1402,51 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+    }
+
+    /// A read that waits for this node (I-V2, I-V3) does not pay the idle
+    /// poll interval, here 4 s: it wakes the hydrator.
+    #[tokio::test]
+    async fn a_waiting_read_wakes_an_idle_hydrator() {
+        let store = fresh_store_with_default_ns();
+        let (log, shard_id) = fresh_log();
+        let log = Arc::new(log);
+        let registry = crate::hydrator_registry::HydratorRegistry::new(
+            Arc::clone(&store),
+            Arc::clone(&log) as _,
+            None,
+        )
+        .with_name_keys(source())
+        .with_poll_interval(std::time::Duration::from_secs(4));
+        registry.register(shard_id);
+        // Its first poll finds nothing, and it goes idle.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let started = std::time::Instant::now();
+        let read = {
+            let store = Arc::clone(&store);
+            tokio::spawn(async move {
+                let deadline = started + std::time::Duration::from_secs(3);
+                let applied = || {
+                    store
+                        .with_storage_locked(|s| s.last_applied_seq(shard_id))
+                        .is_ok_and(|s| s.0 >= 1)
+                };
+                store.hydration().wait_until(deadline, applied).await
+            })
+        };
+        // The entry arrives after the wake, as a committer's round does.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let ns_id = NamespaceId(uuid::Uuid::from_u128(2));
+        let comp_id = CompositionId(uuid::Uuid::from_u128(1));
+        append_create(&log, shard_id, enc_create(comp_id, ns_id, 64), vec![]).await;
+
+        assert!(read.await.unwrap(), "the read met its floor");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "the read waited out the poll interval: {:?}",
+            started.elapsed()
+        );
     }
 
     /// #231 — `KISEKI_HYDRATOR_BATCH` parsing: default, explicit
@@ -2776,7 +2850,7 @@ mod tests {
         // Ingress-side volatile create (what the gateway's async path
         // does at ack time).
         let comp_id = store
-            .create_with_name_volatile(ns_id, "obj", None, vec![], 64, Some(seq), &key())
+            .create_with_name_volatile(ns_id, "obj", None, vec![], 64, &key())
             .unwrap();
         assert_eq!(store.pending_len(), 1);
         // The hydrator's raw-storage view must NOT see the row (the
@@ -2888,15 +2962,13 @@ mod tests {
         };
 
         let older = store
-            .create_with_name_volatile(ns_id, "obj", None, vec![], 1, Some(seq_at(1)), &key())
+            .create_with_name_volatile(ns_id, "obj", None, vec![], 1, &key())
             .unwrap();
         let newer = store
-            .create_with_name_volatile(ns_id, "obj", None, vec![], 2, Some(seq_at(2)), &key())
+            .create_with_name_volatile(ns_id, "obj", None, vec![], 2, &key())
             .unwrap();
-        assert_eq!(
-            store.lookup_by_name(ns_id, "obj", &key()).unwrap(),
-            Some(newer)
-        );
+        store.accept_pending(older);
+        store.accept_pending(newer);
 
         // Apply ONLY the older comp's Create delta.
         let payload =
@@ -2913,8 +2985,8 @@ mod tests {
             .is_some());
         assert_eq!(store.pending_len(), 1);
         assert_eq!(
-            store.lookup_by_name(ns_id, "obj", &key()).unwrap(),
-            Some(newer),
+            store.pending_named(ns_id, "obj", &key()),
+            vec![newer],
             "drain of the older comp dropped the newer pending bind",
         );
 
@@ -2956,7 +3028,7 @@ mod tests {
         // Ingress: volatile create at ack, then the post-ack
         // Content-Type set (the s3.rs put_object shape).
         let comp_id = store
-            .create_with_name_volatile(ns_id, "obj", None, vec![], 64, Some(seq), &key())
+            .create_with_name_volatile(ns_id, "obj", None, vec![], 64, &key())
             .unwrap();
         store
             .set_content_type(comp_id, Some("application/json"), &key())
@@ -3117,6 +3189,54 @@ mod tests {
             .unwrap();
         let err = (in_process_fetch(donor))(shard).await.unwrap_err();
         assert!(err.contains("halted"), "{err}");
+    }
+
+    /// I-V2: a held row whose Create is folded into a pulled base is stored
+    /// by the install; its delta will not come to drain it.
+    #[tokio::test]
+    async fn a_base_install_drains_the_rows_it_brings() {
+        let (donor, ids) = donor_at_9().await;
+        let store = fresh_store_with_default_ns();
+        let ns = NamespaceId(uuid::Uuid::from_u128(2));
+        let not_in_base = CompositionId(uuid::Uuid::new_v4());
+        store.hold_at(ids[3], ns, vec![], 100).unwrap();
+        store.hold_at(not_in_base, ns, vec![], 100).unwrap();
+        let shard = ShardId(uuid::Uuid::from_u128(1));
+        let mut h = CompositionHydrator::new(Arc::clone(&store), shard)
+            .with_name_keys(source())
+            .with_base_fetch(in_process_fetch(donor));
+        let log = shard_log(vec![], 10, 9);
+        while h.last_applied().0 < 9 {
+            assert!(h.poll(&log).await > 0 || h.halted_cache, "no base came");
+        }
+        assert!(store.get(ids[3]).is_ok());
+        assert_eq!(store.pending_len(), 1);
+        assert!(store.get_written(not_in_base).is_ok());
+    }
+
+    /// I-CP6: the retry budget is time at the loop's interval. A waiting
+    /// read makes the loop poll much faster and must not use it up.
+    #[tokio::test]
+    async fn fast_polls_count_as_one_retry() {
+        let store = fresh_store_with_default_ns();
+        let (log, shard_id) = fresh_log();
+        let id = CompositionId(uuid::Uuid::from_u128(9));
+        let unknown = NamespaceId(uuid::Uuid::from_u128(99));
+        append_create(&log, shard_id, enc_create(id, unknown, 1), vec![]).await;
+        let retries = || {
+            let stuck = store.with_storage_locked(|s| s.stuck_state(shard_id).unwrap());
+            stuck.map(|(_, n)| n)
+        };
+        let mut h = CompositionHydrator::new(Arc::clone(&store), shard_id)
+            .with_name_keys(source())
+            .with_retry_interval(std::time::Duration::from_secs(3600));
+        for _ in 0..20 {
+            assert_eq!(h.poll(&log).await, 0);
+        }
+        assert_eq!(retries(), Some(1));
+        h = h.with_retry_interval(std::time::Duration::ZERO);
+        h.poll(&log).await;
+        assert_eq!(retries(), Some(2));
     }
 
     #[tokio::test]

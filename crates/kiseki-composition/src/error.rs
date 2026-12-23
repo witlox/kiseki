@@ -24,6 +24,11 @@ pub enum CompositionError {
     #[error("namespace is read-only: {0:?}")]
     ReadOnlyNamespace(NamespaceId),
 
+    /// This node holds as many writes that are not in the log yet as it
+    /// may (`KISEKI_COMPOSITION_PENDING_MAX`). Retriable.
+    #[error("too many writes are waiting to enter the log")]
+    PendingFull,
+
     /// Multipart upload not found.
     #[error("multipart upload not found: {0}")]
     MultipartNotFound(String),

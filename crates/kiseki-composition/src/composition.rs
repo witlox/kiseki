@@ -5,7 +5,6 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use kiseki_common::ids::{ChunkId, ChunkRef, CompositionId, NamespaceId, OrgId, ShardId};
-use kiseki_log::intent::PerspectiveSeq;
 use kiseki_log::traits::LogOps;
 use lru::LruCache;
 
@@ -876,11 +875,18 @@ pub struct CompositionStore {
     /// store that hasn't been wired (single-node test fixtures); the
     /// commit path no-ops in that case.
     eviction_sink: parking_lot::RwLock<Option<Arc<dyn ChunkEvictionSink + Send + Sync>>>,
-    /// P4 (#226) — UNEVICTABLE volatile overlay: composition rows
-    /// created at ack time on async-ack surfaces (S3 / Native) via
-    /// `create_volatile` / `create_with_name_volatile`, pending
-    /// durable materialization by the hydrator (which calls
-    /// `drain_pending` after the Create delta's batch commits).
+    /// Wakes the hydrators for a waiting read, and the reads once a batch
+    /// has been applied.
+    hydration: crate::hydration_signal::HydrationSignal,
+    /// P4 (#226) — UNEVICTABLE volatile overlay: composition rows whose
+    /// Create delta is not known to be in the log yet. The hydrator drains a
+    /// row after the delta's batch commits (`drain_pending`). With a log,
+    /// nothing else stores a row: a writer that stored its own could undo a
+    /// later delta the hydrator had already applied.
+    ///
+    /// I-V2: NO read answers from here. A read may only ask which
+    /// acknowledged rows it should wait for (`pending_named`, `pending_in`).
+    /// The writers' own checks (conditional PUT, Content-Type) see it.
     ///
     /// HARD CONSTRAINT: this overlay must NOT be visible through the
     /// `CompositionStorage` trait (`with_storage_locked`). The
@@ -892,41 +898,67 @@ pub struct CompositionStore {
     /// the put, and the row would NEVER become durable (and replay
     /// could not recover it). Pinned by the
     /// `volatile_overlay_invisible_to_storage_trait` test.
-    ///
-    /// Intentionally overlay-blind readers (besides the storage
-    /// trait): `count()` — a storage gauge, bounded-stale is fine —
-    /// and `list_namespace_compositions()` — feeds the slab-EC
-    /// compactor, which must not pick up a row whose durable
-    /// materialization is still in flight.
-    pending: parking_lot::RwLock<HashMap<CompositionId, Composition>>,
-    /// Name bindings for volatile rows: `(ns, name) → (comp_id,
-    /// perspective_seq)`. Consulted FIRST by `lookup_by_name` /
-    /// `name_for` / `list_names` — a pending bind is strictly newer
-    /// than any durable bind on the same name. Drained by `comp_id`,
-    /// never by name alone, so a newer pending bind on the same name
-    /// survives an older comp's drain (LWW).
+    pending: parking_lot::RwLock<HashMap<CompositionId, Held>>,
+    /// Name bindings for volatile rows. A pending bind is strictly newer
+    /// than any durable bind on the same name for a conditional check.
+    /// Drained by `comp_id`, never by name alone, so a newer pending bind on
+    /// the same name survives an older comp's drain (LWW).
     pending_names: parking_lot::RwLock<PendingNames>,
     /// Key checks already read from storage, per namespace (I-L7). A check
     /// is written once and never changes.
     name_checks: parking_lot::Mutex<HashMap<NamespaceId, [u8; 32]>>,
     /// Cap on `pending` entries (`KISEKI_COMPOSITION_PENDING_MAX`,
-    /// default [`DEFAULT_COMPOSITION_PENDING_MAX`]). At the cap,
-    /// volatile creates fall back to the durable write-through path
-    /// (never reject).
+    /// default [`DEFAULT_COMPOSITION_PENDING_MAX`]). At the cap a create is
+    /// refused with `PendingFull`, which the client retries: a durable row
+    /// would show a write that is not in the log (I-V2).
     pending_max: usize,
-    /// Counter: volatile creates that overflowed to the durable
-    /// write-through path. Exposed via `pending_overflows()`.
+    /// When a full overlay was last searched for expired rows.
+    evicted_at: parking_lot::Mutex<Option<std::time::Instant>>,
+    /// Counter: creates refused at the cap (`pending_overflows()`).
     pending_overflows: std::sync::atomic::AtomicU64,
 }
 
+/// How long after its acknowledgement a read still waits for a held row. By
+/// then the shard is stuck, or the row's delta was folded away or
+/// deduplicated and never comes. Such a row also gives up its slot when the
+/// overlay is full.
+const HELD_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A row in the overlay.
+struct Held {
+    row: Composition,
+    /// When its write was acknowledged. `None`: it may still be refused.
+    accepted: Option<std::time::Instant>,
+}
+
+impl Held {
+    fn expired(&self) -> bool {
+        self.accepted.is_some_and(|t| t.elapsed() >= HELD_WAIT_MAX)
+    }
+
+    /// Whether a read that asks for this row waits for it.
+    fn awaited(&self) -> bool {
+        self.accepted.is_some() && !self.expired()
+    }
+
+    /// Whether this row's delta should have been applied by now, given that
+    /// every write acknowledged before `barrier` has been. If it is still
+    /// held, its delta never entered the log.
+    fn overdue(&self, barrier: std::time::Instant) -> bool {
+        self.accepted.is_some_and(|t| t < barrier)
+    }
+}
+
+/// How often a full overlay is searched for expired rows. The search visits
+/// every row under the locks the hydrator needs to make room, so refused
+/// creates must not each start one.
+const EVICT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Volatile overlay name bindings (P4 #226), indexed both ways.
 ///
-/// `by_name`: `(ns, token) → (comp_id, perspective_seq, sealed name)` —
-/// the lookup direction (`lookup_by_name`, conditional checks, LIST
-/// merge). Sealed here too: this map outlives the key's TTL (I-L7). The
-/// optional [`PerspectiveSeq`] is the ingress-minted seq the eventual
-/// Create delta carries — recorded for observability and LWW
-/// reasoning; drains key off the `comp_id` alone.
+/// `by_name`: `(ns, token) → comp_ids`, oldest bind first. Every held bind
+/// stays, because the newest may still be refused, and then the one before
+/// it holds the name again.
 ///
 /// `by_id`: `comp_id → (ns, token)` — the removal direction. Exists so
 /// per-id removal (`drain_pending` / `discard_volatile` / volatile
@@ -936,70 +968,48 @@ pub struct CompositionStore {
 /// behind drain activity (measured −71% PUT on GCP at the P4
 /// boundary).
 ///
-/// Invariant: `by_id[id] == key` ⇔ `by_name[key].0 == id`. A newer
-/// bind overwriting `key` evicts the older owner's `by_id` entry in
-/// the same critical section (`bind`), so a stale older `comp_id` can
-/// never remove the newer bind (LWW preserved).
+/// Invariant: `by_id[id] == key` ⇔ `by_name[key]` contains `id`.
 #[derive(Default)]
 struct PendingNames {
-    by_name: HashMap<PendingKey, (CompositionId, Option<PerspectiveSeq>, Vec<u8>)>,
+    by_name: HashMap<PendingKey, Vec<CompositionId>>,
     by_id: HashMap<CompositionId, PendingKey>,
 }
 
 type PendingKey = (NamespaceId, NameToken);
 
 impl PendingNames {
-    /// Bind `key → id` (newest wins). If the key was bound to an
-    /// older comp, that comp's reverse entry is evicted here — after
-    /// this, `remove_by_id(old)` is a no-op on `by_name`.
-    fn bind(
-        &mut self,
-        ns: NamespaceId,
-        name: SealedName,
-        id: CompositionId,
-        seq: Option<PerspectiveSeq>,
-    ) {
-        let key = (ns, name.token);
-        debug_assert!(
-            !self.by_id.contains_key(&id),
-            "volatile comp bound twice — no production emitter re-binds a pending row"
-        );
-        if let Some((old_id, ..)) = self.by_name.insert(key, (id, seq, name.sealed)) {
-            if old_id != id {
-                self.by_id.remove(&old_id);
-            }
-        }
-        // Self-heal the (unreachable-today) re-bind-to-a-different-key
-        // case the debug_assert above flags: if `id` previously owned
-        // another key, drop that key's `by_name` entry while it still
-        // points at `id` — otherwise it would shadow durable reads on
-        // that name forever (adversary review of #256, finding 1).
-        if let Some(prev_key) = self.by_id.insert(id, key) {
-            if prev_key != key && self.by_name.get(&prev_key).map(|v| v.0) == Some(id) {
-                self.by_name.remove(&prev_key);
-            }
-        }
+    /// Bind `key → id`, newer than every bind before it.
+    fn bind(&mut self, key: PendingKey, id: CompositionId) {
+        self.refused(id);
+        self.by_name.entry(key).or_default().push(id);
+        self.by_id.insert(id, key);
     }
 
-    /// Remove whatever binding owns `key` (the durable write-through
-    /// overflow path: the durable bind is strictly newer, the pending
-    /// one is superseded).
-    fn remove_by_name(&mut self, key: &PendingKey) {
-        if let Some((old_id, ..)) = self.by_name.remove(key) {
-            self.by_id.remove(&old_id);
-        }
+    /// `id` will not happen: only its own bind goes.
+    fn refused(&mut self, id: CompositionId) {
+        self.remove(id, false);
     }
 
-    /// Remove `id`'s binding — O(1). LWW: only removes the `by_name`
-    /// entry if `id` still owns it (a newer bind on the same name
-    /// already evicted us from `by_id` in `bind`, making this a
-    /// no-op, but the ownership re-check keeps the invariant locally
-    /// obvious).
-    fn remove_by_id(&mut self, id: CompositionId) {
-        if let Some(key) = self.by_id.remove(&id) {
-            if self.by_name.get(&key).map(|v| v.0) == Some(id) {
-                self.by_name.remove(&key);
+    /// `id` is stored: the binds before it are overwritten and go too.
+    fn stored(&mut self, id: CompositionId) {
+        self.remove(id, true);
+    }
+
+    fn remove(&mut self, id: CompositionId, older_too: bool) {
+        let Some(key) = self.by_id.remove(&id) else {
+            return;
+        };
+        let Some(ids) = self.by_name.get_mut(&key) else {
+            return;
+        };
+        if let Some(at) = ids.iter().position(|i| *i == id) {
+            let from = if older_too { 0 } else { at };
+            for gone in ids.drain(from..=at) {
+                self.by_id.remove(&gone);
             }
+        }
+        if ids.is_empty() {
+            self.by_name.remove(&key);
         }
     }
 }
@@ -1079,8 +1089,8 @@ fn read_cache_capacity() -> NonZeroUsize {
 /// bytes per `Composition` this bounds the overlay at ≈ 12 MiB —
 /// the same sizing rationale as the read cache. The cap exists so an
 /// ingress node whose hydrator falls behind can't grow the overlay
-/// unboundedly; at the cap, volatile creates fall back to the
-/// durable write-through path (they never reject). Override via
+/// unboundedly; at the cap, volatile creates are refused until it
+/// drains. Override via
 /// `KISEKI_COMPOSITION_PENDING_MAX`.
 pub const DEFAULT_COMPOSITION_PENDING_MAX: usize = 65_536;
 
@@ -1117,10 +1127,12 @@ impl CompositionStore {
             log: parking_lot::RwLock::new(None),
             read_cache: parking_lot::Mutex::new(LruCache::new(read_cache_capacity())),
             eviction_sink: parking_lot::RwLock::new(None),
+            hydration: crate::hydration_signal::HydrationSignal::default(),
             pending: parking_lot::RwLock::new(HashMap::new()),
             pending_names: parking_lot::RwLock::new(PendingNames::default()),
             name_checks: parking_lot::Mutex::new(HashMap::new()),
             pending_max: pending_max_capacity(),
+            evicted_at: parking_lot::Mutex::new(None),
             pending_overflows: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -1290,25 +1302,7 @@ impl CompositionStore {
         &self,
         ns_id: NamespaceId,
     ) -> Result<Vec<Composition>, CompositionError> {
-        let mut out = self.storage.list_in_namespace(ns_id)?;
-        // P4 (#226): include volatile rows so a fresh async write
-        // shows up in by-id listings within the hydration lag window.
-        // On an id collision (post-apply, pre-drain microwindow) the
-        // pending value wins — RMW methods mutate pending first, so
-        // it is at least as new.
-        let pend = self.pending.read();
-        if !pend.is_empty() {
-            let pending_ids: std::collections::HashSet<CompositionId> = pend
-                .values()
-                .filter(|c| c.namespace_id == ns_id)
-                .map(|c| c.id)
-                .collect();
-            if !pending_ids.is_empty() {
-                out.retain(|c| !pending_ids.contains(&c.id));
-                out.extend(pend.values().filter(|c| c.namespace_id == ns_id).cloned());
-            }
-        }
-        Ok(out)
+        Ok(self.storage.list_in_namespace(ns_id)?)
     }
 
     /// Attach a Content-Type to an existing composition (RFC 6838
@@ -1335,7 +1329,7 @@ impl CompositionStore {
         // overlay in place — the durable backend doesn't have the row
         // yet and a storage-only read would 404 within the hydration
         // lag window.
-        if let Some(comp) = self.pending.write().get_mut(&id) {
+        if let Some(Held { row: comp, .. }) = self.pending.write().get_mut(&id) {
             comp.content_type = content_type;
             return Ok(());
         }
@@ -1369,12 +1363,14 @@ impl CompositionStore {
         size: u64,
     ) -> Result<CompositionId, CompositionError> {
         let id = CompositionId(uuid::Uuid::new_v4());
-        self.create_as(id, namespace_id, chunks, chunk_plaintext_lens, size)
+        self.create_as(false, id, namespace_id, chunks, chunk_plaintext_lens, size)
     }
 
-    /// [`Self::create_with_lens`] under a chosen id.
+    /// [`Self::create_with_lens`] under a chosen id; `held` keeps the row
+    /// pending instead of storing it.
     fn create_as(
         &self,
+        held: bool,
         id: CompositionId,
         namespace_id: NamespaceId,
         chunks: Vec<ChunkRef>,
@@ -1413,7 +1409,11 @@ impl CompositionStore {
             chunk_plaintext_lens,
             chunk_locations: Vec::new(),
         };
-        self.storage.put(comp)?;
+        if held {
+            self.hold(comp)?;
+        } else {
+            self.storage.put(comp)?;
+        }
         Ok(id)
     }
 
@@ -1534,17 +1534,6 @@ impl CompositionStore {
     ) -> Result<Option<CompositionId>, CompositionError> {
         self.check_name_key(namespace_id, key, false)?;
         let token = key.token(namespace_id, name);
-        // P4 (#226): a pending (volatile) bind is strictly newer than
-        // any durable bind on the same name — consult the overlay
-        // first.
-        if let Some((id, ..)) = self
-            .pending_names
-            .read()
-            .by_name
-            .get(&(namespace_id, token))
-        {
-            return Ok(Some(*id));
-        }
         Ok(self.storage.name_lookup(namespace_id, &token)?)
     }
 
@@ -1559,23 +1548,7 @@ impl CompositionStore {
         id: CompositionId,
         key: &dyn NameKey,
     ) -> Result<Option<(NamespaceId, String)>, CompositionError> {
-        // P4 (#226): reverse check on the volatile overlay first — a
-        // fresh async write's binding only exists there until the
-        // hydrator materializes it. O(1) via the `by_id` index
-        // (#256: the previous full scan held the lock for O(overlay)
-        // per call).
-        let pending = {
-            let pend = self.pending_names.read();
-            pend.by_id.get(&id).and_then(|k| {
-                let (_, _, sealed) = pend.by_name.get(k)?;
-                let (token, sealed) = (k.1, sealed.clone());
-                Some((k.0, SealedName { token, sealed }))
-            })
-        };
-        let Some((ns, name)) = (match pending {
-            Some(p) => Some(p),
-            None => self.storage.name_for(id)?,
-        }) else {
+        let Some((ns, name)) = self.storage.name_for(id)? else {
             return Ok(None);
         };
         Ok(Some((ns, key.open(&name)?)))
@@ -1714,29 +1687,10 @@ impl CompositionStore {
         key: &dyn NameKey,
     ) -> Result<Vec<(String, CompositionId)>, CompositionError> {
         self.check_name_key(namespace_id, key, false)?;
-        // P4 (#226): merge the volatile overlay — a pending bind is
-        // strictly newer than any durable bind on the same name, so
-        // it wins on duplicates (LIST coherence within the hydration
-        // lag window). Equal names have equal tokens, so the merge needs
-        // no key.
-        //
-        // The overlay is read FIRST: a bind drained between the two reads
-        // is then seen twice, not lost.
-        let mut rows: HashMap<NameToken, (CompositionId, Vec<u8>)> = {
-            let pend = self.pending_names.read();
-            pend.by_name
-                .iter()
-                .filter(|((ns, _), _)| *ns == namespace_id)
-                .map(|((_, token), (id, _, sealed))| (*token, (*id, sealed.clone())))
-                .collect()
-        };
-        for (name, id) in self.storage.name_list(namespace_id)? {
-            rows.entry(name.token).or_insert((id, name.sealed));
-        }
         // Tokens carry no order or prefix, so every name is opened.
         let mut out = Vec::new();
-        for (token, (id, sealed)) in rows {
-            let name = key.open(&SealedName { token, sealed })?;
+        for (sealed, id) in self.storage.name_list(namespace_id)? {
+            let name = key.open(&sealed)?;
             if prefix.is_none_or(|p| name.starts_with(p)) {
                 out.push((name, id));
             }
@@ -1758,14 +1712,10 @@ impl CompositionStore {
     /// storage write). Mirrors [`CompositionOps::create`] except the
     /// row lands in `pending` instead of the storage backend.
     ///
-    /// Falls back to the durable write-through path when the overlay
-    /// is at `KISEKI_COMPOSITION_PENDING_MAX` — a volatile create
-    /// never rejects on the bound.
-    ///
     /// # Errors
     ///
-    /// Same surface as `create`: `NamespaceNotFound`,
-    /// `ReadOnlyNamespace`; `Storage` only on the overflow fallback.
+    /// `NamespaceNotFound`, `ReadOnlyNamespace`; `PendingFull` at
+    /// `KISEKI_COMPOSITION_PENDING_MAX`.
     pub fn create_volatile(
         &self,
         namespace_id: NamespaceId,
@@ -1801,17 +1751,179 @@ impl CompositionStore {
             chunk_plaintext_lens: Vec::new(),
             chunk_locations: Vec::new(),
         };
+        self.hold(comp)?;
+        Ok(id)
+    }
+
+    /// Put `comp` in the overlay, unless that is at its cap.
+    fn hold(&self, comp: Composition) -> Result<(), CompositionError> {
         let mut pend = self.pending.write();
+        if pend.len() >= self.pending_max && self.may_evict() {
+            let mut names = self.pending_names.write();
+            pend.retain(|id, h| {
+                if h.expired() {
+                    names.refused(*id);
+                }
+                !h.expired()
+            });
+        }
         if pend.len() >= self.pending_max {
-            // Overlay full — durable write-through (never reject).
-            drop(pend);
             self.pending_overflows
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.storage.put(comp)?;
-            return Ok(id);
+            return Err(CompositionError::PendingFull);
         }
-        pend.insert(id, comp);
-        Ok(id)
+        let held = Held {
+            row: comp,
+            accepted: None,
+        };
+        pend.insert(held.row.id, held);
+        Ok(())
+    }
+
+    fn may_evict(&self) -> bool {
+        let mut last = self.evicted_at.lock();
+        let due = last.is_none_or(|t| t.elapsed() >= EVICT_INTERVAL);
+        if due {
+            *last = Some(std::time::Instant::now());
+        }
+        due
+    }
+
+    /// The write of held row `id` is acknowledged, so its delta is in the
+    /// log or will be: reads wait for it from now on. No-op once the
+    /// hydrator has drained it.
+    pub fn accept_pending(&self, id: CompositionId) {
+        if let Some(h) = self.pending.write().get_mut(&id) {
+            h.accepted.get_or_insert_with(std::time::Instant::now);
+        }
+    }
+
+    /// Hold a row under an id the caller chose (an NFS flush keeps the id it
+    /// gave at CREATE). Idempotent: a stored or pending row stays as it is.
+    ///
+    /// # Errors
+    /// As [`Self::create_volatile`]; `Storage` on backend failure.
+    pub fn hold_at(
+        &self,
+        comp_id: CompositionId,
+        namespace_id: NamespaceId,
+        chunks: Vec<ChunkRef>,
+        size: u64,
+    ) -> Result<(), CompositionError> {
+        let (tenant_id, shard_id) = self
+            .namespaces
+            .read()
+            .get(&namespace_id)
+            .map(|ns| (ns.tenant_id, ns.shard_id))
+            .ok_or(CompositionError::NamespaceNotFound(namespace_id))?;
+        let _g = self.id_locks[id_shard(comp_id)].lock();
+        if self.pending.read().contains_key(&comp_id) || self.storage.get(comp_id)?.is_some() {
+            return Ok(());
+        }
+        let has_inline_data = chunks.is_empty() && size > 0 && size <= INLINE_DATA_THRESHOLD;
+        self.hold(Composition {
+            id: comp_id,
+            tenant_id,
+            namespace_id,
+            shard_id,
+            chunks,
+            version: 1,
+            size,
+            has_inline_data,
+            content_type: None,
+            chunk_plaintext_lens: Vec::new(),
+            chunk_locations: Vec::new(),
+        })
+    }
+
+    /// Bind `name` to the pending row `id`.
+    ///
+    /// # Errors
+    /// As [`Self::seal_name`].
+    pub fn bind_name_pending(
+        &self,
+        namespace_id: NamespaceId,
+        name: &str,
+        id: CompositionId,
+        key: &dyn NameKey,
+    ) -> Result<(), CompositionError> {
+        let name = self.seal_name(namespace_id, name, key)?;
+        let _g = self.name_locks[name_shard(&name.token)].lock();
+        self.pending_names
+            .write()
+            .bind((namespace_id, name.token), id);
+        Ok(())
+    }
+
+    /// The signal between this store's hydrators and the reads that wait
+    /// for them.
+    #[must_use]
+    pub fn hydration(&self) -> &crate::hydration_signal::HydrationSignal {
+        &self.hydration
+    }
+
+    /// Whether a read that asks for `ids` still waits for one of them.
+    #[must_use]
+    pub fn any_awaited(&self, ids: &[CompositionId]) -> bool {
+        let pend = self.pending.read();
+        ids.iter().any(|id| pend.get(id).is_some_and(Held::awaited))
+    }
+
+    /// The acknowledged rows a read of `name` waits for.
+    #[must_use]
+    pub fn pending_named(
+        &self,
+        namespace_id: NamespaceId,
+        name: &str,
+        key: &dyn NameKey,
+    ) -> Vec<CompositionId> {
+        let ids = {
+            let names = self.pending_names.read();
+            if names.by_name.is_empty() {
+                return Vec::new();
+            }
+            let token = key.token(namespace_id, name);
+            names.by_name.get(&(namespace_id, token)).cloned()
+        };
+        let pend = self.pending.read();
+        ids.unwrap_or_default()
+            .into_iter()
+            .filter(|id| pend.get(id).is_some_and(Held::awaited))
+            .collect()
+    }
+
+    /// The acknowledged rows a listing of `namespace_id` waits for.
+    #[must_use]
+    pub fn pending_in(&self, namespace_id: NamespaceId) -> Vec<CompositionId> {
+        self.pending
+            .read()
+            .values()
+            .filter(|h| h.row.namespace_id == namespace_id && h.awaited())
+            .map(|h| h.row.id)
+            .collect()
+    }
+
+    /// A shard base was installed: it may hold rows that are held here and
+    /// cached here, and their deltas will not come.
+    pub fn base_installed(&self) {
+        self.read_cache.lock().clear();
+        let held: Vec<CompositionId> = self.pending.read().keys().copied().collect();
+        for id in held {
+            if matches!(self.storage.get(id), Ok(Some(_))) {
+                self.drain_pending(id);
+            }
+        }
+    }
+
+    /// A row as its writer sees it: pending or stored.
+    ///
+    /// # Errors
+    /// As [`CompositionOps::get`].
+    pub fn get_written(&self, id: CompositionId) -> Result<Composition, CompositionError> {
+        if let Some(held) = self.pending.read().get(&id) {
+            return Ok(held.row.clone());
+        }
+        self.get(id)
     }
 
     /// Atomic volatile create-then-name with an optional S3-style
@@ -1823,32 +1935,24 @@ impl CompositionStore {
     ///
     /// The existing-binding check is `pending_names` ∪
     /// `storage.name_lookup` (a pending bind is strictly newer, so it
-    /// wins for the conditional evaluation).
-    ///
-    /// `perspective_seq` is the ingress-minted seq the eventual
-    /// Create delta will carry (`Some` on the async path).
-    ///
-    /// Falls back to the durable write-through path when the overlay
-    /// is at `KISEKI_COMPOSITION_PENDING_MAX` (never rejects on the
-    /// bound); in that case any pending bind on this name is dropped
-    /// — it is superseded by the strictly-newer durable bind, and
-    /// leaving it would shadow the durable winner until the older
-    /// comp's drain.
+    /// wins for the conditional evaluation). A condition comes with the time
+    /// its caller began the read barrier it has met: a row acknowledged
+    /// before that and still held will never be stored, and does not count.
     ///
     /// # Errors
     ///
     /// Same surface as `create_with_name`: `NamespaceNotFound`,
-    /// `ReadOnlyNamespace`, `PreconditionFailed`; `Storage` on the
-    /// existing-binding lookup or the overflow fallback.
+    /// `ReadOnlyNamespace`, `PreconditionFailed`, `Storage` on the
+    /// existing-binding lookup; and `PendingFull` at
+    /// `KISEKI_COMPOSITION_PENDING_MAX`.
     #[allow(clippy::too_many_arguments)]
     pub fn create_with_name_volatile(
         &self,
         namespace_id: NamespaceId,
         name: &str,
-        cond: Option<&dyn ConditionalCheck>,
+        cond: Option<(&dyn ConditionalCheck, std::time::Instant)>,
         chunks: Vec<ChunkRef>,
         size: u64,
-        perspective_seq: Option<PerspectiveSeq>,
         key: &dyn NameKey,
     ) -> Result<CompositionId, CompositionError> {
         let ns_snap = {
@@ -1886,18 +1990,12 @@ impl CompositionStore {
         let name = self.seal_name(namespace_id, name, key)?;
         let _g = self.name_locks[name_shard(&name.token)].lock();
         let pending_key = (namespace_id, name.token);
-        let pending_existing = self
-            .pending_names
-            .read()
-            .by_name
-            .get(&pending_key)
-            .map(|(cid, ..)| *cid);
+        let pending_existing = cond.and_then(|(_, barrier)| self.held_since(&pending_key, barrier));
         // #226 100k attempt — LAZY durable lookup. The storage
         // name_lookup is a point read against a growing fjall
         // keyspace ON THE ACK PATH of every named PUT, yet its result
-        // is only consumed by (a) a conditional check when the
-        // overlay has no (strictly newer) bind, and (b) the rare
-        // overflow write-through (fetched there). Unconditional
+        // is only consumed by a conditional check when the overlay
+        // has no (strictly newer) bind. Unconditional
         // creates — the dominant shape — never need it: durable
         // prior-binding replacement happens at hydrator apply via the
         // seq-guarded LWW name_insert (persistent/fjall.rs), exactly
@@ -1910,51 +2008,38 @@ impl CompositionStore {
         // pending ∪ storage with pending (strictly newer) winning —
         // conditional semantics unchanged from the durable path.
         let existing = pending_existing.or(storage_existing);
-        if let Some(cond) = cond {
+        if let Some((cond, _)) = cond {
             cond.check(existing)
                 .map_err(CompositionError::PreconditionFailed)?;
         }
-        let mut pend = self.pending.write();
-        if pend.len() >= self.pending_max {
-            // Overlay full — durable write-through under the same
-            // shard lock (never reject). `put_with_name`'s prior-id
-            // cascade wants the STORAGE binding: a pending-only bind
-            // has no durable reverse row to cascade-drop. Fetch it
-            // here (the lazy fast path above skipped it).
-            drop(pend);
-            self.pending_overflows
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let storage_existing = match storage_existing {
-                Some(s) => Some(s),
-                None => self.storage.name_lookup(namespace_id, &name.token)?,
-            };
-            self.storage
-                .put_with_name(comp, namespace_id, name, storage_existing)?;
-            self.pending_names.write().remove_by_name(&pending_key);
-            return Ok(id);
-        }
-        // Row before name: a concurrent `lookup_by_name` → `get` must
-        // never observe the name without the row.
-        pend.insert(id, comp);
-        drop(pend);
-        self.pending_names
-            .write()
-            .bind(namespace_id, name, id, perspective_seq);
+        // Row before name: whoever finds the name pending finds the row too.
+        self.hold(comp)?;
+        self.pending_names.write().bind(pending_key, id);
         Ok(id)
     }
 
+    /// The newest held bind of `key` that a barrier begun at `barrier` does
+    /// not cover. One that it covers and that is still held never entered the
+    /// log, so a condition must not be judged on it.
+    fn held_since(&self, key: &PendingKey, barrier: std::time::Instant) -> Option<CompositionId> {
+        let ids = self.pending_names.read().by_name.get(key)?.clone();
+        let pend = self.pending.read();
+        ids.into_iter()
+            .rev()
+            .find(|id| pend.get(id).is_some_and(|h| !h.overdue(barrier)))
+    }
+
     /// Drop a volatile-created row + its name bindings — the rollback
-    /// path for a failed async fan. Returns `true` when a pending row
-    /// was present; `false` means the create either fell back to the
-    /// durable path on overlay overflow (the caller deletes durably)
-    /// or was already drained by the hydrator.
+    /// path for a write the log refused. Returns `true` when a pending row
+    /// was present; `false` means the hydrator already drained it.
     ///
     /// Name bindings are dropped by `comp_id` only — NOT by name — so
     /// a newer pending bind on the same name (different `comp_id`)
     /// survives (LWW).
     pub fn discard_volatile(&self, id: CompositionId) -> bool {
         let removed = self.pending.write().remove(&id).is_some();
-        self.pending_names.write().remove_by_id(id);
+        self.pending_names.write().refused(id);
+        self.hydration.notify_applied();
         removed
     }
 
@@ -1986,9 +2071,9 @@ impl CompositionStore {
     pub fn drain_pending(&self, id: CompositionId) {
         let _g = self.id_locks[id_shard(id)].lock();
         let overlay = self.pending.write().remove(&id);
-        self.pending_names.write().remove_by_id(id);
+        self.pending_names.write().stored(id);
         if let Some(overlay) = overlay {
-            self.merge_drained_overlay_metadata(&overlay);
+            self.merge_drained_overlay_metadata(&overlay.row);
         }
     }
 
@@ -2057,8 +2142,7 @@ impl CompositionStore {
         self.pending.read().len()
     }
 
-    /// How many volatile creates fell back to the durable
-    /// write-through path because the overlay was at
+    /// How many creates were refused because the overlay was at
     /// `KISEKI_COMPOSITION_PENDING_MAX` (counter).
     #[must_use]
     pub fn pending_overflows(&self) -> u64 {
@@ -2073,27 +2157,74 @@ impl CompositionStore {
         self.multiparts.lock().get(upload_id).map(|(_, ns)| *ns)
     }
 
-    /// Take back [`CompositionOps::finalize_multipart`] after the log refused
-    /// the object: its row and name binding go, and the upload is open again
-    /// for a retry or an abort. No delete marker, even in a versioned
-    /// namespace: the object never existed.
+    /// [`CompositionOps::finalize_multipart`]; `held` keeps the object
+    /// pending until the log has it (I-V2).
     ///
     /// # Errors
-    /// On backend failure; the upload then stays finalized.
-    pub fn undo_finalize(
+    /// As `finalize_multipart`; `PendingFull` when `held` at the cap.
+    pub fn finalize_upload(
         &self,
         upload_id: &str,
-        id: CompositionId,
-    ) -> Result<(), CompositionError> {
-        {
-            let _g = self.id_locks[id_shard(id)].lock();
-            self.storage.remove(id)?;
-            self.read_cache.lock().pop(&id);
+        held: bool,
+    ) -> Result<CompositionId, CompositionError> {
+        // Drop the multipart-state lock before calling self.create_with_lens
+        // (which takes the storage lock) to keep the critical sections
+        // disjoint.
+        let (id, chunks, chunk_plaintext_lens, size, ns_id) = {
+            let mut multiparts = self.multiparts.lock();
+            let (upload, ns_id) = multiparts
+                .get_mut(upload_id)
+                .ok_or_else(|| CompositionError::MultipartNotFound(upload_id.to_owned()))?;
+
+            if !upload.finalize() {
+                return Err(CompositionError::MultipartNotFinalized(
+                    upload_id.to_owned(),
+                ));
+            }
+
+            // GH #332: each part carries its chunk's wrapped secret.
+            let chunks: Vec<ChunkRef> = upload
+                .parts
+                .iter()
+                .map(|p| ChunkRef::new(p.chunk_id, p.wrapped_secret.clone()))
+                .collect();
+            // Multipart parts have arbitrary sizes — capture each
+            // part's plaintext length so the read path can compute
+            // per-chunk file offsets without assuming the regular
+            // MAX_PLAINTEXT_PER_CHUNK grid.
+            let lens: Vec<u32> = upload
+                .parts
+                .iter()
+                .map(|p| u32::try_from(p.size).unwrap_or(u32::MAX))
+                .collect();
+            let size = upload.total_size();
+            let id = *upload
+                .object
+                .get_or_insert_with(|| CompositionId(uuid::Uuid::new_v4()));
+            (id, chunks, lens, size, *ns_id)
+        };
+
+        // Create the composition (I-L5: its parts are durable). The upload
+        // was claimed (Finalized) above so a concurrent abort or complete
+        // cannot race the create; if the create fails it reopens (#374
+        // item 1). On success it stays until the caller, which still
+        // reads its parts, retires it (`retire_multipart`).
+        let created = self.create_as(held, id, ns_id, chunks, chunk_plaintext_lens, size);
+        if created.is_err() {
+            if let Some((upload, _)) = self.multiparts.lock().get_mut(upload_id) {
+                upload.reopen();
+            }
         }
+        created
+    }
+    /// Take back [`Self::finalize_upload`] of a held object after the log
+    /// refused it: its row and name binding go, and the upload is open again
+    /// for a retry or an abort.
+    pub fn undo_finalize(&self, upload_id: &str, id: CompositionId) {
+        self.discard_volatile(id);
         if let Some((upload, _)) = self.multiparts.lock().get_mut(upload_id) {
             upload.reopen();
         }
-        Ok(())
     }
 
     /// Drop a finalized upload once its completion has gone through
@@ -2238,16 +2369,6 @@ impl CompositionOps for CompositionStore {
         if let Some(hit) = self.read_cache.lock().get(&id).cloned() {
             return Ok(hit);
         }
-        // P4 (#226): volatile overlay — rows created at ack on async
-        // surfaces live here until the hydrator materializes them
-        // durably. Checked after the LRU (a cache entry implies the
-        // row was already durable once) and before storage so a fresh
-        // async write doesn't 404 within the hydration lag window.
-        // Pending hits are NOT inserted into the read cache — the
-        // cache invalidation contract is tied to storage mutations.
-        if let Some(hit) = self.pending.read().get(&id).cloned() {
-            return Ok(hit);
-        }
         // Miss: take the per-id shard lock so we don't race with a
         // concurrent mutation on this same id. The shard lock plays
         // the same lock-ordering role the old global storage Mutex
@@ -2274,7 +2395,7 @@ impl CompositionOps for CompositionStore {
         // within the hydration lag window. The Update delta the
         // caller emits converges the durable state after the Create
         // delta materializes (deltas apply in sequence order).
-        if let Some(comp) = self.pending.write().get_mut(&id) {
+        if let Some(Held { row: comp, .. }) = self.pending.write().get_mut(&id) {
             comp.version += 1;
             comp.chunks.clone_from(&chunks);
             comp.size = size;
@@ -2304,23 +2425,25 @@ impl CompositionOps for CompositionStore {
                 .is_some_and(|n| n.versioning_enabled)
         };
         let _g = self.id_locks[id_shard(id)].lock();
-        // P4 (#226): delete of a fresh (volatile) row operates on the
-        // overlay — same versioning semantics as the durable path.
-        // The name bindings drop by comp_id (LWW: a newer pending
-        // bind on the same name survives). The durable state
-        // converges when the Delete delta applies after the Create.
-        {
+        // P4 (#226): a held row is deleted like a stored one; the durable
+        // state converges when the Delete delta applies after the Create.
+        // A row can be held and stored at once, between the hydrator's
+        // commit and its drain: both go here, or a second delete would
+        // release the chunks again.
+        let held = {
             let mut pend = self.pending.write();
-            if let Some(comp) = pend.get_mut(&id) {
-                if versioning_enabled_for(comp.namespace_id) {
-                    comp.version += 1;
+            if let Some(Held { row, .. }) = pend.get_mut(&id) {
+                if versioning_enabled_for(row.namespace_id) {
+                    row.version += 1;
                     return Ok(DeleteResult::DeleteMarker);
                 }
             }
-            if let Some(comp) = pend.remove(&id) {
-                drop(pend);
-                self.pending_names.write().remove_by_id(id);
-                return Ok(DeleteResult::Removed(chunk_ids(&comp.chunks)));
+            pend.remove(&id)
+        };
+        if let Some(Held { row, .. }) = held {
+            self.pending_names.write().refused(id);
+            if self.storage.get(id)?.is_none() {
+                return Ok(DeleteResult::Removed(chunk_ids(&row.chunks)));
             }
         }
         let mut comp = self
@@ -2360,7 +2483,7 @@ impl CompositionOps for CompositionStore {
         // durable path.
         {
             let mut pend = self.pending.write();
-            if let Some(comp) = pend.get_mut(&id) {
+            if let Some(Held { row: comp, .. }) = pend.get_mut(&id) {
                 if crosses_shard_consensus_domain(comp.shard_id, target_shard) {
                     return Err(CompositionError::CrossShardRename(
                         comp.shard_id,
@@ -2444,55 +2567,7 @@ impl CompositionOps for CompositionStore {
     }
 
     fn finalize_multipart(&self, upload_id: &str) -> Result<CompositionId, CompositionError> {
-        // Drop the multipart-state lock before calling self.create_with_lens
-        // (which takes the storage lock) to keep the critical sections
-        // disjoint.
-        let (id, chunks, chunk_plaintext_lens, size, ns_id) = {
-            let mut multiparts = self.multiparts.lock();
-            let (upload, ns_id) = multiparts
-                .get_mut(upload_id)
-                .ok_or_else(|| CompositionError::MultipartNotFound(upload_id.to_owned()))?;
-
-            if !upload.finalize() {
-                return Err(CompositionError::MultipartNotFinalized(
-                    upload_id.to_owned(),
-                ));
-            }
-
-            // GH #332: each part carries its chunk's wrapped secret.
-            let chunks: Vec<ChunkRef> = upload
-                .parts
-                .iter()
-                .map(|p| ChunkRef::new(p.chunk_id, p.wrapped_secret.clone()))
-                .collect();
-            // Multipart parts have arbitrary sizes — capture each
-            // part's plaintext length so the read path can compute
-            // per-chunk file offsets without assuming the regular
-            // MAX_PLAINTEXT_PER_CHUNK grid.
-            let lens: Vec<u32> = upload
-                .parts
-                .iter()
-                .map(|p| u32::try_from(p.size).unwrap_or(u32::MAX))
-                .collect();
-            let size = upload.total_size();
-            let id = *upload
-                .object
-                .get_or_insert_with(|| CompositionId(uuid::Uuid::new_v4()));
-            (id, chunks, lens, size, *ns_id)
-        };
-
-        // Create the composition now that it's visible (I-L5). The upload
-        // was claimed (Finalized) above so a concurrent abort or complete
-        // cannot race the create; if the create fails it reopens (#374
-        // item 1). On success it stays until the caller, which still
-        // reads its parts, retires it (`retire_multipart`).
-        let created = self.create_as(id, ns_id, chunks, chunk_plaintext_lens, size);
-        if created.is_err() {
-            if let Some((upload, _)) = self.multiparts.lock().get_mut(upload_id) {
-                upload.reopen();
-            }
-        }
-        created
+        self.finalize_upload(upload_id, false)
     }
 }
 
@@ -4112,14 +4187,6 @@ mod tests {
     mod volatile_overlay {
         use super::*;
 
-        fn pseq(physical_ms: u64) -> PerspectiveSeq {
-            PerspectiveSeq(kiseki_common::time::HybridLogicalClock {
-                physical_ms,
-                logical: 0,
-                node_id: kiseki_common::ids::NodeId(1),
-            })
-        }
-
         /// `If-None-Match: *` — rejects when any existing binding is
         /// visible.
         struct IfNoneMatchStar;
@@ -4133,44 +4200,79 @@ mod tests {
             }
         }
 
+        /// I-V2: no read answers from a pending row; a read can only learn
+        /// that it is there, and wait.
         #[test]
-        fn volatile_create_visible_via_read_paths() {
+        fn a_pending_row_is_announced_but_not_read() {
             let store = setup();
-            let id = store
-                .create_with_name_volatile(
-                    test_ns(),
-                    "k1",
-                    None,
-                    vec![kiseki_common::ids::ChunkRef::without_secret(ChunkId(
-                        [0x01; 32],
-                    ))],
-                    1024,
-                    Some(pseq(1)),
-                    &key(),
-                )
+            let stored = store
+                .create_with_name(test_ns(), "k1", None, vec![], 1, &key())
                 .unwrap();
+            let held = store
+                .create_with_name_volatile(test_ns(), "k1", None, vec![], 2, &key())
+                .unwrap();
+            let reads = || {
+                (
+                    store.get(held).is_ok(),
+                    store.lookup_by_name(test_ns(), "k1", &key()).unwrap(),
+                    store.name_for(held, &key()).unwrap().is_some(),
+                    store.list_names(test_ns(), None, &key()).unwrap()[0].1,
+                    store.list_by_namespace(test_ns()).unwrap().len(),
+                )
+            };
+            assert_eq!(reads(), (false, Some(stored), false, stored, 1));
+            let awaited = || {
+                (
+                    store.any_awaited(&[stored, held]),
+                    store.pending_named(test_ns(), "k1", &key()),
+                    store.pending_in(test_ns()),
+                )
+            };
+            // It may still be refused: nobody waits for it.
+            assert_eq!(awaited(), (false, vec![], vec![]));
+            store.accept_pending(held);
+            assert_eq!(awaited(), (true, vec![held], vec![held]));
+            assert_eq!(store.get_written(held).unwrap().size, 2);
+            // An acknowledged write is waited for only so long, and then its
+            // slot can go to another.
+            let long_ago = std::time::Instant::now().checked_sub(HELD_WAIT_MAX);
+            store.pending.write().get_mut(&held).unwrap().accepted = long_ago;
+            assert_eq!(awaited(), (false, vec![], vec![]));
+            assert_eq!(store.pending_len(), 1);
+        }
 
-            // get
-            let comp = store.get(id).unwrap();
-            assert_eq!(comp.size, 1024);
-            assert_eq!(comp.tenant_id, test_tenant());
-            // lookup_by_name
-            assert_eq!(
-                store.lookup_by_name(test_ns(), "k1", &key()).unwrap(),
-                Some(id)
-            );
-            // name_for (reverse)
-            assert_eq!(
-                store.name_for(id, &key()).unwrap(),
-                Some((test_ns(), "k1".to_owned()))
-            );
-            // list_names (LIST coherence)
-            assert_eq!(
-                store.list_names(test_ns(), None, &key()).unwrap(),
-                vec![("k1".to_owned(), id)]
-            );
-            // list_by_namespace (by-id LIST coherence)
-            assert_eq!(store.list_by_namespace(test_ns()).unwrap().len(), 1);
+        /// A write that overwrote a pending one and is then refused leaves
+        /// the name to the one before it; one that is stored does not.
+        #[test]
+        fn a_refused_write_gives_the_name_back() {
+            let store = setup();
+            let put = || {
+                let id = store
+                    .create_with_name_volatile(test_ns(), "k", None, vec![], 1, &key())
+                    .unwrap();
+                store.accept_pending(id);
+                id
+            };
+            let named = || store.pending_named(test_ns(), "k", &key());
+            let (first, refused) = (put(), put());
+            store.discard_volatile(refused);
+            assert_eq!(named(), vec![first]);
+            let stored = put();
+            store.drain_pending(stored);
+            assert_eq!(named(), vec![]);
+            assert_eq!(store.pending_len(), 1, "the first is still to be stored");
+        }
+
+        /// Between the hydrator's commit and its drain a row is held and
+        /// stored. Two deletes then release its chunks once, not twice.
+        #[test]
+        fn a_row_held_and_stored_is_deleted_once() {
+            let store = setup();
+            let id = store.create_volatile(test_ns(), vec![], 1).unwrap();
+            let row = store.get_written(id).unwrap();
+            store.with_storage_locked(|s| s.put(row)).unwrap();
+            assert!(matches!(store.delete(id), Ok(DeleteResult::Removed(_))));
+            assert!(store.delete(id).is_err(), "deleted twice");
         }
 
         /// HARD CONSTRAINT pin: the overlay must NOT be visible
@@ -4185,11 +4287,11 @@ mod tests {
         fn volatile_overlay_invisible_to_storage_trait() {
             let store = setup();
             let id = store
-                .create_with_name_volatile(test_ns(), "k1", None, vec![], 64, Some(pseq(1)), &key())
+                .create_with_name_volatile(test_ns(), "k1", None, vec![], 64, &key())
                 .unwrap();
 
-            // Visible through the store wrapper...
-            assert!(store.get(id).is_ok());
+            // Its writer sees it...
+            assert!(store.get_written(id).is_ok());
             // ...but ABSENT through the raw storage trait (the
             // hydrator's view).
             assert!(
@@ -4212,7 +4314,7 @@ mod tests {
         fn discard_volatile_drops_row_and_names() {
             let store = setup();
             let id = store
-                .create_with_name_volatile(test_ns(), "k1", None, vec![], 0, Some(pseq(1)), &key())
+                .create_with_name_volatile(test_ns(), "k1", None, vec![], 0, &key())
                 .unwrap();
 
             assert!(store.discard_volatile(id));
@@ -4229,117 +4331,61 @@ mod tests {
         fn drain_pending_keeps_newer_bind_on_same_name() {
             let store = setup();
             let older = store
-                .create_with_name_volatile(test_ns(), "k", None, vec![], 1, Some(pseq(1)), &key())
+                .create_with_name_volatile(test_ns(), "k", None, vec![], 1, &key())
                 .unwrap();
             let newer = store
-                .create_with_name_volatile(test_ns(), "k", None, vec![], 2, Some(pseq(2)), &key())
+                .create_with_name_volatile(test_ns(), "k", None, vec![], 2, &key())
                 .unwrap();
+            store.accept_pending(older);
+            store.accept_pending(newer);
             assert_eq!(
-                store.lookup_by_name(test_ns(), "k", &key()).unwrap(),
-                Some(newer)
+                store.pending_named(test_ns(), "k", &key()),
+                vec![older, newer]
             );
 
             store.drain_pending(older);
 
             assert_eq!(
-                store.lookup_by_name(test_ns(), "k", &key()).unwrap(),
-                Some(newer),
+                store.pending_named(test_ns(), "k", &key()),
+                vec![newer],
                 "draining the older comp_id dropped the newer pending \
                  bind on the same name (drain must key off comp_id, \
                  not name)",
             );
-            assert!(store.get(newer).is_ok());
+            assert!(store.get_written(newer).is_ok());
             assert_eq!(store.pending_len(), 1);
         }
 
-        /// #256: `name_for` resolves through the `by_id` index (O(1))
-        /// and the index never serves a stale binding — a superseded
-        /// older comp falls through to storage, exactly like the
-        /// pre-index full-scan (which matched by current map VALUE).
+        /// I-V2: at the cap a create is refused, not stored: a durable row
+        /// would show a write that is not in the log.
         #[test]
-        fn name_for_overlay_index_consistency() {
-            let store = setup();
-            let older = store
-                .create_with_name_volatile(test_ns(), "k", None, vec![], 1, Some(pseq(1)), &key())
-                .unwrap();
-            assert_eq!(
-                store.name_for(older, &key()).unwrap(),
-                Some((test_ns(), "k".to_owned()))
-            );
-
-            let newer = store
-                .create_with_name_volatile(test_ns(), "k", None, vec![], 2, Some(pseq(2)), &key())
-                .unwrap();
-            // The newer bind owns the name; the older comp's binding
-            // is gone from the overlay in BOTH directions.
-            assert_eq!(
-                store.name_for(newer, &key()).unwrap(),
-                Some((test_ns(), "k".to_owned()))
-            );
-            assert_eq!(
-                store.name_for(older, &key()).unwrap(),
-                None,
-                "superseded comp must not resolve via a stale by_id entry",
-            );
-
-            // Drain the newer comp: both directions clear.
-            store.drain_pending(newer);
-            assert_eq!(store.name_for(newer, &key()).unwrap(), None);
-            assert_eq!(store.lookup_by_name(test_ns(), "k", &key()).unwrap(), None);
-        }
-
-        #[test]
-        fn overflow_falls_back_to_durable() {
+        fn a_full_overlay_refuses_and_stores_nothing() {
             let store = CompositionStore::new().with_pending_max(1);
             store.add_namespace(make_ns(10, test_tenant(), test_shard()));
-
             let first = store.create_volatile(test_ns(), vec![], 0).unwrap();
+            let refused = [
+                store.create_volatile(test_ns(), vec![], 0).err(),
+                store
+                    .create_with_name_volatile(test_ns(), "k", None, vec![], 1, &key())
+                    .err(),
+            ];
+            for e in refused {
+                assert!(matches!(e, Some(CompositionError::PendingFull)), "{e:?}");
+            }
+            assert_eq!((store.pending_len(), store.pending_overflows()), (1, 2));
+            assert_eq!(store.list_by_namespace(test_ns()).unwrap().len(), 0);
+            // Room comes from the hydrator, or from a write whose delta
+            // never came.
+            store.drain_pending(first);
             let second = store.create_volatile(test_ns(), vec![], 0).unwrap();
-
-            assert_eq!(store.pending_len(), 1);
-            assert_eq!(store.pending_overflows(), 1);
-            // First is overlay-only; second went durable write-through.
-            assert!(store
-                .with_storage_locked(|s| s.get(first).unwrap())
-                .is_none());
-            assert!(store
-                .with_storage_locked(|s| s.get(second).unwrap())
-                .is_some());
-            // Both are readable through the store wrapper.
-            assert!(store.get(first).is_ok());
-            assert!(store.get(second).is_ok());
-        }
-
-        /// Overflow on the named path: the durable bind supersedes any
-        /// pending bind on that name (the pending entry must drop so
-        /// it can't shadow the strictly-newer durable winner).
-        #[test]
-        fn overflow_with_name_supersedes_pending_bind() {
-            let store = CompositionStore::new().with_pending_max(1);
-            store.add_namespace(make_ns(10, test_tenant(), test_shard()));
-
-            let older = store
-                .create_with_name_volatile(test_ns(), "k", None, vec![], 1, Some(pseq(1)), &key())
-                .unwrap();
-            // Overlay full → durable write-through.
-            let newer = store
-                .create_with_name_volatile(test_ns(), "k", None, vec![], 2, Some(pseq(2)), &key())
-                .unwrap();
-
-            assert_eq!(store.pending_overflows(), 1);
-            assert_eq!(
-                store.lookup_by_name(test_ns(), "k", &key()).unwrap(),
-                Some(newer),
-                "the stale pending bind shadows the newer durable bind",
-            );
-            assert_eq!(
-                store.with_storage_locked(|s| s
-                    .name_lookup(test_ns(), &token(test_ns(), "k"))
-                    .unwrap()),
-                Some(newer),
-            );
-            // The older row stays readable by id until its drain.
-            assert!(store.get(older).is_ok());
+            let long_ago = std::time::Instant::now().checked_sub(HELD_WAIT_MAX);
+            store.pending.write().get_mut(&second).unwrap().accepted = long_ago;
+            // Refused creates do not each search the whole overlay.
+            let early = store.create_volatile(test_ns(), vec![], 0);
+            assert!(matches!(early, Err(CompositionError::PendingFull)));
+            *store.evicted_at.lock() = long_ago;
+            store.create_volatile(test_ns(), vec![], 0).unwrap();
+            assert!(store.get_written(second).is_err());
         }
 
         /// Conditional semantics unchanged: the existing-check is
@@ -4349,16 +4395,15 @@ mod tests {
         fn conditional_check_sees_pending_binding() {
             let store = setup();
             store
-                .create_with_name_volatile(test_ns(), "k", None, vec![], 0, Some(pseq(1)), &key())
+                .create_with_name_volatile(test_ns(), "k", None, vec![], 0, &key())
                 .unwrap();
 
             let res = store.create_with_name_volatile(
                 test_ns(),
                 "k",
-                Some(&IfNoneMatchStar),
+                Some((&IfNoneMatchStar, std::time::Instant::now())),
                 vec![],
                 0,
-                Some(pseq(2)),
                 &key(),
             );
             assert!(
@@ -4390,7 +4435,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(v, 2);
-            let comp = store.get(id).unwrap();
+            let comp = store.get_written(id).unwrap();
             assert_eq!(comp.size, 128);
             assert_eq!(
                 comp.chunks,
@@ -4410,7 +4455,10 @@ mod tests {
             store
                 .set_content_type(id, Some("text/plain"), &key())
                 .unwrap();
-            assert_eq!(content_type(&store, id).as_deref(), Some("text/plain"));
+            assert_eq!(
+                opened(&store.get_written(id).unwrap()).as_deref(),
+                Some("text/plain")
+            );
             assert!(store.with_storage_locked(|s| s.get(id).unwrap()).is_none());
         }
 
@@ -4426,7 +4474,6 @@ mod tests {
                         [0x03; 32],
                     ))],
                     64,
-                    Some(pseq(1)),
                     &key(),
                 )
                 .unwrap();
@@ -4449,7 +4496,7 @@ mod tests {
             let id = store.create_volatile(test_ns(), vec![], 0).unwrap();
 
             store.rename(id, target).unwrap();
-            assert_eq!(store.get(id).unwrap().namespace_id, target);
+            assert_eq!(store.get_written(id).unwrap().namespace_id, target);
             assert!(store.with_storage_locked(|s| s.get(id).unwrap()).is_none());
 
             // Cross-shard rename on a pending row → EXDEV (I-L8).
@@ -4460,77 +4507,6 @@ mod tests {
             ));
             let res = store.rename(id, NamespaceId(uuid::Uuid::from_u128(20)));
             assert!(matches!(res, Err(CompositionError::CrossShardRename(_, _))));
-        }
-
-        /// `list_names` merge: pending wins on duplicate names; the
-        /// result stays name-sorted (S3 LIST ordering).
-        #[test]
-        fn list_names_merges_overlay_over_durable() {
-            let store = setup();
-            // Durable binds for "a" and "b".
-            let durable_a = store
-                .create_with_name(test_ns(), "a", None, vec![], 0, &key())
-                .unwrap();
-            store
-                .create_with_name(test_ns(), "b", None, vec![], 0, &key())
-                .unwrap();
-            // Pending overwrite of "a" + a fresh pending "c".
-            let pending_a = store
-                .create_with_name_volatile(test_ns(), "a", None, vec![], 0, Some(pseq(1)), &key())
-                .unwrap();
-            let pending_c = store
-                .create_with_name_volatile(test_ns(), "c", None, vec![], 0, Some(pseq(2)), &key())
-                .unwrap();
-
-            let listed = store.list_names(test_ns(), None, &key()).unwrap();
-            let names: Vec<&str> = listed.iter().map(|(n, _)| n.as_str()).collect();
-            assert_eq!(names, vec!["a", "b", "c"], "sorted, no duplicates");
-            assert_eq!(listed[0].1, pending_a, "pending bind wins on 'a'");
-            assert_ne!(listed[0].1, durable_a);
-            assert_eq!(listed[2].1, pending_c);
-
-            // Prefix filtering applies to the overlay too.
-            let prefixed = store.list_names(test_ns(), Some("c"), &key()).unwrap();
-            assert_eq!(prefixed, vec![("c".to_owned(), pending_c)]);
-        }
-
-        /// Regression (#226 review, fix shape 3): a Content-Type set
-        /// on a create that overflowed to the durable write-through
-        /// path (no overlay row) lands durably via `set_content_type`'s
-        /// storage arm, and the hydrator's later `drain_pending` for
-        /// that id (a no-op — no overlay row) must not disturb it.
-        #[test]
-        fn content_type_on_overflowed_row_writes_through_and_survives_drain() {
-            let store = CompositionStore::new().with_pending_max(0);
-            store.add_namespace(make_ns(10, test_tenant(), test_shard()));
-
-            // pending_max = 0 → every volatile create overflows.
-            let id = store.create_volatile(test_ns(), vec![], 0).unwrap();
-            assert_eq!(store.pending_overflows(), 1);
-            assert_eq!(store.pending_len(), 0);
-
-            store
-                .set_content_type(id, Some("text/plain"), &key())
-                .unwrap();
-            // Durable immediately (the row went write-through).
-            assert_eq!(
-                opened(
-                    &store
-                        .with_storage_locked(|s| s.get(id).unwrap())
-                        .expect("write-through row is durable")
-                )
-                .as_deref(),
-                Some("text/plain"),
-            );
-
-            // The hydrator still calls drain_pending for every
-            // touched id when the Create delta applies.
-            store.drain_pending(id);
-            assert_eq!(
-                content_type(&store, id).as_deref(),
-                Some("text/plain"),
-                "drain of an overflowed (no-overlay) row disturbed its Content-Type",
-            );
         }
 
         /// Storage wrapper counting reads + writes — pins the
@@ -4654,15 +4630,17 @@ mod tests {
                 &self,
                 ns: NamespaceId,
                 name: &crate::naming::NameToken,
-            ) -> Result<Option<PerspectiveSeq>, crate::persistent::PersistentStoreError>
-            {
+            ) -> Result<
+                Option<kiseki_log::intent::PerspectiveSeq>,
+                crate::persistent::PersistentStoreError,
+            > {
                 self.inner.name_seq_lookup(ns, name)
             }
             fn name_seq_record(
                 &self,
                 ns: NamespaceId,
                 name: crate::naming::NameToken,
-                seq: Option<PerspectiveSeq>,
+                seq: Option<kiseki_log::intent::PerspectiveSeq>,
             ) -> Result<(), crate::persistent::PersistentStoreError> {
                 self.inner.name_seq_record(ns, name, seq)
             }
@@ -4762,7 +4740,7 @@ mod tests {
                 .unwrap();
             // Materialize the durable row the way stage_create does:
             // raw storage put with content_type: None.
-            let mut durable = store.get(id).unwrap();
+            let mut durable = store.get_written(id).unwrap();
             durable.content_type = None;
             store.with_storage_locked(|s| s.put(durable)).unwrap();
 
@@ -4790,7 +4768,7 @@ mod tests {
             store
                 .set_content_type(id2, Some("text/csv"), &key())
                 .unwrap();
-            let durable2 = store.get(id2).unwrap(); // CT already set
+            let durable2 = store.get_written(id2).unwrap(); // CT already set
             store.with_storage_locked(|s| s.put(durable2)).unwrap();
             let (g1, p1) = (
                 gets.load(std::sync::atomic::Ordering::Relaxed),

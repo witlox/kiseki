@@ -1,12 +1,12 @@
 diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
 --- a/crates/kiseki-gateway/src/mem_gateway.rs
 +++ b/crates/kiseki-gateway/src/mem_gateway.rs
-@@ -3545,7 +3545,7 @@
-         // object that exists. This does not serialize two conditional
+@@ -3927,7 +3927,7 @@
          // writes racing on different nodes; see
          // `specs/escalations/2026-12-22-conditional-writes-race-across-nodes.md`.
+         let barrier = std::time::Instant::now();
 -        if req.conditional.is_some() && !self.await_posix_read_floor(req.namespace_id).await? {
-+        if false && req.conditional.is_some() && !self.await_posix_read_floor(req.namespace_id).await? {
++        if false && req.conditional.is_some() && !self.await_posix_read_floor(req.namespace_id).await? { // MUTANT
              // Confirmed unknown: the answer `create` gives without a condition.
              return Err(GatewayError::NamespaceNotFound(
                  kiseki_composition::error::CompositionError::NamespaceNotFound(req.namespace_id)

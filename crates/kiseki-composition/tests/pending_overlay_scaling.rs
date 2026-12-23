@@ -52,15 +52,7 @@ fn fill(store: &CompositionStore, n: usize) -> Vec<CompositionId> {
     (0..n)
         .map(|i| {
             store
-                .create_with_name_volatile(
-                    ns_id(),
-                    &format!("key-{i:07}"),
-                    None,
-                    vec![],
-                    64,
-                    None,
-                    &key,
-                )
+                .create_with_name_volatile(ns_id(), &format!("key-{i:07}"), None, vec![], 64, &key)
                 .expect("volatile create")
         })
         .collect()

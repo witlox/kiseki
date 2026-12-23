@@ -162,7 +162,8 @@ impl HydratorRegistry {
     }
 
     /// Register a shard for hydration. Spawns a new tokio task that
-    /// polls this shard's delta log every 100 ms. Idempotent —
+    /// polls this shard's delta log every 100 ms, and every 5 ms while a
+    /// read waits for it. Idempotent —
     /// re-registering an active shard returns immediately.
     ///
     /// MUST be called from inside a tokio runtime (uses
@@ -187,7 +188,8 @@ impl HydratorRegistry {
         let names = self.names.clone();
         let base_fetch = self.base_fetch.clone();
         tokio::spawn(async move {
-            let mut hydrator = CompositionHydrator::new(compositions, shard_id);
+            let mut hydrator = CompositionHydrator::new(Arc::clone(&compositions), shard_id)
+                .with_retry_interval(interval);
             if let Some(f) = base_fetch {
                 hydrator = hydrator.with_base_fetch(f);
             }
@@ -237,8 +239,11 @@ impl HydratorRegistry {
                 // horizon into permanent halt. Re-poll immediately
                 // whenever the last poll applied anything; only sleep
                 // once caught up (applied == 0).
+                // A read that waits for this node cuts the pause short.
                 if applied == 0 {
-                    tokio::time::sleep(interval).await;
+                    compositions.hydration().idle(interval).await;
+                } else {
+                    compositions.hydration().notify_applied();
                 }
             }
         });
