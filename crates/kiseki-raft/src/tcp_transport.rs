@@ -574,7 +574,7 @@ fn decode_status_response<Resp: DeserializeOwned>(
         )),
         DispatchStatus::DispatcherPanic => Err(network_error(
             NetworkErrorKind::ServerPanic,
-            "peer dispatcher panicked",
+            "the peer's handler panicked, or its Raft for this shard has stopped",
         )),
     }
 }
@@ -2299,7 +2299,7 @@ where
             tracing::warn!(
                 shard = %shard_str,
                 tag = %tag,
-                "Raft RPC dispatcher panicked — listener stayed up; \
+                "Raft RPC failed: its handler panicked, or this shard's Raft has stopped; \
                  caller sees status 0x03",
             );
         }
