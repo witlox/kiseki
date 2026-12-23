@@ -24,6 +24,23 @@ use crate::raft_store::LogCommand;
 
 type C = LogTypeConfig;
 
+/// Why the leader did not make a membership change.
+type ChangeRefused = openraft::error::RaftError<C, openraft::error::ClientWriteError<C>>;
+
+/// Whether asking again can help: another node leads by now, or an earlier
+/// change is still being committed.
+fn passes(refused: &ChangeRefused) -> bool {
+    use openraft::error::{ChangeMembershipError, ClientWriteError, RaftError};
+    let RaftError::APIError(e) = refused else {
+        return false;
+    };
+    matches!(
+        e,
+        ClientWriteError::ForwardToLeader(_)
+            | ClientWriteError::ChangeMembershipError(ChangeMembershipError::InProgress(_))
+    )
+}
+
 /// A single node in the test cluster.
 pub struct RaftTestNode {
     /// The Raft handle for this node.
@@ -507,16 +524,15 @@ impl RaftTestCluster {
         self.log_paths.insert(new_id, path);
 
         // Tell the leader to add it as a learner.
-        let leader = &self.nodes[&leader_id];
         let kn = KisekiNode {
             addr: format!("127.0.0.1:{}", 9100 + new_id),
             ..Default::default()
         };
-        leader
-            .raft
-            .add_learner(new_id, kn, true)
-            .await
-            .map_err(|_| LogError::Unavailable)?;
+        self.ask_leader("add_learner", |raft| {
+            let kn = kn.clone();
+            async move { raft.add_learner(new_id, kn, true).await }
+        })
+        .await?;
 
         self.nodes.insert(new_id, node);
         Ok(())
@@ -579,14 +595,46 @@ impl RaftTestCluster {
         if voters.keys().any(|id| !current_voters.contains(id)) {
             self.guard_replica_add(leader_id).await?;
         }
-        let leader = &self.nodes[&leader_id];
         let voter_ids: std::collections::BTreeSet<u64> = voters.keys().copied().collect();
-        leader
-            .raft
-            .change_membership(voter_ids, false)
-            .await
-            .map_err(|_| LogError::Unavailable)?;
-        Ok(())
+        self.ask_leader("change_membership", |raft| {
+            let voter_ids = voter_ids.clone();
+            async move { raft.change_membership(voter_ids, false).await }
+        })
+        .await
+    }
+
+    /// Run a membership change on the leader. The leader can change between
+    /// finding it and calling it, and a change under the old one may still be
+    /// on its way: both are asked again for up to 30 s, and so is a call that a
+    /// leader leaves without an answer when it steps down. Any other refusal
+    /// is final, and logged, because the caller sees `Unavailable` only.
+    async fn ask_leader<T, F: std::future::Future<Output = Result<T, ChangeRefused>>>(
+        &self,
+        what: &str,
+        call: impl Fn(Arc<Raft<C, ShardStateMachine>>) -> F,
+    ) -> Result<(), LogError> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let leader_id = self
+                .wait_for_leader(Duration::from_secs(5))
+                .await
+                .ok_or(LogError::Unavailable)?;
+            let raft = Arc::clone(&self.nodes[&leader_id].raft);
+            let refused = match tokio::time::timeout(Duration::from_secs(5), call(raft)).await {
+                Ok(Ok(_)) => return Ok(()),
+                Ok(Err(e)) if !passes(&e) => {
+                    tracing::warn!(what, leader_id, error = %e, "test cluster: refused");
+                    return Err(LogError::Unavailable);
+                }
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => "no answer".into(),
+            };
+            if std::time::Instant::now() > deadline {
+                tracing::warn!(what, leader_id, refused, "test cluster: given up");
+                return Err(LogError::Unavailable);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     /// Current voter set as known to the leader.
@@ -635,7 +683,15 @@ impl kiseki_common::raft_adapter::RaftMembershipAdapter for RaftTestCluster {
         Box::pin(async move {
             // Build the new voter set: everything currently known minus
             // the target, plus the replacement.
+            // Without an agreed leader `voter_ids` is empty, and the new set
+            // would be the replacement alone.
+            self.wait_for_leader(Duration::from_secs(5)).await;
             let current = self.voter_ids().await;
+            if current.is_empty() {
+                return Err(kiseki_common::raft_adapter::MembershipError::Raft(
+                    "no leader to name the current voters".into(),
+                ));
+            }
             let mut new_voters: BTreeMap<u64, KisekiNode> = BTreeMap::new();
             for id in current {
                 if id == target.0 {
@@ -689,6 +745,32 @@ mod tests {
         let leader = cluster.wait_for_leader(Duration::from_secs(10)).await;
         assert!(leader.is_some(), "cluster should elect a leader");
 
+        cluster.shutdown().await;
+    }
+
+    /// A busy machine misses heartbeats, and the leader changes under a
+    /// membership change (runs 51159987565 and 51312912339).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_membership_change_outlives_a_change_of_leader() {
+        use openraft::error::{ClientWriteError, ForwardToLeader, RaftError};
+        let shard = ShardId(uuid::Uuid::from_u128(1));
+        let tenant = OrgId(uuid::Uuid::from_u128(100));
+        let cluster = RaftTestCluster::new(3, shard, tenant).await;
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let call = |_| {
+            let nth = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                match nth {
+                    0 => Err(RaftError::APIError(ClientWriteError::ForwardToLeader(
+                        ForwardToLeader::empty(),
+                    ))),
+                    1 => std::future::pending().await,
+                    _ => Ok(()),
+                }
+            }
+        };
+        cluster.ask_leader("test", call).await.unwrap();
+        assert_eq!(calls.into_inner(), 3);
         cluster.shutdown().await;
     }
 
