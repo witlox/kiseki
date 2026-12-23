@@ -16699,6 +16699,23 @@ as `HydratorRegistry` paces it. The failure itself was not reproduced; a stall o
   has not applied, so its store is no prefix of the log. *Design:* it marks the object as deleted instead, the
   hydrator removes the row, and a read of the object or of its name waits for that, with the limits of a held row.
   The object's references are given up once, by the delete that set the mark.
+  *Built 2026-12-23, `parity/i-v2-delete-held`:* `CompositionStore::mark_deleted` keeps where the Delete is in the log, and
+  the mark ends when the hydrator has passed that entry. Reads by name and by id, sizes, listings and a second delete
+  wait for it, up to 1 s, for at most 60 s after the delete. A read that runs out of that second is refused (503), not
+  answered with the object (*architect default, 2026-12-23*: a late create reads as absent, but a late delete would
+  read as present on the node that said it was gone). At the overlay's cap there is no mark: reads show the object
+  until the Delete is applied, and its chunk references are never given up. That leaks the chunks, because only a
+  release lowers a shard's count. It needs about 65,000 deletes that are not applied yet, and it is logged.
+  *Adversary review (by reading), fixed:* a mark that ended when the row was gone stayed on a live object when a
+  retried multipart completion created the same id again, and `If-None-Match: *` then overwrote it; a `get` beside
+  the hydrator could put the removed row back in the read cache.
+  *Owed, older:* `set_content_type` reads a row and writes it back beside the hydrator's commit, so a delete at that
+  moment can leave a nameless row; a base installed after a split may keep a row of the parent shard (suspected).
+  *Tests:* `a_read_waits_for_an_acknowledged_delete`, `a_read_is_refused_while_a_delete_is_not_applied`,
+  `a_deleted_object_is_awaited_until_its_delete_is_applied`, `a_full_overlay_marks_no_delete`. *Mutants, KILLED:*
+  `I-V2-delete-ahead-of-the-log`, `-delete-is-not-awaited`, `-read-skips-a-delete`, `-name-skips-a-delete`,
+  `-create-ends-the-wait-for-a-delete`, `-late-delete-shows-the-object`, `-mark-outlives-its-delete`,
+  `-marks-what-came-after-the-delete`.
 
 **The logged rename (2026-12-23, `parity/i-v2-logged-rename`).** As designed, with these
 choices:

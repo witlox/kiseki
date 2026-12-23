@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-gateway/src/mem_gateway.rs b/crates/kiseki-gateway/src/mem_gateway.rs
+--- a/crates/kiseki-gateway/src/mem_gateway.rs
++++ b/crates/kiseki-gateway/src/mem_gateway.rs
+@@ -2795,7 +2795,7 @@
+         }
+ 
+         let marked = match logged {
+-            Some((_, shard, seq)) => self.compositions.mark_deleted(composition_id, shard, seq),
++            Some(_) => self.compositions.delete(composition_id),
+             None => self.compositions.delete(composition_id),
+         };
+         let delete_result = match marked {

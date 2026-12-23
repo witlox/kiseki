@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-composition/src/composition.rs b/crates/kiseki-composition/src/composition.rs
+--- a/crates/kiseki-composition/src/composition.rs
++++ b/crates/kiseki-composition/src/composition.rs
+@@ -2003,7 +2003,7 @@
+         let Some(mark) = self.deleted.read().get(&id).copied() else {
+             return;
+         };
+-        if self.is_applied(&mark) || matches!(self.storage.get(id), Ok(None)) {
++        if true || self.is_applied(&mark) {
+             self.deleted.write().remove(&id);
+         }
+     }

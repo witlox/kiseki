@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use kiseki_common::ids::{ChunkId, ChunkRef, CompositionId, NamespaceId, OrgId, ShardId};
+use kiseki_common::ids::{
+    ChunkId, ChunkRef, CompositionId, NamespaceId, OrgId, SequenceNumber, ShardId,
+};
 use kiseki_log::traits::LogOps;
 use lru::LruCache;
 
@@ -909,6 +911,10 @@ pub struct CompositionStore {
     /// Drained by `comp_id`, never by name alone, so a newer pending bind on
     /// the same name survives an older comp's drain (LWW).
     pending_names: parking_lot::RwLock<PendingNames>,
+    /// Objects whose Delete is in the log and not yet applied here. The row
+    /// stays, or the store would be ahead of older deltas (I-V2), and a read
+    /// waits for it to go.
+    deleted: parking_lot::RwLock<HashMap<CompositionId, Deleted>>,
     /// Key checks already read from storage, per namespace (I-L7). A check
     /// is written once and never changes.
     name_checks: parking_lot::Mutex<HashMap<NamespaceId, [u8; 32]>>,
@@ -952,6 +958,15 @@ impl Held {
     fn overdue(&self, barrier: std::time::Instant) -> bool {
         self.accepted.is_some_and(|t| t < barrier)
     }
+}
+
+/// An acknowledged Delete: where it is in the log.
+#[derive(Clone, Copy)]
+struct Deleted {
+    namespace_id: NamespaceId,
+    shard_id: ShardId,
+    seq: SequenceNumber,
+    since: std::time::Instant,
 }
 
 /// How often a full overlay is searched for expired rows. The search visits
@@ -1135,6 +1150,7 @@ impl CompositionStore {
             hydration: crate::hydration_signal::HydrationSignal::default(),
             pending: parking_lot::RwLock::new(HashMap::new()),
             pending_names: parking_lot::RwLock::new(PendingNames::default()),
+            deleted: parking_lot::RwLock::new(HashMap::new()),
             name_checks: parking_lot::Mutex::new(HashMap::new()),
             pending_max: pending_max_capacity(),
             evicted_at: parking_lot::Mutex::new(None),
@@ -1871,7 +1887,8 @@ impl CompositionStore {
     #[must_use]
     pub fn any_awaited(&self, ids: &[CompositionId]) -> bool {
         let pend = self.pending.read();
-        ids.iter().any(|id| pend.get(id).is_some_and(Held::awaited))
+        ids.iter()
+            .any(|id| pend.get(id).is_some_and(Held::awaited) || self.awaits_delete(*id))
     }
 
     /// The acknowledged rows a read of `name` waits for.
@@ -1897,15 +1914,105 @@ impl CompositionStore {
             .collect()
     }
 
-    /// The acknowledged rows a listing of `namespace_id` waits for.
+    /// The acknowledged rows and deletes a listing of `namespace_id` waits
+    /// for.
     #[must_use]
     pub fn pending_in(&self, namespace_id: NamespaceId) -> Vec<CompositionId> {
-        self.pending
-            .read()
-            .values()
-            .filter(|h| h.row.namespace_id == namespace_id && h.awaited())
-            .map(|h| h.row.id)
+        let marks: Vec<_> = {
+            let deleted = self.deleted.read();
+            let here = deleted
+                .iter()
+                .filter(|(_, d)| d.namespace_id == namespace_id);
+            here.map(|(id, _)| *id).collect()
+        };
+        let pend = self.pending.read();
+        let rows = pend.values().filter(|h| h.awaited()).map(|h| &h.row);
+        let rows = rows.filter(|row| row.namespace_id == namespace_id);
+        rows.map(|row| row.id)
+            .chain(marks.into_iter().filter(|id| self.awaits_delete(*id)))
             .collect()
+    }
+
+    /// The Delete of `id` is entry `seq` of the shard's log: reads wait until
+    /// the hydrator has applied it. Says which chunks lose a reference, once
+    /// per object: a second delete finds the mark. At the overlay's cap there
+    /// is no mark, so no read waits, and nothing is released: a second delete
+    /// would release it again.
+    ///
+    /// # Errors
+    /// `CompositionNotFound` if the Delete is applied, or one is marked
+    /// already; `Storage` on backend failure.
+    pub fn mark_deleted(
+        &self,
+        id: CompositionId,
+        shard_id: ShardId,
+        seq: SequenceNumber,
+    ) -> Result<DeleteResult, CompositionError> {
+        let _g = self.id_locks[id_shard(id)].lock();
+        let held = self.pending.read().get(&id).map(|h| h.row.clone());
+        let row = match held {
+            Some(row) => Some(row),
+            None => self.storage.get(id)?,
+        };
+        let row = row.ok_or(CompositionError::CompositionNotFound(id))?;
+        let mark = Deleted {
+            namespace_id: row.namespace_id,
+            shard_id,
+            seq,
+            since: std::time::Instant::now(),
+        };
+        // Applied, and the row is one that was created after it: a retried
+        // completion has the id of the first try.
+        if self.is_applied(&mark) || self.awaits_delete(id) {
+            return Err(CompositionError::CompositionNotFound(id));
+        }
+        let mut deleted = self.deleted.write();
+        if deleted.len() >= self.pending_max && self.may_evict() {
+            deleted.retain(|_, d| d.since.elapsed() < HELD_WAIT_MAX);
+        }
+        if deleted.len() >= self.pending_max {
+            tracing::warn!(
+                "too many deletes are not applied yet: chunk references are not given up"
+            );
+            return Ok(DeleteResult::DeleteMarker);
+        }
+        deleted.insert(id, mark);
+        drop(deleted);
+        if self.is_versioned(row.namespace_id) {
+            return Ok(DeleteResult::DeleteMarker);
+        }
+        Ok(DeleteResult::Removed(chunk_ids(&row.chunks)))
+    }
+
+    /// Whether a read of `id` waits for its Delete.
+    #[must_use]
+    pub fn awaits_delete(&self, id: CompositionId) -> bool {
+        let mark = self.deleted.read().get(&id).copied();
+        mark.is_some_and(|d| d.since.elapsed() < HELD_WAIT_MAX && !self.is_applied(&d))
+    }
+
+    fn is_applied(&self, delete: &Deleted) -> bool {
+        let applied = self.storage.last_applied_seq(delete.shard_id);
+        applied.is_ok_and(|at| at >= delete.seq)
+    }
+
+    /// Drop the mark of a Delete that is applied, or whose row is gone: a
+    /// split or a shard base can bring that about too. The caller holds the
+    /// lock of the id.
+    fn unmark_deleted(&self, id: CompositionId) {
+        let Some(mark) = self.deleted.read().get(&id).copied() else {
+            return;
+        };
+        if self.is_applied(&mark) || matches!(self.storage.get(id), Ok(None)) {
+            self.deleted.write().remove(&id);
+        }
+    }
+
+    fn is_versioned(&self, namespace_id: NamespaceId) -> bool {
+        let namespaces = self.namespaces.read();
+        namespaces
+            .get(&namespace_id)
+            .is_some_and(|ns| ns.versioning_enabled)
     }
 
     /// A shard base was installed: it may hold rows that are held here and
@@ -1917,6 +2024,11 @@ impl CompositionStore {
             if matches!(self.storage.get(id), Ok(Some(_))) {
                 self.drain_pending(id);
             }
+        }
+        let deleted: Vec<CompositionId> = self.deleted.read().keys().copied().collect();
+        for id in deleted {
+            let _g = self.id_locks[id_shard(id)].lock();
+            self.unmark_deleted(id);
         }
     }
 
@@ -2080,6 +2192,9 @@ impl CompositionStore {
         if let Some(overlay) = overlay {
             self.merge_drained_overlay_metadata(&overlay.row);
         }
+        // A `get` may have cached the row it read before the batch.
+        self.read_cache.lock().pop(&id);
+        self.unmark_deleted(id);
     }
 
     /// Pre-P4-parity (#226): write ingress-local overlay metadata
@@ -2422,12 +2537,6 @@ impl CompositionOps for CompositionStore {
     }
 
     fn delete(&self, id: CompositionId) -> Result<DeleteResult, CompositionError> {
-        let versioning_enabled_for = |ns: NamespaceId| -> bool {
-            self.namespaces
-                .read()
-                .get(&ns)
-                .is_some_and(|n| n.versioning_enabled)
-        };
         let _g = self.id_locks[id_shard(id)].lock();
         // P4 (#226): a held row is deleted like a stored one; the durable
         // state converges when the Delete delta applies after the Create.
@@ -2437,7 +2546,7 @@ impl CompositionOps for CompositionStore {
         let held = {
             let mut pend = self.pending.write();
             if let Some(Held { row, .. }) = pend.get_mut(&id) {
-                if versioning_enabled_for(row.namespace_id) {
+                if self.is_versioned(row.namespace_id) {
                     row.version += 1;
                     return Ok(DeleteResult::DeleteMarker);
                 }
@@ -2455,7 +2564,7 @@ impl CompositionOps for CompositionStore {
             .get(id)?
             .ok_or(CompositionError::CompositionNotFound(id))?;
 
-        if versioning_enabled_for(comp.namespace_id) {
+        if self.is_versioned(comp.namespace_id) {
             // Versioned delete: keep all versions, just bump version as
             // a tombstone marker. Chunk refcounts are NOT decremented.
             comp.version += 1;
@@ -4344,6 +4453,61 @@ mod tests {
             );
             assert!(store.get_written(newer).is_ok());
             assert_eq!(store.pending_len(), 1);
+        }
+
+        /// I-V2: a mark holds reads until the Delete is applied, and no longer.
+        #[test]
+        fn a_deleted_object_is_awaited_until_its_delete_is_applied() {
+            let (chunk, shard) = (ChunkId([7; 32]), test_shard());
+            let store = setup();
+            let refs = vec![ChunkRef::without_secret(chunk)];
+            let applied = |seq| {
+                let batch = crate::persistent::HydrationBatch::advance(shard, SequenceNumber(seq));
+                store.with_storage_locked(|s| s.apply_hydration_batch(batch).unwrap());
+            };
+            let id = store.create(test_ns(), refs.clone(), 1).unwrap();
+            let released = store.mark_deleted(id, shard, SequenceNumber(5)).unwrap();
+            assert!(matches!(released, DeleteResult::Removed(c) if c == [chunk]));
+            assert!(store.get(id).is_ok(), "the row is the hydrator's");
+            assert!(store.awaits_delete(id) && store.any_awaited(&[id]));
+            assert_eq!(store.pending_in(test_ns()), vec![id]);
+            // Its chunks are released once.
+            let gone = |r| matches!(r, Err(CompositionError::CompositionNotFound(_)));
+            assert!(gone(store.mark_deleted(id, shard, SequenceNumber(6))));
+            // An older entry about the object is applied first.
+            applied(4);
+            store.drain_pending(id);
+            assert!(store.awaits_delete(id));
+
+            // Its Delete, and in the same batch a Create under the same id: a
+            // completion that was tried again.
+            applied(7);
+            assert!(!store.any_awaited(&[id]), "the row is of the Create");
+            store.drain_pending(id);
+            assert!(store.deleted.read().is_empty());
+            // Or the hydrator was there before the delete came to its mark.
+            assert!(gone(store.mark_deleted(id, shard, SequenceNumber(6))));
+            assert!(!store.awaits_delete(id));
+
+            // A shard base brings the state after the Delete, not the Delete.
+            store.mark_deleted(id, shard, SequenceNumber(9)).unwrap();
+            store.delete_at(id).unwrap();
+            store.base_installed();
+            assert!(!store.awaits_delete(id));
+        }
+
+        /// Without a mark a second delete cannot be told from the first, so at
+        /// the cap nothing is released and no read waits.
+        #[test]
+        fn a_full_overlay_marks_no_delete() {
+            let store = CompositionStore::new().with_pending_max(1);
+            store.add_namespace(make_ns(10, test_tenant(), test_shard()));
+            let [first, second] = [0; 2].map(|_| store.create(test_ns(), vec![], 0).unwrap());
+            let at = (test_shard(), SequenceNumber(1));
+            store.mark_deleted(first, at.0, at.1).unwrap();
+            let released = store.mark_deleted(second, at.0, at.1).unwrap();
+            assert!(matches!(released, DeleteResult::DeleteMarker));
+            assert!(!store.awaits_delete(second));
         }
 
         /// I-V2: at the cap a create is refused, not stored: a durable row

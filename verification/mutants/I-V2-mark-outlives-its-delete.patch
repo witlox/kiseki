@@ -1,0 +1,12 @@
+diff --git a/crates/kiseki-composition/src/composition.rs b/crates/kiseki-composition/src/composition.rs
+--- a/crates/kiseki-composition/src/composition.rs
++++ b/crates/kiseki-composition/src/composition.rs
+@@ -1988,7 +1988,7 @@
+     #[must_use]
+     pub fn awaits_delete(&self, id: CompositionId) -> bool {
+         let mark = self.deleted.read().get(&id).copied();
+-        mark.is_some_and(|d| d.since.elapsed() < HELD_WAIT_MAX && !self.is_applied(&d))
++        mark.is_some_and(|d| d.since.elapsed() < HELD_WAIT_MAX)
+     }
+ 
+     fn is_applied(&self, delete: &Deleted) -> bool {
