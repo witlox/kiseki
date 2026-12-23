@@ -51,6 +51,8 @@ CALLS = [
     ("timed system key rotation", "run_rotation_monitor", KM + "rotation_monitor.rs"),
     ("quota refusal on a write", "check_quota_consumption", "crates/kiseki-control/src/tenant.rs"),
     ("compliance refusal of a shred", "check_shred_allowed", "crates/kiseki-crypto/src/shred.rs"),
+    # A split the log starts by itself; `StorageAdminService.SplitShard` records its own.
+    ("automatic split", "execute_split", "crates/kiseki-log/src/auto_split.rs"),
 ]
 
 # Callers that record: the control plane's own registry goes read-only in
@@ -66,30 +68,75 @@ CALLS.append(
 )
 
 EXTERNAL = r"(?:VaultProvider|AwsKmsProvider|AzureKvProvider|GcpKmsProvider|Pkcs11Provider|KmipProvider)"
-# (class, forbidden line, file that must define what it is about, its definition, planted line)
+CC = "crates/kiseki-server/src/cluster_control/"
+# Where a control-plane command is declared, matched and applied, not proposed.
+COMMAND_HANDLERS = {
+    CC + "commands.rs",
+    CC + "metrics.rs::op_label",
+    CC + "state_machine.rs::apply_command",
+    CC + "state_machine.rs::hydrate_shard_map",
+    CC + "store.rs::dispatch_hook",
+    "crates/kiseki-server/src/storage_admin.rs::forwardable",
+}
+
+
+def command(name: str, cls: str) -> tuple:
+    return (
+        cls,
+        re.compile(rf"\b{name}\s*\{{"),
+        CC + "commands.rs",
+        re.compile(rf"^\s+{name} \{{"),
+        [f"    ctrl.submit(ControlCommand::{name} {{", f"    let c = {name} {{ x }};"],
+        COMMAND_HANDLERS,
+    )
+
+
+# How `read_only` may appear: off, declared, tested, reported, or copied from a
+# namespace that has it. Any other spelling can turn it on.
+READ_ONLY_FINE = (
+    r'read_only: false\b|read_only: (?:bool|RwLock)|if \*?\w+\.read_only\b|"read_only": n\.read_only'
+    r"|read_only: (?:self|ns)\.read_only,|read_only: flags & "
+)
+
+# (class, forbidden line, file that must define what it is about, its
+# definition, planted lines, files or functions where the line is no producer)
 LINES = [
     (
         "provider configuration or migration",
-        re.compile(rf"\b{EXTERNAL}\s*(?:::\s*new\b|\{{)"),
+        re.compile(rf"\b{EXTERNAL}\s*(?:::|\{{)"),
         KM + "vault_provider.rs",
         re.compile(r"^pub struct VaultProvider\b"),
-        "    let p = VaultProvider::new(cfg);",
+        ["    let p = VaultProvider::new(cfg);", "    let p = AwsKmsProvider::from_env()?;"],
+        set(),
     ),
     (
         "blocked replication",
-        re.compile(r"\bDataResidencyViolation\s*\((?!.*=>)|\bReplicationBlocked\b"),
+        re.compile(r"\bDataResidencyViolation\b(?!.*=>)|\bReplicationBlocked\b"),
         "crates/kiseki-control/src/federation.rs",
         re.compile(r"^\s+DataResidencyViolation\(String\),"),
-        "    return Err(FederationError::DataResidencyViolation(why));",
+        [
+            "    return Err(FederationError::DataResidencyViolation(why));",
+            "    judge(peer).map_err(FederationError::DataResidencyViolation)?;",
+        ],
+        set(),
     ),
     (
-        # The one assignment is the body of `set_read_only`, in CALLS.
         "refusal of a write to a read-only namespace",
-        re.compile(r"\bread_only\s*:\s*true\b|\.read_only\s*=(?!=)(?!\s*read_only;)"),
+        re.compile(rf"^(?!.*(?:{READ_ONLY_FINE})).*\bread_only\b"),
         "crates/kiseki-composition/src/namespace.rs",
         re.compile(r"^\s+pub read_only: bool,"),
-        "    ns.read_only = asked;",
+        [
+            "    ns.read_only = asked;",
+            "    let ns = Namespace { read_only, ..base };",
+            "    let ns = Namespace { read_only: asked, ..base };",
+            "    let ns = Namespace { read_only: true, ..base };",
+        ],
+        # `set_read_only` is in CALLS.
+        {"crates/kiseki-control/src/namespace.rs::set_read_only"},
     ),
+    command("SetPlacementPolicy", "placement policy change"),
+    command("SetWorkloadParams", "workload parameter change"),
+    command("RetireShard", "shard retirement"),
 ]
 
 # (class, file, line that must be there)
@@ -130,13 +177,15 @@ def problems(index: dict, only: str | None = None) -> list[str]:
         known = {f"{rel}::{name}"} | RECORDED.get(name, set())
         for caller in sorted(kc.referencing_fns(name, index) - known):
             out.append(f"{cls}: `{name}` has a production caller, {caller}")
-    for cls, pat, rel, definition, _planted in LINES:
+    for cls, pat, rel, definition, _planted, handlers in LINES:
         if only not in (None, cls):
             continue
         if not defined(rel, definition):
             out.append(f"{cls}: its definition is gone from {rel}; update this gate")
         for path, rows in by_rel.items():
-            for n, text, _fn, test in rows:
+            for n, text, fn, test in rows:
+                if path in handlers or f"{path}::{fn}" in handlers:
+                    continue
                 if test or not pat.search(text) or is_impl_or_type(text):
                     continue
                 if path == rel and definition.search(text):
@@ -167,7 +216,7 @@ def self_test() -> int:
     root = Path(tempfile.mkdtemp(prefix="absent-producers-", dir=REPO / "target"))
     try:
         plants = [(c, f"    {fn}(x);") for c, fn, _ in CALLS]
-        plants += [(c, line) for c, _p, _r, _d, line in LINES]
+        plants += [(c, line) for c, _p, _r, _d, lines, _h in LINES for line in lines]
         for i, (cls, line) in enumerate(plants):
             f = root / f"plant{i}.rs"
             f.write_text(f"fn planted() {{\n{line}\n}}\n")
@@ -179,7 +228,7 @@ def self_test() -> int:
             if any(f.name in p for p in problems({**real, **idx}, cls)):
                 failed += 1
                 print(f"self-test FAIL: a test-only producer of '{cls}' was reported")
-        gone = [(c, r) for c, _f, r in CALLS] + [(c, r) for c, _p, r, _d, _l in LINES]
+        gone = [(c, r) for c, _f, r in CALLS] + [(c, r) for c, _p, r, _d, _l, _h in LINES]
         for cls, rel in gone + [(c, r) for c, r, _ in PINS]:
             left = {p: r for p, r in real.items() if p != REPO / rel}
             expect(f"'{cls}' without {rel}", left, cls, rel)

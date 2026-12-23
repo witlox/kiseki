@@ -119,7 +119,8 @@ an id reports neither pass nor fail for it.** Zero unsupported claims is
 not evidence that every claim was examined.
 
 Kernel coverage is **140/159** referenced from production (19 orphaned,
-19 allowlisted, 9 wrapper-only, 28 test-only; 2026-12-22, after
+19 allowlisted, 8 wrapper-only, 27 test-only, re-measured 2026-12-23; the
+changes below are as of 2026-12-22, after
 `effective_staleness_ms` gained its production caller
 `await_object_read_floor` (test-only 29 → 28), and before that the new
 `posix_read_floor_met` gained its caller `await_posix_read_floor`; before,

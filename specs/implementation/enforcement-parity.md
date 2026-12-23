@@ -16006,3 +16006,26 @@ gets it back with a tenant and an access request. Mutant killed:
 Checks for both: `make` rc=0 (3,209 + 132 tests, 254 smoke scenarios), then
 live `lemma:I-A7` 5/5 and `chunk-storage.feature` 25/25. Not yet run: the full
 scenario suite, and a second adversary review.
+
+**Blocker 3, written (2026-12-23, analyst default; G44).** The definition is in
+`theorem.md` §4 (A), and the `I-A7` row points to it. It differs from the
+ruling proposed above in one way: it says what is *not* a denial. A write
+refused in maintenance mode is an operational state (`I-O6`), so neither a
+shard's maintenance refusal nor the registry's owes a record. The registry's is
+recorded all the same, because a creation is. `SetClusterProfile` is start-up
+configuration (`I-O10`). The bridge's `policy` class is wider than the
+definition, and its comment says so.
+
+The native `workflow_ref` refusal is a denial. It is recorded, as an
+`AuthFailure`; if that append fails, the write is still refused and the failure
+is only logged. The row has to say that.
+
+**Blocker 4, built (2026-12-23).** `absent-producers.py` covers 14 classes, up
+from 10: also `execute_split` and proposals of `SetPlacementPolicy`,
+`SetWorkloadParams` and `RetireShard`. It now lists the spellings of
+`read_only` that cannot turn it on and reports every other, catches the bare
+error path, and any associated function of an external KMS provider. Self-test
+56/56, several spellings planted per class.
+
+Checks for blockers 3 and 4: `make verify-lean` rc=0 (25/25 units, 162
+declarations replayed) and `make` rc=0.
