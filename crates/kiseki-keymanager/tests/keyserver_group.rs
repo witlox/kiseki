@@ -113,22 +113,45 @@ fn free_addr() -> String {
     l.local_addr().unwrap().to_string()
 }
 
+/// Three members of one group. Another process can take a port between
+/// `free_addr` and the member that wants it; the group is then tried again.
+async fn form(ca: &TestCa) -> [OpenRaftKeyStore; 3] {
+    for _ in 0..5 {
+        let peers: BTreeMap<u64, String> = (1..=3).map(|id| (id, free_addr())).collect();
+        let build = |id: u64| {
+            let peers = peers.clone();
+            let tls = member_tls(ca, ca, &format!("keyserver-{id}"));
+            async move { OpenRaftKeyStore::new(id, &peers, None, Some(tls)).await }
+        };
+        let formed = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::try_join!(build(1), build(2), build(3))
+        });
+        match formed.await.expect("no 3-member key group within 20s") {
+            Ok((a, b, c)) => return [a, b, c],
+            Err(e) => eprintln!("trying other ports: {e}"),
+        }
+    }
+    panic!("no free ports in five attempts");
+}
+
+/// A member whose address is taken says so, and does not wait for ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_that_cannot_listen_does_not_start() {
+    let ca = test_ca("kiseki test cluster CA");
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut peers: BTreeMap<u64, String> = (2..=3).map(|id| (id, free_addr())).collect();
+    peers.insert(1, taken.local_addr().unwrap().to_string());
+    let tls = member_tls(&ca, &ca, "keyserver-1");
+    let start = OpenRaftKeyStore::new(1, &peers, None, Some(tls));
+    let started = tokio::time::timeout(Duration::from_secs(10), start).await;
+    assert!(started.expect("it waits for ever").is_err());
+}
+
 /// Three members form one group and hold one epoch-1 key between them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn three_members_agree_on_one_key() {
     let ca = test_ca("kiseki test cluster CA");
-    let peers: BTreeMap<u64, String> = (1..=3).map(|id| (id, free_addr())).collect();
-    let build = |id: u64| {
-        let peers = peers.clone();
-        let tls = member_tls(&ca, &ca, &format!("keyserver-{id}"));
-        async move { OpenRaftKeyStore::new(id, &peers, None, Some(tls)).await }
-    };
-    let formed = tokio::time::timeout(Duration::from_secs(20), async {
-        tokio::join!(build(1), build(2), build(3))
-    })
-    .await
-    .expect("a 3-member key group did not form within 20s");
-    let stores = [formed.0.unwrap(), formed.1.unwrap(), formed.2.unwrap()];
+    let stores = form(&ca).await;
     let k1 = *stores[0]
         .fetch_master_key(KeyEpoch(1))
         .await

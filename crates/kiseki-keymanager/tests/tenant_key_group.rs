@@ -13,7 +13,7 @@ use kiseki_keymanager::tenant_keys::TenantKeyGroup;
 use kiseki_keymanager::{KeyGroupStorage, KeyManagerError};
 
 mod common;
-use common::{member_tls, test_ca};
+use common::{member_tls, test_ca, TestCa};
 
 fn tenant(n: u128) -> OrgId {
     OrgId(uuid::Uuid::from_u128(n))
@@ -158,23 +158,33 @@ async fn shred_removes_keys_and_cannot_be_undone() {
     g.shutdown().await;
 }
 
+/// Three members of one group. Another process can take a port between
+/// `free_addr` and the member that wants it; the group is then tried again.
+async fn form(ca: &TestCa) -> [TenantKeyGroup; 3] {
+    for _ in 0..5 {
+        let peers: BTreeMap<u64, String> = (1..=3).map(|id| (id, free_addr())).collect();
+        let start = |id: u64| {
+            let peers = peers.clone();
+            let tls = member_tls(ca, ca, &format!("keyserver-{id}"));
+            async move { TenantKeyGroup::start(id, &peers, None, Some(tls), None).await }
+        };
+        let formed = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::try_join!(start(1), start(2), start(3))
+        });
+        match formed.await.expect("no 3-member tenant group within 20s") {
+            Ok((a, b, c)) => return [a, b, c],
+            Err(e) => eprintln!("trying other ports: {e}"),
+        }
+    }
+    panic!("no free ports in five attempts");
+}
+
 /// Three members agree on a tenant's keys; the group shares one Raft
 /// port with nothing else here, but runs its own group id.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn three_members_agree_on_a_tenant() {
     let ca = test_ca("kiseki test cluster CA");
-    let peers: BTreeMap<u64, String> = (1..=3).map(|id| (id, free_addr())).collect();
-    let start = |id: u64| {
-        let peers = peers.clone();
-        let tls = member_tls(&ca, &ca, &format!("keyserver-{id}"));
-        async move { TenantKeyGroup::start(id, &peers, None, Some(tls), None).await }
-    };
-    let formed = tokio::time::timeout(Duration::from_secs(20), async {
-        tokio::join!(start(1), start(2), start(3))
-    })
-    .await
-    .expect("a 3-member tenant group did not form within 20s");
-    let groups = [formed.0.unwrap(), formed.1.unwrap(), formed.2.unwrap()];
+    let groups = form(&ca).await;
     let t = tenant(9);
     let created = tokio::time::timeout(Duration::from_secs(20), async {
         loop {

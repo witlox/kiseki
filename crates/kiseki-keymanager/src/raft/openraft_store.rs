@@ -156,24 +156,30 @@ type ListenerTask = tokio::task::JoinHandle<Result<(), std::io::Error>>;
 /// Make a multi-member group reachable: register on the shared listener
 /// if there is one, else open this group's own. A single member (no TLS)
 /// has no network.
-fn listen(
+async fn listen(
     raft: &Raft<C, KeyStateMachine>,
     group: ShardId,
     tls: Option<&KeyGroupTls>,
     registry: Option<kiseki_raft::RegistryHandle>,
     own_addr: Option<&String>,
-) -> Option<ListenerTask> {
-    let tls = tls?;
+) -> std::io::Result<Option<ListenerTask>> {
+    let Some(tls) = tls else {
+        return Ok(None);
+    };
     if let Some(registry) = registry {
         registry.register_shard(group, Arc::new(raft.clone()));
-        return None;
+        return Ok(None);
     }
-    let addr = own_addr?.clone();
-    let raft = Arc::new(raft.clone());
-    let server = Arc::clone(&tls.server);
-    Some(tokio::spawn(async move {
-        tcp_transport::run_single_raft_group_listener::<C>(&addr, group, raft, Some(server)).await
-    }))
+    let Some(addr) = own_addr else {
+        return Ok(None);
+    };
+    let server = Some(Arc::clone(&tls.server));
+    let listener = tcp_transport::RaftRpcListener::new(addr.clone(), server);
+    listener
+        .registry()
+        .register_shard(group, Arc::new(raft.clone()));
+    let listener = listener.bind().await?;
+    Ok(Some(tokio::spawn(listener.run())))
 }
 
 impl OpenRaftKeyStore {
@@ -197,7 +203,8 @@ impl OpenRaftKeyStore {
     /// # Errors
     /// `Misconfigured` if this member is missing from a multi-member
     /// `peers` or a multi-member group has no `tls`; `Unavailable` if
-    /// its log cannot be opened or Raft refuses to start.
+    /// its log cannot be opened, its address cannot be listened on or
+    /// Raft refuses to start.
     pub async fn new(
         node_id: u64,
         peers: &BTreeMap<u64, String>,
@@ -283,7 +290,13 @@ impl OpenRaftKeyStore {
             (raft, false)
         };
 
-        let listener = listen(&raft, group, tls.as_ref(), registry, peers.get(&node_id));
+        // A member that no other can reach would wait for its group for ever.
+        let listener = listen(&raft, group, tls.as_ref(), registry, peers.get(&node_id))
+            .await
+            .map_err(|e| {
+                tracing::error!(node_id, error = %e, "key group: cannot listen for Raft");
+                KeyManagerError::Unavailable
+            })?;
 
         // One initializer: concurrent `initialize` calls with the same
         // membership are tolerated by openraft, but one is enough and
